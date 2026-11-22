@@ -3,10 +3,11 @@
 // task and no server is touched.
 import { test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { sourceHash } from '../src/update.js';
 import { updateClone } from '../src/win32-update.js';
 
@@ -122,4 +123,47 @@ test('a pool whose task has no running server is updated on disk but not started
   assert.equal(r.result, 'updated');
   assert.equal(head(), t.b);
   assert.ok(!down.calls.some(c => c[0] === 'restart'));
+});
+
+test('updateCommand --json (win32): after the clone moves, the ~/.claude status line copies follow origin/main', () => {
+  // A clone of a fork that carries this repo's src/ plus status line assets v1, then v2 on origin; no pool task.
+  const ASSETS = ['statusline-teamclaude.py', 'statusline-wrapper.py', 'teamclaude-selector.sh', 'statusline-autoupdate.sh'];
+  const dir = join(t.dir, 'cli');
+  const [origin, work, clone, home] = ['origin.git', 'work', 'clone', 'home'].map(n => join(dir, n));
+  mkdirSync(join(dir, 'fake', 'tasks'), { recursive: true });
+  git(dir, 'init', '-q', '--bare', origin);
+  git(dir, 'clone', '-q', origin, work);
+  cpSync(fileURLToPath(new URL('../src', import.meta.url)), join(work, 'src'), { recursive: true });
+  cpSync(fileURLToPath(new URL('../package.json', import.meta.url)), join(work, 'package.json'));
+  const assets = v => {
+    mkdirSync(join(work, 'statusline'), { recursive: true });
+    for (const n of ASSETS) writeFileSync(join(work, 'statusline', n), `# ${n} ${v}\n`);
+    git(work, 'add', '-A');
+    git(work, 'commit', '-q', '-m', v);
+    git(work, 'push', '-q', 'origin', 'HEAD:main');
+    return git(work, 'rev-parse', 'HEAD');
+  };
+  assets('v1');
+  git(dir, 'clone', '-q', origin, clone);
+  const v2 = assets('v2');
+  const claude = join(home, '.claude');
+  mkdirSync(claude, { recursive: true });
+  for (const n of ASSETS) writeFileSync(join(claude, n), `# ${n} v1\n`);
+
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(TEAMCLAUDE_|TEAMPROXY_|CLAUDE_DIR$|XDG_)/.test(k)));
+  const r = spawnSync(process.execPath, [join(clone, 'src', 'index.js'), 'update', '--json'], {
+    encoding: 'utf8', timeout: 60_000,
+    env: {
+      ...env, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(dir, 'config'), TEAMCLAUDE_CONFIG: join(dir, 'config', 'teamclaude.json'),
+      NODE_TEST_CONTEXT: process.env.NODE_TEST_CONTEXT || 'child-v8', TEAMPROXY_APP_PLATFORM: 'win32',
+      TEAMPROXY_WIN_SCHTASKS: fileURLToPath(new URL('./helpers/fake-schtasks.mjs', import.meta.url)), FAKE_SCHTASKS_DIR: join(dir, 'fake'),
+    },
+  });
+  assert.equal(r.status, 0, r.stderr);
+  const result = JSON.parse(r.stdout.trim().split('\n').pop());
+  assert.equal(result.result, 'updated', r.stderr);
+  assert.equal(git(clone, 'rev-parse', 'HEAD'), v2);
+  assert.equal(result.statusline.result, 'updated', r.stderr);
+  for (const n of ASSETS) assert.equal(readFileSync(join(claude, n), 'utf8'), `# ${n} v2\n`);
+  assert.equal(readFileSync(join(claude, 'teamclaude-statusline-installed-sha'), 'utf8').trim(), v2);
 });

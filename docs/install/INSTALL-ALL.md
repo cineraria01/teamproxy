@@ -534,11 +534,12 @@ teamagy update --ref <브랜치|태그|커밋> --wait 900 --json
    (`restored`, 종료 코드 1). 되돌리기도 실패하면 `restore_failed`와 설치본 상태(`state`)를 낸다. 파일은 그대로이고 재시작만 실패했으면 `restart_failed`.
 9. 백업(`src.pre-*`·`package.json.pre-*`·`*.failed-*`)은 종류마다 최근 2개만 남긴다.
 
-설치본이 모두 성공하면(이미 최신이어도) 기계마다 한 번, **상태줄 자산도 함께 맞춘다**(§5가 깐 `~/.claude` 사본, `CLAUDE_CONFIG_DIR`가 있으면 그 폴더):
+설치본이 모두 성공하면(이미 최신이어도) 기계마다 한 번, **상태줄 자산도 함께 맞춘다**(§5가 깐 `~/.claude` 사본, install.sh처럼 `CLAUDE_DIR`가 있으면 그 폴더 — `CLAUDE_CONFIG_DIR`는 보지 않는다):
 `statusline-teamclaude.py`·`statusline-wrapper.py`·`teamclaude-selector.sh`·`statusline-autoupdate.sh`를 대상 커밋의 `statusline/` 것으로.
 `statusline-teamclaude.py`가 없는 기계는 아무것도 만들지 않는다. 깔린 파일이 포크 `statusline/` 이력에 있는 판일 때만 바꾸고,
 **손으로 고친 파일은 그대로 두고** 한 줄로 알린다(update는 실패하지 않는다). 바꾼 파일은 `<파일>.pre-<시각>`으로 백업(파일마다 2개),
-권한은 install.sh와 같고(선택기 644, 나머지 755), 끝나면 `teamclaude-statusline-installed-sha`에 대상 커밋을 적는다.
+권한은 install.sh와 같고(선택기 644, 나머지 755), 끝나면 `teamclaude-statusline-installed-sha`에 대상 커밋을 적는다
+(손으로 고친 파일이나 대상 커밋에 없어 건너뛴 파일이 남으면 적지 않는다).
 `settings.json`·셸 rc·`teamclaude-statusline-config.json`은 건드리지 않는다. `--dry-run`은 바꿀 파일만 보이고, `--json`에는 `statusline` 항목이 붙는다.
 
 Ctrl-C·SIGTERM으로 끊으면 덮은 뒤일 때 옛 파일로 되돌리고 이미 재시작한 풀을 다시 띄운 뒤 끝낸다(종료 코드 130, `interrupted_restored`).

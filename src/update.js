@@ -553,7 +553,7 @@ const STATUSLINE_ASSETS = { 'statusline-teamclaude.py': 0o755, 'statusline-wrapp
  * teamclaude-statusline-config.json are never touched; nothing here fails the update.
  */
 export function syncStatusline({ gitDir, commit, dryRun, say }) {
-  const dir = process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude');
+  const dir = process.env.CLAUDE_DIR || join(homedir(), '.claude'); // install.sh's folder (src/hud reads ~/.claude)
   if (!existsSync(join(dir, 'statusline-teamclaude.py'))) return { result: 'not_installed' };
   try {
     const shaFile = join(dir, 'teamclaude-statusline-installed-sha');
@@ -562,10 +562,10 @@ export function syncStatusline({ gitDir, commit, dryRun, say }) {
     if (/^[0-9a-f]{40}$/.test(installed ?? '')
         && run('git', ['-C', gitDir, 'cat-file', '-e', `${installed}^{commit}`]).status === 0) revs.push(installed);
     const history = new Set(git(['-C', gitDir, 'rev-list', '--objects', ...revs, '--', 'statusline']).split('\n').map(l => l.split(' ')[0]));
-    const replace = []; const local = [];
+    const replace = []; const local = []; const skipped = [];
     for (const name of Object.keys(STATUSLINE_ASSETS)) {
       const want = run('git', ['-C', gitDir, 'cat-file', 'blob', `${commit}:statusline/${name}`], { encoding: 'buffer' });
-      if (want.status !== 0) continue; // an old --ref without this file: leave it
+      if (want.status !== 0) { skipped.push(name); continue; } // an old --ref without this file: leave it
       let have = null;
       try { have = readFileSync(join(dir, name)); } catch { /* missing: install it */ }
       if (have?.equals(want.stdout)) continue;
@@ -574,7 +574,7 @@ export function syncStatusline({ gitDir, commit, dryRun, say }) {
     }
     const short = commit.slice(0, 7);
     if (local.length) say(`상태줄: 손으로 고친 파일은 그대로 둠 — ${local.map(n => tilde(join(dir, n))).join(', ')}`);
-    const out = { dir: tilde(dir), files: replace.map(f => f.name), ...(local.length ? { local } : {}) };
+    const out = { dir: tilde(dir), files: replace.map(f => f.name), ...(local.length ? { local } : {}), ...(skipped.length ? { skipped } : {}) };
     if (dryRun) {
       if (replace.length) say(`(dry-run) 상태줄: ${out.files.join(', ')}을 ${short}로 바꿉니다`);
       return { result: replace.length ? 'dry_run' : 'up_to_date', ...out };
@@ -589,7 +589,8 @@ export function syncStatusline({ gitDir, commit, dryRun, say }) {
       const backups = readdirSync(dir).filter(n => n.startsWith(`${name}.pre-`)).sort();
       for (const old of backups.slice(0, -2)) rmSync(join(dir, old), { force: true });
     }
-    if (!local.length && installed !== commit) writeFileSync(shaFile, `${commit}\n`);
+    // The marker claims every copy is `commit`'s: not while a hand edit or a file the target lacks stays behind.
+    if (!local.length && !skipped.length && installed !== commit) writeFileSync(shaFile, `${commit}\n`);
     if (replace.length) say(`상태줄: ${out.files.join(', ')} → ${short} (백업 *.pre-${stamp})`);
     return { result: replace.length ? 'updated' : 'up_to_date', ...out };
   } catch (err) {

@@ -174,6 +174,10 @@ async function makeWorld({ installAt = 'A' } = {}) {
   sh(seed, 'git', ['checkout', '-qb', 'feature']);
   c.F = commit(seed, { 'src/teamclaude.js': fakeProxy({ version: 'F' }) }, 'F');
   sh(seed, 'git', ['checkout', '-q', 'main']);
+  sh(seed, 'git', ['checkout', '-qb', 'noautoupdate']); // a target without one status line asset
+  sh(seed, 'git', ['rm', '-q', 'statusline/statusline-autoupdate.sh']);
+  c.N = commit(seed, {}, 'N');
+  sh(seed, 'git', ['checkout', '-q', 'main']);
   const origin = join(root, 'origin.git');
   sh(root, 'git', ['clone', '-q', '--bare', seed, origin]);
   mkdirSync(join(home, 'src'), { recursive: true });
@@ -219,7 +223,7 @@ function update(w, args, extraEnv = {}, onStderr = () => {}) {
     ...process.env, HOME: w.home, PATH: `${w.bin}:${process.env.PATH}`, TEAMCLAUDE_CONFIG: w.config,
     FAKE_LOG: w.log, FAKE_SYSTEMD: SYSTEMD, FAKE_HC_LIVE: HC_LIVE, TEAMPROXY_UPDATE_POLL_MS: '100', TEAMPROXY_UPDATE_URL: w.origin, ...extraEnv,
   };
-  for (const k of ['XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'TEAMCLAUDE_PROVIDER', 'TEAMCLAUDE_SESSION_SUPERVISED', 'CLAUDE_CONFIG_DIR']) if (!(k in extraEnv)) delete env[k];
+  for (const k of ['XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'TEAMCLAUDE_PROVIDER', 'TEAMCLAUDE_SESSION_SUPERVISED', 'CLAUDE_DIR', 'CLAUDE_CONFIG_DIR']) if (!(k in extraEnv)) delete env[k];
   for (const [k, v] of Object.entries(env)) if (v === undefined) delete env[k];
   return new Promise(resolve => {
     const child = spawn(process.execPath, [CLI, 'update', '--json', ...args], { env });
@@ -527,21 +531,38 @@ test('update also brings the ~/.claude status line copies to the target commit, 
   assert.ok(readFileSync(join(dir, 'teamclaude-statusline-config.json')).equals(config));
 });
 
-test('an up-to-date install still brings stale status line copies up (CLAUDE_CONFIG_DIR honored); a second run is a no-op', async () => {
+test('an up-to-date install still brings stale status line copies up (install.sh\'s CLAUDE_DIR, not CLAUDE_CONFIG_DIR); a second run is a no-op', async () => {
   const w = await makeWorld({ installAt: 'B' });
-  const dir = join(w.root, 'claude-config');
+  const dir = join(w.root, 'claude-dir');
+  const other = join(w.root, 'claude-config');
   installStatusline(dir, 'A');
+  installStatusline(other, 'A');
+  const env = { CLAUDE_DIR: dir, CLAUDE_CONFIG_DIR: other };
   await startServer(w, w.claude);
-  let { status, result, stderr } = await update(w, [], { CLAUDE_CONFIG_DIR: dir });
+  let { status, result, stderr } = await update(w, [], env);
   assert.equal(status, 0, stderr);
   assert.equal(result.installs[0].result, 'up_to_date');
   assert.equal(result.statusline.result, 'updated');
   assert.deepEqual(statuslineVersions(dir), ['B', 'B', 'B', 'B']);
+  assert.deepEqual(statuslineVersions(other), ['A', 'A', 'A', 'A'], 'CLAUDE_CONFIG_DIR is not the status line folder');
   assert.ok(!existsSync(join(w.home, '.claude')), 'the default dir is not created');
-  ({ status, result } = await update(w, [], { CLAUDE_CONFIG_DIR: dir }));
+  ({ status, result } = await update(w, [], env));
   assert.equal(status, 0);
   assert.equal(result.statusline.result, 'up_to_date');
   assert.equal(readdirSync(dir).filter(f => f.includes('.pre-')).length, 4, 'no new backups');
+});
+
+test('an asset the target commit lacks is left as is and the sha marker is not written', async () => {
+  const w = await makeWorld();
+  const dir = join(w.home, '.claude');
+  installStatusline(dir, 'A');
+  await startServer(w, w.claude);
+  const { status, result, stderr } = await update(w, ['--ref', 'noautoupdate']);
+  assert.equal(status, 0, stderr);
+  assert.equal(result.statusline.result, 'updated');
+  assert.deepEqual(result.statusline.skipped, ['statusline-autoupdate.sh']);
+  assert.deepEqual(statuslineVersions(dir), ['B', 'B', 'B', 'A']);
+  assert.ok(!existsSync(join(dir, 'teamclaude-statusline-installed-sha')), 'marker would claim the old autoupdate.sh is N\'s');
 });
 
 test('a hand-edited status line file is kept with one notice; the others update and update succeeds', async () => {
