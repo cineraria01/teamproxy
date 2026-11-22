@@ -1999,7 +1999,7 @@ export function createProxyServer(accountManager, config, hooks = {}) {
     if (action === 'priority') {
       priority = body && typeof body === 'object' ? parsePriority(body.priority ?? null) : null;
       if (!priority || body?.priority === undefined) {
-        teamproxyError(res, 400, 'invalid_request_error', 'Send {"priority": <number|"auto">}.');
+        teamproxyError(res, 400, 'invalid_request_error', 'Send {"priority": <number|"top"|"auto">}.');
         return;
       }
     } else if (body === undefined) {

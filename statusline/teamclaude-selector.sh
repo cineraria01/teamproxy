@@ -1,6 +1,7 @@
 # Numbered account selector for teamclaude-statusline.
 # Sourced by Bash/Zsh; `claude` keeps automatic rotation and `claude N` pins
-# the new session to account N in `teamclaude status --json` order.
+# the new session to account N (the status-line number = config order; `n` in
+# `teamclaude status --json`).
 # Like `teamclaude`: no arguments or Claude flags open Claude Code with the
 # account footer; a first word (a Claude subcommand) runs directly, without it.
 
@@ -34,8 +35,13 @@ import json
 import sys
 
 accounts = json.load(sys.stdin).get("accounts", [])
-index = int(sys.argv[1]) - 1
-print(accounts[index].get("name", "") if 0 <= index < len(accounts) else "")
+number = int(sys.argv[1])
+# Listed in selection order since 2026-11-23: `n` is the account number (the status-line number).
+# Builds without `n` list config order, so the position is the number there.
+if any("n" in a for a in accounts):
+    print(next((a.get("name", "") for a in accounts if a.get("n") == number), ""))
+else:
+    print(accounts[number - 1].get("name", "") if 0 < number <= len(accounts) else "")
 ' "$number" 2>/dev/null)
 
     # Fallback for teamclaude builds without `status --json`: ask the running

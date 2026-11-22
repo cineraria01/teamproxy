@@ -55,6 +55,9 @@ ranked = statusline._from_remote({"pool": "claude", "accounts": [
 ]})
 assert [a["name"] for a in ranked["accounts"]] == ["a", "b"]
 assert ranked["accounts"][0]["usable"] is False and ranked["accounts"][1]["rank"] == 1
+# The remote's own `usable` wins: a busy account at the threshold is still not usable.
+busy = statusline._from_remote({"pool": "claude", "accounts": [{"n": 1, "name": "a", "state": "busy", "usable": False}]})
+assert busy["accounts"][0]["usable"] is False
 assert [(n, a["name"]) for n, a in statusline.accounts_by_weekly_reset(ranked["accounts"], now)] == [(2, "b"), (1, "a")]
 assert statusline._normalize(remote)["accounts"][1]["disabled"] is True
 local = {"currentAccount": "x", "accounts": [{"name": "x", "quota": {"unified5h": 0.5}}]}
@@ -90,6 +93,11 @@ ordered = statusline.accounts_by_weekly_reset([
     {"order": 4, "priority": None, "quota": {"unified7dReset": (now + 5) * 1000}},
 ], now)
 assert [number for number, _ in ordered] == [2, 3, 1, 4]
+# Local `status --json` (fallback source) is listed in selection order with `n` = account number.
+ordered = statusline.accounts_by_weekly_reset([
+    {"n": 2, "order": 1, "quota": {}}, {"n": 1, "order": 2, "quota": {}},
+], now)
+assert [number for number, _ in ordered] == [2, 1]
 
 # Badge: the proxy's rank (tied priorities share it); none for auto accounts.
 assert statusline.rank_badge({"rank": 1}) == " #1"

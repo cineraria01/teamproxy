@@ -162,6 +162,8 @@ export function buildTeamproxyStatus(snapshot, { pool, version = null, now = Dat
       order: a.order ?? null,
       rank: a.rank ?? null,
       state: accountState(a, now),
+      // The proxy's own verdict: `state` shows busy before limit, so a busy account at the threshold reads busy.
+      usable: a.usable !== false,
       // grok's rate-limit meter and cursor's included usage ride the footer's first bar too.
       session: q.sessionWindowStated === false ? null : gauge(q.unified5h, q.unified5hReset),
       weekly: pool === 'grok' || pool === 'cursor' ? null : gauge(q.unified7d, q.unified7dReset),

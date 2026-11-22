@@ -612,8 +612,9 @@ teamclaude remote off         # 원격 요청 거절 + serve 끔
    원격 `/byok`(셀비 「원격 프록시」의 Claude 글 AI)는 **이 기계 BYOK가 켜져 있어야 한다**(설정 `byok.enabled`·`byok.apiKey` 뒤 `teamclaude restart`). 토큰만 보내면 프록시가 BYOK 키를 넣어 주고, 꺼져 있으면 409 `byok_off`.
 
 자료 API: `GET /teamproxy/status`(토큰. 로컬은 `proxy.apiKey`도 된다) — `{pool, version, accounts:[{n, name, tag, enabled, active, priority,
-order, rank, state, session, weekly, fable, thirdParty, end, stale}], requests:{active}, updatedAt}`. `accounts`는 프록시가 고르는
-차례(`order`, 1이 먼저)로 놓이고 `rank`는 순번 배지 번호(같은 값은 같은 번호, 순번 없으면 `null`)다. 막대는 `{pct, resetsAt}`이고
+order, rank, state, usable, session, weekly, fable, thirdParty, end, stale}], requests:{active}, updatedAt}`. `accounts`는 프록시가 고르는
+차례(`order`, 1이 먼저)로 놓이고 `rank`는 순번 배지 번호(같은 값은 같은 번호, 순번 없으면 `null`)다. `usable`은 지금 고를 수
+있는지(`state`는 `busy`가 `limit`보다 앞서니 임계에 닿은 계정도 요청 중이면 `busy`다). 막대는 `{pct, resetsAt}`이고
 풀에 없는 칸은 `null`(grok·cursor는 `session` 하나, Fable은 Claude만, `thirdParty`는 agy의 Claude/GPT 묶음,
 `end`는 기록된 구독 끝 날짜). 동작: `POST /teamproxy/accounts/<n>/enable|disable`,
 `POST /teamproxy/accounts/<n>/priority` 본문 `{"priority": 1}`·`{"priority": "top"}`(다른 모든 계정 앞) 또는 `{"priority": "auto"}`

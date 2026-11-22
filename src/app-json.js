@@ -33,11 +33,14 @@ const window = (util, reset) => ({ usedPct: pct(util), resetsAt: iso(reset) });
 export function accountViews(configAccounts, liveStatus) {
   const live = new Map((liveStatus?.accounts ?? []).filter(a => a.name).map(a => [a.name, a]));
   // Listed in the running server's selection order; config order without a server (or for an older one).
+  // `n` keeps the account number (config order: the status line's numbers, what `claude N` picks).
   const order = c => live.get(c.name)?.order ?? Infinity;
-  return [...configAccounts].sort((x, y) => order(x) - order(y)).map(c => {
+  const numbered = configAccounts.map((c, i) => ({ c, n: i + 1 }));
+  return numbered.sort((x, y) => order(x.c) - order(y.c)).map(({ c, n }) => {
     const l = live.get(c.name);
     const q = l?.quota;
     const view = {
+      n,
       name: c.name,
       type: c.type === 'apikey' ? 'api' : 'oauth',
       provider: c.provider ?? l?.provider ?? null,

@@ -23,6 +23,9 @@ cat > "$TEST_BIN/teamclaude" <<'SH'
 if [ "${1:-}" = status ] && [ "${2:-}" = --json ]; then
   if [ -n "${TC_TEST_NO_ACCOUNTS:-}" ]; then
     printf '%s\n' '{"accounts":[]}'
+  elif [ -n "${TC_TEST_ORDERED:-}" ]; then
+    # A pool with priorities: listed in selection order, `n` = the account number the status line shows.
+    printf '%s\n' '{"accounts":[{"name":"two@example.com","n":2},{"name":"one@example.com","n":1}]}'
   else
     printf '%s\n' '{"accounts":[{"name":"one@example.com"},{"name":"two@example.com"}]}'
   fi
@@ -69,6 +72,11 @@ selected=$(HOME="$TEST_HOME" PATH="$TEST_BIN:$PATH" \
   bash --noprofile --rcfile "$TEST_HOME/.bashrc" -ic 'claude 2 --continue' 2>/dev/null)
 grep -q 'TeamClaude #2: two@example.com' <<< "$selected"
 grep -q 'PIN=two@example.com INDEX=2 ARGS=--continue' <<< "$selected"
+# `claude N` picks the account numbered N (its status-line number), not the Nth in selection order.
+selected=$(HOME="$TEST_HOME" PATH="$TEST_BIN:$PATH" TC_TEST_ORDERED=1 \
+  bash --noprofile --rcfile "$TEST_HOME/.bashrc" -ic 'claude 1' 2>/dev/null)
+grep -q 'TeamClaude #1: one@example.com' <<< "$selected"
+grep -q 'PIN=one@example.com INDEX=1' <<< "$selected"
 # Flags open the footer launcher (`teamclaude …`); a first word is a Claude subcommand (`teamclaude -- …`).
 routed=$(HOME="$TEST_HOME" PATH="$TEST_BIN:$PATH" \
   bash --noprofile --rcfile "$TEST_HOME/.bashrc" -ic 'claude; claude -c; claude mcp list; claude 2 mcp list' 2>/dev/null)

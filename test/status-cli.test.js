@@ -125,6 +125,23 @@ test('status renders an error account reason instead of dying as "unreachable"',
   assert.match(res.stdout, /good@example\.com/);
 });
 
+// tp-priority-order-truth: accounts in selection order (`order`), badge and tie
+// on the priority line, and an active account that is not usable reads "limit".
+test('status lists in selection order, shows the badge, and says limit for an unusable active account', async () => {
+  const res = await runStatusAgainst(basePayload([
+    account('full@example.com', { usable: false, priority: 1, order: 3, rank: 1 }),
+    account('lead@example.com', { priority: 1, order: 1, rank: 1 }),
+    account('auto@example.com', { order: 2 }),
+  ]));
+  assert.equal(res.status, 0, res.stderr);
+  const at = name => res.stdout.indexOf(`\n  ${name}`); // the account's own block, not the "Active account" line
+  assert.ok(at('lead@') < at('auto@') && at('auto@') < at('full@'), res.stdout);
+  const full = res.stdout.slice(at('full@'));
+  assert.match(full, /Status:\s+limit \(not usable now\)/);
+  assert.match(full, /Priority: 1 \(#1, lower = preferred; shared with 1 other, weekly reset soonest first\)/);
+  assert.match(res.stdout.slice(at('lead@'), at('auto@')), /Status:\s+active/);
+});
+
 test('status lists healthy accounts with quota lines', async () => {
   const res = await runStatusAgainst(basePayload([account('a@example.com'), account('b@example.com')]));
 

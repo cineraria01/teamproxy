@@ -72,6 +72,7 @@ test('status snapshot, phone JSON and status --json list accounts in the same or
   const views = accountViews(am.accounts.map(a => ({ name: a.name, type: 'oauth', priority: a.priority })), snap);
   assert.deepEqual(views.map(v => v.name), real);
   assert.deepEqual(views.map(v => v.rank), [1, 1, 1, 2, 3, 4]);
+  assert.deepEqual(views.map(v => v.n), [3, 1, 2, 4, 5, 6], 'n stays the account number `claude N` picks');
 });
 
 test('an account at the switch threshold does not read "active"', () => {

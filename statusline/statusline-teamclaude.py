@@ -196,7 +196,7 @@ def _from_remote(data):
             if isinstance(gauge, dict) and isinstance(gauge.get("pct"), (int, float)):
                 q[key], q[key + "Reset"] = gauge["pct"] / 100, gauge.get("resetsAt")
         out.append({"name": a.get("name"), "enabled": a.get("enabled") is not False, "priority": a.get("priority"),
-                    "order": a.get("order"), "rank": a.get("rank"), "usable": a.get("state") not in ("limit", "wait", "cool"),
+                    "order": a.get("order"), "rank": a.get("rank"), "usable": a["usable"] if isinstance(a.get("usable"), bool) else a.get("state") not in ("limit", "wait", "cool"),
                     "status": "error" if a.get("state") == "error" else "active", "quota": q,
                     **({"subscription": {"endsAt": a["end"]}} if a.get("end") else {})})
     current = next((a.get("name") for a in accounts if a.get("active")), None)
@@ -425,7 +425,9 @@ def accounts_by_weekly_reset(accounts, now):
     Past or missing resets sort last; an account with no 5h window
     (sessionWindowStated false) has an unknown 5h reset."""
     if accounts and all(isinstance(a.get("order"), int) for a in accounts):
-        return sorted(enumerate(accounts, 1), key=lambda item: (item[1]["order"], item[0]))
+        # `n` (local `status --json`, listed in selection order) is the account number; else the position.
+        numbered = [(a["n"] if isinstance(a.get("n"), int) else i, a) for i, a in enumerate(accounts, 1)]
+        return sorted(numbered, key=lambda item: (item[1]["order"], item[0]))
 
     def future(value):
         reset = _reset_ts(value)
