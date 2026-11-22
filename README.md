@@ -328,6 +328,7 @@ Windows 코드는 따로 된 파일(`scripts/install-win.mjs`, `src/win32*.js`, 
 
 포크 main의 최신판으로 올릴 때는 풀 명령 하나면 된다. 받기 → 로컬 수정 검사 → 요청 0 대기·drain → 백업 → 덮기 → 다시 띄우기 → 확인
 순서로 하고, 확인이 실패하면 백업으로 되돌려 다시 띄운다. 맥(launchd + hc 터미널)·Linux(systemd 사용자 서비스) 같은 명령이다.
+`~/.claude`에 깔린 상태줄 자산(`statusline-*.py`·`teamclaude-selector.sh`·`statusline-autoupdate.sh`)도 함께 맞춘다(손으로 고친 파일은 둔다).
 
 ```sh
 teamclaude update --dry-run     # 할 일만 보기

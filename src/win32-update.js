@@ -10,7 +10,7 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { emit } from './app-json.js';
-import { accountSnapshot, liveStatus, probeModels, quiesce, sameAccounts, sourceHash, statusJson } from './update.js';
+import { accountSnapshot, liveStatus, probeModels, quiesce, sameAccounts, sourceHash, statusJson, syncStatusline } from './update.js';
 import { POOLS, taskExists, taskLifecycle } from './win32.js';
 
 const SELF_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -37,6 +37,11 @@ export async function updateCommand({ pool, configPath, argv }) {
     result = await updateClone({ root: SELF_ROOT, ...opts, pools: taskPools(pool, configPath), say, ops: liveOps(pollMs, say) });
   } catch (err) {
     result = { ok: false, result: 'update_failed', message: err.message };
+  }
+  if (result.ok) {
+    // After an ok result the clone sits at origin/<ref> (a dry run targets it), so that is the status line's target.
+    const commit = (spawnSync('git', ['-C', SELF_ROOT, 'rev-parse', '--verify', '-q', `refs/remotes/origin/${opts.ref}^{commit}`], { encoding: 'utf8' }).stdout ?? '').trim();
+    result.statusline = syncStatusline({ gitDir: SELF_ROOT, commit, dryRun: opts.dryRun, say });
   }
   say(`${result.ok ? '끝' : '실패'}: ${result.message}`);
   if (opts.json) emit(result);

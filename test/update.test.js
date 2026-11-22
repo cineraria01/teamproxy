@@ -5,7 +5,7 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -140,6 +140,18 @@ async function freePort() {
   return port;
 }
 
+// The four status line copies statusline/install.sh puts in ~/.claude, per fork version.
+const STATUSLINE = ['statusline-teamclaude.py', 'statusline-wrapper.py', 'teamclaude-selector.sh', 'statusline-autoupdate.sh'];
+const statuslineFiles = v => Object.fromEntries(STATUSLINE.map(n => [`statusline/${n}`, `# ${n} ${v}\n`]));
+/** A Claude config dir as install.sh left it at fork version `v`, plus the files update must not touch. */
+function installStatusline(dir, v) {
+  mkdirSync(dir, { recursive: true });
+  for (const n of STATUSLINE) writeFileSync(join(dir, n), `# ${n} ${v}\n`, { mode: n === 'teamclaude-selector.sh' ? 0o644 : 0o755 });
+  writeFileSync(join(dir, 'settings.json'), '{\n  "statusLine": {"type": "command"}\n}\n');
+  writeFileSync(join(dir, 'teamclaude-statusline-config.json'), '{"autoUpdate": false}\n');
+}
+const statuslineVersions = dir => STATUSLINE.map(n => readFileSync(join(dir, n), 'utf8').trim().split(' ').pop());
+
 /**
  * Fork: main = A → B; branch `broken` (C, model list 500) and `feature` (F) off B.
  * Clone at ~/src/teamproxy; the teamclaude install starts at A.
@@ -153,9 +165,9 @@ async function makeWorld({ installAt = 'A' } = {}) {
   const c = {};
   c.A = commit(seed, {
     'src/teamclaude.js': fakeProxy({ version: 'A' }), 'src/index.js': '// A\n', 'src/hud/x.py': 'x = 1\n',
-    'package.json': JSON.stringify({ name: 'teamcodex', version: '1.0.0' }),
+    'package.json': JSON.stringify({ name: 'teamcodex', version: '1.0.0' }), ...statuslineFiles('A'),
   }, 'A');
-  c.B = commit(seed, { 'src/teamclaude.js': fakeProxy({ version: 'B' }), 'src/new.js': '// new in B\n' }, 'B');
+  c.B = commit(seed, { 'src/teamclaude.js': fakeProxy({ version: 'B' }), 'src/new.js': '// new in B\n', ...statuslineFiles('B') }, 'B');
   sh(seed, 'git', ['checkout', '-qb', 'broken']);
   c.C = commit(seed, { 'src/teamclaude.js': fakeProxy({ version: 'C', broken: true }) }, 'C');
   sh(seed, 'git', ['checkout', '-q', 'main']);
@@ -207,7 +219,7 @@ function update(w, args, extraEnv = {}, onStderr = () => {}) {
     ...process.env, HOME: w.home, PATH: `${w.bin}:${process.env.PATH}`, TEAMCLAUDE_CONFIG: w.config,
     FAKE_LOG: w.log, FAKE_SYSTEMD: SYSTEMD, FAKE_HC_LIVE: HC_LIVE, TEAMPROXY_UPDATE_POLL_MS: '100', TEAMPROXY_UPDATE_URL: w.origin, ...extraEnv,
   };
-  for (const k of ['XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'TEAMCLAUDE_PROVIDER', 'TEAMCLAUDE_SESSION_SUPERVISED']) delete env[k];
+  for (const k of ['XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'TEAMCLAUDE_PROVIDER', 'TEAMCLAUDE_SESSION_SUPERVISED', 'CLAUDE_CONFIG_DIR']) if (!(k in extraEnv)) delete env[k];
   for (const [k, v] of Object.entries(env)) if (v === undefined) delete env[k];
   return new Promise(resolve => {
     const child = spawn(process.execPath, [CLI, 'update', '--json', ...args], { env });
@@ -490,4 +502,80 @@ test('a backup name already taken in the same second gets a new suffix', async (
   const { result, stderr } = await update(w, []);
   assert.equal(result.installs[0].result, 'updated', stderr);
   assert.equal(version(w.claude), 'B');
+});
+
+test('update also brings the ~/.claude status line copies to the target commit, settings.json untouched', async () => {
+  const w = await makeWorld();
+  const dir = join(w.home, '.claude');
+  installStatusline(dir, 'A');
+  const settings = readFileSync(join(dir, 'settings.json'));
+  const config = readFileSync(join(dir, 'teamclaude-statusline-config.json'));
+  await startServer(w, w.claude);
+  const { status, result, stderr } = await update(w, []);
+  assert.equal(status, 0, stderr);
+  assert.equal(result.installs[0].result, 'updated');
+  assert.equal(result.statusline.result, 'updated');
+  assert.deepEqual([...result.statusline.files].sort(), [...STATUSLINE].sort());
+  assert.deepEqual(statuslineVersions(dir), ['B', 'B', 'B', 'B']);
+  for (const n of STATUSLINE) {
+    assert.equal(statSync(join(dir, n)).mode & 0o777, n === 'teamclaude-selector.sh' ? 0o644 : 0o755, n);
+    assert.equal(readdirSync(dir).filter(f => f.startsWith(`${n}.pre-`)).length, 1, `${n} backed up`);
+  }
+  assert.ok(!readdirSync(dir).some(f => f.includes('.new-')), 'staging renamed into place');
+  assert.equal(readFileSync(join(dir, 'teamclaude-statusline-installed-sha'), 'utf8').trim(), w.c.B);
+  assert.ok(readFileSync(join(dir, 'settings.json')).equals(settings), 'settings.json byte for byte');
+  assert.ok(readFileSync(join(dir, 'teamclaude-statusline-config.json')).equals(config));
+});
+
+test('an up-to-date install still brings stale status line copies up (CLAUDE_CONFIG_DIR honored); a second run is a no-op', async () => {
+  const w = await makeWorld({ installAt: 'B' });
+  const dir = join(w.root, 'claude-config');
+  installStatusline(dir, 'A');
+  await startServer(w, w.claude);
+  let { status, result, stderr } = await update(w, [], { CLAUDE_CONFIG_DIR: dir });
+  assert.equal(status, 0, stderr);
+  assert.equal(result.installs[0].result, 'up_to_date');
+  assert.equal(result.statusline.result, 'updated');
+  assert.deepEqual(statuslineVersions(dir), ['B', 'B', 'B', 'B']);
+  assert.ok(!existsSync(join(w.home, '.claude')), 'the default dir is not created');
+  ({ status, result } = await update(w, [], { CLAUDE_CONFIG_DIR: dir }));
+  assert.equal(status, 0);
+  assert.equal(result.statusline.result, 'up_to_date');
+  assert.equal(readdirSync(dir).filter(f => f.includes('.pre-')).length, 4, 'no new backups');
+});
+
+test('a hand-edited status line file is kept with one notice; the others update and update succeeds', async () => {
+  const w = await makeWorld();
+  const dir = join(w.home, '.claude');
+  installStatusline(dir, 'A');
+  writeFileSync(join(dir, 'teamclaude-selector.sh'), '# my own selector\n');
+  await startServer(w, w.claude);
+  const { status, result, stderr } = await update(w, []);
+  assert.equal(status, 0, stderr);
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.statusline.local, ['teamclaude-selector.sh']);
+  assert.equal(readFileSync(join(dir, 'teamclaude-selector.sh'), 'utf8'), '# my own selector\n');
+  assert.equal(readFileSync(join(dir, 'statusline-teamclaude.py'), 'utf8'), '# statusline-teamclaude.py B\n');
+  assert.equal(stderr.match(/손으로 고친/g)?.length, 1, stderr);
+  assert.ok(!existsSync(join(dir, 'teamclaude-statusline-installed-sha')), 'not marked as the target while a file differs');
+});
+
+test('no status line on the machine: update creates nothing; --dry-run changes no status line file', async () => {
+  const w = await makeWorld();
+  await startServer(w, w.claude);
+  let { status, result } = await update(w, []);
+  assert.equal(status, 0);
+  assert.equal(result.installs[0].result, 'updated');
+  assert.equal(result.statusline.result, 'not_installed');
+  assert.ok(!existsSync(join(w.home, '.claude')));
+
+  const dir = join(w.home, '.claude');
+  installStatusline(dir, 'A');
+  const before = readdirSync(dir).sort();
+  ({ status, result } = await update(w, ['--dry-run']));
+  assert.equal(status, 0);
+  assert.equal(result.statusline.result, 'dry_run');
+  assert.equal(result.statusline.files.length, 4);
+  assert.deepEqual(readdirSync(dir).sort(), before);
+  assert.deepEqual(statuslineVersions(dir), ['A', 'A', 'A', 'A']);
 });

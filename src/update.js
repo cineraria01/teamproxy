@@ -2,12 +2,12 @@
 // main (README "업데이트"). Steps per install: fetch → local-edit check → wait until
 // the pools it serves are idle → back up → replace src/ and package.json →
 // restart → verify, restoring the backup and restarting again when verification
-// fails. App-mode installs (~/.local/share/teamproxy-app) are left to the app. Windows uses
+// fails; then the Claude status line copies in ~/.claude (syncStatusline). App-mode installs (~/.local/share/teamproxy-app) are left to the app. Windows uses
 // src/win32-update.js instead (src/platform.js picks), reusing the exported live-server helpers below.
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
-  copyFileSync, cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync,
+  chmodSync, copyFileSync, cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync,
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -109,7 +109,9 @@ export async function updateCommand({ pool, configPath, argv }) {
       rmSync(stage, { recursive: true, force: true });
     }
     const failed = results.filter(r => FAILURES.has(r.result));
-    return finish(!failed.length, failed.length ? { error: failed[0].result, message: `${failed[0].path} — ${failed[0].result}` } : {});
+    if (failed.length) return finish(false, { error: failed[0].result, message: `${failed[0].path} — ${failed[0].result}` });
+    // Once per machine, after the installs are updated and verified (--all included).
+    return finish(true, { statusline: syncStatusline({ gitDir: repo.dir, commit: repo.commit, dryRun: opts.dryRun, say }) });
   } catch (err) {
     return finish(false, { error: 'update_failed', message: err.message });
   }
@@ -531,12 +533,69 @@ function fileMap(dir, prefix = '', out = new Map()) {
     if (IGNORED.has(e.name) || e.name.endsWith('.pyc')) continue;
     const rel = prefix + e.name;
     if (e.isDirectory()) fileMap(join(dir, e.name), `${rel}/`, out);
-    else if (e.isFile()) {
-      const data = readFileSync(join(dir, e.name));
-      out.set(rel, createHash('sha1').update(`blob ${data.length}\0`).update(data).digest('hex'));
-    }
+    else if (e.isFile()) out.set(rel, blobId(readFileSync(join(dir, e.name))));
   }
   return out;
+}
+
+function blobId(data) {
+  return createHash('sha1').update(`blob ${data.length}\0`).update(data).digest('hex');
+}
+
+// ── Claude status line ──────────────────────────────────────
+
+// The copies statusline/install.sh puts in the Claude config dir, with install.sh's modes.
+const STATUSLINE_ASSETS = { 'statusline-teamclaude.py': 0o755, 'statusline-wrapper.py': 0o755, 'teamclaude-selector.sh': 0o644, 'statusline-autoupdate.sh': 0o755 };
+
+/**
+ * Bring those copies to `commit`'s statusline/ — only on a machine that has the status line, and only files whose
+ * bytes the fork's statusline/ history knows (a hand edit is kept with one notice). settings.json, the shell rc and
+ * teamclaude-statusline-config.json are never touched; nothing here fails the update.
+ */
+export function syncStatusline({ gitDir, commit, dryRun, say }) {
+  const dir = process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude');
+  if (!existsSync(join(dir, 'statusline-teamclaude.py'))) return { result: 'not_installed' };
+  try {
+    const shaFile = join(dir, 'teamclaude-statusline-installed-sha');
+    const installed = readText(shaFile)?.trim();
+    const revs = [commit, 'refs/remotes/origin/main'];
+    if (/^[0-9a-f]{40}$/.test(installed ?? '')
+        && run('git', ['-C', gitDir, 'cat-file', '-e', `${installed}^{commit}`]).status === 0) revs.push(installed);
+    const history = new Set(git(['-C', gitDir, 'rev-list', '--objects', ...revs, '--', 'statusline']).split('\n').map(l => l.split(' ')[0]));
+    const replace = []; const local = [];
+    for (const name of Object.keys(STATUSLINE_ASSETS)) {
+      const want = run('git', ['-C', gitDir, 'cat-file', 'blob', `${commit}:statusline/${name}`], { encoding: 'buffer' });
+      if (want.status !== 0) continue; // an old --ref without this file: leave it
+      let have = null;
+      try { have = readFileSync(join(dir, name)); } catch { /* missing: install it */ }
+      if (have?.equals(want.stdout)) continue;
+      if (have && !history.has(blobId(have))) local.push(name);
+      else replace.push({ name, data: want.stdout });
+    }
+    const short = commit.slice(0, 7);
+    if (local.length) say(`상태줄: 손으로 고친 파일은 그대로 둠 — ${local.map(n => tilde(join(dir, n))).join(', ')}`);
+    const out = { dir: tilde(dir), files: replace.map(f => f.name), ...(local.length ? { local } : {}) };
+    if (dryRun) {
+      if (replace.length) say(`(dry-run) 상태줄: ${out.files.join(', ')}을 ${short}로 바꿉니다`);
+      return { result: replace.length ? 'dry_run' : 'up_to_date', ...out };
+    }
+    const stamp = timestamp();
+    for (const { name, data } of replace) {
+      const path = join(dir, name);
+      if (existsSync(path)) copyFileSync(path, `${path}.pre-${stamp}`);
+      writeFileSync(`${path}.new-${stamp}`, data);
+      chmodSync(`${path}.new-${stamp}`, STATUSLINE_ASSETS[name]);
+      renameSync(`${path}.new-${stamp}`, path);
+      const backups = readdirSync(dir).filter(n => n.startsWith(`${name}.pre-`)).sort();
+      for (const old of backups.slice(0, -2)) rmSync(join(dir, old), { force: true });
+    }
+    if (!local.length && installed !== commit) writeFileSync(shaFile, `${commit}\n`);
+    if (replace.length) say(`상태줄: ${out.files.join(', ')} → ${short} (백업 *.pre-${stamp})`);
+    return { result: replace.length ? 'updated' : 'up_to_date', ...out };
+  } catch (err) {
+    say(`상태줄: 맞추지 못함 — ${err.message}`);
+    return { result: 'failed', dir: tilde(dir), message: err.message };
+  }
 }
 
 function diffMaps(from, to) {
