@@ -3356,6 +3356,30 @@ function isAnthropicModelNotFound(body, model) {
   }
 }
 
+// The Fable/Mythos allowance used up with usage credits off (2026-11-23, Claude
+// Code 2.1.330's own test): 429 + error.details.error_code "credits_required",
+// representative claim absent or "overage". Only for a model on that window;
+// the long-context variant (same code) is about the request size, not the account.
+function isAnthropicCreditsRequired(body, headers, model) {
+  if (modelQuotaLabel(model) == null) return false;
+  const claim = headers.get('anthropic-ratelimit-unified-representative-claim');
+  if (claim != null && claim !== 'overage') return false;
+  try {
+    const error = JSON.parse(body.toString())?.error;
+    return error?.details?.error_code === 'credits_required'
+      && !/long context/i.test(String(error.message ?? ''));
+  } catch {
+    return false;
+  }
+}
+
+// Until the model window's reset when the 429 names one (at most a week), else 6 h.
+function creditsMarkTtlMs(headers, model) {
+  const resetMs = Number(headers.get(`anthropic-ratelimit-unified-${modelQuotaLabel(model)}-reset`)) * 1000;
+  const ttl = resetMs - Date.now();
+  return ttl > 0 && ttl <= 7 * 24 * 60 * 60 * 1000 ? ttl : ANTHROPIC_MODEL_NOT_FOUND_TTL_MS;
+}
+
 function logTimestamp() {
   const d = new Date();
   const pad = (n, w = 2) => String(n).padStart(w, '0');
@@ -3741,6 +3765,17 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
     return candidates.length > 0
       && candidates.every(candidate => accountManager._isModelUnsupported(candidate, ctx.model));
   };
+  // credits_required marks steer traffic to accounts that still serve the
+  // model. Once no account does, ask upstream again (once per request) instead
+  // of answering from the marks: credits may have been turned on since, and the
+  // client must see the real 429 to offer its usage-credits choice.
+  // ponytail: one 429 per marked account per request while the whole pool needs credits.
+  if (ctx.provider === 'anthropic' && !ctx.creditsRewalked && fleetModelQuarantined()) {
+    ctx.creditsRewalked = true;
+    for (const candidate of accountManager.accounts) {
+      if (candidate._creditMarks?.delete(ctx.model)) accountManager.clearModelUnsupported(candidate, ctx.model);
+    }
+  }
   const canUsePreDispatchFallback = () => ctx.provider !== 'codex'
     || fleetModelQuarantined();
 
@@ -4765,6 +4800,32 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
         }
         releaseHeld();
         return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir);
+      }
+
+      // Anthropic credits_required: this account's Fable/Mythos allowance is
+      // used up and usage credits are off. Nothing was generated, so mark the
+      // account for the model and replay on another; with none left the
+      // original 429 passes through (Claude Code shows its credits choice).
+      if (ctx.provider === 'anthropic'
+          && isAnthropicCreditsRequired(responseBody, upstreamRes.headers, ctx.model)) {
+        accountManager.markModelUnsupported(account, ctx.model, creditsMarkTtlMs(upstreamRes.headers, ctx.model));
+        (account._creditMarks ??= new Set()).add(ctx.model);
+        if (logDir) {
+          appendLogSection(`=== RESPONSE 429 — credits_required for ${ctx.model} ===\n${formatHeaders(upstreamRes.headers, metadataOnlyLog)}`);
+          if (!metadataOnlyLog) appendLogSection(formatLogBody('=== RESPONSE BODY', responseBody));
+          flushRequestLog(logDir, reqId, logSections, hooks);
+        }
+        if (res.destroyed) return;
+        // A recovery-pinned request must stay on its account: no replay.
+        if (ctx.preferredAccountUuid == null && retryCount < maxRetries
+            && (hasUsable(ctx.tried429) || hasCapped(ctx.tried429))) {
+          console.log(`[TeamClaude] 429 credits_required for ${ctx.model} on "${account.name}" — marked, switching account`);
+          releaseHeld();
+          return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir);
+        }
+        console.log(`[TeamClaude] 429 credits_required for ${ctx.model} on "${account.name}" — no other account serves it, passing it through`);
+        sendSaved429(res, ctx);
+        return;
       }
 
       // A model-scoped exhaustion must only exclude this account for that model.
