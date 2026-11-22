@@ -37,8 +37,10 @@ teamclaude TUI를 반영한 대시보드입니다. 최상단 `FLEET` 줄은 활�
 
 ### 2026-10-07 장기 토큰(`claude setup-token`) 계정
 
-계정 줄은 Fable 주간 리셋이 이른 순서로 올라오고, Fable 리셋을 모르는 계정은 **주간(`Wk`) 리셋이 이른 순서**로
-그 뒤에 놓입니다 — 프록시가 계정을 고르는 순서와 같습니다. 장기 토큰은 사용량·프로필 조회 권한이 없어서
+계정 줄은 **프록시가 실제로 고르는 순서**(서버가 내려 주는 `order`: 순번 값 → 주간 리셋 빠른 순 → 5h 리셋 → 5h 사용률)로
+놓이고, 순번이 있는 계정은 이름 끝에 대시보드와 같은 배지(`#1`, 같은 값은 같은 번호)가 붙습니다. 앞 숫자는 계정 번호(`claude 2`·
+「2번 꺼줘」에 쓰는 번호)라 순서와 다를 수 있습니다. 한도 임계에 닿아 지금 못 쓰는 계정은 상태 칸이 `limit`입니다
+(2026-11-23; `order`가 없는 옛 프록시면 주간 리셋 빠른 순). 장기 토큰은 사용량·프로필 조회 권한이 없어서
 (`/api/oauth/usage`·`/api/oauth/profile` 403) 그 계정으로 Fable 요청이 지나가기 전까지 `Fbl`이 `-`로, `End`가
 `-`로 보이고 이름은 `lt-1`처럼 나옵니다. `Ses`·`Wk`는 응답 헤더로 정상 표시됩니다.
 
@@ -84,7 +86,7 @@ Claude Code를 재시작하면(또는 새 세션을 열면) 상태줄이 나타�
 
 ## 번호로 계정 선택
 
-계정 번호는 상태줄과 `teamclaude status`에 표시되는 위→아래 순서를 따릅니다:
+계정 번호는 상태줄 각 줄 앞의 숫자(`teamclaude accounts` 순서)입니다. 줄은 프록시가 고르는 순서로 놓이니 위→아래 순서와 다를 수 있습니다:
 
 ```sh
 claude       # 자동 로테이션
@@ -245,7 +247,7 @@ Restart Claude Code (or start a new session) and the status line appears.
 
 ### Numbered account selection
 
-Account numbers follow the top-to-bottom order shown in the status line and `teamclaude status`:
+Account numbers are the number in front of each status-line row (`teamclaude accounts` order). Rows are listed in the order the proxy picks accounts, so the numbers need not run top to bottom:
 
 ```sh
 claude       # automatic rotation

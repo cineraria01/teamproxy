@@ -341,7 +341,11 @@ def render(data, now=None, color=False, width=100, agy=False, grok=False, cursor
                         pool(eligible, "unified5h"), pool(eligible, "unified7d"), "1",
                         third=pool(eligible, "3p") if agy else None))
     indexed = list(enumerate(accounts, 1))
-    indexed.sort(key=lambda item: timestamp((item[1].get("quota") or {}).get("unified7dReset")) or float("inf"))
+    # The proxy's selection order (priority, then the auto order) when it sends one; older proxies: weekly reset.
+    if all(isinstance(a.get("order"), int) for a in accounts):
+        indexed.sort(key=lambda item: item[1]["order"])
+    else:
+        indexed.sort(key=lambda item: timestamp((item[1].get("quota") or {}).get("unified7dReset")) or float("inf"))
     for index, account in indexed:
         quota = account.get("quota") or {}
         current_id = data.get("currentAccountUuid")
@@ -354,7 +358,9 @@ def render(data, now=None, color=False, width=100, agy=False, grok=False, cursor
             until = max((timestamp(v) or 0) for v in account["capacityCooling"].values())
             label = "cool " + remaining(until * 1000, now)
         name = account.get("name") or f"account-{index}"
-        rows.append(row(marker, f"{index}.{name}", account.get("planType"), label,
+        # The dashboard's priority badge (tied priorities share it); the name gives way so it stays visible.
+        badge = f" #{account['rank']}" if isinstance(account.get("rank"), int) else ""
+        rows.append(row(marker, clean(f"{index}.{name}", name_width - len(badge)) + badge, account.get("planType"), label,
                         (quota.get("unified5h"), quota.get("unified5hReset")),
                         (quota.get("unified7d"), quota.get("unified7dReset")),
                         "31" if state == "error" else ("36", "32", "33", "35")[index % 4],

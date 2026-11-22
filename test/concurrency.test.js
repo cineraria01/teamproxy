@@ -235,10 +235,12 @@ test('affinity falls through when the preferred account becomes unavailable', as
   assert.notEqual(a2.index, a1.index, 'must move off the exhausted affined account');
 });
 
-test('affinity holds a connection on its account when the sticky primary moves to a better one', async () => {
-  // reeval ON (1ms) so use-or-lose can move the global primary mid-stream — the
-  // exact case that used to mass-bust the prompt cache. Affinity must shield a
-  // live connection from that move while NEW connections follow the new primary.
+test('affinity moves a connection once when the sticky primary moves to a strictly better one', async () => {
+  // reeval ON (1ms) so use-or-lose can move the global primary mid-stream.
+  // Until 2026-11-23 affinity shielded a live connection from that move, which
+  // also kept connections pinned behind the order for good (tp-priority-order-
+  // truth). Now a home strictly behind the primary moves to it, once: the home
+  // becomes the primary, so the next request stays.
   const now = Date.now();
   const am = new AccountManager(makeAccounts(2), 0.98, 1, 3);
   am.updateQuota(0, { 'anthropic-ratelimit-unified-5h-utilization': '0.1', 'anthropic-ratelimit-unified-5h-reset': String(Math.floor((now + 2 * HOUR) / 1000)) });
@@ -257,9 +259,11 @@ test('affinity holds a connection on its account when the sticky primary moves t
   const fresh = await am.acquireAccount(null, 0, null, {}); am.releaseAccount(fresh.index);
   assert.equal(fresh.index, other, 'a new connection routes to the now-better account');
 
-  // …but the affined connection stays put, keeping its prompt cache warm.
-  const again = await am.acquireAccount(null, 0, null, key);
-  assert.equal(again.index, first.index, 'affinity shields the existing connection from the primary move');
+  // …and so does the affined connection, which is now behind it.
+  const again = await am.acquireAccount(null, 0, null, key); am.releaseAccount(again.index);
+  assert.equal(again.index, other, 'the pinned connection follows the strictly better primary');
+  const stays = await am.acquireAccount(null, 0, null, key);
+  assert.equal(stays.index, other, 'and stays there (home rewritten)');
 });
 
 test('affinity defers to cold-start warm-up so every account still gets measured', async () => {

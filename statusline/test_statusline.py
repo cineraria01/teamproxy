@@ -46,7 +46,16 @@ first, second = remote["accounts"]
 assert first["quota"] == {"unified5h": 0.2, "unified5hReset": "2026-11-19T10:00:00.000Z", "unified7d": 0.45,
                           "unified7dReset": None, "unified7dFable": 0.07, "unified7dFableReset": None}
 assert first["subscription"] == {"endsAt": "2026-12-01T00:00:00.000Z"} and first["status"] == "active"
-assert second == {"name": "b@example.com", "enabled": False, "priority": 1, "status": "error", "quota": {}}
+assert second == {"name": "b@example.com", "enabled": False, "priority": 1, "order": None, "rank": None,
+                  "usable": True, "status": "error", "quota": {}}
+# The remote lists accounts in selection order; numbers stay the remote's `n`, and order/rank/limit carry over.
+ranked = statusline._from_remote({"pool": "claude", "accounts": [
+    {"n": 2, "name": "b", "priority": 1, "order": 1, "rank": 1, "state": "ready"},
+    {"n": 1, "name": "a", "priority": None, "order": 2, "rank": None, "state": "limit"},
+]})
+assert [a["name"] for a in ranked["accounts"]] == ["a", "b"]
+assert ranked["accounts"][0]["usable"] is False and ranked["accounts"][1]["rank"] == 1
+assert [(n, a["name"]) for n, a in statusline.accounts_by_weekly_reset(ranked["accounts"], now)] == [(2, "b"), (1, "a")]
 assert statusline._normalize(remote)["accounts"][1]["disabled"] is True
 local = {"currentAccount": "x", "accounts": [{"name": "x", "quota": {"unified5h": 0.5}}]}
 assert statusline._from_remote(local) is local
@@ -71,6 +80,25 @@ ordered = statusline.accounts_by_weekly_reset([
     {"quota": {"unified7dReset": wk, "unified5hReset": (now - 1) * 1000}},
 ], now)
 assert [number for number, _ in ordered] == [3, 2, 1, 4, 5]
+
+# The proxy says where each account stands (`order`, selectionCompare: priority, then the
+# order above): that order wins, so a priority the weekly reset would ignore is honoured.
+ordered = statusline.accounts_by_weekly_reset([
+    {"order": 3, "priority": 1, "quota": {"unified7dReset": (now + 40) * 1000}},
+    {"order": 1, "priority": 1, "quota": {"unified7dReset": (now + 11) * 1000}},
+    {"order": 2, "priority": 1, "quota": {"unified7dReset": (now + 140) * 1000}},
+    {"order": 4, "priority": None, "quota": {"unified7dReset": (now + 5) * 1000}},
+], now)
+assert [number for number, _ in ordered] == [2, 3, 1, 4]
+
+# Badge: the proxy's rank (tied priorities share it); none for auto accounts.
+assert statusline.rank_badge({"rank": 1}) == " #1"
+assert statusline.rank_badge({"rank": None, "priority": None}) == ""
+
+# Active but not usable now (at the switch threshold): "limit", never "active".
+assert "limit" in statusline.status_cell({"status": "active", "usable": False})
+assert "active" in statusline.status_cell({"status": "active", "usable": True})
+assert "off" in statusline.status_cell({"status": "active", "usable": False, "disabled": True})
 
 # Past or missing weekly resets sort last, keeping number order.
 ordered = statusline.accounts_by_weekly_reset([

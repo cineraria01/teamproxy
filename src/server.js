@@ -86,7 +86,7 @@ import {
   peekConnectFrame,
 } from './cursor.js';
 import { createCursorOpenAI, cursorPoolProblem, isCursorOpenAIPath, stripCursorLane } from './cursor-openai.js';
-import { HUD_HTML, buildTeamproxyStatus, isServeRequest, isTeamproxyPath, parsePriority } from './remote.js';
+import { HUD_HTML, buildTeamproxyStatus, isServeRequest, isTeamproxyPath, parsePriority, tiedWith } from './remote.js';
 
 
 const HOP_BY_HOP_HEADERS = new Set([
@@ -2023,6 +2023,7 @@ export function createProxyServer(accountManager, config, hooks = {}) {
         name: account.name,
         enabled: after ? after.enabled !== false : null,
         priority: after?.priority ?? null,
+        tiedWith: after ? tiedWith(accountManager.accounts, after) : [],
       });
     } catch (err) {
       teamproxyError(res, 500, 'account_action_failed', err.message);

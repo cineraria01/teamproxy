@@ -213,7 +213,8 @@ export function formatRemoteStatus(data, url, now = Date.now()) {
     gauge(a.weekly, now),
     gauge(a.fable, now),
     a.session === null && data.pool === 'claude' ? '-' : gauge(a.session, now),
-    a.priority == null ? '자동' : String(a.priority),
+    // The badge number (tied values share it); an older remote without `rank` shows the raw value.
+    a.priority == null ? '자동' : a.rank != null ? `#${a.rank}` : String(a.priority),
     a.stale ? '오래된 값' : '',
   ]);
   const head = ['', '#', '이름', '상태', '주간', 'Fable', '5시간', '우선', ''];
@@ -248,7 +249,7 @@ export function resolveAccount(accounts, ref) {
 // ── commands ───────────────────────────────────────────────
 
 const HERE = 'teamclaude [Claude 옵션] · teamclaude -- <Claude 하위 명령> · status · accounts · reload · restart · '
-  + 'enable|disable <번호|이름> · priority <번호|이름> <n|auto> · remote use';
+  + 'enable|disable <번호|이름> · priority <번호|이름> <n|top|auto> · remote use';
 
 /** status/accounts/reload/restart/enable/disable/priority and the refusals. Returns the exit code. */
 export async function clientCommand(command, argv, client, { out = console.log, err = console.error, fetchImpl } = {}) {
@@ -272,15 +273,17 @@ export async function clientCommand(command, argv, client, { out = console.log, 
       const raw = argv[2];
       const priority = command === 'priority' ? parsePriority(raw ?? '') : null;
       if (!ref || ref.startsWith('-') || (command === 'priority' && !priority)) {
-        err(`사용법: teamclaude ${command} <번호|이름>${command === 'priority' ? ' <n|auto>' : ''}`);
+        err(`사용법: teamclaude ${command} <번호|이름>${command === 'priority' ? ' <n|top|auto>' : ''}`);
         return 1;
       }
       const account = resolveAccount((await remoteStatus(client, options)).accounts, ref);
-      const body = command === 'priority' ? { priority: priority.clear ? 'auto' : priority.value } : {};
+      const body = command === 'priority'
+        ? { priority: priority.top ? 'top' : priority.clear ? 'auto' : priority.value } : {};
       const r = await remoteCall(client, 'POST', `/teamproxy/accounts/${account.n}/${command}`, body, options);
       const what = command === 'priority' ? (r.priority == null ? '자동 순서' : `우선 ${r.priority}`)
         : r.enabled ? '켬' : '끔';
       out(`원격 풀 전체에 적용: ${r.n ?? account.n}. ${r.name ?? account.name} ${what}`);
+      if (Array.isArray(r.tiedWith) && r.tiedWith.length) out(`  ${r.tiedWith.join(', ')}과 같은 순번 — 그 안에서는 주간 리셋 빠른 순`);
       return 0;
     }
   } catch (e) {

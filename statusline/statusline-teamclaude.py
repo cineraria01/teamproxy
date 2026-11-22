@@ -188,13 +188,15 @@ def _from_remote(data):
     if "pool" not in data or not isinstance(accounts, list) or not all(isinstance(a, dict) and "n" in a for a in accounts):
         return data
     out = []
-    for a in accounts:
+    # The remote lists accounts in selection order (`order`); rows number by position, so rebuild in `n` order.
+    for a in sorted(accounts, key=lambda a: a["n"]):
         q = {}
         for field, key in (("session", "unified5h"), ("weekly", "unified7d"), ("fable", "unified7dFable")):
             gauge = a.get(field)
             if isinstance(gauge, dict) and isinstance(gauge.get("pct"), (int, float)):
                 q[key], q[key + "Reset"] = gauge["pct"] / 100, gauge.get("resetsAt")
         out.append({"name": a.get("name"), "enabled": a.get("enabled") is not False, "priority": a.get("priority"),
+                    "order": a.get("order"), "rank": a.get("rank"), "usable": a.get("state") not in ("limit", "wait", "cool"),
                     "status": "error" if a.get("state") == "error" else "active", "quota": q,
                     **({"subscription": {"endsAt": a["end"]}} if a.get("end") else {})})
     current = next((a.get("name") for a in accounts if a.get("active")), None)
@@ -415,11 +417,16 @@ def _reset_ts(value):
 
 
 def accounts_by_weekly_reset(accounts, now):
-    """Keep account numbers stable, but order rows like the proxy's own
-    use-or-lose pick (`autoCompare`): soonest weekly (7d) reset, then soonest
-    5h reset, then lowest 5h utilization, then account number. Past or missing
-    resets sort last; an account with no 5h window (sessionWindowStated false)
-    has an unknown 5h reset."""
+    """Keep account numbers stable, but order rows the way the proxy picks.
+    A proxy that sends `order` (its selectionCompare: priority, then the auto
+    order) is followed as is — never re-derived here. Without it (an older
+    proxy): the use-or-lose pick (`autoCompare`): soonest weekly (7d) reset,
+    then soonest 5h reset, then lowest 5h utilization, then account number.
+    Past or missing resets sort last; an account with no 5h window
+    (sessionWindowStated false) has an unknown 5h reset."""
+    if accounts and all(isinstance(a.get("order"), int) for a in accounts):
+        return sorted(enumerate(accounts, 1), key=lambda item: (item[1]["order"], item[0]))
+
     def future(value):
         reset = _reset_ts(value)
         return reset if reset is not None and reset > now * 1000 else float("inf")
@@ -597,6 +604,12 @@ def bars_cell(q, now, label_color=None, track=DEFAULT_TRACK, stale=False):
     )
 
 
+def rank_badge(acct):
+    """The dashboard's priority badge (" #1"; tied priorities share it), from the proxy's `rank`."""
+    rank = acct.get("rank")
+    return f" #{rank}" if isinstance(rank, int) else ""
+
+
 def status_cell(acct):
     """Fixed-width status column: rate-limited stop marker first, then
     disabled, then a non-active account state, then the subscription status
@@ -608,6 +621,9 @@ def status_cell(acct):
         return f"{DIM}{'off'.ljust(STATUS_W)}{RESET}"
     if acct.get("status") not in (None, "active"):
         return f"{YELLOW}{str(acct['status'])[:STATUS_W].ljust(STATUS_W)}{RESET}"
+    # The proxy's `usable` (at the switch threshold, cooling …): skipped by selection, so not "active".
+    if acct.get("usable") is False:
+        return f"{YELLOW}{'limit'.ljust(STATUS_W)}{RESET}"
     sub = (acct.get("profile") or {}).get("subscriptionStatus")
     if sub and sub not in ("active", "trialing"):
         return f"{RED}{sub[:STATUS_W].ljust(STATUS_W)}{RESET}"
@@ -679,7 +695,9 @@ def main():
         ))
 
     for account_number, acct in accounts_by_weekly_reset(accounts, now):
-        name = (acct.get("name") or "?")[:NAME_W]
+        # The badge stays visible: the name gives way to it.
+        badge = rank_badge(acct)
+        name = (acct.get("name") or "?")[:NAME_W - len(badge)] + badge
         is_current = (
             account_number == pinned_number
             if pinned_number is not None

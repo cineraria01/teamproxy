@@ -60,7 +60,8 @@ async function fakeRemote({ status = STATUS, reject = null } = {}) {
         const a = status.accounts[Number(m[1]) - 1];
         const parsed = body ? JSON.parse(body) : {};
         return send(200, { ok: true, n: a.n, name: a.name, enabled: m[2] === 'disable' ? false : m[2] === 'enable' ? true : a.enabled,
-          priority: m[2] === 'priority' ? (parsed.priority === 'auto' ? null : parsed.priority) : a.priority });
+          priority: m[2] === 'priority' ? (parsed.priority === 'auto' ? null : parsed.priority === 'top' ? -1 : parsed.priority) : a.priority,
+          tiedWith: parsed.priority === 2 ? ['claude-main'] : [] });
       }
       send(404, { type: 'error', error: { message: 'Unknown teamproxy resource.' } });
     });
@@ -335,6 +336,10 @@ test('client mode: status, accounts --json, reload, restart, enable/disable/prio
     assert.match(disable.stdout, /1\. claude-main 끔/);
     const prio = await cli(['priority', 'work', '2'], box.env);
     assert.match(prio.stdout, /3\. work 우선 2/);
+    assert.match(prio.stdout, /claude-main과 같은 순번 — 그 안에서는 주간 리셋 빠른 순/);
+    const top = await cli(['priority', 'work', 'top'], box.env);
+    assert.match(top.stdout, /3\. work 우선 -1/);
+    assert.doesNotMatch(top.stdout, /같은 순번/);
     const auto = await cli(['priority', 'work', 'auto'], box.env);
     assert.match(auto.stdout, /3\. work 자동 순서/);
     const usage = await cli(['priority', 'work'], box.env);
@@ -347,7 +352,8 @@ test('client mode: status, accounts --json, reload, restart, enable/disable/prio
     assert.deepEqual(posts, [
       '/teamproxy/reload {}', '/teamproxy/reload {}',
       '/teamproxy/accounts/2/enable {}', '/teamproxy/accounts/1/disable {}',
-      '/teamproxy/accounts/3/priority {"priority":2}', '/teamproxy/accounts/3/priority {"priority":"auto"}',
+      '/teamproxy/accounts/3/priority {"priority":2}', '/teamproxy/accounts/3/priority {"priority":"top"}',
+      '/teamproxy/accounts/3/priority {"priority":"auto"}',
     ]);
     assert.ok(remote.seen.every(r => r.key === TOKEN));
     for (const r of [status, json, reload, restart, enable, disable, prio, auto, usage, ambiguous]) noToken(r, 'client command');

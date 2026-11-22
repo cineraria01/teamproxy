@@ -158,6 +158,9 @@ export function buildTeamproxyStatus(snapshot, { pool, version = null, now = Dat
       enabled: a.enabled !== false,
       active: Boolean(snapshot.currentAccount) && a.name === snapshot.currentAccount,
       priority: a.priority ?? null,
+      // Selection order (1 = picked first) and the priority badge number (tied values share it).
+      order: a.order ?? null,
+      rank: a.rank ?? null,
       state: accountState(a, now),
       // grok's rate-limit meter and cursor's included usage ride the footer's first bar too.
       session: q.sessionWindowStated === false ? null : gauge(q.unified5h, q.unified5hReset),
@@ -168,6 +171,8 @@ export function buildTeamproxyStatus(snapshot, { pool, version = null, now = Dat
       stale: a.quotaStale === true,
     };
   });
+  // Listed in selection order (an older snapshot without `order` keeps its own); `n` stays the action number.
+  accounts.sort((x, y) => (x.order ?? Infinity) - (y.order ?? Infinity) || x.n - y.n);
   return {
     pool,
     version,
@@ -177,20 +182,31 @@ export function buildTeamproxyStatus(snapshot, { pool, version = null, now = Dat
   };
 }
 
-// CLI `priority <name> <n|auto>` and POST /teamproxy/accounts/<n>/priority share this.
+// CLI `priority <name> <n|top|auto>` and POST /teamproxy/accounts/<n>/priority share this.
 export function parsePriority(raw) {
   if (raw === 'auto' || raw === 'clear' || raw === 'none' || raw === 'null' || raw === null) return { clear: true };
+  if (raw === 'top') return { top: true };
   const n = Number(raw);
   if (raw === '' || typeof raw === 'boolean' || !Number.isFinite(n)) return null;
   return { clear: false, value: Math.floor(n) };
 }
 
 // The config edit each action makes — the same one `<pool> enable|disable|priority` writes.
-export function applyAccountAction(account, action, priority) {
+// `top` needs the pool's accounts: one below the smallest value any other account has (0 when none has one).
+export function applyAccountAction(account, action, priority, accounts = []) {
   if (action === 'enable') account.enabled = true;
   else if (action === 'disable') account.enabled = false;
   else if (priority.clear) delete account.priority;
-  else account.priority = priority.value;
+  else if (priority.top) {
+    const others = accounts.filter(a => a !== account && Number.isFinite(a.priority)).map(a => a.priority);
+    account.priority = others.length ? Math.min(...others) - 1 : 0;
+  } else account.priority = priority.value;
+}
+
+// Names of the other accounts sharing `account`'s priority value (selection orders them by weekly reset).
+export function tiedWith(accounts, account) {
+  if (!Number.isFinite(account.priority)) return [];
+  return accounts.filter(a => a !== account && a.priority === account.priority).map(a => a.name);
 }
 
 // ── tailscale serve (CLI side) ──────────────────────────────
@@ -273,11 +289,11 @@ function needLogin(){$('login').hidden=false;$('tools').hidden=true;$('list').te
 function act(path,body,done){msg('보내는 중…');call('POST',path,body).then(function(r){return r.json().catch(function(){return{}}).then(function(j){if(r.status===401){needLogin();msg('토큰이 맞지 않습니다.',true);return}if(!r.ok){msg((j.error&&j.error.message)||('실패: HTTP '+r.status),true);return}msg(done);load()})}).catch(function(){msg('연결 실패',true)})}
 function render(d){$('title').textContent='Teamproxy · '+d.pool;$('meta').textContent='요청 '+d.requests.active+'개 · '+new Date(d.updatedAt).toLocaleTimeString('ko-KR')+(d.version?' · '+d.version:'');$('cmd').textContent='team'+d.pool+' remote token';var list=$('list');list.textContent='';
 if(!d.accounts.length){list.appendChild(el('div','card','계정이 없습니다.'))}
-d.accounts.forEach(function(a){var c=el('div','card'),top=el('div','row');top.appendChild(el('span','name',a.n+'. '+(a.name||'-')+(a.tag?' · '+a.tag:'')));var s=el('span','badge'+(a.active?' on':''),(a.active?'선택 · ':'')+(STATE[a.state]||a.state)+(a.priority!=null?' · 우선 '+a.priority:''));top.appendChild(s);c.appendChild(top);
+d.accounts.forEach(function(a){var c=el('div','card'),top=el('div','row');top.appendChild(el('span','name',a.n+'. '+(a.name||'-')+(a.tag?' · '+a.tag:'')));var s=el('span','badge'+(a.active?' on':''),(a.active?'선택 · ':'')+(STATE[a.state]||a.state)+(a.rank!=null?' · 순번 #'+a.rank:''));top.appendChild(s);c.appendChild(top);
 c.appendChild(gauge(d.pool==='grok'?'RL':d.pool==='cursor'?'사용':'5h',a.session));if(d.pool!=='grok'&&d.pool!=='cursor')c.appendChild(gauge('7d',a.weekly));if(d.pool==='claude')c.appendChild(gauge('Fable',a.fable));if(d.pool==='agy')c.appendChild(gauge('3p',a.thirdParty));
 if(a.end)c.appendChild(el('div','dim','구독 끝 '+new Date(a.end).toLocaleDateString('ko-KR')));if(a.stale)c.appendChild(el('div','dim','오래된 값 — 다시 재는 중'));
 var b=el('div','btns'),t=el('button',null,a.enabled?'끄기':'켜기');t.onclick=function(){act('/teamproxy/accounts/'+a.n+'/'+(a.enabled?'disable':'enable'),null,a.name+(a.enabled?' 끔':' 켬'))};b.appendChild(t);
-var p=el('button',null,'우선 1');p.onclick=function(){act('/teamproxy/accounts/'+a.n+'/priority',{priority:1},a.name+' 우선 1')};b.appendChild(p);
+var p=el('button',null,'맨 앞으로');p.onclick=function(){act('/teamproxy/accounts/'+a.n+'/priority',{priority:'top'},a.name+' 맨 앞으로')};b.appendChild(p);
 var q=el('button',null,'자동 순서');q.onclick=function(){act('/teamproxy/accounts/'+a.n+'/priority',{priority:'auto'},a.name+' 자동 순서')};b.appendChild(q);c.appendChild(b);list.appendChild(c)})}
 function load(){if(!token()){needLogin();return}call('GET','/teamproxy/status').then(function(r){if(r.status===401){needLogin();msg('토큰이 맞지 않습니다.',true);return}if(!r.ok){msg('상태를 못 읽었습니다: HTTP '+r.status,true);return}return r.json().then(function(d){$('login').hidden=true;$('tools').hidden=false;render(d)})}).catch(function(){msg('연결 실패 — Tailscale이 켜져 있는지 보세요.',true)})}
 $('save').onclick=function(){setToken($('token').value.trim());$('token').value='';msg('');load()};

@@ -99,18 +99,30 @@ test('with a server: usable flags, live-applied changes, status counts', async (
 
   assert.deepEqual(await json(['disable', 'api-1', '--json']), { ok: true, account: 'api-1', enabled: false, applied: 'live' });
   assert.equal(readConfig().accounts[0].enabled, false);
+  // Listed in selection order (main has priority 2, so it comes first): look api-1 up by name.
+  const api1 = s => s.accounts.find(a => a.name === 'api-1');
   let status = await json(['status', '--json']);
-  for (let i = 0; i < 50 && status.accounts[0].usable; i += 1) { // the SIGHUP sync is asynchronous
+  for (let i = 0; i < 50 && api1(status).usable; i += 1) { // the SIGHUP sync is asynchronous
     await new Promise(r => setTimeout(r, 100));
     status = await json(['status', '--json']);
   }
-  assert.equal(status.accounts[0].enabled, false);
-  assert.equal(status.accounts[0].usable, false);
+  assert.deepEqual(status.accounts.map(a => a.name), ['main', 'api-1']);
+  assert.equal(api1(status).enabled, false);
+  assert.equal(api1(status).usable, false);
   assert.equal(status.totalCount, 2);
   assert.equal(status.port, t.port);
 
   assert.equal((await json(['enable', 'api-1', '--json'])).enabled, true);
-  assert.deepEqual(await json(['priority', 'api-1', '5', '--json']), { ok: true, account: 'api-1', priority: 5, applied: 'live' });
+  assert.deepEqual(await json(['priority', 'api-1', '5', '--json']), { ok: true, account: 'api-1', priority: 5, tiedWith: [], applied: 'live' });
+  // `main` has priority 2: giving api-1 the same value reports the tie; `top` goes ahead of it.
+  assert.deepEqual((await json(['priority', 'api-1', '2', '--json'])).tiedWith, ['main']);
+  assert.deepEqual(await json(['priority', 'api-1', 'top', '--json']), { ok: true, account: 'api-1', priority: 1, tiedWith: [], applied: 'live' });
+  let ordered = await json(['status', '--json']);
+  for (let i = 0; i < 50 && ordered.accounts[0].name !== 'api-1'; i += 1) {
+    await new Promise(r => setTimeout(r, 100));
+    ordered = await json(['status', '--json']);
+  }
+  assert.deepEqual(ordered.accounts.map(a => [a.name, a.order, a.rank]), [['api-1', 1, 1], ['main', 2, 2]]);
   assert.equal((await json(['priority', 'api-1', 'auto', '--json'])).priority, null);
   assert.equal(readConfig().accounts[0].priority, undefined);
   assert.equal((await json(['remove', 'api-1', '--json'])).applied, 'live');

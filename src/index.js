@@ -117,7 +117,7 @@ import { hasProcessTools, serviceLifecycle, serviceStart, unverifiedServerHint, 
 import { quiesce } from './update.js';
 import {
   SERVE_HEADERS, applyAccountAction, failureDelayMs, isCrossSite, isLoopbackHost, isServeRequest, isTeamproxyPath, newRemoteToken, parsePriority, presentedKeys,
-  remotePort, remoteVerdict, selfFromStatus, serveArgs, serveState, tailscaleBin, tokenMatches,
+  remotePort, remoteVerdict, selfFromStatus, serveArgs, serveState, tailscaleBin, tiedWith, tokenMatches,
 } from './remote.js';
 
 const SUPERVISED_WORKER_ENV = 'TEAMCLAUDE_SUPERVISED_WORKER';
@@ -1916,7 +1916,7 @@ async function proxyWorkerCommand() {
     let found = false;
     await atomicConfigUpdate(cfg => {
       const acct = cfg.accounts.find(a => a.name === name);
-      if (acct) { found = true; applyAccountAction(acct, action, priority); }
+      if (acct) { found = true; applyAccountAction(acct, action, priority, cfg.accounts); }
     });
     if (found) await liveSync();
     return found;
@@ -2921,7 +2921,7 @@ async function machineCommand() {
     }
   }
 
-  if (!name) machineFail('usage', `Usage: ${cliName()} ${command} <account-name>${command === 'priority' ? ' <number|auto>' : ''} --json`);
+  if (!name) machineFail('usage', `Usage: ${cliName()} ${command} <account-name>${command === 'priority' ? ' <number|top|auto>' : ''} --json`);
   let found = false;
   let result = {};
   let removed = null;
@@ -2931,8 +2931,11 @@ async function machineCommand() {
     update = acct => { applyAccountAction(acct, command); result = { enabled }; };
   } else if (command === 'priority') {
     const priority = rawPriority === undefined ? null : parsePriority(rawPriority);
-    if (!priority) machineFail('usage', 'priority needs a number or "auto"');
-    update = acct => { applyAccountAction(acct, 'priority', priority); result = { priority: priority.clear ? null : priority.value }; };
+    if (!priority) machineFail('usage', 'priority needs a number, "top" or "auto"');
+    update = (acct, all) => {
+      applyAccountAction(acct, 'priority', priority, all);
+      result = { priority: acct.priority ?? null, tiedWith: tiedWith(all, acct) };
+    };
   }
   const saved = await atomicConfigUpdate(cfg => {
     const idx = cfg.accounts.findIndex(a => a.name === name);
@@ -2942,7 +2945,7 @@ async function machineCommand() {
       removed = { ...cfg.accounts[idx], provider: cfg.accounts[idx].provider || cfg.provider };
       cfg.accounts.splice(idx, 1);
     } else {
-      update(cfg.accounts[idx]);
+      update(cfg.accounts[idx], cfg.accounts);
     }
   });
   if (!found) machineFail('account_not_found', `Account "${name}" not found`);
@@ -3628,7 +3631,9 @@ async function statusCommand() {
     }
     console.log(`Switch at:      ${(data.switchThreshold * 100).toFixed(0)}% usage\n`);
 
-    for (const acct of data.accounts) {
+    // Selection order (an older server without `order` keeps its array order).
+    const listed = [...data.accounts].sort((x, y) => (x.order ?? Infinity) - (y.order ?? Infinity));
+    for (const acct of listed) {
       const q = acct.quota;
       const current = acct.name === data.currentAccount ? ' *' : '';
 
@@ -3636,10 +3641,17 @@ async function statusCommand() {
       console.log(`  ${acct.name} (${acct.type})${current}${disabledTag}`);
       const reasonTag = acct.status === 'error' && ERROR_REASON_LABELS[acct.errorReason]
         ? ` [${ERROR_REASON_LABELS[acct.errorReason]}]` : '';
-      console.log(`    Status:   ${acct.status}${reasonTag}${acct.enabled === false ? ' (disabled — out of rotation)' : ''}`);
+      // `active` but not usable now (at the switch threshold, throttled, cooling): say so.
+      const state = acct.status === 'active' && acct.enabled !== false && acct.usable === false
+        ? 'limit (not usable now)' : acct.status;
+      console.log(`    Status:   ${state}${reasonTag}${acct.enabled === false ? ' (disabled — out of rotation)' : ''}`);
       const subscriptionTag = subscriptionDisplay(acct.subscription);
       if (subscriptionTag) console.log(`    Subscription: ${subscriptionTag}`);
-      if (acct.priority != null) console.log(`    Priority: ${acct.priority} (lower = preferred)`);
+      if (acct.priority != null) {
+        const rank = acct.rank != null ? `#${acct.rank}, ` : '';
+        const tied = data.accounts.filter(o => o !== acct && o.priority === acct.priority).length;
+        console.log(`    Priority: ${acct.priority} (${rank}lower = preferred${tied ? `; shared with ${tied} other${tied > 1 ? 's' : ''}, weekly reset soonest first` : ''})`);
+      }
       if (acct.maxConcurrent != null) {
         console.log(`    In flight: ${acct.inflight ?? 0}/${acct.maxConcurrent} concurrent`);
       }
@@ -4158,22 +4170,31 @@ async function setPriorityCommand() {
   const name = args[1];
   const raw = args[2];
   if (!name || raw === undefined) {
-    console.error(`Usage: ${cliName()} priority <account-name> <number|auto>`);
-    console.error('  Lower number = preferred first. Use "auto" (or "clear") to return the');
-    console.error('  account to automatic ordering: weekly reset soonest is drained first.');
+    console.error(`Usage: ${cliName()} priority <account-name> <number|top|auto>`);
+    console.error('  Lower number = preferred first. "top" puts the account ahead of every other');
+    console.error('  (one below the smallest priority set). Accounts sharing a number are used');
+    console.error('  weekly reset soonest first. Use "auto" (or "clear") to return the account to');
+    console.error('  automatic ordering: weekly reset soonest is drained first.');
     process.exit(1);
   }
   const priority = parsePriority(raw);
-  if (!priority) { console.error(`Invalid priority "${raw}" — expected a number or "auto"`); process.exit(1); }
+  if (!priority) { console.error(`Invalid priority "${raw}" — expected a number, "top" or "auto"`); process.exit(1); }
   let found = false;
+  let value = null;
+  let ties = [];
   const config = await atomicConfigUpdate(cfg => {
     const acct = cfg.accounts.find(a => a.name === name);
-    if (acct) { found = true; applyAccountAction(acct, 'priority', priority); }
+    if (!acct) return;
+    found = true;
+    applyAccountAction(acct, 'priority', priority, cfg.accounts);
+    value = acct.priority ?? null;
+    ties = tiedWith(cfg.accounts, acct);
   });
   if (!found) { console.error(`Account "${name}" not found`); process.exit(1); }
   console.log(priority.clear
     ? `Set "${name}" to auto (use-or-lose ordering: weekly reset soonest first)`
-    : `Set priority of "${name}" to ${priority.value} (lower = preferred first)`);
+    : `Set priority of "${name}" to ${value} (lower = preferred first${priority.top ? '; ahead of every other account' : ''})`);
+  if (ties.length) console.log(`  ${ties.map(t => `"${t}"`).join(', ')}과 같은 순번 — 그 안에서는 주간 리셋 빠른 순`);
   await noteRunningServerReload(config);
 }
 
@@ -4254,7 +4275,7 @@ Commands:
   remove <name>       Remove an account (its Google grant is not revoked)
   disable <name>      Disable an account
   enable <name>       Re-enable an account
-  priority <name> <n> Set selection priority ("auto" clears it)
+  priority <name> <n> Set selection priority ("top" = ahead of all, "auto" clears it)
   update [--all]      Update this pool's install to the fork's latest main (--dry-run, --ref, --no-restart, --wait SEC)
   remote on|off|status|token [--rotate]  Phone/remote access through tailscale serve (tailnet only)
   help                Show this help
@@ -4292,7 +4313,7 @@ Commands:
   remove <name>       Remove an account (its xAI grant is not revoked)
   disable <name>      Disable an account
   enable <name>       Re-enable an account
-  priority <name> <n> Set selection priority ("auto" clears it)
+  priority <name> <n> Set selection priority ("top" = ahead of all, "auto" clears it)
   update [--all]      Update this pool's install to the fork's latest main (--dry-run, --ref, --no-restart, --wait SEC)
   remote on|off|status|token [--rotate]  Phone/remote access through tailscale serve (tailnet only)
   help                Show this help
@@ -4330,7 +4351,7 @@ Commands:
   remove <name>       Remove an account (its Cursor session is not revoked)
   disable <name>      Disable an account
   enable <name>       Re-enable an account
-  priority <name> <n> Set selection priority ("auto" clears it)
+  priority <name> <n> Set selection priority ("top" = ahead of all, "auto" clears it)
   update [--all]      Update this pool's install to the fork's latest main (--dry-run, --ref, --no-restart, --wait SEC)
   remote on|off|status|token [--rotate]  Phone/remote access through tailscale serve (tailnet only)
   help                Show this help
@@ -4371,7 +4392,7 @@ Commands:
   remove <name>       Remove an account
   disable <name>      Disable an account
   enable <name>       Re-enable an account
-  priority <name> <n> Set selection priority ("auto" clears it)
+  priority <name> <n> Set selection priority ("top" = ahead of all, "auto" clears it)
   api <path>          Call a ChatGPT backend endpoint with one account
   install-claude-wrapper   Install the transparent Claude launcher
   uninstall-claude-wrapper Remove it and restore the prior launchers
@@ -4412,8 +4433,10 @@ Commands:
   remove <name>       Remove an account
   disable <name>      Disable an account (excluded from rotation)
   enable <name>       Re-enable a disabled account
-  priority <name> <n> Set selection priority (lower = preferred; "auto" to return
-                      to automatic ordering — weekly reset soonest drained first)
+  priority <name> <n> Set selection priority (lower = preferred; accounts sharing
+                      a number go weekly reset soonest first; "top" = ahead of
+                      every other; "auto" to return to automatic ordering —
+                      weekly reset soonest drained first)
   subscription <name> <disabled|ok>
                       Mark an account's Claude subscription lapsed (kept out of
                       rotation, survives restarts) or clear the mark

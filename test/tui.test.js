@@ -285,7 +285,7 @@ test('a live display reorder cannot retarget a pending delete (cursor anchors th
 
 // ── normalization of legacy / duplicate priority values ─────────────────────
 
-test('duplicate / legacy priority values render as distinct positions and normalize on a move', async () => {
+test('duplicate / legacy priority values share a badge and normalize on a move', async () => {
   const am = new AccountManager([
     apiFixture('a0', { priority: 1 }),
     apiFixture('a1', { priority: 0 }),
@@ -294,11 +294,12 @@ test('duplicate / legacy priority values render as distinct positions and normal
   const config = { accounts: am.accounts.map(a => ({ name: a.name, priority: a.priority })) };
   const tui = new TUI({ accountManager: am, config, saveConfig: async () => {}, syncAccounts: async () => 0, onQuit: () => {} });
 
-  // Even with duplicate raw values, the badge shows distinct positions #1..#3.
-  assert.deepEqual(tui._displayList().map(a => a.name), ['a1', 'a0', 'a2'], 'sorted by (priority, index)');
+  // Duplicate raw values share a badge (#1 #2 #2): selection treats them as one
+  // rank and picks between them by the auto order (here a full tie → array order).
+  assert.deepEqual(tui._displayList().map(a => a.name), ['a1', 'a0', 'a2'], 'sorted by (priority, auto order)');
   assert.equal(tui._rankOf(am.accounts[1]), 1);
   assert.equal(tui._rankOf(am.accounts[0]), 2);
-  assert.equal(tui._rankOf(am.accounts[2]), 3);
+  assert.equal(tui._rankOf(am.accounts[2]), 2);
 
   // A move renumbers everyone to contiguous values (no more duplicates).
   tui._moveOrder(am.accounts[2], -1); // a2 up one (swap with a0)

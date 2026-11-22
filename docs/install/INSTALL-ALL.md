@@ -604,17 +604,20 @@ teamclaude remote off         # 원격 요청 거절 + serve 끔
 
 1. 아이폰에 **Tailscale 앱**을 깔고 프록시 PC와 **같은 계정**으로 로그인한다(둘 다 로그인돼 있어야 한다).
 2. 사파리에서 `https://<기계>.<tailnet>.ts.net:8456/teamproxy/hud`를 연다. 처음 한 번 토큰을 넣으면 그 브라우저에만
-   저장된다. 계정마다 5h·7d·Fable 막대, 상태, 켜기·끄기·우선 1·자동 순서 단추, 「사용량 다시 불러오기」가 있고
+   저장된다. 계정은 프록시가 고르는 차례로 놓이고(순번 배지 `#n`, 같은 값은 같은 번호), 계정마다 5h·7d·Fable 막대, 상태,
+   켜기·끄기·맨 앞으로(`priority top`)·자동 순서 단추, 「사용량 다시 불러오기」가 있고
    10초마다 새로 고친다(= `<풀> enable|disable|priority|reload`). 공유 → 홈 화면에 추가로 앱처럼 쓸 수 있다.
 3. **API 주소와 키를 바꿀 수 있는 앱**(Anthropic·OpenAI 호환 클라이언트, 셀비 「원격 프록시」)은 주소에
    `https://<기계>.<tailnet>.ts.net:8456`(Codex 풀은 `:8457`), 키 칸에 토큰을 넣는다. `http://` 평문 주소는 쓰지 않는다.
    원격 `/byok`(셀비 「원격 프록시」의 Claude 글 AI)는 **이 기계 BYOK가 켜져 있어야 한다**(설정 `byok.enabled`·`byok.apiKey` 뒤 `teamclaude restart`). 토큰만 보내면 프록시가 BYOK 키를 넣어 주고, 꺼져 있으면 409 `byok_off`.
 
 자료 API: `GET /teamproxy/status`(토큰. 로컬은 `proxy.apiKey`도 된다) — `{pool, version, accounts:[{n, name, tag, enabled, active, priority,
-state, session, weekly, fable, thirdParty, end, stale}], requests:{active}, updatedAt}`. 막대는 `{pct, resetsAt}`이고
+order, rank, state, session, weekly, fable, thirdParty, end, stale}], requests:{active}, updatedAt}`. `accounts`는 프록시가 고르는
+차례(`order`, 1이 먼저)로 놓이고 `rank`는 순번 배지 번호(같은 값은 같은 번호, 순번 없으면 `null`)다. 막대는 `{pct, resetsAt}`이고
 풀에 없는 칸은 `null`(grok·cursor는 `session` 하나, Fable은 Claude만, `thirdParty`는 agy의 Claude/GPT 묶음,
 `end`는 기록된 구독 끝 날짜). 동작: `POST /teamproxy/accounts/<n>/enable|disable`,
-`POST /teamproxy/accounts/<n>/priority` 본문 `{"priority": 1}` 또는 `{"priority": "auto"}`, `POST /teamproxy/reload`
+`POST /teamproxy/accounts/<n>/priority` 본문 `{"priority": 1}`·`{"priority": "top"}`(다른 모든 계정 앞) 또는 `{"priority": "auto"}`
+(응답 `tiedWith`는 같은 값을 가진 다른 계정 이름), `POST /teamproxy/reload`
 (로컬에서도 `proxy.apiKey`나 토큰이 필요하다. 키가 하나도 없는 설정에서만 로컬은 키 없이 된다). `<n>`은 `<풀> accounts`의 번호다.
 
 ### 9-3. Ovis 탭으로 하단 표시줄 보기
@@ -658,7 +661,7 @@ teamclaude remote use --off    # 끄기 = 되돌리기 (설정의 client 칸을 
 - 쓰기: `teamclaude`(대화형) · `teamclaude -p "…"`·`--model …` 등 Claude 옵션 · `teamclaude -- mcp list`(Claude 하위 명령).
   승인 생략(`--dangerously-skip-permissions`)은 로컬 풀과 같은 규칙으로 붙는다.
 - 관리(원격 풀 전체에 적용): `status`·`accounts`(원격 표: 번호·이름·상태·주간·Fable·5시간·우선·`*` 지금 계정·처리 중 요청,
-  `--json`은 원격 응답 그대로) · `reload` · `enable|disable <번호|이름>` · `priority <번호|이름> <n|auto>`(이름은 앞부분만
+  `--json`은 원격 응답 그대로) · `reload` · `enable|disable <번호|이름>` · `priority <번호|이름> <n|top|auto>`(이름은 앞부분만
   써도 하나로 정해지면 된다) · `restart` = 이 기계에 서버가 없으니 원격 reload로 대신한다(원격 풀 재시작은 원격 API에 없고,
   하면 그 기계 세션이 모두 끊긴다).
 - 여기서 못 하는 것(`login`·`logout`·`import`·`remove`·`update`·`server`·`stop`·`env`·`remote on|off|token` …)은 한국어 안내와

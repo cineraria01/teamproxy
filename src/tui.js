@@ -783,31 +783,24 @@ export class TUI {
   // use-or-lose (soonest reset, then least used). So pinning a few accounts to an
   // explicit order leaves the rest on the auto rotation.
 
-  /** Ranked accounts (priority set), in order: priority asc, then array index. */
+  /** Ranked accounts (priority set), in the order selection really uses them. */
   _rankedSorted() {
-    return this.am.accounts
-      .filter(a => a.priority != null)
-      .sort((a, b) => (a.priority - b.priority) || (a.index - b.index));
+    return this._displayList().filter(a => a.priority != null);
   }
 
   /**
-   * Display order: ranked accounts first (in rank order), then unranked in
-   * their ACTUAL automatic drain order (weekly reset soonest first — the same
-   * comparator selection uses), so the list shows what "auto" will do next.
-   * autoCompare returns 0 on ties and Array.sort is stable, so accounts with
-   * no quota data keep their array order (the previous display behavior).
+   * Display order = selection order (AccountManager.selectionCompare): ranked
+   * accounts first, accounts sharing a priority value — and the unranked ones —
+   * in their automatic drain order (weekly reset soonest first). Full ties keep
+   * array order (stable sort).
    */
   _displayList() {
-    const ranked = this._rankedSorted();
-    const set = new Set(ranked);
-    const auto = this.am.accounts.filter(a => !set.has(a)).sort((a, b) => this.am.autoCompare(a, b));
-    return [...ranked, ...auto];
+    return this.am.selectionOrder();
   }
 
-  /** 1-based rank position among the ranked accounts, or null if unranked. */
+  /** Badge number (#1 = most preferred; tied priorities share it), or null if unranked. */
   _rankOf(account) {
-    if (account.priority == null) return null;
-    return this._rankedSorted().indexOf(account) + 1;
+    return this.am.orderRank(account);
   }
 
   /**
@@ -1044,7 +1037,10 @@ export class TUI {
         status = capacityStatus(a);
       } else {
         switch (a.status) {
-          case 'active':    status = isCur ? green('active') : 'active'; break;
+          // Not usable now (at the switch threshold, or otherwise out — the
+          // same `usable` status JSON reports): never "active". The read-only
+          // view of that check: drawing must not sweep or log.
+          case 'active':    status = !this.am.isUsableView(a) ? yellow('limit') : isCur ? green('active') : 'active'; break;
           case 'throttled': status = yellow('throttled'); break;
           case 'exhausted': status = red('exhausted'); break;
           case 'error':     status = red('error'); break;

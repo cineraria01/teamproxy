@@ -32,6 +32,14 @@ def check():
     data = {"accounts": accounts, "currentAccountUuid": "a", "switchThreshold": 0.98}
     output = "\n".join(render(data, now=now))
     assert "40%" in output and "> 1.one" in output and "off" in output
+    # The proxy's selection order (`order`) and badge (`rank`) win over the weekly-reset sort.
+    ranked = copy.deepcopy(data)
+    ranked["accounts"][0].update(order=2, rank=None)
+    ranked["accounts"][1].update(order=1, rank=1, priority=1)
+    ranked["accounts"][2].update(order=3, rank=None)
+    lines = render(ranked, now=now)
+    assert [i for i, line in enumerate(lines) if "2.two" in line] < [i for i, line in enumerate(lines) if "1.one" in line]
+    assert any("2.two #1" in line for line in lines)
     assert "-" in bar(None, None, now) and "0%" in bar(0, None, now)
     assert "nan" not in bar(float("nan"), None, now)
     assert pool([accounts[0], {"quota": {}}], "unified7d")[0] == 0.8

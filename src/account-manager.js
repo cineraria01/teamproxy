@@ -291,6 +291,11 @@ export class AccountManager {
 
     if (!this._isAvailable(current, model)) {
       const best = this._selectBest(null, model);
+      // Unusable for this model only (unsupported, its weekly window, its
+      // capacity cooldown): route just this request; the pool's primary stays,
+      // so one Mythos request cannot move every Opus request (and the
+      // connections made meanwhile) behind it.
+      if (model && this._isAvailable(current)) return best;
       if (best) {
         if (best.index !== this.currentIndex) {
           console.log(`[TeamClaude] Switched to account "${best.name}" (current unavailable)`);
@@ -496,6 +501,23 @@ export class AccountManager {
       // affinity engages normally.
       if (a && this.accounts[a.index] === a && this._isMeasured(a) && this._isAvailable(a, model)
           && this._hasCapacity(a) && !(exclude && exclude.has(a))) {
+        // A home strictly behind the pool's primary in the selection order (a
+        // priority change, a front account back from its reset, a connection
+        // made during a short spill) moves to it — once: the home becomes the
+        // primary, and the primary itself changes only on re-evaluation or a
+        // preference change. A tie, a full primary, one that cannot serve this
+        // model or is excluded keeps the home (cache locality). agy, grok and
+        // cursor never move: their accounts hold server-side session state.
+        const primary = ['agy', 'grok', 'cursor'].includes(a.provider) ? null
+          : this.getActiveAccount(null, model);
+        if (primary && primary !== a && primary === this.accounts[this.currentIndex]
+            && this._isAvailable(primary, model) && this._hasCapacity(primary)
+            && !(exclude && exclude.has(primary)) && this.selectionCompare(primary, a, model) < 0) {
+          console.log(`[TeamClaude] Connection moved from "${a.name}" to "${primary.name}" (ahead in the selection order)`);
+          this._affinity.set(affinityKey, primary);
+          primary.inflight++;
+          return primary;
+        }
         a.inflight++;
         return a;
       }
@@ -716,12 +738,7 @@ export class AccountManager {
     const eligible = this.accounts.filter(a => this._isAvailable(a, model) && !has(a));
     if (eligible.length === 0) return exclude ? null : this._recoverSoonest(model);
 
-    eligible.sort((a, b) => {
-      const pa = this._priority(a);
-      const pb = this._priority(b);
-      if (pa !== pb) return pa - pb;                                     // explicit priority first (lower = preferred)
-      return this.autoCompare(a, b, model);                              // then the automatic use-or-lose order
-    });
+    eligible.sort((a, b) => this.selectionCompare(a, b, model));
 
     // Accounts tied for the best rank (notably all-unknown at cold start, or all
     // sharing one priority) are load-balanced round-robin instead of always
@@ -751,6 +768,36 @@ export class AccountManager {
    */
   _priority(account) {
     return Number.isFinite(account.priority) ? account.priority : Infinity;
+  }
+
+  /**
+   * THE selection order: explicit priority (lower first), then the automatic
+   * use-or-lose order. `_selectBest`, `_strictlyPrefer`, the TUI and every
+   * status surface (via `order`/`rank` in getStatus) use this one comparator,
+   * so the order a screen shows is the order the proxy picks in. Accounts that
+   * share a priority value are ordered among themselves by autoCompare.
+   */
+  selectionCompare(a, b, model = null) {
+    const pa = this._priority(a);
+    const pb = this._priority(b);
+    if (pa !== pb) return pa - pb;
+    return this.autoCompare(a, b, model);
+  }
+
+  /** Every account in selection order (stable: full ties keep array order). */
+  selectionOrder(model = null) {
+    return [...this.accounts].sort((a, b) => this.selectionCompare(a, b, model));
+  }
+
+  /**
+   * Badge number of an account's priority: 1 for the smallest value set on any
+   * account, 2 for the next distinct value, … — accounts sharing a value share
+   * the number. null when the account has no priority (auto order).
+   */
+  orderRank(account) {
+    if (!Number.isFinite(account.priority)) return null;
+    const values = new Set(this.accounts.map(a => a.priority).filter(Number.isFinite));
+    return [...values].filter(v => v < account.priority).length + 1;
   }
 
   /**
@@ -2283,13 +2330,7 @@ export class AccountManager {
    * when they rank equal (a tie).
    */
   _strictlyPrefer(a, b) {
-    const pa = this._priority(a), pb = this._priority(b);
-    if (pa !== pb) return pa < pb;
-    const wa = this._weeklyResetTime(a), wb = this._weeklyResetTime(b);
-    if (wa !== wb) return wa < wb;
-    const ra = this._sessionResetTime(a), rb = this._sessionResetTime(b);
-    if (ra !== rb) return ra < rb;
-    return this._sessionUtilization(a) < this._sessionUtilization(b);
+    return this.selectionCompare(a, b) < 0;
   }
 
   /**
@@ -2393,9 +2434,35 @@ export class AccountManager {
   }
 
   /**
+   * `_isUsableNow` without the expired-window sweep: reads only, logs nothing.
+   * The TUI paints it every frame and redraws on every log line, and the sweep
+   * logs before it clears (see isQuotaStale). A window past its reset counts as
+   * already swept. test/priority-order-truth.test.js keeps the two equal.
+   */
+  isUsableView(account) {
+    const now = Date.now();
+    const q = account.quota;
+    const over = used => used != null && used >= this.switchThreshold;
+    const live = reset => !(reset && now >= new Date(reset).getTime());
+    const used = (left, of) => (left != null && of != null ? 1 - left / of : null);
+    const near = account.provider === 'agy' ? this._isAgyGroupNear(account, agyModelGroup('gemini'), now)
+      : account.provider === 'grok' || account.provider === 'cursor' ? false
+        : (over(q.unified5h) && live(q.unified5hReset) && q.sessionWindowStated !== false)
+          || (over(q.unified7d) && live(q.unified7dReset))
+          || (over(used(q.tokensRemaining, q.tokensLimit)) && live(q.tokensReset || q.resetsAt))
+          || (over(used(q.requestsRemaining, q.requestsLimit)) && live(q.requestsReset || q.resetsAt));
+    return account.enabled !== false
+      && account.status === 'active'
+      && !(account.rateLimitedUntil != null && now < account.rateLimitedUntil)
+      && !this._isCapacityCooling(account)
+      && !near;
+  }
+
+  /**
    * Return a status summary of all accounts (safe to expose, no credentials).
    */
   getStatus({ includeIdentity = false } = {}) {
+    const order = new Map(this.selectionOrder().map((a, i) => [a, i + 1]));
     const accounts = this.accounts.map(a => ({
       ...(includeIdentity ? { name: a.name } : {}),
       ...(includeIdentity ? { accountUuid: a.accountUuid || null } : {}),
@@ -2417,6 +2484,10 @@ export class AccountManager {
       quotaStale: this.isQuotaStale(a),
       enabled: a.enabled !== false,
       priority: a.priority ?? null,
+      // Where selection puts this account (1 = picked first, selectionCompare)
+      // and its priority badge number (tied values share it; null = auto).
+      order: order.get(a),
+      rank: this.orderRank(a),
       // Deep-copy the nested modelWeekly map — the shallow quota spread would
       // otherwise hand callers a live reference into account state.
       quota: {

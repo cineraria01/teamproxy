@@ -107,7 +107,7 @@ test('status JSON: claude has every cell, other pools null where the footer has 
   assert.equal(claude.updatedAt, '2026-11-13T00:00:00.000Z');
   const [a1, a2] = claude.accounts;
   assert.deepEqual(a1, {
-    n: 1, name: 'a1', tag: 'pro', enabled: true, active: true, priority: 1, state: 'busy',
+    n: 1, name: 'a1', tag: 'pro', enabled: true, active: true, priority: 1, order: null, rank: null, state: 'busy',
     session: { pct: 0, resetsAt: '2026-11-13T01:00:00.000Z' },
     weekly: { pct: 90, resetsAt: '2026-11-15T00:00:00.000Z' },
     fable: { pct: 38, resetsAt: '2026-11-14T00:00:00.000Z' },
@@ -261,7 +261,7 @@ test('remote on: token + allowed login, 401 slows down, local-only routes stay l
   assert.equal(status.pool, 'claude');
   assert.deepEqual(status.accounts.map(a => [a.n, a.name, a.enabled]), [[1, 'account-a', true], [2, 'account-b', true]]);
   assert.deepEqual(Object.keys(status.accounts[0]),
-    ['n', 'name', 'tag', 'enabled', 'active', 'priority', 'state', 'session', 'weekly', 'fable', 'thirdParty', 'end', 'stale']);
+    ['n', 'name', 'tag', 'enabled', 'active', 'priority', 'order', 'rank', 'state', 'session', 'weekly', 'fable', 'thirdParty', 'end', 'stale']);
   const bearer = await request(port, '/teamproxy/status', { headers: serve({ authorization: `Bearer ${TOKEN}` }) });
   assert.equal(bearer.status, 200);
 

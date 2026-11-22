@@ -32,7 +32,9 @@ const window = (util, reset) => ({ usedPct: pct(util), resetsAt: iso(reset) });
 /** One entry per configured account, enriched with the running server's view when there is one. No secrets. */
 export function accountViews(configAccounts, liveStatus) {
   const live = new Map((liveStatus?.accounts ?? []).filter(a => a.name).map(a => [a.name, a]));
-  return configAccounts.map(c => {
+  // Listed in the running server's selection order; config order without a server (or for an older one).
+  const order = c => live.get(c.name)?.order ?? Infinity;
+  return [...configAccounts].sort((x, y) => order(x) - order(y)).map(c => {
     const l = live.get(c.name);
     const q = l?.quota;
     const view = {
@@ -44,6 +46,9 @@ export function accountViews(configAccounts, liveStatus) {
       enabled: c.enabled !== false,
       usable: l ? l.usable === true : null,
       priority: c.priority ?? null,
+      // Selection order (1 = picked first) and priority badge number (tied values share it); null without a server.
+      order: l?.order ?? null,
+      rank: l ? l.rank ?? null : null,
       fiveHour: q ? window(q.unified5h, q.unified5hReset) : null,
       // false = the proxy saw this Claude account answer with no 5-hour window
       // (verified Ultra, 2026-10-30); true = it has one; null = unknown.
