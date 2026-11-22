@@ -7,6 +7,8 @@ import { AccountManager } from '../src/account-manager.js';
 import { TUI } from '../src/tui.js';
 import { buildTeamproxyStatus, parsePriority, applyAccountAction, tiedWith, HUD_HTML } from '../src/remote.js';
 import { accountViews } from '../src/app-json.js';
+import { sameAccounts } from '../src/update.js';
+import { formatRemoteStatus } from '../src/remote-client.js';
 import { spawnSync } from 'node:child_process';
 import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -55,24 +57,54 @@ test('dashboard order equals the order _selectBest picks; tied priorities share 
   assert.deepEqual(tui._displayList().map(a => tui._rankOf(a)), [1, 1, 1, 2, 3, 4]);
 });
 
-test('status snapshot, phone JSON and status --json list accounts in the same order', () => {
+test('status snapshot, phone JSON and status --json keep config order; order/rank say where each stands', () => {
   const am = fleet();
   const real = pickOrder(am);
+  const configOrder = ['lt-2', 'lt-5', 'lt-6', 'lt-1', 'lt-4', 'lt-3'];
   const snap = am.getStatus({ includeIdentity: true });
-  // getStatus keeps array order (indexes stay meaningful) and says where each account stands.
-  assert.deepEqual(snap.accounts.map(a => a.name), ['lt-2', 'lt-5', 'lt-6', 'lt-1', 'lt-4', 'lt-3']);
+  // Every machine-read array keeps config order (= account number); `order` is the selection order.
+  assert.deepEqual(snap.accounts.map(a => a.name), configOrder);
   assert.deepEqual([...snap.accounts].sort((a, b) => a.order - b.order).map(a => a.name), real);
   assert.deepEqual(snap.accounts.map(a => a.rank), [1, 1, 1, 2, 3, 4]);
 
   const phone = buildTeamproxyStatus(snap, { pool: 'claude' });
-  assert.deepEqual(phone.accounts.map(a => a.name), real);
-  assert.deepEqual(phone.accounts.map(a => a.n), [3, 1, 2, 4, 5, 6], 'n stays the account number for actions');
+  assert.deepEqual(phone.accounts.map(a => a.name), configOrder);
+  assert.deepEqual(phone.accounts.map(a => a.n), [1, 2, 3, 4, 5, 6]);
+  assert.deepEqual(phone.accounts.map(a => a.order), [2, 3, 1, 4, 5, 6]);
   assert.deepEqual(phone.accounts.map(a => a.rank), [1, 1, 1, 2, 3, 4]);
 
-  const views = accountViews(am.accounts.map(a => ({ name: a.name, type: 'oauth', priority: a.priority })), snap);
-  assert.deepEqual(views.map(v => v.name), real);
+  const config = { accounts: am.accounts.map(a => ({ name: a.name, type: 'oauth', priority: a.priority })) };
+  const views = accountViews(config.accounts, snap);
+  assert.deepEqual(views.map(v => v.name), configOrder);
+  assert.deepEqual(views.map(v => v.n), [1, 2, 3, 4, 5, 6]);
+  assert.deepEqual(views.map(v => v.order), [2, 3, 1, 4, 5, 6]);
   assert.deepEqual(views.map(v => v.rank), [1, 1, 1, 2, 3, 4]);
-  assert.deepEqual(views.map(v => v.n), [3, 1, 2, 4, 5, 6], 'n stays the account number `claude N` picks');
+
+  // The check every installed (old) updater runs after a restart — d8c7676 restartAndVerify, verbatim.
+  const accountSnapshot = cfg => (cfg.accounts ?? []).map(a => [a.name, a.enabled !== false]);
+  const status = { accounts: views };
+  assert.equal(JSON.stringify(status.accounts.map(a => [a.name, a.enabled !== false])), JSON.stringify(accountSnapshot(config)));
+});
+
+test('updater check: same accounts and enabled flags in any order pass; a missing account or flag fails', () => {
+  const before = [['a', true], ['b', false], ['c', true]];
+  const shuffled = [{ name: 'c' }, { name: 'a', enabled: true }, { name: 'b', enabled: false }];
+  assert.equal(sameAccounts(shuffled, before), true);
+  assert.equal(sameAccounts(shuffled.slice(1), before), false);
+  assert.equal(sameAccounts([{ name: 'c' }, { name: 'a' }, { name: 'b' }], before), false);
+  assert.equal(sameAccounts([], []), true);
+  assert.equal(sameAccounts(undefined, before), false);
+});
+
+test('screens built from the config-ordered arrays still draw selection order, numbered by n', () => {
+  const am = fleet();
+  const real = pickOrder(am);
+  const phone = buildTeamproxyStatus(am.getStatus({ includeIdentity: true }), { pool: 'claude' });
+  const rows = formatRemoteStatus(phone, 'https://x').split('\n').slice(2, 8);
+  assert.deepEqual(rows.map(r => r.trim().replace(/^\*\s*/, '').split(/\s+/).slice(0, 2)),
+    real.map(name => [String(phone.accounts.find(a => a.name === name).n), name]));
+  // The phone page sorts a copy by `order` (then n) before drawing.
+  assert.match(HUD_HTML, /d\.accounts\.slice\(\)\.sort\(byOrder\)\.forEach/);
 });
 
 test('an account at the switch threshold does not read "active"', () => {

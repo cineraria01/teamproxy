@@ -86,7 +86,7 @@ Claude Code를 재시작하면(또는 새 세션을 열면) 상태줄이 나타�
 
 ## 번호로 계정 선택
 
-계정 번호는 상태줄 각 줄 앞의 숫자(`teamclaude accounts` 순서)입니다. 줄은 프록시가 고르는 순서로 놓이니 위→아래 순서와 다를 수 있습니다:
+계정 번호는 상태줄 각 줄 앞의 숫자(`teamclaude accounts` 순서 = 설정 파일 차례, `status --json`의 `n`)입니다. `status --json`의 계정 배열은 설정 파일 차례이고, 상태줄은 그 배열을 `order` 칸(프록시가 고르는 순서)으로 정렬해 그리니 위→아래 순서와 다를 수 있습니다:
 
 ```sh
 claude       # 자동 로테이션
@@ -247,7 +247,7 @@ Restart Claude Code (or start a new session) and the status line appears.
 
 ### Numbered account selection
 
-Account numbers are the number in front of each status-line row (`teamclaude accounts` order). Rows are listed in the order the proxy picks accounts, so the numbers need not run top to bottom:
+Account numbers are the number in front of each status-line row (`teamclaude accounts` order = config file order, `n` in `status --json`). The `status --json` account array is config file order; the status line sorts it by the `order` field (the order the proxy picks accounts), so the numbers need not run top to bottom:
 
 ```sh
 claude       # automatic rotation

@@ -99,14 +99,14 @@ test('with a server: usable flags, live-applied changes, status counts', async (
 
   assert.deepEqual(await json(['disable', 'api-1', '--json']), { ok: true, account: 'api-1', enabled: false, applied: 'live' });
   assert.equal(readConfig().accounts[0].enabled, false);
-  // Listed in selection order (main has priority 2, so it comes first): look api-1 up by name.
   const api1 = s => s.accounts.find(a => a.name === 'api-1');
   let status = await json(['status', '--json']);
   for (let i = 0; i < 50 && api1(status).usable; i += 1) { // the SIGHUP sync is asynchronous
     await new Promise(r => setTimeout(r, 100));
     status = await json(['status', '--json']);
   }
-  assert.deepEqual(status.accounts.map(a => a.name), ['main', 'api-1']);
+  // Config order, whatever the selection order (main has priority 2, so it is picked first).
+  assert.deepEqual(status.accounts.map(a => a.name), ['api-1', 'main']);
   assert.equal(api1(status).enabled, false);
   assert.equal(api1(status).usable, false);
   assert.equal(status.totalCount, 2);
@@ -114,11 +114,22 @@ test('with a server: usable flags, live-applied changes, status counts', async (
 
   assert.equal((await json(['enable', 'api-1', '--json'])).enabled, true);
   assert.deepEqual(await json(['priority', 'api-1', '5', '--json']), { ok: true, account: 'api-1', priority: 5, tiedWith: [], applied: 'live' });
+  // Selection order main (2) → api-1 (5) differs from config order: the array keeps config order, and the
+  // check every installed updater runs after a restart (d8c7676 restartAndVerify) still holds.
+  let behind = await json(['status', '--json']);
+  for (let i = 0; i < 50 && (api1(behind).order !== 2 || !api1(behind).enabled); i += 1) {
+    await new Promise(r => setTimeout(r, 100));
+    behind = await json(['status', '--json']);
+  }
+  assert.deepEqual(behind.accounts.map(a => [a.n, a.name, a.order, a.rank]), [[1, 'api-1', 2, 2], [2, 'main', 1, 1]]);
+  const accountSnapshot = config => (config.accounts ?? []).map(a => [a.name, a.enabled !== false]);
+  assert.equal(JSON.stringify(behind.accounts.map(a => [a.name, a.enabled !== false])), JSON.stringify(accountSnapshot(readConfig())));
+  assert.deepEqual((await json(['accounts', '--json'])).accounts.map(a => a.name), ['api-1', 'main']);
   // `main` has priority 2: giving api-1 the same value reports the tie; `top` goes ahead of it.
   assert.deepEqual((await json(['priority', 'api-1', '2', '--json'])).tiedWith, ['main']);
   assert.deepEqual(await json(['priority', 'api-1', 'top', '--json']), { ok: true, account: 'api-1', priority: 1, tiedWith: [], applied: 'live' });
   let ordered = await json(['status', '--json']);
-  for (let i = 0; i < 50 && ordered.accounts[0].name !== 'api-1'; i += 1) {
+  for (let i = 0; i < 50 && api1(ordered).order !== 1; i += 1) {
     await new Promise(r => setTimeout(r, 100));
     ordered = await json(['status', '--json']);
   }

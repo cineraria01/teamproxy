@@ -173,8 +173,7 @@ export function buildTeamproxyStatus(snapshot, { pool, version = null, now = Dat
       stale: a.quotaStale === true,
     };
   });
-  // Listed in selection order (an older snapshot without `order` keeps its own); `n` stays the action number.
-  accounts.sort((x, y) => (x.order ?? Infinity) - (y.order ?? Infinity) || x.n - y.n);
+  // Config order (`n`); screens sort by `order` themselves.
   return {
     pool,
     version,
@@ -286,12 +285,13 @@ function msg(t,bad){$('msg').textContent=t||'';$('msg').className=bad?'err':'dim
 function left(at){if(!at)return'';var s=(Date.parse(at)-Date.now())/1000;if(!(s>0))return'곧';var m=Math.floor(s/60),d=Math.floor(m/1440),h=Math.floor(m%1440/60);return d?d+'일 '+h+'시간':h?h+'시간 '+m%60+'분':Math.max(1,m)+'분'}
 function gauge(label,g){var w=el('div','g');w.appendChild(el('span','dim',label));var b=el('div','bar'),f=el('i');if(g){f.style.width=g.pct+'%';f.style.background=g.pct<70?'var(--ok)':g.pct<90?'var(--warn)':'var(--bad)'}b.appendChild(f);w.appendChild(b);w.appendChild(el('span','dim',g?g.pct+'% '+left(g.resetsAt):'-'));return w}
 var STATE={ready:'대기',busy:'사용 중',off:'꺼짐',error:'오류',wait:'한도 대기',cool:'식는 중',limit:'한도',back:'복구됨'};
+function byOrder(x,y){return (x.order==null?1e9:x.order)-(y.order==null?1e9:y.order)||x.n-y.n}
 function call(method,path,body){var h={'x-api-key':token()};if(body)h['content-type']='application/json';return fetch(path,{method:method,headers:h,body:body?JSON.stringify(body):undefined,cache:'no-store'})}
 function needLogin(){$('login').hidden=false;$('tools').hidden=true;$('list').textContent=''}
 function act(path,body,done){msg('보내는 중…');call('POST',path,body).then(function(r){return r.json().catch(function(){return{}}).then(function(j){if(r.status===401){needLogin();msg('토큰이 맞지 않습니다.',true);return}if(!r.ok){msg((j.error&&j.error.message)||('실패: HTTP '+r.status),true);return}msg(done);load()})}).catch(function(){msg('연결 실패',true)})}
 function render(d){$('title').textContent='Teamproxy · '+d.pool;$('meta').textContent='요청 '+d.requests.active+'개 · '+new Date(d.updatedAt).toLocaleTimeString('ko-KR')+(d.version?' · '+d.version:'');$('cmd').textContent='team'+d.pool+' remote token';var list=$('list');list.textContent='';
 if(!d.accounts.length){list.appendChild(el('div','card','계정이 없습니다.'))}
-d.accounts.forEach(function(a){var c=el('div','card'),top=el('div','row');top.appendChild(el('span','name',a.n+'. '+(a.name||'-')+(a.tag?' · '+a.tag:'')));var s=el('span','badge'+(a.active?' on':''),(a.active?'선택 · ':'')+(STATE[a.state]||a.state)+(a.rank!=null?' · 순번 #'+a.rank:''));top.appendChild(s);c.appendChild(top);
+d.accounts.slice().sort(byOrder).forEach(function(a){var c=el('div','card'),top=el('div','row');top.appendChild(el('span','name',a.n+'. '+(a.name||'-')+(a.tag?' · '+a.tag:'')));var s=el('span','badge'+(a.active?' on':''),(a.active?'선택 · ':'')+(STATE[a.state]||a.state)+(a.rank!=null?' · 순번 #'+a.rank:''));top.appendChild(s);c.appendChild(top);
 c.appendChild(gauge(d.pool==='grok'?'RL':d.pool==='cursor'?'사용':'5h',a.session));if(d.pool!=='grok'&&d.pool!=='cursor')c.appendChild(gauge('7d',a.weekly));if(d.pool==='claude')c.appendChild(gauge('Fable',a.fable));if(d.pool==='agy')c.appendChild(gauge('3p',a.thirdParty));
 if(a.end)c.appendChild(el('div','dim','구독 끝 '+new Date(a.end).toLocaleDateString('ko-KR')));if(a.stale)c.appendChild(el('div','dim','오래된 값 — 다시 재는 중'));
 var b=el('div','btns'),t=el('button',null,a.enabled?'끄기':'켜기');t.onclick=function(){act('/teamproxy/accounts/'+a.n+'/'+(a.enabled?'disable':'enable'),null,a.name+(a.enabled?' 끔':' 켬'))};b.appendChild(t);

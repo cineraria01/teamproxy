@@ -527,7 +527,7 @@ teamagy update --ref <브랜치|태그|커밋> --wait 900 --json
 6. 백업과 덮기: 새 판을 같은 폴더의 `src.new-<YYYYMMDD-HHMMSS>`에 먼저 다 복사한 뒤 이름 바꾸기 두 번(`src`→`src.pre-…`, `src.new-…`→`src`)만 한다.
    `package.json`도 같은 방식(`package.json.pre-…`). 대상 `package.json`에 런타임 의존성이 있으면 덮지 않는다.
 7. 다시 띄우기와 확인: 새 서버 pid가 뜰 때까지(최대 120초) 기다린 뒤 `<풀> status --json`이 `ok`·`running`,
-   계정 이름·활성 상태가 설정 파일과 같은지, 모델 목록이 200인지 본다. 모델 목록은 갱신 **전에도** 200이던 풀만 요구한다.
+   계정 이름·활성 상태가 설정 파일과 같은지(이름으로 맞춰 보니 차례는 따지지 않는다), 모델 목록이 200인지 본다. 모델 목록은 갱신 **전에도** 200이던 풀만 요구한다.
    - Claude `GET /v1/models` + `anthropic-version: 2023-06-01`, Codex `GET /codex/models?client_version=<codex --version>`,
      agy `POST /v1internal:fetchAvailableModels`, grok `GET /v1/models`, cursor `POST /aiserver.v1.DashboardService/GetMe`(Connect JSON)
 8. 확인이 실패하면 새 판을 `src.failed-…`·`package.json.failed-…`로 옮기고 백업을 제자리로 돌린 뒤, 이미 재시작한 풀만 다시 띄운다
@@ -612,8 +612,9 @@ teamclaude remote off         # 원격 요청 거절 + serve 끔
    원격 `/byok`(셀비 「원격 프록시」의 Claude 글 AI)는 **이 기계 BYOK가 켜져 있어야 한다**(설정 `byok.enabled`·`byok.apiKey` 뒤 `teamclaude restart`). 토큰만 보내면 프록시가 BYOK 키를 넣어 주고, 꺼져 있으면 409 `byok_off`.
 
 자료 API: `GET /teamproxy/status`(토큰. 로컬은 `proxy.apiKey`도 된다) — `{pool, version, accounts:[{n, name, tag, enabled, active, priority,
-order, rank, state, usable, session, weekly, fable, thirdParty, end, stale}], requests:{active}, updatedAt}`. `accounts`는 프록시가 고르는
-차례(`order`, 1이 먼저)로 놓이고 `rank`는 순번 배지 번호(같은 값은 같은 번호, 순번 없으면 `null`)다. `usable`은 지금 고를 수
+order, rank, state, usable, session, weekly, fable, thirdParty, end, stale}], requests:{active}, updatedAt}`. `accounts`는 설정 파일
+차례(`n` 순)로 놓이고, 프록시가 고르는 차례는 `order`(1이 먼저), `rank`는 순번 배지 번호(같은 값은 같은 번호, 순번 없으면 `null`)다.
+화면은 `order`로 정렬해 그린다. `status --json`·`accounts --json`의 `accounts`도 같은 약속이다. `usable`은 지금 고를 수
 있는지(`state`는 `busy`가 `limit`보다 앞서니 임계에 닿은 계정도 요청 중이면 `busy`다). 막대는 `{pct, resetsAt}`이고
 풀에 없는 칸은 `null`(grok·cursor는 `session` 하나, Fable은 Claude만, `thirdParty`는 agy의 Claude/GPT 묶음,
 `end`는 기록된 구독 끝 날짜). 동작: `POST /teamproxy/accounts/<n>/enable|disable`,

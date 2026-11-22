@@ -282,8 +282,7 @@ async function restartAndVerify(p, pollMs, say, { restoring = false } = {}) {
   const status = statusJson(p);
   if (!status?.ok || !status.running) return `${p.pool} status --json이 ok/running이 아님`;
   if (restoring) { say(`확인: ${p.pool} 다시 떠 있음`); return null; }
-  const after = JSON.stringify((status.accounts ?? []).map(a => [a.name, a.enabled !== false]));
-  if (after !== JSON.stringify(p.accountsBefore)) return `${p.pool} 계정 목록·활성 상태가 전과 다름`;
+  if (!sameAccounts(status.accounts ?? [], p.accountsBefore)) return `${p.pool} 계정 목록·활성 상태가 전과 다름`;
   let code = null;
   if (p.probeBefore === 200) {
     for (let i = 0; i < 5 && code !== 200; i++) {
@@ -472,6 +471,13 @@ export function statusJson(p) {
 
 export function accountSnapshot(config) {
   return (config.accounts ?? []).map(a => [a.name, a.enabled !== false]);
+}
+
+/** `status --json` accounts vs an accountSnapshot: same names and enabled flags, in any order. */
+export function sameAccounts(statusAccounts, before) {
+  if (!Array.isArray(statusAccounts)) return false;
+  const key = rows => JSON.stringify(rows.map(([name, on]) => [String(name), on]).sort((x, y) => (x[0] < y[0] ? -1 : x[0] > y[0] ? 1 : 0)));
+  return key(statusAccounts.map(a => [a.name, a.enabled !== false])) === key(before);
 }
 
 /**

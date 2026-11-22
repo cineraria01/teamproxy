@@ -10,7 +10,7 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { emit } from './app-json.js';
-import { accountSnapshot, liveStatus, probeModels, quiesce, sourceHash, statusJson } from './update.js';
+import { accountSnapshot, liveStatus, probeModels, quiesce, sameAccounts, sourceHash, statusJson } from './update.js';
 import { POOLS, taskExists, taskLifecycle } from './win32.js';
 
 const SELF_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -72,8 +72,7 @@ function liveOps(pollMs, say) {
     async verify(p) {
       const status = statusJson(p);
       if (!status?.ok || !status.running) return `${p.pool} status --json이 ok/running이 아님`;
-      const after = JSON.stringify((status.accounts ?? []).map(a => [a.name, a.enabled !== false]));
-      if (after !== JSON.stringify(p.before.accounts)) return `${p.pool} 계정 목록·활성 상태가 전과 다름`;
+      if (!sameAccounts(status.accounts ?? [], p.before.accounts)) return `${p.pool} 계정 목록·활성 상태가 전과 다름`;
       if (p.before.models !== 200) return '';
       let code = null;
       for (let i = 0; i < 5 && code !== 200; i++) {

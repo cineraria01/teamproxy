@@ -188,7 +188,7 @@ def _from_remote(data):
     if "pool" not in data or not isinstance(accounts, list) or not all(isinstance(a, dict) and "n" in a for a in accounts):
         return data
     out = []
-    # The remote lists accounts in selection order (`order`); rows number by position, so rebuild in `n` order.
+    # Rows number by position, so build in `n` order (the remote's config order; never rely on the array order).
     for a in sorted(accounts, key=lambda a: a["n"]):
         q = {}
         for field, key in (("session", "unified5h"), ("weekly", "unified7d"), ("fable", "unified7dFable")):
@@ -424,7 +424,7 @@ def accounts_by_weekly_reset(accounts, now):
     then soonest 5h reset, then lowest 5h utilization, then account number.
     Past or missing resets sort last; an account with no 5h window
     (sessionWindowStated false) has an unknown 5h reset."""
-    # `n` (local `status --json`, listed in selection order) is the account number; else the position.
+    # `n` (local `status --json`, config order) is the account number; else the position.
     numbered = [(a["n"] if isinstance(a.get("n"), int) else i, a) for i, a in enumerate(accounts, 1)]
     if accounts and all(isinstance(a.get("order"), int) for a in accounts):
         return sorted(numbered, key=lambda item: (item[1]["order"], item[0]))

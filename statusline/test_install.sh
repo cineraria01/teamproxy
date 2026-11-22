@@ -24,7 +24,7 @@ if [ "${1:-}" = status ] && [ "${2:-}" = --json ]; then
   if [ -n "${TC_TEST_NO_ACCOUNTS:-}" ]; then
     printf '%s\n' '{"accounts":[]}'
   elif [ -n "${TC_TEST_ORDERED:-}" ]; then
-    # A pool with priorities: listed in selection order, `n` = the account number the status line shows.
+    # Rows out of config order (an older build listed selection order): `n` = the account number, never the position.
     printf '%s\n' '{"accounts":[{"name":"two@example.com","n":2},{"name":"one@example.com","n":1}]}'
   else
     printf '%s\n' '{"accounts":[{"name":"one@example.com"},{"name":"two@example.com"}]}'
@@ -72,7 +72,7 @@ selected=$(HOME="$TEST_HOME" PATH="$TEST_BIN:$PATH" \
   bash --noprofile --rcfile "$TEST_HOME/.bashrc" -ic 'claude 2 --continue' 2>/dev/null)
 grep -q 'TeamClaude #2: two@example.com' <<< "$selected"
 grep -q 'PIN=two@example.com INDEX=2 ARGS=--continue' <<< "$selected"
-# `claude N` picks the account numbered N (its status-line number), not the Nth in selection order.
+# `claude N` picks the account numbered N (its status-line number), not the Nth row.
 selected=$(HOME="$TEST_HOME" PATH="$TEST_BIN:$PATH" TC_TEST_ORDERED=1 \
   bash --noprofile --rcfile "$TEST_HOME/.bashrc" -ic 'claude 1' 2>/dev/null)
 grep -q 'TeamClaude #1: one@example.com' <<< "$selected"

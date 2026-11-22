@@ -205,7 +205,9 @@ function gauge(g, now) {
 }
 
 export function formatRemoteStatus(data, url, now = Date.now()) {
-  const rows = data.accounts.map(a => [
+  // The remote lists config order; rows go in selection order (`order`, then `n`; an older remote keeps its own).
+  const listed = [...data.accounts].sort((x, y) => (x.order ?? Infinity) - (y.order ?? Infinity) || (x.n ?? 0) - (y.n ?? 0));
+  const rows = listed.map(a => [
     a.active ? '*' : '',
     String(a.n ?? ''),
     String(a.name ?? '-'),

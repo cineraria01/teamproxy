@@ -48,10 +48,10 @@ assert first["quota"] == {"unified5h": 0.2, "unified5hReset": "2026-11-19T10:00:
 assert first["subscription"] == {"endsAt": "2026-12-01T00:00:00.000Z"} and first["status"] == "active"
 assert second == {"name": "b@example.com", "enabled": False, "priority": 1, "order": None, "rank": None,
                   "usable": True, "status": "error", "quota": {}}
-# The remote lists accounts in selection order; numbers stay the remote's `n`, and order/rank/limit carry over.
+# The remote lists config order (`n`); numbers stay the remote's `n`, rows follow `order`, rank/limit carry over.
 ranked = statusline._from_remote({"pool": "claude", "accounts": [
-    {"n": 2, "name": "b", "priority": 1, "order": 1, "rank": 1, "state": "ready"},
     {"n": 1, "name": "a", "priority": None, "order": 2, "rank": None, "state": "limit"},
+    {"n": 2, "name": "b", "priority": 1, "order": 1, "rank": 1, "state": "ready"},
 ]})
 assert [a["name"] for a in ranked["accounts"]] == ["a", "b"]
 assert ranked["accounts"][0]["usable"] is False and ranked["accounts"][1]["rank"] == 1
@@ -93,9 +93,9 @@ ordered = statusline.accounts_by_weekly_reset([
     {"order": 4, "priority": None, "quota": {"unified7dReset": (now + 5) * 1000}},
 ], now)
 assert [number for number, _ in ordered] == [2, 3, 1, 4]
-# Local `status --json` (fallback source) is listed in selection order with `n` = account number.
+# Local `status --json` (fallback source) is config order with `n` = account number; rows follow `order`.
 ordered = statusline.accounts_by_weekly_reset([
-    {"n": 2, "order": 1, "quota": {}}, {"n": 1, "order": 2, "quota": {}},
+    {"n": 1, "order": 2, "quota": {}}, {"n": 2, "order": 1, "quota": {}},
 ], now)
 assert [number for number, _ in ordered] == [2, 1]
 # Without `order` on every row (fallback sort), an integer `n` is still the number; else the position.

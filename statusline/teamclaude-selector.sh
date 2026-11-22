@@ -36,8 +36,8 @@ import sys
 
 accounts = json.load(sys.stdin).get("accounts", [])
 number = int(sys.argv[1])
-# Listed in selection order since 2026-11-23: `n` is the account number (the status-line number).
-# Builds without `n` list config order, so the position is the number there.
+# `n` is the account number (the status-line number); the array is config order, but `n` wins.
+# Builds without `n` list config order too, so the position is the number there.
 if any("n" in a for a in accounts):
     print(next((a.get("name", "") for a in accounts if a.get("n") == number), ""))
 else:
