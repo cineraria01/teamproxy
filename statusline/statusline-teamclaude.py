@@ -424,9 +424,9 @@ def accounts_by_weekly_reset(accounts, now):
     then soonest 5h reset, then lowest 5h utilization, then account number.
     Past or missing resets sort last; an account with no 5h window
     (sessionWindowStated false) has an unknown 5h reset."""
+    # `n` (local `status --json`, listed in selection order) is the account number; else the position.
+    numbered = [(a["n"] if isinstance(a.get("n"), int) else i, a) for i, a in enumerate(accounts, 1)]
     if accounts and all(isinstance(a.get("order"), int) for a in accounts):
-        # `n` (local `status --json`, listed in selection order) is the account number; else the position.
-        numbered = [(a["n"] if isinstance(a.get("n"), int) else i, a) for i, a in enumerate(accounts, 1)]
         return sorted(numbered, key=lambda item: (item[1]["order"], item[0]))
 
     def future(value):
@@ -440,7 +440,7 @@ def accounts_by_weekly_reset(accounts, now):
         return (future(q.get("unified7dReset")), five,
                 util if isinstance(util, (int, float)) else 0, item[0])
 
-    return sorted(enumerate(accounts, 1), key=key)
+    return sorted(numbered, key=key)
 
 
 def pool_quota(accounts):

@@ -408,7 +408,7 @@ test('account actions change the config exactly like the CLI', { timeout: 30000 
   const top = JSON.parse((await post('/teamproxy/accounts/2/priority', { priority: 'top' })).body);
   assert.deepEqual([top.priority, top.tiedWith], [0, []]);
   assert.match(JSON.parse((await post('/teamproxy/accounts/1/priority', { priority: 'high' })).body).error.message, /"top"/);
-  const local =await post('/teamproxy/accounts/2/priority', { priority: 3 }, { 'x-api-key': 'tc-proxy-key-for-tests' });
+  const local = await post('/teamproxy/accounts/2/priority', { priority: 3 }, { 'x-api-key': 'tc-proxy-key-for-tests' });
   assert.equal(local.status, 200);
   assert.equal((await post('/teamproxy/accounts/2/priority', { priority: 'auto' })).status, 200);
   assert.equal((await post('/teamproxy/accounts/9/enable')).status, 404);

@@ -98,6 +98,13 @@ ordered = statusline.accounts_by_weekly_reset([
     {"n": 2, "order": 1, "quota": {}}, {"n": 1, "order": 2, "quota": {}},
 ], now)
 assert [number for number, _ in ordered] == [2, 1]
+# Without `order` on every row (fallback sort), an integer `n` is still the number; else the position.
+ordered = statusline.accounts_by_weekly_reset([
+    {"n": 5, "quota": {"unified7dReset": (now + 900) * 1000}},
+    {"n": 7, "order": 1, "quota": {"unified7dReset": (now + 100) * 1000}},
+    {"n": "x", "quota": {}},
+], now)
+assert [number for number, _ in ordered] == [7, 5, 3]
 
 # Badge: the proxy's rank (tied priorities share it); none for auto accounts.
 assert statusline.rank_badge({"rank": 1}) == " #1"
