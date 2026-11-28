@@ -7,7 +7,7 @@ import http from 'node:http';
 import net from 'node:net';
 import { once } from 'node:events';
 import { execFile, spawn } from 'node:child_process';
-import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -40,7 +40,7 @@ const STATUS = {
 };
 
 // The remote surface: token check, status, reload, account actions; every request is recorded.
-async function fakeRemote({ status = STATUS, reject = null } = {}) {
+async function fakeRemote({ status = STATUS, reject = null, renamed = null } = {}) {
   const seen = [];
   const server = http.createServer((req, res) => {
     let body = '';
@@ -59,6 +59,9 @@ async function fakeRemote({ status = STATUS, reject = null } = {}) {
       if (req.method === 'POST' && m) {
         const a = status.accounts[Number(m[1]) - 1];
         const parsed = body ? JSON.parse(body) : {};
+        // The server contract (tp-fix-server-forward): a `name` that is not account <n>'s any more → 409.
+        const now = renamed?.[a.n] ?? a.name;
+        if (parsed.name !== undefined && parsed.name !== now) return send(409, { error: 'account_changed', n: a.n, name: now });
         return send(200, { ok: true, n: a.n, name: a.name, enabled: m[2] === 'disable' ? false : m[2] === 'enable' ? true : a.enabled,
           priority: m[2] === 'priority' ? (parsed.priority === 'auto' ? null : parsed.priority === 'top' ? -1 : parsed.priority) : a.priority,
           tiedWith: parsed.priority === 2 ? ['claude-main'] : [] });
@@ -133,8 +136,9 @@ test('scripts/win32/teamclaude.cmd: runs the Windows entry from its own checkout
   assert.match(text, /set "TEAMCLAUDE_CONFIG=%USERPROFILE%\\\.config\\teamclaude\.json"/);
   assert.match(text, /^setlocal/m);
   // node and exit on one line (cmd re-reads the file after node returns; git pull may have rewritten it).
-  // `exit /b` without a number keeps node's exit code — checked through the real cmd.exe below.
-  assert.match(text, /teamclaude-win32\.js" %\* & exit \/b\r\n$/);
+  // A bare `exit /b` (and `exit /b %ERRORLEVEL%`, expanded when the line is read) ends with 0 under `cmd /c`;
+  // `call` re-expands %%ERRORLEVEL%% after node returns (measured on Windows 2026-11-29) — and the real cmd.exe below.
+  assert.match(text, /teamclaude-win32\.js" %\* & call exit \/b %%ERRORLEVEL%%\r\n$/);
 });
 
 test('teamclaude.cmd on Windows: status reaches the remote pool through the real .cmd', { skip: !WIN && 'cmd.exe only' }, async () => {
@@ -150,7 +154,7 @@ test('teamclaude.cmd on Windows: status reaches the remote pool through the real
     assert.equal(r.code, 0, r.stderr);
     assert.match(r.stdout, /claude-main/);
     noToken(r, 'teamclaude.cmd status');
-    // A refused command (not in client mode) exits 1 through the .cmd: `exit /b` kept node's code.
+    // A refused command (not in client mode) exits 1 through the .cmd: `call exit /b %%ERRORLEVEL%%` kept node's code.
     assert.equal((await cmd('logout')).code, 1);
   } finally {
     await remote.close();
@@ -205,6 +209,18 @@ test('approveClaudeApiKey: adds the 20-char tail once, keeps other fields, leave
     await writeFile(path, '{broken');
     assert.ok((await approveClaudeApiKey(TOKEN, path)).error);
     assert.equal(await readFile(path, 'utf8'), '{broken');
+    // A symlinked ~/.claude.json (dotfiles repo) stays a link; the approval lands in the file it points at.
+    // (Windows needs a privilege to make a symlink.)
+    if (!WIN) {
+      const real = join(dir, 'real.json');
+      const link = join(dir, 'link.json');
+      await writeFile(real, JSON.stringify({ keep: 1 }), { mode: 0o600 });
+      await symlink(real, link);
+      assert.deepEqual(await approveClaudeApiKey(TOKEN, link), { changed: true });
+      assert.equal((await lstat(link)).isSymbolicLink(), true);
+      assert.deepEqual(JSON.parse(await readFile(real, 'utf8')),
+        { keep: 1, customApiKeyResponses: { approved: [TOKEN.slice(-20)], rejected: [] } });
+    }
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -351,15 +367,89 @@ test('client mode: status, accounts --json, reload, restart, enable/disable/prio
     const posts = remote.seen.filter(r => r.method === 'POST').map(r => `${r.url} ${r.body}`);
     assert.deepEqual(posts, [
       '/teamproxy/reload {}', '/teamproxy/reload {}',
-      '/teamproxy/accounts/2/enable {}', '/teamproxy/accounts/1/disable {}',
-      '/teamproxy/accounts/3/priority {"priority":2}', '/teamproxy/accounts/3/priority {"priority":"top"}',
-      '/teamproxy/accounts/3/priority {"priority":"auto"}',
+      '/teamproxy/accounts/2/enable {"name":"claude-spare"}', '/teamproxy/accounts/1/disable {"name":"claude-main"}',
+      '/teamproxy/accounts/3/priority {"name":"work","priority":2}', '/teamproxy/accounts/3/priority {"name":"work","priority":"top"}',
+      '/teamproxy/accounts/3/priority {"name":"work","priority":"auto"}',
     ]);
     assert.ok(remote.seen.every(r => r.key === TOKEN));
     for (const r of [status, json, reload, restart, enable, disable, prio, auto, usage, ambiguous]) noToken(r, 'client command');
     assert.equal(json.stdout.includes(TOKEN), false);
     // Nothing local was started or recorded.
     await assert.rejects(stat(join(box.home, 'teamclaude.server.json')));
+  } finally {
+    await remote.close();
+    await box.cleanup();
+  }
+});
+
+test('client mode --json: one JSON object on stdout, ok/running, failures {ok:false,error,message}', async () => {
+  const remote = await fakeRemote();
+  const box = await sandbox();
+  try {
+    await writeFile(box.configPath, JSON.stringify({ proxy: { port: 3456 }, accounts: [], client: { url: remote.url, token: TOKEN } }));
+    const one = r => {
+      const lines = r.stdout.trim().split('\n');
+      assert.equal(lines.length, 1, r.stdout);
+      noToken(r, 'json');
+      return JSON.parse(lines[0]);
+    };
+    const status = one(await cli(['status', '--json'], box.env));
+    assert.equal(status.ok, true);
+    assert.equal(status.running, true);
+    assert.equal(status.remote, remote.url);
+    assert.deepEqual(status.accounts.map(a => a.name), ['claude-main', 'claude-spare', 'work']);
+    const accounts = one(await cli(['accounts', '--json'], box.env));
+    assert.equal(accounts.ok, true);
+    assert.equal(accounts.accounts.length, 3);
+    assert.deepEqual(one(await cli(['reload', '--json'], box.env)), { ok: true, measured: 2, targets: 3, total: 3 });
+    const restart = await cli(['restart', '--json'], box.env);
+    assert.equal(one(restart).ok, true);
+    assert.match(restart.stderr, /이 기계에는 서버가 없습니다/);
+    assert.deepEqual(one(await cli(['disable', '1', '--json'], box.env)),
+      { ok: true, account: 'claude-main', enabled: false, applied: 'live' });
+    assert.deepEqual(one(await cli(['priority', 'work', 'auto', '--json'], box.env)),
+      { ok: true, account: 'work', priority: null, tiedWith: [], applied: 'live' });
+    const usage = await cli(['priority', 'work', '--json'], box.env);
+    assert.equal(usage.code, 1);
+    assert.equal(one(usage).error, 'usage');
+    const refused = await cli(['remove', 'work', '--json'], box.env);
+    assert.equal(refused.code, 1);
+    const r = one(refused);
+    assert.equal(r.ok, false);
+    assert.equal(r.error, 'remote_client');
+    assert.match(r.message, /원격 풀 클라이언트/);
+  } finally {
+    await remote.close();
+  }
+  const failing = await fakeRemote({ reject: { status: 502, message: 'bad gateway' } });
+  await writeFile(box.configPath, JSON.stringify({ accounts: [], client: { url: failing.url, token: TOKEN } }));
+  const r = await cli(['status', '--json'], box.env);
+  assert.equal(r.code, 1);
+  assert.deepEqual(JSON.parse(r.stdout), { ok: false, error: 'remote_error', message: '원격 오류 HTTP 502: bad gateway' });
+  await failing.close();
+  await box.cleanup();
+});
+
+test('client mode: an account action names the account; a 409 account_changed re-reads the list and says so', async () => {
+  // Between our status read and the POST, account 2 became another account.
+  const remote = await fakeRemote({ renamed: { 2: 'newcomer' } });
+  const box = await sandbox();
+  try {
+    await writeFile(box.configPath, JSON.stringify({ proxy: { port: 3456 }, accounts: [], client: { url: remote.url, token: TOKEN } }));
+    const r = await cli(['disable', 'claude-spare'], box.env);
+    assert.equal(r.code, 1);
+    assert.match(r.stderr, /계정 목록이 바뀌었습니다.*2번은 지금 newcomer.*다시 고르세요/);
+    assert.match(r.stdout, /claude-main/, 'the fresh list is shown');
+    const gets = remote.seen.filter(s => s.method === 'GET').length;
+    assert.equal(gets, 2, 'status read, then re-read after the 409');
+    const json = await cli(['enable', '2', '--json'], box.env);
+    assert.equal(json.code, 1);
+    const out = JSON.parse(json.stdout);
+    assert.equal(out.ok, false);
+    assert.equal(out.error, 'account_changed');
+    assert.match(out.message, /다시 고르세요/);
+    noToken(r, 'changed');
+    noToken(json, 'changed json');
   } finally {
     await remote.close();
     await box.cleanup();
