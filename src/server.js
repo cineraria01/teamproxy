@@ -2382,13 +2382,17 @@ export function createProxyServer(accountManager, config, hooks = {}) {
           return;
         }
         if (answerByokPreflight(req, res)) return;
-        // The control plane (status, rotate, drain), the OAuth relay (which is
-        // handled before body normalization and would skip the header scrub),
-        // and dot-segment paths all stay off this surface.
+        // An allow-list: only a plain API path under /v1/ that goes to the
+        // upstream forward. So the control planes (/teamclaude/*, /teamproxy/*,
+        // and any local surface added later outside /v1/), the OAuth relay and
+        // the client-credential relays (handled before the header scrub, so
+        // they would carry the BYOK key and Origin upstream), cursor's OpenAI
+        // surface, and dot-segment paths all stay off this surface.
         const [byokPathname] = byokMatch.path.split('?');
-        if (byokPathname === '/'
-          || byokPathname.startsWith('/teamclaude/')
+        if (!byokPathname.startsWith('/v1/')
           || byokPathname === '/v1/oauth/token'
+          || CLIENT_CREDENTIAL_PATHS.some(p => byokPathname.startsWith(p))
+          || (cursorOpenAI && isCursorOpenAIPath(byokMatch.path))
           || hasUnsafeSegments(byokMatch.path)) {
           rejectEarlyRequest(req, res, 404, { 'Content-Type': 'application/json' }, {
             type: 'error',
@@ -2396,7 +2400,7 @@ export function createProxyServer(accountManager, config, hooks = {}) {
           });
           return;
         }
-        if (clientKey !== byokConfig.apiKey && bearerKey !== byokConfig.apiKey) {
+        if (!keyMatches(clientKey, byokConfig.apiKey) && !keyMatches(bearerKey, byokConfig.apiKey)) {
           byokStats.rejected += 1;
           rejectEarlyRequest(req, res, 401, { 'Content-Type': 'application/json' }, {
             type: 'error',
