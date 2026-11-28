@@ -474,17 +474,14 @@ Linux는 launchd 대신 `python3 scripts/install.py --service`가 Codex 풀용 �
 ```sh
 node src/index.js <명령>                                # 빌드 없이 소스로 실행
 TEAMCLAUDE_CONFIG=./config.json node src/index.js server  # 임시 설정으로(config.json은 gitignore)
-npm test                                               # node --test, test/
-npm run test:hud                                       # 하단 줄·상태줄 Python 검사
+npm test                                               # node --test, test/*.test.js(하단 줄·상태줄 그리기 test/hud-*.test.js 포함)
+npm run test:hud                                       # 실행기 수명(Python, 가짜 hc·herdr-app) + statusline/test_install.sh
 npm run lint                                           # eslint
-bash .claude/herdr-verify.sh                           # 착지 검사(hc-lane land가 부름): eslint src/ + 기준 이후 바뀐 것의 시험만
+bash .claude/herdr-verify.sh                           # 착지 검사(hc-lane land가 부름): lint + npm test + test:hud
 ```
 
-`.claude/herdr-verify.sh`는 `npx eslint@10.15.0 src/`, `git merge-base HEAD origin/main` 이후 바뀐 `test/*.test.js`와 바뀐 `src/<이름>.js`의
-`test/<이름>.test.js`·`test/<이름>-*.test.js`(`src/index.js`는 run-env·run-recovery·remote·config), `src/hud/`·`test/hud/`가
-바뀌었으면 `test/hud/test_*.py`, `statusline/`이 바뀌었으면 `statusline/test_install.sh`, 둘 중 하나라도 바뀌었으면
-`test/hud-*.test.js`를 돌린다(teamclaude 세션이
-물려준 변수는 빼고). 전체 `npm test`는 환경 탓 실패가 origin/main에도 있어 착지 관문으로 쓰지 않는다.
+`.claude/herdr-verify.sh`는 매번 `npm run lint`, `npm test`, `npm run test:hud`를 모두 돌린다(teamclaude 세션이 물려준 변수와
+착지 도구의 `HERDR_*` 제어 변수는 빼고).
 
 지킬 것:
 
