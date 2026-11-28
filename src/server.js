@@ -6077,7 +6077,10 @@ async function streamResponse(
           break;
         }
         if (framer) break; // client gone — nothing left to salvage
-        throw err; // legacy mode: caller decides (destroys the client socket)
+        // Legacy mode (codex / recovery off): rethrow for the caller's logging
+        // and transport classification. The finally below has already ended
+        // the response plainly at the cut (no injection, no destroy).
+        throw err;
       }
       if (step.done) {
         endedNormally = true;
