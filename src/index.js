@@ -2149,12 +2149,13 @@ function verifyLifecycleState(state, ownerPid, port) {
   }
   const supervisor = readProcessIdentity(state.pid);
   const recordedSupervisor = state.lifecycle.supervisor;
-  const parentExited = supervisor?.ppid === 1
+  // A dead recorded parent means the supervisor was reparented: to pid 1, or to a subreaper (`systemd --user`).
+  const parentExited = Number.isInteger(supervisor?.ppid) && supervisor.ppid !== recordedSupervisor?.ppid
     && Number.isInteger(recordedSupervisor?.ppid)
     && recordedSupervisor.ppid > 1
     && !isPidAlive(recordedSupervisor.ppid);
   const recordedIdentity = parentExited
-    ? { ...recordedSupervisor, ppid: 1 }
+    ? { ...recordedSupervisor, ppid: supervisor.ppid }
     : recordedSupervisor;
   if (!sameProcessIdentity(recordedIdentity, supervisor)
       || !isExpectedServerIdentity(supervisor)) {
