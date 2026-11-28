@@ -7,7 +7,7 @@
 // scripts/win32/). Guide: docs/install/INSTALL-ALL.md §9-4/§9-5. The token is
 // never printed, logged or put on a command line.
 import { randomBytes } from 'node:crypto';
-import { readFile, open, rm, stat } from 'node:fs/promises';
+import { readFile, open, realpath, rm, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { Writable } from 'node:stream';
@@ -97,9 +97,14 @@ export function claudeGlobalConfigPath(env = process.env, home = homedir()) {
  * characters) so an interactive start does not ask whether to use it. Only writes when it is not approved yet;
  * every other field is kept, the write is a rename. Returns { changed } or { error }.
  */
-export async function approveClaudeApiKey(key, path) {
+export async function approveClaudeApiKey(key, given) {
   let raw = null;
   let mode = 0o600;
+  // A symlinked ~/.claude.json (a dotfiles repo) stays a link: the rename goes to the file it points at.
+  let path = given;
+  try { path = await realpath(given); } catch (err) {
+    if (err.code !== 'ENOENT') return { error: err.code || err.message };
+  }
   try {
     raw = await readFile(path, 'utf8');
     mode = (await stat(path)).mode & 0o777;
