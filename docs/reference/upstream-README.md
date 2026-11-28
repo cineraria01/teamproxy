@@ -1101,8 +1101,11 @@ Safety rails, because this surface fronts real subscription credentials:
 - A `prefix` whose first segment collides with a path the proxy owns (`/v1`,
   `/teamclaude`) is refused **at server start**, and the whole BYOK surface stays
   disabled with the reason logged.
-- The control plane (`/teamclaude/*`), the OAuth relay (`/v1/oauth/token`), and
-  any dot-segment path are `404` on this surface.
+- Only a plain API path under `/v1/` is served; everything else is `404` on this
+  surface — the control planes (`/teamclaude/*`, `/teamproxy/*`), the OAuth relay
+  (`/v1/oauth/token`) and the client-credential relays (`/v1/code/...`,
+  `/api/oauth/...`, relayed before the header scrub, so they would carry the BYOK
+  key upstream), cursor mode's OpenAI surface and lane, and any dot-segment path.
 - A BYOK request is never staged as the fleet warm-up probe template, and a BYOK
   `429` never advances the process-global cooldown — one third-party client must
   not be able to stall every Claude Code session.
