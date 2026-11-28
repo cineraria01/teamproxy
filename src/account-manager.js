@@ -1820,8 +1820,12 @@ export class AccountManager {
         // removed during the (awaited) network refresh, its `.index` is stale and
         // would misattribute the write to the survivor that shifted into that slot
         // — and a deleted account's tokens don't need persisting anyway.
+        // Not awaited: the live token is already in memory, and the config
+        // write (a cross-process lock) must not hold every request waiting on
+        // this coalesced refresh. Writes stay ordered (atomicConfigUpdate
+        // serializes them), and a failed write is not a failed refresh.
         if (this.accounts[account.index] === account) {
-          await this._onTokenRefresh?.(account.index, newTokens, previousTokens);
+          this._persistTokens(account, newTokens, previousTokens);
         }
       } catch (err) {
         console.error(`[TeamClaude] Token refresh failed for "${account.name}": ${err.message}`);
@@ -2179,7 +2183,7 @@ export class AccountManager {
     console.log(`[TeamClaude] Updated tokens for account "${account.name}"`);
     // Same liveness guard as ensureTokenFresh: never emit a stale index for a
     // removed account (here the path is synchronous, but keep the invariant uniform).
-    if (persist && this.accounts[account.index] === account) this._onTokenRefresh?.(account.index, {
+    if (persist && this.accounts[account.index] === account) this._persistTokens(account, {
       accessToken,
       refreshToken: account.refreshToken,
       expiresAt: account.expiresAt,
@@ -2187,6 +2191,23 @@ export class AccountManager {
       accountId: account.accountId,
       planType: account.planType,
     }, previousTokens);
+  }
+
+  /**
+   * Start the onTokenRefresh write without waiting for it. Its outcome only
+   * reaches the log: a throw or rejection must never surface as an unhandled
+   * rejection or be read as the refresh itself failing.
+   */
+  _persistTokens(account, tokens, previousTokens) {
+    let write;
+    try {
+      write = this._onTokenRefresh?.(account.index, tokens, previousTokens);
+    } catch (err) {
+      write = Promise.reject(err);
+    }
+    Promise.resolve(write).catch(err => {
+      console.error(`[TeamClaude] Failed to save refreshed token for "${account.name}": ${err?.message ?? err}`);
+    });
   }
 
   /**
