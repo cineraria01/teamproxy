@@ -559,6 +559,40 @@ test('a background token refresh between the park and the cascade does not block
   }
 });
 
+test('Codex 401 body cancelled by the proxy: no uncaught error, the worker keeps serving', async () => {
+  // On Node 18 / early 20 and 22 a Readable.toWeb body cancelled by the 401 path closed its controller again on
+  // the message's 'close' (uncaught ERR_INVALID_STATE, the worker died): the cancel must stay quiet on any Node.
+  const upstream = http.createServer((_req, res) => {
+    res.writeHead(401, { 'content-type': 'application/json' });
+    res.end('{"type":"error","error":{"type":"authentication_error"}}');
+  });
+  const uncaught = [];
+  const onUncaught = err => uncaught.push(err);
+  process.on('uncaughtException', onUncaught);
+  let proxy;
+  try {
+    const upstreamPort = await listen(upstream);
+    const am = new AccountManager([
+      { name: 'a', provider: 'codex', type: 'oauth', accessToken: 'codex-a', expiresAt: Date.now() + 3_600_000 },
+    ], 0.98);
+    proxy = createProxyServer(am, {
+      provider: 'codex', upstream: `http://127.0.0.1:${upstreamPort}`, activeWarmup: false, codexUsageRefresh: false,
+    });
+    const proxyPort = await listen(proxy);
+    const response = await fetch(`http://127.0.0.1:${proxyPort}/codex/responses`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'gpt-5.6', input: [] }),
+    });
+    await response.text();
+    assert.equal(response.status, 401);
+    await new Promise(resolve => setTimeout(resolve, 250)); // past the upstream message's end and close
+    assert.deepEqual(uncaught.map(err => err.code ?? err.message), []);
+    assert.equal((await fetch(`http://127.0.0.1:${proxyPort}/teamclaude/status`)).status, 200);
+  } finally {
+    process.off('uncaughtException', onUncaught);
+    await Promise.all([closeServer(proxy), closeServer(upstream)]);
+  }
+});
+
 test('Codex 401 before a declared subscription end remains an authentication error', async () => {
   const result = await codexCancellation401({ endsAt: new Date(Date.now() + 3_600_000).toISOString() });
 
