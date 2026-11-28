@@ -5894,12 +5894,15 @@ async function streamResponse(
         sseBufferBytes = retainedBytes;
         // Usage parsing is best-effort: a "partial event" that grows this large is
         // a giant content delta or a CRLF-only stream — nothing parseSSEUsage could
-        // read either way. Drop it instead of buffering without bound.
+        // read either way. Drop it instead of buffering without bound — that
+        // event only: parsing resumes after it (a Codex `response.created` echo
+        // can be MiBs, and the `response.completed` usage comes after it). The
+        // dropped event's tail, up to the next boundary, starts mid-line, so
+        // parseSSEUsage finds no `data: ` line of its own there.
         if (sseBuffer.length > 1_048_576) {
           releaseAuxiliaryResponseBytes(sseBufferBytes);
           sseBuffer = EMPTY_BYTES;
           sseBufferBytes = 0;
-          usageBufferDisabled = true;
         }
         for (const event of events) {
           const text = event.toString('utf8');
