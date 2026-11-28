@@ -308,53 +308,13 @@ Herdr core(`hc`) 터미널 `<풀>-proxy` 안에서 돌린다. `hc`가 먼저 설
 `hc`가 없는 맥은 대시보드 없이 `ProgramArguments`를 `[<홈 절대 경로>/.local/bin/<풀>, server]`로 두고, 갱신은
 `<풀> update --no-restart` 뒤 `launchctl kickstart -k gui/$(id -u)/<라벨>`로 한다.
 
+감독 스크립트의 원본은 포크의 `scripts/teamproxy-hc-server` 하나다(시험 `test/hc-server-script.test.js`). 터미널이 끝나면
+지우기 전에 종료 코드·살아 있던 시간·화면 마지막 다섯 줄을 launchd 로그에 남긴다. 30초 안에 끝나면(감독 밖 서버가 포트를 쥔
+「already running」, 계정 0개 등) 헛돎으로 세어(`~/.local/state/teamproxy-hc-server/<풀>.spins`) 다시 띄우기 전 쉬는 시간을
+10초부터 두 배씩 늘린다(상한 10분). 첫 헛돎과 10번째에 `SPINNING:` 한 줄이 찍히고, 오래 돈 뒤 끝나면 횟수를 지운다.
+
 ```sh
-cat > ~/.local/bin/teamproxy-hc-server <<'EOF2'
-#!/bin/sh
-# teamproxy-hc-server <pool>   (pool: teamclaude teamcodex teamgrok teamagy teamcursor)
-# launchd (KeepAlive) runs this in the foreground. The proxy itself (`<pool> server`, TUI dashboard)
-# lives in the Herdr core terminal named <pool>-proxy: view it with `hc attach <pool>-proxy`
-# (Ctrl+\ detaches; `q` in the TUI STOPS the proxy and launchd starts a fresh one). Restart: `hc kill <pool>-proxy`.
-# A live <pool>-proxy terminal is adopted, never started twice; this script exits once it ends.
-POOL=${1:?usage: teamproxy-hc-server <pool>}
-HC=${TEAMPROXY_HC:-$HOME/.local/bin/hc}
-NAME=$POOL-proxy
-
-# live | finished | absent | error (core unreachable: never start then, a duplicate could follow)
-state() {
-  out=$("$HC" get "$NAME" --json 2>/dev/null); rc=$?
-  if [ $rc -eq 3 ]; then echo absent
-  elif [ $rc -ne 0 ]; then echo error
-  elif printf '%s' "$out" | grep -q '"state":"live"'; then echo live
-  else echo finished; fi
-}
-
-while :; do
-  case $(state) in
-    live) break ;;
-    finished) "$HC" rm "$NAME" >/dev/null 2>&1 ;;
-    absent)
-      "$HC" run --bg --json --no-parent --outlive-parent --no-notify --name "$NAME" --cwd "$HOME" -- \
-        /usr/bin/env -i HOME="$HOME" PATH="$PATH" USER="${USER:-$(id -un)}" LOGNAME="${LOGNAME:-$(id -un)}" \
-        SHELL="${SHELL:-/bin/zsh}" TMPDIR="${TMPDIR:-/tmp/}" TERM=xterm-256color LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 \
-        "$HOME/.local/bin/$POOL" server >/dev/null || sleep 3 ;;
-    *) sleep 3 ;;
-  esac
-done
-echo "$(date '+%F %T') watching hc terminal $NAME"
-
-while :; do
-  "$HC" wait "$NAME" --timeout 3600 >/dev/null 2>&1 || sleep 3
-  case $(state) in
-    live|error) ;;
-    *) break ;;
-  esac
-done
-"$HC" rm "$NAME" >/dev/null 2>&1
-echo "$(date '+%F %T') hc terminal $NAME ended"
-exit 0
-EOF2
-chmod 755 ~/.local/bin/teamproxy-hc-server
+install -m 755 ~/src/teamproxy/scripts/teamproxy-hc-server ~/.local/bin/teamproxy-hc-server   # §1에서 받은 포크
 [ -x ~/.local/bin/hc ] || echo "hc가 ~/.local/bin/hc에 없다: TEAMPROXY_HC를 plist EnvironmentVariables에 넣는다"
 
 mkdir -p ~/.local/state/teamcodex ~/.local/state/teamagy ~/.local/state/teamgrok ~/.local/state/teamcursor ~/Library/Logs
