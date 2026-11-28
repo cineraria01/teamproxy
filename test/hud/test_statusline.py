@@ -11,8 +11,10 @@ import subprocess
 import sys
 import tempfile
 import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler
 from urllib.error import HTTPError
+
+from loopback_http import LoopbackHTTPServer
 
 HUD = Path(__file__).resolve().parents[2] / "src/hud"
 sys.path.insert(0, str(HUD))
@@ -149,7 +151,7 @@ def check():
                 else:
                     raise AssertionError("Ambiguous sessions must not look like normal startup")
         config = Path(temporary) / "config.json"
-        with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        with LoopbackHTTPServer(("127.0.0.1", 0), Handler) as server:
             worker = threading.Thread(target=server.serve_forever, daemon=True)
             worker.start()
             config.write_text(json.dumps({"proxy": {"port": server.server_port, "apiKey": "local-test-key"}}))

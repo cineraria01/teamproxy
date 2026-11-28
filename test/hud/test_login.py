@@ -5,9 +5,11 @@ import subprocess
 import sys
 import tempfile
 import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
+
+from loopback_http import LoopbackHTTPServer
 
 HUD = Path(__file__).resolve().parents[2] / "src/hud"
 sys.path.insert(0, str(HUD))
@@ -43,7 +45,7 @@ def check() -> None:
         def log_message(self, format: str, *args: str) -> None:
             return
 
-    with HTTPServer(('127.0.0.1', 0), RedirectHandler) as server:
+    with LoopbackHTTPServer(('127.0.0.1', 0), RedirectHandler) as server:
         worker = threading.Thread(target=server.handle_request)
         worker.start()
         try:
@@ -57,10 +59,10 @@ def check() -> None:
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         proxy = root / "teamcodex"
-        proxy.write_text(f"#!{sys.executable}\n" + '''
-from http.server import BaseHTTPRequestHandler, HTTPServer
+        proxy.write_text(f"#!{sys.executable}\nimport sys\nsys.path.insert(0, {str(Path(__file__).resolve().parent)!r})\n" + '''
+from http.server import BaseHTTPRequestHandler
 from urllib.parse import urlencode
-import sys
+from loopback_http import LoopbackHTTPServer
 
 assert sys.argv[1:] == ['login', '--name', 'test-account'], sys.argv
 class Handler(BaseHTTPRequestHandler):
@@ -75,7 +77,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
     def log_message(self, *args):
         return
-with HTTPServer(('127.0.0.1', 0), Handler) as server:
+with LoopbackHTTPServer(('127.0.0.1', 0), Handler) as server:
     query = urlencode({'state': 'test-state', 'redirect_uri':
                        f'http://localhost:{server.server_port}/auth/callback'})
     print('https://auth.openai.com/oauth/authorize?' + query, flush=True)
