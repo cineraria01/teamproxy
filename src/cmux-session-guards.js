@@ -215,5 +215,7 @@ export function buildResumeCommand({
     ? `TEAMCLAUDE_CONFIG=${shellQuote(configPath)} `
     : '';
   const prompt = continueLastPrompt ? ' continue' : '';
-  return `cd -- ${shellQuote(cwd)} && ${config}${shellQuote(nodePath)} ${shellQuote(scriptPath)} run -- --resume ${shellQuote(sessionId)}${prompt}`;
+  // A resume never raises permissions: the rescued session ran outside teamclaude, asking for them, and `run` gives
+  // a launch without a permission mode the skip flag (`defaultYolo`). `default` is the asking mode.
+  return `cd -- ${shellQuote(cwd)} && ${config}${shellQuote(nodePath)} ${shellQuote(scriptPath)} run -- --permission-mode default --resume ${shellQuote(sessionId)}${prompt}`;
 }
