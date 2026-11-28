@@ -103,6 +103,8 @@ const UPSTREAM_WAIT_CAP_MS = 7 * 24 * 60 * 60 * 1000;
 // [local patch: client-credential paths] see the relayRaw branch in the request
 // handler. Anthropic mode only.
 const CLIENT_CREDENTIAL_PATHS = ['/v1/code/', '/api/oauth/files/', '/api/oauth/file_upload', '/api/oauth/validate'];
+// Worker control paths the supervisor (index.js) fences by exact match.
+const CONTROL_PATHS = new Set(['/teamclaude/status', '/teamclaude/rotate', '/teamclaude/reload', '/teamclaude/accounts/sync']);
 
 function connectionHeaderNames(value) {
   return new Set(
@@ -2539,6 +2541,17 @@ export function createProxyServer(accountManager, config, hooks = {}) {
       const isReloadRequest = req.url === '/teamclaude/reload';
       // Account-only live reload from disk (the SIGHUP twin; Windows has no SIGHUP).
       const isAccountsSyncRequest = req.url === '/teamclaude/accounts/sync';
+      // A control path with a query string is not served and never proxied
+      // (that would spend a pool credential upstream). Not served, because the
+      // supervisor fences these paths by exact match: answering
+      // `/teamclaude/rotate?x=1` here would let a remote caller past it.
+      if (CONTROL_PATHS.has(req.url.split('?', 1)[0]) && req.url.includes('?')) {
+        rejectEarlyRequest(req, res, 404, { 'Content-Type': 'application/json' }, {
+          type: 'error',
+          error: { type: 'not_found_error', message: 'Control paths take no query string.' },
+        });
+        return;
+      }
 
       // BYOK lane. Claude Code never carries this prefix, so no traffic on
       // /v1/... can reach the normalization below — the isolation is structural.
@@ -3041,7 +3054,7 @@ export function createProxyServer(accountManager, config, hooks = {}) {
         // The proxy manages its own tokens via ensureTokenFresh(); intercepting
         // or rewriting client refreshes would cause token rotation conflicts.
         if (provider === 'anthropic'
-            && req.method === 'POST' && req.url === '/v1/oauth/token') {
+            && req.method === 'POST' && req.url.split('?', 1)[0] === '/v1/oauth/token') {
           await relayRaw(
             req,
             res,
