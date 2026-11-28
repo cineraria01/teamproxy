@@ -1542,6 +1542,9 @@ test('CLI api uses the live proxy for relative paths instead of refreshing an ex
     proxy: { port, apiKey: 'tc-test' },
     upstream: 'http://127.0.0.1:9',
     activeWarmup: false,
+    // No keep-alive sweep: it would send the fake refresh token to the real token endpoint at startup, and a fast
+    // 400 invalid_grant parks the account before `api` reads the status (how CI Ubuntu failed this test).
+    tokenRefreshIntervalMs: 0,
     accounts: [{
       name: 'expired',
       type: 'oauth',
