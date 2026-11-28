@@ -2353,6 +2353,26 @@ export function createProxyServer(accountManager, config, hooks = {}) {
     res.end(JSON.stringify(payload));
   }
 
+  // The handler's guarantee layer: after any failure the client gets an
+  // answer (502 while headers are unsent) or a closed socket — never a
+  // response left open. A response already ended (or gone) is left alone.
+  function endFailedResponse(res) {
+    if (res.writableEnded || res.destroyed) return;
+    if (res.headersSent) {
+      res.destroy();
+      return;
+    }
+    try {
+      res.writeHead(502, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        type: 'error',
+        error: { type: 'proxy_error', message: 'Internal proxy error' },
+      }));
+    } catch {
+      res.destroy();
+    }
+  }
+
   function startRequestBodyDeadline(req, res) {
     let timedOut = false;
     let timer = null;
@@ -2746,7 +2766,8 @@ export function createProxyServer(accountManager, config, hooks = {}) {
         && req.headers['transfer-encoding'] == null;
 
       if (bodyFreeStatus) {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
+        // The body is built BEFORE writeHead: a snapshot that throws must reach
+        // the handler's catch with headers unsent (a 502), not as a 200 left open.
         // `host` rides along so `teamcodex status` (a separate process) can show
         // the machine the PROXY runs on — CPU% is measured between status calls
         // by the tracker, RAM/loadavg are instantaneous.
@@ -2754,7 +2775,7 @@ export function createProxyServer(accountManager, config, hooks = {}) {
           && Boolean(proxyApiKey)
           && keyMatches(clientKey, proxyApiKey)
           && req.headers['x-teamcodex-status-identity'] === '1';
-        res.end(JSON.stringify({
+        const statusBody = JSON.stringify({
           ...accountManager.getStatus({ includeIdentity }),
           host: hostTracker.sample(),
           // POST /teamclaude/accounts/sync is served (an older server would forward that path upstream)
@@ -2773,7 +2794,9 @@ export function createProxyServer(accountManager, config, hooks = {}) {
           byok: byokConfig.enabled
             ? { prefix: byokConfig.prefix, ...byokStats }
             : null,
-        }, null, 2));
+        }, null, 2);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(statusBody);
         return;
       }
 
@@ -3039,18 +3062,14 @@ export function createProxyServer(accountManager, config, hooks = {}) {
           } else {
             ctx.status = ctx.status || 502;
             console.error('[TeamClaude] Unhandled error:', err);
-            if (!res.headersSent) {
-              res.writeHead(502, { 'Content-Type': 'application/json' });
-              res.end(JSON.stringify({
-                type: 'error',
-                error: { type: 'proxy_error', message: 'Internal proxy error' },
-              }));
-            }
           }
+          endFailedResponse(res);
         } finally {
           // Release the concurrency slot held by this request (if any). A failover
           // releases the previous account before re-acquiring, so at this point only
-          // the last-held slot remains; releaseAccount guards against double-release.
+          // the last-held slot remains. Clearing ctx.held is what prevents a double
+          // release — releaseAccount only floors inflight at 0, so a second call
+          // would take another request's slot.
           const servedAccount = ctx.held;
           if (ctx.held != null) {
             accountManager.releaseAccount(ctx.held);
@@ -3080,6 +3099,12 @@ export function createProxyServer(accountManager, config, hooks = {}) {
             } finally {
               inFlightProxied--;
               if (byokMatch) byokStats.inflight -= 1;
+              // Outermost layer of the proxied path: no return, swallowed error
+              // or throwing cleanup above may leave the client waiting.
+              if (!res.writableEnded && !res.destroyed) {
+                console.error(`[TeamClaude] ${req.method} ${req.url} finished with its response still open — closing it`);
+                endFailedResponse(res);
+              }
             }
           }
         }
@@ -3088,6 +3113,7 @@ export function createProxyServer(accountManager, config, hooks = {}) {
       if (!bodyDeadline?.didTimeout()) {
         console.error('[TeamClaude] Unhandled error:', err);
       }
+      endFailedResponse(res);
     }
   });
 
@@ -6151,21 +6177,28 @@ async function streamResponse(
     outcome.responseCompleted = endedNormally
       && (terminalObserver?.sawResponseCompleted || encodedTerminalObserver?.sawResponseCompleted || false);
   } finally {
-    releaseAuxiliaryResponseBytes(capacityPrefix.length);
-    // Cancel upstream reader to stop consuming data nobody needs
-    reader.cancel().catch(() => {});
-    if (spillFile) await spillFile.close().catch(() => {});
-    if (spillPath && !spillUnlinked) await unlink(spillPath).catch(() => {});
-    framer?.dispose();
-    if (!framer) terminalObserver?.dispose();
-    encodedTerminalObserver?.dispose();
-    releaseAuxiliaryResponseBytes(sseBufferBytes);
-    // Headers still deferred = nothing of this attempt was exposed (a flush
-    // commits them with its first chunk), so its staged frames are dropped.
-    if (stagedReservedBytes > 0 && !res.headersSent) releaseReservedResponseBytes(stagedReservedBytes);
-    // Only end a response whose headers went out — a deferred-headers response
-    // being handed back for replay (preStreamFailure) must stay untouched.
-    if (res.headersSent && !res.writableEnded) res.end();
+    // Ending the response is the OUTER layer: whatever the cleanup chain
+    // throws (2026-09-08: a ledger underflow), a response whose headers went
+    // out still ends — it used to sit after the cleanup and the client waited
+    // forever. The request's own finally reconciles every ledger anyway.
+    try {
+      releaseAuxiliaryResponseBytes(capacityPrefix.length);
+      // Cancel upstream reader to stop consuming data nobody needs
+      reader.cancel().catch(() => {});
+      if (spillFile) await spillFile.close().catch(() => {});
+      if (spillPath && !spillUnlinked) await unlink(spillPath).catch(() => {});
+      framer?.dispose();
+      if (!framer) terminalObserver?.dispose();
+      encodedTerminalObserver?.dispose();
+      releaseAuxiliaryResponseBytes(sseBufferBytes);
+      // Headers still deferred = nothing of this attempt was exposed (a flush
+      // commits them with its first chunk), so its staged frames are dropped.
+      if (stagedReservedBytes > 0 && !res.headersSent) releaseReservedResponseBytes(stagedReservedBytes);
+    } finally {
+      // Only end a response whose headers went out — a deferred-headers response
+      // being handed back for replay (preStreamFailure) must stay untouched.
+      if (res.headersSent && !res.writableEnded) res.end();
+    }
   }
   return outcome;
 }
