@@ -90,11 +90,19 @@ require('fs').appendFileSync(process.env.FAKE_LOG, 'tmux ' + process.argv.slice(
 // proxy terminal) is never reached.
 const FAKE_HC = `#!/usr/bin/env node
 const args = process.argv.slice(2);
+const fs = require('fs');
 if (args[0] === 'get') {
   if (process.env.FAKE_HC_LIVE !== '1') process.exit(3);
-  console.log(JSON.stringify({ address: 't9', name: args[1], state: 'live', status: null }));
+  // The terminal's process is the state file's server, unless FAKE_HC_ELSEWHERE says the port is held outside it
+  // ('always', or 'after-kill': a server outside the terminal won the race after the restart).
+  let pid = null;
+  try { pid = JSON.parse(fs.readFileSync(process.env.TEAMCLAUDE_CONFIG.replace(/\\.json$/, '.server.json'), 'utf8')).pid; } catch {}
+  const killed = fs.existsSync(process.env.FAKE_LOG) && /^hc kill /m.test(fs.readFileSync(process.env.FAKE_LOG, 'utf8'));
+  const where = process.env.FAKE_HC_ELSEWHERE;
+  if (where === 'always' || (where === 'after-kill' && killed)) pid = 1;
+  console.log(JSON.stringify({ address: 't9', name: args[1], state: 'live', status: null, pid, foreground: { pid } }));
 } else if (args[0] === 'kill') {
-  require('fs').appendFileSync(process.env.FAKE_LOG, 'hc ' + args.join(' ') + '\\n');
+  fs.appendFileSync(process.env.FAKE_LOG, 'hc ' + args.join(' ') + '\\n');
   require('./restart.js');
 }
 `;
@@ -437,6 +445,25 @@ test('macOS: a launchd label not ending in .<pool> is found by its teamproxy-hc-
   await startServer(w2, w2.claude);
   const other = await update(w2, ['--dry-run'], { ...env, FAKE_LAUNCHD_COMMAND: '/bin/sh /Users/x/.local/bin/teamproxy-hc-server teamclaudex' });
   assert.equal(other.result.installs[0].result, 'no_restart_method');
+});
+
+test('macOS: a server outside the hc terminal is not supervised: stop before changing anything', { skip: process.platform !== 'darwin' }, async () => {
+  const w = await makeWorld();
+  await startServer(w, w.claude);
+  const { status, result } = await update(w, [], { FAKE_HC_ELSEWHERE: 'always' });
+  assert.equal(status, 1);
+  assert.equal(result.installs[0].result, 'no_restart_method');
+  assert.equal(version(w.claude), 'A');
+  assert.doesNotMatch(existsSync(w.log) ? readFileSync(w.log, 'utf8') : '', /^hc kill /m, 'the unrelated terminal is left alone');
+});
+
+test('macOS: a new server that is not the hc terminal\'s after the restart is a failed restart, not an update', { skip: process.platform !== 'darwin' }, async () => {
+  const w = await makeWorld();
+  await startServer(w, w.claude);
+  const { status, result, stderr } = await update(w, [], { FAKE_HC_ELSEWHERE: 'after-kill' });
+  assert.equal(status, 1, stderr);
+  assert.notEqual(result.installs[0].result, 'updated');
+  assert.match(result.installs[0].failure ?? '', /teamclaude-proxy/);
 });
 
 test('macOS: without the hc terminal an old tmux session is not a supervisor any more (tmux removed 2026-11-13)', { skip: process.platform !== 'darwin' }, async () => {
