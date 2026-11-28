@@ -1624,6 +1624,9 @@ async function superviseServerCommand() {
     });
     process.once('SIGINT', () => requestShutdown());
     process.once('SIGTERM', () => requestShutdown());
+    // `hc kill` (the launchd restart) hangs up first; without this the supervisor died on the spot, leaving the
+    // state file and cutting its clients. (`reload` signals the worker, never the supervisor.)
+    process.once('SIGHUP', () => requestShutdown());
   });
 
   await clearServerState();
@@ -1957,7 +1960,11 @@ async function proxyWorkerCommand() {
     // Persist the quota snapshot on every exit path (TUI quit, SIGINT/SIGTERM
     // → server.close → process.exit) and every minute as a crash backstop
     // (a SIGKILL loses at most the last interval). The 'exit' write is sync.
-    process.on('exit', () => { saveQuotaSnapshot(); removeQuotaTempFilesSync(); });
+    process.on('exit', () => {
+      if (tui?.running) tui.stop(); // an uncaught exception still gives the terminal back
+      saveQuotaSnapshot();
+      removeQuotaTempFilesSync();
+    });
     setInterval(saveQuotaSnapshotAsync, 60_000).unref();
     // Keep idle OAuth refresh chains rotating and retry refresh-caused errors.
     // A numeric 0 disables the sweep; malformed values use the 5-minute default.
@@ -2014,11 +2021,14 @@ async function proxyWorkerCommand() {
     }
   });
 
-  if (!tui) {
+  // TUI mode too (every hc-terminal server is one): without a handler SIGTERM (stop, restart, update, the
+  // supervisor's shutdown) killed the worker outright — no 'exit' quota snapshot, alternate screen left on.
+  {
     let shuttingDown = false;
     const shutdown = () => {
       if (shuttingDown) return;
       shuttingDown = true;
+      tui?.stop();
       console.log('\n[TeamClaude] Shutting down...');
       const forceExit = setTimeout(() => {
         console.error('[TeamClaude] Graceful shutdown timed out; forcing exit.');
