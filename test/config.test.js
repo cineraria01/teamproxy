@@ -14,12 +14,14 @@ import {
   saveConfig,
   createTokenRefreshPersister,
   diskIsStaler,
+  planOAuthImport,
   syncAccountsFromDisk,
   writeQuotaCache,
   writeQuotaCacheSync,
 } from '../src/config.js';
 import { applyTuiAccountMutation } from '../src/tui.js';
 import { AccountManager } from '../src/account-manager.js';
+import { importCredentials } from '../src/oauth.js';
 
 // node --test runs each test file in its own process, so setting TEAMCLAUDE_CONFIG
 // (and the module-level write chain) here doesn't leak into other test files.
@@ -638,6 +640,80 @@ test('diskIsStaler compares expiries in milliseconds and needs both', () => {
   assert.equal(diskIsStaler({ expiresAt: now + 1 }, { expiresAt: now + 1 }), false);
   assert.equal(diskIsStaler({}, { expiresAt: now }), false);
   assert.equal(diskIsStaler({ expiresAt: now }, {}), false);
+});
+
+test('import without a profile updates the account already holding the same refresh chain', () => {
+  const accounts = [
+    { name: 'lt-1', type: 'oauth', accountUuid: 'u1', accessToken: 'at0', refreshToken: 'rt0', expiresAt: 1, enabled: false, priority: 2, maxConcurrent: 4 },
+  ];
+  const creds = { accessToken: 'at0', refreshToken: 'rt0', expiresAt: 2 };
+  const plan = planOAuthImport(accounts, { profile: { error: 'network down' }, creds, source: 'import' });
+
+  assert.equal(plan.index, 0, 'no second account on the same refresh token');
+  assert.equal(plan.previous, accounts[0]);
+  assert.equal(plan.account.name, 'lt-1');
+  assert.equal(plan.account.accountUuid, 'u1');
+  assert.equal(plan.account.enabled, false);
+  assert.equal(plan.account.priority, 2);
+  assert.equal(plan.account.maxConcurrent, 4);
+});
+
+test('import by name without a profile keeps the stored accountUuid', () => {
+  const accounts = [{ name: 'lt-1', type: 'oauth', accountUuid: 'u1', accessToken: 'old', refreshToken: 'old-r', expiresAt: 1 }];
+  const plan = planOAuthImport(accounts, {
+    name: 'lt-1', profile: null, creds: { accessToken: 'new', refreshToken: 'new-r', expiresAt: 2 }, source: 'import',
+  });
+
+  assert.equal(plan.index, 0);
+  assert.equal(plan.account.accountUuid, 'u1');
+  assert.equal(plan.account.refreshToken, 'new-r');
+});
+
+test('import with a profile matches by accountUuid, else adds the first free account-N', () => {
+  const accounts = [
+    { name: 'account-1', type: 'oauth', accountUuid: 'u1', accessToken: 'a', refreshToken: 'r', expiresAt: 1 },
+    { name: 'account-3', type: 'oauth', accountUuid: 'u3', accessToken: 'c', refreshToken: 'q', expiresAt: 1 },
+  ];
+  const byUuid = planOAuthImport(accounts, {
+    name: 'me@example.com', profile: { accountUuid: 'u3', email: 'me@example.com' },
+    creds: { accessToken: 'n', refreshToken: 'nr', expiresAt: 2 }, source: 'login',
+  });
+  assert.equal(byUuid.index, 1);
+  assert.equal(byUuid.account.name, 'me@example.com');
+  assert.equal(byUuid.account.source, 'login');
+
+  const fresh = planOAuthImport(accounts, {
+    profile: { error: 'down' }, creds: { accessToken: 'x', refreshToken: 'xr', expiresAt: 2 }, source: 'import',
+  });
+  assert.equal(fresh.index, -1);
+  assert.equal(fresh.previous, null);
+  assert.equal(fresh.account.name, 'account-2');
+  assert.equal(fresh.account.accountUuid, null);
+});
+
+test('a same refresh token held under another accountUuid is not taken over', () => {
+  const accounts = [{ name: 'other', type: 'oauth', accountUuid: 'u9', accessToken: 'a', refreshToken: 'r', expiresAt: 1 }];
+  const plan = planOAuthImport(accounts, {
+    name: 'me@example.com', profile: { accountUuid: 'u1', email: 'me@example.com' },
+    creds: { accessToken: 'a', refreshToken: 'r', expiresAt: 2 }, source: 'import',
+  });
+  assert.equal(plan.index, -1);
+});
+
+test('import stores expiresAt in milliseconds', async () => {
+  const plan = planOAuthImport([], {
+    profile: null, creds: { accessToken: 'a', refreshToken: 'r', expiresAt: 1798000000 }, source: 'import',
+  });
+  assert.equal(plan.account.expiresAt, 1798000000000);
+
+  const dir = await mkdtemp(join(tmpdir(), 'tc-import-'));
+  try {
+    const file = join(dir, '.credentials.json');
+    await writeFile(file, JSON.stringify({ claudeAiOauth: { accessToken: 'a', refreshToken: 'r', expiresAt: 1798000000 } }));
+    assert.equal((await importCredentials(file)).expiresAt, 1798000000000);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test('a refresh result still yields to a newer credential another process saved', async () => {
