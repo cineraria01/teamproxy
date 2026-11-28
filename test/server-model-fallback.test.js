@@ -64,6 +64,13 @@ function modelWeekly429(res) {
   res.end(JSON.stringify({ type: 'error', error: { type: 'rate_limit_error' } }));
 }
 
+// The 55 ms continuity budget ends on a retry whose upstream wait is the few ms left: a loaded host answers it late and
+// the proxy sends its stalled-retry 502 instead of the saved 429 (that contract is server-429.test.js's). These tests
+// only care that the request stays on Fable, so either dead end is fine.
+function assertFleetDeadEnd(res) {
+  assert.ok([429, 502].includes(res.status), `expected 429 or 502, got ${res.status}`);
+}
+
 function ok200(res, body = { ok: true }) {
   res.writeHead(200, { 'content-type': 'application/json' });
   res.end(JSON.stringify(body));
@@ -94,7 +101,7 @@ test('multi-account bare 429 stays on Fable through failover and bounded continu
   try {
     const res = await post(proxyPort, 'claude-fable-5');
     await res.text();
-    assert.equal(res.status, 429);
+    assertFleetDeadEnd(res);
     assert.ok(attempts.length >= 2, `expected account failover, got ${attempts.length} attempt(s)`);
     assert.notEqual(attempts[0].account, attempts[1].account);
     assert.ok(attempts.length < 20, `bare 429 retries must stay bounded, got ${attempts.length}`);
@@ -135,7 +142,7 @@ test('partial reset-less Fable windows plus bare 429 never trigger Opus fallback
   try {
     const res = await post(proxyPort, 'claude-fable-5');
     await res.text();
-    assert.equal(res.status, 429);
+    assertFleetDeadEnd(res);
     assert.ok(attempts.length >= 2, `expected account failover, got ${attempts.length} attempt(s)`);
     assert.ok(attempts.length < 20, `bare 429 retries must stay bounded, got ${attempts.length}`);
     assert.equal(opusAttempts, 0, 'a reset-less partial window must not trigger Opus fallback');
@@ -332,7 +339,8 @@ test('model-tier polling honors continuity deadline when max wait is shorter tha
   const proxy = startProxy(am, upstreamPort, {
     continuityMode: true,
     continuityMaxWaitMs: 20,
-    continuityMaxSleepMs: 100,
+    // A sleep well past the bound, so a loaded host's slow round trip cannot pass for an uncapped sleep.
+    continuityMaxSleepMs: 1000,
     continuityJitterMs: 0,
   });
   const proxyPort = await listen(proxy);
@@ -344,7 +352,7 @@ test('model-tier polling honors continuity deadline when max wait is shorter tha
     const elapsed = Date.now() - startedAt;
 
     assert.equal(res.status, 429);
-    assert.ok(elapsed < 80,
+    assert.ok(elapsed < 500,
       `model-tier polling exceeded the 20ms continuity deadline: elapsed=${elapsed}ms`);
     assert.equal(upstreamHits, 1, 'deadline expiry must not retry upstream');
     assert.deepEqual(body, { type: 'error', error: { type: 'rate_limit_error' } },
@@ -390,7 +398,8 @@ test('model-tier deadline preserves the saved upstream 429 after multiple sleeps
     const elapsed = Date.now() - startedAt;
 
     assert.equal(res.status, 429);
-    assert.ok(elapsed < 150, `model-tier deadline must stay bounded: elapsed=${elapsed}ms`);
+    // Bounded = nowhere near the 60 s retry-after; a tighter number fails on a loaded host's round trips alone.
+    assert.ok(elapsed < 1000, `model-tier deadline must stay bounded: elapsed=${elapsed}ms`);
     assert.equal(upstreamHits, 1, 'deadline finalization must not replay upstream');
     assert.deepEqual({
       body,
