@@ -1812,6 +1812,7 @@ export class AccountManager {
           delete account._errorFromRefresh;
           delete account.errorReason;
           delete account._errorFromUsagePoll;
+          this._drainWaiters();
         }
         delete account._refreshRetryAt;
         console.log(`[TeamClaude] Token refreshed for account "${account.name}"`);
@@ -2168,6 +2169,7 @@ export class AccountManager {
       delete account.errorReason;
       delete account._errorFromRefresh;
       delete account._errorFromUsagePoll;
+      this._drainWaiters();
     }
     delete account._refreshRetryAt;
     // Fresh external credentials are a fresh evidence baseline: a stale
@@ -2249,6 +2251,10 @@ export class AccountManager {
     } else if (this.currentIndex > index) {
       this.currentIndex--;
     }
+    // A waiter that only this account could serve (pinned to it, or every
+    // other account excluded) has nothing left to wait for — settle it now
+    // instead of at its queue timeout.
+    this._drainWaiters();
   }
 
   /**
