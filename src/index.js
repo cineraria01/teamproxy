@@ -1269,16 +1269,30 @@ async function superviseServerCommand() {
             .some(encoding => encoding.trim() && encoding.trim().toLowerCase() !== 'identity');
           const framer = streamRecovery && !encoded ? new SseFramer() : null;
           sseFramer = framer;
-          // A tracker of its own only needs terminal events: its raw scan holds no frame (a Codex
-          // response.created echoing instructions/tools could otherwise sit in it, up to 4 MiB per stream).
+          // A tracker of its own holds a partial frame (a Codex response.created echoes instructions and tools,
+          // MiBs): its bytes count against the supervisor's buffered-bytes budget and go back when the response
+          // closes. Frame scanning (not the raw scan) also knows a data-only {"type":"response.completed"}.
+          recoverySseTracker?.dispose();
           recoverySseTracker = recoveryIdentity && !encoded
-            ? (framer || Object.assign(new SseFramer(), { passthrough: true }))
+            ? (framer || new SseFramer({
+                reserveBytes: bytes => {
+                  if (bytes > maxBufferedRequestBytes - activeBufferedRequestBytes) return false;
+                  activeBufferedRequestBytes += bytes;
+                  return true;
+                },
+                releaseBytes: bytes => { activeBufferedRequestBytes -= bytes; },
+              }))
             : null;
+          if (recoverySseTracker && recoverySseTracker !== framer) {
+            const tracker = recoverySseTracker;
+            res.once('close', () => tracker.dispose());
+          }
           armStreamIdle(upstreamRes);
           upstreamRes.on('data', chunk => {
             armStreamIdle(upstreamRes);
-            if (recoverySseTracker && recoverySseTracker !== framer) {
-              recoverySseTracker.push(chunk);
+            if (recoverySseTracker && recoverySseTracker !== framer && !res.destroyed) {
+              const tracked = recoverySseTracker.push(chunk);
+              if (tracked) recoverySseTracker.releaseForwarded(tracked.length);
             }
             const bytes = framer ? framer.push(chunk) : chunk;
             // writableEnded guard: retryOrFail may have already ENDED this
