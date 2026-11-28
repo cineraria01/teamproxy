@@ -266,51 +266,89 @@ async function findLatestSession(root, cwd) {
   return null;
 }
 
-function sessionSelector(args) {
+// How each Claude Code option (`claude --help`, 2.1.332, plus the hidden --max-turns, --permission-prompt-tool,
+// --system-prompt-file and --append-system-prompt-file) takes its value, so a launch's options can be told from
+// its positional prompt. Claude's parser (commander): `value` takes the next argument, `optional` the next one
+// not starting with `-`, `variadic` every following one not starting with `-`. Others take none.
+const CLAUDE_OPTION_VALUES = new Map([
+  ...[
+    '--agent', '--agents', '--append-system-prompt', '--append-system-prompt-file', '--autocompact', '--debug-file',
+    '--effort', '--environment', '--fallback-model', '--input-format', '--json-schema', '--max-budget-usd',
+    '--max-turns', '--model', '-n', '--name', '--output-format', '--permission-mode', '--permission-prompt-tool',
+    '--permission-prompts', '--plugin-dir', '--plugin-url', '--remote-control-session-name-prefix', '--session-id',
+    '--setting-sources', '--settings', '--system-prompt', '--system-prompt-file', '--system-prompt-snapshot',
+  ].map(name => [name, 'value']),
+  ...[
+    '--cloud', '-d', '--debug', '--from-pr', '--prompt-suggestions', '--remote-control', '-r', '--resume',
+    '--teleport', '-w', '--worktree',
+  ].map(name => [name, 'optional']),
+  ...[
+    '--add-dir', '--allowedTools', '--allowed-tools', '--betas', '--disallowedTools', '--disallowed-tools', '--file',
+    '--mcp-config', '--tools',
+  ].map(name => [name, 'variadic']),
+  ...[
+    '--allow-dangerously-skip-permissions', '--ax-screen-reader', '--bg', '--background', '--bare', '--brief',
+    '--chrome', '-c', '--continue', '--dangerously-skip-permissions', '--desktop', '--disable-slash-commands',
+    '--exclude-dynamic-system-prompt-sections', '--fork-session', '--forward-subagent-text', '-h', '--help', '--ide',
+    '--include-hook-events', '--include-partial-messages', '--no-chrome', '--no-session-persistence', '-p',
+    '--print', '--replay-user-messages', '--restricted', '--safe-mode', '--strict-mcp-config', '--tmux', '--verbose',
+    '-v', '--version',
+  ].map(name => [name, 'none']),
+]);
+// Options that pick the session: only an exact UUID `--resume`/`--session-id` names one this launcher can watch.
+const CLAUDE_SESSION_OPTIONS = new Set([
+  '-r', '--resume', '--session-id', '-c', '--continue', '--fork-session', '--from-pr', '--teleport', '--cloud',
+]);
+// A resume never raises permissions (a safety refusal must not come back with fewer prompts), so it gets none.
+const CLAUDE_PERMISSION_OPTIONS = new Set([
+  '--dangerously-skip-permissions', '--allow-dangerously-skip-permissions', '--permission-mode',
+]);
+
+// The one rule for what a resume keeps of a launch (the automatic resume here and the cmux rescue): every option but
+// the session selector and the permission options, never the positional prompt (it would run again). Claude Code
+// restores none of them on --resume (2026-11-10, v2.1.321: effort falls back to the saved per-model level, a
+// session without a reply yet reopens on the default model, `-p` would turn a headless run interactive).
+// `selector` is `{ kind: 'new' | 'exact' | 'ambiguous', sessionId }`. `carried` is null when an option this table
+// does not know is followed by an argument that is either its value or the prompt; such a launch is not resumed.
+export function claudeLaunchPlan(args) {
+  const carried = [];
+  const exact = new Set();
+  let ambiguous = false;
+  let unknown = null;
   for (let i = 0; i < args.length; i++) {
-    if (args[i] === '--session-id') {
-      const value = args[i + 1] || '';
-      return UUID_RE.test(value)
-        ? { kind: 'exact', sessionId: value }
-        : { kind: 'ambiguous', sessionId: null };
+    const arg = args[i];
+    if (arg === '--') break;
+    if (!arg.startsWith('-') || arg === '-') continue;
+    const joined = arg.startsWith('--') ? arg.indexOf('=') : -1;
+    const name = joined > 0 ? arg.slice(0, joined) : arg;
+    const kind = CLAUDE_OPTION_VALUES.get(name);
+    const taken = [arg];
+    const free = () => i + 1 < args.length && !args[i + 1].startsWith('-');
+    if (joined < 0) {
+      if (kind === 'value' && i + 1 < args.length) taken.push(args[++i]);
+      else if (kind === 'optional' && free()) taken.push(args[++i]);
+      else if (kind === 'variadic') while (free()) taken.push(args[++i]);
+      else if (kind === undefined && free()) unknown ??= name;
     }
-    if (args[i].startsWith('--session-id=')) {
-      const value = args[i].slice('--session-id='.length);
-      return UUID_RE.test(value)
-        ? { kind: 'exact', sessionId: value }
-        : { kind: 'ambiguous', sessionId: null };
-    }
-    if (args[i] === '--resume' || args[i] === '-r') {
-      const value = args[i + 1] || '';
-      return UUID_RE.test(value)
-        ? { kind: 'exact', sessionId: value }
-        : { kind: 'ambiguous', sessionId: null };
-    }
-    if (args[i].startsWith('--resume=')) {
-      const value = args[i].slice('--resume='.length);
-      return UUID_RE.test(value)
-        ? { kind: 'exact', sessionId: value }
-        : { kind: 'ambiguous', sessionId: null };
-    }
-    if (args[i] === '--continue' || args[i] === '-c') {
-      return { kind: 'ambiguous', sessionId: null };
+    if (CLAUDE_SESSION_OPTIONS.has(name)) {
+      const value = joined > 0 ? arg.slice(joined + 1) : taken[1];
+      if (['-r', '--resume', '--session-id'].includes(name) && UUID_RE.test(value ?? '')) exact.add(value);
+      else ambiguous = true;
+    } else if (!CLAUDE_PERMISSION_OPTIONS.has(name)) {
+      carried.push(...taken);
     }
   }
-  return { kind: 'new', sessionId: null };
+  const selector = ambiguous || exact.size > 1
+    ? { kind: 'ambiguous', sessionId: null }
+    : exact.size === 1
+      ? { kind: 'exact', sessionId: [...exact][0] }
+      : { kind: 'new', sessionId: null };
+  return { selector, carried: unknown ? null : carried, unknownOption: unknown };
 }
 
-// Claude Code restores neither of these on --resume (2026-11-10, v2.1.321): effort falls back to
-// the saved per-model level, and a session without a reply yet reopens on the default model.
-function modelAndEffortArgs(args) {
-  const kept = [];
-  for (let i = 0; i < args.length; i++) {
-    if ((args[i] === '--model' || args[i] === '--effort') && i + 1 < args.length) {
-      kept.push(args[i], args[++i]);
-    } else if (args[i].startsWith('--model=') || args[i].startsWith('--effort=')) {
-      kept.push(args[i]);
-    }
-  }
-  return kept;
+// The prompt goes right after the selector: after a variadic option (`--add-dir /x`) Claude would take it as a value.
+export function claudeResumeArgs(sessionId, carried, prompt = []) {
+  return ['--resume', sessionId, ...prompt, ...carried];
 }
 
 function redactSecrets(text) {
@@ -569,8 +607,12 @@ export async function runClaudeWithRecovery({
   launchCodex,
   log = message => console.error(message),
 }) {
-  const selector = sessionSelector(claudeArgs);
+  const { selector, carried, unknownOption } = claudeLaunchPlan(claudeArgs);
   if (selector.kind === 'ambiguous') {
+    return childExit(spawnClaude(claudeArgs, childEnv));
+  }
+  if (!carried) {
+    log(`[TeamClaude] Automatic resume is off for this launch: ${unknownOption} is not a Claude option this launcher knows, so a resume could not tell its value from the prompt.`);
     return childExit(spawnClaude(claudeArgs, childEnv));
   }
 
@@ -580,8 +622,7 @@ export async function runClaudeWithRecovery({
     sessionId = randomUUID();
     nextArgs = ['--session-id', sessionId, ...nextArgs];
   }
-  const keptArgs = modelAndEffortArgs(claudeArgs);
-  const resumeArgs = (...prompt) => ['--resume', sessionId, ...keptArgs, ...prompt];
+  const resumeArgs = (...prompt) => claudeResumeArgs(sessionId, carried, prompt);
 
   const maxRetries = Number.isFinite(config.claudeAutoResumeMaxRetries)
     ? Math.max(0, Math.floor(config.claudeAutoResumeMaxRetries))
@@ -613,11 +654,11 @@ export async function runClaudeWithRecovery({
     // following UI reopen into another inference POST, even if a caller or a
     // future branch accidentally appends the literal continuation prompt.
     const launchArgs = suppressNextContinuationPrompt
-        && nextArgs.length === 3 + keptArgs.length
+        && nextArgs.length === 3 + carried.length
         && nextArgs[0] === '--resume'
         && UUID_RE.test(nextArgs[1])
-        && nextArgs.at(-1) === 'continue'
-      ? nextArgs.slice(0, -1)
+        && nextArgs[2] === 'continue'
+      ? [...nextArgs.slice(0, 2), ...nextArgs.slice(3)]
       : nextArgs;
     suppressNextContinuationPrompt = false;
     const child = spawnClaude(launchArgs, nextEnv);
