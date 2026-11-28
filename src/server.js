@@ -4762,8 +4762,10 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
       const exhausted = group != null && !verdict.capacity && isAgyInferencePath(req.url);
       if (exhausted) ctx.agyExhausted?.(account, group, verdict.retryDelayMs);
       ctx.tried429.add(account);
+      // The capacity budget counts capacity answers only: an exhausted account before it must not spend it.
+      if (!exhausted) ctx.triedCapacity.add(account);
       const canFailOver = !res.destroyed && retryCount < maxRetries
-        && (exhausted || ctx.tried429.size <= ctx.continuity.rateLimitFailovers)
+        && (exhausted || ctx.triedCapacity.size <= ctx.continuity.rateLimitFailovers)
         && (hasUsable(ctx.tried429) || hasCapped(ctx.tried429));
       if (canFailOver) {
         console.log(exhausted
