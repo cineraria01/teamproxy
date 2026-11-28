@@ -3,6 +3,38 @@
 2026-10-10부터 프록시 포크 `cineraria01/teamproxy`의 `src/hud/`에 들어 있습니다(옛 `cineraria01/teamcodex`, 그 전 `tcodex` 저장소를 합침).
 프록시 설치본마다 함께 들어가므로 따로 설치하지 않습니다. Claude Code 상태줄은 같은 포크의 [`statusline/`](../../statusline/README.md)입니다.
 
+| 파일 | 하는 일 | 언어 |
+|---|---|---|
+| `src/hud/footer.js` | 하단 줄 본체: 2초마다 `GET /teamclaude/status`를 읽어 그리고, 키로 계정을 바꿈, 자기 창 높이를 맞춤 | Node |
+| `src/hud/render.js` | 다섯 풀의 표 그리기 한 벌(Claude 상태줄도 이것을 씀), 상태 읽기, 상태줄 명령 규칙 | Node |
+| `src/hud/launcher.py` | CLI 실행, Herdr 분할 창 열기, 신호 넘기기 | Python(3단계에서 옮길 예정) |
+| `src/hud/codex_login.py` | Codex 브라우저 콜백 붙여넣기 로그인 | Python |
+
+### 하단 줄에서 바로 계정 바꾸기 (2026-11-29)
+
+사용자 요청 「하단에 보이는 상태바 … 에서도 바로 내가 전환하고 싶으면 전환 되면 좋겠는데」. 하단 창을 눌러 초점을 준 뒤 키를 누르고,
+다시 CLI 창을 누릅니다. 하단 줄은 상태를 들고 있지 않고 프록시의 이미 있는 명령만 부릅니다(`<풀> priority|enable|disable|reload`, 폰 화면과
+같은 설정 변경). 설정 파일을 직접 고치지 않습니다.
+
+| 키 | 하는 일 | 부르는 API |
+|---|---|---|
+| ↑/↓ (k/j) | 커서 옮기기(처음 누르면 지금 쓰는 계정에서 시작) | — |
+| Enter, 숫자 1~9 | 커서 계정·그 번호 계정을 맨 앞으로(`priority top`) | `POST /teamproxy/accounts/<n>/priority {"priority":"top","name":…}` |
+| 0 | 커서 계정을 자동 순서로 | `… /priority {"priority":"auto","name":…}` |
+| e | 켜기 / 끄기(끄기는 `e`를 한 번 더) | `… /enable`, `… /disable` |
+| R | 사용량 다시 재기 | `POST /teamproxy/reload` |
+| Esc | 커서·안내 줄 숨기기(다른 키를 누르면 다시 보임) | — |
+
+- 「맨 앞으로」는 같은 세션의 **다음 요청부터** 그 계정으로 갑니다(처리 중인 요청은 원래 계정에서 끝남). 재평가 시각이 지나도, 프록시를
+  다시 띄워도 남습니다(설정의 `priority`). agy·grok·cursor는 계정에 대화 상태가 있어 **새 대화부터** 그 계정입니다. 되돌리기는 `0`.
+- 한도(`usable` 아님)·꺼짐·오류 계정에 Enter는 아무것도 바꾸지 않고 까닭과 리셋까지 남은 시간을 한 줄로 보입니다.
+- 결과 줄(✓ 성공·✗ 오류)은 안내 줄 자리에 10초 보입니다. 표 아래 한 줄만 늘어납니다.
+- 커서는 계정 **이름**에 붙고, 보낼 번호는 키를 누른 순간 상태를 다시 읽어 찾습니다. 본문의 `name`과 그 번호의 계정이 다르면 프록시가
+  `409 account_changed`로 거절하고(그 확인이 있는 판), 하단 줄은 「계정 목록이 바뀌었습니다 — 다시 고르세요」를 보입니다.
+- `127.0.0.1`만 부르고 리다이렉트를 따라가지 않으며 환경 변수 프록시를 쓰지 않습니다. 프록시 키는 설정 파일에서 읽기만 하고 화면에
+  내지 않습니다. 계정 이름의 제어 문자는 `?`로 보입니다. 원격 풀 클라이언트 모드(`teamclaude remote use`)에는 하단 줄이 없습니다.
+- 커서는 계정 이름 칸을 반전(SGR 7)해 보입니다(모양 문자 `▸`는 CJK 터미널에서 두 칸이 될 수 있어 쓰지 않음).
+
 Codex CLI를 실행하면서 하단에 여러 계정의 사용률과 선택 상태를 보여주는 터미널 실행기입니다.
 계정 전환은 외부 TeamCodex 프록시가 담당합니다. 하단에는 구독 기간 종료일과 D-day도 표시합니다.
 
@@ -32,13 +64,13 @@ Cache last: 98.9% | 148,864/150,566 in | new 1,702
 대화 안에서 재로그인이나 별도 Codex 명령이 실행돼도 원래 대화의 사용량을 표시합니다.
 첫 요청 전처럼 세션 로그나 사용량 기록이 아직 없으면 `waiting for usage`를 표시합니다.
 대화를 하나로 식별할 수 없거나 로그 읽기·사용량 검증에 실패하면 `unavailable`을 표시합니다.
-이 표시는 `lsof`와 `ps`가 필요하며, `statusline.py` 단독 실행에는 나타나지 않습니다.
+이 표시는 `lsof`와 `ps`가 필요하며, 실행기 없이 `footer.js`만 띄우면(`--parent-pid` 없음) 나타나지 않습니다.
 
 ### teamclaude (Claude 풀)
 
 `teamclaude`와 `claude` 함수(계정 선택기)도 같은 실행기를 씁니다(래퍼가 `launcher.py --claude`로 부름, 2026-10-10).
 인자 없이 또는 Claude 옵션만 주면 Claude Code 아래에 계정 줄이 붙습니다. 줄은 Claude Code 상태줄
-(`~/.claude/statusline-teamclaude.py`, [`statusline/`](../../statusline/README.md))이 그리는 표 그대로이고 2초마다 갱신합니다.
+([`statusline/`](../../statusline/README.md))과 같은 함수(`src/hud/render.js` `claudeRows`)가 그리는 같은 표이고 2초마다 갱신합니다.
 하단 줄 안에서 뜬 Claude Code에는 `TEAMCLAUDE_HUD=1`이 붙어, Claude 안의 상태줄은 표를 숨기고 모델 줄만 보입니다.
 인쇄 모드(`-p`·`--print`)·`--version`, 터미널이 아닌 실행은 하단 줄 없이 바로 가고, Claude 하위 명령은 `teamclaude -- mcp list`
 (`claude mcp list`)처럼 하단 줄 없이 실행됩니다. `claude N`은 N번 계정에 고정하고 하단 줄에도 그 계정에 `>`가 붙습니다.
@@ -83,21 +115,29 @@ Claude 자동 재개(`autoResumeClaude`)가 다시 띄우는 세션에는 붙이
 
 ### Claude 대화 세션은 추론 xhigh
 
-`teamclaude`로 띄운 Claude Code 대화 세션에는 `--effort`가 없으면 실행기가 `--effort xhigh`를 더합니다. 실행기는 `--model`을 붙이지 않습니다. `teamclaude run`이 `--model`이 없으면 `~/.config/teamclaude.json`의 `launchModel`을 붙이므로, 지휘 기본 모델을 바꿀 때는 `launchModel`을 `~/.claude/settings.json`의 `model`과 같게 둡니다(2026-11-10 둘 다 `claude-fable-5-2`). `CLAUDE_CODE_EFFORT_LEVEL`은 서브에이전트까지 덮어써서 쓰지 않고 실행기가 맡습니다. `--effort max` 같은 값을 주면 그대로 두며, 인쇄 모드와 `--` 하위 명령에는 더하지 않습니다. 2026-10-12(068bf62)에 max로 넣었다가 2026-10-15(cba0ee5)에 뺐고, 2026-11-04 사용자 결정 "teamclaude 기본이 effort max"로 다시 넣었으며, 2026-11-10 사용자 결정(지휘 기본 Fable 5.2 xhigh, 코드 작성·조사·감사 worker는 `teamclaude run -- --model claude-opus-5-5 --effort max`)으로 xhigh로 바꿨습니다.
+`teamclaude`로 띄운 Claude Code 대화 세션에는 `--effort`가 없으면 실행기가 `--effort xhigh`를 더합니다. 실행기는 `--model`을 붙이지 않습니다. 모델은 `~/.claude/settings.json`의 `model`과, `--model`이 없을 때 `teamclaude run`이 붙이는 `~/.config/teamclaude.json`의 `launchModel`이 정하므로 기본 모델을 바꿀 때는 둘을 같게 둡니다. `CLAUDE_CODE_EFFORT_LEVEL`은 서브에이전트까지 덮어써서 쓰지 않고 실행기가 맡습니다. `--effort max` 같은 값을 주면 그대로 두며, 인쇄 모드와 `--` 하위 명령에는 더하지 않습니다.
 
 ### Herdr 안에서는 그 터미널에서 바로 (2026-11-02)
 
 Herdr 터미널(`HC_TERMINAL_ID`가 있음) 안에서 다섯 명령의 CLI는 그 터미널에서 바로 돌고, 하단 줄은
-그 아래 Herdr 분할 창(`herdr-app do pane.split`)으로 붙어 표 줄 수만큼 높이를 맞춘 뒤 초점을 CLI로 돌려줍니다. CLI가 끝나거나 창이
-닫히거나 실행기가 신호를 받으면 하단 줄 창도 닫습니다(신호는 작업 프로세스 그룹 전체로 넘겨 `run` 감독자 아래의 진짜 CLI까지 끝냅니다).
+그 아래 Herdr 분할 창(`herdr-app do pane.split`, `node footer.js --pool <풀> --parent-pid <실행기> --pane-file <파일>`)으로 붙은 뒤 초점을
+CLI로 돌려줍니다. CLI가 끝나거나 창이 닫히거나 실행기가 신호를 받으면 하단 줄 창도 닫습니다(신호는 작업 프로세스 그룹 전체로 넘겨 `run`
+감독자 아래의 진짜 CLI까지 끝냅니다). 실행기가 SIGKILL·OOM으로 죽어 닫지 못하면 하단 줄이 `--parent-pid`가 사라진 것을 1초 안에 보고
+스스로 끝나고, 창은 Herdr가 닫습니다(2026-11-29, 전에는 빈 CLI 창 아래 하단 줄이 남았음).
+
+높이(2026-11-29): 실행기는 설정의 계정 수로 어림한 첫 크기(`layout.resize`, 60 px + 한 줄 20 px) 한 번만 보내고, 그 뒤로는 하단 줄이
+그릴 줄 수와 자기 터미널이 실제로 가진 행 수(TIOCGWINSZ)를 견주어 다르면 자기 창(실행기가 `--pane-file`에 적어 준 pane id)을 맞춥니다.
+처음은 공식대로, 그다음은 실제로 받은 행 수로 한 줄 높이를 다시 재서 보내고, 같은 크기에 네 번까지 시도합니다. 프록시가 늦게 뜨거나
+계정 수가 바뀌어 표가 늘고 줄어도 따라갑니다. 전에는 실행기가 띄울 때 hc가 늦게 알려 주는 rows를 읽어 짐작으로 한 번 맞추었고
+(네 차례 고친 자리), 프록시가 꺼진 채 띄우면 Claude는 1줄로 굳고 다른 풀은 하단 줄이 아예 없었습니다.
 tmux 안에서는 CLI가 Herdr에 보내는 상태 질의(OSC 7501)가 막혀 Herdr가 작업 중·질문 대기·끝남을 보지 못했기 때문입니다(사용자
 결정 "순정이 가장 좋은데", "tmux 없이 하단에 바로 나오면 좋긴 하겠다"). 그 터미널의 프로그램이 실행기와 같은 tty에 있지 않거나(물려받은
-ID), 창이 `표 줄 수 + 10`행보다 낮거나, `herdr-app`·`hc`가 없거나 pane이 없으면(배경 `hc run`) 하단 줄 없이 CLI만 띄우고 이유를
+ID), 창이 `어림한 표 줄 수 + 10`행보다 낮거나, `node`·`herdr-app`·`hc`가 없거나 pane이 없으면(배경 `hc run`) 하단 줄 없이 CLI만 띄우고 이유를
 한 줄 찍습니다(없는 프로그램 이름을 적음). 다만 `herdr-app`이 없는 기계(Herdr 코어만 둔 리눅스 서버)의 Claude는 그 줄 없이
 조용히 뜹니다. `TEAMCLAUDE_HUD`가 없으니 Claude Code 상태줄이 계정 표를 직접 그려 잃는 것이 없기 때문입니다(2026-11-11).
 Herdr 경로는 물려받은 `TEAMCLAUDE_HUD`를 늘 지우고, 하단 줄을 붙인 Claude에만 1을 넣습니다. Codex 하단 줄은
-`statusline.py --codex-pid <실행기 pid>`로 그 실행기 아래 Codex CLI의 `Cache last` 줄을 함께 그립니다(2026-11-13, 옛 tmux 하단 줄의
-`--codex-pane`을 옮김).
+`--parent-pid`의 실행기 아래 Codex CLI의 `Cache last` 줄을 함께 그립니다. `claude N`의 고정 번호는 `--pin N`으로 넘어가 하단 줄에도 `>`가
+그 계정에 붙습니다.
 
 ### tmux 하단 줄 제거 (2026-11-13)
 
@@ -194,7 +234,7 @@ python3 scripts/install.py       # 없는 경우 TeamCodex(프록시 + 실행기
 python3 scripts/install.py --service  # 사용자 systemd 서비스 + 로그인 종료 후 유지
 teamcodex login --name codex-1
 teamcodex login --name codex-2      # 추가할 계정마다 반복
-python3 ~/.local/share/teamcodex-global/lib/node_modules/teamcodex/src/hud/statusline.py   # 현재 상태 한 번 표시(--watch: 2초마다, --agy: teamagy)
+node ~/.local/share/teamcodex-global/lib/node_modules/teamcodex/src/hud/footer.js --pool codex --once   # 현재 상태 한 번 표시(--once 없이: 2초마다 + 키, --pool agy: teamagy)
 teamcodex                        # Codex와 계정 상태줄을 같은 화면에 표시
 teamcodex -- resume SESSION_ID          # 지정한 기존 대화 재개
 ```
@@ -224,8 +264,8 @@ Codex 인수는 그대로 전달됩니다. 예: `teamcodex -m MODEL`,
 `teamcodex --dangerously-bypass-approvals-and-sandbox`. 마지막 옵션은 승인 확인과 샌드박스를
 해제합니다. 실행기가 기본으로 추가하지 않으며, 생략 시 기존 Codex 설정을 따릅니다.
 
-Codex를 종료하면 하단 줄 창도 닫힙니다. 창 폭은 상관없습니다(좁으면 계정 줄의 오른쪽이 잘립니다). 높이가 표 줄 수 + 10행보다 낮으면
-하단 줄 없이 CLI만 띄웁니다(2026-10-10, 예전에는 70열·12행 미만이면 실행을 거절했습니다).
+Codex를 종료하면 하단 줄 창도 닫힙니다. 창 폭은 상관없습니다(좁으면 계정 줄의 오른쪽이 잘립니다). 높이가 어림한 표 줄 수 + 10행보다
+낮으면 하단 줄 없이 CLI만 띄웁니다.
 
 ### 명령은 `teamcodex` 하나 (2026-10-10)
 
@@ -357,7 +397,8 @@ Codex CLI의 기본 `tui.status_line`은 내장 항목만 지원합니다. 이 �
 설치 재실행 및 기존 명령 보존을 확인합니다.
 
 ```sh
-npm run test:hud                  # test/hud/*.py + statusline/ 검사(가짜 hc·herdr-app으로 하단 줄 수명 검사)
+node --test test/hud-*.test.js    # 하단 줄·상태줄 그리기(파이썬 시절 출력과 바이트까지 같은지), 키, 창 높이, 합격 기준 1~8
+npm run test:hud                  # test/hud/*.py(가짜 hc·herdr-app으로 실행기·하단 줄 수명) + statusline/test_install.sh
 ```
 
 기존 TeamCodex가 있으면 그대로 사용합니다(래퍼에 실행기 분기가 없으면 위 블록을 넣으라고 안내합니다).
