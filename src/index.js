@@ -2516,8 +2516,14 @@ async function exitThroughService(verb) {
     const config = await loadConfig();
     return config ? (await findRunningServer(config))?.pid ?? null : null;
   };
+  // A server outside the supervisor: the same verified, drained signal path as an unsupervised stop.
+  const stopOutside = async () => {
+    const r = await stopRunningServer();
+    if (r.stopped || r.reason === 'not-running') return '';
+    return `the server outside the supervisor (pid ${r.pid ?? '?'}) could not be stopped (${r.reason}).`;
+  };
   const failure = await serviceLifecycle(verb, {
-    cli: cliName(), configPath: getConfigPath(), isUp, livePid, quiesce: quiesceRunningServer,
+    cli: cliName(), configPath: getConfigPath(), isUp, livePid, stopOutside, quiesce: quiesceRunningServer,
   });
   if (failure === null) return;
   if (failure) console.error(`[${cliName()}] ${failure}`);

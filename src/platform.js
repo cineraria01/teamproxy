@@ -66,7 +66,12 @@ export function supervisorOf(pool, configPath) {
     const unit = verb => ['systemctl', '--user', verb, pool];
     return {
       label: `systemd user unit ${pool}`, running, restart: unit('restart'), restartLabel: unit('restart').join(' '),
-      stop: unit('stop'), start: unit('start'), owns: () => true,
+      stop: unit('stop'), start: unit('start'),
+      // systemctl stop/restart reach only the unit's own processes, so a server started beside it is not its.
+      owns: pid => {
+        const main = Number(sh('systemctl', ['--user', 'show', '-p', 'MainPID', '--value', pool]).stdout.trim());
+        return main > 1 && (pid === main || descendsFrom(pid, main));
+      },
     };
   }
   const label = launchdLabel(pool);
@@ -109,16 +114,28 @@ async function waitFor(check, ms, step) {
 
 /**
  * macOS/Linux `stop`/`restart` of a supervised pool (the shape of win32.taskLifecycle). `livePid()` = the pid
- * owning the pool's port, or null. A server the supervisor does not own takes the usual path (null). launchd's
- * KeepAlive would start a stopped server again at once, so `stop` there is refused with how to turn the job off.
+ * owning the pool's port, or null. launchd's KeepAlive would start a stopped server again at once, so `stop`
+ * there is refused with how to turn the job off. A server outside the supervisor holding the port (the 2026-11-28
+ * state: the supervisor's own start keeps failing on it) is stopped through `stopOutside()` (the verified,
+ * drained signal path; '' or the error line) and the supervisor is left to start its own — never one served here.
  */
 async function unixLifecycle(verb, {
-  cli, configPath, livePid, quiesce = async () => ({ ok: true }), say = console.log, stopMs = 15_000, startMs = RESTART_TIMEOUT_MS,
+  cli, configPath, livePid, stopOutside, quiesce = async () => ({ ok: true }), say = console.log, stopMs = 15_000,
+  startMs = RESTART_TIMEOUT_MS,
 }) {
   const s = supervisorOf(cli, configPath);
   if (!s) return null;
-  const oldPid = await livePid();
-  if (oldPid && !s.owns(oldPid)) return null;
+  let oldPid = await livePid();
+  if (oldPid && !s.owns(oldPid)) {
+    const failure = await stopOutside();
+    if (failure) return failure;
+    say(`[${cli}] ${s.label} 밖에서 돌던 서버(pid ${oldPid})를 껐습니다.`);
+    oldPid = null;
+    if (verb === 'stop' && !s.stop) {
+      say(`[${cli}] ${s.label}이(가) 곧 자기 서버를 띄웁니다. 끄려면: ${s.off}`);
+      return '';
+    }
+  }
   if (verb === 'stop' && !s.stop) {
     return `${s.label}이(가) 이 풀을 감독합니다 — 멈춰도 곧 다시 띄웁니다. 끄려면: ${s.off}   (다시 띄우기만: ${cli} restart)`;
   }

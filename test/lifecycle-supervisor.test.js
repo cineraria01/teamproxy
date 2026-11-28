@@ -23,13 +23,16 @@ const pids = new Set();
 after(() => { for (const pid of pids) { try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } } });
 
 // The supervisor's restart: end the server it owns, then (unless told not to) start `server` again, detached,
-// with the caller's environment, as launchd/systemd would. Records every step in FAKE_LOG.
+// with the caller's environment, as launchd/systemd would. Records every step in FAKE_LOG. The unit's own server
+// is FAKE_LOG.main when written (0 = none: a server beside it is never touched, as with real systemd), else the
+// state file's (a test that starts the server itself stands for the unit starting it).
 const FAKE_SUPERVISE = `
 const fs = require('fs'); const { spawn } = require('child_process');
 const log = line => fs.appendFileSync(process.env.FAKE_LOG, line + '\\n');
 const state = process.env.TEAMCLAUDE_CONFIG.replace(/\\.json$/, '.server.json');
 let pid = null;
 try { pid = JSON.parse(fs.readFileSync(state, 'utf8')).pid; } catch {}
+try { pid = Number(fs.readFileSync(process.env.FAKE_LOG + '.main', 'utf8')) || null; } catch {}
 if (pid) {
   try { process.kill(pid, 'SIGTERM'); } catch {}
   const until = Date.now() + 10000;
@@ -38,6 +41,7 @@ if (pid) {
 if (process.argv[2] === 'start') {
   const child = spawn(process.execPath, [process.env.FAKE_CLI, 'server'], { detached: true, stdio: 'ignore' });
   log('SPAWN ' + child.pid);
+  fs.writeFileSync(process.env.FAKE_LOG + '.main', String(child.pid));
   child.unref();
 }
 `;
@@ -63,6 +67,13 @@ const FAKE_SYSTEMCTL = `#!/usr/bin/env node
 const fs = require('fs'); const args = process.argv.slice(2);
 if (args.includes('is-active')) process.exit(process.env.FAKE_SYSTEMD === '1' ? 0 : 3);
 if (args.includes('is-enabled')) process.exit(process.env.FAKE_SYSTEMD === '1' ? 0 : 1);
+if (args.includes('show')) {
+  let main = 0;
+  try { main = JSON.parse(fs.readFileSync(process.env.TEAMCLAUDE_CONFIG.replace(/\\.json$/, '.server.json'), 'utf8')).pid; } catch {}
+  try { main = Number(fs.readFileSync(process.env.FAKE_LOG + '.main', 'utf8')); } catch {}
+  console.log(main);
+  process.exit(0);
+}
 if (args.includes('restart') || args.includes('stop') || args.includes('start')) {
   fs.appendFileSync(process.env.FAKE_LOG, 'systemctl ' + args.join(' ') + '\\n');
   process.argv[2] = args.includes('stop') ? 'stop' : 'start'; require('./supervise.js');
@@ -217,21 +228,34 @@ test('launchd supervisor labels: …<pool>, com.local.<pool>, com.cineraria.<poo
   }, /^hc kill teamclaude-proxy$/m));
 });
 
-test('a live hc terminal whose process is not the server on the port is not this server\'s supervisor', async () => {
+// The 2026-11-28 state: launchd's job is loaded (between runs) and a server started outside it holds the port, so
+// each of launchd's starts fails. restart stops that server and leaves the start to launchd; it never serves itself.
+test('restart with launchd loaded and a server outside it on the port stops that server and waits for launchd\'s', async () => {
   const w = await makeWorld();
-  // The terminal is live but its process is pid 1's look-alike: the port is held by a server started by hand.
+  const env = envFor(w, { FAKE_NO_LAUNCHD: undefined, FAKE_LAUNCHD_PID: '-' });
+  const squatter = await startServer(w, env);
+  const r = cli(w, ['restart'], env, 60000);
+  await waitFor(() => squatter.child.exitCode !== null || squatter.child.signalCode !== null, 30000, 'the outside server stopped');
+  const supervised = await startServer(w, env); // launchd's next start, now that the port is free
+  const done = await r;
+  assert.equal(done.status, 0, done.stdout + done.stderr);
+  assert.equal(readState(w)?.pid, supervised.child.pid, 'the port belongs to launchd\'s server');
+  assert.notEqual(readState(w)?.pid, done.pid);
+  assert.doesNotMatch(logText(w), /^hc kill /m);
+});
+
+test('a live hc terminal whose process is not the server on the port: restart stops that server, never serves it', async () => {
+  const w = await makeWorld();
   const env = envFor(w, { FAKE_HC_LIVE: '1', FAKE_NO_LAUNCHD: undefined });
-  const s = await startServer(w, env);
+  const squatter = await startServer(w, env);
   writeFileSync(join(w.bin, 'hc'), FAKE_HC.replace('let pid = null;', 'let pid = 1; return console.log(JSON.stringify({ state: \'live\', pid, foreground: { pid } }));'));
-  const r = cli(w, ['restart'], env, 30000);
-  const fresh = await waitFor(async () => {
-    const st = readState(w);
-    return st && st.pid !== s.child.pid && await up(w.port) ? st : null;
-  }, 25000, 'restarted in place');
-  trackSpawned(w);
-  try { process.kill(fresh.pid, 'SIGTERM'); } catch { /* gone */ }
-  await r;
-  assert.doesNotMatch(logText(w), /^hc kill /m, 'the unrelated terminal is left alone');
+  const r = cli(w, ['restart'], env, 60000);
+  await waitFor(() => squatter.child.exitCode !== null || squatter.child.signalCode !== null, 30000, 'the outside server stopped');
+  const supervised = await startServer(w, env);
+  const done = await r;
+  assert.equal(done.status, 0, done.stdout + done.stderr);
+  assert.equal(readState(w)?.pid, supervised.child.pid);
+  assert.doesNotMatch(logText(w), /^hc kill /m, 'the terminal that is not the server is left alone');
 });
 
 test('stop under launchd says the supervisor owns the pool and how to turn it off, and leaves it running', async () => {
@@ -284,6 +308,28 @@ test('stop under a systemd user unit stops the unit', async () => {
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.match(logText(w), /^systemctl --user stop teamclaude$/m);
   await waitFor(async () => !await up(w.port), 10000, 'server down');
+});
+
+// systemctl stop/restart reach only the unit's processes: a server beside the unit (MainPID 0 here) is stopped
+// through the verified signal path, then the unit is stopped / started.
+test('systemd: a server beside the unit is stopped by stop and replaced by the unit\'s on restart', async () => {
+  const w = await makeWorld();
+  const env = envFor(w, { FAKE_SYSTEMD: '1' });
+  writeFileSync(`${w.log}.main`, '0');
+  const squatter = await startServer(w, env);
+  const stopped = await cli(w, ['stop'], env);
+  assert.equal(stopped.status, 0, stopped.stdout + stopped.stderr);
+  await waitFor(() => squatter.child.exitCode !== null || squatter.child.signalCode !== null, 10000, 'the server beside the unit stopped');
+  assert.match(logText(w), /^systemctl --user stop teamclaude$/m);
+
+  writeFileSync(`${w.log}.main`, '0');
+  const again = await startServer(w, env);
+  const r = await cli(w, ['restart'], env);
+  trackSpawned(w);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.ok(again.child.exitCode !== null || again.child.signalCode !== null, 'the server beside the unit stopped');
+  const spawned = [...logText(w).matchAll(/^SPAWN (\d+)$/gm)].map(m => Number(m[1]));
+  assert.deepEqual(spawned, [readState(w)?.pid], 'the port belongs to the unit\'s server');
 });
 
 test('a server started by hand (no supervisor) still restarts in place', async () => {
