@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import fsPromises from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import {
   appendFile,
   mkdtemp,
@@ -2286,6 +2288,63 @@ test('two launchers on one session: only the first watches it, so the session is
   assert.match(logs.join('\n'), /already watching/);
   // The watcher lets go when it ends.
   await assert.rejects(stat(join(`${transcriptRoot}.teamclaude-recovery-locks`, sessionId)), { code: 'ENOENT' });
+});
+
+test('waiting for a transcript reads the cwd\'s project folder and walks the whole tree only with backoff', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'teamclaude-recovery-walk-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const cwd = join(root, 'my.project');
+  const transcriptRoot = join(root, 'transcripts');
+  await mkdir(cwd);
+  for (let i = 0; i < 5; i++) await mkdir(join(transcriptRoot, `other-${i}`), { recursive: true });
+  let rootWalks = 0;
+  const original = fsPromises.readdir;
+  t.mock.method(fsPromises, 'readdir', (path, ...rest) => {
+    if (path === transcriptRoot) rootWalks += 1;
+    return original(path, ...rest);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+  const calls = [];
+  const result = await runClaudeWithRecovery({
+    claudeArgs: [],
+    childEnv: {},
+    config: { autoResumeClaude: true, claudeAutoResumeMaxRetries: 1, claudeAutoResumeBackoffMs: 0 },
+    cwd,
+    transcriptRoot,
+    pollIntervalMs: 5,
+    fetchStatus: async () => ({ accounts: [] }),
+    waitForConnectionRecovery: async ({ childEnv: recoveryEnv } = {}) => ({ childEnv: recoveryEnv }),
+    spawnClaude(args) {
+      const child = fakeChild();
+      calls.push([...args]);
+      if (calls.length === 1) {
+        const sessionId = args[args.indexOf('--session-id') + 1];
+        // Claude's own folder name for a cwd: every character but letters and digits becomes '-'.
+        const dir = join(transcriptRoot, cwd.replace(/[^a-zA-Z0-9]/g, '-'));
+        setTimeout(async () => {
+          await mkdir(dir, { recursive: true });
+          await appendFile(join(dir, `${sessionId}.jsonl`), `${connectionRefusedRecord(cwd)}\n`);
+        }, 400);
+        setTimeout(() => child.finish(9), 3000);
+      } else {
+        setTimeout(() => child.finish(0), 10);
+      }
+      return child;
+    },
+    launchCodex: async () => {
+      throw new Error('no provider switch');
+    },
+    log() {},
+  });
+  assert.equal(result.status, 0);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1][2], 'continue');
+  // ~80 polls before the transcript appears; before this a walk ran on every one of them.
+  assert.ok(rootWalks <= 12, `whole-tree walks: ${rootWalks}`);
 });
 
 test('a watch lock left by a launcher that is gone is taken over', async t => {
