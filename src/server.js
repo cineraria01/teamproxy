@@ -1487,9 +1487,9 @@ export function createProxyServer(accountManager, config, hooks = {}) {
       });
       up.on('trailers', t => { if (committed) trailers = t; });
       up.on('end', () => {
-        // Headers but not one byte before the end (an RST CANCEL/NO_ERROR): an empty 200 without an end
-        // frame would leave cursor-agent hanging — treat it like a lost upstream.
-        if (!committed && responseHeaders && heldBytes === 0 && streaming && agent) {
+        // A 200 stream commits only once its first Connect envelope is readable, so an end before that (no byte,
+        // or a truncated envelope) would hand cursor-agent a 200 without an end frame — treat it like a lost upstream.
+        if (!committed && responseHeaders && streaming && agent) {
           if (upstreamStream === up) emptyEnds++;
           return upstreamLost();
         }
