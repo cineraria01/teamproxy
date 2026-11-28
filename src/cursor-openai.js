@@ -38,6 +38,7 @@ export const CURSOR_LANE_HOOKS = Object.freeze({ version: 1, hooks: { preToolUse
 export const CURSOR_OPENAI_DEFAULT_MODEL = 'composer-2.5';
 const MODELS_TTL_MS = 10 * 60 * 1000;
 const CHAT_KEEP_MS = 60 * 60 * 1000;
+const MAX_REPLY_PARSES = 64;
 // The same characters parseCursorModels lists (`\w` keeps `_`).
 const MODEL_ID = /^[A-Za-z0-9][\w.:[\]=,-]*$/;
 
@@ -108,6 +109,12 @@ function parsedArguments(raw) {
 }
 
 /** OpenAI chat request → the one prompt cursor-agent gets on stdin. */
+/** The tools the prompt offers; a reply may call only these. */
+function offeredTools(body) {
+  if (body?.tool_choice === 'none') return [];
+  return (Array.isArray(body?.tools) ? body.tools : []).filter(tool => tool?.type === 'function' && tool.function?.name);
+}
+
 export function buildCursorPrompt(body) {
   const instructions = [];
   const conversation = [];
@@ -132,8 +139,7 @@ export function buildCursorPrompt(body) {
     }
   }
   const choice = body?.tool_choice;
-  const tools = choice === 'none' ? [] : (Array.isArray(body?.tools) ? body.tools : [])
-    .filter(tool => tool?.type === 'function' && tool.function?.name)
+  const tools = offeredTools(body)
     .map(tool => ({ name: tool.function.name, description: tool.function.description || '', parameters: tool.function.parameters ?? {} }));
   const forced = choice && typeof choice === 'object' ? choice.function?.name : null;
   const format = body?.response_format;
@@ -198,7 +204,8 @@ function topLevel(spans) {
  * The JSON objects among text's top-level balanced `{…}` spans, last first (lazily). A stray `"` outside braces
  * changes nothing; a span inside another closed span is not top level. An unclosed `{` (with an odd `"` after it)
  * can swallow the answer, so when one is left the text after the first of them is scanned once more. Last first is
- * a heuristic: the model's own answer usually follows anything it quoted. Linear: two scans at most, and the
+ * a heuristic: the model's own answer usually follows anything it quoted. At most the last MAX_REPLY_PARSES spans
+ * are parsed. Linear: two scans at most, and the
  * top-level spans of a scan are disjoint, so every parse together reads the text at most twice — the per-`{`
  * rescan this replaces was quadratic (80 000 `{` took 5 s and held the worker's event loop).
  */
@@ -206,13 +213,15 @@ function* jsonObjects(text) {
   const first = braceSpans(text, 0);
   const candidates = topLevel(first.spans);
   if (first.open.length) {
-    const seen = new Set(candidates.map(([start, end]) => `${start}:${end}`));
+    // A number per span, not a `start:end` string: a flood of spans made as many string keys.
+    const key = ([start, end]) => start * (text.length + 1) + end;
+    const seen = new Set(candidates.map(key));
     for (const span of topLevel(braceSpans(text, first.open[0] + 1).spans)) {
-      if (!seen.has(`${span[0]}:${span[1]}`)) candidates.push(span);
+      if (!seen.has(key(span))) candidates.push(span);
     }
   }
   candidates.sort((a, b) => b[0] - a[0]);
-  for (const [start, end] of candidates) {
+  for (const [start, end] of candidates.slice(0, MAX_REPLY_PARSES)) {
     let value;
     try { value = JSON.parse(text.slice(start, end)); } catch { continue; /* not JSON */ }
     yield value;
@@ -676,10 +685,9 @@ export function createCursorOpenAI({ config = {}, accountManager = null, port, d
       if (result.code !== 0 || !parsed || parsed.is_error || typeof parsed.result !== 'string') {
         return failure(res, parsed?.is_error ? { ...result, stderr: String(parsed.result || result.stderr) } : result);
       }
-      const toolNames = (Array.isArray(body.tools) ? body.tools : []).map(tool => tool?.function?.name).filter(Boolean);
       const completion = chatCompletion({
         id: `chatcmpl-${randomUUID()}`, created: Math.floor(now() / 1000), model,
-        reply: parseCursorReply(parsed.result, body.tool_choice === 'none' ? [] : toolNames), usage: usageOf(parsed),
+        reply: parseCursorReply(parsed.result, offeredTools(body).map(tool => tool.function.name)), usage: usageOf(parsed),
       });
       // Run time vs the model's own time: the rest is cursor-agent starting up.
       const timing = { 'x-teamcursor-run-ms': String(now() - started), 'x-teamcursor-model-ms': String(Number(parsed.duration_ms) || 0) };
