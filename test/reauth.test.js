@@ -469,3 +469,28 @@ test('confirmed Codex subscription end is not presented as a re-authentication e
   assert.doesNotMatch(tui._renderAcct(am.accounts[0], 0, 10, true, false), /reauth/);
   assert.doesNotMatch(tui._renderFooter(), /재인증 필요/);
 });
+
+test('a failed TUI re-authentication restores the usage-poll quarantine tags', async () => {
+  const { tui, am, config } = makeCodexErrorTUI(async account => ({
+    credentials: {
+      accessToken: 'fresh-access', refreshToken: 'fresh-refresh', idToken: 'fresh-id',
+      expiresAt: 999, accountId: account.accountId, accountUuid: account.accountUuid,
+      email: account.name, planType: 'pro',
+    },
+    profile: { accountUuid: account.accountUuid, email: account.name },
+  }));
+  am.accounts[0]._errorFromUsagePoll = true;
+  am.accounts[0]._usageAuthStreak = 2;
+  tui.saveConfig = async () => { throw new Error('disk full'); };
+  const configBefore = structuredClone(config.accounts[0]);
+
+  tui.selIdx = 0;
+  tui._keyNormal('r');
+  await tui._reauthPromise;
+
+  assert.equal(am.accounts[0].credential, 'old-access');
+  assert.equal(am.accounts[0].status, 'error');
+  assert.equal(am.accounts[0]._errorFromUsagePoll, true, 'a later valid usage poll can still heal it');
+  assert.equal(am.accounts[0]._usageAuthStreak, 2);
+  assert.deepEqual(config.accounts[0], configBefore);
+});
