@@ -7,12 +7,14 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
-  chmodSync, copyFileSync, cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync,
+  accessSync, chmodSync, constants, copyFileSync, cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync,
+  rmSync, writeFileSync,
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { emit } from './app-json.js';
+import { STATUSLINE_NODE, STATUSLINE_PYTHON, isOurStatusLine, statusLineCommand } from './hud/render.js';
 
 const DEFAULT_URL = 'https://github.com/cineraria01/teamproxy.git';
 const CODEX_CLIENT_VERSION_FALLBACK = '0.162.1';
@@ -544,27 +546,68 @@ function blobId(data) {
 
 // ── Claude status line ──────────────────────────────────────
 
-// The copies statusline/install.sh puts in the Claude config dir, with install.sh's modes.
-const STATUSLINE_ASSETS = { 'statusline-teamclaude.py': 0o755, 'statusline-wrapper.py': 0o755, 'teamclaude-selector.sh': 0o644, 'statusline-autoupdate.sh': 0o755 };
+// The copies statusline/install.sh puts in the Claude config dir: installed name → [repository path, install.sh's mode].
+const STATUSLINE_ASSETS = {
+  'teamclaude-render.mjs': ['src/hud/render.js', 0o644],
+  'statusline-teamclaude.mjs': ['statusline/statusline-teamclaude.mjs', 0o755],
+  'statusline-wrapper.mjs': ['statusline/statusline-wrapper.mjs', 0o755],
+  'teamclaude-selector.sh': ['statusline/teamclaude-selector.sh', 0o644],
+  'statusline-autoupdate.sh': ['statusline/statusline-autoupdate.sh', 0o755],
+};
+
+/** `node` on PATH (stable across Node upgrades, like install.sh's `command -v node`), else this Node. */
+function nodeOnPath() {
+  for (const folder of (process.env.PATH || '').split(delimiter)) {
+    for (const name of folder ? ['node', 'node.exe'] : []) {
+      try { accessSync(join(folder, name), constants.X_OK); return join(folder, name); } catch { /* next */ }
+    }
+  }
+  return process.execPath;
+}
 
 /**
- * Bring those copies to `commit`'s statusline/ — only on a machine that has the status line, and only files whose
- * bytes the fork's statusline/ history knows (a hand edit is kept with one notice). settings.json, the shell rc and
- * teamclaude-statusline-config.json are never touched; nothing here fails the update.
+ * Point settings.json's statusLine at the Node wrapper when it still runs the Python pair (an install before
+ * 2026-11-29). Only the command changes (timestamped backup); the rest of the file and of statusLine stays.
+ * Returns 'switched', 'node' (already Node), 'other' (not ours: left alone) or 'none'.
+ */
+function switchStatusLineCommand(dir, { dryRun, stamp }) {
+  const path = join(dir, 'settings.json');
+  const original = readText(path);
+  let settings = null;
+  try { settings = original == null ? null : JSON.parse(original); } catch { return 'other'; }
+  const command = settings?.statusLine?.command;
+  if (!command) return 'none';
+  if (isOurStatusLine(command, dir, STATUSLINE_NODE)) return 'node';
+  if (!isOurStatusLine(command, dir, STATUSLINE_PYTHON)) return 'other';
+  if (dryRun) return 'switched';
+  settings.statusLine.command = statusLineCommand(nodeOnPath(), dir);
+  copyFileSync(path, `${path}.bak-${stamp}`);
+  writeFileSync(`${path}.new-${stamp}`, `${JSON.stringify(settings, null, 2)}\n`);
+  renameSync(`${path}.new-${stamp}`, path);
+  return 'switched';
+}
+
+/**
+ * Bring those copies to `commit`'s — only on a machine that has the status line, and only files whose bytes the
+ * fork's history knows (a hand edit is kept with one notice). An install still on the Python pair gets the Node
+ * files first, then its settings.json statusLine command switched to them; the Python files go on a later sync,
+ * once the settings already point at Node (a Claude Code started before the switch may still run the old command).
+ * The shell rc and teamclaude-statusline-config.json are never touched; nothing here fails the update.
  */
 export function syncStatusline({ gitDir, commit, dryRun, say }) {
-  const dir = process.env.CLAUDE_DIR || join(homedir(), '.claude'); // install.sh's folder (src/hud reads ~/.claude)
-  if (!existsSync(join(dir, 'statusline-teamclaude.py'))) return { result: 'not_installed' };
+  const dir = process.env.CLAUDE_DIR || join(homedir(), '.claude'); // install.sh's folder (never CLAUDE_CONFIG_DIR)
+  if (![...STATUSLINE_NODE, ...STATUSLINE_PYTHON].some(n => existsSync(join(dir, n)))) return { result: 'not_installed' };
   try {
     const shaFile = join(dir, 'teamclaude-statusline-installed-sha');
     const installed = readText(shaFile)?.trim();
     const revs = [commit, 'refs/remotes/origin/main'];
     if (/^[0-9a-f]{40}$/.test(installed ?? '')
         && run('git', ['-C', gitDir, 'cat-file', '-e', `${installed}^{commit}`]).status === 0) revs.push(installed);
-    const history = new Set(git(['-C', gitDir, 'rev-list', '--objects', ...revs, '--', 'statusline']).split('\n').map(l => l.split(' ')[0]));
+    const history = new Set(git(['-C', gitDir, 'rev-list', '--objects', ...revs, '--', 'statusline', 'src/hud/render.js'])
+      .split('\n').map(l => l.split(' ')[0]));
     const replace = []; const local = []; const skipped = [];
-    for (const name of Object.keys(STATUSLINE_ASSETS)) {
-      const want = run('git', ['-C', gitDir, 'cat-file', 'blob', `${commit}:statusline/${name}`], { encoding: 'buffer' });
+    for (const [name, [from]] of Object.entries(STATUSLINE_ASSETS)) {
+      const want = run('git', ['-C', gitDir, 'cat-file', 'blob', `${commit}:${from}`], { encoding: 'buffer' });
       if (want.status !== 0) { skipped.push(name); continue; } // an old --ref without this file: leave it
       let have = null;
       try { have = readFileSync(join(dir, name)); } catch { /* missing: install it */ }
@@ -575,24 +618,42 @@ export function syncStatusline({ gitDir, commit, dryRun, say }) {
     const short = commit.slice(0, 7);
     if (local.length) say(`상태줄: 손으로 고친 파일은 그대로 둠 — ${local.map(n => tilde(join(dir, n))).join(', ')}`);
     const out = { dir: tilde(dir), files: replace.map(f => f.name), ...(local.length ? { local } : {}), ...(skipped.length ? { skipped } : {}) };
-    if (dryRun) {
-      if (replace.length) say(`(dry-run) 상태줄: ${out.files.join(', ')}을 ${short}로 바꿉니다`);
-      return { result: replace.length ? 'dry_run' : 'up_to_date', ...out };
-    }
     const stamp = timestamp();
+    // Settings go to the Node wrapper only with every Node file in place (an older target without them changes nothing).
+    const complete = !STATUSLINE_NODE.concat('teamclaude-render.mjs').some(n => skipped.includes(n));
+    if (dryRun) {
+      const settings = complete ? switchStatusLineCommand(dir, { dryRun, stamp }) : null;
+      if (replace.length) say(`(dry-run) 상태줄: ${out.files.join(', ')}을 ${short}로 바꿉니다`);
+      if (settings === 'switched') say('(dry-run) 상태줄: settings.json의 statusLine을 Node 래퍼로 바꿉니다');
+      return { result: replace.length || settings === 'switched' ? 'dry_run' : 'up_to_date', ...out,
+        ...(settings === 'switched' ? { settings } : {}) };
+    }
     for (const { name, data } of replace) {
       const path = join(dir, name);
       if (existsSync(path)) copyFileSync(path, `${path}.pre-${stamp}`);
       writeFileSync(`${path}.new-${stamp}`, data);
-      chmodSync(`${path}.new-${stamp}`, STATUSLINE_ASSETS[name]);
+      chmodSync(`${path}.new-${stamp}`, STATUSLINE_ASSETS[name][1]);
       renameSync(`${path}.new-${stamp}`, path);
       const backups = readdirSync(dir).filter(n => n.startsWith(`${name}.pre-`)).sort();
       for (const old of backups.slice(0, -2)) rmSync(join(dir, old), { force: true });
     }
+    const settings = complete ? switchStatusLineCommand(dir, { dryRun, stamp }) : null;
+    if (settings === 'switched') say(`상태줄: settings.json의 statusLine → Node 래퍼 (백업 settings.json.bak-${stamp})`);
+    // The Python pair, once the settings were already on Node before this sync: only copies the fork knows.
+    const removed = settings === 'node' ? STATUSLINE_PYTHON.filter(name => {
+      const path = join(dir, name);
+      const have = existsSync(path) ? readFileSync(path) : null;
+      if (!have || !history.has(blobId(have))) return false;
+      rmSync(path, { force: true });
+      return true;
+    }) : [];
+    if (removed.length) say(`상태줄: 옛 파이썬 사본 지움 — ${removed.join(', ')}`);
     // The marker claims every copy is `commit`'s: not while a hand edit or a file the target lacks stays behind.
     if (!local.length && !skipped.length && installed !== commit) writeFileSync(shaFile, `${commit}\n`);
     if (replace.length) say(`상태줄: ${out.files.join(', ')} → ${short} (백업 *.pre-${stamp})`);
-    return { result: replace.length ? 'updated' : 'up_to_date', ...out };
+    const changed = replace.length || settings === 'switched' || removed.length;
+    return { result: changed ? 'updated' : 'up_to_date', ...out,
+      ...(settings === 'switched' ? { settings } : {}), ...(removed.length ? { removed } : {}) };
   } catch (err) {
     say(`상태줄: 맞추지 못함 — ${err.message}`);
     return { result: 'failed', dir: tilde(dir), message: err.message };

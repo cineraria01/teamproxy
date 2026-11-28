@@ -30,46 +30,43 @@ claude() {
 
     local number=$1 account
     shift
-    account=$(command teamclaude status --json 2>/dev/null | python3 -c '
-import json
-import sys
-
-accounts = json.load(sys.stdin).get("accounts", [])
-number = int(sys.argv[1])
-# `n` is the account number (the status-line number); the array is config order, but `n` wins.
-# Builds without `n` list config order too, so the position is the number there.
-if any("n" in a for a in accounts):
-    print(next((a.get("name", "") for a in accounts if a.get("n") == number), ""))
-else:
-    print(accounts[number - 1].get("name", "") if 0 < number <= len(accounts) else "")
+    account=$(command teamclaude status --json 2>/dev/null | node -e '
+let raw = "";
+process.stdin.on("data", c => { raw += c; }).on("end", () => {
+  const accounts = JSON.parse(raw).accounts || [];
+  const number = Number(process.argv[1]);
+  // `n` is the account number (the status-line number); the array is config order, but `n` wins.
+  // Builds without `n` list config order too, so the position is the number there.
+  const found = accounts.some(a => "n" in a) ? accounts.find(a => a.n === number)
+    : number > 0 && number <= accounts.length ? accounts[number - 1] : null;
+  console.log(found?.name || "");
+});
 ' "$number" 2>/dev/null)
 
     # Fallback for teamclaude builds without `status --json`: ask the running
-    # proxy's status endpoint directly.
+    # proxy's status endpoint directly (127.0.0.1 only, no environment proxy).
     if [ -z "$account" ]; then
-        account=$(python3 -c '
-import json
-import sys
-import urllib.request
-
-port = 3456
-api_key = None
-try:
-    with open(sys.argv[2] + "/.config/teamclaude.json") as f:
-        proxy = json.load(f).get("proxy") or {}
-        port = proxy.get("port") or 3456
-        api_key = proxy.get("apiKey")
-except (OSError, ValueError):
-    pass
-try:
-    req = urllib.request.Request(f"http://127.0.0.1:{port}/teamclaude/status",
-        headers={"x-teamcodex-status-identity": "1", **({"x-api-key": api_key} if api_key else {})})
-    with urllib.request.urlopen(req, timeout=3) as res:
-        accounts = json.load(res).get("accounts", [])
-except OSError:
-    accounts = []
-index = int(sys.argv[1]) - 1
-print(accounts[index].get("name", "") if 0 <= index < len(accounts) else "")
+        account=$(node -e '
+const fs = require("node:fs");
+const http = require("node:http");
+let port = 3456; let apiKey = null;
+try {
+  const proxy = JSON.parse(fs.readFileSync(process.argv[2] + "/.config/teamclaude.json", "utf8")).proxy || {};
+  port = proxy.port || 3456;
+  apiKey = proxy.apiKey || null;
+} catch { /* defaults */ }
+const index = Number(process.argv[1]) - 1;
+const req = http.get({ host: "127.0.0.1", port, path: "/teamclaude/status", agent: false, timeout: 3000,
+  headers: { "x-teamcodex-status-identity": "1", ...(apiKey ? { "x-api-key": apiKey } : {}) } }, res => {
+  let raw = "";
+  res.on("data", c => { raw += c; }).on("end", () => {
+    let accounts = [];
+    try { accounts = JSON.parse(raw).accounts || []; } catch { /* none */ }
+    console.log(index >= 0 && index < accounts.length ? accounts[index].name || "" : "");
+  });
+});
+req.on("timeout", () => req.destroy());
+req.on("error", () => console.log(""));
 ' "$number" "$HOME" 2>/dev/null)
     fi
 

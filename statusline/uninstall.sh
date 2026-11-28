@@ -1,60 +1,56 @@
 #!/usr/bin/env bash
 # Uninstaller for teamclaude-statusline: removes the statusLine entry it
-# registered and deletes the script. Leaves everything else untouched.
+# registered and deletes the scripts. Leaves everything else untouched.
 set -euo pipefail
 
 CLAUDE_DIR="${CLAUDE_DIR:-$HOME/.claude}"
-SCRIPT_DEST="$CLAUDE_DIR/statusline-teamclaude.py"
-WRAPPER_DEST="$CLAUDE_DIR/statusline-wrapper.py"
-SELECTOR_DEST="$CLAUDE_DIR/teamclaude-selector.sh"
-AUTOUPDATE_DEST="$CLAUDE_DIR/statusline-autoupdate.sh"
 CONFIG_DEST="$CLAUDE_DIR/teamclaude-statusline-config.json"
 SETTINGS="$CLAUDE_DIR/settings.json"
+NODE_BIN=$(command -v node || true)
+[ -n "$NODE_BIN" ] || { echo "error: node (Node.js) is required" >&2; exit 1; }
 
 if [ -f "$SETTINGS" ]; then
-  python3 - "$SETTINGS" "$SCRIPT_DEST" "$WRAPPER_DEST" "$CONFIG_DEST" <<'PY'
-import datetime, json, os, shlex, shutil, sys
-
-settings_path, script_path, wrapper_path, config_path = sys.argv[1:]
-backup = settings_path + ".bak-" + datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-
-
-def is_ours(command):
-    # Same rule as install.sh: the same file under any spelling (link, ~, trailing slash, quoting).
-    if not isinstance(command, str) or not command.strip():
-        return False
-    try:
-        program = shlex.split(command)[0]
-    except (ValueError, IndexError):
-        return False
-    ours = {os.path.realpath(path) for path in (script_path, wrapper_path)}
-    return command in (script_path, wrapper_path) or os.path.realpath(os.path.expanduser(program)) in ours
-
-
-with open(settings_path) as f:
-    settings = json.load(f)
-sl = settings.get("statusLine")
-command = sl.get("command") if isinstance(sl, dict) else None
-if is_ours(command):
-    shutil.copy2(settings_path, backup)
-    try:
-        with open(config_path) as f:
-            previous = json.load(f).get("previousStatusLine")
-    except (OSError, ValueError, AttributeError):
-        previous = None
-    if previous is None or is_ours(previous.get("command") if isinstance(previous, dict) else None):
-        del settings["statusLine"]
-        message = "statusLine removed"
-    else:
-        settings["statusLine"] = previous
-        message = "previous statusLine restored"
-    with open(settings_path, "w") as f:
-        json.dump(settings, f, indent=2, ensure_ascii=False)
-        f.write("\n")
-    print(f"{message} in {settings_path} (backup: {backup})")
-else:
-    print("statusLine in settings.json is not ours; leaving it as-is")
-PY
+  # The "ours" rule (src/hud/render.js isOurStatusLine): the installed copy, else this checkout's.
+  RENDER="$CLAUDE_DIR/teamclaude-render.mjs"
+  SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-/dev/null}")" 2>/dev/null && pwd || true)"
+  if [ ! -f "$RENDER" ] && [ -f "$SRC_DIR/../src/hud/render.js" ]; then RENDER="$SRC_DIR/../src/hud/render.js"; fi
+  "$NODE_BIN" - "$SETTINGS" "$CONFIG_DEST" "$CLAUDE_DIR" "$RENDER" <<'JS'
+const fs = require('node:fs');
+const { pathToFileURL } = require('node:url');
+const [settingsPath, configPath, dir, renderPath] = process.argv.slice(2);
+const d = new Date(); const p2 = n => String(n).padStart(2, '0');
+const backup = `${settingsPath}.bak-${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}-${p2(d.getHours())}`
+  + `${p2(d.getMinutes())}${p2(d.getSeconds())}-${String(process.hrtime()[1]).padStart(9, '0').slice(0, 6)}`;
+(async () => {
+let R;
+try {
+  R = await import(pathToFileURL(renderPath).href);
+} catch {
+  console.log('statusLine left as-is: the TeamClaude renderer (teamclaude-render.mjs) is missing');
+  return;
+}
+const isOurs = command => R.isOurStatusLine(command, dir);
+const settings = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+const sl = settings.statusLine;
+if (isOurs(sl && typeof sl === 'object' ? sl.command : null)) {
+  fs.copyFileSync(settingsPath, backup);
+  let previous = null;
+  try { previous = JSON.parse(fs.readFileSync(configPath, 'utf8')).previousStatusLine ?? null; } catch { previous = null; }
+  let message;
+  if (previous === null || isOurs(previous && typeof previous === 'object' ? previous.command : null)) {
+    delete settings.statusLine;
+    message = 'statusLine removed';
+  } else {
+    settings.statusLine = previous;
+    message = 'previous statusLine restored';
+  }
+  fs.writeFileSync(settingsPath, `${JSON.stringify(settings, null, 2)}\n`);
+  console.log(`${message} in ${settingsPath} (backup: ${backup})`);
+} else {
+  console.log("statusLine in settings.json is not ours; leaving it as-is");
+}
+})().catch(err => { console.error(`error: ${err.message}`); process.exit(1); });
+JS
 fi
 
 if [ -n "${TEAMCLAUDE_SHELL_RC:-}" ]; then
@@ -65,23 +61,23 @@ fi
 
 for SHELL_RC in "${SHELL_RCS[@]}"; do
   [ -f "$SHELL_RC" ] || continue
-  python3 - "$SHELL_RC" <<'PY'
-import datetime, shutil, sys
-
-rc_path = sys.argv[1]
-begin = "# >>> teamclaude-statusline selector >>>"
-end = "# <<< teamclaude-statusline selector <<<"
-with open(rc_path) as f:
-    content = f.read()
-start = content.find(begin)
-finish = content.find(end, start) if start >= 0 else -1
-if start >= 0 and finish >= 0:
-    updated = (content[:start] + content[finish + len(end):]).rstrip() + "\n"
-    shutil.copy2(rc_path, rc_path + ".bak-" + datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f"))
-    with open(rc_path, "w") as f:
-        f.write(updated)
-    print(f"numbered account selector removed from {rc_path}")
-PY
+  "$NODE_BIN" - "$SHELL_RC" <<'JS'
+const fs = require('node:fs');
+const [rcPath] = process.argv.slice(2);
+const begin = '# >>> teamclaude-statusline selector >>>';
+const end = '# <<< teamclaude-statusline selector <<<';
+const content = fs.readFileSync(rcPath, 'utf8');
+const start = content.indexOf(begin);
+const finish = start >= 0 ? content.indexOf(end, start) : -1;
+if (start >= 0 && finish >= 0) {
+  const updated = `${(content.slice(0, start) + content.slice(finish + end.length)).trimEnd()}\n`;
+  const d = new Date(); const p2 = n => String(n).padStart(2, '0');
+  fs.copyFileSync(rcPath, `${rcPath}.bak-${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}-${p2(d.getHours())}`
+    + `${p2(d.getMinutes())}${p2(d.getSeconds())}-${String(process.hrtime()[1]).padStart(9, '0').slice(0, 6)}`);
+  fs.writeFileSync(rcPath, updated);
+  console.log(`numbered account selector removed from ${rcPath}`);
+}
+JS
 done
 
 # Revert the live-reload patch on @karpeleslab/teamclaude, if we applied it.
@@ -92,8 +88,11 @@ if [ -x "$PATCHES_DIR/teamclaude-reload-patch.sh" ]; then
   rm -rf "$PATCHES_DIR"
 fi
 
-rm -f "$SCRIPT_DEST" "$WRAPPER_DEST" "$SELECTOR_DEST" "$CONFIG_DEST" \
-  "$AUTOUPDATE_DEST" \
+# The Node files, and the Python pair an install before 2026-11-29 left.
+rm -f "$CLAUDE_DIR/statusline-teamclaude.mjs" "$CLAUDE_DIR/statusline-wrapper.mjs" "$CLAUDE_DIR/teamclaude-render.mjs" \
+  "$CLAUDE_DIR/statusline-teamclaude.py" "$CLAUDE_DIR/statusline-wrapper.py" \
+  "$CLAUDE_DIR/teamclaude-selector.sh" "$CONFIG_DEST" \
+  "$CLAUDE_DIR/statusline-autoupdate.sh" \
   "$CLAUDE_DIR/teamclaude-statusline-installed-sha" \
   "$CLAUDE_DIR/teamclaude-statusline-update-stamp" \
   "$CLAUDE_DIR/teamclaude-statusline-update.log"

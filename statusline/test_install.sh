@@ -6,15 +6,36 @@ TEST_DIR="$(mktemp -d)"
 trap 'rm -rf "$TEST_DIR"' EXIT
 
 # Keep status-line invocations hermetic: a live installation on this machine
-# shares the default cache path (and would leak real account data in), and
-# ANSI colors would break the exact-line greps below.
+# shares the default cache path (and would leak real account data in), the
+# status line would otherwise read this machine's proxy on the default port,
+# and ANSI colors would break the exact-line greps below.
 export TC_SL_CACHE_FILE="$TEST_DIR/statusline-cache.json"
+export TEAMCLAUDE_CONFIG="$TEST_DIR/no-proxy.json"
+printf '%s\n' '{"proxy":{"port":9}}' > "$TEAMCLAUDE_CONFIG"
 export NO_COLOR=1
 export NO_RELOAD_PATCH=1
+
+# json FILE EXPRESSION: run a Node assertion with `j` = the parsed file (and `a` = the other arguments).
+json() {
+  local file=$1 expression=$2
+  shift 2
+  node -e 'const fs=require("node:fs");const [f,e,...a]=process.argv.slice(1);const j=JSON.parse(fs.readFileSync(f,"utf8"));
+if(!new Function("j","a",`return (${e})`)(j,a)){console.error(`failed: ${e}\n${JSON.stringify(j)}`);process.exit(1)}' \
+    "$file" "$expression" "$@"
+}
+# write_json FILE JS-VALUE [ARGS...]: write a JSON value built from `a` (the other arguments).
+write_json() {
+  local file=$1 expression=$2
+  shift 2
+  node -e 'const fs=require("node:fs");const [f,e,...a]=process.argv.slice(1);fs.writeFileSync(f,JSON.stringify(new Function("a",`return (${e})`)(a)))' \
+    "$file" "$expression" "$@"
+}
 
 TEST_HOME="$TEST_DIR/home"
 TEST_BIN="$TEST_DIR/bin"
 mkdir -p "$TEST_HOME/.claude" "$TEST_BIN"
+# Ubuntu's /etc/bash.bashrc (read even with --rcfile) prints a sudo hint into interactive output unless this exists.
+touch "$TEST_HOME/.hushlogin"
 printf '%s\n' "alias claude='teamclaude run --'" "export KEEP_ME=1" > "$TEST_HOME/.bashrc"
 printf '%s\n' '{"keep": true}' > "$TEST_HOME/.claude/settings.json"
 
@@ -53,21 +74,19 @@ first_rc_checksum=$(cksum < "$TEST_HOME/.bashrc")
 install_once
 test "$first_rc_checksum" = "$(cksum < "$TEST_HOME/.bashrc")"
 
-test -x "$TEST_HOME/.claude/statusline-teamclaude.py"
-test -x "$TEST_HOME/.claude/statusline-wrapper.py"
+test -x "$TEST_HOME/.claude/statusline-teamclaude.mjs"
+test -x "$TEST_HOME/.claude/statusline-wrapper.mjs"
+test -r "$TEST_HOME/.claude/teamclaude-render.mjs"
+cmp -s "$TEST_HOME/.claude/teamclaude-render.mjs" "$REPO_DIR/../src/hud/render.js"
 test -r "$TEST_HOME/.claude/teamclaude-selector.sh"
 test -x "$TEST_HOME/.claude/statusline-autoupdate.sh"
 test -s "$TEST_HOME/.claude/teamclaude-statusline-installed-sha"
 test "$(grep -c '^# >>> teamclaude-statusline selector >>>$' "$TEST_HOME/.bashrc")" -eq 1
 grep -q '^export KEEP_ME=1$' "$TEST_HOME/.bashrc"
-python3 - "$TEST_HOME/.claude/settings.json" <<'PY'
-import json, sys
-
-with open(sys.argv[1]) as f:
-    settings = json.load(f)
-assert settings["keep"] is True
-assert settings["statusLine"]["command"].endswith("statusline-wrapper.py")
-PY
+# The command runs the wrapper with the Node that ran the install (Claude Code's shell may not find another).
+json "$TEST_HOME/.claude/settings.json" \
+  'j.keep === true && j.statusLine.command === `${a[0]} ${a[1]}/statusline-wrapper.mjs` && j.statusLine.refreshInterval === 30' \
+  "$(command -v node)" "$TEST_HOME/.claude"
 # Backups carry a time stamp and an unchanged re-install writes nothing, so the one backup is the user's original.
 test ! -e "$TEST_HOME/.claude/settings.json.bak"
 backups=("$TEST_HOME/.claude/settings.json.bak-"*)
@@ -76,6 +95,12 @@ test "$(cat "${backups[0]}")" = '{"keep": true}'
 rc_backups=("$TEST_HOME/.bashrc.bak-"*)
 test "${#rc_backups[@]}" -eq 1
 ! grep -q 'teamclaude-statusline selector' "${rc_backups[0]}"
+# The registered command draws (the proxy is down here: the rows come from `teamclaude status --json`).
+drawn=$(printf '%s\n' '{"model":{"display_name":"Fable 5"}}' | HOME="$TEST_HOME" PATH="$TEST_BIN:$PATH" \
+  /bin/sh -c "$(node -e 'console.log(JSON.parse(require("node:fs").readFileSync(process.argv[1],"utf8")).statusLine.command)' \
+  "$TEST_HOME/.claude/settings.json")")
+grep -q '^Fable 5$' <<< "$drawn"
+grep -q '^  1\. one@example.c' <<< "$drawn"
 
 selected=$(HOME="$TEST_HOME" PATH="$TEST_BIN:$PATH" \
   bash --noprofile --rcfile "$TEST_HOME/.bashrc" -ic 'claude 2 --continue' 2>/dev/null)
@@ -238,51 +263,32 @@ HOME="$TEST_HOME" SHELL=/bin/zsh CLAUDE_DIR="$TEST_HOME/.claude" \
   PATH="$TEST_BIN:$PATH" \
   "$REPO_DIR/uninstall.sh" >/dev/null
 
-test ! -e "$TEST_HOME/.claude/statusline-teamclaude.py"
+test ! -e "$TEST_HOME/.claude/statusline-teamclaude.mjs"
+test ! -e "$TEST_HOME/.claude/statusline-wrapper.mjs"
+test ! -e "$TEST_HOME/.claude/teamclaude-render.mjs"
 test ! -e "$TEST_HOME/.claude/teamclaude-selector.sh"
 ! grep -q 'teamclaude-statusline selector' "$TEST_HOME/.bashrc"
 grep -q "^alias claude='teamclaude run --'$" "$TEST_HOME/.bashrc"
 grep -q '^export KEEP_ME=1$' "$TEST_HOME/.bashrc"
-python3 - "$TEST_HOME/.claude/settings.json" <<'PY'
-import json, sys
-
-with open(sys.argv[1]) as f:
-    settings = json.load(f)
-assert settings == {"keep": True}
-PY
+json "$TEST_HOME/.claude/settings.json" 'JSON.stringify(j) === JSON.stringify({ keep: true })'
 
 ORCA_HOOK="$TEST_HOME/orca-statusline.sh"
 printf '%s\n' '#!/bin/sh' "printf 'ORCA\\n'" > "$ORCA_HOOK"
 chmod +x "$ORCA_HOOK"
-python3 - "$TEST_HOME/.claude/settings.json" "$ORCA_HOOK" <<'PY'
-import json, sys
-
-settings_path, hook_path = sys.argv[1], sys.argv[2]
-command = (
-    f"if [ -x '{hook_path}' ]; then /bin/sh '{hook_path}'; "
-    "else cat >/dev/null; fi"
-)
-with open(settings_path, "w") as f:
-    json.dump({"keep": True, "statusLine": {"type": "command", "command": command}}, f)
-PY
+write_json "$TEST_HOME/.claude/settings.json" \
+  '({ keep: true, statusLine: { type: "command", command: `if [ -x '"'"'${a[0]}'"'"' ]; then /bin/sh '"'"'${a[0]}'"'"'; else cat >/dev/null; fi` } })' \
+  "$ORCA_HOOK"
 install_once
 combined=$(printf '%s\n' '{"model":{"display_name":"Fable 5"}}' | \
   HOME="$TEST_HOME" PATH="$TEST_BIN:$PATH" \
-  "$TEST_HOME/.claude/statusline-wrapper.py")
+  "$TEST_HOME/.claude/statusline-wrapper.mjs")
 grep -q '^ORCA$' <<< "$combined"
 grep -q '^Fable 5$' <<< "$combined"
 test ! -e "$TEST_HOME/.claude/teamclaude-statusline-update-stamp"
 
 HOME="$TEST_HOME" SHELL=/bin/bash CLAUDE_DIR="$TEST_HOME/.claude" \
   PATH="$TEST_BIN:$PATH" "$REPO_DIR/uninstall.sh" >/dev/null
-python3 - "$TEST_HOME/.claude/settings.json" "$ORCA_HOOK" <<'PY'
-import json, sys
-
-with open(sys.argv[1]) as f:
-    settings = json.load(f)
-assert settings["keep"] is True
-assert sys.argv[2] in settings["statusLine"]["command"]
-PY
+json "$TEST_HOME/.claude/settings.json" 'j.keep === true && j.statusLine.command.includes(a[0])' "$ORCA_HOOK"
 
 WEIRD_CLAUDE="$TEST_HOME/.claude weird ' \$()"
 WEIRD_RC="$TEST_HOME/.weirdrc"
@@ -291,7 +297,7 @@ HOME="$TEST_HOME" SHELL=/bin/bash CLAUDE_DIR="$WEIRD_CLAUDE" \
   "$REPO_DIR/install.sh" >/dev/null
 bash -n "$WEIRD_RC"
 # Claude Code runs statusLine.command through a shell, so a path with spaces or quotes must still run.
-weird_cmd=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["statusLine"]["command"])' \
+weird_cmd=$(node -e 'console.log(JSON.parse(require("node:fs").readFileSync(process.argv[1],"utf8")).statusLine.command)' \
   "$WEIRD_CLAUDE/settings.json")
 weird_out=$(printf '%s\n' '{"model":{"display_name":"Fable 5"}}' | HOME="$TEST_HOME" PATH="$TEST_BIN:$PATH" \
   /bin/sh -c "$weird_cmd")
@@ -309,7 +315,7 @@ NO_TC_HOME="$TEST_DIR/no-teamclaude-home"
 NO_TC_BIN="$TEST_DIR/no-teamclaude-bin"
 mkdir -p "$NO_TC_BIN"
 ln -s /bin/bash "$NO_TC_BIN/bash"
-ln -s "$(command -v python3)" "$NO_TC_BIN/python3"
+ln -s "$(command -v node)" "$NO_TC_BIN/node"
 ! HOME="$NO_TC_HOME" SHELL=/bin/bash CLAUDE_DIR="$NO_TC_HOME/.claude" \
   NO_PROBE=1 PATH="$NO_TC_BIN" "$REPO_DIR/install.sh" >/dev/null 2>&1
 test ! -e "$NO_TC_HOME/.claude/settings.json"
@@ -327,96 +333,82 @@ install_at() {
 install_at "$LINK_HOME/.claude"
 install_at "$REAL_CLAUDE"
 install_at "$LINK_HOME/.claude/"
-python3 - "$REAL_CLAUDE/teamclaude-statusline-config.json" <<'PY'
-import json, sys
-
-assert json.load(open(sys.argv[1]))["previousStatusLine"] is None, open(sys.argv[1]).read()
-PY
+json "$REAL_CLAUDE/teamclaude-statusline-config.json" 'j.previousStatusLine === null'
 
 # A config already holding our own wrapper as "previous" is repaired by the next install, and other keys
 # (autoUpdate) survive a re-install that preserves a new status line.
-python3 - "$REAL_CLAUDE/teamclaude-statusline-config.json" "$LINK_HOME/.claude/statusline-wrapper.py" <<'PY'
-import json, sys
-
-json.dump({"previousStatusLine": {"type": "command", "command": sys.argv[2]}, "autoUpdate": True},
-          open(sys.argv[1], "w"))
-PY
+write_json "$REAL_CLAUDE/teamclaude-statusline-config.json" \
+  '({ previousStatusLine: { type: "command", command: a[0] }, autoUpdate: true })' "$LINK_HOME/.claude/statusline-wrapper.mjs"
 install_at "$REAL_CLAUDE"
-python3 - "$REAL_CLAUDE/teamclaude-statusline-config.json" <<'PY'
-import json, sys
-
-config = json.load(open(sys.argv[1]))
-assert config == {"previousStatusLine": None, "autoUpdate": True}, config
-PY
-python3 - "$REAL_CLAUDE/settings.json" <<'PY'
-import json, sys
-
-json.dump({"statusLine": {"type": "command", "command": "echo NEWMINE"}}, open(sys.argv[1], "w"))
-PY
+json "$REAL_CLAUDE/teamclaude-statusline-config.json" 'j.previousStatusLine === null && j.autoUpdate === true && Object.keys(j).length === 2'
+write_json "$REAL_CLAUDE/settings.json" '({ statusLine: { type: "command", command: "echo NEWMINE" } })'
 install_at "$REAL_CLAUDE"
-python3 - "$REAL_CLAUDE/teamclaude-statusline-config.json" <<'PY'
-import json, sys
-
-config = json.load(open(sys.argv[1]))
-assert config["autoUpdate"] is True and config["previousStatusLine"]["command"] == "echo NEWMINE", config
-PY
+json "$REAL_CLAUDE/teamclaude-statusline-config.json" 'j.autoUpdate === true && j.previousStatusLine.command === "echo NEWMINE"'
 
 # Last guard: a "previous" command that reaches the wrapper under any spelling runs once, never a chain.
 COUNT="$TEST_DIR/previous-count"
-python3 - "$REAL_CLAUDE/teamclaude-statusline-config.json" "$COUNT" "$LINK_HOME/.claude/statusline-wrapper.py" <<'PY'
-import json, shlex, sys
-
-config_path, count, wrapper = sys.argv[1:]
 # Bounded so an unfixed wrapper stops after five levels instead of forking forever.
-command = (f"printf x >> {shlex.quote(count)}; [ $(wc -c < {shlex.quote(count)}) -le 5 ] && "
-           f"exec /bin/sh -c {shlex.quote(shlex.quote(wrapper))}")
-json.dump({"previousStatusLine": {"type": "command", "command": command}}, open(config_path, "w"))
-PY
+write_json "$REAL_CLAUDE/teamclaude-statusline-config.json" \
+  '({ previousStatusLine: { type: "command", command: `printf x >> '"'"'${a[0]}'"'"'; [ $(wc -c < '"'"'${a[0]}'"'"') -le 5 ] && exec /bin/sh -c '"'"'${a[1]}'"'"'` } })' \
+  "$COUNT" "$LINK_HOME/.claude/statusline-wrapper.mjs"
 nested=$(printf '%s\n' '{"model":{"display_name":"Fable 5"}}' | HOME="$LINK_HOME" PATH="$TEST_BIN:$PATH" \
-  "$LINK_HOME/.claude/statusline-wrapper.py")
+  "$LINK_HOME/.claude/statusline-wrapper.mjs")
 test "$(wc -c < "$COUNT" | tr -d ' ')" -eq 1
 test "$(grep -c '^Fable 5$' <<< "$nested")" -eq 1
 
-# Uninstall never restores our own wrapper (under another spelling) as the previous status line.
-python3 - "$REAL_CLAUDE/teamclaude-statusline-config.json" "$REAL_CLAUDE/statusline-wrapper.py" <<'PY'
-import json, shlex, sys
-
-json.dump({"previousStatusLine": {"type": "command", "command": shlex.quote(sys.argv[2])}}, open(sys.argv[1], "w"))
-PY
+# Uninstall never restores our own wrapper (under another spelling, `node` in front) as the previous status line.
+write_json "$REAL_CLAUDE/teamclaude-statusline-config.json" \
+  '({ previousStatusLine: { type: "command", command: `node '"'"'${a[0]}'"'"'` } })' "$REAL_CLAUDE/statusline-wrapper.mjs"
 HOME="$LINK_HOME" CLAUDE_DIR="$LINK_HOME/.claude" TEAMCLAUDE_SHELL_RC="$LINK_HOME/.bashrc" \
   "$REPO_DIR/uninstall.sh" >/dev/null
-python3 - "$REAL_CLAUDE/settings.json" <<'PY'
-import json, sys
+json "$REAL_CLAUDE/settings.json" '!("statusLine" in j)'
 
-settings = json.load(open(sys.argv[1]))
-assert "statusLine" not in settings, settings
-PY
+# An install from before 2026-11-29 (the Python pair, settings on the Python wrapper): a re-install points the
+# settings at the Node wrapper and keeps the Python files (a running Claude Code may still call them); the next
+# install, with the settings already on Node, removes them. The old wrapper is never kept as "previous".
+OLD_HOME="$TEST_DIR/old-home"
+mkdir -p "$OLD_HOME/.claude"
+for name in statusline-teamclaude.py statusline-wrapper.py; do
+  printf '#!/bin/sh\necho OLD %s\n' "$name" > "$OLD_HOME/.claude/$name"
+  chmod +x "$OLD_HOME/.claude/$name"
+done
+write_json "$OLD_HOME/.claude/settings.json" \
+  '({ keep: 1, statusLine: { type: "command", command: `'"'"'${a[0]}'"'"'`, refreshInterval: 30 } })' "$OLD_HOME/.claude/statusline-wrapper.py"
+printf '%s\n' '{"previousStatusLine": null, "autoUpdate": true}' > "$OLD_HOME/.claude/teamclaude-statusline-config.json"
+install_old() {
+  HOME="$OLD_HOME" SHELL=/bin/bash CLAUDE_DIR="$OLD_HOME/.claude" TEAMCLAUDE_SHELL_RC="$OLD_HOME/.bashrc" \
+    NO_PROBE=1 PATH="$TEST_BIN:$PATH" "$REPO_DIR/install.sh" >/dev/null
+}
+install_old
+json "$OLD_HOME/.claude/settings.json" 'j.keep === 1 && j.statusLine.command.endsWith("/statusline-wrapper.mjs")'
+json "$OLD_HOME/.claude/teamclaude-statusline-config.json" 'j.previousStatusLine === null && j.autoUpdate === true'
+test -e "$OLD_HOME/.claude/statusline-wrapper.py"
+test -e "$OLD_HOME/.claude/statusline-teamclaude.py"
+install_old
+test ! -e "$OLD_HOME/.claude/statusline-wrapper.py"
+test ! -e "$OLD_HOME/.claude/statusline-teamclaude.py"
+migrated=$(printf '%s\n' '{"model":{"display_name":"Fable 5"}}' | HOME="$OLD_HOME" PATH="$TEST_BIN:$PATH" \
+  /bin/sh -c "$(node -e 'console.log(JSON.parse(require("node:fs").readFileSync(process.argv[1],"utf8")).statusLine.command)' \
+  "$OLD_HOME/.claude/settings.json")")
+grep -q '^Fable 5$' <<< "$migrated"
+! grep -q 'OLD' <<< "$migrated"
 
 # The selector's proxy-endpoint fallback (no `status --json`) reads a HOME with spaces and quotes.
 WEIRD_HOME="$TEST_DIR/a b'\"c"
 PORT_FILE="$TEST_DIR/status-port"
 mkdir -p "$WEIRD_HOME/.config"
-python3 - "$PORT_FILE" <<'PY' &
-import http.server, json, os, socketserver, sys
-
-class Status(http.server.BaseHTTPRequestHandler):
-    def do_GET(self):
-        body = json.dumps({"accounts": [{"name": "one@example.com"}, {"name": "two@example.com"}]}).encode()
-        self.send_response(200)
-        self.send_header("content-type", "application/json")
-        self.end_headers()
-        self.wfile.write(body)
-
-    def log_message(self, *args):
-        pass
-
-# Not HTTPServer: its bind runs socket.getfqdn(), which can stall for seconds on macOS.
-server = socketserver.TCPServer(("127.0.0.1", 0), Status)
-with open(sys.argv[1] + ".tmp", "w") as f:
-    f.write(str(server.server_address[1]))
-os.replace(sys.argv[1] + ".tmp", sys.argv[1])
-server.serve_forever()
-PY
+node -e '
+const http = require("node:http");
+const fs = require("node:fs");
+const server = http.createServer((req, res) => {
+  res.writeHead(200, { "content-type": "application/json" });
+  res.end(JSON.stringify({ accounts: [{ name: "one@example.com" }, { name: "two@example.com" }] }));
+});
+server.listen(0, "127.0.0.1", () => {
+  fs.writeFileSync(process.argv[1] + ".tmp", String(server.address().port));
+  fs.renameSync(process.argv[1] + ".tmp", process.argv[1]);
+});
+' "$PORT_FILE" &
 STATUS_PID=$!
 trap 'kill "$STATUS_PID" 2>/dev/null || true; rm -rf "$TEST_DIR"' EXIT
 for _ in $(seq 100); do [ -s "$PORT_FILE" ] && break; sleep 0.1; done
@@ -426,3 +418,4 @@ fallback=$(HOME="$WEIRD_HOME" TC_TEST_NO_STATUS=1 PATH="$TEST_BIN:$PATH" \
 kill "$STATUS_PID"
 wait "$STATUS_PID" 2>/dev/null || true
 grep -q 'PIN=two@example.com INDEX=2' <<< "$fallback"
+echo "test_install.sh: ok"

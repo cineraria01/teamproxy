@@ -11,18 +11,20 @@
 #                            live-reload commands (see teamclaude-reload-patch.sh)
 set -euo pipefail
 
-REPO_RAW="https://raw.githubusercontent.com/cineraria01/teamproxy/main/statusline"
+REPO_RAW="https://raw.githubusercontent.com/cineraria01/teamproxy/main"
 CLAUDE_DIR="${CLAUDE_DIR:-$HOME/.claude}"
-SCRIPT_DEST="$CLAUDE_DIR/statusline-teamclaude.py"
-WRAPPER_DEST="$CLAUDE_DIR/statusline-wrapper.py"
+SCRIPT_DEST="$CLAUDE_DIR/statusline-teamclaude.mjs"
+WRAPPER_DEST="$CLAUDE_DIR/statusline-wrapper.mjs"
+RENDER_DEST="$CLAUDE_DIR/teamclaude-render.mjs"
 SELECTOR_DEST="$CLAUDE_DIR/teamclaude-selector.sh"
 AUTOUPDATE_DEST="$CLAUDE_DIR/statusline-autoupdate.sh"
 SHA_DEST="$CLAUDE_DIR/teamclaude-statusline-installed-sha"
 CONFIG_DEST="$CLAUDE_DIR/teamclaude-statusline-config.json"
 SETTINGS="$CLAUDE_DIR/settings.json"
 
-command -v python3 >/dev/null || { echo "error: python3 is required" >&2; exit 1; }
-CACHE_BUST=$(python3 -c 'import time; print(int(time.time()))')
+NODE_BIN=$(command -v node || true)
+[ -n "$NODE_BIN" ] || { echo "error: node (Node.js) is required" >&2; exit 1; }
+CACHE_BUST=$(date +%s)
 if ! command -v teamclaude >/dev/null 2>&1; then
   echo "error: teamclaude is required" >&2
   echo "install: npm install -g @karpeleslab/teamclaude" >&2
@@ -32,7 +34,7 @@ fi
 
 TEAMCLAUDE_SERVER_DOWN=0
 if TEAMCLAUDE_STATUS=$(teamclaude status --json 2>/dev/null); then
-  ACCOUNT_COUNT=$(python3 -c 'import json,sys; print(len(json.load(sys.stdin).get("accounts", [])))' \
+  ACCOUNT_COUNT=$("$NODE_BIN" -e 'let s="";process.stdin.on("data",c=>s+=c).on("end",()=>{try{console.log((JSON.parse(s).accounts||[]).length)}catch{}})' \
     <<< "$TEAMCLAUDE_STATUS" 2>/dev/null || true)
   if [ "$ACCOUNT_COUNT" = 0 ]; then
     echo "error: teamclaude has no accounts" >&2
@@ -51,23 +53,25 @@ fi
 
 mkdir -p "$CLAUDE_DIR"
 
-# Copy assets from a local checkout when run from the repo, otherwise download.
+# Copy assets from a local checkout when run from the repo, otherwise download. Paths are from the repository root:
+# the drawing lives in src/hud/render.js, shared with the account footer.
 SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-/dev/null}")" 2>/dev/null && pwd || true)"
 install_asset() {
-  local name=$1 destination=$2
-  if [ -n "$SRC_DIR" ] && [ -f "$SRC_DIR/$name" ]; then
-    cp "$SRC_DIR/$name" "$destination"
+  local path=$1 destination=$2
+  if [ -n "$SRC_DIR" ] && [ -f "$SRC_DIR/install.sh" ] && [ -f "$SRC_DIR/../$path" ]; then
+    cp "$SRC_DIR/../$path" "$destination"
   else
-    curl -fsSL "$REPO_RAW/$name?v=$CACHE_BUST" -o "$destination"
+    curl -fsSL "$REPO_RAW/$path?v=$CACHE_BUST" -o "$destination"
   fi
 }
 
-install_asset statusline-teamclaude.py "$SCRIPT_DEST"
-install_asset statusline-wrapper.py "$WRAPPER_DEST"
-install_asset teamclaude-selector.sh "$SELECTOR_DEST"
-install_asset statusline-autoupdate.sh "$AUTOUPDATE_DEST"
+install_asset src/hud/render.js "$RENDER_DEST"
+install_asset statusline/statusline-teamclaude.mjs "$SCRIPT_DEST"
+install_asset statusline/statusline-wrapper.mjs "$WRAPPER_DEST"
+install_asset statusline/teamclaude-selector.sh "$SELECTOR_DEST"
+install_asset statusline/statusline-autoupdate.sh "$AUTOUPDATE_DEST"
 chmod +x "$SCRIPT_DEST" "$WRAPPER_DEST" "$AUTOUPDATE_DEST"
-chmod 644 "$SELECTOR_DEST"
+chmod 644 "$SELECTOR_DEST" "$RENDER_DEST"
 
 # Record the installed commit so the self-updater reinstalls only on change.
 # Best-effort: without a SHA the updater just reinstalls once and records it.
@@ -80,76 +84,69 @@ if [ -z "$INSTALLED_SHA" ] && command -v git >/dev/null 2>&1; then
 fi
 [ -n "$INSTALLED_SHA" ] && echo "$INSTALLED_SHA" > "$SHA_DEST"
 
-# Preserve any existing status line, then register the combined wrapper.
-python3 - "$SETTINGS" "$SCRIPT_DEST" "$WRAPPER_DEST" "$CONFIG_DEST" <<'PY'
-import datetime, json, os, shlex, shutil, sys
+# Preserve any existing status line, then register the combined wrapper (run by this Node). The same command and
+# "ours" rule live in the renderer just installed (src/hud/render.js), shared with uninstall.sh, the wrapper and
+# `<pool> update` (src/update.js syncStatusline).
+"$NODE_BIN" - "$SETTINGS" "$CONFIG_DEST" "$CLAUDE_DIR" "$NODE_BIN" "$RENDER_DEST" <<'JS'
+const fs = require('node:fs');
+const path = require('node:path');
+const { pathToFileURL } = require('node:url');
+const [settingsPath, configPath, dir, node, renderPath] = process.argv.slice(2);
+const d = new Date(); const p2 = n => String(n).padStart(2, '0');
+const stamp = `${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}-${p2(d.getHours())}${p2(d.getMinutes())}${p2(d.getSeconds())}`
+  + `-${String(process.hrtime()[1]).padStart(9, '0').slice(0, 6)}`;
+(async () => {
+const R = await import(pathToFileURL(renderPath).href);
+const isOurs = (command, names) => R.isOurStatusLine(command, dir, names);
 
-settings_path, script_path, wrapper_path, config_path = sys.argv[1:]
-stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-
-
-def is_ours(command):
-    # Same file under any spelling (link, ~, trailing slash, quoting): saving our own wrapper as the
-    # "previous" status line made it re-run itself forever (same rule in statusline-wrapper.py, uninstall.sh).
-    if not isinstance(command, str) or not command.strip():
-        return False
-    try:
-        program = shlex.split(command)[0]
-    except (ValueError, IndexError):
-        return False
-    ours = {os.path.realpath(path) for path in (script_path, wrapper_path)}
-    return command in (script_path, wrapper_path) or os.path.realpath(os.path.expanduser(program)) in ours
-
-
-try:
-    with open(settings_path) as f:
-        original = f.read()
-    settings = json.loads(original)
-except FileNotFoundError:
-    original, settings = None, {}
-except ValueError:
-    sys.exit(f"error: {settings_path} is not valid JSON; fix it and re-run")
-
-try:
-    with open(config_path) as f:
-        config = json.load(f)
-except (OSError, ValueError):
-    config = {}
-if not isinstance(config, dict):
-    config = {}
-loaded = dict(config)
-
-previous = settings.get("statusLine")
-previous_command = previous.get("command") if isinstance(previous, dict) else None
-saved = config.get("previousStatusLine")
-if previous is not None and not is_ours(previous_command):
-    config["previousStatusLine"] = previous
-    print("preserved existing statusLine; it will run before TeamClaude")
-elif "previousStatusLine" not in config or is_ours(saved.get("command") if isinstance(saved, dict) else None):
-    config["previousStatusLine"] = None
-
-if config != loaded or not os.path.exists(config_path):
-    temporary = config_path + ".tmp"
-    with open(temporary, "w") as f:
-        json.dump(config, f, indent=2, ensure_ascii=False)
-        f.write("\n")
-    os.replace(temporary, config_path)
-
-settings["statusLine"] = {
-    "type": "command",
-    # Claude Code runs this through a shell.
-    "command": shlex.quote(wrapper_path),
-    "refreshInterval": 30,
+let original = null; let settings = {};
+try {
+  original = fs.readFileSync(settingsPath, 'utf8');
+  settings = JSON.parse(original);
+} catch (err) {
+  if (err.code !== 'ENOENT') { console.error(`error: ${settingsPath} is not valid JSON; fix it and re-run`); process.exit(1); }
+  original = null;
 }
-updated = json.dumps(settings, indent=2, ensure_ascii=False) + "\n"
-if updated != original:
-    if original is not None:
-        shutil.copy2(settings_path, f"{settings_path}.bak-{stamp}")
-        print(f"backed up settings to {settings_path}.bak-{stamp}")
-    with open(settings_path, "w") as f:
-        f.write(updated)
-print(f"statusLine registered in {settings_path}")
-PY
+let config = {};
+try { config = JSON.parse(fs.readFileSync(configPath, 'utf8')); } catch { config = {}; }
+if (!config || typeof config !== 'object' || Array.isArray(config)) config = {};
+const loaded = JSON.stringify(config);
+
+const previous = settings.statusLine;
+const previousCommand = previous && typeof previous === 'object' ? previous.command : null;
+const saved = config.previousStatusLine;
+if (previous !== undefined && previous !== null && !isOurs(previousCommand)) {
+  config.previousStatusLine = previous;
+  console.log('preserved existing statusLine; it will run before TeamClaude');
+} else if (!('previousStatusLine' in config) || isOurs(saved && typeof saved === 'object' ? saved.command : null)) {
+  config.previousStatusLine = null;
+}
+if (JSON.stringify(config) !== loaded || !fs.existsSync(configPath)) {
+  const temporary = `${configPath}.tmp-${process.pid}`;
+  fs.writeFileSync(temporary, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
+  fs.renameSync(temporary, configPath);
+}
+
+// Already on the Node wrapper before this run: the Python pair is no longer anyone's command, so it goes (never in
+// the run that switches, where a running Claude Code may still call the old command).
+const wasNode = isOurs(previousCommand, R.STATUSLINE_NODE);
+settings.statusLine = { type: 'command', command: R.statusLineCommand(node, dir), refreshInterval: 30 };
+const updated = `${JSON.stringify(settings, null, 2)}\n`;
+if (updated !== original) {
+  if (original !== null) {
+    fs.copyFileSync(settingsPath, `${settingsPath}.bak-${stamp}`);
+    console.log(`backed up settings to ${settingsPath}.bak-${stamp}`);
+  }
+  fs.writeFileSync(settingsPath, updated);
+}
+console.log(`statusLine registered in ${settingsPath}`);
+if (wasNode) {
+  for (const name of R.STATUSLINE_PYTHON) {
+    try { fs.unlinkSync(path.join(dir, name)); console.log(`removed the old ${name}`); } catch { /* already gone */ }
+  }
+}
+})().catch(err => { console.error(`error: ${err.message}`); process.exit(1); });
+JS
 chmod 600 "$CONFIG_DEST"
 
 if [ "$TEAMCLAUDE_SERVER_DOWN" = 1 ]; then
@@ -167,39 +164,38 @@ if [ -z "$SHELL_RC" ]; then
 fi
 
 if [ -n "$SHELL_RC" ]; then
-  python3 - "$SHELL_RC" "$SELECTOR_DEST" <<'PY'
-import datetime, os, shlex, shutil, sys
-
-rc_path, selector_path = sys.argv[1], sys.argv[2]
-begin = "# >>> teamclaude-statusline selector >>>"
-end = "# <<< teamclaude-statusline selector <<<"
-quoted_selector = shlex.quote(selector_path)
-block = f"{begin}\n[ -r {quoted_selector} ] && . {quoted_selector}\n{end}"
-
-try:
-    with open(rc_path) as f:
-        content = f.read()
-except FileNotFoundError:
-    content = ""
-original = content
-
-start = content.find(begin)
-if start >= 0:
-    finish = content.find(end, start)
-    if finish < 0:
-        sys.exit(f"error: incomplete teamclaude-statusline selector block in {rc_path}")
-    content = content[:start] + content[finish + len(end):]
-
-base = content.rstrip()
-updated = (base + "\n\n" if base else "") + block + "\n"
-if updated != original:
-    if os.path.exists(rc_path):
-        shutil.copy2(rc_path, rc_path + ".bak-" + datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f"))
-    os.makedirs(os.path.dirname(rc_path) or ".", exist_ok=True)
-    with open(rc_path, "w") as f:
-        f.write(updated)
-print(f"numbered account selector registered in {rc_path}")
-PY
+  "$NODE_BIN" - "$SHELL_RC" "$SELECTOR_DEST" <<'JS'
+const fs = require('node:fs');
+const path = require('node:path');
+const [rcPath, selectorPath] = process.argv.slice(2);
+const begin = '# >>> teamclaude-statusline selector >>>';
+const end = '# <<< teamclaude-statusline selector <<<';
+const quote = s => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, `'"'"'`)}'`);
+const quoted = quote(selectorPath);
+const block = `${begin}\n[ -r ${quoted} ] && . ${quoted}\n${end}`;
+let content = '';
+try { content = fs.readFileSync(rcPath, 'utf8'); } catch (err) { if (err.code !== 'ENOENT') throw err; }
+const original = content;
+const start = content.indexOf(begin);
+if (start >= 0) {
+  const finish = content.indexOf(end, start);
+  if (finish < 0) { console.error(`error: incomplete teamclaude-statusline selector block in ${rcPath}`); process.exit(1); }
+  content = content.slice(0, start) + content.slice(finish + end.length);
+}
+const base = content.trimEnd();
+const updated = `${base ? `${base}\n\n` : ''}${block}\n`;
+if (updated !== original) {
+  if (fs.existsSync(rcPath)) {
+    const d = new Date(); const p2 = n => String(n).padStart(2, '0');
+    const stamp = `${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}-${p2(d.getHours())}${p2(d.getMinutes())}${p2(d.getSeconds())}`
+      + `-${String(process.hrtime()[1]).padStart(9, '0').slice(0, 6)}`;
+    fs.copyFileSync(rcPath, `${rcPath}.bak-${stamp}`);
+  }
+  fs.mkdirSync(path.dirname(rcPath) || '.', { recursive: true });
+  fs.writeFileSync(rcPath, updated);
+}
+console.log(`numbered account selector registered in ${rcPath}`);
+JS
 else
   echo "warning: numbered selector supports Bash/Zsh only; set TEAMCLAUDE_SHELL_RC to a Bash/Zsh rc file" >&2
 fi
@@ -218,9 +214,9 @@ fi
 PATCHES_DIR="$CLAUDE_DIR/teamclaude-patches"
 if [ -z "${NO_RELOAD_PATCH:-}" ]; then
   mkdir -p "$PATCHES_DIR"
-  install_asset teamclaude-reload-patch.sh "$PATCHES_DIR/teamclaude-reload-patch.sh"
-  install_asset patches/reload-endpoint.server.js.patch "$PATCHES_DIR/reload-endpoint.server.js.patch"
-  install_asset patches/reload-endpoint.index.js.patch "$PATCHES_DIR/reload-endpoint.index.js.patch"
+  install_asset statusline/teamclaude-reload-patch.sh "$PATCHES_DIR/teamclaude-reload-patch.sh"
+  install_asset statusline/patches/reload-endpoint.server.js.patch "$PATCHES_DIR/reload-endpoint.server.js.patch"
+  install_asset statusline/patches/reload-endpoint.index.js.patch "$PATCHES_DIR/reload-endpoint.index.js.patch"
   chmod +x "$PATCHES_DIR/teamclaude-reload-patch.sh"
   "$PATCHES_DIR/teamclaude-reload-patch.sh" \
     || echo "warning: live-reload patch not applied; account changes need 'teamclaude restart' as before" >&2

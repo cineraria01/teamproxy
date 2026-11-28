@@ -312,6 +312,12 @@ test('one-shot print: the table, no key line; exit 1 when the proxy does not ans
 test('기준 8: the Python footer and its test are gone', () => {
   assert.equal(existsSync(join(ROOT, 'src/hud/statusline.py')), false);
   assert.equal(existsSync(join(ROOT, 'test/hud/test_statusline.py')), false);
+  // Stage 2: the Claude status line too.
+  for (const gone of ['statusline/statusline-teamclaude.py', 'statusline/statusline-wrapper.py', 'statusline/test_statusline.py']) {
+    assert.equal(existsSync(join(ROOT, gone)), false, gone);
+  }
+  const scripts = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')).scripts;
+  assert.doesNotMatch(scripts['test:hud'], /test_statusline\.py/);
 });
 
 // ── against the real proxy (supervisor + worker, a fake upstream) ──

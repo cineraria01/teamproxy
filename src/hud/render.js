@@ -10,9 +10,9 @@
 import http from 'node:http';
 import https from 'node:https';
 import { spawn } from 'node:child_process';
-import { readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 
 const ANSI = /\x1b\[[0-9;]*m/g;
@@ -589,6 +589,69 @@ export function normalize(data) {
   }
   return data;
 }
+
+// ── the statusLine command (install.sh, uninstall.sh, statusline-wrapper.mjs and `<pool> update` share it) ──
+
+export const STATUSLINE_NODE = ['statusline-wrapper.mjs', 'statusline-teamclaude.mjs'];
+// What an install before 2026-11-29 registered.
+export const STATUSLINE_PYTHON = ['statusline-wrapper.py', 'statusline-teamclaude.py'];
+
+/** shlex.quote: unquoted when only safe characters. */
+export const shellQuote = s => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, `'"'"'`)}'`);
+
+/** The first `count` words of a POSIX shell command (shlex.split rules), or null when the quoting is broken. */
+export function shellWords(command, count = 2) {
+  const words = []; let word = null; let quote = null;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i];
+    if (quote === "'") { if (ch === "'") quote = null; else word += ch; continue; }
+    if (quote === '"') {
+      if (ch === '"') quote = null;
+      else if (ch === '\\' && '\\"$`\n'.includes(command[i + 1] ?? '')) word += command[++i];
+      else word += ch;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (word != null) { words.push(word); word = null; if (words.length === count) return words; }
+      continue;
+    }
+    word ??= '';
+    if (ch === "'" || ch === '"') quote = ch;
+    else if (ch === '\\') { if (i + 1 < command.length) word += command[++i]; } else word += ch;
+  }
+  if (quote) return null;
+  if (word != null) words.push(word);
+  return words.slice(0, count);
+}
+
+/** The program a status-line command runs: its first word, or the script after a `node` first word. */
+export function commandScript(command) {
+  const words = typeof command === 'string' ? shellWords(command.trim()) : null;
+  if (!words?.length) return null;
+  return /^node(\.exe)?$/i.test(basename(words[0])) && words[1] ? words[1] : words[0];
+}
+
+/** realpath, or the real folder plus the name for a file that is not there (Python's os.path.realpath). */
+function realPath(path) {
+  try { return realpathSync(path); } catch {
+    try { return join(realpathSync(dirname(path)), basename(path)); } catch { return path; }
+  }
+}
+
+/**
+ * Does `command` run one of our files in `dir` (default: the Node pair and the Python pair) under any spelling —
+ * a link, ~, a trailing slash, quoting, `node` in front? Saving our own wrapper as the "previous" status line made
+ * it re-run itself forever.
+ */
+export function isOurStatusLine(command, dir, names = [...STATUSLINE_NODE, ...STATUSLINE_PYTHON]) {
+  const script = commandScript(command);
+  if (!script) return false;
+  const resolved = realPath(script.replace(/^~(?=\/|$)/, homedir()));
+  return names.some(name => resolved === realPath(join(dir, name)));
+}
+
+/** The statusLine command for the wrapper in `dir`, run by `node` (Claude Code runs it through a shell). */
+export const statusLineCommand = (node, dir) => `${shellQuote(node)} ${shellQuote(join(dir, 'statusline-wrapper.mjs'))}`;
 
 // ── reading the proxy ──
 
