@@ -3102,7 +3102,7 @@ export function createProxyServer(accountManager, config, hooks = {}) {
               // Outermost layer of the proxied path: no return, swallowed error
               // or throwing cleanup above may leave the client waiting.
               if (!res.writableEnded && !res.destroyed) {
-                console.error(`[TeamClaude] ${req.method} ${req.url} finished with its response still open — closing it`);
+                console.error(`[TeamClaude] ${req.method} ${String(req.url).split('?', 1)[0]} finished with its response still open — closing it`);
                 endFailedResponse(res);
               }
             }
