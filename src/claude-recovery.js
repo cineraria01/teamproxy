@@ -233,6 +233,14 @@ async function findTranscript(root, sessionId) {
   return files.find(path => basename(path) === target) || null;
 }
 
+// Claude Code keeps a session at <projects>/<cwd with every character but letters and digits as '-'>/<id>.jsonl.
+// That one path is read first; the whole-tree walk (another cwd, `--worktree`, a name Claude shortens) is for
+// when it is not there.
+async function cwdTranscript(root, cwd, sessionId) {
+  const path = join(root, cwd.replace(/[^a-zA-Z0-9]/g, '-'), `${sessionId}.jsonl`);
+  return (await stat(path).catch(() => null))?.isFile() ? path : null;
+}
+
 async function readTail(path, maxBytes = 256 * 1024) {
   const info = await stat(path);
   const start = Math.max(0, info.size - maxBytes);
@@ -504,11 +512,23 @@ async function monitorChild({
   const failureSettleMs = Number.isFinite(pollIntervalMs)
     ? Math.min(1000, Math.max(100, pollIntervalMs))
     : 1000;
+  // Until the first message the transcript does not exist. A walk of ~/.claude/projects (1,673 folders, 51 ms on
+  // the main Mac) on every poll was the cost; after the cwd path misses, walks back off up to 30 s apart.
+  let walkGapMs = Number.isFinite(pollIntervalMs) ? Math.max(1, pollIntervalMs) : 1000;
+  let nextWalkAt = 0;
+
+  async function locateTranscript(final) {
+    const direct = await cwdTranscript(transcriptRoot, cwd, currentSessionId);
+    if (direct || (!final && Date.now() < nextWalkAt)) return direct;
+    nextWalkAt = Date.now() + walkGapMs;
+    walkGapMs = Math.min(walkGapMs * 2, 30_000);
+    return findTranscript(transcriptRoot, currentSessionId);
+  }
 
   async function scanTranscript(final = false) {
     if (!currentSessionId) currentSessionId = await findLatestSession(transcriptRoot, cwd);
     if (!currentPath && currentSessionId) {
-      currentPath = await findTranscript(transcriptRoot, currentSessionId);
+      currentPath = await locateTranscript(final);
       currentOffset = 0;
     }
     if (!currentPath) return unresolvedEvent;
@@ -707,7 +727,8 @@ async function superviseClaude({
   let nextEnv = childEnv;
 
   while (true) {
-    let transcriptPath = await findTranscript(transcriptRoot, sessionId);
+    let transcriptPath = await cwdTranscript(transcriptRoot, cwd, sessionId)
+      ?? await findTranscript(transcriptRoot, sessionId);
     const offset = transcriptPath ? (await stat(transcriptPath)).size : 0;
     // Defense in depth: a post-dispatch failure is never allowed to turn the
     // following UI reopen into another inference POST, even if a caller or a
