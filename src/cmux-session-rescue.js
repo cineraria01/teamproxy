@@ -222,7 +222,7 @@ export function createCmuxSessionRescuer({
           log(`[TeamClaude] Continued ${result.rescued} blocked Claude session(s) in new supervised cmux workspaces.`);
         }
         if (result.failed > 0) {
-          log(`[TeamClaude] Cmux recovery workspace launch was uncertain for ${result.failed} blocked Claude session(s); not replaying in this supervisor run.`);
+          log(`[TeamClaude] Cmux recovery workspace launch was uncertain for ${result.failed} blocked Claude session(s); their recovery claims stay on disk, so they are never replayed automatically (continue them by hand).`);
         }
         return result;
       })
