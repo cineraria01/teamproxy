@@ -199,7 +199,9 @@ function shellQuote(value) {
 }
 
 // `launchArgv` is the session's own launch (executable first); it keeps what `claudeLaunchPlan` carries over, the
-// same rule as the automatic resume. Null when that launch cannot be carried over: the session is not rescued.
+// same rule as the automatic resume. A launch naming no session is fine: the process guard already matched the
+// running `<exe> --session-id <ID>` (cmux adds the selector; the recorded argv is what the user typed). Null when
+// that launch cannot be carried over or picks another session: the session is not rescued.
 export function buildResumeCommand({
   cwd,
   sessionId,
@@ -210,7 +212,8 @@ export function buildResumeCommand({
   continueLastPrompt = true,
 }) {
   const { selector, carried } = claudeLaunchPlan(launchArgv.slice(1));
-  if (!carried || selector.sessionId !== sessionId) return null;
+  if (!carried || selector.kind === 'ambiguous'
+      || (selector.kind === 'exact' && selector.sessionId !== sessionId)) return null;
   const config = configPath
     ? `TEAMCLAUDE_CONFIG=${shellQuote(configPath)} `
     : '';
