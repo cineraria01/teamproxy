@@ -1051,28 +1051,33 @@ test('Codex fast lane refreshes wham/usage after a completed request once the st
   }
 });
 
-test('Codex fast-lane failure leaves the client response intact and retries on the next completed request', async () => {
-  const h = await startCodexFastLaneHarness();
+test('Codex fast-lane failure leaves the client response intact and retries once per codexUsageActiveMs, not per request', async () => {
+  const activeMs = 400;
+  const h = await startCodexFastLaneHarness({ codexUsageActiveMs: activeMs });
   try {
     await waitFor(() => h.wham.hits === 1 && h.manager.accounts[0].quota.unified7d === 0.42);
     const account = h.manager.accounts[0];
 
     h.wham.fail = true;
     account.quota.codexUsageAt = Date.now() - 120_000;
+    const failedAt = Date.now();
     assert.equal(await h.sendRequest(), 200); // client response unaffected
     await waitFor(() => h.wham.hits === 2);
     assert.equal(account.quota.unified7d, 0.42); // failed refresh changed nothing
 
-    // The failed attempt did not stamp freshness, so the stamp is still past
-    // TTL and the next completed request retries at once.
-    assert.equal(await h.sendRequest(), 200);
-    await waitFor(() => h.wham.hits === 3);
+    // The freshness stamp is still old, but the attempt was just made: more
+    // completed requests inside codexUsageActiveMs do not poll again.
+    for (let i = 0; i < 5; i++) assert.equal(await h.sendRequest(), 200);
+    await new Promise(resolve => setTimeout(resolve, 50));
+    if (Date.now() - failedAt < activeMs) assert.equal(h.wham.hits, 2, 'one attempt per codexUsageActiveMs while failing');
 
-    // Recovery: next completed request re-measures successfully.
+    // Once the attempt is older than codexUsageActiveMs, the next completed
+    // request retries — and a recovered endpoint re-measures.
+    await new Promise(resolve => setTimeout(resolve, activeMs));
     h.wham.fail = false;
     h.wham.usedPercent = 61;
     assert.equal(await h.sendRequest(), 200);
-    await waitFor(() => h.wham.hits === 4 && account.quota.unified7d === 0.61);
+    await waitFor(() => h.wham.hits === 3 && account.quota.unified7d === 0.61);
     assert.ok(Date.now() - account.quota.codexUsageAt < 5_000);
   } finally {
     await h.close();

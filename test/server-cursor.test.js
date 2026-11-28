@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import http2 from 'node:http2';
+import net from 'node:net';
 import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -577,5 +578,89 @@ test('lane h2 stream: prefix stripped, routed to the agent upstream, bearer swap
     assert.equal(agent.calls.length, 2);
   } finally {
     await closeAll(proxy.cursorH2, proxy, agent.server);
+  }
+});
+
+const withinMs = (promise, ms) => Promise.race([
+  promise,
+  new Promise(resolve => setTimeout(() => resolve('no answer'), ms).unref()),
+]);
+
+test('two streams on one account both refused (401): the second moves on too, not only the one that parked it', async () => {
+  const held = [];
+  const agent = await agentUpstream((call, stream) => {
+    if (call.account !== 'a') return false;
+    held.push(stream);
+    if (held.length === 2) {
+      const refuse = s => { s.respond({ ':status': 401, 'content-type': 'application/json' }); s.end('{"code":"unauthenticated","message":"revoked"}'); };
+      refuse(held[0]);
+      setTimeout(() => refuse(held[1]), 50); // the first refusal has parked a by now
+    }
+    return true;
+  });
+  const { manager, proxy, h2 } = await cursorProxy([cursorAccount('a'), cursorAccount('b')], { agent: agent.url });
+  try {
+    const results = await withinMs(Promise.all([runStream(h2, { parts: ['one'] }), runStream(h2, { parts: ['two'] })]), 4_000);
+    assert.notEqual(results, 'no answer');
+    assert.deepEqual(results.map(r => r.headers['x-served-by']), ['b', 'b']);
+    assert.deepEqual(agent.calls.map(c => c.account).sort(), ['a', 'a', 'b', 'b']);
+    assert.deepEqual(manager.accounts.map(a => [a.name, a.status, a.errorReason ?? null]), [['a', 'error', 'auth-revoked'], ['b', 'active', null]]);
+  } finally {
+    await closeAll(proxy.cursorH2, proxy, agent.server);
+  }
+});
+
+test('a truncated first Connect envelope (1-4 header bytes, then the end) is not a 200 — the next account serves', async () => {
+  const agent = await agentUpstream((call, stream) => {
+    if (call.account !== 'a') return false;
+    stream.on('error', () => {});
+    stream.respond({ ':status': 200, 'content-type': 'application/connect+proto' });
+    stream.end(Buffer.from([0, 0, 0]));
+    return true;
+  });
+  const { manager, proxy, h2 } = await cursorProxy([cursorAccount('a'), cursorAccount('b')], { agent: agent.url });
+  try {
+    const result = await runStream(h2, { parts: ['once'] });
+    assert.equal(result.headers['x-served-by'], 'b');
+    assert.deepEqual(result.body, Buffer.concat([frame('echo:once'), frame('{}', 2)]));
+    await settle(50);
+    assert.deepEqual(manager.accounts.map(a => a.inflight), [0, 0]);
+  } finally {
+    await closeAll(proxy.cursorH2, proxy, agent.server);
+  }
+});
+
+test('a shared upstream session that went silently dead is detected by PING and the stream is replayed on a new one', async () => {
+  const agent = await agentUpstream();
+  // A TCP relay in front of the agent upstream; `kill()` makes every open relay connection swallow bytes both
+  // ways without closing (a NAT that dropped the flow, a laptop waking up on another network). New connections work.
+  const open = new Set();
+  const relay = net.createServer(client => {
+    const target = net.connect(new URL(agent.url).port, '127.0.0.1');
+    const conn = { dead: false, client, target };
+    open.add(conn);
+    client.on('data', chunk => { if (!conn.dead) target.write(chunk); });
+    target.on('data', chunk => { if (!conn.dead) client.write(chunk); });
+    const end = () => { open.delete(conn); client.destroy(); target.destroy(); };
+    client.on('close', end); target.on('close', end);
+    client.on('error', () => {}); target.on('error', () => {});
+  });
+  const relayPort = await listen(relay);
+  const { manager, proxy, h2 } = await cursorProxy([cursorAccount('a'), cursorAccount('b')], {
+    agent: `http://127.0.0.1:${relayPort}`, extra: { upstreamResponseTimeoutMs: 300 },
+  });
+  try {
+    const healthy = await runStream(h2, { parts: ['first'] });
+    assert.equal(healthy.headers[':status'], 200);
+    for (const conn of open) conn.dead = true;
+    const result = await withinMs(runStream(h2, { parts: ['second'] }), 4_000);
+    assert.notEqual(result, 'no answer', 'the stream on the dead session got no answer');
+    assert.equal(result.headers[':status'], 200);
+    assert.deepEqual(result.body, Buffer.concat([frame('echo:second'), frame('{}', 2)]));
+    await settle(50);
+    assert.deepEqual(manager.accounts.map(a => a.inflight), [0, 0]);
+  } finally {
+    for (const conn of open) { conn.client.destroy(); conn.target.destroy(); }
+    await closeAll(proxy.cursorH2, proxy, relay, agent.server);
   }
 });
