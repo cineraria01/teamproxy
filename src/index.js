@@ -128,6 +128,11 @@ const LIFECYCLE_ID_HEADER = 'x-teamcodex-lifecycle-id';
 const DEFAULT_MAX_BUFFERED_REQUEST_BYTES = 256 * 1024 * 1024;
 const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 5 * 60 * 1000;
 const DEFAULT_MANAGED_CLAUDE_MODEL = 'claude-sonnet-5';
+// The marker is inherited, so this also fires for a `run` typed inside a supervised session, not only for a
+// TEAMCLAUDE_CLAUDE_BIN that points back at this wrapper (which would recurse).
+const NESTED_LAUNCH_REFUSAL = '[TeamClaude] Refusing nested supervised Claude launch: this runs inside a supervised '
+  + 'Claude session (TEAMCLAUDE_SESSION_SUPERVISED=1 is inherited). Run it from a separate terminal; if this is the session itself, '
+  + 'TEAMCLAUDE_CLAUDE_BIN must point to the native Claude vendor binary, not this wrapper.';
 function runtimeSourceHash(entryPath) {
   const sourceDir = dirname(realpathSync(entryPath));
   const digest = createHash('sha256');
@@ -419,7 +424,13 @@ async function serverCommand() {
 
 async function superviseServerCommand() {
   const config = await loadOrCreateConfig();
-  assertSafeProxyConfig(config);
+  try {
+    assertSafeProxyConfig(config);
+  } catch (err) {
+    console.error(`[${cliName(config)}] ${err.message} Set "proxy": {"apiKey": "<openssl rand -base64 24>"} in `
+      + `${getConfigPath().replace(homedir(), '~')} and start it again.`);
+    process.exit(1);
+  }
   const byokConfig = normalizeByokConfig(config.byok);
   const byokOffMessage = `BYOK is off on this machine. Add "byok": {"enabled": true, "apiKey": "<openssl rand -base64 24>"} `
     + `to ${getConfigPath().replace(homedir(), '~')}, then run: ${cliName(config)} restart`;
@@ -1684,9 +1695,9 @@ async function proxyWorkerCommand() {
       console.error('  teamcursor login           Cursor sign-in (browser) for an account');
       console.error('  teamcursor import          Import the local cursor-agent login');
     } else {
-      console.error('  teamcodex import           Import from Claude Code');
-      console.error('  teamcodex login            OAuth login via browser');
-      console.error('  teamcodex login --api      Add an API key');
+      console.error(`  ${cliName(config)} import          Import from Claude Code`);
+      console.error(`  ${cliName(config)} login           OAuth login via browser`);
+      console.error(`  ${cliName(config)} login --api     Add an API key`);
     }
     process.exit(1);
   }
@@ -3345,9 +3356,7 @@ async function codexResumeCommand() {
 // crash recovery (both read the local server); the same default yolo and nested-launch guard as the local pool.
 async function clientRunCommand(client) {
   if (process.env.TEAMCLAUDE_SESSION_SUPERVISED === '1') {
-    console.error(
-      '[TeamClaude] Refusing nested supervised Claude launch: TEAMCLAUDE_CLAUDE_BIN must point to the native Claude vendor binary.',
-    );
+    console.error(NESTED_LAUNCH_REFUSAL);
     process.exit(75);
   }
   // spawn would throw an error quoting the env value (the token) for a control character in it.
@@ -3378,9 +3387,7 @@ async function runCommand(clientArgsOverride = null) {
   if (isGrokMode(null)) return grokRunCommand();
   if (isCursorMode(null)) return cursorRunCommand();
   if (cliProvider !== 'codex' && process.env.TEAMCLAUDE_SESSION_SUPERVISED === '1') {
-    console.error(
-      '[TeamClaude] Refusing nested supervised Claude launch: TEAMCLAUDE_CLAUDE_BIN must point to the native Claude vendor binary.',
-    );
+    console.error(NESTED_LAUNCH_REFUSAL);
     process.exit(75);
   }
   const config = await loadOrCreateConfig();
@@ -3902,7 +3909,7 @@ async function accountsCommand() {
     const p = profiles[i];
 
     if (a.type === 'apikey') {
-      console.log(`  [${i + 1}] ${a.name} (apikey)  ${a.apiKey?.slice(0, 15)}...`);
+      console.log(`  [${i + 1}] ${a.name} (apikey)  ${a.apiKey?.slice(0, Math.min(15, Math.floor(a.apiKey.length / 3)))}...`); // a short key never whole
       continue;
     }
 
