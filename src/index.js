@@ -289,6 +289,11 @@ if (args.includes('--json') && MACHINE_COMMANDS.has(command)) {
   await machineCommand();
   process.exit(0);
 }
+// These print for people only: a caller asking for JSON gets a usage error, not prose to parse (exit 2, as update).
+if (args.includes('--json') && ['server', 'stop', 'restart', 'env'].includes(command)) {
+  console.error(`${command} has no --json output (JSON: ${[...MACHINE_COMMANDS].join(', ')}, update).`);
+  process.exit(2);
+}
 
 switch (command) {
   case 'server':
@@ -383,10 +388,18 @@ switch (command) {
   case '-h':
     showHelp();
     break;
+  case '--version':
+  case '-v': {
+    const { version } = JSON.parse(readFileSync(join(dirname(dirname(RUNTIME_ENTRY_PATH)), 'package.json'), 'utf8'));
+    const commit = installedCommit();
+    console.log(`${cliName(onDisk)} ${version}${commit ? ` (${commit})` : ''}`);
+    break;
+  }
   default:
-    // No command or unknown command → start server
-    if (command && !command.startsWith('-')) {
-      console.error(`Unknown command: ${command}\n`);
+    // No command → start server; so do the server's own options (--log-to). Anything else is refused: a typo
+    // (`--verison`) used to start a foreground server.
+    if (command && command !== '--log-to') {
+      console.error(`${command.startsWith('-') ? 'Unknown option' : 'Unknown command'}: ${command}\n`);
       showHelp();
       process.exit(1);
     }
