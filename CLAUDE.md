@@ -41,7 +41,7 @@ Under a teamclaude-supervised session (`TEAMCLAUDE_SESSION_SUPERVISED=1` is inhe
 ## Hard constraints (do not break these)
 
 - **Zero runtime dependencies.** This is an advertised feature — use only Node.js built-in modules. Do not add anything to `dependencies`.
-- **ES modules, Node 18+.** `"type": "module"`, top-level `await` is used in `src/index.js`.
+- **ES modules, Node 20.19+** (`engines`, CI runs the floor). `"type": "module"`, top-level `await` is used in `src/index.js`.
 - **ESLint globals are explicitly enumerated** in `eslint.config.js`. If you use a new global (a timer, a Web API like `crypto`/`TextEncoder`), add it to the `globals` map or `no-undef` will error.
 
 ## Architecture

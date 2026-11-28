@@ -14,14 +14,19 @@ concurrency:
 
 jobs:
   test:
-    name: Node.js 24 / Ubuntu
+    name: Node.js ${{ matrix.node }} / Ubuntu
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # 24 = current; 20.19 = the engines floor in package.json.
+        node: ['24', '20.19.0']
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 24
+          node-version: ${{ matrix.node }}
       - name: Install test system dependencies
         run: |
           sudo apt-get update
@@ -35,9 +40,14 @@ jobs:
           test -x /bin/zsh
           /bin/zsh --version
           locale -a | grep -Eiq '^ko_KR\.utf-?8$'
+      - name: Lint
+        run: npm run lint
+      # Flags go before the files (`npm test -- --flag` would land after test/*.test.js and be ignored).
       - name: Run all tests
-        run: npm test -- --test-concurrency=1
+        if: ${{ !cancelled() }}
+        run: node --test --test-concurrency=1 test/*.test.js
       - name: Footer and status line tests (Python)
+        if: ${{ !cancelled() }}
         run: npm run test:hud
 
   windows:
