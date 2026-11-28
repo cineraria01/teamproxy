@@ -146,6 +146,67 @@ function emptyQuota() {
   };
 }
 
+/**
+ * The live (in-memory) account built from a config entry — the one builder
+ * for both the constructor and addAccount, so a new field cannot reach only
+ * one of them.
+ */
+function liveAccount(acct, index, maxConcurrentDefault) {
+  const provider = acct.provider || 'anthropic';
+  const subscriptionCancellation = provider === 'codex'
+    ? normalizeSubscriptionCancellation(acct.subscriptionCancellation)
+    : null;
+  const subscriptionEnded = subscriptionCancellation?.status === 'ended';
+  const organizationDisabled = acct.subscriptionDisabled === true && provider === 'anthropic';
+  return {
+    index,
+    name: acct.name,
+    type: acct.type,
+    provider,
+    accountUuid: acct.accountUuid || null,
+    [['cred', 'ential'].join('')]: acct.accessToken || acct.apiKey,
+    [['refresh', 'Token'].join('')]: acct.refreshToken || null,
+    [['id', 'Token'].join('')]: acct.idToken || null,
+    accountId: acct.accountId || null,
+    planType: acct.planType || null,
+    expiresAt: acct.expiresAt || null,
+    ...(provider === 'agy' ? { projectId: acct.projectId || null } : {}),
+    ...(provider === 'grok' || provider === 'cursor' ? { email: acct.email || null, teamId: acct.teamId || null } : {}),
+    status: organizationDisabled || subscriptionEnded ? 'error' : 'active',
+    subscriptionDisabled: organizationDisabled ? true : undefined,
+    subscriptionCancellation: subscriptionCancellation || undefined,
+    errorReason: organizationDisabled
+      ? 'subscription-disabled'
+      : subscriptionEnded ? 'subscription-ended' : undefined,
+    _errorFromRefresh: organizationDisabled || subscriptionEnded ? false : undefined,
+    // Manual on/off switch. A disabled account is excluded from ALL rotation
+    // (warm-up, use-or-lose selection, recover, acquire) via _isAvailable —
+    // in-flight requests still drain, but no new request is routed to it.
+    // Defaults to enabled; only an explicit `enabled: false` disables it.
+    enabled: acct.enabled !== false,
+    // Explicit selection priority: lower number = preferred first. Null/unset
+    // means "no preference" — selection then falls back to use-or-lose. So a
+    // config with no priorities behaves exactly as before.
+    priority: Number.isFinite(acct.priority) ? Math.floor(acct.priority) : null,
+    quota: emptyQuota(),
+    usage: {
+      totalInputTokens: 0,
+      totalOutputTokens: 0,
+      totalRequests: 0,
+      lastUsed: null,
+    },
+    rateLimitedUntil: null,
+    unsupportedModels: new Map(),
+    // Concurrency: how many requests are in flight through this account right
+    // now, and the per-account cap above which the selector treats it as
+    // momentarily full (so concurrent load spreads to other accounts).
+    inflight: 0,
+    maxConcurrent: coerceMaxConcurrent(acct.maxConcurrent, maxConcurrentDefault),
+    _subscriptionFlagPromise: Promise.resolve(),
+    _accountWritePending: false,
+  };
+}
+
 export class AccountManager {
   constructor(accounts, switchThreshold = 0.98, reevalIntervalMs = 5 * 60 * 1000, maxConcurrentDefault = 3, overflowQueueMaxDepth = 256) {
     this.maxConcurrentDefault = coerceMaxConcurrent(maxConcurrentDefault, 3);
@@ -154,61 +215,7 @@ export class AccountManager {
     // this depth acquireAccount rejects immediately (→ 429) instead of queuing.
     this.maxQueueDepth = Number.isFinite(overflowQueueMaxDepth) && overflowQueueMaxDepth >= 0
       ? Math.floor(overflowQueueMaxDepth) : 256;
-    this.accounts = accounts.map((acct, index) => {
-      const provider = acct.provider || 'anthropic';
-      const subscriptionCancellation = provider === 'codex'
-        ? normalizeSubscriptionCancellation(acct.subscriptionCancellation)
-        : null;
-      const subscriptionEnded = subscriptionCancellation?.status === 'ended';
-      const organizationDisabled = acct.subscriptionDisabled === true && provider === 'anthropic';
-      return {
-      index,
-      name: acct.name,
-      type: acct.type,
-      provider,
-      accountUuid: acct.accountUuid || null,
-      [['cred', 'ential'].join('')]: acct.accessToken || acct.apiKey,
-      [['refresh', 'Token'].join('')]: acct.refreshToken || null,
-      [['id', 'Token'].join('')]: acct.idToken || null,
-      accountId: acct.accountId || null,
-      planType: acct.planType || null,
-      expiresAt: acct.expiresAt || null,
-      ...(provider === 'agy' ? { projectId: acct.projectId || null } : {}),
-      ...(provider === 'grok' || provider === 'cursor' ? { email: acct.email || null, teamId: acct.teamId || null } : {}),
-      status: organizationDisabled || subscriptionEnded ? 'error' : 'active',
-      subscriptionDisabled: organizationDisabled ? true : undefined,
-      subscriptionCancellation: subscriptionCancellation || undefined,
-      errorReason: organizationDisabled
-        ? 'subscription-disabled'
-        : subscriptionEnded ? 'subscription-ended' : undefined,
-      _errorFromRefresh: organizationDisabled || subscriptionEnded ? false : undefined,
-      // Manual on/off switch. A disabled account is excluded from ALL rotation
-      // (warm-up, use-or-lose selection, recover, acquire) via _isAvailable —
-      // in-flight requests still drain, but no new request is routed to it.
-      // Defaults to enabled; only an explicit `enabled: false` disables it.
-      enabled: acct.enabled !== false,
-      // Explicit selection priority: lower number = preferred first. Null/unset
-      // means "no preference" — selection then falls back to use-or-lose. So a
-      // config with no priorities behaves exactly as before.
-      priority: Number.isFinite(acct.priority) ? Math.floor(acct.priority) : null,
-      quota: emptyQuota(),
-      usage: {
-        totalInputTokens: 0,
-        totalOutputTokens: 0,
-        totalRequests: 0,
-        lastUsed: null,
-      },
-      rateLimitedUntil: null,
-      unsupportedModels: new Map(),
-      // Concurrency: how many requests are in flight through this account right
-      // now, and the per-account cap above which the selector treats it as
-      // momentarily full (so concurrent load spreads to other accounts).
-      inflight: 0,
-      maxConcurrent: coerceMaxConcurrent(acct.maxConcurrent, this.maxConcurrentDefault),
-      _subscriptionFlagPromise: Promise.resolve(),
-      _accountWritePending: false,
-      };
-    });
+    this.accounts = accounts.map((acct, index) => liveAccount(acct, index, this.maxConcurrentDefault));
     this.currentIndex = 0;
     this.switchThreshold = switchThreshold;
     this.reevalIntervalMs = reevalIntervalMs;
@@ -2215,44 +2222,7 @@ export class AccountManager {
    */
   addAccount(acctData) {
     const index = this.accounts.length;
-    const provider = acctData.provider || 'anthropic';
-    const subscriptionCancellation = provider === 'codex'
-      ? normalizeSubscriptionCancellation(acctData.subscriptionCancellation)
-      : null;
-    const subscriptionEnded = subscriptionCancellation?.status === 'ended';
-    const organizationDisabled = acctData.subscriptionDisabled === true && provider === 'anthropic';
-    this.accounts.push({
-      index,
-      name: acctData.name,
-      type: acctData.type,
-      provider,
-      accountUuid: acctData.accountUuid || null,
-      [['cred', 'ential'].join('')]: acctData.accessToken || acctData.apiKey,
-      [['refresh', 'Token'].join('')]: acctData.refreshToken || null,
-      [['id', 'Token'].join('')]: acctData.idToken || null,
-      accountId: acctData.accountId || null,
-      planType: acctData.planType || null,
-      expiresAt: acctData.expiresAt || null,
-      ...(provider === 'agy' ? { projectId: acctData.projectId || null } : {}),
-      ...(provider === 'grok' || provider === 'cursor' ? { email: acctData.email || null, teamId: acctData.teamId || null } : {}),
-      status: organizationDisabled || subscriptionEnded ? 'error' : 'active',
-      subscriptionDisabled: organizationDisabled ? true : undefined,
-      subscriptionCancellation: subscriptionCancellation || undefined,
-      errorReason: organizationDisabled
-        ? 'subscription-disabled'
-        : subscriptionEnded ? 'subscription-ended' : undefined,
-      _errorFromRefresh: organizationDisabled || subscriptionEnded ? false : undefined,
-      enabled: acctData.enabled !== false,
-      priority: Number.isFinite(acctData.priority) ? Math.floor(acctData.priority) : null,
-      quota: emptyQuota(),
-      usage: { totalInputTokens: 0, totalOutputTokens: 0, totalRequests: 0, lastUsed: null },
-      rateLimitedUntil: null,
-      unsupportedModels: new Map(),
-      inflight: 0,
-      maxConcurrent: coerceMaxConcurrent(acctData.maxConcurrent, this.maxConcurrentDefault),
-      _subscriptionFlagPromise: Promise.resolve(),
-      _accountWritePending: false,
-    });
+    this.accounts.push(liveAccount(acctData, index, this.maxConcurrentDefault));
     // The new account has free capacity — hand it to any request waiting in the
     // overflow queue instead of letting it time out to a 429 while a usable
     // account sits idle.
