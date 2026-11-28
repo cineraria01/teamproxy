@@ -130,6 +130,15 @@ test('--app installs wrappers, config, launchd agents and nothing else', () => {
   assert.doesNotMatch(readFileSync(t.npmLog, 'utf8'), /git\+|https?:/);
 });
 
+test('an unknown option or a missing value is refused before anything is installed', () => {
+  // `--pool claude` (typo) used to be ignored, installing all five pools.
+  for (const args of [['--app', '--pool', 'claude'], ['--app', '--prefix'], ['--app', '--pools']]) {
+    const { done } = app(args, { expect: 2, node: false });
+    assert.equal(done.error, 'usage', JSON.stringify(done));
+    untouched();
+  }
+});
+
 test('--pools limits the install', () => {
   const { done } = app(['--app', '--pools', 'codex']);
   assert.deepEqual(Object.keys(done.pools), ['codex']);

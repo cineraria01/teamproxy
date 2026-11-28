@@ -516,8 +516,15 @@ function runLoginCommand(L, pool) {
 function parseArgs(argv) {
   const flags = new Map();
   const bare = new Set(['--json', '--app', '--status', '--uninstall', '--purge']);
+  const valued = new Set(['--prefix', '--login-command', '--pools', '--node', '--with-codex-cli']);
+  // Same rule as scripts/install-win.mjs: an unknown argument is refused and a value is required (a typo like
+  // `--pool claude` must not install all five pools).
   for (let i = 0; i < argv.length; i += 1) {
-    flags.set(argv[i], bare.has(argv[i]) ? true : argv[++i]);
+    const a = argv[i];
+    if (bare.has(a)) flags.set(a, true);
+    else if (!valued.has(a)) throw new Fail('usage', `Unknown argument: ${a}`);
+    else if (!argv[i + 1] || argv[i + 1].startsWith('--')) throw new Fail('usage', `${a} needs a value.`);
+    else flags.set(a, argv[++i]);
   }
   return flags;
 }
