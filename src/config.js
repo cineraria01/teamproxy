@@ -3,6 +3,9 @@ import { mkdirSync, openSync, writeSync, fsyncSync, closeSync, renameSync, rmSyn
 import { join, dirname } from 'node:path';
 import { homedir } from 'node:os';
 import { randomBytes } from 'node:crypto';
+import { importCredentials } from './oauth.js';
+import { importCodexCredentials } from './codex.js';
+import { normalizeSubscriptionCancellation } from './subscription.js';
 
 const DEFAULT_TOKEN_REFRESH_INTERVAL_MS = 300_000;
 const MIN_TOKEN_REFRESH_INTERVAL_MS = 60_000;
@@ -559,4 +562,228 @@ export function atomicConfigUpdate(updater) {
     await saveConfigUnlocked(config);
     return config;
   }));
+}
+
+// ── account identity and credential sync ────────────────────
+
+/**
+ * Accounts with two different UUIDs are replacements, even when names match.
+ * Name remains the fallback when either side has no stable UUID.
+ */
+export function sameAccountIdentity(a, b) {
+  if (a.accountUuid && b.accountUuid) return a.accountUuid === b.accountUuid;
+  return a.name === b.name;
+}
+
+export function findConfigAccount(diskConfig, account) {
+  return diskConfig.accounts.findIndex(a => sameAccountIdentity(a, account));
+}
+
+export function findAccountByIdentity(accounts, account) {
+  return accounts.find(candidate => sameAccountIdentity(candidate, account));
+}
+
+export function storedCredentialMatches(account, previousTokens) {
+  if (!previousTokens) return true;
+  return (account.accessToken ?? null) === (previousTokens.accessToken ?? null)
+    && (account.refreshToken ?? null) === (previousTokens.refreshToken ?? null);
+}
+
+export function applyOAuthTokens(account, tokens) {
+  account.accessToken = tokens.accessToken;
+  account.refreshToken = tokens.refreshToken;
+  account.expiresAt = tokens.expiresAt;
+  if (tokens.idToken) account.idToken = tokens.idToken;
+  if (tokens.accountId) {
+    account.accountId = tokens.accountId;
+    account.accountUuid = tokens.accountId;
+  }
+  if (tokens.email) account.email = tokens.email;
+  if (tokens.planType) account.planType = tokens.planType;
+}
+
+/**
+ * Sync accounts from disk config: add new accounts and refresh credentials
+ * for existing ones (handles re-imported OAuth tokens, rotated API keys, etc.).
+ * Returns the number of new accounts added.
+ */
+export async function syncAccountsFromDisk(diskConfig, memConfig, accountManager) {
+  let added = 0;
+
+  // Disk is authoritative for the account set. Without this removal pass, a CLI
+  // `remove` changed only the file while the running worker kept routing traffic
+  // through the deleted live credential until a full restart.
+  for (let i = memConfig.accounts.length - 1; i >= 0; i--) {
+    const memAcct = memConfig.accounts[i];
+    const stillOnDisk = diskConfig.accounts.some(a => sameAccountIdentity(a, memAcct));
+    if (stillOnDisk) continue;
+
+    const mgr = accountManager.accounts.find(a => sameAccountIdentity(a, memAcct));
+    if (mgr) accountManager.removeAccount(mgr.index);
+    memConfig.accounts.splice(i, 1);
+    console.log(`[TeamClaude] Removed account "${memAcct.name}" from live config`);
+  }
+
+  for (const diskAcct of diskConfig.accounts) {
+    const memIdx = memConfig.accounts.findIndex(a => sameAccountIdentity(a, diskAcct));
+
+    if (memIdx < 0) {
+      // New account discovered on disk — add to running server
+      memConfig.accounts.push(diskAcct);
+      accountManager.addAccount(diskAcct);
+      added++;
+      console.log(`[TeamClaude] Picked up new account "${diskAcct.name}" from config`);
+      continue;
+    }
+
+    const mgr = accountManager.accounts.find(a => sameAccountIdentity(a, diskAcct));
+
+    // Apply enable/disable + priority from disk FIRST — independent of credential
+    // re-resolution below. A failed re-import (freshCred null) must NOT strand a
+    // `teamcodex disable`/`priority` set while the server runs. setEnabled drains
+    // the overflow queue when re-enabling so a freed-up account is used at once.
+    if (mgr) {
+      const wantEnabled = diskAcct.enabled !== false;
+      if (mgr.enabled !== wantEnabled) accountManager.setEnabled(mgr, wantEnabled);
+      const diskPriority = Number.isFinite(diskAcct.priority) ? Math.floor(diskAcct.priority) : null;
+      if (mgr.priority !== diskPriority) accountManager.setPriority(mgr, diskPriority);
+      const diskCancellation = normalizeSubscriptionCancellation(diskAcct.subscriptionCancellation);
+      if (JSON.stringify(normalizeSubscriptionCancellation(mgr.subscriptionCancellation))
+          !== JSON.stringify(diskCancellation)) {
+        accountManager.setSubscriptionCancellation(mgr, diskCancellation, false);
+      }
+      // Informational plan label (codex usage-limit body); a re-import may have
+      // learned it after the live account was constructed.
+      if (typeof diskAcct.planType === 'string' && diskAcct.planType && mgr.planType !== diskAcct.planType) {
+        mgr.planType = diskAcct.planType;
+      }
+      if (mgr.provider === 'agy') mgr.projectId = diskAcct.projectId || null;
+      if (mgr.provider === 'grok' || mgr.provider === 'cursor') {
+        mgr.email = diskAcct.email || null;
+        mgr.teamId = diskAcct.teamId || null;
+      }
+      // Mirror the applied state into the in-memory config copy too. Otherwise a
+      // later TUI saveConfig (for any unrelated op) would spread the pre-sync
+      // enabled/priority over the disk value and silently revert a CLI change.
+      // Subscription-lapse flag from disk, both directions: a CLI
+      // `subscription <name> disabled|ok` while the server runs must park /
+      // free the live account on reload. persist=false — the change came FROM
+      // disk, so echoing it back would only churn the config.
+      const wantLapsed = diskAcct.subscriptionDisabled === true;
+      if (mgr.provider === 'anthropic' && (mgr.subscriptionDisabled === true) !== wantLapsed) {
+        accountManager.setSubscriptionDisabled(mgr, wantLapsed, false);
+      }
+      const memAcct = memConfig.accounts[memIdx];
+      if (memAcct) {
+        if (wantEnabled) delete memAcct.enabled; else memAcct.enabled = false;
+        if (diskPriority === null) delete memAcct.priority; else memAcct.priority = diskPriority;
+        if (wantLapsed) memAcct.subscriptionDisabled = true; else delete memAcct.subscriptionDisabled;
+        if (diskCancellation) memAcct.subscriptionCancellation = diskCancellation;
+        else delete memAcct.subscriptionCancellation;
+      }
+    }
+
+    // Existing account — resolve fresh credentials from disk
+    let freshCred = null;
+    if (diskAcct.type === 'oauth' && diskAcct.importFrom) {
+      try {
+        const creds = diskAcct.provider === 'codex'
+          ? await importCodexCredentials(diskAcct.importFrom)
+          : await importCredentials(diskAcct.importFrom);
+        freshCred = {
+          accessToken: creds.accessToken,
+          refreshToken: creds.refreshToken,
+          expiresAt: creds.expiresAt,
+          idToken: creds.idToken,
+          accountId: creds.accountId,
+          planType: creds.planType,
+        };
+      } catch (err) {
+        console.error(`[TeamClaude] Re-import failed for "${diskAcct.name}": ${err.message}`);
+      }
+    } else if (diskAcct.type === 'oauth' && diskAcct.accessToken) {
+      freshCred = {
+        accessToken: diskAcct.accessToken,
+        refreshToken: diskAcct.refreshToken,
+        expiresAt: diskAcct.expiresAt,
+        idToken: diskAcct.idToken,
+        accountId: diskAcct.accountId,
+        planType: diskAcct.planType,
+      };
+    } else if (diskAcct.type === 'apikey' && diskAcct.apiKey) {
+      freshCred = { apiKey: diskAcct.apiKey };
+    }
+
+    if (!freshCred || !mgr) continue;
+
+    if (freshCred.accessToken) {
+      const changed = mgr.credential !== freshCred.accessToken ||
+        mgr.refreshToken !== freshCred.refreshToken ||
+        (freshCred.accountId && mgr.accountId !== freshCred.accountId);
+      // Don't overwrite in-memory credentials with staler ones from disk
+      // (e.g. after a TUI import updated the AM before saveConfig wrote to disk)
+      const diskIsStaler = freshCred.expiresAt && mgr.expiresAt &&
+        freshCred.expiresAt < mgr.expiresAt;
+      if (changed && !diskIsStaler) {
+        accountManager.updateAccountTokens(mgr.index, freshCred);
+        console.log(`[TeamClaude] Refreshed credentials for "${mgr.name}"`);
+      }
+    } else if (freshCred.apiKey && mgr.credential !== freshCred.apiKey) {
+      mgr.credential = freshCred.apiKey;
+      if (mgr.status === 'error') {
+        mgr.status = 'active';
+        delete mgr.errorReason;
+      }
+      console.log(`[TeamClaude] Updated API key for "${mgr.name}"`);
+    }
+  }
+  return added;
+}
+
+/**
+ * The server's `onTokenRefresh` callback: persist a refreshed credential to
+ * disk (re-read under the lock, identity match), then mirror the stored value
+ * into the long-lived in-memory config copy and, when another process already
+ * replaced the credential we started from, into the live account manager.
+ */
+export function createTokenRefreshPersister(accountManager, memConfig) {
+  return (idx, newTokens, previousTokens) => {
+    const account = accountManager.accounts[idx];
+    if (!account) return;
+    let conflict = false;
+    return atomicConfigUpdate(diskConfig => {
+      // Persist ONLY the refreshed account's tokens. We deliberately do NOT ingest
+      // disk-only accounts here: that loop existed to keep the old INDEX-based
+      // matching aligned, but matching is identity-based now (findConfigAccount),
+      // so it's unnecessary — and re-adding every disk account would resurrect one
+      // the TUI just deleted (whose save may not have committed yet). External
+      // account discovery stays in syncAccountsFromDisk (TUI R / restart).
+      // Match by UUID first, then by name — index may have shifted.
+      const cfgIdx = findConfigAccount(diskConfig, account);
+      if (cfgIdx >= 0) {
+        const diskAccount = diskConfig.accounts[cfgIdx];
+        // OAuth refresh tokens rotate. If another process already replaced the
+        // credential we started from, this late refresh result is stale and must
+        // not overwrite the newer disk state.
+        if (!storedCredentialMatches(diskAccount, previousTokens)) {
+          conflict = true;
+          return;
+        }
+        applyOAuthTokens(diskAccount, newTokens);
+      }
+    }).then(diskConfig => {
+      const diskIdx = findConfigAccount(diskConfig, account);
+      if (diskIdx < 0) return;
+      const diskAccount = diskConfig.accounts[diskIdx];
+
+      // The just-serialized disk value is authoritative for both the long-lived
+      // config copy and, on a CAS conflict, the live account manager.
+      const memIdx = findConfigAccount(memConfig, account);
+      if (memIdx >= 0) applyOAuthTokens(memConfig.accounts[memIdx], diskAccount);
+      if (conflict && diskAccount.accessToken) {
+        accountManager.updateAccountTokens(account, diskAccount, false);
+        console.log(`[TeamClaude] Kept newer disk credential for account "${account.name}"`);
+      }
+    }).catch(err => console.error(`[TeamClaude] Failed to save refreshed token: ${err.message}`));
+  };
 }
