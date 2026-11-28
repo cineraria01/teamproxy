@@ -235,7 +235,12 @@ export async function refreshAgyAccessToken(refreshToken, {
   tokenUrl = AGY_TOKEN_URL,
 } = {}) {
   if (!clientId || !clientSecret) {
-    throw new Error('Antigravity OAuth client is not configured (agyOAuthClientId / agyOAuthClientSecret)');
+    // No client is the client's problem, not the account's: tagged like a
+    // refused one, so the caller re-resolves it and a lapsed token parks as a
+    // healable refresh-failed instead of going upstream to collect a 401.
+    const error = new Error('Antigravity OAuth client is not configured (agyOAuthClientId / agyOAuthClientSecret)');
+    error.invalidClient = true;
+    throw error;
   }
   const response = await fetch(tokenUrl || AGY_TOKEN_URL, {
     method: 'POST',

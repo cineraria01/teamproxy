@@ -1863,6 +1863,12 @@ async function proxyWorkerCommand() {
 
   let tui = null;
   let hooks = {};
+  // The one account reload both TUI R and the live sync (SIGHUP, CLI changes) run.
+  const syncPoolFromDisk = async diskConfig => {
+    const changed = await syncAccountsFromDisk(diskConfig, config, accountManager);
+    if (agyMode) adoptAgyClientFromConfig(accountManager, diskConfig); // first login after a client-less start
+    return changed;
+  };
 
   if (useTUI) {
     tui = new TUI({
@@ -1876,7 +1882,7 @@ async function proxyWorkerCommand() {
         if (poolConfigMismatch(diskConfig.provider, dedicatedMode, true)) {
           throw new Error(`${getConfigPath()} now holds a "${diskConfig.provider ?? 'unset'}" provider config; not reloading it`);
         }
-        return syncAccountsFromDisk(diskConfig, config, accountManager);
+        return syncPoolFromDisk(diskConfig);
       },
       // R also forces a fleet-wide quota re-measure. `server` is assigned below
       // (before listen), and the TUI only starts inside the listen callback, so
@@ -1963,8 +1969,7 @@ async function proxyWorkerCommand() {
       if (poolConfigMismatch(diskConfig.provider, dedicatedMode, true)) {
         throw new Error(`${getConfigPath()} now holds a "${diskConfig.provider ?? 'unset'}" provider config; not reloading it`);
       }
-      await syncAccountsFromDisk(diskConfig, config, accountManager);
-      if (agyMode) adoptAgyClientFromConfig(accountManager, diskConfig); // first login after a client-less start
+      await syncPoolFromDisk(diskConfig);
       // Not awaited: the accounts are applied now, and a slow quota probe must not hold the sync reply
       // (the CLI's wait would run out and report restart_required for a change that did land).
       if (codexMode || agyMode) server.refreshQuotaAll().catch(err => console.error(`[TeamClaude] Quota refresh after account sync failed: ${err.message}`));

@@ -305,3 +305,50 @@ test('a client saved to the config after a client-less start is adopted and used
     token.close();
   }
 });
+
+test('a server with no OAuth client at all re-resolves once; a lapsed token is a healable refresh-failed, never auth-revoked', async () => {
+  const { adoptAgyClientFromConfig } = await import('../src/agy.js');
+  const { server, url } = await tokenEndpoint(res => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ access_token: 'ya29.healed', expires_in: 3599 }));
+  });
+  try {
+    let recoveries = 0;
+    const manager = new AccountManager([
+      agyAccount('valid', { expiresAt: Date.now() + 60_000 }),
+      agyAccount('lapsed', { expiresAt: Date.now() - 1000 }),
+    ], 0.98, 0);
+    manager.agyOAuth = { tokenUrl: url }; // agyOAuthForServer could not resolve a client at start
+    manager.agyOAuthRecover = async () => {
+      recoveries += 1;
+      throw new Error('Could not find the agy OAuth client (agy binary not found)');
+    };
+    const [valid, lapsed] = manager.accounts;
+
+    await manager.ensureTokenFresh(valid);
+    assert.equal(valid.status, 'active', 'a still-valid token keeps serving');
+    assert.equal(recoveries, 1, 'a missing client is re-resolved like a refused one');
+
+    await manager.ensureTokenFresh(lapsed);
+    assert.equal(lapsed.status, 'error', 'the lapsed token is not sent upstream to collect a 401');
+    assert.equal(lapsed.errorReason, 'refresh-failed');
+    assert.equal(lapsed._errorFromRefresh, true);
+    assert.equal(recoveries, 1, 'a failed re-resolve pauses further attempts');
+
+    // The client lands in the config (a later import/login): reload adopts it, the next refresh heals.
+    assert.equal(adoptAgyClientFromConfig(manager, { agyOAuthClientId: 'cid', agyOAuthClientSecret: 'sec' }), true);
+    await manager.ensureTokenFresh(lapsed);
+    assert.equal(lapsed.status, 'active');
+    assert.equal(lapsed.credential, 'ya29.healed');
+  } finally {
+    server.close();
+  }
+});
+
+test('an AccountManager without any agyOAuth object still reaches the re-resolve', async () => {
+  let recoveries = 0;
+  const manager = new AccountManager([agyAccount('a')], 0.98, 0);
+  manager.agyOAuthRecover = async () => { recoveries += 1; throw new Error('none'); };
+  await assert.rejects(manager._refreshAgy('r'), err => err.clientRejected === true);
+  assert.equal(recoveries, 1);
+});

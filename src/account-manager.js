@@ -1883,22 +1883,26 @@ export class AccountManager {
    * the token endpoint answers `invalid_client` the CLIENT is wrong (a bad
    * binary-scan pick, a rotated secret), not the account: drop it, re-resolve
    * once via `agyOAuthRecover(rejectedSecret)` (coalesced across accounts,
-   * 5-minute pause after a failed attempt), and retry. A still-refused client
-   * fails just this refresh, tagged `clientRejected`.
+   * 5-minute pause after a failed attempt), and retry. No client at all (a
+   * client-less start) takes the same path. A still-refused client fails just
+   * this refresh, tagged `clientRejected`.
    */
   async _refreshAgy(refreshToken) {
-    const client = this.agyOAuth || {};
+    const cached = this.agyOAuth;
+    const client = cached || {};
     try {
       return await refreshAgyAccessToken(refreshToken, client);
     } catch (err) {
       if (err?.invalidClient !== true) throw err;
-      if (this.agyOAuth === client) {
+      if (this.agyOAuth === cached) {
         if (typeof this.agyOAuthRecover !== 'function' || Date.now() < (this._agyRecoverPausedUntil || 0)) {
           err.clientRejected = true;
           throw err;
         }
         if (!this._agyRecoverPromise) {
-          console.error('[TeamAgy] The token endpoint refused the cached OAuth client (invalid_client) — re-resolving it');
+          console.error(client.clientId && client.clientSecret
+            ? '[TeamAgy] The token endpoint refused the cached OAuth client (invalid_client) — re-resolving it'
+            : '[TeamAgy] No OAuth client is configured — resolving it');
           this._agyRecoverPromise = Promise.resolve()
             .then(() => this.agyOAuthRecover(client.clientSecret ?? null))
             .then(next => {
@@ -1913,7 +1917,7 @@ export class AccountManager {
             .finally(() => { this._agyRecoverPromise = null; });
         }
         await this._agyRecoverPromise;
-        if (this.agyOAuth === client) {
+        if (this.agyOAuth === cached) {
           err.clientRejected = true;
           throw err;
         }
