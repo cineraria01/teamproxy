@@ -5988,11 +5988,18 @@ async function streamResponse(
         // Upstream died mid-stream.
         if (framer && !res.destroyed && !res.writableEnded) {
           const detail = err?.cause?.code || err?.code || err?.name || 'network error';
-          if (transactional && !framer.sawTerminal) {
-            // No semantic bytes from this attempt reached the client. Discard
-            // every staged frame and let the caller apply the method-safety gate.
-            outcome.preStreamFailure = `errored (${detail})`;
-            return outcome;
+          if (transactional) {
+            if (!framer.sawTerminal) {
+              // No semantic bytes from this attempt reached the client. Discard
+              // every staged frame and let the caller apply the method-safety gate.
+              outcome.preStreamFailure = `errored (${detail})`;
+              return outcome;
+            }
+            // The terminal event is staged: the answer is complete, only the
+            // transport's own end was lost. Flush it below like a clean end —
+            // headers are still deferred, so the !headersSent replay branch
+            // would throw a finished answer away (and re-run it).
+            break;
           }
           if (!res.headersSent) {
             // Nothing was forwarded yet (headers still deferred): hand the
