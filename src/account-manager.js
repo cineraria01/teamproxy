@@ -991,8 +991,8 @@ export class AccountManager {
    * Usage spent from another machine never flows through this proxy, so a
    * measured account the proxy itself leaves idle keeps showing (and being
    * ordered by) its old numbers until something re-measures it. Same screen
-   * as the warm-up candidates — available (enabled, not throttled, exhausted,
-   * errored, cooling or near quota) with nothing in flight (that response
+   * as the warm-up candidates — available (enabled, not throttled, errored,
+   * cooling or near quota) with nothing in flight (that response
    * refreshes it anyway) — and the partial/unmeasured cases stay with their
    * own capped passes. An unknown age (a snapshot from before the stamp)
    * counts as old. `_remeasureAt` (set by the caller) paces attempts to one
@@ -1076,7 +1076,7 @@ export class AccountManager {
 
   /**
    * Accounts eligible for an *active* warm-up probe: available (enabled, not
-   * throttled / exhausted / error), with no quota data yet, AND not already
+   * throttled / error / near quota), with no quota data yet, AND not already
    * handling a request. The server sends each one a minimal upstream request to
    * populate its quota so the dashboard reflects the whole fleet shortly after a
    * (re)start, instead of waiting for client traffic to organically reach every
@@ -1129,7 +1129,7 @@ export class AccountManager {
       console.log(`[TeamClaude] Account "${account.name}" rate limit expired, marking active`);
     }
 
-    if (account.status === 'exhausted' || account.status === 'error') return false;
+    if (account.status === 'error') return false;
     if (this._isCapacityCooling(account, model)) return false;
     if (this._isModelUnsupported(account, model)) return false;
     if (this._isNearQuota(account, model)) return false;
@@ -2394,8 +2394,9 @@ export class AccountManager {
    * Values may be slightly stale, but the proxy takes no traffic while it's
    * down, and expired windows are lazily swept by _isNearQuota on first use —
    * so a restore is strictly better than starting blind. A still-future
-   * rateLimitedUntil re-throttles the account; error/exhausted statuses are
-   * deliberately NOT restored (a bad token may have been fixed since).
+   * rateLimitedUntil re-throttles the account (never one the constructor
+   * parked); an error status is deliberately NOT restored (a bad token may
+   * have been fixed since).
    */
   importQuotaState(saved) {
     for (const s of Array.isArray(saved) ? saved : []) {
