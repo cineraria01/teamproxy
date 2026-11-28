@@ -32,7 +32,7 @@ function modelNotFound(res, model) {
   res.end(JSON.stringify({ type: 'error', error: { type: 'not_found_error', message: `model: ${model}` } }));
 }
 
-async function withProxy(handler, fn) {
+async function withProxy(handler, fn, options = {}) {
   const seen = [];
   const upstream = http.createServer((req, res) => {
     const account = req.headers['x-api-key'] === 'key-a' ? 'a' : 'b';
@@ -49,6 +49,7 @@ async function withProxy(handler, fn) {
       upstream: `http://127.0.0.1:${upstreamPort}`,
       activeWarmup: false,
       sessionAffinity: false,
+      ...options,
     });
     const port = await listen(proxy);
     const post = (model = MYTHOS, path = '/v1/messages') => fetch(`http://127.0.0.1:${port}${path}`, {
@@ -104,6 +105,29 @@ test('every account answering model 404 returns the last 404 unchanged', async (
     assert.equal((await again.json()).error.type, 'not_found_error');
     assert.deepEqual(seen, ['a', 'b']);
   });
+});
+
+// The whole fleet lacking the model is exactly what modelFallbacks is for, so
+// the request that discovers it falls back too — the same answer as every
+// request after it while the marks stand. (tp-fix-server-forward, 2026-11-29)
+test('every account answering model 404 falls back on the first request like the next ones', async () => {
+  const served = [];
+  await withProxy((_account, model, res) => {
+    if (model === MYTHOS) return modelNotFound(res, MYTHOS);
+    served.push(model);
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ type: 'message', model, content: [] }));
+  }, async ({ post, seen }) => {
+    const first = await post();
+    assert.equal(first.status, 200);
+    assert.equal((await first.json()).model, 'claude-opus-5-5');
+    assert.deepEqual(seen, ['a', 'b', 'a']);
+
+    const second = await post();
+    assert.equal(second.status, first.status, 'the same state gives the same answer');
+    assert.equal((await second.json()).model, 'claude-opus-5-5');
+    assert.deepEqual(served, ['claude-opus-5-5', 'claude-opus-5-5']);
+  }, { modelFallbacks: { [MYTHOS]: ['claude-opus-5-5'] } });
 });
 
 test('a 404 that is not about the requested model is neither marked nor replayed', async () => {

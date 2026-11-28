@@ -296,6 +296,80 @@ test('a cascade restores the account the same request parked', async () => {
   }
 });
 
+// R1 parks a; R2, in flight on a at the same time, also gets a 401 from a (a
+// second, independent rejection). R1 then trips the cascade on b — it must not
+// revive a, whose park R2 confirmed. (tp-fix-server-forward, 2026-11-29)
+test('a cascade does not revive an account another request also saw reject', async () => {
+  const pendingA = new Map();
+  let releaseB = null;
+  const deny = res => {
+    res.writeHead(401, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ type: 'error', error: { type: 'authentication_error' } }));
+  };
+  const allow = res => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true }));
+  };
+  const hits = [];
+  const upstream = http.createServer(async (req, res) => {
+    for await (const c of req) void c;
+    const auth = req.headers['authorization'] || '';
+    const who = req.headers['x-req'];
+    hits.push(`${who}:${auth.slice(-1)}`);
+    if (auth.includes('tok-a')) {
+      pendingA.set(who, res);
+      if (pendingA.size === 2) deny(pendingA.get('r1')); // R1 first; R2 waits
+      return;
+    }
+    if (auth.includes('tok-b') && who === 'r1') {
+      // R2's 401 from a lands while R1 is here, then R1's b 401 trips the cascade.
+      deny(pendingA.get('r2'));
+      await new Promise(r => { releaseB = r; setTimeout(r, 150); });
+      deny(res);
+      return;
+    }
+    allow(res);
+  });
+  const upstreamPort = await listen(upstream);
+
+  const measured = {
+    'anthropic-ratelimit-unified-5h-utilization': '0.1',
+    'anthropic-ratelimit-unified-5h-reset': String(Math.floor((Date.now() + 3600_000) / 1000)),
+    'anthropic-ratelimit-unified-7d-utilization': '0.1',
+    'anthropic-ratelimit-unified-7d-reset': String(Math.floor((Date.now() + 86400_000) / 1000)),
+  };
+  const am = new AccountManager(['a', 'b', 'c'].map((name, priority) => ({
+    name, type: 'oauth', accessToken: `tok-${name}`, expiresAt: Date.now() + 3600_000, priority,
+  })), 0.98);
+  for (const a of am.accounts) am.updateQuota(a, measured, { status: 200 });
+  const proxy = createProxyServer(am, {
+    proxy: { apiKey: 'k' },
+    upstream: `http://127.0.0.1:${upstreamPort}`,
+    activeWarmup: false,
+    sessionAffinity: false,
+  });
+  const proxyPort = await listen(proxy);
+  const send = who => fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-req': who },
+    body: JSON.stringify({ model: 'x', messages: [] }),
+  }).then(async r => { await r.text(); return r.status; });
+
+  try {
+    const [s1, s2] = await Promise.all([send('r1'), send('r2')]);
+    releaseB?.();
+    assert.deepEqual([s1, s2], [200, 200]);
+    assert.deepEqual(hits.filter(h => h.endsWith(':a')).sort(), ['r1:a', 'r2:a'], 'both requests met a');
+    assert.equal(am.accounts[0].status, 'error', 'two requests saw a reject: a stays parked');
+    assert.equal(am.accounts[0].errorReason, 'auth-revoked');
+  } finally {
+    proxy.close();
+    proxy.closeAllConnections();
+    upstream.close();
+    upstream.closeAllConnections();
+  }
+});
+
 // A failed token refresh is the account's OWN evidence — it does not depend on
 // the request — so an ongoing cascade must neither revive it nor relabel it
 // ('auth-revoked' would also cost it the refresh-sweep self-healing that

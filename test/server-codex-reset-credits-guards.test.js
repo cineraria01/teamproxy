@@ -310,7 +310,13 @@ test('fleet policy: a model-quarantined account is skipped; a fully quarantined 
   });
 });
 
-test('a 429 dispatched before the reset landed is ignored and retried instead of undoing the reset', async () => {
+for (const clock of ['real', 'frozen']) test(`a 429 dispatched before the reset landed is ignored and retried instead of undoing the reset (${clock} clock)`, async t => {
+  // Frozen: dispatch and reset fall in the same millisecond (the 2026-11-29
+  // npm test flake) — "before the reset" must not be a clock comparison.
+  if (clock === 'frozen') {
+    const now = Date.now();
+    t.mock.method(Date, 'now', () => now);
+  }
   const am = new AccountManager(makeCodexAccounts(1, { maxConcurrent: 3 }));
   am.accounts[0].quota.unified7d = 0.5;
   am.accounts[0].quota.unified7dReset = Date.now() + 60 * HOUR;

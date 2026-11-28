@@ -454,3 +454,136 @@ for (const scenario of ['model-exhausted', 'transient-429', 'disabled', 'auth-er
       : scenario === 'model-exhausted' ? ['Bearer fixture-1'] : []);
   });
 }
+
+// A recovery-pinned request must stay on its account after a model 404 or a
+// credits_required 429 (no replay on another account). The pin used to be
+// cleared before dispatch, so both guards were always true.
+// (tp-fix-server-forward, 2026-11-29)
+for (const answer of ['model-404', 'credits-required']) {
+  test(`a recovery-pinned request is not replayed after a ${answer}`, async t => {
+    const auth = [];
+    const upstream = http.createServer((req, res) => {
+      auth.push(req.headers.authorization);
+      if (req.headers.authorization !== 'Bearer fixture-0') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end('{"ok":true}');
+      } else if (answer === 'model-404') {
+        res.writeHead(404, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ type: 'error', error: { type: 'not_found_error', message: 'model: claude-mythos-5-2' } }));
+      } else {
+        res.writeHead(429, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ type: 'error', error: {
+          type: 'rate_limit_error', message: 'Mythos 5.2 requires usage credits.',
+          details: { error_code: 'credits_required', disabled_reason: 'org_level_disabled' },
+        } }));
+      }
+    });
+    t.after(() => close(upstream));
+    const upstreamPort = await listen(upstream);
+    const manager = makeManager(2);
+    const server = createProxyServer(manager, {
+      proxy: { apiKey: 'fixture-proxy-key' },
+      upstream: `http://127.0.0.1:${upstreamPort}`,
+      activeWarmup: false,
+      continuityMode: false,
+    });
+    t.after(() => close(server));
+    const port = await listen(server);
+    const recovery = buildClaudeRecoveryEnv({ ANTHROPIC_BASE_URL: `http://127.0.0.1:${port}` }, 'uuid-0');
+    const response = await fetch(`http://127.0.0.1:${port}/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${recovery.ANTHROPIC_AUTH_TOKEN}` },
+      body: JSON.stringify({ model: 'claude-mythos-5-2', messages: [] }),
+      signal: AbortSignal.timeout(3000),
+    });
+    await response.text();
+    assert.equal(response.status, answer === 'model-404' ? 404 : 429);
+    assert.deepEqual(auth, ['Bearer fixture-0']);
+  });
+}
+
+// A pin to an account that can never serve (disabled, auth error, missing)
+// fails closed at once even with continuity on: waiting cannot help, since the
+// rest of the fleet is not this request's. (tp-fix-server-forward, 2026-11-29)
+for (const scenario of ['disabled', 'auth-error', 'missing']) {
+  test(`with continuity on, a recovery pin to a ${scenario} account answers without waiting`, async t => {
+    let hits = 0;
+    const upstream = http.createServer((_req, res) => {
+      hits += 1;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{"ok":true}');
+    });
+    t.after(() => close(upstream));
+    const upstreamPort = await listen(upstream);
+    const answers = [];
+    for (const continuityMode of [false, true]) {
+      const manager = makeManager(2);
+      if (scenario === 'disabled') manager.accounts[0].enabled = false;
+      if (scenario === 'auth-error') manager.accounts[0].status = 'error';
+      const server = createProxyServer(manager, {
+        proxy: { apiKey: 'fixture-proxy-key' },
+        upstream: `http://127.0.0.1:${upstreamPort}`,
+        activeWarmup: false,
+        continuityMode,
+        continuityMaxWaitMs: 3000,
+        continuityMaxSleepMs: 50,
+      });
+      t.after(() => close(server));
+      const port = await listen(server);
+      const recovery = buildClaudeRecoveryEnv({ ANTHROPIC_BASE_URL: `http://127.0.0.1:${port}` },
+        scenario === 'missing' ? 'unknown-uuid' : 'uuid-0');
+      const started = Date.now();
+      const response = await fetch(`http://127.0.0.1:${port}/v1/messages`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${recovery.ANTHROPIC_AUTH_TOKEN}` },
+        body: JSON.stringify({ model: 'claude-fable-5-1', messages: [] }),
+        signal: AbortSignal.timeout(5000),
+      });
+      answers.push({ status: response.status, body: await response.text(), ms: Date.now() - started });
+    }
+    assert.equal(answers[1].status, 429);
+    assert.ok(answers[1].ms < 1500, `answered in ${answers[1].ms}ms, not after the continuity budget`);
+    assert.equal(answers[1].body, answers[0].body, 'the same answer as with continuity off');
+    assert.equal(hits, 0);
+  });
+}
+
+// A control path with a query string is never proxied upstream with a pool
+// credential. It is refused rather than served: the supervisor fences these
+// paths by exact match, so serving `/teamclaude/rotate?x=1` here would let a
+// remote caller past the local-only fence. The OAuth token relay matches by
+// path (relayed untouched, the client's own credential).
+// (tp-fix-server-forward, 2026-11-29)
+test('control paths with a query are refused, never forwarded with a pool credential', async t => {
+  const seen = [];
+  const upstream = http.createServer((req, res) => {
+    seen.push({ method: req.method, url: req.url, auth: req.headers.authorization ?? null });
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end('{"ok":true}');
+  });
+  t.after(() => close(upstream));
+  const upstreamPort = await listen(upstream);
+  const server = createProxyServer(makeManager(2), {
+    upstream: `http://127.0.0.1:${upstreamPort}`,
+    activeWarmup: false,
+  });
+  t.after(() => close(server));
+  const port = await listen(server);
+  const call = (method, path, headers = {}) => fetch(`http://127.0.0.1:${port}${path}`, { method, headers });
+  for (const [method, path] of [
+    ['GET', '/teamclaude/status?x=1'],
+    ['POST', '/teamclaude/rotate?x=1'],
+    ['POST', '/teamclaude/reload?x=1'],
+    ['POST', '/teamclaude/accounts/sync?x=1'],
+  ]) {
+    const res = await call(method, path);
+    await res.text();
+    assert.equal(res.status, 404, `${method} ${path}`);
+  }
+  assert.deepEqual(seen, [], 'nothing reached the upstream');
+
+  const token = await call('POST', '/v1/oauth/token?x=1', { authorization: 'Bearer client-own' });
+  await token.text();
+  assert.deepEqual(seen, [{ method: 'POST', url: '/v1/oauth/token?x=1', auth: 'Bearer client-own' }],
+    'the token call is relayed with the client credential, not a pool one');
+});

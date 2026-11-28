@@ -705,6 +705,33 @@ test('refreshQuotaAll without a committed template reports -1 and sends nothing'
   }
 });
 
+// TUI R and `<pool> reload` overlapping: the later call shares the running
+// pass instead of reporting "0 measured". (tp-fix-server-forward, 2026-11-29)
+test('two overlapping refreshQuotaAll calls report the same pass and probe once', async () => {
+  const seen = [];
+  const upstream = recordingUpstream(seen);
+  const upstreamPort = await listen(upstream);
+  const am = new AccountManager(makeAccounts(3), 0.98, 0, 3);
+  const proxy = createProxyServer(am, { upstream: `http://127.0.0.1:${upstreamPort}`, warmupIntervalMs: 0 });
+  const proxyPort = await listen(proxy);
+  try {
+    await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'claude-x', messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    assert.equal(await waitFor(() => am.accounts.every(a => measured(am, a.name))), true);
+    const before = seen.length;
+    const [r1, r2] = await Promise.all([proxy.refreshQuotaAll(), proxy.refreshQuotaAll()]);
+    assert.deepEqual(r1, { targets: 3, measured: 3 });
+    assert.deepEqual(r2, r1, 'the overlapping call reports the pass it joined');
+    assert.equal(seen.length - before, 3, 'one probe per account');
+  } finally {
+    await new Promise(r => proxy.close(r));
+    await new Promise(r => upstream.close(r));
+  }
+});
+
 // Regression (review findings): warm-up budget recovery paths.
 test('a rollover sweep renews BOTH warm-up budgets (_partialProbes and _warmupTries)', () => {
   const am = new AccountManager(makeAccounts(1), 0.98, 0, 3);

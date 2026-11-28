@@ -449,3 +449,33 @@ test('a scope 403 that follows a 429 backoff still disables the credential', asy
     assert.equal(usageCalls(seen), 2, 'scope 403 after a 429 disables the credential too');
   });
 });
+
+// The background usage report never refreshes tokens (like the message probe):
+// after downtime every token may be lapsed, and a refresh per account at once
+// would burst the token endpoint and park any that fail. The keep-alive sweep
+// (one at a time) and R own refreshing. (tp-fix-server-forward, 2026-11-29)
+test('the startup usage report skips accounts whose token is expiring instead of refreshing them', async () => {
+  const seen = [];
+  const upstream = fixtureUpstream(seen);
+  const upstreamPort = await listen(upstream);
+  const am = new AccountManager(makeAccounts(4).map(a => ({ ...a, expiresAt: Date.now() + 60_000 })), 0.98, 0, 3);
+  let calls = 0;
+  am.ensureTokenFresh = async () => { calls += 1; };
+  const proxy = createProxyServer(am, {
+    provider: 'anthropic', upstream: `http://127.0.0.1:${upstreamPort}`,
+    oauthUsageUrl: `http://127.0.0.1:${upstreamPort}/api/oauth/usage`,
+    activeWarmup: true, warmupIntervalMs: 0,
+  });
+  await listen(proxy);
+  try {
+    await proxy.refreshAnthropicQuotaAll();
+    await new Promise(r => setTimeout(r, 100));
+    assert.equal(calls, 0, 'no background token refresh');
+    assert.equal(seen.filter(r => r.url === '/api/oauth/usage').length, 0, 'an expiring token is not sent');
+  } finally {
+    proxy.closeAllConnections();
+    await new Promise(r => proxy.close(r));
+    upstream.closeAllConnections();
+    await new Promise(r => upstream.close(r));
+  }
+});
