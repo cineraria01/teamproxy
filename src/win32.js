@@ -133,7 +133,12 @@ export async function taskLifecycle(verb, {
   if (await isUp()) {
     const quiet = await quiesce();
     if (!quiet.ok) say(`[${cli}] 진행 중 요청 ${quiet.active}개가 끊깁니다.`);
-    schtasks(['/End', '/TN', cli], run);
+    const ended = schtasks(['/End', '/TN', cli], run);
+    if (ended.status !== 0) {
+      // Nothing was asked to stop: lift the drain at once so the live server serves again (not 503 for its lease).
+      await quiet.release?.();
+      return `schtasks /End /TN ${cli} 실패(종료 ${ended.status})`;
+    }
     if (!await waitFor(async () => !await isUp(), stopMs, 250)) {
       return `작업 ${cli}을 끝냈지만 서버가 계속 응답합니다 — 이 작업이 띄운 서버가 아닙니다(예: ${cli} run이 자동으로 띄운 것). `
         + 'netstat -ano | findstr LISTENING 으로 그 포트의 pid를 찾아 tasklist /FI "PID eq <pid>" 로 node.exe인지 본 뒤 taskkill /PID <pid> /T /F';

@@ -4,11 +4,13 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import http from 'node:http';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { codexExecConfigError, decodeSchtasksOutput, taskLifecycle, taskStart } from '../src/win32.js';
+import { quiesce } from '../src/update.js';
 
 const ENTRY = fileURLToPath(new URL('../src/teamproxy-win32.js', import.meta.url));
 const FAKE = fileURLToPath(new URL('./helpers/fake-schtasks.mjs', import.meta.url));
@@ -140,6 +142,30 @@ test('taskLifecycle: no task → null; restart = End, wait down, Run, wait up; f
   assert.ok(Date.now() - started < 1000, 'no wait for a server that was never asked to stop');
   assert.equal(released, 1, 'the drain is lifted so the live server serves again');
   assert.deepEqual(s.calls, ['/Query', '/End']);
+});
+
+test('quiesce (src/update.js) hands back release(): the drain it engaged is lifted again', async () => {
+  const seen = [];
+  const server = http.createServer((req, res) => {
+    seen.push(`${req.method} ${req.url}`);
+    res.setHeader('content-type', 'application/json');
+    if (req.url === '/teamclaude/status') {
+      res.setHeader('x-teamcodex-active-requests', '0');
+      return res.end('{"accounts":[]}');
+    }
+    res.end(JSON.stringify({ draining: req.method === 'POST', activeRequests: 0 }));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const pool = { config: { proxy: { apiKey: 'k' } }, port: server.address().port, lifecycleId: 'life' };
+    const quiet = await quiesce([pool], Date.now() + 5000, 10);
+    assert.equal(quiet.ok, true);
+    assert.deepEqual(seen.filter(l => l.includes('drain')), ['POST /teamclaude/deployment/drain']);
+    await quiet.release();
+    assert.deepEqual(seen.filter(l => l.includes('drain')), ['POST /teamclaude/deployment/drain', 'DELETE /teamclaude/deployment/drain']);
+  } finally {
+    server.close();
+  }
 });
 
 test('taskStart: /Run only for an existing task; decodeSchtasksOutput reads UTF-16, UTF-8 and CP949', () => {
