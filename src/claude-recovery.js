@@ -254,28 +254,6 @@ async function readTail(path, maxBytes = 256 * 1024) {
   }
 }
 
-async function findLatestSession(root, cwd) {
-  const candidates = await Promise.all((await transcriptFiles(root)).map(async path => ({
-    path,
-    info: await stat(path),
-  })));
-  candidates.sort((a, b) => b.info.mtimeMs - a.info.mtimeMs);
-  for (const candidate of candidates) {
-    const tail = await readTail(candidate.path);
-    const lines = tail.split('\n').reverse();
-    for (const line of lines) {
-      let record;
-      try {
-        record = JSON.parse(line);
-      } catch {
-        continue;
-      }
-      if (record?.cwd === cwd) return basename(candidate.path, '.jsonl');
-    }
-  }
-  return null;
-}
-
 // How each Claude Code option (`claude --help`, 2.1.332, plus the hidden --max-turns, --permission-prompt-tool,
 // --system-prompt-file and --append-system-prompt-file) takes its value, so a launch's options can be told from
 // its positional prompt. Claude's parser (commander): `value` takes the next argument, `optional` the next one
@@ -505,7 +483,6 @@ async function monitorChild({
 }) {
   const exited = childExit(child).then(result => ({ type: 'exit', result }));
   let currentPath = transcriptPath;
-  let currentSessionId = sessionId;
   let currentOffset = offset;
   let pending = '';
   let unresolvedEvent = null;
@@ -518,16 +495,15 @@ async function monitorChild({
   let nextWalkAt = 0;
 
   async function locateTranscript(final) {
-    const direct = await cwdTranscript(transcriptRoot, cwd, currentSessionId);
+    const direct = await cwdTranscript(transcriptRoot, cwd, sessionId);
     if (direct || (!final && Date.now() < nextWalkAt)) return direct;
     nextWalkAt = Date.now() + walkGapMs;
     walkGapMs = Math.min(walkGapMs * 2, 30_000);
-    return findTranscript(transcriptRoot, currentSessionId);
+    return findTranscript(transcriptRoot, sessionId);
   }
 
   async function scanTranscript(final = false) {
-    if (!currentSessionId) currentSessionId = await findLatestSession(transcriptRoot, cwd);
-    if (!currentPath && currentSessionId) {
+    if (!currentPath) {
       currentPath = await locateTranscript(final);
       currentOffset = 0;
     }
@@ -578,7 +554,6 @@ async function monitorChild({
       type: 'failure',
       event,
       transcriptPath: currentPath,
-      sessionId: currentSessionId,
       offset: currentOffset,
     };
   }
@@ -753,7 +728,6 @@ async function superviseClaude({
     });
     if (outcome.type === 'exit') return outcome.result;
 
-    sessionId = outcome.sessionId;
     transcriptPath = outcome.transcriptPath;
     if (outcome.event.kind === 'ambiguous_connection'
         || outcome.event.kind === 'ambiguous_dispatch') {
@@ -783,7 +757,6 @@ async function superviseClaude({
     if (outcome.event.kind === 'login_expired') {
       let recovery = null;
       const canRecover = config.autoResumeClaude === true
-        && sessionId
         && maxRetries > 0
         && !loginRecoveryUsed
         && typeof recoverLoginExpired === 'function';
@@ -847,7 +820,6 @@ async function superviseClaude({
 
     if (outcome.event.kind === 'safety_denial') {
       if (config.autoResumeClaude === true
-          && sessionId
           && safetyDenialRecoveries < maxSafetyDenialResumes) {
         safetyDenialRecoveries += 1;
         log(`[TeamClaude] Claude auto-mode safety classifier was unavailable; resuming the same session for safe read-only work (${safetyDenialRecoveries}/${maxSafetyDenialResumes}).`);
@@ -864,7 +836,6 @@ async function superviseClaude({
 
     if (outcome.event.kind === 'safeguard_refusal') {
       if (config.autoResumeClaude === true
-          && sessionId
           && safeguardRecoveries < maxSafeguardResumes) {
         safeguardRecoveries += 1;
         log(`[TeamClaude] Claude Fable safeguard refusal remained terminal; resuming only safe read-only work in the same session (${safeguardRecoveries}/${maxSafeguardResumes}).`);
@@ -881,7 +852,6 @@ async function superviseClaude({
 
     if (outcome.event.kind === 'connection_lost') {
       if (config.autoResumeClaude === true
-          && sessionId
           && retries < maxRetries
           && typeof waitForConnectionRecovery === 'function') {
         retries += 1;
@@ -904,7 +874,6 @@ async function superviseClaude({
     if (outcome.event.kind === 'ambiguous_connection'
         || outcome.event.kind === 'ambiguous_dispatch') {
       if (config.autoResumeClaude === true
-          && sessionId
           && ambiguousRecoveries < maxAmbiguousDispatchResumes
           && typeof waitForConnectionRecovery === 'function') {
         ambiguousRecoveries += 1;
@@ -932,7 +901,6 @@ async function superviseClaude({
 
     if (outcome.event.kind === 'usage_limit'
         && config.autoResumeClaude === true
-        && sessionId
         && retries < maxRetries
         && typeof recoverLimit === 'function') {
       await stopChild(child);
@@ -994,7 +962,6 @@ async function superviseClaude({
 
     if (outcome.event.kind === 'timeout'
         && config.autoResumeClaude === true
-        && sessionId
         && retries < maxRetries) {
       retries += 1;
       log(`[TeamClaude] Claude timeout detected; reopening session without resending the last prompt (${retries}/${maxRetries}).`);
@@ -1004,7 +971,7 @@ async function superviseClaude({
       continue;
     }
 
-    if (config.autoResumeClaude === true && sessionId && retries < maxRetries) {
+    if (config.autoResumeClaude === true && retries < maxRetries) {
       retries += 1;
       log(`[TeamClaude] Claude ${outcome.event.kind} detected; resuming session automatically (${retries}/${maxRetries}).`);
       await stopChild(child);

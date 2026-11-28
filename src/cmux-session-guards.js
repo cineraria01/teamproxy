@@ -109,11 +109,6 @@ async function unresolvedApiErrorKind(path, transcriptRoot, sessionId, recoverab
   }
 }
 
-export function hasUnresolvedLoginExpired(path, transcriptRoot, sessionId) {
-  return unresolvedApiErrorKind(path, transcriptRoot, sessionId, new Set(['login_expired']))
-    .then(Boolean);
-}
-
 export function unresolvedRecoverableApiErrorKind(path, transcriptRoot, sessionId) {
   return unresolvedApiErrorKind(
     path,
