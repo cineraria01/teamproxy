@@ -4593,6 +4593,13 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
       // a genuinely revoked account stayed in rotation, invisible to status).
       // It needs no ctx.auth401 exclusion either: 'error' already removes it
       // from selection.
+      //
+      // An account another request parked and THIS request now also saw
+      // reject is a second, independent rejection: that park is confirmed,
+      // so the parking request's cascade must not revert it (drop its stamp).
+      if (account.status === 'error' && !ctx.authParked.some(p => p.account === account)) {
+        delete account._authParkSeq;
+      }
       if (account.status !== 'error') ctx.auth401.add(account);
       if (!ctx.authCascade && ctx.auth401.size >= AUTH_401_CASCADE_THRESHOLD) {
         ctx.authCascade = true;
