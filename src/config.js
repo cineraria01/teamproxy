@@ -551,10 +551,6 @@ function enqueueConfigWrite(run) {
   return result;
 }
 
-export function saveConfig(config) {
-  return enqueueConfigWrite(() => withConfigLock(() => saveConfigUnlocked(config)));
-}
-
 export function atomicConfigUpdate(updater) {
   return enqueueConfigWrite(() => withConfigLock(async () => {
     const config = await loadConfig() || createDefaultConfig();
