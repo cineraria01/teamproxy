@@ -98,6 +98,9 @@ const CODEX_ERROR_INSPECTION_MAX_BYTES = 16 * 1024;
 // How long an Anthropic account that answered "model: <id>" 404 is skipped for
 // that model. Entitlements change rarely; the TTL lets a new grant show up.
 const ANTHROPIC_MODEL_NOT_FOUND_TTL_MS = 6 * 60 * 60 * 1000;
+// The longest wait an upstream may name (retry-after, agy RetryInfo): agy's weekly window is the longest real one.
+// Past it the account is not parked for decades, and a Date stays valid (toISOString would throw).
+const UPSTREAM_WAIT_CAP_MS = 7 * 24 * 60 * 60 * 1000;
 // [local patch: client-credential paths] see the relayRaw branch in the request
 // handler. Anthropic mode only.
 const CLIENT_CREDENTIAL_PATHS = ['/v1/code/', '/api/oauth/files/', '/api/oauth/file_upload', '/api/oauth/validate'];
@@ -1040,7 +1043,7 @@ export function createProxyServer(accountManager, config, hooks = {}) {
   // failover skips it, then let the fresh summary say until when.
   const agyExhausted = provider === 'agy'
     ? (account, group, retryDelayMs) => {
-        accountManager.blockAgyGroup(account, group, retryDelayMs > 0 ? retryDelayMs : AGY_EXHAUSTED_FALLBACK_MS);
+        accountManager.blockAgyGroup(account, group, retryDelayMs > 0 ? Math.min(retryDelayMs, UPSTREAM_WAIT_CAP_MS) : AGY_EXHAUSTED_FALLBACK_MS);
         refreshAgyInBackground(account, group);
       }
     : null;
@@ -3565,9 +3568,9 @@ const envInt = (name, def) => {
 function parseRetryAfterMs(value, nowMs = Date.now()) {
   if (value == null || value === '') return 0;
   const seconds = Number(value);
-  if (Number.isFinite(seconds)) return Math.max(0, seconds * 1000);
   const dateMs = Date.parse(value);
-  return Number.isFinite(dateMs) ? Math.max(0, dateMs - nowMs) : 0;
+  const ms = Number.isFinite(seconds) ? seconds * 1000 : Number.isFinite(dateMs) ? dateMs - nowMs : 0;
+  return Math.min(UPSTREAM_WAIT_CAP_MS, Math.max(0, ms));
 }
 
 function extractRequestModel(body) {
