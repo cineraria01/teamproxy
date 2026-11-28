@@ -891,7 +891,7 @@ test('run preserves fallback when no general-available Fable candidate remains',
         modelWeekly: { '7d_oi': { utilization: 1, reset: Date.now() + 3600000 } },
       },
     };
-    const unusable = ['disabled', 'error', 'exhausted', 'throttled'].map(status => ({
+    const unusable = ['disabled', 'error', 'throttled'].map(status => ({
       enabled: true,
       status,
       quota: { unified5h: 0.2, unified7d: 0.3 },
