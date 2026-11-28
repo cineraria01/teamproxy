@@ -7,7 +7,22 @@ import { spawn, spawnSync } from 'node:child_process';
 import { readFileSync, realpathSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { readStdin, render, statusLine } from './statusline-teamclaude.mjs';
+
+// Ours is loaded only inside main and may fail (a missing or hand-edited renderer): the preserved status line still
+// prints then, as it did when the Python wrapper ran ours as a child.
+async function loadOurs() {
+  try {
+    return await import('./statusline-teamclaude.mjs');
+  } catch {
+    return null;
+  }
+}
+
+async function readStdin() {
+  const chunks = [];
+  for await (const chunk of process.stdin) chunks.push(chunk);
+  return Buffer.concat(chunks);
+}
 
 // Set for the preserved command: if it reaches this wrapper again (under any spelling), the nested copy prints
 // nothing, so the chain never grows (the outer copy prints the TeamClaude rows). The Python wrapper (until
@@ -34,15 +49,18 @@ async function main() {
   const outputs = [];
   const previous = config.previousStatusLine;
   const command = previous && typeof previous === 'object' ? previous.command : null;
-  if (typeof command === 'string' && command.trim() && !render.isOurStatusLine(command, base)) {
+  const ours = await loadOurs();
+  // Without our module the "ours" check is gone; the WRAPPED mark still stops a command that reaches us again.
+  if (typeof command === 'string' && command.trim() && !ours?.render.isOurStatusLine(command, base)) {
     const result = spawnSync('/bin/sh', ['-c', command], {
       input: payload, env: { ...process.env, [WRAPPED]: '1' }, stdio: ['pipe', 'pipe', 'ignore'], maxBuffer: 16 * 1024 * 1024,
     });
     const out = result.stdout?.toString() ?? '';
     if (out.trim()) outputs.push(out.replace(/[\r\n]+$/, ''));
   }
-  const ours = await statusLine(payload);
-  if (ours.trim()) outputs.push(ours.replace(/[\r\n]+$/, ''));
+  let line = '';
+  try { line = ours ? await ours.statusLine(payload) : ''; } catch { line = ''; }
+  if (line.trim()) outputs.push(line.replace(/[\r\n]+$/, ''));
   if (outputs.length) process.stdout.write(`${outputs.join('\n')}\n`);
 
   // Self-update check: at most once a day, fully detached AFTER the status line is printed. The stamp is touched

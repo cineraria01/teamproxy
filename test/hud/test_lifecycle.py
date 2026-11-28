@@ -239,10 +239,14 @@ def herdr_footer():
         assert code >= 0 and recorded[-1][:2] == ["do", "pane.close"], (code, recorded)
         code, cli, recorded, _, _ = run([], stop="term", jobs=False)
         assert code >= 0 and recorded[-1][:2] == ["do", "pane.close"], (code, recorded)
-        # SIGKILL of the launcher (no pane.close at all): the footer ends by itself within a few seconds.
+        # SIGKILL of the launcher (its finally never runs): the footer closes its own pane (whatever Herdr does with a
+        # pane whose program ended), removes the pane file and ends, within a few seconds.
         for pool in ([], ["--grok"]):
             code, cli, recorded, _, ended = run(pool, stop="kill")
-            assert ["do", "pane.close"] not in [c[:2] for c in recorded], recorded
+            argv = json.loads(next(c for c in recorded if c[:2] == ["do", "pane.split"])[2])["argv"]
+            closes = [json.loads(c[2]) for c in recorded if c[:2] == ["do", "pane.close"]]
+            assert closes == [{"pane": "p-foot"}], recorded
+            assert not Path(argv[argv.index("--pane-file") + 1]).exists(), "the footer removes its pane file"
             assert ended is not None and ended < 3, ended
 
 
