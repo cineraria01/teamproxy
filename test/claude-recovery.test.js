@@ -2240,6 +2240,83 @@ test('recovery relaunches carry every original option except the session selecto
   ]);
 });
 
+test('two launchers on one session: only the first watches it, so the session is resumed once', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'teamclaude-recovery-two-watchers-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const cwd = join(root, 'project');
+  const transcriptRoot = join(root, 'transcripts');
+  const dir = join(transcriptRoot, 'project');
+  const sessionId = '55555555-5555-4555-8555-555555555555';
+  await mkdir(cwd);
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, `${sessionId}.jsonl`), `${JSON.stringify({ type: 'user', cwd })}\n`);
+  const calls = { A: [], B: [] };
+  const logs = [];
+  const launcher = (name, writesError) => runClaudeWithRecovery({
+    claudeArgs: ['--resume', sessionId],
+    childEnv: {},
+    config: { autoResumeClaude: true, claudeAutoResumeMaxRetries: 1, claudeAutoResumeBackoffMs: 0 },
+    cwd,
+    transcriptRoot,
+    pollIntervalMs: 5,
+    fetchStatus: async () => ({ accounts: [] }),
+    waitForConnectionRecovery: async ({ childEnv: recoveryEnv } = {}) => ({ childEnv: recoveryEnv }),
+    spawnClaude(args) {
+      const child = fakeChild();
+      calls[name].push([...args]);
+      if (writesError && calls[name].length === 1) {
+        setTimeout(() => appendFile(join(dir, `${sessionId}.jsonl`), `${connectionRefusedRecord(cwd)}\n`), 20);
+        setTimeout(() => child.finish(9), 150);
+      } else {
+        setTimeout(() => child.finish(0), calls[name].length === 1 ? 300 : 10);
+      }
+      return child;
+    },
+    launchCodex: async () => {
+      throw new Error('no provider switch');
+    },
+    log: line => logs.push(line),
+  });
+  // A is the one whose Claude hits the error; B is a healthy second launcher on the same session.
+  const [a, b] = await Promise.all([launcher('A', true), launcher('B', false)]);
+  assert.equal(a.status, 0);
+  assert.equal(b.status, 0);
+  assert.deepEqual(calls.A, [['--resume', sessionId], ['--resume', sessionId, 'continue']]);
+  assert.deepEqual(calls.B, [['--resume', sessionId]]);
+  assert.match(logs.join('\n'), /already watching/);
+  // The watcher lets go when it ends.
+  await assert.rejects(stat(join(`${transcriptRoot}.teamclaude-recovery-locks`, sessionId)), { code: 'ENOENT' });
+});
+
+test('a watch lock left by a launcher that is gone is taken over', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'teamclaude-recovery-stale-lock-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const transcriptRoot = join(root, 'transcripts');
+  const sessionId = '66666666-6666-4666-8666-666666666666';
+  const locks = `${transcriptRoot}.teamclaude-recovery-locks`;
+  await mkdir(locks, { recursive: true });
+  // No live process has this pid (above the Linux and macOS pid ranges).
+  await writeFile(join(locks, sessionId), '2147483646 stale\n');
+  const logs = [];
+  const result = await runClaudeWithRecovery({
+    claudeArgs: ['--resume', sessionId],
+    childEnv: {},
+    config: { autoResumeClaude: true },
+    cwd: root,
+    transcriptRoot,
+    pollIntervalMs: 5,
+    spawnClaude() {
+      const child = fakeChild();
+      setTimeout(() => child.finish(0), 10);
+      return child;
+    },
+    log: line => logs.push(line),
+  });
+  assert.equal(result.status, 0);
+  assert.doesNotMatch(logs.join('\n'), /already watching/);
+  await assert.rejects(stat(join(locks, sessionId)), { code: 'ENOENT' });
+});
+
 test('an unknown Claude option that may take the next argument turns recovery off for that launch', async t => {
   // The next argument is either the option's value or the prompt; resuming would either drop the value or
   // send the prompt again, so the launch runs unwatched.
