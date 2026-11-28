@@ -9,8 +9,24 @@
 # Tests run without the variables a teamclaude session hands down (run-env/run-recovery fail under them).
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
+# Speculative-verify record (herdr-tools docs/hc-lane/merger-spec-verify.md): `hc-lane land` hands down
+# HERDR_VERIFIED_TREE=<tree> only when origin has refs/herdr/verified/<tree> for this same script blob.
+# Skip only when HEAD^{tree} is that tree, tracked files are clean and the remote record still exists;
+# anything else (or a failed lookup) verifies as usual. The merger Mac is often 4x oversubscribed, and
+# re-running timing-bound tests there bounced a change an idle verifier had already passed (2026-11-29).
+if [ -n "${HERDR_VERIFIED_TREE-}" ]; then
+  vt_=$(git rev-parse -q --verify 'HEAD^{tree}' 2>/dev/null) || vt_=
+  if [ "$vt_" = "$HERDR_VERIFIED_TREE" ] && vs_=$(git status --porcelain --untracked-files=no 2>/dev/null) && [ -z "$vs_" ] &&
+    vr_=$(git ls-remote origin "refs/herdr/verified/$vt_" 2>/dev/null) && [ -n "$vr_" ]; then
+    echo "[herdr-verify] skipped — tree $vt_ already passed (refs/herdr/verified)"
+    exit 0
+  fi
+  echo "[herdr-verify] HERDR_VERIFIED_TREE does not match this tree, the work tree or the remote record — verifying"
+fi
+unset HERDR_VERIFIED_TREE
 base=$(git merge-base HEAD origin/main)
-clean=(env -u TEAMCLAUDE_SESSION_SUPERVISED -u TEAMCLAUDE_HUD -u TMUX -u TMUX_PANE)
+clean=(env -u TEAMCLAUDE_SESSION_SUPERVISED -u TEAMCLAUDE_HUD -u TMUX -u TMUX_PANE
+  -u HERDR_VERIFIED_TREE -u HERDR_VERIFY_GATE -u HERDR_SPEC_VERIFY -u HERDR_VERIFY_PARTS)
 
 echo "[herdr-verify] eslint src/"
 # Pinned: eslint is no devDependency, and an unpinned npx would follow every new major (and need the network).
