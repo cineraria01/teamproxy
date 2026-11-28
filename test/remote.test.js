@@ -511,7 +511,14 @@ test('cursor h2c through tailscale serve is refused before any account or upstre
     });
   });
   const upstreamPort = await listen(upstream);
-  t.after(() => new Promise(resolve => upstream.close(resolve)));
+  // Before Node 24 an http2 server's close() waits for its open sessions, and the proxy's shared upstream session
+  // stays open until the proxy (stopped by a later hook) exits: end the sessions here so the hook cannot hang.
+  const sessions = new Set();
+  upstream.on('session', session => sessions.add(session));
+  t.after(() => new Promise(resolve => {
+    upstream.close(resolve);
+    for (const session of sessions) session.destroy();
+  }));
   const { port } = await startServer(t, { remote: remoteOn, cursor: `http://127.0.0.1:${upstreamPort}` });
   const run = { ':path': '/agent.v1.AgentService/Run', 'content-type': 'application/connect+proto' };
 
