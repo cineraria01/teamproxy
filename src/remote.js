@@ -6,6 +6,7 @@
 // docs/install/INSTALL-ALL.md (원격 접속). No proxy state lives here.
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync } from 'node:fs';
+import { accountState } from './hud/render.js';
 
 // Tailnet HTTPS port per pool (fixed by the contract; `remote.port` overrides).
 export const REMOTE_PORTS = { claude: 8456, codex: 8457, agy: 8458, grok: 8459, cursor: 8460 };
@@ -114,27 +115,8 @@ function gauge(utilization, reset) {
   return { pct: Math.round(Math.min(1, Math.max(0, utilization)) * 100), resetsAt: iso(reset) };
 }
 
-const time = value => {
-  if (typeof value === 'number') return value;
-  const parsed = Date.parse(value);
-  return Number.isNaN(parsed) ? null : parsed;
-};
-
-// The footer's state column (src/hud/statusline.py account_state).
-export function accountState(account, now = Date.now()) {
-  if (account.enabled === false) return 'off';
-  if (account.status === 'error') return 'error';
-  const limited = time(account.rateLimitedUntil);
-  if (limited != null && limited > now) return 'wait';
-  if (Object.values(account.capacityCooling || {}).some(until => (time(until) || 0) > now)) return 'cool';
-  if (account.inflight > 0) return 'busy';
-  if (account.usable === false) return 'limit';
-  if (Object.values(account.capacityRecovered || {}).some(at => {
-    const t = time(at) || 0;
-    return now - 600_000 <= t && t <= now;
-  })) return 'back';
-  return 'ready';
-}
+// The footer's state column: one rule for the footer, the phone page and `remote status`.
+export { accountState };
 
 /**
  * `/teamproxy/status` from AccountManager.getStatus({ includeIdentity: true }) —
