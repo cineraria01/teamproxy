@@ -141,7 +141,13 @@ export async function approveClaudeApiKey(key, given) {
 
 // ── remote calls ───────────────────────────────────────────
 
-export class RemoteError extends Error {}
+/** `code` is the `error` of the `--json` failure object (docs/install/APP-INSTALL.md). */
+export class RemoteError extends Error {
+  constructor(message, code = 'remote_error') {
+    super(message);
+    this.code = code;
+  }
+}
 
 export const BAD_SAVED_TOKEN = '설정의 원격 토큰이 올바르지 않습니다(출력 가능한 ASCII가 아님). teamclaude remote use <주소>로 다시 넣으세요.';
 
@@ -241,7 +247,7 @@ export function resolveAccount(accounts, ref) {
   if (/^\d+$/.test(ref)) {
     const found = accounts.find(a => a.n === Number(ref));
     if (found) return found;
-    throw new RemoteError(`원격 풀에 ${ref}번 계정이 없습니다(1~${accounts.length}).`);
+    throw new RemoteError(`원격 풀에 ${ref}번 계정이 없습니다(1~${accounts.length}).`, 'account_not_found');
   }
   const exact = accounts.find(a => a.name === ref);
   if (exact) return exact;
@@ -250,7 +256,7 @@ export function resolveAccount(accounts, ref) {
   const names = (prefixed.length ? prefixed : accounts).map(a => a.name).join(', ');
   throw new RemoteError(prefixed.length
     ? `"${ref}"에 맞는 계정이 여럿입니다: ${names}`
-    : `원격 풀에 "${ref}" 계정이 없습니다(있는 것: ${names || '없음'}).`);
+    : `원격 풀에 "${ref}" 계정이 없습니다(있는 것: ${names || '없음'}).`, prefixed.length ? 'account_ambiguous' : 'account_not_found');
 }
 
 // ── commands ───────────────────────────────────────────────
@@ -258,21 +264,35 @@ export function resolveAccount(accounts, ref) {
 const HERE = 'teamclaude [Claude 옵션] · teamclaude -- <Claude 하위 명령> · status · accounts · reload · restart · '
   + 'enable|disable <번호|이름> · priority <번호|이름> <n|top|auto> · remote use';
 
-/** status/accounts/reload/restart/enable/disable/priority and the refusals. Returns the exit code. */
-export async function clientCommand(command, argv, client, { out = console.log, err = console.error, fetchImpl } = {}) {
+/**
+ * status/accounts/reload/restart/enable/disable/priority and the refusals. Returns the exit code.
+ * With `--json` stdout carries exactly one JSON object, as for a local pool (docs/install/APP-INSTALL.md):
+ * `{ok: true, …}`, or `{ok: false, error, message}` on any failure; lines for people go to `err`.
+ */
+export async function clientCommand(command, argvIn, client, { out = console.log, err = console.error, fetchImpl } = {}) {
   const options = fetchImpl ? { fetchImpl } : {};
+  const json = argvIn.includes('--json');
+  const argv = argvIn.filter(a => a !== '--json');
+  const say = json ? err : out;
+  const fail = (code, message) => {
+    if (json) out(JSON.stringify({ ok: false, error: code, message }));
+    else err(message);
+    return 1;
+  };
   try {
     if (command === 'status' || command === 'accounts') {
       const data = await remoteStatus(client, options);
-      out(argv.includes('--json') ? JSON.stringify(data) : formatRemoteStatus(data, client.url));
+      out(json ? JSON.stringify({ ok: true, running: true, remote: client.url, pool: data.pool ?? null, accounts: data.accounts })
+        : formatRemoteStatus(data, client.url));
       return 0;
     }
     if (command === 'reload' || command === 'restart') {
       if (command === 'restart') {
-        out('이 기계에는 서버가 없습니다(원격 풀 클라이언트). 원격 풀 재시작은 원격에서 할 수 없어(그 기계의 세션이 모두 끊김) 사용량 다시 재기로 대신합니다.');
+        say('이 기계에는 서버가 없습니다(원격 풀 클라이언트). 원격 풀 재시작은 원격에서 할 수 없어(그 기계의 세션이 모두 끊김) 사용량 다시 재기로 대신합니다.');
       }
       const r = await remoteCall(client, 'POST', '/teamproxy/reload', {}, { timeoutMs: 120_000, ...options });
-      out(`원격 풀 사용량 다시 잼: ${r.measured ?? '?'}/${r.targets ?? '?'} 계정(전체 ${r.total ?? '?'}) — 원격 풀 전체에 적용.`);
+      out(json ? JSON.stringify({ ok: true, measured: r.measured ?? null, targets: r.targets ?? null, total: r.total ?? null })
+        : `원격 풀 사용량 다시 잼: ${r.measured ?? '?'}/${r.targets ?? '?'} 계정(전체 ${r.total ?? '?'}) — 원격 풀 전체에 적용.`);
       return 0;
     }
     if (command === 'enable' || command === 'disable' || command === 'priority') {
@@ -280,25 +300,32 @@ export async function clientCommand(command, argv, client, { out = console.log, 
       const raw = argv[2];
       const priority = command === 'priority' ? parsePriority(raw ?? '') : null;
       if (!ref || ref.startsWith('-') || (command === 'priority' && !priority)) {
-        err(`사용법: teamclaude ${command} <번호|이름>${command === 'priority' ? ' <n|top|auto>' : ''}`);
-        return 1;
+        return fail('usage', `사용법: teamclaude ${command} <번호|이름>${command === 'priority' ? ' <n|top|auto>' : ''}`);
       }
       const account = resolveAccount((await remoteStatus(client, options)).accounts, ref);
       const body = command === 'priority'
         ? { priority: priority.top ? 'top' : priority.clear ? 'auto' : priority.value } : {};
       const r = await remoteCall(client, 'POST', `/teamproxy/accounts/${account.n}/${command}`, body, options);
+      const tiedWith = Array.isArray(r.tiedWith) ? r.tiedWith : [];
+      if (json) {
+        out(JSON.stringify({ ok: true, account: r.name ?? account.name,
+          ...(command === 'priority' ? { priority: r.priority ?? null, tiedWith } : { enabled: r.enabled === true }),
+          applied: 'live' }));
+        return 0;
+      }
       const what = command === 'priority' ? (r.priority == null ? '자동 순서' : `우선 ${r.priority}`)
         : r.enabled ? '켬' : '끔';
       out(`원격 풀 전체에 적용: ${r.n ?? account.n}. ${r.name ?? account.name} ${what}`);
-      if (Array.isArray(r.tiedWith) && r.tiedWith.length) out(`  ${r.tiedWith.join(', ')}과 같은 순번 — 그 안에서는 주간 리셋 빠른 순`);
+      if (tiedWith.length) out(`  ${tiedWith.join(', ')}과 같은 순번 — 그 안에서는 주간 리셋 빠른 순`);
       return 0;
     }
   } catch (e) {
     if (!(e instanceof RemoteError)) throw e;
-    err(e.message);
-    return 1;
+    return fail(e.code, e.message);
   }
-  err(`teamclaude ${command ?? ''}`.trimEnd() + `: 이 기계는 원격 풀 클라이언트(${client.url})라 여기서 할 수 없습니다.`);
+  const refused = `teamclaude ${command ?? ''}`.trimEnd() + `: 이 기계는 원격 풀 클라이언트(${client.url})라 여기서 할 수 없습니다.`;
+  if (json) fail('remote_client', refused);
+  else err(refused);
   err(`  여기서 되는 것: ${HERE}`);
   err('  계정 추가·로그인·제거·업데이트·서버 켜고 끄기는 풀 기계에서 하세요. 클라이언트 모드 끄기: teamclaude remote use --off');
   err('  (이 기계에 로컬 서버가 있으면 먼저 remote use --off 한 뒤 다룹니다.)');
