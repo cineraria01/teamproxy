@@ -183,6 +183,11 @@ export async function remoteCall(client, method, path, body = undefined, { timeo
   }
   let data = null;
   try { data = await res.json(); } catch { /* not JSON */ }
+  // An account action names the account it means; the pool answers 409 when account <n> is another one by now.
+  if (res.status === 409 && data?.error === 'account_changed') {
+    throw new RemoteError(`계정 목록이 바뀌었습니다(${data.n ?? '?'}번은 지금 ${data.name ?? '?'}) — 아무것도 바꾸지 않았습니다. 목록을 다시 보고 다시 고르세요.`,
+      'account_changed');
+  }
   if (!res.ok) throw new RemoteError(failureLine(res.status, data?.error?.message));
   if (!data || typeof data !== 'object') throw new RemoteError(`원격 응답을 읽을 수 없습니다(HTTP ${res.status}).`);
   return data;
@@ -303,9 +308,21 @@ export async function clientCommand(command, argvIn, client, { out = console.log
         return fail('usage', `사용법: teamclaude ${command} <번호|이름>${command === 'priority' ? ' <n|top|auto>' : ''}`);
       }
       const account = resolveAccount((await remoteStatus(client, options)).accounts, ref);
-      const body = command === 'priority'
-        ? { priority: priority.top ? 'top' : priority.clear ? 'auto' : priority.value } : {};
-      const r = await remoteCall(client, 'POST', `/teamproxy/accounts/${account.n}/${command}`, body, options);
+      // `name`: the pool acts only while account <n> is still this one (an older pool ignores it).
+      const body = { name: account.name,
+        ...(command === 'priority' ? { priority: priority.top ? 'top' : priority.clear ? 'auto' : priority.value } : {}) };
+      let r;
+      try {
+        r = await remoteCall(client, 'POST', `/teamproxy/accounts/${account.n}/${command}`, body, options);
+      } catch (e) {
+        // People get the fresh list to choose from again (JSON callers re-read it themselves).
+        if (e instanceof RemoteError && e.code === 'account_changed' && !json) {
+          err(e.message);
+          try { out(formatRemoteStatus(await remoteStatus(client, options), client.url)); } catch { /* the line above stands */ }
+          return 1;
+        }
+        throw e;
+      }
       const tiedWith = Array.isArray(r.tiedWith) ? r.tiedWith : [];
       if (json) {
         out(JSON.stringify({ ok: true, account: r.name ?? account.name,
