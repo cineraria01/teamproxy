@@ -1494,7 +1494,7 @@ test('buffered response close race rejects late chunks without poisoning the nex
   globalThis.fetch = async (url, options = {}) => {
     if (new URL(String(url)).host !== 'mock.invalid') return originalFetch(url);
     callCount += 1;
-    const makeStream = (first, second) => new globalThis.ReadableStream({
+    const makeStream = (first, second) => new ReadableStream({
       start(controller) {
         controller.enqueue(new TextEncoder().encode(first));
         tailReady.then(() => {
@@ -1509,13 +1509,13 @@ test('buffered response close race rejects late chunks without poisoning the nex
       cancel() {},
     });
     if (callCount > 1) {
-      return new globalThis.Response(makeStream('c'.repeat(256), 'd'.repeat(256)), {
+      return new Response(makeStream('c'.repeat(256), 'd'.repeat(256)), {
         status: 200, headers: { 'content-type': 'application/json' },
       });
     }
     const stream = makeStream('a'.repeat(256), 'b'.repeat(256));
     firstChunkSeen();
-    return new globalThis.Response(stream, { status: 200, headers: { 'content-type': 'application/json' } });
+    return new Response(stream, { status: 200, headers: { 'content-type': 'application/json' } });
   };
   const manager = new AccountManager(makeAccounts(1), 0.98, 0, 2, 0);
   measureAll(manager);

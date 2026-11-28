@@ -16,7 +16,7 @@ node src/index.js stop             # stop the running server (restart = stop + s
 npm start                          # = node src/index.js (starts the proxy server)
 npm test                           # = node --test test/*.test.js  (helpers in test/helpers/ are not run; flags
                                    #   go before the files: `npm test -- --x` is ignored, use node --test --x test/*.test.js)
-npm run lint                       # = eslint . (flat config in eslint.config.js)
+npm run lint                       # = npx --yes eslint@10.15.0 . (pinned, no devDependency; flat config in eslint.config.js)
 
 # Use a throwaway config instead of ~/.config/teamclaude.json:
 TEAMCLAUDE_CONFIG=./config.json node src/index.js server

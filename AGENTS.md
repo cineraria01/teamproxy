@@ -14,8 +14,8 @@ There is **no build step**. Development is run directly against source.
 node src/index.js <command>        # run any CLI command locally (server is the default)
 node src/index.js stop             # stop the running server (restart = stop + start)
 npm start                          # = node src/index.js (starts the proxy server)
-npm test                           # = node --test  (tests live in test/)
-npx eslint src/                    # lint (flat config in eslint.config.js; no lint npm script)
+npm test                           # = node --test test/*.test.js
+npm run lint                       # = npx --yes eslint@10.15.0 . (flat config in eslint.config.js)
 
 # Use a throwaway config instead of ~/.config/teamclaude.json:
 TEAMCLAUDE_CONFIG=./config.json node src/index.js server

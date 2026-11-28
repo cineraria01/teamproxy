@@ -20,8 +20,8 @@ There is no build step.
 
 ```bash
 node src/index.js <command>   # run any CLI command from source
-npm test                      # node --test, tests live in test/
-npx eslint .                  # lint
+npm test                      # node --test test/*.test.js
+npm run lint                  # pinned eslint@10.15.0 via npx (no devDependency)
 ```
 
 To exercise the proxy end to end, start `node src/index.js server` in one terminal and
@@ -32,7 +32,7 @@ instead of touching `~/.config/teamclaude.json`.
 
 - **Tests.** Every behavior change needs a test. The suite is fast (under 10 seconds) and runs on
   Node's built-in runner, so there is no excuse to skip it.
-- **Lint and tests green before you open the PR.** `npx eslint . && npm test`.
+- **Lint and tests green before you open the PR.** `npm run lint && npm test`.
 - **One concern per PR.** A rotation fix and a TUI tweak are two PRs.
 - **Explain the failure mode.** "Fixes X" is less useful than "when account A is throttled mid-stream
   and B has no measured quota, the request used to hang because …".

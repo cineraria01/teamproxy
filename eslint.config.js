@@ -19,6 +19,7 @@ export default [
         fetch: 'readonly',
         Headers: 'readonly',
         Response: 'readonly',
+        ReadableStream: 'readonly',
         AbortController: 'readonly',
         AbortSignal: 'readonly',
         structuredClone: 'readonly',
