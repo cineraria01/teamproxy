@@ -571,3 +571,78 @@ test('an account added during an in-flight quota refresh is measured by that sam
     await Promise.all([closeServer(proxy), closeServer(upstream.server)]);
   }
 });
+
+test('GET / (a health check) is answered locally and never reaches the upstream with a pool token', async () => {
+  const upstream = await agyUpstream((call, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end('{}');
+  });
+  const { proxy, url } = await agyProxy([agyAccount('a')], upstream.url);
+  try {
+    const response = await fetch(`${url}/`);
+    assert.equal(response.status, 404);
+    await response.text();
+    assert.equal(upstream.calls.filter(call => call.url === '/').length, 0);
+  } finally {
+    await Promise.all([closeServer(proxy), closeServer(upstream.server)]);
+  }
+});
+
+test('a huge RetryInfo retryDelay is capped at 7 days and the request still fails over to a healthy account', async () => {
+  const upstream = await agyUpstream((call, res) => {
+    if (call.headers.authorization === 'Bearer tok-a') {
+      res.writeHead(429, { 'content-type': 'application/json' });
+      res.end(exhausted429('RATE_LIMIT_EXCEEDED', '99999999999999s'));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end('{"response":{}}');
+  });
+  const { manager, proxy, url } = await agyProxy([agyAccount('a'), agyAccount('b')], upstream.url);
+  try {
+    const before = Date.now();
+    const response = await fetch(`${url}/v1internal:generateContent`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: inferenceBody('gemini-3.1-pro-high'),
+    });
+    assert.equal(response.status, 200);
+    assert.equal(await response.text(), '{"response":{}}');
+    const blockedUntil = manager.accounts[0].quota.agyGroups.gemini.blockedUntil;
+    assert.ok(blockedUntil - before <= 7 * 24 * HOUR + 5_000, `${blockedUntil - before}`);
+    assert.equal(manager.getStatus().accounts.length, 2, 'getStatus does not throw');
+  } finally {
+    await Promise.all([closeServer(proxy), closeServer(upstream.server)]);
+  }
+});
+
+test('an exhaustion 429 does not eat the capacity failover budget: a → exhausted, b → capacity, c serves', async () => {
+  const upstream = await agyUpstream((call, res) => {
+    if (call.headers.authorization === 'Bearer tok-a') {
+      res.writeHead(429, { 'content-type': 'application/json' });
+      res.end(exhausted429());
+      return;
+    }
+    if (call.headers.authorization === 'Bearer tok-b') {
+      res.writeHead(429, { 'content-type': 'application/json' });
+      res.end(exhausted429('MODEL_CAPACITY_EXHAUSTED', '5s'));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end('{"response":{"served":"c"}}');
+  });
+  const { proxy, url } = await agyProxy([agyAccount('a'), agyAccount('b'), agyAccount('c')], upstream.url,
+    { rateLimitFailovers: 1 });
+  try {
+    const response = await fetch(`${url}/v1internal:generateContent`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: inferenceBody('gemini-3.1-pro-high'),
+    });
+    assert.equal(response.status, 200);
+    assert.equal(await response.text(), '{"response":{"served":"c"}}');
+    assert.deepEqual(upstream.calls.map(call => call.headers.authorization), ['Bearer tok-a', 'Bearer tok-b', 'Bearer tok-c']);
+  } finally {
+    await Promise.all([closeServer(proxy), closeServer(upstream.server)]);
+  }
+});

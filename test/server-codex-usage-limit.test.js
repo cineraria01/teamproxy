@@ -243,3 +243,30 @@ test('codex: legacy mode (continuityMaxWaitMs 0) keeps the bounded polling and t
     await Promise.all([closeServer(proxy), closeServer(upstream)]);
   }
 });
+
+test('codex: one account out of its week, the other quarantined for the model — fails fast, resets_at is the real recovery', async () => {
+  const upstream = okUpstream();
+  const upstreamPort = await listen(upstream);
+  const am = new AccountManager(makeCodexAccounts(2, { planType: 'pro' }));
+  const now = Date.now();
+  am.accounts[0].quota.unified7d = 1;
+  am.accounts[0].quota.unified7dReset = now + 60 * HOUR;
+  am.markModelUnsupported(1, 'gpt-5.6', HOUR / 2); // codex-1 frees up for gpt-5.6 in 30 min
+  // A 4 s budget instead of 15 min keeps a regression from holding the suite; both recoveries lie beyond it.
+  const proxy = startProxy(am, upstreamPort, { continuityMaxWaitMs: 4000 });
+  const proxyPort = await listen(proxy);
+  const logs = captureLogs();
+  try {
+    const r = await postResponses(proxyPort);
+    assert.equal(r.status, 429, r.text);
+    assert.ok(r.elapsedMs < 2000, `answered in ${r.elapsedMs}ms, expected fail-fast`);
+    const retryAfter = Number(r.headers.get('retry-after'));
+    assert.ok(Math.abs(retryAfter - 30 * 60) <= 10, `retry-after ${retryAfter}, expected the quarantine end (30 min)`);
+    if (r.json?.error?.resets_at != null) {
+      assert.ok(Math.abs(r.json.error.resets_at - Math.floor((now + HOUR / 2) / 1000)) <= 10, `resets_at ${r.json.error.resets_at}`);
+    }
+  } finally {
+    logs.restore();
+    await Promise.all([closeServer(proxy), closeServer(upstream)]);
+  }
+});

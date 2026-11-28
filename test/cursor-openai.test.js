@@ -142,6 +142,21 @@ test('reply parsing stays linear on brace floods (a reply the web text could pro
   }
 });
 
+test('reply parsing tries at most 64 JSON spans, the last ones first', t => {
+  const parse = JSON.parse;
+  let parses = 0;
+  JSON.parse = (...args) => { parses++; return parse(...args); };
+  t.after(() => { JSON.parse = parse; });
+  const answer = parseCursorReply(`{ draft ${'{"a":1}'.repeat(1000)}`, []);
+  JSON.parse = parse;
+  assert.ok(parses <= 64, `${parses} parses`);
+  assert.equal(answer.content.startsWith('{ draft'), true, 'no usable JSON: the text itself');
+  parses = 0;
+  JSON.parse = (...args) => { parses++; return parse(...args); };
+  assert.deepEqual(parseCursorReply(`${'{"a":1}'.repeat(1000)}{"content":"last"}`, []), { content: 'last' });
+  assert.equal(parses, 1, 'the last span is the answer');
+});
+
 test('chat.completion and its SSE form', () => {
   const usage = { prompt_tokens: 3, completion_tokens: 1, total_tokens: 4, prompt_tokens_details: { cached_tokens: 0 } };
   const tool = chatCompletion({ id: 'chatcmpl-1', created: 7, model: 'composer-2.5', usage, reply: { toolCalls: [{ name: 'ping', arguments: { message: 'x' } }] } });
@@ -329,6 +344,11 @@ test('the root address: /v1/models and /v1/chat/completions are the same surface
   assert.deepEqual((await tool.json()).choices[0].message.tool_calls[0].function, { name: 'ping', arguments: '{"message":"v1"}' });
   assert.equal((await chat(url, { messages: [{ role: 'user', content: 'old' }] })).status, 200, 'the old address still completes');
   assert.equal(spawns.length, 4, 'one listing (cached) and three completions');
+  // A tool that is not type 'function' never reaches the prompt, so a call to it is not a tool call either.
+  const custom = await chat(url, { model: 'tool-model', messages: [{ role: 'user', content: 'ping' }], tools: [{ ...PING, type: 'custom' }] }, {}, '/v1/chat/completions');
+  const customMessage = (await custom.json()).choices[0].message;
+  assert.equal(customMessage.tool_calls, undefined);
+  assert.doesNotMatch(spawns.at(-1).input, /"ping"/, 'the custom tool was not offered in the prompt');
 
   const wrongMethod = await fetch(`${url}/v1/chat/completions`);
   assert.equal(wrongMethod.status, 404);
@@ -638,17 +658,26 @@ test('lane env: no proxy variables — cursor-agent sends the localhost lane thr
 
 // The worker in TUI mode (in a terminal: the hc terminal <pool>-proxy) has no SIGTERM handler, so it ends without an 'exit' event. A real process, since
 // the signal path cannot be driven inside the test runner.
-async function signalRun({ otherHandler }) {
+async function signalRun({ otherHandler, signal: sent = 'SIGTERM' }) {
   const script = `
     import { runCursorAgent } from ${JSON.stringify(new URL('../src/cursor-openai.js', import.meta.url).href)};
-    ${otherHandler ? "process.on('SIGTERM', () => setTimeout(() => process.exit(7), 100));" : ''}
+    ${otherHandler ? `process.on('${sent}', () => ${sent === 'SIGHUP' ? '{}' : 'setTimeout(() => process.exit(7), 100)'});` : ''}
     const run = runCursorAgent({ bin: process.execPath, args: ['-e', 'setTimeout(() => {}, 60000)'], env: process.env, cwd: process.cwd(), timeoutMs: 60000 });
     setTimeout(() => console.log('ready'), 300);
     await run;`;
   const parent = spawn(process.execPath, ['--input-type=module', '-e', script], { stdio: ['ignore', 'pipe', 'inherit'] });
   await new Promise(resolve => parent.stdout.once('data', resolve));
   const agentPid = Number(execFileSync('pgrep', ['-P', String(parent.pid)]).toString().trim().split('\n')[0]);
-  parent.kill('SIGTERM');
+  parent.kill(sent);
+  if (sent === 'SIGHUP' && otherHandler) {
+    // The worker's SIGHUP reloads accounts: nothing ends, the run goes on.
+    await new Promise(resolve => setTimeout(resolve, 300));
+    const alive = pid => { try { process.kill(pid, 0); return true; } catch { return false; } };
+    const result = { parentAlive: alive(parent.pid), agentAlive: alive(agentPid) };
+    parent.kill('SIGKILL');
+    try { process.kill(agentPid, 'SIGKILL'); } catch { /* already gone */ }
+    return result;
+  }
   const [code, signal] = await once(parent, 'exit');
   let agentAlive = true;
   for (let i = 0; i < 50 && agentAlive; i++) {
@@ -660,6 +689,11 @@ async function signalRun({ otherHandler }) {
 test('SIGTERM kills the live cursor-agent runs, and the process still ends as it would have', async () => {
   assert.deepEqual(await signalRun({ otherHandler: false }), { code: null, signal: 'SIGTERM', agentAlive: false }, 'TUI worker: default death kept');
   assert.deepEqual(await signalRun({ otherHandler: true }), { code: 7, signal: null, agentAlive: false }, 'non-TUI worker: its own shutdown kept');
+});
+
+test('SIGHUP that the worker handles (reload) leaves the runs alone; SIGINT with no other listener ends both', async () => {
+  assert.deepEqual(await signalRun({ otherHandler: true, signal: 'SIGHUP' }), { parentAlive: true, agentAlive: true }, 'reload keeps the run');
+  assert.deepEqual(await signalRun({ otherHandler: false, signal: 'SIGINT' }), { code: null, signal: 'SIGINT', agentAlive: false }, 'SIGINT alone ends the process the default way');
 });
 
 test('a limit named only in cursor-agent text is a passing 429 rate_limit_error; insufficient_quota is the pool state', async t => {

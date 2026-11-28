@@ -539,3 +539,47 @@ test('a request-path re-park clears a stale poll-quarantine tag', () => {
   assert.equal(account.status, 'error');
   assert.equal(account.errorReason, 'auth-revoked');
 });
+
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+// 2026-09-01 contract: "the poll cadence itself paces re-escalation" — the fast
+// lane (every completed request), reload and the account sync may poll more
+// often, but the terminal streak grows at most once per warmupIntervalMs.
+for (const bystander of [true, false]) {
+  test(`usage 403 while non-inference requests keep succeeding: fast-lane and reload polls never escalate (${bystander ? 'bystander' : 'last account'})`, async () => {
+    const h = await startAutoDetectHarness({ warmupIntervalMs: 60_000, codexUsageActiveMs: 1 }, { priority: 0 }, { bystander });
+    try {
+      h.wham.status = 403; // WAF / contract change on /wham/usage only
+      for (let i = 0; i < 9; i++) {
+        const response = await fetch(`http://127.0.0.1:${h.proxyPort}/codex/models`);
+        assert.equal(response.status, 200);
+        await response.text();
+        await pause(30); // let the fire-and-forget fast lane settle
+      }
+      await h.poll();
+      await h.poll();
+      await h.poll();
+      assert.equal(h.account.status, 'active');
+      assert.equal(h.token.hits, 0, 'no forced refresh');
+      assert.ok(h.wham.hits >= 9, `the usage endpoint was polled (${h.wham.hits})`);
+      assert.ok((h.account._usageAuthStreak ?? 0) <= 1, `streak ${h.account._usageAuthStreak}`);
+    } finally {
+      await h.close();
+    }
+  });
+}
+
+test('the periodic poll cadence still escalates a terminal streak (one step per warmupIntervalMs)', async () => {
+  const h = await startAutoDetectHarness({ warmupIntervalMs: 100 }, { priority: 0 }, { bystander: true });
+  try {
+    h.wham.status = 401;
+    const started = Date.now();
+    while (h.account.status !== 'error' && Date.now() - started < 3_000) await pause(20);
+    assert.equal(h.account.status, 'error');
+    assert.equal(h.account.errorReason, 'auth-revoked');
+    assert.equal(h.token.hits, 1);
+    assert.ok(Date.now() - started >= 2 * 100, 'needed at least threshold-1 more poll intervals');
+  } finally {
+    await h.close();
+  }
+});
