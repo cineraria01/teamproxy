@@ -433,6 +433,29 @@ test('account actions change the config exactly like the CLI', { timeout: 30000 
   assert.equal((await post('/teamproxy/reload')).status, 409);
 });
 
+// A stale screen's number may now point at another account: a `name` in the
+// body must match that number's account, else 409 and nothing changes. No
+// `name` keeps the old behavior. (tp-fix-server-forward, 2026-11-29)
+test('an account action naming another account than its number is refused with 409', { timeout: 30000 }, async t => {
+  const { port, configPath } = await startServer(t, { remote: remoteOn });
+  const post = (path, body) => request(port, path, {
+    method: 'POST',
+    headers: serve({ 'x-api-key': TOKEN, 'content-type': 'application/json' }),
+    body: JSON.stringify(body),
+  });
+  const changed = await post('/teamproxy/accounts/2/disable', { name: 'account-a' });
+  assert.equal(changed.status, 409, changed.body);
+  assert.deepEqual(JSON.parse(changed.body), { error: 'account_changed', n: 2, name: 'account-b' });
+  assert.equal((await post('/teamproxy/accounts/1/priority', { priority: 1, name: 'account-b' })).status, 409);
+  const enabled = async () => JSON.parse(await readFile(configPath, 'utf8')).accounts
+    .map(({ name, enabled, priority }) => [name, enabled ?? true, priority ?? null]);
+  assert.deepEqual(await enabled(), [['account-a', true, null], ['account-b', true, null]], 'nothing changed');
+
+  assert.equal((await post('/teamproxy/accounts/2/disable', { name: 'account-b' })).status, 200);
+  assert.equal((await post('/teamproxy/accounts/1/priority', { priority: 1 })).status, 200, 'no name: old clients');
+  assert.deepEqual(await enabled(), [['account-a', true, 1], ['account-b', false, null]]);
+});
+
 test('remote CLI drives tailscale serve (never funnel) and keeps the token off on/status output', { timeout: 20000 }, async t => {
   const dir = await mkdtemp(join(tmpdir(), 'teamproxy-remote-cli-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
