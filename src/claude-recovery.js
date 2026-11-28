@@ -3,8 +3,10 @@ import {
   chmod,
   mkdir,
   open,
+  readFile,
   readdir,
   stat,
+  unlink,
   writeFile,
 } from 'node:fs/promises';
 import { homedir } from 'node:os';
@@ -591,22 +593,53 @@ async function monitorChild({
   }
 }
 
-export async function runClaudeWithRecovery({
-  claudeArgs,
-  childEnv,
-  config,
-  cwd = process.cwd(),
-  transcriptRoot = join(homedir(), '.claude', 'projects'),
-  handoffRoot = join(homedir(), '.config', 'teamclaude-handoffs'),
-  pollIntervalMs = 1000,
-  fetchStatus,
-  recoverLoginExpired,
-  recoverLimit,
-  waitForConnectionRecovery,
-  spawnClaude,
-  launchCodex,
-  log = message => console.error(message),
-}) {
+function pidAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err.code === 'EPERM';
+  }
+}
+
+// One launcher watches a session at a time. A second launcher on the same session (two `--resume <ID>` runs) reads
+// the same transcript, so an error the first one's Claude wrote would make both resume and send `continue` twice.
+// The lock is an O_EXCL file holding its owner's pid and a token, like `claimSessionOnce`, but released when the
+// launcher ends; one whose pid is gone is taken over. Returns the release function, or null when another live
+// launcher holds it. A lock that cannot be written at all leaves the launch watched as before (no release).
+async function watchSessionAlone(transcriptRoot, sessionId) {
+  const dir = `${transcriptRoot}.teamclaude-recovery-locks`;
+  const path = join(dir, sessionId);
+  const token = `${process.pid} ${randomUUID()}\n`;
+  try {
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        await writeFile(path, token, { flag: 'wx', mode: 0o600 });
+        return async () => {
+          if (await readFile(path, 'utf8').catch(() => null) === token) await unlink(path).catch(() => {});
+        };
+      } catch (err) {
+        if (err.code !== 'EEXIST') throw err;
+      }
+      const owner = Number.parseInt(await readFile(path, 'utf8').catch(() => ''), 10);
+      if (Number.isInteger(owner) && owner > 0 && pidAlive(owner)) return null;
+      await unlink(path).catch(() => {});
+    }
+    return null;
+  } catch {
+    return async () => {};
+  }
+}
+
+export async function runClaudeWithRecovery(options) {
+  const {
+    claudeArgs,
+    childEnv,
+    spawnClaude,
+    transcriptRoot = join(homedir(), '.claude', 'projects'),
+    log = message => console.error(message),
+  } = options;
   const { selector, carried, unknownOption } = claudeLaunchPlan(claudeArgs);
   if (selector.kind === 'ambiguous') {
     return childExit(spawnClaude(claudeArgs, childEnv));
@@ -616,12 +649,38 @@ export async function runClaudeWithRecovery({
     return childExit(spawnClaude(claudeArgs, childEnv));
   }
 
-  let sessionId = selector.sessionId;
-  let nextArgs = [...claudeArgs];
-  if (selector.kind === 'new') {
-    sessionId = randomUUID();
-    nextArgs = ['--session-id', sessionId, ...nextArgs];
+  const sessionId = selector.sessionId ?? randomUUID();
+  const release = await watchSessionAlone(transcriptRoot, sessionId);
+  if (!release) {
+    log(`[TeamClaude] Another teamclaude launcher is already watching session ${sessionId}; this one runs without automatic resume.`);
+    return childExit(spawnClaude(claudeArgs, childEnv));
   }
+  try {
+    return await superviseClaude({ ...options, transcriptRoot, log }, {
+      sessionId,
+      carried,
+      nextArgs: selector.kind === 'new' ? ['--session-id', sessionId, ...claudeArgs] : [...claudeArgs],
+    });
+  } finally {
+    await release();
+  }
+}
+
+async function superviseClaude({
+  childEnv,
+  config,
+  cwd = process.cwd(),
+  transcriptRoot,
+  handoffRoot = join(homedir(), '.config', 'teamclaude-handoffs'),
+  pollIntervalMs = 1000,
+  fetchStatus,
+  recoverLoginExpired,
+  recoverLimit,
+  waitForConnectionRecovery,
+  spawnClaude,
+  launchCodex,
+  log,
+}, { sessionId, carried, nextArgs }) {
   const resumeArgs = (...prompt) => claudeResumeArgs(sessionId, carried, prompt);
 
   const maxRetries = Number.isFinite(config.claudeAutoResumeMaxRetries)
