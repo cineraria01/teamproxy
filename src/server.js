@@ -1491,6 +1491,9 @@ export function createProxyServer(accountManager, config, hooks = {}) {
           }
           console.log(`[TeamCursor] "${account.name}" is out of usage — passing it through`);
         } else if (failure === 'auth' && !authCascade) {
+          // Parked by another stream and refused here too: a confirmed park
+          // that stream's cascade must not revert (same as forwardRequest).
+          if (account.status === 'error' && !authParks.some(p => p.account === account)) delete account._authParkSeq;
           if (account.status !== 'error') authRefused.add(account);
           if (authRefused.size >= AUTH_401_CASCADE_THRESHOLD) {
             authCascade = true;
