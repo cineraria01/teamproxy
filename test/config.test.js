@@ -632,6 +632,32 @@ test('disk sync still keeps a live credential newer than the disk one', async ()
   assert.equal(am.accounts[0].credential, 'at2');
 });
 
+test('disk sync carries a rename of the same accountUuid into the live account and config copy', async () => {
+  const [, t1] = tokenGenerations();
+  const memConfig = oauthDisk(t1, { name: 'account-2' });
+  const am = new AccountManager(structuredClone(memConfig.accounts), 0.98, 0);
+
+  await syncAccountsFromDisk(oauthDisk(t1, { name: 'me@example.com' }), memConfig, am);
+
+  assert.equal(am.accounts.length, 1);
+  assert.equal(am.accounts[0].name, 'me@example.com');
+  assert.equal(memConfig.accounts[0].name, 'me@example.com');
+});
+
+test('disk sync does not write a credential it just read from disk back to disk', async () => {
+  const [t0, t1] = tokenGenerations();
+  const memConfig = oauthDisk(t0);
+  const am = new AccountManager(structuredClone(memConfig.accounts), 0.98, 0);
+  const saves = [];
+  am.onTokenRefresh((...callArgs) => { saves.push(callArgs); });
+
+  await syncAccountsFromDisk(oauthDisk(t1), memConfig, am);
+
+  assert.equal(am.accounts[0].credential, 'at1');
+  assert.equal(saves.length, 0);
+  assert.equal(memConfig.accounts[0].refreshToken, 'rt1', 'the config copy follows the disk');
+});
+
 test('diskIsStaler compares expiries in milliseconds and needs both', () => {
   const now = Date.now();
   assert.equal(diskIsStaler({ expiresAt: now }, { expiresAt: now + 1 }), true);
