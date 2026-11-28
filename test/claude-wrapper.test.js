@@ -484,6 +484,73 @@ test('install backs up unknown targets and uninstall atomically restores the ori
   }
 });
 
+// Claude Code's updater points ~/.local/bin/claude at the new version with a fresh symlink, over the wrapper.
+async function installThenUpdaterRelinks(fixture) {
+  await writeNative(fixture, '2.1.9');
+  await writeNative(fixture, '2.1.10');
+  await symlink('../share/claude/versions/2.1.9', fixture.wrapperPath);
+  const installed = await installClaudeWrapper({
+    homeDir: fixture.homeDir,
+    teamcodexBin: fixture.teamcodexBin,
+  });
+  const state = JSON.parse(await readFile(installed.statePath, 'utf8'));
+  await rm(fixture.wrapperPath);
+  await symlink('../share/claude/versions/2.1.10', fixture.wrapperPath);
+  return { installed, state };
+}
+
+test('reinstall after the Claude updater relinked the wrapper path installs again and keeps the new link', async () => {
+  const fixture = await makeFixture();
+  try {
+    const { installed, state } = await installThenUpdaterRelinks(fixture);
+    await installClaudeWrapper({ homeDir: fixture.homeDir, teamcodexBin: fixture.teamcodexBin });
+    assert.match(await readFile(fixture.wrapperPath, 'utf8'), new RegExp(CLAUDE_WRAPPER_SIGNATURE));
+    assert.match(await readFile(fixture.vendorShimPath, 'utf8'), new RegExp(CLAUDE_VENDOR_SIGNATURE));
+    const next = JSON.parse(await readFile(installed.statePath, 'utf8'));
+    assert.equal(next.originals.wrapper.kind, 'symlink');
+    assert.equal(next.originals.wrapper.linkTarget, '../share/claude/versions/2.1.10');
+    // The old backup (a link to the version the updater replaced) is not left behind.
+    await assert.rejects(lstat(state.originals.wrapper.backupPath), { code: 'ENOENT' });
+
+    await uninstallClaudeWrapper({ homeDir: fixture.homeDir });
+    assert.equal(await readlink(fixture.wrapperPath), '../share/claude/versions/2.1.10');
+    await assert.rejects(lstat(fixture.vendorShimPath), { code: 'ENOENT' });
+    await assert.rejects(lstat(installed.statePath), { code: 'ENOENT' });
+  } finally {
+    await cleanup(fixture);
+  }
+});
+
+test('uninstall after the Claude updater relinked the wrapper path keeps the new link and removes the rest', async () => {
+  const fixture = await makeFixture();
+  try {
+    const { installed, state } = await installThenUpdaterRelinks(fixture);
+    await uninstallClaudeWrapper({ homeDir: fixture.homeDir });
+    assert.equal(await readlink(fixture.wrapperPath), '../share/claude/versions/2.1.10');
+    await assert.rejects(lstat(fixture.vendorShimPath), { code: 'ENOENT' });
+    await assert.rejects(lstat(state.originals.wrapper.backupPath), { code: 'ENOENT' });
+    await assert.rejects(lstat(installed.statePath), { code: 'ENOENT' });
+  } finally {
+    await cleanup(fixture);
+  }
+});
+
+test('a regular file over the wrapper path is still refused', async () => {
+  const fixture = await makeFixture();
+  try {
+    await installThenUpdaterRelinks(fixture);
+    await rm(fixture.wrapperPath);
+    await writeFile(fixture.wrapperPath, '#!/bin/sh\n# hand edit\n');
+    await assert.rejects(
+      installClaudeWrapper({ homeDir: fixture.homeDir, teamcodexBin: fixture.teamcodexBin }),
+      /changed after installation/,
+    );
+    await assert.rejects(uninstallClaudeWrapper({ homeDir: fixture.homeDir }), /changed after installation/);
+  } finally {
+    await cleanup(fixture);
+  }
+});
+
 test('interrupted uninstall resumes and restores both originals on the next uninstall', async () => {
   const fixture = await makeFixture();
   try {

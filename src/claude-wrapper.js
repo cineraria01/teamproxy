@@ -587,6 +587,25 @@ async function writeInstallGeneration(paths, journal, transactionHook, stepPrefi
   await unlink(paths.transactionPath);
 }
 
+// Claude Code's own updater puts a fresh symlink over ~/.local/bin/claude, where the wrapper was. When that path is
+// a symlink again and the original there was a symlink too, the original came back (not a hand edit), so this
+// install no longer stands and is taken down around the new link: the vendor shim's original restored, the stale
+// wrapper backup (a link to the version the updater replaced) removed, the state dropped. Each step can be redone,
+// so an interrupted run converges on the next. Returns whether it did.
+async function releaseRelinkedWrapper(paths, { state }) {
+  const original = state.originals.wrapper;
+  if (original.kind !== 'symlink' || !(await pathInfo(paths.wrapperPath))?.isSymbolicLink()) return false;
+  const vendor = managedTargets(paths).find(target => target.name === 'vendor');
+  await restoreOriginalTarget(vendor.path, state.originals.vendor, vendor.signature, state.installed.vendorSha256);
+  const backup = await pathInfo(original.backupPath);
+  if (backup && !backup.isSymbolicLink()) {
+    throw new Error(`Original backup changed; refusing to uninstall: ${original.backupPath}`);
+  }
+  if (backup) await unlink(original.backupPath);
+  await unlink(paths.statePath);
+  return true;
+}
+
 async function resumeFreshInstall(paths, transaction, transactionHook = null) {
   const { journal, state } = transaction;
   const stateRecord = await readInstallStateRecord(paths);
@@ -692,7 +711,8 @@ export async function installClaudeWrapper({ homeDir, teamcodexBin, transactionH
     wrapper: digest(wrapper),
     vendor: digest(vendor),
   };
-  const existingRecord = await readInstallStateRecord(paths);
+  let existingRecord = await readInstallStateRecord(paths);
+  if (existingRecord && await releaseRelinkedWrapper(paths, existingRecord)) existingRecord = null;
   if (!existingRecord && await hasManagedTargets(paths)) {
     throw new Error(`Wrapper state is missing; refusing to replace managed files: ${paths.statePath}`);
   }
@@ -789,7 +809,7 @@ export async function uninstallClaudeWrapper({ homeDir, transactionHook } = {}) 
   const paths = wrapperPaths(homeDir);
   await recoverPendingTransaction(paths);
   const stateRecord = await readInstallStateRecord(paths);
-  if (!stateRecord) {
+  if (!stateRecord || await releaseRelinkedWrapper(paths, stateRecord)) {
     if (await hasManagedTargets(paths)) {
       throw new Error(`Wrapper state is missing; refusing to uninstall managed files: ${paths.statePath}`);
     }
