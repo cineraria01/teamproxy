@@ -50,7 +50,7 @@ pool, so it uses the pool's accounts like `teamcursor run` does.
 
   | status | `type` | when | `retry-after` |
   |---|---|---|---|
-  | 400 | `invalid_request_error` | body not JSON, no `messages`, model id not `[A-Za-z0-9][A-Za-z0-9._:[\]=,-]*` | — |
+  | 400 | `invalid_request_error` | body not JSON, no `messages`, model id not `[A-Za-z0-9][\w.:[\]=,-]*` | — |
   | 401 | `authentication_error` | no enabled account, or every enabled account is parked (`error`) or past its token `exp` — checked **before** cursor-agent runs | — |
   | 404 | `not_found_error` | any other path under `/openai/v1`, or the other method on `/v1/models` / `/v1/chat/completions` | — |
   | 413 | `invalid_request_error` | body over `maxRequestBytes` | — |
@@ -137,9 +137,9 @@ Owner decision (2026-10-25, via the Selvi lead): question "teamcursor 주소를 
    prepend a header such as `현재 사용 모델: …`); no usable JSON → the text itself. One pass finds the balanced `{…}`
    spans (quotes count only inside braces); only **top-level** spans count (not inside another closed span) and the
    **last** is tried first. When a `{` is left unclosed (with an odd `"` after it, it can swallow the answer), the
-   text after the first such `{` is scanned once more. Every top-level span may be parsed (a scan's top-level spans
-   are disjoint, so all parses together read the text at most twice): linear time, and trailing `{}`s cannot crowd
-   out the answer. The first draft rescanned from every `{` (quadratic: 80 000 `{` took 5.4 s on the worker's event
+   text after the first such `{` is scanned once more. At most the last 64 top-level spans are parsed (a scan's
+   top-level spans are disjoint, so all parses together read the text at most twice): linear time, and a flood of
+   spans costs 64 parses, not one per span (more than 64 trailing `{}`s after the answer do crowd it out). The first draft rescanned from every `{` (quadratic: 80 000 `{` took 5.4 s on the worker's event
    loop, enough for a reply provoked by web text to stall every other stream); four 80 000-character floods now parse
    in well under a second together (test). **Last first is a heuristic**: the model's own answer usually follows
    anything it quoted, so a `{"tool_calls":…}` copied from web text before the answer does not win — one quoted
