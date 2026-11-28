@@ -10,6 +10,7 @@
   },
   "files": [
     "src/",
+    "!src/**/__pycache__",
     "config.example.json",
     "config.codex.example.json"
   ],
