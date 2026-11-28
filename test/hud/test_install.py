@@ -48,7 +48,13 @@ print(json.dumps({'argv': sys.argv[1:], 'provider': os.environ.get('TEAMCLAUDE_P
         result = subprocess.run([sys.executable, installer, *options], env=env,
                                 check=False, capture_output=True, text=True, timeout=10)
         assert result.returncode == 0, result.stderr
+        assert 'Installed:' in result.stdout, result.stdout
         command = prefix / 'bin/teamcodex'
+        # An existing teamcodex on PATH is kept, so the installer must not claim it installed one.
+        rerun = subprocess.run([sys.executable, installer], env={**env, 'PATH': f'{command.parent}{os.pathsep}{fakebin}'},
+                               check=False, capture_output=True, text=True, timeout=10)
+        assert rerun.returncode == 0, rerun.stderr
+        assert 'Using existing TeamCodex' in rerun.stdout and 'Installed:' not in rerun.stdout, rerun.stdout
         result = subprocess.run([str(command), '--help'], env=env, check=False, capture_output=True, text=True)
         data = json.loads(result.stdout)
         assert data['provider'] == 'codex'

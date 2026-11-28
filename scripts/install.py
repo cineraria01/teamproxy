@@ -24,10 +24,12 @@ def install():
     if any(arg != "--service" for arg in arguments):
         raise SystemExit("Usage: python3 scripts/install.py [--service]")
     prefix = Path(os.environ.get("TEAMCODEX_HUD_PREFIX", Path.home() / ".local")).expanduser().resolve()
+    existing = shutil.which("teamcodex")  # install_proxy keeps it and says "Using existing TeamCodex"
     command = install_proxy(prefix)
     routed = LAUNCHER in command.read_text(errors="ignore")
     if routed:
-        print(f"Installed: {command} (Codex + footer)")
+        if not existing:
+            print(f"Installed: {command} (Codex + footer)")
         old, links = prefix / LEGACY[0], LEGACY[1]
         for name in links:
             link = prefix / "bin" / name
