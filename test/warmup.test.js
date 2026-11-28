@@ -263,7 +263,7 @@ test('refreshQuotaAll re-probes already-measured accounts with fresh values', as
     util = '0.55';
     const r1 = await proxy.refreshQuotaAll();
     // ...until the forced re-measure pulls the fresh numbers for every account.
-    assert.deepEqual(r1, { targets: 3, measured: 3 }, 'every enabled idle account probed AND measured');
+    assert.deepEqual(r1, { targets: 3, measured: 3, unmeasured: [] }, 'every enabled idle account probed AND measured');
     assert.equal(am.accounts.every(a => a.quota.unified5h === 0.55), true,
       'measured accounts re-measured with the fresh utilization');
 
@@ -273,14 +273,15 @@ test('refreshQuotaAll re-probes already-measured accounts with fresh values', as
     util = '0.80';
     am.accounts[1].inflight = 1;
     try {
-      assert.deepEqual(await proxy.refreshQuotaAll(), { targets: 3, measured: 3 },
+      assert.deepEqual(await proxy.refreshQuotaAll(), { targets: 3, measured: 3, unmeasured: [] },
         'busy account with a free slot probed');
       assert.equal(am.accounts[1].quota.unified5h, 0.8, 'busy account refreshed');
       assert.equal(am.accounts[1].inflight, 1, 'its probe slot given back');
       util = '0.90';
       am.accounts[1].inflight = 3;            // full
-      assert.deepEqual(await proxy.refreshQuotaAll(), { targets: 3, measured: 2 },
-        'a full account is not probed (and says so in M/N)');
+      assert.deepEqual(await proxy.refreshQuotaAll(), {
+        targets: 3, measured: 2, unmeasured: [{ name: 'a1', reason: 'no free slot' }],
+      }, 'a full account is not probed (and says so in M/N, with its name and why)');
       assert.equal(am.accounts[1].quota.unified5h, 0.8, 'full account left untouched');
       assert.equal(am.accounts[0].quota.unified5h, 0.9, 'idle accounts still refreshed');
     } finally {
@@ -1010,7 +1011,7 @@ test('a restored probe template lets forced re-measure work before any traffic (
     // ...until the previous run's template is restored.
     assert.equal(proxy.importProbeTemplate({ model: 'claude-prev', version: '2023-06-01', beta: 'b1', system: 'sys' }), true);
     const r = await proxy.refreshQuotaAll();
-    assert.deepEqual(r, { targets: 2, measured: 2 });
+    assert.deepEqual(r, { targets: 2, measured: 2, unmeasured: [] });
     assert.ok(measured(am, 'a0') && measured(am, 'a1'), 'both accounts got fresh quota');
     assert.ok(seen.length >= 2 && seen.every(s => JSON.parse(s.body).model === 'claude-prev'),
       'probes replayed the restored shape');

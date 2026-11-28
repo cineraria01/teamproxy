@@ -99,7 +99,7 @@ test('the OAuth usage report measures every idle account at startup without a pr
 
     // A forced fleet refresh (TUI R) re-reads the report even without a probe template.
     const result = await proxy.refreshQuotaAll();
-    assert.deepEqual(result, { targets: 2, measured: 2 });
+    assert.deepEqual(result, { targets: 2, measured: 2, unmeasured: [] });
     assert.equal(seen.filter(r => r.url === '/api/oauth/usage').length, 4);
     // An unforced pass inside the 60s window does not re-fetch.
     await proxy.refreshAnthropicQuotaAll();
@@ -131,7 +131,7 @@ test('POST /teamclaude/reload re-measures the fleet and reports what it covered'
 
     const res = await fetch(url, { method: 'POST', headers: { 'x-api-key': 'fixture-proxy-key' } });
     assert.equal(res.status, 200);
-    assert.deepEqual(await res.json(), { targets: 1, measured: 1, total: 2 });
+    assert.deepEqual(await res.json(), { targets: 1, measured: 1, total: 2, unmeasured: [] });
     assert.equal(seen.filter(r => r.url === '/api/oauth/usage').length, 3);
 
     assert.equal((await fetch(url, { headers: { 'x-api-key': 'fixture-proxy-key' } })).status, 405);

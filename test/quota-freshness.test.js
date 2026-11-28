@@ -204,23 +204,26 @@ test('stale display: older than twice quotaMaxAgeMs (30 min when the re-measure 
 
 // ── A: which accounts the idle re-measure picks ──────────────────────────────
 
-test('needsRemeasure picks only idle, available, fully-measured accounts older than the age', () => {
+// 2026-11-29: an account at its limit here kept 98% for 7 h while other
+// machines saw 2% — only usable accounts were re-measured, so a lifted limit
+// never showed. Every enabled, non-errored idle account is re-measured now.
+test('needsRemeasure picks idle, enabled, non-errored, fully-measured accounts older than the age', () => {
   const am = measuredManager(10);
   for (let i = 0; i < 10; i++) makeOld(am, i, 20 * MIN);
   makeOld(am, 0, 5 * MIN);                                  // a0 fresh
   // a1 stale and idle → the only plain target
   am.accounts[2].inflight = 1;                              // its response refreshes it anyway
   am.setEnabled(am.accounts[3], false);                     // out of rotation
-  am.markRateLimited(4, 300);                               // throttled
+  am.markRateLimited(4, 300);                               // throttled → re-measured too
   am.accounts[5].status = 'error';                          // auth error
   am.accounts[5].errorReason = 'auth-revoked';
-  am.accounts[6].quota.unified7d = 0.99;                    // near quota (exhausted by the numbers)
-  am.accounts[7].capacityCooldown = new Map([['claude-x', Date.now() + MIN]]); // capacity cooling
+  am.accounts[6].quota.unified7d = 0.99;                    // near quota → re-measured too
+  am.accounts[7].capacityCooldown = new Map([['claude-x', Date.now() + MIN]]); // capacity cooling → too
   Object.assign(am.accounts[8].quota, { unified5h: null, unified5hReset: null }); // half-measured: its own pass
   am.accounts[9].quota.updatedAt = null;                    // unknown age (old snapshot) → re-measure
   const now = Date.now();
   const picked = am.accounts.filter(a => am.needsRemeasure(a, 15 * MIN, now)).map(a => a.name);
-  assert.deepEqual(picked, ['a1', 'a9']);
+  assert.deepEqual(picked, ['a1', 'a4', 'a6', 'a7', 'a9']);
 
   // An attempt (successful or not) paces the next one to a full age later.
   am.accounts[1]._remeasureAt = now - 5 * MIN;
@@ -512,10 +515,11 @@ test('dashboard: a fresh row is unchanged; a stale row grays its bars and append
   assert.match(same, /Ses .*10%.*Wk .*20%.*Fbl .*30%.*#2$/, 'the numbers and badge stay put');
 });
 
-// Only accounts the idle re-measure keeps fresh can read as stale: a
-// near-quota (re-measure skips it until its reset), throttled, disabled or
-// errored row keeps its usual look however old its numbers are.
-test('a near-quota, throttled, disabled or errored account never reads as stale', () => {
+// Staleness covers the same accounts the idle re-measure keeps fresh: every
+// enabled, non-errored one. A `limit` row whose numbers are old reads stale
+// (2026-11-29: a lifted limit showed as `limit` 98% for 7 h with no hint);
+// a disabled or errored row keeps its usual look however old its numbers are.
+test('a disabled or errored account never reads as stale; an old limit or throttled row does', () => {
   const am = measuredManager(6);
   for (let i = 0; i < 6; i++) makeOld(am, i, 3 * HOUR);
   am.accounts[1].quota.unified7d = 0.99;                    // near quota
@@ -526,16 +530,87 @@ test('a near-quota, throttled, disabled or errored account never reads as stale'
   am.accounts[5].status = 'throttled';                      // throttle ran out, not healed yet
   am.accounts[5].rateLimitedUntil = Date.now() - 1000;
   const stale = am.getStatus({ includeIdentity: true }).accounts.map(a => [a.name, a.quotaStale]);
-  assert.deepEqual(stale, [['a0', true], ['a1', false], ['a2', false], ['a3', false], ['a4', false], ['a5', false]]);
+  assert.deepEqual(stale, [['a0', true], ['a1', true], ['a2', true], ['a3', false], ['a4', false], ['a5', true]]);
   assert.equal(am.accounts[5].status, 'throttled', 'a status poll heals no throttle (the next tick does)');
 
-  // The near-quota row renders exactly as it did before the stamp existed.
+  // The old limit row keeps its numbers and appends its age; a fresh one is unchanged.
   const tui = new TUI({ accountManager: am, config: { accounts: [] }, saveConfig: async () => {}, syncAccounts: async () => 0, onQuit: () => {} });
-  const row = tui._renderAcct(am.accounts[1], 1, 12, true, true);
-  am.accounts[1].quota.updatedAt = null;
-  assert.equal(row, tui._renderAcct(am.accounts[1], 1, 12, true, true));
-  assert.match(row, /\x1b\[41;97m/, 'keeps its red fill');
-  assert.doesNotMatch(stripAnsi(row), /ago/, 'and no age');
+  const row = stripAnsi(tui._renderAcct(am.accounts[1], 1, 12, true, true));
+  assert.match(row, /99%.*3h ago$/, 'the limit row shows its age');
+  am.accounts[1].quota.updatedAt = Date.now();
+  const fresh = tui._renderAcct(am.accounts[1], 1, 12, true, true);
+  assert.match(fresh, /\x1b\[41;97m/, 'a fresh limit row keeps its red fill');
+  assert.doesNotMatch(stripAnsi(fresh), /ago/, 'and no age');
+});
+
+// 2026-11-29: lt-3 was used up here, then its week was lifted upstream (2%),
+// but only usable accounts were re-measured — so it stayed `limit` at 98%.
+test('an account known at its limit is re-measured on the timer and returns to the order', async () => {
+  const RESET_SOON = Math.floor((Date.now() + 20 * HOUR) / 1000);
+  let answer = 'lifted';
+  const up = await fakeUpstream((req, res) => {
+    if (req.headers.authorization === 'Bearer tok-1') {
+      const h = { ...rl(0.1, 0.02), 'anthropic-ratelimit-unified-7d-reset': String(RESET_SOON) };
+      if (answer === 'rejected') {
+        res.writeHead(429, { ...h, 'anthropic-ratelimit-unified-7d-utilization': '1', 'anthropic-ratelimit-unified-status': 'rejected', 'retry-after': '120' });
+        return res.end('{"type":"error","error":{"type":"rate_limit_error"}}');
+      }
+      res.writeHead(200, h);
+    } else {
+      res.writeHead(200, rl(0.1, 0.5));
+    }
+    res.end('{}');
+  });
+  const am = measuredManager(2);
+  am.updateQuota(0, rl(0.1, 0.5), { status: 200 });
+  am.updateQuota(1, { ...rl(0.1, 0.99), 'anthropic-ratelimit-unified-7d-reset': String(RESET_SOON) }, { status: 200 });
+  makeOld(am, 0, 20_000);
+  makeOld(am, 1, 20_000);
+  const [a0, a1] = am.accounts;
+  assert.equal(am._isUsableNow(a1), false, 'a1 reads `limit`');
+  assert.equal(am.isQuotaStale(a1), false, 'not stale yet (30 min default)');
+  am.quotaStaleMs = 10_000;
+  assert.equal(am.isQuotaStale(a1), true, 'older than quotaStaleMs: the limit row reads stale');
+  const view = accountViews([{ name: 'a0' }, { name: 'a1' }], am.getStatus({ includeIdentity: true }))[1];
+  assert.equal(view.quotaStale, true, '`status --json` carries it for the limit row');
+  assert.equal(am.getActiveAccount()?.name, 'a0', 'only a0 can serve');
+  const proxy = await claudeProxy(am, up.url, { warmupIntervalMs: 20, quotaMaxAgeMs: 10_000, modelWeeklyProbeModel: false });
+  try {
+    assert.ok(await waitFor(() => a1.quota.unified7d === 0.02), 'a1 re-measured on the timer');
+    assert.equal(am._isUsableNow(a1), true, 'a1 usable again');
+    assert.equal(am.isQuotaStale(a1), false, 'and no longer stale');
+    assert.deepEqual(am.selectionOrder().map(a => a.name), ['a1', 'a0'], 'its weekly reset is sooner: first');
+    const st = await (await fetch(`http://127.0.0.1:${proxy.address().port}/teamclaude/status`)).json();
+    assert.equal(st.accounts[1].quotaStale, false);
+    assert.equal(st.accounts[1].usable, true);
+    assert.equal(st.accounts[1].order, 1);
+
+    // A probe that meets the limit (429 rejected) takes the numbers only.
+    answer = 'rejected';
+    makeOld(am, 1, 20_000);
+    a1._remeasureAt = 0;
+    const t0 = Date.now();
+    await proxy.remeasureStale();
+    assert.equal(a1.quota.unified7d, 1);
+    assert.ok(a1.quota.updatedAt >= t0);
+    assert.equal(a1.status, 'active', 'not throttled or parked');
+    assert.equal(a1.rateLimitedUntil, null);
+    assert.equal(a1.errorReason, undefined);
+    // No shared cooldown either: a client request is served at once by a0.
+    const c0 = Date.now();
+    const r = await fetch(`http://127.0.0.1:${proxy.address().port}/v1/messages`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'claude-x', messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    await r.text();
+    assert.equal(r.status, 200);
+    assert.ok(Date.now() - c0 < 1000, 'no cooldown wait');
+    assert.equal(up.seen.at(-1).auth, 'Bearer tok-0');
+    assert.equal(a0.status, 'active');
+  } finally {
+    await closeProxy(proxy);
+    await up.close();
+  }
 });
 
 const accountState = am => structuredClone(am.accounts.map(a => ({
@@ -710,7 +785,7 @@ test('R re-measures the Fable window at once: one Fable probe per account, the t
     withOldFable(am, 0, 0);                  // fresh by its stamp — R measures anyway
     withOldFable(am, 1, 0);
     await withClaudeProxy(am, up.url, { modelWeeklyProbeModel: FABLE }, async proxy => {
-      assert.deepEqual(await proxy.refreshQuotaAll(), { targets: 2, measured: 2 });
+      assert.deepEqual(await proxy.refreshQuotaAll(), { targets: 2, measured: 2, unmeasured: [] });
     });
     assert.deepEqual(sentModels(up.seen), [FABLE, FABLE], 'one request per account');
     assert.deepEqual(am.accounts.map(a => fableOf(a).utilization), [0.4, 0.4]);
@@ -721,7 +796,7 @@ test('R re-measures the Fable window at once: one Fable probe per account, the t
     withOldFable(am2, 0, 0);
     makeOld(am2, 0, 20 * MIN);
     await withClaudeProxy(am2, refusing.url, { modelWeeklyProbeModel: FABLE }, async proxy => {
-      assert.deepEqual(await proxy.refreshQuotaAll(), { targets: 1, measured: 1 });
+      assert.deepEqual(await proxy.refreshQuotaAll(), { targets: 1, measured: 1, unmeasured: [] });
     });
     assert.deepEqual(sentModels(refusing.seen), [FABLE, 'claude-x']);
     assert.ok(Date.now() - am2.accounts[0].quota.updatedAt < 5_000, '5h/7d measured by the template');
@@ -949,7 +1024,9 @@ test('R: an account busy when R starts gets no template retry after its Fable pr
   am.accounts[0].inflight = 1;               // serving: its own responses refresh 5h/7d
   try {
     await withClaudeProxy(am, up.url, { modelWeeklyProbeModel: FABLE }, async proxy => {
-      assert.deepEqual(await proxy.refreshQuotaAll(), { targets: 2, measured: 1 });
+      assert.deepEqual(await proxy.refreshQuotaAll(), {
+        targets: 2, measured: 1, unmeasured: [{ name: 'a0', reason: 'HTTP 500' }],
+      });
     });
     const byAuth = auth => probes(up.seen).filter(r => r.auth === auth).map(r => JSON.parse(r.body).model);
     assert.deepEqual(byAuth('Bearer tok-0'), [FABLE], 'busy: the Fable probe only');

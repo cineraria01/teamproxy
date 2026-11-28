@@ -994,46 +994,54 @@ export class AccountManager {
   }
 
   /**
+   * The accounts the proxy keeps measured whether or not it routes to them:
+   * enabled and not errored. Near-quota, throttled and cooling accounts are
+   * included on purpose — the proxy sends them no requests, so without a
+   * re-measure a limit lifted upstream (another machine's reset, a plan
+   * change) never shows here (2026-11-29: 98% `limit` for 7 h while it was
+   * 2%). A probe on such an account only folds the numbers its response
+   * carries (an exhausted account answers `rejected` 429 with them); it never
+   * throttles or parks it. One set for the re-measure and the stale display.
+   */
+  _keepsMeasured(account) {
+    return account.enabled !== false && account.status !== 'error';
+  }
+
+  /**
    * A fully-measured idle account whose numbers are older than `maxAgeMs`.
    * Usage spent from another machine never flows through this proxy, so a
    * measured account the proxy itself leaves idle keeps showing (and being
-   * ordered by) its old numbers until something re-measures it. Same screen
-   * as the warm-up candidates — available (enabled, not throttled, errored,
-   * cooling or near quota) with nothing in flight (that response
-   * refreshes it anyway) — and the partial/unmeasured cases stay with their
-   * own capped passes. An unknown age (a snapshot from before the stamp)
-   * counts as old. `_remeasureAt` (set by the caller) paces attempts to one
-   * per `maxAgeMs` even when a probe fails.
+   * ordered by) its old numbers until something re-measures it. Every account
+   * it keeps measured (`_keepsMeasured`) with nothing in flight (that response
+   * refreshes it anyway); the partial/unmeasured cases stay with their own
+   * capped passes. An unknown age (a snapshot from before the stamp) counts
+   * as old. `_remeasureAt` (set by the caller) paces attempts to one per
+   * `maxAgeMs` even when a probe fails.
    */
   needsRemeasure(account, maxAgeMs, now = Date.now()) {
     return account.inflight === 0
-      && this._isAvailable(account)
+      && this._keepsMeasured(account)
       && this._fullyMeasured(account)
       && now - Math.max(account.quota.updatedAt || 0, account._remeasureAt || 0) >= maxAgeMs;
   }
 
   /**
    * Display staleness: this account's numbers were last refreshed more than
-   * quotaStaleMs ago. Only accounts the idle re-measure keeps fresh — usable
-   * now — can be stale: a near-quota, throttled, disabled or errored row keeps
-   * its usual look (its numbers only rise until the reset, and its red bar
-   * must not go gray). Accounts without an age (other pools, an old snapshot)
-   * or without numbers to show are never stale either.
+   * quotaStaleMs ago. The same accounts the idle re-measure keeps fresh
+   * (`_keepsMeasured`) can be stale — a `limit` row included, so a re-measure
+   * that keeps failing shows its age instead of a confident old 98%; a
+   * disabled or errored row keeps its usual look. Accounts without an age
+   * (other pools, an old snapshot) or without numbers to show are never stale.
    *
    * Reads the stored values only, never _isUsableNow/_isNearQuota: the TUI
    * paints this every frame and redraws on every log line, and their
    * expired-window sweep logs before it clears — a render that swept re-entered
-   * itself until the stack overflowed. A window past its reset but not yet
-   * swept counts as it stands until the next sweep.
+   * itself until the stack overflowed.
    */
   isQuotaStale(account) {
     const q = account.quota;
-    const used = (left, of) => (left != null && of != null ? 1 - left / of : null);
     return Number.isFinite(q.updatedAt) && Date.now() - q.updatedAt > this.quotaStaleMs
-      && this._isMeasured(account) && account.enabled !== false && account.status === 'active'
-      && !(account.rateLimitedUntil > Date.now()) && !this._isCapacityCooling(account)
-      && ![q.unified5h, q.unified7d, used(q.tokensRemaining, q.tokensLimit), used(q.requestsRemaining, q.requestsLimit)]
-        .some(u => u != null && u >= this.switchThreshold);
+      && this._isMeasured(account) && this._keepsMeasured(account);
   }
 
   /**

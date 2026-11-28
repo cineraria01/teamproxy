@@ -674,7 +674,13 @@ export function createProxyServer(accountManager, config, hooks = {}) {
   const modelWeeklyProbeModel = config.modelWeeklyProbeModel === undefined ? 'claude-fable-5-1'
     : typeof config.modelWeeklyProbeModel === 'string' && config.modelWeeklyProbeModel.trim()
       ? config.modelWeeklyProbeModel.trim() : null;
-  let probeTemplate = null;   // committed { model, version, beta, system } — only after a 2xx
+  // Committed probe templates { model, version, beta, system } — only after a
+  // 2xx. Two slots: the shape whose own response carried a model-scoped weekly
+  // window (Fable), and the other accepted one. An account not granted the
+  // window shape's model is measured with the other (probeTemplateFor).
+  let windowTemplate = null;
+  let plainTemplate = null;
+  const hasProbeTemplate = () => windowTemplate !== null || plainTemplate !== null;
   let warmupInFlight = false; // guard against overlapping fan-outs
   let codexRefreshPromise = null;
   let warmupClosed = false;   // set on server close: stop scheduling, abort in-flight probes
@@ -700,26 +706,35 @@ export function createProxyServer(accountManager, config, hooks = {}) {
     };
   }
 
+  // Whether a request whose response did (not) carry a 7d_* window may still
+  // commit a template: its slot is empty or holds a restored (provisional) one.
+  // Asked BEFORE staging, so the body parse is paid only when it can commit.
+  function probeTemplateWanted(elicitsModelWeekly) {
+    const slot = elicitsModelWeekly ? windowTemplate : plainTemplate;
+    return !slot || slot._restored === true;
+  }
+
   // Commit a staged template once its request succeeded (2xx), then fan out so
   // the rest of the fleet is measured within seconds of the first post-restart
   // request. The MODEL matters beyond acceptance: model-scoped weekly windows
   // (7d_oi — the "Fable" weekly limit) only appear on responses to requests for
   // that model tier, so probes replaying e.g. a haiku-shaped template can never
-  // refresh the Fbl numbers. Therefore exactly one one-way UPGRADE is allowed:
-  // a shape whose own response carried a 7d_* window (elicitsModelWeekly)
-  // replaces a committed shape that didn't. No model names are hardcoded — the
-  // template converges to whatever tier actually reports the extra window.
+  // refresh the Fbl numbers. A shape whose own response carried a 7d_* window
+  // (elicitsModelWeekly) fills the window slot, which probes prefer; any other
+  // fills the other slot, kept for the accounts not granted the window
+  // shape's model (2026-11-29: claude-mythos-5-2 on two of six). No model names
+  // are hardcoded — the slots converge to what traffic actually sends.
   function commitProbeTemplate(candidate, status, elicitsModelWeekly = false) {
     if (!activeWarmup || warmupClosed) return;
     if (!(status >= 200 && status < 300)) return; // only trust an accepted shape
     // A template RESTORED from the last run's snapshot is provisional: it let
     // probes work before any traffic, but upstream accepted it in a previous
     // process — the model may have been retired since. The first freshly
-    // accepted shape therefore always replaces it (fresh evidence wins; the
-    // Fable-window upgrade then re-applies organically among fresh commits).
-    if (probeTemplate && !probeTemplate._restored
-        && (probeTemplate._elicitsModelWeekly || !elicitsModelWeekly)) return;
-    probeTemplate = { ...candidate, _elicitsModelWeekly: elicitsModelWeekly };
+    // accepted shape of its kind therefore replaces it (fresh evidence wins).
+    if (!probeTemplateWanted(elicitsModelWeekly)) return;
+    const committed = { ...candidate, _elicitsModelWeekly: elicitsModelWeekly };
+    if (elicitsModelWeekly) windowTemplate = committed;
+    else plainTemplate = committed;
     setImmediate(() => {
       warmupUnmeasured();
       recheckSubscriptionDisabled();
@@ -1863,21 +1878,63 @@ export function createProxyServer(accountManager, config, hooks = {}) {
       .map(a => refreshAnthropicUsage(a)));
   }
 
-  async function warmupAccount(account, { force = false, model = null } = {}) {
+  // The probe shape for one account — the one place warm-up, the timer passes
+  // and R choose it: the window template unless this account was refused its
+  // model (the entitlement 404, marked unsupported like the request path
+  // does), else the other accepted template; null when it can use neither.
+  function probeTemplateFor(account) {
+    for (const t of [windowTemplate, plainTemplate]) {
+      if (t && !accountManager._isModelUnsupported(account, t.model)) return t;
+    }
+    return null;
+  }
+
+  // Why the last probe of this account measured nothing — R's result names it.
+  const probeSkipped = (account, why) => { account._probeOutcome = why; return false; };
+
+  // A probe that reached upstream and measured nothing: one line per streak
+  // of such probes of one model on one account (a probe of that model that
+  // measures ends it), with the HTTP code and error.type only — never the
+  // body or a credential.
+  function noteFruitlessProbe(account, modelName, status, errType, note = '') {
+    const why = `HTTP ${status}${errType ? ` ${errType}` : ''}`;
+    account._probeOutcome = why;
+    account._fruitlessProbes ??= new Set();
+    if (account._fruitlessProbes.has(modelName) || warmupClosed) return;
+    account._fruitlessProbes.add(modelName);
+    console.error(`[TeamClaude] Warm-up probe for "${account.name}" measured nothing (${why}, model ${modelName})${note}`);
+  }
+
+  async function warmupAccount(account, { force = false, model = null, again = false } = {}) {
     // The usage report measures an OAuth account outright; fall back to the
     // probe only when it is unavailable (custom upstream, endpoint failure).
-    if (await refreshAnthropicUsage(account, force)) return true;
-    if (!probeTemplate || warmupClosed || account._warming) return;
-    // `model` swaps only the model of the committed template (Fable top-up).
-    const template = model ? { ...probeTemplate, model } : probeTemplate;
+    // `again` = the immediate re-probe after a refused model: the report was
+    // just asked.
+    if (!again && await refreshAnthropicUsage(account, force)) {
+      delete account._probeOutcome;
+      return true;
+    }
+    if (!hasProbeTemplate() || warmupClosed) return probeSkipped(account, 'no probe template yet');
+    if (account._warming) return probeSkipped(account, 'a probe was already running');
+    // `model` swaps only the model (Fable top-up). Its base may be a template
+    // whose own model this account was refused: the swap keeps only its
+    // version/beta (an OAuth swap sends the Claude Code line as its system).
+    const base = probeTemplateFor(account) ?? (model ? windowTemplate ?? plainTemplate : null);
+    if (!base) {
+      return probeSkipped(account, `no probe shape it can use (${[windowTemplate, plainTemplate]
+        .filter(Boolean).map(t => t.model).join(', ')} not available to it)`);
+    }
+    const template = model ? { ...base, model } : base;
     // Don't refresh from a background probe; skip an OAuth account that needs one.
-    if (account.type === 'oauth' && isTokenExpiringSoon(account.expiresAt)) return;
+    if (account.type === 'oauth' && isTokenExpiringSoon(account.expiresAt)) {
+      return probeSkipped(account, 'token about to expire');
+    }
     // Re-confirm it's still an available, unmeasured, idle candidate — unless
     // this is a FORCED re-measure (TUI Reload), which deliberately probes
     // already-measured (and even throttled/near-quota) accounts to pull fresh
     // upstream numbers. The idle/enabled screening for that path lives in
     // refreshQuotaAll.
-    if (!force && !accountManager.warmupCandidates().includes(account)) return;
+    if (!force && !accountManager.warmupCandidates().includes(account)) return probeSkipped(account, 'no longer a warm-up candidate');
     // An account already serving requests (the Fable refresh and R reach those)
     // gets a real slot for the probe, or none at all when it is full, so a
     // probe never takes it past its cap. An idle one keeps the no-slot rule.
@@ -1886,10 +1943,12 @@ export function createProxyServer(accountManager, config, hooks = {}) {
     // (well under a second for max_tokens 1) gets the proxy's own 429; with the
     // default 15 s queue it waits for the slot instead.
     const reserved = account.inflight > 0;
-    if (reserved && !accountManager._hasCapacity(account)) return false;
+    if (reserved && !accountManager._hasCapacity(account)) return probeSkipped(account, 'no free slot');
     if (reserved) account.inflight++;
     account._warming = true;
     const probe = probeSignal();
+    // Set when the probe was refused its model and another shape can measure.
+    let measureAgain = false;
     try {
       const headers = { 'content-type': 'application/json', 'anthropic-version': template.version };
       if (template.beta) headers['anthropic-beta'] = template.beta;
@@ -1913,7 +1972,11 @@ export function createProxyServer(accountManager, config, hooks = {}) {
       for (const [k, v] of res.headers.entries()) {
         if (k.startsWith('anthropic-ratelimit-')) rl[k] = v;
       }
-      await res.body?.cancel();
+      // An error body is small: read it for the entitlement verdict and its
+      // error.type. A 2xx body (a stream) is cancelled unread.
+      let text = '';
+      if (res.ok) await res.body?.cancel();
+      else text = await res.text().catch(() => '');
       // Learn ONLY from a response upstream accepted (2xx) or an *account-level*
       // quota 429 — one whose `unified-status` is `rejected` (the account is
       // genuinely over its limit). A non-exhaustion 429 (request-rate / global /
@@ -1950,45 +2013,66 @@ export function createProxyServer(accountManager, config, hooks = {}) {
         // doesn't probe it forever. A lower-tier probe says nothing either way.
         if (Object.keys(rl).some(k => k.startsWith('anthropic-ratelimit-unified-7d_'))) {
           account._mwProbes = 0;
-          delete account._mwRefusedLogged; // a later refusal starts a new streak
         } else if (model || template._elicitsModelWeekly) {
           account._mwProbes = (account._mwProbes || 0) + 1;
         }
+        account._fruitlessProbes?.delete(template.model); // a later failure starts a new streak
+        delete account._probeOutcome;
         console.log(`[TeamClaude] Warm-up measured account "${account.name}"`);
         return true; // quota actually folded — the forced-refresh path counts these
-      } else if (accountManager.accounts[account.index] === account
-          && (res.ok || (res.status >= 400 && res.status < 500 && res.status !== 429))) {
+      }
+      if (accountManager.accounts[account.index] !== account) return probeSkipped(account, 'removed');
+      // The probe reached upstream and measured nothing.
+      let errType = null;
+      try { errType = JSON.parse(text)?.error?.type; } catch { /* not JSON */ }
+      errType = typeof errType === 'string' && /^[a-z_]{1,64}$/.test(errType) ? errType : null;
+      let note = '';
+      // Not granted this model: the request path's verdict and mark, then
+      // measure at once with the shape this account can use, if any.
+      if (res.status === 404 && isAnthropicModelNotFound(text, template.model)) {
+        accountManager.markModelUnsupported(account, template.model, ANTHROPIC_MODEL_NOT_FOUND_TTL_MS);
+        // A refused window template was no Fable attempt: the next tick's
+        // Fable pass measures that window with the swap instead.
+        if (!model && template._elicitsModelWeekly) delete account._mwProbeAt;
+        const next = model ? null : probeTemplateFor(account);
+        measureAgain = next !== null;
+        note = ` — model not available to this account, marked for ${ANTHROPIC_MODEL_NOT_FOUND_TTL_MS / 3_600_000} h`
+          + (model ? '' : next ? `; measuring with ${next.model}` : '; no other probe shape yet');
+      }
+      if (res.ok || (res.status >= 400 && res.status < 500 && res.status !== 429)) {
         // The probe COMPLETED with a DETERMINISTIC fruitless outcome — a 2xx
         // with no rate-limit headers (contract violation that will repeat), or
-        // a 4xx (bad shape / revoked auth — same next time). Count it toward
-        // the convergence cap so such an upstream/account is not probed every
-        // interval forever. Transient trouble — 5xx, a non-exhaustion 429, or
-        // a network failure (the catch below) — is deliberately NOT counted: a
-        // fully unmeasured account has no reset timestamp, so no sweep would
-        // ever clear its counter, and counting a passing blip would abandon it
-        // permanently even after upstream recovers.
+        // a 4xx (bad shape / revoked auth / a model not granted — same next
+        // time). Count it toward the convergence cap so such an
+        // upstream/account is not probed every interval forever. Transient
+        // trouble — 5xx, a non-exhaustion 429, or a network failure (the catch
+        // below) — is deliberately NOT counted: a fully unmeasured account has
+        // no reset timestamp, so no sweep would ever clear its counter, and
+        // counting a passing blip would abandon it permanently even after
+        // upstream recovers.
         if (model) {
           // The swapped model was refused (e.g. 400 unknown model): spend the
           // whole Fable top-up budget instead of retrying it every interval.
           account._mwProbes = accountManager.maxWarmupTries;
-          // Once per streak of refusals (until a response brings the window).
-          if (!account._mwRefusedLogged && !warmupClosed) {
-            account._mwRefusedLogged = true;
-            console.error(`[TeamClaude] Fable probe model (modelWeeklyProbeModel) refused for "${account.name}" (HTTP ${res.status}) — Fable weekly refresh paused for this account until R or its weekly reset`);
-          }
+          note += ' — Fable probe model (modelWeeklyProbeModel) refused: Fable weekly refresh paused for this account until R or its weekly reset';
         } else {
           account._partialProbes = (account._partialProbes || 0) + 1;
           account._lastFruitlessProbeAt = Date.now(); // paces the slow retry backstop
         }
       }
+      noteFruitlessProbe(account, template.model, res.status, errType, note);
     } catch (err) {
       // Best-effort: leave the account unmeasured (exactly as before warm-up).
+      account._probeOutcome = `probe failed: ${err.message}`;
       console.error(`[TeamClaude] Warm-up probe failed for "${account.name}": ${err.message}`);
     } finally {
       probe.cleanup(); // clear the timeout + warmupAbort listener now (not 15s later)
       account._warming = false;
       if (reserved) accountManager.releaseAccount(account);
     }
+    // Refused its model with another shape left: measure now, not next age.
+    // Bounded: the refused model is marked, so the retry picks another shape.
+    if (measureAgain && !warmupClosed) return warmupAccount(account, { force: true, again: true });
     return false; // skipped, fruitless, or failed — nothing was measured
   }
 
@@ -2108,9 +2192,10 @@ export function createProxyServer(accountManager, config, hooks = {}) {
     if (provider === 'agy') return refreshAgyQuotaAll();
     if (provider === 'grok') return refreshGrokTierAll();
     if (provider === 'cursor') return refreshCursorUsageAll();
-    if (!activeWarmup || warmupClosed || (!probeTemplate && !anthropicUsageUrl)) return -1;
-    const fableModel = modelWeeklyModel();
-    const fableShaped = a => a.type === 'oauth' && fableModel !== undefined;
+    if (!activeWarmup || warmupClosed || (!hasProbeTemplate() && !anthropicUsageUrl)) return -1;
+    // Per account: the Fable model depends on the template it can use.
+    const fableModels = new Map(accountManager.accounts.map(a => [a, modelWeeklyModel(a)]));
+    const fableShaped = a => a.type === 'oauth' && fableModels.get(a) !== undefined;
     const targets = accountManager.accounts.filter(a =>
       (a.status !== 'error' || a.errorReason === 'subscription-disabled')
       && (a.inflight === 0 || fableShaped(a)) && !a._warming);
@@ -2129,17 +2214,32 @@ export function createProxyServer(accountManager, config, hooks = {}) {
       a.status !== 'error' || a.errorReason === 'subscription-disabled');
     // Renew both probe budgets — R is an explicit "measure everything now".
     const now = Date.now();
-    for (const a of alive) { a._partialProbes = 0; a._mwProbes = 0; }
-    const outcomes = await Promise.all(alive.map(async a => {
-      if (!fableShaped(a)) return warmupAccount(a, { force: true });
+    for (const a of alive) { a._partialProbes = 0; a._mwProbes = 0; delete a._probeOutcome; }
+    const outcomes = new Map(await Promise.all(alive.map(async a => {
+      if (!fableShaped(a)) return [a, await warmupAccount(a, { force: true })];
+      const fableModel = fableModels.get(a);
       a._mwProbeAt = now; // the timer's Fable pass then waits a full age
-      return await warmupAccount(a, { force: true, model: fableModel })
-        || (fableModel !== null && !busy.has(a) && warmupAccount(a, { force: true }));
-    }));
+      return [a, await warmupAccount(a, { force: true, model: fableModel })
+        || (fableModel !== null && !busy.has(a) && await warmupAccount(a, { force: true }))];
+    })));
     // Honest accounting: `targets` is what the user asked to refresh, `measured`
     // is what actually got fresh data — the TUI reports M/N, never a blanket
-    // "refreshed N" while probes silently skipped or failed.
-    return { targets: targets.length, measured: outcomes.filter(Boolean).length };
+    // "refreshed N" while probes silently skipped or failed — and `unmeasured`
+    // names the rest and why (also logged, one line).
+    const unmeasured = targets.filter(a => !outcomes.get(a)).map(a => ({
+      name: a.name,
+      reason: !outcomes.has(a) ? `error (${a.errorReason || 'token refresh failed'})`
+        : a._probeOutcome || 'not measured',
+    }));
+    if (unmeasured.length && !warmupClosed) {
+      console.error(`[TeamClaude] Quota re-measure: not measured — ${unmeasured
+        .map(u => `"${u.name}" (${u.reason})`).join(', ')}`);
+    }
+    return {
+      targets: targets.length,
+      measured: [...outcomes.values()].filter(Boolean).length,
+      unmeasured,
+    };
   }
 
   // The model a Fable-window (7d_*) probe sends: null = the template as
@@ -2147,10 +2247,11 @@ export function createProxyServer(accountManager, config, hooks = {}) {
   // with only the model swapped to the configured Fable probe model (real Fable
   // traffic still upgrades the template itself via commitProbeTemplate, after
   // which no swap is needed), undefined = no such probe (none committed, or
-  // the probe model is turned off).
-  function modelWeeklyModel() {
-    if (!probeTemplate) return undefined;
-    return probeTemplate._elicitsModelWeekly ? null : modelWeeklyProbeModel ?? undefined;
+  // the probe model is turned off). Per account: one refused the window
+  // template's model is measured with the other one, which brings no window.
+  function modelWeeklyModel(account) {
+    if (!hasProbeTemplate()) return undefined;
+    return probeTemplateFor(account)?._elicitsModelWeekly ? null : modelWeeklyProbeModel ?? undefined;
   }
 
   // Model-weekly (Fable) refresh: the 7d_oi window only arrives on Fable-tier
@@ -2168,24 +2269,26 @@ export function createProxyServer(accountManager, config, hooks = {}) {
   // and, like the idle re-measure, a token about to expire.
   async function topUpModelWeekly() {
     if (!activeWarmup || warmupClosed) return;
-    const model = modelWeeklyModel();
-    if (model === undefined) return;
     const now = Date.now();
+    // Per account: the template it can use decides whether the Fable probe is
+    // that template (null) or the swap (a string).
+    const models = new Map(accountManager.accounts.map(a => [a, modelWeeklyModel(a)]));
     // A full account is left for a later tick, not charged an attempt.
-    const targets = accountManager.accounts.filter(a =>
-      a.enabled !== false && a.status !== 'error' && !a._warming
+    const targets = accountManager.accounts.filter(a => models.get(a) !== undefined
+      && accountManager._keepsMeasured(a) && !a._warming
       && (a.inflight === 0 || accountManager._hasCapacity(a))
       && !(a.type === 'oauth' && isTokenExpiringSoon(a.expiresAt))
       && accountManager.needsModelWeekly(a, quotaMaxAgeMs, now));
     for (const a of targets) a._mwProbeAt = now;
     await Promise.all(targets.map(async a => {
+      const model = models.get(a);
       if (await warmupAccount(a, { force: true, model }) || !model || quotaMaxAgeMs <= 0) return;
       // The swapped probe measured nothing (5xx, a 429 without `rejected`, a
       // refused model, a timeout). The idle re-measure stood down for it this
       // tick and, paced by _remeasureAt, would stand down every tick it fails,
       // so 5h/7d would never refresh: send the template, under that pass's own
       // conditions (needsRemeasure minus the pacing this tick already set).
-      if (a.inflight === 0 && accountManager._isAvailable(a) && accountManager._fullyMeasured(a)
+      if (a.inflight === 0 && accountManager._keepsMeasured(a) && accountManager._fullyMeasured(a)
           && Date.now() - (a.quota.updatedAt || 0) >= quotaMaxAgeMs) {
         await warmupAccount(a, { force: true });
       }
@@ -2205,7 +2308,7 @@ export function createProxyServer(accountManager, config, hooks = {}) {
   // Unlike topUpModelWeekly this needs no window-eliciting template — any
   // accepted probe shape repopulates the unified windows.
   async function topUpPartialQuota() {
-    if (!activeWarmup || warmupClosed || !probeTemplate) return;
+    if (!activeWarmup || warmupClosed || !hasProbeTemplate()) return;
     const targets = accountManager.accounts.filter(a =>
       a.enabled !== false && a.status !== 'error' && a.inflight === 0 && !a._warming
       && accountManager.needsPartialRemeasure(a));
@@ -2235,7 +2338,7 @@ export function createProxyServer(accountManager, config, hooks = {}) {
   // on the timer, so when the Fable top-up probes the same account this tick,
   // its probe goes first and this one stands down (warmupAccount's _warming).
   async function remeasureStale() {
-    if (!activeWarmup || warmupClosed || !probeTemplate || quotaMaxAgeMs <= 0) return;
+    if (!activeWarmup || warmupClosed || !hasProbeTemplate() || quotaMaxAgeMs <= 0) return;
     const now = Date.now();
     const targets = accountManager.accounts.filter(a => !a._warming
       && !(a.type === 'oauth' && isTokenExpiringSoon(a.expiresAt))
@@ -2245,7 +2348,7 @@ export function createProxyServer(accountManager, config, hooks = {}) {
     // second Fable-shaped probe from topUpModelWeekly inside the same age.
     for (const a of targets) {
       a._remeasureAt = now;
-      if (probeTemplate._elicitsModelWeekly) a._mwProbeAt = now;
+      if (probeTemplateFor(a)?._elicitsModelWeekly) a._mwProbeAt = now;
     }
     await Promise.all(targets.map(a => warmupAccount(a, { force: true })));
   }
@@ -2255,7 +2358,7 @@ export function createProxyServer(accountManager, config, hooks = {}) {
   // probe must never revive revoked credentials. Each account is paced before
   // dispatch so overlapping timer/template triggers cannot duplicate probes.
   async function recheckSubscriptionDisabled() {
-    if (!activeWarmup || warmupClosed || !probeTemplate
+    if (!activeWarmup || warmupClosed || !hasProbeTemplate()
         || subscriptionRecheckIntervalMs <= 0) return;
     const now = Date.now();
     const targets = accountManager.accounts.filter(a =>
@@ -2278,7 +2381,7 @@ export function createProxyServer(accountManager, config, hooks = {}) {
   // Probe every currently-unmeasured idle account in parallel. Guarded so two
   // triggers (first-commit + the interval) can't run overlapping fan-outs.
   async function warmupUnmeasured() {
-    if (!activeWarmup || warmupClosed || !probeTemplate || warmupInFlight) return;
+    if (!activeWarmup || warmupClosed || !hasProbeTemplate() || warmupInFlight) return;
     warmupInFlight = true;
     try {
       await Promise.all(accountManager.warmupCandidates().map(a => warmupAccount(a)));
@@ -3048,8 +3151,7 @@ export function createProxyServer(accountManager, config, hooks = {}) {
             // promoted to the fleet warm-up template — that would replay a
             // third-party client's prompt across every account's probe.
             if (ctx.advisorToolIndex == null && ctx.byok !== true
-                && (!probeTemplate || probeTemplate._restored
-                  || (!probeTemplate._elicitsModelWeekly && ctx.sawModelWeekly))) {
+                && probeTemplateWanted(ctx.sawModelWeekly === true)) {
               const candidate = stageProbeTemplate(req, body);
               if (candidate) commitProbeTemplate(candidate, ctx.status, ctx.sawModelWeekly === true);
             }
@@ -3168,20 +3270,32 @@ export function createProxyServer(accountManager, config, hooks = {}) {
   // the snapshot (accounts read "measured"), no traffic flows, so forced
   // re-measure (TUI R) returns -1 until the first genuine request. Restoring
   // the last run's template closes that gap; it is marked `_restored` so the
-  // first freshly accepted shape replaces it (see commitProbeTemplate).
-  server.exportProbeTemplate = () => (probeTemplate ? { ...probeTemplate } : null);
+  // first freshly accepted shape of its kind replaces it (see
+  // commitProbeTemplate). One object: the window template (else the other)
+  // at the top level — what a snapshot held before the second slot, and what
+  // an older reader still uses — with the other one under `other`.
+  server.exportProbeTemplate = () => {
+    const [top, other] = windowTemplate ? [windowTemplate, plainTemplate] : [plainTemplate, null];
+    if (!top) return null;
+    return other ? { ...top, other: { ...other } } : { ...top };
+  };
+  const restoredTemplate = t => (t && typeof t === 'object' && typeof t.model === 'string' && t.model ? {
+    model: t.model,
+    version: typeof t.version === 'string' && t.version ? t.version : '2023-06-01',
+    beta: typeof t.beta === 'string' && t.beta ? t.beta : null,
+    system: t.system ?? null,
+    _elicitsModelWeekly: t._elicitsModelWeekly === true,
+    _restored: true,
+  } : null);
   server.importProbeTemplate = (t) => {
     // Never clobber live evidence: a committed-in-this-process template wins.
-    if (!activeWarmup || warmupClosed || probeTemplate) return false;
-    if (!t || typeof t !== 'object' || typeof t.model !== 'string' || !t.model) return false;
-    probeTemplate = {
-      model: t.model,
-      version: typeof t.version === 'string' && t.version ? t.version : '2023-06-01',
-      beta: typeof t.beta === 'string' && t.beta ? t.beta : null,
-      system: t.system ?? null,
-      _elicitsModelWeekly: t._elicitsModelWeekly === true,
-      _restored: true,
-    };
+    if (!activeWarmup || warmupClosed || hasProbeTemplate()) return false;
+    const top = restoredTemplate(t);
+    if (!top) return false;
+    for (const slot of [top, restoredTemplate(t.other)]) {
+      if (slot?._elicitsModelWeekly && !windowTemplate) windowTemplate = slot;
+      else if (slot && !slot._elicitsModelWeekly && !plainTemplate) plainTemplate = slot;
+    }
     setImmediate(() => { recheckSubscriptionDisabled(); });
     return true;
   };
