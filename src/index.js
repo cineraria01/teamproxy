@@ -1269,7 +1269,11 @@ async function superviseServerCommand() {
             .some(encoding => encoding.trim() && encoding.trim().toLowerCase() !== 'identity');
           const framer = streamRecovery && !encoded ? new SseFramer() : null;
           sseFramer = framer;
-          recoverySseTracker = recoveryIdentity && !encoded ? (framer || new SseFramer()) : null;
+          // A tracker of its own only needs terminal events: its raw scan holds no frame (a Codex
+          // response.created echoing instructions/tools could otherwise sit in it, up to 4 MiB per stream).
+          recoverySseTracker = recoveryIdentity && !encoded
+            ? (framer || Object.assign(new SseFramer(), { passthrough: true }))
+            : null;
           armStreamIdle(upstreamRes);
           upstreamRes.on('data', chunk => {
             armStreamIdle(upstreamRes);
