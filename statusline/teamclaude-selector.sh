@@ -55,7 +55,7 @@ import urllib.request
 port = 3456
 api_key = None
 try:
-    with open("'"$HOME"'/.config/teamclaude.json") as f:
+    with open(sys.argv[2] + "/.config/teamclaude.json") as f:
         proxy = json.load(f).get("proxy") or {}
         port = proxy.get("port") or 3456
         api_key = proxy.get("apiKey")
@@ -70,7 +70,7 @@ except OSError:
     accounts = []
 index = int(sys.argv[1]) - 1
 print(accounts[index].get("name", "") if 0 <= index < len(accounts) else "")
-' "$number" 2>/dev/null)
+' "$number" "$HOME" 2>/dev/null)
     fi
 
     if [ -z "$account" ]; then

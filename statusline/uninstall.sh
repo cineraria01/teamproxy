@@ -13,21 +13,36 @@ SETTINGS="$CLAUDE_DIR/settings.json"
 
 if [ -f "$SETTINGS" ]; then
   python3 - "$SETTINGS" "$SCRIPT_DEST" "$WRAPPER_DEST" "$CONFIG_DEST" <<'PY'
-import json, shutil, sys
+import datetime, json, os, shlex, shutil, sys
 
 settings_path, script_path, wrapper_path, config_path = sys.argv[1:]
+backup = settings_path + ".bak-" + datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+
+
+def is_ours(command):
+    # Same rule as install.sh: the same file under any spelling (link, ~, trailing slash, quoting).
+    if not isinstance(command, str) or not command.strip():
+        return False
+    try:
+        program = shlex.split(command)[0]
+    except (ValueError, IndexError):
+        return False
+    ours = {os.path.realpath(path) for path in (script_path, wrapper_path)}
+    return command in (script_path, wrapper_path) or os.path.realpath(os.path.expanduser(program)) in ours
+
+
 with open(settings_path) as f:
     settings = json.load(f)
 sl = settings.get("statusLine")
 command = sl.get("command") if isinstance(sl, dict) else None
-if command in (script_path, wrapper_path):
-    shutil.copy2(settings_path, settings_path + ".bak")
+if is_ours(command):
+    shutil.copy2(settings_path, backup)
     try:
         with open(config_path) as f:
             previous = json.load(f).get("previousStatusLine")
-    except (OSError, ValueError):
+    except (OSError, ValueError, AttributeError):
         previous = None
-    if previous is None:
+    if previous is None or is_ours(previous.get("command") if isinstance(previous, dict) else None):
         del settings["statusLine"]
         message = "statusLine removed"
     else:
@@ -36,7 +51,7 @@ if command in (script_path, wrapper_path):
     with open(settings_path, "w") as f:
         json.dump(settings, f, indent=2, ensure_ascii=False)
         f.write("\n")
-    print(f"{message} in {settings_path} (backup: .bak)")
+    print(f"{message} in {settings_path} (backup: {backup})")
 else:
     print("statusLine in settings.json is not ours; leaving it as-is")
 PY
@@ -51,7 +66,7 @@ fi
 for SHELL_RC in "${SHELL_RCS[@]}"; do
   [ -f "$SHELL_RC" ] || continue
   python3 - "$SHELL_RC" <<'PY'
-import shutil, sys
+import datetime, shutil, sys
 
 rc_path = sys.argv[1]
 begin = "# >>> teamclaude-statusline selector >>>"
@@ -62,7 +77,7 @@ start = content.find(begin)
 finish = content.find(end, start) if start >= 0 else -1
 if start >= 0 and finish >= 0:
     updated = (content[:start] + content[finish + len(end):]).rstrip() + "\n"
-    shutil.copy2(rc_path, rc_path + ".bak")
+    shutil.copy2(rc_path, rc_path + ".bak-" + datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f"))
     with open(rc_path, "w") as f:
         f.write(updated)
     print(f"numbered account selector removed from {rc_path}")

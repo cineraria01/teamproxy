@@ -82,30 +82,53 @@ fi
 
 # Preserve any existing status line, then register the combined wrapper.
 python3 - "$SETTINGS" "$SCRIPT_DEST" "$WRAPPER_DEST" "$CONFIG_DEST" <<'PY'
-import json, os, shutil, sys
+import datetime, json, os, shlex, shutil, sys
 
 settings_path, script_path, wrapper_path, config_path = sys.argv[1:]
+stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+
+
+def is_ours(command):
+    # Same file under any spelling (link, ~, trailing slash, quoting): saving our own wrapper as the
+    # "previous" status line made it re-run itself forever (same rule in statusline-wrapper.py, uninstall.sh).
+    if not isinstance(command, str) or not command.strip():
+        return False
+    try:
+        program = shlex.split(command)[0]
+    except (ValueError, IndexError):
+        return False
+    ours = {os.path.realpath(path) for path in (script_path, wrapper_path)}
+    return command in (script_path, wrapper_path) or os.path.realpath(os.path.expanduser(program)) in ours
+
+
 try:
     with open(settings_path) as f:
-        settings = json.load(f)
-    shutil.copy2(settings_path, settings_path + ".bak")
-    print(f"backed up settings to {settings_path}.bak")
+        original = f.read()
+    settings = json.loads(original)
 except FileNotFoundError:
-    settings = {}
+    original, settings = None, {}
 except ValueError:
     sys.exit(f"error: {settings_path} is not valid JSON; fix it and re-run")
 
+try:
+    with open(config_path) as f:
+        config = json.load(f)
+except (OSError, ValueError):
+    config = {}
+if not isinstance(config, dict):
+    config = {}
+loaded = dict(config)
+
 previous = settings.get("statusLine")
 previous_command = previous.get("command") if isinstance(previous, dict) else None
-if previous is not None and previous_command not in (script_path, wrapper_path):
-    config = {"previousStatusLine": previous}
+saved = config.get("previousStatusLine")
+if previous is not None and not is_ours(previous_command):
+    config["previousStatusLine"] = previous
     print("preserved existing statusLine; it will run before TeamClaude")
-elif os.path.exists(config_path):
-    config = None
-else:
-    config = {"previousStatusLine": None}
+elif "previousStatusLine" not in config or is_ours(saved.get("command") if isinstance(saved, dict) else None):
+    config["previousStatusLine"] = None
 
-if config is not None:
+if config != loaded or not os.path.exists(config_path):
     temporary = config_path + ".tmp"
     with open(temporary, "w") as f:
         json.dump(config, f, indent=2, ensure_ascii=False)
@@ -114,12 +137,17 @@ if config is not None:
 
 settings["statusLine"] = {
     "type": "command",
-    "command": wrapper_path,
+    # Claude Code runs this through a shell.
+    "command": shlex.quote(wrapper_path),
     "refreshInterval": 30,
 }
-with open(settings_path, "w") as f:
-    json.dump(settings, f, indent=2, ensure_ascii=False)
-    f.write("\n")
+updated = json.dumps(settings, indent=2, ensure_ascii=False) + "\n"
+if updated != original:
+    if original is not None:
+        shutil.copy2(settings_path, f"{settings_path}.bak-{stamp}")
+        print(f"backed up settings to {settings_path}.bak-{stamp}")
+    with open(settings_path, "w") as f:
+        f.write(updated)
 print(f"statusLine registered in {settings_path}")
 PY
 chmod 600 "$CONFIG_DEST"
@@ -140,7 +168,7 @@ fi
 
 if [ -n "$SHELL_RC" ]; then
   python3 - "$SHELL_RC" "$SELECTOR_DEST" <<'PY'
-import os, shlex, shutil, sys
+import datetime, os, shlex, shutil, sys
 
 rc_path, selector_path = sys.argv[1], sys.argv[2]
 begin = "# >>> teamclaude-statusline selector >>>"
@@ -166,7 +194,7 @@ base = content.rstrip()
 updated = (base + "\n\n" if base else "") + block + "\n"
 if updated != original:
     if os.path.exists(rc_path):
-        shutil.copy2(rc_path, rc_path + ".bak")
+        shutil.copy2(rc_path, rc_path + ".bak-" + datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f"))
     os.makedirs(os.path.dirname(rc_path) or ".", exist_ok=True)
     with open(rc_path, "w") as f:
         f.write(updated)

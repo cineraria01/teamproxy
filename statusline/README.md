@@ -78,7 +78,7 @@ cd teamproxy/statusline && ./install.sh
 설치 스크립트는:
 
 1. TeamClaude 상태줄과 호환용 래퍼를 `~/.claude/`에 복사하고
-2. 래퍼를 `~/.claude/settings.json`의 `statusLine`으로 등록합니다(먼저 `settings.json.bak`으로 백업). Orca 같은 기존 상태줄은 보존되어 TeamClaude 위에 함께 표시됩니다
+2. 래퍼를 `~/.claude/settings.json`의 `statusLine`으로 등록합니다(바뀔 때만, 먼저 `settings.json.bak-<시각>`으로 백업). Orca 같은 기존 상태줄은 보존되어 TeamClaude 위에 함께 표시됩니다
 3. 번호 계정 선택기를 설치하고 `~/.bashrc` 또는 `~/.zshrc`에서 불러오게 합니다(기존 alias·설정은 건드리지 않음)
 4. 유휴 계정의 쿼터가 최신으로 유지되도록 `teamclaude probe 300`을 켭니다 — 프로브는 사용량 엔드포인트를 읽기만 하며 **쿼터를 소모하지 않습니다** (`NO_PROBE=1`로 생략 가능)
 
@@ -239,7 +239,7 @@ cd teamproxy/statusline && ./install.sh
 The installer:
 
 1. copies the TeamClaude status line and its small compatibility wrapper to `~/.claude/`
-2. registers the wrapper as `statusLine` in `~/.claude/settings.json` (backing the file up to `settings.json.bak` first); an existing status line such as Orca is preserved and rendered before TeamClaude
+2. registers the wrapper as `statusLine` in `~/.claude/settings.json` (only when it changes, backing the file up to `settings.json.bak-<timestamp>` first); an existing status line such as Orca is preserved and rendered before TeamClaude
 3. installs the numbered account selector and sources it from `~/.bashrc` or `~/.zshrc` without removing existing aliases/settings; where the pool wrappers `teamcodex`/`teamgrok`/`teamagy`/`teamcursor` exist, it also routes `codex`/`grok`/`agy`/`cursor`/`cursor-agent` to them by the same rule (`update`/`login`/`logout` go to the real CLI)
 4. enables `teamclaude probe 300` so idle accounts' quota stays fresh — the probe only reads the usage endpoint and **does not spend quota** (skip with `NO_PROBE=1`)
 

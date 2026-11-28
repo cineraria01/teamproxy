@@ -21,6 +21,7 @@ printf '%s\n' '{"keep": true}' > "$TEST_HOME/.claude/settings.json"
 cat > "$TEST_BIN/teamclaude" <<'SH'
 #!/usr/bin/env bash
 if [ "${1:-}" = status ] && [ "${2:-}" = --json ]; then
+  [ -n "${TC_TEST_NO_STATUS:-}" ] && exit 1
   if [ -n "${TC_TEST_NO_ACCOUNTS:-}" ]; then
     printf '%s\n' '{"accounts":[]}'
   elif [ -n "${TC_TEST_ORDERED:-}" ]; then
@@ -67,6 +68,14 @@ with open(sys.argv[1]) as f:
 assert settings["keep"] is True
 assert settings["statusLine"]["command"].endswith("statusline-wrapper.py")
 PY
+# Backups carry a time stamp and an unchanged re-install writes nothing, so the one backup is the user's original.
+test ! -e "$TEST_HOME/.claude/settings.json.bak"
+backups=("$TEST_HOME/.claude/settings.json.bak-"*)
+test "${#backups[@]}" -eq 1
+test "$(cat "${backups[0]}")" = '{"keep": true}'
+rc_backups=("$TEST_HOME/.bashrc.bak-"*)
+test "${#rc_backups[@]}" -eq 1
+! grep -q 'teamclaude-statusline selector' "${rc_backups[0]}"
 
 selected=$(HOME="$TEST_HOME" PATH="$TEST_BIN:$PATH" \
   bash --noprofile --rcfile "$TEST_HOME/.bashrc" -ic 'claude 2 --continue' 2>/dev/null)
@@ -281,6 +290,12 @@ HOME="$TEST_HOME" SHELL=/bin/bash CLAUDE_DIR="$WEIRD_CLAUDE" \
   TEAMCLAUDE_SHELL_RC="$WEIRD_RC" NO_PROBE=1 PATH="$TEST_BIN:$PATH" \
   "$REPO_DIR/install.sh" >/dev/null
 bash -n "$WEIRD_RC"
+# Claude Code runs statusLine.command through a shell, so a path with spaces or quotes must still run.
+weird_cmd=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["statusLine"]["command"])' \
+  "$WEIRD_CLAUDE/settings.json")
+weird_out=$(printf '%s\n' '{"model":{"display_name":"Fable 5"}}' | HOME="$TEST_HOME" PATH="$TEST_BIN:$PATH" \
+  /bin/sh -c "$weird_cmd")
+grep -q '^Fable 5$' <<< "$weird_out"
 HOME="$TEST_HOME" CLAUDE_DIR="$WEIRD_CLAUDE" TEAMCLAUDE_SHELL_RC="$WEIRD_RC" \
   "$REPO_DIR/uninstall.sh" >/dev/null
 
@@ -298,3 +313,116 @@ ln -s "$(command -v python3)" "$NO_TC_BIN/python3"
 ! HOME="$NO_TC_HOME" SHELL=/bin/bash CLAUDE_DIR="$NO_TC_HOME/.claude" \
   NO_PROBE=1 PATH="$NO_TC_BIN" "$REPO_DIR/install.sh" >/dev/null 2>&1
 test ! -e "$NO_TC_HOME/.claude/settings.json"
+
+# A linked ~/.claude (dotfiles) reinstalled through its real path (what the self-updater passes) is still ours:
+# the wrapper must never be saved as the "previous" status line, which made it re-run itself forever.
+LINK_HOME="$TEST_DIR/link-home"
+mkdir -p "$LINK_HOME" "$TEST_DIR/dotfiles/claude"
+ln -s "$TEST_DIR/dotfiles/claude" "$LINK_HOME/.claude"
+REAL_CLAUDE="$(cd -P "$LINK_HOME/.claude" && pwd)"
+install_at() {
+  HOME="$LINK_HOME" SHELL=/bin/bash CLAUDE_DIR="$1" TEAMCLAUDE_SHELL_RC="$LINK_HOME/.bashrc" \
+    NO_PROBE=1 PATH="$TEST_BIN:$PATH" "$REPO_DIR/install.sh" >/dev/null
+}
+install_at "$LINK_HOME/.claude"
+install_at "$REAL_CLAUDE"
+install_at "$LINK_HOME/.claude/"
+python3 - "$REAL_CLAUDE/teamclaude-statusline-config.json" <<'PY'
+import json, sys
+
+assert json.load(open(sys.argv[1]))["previousStatusLine"] is None, open(sys.argv[1]).read()
+PY
+
+# A config already holding our own wrapper as "previous" is repaired by the next install, and other keys
+# (autoUpdate) survive a re-install that preserves a new status line.
+python3 - "$REAL_CLAUDE/teamclaude-statusline-config.json" "$LINK_HOME/.claude/statusline-wrapper.py" <<'PY'
+import json, sys
+
+json.dump({"previousStatusLine": {"type": "command", "command": sys.argv[2]}, "autoUpdate": True},
+          open(sys.argv[1], "w"))
+PY
+install_at "$REAL_CLAUDE"
+python3 - "$REAL_CLAUDE/teamclaude-statusline-config.json" <<'PY'
+import json, sys
+
+config = json.load(open(sys.argv[1]))
+assert config == {"previousStatusLine": None, "autoUpdate": True}, config
+PY
+python3 - "$REAL_CLAUDE/settings.json" <<'PY'
+import json, sys
+
+json.dump({"statusLine": {"type": "command", "command": "echo NEWMINE"}}, open(sys.argv[1], "w"))
+PY
+install_at "$REAL_CLAUDE"
+python3 - "$REAL_CLAUDE/teamclaude-statusline-config.json" <<'PY'
+import json, sys
+
+config = json.load(open(sys.argv[1]))
+assert config["autoUpdate"] is True and config["previousStatusLine"]["command"] == "echo NEWMINE", config
+PY
+
+# Last guard: a "previous" command that reaches the wrapper under any spelling runs once, never a chain.
+COUNT="$TEST_DIR/previous-count"
+python3 - "$REAL_CLAUDE/teamclaude-statusline-config.json" "$COUNT" "$LINK_HOME/.claude/statusline-wrapper.py" <<'PY'
+import json, shlex, sys
+
+config_path, count, wrapper = sys.argv[1:]
+# Bounded so an unfixed wrapper stops after five levels instead of forking forever.
+command = (f"printf x >> {shlex.quote(count)}; [ $(wc -c < {shlex.quote(count)}) -le 5 ] && "
+           f"exec /bin/sh -c {shlex.quote(shlex.quote(wrapper))}")
+json.dump({"previousStatusLine": {"type": "command", "command": command}}, open(config_path, "w"))
+PY
+nested=$(printf '%s\n' '{"model":{"display_name":"Fable 5"}}' | HOME="$LINK_HOME" PATH="$TEST_BIN:$PATH" \
+  "$LINK_HOME/.claude/statusline-wrapper.py")
+test "$(wc -c < "$COUNT" | tr -d ' ')" -eq 1
+test "$(grep -c '^Fable 5$' <<< "$nested")" -eq 1
+
+# Uninstall never restores our own wrapper (under another spelling) as the previous status line.
+python3 - "$REAL_CLAUDE/teamclaude-statusline-config.json" "$REAL_CLAUDE/statusline-wrapper.py" <<'PY'
+import json, shlex, sys
+
+json.dump({"previousStatusLine": {"type": "command", "command": shlex.quote(sys.argv[2])}}, open(sys.argv[1], "w"))
+PY
+HOME="$LINK_HOME" CLAUDE_DIR="$LINK_HOME/.claude" TEAMCLAUDE_SHELL_RC="$LINK_HOME/.bashrc" \
+  "$REPO_DIR/uninstall.sh" >/dev/null
+python3 - "$REAL_CLAUDE/settings.json" <<'PY'
+import json, sys
+
+settings = json.load(open(sys.argv[1]))
+assert "statusLine" not in settings, settings
+PY
+
+# The selector's proxy-endpoint fallback (no `status --json`) reads a HOME with spaces and quotes.
+WEIRD_HOME="$TEST_DIR/a b'\"c"
+PORT_FILE="$TEST_DIR/status-port"
+mkdir -p "$WEIRD_HOME/.config"
+python3 - "$PORT_FILE" <<'PY' &
+import http.server, json, os, socketserver, sys
+
+class Status(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = json.dumps({"accounts": [{"name": "one@example.com"}, {"name": "two@example.com"}]}).encode()
+        self.send_response(200)
+        self.send_header("content-type", "application/json")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+# Not HTTPServer: its bind runs socket.getfqdn(), which can stall for seconds on macOS.
+server = socketserver.TCPServer(("127.0.0.1", 0), Status)
+with open(sys.argv[1] + ".tmp", "w") as f:
+    f.write(str(server.server_address[1]))
+os.replace(sys.argv[1] + ".tmp", sys.argv[1])
+server.serve_forever()
+PY
+STATUS_PID=$!
+trap 'kill "$STATUS_PID" 2>/dev/null || true; rm -rf "$TEST_DIR"' EXIT
+for _ in $(seq 100); do [ -s "$PORT_FILE" ] && break; sleep 0.1; done
+printf '{"proxy":{"port":%s}}\n' "$(cat "$PORT_FILE")" > "$WEIRD_HOME/.config/teamclaude.json"
+fallback=$(HOME="$WEIRD_HOME" TC_TEST_NO_STATUS=1 PATH="$TEST_BIN:$PATH" \
+  bash -c ". '$REPO_DIR/teamclaude-selector.sh'; claude 2" 2>&1)
+kill "$STATUS_PID"
+wait "$STATUS_PID" 2>/dev/null || true
+grep -q 'PIN=two@example.com INDEX=2' <<< "$fallback"

@@ -5,7 +5,7 @@
 # the fork branch tip against the last installed commit and re-runs install.sh
 # only when they differ, so a normal day costs one `git ls-remote` and nothing
 # else. Every failure is silent — the status line must never be affected.
-# Opt out with {"autoUpdate": false} in ~/.claude/teamclaude-statusline-config.json.
+# Off by default; opt in with {"autoUpdate": true} in ~/.claude/teamclaude-statusline-config.json.
 #
 # The whole body lives in main() and the final line is `main "$@"; exit` so the
 # running copy is immune to install.sh overwriting this very file mid-run.
