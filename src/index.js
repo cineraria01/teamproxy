@@ -3046,7 +3046,7 @@ function isGeneralQuotaBlocked(account, threshold) {
 function topTierUnavailable(status, threshold, requestedModel) {
   const accounts = Array.isArray(status?.accounts) ? status.accounts : [];
   const candidates = accounts.filter(a =>
-    a.enabled !== false && !['disabled', 'error', 'exhausted', 'throttled'].includes(a.status));
+    a.enabled !== false && !['disabled', 'error', 'throttled'].includes(a.status));
   const available = candidates.filter(a => !isGeneralQuotaBlocked(a, threshold));
   if (!available.length) return true;
   const plainModel = stripContextSuffix(requestedModel);
