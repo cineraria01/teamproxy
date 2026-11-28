@@ -86,6 +86,7 @@ export async function rescueCmuxSessionsOnce({
   launchRecoveryWorkspace = defaultLaunchRecoveryWorkspace,
   claimRecovery = claimSessionOnce,
   trustedClaudePath = null,
+  log = message => console.error(message),
 }) {
   let store;
   try {
@@ -178,7 +179,12 @@ export async function rescueCmuxSessionsOnce({
       configPath,
       continueLastPrompt: !['ambiguous_connection', 'ambiguous_dispatch'].includes(finalFailureKind),
     });
-    if (!command) continue;
+    if (!command) {
+      // The launch does not change for this process, so it is said once per supervisor run.
+      attempted.add(key);
+      log(`[TeamClaude] Blocked Claude session ${key} is not rescued: its launch options cannot be carried over (an option this launcher does not know, or another session selector). Continue it by hand.`);
+      continue;
+    }
     try {
       if (!await claimRecovery(storePath, key)) {
         attempted.add(key);
@@ -216,7 +222,7 @@ export function createCmuxSessionRescuer({
       return Promise.resolve({ scanned: 0, candidates: 0, rescued: 0, failed: 0 });
     }
     if (scanPromise) return scanPromise;
-    scanPromise = rescueCmuxSessionsOnce({ ...options, attempted })
+    scanPromise = rescueCmuxSessionsOnce({ ...options, attempted, log })
       .then(result => {
         if (result.rescued > 0) {
           log(`[TeamClaude] Continued ${result.rescued} blocked Claude session(s) in new supervised cmux workspaces.`);

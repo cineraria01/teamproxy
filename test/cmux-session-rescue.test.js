@@ -233,6 +233,45 @@ test('a rescue keeps the session\'s own options, model and effort and drops its 
   ]);
 });
 
+test('a session whose launch argv names no session (cmux added the selector) is still rescued', async t => {
+  // The process guard accepts a running `<exe> --session-id <ID>` whose recorded launch argv is just what the user
+  // typed; the resume then names the session itself.
+  for (const launchArgv of [[], ['--model', 'claude-opus-5-5', '--effort', 'max']]) {
+    const fx = await fixture(t);
+    const args = await runRescueCommand(t, fx, [fx.executablePath, ...launchArgv]);
+    assert.deepEqual(args, [
+      '--permission-mode', 'default', '--resume', SESSION_ID, 'continue',
+      ...(launchArgv.length ? launchArgv : ['--model', 'claude-launch-model']),
+    ]);
+  }
+});
+
+test('a session whose options cannot be carried over is not rescued, once, with a log line', async t => {
+  const fx = await fixture(t);
+  const launched = [];
+  const logs = [];
+  const attempted = new Set();
+  for (let scan = 0; scan < 2; scan++) {
+    await rescueCmuxSessionsOnce({
+      storePath: fx.storePath,
+      transcriptRoot: fx.transcriptRoot,
+      nodePath: '/usr/local/bin/node',
+      scriptPath: '/opt/teamclaude/src/index.js',
+      attempted,
+      log: line => logs.push(line),
+      inspectProcess: async () => processInfo(fx, {
+        launchArgv: [fx.executablePath, '--session-id', SESSION_ID, '--brand-new-option', 'value-or-prompt'],
+      }),
+      launchRecoveryWorkspace: async request => {
+        launched.push(request);
+      },
+    });
+  }
+  assert.deepEqual(launched, []);
+  assert.equal(logs.length, 1);
+  assert.match(logs[0], new RegExp(`${SESSION_ID}.*not rescued`));
+});
+
 test('a session whose options cannot be carried over is not rescued', async t => {
   const fx = await fixture(t);
   const launched = [];
