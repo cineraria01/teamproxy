@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Self-updater for teamclaude-statusline.
 #
-# Spawned fully detached by statusline-wrapper.py at most once a day. Compares
+# Spawned fully detached by statusline-wrapper.mjs at most once a day. Compares
 # the fork branch tip against the last installed commit and re-runs install.sh
 # only when they differ, so a normal day costs one `git ls-remote` and nothing
 # else. Every failure is silent — the status line must never be affected.
@@ -43,7 +43,7 @@ main() {
   remote=$(git ls-remote "$REPO_URL" "refs/heads/$BRANCH" 2>/dev/null | cut -f1)
   if [ -z "$remote" ]; then
     remote=$(curl -fsSL -m 10 "https://api.github.com/repos/$REPO/commits/$BRANCH" 2>/dev/null \
-      | python3 -c 'import json,sys; print(json.load(sys.stdin)["sha"])' 2>/dev/null)
+      | node -e 'let s="";process.stdin.on("data",c=>s+=c).on("end",()=>console.log(JSON.parse(s).sha))' 2>/dev/null)
   fi
   [ -z "$remote" ] && return 0  # offline, rate-limited, etc. — try again tomorrow
 

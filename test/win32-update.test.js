@@ -127,7 +127,8 @@ test('a pool whose task has no running server is updated on disk but not started
 
 test('updateCommand --json (win32): after the clone moves, the ~/.claude status line copies follow origin/main', () => {
   // A clone of a fork that carries this repo's src/ plus status line assets v1, then v2 on origin; no pool task.
-  const ASSETS = ['statusline-teamclaude.py', 'statusline-wrapper.py', 'teamclaude-selector.sh', 'statusline-autoupdate.sh'];
+  // statusline/ files per version; the renderer (src/hud/render.js → teamclaude-render.mjs) is this repo's in both.
+  const ASSETS = ['statusline-teamclaude.mjs', 'statusline-wrapper.mjs', 'teamclaude-selector.sh', 'statusline-autoupdate.sh'];
   const dir = join(t.dir, 'cli');
   const [origin, work, clone, home] = ['origin.git', 'work', 'clone', 'home'].map(n => join(dir, n));
   mkdirSync(join(dir, 'fake', 'tasks'), { recursive: true });
@@ -149,6 +150,7 @@ test('updateCommand --json (win32): after the clone moves, the ~/.claude status 
   const claude = join(home, '.claude');
   mkdirSync(claude, { recursive: true });
   for (const n of ASSETS) writeFileSync(join(claude, n), `# ${n} v1\n`);
+  cpSync(fileURLToPath(new URL('../src/hud/render.js', import.meta.url)), join(claude, 'teamclaude-render.mjs'));
 
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(TEAMCLAUDE_|TEAMPROXY_|CLAUDE_DIR$|XDG_)/.test(k)));
   const r = spawnSync(process.execPath, [join(clone, 'src', 'index.js'), 'update', '--json'], {

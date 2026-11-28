@@ -140,13 +140,23 @@ async function freePort() {
   return port;
 }
 
-// The four status line copies statusline/install.sh puts in ~/.claude, per fork version.
-const STATUSLINE = ['statusline-teamclaude.py', 'statusline-wrapper.py', 'teamclaude-selector.sh', 'statusline-autoupdate.sh'];
-const statuslineFiles = v => Object.fromEntries(STATUSLINE.map(n => [`statusline/${n}`, `# ${n} ${v}\n`]));
+// The five status line copies statusline/install.sh puts in ~/.claude (installed name → repository path), per fork
+// version; and the Python pair installs before 2026-11-29 have.
+const STATUSLINE_FROM = {
+  'teamclaude-render.mjs': 'src/hud/render.js',
+  'statusline-teamclaude.mjs': 'statusline/statusline-teamclaude.mjs',
+  'statusline-wrapper.mjs': 'statusline/statusline-wrapper.mjs',
+  'teamclaude-selector.sh': 'statusline/teamclaude-selector.sh',
+  'statusline-autoupdate.sh': 'statusline/statusline-autoupdate.sh',
+};
+const STATUSLINE = Object.keys(STATUSLINE_FROM);
+const PYTHON_PAIR = ['statusline-teamclaude.py', 'statusline-wrapper.py'];
+const SHARED_MODE = new Set(['teamclaude-selector.sh', 'teamclaude-render.mjs']);
+const statuslineFiles = v => Object.fromEntries(STATUSLINE.map(n => [STATUSLINE_FROM[n], `# ${n} ${v}\n`]));
 /** A Claude config dir as install.sh left it at fork version `v`, plus the files update must not touch. */
 function installStatusline(dir, v) {
   mkdirSync(dir, { recursive: true });
-  for (const n of STATUSLINE) writeFileSync(join(dir, n), `# ${n} ${v}\n`, { mode: n === 'teamclaude-selector.sh' ? 0o644 : 0o755 });
+  for (const n of STATUSLINE) writeFileSync(join(dir, n), `# ${n} ${v}\n`, { mode: SHARED_MODE.has(n) ? 0o644 : 0o755 });
   writeFileSync(join(dir, 'settings.json'), '{\n  "statusLine": {"type": "command"}\n}\n');
   writeFileSync(join(dir, 'teamclaude-statusline-config.json'), '{"autoUpdate": false}\n');
 }
@@ -166,7 +176,9 @@ async function makeWorld({ installAt = 'A' } = {}) {
   c.A = commit(seed, {
     'src/teamclaude.js': fakeProxy({ version: 'A' }), 'src/index.js': '// A\n', 'src/hud/x.py': 'x = 1\n',
     'package.json': JSON.stringify({ name: 'teamcodex', version: '1.0.0' }), ...statuslineFiles('A'),
+    ...Object.fromEntries(PYTHON_PAIR.map(n => [`statusline/${n}`, `#!/bin/sh\necho OLD ${n}\n`])),
   }, 'A');
+  sh(seed, 'git', ['rm', '-q', ...PYTHON_PAIR.map(n => `statusline/${n}`)]); // gone from B on, known to the history
   c.B = commit(seed, { 'src/teamclaude.js': fakeProxy({ version: 'B' }), 'src/new.js': '// new in B\n', ...statuslineFiles('B') }, 'B');
   sh(seed, 'git', ['checkout', '-qb', 'broken']);
   c.C = commit(seed, { 'src/teamclaude.js': fakeProxy({ version: 'C', broken: true }) }, 'C');
@@ -520,9 +532,9 @@ test('update also brings the ~/.claude status line copies to the target commit, 
   assert.equal(result.installs[0].result, 'updated');
   assert.equal(result.statusline.result, 'updated');
   assert.deepEqual([...result.statusline.files].sort(), [...STATUSLINE].sort());
-  assert.deepEqual(statuslineVersions(dir), ['B', 'B', 'B', 'B']);
+  assert.deepEqual(statuslineVersions(dir), ['B', 'B', 'B', 'B', 'B']);
   for (const n of STATUSLINE) {
-    assert.equal(statSync(join(dir, n)).mode & 0o777, n === 'teamclaude-selector.sh' ? 0o644 : 0o755, n);
+    assert.equal(statSync(join(dir, n)).mode & 0o777, SHARED_MODE.has(n) ? 0o644 : 0o755, n);
     assert.equal(readdirSync(dir).filter(f => f.startsWith(`${n}.pre-`)).length, 1, `${n} backed up`);
   }
   assert.ok(!readdirSync(dir).some(f => f.includes('.new-')), 'staging renamed into place');
@@ -543,13 +555,13 @@ test('an up-to-date install still brings stale status line copies up (install.sh
   assert.equal(status, 0, stderr);
   assert.equal(result.installs[0].result, 'up_to_date');
   assert.equal(result.statusline.result, 'updated');
-  assert.deepEqual(statuslineVersions(dir), ['B', 'B', 'B', 'B']);
-  assert.deepEqual(statuslineVersions(other), ['A', 'A', 'A', 'A'], 'CLAUDE_CONFIG_DIR is not the status line folder');
+  assert.deepEqual(statuslineVersions(dir), ['B', 'B', 'B', 'B', 'B']);
+  assert.deepEqual(statuslineVersions(other), ['A', 'A', 'A', 'A', 'A'], 'CLAUDE_CONFIG_DIR is not the status line folder');
   assert.ok(!existsSync(join(w.home, '.claude')), 'the default dir is not created');
   ({ status, result } = await update(w, [], env));
   assert.equal(status, 0);
   assert.equal(result.statusline.result, 'up_to_date');
-  assert.equal(readdirSync(dir).filter(f => f.includes('.pre-')).length, 4, 'no new backups');
+  assert.equal(readdirSync(dir).filter(f => f.includes('.pre-')).length, 5, 'no new backups');
 });
 
 test('an asset the target commit lacks is left as is and the sha marker is not written', async () => {
@@ -561,7 +573,7 @@ test('an asset the target commit lacks is left as is and the sha marker is not w
   assert.equal(status, 0, stderr);
   assert.equal(result.statusline.result, 'updated');
   assert.deepEqual(result.statusline.skipped, ['statusline-autoupdate.sh']);
-  assert.deepEqual(statuslineVersions(dir), ['B', 'B', 'B', 'A']);
+  assert.deepEqual(statuslineVersions(dir), ['B', 'B', 'B', 'B', 'A']);
   assert.ok(!existsSync(join(dir, 'teamclaude-statusline-installed-sha')), 'marker would claim the old autoupdate.sh is N\'s');
 });
 
@@ -576,7 +588,7 @@ test('a hand-edited status line file is kept with one notice; the others update 
   assert.equal(result.ok, true);
   assert.deepEqual(result.statusline.local, ['teamclaude-selector.sh']);
   assert.equal(readFileSync(join(dir, 'teamclaude-selector.sh'), 'utf8'), '# my own selector\n');
-  assert.equal(readFileSync(join(dir, 'statusline-teamclaude.py'), 'utf8'), '# statusline-teamclaude.py B\n');
+  assert.equal(readFileSync(join(dir, 'statusline-teamclaude.mjs'), 'utf8'), '# statusline-teamclaude.mjs B\n');
   assert.equal(stderr.match(/손으로 고친/g)?.length, 1, stderr);
   assert.ok(!existsSync(join(dir, 'teamclaude-statusline-installed-sha')), 'not marked as the target while a file differs');
 });
@@ -596,7 +608,56 @@ test('no status line on the machine: update creates nothing; --dry-run changes n
   ({ status, result } = await update(w, ['--dry-run']));
   assert.equal(status, 0);
   assert.equal(result.statusline.result, 'dry_run');
-  assert.equal(result.statusline.files.length, 4);
+  assert.equal(result.statusline.files.length, 5);
   assert.deepEqual(readdirSync(dir).sort(), before);
-  assert.deepEqual(statuslineVersions(dir), ['A', 'A', 'A', 'A']);
+  assert.deepEqual(statuslineVersions(dir), ['A', 'A', 'A', 'A', 'A']);
+});
+
+test('an install still on the Python status line: update brings the Node files, then points settings.json at them; the next update removes the Python pair',
+  async () => {
+    const w = await makeWorld();
+    const dir = join(w.home, '.claude');
+    mkdirSync(dir, { recursive: true });
+    // What install.sh left before 2026-11-29 (the fork's own bytes) and its registered command.
+    for (const n of PYTHON_PAIR) writeFileSync(join(dir, n), `#!/bin/sh\necho OLD ${n}\n`, { mode: 0o755 });
+    for (const n of ['teamclaude-selector.sh', 'statusline-autoupdate.sh']) writeFileSync(join(dir, n), `# ${n} A\n`);
+    const settings = { theme: 'dark', statusLine: { type: 'command', command: `'${join(dir, 'statusline-wrapper.py')}'`, refreshInterval: 30 } };
+    writeFileSync(join(dir, 'settings.json'), JSON.stringify(settings, null, 2));
+    writeFileSync(join(dir, 'teamclaude-statusline-config.json'), '{"previousStatusLine": null}\n');
+    await startServer(w, w.claude);
+    let { status, result, stderr } = await update(w, ['--dry-run']);
+    assert.equal(status, 0, stderr);
+    assert.equal(result.statusline.settings, 'switched');
+    assert.match(readFileSync(join(dir, 'settings.json'), 'utf8'), /statusline-wrapper\.py/, 'dry run: settings unchanged');
+    ({ status, result, stderr } = await update(w, []));
+    assert.equal(status, 0, stderr);
+    assert.equal(result.statusline.settings, 'switched');
+    assert.deepEqual(statuslineVersions(dir), ['B', 'B', 'B', 'B', 'B']);
+    const after = JSON.parse(readFileSync(join(dir, 'settings.json'), 'utf8'));
+    assert.equal(after.theme, 'dark');
+    assert.equal(after.statusLine.refreshInterval, 30);
+    assert.match(after.statusLine.command, /^\S*node '?\S*statusline-wrapper\.mjs'?$/, after.statusLine.command);
+    assert.equal(readdirSync(dir).filter(f => f.startsWith('settings.json.bak-')).length, 1);
+    // A Claude Code started before the switch may still run the old command: the Python pair stays this time.
+    for (const n of PYTHON_PAIR) assert.ok(existsSync(join(dir, n)), n);
+    ({ status, result, stderr } = await update(w, []));
+    assert.equal(status, 0, stderr);
+    assert.deepEqual([...result.statusline.removed].sort(), [...PYTHON_PAIR].sort());
+    for (const n of PYTHON_PAIR) assert.ok(!existsSync(join(dir, n)), n);
+    assert.equal(JSON.parse(readFileSync(join(dir, 'settings.json'), 'utf8')).statusLine.command, after.statusLine.command);
+  });
+
+test('a hand-edited Python copy and someone else\'s status line command are left alone', async () => {
+  const w = await makeWorld();
+  const dir = join(w.home, '.claude');
+  installStatusline(dir, 'A');
+  writeFileSync(join(dir, 'statusline-wrapper.py'), '# my own python\n');
+  const theirs = { statusLine: { type: 'command', command: '/opt/other/statusline.sh' } };
+  writeFileSync(join(dir, 'settings.json'), JSON.stringify(theirs));
+  await startServer(w, w.claude);
+  const { status, result, stderr } = await update(w, []);
+  assert.equal(status, 0, stderr);
+  assert.equal(result.statusline.settings, undefined);
+  assert.equal(readFileSync(join(dir, 'settings.json'), 'utf8'), JSON.stringify(theirs));
+  assert.equal(readFileSync(join(dir, 'statusline-wrapper.py'), 'utf8'), '# my own python\n');
 });
