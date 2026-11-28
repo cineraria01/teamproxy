@@ -1445,7 +1445,7 @@ export function createProxyServer(accountManager, config, hooks = {}) {
             }
             console.log(`[TeamCursor] ${authRefused.size} accounts refused one request — request-scoped, not parking accounts`
               + `${restored.length ? ` (restored ${restored.join(', ')})` : ''}`);
-          } else if (account.status !== 'error') {
+          } else if (account.status !== 'error') { // another stream of this account may have parked it already
             const before = {
               status: account.status,
               errorReason: account.errorReason ?? null,
@@ -1458,10 +1458,11 @@ export function createProxyServer(accountManager, config, hooks = {}) {
               account._authParkSeq = seq; // ownership stamp for the rollback above
               authParks.push({ account, seq, ...before });
             }
-            if (canReplay) {
-              console.log(`[TeamCursor] "${account.name}" was refused (unauthenticated) — switching account`);
-              return failOver();
-            }
+          }
+          // Parked by this stream or by another one on the same account: either way try the next (`tried` bounds it).
+          if (!authCascade && canReplay) {
+            console.log(`[TeamCursor] "${account.name}" was refused (unauthenticated) — switching account`);
+            return failOver();
           }
         }
         commit();
