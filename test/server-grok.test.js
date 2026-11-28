@@ -407,3 +407,46 @@ test('reload re-reads every account tier from /v1/user?include=subscription', as
     await closeServer(upstream.server);
   }
 });
+
+test('GET / (a health check) is answered locally and never reaches the upstream with a pool token', async () => {
+  const upstream = await grokUpstream((call, res) => ok(res));
+  const { proxy, url } = await grokProxy([grokAccount('a')], upstream.url);
+  try {
+    const response = await send(url, '/');
+    assert.equal(response.status, 404);
+    assert.equal(upstream.calls.filter(call => call.url === '/').length, 0);
+    assert.equal((await send(url, '/v1/models')).status, 200, 'other paths still go upstream');
+  } finally {
+    await closeServer(proxy);
+    await closeServer(upstream.server);
+  }
+});
+
+test('a huge retry-after is capped at 7 days: the account is not parked for decades and /teamclaude/status still answers', async () => {
+  const upstream = await grokUpstream((call, res) => {
+    if (call.headers.authorization === 'Bearer tok-a') {
+      res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '1e13' });
+      res.end('{"error":"too many requests"}');
+      return;
+    }
+    ok(res, '{"served":"b"}');
+  });
+  const { manager, proxy, url } = await grokProxy([grokAccount('a'), grokAccount('b')], upstream.url);
+  try {
+    const before = Date.now();
+    const response = await send(url, '/v1/chat/completions', { method: 'POST', body: '{}' });
+    assert.equal(response.status, 200);
+    const a = manager.accounts[0];
+    assert.equal(a.status, 'throttled');
+    assert.ok(a.rateLimitedUntil - before <= 7 * 24 * HOUR + 5_000, `${a.rateLimitedUntil - before}`);
+    const status = await Promise.race([
+      send(url, '/teamclaude/status'),
+      new Promise(resolve => setTimeout(() => resolve({ status: 'timeout' }), 3_000).unref()),
+    ]);
+    assert.equal(status.status, 200);
+    assert.equal(JSON.parse(status.body.toString()).accounts.length, 2);
+  } finally {
+    await closeServer(proxy);
+    await closeServer(upstream.server);
+  }
+});

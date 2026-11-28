@@ -123,6 +123,36 @@ test('device login uses 5 s for a non-numeric interval and retries a network err
   }
 });
 
+test('device login waits at least 1 s for a zero or negative interval, and never past the deadline for a huge one', async () => {
+  for (const interval of [0, -3]) {
+    const auth = await fakeAuth([
+      [400, { error: 'authorization_pending' }],
+      [200, { access_token: ACCESS, refresh_token: 'rt-3' }],
+    ], { interval });
+    const sleeps = [];
+    try {
+      await loginGrokDevice({
+        deviceUrl: auth.deviceUrl, tokenUrl: auth.tokenUrl, open: () => {}, sleep: async ms => { sleeps.push(ms); },
+      });
+      assert.deepEqual(sleeps, [1000, 1000], `interval ${interval}`);
+    } finally {
+      auth.server.close();
+    }
+  }
+  const huge = await fakeAuth([[400, { error: 'authorization_pending' }]], { interval: 1e9, expires_in: 1800 });
+  let clock = 0;
+  const sleeps = [];
+  try {
+    await assert.rejects(loginGrokDevice({
+      deviceUrl: huge.deviceUrl, tokenUrl: huge.tokenUrl, open: () => {},
+      now: () => clock, sleep: async ms => { sleeps.push(ms); clock += ms; },
+    }), /timed out/);
+    assert.deepEqual(sleeps, [1800 * 1000]);
+  } finally {
+    huge.server.close();
+  }
+});
+
 test('refresh stores a rotated refresh token, keeps the old one when none comes back, and flags invalid_grant', async () => {
   const auth = await fakeAuth([
     [200, { access_token: ACCESS, refresh_token: 'rt-new', expires_in: 21600 }],
