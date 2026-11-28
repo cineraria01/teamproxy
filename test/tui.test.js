@@ -524,6 +524,29 @@ test('a pasted DELETE confirmation removes the account', () => {
   assert.deepEqual(am.accounts.map(a => a.name), ['a0']);
 });
 
+test('a paste or Alt+key outside the input line is not run as shortcuts (no quit, no saves)', () => {
+  const { tui, mutations } = makeTUI(['a0', 'a1']);
+  let quits = 0;
+  tui.onQuit = () => { quits++; };
+  tui.stop = () => {};
+  tui._onData('see the queue');
+  tui._onData('\x1bq');
+  assert.equal(quits, 0);
+  assert.equal(mutations.length, 0);
+  assert.equal(tui.mode, 'normal');
+});
+
+test('input line: what follows Enter in a pasted chunk is dropped, not run as shortcuts', () => {
+  const { tui } = makeTUI(['a0']);
+  let quits = 0, got = null;
+  tui.onQuit = () => { quits++; };
+  tui.stop = () => {};
+  tui.mode = 'input'; tui.inputBuf = ''; tui.inputCb = v => { got = v; };
+  tui._onData('sk-x\rq');
+  assert.equal(got, 'sk-x');
+  assert.equal(quits, 0);
+});
+
 test('keys that arrive together (two ↓) are each handled', () => {
   const { tui } = makeTUI(['a0', 'a1', 'a2']);
   tui._onData('\x1b[B\x1b[B');

@@ -348,10 +348,18 @@ export class TUI {
 
   // ── input handling ─────────────────────────────────
 
-  // A paste or keys that arrive together come in one chunk: handle each key in turn.
-  // A whole CSI sequence is one key (←/→ are ignored, not read as Esc + "[C").
+  // A paste or keys that arrive together come in one chunk. Only the input line
+  // takes it key by key; elsewhere only a run of arrows does, because a stray
+  // paste or Alt+q (Esc then q) would fire single-letter shortcuts — q stops the
+  // whole proxy, e/s save. A whole CSI sequence is one key (←/→ are ignored).
   _onData(chunk) {
-    for (const [d] of chunk.matchAll(/\x1b\[[0-9;]*[A-Za-z~]|\x1b|[^\x1b]/gsu)) this._onKey(d);
+    const keys = chunk.match(/\x1b\[[0-9;]*[A-Za-z~]|\x1b|[^\x1b]/gsu) || [];
+    if (this.mode !== 'input' && keys.length > 1 && !keys.every(k => k.startsWith('\x1b['))) return;
+    for (const d of keys) {
+      const typing = this.mode === 'input';
+      this._onKey(d);
+      if (typing && this.mode !== 'input') return; // submitted or cancelled: drop the rest of the paste
+    }
   }
 
   _onKey(d) {
