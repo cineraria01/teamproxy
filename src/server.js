@@ -383,6 +383,27 @@ export function resolveAnthropicUsageUrl(configured, upstream) {
   return null;
 }
 
+/**
+ * True for an origin-form request target ("/path?query"), the only shape the
+ * proxy glues onto an upstream base. Node's HTTP server also accepts "*",
+ * "*x/" and absolute-form targets; joined to the base they make a URL fetch
+ * refuses (ERR_INVALID_URL), which once parked every account as `send-failed`.
+ * "//..." is refused too: it is the rule `apiCommand` (index.js) already
+ * applies, where `new URL(path, base)` would read it as another host.
+ */
+export function isOriginFormTarget(target) {
+  return typeof target === 'string' && target.startsWith('/') && !target.startsWith('//');
+}
+
+function isBuildableUpstreamUrl(url) {
+  try {
+    const parsed = new URL(url);
+    return parsed.username === '' && parsed.password === '';
+  } catch {
+    return false;
+  }
+}
+
 /** Constant-time proxy-key check (a missing or differently sized key is simply a mismatch). */
 export function keyMatches(given, expected) {
   if (typeof given !== 'string' || typeof expected !== 'string') return false;
@@ -2312,6 +2333,15 @@ export function createProxyServer(accountManager, config, hooks = {}) {
   const server = http.createServer(async (req, res) => {
     let bodyDeadline = null;
     try {
+      // Before anything else may touch an account: only an origin-form target
+      // can be forwarded (see isOriginFormTarget).
+      if (!isOriginFormTarget(req.url)) {
+        rejectEarlyRequest(req, res, 400, { 'Content-Type': 'application/json' }, {
+          type: 'error',
+          error: { type: 'invalid_request_error', message: 'The request target must be a path starting with "/".' },
+        });
+        return;
+      }
       // Auth check — skip for localhost connections
       const clientKey = req.headers['x-api-key'];
       const authorization = req.headers.authorization;
@@ -5541,6 +5571,26 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
       } else if (!res.writableEnded) {
         // Legacy/codex mid-stream: only destroy a genuinely unfinished
         // response; destroying after streamResponse ended it can discard tail.
+        res.destroy();
+      }
+      return;
+    }
+
+    // fetch refuses to build a request from a URL that does not parse or that
+    // carries credentials. That URL is the upstream setting plus the request
+    // target, the same for every account, so it is never the account's fault:
+    // parking it (and failing over to park the next) would empty the pool.
+    if (!isBuildableUpstreamUrl(upstreamUrl)) {
+      ctx.status = isOriginFormTarget(req.url) ? 502 : 400;
+      if (!res.headersSent) {
+        res.writeHead(ctx.status, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          type: 'error',
+          error: ctx.status === 400
+            ? { type: 'invalid_request_error', message: 'The request target cannot be forwarded upstream.' }
+            : { type: 'proxy_error', message: 'The upstream URL setting cannot be used for this request.' },
+        }));
+      } else if (!res.writableEnded) {
         res.destroy();
       }
       return;
