@@ -11,7 +11,6 @@ import {
   removeQuotaTempFilesSync,
   renameWithRetry,
   renameWithRetrySync,
-  saveConfig,
   createTokenRefreshPersister,
   diskIsStaler,
   planOAuthImport,
@@ -210,6 +209,11 @@ test('stale TUI upsert does not revive an externally replaced or removed UUID', 
   assert.deepEqual(externallyRemoved.accounts, []);
 });
 
+test('config.js offers no write that skips re-reading the disk', async () => {
+  const configModule = await import('../src/config.js');
+  assert.equal('saveConfig' in configModule, false, 'every config write goes through atomicConfigUpdate');
+});
+
 test('config/quota writes are atomic: valid content, 0600, no temp leftovers', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'tc-cfg-'));
   const cfgPath = join(dir, 'teamclaude.json');
@@ -220,7 +224,10 @@ test('config/quota writes are atomic: valid content, 0600, no temp leftovers', a
     // an in-place write would truncate it before writing).
     await writeFile(cfgPath, JSON.stringify({ accounts: [{ name: 'old' }] }) + '\n', { mode: 0o600 });
 
-    await saveConfig({ proxy: { port: 1 }, accounts: [{ name: 'A', type: 'apikey', apiKey: 'a' }] });
+    await atomicConfigUpdate(config => {
+      config.proxy = { port: 1 };
+      config.accounts = [{ name: 'A', type: 'apikey', apiKey: 'a' }];
+    });
     const cfg = JSON.parse(await readFile(cfgPath, 'utf8'));
     assert.equal(cfg.accounts[0].name, 'A');
     // Windows has no POSIX mode bits (the profile ACL keeps it private there).
@@ -275,8 +282,8 @@ test('atomic config and quota renames fsync their parent directory', async () =>
         return originalFsyncSync(fd);
       };
       syncBuiltinESMExports();
-      const { saveConfig, writeQuotaCacheSync } = await import(${JSON.stringify(moduleUrl)});
-      await saveConfig({ accounts: [{ name: 'A', type: 'apikey', apiKey: 'masked' }] });
+      const { atomicConfigUpdate, writeQuotaCacheSync } = await import(${JSON.stringify(moduleUrl)});
+      await atomicConfigUpdate(config => { config.accounts = [{ name: 'A', type: 'apikey', apiKey: 'masked' }]; });
       writeQuotaCacheSync({ savedAt: 1, accounts: [] });
       process.stdout.write(JSON.stringify({ asyncDirectorySyncs, syncDirectorySyncs }));
     `;
