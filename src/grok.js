@@ -164,11 +164,12 @@ export async function loginGrokDevice({
     open(url);
   }
   const interval = Number(device.interval);
-  let intervalMs = (Number.isFinite(interval) ? Math.max(0, interval) : 5) * 1000;
+  let intervalMs = (Number.isFinite(interval) ? Math.max(1, interval) : 5) * 1000;
   const deadline = now() + (Number(device.expires_in) || 1800) * 1000;
   for (;;) {
     if (now() >= deadline) throw new Error('xAI device login timed out (expired_token)');
-    await sleep(intervalMs);
+    // Never past the deadline: a huge interval would overflow setTimeout into a 1 ms busy poll.
+    await sleep(Math.min(intervalMs, deadline - now()));
     let poll;
     try {
       poll = await postForm(tokenUrl || GROK_TOKEN_URL, {
