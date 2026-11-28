@@ -114,7 +114,7 @@ import {
   BAD_SAVED_TOKEN, approveClaudeApiKey, claudeGlobalConfigPath, clientChildEnv, clientCommand, clientOf, remoteUseCommand, validToken,
 } from './remote-client.js';
 import { hasProcessTools, serviceLifecycle, serviceStart, unverifiedServerHint, updateCommand } from './platform.js';
-import { quiesce } from './update.js';
+import { RESTART_TIMEOUT_MS, quiesce } from './update.js';
 import {
   SERVE_HEADERS, applyAccountAction, failureDelayMs, isCrossSite, isLoopbackHost, isServeRequest, isTeamproxyPath, newRemoteToken, parsePriority, presentedKeys,
   remotePort, remoteVerdict, selfFromStatus, serveArgs, serveState, tailscaleBin, tiedWith, tokenMatches,
@@ -2302,11 +2302,18 @@ async function ensureProxyRunning(config, maxWaitMs = 15_000, serverArgs = ['ser
   const running = await findRunningServer(config);
   if (running) return running;
 
-  console.error('[TeamClaude] Proxy is not running; starting it automatically.');
   let launchError = null;
   let daemon = null;
-  // A pool the platform runs as a service (src/platform.js: the Windows scheduled task) is started through it.
-  if (!serviceStart(cliName(config))) {
+  // A pool the platform runs as a service or under a supervisor (src/platform.js: the Windows scheduled task, a
+  // systemd user unit, a launchd job) is started through it and only waited for: a server spawned here would sit
+  // outside the supervisor and make its next start fail (2026-11-28: 3,778 launchd restarts in 11 hours).
+  const viaService = serviceStart(cliName(config), getConfigPath());
+  console.error(viaService
+    ? '[TeamClaude] Proxy is not running; waiting for its supervisor to start it.'
+    : '[TeamClaude] Proxy is not running; starting it automatically.');
+  if (viaService) {
+    maxWaitMs = Math.max(maxWaitMs, RESTART_TIMEOUT_MS); // launchd waits out its 10 s throttle, then a cold start
+  } else {
     const daemonEnv = { ...process.env };
     delete daemonEnv[SUPERVISED_WORKER_ENV];
     delete daemonEnv[SUPERVISOR_PID_ENV];
@@ -2333,7 +2340,9 @@ async function ensureProxyRunning(config, maxWaitMs = 15_000, serverArgs = ['ser
 
   if (daemon && daemon.exitCode === null && daemon.signalCode === null) daemon.kill('SIGTERM');
   const detail = launchError ? `: ${launchError.message}` : '';
-  throw new Error(`Proxy failed to start${detail}. Run "teamcodex server" to inspect the startup error.`);
+  throw new Error(viaService
+    ? `Proxy did not come up through its supervisor within ${Math.round(boundedWaitMs / 1000)} s. Check it with "${cliName(config)} status".`
+    : `Proxy failed to start${detail}. Run "${cliName(config)} server" to inspect the startup error.`);
 }
 
 async function waitForClaudeProxyRecovery(config) {
@@ -2400,6 +2409,8 @@ async function stopRunningServer() {
   if (!sameProcessIdentity(found.identity, readProcessIdentity(pid))) {
     return { stopped: false, reason: 'unverified-lifecycle', pid, port };
   }
+  const quiet = await quiesceRunningServer();
+  if (!quiet.ok) console.error(`[${cliName(config)}] ${quiet.active} request(s) still in flight after 15 s; stopping anyway.`);
 
   try {
     process.kill(pid, 'SIGTERM');
@@ -2440,18 +2451,27 @@ function exitWithUnverifiedServerHint(r, verb) {
   process.exit(1);
 }
 
-// A pool the platform runs as a service (src/platform.js: the Windows scheduled task) stops and restarts through
-// it, and the command ends there. Returns only when there is no such service.
+// Idle + drain the running server first, as `update` does (bounded: 15 s), so a stop or restart does not cut
+// streams mid-response.
+async function quiesceRunningServer() {
+  const config = (await loadConfig()) ?? {};
+  const state = await readServerState();
+  const pool = { config, port: state?.port ?? config.proxy?.port, lifecycleId: state?.lifecycle?.id ?? null };
+  return quiesce([pool], Date.now() + 15_000, 1000);
+}
+
+// A pool the platform runs as a service or under a supervisor (src/platform.js: the Windows scheduled task, a
+// systemd user unit, launchd + the hc terminal) stops and restarts through it, and the command ends there — never
+// serving from the calling terminal. Returns only when there is no such service.
 async function exitThroughService(verb) {
   const isUp = async () => probeServer((await loadConfig())?.proxy?.port, 1000);
-  // The service stop is hard (no SIGTERM), so idle + drain first, as `update` does (bounded: 15 s).
-  const drain = async () => {
-    const config = (await loadConfig()) ?? {};
-    const state = await readServerState();
-    const pool = { config, port: config.proxy?.port, lifecycleId: state?.lifecycle?.id ?? null };
-    return quiesce([pool], Date.now() + 15_000, 1000);
+  const livePid = async () => {
+    const config = await loadConfig();
+    return config ? (await findRunningServer(config))?.pid ?? null : null;
   };
-  const failure = await serviceLifecycle(verb, { cli: cliName(), isUp, quiesce: drain });
+  const failure = await serviceLifecycle(verb, {
+    cli: cliName(), configPath: getConfigPath(), isUp, livePid, quiesce: quiesceRunningServer,
+  });
   if (failure === null) return;
   if (failure) console.error(`[${cliName()}] ${failure}`);
   process.exit(failure ? 1 : 0);

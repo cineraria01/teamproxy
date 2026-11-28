@@ -12,9 +12,8 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const CLI = fileURLToPath(new URL('../src/teamclaude.js', import.meta.url));
-// Linux accepts only a systemd user unit; macOS the launchd-supervised hc terminal <pool>-proxy.
-const SYSTEMD = process.platform === 'darwin' ? '0' : '1';
-const HC_LIVE = process.platform === 'darwin' ? '1' : '0';
+// Linux accepts only a systemd user unit; macOS the launchd-supervised hc terminal <pool>-proxy. Every test runs
+// on any OS: TEAMPROXY_APP_PLATFORM (src/platform.js, node --test only) picks the branch, macOS by default here.
 const worlds = [];
 after(() => {
   for (const w of worlds) {
@@ -109,6 +108,7 @@ if (args[0] === 'get') {
 const FAKE_SYSTEMCTL = `#!/usr/bin/env node
 const args = process.argv.slice(2);
 if (args.includes('is-active')) process.exit(process.env.FAKE_SYSTEMD === '1' ? 0 : 3);
+if (args.includes('is-enabled')) process.exit(process.env.FAKE_SYSTEMD === '1' ? 0 : 1);
 if (args.includes('restart')) require('./restart.js');
 `;
 const FAKE_LAUNCHCTL = `#!/bin/sh
@@ -241,7 +241,7 @@ async function startServer(w, installDir, configPath = w.config) {
 function update(w, args, extraEnv = {}, onStderr = () => {}) {
   const env = {
     ...process.env, HOME: w.home, PATH: `${w.bin}:${process.env.PATH}`, TEAMCLAUDE_CONFIG: w.config,
-    FAKE_LOG: w.log, FAKE_SYSTEMD: SYSTEMD, FAKE_HC_LIVE: HC_LIVE, TEAMPROXY_UPDATE_POLL_MS: '100', TEAMPROXY_UPDATE_URL: w.origin, ...extraEnv,
+    FAKE_LOG: w.log, FAKE_SYSTEMD: '0', FAKE_HC_LIVE: '1', TEAMPROXY_APP_PLATFORM: 'darwin', TEAMPROXY_UPDATE_POLL_MS: '100', TEAMPROXY_UPDATE_URL: w.origin, ...extraEnv,
   };
   for (const k of ['XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'TEAMCLAUDE_PROVIDER', 'TEAMCLAUDE_SESSION_SUPERVISED', 'CLAUDE_DIR', 'CLAUDE_CONFIG_DIR']) if (!(k in extraEnv)) delete env[k];
   for (const [k, v] of Object.entries(env)) if (v === undefined) delete env[k];
@@ -421,7 +421,22 @@ test('a live lock blocks a second update; a dead one is taken over', async () =>
   assert.ok(!existsSync(lock));
 });
 
-test('macOS: a launchd-supervised hc terminal <pool>-proxy is restarted with hc kill, not tmux', { skip: process.platform !== 'darwin' }, async () => {
+test('Linux: a systemd user unit is restarted with systemctl --user restart; launchd and hc are never asked', async () => {
+  const w = await makeWorld();
+  await startServer(w, w.claude);
+  const { status, result, stderr } = await update(w, [], { TEAMPROXY_APP_PLATFORM: 'linux', FAKE_SYSTEMD: '1' });
+  assert.equal(status, 0, stderr);
+  assert.equal(result.installs[0].result, 'updated');
+  assert.match(stderr, /systemctl --user restart teamclaude/);
+  assert.doesNotMatch(readFileSync(w.log, 'utf8'), /^hc /m);
+  assert.equal(await liveVersion(w), 'B');
+  const w2 = await makeWorld();
+  await startServer(w2, w2.claude);
+  const none = await update(w2, ['--dry-run'], { TEAMPROXY_APP_PLATFORM: 'linux', FAKE_SYSTEMD: '0' });
+  assert.equal(none.result.installs[0].result, 'no_restart_method', 'Linux never takes the launchd branch');
+});
+
+test('macOS: a launchd-supervised hc terminal <pool>-proxy is restarted with hc kill, not tmux', async () => {
   const w = await makeWorld();
   await startServer(w, w.claude);
   const { status, result, stderr } = await update(w, []);
@@ -433,7 +448,7 @@ test('macOS: a launchd-supervised hc terminal <pool>-proxy is restarted with hc 
   assert.equal(await liveVersion(w), 'B');
 });
 
-test('macOS: a launchd label not ending in .<pool> is found by its teamproxy-hc-server <pool> process (server-150)', { skip: process.platform !== 'darwin' }, async () => {
+test('macOS: a launchd label not ending in .<pool> is found by its teamproxy-hc-server <pool> process (server-150)', async () => {
   const w = await makeWorld();
   await startServer(w, w.claude);
   const env = { FAKE_LAUNCHD_LABEL: 'com.teamclaude.server', FAKE_LAUNCHD_COMMAND: '/bin/sh /Users/x/.local/bin/teamproxy-hc-server teamclaude' };
@@ -447,7 +462,7 @@ test('macOS: a launchd label not ending in .<pool> is found by its teamproxy-hc-
   assert.equal(other.result.installs[0].result, 'no_restart_method');
 });
 
-test('macOS: a server outside the hc terminal is not supervised: stop before changing anything', { skip: process.platform !== 'darwin' }, async () => {
+test('macOS: a server outside the hc terminal is not supervised: stop before changing anything', async () => {
   const w = await makeWorld();
   await startServer(w, w.claude);
   const { status, result } = await update(w, [], { FAKE_HC_ELSEWHERE: 'always' });
@@ -457,7 +472,7 @@ test('macOS: a server outside the hc terminal is not supervised: stop before cha
   assert.doesNotMatch(existsSync(w.log) ? readFileSync(w.log, 'utf8') : '', /^hc kill /m, 'the unrelated terminal is left alone');
 });
 
-test('macOS: a new server that is not the hc terminal\'s after the restart is a failed restart, not an update', { skip: process.platform !== 'darwin' }, async () => {
+test('macOS: a new server that is not the hc terminal\'s after the restart is a failed restart, not an update', async () => {
   const w = await makeWorld();
   await startServer(w, w.claude);
   const { status, result, stderr } = await update(w, [], { FAKE_HC_ELSEWHERE: 'after-kill' });
@@ -466,7 +481,7 @@ test('macOS: a new server that is not the hc terminal\'s after the restart is a 
   assert.match(result.installs[0].failure ?? '', /teamclaude-proxy/);
 });
 
-test('macOS: without the hc terminal an old tmux session is not a supervisor any more (tmux removed 2026-11-13)', { skip: process.platform !== 'darwin' }, async () => {
+test('macOS: without the hc terminal an old tmux session is not a supervisor any more (tmux removed 2026-11-13)', async () => {
   const w = await makeWorld();
   await startServer(w, w.claude);
   const { status, result } = await update(w, [], { FAKE_HC_LIVE: '0' });

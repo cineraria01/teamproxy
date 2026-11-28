@@ -17,7 +17,6 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
 const CLI = fileURLToPath(new URL('../src/index.js', import.meta.url));
-const DARWIN = process.platform === 'darwin';
 
 // Every server a test started (or the code under test started) is killed at the end, by its exact pid.
 const pids = new Set();
@@ -116,7 +115,9 @@ async function makeWorld({ accounts, proxy = {}, extra = {} } = {}) {
 function envFor(w, extra = {}) {
   const env = {
     ...process.env, HOME: w.home, PATH: `${w.bin}:${process.env.PATH}`, TEAMCLAUDE_CONFIG: w.config,
-    FAKE_LOG: w.log, FAKE_CLI: CLI, FAKE_HC_LIVE: '0', FAKE_SYSTEMD: '0', FAKE_NO_LAUNCHD: '1', ...extra,
+    FAKE_LOG: w.log, FAKE_CLI: CLI, FAKE_HC_LIVE: '0', FAKE_SYSTEMD: '0', FAKE_NO_LAUNCHD: '1',
+    // src/platform.js (node --test only): systemd scenarios take the Linux branch, the rest macOS, on any OS.
+    TEAMPROXY_APP_PLATFORM: extra.FAKE_SYSTEMD === '1' ? 'linux' : 'darwin', ...extra,
   };
   for (const k of ['XDG_CONFIG_HOME', 'TEAMCLAUDE_PROVIDER', 'TEAMCLAUDE_SESSION_SUPERVISED', 'TEAMCLAUDE_HUD',
     'TMUX', 'TMUX_PANE', 'HC_TERMINAL_ID', 'TEAMCLAUDE_SUPERVISED_WORKER', 'TEAMCLAUDE_SUPERVISOR_PID']) {
@@ -202,66 +203,77 @@ test('restart under a systemd user unit restarts the unit instead of serving fro
   await restartThroughSupervisor(t, { FAKE_SYSTEMD: '1' }, /^systemctl --user restart teamclaude$/m);
 });
 
-if (DARWIN) {
-  test('restart under launchd + hc terminal ends that terminal instead of serving from the calling terminal', async t => {
-    await restartThroughSupervisor(t, { FAKE_HC_LIVE: '1', FAKE_NO_LAUNCHD: undefined }, /^hc kill teamclaude-proxy$/m);
-  });
+test('restart under launchd + hc terminal ends that terminal instead of serving from the calling terminal', async t => {
+  await restartThroughSupervisor(t, { FAKE_HC_LIVE: '1', FAKE_NO_LAUNCHD: undefined }, /^hc kill teamclaude-proxy$/m);
+});
 
-  test('launchd supervisor labels: …<pool>, com.local.<pool>, com.cineraria.<pool>, and com.teamclaude.server running teamproxy-hc-server', async t => {
-    for (const label of ['com.hyeongsu.teamclaude', 'com.local.teamclaude', 'com.cineraria.teamclaude']) {
-      await t.test(label, () => restartThroughSupervisor(t, { FAKE_HC_LIVE: '1', FAKE_NO_LAUNCHD: undefined, FAKE_LAUNCHD_LABEL: label }, /^hc kill teamclaude-proxy$/m));
-    }
-    await t.test('com.teamclaude.server (mini-m1)', () => restartThroughSupervisor(t, {
-      FAKE_HC_LIVE: '1', FAKE_NO_LAUNCHD: undefined, FAKE_LAUNCHD_LABEL: 'com.teamclaude.server',
-      FAKE_LAUNCHD_COMMAND: '/bin/sh /Users/x/.local/bin/teamproxy-hc-server teamclaude',
-    }, /^hc kill teamclaude-proxy$/m));
-  });
+test('launchd supervisor labels: …<pool>, com.local.<pool>, com.cineraria.<pool>, and com.teamclaude.server running teamproxy-hc-server', async t => {
+  for (const label of ['com.hyeongsu.teamclaude', 'com.local.teamclaude', 'com.cineraria.teamclaude']) {
+    await t.test(label, () => restartThroughSupervisor(t, { FAKE_HC_LIVE: '1', FAKE_NO_LAUNCHD: undefined, FAKE_LAUNCHD_LABEL: label }, /^hc kill teamclaude-proxy$/m));
+  }
+  await t.test('com.teamclaude.server (mini-m1)', () => restartThroughSupervisor(t, {
+    FAKE_HC_LIVE: '1', FAKE_NO_LAUNCHD: undefined, FAKE_LAUNCHD_LABEL: 'com.teamclaude.server',
+    FAKE_LAUNCHD_COMMAND: '/bin/sh /Users/x/.local/bin/teamproxy-hc-server teamclaude',
+  }, /^hc kill teamclaude-proxy$/m));
+});
 
-  test('a live hc terminal whose process is not the server on the port is not this server\'s supervisor', async () => {
-    const w = await makeWorld();
-    // The terminal is live but its process is pid 1's look-alike: the port is held by a server started by hand.
-    const env = envFor(w, { FAKE_HC_LIVE: '1', FAKE_NO_LAUNCHD: undefined });
-    const s = await startServer(w, env);
-    writeFileSync(join(w.bin, 'hc'), FAKE_HC.replace('let pid = null;', 'let pid = 1; return console.log(JSON.stringify({ state: \'live\', pid, foreground: { pid } }));'));
-    const r = cli(w, ['restart'], env, 30000);
-    const fresh = await waitFor(async () => {
-      const st = readState(w);
-      return st && st.pid !== s.child.pid && await up(w.port) ? st : null;
-    }, 25000, 'restarted in place');
-    trackSpawned(w);
-    try { process.kill(fresh.pid, 'SIGTERM'); } catch { /* gone */ }
-    await r;
-    assert.doesNotMatch(logText(w), /^hc kill /m, 'the unrelated terminal is left alone');
-  });
+test('a live hc terminal whose process is not the server on the port is not this server\'s supervisor', async () => {
+  const w = await makeWorld();
+  // The terminal is live but its process is pid 1's look-alike: the port is held by a server started by hand.
+  const env = envFor(w, { FAKE_HC_LIVE: '1', FAKE_NO_LAUNCHD: undefined });
+  const s = await startServer(w, env);
+  writeFileSync(join(w.bin, 'hc'), FAKE_HC.replace('let pid = null;', 'let pid = 1; return console.log(JSON.stringify({ state: \'live\', pid, foreground: { pid } }));'));
+  const r = cli(w, ['restart'], env, 30000);
+  const fresh = await waitFor(async () => {
+    const st = readState(w);
+    return st && st.pid !== s.child.pid && await up(w.port) ? st : null;
+  }, 25000, 'restarted in place');
+  trackSpawned(w);
+  try { process.kill(fresh.pid, 'SIGTERM'); } catch { /* gone */ }
+  await r;
+  assert.doesNotMatch(logText(w), /^hc kill /m, 'the unrelated terminal is left alone');
+});
 
-  test('stop under launchd says the supervisor owns the pool and how to turn it off, and leaves it running', async () => {
-    const w = await makeWorld();
-    const env = envFor(w, { FAKE_HC_LIVE: '1', FAKE_NO_LAUNCHD: undefined });
-    const s = await startServer(w, env);
-    const r = await cli(w, ['stop'], env);
-    assert.equal(r.status, 1, r.stdout + r.stderr);
-    assert.match(r.stderr, /launchctl bootout gui\/\d+\/com\.hyeongsu\.teamclaude/);
-    assert.equal(logText(w), '', 'no restart was triggered');
-    assert.equal(s.child.exitCode, null);
-    assert.ok(await up(w.port));
-  });
+test('stop under launchd says the supervisor owns the pool and how to turn it off, and leaves it running', async () => {
+  const w = await makeWorld();
+  const env = envFor(w, { FAKE_HC_LIVE: '1', FAKE_NO_LAUNCHD: undefined });
+  const s = await startServer(w, env);
+  const r = await cli(w, ['stop'], env);
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.match(r.stderr, /launchctl bootout gui\/\d+\/com\.hyeongsu\.teamclaude/);
+  assert.equal(logText(w), '', 'no restart was triggered');
+  assert.equal(s.child.exitCode, null);
+  assert.ok(await up(w.port));
+});
 
-  test('run during the launchd gap waits for the supervisor instead of starting a server outside it', async () => {
-    const w = await makeWorld();
-    // Between runs: the job is loaded (pid "-"), its hc terminal is gone, nothing listens.
-    const env = envFor(w, { FAKE_NO_LAUNCHD: undefined, FAKE_LAUNCHD_PID: '-' });
-    const running = cli(w, ['run', '--', '-p', 'hi'], env, 60000);
-    await delay(1500);
-    trackSpawned(w);
-    const supervised = await startServer(w, env).catch(err => ({ err }));
-    const r = await running;
-    trackSpawned(w);
-    assert.ifError(supervised.err);
-    assert.equal(r.status, 0, r.stdout + r.stderr);
-    assert.equal(readState(w)?.pid, supervised.child.pid, 'the port belongs to the supervisor\'s server');
-    assert.equal(supervised.child.exitCode, null);
-  });
-}
+test('run during the launchd gap waits for the supervisor instead of starting a server outside it', async () => {
+  const w = await makeWorld();
+  // Between runs: the job is loaded (pid "-"), its hc terminal is gone, nothing listens.
+  const env = envFor(w, { FAKE_NO_LAUNCHD: undefined, FAKE_LAUNCHD_PID: '-' });
+  const running = cli(w, ['run', '--', '-p', 'hi'], env, 60000);
+  await delay(1500);
+  trackSpawned(w);
+  const supervised = await startServer(w, env).catch(err => ({ err }));
+  const r = await running;
+  trackSpawned(w);
+  assert.ifError(supervised.err);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(readState(w)?.pid, supervised.child.pid, 'the port belongs to the supervisor\'s server');
+  assert.equal(supervised.child.exitCode, null);
+});
+
+test('run with a systemd unit between restarts starts the unit and waits instead of spawning a server', async () => {
+  const w = await makeWorld();
+  // Enabled but not active (between restarts): run asks systemd to start it; the fake unit then starts `server`.
+  const env = envFor(w, { FAKE_SYSTEMD: '1' });
+  writeFileSync(join(w.bin, 'systemctl'), FAKE_SYSTEMCTL.replace("process.exit(process.env.FAKE_SYSTEMD === '1' ? 0 : 3)", 'process.exit(3)'));
+  const r = await cli(w, ['run', '--', '-p', 'hi'], env, 60000);
+  trackSpawned(w);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(logText(w), /^systemctl --user start teamclaude$/m);
+  const spawned = [...logText(w).matchAll(/^SPAWN (\d+)$/gm)].map(m => Number(m[1]));
+  assert.deepEqual(spawned, [readState(w)?.pid], 'the only server is the one the unit started');
+});
 
 test('stop under a systemd user unit stops the unit', async () => {
   const w = await makeWorld();
@@ -404,7 +416,7 @@ test('stop recognizes a supervisor whose recorded parent died and whose parent i
   const r = await cli(w, ['stop']);
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.match(r.stdout, /Stopped TeamClaude server/);
-  await once(s.child, 'exit');
+  if (s.child.exitCode === null && s.child.signalCode === null) await once(s.child, 'exit'); // stop waits for the exit
 });
 
 // ── arguments and messages ─────────────────────────────────────────────────
@@ -484,5 +496,5 @@ test('a request target that does not start with "/" gets 400 at the supervisor a
   }
   const status = spawnSync(process.execPath, [CLI, 'status', '--json'], { env: envFor(w), encoding: 'utf8' });
   const accounts = JSON.parse(status.stdout.trim().split('\n').pop()).accounts;
-  assert.deepEqual(accounts.map(a => a.status), ['active', 'active']);
+  assert.deepEqual(accounts.map(a => [a.usable, a.error]), [[true, null], [true, null]], 'no account parked');
 });
