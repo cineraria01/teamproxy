@@ -6095,7 +6095,17 @@ async function streamResponse(
     }
     if (capacityPrefix.length && !res.destroyed) await relayChunk(capacityPrefix);
 
-    if (outcome.limitExceeded) return outcome;
+    if (outcome.limitExceeded) {
+      // Events are already out (recovery mode, non-transactional): ending
+      // plainly would be the silent truncation recovery exists to prevent.
+      // Everything forwarded ended on a frame boundary, so the injection is
+      // clean; the caller logs it like any other injected end.
+      if (framer && res.headersSent && !res.writableEnded && !res.destroyed
+          && !framer.sawTerminal && !framer.passthrough) {
+        endWithRetryableError('exceeded the proxy response buffer');
+      }
+      return outcome;
+    }
 
     // Parse any remaining (partial / never-forwarded) text for usage tracking
     if (sseBuffer.length > 0) {
