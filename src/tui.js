@@ -1070,7 +1070,6 @@ export class TUI {
           // view of that check: drawing must not sweep or log.
           case 'active':    status = !this.am.isUsableView(a) ? yellow('limit') : isCur ? green('active') : 'active'; break;
           case 'throttled': status = yellow('throttled'); break;
-          case 'exhausted': status = red('exhausted'); break;
           case 'error':     status = red('error'); break;
           default:          status = a.status || 'ready';
         }
