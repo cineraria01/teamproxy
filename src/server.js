@@ -2517,6 +2517,14 @@ export function createProxyServer(accountManager, config, hooks = {}) {
         }
       }
 
+      // A health check's bare `/` is no upstream API: answer it here instead of sending it out with a pool token.
+      if (provider !== 'anthropic' && req.url === '/' && (req.method === 'GET' || req.method === 'HEAD')) {
+        rejectEarlyRequest(req, res, 404, { 'Content-Type': 'application/json' }, {
+          error: { message: 'Not an API path. Pool status: GET /teamclaude/status' },
+        });
+        return;
+      }
+
       if (isRotateRequest) {
         if (req.method !== 'POST') {
           rejectEarlyRequest(
