@@ -435,7 +435,10 @@ async function drain(p, on) {
   }
 }
 
-/** Idle, then fenced (new requests get 503 + retry-after while the 15 s lease lasts) with zero in flight. */
+/**
+ * Idle, then fenced (new requests get 503 + retry-after while the 15 s lease lasts) with zero in flight.
+ * `release()` lifts the fence again for a caller whose stop did not go ahead.
+ */
 export async function quiesce(pools, deadline, pollMs) {
   for (;;) {
     const idle = await waitIdle(pools, deadline, pollMs);
@@ -448,7 +451,7 @@ export async function quiesce(pools, deadline, pollMs) {
       fenced.push(p);
       active += n;
     }
-    if (!active) return { ok: true };
+    if (!active) return { ok: true, release: () => Promise.all(fenced.map(p => drain(p, false))) };
     await Promise.all(fenced.map(p => drain(p, false)));
     if (Date.now() + pollMs > deadline) return { ok: false, active };
   }
