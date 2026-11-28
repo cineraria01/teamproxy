@@ -676,6 +676,9 @@ export async function syncAccountsFromDisk(diskConfig, memConfig, accountManager
         mgr.email = diskAcct.email || null;
         mgr.teamId = diskAcct.teamId || null;
       }
+      // A rename on disk (`accounts` names an account by its profile email);
+      // the match was by accountUuid, so it is the same account.
+      if (mgr.name !== diskAcct.name) mgr.name = diskAcct.name;
       // Mirror the applied state into the in-memory config copy too. Otherwise a
       // later TUI saveConfig (for any unrelated op) would spread the pre-sync
       // enabled/priority over the disk value and silently revert a CLI change.
@@ -689,6 +692,7 @@ export async function syncAccountsFromDisk(diskConfig, memConfig, accountManager
       }
       const memAcct = memConfig.accounts[memIdx];
       if (memAcct) {
+        memAcct.name = diskAcct.name;
         if (wantEnabled) delete memAcct.enabled; else memAcct.enabled = false;
         if (diskPriority === null) delete memAcct.priority; else memAcct.priority = diskPriority;
         if (wantLapsed) memAcct.subscriptionDisabled = true; else delete memAcct.subscriptionDisabled;
@@ -737,7 +741,13 @@ export async function syncAccountsFromDisk(diskConfig, memConfig, accountManager
       // Don't overwrite in-memory credentials with staler ones from disk
       // (e.g. after a TUI import updated the AM before saveConfig wrote to disk)
       if (changed && !diskIsStaler(freshCred, mgr)) {
-        accountManager.updateAccountTokens(mgr.index, freshCred);
+        // Only a re-import (`importFrom`) brings a credential the config lacks.
+        // One read from the config is already there: saving it again only
+        // raced the CAS against itself (a false "Kept newer disk credential").
+        const fromConfig = !diskAcct.importFrom;
+        accountManager.updateAccountTokens(mgr.index, freshCred, !fromConfig);
+        const memAcct = memConfig.accounts[memIdx];
+        if (fromConfig && memAcct) applyOAuthTokens(memAcct, freshCred);
         console.log(`[TeamClaude] Refreshed credentials for "${mgr.name}"`);
       }
     } else if (freshCred.apiKey && mgr.credential !== freshCred.apiKey) {
