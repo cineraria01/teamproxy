@@ -286,6 +286,7 @@ export class TUI {
   // ── lifecycle ──────────────────────────────────────
 
   start() {
+    if (this.running) return; // a second start would save the already-redirected console as "original"
     this.running = true;
     process.stdout.write(`${ESC}?1049h${ESC}?25l`);
     process.stdin.setRawMode(true);
@@ -310,6 +311,7 @@ export class TUI {
   }
 
   stop() {
+    if (!this.running) return; // Ctrl-C then SIGTERM: restore the terminal once
     this.running = false;
     if (this.timer) { clearInterval(this.timer); this.timer = null; }
     if (this._origLog) { console.log = this._origLog; console.error = this._origErr; }
@@ -341,7 +343,8 @@ export class TUI {
   }
 
   _addLog(msg) {
-    msg = msg.replace(/^\[TeamClaude\]\s*/, '');
+    // One row per entry: a multi-line message (an HTML error body) would push the frame up.
+    msg = msg.replace(/^\[TeamClaude\]\s*/, '').replace(/[\r\n\t]+/g, ' ');
     this.log.unshift({ t: timestamp(), msg });
     if (this.log.length > 200) this.log.length = 200;
     if (this.running) this.render();
@@ -349,14 +352,20 @@ export class TUI {
 
   // ── input handling ─────────────────────────────────
 
-  _onData(d) {
+  // A paste or keys that arrive together come in one chunk: handle each key in turn.
+  // A whole CSI sequence is one key (←/→ are ignored, not read as Esc + "[C").
+  _onData(chunk) {
+    for (const [d] of chunk.matchAll(/\x1b\[[0-9;]*[A-Za-z~]|\x1b|[^\x1b]/gsu)) this._onKey(d);
+  }
+
+  _onKey(d) {
     if (d === '\x1b[A') return this._key('up');
     if (d === '\x1b[B') return this._key('down');
     if (d === '\x1b') return this._key('esc');
     if (d === '\r' || d === '\n') return this._key('enter');
     if (d === '\x03') return this._key('ctrl-c');
     if (d === '\x7f' || d === '\x08') return this._key('bs');
-    if (d.length === 1 && d >= ' ') return this._key(d);
+    if (d >= ' ') return this._key(d); // one code point (an emoji is two UTF-16 units)
   }
 
   _key(k) {
@@ -388,6 +397,13 @@ export class TUI {
     if (this.selAcct) {
       const pos = list.indexOf(this.selAcct);
       if (pos >= 0) { this.selIdx = pos; return this.selAcct; }
+      if (this.mode === 'select') {
+        // The account picked for deletion is gone: cancel rather than offer a neighbor.
+        this.mode = 'normal';
+        this.selAcct = null;
+        this._addLog('Account deletion cancelled: the selected account is gone.');
+        return null;
+      }
     }
     this.selIdx = Math.min(Math.max(0, this.selIdx), list.length - 1);
     this.selAcct = list[this.selIdx];
@@ -504,7 +520,7 @@ export class TUI {
     }
     else if (k === 'esc') { this.mode = 'normal'; this.inputCb = null; this.inputBuf = ''; }
     else if (k === 'bs') { this.inputBuf = this.inputBuf.slice(0, -1); }
-    else if (k.length === 1) { this.inputBuf += k; }
+    else if ([...k].length === 1) { this.inputBuf += k; }
   }
 
   // ── account operations ─────────────────────────────
@@ -889,8 +905,15 @@ export class TUI {
 
   // ── rendering ──────────────────────────────────────
 
+  // A log line written while drawing (e.g. _selected cancelling a delete) must
+  // not draw a nested frame; the next tick shows it.
   render() {
-    if (!this.running) return;
+    if (!this.running || this._rendering) return;
+    this._rendering = true;
+    try { this._draw(); } finally { this._rendering = false; }
+  }
+
+  _draw() {
     const W = process.stdout.columns || 80;
     const H = process.stdout.rows || 24;
 
@@ -959,23 +982,28 @@ export class TUI {
     const aHdr = ` Activity${acTag} `;
     lines.push(aHdr + dim('─'.repeat(Math.max(1, W - vw(aHdr)))));
 
-    // Active requests
+    // Active requests: only as many as fit above the footer, the rest as "+N more".
+    const footerH = 2;
     const now = Date.now();
-    for (const [, r] of this.active) {
+    const active = [...this.active.values()];
+    const room = H - footerH - lines.length;
+    const shown = active.length > room ? Math.max(0, room - 1) : active.length;
+    for (const r of active.slice(0, shown)) {
       const el = ((now - r.started) / 1000).toFixed(1);
       const sp = cyan(SPINNER[this.frame]);
       const a = r.account ? ` → ${r.account}` : '';
       lines.push(` ${sp} ${gray(r.t)}  ${r.method} ${r.path}${a} ${dim(`(${el}s...)`)}`);
     }
+    if (shown < active.length) lines.push(`   ${dim(`+${active.length - shown} more in flight`)}`);
 
     // Completed log
-    const footerH = 2;
     const space = Math.max(0, H - lines.length - footerH);
     for (let i = 0; i < space && i < this.log.length; i++) {
       lines.push(`   ${gray(this.log[i].t)}  ${this.log[i].msg}`);
     }
 
-    // Pad to fill
+    // Never let the body (a long account list too) push the footer off screen.
+    lines.length = Math.min(lines.length, H - footerH);
     while (lines.length < H - footerH) lines.push('');
 
     // ── Footer
@@ -1010,7 +1038,7 @@ export class TUI {
     const num = gray(String(pos + 1).padStart(2) + '.');
 
     // Name (bold if selected)
-    const rawName = a.name.slice(0, 12).padEnd(12);
+    const rawName = rpad(truncate(a.name, 12), 12); // display columns: a Korean name is 2 per letter
     const name = isSel ? bold(rawName) : rawName;
 
     // Type
