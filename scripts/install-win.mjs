@@ -54,8 +54,9 @@ export function wrapperCmd(pool, { node, root, config, L }) {
     'setlocal',
     `set "TEAMCLAUDE_CONFIG=${cmdPath(config, L)}"`,
     // One line: cmd re-reads a batch file after each command, and the installer may rewrite this one meanwhile.
-    // `exit /b` with no number keeps node's exit code.
-    `"${cmdPath(node, L)}" "${cmdPath(join(root, 'src', 'teamproxy-win32.js'), L)}" ${pool} %* & exit /b`,
+    // `call` reads %%ERRORLEVEL%% after node returns; a bare `exit /b` (or `exit /b %ERRORLEVEL%`, read with the
+    // line) ends 0 under `cmd /c` (measured on Windows 2026-11-29).
+    `"${cmdPath(node, L)}" "${cmdPath(join(root, 'src', 'teamproxy-win32.js'), L)}" ${pool} %* & call exit /b %%ERRORLEVEL%%`,
   ]);
 }
 
@@ -72,7 +73,7 @@ export function serverCmd(pool, { node, root, config, L }) {
     `if not exist "${logs}" mkdir "${logs}"`,
     'rem Keep one old log of up to 10 MB.',
     'if exist "%LOG%" for %%F in ("%LOG%") do if %%~zF GTR 10485760 move /y "%LOG%" "%LOG%.1" >nul',
-    `"${cmdPath(node, L)}" "${cmdPath(join(root, 'src', 'index.js'), L)}" ${[...prefix, 'server'].join(' ')} >> "%LOG%" 2>&1 & exit /b`,
+    `"${cmdPath(node, L)}" "${cmdPath(join(root, 'src', 'index.js'), L)}" ${[...prefix, 'server'].join(' ')} >> "%LOG%" 2>&1 & call exit /b %%ERRORLEVEL%%`,
   ]);
 }
 
