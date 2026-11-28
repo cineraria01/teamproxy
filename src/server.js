@@ -2158,6 +2158,13 @@ export function createProxyServer(accountManager, config, hooks = {}) {
     }
     const action = match[2];
     const body = await readSmallJson(req);
+    // A screen that names the account it means: a number that now points at
+    // another account (the list changed under a stale screen) changes nothing.
+    // No `name` = an older client, served by number as before.
+    if (body && typeof body === 'object' && typeof body.name === 'string' && body.name !== account.name) {
+      sendJson(res, 409, { error: 'account_changed', n: Number(match[1]), name: account.name });
+      return;
+    }
     let priority = null;
     if (action === 'priority') {
       priority = body && typeof body === 'object' ? parsePriority(body.priority ?? null) : null;
