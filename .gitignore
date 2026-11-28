@@ -1,7 +1,14 @@
 node_modules/
 config.json
+# State a throwaway ./config.json server writes beside it (.server.json, .quota.json, .lock, .openai/ — account names,
+# UUIDs, usage); the two templates stay tracked.
+config.*.json
+config.json.*
+!config.example.json
+!config.codex.example.json
 *.log
 artifacts/
+.qa/
 
 # Local agent/session artifacts — never published (they carry account emails,
 # host paths and machine-local state).
