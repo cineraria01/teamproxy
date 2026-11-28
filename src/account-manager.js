@@ -1324,11 +1324,12 @@ export class AccountManager {
     for (const account of this.accounts) {
       // Never recover a manually-disabled account into rotation.
       if (account.enabled === false) continue;
-      // A lapsed subscription is a billing state, not a quota window — a reset
-      // rollover must not revive it. The flag clears only via a 2xx on the
-      // account, re-imported credentials, or `subscription <name> ok`.
-      if (account.subscriptionDisabled === true) continue;
-      if (account.errorReason === 'subscription-ended') continue;
+      // An error park (auth-revoked, refresh-failed, a lapsed or ended
+      // subscription) is not a quota window — a reset rollover must not revive
+      // it. Only time-bound states recover here; a park heals only through its
+      // own evidence (re-imported credentials, a refresh or 2xx where its cause
+      // allows, `subscription <name> ok`, a restart).
+      if (account.status === 'error') continue;
       if (this._isCapacityCooling(account, model)) continue;
       if (this._isModelUnsupported(account, model)) continue;
       if (this._isModelNearQuota(account, model)) continue;
@@ -1735,11 +1736,14 @@ export class AccountManager {
   }
 
   /**
-   * Mark an account as rate-limited for a given duration.
+   * Mark an account as rate-limited for a given duration. An error park is
+   * left exactly as it is: 'throttled' heals to 'active' by itself when the
+   * window passes, so writing it over a park (a 429 landing after a 401 on the
+   * same account) would return the parked account to rotation.
    */
   markRateLimited(accountIndex, retryAfterSeconds) {
     const account = this._resolve(accountIndex);
-    if (!account) return;
+    if (!account || account.status === 'error') return;
     account.status = 'throttled';
     account.rateLimitedUntil = Date.now() + (retryAfterSeconds * 1000);
     console.log(`[TeamClaude] Account "${account.name}" rate limited for ${retryAfterSeconds}s`);
@@ -2405,11 +2409,12 @@ export class AccountManager {
         }
       }
       if (s.usage && typeof s.usage === 'object') a.usage = { ...a.usage, ...s.usage };
-      // A restored throttle must not overwrite the subscription-lapse park: a
-      // 'throttled' status would lazily heal to 'active' when the window
-      // passes, silently returning a lapsed account to rotation.
+      // A restored throttle must not overwrite an error park (the constructor
+      // parks a lapsed or ended subscription): a 'throttled' status would
+      // lazily heal to 'active' when the window passes, silently returning the
+      // parked account to rotation. Same rule as markRateLimited.
       if (Number.isFinite(s.rateLimitedUntil) && s.rateLimitedUntil > Date.now()
-          && !a.subscriptionDisabled) {
+          && a.status !== 'error') {
         a.rateLimitedUntil = s.rateLimitedUntil;
         a.status = 'throttled';
       }
