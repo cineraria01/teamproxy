@@ -783,6 +783,7 @@ export function createProxyServer(accountManager, config, hooks = {}) {
 
   async function fetchCodexUsageOnce(account) {
     const probe = probeSignal();
+    const startedAt = Date.now();
     try {
       const headers = {
         accept: 'application/json',
@@ -799,6 +800,7 @@ export function createProxyServer(accountManager, config, hooks = {}) {
           applied: false,
           authOk: false,
           terminalAuth: res.status === 401 || res.status === 403,
+          startedAt,
         };
       }
       const payload = await res.json();
@@ -836,10 +838,16 @@ export function createProxyServer(accountManager, config, hooks = {}) {
     if (warmupClosed || accountManager.accounts[account.index] !== account) return;
     if (outcome.authOk) {
       account._usageAuthStreak = 0;
+      delete account._usageAuthStepAt;
       return;
     }
     if (!outcome.terminalAuth) return; // transient noise: streak neither grows nor resets
     if (account.status === 'error') return; // already parked — polls continue only for recovery
+    // The periodic poll cadence paces the streak: the fast lane (after every completed request), reload and the
+    // account sync poll more often, but grow it at most once per warmupIntervalMs (by poll start; 10% slack for
+    // timer jitter). Without a cadence (warmupIntervalMs 0) every terminal poll counts.
+    if (warmupIntervalMs > 0 && outcome.startedAt - (account._usageAuthStepAt ?? -Infinity) < warmupIntervalMs * 0.9) return;
+    account._usageAuthStepAt = outcome.startedAt;
     const streak = (account._usageAuthStreak ?? 0) + 1;
     account._usageAuthStreak = streak;
     if (streak < codexAuthFailureThreshold) return;
@@ -926,14 +934,17 @@ export function createProxyServer(accountManager, config, hooks = {}) {
   // stamp (quota.codexUsageAt — set only by the wham/usage apply, never by
   // per-response headers) is older than codexUsageActiveMs, kick a background
   // refreshCodexAccount. Fire-and-forget: it must never block, delay, or fail
-  // the response path, and _usageRefreshing keeps it single-flight per account
-  // (a failed attempt doesn't stamp freshness, so the next completed request
-  // simply retries).
+  // the response path, and _usageRefreshing keeps it single-flight per account.
+  // A failed attempt doesn't stamp freshness, but its attempt time
+  // (_usageRefreshAttemptAt) paces the next one: once per codexUsageActiveMs
+  // while the endpoint keeps failing, not once per completed request.
   function maybeRefreshCodexUsage(account) {
     if (!codexUsageRefresh || warmupClosed || codexUsageActiveMs <= 0) return;
     if (!account || account.provider !== 'codex' || account._usageRefreshing) return;
     if (accountManager.accounts[account.index] !== account) return;
-    if (Date.now() - (account.quota?.codexUsageAt ?? 0) < codexUsageActiveMs) return;
+    const lastAt = Math.max(account.quota?.codexUsageAt ?? 0, account._usageRefreshAttemptAt ?? 0);
+    if (Date.now() - lastAt < codexUsageActiveMs) return;
+    account._usageRefreshAttemptAt = Date.now();
     account._usageRefreshing = true;
     Promise.resolve()
       .then(() => refreshCodexAccount(account))
