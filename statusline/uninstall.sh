@@ -22,14 +22,24 @@ const d = new Date(); const p2 = n => String(n).padStart(2, '0');
 const backup = `${settingsPath}.bak-${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}-${p2(d.getHours())}`
   + `${p2(d.getMinutes())}${p2(d.getSeconds())}-${String(process.hrtime()[1]).padStart(9, '0').slice(0, 6)}`;
 (async () => {
-let R;
+let isOurs;
 try {
-  R = await import(pathToFileURL(renderPath).href);
+  const R = await import(pathToFileURL(renderPath).href);
+  isOurs = command => R.isOurStatusLine(command, dir);
 } catch {
-  console.log('statusLine left as-is: the TeamClaude renderer (teamclaude-render.mjs) is missing');
-  return;
+  // No renderer: an install from before 2026-11-29 (Python), uninstalled through `curl … | bash` (no checkout).
+  // The commands our installers wrote: a quoted or bare first word, `node` in front or not, one of our four files.
+  const path = require('node:path');
+  const real = p => { try { return fs.realpathSync(p); } catch { return p; } };
+  const ours = ['statusline-wrapper.mjs', 'statusline-teamclaude.mjs', 'statusline-wrapper.py', 'statusline-teamclaude.py']
+    .map(name => real(path.join(dir, name)));
+  isOurs = command => {
+    if (typeof command !== 'string') return false;
+    const words = [...command.trim().matchAll(/'([^']*)'|"([^"]*)"|(\S+)/g)].slice(0, 2).map(m => m[1] ?? m[2] ?? m[3]);
+    const script = words.length > 1 && /^node(\.exe)?$/i.test(path.basename(words[0])) ? words[1] : words[0];
+    return Boolean(script) && ours.includes(real(script.replace(/^~(?=\/|$)/, process.env.HOME || '')));
+  };
 }
-const isOurs = command => R.isOurStatusLine(command, dir);
 const settings = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
 const sl = settings.statusLine;
 if (isOurs(sl && typeof sl === 'object' ? sl.command : null)) {

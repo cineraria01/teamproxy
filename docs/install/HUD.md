@@ -123,7 +123,8 @@ Herdr 터미널(`HC_TERMINAL_ID`가 있음) 안에서 다섯 명령의 CLI는 �
 그 아래 Herdr 분할 창(`herdr-app do pane.split`, `node footer.js --pool <풀> --parent-pid <실행기> --pane-file <파일>`)으로 붙은 뒤 초점을
 CLI로 돌려줍니다. CLI가 끝나거나 창이 닫히거나 실행기가 신호를 받으면 하단 줄 창도 닫습니다(신호는 작업 프로세스 그룹 전체로 넘겨 `run`
 감독자 아래의 진짜 CLI까지 끝냅니다). 실행기가 SIGKILL·OOM으로 죽어 닫지 못하면 하단 줄이 `--parent-pid`가 사라진 것을 1초 안에 보고
-스스로 끝나고, 창은 Herdr가 닫습니다(2026-11-29, 전에는 빈 CLI 창 아래 하단 줄이 남았음).
+자기 창에 `pane.close`를 보내고 pane 파일을 지운 뒤 끝납니다(2026-11-29, 전에는 빈 CLI 창 아래 하단 줄이 남았음). 프로그램이 끝난
+pane을 Herdr가 스스로 닫는지에 기대지 않습니다.
 
 높이(2026-11-29): 실행기는 설정의 계정 수로 어림한 첫 크기(`layout.resize`, 60 px + 한 줄 20 px) 한 번만 보내고, 그 뒤로는 하단 줄이
 그릴 줄 수와 자기 터미널이 실제로 가진 행 수(TIOCGWINSZ)를 견주어 다르면 자기 창(실행기가 `--pane-file`에 적어 준 pane id)을 맞춥니다.

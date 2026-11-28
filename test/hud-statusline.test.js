@@ -407,4 +407,11 @@ test('wrapper: the preserved status line first, ours once even when the preserve
     PATH: '/usr/bin:/bin' }, join(dir, 'statusline-wrapper.mjs'));
   assert.equal(again.stdout, 'teamclaude not installed\n');
   assert.equal(existsSync(join(dir, 'teamclaude-statusline-update-stamp')), false);
+  // Our part broken (the renderer gone): the preserved status line still prints.
+  writeFileSync(join(dir, 'teamclaude-statusline-config.json'), JSON.stringify({ previousStatusLine: { type: 'command', command: 'echo ORCA' } }));
+  const { unlinkSync } = await import('node:fs');
+  unlinkSync(join(dir, 'teamclaude-render.mjs'));
+  const broken = await runStatusLine('{}', { TEAMCLAUDE_CONFIG: join(dir, 'down.json'), TC_SL_CACHE_FILE: join(dir, 'c.json'),
+    PATH: '/usr/bin:/bin' }, join(dir, 'statusline-wrapper.mjs'));
+  assert.equal(broken.stdout, 'ORCA\n', broken.stderr);
 });

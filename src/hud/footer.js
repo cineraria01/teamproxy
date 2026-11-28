@@ -12,8 +12,8 @@
 // the pane), and when its table needs another number of rows than the pane has, it asks Herdr to resize its own
 // pane (layout.resize) — from the rows the terminal really has, not from a report that can lag.
 
-import { execFile } from 'node:child_process';
-import { closeSync, openSync, readFileSync, readSync, fstatSync } from 'node:fs';
+import { execFile, execFileSync } from 'node:child_process';
+import { closeSync, openSync, readFileSync, readSync, fstatSync, unlinkSync } from 'node:fs';
 import { basename } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { fitLine } from '../tui.js';
@@ -44,7 +44,9 @@ export function parseKeys(data) {
     const rest = text.slice(i);
     const arrow = /^\x1b[[O]([ABCD])/.exec(rest);
     if (arrow) { keys.push({ A: 'up', B: 'down', C: 'right', D: 'left' }[arrow[1]]); i += 2; continue; }
-    const other = /^\x1b\[[0-9;]*[~A-Za-z]/.exec(rest);
+    // Any other whole sequence is dropped as one: CSI (parameter bytes 0x30-0x3F, so `<`/`?` too: mouse reports,
+    // paste marks, replies) and SS3 (function keys).
+    const other = /^\x1b(\[[0-?]*[ -/]*[@-~]|O.)/.exec(rest);
     if (other) { i += other[0].length - 1; continue; }
     const ch = text[i];
     if (ch === '\x1b') keys.push('esc');
@@ -116,7 +118,9 @@ export function createFooter({
     if (!state.data) return [`${title}: proxy unavailable or invalid status. Run: ${command} server`];
     const cursor = state.quiet ? null : state.cursor;
     if (pool === 'claude') {
-      return claudeRows(state.data, { now: now(), theme, pinned: pin ?? pinnedNumber(env, state.data), cursor });
+      // One rule with the status line: --pin stands for TEAMCLAUDE_STATUSLINE_INDEX (dropped under Fable routing).
+      const pinned = pinnedNumber(pin ? { ...env, TEAMCLAUDE_STATUSLINE_INDEX: String(pin) } : env, state.data);
+      return claudeRows(state.data, { now: now(), theme, pinned, cursor });
     }
     return renderPool(state.data, { now: now(), color, width: io.columns(), pool, cursor });
   }
@@ -195,7 +199,7 @@ export function createFooter({
   }
 
   async function tick() {
-    if (parentGone()) { onExit(0); return null; }
+    if (parentGone()) { onExit(0, 'parent'); return null; }
     const loaded = await load();
     state.data = loaded.data ?? null;
     state.failure = loaded.failure ?? null;
@@ -442,16 +446,28 @@ async function main(argv) {
       try { paneId = readFileSync(opts.paneFile, 'utf8').trim() || null; } catch { /* not written yet */ }
       return paneId;
     },
-    onExit: code => finish(code),
+    onExit: (code, why) => finish(code, why),
     watch: !opts.once,
   });
   if (opts.once) {
     await footer.tick();
     return footer.state.data ? 0 : 1;
   }
-  function finish(code) {
+  function finish(code, why) {
     if (out.isTTY) out.write('\x1b[?7h\n');
     if (process.stdin.isTTY) { try { process.stdin.setRawMode(false); } catch { /* closed */ } }
+    if (why === 'parent') {
+      // The launcher died without its finally (SIGKILL, OOM): close this pane ourselves rather than count on Herdr
+      // closing a pane whose program ended, and remove the pane file the launcher would have removed.
+      let id = paneId;
+      if (!id && opts.paneFile) { try { id = readFileSync(opts.paneFile, 'utf8').trim() || null; } catch { /* never written */ } }
+      if (opts.paneFile) { try { unlinkSync(opts.paneFile); } catch { /* gone */ } }
+      if (id) {
+        try {
+          execFileSync('herdr-app', ['do', 'pane.close', JSON.stringify({ pane: id })], { timeout: 3000, stdio: 'ignore' });
+        } catch { /* no herdr-app, or the pane is gone: ending is enough */ }
+      }
+    }
     process.exit(code);
   }
   for (const sig of ['SIGTERM', 'SIGHUP', 'SIGINT']) process.on(sig, () => finish(0));
@@ -474,7 +490,7 @@ async function main(argv) {
   // The launcher can die without closing the pane (SIGKILL, OOM): look every second.
   if (opts.parentPid) {
     setInterval(() => {
-      try { process.kill(opts.parentPid, 0); } catch (err) { if (err.code === 'ESRCH') finish(0); }
+      try { process.kill(opts.parentPid, 0); } catch (err) { if (err.code === 'ESRCH') finish(0, 'parent'); }
     }, 1000);
   }
   return null;

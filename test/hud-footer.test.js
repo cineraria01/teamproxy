@@ -70,6 +70,8 @@ test('keys: arrows (both cursor modes), j/k, Enter, Esc, digits, Ctrl+C', () => 
   assert.deepEqual(parseKeys(Buffer.from('\x1b[A\x1bOB' + 'jk\r\n5' + '\x1b' + '\x03')),
     ['up', 'down', 'down', 'up', 'enter', 'enter', '5', 'esc', 'quit']);
   assert.deepEqual(parseKeys(Buffer.from('\x1b[1;5C0eR')), ['0', 'e', 'R']);
+  // A whole control sequence is one thing to drop — an SGR mouse report or paste marks never become digit keys.
+  assert.deepEqual(parseKeys(Buffer.from('\x1b[<0;12;3M\x1b[<0;12;3m\x1b[200~x\x1b[201~\x1b[?1;2c\x1bOP')), ['x']);
   assert.equal(parseArgs(['--pool', 'nope']), null);
   assert.equal(parseArgs(['--pool', 'codex', '--parent-pid', 'x']), null);
   assert.deepEqual(parseArgs(['--pool', 'grok', '--parent-pid', '42', '--pane-file', '/p', '--pin', '2']),
@@ -147,6 +149,18 @@ test('cursor: drawn on the account name, follows the name when the order changes
   await footer.key('esc');
   assert.doesNotMatch(frames.at(-1), /\x1b\[7m/);
   assert.ok(!screen().some(l => l.includes('고르기')), 'the key line is hidden too');
+});
+
+test('claude N\'s pin (--pin) marks that row, except under automatic Fable routing (as the status line)', async t => {
+  const status = { current: { currentAccount: 'a', routingPolicy: 'fable-reset',
+    accounts: [{ name: 'a', quota: {} }, { name: 'b', quota: {} }] } };
+  const { configPath } = await fakeProxy(t, status);
+  const routed = footerFor('claude', configPath, { pin: 2 });
+  await routed.footer.tick();
+  assert.ok(routed.screen().some(l => l.startsWith('> 1. a')), routed.screen().join('\n'));
+  delete status.current.routingPolicy;
+  await routed.footer.tick();
+  assert.ok(routed.screen().some(l => l.startsWith('> 2. b')), routed.screen().join('\n'));
 });
 
 test('기준 3: Enter on an account at its limit changes nothing and says why, with the reset', async t => {
@@ -268,13 +282,13 @@ test('the footer ends when the launcher is gone (SIGKILL, OOM): no orphan pane',
   const { configPath } = await fakeProxy(t, status);
   const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)']);
   const exits = [];
-  const { footer } = footerFor('grok', configPath, { parentPid: child.pid, onExit: code => exits.push(code) });
+  const { footer } = footerFor('grok', configPath, { parentPid: child.pid, onExit: (code, why) => exits.push([code, why]) });
   await footer.tick();
   assert.deepEqual(exits, []);
   child.kill('SIGKILL');
   await once(child, 'exit');
   await footer.tick();
-  assert.deepEqual(exits, [0]);
+  assert.deepEqual(exits, [[0, 'parent']], 'the program then closes its own pane (test/hud/test_lifecycle.py)');
   // The real program: a dead --parent-pid ends it within about a second, Codex's cache row included.
   const gone = spawn(process.execPath, ['-e', '0']);
   await once(gone, 'exit');

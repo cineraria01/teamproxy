@@ -393,6 +393,28 @@ migrated=$(printf '%s\n' '{"model":{"display_name":"Fable 5"}}' | HOME="$OLD_HOM
 grep -q '^Fable 5$' <<< "$migrated"
 ! grep -q 'OLD' <<< "$migrated"
 
+# Uninstalling a Python-era install the documented way (`curl … uninstall.sh | bash`: no checkout, no renderer yet)
+# removes its statusLine too — never leaves settings.json pointing at the Python files it deletes.
+PY_HOME="$TEST_DIR/py-home"
+mkdir -p "$PY_HOME/.claude"
+for name in statusline-teamclaude.py statusline-wrapper.py; do
+  printf '#!/bin/sh\necho OLD\n' > "$PY_HOME/.claude/$name"
+  chmod +x "$PY_HOME/.claude/$name"
+done
+write_json "$PY_HOME/.claude/settings.json" \
+  '({ theme: "dark", statusLine: { type: "command", command: `'"'"'${a[0]}'"'"'`, refreshInterval: 30 } })' "$PY_HOME/.claude/statusline-wrapper.py"
+printf '%s\n' '{"previousStatusLine": null}' > "$PY_HOME/.claude/teamclaude-statusline-config.json"
+(cd "$TEST_DIR" && HOME="$PY_HOME" CLAUDE_DIR="$PY_HOME/.claude" TEAMCLAUDE_SHELL_RC="$PY_HOME/.bashrc" \
+  bash < "$REPO_DIR/uninstall.sh" >/dev/null)
+json "$PY_HOME/.claude/settings.json" 'JSON.stringify(j) === JSON.stringify({ theme: "dark" })'
+test ! -e "$PY_HOME/.claude/statusline-wrapper.py"
+# Someone else's command stays, the same way.
+mkdir -p "$PY_HOME/.claude"
+write_json "$PY_HOME/.claude/settings.json" '({ statusLine: { type: "command", command: "/opt/other/line.sh" } })'
+(cd "$TEST_DIR" && HOME="$PY_HOME" CLAUDE_DIR="$PY_HOME/.claude" TEAMCLAUDE_SHELL_RC="$PY_HOME/.bashrc" \
+  bash < "$REPO_DIR/uninstall.sh" >/dev/null)
+json "$PY_HOME/.claude/settings.json" 'j.statusLine.command === "/opt/other/line.sh"'
+
 # The selector's proxy-endpoint fallback (no `status --json`) reads a HOME with spaces and quotes.
 WEIRD_HOME="$TEST_DIR/a b'\"c"
 PORT_FILE="$TEST_DIR/status-port"
