@@ -1,4 +1,5 @@
 import { revokeCodexRefreshToken } from './codex.js';
+import { findAccountByIdentity } from './config.js';
 
 function matchingTargetIndexes(accounts, name, expectedAccountUuid) {
   if (expectedAccountUuid) {
@@ -144,15 +145,6 @@ export async function reauthenticateAccount({
   return { updated, savedConfig };
 }
 
-function sameAccountIdentity(a, b) {
-  if (a.accountUuid && b.accountUuid) return a.accountUuid === b.accountUuid;
-  return a.name === b.name;
-}
-
-function findAccountByIdentity(accounts, account) {
-  return accounts.find(candidate => sameAccountIdentity(candidate, account));
-}
-
 export function canReauthenticateTuiAccount(tui, account) {
   const provider = account?.provider || tui.config.provider || 'anthropic';
   return Boolean(account
@@ -183,9 +175,7 @@ export function reauthenticateTuiAccount(tui, account) {
     errorFromRefresh: account._errorFromRefresh,
     refreshRetryAt: account._refreshRetryAt,
   };
-  const configAccount = account.accountUuid
-    ? tui.config.accounts.find(candidate => candidate.accountUuid === account.accountUuid)
-    : tui.config.accounts.find(candidate => candidate.name === account.name);
+  const configAccount = findAccountByIdentity(tui.config.accounts, account);
   const previousConfig = configAccount ? { ...configAccount } : null;
 
   account._reauthenticating = true;
