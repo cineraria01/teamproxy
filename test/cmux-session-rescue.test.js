@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import http from 'node:http';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -7,6 +8,7 @@ import {
   mkdir,
   mkdtemp,
   open,
+  readFile,
   rename,
   rm,
   symlink,
@@ -14,6 +16,7 @@ import {
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   createCmuxSessionRescuer,
   rescueCmuxSessionsOnce,
@@ -25,6 +28,7 @@ import {
   sameClaudeProcess,
 } from '../src/cmux-session-guards.js';
 
+const entry = fileURLToPath(new URL('../src/index.js', import.meta.url));
 const SESSION_ID = '11111111-1111-4111-8111-111111111111';
 const OTHER_SESSION_ID = '22222222-2222-4222-8222-222222222222';
 const SURFACE_ID = '33333333-3333-4333-8333-333333333333';
@@ -145,6 +149,78 @@ function processInfo(fx, overrides = {}) {
   };
 }
 
+// Runs a rescue command through the real `teamclaude run` (a stand-in status server, a Claude that only records
+// its arguments) and returns the arguments Claude got.
+async function runRescueCommand(t, fx, launchArgv) {
+  const bin = join(fx.root, 'bin');
+  const calls = join(fx.root, 'claude-calls.jsonl');
+  const configPath = join(fx.root, 'teamclaude.json');
+  await mkdir(bin, { recursive: true });
+  await writeFile(join(bin, 'claude'), `#!/usr/bin/env node
+import { appendFileSync } from 'node:fs';
+appendFileSync(process.env.FAKE_CLAUDE_CALLS, JSON.stringify(process.argv.slice(2)) + '\\n');
+`, { mode: 0o755 });
+  const server = http.createServer((req, res) => {
+    if (req.method === 'GET' && req.url === '/teamclaude/status') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ switchThreshold: 0.98, accounts: [] }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    server.closeAllConnections();
+    return new Promise(resolve => server.close(resolve));
+  });
+  await writeFile(configPath, JSON.stringify({
+    proxy: { port: server.address().port, apiKey: '' },
+    launchModel: 'claude-launch-model',
+    accounts: [],
+  }));
+  const launched = [];
+  await rescueCmuxSessionsOnce({
+    storePath: fx.storePath,
+    transcriptRoot: fx.transcriptRoot,
+    nodePath: process.execPath,
+    scriptPath: entry,
+    configPath,
+    inspectProcess: async () => processInfo(fx, { launchArgv }),
+    launchRecoveryWorkspace: async request => {
+      launched.push(request);
+    },
+  });
+  assert.equal(launched.length, 1);
+  const env = {
+    ...process.env,
+    HOME: fx.root,
+    TEAMCLAUDE_PROVIDER: 'anthropic',
+    TEAMCLAUDE_CLAUDE_BIN: join(bin, 'claude'),
+    FAKE_CLAUDE_CALLS: calls,
+  };
+  for (const name of ['TEAMCLAUDE_CONFIG', 'TEAMCLAUDE_SESSION_SUPERVISED', 'TEAMCLAUDE_HUD', 'TMUX', 'TMUX_PANE',
+    'CLAUDE_CODE_OAUTH_TOKEN']) delete env[name];
+  const child = spawn('/bin/sh', ['-c', launched[0].command], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  let stderr = '';
+  child.stderr.on('data', chunk => { stderr += chunk; });
+  const [status] = await once(child, 'exit');
+  assert.equal(status, 0, stderr);
+  const lines = (await readFile(calls, 'utf8')).split('\n').filter(Boolean);
+  assert.equal(lines.length, 1);
+  return JSON.parse(lines[0]);
+}
+
+test('a rescue reopens the session without raising its permissions', async t => {
+  // The rescued session ran outside teamclaude, asking for permission. `run` puts the skip flag on a first launch
+  // only, so the rescue command must not look like one.
+  const fx = await fixture(t);
+  const args = await runRescueCommand(t, fx, [fx.executablePath, '--session-id', SESSION_ID]);
+  assert.doesNotMatch(args.join(' '), /dangerously|bypassPermissions/);
+  assert.deepEqual(args.slice(0, 2), ['--permission-mode', 'default']);
+  assert.deepEqual(args.slice(2, 5), ['--resume', SESSION_ID, 'continue']);
+});
+
 test('adopts active unresolved Login expired session once', async t => {
   const fx = await fixture(t);
   const launched = [];
@@ -167,7 +243,7 @@ test('adopts active unresolved Login expired session once', async t => {
   assert.equal(launched[0].cwd, fx.cwd);
   assert.equal(
     launched[0].command,
-    `cd -- '${fx.cwd.replaceAll("'", "'\"'\"'")}' && TEAMCLAUDE_CONFIG='/tmp/teamclaude config.json' '/usr/local/bin/node' '/opt/teamclaude/src/index.js' run -- --resume '${SESSION_ID}' continue`,
+    `cd -- '${fx.cwd.replaceAll("'", "'\"'\"'")}' && TEAMCLAUDE_CONFIG='/tmp/teamclaude config.json' '/usr/local/bin/node' '/opt/teamclaude/src/index.js' run -- --permission-mode default --resume '${SESSION_ID}' continue`,
   );
 });
 
