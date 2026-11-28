@@ -2137,7 +2137,7 @@ export function createProxyServer(accountManager, config, hooks = {}) {
       return;
     }
     if (path === '/teamproxy/reload') {
-      const result = await refreshQuotaAll();
+      const result = await joinQuotaReload();
       if (result === -1 || result == null) {
         teamproxyError(res, 409, 'quota_reload_unavailable',
           'No request has flowed through the proxy yet, so there is nothing to re-measure with.');
@@ -2841,7 +2841,7 @@ export function createProxyServer(accountManager, config, hooks = {}) {
         // Accounts with requests in flight are skipped unless a Fable-shaped
         // probe can run (see refreshQuotaAll); `total` lets the caller say so
         // instead of implying a full refresh.
-        const result = await refreshQuotaAll();
+        const result = await joinQuotaReload();
         if (result === -1 || result == null) {
           res.writeHead(409, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({
@@ -3272,10 +3272,19 @@ export function createProxyServer(accountManager, config, hooks = {}) {
   server.on('close', shutdownWarmup);
   if (anthropicUsageUrl) server.once('listening', () => { refreshAnthropicQuotaAll(); });
 
+  // TUI R, `<pool> reload` and the phone's reload may overlap. A later call
+  // joins the running pass (like warmupInFlight) instead of finding every
+  // account `_warming` and reporting "0 measured".
+  let quotaReloadInFlight = null;
+  function joinQuotaReload() {
+    quotaReloadInFlight ??= refreshQuotaAll().finally(() => { quotaReloadInFlight = null; });
+    return quotaReloadInFlight;
+  }
+
   // Exposed for the TUI Reload path (and tests): forced fleet-wide quota
   // re-measure. Kept off the HTTP surface — it spends real upstream requests,
   // so only a deliberate local action should trigger it.
-  server.refreshQuotaAll = refreshQuotaAll;
+  server.refreshQuotaAll = joinQuotaReload;
   server.refreshAnthropicQuotaAll = refreshAnthropicQuotaAll;
   server.remeasureStale = remeasureStale;
   // cursor: the worker's h2c listener (index.js listens on it and hands its
