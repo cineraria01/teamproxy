@@ -5,7 +5,6 @@ import { mkdir, open, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
-import { Readable } from 'node:stream';
 import {
   brotliDecompressSync,
   createBrotliDecompress,
@@ -111,6 +110,29 @@ function connectionHeaderNames(value) {
   );
 }
 
+// The response as a web stream, by hand instead of Readable.toWeb: on Node 18, 20.0–20.18 and 22.0–22.9 a toWeb
+// stream cancelled before the end (the 401 path's body.cancel()) closes its controller again on the message's
+// 'close' — an uncaught ERR_INVALID_STATE that ended the worker. Nothing is enqueued or closed after a cancel here.
+function webBody(response) {
+  let done = false;
+  return new ReadableStream({
+    start(controller) {
+      response.on('data', chunk => {
+        if (done) return;
+        controller.enqueue(chunk);
+        if (controller.desiredSize <= 0) response.pause();
+      });
+      response.once('end', () => { if (!done) { done = true; controller.close(); } });
+      response.once('error', err => { if (!done) { done = true; controller.error(err); } });
+    },
+    pull() { response.resume(); },
+    cancel() {
+      done = true;
+      response.destroy();
+    },
+  });
+}
+
 function requestUpstreamRaw(url, { method, headers, body, signal }) {
   return new Promise((resolve, reject) => {
     const parsed = new URL(url);
@@ -123,7 +145,7 @@ function requestUpstreamRaw(url, { method, headers, body, signal }) {
       resolve({
         status: response.statusCode || 502,
         headers: responseHeaders,
-        body: Readable.toWeb(response),
+        body: webBody(response),
       });
     });
     request.once('error', reject);
