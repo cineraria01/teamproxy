@@ -118,6 +118,37 @@ test('sseErrorEvent is a parseable retryable error frame', () => {
   assert.deepEqual(data, { type: 'error', error: { type: 'overloaded_error', message: 'boom' } });
 });
 
+test('a boundary split across chunks is found even when the search only scans the new bytes', () => {
+  // LF blank line split "\n" | "\n", CRLF split "\r\n\r" | "\n" and "\r" | "\n\r\n".
+  for (const [head, tail] of [
+    ['event: a\ndata: {"x":1}\n', '\nevent: b\ndata: {"y"'],
+    ['event: a\r\ndata: {"x":1}\r\n\r', '\nevent: b\r\ndata: {"y"'],
+    ['event: a\r\ndata: {"x":1}\r', '\n\r\nevent: b\r\ndata: {"y"'],
+  ]) {
+    const f = new SseFramer();
+    assert.equal(f.push(b(head)), null);
+    const out = f.push(b(tail));
+    const split = (head + tail).indexOf('event: b');
+    assert.equal(out?.toString(), (head + tail).slice(0, split), JSON.stringify(head));
+    assert.equal(f.pending.toString(), (head + tail).slice(split));
+  }
+});
+
+test('a long partial frame fed in small chunks still relays the frame and the next one intact', () => {
+  const frame1 = `event: content_block_delta\ndata: {"t":"${'q'.repeat(200_000)}"}\n\n`;
+  const frame2 = 'event: message_stop\ndata: {"type":"message_stop"}\n\n';
+  const full = frame1 + frame2;
+  const f = new SseFramer();
+  const outs = [];
+  for (let i = 0; i < full.length; i += 1000) {
+    const out = f.push(b(full.slice(i, i + 1000)));
+    if (out) outs.push(out);
+  }
+  outs.push(f.pending);
+  assert.equal(Buffer.concat(outs).toString(), full);
+  assert.equal(f.sawTerminal, true);
+});
+
 test('isEventStream matches SSE content types only', () => {
   assert.equal(isEventStream('text/event-stream'), true);
   assert.equal(isEventStream('text/event-stream; charset=utf-8'), true);

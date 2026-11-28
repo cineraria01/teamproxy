@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
+import { SseFramer } from '../src/sse.js';
 
 // An upstream SSE connection that dies MID-STREAM used to end the client's
 // response silently truncated (or destroyed) — Claude Code surfaces that as
@@ -934,5 +935,308 @@ test('SSE request logging is capped without truncating the client stream', async
     proxy.close();
     upstream.close();
     await rm(logDir, { recursive: true, force: true });
+  }
+});
+
+// --- tp-fix-server-stream (teamproxy audit 2026-11-29) ---
+
+const withEnv = async (vars, fn) => {
+  const previous = Object.fromEntries(Object.keys(vars).map(k => [k, process.env[k]]));
+  Object.assign(process.env, vars);
+  try {
+    return await fn();
+  } finally {
+    for (const [k, v] of Object.entries(previous)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+};
+
+test('continuity mode: a socket death AFTER message_stop still delivers the complete stream', async () => {
+  const complete = 'event: message_start\ndata: {"type":"message_start"}\n\n'
+    + 'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"text":"done"}}\n\n'
+    + 'event: message_stop\ndata: {"type":"message_stop"}\n\n';
+  let requests = 0;
+  const upstream = http.createServer((_req, res) => {
+    requests += 1;
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write(complete);
+    setTimeout(() => res.socket.destroy(), 20); // no chunked terminator
+  });
+  const upstreamPort = await listen(upstream);
+  const am = new AccountManager(makeAccounts(2), 0.98);
+  const proxy = startProxy(am, upstreamPort, { continuityMode: true });
+  const proxyPort = await listen(proxy);
+
+  try {
+    const r = await streamPost(proxyPort);
+    assert.equal(r.status, 200, `a finished answer must not become a 529, got:\n${r.body}`);
+    assert.equal(r.cleanEnd, true);
+    assert.equal(r.body, complete);
+    assert.equal(requests, 1);
+  } finally {
+    proxy.close();
+    upstream.close();
+  }
+});
+
+test('continuity retries return the discarded attempt\'s staged bytes to the shared response budget', async () => {
+  const big = 'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"text":"'
+    + 'y'.repeat(15_000) + '"}}\n\n';
+  const complete = 'event: message_start\ndata: {"type":"message_start"}\n\n'
+    + 'event: message_stop\ndata: {"type":"message_stop"}\n\n';
+  let requests = 0;
+  const upstream = http.createServer((_req, res) => {
+    requests += 1;
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    if (requests <= 4) {
+      res.write(big);
+      setTimeout(() => res.socket.destroy(), 10);
+      return;
+    }
+    res.end(complete);
+  });
+  const upstreamPort = await listen(upstream);
+  const am = new AccountManager(makeAccounts(1), 0.98);
+  const proxy = startProxy(am, upstreamPort, { continuityMode: true, maxBufferedResponseBytes: 40_000 });
+  const proxyPort = await listen(proxy);
+
+  try {
+    await withEnv({
+      TEAMCLAUDE_OVERLOAD_BACKOFF_BASE_MS: '10',
+      TEAMCLAUDE_OVERLOAD_BACKOFF_CAP_MS: '10',
+    }, async () => {
+      const r = await streamPost(proxyPort, { method: 'GET' });
+      assert.equal(requests, 5);
+      assert.equal(r.status, 200, `discarded attempts must not exhaust the budget, got:\n${r.body}`);
+      assert.equal(r.body, complete);
+    });
+  } finally {
+    proxy.close();
+    upstream.close();
+  }
+});
+
+test('a stream refused by the shared response budget is not blamed on the per-request limit', async () => {
+  const big = 'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"text":"'
+    + 'z'.repeat(8_000) + '"}}\n\n';
+  const upstream = http.createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end('event: message_start\ndata: {"type":"message_start"}\n\n' + big
+      + 'event: message_stop\ndata: {"type":"message_stop"}\n\n');
+  });
+  const upstreamPort = await listen(upstream);
+  const am = new AccountManager(makeAccounts(1), 0.98);
+  const proxy = startProxy(am, upstreamPort, { continuityMode: true, maxBufferedResponseBytes: 6_000 });
+  const proxyPort = await listen(proxy);
+
+  try {
+    const r = await streamPost(proxyPort);
+    assert.equal(r.status, 502);
+    const message = JSON.parse(r.body).error.message;
+    assert.doesNotMatch(message, /-byte response limit/, message);
+    assert.match(message, /buffer/i, message);
+  } finally {
+    proxy.close();
+    upstream.close();
+  }
+});
+
+test('recovery mode: running out of response budget mid-stream injects a retryable error (no silent truncation)', async () => {
+  const big = 'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"text":"'
+    + 'w'.repeat(8_000) + '"}}\n\n';
+  const upstream = http.createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write('event: message_start\ndata: {"type":"message_start"}\n\n');
+    setTimeout(() => res.end(big + 'event: message_stop\ndata: {"type":"message_stop"}\n\n'), 20);
+  });
+  const upstreamPort = await listen(upstream);
+  const am = new AccountManager(makeAccounts(1), 0.98);
+  const proxy = startProxy(am, upstreamPort, { maxBufferedResponseBytes: 6_000 });
+  const proxyPort = await listen(proxy);
+
+  try {
+    const r = await streamPost(proxyPort);
+    assert.equal(r.status, 200);
+    assert.equal(r.cleanEnd, true);
+    assert.ok(!r.body.includes('message_stop'));
+    assert.equal(lastErrorEvent(r.body)?.error?.type, 'overloaded_error',
+      `a truncated stream must end with the retryable error, got:\n${r.body}`);
+  } finally {
+    proxy.close();
+    upstream.close();
+  }
+});
+
+// Settles with how the response ended, or 'open' when it is still hanging.
+function requestWithin(port, ms, path = '/v1/messages') {
+  const isStatus = path === '/teamclaude/status';
+  return new Promise(resolve => {
+    let timer;
+    const req = http.request({
+      host: '127.0.0.1', port, path, method: isStatus ? 'GET' : 'POST',
+      headers: { 'content-type': 'application/json' },
+    }, res => {
+      res.resume();
+      res.once('end', () => { clearTimeout(timer); resolve({ status: res.statusCode, ended: 'end' }); });
+      res.once('aborted', () => { clearTimeout(timer); resolve({ status: res.statusCode, ended: 'aborted' }); });
+    });
+    timer = setTimeout(() => { req.destroy(); resolve({ ended: 'open' }); }, ms);
+    req.once('error', () => { clearTimeout(timer); resolve({ ended: 'closed' }); });
+    req.end(isStatus ? undefined : JSON.stringify({ model: 'x', messages: [] }));
+  });
+}
+
+const quietErrors = async fn => {
+  const original = console.error;
+  const errors = [];
+  console.error = (...args) => errors.push(args.map(String).join(' '));
+  try {
+    await fn(errors);
+  } finally {
+    console.error = original;
+  }
+};
+
+test('an exception after the body was read always ends the response (never left open)', async () => {
+  const upstream = http.createServer((_req, res) => res.end('{}'));
+  const upstreamPort = await listen(upstream);
+  const am = new AccountManager(makeAccounts(1), 0.98);
+  const proxy = createProxyServer(am, {
+    proxy: { apiKey: 'k' },
+    upstream: `http://127.0.0.1:${upstreamPort}`,
+    activeWarmup: false,
+  }, { onRequestStart: () => { throw new Error('hook exploded'); } });
+  const proxyPort = await listen(proxy);
+
+  try {
+    await quietErrors(async () => {
+      const r = await requestWithin(proxyPort, 2000);
+      assert.notEqual(r.ended, 'open', 'the client must get an answer or a closed socket');
+      if (r.ended === 'end') assert.equal(r.status, 502);
+    });
+  } finally {
+    proxy.close();
+    upstream.close();
+  }
+});
+
+test('a throwing stream cleanup still ends a response whose headers went out', async () => {
+  const upstream = http.createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end('event: message_start\ndata: {"type":"message_start"}\n\n'
+      + 'event: message_stop\ndata: {"type":"message_stop"}\n\n');
+  });
+  const upstreamPort = await listen(upstream);
+  const am = new AccountManager(makeAccounts(1), 0.98);
+  const proxy = startProxy(am, upstreamPort);
+  const proxyPort = await listen(proxy);
+  // Any step of the cleanup chain throwing (2026-09-08: a ledger underflow)
+  // must not leave the client waiting forever.
+  const originalDispose = SseFramer.prototype.dispose;
+  SseFramer.prototype.dispose = function () { throw new Error('cleanup exploded'); };
+
+  try {
+    await quietErrors(async () => {
+      const r = await requestWithin(proxyPort, 2000);
+      assert.notEqual(r.ended, 'open');
+    });
+  } finally {
+    SseFramer.prototype.dispose = originalDispose;
+    proxy.close();
+    upstream.close();
+  }
+});
+
+test('/teamclaude/status that fails to build its body answers an error instead of hanging', async () => {
+  const am = new AccountManager(makeAccounts(1), 0.98);
+  const proxy = startProxy(am, 9);
+  const proxyPort = await listen(proxy);
+  am.getStatus = () => { throw new Error('status exploded'); };
+
+  try {
+    await quietErrors(async () => {
+      const r = await requestWithin(proxyPort, 2000, '/teamclaude/status');
+      assert.notEqual(r.ended, 'open');
+      if (r.ended === 'end') assert.notEqual(r.status, 200, 'a failed status must not claim 200');
+    });
+  } finally {
+    proxy.close();
+  }
+});
+
+test('a client that aborts while sending its body is not logged as an unhandled error', async () => {
+  const upstream = http.createServer((_req, res) => res.end('{}'));
+  const upstreamPort = await listen(upstream);
+  const am = new AccountManager(makeAccounts(1), 0.98);
+  const proxy = startProxy(am, upstreamPort);
+  const proxyPort = await listen(proxy);
+
+  try {
+    await quietErrors(async errors => {
+      await new Promise(resolve => {
+        const req = http.request({
+          host: '127.0.0.1', port: proxyPort, path: '/v1/messages', method: 'POST',
+          headers: { 'content-type': 'application/json', 'content-length': '1000' },
+        });
+        req.once('error', () => resolve());
+        req.write('{"model":');
+        setTimeout(() => { req.destroy(); resolve(); }, 30);
+      });
+      await delay(100);
+      assert.deepEqual(errors.filter(e => e.includes('Unhandled error')), []);
+    });
+    const again = await requestWithin(proxyPort, 2000);
+    assert.equal(again.status, 200, 'the proxy must stay serviceable');
+  } finally {
+    proxy.close();
+    upstream.close();
+  }
+});
+
+test('codex: one oversized event does not switch off usage parsing for the rest of the stream', async () => {
+  const bigEvent = 'event: response.created\ndata: {"type":"response.created","response":{"instructions":"'
+    + 'i'.repeat(1_200_000) + '"}}\n\n';
+  const completed = 'event: response.completed\ndata: {"type":"response.completed","response":{"usage":{"input_tokens":11,"output_tokens":7}}}\n\n';
+  const upstream = http.createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write(bigEvent);
+    setTimeout(() => res.end(completed), 30);
+  });
+  const upstreamPort = await listen(upstream);
+  const am = new AccountManager([{
+    name: 'codex-pro',
+    provider: 'codex',
+    type: 'oauth',
+    accessToken: 'pooled-access-token',
+    refreshToken: 'refresh-token',
+    accountId: 'workspace-123',
+    accountUuid: 'workspace-123',
+    expiresAt: Date.now() + 3_600_000,
+  }]);
+  const proxy = createProxyServer(am, {
+    provider: 'codex',
+    proxy: { apiKey: 'k' },
+    upstream: `http://127.0.0.1:${upstreamPort}`,
+    activeWarmup: false,
+    codexUsageRefresh: false,
+  });
+  const proxyPort = await listen(proxy);
+
+  try {
+    const res = await fetch(`http://127.0.0.1:${proxyPort}/codex/responses`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'gpt-5.6', input: 'hi' }),
+    });
+    const text = await res.text();
+    assert.equal(res.status, 200);
+    assert.ok(text.endsWith(completed));
+    assert.equal(am.accounts[0].usage.totalInputTokens, 11);
+    assert.equal(am.accounts[0].usage.totalOutputTokens, 7);
+  } finally {
+    proxy.close();
+    upstream.close();
   }
 });
