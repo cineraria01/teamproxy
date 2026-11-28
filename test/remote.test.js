@@ -83,6 +83,66 @@ test('HUD page carries no data and no inline secret', () => {
   assert.doesNotMatch(HUD_HTML, /"accounts"\s*:/);
 });
 
+// The page script in a tiny fake DOM: just enough elements, events and fetch to drive a button.
+function runHud(responses) {
+  const make = tag => ({ tag, children: [], style: {}, hidden: false, textContent: '', className: '', value: '',
+    appendChild(child) { this.children.push(child); return child; } });
+  const byId = new Map();
+  const listeners = {};
+  const calls = [];
+  const document = {
+    hidden: false,
+    getElementById: id => byId.get(id) ?? byId.set(id, make('#' + id)).get(id),
+    createElement: make,
+    addEventListener: (type, fn) => { (listeners[type] ||= []).push(fn); },
+  };
+  const fetch = async (path, init) => {
+    calls.push({ path, method: init.method, body: init.body });
+    const [status, body] = responses(path, init);
+    return { status, ok: status >= 200 && status < 300, json: async () => body };
+  };
+  const script = HUD_HTML.slice(HUD_HTML.indexOf('<script>') + 8, HUD_HTML.indexOf('</script>'));
+  new Function('document', 'fetch', 'localStorage', 'setInterval', 'Date', script)(
+    document, fetch, { getItem: () => TOKEN, setItem() {}, removeItem() {} }, () => 0, Date);
+  const find = (node, text) => node.textContent === text ? node
+    : node.children.map(c => find(c, text)).find(Boolean) ?? null;
+  return { calls, document, listeners, byId, button: text => find(byId.get('list'), text) };
+}
+const ticks = async () => { for (let i = 0; i < 10; i++) await new Promise(resolve => setImmediate(resolve)); };
+
+test('HUD page: an action names its account; 409 account_changed re-reads the list; coming back refreshes', async () => {
+  const status = { pool: 'claude', version: null, requests: { active: 0 }, updatedAt: new Date().toISOString(),
+    accounts: [{ n: 1, name: 'a1', enabled: true, state: 'ready', order: 1 }, { n: 2, name: 'a2', enabled: true, state: 'ready', order: 2 }] };
+  const hud = runHud((path, init) => init.method === 'GET' ? [200, status]
+    : [409, { error: 'account_changed', n: 2, name: 'a3' }]);
+  await ticks();
+  assert.deepEqual(hud.calls.map(c => c.method), ['GET']);
+  // Card order = selection order, so the second 끄기 button is a2's.
+  const offs = [];
+  const walk = node => { if (node.textContent === '끄기') offs.push(node); node.children.forEach(walk); };
+  walk(hud.byId.get('list'));
+  offs[1].onclick();
+  await ticks();
+  const post = hud.calls[1];
+  assert.equal(post.path, '/teamproxy/accounts/2/disable');
+  assert.deepEqual(JSON.parse(post.body), { name: 'a2' });
+  assert.match(hud.byId.get('msg').textContent, /계정 목록이 바뀌었습니다.*다시 고르세요/);
+  assert.equal(hud.byId.get('msg').className, 'err');
+  assert.deepEqual(hud.calls.map(c => c.method), ['GET', 'POST', 'GET'], 'the list is read again');
+  // The priority buttons send the name too.
+  hud.button('맨 앞으로').onclick();
+  await ticks();
+  assert.deepEqual(JSON.parse(hud.calls[3].body), { name: 'a1', priority: 'top' });
+  // Back from a hidden tab: the list is refreshed at once, not on the next 10 s tick.
+  const before = hud.calls.length;
+  hud.document.hidden = true;
+  hud.listeners.visibilitychange?.forEach(fn => fn());
+  hud.document.hidden = false;
+  hud.listeners.visibilitychange?.forEach(fn => fn());
+  await ticks();
+  assert.deepEqual(hud.calls.slice(before).map(c => c.method), ['GET']);
+});
+
 const NOW = Date.parse('2026-11-13T00:00:00Z');
 function snapshot(quota, extra = {}) {
   return {
@@ -593,6 +653,34 @@ test('a direct non-loopback request to /teamproxy/* is refused even with the pro
   }
   // The legacy direct path itself still works with the proxy key (unchanged behavior).
   assert.equal((await direct('/teamclaude/status', { headers: key })).status, 200);
+});
+
+// Real `tailscale serve` dials the proxy from loopback (serveArgs: http://127.0.0.1:<port>), so serve headers
+// on a direct LAN/tailnet connection are forged: they must not skip allowLogins, the serve-only fence or proxy.apiKey.
+test('serve headers on a direct non-loopback connection are refused, token or not', { timeout: 20000 }, async t => {
+  const address = externalIPv4();
+  if (!address) { t.skip('no non-loopback IPv4 address on this machine'); return; }
+  const { port, configPath } = await startServer(t, { remote: remoteOn, host: '0.0.0.0' });
+  const direct = (path, opts = {}) => new Promise((resolve, reject) => {
+    const out = http.request({ host: address, port, path, ...opts }, res => {
+      const chunks = [];
+      res.on('data', c => chunks.push(c));
+      res.once('end', () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString() }));
+    });
+    out.once('error', reject);
+    out.end();
+  });
+  for (const [path, method] of [['/teamproxy/status', 'GET'], ['/v1/models', 'GET'], ['/teamproxy/accounts/1/disable', 'POST'],
+    ['/teamclaude/status', 'GET']]) {
+    const res = await direct(path, { method, headers: serve({ 'x-api-key': TOKEN }) });
+    assert.equal(res.status, 403, path);
+    assert.doesNotMatch(res.body, /account-a/, path);
+  }
+  const xff = await direct('/teamproxy/status', { headers: { 'x-forwarded-for': '100.64.0.9', 'x-api-key': TOKEN } });
+  assert.equal(xff.status, 403);
+  assert.equal(JSON.parse(await readFile(configPath, 'utf8')).accounts[0].enabled, undefined, 'nothing was written');
+  // The same request from loopback (where serve really comes from) still passes.
+  assert.equal((await request(port, '/teamproxy/status', { headers: serve({ 'x-api-key': TOKEN }) })).status, 200);
 });
 
 test('local /teamproxy/* refuses cross-site POSTs and non-loopback Host names (L2)', { timeout: 20000 }, async t => {
