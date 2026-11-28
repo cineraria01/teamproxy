@@ -13,6 +13,7 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { emit } from './app-json.js';
+import { supervisorOf } from './platform.js';
 
 const DEFAULT_URL = 'https://github.com/cineraria01/teamproxy.git';
 const CODEX_CLIENT_VERSION_FALLBACK = '0.162.1';
@@ -24,7 +25,7 @@ const POOLS = {
   teamgrok: { prefix: ['grok'], file: 'teamgrok.json', probe: () => ({ path: '/v1/models' }) },
   teamcursor: { prefix: ['cursor'], file: 'teamcursor.json', probe: () => ({ method: 'POST', path: '/aiserver.v1.DashboardService/GetMe', body: '{}', headers: { 'content-type': 'application/json', 'connect-protocol-version': '1' } }) },
 };
-const RESTART_TIMEOUT_MS = 120_000; // a cold supervisor shell has taken ~90 s to bring the proxy up
+export const RESTART_TIMEOUT_MS = 120_000; // a cold supervisor shell has taken ~90 s to bring the proxy up
 const SELF_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
@@ -148,10 +149,10 @@ async function updateInstall({ root, entry, repo, stage, target, targetHash, opt
   if (!existsSync(join(stage, 'src', 'update.js'))) say(`주의: ${repo.short}에는 update 명령이 없습니다 — 이 판으로 내리면 다음 갱신은 손 절차로 해야 합니다`);
 
   for (const p of restartPools) {
-    p.method = restartMethod(p.pool);
+    p.method = restartMethod(p);
     if (!p.method) {
       entry.result = 'no_restart_method';
-      say(`멈춤: ${p.pool}을 다시 띄울 감독자를 찾지 못했습니다(systemd 사용자 단위도, launchd가 감독하는 hc 터미널 <풀>-proxy도 없음). `
+      say(`멈춤: ${p.pool}을 다시 띄울 감독자를 찾지 못했습니다(systemd 사용자 단위도, 이 서버를 돌리는 launchd 감독 hc 터미널 <풀>-proxy도 없음). `
         + '--no-restart로 파일만 바꾼 뒤 손으로 다시 띄우세요');
       return;
     }
@@ -279,6 +280,8 @@ async function restartAndVerify(p, pollMs, say, { restoring = false } = {}) {
     await sleep(Math.min(pollMs, 500));
   }
   if (!fresh) return `${RESTART_TIMEOUT_MS / 1000}초 안에 새 서버가 뜨지 않음`;
+  // A server outside the supervisor (e.g. `run`'s auto-start winning the gap) is a new pid too: not a restart.
+  if (!p.method.owns(fresh.pid)) return `새 서버(pid ${fresh.pid})가 ${p.method.label}의 것이 아님 — 감독 밖 서버`;
   Object.assign(p, { pid: fresh.pid, port: fresh.port, entry: fresh.entry, root: fresh.root, lifecycleId: fresh.lifecycleId });
 
   const status = statusJson(p);
@@ -483,36 +486,14 @@ export function sameAccounts(statusAccounts, before) {
 }
 
 /**
- * A supervisor that starts the pool again: a systemd user unit, or (macOS) a launchd job owning
- * the Herdr core terminal `<pool>-proxy` (`teamproxy-hc-server`, 2026-11-02). Ending that terminal
- * makes launchd start a fresh one. (The older tmux session `proxy` is no longer looked for: tmux
- * removed 2026-11-13.)
+ * The supervisor that runs this server and starts it again (src/platform.js supervisorOf: a systemd user unit, or
+ * a launchd job owning the Herdr core terminal `<pool>-proxy`; ending that terminal makes launchd start a fresh
+ * one), or null. The tmux session `proxy` is no longer looked for (tmux removed 2026-11-13).
  */
-function restartMethod(pool) {
-  if (run('systemctl', ['--user', 'is-active', '--quiet', pool]).status === 0) {
-    return { cmd: ['systemctl', '--user', 'restart', pool], label: `systemctl --user restart ${pool}` };
-  }
-  if (process.platform !== 'darwin') return null;
-  const name = `${pool}-proxy`;
-  const hc = run('hc', ['get', name, '--json']);
-  let hcLive = false;
-  try { hcLive = hc.status === 0 && JSON.parse(hc.stdout).state === 'live'; } catch { /* not hc JSON */ }
-  if (!hcLive) return null;
-  const label = launchdLabel(pool);
-  if (!label) return null;
-  return { cmd: ['hc', 'kill', name], label: `hc kill ${name} (launchd ${label})` };
-}
-
-/** The running launchd job for this pool: label `….<pool>`, or one whose process is `teamproxy-hc-server <pool>`. */
-function launchdLabel(pool) {
-  const jobs = run('launchctl', ['list']).stdout.split('\n').map(l => l.trim().split(/\s+/))
-    .filter(([pid, , label]) => /^\d+$/.test(pid) && label?.includes(pool));
-  const byLabel = jobs.find(([, , label]) => label.endsWith(`.${pool}`));
-  if (byLabel) return byLabel[2];
-  return jobs.find(([pid]) => {
-    const cmd = run('ps', ['-ww', '-o', 'command=', '-p', pid]).stdout;
-    return new RegExp(`teamproxy-hc-server ${pool}(\\s|$)`).test(cmd);
-  })?.[2] ?? null;
+function restartMethod(p) {
+  const s = supervisorOf(p.pool, p.configPath);
+  if (!s?.running || !s.restart || !s.owns(p.pid)) return null;
+  return { cmd: s.restart, label: s.restartLabel, owns: s.owns };
 }
 
 let codexVersion;

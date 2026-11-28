@@ -311,7 +311,10 @@ hc kill teamclaude-proxy                    # 재시작(launchd가 다시 띄운
 - 재시작하면 그 프록시를 거치던 진행 중 요청이 끊기고, Codex 쪽은 실행 중인 teamcodex 화면 세션까지 죽는다.
   계정 설정만 바뀐 것이면 재시작하지 말고 위 명령이나 `R`로 반영한다.
 - 설정 파일을 직접 고쳤으면 워커에 SIGHUP을 보내 무중단으로 다시 읽힌다. 워커 pid는 `<설정>.server.json`의 `workerPid`다.
-- `<풀> restart`는 포그라운드로 서버를 띄우므로 launchd 운영에서는 쓰지 않는다. 프록시를 거치는 Claude Code 세션 안에서는
+- `<풀> restart`는 진행 중 요청이 끝나기를 기다린 뒤(최대 15초) 감독을 거쳐 다시 띄운다: launchd가 감독하는 hc 터미널
+  `<풀>-proxy`면 `hc kill <풀>-proxy`, systemd 사용자 단위면 `systemctl --user restart <풀>`. 친 터미널에서 서버를 돌리지
+  않는다. 감독이 없는 기계(손으로 띄운 서버)만 그 자리에서 다시 띄운다. `<풀> stop`은 launchd 아래에서는 거절하고 끄는 법
+  (`launchctl bootout gui/<uid>/<라벨>`)을 알려 준다(KeepAlive가 곧 다시 띄우므로). 프록시를 거치는 Claude Code 세션 안에서는
   자기 프록시의 `stop`·`restart`가 거부된다.
 
 ### 다른 기계의 풀 쓰기 (클라이언트 모드)
