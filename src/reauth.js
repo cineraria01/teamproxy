@@ -174,6 +174,10 @@ export function reauthenticateTuiAccount(tui, account) {
     errorReason: account.errorReason,
     errorFromRefresh: account._errorFromRefresh,
     refreshRetryAt: account._refreshRetryAt,
+    // updateAccountTokens clears both; without them a usage-poll park would
+    // no longer heal on the next valid poll.
+    errorFromUsagePoll: account._errorFromUsagePoll,
+    usageAuthStreak: account._usageAuthStreak,
   };
   const configAccount = findAccountByIdentity(tui.config.accounts, account);
   const previousConfig = configAccount ? { ...configAccount } : null;
@@ -263,6 +267,10 @@ export function reauthenticateTuiAccount(tui, account) {
       else account._errorFromRefresh = previousLive.errorFromRefresh;
       if (previousLive.refreshRetryAt === undefined) delete account._refreshRetryAt;
       else account._refreshRetryAt = previousLive.refreshRetryAt;
+      if (previousLive.errorFromUsagePoll === undefined) delete account._errorFromUsagePoll;
+      else account._errorFromUsagePoll = previousLive.errorFromUsagePoll;
+      if (previousLive.usageAuthStreak === undefined) delete account._usageAuthStreak;
+      else account._usageAuthStreak = previousLive.usageAuthStreak;
       if (configAccount && previousConfig) {
         Object.keys(configAccount).forEach(key => delete configAccount[key]);
         Object.assign(configAccount, previousConfig);
