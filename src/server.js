@@ -5337,6 +5337,7 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
         ctx.streamIdleTimeoutMs,
         ctx.streamTotalTimeoutMs,
         ctx.reserveResponseBytes,
+        ctx.releaseReservedResponseBytes,
         ctx.reserveAuxiliaryResponseBytes,
         ctx.releaseAuxiliaryResponseBytes,
         parseStreamUsage,
@@ -5378,7 +5379,9 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
           type: 'error',
           error: {
             type: 'proxy_error',
-            message: `Upstream stream exceeded the ${ctx.maxResponseBytes}-byte response limit.`,
+            message: outcome.limitReason === 'buffer-budget'
+              ? 'Proxy response buffer is full (shared by every in-flight response); please retry.'
+              : `Upstream stream exceeded the ${ctx.maxResponseBytes}-byte response limit.`,
           },
         }));
         return;
@@ -5725,6 +5728,7 @@ async function streamResponse(
   streamIdleTimeoutMs = DEFAULT_STREAM_IDLE_TIMEOUT_MS,
   streamTotalTimeoutMs = null,
   reserveResponseBytes = () => true,
+  releaseReservedResponseBytes = () => {},
   reserveAuxiliaryResponseBytes = () => true,
   releaseAuxiliaryResponseBytes = () => {},
   parseUsage = true,
@@ -5794,6 +5798,11 @@ async function streamResponse(
       );
   const bufferedFrames = transactional ? [] : null;
   let bufferedBytes = 0;
+  // Shared-budget bytes this attempt's staged frames hold. An attempt that is
+  // discarded (never flushed) hands them back at once — otherwise every
+  // continuity retry would keep its dead attempt in the ledger until the
+  // client response ends, and a few retries of a large stream exhaust it.
+  let stagedReservedBytes = 0;
   let spillFile = null;
   let spillPath = null;
   let spillUnlinked = false;
@@ -5806,6 +5815,9 @@ async function streamResponse(
     reason: null,
     preStreamFailure: null,
     limitExceeded: false,
+    // 'response-limit' (this request's maxResponseBytes) or 'buffer-budget'
+    // (the proxy-wide response buffer is full) when limitExceeded is set.
+    limitReason: null,
     completed: false,
     responseCompleted: false,
   };
@@ -5911,13 +5923,16 @@ async function streamResponse(
   const stageChunk = async (bytes, auxiliaryReservationBytes = 0) => {
     if (bufferedBytes + bytes.length > transactionMaxBytes) {
       outcome.limitExceeded = true;
+      outcome.limitReason = 'response-limit';
       return false;
     }
     const reservationBytes = auxiliaryReservationBytes || bytes.length;
     if (!reserveResponseBytes(reservationBytes)) {
       outcome.limitExceeded = true;
+      outcome.limitReason = 'buffer-budget';
       return false;
     }
+    stagedReservedBytes += reservationBytes;
     if (auxiliaryReservationBytes > 0) {
       framer.releaseForwarded(auxiliaryReservationBytes, false);
       releaseAuxiliaryResponseBytes(auxiliaryReservationBytes);
@@ -6061,6 +6076,7 @@ async function streamResponse(
       const bytes = framer ? framer.push(step.value) : step.value;
       if (framer?.limitExceeded) {
         outcome.limitExceeded = true;
+        outcome.limitReason = 'buffer-budget';
         break;
       }
       if (!framer) {
@@ -6134,6 +6150,9 @@ async function streamResponse(
     if (!framer) terminalObserver?.dispose();
     encodedTerminalObserver?.dispose();
     releaseAuxiliaryResponseBytes(sseBufferBytes);
+    // Headers still deferred = nothing of this attempt was exposed (a flush
+    // commits them with its first chunk), so its staged frames are dropped.
+    if (stagedReservedBytes > 0 && !res.headersSent) releaseReservedResponseBytes(stagedReservedBytes);
     // Only end a response whose headers went out — a deferred-headers response
     // being handed back for replay (preStreamFailure) must stay untouched.
     if (res.headersSent && !res.writableEnded) res.end();
