@@ -10,7 +10,7 @@ import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { assertSafeProxyConfig, loadOrCreateConfig, loadConfig, atomicConfigUpdate, getConfigPath, getServerStatePath, writeServerState, readServerState, clearServerState, readQuotaCache, writeQuotaCache, writeQuotaCacheSync, removeQuotaTempFilesSync, normalizeTokenRefreshIntervalMs, applyOAuthTokens, createTokenRefreshPersister, findConfigAccount, planOAuthImport, storedCredentialMatches, syncAccountsFromDisk } from './config.js';
 import { AccountManager } from './account-manager.js';
-import { createProxyServer, keyMatches } from './server.js';
+import { createProxyServer, isOriginFormTarget, keyMatches } from './server.js';
 import { applyLocalByokKey, applyRemoteByokKey, matchByokSurface, normalizeByokConfig } from './byok.js';
 import { importCredentials, loginOAuth, fetchProfile, refreshAccessToken, isTokenExpiringSoon } from './oauth.js';
 import {
@@ -706,6 +706,14 @@ async function superviseServerCommand() {
   }
 
   const listener = http.createServer((req, res) => {
+    // `OPTIONS *`, `GET *x/`, absolute-form: never forwarded (the worker refuses them too, see isOriginFormTarget).
+    if (!isOriginFormTarget(req.url)) {
+      rejectPublicRequest(req, res, 400, { 'content-type': 'application/json' }, {
+        type: 'error',
+        error: { type: 'invalid_request_error', message: 'Request target must be a path beginning with a single /.' },
+      });
+      return;
+    }
     const clientKey = req.headers['x-api-key'];
     const authorization = req.headers.authorization;
     const hasRecoveryMarker = hasClaudeRecoveryMarker(authorization);
@@ -3982,7 +3990,7 @@ async function apiCommand() {
     console.error('Example: teamcodex api /api/oauth/claude_cli/roles');
     process.exit(1);
   }
-  if (!path.startsWith('/') || path.startsWith('//')) {
+  if (!isOriginFormTarget(path)) {
     console.error('The api command requires a relative API path beginning with a single /.');
     process.exit(1);
   }
