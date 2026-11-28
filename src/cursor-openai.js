@@ -440,9 +440,8 @@ export function killLiveCursorAgents() {
 /**
  * SIGTERM always means the worker is going (stop, restart, the supervisor's recycle, which SIGKILLs it
  * workerRecycleGraceMs later): kill the runs at once, not at 'exit'. SIGHUP / SIGINT end the process only when
- * nothing else listens (the worker's SIGHUP reloads accounts): then too. A worker in TUI mode has no SIGTERM handler
- * and so no 'exit' event; when this listener is the only one, the signal is raised again so the process still ends
- * the default way.
+ * nothing else listens (the worker's SIGHUP reloads accounts): then too. When this listener is the only one for the
+ * signal, nothing else would end the process, so the signal is raised again and it ends the default way.
  */
 function onEndingSignal(signal) {
   const alone = process.listenerCount(signal) === 1;
