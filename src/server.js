@@ -3110,7 +3110,10 @@ export function createProxyServer(accountManager, config, hooks = {}) {
         }
       }
     } catch (err) {
-      if (!bodyDeadline?.didTimeout()) {
+      // A client that hangs up mid-body (Node's `Error: aborted`, ECONNRESET)
+      // is routine, not a proxy fault — no error line for it.
+      const clientAborted = req.aborted || err?.code === 'ECONNRESET';
+      if (!bodyDeadline?.didTimeout() && !clientAborted) {
         console.error('[TeamClaude] Unhandled error:', err);
       }
       endFailedResponse(res);
