@@ -242,7 +242,8 @@ test('lane home: the tool fence is enforced and kept, old chats and transcripts 
   const old = new Date(Date.now() - 2 * HOUR);
   await utimes(config, old, old);
   enforceLaneConfig(home);
-  assert.equal((await stat(config)).mtimeMs, old.getTime(), 'already right: not rewritten');
+  // Within 1 ms: Node 20's mtimeMs carries a fraction (…075.999 for …076); a rewrite would read now, hours later.
+  assert.ok(Math.abs((await stat(config)).mtimeMs - old.getTime()) < 1, 'already right: not rewritten');
 
   const chat = name => join(home, '.config', 'cursor', 'chats', 'wshash', name);
   const transcript = name => join(home, '.cursor', 'projects', 'ws', 'agent-transcripts', name);
