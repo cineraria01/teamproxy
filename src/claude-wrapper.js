@@ -56,7 +56,7 @@ function managedTargets(paths) {
   ];
 }
 
-function parseSemanticVersion(value) {
+export function parseSemanticVersion(value) {
   const match = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.exec(value);
   if (!match) return null;
   const prerelease = match[4]?.split('.') ?? [];

@@ -541,6 +541,32 @@ test('uses exact cmux launch argv and environment fields instead of rendered ps 
   );
 });
 
+test('a session still on the Claude version an update replaced counts as the trusted Claude', async t => {
+  const fx = await fixture(t);
+  const versions = join(fx.root, 'share', 'claude', 'versions');
+  const elsewhere = join(fx.root, 'elsewhere');
+  await mkdir(versions, { recursive: true });
+  await mkdir(elsewhere);
+  for (const path of [join(versions, '2.1.330'), join(versions, '2.1.332'), join(versions, 'not-a-version'),
+    join(elsewhere, '2.1.330')]) {
+    await writeFile(path, '#!/bin/sh\n', { mode: 0o755 });
+  }
+  const trusted = join(versions, '2.1.332');
+  const runningOn = async executablePath => sameClaudeProcess(
+    { ...fx.session, launchCommand: { ...fx.session.launchCommand, executablePath } },
+    processInfo(fx, {
+      executablePath,
+      launchArgv: [executablePath, '--session-id', SESSION_ID],
+      command: `${executablePath} --session-id ${SESSION_ID}`,
+    }),
+    trusted,
+  );
+  assert.equal(await runningOn(trusted), true);
+  assert.equal(await runningOn(join(versions, '2.1.330')), true);
+  assert.equal(await runningOn(join(versions, 'not-a-version')), false);
+  assert.equal(await runningOn(join(elsewhere, '2.1.330')), false);
+});
+
 test('syncs and identity-checks the recovery claim directory before returning', async t => {
   const fx = await fixture(t);
   const claimDir = `${fx.storePath}.recovery-claims`;

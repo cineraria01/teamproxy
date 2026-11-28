@@ -1,8 +1,9 @@
 import { execFile } from 'node:child_process';
 import { constants } from 'node:fs';
 import { access, realpath } from 'node:fs/promises';
-import { delimiter, join } from 'node:path';
+import { basename, delimiter, dirname, join } from 'node:path';
 import { promisify } from 'node:util';
+import { parseSemanticVersion } from './claude-wrapper.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -125,6 +126,16 @@ function selectorMatches(info, sessionId) {
   return true;
 }
 
+// Claude Code keeps each version as versions/<semver> (the folder `findNewestClaudeVendor` reads), and its updater
+// moves the PATH `claude` to the newest one. A session started before an update still runs the version it started
+// on: another version in the same folder is the same trusted install.
+function sameClaudeInstall(executable, trusted) {
+  return executable === trusted
+    || (dirname(executable) === dirname(trusted)
+      && parseSemanticVersion(basename(trusted)) !== null
+      && parseSemanticVersion(basename(executable)) !== null);
+}
+
 export async function sameClaudeProcess(
   session,
   info,
@@ -162,9 +173,9 @@ export async function sameClaudeProcess(
       realpath(info.cwd),
       realpath(session.cwd),
     ]);
-    return processExecutable === trustedExecutable
-      && processLaunchExecutable === trustedExecutable
-      && launchExecutable === trustedExecutable
+    return processLaunchExecutable === processExecutable
+      && launchExecutable === processExecutable
+      && sameClaudeInstall(processExecutable, trustedExecutable)
       && processCwd === sessionCwd;
   } catch {
     return false;
