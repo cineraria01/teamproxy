@@ -19,8 +19,8 @@ sys.path.insert(0, str(HUD))
 import launcher  # noqa: E402
 
 
-def eventually(predicate):
-    deadline = time.monotonic() + 8
+def eventually(predicate, seconds=8):
+    deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         if predicate():
             return
@@ -43,52 +43,36 @@ def drain(fd, into):
 
 def herdr_footer():
     """Inside a Herdr terminal the CLI runs in it directly (so Herdr sees its status) and the footer is a Herdr
-    split under it, closed when the CLI exits. Fake herdr-app and hc record what the launcher asked."""
+    split under it, closed when the CLI exits. Fake herdr-app and hc record what the launcher asked; the fake
+    split starts the footer program like Herdr does, so its own end can be watched."""
     with tempfile.TemporaryDirectory(prefix="tcodex-test-") as directory:
         folder = Path(directory)
         calls = folder / "calls.jsonl"
+        foot_pid = folder / "foot.pid"
         log = f"open({str(calls)!r}, 'a').write(json.dumps(sys.argv[1:]) + chr(10))\n"
         # herdr-app and hc sit in folders of their own so a run can leave either off PATH (a machine with Herdr core
         # only, or an HC_TERMINAL_ID inherited onto a PATH without hc).
         (folder / "app").mkdir()
         (folder / "core").mkdir()
+        (folder / "home").mkdir()
         (folder / "app/herdr-app").write_text(
-            f"#!{sys.executable}\nimport json, os, sys\n{log}"
+            f"#!{sys.executable}\nimport json, os, signal, subprocess, sys\n{log}"
             "a = sys.argv[1:]\n"
-            "print(json.dumps({'spaces': [{'tabs': [{'terminals': [{'terminal': 't-me', 'pane': 'p-me'}]}]}]}"
-            " if a == ['ls'] else {'pane': 'p-foot', 'terminal': 't-foot'} if a[1:2] == ['pane.split']"
-            " else {'ok': True}))\n"
-            # The footer's size, like Herdr: a split starts at half the pane (FOOT_FIRST: placeholder rows shown
-            # FOOT_FIRST_N times before that), and a resize lands only after hc has answered once more with the old
-            # rows, or FOOT_LAG seconds later (load; FOOT_LAGS: one per resize), or never (FOOT_DROP).
-            # FOOT_ROWPX px a row (20) plus FOOT_CHROME px (60, as measured), at least one row.
-            f"state = {str(folder / 'foot.json')!r}\n"
             "if a[1:2] == ['pane.split']:\n"
-            "    first, n = os.environ.get('FOOT_FIRST'), int(os.environ.get('FOOT_FIRST_N', '1'))\n"
-            "    json.dump({'rows': int(first) if first else 15, 'steps': [int(first)] * (n - 1) + [15] if first else [],"
-            " 'late': [], 'sent': 0}, open(state, 'w'))\n"
-            "if a[1:2] == ['layout.resize'] and not os.environ.get('FOOT_DROP'):\n"
-            "    import time\n"
-            "    foot, env = json.load(open(state)), os.environ\n"
-            "    target = max(1, (json.loads(a[2])['px'] - int(env.get('FOOT_CHROME', '60'))) // int(env.get('FOOT_ROWPX', '20')))\n"
-            "    lags = env.get('FOOT_LAGS', env.get('FOOT_LAG', '0')).split(',')\n"
-            "    lag = float(lags[min(foot['sent'], len(lags) - 1)]); foot['sent'] += 1\n"
-            "    foot['late'].append([time.time() + lag, target]) if lag else foot['steps'].append(target)\n"
-            "    foot['late'].sort()\n"
-            "    json.dump(foot, open(state, 'w'))\n")
+            "    foot = subprocess.Popen(json.loads(a[2])['argv'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,"
+            " stderr=subprocess.DEVNULL, start_new_session=True)\n"
+            f"    open({str(foot_pid)!r}, 'w').write(str(foot.pid))\n"
+            "if a[1:2] == ['pane.close']:\n"
+            f"    try: os.kill(int(open({str(foot_pid)!r}).read()), signal.SIGTERM)\n"
+            "    except (OSError, ValueError): pass\n"
+            "print(json.dumps({'spaces': [{'tabs': [{'terminals': [{'terminal': 't-me', 'pane': 'p-me'}]}]}]}"
+            " if a == ['ls'] else {'pane': os.environ.get('SPLIT_PANE', 'p-foot'), 'terminal': 't-foot'}"
+            " if a[1:2] == ['pane.split'] else {'ok': True}))\n")
         (folder / "core/hc").write_text(
             f"#!{sys.executable}\nimport json, os, sys\n{log}"
             # t-me's program is on the launcher's tty; t-other's (this check) is not.
             "a = sys.argv[2]\n"
-            "if a == 't-foot':\n"
-            "    if os.environ.get('FOOT_FAIL'): sys.exit('core down')\n"
-            "    import time\n"
-            f"    foot = json.load(open({str(folder / 'foot.json')!r}))\n"
-            "    while foot['late'] and foot['late'][0][0] <= time.time(): foot['rows'] = foot['late'].pop(0)[1]\n"
-            "    print(json.dumps({} if os.environ.get('FOOT_NOROWS') else {'rows': foot['rows']}))\n"
-            "    if foot['steps']: foot['rows'] = foot['steps'].pop(0)\n"
-            f"    json.dump(foot, open({str(folder / 'foot.json')!r}, 'w'))\n"
-            "else: print(json.dumps({'pid': os.getppid()} if a == 't-me' else {'pid': int(os.environ['TEST_PID'])}))\n")
+            "print(json.dumps({'pid': os.getppid()} if a == 't-me' else {'pid': int(os.environ['TEST_PID'])}))\n")
         for name in ("teamcodex", "teamclaude", "teamgrok"):
             (folder / name).write_text(
                 f"#!{sys.executable}\nimport json, os, sys, time\n"
@@ -101,23 +85,23 @@ def herdr_footer():
         for name in ("app/herdr-app", "core/hc", "teamcodex", "teamclaude", "teamgrok"):
             (folder / name).chmod(0o755)
 
-        def run(arguments, terminal="t-me", stop=False, jobs=True, app=True, core=True, lines=50, **inherited):
-            calls.unlink(missing_ok=True)
-            (folder / "cli.json").unlink(missing_ok=True)
-            (folder / "cli.pid").unlink(missing_ok=True)
+        def run(arguments, terminal="t-me", stop=None, jobs=True, app=True, core=True, lines=50, **inherited):
+            for path in (calls, folder / "cli.json", folder / "cli.pid", foot_pid):
+                path.unlink(missing_ok=True)
             runner = (f"import launcher, os, sys\nopen({str(folder / 'launcher.pid')!r}, 'w').write(str(os.getpid()))\n"
-                      "launcher.read_status = lambda path: {}\n"
-                      "launcher.render = lambda data, **kw: ['footer']\nlauncher.claude_rows = lambda: ['footer']\n"
                       f"raise SystemExit(launcher.launch({arguments!r}))\n")
             master, slave = pty.openpty()
             fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", lines, 120, 0, 0))
-            env = {k: v for k, v in os.environ.items() if k not in ("LINES", "COLUMNS", "TEAMCLAUDE_HUD")}
+            # A HOME of its own: the footer must never read this machine's pool configs or reach its proxies.
+            env = {k: v for k, v in os.environ.items()
+                   if k not in ("LINES", "COLUMNS", "TEAMCLAUDE_HUD", "TEAMCLAUDE_CONFIG", "XDG_CONFIG_HOME",
+                                "TEAMCLAUDE_STATUSLINE_INDEX")}
             # Without app (core), no herdr-app (hc) anywhere on PATH, whatever this machine has installed. Whole
-            # folders go; what the run needs besides the fakes is the shell's sleep, and Python by its absolute path.
+            # folders go; what the run needs besides the fakes is the shell's sleep, Node and Python.
             gone = [name for name, keep in (("herdr-app", app), ("hc", core)) if not keep]
             path = [d for d in env["PATH"].split(os.pathsep) if not any((Path(d) / name).exists() for name in gone)]
             fakes = [directory, *([str(folder / "app")] if app else []), *([str(folder / "core")] if core else [])]
-            env.update(PATH=os.pathsep.join([*fakes, *path]),
+            env.update(PATH=os.pathsep.join([*fakes, *path]), HOME=str(folder / "home"),
                        HC_TERMINAL_ID=terminal, SLOW="1" if stop else "", TEST_PID=str(os.getpid()), **inherited)
             env.update(PY=sys.executable, RUNNER=runner, HOLD="3" if stop else "0")
 
@@ -137,125 +121,129 @@ def herdr_footer():
             output = []
             reader = threading.Thread(target=lambda: drain(master, output), daemon=True)
             reader.start()
+            footer_ended = None
             if stop:
-                eventually(lambda: (folder / "cli.pid").exists())
-                os.kill(int((folder / "launcher.pid").read_text()), signal.SIGTERM)
-                eventually(lambda: calls.exists() and '"pane.close"' in calls.read_text())
+                eventually(lambda: (folder / "cli.pid").exists() and foot_pid.exists())
+                footer = int(foot_pid.read_text())
+                launcher_pid = int((folder / "launcher.pid").read_text())
+                if stop == "kill":
+                    # SIGKILL (or OOM): no finally, no pane.close. The footer sees its launcher gone and ends.
+                    os.kill(launcher_pid, signal.SIGKILL)
+                    started = time.monotonic()
+                    eventually(lambda: not alive(footer), seconds=5)
+                    footer_ended = time.monotonic() - started
+                else:
+                    os.kill(launcher_pid, signal.SIGTERM)
+                    eventually(lambda: calls.exists() and '"pane.close"' in calls.read_text())
                 time.sleep(0.3)
-                # Only the launcher was signalled; the CLI under `teamcodex run` must not outlive it. Sharing the
-                # shell's group, only the direct child gets the signal (the shell must live on).
+                # Only the launcher was signalled; the CLI under `teamcodex run` must not outlive a SIGTERM. Sharing
+                # the shell's group, only the direct child gets the signal (the shell must live on).
                 grandchild = int((folder / "cli.pid").read_text())
-                assert not jobs or not alive(grandchild), "the CLI was left running"
+                assert stop == "kill" or not jobs or not alive(grandchild), "the CLI was left running"
                 if alive(grandchild):
                     os.kill(grandchild, signal.SIGKILL)
             code = launched.wait(timeout=10)
             reader.join(timeout=2)
             os.close(master)
             recorded = [json.loads(line) for line in calls.read_text().splitlines()] if calls.exists() else []
-            return code, json.loads((folder / "cli.json").read_text()), recorded, b"".join(output).decode()
+            cli = json.loads((folder / "cli.json").read_text()) if (folder / "cli.json").exists() else None
+            if foot_pid.exists():
+                pid = int(foot_pid.read_text())
+                if alive(pid):
+                    os.kill(pid, signal.SIGKILL)
+            return code, cli, recorded, b"".join(output).decode(), footer_ended
 
         note = "starting without the account footer"
-        # Codex: the account rows plus its cache-usage row.
-        code, cli, recorded, output = run(["--yolo"])
+        # Codex: no config yet (the proxy is not up either): header, one row, the cache row and the key line.
+        code, cli, recorded, output, _ = run(["--yolo"])
         assert code == 0 and cli == [["run", "--", "--dangerously-bypass-approvals-and-sandbox"], None], cli
-        # The footer gets its two rows even though hc reports the old rows once after each resize: corrected from
-        # that stale answer, it used to end at 40 px, one row or none (seen on Cursor 2026-11-13).
+        # One split, focus back, one first size from the config; no reading of the footer's rows from hc.
         assert [c[:2] for c in recorded] == [["get", "t-me"], ["ls"], ["do", "pane.split"], ["do", "pane.focus"],
-                                             ["get", "t-foot"], ["get", "t-foot"], ["do", "layout.resize"],
-                                             ["get", "t-foot"], ["get", "t-foot"], ["do", "pane.close"]], recorded
-        def foot():
-            return json.loads((folder / "foot.json").read_text())
-
-        def final():
-            """The rows the footer ends with, once every resize Herdr still holds has landed."""
-            held = [rows for _, rows in foot()["late"]] or foot()["steps"]
-            return held[-1] if held else foot()["rows"]
-
-        assert final() == 2, foot()
-        assert json.loads(recorded[2][2])["pane"] == "p-me" and json.loads(recorded[2][2])["direction"] == "down"
-        # Codex's footer reads the cache usage of the CLI under this launcher.
-        assert json.loads(recorded[2][2])["argv"][-2:] == ["--codex-pid", (folder / "launcher.pid").read_text()]
+                                             ["do", "layout.resize"], ["do", "pane.close"]], recorded
+        split = json.loads(recorded[2][2])
+        assert split["pane"] == "p-me" and split["direction"] == "down", split
+        argv = split["argv"]
+        assert Path(argv[0]).name.startswith("node") and argv[1] == str(HUD / "footer.js"), argv
+        assert argv[2:4] == ["--pool", "codex"] and argv[argv.index("--parent-pid") + 1] == (folder / "launcher.pid").read_text()
+        assert argv[argv.index("--config") + 1] == str(folder / "home/.config/teamcodex.json"), argv
+        pane_file = Path(argv[argv.index("--pane-file") + 1])
+        assert not pane_file.exists(), "the launcher removes the pane file when it closes the footer"
+        assert json.loads(recorded[4][2]) == {"id": "p-foot", "px": 60 + 20 * 4}, recorded[4]
         assert json.loads(recorded[-1][2]) == {"pane": "p-foot"}
         assert note not in output, output
-        resizes = lambda recorded: [json.loads(c[2])["px"] for c in recorded if c[:2] == ["do", "layout.resize"]]
-        # The footer never ends shorter than its rows, and no correction shrinks it: late resizes, placeholder reads
-        # and a row height off the formula once ended at 40 px, one row (2026-11-13).
-        for case, knobs in (("placeholder", dict(FOOT_FIRST="120")),
-                            *((f"placeholder x{n} + lag 0.3", dict(FOOT_FIRST="120", FOOT_FIRST_N=n, FOOT_LAG="0.3"))
-                              for n in ("1", "2", "3")),
-                            ("lag 1.2", dict(FOOT_LAG="1.2")), ("lag 2.5", dict(FOOT_LAG="2.5")),
-                            ("lags 0.3,2.5", dict(FOOT_LAGS="0.3,2.5")),
-                            ("chrome 80", dict(FOOT_CHROME="80")), ("chrome 40", dict(FOOT_CHROME="40")),
-                            # Rows taller than the formula's 20 px (an app zoomed in) with a late resize can still
-                            # end a row short: the known limit of a correction that never shrinks (see launcher.py).
-                            *((f"row {px} px", dict(FOOT_ROWPX=px)) for px in ("11", "13", "32", "40"))):
-            code, cli, recorded, output = run(["--yolo"], **knobs)
-            px = resizes(recorded)
-            assert code == 0 and px == sorted(px) and final() >= 2 and note not in output, (case, px, foot(), output)
-        # A resize Herdr drops: the footer stays too tall, and the CLI starts as usual.
-        code, cli, recorded, output = run(["--yolo"], FOOT_DROP="1")
-        assert code == 0 and resizes(recorded) == [100] and final() == 15 and note not in output, (recorded, output)
-        assert cli == [["run", "--", "--dangerously-bypass-approvals-and-sandbox"], None], cli
-        # hc without rows for the footer is a failure, not the target: the footer is closed, the CLI starts alone.
-        code, cli, recorded, output = run(["--yolo"], FOOT_NOROWS="1")
+        # More accounts in the config: a taller first size (the footer corrects it from the rows it really gets).
+        (folder / "home/.config").mkdir()
+        (folder / "home/.config/teamgrok.json").write_text(json.dumps({"accounts": [{"name": f"g{i}"} for i in range(6)]}))
+        code, cli, recorded, output, _ = run(["--grok"])
+        assert json.loads(next(c for c in recorded if c[:2] == ["do", "layout.resize"])[2])["px"] == 60 + 20 * 9, recorded
+        # A split that answers without a pane: the CLI starts alone and says why.
+        code, cli, recorded, output, _ = run(["--yolo"], SPLIT_PANE="")
         assert code == 0 and cli[0] == ["run", "--", "--dangerously-bypass-approvals-and-sandbox"], cli
-        assert recorded[-1][:2] == ["do", "pane.close"] and output.count(note) == 1, (recorded, output)
-        # hc failing while the footer is sized: the footer is closed and the CLI starts alone, saying why.
-        code, cli, recorded, output = run(["--yolo"], FOOT_FAIL="1")
-        assert code == 0 and cli == [["run", "--", "--dangerously-bypass-approvals-and-sandbox"], None], cli
-        assert recorded[-1][:2] == ["do", "pane.close"] and "pane.split" in str(recorded), recorded
-        assert output.count(note) == 1, output
-        # Claude's own status line drops the account table only when the footer shows it.
-        assert run(["--claude"])[1] == [["run", "--", "--effort", "xhigh"], "1"]
+        assert output.count(note) == 1 and "the split returned no pane" in output, output
+        # Claude's own status line drops the account table only when the footer shows it; `claude N` pins the row.
+        code, cli, recorded, output, _ = run(["--claude"], TEAMCLAUDE_STATUSLINE_INDEX="2")
+        assert cli == [["run", "--", "--effort", "xhigh"], "1"], cli
+        argv = json.loads(recorded[2][2])["argv"]
+        assert argv[2:4] == ["--pool", "claude"] and argv[-2:] == ["--pin", "2"], argv
+        # A Claude subcommand after `--` runs directly, without the footer (as the help says).
+        code, cli, recorded, output, _ = run(["--claude", "--", "mcp", "list"])
+        assert code == 0 and cli == [["run", "--", "mcp", "list"], None] and not recorded, (cli, recorded)
         # Client mode (`teamclaude remote use`): no local proxy to read, so Claude starts quietly with no footer
         # and no Herdr call at all (no note, no empty table).
         client = folder / "client.json"
         client.write_text(json.dumps({"accounts": [], "client": {"url": "https://pool.example.ts.net:8456", "token": "t"}}))
-        code, cli, recorded, output = run(["--claude"], TEAMCLAUDE_CONFIG=str(client))
+        code, cli, recorded, output, _ = run(["--claude"], TEAMCLAUDE_CONFIG=str(client))
         assert code == 0 and cli == [["run", "--", "--effort", "xhigh"], None], (code, cli)
         assert not recorded and note not in output, (recorded, output)
         client.write_text(json.dumps({"accounts": [], "client": {"url": "https://pool.example.ts.net:8456"}}))
-        assert run(["--claude"], TEAMCLAUDE_CONFIG=str(client))[1] == [["run", "--", "--effort", "xhigh"], "1"]
-        assert json.loads(run(["--grok"])[2][2][2])["argv"][-1] == "--grok"
+        code, cli, recorded, output, _ = run(["--claude"], TEAMCLAUDE_CONFIG=str(client))
+        assert cli == [["run", "--", "--effort", "xhigh"], "1"], cli
+        argv = json.loads(recorded[2][2])["argv"]
+        assert argv[argv.index("--config") + 1] == str(client), argv
         # A terminal too short for the footer starts the CLI alone instead of refusing, and says why.
-        code, cli, recorded, output = run(["--grok"], lines=8)
+        code, cli, recorded, output, _ = run(["--grok"], lines=8)
         assert code == 0 and cli == [["run", "--"], None] and "pane.split" not in str(recorded), (code, cli, recorded)
-        assert f"teamgrok: {note} (under 11 rows)" in output, output
+        assert f"teamgrok: {note} (under 19 rows)" in output, output
         # A terminal id that is not this terminal's (inherited) splits nothing; the CLI runs alone, says why, and an
         # inherited TEAMCLAUDE_HUD does not hide the status line's table with no footer to show it.
-        code, cli, recorded, output = run(["--claude"], terminal="t-other", TEAMCLAUDE_HUD="1")
+        code, cli, recorded, output, _ = run(["--claude"], terminal="t-other", TEAMCLAUDE_HUD="1")
         assert code == 0 and cli == [["run", "--", "--effort", "xhigh"], None], (code, cli)
         assert [c[:2] for c in recorded] == [["get", "t-other"]], recorded
         assert f"teamclaude: {note} (t-other is not this terminal)" in output, output
         # Herdr core without herdr-app: Claude starts quietly, its status line draws the account table instead.
-        code, cli, recorded, output = run(["--claude"], app=False, TEAMCLAUDE_HUD="1")
+        code, cli, recorded, output, _ = run(["--claude"], app=False, TEAMCLAUDE_HUD="1")
         assert code == 0 and not recorded and note not in output, (code, recorded, output)
         assert cli == [["run", "--", "--effort", "xhigh"], None], cli
         # The other pools have no such fallback: they still say why there is no footer, in one line.
         for pool, command in ((None, "teamcodex"), ("--grok", "teamgrok")):
-            code, cli, recorded, output = run([pool] if pool else [], app=False)
+            code, cli, recorded, output, _ = run([pool] if pool else [], app=False)
             assert code == 0 and not recorded and cli[0] == ["run", "--"], (pool, code, cli, recorded)
             assert output.count(note) == 1 and f"{command}: {note} (herdr-app not installed)" in output, (pool, output)
         # Without hc as well it is still a machine without herdr-app: Claude stays quiet.
-        code, cli, recorded, output = run(["--claude"], app=False, core=False)
+        code, cli, recorded, output, _ = run(["--claude"], app=False, core=False)
         assert code == 0 and not recorded and note not in output, (code, recorded, output)
         assert cli == [["run", "--", "--effort", "xhigh"], None], cli
         # Codex on a machine with neither (no Herdr at all): the note names hc, the first thing missing.
-        code, cli, recorded, output = run([], app=False, core=False)
+        code, cli, recorded, output, _ = run([], app=False, core=False)
         assert code == 0 and not recorded and cli[0] == ["run", "--"], (code, cli, recorded)
         assert output.count(note) == 1 and f"teamcodex: {note} (hc not installed)" in output, output
         # herdr-app but no hc on PATH (an inherited HC_TERMINAL_ID): the note names the program that is missing, and
         # Claude says it too.
         for pool, command, argv in (("--claude", "teamclaude", ["--effort", "xhigh"]), (None, "teamcodex", [])):
-            code, cli, recorded, output = run([pool] if pool else [], core=False, TEAMCLAUDE_HUD="1")
+            code, cli, recorded, output, _ = run([pool] if pool else [], core=False, TEAMCLAUDE_HUD="1")
             assert code == 0 and not recorded and cli == [["run", "--", *argv], None], (pool, code, cli, recorded)
             assert output.count(note) == 1 and f"{command}: {note} (hc not installed)" in output, (pool, output)
         # Killing the launcher reaches the CLI and still closes the footer.
-        code, cli, recorded, _ = run([], stop=True)
+        code, cli, recorded, _, _ = run([], stop="term")
         # The shell that started the launcher is not signalled with it (it exits normally, not by SIGTERM).
         assert code >= 0 and recorded[-1][:2] == ["do", "pane.close"], (code, recorded)
-        code, cli, recorded, _ = run([], stop=True, jobs=False)
+        code, cli, recorded, _, _ = run([], stop="term", jobs=False)
         assert code >= 0 and recorded[-1][:2] == ["do", "pane.close"], (code, recorded)
+        # SIGKILL of the launcher (no pane.close at all): the footer ends by itself within a few seconds.
+        for pool in ([], ["--grok"]):
+            code, cli, recorded, _, ended = run(pool, stop="kill")
+            assert ["do", "pane.close"] not in [c[:2] for c in recorded], recorded
+            assert ended is not None and ended < 3, ended
 
 
 def hc_terminal():
@@ -296,15 +284,17 @@ def hc_terminal():
             return code, b"".join(output).decode(), recorded
 
         arguments = ["--claude", "--yolo", "--model", "m", "--keep-alive"]
-        code, output, recorded = run(arguments, CODE="3")
+        code, output, recorded = run(arguments, CODE="3", CLAUDE_CONFIG_DIR=str(folder / "claude-two"))
         assert code == 3 and "boom" in output, (code, output)
         assert [c[0] for c in recorded] == ["run", "attach", "get", "read", "rm"], recorded
         launched = recorded[0]
         assert launched[launched.index("--name") + 1].startswith("claude-") and "--no-parent" in launched
         assert Path(launched[launched.index("--cwd") + 1]).resolve() == Path(directory).resolve(), launched
-        # Same raw arguments to the same launcher, marked so it never starts another terminal; caller's choices kept.
+        # Same raw arguments to the same launcher, marked so it never starts another terminal; caller's choices kept
+        # (the Claude config folder too: the new terminal gets the core's environment).
         tail = launched[launched.index("--") + 1:]
         assert tail[:2] == ["env", "TEAMPROXY_HUD_HC_STARTED=1"] and f"PATH={directory}" in tail and "TC_ACCT=2" in tail
+        assert f"CLAUDE_CONFIG_DIR={folder / 'claude-two'}" in tail, tail
         assert tail[-len(arguments) - 2:] == [sys.executable, str(HUD / "launcher.py"), *arguments], tail
         assert recorded[1] == ["attach", "lucy/t5"] and recorded[-1] == ["rm", "lucy/t5"]
         # A clean exit is removed quietly with its code.
@@ -328,7 +318,6 @@ def hc_terminal():
 def check():
     # The footer cases must not see the Herdr terminal this check may run in.
     os.environ.pop("HC_TERMINAL_ID", None)
-    root = HUD
     # Print/version runs answer once and exit, so they never get a footer. Codex -p is --profile, not print.
     oneshot, modes = launcher.oneshot, launcher.MODES
     assert oneshot(["-p", "hi"], modes["agy"][2]) and oneshot(["--print=x"], modes["claude"][2])
@@ -379,6 +368,7 @@ def check():
     print("PASS: outside Herdr core an interactive launch runs in a new hc terminal")
     herdr_footer()
     print("PASS: a Herdr terminal runs the CLI in it, the footer as a Herdr split")
+
 
 if __name__ == "__main__":
     check()

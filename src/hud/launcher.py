@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Launch Claude Code (teamclaude --claude), Codex (teamcodex), agy (teamagy --agy), grok (teamgrok --grok) or
-cursor-agent (teamcursor --cursor) with a read-only account footer: a Herdr split inside Herdr core, a new
+cursor-agent (teamcursor --cursor) with the account footer (footer.js, Node): a Herdr split inside Herdr core, a new
 Herdr core terminal outside it. Without hc the CLI runs alone (tmux footer removed 2026-11-13)."""
 
 import json
@@ -9,11 +9,10 @@ import shutil
 import signal
 import subprocess
 import sys
-import time
+import tempfile
 import uuid
 from pathlib import Path
 
-from statusline import claude_rows, read_status, render
 from codex_login import login
 
 # Each wrapper names its pool with the first argument (teamcodex passes none). `oneshot` flags print once and
@@ -36,22 +35,38 @@ ONESHOT_SUBCOMMANDS = {
                "uninstall-shell-integration", "update", "whoami", "worker"),
 }
 # The caller's choices that must reach the CLI in a new hc terminal (it gets the core's environment, not ours):
-# Codex home, and `claude N`'s pinned account.
-FORWARD = ("CODEX_HOME", "TC_ACCT", "TEAMCLAUDE_STATUSLINE_INDEX")
+# Codex and Claude config homes, and `claude N`'s pinned account.
+FORWARD = ("CODEX_HOME", "CLAUDE_CONFIG_DIR", "TC_ACCT", "TEAMCLAUDE_STATUSLINE_INDEX")
 # Set in the terminal hc_terminal starts: that launch must never start another one.
 HC_STARTED = "TEAMPROXY_HUD_HC_STARTED"
 
 
+def config_path(mode):
+    """The pool config the footer reads: Claude's is the file `teamclaude` reads (src/config.js getConfigPath)."""
+    if mode == "claude":
+        return os.environ.get("TEAMCLAUDE_CONFIG") or str(
+            Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "teamclaude.json")
+    return str(Path.home() / f".config/{MODES[mode][0]}.json")
+
+
 def remote_client():
     """The Claude pool config names a remote pool (`client.url`, written by `teamclaude remote use`)."""
-    # The same file `teamclaude` reads (src/config.js getConfigPath).
-    path = os.environ.get("TEAMCLAUDE_CONFIG") or str(
-        Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "teamclaude.json")
     try:
-        client = json.loads(Path(path).read_text()).get("client") or {}
+        client = json.loads(Path(config_path("claude")).read_text()).get("client") or {}
     except (OSError, ValueError, AttributeError):
         return False
     return isinstance(client, dict) and bool(client.get("url")) and bool(client.get("token"))
+
+
+def footer_rows(mode):
+    """About how many rows the footer draws, from the config's account count (the proxy may not be up yet): the
+    header (not Claude), FLEET with two or more accounts, one per account, Codex's cache row and the key line.
+    Only for the "is the terminal tall enough" check; the footer sizes its own pane."""
+    try:
+        count = len(json.loads(Path(config_path(mode)).read_text()).get("accounts") or [])
+    except (OSError, ValueError, AttributeError, TypeError):
+        count = 0
+    return (mode != "claude") + (count > 1) + max(1, count) + (mode == "codex") + 1
 
 
 def oneshot(arguments, flags):
@@ -61,8 +76,7 @@ def oneshot(arguments, flags):
 def with_effort(arguments):
     # The conversation session gets xhigh from the launcher unless the caller chose an effort; CLAUDE_CODE_EFFORT_LEVEL
     # is not used because it would override subagent effort too (2026-11-04 to 11-09 this was max).
-    # 2026-11-10 사용자 결정: 지휘 기본 Fable 5.2 xhigh, 모델은 settings.json 기본값
-    # (no --model here: `<pool> run` adds the config's launchModel, so keep that equal to the settings.json model).
+    # The model is never added here: settings.json and the config's launchModel (added by `<pool> run`) choose it.
     if any(a == "--effort" or a.startswith("--effort=") for a in arguments):
         return arguments
     return [*arguments, "--effort", "xhigh"]
@@ -79,12 +93,15 @@ def herdr_footer(mode, cli):
         return json.loads(subprocess.run(args, check=True, stdin=subprocess.DEVNULL, capture_output=True, text=True,
                                          timeout=5).stdout)
 
-    footer, child = {}, []
+    footer, child, pane_file = {}, [], []
 
     def close():
         if footer.get("pane"):
             subprocess.run([app, "do", "pane.close", json.dumps({"pane": footer["pane"]})],
                            stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
+        for path in pane_file:
+            Path(path).unlink(missing_ok=True)
+        pane_file.clear()
 
     # Hangup or kill reaches the whole job: `teamcodex run` starts the real CLI as its own child, so sending it
     # to the direct child alone would leave the CLI holding the terminal. The launcher, now ignoring both, waits
@@ -114,13 +131,14 @@ def herdr_footer(mode, cli):
                 raise RuntimeError("hc not installed")
             if not app:
                 raise RuntimeError("herdr-app not installed")
+            node = shutil.which("node")
+            if not node:
+                raise RuntimeError("node not installed")
             me = os.environ.get("HC_TERMINAL_ID")
             if not me:
                 raise RuntimeError("not in a Herdr terminal")
-            data = read_status(Path.home() / f".config/{MODES[mode][0]}.json")
-            # Codex adds a cache-usage row under the accounts, read from the CLI under this launcher.
-            rows = len(claude_rows()) if mode == "claude" else len(
-                render(data, agy=mode == "agy", grok=mode == "grok", cursor=mode == "cursor")) + (mode == "codex")
+            # From the config, not the proxy: `<pool> run` starts a proxy that is not up yet.
+            rows = footer_rows(mode)
             if shutil.get_terminal_size().lines < rows + 10:
                 raise RuntimeError(f"under {rows + 10} rows")
             # HC_TERMINAL_ID can be inherited from another terminal (a multiplexer, a pty an agent opened): split only
@@ -134,64 +152,24 @@ def herdr_footer(mode, cli):
                          for t in tab["terminals"] if t["terminal"] == me), None)
             if not pane:
                 raise RuntimeError(f"{me} has no pane")
-            statusline = str(Path(__file__).resolve().with_name("statusline.py"))
+            # The footer finds its own pane id in this file (written once the split answers) to resize itself, and
+            # ends when this launcher is gone (--parent-pid; Codex also reads the cache use of the CLI under it).
+            descriptor, path = tempfile.mkstemp(prefix="teamproxy-footer-", suffix=".pane")
+            os.close(descriptor)
+            pane_file.append(path)
+            pin = os.environ.get("TEAMCLAUDE_STATUSLINE_INDEX", "") if mode == "claude" else ""
             footer = call(app, "do", "pane.split", json.dumps({
                 "direction": "down", "pane": pane,
-                "argv": [sys.executable, statusline, "--watch",
-                         *(["--codex-pid", str(os.getpid())] if mode == "codex" else ["--" + mode])]}))
+                "argv": [node, str(Path(__file__).resolve().with_name("footer.js")), "--pool", mode,
+                         "--config", config_path(mode), "--parent-pid", str(os.getpid()), "--pane-file", path,
+                         *(["--pin", pin] if pin.isdigit() and int(pin) > 0 else [])]}))
+            if not footer.get("pane"):
+                raise RuntimeError("the split returned no pane")
+            Path(path).write_text(footer["pane"])
             call(app, "do", "pane.focus", json.dumps({"pane": pane}))
-            # Herdr sizes panes in pixels: 60 px of chrome plus 20 px a row, then grown from the rows the footer
-            # terminal really got. ponytail: four checks, a rows API if Herdr adds one.
-            # What hc reports can lag (2026-11-13, measured on a Mac): a new split first showed placeholder rows (120)
-            # for about 60 ms, and a resize, usually in place by the next read, showed once 0.3 s later (longer under
-            # load). Correcting from such reads shrank the footer to 40 px, one row. So no correction ever shrinks:
-            # a late resize or a placeholder read wrongly cannot make the footer smaller. The price is a row or two
-            # more on a screen whose rows are shorter than the formula.
-            def footer_rows():
-                got = call(hc, "get", footer["terminal"]).get("rows")
-                if not got:
-                    raise RuntimeError(f"no rows for {footer['terminal']}")
-                return got
-
-            def steady():
-                """The split's rows once two reads in a row agree (up to a second)."""
-                last, deadline = footer_rows(), time.monotonic() + 1
-                while True:
-                    time.sleep(0.05)
-                    got = footer_rows()
-                    if got == last or time.monotonic() >= deadline:
-                        return got
-                    last = got
-
-            def moved(before):
-                """Where a resize took the footer: the target, or another value than before read twice in a row;
-                None when for a second it showed only before (not applied yet) or kept changing."""
-                last, deadline = None, time.monotonic() + 1
-                while time.monotonic() < deadline:
-                    got = footer_rows()
-                    if got == rows or (got != before and got == last):
-                        return got
-                    last = got
-                    time.sleep(0.05)
-                return None
-
-            before = steady()
-            if before != rows:
-                px = 60 + 20 * rows
-                call(app, "do", "layout.resize", json.dumps({"id": footer["pane"], "px": px}))
-                for _ in range(4):
-                    got = moved(before)
-                    if got is None:
-                        # Still the rows from before: not applied yet or dropped. Too tall is fine (a waiting resize
-                        # lands on the formula); too short means it landed short, so grow.
-                        if before >= rows:
-                            break
-                        px += 20
-                    elif got >= rows:
-                        break
-                    else:
-                        px, before = px + 20 * (rows - got), got
-                    call(app, "do", "layout.resize", json.dumps({"id": footer["pane"], "px": px}))
+            # Herdr sizes panes in pixels (about 60 px of chrome plus 20 px a row). This first size is a guess from
+            # the config; the footer then fits its pane to the rows it really draws and really got (footer.js fit).
+            call(app, "do", "layout.resize", json.dumps({"id": footer["pane"], "px": 60 + 20 * rows}))
             if mode == "claude":
                 # The Claude Code status line drops the table the footer already shows.
                 env["TEAMCLAUDE_HUD"] = "1"
@@ -259,7 +237,7 @@ def launch(arguments):
               + f"  {command} --yolo               {cli} without approval prompts ({yolo})\n"
               + "  Outside Herdr core it runs in a new hc terminal: Ctrl+\\ detaches, hc attach ADDRESS reattaches.\n"
               "  Without hc (herdr-core) it runs without the footer.\n"
-              f"Requires: Python 3, running {command} proxy; the footer needs hc (herdr-core)")
+              f"Requires: Python 3, running {command} proxy; the footer needs Node.js and hc (herdr-core)")
         return 0
     # `teamcodex -- resume ID`: the `--` only gets Codex subcommands past the teamcodex wrapper.
     subcommand = bool(arguments) and arguments[0] == "--"
@@ -268,8 +246,9 @@ def launch(arguments):
     proxy = shutil.which(command)
     if not proxy:
         sys.exit(f"Requires {command} on PATH")
+    # A subcommand after `--` runs without the footer, as the help says (Codex keeps it: `teamcodex -- resume ID`).
     if (oneshot(arguments, flags) or (arguments[:1] and arguments[0] in ONESHOT_SUBCOMMANDS.get(mode, ()))
-            or not (sys.stdin.isatty() and sys.stdout.isatty())):
+            or (subcommand and mode != "codex") or not (sys.stdin.isatty() and sys.stdout.isatty())):
         os.execv(proxy, [proxy, "run", "--", *arguments])
     if mode == "claude" and not subcommand:
         arguments = with_effort(arguments)
