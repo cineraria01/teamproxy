@@ -376,8 +376,8 @@ cd ~/src/teamproxy/statusline && NO_PROBE=1 NO_RELOAD_PATCH=1 ./install.sh   # �
 
 - `NO_PROBE=1`·`NO_RELOAD_PATCH=1`: `probe` 명령과 reload 패치는 karpeleslab 원본용이다. 포크
   빌드에는 그 명령이 없고 enable/disable/priority가 이미 라이브 반영된다.
-- 설치되는 것: `~/.claude/statusline-teamclaude.py`·`statusline-wrapper.py`·
-  `statusline-autoupdate.sh`·`teamclaude-selector.sh`, `settings.json`의 `statusLine`,
+- 설치되는 것: `~/.claude/statusline-teamclaude.mjs`·`statusline-wrapper.mjs`·`teamclaude-render.mjs`(= `src/hud/render.js`)·
+  `statusline-autoupdate.sh`·`teamclaude-selector.sh`, `settings.json`의 `statusLine`(설치한 Node로 래퍼를 실행; Python은 필요 없음),
   셸 rc의 `claude` 함수 블록(`teamclaude`와 같이 하단 줄 붙은 Claude Code, `claude N`은 N번 계정 고정).
   같은 블록은 §1·§1-3~1-5의 풀 래퍼가 있으면 `codex`·`grok`·`agy`·`cursor`·`cursor-agent`도 `teamcodex`·`teamgrok`·
   `teamagy`·`teamcursor`로 넘긴다(인자 없음·옵션은 하단 줄, 첫 낱말은 `-- …`, `update`·`login`·`logout`은 진짜 CLI, 2026-11-13).
@@ -495,12 +495,16 @@ teamagy update --ref <브랜치|태그|커밋> --wait 900 --json
 9. 백업(`src.pre-*`·`package.json.pre-*`·`*.failed-*`)은 종류마다 최근 2개만 남긴다.
 
 설치본이 모두 성공하면(이미 최신이어도) 기계마다 한 번, **상태줄 자산도 함께 맞춘다**(§5가 깐 `~/.claude` 사본, install.sh처럼 `CLAUDE_DIR`가 있으면 그 폴더 — `CLAUDE_CONFIG_DIR`는 보지 않는다):
-`statusline-teamclaude.py`·`statusline-wrapper.py`·`teamclaude-selector.sh`·`statusline-autoupdate.sh`를 대상 커밋의 `statusline/` 것으로.
-`statusline-teamclaude.py`가 없는 기계는 아무것도 만들지 않는다. 깔린 파일이 포크 `statusline/` 이력에 있는 판일 때만 바꾸고,
-**손으로 고친 파일은 그대로 두고** 한 줄로 알린다(update는 실패하지 않는다). 바꾼 파일은 `<파일>.pre-<시각>`으로 백업(파일마다 2개),
-권한은 install.sh와 같고(선택기 644, 나머지 755), 끝나면 `teamclaude-statusline-installed-sha`에 대상 커밋을 적는다
-(손으로 고친 파일이나 대상 커밋에 없어 건너뛴 파일이 남으면 적지 않는다).
-`settings.json`·셸 rc·`teamclaude-statusline-config.json`은 건드리지 않는다. `--dry-run`은 바꿀 파일만 보이고, `--json`에는 `statusline` 항목이 붙는다.
+`teamclaude-render.mjs`(← `src/hud/render.js`)·`statusline-teamclaude.mjs`·`statusline-wrapper.mjs`·`teamclaude-selector.sh`·
+`statusline-autoupdate.sh`를 대상 커밋의 것으로. 상태줄(Node 판이나 2026-11-29 전의 Python 판)이 없는 기계는 아무것도 만들지 않는다.
+깔린 파일이 포크 이력에 있는 판일 때만 바꾸고, **손으로 고친 파일은 그대로 두고** 한 줄로 알린다(update는 실패하지 않는다).
+바꾼 파일은 `<파일>.pre-<시각>`으로 백업(파일마다 2개), 권한은 install.sh와 같고(선택기·render 644, 나머지 755), 끝나면
+`teamclaude-statusline-installed-sha`에 대상 커밋을 적는다(손으로 고친 파일이나 대상 커밋에 없어 건너뛴 파일이 남으면 적지 않는다).
+아직 Python 판을 쓰는 기계(`settings.json`의 `statusLine.command`가 `statusline-wrapper.py`)는 Node 파일이 다 깔린 뒤 그 명령만
+`'<PATH의 node>' '<폴더>/statusline-wrapper.mjs'`로 바꾼다(`settings.json.bak-<시각>`, 나머지 키는 그대로). 옛 `.py` 사본은 그다음
+update에서(설정이 이미 Node를 가리킬 때) 지운다 — 바꾸기 전에 뜬 Claude Code가 옛 명령을 부를 수 있어서다. 2026-11-29 전 설치본이 돌리는
+첫 update는 옛 코드라 설정을 바꾸지 못하고, 그다음 update(또는 `statusline/install.sh`)가 바꾼다.
+셸 rc·`teamclaude-statusline-config.json`은 건드리지 않는다. `--dry-run`은 바꿀 파일과 설정 전환만 보이고, `--json`에는 `statusline` 항목이 붙는다.
 
 Ctrl-C·SIGTERM으로 끊으면 덮은 뒤일 때 옛 파일로 되돌리고 이미 재시작한 풀을 다시 띄운 뒤 끝낸다(종료 코드 130, `interrupted_restored`).
 
@@ -596,8 +600,8 @@ Ovis(폰 화면)는 Herdr 터미널을 탭으로 보여 준다. 하단 표시줄
 
 ```sh
 hc run --bg --no-parent --name teamproxy-hud -- \
-  python3 ~/.local/share/teamclaude-global/src/hud/statusline.py --claude --plain --watch
-# Codex 풀: … statusline.py --plain --watch   (agy·grok·cursor는 --agy·--grok·--cursor)
+  node ~/.local/share/teamclaude-global/src/hud/footer.js --pool claude --plain
+# Codex 풀: … footer.js --pool codex --plain   (agy·grok·cursor는 --pool agy·grok·cursor)
 ```
 
 `--plain --watch`는 2초마다 다시 그린다. 이 기계의 `hc-sweep`이 닫지 않게 이름을 `~/.claude-tasks/keep`에 넣는다.

@@ -47,9 +47,10 @@ Claude Code, Codex CLI, Antigravity CLI(`agy`), Grok Build CLI(`grok`), Cursor C
 
 이 저장소에는 프록시 말고 두 가지가 더 있다.
 
-- `src/hud/`: 하단 줄. `launcher.py`(CLI를 띄우고 그 아래 Herdr 분할 창에 하단 줄을 붙이는 실행기), `statusline.py`(하단 줄),
-  `codex_login.py`(Codex 브라우저 로그인). 프록시 설치본에 함께 들어간다.
-- `statusline/`: Claude Code 상태줄과 계정 선택기(`claude` 셸 함수). `statusline/install.sh`가 `~/.claude`에 설치한다.
+- `src/hud/`: 하단 줄. `launcher.py`(CLI를 띄우고 그 아래 Herdr 분할 창에 하단 줄을 붙이는 실행기), `footer.js`(하단 줄 — 키로
+  계정 맨 앞으로·켜기/끄기·다시 재기), `render.js`(표 그리기 한 벌, 상태줄도 씀), `codex_login.py`(Codex 브라우저 로그인).
+  프록시 설치본에 함께 들어간다.
+- `statusline/`: Claude Code 상태줄(Node)과 계정 선택기(`claude` 셸 함수). `statusline/install.sh`가 `~/.claude`에 설치한다.
   npm 패키지에는 들어가지 않는다.
 
 ## 빠른 시작
@@ -481,7 +482,8 @@ bash .claude/herdr-verify.sh                           # 착지 검사(hc-lane l
 
 `.claude/herdr-verify.sh`는 `npx eslint@10.15.0 src/`, `git merge-base HEAD origin/main` 이후 바뀐 `test/*.test.js`와 바뀐 `src/<이름>.js`의
 `test/<이름>.test.js`·`test/<이름>-*.test.js`(`src/index.js`는 run-env·run-recovery·remote·config), `src/hud/`·`test/hud/`가
-바뀌었으면 `test/hud/test_*.py`, `statusline/`이 바뀌었으면 `statusline/test_statusline.py`를 돌린다(teamclaude 세션이
+바뀌었으면 `test/hud/test_*.py`, `statusline/`이 바뀌었으면 `statusline/test_install.sh`, 둘 중 하나라도 바뀌었으면
+`test/hud-*.test.js`를 돌린다(teamclaude 세션이
 물려준 변수는 빼고). 전체 `npm test`는 환경 탓 실패가 origin/main에도 있어 착지 관문으로 쓰지 않는다.
 
 지킬 것:

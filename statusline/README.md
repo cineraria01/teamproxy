@@ -40,7 +40,7 @@ teamclaude TUI를 반영한 대시보드입니다. 최상단 `FLEET` 줄은 활�
 계정 줄은 **프록시가 실제로 고르는 순서**(서버가 내려 주는 `order`: 순번 값 → 주간 리셋 빠른 순 → 5h 리셋 → 5h 사용률)로
 놓이고, 순번이 있는 계정은 이름 끝에 대시보드와 같은 배지(`#1`, 같은 값은 같은 번호)가 붙습니다. 앞 숫자는 계정 번호(`claude 2`·
 「2번 꺼줘」에 쓰는 번호)라 순서와 다를 수 있습니다. 한도 임계에 닿아 지금 못 쓰는 계정은 상태 칸이 `limit`입니다
-(2026-11-23; `order`가 없는 옛 프록시면 주간 리셋 빠른 순). 장기 토큰은 사용량·프로필 조회 권한이 없어서
+(2026-11-23; `order`가 없는 옛 프록시면 설정 파일 차례). 장기 토큰은 사용량·프로필 조회 권한이 없어서
 (`/api/oauth/usage`·`/api/oauth/profile` 403) 그 계정으로 Fable 요청이 지나가기 전까지 `Fbl`이 `-`로, `End`가
 `-`로 보이고 이름은 `lt-1`처럼 나옵니다. `Ses`·`Wk`는 응답 헤더로 정상 표시됩니다.
 
@@ -48,7 +48,8 @@ teamclaude TUI를 반영한 대시보드입니다. 최상단 `FLEET` 줄은 활�
 
 - [teamclaude](https://github.com/jung-wan-kim/teamclaude) 설치·실행 — active warm-up과 `restart` 명령이 있는 [jung-wan-kim/teamclaude](https://github.com/jung-wan-kim/teamclaude) 포크를 권장합니다(`npm install -g github:jung-wan-kim/teamclaude`). npm 원본 [@karpeleslab/teamclaude](https://www.npmjs.com/package/@karpeleslab/teamclaude)(`npm install -g @karpeleslab/teamclaude`)도 동작합니다
 - Claude Code
-- `python3` (표준 라이브러리만 사용, 3.8+)
+- Node.js 20.19+ (내장 모듈만 사용). 2026-11-29부터 상태줄은 Node로 돕니다(`statusline-teamclaude.mjs`·`statusline-wrapper.mjs`,
+  표 그리기는 하단 줄과 같은 `src/hud/render.js` → `~/.claude/teamclaude-render.mjs`). Python은 필요 없습니다
 
 상태줄을 설치하기 전에 계정을 하나 이상 추가하세요:
 
@@ -209,7 +210,9 @@ occupy two cells.
 
 - [teamclaude](https://github.com/jung-wan-kim/teamclaude) installed and running — recommended: the [jung-wan-kim/teamclaude](https://github.com/jung-wan-kim/teamclaude) fork with active warm-up and `restart` (`npm install -g github:jung-wan-kim/teamclaude`); the npm original [@karpeleslab/teamclaude](https://www.npmjs.com/package/@karpeleslab/teamclaude) (`npm install -g @karpeleslab/teamclaude`) also works
 - Claude Code
-- `python3` (stdlib only, 3.8+)
+- Node.js 20.19+ (built-in modules only). Since 2026-11-29 the status line runs on Node (`statusline-teamclaude.mjs`,
+  `statusline-wrapper.mjs`; the table is drawn by the account footer's `src/hud/render.js`, installed as
+  `~/.claude/teamclaude-render.mjs`). No Python needed
 
 Add at least one account before installing the status line:
 
