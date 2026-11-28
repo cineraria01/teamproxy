@@ -1774,11 +1774,15 @@ export function createProxyServer(accountManager, config, hooks = {}) {
     if (account._anthropicUsageScopeless
         && account._anthropicUsageScopeless === credentialFingerprint(account.credential)) return false;
     if (!force && Date.now() - (account._anthropicUsageCheckedAt || 0) < 60_000) return false;
+    // Never refreshes a token (like the message probe): after downtime every
+    // token may be lapsed, and one refresh per account at once would burst the
+    // token endpoint and park whichever fail. The keep-alive sweep (one at a
+    // time) and R (refreshQuotaAll refreshes first) own refreshing.
+    if (isTokenExpiringSoon(account.expiresAt)) return false;
     account._anthropicUsageCheckedAt = Date.now();
     account._anthropicUsagePromise = (async () => {
       const probe = probeSignal();
       try {
-        await accountManager.ensureTokenFresh(account);
         const res = await fetch(anthropicUsageUrl, {
           headers: { authorization: `Bearer ${account.credential}`, 'anthropic-beta': 'oauth-2025-04-20' },
           redirect: 'error', signal: probe.signal,
