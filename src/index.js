@@ -2056,7 +2056,7 @@ async function proxyWorkerCommand() {
             ? '  Run grok through proxy:    teamgrok run  (or: node src/index.js grok run)'
             : cursorMode
               ? '  Run cursor-agent through:  teamcursor run  (or: node src/index.js cursor run)'
-              : '  Run Claude through proxy:  teamcodex run');
+              : `  Run Claude through proxy:  ${cliName(config)} run`);
       console.log(codexMode
         ? '  Show env vars:             teamcodex codex env'
         : agyMode
@@ -2065,7 +2065,7 @@ async function proxyWorkerCommand() {
             ? '  Show env vars:             teamgrok env  (or: node src/index.js grok env)'
             : cursorMode
               ? '  Show env vars:             teamcursor env  (or: node src/index.js cursor env)'
-              : '  Show env vars:             teamcodex env');
+              : `  Show env vars:             ${cliName(config)} env`);
       console.log(sep);
       console.log('');
     }
@@ -2359,7 +2359,8 @@ async function findRunningServer(
   return null;
 }
 
-async function ensureProxyRunning(config, maxWaitMs = 15_000, serverArgs = ['server']) {
+// maxWaitMs null = 15 s, or RESTART_TIMEOUT_MS when a supervisor starts it; a number is a hard cap (recovery).
+async function ensureProxyRunning(config, maxWaitMs = null, serverArgs = ['server']) {
   const running = await findRunningServer(config);
   if (running) return running;
 
@@ -2373,8 +2374,9 @@ async function ensureProxyRunning(config, maxWaitMs = 15_000, serverArgs = ['ser
     ? '[TeamClaude] Proxy is not running; waiting for its supervisor to start it.'
     : '[TeamClaude] Proxy is not running; starting it automatically.');
   if (viaService) {
-    maxWaitMs = Math.max(maxWaitMs, RESTART_TIMEOUT_MS); // launchd waits out its 10 s throttle, then a cold start
+    maxWaitMs ??= RESTART_TIMEOUT_MS; // launchd waits out its 10 s throttle, then a cold start
   } else {
+    maxWaitMs ??= 15_000;
     const daemonEnv = { ...process.env };
     delete daemonEnv[SUPERVISED_WORKER_ENV];
     delete daemonEnv[SUPERVISOR_PID_ENV];
@@ -4680,7 +4682,7 @@ async function agyRunCommand(config = null) {
   try {
     // The `agy` prefix survives an entry point that clears TEAMCLAUDE_PROVIDER
     // (src/teamclaude.js), so the auto-started server is the agy pool.
-    running = await ensureProxyRunning(config, 15_000, ['agy', 'server']);
+    running = await ensureProxyRunning(config, null, ['agy', 'server']);
   } catch (err) {
     console.error(`[TeamAgy] ${err.message}`);
     process.exit(1);
@@ -4856,7 +4858,7 @@ async function grokRunCommand(config = null) {
   let running;
   try {
     // The `grok` prefix survives an entry point that clears TEAMCLAUDE_PROVIDER.
-    running = await ensureProxyRunning(config, 15_000, ['grok', 'server']);
+    running = await ensureProxyRunning(config, null, ['grok', 'server']);
   } catch (err) {
     console.error(`[TeamGrok] ${err.message}`);
     process.exit(1);
@@ -5009,7 +5011,7 @@ async function cursorRunCommand(config = null) {
   let running;
   try {
     // The `cursor` prefix survives an entry point that clears TEAMCLAUDE_PROVIDER.
-    running = await ensureProxyRunning(config, 15_000, ['cursor', 'server']);
+    running = await ensureProxyRunning(config, null, ['cursor', 'server']);
   } catch (err) {
     console.error(`[TeamCursor] ${err.message}`);
     process.exit(1);
