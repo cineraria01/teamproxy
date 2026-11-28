@@ -1,0 +1,1359 @@
+{
+ "now": 1800000000,
+ "tz": "Asia/Seoul",
+ "status": {
+  "claude/empty": {
+   "currentAccount": null,
+   "currentAccountUuid": null,
+   "switchThreshold": 0.98,
+   "usableCount": 0,
+   "totalCount": 0,
+   "accounts": []
+  },
+  "claude/one": {
+   "currentAccount": "lt-1",
+   "currentAccountUuid": "uuid-1",
+   "switchThreshold": 0.98,
+   "usableCount": 3,
+   "totalCount": 6,
+   "accounts": [
+    {
+     "name": "lt-1",
+     "accountUuid": "uuid-1",
+     "type": "oauth",
+     "provider": "anthropic",
+     "status": "active",
+     "errorReason": null,
+     "planType": null,
+     "subscription": null,
+     "usable": true,
+     "quotaStale": false,
+     "enabled": true,
+     "priority": null,
+     "order": 1,
+     "rank": null,
+     "quota": {
+      "unified5h": 0.26,
+      "unified5hReset": 1800007500000,
+      "unified7d": 0.16,
+      "unified7dReset": 1800572400000,
+      "unified7dFable": 0.03,
+      "unified7dFableReset": 1800572400000
+     },
+     "inflight": 0,
+     "maxConcurrent": 3,
+     "rateLimitedUntil": null,
+     "capacityCooling": {},
+     "capacityRecovered": {},
+     "profile": {
+      "rateLimitTier": "default_claude_max_20x",
+      "subscriptionStatus": "active",
+      "subscriptionCreatedAt": "2026-03-20T03:00:00Z"
+     }
+    }
+   ]
+  },
+  "claude/six": {
+   "currentAccount": "lt-5",
+   "currentAccountUuid": "uuid-5",
+   "switchThreshold": 0.98,
+   "usableCount": 3,
+   "totalCount": 6,
+   "accounts": [
+    {
+     "name": "lt-1",
+     "accountUuid": "uuid-1",
+     "type": "oauth",
+     "provider": "anthropic",
+     "status": "active",
+     "errorReason": null,
+     "planType": null,
+     "subscription": null,
+     "usable": true,
+     "quotaStale": false,
+     "enabled": true,
+     "priority": null,
+     "order": 2,
+     "rank": null,
+     "quota": {
+      "unified5h": 0.26,
+      "unified5hReset": 1800007500000,
+      "unified7d": 0.16,
+      "unified7dReset": 1800572400000,
+      "unified7dFable": 0.03,
+      "unified7dFableReset": 1800572400000
+     },
+     "inflight": 0,
+     "maxConcurrent": 3,
+     "rateLimitedUntil": null,
+     "capacityCooling": {},
+     "capacityRecovered": {},
+     "profile": {
+      "rateLimitTier": "default_claude_max_20x",
+      "subscriptionStatus": "active",
+      "subscriptionCreatedAt": "2026-03-20T03:00:00Z"
+     }
+    },
+    {
+     "name": "lt-2",
+     "accountUuid": "uuid-2",
+     "type": "oauth",
+     "provider": "anthropic",
+     "status": "active",
+     "errorReason": null,
+     "planType": null,
+     "subscription": null,
+     "usable": true,
+     "quotaStale": false,
+     "enabled": false,
+     "priority": null,
+     "order": 6,
+     "rank": null,
+     "quota": {
+      "unified7d": 0.5,
+      "unified7dReset": 1800259200000
+     },
+     "inflight": 0,
+     "maxConcurrent": 3,
+     "rateLimitedUntil": null,
+     "capacityCooling": {},
+     "capacityRecovered": {}
+    },
+    {
+     "name": "lt-3",
+     "accountUuid": "uuid-3",
+     "type": "oauth",
+     "provider": "anthropic",
+     "status": "active",
+     "errorReason": null,
+     "planType": null,
+     "subscription": null,
+     "usable": false,
+     "quotaStale": false,
+     "enabled": true,
+     "priority": null,
+     "order": 4,
+     "rank": null,
+     "quota": {
+      "unified5h": 0.99,
+      "unified5hReset": 1800002400000,
+      "unified7d": 0.98,
+      "unified7dReset": 1800176400000,
+      "unified7dFable": 0,
+      "unified7dFableReset": 1800176400000
+     },
+     "inflight": 0,
+     "maxConcurrent": 3,
+     "rateLimitedUntil": null,
+     "capacityCooling": {},
+     "capacityRecovered": {},
+     "profile": {
+      "rateLimitTier": "default_claude_max_5x",
+      "subscriptionStatus": "active",
+      "subscriptionCreatedAt": "2026-02-01T03:00:00Z"
+     }
+    },
+    {
+     "name": "lt-4",
+     "accountUuid": "uuid-4",
+     "type": "oauth",
+     "provider": "anthropic",
+     "status": "error",
+     "errorReason": "auth-revoked",
+     "planType": null,
+     "subscription": null,
+     "usable": false,
+     "quotaStale": false,
+     "enabled": true,
+     "priority": null,
+     "order": 5,
+     "rank": null,
+     "quota": {},
+     "inflight": 0,
+     "maxConcurrent": 3,
+     "rateLimitedUntil": null,
+     "capacityCooling": {},
+     "capacityRecovered": {}
+    },
+    {
+     "name": "lt-5",
+     "accountUuid": "uuid-5",
+     "type": "oauth",
+     "provider": "anthropic",
+     "status": "active",
+     "errorReason": null,
+     "planType": null,
+     "subscription": {
+      "endsAt": 1801728000000
+     },
+     "usable": true,
+     "quotaStale": false,
+     "enabled": true,
+     "priority": 0,
+     "order": 1,
+     "rank": 1,
+     "quota": {
+      "sessionWindowStated": false,
+      "unified7d": 0.02,
+      "unified7dReset": 1800590400000,
+      "unified7dFable": 0,
+      "unified7dFableReset": 1800590400000
+     },
+     "inflight": 0,
+     "maxConcurrent": 3,
+     "rateLimitedUntil": null,
+     "capacityCooling": {},
+     "capacityRecovered": {}
+    },
+    {
+     "name": "lt-6-long-account-name",
+     "accountUuid": "uuid-6",
+     "type": "oauth",
+     "provider": "anthropic",
+     "status": "active",
+     "errorReason": null,
+     "planType": null,
+     "subscription": null,
+     "usable": true,
+     "quotaStale": true,
+     "enabled": true,
+     "priority": null,
+     "order": 3,
+     "rank": null,
+     "quota": {
+      "unified5h": 0.75,
+      "unified5hReset": 1800003600000,
+      "unified7d": 0.92,
+      "unified7dReset": 1800126000000,
+      "unified7dSonnet": 0.4,
+      "unified7dSonnetReset": 1800086400000,
+      "updatedAt": 1799992800000
+     },
+     "inflight": 0,
+     "maxConcurrent": 3,
+     "rateLimitedUntil": null,
+     "capacityCooling": {},
+     "capacityRecovered": {}
+    }
+   ]
+  },
+  "codex/empty": {
+   "currentAccount": null,
+   "currentAccountUuid": null,
+   "switchThreshold": 0.98,
+   "usableCount": 0,
+   "totalCount": 0,
+   "accounts": []
+  },
+  "codex/one": {
+   "currentAccount": "lt-1",
+   "currentAccountUuid": "uuid-1",
+   "switchThreshold": 0.98,
+   "usableCount": 3,
+   "totalCount": 6,
+   "accounts": [
+    {
+     "name": "lt-1",
+     "accountUuid": "uuid-1",
+     "type": "oauth",
+     "provider": "codex",
+     "status": "active",
+     "errorReason": null,
+     "planType": "pro",
+     "subscription": {
+      "endsAt": 1800259200000,
+      "startsAt": 1797667200000
+     },
+     "usable": true,
+     "quotaStale": false,
+     "enabled": true,
+     "priority": null,
+     "order": 1,
+     "rank": null,
+     "quota": {
+      "unified5h": 0.26,
+      "unified5hReset": 1800007500000,
+      "unified7d": 0.16,
+      "unified7dReset": 1800572400000,
+      "unified7dFable": 0.03,
+      "unified7dFableReset": 1800572400000
+     },
+     "inflight": 1,
+     "maxConcurrent": 3,
+     "rateLimitedUntil": null,
+     "capacityCooling": {},
+     "capacityRecovered": {}
+    }
+   ]
+  },
+  "codex/six": {
+   "currentAccount": "lt-5",
+   "currentAccountUuid": "uuid-5",
+   "switchThreshold": 0.98,
+   "usableCount": 3,
+   "totalCount": 6,
+   "accounts": [
+    {
+     "name": "lt-1",
+     "accountUuid": "uuid-1",
+     "type": "oauth",
+     "provider": "codex",
+     "status": "active",
+     "errorReason": null,
+     "planType": "pro",
+     "subscription": {
+      "endsAt": 1800259200000,
+      "startsAt": 1797667200000
+     },
+     "usable": true,
+     "quotaStale": false,
+     "enabled": true,
+     "priority": null,
+     "order": 2,
+     "rank": null,
+     "quota": {
+      "unified5h": 0.26,
+      "unified5hReset": 1800007500000,
+      "unified7d": 0.16,
+      "unified7dReset": 1800572400000,
+      "unified7dFable": 0.03,
+      "unified7dFableReset": 1800572400000
+     },
+     "inflight": 1,
+     "maxConcurrent": 3,
+     "rateLimitedUntil": null,
+     "capacityCooling": {},
+     "capacityRecovered": {}
+    },
+    {
+     "name": "lt-2",
+     "accountUuid": "uuid-2",
+     "type": "oauth",
+     "provider": "codex",
+     "status": "active",
+     "errorReason": null,
+     "planType": null,
+     "subscription": null,
+     "usable": true,
+     "quotaStale": false,
+     "enabled": false,
+     "priority": null,
+     "order": 6,
+     "rank": null,
+     "quota": {
+      "unified7d": 0.5,
+      "unified7dReset": 1800259200000
+     },
+     "inflight": 0,
+     "maxConcurrent": 3,
+     "rateLimitedUntil": null,
+     "capacityCooling": {},
+     "capacityRecovered": {
+      "m": 1799999940000
+     }
+    },
+    {
+     "name": "lt-3",
+     "accountUuid": "uuid-3",
+     "type": "oauth",
+     "provider": "codex",
+     "status": "active",
+     "errorReason": null,
+     "planType": "plus",
+     "subscription": {
+      "endsAt": 1799913600000,
+      "source": "login"
+     },
+     "usable": false,
+     "quotaStale": false,
+     "enabled": true,
+     "priority": null,
+     "order": 4,
+     "rank": null,
+     "quota": {
+      "unified5h": 0.99,
+      "unified5hReset": 1800002400000,
+      "unified7d": 0.98,
+      "unified7dReset": 1800176400000,
+      "unified7dFable": 0,
+      "unified7dFableReset": 1800176400000
+     },
+     "inflight": 0,
+     "maxConcurrent": 3,
+     "rateLimitedUntil": null,
+     "capacityCooling": {},
+     "capacityRecovered": {}
+    },
+    {
+     "name": "lt-4",
+     "accountUuid": "uuid-4",
+     "type": "oauth",
+     "provider": "codex",
+     "status": "error",
+     "errorReason": "auth-revoked",
+     "planType": null,
+     "subscription": null,
+     "usable": false,
+     "quotaStale": false,
+     "enabled": true,
+     "priority": null,
+     "order": 5,
+     "rank": null,
+     "quota": {},
+     "inflight": 0,
+     "maxConcurrent": 3,
+     "rateLimitedUntil": null,
+     "capacityCooling": {},
+     "capacityRecovered": {}
+    },
+    {
+     "name": "lt-5",
+     "accountUuid": "uuid-5",
+     "type": "oauth",
+     "provider": "codex",
+     "status": "active",
+     "errorReason": null,
+     "planType": "team",
+     "subscription": {
+      "endsAt": 1800864000000,
+      "state": "cancellation-scheduled"
+     },
+     "usable": true,
+     "quotaStale": false,
+     "enabled": true,
+     "priority": 0,
+     "order": 1,
+     "rank": 1,
+     "quota": {
+      "unified7d": 0.02,
+      "unified7dReset": 1800590400000,
+      "unified7dFable": 0,
+      "unified7dFableReset": 1800590400000
+     },
+     "inflight": 0,
+     "maxConcurrent": 3,
+     "rateLimitedUntil": null,
+     "capacityCooling": {},
+     "capacityRecovered": {}
+    },
+    {
+     "name": "lt-6-long-account-name",
+     "accountUuid": "uuid-6",
+     "type": "oauth",
+     "provider": "codex",
+     "status": "active",
+     "errorReason": null,
+     "planType": null,
+     "subscription": null,
+     "usable": true,
+     "quotaStale": true,
+     "enabled": true,
+     "priority": null,
+     "order": 3,
+     "rank": null,
+     "quota": {
+      "unified5h": 0.75,
+      "unified5hReset": 1800003600000,
+      "unified7d": 0.92,
+      "unified7dReset": 1800126000000,
+      "unified7dSonnet": 0.4,
+      "unified7dSonnetReset": 1800086400000,
+      "updatedAt": 1799992800000
+     },
+     "inflight": 0,
+     "maxConcurrent": 3,
+     "rateLimitedUntil": null,
+     "capacityCooling": {
+      "gpt-6-astra": 1800000300000
+     },
+     "capacityRecovered": {}
+    }
+   ]
+  },
+  "agy/empty": {
+   "currentAccount": null,
+   "currentAccountUuid": null,
+   "switchThreshold": 0.98,
+   "usableCount": 0,
+   "totalCount": 0,
+   "accounts": []
+  },
+  "agy/one": {
+   "currentAccount": "lt-1",
+   "currentAccountUuid": "uuid-1",
+   "switchThreshold": 0.98,
+   "usableCount": 3,
+   "totalCount": 6,
+   "accounts": [
+    {
+     "name": "lt-1",
+     "accountUuid": "uuid-1",
+     "type": "oauth",
+     "provider": "agy",
+     "status": "active",
+     "errorReason": null,
+     "planType": "pro",
+     "subscription": null,
+     "usable": true,
+     "quotaStale": false,
+     "enabled": true,
+     "priority": null,
+     "order": 1,
+     "rank": null,
+     "quota": {
+      "unified5h": 0.26,
+      "unified5hReset": 1800007500000,
+      "unified7d": 0.16,
+      "unified7dReset": 1800572400000,
+      "unified7dFable": 0.03,
+      "unified7dFableReset": 1800572400000,
+      "agyGroups": {
+       "3p": {
+        "fiveHour": {
+         "utilization": 0.4,
+         "reset": 1800010800000
+        },
+        "weekly": {
+         "utilization": 0.1,
+         "reset": 1800432000000
+        }
+       }
+      }
+     },
+     "inflight": 1,
+     "maxConcurrent": 3,
+     "rateLimitedUntil": null,
+     "capacityCooling": {},
+     "capacityRecovered": {}
+    }
+   ]
+  },
+  "agy/six": {
+   "currentAccount": "lt-5",
+   "currentAccountUuid": "uuid-5",
+   "switchThreshold": 0.98,
+   "usableCount": 3,
+   "totalCount": 6,
+   "accounts": [
+    {
+     "name": "lt-1",
+     "accountUuid": "uuid-1",
+     "type": "oauth",
+     "provider": "agy",
+     "status": "active",
+     "errorReason": null,
+     "planType": "pro",
+     "subscription": null,
+     "usable": true,
+     "quotaStale": false,
+     "enabled": true,
+     "priority": null,
+     "order": 2,
+     "rank": null,
+     "quota": {
+      "unified5h": 0.26,
+      "unified5hReset": 1800007500000,
+      "unified7d": 0.16,
+      "unified7dReset": 1800572400000,
+      "unified7dFable": 0.03,
+      "unified7dFableReset": 1800572400000,
+      "agyGroups": {
+       "3p": {
+        "fiveHour": {
+         "utilization": 0.4,
+         "reset": 1800010800000
+        },
+        "weekly": {
+         "utilization": 0.1,
+         "reset": 1800432000000
+        }
+       }
+      }
+     },
+     "inflight": 1,
+     "maxConcurrent": 3,
+     "rateLimitedUntil": null,
+     "capacityCooling": {},
+     "capacityRecovered": {}
+    },
+    {
+     "name": "lt-2",
+     "accountUuid": "uuid-2",
+     "type": "oauth",
+     "provider": "agy",
+     "status": "active",
+     "errorReason": null,
+     "planType": null,
+     "subscription": null,
+     "usable": true,
+     "quotaStale": false,
+     "enabled": false,
+     "priority": null,
+     "order": 6,
+     "rank": null,
+     "quota": {
+      "unified7d": 0.5,
+      "unified7dReset": 1800259200000
+     },
+     "inflight": 0,
+     "maxConcurrent": 3,
+     "rateLimitedUntil": null,
+     "capacityCooling": {},
+     "capacityRecovered": {
+      "m": 1799999940000
+     }
+    },
+    {
+     "name": "lt-3",
+     "accountUuid": "uuid-3",
+     "type": "oauth",
+     "provider": "agy",
+     "status": "active",
+     "errorReason": null,
+     "planType": "plus",
+     "subscription": null,
+     "usable": false,
+     "quotaStale": false,
+     "enabled": true,
+     "priority": null,
+     "order": 4,
+     "rank": null,
+     "quota": {
+      "unified5h": 0.99,
+      "unified5hReset": 1800002400000,
+      "unified7d": 0.98,
+      "unified7dReset": 1800176400000,
+      "unified7dFable": 0,
+      "unified7dFableReset": 1800176400000
+     },
+     "inflight": 0,
+     "maxConcurrent": 3,
+     "rateLimitedUntil": null,
+     "capacityCooling": {},
+     "capacityRecovered": {}
+    },
+    {
+     "name": "lt-4",
+     "accountUuid": "uuid-4",
+     "type": "oauth",
+     "provider": "agy",
+     "status": "error",
+     "errorReason": "auth-revoked",
+     "planType": null,
+     "subscription": null,
+     "usable": false,
+     "quotaStale": false,
+     "enabled": true,
+     "priority": null,
+     "order": 5,
+     "rank": null,
+     "quota": {},
+     "inflight": 0,
+     "maxConcurrent": 3,
+     "rateLimitedUntil": null,
+     "capacityCooling": {},
+     "capacityRecovered": {}
+    },
+    {
+     "name": "lt-5",
+     "accountUuid": "uuid-5",
+     "type": "oauth",
+     "provider": "agy",
+     "status": "active",
+     "errorReason": null,
+     "planType": "team",
+     "subscription": {
+      "endsAt": 1801728000000
+     },
+     "usable": true,
+     "quotaStale": false,
+     "enabled": true,
+     "priority": 0,
+     "order": 1,
+     "rank": 1,
+     "quota": {
+      "unified7d": 0.02,
+      "unified7dReset": 1800590400000,
+      "unified7dFable": 0,
+      "unified7dFableReset": 1800590400000,
+      "agyGroups": {
+       "3p": {
+        "weekly": {
+         "utilization": 0.95,
+         "reset": 1800172800000
+        }
+       }
+      }
+     },
+     "inflight": 0,
+     "maxConcurrent": 3,
+     "rateLimitedUntil": null,
+     "capacityCooling": {},
+     "capacityRecovered": {}
+    },
+    {
+     "name": "lt-6-long-account-name",
+     "accountUuid": "uuid-6",
+     "type": "oauth",
+     "provider": "agy",
+     "status": "active",
+     "errorReason": null,
+     "planType": null,
+     "subscription": null,
+     "usable": true,
+     "quotaStale": true,
+     "enabled": true,
+     "priority": null,
+     "order": 3,
+     "rank": null,
+     "quota": {
+      "unified5h": 0.75,
+      "unified5hReset": 1800003600000,
+      "unified7d": 0.92,
+      "unified7dReset": 1800126000000,
+      "unified7dSonnet": 0.4,
+      "unified7dSonnetReset": 1800086400000,
+      "updatedAt": 1799992800000
+     },
+     "inflight": 0,
+     "maxConcurrent": 3,
+     "rateLimitedUntil": null,
+     "capacityCooling": {
+      "gpt-6-astra": 1800000300000
+     },
+     "capacityRecovered": {}
+    }
+   ]
+  },
+  "grok/empty": {
+   "currentAccount": null,
+   "currentAccountUuid": null,
+   "switchThreshold": 0.98,
+   "usableCount": 0,
+   "totalCount": 0,
+   "accounts": []
+  },
+  "grok/one": {
+   "currentAccount": "lt-1",
+   "currentAccountUuid": "uuid-1",
+   "switchThreshold": 0.98,
+   "usableCount": 3,
+   "totalCount": 6,
+   "accounts": [
+    {
+     "name": "lt-1",
+     "accountUuid": "uuid-1",
+     "type": "oauth",
+     "provider": "grok",
+     "status": "active",
+     "errorReason": null,
+     "planType": "pro",
+     "subscription": null,
+     "usable": true,
+     "quotaStale": false,
+     "enabled": true,
+     "priority": null,
+     "order": 1,
+     "rank": null,
+     "quota": {
+      "unified5h": 0.26,
+      "unified5hReset": 1800007500000,
+      "unified7d": 0.16,
+      "unified7dReset": 1800572400000,
+      "unified7dFable": 0.03,
+      "unified7dFableReset": 1800572400000
+     },
+     "inflight": 1,
+     "maxConcurrent": 3,
+     "rateLimitedUntil": null,
+     "capacityCooling": {},
+     "capacityRecovered": {}
+    }
+   ]
+  },
+  "grok/six": {
+   "currentAccount": "lt-5",
+   "currentAccountUuid": "uuid-5",
+   "switchThreshold": 0.98,
+   "usableCount": 3,
+   "totalCount": 6,
+   "accounts": [
+    {
+     "name": "lt-1",
+     "accountUuid": "uuid-1",
+     "type": "oauth",
+     "provider": "grok",
+     "status": "active",
+     "errorReason": null,
+     "planType": "pro",
+     "subscription": null,
+     "usable": true,
+     "quotaStale": false,
+     "enabled": true,
+     "priority": null,
+     "order": 2,
+     "rank": null,
+     "quota": {
+      "unified5h": 0.26,
+      "unified5hReset": 1800007500000,
+      "unified7d": 0.16,
+      "unified7dReset": 1800572400000,
+      "unified7dFable": 0.03,
+      "unified7dFableReset": 1800572400000
+     },
+     "inflight": 1,
+     "maxConcurrent": 3,
+     "rateLimitedUntil": null,
+     "capacityCooling": {},
+     "capacityRecovered": {}
+    },
+    {
+     "name": "lt-2",
+     "accountUuid": "uuid-2",
+     "type": "oauth",
+     "provider": "grok",
+     "status": "active",
+     "errorReason": null,
+     "planType": null,
+     "subscription": null,
+     "usable": true,
+     "quotaStale": false,
+     "enabled": false,
+     "priority": null,
+     "order": 6,
+     "rank": null,
+     "quota": {
+      "unified7d": 0.5,
+      "unified7dReset": 1800259200000
+     },
+     "inflight": 0,
+     "maxConcurrent": 3,
+     "rateLimitedUntil": null,
+     "capacityCooling": {},
+     "capacityRecovered": {
+      "m": 1799999940000
+     }
+    },
+    {
+     "name": "lt-3",
+     "accountUuid": "uuid-3",
+     "type": "oauth",
+     "provider": "grok",
+     "status": "active",
+     "errorReason": null,
+     "planType": "plus",
+     "subscription": null,
+     "usable": false,
+     "quotaStale": false,
+     "enabled": true,
+     "priority": null,
+     "order": 4,
+     "rank": null,
+     "quota": {
+      "unified5h": 0.99,
+      "unified5hReset": 1800002400000,
+      "unified7d": 0.98,
+      "unified7dReset": 1800176400000,
+      "unified7dFable": 0,
+      "unified7dFableReset": 1800176400000
+     },
+     "inflight": 0,
+     "maxConcurrent": 3,
+     "rateLimitedUntil": null,
+     "capacityCooling": {},
+     "capacityRecovered": {}
+    },
+    {
+     "name": "lt-4",
+     "accountUuid": "uuid-4",
+     "type": "oauth",
+     "provider": "grok",
+     "status": "error",
+     "errorReason": "auth-revoked",
+     "planType": null,
+     "subscription": null,
+     "usable": false,
+     "quotaStale": false,
+     "enabled": true,
+     "priority": null,
+     "order": 5,
+     "rank": null,
+     "quota": {},
+     "inflight": 0,
+     "maxConcurrent": 3,
+     "rateLimitedUntil": null,
+     "capacityCooling": {},
+     "capacityRecovered": {}
+    },
+    {
+     "name": "lt-5",
+     "accountUuid": "uuid-5",
+     "type": "oauth",
+     "provider": "grok",
+     "status": "active",
+     "errorReason": null,
+     "planType": "team",
+     "subscription": {
+      "endsAt": 1801728000000
+     },
+     "usable": true,
+     "quotaStale": false,
+     "enabled": true,
+     "priority": 0,
+     "order": 1,
+     "rank": 1,
+     "quota": {
+      "unified7d": 0.02,
+      "unified7dReset": 1800590400000,
+      "unified7dFable": 0,
+      "unified7dFableReset": 1800590400000
+     },
+     "inflight": 0,
+     "maxConcurrent": 3,
+     "rateLimitedUntil": null,
+     "capacityCooling": {},
+     "capacityRecovered": {}
+    },
+    {
+     "name": "lt-6-long-account-name",
+     "accountUuid": "uuid-6",
+     "type": "oauth",
+     "provider": "grok",
+     "status": "active",
+     "errorReason": null,
+     "planType": null,
+     "subscription": null,
+     "usable": true,
+     "quotaStale": true,
+     "enabled": true,
+     "priority": null,
+     "order": 3,
+     "rank": null,
+     "quota": {
+      "unified5h": 0.75,
+      "unified5hReset": 1800003600000,
+      "unified7d": 0.92,
+      "unified7dReset": 1800126000000,
+      "unified7dSonnet": 0.4,
+      "unified7dSonnetReset": 1800086400000,
+      "updatedAt": 1799992800000
+     },
+     "inflight": 0,
+     "maxConcurrent": 3,
+     "rateLimitedUntil": null,
+     "capacityCooling": {
+      "gpt-6-astra": 1800000300000
+     },
+     "capacityRecovered": {}
+    }
+   ]
+  },
+  "cursor/empty": {
+   "currentAccount": null,
+   "currentAccountUuid": null,
+   "switchThreshold": 0.98,
+   "usableCount": 0,
+   "totalCount": 0,
+   "accounts": []
+  },
+  "cursor/one": {
+   "currentAccount": "lt-1",
+   "currentAccountUuid": "uuid-1",
+   "switchThreshold": 0.98,
+   "usableCount": 3,
+   "totalCount": 6,
+   "accounts": [
+    {
+     "name": "lt-1",
+     "accountUuid": "uuid-1",
+     "type": "oauth",
+     "provider": "cursor",
+     "status": "active",
+     "errorReason": null,
+     "planType": "pro",
+     "subscription": null,
+     "usable": true,
+     "quotaStale": false,
+     "enabled": true,
+     "priority": null,
+     "order": 1,
+     "rank": null,
+     "quota": {
+      "unified5h": 0.26,
+      "unified5hReset": 1800007500000,
+      "unified7d": 0.16,
+      "unified7dReset": 1800572400000,
+      "unified7dFable": 0.03,
+      "unified7dFableReset": 1800572400000
+     },
+     "inflight": 1,
+     "maxConcurrent": 3,
+     "rateLimitedUntil": null,
+     "capacityCooling": {},
+     "capacityRecovered": {}
+    }
+   ]
+  },
+  "cursor/six": {
+   "currentAccount": "lt-5",
+   "currentAccountUuid": "uuid-5",
+   "switchThreshold": 0.98,
+   "usableCount": 3,
+   "totalCount": 6,
+   "accounts": [
+    {
+     "name": "lt-1",
+     "accountUuid": "uuid-1",
+     "type": "oauth",
+     "provider": "cursor",
+     "status": "active",
+     "errorReason": null,
+     "planType": "pro",
+     "subscription": null,
+     "usable": true,
+     "quotaStale": false,
+     "enabled": true,
+     "priority": null,
+     "order": 2,
+     "rank": null,
+     "quota": {
+      "unified5h": 0.26,
+      "unified5hReset": 1800007500000,
+      "unified7d": 0.16,
+      "unified7dReset": 1800572400000,
+      "unified7dFable": 0.03,
+      "unified7dFableReset": 1800572400000
+     },
+     "inflight": 1,
+     "maxConcurrent": 3,
+     "rateLimitedUntil": null,
+     "capacityCooling": {},
+     "capacityRecovered": {}
+    },
+    {
+     "name": "lt-2",
+     "accountUuid": "uuid-2",
+     "type": "oauth",
+     "provider": "cursor",
+     "status": "active",
+     "errorReason": null,
+     "planType": null,
+     "subscription": null,
+     "usable": true,
+     "quotaStale": false,
+     "enabled": false,
+     "priority": null,
+     "order": 6,
+     "rank": null,
+     "quota": {
+      "unified7d": 0.5,
+      "unified7dReset": 1800259200000
+     },
+     "inflight": 0,
+     "maxConcurrent": 3,
+     "rateLimitedUntil": null,
+     "capacityCooling": {},
+     "capacityRecovered": {
+      "m": 1799999940000
+     }
+    },
+    {
+     "name": "lt-3",
+     "accountUuid": "uuid-3",
+     "type": "oauth",
+     "provider": "cursor",
+     "status": "active",
+     "errorReason": null,
+     "planType": "plus",
+     "subscription": null,
+     "usable": false,
+     "quotaStale": false,
+     "enabled": true,
+     "priority": null,
+     "order": 4,
+     "rank": null,
+     "quota": {
+      "unified5h": 0.99,
+      "unified5hReset": 1800002400000,
+      "unified7d": 0.98,
+      "unified7dReset": 1800176400000,
+      "unified7dFable": 0,
+      "unified7dFableReset": 1800176400000
+     },
+     "inflight": 0,
+     "maxConcurrent": 3,
+     "rateLimitedUntil": null,
+     "capacityCooling": {},
+     "capacityRecovered": {}
+    },
+    {
+     "name": "lt-4",
+     "accountUuid": "uuid-4",
+     "type": "oauth",
+     "provider": "cursor",
+     "status": "error",
+     "errorReason": "auth-revoked",
+     "planType": null,
+     "subscription": null,
+     "usable": false,
+     "quotaStale": false,
+     "enabled": true,
+     "priority": null,
+     "order": 5,
+     "rank": null,
+     "quota": {},
+     "inflight": 0,
+     "maxConcurrent": 3,
+     "rateLimitedUntil": null,
+     "capacityCooling": {},
+     "capacityRecovered": {}
+    },
+    {
+     "name": "lt-5",
+     "accountUuid": "uuid-5",
+     "type": "oauth",
+     "provider": "cursor",
+     "status": "active",
+     "errorReason": null,
+     "planType": "team",
+     "subscription": {
+      "endsAt": 1801728000000
+     },
+     "usable": true,
+     "quotaStale": false,
+     "enabled": true,
+     "priority": 0,
+     "order": 1,
+     "rank": 1,
+     "quota": {
+      "unified7d": 0.02,
+      "unified7dReset": 1800590400000,
+      "unified7dFable": 0,
+      "unified7dFableReset": 1800590400000
+     },
+     "inflight": 0,
+     "maxConcurrent": 3,
+     "rateLimitedUntil": null,
+     "capacityCooling": {},
+     "capacityRecovered": {}
+    },
+    {
+     "name": "lt-6-long-account-name",
+     "accountUuid": "uuid-6",
+     "type": "oauth",
+     "provider": "cursor",
+     "status": "active",
+     "errorReason": null,
+     "planType": null,
+     "subscription": null,
+     "usable": true,
+     "quotaStale": true,
+     "enabled": true,
+     "priority": null,
+     "order": 3,
+     "rank": null,
+     "quota": {
+      "unified5h": 0.75,
+      "unified5hReset": 1800003600000,
+      "unified7d": 0.92,
+      "unified7dReset": 1800126000000,
+      "unified7dSonnet": 0.4,
+      "unified7dSonnetReset": 1800086400000,
+      "updatedAt": 1799992800000
+     },
+     "inflight": 0,
+     "maxConcurrent": 3,
+     "rateLimitedUntil": null,
+     "capacityCooling": {
+      "gpt-6-astra": 1800000300000
+     },
+     "capacityRecovered": {}
+    }
+   ]
+  },
+  "claude/throttled": {
+   "currentAccount": "lt-5",
+   "currentAccountUuid": "uuid-5",
+   "switchThreshold": 0.98,
+   "usableCount": 3,
+   "totalCount": 6,
+   "accounts": [
+    {
+     "name": "lt-1",
+     "accountUuid": "uuid-1",
+     "type": "oauth",
+     "provider": "anthropic",
+     "status": "active",
+     "errorReason": null,
+     "planType": null,
+     "subscription": null,
+     "usable": false,
+     "quotaStale": false,
+     "enabled": true,
+     "priority": null,
+     "order": 2,
+     "rank": null,
+     "quota": {
+      "unified5h": 0.26,
+      "unified5hReset": 1800007500000,
+      "unified7d": 0.16,
+      "unified7dReset": 1800572400000,
+      "unified7dFable": 0.03,
+      "unified7dFableReset": 1800572400000
+     },
+     "inflight": 0,
+     "maxConcurrent": 3,
+     "rateLimitedUntil": "2027-01-15T09:30:00.000Z",
+     "capacityCooling": {},
+     "capacityRecovered": {},
+     "profile": {
+      "rateLimitTier": "default_claude_max_20x",
+      "subscriptionStatus": "active",
+      "subscriptionCreatedAt": "2026-03-20T03:00:00Z"
+     }
+    },
+    {
+     "name": "lt-2",
+     "accountUuid": "uuid-2",
+     "type": "oauth",
+     "provider": "anthropic",
+     "status": "active",
+     "errorReason": null,
+     "planType": null,
+     "subscription": null,
+     "usable": true,
+     "quotaStale": false,
+     "enabled": false,
+     "priority": null,
+     "order": 6,
+     "rank": null,
+     "quota": {
+      "unified7d": 0.5,
+      "unified7dReset": 1800259200000
+     },
+     "inflight": 0,
+     "maxConcurrent": 3,
+     "rateLimitedUntil": null,
+     "capacityCooling": {},
+     "capacityRecovered": {}
+    },
+    {
+     "name": "lt-3",
+     "accountUuid": "uuid-3",
+     "type": "oauth",
+     "provider": "anthropic",
+     "status": "active",
+     "errorReason": null,
+     "planType": null,
+     "subscription": null,
+     "usable": false,
+     "quotaStale": false,
+     "enabled": true,
+     "priority": null,
+     "order": 4,
+     "rank": null,
+     "quota": {
+      "unified5h": 0.99,
+      "unified5hReset": 1800002400000,
+      "unified7d": 0.98,
+      "unified7dReset": 1800176400000,
+      "unified7dFable": 0,
+      "unified7dFableReset": 1800176400000
+     },
+     "inflight": 0,
+     "maxConcurrent": 3,
+     "rateLimitedUntil": null,
+     "capacityCooling": {},
+     "capacityRecovered": {},
+     "profile": {
+      "rateLimitTier": "default_claude_max_5x",
+      "subscriptionStatus": "active",
+      "subscriptionCreatedAt": "2026-02-01T03:00:00Z"
+     }
+    },
+    {
+     "name": "lt-4",
+     "accountUuid": "uuid-4",
+     "type": "oauth",
+     "provider": "anthropic",
+     "status": "error",
+     "errorReason": "auth-revoked",
+     "planType": null,
+     "subscription": null,
+     "usable": false,
+     "quotaStale": false,
+     "enabled": true,
+     "priority": null,
+     "order": 5,
+     "rank": null,
+     "quota": {},
+     "inflight": 0,
+     "maxConcurrent": 3,
+     "rateLimitedUntil": null,
+     "capacityCooling": {},
+     "capacityRecovered": {}
+    },
+    {
+     "name": "lt-5",
+     "accountUuid": "uuid-5",
+     "type": "oauth",
+     "provider": "anthropic",
+     "status": "active",
+     "errorReason": null,
+     "planType": null,
+     "subscription": {
+      "endsAt": 1801728000000
+     },
+     "usable": true,
+     "quotaStale": false,
+     "enabled": true,
+     "priority": 0,
+     "order": 1,
+     "rank": 1,
+     "quota": {
+      "sessionWindowStated": false,
+      "unified7d": 0.02,
+      "unified7dReset": 1800590400000,
+      "unified7dFable": 0,
+      "unified7dFableReset": 1800590400000
+     },
+     "inflight": 0,
+     "maxConcurrent": 3,
+     "rateLimitedUntil": null,
+     "capacityCooling": {},
+     "capacityRecovered": {}
+    },
+    {
+     "name": "lt-6-long-account-name",
+     "accountUuid": "uuid-6",
+     "type": "oauth",
+     "provider": "anthropic",
+     "status": "active",
+     "errorReason": null,
+     "planType": null,
+     "subscription": null,
+     "usable": true,
+     "quotaStale": true,
+     "enabled": true,
+     "priority": null,
+     "order": 3,
+     "rank": null,
+     "quota": {
+      "unified5h": 0.75,
+      "unified5hReset": 1800003600000,
+      "unified7d": 0.92,
+      "unified7dReset": 1800126000000,
+      "unified7dSonnet": 0.4,
+      "unified7dSonnetReset": 1800086400000,
+      "updatedAt": 1799992800000
+     },
+     "inflight": 0,
+     "maxConcurrent": 3,
+     "rateLimitedUntil": null,
+     "capacityCooling": {},
+     "capacityRecovered": {}
+    }
+   ]
+  }
+ }
+}
