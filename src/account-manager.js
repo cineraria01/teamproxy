@@ -827,9 +827,14 @@ export class AccountManager {
   /**
    * Quota windows that order `account` for a request on `model`. Everything
    * uses the unified meters, except an agy request for the "3p" group, which
-   * orders by that group's own 5h/weekly buckets (unified mirrors "gemini").
+   * orders by that group's own 5h/weekly buckets (unified mirrors "gemini"),
+   * and grok/cursor, which have none.
    */
   _orderQuota(account, model = null) {
+    // grok/cursor mirror their meters into unified5h for display only: a grok
+    // meter has no reset, so a value seen once high would push the account back
+    // for good. Their accounts order by priority, then config order.
+    if (account.provider === 'grok' || account.provider === 'cursor') return {};
     if (account.provider !== 'agy' || agyModelGroup(model) !== '3p') return account.quota;
     const group = account.quota.agyGroups?.['3p'];
     return {
@@ -2334,6 +2339,24 @@ export class AccountManager {
     if (this._isAvailable(current) && !this._strictlyPrefer(best, current)) return;
     this.currentIndex = best.index;
     this.lastEvalAt = Date.now(); // just evaluated — don't also trigger a timer re-eval
+  }
+
+  /**
+   * Start-up (after the quota snapshot restore): the configured priority picks
+   * the first account. A pool without the re-evaluation timer
+   * (`reevalIntervalMs <= 0`: agy, grok, cursor) would otherwise stay on
+   * account 0, or the snapshot's account, until it became unusable. Moves only
+   * when an available account has a strictly smaller priority VALUE than the
+   * current one — never on the usage tiebreakers — so a restored primary and
+   * its server-side session state stay put unless the config says otherwise.
+   */
+  applyStartupPriority() {
+    const current = this.accounts[this.currentIndex];
+    const best = this._selectBest();
+    if (!best || best === current || !this._isAvailable(best)) return false;
+    if (current && this._priority(best) >= this._priority(current)) return false;
+    this.currentIndex = best.index;
+    return true;
   }
 
   /**

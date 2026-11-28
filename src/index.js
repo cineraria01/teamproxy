@@ -1803,6 +1803,9 @@ async function proxyWorkerCommand() {
     if (cur) accountManager.currentIndex = cur.index;
     console.log(`[TeamClaude] Restored quota snapshot for ${quotaCache.accounts.length} account(s)`);
   }
+  // Pools without the re-evaluation timer (agy, grok, cursor) never re-pick on
+  // their own: start on the configured priority account.
+  accountManager.applyStartupPriority();
   const quotaSnapshot = () => ({
     savedAt: new Date().toISOString(),
     currentAccount: accountManager.accounts[accountManager.currentIndex]?.name || null,
