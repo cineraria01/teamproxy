@@ -78,11 +78,12 @@ test('stop through the task (win32): no server → nothing ended; without the ta
 });
 
 /** A scripted schtasks: /End takes the server down, /Run brings it up (unless told otherwise). */
-function fakeRun({ task = true, endWorks = true, runStatus = 0, startsServer = true, up = true } = {}) {
+function fakeRun({ task = true, endWorks = true, endStatus = 0, runStatus = 0, startsServer = true, up = true } = {}) {
   const state = { up, calls: [] };
   state.run = (_cmd, args) => {
     state.calls.push(args[0]);
     if (args[0] === '/Query') return { status: task ? 0 : 1 };
+    if (args[0] === '/End' && endStatus) return { status: endStatus };
     if (args[0] === '/End' && endWorks) state.up = false;
     if (args[0] === '/Run') { if (runStatus === 0 && startsServer) state.up = true; return { status: runStatus }; }
     return { status: 0 };
@@ -129,6 +130,16 @@ test('taskLifecycle: no task → null; restart = End, wait down, Run, wait up; f
   assert.equal(await taskLifecycle('stop', { ...opts(s), quiesce: busy, say: line => said.push(line) }), '');
   assert.deepEqual(order, [1], 'quiesce ran after /Query, before /End');
   assert.match(said[0], /진행 중 요청 2개가 끊깁니다/);
+
+  // /End itself refused: say so at once (not 15 s later as "not this task's server") and lift the drain.
+  s = fakeRun({ endStatus: 1 });
+  let released = 0;
+  const fenced = async () => ({ ok: true, release: async () => { released += 1; } });
+  const started = Date.now();
+  assert.match(await taskLifecycle('restart', { ...opts(s), stopMs: 5000, quiesce: fenced }), /schtasks \/End \/TN teamcodex 실패\(종료 1\)/);
+  assert.ok(Date.now() - started < 1000, 'no wait for a server that was never asked to stop');
+  assert.equal(released, 1, 'the drain is lifted so the live server serves again');
+  assert.deepEqual(s.calls, ['/Query', '/End']);
 });
 
 test('taskStart: /Run only for an existing task; decodeSchtasksOutput reads UTF-16, UTF-8 and CP949', () => {

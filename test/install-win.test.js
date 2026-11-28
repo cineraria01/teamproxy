@@ -53,11 +53,12 @@ test('fresh install --pools all: wrapper, server cmd/vbs, task and config per po
     const text = wrapper.toString('ascii');
     assert.ok(!/[^\r]\n/.test(text) && text.endsWith('\r\n'), `${cli}.cmd is CRLF`);
     assert.match(text, new RegExp(`set "TEAMCLAUDE_CONFIG=%USERPROFILE%[\\\\/]\\.config[\\\\/]${cli}\\.json"`));
-    assert.match(text, new RegExp(`teamproxy-win32\\.js" ${pool} %\\* & exit /b\\r\\n$`), 'node and exit on the last line');
+    // A bare `exit /b` loses node's exit code under `cmd /c` (measured on Windows 2026-11-29); `call` keeps it.
+    assert.match(text, new RegExp(`teamproxy-win32\\.js" ${pool} %\\* & call exit /b %%ERRORLEVEL%%\\r\\n$`), 'node and exit on the last line');
 
     const server = readFileSync(join(t.tp, `${cli}-server.cmd`), 'ascii');
     const prefix = pool === 'claude' ? '' : `${pool} `;
-    assert.match(server, new RegExp(`index\\.js" ${prefix}server >> "%LOG%" 2>&1 & exit /b\\r\\n$`));
+    assert.match(server, new RegExp(`index\\.js" ${prefix}server >> "%LOG%" 2>&1 & call exit /b %%ERRORLEVEL%%\\r\\n$`), 'the task sees a crash as a failure');
     assert.match(server, new RegExp(`set "LOG=%LOCALAPPDATA%[\\\\/]teamproxy[\\\\/]logs[\\\\/]${cli}\\.log"`));
     assert.match(server, /set "TEAMCLAUDE_PROVIDER="/);
     const vbs = readFileSync(join(t.tp, `${cli}-server.vbs`), 'ascii');
