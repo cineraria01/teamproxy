@@ -4486,6 +4486,10 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
       signal: upstreamDeadline.signal,
     };
     const dispatchedAt = Date.now();
+    // The reset marker as this dispatch saw it: a later reset changes it. A
+    // clock comparison cannot tell "dispatched before the reset" when both
+    // fall in the same millisecond.
+    const resetAtDispatch = account.quota?.codexResetCreditResetAt ?? null;
     const upstreamRequest = ctx.provider === 'codex'
       ? requestUpstreamRaw(upstreamUrl, requestOptions)
       : fetch(upstreamUrl, { ...requestOptions, redirect: 'manual' });
@@ -4519,7 +4523,7 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
     // credit on another account for a window that is already open.
     const staleAfterReset = ctx.provider === 'codex'
       && Number.isFinite(account.quota?.codexResetCreditResetAt)
-      && dispatchedAt < account.quota.codexResetCreditResetAt;
+      && account.quota.codexResetCreditResetAt !== resetAtDispatch;
     // Inside the post-reset grace an ACCEPTED (non-429) response may still
     // carry the pre-reset meter in its x-codex-* headers; folding it would
     // re-mark the reset account at 100% and the authoritative poll could no
