@@ -3946,11 +3946,11 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
     if (modelQuarantined) break;
     if (allAuthFailed || !ctx.continuity.enabled || !canEventuallyRecover) break;
 
-    const status = accountManager.getStatus();
     const capped = hasCapped(null);
+    // `accts`: only the accounts this request may use (codex credential type), with their model quarantines.
     const recovery = capped
       ? null
-      : fleetRecovery(status.accounts, accountManager.switchThreshold, ctx.model);
+      : fleetRecovery(accts, accountManager.switchThreshold, ctx.model);
     const retryAfter = capped ? 1 : recovery.retryAfter;
     const deadlineMode = ctx.continuity.maxWaitMs > 0;
     const maxCapacityWaits = Math.max(0, envInt('TEAMCLAUDE_OVERLOAD_RETRIES', 6));
@@ -4082,10 +4082,8 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
       && Date.now() >= ctx.continuityDeadlineAt;
     if ((deadlineExpired || ctx.failedFast) && sendSaved429(res, ctx)) return;
     ctx.status = 429;
-    // Internal snapshot: identity is needed only to attribute the plan of the
-    // soonest-recovering account; it never leaves the process.
-    const status = accountManager.getStatus({ includeIdentity: true });
-    const recovery = fleetRecovery(status.accounts, accountManager.switchThreshold, ctx.model);
+    // The live accounts this request may use: the soonest one's name attributes the plan and never leaves the process.
+    const recovery = fleetRecovery(accts, accountManager.switchThreshold, ctx.model);
     // A fleet-wide model quarantine (unsupported-model 400 contract) is not a
     // usage limit: keep its own retry-after and the generic body.
     const quarantineRetryAfter = modelQuarantineRetryAfter(accts, ctx.model);
@@ -6232,6 +6230,9 @@ function fleetRecovery(accounts, threshold = 0.98, model = null) {
     if (modelWindow?.utilization != null && modelWindow.utilization >= threshold
         && modelWindow.reset)
       freeAt = Math.max(freeAt, modelWindow.reset);
+    // Quarantined for this model (unsupported-model contract): a known end, not the 60 s guess.
+    const quarantinedUntil = model && acct.unsupportedModels instanceof Map ? acct.unsupportedModels.get(model) : null;
+    if (quarantinedUntil > now) freeAt = Math.max(freeAt, quarantinedUntil);
     // Standard windows reset independently — use each window's OWN reset
     // (falling back to the collapsed resetsAt for snapshots predating the
     // split fields), so when both are binding the LATER one wins instead of
