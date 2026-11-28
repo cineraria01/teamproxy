@@ -1240,3 +1240,64 @@ test('codex: one oversized event does not switch off usage parsing for the rest 
     upstream.close();
   }
 });
+
+test('codex: the terminal observer\'s held partial event counts against the shared response budget', async () => {
+  // Stream A holds a 1.2 MB partial `response.created` (the usage side buffer
+  // drops it past 1 MiB, so only the terminal observer still holds it). With a
+  // 3 MB budget, a 1 MB buffered answer B — about 2 MB on the ledger while it
+  // is joined — must not fit beside it.
+  const partial = 'event: response.created\ndata: {"type":"response.created","response":{"instructions":"'
+    + 'h'.repeat(1_200_000);
+  let finishA;
+  const upstream = http.createServer((req, res) => {
+    if (req.url.startsWith('/codex/responses')) {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write(partial);
+      finishA = () => res.end('"}}\n\nevent: response.completed\ndata: {"type":"response.completed","response":{}}\n\n');
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ blob: 'b'.repeat(1_000_000) }));
+  });
+  const upstreamPort = await listen(upstream);
+  const am = new AccountManager([{
+    name: 'codex-pro',
+    provider: 'codex',
+    type: 'oauth',
+    accessToken: 'pooled-access-token',
+    refreshToken: 'refresh-token',
+    accountId: 'workspace-123',
+    accountUuid: 'workspace-123',
+    expiresAt: Date.now() + 3_600_000,
+  }]);
+  const proxy = createProxyServer(am, {
+    provider: 'codex',
+    proxy: { apiKey: 'k' },
+    upstream: `http://127.0.0.1:${upstreamPort}`,
+    activeWarmup: false,
+    codexUsageRefresh: false,
+    maxBufferedResponseBytes: 3_000_000,
+  });
+  const proxyPort = await listen(proxy);
+
+  try {
+    const a = fetch(`http://127.0.0.1:${proxyPort}/codex/responses`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'gpt-5.6', input: 'hi' }),
+    });
+    const deadline = Date.now() + 2000;
+    while (!finishA && Date.now() < deadline) await delay(5);
+    await delay(100); // let the partial event reach the proxy
+    const b = await fetch(`http://127.0.0.1:${proxyPort}/codex/models`);
+    await b.text();
+    assert.equal(b.status, 502, 'the observer\'s 1.2 MB hold must be on the ledger');
+    finishA();
+    const aRes = await a;
+    assert.equal(aRes.status, 200);
+    assert.ok((await aRes.text()).endsWith('"response":{}}\n\n'));
+  } finally {
+    proxy.close();
+    upstream.close();
+  }
+});

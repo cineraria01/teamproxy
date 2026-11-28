@@ -5817,7 +5817,17 @@ async function streamResponse(
         releaseBytes: releaseAuxiliaryResponseBytes,
     })
     : null;
-  const terminalObserver = framer || (parseUsage ? new SseFramer() : null);
+  // Without a relay framer (Codex, recovery off) this observer only tracks the
+  // terminal event, but its pending partial frame can grow to 4 MiB (a Codex
+  // `response.created` echoes instructions/tools), so it sits on the shared
+  // ledger like createEncodedSseObserver's framer. Out of budget it stops
+  // observing; the relay itself is unaffected.
+  const terminalObserver = framer || (parseUsage
+    ? new SseFramer({
+        reserveBytes: reserveAuxiliaryResponseBytes,
+        releaseBytes: releaseAuxiliaryResponseBytes,
+    })
+    : null);
   const encodedTerminalObserver = parseUsage
     ? null
     : createEncodedSseObserver(
@@ -6113,7 +6123,10 @@ async function streamResponse(
       }
       if (!framer) {
         if (encodedTerminalObserver) await encodedTerminalObserver.push(step.value);
-        else terminalObserver?.push(step.value);
+        else if (terminalObserver && !terminalObserver.limitExceeded) {
+          const observed = terminalObserver.push(step.value);
+          if (observed?.length) terminalObserver.releaseForwarded(observed.length);
+        }
       }
       if (!bytes || bytes.length === 0) continue; // partial frame still buffering
 
