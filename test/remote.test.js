@@ -7,9 +7,9 @@ import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { once } from 'node:events';
 import { spawn, spawnSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
+import { stopChild } from './helpers/stop-child.js';
 import {
   HUD_HTML, REMOTE_PORTS, accountState, buildTeamproxyStatus, failureDelayMs, isCrossSite, isLoopbackHost, isServeRequest,
   parsePriority,
@@ -208,12 +208,7 @@ async function startServer(t, { remote, upstream = 'http://127.0.0.1:9', host = 
   child.stdout.on('data', chunk => { log += chunk; });
   child.stderr.on('data', chunk => { log += chunk; });
   t.after(async () => {
-    if (child.exitCode == null && child.signalCode == null) {
-      const exited = once(child, 'exit');
-      child.kill('SIGTERM');
-      await Promise.race([exited, delay(6500)]);
-      if (child.exitCode == null && child.signalCode == null) child.kill('SIGKILL');
-    }
+    await stopChild(child);
     await rm(dir, { recursive: true, force: true });
   });
   const deadline = Date.now() + 10_000;

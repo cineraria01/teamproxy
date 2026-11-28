@@ -9,6 +9,7 @@ import { once } from 'node:events';
 import { spawn, spawnSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { buildClaudeRecoveryEnv } from '../src/claude-auth.js';
+import { stopChild } from './helpers/stop-child.js';
 
 const entry = fileURLToPath(new URL('../src/index.js', import.meta.url));
 
@@ -98,17 +99,6 @@ function request({ host = '127.0.0.1', port, path, method = 'GET', headers, body
     outgoing.once('error', reject);
     outgoing.end(body);
   });
-}
-
-async function stopChild(child) {
-  if (child.exitCode != null || child.signalCode != null) return;
-  const exited = once(child, 'exit');
-  child.kill('SIGTERM');
-  await Promise.race([exited, delay(6500)]);
-  if (child.exitCode == null && child.signalCode == null) {
-    child.kill('SIGKILL');
-    await once(child, 'exit');
-  }
 }
 
 test('deployment drain requires proxy authentication and keeps lifecycle identity private', { timeout: 15000 }, async () => {

@@ -6,6 +6,7 @@ import { chmod, mkdtemp, mkdir, rm, symlink, writeFile, readFile, access } from 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { stopChild } from './helpers/stop-child.js';
 
 const cliPath = fileURLToPath(new URL('../src/index.js', import.meta.url));
 
@@ -46,16 +47,6 @@ async function lifecycleStateReady(configPath, supervisorPid) {
   } catch {
     return false;
   }
-}
-
-async function stopChild(child) {
-  if (child.exitCode != null) return;
-  child.kill('SIGTERM');
-  await Promise.race([
-    new Promise(resolve => child.once('exit', resolve)),
-    new Promise(resolve => setTimeout(resolve, 6500)),
-  ]);
-  if (child.exitCode == null) child.kill('SIGKILL');
 }
 
 function runServer(configPath) {

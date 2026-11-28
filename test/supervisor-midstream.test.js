@@ -5,9 +5,9 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { once } from 'node:events';
 import { spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
+import { stopChild } from './helpers/stop-child.js';
 
 const entry = fileURLToPath(new URL('../src/index.js', import.meta.url));
 
@@ -57,17 +57,6 @@ async function readState(path) {
     return JSON.parse(await readFile(path, 'utf8'));
   } catch {
     return null;
-  }
-}
-
-async function stopChild(child) {
-  if (child.exitCode != null) return;
-  const exited = once(child, 'exit');
-  child.kill('SIGTERM');
-  await Promise.race([exited, delay(6500)]);
-  if (child.exitCode == null) {
-    child.kill('SIGKILL');
-    await once(child, 'exit');
   }
 }
 

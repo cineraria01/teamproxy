@@ -1,7 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { once } from 'node:events';
 import { spawn } from 'node:child_process';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -10,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
+import { stopChild } from './helpers/stop-child.js';
 
 const entry = fileURLToPath(new URL('../src/index.js', import.meta.url));
 
@@ -57,17 +57,6 @@ function request({ port, path, method = 'GET', headers = {}, body = '' }) {
     outgoing.once('error', reject);
     outgoing.end(body);
   });
-}
-
-async function stopChild(child) {
-  if (child.exitCode != null || child.signalCode != null) return;
-  const exited = once(child, 'exit');
-  child.kill('SIGTERM');
-  await Promise.race([exited, delay(6500)]);
-  if (child.exitCode == null && child.signalCode == null) {
-    child.kill('SIGKILL');
-    await once(child, 'exit');
-  }
 }
 
 test('raw OAuth relay strips Proxy-Connection in both directions', async () => {

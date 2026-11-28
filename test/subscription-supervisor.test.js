@@ -2,12 +2,12 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { spawn, spawnSync } from 'node:child_process';
-import { once } from 'node:events';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { stopChild } from './helpers/stop-child.js';
 
 const entry = fileURLToPath(new URL('../src/index.js', import.meta.url));
 
@@ -46,17 +46,6 @@ async function readState(path) {
     return JSON.parse(await readFile(path, 'utf8'));
   } catch {
     return null;
-  }
-}
-
-async function stopChild(child) {
-  if (child.exitCode != null || child.signalCode != null) return;
-  const exited = once(child, 'exit');
-  child.kill('SIGTERM');
-  await Promise.race([exited, delay(6500)]);
-  if (child.exitCode == null && child.signalCode == null) {
-    child.kill('SIGKILL');
-    await once(child, 'exit');
   }
 }
 
