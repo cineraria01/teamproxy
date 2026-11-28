@@ -8,7 +8,7 @@ import net from 'node:net';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
-import { assertSafeProxyConfig, loadOrCreateConfig, loadConfig, atomicConfigUpdate, getConfigPath, getServerStatePath, writeServerState, readServerState, clearServerState, readQuotaCache, writeQuotaCache, writeQuotaCacheSync, removeQuotaTempFilesSync, normalizeTokenRefreshIntervalMs, applyOAuthTokens, createTokenRefreshPersister, findConfigAccount, storedCredentialMatches, syncAccountsFromDisk } from './config.js';
+import { assertSafeProxyConfig, loadOrCreateConfig, loadConfig, atomicConfigUpdate, getConfigPath, getServerStatePath, writeServerState, readServerState, clearServerState, readQuotaCache, writeQuotaCache, writeQuotaCacheSync, removeQuotaTempFilesSync, normalizeTokenRefreshIntervalMs, applyOAuthTokens, createTokenRefreshPersister, findConfigAccount, planOAuthImport, storedCredentialMatches, syncAccountsFromDisk } from './config.js';
 import { AccountManager } from './account-manager.js';
 import { createProxyServer, keyMatches } from './server.js';
 import { applyLocalByokKey, applyRemoteByokKey, matchByokSurface, normalizeByokConfig } from './byok.js';
@@ -4450,37 +4450,14 @@ async function upsertOAuthAccount(name, creds, source = 'unknown') {
   let action = 'Added';
   const savedConfig = await atomicConfigUpdate(cfg => {
     assertNameFree(cfg, requested);
-    if (!name) {
-      // First FREE account-N (not `count + 1`, which collides after a delete)
-      // against the fresh locked config, not the pre-login snapshot.
-      let n = 1;
-      do { name = `account-${n++}`; } while (cfg.accounts.some(a => a.name === name));
-    }
-    const account = {
-      name,
-      type: 'oauth',
-      source,
-      accountUuid: profile?.accountUuid || null,
-      accessToken: creds.accessToken,
-      refreshToken: creds.refreshToken,
-      expiresAt: creds.expiresAt,
-    };
-    let idx = profile?.accountUuid
-      ? cfg.accounts.findIndex(a => a.accountUuid === profile.accountUuid)
-      : -1;
-    if (idx < 0) idx = cfg.accounts.findIndex(a => a.name === name);
-    if (idx >= 0) {
+    // Decided against the fresh locked config, not the pre-login snapshot.
+    const plan = planOAuthImport(cfg.accounts, { name, profile, creds, source });
+    name = plan.account.name;
+    if (plan.index >= 0) {
       action = 'Updated';
-      const previous = cfg.accounts[idx];
-      if (previous.enabled !== undefined) account.enabled = previous.enabled;
-      if (previous.priority !== undefined) account.priority = previous.priority;
-      if (previous.maxConcurrent !== undefined) account.maxConcurrent = previous.maxConcurrent;
-      if (previous.subscriptionCancellation !== undefined) {
-        account.subscriptionCancellation = previous.subscriptionCancellation;
-      }
-      cfg.accounts[idx] = account;
+      cfg.accounts[plan.index] = plan.account;
     } else {
-      cfg.accounts.push(account);
+      cfg.accounts.push(plan.account);
     }
   });
   console.log(`${action} account "${name}"`);

@@ -18,7 +18,7 @@ export async function importCredentials(filePath) {
   return {
     accessToken: data.accessToken,
     refreshToken: data.refreshToken,
-    expiresAt: data.expiresAt,
+    expiresAt: normalizeExpiresAt(data.expiresAt),
     subscriptionType: data.subscriptionType,
     rateLimitTier: data.rateLimitTier,
   };

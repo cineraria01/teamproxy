@@ -752,6 +752,50 @@ export async function syncAccountsFromDisk(diskConfig, memConfig, accountManager
   return added;
 }
 
+/**
+ * Where an imported Anthropic OAuth credential goes (CLI `import`/`login`, TUI
+ * import). The target is the entry with the profile's `accountUuid`; else an
+ * entry already holding the same refresh (or access) token — the same refresh
+ * chain, so a failed profile lookup cannot add a second account on it (two
+ * accounts rotating one chain revoke each other); else the entry named `name`.
+ * The name is `name`, else the profile email, else the target's name, else the
+ * first free `account-N`. The new entry keeps the target's routing settings and
+ * its `accountUuid` when the profile brought none; `expiresAt` is stored in ms.
+ * Returns `{ index, account, previous }`: `index` -1 / `previous` null = append.
+ */
+export function planOAuthImport(accounts, { name, profile, creds, source }) {
+  const uuid = profile?.accountUuid || null;
+  let index = uuid ? accounts.findIndex(a => a.accountUuid === uuid) : -1;
+  if (index < 0) {
+    index = accounts.findIndex(a => a.type === 'oauth'
+      && (!uuid || !a.accountUuid)
+      && ((creds.refreshToken && a.refreshToken === creds.refreshToken)
+        || (creds.accessToken && a.accessToken === creds.accessToken)));
+  }
+  name ||= profile?.email || (index >= 0 ? accounts[index].name : null);
+  if (!name) {
+    // First FREE account-N (not `count + 1`, which collides after a delete).
+    let n = 1;
+    do { name = `account-${n++}`; } while (accounts.some(a => a.name === name));
+  }
+  if (index < 0) index = accounts.findIndex(a => a.name === name);
+  const previous = index >= 0 ? accounts[index] : null;
+  const account = {
+    name,
+    type: 'oauth',
+    source,
+    accountUuid: uuid || previous?.accountUuid || null,
+    accessToken: creds.accessToken,
+    refreshToken: creds.refreshToken,
+    expiresAt: normalizeExpiresAt(creds.expiresAt),
+  };
+  // Manual routing settings survive a re-import (the new entry omits them).
+  for (const key of ['enabled', 'priority', 'maxConcurrent', 'subscriptionCancellation']) {
+    if (previous?.[key] !== undefined) account[key] = previous[key];
+  }
+  return { index, account, previous };
+}
+
 const TOKEN_SAVE_RETRY_MS = 60_000;
 
 /**
