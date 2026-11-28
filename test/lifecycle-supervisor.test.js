@@ -544,3 +544,47 @@ test('a request target that does not start with "/" gets 400 at the supervisor a
   const accounts = JSON.parse(status.stdout.trim().split('\n').pop()).accounts;
   assert.deepEqual(accounts.map(a => [a.usable, a.error]), [[true, null], [true, null]], 'no account parked');
 });
+
+// The supervisor keeps a Codex recovery receipt only for a stream that ended without a terminal event. A data-only
+// `{"type":"response.completed"}` (no `event:` line, test/sse.test.js) is a terminal event too.
+test('a Codex stream through the supervisor that ends with a data-only response.completed leaves no recovery receipt', async () => {
+  const bodies = {
+    complete: 'data: {"type":"response.created","response":{}}\n\ndata: {"type":"response.completed","response":{}}\n\n',
+    truncated: 'data: {"type":"response.created","response":{}}\n\ndata: {"type":"response.output_text.delta","delta":"x"}\n\n',
+  };
+  const upstream = http.createServer((req, res) => {
+    req.resume();
+    if (!req.url.startsWith('/responses')) { res.writeHead(404).end('{}'); return; }
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end(bodies[req.headers['x-test-body']]);
+  });
+  await new Promise(r => upstream.listen(0, '127.0.0.1', r));
+  const w = await makeWorld({
+    accounts: [{ name: 'codex-0', provider: 'codex', type: 'oauth', accountUuid: 'ws-0', accountId: 'ws-0',
+      accessToken: 'tok-0', refreshToken: 'r-0', expiresAt: Date.now() + 3_600_000 }],
+    extra: { provider: 'codex', upstream: `http://127.0.0.1:${upstream.address().port}`, codexUsageRefresh: false },
+  });
+  const post = (path, headers, body = '') => new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port: w.port, path, method: 'POST', headers: { 'content-type': 'application/json', ...headers } }, res => {
+      let text = '';
+      res.on('data', d => { text += d; });
+      res.on('end', () => resolve({ status: res.statusCode, text }));
+    });
+    req.on('error', reject);
+    req.end(body);
+  });
+  try {
+    await startServer(w, envFor(w, { TEAMCLAUDE_PROVIDER: 'codex' }));
+    const receipts = {};
+    for (const [kind, invocation] of [['complete', '11111111-1111-4111-8111-111111111111'], ['truncated', '22222222-2222-4222-8222-222222222222']]) {
+      const r = await post('/responses', { 'x-teamcodex-invocation': invocation, 'x-test-body': kind },
+        JSON.stringify({ model: 'gpt-test', prompt_cache_key: '33333333-3333-4333-8333-333333333333', input: [] }));
+      assert.equal(r.status, 200, r.text);
+      receipts[kind] = (await post('/teamclaude/codex-recovery/consume', { 'x-teamcodex-invocation': invocation })).status;
+    }
+    assert.deepEqual(receipts, { complete: 404, truncated: 200 });
+  } finally {
+    upstream.closeAllConnections?.();
+    upstream.close();
+  }
+});
