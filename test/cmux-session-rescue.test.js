@@ -221,6 +221,37 @@ test('a rescue reopens the session without raising its permissions', async t => 
   assert.deepEqual(args.slice(2, 5), ['--resume', SESSION_ID, 'continue']);
 });
 
+test('a rescue keeps the session\'s own options, model and effort and drops its prompt and permissions', async t => {
+  const fx = await fixture(t);
+  const args = await runRescueCommand(t, fx, [
+    fx.executablePath, '--dangerously-skip-permissions', '--model', 'claude-opus-5-5', '--effort', 'max',
+    '--add-dir', '/x', '--session-id', SESSION_ID, 'the original prompt',
+  ]);
+  assert.deepEqual(args, [
+    '--permission-mode', 'default', '--resume', SESSION_ID, 'continue',
+    '--model', 'claude-opus-5-5', '--effort', 'max', '--add-dir', '/x',
+  ]);
+});
+
+test('a session whose options cannot be carried over is not rescued', async t => {
+  const fx = await fixture(t);
+  const launched = [];
+  const result = await rescueCmuxSessionsOnce({
+    storePath: fx.storePath,
+    transcriptRoot: fx.transcriptRoot,
+    nodePath: '/usr/local/bin/node',
+    scriptPath: '/opt/teamclaude/src/index.js',
+    inspectProcess: async () => processInfo(fx, {
+      launchArgv: [fx.executablePath, '--session-id', SESSION_ID, '--brand-new-option', 'value-or-prompt'],
+    }),
+    launchRecoveryWorkspace: async request => {
+      launched.push(request);
+    },
+  });
+  assert.deepEqual(launched, []);
+  assert.equal(result.rescued, 0);
+});
+
 test('adopts active unresolved Login expired session once', async t => {
   const fx = await fixture(t);
   const launched = [];
@@ -243,7 +274,7 @@ test('adopts active unresolved Login expired session once', async t => {
   assert.equal(launched[0].cwd, fx.cwd);
   assert.equal(
     launched[0].command,
-    `cd -- '${fx.cwd.replaceAll("'", "'\"'\"'")}' && TEAMCLAUDE_CONFIG='/tmp/teamclaude config.json' '/usr/local/bin/node' '/opt/teamclaude/src/index.js' run -- --permission-mode default --resume '${SESSION_ID}' continue`,
+    `cd -- '${fx.cwd.replaceAll("'", "'\"'\"'")}' && TEAMCLAUDE_CONFIG='/tmp/teamclaude config.json' '/usr/local/bin/node' '/opt/teamclaude/src/index.js' run -- '--permission-mode' 'default' '--resume' '${SESSION_ID}' 'continue'`,
   );
 });
 
@@ -265,7 +296,7 @@ test('adopts an active unresolved ConnectionRefused session once', async t => {
 
   assert.deepEqual(result, { scanned: 1, candidates: 1, rescued: 1, failed: 0 });
   assert.equal(launched.length, 1);
-  assert.match(launched[0].command, new RegExp(`--resume '${SESSION_ID}' continue$`));
+  assert.match(launched[0].command, new RegExp(`'--resume' '${SESSION_ID}' 'continue'$`));
 });
 
 test('reopens an active unresolved ConnectionReset session without resending the last prompt', async t => {
@@ -286,7 +317,7 @@ test('reopens an active unresolved ConnectionReset session without resending the
 
   assert.deepEqual(result, { scanned: 1, candidates: 1, rescued: 1, failed: 0 });
   assert.equal(launched.length, 1);
-  assert.match(launched[0].command, new RegExp(`--resume '${SESSION_ID}'$`));
+  assert.match(launched[0].command, new RegExp(`'--resume' '${SESSION_ID}'$`));
 });
 
 test('reopens an active unresolved ambiguous-dispatch 502 without resending the last prompt', async t => {
@@ -307,7 +338,7 @@ test('reopens an active unresolved ambiguous-dispatch 502 without resending the 
 
   assert.deepEqual(result, { scanned: 1, candidates: 1, rescued: 1, failed: 0 });
   assert.equal(launched.length, 1);
-  assert.match(launched[0].command, new RegExp(`--resume '${SESSION_ID}'$`));
+  assert.match(launched[0].command, new RegExp(`'--resume' '${SESSION_ID}'$`));
 });
 
 test('resolves the recovery window from the verified live surface only', () => {

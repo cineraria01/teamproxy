@@ -1,7 +1,7 @@
 import { constants } from 'node:fs';
 import { lstat, mkdir, open, realpath } from 'node:fs/promises';
 import { basename, join, relative } from 'node:path';
-import { classifyClaudeApiErrorRecord } from './claude-recovery.js';
+import { claudeLaunchPlan, claudeResumeArgs, classifyClaudeApiErrorRecord } from './claude-recovery.js';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const SURFACE_RE = /^(?:surface:\d+|[0-9a-f-]{36})$/i;
@@ -203,19 +203,28 @@ function shellQuote(value) {
   return `'${String(value).replaceAll("'", "'\"'\"'")}'`;
 }
 
+// `launchArgv` is the session's own launch (executable first); it keeps what `claudeLaunchPlan` carries over, the
+// same rule as the automatic resume. Null when that launch cannot be carried over: the session is not rescued.
 export function buildResumeCommand({
   cwd,
   sessionId,
+  launchArgv,
   nodePath,
   scriptPath,
   configPath,
   continueLastPrompt = true,
 }) {
+  const { selector, carried } = claudeLaunchPlan(launchArgv.slice(1));
+  if (!carried || selector.sessionId !== sessionId) return null;
   const config = configPath
     ? `TEAMCLAUDE_CONFIG=${shellQuote(configPath)} `
     : '';
-  const prompt = continueLastPrompt ? ' continue' : '';
   // A resume never raises permissions: the rescued session ran outside teamclaude, asking for them, and `run` gives
   // a launch without a permission mode the skip flag (`defaultYolo`). `default` is the asking mode.
-  return `cd -- ${shellQuote(cwd)} && ${config}${shellQuote(nodePath)} ${shellQuote(scriptPath)} run -- --permission-mode default --resume ${shellQuote(sessionId)}${prompt}`;
+  const claudeArgs = [
+    '--permission-mode',
+    'default',
+    ...claudeResumeArgs(sessionId, carried, continueLastPrompt ? ['continue'] : []),
+  ];
+  return `cd -- ${shellQuote(cwd)} && ${config}${shellQuote(nodePath)} ${shellQuote(scriptPath)} run -- ${claudeArgs.map(shellQuote).join(' ')}`;
 }

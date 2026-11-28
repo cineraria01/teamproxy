@@ -238,7 +238,7 @@ if (sessionFlag >= 0) {
       const sessionId = calls[0].args[calls[0].args.indexOf('--session-id') + 1];
       const expectedArgs = scenario.expectedPrompt == null
         ? ['--resume', sessionId, '--model', 'claude-fable-5']
-        : ['--resume', sessionId, '--model', 'claude-fable-5', scenario.expectedPrompt];
+        : ['--resume', sessionId, scenario.expectedPrompt, '--model', 'claude-fable-5'];
       assert.deepEqual(calls[1].args, expectedArgs);
       assert.doesNotMatch(calls[1].args.join(' '), new RegExp(blockedPrompt, 'i'));
       assert.doesNotMatch(calls[1].args.join(' '), /permission|approve/i);
@@ -404,7 +404,7 @@ appendFileSync(process.env.FAKE_CODEX_CALLS, JSON.stringify({
   assert.equal(currentAccount, 'account-b');
   assert.equal(calls.length, 2);
   const sessionId = calls[0].args[calls[0].args.indexOf('--session-id') + 1];
-  assert.deepEqual(calls[1].args, ['--resume', sessionId, '--model', 'claude-sonnet-5', 'continue']);
+  assert.deepEqual(calls[1].args, ['--resume', sessionId, 'continue', '--model', 'claude-sonnet-5']);
   assert.deepEqual(
     calls.map(call => ({
       oauthPresent: call.oauthPresent,
@@ -751,7 +751,7 @@ appendFileSync(process.env.FAKE_CLAUDE_CALLS, JSON.stringify({
   oauthValue: process.env.ANTHROPIC_AUTH_TOKEN ?? process.env.CLAUDE_CODE_OAUTH_TOKEN ?? null,
 }) + '\\n');
 const resume = args.indexOf('--resume');
-if (resume >= 0 && args.at(-1) !== 'continue') {
+if (resume >= 0 && !args.includes('continue')) {
   const sessionId = args[resume + 1];
   const dir = join(process.env.HOME, '.claude', 'projects', 'fake');
   mkdirSync(dir, { recursive: true });
@@ -853,7 +853,7 @@ if (resume >= 0 && args.at(-1) !== 'continue') {
   assert.equal(manager.currentIndex, 0, 'global current drifts to A before B recovers');
   assert.deepEqual(calls.map(call => call.args), [
     ['--dangerously-skip-permissions', '--resume', sessionId, '--model', 'claude-sonnet-5'],
-    ['--resume', sessionId, '--model', 'claude-sonnet-5', 'continue'],
+    ['--resume', sessionId, 'continue', '--model', 'claude-sonnet-5'],
   ]);
   assert.deepEqual(calls.map(call => call.oauthValue), [
     initialRecoveryToken,
@@ -965,7 +965,7 @@ if (sessionFlag >= 0) {
   assert.ok(statusHits >= 2, `expected startup and recovery probes, got ${statusHits}`);
   assert.equal(calls.length, 2);
   const sessionId = calls[0].args[calls[0].args.indexOf('--session-id') + 1];
-  assert.deepEqual(calls[1].args, ['--resume', sessionId, '--model', 'claude-sonnet-5', 'continue']);
+  assert.deepEqual(calls[1].args, ['--resume', sessionId, 'continue', '--model', 'claude-sonnet-5']);
   assert.match(result.stderr, /Local proxy connection lost/);
   assert.match(result.stderr, /Local proxy connection restored/);
 });
@@ -1530,7 +1530,7 @@ if (sessionFlag >= 0) {
   assert.equal(calls[0].baseUrl, `http://localhost:${oldPort}`);
   assert.equal(calls[1].baseUrl, `http://localhost:${newPort}`);
   const sessionId = calls[0].args[calls[0].args.indexOf('--session-id') + 1];
-  assert.deepEqual(calls[1].args, ['--resume', sessionId, '--model', 'claude-sonnet-5', 'continue']);
+  assert.deepEqual(calls[1].args, ['--resume', sessionId, 'continue', '--model', 'claude-sonnet-5']);
 });
 
 test('real run follows a replacement supervisor to its new configured port before resuming', {
@@ -1632,7 +1632,7 @@ if (sessionFlag >= 0) {
     assert.equal(calls[0].baseUrl, `http://localhost:${oldPort}`);
     assert.equal(calls[1].baseUrl, `http://localhost:${newPort}`);
     const sessionId = calls[0].args[calls[0].args.indexOf('--session-id') + 1];
-    assert.deepEqual(calls[1].args, ['--resume', sessionId, '--model', 'claude-sonnet-5', 'continue']);
+    assert.deepEqual(calls[1].args, ['--resume', sessionId, 'continue', '--model', 'claude-sonnet-5']);
     await waitForStatus(newPort);
   } finally {
     controlServer.closeAllConnections();

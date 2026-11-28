@@ -172,11 +172,13 @@ export async function rescueCmuxSessionsOnce({
     const command = buildResumeCommand({
       cwd: final.cwd,
       sessionId: final.sessionId,
+      launchArgv: finalInfo.launchArgv,
       nodePath,
       scriptPath,
       configPath,
       continueLastPrompt: !['ambiguous_connection', 'ambiguous_dispatch'].includes(finalFailureKind),
     });
+    if (!command) continue;
     try {
       if (!await claimRecovery(storePath, key)) {
         attempted.add(key);

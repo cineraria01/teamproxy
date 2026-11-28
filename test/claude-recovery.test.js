@@ -1653,9 +1653,9 @@ test('terminal auto mode unavailable uses one exported safe prompt without repla
   assert.deepEqual(calls[1], [
     '--resume',
     sessionId,
+    CLAUDE_SAFETY_DENIAL_RECOVERY_PROMPT,
     '--model',
     'claude-fable-5',
-    CLAUDE_SAFETY_DENIAL_RECOVERY_PROMPT,
   ]);
   assert.match(CLAUDE_SAFETY_DENIAL_RECOVERY_PROMPT, /read-only/i);
   assert.match(CLAUDE_SAFETY_DENIAL_RECOVERY_PROMPT, /classifier.*recover/i);
@@ -1914,9 +1914,9 @@ test('terminal safeguard refusal uses the exported safe prompt without replay, m
   assert.deepEqual(calls[1], [
     '--resume',
     sessionId,
+    CLAUDE_SAFEGUARD_RECOVERY_PROMPT,
     '--model',
     'claude-fable-5',
-    CLAUDE_SAFEGUARD_RECOVERY_PROMPT,
   ]);
   assert.match(CLAUDE_SAFEGUARD_RECOVERY_PROMPT, /do not retry|do not.*replay/i);
   assert.match(CLAUDE_SAFEGUARD_RECOVERY_PROMPT, /read-only/i);
@@ -2175,9 +2175,80 @@ test('recovery relaunches keep the original --model and --effort in both forms',
   assert.equal(result.status, 0);
   assert.equal(calls.length, 3);
   const sessionId = calls[0][calls[0].indexOf('--session-id') + 1];
-  assert.deepEqual(calls[1], ['--resume', sessionId, '--model', 'claude-opus-5-5', '--effort=max', 'continue']);
+  assert.deepEqual(calls[1], ['--resume', sessionId, 'continue', '--model', 'claude-opus-5-5', '--effort=max']);
   // The UI-only reopen after an ambiguous reset keeps the flags but still sends no prompt.
   assert.deepEqual(calls[2], ['--resume', sessionId, '--model', 'claude-opus-5-5', '--effort=max']);
+});
+
+// One launch that hits ConnectionRefused once and is resumed once; returns the argument lists Claude got.
+async function resumeOnceAfterConnectionRefused(t, claudeArgs, { log = () => {} } = {}) {
+  const root = await mkdtemp(join(tmpdir(), 'teamclaude-recovery-carry-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const cwd = join(root, 'project');
+  const transcriptRoot = join(root, 'transcripts');
+  await mkdir(cwd);
+  const calls = [];
+  const result = await runClaudeWithRecovery({
+    claudeArgs,
+    childEnv: {},
+    config: { autoResumeClaude: true, claudeAutoResumeMaxRetries: 1, claudeAutoResumeBackoffMs: 0 },
+    cwd,
+    transcriptRoot,
+    pollIntervalMs: 5,
+    fetchStatus: async () => ({ accounts: [] }),
+    waitForConnectionRecovery: async ({ childEnv: recoveryEnv } = {}) => ({ childEnv: recoveryEnv }),
+    spawnClaude(args) {
+      const child = fakeChild();
+      calls.push([...args]);
+      if (calls.length === 1 && args.includes('--session-id')) {
+        const sessionId = args[args.indexOf('--session-id') + 1];
+        setTimeout(async () => {
+          const dir = join(transcriptRoot, 'project');
+          await mkdir(dir, { recursive: true });
+          await appendFile(join(dir, `${sessionId}.jsonl`), `${connectionRefusedRecord(cwd)}\n`);
+        }, 10);
+        setTimeout(() => child.finish(9), 80);
+      } else {
+        setTimeout(() => child.finish(0), 10);
+      }
+      return child;
+    },
+    launchCodex: async () => {
+      throw new Error('no provider switch');
+    },
+    log,
+  });
+  return { result, calls };
+}
+
+test('recovery relaunches carry every original option except the session selector, permissions and the prompt', async t => {
+  // A headless run must stay headless with its output format, folders and MCP servers.
+  const prompt = 'original headless task must not replay';
+  const { result, calls } = await resumeOnceAfterConnectionRefused(t, [
+    '--dangerously-skip-permissions', '-p', '--output-format', 'json', '--max-turns', '5',
+    '--fallback-model', 'claude-sonnet-5', '--add-dir', '/x', '/y', '--mcp-config', '/m.json',
+    '--permission-mode=acceptEdits', '--model', 'claude-opus-5-5', '--effort', 'max', '--verbose', prompt,
+  ]);
+  assert.equal(result.status, 0);
+  assert.equal(calls.length, 2);
+  const sessionId = calls[0][calls[0].indexOf('--session-id') + 1];
+  // The prompt goes right after the selector: after `--add-dir /x /y` Claude would read it as a third folder.
+  assert.deepEqual(calls[1], [
+    '--resume', sessionId, 'continue',
+    '-p', '--output-format', 'json', '--max-turns', '5', '--fallback-model', 'claude-sonnet-5',
+    '--add-dir', '/x', '/y', '--mcp-config', '/m.json', '--model', 'claude-opus-5-5', '--effort', 'max', '--verbose',
+  ]);
+});
+
+test('an unknown Claude option that may take the next argument turns recovery off for that launch', async t => {
+  // The next argument is either the option's value or the prompt; resuming would either drop the value or
+  // send the prompt again, so the launch runs unwatched.
+  const logs = [];
+  const args = ['--brand-new-option', 'value-or-prompt'];
+  const { result, calls } = await resumeOnceAfterConnectionRefused(t, args, { log: line => logs.push(line) });
+  assert.equal(result.status, 0);
+  assert.deepEqual(calls, [args]);
+  assert.match(logs.join('\n'), /--brand-new-option/);
 });
 
 test('persistent ConnectionRefused obeys the general 0, 1, and N retry budget', async t => {
@@ -2959,6 +3030,9 @@ test('ambiguous Claude session selectors never monitor or recover another sessio
     ['--resume'],
     ['--continue'],
     ['--session-id', 'not-a-uuid'],
+    // A fork writes under a new ID; watching the old transcript would resume the wrong session.
+    ['--resume', '11111111-1111-4111-8111-111111111111', '--fork-session'],
+    ['--from-pr', '42'],
   ];
 
   for (const claudeArgs of selectors) {
