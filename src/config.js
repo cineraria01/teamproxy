@@ -747,12 +747,11 @@ export async function syncAccountsFromDisk(diskConfig, memConfig, accountManager
         console.log(`[TeamClaude] Refreshed credentials for "${mgr.name}"`);
       }
     } else if (freshCred.apiKey && mgr.credential !== freshCred.apiKey) {
-      mgr.credential = freshCred.apiKey;
-      if (mgr.status === 'error') {
-        mgr.status = 'active';
-        delete mgr.errorReason;
-      }
-      console.log(`[TeamClaude] Updated API key for "${mgr.name}"`);
+      // The manager heals the park and drains the overflow queue (a field
+      // write here left queued requests waiting out their timeout).
+      accountManager.updateAccountTokens(mgr.index, { accessToken: freshCred.apiKey }, false);
+      const memAcct = memConfig.accounts[memIdx];
+      if (memAcct) memAcct.apiKey = freshCred.apiKey;
     }
   }
   return added;

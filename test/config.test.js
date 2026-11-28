@@ -749,6 +749,25 @@ test('import stores expiresAt in milliseconds', async () => {
   }
 });
 
+test('disk sync of a new API key heals a parked API-key account and wakes a queued request', async () => {
+  const apikey = (key, extra = {}) => ({ name: 'k', type: 'apikey', apiKey: key, maxConcurrent: 1, ...extra });
+  const memConfig = { accounts: [apikey('sk-old'), { name: 'busy', type: 'apikey', apiKey: 'sk-busy', maxConcurrent: 1 }] };
+  const am = new AccountManager(structuredClone(memConfig.accounts), 0.98, 0);
+  const [k, busy] = am.accounts;
+  am.markAuthenticationError(k, 'auth-revoked', Date.now(), false);
+  assert.equal(k.status, 'error');
+  assert.equal(await am.acquireAccount(), busy);   // busy is now at its cap
+  const waiter = am.acquireAccount(null, 5_000);    // queued: k parked, busy full
+
+  await syncAccountsFromDisk({ accounts: [apikey('sk-new'), memConfig.accounts[1]] }, memConfig, am);
+
+  assert.equal(k.credential, 'sk-new');
+  assert.equal(k.status, 'active');
+  assert.equal(k.errorReason, undefined);
+  assert.equal(await waiter, k, 'the queued request is served by the healed account at once');
+  assert.equal(memConfig.accounts[0].apiKey, 'sk-new', 'the config copy follows the disk');
+});
+
 test('a refresh result still yields to a newer credential another process saved', async () => {
   const [t0, t1, t2] = tokenGenerations();
   await withConfigFile(oauthDisk(t2), async ({ read }) => {

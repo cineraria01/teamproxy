@@ -37,9 +37,9 @@ NODE = find_node_runtime()
 
 WATCHDOG = ROOT / "scripts/codex_502_watchdog.py"
 ACCOUNT_MANAGER = ROOT / "src/account-manager.js"
-ACCOUNT_MANAGER_SHA256 = "48e54a30f05a4b0344ee9fc0fc5a035268d7966c10d24215cca4579bfcac1eee"
+ACCOUNT_MANAGER_SHA256 = "8ffe675d83e42e0c17e8d8d10cafbf4163e165084849d38eb76e3d7bffbc2221"
 CONFIG = ROOT / "src/config.js"
-CONFIG_SHA256 = "4d77c6c9d4e0e09c27590e616908d7be802a3eadef13af4a818250bece862136"
+CONFIG_SHA256 = "02933fe05d1da140e612fc700a263b2d4d5ed14f4e90b3d95b650cb945ef9098"
 WATCHDOG_TESTS = (
     ROOT / "test/test_codex_502_watchdog.py",
     ROOT / "test/test_codex_502_watchdog_variants.py",

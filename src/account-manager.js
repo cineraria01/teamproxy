@@ -2164,7 +2164,10 @@ export class AccountManager {
     return account;
   }
   /**
-   * Update a specific account's OAuth tokens (e.g. after intercepting a token refresh).
+   * Update a specific account's credentials from outside (re-import, login, a
+   * config sync): OAuth tokens, or an API-key account's new key (`accessToken`;
+   * nothing else applies and nothing is persisted — the config is its source).
+   * Either one heals an error park and hands the account to queued requests.
    */
   updateAccountTokens(accountIndex, {
     accessToken,
@@ -2175,7 +2178,8 @@ export class AccountManager {
     planType,
   }, persist = true) {
     const account = this._resolve(accountIndex);
-    if (!account || account.type !== 'oauth') return;
+    if (!account || (account.type !== 'oauth' && account.type !== 'apikey')) return;
+    const oauth = account.type === 'oauth';
 
     const previousTokens = {
       accessToken: account.credential,
@@ -2184,7 +2188,7 @@ export class AccountManager {
     };
     account.credential = accessToken;
     if (refreshToken) account.refreshToken = refreshToken;
-    account.expiresAt = expiresAt;
+    if (oauth) account.expiresAt = expiresAt;
     if (idToken) account.idToken = idToken;
     if (accountId) {
       account.accountId = accountId;
@@ -2208,10 +2212,10 @@ export class AccountManager {
     // usage-poll terminal streak must not let the very first poll failure on
     // the NEW credential re-escalate straight to quarantine.
     delete account._usageAuthStreak;
-    console.log(`[TeamClaude] Updated tokens for account "${account.name}"`);
+    console.log(`[TeamClaude] Updated ${oauth ? 'tokens' : 'API key'} for account "${account.name}"`);
     // Same liveness guard as ensureTokenFresh: never emit a stale index for a
     // removed account (here the path is synchronous, but keep the invariant uniform).
-    if (persist && this.accounts[account.index] === account) this._persistTokens(account, {
+    if (oauth && persist && this.accounts[account.index] === account) this._persistTokens(account, {
       accessToken,
       refreshToken: account.refreshToken,
       expiresAt: account.expiresAt,
