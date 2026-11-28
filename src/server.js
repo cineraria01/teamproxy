@@ -4493,6 +4493,9 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
     const upstreamRequest = ctx.provider === 'codex'
       ? requestUpstreamRaw(upstreamUrl, requestOptions)
       : fetch(upstreamUrl, { ...requestOptions, redirect: 'manual' });
+    // The pin ends with this dispatch (later failovers may spill), but THIS
+    // answer still belongs to a recovery-pinned request.
+    const pinned = typeof ctx.preferredAccountUuid === 'string';
     ctx.preferredAccountUuid = null;
     const upstreamRes = await upstreamRequest;
     const retryCapacity = async () => {
@@ -4798,11 +4801,25 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
       }
       if (res.destroyed) return;
       // A recovery-pinned request must stay on its account: no replay.
-      if (modelNotFound && ctx.preferredAccountUuid == null && retryCount < maxRetries
+      if (modelNotFound && !pinned && retryCount < maxRetries
           && (hasUsable(null) || hasCapped(null))) {
         console.log(`[TeamClaude] 404 model ${ctx.model} not available on "${account.name}" — marked, switching account`);
         releaseHeld();
         return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir);
+      }
+      // The whole fleet lacks the model: the configured fallback applies to
+      // this request too, as it does to every request after it while the
+      // marks stand (the pre-dispatch dead end).
+      if (modelNotFound && !pinned && !hasUsable(null) && !hasCapped(null)) {
+        const fallback = nextModelFallback(ctx, req, body);
+        if (fallback) {
+          logModelFallback(ctx, fallback, `no account serves ${ctx.model}`);
+          releaseHeld();
+          ctx.model = fallback.model;
+          ctx.tried429.clear();
+          ctx.tried5xx.clear();
+          return forwardRequest(req, res, fallback.body, accountManager, upstream, 0, hooks, reqId, ctx, logDir);
+        }
       }
       if (modelNotFound) {
         console.log(`[TeamClaude] 404 model ${ctx.model} not available on "${account.name}" — no other account serves it`);
@@ -5070,7 +5087,7 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
         }
         if (res.destroyed) return;
         // A recovery-pinned request must stay on its account: no replay.
-        if (ctx.preferredAccountUuid == null && retryCount < maxRetries
+        if (!pinned && retryCount < maxRetries
             && (hasUsable(ctx.tried429) || hasCapped(ctx.tried429))) {
           console.log(`[TeamClaude] 429 credits_required for ${ctx.model} on "${account.name}" — marked, switching account`);
           releaseHeld();
