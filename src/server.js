@@ -1177,6 +1177,21 @@ export function createProxyServer(accountManager, config, hooks = {}) {
     const forget = () => { if (cursorSessions.get(origin) === session) cursorSessions.delete(origin); };
     session.once('close', forget);
     session.once('goaway', forget);
+    // A silently dead connection (NAT dropped the flow, laptop woke up elsewhere) raises no event: PING it while
+    // streams are open and destroy it when no ACK comes within the HTTP/1.1 path's upstream response deadline, so
+    // its uncommitted streams replay on a new session (upstreamLost). PING, not a first-byte limit: a model may
+    // think long before its first byte, while the peer's h2 layer ACKs at once.
+    let pinging = false;
+    const keepAlive = setInterval(() => {
+      if (pinging || !cursorStreams.size || session.closed || session.destroyed) return;
+      pinging = true;
+      const dead = setTimeout(() => session.destroy(), upstreamResponseTimeoutMs);
+      dead.unref?.();
+      const sent = session.ping(() => { pinging = false; clearTimeout(dead); });
+      if (!sent) { pinging = false; clearTimeout(dead); }
+    }, upstreamResponseTimeoutMs);
+    keepAlive.unref?.();
+    session.once('close', () => clearInterval(keepAlive));
     cursorSessions.set(origin, session);
     return session;
   }
