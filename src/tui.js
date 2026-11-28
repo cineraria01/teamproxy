@@ -3,6 +3,8 @@ import { importCodexCredentials } from './codex.js';
 import { createHostTracker } from './system-metrics.js';
 import { subscriptionSnapshot } from './subscription.js';
 import { canReauthenticateTuiAccount, reauthenticateTuiAccount } from './reauth.js';
+import { findAccountByIdentity, findConfigAccount, planOAuthImport } from './config.js';
+import { applyAccountAction } from './remote.js';
 
 // ── ANSI helpers ─────────────────────────────────────────────
 
@@ -185,15 +187,6 @@ function timestamp() {
   return new Date().toLocaleTimeString('en-US', { hour12: false });
 }
 
-function sameAccountIdentity(a, b) {
-  if (a.accountUuid && b.accountUuid) return a.accountUuid === b.accountUuid;
-  return a.name === b.name;
-}
-
-function findAccountByIdentity(accounts, account) {
-  return accounts.find(candidate => sameAccountIdentity(candidate, account));
-}
-
 function persistedAccount(snapshot, accountManager, account) {
   const configAccount = findAccountByIdentity(snapshot.accounts, account) || account;
   const liveAccount = findAccountByIdentity(accountManager.accounts, configAccount);
@@ -205,6 +198,8 @@ function persistedAccount(snapshot, accountManager, account) {
     expiresAt: liveAccount.expiresAt,
     idToken: liveAccount.idToken,
     accountId: liveAccount.accountId,
+    // A re-import clears the live flag; undefined drops the disk copy too (JSON omits it).
+    subscriptionDisabled: liveAccount.subscriptionDisabled,
   };
 }
 
@@ -281,6 +276,7 @@ export class TUI {
     this._origLog = null;
     this._origErr = null;
     this._reauthPromise = null;
+    this._pendingPriority = new Set(); // accounts whose priority the next order save writes
   }
 
   // ── lifecycle ──────────────────────────────────────
@@ -431,7 +427,7 @@ export class TUI {
     if (k === 'up' || k === 'k') this._moveSel(-1);
     else if (k === 'down' || k === 'j') this._moveSel(+1);
     // The action keys act DIRECTLY on the cursor-selected account (object-anchored).
-    else if (k === 's') { const a = this._selected(); if (a) { this.am.currentIndex = a.index; this._addLog(`Switched to "${a.name}"`); } }
+    else if (k === 's') { const a = this._selected(); if (a) this._doMoveToFront(a); }
     else if (k === 'e') { const a = this._selected(); if (a) this._doToggleEnabled(a.index); }
     else if (k === 'o') { const a = this._selected(); if (a) { this.orderAccount = a; this.mode = 'order'; } }
     else if (k === 'r') { const a = this._selected(); if (this._canReauthenticate(a)) this._doReauthenticate(a); }
@@ -596,64 +592,32 @@ export class TUI {
         this._addLog(`Warning: could not fetch profile — ${profile?.error || 'no token'}`);
       }
 
-      let name;
       if (profile?.email) {
-        name = profile.email;
         const tier = profile.hasClaudeMax ? 'Max' : profile.hasClaudePro ? 'Pro' : null;
-        if (tier) this._addLog(`Detected Claude ${tier}: ${name}`);
-      } else {
-        // Pick the first FREE account-N (not `count + 1`, which collides after a
-        // delete, e.g. delete account-1 then the next import reuses account-2).
-        let n = 1;
-        do { name = `account-${n++}`; } while (this.config.accounts.some(a => a.name === name));
+        if (tier) this._addLog(`Detected Claude ${tier}: ${profile.email}`);
       }
 
-      const entry = {
-        name, type: 'oauth', source: 'import',
-        accountUuid: profile?.accountUuid || null,
-        accessToken: creds.accessToken,
-        refreshToken: creds.refreshToken,
-        expiresAt: creds.expiresAt,
-      };
+      // The CLI's rule (src/config.js): match by profile UUID, then by the same
+      // refresh/access token (a failed profile fetch must not add a second
+      // account on one refresh chain), then by name; routing settings and a
+      // known accountUuid carry over.
+      const plan = planOAuthImport(this.config.accounts, { name: null, profile, creds, source: 'import' });
+      const entry = plan.account;
+      const name = entry.name;
+      const previous = plan.previous;
 
-      // Deduplicate: match by UUID first, then by name
-      let idx = profile?.accountUuid
-        ? this.config.accounts.findIndex(a => a.accountUuid === profile.accountUuid)
-        : -1;
-      if (idx < 0) idx = this.config.accounts.findIndex(a => a.name === name);
-      let previous = null;
-
-      if (idx >= 0) {
-        // Preserve manual routing settings across a re-import (the new entry
-        // omits them, so a re-import would otherwise re-enable a disabled
-        // account / clear its priority).
-        const prev = this.config.accounts[idx];
-        previous = prev;
-        if (prev.enabled !== undefined) entry.enabled = prev.enabled;
-        if (prev.priority !== undefined) entry.priority = prev.priority;
-        if (prev.subscriptionCancellation !== undefined) {
-          entry.subscriptionCancellation = prev.subscriptionCancellation;
-        }
-        this.config.accounts[idx] = entry;
-        // Update the running account manager entry, matched by IDENTITY (the
-        // previous entry's UUID first, then name) — NOT the config index `idx`,
-        // which can point at a different live account when a tokenless config entry
-        // was skipped at load (config.accounts is not index-aligned with
-        // accountManager.accounts).
-        const amAcct = (prev.accountUuid && this.am.accounts.find(a => a.accountUuid === prev.accountUuid))
-          || this.am.accounts.find(a => a.name === prev.name);
+      if (plan.index >= 0) {
+        this.config.accounts[plan.index] = entry;
+        // The live account by IDENTITY, not the config index: config.accounts is
+        // not index-aligned with accountManager.accounts (tokenless entries are
+        // skipped at load).
+        const amAcct = findAccountByIdentity(this.am.accounts, previous);
         if (amAcct) {
-          amAcct.credential = creds.accessToken;
-          amAcct.refreshToken = creds.refreshToken;
-          amAcct.expiresAt = creds.expiresAt;
+          // Same path as the CLI/codex import: clears an error park, the
+          // subscription-disabled flag and the usage-poll streak.
+          this.am.updateAccountTokens(amAcct, { ...creds, expiresAt: entry.expiresAt }, false);
           amAcct.accountUuid = entry.accountUuid;
           amAcct.name = name;
-          if (amAcct.status === 'error') {
-            amAcct.status = 'active';
-            delete amAcct._errorFromRefresh;
-            delete amAcct.errorReason;
-          }
-          delete amAcct._refreshRetryAt;
         } else {
           // The matched config entry had no live AccountManager account (it was
           // skipped at load — e.g. previously tokenless). Now that we have fresh
@@ -738,8 +702,18 @@ export class TUI {
     const entry = { name, type: 'apikey', apiKey };
     this.config.accounts.push(entry);
     this.am.addAccount(entry);
-    await this.saveConfig(this.config, { type: 'upsert', account: entry });
     this._addLog(`Added API key account "${name}"`);
+    await this._save({ type: 'upsert', account: entry });
+  }
+
+  /**
+   * Write one change through saveConfig. A failure (config lock timeout,
+   * broken JSON, full disk) is logged: this runs from a keypress with nobody
+   * awaiting it, and a rejected promise would kill the worker.
+   */
+  async _save(mutation) {
+    try { await this.saveConfig(this.config, mutation); return true; }
+    catch (e) { this._addLog(`Save failed: ${e.message}`); return false; }
   }
 
   async _doRemove(idx) {
@@ -751,10 +725,7 @@ export class TUI {
     // Splice the config entry by IDENTITY, not by the AccountManager index —
     // config.accounts can hold more entries than AccountManager (tokenless accounts
     // are skipped at load), so the AM index may delete a different config entry.
-    // Two-phase (UUID first, then name): a single `uuid===c || name===c` predicate
-    // could match an earlier same-name entry before the real UUID match.
-    let cfgIdx = uuid ? this.config.accounts.findIndex(c => c.accountUuid === uuid) : -1;
-    if (cfgIdx < 0) cfgIdx = this.config.accounts.findIndex(c => c.name === name);
+    const cfgIdx = findConfigAccount(this.config, acct);
     const removed = cfgIdx >= 0
       ? this.config.accounts[cfgIdx]
       : { name, accountUuid: uuid };
@@ -763,8 +734,8 @@ export class TUI {
     // falls back to the remembered position on the next keypress/render.
     if (this.selAcct && !this.am.accounts.includes(this.selAcct)) this.selAcct = null;
     if (this.selIdx >= this.am.accounts.length) this.selIdx = Math.max(0, this.am.accounts.length - 1);
-    await this.saveConfig(this.config, { type: 'remove', account: removed });
     this._addLog(`Deleted account "${name}"`);
+    await this._save({ type: 'remove', account: removed });
   }
 
   async _doToggleEnabled(idx) {
@@ -778,17 +749,34 @@ export class TUI {
     // 1:1 onto config.accounts. Matching by UUID/name avoids corrupting a
     // different config entry.
     this.am.setEnabled(amAcct, newEnabled);
-    // Match the config entry UUID-first, then name — an OR match could persist the
-    // flag onto the wrong entry when a UUID and a name resolve to different accounts.
-    const cfg = (amAcct.accountUuid && this.config.accounts.find(a => a.accountUuid === amAcct.accountUuid))
-      || this.config.accounts.find(a => a.name === amAcct.name);
+    const cfg = findAccountByIdentity(this.config.accounts, amAcct);
     if (cfg) cfg.enabled = newEnabled;
-    await this.saveConfig(this.config, {
+    this._addLog(`${newEnabled ? 'Enabled' : 'Disabled'} "${amAcct.name}"`);
+    await this._save({
       type: 'patch',
       account: amAcct,
       fields: { enabled: newEnabled ? undefined : false },
     });
-    this._addLog(`${newEnabled ? 'Enabled' : 'Disabled'} "${amAcct.name}"`);
+  }
+
+  /**
+   * `s`: put the account first in the order — the same edit as `<pool> priority
+   * <name> top` and the phone page's 「맨 앞으로」 (one below the smallest value any
+   * other account has), so live sessions follow it and it survives re-evaluation.
+   */
+  _doMoveToFront(account) {
+    if (!this.am.isUsableView(account)) {
+      this._addLog(`"${account.name}" cannot serve now (limit, disabled or error) — order unchanged`);
+      return;
+    }
+    const target = { priority: account.priority };
+    applyAccountAction(target, 'priority', { top: true }, this.am.accounts.filter(a => a !== account));
+    this.am.setPriority(account, target.priority);
+    const cfg = findAccountByIdentity(this.config.accounts, account);
+    if (cfg) cfg.priority = target.priority;
+    this._addLog(`Moved "${account.name}" to the front of the order`);
+    this._pendingPriority.add(account);
+    this._scheduleSave();
   }
 
   // ── ordering (priority expressed as a movable rank, not a typed number) ──────
@@ -866,13 +854,11 @@ export class TUI {
       const want = set.has(a) ? ranked.indexOf(a) : null;
       if (a.priority === want) continue;
       this.am.setPriority(a, want);
-      // Persist onto the config entry by identity (UUID-first, then name) — the
-      // display index may not map 1:1 onto config.accounts. Write `null` (not a
-      // deleted key) to clear, so the saveConfig `{...diskAcct, ...live}` merge
-      // can't let a stale disk priority survive.
-      const cfg = (a.accountUuid && this.config.accounts.find(c => c.accountUuid === a.accountUuid))
-        || this.config.accounts.find(c => c.name === a.name);
+      // Persist onto the config entry by identity — the display index may not
+      // map 1:1 onto config.accounts. Write `null` (not a deleted key) to clear.
+      const cfg = findAccountByIdentity(this.config.accounts, a);
       if (cfg) cfg.priority = want;
+      this._pendingPriority.add(a);
     }
     // Persist via the coalescing saver: rapid ↑/↓ presses mutate synchronously but
     // share a single in-flight write whose final pass reflects the latest order, so
@@ -892,12 +878,17 @@ export class TUI {
     this._saving = (async () => {
       while (this._saveDirty) {
         this._saveDirty = false;
-        const patches = this.am.accounts.map(account => ({
+        // Only the accounts this TUI re-ranked: a priority another process
+        // (`<pool> priority`) wrote for any other account stays on disk.
+        const patches = [...this._pendingPriority].map(account => ({
           account,
           fields: { priority: account.priority },
         }));
-        try { await this.saveConfig(this.config, { type: 'batchPatch', patches }); }
-        catch (e) { this._addLog(`Save failed: ${e.message}`); }
+        this._pendingPriority.clear();
+        // A failed write keeps them pending so the next order change retries them.
+        if (!await this._save({ type: 'batchPatch', patches })) {
+          for (const p of patches) this._pendingPriority.add(p.account);
+        }
       }
       this._saving = null;
     })();
@@ -1172,7 +1163,7 @@ export class TUI {
         const reauth = this._canReauthenticate(selected)
           ? `  ${red('재인증 필요')} [${bold('r')}]`
           : '';
-        return ` ${dim('↑↓')} select  ${bold('s')}witch  ${bold('e')}toggle  ${bold('o')}rder  ${bold('d')}elete${reauth}  ${bold('a')}dd  ${bold('R')}eload  ${bold('q')}uit`;
+        return ` ${dim('↑↓')} select  ${bold('s')} front  ${bold('e')}toggle  ${bold('o')}rder  ${bold('d')}elete${reauth}  ${bold('a')}dd  ${bold('R')}eload  ${bold('q')}uit`;
       }
       case 'select':
         return ` ${dim('↑↓')} select  ${bold('Enter')} review deletion  ${bold('Esc')} cancel`;

@@ -1,5 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { AccountManager } from '../src/account-manager.js';
 import { TUI, displayWidth, fitLine, applyTuiAccountMutation } from '../src/tui.js';
 
@@ -64,12 +67,29 @@ test('normal mode: ↑/↓ move a selection cursor over the accounts (clamped at
   tui._keyNormal('up'); tui._keyNormal('up'); assert.equal(tui.selIdx, 0, 'clamped at the top');
 });
 
-test('normal mode: "s" switches to the ↑/↓-selected account directly (no sub-mode)', () => {
-  const { tui, am } = makeTUI(['a0', 'a1', 'a2']);
-  tui.mode = 'normal'; tui.selIdx = 2; // all unranked → display order == am order
+test('normal mode: "s" moves the ↑/↓-selected account to the front of the order and saves it (= priority top)', async () => {
+  const { tui, am, config, mutations } = makeTUI(['a0', 'a1', 'a2']);
+  am.setPriority(am.accounts[0], 0); config.accounts[0].priority = 0; // a0 pinned #1 by the CLI
+  tui.mode = 'normal'; tui.selAcct = am.accounts[2];
   tui._keyNormal('s');
+  assert.equal(am.accounts[2].priority, -1, 'one below the smallest other value, like `priority top`');
+  assert.equal(am.orderRank(am.accounts[2]), 1);
+  assert.equal(am.accounts[0].priority, 0, 'the others keep their values');
   assert.equal(am.currentIndex, 2, 'active account is the selected one');
+  assert.equal(config.accounts[2].priority, -1);
+  await tui._saving;
+  assert.deepEqual(mutations.at(-1).patches.map(p => [p.account.name, p.fields.priority]), [['a2', -1]]);
   assert.equal(tui.mode, 'normal');
+});
+
+test('normal mode: "s" on an account that cannot serve leaves the order alone', async () => {
+  const { tui, am, mutations } = makeTUI(['a0', 'a1']);
+  am.accounts[1].rateLimitedUntil = Date.now() + 60_000;
+  tui.selAcct = am.accounts[1];
+  tui._keyNormal('s');
+  assert.equal(am.accounts[1].priority, null);
+  assert.equal(mutations.length, 0);
+  assert.match(tui.log[0].msg, /cannot serve now/);
 });
 
 test('normal mode: "e" toggles the ↑/↓-selected account directly', () => {
@@ -115,7 +135,7 @@ test('TUI saves scoped account mutations for toggle, order, and delete', async (
   tui._moveOrder(am.accounts[1], -1);
   await tui._saving;
   assert.equal(mutations.at(-1).type, 'batchPatch');
-  assert.equal(mutations.at(-1).patches.length, 2);
+  assert.deepEqual(mutations.at(-1).patches.map(p => p.account.name), ['a1'], 'only the account whose rank changed');
 
   await tui._doRemove(0);
   assert.equal(mutations.at(-1).type, 'remove');
@@ -601,4 +621,45 @@ test('start() twice then stop() restores console and leaks no handler or timer',
     out.write = saved.write;
     globalThis.setInterval = saved.setInterval;
   }
+});
+
+// TUI `a` → `i` with a temp HOME holding Claude Code's credentials and a stubbed profile endpoint.
+async function tuiImport({ entry, profileStatus, profile }) {
+  const home = mkdtempSync(join(tmpdir(), 'tui-import-'));
+  mkdirSync(join(home, '.claude'));
+  writeFileSync(join(home, '.claude', '.credentials.json'), JSON.stringify({
+    claudeAiOauth: { accessToken: 'a2', refreshToken: 'r', expiresAt: Date.now() + 7200_000 },
+  }));
+  const am = new AccountManager([structuredClone(entry)], 0.98, 0, 5);
+  const config = { accounts: [structuredClone(entry)] };
+  const file = { accounts: [structuredClone(entry)] }; // the config file on disk
+  const tui = new TUI({
+    accountManager: am, config,
+    saveConfig: async (snapshot, mutation) => applyTuiAccountMutation(file, snapshot, am, mutation),
+    syncAccounts: async () => 0, onQuit: () => {},
+  });
+  const savedHome = process.env.HOME, savedFetch = globalThis.fetch;
+  process.env.HOME = home;
+  globalThis.fetch = async () => new Response(JSON.stringify(profile ?? {}), { status: profileStatus });
+  try { await tui._doImport(); } finally { process.env.HOME = savedHome; globalThis.fetch = savedFetch; }
+  return { am, config, file: JSON.parse(JSON.stringify(file)) };
+}
+
+test('TUI import with a failed profile fetch updates the account on the same refresh chain (no duplicate, uuid kept)', async () => {
+  const { am, config, file } = await tuiImport({ entry: maxFixture('lt-1', { accountUuid: 'U1' }), profileStatus: 503 });
+  assert.deepEqual(config.accounts.map(a => [a.name, a.accountUuid]), [['lt-1', 'U1']]);
+  assert.deepEqual(file.accounts.map(a => [a.name, a.accountUuid, a.accessToken]), [['lt-1', 'U1', 'a2']]);
+  assert.equal(am.accounts.length, 1);
+  assert.equal(am.accounts[0].accountUuid, 'U1');
+  assert.equal(am.accounts[0].credential, 'a2');
+});
+
+test('TUI re-import clears the subscription-disabled flag live and on disk', async () => {
+  const { am, file } = await tuiImport({
+    entry: maxFixture('lt-3', { accountUuid: 'U3', subscriptionDisabled: true }),
+    profileStatus: 200, profile: { account: { uuid: 'U3', email: 'lt-3' } },
+  });
+  assert.equal(am.accounts[0].subscriptionDisabled, undefined);
+  assert.equal(am.accounts[0].status, 'active');
+  assert.equal(file.accounts[0].subscriptionDisabled, undefined);
 });
