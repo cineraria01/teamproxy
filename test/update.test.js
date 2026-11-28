@@ -109,6 +109,9 @@ const FAKE_SYSTEMCTL = `#!/usr/bin/env node
 const args = process.argv.slice(2);
 if (args.includes('is-active')) process.exit(process.env.FAKE_SYSTEMD === '1' ? 0 : 3);
 if (args.includes('is-enabled')) process.exit(process.env.FAKE_SYSTEMD === '1' ? 0 : 1);
+if (args.includes('show')) { // MainPID: the unit runs the state file's server
+  try { console.log(JSON.parse(require('fs').readFileSync(process.env.TEAMCLAUDE_CONFIG.replace(/\\.json$/, '.server.json'), 'utf8')).pid); } catch { console.log(0); }
+}
 if (args.includes('restart')) require('./restart.js');
 `;
 const FAKE_LAUNCHCTL = `#!/bin/sh
