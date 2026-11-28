@@ -737,6 +737,27 @@ test('importQuotaState never restores unifiedStatus (stale rejected must not cla
   assert.equal(am.isExhausted(0), false, 'transient 429 not misclassified as exhaustion');
 });
 
+// A snapshot written before upstream waits were capped (72da87b) may hold a
+// throttle decades ahead, past the largest Date: restoring it as is kept the
+// account parked and made getStatus (every status surface) throw RangeError.
+test('importQuotaState caps a restored throttle and agy group block at 7 days; getStatus answers', () => {
+  const now = Date.now();
+  const huge = 10001795900156324;
+  for (const provider of ['grok', 'agy']) {
+    const am = new AccountManager([{ name: 'a', type: 'oauth', provider, accessToken: 't', refreshToken: 'r', expiresAt: now + HOUR }], 0.98, 0);
+    am.importQuotaState([{
+      name: 'a',
+      rateLimitedUntil: huge,
+      quota: provider === 'agy' ? { agyGroups: { gemini: { fiveHour: {}, weekly: {}, blockedUntil: huge } } } : {},
+    }]);
+    const cap = Date.now() + 7 * 24 * HOUR;
+    assert.equal(am.accounts[0].status, 'throttled', provider);
+    assert.ok(am.accounts[0].rateLimitedUntil <= cap, `${provider}: throttle capped`);
+    if (provider === 'agy') assert.ok(am.accounts[0].quota.agyGroups.gemini.blockedUntil <= cap, 'group block capped');
+    assert.doesNotThrow(() => am.getStatus(), provider);
+  }
+});
+
 // Regression (review finding): a snapshot entry WITH a uuid must never fall
 // back to name matching — a same-name account with a different uuid is a
 // replaced account, and inheriting the old throttle would falsely 429 it.

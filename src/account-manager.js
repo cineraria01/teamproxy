@@ -10,6 +10,10 @@ import {
 } from './subscription.js';
 
 const REFRESH_SWEEP_RETRY_MS = 5 * 60 * 1000;
+// The longest wait a restored snapshot may carry: server.js caps every upstream
+// wait (UPSTREAM_WAIT_CAP_MS) at this, but a snapshot written before that cap
+// may hold one decades ahead, past the largest Date (toISOString throws).
+const RESTORED_WAIT_CAP_MS = 7 * 24 * 60 * 60 * 1000;
 const CODEX_SESSION_WINDOW_MINUTES = 5 * 60;
 const CODEX_WEEKLY_WINDOW_MINUTES = 7 * 24 * 60;
 const CODEX_MODEL_UNSUPPORTED_TTL_MS = 30 * 60 * 1000;
@@ -2440,6 +2444,11 @@ export class AccountManager {
           a.quota.unified5h = null;
           a.quota.unified5hReset = null;
         }
+        for (const group of Object.values(a.quota.agyGroups || {})) {
+          if (Number.isFinite(group?.blockedUntil)) {
+            group.blockedUntil = Math.min(group.blockedUntil, Date.now() + RESTORED_WAIT_CAP_MS);
+          }
+        }
       }
       if (s.usage && typeof s.usage === 'object') a.usage = { ...a.usage, ...s.usage };
       // A restored throttle must not overwrite an error park (the constructor
@@ -2448,7 +2457,7 @@ export class AccountManager {
       // parked account to rotation. Same rule as markRateLimited.
       if (Number.isFinite(s.rateLimitedUntil) && s.rateLimitedUntil > Date.now()
           && a.status !== 'error') {
-        a.rateLimitedUntil = s.rateLimitedUntil;
+        a.rateLimitedUntil = Math.min(s.rateLimitedUntil, Date.now() + RESTORED_WAIT_CAP_MS);
         a.status = 'throttled';
       }
     }
