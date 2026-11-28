@@ -4121,7 +4121,13 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
         return forwardRequest(req, res, fallback.body, accountManager, upstream, 0, hooks, reqId, ctx, logDir);
       }
     }
-    const canEventuallyRecover = accts.some(a => a.enabled !== false && a.status !== 'error');
+    // A recovery pin waits only for its own account: the rest of the fleet is
+    // not this request's, so a disabled, auth-failed or missing pin fails
+    // closed at once instead of sitting out the continuity budget.
+    const canRecover = a => a.enabled !== false && !authFailedForRequest(a);
+    const canEventuallyRecover = typeof ctx.preferredAccountUuid === 'string'
+      ? accountManager.accounts.some(a => a.accountUuid === ctx.preferredAccountUuid && canRecover(a))
+      : accts.some(a => a.enabled !== false && a.status !== 'error');
     const modelQuarantined = fleetModelQuarantined();
     if (modelQuarantined) break;
     if (allAuthFailed || !ctx.continuity.enabled || !canEventuallyRecover) break;
