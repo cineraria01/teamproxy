@@ -12,10 +12,14 @@ import {
   renameWithRetry,
   renameWithRetrySync,
   saveConfig,
+  createTokenRefreshPersister,
+  diskIsStaler,
+  syncAccountsFromDisk,
   writeQuotaCache,
   writeQuotaCacheSync,
 } from '../src/config.js';
 import { applyTuiAccountMutation } from '../src/tui.js';
+import { AccountManager } from '../src/account-manager.js';
 
 // node --test runs each test file in its own process, so setting TEAMCLAUDE_CONFIG
 // (and the module-level write chain) here doesn't leak into other test files.
@@ -520,4 +524,133 @@ test('quota snapshots land in order: a sync write wins over an async one in flig
     else process.env.TEAMCLAUDE_CONFIG = prev;
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+// ── credential sync (config.js account helpers) ─────────────
+
+async function withConfigFile(content, fn) {
+  const dir = await mkdtemp(join(tmpdir(), 'tc-cred-sync-'));
+  const cfgPath = join(dir, 'teamclaude.json');
+  const prev = process.env.TEAMCLAUDE_CONFIG;
+  process.env.TEAMCLAUDE_CONFIG = cfgPath;
+  const write = value => writeFile(cfgPath,
+    typeof value === 'string' ? value : JSON.stringify(value, null, 2) + '\n', { mode: 0o600 });
+  try {
+    await write(content);
+    return await fn({ cfgPath, write, read: async () => JSON.parse(await readFile(cfgPath, 'utf8')) });
+  } finally {
+    if (prev === undefined) delete process.env.TEAMCLAUDE_CONFIG;
+    else process.env.TEAMCLAUDE_CONFIG = prev;
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+function tokenGenerations() {
+  const now = Date.now();
+  return [
+    { accessToken: 'at0', refreshToken: 'rt0', expiresAt: now - 1000 },
+    { accessToken: 'at1', refreshToken: 'rt1', expiresAt: now + 3600_000 },
+    { accessToken: 'at2', refreshToken: 'rt2', expiresAt: now + 7200_000 },
+  ];
+}
+
+function oauthDisk(tokens, extra = {}) {
+  return { proxy: { port: 1 }, accounts: [{ name: 'lt-1', type: 'oauth', accountUuid: 'u1', ...tokens, ...extra }] };
+}
+
+// What ensureTokenFresh does on a successful refresh: swap the live tokens, then await the callback.
+async function liveRefresh(am, persist, from, to) {
+  const live = am.accounts[0];
+  live.credential = to.accessToken;
+  live.refreshToken = to.refreshToken;
+  live.expiresAt = to.expiresAt;
+  await persist(0, to, from);
+}
+
+test('a refreshed token whose save failed is not replaced by the older disk token on the next refresh', async () => {
+  const [t0, t1, t2] = tokenGenerations();
+  await withConfigFile(oauthDisk(t0), async ({ write, read }) => {
+    const memConfig = oauthDisk(t0);
+    const am = new AccountManager(structuredClone(memConfig.accounts), 0.98, 0);
+    const persist = createTokenRefreshPersister(am, memConfig, { retryMs: 3_600_000 });
+
+    await write('{ broken');                    // the save of t1 fails (mid hand edit)
+    await liveRefresh(am, persist, t0, t1);
+    await write(oauthDisk(t0));                 // disk is readable again, one generation behind
+    await liveRefresh(am, persist, t1, t2);
+
+    assert.equal(am.accounts[0].credential, 'at2', 'the live token must stay the newest one');
+    assert.equal(am.accounts[0].refreshToken, 'rt2');
+    assert.equal((await read()).accounts[0].refreshToken, 'rt2', 'the newest token reaches disk');
+    assert.equal(memConfig.accounts[0].refreshToken, 'rt2');
+  });
+});
+
+test('a refreshed token whose save failed is saved again later', async () => {
+  const [t0, t1] = tokenGenerations();
+  await withConfigFile(oauthDisk(t0), async ({ write, read }) => {
+    const memConfig = oauthDisk(t0);
+    const am = new AccountManager(structuredClone(memConfig.accounts), 0.98, 0);
+    const persist = createTokenRefreshPersister(am, memConfig, { retryMs: 20 });
+
+    await write('{ broken');
+    await liveRefresh(am, persist, t0, t1);
+    await write(oauthDisk(t0));
+    let disk;
+    for (let i = 0; i < 100; i++) {
+      disk = await read();
+      if (disk.accounts[0].refreshToken === 'rt1') break;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    assert.equal(disk.accounts[0].refreshToken, 'rt1', 'a restart now would not lose t1');
+    assert.equal(am.accounts[0].credential, 'at1');
+  });
+});
+
+test('disk sync applies a newer credential whose expiresAt is in seconds', async () => {
+  const [t0, t1] = tokenGenerations();
+  const memConfig = oauthDisk(t0);
+  const am = new AccountManager(structuredClone(memConfig.accounts), 0.98, 0);
+  am.accounts[0].expiresAt = t0.expiresAt; // live, in milliseconds
+  const diskConfig = oauthDisk({ ...t1, expiresAt: Math.floor(t1.expiresAt / 1000) });
+
+  await syncAccountsFromDisk(diskConfig, memConfig, am);
+
+  assert.equal(am.accounts[0].credential, 'at1', 'a seconds value is not "older" than a milliseconds one');
+});
+
+test('disk sync still keeps a live credential newer than the disk one', async () => {
+  const [, t1, t2] = tokenGenerations();
+  const memConfig = oauthDisk(t2);
+  const am = new AccountManager(structuredClone(memConfig.accounts), 0.98, 0);
+  const diskConfig = oauthDisk({ ...t1, expiresAt: Math.floor(t1.expiresAt / 1000) });
+
+  await syncAccountsFromDisk(diskConfig, memConfig, am);
+
+  assert.equal(am.accounts[0].credential, 'at2');
+});
+
+test('diskIsStaler compares expiries in milliseconds and needs both', () => {
+  const now = Date.now();
+  assert.equal(diskIsStaler({ expiresAt: now }, { expiresAt: now + 1 }), true);
+  assert.equal(diskIsStaler({ expiresAt: Math.floor((now + 3600_000) / 1000) }, { expiresAt: now }), false);
+  assert.equal(diskIsStaler({ expiresAt: Math.floor(now / 1000) }, { expiresAt: now + 3600_000 }), true);
+  assert.equal(diskIsStaler({ expiresAt: now + 1 }, { expiresAt: now + 1 }), false);
+  assert.equal(diskIsStaler({}, { expiresAt: now }), false);
+  assert.equal(diskIsStaler({ expiresAt: now }, {}), false);
+});
+
+test('a refresh result still yields to a newer credential another process saved', async () => {
+  const [t0, t1, t2] = tokenGenerations();
+  await withConfigFile(oauthDisk(t2), async ({ read }) => {
+    const memConfig = oauthDisk(t0);
+    const am = new AccountManager(structuredClone(memConfig.accounts), 0.98, 0);
+    const persist = createTokenRefreshPersister(am, memConfig, { retryMs: 3_600_000 });
+
+    await liveRefresh(am, persist, t0, t1);
+
+    assert.equal(am.accounts[0].credential, 'at2');
+    assert.equal((await read()).accounts[0].refreshToken, 'rt2');
+    assert.equal(memConfig.accounts[0].refreshToken, 'rt2');
+  });
 });

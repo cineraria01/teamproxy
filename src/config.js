@@ -3,7 +3,7 @@ import { mkdirSync, openSync, writeSync, fsyncSync, closeSync, renameSync, rmSyn
 import { join, dirname } from 'node:path';
 import { homedir } from 'node:os';
 import { randomBytes } from 'node:crypto';
-import { importCredentials } from './oauth.js';
+import { importCredentials, normalizeExpiresAt } from './oauth.js';
 import { importCodexCredentials } from './codex.js';
 import { normalizeSubscriptionCancellation } from './subscription.js';
 
@@ -589,6 +589,20 @@ export function storedCredentialMatches(account, previousTokens) {
     && (account.refreshToken ?? null) === (previousTokens.refreshToken ?? null);
 }
 
+/**
+ * The one rule for "the disk credential is older than the live one": both
+ * expiries known and the disk's strictly earlier, compared in milliseconds
+ * (`expiresAt` arrives in seconds or milliseconds). Used by the disk sync
+ * (never apply an older disk credential over the live one) and by the refresh
+ * save (a disk one generation behind is our own failed save, not a newer
+ * credential from another process).
+ */
+export function diskIsStaler(diskTokens, liveTokens) {
+  const disk = normalizeExpiresAt(diskTokens?.expiresAt);
+  const live = normalizeExpiresAt(liveTokens?.expiresAt);
+  return Boolean(disk && live && disk < live);
+}
+
 export function applyOAuthTokens(account, tokens) {
   account.accessToken = tokens.accessToken;
   account.refreshToken = tokens.refreshToken;
@@ -722,9 +736,7 @@ export async function syncAccountsFromDisk(diskConfig, memConfig, accountManager
         (freshCred.accountId && mgr.accountId !== freshCred.accountId);
       // Don't overwrite in-memory credentials with staler ones from disk
       // (e.g. after a TUI import updated the AM before saveConfig wrote to disk)
-      const diskIsStaler = freshCred.expiresAt && mgr.expiresAt &&
-        freshCred.expiresAt < mgr.expiresAt;
-      if (changed && !diskIsStaler) {
+      if (changed && !diskIsStaler(freshCred, mgr)) {
         accountManager.updateAccountTokens(mgr.index, freshCred);
         console.log(`[TeamClaude] Refreshed credentials for "${mgr.name}"`);
       }
@@ -740,16 +752,18 @@ export async function syncAccountsFromDisk(diskConfig, memConfig, accountManager
   return added;
 }
 
+const TOKEN_SAVE_RETRY_MS = 60_000;
+
 /**
  * The server's `onTokenRefresh` callback: persist a refreshed credential to
  * disk (re-read under the lock, identity match), then mirror the stored value
  * into the long-lived in-memory config copy and, when another process already
- * replaced the credential we started from, into the live account manager.
+ * replaced the credential we started from with a newer one, into the live
+ * account manager. A failed save is tried again every `retryMs` while the live
+ * account still holds that credential, so a restart cannot lose it.
  */
-export function createTokenRefreshPersister(accountManager, memConfig) {
-  return (idx, newTokens, previousTokens) => {
-    const account = accountManager.accounts[idx];
-    if (!account) return;
+export function createTokenRefreshPersister(accountManager, memConfig, { retryMs = TOKEN_SAVE_RETRY_MS } = {}) {
+  const save = (account, newTokens, previousTokens) => {
     let conflict = false;
     return atomicConfigUpdate(diskConfig => {
       // Persist ONLY the refreshed account's tokens. We deliberately do NOT ingest
@@ -764,8 +778,11 @@ export function createTokenRefreshPersister(accountManager, memConfig) {
         const diskAccount = diskConfig.accounts[cfgIdx];
         // OAuth refresh tokens rotate. If another process already replaced the
         // credential we started from, this late refresh result is stale and must
-        // not overwrite the newer disk state.
-        if (!storedCredentialMatches(diskAccount, previousTokens)) {
+        // not overwrite the newer disk state. A disk credential OLDER than ours
+        // (the disk sync's rule) is our own earlier save that failed, not a
+        // newer one: adopting it would put a spent refresh token back live.
+        if (!storedCredentialMatches(diskAccount, previousTokens)
+            && !diskIsStaler(diskAccount, newTokens)) {
           conflict = true;
           return;
         }
@@ -784,6 +801,22 @@ export function createTokenRefreshPersister(accountManager, memConfig) {
         accountManager.updateAccountTokens(account, diskAccount, false);
         console.log(`[TeamClaude] Kept newer disk credential for account "${account.name}"`);
       }
-    }).catch(err => console.error(`[TeamClaude] Failed to save refreshed token: ${err.message}`));
+    }).catch(err => {
+      console.error(`[TeamClaude] Failed to save refreshed token: ${err.message}`);
+      const retry = setTimeout(() => {
+        // A later refresh or import replaced the credential (and saves its own),
+        // or the account is gone: nothing of ours is left to save.
+        if (accountManager.accounts[account.index] !== account
+            || account.credential !== newTokens.accessToken
+            || account.refreshToken !== newTokens.refreshToken) return;
+        save(account, newTokens, previousTokens);
+      }, retryMs);
+      retry.unref?.();
+    });
+  };
+  return (idx, newTokens, previousTokens) => {
+    const account = accountManager.accounts[idx];
+    if (!account) return;
+    return save(account, newTokens, previousTokens);
   };
 }
