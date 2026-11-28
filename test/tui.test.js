@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { AccountManager } from '../src/account-manager.js';
-import { TUI, displayWidth, fitLine } from '../src/tui.js';
+import { TUI, displayWidth, fitLine, applyTuiAccountMutation } from '../src/tui.js';
 
 const maxFixture = (name, overrides = {}) => ({
   name,
@@ -440,3 +440,165 @@ for (const input of ['', 'd', 'DELETE a0', 'DELETE a1']) {
     assert.deepEqual(am.accounts.map(a => a.name), input === 'DELETE a1' ? ['a0'] : ['a0', 'a1']);
   });
 }
+
+// ── 2026-11-29 audit (tp-fix-tui) ────────────────────────────────────────────
+
+const stripTerm = s => s.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
+
+// Draw one frame into a string with a fake W×H terminal (render() is sync).
+function renderFrame(tui, W, H) {
+  const out = process.stdout;
+  const cols = Object.getOwnPropertyDescriptor(out, 'columns');
+  const rows = Object.getOwnPropertyDescriptor(out, 'rows');
+  const write = out.write;
+  const frames = [];
+  Object.defineProperty(out, 'columns', { value: W, configurable: true });
+  Object.defineProperty(out, 'rows', { value: H, configurable: true });
+  out.write = s => { frames.push(s); return true; };
+  const wasRunning = tui.running;
+  tui.running = true;
+  try { tui.render(); } finally {
+    tui.running = wasRunning;
+    out.write = write;
+    delete out.columns; delete out.rows;
+    if (cols) Object.defineProperty(out, 'columns', cols);
+    if (rows) Object.defineProperty(out, 'rows', rows);
+  }
+  return frames;
+}
+
+function failingSaveTUI(names) {
+  const t = makeTUI(names);
+  t.tui.saveConfig = async () => { throw new Error('Timed out waiting for config lock held by pid 123'); };
+  return t;
+}
+
+for (const [label, act] of [
+  ['e (toggle)', tui => tui._doToggleEnabled(0)],
+  ['delete', tui => tui._doRemove(0)],
+  ['API key add', tui => tui._doAddKey('sk-x')],
+]) {
+  test(`a failing config save on ${label} is logged, never a rejected promise`, async () => {
+    const { tui } = failingSaveTUI(['a0', 'a1']);
+    await assert.doesNotReject(act(tui));
+    assert.ok(tui.log.some(l => /^Save failed: Timed out/.test(l.msg)), 'failure surfaced in the activity log');
+  });
+}
+
+test('input mode: a pasted chunk is typed in whole (API key, emoji)', () => {
+  const { tui } = makeTUI(['a0']);
+  tui.mode = 'input'; tui.inputBuf = '';
+  tui._onData('sk-abc');
+  assert.equal(tui.inputBuf, 'sk-abc');
+  tui._onData('😀');
+  assert.equal(tui.inputBuf, 'sk-abc😀');
+});
+
+test('a pasted DELETE confirmation removes the account', () => {
+  const { tui, am } = makeTUI(['a0', 'a1']);
+  tui.selIdx = 1;
+  tui._keyNormal('d');
+  tui._keySelect('enter');
+  tui._onData('DELETE a1');
+  tui._onData('\r');
+  assert.deepEqual(am.accounts.map(a => a.name), ['a0']);
+});
+
+test('keys that arrive together (two ↓) are each handled', () => {
+  const { tui } = makeTUI(['a0', 'a1', 'a2']);
+  tui._onData('\x1b[B\x1b[B');
+  assert.equal(tui.selIdx, 2);
+});
+
+test('many in-flight requests never push the footer or the input line off screen', () => {
+  const { tui } = makeTUI(['a0', 'a1', 'a2', 'a3', 'a4', 'a5']);
+  for (let i = 0; i < 20; i++) tui.active.set(i, { method: 'POST', path: '/v1/messages', t: '00:00:00', started: Date.now(), account: null });
+  let rows = stripTerm(renderFrame(tui, 100, 24).join('')).split('\r\n');
+  assert.equal(rows.length, 24);
+  assert.match(rows[23], /q.*uit/, 'footer help on the last row');
+  assert.match(rows.join('\n'), /\+\d+ more/, 'the rest of the in-flight requests are summarized');
+  tui.mode = 'input'; tui.inputPrompt = 'Type DELETE a1 to remove account';
+  rows = stripTerm(renderFrame(tui, 100, 24).join('')).split('\r\n');
+  assert.match(rows[23], /Type DELETE a1/, 'delete prompt visible');
+});
+
+test('a multi-line log message stays on one row', () => {
+  const { tui } = makeTUI(['a0']);
+  tui._addLog('Token refresh failed: <html>\n<body>\r\nBad\tGateway</body>');
+  assert.doesNotMatch(tui.log[0].msg, /[\r\n\t]/);
+  const frame = renderFrame(tui, 100, 24).join('');
+  assert.equal(frame.split('\n').length, 24, 'exactly H rows');
+});
+
+test('Korean account names keep the quota bars column-aligned', () => {
+  const am = new AccountManager([maxFixture('한국어계정이름'), maxFixture('english')], 0.98, 0, 5);
+  const tui = new TUI({ accountManager: am, config: { accounts: [] }, saveConfig: async () => {}, syncAccounts: async () => 0, onQuit: () => {} });
+  const col = a => { const row = stripAnsi(tui._renderAcct(a, 0, 10, true, true)); return displayWidth(row.slice(0, row.indexOf('Ses'))); };
+  assert.equal(col(am.accounts[0]), col(am.accounts[1]));
+});
+
+test('saving a new order writes only the accounts it changed (a CLI priority on disk survives)', async () => {
+  const am = new AccountManager([apiFixture('X'), apiFixture('Y'), apiFixture('Z')], 0.98, 0, 5);
+  const config = { accounts: am.accounts.map(a => ({ name: a.name, type: 'apikey', apiKey: 'k' })) };
+  // Meanwhile `teamclaude priority X 0` wrote the disk; this process has not reloaded.
+  const disk = structuredClone(config); disk.accounts[0].priority = 0;
+  const tui = new TUI({
+    accountManager: am, config,
+    saveConfig: async (snapshot, mutation) => applyTuiAccountMutation(disk, snapshot, am, mutation),
+    syncAccounts: async () => 0, onQuit: () => {},
+  });
+  tui._moveOrder(am.accounts[1], -1); // Y → #1
+  tui._moveOrder(am.accounts[2], -1); // Z → #2, coalesced into the same save
+  await tui._saving;
+  assert.deepEqual(disk.accounts.map(a => a.priority), [0, 0, 1]);
+});
+
+test('delete confirm: an account synced away under the cursor cancels instead of retargeting a neighbor', () => {
+  const { tui, am } = makeTUI(['a', 'b']);
+  tui.selIdx = 1;
+  tui._keyNormal('d');
+  assert.equal(tui.selAcct.name, 'b');
+  am.removeAccount(1);              // a config reload dropped b
+  renderFrame(tui, 100, 24);        // a frame is drawn before the next key
+  tui._keySelect('enter');
+  assert.equal(tui.mode, 'normal');
+  assert.doesNotMatch(tui.inputPrompt, /DELETE a/);
+  assert.ok(tui.log.some(l => /deletion cancelled/i.test(l.msg)));
+});
+
+test('render() is re-entry guarded: a log line written while drawing does not draw a nested frame', () => {
+  const { tui } = makeTUI(['a0']);
+  const footer = tui._renderFooter.bind(tui);
+  let once = true;
+  tui._renderFooter = () => { if (once) { once = false; tui._addLog('logged while drawing'); } return footer(); };
+  assert.equal(renderFrame(tui, 100, 24).length, 1);
+});
+
+test('start() twice then stop() restores console and leaks no handler or timer', () => {
+  const { tui } = makeTUI(['a0']);
+  const stdin = process.stdin, out = process.stdout;
+  const saved = { setRawMode: stdin.setRawMode, resume: stdin.resume, pause: stdin.pause, setEncoding: stdin.setEncoding, write: out.write, setInterval: globalThis.setInterval };
+  const log = console.log, err = console.error;
+  const dataBefore = stdin.listenerCount('data'), resizeBefore = out.listenerCount('resize');
+  const timers = [];
+  Object.assign(stdin, { setRawMode() {}, resume() { return this; }, pause() { return this; }, setEncoding() { return this; } });
+  out.write = () => true;
+  globalThis.setInterval = (fn, ms) => { const t = saved.setInterval(fn, ms); t.unref(); timers.push(t); return t; };
+  try {
+    tui.start();
+    tui.start();
+    tui.stop();
+    tui.stop(); // a second stop (Ctrl-C then SIGTERM) is harmless
+    assert.equal(console.log, log);
+    assert.equal(console.error, err);
+    assert.equal(stdin.listenerCount('data'), dataBefore);
+    assert.equal(out.listenerCount('resize'), resizeBefore);
+    assert.equal(timers.length, 1, 'one render timer');
+  } finally {
+    for (const t of timers) clearInterval(t);
+    console.log = log; console.error = err;
+    for (const k of ['setRawMode', 'resume', 'pause', 'setEncoding']) stdin[k] = saved[k];
+    out.write = saved.write;
+    globalThis.setInterval = saved.setInterval;
+  }
+});
