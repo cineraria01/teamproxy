@@ -114,6 +114,11 @@ export class SseFramer {
       return null;
     }
     if (this.reserveBytes) this.reservedBytes += chunk.length;
+    // `pending` never holds a whole boundary (it is what followed the last
+    // one), so a new boundary ends inside this chunk and starts at most three
+    // bytes before it ("\r\n\r" + "\n"). Searching only there keeps a long
+    // partial frame fed in small chunks from rescanning itself every push.
+    const searchFrom = Math.max(0, this.pending.length - (BOUNDARY_CRLF.length - 1));
     if (this.pending.length) {
       const combinedBytes = this.pending.length + chunk.length;
       if (this.reserveBytes && !this.reserveBytes(combinedBytes)) {
@@ -135,11 +140,12 @@ export class SseFramer {
 
     // Find the LAST complete frame boundary; support both LF and CRLF blank
     // lines (Anthropic emits LF; CRLF-only upstreams still frame correctly).
-    const lf = this.pending.lastIndexOf(BOUNDARY_LF);
-    const crlf = this.pending.lastIndexOf(BOUNDARY_CRLF);
+    const searched = searchFrom ? this.pending.subarray(searchFrom) : this.pending;
+    const lf = searched.lastIndexOf(BOUNDARY_LF);
+    const crlf = searched.lastIndexOf(BOUNDARY_CRLF);
     let end = -1;
-    if (lf !== -1) end = lf + BOUNDARY_LF.length;
-    if (crlf !== -1) end = Math.max(end, crlf + BOUNDARY_CRLF.length);
+    if (lf !== -1) end = searchFrom + lf + BOUNDARY_LF.length;
+    if (crlf !== -1) end = Math.max(end, searchFrom + crlf + BOUNDARY_CRLF.length);
 
     if (end === -1) {
       if (this.pending.length > this.maxBufferedBytes) {
