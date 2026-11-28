@@ -724,10 +724,21 @@ async function superviseServerCommand() {
     const remoteAddr = req.socket.remoteAddress;
     // `tailscale serve` dials from loopback but marks the request with Tailscale
     // headers: such a request is remote, so every local-only fence below applies.
-    const viaServe = isServeRequest(req.headers);
-    const isLocal = !viaServe && (remoteAddr === '127.0.0.1'
+    const fromLoopback = remoteAddr === '127.0.0.1'
       || remoteAddr === '::1'
-      || remoteAddr === '::ffff:127.0.0.1');
+      || remoteAddr === '::ffff:127.0.0.1';
+    const viaServe = isServeRequest(req.headers);
+    const isLocal = !viaServe && fromLoopback;
+    // serve always dials 127.0.0.1 (serveArgs), so serve headers on a direct
+    // LAN/tailnet connection are forged: they must not skip allowLogins,
+    // the serve-only fence or proxy.apiKey.
+    if (viaServe && !fromLoopback) {
+      rejectPublicRequest(req, res, 403, { 'content-type': 'application/json' }, {
+        type: 'error',
+        error: { type: 'permission_error', message: 'Tailscale serve headers on a direct connection.' },
+      });
+      return;
+    }
     const remoteAuthorized = viaServe && admitServeRequest(req, res);
     if (viaServe && !remoteAuthorized) return;
     if (isTeamproxyPath(req.url) && !isLocal && !remoteAuthorized) {
