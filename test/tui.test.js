@@ -560,7 +560,7 @@ test('delete confirm: an account synced away under the cursor cancels instead of
   assert.equal(tui.selAcct.name, 'b');
   am.removeAccount(1);              // a config reload dropped b
   renderFrame(tui, 100, 24);        // a frame is drawn before the next key
-  tui._keySelect('enter');
+  tui._key('enter');
   assert.equal(tui.mode, 'normal');
   assert.doesNotMatch(tui.inputPrompt, /DELETE a/);
   assert.ok(tui.log.some(l => /deletion cancelled/i.test(l.msg)));
