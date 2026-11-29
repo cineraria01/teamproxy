@@ -8,8 +8,9 @@
 
 ## Checks
 
-- [ ] `npx eslint .` is clean
-- [ ] `npm test` passes
+- [ ] `npm run lint` is clean (pinned `eslint@10.15.0`)
+- [ ] `env -u TEAMCLAUDE_SESSION_SUPERVISED -u TEAMCLAUDE_HUD -u TMUX -u TMUX_PANE npm test` passes
+- [ ] `npm run test:hud` passes (when Python or shell changed)
 - [ ] No new runtime dependency
 - [ ] Behavior change is covered by a test
 
