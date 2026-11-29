@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import { existsSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { networkInterfaces, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -9,6 +10,7 @@ import { once } from 'node:events';
 import { spawn, spawnSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { buildClaudeRecoveryEnv } from '../src/claude-auth.js';
+import { processStartToken } from '../src/platform.js';
 import { stopChild } from './helpers/stop-child.js';
 
 const entry = fileURLToPath(new URL('../src/index.js', import.meta.url));
@@ -830,7 +832,8 @@ console.log(JSON.stringify({ ok: response.ok, accounts: body.accounts.length }))
     assert.ok(state?.lifecycle?.supervisor);
     for (const invalidIdentity of [
       { ...state.lifecycle.supervisor, startedAt: 'invalid-start-time' },
-      { ...state.lifecycle.supervisor, ppid: process.pid },
+      // another live process's start token (this test runner's): a pid reused by a later process looks like this
+      { ...state.lifecycle.supervisor, startedAt: processStartToken(process.pid) },
     ]) {
       await writeFile(statePath, JSON.stringify({
         ...state,
@@ -917,6 +920,122 @@ test('stop refuses a cross-wired state when listener ownership cannot be verifie
   } finally {
     for (const child of children) await stopChild(child);
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+// A `ps` in front of the real one that rewrites `lstart`: `shift` moves it +3 s on every call (what a wall-clock
+// step does to every live process's lstart on Linux, 2026-11-29 chw-wsl), `fixed:<lstart>` prints that value.
+async function fakePs(dir, mode) {
+  const bin = join(dir, 'bin');
+  await mkdir(bin, { recursive: true });
+  const real = spawnSync('sh', ['-c', 'command -v ps'], { encoding: 'utf8' }).stdout.trim();
+  await writeFile(join(bin, 'ps-mode'), mode);
+  await writeFile(join(bin, 'ps'), `#!${process.execPath}
+const { spawnSync } = require('node:child_process');
+const fs = require('node:fs');
+const path = require('node:path');
+const mode = fs.readFileSync(path.join(__dirname, 'ps-mode'), 'utf8');
+const counter = path.join(__dirname, 'ps-calls');
+const r = spawnSync(${JSON.stringify(real)}, process.argv.slice(2), { encoding: 'utf8' });
+let out = r.stdout ?? '';
+if (process.argv.includes('lstart=')) {
+  const n = (Number(fs.existsSync(counter) ? fs.readFileSync(counter, 'utf8') : 0) || 0) + 1;
+  fs.writeFileSync(counter, String(n));
+  const D = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  const M = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  const two = v => String(v).padStart(2, '0');
+  const fmt = d => D[d.getDay()] + ' ' + M[d.getMonth()] + ' ' + String(d.getDate()).padStart(2, ' ') + ' '
+    + two(d.getHours()) + ':' + two(d.getMinutes()) + ':' + two(d.getSeconds()) + ' ' + d.getFullYear();
+  out = out.replace(/[A-Z][a-z]{2} [A-Z][a-z]{2} [ \\d]\\d \\d\\d:\\d\\d:\\d\\d \\d{4}/, m => (mode.startsWith('fixed:')
+    ? mode.slice(6) : fmt(new Date(Date.parse(m) + 3000 * n))));
+}
+process.stdout.write(out);
+process.stderr.write(r.stderr ?? '');
+process.exit(r.status ?? 1);
+`, { mode: 0o755 });
+  return bin;
+}
+
+async function startPlainServer(dir, extraEnv = {}) {
+  const configPath = join(dir, 'config.json');
+  const port = await unusedPort();
+  await writeFile(configPath, JSON.stringify({
+    proxy: { port, apiKey: 'tc-test' },
+    upstream: 'http://127.0.0.1:9',
+    activeWarmup: false,
+    accounts: [{ name: 'api-test', type: 'apikey', apiKey: 'test-api-key' }],
+  }));
+  const env = { ...process.env, TEAMCLAUDE_PROVIDER: 'anthropic', TEAMCLAUDE_CONFIG: configPath, ...extraEnv };
+  delete env.TEAMCLAUDE_SESSION_SUPERVISED;
+  const child = spawn(process.execPath, [entry, 'server'], { env, stdio: 'ignore' });
+  await waitUntil(() => status(port), 'proxy did not start');
+  const statePath = join(dir, 'config.server.json');
+  const state = await waitUntil(() => readState(statePath), 'state was not written');
+  return { child, env, port, state, statePath };
+}
+
+test('stop accepts a verified supervisor whose recorded parent is another live process (ppid is not identity)', { timeout: 20000 }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'teamclaude-identity-ppid-'));
+  const sleeper = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' });
+  let server;
+  try {
+    server = await startPlainServer(dir);
+    const { state, statePath, env } = server;
+    assert.notEqual(state.lifecycle.supervisor.ppid, sleeper.pid);
+    await writeFile(statePath, JSON.stringify({
+      ...state, lifecycle: { ...state.lifecycle, supervisor: { ...state.lifecycle.supervisor, ppid: sleeper.pid } },
+    }));
+    const stopped = spawnSync(process.execPath, [entry, 'stop'], { encoding: 'utf8', env, timeout: 10000 });
+    assert.equal(stopped.status, 0, stopped.stdout + stopped.stderr);
+    await waitUntil(() => !isPidAlive(state.pid), 'verified supervisor did not exit');
+  } finally {
+    sleeper.kill('SIGKILL');
+    if (server) await stopChild(server.child);
+  }
+});
+
+test('Linux: stop verifies the server although ps lstart moves with every clock step', {
+  timeout: 20000, skip: !existsSync('/proc/self/stat') && 'no /proc on this machine',
+}, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'teamclaude-identity-clockstep-'));
+  const bin = await fakePs(dir, 'shift');
+  let server;
+  try {
+    server = await startPlainServer(dir, { PATH: `${bin}:${process.env.PATH}` });
+    const stopped = spawnSync(process.execPath, [entry, 'stop'], { encoding: 'utf8', env: server.env, timeout: 10000 });
+    assert.equal(stopped.status, 0, stopped.stdout + stopped.stderr);
+    await waitUntil(() => !isPidAlive(server.state.pid), 'verified supervisor did not exit');
+    assert.match(server.state.lifecycle.supervisor.startedAt, /^linux:[0-9a-f-]{36}:\d+$/, 'recorded the /proc token');
+  } finally {
+    if (server) await stopChild(server.child);
+  }
+});
+
+test('a state file from a server before the start token (ps lstart form) is still verified the old way', { timeout: 20000 }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'teamclaude-identity-legacy-'));
+  const recorded = 'Sun Nov 29 09:02:08 2026';
+  let server;
+  try {
+    server = await startPlainServer(dir);
+    const { state, statePath, env } = server;
+    await writeFile(statePath, JSON.stringify({
+      ...state, lifecycle: { ...state.lifecycle, supervisor: { ...state.lifecycle.supervisor, startedAt: recorded } },
+    }));
+    const other = await fakePs(join(dir, 'other'), 'fixed:Sun Nov 29 09:02:09 2026');
+    const rejected = spawnSync(process.execPath, [entry, 'stop'], {
+      encoding: 'utf8', env: { ...env, PATH: `${other}:${process.env.PATH}` }, timeout: 10000,
+    });
+    assert.equal(rejected.status, 1, rejected.stdout + rejected.stderr);
+    assert.match(rejected.stderr, /lifecycle identity could not be verified/);
+    assert.equal(isPidAlive(state.pid), true);
+    const same = await fakePs(join(dir, 'same'), `fixed:${recorded}`);
+    const stopped = spawnSync(process.execPath, [entry, 'stop'], {
+      encoding: 'utf8', env: { ...env, PATH: `${same}:${process.env.PATH}` }, timeout: 10000,
+    });
+    assert.equal(stopped.status, 0, stopped.stdout + stopped.stderr);
+    await waitUntil(() => !isPidAlive(state.pid), 'verified supervisor did not exit');
+  } finally {
+    if (server) await stopChild(server.child);
   }
 });
 
