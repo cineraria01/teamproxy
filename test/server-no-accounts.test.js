@@ -7,7 +7,7 @@ import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { serveOnFreePort } from './helpers/ports.js';
+import { serveOnFreePort, throwIfPortTaken } from './helpers/ports.js';
 
 const cliPath = fileURLToPath(new URL('../src/index.js', import.meta.url));
 
@@ -52,9 +52,7 @@ test('without proxy.allowNoAccounts an empty config still exits', async () => {
   const { s, code } = await serveOnFreePort(async port => {
     const s = await start({}, port);
     const [code] = await once(s.child, 'exit');
-    if (/is already in use|A server is already running/.test(s.stderr())) {
-      throw Object.assign(new Error(s.stderr()), { code: 'EADDRINUSE' });
-    }
+    throwIfPortTaken(s.stderr());
     return { s, code };
   });
   assert.equal(code, 1);

@@ -15,7 +15,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { CLOSED_PORT, serveOnFreePort } from './helpers/ports.js';
+import { CLOSED_PORT, serveOnFreePort, throwIfPortTaken } from './helpers/ports.js';
 
 const CLI = fileURLToPath(new URL('../src/index.js', import.meta.url));
 
@@ -536,7 +536,13 @@ test('--json on a command without JSON output is refused (exit 2)', async () => 
 
 test('a Claude pool with no accounts suggests teamclaude, not teamcodex', async () => {
   const w = await makeWorld({ accounts: [] });
-  const r = await cli(w, ['server'], envFor(w), 15000);
+  // The supervisor binds its port before the worker finds no account: a port of its own, not CLOSED_PORT.
+  const { r } = await serveOnFreePort(async port => {
+    setPort(w, port);
+    const r = await cli(w, ['server'], envFor(w), 15000);
+    throwIfPortTaken(r.stderr);
+    return { r };
+  });
   trackSpawned(w);
   assert.equal(r.status, 1);
   assert.match(r.stderr, /teamclaude import/);
