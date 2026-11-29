@@ -5,7 +5,7 @@ import { existsSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { networkInterfaces, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { once } from 'node:events';
 import { spawn, spawnSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -1082,7 +1082,7 @@ test('a stop refusal names the check that failed, with the recorded and current 
       [{ ...state, lifecycle: { ...state.lifecycle, supervisor: { ...sup, command: 'node elsewhere.js server' } } }, {},
         new RegExp(`\\(pid ${state.pid}'s command was "node elsewhere\\.js server", now "`)],
       [{ ...state, lifecycle: { ...state.lifecycle, id: 'f'.repeat(32) } }, {},
-        new RegExp(`\\(the server on port ${state.port} did not answer with the recorded lifecycle id\\)`)],
+        new RegExp(`\\(the server on port ${state.port} did not answer with the recorded lifecycle id \\(it answered with another one\\)\\)`)],
       [state, { PATH: psFails }, new RegExp(`\\(pid ${state.pid} could not be read: ps found no process \\(exit 1\\)\\)`)],
       [state, { PATH: psOnly }, new RegExp(`\\(lsof did not name the owner of port ${state.port} \\(pid ${state.pid} comes from the state file\\)\\)`)],
     ];
@@ -1100,6 +1100,101 @@ test('a stop refusal names the check that failed, with the recorded and current 
     await waitUntil(() => !isPidAlive(state.pid), 'verified supervisor did not exit');
   } finally {
     if (server) await stopChild(server.child);
+  }
+});
+
+// The lookup's time (2026-11-29, decision 2): one Date.now() budget of 1.5 s used to cover discovery, lsof, ps AND the
+// lifecycle-id probe, so slow earlier steps — or a wall-clock step — left the probe no time and a verifiable server
+// was refused without being asked. Now elapsed time is monotonic and the probe has its own budget.
+async function slowPs(dir, ms) {                          // a ps that answers like the real one, ms later
+  const bin = join(dir, 'slow-ps');
+  await mkdir(bin, { recursive: true });
+  const real = spawnSync('sh', ['-c', 'command -v ps'], { encoding: 'utf8' }).stdout.trim();
+  await writeFile(join(bin, 'ps'), `#!/bin/sh\nsleep ${ms / 1000}\nexec ${real} "$@"\n`, { mode: 0o755 });
+  return bin;
+}
+
+test('slow lookup steps no longer spend the lifecycle-id probe: the id is asked and stop succeeds', { timeout: 30000 }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'teamclaude-identity-slow-steps-'));
+  let server;
+  try {
+    server = await startPlainServer(dir);
+    const { state, env } = server;
+    // 250 ms per lookup budget; ps alone takes 400 ms, so discovery + lsof + ps spend it before the id probe.
+    const stopped = spawnSync(process.execPath, [entry, 'stop'], {
+      encoding: 'utf8', timeout: 20000,
+      env: { ...env, TEAMCLAUDE_STATUS_PROBE_TIMEOUT_MS: '250', PATH: `${await slowPs(dir, 400)}:${process.env.PATH}` },
+    });
+    assert.equal(stopped.status, 0, stopped.stdout + stopped.stderr);
+    await waitUntil(() => !isPidAlive(state.pid), 'verified supervisor did not exit');
+  } finally {
+    if (server) await stopChild(server.child);
+  }
+});
+
+test('a wall-clock step during the lookup changes nothing: stop still finds, verifies and stops the server', { timeout: 30000 }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'teamclaude-identity-wallstep-'));
+  let server;
+  try {
+    server = await startPlainServer(dir);
+    const { state, env } = server;
+    // Every Date.now() in the stop command reads 3 s later than the one before (a WSL clock step on every call).
+    const jump = join(dir, 'wall-step.mjs');
+    await writeFile(jump, 'const real = Date.now; let n = 0; Date.now = () => real() + 3000 * n++;\n');
+    const stopped = spawnSync(process.execPath, [entry, 'stop'], {
+      encoding: 'utf8', timeout: 20000,
+      env: { ...env, NODE_OPTIONS: `--import=${pathToFileURL(jump).href}` },
+    });
+    assert.equal(stopped.status, 0, stopped.stdout + stopped.stderr);
+    assert.match(stopped.stdout, /Stopped TeamClaude server/, stopped.stdout + stopped.stderr);
+    await waitUntil(() => !isPidAlive(state.pid), 'verified supervisor did not exit');
+  } finally {
+    if (server) await stopChild(server.child);
+  }
+});
+
+test('a lifecycle-id probe with no answer in its own budget is refused, and the line says whom it asked and how long', { timeout: 30000 }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'teamclaude-identity-id-timeout-'));
+  // A process whose command is `node <index.js> server` (so it passes the server-command check) but whose preload
+  // serves a TeamClaude-shaped status and never answers the identity request; index.js itself never runs.
+  const preload = join(dir, 'silent-identity.mjs');
+  const portFile = join(dir, 'port');
+  await writeFile(preload, `import http from 'node:http';
+import { writeFileSync } from 'node:fs';
+const server = http.createServer((req, res) => {
+  if (req.headers['x-teamcodex-status-identity']) return; // never answered
+  res.writeHead(200, { 'content-type': 'application/json' });
+  res.end(JSON.stringify({ accounts: [], switchThreshold: 0.98 }));
+});
+server.listen(0, '127.0.0.1', () => writeFileSync(${JSON.stringify(portFile)}, String(server.address().port)));
+await new Promise(() => {});
+`);
+  const fake = spawn(process.execPath, [entry, 'server'], {
+    env: { ...process.env, NODE_OPTIONS: `--import=${pathToFileURL(preload).href}` }, stdio: 'ignore',
+  });
+  try {
+    const port = Number(await waitUntil(() => readFile(portFile, 'utf8').catch(() => null), 'the fake listener did not start'));
+    const configPath = join(dir, 'config.json');
+    await writeFile(configPath, JSON.stringify({
+      proxy: { port, apiKey: 'tc-test' }, upstream: 'http://127.0.0.1:9', activeWarmup: false,
+      accounts: [{ name: 'api-test', type: 'apikey', apiKey: 'test-api-key' }],
+    }));
+    const ps = spawnSync('ps', ['-o', 'ppid=', '-o', 'command=', '-p', String(fake.pid)], { encoding: 'utf8' }).stdout.trim();
+    const [, ppid, command] = ps.match(/^(\d+)\s+([\s\S]+)$/);
+    const supervisor = { pid: fake.pid, ppid: Number(ppid), startedAt: processStartToken(fake.pid), command: command.trim() };
+    await writeFile(join(dir, 'config.server.json'), JSON.stringify({
+      pid: fake.pid, workerPid: null, port, config: configPath, startedAt: new Date().toISOString(),
+      lifecycle: { version: 1, id: 'a'.repeat(32), supervisor },
+    }));
+    const env = { ...process.env, TEAMCLAUDE_PROVIDER: 'anthropic', TEAMCLAUDE_CONFIG: configPath, TEAMCLAUDE_STATUS_PROBE_TIMEOUT_MS: '300' };
+    delete env.TEAMCLAUDE_SESSION_SUPERVISED;
+    const rejected = spawnSync(process.execPath, [entry, 'stop'], { encoding: 'utf8', env, timeout: 20000 });
+    assert.equal(rejected.status, 1, rejected.stdout + rejected.stderr);
+    assert.match(rejected.stderr, new RegExp(`Refusing to signal pid ${fake.pid}: lifecycle identity could not be verified `
+      + `\\(asked the server on port ${port} for its lifecycle id \\(GET /teamclaude/status\\) and got no answer in 300 ms\\)`));
+    assert.equal(isPidAlive(fake.pid), true, 'a refused stop sends no signal');
+  } finally {
+    await stopChild(fake);
   }
 });
 

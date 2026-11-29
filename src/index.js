@@ -2211,8 +2211,9 @@ function describeLifecycleRefusal(detail) {
     'command-differs': () => `pid ${detail.pid}'s command was ${JSON.stringify(detail.recorded)}, now ${JSON.stringify(detail.current)}`,
     'start-token-differs': () => `pid ${detail.pid}'s start token was ${detail.recorded}, now ${detail.current}`,
     'not-a-server-command': () => `pid ${detail.pid} is not a server command (${JSON.stringify(detail.command)}, ppid ${detail.ppid})`,
-    'probe-time-spent': () => `no time was left to ask the server on port ${detail.port} for its lifecycle id`,
-    'lifecycle-id-not-answered': () => `the server on port ${detail.port} did not answer with the recorded lifecycle id`,
+    'lifecycle-id-timeout': () => `asked the server on port ${detail.port} for its lifecycle id (GET /teamclaude/status) and got no answer in ${detail.waitedMs} ms`,
+    'lifecycle-id-not-answered': () => `the server on port ${detail.port} did not answer with the recorded lifecycle id (${
+      detail.why === 'lifecycle-id' ? 'it answered with another one' : detail.why ?? 'unknown'})`,
     'port-owner-not-from-lsof': () => `lsof did not name the owner of port ${detail.port} (pid ${detail.pid} comes from the state file)`,
   }[detail.check];
   return before + (text ? text() : detail.check);
@@ -2279,8 +2280,8 @@ function verifyWorkerIdentity(state, supervisor) {
 }
 
 async function waitForExit(identity, timeoutMs) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
+  const deadline = monotonicDeadline(timeoutMs);
+  while (!deadline.expired()) {
     if (!sameProcessIdentity(identity, readProcessIdentity(identity.pid))) return true;
     await delay(150);
   }
@@ -2298,9 +2299,15 @@ async function probeServer(
   expectedLifecycleId = null,
   proxyApiKey = null,
 ) {
-  if (!port) return false;
+  return (await probeServerDetail(port, timeoutMs, expectedLifecycleId, proxyApiKey)).ok;
+}
+
+/** probeServer plus why a probe failed: 'timeout' (no answer within timeoutMs), 'status <n>', 'shape', 'lifecycle-id', 'error'. */
+async function probeServerDetail(port, timeoutMs, expectedLifecycleId = null, proxyApiKey = null) {
+  if (!port) return { ok: false, why: 'no port' };
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; ctrl.abort(); }, timeoutMs);
   try {
     const headers = expectedLifecycleId != null && proxyApiKey
       ? {
@@ -2312,14 +2319,25 @@ async function probeServer(
       headers,
       signal: ctrl.signal,
     });
-    if (!res.ok) return false;
+    if (!res.ok) return { ok: false, why: `status ${res.status}` };
     const data = await res.json();
     const validShape = Array.isArray(data?.accounts) && typeof data?.switchThreshold === 'number';
-    if (!validShape) return false;
-    if (expectedLifecycleId != null && data.lifecycleId !== expectedLifecycleId) return false;
-    return true;
-  } catch { return false; }
-  finally { clearTimeout(timer); }
+    if (!validShape) return { ok: false, why: 'shape' };
+    if (expectedLifecycleId != null && data.lifecycleId !== expectedLifecycleId) return { ok: false, why: 'lifecycle-id' };
+    return { ok: true, why: null };
+  } catch (err) {
+    return { ok: false, why: timedOut ? 'timeout' : `error (${err?.cause?.code ?? err?.code ?? err?.name ?? 'unknown'})` };
+  } finally { clearTimeout(timer); }
+}
+
+/**
+ * A deadline counted on the monotonic clock. The server lookup, stop and restart measure elapsed time with it: a
+ * wall-clock step (chw-wsl, WSL: +2.9 s every ~32 s) moved a Date.now() deadline at once — a 1.5 s lookup budget
+ * then read as spent and a verifiable server was refused (2026-11-29).
+ */
+function monotonicDeadline(ms) {
+  const end = performance.now() + Math.max(0, ms);
+  return { remainingMs: () => Math.max(0, end - performance.now()), expired: () => performance.now() >= end };
 }
 
 function configuredStatusProbeTimeoutMs(fallbackMs = 1500) {
@@ -2365,7 +2383,11 @@ async function findRunningServer(
 ) {
   const configPort = config?.proxy?.port;
   const state = await readServerState();
-  const probeDeadline = Date.now() + (Number.isFinite(maxProbeWaitMs)
+  // Upper bound of one lookup (T = configuredStatusProbeTimeoutMs, 1.5 s by default): finding the server ≤ T across
+  // the candidate ports + lsof ≤ 2 × 1 s + ps + the lifecycle-id probe ≤ T of its own = 2T + 2 s ≈ 5 s. Before
+  // 2026-11-29 the id probe got only what discovery, lsof and ps left of one T, and a loaded machine (or a wall-clock
+  // step) left nothing: a verifiable server was refused without being asked. The id probe still must answer.
+  const discovery = monotonicDeadline(Number.isFinite(maxProbeWaitMs)
     ? Math.max(0, Math.floor(maxProbeWaitMs))
     : 1500);
 
@@ -2377,7 +2399,7 @@ async function findRunningServer(
   if (configPort && configPort !== state?.port) candidates.push(configPort);
 
   for (const port of candidates) {
-    const remainingMs = probeDeadline - Date.now();
+    const remainingMs = discovery.remainingMs();
     if (remainingMs <= 0) break;
     if (!(await probeServer(
       port,
@@ -2390,21 +2412,19 @@ async function findRunningServer(
     );
     if (!ownerPid) return { pid: null, port, lifecycleVerified: false, reason: 'no-pid' };
     const verified = verifyLifecycleState(state, ownerPid, port);
-    const lifecycleRemainingMs = probeDeadline - Date.now();
-    const stateIdentityVerified = verified.ok && lifecycleRemainingMs > 0
-      && await probeServer(
-        port,
-        Math.min(configuredStatusProbeTimeoutMs(), lifecycleRemainingMs),
-        state.lifecycle.id,
-        config?.proxy?.apiKey,
-      );
+    // The identity probe has its own budget: slow discovery, lsof or ps never skip it (see the bound above).
+    const idBudgetMs = configuredStatusProbeTimeoutMs();
+    const idProbe = verified.ok
+      ? await probeServerDetail(port, idBudgetMs, state.lifecycle.id, config?.proxy?.apiKey)
+      : null;
+    const stateIdentityVerified = idProbe?.ok === true;
     // State identity supports status; signals additionally require socket ownership.
     const lifecycleVerified = lsofOwnerPid > 0 && stateIdentityVerified;
     // Why not (the first check that failed, in this order), for the refusal line only.
     const detail = lifecycleVerified ? null
       : !verified.ok ? verified.detail
-        : lifecycleRemainingMs <= 0 ? { check: 'probe-time-spent', port }
-          : !stateIdentityVerified ? { check: 'lifecycle-id-not-answered', port }
+        : idProbe.why === 'timeout' ? { check: 'lifecycle-id-timeout', port, waitedMs: idBudgetMs }
+          : !stateIdentityVerified ? { check: 'lifecycle-id-not-answered', port, why: idProbe.why }
             : { check: 'port-owner-not-from-lsof', port, pid: ownerPid };
     return {
       pid: ownerPid,
