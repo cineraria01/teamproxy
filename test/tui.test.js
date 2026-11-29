@@ -423,6 +423,17 @@ test('a partial refresh is reported honestly as M/N, not a blanket success', asy
     'partial result surfaced with the failed/skipped remainder called out');
 });
 
+test('a partial refresh names each account it could not measure, and why', async () => {
+  const { tui } = makeTUI(['a0']);
+  tui.refreshQuota = async () => ({
+    targets: 3, measured: 1,
+    unmeasured: [{ name: 'lt-2', reason: 'probe 404 (model not granted)' }, { name: 'lt-4', reason: 'error (auth-revoked)' }],
+  });
+  await tui._doSync();
+  assert.equal(tui.log.some(l => l.msg === 'Quota re-measured for 1/3 account(s) — not measured: "lt-2" (probe 404 (model not granted)), "lt-4" (error (auth-revoked))'), true,
+    tui.log.map(l => l.msg).join('\n'));
+});
+
 test('R without traffic yet logs an honest skip; no refreshQuota wiring stays harmless', async () => {
   const { tui } = makeTUI(['a0']);
   tui.refreshQuota = async () => -1;                    // server has no probe template

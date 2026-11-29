@@ -132,6 +132,21 @@ export function quotaAge(updatedAt, now = Date.now()) {
 }
 
 /**
+ * The tail of a re-measure result line (TUI R and the `reload` CLI): the
+ * accounts the proxy could not measure, each with its reason (`unmeasured`
+ * from refreshQuotaAll); the old phrase for a server that sends no names.
+ */
+export function notMeasuredSuffix(result) {
+  if (!(result.measured < result.targets)) return '';
+  const list = Array.isArray(result.unmeasured)
+    ? result.unmeasured.filter(u => typeof u?.name === 'string')
+    : [];
+  return list.length
+    ? ` — not measured: ${list.map(u => `"${u.name}" (${u.reason || 'not measured'})`).join(', ')}`
+    : ' — the rest failed or were skipped';
+}
+
+/**
  * Render a progress bar using background colors with text overlaid.
  * The label (e.g. "Ses 2h30m" or "45%") is drawn on top of the bar.
  * A stale bar keeps its label but loses the colored fill (grayed out).
@@ -557,7 +572,7 @@ export class TUI {
           // Honest partial result — some probes were skipped (expired token
           // that would not refresh, auth error) or failed. Never report a
           // blanket success while accounts silently kept stale numbers.
-          this._addLog(`Quota re-measured for ${r.measured}/${r.targets} account(s) — the rest failed or were skipped`);
+          this._addLog(`Quota re-measured for ${r.measured}/${r.targets} account(s)${notMeasuredSuffix(r)}`);
         }
       } catch (e) {
         this._addLog(`Quota refresh failed: ${e.message}`);

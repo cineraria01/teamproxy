@@ -216,6 +216,37 @@ setInterval(() => {}, 1000);
   }
 });
 
+test('reload names the accounts it could not measure, and --json carries them', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'teamclaude-reload-unmeasured-'));
+  const unmeasured = [{ name: 'lt-2', reason: 'probe 404 (model not granted)' }, { name: 'lt-4', reason: 'error (auth-revoked)' }];
+  const payload = basePayload([account('lt-1'), account('lt-2'), account('lt-4')]);
+  const proxy = createServer((req, res) => {
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify(req.url === '/teamclaude/reload' ? { targets: 3, measured: 1, total: 3, unmeasured } : payload));
+  });
+  await new Promise(resolve => proxy.listen(0, '127.0.0.1', resolve));
+  const configPath = join(dir, 'config.json');
+  await writeFile(configPath, JSON.stringify({
+    provider: 'anthropic', proxy: { port: proxy.address().port, apiKey: 'k' }, accounts: [],
+  }));
+  const env = { ...process.env, TEAMCLAUDE_CONFIG: configPath };
+  delete env.TEAMCLAUDE_PROVIDER;
+  const run = (...cliArgs) => new Promise(resolve => {
+    execFile(process.execPath, [entry, ...cliArgs], { env, timeout: 8000 }, (err, stdout, stderr) => resolve({ err, stdout, stderr }));
+  });
+  try {
+    const text = await run('reload');
+    assert.equal(text.err, null, text.stderr);
+    assert.match(text.stdout, /Re-measured 1\/3 account\(s\) — not measured: "lt-2" \(probe 404 \(model not granted\)\), "lt-4" \(error \(auth-revoked\)\)\n/);
+    const json = await run('reload', '--json');
+    assert.equal(json.err, null, json.stderr);
+    assert.deepEqual(JSON.parse(json.stdout), { ok: true, measured: 1, targets: 3, total: 3, unmeasured });
+  } finally {
+    await new Promise(resolve => proxy.close(resolve));
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('status CLI requests the trusted local identity payload', async () => {
   const headers = [];
   const res = await runStatusAgainst(

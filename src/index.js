@@ -38,7 +38,7 @@ import {
   isCodexInvocationId,
   isCodexResponsesPath,
 } from './codex-recovery.js';
-import { TUI, applyTuiAccountMutation, quotaAge } from './tui.js';
+import { TUI, applyTuiAccountMutation, quotaAge, notMeasuredSuffix } from './tui.js';
 import { accountViews, emit, emitDone, enableMachineLogin, errorCode, machine } from './app-json.js';
 import { formatBytes } from './system-metrics.js';
 import { SseFramer, sseErrorEvent, isEventStream } from './sse.js';
@@ -3000,7 +3000,10 @@ async function machineCommand() {
       const data = await res.json().catch(() => null);
       if (res.status === 404) machineFail('reload_unsupported', 'The running server does not support reload.');
       if (!res.ok || data?.targets == null) machineFail('reload_failed', data?.error?.message || `HTTP ${res.status}`);
-      return emit({ ok: true, measured: data.measured, targets: data.targets, total: data.total });
+      return emit({
+        ok: true, measured: data.measured, targets: data.targets, total: data.total,
+        ...(Array.isArray(data.unmeasured) ? { unmeasured: data.unmeasured } : {}),
+      });
     } catch (err) {
       return machineFail('reload_failed', err.message);
     }
@@ -3841,8 +3844,7 @@ async function reloadCommand() {
     process.exit(1);
   }
   const skipped = data.total - data.targets;
-  console.log(`Re-measured ${data.measured}/${data.targets} account(s)`
-    + (data.measured < data.targets ? ' — the rest failed or were skipped' : '')
+  console.log(`Re-measured ${data.measured}/${data.targets} account(s)${notMeasuredSuffix(data)}`
     + (skipped > 0 ? `; ${skipped} busy or errored account(s) skipped (busy ones update from live traffic)` : '')
     + '\n');
   await statusCommand();
