@@ -8,7 +8,7 @@ import net from 'node:net';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
-import { assertSafeProxyConfig, loadOrCreateConfig, loadConfig, atomicConfigUpdate, getConfigPath, getServerStatePath, writeServerState, readServerState, clearServerState, readQuotaCache, writeQuotaCache, writeQuotaCacheSync, removeQuotaTempFilesSync, normalizeTokenRefreshIntervalMs, applyOAuthTokens, createTokenRefreshPersister, findConfigAccount, planOAuthImport, storedCredentialMatches, syncAccountsFromDisk } from './config.js';
+import { assertSafeProxyConfig, loadOrCreateConfig, loadConfig, atomicConfigUpdate, getConfigPath, getServerStatePath, writeServerState, readServerState, clearServerState, readQuotaCache, writeQuotaCache, writeQuotaCacheSync, removeQuotaTempFilesSync, normalizeTokenRefreshIntervalMs, applyOAuthTokens, createTokenRefreshPersister, findConfigAccount, planOAuthImport, storedCredentialMatches, syncAccountsFromDisk, teeConsoleToEventLog } from './config.js';
 import { AccountManager } from './account-manager.js';
 import { createProxyServer, isOriginFormTarget, keyMatches } from './server.js';
 import { applyLocalByokKey, applyRemoteByokKey, matchByokSurface, normalizeByokConfig } from './byok.js';
@@ -446,6 +446,10 @@ async function superviseServerCommand() {
     process.exitCode = 1;
     return;
   }
+  // Activity log `<config>.events.log`: this supervisor's lines, the signal that stops it and how it exits.
+  const supervisorEvent = teeConsoleToEventLog('supervisor');
+  supervisorEvent(`[TeamClaude] Supervisor started (port ${port})`);
+  process.on('exit', code => supervisorEvent(`[TeamClaude] Supervisor exit ${code}`));
 
   let maxPublicRequests = publicRequestCapacity(config);
   const maxRequestBytes = Number.isFinite(config.maxRequestBytes) && config.maxRequestBytes > 0
@@ -1683,11 +1687,14 @@ async function superviseServerCommand() {
       healthTimer = setInterval(checkWorkerHealth, workerHealthIntervalMs);
       healthTimer.unref?.();
     });
-    process.once('SIGINT', () => requestShutdown());
-    process.once('SIGTERM', () => requestShutdown());
-    // `hc kill` (the launchd restart) hangs up first; without this the supervisor died on the spot, leaving the
-    // state file and cutting its clients. (`reload` signals the worker, never the supervisor.)
-    process.once('SIGHUP', () => requestShutdown());
+    for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+      // `hc kill` (the launchd restart) hangs up first; without SIGHUP the supervisor died on the spot, leaving the
+      // state file and cutting its clients. (`reload` signals the worker, never the supervisor.)
+      process.once(signal, () => {
+        supervisorEvent(`[TeamClaude] Supervisor received ${signal}; stopping`);
+        requestShutdown();
+      });
+    }
   });
 
   await clearServerState();
@@ -1696,6 +1703,9 @@ async function superviseServerCommand() {
 
 async function proxyWorkerCommand() {
   const config = await loadOrCreateConfig();
+  // Activity log `<config>.events.log` (teed again once the TUI takes the console).
+  const workerEvent = teeConsoleToEventLog('worker');
+  process.on('exit', code => workerEvent(`[TeamClaude] Worker exit ${code}`));
   config.lifecycleId = process.env[LIFECYCLE_ID_ENV] || null;
   // Normalize by the FULL codex-mode signal (subcommand OR inherited env, see
   // isCodexMode): createProxyServer keys on config.provider, and a supervised
@@ -2048,6 +2058,7 @@ async function proxyWorkerCommand() {
     }
     if (tui) {
       tui.start();
+      teeConsoleToEventLog('worker'); // the activity pane's console goes to the events log too
       console.log(`Listening on port ${port} with ${accounts.length} account(s)`);
       console.log(`[TeamClaude] Continuity mode: ${config.continuityMode ? 'on' : 'OFF — fleet-wide exhaustion surfaces 429s to clients'}`);
     } else {

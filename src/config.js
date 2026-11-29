@@ -1,8 +1,9 @@
 import { readFile, readdir, mkdir, rmdir, rm, open, rename, link } from 'node:fs/promises';
-import { mkdirSync, openSync, writeSync, fsyncSync, closeSync, renameSync, rmSync, readdirSync } from 'node:fs';
+import { mkdirSync, openSync, writeSync, fsyncSync, closeSync, renameSync, rmSync, readdirSync, appendFileSync, statSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { homedir } from 'node:os';
 import { randomBytes } from 'node:crypto';
+import { format } from 'node:util';
 import { importCredentials, normalizeExpiresAt } from './oauth.js';
 import { importCodexCredentials } from './codex.js';
 import { normalizeSubscriptionCancellation } from './subscription.js';
@@ -334,6 +335,83 @@ export async function clearServerState() {
 // blank dashboard. Unlike the server-state file this survives exit on purpose.
 export function getQuotaCachePath() {
   return getConfigPath().replace(/\.json$/, '') + '.quota.json';
+}
+
+// ── server activity log (`<config>.events.log`) ─────────────
+
+/**
+ * The server's activity lines (switches, upstream errors, probe failures, the
+ * supervisor's worker restarts and the signal that stopped it) outlive the
+ * screen they scroll off: the supervisor and the worker append every console
+ * line here, stamped. Past EVENT_LOG_MAX_BYTES the file becomes `.1` (the one
+ * old copy kept) and starts again.
+ */
+export function getEventLogPath() {
+  return getConfigPath().replace(/\.json$/, '') + '.events.log';
+}
+
+const EVENT_LOG_MAX_BYTES = 5 * 1024 * 1024;
+const REDACTED = '[redacted]';
+// Same bar as the --log-to dumps (credential headers never written): a
+// token-shaped string, or the value of a credential field, never lands here.
+const SECRET_PATTERNS = [
+  [/((?:^|[^\w-])(?:access_token|refresh_token|id_token|accessToken|refreshToken|idToken|apiKey|api_key|client_secret|clientSecret|password)"?\s*[:=]\s*"?)[^"\s,}&]+/g, `$1${REDACTED}`],
+  [/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, `$1 ${REDACTED}`],
+  [/\bsk-[A-Za-z0-9_-]{16,}/g, REDACTED],
+  [/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*/g, REDACTED],
+  [/\bya29\.[A-Za-z0-9._-]+/g, REDACTED],
+  [/(^|[^\w/])1\/\/[A-Za-z0-9_-]{16,}/g, `$1${REDACTED}`],
+  [/\bGOCSPX-[A-Za-z0-9_-]+/g, REDACTED],
+  [/\btc-[A-Za-z0-9_-]{24,}/g, REDACTED],
+];
+
+export function redactLogLine(text) {
+  let out = String(text);
+  for (const [pattern, replacement] of SECRET_PATTERNS) out = out.replace(pattern, replacement);
+  return out;
+}
+
+const EVENT_LOG_TEE = Symbol('teamproxy.eventLog');
+
+/**
+ * Tee console.log/error/warn into the events log as `<ISO time> <role>[pid] <line>`
+ * (newlines folded to ⏎, credentials redacted). Call it again right after the
+ * TUI takes over the console (it redirects into its activity pane): the TUI's
+ * function is teed then, and the one it restores on stop still is. A console
+ * function already teed is left alone. A failed write (full disk, read-only
+ * folder) is dropped and never reaches the caller.
+ */
+export function teeConsoleToEventLog(role, { path = getEventLogPath(), maxBytes = EVENT_LOG_MAX_BYTES } = {}) {
+  let size = null;
+  const append = message => {
+    if (!String(message).trim()) return; // a blank banner line says nothing
+    try {
+      const line = `${new Date().toISOString()} ${role}[${process.pid}] ${redactLogLine(message).replace(/^[\r\n]+|[\r\n]+$/g, '').replace(/[\r\n]+/g, ' ⏎ ')}\n`;
+      const bytes = Buffer.byteLength(line);
+      if (size == null) { try { size = statSync(path).size; } catch { size = 0; } }
+      if (size + bytes > maxBytes) {
+        // The other process (supervisor / worker) appends too: rotate only on the real size.
+        try { size = statSync(path).size; } catch { size = 0; }
+        if (size > 0 && size + bytes > maxBytes) {
+          renameSync(path, `${path}.1`);
+          size = 0;
+        }
+      }
+      appendFileSync(path, line, { mode: 0o600 });
+      size += bytes;
+    } catch { /* the log is best-effort */ }
+  };
+  for (const name of ['log', 'error', 'warn']) {
+    const inner = console[name];
+    if (inner?.[EVENT_LOG_TEE]) continue;
+    const teed = (...args) => {
+      append(format(...args));
+      return inner.apply(console, args);
+    };
+    teed[EVENT_LOG_TEE] = true;
+    console[name] = teed;
+  }
+  return append;
 }
 
 export async function readQuotaCache() {
