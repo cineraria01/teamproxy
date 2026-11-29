@@ -36,7 +36,6 @@ Day-to-day operation of this fork's three pools is in the
 | [subscription-and-agent-session-recovery](runbooks/subscription-and-agent-session-recovery.md) | An account shows `usable:false`, or a qjc-agent session refuses to start, before concluding that the subscription is the cause |
 | [codex-provider-session-recovery](runbooks/codex-provider-session-recovery.md) | A running Codex TUI did not pick up the proxy provider, or a TeamCodex-launched Codex process exited and the exact session has to be resumed without the recent-session picker |
 | [main-worker-codex-session-recovery](runbooks/main-worker-codex-session-recovery.md) | An SSH `Broken pipe` between the main cmux and a worker's Codex dropped surfaces back to a shell, and the original conversation must be restored in its original tab |
-| [cmux-renderer-session-recovery](runbooks/cmux-renderer-session-recovery.md) | The cmux renderer or a surface/PTY mapping misbehaves and you need non-destructive diagnosis that never kills a live session |
 
 ## Conventions
 
