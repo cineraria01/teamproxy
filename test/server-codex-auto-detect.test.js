@@ -41,13 +41,13 @@ async function startAutoDetectHarness(extraConfig = {}, accountOverrides = {}, o
       token.hits++;
       token.onHit?.();
       if (token.status === 200) {
-        return Promise.resolve(new globalThis.Response(JSON.stringify({
+        return Promise.resolve(new Response(JSON.stringify({
           access_token: `fresh-access-${token.hits}`,
           refresh_token: 'fresh-refresh',
           expires_in: 3600,
         }), { status: 200, headers: { 'content-type': 'application/json' } }));
       }
-      return Promise.resolve(new globalThis.Response(
+      return Promise.resolve(new Response(
         JSON.stringify({ error: token.invalidGrant ? 'invalid_grant' : 'server_error' }),
         { status: token.status, headers: { 'content-type': 'application/json' } },
       ));
