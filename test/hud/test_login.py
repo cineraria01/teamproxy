@@ -107,5 +107,61 @@ print('REGISTERED_TEST_ACCOUNT', flush=True)
     print('PASS: login CLI, callback HTTP, account completion, no callback echo')
 
 
+def check_device_auth_returns_to_the_proxy() -> None:
+    """`teamcodex login --device-auth` typed in a terminal: the wrapper sends a terminal `login` to the
+    launcher, so the launcher must call `teamcodex login` with input closed (as the paste path does),
+    or the wrapper sees a terminal again and calls the launcher again, without end."""
+    import importlib.util
+    import pty
+    import select
+    spec = importlib.util.spec_from_file_location(
+        'install_teamcodex', Path(__file__).resolve().parents[2] / 'scripts/install_teamcodex.py')
+    installer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(installer)
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        log = root / 'calls.log'
+        wrapper = root / 'teamcodex'
+        # The installed wrapper's route; past it, the proxy (here: one line). A test-only stop ends a loop.
+        wrapper.write_text('#!/bin/sh\n'
+                           f'LAUNCHER={str(HUD / "launcher.py")!r}\n'
+                           f'LOG={str(log)!r}\n'
+                           'echo "wrapper $*" >> "$LOG"\n'
+                           '[ "$(wc -l < "$LOG")" -gt 5 ] && { echo LOOPED; exit 99; }\n'
+                           + installer.LAUNCHER_ROUTE +
+                           'echo "PROXY_LOGIN $*"\n')
+        wrapper.chmod(0o755)
+        env = {**os.environ, 'PATH': str(root) + os.pathsep + os.environ['PATH']}
+        env.pop('HC_TERMINAL_ID', None)
+        primary, secondary = pty.openpty()
+        process = subprocess.Popen([str(wrapper), 'login', '--device-auth'], env=env,
+                                   stdin=secondary, stdout=secondary, stderr=secondary, close_fds=True)
+        os.close(secondary)
+        output = b''
+        try:
+            while True:
+                ready, _, _ = select.select([primary], [], [], 10)
+                if not ready:
+                    raise AssertionError('device-auth login did not finish: ' + output.decode(errors='replace'))
+                try:
+                    chunk = os.read(primary, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                output += chunk
+        finally:
+            code = process.wait(timeout=10)
+            os.close(primary)
+        text = output.decode(errors='replace')
+        calls = log.read_text().splitlines()
+        assert 'LOOPED' not in text, f'the launcher called itself back: {calls}'
+        assert code == 0, text
+        assert 'PROXY_LOGIN login --device-auth' in text, text
+        assert calls == ['wrapper login --device-auth', 'wrapper login --device-auth'], calls
+    print('PASS: device-auth login goes launcher → proxy once, no loop')
+
+
 if __name__ == '__main__':
     check()
+    check_device_auth_returns_to_the_proxy()

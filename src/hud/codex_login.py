@@ -75,7 +75,9 @@ def login(arguments: list[str]) -> int:
               'The callback is hidden while typing. Ctrl-C cancels login.')
         return 0
     if '--device-auth' in arguments:
-        return subprocess.call([proxy, 'login', *arguments])
+        # Input closed, like the paste path below: the wrapper sends a terminal `login` to this launcher,
+        # so a terminal stdin would bring the call straight back here. Device auth reads no input.
+        return subprocess.call([proxy, 'login', *arguments], stdin=subprocess.DEVNULL)
     terminal = termios.tcgetattr(sys.stdin) if sys.stdin.isatty() else None
     if terminal is not None:
         hidden = termios.tcgetattr(sys.stdin)
