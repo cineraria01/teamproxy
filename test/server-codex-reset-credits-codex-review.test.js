@@ -6,6 +6,7 @@ import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
 import { codexResetCreditEligibility } from '../src/codex-reset-credits.js';
 import { waitUntil } from './helpers/wait.js';
+import { listen } from './helpers/ports.js';
 
 // Cross-model (Codex) adversarial review, 2026-09-05: the reset-credit ledger
 // must survive a crash between the consume POST and the next periodic quota
@@ -14,10 +15,6 @@ import { waitUntil } from './helpers/wait.js';
 // redemption; the loopback fence must ignore forwarded-for style headers.
 
 const HOUR = 60 * 60 * 1000;
-
-function listen(server, host = '127.0.0.1') {
-  return new Promise(resolve => server.listen(0, host, () => resolve(server.address().port)));
-}
 
 function closeServer(server) {
   if (!server?.listening) return Promise.resolve();

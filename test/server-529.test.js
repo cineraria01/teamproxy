@@ -3,10 +3,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
-
-function listen(server) {
-  return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
-}
+import { listen } from './helpers/ports.js';
 
 function startProxy(am, upstreamPort, overrides = {}) {
   return createProxyServer(am, {

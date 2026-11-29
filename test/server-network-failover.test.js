@@ -3,16 +3,13 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
+import { listen } from './helpers/ports.js';
 
 // Pre-stream transient network errors (fetch failed / ECONNRESET) used to
 // destroy the client connection outright — surfacing as "Response stalled
 // mid-stream" in Claude Code — even though the request body is still buffered
 // and another account's connection path may be perfectly healthy (2026-07-14).
 // They must fail over across accounts like a 5xx instead.
-
-function listen(server) {
-  return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
-}
 
 function makeAccounts(n) {
   return Array.from({ length: n }, (_, i) => ({

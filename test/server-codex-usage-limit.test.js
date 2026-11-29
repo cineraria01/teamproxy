@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
+import { listen } from './helpers/ports.js';
 
 // Codex-mode fail-fast on fleet-wide quota exhaustion (2026-09-04 incident):
 // when every pooled ChatGPT account is out of its WEEKLY window, waiting for
@@ -12,10 +13,6 @@ import { createProxyServer } from '../src/server.js';
 // resets_at in unix SECONDS, plan_type from the pool).
 
 const HOUR = 60 * 60 * 1000;
-
-function listen(server) {
-  return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
-}
 
 function closeServer(server) {
   if (!server?.listening) return Promise.resolve();

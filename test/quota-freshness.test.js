@@ -11,6 +11,7 @@ import { TUI, quotaAge } from '../src/tui.js';
 import { accountViews } from '../src/app-json.js';
 import { eventually } from './helpers/wait.js';
 import { freezeDate } from './helpers/clock.js';
+import { listen } from './helpers/ports.js';
 
 const MIN = 60_000;
 const HOUR = 60 * MIN;
@@ -39,10 +40,6 @@ function measuredManager(n, { maxConcurrent = 3, reevalMs = 0 } = {}) {
 }
 
 const makeOld = (am, i, ms) => { am.accounts[i].quota.updatedAt = Date.now() - ms; };
-
-function listen(server) {
-  return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
-}
 
 const waitFor = cond => eventually(cond);
 

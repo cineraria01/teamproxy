@@ -9,6 +9,7 @@ import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
 import { SseFramer } from '../src/sse.js';
 import { requestEnds, slowLogFlush } from './helpers/request-end.js';
+import { listen } from './helpers/ports.js';
 
 // An upstream SSE connection that dies MID-STREAM used to end the client's
 // response silently truncated (or destroyed) — Claude Code surfaces that as
@@ -16,10 +17,6 @@ import { requestEnds, slowLogFlush } from './helpers/request-end.js';
 // retrying. With streamRecovery (default on, anthropic mode) the proxy relays
 // whole SSE events only and converts an abnormal end into a well-formed
 // retryable `overloaded_error` event, so the client retries by itself.
-
-function listen(server) {
-  return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
-}
 
 function makeAccounts(n) {
   return Array.from({ length: n }, (_, i) => ({

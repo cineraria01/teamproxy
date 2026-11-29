@@ -199,10 +199,7 @@ test('new external credentials (updateAccountTokens) heal ANY error cause', asyn
 
 import http from 'node:http';
 import { createProxyServer } from '../src/server.js';
-
-function listen(server) {
-  return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
-}
+import { listen } from './helpers/ports.js';
 
 async function run401RaceScenario(parkedTokenStillValid) {
   const am = new AccountManager([

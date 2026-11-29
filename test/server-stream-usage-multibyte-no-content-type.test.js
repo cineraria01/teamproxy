@@ -4,6 +4,7 @@ import http from 'node:http';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
+import { listen } from './helpers/ports.js';
 
 // The exact 2026-09-08 incident combination, end to end:
 //   1. the Codex backend omits Content-Type on a successful Responses SSE
@@ -17,10 +18,6 @@ const COMPLETED = Buffer.from(
   + 'data: {"type":"response.completed","response":{"id":"r1","status":"completed",'
   + '"usage":{"input_tokens":21,"output_tokens":7,"total_tokens":28}}}\n\n',
 );
-
-function listen(server) {
-  return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
-}
 
 function close(server) {
   if (!server?.listening) return Promise.resolve();

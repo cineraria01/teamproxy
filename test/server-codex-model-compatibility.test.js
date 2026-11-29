@@ -8,13 +8,10 @@ import { join } from 'node:path';
 import { AccountManager } from '../src/account-manager.js';
 import { createDefaultConfig } from '../src/config.js';
 import { createProxyServer } from '../src/server.js';
+import { listen } from './helpers/ports.js';
 
 const SOL = 'gpt-5.6-sol';
 const TERRA = 'gpt-5.6-terra';
-
-function listen(server) {
-  return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
-}
 
 function close(server) {
   if (!server?.listening) return Promise.resolve();

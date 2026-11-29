@@ -16,12 +16,9 @@ import {
   resolveGrokBin,
   rewriteGrokIdentityHeaders,
 } from '../src/grok.js';
+import { listen } from './helpers/ports.js';
 
 const jwt = payload => `header.${Buffer.from(JSON.stringify(payload)).toString('base64url')}.signature`;
-
-function listen(server) {
-  return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
-}
 
 /** Fake auth.x.ai: device code + token endpoint. `answers` is the queue of token-endpoint replies. */
 async function fakeAuth(answers, device = {}) {

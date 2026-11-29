@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
+import { listen } from './helpers/ports.js';
 
 const MEASURED = {
   'anthropic-ratelimit-unified-5h-utilization': '0.1',
@@ -10,10 +11,6 @@ const MEASURED = {
   'anthropic-ratelimit-unified-7d-utilization': '0.1',
   'anthropic-ratelimit-unified-7d-reset': String(Math.floor((Date.now() + 86400_000) / 1000)),
 };
-
-function listen(server) {
-  return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
-}
 
 function closeServer(server) {
   if (!server?.listening) return Promise.resolve();

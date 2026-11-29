@@ -15,6 +15,7 @@ import http from 'node:http';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
 import { eventually } from './helpers/wait.js';
+import { listen } from './helpers/ports.js';
 
 const MIN = 60_000;
 const HOUR = 60 * MIN;
@@ -35,9 +36,6 @@ const oi = u => ({
   'anthropic-ratelimit-unified-7d_oi-reset': String(RESET_7D),
 });
 
-function listen(server) {
-  return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
-}
 const waitFor = cond => eventually(cond);
 const settle = ms => new Promise(r => setTimeout(r, ms));
 

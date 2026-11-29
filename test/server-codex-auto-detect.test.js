@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
+import { listen } from './helpers/ports.js';
 
 // Automatic subscription-termination detection (no operator declaration):
 // the codex usage poll doubles as a credential health check. Only HTTP 401/403
@@ -10,10 +11,6 @@ import { createProxyServer } from '../src/server.js';
 // forced refresh + confirm re-poll, and a confirmed failure parks the account.
 // A later valid usage poll success heals the accounts THIS feature parked
 // (and subscription-ended ones) — never a request-path park.
-
-function listen(server) {
-  return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
-}
 
 function closeServer(server) {
   if (!server?.listening) return Promise.resolve();
