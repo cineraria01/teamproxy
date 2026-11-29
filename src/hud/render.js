@@ -1014,12 +1014,21 @@ function runStatusJson(env) {
 export async function loadClaudeStatus({ env = process.env, now = Date.now() } = {}) {
   const cachePath = statusCachePath(env);
   const ttl = Number.parseFloat(env.TC_SL_CACHE_TTL ?? '15');
-  const cached = readOwnJson(cachePath, (Number.isFinite(ttl) ? ttl : 15) * 1000);
-  if (validStatus(cached)) return cached;
-  let data = null;
+  const ttlMs = (Number.isFinite(ttl) ? ttl : 15) * 1000;
   const remote = remoteStatusUrl(env);
-  if (remote) {
-    try { data = await fetchRemoteStatus(remote, env.ANTHROPIC_API_KEY); } catch { data = null; }
+  // A remote pool's table is cached with its origin: another session of this user on another pool never draws it.
+  const cached = readOwnJson(cachePath, ttlMs);
+  if (validStatus(cached) && (cached.statusSource ?? null) === (remote?.origin ?? null)) return cached;
+  let data = null;
+  // A remote that just failed is left alone for one cache period: each try may cost its whole deadline.
+  const failedPath = `${cachePath}.remote-failed`;
+  if (remote && readOwnJson(failedPath, ttlMs)?.origin !== remote.origin) {
+    try {
+      data = { ...await fetchRemoteStatus(remote, env.ANTHROPIC_API_KEY), statusSource: remote.origin };
+    } catch {
+      data = null;
+      writePrivate(failedPath, JSON.stringify({ origin: remote.origin }));
+    }
   }
   if (!data) {
     try {

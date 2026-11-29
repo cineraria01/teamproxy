@@ -150,12 +150,36 @@ export function taskXml(pool, { user, L, restartCount = 9999 }) {
 }
 
 /**
- * The Claude Code statusLine command: double quotes, which cmd.exe and Git Bash read alike (the OMC HUD's shape),
- * the script with forward slashes. null when a path holds a character either shell would expand (% $ `) or a quote.
+ * The Claude Code statusLine command: double-quoted paths with forward slashes, which Git Bash (what Claude Code
+ * runs status lines with on Windows; its /statusline guidance: no backslashes) and cmd.exe read alike. null when a
+ * path holds a character either shell would expand (% $ `) or a quote.
  */
 export function statusLineCmd(node, dir) {
-  const script = join(dir, 'statusline-wrapper.mjs').replaceAll('\\', '/');
-  return /["%$`]/.test(node + script) ? null : `"${node}" "${script}"`;
+  const [program, script] = [node, join(dir, 'statusline-wrapper.mjs')].map(p => p.replaceAll('\\', '/'));
+  return /["%$`]/.test(program + script) ? null : `"${program}" "${script}"`;
+}
+
+/** git.exe paths on PATH (where.exe), [] when none. */
+function whereGit() {
+  const r = spawnSync('where.exe', ['git'], { encoding: 'utf8' });
+  return r.status === 0 ? r.stdout.split(/\r?\n/).map(l => l.trim()).filter(Boolean) : [];
+}
+
+/**
+ * Git Bash, the shell Claude Code runs status lines with on Windows: CLAUDE_CODE_GIT_BASH_PATH (Claude Code's own
+ * override), else bin\bash.exe of the Git install a git.exe on PATH belongs to (Git\cmd\git.exe, Git\mingw64\bin\git.exe).
+ * null when none exists.
+ */
+export function findGitBash({ env = process.env, gits = whereGit(), exists = existsSync } = {}) {
+  const given = env.CLAUDE_CODE_GIT_BASH_PATH;
+  if (given && exists(given)) return given;
+  for (const git of gits) {
+    for (const up of [['..'], ['..', '..']]) {
+      const bash = resolve(dirname(git), ...up, 'bin', 'bash.exe');
+      if (exists(bash)) return bash;
+    }
+  }
+  return null;
 }
 
 /**
@@ -165,7 +189,7 @@ export function statusLineCmd(node, dir) {
  * wrapper; ours never saved there), settings.json's statusLine on our wrapper (backup settings.json.bak-<when>, the
  * rest of the file kept). Nothing is written when settings.json cannot be read. Returns notes for the summary.
  */
-export function installClaudeStatusLine({ root, dir, node, dryRun = false, when, say }) {
+export function installClaudeStatusLine({ root, dir, node, dryRun = false, when, say, gitBash = () => findGitBash() }) {
   const settingsPath = join(dir, 'settings.json');
   const configPath = join(dir, 'teamclaude-statusline-config.json');
   const command = statusLineCmd(node, dir);
@@ -185,9 +209,19 @@ export function installClaudeStatusLine({ root, dir, node, dryRun = false, when,
   const dry = dryRun ? '(dry-run) ' : '';
   if (!dryRun) mkdirSync(dir, { recursive: true });
 
+  // The commit's bytes, the ones `update` compares against: Git for Windows checks a clone out with CRLF by default
+  // (core.autocrlf=true), and a CRLF copy would read as a hand edit there forever (audit atp9v60 #1).
+  const head = spawnSync('git', ['-C', root, 'rev-parse', '--verify', '-q', 'HEAD^{commit}'], { encoding: 'utf8' });
+  const sha = head.status === 0 ? head.stdout.trim() : '';
+  const blob = from => {
+    const r = sha ? spawnSync('git', ['-C', root, 'cat-file', 'blob', `${sha}:${from}`], { encoding: 'buffer' }) : null;
+    return r?.status === 0 ? r.stdout : null;
+  };
+  let fromTree = false; // not a clone (or a file the commit lacks): the working tree, and no installed-sha mark
   const copied = [];
   for (const [name, [from]] of Object.entries(STATUSLINE_ASSETS)) {
-    const bytes = readFileSync(join(root, from));
+    let bytes = blob(from);
+    if (!bytes) { bytes = readFileSync(join(root, from)); fromTree = true; }
     const path = join(dir, name);
     let old = null;
     try { old = readFileSync(path); } catch { /* new */ }
@@ -197,12 +231,11 @@ export function installClaudeStatusLine({ root, dir, node, dryRun = false, when,
     if (old) renameSync(path, `${path}.bak-install-${when}`);
     writeFileSync(path, bytes);
   }
-  const head = spawnSync('git', ['-C', root, 'rev-parse', 'HEAD'], { encoding: 'utf8' });
-  const sha = head.status === 0 ? head.stdout.trim() : '';
+  // The mark claims every copy is that commit's (src/update.js syncStatusline reads it so).
   const shaPath = join(dir, 'teamclaude-statusline-installed-sha');
   let shaOld = null;
   try { shaOld = readFileSync(shaPath, 'utf8'); } catch { /* none */ }
-  if (/^[0-9a-f]{40}$/.test(sha) && shaOld !== `${sha}\n` && !dryRun) writeFileSync(shaPath, `${sha}\n`);
+  if (/^[0-9a-f]{40}$/.test(sha) && !fromTree && shaOld !== `${sha}\n` && !dryRun) writeFileSync(shaPath, `${sha}\n`);
 
   let config = {};
   try { config = JSON.parse(readFileSync(configPath, 'utf8')); } catch { config = {}; }
@@ -215,6 +248,15 @@ export function installClaudeStatusLine({ root, dir, node, dryRun = false, when,
     say(`Claude 상태 줄: ${dry}원래 상태 줄을 남김(우리 표보다 먼저 나옴)`);
   } else if (!('previousStatusLine' in config) || isOurStatusLine(commandOf(config.previousStatusLine), dir)) {
     config.previousStatusLine = null;
+  }
+  // The earlier command was written for Claude Code's Git Bash: the wrapper runs it there (data, so the wrapper — the
+  // same file on every platform — has no Windows branch). Without one it gets the wrapper's own shell (cmd.exe).
+  const notes = [];
+  const bash = gitBash();
+  if (bash) config.previousStatusLineShell = bash;
+  else {
+    delete config.previousStatusLineShell;
+    if (config.previousStatusLine) notes.push('Git Bash를 찾지 못해 원래 상태 줄을 cmd.exe로 돌립니다 — bash 문법(~, $변수, 홑따옴표)이면 안 나올 수 있습니다. Git for Windows를 깔거나 CLAUDE_CODE_GIT_BASH_PATH를 둔 뒤 설치기를 다시 실행하세요');
   }
   if ((JSON.stringify(config) !== loaded || !existsSync(configPath)) && !dryRun) {
     writeFileSync(`${configPath}.tmp-${process.pid}`, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
@@ -232,7 +274,7 @@ export function installClaudeStatusLine({ root, dir, node, dryRun = false, when,
     }
   }
   say(`Claude 상태 줄: ${dry}파일 ${copied.length ? copied.join(', ') : '그대로'}, settings.json ${settingsLine} (${dir})`);
-  return [];
+  return notes;
 }
 
 function stamp() {
@@ -414,7 +456,8 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
 
   // The account table in Claude Code's own status line, local or remote pool (CLAUDE_DIR as install.sh and update read it).
   if (opts.pools.includes('claude')) {
-    notes.push(...installClaudeStatusLine({ root: ROOT, dir: env.CLAUDE_DIR || join(home, '.claude'), node, dryRun: opts.dryRun, when, say }));
+    notes.push(...installClaudeStatusLine({ root: ROOT, dir: env.CLAUDE_DIR || join(home, '.claude'), node, dryRun: opts.dryRun, when, say,
+      gitBash: () => findGitBash({ env }) }));
   }
 
   if (opts.start && !opts.dryRun) {

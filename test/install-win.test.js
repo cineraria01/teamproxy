@@ -9,8 +9,9 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { cmdPath, serverCmd, statusLineCmd, taskXml, wrapperCmd } from '../scripts/install-win.mjs';
+import { cmdPath, findGitBash, serverCmd, statusLineCmd, taskXml, wrapperCmd } from '../scripts/install-win.mjs';
 import { STATUSLINE_ASSETS } from '../src/update.js';
+import { shellWords } from '../src/hud/render.js';
 import { CLOSED_PORT } from './helpers/ports.js';
 
 const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
@@ -219,8 +220,9 @@ test('status line: install.sh\'s files in %USERPROFILE%\\.claude, statusLine on 
   writeFileSync(join(claudeDir(), 'settings.json'), original);
   const r = await install(['--pools', 'claude', '--no-start']);
   assert.equal(r.code, 0, r.out);
+  // The commit's bytes (what `update` compares against), not the working tree's.
   for (const [name, [from]] of Object.entries(STATUSLINE_ASSETS)) {
-    assert.deepEqual(readFileSync(join(claudeDir(), name)), readFileSync(join(ROOT, from)), name);
+    assert.deepEqual(readFileSync(join(claudeDir(), name)), spawnSync('git', ['-C', ROOT, 'cat-file', 'blob', `HEAD:${from}`]).stdout, name);
   }
   const settings = JSON.parse(readFileSync(join(claudeDir(), 'settings.json'), 'utf8'));
   assert.equal(settings.model, 'opus');
@@ -274,9 +276,43 @@ test('status line: no Claude folder yet → made with only our statusLine; --rem
   assert.equal(backups().length, 1);
 });
 
+test('status line: the earlier status line runs in Claude Code\'s Git Bash — its path recorded as data for the wrapper', async () => {
+  // Claude Code on Windows runs statusLine commands with Git Bash (its /statusline guidance: "the command is executed
+  // through Git Bash"), so the earlier command is bash syntax; cmd.exe would break ~, $VAR and single quotes.
+  mkdirSync(claudeDir(), { recursive: true });
+  writeFileSync(join(claudeDir(), 'settings.json'), JSON.stringify({ statusLine: { type: 'command', command: 'bash ~/x.sh' } }));
+  const bash = join(t.dir, 'Git', 'bin', 'bash.exe');
+  mkdirSync(join(t.dir, 'Git', 'bin'), { recursive: true });
+  writeFileSync(bash, '');
+  const r = await install(['--pools', 'claude', '--no-start'], { CLAUDE_CODE_GIT_BASH_PATH: bash });
+  assert.equal(r.code, 0, r.out);
+  assert.equal(slConfig().previousStatusLineShell, bash);
+  assert.equal(slConfig().previousStatusLine.command, 'bash ~/x.sh');
+  // No Git Bash found: nothing recorded (the wrapper's own shell), and the summary says the earlier line may not run.
+  const none = await install(['--pools', 'claude', '--no-start'], { CLAUDE_CODE_GIT_BASH_PATH: join(t.dir, 'missing.exe') });
+  assert.equal(none.code, 0, none.out);
+  assert.equal('previousStatusLineShell' in slConfig(), false);
+  assert.match(none.out, /Git Bash를 찾지 못해/);
+});
+
+test('Git Bash lookup: CLAUDE_CODE_GIT_BASH_PATH, then bin\\bash.exe beside the Git install of git.exe', () => {
+  const root = join(t.dir, 'Git');
+  for (const d of ['cmd', 'bin', join('mingw64', 'bin')]) mkdirSync(join(root, d), { recursive: true });
+  const bash = join(root, 'bin', 'bash.exe');
+  writeFileSync(bash, '');
+  const exists = p => existsSync(p);
+  assert.equal(findGitBash({ env: { CLAUDE_CODE_GIT_BASH_PATH: bash }, gits: [], exists }), bash);
+  assert.equal(findGitBash({ env: {}, gits: [join(root, 'cmd', 'git.exe')], exists }), bash);
+  assert.equal(findGitBash({ env: {}, gits: [join(root, 'mingw64', 'bin', 'git.exe')], exists }), bash);
+  assert.equal(findGitBash({ env: { CLAUDE_CODE_GIT_BASH_PATH: join(root, 'nope.exe') }, gits: [join(t.dir, 'elsewhere', 'git.exe')], exists }), null);
+});
+
 test('status line command: double quotes cmd.exe and Git Bash read alike, the script with forward slashes; no unsafe path', () => {
   assert.equal(statusLineCmd('C:\\Program Files\\nodejs\\node.exe', 'C:\\Users\\me\\.claude'),
-    '"C:\\Program Files\\nodejs\\node.exe" "C:/Users/me/.claude/statusline-wrapper.mjs"');
+    '"C:/Program Files/nodejs/node.exe" "C:/Users/me/.claude/statusline-wrapper.mjs"');
+  // Git Bash reads it as the same two words (no backslash for it to eat): what isOurStatusLine reads too.
+  assert.deepEqual(shellWords(statusLineCmd('C:\\Program Files\\nodejs\\node.exe', 'C:\\Users\\me\\.claude')),
+    ['C:/Program Files/nodejs/node.exe', 'C:/Users/me/.claude/statusline-wrapper.mjs']);
   for (const bad of ['C:\\100%\\node.exe', 'C:\\a"b\\node.exe', 'C:\\$x\\node.exe', 'C:\\`x\\node.exe']) {
     assert.equal(statusLineCmd(bad, 'C:\\Users\\me\\.claude'), null, bad);
   }

@@ -52,9 +52,12 @@ async function main() {
   const ours = await loadOurs();
   // Without our module the "ours" check is gone; the WRAPPED mark still stops a command that reaches us again.
   if (typeof command === 'string' && command.trim() && !ours?.render.isOurStatusLine(command, base)) {
-    // The platform shell: /bin/sh -c <command> on macOS/Linux, cmd.exe /d /s /c on Windows (no /bin/sh there).
+    // The shell the installer recorded (scripts/install-win.mjs: Git Bash, which Claude Code runs status lines with on
+    // Windows), else the platform shell: /bin/sh -c <command> on macOS/Linux.
+    const shell = typeof config.previousStatusLineShell === 'string' && config.previousStatusLineShell
+      ? config.previousStatusLineShell : true;
     const result = spawnSync(command, {
-      shell: true, input: payload, env: { ...process.env, [WRAPPED]: '1' }, stdio: ['pipe', 'pipe', 'ignore'],
+      shell, input: payload, env: { ...process.env, [WRAPPED]: '1' }, stdio: ['pipe', 'pipe', 'ignore'],
       maxBuffer: 16 * 1024 * 1024, windowsHide: true,
     });
     const out = result.stdout?.toString() ?? '';

@@ -4,7 +4,7 @@
 import { test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -205,6 +205,23 @@ test('the status line scripts/install-win.mjs puts in place: update brings its f
     assert.equal(readFileSync(join(claude, 'settings.json'), 'utf8'), settings, 'the Windows command is ours: left as it is');
     assert.equal(readFileSync(join(claude, 'teamclaude-statusline-installed-sha'), 'utf8').trim(), v2);
     assert.equal(syncStatusline({ gitDir: repo, commit: v2, dryRun: false, say: () => {} }).result, 'up_to_date');
+
+    // Git for Windows' default (core.autocrlf=true) checks the clone out with CRLF: the installer copies the commit's
+    // bytes, which update compares against, so nothing reads as a hand edit (audit atp9v60 #1).
+    const crlf = join(t.dir, 'sl-crlf');
+    git(t.dir, 'clone', '-q', '-c', 'core.autocrlf=true', repo, crlf);
+    assert.match(readFileSync(join(crlf, 'statusline/statusline-wrapper.mjs'), 'utf8'), /\r\n/, 'the checkout is CRLF');
+    const crlfDir = join(t.dir, 'home2', '.claude');
+    process.env.CLAUDE_DIR = crlfDir;
+    assert.deepEqual(installClaudeStatusLine({ root: crlf, dir: crlfDir, node: process.execPath, when: '20261130-000001', say: () => {} }), []);
+    assert.equal(readFileSync(join(crlfDir, 'teamclaude-render.mjs'), 'utf8'), readFileSync(join(repo, 'src/hud/render.js'), 'utf8'));
+    const head = git(crlf, 'rev-parse', 'HEAD');
+    const synced = syncStatusline({ gitDir: crlf, commit: head, dryRun: false, say: l => said.push(l) });
+    assert.equal(synced.result, 'up_to_date', said.join('\n'));
+    assert.equal(synced.local, undefined, 'no copy reads as a hand edit');
+    // Installing again over what update wrote changes nothing (no .bak-install-*).
+    installClaudeStatusLine({ root: crlf, dir: crlfDir, node: process.execPath, when: '20261130-000002', say: () => {} });
+    assert.ok(!readdirSync(crlfDir).some(n => n.includes('.bak-install-')));
   } finally {
     if (before === undefined) delete process.env.CLAUDE_DIR; else process.env.CLAUDE_DIR = before;
   }

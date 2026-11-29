@@ -48,9 +48,12 @@ node "$env:USERPROFILE\src\teamproxy\scripts\install-win.mjs" --pools all      #
 
 teamclaude를 깔면(로컬·원격 풀 모두) **Claude Code 상태 줄의 계정 표**도 깐다 — 맥·리눅스 `statusline/install.sh`와 같은 규칙·같은
 파일 이름이라 `update`가 새 판으로 맞춘다: `%USERPROFILE%\.claude`(또는 `CLAUDE_DIR`)에 `statusline-wrapper.mjs`·
-`statusline-teamclaude.mjs`·`teamclaude-render.mjs` 등을 복사하고, `settings.json`의 `statusLine`을
-`"<node.exe>" "C:/Users/<나>/.claude/statusline-wrapper.mjs"`(cmd·Git Bash 둘 다 읽는 꼴)로 건다. 원래 상태 줄(예: OMC HUD)은
-`teamclaude-statusline-config.json`의 `previousStatusLine`에 남아 우리 표보다 먼저 나오고, 바뀐 `settings.json`은
+`statusline-teamclaude.mjs`·`teamclaude-render.mjs` 등을 클론의 커밋 내용 그대로(`core.autocrlf=true`의 CRLF 작업 트리가 아니라)
+복사하고, `settings.json`의 `statusLine`을 `"C:/Program Files/nodejs/node.exe" "C:/Users/<나>/.claude/statusline-wrapper.mjs"`(슬래시
+경로 — Claude Code가 상태 줄을 돌리는 Git Bash와 cmd가 같이 읽는 꼴)로 건다. 원래 상태 줄(예: OMC HUD)은
+`teamclaude-statusline-config.json`의 `previousStatusLine`에 남아 우리 표보다 먼저 나오고, Claude Code처럼 Git Bash로 돈다
+(`CLAUDE_CODE_GIT_BASH_PATH`, 없으면 `git.exe` 옆 `..\bin\bash.exe`를 `previousStatusLineShell`에 적음 — 못 찾으면 cmd로 돌고 「주의」).
+바뀐 `settings.json`은
 `settings.json.bak-<시각>`으로 백업한다. 다시 돌리면 그대로다. 깨진 `settings.json`은 건드리지 않고 「주의」만 낸다.
 상태 줄은 Claude Code가 실제로 보내는 풀을 읽는다: `ANTHROPIC_BASE_URL`이 다른 기계 주소면(원격 풀 모드 `teamclaude` 실행) 그 풀의
 `/teamproxy/status`, 아니면 이 PC의 로컬 풀.
