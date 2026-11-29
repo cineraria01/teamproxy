@@ -87,6 +87,10 @@ import {
 import { createCursorOpenAI, cursorPoolProblem, isCursorOpenAIPath, stripCursorLane } from './cursor-openai.js';
 import { HUD_HTML, buildTeamproxyStatus, isServeRequest, isTeamproxyPath, parsePriority, tiedWith } from './remote.js';
 
+// "Failed authentication for this request": parked, or it refused the request
+// (`refused`: account → dispatch time). The HTTP/1.1 path and the cursor h2
+// path judge "every account failed authentication" with this one predicate.
+const failedAuthFor = refused => account => account.status === 'error' || refused.has(account);
 
 const HOP_BY_HOP_HEADERS = new Set([
   'host', 'connection', 'keep-alive', 'transfer-encoding',
@@ -1363,7 +1367,10 @@ export function createProxyServer(accountManager, config, hooks = {}) {
       if (!account) {
         // This request's own parks, or logins that were all expired/parked before it (not "out of usage").
         const poolAuth = cursorPoolProblem(accountManager.accounts);
-        if (authRefused.size && !accountManager.anyUsable(tried) && !accountManager.anyCapped(tried)) {
+        // Only when every account this stream tried refused it or is parked: a
+        // refusal plus a lost upstream is a reach problem (below), not a login one.
+        if (authRefused.size && [...tried].every(failedAuthFor(authRefused))
+          && !accountManager.anyUsable(tried) && !accountManager.anyCapped(tried)) {
           accountManager.noteAuthUnaccepted(authRefused);
           return deadEnd('unauthenticated', 'TeamCursor: every account failed authentication. Sign in again (teamcursor login).', 60);
         }
@@ -3990,7 +3997,7 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
   // Both fleet-wide "everyone failed auth" checks below must see that, or a
   // request nobody will authenticate falls into the continuity capacity wait
   // (and finally a 429) instead of surfacing its 401 promptly.
-  const authFailedForRequest = a => a.status === 'error' || ctx.auth401.has(a);
+  const authFailedForRequest = failedAuthFor(ctx.auth401);
   const fleetModelQuarantined = () => {
     const candidates = accountManager.accounts.filter(candidate =>
       candidate.enabled !== false

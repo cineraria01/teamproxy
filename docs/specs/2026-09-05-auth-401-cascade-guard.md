@@ -69,7 +69,9 @@ MEDIUM follow-up below).
 The cursor h2 path uses the same methods. It now walks every account on a
 refusal (bounded by `tried`) instead of passing the second refusal through, so
 a third account can accept and make the evidence; with none left the dead end
-answers `unauthenticated`.
+answers `unauthenticated` "every account failed authentication" only when every
+account the stream tried refused it or is parked (one refusal and one lost
+upstream says "could not reach").
 
 ## Measured (2026-11-29)
 

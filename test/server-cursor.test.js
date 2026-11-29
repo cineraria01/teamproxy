@@ -543,6 +543,32 @@ test('every attempt ended without a byte: the dead end says the upstream answere
   }
 });
 
+// Follow-up (audit atp8nzm, low 3): "every account failed authentication" only when every account the stream
+// tried refused it or is parked — one refusal and one lost upstream is a reach problem.
+test('one account refused (unauthenticated), the other could not be reached: the dead end says "could not reach"', async () => {
+  const agent = await agentUpstream((call, stream) => {
+    stream.on('error', () => {});
+    if (agent.calls.length === 1) {
+      stream.respond({ ':status': 200, 'content-type': 'application/connect+proto' });
+      stream.end(connectErrorFrame('unauthenticated', 'bad token'));
+    } else {
+      setTimeout(() => stream.close(http2.constants.NGHTTP2_INTERNAL_ERROR), 10);
+    }
+    return true;
+  });
+  const { manager, proxy, h2 } = await cursorProxy([cursorAccount('a'), cursorAccount('b')], { agent: agent.url });
+  try {
+    const result = await runStream(h2);
+    const end = JSON.parse(result.body.subarray(5).toString()).error;
+    assert.equal(agent.calls.length, 2, 'both accounts tried');
+    assert.equal(end.code, 'unavailable');
+    assert.match(end.message, /could not reach/);
+    assert.deepEqual(manager.accounts.map(a => a.status), ['active', 'active']);
+  } finally {
+    await closeAll(proxy.cursorH2, proxy, agent.server);
+  }
+});
+
 // Found while adding the OpenAI surface (2026-10-25): with every login expired or parked before the request,
 // both dead ends answered resource_exhausted ("pool exhausted"), so cursor-agent told the user to wait for usage
 // instead of signing in again.
