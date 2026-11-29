@@ -532,8 +532,9 @@ function blobId(data) {
 
 // ── Claude status line ──────────────────────────────────────
 
-// The copies statusline/install.sh puts in the Claude config dir: installed name → [repository path, install.sh's mode].
-const STATUSLINE_ASSETS = {
+// The copies statusline/install.sh (and scripts/install-win.mjs) put in the Claude config dir: installed name →
+// [repository path, install.sh's mode].
+export const STATUSLINE_ASSETS = {
   'teamclaude-render.mjs': ['src/hud/render.js', 0o644],
   'statusline-teamclaude.mjs': ['statusline/statusline-teamclaude.mjs', 0o755],
   'statusline-wrapper.mjs': ['statusline/statusline-wrapper.mjs', 0o755],

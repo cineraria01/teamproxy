@@ -12,6 +12,8 @@ trap 'rm -rf "$TEST_DIR"' EXIT
 export TC_SL_CACHE_FILE="$TEST_DIR/statusline-cache.json"
 export TEAMCLAUDE_CONFIG="$TEST_DIR/no-proxy.json"
 printf '%s\n' '{"proxy":{"port":9}}' > "$TEAMCLAUDE_CONFIG"
+# Run from a Claude Code session on another machine's pool, the status line would read that remote pool first.
+unset ANTHROPIC_BASE_URL ANTHROPIC_API_KEY
 export NO_COLOR=1
 export NO_RELOAD_PATCH=1
 

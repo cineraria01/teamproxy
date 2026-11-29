@@ -8,7 +8,7 @@ const assert = (await import('node:assert/strict')).default;
 const http = (await import('node:http')).default;
 const { spawn } = await import('node:child_process');
 const { chmodSync, existsSync, mkdtempSync, readFileSync, statSync, symlinkSync, writeFileSync } = await import('node:fs');
-const { tmpdir } = await import('node:os');
+const { networkInterfaces, tmpdir } = await import('node:os');
 const { join } = await import('node:path');
 const { fileURLToPath } = await import('node:url');
 const R = await import('../src/hud/render.js');
@@ -342,6 +342,161 @@ test('the status line program: reads the proxy, writes a private cache (0600), t
   }
 });
 
+// ── a remote pool (tp-claude-statusline-everywhere): Claude Code's own ANTHROPIC_BASE_URL + ANTHROPIC_API_KEY ──
+
+test('remote target: only a non-loopback http(s) address with a printable key; the status lives at its origin', () => {
+  const key = 'remote-key-0123456789';
+  const at = (base, k = key) => R.remoteStatusUrl({ ANTHROPIC_BASE_URL: base, ANTHROPIC_API_KEY: k })?.href ?? null;
+  assert.equal(at('https://pool.example.ts.net:8456'), 'https://pool.example.ts.net:8456/teamproxy/status');
+  assert.equal(at('https://pool.example.ts.net:8456/byok/'), 'https://pool.example.ts.net:8456/teamproxy/status');
+  assert.equal(at('http://100.64.0.9:3456'), 'http://100.64.0.9:3456/teamproxy/status');
+  for (const local of ['http://127.0.0.1:3456', 'http://localhost:3456', 'http://LOCALHOST.:3456', 'http://127.1:3456',
+    'http://127.9.8.7', 'http://[::1]:3456', 'http://[::ffff:127.0.0.1]:3456', 'http://0.0.0.0:3456', 'http://a.localhost']) {
+    assert.equal(at(local), null, local);
+  }
+  for (const bad of ['', 'pool.example.ts.net', 'ftp://pool.example.ts.net', 'https://u:p@pool.example.ts.net', undefined]) {
+    assert.equal(at(bad), null, String(bad));
+  }
+  assert.equal(at('https://pool.example.ts.net', ''), null, 'no key');
+  assert.equal(R.remoteStatusUrl({ ANTHROPIC_BASE_URL: 'https://pool.example.ts.net' }), null, 'no key');
+  assert.equal(at('https://pool.example.ts.net', 'bad\nkey'), null, 'a key no header can carry');
+  assert.equal(R.remoteStatusUrl({}), null);
+});
+
+/** An IPv4 address of this machine that is not loopback: a "remote" pool the tests can still serve. */
+function outsideAddress() {
+  for (const list of Object.values(networkInterfaces())) {
+    for (const a of list ?? []) if (a.family === 'IPv4' && !a.internal) return a.address;
+  }
+  assert.fail('this machine has no non-loopback IPv4 address for the remote-pool tests');
+}
+
+const REMOTE_KEY = 'remote-key-0123456789abcdef';
+const remoteStatus = { pool: 'claude', accounts: [
+  { n: 1, name: 'lt-1', enabled: true, active: false, state: 'ready', session: { pct: 10, resetsAt: null }, weekly: { pct: 20, resetsAt: null } },
+  { n: 2, name: 'lt-2', enabled: true, active: true, state: 'busy', session: { pct: 30, resetsAt: null }, weekly: { pct: 40, resetsAt: null } },
+] };
+
+/** A fake pool on `host`; `answer(req, res)` replies. Records each request's method, path and key. */
+async function fakePool(host, answer) {
+  const seen = [];
+  const server = http.createServer((req, res) => {
+    seen.push({ method: req.method, url: req.url, key: req.headers['x-api-key'] });
+    answer(req, res);
+  });
+  await new Promise(resolve => server.listen(0, host, resolve));
+  const name = host.includes(':') ? `[${host}]` : host;
+  return { server, seen, base: `http://${name}:${server.address().port}`, close: () => { server.closeAllConnections(); server.close(); } };
+}
+
+function remoteEnv(dir, base, extra = {}) {
+  writeFileSync(join(dir, 'down.json'), JSON.stringify({ proxy: { port: 9 } }));
+  return { TEAMCLAUDE_CONFIG: join(dir, 'down.json'), TC_SL_CACHE_FILE: join(dir, 'cache.json'), TC_SL_CACHE_TTL: '0',
+    PATH: '/usr/bin:/bin', ANTHROPIC_BASE_URL: base, ANTHROPIC_API_KEY: REMOTE_KEY, ...extra };
+}
+
+test('remote pool: no local proxy, Claude Code on a non-loopback pool address with a key → the table from its /teamproxy/status', async () => {
+  const pool = await fakePool(outsideAddress(), (req, res) => {
+    if (req.url !== '/teamproxy/status' || req.headers['x-api-key'] !== REMOTE_KEY) { res.writeHead(401); res.end(); return; }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(remoteStatus));
+  });
+  try {
+    const dir = mkdtempSync(join(tmpdir(), 'tp-sl-remote-'));
+    const out = await runStatusLine('{"model":{"display_name":"Opus 5.5"}}', remoteEnv(dir, pool.base));
+    assert.equal(out.code, 0, out.stderr);
+    const rows = out.stdout.trimEnd().split('\n');
+    assert.equal(rows[0], 'Opus 5.5');
+    assert.match(rows[1], /^ {5}FLEET/);
+    assert.ok(rows.some(r => /^> 2\. lt-2 /.test(r)), out.stdout);
+    assert.deepEqual(pool.seen, [{ method: 'GET', url: '/teamproxy/status', key: REMOTE_KEY }]);
+    assert.ok(!readFileSync(join(dir, 'cache.json'), 'utf8').includes(REMOTE_KEY), 'the key is never cached');
+  } finally {
+    pool.close();
+  }
+});
+
+test('remote pool: no key, a loopback address, a redirect, a slow, huge, failing or non-status answer → no table, quietly and in time', async () => {
+  const host = outsideAddress();
+  const elsewhere = await fakePool(host, (req, res) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(remoteStatus)); });
+  const answers = {
+    redirect: (req, res) => { res.writeHead(302, { location: `${elsewhere.base}/teamproxy/status` }); res.end(); },
+    slow: () => { /* never answers */ },
+    huge: (req, res) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ ...remoteStatus, pad: 'x'.repeat(2 * 1024 * 1024) })); },
+    error: (req, res) => { res.writeHead(500); res.end('{"error":"x"}'); },
+    garbage: (req, res) => { res.writeHead(200); res.end('<html>'); },
+    shape: (req, res) => { res.writeHead(200); res.end('{"pool":"claude","accounts":null}'); },
+  };
+  const pools = {};
+  try {
+    for (const [name, answer] of Object.entries(answers)) pools[name] = await fakePool(host, answer);
+    const loopback = await fakePool('127.0.0.1', (req, res) => { res.writeHead(200); res.end(JSON.stringify(remoteStatus)); });
+    pools.loopback = loopback;
+    const cases = [
+      ['no key', elsewhere.base, { ANTHROPIC_API_KEY: '' }],
+      ['loopback', loopback.base, {}],
+      ...Object.keys(answers).map(name => [name, pools[name].base, {}]),
+    ];
+    for (const [name, base, extra] of cases) {
+      const dir = mkdtempSync(join(tmpdir(), 'tp-sl-remote-'));
+      const started = Date.now();
+      const out = await runStatusLine('{}', remoteEnv(dir, base, extra));
+      const took = Date.now() - started;
+      assert.equal(out.code, 0, `${name}: ${out.stderr}`);
+      assert.equal(out.stdout, 'teamclaude not installed\n', name);
+      assert.equal(out.stderr, '', name);
+      assert.ok(took < 6000, `${name}: ${took} ms`);
+    }
+    assert.equal(elsewhere.seen.length, 0, 'no key: nothing asked; a redirect is never followed');
+    assert.equal(loopback.seen.length, 0, 'a loopback base is the local pool, already read');
+  } finally {
+    elsewhere.close();
+    for (const p of Object.values(pools)) p.close();
+  }
+});
+
+test('remote pool: read before a running local pool (mini-m6-3·4: an empty local pool, Claude Code on the remote one); loopback or none keeps the local', async () => {
+  let remoteUp = true;
+  const remote = await fakePool(outsideAddress(), (req, res) => {
+    if (!remoteUp) { res.writeHead(503); res.end(); return; }
+    res.writeHead(200); res.end(JSON.stringify(remoteStatus));
+  });
+  // The local pool with no account, as it stays up on mini-m6-3·4.
+  let localAccounts = [];
+  const local = await fakePool('127.0.0.1', (req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ currentAccount: localAccounts[0]?.name ?? null, accounts: localAccounts }));
+  });
+  try {
+    const dir = mkdtempSync(join(tmpdir(), 'tp-sl-remote-'));
+    writeFileSync(join(dir, 'up.json'), JSON.stringify({ proxy: { port: Number(new URL(local.base).port) } }));
+    const env = { ...remoteEnv(dir, remote.base), TEAMCLAUDE_CONFIG: join(dir, 'up.json') };
+    const out = await runStatusLine('{}', env);
+    assert.equal(out.code, 0, out.stderr);
+    assert.ok(out.stdout.split('\n').some(r => /^> 2\. lt-2 /.test(r)), out.stdout);
+    assert.equal(remote.seen.length, 1);
+    assert.equal(local.seen.length, 0, 'the local pool is not the one Claude Code sends to');
+    // The remote not answering: the order before it (local pool, then `teamclaude status --json`).
+    remoteUp = false;
+    localAccounts = [{ name: 'here', quota: { unified5h: 0.5 } }];
+    const fallback = await runStatusLine('{}', env);
+    assert.match(fallback.stdout, /> 1\. here /);
+    assert.equal(local.seen.length, 1);
+    // Claude Code on the local pool (loopback base, or none): the local table, the remote never asked.
+    remoteUp = true;
+    const asked = remote.seen.length;
+    for (const extra of [{ ANTHROPIC_BASE_URL: local.base }, { ANTHROPIC_BASE_URL: '' }]) {
+      const mine = await runStatusLine('{}', { ...env, ...extra });
+      assert.match(mine.stdout, /> 1\. here /);
+    }
+    assert.equal(remote.seen.length, asked);
+    assert.equal(local.seen.length, 3);
+  } finally {
+    remote.close();
+    local.close();
+  }
+});
+
 test('the whole table: pin, columns, +1 off, row gap, stale rows, colors', () => {
   const two = { currentAccount: 'two@example.com', accounts: [{ name: 'one@example.com', quota: {} }, { name: 'two@example.com', quota: {} }] };
   let rows = lines(two, { session: { model: { display_name: 'Fable 5' } }, env: { ...plainEnv, TEAMCLAUDE_STATUSLINE_INDEX: '1' } });
@@ -465,6 +620,26 @@ test('wrapper: the command\'s program (or the script after node) under shell quo
   assert.equal(commandScript('/h/.claude/statusline-wrapper.py'), '/h/.claude/statusline-wrapper.py');
   assert.equal(commandScript('echo hi'), 'echo');
   assert.equal(commandScript(''), null);
+});
+
+test('wrapper: the preserved status line runs through the platform shell (cmd.exe on Windows), with the session JSON and the mark', async () => {
+  // Node's `shell: true` is /bin/sh -c <command> here (the same call as before) and cmd.exe /d /s /c on Windows, where
+  // a hard-coded /bin/sh does not exist (chw2372, 2026-11-30).
+  const source = readFileSync(join(ROOT, 'statusline/statusline-wrapper.mjs'), 'utf8');
+  assert.match(source, /spawnSync\(command, \{[^}]*shell: true/);
+  assert.doesNotMatch(source, /['"]\/bin\/sh['"]/);
+  const dir = mkdtempSync(join(tmpdir(), 'tp-sl-wrap-'));
+  for (const [from, to] of [['statusline/statusline-wrapper.mjs', 'statusline-wrapper.mjs'],
+    ['statusline/statusline-teamclaude.mjs', 'statusline-teamclaude.mjs'], ['src/hud/render.js', 'teamclaude-render.mjs']]) {
+    writeFileSync(join(dir, to), readFileSync(join(ROOT, from)));
+  }
+  writeFileSync(join(dir, 'teamclaude-statusline-config.json'), JSON.stringify({ previousStatusLine: { type: 'command',
+    command: `printf 'got:'; cat; printf ' mark=%s\\n\\n' "$TEAMCLAUDE_STATUSLINE_WRAPPED"; exit 3` } }));
+  writeFileSync(join(dir, 'down.json'), JSON.stringify({ proxy: { port: 9 } }));
+  const out = await runStatusLine('{"model":{"display_name":"Fable 5"}}', { TEAMCLAUDE_CONFIG: join(dir, 'down.json'),
+    TC_SL_CACHE_FILE: join(dir, 'c.json'), PATH: '/usr/bin:/bin' }, join(dir, 'statusline-wrapper.mjs'));
+  assert.equal(out.code, 0, out.stderr);
+  assert.equal(out.stdout, 'got:{"model":{"display_name":"Fable 5"}} mark=1\nFable 5 │ teamclaude not installed\n');
 });
 
 test('wrapper: the preserved status line first, ours once even when the preserved one reaches the wrapper again', async () => {

@@ -3,13 +3,14 @@
 // (test/helpers/fake-schtasks.mjs) under node --test only; a temp USERPROFILE/LOCALAPPDATA. No real task, no pool.
 import { test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import http from 'node:http';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { cmdPath, serverCmd, taskXml, wrapperCmd } from '../scripts/install-win.mjs';
+import { cmdPath, serverCmd, statusLineCmd, taskXml, wrapperCmd } from '../scripts/install-win.mjs';
+import { STATUSLINE_ASSETS } from '../src/update.js';
 import { CLOSED_PORT } from './helpers/ports.js';
 
 const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
@@ -25,7 +26,9 @@ beforeEach(() => {
   const fake = join(dir, 'schtasks');
   mkdirSync(join(fake, 'tasks'), { recursive: true });
   mkdirSync(home, { recursive: true });
-  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('TEAMCLAUDE_') && !k.startsWith('TEAMPROXY_')));
+  // CLAUDE_DIR would point the status-line step at a real Claude folder.
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('TEAMCLAUDE_') && !k.startsWith('TEAMPROXY_')
+    && k !== 'CLAUDE_DIR'));
   Object.assign(env, {
     USERPROFILE: home, HOME: home, LOCALAPPDATA: local, USERDOMAIN: 'PC', USERNAME: 'me',
     Path: `${join(home, '.local', 'bin')};C:\\Windows`, NODE_TEST_CONTEXT: process.env.NODE_TEST_CONTEXT || 'child-v8',
@@ -195,11 +198,88 @@ test('a Windows that refuses RestartOnFailure 9999 gets 255, and a rerun keeps i
 test('--dry-run writes nothing; bad arguments and non-Windows are refused', async () => {
   const dry = await install(['--pools', 'all', '--dry-run']);
   assert.equal(dry.code, 0, dry.out);
-  assert.ok(!existsSync(t.bin) && !existsSync(t.tp) && !existsSync(join(t.home, '.config')));
+  assert.ok(!existsSync(t.bin) && !existsSync(t.tp) && !existsSync(join(t.home, '.config')) && !existsSync(join(t.home, '.claude')));
   assert.ok(!calls().some(c => c[0] === '/Create' || c[0] === '/Run'));
   assert.equal((await install(['--pools', 'claude,nope'])).code, 1);
   assert.equal((await install(['--token-file', 'x'])).code, 1);
   assert.equal((await install([], { TEAMPROXY_APP_PLATFORM: 'linux' })).code, 2);
+});
+
+// ── the Claude Code status line (tp-claude-statusline-everywhere): install.sh's files, rules and names ──
+
+const claudeDir = () => join(t.home, '.claude');
+const backups = () => readdirSync(claudeDir()).filter(n => n.startsWith('settings.json.bak-')).sort();
+const slConfig = () => JSON.parse(readFileSync(join(claudeDir(), 'teamclaude-statusline-config.json'), 'utf8'));
+
+test('status line: install.sh\'s files in %USERPROFILE%\\.claude, statusLine on our wrapper, the earlier one kept, run first, backed up', async () => {
+  mkdirSync(claudeDir(), { recursive: true });
+  // The OMC HUD that was chw2372's only status line (its real shape is node + a script; here a printf).
+  const earlier = { type: 'command', command: 'printf OMC', padding: 0 };
+  const original = `${JSON.stringify({ model: 'opus', env: { X: '1' }, statusLine: earlier }, null, 2)}\n`;
+  writeFileSync(join(claudeDir(), 'settings.json'), original);
+  const r = await install(['--pools', 'claude', '--no-start']);
+  assert.equal(r.code, 0, r.out);
+  for (const [name, [from]] of Object.entries(STATUSLINE_ASSETS)) {
+    assert.deepEqual(readFileSync(join(claudeDir(), name)), readFileSync(join(ROOT, from)), name);
+  }
+  const settings = JSON.parse(readFileSync(join(claudeDir(), 'settings.json'), 'utf8'));
+  assert.equal(settings.model, 'opus');
+  assert.deepEqual(settings.env, { X: '1' });
+  const command = statusLineCmd(process.execPath, claudeDir());
+  assert.deepEqual(settings.statusLine, { type: 'command', command, refreshInterval: 30 });
+  assert.equal(backups().length, 1);
+  assert.equal(readFileSync(join(claudeDir(), backups()[0]), 'utf8'), original);
+  assert.deepEqual(slConfig().previousStatusLine, earlier);
+  const head = spawnSync('git', ['-C', ROOT, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).stdout.trim();
+  assert.equal(readFileSync(join(claudeDir(), 'teamclaude-statusline-installed-sha'), 'utf8').trim(), head);
+  assert.match(r.out, /상태 줄/);
+
+  // The registered command draws (as a shell reads it): the earlier status line first, then ours (no pool here).
+  writeFileSync(join(t.dir, 'down.json'), JSON.stringify({ proxy: { port: 9 } }));
+  const drawn = spawnSync(command, { shell: true, input: '{}', encoding: 'utf8', env: { PATH: '/usr/bin:/bin', HOME: t.home,
+    NO_COLOR: '1', TEAMCLAUDE_CONFIG: join(t.dir, 'down.json'), TC_SL_CACHE_FILE: join(t.dir, 'cache.json') } });
+  assert.equal(drawn.status, 0, drawn.stderr);
+  assert.equal(drawn.stdout, 'OMC\nteamclaude not installed\n');
+
+  // Again: nothing changes — no second backup, ours never saved as the earlier one.
+  const again = await install(['--pools', 'claude', '--no-start']);
+  assert.equal(again.code, 0, again.out);
+  assert.equal(backups().length, 1);
+  assert.deepEqual(slConfig().previousStatusLine, earlier);
+  assert.deepEqual(JSON.parse(readFileSync(join(claudeDir(), 'settings.json'), 'utf8')), settings);
+  assert.ok(!readdirSync(claudeDir()).some(n => n.includes('.bak-install-')), 'the copies were already current');
+});
+
+test('status line: no Claude folder yet → made with only our statusLine; --remote installs it too; a broken settings.json is left alone', async () => {
+  const token = join(t.dir, 'token.txt');
+  writeFileSync(token, 'tp-remote-token-abcdefghijklmnop\n');
+  const r = await install(['--remote', 'https://pool.example.ts.net:8456', '--token-file', token, '--no-check', '--no-start']);
+  assert.equal(r.code, 0, r.out);
+  assert.deepEqual(JSON.parse(readFileSync(join(claudeDir(), 'settings.json'), 'utf8')),
+    { statusLine: { type: 'command', command: statusLineCmd(process.execPath, claudeDir()), refreshInterval: 30 } });
+  assert.equal(slConfig().previousStatusLine, null);
+  assert.deepEqual(backups(), []);
+
+  writeFileSync(join(claudeDir(), 'settings.json'), '{"statusLine": ');
+  const broken = await install(['--pools', 'claude', '--no-start']);
+  assert.equal(broken.code, 0, broken.out);
+  assert.equal(readFileSync(join(claudeDir(), 'settings.json'), 'utf8'), '{"statusLine": ');
+  assert.match(broken.out, /settings\.json을 JSON으로 읽지 못해/);
+  assert.deepEqual(backups(), []);
+
+  // Notepad's BOM is read through (the rest of the file kept).
+  writeFileSync(join(claudeDir(), 'settings.json'), '\ufeff{"model": "opus"}\n');
+  assert.equal((await install(['--pools', 'claude', '--no-start'])).code, 0);
+  assert.equal(JSON.parse(readFileSync(join(claudeDir(), 'settings.json'), 'utf8')).model, 'opus');
+  assert.equal(backups().length, 1);
+});
+
+test('status line command: double quotes cmd.exe and Git Bash read alike, the script with forward slashes; no unsafe path', () => {
+  assert.equal(statusLineCmd('C:\\Program Files\\nodejs\\node.exe', 'C:\\Users\\me\\.claude'),
+    '"C:\\Program Files\\nodejs\\node.exe" "C:/Users/me/.claude/statusline-wrapper.mjs"');
+  for (const bad of ['C:\\100%\\node.exe', 'C:\\a"b\\node.exe', 'C:\\$x\\node.exe', 'C:\\`x\\node.exe']) {
+    assert.equal(statusLineCmd(bad, 'C:\\Users\\me\\.claude'), null, bad);
+  }
 });
 
 test('template builders: %USERPROFILE%/%LOCALAPPDATA% spelling, ASCII-only .cmd, claude has no prefix', () => {

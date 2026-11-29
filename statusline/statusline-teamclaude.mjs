@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // Claude Code status line for the TeamClaude multi-account proxy.
 //
-// Reads the Claude Code session JSON on stdin, reads the running proxy's /teamclaude/status (cached briefly; an
-// older build or a remote pool in client mode falls back to `teamclaude status --json`) and prints the model line
+// Reads the Claude Code session JSON on stdin, reads the status of the pool Claude Code sends to (cached briefly: a
+// remote pool's /teamproxy/status when ANTHROPIC_BASE_URL is another machine's, else the running proxy's
+// /teamclaude/status, else `teamclaude status --json`; render.js loadClaudeStatus) and prints the model line
 // plus the account table the account footer shows: a pooled FLEET row, then one row per account in the proxy's
 // selection order with plan and status columns, 5h / 7d / 7d-model (Fable) gauges and the subscription end.
 // The table itself is drawn by teamclaude-render.mjs (src/hud/render.js in the repository), the one copy the

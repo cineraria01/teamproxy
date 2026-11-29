@@ -11,7 +11,7 @@
 // a task as team<pool>.task.bak-install-<stamp>.xml. Existing configs (accounts) are never modified.
 // Windows only (2026-11-18 user: "맥이랑 윈도우 코드 섞이면 안된다"): macOS/Linux use scripts/install.py and INSTALL-ALL.
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -19,6 +19,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const src = file => import(pathToFileURL(join(ROOT, 'src', file)).href);
 const { POOLS, decodeSchtasksOutput, schtasks, taskExists } = await src('win32.js');
+const { isOurStatusLine } = await src('hud/render.js');
+const { STATUSLINE_ASSETS } = await src('update.js');
 // Same default bundle as INSTALL-ALL (§1 teamcodex, §1-2 teamclaude); agy·grok·cursor are opt-in there too.
 const DEFAULT_POOLS = ['claude', 'codex'];
 const USAGE = 'Usage: node scripts\\install-win.mjs [--pools claude,codex,agy,grok,cursor|all] '
@@ -145,6 +147,92 @@ export function taskXml(pool, { user, L, restartCount = 9999 }) {
 </Task>
 `;
   return Buffer.from(`﻿${text.replace(/\n/g, '\r\n')}`, 'utf16le');
+}
+
+/**
+ * The Claude Code statusLine command: double quotes, which cmd.exe and Git Bash read alike (the OMC HUD's shape),
+ * the script with forward slashes. null when a path holds a character either shell would expand (% $ `) or a quote.
+ */
+export function statusLineCmd(node, dir) {
+  const script = join(dir, 'statusline-wrapper.mjs').replaceAll('\\', '/');
+  return /["%$`]/.test(node + script) ? null : `"${node}" "${script}"`;
+}
+
+/**
+ * The Claude Code status line, by statusline/install.sh's rules and file names (so `<pool> update` keeps it current
+ * through src/update.js syncStatusline): the copies in `dir` (a differing one kept as <file>.bak-install-<when>),
+ * the status line that was there saved as previousStatusLine in teamclaude-statusline-config.json (run first by the
+ * wrapper; ours never saved there), settings.json's statusLine on our wrapper (backup settings.json.bak-<when>, the
+ * rest of the file kept). Nothing is written when settings.json cannot be read. Returns notes for the summary.
+ */
+export function installClaudeStatusLine({ root, dir, node, dryRun = false, when, say }) {
+  const settingsPath = join(dir, 'settings.json');
+  const configPath = join(dir, 'teamclaude-statusline-config.json');
+  const command = statusLineCmd(node, dir);
+  if (!command) return [`Node(${node})나 ${dir} 경로에 % $ \` " 가 있어 Claude 상태 줄을 걸지 않았습니다`];
+  let original = null; let settings = {};
+  try {
+    original = readFileSync(settingsPath, 'utf8');
+    settings = JSON.parse(original.replace(/^﻿/, '')); // Notepad saves a BOM
+  } catch (err) {
+    if (original !== null || err.code !== 'ENOENT') {
+      return [`${settingsPath}을 JSON으로 읽지 못해 Claude 상태 줄을 걸지 않았습니다 — 고친 뒤 설치기를 다시 실행하세요`];
+    }
+  }
+  if (!settings || typeof settings !== 'object' || Array.isArray(settings)) {
+    return [`${settingsPath}이 JSON 객체가 아니라 Claude 상태 줄을 걸지 않았습니다 — 고친 뒤 설치기를 다시 실행하세요`];
+  }
+  const dry = dryRun ? '(dry-run) ' : '';
+  if (!dryRun) mkdirSync(dir, { recursive: true });
+
+  const copied = [];
+  for (const [name, [from]] of Object.entries(STATUSLINE_ASSETS)) {
+    const bytes = readFileSync(join(root, from));
+    const path = join(dir, name);
+    let old = null;
+    try { old = readFileSync(path); } catch { /* new */ }
+    if (old?.equals(bytes)) continue;
+    copied.push(name);
+    if (dryRun) continue;
+    if (old) renameSync(path, `${path}.bak-install-${when}`);
+    writeFileSync(path, bytes);
+  }
+  const head = spawnSync('git', ['-C', root, 'rev-parse', 'HEAD'], { encoding: 'utf8' });
+  const sha = head.status === 0 ? head.stdout.trim() : '';
+  const shaPath = join(dir, 'teamclaude-statusline-installed-sha');
+  let shaOld = null;
+  try { shaOld = readFileSync(shaPath, 'utf8'); } catch { /* none */ }
+  if (/^[0-9a-f]{40}$/.test(sha) && shaOld !== `${sha}\n` && !dryRun) writeFileSync(shaPath, `${sha}\n`);
+
+  let config = {};
+  try { config = JSON.parse(readFileSync(configPath, 'utf8')); } catch { config = {}; }
+  if (!config || typeof config !== 'object' || Array.isArray(config)) config = {};
+  const loaded = JSON.stringify(config);
+  const previous = settings.statusLine;
+  const commandOf = line => (line && typeof line === 'object' ? line.command : null);
+  if (previous !== undefined && previous !== null && !isOurStatusLine(commandOf(previous), dir)) {
+    config.previousStatusLine = previous;
+    say(`Claude 상태 줄: ${dry}원래 상태 줄을 남김(우리 표보다 먼저 나옴)`);
+  } else if (!('previousStatusLine' in config) || isOurStatusLine(commandOf(config.previousStatusLine), dir)) {
+    config.previousStatusLine = null;
+  }
+  if ((JSON.stringify(config) !== loaded || !existsSync(configPath)) && !dryRun) {
+    writeFileSync(`${configPath}.tmp-${process.pid}`, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
+    renameSync(`${configPath}.tmp-${process.pid}`, configPath);
+  }
+
+  settings.statusLine = { type: 'command', command, refreshInterval: 30 };
+  const updated = `${JSON.stringify(settings, null, 2)}\n`;
+  let settingsLine = '그대로';
+  if (updated !== original) {
+    settingsLine = original === null ? '만듦' : `바꿈(전 판 ${settingsPath}.bak-${when})`;
+    if (!dryRun) {
+      if (original !== null) copyFileSync(settingsPath, `${settingsPath}.bak-${when}`);
+      writeFileSync(settingsPath, updated);
+    }
+  }
+  say(`Claude 상태 줄: ${dry}파일 ${copied.length ? copied.join(', ') : '그대로'}, settings.json ${settingsLine} (${dir})`);
+  return [];
 }
 
 function stamp() {
@@ -322,6 +410,11 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     const r = spawnSync(node, args, { stdio: 'inherit', env: { ...env, TEAMCLAUDE_CONFIG: join(home, '.config', POOLS.claude.config) } });
     // Never echo --remote's value: a token pasted there would land on the screen (remote-client.js does the same).
     if (r.status !== 0) throw new Fail(`teamclaude remote use 실패(종료 ${r.status}) — 위 안내대로 고친 뒤 teamclaude remote use <주소> 로 다시`);
+  }
+
+  // The account table in Claude Code's own status line, local or remote pool (CLAUDE_DIR as install.sh and update read it).
+  if (opts.pools.includes('claude')) {
+    notes.push(...installClaudeStatusLine({ root: ROOT, dir: env.CLAUDE_DIR || join(home, '.claude'), node, dryRun: opts.dryRun, when, say }));
   }
 
   if (opts.start && !opts.dryRun) {

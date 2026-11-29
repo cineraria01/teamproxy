@@ -169,3 +169,43 @@ test('updateCommand --json (win32): after the clone moves, the ~/.claude status 
   for (const n of ASSETS) assert.equal(readFileSync(join(claude, n), 'utf8'), `# ${n} v2\n`);
   assert.equal(readFileSync(join(claude, 'teamclaude-statusline-installed-sha'), 'utf8').trim(), v2);
 });
+
+test('the status line scripts/install-win.mjs puts in place: update brings its files to the new commit and keeps the Windows command', async () => {
+  const { installClaudeStatusLine, statusLineCmd } = await import('../scripts/install-win.mjs');
+  const { STATUSLINE_ASSETS, syncStatusline } = await import('../src/update.js');
+  const repo = join(t.dir, 'sl-repo');
+  mkdirSync(repo);
+  git(repo, 'init', '-q');
+  for (const [, [from]] of Object.entries(STATUSLINE_ASSETS)) {
+    mkdirSync(join(repo, from, '..'), { recursive: true });
+    cpSync(fileURLToPath(new URL(`../${from}`, import.meta.url)), join(repo, from));
+  }
+  git(repo, 'add', '-A');
+  git(repo, 'commit', '-q', '-m', 'v1');
+  const v1 = git(repo, 'rev-parse', 'HEAD');
+  const claude = join(t.dir, 'home', '.claude');
+  const said = [];
+  const notes = installClaudeStatusLine({ root: repo, dir: claude, node: process.execPath, dryRun: false, when: '20261130-000000', say: l => said.push(l) });
+  assert.deepEqual(notes, [], said.join('\n'));
+  const settings = readFileSync(join(claude, 'settings.json'), 'utf8');
+  assert.equal(JSON.parse(settings).statusLine.command, statusLineCmd(process.execPath, claude));
+  assert.equal(readFileSync(join(claude, 'teamclaude-statusline-installed-sha'), 'utf8').trim(), v1);
+
+  writeFileSync(join(repo, 'src/hud/render.js'), `${readFileSync(join(repo, 'src/hud/render.js'), 'utf8')}// v2\n`);
+  git(repo, 'commit', '-q', '-am', 'v2');
+  const v2 = git(repo, 'rev-parse', 'HEAD');
+  git(repo, 'update-ref', 'refs/remotes/origin/main', v2);
+  const before = process.env.CLAUDE_DIR;
+  process.env.CLAUDE_DIR = claude;
+  try {
+    const r = syncStatusline({ gitDir: repo, commit: v2, dryRun: false, say: l => said.push(l) });
+    assert.equal(r.result, 'updated', said.join('\n'));
+    assert.deepEqual(r.files, ['teamclaude-render.mjs']);
+    assert.equal(readFileSync(join(claude, 'teamclaude-render.mjs'), 'utf8'), readFileSync(join(repo, 'src/hud/render.js'), 'utf8'));
+    assert.equal(readFileSync(join(claude, 'settings.json'), 'utf8'), settings, 'the Windows command is ours: left as it is');
+    assert.equal(readFileSync(join(claude, 'teamclaude-statusline-installed-sha'), 'utf8').trim(), v2);
+    assert.equal(syncStatusline({ gitDir: repo, commit: v2, dryRun: false, say: () => {} }).result, 'up_to_date');
+  } finally {
+    if (before === undefined) delete process.env.CLAUDE_DIR; else process.env.CLAUDE_DIR = before;
+  }
+});

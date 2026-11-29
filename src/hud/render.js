@@ -844,6 +844,46 @@ export async function fetchStatus(config, defaultPort, { timeout = 2000 } = {}) 
   return data;
 }
 
+// Loopback by its spelling, after URL normalization (127.1 → 127.0.0.1, [::ffff:127.0.0.1] → [::ffff:7f00:1]).
+const LOOPBACK_HOST = /^((.+\.)?localhost\.?|127\.\d+\.\d+\.\d+|0\.0\.0\.0|\[::1?\]|\[::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}\])$/i;
+
+/**
+ * The status address of the pool Claude Code sends to when it is not this machine's: ANTHROPIC_BASE_URL (settings.json
+ * `env`, or client-mode `teamclaude run`; the status line inherits Claude Code's environment) is a non-loopback
+ * http(s) address and ANTHROPIC_API_KEY a key a header can carry. The status lives at that address's origin
+ * (`/teamproxy/status`, src/remote.js). Else null.
+ */
+export function remoteStatusUrl(env = process.env) {
+  const key = env.ANTHROPIC_API_KEY;
+  if (typeof key !== 'string' || !/^[\x21-\x7e]{1,4096}$/.test(key)) return null;
+  let url;
+  try { url = new URL(env.ANTHROPIC_BASE_URL); } catch { return null; }
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || LOOPBACK_HOST.test(url.hostname)) return null;
+  return new URL('/teamproxy/status', url.origin);
+}
+
+/**
+ * GET the remote pool's /teamproxy/status with `key` (the one Claude Code already sends to that host) as
+ * src/remote-client.js reads it: x-api-key, no redirect (it could carry the key elsewhere), one deadline for the whole
+ * answer, at most `limit` bytes. Mapped onto the local shape (fromRemote); throws on anything else.
+ */
+export async function fetchRemoteStatus(url, key, { timeout = 3000, limit = 1_048_576 } = {}) {
+  const res = await fetch(url, { headers: { 'x-api-key': key }, redirect: 'error', signal: AbortSignal.timeout(timeout) });
+  if (!res.ok || !res.body) {
+    await res.body?.cancel().catch(() => {});
+    throw new Error(`status HTTP ${res.status}`);
+  }
+  const chunks = []; let size = 0;
+  for await (const chunk of res.body) {
+    size += chunk.length;
+    if (size > limit) throw new Error('response too large'); // leaving the loop cancels the body
+    chunks.push(chunk);
+  }
+  const data = fromRemote(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+  if (!validStatus(data)) throw new Error('invalid status response');
+  return data;
+}
+
 /** Codex: the subscription end recorded in each account's local ID token, for display only (never for routing). */
 export function addLoginSubscriptions(data, config) {
   const configured = new Map((Array.isArray(config?.accounts) ? config.accounts : [])
@@ -965,9 +1005,11 @@ function runStatusJson(env) {
 }
 
 /**
- * The Claude pool's status for the status line: the cache when fresh (TC_SL_CACHE_TTL, default 15 s), else the
- * running proxy (+ plan profiles), else `teamclaude status --json` (an older build, or a remote pool in client mode).
- * Returns the status, null (down or malformed) or 'missing' (no teamclaude).
+ * The Claude pool's status for the status line: the cache when fresh (TC_SL_CACHE_TTL, default 15 s), else the pool
+ * Claude Code sends to when that is another machine's (remoteStatusUrl: read first, because a machine may keep an
+ * empty local pool running beside it, 2026-11-30), else the running local proxy (+ plan profiles), else
+ * `teamclaude status --json` (an older build, or a remote pool in client mode). A remote that does not answer falls
+ * through to the local order. Returns the status, null (down or malformed) or 'missing' (no teamclaude).
  */
 export async function loadClaudeStatus({ env = process.env, now = Date.now() } = {}) {
   const cachePath = statusCachePath(env);
@@ -975,12 +1017,18 @@ export async function loadClaudeStatus({ env = process.env, now = Date.now() } =
   const cached = readOwnJson(cachePath, (Number.isFinite(ttl) ? ttl : 15) * 1000);
   if (validStatus(cached)) return cached;
   let data = null;
-  try {
-    let config = {};
-    try { config = readJson(poolConfigPath('claude', env)); } catch { /* defaults */ }
-    data = await addProfiles(await fetchStatus(config, 3456, { timeout: 3000 }), config, `${cachePath}.profiles`, { now });
-  } catch {
-    data = null;
+  const remote = remoteStatusUrl(env);
+  if (remote) {
+    try { data = await fetchRemoteStatus(remote, env.ANTHROPIC_API_KEY); } catch { data = null; }
+  }
+  if (!data) {
+    try {
+      let config = {};
+      try { config = readJson(poolConfigPath('claude', env)); } catch { /* defaults */ }
+      data = await addProfiles(await fetchStatus(config, 3456, { timeout: 3000 }), config, `${cachePath}.profiles`, { now });
+    } catch {
+      data = null;
+    }
   }
   if (!data) {
     const run = await runStatusJson(env);

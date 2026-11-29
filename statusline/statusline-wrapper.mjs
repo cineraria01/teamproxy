@@ -52,8 +52,10 @@ async function main() {
   const ours = await loadOurs();
   // Without our module the "ours" check is gone; the WRAPPED mark still stops a command that reaches us again.
   if (typeof command === 'string' && command.trim() && !ours?.render.isOurStatusLine(command, base)) {
-    const result = spawnSync('/bin/sh', ['-c', command], {
-      input: payload, env: { ...process.env, [WRAPPED]: '1' }, stdio: ['pipe', 'pipe', 'ignore'], maxBuffer: 16 * 1024 * 1024,
+    // The platform shell: /bin/sh -c <command> on macOS/Linux, cmd.exe /d /s /c on Windows (no /bin/sh there).
+    const result = spawnSync(command, {
+      shell: true, input: payload, env: { ...process.env, [WRAPPED]: '1' }, stdio: ['pipe', 'pipe', 'ignore'],
+      maxBuffer: 16 * 1024 * 1024, windowsHide: true,
     });
     const out = result.stdout?.toString() ?? '';
     if (out.trim()) outputs.push(out.replace(/[\r\n]+$/, ''));

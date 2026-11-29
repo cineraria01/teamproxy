@@ -45,6 +45,15 @@ node "$env:USERPROFILE\src\teamproxy\scripts\install-win.mjs" --pools all      #
 설정이 원격 풀 모드(`client`)인 teamclaude는 래퍼만 바꾸고 서버·작업을 만들지 않는다. 읽을 수 없는 설정(깨진 JSON·BOM)은 아무것도
 바꾸지 않고 멈춘다. PATH에서 다른 `team<풀>`(예: 옛 npm 전역 `%APPDATA%\npm\teamcodex.cmd`)이 먼저 잡히면 「주의」로 알린다.
 작업의 「실패 시 다시」 9999번을 이 Windows가 받지 않으면 255번으로 만들고 알린다.
+
+teamclaude를 깔면(로컬·원격 풀 모두) **Claude Code 상태 줄의 계정 표**도 깐다 — 맥·리눅스 `statusline/install.sh`와 같은 규칙·같은
+파일 이름이라 `update`가 새 판으로 맞춘다: `%USERPROFILE%\.claude`(또는 `CLAUDE_DIR`)에 `statusline-wrapper.mjs`·
+`statusline-teamclaude.mjs`·`teamclaude-render.mjs` 등을 복사하고, `settings.json`의 `statusLine`을
+`"<node.exe>" "C:/Users/<나>/.claude/statusline-wrapper.mjs"`(cmd·Git Bash 둘 다 읽는 꼴)로 건다. 원래 상태 줄(예: OMC HUD)은
+`teamclaude-statusline-config.json`의 `previousStatusLine`에 남아 우리 표보다 먼저 나오고, 바뀐 `settings.json`은
+`settings.json.bak-<시각>`으로 백업한다. 다시 돌리면 그대로다. 깨진 `settings.json`은 건드리지 않고 「주의」만 낸다.
+상태 줄은 Claude Code가 실제로 보내는 풀을 읽는다: `ANTHROPIC_BASE_URL`이 다른 기계 주소면(원격 풀 모드 `teamclaude` 실행) 그 풀의
+`/teamproxy/status`, 아니면 이 PC의 로컬 풀.
 `%USERPROFILE%\.local\bin`이 PATH에 없으면 넣는 명령을 알려 준다(Claude Code 네이티브 설치가 보통 넣어 둔다).
 
 ### 1-1. 래퍼 규칙 (맥 sh 래퍼와 같은 뜻)
@@ -128,7 +137,7 @@ schtasks /Create /TN teamcodex /XML "$env:LOCALAPPDATA\teamproxy\teamcodex.task.
 
 ## 7. 시험
 
-`test/install-win.test.js`(설치기: 래퍼·서버·작업 XML·설정·넘겨받기·시작·원격 모드), `test/win32.test.js`(진입점·teamcodex 가드·작업으로
-stop/restart), `test/win32-update.test.js`(git 클론 갱신·되돌리기), `test/codex.test.js`(npm 전역 codex.exe). 어느 OS에서나 돈다:
+`test/install-win.test.js`(설치기: 래퍼·서버·작업 XML·설정·넘겨받기·시작·원격 모드·Claude 상태 줄), `test/win32.test.js`(진입점·teamcodex 가드·작업으로
+stop/restart), `test/win32-update.test.js`(git 클론 갱신·되돌리기·설치기가 깐 상태 줄 맞추기), `test/codex.test.js`(npm 전역 codex.exe). 어느 OS에서나 돈다:
 `TEAMPROXY_APP_PLATFORM=win32`와 가짜 schtasks(`test/helpers/fake-schtasks.mjs`, `TEAMPROXY_WIN_SCHTASKS`)는 `node --test` 안에서만
 먹는다. 실제 작업 스케줄러·실제 풀은 건드리지 않는다. CI `windows-latest`에서도 같은 시험이 돈다.
