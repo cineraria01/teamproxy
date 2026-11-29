@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, writeFile, readFile, rm, readdir, stat } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
@@ -818,8 +819,16 @@ test('the first CLI write creates the config with proxy.host 127.0.0.1; an exist
     assert.equal(JSON.parse(await readFile(fresh, 'utf8')).proxy.host, '127.0.0.1');
 
     const existing = join(dir, 'existing.json');
-    await writeFile(existing, JSON.stringify({ proxy: { port: 45999, apiKey: 'k' }, accounts: [{ name: 'a', type: 'apikey', apiKey: 'sk' }] }));
-    assert.equal(await run(existing, 'disable', 'a'), 0);
+    // `disable` ends with a status probe of the config's port: hold that port here, so the probe
+    // reaches this test's own listener and never another test's server on a fixed number.
+    const held = createServer((req, res) => { res.writeHead(404); res.end(); });
+    await new Promise(resolve => held.listen(0, '127.0.0.1', resolve));
+    await writeFile(existing, JSON.stringify({ proxy: { port: held.address().port, apiKey: 'k' }, accounts: [{ name: 'a', type: 'apikey', apiKey: 'sk' }] }));
+    try {
+      assert.equal(await run(existing, 'disable', 'a'), 0);
+    } finally {
+      await new Promise(resolve => held.close(resolve));
+    }
     const after = JSON.parse(await readFile(existing, 'utf8'));
     assert.equal(after.accounts[0].enabled, false);
     assert.equal(after.proxy.host, undefined, 'the runtime rule "no host = every interface" is not rewritten');
