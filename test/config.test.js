@@ -2,6 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, writeFile, readFile, rm, readdir, stat } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -378,7 +380,7 @@ test('stale-lock recovery never removes a concurrently acquired live lock', asyn
       };
       const onExit = code => {
         cleanup();
-        reject(new Error(`writer exited ${code} before ${type}`));
+        reject(new Error(`writer exited ${code} before ${type}: ${child.stderrText || ''}`));
       };
       const cleanup = () => {
         clearTimeout(timer);
@@ -421,6 +423,8 @@ test('stale-lock recovery never removes a concurrently acquired live lock', asyn
       env: { ...process.env, TEAMCLAUDE_CONFIG: cfgPath },
       stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
     });
+    child.stderrText = '';
+    child.stderr.on('data', chunk => { child.stderrText += chunk; });
     children.push(child);
     return child;
   };
@@ -484,6 +488,47 @@ test('atomicConfigUpdate recovers a lock whose owner process is dead', async () 
     assert.deepEqual(final.accounts.map(account => account.name), ['recovered']);
     assert.equal((await readdir(dir)).some(name => name.includes('.lock')), false);
   } finally {
+    if (prev === undefined) delete process.env.TEAMCLAUDE_CONFIG;
+    else process.env.TEAMCLAUDE_CONFIG = prev;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+// Another writer's cleanup removes `<config>.lock-queue` (rmdir) when it leaves the queue. A recursive mkdir that
+// finds the directory and then loses it before its own stat throws ENOENT (measured on Node 26: two makers against
+// two removers, 2540 ENOENT in 4 s). Under parallel test load the slow second writer of the stale-lock test arrived
+// exactly then and exited 1. Here the race is made deterministic: the first mkdir of the queue sees the other
+// writer's directory vanish and throws what Node throws.
+test('atomicConfigUpdate retries when another writer removes the lock queue during its mkdir', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'tc-cfg-queue-race-'));
+  const cfgPath = join(dir, 'teamclaude.json');
+  const queuePath = `${cfgPath}.lock-queue`;
+  const prev = process.env.TEAMCLAUDE_CONFIG;
+  process.env.TEAMCLAUDE_CONFIG = cfgPath;
+  const realMkdir = fs.promises.mkdir;
+  let raced = 0;
+  fs.promises.mkdir = async (target, options) => {
+    if (target === queuePath && raced === 0) {
+      raced++;
+      await realMkdir(target, options);
+      await fs.promises.rmdir(target); // the other writer's cleanup
+      throw Object.assign(new Error(`ENOENT: no such file or directory, mkdir '${target}'`), { code: 'ENOENT' });
+    }
+    return realMkdir(target, options);
+  };
+  syncBuiltinESMExports();
+  try {
+    await writeFile(cfgPath, JSON.stringify({ proxy: { port: 1 }, accounts: [] }) + '\n', { mode: 0o600 });
+    await atomicConfigUpdate(config => {
+      config.accounts.push({ name: 'after-race', type: 'apikey', apiKey: 'test' });
+    });
+    assert.equal(raced, 1, 'the queue mkdir raced once');
+    const final = JSON.parse(await readFile(cfgPath, 'utf8'));
+    assert.deepEqual(final.accounts.map(account => account.name), ['after-race']);
+    assert.equal((await readdir(dir)).some(name => name.includes('.lock')), false);
+  } finally {
+    fs.promises.mkdir = realMkdir;
+    syncBuiltinESMExports();
     if (prev === undefined) delete process.env.TEAMCLAUDE_CONFIG;
     else process.env.TEAMCLAUDE_CONFIG = prev;
     await rm(dir, { recursive: true, force: true });

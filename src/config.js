@@ -151,9 +151,11 @@ async function acquireConfigLockQueue(path, deadline) {
     await rmdir(queuePath).catch(() => {});
   };
 
+  // Another writer leaving the queue rmdirs it: that can land between this mkdir and the claim's temp file, or
+  // inside the recursive mkdir itself (it then throws ENOENT), so both retry.
   while (true) {
-    await mkdir(queuePath, { recursive: true });
     try {
+      await mkdir(queuePath, { recursive: true });
       await writeFileAtomic(claimPath, JSON.stringify({
         pid: process.pid,
         nonce,
