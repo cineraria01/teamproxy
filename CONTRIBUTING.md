@@ -63,8 +63,10 @@ PR description so it gets a closer read.
 
 ## Reporting a bug
 
-Include the command you ran, what you expected, what happened, `<pool> --version`, and the output of
-`<pool> status` (`teamclaude`, `teamcodex`, `teamagy`, `teamgrok` or `teamcursor`) with account names redacted. Never paste tokens, refresh tokens, or the contents of your config file.
+Include the command you ran, what you expected, what happened, the proxy version
+(`node <install>/src/index.js --version`, or `.teamproxy-commit` in the install folder; the pool wrappers pass
+`--version` to the CLI they launch), and the output of `<pool> status` (`teamclaude`, `teamcodex`, `teamagy`,
+`teamgrok` or `teamcursor`) with account names redacted. Never paste tokens, refresh tokens, or the contents of your config file.
 
 ## Scope
 
