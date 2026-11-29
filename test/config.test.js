@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, writeFile, readFile, rm, readdir, stat } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import {
   atomicConfigUpdate,
   createDefaultConfig,
@@ -17,6 +17,11 @@ import {
   syncAccountsFromDisk,
   writeQuotaCache,
   writeQuotaCacheSync,
+  writeServerState,
+  readServerState,
+  clearServerState,
+  getServerStatePath,
+  loadOrCreateConfig,
 } from '../src/config.js';
 import { applyTuiAccountMutation } from '../src/tui.js';
 import { AccountManager } from '../src/account-manager.js';
@@ -747,6 +752,41 @@ test('import stores expiresAt in milliseconds', async () => {
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test('server state file: written 0600 next to the config, read back, unreadable reads as none, cleared', async () => {
+  await withConfigFile({ accounts: [] }, async ({ cfgPath }) => {
+    assert.equal(getServerStatePath(), cfgPath.replace(/\.json$/, '.server.json'));
+    assert.equal(await readServerState(), null, 'no file → no recorded server');
+    const state = { pid: 101, workerPid: 102, port: 45991, startedAt: '2026-11-29T00:00:00.000Z' };
+    await writeServerState(state);
+    assert.deepEqual(await readServerState(), state);
+    assert.equal((await stat(getServerStatePath())).mode & 0o777, 0o600);
+    await writeFile(getServerStatePath(), '{ half');
+    assert.equal(await readServerState(), null, 'a torn file is not a server');
+    await clearServerState();
+    assert.deepEqual((await readdir(dirname(cfgPath))).sort(), ['teamclaude.json']);
+    await clearServerState(); // twice is fine
+  });
+});
+
+test('loadOrCreateConfig: creates one 0600 default when missing, otherwise returns the file untouched', async () => {
+  await withConfigFile({ accounts: [{ name: 'kept', type: 'apikey', apiKey: 'sk' }] }, async ({ cfgPath, read }) => {
+    const before = await readFile(cfgPath, 'utf8');
+    assert.equal((await loadOrCreateConfig()).accounts[0].name, 'kept');
+    assert.equal(await readFile(cfgPath, 'utf8'), before);
+    await rm(cfgPath);
+    const saved = process.env.TEAMCLAUDE_PROVIDER;
+    delete process.env.TEAMCLAUDE_PROVIDER;
+    try {
+      const [first, second] = await Promise.all([loadOrCreateConfig(), loadOrCreateConfig()]);
+      assert.equal(first.proxy.apiKey, second.proxy.apiKey, 'concurrent first runs agree on one file');
+      assert.equal((await read()).proxy.apiKey, first.proxy.apiKey);
+      assert.equal((await stat(cfgPath)).mode & 0o777, 0o600);
+    } finally {
+      if (saved !== undefined) process.env.TEAMCLAUDE_PROVIDER = saved;
+    }
+  });
 });
 
 test('a config created for any of the five pools listens on 127.0.0.1 only', () => {

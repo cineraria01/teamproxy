@@ -114,6 +114,22 @@ test('isTokenExpiringSoon: within the 5-minute default, in either unit; no expir
   assert.equal(isTokenExpiringSoon(0), false);
 });
 
+test('revokeCodexRefreshToken: posts the token, never throws on an HTTP error, skips an empty token', async () => {
+  const { revokeCodexRefreshToken } = await import('../src/codex.js');
+  assert.deepEqual(await revokeCodexRefreshToken('', 'http://127.0.0.1:9/never'), { ok: false, skipped: true, status: 0, message: 'no refresh token' });
+  const ok = await tokenEndpoint([{ body: {} }]);
+  const refused = await tokenEndpoint([{ status: 400, body: { error: { message: 'token already revoked' } } }]);
+  try {
+    assert.deepEqual(await revokeCodexRefreshToken('rt-old', ok.url), { ok: true, skipped: false, status: 200, message: '{}' });
+    assert.deepEqual(ok.requests[0].body.token, 'rt-old');
+    assert.equal(ok.requests[0].body.token_type_hint, 'refresh_token');
+    assert.deepEqual(await revokeCodexRefreshToken('rt-old', refused.url), { ok: false, skipped: false, status: 400, message: 'token already revoked' });
+  } finally {
+    await ok.close();
+    await refused.close();
+  }
+});
+
 test('the account manager refreshes Anthropic and Codex accounts at the configured token endpoints', async () => {
   const anthropic = await tokenEndpoint([{ body: { access_token: 'claude-new', expires_in: 3600 } }]);
   const codex = await tokenEndpoint([{ body: { access_token: 'codex-new', expires_in: 3600 } }]);
