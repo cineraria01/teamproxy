@@ -32,7 +32,7 @@ body:
     id: version
     attributes:
       label: Version
-      description: Output of `<pool> --version` (package version and the installed commit), or the `.teamproxy-commit` file in the install folder.
+      description: "Output of `node <install>/src/index.js --version` (package version and the installed commit; `<install>` is e.g. `~/.local/share/teamclaude-global/lib/node_modules/teamcodex`), or the `.teamproxy-commit` file there. The pool wrappers send `--version` to the CLI they launch, not to the proxy."
       placeholder: "teamclaude 1.6.1 (71b9d062)"
     validations:
       required: true

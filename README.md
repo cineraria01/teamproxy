@@ -240,7 +240,10 @@ Fable 5
 | launchd(INSTALL-ALL §4) | `com.local.teamclaude` | `com.local.teamcodex` | `com.local.teamagy` | `com.local.teamgrok` | `com.local.teamcursor` |
 
 - 설치본을 풀마다 따로 두므로 한 풀을 갱신해도 다른 풀 코드는 그대로다. CLI는 자기 설치본에서 뜬 서버만 알아본다.
-- 설정 파일 옆에 `<설정>.server.json`(supervisor pid·`workerPid`·포트)과 `<설정>.quota.json`(쿼터 스냅숏)이 생긴다.
+- 설정 파일 옆에 `<설정>.server.json`(supervisor pid·`workerPid`·포트), `<설정>.quota.json`(쿼터 스냅숏),
+  `<설정>.events.log`(감독·워커의 활동 줄과 받은 신호·종료 코드, 5 MiB에서 `.1`로 한 벌 넘김)가 생긴다.
+- 설치본의 판: `node <설치본>/src/index.js --version`(판과 커밋) 또는 `<설치본>/.teamproxy-commit`. 래퍼의 `--version`은 프록시가 아니라
+  그 CLI(Claude Code 등)의 판을 보인다.
 - 설정 파일은 토큰이 들어 있어 `0600`으로 쓴다. git에 넣지 않는다.
 
 ## 계정 관리
