@@ -744,9 +744,9 @@ export class AccountManager {
    * accounts are skipped, and when nothing else is eligible this returns null
    * (instead of recovering one) so the caller can pass the 429 through.
    */
-  _selectBest(exclude = null, model = null) {
+  _selectBest(exclude = null, model = null, available = a => this._isAvailable(a, model)) {
     const has = a => (exclude ? exclude.has(a) : false);
-    const eligible = this.accounts.filter(a => this._isAvailable(a, model) && !has(a));
+    const eligible = this.accounts.filter(a => available(a) && !has(a));
     if (eligible.length === 0) return exclude ? null : this._recoverSoonest(model);
 
     eligible.sort((a, b) => this.selectionCompare(a, b, model));
@@ -1332,7 +1332,10 @@ export class AccountManager {
 
   _isModelNearQuota(account, model, now = Date.now()) {
     const label = modelQuotaLabel(model);
-    if (!label) return false;
+    return Boolean(label) && this._isWindowNear(account, label, now);
+  }
+
+  _isWindowNear(account, label, now = Date.now()) {
     const win = account.quota.modelWeekly[label];
     return Number.isFinite(win?.utilization)
       && Number.isFinite(win?.reset)
@@ -2547,8 +2550,10 @@ export class AccountManager {
    * The TUI paints it every frame and redraws on every log line, and the sweep
    * logs before it clears (see isQuotaStale). A window past its reset counts as
    * already swept. test/priority-order-truth.test.js keeps the two equal.
+   * With `model`, also what `_isAvailable(account, model)` adds for it: that
+   * model's unsupported mark, its weekly window and its capacity cooldown.
    */
-  isUsableView(account) {
+  isUsableView(account, model = null) {
     const now = Date.now();
     const q = account.quota;
     const over = used => used != null && used >= this.switchThreshold;
@@ -2563,8 +2568,37 @@ export class AccountManager {
     return account.enabled !== false
       && account.status === 'active'
       && !(account.rateLimitedUntil != null && now < account.rateLimitedUntil)
-      && !this._isCapacityCooling(account)
-      && !near;
+      && !this._isCapacityCooling(account, model)
+      && !near
+      && !(model && (account.unsupportedModels?.get(model) > now || this._isModelNearQuota(account, model, now)));
+  }
+
+  /**
+   * Where requests go for a model the pool's primary cannot take while it
+   * keeps every other request (getActiveAccount routes just those): one entry
+   * per model the primary is marked unsupported for, and one per model weekly
+   * window (`7d_oi`) the primary has spent. `account` null = no account can
+   * take it. Claude pool only (agy/grok/cursor keep server-side state per
+   * account). Read only — the status is polled every two seconds: the same
+   * `_selectBest` over `isUsableView`, no sweep, log or currentIndex write.
+   * shortcut: warm-up, concurrency caps, connection affinity and a lapsed
+   * throttle not yet healed are not modeled; model them if a screen shows one.
+   */
+  modelRoutes() {
+    const primary = this.accounts[this.currentIndex];
+    if (primary?.provider !== 'anthropic' || !this.isUsableView(primary)) return [];
+    const now = Date.now();
+    const asks = [...primary.unsupportedModels].filter(([, until]) => until > now)
+      .map(([model]) => ({ head: { model, reason: 'unsupported' }, serves: a => this.isUsableView(a, model) }));
+    for (const label of Object.keys(primary.quota.modelWeekly)) {
+      if (!this._isWindowNear(primary, label, now)) continue;
+      asks.push({ head: { model: null, window: label, reason: 'weekly' },
+        serves: a => this.isUsableView(a) && !this._isWindowNear(a, label, now) });
+    }
+    return asks.map(({ head, serves }) => {
+      const to = this._selectBest(new Set(), null, serves);
+      return { ...head, account: to?.name ?? null, n: to ? to.index + 1 : null };
+    });
   }
 
   /**
@@ -2632,6 +2666,8 @@ export class AccountManager {
       ...(includeIdentity
         ? { currentAccountUuid: accounts[this.currentIndex]?.usable ? this.accounts[this.currentIndex]?.accountUuid || null : null }
         : {}),
+      // Names, so the identity caller only.
+      ...(includeIdentity ? { modelRoutes: this.modelRoutes() } : {}),
       switchThreshold: this.switchThreshold,
       usableCount: accounts.filter(a => a.usable).length,
       totalCount: accounts.length,

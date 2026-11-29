@@ -2986,6 +2986,8 @@ async function machineCommand() {
       usableCount: data?.usableCount ?? 0,
       totalCount: data?.totalCount ?? config.accounts.length,
       switchThreshold: data?.switchThreshold ?? config.switchThreshold ?? null,
+      // Where a model the current account cannot take goes (AccountManager.modelRoutes).
+      modelRoutes: data?.modelRoutes ?? [],
       accounts,
     });
   }
