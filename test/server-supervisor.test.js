@@ -1054,6 +1054,55 @@ test('a state file from a server before the start token (ps lstart form) is stil
   }
 });
 
+// Every unverified-lifecycle refusal used to print the same line, so three refusals on 2026-11-29 could not be told
+// apart. Each check now names itself with what was recorded and what is there now. The verdict is unchanged: each
+// case is still refused and the server keeps running; the untouched state file still stops it.
+test('a stop refusal names the check that failed, with the recorded and current values', { timeout: 60000 }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'teamclaude-identity-refusal-'));
+  let server;
+  try {
+    server = await startPlainServer(dir);
+    const { state, statePath, env } = server;
+    const sup = state.lifecycle.supervisor;
+    const psOnly = join(dir, 'ps-only');                  // ps but no lsof
+    await mkdir(psOnly);
+    await symlink(spawnSync('sh', ['-c', 'command -v ps'], { encoding: 'utf8' }).stdout.trim(), join(psOnly, 'ps'));
+    const psFails = join(dir, 'ps-fails');                // a ps that finds nothing
+    await mkdir(psFails);
+    await writeFile(join(psFails, 'ps'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    const otherToken = processStartToken(process.pid);
+    const cases = [
+      [{ ...state, lifecycle: undefined }, {}, /\(the server state file has no valid lifecycle record\)/],
+      [{ ...state, pid: process.pid }, {}, new RegExp(`\\(the state file's pid ${process.pid} is not the port owner \\(pid ${state.pid}\\)\\)`)],
+      [{ ...state, port: CLOSED_PORT }, {}, new RegExp(`\\(the state file's port ${CLOSED_PORT} is not the port found \\(${state.port}\\)\\)`)],
+      [{ ...state, config: '/elsewhere/config.json' }, {}, /\(the state file's config \/elsewhere\/config\.json is not this config \(.*config\.json\)\)/],
+      [{ ...state, lifecycle: { ...state.lifecycle, supervisor: { ...sup, startedAt: '' } } }, {}, /\(the lifecycle record holds no process identity\)/],
+      [{ ...state, lifecycle: { ...state.lifecycle, supervisor: { ...sup, startedAt: otherToken } } }, {},
+        new RegExp(`\\(pid ${state.pid}'s start token was ${otherToken}, now ${sup.startedAt}\\)`)],
+      [{ ...state, lifecycle: { ...state.lifecycle, supervisor: { ...sup, command: 'node elsewhere.js server' } } }, {},
+        new RegExp(`\\(pid ${state.pid}'s command was "node elsewhere\\.js server", now "`)],
+      [{ ...state, lifecycle: { ...state.lifecycle, id: 'f'.repeat(32) } }, {},
+        new RegExp(`\\(the server on port ${state.port} did not answer with the recorded lifecycle id\\)`)],
+      [state, { PATH: psFails }, new RegExp(`\\(pid ${state.pid} could not be read: ps found no process \\(exit 1\\)\\)`)],
+      [state, { PATH: psOnly }, new RegExp(`\\(lsof did not name the owner of port ${state.port} \\(pid ${state.pid} comes from the state file\\)\\)`)],
+    ];
+    for (const [written, extraEnv, expected] of cases) {
+      await writeFile(statePath, JSON.stringify(written));
+      const rejected = spawnSync(process.execPath, [entry, 'stop'], { encoding: 'utf8', env: { ...env, ...extraEnv }, timeout: 15000 });
+      assert.equal(rejected.status, 1, rejected.stdout + rejected.stderr);
+      assert.match(rejected.stderr, /Refusing to signal pid \d+: lifecycle identity could not be verified \(/);
+      assert.match(rejected.stderr, expected);
+      assert.equal(isPidAlive(state.pid), true, 'a refused stop sends no signal');
+    }
+    await writeFile(statePath, JSON.stringify(state));
+    const stopped = spawnSync(process.execPath, [entry, 'stop'], { encoding: 'utf8', env, timeout: 15000 });
+    assert.equal(stopped.status, 0, stopped.stdout + stopped.stderr);
+    await waitUntil(() => !isPidAlive(state.pid), 'verified supervisor did not exit');
+  } finally {
+    if (server) await stopChild(server.child);
+  }
+});
+
 test('CLI remove reloads the live worker while preserving the public supervisor', { timeout: 15000 }, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'teamclaude-live-remove-'));
   const configPath = join(dir, 'config.json');
