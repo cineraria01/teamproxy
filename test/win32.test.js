@@ -5,12 +5,12 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
-import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { codexExecConfigError, decodeSchtasksOutput, taskLifecycle, taskStart } from '../src/win32.js';
 import { quiesce } from '../src/update.js';
+import { CLOSED_PORT } from './helpers/ports.js';
 
 const ENTRY = fileURLToPath(new URL('../src/teamproxy-win32.js', import.meta.url));
 const FAKE = fileURLToPath(new URL('./helpers/fake-schtasks.mjs', import.meta.url));
@@ -36,14 +36,11 @@ const node = (args, env = {}) => new Promise(done => {
   });
 });
 
-const freePort = () => new Promise(done => {
-  const s = net.createServer().listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => done(port)); });
-});
 
 test('teamproxy-win32.js: pool prefix and the wrapper rule; teamcodex exec -c exits 2; an unknown pool exits 2', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'teamproxy-win32-'));
   try {
-    writeFileSync(join(dir, 'agy.json'), JSON.stringify({ provider: 'agy', proxy: { port: await freePort() }, accounts: [] }));
+    writeFileSync(join(dir, 'agy.json'), JSON.stringify({ provider: 'agy', proxy: { port: CLOSED_PORT }, accounts: [] }));
     const help = await node([ENTRY, 'agy', '-h'], { TEAMCLAUDE_CONFIG: join(dir, 'agy.json') });
     assert.equal(help.code, 0, help.out);
     assert.match(help.out, /Usage: teamagy/);
@@ -60,7 +57,8 @@ test('stop through the task (win32): no server → nothing ended; without the ta
   const dir = mkdtempSync(join(tmpdir(), 'teamproxy-win32-task-'));
   try {
     mkdirSync(join(dir, 'fake', 'tasks'), { recursive: true });
-    writeFileSync(join(dir, 'grok.json'), JSON.stringify({ provider: 'grok', proxy: { port: await freePort() }, accounts: [] }));
+    // No server may answer here: `stop` would end another test's proxy found on the port.
+    writeFileSync(join(dir, 'grok.json'), JSON.stringify({ provider: 'grok', proxy: { port: CLOSED_PORT }, accounts: [] }));
     const env = {
       TEAMCLAUDE_CONFIG: join(dir, 'grok.json'), NODE_TEST_CONTEXT: process.env.NODE_TEST_CONTEXT || 'child-v8',
       TEAMPROXY_APP_PLATFORM: 'win32', TEAMPROXY_WIN_SCHTASKS: FAKE, FAKE_SCHTASKS_DIR: join(dir, 'fake'),

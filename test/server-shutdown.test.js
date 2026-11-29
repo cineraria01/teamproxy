@@ -6,61 +6,36 @@ import { once } from 'node:events';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { listen, serveOnFreePort } from './helpers/ports.js';
 
 const cliPath = process.env.TEAMCLAUDE_TEST_CLI
   || fileURLToPath(new URL('../src/index.js', import.meta.url));
-
-function listen(server) {
-  return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
-}
 
 function close(server) {
   return new Promise(resolve => server.close(resolve));
 }
 
-async function unusedPort() {
-  const holder = http.createServer();
-  const port = await listen(holder);
-  await close(holder);
-  return port;
-}
-
-async function waitUntilListening(port, child) {
-  const deadline = Date.now() + 3000;
-  while (Date.now() < deadline) {
-    if (child.exitCode != null) throw new Error(`server exited before listening (code ${child.exitCode})`);
-    const listening = await new Promise(resolve => {
-      const req = http.get({ host: '127.0.0.1', port, path: '/teamclaude/status' }, res => {
-        res.resume();
-        resolve(true);
-      });
-      req.once('error', () => resolve(false));
-    });
-    if (listening) return;
-    await delay(25);
-  }
-  throw new Error('server did not start listening');
-}
-
 test('a supervised Claude session cannot stop its own proxy', async () => {
-  const proxyPort = await unusedPort();
   const dir = await mkdtemp(join(tmpdir(), 'teamclaude-self-stop-'));
   const configPath = join(dir, 'config.json');
-  await writeFile(configPath, JSON.stringify({
-    proxy: { port: proxyPort, apiKey: 'tc-test' },
-    upstream: 'http://127.0.0.1:9',
-    activeWarmup: false,
-    accounts: [{ name: 'api-test', type: 'apikey', apiKey: 'sk-ant-test' }],
-  }));
-  const child = spawn(process.execPath, [cliPath, 'server'], {
-    env: { ...process.env, TEAMCLAUDE_PROVIDER: 'anthropic', TEAMCLAUDE_CONFIG: configPath },
-    stdio: ['ignore', 'ignore', 'ignore'],
+  const { port: proxyPort, child } = await serveOnFreePort(async port => {
+    await writeFile(configPath, JSON.stringify({
+      proxy: { port, apiKey: 'tc-test' },
+      upstream: 'http://127.0.0.1:9',
+      activeWarmup: false,
+      accounts: [{ name: 'api-test', type: 'apikey', apiKey: 'sk-ant-test' }],
+    }));
+    return {
+      configPath,
+      child: spawn(process.execPath, [cliPath, 'server'], {
+        env: { ...process.env, TEAMCLAUDE_PROVIDER: 'anthropic', TEAMCLAUDE_CONFIG: configPath },
+        stdio: ['ignore', 'ignore', 'ignore'],
+      }),
+    };
   });
 
   try {
-    await waitUntilListening(proxyPort, child);
     for (const command of ['stop', 'restart']) {
       const result = spawnSync(process.execPath, [cliPath, command], {
         encoding: 'utf8',
@@ -97,31 +72,33 @@ test('SIGTERM exits after a bounded grace period even with an active SSE respons
     res.once('close', () => clearInterval(heartbeat));
   });
   const upstreamPort = await listen(upstream);
-  const proxyPort = await unusedPort();
   const dir = await mkdtemp(join(tmpdir(), 'teamclaude-shutdown-'));
   const configPath = join(dir, 'config.json');
-  await writeFile(configPath, JSON.stringify({
-    proxy: { port: proxyPort, apiKey: 'tc-test' },
-    upstream: `http://127.0.0.1:${upstreamPort}`,
-    activeWarmup: false,
-    accounts: [{ name: 'api-test', type: 'apikey', apiKey: 'sk-ant-test' }],
-  }));
-
-  const child = spawn(process.execPath, [cliPath, 'server'], {
-    env: { ...process.env, TEAMCLAUDE_CONFIG: configPath },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
   let stdout = '';
   let stderr = '';
-  child.stdout.setEncoding('utf8');
-  child.stderr.setEncoding('utf8');
-  child.stdout.on('data', chunk => { stdout += chunk; });
-  child.stderr.on('data', chunk => { stderr += chunk; });
+  const { port: proxyPort, child } = await serveOnFreePort(async port => {
+    await writeFile(configPath, JSON.stringify({
+      proxy: { port, apiKey: 'tc-test' },
+      upstream: `http://127.0.0.1:${upstreamPort}`,
+      activeWarmup: false,
+      accounts: [{ name: 'api-test', type: 'apikey', apiKey: 'sk-ant-test' }],
+    }));
+    const child = spawn(process.execPath, [cliPath, 'server'], {
+      env: { ...process.env, TEAMCLAUDE_CONFIG: configPath },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    stdout = '';
+    stderr = '';
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', chunk => { stdout += chunk; });
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    return { configPath, child };
+  });
 
   let clientRequest;
   let clientResponse;
   try {
-    await waitUntilListening(proxyPort, child);
     clientRequest = http.request({
       host: '127.0.0.1',
       port: proxyPort,

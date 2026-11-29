@@ -7,16 +7,9 @@ import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { serveOnFreePort } from './helpers/ports.js';
 
 const cliPath = fileURLToPath(new URL('../src/index.js', import.meta.url));
-
-async function freePort() {
-  const holder = http.createServer();
-  await new Promise(resolve => holder.listen(0, resolve));
-  const { port } = holder.address();
-  await new Promise(resolve => holder.close(resolve));
-  return port;
-}
 
 function request(port, path, method = 'GET', body) {
   return new Promise(resolve => {
@@ -39,8 +32,7 @@ async function waitFor(check, what) {
   assert.fail(`timed out: ${what}`);
 }
 
-async function start(proxy) {
-  const port = await freePort();
+async function start(proxy, port) {
   const dir = await mkdtemp(join(tmpdir(), 'teamclaude-noacct-'));
   const configPath = join(dir, 'config.json');
   const config = { proxy: { port, apiKey: 'tc-test', ...proxy }, upstream: 'http://127.0.0.1:9', activeWarmup: false, accounts: [] };
@@ -55,14 +47,22 @@ async function start(proxy) {
 }
 
 test('without proxy.allowNoAccounts an empty config still exits', async () => {
-  const s = await start({});
-  const [code] = await once(s.child, 'exit');
+  // The supervisor binds the port before its worker finds no account, so neither CLOSED_PORT (it would serve
+  // there for a moment) nor a wait for "our server" fits: a start that lost the port is a launch to repeat.
+  const { s, code } = await serveOnFreePort(async port => {
+    const s = await start({}, port);
+    const [code] = await once(s.child, 'exit');
+    if (/is already in use|A server is already running/.test(s.stderr())) {
+      throw Object.assign(new Error(s.stderr()), { code: 'EADDRINUSE' });
+    }
+    return { s, code };
+  });
   assert.equal(code, 1);
   assert.match(s.stderr(), /No accounts configured/);
 });
 
 test('proxy.allowNoAccounts: stays up, answers 503 to API calls, and picks up a login via SIGHUP', async () => {
-  const s = await start({ allowNoAccounts: true });
+  const s = await serveOnFreePort(port => start({ allowNoAccounts: true }, port));
   try {
     const status = await waitFor(async () => {
       const r = await request(s.port, '/teamclaude/status');

@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
+import { listen, serveOnFreePort } from './helpers/ports.js';
 import { stopChild } from './helpers/stop-child.js';
 
 const entry = fileURLToPath(new URL('../src/index.js', import.meta.url));
@@ -18,19 +19,8 @@ const entry = fileURLToPath(new URL('../src/index.js', import.meta.url));
 // retryable `overloaded_error` event; the follow-up retry lands on the
 // replacement worker.
 
-function listen(server) {
-  return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
-}
-
 function close(server) {
   return new Promise(resolve => server.close(resolve));
-}
-
-async function unusedPort() {
-  const holder = http.createServer();
-  const port = await listen(holder);
-  await close(holder);
-  return port;
 }
 
 async function waitUntil(check, message, timeoutMs = 8000) {
@@ -69,7 +59,6 @@ test('supervisor bounds an idle worker SSE relay and releases public admission',
   const dir = await mkdtemp(join(tmpdir(), 'teamclaude-supervisor-idle-'));
   const configPath = join(dir, 'config.json');
   const statePath = join(dir, 'config.server.json');
-  const port = await unusedPort();
   const streams = new Set();
   const upstream = http.createServer((_req, res) => {
     res.writeHead(200, { 'content-type': 'text/event-stream' });
@@ -84,29 +73,33 @@ test('supervisor bounds an idle worker SSE relay and releases public admission',
     });
   });
   const upstreamPort = await listen(upstream);
-  await writeFile(configPath, JSON.stringify({
-    proxy: { port, apiKey: 'tc-test' },
-    upstream: `http://127.0.0.1:${upstreamPort}`,
-    activeWarmup: false,
-    codexUsageRefresh: false,
-    continuityMode: false,
-    streamIdleTimeoutMs: 200,
-    maxConcurrentPerAccount: 1,
-    overflowQueueMaxDepth: 0,
-    accounts: [{ name: 'api-test', type: 'apikey', apiKey: 'test-api-key' }],
-  }));
-
-  const child = spawn(process.execPath, [entry, 'server'], {
-    env: {
-      ...process.env,
-      TEAMCLAUDE_PROVIDER: 'anthropic',
-      TEAMCLAUDE_CONFIG: configPath,
-    },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
+  let port;
+  let child;
   let stoppedWorkerPid = null;
 
   try {
+    ({ port, child } = await serveOnFreePort(async port => {
+      await writeFile(configPath, JSON.stringify({
+        proxy: { port, apiKey: 'tc-test' },
+        upstream: `http://127.0.0.1:${upstreamPort}`,
+        activeWarmup: false,
+        codexUsageRefresh: false,
+        continuityMode: false,
+        streamIdleTimeoutMs: 200,
+        maxConcurrentPerAccount: 1,
+        overflowQueueMaxDepth: 0,
+        accounts: [{ name: 'api-test', type: 'apikey', apiKey: 'test-api-key' }],
+      }));
+      const child = spawn(process.execPath, [entry, 'server'], {
+        env: {
+          ...process.env,
+          TEAMCLAUDE_PROVIDER: 'anthropic',
+          TEAMCLAUDE_CONFIG: configPath,
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      return { configPath, child };
+    }));
     await waitUntil(() => status(port), 'proxy did not start');
     const initial = await waitUntil(() => readState(statePath), 'server state was not written');
     let markFirstData;
@@ -167,7 +160,7 @@ test('supervisor bounds an idle worker SSE relay and releases public admission',
       try { process.kill(stoppedWorkerPid, 'SIGCONT'); } catch {}
     }
     for (const res of streams) res.destroy();
-    await stopChild(child);
+    if (child) await stopChild(child);
     await close(upstream);
     await rm(dir, { recursive: true, force: true });
   }
@@ -180,7 +173,6 @@ test('client abort before first byte must NOT kill the healthy shared worker', {
   const dir = await mkdtemp(join(tmpdir(), 'teamclaude-supervisor-abort-'));
   const configPath = join(dir, 'config.json');
   const statePath = join(dir, 'config.server.json');
-  const port = await unusedPort();
   let mode = 'stall';
   const stalled = new Set();
   const upstream = http.createServer((req, res) => {
@@ -193,19 +185,23 @@ test('client abort before first byte must NOT kill the healthy shared worker', {
     res.end(JSON.stringify({ ok: true }));
   });
   const upstreamPort = await listen(upstream);
-  await writeFile(configPath, JSON.stringify({
-    proxy: { port, apiKey: 'tc-test' },
-    upstream: `http://127.0.0.1:${upstreamPort}`,
-    activeWarmup: false,
-    accounts: [{ name: 'api-test', type: 'apikey', apiKey: 'test-api-key' }],
-  }));
-
-  const child = spawn(process.execPath, [entry, 'server'], {
-    env: { ...process.env, TEAMCLAUDE_CONFIG: configPath },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
+  let port;
+  let child;
 
   try {
+    ({ port, child } = await serveOnFreePort(async port => {
+      await writeFile(configPath, JSON.stringify({
+        proxy: { port, apiKey: 'tc-test' },
+        upstream: `http://127.0.0.1:${upstreamPort}`,
+        activeWarmup: false,
+        accounts: [{ name: 'api-test', type: 'apikey', apiKey: 'test-api-key' }],
+      }));
+      const child = spawn(process.execPath, [entry, 'server'], {
+        env: { ...process.env, TEAMCLAUDE_CONFIG: configPath },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      return { configPath, child };
+    }));
     await waitUntil(() => status(port), 'proxy did not start');
     const initial = await waitUntil(() => readState(statePath), 'server state was not written');
 
@@ -237,7 +233,7 @@ test('client abort before first byte must NOT kill the healthy shared worker', {
       'the same worker must still be serving');
   } finally {
     for (const res of stalled) res.destroy();
-    await stopChild(child);
+    if (child) await stopChild(child);
     await close(upstream);
     await rm(dir, { recursive: true, force: true });
   }
@@ -249,7 +245,6 @@ test('supervised codex worker (env-only provider, provider-less config) keeps le
   // still run with codex semantics (no anthropic-shaped error injection).
   const dir = await mkdtemp(join(tmpdir(), 'teamcodex-supervisor-sse-'));
   const configPath = join(dir, 'config.json');
-  const port = await unusedPort();
   const upstream = http.createServer((req, res) => {
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     res.write('event: response.output_text.delta\ndata: {"delta":"hi"}\n\n');
@@ -257,25 +252,29 @@ test('supervised codex worker (env-only provider, provider-less config) keeps le
     setTimeout(() => res.socket.destroy(), 30);
   });
   const upstreamPort = await listen(upstream);
-  await writeFile(configPath, JSON.stringify({
-    // deliberately NO top-level "provider" key
-    proxy: { port, apiKey: 'tc-test' },
-    upstream: `http://127.0.0.1:${upstreamPort}`,
-    activeWarmup: false,
-    accounts: [{
-      name: 'codex-pro', provider: 'codex', type: 'oauth',
-      accessToken: 'tok', refreshToken: 'r',
-      accountId: 'ws-1', accountUuid: 'ws-1',
-      expiresAt: Date.now() + 3_600_000,
-    }],
-  }));
-
-  const child = spawn(process.execPath, [entry, 'server'], {
-    env: { ...process.env, TEAMCLAUDE_CONFIG: configPath, TEAMCLAUDE_PROVIDER: 'codex' },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
+  let port;
+  let child;
 
   try {
+    ({ port, child } = await serveOnFreePort(async port => {
+      await writeFile(configPath, JSON.stringify({
+        // deliberately NO top-level "provider" key
+        proxy: { port, apiKey: 'tc-test' },
+        upstream: `http://127.0.0.1:${upstreamPort}`,
+        activeWarmup: false,
+        accounts: [{
+          name: 'codex-pro', provider: 'codex', type: 'oauth',
+          accessToken: 'tok', refreshToken: 'r',
+          accountId: 'ws-1', accountUuid: 'ws-1',
+          expiresAt: Date.now() + 3_600_000,
+        }],
+      }));
+      const child = spawn(process.execPath, [entry, 'server'], {
+        env: { ...process.env, TEAMCLAUDE_CONFIG: configPath, TEAMCLAUDE_PROVIDER: 'codex' },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      return { configPath, child };
+    }));
     await waitUntil(() => status(port), 'proxy did not start');
     const result = await new Promise((resolve, reject) => {
       const req = http.request({
@@ -296,7 +295,7 @@ test('supervised codex worker (env-only provider, provider-less config) keeps le
       'codex mode must never receive anthropic-shaped injected errors');
     assert.ok(result.body.includes('response.output_text.delta'), 'stream relayed');
   } finally {
-    await stopChild(child);
+    if (child) await stopChild(child);
     await close(upstream);
     await rm(dir, { recursive: true, force: true });
   }
@@ -306,7 +305,6 @@ test('worker SIGKILL after upstream accepts POST does not replay the uncertain r
   const dir = await mkdtemp(join(tmpdir(), 'teamclaude-supervisor-sse-'));
   const configPath = join(dir, 'config.json');
   const statePath = join(dir, 'config.server.json');
-  const port = await unusedPort();
 
   let requests = 0;
   let markFirstRequest;
@@ -327,19 +325,23 @@ test('worker SIGKILL after upstream accepts POST does not replay the uncertain r
     res.once('close', () => clearInterval(timer));
   });
   const upstreamPort = await listen(upstream);
-  await writeFile(configPath, JSON.stringify({
-    proxy: { port, apiKey: 'tc-test' },
-    upstream: `http://127.0.0.1:${upstreamPort}`,
-    activeWarmup: false,
-    accounts: [{ name: 'api-test', type: 'apikey', apiKey: 'test-api-key' }],
-  }));
-
-  const child = spawn(process.execPath, [entry, 'server'], {
-    env: { ...process.env, TEAMCLAUDE_CONFIG: configPath },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
+  let port;
+  let child;
 
   try {
+    ({ port, child } = await serveOnFreePort(async port => {
+      await writeFile(configPath, JSON.stringify({
+        proxy: { port, apiKey: 'tc-test' },
+        upstream: `http://127.0.0.1:${upstreamPort}`,
+        activeWarmup: false,
+        accounts: [{ name: 'api-test', type: 'apikey', apiKey: 'test-api-key' }],
+      }));
+      const child = spawn(process.execPath, [entry, 'server'], {
+        env: { ...process.env, TEAMCLAUDE_CONFIG: configPath },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      return { configPath, child };
+    }));
     await waitUntil(() => status(port), 'proxy did not start');
     const initial = await waitUntil(() => readState(statePath), 'server state was not written');
 
@@ -387,7 +389,7 @@ test('worker SIGKILL after upstream accepts POST does not replay the uncertain r
     assert.equal(requests, 2, 'only an explicit follow-up may create the second upstream request');
     assert.equal(child.exitCode, null, 'the supervisor must survive the worker crash');
   } finally {
-    await stopChild(child);
+    if (child) await stopChild(child);
     await close(upstream);
     await rm(dir, { recursive: true, force: true });
   }

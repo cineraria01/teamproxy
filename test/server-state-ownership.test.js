@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { stopChild } from './helpers/stop-child.js';
+import { serveOnFreePort } from './helpers/ports.js';
 
 const cliPath = fileURLToPath(new URL('../src/index.js', import.meta.url));
 
@@ -16,13 +17,6 @@ function listen(server) {
 
 function close(server) {
   return new Promise(resolve => server.close(resolve));
-}
-
-async function unusedPort() {
-  const server = http.createServer();
-  const port = await listen(server);
-  await close(server);
-  return port;
 }
 
 async function waitUntil(check, message, timeoutMs = 5000) {
@@ -112,15 +106,16 @@ test('status discovers a running server from the state PID when lsof is unavaila
   const fakeLsof = join(bin, 'lsof');
   await writeFile(fakeLsof, '#!/bin/sh\nexit 127\n');
   await chmod(fakeLsof, 0o755);
-  const port = await unusedPort();
   const configPath = join(dir, 'config.json');
-  await writeFile(configPath, JSON.stringify({
-    proxy: { port, apiKey: 'tc-test' },
-    upstream: 'http://127.0.0.1:9', activeWarmup: false,
-    accounts: [{ name: 'api-test', type: 'apikey', apiKey: 'test-api-key' }],
-  }));
   const env = { ...process.env, TEAMCLAUDE_CONFIG: configPath, PATH: `${bin}:${process.env.PATH}` };
-  const child = spawn(process.execPath, [cliPath, 'server'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const { port, child } = await serveOnFreePort(async port => {
+    await writeFile(configPath, JSON.stringify({
+      proxy: { port, apiKey: 'tc-test' },
+      upstream: 'http://127.0.0.1:9', activeWarmup: false,
+      accounts: [{ name: 'api-test', type: 'apikey', apiKey: 'test-api-key' }],
+    }));
+    return { configPath, child: spawn(process.execPath, [cliPath, 'server'], { env, stdio: ['ignore', 'pipe', 'pipe'] }) };
+  });
   try {
     await waitUntil(() => status(port), 'proxy did not start');
     await waitUntil(
@@ -141,15 +136,16 @@ test('lifecycle identity accepts a server launched through an absolute symlink e
   const dir = await mkdtemp(join(tmpdir(), 'teamcodex-symlink-lifecycle-'));
   const linkedEntry = join(dir, 'teamcodex');
   await symlink(cliPath, linkedEntry);
-  const port = await unusedPort();
   const configPath = join(dir, 'config.json');
-  await writeFile(configPath, JSON.stringify({
-    proxy: { port, apiKey: 'tc-test' },
-    upstream: 'http://127.0.0.1:9', activeWarmup: false,
-    accounts: [{ name: 'api-test', type: 'apikey', apiKey: 'test-api-key' }],
-  }));
   const env = { ...process.env, TEAMCLAUDE_CONFIG: configPath };
-  const child = spawn(process.execPath, [linkedEntry, 'server'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const { port, child } = await serveOnFreePort(async port => {
+    await writeFile(configPath, JSON.stringify({
+      proxy: { port, apiKey: 'tc-test' },
+      upstream: 'http://127.0.0.1:9', activeWarmup: false,
+      accounts: [{ name: 'api-test', type: 'apikey', apiKey: 'test-api-key' }],
+    }));
+    return { configPath, child: spawn(process.execPath, [linkedEntry, 'server'], { env, stdio: ['ignore', 'pipe', 'pipe'] }) };
+  });
   try {
     await waitUntil(() => status(port), 'proxy did not start');
     await waitUntil(

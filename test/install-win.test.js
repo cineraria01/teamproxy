@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { cmdPath, serverCmd, taskXml, wrapperCmd } from '../scripts/install-win.mjs';
+import { CLOSED_PORT } from './helpers/ports.js';
 
 const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const INSTALL = join(ROOT, 'scripts', 'install-win.mjs');
@@ -119,11 +120,8 @@ test('start: a task whose port is free is run; a server already answering is lef
   try {
     mkdirSync(join(t.home, '.config'), { recursive: true });
     writeFileSync(configOf('claude'), JSON.stringify({ proxy: { port: busy.address().port, host: '127.0.0.1' }, accounts: [] }));
-    const free = http.createServer();
-    await new Promise(done => free.listen(0, '127.0.0.1', done));
-    const freePort = free.address().port;
-    await new Promise(done => free.close(done));
-    writeFileSync(configOf('codex'), JSON.stringify({ provider: 'codex', proxy: { port: freePort, host: '127.0.0.1' }, accounts: [] }));
+    // Nobody answers there, so the task is run (the fake schtasks starts no server).
+    writeFileSync(configOf('codex'), JSON.stringify({ provider: 'codex', proxy: { port: CLOSED_PORT, host: '127.0.0.1' }, accounts: [] }));
     const r = await install([]);
     assert.equal(r.code, 0, r.out);
     assert.deepEqual(calls().filter(c => c[0] === '/Run').map(c => c[2]), ['teamcodex']);

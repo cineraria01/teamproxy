@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
+import { listen, listenOn, serveOnFreePort } from './helpers/ports.js';
 import {
   CURSOR_LANE_HOOKS,
   CURSOR_LANE_PERMISSIONS,
@@ -256,16 +257,6 @@ test('lane home: the tool fence is enforced and kept, old chats and transcripts 
 
 // ── the surface on a cursor-mode proxy ────────────────────────
 
-function listen(server, port = 0) {
-  return new Promise(resolve => server.listen(port, '127.0.0.1', () => resolve(server.address().port)));
-}
-
-async function freePort() {
-  const holder = http.createServer();
-  const port = await listen(holder);
-  await new Promise(resolve => holder.close(resolve));
-  return port;
-}
 
 function cursorAccount(name, extra = {}) {
   return {
@@ -312,13 +303,16 @@ async function openAIProxy(t, { accounts = [cursorAccount('cursor-1')], script, 
   const dir = await mkdtemp(join(tmpdir(), 'teamcursor-openai-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const fake = fakeSpawn(script ?? (() => agentResult('{"content":"ok"}')));
-  const port = await freePort();
-  const manager = new AccountManager(accounts, 0.98, 0, 8);
-  const proxy = createProxyServer(manager, {
-    provider, proxy: { port }, cursorUpstream: api ?? 'http://127.0.0.1:9', upstream: api ?? 'http://127.0.0.1:9',
-    cursorUsageRefresh: false, activeWarmup: false, cursorOpenAI: { dir, ...options }, ...extra,
-  }, { cursorOpenAISpawn: fake.spawn, cursorOpenAIEnv: { PATH: process.env.PATH, HOME: dir, TEAMCURSOR_CURSOR_BIN: '/fake/cursor-agent' } });
-  await listen(proxy, port);
+  // The lane endpoint carries proxy.port, so the port is chosen before the server exists.
+  const { port, manager, proxy } = await serveOnFreePort(async port => {
+    const manager = new AccountManager(accounts, 0.98, 0, 8);
+    const proxy = createProxyServer(manager, {
+      provider, proxy: { port }, cursorUpstream: api ?? 'http://127.0.0.1:9', upstream: api ?? 'http://127.0.0.1:9',
+      cursorUsageRefresh: false, activeWarmup: false, cursorOpenAI: { dir, ...options }, ...extra,
+    }, { cursorOpenAISpawn: fake.spawn, cursorOpenAIEnv: { PATH: process.env.PATH, HOME: dir, TEAMCURSOR_CURSOR_BIN: '/fake/cursor-agent' } });
+    await listenOn(proxy, port);
+    return { manager, proxy };
+  });
   t.after(() => new Promise(resolve => { proxy.closeAllConnections?.(); proxy.close(resolve); }));
   return { ...fake, manager, proxy, dir, url: `http://127.0.0.1:${port}` };
 }
@@ -516,7 +510,6 @@ test('a lane folder deleted while idle is rebuilt on the next request', async t 
 async function enoentProxy(t, { removeCwd = false } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'teamcursor-openai-enoent-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  const port = await freePort();
   const spawn = (bin, args, options) => {
     if (removeCwd) rmSync(options.cwd, { recursive: true, force: true });
     const child = new EventEmitter();
@@ -525,9 +518,10 @@ async function enoentProxy(t, { removeCwd = false } = {}) {
     return child;
   };
   const proxy = createProxyServer(new AccountManager([cursorAccount('cursor-1')], 0.98, 0, 8),
-    { provider: 'cursor', proxy: { port }, cursorUsageRefresh: false, cursorOpenAI: { dir } },
+    // No proxy.port: the spawn fails before any lane call, so the lane address is never dialed.
+    { provider: 'cursor', proxy: {}, cursorUsageRefresh: false, cursorOpenAI: { dir } },
     { cursorOpenAISpawn: spawn, cursorOpenAIEnv: { HOME: dir, TEAMCURSOR_CURSOR_BIN: '/nope/cursor-agent' } });
-  await listen(proxy, port);
+  const port = await listen(proxy);
   t.after(() => new Promise(resolve => proxy.close(resolve)));
   const res = await chat(`http://127.0.0.1:${port}`, { messages: [{ role: 'user', content: 'hi' }] });
   return { status: res.status, error: (await res.json()).error };

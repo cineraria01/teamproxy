@@ -11,6 +11,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { buildClaudeRecoveryEnv } from '../src/claude-auth.js';
 import { processStartToken } from '../src/platform.js';
+import { CLOSED_PORT, listen, serveOnFreePort } from './helpers/ports.js';
 import { stopChild } from './helpers/stop-child.js';
 
 const entry = fileURLToPath(new URL('../src/index.js', import.meta.url));
@@ -27,19 +28,8 @@ function malformedRecoveryHeaders() {
   ];
 }
 
-function listen(server) {
-  return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
-}
-
 function close(server) {
   return new Promise(resolve => server.close(resolve));
-}
-
-async function unusedPort() {
-  const holder = http.createServer();
-  const port = await listen(holder);
-  await close(holder);
-  return port;
 }
 
 async function waitUntil(check, message, timeoutMs = 5000) {
@@ -106,17 +96,19 @@ function request({ host = '127.0.0.1', port, path, method = 'GET', headers, body
 test('deployment drain requires proxy authentication and keeps lifecycle identity private', { timeout: 15000 }, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'teamclaude-deployment-drain-auth-'));
   const configPath = join(dir, 'config.json');
-  const port = await unusedPort();
-  await writeFile(configPath, JSON.stringify({
-    proxy: { port, apiKey: 'tc-test' },
-    upstream: 'http://127.0.0.1:9',
-    activeWarmup: false,
-    accounts: [{ name: 'api-test', type: 'apikey', apiKey: 'test-api-key' }],
-  }));
   const env = { ...process.env, TEAMCLAUDE_CONFIG: configPath };
-  const child = spawn(process.execPath, [entry, 'server'], {
-    env,
-    stdio: ['ignore', 'pipe', 'pipe'],
+  const { port, child } = await serveOnFreePort(async port => {
+    await writeFile(configPath, JSON.stringify({
+      proxy: { port, apiKey: 'tc-test' },
+      upstream: 'http://127.0.0.1:9',
+      activeWarmup: false,
+      accounts: [{ name: 'api-test', type: 'apikey', apiKey: 'test-api-key' }],
+    }));
+    const child = spawn(process.execPath, [entry, 'server'], {
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    return { configPath, child };
   });
 
   try {
@@ -158,7 +150,6 @@ test('proxy worker crash keeps the listener reachable and replacement serves the
   const dir = await mkdtemp(join(tmpdir(), 'teamclaude-supervisor-'));
   const configPath = join(dir, 'config.json');
   const statePath = join(dir, 'config.server.json');
-  const port = await unusedPort();
   let upstreamHits = 0;
   let upstreamBody = null;
   const upstream = http.createServer(async (req, res) => {
@@ -170,19 +161,23 @@ test('proxy worker crash keeps the listener reachable and replacement serves the
     res.end(JSON.stringify({ type: 'message', content: [{ type: 'text', text: 'continued' }] }));
   });
   const upstreamPort = await listen(upstream);
-  await writeFile(configPath, JSON.stringify({
-    proxy: { port, apiKey: 'tc-test' },
-    upstream: `http://127.0.0.1:${upstreamPort}`,
-    activeWarmup: false,
-    accounts: [{ name: 'api-test', type: 'apikey', apiKey: 'test-api-key' }],
-  }));
-
-  const child = spawn(process.execPath, [entry, 'server'], {
-    env: { ...process.env, TEAMCLAUDE_CONFIG: configPath },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
+  let port;
+  let child;
 
   try {
+    ({ port, child } = await serveOnFreePort(async port => {
+      await writeFile(configPath, JSON.stringify({
+        proxy: { port, apiKey: 'tc-test' },
+        upstream: `http://127.0.0.1:${upstreamPort}`,
+        activeWarmup: false,
+        accounts: [{ name: 'api-test', type: 'apikey', apiKey: 'test-api-key' }],
+      }));
+      const child = spawn(process.execPath, [entry, 'server'], {
+        env: { ...process.env, TEAMCLAUDE_CONFIG: configPath },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      return { configPath, child };
+    }));
     await waitUntil(() => status(port), 'proxy did not start');
     const initial = await waitUntil(
       () => readState(statePath),
@@ -242,7 +237,7 @@ test('proxy worker crash keeps the listener reachable and replacement serves the
     assert.deepEqual(upstreamBody, payload);
     assert.equal(child.exitCode, null, 'the supervisor process must survive a worker crash');
   } finally {
-    await stopChild(child);
+    if (child) await stopChild(child);
     await close(upstream);
     await rm(dir, { recursive: true, force: true });
   }
@@ -252,17 +247,18 @@ test('cleanly exited proxy worker restarts without closing the public listener',
   const dir = await mkdtemp(join(tmpdir(), 'teamclaude-supervisor-clean-exit-'));
   const configPath = join(dir, 'config.json');
   const statePath = join(dir, 'config.server.json');
-  const port = await unusedPort();
-  await writeFile(configPath, JSON.stringify({
-    proxy: { port, apiKey: 'tc-test' },
-    upstream: 'http://127.0.0.1:9',
-    activeWarmup: false,
-    accounts: [{ name: 'api-test', type: 'apikey', apiKey: 'test-api-key' }],
-  }));
-
-  const child = spawn(process.execPath, [entry, 'server'], {
-    env: { ...process.env, TEAMCLAUDE_CONFIG: configPath },
-    stdio: ['ignore', 'pipe', 'pipe'],
+  const { port, child } = await serveOnFreePort(async port => {
+    await writeFile(configPath, JSON.stringify({
+      proxy: { port, apiKey: 'tc-test' },
+      upstream: 'http://127.0.0.1:9',
+      activeWarmup: false,
+      accounts: [{ name: 'api-test', type: 'apikey', apiKey: 'test-api-key' }],
+    }));
+    const child = spawn(process.execPath, [entry, 'server'], {
+      env: { ...process.env, TEAMCLAUDE_CONFIG: configPath },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    return { configPath, child };
   });
 
   try {
@@ -304,20 +300,21 @@ test('unresponsive proxy worker is replaced while the public listener stays avai
   const dir = await mkdtemp(join(tmpdir(), 'teamclaude-supervisor-health-'));
   const configPath = join(dir, 'config.json');
   const statePath = join(dir, 'config.server.json');
-  const port = await unusedPort();
-  await writeFile(configPath, JSON.stringify({
-    proxy: { port, apiKey: 'tc-test' },
-    upstream: 'http://127.0.0.1:9',
-    activeWarmup: false,
-    workerHealthIntervalMs: 50,
-    workerHealthTimeoutMs: 100,
-    workerHealthFailureThreshold: 2,
-    accounts: [{ name: 'api-test', type: 'apikey', apiKey: 'test-api-key' }],
-  }));
-
-  const child = spawn(process.execPath, [entry, 'server'], {
-    env: { ...process.env, TEAMCLAUDE_CONFIG: configPath },
-    stdio: ['ignore', 'pipe', 'pipe'],
+  const { port, child } = await serveOnFreePort(async port => {
+    await writeFile(configPath, JSON.stringify({
+      proxy: { port, apiKey: 'tc-test' },
+      upstream: 'http://127.0.0.1:9',
+      activeWarmup: false,
+      workerHealthIntervalMs: 50,
+      workerHealthTimeoutMs: 100,
+      workerHealthFailureThreshold: 2,
+      accounts: [{ name: 'api-test', type: 'apikey', apiKey: 'test-api-key' }],
+    }));
+    const child = spawn(process.execPath, [entry, 'server'], {
+      env: { ...process.env, TEAMCLAUDE_CONFIG: configPath },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    return { configPath, child };
   });
   let stoppedWorkerPid = null;
 
@@ -351,7 +348,6 @@ test('unresponsive proxy worker is replaced while the public listener stays avai
 test('supervisor strips request headers nominated by Connection before worker forwarding', { timeout: 15000 }, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'teamclaude-supervisor-hop-'));
   const configPath = join(dir, 'config.json');
-  const port = await unusedPort();
   let receivedHeaders;
   const upstream = http.createServer((req, res) => {
     req.resume();
@@ -362,19 +358,23 @@ test('supervisor strips request headers nominated by Connection before worker fo
     });
   });
   const upstreamPort = await listen(upstream);
-  await writeFile(configPath, JSON.stringify({
-    proxy: { port, apiKey: 'tc-test' },
-    upstream: `http://127.0.0.1:${upstreamPort}`,
-    activeWarmup: false,
-    accounts: [{ name: 'primary', type: 'apikey', apiKey: 'placeholder' }],
-  }));
-
-  const child = spawn(process.execPath, [entry, 'server'], {
-    env: { ...process.env, TEAMCLAUDE_CONFIG: configPath },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
+  let port;
+  let child;
 
   try {
+    ({ port, child } = await serveOnFreePort(async port => {
+      await writeFile(configPath, JSON.stringify({
+        proxy: { port, apiKey: 'tc-test' },
+        upstream: `http://127.0.0.1:${upstreamPort}`,
+        activeWarmup: false,
+        accounts: [{ name: 'primary', type: 'apikey', apiKey: 'placeholder' }],
+      }));
+      const child = spawn(process.execPath, [entry, 'server'], {
+        env: { ...process.env, TEAMCLAUDE_CONFIG: configPath },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      return { configPath, child };
+    }));
     await waitUntil(() => status(port), 'proxy did not start');
     const response = await request({
       port,
@@ -390,7 +390,7 @@ test('supervisor strips request headers nominated by Connection before worker fo
     assert.equal(response.status, 200);
     assert.equal(receivedHeaders['x-hop-marker'], undefined);
   } finally {
-    await stopChild(child);
+    if (child) await stopChild(child);
     await close(upstream);
     await rm(dir, { recursive: true, force: true });
   }
@@ -399,7 +399,6 @@ test('supervisor strips request headers nominated by Connection before worker fo
 test('supervisor authenticates keyless native BYOK requests while browser and remote requests stay gated', { timeout: 15000 }, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'teamclaude-supervisor-byok-local-'));
   const configPath = join(dir, 'config.json');
-  const port = await unusedPort();
   const seen = [];
   const upstream = http.createServer(async (req, res) => {
     const chunks = [];
@@ -409,22 +408,27 @@ test('supervisor authenticates keyless native BYOK requests while browser and re
     res.end('{}');
   });
   const upstreamPort = await listen(upstream);
-  await writeFile(configPath, JSON.stringify({
-    proxy: { port, apiKey: 'tc-test' },
-    upstream: `http://127.0.0.1:${upstreamPort}`,
-    activeWarmup: false,
-    byok: { enabled: true, apiKey: 'byok-test-secret-0123456789', minUsableAccounts: 0, allowLocalWithoutKey: true },
-    accounts: [{ name: 'primary', type: 'apikey', apiKey: 'fixture-upstream' }],
-  }));
-  const child = spawn(process.execPath, [entry, 'server'], {
-    env: { ...process.env, TEAMCLAUDE_CONFIG: configPath },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
+  let port;
+  let child;
   const body = JSON.stringify({ model: 'claude-opus-5-5', system: '셀비 AI 연결 시험입니다.', messages: [] });
   const send = (headers = {}, host = '127.0.0.1', path = '/byok/v1/messages') => request({
     host, port, path, method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body,
   });
   try {
+    ({ port, child } = await serveOnFreePort(async port => {
+      await writeFile(configPath, JSON.stringify({
+        proxy: { port, apiKey: 'tc-test' },
+        upstream: `http://127.0.0.1:${upstreamPort}`,
+        activeWarmup: false,
+        byok: { enabled: true, apiKey: 'byok-test-secret-0123456789', minUsableAccounts: 0, allowLocalWithoutKey: true },
+        accounts: [{ name: 'primary', type: 'apikey', apiKey: 'fixture-upstream' }],
+      }));
+      const child = spawn(process.execPath, [entry, 'server'], {
+        env: { ...process.env, TEAMCLAUDE_CONFIG: configPath },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      return { configPath, child };
+    }));
     await waitUntil(() => status(port), 'proxy did not start');
     assert.equal((await send()).status, 200);
     assert.equal(seen.length, 1);
@@ -445,7 +449,7 @@ test('supervisor authenticates keyless native BYOK requests while browser and re
     assert.equal((await send({}, '127.0.0.1', '/v1/messages')).status, 200);
     assert.equal(seen[1].body, body, 'ordinary Claude Code request bytes stay unchanged');
   } finally {
-    await stopChild(child);
+    if (child) await stopChild(child);
     await close(upstream);
     await rm(dir, { recursive: true, force: true });
   }
@@ -460,17 +464,18 @@ test('supervisor preserves proxy API-key authentication for remote clients', { t
 
   const dir = await mkdtemp(join(tmpdir(), 'teamclaude-supervisor-auth-'));
   const configPath = join(dir, 'config.json');
-  const port = await unusedPort();
-  await writeFile(configPath, JSON.stringify({
-    proxy: { port, apiKey: 'tc-remote-auth' },
-    upstream: 'http://127.0.0.1:9',
-    activeWarmup: false,
-    accounts: [{ name: 'operator@example.test', type: 'apikey', apiKey: 'test-api-key' }],
-  }));
-
-  const child = spawn(process.execPath, [entry, 'server'], {
-    env: { ...process.env, TEAMCLAUDE_CONFIG: configPath },
-    stdio: ['ignore', 'pipe', 'pipe'],
+  const { port, child } = await serveOnFreePort(async port => {
+    await writeFile(configPath, JSON.stringify({
+      proxy: { port, apiKey: 'tc-remote-auth' },
+      upstream: 'http://127.0.0.1:9',
+      activeWarmup: false,
+      accounts: [{ name: 'operator@example.test', type: 'apikey', apiKey: 'test-api-key' }],
+    }));
+    const child = spawn(process.execPath, [entry, 'server'], {
+      env: { ...process.env, TEAMCLAUDE_CONFIG: configPath },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    return { configPath, child };
   });
 
   try {
@@ -577,20 +582,21 @@ test('supervisor rejects remote account rotation even with a valid proxy API key
 
   const dir = await mkdtemp(join(tmpdir(), 'teamclaude-supervisor-rotate-auth-'));
   const configPath = join(dir, 'config.json');
-  const port = await unusedPort();
-  await writeFile(configPath, JSON.stringify({
-    proxy: { port, apiKey: 'tc-remote-rotate' },
-    upstream: 'http://127.0.0.1:9',
-    activeWarmup: false,
-    accounts: [
-      { name: 'account-a', type: 'apikey', apiKey: 'fixture-a' },
-      { name: 'account-b', type: 'apikey', apiKey: 'fixture-b' },
-    ],
-  }));
-
-  const child = spawn(process.execPath, [entry, 'server'], {
-    env: { ...process.env, TEAMCLAUDE_CONFIG: configPath },
-    stdio: ['ignore', 'pipe', 'pipe'],
+  const { port, child } = await serveOnFreePort(async port => {
+    await writeFile(configPath, JSON.stringify({
+      proxy: { port, apiKey: 'tc-remote-rotate' },
+      upstream: 'http://127.0.0.1:9',
+      activeWarmup: false,
+      accounts: [
+        { name: 'account-a', type: 'apikey', apiKey: 'fixture-a' },
+        { name: 'account-b', type: 'apikey', apiKey: 'fixture-b' },
+      ],
+    }));
+    const child = spawn(process.execPath, [entry, 'server'], {
+      env: { ...process.env, TEAMCLAUDE_CONFIG: configPath },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    return { configPath, child };
   });
 
   try {
@@ -678,19 +684,20 @@ test('supervisor rejects malformed loopback recovery markers before worker routi
 }, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'teamclaude-supervisor-local-recovery-'));
   const configPath = join(dir, 'config.json');
-  const port = await unusedPort();
-  await writeFile(configPath, JSON.stringify({
-    proxy: { port, apiKey: 'tc-local-recovery' },
-    upstream: 'http://127.0.0.1:9',
-    activeWarmup: false,
-    accounts: [
-      { name: 'account-a', type: 'apikey', apiKey: 'fixture-a' },
-    ],
-  }));
-
-  const child = spawn(process.execPath, [entry, 'server'], {
-    env: { ...process.env, TEAMCLAUDE_CONFIG: configPath },
-    stdio: ['ignore', 'pipe', 'pipe'],
+  const { port, child } = await serveOnFreePort(async port => {
+    await writeFile(configPath, JSON.stringify({
+      proxy: { port, apiKey: 'tc-local-recovery' },
+      upstream: 'http://127.0.0.1:9',
+      activeWarmup: false,
+      accounts: [
+        { name: 'account-a', type: 'apikey', apiKey: 'fixture-a' },
+      ],
+    }));
+    const child = spawn(process.execPath, [entry, 'server'], {
+      env: { ...process.env, TEAMCLAUDE_CONFIG: configPath },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    return { configPath, child };
   });
 
   try {
@@ -719,7 +726,6 @@ test('supervisor rejects malformed loopback recovery markers before worker routi
 test('supervisor preserves worker session affinity for a public keep-alive connection', { timeout: 15000 }, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'teamclaude-supervisor-affinity-'));
   const configPath = join(dir, 'config.json');
-  const port = await unusedPort();
   const served = [];
   const reset = String(Math.floor((Date.now() + 60 * 60 * 1000) / 1000));
   const upstream = http.createServer((req, res) => {
@@ -732,25 +738,8 @@ test('supervisor preserves worker session affinity for a public keep-alive conne
     res.end('{"ok":true}');
   });
   const upstreamPort = await listen(upstream);
-  await writeFile(configPath, JSON.stringify({
-    proxy: { port, apiKey: 'tc-test' },
-    upstream: `http://127.0.0.1:${upstreamPort}`,
-    activeWarmup: false,
-    reevalIntervalMs: 1,
-    accounts: [
-      { name: 'api-a', type: 'apikey', apiKey: 'account-a' },
-      { name: 'api-b', type: 'apikey', apiKey: 'account-b' },
-    ],
-  }));
-
-  const child = spawn(process.execPath, [entry, 'server'], {
-    env: {
-      ...process.env,
-      TEAMCLAUDE_PROVIDER: 'anthropic',
-      TEAMCLAUDE_CONFIG: configPath,
-    },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
+  let port;
+  let child;
   const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
   const call = () => request({
     port,
@@ -762,6 +751,27 @@ test('supervisor preserves worker session affinity for a public keep-alive conne
   });
 
   try {
+    ({ port, child } = await serveOnFreePort(async port => {
+      await writeFile(configPath, JSON.stringify({
+        proxy: { port, apiKey: 'tc-test' },
+        upstream: `http://127.0.0.1:${upstreamPort}`,
+        activeWarmup: false,
+        reevalIntervalMs: 1,
+        accounts: [
+          { name: 'api-a', type: 'apikey', apiKey: 'account-a' },
+          { name: 'api-b', type: 'apikey', apiKey: 'account-b' },
+        ],
+      }));
+      const child = spawn(process.execPath, [entry, 'server'], {
+        env: {
+          ...process.env,
+          TEAMCLAUDE_PROVIDER: 'anthropic',
+          TEAMCLAUDE_CONFIG: configPath,
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      return { configPath, child };
+    }));
     await waitUntil(() => status(port), 'proxy did not start');
     await call();
     await call();
@@ -778,7 +788,7 @@ test('supervisor preserves worker session affinity for a public keep-alive conne
     );
   } finally {
     agent.destroy();
-    await stopChild(child);
+    if (child) await stopChild(child);
     await close(upstream);
     await rm(dir, { recursive: true, force: true });
   }
@@ -788,19 +798,12 @@ test('teamclaude run starts a missing proxy before launching Claude Code', { tim
   const dir = await mkdtemp(join(tmpdir(), 'teamclaude-run-autostart-'));
   const configPath = join(dir, 'config.json');
   const fakeClaude = join(dir, 'claude');
-  const port = await unusedPort();
   await writeFile(fakeClaude, `#!/usr/bin/env node
 const response = await fetch(process.env.ANTHROPIC_BASE_URL + '/teamclaude/status');
 const body = await response.json();
 console.log(JSON.stringify({ ok: response.ok, accounts: body.accounts.length }));
 `);
   await chmod(fakeClaude, 0o755);
-  await writeFile(configPath, JSON.stringify({
-    proxy: { port, apiKey: 'tc-test' },
-    upstream: 'http://127.0.0.1:9',
-    activeWarmup: false,
-    accounts: [{ name: 'api-test', type: 'apikey', apiKey: 'test-api-key' }],
-  }));
 
   const env = {
     ...process.env,
@@ -812,18 +815,31 @@ console.log(JSON.stringify({ ok: response.ok, accounts: body.accounts.length }))
 
   let runChild;
   try {
-    runChild = spawn(process.execPath, [entry, 'run'], {
-      env,
-      signal: t.signal,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    runChild.stdout.setEncoding('utf8');
-    runChild.stderr.setEncoding('utf8');
     let stdout = '';
     let stderr = '';
-    runChild.stdout.on('data', chunk => { stdout += chunk; });
-    runChild.stderr.on('data', chunk => { stderr += chunk; });
-    const [exitCode, signal] = await once(runChild, 'close');
+    let closed;
+    ({ child: runChild, closed } = await serveOnFreePort(async port => {
+      await writeFile(configPath, JSON.stringify({
+        proxy: { port, apiKey: 'tc-test' },
+        upstream: 'http://127.0.0.1:9',
+        activeWarmup: false,
+        accounts: [{ name: 'api-test', type: 'apikey', apiKey: 'test-api-key' }],
+      }));
+      const child = spawn(process.execPath, [entry, 'run'], {
+        env,
+        signal: t.signal,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      child.stdout.setEncoding('utf8');
+      child.stderr.setEncoding('utf8');
+      stdout = '';
+      stderr = '';
+      child.stdout.on('data', chunk => { stdout += chunk; });
+      child.stderr.on('data', chunk => { stderr += chunk; });
+      // `run` may end while the helper still checks the port: listen for 'close' before it can fire.
+      return { configPath, child, closed: once(child, 'close') };
+    }));
+    const [exitCode, signal] = await closed;
     assert.equal(signal, null, stderr);
     assert.equal(exitCode, 0, stderr);
     assert.deepEqual(JSON.parse(stdout.trim()), { ok: true, accounts: 1 });
@@ -876,16 +892,17 @@ test('stop refuses a cross-wired state when listener ownership cannot be verifie
   try {
     for (const name of ['first', 'second']) {
       const configPath = join(dir, `${name}.json`);
-      const port = await unusedPort();
-      await writeFile(configPath, JSON.stringify({
-        proxy: { port, apiKey: 'tc-test' },
-        upstream: 'http://127.0.0.1:9',
-        activeWarmup: false,
-        accounts: [{ name: 'api-test', type: 'apikey', apiKey: 'test-api-key' }],
-      }));
       const env = { ...process.env, TEAMCLAUDE_PROVIDER: 'anthropic', TEAMCLAUDE_CONFIG: configPath };
       delete env.TEAMCLAUDE_SESSION_SUPERVISED;
-      const child = spawn(process.execPath, [entry, 'server'], { env, stdio: 'ignore' });
+      const { port, child } = await serveOnFreePort(async port => {
+        await writeFile(configPath, JSON.stringify({
+          proxy: { port, apiKey: 'tc-test' },
+          upstream: 'http://127.0.0.1:9',
+          activeWarmup: false,
+          accounts: [{ name: 'api-test', type: 'apikey', apiKey: 'test-api-key' }],
+        }));
+        return { configPath, child: spawn(process.execPath, [entry, 'server'], { env, stdio: 'ignore' }) };
+      });
       children.push(child);
       await waitUntil(() => status(port), `${name} proxy did not start`);
       const statePath = join(dir, `${name}.server.json`);
@@ -964,17 +981,17 @@ process.exit(r.status ?? 1);
 
 async function startPlainServer(dir, extraEnv = {}) {
   const configPath = join(dir, 'config.json');
-  const port = await unusedPort();
-  await writeFile(configPath, JSON.stringify({
-    proxy: { port, apiKey: 'tc-test' },
-    upstream: 'http://127.0.0.1:9',
-    activeWarmup: false,
-    accounts: [{ name: 'api-test', type: 'apikey', apiKey: 'test-api-key' }],
-  }));
   const env = { ...process.env, TEAMCLAUDE_PROVIDER: 'anthropic', TEAMCLAUDE_CONFIG: configPath, ...extraEnv };
   delete env.TEAMCLAUDE_SESSION_SUPERVISED;
-  const child = spawn(process.execPath, [entry, 'server'], { env, stdio: 'ignore' });
-  await waitUntil(() => status(port), 'proxy did not start');
+  const { port, child } = await serveOnFreePort(async port => {
+    await writeFile(configPath, JSON.stringify({
+      proxy: { port, apiKey: 'tc-test' },
+      upstream: 'http://127.0.0.1:9',
+      activeWarmup: false,
+      accounts: [{ name: 'api-test', type: 'apikey', apiKey: 'test-api-key' }],
+    }));
+    return { configPath, child: spawn(process.execPath, [entry, 'server'], { env, stdio: 'ignore' }) };
+  });
   const statePath = join(dir, 'config.server.json');
   const state = await waitUntil(() => readState(statePath), 'state was not written');
   return { child, env, port, state, statePath };
@@ -1049,16 +1066,6 @@ test('CLI remove reloads the live worker while preserving the public supervisor'
   const dir = await mkdtemp(join(tmpdir(), 'teamclaude-live-remove-'));
   const configPath = join(dir, 'config.json');
   const statePath = join(dir, 'config.server.json');
-  const port = await unusedPort();
-  await writeFile(configPath, JSON.stringify({
-    proxy: { port, apiKey: 'tc-test' },
-    upstream: 'http://127.0.0.1:9',
-    activeWarmup: false,
-    accounts: [
-      { name: 'keep', type: 'apikey', apiKey: 'key-a' },
-      { name: 'remove-me', type: 'apikey', apiKey: 'key-b' },
-    ],
-  }));
   const localizedSource = join(dir, '한글');
   await symlink(dirname(entry), localizedSource, 'dir');
   const localizedEntry = join(localizedSource, 'index.js');
@@ -1084,9 +1091,21 @@ setTimeout(() => {
     TEAMCLAUDE_CONFIG: configPath,
     PATH: `${bin}:${process.env.PATH}`,
   };
-  const child = spawn(process.execPath, [localizedEntry, 'server'], {
-    env,
-    stdio: ['ignore', 'pipe', 'pipe'],
+  const { port, child } = await serveOnFreePort(async port => {
+    await writeFile(configPath, JSON.stringify({
+      proxy: { port, apiKey: 'tc-test' },
+      upstream: 'http://127.0.0.1:9',
+      activeWarmup: false,
+      accounts: [
+        { name: 'keep', type: 'apikey', apiKey: 'key-a' },
+        { name: 'remove-me', type: 'apikey', apiKey: 'key-b' },
+      ],
+    }));
+    const child = spawn(process.execPath, [localizedEntry, 'server'], {
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    return { configPath, child };
   });
 
   try {
@@ -1151,7 +1170,6 @@ test('SIGHUP replaces a same-name account when its UUID changes', { timeout: 150
   const dir = await mkdtemp(join(tmpdir(), 'teamclaude-live-identity-'));
   const configPath = join(dir, 'config.json');
   const statePath = join(dir, 'config.server.json');
-  const port = await unusedPort();
   const reset = String(Math.floor((Date.now() + 3600_000) / 1000));
   const upstream = http.createServer((_req, res) => {
     res.writeHead(200, {
@@ -1162,30 +1180,35 @@ test('SIGHUP replaces a same-name account when its UUID changes', { timeout: 150
     res.end(JSON.stringify({ ok: true }));
   });
   const upstreamPort = await listen(upstream);
-  await writeFile(configPath, JSON.stringify({
-    proxy: { port, apiKey: 'tc-test' },
-    upstream: `http://127.0.0.1:${upstreamPort}`,
-    activeWarmup: false,
-    accounts: [{
-      name: 'same-name',
-      type: 'oauth',
-      accountUuid: 'old-uuid',
-      accessToken: 'old-placeholder',
-      refreshToken: 'old-placeholder',
-      expiresAt: Date.now() + 3600_000,
-    }],
-  }));
   const env = { ...process.env, TEAMCLAUDE_CONFIG: configPath };
-  const child = spawn(process.execPath, [entry, 'server'], {
-    env,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
+  let port;
+  let child;
   let output = '';
   let errors = '';
-  child.stdout.on('data', chunk => { output += chunk; });
-  child.stderr.on('data', chunk => { errors += chunk; });
 
   try {
+    ({ port, child } = await serveOnFreePort(async port => {
+      await writeFile(configPath, JSON.stringify({
+        proxy: { port, apiKey: 'tc-test' },
+        upstream: `http://127.0.0.1:${upstreamPort}`,
+        activeWarmup: false,
+        accounts: [{
+          name: 'same-name',
+          type: 'oauth',
+          accountUuid: 'old-uuid',
+          accessToken: 'old-placeholder',
+          refreshToken: 'old-placeholder',
+          expiresAt: Date.now() + 3600_000,
+        }],
+      }));
+      const child = spawn(process.execPath, [entry, 'server'], {
+        env,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      return { configPath, child };
+    }));
+    child.stdout.on('data', chunk => { output += chunk; });
+    child.stderr.on('data', chunk => { errors += chunk; });
     try {
       await waitUntil(() => status(port), 'proxy did not start');
     } catch (err) {
@@ -1228,7 +1251,7 @@ test('SIGHUP replaces a same-name account when its UUID changes', { timeout: 150
     assert.equal((await readState(statePath)).workerPid, initial.workerPid,
       'identity replacement should not restart the worker');
   } finally {
-    await stopChild(child);
+    if (child) await stopChild(child);
     await close(upstream);
     await rm(dir, { recursive: true, force: true });
   }
@@ -1237,7 +1260,6 @@ test('SIGHUP replaces a same-name account when its UUID changes', { timeout: 150
 test('supervisor buffer budget limits the double-buffered public request count', { timeout: 15000 }, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'teamclaude-public-budget-'));
   const configPath = join(dir, 'config.json');
-  const port = await unusedPort();
   const maxRequestBytes = 1024;
   const maxBufferedRequestBytes = 2048;
   const heldBody = Buffer.alloc(maxRequestBytes, 'x');
@@ -1253,32 +1275,37 @@ test('supervisor buffer budget limits the double-buffered public request count',
     res.end('{}');
   });
   const upstreamPort = await listen(upstream);
-  await writeFile(configPath, JSON.stringify({
-    proxy: { port, apiKey: 'tc-test' },
-    upstream: `http://127.0.0.1:${upstreamPort}`,
-    activeWarmup: false,
-    maxConcurrentPerAccount: 8,
-    overflowQueueMaxDepth: 8,
-    maxRequestBytes,
-    maxBufferedRequestBytes,
-    accounts: [{
-      name: 'budget-account',
-      type: 'oauth',
-      accountUuid: 'budget-uuid',
-      accessToken: 'budget-placeholder',
-      refreshToken: 'budget-placeholder',
-      expiresAt: Date.now() + 3600_000,
-    }],
-  }));
   const env = { ...process.env, TEAMCLAUDE_CONFIG: configPath };
-  const child = spawn(process.execPath, [entry, 'server'], {
-    env,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
+  let port;
+  let child;
   const firstAbort = new AbortController();
   let first = null;
 
   try {
+    ({ port, child } = await serveOnFreePort(async port => {
+      await writeFile(configPath, JSON.stringify({
+        proxy: { port, apiKey: 'tc-test' },
+        upstream: `http://127.0.0.1:${upstreamPort}`,
+        activeWarmup: false,
+        maxConcurrentPerAccount: 8,
+        overflowQueueMaxDepth: 8,
+        maxRequestBytes,
+        maxBufferedRequestBytes,
+        accounts: [{
+          name: 'budget-account',
+          type: 'oauth',
+          accountUuid: 'budget-uuid',
+          accessToken: 'budget-placeholder',
+          refreshToken: 'budget-placeholder',
+          expiresAt: Date.now() + 3600_000,
+        }],
+      }));
+      const child = spawn(process.execPath, [entry, 'server'], {
+        env,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      return { configPath, child };
+    }));
     await waitUntil(() => status(port), 'proxy did not start');
     first = fetch(`http://127.0.0.1:${port}/v1/messages`, {
       method: 'POST',
@@ -1299,7 +1326,7 @@ test('supervisor buffer budget limits the double-buffered public request count',
   } finally {
     firstAbort.abort();
     if (first) await first;
-    await stopChild(child);
+    if (child) await stopChild(child);
     await close(upstream);
     await rm(dir, { recursive: true, force: true });
   }
@@ -1308,7 +1335,6 @@ test('supervisor buffer budget limits the double-buffered public request count',
 test('supervisor admits five small held POSTs by actual request byte budget', { timeout: 15000 }, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'teamclaude-public-actual-budget-'));
   const configPath = join(dir, 'config.json');
-  const port = await unusedPort();
   const heldResponses = [];
   let upstreamHits = 0;
   const upstream = http.createServer((_req, res) => {
@@ -1321,32 +1347,38 @@ test('supervisor admits five small held POSTs by actual request byte budget', { 
     res.end('{}');
   });
   const upstreamPort = await listen(upstream);
-  await writeFile(configPath, JSON.stringify({
-    proxy: { port, apiKey: 'tc-test' },
-    upstream: `http://127.0.0.1:${upstreamPort}`,
-    activeWarmup: false,
-    maxConcurrentPerAccount: 8,
-    overflowQueueMaxDepth: 0,
-    maxRequestBytes: 1024,
-    maxBufferedRequestBytes: 8192,
-    accounts: [{
-      name: 'actual-budget-account',
-      type: 'oauth',
-      accountUuid: 'actual-budget-uuid',
-      accessToken: 'x',
-      refreshToken: 'x',
-      expiresAt: Date.now() + 3600_000,
-    }],
-  }));
-  const child = spawn(process.execPath, [entry, 'server'], {
-    env: { ...process.env, TEAMCLAUDE_CONFIG: configPath },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
+  let port;
+  let child;
   let childStderr = '';
-  child.stderr.on('data', chunk => { childStderr += chunk; });
   const heldRequests = [];
 
   try {
+    ({ port, child } = await serveOnFreePort(async port => {
+      await writeFile(configPath, JSON.stringify({
+        proxy: { port, apiKey: 'tc-test' },
+        upstream: `http://127.0.0.1:${upstreamPort}`,
+        activeWarmup: false,
+        maxConcurrentPerAccount: 8,
+        overflowQueueMaxDepth: 0,
+        maxRequestBytes: 1024,
+        maxBufferedRequestBytes: 8192,
+        accounts: [{
+          name: 'actual-budget-account',
+          type: 'oauth',
+          accountUuid: 'actual-budget-uuid',
+          accessToken: 'x',
+          refreshToken: 'x',
+          expiresAt: Date.now() + 3600_000,
+        }],
+      }));
+      const child = spawn(process.execPath, [entry, 'server'], {
+        env: { ...process.env, TEAMCLAUDE_CONFIG: configPath },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      childStderr = '';
+      child.stderr.on('data', chunk => { childStderr += chunk; });
+      return { configPath, child };
+    }));
     await waitUntil(() => status(port), 'proxy did not start').catch(err => {
       err.message += `: ${childStderr.trim()}`;
       throw err;
@@ -1378,7 +1410,7 @@ test('supervisor admits five small held POSTs by actual request byte budget', { 
       response.end('{}');
     }
     await Promise.allSettled(heldRequests);
-    await stopChild(child);
+    if (child) await stopChild(child);
     await close(upstream);
     await rm(dir, { recursive: true, force: true });
   }
@@ -1387,7 +1419,6 @@ test('supervisor admits five small held POSTs by actual request byte budget', { 
 test('supervisor releases admission after a partial request body deadline', { timeout: 15000 }, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'teamclaude-public-body-timeout-'));
   const configPath = join(dir, 'config.json');
-  const port = await unusedPort();
   let upstreamHits = 0;
   const upstream = http.createServer((_req, res) => {
     upstreamHits += 1;
@@ -1395,28 +1426,33 @@ test('supervisor releases admission after a partial request body deadline', { ti
     res.end('{}');
   });
   const upstreamPort = await listen(upstream);
-  await writeFile(configPath, JSON.stringify({
-    proxy: { port, apiKey: 'tc-test' },
-    upstream: `http://127.0.0.1:${upstreamPort}`,
-    activeWarmup: false,
-    maxConcurrentPerAccount: 1,
-    overflowQueueMaxDepth: 0,
-    maxRequestBytes: 1024,
-    maxBufferedRequestBytes: 2048,
-    requestBodyTimeoutMs: 100,
-    accounts: [{
-      name: 'body-timeout-account',
-      type: 'apikey',
-      apiKey: 'body-timeout-placeholder',
-    }],
-  }));
-  const child = spawn(process.execPath, [entry, 'server'], {
-    env: { ...process.env, TEAMCLAUDE_CONFIG: configPath },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
+  let port;
+  let child;
   let partialRequest = null;
 
   try {
+    ({ port, child } = await serveOnFreePort(async port => {
+      await writeFile(configPath, JSON.stringify({
+        proxy: { port, apiKey: 'tc-test' },
+        upstream: `http://127.0.0.1:${upstreamPort}`,
+        activeWarmup: false,
+        maxConcurrentPerAccount: 1,
+        overflowQueueMaxDepth: 0,
+        maxRequestBytes: 1024,
+        maxBufferedRequestBytes: 2048,
+        requestBodyTimeoutMs: 100,
+        accounts: [{
+          name: 'body-timeout-account',
+          type: 'apikey',
+          apiKey: 'body-timeout-placeholder',
+        }],
+      }));
+      const child = spawn(process.execPath, [entry, 'server'], {
+        env: { ...process.env, TEAMCLAUDE_CONFIG: configPath },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      return { configPath, child };
+    }));
     await waitUntil(() => status(port), 'proxy did not start');
     const timeoutResponse = new Promise((resolve, reject) => {
       partialRequest = http.request({
@@ -1461,7 +1497,7 @@ test('supervisor releases admission after a partial request body deadline', { ti
     assert.equal(upstreamHits, 1);
   } finally {
     partialRequest?.destroy();
-    await stopChild(child);
+    if (child) await stopChild(child);
     await close(upstream);
     await rm(dir, { recursive: true, force: true });
   }
@@ -1470,7 +1506,6 @@ test('supervisor releases admission after a partial request body deadline', { ti
 test('supervisor rejects when the budget cannot fit one double-buffered request', { timeout: 15000 }, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'teamclaude-public-budget-minimum-'));
   const configPath = join(dir, 'config.json');
-  const port = await unusedPort();
   const maxRequestBytes = 1024;
   const maxBufferedRequestBytes = 2047;
   const body = Buffer.alloc(maxRequestBytes, 'x');
@@ -1483,28 +1518,33 @@ test('supervisor rejects when the budget cannot fit one double-buffered request'
     res.end('{}');
   });
   const upstreamPort = await listen(upstream);
-  await writeFile(configPath, JSON.stringify({
-    proxy: { port, apiKey: 'tc-test' },
-    upstream: `http://127.0.0.1:${upstreamPort}`,
-    activeWarmup: false,
-    maxRequestBytes,
-    maxBufferedRequestBytes,
-    accounts: [{
-      name: 'budget-account',
-      type: 'oauth',
-      accountUuid: 'budget-uuid',
-      accessToken: 'budget-placeholder',
-      refreshToken: 'budget-placeholder',
-      expiresAt: Date.now() + 3600_000,
-    }],
-  }));
   const env = { ...process.env, TEAMCLAUDE_CONFIG: configPath };
-  const child = spawn(process.execPath, [entry, 'server'], {
-    env,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
+  let port;
+  let child;
 
   try {
+    ({ port, child } = await serveOnFreePort(async port => {
+      await writeFile(configPath, JSON.stringify({
+        proxy: { port, apiKey: 'tc-test' },
+        upstream: `http://127.0.0.1:${upstreamPort}`,
+        activeWarmup: false,
+        maxRequestBytes,
+        maxBufferedRequestBytes,
+        accounts: [{
+          name: 'budget-account',
+          type: 'oauth',
+          accountUuid: 'budget-uuid',
+          accessToken: 'budget-placeholder',
+          refreshToken: 'budget-placeholder',
+          expiresAt: Date.now() + 3600_000,
+        }],
+      }));
+      const child = spawn(process.execPath, [entry, 'server'], {
+        env,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      return { configPath, child };
+    }));
     await waitUntil(() => status(port), 'proxy did not start');
     const response = await request({
       port,
@@ -1516,7 +1556,7 @@ test('supervisor rejects when the budget cannot fit one double-buffered request'
     assert.equal(response.status, 429);
     assert.equal(upstreamHits, 0, 'an under-sized supervisor budget must reject before the worker');
   } finally {
-    await stopChild(child);
+    if (child) await stopChild(child);
     await close(upstream);
     await rm(dir, { recursive: true, force: true });
   }
@@ -1525,34 +1565,38 @@ test('supervisor rejects when the budget cannot fit one double-buffered request'
 test('supervisor rejects an oversized body before the request ends', { timeout: 15000 }, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'teamclaude-public-body-limit-'));
   const configPath = join(dir, 'config.json');
-  const port = await unusedPort();
   const upstream = http.createServer((_req, res) => {
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end('{}');
   });
   const upstreamPort = await listen(upstream);
-  await writeFile(configPath, JSON.stringify({
-    proxy: { port, apiKey: 'tc-test' },
-    upstream: `http://127.0.0.1:${upstreamPort}`,
-    activeWarmup: false,
-    maxRequestBytes: 4,
-    maxBufferedRequestBytes: 8,
-    accounts: [{
-      name: 'body-limit-account',
-      type: 'oauth',
-      accountUuid: 'body-limit-uuid',
-      accessToken: 'body-limit-placeholder',
-      refreshToken: 'body-limit-placeholder',
-      expiresAt: Date.now() + 3600_000,
-    }],
-  }));
-  const child = spawn(process.execPath, [entry, 'server'], {
-    env: { ...process.env, TEAMCLAUDE_CONFIG: configPath },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
+  let port;
+  let child;
   let request = null;
 
   try {
+    ({ port, child } = await serveOnFreePort(async port => {
+      await writeFile(configPath, JSON.stringify({
+        proxy: { port, apiKey: 'tc-test' },
+        upstream: `http://127.0.0.1:${upstreamPort}`,
+        activeWarmup: false,
+        maxRequestBytes: 4,
+        maxBufferedRequestBytes: 8,
+        accounts: [{
+          name: 'body-limit-account',
+          type: 'oauth',
+          accountUuid: 'body-limit-uuid',
+          accessToken: 'body-limit-placeholder',
+          refreshToken: 'body-limit-placeholder',
+          expiresAt: Date.now() + 3600_000,
+        }],
+      }));
+      const child = spawn(process.execPath, [entry, 'server'], {
+        env: { ...process.env, TEAMCLAUDE_CONFIG: configPath },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      return { configPath, child };
+    }));
     await waitUntil(() => status(port), 'proxy did not start');
     const responseStatus = new Promise((resolve, reject) => {
       request = http.request({
@@ -1575,7 +1619,7 @@ test('supervisor rejects an oversized body before the request ends', { timeout: 
     assert.equal(statusCode, 413, 'the supervisor must not wait for request end after the size cap');
   } finally {
     request?.destroy();
-    await stopChild(child);
+    if (child) await stopChild(child);
     await close(upstream);
     await rm(dir, { recursive: true, force: true });
   }
@@ -1584,32 +1628,36 @@ test('supervisor rejects an oversized body before the request ends', { timeout: 
 test('live account removal lowers the supervisor admission cap', { timeout: 15000 }, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'teamclaude-live-capacity-'));
   const configPath = join(dir, 'config.json');
-  const port = await unusedPort();
   let upstreamHits = 0;
   const upstream = http.createServer(() => {
     upstreamHits += 1;
   });
   const upstreamPort = await listen(upstream);
-  await writeFile(configPath, JSON.stringify({
-    proxy: { port, apiKey: 'tc-test' },
-    upstream: `http://127.0.0.1:${upstreamPort}`,
-    activeWarmup: false,
-    maxConcurrentPerAccount: 1,
-    overflowQueueMaxDepth: 0,
-    accounts: [
-      { name: 'keep', type: 'apikey', apiKey: 'key-a' },
-      { name: 'remove-me', type: 'apikey', apiKey: 'key-b' },
-    ],
-  }));
   const env = { ...process.env, TEAMCLAUDE_CONFIG: configPath };
-  const child = spawn(process.execPath, [entry, 'server'], {
-    env,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
+  let port;
+  let child;
   const firstAbort = new AbortController();
   let firstRequest = null;
 
   try {
+    ({ port, child } = await serveOnFreePort(async port => {
+      await writeFile(configPath, JSON.stringify({
+        proxy: { port, apiKey: 'tc-test' },
+        upstream: `http://127.0.0.1:${upstreamPort}`,
+        activeWarmup: false,
+        maxConcurrentPerAccount: 1,
+        overflowQueueMaxDepth: 0,
+        accounts: [
+          { name: 'keep', type: 'apikey', apiKey: 'key-a' },
+          { name: 'remove-me', type: 'apikey', apiKey: 'key-b' },
+        ],
+      }));
+      const child = spawn(process.execPath, [entry, 'server'], {
+        env,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      return { configPath, child };
+    }));
     await waitUntil(() => status(port), 'proxy did not start');
     const removed = spawnSync(process.execPath, [entry, 'remove', 'remove-me'], {
       encoding: 'utf8',
@@ -1643,7 +1691,7 @@ test('live account removal lowers the supervisor admission cap', { timeout: 1500
   } finally {
     firstAbort.abort();
     await firstRequest;
-    await stopChild(child);
+    if (child) await stopChild(child);
     await close(upstream);
     await rm(dir, { recursive: true, force: true });
   }
@@ -1652,26 +1700,28 @@ test('live account removal lowers the supervisor admission cap', { timeout: 1500
 test('CLI api uses the live proxy for relative paths instead of refreshing an expired token itself', { timeout: 15000 }, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'teamclaude-live-api-'));
   const configPath = join(dir, 'config.json');
-  const port = await unusedPort();
-  await writeFile(configPath, JSON.stringify({
-    proxy: { port, apiKey: 'tc-test' },
-    upstream: 'http://127.0.0.1:9',
-    activeWarmup: false,
-    // No keep-alive sweep: it would send the fake refresh token to the real token endpoint at startup, and a fast
-    // 400 invalid_grant parks the account before `api` reads the status (how CI Ubuntu failed this test).
-    tokenRefreshIntervalMs: 0,
-    accounts: [{
-      name: 'expired',
-      type: 'oauth',
-      accessToken: 'expired-access',
-      refreshToken: 'must-not-be-used-by-cli',
-      expiresAt: Date.now() - 60_000,
-    }],
-  }));
   const env = { ...process.env, TEAMCLAUDE_CONFIG: configPath };
-  const child = spawn(process.execPath, [entry, 'server'], {
-    env,
-    stdio: ['ignore', 'pipe', 'pipe'],
+  const { port, child } = await serveOnFreePort(async port => {
+    await writeFile(configPath, JSON.stringify({
+      proxy: { port, apiKey: 'tc-test' },
+      upstream: 'http://127.0.0.1:9',
+      activeWarmup: false,
+      // No keep-alive sweep: it would send the fake refresh token to the real token endpoint at startup, and a fast
+      // 400 invalid_grant parks the account before `api` reads the status (how CI Ubuntu failed this test).
+      tokenRefreshIntervalMs: 0,
+      accounts: [{
+        name: 'expired',
+        type: 'oauth',
+        accessToken: 'expired-access',
+        refreshToken: 'must-not-be-used-by-cli',
+        expiresAt: Date.now() - 60_000,
+      }],
+    }));
+    const child = spawn(process.execPath, [entry, 'server'], {
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    return { configPath, child };
   });
 
   try {
@@ -1712,9 +1762,8 @@ test('accounts does not attach a stale profile identity after a concurrent re-im
   const preloadPath = join(dir, 'mock-profile.mjs');
   const startedPath = join(dir, 'profile-started');
   const releasePath = join(dir, 'profile-release');
-  const port = await unusedPort();
   await writeFile(configPath, JSON.stringify({
-    proxy: { port, apiKey: 'tc-test' },
+    proxy: { port: CLOSED_PORT, apiKey: 'tc-test' },
     accounts: [{
       name: 'same-name',
       type: 'oauth',
@@ -1796,22 +1845,23 @@ test('supervisor fences the operator reset-credit route to loopback (codex mode)
 
   const dir = await mkdtemp(join(tmpdir(), 'teamcodex-supervisor-reset-credit-'));
   const configPath = join(dir, 'config.json');
-  const port = await unusedPort();
-  await writeFile(configPath, JSON.stringify({
-    provider: 'codex',
-    proxy: { port, apiKey: 'tc-remote-reset' },
-    upstream: 'http://127.0.0.1:9',
-    activeWarmup: false,
-    codexUsageRefresh: false,
-    accounts: [{
-      name: 'codex-0', provider: 'codex', type: 'oauth', accountUuid: 'ws-0', accountId: 'ws-0',
-      accessToken: 'tok-0', refreshToken: 'r-0', expiresAt: Date.now() + 3_600_000,
-    }],
-  }));
-
-  const child = spawn(process.execPath, [entry, 'codex', 'server'], {
-    env: { ...process.env, TEAMCLAUDE_CONFIG: configPath, TEAMCLAUDE_PROVIDER: 'codex' },
-    stdio: ['ignore', 'pipe', 'pipe'],
+  const { port, child } = await serveOnFreePort(async port => {
+    await writeFile(configPath, JSON.stringify({
+      provider: 'codex',
+      proxy: { port, apiKey: 'tc-remote-reset' },
+      upstream: 'http://127.0.0.1:9',
+      activeWarmup: false,
+      codexUsageRefresh: false,
+      accounts: [{
+        name: 'codex-0', provider: 'codex', type: 'oauth', accountUuid: 'ws-0', accountId: 'ws-0',
+        accessToken: 'tok-0', refreshToken: 'r-0', expiresAt: Date.now() + 3_600_000,
+      }],
+    }));
+    const child = spawn(process.execPath, [entry, 'codex', 'server'], {
+      env: { ...process.env, TEAMCLAUDE_CONFIG: configPath, TEAMCLAUDE_PROVIDER: 'codex' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    return { configPath, child };
   });
   let output = '';
   child.stdout.on('data', chunk => { output += chunk; });
@@ -1853,22 +1903,24 @@ test('supervisor fences the operator reset-credit route to loopback (codex mode)
 async function startCursorSupervisor() {
   const dir = await mkdtemp(join(tmpdir(), 'teamcursor-supervisor-lane-'));
   const configPath = join(dir, 'config.json');
-  const port = await unusedPort();
-  await writeFile(configPath, JSON.stringify({
-    provider: 'cursor',
-    proxy: { port, apiKey: 'tc-remote-lane' },
-    cursorUpstream: 'http://127.0.0.1:9',
-    cursorAgentUpstream: 'http://127.0.0.1:9',
-    activeWarmup: false,
-    cursorUsageRefresh: false,
-    accounts: [{
-      name: 'cursor-1', provider: 'cursor', type: 'oauth', accountUuid: 'u-1',
-      accessToken: 'tok-1', refreshToken: 'tok-1', expiresAt: Date.now() + 3_600_000,
-    }],
-  }));
-  const child = spawn(process.execPath, [entry, 'cursor', 'server'], {
-    env: { ...process.env, TEAMCLAUDE_CONFIG: configPath, TEAMCLAUDE_PROVIDER: 'cursor' },
-    stdio: ['ignore', 'pipe', 'pipe'],
+  const { port, child } = await serveOnFreePort(async port => {
+    await writeFile(configPath, JSON.stringify({
+      provider: 'cursor',
+      proxy: { port, apiKey: 'tc-remote-lane' },
+      cursorUpstream: 'http://127.0.0.1:9',
+      cursorAgentUpstream: 'http://127.0.0.1:9',
+      activeWarmup: false,
+      cursorUsageRefresh: false,
+      accounts: [{
+        name: 'cursor-1', provider: 'cursor', type: 'oauth', accountUuid: 'u-1',
+        accessToken: 'tok-1', refreshToken: 'tok-1', expiresAt: Date.now() + 3_600_000,
+      }],
+    }));
+    const child = spawn(process.execPath, [entry, 'cursor', 'server'], {
+      env: { ...process.env, TEAMCLAUDE_CONFIG: configPath, TEAMCLAUDE_PROVIDER: 'cursor' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    return { configPath, child };
   });
   let output = '';
   child.stdout.on('data', chunk => { output += chunk; });

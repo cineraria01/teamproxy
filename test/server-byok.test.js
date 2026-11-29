@@ -371,17 +371,13 @@ test('the byok surface is an allow-list of plain /v1/ api paths', async (t) => {
 
 test('in cursor mode the byok key reaches neither the openai surface nor the lane', async (t) => {
   let spawns = 0;
-  const port = await new Promise(resolve => {
-    const s = http.createServer();
-    s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => resolve(p)); });
-  });
   const am = new AccountManager([{
     name: 'cursor-1', provider: 'cursor', type: 'oauth', accountUuid: 'uid-cursor-1',
     accessToken: 'tok-c', refreshToken: 'tok-c', expiresAt: Date.now() + 3600_000,
   }], 0.98, 0, 8);
   const proxy = createProxyServer(am, {
     provider: 'cursor',
-    proxy: { port },
+    proxy: {}, // no lane call may happen, so its address (proxy.port) is never dialed
     cursorUpstream: 'http://127.0.0.1:9',
     upstream: 'http://127.0.0.1:9',
     cursorUsageRefresh: false,
@@ -392,7 +388,7 @@ test('in cursor mode the byok key reaches neither the openai surface nor the lan
     cursorOpenAISpawn: () => { spawns += 1; throw new Error('spawn must not run'); },
     cursorOpenAIEnv: { HOME: '/nonexistent', TEAMCURSOR_CURSOR_BIN: '/nope/cursor-agent' },
   });
-  await new Promise(resolve => proxy.listen(port, '127.0.0.1', resolve));
+  const port = await listen(proxy);
   t.after(() => new Promise(r => { proxy.closeAllConnections?.(); proxy.close(r); }));
 
   const headers = { 'content-type': 'application/json', 'x-api-key': BYOK_KEY };

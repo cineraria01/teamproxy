@@ -9,24 +9,19 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { CLOSED_PORT, listen, serveOnFreePort } from './helpers/ports.js';
 
 const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const INSTALL = join(ROOT, 'scripts', 'install-app.mjs');
 let t;
-
-const freePort = () => new Promise(done => {
-  const server = net.createServer().listen(0, '127.0.0.1', () => {
-    const { port } = server.address();
-    server.close(() => done(port));
-  });
-});
 
 beforeEach(async () => {
   const dir = mkdtempSync(join(tmpdir(), 'teamproxy-app-win-'));
   const home = join(dir, 'home');
   const local = join(dir, 'local');
   mkdirSync(home);
-  const ports = { claude: await freePort(), codex: await freePort(), agy: await freePort(), grok: await freePort(), cursor: await freePort() };
+  // The installer only checks that nothing listens there; a test that starts a server moves its config off it.
+  const ports = { claude: CLOSED_PORT, codex: CLOSED_PORT, agy: CLOSED_PORT, grok: CLOSED_PORT, cursor: CLOSED_PORT };
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('TEAMCLAUDE_') && !k.startsWith('TEAMPROXY_')));
   Object.assign(env, {
     HOME: home, USERPROFILE: home, LOCALAPPDATA: local, TEAMPROXY_APP_PLATFORM: 'win32',
@@ -103,7 +98,7 @@ test('Windows refuses the Codex CLI install (stage 2) and a missing node', async
 
 test('a port another process holds is a conflict; our own pool is not', async () => {
   const busy = net.createServer();
-  await new Promise(done => busy.listen(t.ports.agy, '127.0.0.1', done));
+  t.env.TEAMPROXY_APP_PORT_AGY = String(await listen(busy));
   try {
     const { done } = await app(['--app', '--node', process.execPath], 1);
     assert.equal(done.error, 'conflict_existing_install');
@@ -157,17 +152,16 @@ test('the run spec starts a server; accounts/sync and --json changes apply live'
   const config = JSON.parse(readFileSync(configOf('claude'), 'utf8'));
   config.activeWarmup = false;
   config.upstream = 'http://127.0.0.1:9';
-  writeFileSync(configOf('claude'), JSON.stringify(config));
   const [node, ...argv] = pool.run.argv;
-  const child = spawn(node, argv, { env: { ...t.env, ...pool.run.env }, stdio: 'ignore' });
-  t.servers.push(child);
-  const base = `http://127.0.0.1:${pool.port}`;
-  let up = false;
-  for (let i = 0; i < 150 && !up; i += 1) {
-    up = await fetch(`${base}/teamclaude/status`).then(r => r.ok, () => false);
-    if (!up) await new Promise(r => setTimeout(r, 100));
-  }
-  assert.ok(up, 'server did not start from the run spec');
+  // The installed config's port is one nobody may serve; the server gets a port of its own.
+  const { port } = await serveOnFreePort(async port => {
+    config.proxy.port = port;
+    writeFileSync(configOf('claude'), JSON.stringify(config));
+    const child = spawn(node, argv, { env: { ...t.env, ...pool.run.env }, stdio: 'ignore' });
+    t.servers.push(child);
+    return { configPath: configOf('claude'), child };
+  });
+  const base = `http://127.0.0.1:${port}`;
   assert.equal((await app(['--status'])).done.pools.claude.running, true);
 
   config.accounts = [{ name: 'api-1', type: 'apikey', apiKey: 'sk-ant-test' }];

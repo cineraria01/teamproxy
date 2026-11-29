@@ -21,25 +21,14 @@ import {
 import { AccountManager } from '../src/account-manager.js';
 import { parseClaudeRecoveryAccount } from '../src/claude-auth.js';
 import { createProxyServer } from '../src/server.js';
+import { CLOSED_PORT, listen, serveOnFreePort } from './helpers/ports.js';
+import { stopChild } from './helpers/stop-child.js';
 
 const entry = process.env.TEAMCLAUDE_TEST_ENTRY
   || join(dirname(fileURLToPath(import.meta.url)), '..', 'src', 'index.js');
 
-function listen(server) {
-  return new Promise(resolve => server.listen(0, '127.0.0.1', () => {
-    resolve(server.address().port);
-  }));
-}
-
 function closeServer(server) {
   return new Promise(resolve => server.close(() => resolve()));
-}
-
-async function unusedPort() {
-  const server = http.createServer();
-  const port = await listen(server);
-  await closeServer(server);
-  return port;
 }
 
 async function waitForStatus(port, timeoutMs = 5000) {
@@ -1066,7 +1055,6 @@ test('real proxy and run reopen an ambiguous session without issuing a second PO
   const project = join(root, 'project');
   const configPath = join(root, 'config.json');
   const claudeCalls = join(root, 'claude-calls.jsonl');
-  const proxyPort = await unusedPort();
   await mkdir(bin);
   await mkdir(project);
 
@@ -1125,16 +1113,6 @@ if (sessionFlag >= 0) {
 }
 `, { mode: 0o755 });
 
-  await writeFile(configPath, JSON.stringify({
-    proxy: { port: proxyPort, apiKey: 'fixture-proxy-key' },
-    upstream: `http://127.0.0.1:${upstreamPort}`,
-    activeWarmup: false,
-    tokenRefreshIntervalMs: 0,
-    autoResumeClaude: true,
-    claudeAutoResumeMaxRetries: 0,
-    claudeAutoResumeBackoffMs: 0,
-    accounts: [{ name: 'fixture', type: 'apikey', apiKey: 'fixture-upstream-key' }],
-  }));
   const env = {
     ...process.env,
     HOME: root,
@@ -1147,12 +1125,9 @@ if (sessionFlag >= 0) {
   delete env.TEAMCLAUDE_SUPERVISOR_PID;
   delete env.TEAMCLAUDE_SESSION_SUPERVISED;
 
-  const supervisor = spawn(process.execPath, [entry, 'server'], {
-    env,
-    stdio: 'ignore',
-  });
+  let supervisor = null;
   t.after(async () => {
-    if (supervisor.exitCode == null && supervisor.signalCode == null) {
+    if (supervisor && supervisor.exitCode == null && supervisor.signalCode == null) {
       supervisor.kill('SIGTERM');
       await once(supervisor, 'exit');
     }
@@ -1160,7 +1135,19 @@ if (sessionFlag >= 0) {
     if (upstream.listening) await closeServer(upstream);
     await rm(root, { recursive: true, force: true });
   });
-  await waitForStatus(proxyPort);
+  ({ child: supervisor } = await serveOnFreePort(async port => {
+    await writeFile(configPath, JSON.stringify({
+      proxy: { port, apiKey: 'fixture-proxy-key' },
+      upstream: `http://127.0.0.1:${upstreamPort}`,
+      activeWarmup: false,
+      tokenRefreshIntervalMs: 0,
+      autoResumeClaude: true,
+      claudeAutoResumeMaxRetries: 0,
+      claudeAutoResumeBackoffMs: 0,
+      accounts: [{ name: 'fixture', type: 'apikey', apiKey: 'fixture-upstream-key' }],
+    }));
+    return { configPath, child: spawn(process.execPath, [entry, 'server'], { env, stdio: 'ignore' }) };
+  }));
 
   const result = await runCli(['run'], {
     cwd: project,
@@ -1190,8 +1177,18 @@ test('tunnel-only run waits for the external listener instead of starting an emp
   const project = join(root, 'project');
   const configPath = join(root, 'config.json');
   const claudeCalls = join(root, 'claude-calls.jsonl');
-  const port = await unusedPort();
-  let statusServer = null;
+  // The tunnel listener holds its port from the start (a port left free could go to another test's proxy) and
+  // drops every connection until it is back, as an SSH forward whose far side is down does.
+  let back = false;
+  const statusServer = http.createServer((req, res) => {
+    if (!back) {
+      req.socket.destroy();
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ switchThreshold: 0.98, accounts: [] }));
+  });
+  const port = await listen(statusServer);
   await mkdir(bin);
   await mkdir(project);
 
@@ -1222,8 +1219,8 @@ appendFileSync(process.env.FAKE_CLAUDE_CALLS, JSON.stringify({
   delete env.TEAMCLAUDE_SESSION_SUPERVISED;
 
   t.after(async () => {
-    statusServer?.closeAllConnections();
-    if (statusServer?.listening) await closeServer(statusServer);
+    statusServer.closeAllConnections();
+    if (statusServer.listening) await closeServer(statusServer);
     await runCli(['stop'], {
       env,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -1243,14 +1240,7 @@ appendFileSync(process.env.FAKE_CLAUDE_CALLS, JSON.stringify({
     'Claude must remain parked until the external tunnel listener returns',
   );
 
-  statusServer = http.createServer((_req, res) => {
-    res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ switchThreshold: 0.98, accounts: [] }));
-  });
-  await new Promise((resolve, reject) => {
-    statusServer.once('error', reject);
-    statusServer.listen(port, '127.0.0.1', resolve);
-  });
+  back = true;
 
   const result = await resultPromise;
   assert.equal(result.status, 0, result.stderr);
@@ -1266,7 +1256,6 @@ test('tunnel-only startup stops at the configured connection recovery deadline',
   const project = join(root, 'project');
   const configPath = join(root, 'config.json');
   const claudeCalls = join(root, 'claude-calls.jsonl');
-  const port = await unusedPort();
   await mkdir(bin);
   await mkdir(project);
 
@@ -1277,7 +1266,8 @@ appendFileSync(process.env.FAKE_CLAUDE_CALLS, JSON.stringify({
 }) + '\\n');
 `, { mode: 0o755 });
   await writeFile(configPath, JSON.stringify({
-    proxy: { port, apiKey: 'fixture-proxy-key' },
+    // No accounts: run only waits for a listener and never starts one, so nobody may answer this port.
+    proxy: { port: CLOSED_PORT, apiKey: 'fixture-proxy-key' },
     autoResumeClaude: true,
     claudeAutoResumeBackoffMs: 0,
     continuityMaxWaitMs: 40,
@@ -1425,8 +1415,6 @@ test('tunnel-only recovery follows a disk config port move without a local state
   const project = join(root, 'project');
   const configPath = join(root, 'config.json');
   const claudeCalls = join(root, 'claude-calls.jsonl');
-  const oldPort = await unusedPort();
-  const newPort = await unusedPort();
   await mkdir(bin);
   await mkdir(project);
 
@@ -1437,7 +1425,6 @@ test('tunnel-only recovery follows a disk config port move without a local state
     claudeAutoResumeBackoffMs: 0,
     accounts: [],
   });
-  await writeFile(configPath, JSON.stringify(makeConfig(oldPort)));
 
   const fakeClaude = `#!/usr/bin/env node
 import { appendFileSync, mkdirSync } from 'node:fs';
@@ -1470,14 +1457,21 @@ if (sessionFlag >= 0) {
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ switchThreshold: 0.98, accounts: [] }));
   };
-  const oldStatusServer = http.createServer(statusResponse);
-  const newStatusServer = http.createServer(statusResponse);
-  await new Promise((resolve, reject) => {
-    oldStatusServer.once('error', reject);
-    oldStatusServer.listen(oldPort, '127.0.0.1', resolve);
-  });
-
   let restored = false;
+  const oldStatusServer = http.createServer(statusResponse);
+  // The new listener holds its port from the start (a port left free could go to another test's proxy) and drops
+  // every connection until it is restored.
+  const newStatusServer = http.createServer((req, res) => {
+    if (!restored) {
+      req.socket.destroy();
+      return;
+    }
+    statusResponse(req, res);
+  });
+  const oldPort = await listen(oldStatusServer);
+  const newPort = await listen(newStatusServer);
+  await writeFile(configPath, JSON.stringify(makeConfig(oldPort)));
+
   const controlServer = http.createServer(async (_req, res) => {
     await writeFile(configPath, JSON.stringify(makeConfig(newPort)));
     oldStatusServer.closeAllConnections();
@@ -1485,9 +1479,7 @@ if (sessionFlag >= 0) {
     res.writeHead(204);
     res.end();
     setTimeout(() => {
-      newStatusServer.listen(newPort, '127.0.0.1', () => {
-        restored = true;
-      });
+      restored = true;
     }, 500);
   });
   const controlPort = await listen(controlServer);
@@ -1541,8 +1533,6 @@ test('real run follows a replacement supervisor to its new configured port befor
   const project = join(root, 'project');
   const configPath = join(root, 'config.json');
   const claudeCalls = join(root, 'claude-calls.jsonl');
-  const oldPort = await unusedPort();
-  const newPort = await unusedPort();
   await mkdir(bin);
   await mkdir(project);
 
@@ -1556,7 +1546,6 @@ test('real run follows a replacement supervisor to its new configured port befor
     claudeAutoResumeBackoffMs: 0,
     accounts: [{ name: 'fixture', type: 'apikey', apiKey: 'fixture-upstream-key' }],
   });
-  await writeFile(configPath, JSON.stringify(makeConfig(oldPort)));
 
   const baseEnv = {
     ...process.env,
@@ -1569,19 +1558,23 @@ test('real run follows a replacement supervisor to its new configured port befor
   delete baseEnv.TEAMCLAUDE_SUPERVISED_WORKER;
   delete baseEnv.TEAMCLAUDE_SUPERVISOR_PID;
   delete baseEnv.TEAMCLAUDE_SESSION_SUPERVISED;
-  const originalSupervisor = spawn(process.execPath, [entry, 'server'], {
-    env: baseEnv,
-    stdio: 'ignore',
+  const startSupervisor = () => serveOnFreePort(async port => {
+    await writeFile(configPath, JSON.stringify(makeConfig(port)));
+    return { configPath, child: spawn(process.execPath, [entry, 'server'], { env: baseEnv, stdio: 'ignore' }) };
   });
-  await waitForStatus(oldPort);
+  const { port: oldPort, child: originalSupervisor } = await startSupervisor();
 
+  // The replacement supervisor starts on its new port before Claude records the outage, so the port it serves is
+  // one it was proven to own (run's own start there would take a number picked long before).
   let outageTriggered = false;
+  let newPort = null;
+  let replacementSupervisor = null;
   const controlServer = http.createServer(async (_req, res) => {
     outageTriggered = true;
-    await writeFile(configPath, JSON.stringify(makeConfig(newPort)));
     const exited = once(originalSupervisor, 'exit');
     originalSupervisor.kill('SIGKILL');
     await exited;
+    ({ port: newPort, child: replacementSupervisor } = await startSupervisor());
     res.writeHead(204);
     res.end();
   });
@@ -1643,8 +1636,8 @@ if (sessionFlag >= 0) {
       originalSupervisor.kill('SIGKILL');
       await once(originalSupervisor, 'exit');
     }
-    // `run` started the replacement supervisor detached; this stop is the only thing that ends it. Its result used
-    // to be dropped, so a refused stop (2026-11-29: a wall-clock step made the identity check refuse) left the
+    // The replacement supervisor (started by this test on its proven port) runs on; this stop must end it. Its result
+    // used to be dropped, so a refused stop (2026-11-29: a wall-clock step made the identity check refuse) left the
     // supervisor and its worker running for good. Keep the result, end the recorded pids if they survived, and
     // fail below.
     const state = await readFile(join(root, 'config.server.json'), 'utf8').then(JSON.parse).catch(() => null);
@@ -1658,6 +1651,7 @@ if (sessionFlag >= 0) {
       leftover.push(pid);
       try { process.kill(pid, 'SIGKILL'); } catch { /* exited meanwhile */ }
     }
+    if (replacementSupervisor) await stopChild(replacementSupervisor); // already ended by the stop when it passed
     await rm(root, { recursive: true, force: true });
   }
   assert.equal(stopResult.status, 0, `stop must end the replacement supervisor: ${stopResult.stderr}`);

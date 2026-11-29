@@ -4,7 +4,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import net from 'node:net';
 import { once } from 'node:events';
 import { execFile, spawn } from 'node:child_process';
 import { chmod, lstat, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
@@ -16,6 +15,8 @@ import {
   approveClaudeApiKey, clientChildEnv, clientOf, formatRemoteStatus, normalizeClientUrl, resolveAccount,
 } from '../src/remote-client.js';
 import { unverifiedServerHint, wrapperArgs } from '../src/win32.js';
+import { CLOSED_PORT, serveOnFreePort } from './helpers/ports.js';
+import { stopChild } from './helpers/stop-child.js';
 
 const index = fileURLToPath(new URL('../src/index.js', import.meta.url));
 const entry = fileURLToPath(new URL('../src/teamclaude.js', import.meta.url));
@@ -290,8 +291,7 @@ test('remote use refuses a config with local accounts, a non-Claude pool, and an
     const codex = await cli(['remote', 'use', codexPool.url], empty.env, { input: TOKEN });
     assert.equal(codex.code, 1);
     assert.match(codex.stderr, /codex 풀입니다/);
-    const closed = await new Promise(r => { const s = net.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => r(p)); }); });
-    const down = await cli(['remote', 'use', `http://127.0.0.1:${closed}`], empty.env, { input: TOKEN });
+    const down = await cli(['remote', 'use', `http://127.0.0.1:${CLOSED_PORT}`], empty.env, { input: TOKEN });
     assert.equal(down.code, 1);
     assert.match(down.stderr, /원격 풀에 못 닿습니다\(http:\/\/127\.0\.0\.1:\d+\): ECONNREFUSED/);
     const empty2 = await cli(['remote', 'use', codexPool.url], empty.env, { input: '\n' });
@@ -583,22 +583,18 @@ test('Windows entry (teamclaude-win32.js): no args and Claude flags open Claude,
 
 // ── Windows local pool: stop/restart never signal an unverified pid, and say what to do ─────
 
-async function unusedPort() {
-  const s = net.createServer().listen(0, '127.0.0.1');
-  await once(s, 'listening');
-  const { port } = s.address();
-  await new Promise(r => s.close(r));
-  return port;
-}
-
 test('Windows stop/restart: an unverifiable server is left running and the exact steps are printed', async () => {
-  const port = await unusedPort();
-  const box = await sandbox({
-    proxy: { port, host: '127.0.0.1', apiKey: 'tc-test' }, upstream: 'http://127.0.0.1:9', activeWarmup: false,
-    accounts: [{ name: 'api-test', type: 'apikey', apiKey: 'sk-ant-test' }],
-  });
-  const server = spawn(process.execPath, [index, 'server'], { env: box.env, stdio: 'ignore' });
+  const box = await sandbox();
+  let server = null;
   try {
+    const { port } = await serveOnFreePort(async port => {
+      await writeFile(box.configPath, JSON.stringify({
+        proxy: { port, host: '127.0.0.1', apiKey: 'tc-test' }, upstream: 'http://127.0.0.1:9', activeWarmup: false,
+        accounts: [{ name: 'api-test', type: 'apikey', apiKey: 'sk-ant-test' }],
+      }));
+      server = spawn(process.execPath, [index, 'server'], { env: box.env, stdio: 'ignore' });
+      return { configPath: box.configPath, child: server };
+    });
     const up = async () => new Promise(resolve => {
       http.get({ host: '127.0.0.1', port, path: '/teamclaude/status' }, res => { res.resume(); resolve(true); })
         .once('error', () => resolve(false));
@@ -617,8 +613,7 @@ test('Windows stop/restart: an unverifiable server is left running and the exact
       assert.ok(await up(), `${command} must leave the server running`);
     }
   } finally {
-    server.kill('SIGTERM');
-    if (server.exitCode === null) await once(server, 'exit');
+    if (server) await stopChild(server);
     await box.cleanup();
   }
 });

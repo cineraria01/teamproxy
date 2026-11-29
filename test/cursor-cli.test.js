@@ -9,22 +9,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createDefaultConfig, getConfigPath, getQuotaCachePath, getServerStatePath } from '../src/config.js';
+import { CLOSED_PORT, listen, serveOnFreePort } from './helpers/ports.js';
 
 const entry = fileURLToPath(new URL('../src/index.js', import.meta.url));
 const jwt = payload => `header.${Buffer.from(JSON.stringify(payload)).toString('base64url')}.signature`;
 const escape = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const userOf = header => JSON.parse(Buffer.from(String(header).slice('Bearer '.length).split('.')[1], 'base64url')).marker;
-
-function listen(server, host = '127.0.0.1') {
-  return new Promise(resolve => server.listen(0, host, () => resolve(server.address().port)));
-}
-
-async function freePort() {
-  const server = http.createServer();
-  const port = await listen(server);
-  await new Promise(resolve => server.close(resolve));
-  return port;
-}
 
 function runCli(args, env) {
   return new Promise((resolve, reject) => {
@@ -96,7 +86,7 @@ async function cursorConfig(dir, api, extra = {}) {
   const path = join(dir, 'teamcursor.json');
   await writeFile(path, JSON.stringify({
     provider: 'cursor',
-    proxy: { port: await freePort(), apiKey: 'proxy-key' },
+    proxy: { port: CLOSED_PORT, apiKey: 'proxy-key' },
     cursorUpstream: api?.url ?? 'http://127.0.0.1:9',
     cursorWebsiteUrl: 'https://cursor.example',
     accounts: [],
@@ -312,18 +302,20 @@ test('the real server: the public port takes HTTP/1.1 and cursor-agent\'s h2c st
     stream.on('end', () => stream.end());
   });
   const agentPort = await listen(agent);
-  const port = await freePort();
   const token = jwt({ sub: 'auth0|u1', exp: 2_000_000_000, marker: 'u1' });
   let server = null;
   try {
-    const configPath = await cursorConfig(dir, api, {
-      proxy: { port, apiKey: 'proxy-key', host: 'localhost' },
-      cursorAgentUpstream: `http://127.0.0.1:${agentPort}`,
-      cursorUsageRefresh: false,
-      accounts: [{ name: 'cursor-1', provider: 'cursor', type: 'oauth', accountUuid: '100', accessToken: token, refreshToken: token, expiresAt: 2_000_000_000_000 }],
-    });
-    server = spawn(process.execPath, [entry, 'cursor', 'server'], {
-      env: isolatedEnv(dir, { TEAMCLAUDE_CONFIG: configPath }), stdio: ['ignore', 'ignore', 'pipe'],
+    const { port } = await serveOnFreePort(async port => {
+      const configPath = await cursorConfig(dir, api, {
+        proxy: { port, apiKey: 'proxy-key', host: 'localhost' },
+        cursorAgentUpstream: `http://127.0.0.1:${agentPort}`,
+        cursorUsageRefresh: false,
+        accounts: [{ name: 'cursor-1', provider: 'cursor', type: 'oauth', accountUuid: '100', accessToken: token, refreshToken: token, expiresAt: 2_000_000_000_000 }],
+      });
+      server = spawn(process.execPath, [entry, 'cursor', 'server'], {
+        env: isolatedEnv(dir, { TEAMCLAUDE_CONFIG: configPath }), stdio: ['ignore', 'ignore', 'pipe'],
+      });
+      return { configPath, child: server };
     });
     let ready = false;
     for (let i = 0; i < 100 && !ready; i++) {

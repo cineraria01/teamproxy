@@ -10,12 +10,9 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
 import { stopChild } from './helpers/stop-child.js';
+import { listen, serveOnFreePort } from './helpers/ports.js';
 
 const entry = fileURLToPath(new URL('../src/index.js', import.meta.url));
-
-function listen(server) {
-  return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
-}
 
 function close(server) {
   if (!server?.listening) return Promise.resolve();
@@ -23,13 +20,6 @@ function close(server) {
     server.close(resolve);
     server.closeAllConnections();
   });
-}
-
-async function unusedPort() {
-  const holder = http.createServer();
-  const port = await listen(holder);
-  await close(holder);
-  return port;
 }
 
 async function waitUntil(check, message, timeoutMs = 5000) {
@@ -114,7 +104,6 @@ test('supervisor strips Proxy-Connection at its worker boundary in both directio
   const configPath = join(dir, 'config.json');
   const preloadPath = join(dir, 'observe-supervisor-boundary.mjs');
   const markerPath = join(dir, 'forwarded-header.json');
-  const port = await unusedPort();
   const upstream = http.createServer((req, res) => {
     req.resume();
     req.once('end', () => {
@@ -123,13 +112,6 @@ test('supervisor strips Proxy-Connection at its worker boundary in both directio
     });
   });
   const upstreamPort = await listen(upstream);
-  await writeFile(configPath, JSON.stringify({
-    provider: 'anthropic',
-    proxy: { port, apiKey: 'fixture-proxy-key' },
-    upstream: `http://127.0.0.1:${upstreamPort}`,
-    activeWarmup: false,
-    accounts: [{ name: 'a', type: 'apikey', apiKey: 'fixture-key' }],
-  }));
   await writeFile(preloadPath, `
 import http from 'node:http';
 import { writeFileSync } from 'node:fs';
@@ -153,15 +135,27 @@ if (process.env.TEAMCLAUDE_SUPERVISED_WORKER === '1') {
   };
 }
 `);
-  const child = spawn(process.execPath, [entry, 'server'], {
-    env: {
-      ...process.env,
-      NODE_OPTIONS: `${process.env.NODE_OPTIONS || ''} --import=${preloadPath}`.trim(),
-      TEAMCLAUDE_CONFIG: configPath,
-      TEAMCLAUDE_PROVIDER: 'anthropic',
-      FORWARDED_HEADER_MARKER: markerPath,
-    },
-    stdio: ['ignore', 'pipe', 'pipe'],
+  const { port, child } = await serveOnFreePort(async port => {
+    await writeFile(configPath, JSON.stringify({
+      provider: 'anthropic',
+      proxy: { port, apiKey: 'fixture-proxy-key' },
+      upstream: `http://127.0.0.1:${upstreamPort}`,
+      activeWarmup: false,
+      accounts: [{ name: 'a', type: 'apikey', apiKey: 'fixture-key' }],
+    }));
+    return {
+      configPath,
+      child: spawn(process.execPath, [entry, 'server'], {
+        env: {
+          ...process.env,
+          NODE_OPTIONS: `${process.env.NODE_OPTIONS || ''} --import=${preloadPath}`.trim(),
+          TEAMCLAUDE_CONFIG: configPath,
+          TEAMCLAUDE_PROVIDER: 'anthropic',
+          FORWARDED_HEADER_MARKER: markerPath,
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }),
+    };
   });
 
   try {
