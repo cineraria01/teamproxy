@@ -49,9 +49,10 @@ assert.equal(m.getActiveAccount(new Set([first])), later);
 first.enabled = false;
 assert.equal(m.getActiveAccount(), later);
 first.enabled = true;
-first._403KeptActiveAt = now;
+// An errored (parked) account is skipped; npm 1.4.3's `_403KeptActiveAt` never existed in this fork.
+first.status = 'error';
 assert.equal(m.getActiveAccount(), later);
-delete first._403KeptActiveAt;
+first.status = 'active';
 first.quota.unified5h = 0.99;
 assert.equal(m.getActiveAccount(), later);
 first.quota.unified5h = 0.1;
@@ -103,7 +104,10 @@ try {
   refuseFirst = false;
   await request();
   assert.equal(routed.at(-1), 'fake-soonest');
-  const status = await (await fetch(`${url}/teamclaude/status`)).json();
+  // This fork names accounts only to a local caller with the proxy key and the identity header.
+  const status = await (await fetch(`${url}/teamclaude/status`, {
+    headers: { 'x-api-key': 'fake-proxy', 'x-teamcodex-status-identity': '1' },
+  })).json();
   assert.equal(status.routingPolicy, 'fable-reset');
   assert.equal(status.currentAccount, 'soonest');
 } finally {
