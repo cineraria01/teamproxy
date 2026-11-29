@@ -109,6 +109,7 @@ Spec: docs/specs/2026-09-08-ci-test-workflow.md
 - 공식 macOS 격리 검증은 `/bin/ps` 실행 자체가 `Operation not permitted`로 차단된다. 같은 명령의 일반 실행은 exit 0이었다. 동일 격리 조건의 진단에서 lifecycle 정보가 없어 정상 stop·계정 hot reload 테스트가 실패하고 자식 서버가 남는 것을 확인했다. 제품 테스트·assertion·격리 정책을 변경하지 않았다.
 - 공식 verifier에는 기존 `test/gate_qa_status_cli.py`의 실제 CLI 테스트와 공개 소스 SHA·모의 watchdog 검증을 사용한다. 이는 위 전체 실행을 대체하지 않는다. 격리 환경에서 증명할 수 없는 프로세스 신원·종료 동작은 위 로컬 전체·실사용 QA와 두 Ubuntu 실행으로 확인했다.
 - 제품 실행 코드·전체 테스트·workflow는 변경하지 않는다. 기존 gate CLI wrapper는 `test_model_recovery_gate.py`의 Node runtime resolver를 공유하여 제한된 PATH에서도 설치본을 찾게 한다. 기존 assertion은 유지한다. 아래 SHA-256은 두 원격 성공 실행의 커밋에서 직접 추출한 파일 바이트이며, 이후 문서 커밋의 검토자는 현재 번들 파일과 대조할 수 있다.
+- 2026-11-29 정리: `test/gate_qa_status_cli.py`(어떤 npm 스크립트·CI·착지 검증에도 묶이지 않고 `test/status-cli.test.js`를 다시 돌릴 뿐이었다)와 `test/test_model_recovery_gate.py`·`test/model-recovery-gate.test.js`(이미 `npm test`가 도는 시험을 다시 돌리고 소스 SHA를 못 박던 게이트)는 지웠다. 착지 검증(`.claude/herdr-verify.sh`)이 매번 전체 `npm test`를 돌린다. 위 AC2 verifier와 아래 SHA는 그때의 기록이다.
 
 | 파일 | 실행 커밋의 SHA-256 |
 |---|---|
