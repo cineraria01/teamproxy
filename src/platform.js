@@ -3,6 +3,7 @@
 // "맥이랑 윈도우 코드 섞이면 안된다"). Older platform checks elsewhere (config.js rename retry, codex.js binary
 // lookup, …) predate it.
 import { spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import * as win32 from './win32.js';
@@ -20,6 +21,48 @@ export const hasProcessTools = !WIN32;
 
 /** Lines `stop`/`restart` print instead of signalling an unverifiable server, or null (macOS/Linux: always). */
 export const unverifiedServerHint = WIN32 ? win32.unverifiedServerHint : () => null;
+
+/**
+ * A value fixed for the whole life of process `pid` and different for a later process reusing that pid, or null
+ * (gone, unreadable, Windows) — the start half of a server's recorded identity. Linux: the kernel's start ticks
+ * (`/proc/<pid>/stat` field 22) with the boot id, because `ps lstart` there is computed as "now − uptime + start
+ * ticks" and moves for every live process whenever the wall clock steps (2026-11-29: chw-wsl stepped +2.7 s every
+ * 35 s, so `stop` refused every server older than one step). macOS: `ps lstart`, the start time XNU recorded at
+ * fork, in the C locale so the recorded value stays comparable. The branch follows the kernel actually read
+ * (`process.platform`), not the TEAMPROXY_APP_PLATFORM supervisor override: a darwin-supervisor test on Linux still
+ * reads Linux's moving lstart otherwise. `platform`/`procRoot` let tests take either branch on any machine.
+ */
+export function processStartToken(pid, { platform = process.platform, procRoot = '/proc' } = {}) {
+  if (!Number.isInteger(pid) || pid <= 0 || platform === 'win32') return null;
+  try {
+    if (platform !== 'darwin') {
+      const stat = readFileSync(join(procRoot, String(pid), 'stat'), 'utf8');
+      const close = stat.lastIndexOf(')'); // the command name may hold spaces and parentheses
+      const starttime = close > 0 ? stat.slice(close + 2).split(' ')[19] : null; // fields 3.. → field 22
+      const boot = readFileSync(join(procRoot, 'sys', 'kernel', 'random', 'boot_id'), 'utf8').trim();
+      return /^\d+$/.test(starttime ?? '') && boot ? `linux:${boot}:${starttime}` : null;
+    }
+    return psStartTime(pid);
+  } catch {
+    return null;
+  }
+}
+
+/** `ps lstart` of `pid` in the C locale, or null: the macOS start token, and what servers before 2026-11-29 recorded. */
+export function psStartTime(pid) {
+  if (!Number.isInteger(pid) || pid <= 0 || WIN32) return null;
+  const r = spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], {
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      LC_CTYPE: process.env.LC_ALL || process.env.LC_CTYPE || process.env.LANG || 'C',
+      LC_ALL: '',
+      LC_TIME: 'C',
+    },
+  });
+  const lstart = r.status === 0 ? (r.stdout ?? '').trim() : '';
+  return lstart || null;
+}
 
 function sh(cmd, args) {
   const r = spawnSync(cmd, args, { encoding: 'utf8', timeout: 30_000 });

@@ -113,7 +113,9 @@ import { isCursorLanePath } from './cursor-openai.js';
 import {
   BAD_SAVED_TOKEN, approveClaudeApiKey, claudeGlobalConfigPath, clientChildEnv, clientCommand, clientOf, remoteUseCommand, validToken,
 } from './remote-client.js';
-import { hasProcessTools, serviceLifecycle, serviceStart, unverifiedServerHint, updateCommand } from './platform.js';
+import {
+  hasProcessTools, processStartToken, psStartTime, serviceLifecycle, serviceStart, unverifiedServerHint, updateCommand,
+} from './platform.js';
 import { RESTART_TIMEOUT_MS, quiesce } from './update.js';
 import {
   SERVE_HEADERS, applyAccountAction, failureDelayMs, isCrossSite, isLoopbackHost, isServeRequest, isTeamproxyPath, newRemoteToken, parsePriority, presentedKeys,
@@ -2167,43 +2169,38 @@ function isPidAlive(pid) {
   catch (e) { return e.code === 'EPERM'; }
 }
 
+/**
+ * { pid, ppid, startedAt, command } of a live process, or null. `startedAt` is the platform's start token
+ * (src/platform.js processStartToken), a value that never changes while the process lives. `ppid` is read for
+ * the worker check (its parent must be the supervisor) only; it is not part of the identity (it changes when the
+ * parent exits).
+ */
 function readProcessIdentity(pid) {
   if (!Number.isInteger(pid) || pid <= 0 || !hasProcessTools) return null;
   try {
-    const result = spawnSync(
-      'ps',
-      ['-o', 'ppid=', '-o', 'lstart=', '-o', 'command=', '-p', String(pid)],
-      {
-        encoding: 'utf8',
-        env: {
-          ...process.env,
-          LC_CTYPE: process.env.LC_ALL || process.env.LC_CTYPE || process.env.LANG || 'C',
-          LC_ALL: '',
-          LC_TIME: 'C',
-        },
-      },
-    );
+    const result = spawnSync('ps', ['-o', 'ppid=', '-o', 'command=', '-p', String(pid)], { encoding: 'utf8' });
     if (result.status !== 0 || !result.stdout?.trim()) return null;
-    const line = result.stdout.trim();
-    const match = line.match(/^(\d+)\s+(.{24})\s+([\s\S]+)$/);
-    if (!match) return null;
-    return {
-      pid,
-      ppid: Number(match[1]),
-      startedAt: match[2].trim(),
-      command: match[3].trim(),
-    };
+    const match = result.stdout.trim().match(/^(\d+)\s+([\s\S]+)$/);
+    const startedAt = match ? processStartToken(pid) : null;
+    if (!startedAt) return null;
+    return { pid, ppid: Number(match[1]), startedAt, command: match[2].trim() };
   } catch {
     return null;
   }
 }
 
+/** Same process: pid, start token and command (never ppid). */
 function sameProcessIdentity(recorded, current) {
-  return Boolean(recorded && current
-    && recorded.pid === current.pid
-    && recorded.ppid === current.ppid
-    && recorded.startedAt === current.startedAt
-    && recorded.command === current.command);
+  if (!(recorded && current && recorded.pid === current.pid && recorded.command === current.command
+      && typeof recorded.startedAt === 'string' && recorded.startedAt)) return false;
+  if (recorded.startedAt === current.startedAt) return true;
+  // A state file written by a server from before the start token (still running after an update) holds
+  // `ps lstart` ("Sun Nov 29 09:02:08 2026") and is compared the old way, so the first stop/restart after the
+  // update is not refused; that server's replacement records a token. (A regex literal, not a module const:
+  // this runs from the top-level command switch, before later consts are initialized.)
+  const lstartForm = /^[A-Z][a-z]{2} [A-Z][a-z]{2} /;
+  return lstartForm.test(recorded.startedAt) && !lstartForm.test(current.startedAt)
+    && psStartTime(current.pid) === recorded.startedAt;
 }
 
 function commandReferencesRuntime(command) {
@@ -2234,16 +2231,7 @@ function verifyLifecycleState(state, ownerPid, port) {
     return { ok: false, reason: 'unverified-lifecycle' };
   }
   const supervisor = readProcessIdentity(state.pid);
-  const recordedSupervisor = state.lifecycle.supervisor;
-  // A dead recorded parent means the supervisor was reparented: to pid 1, or to a subreaper (`systemd --user`).
-  const parentExited = Number.isInteger(supervisor?.ppid) && supervisor.ppid !== recordedSupervisor?.ppid
-    && Number.isInteger(recordedSupervisor?.ppid)
-    && recordedSupervisor.ppid > 1
-    && !isPidAlive(recordedSupervisor.ppid);
-  const recordedIdentity = parentExited
-    ? { ...recordedSupervisor, ppid: supervisor.ppid }
-    : recordedSupervisor;
-  if (!sameProcessIdentity(recordedIdentity, supervisor)
+  if (!sameProcessIdentity(state.lifecycle.supervisor, supervisor)
       || !isExpectedServerIdentity(supervisor)) {
     return { ok: false, reason: 'unverified-lifecycle' };
   }
