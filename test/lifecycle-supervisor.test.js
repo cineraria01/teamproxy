@@ -16,6 +16,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { CLOSED_PORT, serveOnFreePort, throwIfPortTaken } from './helpers/ports.js';
+import { waitUntil } from './helpers/wait.js';
 
 const CLI = fileURLToPath(new URL('../src/index.js', import.meta.url));
 
@@ -136,15 +137,7 @@ function envFor(w, extra = {}) {
 const readState = w => { try { return JSON.parse(readFileSync(w.state, 'utf8')); } catch { return null; } };
 const logText = w => (existsSync(w.log) ? readFileSync(w.log, 'utf8') : '');
 
-async function waitFor(check, ms, what) {
-  const until = Date.now() + ms;
-  while (Date.now() < until) {
-    const v = await check();
-    if (v) return v;
-    await delay(50);
-  }
-  assert.fail(`timed out: ${what}`);
-}
+const waitFor = (check, what) => waitUntil(check, what, { intervalMs: 50 });
 
 async function up(port) {
   return new Promise(resolve => {
@@ -183,7 +176,7 @@ async function startServer(w, env = envFor(w)) {
   if (w.port === CLOSED_PORT) await firstServer(w, spawnServer);
   else {
     spawnServer();
-    await waitFor(async () => (readState(w)?.pid === child.pid && await up(w.port)) || child.exitCode != null, 15000, 'server up');
+    await waitFor(async () => (readState(w)?.pid === child.pid && await up(w.port)) || child.exitCode != null, 'server up');
   }
   assert.equal(child.exitCode, null, `server exited: ${out}`);
   return { child, output: () => out };
@@ -222,7 +215,7 @@ async function restartThroughSupervisor(t, supervisorEnv, expectedCall) {
   const fresh = await waitFor(async () => {
     const s = readState(w);
     return s && s.pid !== old.child.pid && await up(w.port) ? s : null;
-  }, 20000, 'the supervisor started a new server');
+  }, 'the supervisor started a new server');
   trackSpawned(w);
   assert.notEqual(fresh.pid, r.pid, 'the restart command does not own the port');
   assert.match(logText(w), new RegExp(`^SPAWN ${fresh.pid}$`, 'm'), 'the new server is the supervisor\'s');
@@ -253,7 +246,7 @@ test('restart with launchd loaded and a server outside it on the port stops that
   const env = envFor(w, { FAKE_NO_LAUNCHD: undefined, FAKE_LAUNCHD_PID: '-' });
   const squatter = await startServer(w, env);
   const r = cli(w, ['restart'], env, 60000);
-  await waitFor(() => squatter.child.exitCode !== null || squatter.child.signalCode !== null, 30000, 'the outside server stopped');
+  await waitFor(() => squatter.child.exitCode !== null || squatter.child.signalCode !== null, 'the outside server stopped');
   const supervised = await startServer(w, env); // launchd's next start, now that the port is free
   const done = await r;
   assert.equal(done.status, 0, done.stdout + done.stderr);
@@ -268,7 +261,7 @@ test('a live hc terminal whose process is not the server on the port: restart st
   const squatter = await startServer(w, env);
   writeFileSync(join(w.bin, 'hc'), FAKE_HC.replace('let pid = null;', 'let pid = 1; return console.log(JSON.stringify({ state: \'live\', pid, foreground: { pid } }));'));
   const r = cli(w, ['restart'], env, 60000);
-  await waitFor(() => squatter.child.exitCode !== null || squatter.child.signalCode !== null, 30000, 'the outside server stopped');
+  await waitFor(() => squatter.child.exitCode !== null || squatter.child.signalCode !== null, 'the outside server stopped');
   const supervised = await startServer(w, env);
   const done = await r;
   assert.equal(done.status, 0, done.stdout + done.stderr);
@@ -339,7 +332,7 @@ test('stop under a systemd user unit stops the unit', async () => {
   trackSpawned(w);
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.match(logText(w), /^systemctl --user stop teamclaude$/m);
-  await waitFor(async () => !await up(w.port), 10000, 'server down');
+  await waitFor(async () => !await up(w.port), 'server down');
 });
 
 // systemctl stop/restart reach only the unit's processes: a server beside the unit (MainPID 0 here) is stopped
@@ -351,7 +344,7 @@ test('systemd: a server beside the unit is stopped by stop and replaced by the u
   const squatter = await startServer(w, env);
   const stopped = await cli(w, ['stop'], env);
   assert.equal(stopped.status, 0, stopped.stdout + stopped.stderr);
-  await waitFor(() => squatter.child.exitCode !== null || squatter.child.signalCode !== null, 10000, 'the server beside the unit stopped');
+  await waitFor(() => squatter.child.exitCode !== null || squatter.child.signalCode !== null, 'the server beside the unit stopped');
   assert.match(logText(w), /^systemctl --user stop teamclaude$/m);
 
   writeFileSync(`${w.log}.main`, '0');
@@ -372,7 +365,7 @@ test('a server started by hand (no supervisor) still restarts in place', async (
   const fresh = await waitFor(async () => {
     const s = readState(w);
     return s && s.pid !== old.child.pid && await up(w.port) ? s : null;
-  }, 25000, 'restarted in place');
+  }, 'restarted in place');
   trackSpawned(w);
   try { process.kill(fresh.pid, 'SIGTERM'); } catch { /* gone */ }
   const done = await r;

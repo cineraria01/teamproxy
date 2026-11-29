@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { stopChild } from './helpers/stop-child.js';
 import { serveOnFreePort } from './helpers/ports.js';
+import { waitUntil } from './helpers/wait.js';
 
 const cliPath = fileURLToPath(new URL('../src/index.js', import.meta.url));
 
@@ -19,14 +20,6 @@ function close(server) {
   return new Promise(resolve => server.close(resolve));
 }
 
-async function waitUntil(check, message, timeoutMs = 5000) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (await check()) return;
-    await new Promise(resolve => setTimeout(resolve, 25));
-  }
-  throw new Error(message);
-}
 
 async function status(port) {
   try { return (await fetch(`http://127.0.0.1:${port}/teamclaude/status`)).ok; }
@@ -121,7 +114,6 @@ test('status discovers a running server from the state PID when lsof is unavaila
     await waitUntil(
       () => lifecycleStateReady(configPath, child.pid),
       'proxy did not write lifecycle state',
-      15000,
     );
     const result = spawnSync(process.execPath, [cliPath, 'status'], { env, encoding: 'utf8' });
     assert.equal(result.status, 0, result.stderr);
@@ -151,7 +143,6 @@ test('lifecycle identity accepts a server launched through an absolute symlink e
     await waitUntil(
       () => lifecycleStateReady(configPath, child.pid),
       'proxy did not write lifecycle state',
-      15000,
     );
     const result = spawnSync(process.execPath, [cliPath, 'status'], { env, encoding: 'utf8' });
     assert.equal(result.status, 0, result.stderr);

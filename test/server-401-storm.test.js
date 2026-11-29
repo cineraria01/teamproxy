@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
+import { eventually } from './helpers/wait.js';
 
 function listen(server) {
   return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
@@ -14,14 +15,7 @@ function listen(server) {
 
 const settle = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-async function waitFor(check, ms = 3000) {
-  const until = Date.now() + ms;
-  while (Date.now() < until) {
-    if (check()) return true;
-    await settle(10);
-  }
-  return check();
-}
+const waitFor = check => eventually(check);
 
 const MEASURED = {
   'anthropic-ratelimit-unified-5h-utilization': '0.1',
@@ -270,7 +264,7 @@ test('a 50% random 401 flutter over 500 requests never empties the pool, and the
       maxParked = Math.max(maxParked, parked(s.am).length);
     }
     flutter = false;
-    assert.ok(await waitFor(() => parked(s.am).length === 0, 2000),
+    assert.ok(await waitFor(() => parked(s.am).length === 0),
       `after the flutter the recheck returns everyone (still parked: ${parked(s.am).join(',')}; at most ${maxParked} during)`);
   } finally {
     s.close();

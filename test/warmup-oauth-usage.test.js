@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer, resolveAnthropicUsageUrl } from '../src/server.js';
+import { eventually } from './helpers/wait.js';
 
 const HOUR = 3600_000;
 
@@ -16,14 +17,7 @@ function listen(server) {
   return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
 }
 
-async function waitFor(cond, ms = 2000) {
-  const t0 = Date.now();
-  while (Date.now() - t0 < ms) {
-    if (cond()) return true;
-    await new Promise(r => setTimeout(r, 15));
-  }
-  return cond();
-}
+const waitFor = cond => eventually(cond);
 
 const iso = ms => new Date(Date.now() + ms).toISOString();
 

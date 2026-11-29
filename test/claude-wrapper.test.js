@@ -18,6 +18,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { waitUntil } from './helpers/wait.js';
 import {
   CLAUDE_VENDOR_SIGNATURE,
   CLAUDE_WRAPPER_SIGNATURE,
@@ -114,17 +115,15 @@ async function assertManagedSetMatchesState(installed) {
   return state;
 }
 
-async function waitForFile(path, timeoutMs = 5000) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
+function waitForFile(path) {
+  return waitUntil(async () => {
     try {
       return await readFile(path, 'utf8');
     } catch (error) {
       if (error.code !== 'ENOENT') throw error;
+      return null;
     }
-    await new Promise(resolve => setTimeout(resolve, 20));
-  }
-  throw new Error(`Timed out waiting for ${path}`);
+  }, path, { intervalMs: 20 });
 }
 
 test('findNewestClaudeVendor uses semantic version order and ignores non-version entries', async () => {

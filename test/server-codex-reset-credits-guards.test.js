@@ -4,6 +4,7 @@ import http from 'node:http';
 import { networkInterfaces } from 'node:os';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
+import { waitUntil } from './helpers/wait.js';
 
 // Guards around automatic reset-credit redemption (review round 2, 2026-09-05):
 // the account policy honours every eligibility guard, a request spends at most
@@ -33,14 +34,7 @@ async function readBody(req) {
   return Buffer.concat(chunks).toString('utf8');
 }
 
-async function waitFor(predicate, timeoutMs = 3000) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (predicate()) return;
-    await new Promise(resolve => setTimeout(resolve, 10));
-  }
-  assert.fail('condition was not met before timeout');
-}
+const waitFor = predicate => waitUntil(predicate);
 
 function externalIPv4() {
   return Object.values(networkInterfaces())
@@ -281,7 +275,7 @@ test('fleet policy: an indeterminate consume (timeout) stops the walk and trigge
     const attempted = am.accounts.find(a => a.quota.codexResetCreditLastOutcome === 'timeout');
     assert.ok(attempted, 'timeout recorded');
     assert.equal(attempted.quota.codexResetCredits, 3, 'count left alone until the meter says otherwise');
-    await waitFor(() => usageCalls > polledBefore, 4000);
+    await waitFor(() => usageCalls > polledBefore);
     const refreshed = calls.usage.filter(u => u.token === `Bearer ${attempted.credential}`).length;
     assert.ok(refreshed >= 2, 'the attempted account was re-polled');
   });
@@ -371,7 +365,7 @@ test('a lagging authoritative meter (still 100% right after the reset) cannot tr
     const reset = am.accounts[1];
     assert.equal(calls.consume[0].token, 'Bearer tok-1');
     const polls = calls.usage.filter(u => u.token === 'Bearer tok-1').length;
-    await waitFor(() => calls.usage.filter(u => u.token === 'Bearer tok-1').length > polls, 4000);
+    await waitFor(() => calls.usage.filter(u => u.token === 'Bearer tok-1').length > polls);
     await new Promise(resolve => setTimeout(resolve, 30));
     assert.equal(reset.quota.unified7d, 0, 'grace window: the stale 100% did not re-mark the reset account');
     const second = await postResponses(proxyPort);
@@ -601,7 +595,7 @@ test('the post-reset refresh that only reports legitimate new usage is not logge
     const r = await postResponses(proxyPort);
     assert.equal(r.status, 200, r.text);
     const polls = calls.usage.length;
-    await waitFor(() => calls.usage.length > polls, 4000);
+    await waitFor(() => calls.usage.length > polls);
     await new Promise(resolve => setTimeout(resolve, 30));
     assert.equal(am.accounts[0].quota.unified7d, 0, 'grace holds the meter at 0 for now');
     assert.equal(am.accounts[0].quota.codexResetCredits, 2, 'the count is still folded');

@@ -22,6 +22,7 @@ import { AccountManager } from '../src/account-manager.js';
 import { parseClaudeRecoveryAccount } from '../src/claude-auth.js';
 import { createProxyServer } from '../src/server.js';
 import { CLOSED_PORT, listen, serveOnFreePort } from './helpers/ports.js';
+import { waitUntil } from './helpers/wait.js';
 import { stopChild } from './helpers/stop-child.js';
 
 const entry = process.env.TEAMCLAUDE_TEST_ENTRY
@@ -31,18 +32,17 @@ function closeServer(server) {
   return new Promise(resolve => server.close(() => resolve()));
 }
 
-async function waitForStatus(port, timeoutMs = 5000) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
+function waitForStatus(port) {
+  return waitUntil(async () => {
     try {
       const response = await fetch(`http://127.0.0.1:${port}/teamclaude/status`, {
         signal: AbortSignal.timeout(250),
       });
-      if (response.status === 200) return;
-    } catch {}
-    await new Promise(resolve => setTimeout(resolve, 50));
-  }
-  throw new Error(`proxy did not become ready on port ${port}`);
+      return response.status === 200;
+    } catch {
+      return false;
+    }
+  }, `proxy did not become ready on port ${port}`, { intervalMs: 50 });
 }
 
 function runCli(args, options, timeoutMs = 8000) {

@@ -9,6 +9,7 @@ import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
 import { TUI, quotaAge } from '../src/tui.js';
 import { accountViews } from '../src/app-json.js';
+import { eventually } from './helpers/wait.js';
 
 const MIN = 60_000;
 const HOUR = 60 * MIN;
@@ -42,14 +43,7 @@ function listen(server) {
   return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
 }
 
-async function waitFor(cond, ms = 2000) {
-  const t0 = Date.now();
-  while (Date.now() - t0 < ms) {
-    if (cond()) return true;
-    await new Promise(r => setTimeout(r, 10));
-  }
-  return cond();
-}
+const waitFor = cond => eventually(cond);
 
 const settle = ms => new Promise(r => setTimeout(r, ms));
 

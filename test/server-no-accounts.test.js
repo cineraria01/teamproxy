@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { serveOnFreePort, throwIfPortTaken } from './helpers/ports.js';
+import { waitUntil } from './helpers/wait.js';
 
 const cliPath = fileURLToPath(new URL('../src/index.js', import.meta.url));
 
@@ -23,14 +24,7 @@ function request(port, path, method = 'GET', body) {
   });
 }
 
-async function waitFor(check, what) {
-  for (let i = 0; i < 100; i += 1) {
-    const value = await check();
-    if (value) return value;
-    await new Promise(resolve => setTimeout(resolve, 100));
-  }
-  assert.fail(`timed out: ${what}`);
-}
+const waitFor = (check, what) => waitUntil(check, what, { intervalMs: 100 });
 
 async function start(proxy, port) {
   const dir = await mkdtemp(join(tmpdir(), 'teamclaude-noacct-'));

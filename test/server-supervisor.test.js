@@ -13,6 +13,7 @@ import { buildClaudeRecoveryEnv } from '../src/claude-auth.js';
 import { processStartToken } from '../src/platform.js';
 import { CLOSED_PORT, listen, serveOnFreePort } from './helpers/ports.js';
 import { stopChild } from './helpers/stop-child.js';
+import { waitUntil } from './helpers/wait.js';
 
 const entry = fileURLToPath(new URL('../src/index.js', import.meta.url));
 
@@ -32,15 +33,6 @@ function close(server) {
   return new Promise(resolve => server.close(resolve));
 }
 
-async function waitUntil(check, message, timeoutMs = 5000) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const value = await check();
-    if (value) return value;
-    await delay(25);
-  }
-  throw new Error(message);
-}
 
 async function status(port) {
   try {
@@ -1133,7 +1125,7 @@ setTimeout(() => {
       return body.accounts.length === 1
         ? { body, state }
         : null;
-    }, 'live worker did not apply the removed account', 8000);
+    }, 'live worker did not apply the removed account');
 
     assert.equal(reloaded.state.pid, initial.pid, 'public supervisor PID must stay stable');
     assert.equal(reloaded.state.pid, child.pid);
@@ -1237,7 +1229,6 @@ test('SIGHUP replaces a same-name account when its UUID changes', { timeout: 150
       await waitUntil(
         () => output.includes('Applied account config without restarting the worker'),
         'worker did not finish the account reload',
-        8000,
       );
     } catch (err) {
       throw new Error(`${err.message}\nstdout: ${output}\nstderr: ${errors}`);
@@ -1668,7 +1659,7 @@ test('live account removal lowers the supervisor admission cap', { timeout: 1500
     await waitUntil(async () => {
       const response = await status(port);
       return response && (await response.json()).accounts.length === 1;
-    }, 'live worker did not apply the removed account', 8000);
+    }, 'live worker did not apply the removed account');
 
     firstRequest = fetch(`http://127.0.0.1:${port}/v1/messages`, {
       method: 'POST',

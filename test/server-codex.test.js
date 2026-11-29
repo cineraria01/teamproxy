@@ -4,6 +4,7 @@ import http from 'node:http';
 import { gzipSync } from 'node:zlib';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
+import { waitUntil } from './helpers/wait.js';
 
 function listen(server) {
   return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
@@ -17,14 +18,7 @@ function closeServer(server) {
   });
 }
 
-async function waitFor(predicate, timeoutMs = 500) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (predicate()) return;
-    await new Promise(resolve => setTimeout(resolve, 10));
-  }
-  assert.fail('condition was not met before timeout');
-}
+const waitFor = predicate => waitUntil(predicate);
 
 async function observeCodexPath(upstreamPath) {
   const paths = [];
