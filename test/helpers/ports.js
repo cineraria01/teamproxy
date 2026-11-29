@@ -6,6 +6,7 @@
 //                           that port, and started again on a new port when someone else holds it;
 //   CLOSED_PORT             a port where nothing listens, for a config whose server never starts.
 import net from 'node:net';
+import { after } from 'node:test';
 import { readFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { stopChild } from './stop-child.js';
@@ -17,6 +18,19 @@ import { stopChild } from './stop-child.js';
 // fetch's bad-port list: a fetch there fails with ECONNREFUSED, as at any closed port.
 export const CLOSED_PORT = 4;
 
+// A test that fails before its own close() leaves its servers listening, and one with a stalled upstream stream
+// keeps the test file's process alive: `npm test` then hangs until it is killed (2026-11-29: concurrency.test.js,
+// an 80 ms assumption failed under load and the file ran into the 1200 s cap). Every server listened through here is
+// tracked, and whatever is still open when the file's tests end is closed — connections first.
+const openServers = new Set();
+after(() => {
+  for (const server of openServers) {
+    server.closeAllConnections?.();
+    server.close(() => {});
+  }
+  openServers.clear();
+});
+
 /** Listen on `port` (0 = the kernel picks) and resolve with the port; reject (and close) when it cannot. */
 export function listenOn(server, port, host = '127.0.0.1') {
   return new Promise((resolve, reject) => {
@@ -24,6 +38,8 @@ export function listenOn(server, port, host = '127.0.0.1') {
     server.once('error', failed);
     server.listen(port, host, () => {
       server.off('error', failed);
+      openServers.add(server);
+      server.once('close', () => openServers.delete(server));
       resolve(server.address().port);
     });
   });

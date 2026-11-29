@@ -95,6 +95,33 @@ test('a launch that fails for another reason is not retried', async () => {
   assert.equal(calls, 1);
 });
 
+test('a test that fails before closing its servers no longer keeps its file running (listen closes them after the file)', { timeout: 60_000 }, async () => {
+  // The file below fails while its upstream holds a stream open and its server never gets closed — what
+  // concurrency.test.js did under load (2026-11-29), running into the 1200 s cap. It must still end, failing.
+  const dir = await mkdtemp(join(tmpdir(), 'tc-ports-leftover-'));
+  const file = join(dir, 'leftover.test.mjs');
+  const portsUrl = new URL('./helpers/ports.js', import.meta.url).href;
+  await writeFile(file, `import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { listen } from ${JSON.stringify(portsUrl)};
+test('fails with a stalled stream open', async () => {
+  const server = http.createServer((_req, res) => { res.writeHead(200); res.write('x'); });
+  const port = await listen(server);
+  await new Promise(resolve => http.get('http://127.0.0.1:' + port + '/', res => res.once('data', resolve)));
+  assert.equal(1, 2, 'fails before any close()');
+});
+`);
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT; // a top-level run, not a subprocess reporting to this runner
+  const child = spawn(process.execPath, ['--test', file], { stdio: 'ignore', env });
+  const ended = new Promise(resolve => child.once('exit', code => resolve(code)));
+  const bound = new Promise(resolve => setTimeout(() => resolve('still running after 20 s'), 20_000).unref());
+  const result = await Promise.race([ended, bound]);
+  await stopChild(child);
+  assert.equal(result, 1, 'the file ends, reporting its failure');
+});
+
 test('CLOSED_PORT refuses connections, and fetch reports it as ECONNREFUSED (not a blocked port)', async () => {
   await assert.rejects(fetch(`http://127.0.0.1:${CLOSED_PORT}/`, { signal: AbortSignal.timeout(5000) }),
     err => err.cause?.code === 'ECONNREFUSED');
