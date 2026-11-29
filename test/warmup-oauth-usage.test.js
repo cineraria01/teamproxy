@@ -4,6 +4,7 @@ import http from 'node:http';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer, resolveAnthropicUsageUrl } from '../src/server.js';
 import { eventually } from './helpers/wait.js';
+import { listen } from './helpers/ports.js';
 
 const HOUR = 3600_000;
 
@@ -11,10 +12,6 @@ function makeAccounts(n) {
   return Array.from({ length: n }, (_, i) => ({
     name: `a${i}`, type: 'oauth', accessToken: `tok-${i}`, refreshToken: 'r', expiresAt: Date.now() + HOUR,
   }));
-}
-
-function listen(server) {
-  return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
 }
 
 const waitFor = cond => eventually(cond);

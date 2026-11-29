@@ -5,12 +5,7 @@ import http from 'node:http';
 import { AccountManager } from '../src/account-manager.js';
 import { buildClaudeRecoveryEnv } from '../src/claude-auth.js';
 import { createProxyServer } from '../src/server.js';
-
-async function listen(server) {
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  return server.address().port;
-}
+import { listen } from './helpers/ports.js';
 
 async function close(server) {
   if (!server.listening) return;

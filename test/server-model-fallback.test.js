@@ -3,15 +3,12 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
+import { listen } from './helpers/ports.js';
 
 // config.modelFallbacks: when the fleet is out of quota for the requested
 // model, the proxy rewrites the request to the configured fallback model(s)
 // and retries, instead of surfacing the 429 (2026-07-13 — 11/14 accounts had
 // 7d_oi at 1.0 and every claude-fable-5 request was passed through as 429).
-
-function listen(server) {
-  return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
-}
 
 function makeAccounts(n) {
   return Array.from({ length: n }, (_, i) => ({

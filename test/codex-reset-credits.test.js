@@ -12,12 +12,9 @@ import {
   parseCodexResetCreditsAvailable,
   rankCodexResetCreditCandidates,
 } from '../src/codex-reset-credits.js';
+import { listen } from './helpers/ports.js';
 
 const HOUR = 60 * 60 * 1000;
-
-function listen(server) {
-  return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
-}
 
 function closeServer(server) {
   if (!server?.listening) return Promise.resolve();

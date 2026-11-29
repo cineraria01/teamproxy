@@ -6,6 +6,7 @@ import { EventEmitter } from 'node:events';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
 import { CLAUDE_CODE_SYSTEM_MARKER } from '../src/byok.js';
+import { listen } from './helpers/ports.js';
 
 // The BYOK surface (config.byok) normalizes a third-party client's request for
 // upstream. The invariant that matters more than the feature: traffic on the
@@ -13,10 +14,6 @@ import { CLAUDE_CODE_SYSTEM_MARKER } from '../src/byok.js';
 // block changes the prompt-cache key for every Claude Code session.
 
 const BYOK_KEY = 'byok-test-secret-0123456789';
-
-function listen(server) {
-  return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
-}
 
 function makeAccounts(n) {
   return Array.from({ length: n }, (_, i) => ({

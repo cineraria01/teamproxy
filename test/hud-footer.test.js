@@ -15,7 +15,7 @@ const { fileURLToPath } = await import('node:url');
 const { setTimeout: delay } = await import('node:timers/promises');
 const { createFooter, parseArgs, parseKeys } = await import('../src/hud/footer.js');
 const { renderPool, claudeRows, claudeTheme, normalize } = await import('../src/hud/render.js');
-const { serveOnFreePort } = await import('./helpers/ports.js');
+const { listen, serveOnFreePort } = await import('./helpers/ports.js');
 const { stopChild } = await import('./helpers/stop-child.js');
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
@@ -24,10 +24,6 @@ const scenarios = JSON.parse(readFileSync(join(ROOT, 'test/fixtures/footer-golde
 const NOW = scenarios.now * 1000;
 const KEY = 'tc-footer-proxy-key-0123456789';
 const plain = text => text.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
-
-function listen(server) {
-  return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
-}
 
 /** A stand-in proxy: GET /teamclaude/status from `status`, POSTs recorded and answered by `answer`. */
 async function fakeProxy(t, status, { answer = () => [200, { ok: true }], key = KEY } = {}) {

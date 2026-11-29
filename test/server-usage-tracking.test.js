@@ -1,17 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { once } from 'node:events';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
+import { listen } from './helpers/ports.js';
 
 const start = 'event: response.created\ndata: {"type":"response.created","response":{}}\n\n';
 const complete = 'event: response.completed\ndata: {"type":"response.completed","response":{"usage":{"input_tokens":21,"output_tokens":7}}}\n\n';
-async function listen(server) {
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  return server.address().port;
-}
 async function withResponse({ headers = {}, status = 200, responseBody = start + complete, requestBody = { stream: true }, path = '/responses', provider = 'codex' }, check) {
   const upstream = http.createServer((_req, res) => { res.writeHead(status, headers); res.end(responseBody); });
   const port = await listen(upstream);

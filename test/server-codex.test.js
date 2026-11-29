@@ -5,10 +5,7 @@ import { gzipSync } from 'node:zlib';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
 import { waitUntil } from './helpers/wait.js';
-
-function listen(server) {
-  return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
-}
+import { listen } from './helpers/ports.js';
 
 function closeServer(server) {
   if (!server?.listening) return Promise.resolve();

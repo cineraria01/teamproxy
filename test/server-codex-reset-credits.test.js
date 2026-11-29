@@ -4,6 +4,7 @@ import http from 'node:http';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
 import { waitUntil } from './helpers/wait.js';
+import { listen } from './helpers/ports.js';
 
 // Automatic redemption of Codex "Full reset" rate-limit reset credits
 // (docs/specs/2026-09-05-codex-reset-credits.md). The pool is weekly-exhausted
@@ -12,10 +13,6 @@ import { waitUntil } from './helpers/wait.js';
 // still holds credits, fold the "reset" locally, and serve the request.
 
 const HOUR = 60 * 60 * 1000;
-
-function listen(server) {
-  return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
-}
 
 function closeServer(server) {
   if (!server?.listening) return Promise.resolve();

@@ -4,6 +4,7 @@ import http from 'node:http';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
+import { listen } from './helpers/ports.js';
 
 // Regression: the usage-parsing side buffer in streamResponse accounted its
 // auxiliary reservation in *decoded text* bytes while reserving *raw* bytes.
@@ -11,10 +12,6 @@ import { createProxyServer } from '../src/server.js';
 // (routine for Korean output) desynchronised the ledger, and the next event
 // boundary flush threw "Auxiliary response buffer reservation underflow" —
 // leaving the client response open forever (headers sent, never ended).
-
-function listen(server) {
-  return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
-}
 
 function close(server) {
   if (!server?.listening) return Promise.resolve();

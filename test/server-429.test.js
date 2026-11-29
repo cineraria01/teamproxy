@@ -5,10 +5,7 @@ import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
 import { normalizeContinuityMaxWaitMs } from '../src/config.js';
 import { freezeDate } from './helpers/clock.js';
-
-function listen(server) {
-  return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
-}
+import { listen } from './helpers/ports.js';
 
 function makeAccountsForServer(n) {
   return Array.from({ length: n }, (_, i) => ({

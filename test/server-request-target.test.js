@@ -4,16 +4,13 @@ import http from 'node:http';
 import net from 'node:net';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer, isOriginFormTarget } from '../src/server.js';
+import { listen } from './helpers/ports.js';
 
 // A request target that does not start with "/" ("OPTIONS *", "GET *x/", an
 // absolute-form "GET http://h/") used to be glued onto the upstream base, fail
 // in fetch with ERR_INVALID_URL, and park every account as `send-failed` one
 // failover at a time. The worker refuses such a target before any account is
 // touched, and a URL fetch cannot build is never blamed on an account.
-
-function listen(server) {
-  return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
-}
 
 function apiKeyAccounts(n) {
   return Array.from({ length: n }, (_, i) => ({ name: `acct-${i}`, type: 'apikey', apiKey: `key-${i}` }));

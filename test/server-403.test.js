@@ -3,16 +3,13 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
+import { listen } from './helpers/ports.js';
 
 const SUBSCRIPTION_DISABLED_ERROR = {
   type: 'permission_error',
   message: 'OAuth authentication is currently not allowed for this organization.',
   details: { error_code: 'oauth_not_allowed_for_organization' },
 };
-
-function listen(server) {
-  return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
-}
 
 function close(server) {
   return new Promise(resolve => server.close(resolve));

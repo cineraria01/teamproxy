@@ -5,6 +5,7 @@ import { networkInterfaces } from 'node:os';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
 import { waitUntil } from './helpers/wait.js';
+import { listen } from './helpers/ports.js';
 
 // Guards around automatic reset-credit redemption (review round 2, 2026-09-05):
 // the account policy honours every eligibility guard, a request spends at most
@@ -15,10 +16,6 @@ import { waitUntil } from './helpers/wait.js';
 // dead ends share one redemption, and the operator route is loopback-only.
 
 const HOUR = 60 * 60 * 1000;
-
-function listen(server, host = '127.0.0.1') {
-  return new Promise(resolve => server.listen(0, host, () => resolve(server.address().port)));
-}
 
 function closeServer(server) {
   if (!server?.listening) return Promise.resolve();

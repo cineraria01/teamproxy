@@ -9,14 +9,11 @@ import { join } from 'node:path';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
 import { connectErrorFrame } from '../src/cursor.js';
+import { listen } from './helpers/ports.js';
 
 const HOUR = 60 * 60 * 1000;
 const RUN = '/agent.v1.AgentService/Run';
 const STREAM_HEADERS = { 'content-type': 'application/connect+proto', 'connect-protocol-version': '1' };
-
-function listen(server) {
-  return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
-}
 
 function cursorAccount(name, extra = {}) {
   return {
