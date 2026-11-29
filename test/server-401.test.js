@@ -324,8 +324,6 @@ for (const concurrent of [2, 4]) test(`every account answering 401 to ${concurre
     name, type: 'oauth', accessToken: `tok-${name}`, expiresAt: Date.now() + 3600_000, priority,
   })), 0.98);
   for (const a of am.accounts) am.updateQuota(a, measured, { status: 200 });
-  am.refreshToken = async () => {}; // no token endpoint: the forced refresh is a no-op
-  for (const a of am.accounts) a.refreshToken = null;
   const proxy = createProxyServer(am, {
     proxy: { apiKey: 'k' },
     upstream: `http://127.0.0.1:${upstreamPort}`,

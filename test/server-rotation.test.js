@@ -502,6 +502,48 @@ for (const answer of ['model-404', 'credits-required']) {
   });
 }
 
+// The 401 same-account retry is still the pinned request: a model 404 on it
+// must not replay elsewhere either. (audit atp8laz, 2026-11-29)
+test('a recovery-pinned request stays pinned through its 401 same-account retry', async t => {
+  const auth = [];
+  const upstream = http.createServer((req, res) => {
+    auth.push(req.headers.authorization);
+    if (req.headers.authorization !== 'Bearer fixture-0') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{"ok":true}');
+    } else if (auth.length === 1) {
+      res.writeHead(401, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ type: 'error', error: { type: 'authentication_error' } }));
+    } else {
+      res.writeHead(404, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ type: 'error', error: { type: 'not_found_error', message: 'model: claude-mythos-5-2' } }));
+    }
+  });
+  t.after(() => close(upstream));
+  const upstreamPort = await listen(upstream);
+  const manager = makeManager(2);
+  for (const a of manager.accounts) a.refreshToken = 'fixture-refresh'; // makes the 401 path try a refresh
+  manager.ensureTokenFresh = async () => {}; // the forced refresh "succeeds"; no token endpoint is called
+  const server = createProxyServer(manager, {
+    proxy: { apiKey: 'fixture-proxy-key' },
+    upstream: `http://127.0.0.1:${upstreamPort}`,
+    activeWarmup: false,
+    continuityMode: false,
+  });
+  t.after(() => close(server));
+  const port = await listen(server);
+  const recovery = buildClaudeRecoveryEnv({ ANTHROPIC_BASE_URL: `http://127.0.0.1:${port}` }, 'uuid-0');
+  const response = await fetch(`http://127.0.0.1:${port}/v1/messages`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${recovery.ANTHROPIC_AUTH_TOKEN}` },
+    body: JSON.stringify({ model: 'claude-mythos-5-2', messages: [] }),
+    signal: AbortSignal.timeout(3000),
+  });
+  await response.text();
+  assert.equal(response.status, 404);
+  assert.deepEqual(auth, ['Bearer fixture-0', 'Bearer fixture-0']);
+});
+
 // A pin to an account that can never serve (disabled, auth error, missing)
 // fails closed at once even with continuity on: waiting cannot help, since the
 // rest of the fleet is not this request's. (tp-fix-server-forward, 2026-11-29)

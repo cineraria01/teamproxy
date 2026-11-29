@@ -4614,6 +4614,8 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
             appendLogSection(`=== RESPONSE 401 — forced token refresh, retrying ===`);
             flushRequestLog(logDir, reqId, logSections, hooks);
           }
+          // Same account, same request: a pinned request stays pinned.
+          if (pinned) ctx.preferredAccountUuid = account.accountUuid;
           return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir);
         }
       }
