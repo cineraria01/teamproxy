@@ -15,6 +15,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { CLOSED_PORT, serveOnFreePort } from './helpers/ports.js';
 
 const CLI = fileURLToPath(new URL('../src/index.js', import.meta.url));
 
@@ -89,13 +90,6 @@ const FAKE_CLAUDE = `#!/usr/bin/env node
 console.log(JSON.stringify({ base: process.env.ANTHROPIC_BASE_URL ?? null }));
 `;
 
-async function freePort() {
-  const s = net.createServer();
-  await new Promise(r => s.listen(0, '127.0.0.1', r));
-  const { port } = s.address();
-  await new Promise(r => s.close(r));
-  return port;
-}
 
 /** A machine: temporary HOME, the Claude pool's default config there, fake supervisor tools on PATH. */
 async function makeWorld({ accounts, proxy = {}, extra = {} } = {}) {
@@ -110,7 +104,8 @@ async function makeWorld({ accounts, proxy = {}, extra = {} } = {}) {
     chmodSync(join(bin, name), 0o755);
   }
   const config = join(home, '.config', 'teamclaude.json');
-  const port = await freePort();
+  // No port until the world's first server takes one (startServer / setPort); later restarts reuse it.
+  const port = CLOSED_PORT;
   writeFileSync(config, JSON.stringify({
     proxy: { port, apiKey: 'tc-lifecycle-test', ...proxy },
     upstream: 'http://127.0.0.1:9',
@@ -159,14 +154,37 @@ async function up(port) {
   });
 }
 
+/** Give the world its port (written into its config) — inside a serveOnFreePort launch. */
+function setPort(w, port) {
+  const config = JSON.parse(readFileSync(w.config, 'utf8'));
+  config.proxy.port = port;
+  writeFileSync(w.config, JSON.stringify(config));
+  w.port = port;
+}
+
+/** The world's first server picks the port through `launch` (see serveOnFreePort); a world with one keeps it. */
+async function firstServer(w, launch) {
+  assert.equal(w.port, CLOSED_PORT, 'the world already has a port');
+  return serveOnFreePort(async port => { setPort(w, port); return { configPath: w.config, ...await launch() }; });
+}
+
 /** Start `server` the way the supervisor would (detached, headless), wait for its state file. */
 async function startServer(w, env = envFor(w)) {
-  const child = spawn(process.execPath, [CLI, 'server'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
-  pids.add(child.pid);
+  let child;
   let out = '';
-  child.stdout.on('data', d => { out += d; });
-  child.stderr.on('data', d => { out += d; });
-  await waitFor(async () => (readState(w)?.pid === child.pid && await up(w.port)) || child.exitCode != null, 15000, 'server up');
+  const spawnServer = () => {
+    child = spawn(process.execPath, [CLI, 'server'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+    pids.add(child.pid);
+    out = '';
+    child.stdout.on('data', d => { out += d; });
+    child.stderr.on('data', d => { out += d; });
+    return { child };
+  };
+  if (w.port === CLOSED_PORT) await firstServer(w, spawnServer);
+  else {
+    spawnServer();
+    await waitFor(async () => (readState(w)?.pid === child.pid && await up(w.port)) || child.exitCode != null, 15000, 'server up');
+  }
   assert.equal(child.exitCode, null, `server exited: ${out}`);
   return { child, output: () => out };
 }
@@ -274,10 +292,15 @@ test('run during the launchd gap waits for the supervisor instead of starting a 
   const w = await makeWorld();
   // Between runs: the job is loaded (pid "-"), its hc terminal is gone, nothing listens.
   const env = envFor(w, { FAKE_NO_LAUNCHD: undefined, FAKE_LAUNCHD_PID: '-' });
-  const running = cli(w, ['run', '--', '-p', 'hi'], env, 60000);
-  await delay(1500);
-  trackSpawned(w);
-  const supervised = await startServer(w, env).catch(err => ({ err }));
+  let running;
+  const supervised = await firstServer(w, async () => {
+    running = cli(w, ['run', '--', '-p', 'hi'], env, 60000); // a run of an attempt that lost the port ends on its timer
+    await delay(1500);
+    trackSpawned(w);
+    const child = spawn(process.execPath, [CLI, 'server'], { env, stdio: 'ignore' });
+    pids.add(child.pid);
+    return { child };
+  }).catch(err => ({ err }));
   const r = await running;
   trackSpawned(w);
   assert.ifError(supervised.err);
@@ -291,7 +314,16 @@ test('run with a systemd unit between restarts starts the unit and waits instead
   // Enabled but not active (between restarts): run asks systemd to start it; the fake unit then starts `server`.
   const env = envFor(w, { FAKE_SYSTEMD: '1' });
   writeFileSync(join(w.bin, 'systemctl'), FAKE_SYSTEMCTL.replace("process.exit(process.env.FAKE_SYSTEMD === '1' ? 0 : 3)", 'process.exit(3)'));
-  const r = await cli(w, ['run', '--', '-p', 'hi'], env, 60000);
+  let running;
+  // The unit's server is a grandchild: its state file and answer prove the port; `run` itself may end first.
+  await firstServer(w, async () => {
+    // A lost attempt's server is killed at the end (and by the next unit start); its SPAWN line is not this world's.
+    trackSpawned(w);
+    if (existsSync(w.log)) writeFileSync(w.log, '');
+    running = cli(w, ['run', '--', '-p', 'hi'], env, 60000);
+    return {};
+  });
+  const r = await running;
   trackSpawned(w);
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.match(logText(w), /^systemctl --user start teamclaude$/m);
@@ -432,9 +464,14 @@ test('SIGTERM in TUI mode restores the terminal and writes the quota snapshot', 
   const driver = join(w.root, 'pty.py');
   const screen = join(w.root, 'screen.bin');
   writeFileSync(driver, PTY_DRIVER);
-  const py = spawn('python3', ['-I', driver, screen, process.execPath, CLI, 'server'], { env: envFor(w), stdio: 'ignore' });
-  pids.add(py.pid);
-  const state = await waitFor(async () => { const s = readState(w); return s && await up(w.port) ? s : null; }, 15000, 'TUI server up');
+  let py;
+  await firstServer(w, async () => {
+    trackSpawned(w); // a lost attempt's server (under its pty) is killed at the end
+    py = spawn('python3', ['-I', driver, screen, process.execPath, CLI, 'server'], { env: envFor(w), stdio: 'ignore' });
+    pids.add(py.pid);
+    return { child: py };
+  });
+  const state = readState(w);
   pids.add(state.pid);
   const quota = w.config.replace(/\.json$/, '.quota.json');
   const before = existsSync(quota) ? statSync(quota).mtimeMs : 0;

@@ -8,16 +8,14 @@ import { networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
+import { CLOSED_PORT, listen, serveOnFreePort } from './helpers/ports.js';
+
 const CLI = fileURLToPath(new URL('../src/index.js', import.meta.url));
 let t;
 
-const freePort = () => new Promise(done => {
-  const s = http.createServer().listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => done(port)); });
-});
-
 beforeEach(async () => {
   const dir = mkdtempSync(join(tmpdir(), 'teamproxy-json-'));
-  const port = await freePort();
+  const port = CLOSED_PORT; // no server until startServer gives the config a port of its own
   const configPath = join(dir, 'config.json');
   const config = {
     provider: 'anthropic',
@@ -68,15 +66,21 @@ const json = async (args, expectCode = 0) => {
 };
 const readConfig = () => JSON.parse(readFileSync(t.configPath, 'utf8'));
 
+/** Point the config at `port` (keeping the rest of what is on disk). */
+function setPort(port) {
+  const config = readConfig();
+  config.proxy.port = port;
+  writeFileSync(t.configPath, JSON.stringify(config));
+  t.port = port;
+}
+
 async function startServer() {
-  const child = spawn(process.execPath, [CLI, 'server'], { env: t.env, stdio: 'ignore' });
-  t.servers.push(child);
-  for (let i = 0; i < 100; i += 1) {
-    const ok = await fetch(`http://127.0.0.1:${t.port}/teamclaude/status`).then(r => r.ok, () => false);
-    if (ok) return;
-    await new Promise(r => setTimeout(r, 100));
-  }
-  assert.fail('server did not start');
+  await serveOnFreePort(async port => {
+    setPort(port);
+    const child = spawn(process.execPath, [CLI, 'server'], { env: t.env, stdio: 'ignore' });
+    t.servers.push(child);
+    return { configPath: t.configPath, child };
+  });
 }
 
 test('accounts --json without a server: one object, no secrets, masked email', async () => {
@@ -455,7 +459,7 @@ test('an older server (no accountsSync in its status) gets no POST: the change r
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ accounts: [], switchThreshold: 0.98, usableCount: 0, totalCount: 2 })); // status without the flag
   });
-  await new Promise(r => old.listen(t.port, '127.0.0.1', r));
+  setPort(await listen(old));
   try {
     const bin = join(t.dir, 'bin');
     mkdirSync(bin);

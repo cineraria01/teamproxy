@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { stopChild } from './helpers/stop-child.js';
+import { CLOSED_PORT, listen, serveOnFreePort } from './helpers/ports.js';
 import {
   HUD_HTML, REMOTE_PORTS, accountState, buildTeamproxyStatus, failureDelayMs, isCrossSite, isLoopbackHost, isServeRequest,
   parsePriority,
@@ -215,17 +216,6 @@ test('accountState matches the footer states', () => {
 
 // ── supervisor + worker ─────────────────────────────────────
 
-function listen(server) {
-  return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
-}
-
-async function unusedPort() {
-  const holder = http.createServer();
-  const port = await listen(holder);
-  await new Promise(resolve => holder.close(resolve));
-  return port;
-}
-
 function request(port, path, { method = 'GET', headers = {}, body } = {}) {
   return new Promise((resolve, reject) => {
     const out = http.request({ host: '127.0.0.1', port, path, method, headers }, res => {
@@ -248,38 +238,35 @@ const accounts = () => [
 async function startServer(t, { remote, upstream = 'http://127.0.0.1:9', host = '127.0.0.1', cursor = null, byok = null } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'teamproxy-remote-'));
   const configPath = join(dir, 'config.json');
-  const port = await unusedPort();
-  await writeFile(configPath, JSON.stringify({
-    ...(cursor ? { provider: 'cursor', cursorUpstream: cursor, cursorAgentUpstream: cursor, cursorUsageRefresh: false } : {}),
-    proxy: { port, host, apiKey: 'tc-proxy-key-for-tests' },
-    upstream,
-    activeWarmup: false,
-    tokenRefreshIntervalMs: 0,
-    ...(remote ? { remote } : {}),
-    ...(byok ? { byok } : {}),
-    accounts: cursor
-      ? [{ name: 'cursor-1', provider: 'cursor', type: 'oauth', accountUuid: 'u-1',
-        accessToken: 'tok-1', refreshToken: 'tok-1', expiresAt: Date.now() + 3_600_000 }]
-      : accounts(),
-  }), { mode: 0o600 });
   const env = { ...process.env, TEAMCLAUDE_CONFIG: configPath };
   delete env.TEAMCLAUDE_PROVIDER;
   if (cursor) env.TEAMCLAUDE_PROVIDER = 'cursor';
-  const child = spawn(process.execPath, [entry, ...(cursor ? ['cursor'] : []), 'server'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
   let log = '';
-  child.stdout.on('data', chunk => { log += chunk; });
-  child.stderr.on('data', chunk => { log += chunk; });
+  let child = null;
   t.after(async () => {
-    await stopChild(child);
+    if (child) await stopChild(child);
     await rm(dir, { recursive: true, force: true });
   });
-  const deadline = Date.now() + 10_000;
-  for (;;) {
-    const ok = await request(port, '/teamclaude/status').then(r => r.status === 200, () => false);
-    if (ok) break;
-    if (Date.now() > deadline) throw new Error(`proxy did not start:\n${log}`);
-    await delay(50);
-  }
+  const { port } = await serveOnFreePort(async port => {
+    await writeFile(configPath, JSON.stringify({
+      ...(cursor ? { provider: 'cursor', cursorUpstream: cursor, cursorAgentUpstream: cursor, cursorUsageRefresh: false } : {}),
+      proxy: { port, host, apiKey: 'tc-proxy-key-for-tests' },
+      upstream,
+      activeWarmup: false,
+      tokenRefreshIntervalMs: 0,
+      ...(remote ? { remote } : {}),
+      ...(byok ? { byok } : {}),
+      accounts: cursor
+        ? [{ name: 'cursor-1', provider: 'cursor', type: 'oauth', accountUuid: 'u-1',
+          accessToken: 'tok-1', refreshToken: 'tok-1', expiresAt: Date.now() + 3_600_000 }]
+        : accounts(),
+    }), { mode: 0o600 });
+    child = spawn(process.execPath, [entry, ...(cursor ? ['cursor'] : []), 'server'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+    log = '';
+    child.stdout.on('data', chunk => { log += chunk; });
+    child.stderr.on('data', chunk => { log += chunk; });
+    return { configPath, child };
+  }).catch(err => { throw new Error(`${err.message}\n${log}`); });
   return { port, dir, configPath, env, log: () => log };
 }
 
@@ -474,7 +461,7 @@ test('account actions change the config exactly like the CLI', { timeout: 30000 
 
   // The same changes through the CLI on a twin config.
   const twin = join(dir, 'twin.json');
-  await writeFile(twin, JSON.stringify({ proxy: { port: await unusedPort() }, accounts: accounts() }), { mode: 0o600 });
+  await writeFile(twin, JSON.stringify({ proxy: { port: CLOSED_PORT }, accounts: accounts() }), { mode: 0o600 });
   const cli = (...argv) => {
     const run = spawnSync(process.execPath, [entry, ...argv], { env: { ...env, TEAMCLAUDE_CONFIG: twin }, encoding: 'utf8' });
     assert.equal(run.status, 0, run.stderr);
@@ -524,7 +511,7 @@ test('remote CLI drives tailscale serve (never funnel) and keeps the token off o
   const configPath = join(dir, 'config.json');
   const logPath = join(dir, 'tailscale.log');
   const fake = join(dir, 'tailscale');
-  const port = await unusedPort();
+  const port = CLOSED_PORT; // no server: `remote on` must find none (another test's proxy there would be refused as old)
   await writeFile(fake, `#!/bin/sh
 echo "$@" >> "${logPath}"
 case "$1 $2" in

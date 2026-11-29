@@ -6,10 +6,10 @@ import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { CLOSED_PORT, serveOnFreePort } from './helpers/ports.js';
 
 const CLI = fileURLToPath(new URL('../src/teamclaude.js', import.meta.url));
 // Linux accepts only a systemd user unit; macOS the launchd-supervised hc terminal <pool>-proxy. Every test runs
@@ -47,7 +47,7 @@ if (args.includes('server')) {
     if (req.url === '/teamclaude/status') {
       res.setHeader('x-teamcodex-source-hash', HASH);
       res.setHeader('x-teamcodex-active-requests', String(active()));
-      res.end(JSON.stringify({ version: VERSION, accounts: cfg.accounts.map(() => ({ inflight: 0 })) }));
+      res.end(JSON.stringify({ version: VERSION, lifecycleId: LIFECYCLE, accounts: cfg.accounts.map(() => ({ inflight: 0 })) }));
     } else if (req.url === '/teamclaude/deployment/drain') {
       const ok = req.headers['x-api-key'] === cfg.proxy.apiKey && req.headers['x-teamcodex-lifecycle-id'] === LIFECYCLE;
       fs.appendFileSync(cfgPath + '.drain', req.method + ' ' + ok + '\\n');
@@ -143,13 +143,6 @@ function commit(seed, files, message) {
   return sh(seed, 'git', ['rev-parse', 'HEAD']).trim();
 }
 
-async function freePort() {
-  const srv = createServer().listen(0, '127.0.0.1');
-  await new Promise(r => srv.once('listening', r));
-  const { port } = srv.address();
-  await new Promise(r => srv.close(r));
-  return port;
-}
 
 // The five status line copies statusline/install.sh puts in ~/.claude (installed name → repository path), per fork
 // version; and the Python pair installs before 2026-11-29 have.
@@ -224,7 +217,7 @@ async function makeWorld({ installAt = 'A' } = {}) {
   const config = join(home, '.config', 'teamclaude.json');
   mkdirSync(join(home, '.config'), { recursive: true });
   writeFileSync(config, JSON.stringify({
-    proxy: { port: await freePort(), apiKey: 'fake-proxy-key' },
+    proxy: { port: CLOSED_PORT, apiKey: 'fake-proxy-key' }, // the first startServer gives it a port
     accounts: [{ name: 'a1' }, { name: 'a2', enabled: false }],
   }));
   const w = { root, home, origin, config, bin, c, log: join(root, 'restart.log'), claude: install('teamclaude-global', installAt), install };
@@ -234,9 +227,23 @@ async function makeWorld({ installAt = 'A' } = {}) {
 
 async function startServer(w, installDir, configPath = w.config) {
   const state = configPath.replace(/\.json$/, '.server.json');
-  spawn(process.execPath, [join(installDir, 'src', 'teamclaude.js'), 'server'], {
-    detached: true, stdio: 'ignore', env: { ...process.env, TEAMCLAUDE_CONFIG: configPath },
-  }).unref();
+  const start = () => {
+    const child = spawn(process.execPath, [join(installDir, 'src', 'teamclaude.js'), 'server'], {
+      detached: true, stdio: 'ignore', env: { ...process.env, TEAMCLAUDE_CONFIG: configPath },
+    });
+    child.unref();
+    return child;
+  };
+  const config = JSON.parse(readFileSync(configPath, 'utf8'));
+  if (config.proxy.port === CLOSED_PORT) { // the config's first server picks its port; later starts keep it
+    await serveOnFreePort(async port => {
+      config.proxy.port = port;
+      writeFileSync(configPath, JSON.stringify(config));
+      return { configPath, child: start() };
+    });
+    return;
+  }
+  start();
   for (let i = 0; i < 100 && !existsSync(state); i++) await new Promise(r => setTimeout(r, 50));
   assert.ok(existsSync(state), 'fake server started');
 }
@@ -520,7 +527,7 @@ test('--all updates every install it finds and leaves app-mode installs alone', 
   const app = join(w.home, '.local', 'share', 'teamproxy-app', 'grok', 'lib', 'node_modules', 'teamcodex');
   cpSync(w.claude, app, { recursive: true });
   const grokConfig = join(w.home, '.config', 'teamgrok.json');
-  writeFileSync(grokConfig, JSON.stringify({ provider: 'grok', proxy: { port: await freePort() }, accounts: [] }));
+  writeFileSync(grokConfig, JSON.stringify({ provider: 'grok', proxy: { port: CLOSED_PORT, apiKey: 'fake-grok-key' }, accounts: [] }));
   await startServer(w, w.claude);
   await startServer(w, app, grokConfig); // an app-mode server for another pool
   const { status, result, stderr } = await update(w, ['--all']);

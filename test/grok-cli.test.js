@@ -13,21 +13,12 @@ import {
   getServerStatePath,
 } from '../src/config.js';
 import { GROK_CLIENT_ID } from '../src/grok.js';
+import { CLOSED_PORT, listen } from './helpers/ports.js';
 
 const entry = fileURLToPath(new URL('../src/index.js', import.meta.url));
 const jwt = payload => `header.${Buffer.from(JSON.stringify(payload)).toString('base64url')}.signature`;
 const escape = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-function listen(server) {
-  return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
-}
-
-async function freePort() {
-  const server = http.createServer();
-  const port = await listen(server);
-  await new Promise(resolve => server.close(resolve));
-  return port;
-}
 
 function runCli(args, env) {
   return new Promise((resolve, reject) => {
@@ -90,7 +81,7 @@ async function grokConfig(dir, xai, extra = {}) {
   const path = join(dir, 'teamgrok.json');
   await writeFile(path, JSON.stringify({
     provider: 'grok',
-    proxy: { port: await freePort(), apiKey: 'proxy-key' },
+    proxy: { port: CLOSED_PORT, apiKey: 'proxy-key' },
     grokUpstream: xai?.url ?? 'http://127.0.0.1:9',
     grokTokenUrl: xai ? `${xai.url}/oauth2/token` : undefined,
     grokDeviceUrl: xai ? `${xai.url}/oauth2/device/code` : undefined,

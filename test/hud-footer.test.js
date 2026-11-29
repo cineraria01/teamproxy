@@ -15,6 +15,8 @@ const { fileURLToPath } = await import('node:url');
 const { setTimeout: delay } = await import('node:timers/promises');
 const { createFooter, parseArgs, parseKeys } = await import('../src/hud/footer.js');
 const { renderPool, claudeRows, claudeTheme, normalize } = await import('../src/hud/render.js');
+const { serveOnFreePort } = await import('./helpers/ports.js');
+const { stopChild } = await import('./helpers/stop-child.js');
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const ENTRY = join(ROOT, 'src/index.js');
@@ -363,47 +365,37 @@ async function realProxy(t, { accounts, reevalIntervalMs = 300_000 } = {}) {
   });
   const upstreamPort = await listen(upstream);
   t.after(() => new Promise(resolve => upstream.close(resolve)));
-  const probe = http.createServer();
-  const port = await listen(probe);
-  await new Promise(resolve => probe.close(resolve));
   const dir = mkdtempSync(join(tmpdir(), 'tp-footer-real-'));
   const configPath = join(dir, 'config.json');
-  writeFileSync(configPath, JSON.stringify({
-    proxy: { port, host: '127.0.0.1', apiKey: KEY },
-    upstream: `http://127.0.0.1:${upstreamPort}`,
-    activeWarmup: false, tokenRefreshIntervalMs: 0, reevalIntervalMs,
-    accounts: accounts ?? [1, 2, 3, 4, 5, 6].map(k => ({ name: `lt-${k}`, type: 'apikey', apiKey: `fixture-${k}` })),
-  }), { mode: 0o600 });
   const env = { ...process.env, TEAMCLAUDE_CONFIG: configPath };
   for (const name of ['TEAMCLAUDE_PROVIDER', 'TEAMCLAUDE_SESSION_SUPERVISED', 'TEAMCLAUDE_HUD']) delete env[name];
-  const child = spawn(process.execPath, [ENTRY, 'server'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  let child = null;
   let log = '';
-  child.stdout.on('data', c => { log += c; });
-  child.stderr.on('data', c => { log += c; });
-  t.after(async () => {
-    if (child.exitCode == null && child.signalCode == null) {
-      const exited = once(child, 'exit');
-      child.kill('SIGTERM');
-      await Promise.race([exited, delay(6500)]);
-      if (child.exitCode == null && child.signalCode == null) child.kill('SIGKILL');
-    }
-  });
+  t.after(() => child && stopChild(child));
+  // The port is proven ours before any request: a number another test's proxy took would hang a keep-alive here.
+  const { port } = await serveOnFreePort(async port => {
+    writeFileSync(configPath, JSON.stringify({
+      proxy: { port, host: '127.0.0.1', apiKey: KEY },
+      upstream: `http://127.0.0.1:${upstreamPort}`,
+      activeWarmup: false, tokenRefreshIntervalMs: 0, reevalIntervalMs,
+      accounts: accounts ?? [1, 2, 3, 4, 5, 6].map(k => ({ name: `lt-${k}`, type: 'apikey', apiKey: `fixture-${k}` })),
+    }), { mode: 0o600 });
+    child = spawn(process.execPath, [ENTRY, 'server'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+    log = '';
+    child.stdout.on('data', c => { log += c; });
+    child.stderr.on('data', c => { log += c; });
+    return { configPath, child };
+  }).catch(err => { throw new Error(`proxy did not start: ${err.message}\n${log}`); });
   const call = (path, { agent = false, method = 'GET', headers = {}, body } = {}) => new Promise((resolve, reject) => {
     const req = http.request({ host: '127.0.0.1', port, path, method, agent, headers }, res => {
       let text = '';
       res.on('data', c => { text += c; });
       res.on('end', () => resolve({ status: res.statusCode, body: text }));
     });
+    req.setTimeout(10_000, () => req.destroy(new Error(`no answer to ${method} ${path} in 10 s`))); // fail, never hang
     req.on('error', reject);
     req.end(body);
   });
-  const deadline = Date.now() + 15_000;
-  for (;;) {
-    const ok = await call('/teamclaude/status').then(r => r.status === 200, () => false);
-    if (ok) break;
-    if (Date.now() > deadline) throw new Error(`proxy did not start:\n${log}`);
-    await delay(50);
-  }
   const message = agent => call('/v1/messages', { agent, method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ model: 'claude-test', max_tokens: 1, messages: [{ role: 'user', content: 'hi' }] }) });
   return { port, configPath, seen, call, message, log: () => log };

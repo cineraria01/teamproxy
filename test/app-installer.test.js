@@ -8,6 +8,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { CLOSED_PORT, listen } from './helpers/ports.js';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const INSTALL = join(ROOT, 'scripts/install-app.mjs');
@@ -49,12 +50,6 @@ esac
 
 let t;
 
-const freePort = () => new Promise(done => {
-  const server = net.createServer().listen(0, '127.0.0.1', () => {
-    const { port } = server.address();
-    server.close(() => done(port));
-  });
-});
 
 beforeEach(async () => {
   const dir = mkdtempSync(join(tmpdir(), 'teamproxy-app-test-'));
@@ -69,7 +64,8 @@ beforeEach(async () => {
   writeFileSync(join(nodeRoot, 'lib/node_modules/npm/bin/npm-cli.js'), FAKE_NPM);
   writeFileSync(join(bin, 'launchctl'), FAKE_LAUNCHCTL);
   chmodSync(join(bin, 'launchctl'), 0o755);
-  const ports = { claude: await freePort(), codex: await freePort(), agy: await freePort(), grok: await freePort(), cursor: await freePort() };
+  // The installer only checks that nothing listens there; no server starts (launchctl is fake).
+  const ports = { claude: CLOSED_PORT, codex: CLOSED_PORT, agy: CLOSED_PORT, grok: CLOSED_PORT, cursor: CLOSED_PORT };
   t = {
     dir, home, ports, node: join(nodeRoot, 'bin/node'), launchd: join(dir, 'launchd'), npmLog: join(dir, 'npm.log'),
     env: {
@@ -198,12 +194,12 @@ test('a wrapper that is not ours is a conflict and stays as it was', () => {
 
 test('a port used by another process is a conflict', async () => {
   const busy = net.createServer();
-  await new Promise(done => busy.listen(t.ports.agy, '127.0.0.1', done));
+  const env = { ...t.env, TEAMPROXY_APP_PORT_AGY: String(await listen(busy)) };
   try {
     // spawnSync would block the event loop that serves the socket, so run it asynchronously.
     const child = await import('node:child_process');
     const output = await new Promise(done => {
-      child.execFile(process.execPath, [INSTALL, '--app', '--node', t.node, '--json'], { env: t.env }, (error, stdout) => done({ code: error?.code ?? 0, stdout }));
+      child.execFile(process.execPath, [INSTALL, '--app', '--node', t.node, '--json'], { env }, (error, stdout) => done({ code: error?.code ?? 0, stdout }));
     });
     const done = JSON.parse(output.stdout.trim().split('\n').at(-1));
     assert.equal(output.code, 1);

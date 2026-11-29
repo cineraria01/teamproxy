@@ -1,26 +1,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import http from 'node:http';
 import { spawn, spawnSync } from 'node:child_process';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { serveOnFreePort } from './helpers/ports.js';
 import { stopChild } from './helpers/stop-child.js';
 
 const entry = fileURLToPath(new URL('../src/index.js', import.meta.url));
-
-function listen(server) {
-  return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
-}
-
-async function unusedPort() {
-  const holder = http.createServer();
-  const port = await listen(holder);
-  await new Promise(resolve => holder.close(resolve));
-  return port;
-}
 
 async function waitUntil(check, message, timeoutMs = 8000) {
   const deadline = Date.now() + timeoutMs;
@@ -54,31 +43,30 @@ test('Codex subscription cancel and clear hot-reload without exposing credential
   const dir = await mkdtemp(join(tmpdir(), 'teamcodex-live-subscription-'));
   const configPath = join(dir, 'teamcodex.json');
   const statePath = join(dir, 'teamcodex.server.json');
-  const port = await unusedPort();
-  await writeFile(configPath, JSON.stringify({
-    provider: 'codex',
-    proxy: { port, apiKey: 'test-api-key' },
-    upstream: 'http://127.0.0.1:9',
-    activeWarmup: false,
-    codexUsageRefresh: false,
-    accounts: [{
-      name: 'live-codex@example.com',
-      email: 'live-codex@example.com',
-      provider: 'codex',
-      type: 'oauth',
-      accountUuid: 'live-codex-uuid',
-      accountId: 'live-codex-uuid',
-      accessToken: 'test-access-token',
-      refreshToken: 'test-refresh-token',
-      idToken: 'test-id-value',
-      expiresAt: Date.now() + 3_600_000,
-    }],
-  }));
   const env = { ...process.env, TEAMCLAUDE_CONFIG: configPath, TZ: 'Asia/Seoul' };
   delete env.TEAMCLAUDE_SESSION_SUPERVISED;
-  const child = spawn(process.execPath, [entry, 'codex', 'server'], {
-    env,
-    stdio: ['ignore', 'pipe', 'pipe'],
+  const { port, child } = await serveOnFreePort(async port => {
+    await writeFile(configPath, JSON.stringify({
+      provider: 'codex',
+      proxy: { port, apiKey: 'test-api-key' },
+      upstream: 'http://127.0.0.1:9',
+      activeWarmup: false,
+      codexUsageRefresh: false,
+      accounts: [{
+        name: 'live-codex@example.com',
+        email: 'live-codex@example.com',
+        provider: 'codex',
+        type: 'oauth',
+        accountUuid: 'live-codex-uuid',
+        accountId: 'live-codex-uuid',
+        accessToken: 'test-access-token',
+        refreshToken: 'test-refresh-token',
+        idToken: 'test-id-value',
+        expiresAt: Date.now() + 3_600_000,
+      }],
+    }));
+    const child = spawn(process.execPath, [entry, 'codex', 'server'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+    return { configPath, child };
   });
 
   try {

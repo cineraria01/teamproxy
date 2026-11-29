@@ -1,6 +1,5 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import http from 'node:http';
 import { access, chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -8,21 +7,13 @@ import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { stopChild } from './helpers/stop-child.js';
+import { serveOnFreePort } from './helpers/ports.js';
 
 const entry = fileURLToPath(new URL('../src/index.js', import.meta.url));
 // The terminal-tab session rescue was removed on 2026-11-29; machines' configs still carry its two keys.
 const TAB_CLI = ['c', 'mux'].join('');
 const RESCUE_KEY = `${TAB_CLI}SessionRescue`;
 const RESCUE_INTERVAL_KEY = `${TAB_CLI}SessionRescueIntervalMs`;
-
-async function unusedPort() {
-  const holder = http.createServer();
-  holder.listen(0, '127.0.0.1');
-  await new Promise(resolve => holder.once('listening', resolve));
-  const { port } = holder.address();
-  await new Promise(resolve => holder.close(resolve));
-  return port;
-}
 
 async function waitForStatus(port, timeoutMs = 8000) {
   const deadline = Date.now() + timeoutMs;
@@ -58,30 +49,34 @@ import { writeFileSync } from 'node:fs';
 writeFileSync(process.env.TAB_CLI_LOG, JSON.stringify(process.argv.slice(2)));
 `);
     await chmod(join(dir, TAB_CLI), 0o755);
-    const port = await unusedPort();
-    const configText = `${JSON.stringify({
-      proxy: { port, apiKey: 'tc-test' },
-      upstream: 'http://127.0.0.1:9',
-      activeWarmup: false,
-      tokenRefreshIntervalMs: 0,
-      [RESCUE_KEY]: rescue,
-      [RESCUE_INTERVAL_KEY]: 1000,
-      accounts: [{ name: 'api-test', type: 'apikey', apiKey: 'test-api-key' }],
-    }, null, 2)}\n`;
-    await writeFile(configPath, configText);
-    const child = spawn(process.execPath, [entry, 'server'], {
-      env: {
-        ...process.env,
-        HOME: home,
-        PATH: `${dir}:${process.env.PATH}`,
-        TEAMCLAUDE_CONFIG: configPath,
-        TAB_CLI_LOG: tabLog,
-      },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
+    let configText;
     let output = '';
-    child.stdout.on('data', chunk => { output += chunk; });
-    child.stderr.on('data', chunk => { output += chunk; });
+    const { port, child } = await serveOnFreePort(async port => {
+      configText = `${JSON.stringify({
+        proxy: { port, apiKey: 'tc-test' },
+        upstream: 'http://127.0.0.1:9',
+        activeWarmup: false,
+        tokenRefreshIntervalMs: 0,
+        [RESCUE_KEY]: rescue,
+        [RESCUE_INTERVAL_KEY]: 1000,
+        accounts: [{ name: 'api-test', type: 'apikey', apiKey: 'test-api-key' }],
+      }, null, 2)}\n`;
+      await writeFile(configPath, configText);
+      const child = spawn(process.execPath, [entry, 'server'], {
+        env: {
+          ...process.env,
+          HOME: home,
+          PATH: `${dir}:${process.env.PATH}`,
+          TEAMCLAUDE_CONFIG: configPath,
+          TAB_CLI_LOG: tabLog,
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      output = '';
+      child.stdout.on('data', chunk => { output += chunk; });
+      child.stderr.on('data', chunk => { output += chunk; });
+      return { configPath, child };
+    });
 
     try {
       // When

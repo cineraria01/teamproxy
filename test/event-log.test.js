@@ -6,10 +6,10 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { mkdtemp, readFile, stat, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
-import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { teeConsoleToEventLog, getEventLogPath, redactLogLine } from '../src/config.js';
+import { CLOSED_PORT, serveOnFreePort } from './helpers/ports.js';
 
 const ENTRY = new URL('../src/index.js', import.meta.url).pathname;
 
@@ -125,34 +125,30 @@ test('TUI mode: the console the TUI installs is teed too, and the one it restore
   assert.deepEqual(lines, ['[TeamClaude] in the pane', '[TeamClaude] still once', '[TeamClaude] after the TUI']);
 });
 
-function freePort() {
-  return new Promise(resolve => {
-    const server = createServer();
-    server.listen(0, '127.0.0.1', () => { const { port } = server.address(); server.close(() => resolve(port)); });
-  });
-}
-
 test('a headless server writes supervisor and worker lines, the signal that stopped it and the exit', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'tc-events-'));
-  const port = await freePort();
   const configPath = join(dir, 'teamgrok.json');
   const later = Date.now() + 10 * 3600_000;
-  await writeFile(configPath, JSON.stringify({
-    provider: 'grok',
-    proxy: { port, host: '127.0.0.1', apiKey: 'test-proxy-key-0123456789abcdef' },
-    tokenRefreshIntervalMs: 0, warmupIntervalMs: 0,
-    grokUpstream: 'http://127.0.0.1:9', grokTokenUrl: 'http://127.0.0.1:9/token',
-    accounts: [
-      { name: 'a', provider: 'grok', type: 'oauth', accessToken: 'at-a', refreshToken: 'rt-a', expiresAt: later },
-      { name: 'b', provider: 'grok', type: 'oauth', accessToken: 'at-b', refreshToken: 'rt-b', expiresAt: later, priority: 0 },
-    ],
-  }));
   const env = { ...process.env, HOME: dir, TEAMCLAUDE_PROVIDER: 'grok', TEAMCLAUDE_CONFIG: configPath };
   delete env.TEAMCLAUDE_SESSION_SUPERVISED;
-  const child = spawn(process.execPath, [ENTRY, 'grok', 'server'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
   let output = '';
-  child.stdout.on('data', c => { output += c; });
-  child.stderr.on('data', c => { output += c; });
+  const { port, child } = await serveOnFreePort(async port => {
+    await writeFile(configPath, JSON.stringify({
+      provider: 'grok',
+      proxy: { port, host: '127.0.0.1', apiKey: 'test-proxy-key-0123456789abcdef' },
+      tokenRefreshIntervalMs: 0, warmupIntervalMs: 0,
+      grokUpstream: 'http://127.0.0.1:9', grokTokenUrl: 'http://127.0.0.1:9/token',
+      accounts: [
+        { name: 'a', provider: 'grok', type: 'oauth', accessToken: 'at-a', refreshToken: 'rt-a', expiresAt: later },
+        { name: 'b', provider: 'grok', type: 'oauth', accessToken: 'at-b', refreshToken: 'rt-b', expiresAt: later, priority: 0 },
+      ],
+    }));
+    const child = spawn(process.execPath, [ENTRY, 'grok', 'server'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+    output = '';
+    child.stdout.on('data', c => { output += c; });
+    child.stderr.on('data', c => { output += c; });
+    return { configPath, child };
+  });
   const log = join(dir, 'teamgrok.events.log');
   let current = null;
   let second = null;
@@ -190,7 +186,7 @@ test('a headless server writes supervisor and worker lines, the signal that stop
 test('a supervisor that refuses an unsafe config leaves the refusal and its exit in the log', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'tc-events-'));
   const configPath = join(dir, 'teamgrok.json');
-  await writeFile(configPath, JSON.stringify({ provider: 'grok', proxy: { port: await freePort() }, accounts: [] }));
+  await writeFile(configPath, JSON.stringify({ provider: 'grok', proxy: { port: CLOSED_PORT }, accounts: [] }));
   const env = { ...process.env, HOME: dir, TEAMCLAUDE_PROVIDER: 'grok', TEAMCLAUDE_CONFIG: configPath };
   delete env.TEAMCLAUDE_SESSION_SUPERVISED;
   const code = await new Promise(resolve => {

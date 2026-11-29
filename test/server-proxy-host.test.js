@@ -7,19 +7,11 @@ import { mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { CLOSED_PORT, serveOnFreePort } from './helpers/ports.js';
 
 const cliPath = fileURLToPath(new URL('../src/index.js', import.meta.url));
 
-async function freePort() {
-  const holder = http.createServer();
-  await new Promise(resolve => holder.listen(0, resolve));
-  const { port } = holder.address();
-  await new Promise(resolve => holder.close(resolve));
-  return port;
-}
-
-async function startServer(host) {
-  const port = await freePort();
+async function startServer(host, port) {
   const dir = await mkdtemp(join(tmpdir(), 'teamclaude-host-'));
   const configPath = join(dir, 'config.json');
   await writeFile(configPath, JSON.stringify({
@@ -34,7 +26,7 @@ async function startServer(host) {
   });
   let stderr = '';
   child.stderr.on('data', chunk => { stderr += chunk; });
-  return { child, port, stderr: () => stderr };
+  return { child, port, configPath, stderr: () => stderr };
 }
 
 async function waitStatus(port) {
@@ -52,12 +44,13 @@ async function waitStatus(port) {
 }
 
 test('proxy.host is the bind address: loopback serves, a non-local address fails to bind', async () => {
-  const bad = await startServer('203.0.113.1'); // TEST-NET-3, never a local interface
+  // The bind fails, so nothing ever serves CLOSED_PORT; a picked port could be another test's server.
+  const bad = await startServer('203.0.113.1', CLOSED_PORT); // TEST-NET-3, never a local interface
   const [code] = await once(bad.child, 'exit');
   assert.equal(code, 1);
   assert.match(bad.stderr(), /Failed to listen on port \d+: .*(EADDRNOTAVAIL|203\.0\.113\.1)/);
 
-  const ok = await startServer('127.0.0.1');
+  const ok = await serveOnFreePort(port => startServer('127.0.0.1', port));
   try {
     assert.equal(await waitStatus(ok.port), true, ok.stderr());
   } finally {

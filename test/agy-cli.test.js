@@ -12,6 +12,7 @@ import {
   getQuotaCachePath,
   getServerStatePath,
 } from '../src/config.js';
+import { CLOSED_PORT, listen, serveOnFreePort } from './helpers/ports.js';
 
 const entry = fileURLToPath(new URL('../src/index.js', import.meta.url));
 // Obviously fake OAuth client values, assembled at runtime (public repository).
@@ -33,16 +34,6 @@ function login(accessToken, refreshToken = '1//fake-refresh') {
   };
 }
 
-function listen(server) {
-  return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
-}
-
-async function freePort() {
-  const server = http.createServer();
-  const port = await listen(server);
-  await new Promise(resolve => server.close(resolve));
-  return port;
-}
 
 /** Run the CLI without blocking this process (fake servers live here). */
 function runCli(args, env) {
@@ -148,7 +139,7 @@ test('agy import (file, then keychain) updates one account in place, caches the 
   try {
     await writeFile(configPath, JSON.stringify({
       provider: 'agy',
-      proxy: { port: await freePort(), apiKey: 'proxy-key' },
+      proxy: { port: CLOSED_PORT, apiKey: 'proxy-key' },
       agyUpstream: `http://127.0.0.1:${upstreamPort}`,
       agyTokenUrl: `http://127.0.0.1:${upstreamPort}/token`,
       accounts: [],
@@ -339,7 +330,7 @@ test('a name match with another Google account does not inherit its tier or proj
   try {
     await writeFile(configPath, JSON.stringify({
       provider: 'agy',
-      proxy: { port: await freePort(), apiKey: 'k' },
+      proxy: { port: CLOSED_PORT, apiKey: 'k' },
       agyUpstream: `http://127.0.0.1:${upstreamPort}`,
       agyOAuthClientId: 'fake-id',
       agyOAuthClientSecret: 'fake-secret',
@@ -372,7 +363,7 @@ test('a provider-less Claude config is never touched in agy mode (prefix or env)
   const fakeAgy = join(dir, 'agy');
   // The shape of a real Claude config: no provider key, accounts without one.
   const claudeBody = `${JSON.stringify({
-    proxy: { port: await freePort(), apiKey: 'tc-claude' },
+    proxy: { port: CLOSED_PORT, apiKey: 'tc-claude' },
     upstream: 'https://api.anthropic.com',
     accounts: [
       { name: 'one@example.com', type: 'oauth', accessToken: 'sk-ant-oat-1', refreshToken: 'r1', expiresAt: 1 },
@@ -446,31 +437,34 @@ test('a running server whose cached secret is refused re-resolves it from the bi
   const upstreamPort = await listen(upstream);
   const configPath = join(dir, 'teamagy.json');
   const fakeAgy = join(dir, 'agy-binary');
-  const port = await freePort();
   let server;
+  let output = '';
   try {
     await writeFile(fakeAgy, Buffer.from(
       `..${FAKE_CLIENT_ID}\0${FAKE_SECRET}${'NextGoStringGluedOn_'.padEnd(35, 'z')}\0..${DECOY_SECRET}\0`));
-    await writeFile(configPath, JSON.stringify({
-      provider: 'agy',
-      proxy: { port, apiKey: 'proxy-key' },
-      agyUpstream: `http://127.0.0.1:${upstreamPort}`,
-      agyTokenUrl: `http://127.0.0.1:${upstreamPort}/token`,
-      // The incident: the free-standing decoy was cached as the secret.
-      agyOAuthClientId: FAKE_CLIENT_ID,
-      agyOAuthClientSecret: DECOY_SECRET,
-      accounts: [{
-        name: 'main', provider: 'agy', type: 'oauth', accountUuid: 'sub-main',
-        accessToken: 'ya29.expired', refreshToken: '1//main-refresh', expiresAt: Date.now() - 60_000,
-      }],
-    }));
-    server = spawn(process.execPath, [entry, 'agy', 'server'], {
-      env: isolatedEnv(dir, { TEAMCLAUDE_CONFIG: configPath, TEAMAGY_AGY_BIN: fakeAgy }),
-      stdio: ['ignore', 'pipe', 'pipe'],
+    const { port } = await serveOnFreePort(async port => {
+      await writeFile(configPath, JSON.stringify({
+        provider: 'agy',
+        proxy: { port, apiKey: 'proxy-key' },
+        agyUpstream: `http://127.0.0.1:${upstreamPort}`,
+        agyTokenUrl: `http://127.0.0.1:${upstreamPort}/token`,
+        // The incident: the free-standing decoy was cached as the secret.
+        agyOAuthClientId: FAKE_CLIENT_ID,
+        agyOAuthClientSecret: DECOY_SECRET,
+        accounts: [{
+          name: 'main', provider: 'agy', type: 'oauth', accountUuid: 'sub-main',
+          accessToken: 'ya29.expired', refreshToken: '1//main-refresh', expiresAt: Date.now() - 60_000,
+        }],
+      }));
+      server = spawn(process.execPath, [entry, 'agy', 'server'], {
+        env: isolatedEnv(dir, { TEAMCLAUDE_CONFIG: configPath, TEAMAGY_AGY_BIN: fakeAgy }),
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      output = '';
+      server.stdout.on('data', chunk => { output += chunk; });
+      server.stderr.on('data', chunk => { output += chunk; });
+      return { configPath, child: server };
     });
-    let output = '';
-    server.stdout.on('data', chunk => { output += chunk; });
-    server.stderr.on('data', chunk => { output += chunk; });
 
     const deadline = Date.now() + 15_000;
     let config;
