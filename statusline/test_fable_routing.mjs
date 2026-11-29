@@ -69,6 +69,18 @@ later.quota.unified7dFableReset = now + hour;
 assert.equal(m._weeklyResetTime(later), now + hour);
 assert.equal(m.getStatus().routingPolicy, 'fable-reset');
 
+// The pool's per-model marks (entitlement 404, credits_required 429) and a
+// recovery request's account pin must survive the module: it reorders, never drops arguments.
+const marked = fleet();
+const [markedLater, markedFirst] = marked.accounts;
+marked.markModelUnsupported(markedFirst.index, 'claude-mythos-5-2', hour);
+assert.equal(marked.getActiveAccount(null, 'claude-mythos-5-2'), markedLater);
+assert.equal(await marked.acquireAccount(null, 0, null, null, 'claude-mythos-5-2'), markedLater);
+marked.releaseAccount(markedLater);
+markedLater.accountUuid = 'uuid-later-pinned';
+assert.equal(await marked.acquireAccount(null, 0, null, null, null, 'uuid-later-pinned'), markedLater);
+marked.releaseAccount(markedLater);
+
 // Exercise actual proxy forwarding and 429 failover; never contacts Anthropic.
 const routed = [];
 let refuseFirst = false;
