@@ -54,10 +54,6 @@ import {
   parseClaudeRecoveryAccount,
 } from './claude-auth.js';
 import {
-  createCmuxSessionRescuer,
-  defaultCmuxRescuePaths,
-} from './cmux-session-rescue.js';
-import {
   PROBE_BROKEN,
   createLoopStallMeter,
   healthProbeVerdict,
@@ -548,7 +544,6 @@ async function superviseServerCommand() {
   // nothing about the worker (see worker-health.js).
   const loopStall = createLoopStallMeter();
   let forceTimer = null;
-  let sessionRescuer = null;
   const codexRecoveryReceipts = new Map();
   let finish;
 
@@ -1425,18 +1420,6 @@ async function superviseServerCommand() {
       clearTimeout(stableTimer);
       stableTimer = setTimeout(() => { restartCount = 0; }, 5_000);
       stableTimer.unref?.();
-      if (!sessionRescuer && !isCodexMode(config) && config.cmuxSessionRescue === true) {
-        sessionRescuer = createCmuxSessionRescuer({
-          enabled: true,
-          ready: () => workerReady && !stopping,
-          intervalMs: config.cmuxSessionRescueIntervalMs,
-          ...defaultCmuxRescuePaths(),
-          nodePath: process.execPath,
-          scriptPath: process.argv[1],
-          configPath: getConfigPath(),
-        });
-        sessionRescuer.start();
-      }
       wakeWorkerWaiters();
     });
 
@@ -1624,7 +1607,6 @@ async function superviseServerCommand() {
     clearTimeout(stableTimer);
     clearInterval(healthTimer);
     clearTimeout(deploymentDrainTimer);
-    sessionRescuer?.stop();
     closePublicListener();
     if (!worker) {
       finish(0);
@@ -1645,7 +1627,6 @@ async function superviseServerCommand() {
       clearTimeout(forceTimer);
       clearTimeout(deploymentDrainTimer);
       loopStall.stop();
-      sessionRescuer?.stop();
       resolve(code);
     };
     // Drop the bind-time diagnosis once we own the port. Left attached, any
