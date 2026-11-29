@@ -53,12 +53,28 @@ function ok(res) {
 
 async function withProxy(handler, fn) {
   const seen = [];
+  // A request whose body is not JSON (once under three parallel `npm test` runs: an empty one) used to throw here,
+  // inside the upstream, and the failure said only "Unexpected end of JSON input". It is recorded instead and the
+  // test fails below naming it, so the next occurrence shows which request it was.
+  const unreadable = [];
   const upstream = http.createServer((req, res) => {
     const account = req.headers['x-api-key'] === 'key-a' ? 'a' : 'b';
     seen.push(account);
     const chunks = [];
     req.on('data', c => chunks.push(c));
-    req.on('end', () => handler(account, JSON.parse(Buffer.concat(chunks).toString()).model, res));
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks);
+      let model;
+      try {
+        model = JSON.parse(raw.toString()).model;
+      } catch {
+        unreadable.push({ account, method: req.method, url: req.url, bytes: raw.length, contentLength: req.headers['content-length'] ?? null });
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end('{"type":"error","error":{"type":"invalid_request_error","message":"fixture: unreadable body"}}');
+        return;
+      }
+      handler(account, model, res);
+    });
   });
   const am = new AccountManager(['a', 'b'].map((name, priority) => ({
     name, type: 'apikey', apiKey: `key-${name}`, priority,
@@ -78,6 +94,7 @@ async function withProxy(handler, fn) {
       body: JSON.stringify({ model, max_tokens: 1, messages: [{ role: 'user', content: 'x' }] }),
     });
     await fn({ post, seen, am });
+    assert.deepEqual(unreadable, [], 'every request the proxy sent upstream carried the JSON body');
   } finally {
     await Promise.all([close(proxy), close(upstream)]);
   }
