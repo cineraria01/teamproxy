@@ -152,7 +152,7 @@ async function acquireConfigLockQueue(path, deadline) {
   };
 
   // Another writer leaving the queue rmdirs it: that can land between this mkdir and the claim's temp file, or
-  // inside the recursive mkdir itself (it then throws ENOENT), so both retry.
+  // inside the recursive mkdir itself (it then throws ENOENT), so both retry — until the lock's own deadline.
   while (true) {
     try {
       await mkdir(queuePath, { recursive: true });
@@ -164,6 +164,10 @@ async function acquireConfigLockQueue(path, deadline) {
       break;
     } catch (err) {
       if (err.code !== 'ENOENT') throw err;
+      if (Date.now() >= deadline) {
+        await cleanup();
+        throw new Error('Timed out waiting for config lock recovery queue');
+      }
     }
   }
 

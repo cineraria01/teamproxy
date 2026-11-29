@@ -27,6 +27,7 @@ import {
   loadOrCreateConfig,
 } from '../src/config.js';
 import { applyTuiAccountMutation } from '../src/tui.js';
+import { freezeDate } from './helpers/clock.js';
 import { AccountManager } from '../src/account-manager.js';
 import { importCredentials } from '../src/oauth.js';
 
@@ -526,6 +527,37 @@ test('atomicConfigUpdate retries when another writer removes the lock queue duri
     const final = JSON.parse(await readFile(cfgPath, 'utf8'));
     assert.deepEqual(final.accounts.map(account => account.name), ['after-race']);
     assert.equal((await readdir(dir)).some(name => name.includes('.lock')), false);
+  } finally {
+    fs.promises.mkdir = realMkdir;
+    syncBuiltinESMExports();
+    if (prev === undefined) delete process.env.TEAMCLAUDE_CONFIG;
+    else process.env.TEAMCLAUDE_CONFIG = prev;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('the lock queue mkdir retry stops at the lock deadline instead of looping on ENOENT forever', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'tc-cfg-queue-deadline-'));
+  const cfgPath = join(dir, 'teamclaude.json');
+  const queuePath = `${cfgPath}.lock-queue`;
+  const prev = process.env.TEAMCLAUDE_CONFIG;
+  process.env.TEAMCLAUDE_CONFIG = cfgPath;
+  const clock = freezeDate(t);
+  const realMkdir = fs.promises.mkdir;
+  let calls = 0;
+  fs.promises.mkdir = async (target, options) => {
+    if (target !== queuePath) return realMkdir(target, options);
+    // Pathological: another writer removes the queue every time. Each try is one lock period (120 s) later; past
+    // 50 tries the stub stops with another code so a loop that never looks at the deadline fails instead of hanging.
+    if (++calls > 50) throw Object.assign(new Error('the retry loop never checked its deadline'), { code: 'EIO' });
+    clock.tick(120_000);
+    throw Object.assign(new Error(`ENOENT: no such file or directory, mkdir '${target}'`), { code: 'ENOENT' });
+  };
+  syncBuiltinESMExports();
+  try {
+    await writeFile(cfgPath, JSON.stringify({ proxy: { port: 1 }, accounts: [] }) + '\n', { mode: 0o600 });
+    await assert.rejects(atomicConfigUpdate(() => {}), /Timed out waiting for config lock recovery queue/);
+    assert.equal(calls, 1, 'one try, then the deadline it already had');
   } finally {
     fs.promises.mkdir = realMkdir;
     syncBuiltinESMExports();
