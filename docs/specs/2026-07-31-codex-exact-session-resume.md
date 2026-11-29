@@ -1,5 +1,7 @@
 # Codex exact-session resume
 
+> 2026-11-29 cmux 코드 삭제 — 이 문서는 기록. 지금은 ID를 주는 `teamcodex resume <ID>`만 된다(ID 없는 resume은 「세션 ID가 필요합니다 — teamcodex resume <ID>」로 종료 1). 비정상 종료 뒤 재개는 `resume <ID>`와 프록시 복구 영수증의 ID가 같을 때만이다.
+
 Status: Implemented.
 
 ## Problem

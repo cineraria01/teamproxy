@@ -60,7 +60,7 @@ The credential-free status API returns:
 ## Behavior and acceptance criteria
 
 1. `teamcodex codex subscription cancel <account> [--ends-on YYYY-MM-DD] [--account-uuid UUID]` records a cancellation without disabling the account; both `--flag value` and `--flag=value` forms preserve the same fail-closed identity/date semantics.
-2. `--ends-on` means usable through that local calendar date; the stored UTC instant is next-day local midnight.
+2. `--ends-on` means usable through that KST calendar date (the CLI passes a fixed +9 offset, `cancellationEndsAt(endsOn, 9 * 60)`, whatever the machine's time zone); the stored UTC instant is next-day KST midnight.
 3. `teamcodex codex subscription clear <account> [--account-uuid UUID]` removes the declaration and reopens an account parked only as `subscription-ended`.
 4. Account matching uses the full configured name, full email, or exact email localpart. Prefix matching is forbidden, so `pooled-a` cannot select `pooled-a-long`; `--account-uuid` optionally pins that selected identity.
 5. Before a known future end, terminal 401/refresh failure uses `auth-revoked`/`refresh-failed` and does not claim subscription end, even when the access token is expiring but still valid. A token-refresh network error, timeout, 5xx, or malformed success is non-terminal and does not change the account or subscription state.
