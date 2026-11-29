@@ -34,7 +34,6 @@
   "claudeSafetyDenialMaxResumes": 1,
   "claudeSafeguardMaxResumes": 1,
   "claudeAmbiguousDispatchMaxResumes": 1,
-  "claudeConnectionRecoveryMaxWaitMs": 900000,
   "byok": {
     "enabled": false,
     "prefix": "/byok",
