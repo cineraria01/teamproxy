@@ -15,6 +15,9 @@ import {
   approveClaudeApiKey, clientChildEnv, clientOf, formatRemoteStatus, normalizeClientUrl, resolveAccount,
 } from '../src/remote-client.js';
 import { unverifiedServerHint, wrapperArgs } from '../src/win32.js';
+import { claudeStatusText, fromRemote, normalize } from '../src/hud/render.js';
+import { AccountManager } from '../src/account-manager.js';
+import { buildTeamproxyStatus } from '../src/remote.js';
 import { CLOSED_PORT, serveOnFreePort } from './helpers/ports.js';
 import { stopChild } from './helpers/stop-child.js';
 
@@ -428,6 +431,63 @@ test('client mode --json: one JSON object on stdout, ok/running, failures {ok:fa
   assert.deepEqual(JSON.parse(r.stdout), { ok: false, error: 'remote_error', message: '원격 오류 HTTP 502: bad gateway' });
   await failing.close();
   await box.cleanup();
+});
+
+// tp-client-status-passthrough: status --json hands the remote answer on whole (a field picked one by one was lost
+// twice: fiveHourWindow, then modelRoutes); only ok/running/remote are the client's, and they win.
+test('client mode status --json: the remote answer passes through, new fields included; ok/running/remote stay ours', async () => {
+  const routes = [{ model: 'claude-mythos-5-2', reason: 'unsupported', account: 'work', n: 3 }];
+  const status = {
+    ...STATUS,
+    accounts: STATUS.accounts.map(a => ({ ...a, fiveHourWindow: a.n === 1 ? true : null })),
+    modelRoutes: routes,
+    futureField: { kept: 1 },
+    ok: false, running: false, remote: 'x',
+  };
+  const remote = await fakeRemote({ status });
+  const box = await sandbox();
+  try {
+    await writeFile(box.configPath, JSON.stringify({ proxy: { port: 3456 }, accounts: [], client: { url: remote.url, token: TOKEN } }));
+    const r = await cli(['status', '--json'], box.env);
+    assert.equal(r.code, 0, r.stderr);
+    noToken(r, 'status --json');
+    const out = JSON.parse(r.stdout);
+    assert.equal(out.ok, true);
+    assert.equal(out.running, true);
+    assert.equal(out.remote, remote.url);
+    assert.deepEqual(out.modelRoutes, routes);
+    assert.deepEqual(out.futureField, { kept: 1 });
+    assert.deepEqual(out.accounts.map(a => a.fiveHourWindow), [true, null, null]);
+    assert.equal(out.version, 'abc12345');
+    // accounts --json keeps its contract shape.
+    assert.deepEqual(Object.keys(JSON.parse((await cli(['accounts', '--json'], box.env)).stdout)),
+      ['ok', 'running', 'remote', 'pool', 'accounts']);
+    // The Claude status line on this machine draws that output (loadClaudeStatus → fromRemote) with both tails.
+    const lines = claudeStatusText({}, normalize(fromRemote(out)), { env: { NO_COLOR: '1' } }).split('\n')
+      .map(l => l.trimEnd());
+    assert.match(lines.find(l => l.includes(' claude-main')), / no mythos-5\.2$/);
+    assert.match(lines.find(l => l.includes(' work')), / mythos-5\.2 here$/);
+  } finally {
+    await remote.close();
+    await box.cleanup();
+  }
+});
+
+// What status --json now hands on whole: the pool's /teamproxy/status, built from the identity status. No credential
+// or stable ID reaches it, whatever the accounts hold.
+test('the /teamproxy/status answer a client passes through carries no token, key or account UUID', () => {
+  const secrets = ['sk-ant-oat01-ACCESS-secret', 'sk-ant-ort01-REFRESH-secret', 'sk-ant-api03-APIKEY-secret', 'uuid-0000-secret'];
+  const am = new AccountManager([
+    { name: 'lt-1', type: 'oauth', accessToken: secrets[0], refreshToken: secrets[1], expiresAt: Date.now() + 3_600_000,
+      accountUuid: secrets[3], priority: 1 },
+    { name: 'lt-2', type: 'apikey', apiKey: secrets[2] },
+  ], 0.98, 0, 5);
+  am.markModelUnsupported(0, 'claude-mythos-5-2', 3_600_000);
+  const status = buildTeamproxyStatus(am.getStatus({ includeIdentity: true }), { pool: 'claude' });
+  assert.equal(status.modelRoutes.length, 1);
+  const text = JSON.stringify(status);
+  for (const secret of secrets) assert.equal(text.includes(secret), false, secret);
+  assert.doesNotMatch(text, /token|apiKey|credential|accountUuid/i);
 });
 
 test('client mode: an account action names the account; a 409 account_changed re-reads the list and says so', async () => {

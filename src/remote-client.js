@@ -287,8 +287,12 @@ export async function clientCommand(command, argvIn, client, { out = console.log
   try {
     if (command === 'status' || command === 'accounts') {
       const data = await remoteStatus(client, options);
-      out(json ? JSON.stringify({ ok: true, running: true, remote: client.url, pool: data.pool ?? null, accounts: data.accounts })
-        : formatRemoteStatus(data, client.url));
+      // status --json hands the remote answer on whole (picking fields lost each new one); ours last, so they win.
+      // accounts --json keeps its contract shape.
+      const mine = { ok: true, running: true, remote: client.url };
+      out(!json ? formatRemoteStatus(data, client.url)
+        : JSON.stringify(command === 'status' ? { ...data, ...mine, pool: data.pool ?? null }
+          : { ...mine, pool: data.pool ?? null, accounts: data.accounts }));
       return 0;
     }
     if (command === 'reload' || command === 'restart') {

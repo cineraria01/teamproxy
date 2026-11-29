@@ -655,14 +655,15 @@ teamclaude remote use --off    # 끄기 = 되돌리기 (설정의 client 칸을 
 - 쓰기: `teamclaude`(대화형) · `teamclaude -p "…"`·`--model …` 등 Claude 옵션 · `teamclaude -- mcp list`(Claude 하위 명령).
   승인 생략(`--dangerously-skip-permissions`)은 로컬 풀과 같은 규칙으로 붙는다.
 - 관리(원격 풀 전체에 적용): `status`·`accounts`(원격 표: 번호·이름·상태·주간·Fable·5시간·우선·`*` 지금 계정·처리 중 요청,
-  `--json`은 원격 응답 그대로) · `reload` · `enable|disable <번호|이름>` · `priority <번호|이름> <n|top|auto>`(이름은 앞부분만
+  `status --json`은 원격 응답 그대로에 `ok`·`running`·`remote`를 얹은 것, `accounts --json`은 `ok`·`running`·`remote`·`pool`·`accounts`
+  다섯 칸) · `reload` · `enable|disable <번호|이름>` · `priority <번호|이름> <n|top|auto>`(이름은 앞부분만
   써도 하나로 정해지면 된다) · `restart` = 이 기계에 서버가 없으니 원격 reload로 대신한다(원격 풀 재시작은 원격 API에 없고,
   하면 그 기계 세션이 모두 끊긴다).
 - 여기서 못 하는 것(`login`·`logout`·`import`·`remove`·`update`·`server`·`stop`·`env`·`remote on|off|token` …)은 한국어 안내와
   종료 1. 원격에 못 닿으면 한 줄(연결 실패·401 토큰·403 허용 로그인·원격 꺼짐)과 종료 1.
 - 맥·리눅스 sh 래퍼(§1-2)는 그대로 쓴다. 하단 줄(Herdr 분할)은 읽을 로컬 서버가 없어 클라이언트 모드에서는 조용히 띄우지
   않는다(원격 표는 `teamclaude status`). 이 기계에 `statusline/`의 Claude 상태줄을 깔았으면, 로컬 서버가 없을 때 쓰는 `teamclaude status --json`이 원격 응답을
-  주고 상태줄이 그 모양을 알아본다(5h·주간·Fable·구독 끝·지금 계정, 오래된 값의 나이는 모름). 그리기마다 원격을 한 번 부른다(캐시 TTL 안이면 안 부름).
+  주고 상태줄이 그 모양을 알아본다(5h·주간·Fable·구독 끝·지금 계정·5시간 창 없음·`no mythos-5.2`/`mythos-5.2 here` 모델 꼬리표, 오래된 값의 나이는 모름). 그리기마다 원격을 한 번 부른다(캐시 TTL 안이면 안 부름).
 - 토큰은 Claude Code 자식 환경의 `ANTHROPIC_API_KEY`로 Claude가 띄우는 도구·MCP 서버·셸에 그대로 물려진다(API 키 모드의 성질).
   Claude가 `env`를 돌리면 대화 기록에 남을 수 있으니, 새면 풀 기계에서 `remote token --rotate` 뒤 `remote use`로 다시 넣는다.
 
