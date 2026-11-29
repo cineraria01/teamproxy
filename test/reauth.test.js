@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import http from 'node:http';
 import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -11,6 +12,26 @@ import { TUI } from '../src/tui.js';
 const entry = new URL('../src/index.js', import.meta.url).pathname;
 const anthropicEnv = { ...process.env };
 delete anthropicEnv.TEAMCLAUDE_PROVIDER;
+
+/** A local stand-in for auth.openai.com's revoke (config `codexRevokeUrl`): no test reaches the real one. */
+async function fakeRevokeEndpoint() {
+  const seen = [];
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', chunk => { body += chunk; });
+    req.on('end', () => {
+      seen.push({ path: req.url, token: JSON.parse(body || '{}').token });
+      res.setHeader('content-type', 'application/json');
+      res.end('{}');
+    });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  return {
+    seen,
+    url: `http://127.0.0.1:${server.address().port}/oauth/revoke`,
+    close: () => new Promise(resolve => server.close(resolve)),
+  };
+}
 
 function fixture(overrides = {}) {
   return {
@@ -176,9 +197,11 @@ test('teamcodex codex reauth runs isolated official login and updates only the p
       account_id: 'codex-account',
     },
   };
+  const revoke = await fakeRevokeEndpoint();
   const config = {
     provider: 'codex',
     proxy: { port: 45692 },
+    codexRevokeUrl: revoke.url,
     accounts: [
       {
         name: 'codex@example.com', provider: 'codex', type: 'oauth',
@@ -199,26 +222,32 @@ test('teamcodex codex reauth runs isolated official login and updates only the p
     await writeFile(configPath, JSON.stringify(config, null, 2));
     await writeFile(fakeCodex, `#!/bin/sh\nmkdir -p "$CODEX_HOME"\nprintf '%s\\n' '${JSON.stringify(auth)}' > "$CODEX_HOME/auth.json"\n`);
     await chmod(fakeCodex, 0o700);
-    const result = spawnSync(process.execPath, [
+    // Async (not spawnSync): the fake revoke endpoint lives in this process.
+    const child = spawn(process.execPath, [
       entry, 'codex', 'reauth', 'codex@example.com',
       '--account-uuid', 'codex-account',
     ], {
-      encoding: 'utf8',
-      timeout: 5000,
       env: {
         ...anthropicEnv,
         TEAMCLAUDE_CONFIG: configPath,
         TEAMCODEX_CODEX_BIN: fakeCodex,
       },
     });
+    let stderr = '';
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    const killer = setTimeout(() => child.kill('SIGKILL'), 10_000);
+    const status = await new Promise(resolve => child.on('close', resolve));
+    clearTimeout(killer);
 
-    assert.equal(result.status, 0, result.stderr);
+    assert.equal(status, 0, stderr);
     const saved = JSON.parse(await readFile(configPath, 'utf8'));
     assert.equal(saved.accounts[0].refreshToken, 'new-refresh');
     assert.equal(saved.accounts[0].accountId, 'codex-account');
     assert.deepEqual(saved.accounts[0].subscriptionCancellation, config.accounts[0].subscriptionCancellation);
     assert.deepEqual(saved.accounts[1], config.accounts[1]);
+    assert.deepEqual(revoke.seen, [{ path: '/oauth/revoke', token: 'old-refresh' }], 'the replaced grant is revoked at the configured endpoint');
   } finally {
+    await revoke.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -387,7 +416,7 @@ test('reauth CLI rejects a valueless account UUID flag before OAuth', async () =
   }
 });
 
-function makeCodexErrorTUI(reauthenticate) {
+function makeCodexErrorTUI(reauthenticate, configExtra = {}) {
   const accounts = [
     {
       name: 'broken@example.com', provider: 'codex', type: 'oauth',
@@ -408,7 +437,7 @@ function makeCodexErrorTUI(reauthenticate) {
   const am = new AccountManager(accounts.map(account => ({ ...account })), 0.98, 0, 5);
   am.accounts[0].status = 'error';
   am.accounts[0].errorReason = 'auth-revoked';
-  const config = { provider: 'codex', accounts: accounts.map(account => structuredClone(account)) };
+  const config = { provider: 'codex', ...configExtra, accounts: accounts.map(account => structuredClone(account)) };
   const mutations = [];
   const tui = new TUI({
     accountManager: am,
@@ -426,6 +455,7 @@ function makeCodexErrorTUI(reauthenticate) {
 
 test('Codex auth error exposes re-authentication beside the selected account and r repairs only it', async () => {
   let calls = 0;
+  const revoke = await fakeRevokeEndpoint();
   const { tui, am, config, mutations } = makeCodexErrorTUI(async account => {
     calls += 1;
     return {
@@ -436,7 +466,7 @@ test('Codex auth error exposes re-authentication beside the selected account and
       },
       profile: { accountUuid: account.accountUuid, email: account.name },
     };
-  });
+  }, { codexRevokeUrl: revoke.url });
   const healthyBefore = structuredClone(config.accounts[1]);
 
   tui.selIdx = 0;
@@ -445,6 +475,8 @@ test('Codex auth error exposes re-authentication beside the selected account and
 
   tui._keyNormal('r');
   await tui._reauthPromise;
+  await revoke.close();
+  assert.deepEqual(revoke.seen, [{ path: '/oauth/revoke', token: 'old-refresh' }], 'the TUI revokes at the configured endpoint');
 
   assert.equal(calls, 1);
   assert.equal(am.accounts[0].credential, 'fresh-access');

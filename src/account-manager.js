@@ -1805,12 +1805,12 @@ export class AccountManager {
       console.log(`[TeamClaude] Refreshing token for account "${account.name}"...`);
       try {
         const newTokens = account.provider === 'codex'
-          ? await refreshCodexAccessToken(account.refreshToken)
+          ? await refreshCodexAccessToken(account.refreshToken, this.codexTokenUrl || undefined)
           : account.provider === 'agy'
             ? await this._refreshAgy(account.refreshToken)
             : account.provider === 'grok'
               ? await refreshGrokAccessToken(account.refreshToken, this.grokOAuth || {})
-              : await refreshAccessToken(account.refreshToken);
+              : await refreshAccessToken(account.refreshToken, this.anthropicTokenUrl || undefined);
         // Another live sync may have installed a newer rotated token while this
         // network request was in flight. Never let the late result from the old
         // refresh token replace that newer credential.

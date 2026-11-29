@@ -1788,6 +1788,9 @@ async function proxyWorkerCommand() {
       tokenUrl: config.grokTokenUrl || undefined,
     };
   }
+  // Token endpoints a test points at a fake upstream (like grokTokenUrl/agyTokenUrl).
+  accountManager.anthropicTokenUrl = config.anthropicTokenUrl || undefined;
+  accountManager.codexTokenUrl = config.codexTokenUrl || undefined;
 
   // Restore the last run's quota snapshot so a restart doesn't blank the
   // dashboard (quota otherwise lives only in memory and is re-learned from
@@ -2871,7 +2874,7 @@ async function reauthenticateCommand() {
   console.log(`Re-authenticated account "${result.updated.name}"`);
   console.log(`Saved to ${getConfigPath()}`);
   await noteRunningServerReload(result.savedConfig);
-  await revokeReplacedCodexToken(replaced, result.updated, name);
+  await revokeReplacedCodexToken(replaced, result.updated, name, result.savedConfig);
 }
 
 async function codexSubscriptionCommand() {
@@ -3020,7 +3023,7 @@ async function machineCommand() {
   });
   if (!found) machineFail('account_not_found', `Account "${name}" not found`);
   const applied = await machineApplied(saved);
-  if (removed) await revokeReplacedCodexToken(removed, null, name);
+  if (removed) await revokeReplacedCodexToken(removed, null, name, saved);
   return emit({ ok: true, account: name, ...result, applied });
 }
 
@@ -3856,13 +3859,13 @@ async function accountsCommand() {
           || account.provider === 'cursor' || !isTokenExpiringSoon(account.expiresAt)) return;
         try {
           const newTokens = account.provider === 'codex'
-            ? await refreshCodexAccessToken(account.refreshToken)
+            ? await refreshCodexAccessToken(account.refreshToken, cfg.codexTokenUrl || undefined)
             : account.provider === 'grok'
               ? await refreshGrokAccessToken(account.refreshToken, {
                 clientId: cfg.grokOAuthClientId || GROK_CLIENT_ID,
                 tokenUrl: cfg.grokTokenUrl || undefined,
               })
-              : await refreshAccessToken(account.refreshToken);
+              : await refreshAccessToken(account.refreshToken, cfg.anthropicTokenUrl || undefined);
           applyOAuthTokens(account, newTokens);
         } catch {}
       }));
@@ -4086,8 +4089,8 @@ async function apiCommand() {
         const refreshToken = stored.refreshToken || account.refreshToken;
         if (!refreshToken) throw new Error(`Account "${account.name}" has no refresh token`);
         const newTokens = (stored.provider || account.provider) === 'codex'
-          ? await refreshCodexAccessToken(refreshToken)
-          : await refreshAccessToken(refreshToken);
+          ? await refreshCodexAccessToken(refreshToken, cfg.codexTokenUrl || undefined)
+          : await refreshAccessToken(refreshToken, cfg.anthropicTokenUrl || undefined);
         applyOAuthTokens(stored, newTokens);
         refreshed = { ...account, ...stored };
       });
@@ -4155,7 +4158,7 @@ async function removeCommand() {
   if (!found) { console.error(`Account "${name}" not found`); process.exit(1); }
   console.log(`Removed account "${name}"`);
   await noteRunningServerReload(config);
-  await revokeReplacedCodexToken(removed, null, name);
+  await revokeReplacedCodexToken(removed, null, name, config);
 }
 
 // ── enable / disable / priority ─────────────────────────────
@@ -4579,12 +4582,12 @@ async function upsertOAuthAccount(name, creds, source = 'unknown') {
  * in-flight request still depends on the token being revoked. Best-effort: a
  * failure is reported, never fatal (mirrors `codex logout`).
  */
-async function revokeReplacedCodexToken(previous, next, label) {
+async function revokeReplacedCodexToken(previous, next, label, config) {
   const token = previous?.refreshToken;
   if (!token || previous.provider !== 'codex') return;
   if (next?.refreshToken && next.refreshToken === token) return;
   try {
-    const result = await revokeCodexRefreshToken(token);
+    const result = await revokeCodexRefreshToken(token, config?.codexRevokeUrl || undefined);
     if (result.ok) {
       console.log(`Revoked the previous Codex session for "${label}"`);
     } else if (!result.skipped) {
@@ -5175,7 +5178,7 @@ async function upsertCodexAccount(name, creds, source = 'unknown') {
   console.log(`Saved to ${getConfigPath()}`);
   machine.saved = name; // on disk now: a cancel during the live apply below still ends ok
   await noteRunningServerReload(savedConfig);
-  await revokeReplacedCodexToken(replaced, creds, name);
+  await revokeReplacedCodexToken(replaced, creds, name, savedConfig);
   return name;
 }
 

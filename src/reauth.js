@@ -244,7 +244,7 @@ export function reauthenticateTuiAccount(tui, account) {
       if (reauthProvider === 'codex' && previousLive.refreshToken
           && previousLive.refreshToken !== credentials.refreshToken) {
         try {
-          const revoked = await revokeCodexRefreshToken(previousLive.refreshToken);
+          const revoked = await revokeCodexRefreshToken(previousLive.refreshToken, tui.config.codexRevokeUrl || undefined);
           tui._addLog(revoked.ok
             ? `Revoked the previous Codex session for "${account.name}"`
             : `Could not revoke the previous Codex session for "${account.name}" (HTTP ${revoked.status})`);
