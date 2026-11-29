@@ -5,6 +5,8 @@ import { gzipSync } from 'node:zlib';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
 import { requestEnds } from './helpers/request-end.js';
+import { listen } from './helpers/ports.js';
+import { waitUntil } from './helpers/wait.js';
 
 const HOUR = 3600_000;
 
@@ -24,9 +26,6 @@ function measureAll(am, util = 0.1, resetInMs = HOUR) {
   }));
 }
 
-function listen(server) {
-  return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
-}
 
 // ── unit: AccountManager concurrency layer ────────────────────────────────
 
@@ -687,10 +686,13 @@ test('a queued request cancelled by client disconnect never reaches upstream', a
 });
 
 test('a client disconnect during a stalled SSE stream releases the slot (no capacity leak)', async () => {
-  // Upstream opens an SSE stream, sends one event, then STALLS forever (never ends).
+  // Upstream opens an SSE stream, sends one event, then STALLS forever (never ends). The test waits for that write
+  // (not 80 ms: under load the stream had not started yet) and for the slot to come back (not 150 ms).
+  let streamStarted;
+  const started = new Promise(resolve => { streamStarted = resolve; });
   const upstream = http.createServer((_req, res) => {
     res.writeHead(200, { 'content-type': 'text/event-stream' });
-    res.write('data: {"type":"ping"}\n\n');
+    res.write('data: {"type":"ping"}\n\n', () => streamStarted());
     // intentionally never res.end()
   });
   const upstreamPort = await listen(upstream);
@@ -703,14 +705,13 @@ test('a client disconnect during a stalled SSE stream releases the slot (no capa
   const ac = new AbortController();
   const p = fetch(`http://127.0.0.1:${port}/v1/messages`, { method: 'POST', body: '{}', signal: ac.signal })
     .catch(() => 'aborted');
-  await new Promise(r => setTimeout(r, 80)); // stream started → slot reserved
+  await started; // stream started upstream → the proxy holds the slot
   assert.equal(am.accounts[0].inflight, 1, 'slot held while streaming');
 
   ac.abort(); // client drops mid-stream while upstream is stalled
   await p;
-  await new Promise(r => setTimeout(r, 150)); // let the abort unwind reader.read() + release
-
-  assert.equal(am.accounts[0].inflight, 0, 'slot released after client disconnect — no capacity leak');
+  // the abort unwinds reader.read() and releases the slot (a leak never comes back: the wait limit fails the test)
+  await waitUntil(() => am.accounts[0].inflight === 0, 'slot released after client disconnect — no capacity leak');
   // capacity is reusable immediately
   const a = await am.acquireAccount(null, 0, null, null);
   assert.ok(a, 'capacity recovered after the stalled-stream disconnect');
