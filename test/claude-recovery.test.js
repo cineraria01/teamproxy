@@ -14,6 +14,7 @@ import {
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { WAIT_LIMIT_MS } from './helpers/wait.js';
 import {
   CLAUDE_SAFEGUARD_RECOVERY_PROMPT,
   CLAUDE_SAFETY_DENIAL_RECOVERY_PROMPT,
@@ -1210,7 +1211,10 @@ test('UUID rotation requires different UUIDs plus exact previous and current rec
               await mkdir(dir, { recursive: true });
               await writeFile(join(dir, `${sessionId}.jsonl`), `${usageCreditsRecord(cwd)}\n`);
             }, 10);
-            setTimeout(() => child.finish(9), 300);
+            // The stuck Claude ends only when the launcher kills it (asserted below); its own exit is just the
+            // bound that turns a launcher that never kills into a failure. Under load the old 300 ms exit came
+            // before the launcher had read the record, and kills was 0.
+            setTimeout(() => child.finish(9), WAIT_LIMIT_MS).unref();
           } else {
             setTimeout(() => child.finish(0), 10);
           }
