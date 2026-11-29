@@ -10,8 +10,11 @@ import { readFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { stopChild } from './stop-child.js';
 
-// listen(0) never hands out a port below 1024, so no test server can take this one. 4 is unassigned and, unlike
-// 9 (discard), not on fetch's bad-port list: a fetch there fails with ECONNREFUSED, as at any closed port.
+// Only for a config whose server never starts. listen(0) never hands out a port below 1024, so no test server gets
+// it by chance; but a server started on it can bind it — macOS lets an unprivileged process listen on `::` below
+// 1024 (127.0.0.1 is refused) and a config without proxy.host listens on every interface — and then another
+// test that counts on ECONNREFUSED here talks to that server. 4 is unassigned and, unlike 9 (discard), not on
+// fetch's bad-port list: a fetch there fails with ECONNREFUSED, as at any closed port.
 export const CLOSED_PORT = 4;
 
 /** Listen on `port` (0 = the kernel picks) and resolve with the port; reject (and close) when it cannot. */
