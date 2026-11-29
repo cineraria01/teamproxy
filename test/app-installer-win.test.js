@@ -3,13 +3,13 @@
 import { test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
-import { once } from 'node:events';
 import net from 'node:net';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CLOSED_PORT, listen, serveOnFreePort } from './helpers/ports.js';
+import { stopChild } from './helpers/stop-child.js';
 
 const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const INSTALL = join(ROOT, 'scripts', 'install-app.mjs');
@@ -31,10 +31,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-  for (const child of t.servers) {
-    child.kill();
-    await once(child, 'exit').catch(() => {});
-  }
+  for (const child of t.servers) await stopChild(child); // returns at once for one that already ended
   rmSync(t.dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); // Windows: the worker may still be exiting
 });
 

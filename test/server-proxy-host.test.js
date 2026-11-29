@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CLOSED_PORT, serveOnFreePort } from './helpers/ports.js';
+import { stopChild } from './helpers/stop-child.js';
 
 const cliPath = fileURLToPath(new URL('../src/index.js', import.meta.url));
 
@@ -54,7 +55,6 @@ test('proxy.host is the bind address: loopback serves, a non-local address fails
   try {
     assert.equal(await waitStatus(ok.port), true, ok.stderr());
   } finally {
-    ok.child.kill('SIGTERM');
-    await once(ok.child, 'exit');
+    await stopChild(ok.child); // a server that already ended has no 'exit' left to wait for
   }
 });
