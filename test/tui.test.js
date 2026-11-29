@@ -92,8 +92,10 @@ test('normal mode: "s" on the account already picked releases it — back to the
   const { tui, am } = makeTUI(['a0', 'a1', 'a2']);
   am.useAccount('a2');
   tui.selAcct = am.accounts[2];
+  assert.match(tui._renderFooter(), /s.* auto/, 'the key guide says s gives the pick back');
   tui._keyNormal('s');
   await settle();
+  assert.match(tui._renderFooter(), /s.* use/);
   assert.equal(am.manualAccount, null);
   assert.match(tui.log.at(-1).msg, /Back to the automatic order \(released "a2"\)/);
 });

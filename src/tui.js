@@ -1199,7 +1199,9 @@ export class TUI {
         const reauth = this._canReauthenticate(selected)
           ? `  ${red('재인증 필요')} [${bold('r')}]`
           : '';
-        return ` ${dim('↑↓')} select  ${bold('s')} use  ${bold('e')}toggle  ${bold('o')}rder  ${bold('d')}elete${reauth}  ${bold('a')}dd  ${bold('R')}eload  ${bold('q')}uit`;
+        // s on the manual pick gives it back (_doUse): the guide says which one it does now.
+        const use = selected && this.am.manualView() === selected ? 'auto' : 'use';
+        return ` ${dim('↑↓')} select  ${bold('s')} ${use}  ${bold('e')}toggle  ${bold('o')}rder  ${bold('d')}elete${reauth}  ${bold('a')}dd  ${bold('R')}eload  ${bold('q')}uit`;
       }
       case 'select':
         return ` ${dim('↑↓')} select  ${bold('Enter')} review deletion  ${bold('Esc')} cancel`;
