@@ -20,16 +20,18 @@ export function applyFableRouting(AccountManager) {
   };
   // This service is automatic: a leftover `switch`/priority must never pin it.
   p._priority = () => Infinity;
-  p.getActiveAccount = function (exclude = null) {
+  // Every override passes on the arguments it received (model, recovery pin, status
+  // options); only the socket affinity key is dropped on purpose.
+  p.getActiveAccount = function (...args) {
     this.lastEvalAt = -Infinity;
     this.reevalIntervalMs = 1;
     // Retain upstream warm-up, health checks, exclusion and recovery behavior.
-    return getActiveAccount.call(this, exclude);
+    return getActiveAccount.apply(this, args);
   };
-  p._tryAcquire = function (exclude = null) {
+  p._tryAcquire = function (exclude = null, _affinityKey = null, ...rest) {
     // Existing sockets, including queued requests, must also follow reset order.
     // Capacity limits, reservation and failover stay in the upstream method.
-    return _tryAcquire.call(this, exclude, null);
+    return _tryAcquire.call(this, exclude, null, ...rest);
   };
   p.getStatus = function (...args) {
     // Pass the options through: `{ includeIdentity }` decides whether names reach /teamclaude/status.
