@@ -1,189 +1,181 @@
-# Spec — 401 cascade guard (one bad request must not park the fleet)
+# Spec — 401 evidence rule (a 401 parks only on evidence, and a park is disprovable)
 
-Status: implemented
-Date: 2026-09-05
-Area: `src/server.js` (`forwardRequest` 401 handler)
-Severity: incident-driven (most of a production pool parked at once)
+Status: implemented (rewritten 2026-11-29; the first version, the per-request
+cascade guard, is kept under "Background")
+Area: `src/account-manager.js` (`noteAuthAccepted`, `noteAuthUnaccepted`,
+`clearAuthPark`), `src/server.js` (`forwardRequest` 401/2xx, `handleCursorStream`,
+`recheckSubscriptionDisabled` + `warmupAccount`)
+Tests: `test/server-401-storm.test.js`, `test/server-401.test.js`,
+`test/server-cursor.test.js`, `test/token-refresh.test.js`
 
-## Incident
+## Rule
 
-2026-09-05, a production pool lost most of its usable accounts within seconds.
-Each of them was marked `status='error'`, `errorReason='auth-revoked'`, all
-sharing the same `lastUsed` minute. The daemon log shows what happened: a SINGLE
-request walked the failover chain and every account it touched answered 401.
+A 401 alone cannot tell a bad credential from a bad request or an upstream
+flutter. So nobody is parked when a 401 arrives. The request itself is the
+control experiment.
 
-```
-401 on "<account-1>" — forcing token refresh and retrying
-Token refreshed for account "<account-1>"        ← the refresh SUCCEEDED
-401 on "<account-1>" — auth failed, marking account error
-Switched to account "<account-2>" (current unavailable)
-... identical block, account after account ...
-Model fallback: claude-opus-5 → claude-sonnet-5 (no usable account)
-```
+1. **Evidence.** A request R gets 401 from account A after A's refresh chance
+   (one forced refresh + same-account retry for OAuth, unchanged). R records A
+   with the time that attempt was dispatched (`ctx.auth401`, a Map; the cursor
+   path's `authRefused`) and fails over. If another account later **accepts**
+   R (a 2xx; for a stream the 2xx headers; on the cursor h2 path a readable
+   first Connect frame that is no refusal), **every** account that refused R
+   gets one piece of evidence. A request nobody accepts is never evidence
+   (upstream-wide 401, a request-caused 401). An account that arrives already
+   parked (its forced refresh just failed: the token endpoint's own verdict,
+   `refresh-failed`) is no refuser.
+2. **Suspect, then park.** The first piece marks the account suspect
+   (`_authSuspectAt` = when R was accepted; it stays in rotation). Its own next
+   2xx clears the suspicion. A second piece parks it (`markAuthenticationError`,
+   `auth-revoked`, same healing rules as before) only when that 401 attempt was
+   **dispatched after** the suspicion — two requests in flight during one
+   flutter are one piece, not two (the same "dispatched before" fence as the
+   reset-credit ledger). A dispatch in the same millisecond does not count
+   (conservative).
+3. **Never the last account.** A park that would leave no available account
+   (`hasOtherAvailableAccount`, the Codex usage watchdog's breaker) is held
+   back; the suspicion stays and the next piece re-judges.
+4. **A park is disprovable (Anthropic).** The organization-access recheck
+   (`recheckSubscriptionDisabled`, paced by `subscriptionRecheckIntervalMs`,
+   default 15 min, ticking at least once a minute) also probes Anthropic
+   `auth-revoked` parks with the known probe shape (`probeTemplateFor`,
+   skipping the OAuth usage report). A probe 2xx returns the account
+   (`clearAuthPark`, log `Auth recheck succeeded … returning account to
+   rotation`). A probe 401 leaves the park and is no evidence about anyone. A
+   revoked credential cannot answer 2xx, so it never returns. A park made by
+   the rule waits one interval before its first recheck.
+5. **Visible.** `/teamclaude/status` carries `authSuspect` (ISO time or null)
+   per account. Log lines: suspect (name + time), park, held back (last
+   account), cleared, and one line per streak `401 from N account(s) … no
+   account accepted it — not parking` (the streak ends at the next accepted
+   request). Nothing else changes for the client: a request no account serves
+   still ends in 401 (`… the accounts stay in rotation.` while any of them is
+   un-parked).
 
-Post-incident probe (a sample of the parked accounts, same OAuth headers the
-proxy sends): `POST https://api.anthropic.com/v1/messages` returned
-**200 OK on every one**. The credentials were never bad. The 401s were a
-transient upstream condition, and the pool stayed crippled for ~1.5h because a
-request-path auth error is deliberately not self-healing (only `reauth`,
-re-import, or a restart clears it). Recovery required a daemon restart.
+Kept from before: the same-account forced refresh, the per-request exclusion
+`ctx.auth401` and both "everyone failed auth" checks (a request nobody
+authenticates surfaces its 401 at once instead of sitting out a continuity
+wait), refresh-failed parks, the Codex usage-poll watchdog, and the
+`subscription-ended` inference — it rides `markAuthenticationError`, so it now
+happens at the park (the second piece), and a one-account Codex pool never
+infers it from request 401s (nothing else ever accepts there).
 
-## Problem
+Removed: the park at the 401 moment, the `_authParkSeq` ownership stamp and
+rollback, `ctx.authParked`, `ctx.authCascade`, `AUTH_401_CASCADE_THRESHOLD`,
+and the relabel of a refresh-failed park to `auth-revoked` on a still-valid
+token (it was a 401-moment park too, and it dropped `_errorFromUsagePoll` — the
+MEDIUM follow-up below).
 
-The 401 handler treats every 401 as **account-scoped** evidence:
+The cursor h2 path uses the same methods. It now walks every account on a
+refusal (bounded by `tried`) instead of passing the second refusal through, so
+a third account can accept and make the evidence; with none left the dead end
+answers `unauthenticated`.
 
-> "a 401 on a still-valid token is account-level rejection evidence"
+## Measured (2026-11-29)
 
-That inference holds for ONE account. It does not hold when the SAME request is
-rejected by account after account: at that point the shared variable is the
-request, not the credential. The current code has no notion of request-scoped
-rejection, so a single poisoned request can park an unbounded number of
-accounts — the whole fleet, in the worst case.
+Upstream answering every account 401 after 20 ms, 6 accounts, 20 rounds each:
 
-## Goal
+| concurrent requests | before: rounds with a park, worst | after |
+|---|---|---|
+| 2 | 0/20, 0/6 | 0/20, 0/6 |
+| 4 | 0/20, 0/6 | 0/20, 0/6 |
+| 8 | 16/20, 6/6 | 0/20, 0/6 |
+| 16 | 20/20, 6/6 | 0/20, 0/6 |
 
-A 401 that repeats across accounts within one request must be attributed to the
-request, not to the accounts.
+Random 50% 401 whatever the account, 500 requests (10 at a time), 6 accounts:
 
-## Non-goals
+| | requests 200 | worst parked | fewest usable | parked after it ends |
+|---|---|---|---|---|
+| before | 34/500 | 6/6 | 0 | 6 (until restart) |
+| after, recheck 40 ms | 432/500 | 4/6 | 2 | 0 within 45 ms |
+| after, recheck off | 312/500 | 5/6 | 1 | 5 (until restart) |
 
-- Detecting WHICH property of the request upstream rejected. Out of scope.
-- Changing what the client sees. A request that no account will serve still ends
-  in the existing `401 … All accounts failed authentication.` response.
-- Persisting anything. `status`/`errorReason` stay in-memory, as today.
-- Touching the 403 (subscription-disabled), 429, or 5xx paths.
+A genuinely refused account (401 every time, others 200) is parked after two
+wasted round trips (plus the forced refresh and retry on each for OAuth), also
+with 8 concurrent requests (the first wave's attempts all left before the
+suspicion: one piece).
 
-## Design
+## Reviewed sequences
 
-Request-scoped cascade detection with retroactive un-parking.
+Each was checked against the rule above; the first two broke the first draft
+of this rewrite and shaped rules 1 (every refuser) and 3–4.
 
-1. `ctx.auth401` (a `Set` of account objects) records every account whose 401 is
-   **unexplained** — i.e. the account was not already parked when the 401 came
-   back. It joins `tried429`/`tried5xx` in `excludeForSelect`, so a non-parked
-   401 account is still never re-selected inside the same request (the old code
-   got that exclusion for free from parking; without it, skipping the park would
-   loop). An account that arrives already `error` needs no exclusion — its
-   status removes it from selection — and must not be counted (see 6).
-2. The first 401 parks its account exactly as before (single revoked account —
-   the common, correct case).
-3. When the SECOND distinct account answers 401 in the same request
-   (`AUTH_401_CASCADE_THRESHOLD = 2`), the handler declares a cascade:
-   - it un-parks the accounts THIS request parked, and
-   - it parks no further account for the rest of the request.
-4. Un-parking is guarded by ownership plus observable state. Each park stamps
-   `account._authParkSeq` with a process-monotonic sequence, and the rollback
-   restores an account only if that stamp is still this request's AND the
-   account still reads exactly as this request wrote it (`status === 'error'`,
-   `errorReason === 'auth-revoked'`, `_errorFromRefresh === false`). A later
-   park stamps its own sequence, and `updateAccountTokens` (re-import / login)
-   heals the status outright — both outrank the revert.
+1. **Upstream-wide 401, any concurrency** (the 2026-09-05 incident, audit
+   atp8laz): no request is accepted → no evidence → nobody parked. Closed.
+2. **Flutter tail**: A refuses R1, B accepts → suspect. R2's A attempt left
+   before that → not counted. A's next 2xx clears. Closed.
+3. **Partial flutter** (a random share of requests 401s whatever the account,
+   or accounts recover at different times): pieces pile up on healthy accounts
+   and some are parked. Rule 3 keeps one account serving; rule 4 returns every
+   wrongly parked Anthropic account within one recheck interval of the flutter
+   ending. Closed for Anthropic; see limits for the other pools.
+4. **Two refused-but-refreshable accounts ahead of a good one** (A401 → C401 →
+   B200 on every request): with "only one refuser counts" no evidence ever
+   formed and every request paid 4 wasted 401s and 2 refreshes. Rule 1 gives
+   both a piece; both are parked on the second request. Closed.
+5. **Genuine revocation of one account**, sequential or 8 concurrent: parked
+   on the second independent piece; never dispatched again; the recheck probe
+   keeps 401ing, so it stays parked. Closed.
+6. **Request-caused 401** (a bad request every account refuses) mixed with
+   good traffic: the bad request is never accepted → no evidence; good
+   traffic's 2xx clears any suspicion. Closed.
+7. **A shape only some accounts refuse** (e.g. a beta or model one org may not
+   use): those accounts may be parked after two such requests with no own 2xx
+   in between; the recheck's known probe returns them, so at worst two wasted
+   round trips per recheck interval. Accepted.
+8. **One-account pool**: nothing else can accept → never parked; each request
+   still pays the forced refresh + retry and gets 401 at once; one log line per
+   streak. Accepted (parking it would only replace the 401 with "no account").
+9. **Slow 401** arriving after another request was accepted: judged by its
+   dispatch time, not its arrival. Closed.
+10. **Codex serves from one account at a time** and stays on the account that
+    served after a failover, so a refused Codex account gets its second request
+    only when the primary moves back; until then it carries no traffic. No
+    harm.
+11. **Refresh-failed account visited first**: no refuser, so the account after
+    it still gets its evidence. Closed.
 
-   Credential *generation* deliberately does not gate the rollback (Codex
-   review, 2026-09-05). The background `refreshLapsedTokens` sweep bumps the
-   generation but only heals accounts whose error came from a refresh failure,
-   so an `auth-revoked` park survives it untouched. Gating on the generation
-   would therefore skip the rollback whenever a sweep happened to land between
-   the park and the cascade, stranding an account whose credentials had just
-   been proven good — reproducing this spec's own outage in a narrow window.
-5. Independent evidence is never discarded. An account already in `error` when
-   the 401 arrives (typically `refresh-failed`, set by `ensureTokenFresh`) is
-   neither relabeled nor un-parked during a cascade: the token endpoint rejected
-   it on its own, which is account-scoped evidence that does not depend on this
-   request. Keeping the `refresh-failed` label also keeps `_errorFromRefresh`
-   true, which is what lets the token-refresh sweep heal the account later.
-6. **Only unexplained 401s count toward the threshold** (adversarial review,
-   2026-09-05). An account already parked by its own evidence has a 401 that is
-   already explained without blaming the request, so counting it would inflate
-   the tally: in a fleet that merely contains one degraded account, the NEXT
-   account — whose 401 is genuinely unexplained — would trip the guard and
-   escape parking, staying in rotation and invisible in `teamclaude status`.
-   Reproduced before the fix; covered by a test with that visit order.
+## Remaining limits
 
-### Why threshold 2
+- **Pools outside Anthropic** (codex, agy, grok, cursor) have no inference-shaped
+  probe, so rule 4 does not apply: a sustained partial flutter can shrink a
+  multi-account non-Anthropic pool to one account (rule 3), and a wrong park
+  there heals as before (re-import, restart; Codex keeps its own poll rules).
+- `subscriptionRecheckIntervalMs: 0` or `activeWarmup: false` turns rule 4 off
+  for Anthropic too (the third row of the flutter table).
+- Rule 4 needs a committed probe template (the first accepted request, or the
+  one restored from the quota snapshot).
 
-Two accounts rejecting one request is already stronger evidence about the
-request than about the credentials: the accounts are independent, the request is
-not. The cost of the two possible mistakes is asymmetric.
+## Background — the first version (2026-09-05) and why it was replaced
 
-- False "cascade" (two genuinely revoked accounts back to back): they are not
-  parked this time. The request still fails over to a healthy account, and the
-  next request that hits one of them alone parks it normally. Cost: a few wasted
-  failovers.
-- False "account bad" (what happens today): up to N accounts parked for hours
-  until a human notices and restarts. Cost: an outage. Observed.
+2026-09-05, a production pool lost most of its usable accounts within seconds:
+a SINGLE request walked the failover chain and every account it touched
+answered 401, even right after a successful token refresh; each was parked
+`auth-revoked` and stayed parked for ~1.5 h until a restart. A probe afterwards
+returned 200 on every one.
 
-### Failover is unchanged
+The first fix kept parking at the first 401 and added a **per-request cascade
+guard**: when a second distinct account refused the same request, that request
+rolled back the park it had made (ownership stamp `_authParkSeq`, guarded by
+the observable state, not by the credential generation) and parked nobody
+else for it; only unexplained 401s counted. It never discarded independent
+evidence (a refresh-failed park kept its label).
 
-A cascade does not abort the request. It keeps failing over exactly as before,
-so a request that IS servable (e.g. two revoked accounts and a healthy third)
-still succeeds. Only the parking side effect is suppressed.
+It saw one request at a time, but a park is fleet-wide state. With more
+requests in flight than accounts, each treated another's first park as
+"already explained" and skipped it, so nobody saw a second refusal and nothing
+was rolled back: 8 concurrent requests on 6 accounts parked the whole pool in
+16 of 20 runs (table above; audit atp8laz, 2026-11-29). A one-account pool had
+no second account to roll anything back, so one transient 401 parked it until
+restart. Fixing this a second time by adding windows or counters would have
+patched the same structure; the rewrite changes what counts as evidence
+instead.
 
-## Acceptance criteria
-
-1. Every account answering 401 to one request → **zero** accounts parked, client
-   still gets 401, and no account is retried more than the existing
-   refresh-retry allows.
-2. One account 401s, another serves → the 401 account is still parked
-   (`status='error'`, `errorReason='auth-revoked'`) and the client gets 200.
-   (Existing regression test must keep passing unchanged.)
-3. During a cascade, an account that was already `error`/`refresh-failed` before
-   the request stays `error` and keeps its reason.
-4. During a cascade, an account parked earlier in the SAME request is restored
-   to its previous status and `errorReason`.
-5. A cascade emits one operator-visible log line naming the count, so the
-   condition is diagnosable from the daemon log.
-6. A degraded account visited FIRST does not buy the next account immunity: a
-   single unexplained 401 still parks its account even when an already-parked
-   account was visited before it.
-7. The literal incident shape — forced refresh succeeds, the retried request is
-   rejected again, across accounts — parks nobody, and each account is charged
-   exactly its one post-refresh retry.
-8. A request nobody authenticates fails fast, it does not sit in the capacity
-   wait. Asserted with continuity explicitly enabled — `createProxyServer`
-   leaves `continuityMode` OFF unless a test opts in, so a test that forgets it
-   breaks out on `!continuity.enabled` and proves nothing about this guard.
-9. A background token refresh landing between the park and the cascade does not
-   block the rollback.
-10. `fleetModelQuarantined()` counts only accounts THIS request can still
-    select. Asserted with the only shape that falsifies: two accounts cascade
-    into `ctx.auth401` (so the fleet is not all-auth-failed) and a third,
-    untouched account is model-quarantined — without the exclusion the two
-    excluded accounts still look model-capable and the request waits out the
-    whole continuity deadline.
-
-## Verification
-
-- `node --test test/server-401.test.js` (new cascade cases + existing cases)
-- `node --test` full suite
-- `npx eslint src/ test/`
-- Independent adversarial review (maker ≠ checker) + cross-model review (Codex)
-
-## Ordering requirement for any "promote a 401 to persistent revocation" change
-
-If a change is added that promotes a 401 to a PERSISTED revocation
-(`setAuthRevoked(..., persist)`) — for example on the grounds that the token
-generation actually advanced before the second 401 — it must be evaluated
-**after** the cascade check, and must not fire while `ctx.authCascade` is set.
-
-This is not hypothetical. In the incident above every account returned its
-second 401 immediately after a *successful* refresh, so a fresh-token promotion
-rule would have matched all of them. The parks were in-memory, which is why a
-daemon restart recovered the pool in seconds; persisted revocations would have
-survived the restart and required a manual re-login per account. A rule meant to
-catch one genuinely revoked account would have converted a transient upstream
-condition into a fleet-wide lockout.
-
-Promote only when the 401 is unexplained by the request — i.e. outside a cascade.
-
-## Follow-ups raised by review (deliberately NOT in this change)
-
-Both reviewers approved the change and each left one item outside its scope.
-Recorded here so they are not lost:
-
-- **MEDIUM, pre-existing.** The final relabel branch (`else if (account.expiresAt && …)`) calls `markAuthenticationError(account, 'auth-revoked')` on an account that is already parked, with no ownership or cause check. That call unconditionally drops `_errorFromUsagePoll`, so a race between this request's in-flight dispatch and the usage-poll watchdog quarantining the same account strips the account's "auto-recovers on a valid usage poll" eligibility. Inherited unchanged from the base; reproduced by the reviewer. Fix separately: never let this branch overwrite state another path owns.
-- **LOW, hygiene.** `updateAccountTokens`' healing path clears `status`/`errorReason`/`_errorFromRefresh` but not a leftover `_authParkSeq`. Inert — the rollback guard's own `status !== 'error'` check blocks any later restore regardless — so it is stale state, not a bug.
+Follow-ups the first version left, now closed: the relabel branch that dropped
+`_errorFromUsagePoll` (MEDIUM) is gone; the stale `_authParkSeq` (LOW) no
+longer exists.
 
 ## Rollback
 
-Single-file, additive change. Reverting the commit restores the previous
-behavior; nothing is persisted, so no migration or cleanup is involved.
+Reverting the commit restores the cascade guard. Nothing is persisted
+(`_authSuspectAt` and `auth-revoked` parks are in memory), so no migration.

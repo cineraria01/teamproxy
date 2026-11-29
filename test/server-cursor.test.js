@@ -201,7 +201,10 @@ test('no account left: the upstream answer passes through; nothing left before d
   }
 });
 
-test('unauthenticated: the account is parked and the stream moves on; an expired token never dispatches', async () => {
+// The 401 evidence rule (spec 2026-09-05-auth-401-cascade-guard), as on the
+// HTTP/1.1 path: the first refusal another account accepted only suspects;
+// the second independent one parks. (Before: parked at the first refusal.)
+test('unauthenticated: the stream moves on, the second independent refusal parks; an expired token never dispatches', async () => {
   const agent = await agentUpstream((call, stream) => {
     if (call.account !== 'a') return false;
     stream.respond({ ':status': 401, 'content-type': 'application/json' });
@@ -214,6 +217,14 @@ test('unauthenticated: the account is parked and the stream moves on; an expired
   try {
     const result = await runStream(h2);
     assert.equal(result.headers['x-served-by'], 'b');
+    assert.deepEqual(manager.accounts.map(a => [a.name, a.status, a.errorReason ?? null]), [
+      ['a', 'active', null], ['old', 'error', 'refresh-failed'], ['b', 'active', null],
+    ]);
+    assert.ok(manager.getStatus().accounts[0].authSuspect, 'one piece of evidence: suspect');
+    await new Promise(resolve => setTimeout(resolve, 5)); // apart from the suspicion's millisecond
+    const second = await runStream(h2);
+    assert.equal(second.headers['x-served-by'], 'b');
+    assert.equal(agent.calls.filter(c => c.account === 'a').length, 2);
     assert.deepEqual(manager.accounts.map(a => [a.name, a.status, a.errorReason ?? null]), [
       ['a', 'error', 'auth-revoked'], ['old', 'error', 'refresh-failed'], ['b', 'active', null],
     ]);
@@ -368,7 +379,7 @@ test('the upstream resets the stream before its headers: no crash, the next acco
   }
 });
 
-test('a request every account refuses (unauthenticated) parks no one: the second refusal undoes the first park', async () => {
+test('a request every account refuses (unauthenticated) parks and suspects no one, and ends unauthenticated', async () => {
   const agent = await agentUpstream((call, stream) => {
     stream.respond({ ':status': 200, 'content-type': 'application/connect+proto' });
     stream.end(connectErrorFrame('unauthenticated', 'bad request token'));
@@ -376,8 +387,12 @@ test('a request every account refuses (unauthenticated) parks no one: the second
   });
   const { manager, proxy, h2 } = await cursorProxy([cursorAccount('a'), cursorAccount('b'), cursorAccount('c')], { agent: agent.url });
   try {
-    for (let i = 0; i < 3; i++) await runStream(h2);
+    for (let i = 0; i < 3; i++) {
+      const result = await runStream(h2);
+      assert.equal(JSON.parse(result.body.subarray(5).toString()).error.code, 'unauthenticated');
+    }
     assert.deepEqual(manager.accounts.map(a => a.status), ['active', 'active', 'active']);
+    assert.ok(manager.getStatus().accounts.every(a => !a.authSuspect));
   } finally {
     await closeAll(proxy.cursorH2, proxy, agent.server);
   }
@@ -586,7 +601,9 @@ const withinMs = (promise, ms) => Promise.race([
   new Promise(resolve => setTimeout(() => resolve('no answer'), ms).unref()),
 ]);
 
-test('two streams on one account both refused (401): the second moves on too, not only the one that parked it', async () => {
+// Both refusals left before the first acceptance (one flutter), so they are
+// one piece of evidence: suspect, not parked. (Before: parked.)
+test('two streams on one account both refused (401) at once: both move on, one piece of evidence', async () => {
   const held = [];
   const agent = await agentUpstream((call, stream) => {
     if (call.account !== 'a') return false;
@@ -604,17 +621,17 @@ test('two streams on one account both refused (401): the second moves on too, no
     assert.notEqual(results, 'no answer');
     assert.deepEqual(results.map(r => r.headers['x-served-by']), ['b', 'b']);
     assert.deepEqual(agent.calls.map(c => c.account).sort(), ['a', 'a', 'b', 'b']);
-    assert.deepEqual(manager.accounts.map(a => [a.name, a.status, a.errorReason ?? null]), [['a', 'error', 'auth-revoked'], ['b', 'active', null]]);
+    assert.deepEqual(manager.accounts.map(a => [a.name, a.status, a.errorReason ?? null]), [['a', 'active', null], ['b', 'active', null]]);
+    assert.ok(manager.getStatus().accounts[0].authSuspect);
   } finally {
     await closeAll(proxy.cursorH2, proxy, agent.server);
   }
 });
 
 // An agent upstream that briefly refuses everything while several streams are
-// live: each refusal is request-scoped evidence only, so no account is parked.
-// (audit atp8laz, 2026-11-29; more streams than accounts is the guard's known
-// timing gap, not covered here — see the forwardRequest twin in server-401.)
-for (const concurrent of [2, 4]) test(`every account refusing ${concurrent} concurrent streams parks no account`, async () => {
+// live: no stream was accepted, so nothing is evidence (audit atp8laz,
+// 2026-11-29: the old per-request guard parked the pool at 8 on 6).
+for (const concurrent of [2, 4, 8, 16]) test(`every account refusing ${concurrent} concurrent streams × 5 parks and suspects no account`, async () => {
   const agent = await agentUpstream((call, stream) => {
     setTimeout(() => {
       stream.respond({ ':status': 401, 'content-type': 'application/json' });
@@ -625,9 +642,36 @@ for (const concurrent of [2, 4]) test(`every account refusing ${concurrent} conc
   const names = ['a', 'b', 'c', 'd', 'e', 'f'];
   const { manager, proxy, h2 } = await cursorProxy(names.map(n => cursorAccount(n)), { agent: agent.url });
   try {
-    const results = await withinMs(Promise.all(Array.from({ length: concurrent }, (_, i) => runStream(h2, { parts: [`s${i}`] }))), 4_000);
-    assert.notEqual(results, 'no answer');
-    assert.deepEqual(manager.accounts.filter(a => a.status === 'error').map(a => a.name), [], 'no account parked');
+    for (let round = 0; round < 5; round++) {
+      const results = await withinMs(Promise.all(Array.from({ length: concurrent }, (_, i) => runStream(h2, { parts: [`s${i}`] }))), 4_000);
+      assert.notEqual(results, 'no answer');
+      assert.deepEqual(manager.accounts.filter(a => a.status === 'error').map(a => a.name), [], `round ${round}: no account parked`);
+      assert.ok(manager.getStatus().accounts.every(a => !a.authSuspect), `round ${round}: no account suspected`);
+    }
+  } finally {
+    await closeAll(proxy.cursorH2, proxy, agent.server);
+  }
+});
+
+test('a refused account on the h2 path: 8 concurrent streams in two waves park it and nobody else', async () => {
+  const agent = await agentUpstream((call, stream) => {
+    if (call.account !== 'a') return false;
+    setTimeout(() => {
+      stream.respond({ ':status': 401, 'content-type': 'application/json' });
+      stream.end('{"code":"unauthenticated","message":"revoked"}');
+    }, 10);
+    return true;
+  });
+  const { manager, proxy, h2 } = await cursorProxy(['a', 'b', 'c'].map(n => cursorAccount(n)), { agent: agent.url, maxConcurrent: 3 });
+  try {
+    for (let wave = 0; wave < 2; wave++) {
+      const results = await withinMs(Promise.all(Array.from({ length: 8 }, (_, i) => runStream(h2, { parts: [`w${wave}s${i}`] }))), 4_000);
+      assert.notEqual(results, 'no answer');
+      assert.ok(results.every(r => r.headers[':status'] === 200 && r.headers['x-served-by'] !== 'a'));
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    assert.deepEqual(manager.accounts.map(a => [a.name, a.status, a.errorReason ?? null]), [['a', 'error', 'auth-revoked'], ['b', 'active', null], ['c', 'active', null]]);
+    assert.ok(manager.getStatus().accounts.every(a => !a.authSuspect));
   } finally {
     await closeAll(proxy.cursorH2, proxy, agent.server);
   }
