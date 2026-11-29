@@ -111,6 +111,32 @@ test('not released: the pick at its cap spills overflow by the order; a model it
   assert.deepEqual(am.getStatus({ includeIdentity: true }).manualAccount, { name: 'a2', n: 3 });
 });
 
+test('another account at its cap or excluded for one request: a new request still goes to the pick (audit atp9041 #1)', async () => {
+  const am = measured(3, { cap: 1 });
+  am.useAccount('a2');
+  const first = await am.acquireAccount(null, 0, null, {});
+  const spill = await am.acquireAccount(null, 0, null, {});
+  assert.deepEqual([first.name, spill.name], ['a2', 'a0']);
+  am.releaseAccount(first); // a2 free again, a0 still holds the spilled request (capped)
+  const next = await am.acquireAccount(null, 0, null, {});
+  assert.equal(next.name, 'a2', 'the pick has a free slot: it serves, not the order');
+  am.releaseAccount(next); am.releaseAccount(spill);
+  // A per-request exclusion of another account (its non-exhaustion 429) does not divert from the pick.
+  assert.equal(am.getActiveAccount(new Set([am.accounts[0]])).name, 'a2');
+  assert.deepEqual(am.getStatus({ includeIdentity: true }).manualAccount, { name: 'a2', n: 3 });
+});
+
+test('a recovery rotation away from another account keeps the pick; away from the pick releases it (audit atp9041 #3)', () => {
+  const am = measured(3);
+  am.useAccount('a2');
+  const r = am.rotateActiveAccount(null, true, 'uuid-0');
+  assert.deepEqual([r.rotated, r.currentAccount], [true, 'a2']);
+  assert.deepEqual(am.getStatus({ includeIdentity: true }).manualAccount, { name: 'a2', n: 3 });
+  const lines = logsOf(() => am.rotateActiveAccount(null, true, 'uuid-2'));
+  assert.match(lines.join('\n'), /Manual account "a2" released: recovery rotation/);
+  assert.equal(am.getStatus({ includeIdentity: true }).manualAccount, null);
+});
+
 test('auto: released at once and the order picks; without a pick it says so; another pick moves it', () => {
   const am = measured(3);
   assert.equal(am.releaseManual(), null, 'nothing to release');

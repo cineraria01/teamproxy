@@ -88,6 +88,16 @@ test('normal mode: "s" uses the ↑/↓-selected account now (manual switchover)
   assert.equal(tui.mode, 'normal');
 });
 
+test('normal mode: "s" on the account already picked releases it — back to the automatic order (audit atp9041 #4)', async () => {
+  const { tui, am } = makeTUI(['a0', 'a1', 'a2']);
+  am.useAccount('a2');
+  tui.selAcct = am.accounts[2];
+  tui._keyNormal('s');
+  await settle();
+  assert.equal(am.manualAccount, null);
+  assert.match(tui.log.at(-1).msg, /Back to the automatic order \(released "a2"\)/);
+});
+
 test('normal mode: "s" takes the server\'s use path (the one POST /teamproxy/accounts/<n>/use takes)', async () => {
   const am = new AccountManager([{ name: 'a0', type: 'apikey', apiKey: 'k0' }, { name: 'a1', type: 'apikey', apiKey: 'k1' }], 0.98, 0, 5);
   const used = [];

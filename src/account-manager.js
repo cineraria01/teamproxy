@@ -291,7 +291,9 @@ export class AccountManager {
     // — this diverts only the overflow of one request; steady-state selection
     // still prefers the use-or-lose primary, keeping its prompt cache warm.
     // Returns null once every available account has been tried this request.
-    if (exclude && exclude.size) return this._selectBest(exclude, model);
+    // A manual pick still serves when only OTHER accounts are excluded or full
+    // (the exclude set also carries the capped accounts from _tryAcquire).
+    if (exclude && exclude.size) return this._manualFor(exclude, model) ?? this._selectBest(exclude, model);
 
     // A manual pick is the primary while it can serve; a model it cannot take
     // goes elsewhere for that request only (as for an automatic primary below).
@@ -381,7 +383,8 @@ export class AccountManager {
         if (!account.accountUuid) exclude.add(account);
       }
     }
-    const next = this._selectBest(exclude, model);
+    // Away from another account: a manual pick that can serve stays the target.
+    const next = this._manualFor(exclude, model) ?? this._selectBest(exclude, model);
     if (!next || next === failed) {
       return { rotated: false, reason: 'no-alternative-account' };
     }
@@ -2515,6 +2518,12 @@ export class AccountManager {
     }
     this.currentIndex = account.index;
     return account;
+  }
+
+  /** The pick for a request that excludes `exclude` (failover, capped accounts) and asks for `model`, else null. */
+  _manualFor(exclude, model = null) {
+    const account = this._manualNow();
+    return account && !exclude?.has(account) && this._isAvailable(account, model) ? account : null;
   }
 
   /** Drop the pick; `repick` lets the automatic order choose the primary at once. */

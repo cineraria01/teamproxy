@@ -796,6 +796,12 @@ export class TUI {
    * set with `o`.
    */
   async _doUse(account) {
+    // On the account already picked, s gives it back: the footer's 0, `<pool> use auto`.
+    if (this.am.manualView() === account) {
+      this.am.releaseManual();
+      this._addLog(`Back to the automatic order (released "${account.name}")`);
+      return;
+    }
     let verdict;
     try {
       verdict = await this.useAccount(account);
