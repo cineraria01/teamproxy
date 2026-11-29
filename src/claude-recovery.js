@@ -292,7 +292,7 @@ const CLAUDE_PERMISSION_OPTIONS = new Set([
   '--dangerously-skip-permissions', '--allow-dangerously-skip-permissions', '--permission-mode',
 ]);
 
-// The one rule for what a resume keeps of a launch (the automatic resume here and the cmux rescue): every option but
+// The one rule for what a resume keeps of a launch (the automatic resume here): every option but
 // the session selector and the permission options, never the positional prompt (it would run again). Claude Code
 // restores none of them on --resume (2026-11-10, v2.1.321: effort falls back to the saved per-model level, a
 // session without a reply yet reopens on the default model, `-p` would turn a headless run interactive).
@@ -599,8 +599,8 @@ function pidAlive(pid) {
 
 // One launcher watches a session at a time. A second launcher on the same session (two `--resume <ID>` runs) reads
 // the same transcript, so an error the first one's Claude wrote would make both resume and send `continue` twice.
-// The lock is an O_EXCL file holding its owner's pid and a token, like `claimSessionOnce`, but released when the
-// launcher ends; one whose pid is gone is taken over. Returns the release function, or null when another live
+// The lock is an O_EXCL file holding its owner's pid and a token, released when the launcher ends; one whose pid is
+// gone is taken over. Returns the release function, or null when another live
 // launcher holds it. A lock that cannot be written at all leaves the launch watched as before (no release).
 async function watchSessionAlone(transcriptRoot, sessionId) {
   const dir = `${transcriptRoot}.teamclaude-recovery-locks`;

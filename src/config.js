@@ -483,8 +483,6 @@ export function createDefaultConfig() {
     codexResetCreditsCooldownMs: 1800000,
     codexResetCreditsReserve: 0,
     codexResetCreditsTimeoutMs: 10000,
-    cmuxSessionRescue: false,
-    cmuxSessionRescueIntervalMs: 1000,
     // Hard caps that bound proxy memory under a request flood.
     overflowQueueMaxDepth: 256,        // max queued requests before 429
     maxRequestBytes: 33554432,         // 32 MiB max buffered request body, else 413
