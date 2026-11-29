@@ -439,8 +439,9 @@ test('Login expired rotates first and resumes the same session once', async t =>
             join(dir, `${sessionId}.jsonl`),
             `${authenticationRecord(cwd, 'Login expired · Please run /login')}\n`,
           );
+          // Claude exits after it wrote the record; a separate exit timer came first under load.
+          child.finish(9);
         }, 10);
-        setTimeout(() => child.finish(9), 80);
       } else {
         setTimeout(() => child.finish(0), 10);
       }
@@ -588,8 +589,8 @@ test('Login expired falls back to Codex when no Claude account remains', async t
           authenticationRecord(cwd, 'Login expired · Please run /login'),
         ];
         await writeFile(join(dir, `${sessionId}.jsonl`), `${records.join('\n')}\n`);
+        child.finish(9);
       }, 10);
-      setTimeout(() => child.finish(9), 80);
       return child;
     },
     launchCodex: async handoff => {
@@ -684,8 +685,8 @@ test('Login expired nested message is recovered but generic authentication_faile
                 join(dir, `${sessionId}.jsonl`),
                 `${authenticationRecord(cwd, scenario.message, scenario.nested)}\n`,
               );
+              child.finish(0);
             }, 10);
-            setTimeout(() => child.finish(0), 60);
           } else {
             setTimeout(() => child.finish(0), 10);
           }
@@ -799,6 +800,7 @@ test('Login expired recovery rejects repeated failures and disabled retry gates'
           });
           const selector = args.includes('--session-id') ? '--session-id' : '--resume';
           const sessionId = args[args.indexOf(selector) + 1];
+          const exitCode = spawns === 1 ? 9 : 17;
           if (spawns <= scenario.emitOnSpawns) {
             setTimeout(async () => {
               const dir = join(transcriptRoot, 'project');
@@ -807,9 +809,11 @@ test('Login expired recovery rejects repeated failures and disabled retry gates'
                 join(dir, `${sessionId}.jsonl`),
                 `${authenticationRecord(cwd, 'Login expired · Please run /login')}\n`,
               );
+              child.finish(exitCode);
             }, 10);
+          } else {
+            setTimeout(() => child.finish(exitCode), 60);
           }
-          setTimeout(() => child.finish(spawns === 1 ? 9 : 17), 60);
           return child;
         },
         launchCodex: async () => {
@@ -998,8 +1002,8 @@ test('Fable usage-credit rotation failure never restarts Claude on the same acco
         const dir = join(transcriptRoot, 'project');
         await mkdir(dir, { recursive: true });
         await writeFile(join(dir, `${sessionId}.jsonl`), `${usageCreditsRecord(cwd)}\n`);
+        child.finish(9);
       }, 10);
-      setTimeout(() => child.finish(9), 80);
       return child;
     },
     launchCodex: async () => {
@@ -1293,8 +1297,8 @@ test('usage recovery obeys claudeAutoResumeMaxRetries for 0, 1, and N', async t 
             const dir = join(transcriptRoot, 'project');
             await mkdir(dir, { recursive: true });
             await appendFile(join(dir, `${sessionId}.jsonl`), `${usageCreditsRecord(cwd)}\n`);
+            child.finish(9);
           }, 10);
-          setTimeout(() => child.finish(9), 80);
           return child;
         },
         launchCodex: async () => {
@@ -1344,8 +1348,8 @@ test('timeout recovery is UI-only within general retry budgets 0, 1, and N', asy
             const dir = join(transcriptRoot, 'project');
             await mkdir(dir, { recursive: true });
             await appendFile(join(dir, `${sessionId}.jsonl`), `${timeoutRecord(cwd)}\n`);
+            child.finish(9);
           }, 10);
-          setTimeout(() => child.finish(9), 80);
           return child;
         },
         launchCodex: async () => {
@@ -1392,9 +1396,13 @@ test('timeout followed by a later normal transcript write clears the stale event
         const transcript = join(dir, `${sessionId}.jsonl`);
         await mkdir(dir, { recursive: true });
         await writeFile(transcript, `${timeoutRecord(cwd)}\n`);
-        setTimeout(() => appendFile(transcript, `${normalAssistantRecord(cwd)}\n`), 20);
+        setTimeout(async () => {
+          await appendFile(transcript, `${normalAssistantRecord(cwd)}\n`);
+          // Exit only once the normal record is on disk (the old separate timer could come between the two
+          // records under load); the 90 ms after it are the old spacing, so the settle re-scan usually runs live.
+          setTimeout(() => child.finish(0), 90);
+        }, 20);
       }, 10);
-      setTimeout(() => child.finish(0), 120);
       return child;
     },
     launchCodex: async () => {
@@ -1478,11 +1486,13 @@ test('auto mode unavailable remains non-terminal while the child is alive', asyn
           const dir = join(transcriptRoot, 'project');
           await mkdir(dir, { recursive: true });
           await writeFile(join(dir, `${sessionId}.jsonl`), `${autoModeUnavailableRecord(cwd)}\n`);
+          // The child lives on past the record (the old spacing) and exits by itself; a separate 250 ms exit
+          // timer came before the record under load.
+          setTimeout(() => {
+            sequence.push('finish:1');
+            child.finish(9);
+          }, 240);
         }, 10);
-        setTimeout(() => {
-          sequence.push('finish:1');
-          child.finish(9);
-        }, 250);
       } else {
         setTimeout(() => child.finish(0), 10);
       }
@@ -1535,9 +1545,12 @@ test('auto mode unavailable resolved by normal read-only activity causes no laun
         const transcript = join(dir, `${sessionId}.jsonl`);
         await mkdir(dir, { recursive: true });
         await writeFile(transcript, `${autoModeUnavailableRecord(cwd)}\n`);
-        setTimeout(() => appendFile(transcript, `${normalAssistantRecord(cwd)}\n`), 30);
+        setTimeout(async () => {
+          await appendFile(transcript, `${normalAssistantRecord(cwd)}\n`);
+          // Exit only once the normal record is on disk; the 80 ms after it keep the child alive past it.
+          setTimeout(() => child.finish(0), 80);
+        }, 30);
       }, 10);
-      setTimeout(() => child.finish(0), 120);
       return child;
     },
     launchCodex: async () => {
@@ -1587,7 +1600,9 @@ test('tool denial followed by timeout performs only a UI-only timeout reopen', a
           await writeFile(transcript, `${autoModeUnavailableRecord(cwd)}\n`);
           setTimeout(() => appendFile(transcript, `${timeoutRecord(cwd)}\n`), 30);
         }, 10);
-        setTimeout(() => child.finish(9), 300);
+        // The launcher kills this Claude once it reads the timeout; its own exit is only the bound that turns a
+        // launcher that never acts into a failure (the old 300 ms exit could come before the records under load).
+        setTimeout(() => child.finish(9), WAIT_LIMIT_MS).unref();
       } else {
         setTimeout(() => child.finish(0), 10);
       }
@@ -1842,11 +1857,16 @@ test('model refusal fallback remains non-terminal and requires no launcher inter
             const transcript = join(dir, `${sessionId}.jsonl`);
             await mkdir(dir, { recursive: true });
             await writeFile(transcript, `${modelRefusalFallbackRecord(cwd)}\n`);
+            // Exit only after the last record is on disk; the time after it keeps the child alive past it.
             if (withNormalActivity) {
-              setTimeout(() => appendFile(transcript, `${normalAssistantRecord(cwd)}\n`), 30);
+              setTimeout(async () => {
+                await appendFile(transcript, `${normalAssistantRecord(cwd)}\n`);
+                setTimeout(() => child.finish(0), 80);
+              }, 30);
+            } else {
+              setTimeout(() => child.finish(9), 110);
             }
           }, 10);
-          setTimeout(() => child.finish(withNormalActivity ? 0 : 9), 120);
           return child;
         },
         launchCodex: async () => {
@@ -2021,9 +2041,13 @@ test('safeguard refusal followed by normal activity clears the stale terminal ev
         const transcript = join(dir, `${sessionId}.jsonl`);
         await mkdir(dir, { recursive: true });
         await writeFile(transcript, `${safeguardRefusalRecord(cwd)}\n`);
-        setTimeout(() => appendFile(transcript, `${normalAssistantRecord(cwd)}\n`), 30);
+        setTimeout(async () => {
+          await appendFile(transcript, `${normalAssistantRecord(cwd)}\n`);
+          // Exit only once the normal record is on disk (the old separate timer could come between the two
+          // records under load); the 80 ms after it are the old spacing, so the settle re-scan usually runs live.
+          setTimeout(() => child.finish(0), 80);
+        }, 30);
       }, 10);
-      setTimeout(() => child.finish(0), 120);
       return child;
     },
     launchCodex: async () => {
@@ -2089,8 +2113,8 @@ test('connection failure retries only refused requests and safely reopens reset 
                 : 'Unable to connect to API (ConnectionReset)',
             )}\n`,
           );
+          child.finish(9);
         }, 10);
-        setTimeout(() => child.finish(9), 80);
       } else {
         setTimeout(() => child.finish(0), 10);
       }
@@ -2165,8 +2189,8 @@ test('recovery relaunches keep the original --model and --effort in both forms',
                 : 'Unable to connect to API (ConnectionReset)',
             )}\n`,
           );
+          child.finish(9);
         }, 10);
-        setTimeout(() => child.finish(9), 80);
       } else {
         setTimeout(() => child.finish(0), 10);
       }
@@ -2212,8 +2236,8 @@ async function resumeOnceAfterConnectionRefused(t, claudeArgs, { log = () => {} 
           const dir = join(transcriptRoot, 'project');
           await mkdir(dir, { recursive: true });
           await appendFile(join(dir, `${sessionId}.jsonl`), `${connectionRefusedRecord(cwd)}\n`);
+          child.finish(9);
         }, 10);
-        setTimeout(() => child.finish(9), 80);
       } else {
         setTimeout(() => child.finish(0), 10);
       }
@@ -2275,7 +2299,9 @@ test('two launchers on one session: only the first watches it, so the session is
       if (name === 'A' && calls.A.length === 1) firstSpawnOfA();
       if (writesError && calls[name].length === 1) {
         setTimeout(() => appendFile(join(dir, `${sessionId}.jsonl`), `${connectionRefusedRecord(cwd)}\n`), 20);
-        setTimeout(() => child.finish(9), 150);
+        // A's launcher kills this Claude once it reads the error; its own exit is only the bound that turns a
+        // launcher that never acts into a failure (the old 150 ms exit could come before the record under load).
+        setTimeout(() => child.finish(9), WAIT_LIMIT_MS).unref();
       } else {
         setTimeout(() => child.finish(0), calls[name].length === 1 ? 300 : 10);
       }
@@ -2445,8 +2471,8 @@ test('persistent ConnectionRefused obeys the general 0, 1, and N retry budget', 
                 join(dir, `${sessionId}.jsonl`),
                 `${connectionRefusedRecord(cwd)}\n`,
               );
+              child.finish(9);
             }, 10);
-            setTimeout(() => child.finish(9), 60);
           } else {
             setTimeout(() => child.finish(0), 10);
           }
@@ -2513,8 +2539,9 @@ test('persistent ConnectionReset obeys the shared ambiguous 0, 1, and N reopen b
                 join(dir, `${sessionId}.jsonl`),
                 `${connectionRefusedRecord(cwd, 'Unable to connect to API (ConnectionReset)')}\n`,
               );
+              // Claude exits after it wrote the record; a separate 60 ms exit came first under load (calls 1 !== 3).
+              child.finish(9);
             }, 10);
-            setTimeout(() => child.finish(9), 60);
           } else {
             setTimeout(() => child.finish(0), 10);
           }
@@ -2578,8 +2605,8 @@ test('ambiguous-dispatch and ConnectionReset consume one shared reopen budget', 
             ? ambiguousDispatchRecord(cwd)
             : connectionRefusedRecord(cwd, 'Unable to connect to API (ConnectionReset)');
           await appendFile(join(dir, `${sessionId}.jsonl`), `${record}\n`);
+          child.finish(9);
         }, 10);
-        setTimeout(() => child.finish(9), 60);
       } else {
         setTimeout(() => child.finish(0), 10);
       }
@@ -2717,8 +2744,8 @@ test('ambiguous post-dispatch 502 reopens the session once without repeating the
             join(dir, `${sessionId}.jsonl`),
             `${ambiguousDispatchRecord(cwd)}\n`,
           );
+          child.finish(9);
         }, 10);
-        setTimeout(() => child.finish(9), 80);
       } else {
         setTimeout(() => child.finish(0), 10);
       }
@@ -2784,8 +2811,8 @@ test('persistent ambiguous-dispatch 502 does not exceed its dedicated automatic-
             join(dir, `${sessionId}.jsonl`),
             `${ambiguousDispatchRecord(cwd)}\n`,
           );
+          child.finish(9);
         }, 10);
-        setTimeout(() => child.finish(9), 80);
       } else {
         setTimeout(() => child.finish(0), 10);
       }
@@ -2840,8 +2867,8 @@ test('ambiguous-dispatch 502 already followed by normal conversation is not resu
             join(dir, `${sessionId}.jsonl`),
             `${ambiguousDispatchRecord(cwd)}\n${normalAssistantRecord(cwd)}\n`,
           );
+          child.finish(0);
         }, 10);
-        setTimeout(() => child.finish(0), 80);
       } else {
         setTimeout(() => child.finish(0), 10);
       }
@@ -2889,14 +2916,24 @@ test('ambiguous-dispatch 502 resolved by a later transcript write is not resumed
         const sessionId = args[args.indexOf('--session-id') + 1];
         const dir = join(transcriptRoot, 'project');
         const transcriptPath = join(dir, `${sessionId}.jsonl`);
-        setTimeout(async () => {
+        // The old timers (10, 70, 200 ms) stay, but each step also waits for the one before it: under load the
+        // 70 ms write could come before the error record (or before its folder) and the 200 ms exit between the
+        // two records. Counting the 60 ms gap from the error write instead would push the normal record toward
+        // the end of the launcher's settle window.
+        const errorWritten = new Promise(resolve => setTimeout(async () => {
           await mkdir(dir, { recursive: true });
           await appendFile(transcriptPath, `${ambiguousDispatchRecord(cwd)}\n`);
-        }, 10);
-        setTimeout(async () => {
+          resolve();
+        }, 10));
+        const normalWritten = new Promise(resolve => setTimeout(async () => {
+          await errorWritten;
           await appendFile(transcriptPath, `${normalAssistantRecord(cwd)}\n`);
-        }, 70);
-        setTimeout(() => child.finish(0), 200);
+          resolve();
+        }, 70));
+        setTimeout(async () => {
+          await normalWritten;
+          child.finish(0);
+        }, 200);
       } else {
         setTimeout(() => child.finish(0), 150);
       }
@@ -3002,8 +3039,8 @@ test('overloaded terminal error with general quota remaining resumes the same se
           const dir = join(transcriptRoot, 'project');
           await mkdir(dir, { recursive: true });
           await writeFile(join(dir, `${sessionId}.jsonl`), `${overloadedRecord(cwd)}\n`);
+          child.finish(9);
         }, 10);
-        setTimeout(() => child.finish(9), 80);
       } else {
         setTimeout(() => child.finish(0), 10);
       }
@@ -3087,8 +3124,8 @@ test('exhausted general Claude fleet creates one sanitized handoff and launches 
           timeoutRecord(cwd),
         ];
         await writeFile(join(dir, `${sessionId}.jsonl`), `${records.join('\n')}\n`);
+        child.finish(9);
       }, 10);
-      setTimeout(() => child.finish(9), 80);
       return child;
     },
     launchCodex: async handoff => {
@@ -3148,8 +3185,8 @@ test('overloaded terminal error with exhausted general quota hands off once', as
           overloadedRecord(cwd),
         ];
         await writeFile(join(dir, `${sessionId}.jsonl`), `${records.join('\n')}\n`);
+        child.finish(9);
       }, 10);
-      setTimeout(() => child.finish(9), 80);
       return child;
     },
     launchCodex: async () => {
@@ -3229,8 +3266,8 @@ test('ambiguous Claude session selectors never monitor or recover another sessio
               transcriptPath,
               `${JSON.stringify({ type: 'user', cwd })}\n${timeoutRecord(cwd)}\n`,
             );
+            child.finish(0);
           }, 10);
-          setTimeout(() => child.finish(0), 40);
           return child;
         },
         launchCodex: async () => {
