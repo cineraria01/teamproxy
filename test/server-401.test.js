@@ -26,8 +26,10 @@ function closeServer(server) {
 // The cancelled account always answers 401. With `healthy`, a second account
 // accepts, so the 401 evidence rule parks the cancelled account on the second
 // independent request (requests repeat until it was dispatched twice);
-// without it nothing ever accepts and nothing is parked.
-async function codexCancellation401({ endsAt, healthy = true }) {
+// without it nothing ever accepts and nothing is parked — except a declared
+// cancellation date that has passed, which is evidence on its own.
+// `declared: false` gives the account no cancellation metadata at all.
+async function codexCancellation401({ endsAt, healthy = true, declared = true }) {
   let cancelledHits = 0;
   const upstream = http.createServer((req, res) => {
     if (String(req.headers.authorization).includes('healthy-token')) {
@@ -46,9 +48,11 @@ async function codexCancellation401({ endsAt, healthy = true }) {
     const am = new AccountManager([{
       name: 'cancelled', provider: 'codex', type: 'oauth', accessToken: 'codex-token',
       expiresAt: now + 3_600_000, priority: 0,
-      subscriptionCancellation: {
-        status: 'scheduled', recordedAt: new Date(now - 3_600_000).toISOString(), endsAt,
-      },
+      ...(declared ? {
+        subscriptionCancellation: {
+          status: 'scheduled', recordedAt: new Date(now - 3_600_000).toISOString(), endsAt,
+        },
+      } : {}),
     }, ...(healthy ? [{
       name: 'healthy', provider: 'codex', type: 'oauth', accessToken: 'healthy-token', expiresAt: now + 3_600_000, priority: 1,
     }] : [])], 0.98);
@@ -670,11 +674,14 @@ test('Codex 401 before a declared subscription end remains an authentication err
   assert.deepEqual(result.persisted, [], 'ordinary auth failures do not rewrite cancellation metadata');
 });
 
+// A declared end date that has passed is evidence on its own: the first 401
+// after it (refresh included) infers subscription-ended, with or without an
+// account that accepts the request.
 test('Codex 401 after a declared subscription end persists subscription-ended', async () => {
   const result = await codexCancellation401({ endsAt: new Date(Date.now() - 1).toISOString() });
 
   assert.equal(result.responseStatus, 200);
-  assert.equal(result.cancelledHits, 2);
+  assert.equal(result.cancelledHits, 1, 'the first refusal after the declared date');
   assert.equal(result.account.status, 'error');
   assert.equal(result.account.errorReason, 'subscription-ended');
   assert.equal(result.account.subscriptionCancellation.status, 'ended');
@@ -690,13 +697,28 @@ test('Codex 401 on a cancellation with no known date persists subscription-ended
   assert.equal(result.account.subscriptionCancellation.status, 'ended');
 });
 
-test('Codex 401 on a one-account pool: no other account accepts, so nothing is parked or inferred', async () => {
+test('a one-account Codex pool with no declared cancellation date never infers subscription-ended from request 401s', async () => {
+  for (const declared of [false, true]) { // no cancellation at all / a cancellation whose date is unknown
+    const result = await codexCancellation401({ endsAt: null, healthy: false, declared });
+
+    assert.equal(result.responseStatus, 401);
+    assert.equal(result.account.status, 'active', `declared ${declared}`);
+    assert.equal(result.account.errorReason ?? null, null);
+    assert.equal(result.account.subscriptionCancellation?.status, declared ? 'scheduled' : undefined);
+    assert.deepEqual(result.persisted, []);
+  }
+});
+
+test('a one-account Codex pool past its declared cancellation date infers subscription-ended on the first 401', async () => {
   const result = await codexCancellation401({ endsAt: new Date(Date.now() - 1).toISOString(), healthy: false });
 
   assert.equal(result.responseStatus, 401);
-  assert.equal(result.account.status, 'active');
-  assert.equal(result.account.subscriptionCancellation.status, 'scheduled');
-  assert.deepEqual(result.persisted, []);
+  assert.equal(result.cancelledHits, 1);
+  assert.equal(result.account.status, 'error');
+  assert.equal(result.account.errorReason, 'subscription-ended');
+  assert.equal(result.account.subscriptionCancellation.status, 'ended');
+  assert.equal(result.persisted.length, 1);
+  assert.equal(result.persisted[0].evidence, 'auth-failure-after-cancellation');
 });
 
 for (const refreshStatus of [401, 400]) {

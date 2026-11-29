@@ -276,3 +276,87 @@ test('a 50% random 401 flutter over 500 requests never empties the pool, and the
     s.close();
   }
 });
+
+// Follow-up (audit atp8nzm, low 1): a one-account pool cannot collect evidence,
+// so a dead credential used to cost a forced refresh (rotation + config write)
+// and two upstream 401s on EVERY request. A forced refresh that succeeded and
+// was still refused is not tried again on that account until it accepts a
+// request or its credential is replaced.
+test('a one-account pool with a dead credential: 20 refusals cost one forced refresh, re-armed by an acceptance or new tokens', async () => {
+  let refreshes = 0;
+  const tokens = http.createServer(async (req, res) => {
+    for await (const c of req) void c;
+    refreshes++;
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ access_token: `tok-solo-r${refreshes}`, refresh_token: `rt-${refreshes}`, expires_in: 3600 }));
+  });
+  const tokenPort = await listen(tokens);
+  const am = new AccountManager([
+    { name: 'solo', type: 'oauth', accessToken: 'tok-solo', refreshToken: 'rt-0', expiresAt: Date.now() + 3600_000 },
+  ], 0.98);
+  am.updateQuota(am.accounts[0], MEASURED, { status: 200 });
+  am.anthropicTokenUrl = `http://127.0.0.1:${tokenPort}/token`;
+  let acceptNext = false;
+  const s = await setup(['solo'], (_n, _req, res) => {
+    if (acceptNext) { acceptNext = false; return accept(res); }
+    refuse(res);
+  }, { am });
+  try {
+    for (let i = 0; i < 20; i++) assert.equal(await s.send(), 401, `request ${i}`);
+    assert.equal(refreshes, 1, 'one forced refresh for the whole streak');
+    assert.equal(s.seen.length, 21, 'two upstream calls on the first request, one on each later one');
+    assert.deepEqual(parked(s.am), []);
+    acceptNext = true;
+    assert.equal(await s.send(), 200, 'the credential is accepted again');
+    assert.equal(await s.send(), 401);
+    assert.equal(refreshes, 2, 'an acceptance re-arms the forced refresh');
+    assert.equal(await s.send(), 401);
+    assert.equal(refreshes, 2);
+    s.am.updateAccountTokens(0, { accessToken: 'tok-solo-new', refreshToken: 'rt-new', expiresAt: Date.now() + 3600_000 }, false);
+    assert.equal(await s.send(), 401);
+    assert.equal(refreshes, 3, 'new credentials re-arm it too');
+  } finally {
+    s.close();
+    tokens.close(); tokens.closeAllConnections();
+  }
+});
+
+// Follow-up (audit atp8nzm, low 2): the suspicion is about the credential, so
+// any acceptance of it by the same backend clears it — not only a 2xx to a
+// proxied request. Otherwise a rarely used account kept it for days and one
+// unrelated later flutter parked it.
+test('a suspect cleared by its own known probe 2xx is not parked by one later piece of evidence', async () => {
+  let aRefusals = 1;
+  const s = await setup(['a', 'b'], (name, _req, res) => {
+    if (name === 'a' && aRefusals > 0) { aRefusals--; return refuse(res); }
+    accept(res);
+  }, { config: { activeWarmup: true, warmupIntervalMs: 0 } });
+  try {
+    assert.equal(await s.send(), 200); // b accepts and commits the probe template
+    assert.deepEqual(suspects(s.am), ['a']);
+    const result = await s.proxy.refreshQuotaAll();
+    assert.ok(result.targets >= 1, 'the forced re-measure probed');
+    assert.deepEqual(suspects(s.am), [], 'the probe 2xx on a clears the suspicion');
+    aRefusals = 1;
+    assert.equal(await s.send(), 200);
+    assert.deepEqual(parked(s.am), [], 'one later piece only suspects again');
+    assert.deepEqual(suspects(s.am), ['a']);
+  } finally {
+    s.close();
+  }
+});
+
+test('a Codex usage poll success or completed inference (markAccountSuccess) clears the suspicion', () => {
+  const am = new AccountManager(['a', 'b'].map(name => ({
+    name, provider: 'codex', type: 'oauth', accessToken: `tok-${name}`, expiresAt: Date.now() + 3600_000,
+  })), 0.98);
+  const [a, b] = am.accounts;
+  const t0 = Date.now();
+  am.noteAuthAccepted(b, new Map([[a, t0]]), t0 + 1);
+  assert.ok(am.getStatus().accounts[0].authSuspect);
+  am.markAccountSuccess(a, t0 + 2);
+  assert.equal(am.getStatus().accounts[0].authSuspect, null, 'cleared by the success');
+  am.noteAuthAccepted(b, new Map([[a, t0 + 3]]), t0 + 4);
+  assert.equal(a.status, 'active', 'the next piece only suspects again');
+  assert.ok(am.getStatus().accounts[0].authSuspect);
+});

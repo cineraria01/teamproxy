@@ -3,7 +3,7 @@
 Status: implemented (rewritten 2026-11-29; the first version, the per-request
 cascade guard, is kept under "Background")
 Area: `src/account-manager.js` (`noteAuthAccepted`, `noteAuthUnaccepted`,
-`clearAuthPark`), `src/server.js` (`forwardRequest` 401/2xx, `handleCursorStream`,
+`clearAuthPark`, `clearAuthDoubt`, `endIfCancellationPassed`), `src/server.js` (`forwardRequest` 401/2xx, `handleCursorStream`,
 `recheckSubscriptionDisabled` + `warmupAccount`)
 Tests: `test/server-401-storm.test.js`, `test/server-401.test.js`,
 `test/server-cursor.test.js`, `test/token-refresh.test.js`
@@ -25,8 +25,11 @@ control experiment.
    parked (its forced refresh just failed: the token endpoint's own verdict,
    `refresh-failed`) is no refuser.
 2. **Suspect, then park.** The first piece marks the account suspect
-   (`_authSuspectAt` = when R was accepted; it stays in rotation). Its own next
-   2xx clears the suspicion. A second piece parks it (`markAuthenticationError`,
+   (`_authSuspectAt` = when R was accepted; it stays in rotation). Any
+   acceptance of its credential clears the suspicion (`clearAuthDoubt`, one
+   copy): its own next 2xx, a Codex usage-poll success or completed inference
+   (`markAccountSuccess`), any probe 2xx, or new credentials
+   (`updateAccountTokens`). A second piece parks it (`markAuthenticationError`,
    `auth-revoked`, same healing rules as before) only when that 401 attempt was
    **dispatched after** the suspicion — two requests in flight during one
    flutter are one piece, not two (the same "dispatched before" fence as the
@@ -55,10 +58,21 @@ control experiment.
 Kept from before: the same-account forced refresh, the per-request exclusion
 `ctx.auth401` and both "everyone failed auth" checks (a request nobody
 authenticates surfaces its 401 at once instead of sitting out a continuity
-wait), refresh-failed parks, the Codex usage-poll watchdog, and the
-`subscription-ended` inference — it rides `markAuthenticationError`, so it now
-happens at the park (the second piece), and a one-account Codex pool never
-infers it from request 401s (nothing else ever accepts there).
+wait; the HTTP/1.1 and cursor h2 paths share the predicate `failedAuthFor`),
+refresh-failed parks, the Codex usage-poll watchdog, and the
+`subscription-ended` inference. That inference rides `markAuthenticationError`:
+with an operator-declared cancellation date that has **passed**, the first 401
+that survives the refresh is evidence on its own (`endIfCancellationPassed`,
+no acceptance elsewhere needed, a one-account pool included); with an unknown
+date it happens at the park (the second piece), so a one-account Codex pool
+never infers it from request 401s.
+
+Forced refresh, once per dead credential: when a forced refresh produced a new
+token and that token was refused too, the account gets no further forced
+refresh on its 401s (`_refreshUnhelpful`) until its credential is accepted or
+replaced (`clearAuthDoubt`). A one-account pool with a dead credential then
+pays one token rotation for the whole streak and one upstream 401 per request.
+A refresh that changed nothing (failed without parking) does not set it.
 
 Removed: the park at the 401 moment, the `_authParkSeq` ownership stamp and
 rollback, `ctx.authParked`, `ctx.authCascade`, `AUTH_401_CASCADE_THRESHOLD`,
@@ -93,7 +107,8 @@ Random 50% 401 whatever the account, 500 requests (10 at a time), 6 accounts:
 | after, recheck off | 312/500 | 5/6 | 1 | 5 (until restart) |
 
 A genuinely refused account (401 every time, others 200) is parked after two
-wasted round trips (plus the forced refresh and retry on each for OAuth), also
+wasted round trips (plus, for OAuth, the forced refresh and retry on the first;
+the second skips it when that refresh produced a token that was refused), also
 with 8 concurrent requests (the first wave's attempts all left before the
 suspicion: one piece).
 
@@ -105,7 +120,9 @@ of this rewrite and shaped rules 1 (every refuser) and 3–4.
 1. **Upstream-wide 401, any concurrency** (the 2026-09-05 incident, audit
    atp8laz): no request is accepted → no evidence → nobody parked. Closed.
 2. **Flutter tail**: A refuses R1, B accepts → suspect. R2's A attempt left
-   before that → not counted. A's next 2xx clears. Closed.
+   before that → not counted. A's next 2xx clears — or, on an account that
+   carries little traffic, its next probe 2xx / Codex usage-poll success, so
+   a suspicion does not wait days for an unrelated second flutter. Closed.
 3. **Partial flutter** (a random share of requests 401s whatever the account,
    or accounts recover at different times): pieces pile up on healthy accounts
    and some are parked. Rule 3 keeps one account serving; rule 4 returns every
@@ -125,9 +142,12 @@ of this rewrite and shaped rules 1 (every refuser) and 3–4.
    use): those accounts may be parked after two such requests with no own 2xx
    in between; the recheck's known probe returns them, so at worst two wasted
    round trips per recheck interval. Accepted.
-8. **One-account pool**: nothing else can accept → never parked; each request
-   still pays the forced refresh + retry and gets 401 at once; one log line per
-   streak. Accepted (parking it would only replace the 401 with "no account").
+8. **One-account pool**: nothing else can accept → never parked; the first
+   request pays the forced refresh + retry, every later one a single upstream
+   401 (no forced refresh until the credential is accepted or replaced); one
+   log line per streak. A Codex account past its declared cancellation date is
+   marked `subscription-ended` at its first 401. Accepted (parking it would
+   only replace the 401 with "no account").
 9. **Slow 401** arriving after another request was accepted: judged by its
    dispatch time, not its arrival. Closed.
 10. **Codex serves from one account at a time** and stays on the account that
@@ -143,6 +163,9 @@ of this rewrite and shaped rules 1 (every refuser) and 3–4.
   probe, so rule 4 does not apply: a sustained partial flutter can shrink a
   multi-account non-Anthropic pool to one account (rule 3), and a wrong park
   there heals as before (re-import, restart; Codex keeps its own poll rules).
+  A suspicion carries no expiry: on agy, grok and cursor (no usage-poll
+  success clears it, no probe) it lasts until the account's own next 2xx, so
+  two unrelated flutters far apart can still park a rarely used account there.
 - `subscriptionRecheckIntervalMs: 0` or `activeWarmup: false` turns rule 4 off
   for Anthropic too (the third row of the flutter table).
 - Rule 4 needs a committed probe template (the first accepted request, or the

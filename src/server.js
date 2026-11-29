@@ -1943,6 +1943,9 @@ export function createProxyServer(accountManager, config, hooks = {}) {
         accountManager.setSubscriptionDisabled(account, false);
         delete account._subscriptionRecheckAt;
       }
+      // Any probe 2xx is the backend accepting this credential: it clears a 401
+      // suspicion (and the forced-refresh skip) like a proxied 2xx would.
+      if (res.ok) accountManager.clearAuthDoubt(account, 'answered a probe');
       if (res.ok && accountManager.accounts[account.index] === account && accountManager.clearAuthPark(account)) {
         console.log(`[TeamClaude] Auth recheck succeeded for "${account.name}" — returning account to rotation`);
         delete account._subscriptionRecheckAt;
@@ -3120,7 +3123,9 @@ export function createProxyServer(accountManager, config, hooks = {}) {
         // removeAccount() re-index, so a release/exclude can't target the wrong account.
         // auth401 = account → dispatch time of each attempt that answered 401 after
         // its refresh chance (per-request exclusion + the 401 evidence rule's input).
-        const ctx = { account: null, status: null, model: null, provider, authRetried: new Set(), auth401: new Map(), tried429: new Set(), tried5xx: new Set(), triedCapacity: new Set(), overloadRetries: 0, capacityWaits: 0, held: null, queueTimeoutMs, abortSignal: null, affinityKey: sessionAffinity ? (agySessionKey ? agyAffinityObject(agySessionKey) : req.socket) : null, preferredAccountUuid: recoveryAccountUuid, sawModelWeekly: false, byok: byokMatch != null, continuity, continuityDeadlineAt: null, failedFast: false, last429: null, modelFallbacks: config.modelFallbacks || null, fallbackQueue: undefined, streamRecovery, maxResponseBytes, reserveResponseBytes, releaseReservedResponseBytes, reserveAuxiliaryResponseBytes, releaseAuxiliaryResponseBytes, reserveLogResponseBytes, releaseLogResponseBytes, registerIdleLogReservation, upstreamResponseTimeoutMs, streamIdleTimeoutMs, streamTotalTimeoutMs, subscriptionRecheckIntervalMs, resetCredits: resetCreditController, resetCreditAttempts: 0, resetCreditRetried: new Set(), resetCreditBackstopYielded: false, agyExhausted, allowNoAccounts: config.proxy?.allowNoAccounts === true };
+        // authRetried = account → the token its forced refresh produced (null when
+        // the refresh changed nothing).
+        const ctx = { account: null, status: null, model: null, provider, authRetried: new Map(), auth401: new Map(), tried429: new Set(), tried5xx: new Set(), triedCapacity: new Set(), overloadRetries: 0, capacityWaits: 0, held: null, queueTimeoutMs, abortSignal: null, affinityKey: sessionAffinity ? (agySessionKey ? agyAffinityObject(agySessionKey) : req.socket) : null, preferredAccountUuid: recoveryAccountUuid, sawModelWeekly: false, byok: byokMatch != null, continuity, continuityDeadlineAt: null, failedFast: false, last429: null, modelFallbacks: config.modelFallbacks || null, fallbackQueue: undefined, streamRecovery, maxResponseBytes, reserveResponseBytes, releaseReservedResponseBytes, reserveAuxiliaryResponseBytes, releaseAuxiliaryResponseBytes, reserveLogResponseBytes, releaseLogResponseBytes, registerIdleLogReservation, upstreamResponseTimeoutMs, streamIdleTimeoutMs, streamTotalTimeoutMs, subscriptionRecheckIntervalMs, resetCredits: resetCreditController, resetCreditAttempts: 0, resetCreditRetried: new Set(), resetCreditBackstopYielded: false, agyExhausted, allowNoAccounts: config.proxy?.allowNoAccounts === true };
         if (provider === 'cursor') ctx.cursorAgentUpstream = cursorAgentUpstream;
         try {
           if (isStatusRequest) {
@@ -4579,23 +4584,28 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
         if (ctx.subscriptionRecheckIntervalMs > 0) parked._subscriptionRecheckAt = Date.now() + ctx.subscriptionRecheckIntervalMs;
       }
     }
-    // 401 = auth failure (stale or revoked token). For OAuth, attempt one
-    // forced token refresh and retry the same account (the token may be stale
-    // but still refreshable). If that doesn't fix it — refresh fails, the token
-    // is revoked, or it's an API-key account — mark the account 'error' so it's
-    // excluded from BOTH selection and warm-up, then switch to another account.
-    // Without this, warm-up would keep routing client traffic to a revoked
-    // account (it stays unmeasured/active), yielding repeated 401s.
+    // 401 = auth failure: one forced token refresh and a retry on the same
+    // OAuth account, then the 401 evidence rule below (nobody parked here).
     if (upstreamRes.status === 401) {
       await upstreamRes.body?.cancel();
 
+      // A forced refresh that produced a new token which was refused as well
+      // is not tried again on this account until its credential is accepted or
+      // replaced (clearAuthDoubt): a one-account pool with a dead credential
+      // would otherwise pay a token rotation and two 401s on every request.
+      if (ctx.authRetried.get(account) === account.credential && !account._refreshUnhelpful) {
+        account._refreshUnhelpful = true;
+        console.log(`[TeamClaude] "${account.name}" refused its freshly refreshed token too — no forced refresh on its 401s until it is accepted or gets new credentials`);
+      }
       if (account.type === 'oauth' && account.refreshToken
-          && !ctx.authRetried.has(account)
+          && !ctx.authRetried.has(account) && !account._refreshUnhelpful
           && retryCount < maxRetries && !res.destroyed) {
-        ctx.authRetried.add(account);
+        ctx.authRetried.set(account, null);
         console.log(`[TeamClaude] 401 on "${account.name}" — forcing token refresh and retrying`);
+        const before = account.credential;
         await raceAbort(accountManager.ensureTokenFresh(account, true), ctx.abortSignal);
         if (res.destroyed || ctx.abortSignal?.aborted) return; // client gone during refresh
+        if (account.credential !== before) ctx.authRetried.set(account, account.credential);
         // ensureTokenFresh only marks 'error' for an expired token; a successful
         // (or non-fatal) refresh leaves status intact → retry the same account.
         if (account.status !== 'error') {
@@ -4617,7 +4627,11 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
       // it (noteAuthAccepted, at that 2xx). An account that arrives here
       // already parked (its forced refresh just failed: the token endpoint's
       // own verdict) is not a refuser — its 'error' status already excludes it.
-      if (account.status !== 'error') ctx.auth401.set(account, dispatchedAt);
+      // A Codex account past its declared cancellation date needs no other
+      // account's acceptance: the date is the evidence (subscription-ended).
+      if (account.status !== 'error' && !accountManager.endIfCancellationPassed(account)) {
+        ctx.auth401.set(account, dispatchedAt);
+      }
       console.log(`[TeamClaude] 401 on "${account.name}" — switching (judged when the request is accepted elsewhere)`);
       await accountManager.waitForAccountFlag(account).catch(err => {
         console.error(`[TeamClaude] Failed to persist subscription state for "${account.name}": ${err.message}`);
