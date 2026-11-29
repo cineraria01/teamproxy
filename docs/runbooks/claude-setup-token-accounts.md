@@ -1,7 +1,6 @@
 # Claude 계정을 장기 토큰(`claude setup-token`)으로 운영하기
 
-2026-10-07부터 오너가 관리하는 모든 머신(로컬 맥과 서버 5대)과
-UUP 상담 초안 워커의 Claude 풀은 같은 장기 토큰 5개(`lt-1`~`lt-5`)를 쓴다. 넣는 절차·스크립트는
+2026-10-07부터 오너가 관리하는 모든 머신의 Claude 풀은 같은 장기 토큰 묶음(`lt-1`, `lt-2`, …)을 쓴다. 넣는 절차·스크립트는
 이 포크의 `docs/install/INSTALL-ALL.md` §2-1이 정본이고(2026-10-10 옛 `cineraria01/teamcodex`에서 옮김), 이 문서는 프록시가 그 계정을 어떻게
 다루는지를 적는다.
 
@@ -29,7 +28,9 @@ refresh 토큰이 없어 이 만료가 없다(약 1년).
 
 ## 반영과 확인
 
-- 계정 교체 후 무중단 반영: `kill -HUP $(python3 -c 'import json,os;print(json.load(open(os.path.expanduser("~/.config/teamclaude.server.json")))["workerPid"])')`.
+- `teamclaude import|login|enable|disable|priority|remove`는 실행 중인 서버에 바로 반영한다(워커 SIGHUP 또는
+  `POST /teamclaude/accounts/sync`, 성공하면 `Applied to the running server without restarting active connections.`).
+  설정 파일을 손으로 고쳤을 때의 무중단 반영: `kill -HUP $(python3 -c 'import json,os;print(json.load(open(os.path.expanduser("~/.config/teamclaude.server.json")))["workerPid"])')`.
   `workerPid`가 없는 설치본(karpeleslab)은 서비스 재시작.
 - 확인: `/teamclaude/status`(헤더 `x-api-key` = 설정의 `proxy.apiKey`)에서 `lt-*`가 `active`.
 - ⚠ Claude Code 세션 안에서 `teamclaude import|disable|remove|status --json`이 설정을 쓴 뒤

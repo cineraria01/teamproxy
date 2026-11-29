@@ -1,5 +1,11 @@
 # TeamCodex launchd bootout recovery runbook
 
+> 2026-11 현재 방법: launchd 라벨은 `com.local.teamcodex`이고, plist는 `teamproxy-hc-server teamcodex`를 불러 서버를 Herdr hc 터미널
+> `teamcodex-proxy`에서 돌린다. 재시작은 `hc kill teamcodex-proxy`(감시 스크립트가 새로 띄움) 또는 `teamcodex restart`(감독을 거침) —
+> `launchctl kickstart -k`는 감시 스크립트만 다시 띄우고 프록시는 재시작하지 않는다. 작업이 도메인에서 빠졌으면
+> `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.local.teamcodex.plist`. 판 확인은 `x-teamcodex-source-hash` 헤더와
+> 설치본의 `.teamproxy-commit`, 갱신은 `teamcodex update`. 아래의 `com.qjc.teamcodex` 라벨·kickstart·guard·deployer 절차는 옛 기록이다.
+
 ## Summary
 
 The production TeamCodex proxy runs as the launchd service `com.qjc.teamcodex`

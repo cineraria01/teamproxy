@@ -1,5 +1,11 @@
 # Codex provider and exact-session recovery runbook
 
+> 2026-11 현재 이 운영 환경(Herdr)에서는 쓰지 않는다 — cmux 화면에서 세션을 읽던 코드는 2026-11-29에 지웠다. 지금은 ID를 주는
+> `teamcodex resume <ID>`만 된다(ID 없는 `teamcodex resume`은 「세션 ID가 필요합니다 — teamcodex resume <ID>」로 종료 1, 최근 세션 고르기 없음).
+> 비정상 종료 뒤 자동 재개는 `resume <ID>`로 띄웠고 프록시의 복구 영수증이 같은 ID일 때 한 번뿐이다. 502 감시기·runtime deployer도 지웠다.
+> 명령은 `teamcodex <cmd>`로 쓴다(아래 `teamcodex codex …`는 옛 표기). 프록시 재시작은 `hc kill teamcodex-proxy` 또는 `teamcodex restart`,
+> 갱신은 `teamcodex update`다 — 아래 `com.qjc.*` launchd 라벨·`kickstart -k`는 옛 기록이다.
+>
 > 2026-11-13 tmux 제거: teamproxy는 tmux를 더 쓰지 않는다(하단 줄은 Herdr 분할 창·hc 터미널, 맥 상시 실행은 launchd + hc 터미널 `<풀>-proxy`). 아래의 tmux 이야기는 그때의 기록이다.
 
 ## Summary
@@ -37,6 +43,10 @@ The recovery has two independent layers:
    the current supervisor health logic is actually loaded.
 2. Continuation: when the Codex child exits, reopen the same saved session once
    under the safety rules below.
+
+> 2026-11-29 도구 삭제 — 기록으로만 남김. 여기서부터 이 절 끝(sc19 증거 문단)까지는 저장소 밖 502 감시기
+> `codex_502_watchdog.py`(`com.qjc.codex-502-watchdog`)와 proxy guard 이야기다. 감시기는 cmux 화면을 읽었고, 원격 qjc-agent·SSH 확인은
+> 2026-11-13에 이미 뺐다. 지금은 아래 진단 명령을 돌리지 않는다.
 
 There is also a final TUI recovery watchdog for allowlisted transient failures that
 leave Codex alive at an empty prompt: the exact post-dispatch no-replay 502,
@@ -180,8 +190,8 @@ When a selected ChatGPT OAuth account returns the exact completed response
 ```
 
 TeamCodex quarantines only that account/model pair for 30 minutes and returns
-that exact 400 without replaying the POST. An already displayed exact error is
-handled by the existing watchdog as one new continuation turn. Each new turn
+that exact 400 without replaying the POST. Each new turn (the user sends the
+next message; the 502 watchdog that used to send it was deleted 2026-11-29)
 uses the next eligible OAuth account. Once any live OAuth quarantine exists for
 the requested model, every fresh Codex request for that model is pinned to the
 OAuth pool before account selection and cannot fall through to a mixed-pool
@@ -213,15 +223,11 @@ request logs omit credentials, email-like account names, stable account IDs,
 and request IDs. Public status omits stable account UUIDs. Only the existing
 Claude recovery client may request identity-bearing status, and only with
 localhost origin, the proxy API key, and the explicit internal identity header.
-If the watchdog diagnostic log cannot be opened or written, scanning remains
-fail-open so the next launchd tick can still recover waiting sessions.
 
 검증 명령:
 
 ```bash
 node --test --test-concurrency=1 test/server-codex-model-compatibility.test.js
-/usr/bin/python3 ~/.codex/tests/test_codex_502_watchdog_variants.py
-/usr/bin/python3 ~/.local/bin/codex_502_watchdog.py --dry-run
 ```
 
 ## Root cause
@@ -338,31 +344,26 @@ recovery command.
 
 `The '<model>' model is not supported when using Codex with a ChatGPT account.`
 exact 400은 계정별 entitlement 차이입니다. TeamCodex는 해당 OAuth account/model을
-30분간 격리하지만 원 POST를 proxy 내부에서 재전송하지 않습니다. 빈 prompt에 도달한
-경우 `com.qjc.codex-502-watchdog`가 durable fingerprint를 먼저 저장하고 새 continuation
-turn만 보냅니다. 해당 모델의 유효한 OAuth 격리 기록이 하나라도 생긴 뒤에는 이후의 새
+30분간 격리하지만 원 POST를 proxy 내부에서 재전송하지 않습니다. 다음 turn은 사용자가
+보냅니다(빈 prompt에서 continuation을 보내던 `com.qjc.codex-502-watchdog`는 2026-11-29에
+지웠습니다). 해당 모델의 유효한 OAuth 격리 기록이 하나라도 생긴 뒤에는 이후의 새
 Codex 요청도 계정 선택 전에 OAuth 풀로 고정되어 mixed pool의 API-key account로 넘어가지
 않습니다. 모든 OAuth account가 격리됐을 때 dispatch 전에
 `gpt-5.6-sol -> gpt-5.6-terra` fallback을 적용하며, 사용할 OAuth 후보와 fallback이 모두
 없으면 upstream dispatch 없이 가장 이른 격리 TTL을 `retry-after`로 담은 429를 즉시 반환합니다.
 
-반복 거절도 cooldown/backoff/circuit 범위에서 자동 재개합니다. watchdog state/lock을
-쓸 수 없으면 중복 방지를 증명할 수 없으므로 그 tick의 제출은 0건으로 defer하고 exit 0으로
-다음 launchd tick을 기다립니다. request log는 Codex에서 path와 allowlisted metadata만 남기며
+request log는 Codex에서 path와 allowlisted metadata만 남기며
 query, body, raw stack, account identity, credential, 임의 header를 기록하지 않습니다.
 
 확인 명령:
 
 ```bash
-python3 ~/.local/bin/codex_502_watchdog.py --dry-run
-launchctl print gui/$(id -u)/com.qjc.codex-502-watchdog
-teamcodex codex status
+teamcodex status
 ```
 
-정상 기준은 `submitted=0`인 dry-run, launchd `last exit code=0`, 공개 status에 stable
-account identity가 없는 상태입니다.
+정상 기준은 공개 status에 stable account identity가 없는 상태입니다.
 
-- Start Codex with `teamcodex codex run`, not plain `codex`, when account
+- Start Codex with `teamcodex` (or `teamcodex run`), not plain `codex`, when account
   pooling is required.
 - In cmux, keep Codex hooks installed. The SessionStart hook records the exact
   checkpoint and the provider arguments used to launch the process.
@@ -431,6 +432,9 @@ interrupt them. After restart, verify the supervisor PID/start time changed,
 does not grow.
 
 ### 승인된 zero-inflight 자동 배포
+
+> 2026-11-29 도구 삭제 — 기록으로만 남김. 지금 갱신은 `teamcodex update`, 재시작은 `hc kill teamcodex-proxy` 또는 `teamcodex restart`
+> ([runtime deployment runbook](teamcodex-runtime-deployment.md) 머리말).
 
 `com.qjc.teamcodex-runtime-deployer`가 30초마다 다음을 확인한다.
 

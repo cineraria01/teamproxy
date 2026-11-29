@@ -78,7 +78,7 @@ message = API Error: 502 Upstream connection failed after dispatch. Request was 
 4. 첫 자동 safe-reopen에서도 같은 502가 반복되면 upstream/tunnel 상태를 먼저
    복구합니다. budget을 즉시 늘리지 않습니다.
 5. 이미 직접 실행한 legacy 세션은 `teamclaude run -- --resume <session-id>`로
-   전환합니다. cmux 자동 adoption은 `cmuxSessionRescue: true`일 때만 동작합니다.
+   전환합니다. 직접 실행한 세션을 자동으로 넘겨받는 기능은 없습니다.
 
 실행 중인 supervised Claude 세션 안에서 `teamclaude stop` 또는 `restart`를 실행하지
 마세요. 해당 명령은 거부되며, 의도적인 재시작은 별도 터미널에서 수행합니다.
@@ -99,9 +99,9 @@ launchd 프록시는 `ProcessType: Standard`로 설치합니다. `Background`는
 ## 재발 검증
 
 ```bash
-node --test test/claude-recovery.test.js test/cmux-session-rescue.test.js
+node --test test/claude-recovery.test.js
 node --test test/server-network-failover.test.js test/run-recovery.test.js
-npx eslint src/ test/
+npm run lint
 ```
 
 필수 oracle:
@@ -118,4 +118,4 @@ npx eslint src/ test/
 
 Schema나 data migration은 없습니다. 회귀 시
 `claudeAmbiguousDispatchMaxResumes: 0`으로 launcher safe-reopen만 즉시 끄고,
-classifier·launcher branch·cmux kind·tests·문서 변경을 함께 reverse-revert합니다.
+classifier·launcher branch·tests·문서 변경을 함께 reverse-revert합니다.
