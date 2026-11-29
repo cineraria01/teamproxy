@@ -109,6 +109,31 @@ test('기준 6: without keys the table is the one the footer drew before, plus t
   assert.ok(screen().at(-1).length <= 60);
 });
 
+test('no 5-hour window on any account: no Ses column, so the row tail fits a pane the old table clipped', async t => {
+  // The user's six accounts (all Ultra) with a model route on the primary (lt-5): the tail is the last thing on the row.
+  const ultra = keep => {
+    const data = six('claude');
+    data.accounts.forEach((a, i) => { a.quota = { ...a.quota, sessionWindowStated: i === keep ? undefined : false }; });
+    data.modelRoutes = [{ model: 'claude-mythos-5-2', reason: 'unsupported', account: 'lt-1', n: 1 }];
+    return data;
+  };
+  const rowOf = lines => lines.find(l => l.includes(' lt-5 '));
+  const all = rowOf(claudeRows(normalize(ultra(-1)), { now: NOW, theme: claudeTheme({ NO_COLOR: '1' }) })).trimEnd();
+  // lt-2 has nothing measured (no stated window): the column stays, exactly one column wider.
+  const kept = rowOf(claudeRows(normalize(ultra(1)), { now: NOW, theme: claudeTheme({ NO_COLOR: '1' }) })).trimEnd();
+  assert.doesNotMatch(all, /Ses|none/);
+  assert.equal(kept.length - all.length, 'Ses [            ] '.length);
+  // The terminal clips what is wider than the pane: in a pane of `all.length` cells the tail shows only without the column.
+  for (const [data, fits] of [[ultra(-1), true], [ultra(1), false]]) {
+    const { configPath } = await fakeProxy(t, { current: data });
+    const { footer, screen } = footerFor('claude', configPath, { columns: all.length });
+    await footer.tick();
+    const row = rowOf(screen()).trimEnd();
+    assert.ok(row.endsWith('no mythos-5.2'), row);
+    assert.equal(row.length <= all.length, fits, row);
+  }
+});
+
 test('기준 7: five pools, same keys; agy/grok/cursor say "새 대화부터"', async t => {
   for (const pool of ['claude', 'codex', 'agy', 'grok', 'cursor']) {
     const status = { current: six(pool) };

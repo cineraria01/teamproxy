@@ -395,18 +395,22 @@ function claudeBar(theme, ratio, reset, now, { track = DEFAULT_TRACK, stale = fa
 /** The proxy stated this account has no 5-hour window (verified Ultra): quota.sessionWindowStated is false. */
 const noSessionWindow = q => q.sessionWindowStated === false;
 
-function noneCell(theme, track = DEFAULT_TRACK) {
-  const text = center(slice('none', theme.barWidth), theme.barWidth);
-  return theme.color ? `\x1b[${track};97m${text}${theme.RESET}` : `[${text}]`;
+/**
+ * The Ses column: none when the table has no column, blanks where the proxy stated there is no window (the
+ * column stays lined up), else the gauge. "Ses " + the gauge + the space after it.
+ */
+function sesCell(theme, lc, column, noWindow, bar) {
+  if (!column) return '';
+  if (noWindow) return ' '.repeat(5 + theme.barWidth + (theme.color ? 0 : 2));
+  return `${lc}Ses${theme.RESET} ${bar()} `;
 }
 
-function barsCell(theme, q, now, labelColor, track, stale) {
+function barsCell(theme, q, now, labelColor, track, stale, sesColumn) {
   const lc = labelColor ?? theme.DIM;
   let model = q.unified7dFable; let modelReset = q.unified7dFableReset;
   // Fable, falling back to the Sonnet window when that is all there is.
   if (model == null && q.unified7dSonnet != null) { model = q.unified7dSonnet; modelReset = q.unified7dSonnetReset; }
-  const session = noSessionWindow(q) ? noneCell(theme, track) : claudeBar(theme, q.unified5h, q.unified5hReset, now, { track, stale });
-  return `${lc}Ses${theme.RESET} ${session} `
+  return sesCell(theme, lc, sesColumn, noSessionWindow(q), () => claudeBar(theme, q.unified5h, q.unified5hReset, now, { track, stale }))
     + `${lc}Wk${theme.RESET} ${claudeBar(theme, q.unified7d, q.unified7dReset, now, { track, stale })} `
     + `${lc}Fbl${theme.RESET} ${claudeBar(theme, model, modelReset, now, { track, stale })}`;
 }
@@ -480,6 +484,8 @@ export function claudeRows(data, { now = Date.now(), theme = claudeTheme(), pinn
   const accounts = data.accounts;
   const pooled = poolQuota(accounts);
   const rows = [];
+  // The Ses column goes only when every account says it has no 5-hour window; an unmeasured one keeps it.
+  const sesColumn = !accounts.every(a => noSessionWindow(a.quota || {}));
   const rowBg = () => (T.rowBgs.length ? T.rowBgs[rows.length % T.rowBgs.length] : '');
   // The plan column must fit the FLEET size label ("x3 +1 off" is wider than "Max 20x").
   let planW = PLAN_W;
@@ -492,8 +498,7 @@ export function claudeRows(data, { now = Date.now(), theme = claudeTheme(), pinn
     rows.push([`${T.DIM}     ${T.RESET}${T.BOLD}${ljust('FLEET', NAME_W)}${T.RESET} `
       + `${T.DIM}${ljust(size, planW)}${T.RESET} `
       + `${T.DIM}${ljust('pooled', STATUS_W)}${T.RESET} `
-      + `${T.DIM}Ses${T.RESET} `
-      + `${pooled.noFive ? noneCell(T, track) : claudeBar(T, ...pooled.five, now, { track })} `
+      + sesCell(T, T.DIM, sesColumn, pooled.noFive, () => claudeBar(T, ...pooled.five, now, { track }))
       + `${T.DIM}Wk${T.RESET} ${claudeBar(T, ...pooled.seven, now, { track })} `
       + `${T.DIM}Fbl${T.RESET} ${claudeBar(T, ...pooled.fable, now, { track })}`, bg]);
   }
@@ -518,7 +523,7 @@ export function claudeRows(data, { now = Date.now(), theme = claudeTheme(), pinn
     const stale = account.quotaStale === true && isNum(q.updatedAt);
     let row = `${marker}${accent}${rjust(String(n), 2)}.${T.RESET} ${nameCell} `
       + `${accent}${ljust(plan, planW)}${T.RESET} ${statusCell(T, account, now)} `
-      + `${barsCell(T, q, now, accent, trackCode(bg), stale)}`;
+      + `${barsCell(T, q, now, accent, trackCode(bg), stale, sesColumn)}`;
     const unknown = T.color ? `\x1b[100;37m${center('-', END_W)}${T.RESET}` : `[${center('-', END_W)}]`;
     row += ` ${accent}End${T.RESET} ${renewalCell(account, T, now) || unknown}`;
     if (stale) row += ` ${T.DIM}${ageLabel(q.updatedAt, now)}${T.RESET}`;

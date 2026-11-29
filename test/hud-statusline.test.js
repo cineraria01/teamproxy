@@ -137,12 +137,58 @@ test('fleet pooling, no 5-hour window, gauges', () => {
   const allUltra = R.poolQuota([ultra, ultra]);
   assert.equal(allUltra.noFive, true); assert.deepEqual(allUltra.five, [null, null]);
   const rows = lines({ currentAccount: 'u', accounts: [{ name: 'u', ...ultra }, { name: 'm', ...maxed }] });
-  assert.match(rows[1], /Ses \[    none    \]/);
-  assert.doesNotMatch(rows[2], /none/);
-  assert.equal(new Set(rows.map(r => r.indexOf('Ses'))).size, 1);
+  // Mixed: the column stays; the account without the window leaves its place blank (no `none`).
+  assert.doesNotMatch(rows.join('\n'), /none/);
+  assert.doesNotMatch(rows[1], /Ses/);
+  assert.equal(rows[1].indexOf('Wk'), rows[2].indexOf('Wk'));
+  assert.equal(rows[1].slice(rows[2].indexOf('Ses'), rows[2].indexOf('Wk')).trim(), '');
   // Plain gauges are a bracketed centred label of stable width.
   const one = lines({ accounts: [{ name: 'a', quota: { unified5h: 0.26, unified5hReset: now + 120_000, unified7d: 1.7 } }] })[0];
   assert.match(one, /Ses \[   26% 2m   \] Wk \[    100%    \] Fbl \[     -      \]/);
+});
+
+// tp-footer-hide-no-session (2026-11-29 user: 「5시간이 없는 것들은 5시간 부분은 안보여줘도 될듯한대」).
+const ultraQ = { sessionWindowStated: false, unified7d: 0.5, unified7dReset: now + 86_400_000 };
+const sesQ = { sessionWindowStated: true, unified5h: 0.2, unified5hReset: now + 120_000, unified7d: 0.1 };
+const strip = row => row.replace(/\x1b\[[0-9;]*m/g, '');
+
+test('no 5-hour window anywhere: the Ses column is gone from FLEET and every row, plain and painted', () => {
+  for (const env of [plainEnv, {}]) {
+    const all = lines({ currentAccount: 'a', accounts: ['a', 'b', 'c'].map(name => ({ name, quota: { ...ultraQ } })) }, { env }).map(strip);
+    assert.equal(all.length, 4);
+    for (const row of all) { assert.doesNotMatch(row, /Ses|none/, row); assert.match(row, /Wk/); }
+    assert.equal(new Set(all.map(r => r.indexOf('Wk'))).size, 1, all.join('\n'));
+    // Exactly the column ("Ses " + the gauge + one space) narrower than with one unmeasured account.
+    const kept = lines({ currentAccount: 'a', accounts: [...['a', 'b'].map(name => ({ name, quota: { ...ultraQ } })),
+      { name: 'c', quota: {} }] }, { env }).map(strip);
+    const gauge = env === plainEnv ? 14 : 12;
+    assert.equal(kept[1].indexOf('Wk') - all[1].indexOf('Wk'), 4 + gauge + 1);
+    assert.equal(kept[0].indexOf('Wk') - all[0].indexOf('Wk'), 4 + gauge + 1);
+  }
+});
+
+test('some accounts without the window: the column stays, their place is blank, columns line up', () => {
+  for (const env of [plainEnv, {}]) {
+    const rows = lines({ currentAccount: 'a', accounts: [
+      { name: 'a', quota: { ...sesQ } }, { name: 'u', quota: { ...ultraQ } }, { name: 'b', quota: { ...sesQ, unified5h: 0.4 } },
+    ] }, { env }).map(strip);
+    assert.doesNotMatch(rows.join('\n'), /none/);
+    assert.match(rows[0], /Ses .*30%/); // FLEET: the average of the accounts that have the window
+    assert.doesNotMatch(rows[2], /Ses/);
+    const ses = rows[1].indexOf('Ses');
+    assert.equal(rows[3].indexOf('Ses'), ses);
+    assert.equal(new Set(rows.map(r => r.indexOf('Wk'))).size, 1, rows.join('\n'));
+    assert.equal(rows[2].slice(ses, rows[2].indexOf('Wk')), ' '.repeat(rows[1].indexOf('Wk') - ses));
+  }
+});
+
+test('an unmeasured account is not "no window": the column stays and it draws -', () => {
+  const rows = lines({ accounts: [{ name: 'u', quota: { ...ultraQ } }, { name: 'n', quota: {} }] });
+  assert.match(rows[2], /Ses \[     -      \]/);
+  assert.doesNotMatch(rows[1], /Ses/);
+  assert.match(rows[0], /Ses \[     -      \]/); // FLEET: nothing measured yet among accounts that may have the window
+  // One account alone (no FLEET row), stated: no column.
+  assert.doesNotMatch(lines({ accounts: [{ name: 'u', quota: { ...ultraQ } }] })[0], /Ses|none/);
 });
 
 test('status column: limit, off, error, canceled; an expired rate limit is not shown (audit)', () => {
