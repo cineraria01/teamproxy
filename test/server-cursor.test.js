@@ -610,42 +610,24 @@ test('two streams on one account both refused (401): the second moves on too, no
   }
 });
 
-// S1 parks a; S2, on a at the same time, is refused by a too (a second,
-// independent rejection). S1 then trips the cascade on b — it must not revive
-// a, whose park S2 confirmed. (tp-fix-server-forward, 2026-11-29)
-test('a cascade does not revive an account another stream also saw refuse', async () => {
-  const refuse = s => { s.respond({ ':status': 401, 'content-type': 'application/json' }); s.end('{"code":"unauthenticated","message":"revoked"}'); };
-  const onA = new Map();
-  const firstData = (call, stream, fn) => stream.once('data', chunk => fn(chunk.toString('latin1')));
+// An agent upstream that briefly refuses everything while several streams are
+// live: each refusal is request-scoped evidence only, so no account is parked.
+// (audit atp8laz, 2026-11-29; more streams than accounts is the guard's known
+// timing gap, not covered here — see the forwardRequest twin in server-401.)
+for (const concurrent of [2, 4]) test(`every account refusing ${concurrent} concurrent streams parks no account`, async () => {
   const agent = await agentUpstream((call, stream) => {
-    if (call.account === 'a') {
-      firstData(call, stream, text => {
-        onA.set(text, stream);
-        if (onA.size === 2) refuse(onA.get('one')); // S1 first; S2 waits
-      });
-      return true;
-    }
-    if (call.account === 'b') {
-      firstData(call, stream, text => {
-        if (text !== 'one') {
-          stream.respond({ ':status': 200, 'content-type': 'application/connect+proto', 'x-served-by': 'b' });
-          stream.end(frame('{}', 2));
-          return;
-        }
-        refuse(onA.get('two')); // S2's refusal from a lands while S1 is on b
-        setTimeout(() => refuse(stream), 50); // then S1's b refusal trips the cascade
-      });
-      return true;
-    }
-    return false;
+    setTimeout(() => {
+      stream.respond({ ':status': 401, 'content-type': 'application/json' });
+      stream.end('{"code":"unauthenticated","message":"revoked"}');
+    }, 20);
+    return true;
   });
-  const { manager, proxy, h2 } = await cursorProxy([cursorAccount('a'), cursorAccount('b'), cursorAccount('c')], { agent: agent.url });
+  const names = ['a', 'b', 'c', 'd', 'e', 'f'];
+  const { manager, proxy, h2 } = await cursorProxy(names.map(n => cursorAccount(n)), { agent: agent.url });
   try {
-    const results = await withinMs(Promise.all([runStream(h2, { parts: ['one'] }), runStream(h2, { parts: ['two'] })]), 4_000);
+    const results = await withinMs(Promise.all(Array.from({ length: concurrent }, (_, i) => runStream(h2, { parts: [`s${i}`] }))), 4_000);
     assert.notEqual(results, 'no answer');
-    assert.deepEqual(agent.calls.filter(c => c.account === 'a').length, 2, 'both streams met a');
-    assert.deepEqual([manager.accounts[0].status, manager.accounts[0].errorReason], ['error', 'auth-revoked'],
-      'two streams saw a refuse: a stays parked');
+    assert.deepEqual(manager.accounts.filter(a => a.status === 'error').map(a => a.name), [], 'no account parked');
   } finally {
     await closeAll(proxy.cursorH2, proxy, agent.server);
   }

@@ -1491,9 +1491,6 @@ export function createProxyServer(accountManager, config, hooks = {}) {
           }
           console.log(`[TeamCursor] "${account.name}" is out of usage — passing it through`);
         } else if (failure === 'auth' && !authCascade) {
-          // Parked by another stream and refused here too: a confirmed park
-          // that stream's cascade must not revert (same as forwardRequest).
-          if (account.status === 'error' && !authParks.some(p => p.account === account)) delete account._authParkSeq;
           if (account.status !== 'error') authRefused.add(account);
           if (authRefused.size >= AUTH_401_CASCADE_THRESHOLD) {
             authCascade = true;
@@ -4639,12 +4636,11 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
       // It needs no ctx.auth401 exclusion either: 'error' already removes it
       // from selection.
       //
-      // An account another request parked and THIS request now also saw
-      // reject is a second, independent rejection: that park is confirmed,
-      // so the parking request's cascade must not revert it (drop its stamp).
-      if (account.status === 'error' && !ctx.authParked.some(p => p.account === account)) {
-        delete account._authParkSeq;
-      }
+      // Another request's 401 on an account already parked is NOT counted as
+      // confirming that park: during an upstream-wide 401 every in-flight
+      // request sees it, and treating those as independent would park the
+      // whole pool (audit atp8laz, 2026-11-29). The cost of leaving the park
+      // revertible is at most one wasted 401 on a truly dead account.
       if (account.status !== 'error') ctx.auth401.add(account);
       if (!ctx.authCascade && ctx.auth401.size >= AUTH_401_CASCADE_THRESHOLD) {
         ctx.authCascade = true;

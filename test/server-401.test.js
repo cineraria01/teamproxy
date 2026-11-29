@@ -296,39 +296,21 @@ test('a cascade restores the account the same request parked', async () => {
   }
 });
 
-// R1 parks a; R2, in flight on a at the same time, also gets a 401 from a (a
-// second, independent rejection). R1 then trips the cascade on b — it must not
-// revive a, whose park R2 confirmed. (tp-fix-server-forward, 2026-11-29)
-test('a cascade does not revive an account another request also saw reject', async () => {
-  const pendingA = new Map();
-  let releaseB = null;
-  const deny = res => {
-    res.writeHead(401, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ type: 'error', error: { type: 'authentication_error' } }));
-  };
-  const allow = res => {
-    res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ ok: true }));
-  };
-  const hits = [];
+// An upstream that briefly answers 401 to everything (the 2026-09-05
+// incident) while several terminals have requests in flight: each 401 is
+// request-scoped evidence only, so the pool must end with no account parked.
+// Counting another request's 401 on an already-parked account as independent
+// confirmation parked the whole pool (audit atp8laz, 2026-11-29).
+// More concurrent requests than accounts can still park the pool, by timing,
+// with this per-request guard (measured on origin/main, 5 of 10 at 8 on 6) —
+// that needs a structural change, not covered here.
+for (const concurrent of [2, 4]) test(`every account answering 401 to ${concurrent} concurrent requests parks no account`, async () => {
   const upstream = http.createServer(async (req, res) => {
     for await (const c of req) void c;
-    const auth = req.headers['authorization'] || '';
-    const who = req.headers['x-req'];
-    hits.push(`${who}:${auth.slice(-1)}`);
-    if (auth.includes('tok-a')) {
-      pendingA.set(who, res);
-      if (pendingA.size === 2) deny(pendingA.get('r1')); // R1 first; R2 waits
-      return;
-    }
-    if (auth.includes('tok-b') && who === 'r1') {
-      // R2's 401 from a lands while R1 is here, then R1's b 401 trips the cascade.
-      deny(pendingA.get('r2'));
-      await new Promise(r => { releaseB = r; setTimeout(r, 150); });
-      deny(res);
-      return;
-    }
-    allow(res);
+    setTimeout(() => {
+      res.writeHead(401, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ type: 'error', error: { type: 'authentication_error' } }));
+    }, 20);
   });
   const upstreamPort = await listen(upstream);
 
@@ -338,10 +320,12 @@ test('a cascade does not revive an account another request also saw reject', asy
     'anthropic-ratelimit-unified-7d-utilization': '0.1',
     'anthropic-ratelimit-unified-7d-reset': String(Math.floor((Date.now() + 86400_000) / 1000)),
   };
-  const am = new AccountManager(['a', 'b', 'c'].map((name, priority) => ({
+  const am = new AccountManager(['a', 'b', 'c', 'd', 'e', 'f'].map((name, priority) => ({
     name, type: 'oauth', accessToken: `tok-${name}`, expiresAt: Date.now() + 3600_000, priority,
   })), 0.98);
   for (const a of am.accounts) am.updateQuota(a, measured, { status: 200 });
+  am.refreshToken = async () => {}; // no token endpoint: the forced refresh is a no-op
+  for (const a of am.accounts) a.refreshToken = null;
   const proxy = createProxyServer(am, {
     proxy: { apiKey: 'k' },
     upstream: `http://127.0.0.1:${upstreamPort}`,
@@ -349,19 +333,16 @@ test('a cascade does not revive an account another request also saw reject', asy
     sessionAffinity: false,
   });
   const proxyPort = await listen(proxy);
-  const send = who => fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
+  const send = () => fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', 'x-req': who },
+    headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ model: 'x', messages: [] }),
   }).then(async r => { await r.text(); return r.status; });
 
   try {
-    const [s1, s2] = await Promise.all([send('r1'), send('r2')]);
-    releaseB?.();
-    assert.deepEqual([s1, s2], [200, 200]);
-    assert.deepEqual(hits.filter(h => h.endsWith(':a')).sort(), ['r1:a', 'r2:a'], 'both requests met a');
-    assert.equal(am.accounts[0].status, 'error', 'two requests saw a reject: a stays parked');
-    assert.equal(am.accounts[0].errorReason, 'auth-revoked');
+    const statuses = await Promise.all(Array.from({ length: concurrent }, send));
+    assert.ok(statuses.every(s => s === 401), statuses.join(','));
+    assert.deepEqual(am.accounts.filter(a => a.status === 'error').map(a => a.name), [], 'no account parked');
   } finally {
     proxy.close();
     proxy.closeAllConnections();
