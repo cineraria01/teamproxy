@@ -59,13 +59,19 @@ async function fakeRemote({ status = STATUS, reject = null, renamed = null } = {
       if (req.headers['x-api-key'] !== TOKEN) return send(401, { type: 'error', error: { message: 'Invalid remote token' } });
       if (req.method === 'GET' && req.url === '/teamproxy/status') return send(200, status);
       if (req.method === 'POST' && req.url === '/teamproxy/reload') return send(200, { targets: 3, measured: 2, total: 3 });
-      const m = /^\/teamproxy\/accounts\/(\d+)\/(enable|disable|priority)$/.exec(req.url);
+      if (req.method === 'POST' && req.url === '/teamproxy/use/auto') return send(200, { ok: true, released: 'work', current: 'claude-main' });
+      const m = /^\/teamproxy\/accounts\/(\d+)\/(enable|disable|priority|use)$/.exec(req.url);
       if (req.method === 'POST' && m) {
         const a = status.accounts[Number(m[1]) - 1];
         const parsed = body ? JSON.parse(body) : {};
         // The server contract (tp-fix-server-forward): a `name` that is not account <n>'s any more → 409.
         const now = renamed?.[a.n] ?? a.name;
         if (parsed.name !== undefined && parsed.name !== now) return send(409, { error: 'account_changed', n: a.n, name: now });
+        // Manual switchover (tp-manual-switch): an account that cannot serve → 409 account_unusable.
+        if (m[2] === 'use') {
+          return a.enabled ? send(200, { ok: true, n: a.n, name: a.name, manual: true })
+            : send(409, { error: 'account_unusable', n: a.n, name: a.name, reason: 'disabled' });
+        }
         return send(200, { ok: true, n: a.n, name: a.name, enabled: m[2] === 'disable' ? false : m[2] === 'enable' ? true : a.enabled,
           priority: m[2] === 'priority' ? (parsed.priority === 'auto' ? null : parsed.priority === 'top' ? -1 : parsed.priority) : a.priority,
           tiedWith: parsed.priority === 2 ? ['claude-main'] : [] });
@@ -510,6 +516,44 @@ test('client mode: an account action names the account; a 409 account_changed re
     assert.match(out.message, /다시 고르세요/);
     noToken(r, 'changed');
     noToken(json, 'changed json');
+  } finally {
+    await remote.close();
+    await box.cleanup();
+  }
+});
+
+test('client mode use: the pick goes to the remote pool (name with <n>), auto releases it, an unusable account is refused', async () => {
+  const remote = await fakeRemote();
+  const box = await sandbox();
+  try {
+    await writeFile(box.configPath, JSON.stringify({ proxy: { port: 3456 }, accounts: [], client: { url: remote.url, token: TOKEN } }));
+    const use = await cli(['use', 'work'], box.env);
+    assert.equal(use.code, 0, use.stderr);
+    assert.match(use.stdout, /원격 풀 전체에 적용: 지금 3\. work 사용 \(순서는 그대로\)/);
+    const json = await cli(['use', '3', '--json'], box.env);
+    assert.deepEqual(JSON.parse(json.stdout), { ok: true, account: 'work', n: 3, manual: true, applied: 'live' });
+    const auto = await cli(['use', 'auto'], box.env);
+    assert.match(auto.stdout, /자동 순서로 \(work 수동 풀림, 지금 claude-main\)/);
+    const autoJson = await cli(['use', 'auto', '--json'], box.env);
+    assert.deepEqual(JSON.parse(autoJson.stdout), { ok: true, released: 'work', account: 'claude-main', manual: false, applied: 'live' });
+    const off = await cli(['use', 'claude-spare'], box.env);
+    assert.equal(off.code, 1);
+    assert.match(off.stderr, /claude-spare: 지금 쓸 수 없습니다 — 꺼진 계정\(먼저 켜세요\)\. 아무것도 바꾸지 않았습니다\./);
+    const offJson = await cli(['use', '2', '--json'], box.env);
+    assert.equal(JSON.parse(offJson.stdout).error, 'account_unusable');
+    const usage = await cli(['use'], box.env);
+    assert.equal(usage.code, 1);
+    assert.match(usage.stderr, /사용법: teamclaude use <번호\|이름>/);
+    assert.deepEqual(remote.seen.filter(r => r.method === 'POST').map(r => `${r.url} ${r.body}`), [
+      '/teamproxy/accounts/3/use {"name":"work"}', '/teamproxy/accounts/3/use {"name":"work"}',
+      '/teamproxy/use/auto {}', '/teamproxy/use/auto {}',
+      '/teamproxy/accounts/2/use {"name":"claude-spare"}', '/teamproxy/accounts/2/use {"name":"claude-spare"}',
+    ]);
+    for (const r of [use, json, auto, autoJson, off, offJson, usage]) noToken(r, 'use');
+    // The table marks the pick (the status carries manualAccount).
+    const table = formatRemoteStatus({ ...STATUS, manualAccount: { name: 'work', n: 3 } }, remote.url).split('\n');
+    assert.match(table.find(l => / work /.test(l)), /대기\(수동\)/);
+    assert.doesNotMatch(table.find(l => /claude-main/.test(l)), /수동/);
   } finally {
     await remote.close();
     await box.cleanup();

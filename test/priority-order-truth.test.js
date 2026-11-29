@@ -188,9 +188,12 @@ test('CLI priority: a shared value prints the tie line; top goes ahead of everyo
   assert.deepEqual(JSON.parse(await readFile(configPath, 'utf8')).accounts.map(a => a.priority), [1, 0]);
 });
 
-test('phone page: "맨 앞으로" sends top and the badge shows the rank', () => {
-  assert.match(HUD_HTML, /맨 앞으로/);
-  assert.match(HUD_HTML, /priority:'top'/);
+test('phone page: "이 계정 쓰기" is the manual switchover (no priority edit) and the badge shows the rank', () => {
+  // tp-manual-switch (2026-11-29): the button that sent priority top now means "use this account now".
+  assert.match(HUD_HTML, /이 계정 쓰기/);
+  assert.match(HUD_HTML, /'\/use'/);
+  assert.doesNotMatch(HUD_HTML, /priority:'top'|맨 앞으로/);
+  assert.match(HUD_HTML, /순번 #/);
   assert.doesNotMatch(HUD_HTML, /우선 1/);
 });
 

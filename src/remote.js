@@ -164,6 +164,8 @@ export function buildTeamproxyStatus(snapshot, { pool, version = null, now = Dat
     accounts,
     // Where a model the active account cannot take goes ({model, reason, account, n}; AccountManager.modelRoutes).
     modelRoutes: snapshot.modelRoutes ?? [],
+    // The manual pick ({name, n}; AccountManager.useAccount), or null = the automatic order.
+    manualAccount: snapshot.manualAccount ?? null,
     requests: { active: snapshot.accounts.reduce((sum, a) => sum + (a.inflight || 0), 0) },
     updatedAt: new Date(now).toISOString(),
   };
@@ -271,18 +273,18 @@ function msg(t,bad){$('msg').textContent=t||'';$('msg').className=bad?'err':'dim
 function left(at){if(!at)return'';var s=(Date.parse(at)-Date.now())/1000;if(!(s>0))return'곧';var m=Math.floor(s/60),d=Math.floor(m/1440),h=Math.floor(m%1440/60);return d?d+'일 '+h+'시간':h?h+'시간 '+m%60+'분':Math.max(1,m)+'분'}
 function gauge(label,g){var w=el('div','g');w.appendChild(el('span','dim',label));var b=el('div','bar'),f=el('i');if(g){f.style.width=g.pct+'%';f.style.background=g.pct<70?'var(--ok)':g.pct<90?'var(--warn)':'var(--bad)'}b.appendChild(f);w.appendChild(b);w.appendChild(el('span','dim',g?g.pct+'% '+left(g.resetsAt):'-'));return w}
 var STATE={ready:'대기',busy:'사용 중',off:'꺼짐',error:'오류',wait:'한도 대기',cool:'식는 중',limit:'한도',back:'복구됨'};
+var UNUSABLE={disabled:'꺼진 계정(먼저 켜세요)',error:'오류 상태',throttled:'잠시 막힘',cooling:'모델 용량 대기 중',limit:'한도(방금 다시 쟀음)',removed:'풀에 없음'};
 function byOrder(x,y){return (x.order==null?1e9:x.order)-(y.order==null?1e9:y.order)||x.n-y.n}
 function call(method,path,body){var h={'x-api-key':token()};if(body)h['content-type']='application/json';return fetch(path,{method:method,headers:h,body:body?JSON.stringify(body):undefined,cache:'no-store'})}
 function needLogin(){$('login').hidden=false;$('tools').hidden=true;$('list').textContent=''}
-function act(path,body,done){msg('보내는 중…');call('POST',path,body).then(function(r){return r.json().catch(function(){return{}}).then(function(j){if(r.status===401){needLogin();msg('토큰이 맞지 않습니다.',true);return}if(r.status===409&&j.error==='account_changed'){msg('계정 목록이 바뀌었습니다('+j.n+'번은 지금 '+j.name+') — 아무것도 바꾸지 않았습니다. 다시 고르세요.',true);load();return}if(!r.ok){msg((j.error&&j.error.message)||('실패: HTTP '+r.status),true);return}msg(done);load()})}).catch(function(){msg('연결 실패',true)})}
+function act(path,body,done){msg('보내는 중…');call('POST',path,body).then(function(r){return r.json().catch(function(){return{}}).then(function(j){if(r.status===401){needLogin();msg('토큰이 맞지 않습니다.',true);return}if(r.status===409&&j.error==='account_changed'){msg('계정 목록이 바뀌었습니다('+j.n+'번은 지금 '+j.name+') — 아무것도 바꾸지 않았습니다. 다시 고르세요.',true);load();return}if(r.status===409&&j.error==='account_unusable'){msg(j.name+': 지금 쓸 수 없습니다 — '+(UNUSABLE[j.reason]||j.reason)+'. 아무것도 바꾸지 않았습니다.',true);load();return}if(!r.ok){msg((j.error&&j.error.message)||('실패: HTTP '+r.status),true);return}msg(done);load()})}).catch(function(){msg('연결 실패',true)})}
 function render(d){$('title').textContent='Teamproxy · '+d.pool;$('meta').textContent='요청 '+d.requests.active+'개 · '+new Date(d.updatedAt).toLocaleTimeString('ko-KR')+(d.version?' · '+d.version:'');$('cmd').textContent='team'+d.pool+' remote token';var list=$('list');list.textContent='';
 if(!d.accounts.length){list.appendChild(el('div','card','계정이 없습니다.'))}
-d.accounts.slice().sort(byOrder).forEach(function(a){var c=el('div','card'),top=el('div','row');top.appendChild(el('span','name',a.n+'. '+(a.name||'-')+(a.tag?' · '+a.tag:'')));var s=el('span','badge'+(a.active?' on':''),(a.active?'선택 · ':'')+(STATE[a.state]||a.state)+(a.rank!=null?' · 순번 #'+a.rank:''));top.appendChild(s);c.appendChild(top);
+d.accounts.slice().sort(byOrder).forEach(function(a){var manual=!!d.manualAccount&&d.manualAccount.name===a.name;var c=el('div','card'),top=el('div','row');top.appendChild(el('span','name',a.n+'. '+(a.name||'-')+(a.tag?' · '+a.tag:'')));var s=el('span','badge'+(a.active?' on':''),(a.active?'선택 · ':'')+(manual?'수동 · ':'')+(STATE[a.state]||a.state)+(a.rank!=null?' · 순번 #'+a.rank:''));top.appendChild(s);c.appendChild(top);
 c.appendChild(gauge(d.pool==='grok'?'RL':d.pool==='cursor'?'사용':'5h',a.session));if(d.pool!=='grok'&&d.pool!=='cursor')c.appendChild(gauge('7d',a.weekly));if(d.pool==='claude')c.appendChild(gauge('Fable',a.fable));if(d.pool==='agy')c.appendChild(gauge('3p',a.thirdParty));
 if(a.end)c.appendChild(el('div','dim','구독 끝 '+new Date(a.end).toLocaleDateString('ko-KR')));if(a.stale)c.appendChild(el('div','dim','오래된 값 — 다시 재는 중'));
 var b=el('div','btns'),t=el('button',null,a.enabled?'끄기':'켜기');t.onclick=function(){act('/teamproxy/accounts/'+a.n+'/'+(a.enabled?'disable':'enable'),{name:a.name},a.name+(a.enabled?' 끔':' 켬'))};b.appendChild(t);
-var p=el('button',null,'맨 앞으로');p.onclick=function(){act('/teamproxy/accounts/'+a.n+'/priority',{name:a.name,priority:'top'},a.name+' 맨 앞으로')};b.appendChild(p);
-var q=el('button',null,'자동 순서');q.onclick=function(){act('/teamproxy/accounts/'+a.n+'/priority',{name:a.name,priority:'auto'},a.name+' 자동 순서')};b.appendChild(q);c.appendChild(b);list.appendChild(c)})}
+var p=manual?el('button',null,'자동으로'):el('button',null,'이 계정 쓰기');p.onclick=manual?function(){act('/teamproxy/use/auto',null,'자동 순서로 돌아갔습니다.')}:function(){act('/teamproxy/accounts/'+a.n+'/use',{name:a.name},a.name+' 사용 — 순서는 그대로')};b.appendChild(p);c.appendChild(b);list.appendChild(c)})}
 function load(){if(!token()){needLogin();return}call('GET','/teamproxy/status').then(function(r){if(r.status===401){needLogin();msg('토큰이 맞지 않습니다.',true);return}if(!r.ok){msg('상태를 못 읽었습니다: HTTP '+r.status,true);return}return r.json().then(function(d){$('login').hidden=true;$('tools').hidden=false;render(d)})}).catch(function(){msg('연결 실패 — Tailscale이 켜져 있는지 보세요.',true)})}
 $('save').onclick=function(){setToken($('token').value.trim());$('token').value='';msg('');load()};
 $('forget').onclick=function(){setToken('');needLogin();msg('토큰을 지웠습니다.')};

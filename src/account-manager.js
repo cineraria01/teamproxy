@@ -22,6 +22,11 @@ const MODEL_WEEKLY_MAX_ENTRIES = 64;
 // Anthropic quota window headers (5h/7d/7d_<label>, standard tokens/requests):
 // any of them on a response, usage report or probe stamps quota.updatedAt.
 const QUOTA_WINDOW_HEADER = /^anthropic-ratelimit-(unified-(5h|7d)|tokens-|requests-)/;
+// Why a manual pick was released (the log line), by AccountManager._manualBlock code.
+const MANUAL_RELEASE_TEXT = {
+  removed: 'removed', disabled: 'disabled', error: 'error', throttled: 'throttled',
+  cooling: 'capacity cooldown', limit: 'at the switch threshold',
+};
 
 /** Coerce a per-account / global concurrency cap to a positive integer, else fallback. */
 function coerceMaxConcurrent(value, fallback) {
@@ -224,6 +229,11 @@ export class AccountManager {
     this.switchThreshold = switchThreshold;
     this.reevalIntervalMs = reevalIntervalMs;
     this.lastEvalAt = 0; // 0 forces a priority pick on the first request
+    // Manual switchover (useAccount): the account the operator picked to use
+    // now — running state, never config. While it can serve it is the primary
+    // and neither re-evaluation nor the order moves it; _manualNow releases it
+    // (back to the automatic order) once it cannot.
+    this.manualAccount = null;
     this.maxWarmupTries = 3; // give up warming an account after this many unmeasured attempts
     // Slow retry backstop for the active warm-up convergence cap: a capped
     // account (deterministic fruitless probes) is retried once per this window,
@@ -282,6 +292,11 @@ export class AccountManager {
     // still prefers the use-or-lose primary, keeping its prompt cache warm.
     // Returns null once every available account has been tried this request.
     if (exclude && exclude.size) return this._selectBest(exclude, model);
+
+    // A manual pick is the primary while it can serve; a model it cannot take
+    // goes elsewhere for that request only (as for an automatic primary below).
+    const manual = this._manualNow();
+    if (manual) return this._isAvailable(manual, model) ? manual : this._selectBest(null, model);
 
     const current = this.accounts[this.currentIndex];
 
@@ -370,6 +385,7 @@ export class AccountManager {
     if (!next || next === failed) {
       return { rotated: false, reason: 'no-alternative-account' };
     }
+    if (this.manualAccount && this.manualAccount !== next) this._releaseManual('recovery rotation', false);
     this.currentIndex = next.index;
     this.lastEvalAt = Date.now();
     return {
@@ -456,6 +472,7 @@ export class AccountManager {
     preferredAccountUuid = null,
   ) {
     if (this.singleActiveAccount) {
+      this._manualNow(); // a pick that can serve is the current account
       // Keep the object even after removal: its outstanding streams must drain
       // before another account can start. Socket affinity cannot override this.
       const serving = this.servingAccount;
@@ -514,17 +531,20 @@ export class AccountManager {
           && this._hasCapacity(a) && !(exclude && exclude.has(a))) {
         // A home strictly behind the pool's primary in the selection order (a
         // priority change, a front account back from its reset, a connection
-        // made during a short spill) moves to it — once: the home becomes the
-        // primary, and the primary itself changes only on re-evaluation or a
-        // preference change. A tie, a full primary, one that cannot serve this
-        // model or is excluded keeps the home (cache locality). agy, grok and
-        // cursor never move: their accounts hold server-side session state.
+        // made during a short spill) — or any home other than a manual pick —
+        // moves to it, once: the home becomes the primary, and the primary
+        // itself changes only on re-evaluation, a preference change or a pick.
+        // A tie, a full primary, one that cannot serve this model or is
+        // excluded keeps the home (cache locality). agy, grok and cursor never
+        // move: their accounts hold server-side session state.
         const primary = ['agy', 'grok', 'cursor'].includes(a.provider) ? null
           : this.getActiveAccount(null, model);
-        if (primary && primary !== a && primary === this.accounts[this.currentIndex]
+        const ahead = primary && primary === this.manualAccount ? 'the manual account'
+          : primary && this.selectionCompare(primary, a, model) < 0 ? 'ahead in the selection order' : null;
+        if (ahead && primary !== a && primary === this.accounts[this.currentIndex]
             && this._isAvailable(primary, model) && this._hasCapacity(primary)
-            && !(exclude && exclude.has(primary)) && this.selectionCompare(primary, a, model) < 0) {
-          console.log(`[TeamClaude] Connection moved from "${a.name}" to "${primary.name}" (ahead in the selection order)`);
+            && !(exclude && exclude.has(primary))) {
+          console.log(`[TeamClaude] Connection moved from "${a.name}" to "${primary.name}" (${ahead})`);
           this._affinity.set(affinityKey, primary);
           primary.inflight++;
           return primary;
@@ -2359,6 +2379,7 @@ export class AccountManager {
     } else if (this.currentIndex > index) {
       this.currentIndex--;
     }
+    this._manualNow(); // the removed account may have been the pick
     // A waiter that only this account could serve (pinned to it, or every
     // other account excluded) has nothing left to wait for — settle it now
     // instead of at its queue timeout.
@@ -2427,6 +2448,7 @@ export class AccountManager {
    * whose tie round-robin would switch the primary even when nothing changed.
    */
   _reprioritize() {
+    if (this._manualNow()) return; // a pick that can serve stays the primary
     const current = this.accounts[this.currentIndex];
     const best = this._selectBest();
     if (!best || best.index === this.currentIndex) return;
@@ -2451,11 +2473,115 @@ export class AccountManager {
    * its server-side session state stay put unless the config says otherwise.
    */
   applyStartupPriority() {
+    if (this._manualNow()) return false;
     const current = this.accounts[this.currentIndex];
     const best = this._selectBest();
     if (!best || best === current || !this._isAvailable(best)) return false;
     if (current && this._priority(best) >= this._priority(current)) return false;
     this.currentIndex = best.index;
+    return true;
+  }
+
+  // ── Manual switchover: use one account now, the order untouched ──────────
+  //
+  // The one place that picks, releases and answers "is there a pick now".
+  // getActiveAccount, _tryAcquire (codex), _reprioritize, applyStartupPriority,
+  // removeAccount, the status and the snapshot all ask _manualNow.
+
+  /**
+   * Why `account` cannot be the manual pick now, or null when it can serve:
+   * 'removed' | 'disabled' | 'error' | 'throttled' | 'cooling' | 'limit'.
+   * `view` reads only (isUsableView: no lapsed-throttle heal, no sweep, no log).
+   */
+  _manualBlock(account, view = false) {
+    if (!account || !this.accounts.includes(account)) return 'removed';
+    if (account.enabled === false) return 'disabled';
+    if (account.status === 'error') return 'error';
+    // _isAvailable first: it heals a lapsed throttle, which _isUsableNow reads as unusable.
+    if (view ? this.isUsableView(account) : this._isAvailable(account) && this._isUsableNow(account)) return null;
+    if (account.rateLimitedUntil != null && Date.now() < account.rateLimitedUntil) return 'throttled';
+    if (this._isCapacityCooling(account)) return 'cooling';
+    return 'limit';
+  }
+
+  /** The pick while it can serve (and then the current account), else null — released with one log line. */
+  _manualNow() {
+    const account = this.manualAccount;
+    if (!account) return null;
+    const why = this._manualBlock(account);
+    if (why) {
+      this._releaseManual(MANUAL_RELEASE_TEXT[why]);
+      return null;
+    }
+    this.currentIndex = account.index;
+    return account;
+  }
+
+  /** Drop the pick; `repick` lets the automatic order choose the primary at once. */
+  _releaseManual(why, repick = true) {
+    const account = this.manualAccount;
+    if (!account) return null;
+    this.manualAccount = null;
+    console.log(`[TeamClaude] Manual account "${account.name}" released: ${why} — back to the automatic order`);
+    if (repick) {
+      const best = this._selectBest();
+      if (best) this.currentIndex = best.index;
+      this.lastEvalAt = Date.now();
+    }
+    return account;
+  }
+
+  /**
+   * Use `ref` (account object or name) now, without touching priorities or the
+   * order: it is the primary until it cannot serve, auto is chosen or another
+   * account is picked. `{ ok: true, account }`, or `{ ok: false, reason }`
+   * (a `_manualBlock` code) when it cannot serve now — nothing changes then.
+   */
+  useAccount(ref) {
+    const account = this._resolveRef(ref);
+    const reason = this._manualBlock(account);
+    if (reason) return { ok: false, reason, account };
+    const previous = this.manualAccount;
+    this.manualAccount = account;
+    this.currentIndex = account.index;
+    this.lastEvalAt = Date.now();
+    if (previous !== account) {
+      console.log(`[TeamClaude] Manual account "${account.name}" selected${previous ? ` (was "${previous.name}")` : ''} — used until it cannot serve or auto is chosen`);
+    }
+    return { ok: true, account };
+  }
+
+  /** Back to the automatic order at once. The released account, or null when there was no pick. */
+  releaseManual() {
+    return this._releaseManual('auto requested');
+  }
+
+  /** The pick as a screen paints it (read only: no release, no sweep, no log). */
+  manualView() {
+    const account = this.manualAccount;
+    return account && !this._manualBlock(account, true) ? account : null;
+  }
+
+  /** The pick for the quota snapshot ({ name, accountUuid }), or null. */
+  exportManual() {
+    const account = this._manualNow();
+    return account ? { name: account.name, accountUuid: account.accountUuid || null } : null;
+  }
+
+  /**
+   * Restore the snapshot's pick — matched like importQuotaState (uuid when the
+   * entry has one, else the name) — only while it can serve; otherwise it is
+   * dropped quietly and the automatic order applies.
+   */
+  restoreManual(saved) {
+    if (!saved || typeof saved !== 'object' || typeof saved.name !== 'string') return false;
+    const account = saved.accountUuid
+      ? this.accounts.find(a => a.accountUuid === saved.accountUuid)
+      : this.accounts.find(a => a.name === saved.name);
+    if (!account || this._manualBlock(account)) return false;
+    this.manualAccount = account;
+    this.currentIndex = account.index;
+    console.log(`[TeamClaude] Manual account "${account.name}" restored from the last run`);
     return true;
   }
 
@@ -2636,6 +2762,7 @@ export class AccountManager {
    * Return a status summary of all accounts (safe to expose, no credentials).
    */
   getStatus({ includeIdentity = false } = {}) {
+    const manual = this._manualNow();
     const order = new Map(this.selectionOrder().map((a, i) => [a, i + 1]));
     const accounts = this.accounts.map(a => ({
       ...(includeIdentity ? { name: a.name } : {}),
@@ -2699,6 +2826,8 @@ export class AccountManager {
         : {}),
       // Names, so the identity caller only.
       ...(includeIdentity ? { modelRoutes: this.modelRoutes() } : {}),
+      // The manual pick (useAccount) while it can serve, or null.
+      ...(includeIdentity ? { manualAccount: manual ? { name: manual.name, n: manual.index + 1 } : null } : {}),
       switchThreshold: this.switchThreshold,
       usableCount: accounts.filter(a => a.usable).length,
       totalCount: accounts.length,

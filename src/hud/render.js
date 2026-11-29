@@ -187,6 +187,12 @@ function isCurrent(data, account) {
   return id ? account.accountUuid === id : Boolean(data.currentAccount) && account.name === data.currentAccount;
 }
 
+/** Is this row the manual pick (`manualAccount`; a proxy before 2026-11-29 sends none)? */
+function isManual(data, account) {
+  const name = data.manualAccount?.name;
+  return typeof name === 'string' && account.name === name;
+}
+
 // The footer's cursor: the account name cell drawn in reverse video (SGR 7/27, no layout change).
 const cursorOn = (text, on) => (on ? `\x1b[7m${text}\x1b[27m` : text);
 
@@ -208,7 +214,7 @@ export function renderPool(data, { now = Date.now(), color = false, width = 100,
   const barWidth = narrow ? 6 : 13; const endWidth = narrow ? 12 : 14;
   const clean = (value, w) => slice(asciiName(value || '-'), w);
 
-  const row = ({ marker, label, plan, state, five, week, accent = '36', subscription, third, highlight = false }) => {
+  const row = ({ marker, label, plan, state, five, week, accent = '36', subscription, third, highlight = false, tag = null }) => {
     const bg = rows.length % 2 ? 235 : 239;
     const track = `48;5;${bg + 3}`;
     const prefix = `${marker} ${cursorOn(ljust(clean(label, nameWidth), nameWidth), highlight)} ${ljust(clean(plan, planWidth), planWidth)} ${ljust(state, stateWidth)}`;
@@ -216,7 +222,9 @@ export function renderPool(data, { now = Date.now(), color = false, width = 100,
       + poolBar(five[0], five[1], now, color, barWidth, track)
       + (grok || cursorPool ? '' : ` 7d ${poolBar(week[0], week[1], now, color, barWidth, track)}`)
       + (third ? ` 3p ${poolBar(third[0], third[1], now, color, barWidth, track)}` : '')
-      + (subscription !== undefined ? ` End ${subscriptionBar(subscription, now, color, endWidth)}` : '');
+      + (subscription !== undefined ? ` End ${subscriptionBar(subscription, now, color, endWidth)}` : '')
+      // Last on the row (the Claude table's tag place), so a narrow pane clips it first.
+      + (tag ? ` ${paint(tag, '35', color)}` : '');
     if (color) {
       const padding = ' '.repeat(Math.max(0, Math.min(width, 91) - visibleLen(rendered)));
       const background = `\x1b[48;5;${bg}m`;
@@ -252,6 +260,7 @@ export function renderPool(data, { now = Date.now(), color = false, width = 100,
       subscription: agy || grok || cursorPool ? undefined : account.subscription || {},
       third: agy ? quotaWindow(quota, '3p') : null,
       highlight: cursor != null && account.name === cursor,
+      tag: isManual(data, account) ? 'manual' : null,
     }));
   }
   return rows;
@@ -534,8 +543,11 @@ export function claudeRows(data, { now = Date.now(), theme = claudeTheme(), pinn
       + optionalCell(cols.end, end && ` ${accent}End${T.RESET} ${end}`, 5 + gaugeW(T, END_W));
     if (stale) row += ` ${T.DIM}${ageLabel(q.updatedAt, now)}${T.RESET}`;
     // Last on the row, so a narrow pane clips it first. `>` stays on the primary, where most requests go.
-    const tags = account.name === data.currentAccount
-      ? routes.map(r => `no ${routeName(r)}${r.account == null ? ' (no account)' : ''}`) : [];
+    // `manual`: the account picked to use now (`<pool> use`, the footer's Enter) — the order is not changed.
+    const tags = isManual(data, account) ? ['manual'] : [];
+    if (account.name === data.currentAccount) {
+      tags.push(...routes.map(r => `no ${routeName(r)}${r.account == null ? ' (no account)' : ''}`));
+    }
     tags.push(...routes.filter(r => r.n === n).map(r => `${routeName(r)} here`));
     if (tags.length) row += ` ${T.MAGENTA}${tags.join(', ')}${T.RESET}`;
     rows.push([row, bg]);
@@ -602,6 +614,7 @@ export function fromRemote(data) {
     currentAccount: accounts.find(a => a.active)?.name ?? null,
     accounts: out,
     ...(Array.isArray(data.modelRoutes) ? { modelRoutes: data.modelRoutes } : {}),
+    ...(data.manualAccount && typeof data.manualAccount === 'object' ? { manualAccount: data.manualAccount } : {}),
   };
 }
 

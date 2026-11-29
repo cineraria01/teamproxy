@@ -130,10 +130,11 @@ test('HUD page: an action names its account; 409 account_changed re-reads the li
   assert.match(hud.byId.get('msg').textContent, /계정 목록이 바뀌었습니다.*다시 고르세요/);
   assert.equal(hud.byId.get('msg').className, 'err');
   assert.deepEqual(hud.calls.map(c => c.method), ['GET', 'POST', 'GET'], 'the list is read again');
-  // The priority buttons send the name too.
-  hud.button('맨 앞으로').onclick();
+  // 「이 계정 쓰기」 (manual switchover, the footer's Enter) sends the name too.
+  hud.button('이 계정 쓰기').onclick();
   await ticks();
-  assert.deepEqual(JSON.parse(hud.calls[3].body), { name: 'a1', priority: 'top' });
+  assert.equal(hud.calls[3].path, '/teamproxy/accounts/1/use');
+  assert.deepEqual(JSON.parse(hud.calls[3].body), { name: 'a1' });
   // Back from a hidden tab: the list is refreshed at once, not on the next 10 s tick.
   const before = hud.calls.length;
   hud.document.hidden = true;
@@ -142,6 +143,31 @@ test('HUD page: an action names its account; 409 account_changed re-reads the li
   hud.listeners.visibilitychange?.forEach(fn => fn());
   await ticks();
   assert.deepEqual(hud.calls.slice(before).map(c => c.method), ['GET']);
+});
+
+test('HUD page: the picked card says 수동 and offers 자동으로 (use/auto); a refused pick says why', async () => {
+  const status = { pool: 'claude', version: null, requests: { active: 0 }, updatedAt: new Date().toISOString(),
+    manualAccount: { name: 'a2', n: 2 },
+    accounts: [{ n: 1, name: 'a1', enabled: true, state: 'ready', order: 1 },
+      { n: 2, name: 'a2', enabled: true, active: true, state: 'ready', order: 2 }] };
+  const hud = runHud((path, init) => init.method === 'GET' ? [200, status]
+    : path === '/teamproxy/use/auto' ? [200, { ok: true, released: 'a2', current: 'a1' }]
+      : [409, { error: 'account_unusable', n: 1, name: 'a1', reason: 'limit' }]);
+  await ticks();
+  const badges = [];
+  const walk = node => { if (node.className?.startsWith?.('badge')) badges.push(node.textContent); node.children.forEach(walk); };
+  walk(hud.byId.get('list'));
+  assert.deepEqual(badges, ['대기', '선택 · 수동 · 대기']);
+  assert.equal(hud.button('맨 앞으로'), null);
+  assert.equal(hud.button('자동 순서'), null);
+  hud.button('자동으로').onclick();
+  await ticks();
+  assert.deepEqual([hud.calls[1].path, hud.calls[1].body], ['/teamproxy/use/auto', undefined]);
+  assert.match(hud.byId.get('msg').textContent, /자동 순서로 돌아갔습니다/);
+  hud.button('이 계정 쓰기').onclick();
+  await ticks();
+  assert.match(hud.byId.get('msg').textContent, /a1: 지금 쓸 수 없습니다 — 한도\(방금 다시 쟀음\)\. 아무것도 바꾸지 않았습니다\./);
+  assert.equal(hud.byId.get('msg').className, 'err');
 });
 
 const NOW = Date.parse('2026-11-13T00:00:00Z');
@@ -163,7 +189,8 @@ test('status JSON: claude has every cell, other pools null where the footer has 
     agyGroups: { '3p': { fiveHour: { utilization: 0.2, reset: NOW + 1000 }, weekly: { utilization: 0.5, reset: NOW + 2000 } } },
   };
   const claude = buildTeamproxyStatus(snapshot(quota), { pool: 'claude', version: 'abc12345', now: NOW });
-  assert.deepEqual(Object.keys(claude), ['pool', 'version', 'accounts', 'modelRoutes', 'requests', 'updatedAt']);
+  assert.deepEqual(Object.keys(claude), ['pool', 'version', 'accounts', 'modelRoutes', 'manualAccount', 'requests', 'updatedAt']);
+  assert.equal(claude.manualAccount, null, 'no pick: the automatic order');
   // A snapshot without routes (another pool, an older AccountManager): an empty list.
   assert.deepEqual(claude.modelRoutes, []);
   assert.deepEqual(claude.requests, { active: 2 });

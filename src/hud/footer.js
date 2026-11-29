@@ -3,8 +3,10 @@
 //
 // A thin screen over the proxy's own API (the proxy is the only place that holds account state): every two seconds
 // it reads GET /teamclaude/status and draws the table (src/hud/render.js, the drawing the Claude status line uses
-// too); a key sends one of the existing commands — POST /teamproxy/accounts/<n>/priority|enable|disable and
-// POST /teamproxy/reload — the same config edits as `<pool> priority|enable|disable|reload` and the phone page.
+// too); a key sends one of the existing commands — POST /teamproxy/accounts/<n>/use (Enter, 1–9: use this account
+// now, the order unchanged) and POST /teamproxy/use/auto (0), the same running-state switch as `<pool> use`;
+// POST /teamproxy/accounts/<n>/enable|disable and POST /teamproxy/reload, the same as `<pool> enable|disable|reload`
+// and the phone page. Which account is the manual pick it reads from the status only (never remembers it itself).
 // It never writes the config file. It calls 127.0.0.1 only, follows no redirect, uses no environment proxy, and
 // shows no key, token or e-mail of its own.
 //
@@ -59,7 +61,13 @@ export function parseKeys(data) {
   return keys;
 }
 
-/** Why an account cannot take the front right now ('' when it can). */
+// Why the proxy refused `use` (AccountManager._manualBlock codes) when the status read has no better words.
+const UNUSABLE = {
+  disabled: '꺼진 계정 — e로 먼저 켜세요', error: '오류 상태', throttled: '잠시 막힘', cooling: '모델 용량 대기 중',
+  limit: '한도', removed: '계정 목록에 없음',
+};
+
+/** Why an account cannot be used right now ('' when it can). */
 function unusableReason(account, data, now) {
   const state = accountState(account, now);
   if (state === 'off') return '꺼진 계정 — e로 먼저 켜세요';
@@ -128,7 +136,7 @@ export function createFooter({
   function guide() {
     const count = Math.min(9, state.data?.accounts.length || 0);
     const digits = count > 1 ? `1~${count} 바로` : count === 1 ? '1 바로' : null;
-    return ' ' + ['↑↓ 고르기', 'Enter 이 계정으로', digits, '0 자동 순서', 'e 켜기/끄기', 'R 다시 재기', 'Esc 숨기기']
+    return ' ' + ['↑↓ 고르기', 'Enter 이 계정 쓰기', digits, '0 자동으로', 'e 켜기/끄기', 'R 다시 재기', 'Esc 숨기기']
       .filter(Boolean).join(' · ');
   }
 
@@ -226,6 +234,16 @@ export function createFooter({
     state.cursor = names[Math.min(names.length - 1, Math.max(0, at + step))];
   }
 
+  /** 0: drop the manual pick, back to the automatic order (the proxy picks at once). */
+  async function useAuto() {
+    let config;
+    try { config = readJson(configPath); } catch { say(false, '설정 파일이 없음'); return; }
+    const res = await post(config, '/teamproxy/use/auto', null);
+    if (!res) return;
+    if (!res.released) say(true, `이미 자동 순서입니다${res.current ? ` (지금 ${asciiName(res.current)})` : ''}`);
+    else say(true, `자동으로: ${asciiName(res.released)} 수동 풀림${res.current ? ` — 지금 ${asciiName(res.current)}` : ''}`);
+  }
+
   /** POST one action for the account named `name`, its number looked up in a status read now. */
   async function act(action, name) {
     const loaded = await load();
@@ -235,22 +253,29 @@ export function createFooter({
     if (index < 0) { say(false, '계정 목록이 바뀌었습니다 — 다시 고르세요'); state.cursor = null; return; }
     const account = data.accounts[index];
     const shown = asciiName(name);
-    if (action === 'top') {
-      const why = unusableReason(account, data, now());
-      if (why) { say(false, `${shown}: 지금 못 씀 — ${why}`); return; }
+    // Off, errored, rate limited or cooling: nothing to ask. At its limit: the proxy measures it once first
+    // (an operator may just have reset it upstream).
+    if (action === 'use' && ['off', 'error', 'wait', 'cool'].includes(accountState(account, now()))) {
+      say(false, `${shown}: 지금 못 씀 — ${unusableReason(account, data, now())}`);
+      return;
     }
-    const path = `/teamproxy/accounts/${index + 1}/${action === 'top' || action === 'auto' ? 'priority' : action}`;
-    const body = action === 'top' ? { priority: 'top', name } : action === 'auto' ? { priority: 'auto', name } : { name };
-    const res = await post(config, path, body);
+    const res = await post(config, `/teamproxy/accounts/${index + 1}/${action}`, { name });
     if (!res) return;
+    if (res.unusable) {
+      const fresh = await load();
+      const measured = fresh.data?.accounts.find(a => a.name === name);
+      const why = (measured && unusableReason(measured, fresh.data, now()))
+        || UNUSABLE[res.unusable.reason] || asciiName(String(res.unusable.reason));
+      say(false, `${shown}: 지금 못 씀 — ${why}${res.unusable.reason === 'limit' ? ' (방금 다시 쟀음)' : ''}`);
+      return;
+    }
     const was = data.accounts.find(a => (data.currentAccountUuid ? a.accountUuid === data.currentAccountUuid
       : a.name === data.currentAccount))?.name;
-    if (action === 'top') {
+    if (action === 'use') {
       say(true, STICKY_POOLS.has(pool)
-        ? `맨 앞으로: ${shown} — 새 대화부터 ${shown} (이어 가는 대화는 그 계정에 남음)`
-        : `맨 앞으로: ${shown} — 다음 요청부터 ${shown}${was && was !== name ? ` (처리 중인 요청은 ${asciiName(was)}에서 끝남)` : ''}`);
-    } else if (action === 'auto') say(true, `자동 순서로: ${shown}`);
-    else say(true, `${action === 'enable' ? '켬' : '끔'}: ${shown}`);
+        ? `이 계정 쓰기: ${shown} — 새 대화부터 ${shown} (이어 가는 대화는 그 계정에 남음)`
+        : `이 계정 쓰기: ${shown} — 다음 요청부터 ${shown}${was && was !== name ? ` (처리 중인 요청은 ${asciiName(was)}에서 끝남)` : ''}`);
+    } else say(true, `${action === 'enable' ? '켬' : '끔'}: ${shown}`);
   }
 
   /** Send a POST; on failure say why and return null. */
@@ -272,6 +297,10 @@ export function createFooter({
     let error = null;
     try { error = JSON.parse(res.body)?.error; } catch { /* not JSON */ }
     const type = typeof error === 'string' ? error : error?.type;
+    // `use` of an account that cannot serve: the caller words it from a fresh status read.
+    if (res.status === 409 && type === 'account_unusable') {
+      try { return { unusable: JSON.parse(res.body) }; } catch { return { unusable: {} }; }
+    }
     if (res.status === 409 && type === 'account_changed') { say(false, '계정 목록이 바뀌었습니다 — 다시 고르세요'); state.cursor = null; }
     else if (res.status === 409 && type === 'quota_reload_unavailable') say(false, '아직 프록시를 지난 요청이 없어 다시 잴 수 없음');
     else if (res.status === 401) say(false, '프록시 키가 맞지 않음 (설정 파일의 proxy.apiKey)');
@@ -299,12 +328,12 @@ export function createFooter({
     if (state.busy) return;
     if (name === 'up' || name === 'down') { moveCursor(name === 'up' ? -1 : 1); draw(); return; }
     let task = null;
-    if (name === 'enter' || name === '0' || name === 'e') {
+    if (name === '0') task = useAuto;
+    else if (name === 'enter' || name === 'e') {
       if (!state.cursor || !orderedNames().includes(state.cursor)) {
         say(false, '↑↓로 먼저 계정을 고르세요');
         state.cursor = null;
-      } else if (name === 'enter') task = () => act('top', state.cursor);
-      else if (name === '0') task = () => act('auto', state.cursor);
+      } else if (name === 'enter') task = () => act('use', state.cursor);
       else {
         const account = state.data.accounts.find(a => a.name === state.cursor);
         if (account.enabled === false) task = () => act('enable', state.cursor);
@@ -314,7 +343,7 @@ export function createFooter({
     } else if (/^[1-9]$/.test(name)) {
       const account = state.data?.accounts[Number(name) - 1];
       if (!account) say(false, `${name}번 계정이 없음`);
-      else { state.cursor = account.name; task = () => act('top', account.name); }
+      else { state.cursor = account.name; task = () => act('use', account.name); }
     } else if (name === 'R') task = reload;
     else { draw(); return; }
     if (task) {
@@ -398,7 +427,7 @@ export function lastUsage(path) {
 const USAGE = `Usage: footer.js --pool claude|codex|agy|grok|cursor [--config PATH] [--parent-pid PID] [--pane-file PATH]
                  [--pin N] [--plain] [--once]
   Draws the pool's account table every two seconds and takes keys:
-  ↑↓ (k/j) choose · Enter / 1-9 this account to the front · 0 back to the automatic order · e enable/disable
+  ↑↓ (k/j) choose · Enter / 1-9 use this account now (the order unchanged) · 0 back to automatic · e enable/disable
   (disable asks twice) · R re-measure · Esc hide the cursor and the key line.
   --once prints the table one time and exits (1 when the proxy did not answer).`;
 

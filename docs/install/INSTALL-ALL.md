@@ -594,8 +594,8 @@ teamclaude remote off         # 원격 요청 거절 + serve 끔
 1. 아이폰에 **Tailscale 앱**을 깔고 프록시 PC와 **같은 계정**으로 로그인한다(둘 다 로그인돼 있어야 한다).
 2. 사파리에서 `https://<기계>.<tailnet>.ts.net:8456/teamproxy/hud`를 연다. 처음 한 번 토큰을 넣으면 그 브라우저에만
    저장된다. 계정은 프록시가 고르는 차례로 놓이고(순번 배지 `#n`, 같은 값은 같은 번호), 계정마다 5h·7d·Fable 막대, 상태,
-   켜기·끄기·맨 앞으로(`priority top`)·자동 순서 단추, 「사용량 다시 불러오기」가 있고
-   10초마다 새로 고친다(= `<풀> enable|disable|priority|reload`). 공유 → 홈 화면에 추가로 앱처럼 쓸 수 있다.
+   켜기·끄기·「이 계정 쓰기」(순서는 그대로 두고 그 계정을 지금 쓰기, 고른 계정 카드에는 「수동」과 「자동으로」) 단추,
+   「사용량 다시 불러오기」가 있고 10초마다 새로 고친다(= `<풀> enable|disable|use|reload`). 공유 → 홈 화면에 추가로 앱처럼 쓸 수 있다.
 3. **API 주소와 키를 바꿀 수 있는 앱**(Anthropic·OpenAI 호환 클라이언트, 셀비 「원격 프록시」)은 주소에
    `https://<기계>.<tailnet>.ts.net:8456`(Codex 풀은 `:8457`), 키 칸에 토큰을 넣는다. `http://` 평문 주소는 쓰지 않는다.
    원격 `/byok`(셀비 「원격 프록시」의 Claude 글 AI)는 **이 기계 BYOK가 켜져 있어야 한다**(설정 `byok.enabled`·`byok.apiKey` 뒤 `teamclaude restart`). 토큰만 보내면 프록시가 BYOK 키를 넣어 주고, 꺼져 있으면 409 `byok_off`.
@@ -656,7 +656,8 @@ teamclaude remote use --off    # 끄기 = 되돌리기 (설정의 client 칸을 
   승인 생략(`--dangerously-skip-permissions`)은 로컬 풀과 같은 규칙으로 붙는다.
 - 관리(원격 풀 전체에 적용): `status`·`accounts`(원격 표: 번호·이름·상태·주간·Fable·5시간·우선·`*` 지금 계정·처리 중 요청,
   `status --json`은 원격 응답 그대로에 `ok`·`running`·`remote`를 얹은 것, `accounts --json`은 `ok`·`running`·`remote`·`pool`·`accounts`
-  다섯 칸) · `reload` · `enable|disable <번호|이름>` · `priority <번호|이름> <n|top|auto>`(이름은 앞부분만
+  다섯 칸) · `reload` · `enable|disable <번호|이름>` · `priority <번호|이름> <n|top|auto>` · `use <번호|이름|auto>`
+  (순서는 그대로 두고 그 계정을 지금 쓰기, 못 쓰게 되거나 `auto`면 자동 순서로; 표에 `(수동)`)(이름은 앞부분만
   써도 하나로 정해지면 된다) · `restart` = 이 기계에 서버가 없으니 원격 reload로 대신한다(원격 풀 재시작은 원격 API에 없고,
   하면 그 기계 세션이 모두 끊긴다).
 - 여기서 못 하는 것(`login`·`logout`·`import`·`remove`·`update`·`server`·`stop`·`env`·`remote on|off|token` …)은 한국어 안내와

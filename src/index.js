@@ -225,7 +225,7 @@ if (cliProvider !== 'anthropic') {
 }
 const command = args[0];
 // Commands that take --json and print one machine-readable object (see machineCommand).
-const MACHINE_COMMANDS = new Set(['accounts', 'status', 'enable', 'disable', 'priority', 'remove', 'reload']);
+const MACHINE_COMMANDS = new Set(['accounts', 'status', 'enable', 'disable', 'priority', 'use', 'remove', 'reload']);
 // agy mode = the `agy` prefix (which sets the env above) or an inherited
 // TEAMCLAUDE_PROVIDER=agy (the supervised worker, a wrapper).
 const AGY_MODE = process.env.TEAMCLAUDE_PROVIDER === 'agy';
@@ -359,6 +359,10 @@ switch (command) {
     break;
   case 'priority':
     await setPriorityCommand();
+    process.exit(0);
+    break;
+  case 'use':
+    await useCommand(false);
     process.exit(0);
     break;
   case 'subscription':
@@ -1795,6 +1799,8 @@ async function proxyWorkerCommand() {
     const cur = quotaCache.currentAccount
       && accountManager.accounts.find(a => a.name === quotaCache.currentAccount);
     if (cur) accountManager.currentIndex = cur.index;
+    // The manual pick survives a restart while that account can still serve.
+    accountManager.restoreManual(quotaCache.manualAccount);
     console.log(`[TeamClaude] Restored quota snapshot for ${quotaCache.accounts.length} account(s)`);
   }
   // Pools without the re-evaluation timer (agy, grok, cursor) never re-pick on
@@ -1803,6 +1809,7 @@ async function proxyWorkerCommand() {
   const quotaSnapshot = () => ({
     savedAt: new Date().toISOString(),
     currentAccount: accountManager.accounts[accountManager.currentIndex]?.name || null,
+    manualAccount: accountManager.exportManual(),
     accounts: accountManager.exportQuotaState(),
     // The committed warm-up probe template — persisting it lets forced
     // re-measure (TUI R) and warm-up probes work immediately after a restart,
@@ -1886,6 +1893,8 @@ async function proxyWorkerCommand() {
       // (before listen), and the TUI only starts inside the listen callback, so
       // this closure never runs before the binding is initialized.
       refreshQuota: () => server.refreshQuotaAll(),
+      // s = use this account now (manual switchover), the same path as the footer's Enter.
+      useAccount: account => server.useAccount(account),
       reauthenticate: async account => {
         if (account.provider === 'codex' || config.provider === 'codex') {
           const credentials = await loginCodexCredentials();
@@ -3013,6 +3022,7 @@ async function machineCommand() {
   console.log = (...parts) => console.error(...parts); // stdout carries exactly one JSON object
   const positional = args.slice(1).filter(a => a !== '--json');
   const [name, rawPriority] = positional;
+  if (command === 'use') return useCommand(true);
   const config = await loadOrCreateConfig();
 
   if (command === 'accounts' || command === 'status') {
@@ -3030,6 +3040,8 @@ async function machineCommand() {
       switchThreshold: data?.switchThreshold ?? config.switchThreshold ?? null,
       // Where a model the current account cannot take goes (AccountManager.modelRoutes).
       modelRoutes: data?.modelRoutes ?? [],
+      // The manual pick ({name, n}; `<pool> use`), or null = the automatic order.
+      manualAccount: data?.manualAccount ?? null,
       accounts,
     });
   }
@@ -4292,6 +4304,72 @@ async function setPriorityCommand() {
   await noteRunningServerReload(config);
 }
 
+/**
+ * `<pool> use <number|name>` · `<pool> use auto`: manual switchover on the running server — use this account now,
+ * the order (priority, then weekly reset soonest) unchanged, until it cannot serve or `auto`. Running state only:
+ * the config is never written. The same POST /teamproxy/accounts/<n>/use · /teamproxy/use/auto as the footer.
+ */
+async function useCommand(json) {
+  // Here, not at module level: the command switch above runs before later top-level consts exist.
+  const UNUSABLE_TEXT = {
+    disabled: 'it is disabled (enable it first)', error: 'it is in an error state', throttled: 'it is rate limited for now',
+    cooling: 'it is waiting out a model capacity cooldown', limit: 'it is at its limit (measured again just now)',
+    removed: 'it is no longer in the pool',
+  };
+  const ref = args.slice(1).find(a => a !== '--json');
+  const cli = cliName();
+  const fail = (code, message) => {
+    if (json) machineFail(code, message);
+    console.error(message);
+    process.exit(1);
+  };
+  if (!ref) fail('usage', `Usage: ${cli} use <number|name>   (${cli} use auto = back to the automatic order)`);
+  const config = await loadOrCreateConfig();
+  const running = await findRunningServer(config).catch(() => null);
+  if (!running) fail('not_running', `The server is not running: ${cli} use picks an account of the running server (nothing is saved).`);
+  const key = config.proxy?.apiKey || config.remote?.token;
+  const call = async (method, path, body) => {
+    try {
+      const res = await fetch(`http://127.0.0.1:${running.port}${path}`, {
+        method,
+        headers: { ...(key ? { 'x-api-key': key } : {}), ...(body ? { 'content-type': 'application/json' } : {}) },
+        body: body ? JSON.stringify(body) : undefined,
+        signal: AbortSignal.timeout(60_000),
+      });
+      return { status: res.status, data: await res.json().catch(() => null) };
+    } catch (err) {
+      return fail('use_failed', `Could not reach the server: ${err.message}`);
+    }
+  };
+  if (ref === 'auto') {
+    const { status, data } = await call('POST', '/teamproxy/use/auto');
+    if (status === 404) fail('use_unsupported', `The running server does not know ${cli} use (update it, then ${cli} restart).`);
+    if (status !== 200) fail('use_failed', data?.error?.message || `HTTP ${status}`);
+    if (json) return emit({ ok: true, released: data.released ?? null, account: data.current ?? null, manual: false, applied: 'live' });
+    console.log(data.released
+      ? `Back to the automatic order (released "${data.released}"; now "${data.current}")`
+      : `Already on the automatic order (now "${data.current}")`);
+    return;
+  }
+  const listed = await call('GET', '/teamproxy/status');
+  if (listed.status !== 200 || !Array.isArray(listed.data?.accounts)) fail('use_failed', listed.data?.error?.message || `HTTP ${listed.status}`);
+  const accounts = listed.data.accounts;
+  const account = /^\d+$/.test(ref) ? accounts.find(a => a.n === Number(ref)) : accounts.find(a => a.name === ref);
+  if (!account) fail('account_not_found', `Account "${ref}" not found (${accounts.map(a => `${a.n}.${a.name}`).join(', ') || 'no accounts'})`);
+  const { status, data } = await call('POST', `/teamproxy/accounts/${account.n}/use`, { name: account.name });
+  if (status === 409 && data?.error === 'account_changed') {
+    fail('account_changed', `The account list changed (number ${data.n} is now "${data.name}"); nothing was changed — look again and retry.`);
+  }
+  if (status === 409 && data?.error === 'account_unusable') {
+    fail('account_unusable', `"${account.name}" cannot be used now: ${UNUSABLE_TEXT[data.reason] || data.reason}. Nothing was changed.`);
+  }
+  if (status === 404) fail('use_unsupported', `The running server does not know ${cli} use (update it, then ${cli} restart).`);
+  if (status !== 200) fail('use_failed', data?.error?.message || `HTTP ${status}`);
+  if (json) return emit({ ok: true, account: account.name, n: account.n, manual: true, applied: 'live' });
+  console.log(`Using "${account.name}" now (manual; the order is unchanged)`);
+  console.log(`  until it cannot serve (limit, disabled, error) — then the automatic order. Back now: ${cli} use auto`);
+}
+
 async function anthropicSubscriptionCommand() {
   const name = args[1];
   const state = args[2];
@@ -4370,6 +4448,7 @@ Commands:
   disable <name>      Disable an account
   enable <name>       Re-enable an account
   priority <name> <n> Set selection priority ("top" = ahead of all, "auto" clears it)
+  use <n|name|auto>   Use this account now, order unchanged, until it cannot serve ("auto" = back to the order)
   update [--all]      Update this pool's install to the fork's latest main (--dry-run, --ref, --no-restart, --wait SEC)
   remote on|off|status|token [--rotate]  Phone/remote access through tailscale serve (tailnet only)
   --version, -v       Print the version
@@ -4409,6 +4488,7 @@ Commands:
   disable <name>      Disable an account
   enable <name>       Re-enable an account
   priority <name> <n> Set selection priority ("top" = ahead of all, "auto" clears it)
+  use <n|name|auto>   Use this account now, order unchanged, until it cannot serve ("auto" = back to the order)
   update [--all]      Update this pool's install to the fork's latest main (--dry-run, --ref, --no-restart, --wait SEC)
   remote on|off|status|token [--rotate]  Phone/remote access through tailscale serve (tailnet only)
   --version, -v       Print the version
@@ -4448,6 +4528,7 @@ Commands:
   disable <name>      Disable an account
   enable <name>       Re-enable an account
   priority <name> <n> Set selection priority ("top" = ahead of all, "auto" clears it)
+  use <n|name|auto>   Use this account now, order unchanged, until it cannot serve ("auto" = back to the order)
   update [--all]      Update this pool's install to the fork's latest main (--dry-run, --ref, --no-restart, --wait SEC)
   remote on|off|status|token [--rotate]  Phone/remote access through tailscale serve (tailnet only)
   --version, -v       Print the version
@@ -4491,6 +4572,7 @@ Commands:
   disable <name>      Disable an account
   enable <name>       Re-enable an account
   priority <name> <n> Set selection priority ("top" = ahead of all, "auto" clears it)
+  use <n|name|auto>   Use this account now, order unchanged, until it cannot serve ("auto" = back to the order)
   api <path>          Call a ChatGPT backend endpoint with one account
   install-claude-wrapper   Install the transparent Claude launcher
   uninstall-claude-wrapper Remove it and restore the prior launchers
@@ -4536,6 +4618,9 @@ Commands:
                       a number go weekly reset soonest first; "top" = ahead of
                       every other; "auto" to return to automatic ordering —
                       weekly reset soonest drained first)
+  use <n|name|auto>   Use this account now without changing the order, until it
+                      cannot serve (limit, disabled, error); "auto" = back to
+                      the automatic order. Running server only, nothing saved
   subscription <name> <disabled|ok>
                       Mark an account's Claude subscription lapsed (kept out of
                       rotation, survives restarts) or clear the mark

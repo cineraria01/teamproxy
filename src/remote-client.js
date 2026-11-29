@@ -162,6 +162,12 @@ function failureLine(status, message) {
   return `원격 오류 HTTP ${status}: ${message || '본문 없음'}`;
 }
 
+// Why the pool refused `use` (AccountManager._manualBlock codes).
+const UNUSABLE = {
+  disabled: '꺼진 계정(먼저 켜세요)', error: '오류 상태', throttled: '잠시 막힘', cooling: '모델 용량 대기 중',
+  limit: '한도(방금 다시 쟀음)', removed: '풀에 없음',
+};
+
 /** One call to the remote surface. Throws RemoteError with a one-line Korean cause. */
 export async function remoteCall(client, method, path, body = undefined, { timeoutMs = 10_000, fetchImpl = fetch } = {}) {
   if (!validToken(client.token)) throw new RemoteError(BAD_SAVED_TOKEN);
@@ -187,6 +193,11 @@ export async function remoteCall(client, method, path, body = undefined, { timeo
   if (res.status === 409 && data?.error === 'account_changed') {
     throw new RemoteError(`계정 목록이 바뀌었습니다(${data.n ?? '?'}번은 지금 ${data.name ?? '?'}) — 아무것도 바꾸지 않았습니다. 목록을 다시 보고 다시 고르세요.`,
       'account_changed');
+  }
+  // `use` of an account that cannot serve now: nothing changed on the pool.
+  if (res.status === 409 && data?.error === 'account_unusable') {
+    throw new RemoteError(`${data.name ?? '?'}: 지금 쓸 수 없습니다 — ${UNUSABLE[data.reason] || data.reason || '이유 없음'}. 아무것도 바꾸지 않았습니다.`,
+      'account_unusable');
   }
   if (!res.ok) throw new RemoteError(failureLine(res.status, data?.error?.message));
   if (!data || typeof data !== 'object') throw new RemoteError(`원격 응답을 읽을 수 없습니다(HTTP ${res.status}).`);
@@ -227,7 +238,8 @@ export function formatRemoteStatus(data, url, now = Date.now()) {
     a.active ? '*' : '',
     String(a.n ?? ''),
     String(a.name ?? '-'),
-    (STATE[a.state] || String(a.state ?? '-')) + (a.enabled === false && a.state !== 'off' ? '(꺼짐)' : ''),
+    (STATE[a.state] || String(a.state ?? '-')) + (a.enabled === false && a.state !== 'off' ? '(꺼짐)' : '')
+      + (data.manualAccount?.name != null && data.manualAccount.name === a.name ? '(수동)' : ''),
     gauge(a.weekly, now),
     gauge(a.fable, now),
     a.session === null && data.pool === 'claude' ? '-' : gauge(a.session, now),
@@ -243,7 +255,7 @@ export function formatRemoteStatus(data, url, now = Date.now()) {
     line(head),
     ...rows.map(line),
     ...(rows.length ? [] : ['  (계정 없음)']),
-    '* = 지금 고르는 계정. 이 표와 아래 명령은 원격 풀 전체 기준입니다.',
+    '* = 지금 고르는 계정, (수동) = use로 고른 계정. 이 표와 아래 명령은 원격 풀 전체 기준입니다.',
   ].join('\n');
 }
 
@@ -267,10 +279,10 @@ export function resolveAccount(accounts, ref) {
 // ── commands ───────────────────────────────────────────────
 
 const HERE = 'teamclaude [Claude 옵션] · teamclaude -- <Claude 하위 명령> · status · accounts · reload · restart · '
-  + 'enable|disable <번호|이름> · priority <번호|이름> <n|top|auto> · remote use';
+  + 'enable|disable <번호|이름> · priority <번호|이름> <n|top|auto> · use <번호|이름|auto> · remote use';
 
 /**
- * status/accounts/reload/restart/enable/disable/priority and the refusals. Returns the exit code.
+ * status/accounts/reload/restart/enable/disable/priority/use and the refusals. Returns the exit code.
  * With `--json` stdout carries exactly one JSON object, as for a local pool (docs/install/APP-INSTALL.md):
  * `{ok: true, …}`, or `{ok: false, error, message}` on any failure; lines for people go to `err`.
  */
@@ -338,6 +350,36 @@ export async function clientCommand(command, argvIn, client, { out = console.log
         : r.enabled ? '켬' : '끔';
       out(`원격 풀 전체에 적용: ${r.n ?? account.n}. ${r.name ?? account.name} ${what}`);
       if (tiedWith.length) out(`  ${tiedWith.join(', ')}과 같은 순번 — 그 안에서는 주간 리셋 빠른 순`);
+      return 0;
+    }
+    if (command === 'use') {
+      // Manual switchover on the remote pool: running state there, the order and its config untouched.
+      const ref = argv[1];
+      if (!ref || ref.startsWith('-')) return fail('usage', '사용법: teamclaude use <번호|이름> (teamclaude use auto = 자동 순서로)');
+      if (ref === 'auto') {
+        const r = await remoteCall(client, 'POST', '/teamproxy/use/auto', {}, options);
+        if (json) out(JSON.stringify({ ok: true, released: r.released ?? null, account: r.current ?? null, manual: false, applied: 'live' }));
+        else out(r.released ? `원격 풀 전체에 적용: 자동 순서로 (${r.released} 수동 풀림, 지금 ${r.current ?? '?'})`
+          : `이미 자동 순서입니다 (지금 ${r.current ?? '?'})`);
+        return 0;
+      }
+      const account = resolveAccount((await remoteStatus(client, options)).accounts, ref);
+      let r;
+      try {
+        r = await remoteCall(client, 'POST', `/teamproxy/accounts/${account.n}/use`, { name: account.name }, options);
+      } catch (e) {
+        if (e instanceof RemoteError && e.code === 'account_changed' && !json) {
+          err(e.message);
+          try { out(formatRemoteStatus(await remoteStatus(client, options), client.url)); } catch { /* the line above stands */ }
+          return 1;
+        }
+        throw e;
+      }
+      if (json) out(JSON.stringify({ ok: true, account: r.name ?? account.name, n: r.n ?? account.n, manual: true, applied: 'live' }));
+      else {
+        out(`원격 풀 전체에 적용: 지금 ${r.n ?? account.n}. ${r.name ?? account.name} 사용 (순서는 그대로)`);
+        out('  못 쓰게 되면(한도·꺼짐·오류) 자동 순서로 돌아갑니다. 바로 되돌리기: teamclaude use auto');
+      }
       return 0;
     }
   } catch (e) {

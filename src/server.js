@@ -2085,10 +2085,37 @@ export function createProxyServer(accountManager, config, hooks = {}) {
   };
   const teamproxyError = (res, status, type, message) => sendJson(res, status, { type: 'error', error: { type, message } });
 
+  // One account's numbers now (a `use` of an account at its limit): the
+  // measurement R takes for it, nothing more. grok has no quota to poll.
+  async function remeasureAccount(account) {
+    try {
+      if (provider === 'codex') return Boolean(await refreshCodexAccount(account));
+      if (provider === 'agy') return await refreshAgyAccount(account);
+      if (provider === 'cursor') return await refreshCursorAccount(account);
+      if (provider === 'grok') return false;
+      return await warmupAccount(account, { force: true });
+    } catch {
+      return false;
+    }
+  }
+
+  // Manual switchover (AccountManager.useAccount): use `account` now, the order
+  // untouched. One at its limit only (not off, errored, throttled or cooling)
+  // is measured once first — an operator may just have reset it upstream, which
+  // the numbers here cannot know yet.
+  async function useAccountNow(account) {
+    const first = accountManager.useAccount(account);
+    if (first.ok || first.reason !== 'limit') return first;
+    await remeasureAccount(account);
+    return accountManager.useAccount(account);
+  }
+
   // GET /teamproxy/status | /teamproxy/hud, POST /teamproxy/reload,
-  // POST /teamproxy/accounts/<n>/{enable,disable,priority}. Actions write the
-  // config exactly like `<pool> enable|disable|priority` and reload the accounts
-  // the same way (hooks.onAccountAction); reload is the `<pool> reload` probe.
+  // POST /teamproxy/accounts/<n>/{enable,disable,priority,use}, POST /teamproxy/use/auto.
+  // enable/disable/priority write the config exactly like `<pool> enable|disable|priority`
+  // and reload the accounts the same way (hooks.onAccountAction); use and
+  // use/auto change only the running state (manual switchover, no config
+  // write); reload is the `<pool> reload` probe.
   async function handleTeamproxy(req, res) {
     const path = req.url.split('?', 1)[0];
     const pool = TEAMPROXY_POOLS[provider];
@@ -2122,7 +2149,13 @@ export function createProxyServer(accountManager, config, hooks = {}) {
       sendJson(res, 200, { ...result, total: accountManager.accounts.length });
       return;
     }
-    const match = /^\/teamproxy\/accounts\/([1-9]\d{0,3})\/(enable|disable|priority)$/.exec(path);
+    if (path === '/teamproxy/use/auto') {
+      const released = accountManager.releaseManual();
+      const current = accountManager.accounts[accountManager.currentIndex];
+      sendJson(res, 200, { ok: true, released: released?.name ?? null, current: current?.name ?? null });
+      return;
+    }
+    const match = /^\/teamproxy\/accounts\/([1-9]\d{0,3})\/(enable|disable|priority|use)$/.exec(path);
     if (!match) {
       teamproxyError(res, 404, 'not_found_error', 'Unknown teamproxy resource.');
       return;
@@ -2150,6 +2183,16 @@ export function createProxyServer(accountManager, config, hooks = {}) {
       }
     } else if (body === undefined) {
       teamproxyError(res, 400, 'invalid_request_error', 'Invalid body.');
+      return;
+    }
+    if (action === 'use') {
+      const verdict = await useAccountNow(account);
+      if (!verdict.ok) {
+        // reason: disabled | error | throttled | cooling | limit | removed (AccountManager._manualBlock).
+        sendJson(res, 409, { error: 'account_unusable', n: Number(match[1]), name: account.name, reason: verdict.reason });
+        return;
+      }
+      sendJson(res, 200, { ok: true, n: Number(match[1]), name: account.name, manual: true });
       return;
     }
     if (!hooks.onAccountAction) {
@@ -3269,6 +3312,8 @@ export function createProxyServer(accountManager, config, hooks = {}) {
   // re-measure. Kept off the HTTP surface — it spends real upstream requests,
   // so only a deliberate local action should trigger it.
   server.refreshQuotaAll = joinQuotaReload;
+  // The TUI's `s` takes the same path as POST /teamproxy/accounts/<n>/use.
+  server.useAccount = useAccountNow;
   server.refreshAnthropicQuotaAll = refreshAnthropicQuotaAll;
   server.remeasureStale = remeasureStale;
   // cursor: the worker's h2c listener (index.js listens on it and hands its

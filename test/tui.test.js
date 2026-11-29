@@ -67,29 +67,52 @@ test('normal mode: ↑/↓ move a selection cursor over the accounts (clamped at
   tui._keyNormal('up'); tui._keyNormal('up'); assert.equal(tui.selIdx, 0, 'clamped at the top');
 });
 
-test('normal mode: "s" moves the ↑/↓-selected account to the front of the order and saves it (= priority top)', async () => {
+const settle = () => new Promise(resolve => setImmediate(resolve));
+
+test('normal mode: "s" uses the ↑/↓-selected account now (manual switchover): order, priorities and config untouched', async () => {
   const { tui, am, config, mutations } = makeTUI(['a0', 'a1', 'a2']);
   am.setPriority(am.accounts[0], 0); config.accounts[0].priority = 0; // a0 pinned #1 by the CLI
+  const order = am.selectionOrder().map(a => a.name);
   tui.mode = 'normal'; tui.selAcct = am.accounts[2];
   tui._keyNormal('s');
-  assert.equal(am.accounts[2].priority, -1, 'one below the smallest other value, like `priority top`');
-  assert.equal(am.orderRank(am.accounts[2]), 1);
-  assert.equal(am.accounts[0].priority, 0, 'the others keep their values');
+  await settle();
+  assert.equal(am.manualAccount, am.accounts[2]);
   assert.equal(am.currentIndex, 2, 'active account is the selected one');
-  assert.equal(config.accounts[2].priority, -1);
+  assert.deepEqual(am.accounts.map(a => a.priority), [0, null, null], 'no priority written');
+  assert.deepEqual(am.selectionOrder().map(a => a.name), order);
+  assert.equal(config.accounts[2].priority, undefined);
   await tui._saving;
-  assert.deepEqual(mutations.at(-1).patches.map(p => [p.account.name, p.fields.priority]), [['a2', -1]]);
+  assert.equal(mutations.length, 0, 'nothing saved');
+  assert.match(tui.log[0].msg, /Using "a2" now \(manual; the order is unchanged\)/);
+  assert.match(tui._renderAcct(am.accounts[2], 1, 10, true), /manual/);
   assert.equal(tui.mode, 'normal');
 });
 
-test('normal mode: "s" on an account that cannot serve leaves the order alone', async () => {
-  const { tui, am, mutations } = makeTUI(['a0', 'a1']);
-  am.accounts[1].rateLimitedUntil = Date.now() + 60_000;
+test('normal mode: "s" takes the server\'s use path (the one POST /teamproxy/accounts/<n>/use takes)', async () => {
+  const am = new AccountManager([{ name: 'a0', type: 'apikey', apiKey: 'k0' }, { name: 'a1', type: 'apikey', apiKey: 'k1' }], 0.98, 0, 5);
+  const used = [];
+  const tui = new TUI({
+    accountManager: am, config: { accounts: [] }, saveConfig: async () => {}, syncAccounts: async () => 0, onQuit: () => {},
+    useAccount: async account => { used.push(account.name); return { ok: false, reason: 'limit' }; },
+  });
   tui.selAcct = am.accounts[1];
   tui._keyNormal('s');
+  await settle();
+  assert.deepEqual(used, ['a1']);
+  assert.match(tui.log[0].msg, /"a1" cannot serve now \(limit\) — nothing changed/);
+  assert.equal(am.manualAccount, null);
+});
+
+test('normal mode: "s" on an account that cannot serve changes nothing', async () => {
+  const { tui, am, mutations } = makeTUI(['a0', 'a1']);
+  am.markRateLimited(am.accounts[1], 60);
+  tui.selAcct = am.accounts[1];
+  tui._keyNormal('s');
+  await settle();
   assert.equal(am.accounts[1].priority, null);
+  assert.equal(am.manualAccount, null);
   assert.equal(mutations.length, 0);
-  assert.match(tui.log[0].msg, /cannot serve now/);
+  assert.match(tui.log.at(-1).msg, /cannot serve now \(throttled\)/);
 });
 
 test('normal mode: "e" toggles the ↑/↓-selected account directly', () => {

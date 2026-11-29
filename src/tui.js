@@ -4,7 +4,6 @@ import { createHostTracker } from './system-metrics.js';
 import { subscriptionSnapshot } from './subscription.js';
 import { canReauthenticateTuiAccount, reauthenticateTuiAccount } from './reauth.js';
 import { findAccountByIdentity, findConfigAccount, planOAuthImport } from './config.js';
-import { applyAccountAction } from './remote.js';
 
 // ── ANSI helpers ─────────────────────────────────────────────
 
@@ -264,7 +263,7 @@ export function applyTuiAccountMutation(diskConfig, snapshot, accountManager, mu
 // ── TUI class ────────────────────────────────────────────────
 
 export class TUI {
-  constructor({ accountManager, config, saveConfig, syncAccounts, refreshQuota, reauthenticate, onQuit, eventLog }) {
+  constructor({ accountManager, config, saveConfig, syncAccounts, refreshQuota, useAccount, reauthenticate, onQuit, eventLog }) {
     // optional: the events log (<config>.events.log) for lines the TUI says itself (key actions, R results)
     this.eventLog = eventLog || null;
     this.am = accountManager;
@@ -272,6 +271,10 @@ export class TUI {
     this.saveConfig = saveConfig;
     this.syncAccounts = syncAccounts;
     this.refreshQuota = refreshQuota;  // optional: forced fleet quota re-measure (R)
+    // s: use this account now (manual switchover) — the server's own path (server.useAccount, the same
+    // as POST /teamproxy/accounts/<n>/use, which measures an account at its limit first); without a
+    // server (tests) the AccountManager's pick alone.
+    this.useAccount = useAccount || (async account => this.am.useAccount(account));
     this.reauthenticate = reauthenticate || (async () => {
       throw new Error('OAuth re-authentication is not configured');
     });
@@ -454,7 +457,7 @@ export class TUI {
     if (k === 'up' || k === 'k') this._moveSel(-1);
     else if (k === 'down' || k === 'j') this._moveSel(+1);
     // The action keys act DIRECTLY on the cursor-selected account (object-anchored).
-    else if (k === 's') { const a = this._selected(); if (a) this._doMoveToFront(a); }
+    else if (k === 's') { const a = this._selected(); if (a) this._doUse(a); }
     else if (k === 'e') { const a = this._selected(); if (a) this._doToggleEnabled(a.index); }
     else if (k === 'o') { const a = this._selected(); if (a) { this.orderAccount = a; this.mode = 'order'; } }
     else if (k === 'r') { const a = this._selected(); if (this._canReauthenticate(a)) this._doReauthenticate(a); }
@@ -787,23 +790,21 @@ export class TUI {
   }
 
   /**
-   * `s`: put the account first in the order — the same edit as `<pool> priority
-   * <name> top` and the phone page's 「맨 앞으로」 (one below the smallest value any
-   * other account has), so live sessions follow it and it survives re-evaluation.
+   * `s`: use this account now — the footer's Enter, `<pool> use` and the phone
+   * page's 「이 계정 쓰기」 (manual switchover): the order and the config are
+   * left alone; the proxy keeps it until it cannot serve. The order itself is
+   * set with `o`.
    */
-  _doMoveToFront(account) {
-    if (!this.am.isUsableView(account)) {
-      this._addLog(`"${account.name}" cannot serve now (limit, disabled or error) — order unchanged`);
+  async _doUse(account) {
+    let verdict;
+    try {
+      verdict = await this.useAccount(account);
+    } catch (err) {
+      this._addLog(`Could not use "${account.name}": ${err.message}`);
       return;
     }
-    const target = { priority: account.priority };
-    applyAccountAction(target, 'priority', { top: true }, this.am.accounts.filter(a => a !== account));
-    this.am.setPriority(account, target.priority);
-    const cfg = findAccountByIdentity(this.config.accounts, account);
-    if (cfg) cfg.priority = target.priority;
-    this._addLog(`Moved "${account.name}" to the front of the order`);
-    this._pendingPriority.add(account);
-    this._scheduleSave();
+    if (verdict?.ok) this._addLog(`Using "${account.name}" now (manual; the order is unchanged)`);
+    else this._addLog(`"${account.name}" cannot serve now (${verdict?.reason ?? 'unknown'}) — nothing changed`);
   }
 
   // ── ordering (priority expressed as a movable rank, not a typed number) ──────
@@ -1086,7 +1087,9 @@ export class TUI {
           // Not usable now (at the switch threshold, or otherwise out — the
           // same `usable` status JSON reports): never "active". The read-only
           // view of that check: drawing must not sweep or log.
-          case 'active':    status = !this.am.isUsableView(a) ? yellow('limit') : isCur ? green('active') : 'active'; break;
+          // `manual`: the account picked to use now (s, `<pool> use`); manualView reads only.
+          case 'active':    status = !this.am.isUsableView(a) ? yellow('limit')
+            : this.am.manualView() === a ? green('manual') : isCur ? green('active') : 'active'; break;
           case 'throttled': status = yellow('throttled'); break;
           case 'error':     status = red('error'); break;
           default:          status = a.status || 'ready';
@@ -1190,7 +1193,7 @@ export class TUI {
         const reauth = this._canReauthenticate(selected)
           ? `  ${red('재인증 필요')} [${bold('r')}]`
           : '';
-        return ` ${dim('↑↓')} select  ${bold('s')} front  ${bold('e')}toggle  ${bold('o')}rder  ${bold('d')}elete${reauth}  ${bold('a')}dd  ${bold('R')}eload  ${bold('q')}uit`;
+        return ` ${dim('↑↓')} select  ${bold('s')} use  ${bold('e')}toggle  ${bold('o')}rder  ${bold('d')}elete${reauth}  ${bold('a')}dd  ${bold('R')}eload  ${bold('q')}uit`;
       }
       case 'select':
         return ` ${dim('↑↓')} select  ${bold('Enter')} review deletion  ${bold('Esc')} cancel`;
