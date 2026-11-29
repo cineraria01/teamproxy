@@ -170,9 +170,9 @@ def herdr_footer(mode, cli):
             # Herdr sizes panes in pixels (about 60 px of chrome plus 20 px a row). This first size is a guess from
             # the config; the footer then fits its pane to the rows it really draws and really got (footer.js fit).
             call(app, "do", "layout.resize", json.dumps({"id": footer["pane"], "px": 60 + 20 * rows}))
-            if mode == "claude":
-                # The Claude Code status line drops the table the footer already shows.
-                env["TEAMCLAUDE_HUD"] = "1"
+            # Every pool's status line (Claude Code's, and src/hud/pool-statusline.js in the other four CLIs) drops
+            # the table the footer already shows.
+            env["TEAMCLAUDE_HUD"] = "1"
         except Exception as error:
             close()
             footer = {}

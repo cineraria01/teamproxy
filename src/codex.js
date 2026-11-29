@@ -387,7 +387,37 @@ function readCodexRouterCallerSecret(path) {
 // Sent only to the local router, which relays it to this proxy; never upstream.
 const CODEX_POOL_PLACEHOLDER_BEARER = 'teamcodex-pool';
 
-export function buildCodexProxyArgs(port, userArgs, { routerBaseUrl = null } = {}) {
+// The account table in Codex's own status line (src/hud/pool-statusline.js --mcp, outside the Herdr footer).
+export const CODEX_STATUSLINE_SERVER = 'teamproxy_statusline';
+// Measured on 0.172.0 (2026-11-29): `tui.status_line_provider` and the `tui_extensions_statusline` feature. An older
+// Codex would run the MCP server as a plain tool server, so it gets none of this.
+const CODEX_STATUSLINE_MIN_VERSION = [0, 172, 0];
+
+/** Does `codex --version` output name a Codex with the status line provider? */
+export function codexStatusLineVersionOk(output) {
+  const m = /codex-cli (\d+)\.(\d+)\.(\d+)/.exec(String(output));
+  if (!m) return false;
+  const got = m.slice(1, 4).map(Number);
+  const i = got.findIndex((v, k) => v !== CODEX_STATUSLINE_MIN_VERSION[k]);
+  return i < 0 || got[i] > CODEX_STATUSLINE_MIN_VERSION[i];
+}
+
+/**
+ * `-c` overrides that make pool-statusline.js the status line provider. The MCP server gets no environment from
+ * Codex, so the pool config path rides in its arguments; `width` is the terminal's columns at launch (Codex tells
+ * the provider no width). Values are JSON strings, which TOML reads the same.
+ */
+export function codexStatusLineArgs({ node, script, configPath, width = null }) {
+  const args = [script, '--mcp', '--pool', 'codex', '--config', configPath, ...(width ? ['--width', String(width)] : [])];
+  return [
+    '-c', 'features.tui_extensions_statusline=true',
+    '-c', `mcp_servers.${CODEX_STATUSLINE_SERVER}.command=${JSON.stringify(node)}`,
+    '-c', `mcp_servers.${CODEX_STATUSLINE_SERVER}.args=${JSON.stringify(args)}`,
+    '-c', `tui.status_line_provider={ server = "${CODEX_STATUSLINE_SERVER}", tool = "statusline" }`,
+  ];
+}
+
+export function buildCodexProxyArgs(port, userArgs, { routerBaseUrl = null, statusLine = [] } = {}) {
   // requires_openai_auth stays false: the proxy strips the client's
   // authorization/chatgpt-account-id and injects the pool account's, so a
   // local ~/.codex login adds nothing upstream — but requiring it lets a
@@ -425,6 +455,7 @@ export function buildCodexProxyArgs(port, userArgs, { routerBaseUrl = null } = {
     'model_provider="teamcodex_proxy"',
     '-c',
     `model_providers.teamcodex_proxy={ ${provider} }`,
+    ...statusLine,
   ];
   // -c overrides need embedded mode (Codex 0.166+ notice otherwise); a repeated flag is a parse error.
   const end = userArgs.indexOf('--');

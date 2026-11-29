@@ -22,6 +22,8 @@ async function fixture({ port = 4567, codexExits = [0] } = {}) {
   const tabLog = join(dir, 'tab-cli.json');
   await writeFile(join(dir, 'codex'), `#!/usr/bin/env node
 import { appendFileSync, readFileSync } from 'node:fs';
+// The status-line version probe (test/pool-statusline.test.js): too old, so no provider; not a launch.
+if (process.argv[2] === '--version') { console.log('codex-cli 0.1.0'); process.exit(0); }
 let calls = 0;
 try { calls = readFileSync(process.env.CODEX_LOG, 'utf8').split('\\n').filter(Boolean).length; } catch {}
 appendFileSync(process.env.CODEX_LOG, JSON.stringify({

@@ -241,11 +241,13 @@ console.log(JSON.stringify({
       config: null,
       userVar: 'kept',
     });
-    // An explicit mode, sandbox or the flag itself is kept as given, with nothing added.
+    // An explicit mode, sandbox or the flag itself is kept as given, with nothing added. (Under the footer, so the
+    // interactive `--sandbox` launch gets no status-line --settings: test/pool-statusline.test.js covers that.)
     for (const args of [['--mode', 'plan', '-p', 'x'], ['--sandbox'], ['--dangerously-skip-permissions', '-p', 'x']]) {
       const explicit = await runCli(['agy', 'run', '--', ...args], isolatedEnv(dir, {
         TEAMCLAUDE_CONFIG: configPath,
         TEAMAGY_AGY_BIN: fakeAgy,
+        TEAMCLAUDE_HUD: '1',
       }));
       assert.equal(explicit.status, 0, explicit.stderr);
       assert.deepEqual(JSON.parse(explicit.stdout.trim()).args, args);

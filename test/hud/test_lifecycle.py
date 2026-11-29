@@ -165,7 +165,8 @@ def herdr_footer():
         note = "starting without the account footer"
         # Codex: no config yet (the proxy is not up either): header, one row, the cache row and the key line.
         code, cli, recorded, output, _ = run(["--yolo"])
-        assert code == 0 and cli == [["run", "--", "--dangerously-bypass-approvals-and-sandbox"], None], cli
+        # With the footer open, the CLI's own status line (src/hud/pool-statusline.js) drops the table: every pool.
+        assert code == 0 and cli == [["run", "--", "--dangerously-bypass-approvals-and-sandbox"], "1"], cli
         # One split, focus back, one first size from the config; no reading of the footer's rows from hc.
         assert [c[:2] for c in recorded] == [["get", "t-me"], ["ls"], ["do", "pane.split"], ["do", "pane.focus"],
                                              ["do", "layout.resize"], ["do", "pane.close"]], recorded
@@ -185,6 +186,7 @@ def herdr_footer():
         (folder / "home/.config/teamgrok.json").write_text(json.dumps({"accounts": [{"name": f"g{i}"} for i in range(6)]}))
         code, cli, recorded, output, _ = run(["--grok"])
         assert json.loads(next(c for c in recorded if c[:2] == ["do", "layout.resize"])[2])["px"] == 60 + 20 * 9, recorded
+        assert cli == [["run", "--"], "1"], cli
         # A split that answers without a pane: the CLI starts alone and says why.
         code, cli, recorded, output, _ = run(["--yolo"], SPLIT_PANE="")
         assert code == 0 and cli[0] == ["run", "--", "--dangerously-bypass-approvals-and-sandbox"], cli

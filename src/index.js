@@ -8,6 +8,7 @@ import net from 'node:net';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
+import { fileURLToPath } from 'node:url';
 import { assertSafeProxyConfig, loadOrCreateConfig, loadConfig, atomicConfigUpdate, getConfigPath, getServerStatePath, writeServerState, readServerState, clearServerState, readQuotaCache, writeQuotaCache, writeQuotaCacheSync, removeQuotaTempFilesSync, normalizeTokenRefreshIntervalMs, applyOAuthTokens, createTokenRefreshPersister, findConfigAccount, planOAuthImport, storedCredentialMatches, syncAccountsFromDisk, teeConsoleToEventLog } from './config.js';
 import { AccountManager } from './account-manager.js';
 import { createProxyServer, isOriginFormTarget, keyMatches } from './server.js';
@@ -18,6 +19,8 @@ import {
   buildCodexProxyArgs,
   resolveCodexRouter,
   codexCliNotFoundMessage,
+  codexStatusLineArgs,
+  codexStatusLineVersionOk,
   importCodexCredentials,
   loginCodexCredentials,
   parseCodexCredentialsJson,
@@ -102,12 +105,13 @@ import {
   resolveCursorBin,
 } from './cursor.js';
 import { isCursorLanePath } from './cursor-openai.js';
+import { agySettingsArgs, installStatusLine, wantsInstall, wantsStatusLine } from './hud/pool-statusline.js';
 import {
   BAD_SAVED_TOKEN, approveClaudeApiKey, claudeGlobalConfigPath, clientChildEnv, clientCommand, clientOf, remoteUseCommand, validToken,
 } from './remote-client.js';
 import {
-  hasProcessTools, monotonicDeadline, processStartToken, psStartTime, serviceLifecycle, serviceStart, unverifiedServerHint,
-  updateCommand,
+  hasProcessTools, monotonicDeadline, poolStatusLine, processStartToken, psStartTime, serviceLifecycle, serviceStart,
+  unverifiedServerHint, updateCommand,
 } from './platform.js';
 import { RESTART_TIMEOUT_MS, quiesce } from './update.js';
 import {
@@ -3265,6 +3269,41 @@ function isClaudeSubcommand(claudeArgs) {
 // Every pool runs its agent CLI without approval prompts by default (2026-10-31 user request "teamproxy 모드는 기본
 // yolo"): the first name is the CLI's own flag that `--yolo` maps to (src/hud/launcher.py MODES). Arguments that
 // already give it or choose another approval, permission or sandbox mode get nothing. Returns what to put first.
+// The account table in the CLI's own status line when no Herdr footer shows it: this install's script (`update`
+// swaps src/ by rename, so the path stays). A function: the command dispatch above runs before module constants.
+function poolStatusLineScript() {
+  return fileURLToPath(new URL('./hud/pool-statusline.js', import.meta.url));
+}
+
+/**
+ * Codex: `-c` overrides that make pool-statusline.js its status line provider — the chat screen only, no footer,
+ * no provider of the user's own, and a Codex that has the provider (`codex --version` ≥ 0.172.0, measured).
+ */
+function codexStatusLine(clientArgs, codexBin, env) {
+  if (!poolStatusLine) return [];
+  let userConfig = '';
+  try { userConfig = readFileSync(join(env.CODEX_HOME || join(env.HOME || homedir(), '.codex'), 'config.toml'), 'utf8'); } catch { /* none */ }
+  if (!wantsStatusLine('codex', clientArgs, { env, userConfig })) return [];
+  const version = spawnSync(codexBin, ['--version'], { encoding: 'utf8', timeout: 5000, env, stdio: ['ignore', 'pipe', 'ignore'] });
+  if (!codexStatusLineVersionOk(version.stdout)) return [];
+  const columns = process.stdout.columns;
+  return codexStatusLineArgs({
+    node: process.execPath, script: poolStatusLineScript(), configPath: resolve(getConfigPath()),
+    // Codex tells its provider no width: the terminal's at launch, less a margin.
+    width: Number.isInteger(columns) && columns > 20 ? columns - 2 : null,
+  });
+}
+
+/** grok / cursor-agent: put the status line into the user's own settings once (no launch-time option exists). */
+function installPoolStatusLine(pool, clientArgs) {
+  if (!poolStatusLine || !wantsInstall(pool, clientArgs)) return;
+  try {
+    installStatusLine(pool, { env: process.env, script: poolStatusLineScript(), configPath: resolve(getConfigPath()) });
+  } catch (err) {
+    console.error(`[${pool === 'grok' ? 'TeamGrok' : 'TeamCursor'}] Status line not set up: ${err.message}`);
+  }
+}
+
 function defaultYolo(mode, clientArgs) {
   const names = {
     claude: ['--dangerously-skip-permissions', '--allow-dangerously-skip-permissions', '--permission-mode'],
@@ -3560,9 +3599,11 @@ async function runCommand(clientArgsOverride = null) {
     }
     // Decided once from the caller's arguments, so a crash resume keeps the same approval mode.
     const yolo = defaultYolo('codex', clientArgs);
+    // Also decided once: the crash resume keeps the account table in the status line.
+    const statusLine = codexStatusLine(clientArgs, codexBin, childEnv);
     const launchCodex = launchArgs => spawnSync(
       codexBin,
-      [...yolo, ...buildCodexProxyArgs(config.proxy.port, launchArgs, { routerBaseUrl: codexRouter?.baseUrl ?? null })],
+      [...yolo, ...buildCodexProxyArgs(config.proxy.port, launchArgs, { routerBaseUrl: codexRouter?.baseUrl ?? null, statusLine })],
       { stdio: 'inherit', env: childEnv },
     );
     let result = launchCodex(clientArgs);
@@ -4831,7 +4872,10 @@ async function agyRunCommand(config = null) {
   const clientArgs = args.slice(1);
   if (clientArgs[0] === '--') clientArgs.shift();
   const agyBin = resolveAgyBin();
-  const result = spawnSync(agyBin, [...defaultYolo('agy', clientArgs), ...clientArgs], {
+  // The account table in agy's status line, for this session only (agy never saves --settings).
+  const settings = poolStatusLine && wantsStatusLine('agy', clientArgs, { env: process.env })
+    ? agySettingsArgs({ script: poolStatusLineScript(), configPath: resolve(getConfigPath()) }) : [];
+  const result = spawnSync(agyBin, [...settings, ...defaultYolo('agy', clientArgs), ...clientArgs], {
     stdio: 'inherit',
     env: buildAgyRunEnv(process.env, running.port),
   });
@@ -5007,6 +5051,7 @@ async function grokRunCommand(config = null) {
   const clientArgs = args.slice(1);
   if (clientArgs[0] === '--') clientArgs.shift();
   const grokBin = resolveGrokBin();
+  installPoolStatusLine('grok', clientArgs);
   const result = spawnSync(grokBin, [...defaultYolo('grok', clientArgs), ...clientArgs], {
     stdio: 'inherit',
     env: buildGrokRunEnv(process.env, running.port),
@@ -5160,6 +5205,7 @@ async function cursorRunCommand(config = null) {
   const clientArgs = args.slice(1);
   if (clientArgs[0] === '--') clientArgs.shift();
   const cursorBin = resolveCursorBin();
+  installPoolStatusLine('cursor', clientArgs);
   const result = spawnSync(cursorBin, [...defaultYolo('cursor', clientArgs), ...clientArgs], {
     stdio: 'inherit',
     env: buildCursorRunEnv(process.env, running.port),

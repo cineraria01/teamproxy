@@ -48,7 +48,8 @@ Claude Code, Codex CLI, Antigravity CLI(`agy`), Grok Build CLI(`grok`), Cursor C
 이 저장소에는 프록시 말고 두 가지가 더 있다.
 
 - `src/hud/`: 하단 줄. `launcher.py`(CLI를 띄우고 그 아래 Herdr 분할 창에 하단 줄을 붙이는 실행기), `footer.js`(하단 줄 — 키로
-  계정 맨 앞으로·켜기/끄기·다시 재기), `render.js`(표 그리기 한 벌, 상태줄도 씀), `codex_login.py`(Codex 브라우저 로그인).
+  계정 맨 앞으로·켜기/끄기·다시 재기), `render.js`(표 그리기 한 벌, 상태줄도 씀), `pool-statusline.js`(하단 줄이 없을 때
+  Codex·agy·grok·cursor-agent 자기 상태 줄에 같은 표), `codex_login.py`(Codex 브라우저 로그인).
   프록시 설치본에 함께 들어간다.
 - `statusline/`: Claude Code 상태줄(Node)과 계정 선택기(`claude` 셸 함수). `statusline/install.sh`가 `~/.claude`에 설치한다.
   npm 패키지에는 들어가지 않는다.
@@ -163,6 +164,11 @@ teamcodex run -- -c model_reasoning_effort=high \
 CLI는 Herdr 터미널에서 바로 돌아 Herdr가 작업 중·질문 대기·끝남을 보고, Shift+Enter·Esc도 CLI가 직접 받는다.
 2026-11-13에 tmux 하단 줄(`<풀>-hud` 소켓, `src/hud/tmux.conf`)을 지웠다. `hc`가 없는 기계에서는 하단 줄 없이 CLI만 뜬다.
 계정이 둘 이상이면 맨 위에 FLEET(평균) 행이 붙는다.
+
+하단 줄 창이 없으면(Herdr 밖, 배경 hc 터미널) 2026-11-29부터 Codex(0.172.0 이상)·agy·grok·cursor-agent도 Claude처럼 **자기 상태 줄**에
+같은 계정 표를 그린다(`src/hud/pool-statusline.js`). Codex·agy는 `<풀> run`이 띄울 때 이번 실행에만 붙이고, grok·cursor-agent는
+대화형 `<풀> run` 때 사용자 설정 파일에 백업을 남기고 한 번 넣는다(원래 상태 줄은 이어 부름, 지우면 다시 넣지 않음). 줄이 모자란
+Codex(3줄)·grok(5줄)은 압축 모양이다. 자세한 것은 [HUD](docs/install/HUD.md) 「Herdr 밖: CLI 상태 줄의 계정 표」.
 
 | 풀 | 계정 행의 막대 |
 |---|---|

@@ -283,6 +283,8 @@ if (sessionFlag >= 0) {
   await writeFile(join(bin, 'claude'), fakeClaude, { mode: 0o755 });
   const fakeCodex = `#!/usr/bin/env node
 import { appendFileSync } from 'node:fs';
+// The status-line version probe of \`codex run\`: too old for the provider, and not a launch.
+if (process.argv[2] === '--version') { console.log('codex-cli 0.1.0'); process.exit(0); }
 appendFileSync(process.env.FAKE_CODEX_CALLS, JSON.stringify({
   args: process.argv.slice(2),
   provider: process.env.TEAMCLAUDE_PROVIDER ?? null,
@@ -1703,6 +1705,8 @@ if (args.includes('--continue')) {
 `;
   const fakeCodex = `#!/usr/bin/env node
 import { appendFileSync } from 'node:fs';
+// The status-line version probe of \`codex run\`: too old for the provider, and not a launch.
+if (process.argv[2] === '--version') { console.log('codex-cli 0.1.0'); process.exit(0); }
 appendFileSync(process.env.FAKE_CODEX_CALLS, JSON.stringify({
   args: process.argv.slice(2),
   config: process.env.TEAMCLAUDE_CONFIG ?? null,

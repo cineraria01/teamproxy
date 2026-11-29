@@ -31,7 +31,8 @@ function runCli(args, env) {
 function isolatedEnv(dir, extra = {}) {
   const env = { ...process.env };
   for (const key of ['TEAMCLAUDE_PROVIDER', 'TEAMCLAUDE_CONFIG', 'TEAMCLAUDE_SESSION_SUPERVISED',
-    'TEAMCURSOR_CURSOR_BIN', 'CURSOR_API_ENDPOINT']) delete env[key];
+    // CURSOR_CONFIG_DIR: an interactive `cursor run` sets up the status line in that folder's cli-config.json.
+    'TEAMCURSOR_CURSOR_BIN', 'CURSOR_API_ENDPOINT', 'CURSOR_CONFIG_DIR']) delete env[key];
   return { ...env, HOME: dir, XDG_CONFIG_HOME: join(dir, 'xdg'), ...extra };
 }
 

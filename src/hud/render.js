@@ -266,6 +266,80 @@ export function renderPool(data, { now = Date.now(), color = false, width = 100,
   return rows;
 }
 
+// ── the pool table inside a CLI's own status line (src/hud/pool-statusline.js) ──
+
+/** `line` cut to `width` visible cells; colors are closed when something was cut. */
+export function clipLine(line, width) {
+  let out = ''; let cells = 0; let painted = false;
+  for (let i = 0; i < line.length;) {
+    const sgr = /^\x1b\[[0-9;]*m/.exec(line.slice(i, i + 32));
+    if (sgr) { out += sgr[0]; painted = true; i += sgr[0].length; continue; }
+    const ch = String.fromCodePoint(line.codePointAt(i));
+    if (cells >= width) return painted ? `${out}\x1b[0m` : out;
+    out += ch; cells++; i += ch.length;
+  }
+  return out;
+}
+
+const pct = value => (isNum(value) ? `${roundHalfEven(Math.min(1, Math.max(0, value)) * 100)}` : '-');
+
+/** The bars of each pool in few cells (renderPool's): label and quota key ('3p' = agy's Claude/GPT group). */
+const COMPACT_GAUGES = {
+  codex: [['5h', 'unified5h'], ['7d', 'unified7d']],
+  agy: [['5h', 'unified5h'], ['7d', 'unified7d'], ['3p', '3p']],
+  grok: [['RL', 'unified5h']],
+  cursor: [['Use', 'unified5h']],
+};
+
+/**
+ * The account table within `maxLines` lines of `width` cells: renderPool's table when it fits, else a compact one —
+ * `TeamGrok 6 | FLEET RL 34%`, then accounts side by side (`>1.grok-1 RL34 | 2.grok-2 off RL80 | … +3`, `>` and `*`
+ * as in renderPool, `+N` the accounts left out). `lead` (codex: model, effort, context) opens the first line.
+ * The compact table is plain text: codex strips colors, and it is what a short status line has room for.
+ */
+export function fitPool(data, { pool = 'codex', maxLines = 20, width = 100, color = false, now = Date.now(), lead = null } = {}) {
+  if (maxLines < 1 || width < 1) return [];
+  const full = renderPool(data, { now, color, width, pool });
+  if (full.length + (lead ? 1 : 0) <= maxLines) return [...(lead ? [lead] : []), ...full].map(line => clipLine(line, width));
+  const accounts = data.accounts;
+  const gauges = COMPACT_GAUGES[pool];
+  const eligible = accounts.filter(a => a.enabled !== false && a.status !== 'error');
+  let head = `${POOLS[pool].title} ${accounts.length}`;
+  if (eligible.length) {
+    head += ` | FLEET ${gauges.map(([label, key]) => {
+      const [value] = poolAverage(eligible, key);
+      return `${label} ${pct(value)}${isNum(value) ? '%' : ''}`;
+    }).join(' ')}`;
+  }
+  const lines = [clipLine(lead ? `${lead} | ${head}` : head, width)];
+  const cells = displayOrder(accounts).map(({ n, account }) => {
+    const quota = account.quota || {};
+    const state = accountState(account, now);
+    const busy = isNum(account.inflight) && account.inflight > 0;
+    const marker = busy ? '*' : isCurrent(data, account) && (state === 'ready' || state === 'back') ? '>' : '';
+    const shownState = ['ready', 'busy', 'back'].includes(state) ? '' : ` ${state}`;
+    const bars = gauges.map(([label, key]) => `${label}${pct(quotaWindow(quota, key)[0])}`).join(' ');
+    const tag = isManual(data, account) ? ' manual' : '';
+    return clipLine(`${marker}${n}.${slice(asciiName(account.name || `account-${n}`), 12)}${shownState} ${bars}${tag}`, width);
+  });
+  const SEP = ' | ';
+  const joined = parts => parts.join(SEP);
+  let next = 0; let last = null;
+  for (let row = 1; row < maxLines && next < cells.length; row++) {
+    last = [cells[next++]];
+    while (next < cells.length && visibleLen(joined([...last, cells[next]])) <= width) last.push(cells[next++]);
+    lines.push(joined(last));
+  }
+  if (next < cells.length && last) {
+    // Room for `+N` on the last line: accounts at its end give way.
+    let left = cells.length - next;
+    while (last.length > 1 && visibleLen(`${joined(last)} +${left}`) > width) { last.pop(); left++; }
+    const tail = `${joined(last)} +${left}`;
+    lines[lines.length - 1] = visibleLen(tail) <= width ? tail : clipLine(`+${left}`, width);
+  }
+  return lines;
+}
+
 // ── Codex "Cache last" row ──
 
 export function cacheRow(usage) {

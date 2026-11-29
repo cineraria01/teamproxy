@@ -19,6 +19,12 @@ const DARWIN = PLATFORM === 'darwin';
 /** ps and lsof exist (macOS/Linux), so a process's identity can be verified before it is signalled. */
 export const hasProcessTools = !WIN32;
 
+/**
+ * `<pool> run` puts the account table into the CLI's own status line (src/hud/pool-statusline.js): POSIX shell
+ * quoting and process groups, measured on macOS/Linux only, so Windows launches get none of it.
+ */
+export const poolStatusLine = !WIN32;
+
 /** Lines `stop`/`restart` print instead of signalling an unverifiable server, or null (macOS/Linux: always). */
 export const unverifiedServerHint = WIN32 ? win32.unverifiedServerHint : () => null;
 

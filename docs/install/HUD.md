@@ -7,6 +7,7 @@
 |---|---|---|
 | `src/hud/footer.js` | 하단 줄 본체: 2초마다 `GET /teamclaude/status`를 읽어 그리고, 키로 계정을 바꿈, 자기 창 높이를 맞춤 | Node |
 | `src/hud/render.js` | 다섯 풀의 표 그리기 한 벌(Claude 상태줄도 이것을 씀), 상태 읽기, 상태줄 명령 규칙 | Node |
+| `src/hud/pool-statusline.js` | 하단 줄이 없을 때 Codex·agy·grok·cursor-agent 자기 상태 줄에 같은 표(아래 「Herdr 밖: CLI 상태 줄의 계정 표」) | Node |
 | `src/hud/launcher.py` | CLI 실행, Herdr 분할 창 열기, 신호 넘기기 | Python(3단계에서 옮길 예정) |
 | `src/hud/codex_login.py` | Codex 브라우저 콜백 붙여넣기 로그인 | Python |
 
@@ -164,7 +165,7 @@ tmux 안에서는 CLI가 Herdr에 보내는 상태 질의(OSC 7501)가 막혀 He
 ID), 창이 `어림한 표 줄 수 + 10`행보다 낮거나, `node`·`herdr-app`·`hc`가 없거나 pane이 없으면(배경 `hc run`) 하단 줄 없이 CLI만 띄우고 이유를
 한 줄 찍습니다(없는 프로그램 이름을 적음). 다만 `herdr-app`이 없는 기계(Herdr 코어만 둔 리눅스 서버)의 Claude는 그 줄 없이
 조용히 뜹니다. `TEAMCLAUDE_HUD`가 없으니 Claude Code 상태줄이 계정 표를 직접 그려 잃는 것이 없기 때문입니다(2026-11-11).
-Herdr 경로는 물려받은 `TEAMCLAUDE_HUD`를 늘 지우고, 하단 줄을 붙인 Claude에만 1을 넣습니다. Codex 하단 줄은
+Herdr 경로는 물려받은 `TEAMCLAUDE_HUD`를 늘 지우고, 하단 줄을 붙인 CLI에 1을 넣습니다(2026-11-29부터 다섯 풀 모두, 전에는 Claude만). Codex 하단 줄은
 `--parent-pid`의 실행기 아래 Codex CLI의 `Cache last` 줄을 함께 그립니다. `claude N`의 고정 번호는 `--pin N`으로 넘어가 하단 줄에도 `>`가
 그 계정에 붙습니다.
 
@@ -186,6 +187,44 @@ Herdr 경로는 물려받은 `TEAMCLAUDE_HUD`를 늘 지우고, 하단 줄을 �
 `TEAMPROXY_HUD_HC_STARTED=1`을 붙여 그 안의 실행이 터미널을 또 만들지 않게 합니다.
 `-p`·`--version` 같은 한 번 실행, `--` 하위 명령, 터미널 밖 실행은 예전처럼 바로 `<명령> run -- …`입니다. 다만 teamcodex의
 `--` 하위 명령(`teamcodex -- resume <ID>`)은 하단 줄이 붙는 대화형 실행으로 갑니다(실행기가 Codex만 `--` 뒤에도 하단 줄을 둠).
+
+### Herdr 밖: CLI 상태 줄의 계정 표 (2026-11-29)
+
+사용자 요청 「허더가 아닌 터미널이나 직접 사용되는곳에선 바로 이어 붙여서 보이겐 안되나?」 → 「Omc 와 같은 방식 처럼」, 「노드로」.
+하단 줄 창이 없을 때(배경 hc 터미널, `hc` 없는 기계, 래퍼 없이 친 `<풀> run`) Codex·agy·grok·cursor-agent가 **자기 상태 줄**에 같은 계정
+표를 그립니다. Claude Code 상태줄과 같은 방식이고 그리는 것은 `src/hud/pool-statusline.js` 하나입니다(표는 `render.js` `fitPool`).
+하단 줄이 붙은 실행에는 `TEAMCLAUDE_HUD=1`이 들어가 상태 줄은 표를 빼고, 프록시가 꺼져 있으면 아무것도 그리지 않습니다.
+
+| CLI | 넣는 길 | 줄·폭 | 다시 그림 |
+|---|---|---|---|
+| Codex(0.172.0 이상) | `teamcodex run`이 띄울 때 `-c`로 상태 줄 제공자(MCP)를 붙임, 이번 실행만 | 3줄: 모델·Fast·남은 문맥 + FLEET, 그 아래 계정 압축, 색 없음. 폭은 띄울 때 터미널 열 − 2 | 약 1초마다 읽고, 상태는 2초마다 미리 읽어 둠 |
+| agy | `teamagy run`이 `--settings`로 붙임(agy가 저장하지 않음), agy 기본 줄은 위에 남음 | 20줄, `terminal_width` | 사건 때만(쉬는 동안은 그대로) |
+| grok | 사용자 `$GROK_HOME/config.toml`(기본 `~/.grok`)의 `[ui.status_line]`에 한 번 설치 | 5줄 — 다 들어가면 하단 줄 표 그대로, 아니면 압축, `COLUMNS` | 상태가 바뀔 때 + 새로 만든 절이면 `refresh_interval = 10`초 |
+| cursor-agent | 사용자 `cli-config.json`(`CURSOR_CONFIG_DIR` → `$XDG_CONFIG_HOME/cursor` → `~/.cursor`)의 `statusLine`에 한 번 설치 | 20줄, `render_width_chars` | 사건 때만(주기 갱신 없음) |
+
+압축 모양(줄이 모자랄 때): `TeamGrok 6 | FLEET RL 34%` 다음 줄부터 `>5.lt-5 RL- | *1.lt-1 RL26 | 3.lt-3 limit RL99 | … +2`.
+`>`(지금 계정)·`*`(요청 중)·`manual`은 하단 줄과 같은 뜻이고, 못 넣은 계정 수가 끝의 `+N`입니다. 실제 codex 0.172.0 화면(폭 200):
+
+```text
+› Ask Codex to do anything
+
+  GPT-6.2-Sol | TeamCodex 6 | FLEET 5h 67% 7d 52%
+  >5.lt-5 5h- 7d2 | *1.lt-1 5h26 7d16 | 6.lt-6-long-ac cool 5h75 7d92 | 3.lt-3 limit 5h99 7d98 | 4.lt-4 error 5h- 7d- | 2.lt-2 off 5h- 7d50
+```
+
+- **넣는 조건**: 대화 화면을 여는 실행만(인쇄 모드·`--version`·하위 명령은 하단 줄과 같은 규칙으로 뺌, Codex는 `resume`·`fork`는 넣음).
+  Codex는 `codex --version`이 0.172.0 이상일 때만(더 옛 판은 MCP 서버를 그냥 도구로 띄움), 사용자가 `tui.status_line_provider`를 `-c`나
+  `config.toml`에 따로 두면 넣지 않습니다. agy는 사용자가 `--settings`를 주면 넣지 않습니다.
+- **grok·cursor-agent 설치**: 띄울 때 옵션이 없어 사용자 설정 파일에 한 번 씁니다(하단 줄 아래 실행에서도 씀, 그때는 명령이 스스로 표를 뺌).
+  쓰기 전에 `<파일>.bak-teamproxy-<시각>` 백업, 바꾸는 것은 grok은 그 절의 `command` 줄 하나(절이 없으면 절을 새로 붙임), cursor는
+  `statusLine`의 `command` 글자 하나(없으면 그 항목 하나)뿐이고 나머지 바이트는 그대로, 0600으로 임시 파일 + 이름 바꾸기. 원래 있던 상태 줄
+  명령은 풀 설정 옆 `<풀 설정>.statusline.json`에 적어 두고 우리 표 **앞에** 같은 stdin으로 먼저 부릅니다(1초 넘으면 버림).
+  grok 그 절에 `command`·`refresh_interval` 밖의 키가 있거나 다른 꼴로 적혀 있으면 손대지 않고 한 줄 알립니다. cursor는 파일이 아직 없으면
+  (cursor-agent가 처음 뜰 때 만듦) 다음 실행으로 미룹니다. 한 번 넣은 뒤 사용자가 지우거나 바꾸면 **다시 넣지 않습니다**.
+- 명령은 늘 종료 코드 0, 1.5초 안(상태 읽기 1초). Codex 제공자는 어떤 입력에도 오류를 돌려주지 않습니다(오류 한 번이면 Codex가 그
+  세션의 상태 줄을 멈춤). Codex 0.172.0의 상태 스냅샷에는 추론 강도가 없어 표시하지 못합니다(칸이 생기면 읽음).
+- 하지 않는 것: 상태 줄에서 계정 전환 키, Codex 상태 줄의 색, agy·cursor 쉬는 동안 갱신, 깔린 상태 줄을 지우는 명령. 지우려면 백업에서
+  되돌리거나 그 줄을 지우면 됩니다(다시 넣지 않음).
 
 ### teamagy (Antigravity agy 풀)
 
