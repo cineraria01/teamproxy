@@ -14,8 +14,13 @@ There is **no build step**. Development is run directly against source.
 node src/index.js <command>        # run any CLI command locally (server is the default)
 node src/index.js stop             # stop the running server (restart = stop + start)
 npm start                          # = node src/index.js (starts the proxy server)
-npm test                           # = node --test test/*.test.js  (helpers in test/helpers/ are not run; flags
-                                   #   go before the files: `npm test -- --x` is ignored, use node --test --x test/*.test.js)
+npm test                           # = node --test --import ./test/helpers/orphan-guard.js test/*.test.js  (helpers in
+                                   #   test/helpers/ are not run; flags go before the files: `npm test -- --x` is ignored,
+                                   #   use node --test --import ./test/helpers/orphan-guard.js --x test/*.test.js)
+                                   # orphan-guard: every node process a test starts (servers, detached ones too) ends
+                                   #   within ~1 s of its test file or the runner dying (2026-11-30: a killed run left
+                                   #   20 servers for 15 h). A test setting a child's NODE_OPTIONS appends to
+                                   #   process.env.NODE_OPTIONS so the guard stays in; test/orphan-guard.test.js.
 npm run lint                       # = npx --yes eslint@10.15.0 . (pinned, no devDependency; flat config in eslint.config.js)
 
 # Use a throwaway config instead of ~/.config/teamclaude.json:

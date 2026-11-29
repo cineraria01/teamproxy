@@ -47,7 +47,7 @@ globalThis.fetch = async (url, init) => {
   return real(url, init);
 };
 `);
-  t = { dir, port, configPath, config, env: { ...process.env, LC_ALL: 'C', TEAMCLAUDE_PROVIDER: 'anthropic', TEAMCLAUDE_CONFIG: configPath, NODE_OPTIONS: `--import=${pathToFileURL(join(dir, 'mock-fetch.mjs')).href}` }, servers: [] };
+  t = { dir, port, configPath, config, env: { ...process.env, LC_ALL: 'C', TEAMCLAUDE_PROVIDER: 'anthropic', TEAMCLAUDE_CONFIG: configPath, NODE_OPTIONS: `${process.env.NODE_OPTIONS || ''} --import=${pathToFileURL(join(dir, 'mock-fetch.mjs')).href}`.trim() }, servers: [] };
 });
 
 afterEach(async () => {

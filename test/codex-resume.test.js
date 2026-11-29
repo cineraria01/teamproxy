@@ -253,7 +253,7 @@ test('a wall-clock step while the launcher reads its crash receipt still resumes
   try {
     // When
     const result = await runAsync(['codex', 'resume', SESSION_ID],
-      { ...fx.env, NODE_OPTIONS: `--import=${pathToFileURL(jump).href}` });
+      { ...fx.env, NODE_OPTIONS: `${process.env.NODE_OPTIONS || ''} --import=${pathToFileURL(jump).href}`.trim() });
 
     // Then
     assert.equal(result.status, 0, result.stderr);

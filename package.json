@@ -16,7 +16,7 @@
   ],
   "scripts": {
     "start": "node src/index.js",
-    "test": "node --test test/*.test.js",
+    "test": "node --test --import ./test/helpers/orphan-guard.js test/*.test.js",
     "test:hud": "for t in test/hud/test_*.py; do python3 \"$t\" || exit 1; done && bash statusline/test_install.sh",
     "lint": "npx --yes eslint@10.15.0 ."
   },

@@ -1148,7 +1148,7 @@ test('a wall-clock step during the lookup changes nothing: stop still finds, ver
     await writeFile(jump, 'const real = Date.now; let n = 0; Date.now = () => real() + 3000 * n++;\n');
     const stopped = spawnSync(process.execPath, [entry, 'stop'], {
       encoding: 'utf8', timeout: 20000,
-      env: { ...env, NODE_OPTIONS: `--import=${pathToFileURL(jump).href}` },
+      env: { ...env, NODE_OPTIONS: `${process.env.NODE_OPTIONS || ''} --import=${pathToFileURL(jump).href}`.trim() },
     });
     assert.equal(stopped.status, 0, stopped.stdout + stopped.stderr);
     assert.match(stopped.stdout, /Stopped TeamClaude server/, stopped.stdout + stopped.stderr);
@@ -1175,7 +1175,7 @@ server.listen(0, '127.0.0.1', () => writeFileSync(${JSON.stringify(portFile)}, S
 await new Promise(() => {});
 `);
   const fake = spawn(process.execPath, [entry, 'server'], {
-    env: { ...process.env, NODE_OPTIONS: `--import=${pathToFileURL(preload).href}` }, stdio: 'ignore',
+    env: { ...process.env, NODE_OPTIONS: `${process.env.NODE_OPTIONS || ''} --import=${pathToFileURL(preload).href}`.trim() }, stdio: 'ignore',
   });
   try {
     const port = Number(await waitUntil(() => readFile(portFile, 'utf8').catch(() => null), 'the fake listener did not start'));
