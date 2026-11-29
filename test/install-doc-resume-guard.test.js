@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -53,4 +53,32 @@ test('install doc wrapper refuses to resume a session a live process runs', asyn
     JSON.stringify({ pid: live.pid, sessionId: id, cwd: '/tmp/work', name: 'busy-one', procStart: 'Mon Jan  1 00:00:00 2001' }));
   const reused = run(home, ['-h', '--resume', id]);
   assert.notEqual(reused.status, 75, reused.stderr);
+});
+
+// On Linux Claude writes procStart as the process's start ticks (field 22 of /proc/<pid>/stat), not a `ps lstart`
+// date — the guard compared only lstart before 2026-11-29 and so stopped nothing there. The command name (field 2)
+// may hold spaces and parentheses, so a naive field count reads the wrong number.
+test('install doc wrapper matches the Linux start ticks Claude writes, even for a command name with ") "', {
+  skip: process.platform !== 'linux' && 'Claude writes start ticks only on Linux',
+}, async (t) => {
+  const home = await buildWrapper();
+  const bin = join(home, 'a) b (c');
+  await copyFile('/bin/sleep', bin);
+  await chmod(bin, 0o755);
+  const live = spawn(bin, ['60']);
+  t.after(async () => { live.kill(); await rm(home, { recursive: true, force: true }); });
+  await new Promise(resolve => live.once('spawn', resolve));
+  const stat = await readFile(`/proc/${live.pid}/stat`, 'utf8');
+  assert.match(stat, /\(a\) b \(c\)/, 'the test process carries the awkward name');
+  const ticks = stat.slice(stat.lastIndexOf(') ') + 2).split(' ')[19];
+  const id = '11111111-2222-3333-4444-555555555555';
+  await writeFile(join(home, '.claude', 'sessions', `${live.pid}.json`),
+    JSON.stringify({ pid: live.pid, sessionId: id, cwd: '/tmp/work', name: 'busy-one', procStart: ticks }));
+  const r = run(home, ['-h', '--resume', id]);
+  assert.equal(r.status, 75, r.stderr);
+
+  // Other ticks (a reused pid) go past the guard.
+  await writeFile(join(home, '.claude', 'sessions', `${live.pid}.json`),
+    JSON.stringify({ pid: live.pid, sessionId: id, cwd: '/tmp/work', name: 'busy-one', procStart: String(Number(ticks) + 1) }));
+  assert.notEqual(run(home, ['-h', '--resume', id]).status, 75);
 });
