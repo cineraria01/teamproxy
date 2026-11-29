@@ -8,6 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
 import { SseFramer } from '../src/sse.js';
+import { requestEnds, slowLogFlush } from './helpers/request-end.js';
 
 // An upstream SSE connection that dies MID-STREAM used to end the client's
 // response silently truncated (or destroyed) — Claude Code surfaces that as
@@ -30,14 +31,14 @@ function makeAccounts(n) {
   }));
 }
 
-function startProxy(am, upstreamPort, overrides = {}) {
+function startProxy(am, upstreamPort, overrides = {}, hooks = {}) {
   return createProxyServer(am, {
     proxy: { apiKey: 'k' },
     upstream: `http://127.0.0.1:${upstreamPort}`,
     activeWarmup: false,
     codexUsageRefresh: false,
     ...overrides,
-  });
+  }, hooks);
 }
 
 // Streaming-aware client: resolves with everything that arrived and HOW the
@@ -912,21 +913,19 @@ test('SSE request logging is capped without truncating the client stream', async
   });
   const upstreamPort = await listen(upstream);
   const am = new AccountManager(makeAccounts(1), 0.98);
+  const end = requestEnds(1, slowLogFlush(250));
   const proxy = startProxy(am, upstreamPort, {
     streamRecovery: false,
     logDir,
     maxResponseBytes: 1024,
-  });
+  }, end.hooks);
   const proxyPort = await listen(proxy);
 
   try {
     const response = await streamPost(proxyPort);
     assert.equal(response.body, full, 'logging limits must not truncate the relayed stream');
-    let files = [];
-    for (let i = 0; i < 20 && files.length === 0; i++) {
-      await delay(10);
-      files = await readdir(logDir);
-    }
+    await end.ended; // the streamed log is written and closed by then
+    const files = await readdir(logDir);
     assert.equal(files.length, 1);
     const log = await readFile(join(logDir, files[0]), 'utf8');
     assert.match(log, /\[stream log truncated at 1024 bytes\]/);
