@@ -2153,17 +2153,69 @@ function isPidAlive(pid) {
  * parent exits).
  */
 function readProcessIdentity(pid) {
-  if (!Number.isInteger(pid) || pid <= 0 || !hasProcessTools) return null;
+  return readProcessIdentityDetail(pid).identity;
+}
+
+/** readProcessIdentity plus, when it reads nothing, which step failed (for the refusal line only). */
+function readProcessIdentityDetail(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return { identity: null, unreadable: 'not a pid' };
+  if (!hasProcessTools) return { identity: null, unreadable: 'no process tools on this platform' };
   try {
     const result = spawnSync('ps', ['-o', 'ppid=', '-o', 'command=', '-p', String(pid)], { encoding: 'utf8' });
-    if (result.status !== 0 || !result.stdout?.trim()) return null;
+    if (result.error) return { identity: null, unreadable: `ps could not run (${result.error.code ?? result.error.message})` };
+    if (result.status !== 0 || !result.stdout?.trim()) {
+      return { identity: null, unreadable: `ps found no process (exit ${result.status ?? result.signal})` };
+    }
     const match = result.stdout.trim().match(/^(\d+)\s+([\s\S]+)$/);
-    const startedAt = match ? processStartToken(pid) : null;
-    if (!startedAt) return null;
-    return { pid, ppid: Number(match[1]), startedAt, command: match[2].trim() };
-  } catch {
-    return null;
+    if (!match) return { identity: null, unreadable: 'ps printed no ppid and command' };
+    const startedAt = processStartToken(pid);
+    if (!startedAt) return { identity: null, unreadable: 'no start token' };
+    return { identity: { pid, ppid: Number(match[1]), startedAt, command: match[2].trim() }, unreadable: null };
+  } catch (err) {
+    return { identity: null, unreadable: `ps failed (${err.code ?? err.message})` };
   }
+}
+
+/**
+ * Which part of sameProcessIdentity(recorded, current) fails, or null when it holds. Only explains a refusal: the
+ * verdict is still sameProcessIdentity's (the order here — pid, command, start token — names the first that differs).
+ */
+function identityMismatch(recorded, current, unreadable = null) {
+  if (sameProcessIdentity(recorded, current)) return null;
+  if (!recorded || typeof recorded.startedAt !== 'string' || !recorded.startedAt) return { check: 'no-recorded-identity' };
+  if (!current) return { check: 'process-unreadable', pid: recorded.pid, why: unreadable ?? 'unknown' };
+  if (recorded.pid !== current.pid) return { check: 'pid-differs', recorded: recorded.pid, current: current.pid };
+  if (recorded.command !== current.command) {
+    return { check: 'command-differs', pid: current.pid, recorded: recorded.command, current: current.command };
+  }
+  return { check: 'start-token-differs', pid: current.pid, recorded: recorded.startedAt, current: current.startedAt };
+}
+
+/**
+ * The one check behind an `unverified-lifecycle` refusal, in words: what was recorded and what is there now (pids,
+ * start tokens, commands, ports, the config path — never a key or the lifecycle id). Before 2026-11-29 every case
+ * said only "lifecycle identity could not be verified", and two lanes could not tell which check had failed.
+ */
+function describeLifecycleRefusal(detail) {
+  if (!detail?.check) return 'reason not recorded';
+  const before = detail.beforeSignal ? 'just before the signal: ' : '';
+  const text = {
+    'no-state-file': () => 'there is no server state file',
+    'no-lifecycle-record': () => 'the server state file has no valid lifecycle record',
+    'state-pid-not-port-owner': () => `the state file's pid ${detail.recorded} is not the port owner (pid ${detail.current})`,
+    'state-port-differs': () => `the state file's port ${detail.recorded} is not the port found (${detail.current})`,
+    'state-config-differs': () => `the state file's config ${detail.recorded} is not this config (${detail.current})`,
+    'no-recorded-identity': () => 'the lifecycle record holds no process identity',
+    'process-unreadable': () => `pid ${detail.pid} could not be read: ${detail.why}`,
+    'pid-differs': () => `recorded pid ${detail.recorded}, now pid ${detail.current}`,
+    'command-differs': () => `pid ${detail.pid}'s command was ${JSON.stringify(detail.recorded)}, now ${JSON.stringify(detail.current)}`,
+    'start-token-differs': () => `pid ${detail.pid}'s start token was ${detail.recorded}, now ${detail.current}`,
+    'not-a-server-command': () => `pid ${detail.pid} is not a server command (${JSON.stringify(detail.command)}, ppid ${detail.ppid})`,
+    'probe-time-spent': () => `no time was left to ask the server on port ${detail.port} for its lifecycle id`,
+    'lifecycle-id-not-answered': () => `the server on port ${detail.port} did not answer with the recorded lifecycle id`,
+    'port-owner-not-from-lsof': () => `lsof did not name the owner of port ${detail.port} (pid ${detail.pid} comes from the state file)`,
+  }[detail.check];
+  return before + (text ? text() : detail.check);
 }
 
 /** Same process: pid, start token and command (never ppid). */
@@ -2200,17 +2252,22 @@ function isExpectedServerIdentity(identity, { worker = false, supervisorPid = nu
 }
 
 function verifyLifecycleState(state, ownerPid, port) {
-  if (!state?.lifecycle || state.lifecycle.version !== 1
+  const refuse = detail => ({ ok: false, reason: 'unverified-lifecycle', detail });
+  if (!state) return refuse({ check: 'no-state-file' });
+  if (!state.lifecycle || state.lifecycle.version !== 1
       || typeof state.lifecycle.id !== 'string' || state.lifecycle.id.length < 16) {
-    return { ok: false, reason: 'unverified-lifecycle' };
+    return refuse({ check: 'no-lifecycle-record' });
   }
-  if (state.pid !== ownerPid || state.port !== port || state.config !== getConfigPath()) {
-    return { ok: false, reason: 'unverified-lifecycle' };
+  if (state.pid !== ownerPid) return refuse({ check: 'state-pid-not-port-owner', recorded: state.pid, current: ownerPid });
+  if (state.port !== port) return refuse({ check: 'state-port-differs', recorded: state.port, current: port });
+  if (state.config !== getConfigPath()) {
+    return refuse({ check: 'state-config-differs', recorded: state.config, current: getConfigPath() });
   }
-  const supervisor = readProcessIdentity(state.pid);
-  if (!sameProcessIdentity(state.lifecycle.supervisor, supervisor)
-      || !isExpectedServerIdentity(supervisor)) {
-    return { ok: false, reason: 'unverified-lifecycle' };
+  const { identity: supervisor, unreadable } = readProcessIdentityDetail(state.pid);
+  const mismatch = identityMismatch(state.lifecycle.supervisor, supervisor, unreadable);
+  if (mismatch) return refuse(mismatch);
+  if (!isExpectedServerIdentity(supervisor)) {
+    return refuse({ check: 'not-a-server-command', pid: supervisor.pid, command: supervisor.command, ppid: supervisor.ppid });
   }
   return { ok: true, supervisor };
 }
@@ -2343,6 +2400,12 @@ async function findRunningServer(
       );
     // State identity supports status; signals additionally require socket ownership.
     const lifecycleVerified = lsofOwnerPid > 0 && stateIdentityVerified;
+    // Why not (the first check that failed, in this order), for the refusal line only.
+    const detail = lifecycleVerified ? null
+      : !verified.ok ? verified.detail
+        : lifecycleRemainingMs <= 0 ? { check: 'probe-time-spent', port }
+          : !stateIdentityVerified ? { check: 'lifecycle-id-not-answered', port }
+            : { check: 'port-owner-not-from-lsof', port, pid: ownerPid };
     return {
       pid: ownerPid,
       port,
@@ -2350,6 +2413,7 @@ async function findRunningServer(
       lifecycleVerified,
       identity: lifecycleVerified ? verified.supervisor : null,
       reason: lifecycleVerified ? null : 'unverified-lifecycle',
+      detail,
     };
   }
 
@@ -2467,11 +2531,13 @@ async function stopRunningServer() {
   const { pid, port } = found;
   if (!pid) return { stopped: false, reason: 'no-pid', port };
   if (!found.lifecycleVerified || !found.identity) {
-    return { stopped: false, reason: 'unverified-lifecycle', pid, port };
+    return { stopped: false, reason: 'unverified-lifecycle', pid, port, detail: found.detail };
   }
 
-  if (!sameProcessIdentity(found.identity, readProcessIdentity(pid))) {
-    return { stopped: false, reason: 'unverified-lifecycle', pid, port };
+  const beforeSignal = readProcessIdentityDetail(pid);
+  if (!sameProcessIdentity(found.identity, beforeSignal.identity)) {
+    const detail = identityMismatch(found.identity, beforeSignal.identity, beforeSignal.unreadable);
+    return { stopped: false, reason: 'unverified-lifecycle', pid, port, detail: detail && { ...detail, beforeSignal: true } };
   }
   const quiet = await quiesceRunningServer();
   if (!quiet.ok) console.error(`[${cliName(config)}] ${quiet.active} request(s) still in flight after 15 s; stopping anyway.`);
@@ -2537,7 +2603,8 @@ async function exitThroughService(verb) {
   const stopOutside = async () => {
     const r = await stopRunningServer();
     if (r.stopped || r.reason === 'not-running') return '';
-    return `the server outside the supervisor (pid ${r.pid ?? '?'}) could not be stopped (${r.reason}).`;
+    const why = r.reason === 'unverified-lifecycle' ? `${r.reason}: ${describeLifecycleRefusal(r.detail)}` : r.reason;
+    return `the server outside the supervisor (pid ${r.pid ?? '?'}) could not be stopped (${why}).`;
   };
   const failure = await serviceLifecycle(verb, {
     cli: cliName(), configPath: getConfigPath(), isUp, livePid, stopOutside, quiesce: quiesceRunningServer,
@@ -2570,7 +2637,7 @@ async function stopCommand() {
       process.exit(1);
       break;
     case 'unverified-lifecycle':
-      console.error(`Refusing to signal pid ${r.pid}: lifecycle identity could not be verified.`);
+      console.error(`Refusing to signal pid ${r.pid}: lifecycle identity could not be verified (${describeLifecycleRefusal(r.detail)}).`);
       process.exit(1);
       break;
     default:
@@ -2588,7 +2655,7 @@ async function restartCommand() {
   } else if (r.reason !== 'not-running') {
     exitWithUnverifiedServerHint(r, 'restart');
     const reason = r.reason === 'unverified-lifecycle'
-      ? 'lifecycle identity unverified'
+      ? `lifecycle identity unverified: ${describeLifecycleRefusal(r.detail)}`
       : r.reason;
     console.error(`Could not stop the existing server (${reason}); aborting restart.`);
     if (r.reason === 'no-pid') {
