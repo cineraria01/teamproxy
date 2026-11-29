@@ -3,14 +3,14 @@
 인자 없이(또는 Codex 옵션만 붙여) 실행하는 `teamcodex`가 실행기와 상태줄입니다. OAuth 로그인과 계정 자동 전환은
 이 저장소(`cineraria01/teamproxy`)의 프록시가 담당합니다. 업스트림(`sangrokjung/teamclaude`)에서는 설치하지 않습니다.
 이 안내는 이 포크의 `main` 브랜치를 설치합니다.
-Node.js/npm, Python 3.9 이상, 공식 `codex` 명령이 먼저 설치되어 있어야 합니다.
+Node.js 20.19 이상과 npm, Python 3.9 이상, 공식 `codex` 명령이 먼저 설치되어 있어야 합니다.
 
 이미 `teamcodex status`가 정상이고 설정이 `~/.config/teamcodex.json`에 있다면
 이 단계는 건너뛰고 [실행기 설치](HUD.md#사용)로 돌아가세요.
 
 ## 1. 실행기와 프록시 함께 설치
 
-저장소에서 아래 명령을 실행하면 TeamCodex가 없는 경우 아래 고정 버전을
+저장소에서 아래 명령을 실행하면 TeamCodex가 없는 경우 포크 `main`의 그때 끝 커밋(`#main`, 고정 판이 아님)을
 별도 npm prefix에 설치하고 `teamcodex` 명령만 노출합니다. 기존 `teamclaude`와
 Codex 설정은 변경하지 않습니다.
 
@@ -30,7 +30,7 @@ python3 scripts/install.py --service
 ```sh
 systemctl --user status teamcodex
 journalctl --user -u teamcodex -f
-systemctl --user restart teamcodex  # 필요할 때 재시작
+systemctl --user restart teamcodex  # 필요할 때 재시작 (teamcodex restart도 이 단위를 거친다)
 ```
 
 수동 서버가 이미 실행 중이면 먼저 그 터미널에서 종료한 뒤 `--service`를 실행하세요.
@@ -125,6 +125,13 @@ Git에 추가하지 마세요. 기본 프록시 포트는 `3457`, 전환 임계�
 `LC_ALL=C teamcodex status`. 중지·재시작 명령은 실행 중인 Codex 대화 밖의 별도 터미널에서 실행합니다.
 
 ## 3. macOS 로그인 시 자동 시작 (선택)
+
+맥 상시 실행은 [INSTALL-ALL §4](INSTALL-ALL.md#4-상시-실행--launchd--herdr-core-터미널-macos)의 launchd + Herdr core 터미널 구성을 권합니다.
+`teamcodex update`·`restart`가 감독으로 알아보는 것은 그 구성(과 Linux systemd 사용자 단위)뿐입니다.
+아래 구성(라벨 `io.github.cineraria01.tcodex`, launchd가 서버를 바로 띄움)에서는 `teamcodex update`가 재시작 방법이 없다며
+멈추니(`no_restart_method`) `teamcodex update --no-restart` 뒤 `launchctl kill TERM "gui/$(id -u)/io.github.cineraria01.tcodex"`로
+서버를 끄면 `KeepAlive`가 새 코드로 다시 띄웁니다. 이 구성에서 `teamcodex restart`는 부른 터미널에서 서버를 하나 더 띄우려 해
+launchd의 서버와 포트를 다투니 쓰지 않습니다.
 
 수동 서버를 `teamcodex stop`으로 종료한 뒤 아래를 실행합니다.
 현재 PATH를 저장하므로 Node.js 설치 경로를 바꿨다면 plist를 갱신해야 합니다.

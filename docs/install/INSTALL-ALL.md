@@ -19,9 +19,9 @@ GitHub `cineraria01` 계정의 포크에서만 가져온다.** `sangrokjung/team
 
 | 구성요소 | 저장소 | 설치 위치 |
 |---|---|---|
-| 프록시 본체(Claude :3456 · Codex :3457 · agy :3458, 세 프록시가 같은 코드) | `cineraria01/teamproxy` 브랜치 `main`의 최신 커밋(설치기가 브랜치 tip을 받는다) | 프록시마다 따로: `~/.local/share/{teamcodex,teamclaude,teamagy}-global/lib/node_modules/teamcodex` |
+| 프록시 본체(Claude :3456 · Codex :3457 · agy :3458 · grok :3459 · cursor :3460, 다섯 풀이 같은 코드) | `cineraria01/teamproxy` 브랜치 `main`의 최신 커밋(설치기가 브랜치 tip을 받는다) | 프록시마다 따로: `~/.local/share/{teamcodex,teamclaude,teamagy,teamgrok,teamcursor}-global/lib/node_modules/teamcodex` |
 | Codex·agy 실행기 + 하단 줄(`src/hud/`), 프록시 설치기(`scripts/install.py`) | 같은 포크(2026-10-10 옛 `cineraria01/teamcodex`를 합침) | 프록시 설치본 안 `…/node_modules/teamcodex/src/hud` |
-| Claude 상태라인 + 계정 선택기(`statusline/`) | 같은 포크(2026-10-10 옛 `cineraria01/teamclaude-statusline`을 합침) | `~/.claude/statusline-*.py`, `~/.claude/teamclaude-selector.sh` |
+| Claude 상태라인 + 계정 선택기(`statusline/`) | 같은 포크(2026-10-10 옛 `cineraria01/teamclaude-statusline`을 합침) | `~/.claude/statusline-*.mjs`, `~/.claude/teamclaude-render.mjs`, `~/.claude/teamclaude-selector.sh` |
 
 ## 0. 전제 조건 확인
 
@@ -30,7 +30,7 @@ macOS 기준(Homebrew). Linux면 §4의 launchd 대신 `python3 scripts/install.
 
 ```sh
 brew install node git python3   # 없는 것만
-node -v; npm -v; git --version; python3 --version   # node 20+, python 3.9+
+node -v; npm -v; git --version; python3 --version   # node 20.19+, python 3.9+
 command -v hc                   # Herdr core: §4 상시 실행·하단 줄에 쓴다(2026-11-13 tmux 제거)
 command -v claude; command -v codex   # Claude Code·Codex CLI가 먼저 설치돼 있어야 한다
 command -v agy                        # teamagy를 쓸 때만: Antigravity CLI, agy에서 한 번 로그인해 둔다
@@ -57,9 +57,11 @@ python3 scripts/install.py
 - `~/.local/bin/teamcodex` — Codex 풀 래퍼(`TEAMCLAUDE_CONFIG=~/.config/teamcodex.json`).
   인자 없이 또는 Codex 옵션만 주면 상태줄 붙은 Codex(설치본 안 `src/hud/launcher.py`)를 띄운다
 
-세 래퍼(§1·§1-2·§1-3)는 같은 규칙을 따른다. 인자 없음이나 `-`로 시작하는 옵션은 CLI를 띄우고
-(Claude Code·Codex·agy), CLI 하위 명령은 `--` 뒤에 둔다(`teamclaude -- mcp list`). `status`·`login`
-같은 명령은 프록시로 가고, 서버는 §4의 launchd가 `… server`로 띄운다.
+풀 래퍼(§1·§1-2~§1-5)는 같은 규칙을 따른다. 인자 없음이나 `-`로 시작하는 옵션은 하단 줄 붙은 CLI를 띄우고
+(Claude Code·Codex·agy·grok·cursor-agent), CLI 하위 명령은 `--` 뒤에 둔다(`teamclaude -- mcp list`, 하단 줄 없이 실행).
+예외는 teamcodex 하나다: 그 래퍼(`scripts/install_teamcodex.py`의 `LAUNCHER_ROUTE`)에는 `--` 갈래가 없어 `--`도 실행기로 가고,
+실행기가 Codex만은 하단 줄을 붙여 둔다(`teamcodex -- resume <ID>`). `status`·`login`
+같은 명령은 프록시로 가고(teamcodex는 터미널에서 친 `login`만 실행기), 서버는 §4의 launchd가 `… server`로 띄운다.
 
 프록시마다 설치 폴더를 따로 둔다. 그래야 한쪽을 업데이트해도 다른 쪽 코드가 바뀌지 않는다.
 CLI는 자기 설치 폴더에서 뜬 서버만 알아본다. 래퍼의 경로를 바꾸면 그 프록시를 재시작한다.
@@ -90,7 +92,9 @@ EOF
 cat >> ~/.local/bin/teamclaude <<'EOF'
 # >>> resume-guard (2026-11-04, selvi .qa/2026-11-04/concurrent-edit-guard 1단계 A): a session runs once.
 # --resume/-r <id> while ~/.claude/sessions/<pid>.json (Claude writes it) shows that sessionId in a live process
-# (pid alive, procStart = its `ps lstart` in UTC) exits 75. No bypass; an unreadable registry goes on.
+# (pid alive, procStart = its start: Linux the start ticks, field 22 of /proc/<pid>/stat, counted after the last ") "
+# because the command name may hold spaces; macOS its `ps lstart` in UTC; either one matching is the same process)
+# exits 75. No bypass; an unreadable registry goes on.
 # Runs on every path (footer, run, --), so the footer calling this wrapper again checks again before Claude starts.
 _rg_id= _rg_prev=
 for _rg_a in "$@"; do
@@ -102,7 +106,9 @@ if [ -n "$_rg_id" ]; then
   _rg_us=$(printf '\037')
   while IFS=$_rg_us read -r _rg_pid _rg_st _rg_name _rg_cwd; do
     [ -n "$_rg_pid" ] && kill -0 "$_rg_pid" 2>/dev/null || continue
-    [ -z "$_rg_st" ] || [ "$(echo $(LC_ALL=C TZ=UTC ps -o lstart= -p "$_rg_pid" 2>/dev/null))" = "$(echo $_rg_st)" ] || continue
+    [ -z "$_rg_st" ] ||
+      [ "$(sed 's/.*) //' "/proc/$_rg_pid/stat" 2>/dev/null | cut -d' ' -f20)" = "$_rg_st" ] ||
+      [ "$(echo $(LC_ALL=C TZ=UTC ps -o lstart= -p "$_rg_pid" 2>/dev/null))" = "$(echo $_rg_st)" ] || continue
     echo "teamclaude: 세션 $(printf %.8s "$_rg_id")는 pid $_rg_pid($_rg_name, cwd $_rg_cwd)이 이미 돌리는 중. hc ls / hc read로 확인하라." >&2
     exit 75
   done <<_RG_EOF
@@ -127,8 +133,10 @@ teamclaude --help | head -3
 ```
 
 가운데 `<<'EOF'` 조각은 중복 재개 가드다(2026-11-04, 같은 세션을 두 프로세스가 이어 돌려 서로의 작업을 덮은 일 뒤). `--resume`·`-r`·`--resume=`에 준 세션 ID를
-Claude가 스스로 쓰는 `~/.claude/sessions/<pid>.json`에서 찾아, 그 pid가 살아 있고 시작 시각(`procStart` = UTC `ps -o lstart=`)이 같으면
-종료 75로 거절한다(pid 재사용은 시작 시각이 달라 통과). 우회 변수는 없고 레지스트리를 못 읽으면 그대로 진행한다. 하단 줄 실행기가
+Claude가 스스로 쓰는 `~/.claude/sessions/<pid>.json`에서 찾아, 그 pid가 살아 있고 시작 시각(`procStart`)이 같으면
+종료 75로 거절한다(pid 재사용은 시작 시각이 달라 통과). `procStart`는 리눅스에서 `/proc/<pid>/stat` 22번째 칸(시작 틱 — 프로그램 이름
+칸에 공백·괄호가 들 수 있어 마지막 `) ` 뒤에서 센다), 맥에서 UTC `ps -o lstart=` 꼴이라 둘 다 견주고 하나가 같으면 같은 프로세스다.
+2026-11-29 전 래퍼는 `ps lstart`만 견줘 리눅스에서는 아무것도 막지 못했다 — 리눅스 기계는 블록을 새로 넣는다. 우회 변수는 없고 레지스트리를 못 읽으면 그대로 진행한다. 하단 줄 실행기가
 래퍼를 다시 불러도 Claude가 뜨기 전이라 자기 자신을 막지 않는다. `--continue`·ID 없는 선택기·맨 `claude --resume`은 이 래퍼를 거치지
 않아 못 막는다. 시험: `test/install-doc-resume-guard.test.js`. 이미 깔린 래퍼에는 `# >>> resume-guard`~`# <<< resume-guard` 블록만
 `case "${1-}" in` 줄 앞에 넣으면 된다.
@@ -250,22 +258,25 @@ teamagy의 OAuth 클라이언트 비밀값은 저장소에 없다. 처음 가져
 3. 넣기: 토큰을 JSON으로 표준 입력에 넣어 `scripts/claude-setup-tokens-apply.mjs`로 계정 목록을 통째로
    교체한다(이름 `lt-1`~`lt-N`, 토큰을 명령 인자·출력에 남기지 않는다). 사용법은 스크립트 머리 주석.
 4. 실행 중 서버에 반영: 포크 설치본은 `~/.config/teamclaude.server.json`의 `workerPid`에 `kill -HUP`
-   (무중단). 서비스 재시작도 된다.
+   (무중단, 계정만 다시 읽는다). `teamclaude restart`도 된다.
 
 알아 둘 제약:
 - 장기 토큰은 inference 권한만 있다 — `/api/oauth/profile`·`/api/oauth/usage`가 403이라 계정 이메일을
   알 수 없고(토큰 ↔ 계정 대응은 발급 순서로 직접 기록), 상태라인 `Fbl` 칸은 그 계정으로 Fable 요청이 지나가기
-  전까지 비며, 상태라인 정렬은 주간 리셋으로 대신한다(옛 teamclaude-statusline 1760d33). 프록시의 계정 선택은
-  원래 주간 리셋 기준이라 영향이 없고, 사용량 조회 실패는 계정을 격리하지 않는다(로그만 남는다).
+  전까지 빈다(프록시가 Fable 모양 측정 요청으로 채운다). 상태라인·하단 줄은 프록시가 주는 선택 순서(`order`)로 정렬하고
+  프록시의 계정 선택도 응답 헤더로 잰 값을 쓰므로 영향이 없으며, 사용량 조회 실패는 계정을 격리하지 않는다(로그만 남는다).
 - 실제 만료일은 표시되지 않는다(약 1년). 발급일을 기록해 11개월쯤 미리 교체한다.
-- ⚠ 이 환경의 `teamclaude import|disable|remove`는 설정을 쓴 뒤 서버 재적재 단계에서 멈출 수 있다
-  (설정은 이미 써짐) — 그때는 위 SIGHUP으로 반영한다. `teamclaude reload`는 사용량을 다시 재는 명령이라 설정 재적재 대신 쓸 수 없다.
+- `teamclaude import|login|enable|disable|priority|remove`는 설정을 쓴 뒤 실행 중인 서버에 바로 반영한다(「Applied to the running
+  server …」). 반영하지 못하면 「Apply the change with: teamclaude restart」를 찍는다(설정은 이미 써짐) — 그때는 위 SIGHUP이나
+  `teamclaude restart`로 반영한다. `teamclaude reload`는 사용량을 다시 재는 명령이라 설정 재적재 대신 쓸 수 없다.
+- SIGHUP(과 `POST /teamclaude/accounts/sync`)은 **계정만** 다시 읽는다. §3의 키처럼 그 밖의 설정을 바꿨으면 `<풀> restart`로
+  반영한다(`quotaMaxAgeMs` 등은 워커가 시작할 때 읽는다).
 
 ### 2-2. 계정 제거 (Codex)
 
 `scripts/codex-remove-account.mjs`가 설정에서 계정을 지우고 그 머신의 refresh 토큰을 OpenAI에서
-폐기한다(`revokeCodexRefreshToken` — 포크 설치본에만 있다. 없으면 구판이니 §1로 갱신). 반영은 Codex 풀
-워커(`~/.config/teamcodex.server.json`의 `workerPid`)에 `kill -HUP`.
+폐기한다(`revokeCodexRefreshToken` — 포크 설치본에만 있다. 없으면 구판이니 §8로 갱신). 반영은 Codex 풀
+워커(`~/.config/teamcodex.server.json`의 `workerPid`)에 `kill -HUP`(계정만 다시 읽는다).
 
 원격 머신이라 브라우저가 못 열리면 출력된 인증 URL을 로컬 브라우저에서 열고, 마지막
 `http://localhost:…/auth/callback?...` 전체 주소를 로그인 중인 터미널에 붙여 넣는다.
@@ -305,8 +316,10 @@ PY
 launchd가 감독 스크립트 `teamproxy-hc-server <풀>`을 띄우고, 그 스크립트가 프록시(`<풀> server`, TUI 대시보드)를
 Herdr core(`hc`) 터미널 `<풀>-proxy` 안에서 돌린다. `hc`가 먼저 설치돼 있어야 한다(`command -v hc`).
 2026-11-13부터 tmux는 쓰지 않는다(옛 `<풀>-tmux-server`·tmux 세션 `proxy`는 `update`가 감독자로 보지 않는다).
-`hc`가 없는 맥은 대시보드 없이 `ProgramArguments`를 `[<홈 절대 경로>/.local/bin/<풀>, server]`로 두고, 갱신은
-`<풀> update --no-restart` 뒤 `launchctl kickstart -k gui/$(id -u)/<라벨>`로 한다.
+`hc`가 없는 맥은 대시보드 없이 `ProgramArguments`를 `[<홈 절대 경로>/.local/bin/<풀>, server]`로 두고(라벨은 `.<풀>`로 끝나게), 갱신은
+`<풀> update --no-restart` 뒤 `<풀> restart`(서버를 끄면 launchd가 다시 띄운다) 또는 `launchctl kickstart -k gui/$(id -u)/<라벨>`로 한다.
+`update`는 hc 터미널이 없으면 재시작 방법이 없다고 멈추기(`no_restart_method`) 때문이다. 이 구성에서 `kickstart -k`가 맞는 것은 launchd가
+서버를 직접 돌리기 때문이고, 위 hc 구성에서는 `kickstart -k`가 감독 스크립트만 다시 띄우니 `<풀> restart`(= `hc kill <풀>-proxy`)를 쓴다.
 
 감독 스크립트의 원본은 포크의 `scripts/teamproxy-hc-server` 하나다(시험 `test/hc-server-script.test.js`). 터미널이 끝나면
 지우기 전에 종료 코드·살아 있던 시간·화면 마지막 다섯 줄을 launchd 로그에 남긴다. 30초 안에 끝나면(감독 밖 서버가 포트를 쥔
@@ -360,9 +373,13 @@ teamclaude status; teamcodex status; teamagy status
 ```
 
 운영 요령:
-- 재시작은 `hc kill teamclaude-proxy`(launchd가 다시 띄움). Codex 쪽 재시작은
-  실행 중인 teamcodex 화면 세션을 죽이니 주의. `teamclaude restart`는 포그라운드라 쓰지 않는다.
-- `enable|disable|priority|login|reauth`는 살아 있는 서버에 즉시 반영되므로 재시작 불필요.
+- 재시작은 `<풀> restart`(예: `teamclaude restart`). 감독을 거친다: 요청 0과 drain을 최대 15초 기다린 뒤 `hc kill <풀>-proxy`로
+  그 터미널을 끝내고(launchd가 다시 띄움) 새 서버가 뜰 때까지 기다린다. 부른 터미널에서 서버를 띄우지 않는다(감독이 없는 손 서버만
+  예전처럼 그 터미널에서 다시 띄운다). `hc kill <풀>-proxy`를 직접 쳐도 같지만 drain이 없다. `<풀> stop`은 KeepAlive가 곧 다시
+  띄우므로 거절하고 끄는 줄(`launchctl bootout gui/<uid>/<라벨>`)을 알려 준다. 풀로 띄운 Claude·Codex 세션 안에서는 `restart`·`stop`을
+  거절하니 별도 터미널에서 친다. 감독을 알아보는 규칙과 생명주기 세부는 저장소 `CLAUDE.md` 「Server lifecycle」.
+  재시작하면 그 풀을 거치던 응답이 끊기니(teamcodex면 돌고 있는 Codex 대화) 쉴 때 한다.
+- `enable|disable|priority|login|import|remove|reauth`는 살아 있는 서버에 즉시 반영되므로 재시작 불필요. 그 밖의 설정 키를 고쳤으면 `<풀> restart`.
 - 대시보드: `hc attach teamclaude-proxy` / `hc attach teamcodex-proxy` / `hc attach teamagy-proxy`, `Ctrl+\`로 분리.
   보기만 할 때는 `hc read <풀>-proxy`. TUI에서 `q`는 서버 종료(launchd가 재기동).
 
@@ -434,9 +451,9 @@ cd ~/some-project && teamcursor                                      # cursor-ag
 
 ## 7. 최종 점검표
 
-- [ ] `grep -c isOverloadEvent ~/.local/share/teamcodex-global/lib/node_modules/teamcodex/src/server.js` ≥ 1 — 포크에만 있는 수정이 들어 있다(원본이면 0). `npm ls -g --prefix ~/.local/share/teamcodex-global`은 `teamcodex@1.5.0`
+- [ ] `grep -c isOverloadEvent ~/.local/share/teamcodex-global/lib/node_modules/teamcodex/src/server.js` ≥ 1 — 포크에만 있는 수정이 들어 있다(원본이면 0). `npm ls -g --prefix ~/.local/share/teamcodex-global`은 `teamcodex@<판>`(포크 `package.json`의 `version`)
 - [ ] `buildCodexProxyArgs`가 `chatgpt_base_url` 옵션을 추가하지 않음 — 포크의 `test/codex.test.js`, `test/codex-run.test.js`로 검증
-- [ ] `launchctl list | grep -E 'teamclaude|teamcodex|teamagy'` 두 줄(teamagy를 했으면 세 줄), 상태 0
+- [ ] `launchctl list | grep -E 'teamclaude|teamcodex|teamagy|teamgrok|teamcursor'` 설치한 풀 수만큼(기본 두 줄), 상태 0
 - [ ] `teamclaude status`·`teamcodex status`에 계정이 보이고 `curl` status 200
 - [ ] `claude -p "OK" --model claude-fable-5-1` 응답, 하단 상태라인 표시
 - [ ] `teamcodex` 실행 시 하단 상태줄 표시
@@ -459,7 +476,7 @@ teamagy update --ref <브랜치|태그|커밋> --wait 900 --json
 | 옵션 | 뜻 |
 |---|---|
 | (없음) | 그 풀의 서버가 실제로 돌고 있는 설치본(`ps -ww`로 본 서버 명령의 경로)을 갱신한다. 서버가 없으면 명령을 실행한 설치본 |
-| `--all` | 네 풀 서버의 설치본, `~/.local/share/*/lib/node_modules/teamcodex`, 명령을 실행한 설치본을 모두 |
+| `--all` | 다섯 풀 서버의 설치본, `~/.local/share/*/lib/node_modules/teamcodex`, 명령을 실행한 설치본을 모두 |
 | `--dry-run` | 바꿀 파일 수와 재시작 방법만 출력한다(포크 `fetch`는 한다) |
 | `--no-restart` | 파일만 바꾼다. 다음 재시작 때 반영된다(나중에 `update`를 다시 돌리면 옛 코드로 도는 서버만 다시 띄운다) |
 | `--ref` | 기본 `main`. `origin/<브랜치>`가 있으면 그것, 없으면 태그·커밋 |
@@ -600,11 +617,14 @@ Ovis(폰 화면)는 Herdr 터미널을 탭으로 보여 준다. 하단 표시줄
 
 ```sh
 hc run --bg --no-parent --name teamproxy-hud -- \
-  node ~/.local/share/teamclaude-global/src/hud/footer.js --pool claude --plain
-# Codex 풀: … footer.js --pool codex --plain   (agy·grok·cursor는 --pool agy·grok·cursor)
+  node ~/.local/share/teamclaude-global/lib/node_modules/teamcodex/src/hud/footer.js --pool claude --plain
+# Codex 풀: node ~/.local/share/teamcodex-global/lib/node_modules/teamcodex/src/hud/footer.js --pool codex --plain
+# (agy·grok·cursor는 그 풀 설치본의 footer.js에 --pool agy·grok·cursor)
 ```
 
-`--plain --watch`는 2초마다 다시 그린다. 이 기계의 `hc-sweep`이 닫지 않게 이름을 `~/.claude-tasks/keep`에 넣는다.
+하단 줄 실행기가 Herdr 분할 창에 띄우는 것과 같은 Node 프로그램(`src/hud/footer.js`)이다. `--once` 없이 띄우면 2초마다 다시 그리고
+키(↑/↓·Enter·0·e·R)도 받는다. `--plain`은 색을 뺀다. 설정은 그 풀의 기본 파일(`~/.config/team<풀>.json`)을 읽고, 다른 파일이면
+`--config <경로>`. `--parent-pid`를 주지 않으니 Codex의 `Cache last` 줄은 없다. 이 기계의 `hc-sweep`이 닫지 않게 이름을 `~/.claude-tasks/keep`에 넣는다.
 
 ### 9-4. 다른 기계의 풀 쓰기 — 클라이언트 모드 (`teamclaude remote use`, 맥·리눅스·Windows)
 
@@ -658,7 +678,7 @@ teamclaude remote use --off    # 끄기 = 되돌리기 (설정의 client 칸을 
 
 Windows 쪽은 따로 된 파일에만 있다: 래퍼 틀 `scripts/win32/teamclaude.cmd`, 진입점 `src/teamclaude-win32.js`, Windows 동작
 `src/win32.js`(공통 코드는 `src/platform.js` 한 곳에서 고른다). 맥·리눅스 sh 래퍼(§1-2)와 그 경로는 이 파일들을 쓰지 않는다.
-관리자 권한·PowerShell 실행 정책 변경이 필요 없다. Node 18+(`node`가 PATH에)와 Claude Code 네이티브 설치
+관리자 권한·PowerShell 실행 정책 변경이 필요 없다. Node 20.19+(`node`가 PATH에)와 Claude Code 네이티브 설치
 (`%USERPROFILE%\.local\bin\claude.exe`)가 있어야 한다.
 
 ```powershell

@@ -43,7 +43,7 @@ Codex CLI를 실행하면서 하단에 여러 계정의 사용률과 선택 상�
 실제 터미널 캡처를 SVG로 옮긴 미리보기입니다. 작업 경로는 `~/project`로 치환했습니다.
 
 Claude 상태줄([`statusline/`](../../statusline/README.md))의 표시 방식을
-[TeamCodex](https://github.com/sangrokjung/teamclaude)용으로 옮긴 읽기 전용 상태줄입니다.
+[TeamCodex](https://github.com/sangrokjung/teamclaude)용으로 옮긴 상태줄입니다(2026-11-29부터 키로 계정을 바꿀 수 있음 — 위 절).
 
 ```text
 TeamCodex | 2 accounts | switch 98% | > selected, * busy
@@ -94,8 +94,9 @@ Herdr `+` 메뉴의 Codex·Grok·Antigravity·Cursor(`cursor-agent`)도 이 함�
 ```
 
 프록시가 숫자를 30분(재측정 기준 `quotaMaxAgeMs`의 2배) 넘게 갱신하지 못한 계정은 막대가 회색으로 바래고(값은 그대로 보임)
-줄 끝에 `2h ago`처럼 경과 시간이 붙습니다(2026-11-10). 다른 기기에서 쓴 사용량이 빠졌을 수 있다는 뜻입니다. 지금 쓸 수 있는
-계정만 이렇게 보이고, 한도 근처·쉼·꺼짐·오류 계정은 원래 색 그대로입니다.
+줄 끝에 `2h ago`처럼 경과 시간이 붙습니다(2026-11-10). 다른 기기에서 쓴 사용량이 빠졌을 수 있다는 뜻입니다. 켜져 있고 오류가
+없는 계정(2026-11-29부터 한도·쉼 계정 포함 — 다시 재기가 계속 실패하면 오래된 `limit` 98% 대신 나이가 보임)만 이렇게 보이고,
+꺼짐·오류 계정은 원래 색 그대로입니다.
 
 `>`는 풀의 주 계정(대부분의 요청이 가는 곳)입니다. 주 계정이 못 받는 모델(그 계정에 허용되지 않은 모델, 그 계정의 Fable 주간 창
 소진)의 요청은 프록시가 그 요청만 다른 계정으로 보냅니다. 그때 주 계정 줄 끝에 `no mythos-5.2`(Fable 창이면 `no Fbl`),
@@ -103,7 +104,7 @@ Herdr `+` 메뉴의 Codex·Grok·Antigravity·Cursor(`cursor-agent`)도 이 함�
 값은 프록시 상태의 `modelRoutes`(`/teamclaude/status`·`/teamproxy/status`·`status --json`)에서 옵니다. 칸이 좁으면 줄 끝인
 이 꼬리표부터 잘립니다.
 
-### 세 명령 공통 `--yolo`
+### 풀 명령 공통 `--yolo`
 
 `teamclaude --yolo`·`claude --yolo`·`teamcodex --yolo`·`teamagy --yolo`는 승인 없이 실행합니다(2026-10-10 사용자 요청 "--yolo 로 하자 3개모두").
 실행기가 Claude Code·agy에는 `--dangerously-skip-permissions`, Codex에는 `--dangerously-bypass-approvals-and-sandbox`로 바꿔 넘깁니다.
@@ -162,7 +163,8 @@ Herdr 경로는 물려받은 `TEAMCLAUDE_HUD`를 늘 지우고, 하단 줄을 �
 `hc attach <주소>` 안내가 나오며, CLI가 끝나면 그 종료 코드를 돌려주고 터미널을 지웁니다(0이 아니면 마지막 20줄을 먼저 보여 줌).
 새 터미널은 core의 환경을 받으므로 `PATH`와 `CODEX_HOME`·`TC_ACCT`·`TEAMCLAUDE_STATUSLINE_INDEX`만 넘기고,
 `TEAMPROXY_HUD_HC_STARTED=1`을 붙여 그 안의 실행이 터미널을 또 만들지 않게 합니다.
-`-p`·`--version` 같은 한 번 실행, `--` 하위 명령, 터미널 밖 실행은 예전처럼 바로 `<명령> run -- …`입니다.
+`-p`·`--version` 같은 한 번 실행, `--` 하위 명령, 터미널 밖 실행은 예전처럼 바로 `<명령> run -- …`입니다. 다만 teamcodex의
+`--` 하위 명령(`teamcodex -- resume <ID>`)은 하단 줄이 붙는 대화형 실행으로 갑니다(실행기가 Codex만 `--` 뒤에도 하단 줄을 둠).
 
 ### teamagy (Antigravity agy 풀)
 
@@ -378,7 +380,8 @@ Fast off 표시를 확인했습니다.
 - `subscription cancel --ends-on`으로 기록한 종료일은 마지막 사용 가능 날짜로 표시합니다. 내부에 저장된 다음 날 자정을 종료 날짜로 표시하지 않습니다.
 - `5h`, `7d`: 프록시가 보고하는 세션·주간 사용률과 리셋 시간. 미보고 값은 `-`입니다.
 - `FLEET avg`: 활성화되고 오류가 없는 계정 중 측정된 값의 단순 평균. 요금제별 용량 가중 합계가 아닙니다.
-- 주간 리셋 순으로 표시하되 원래 계정 번호는 유지합니다. 상태줄은 실제 라우팅 순서를 변경하지 않습니다.
+- 프록시가 고르는 차례(`/teamclaude/status`의 `order`, 1이 먼저)로 놓되 원래 계정 번호(설정 차례)는 유지합니다. `order`가 없는
+  옛 프록시(2026-11-23 전)면 설정 차례 그대로 놓습니다. 표시만으로는 라우팅이 바뀌지 않고, 바꾸는 것은 키(Enter·숫자·`0`·`e`)를 눌렀을 때뿐입니다.
 
 Codex가 제공하지 않는 Fable 쿼터는 표시하지 않습니다. 사용량 값은 TeamCodex의
 관측 주기에 따르며, 화면의 2초 갱신이 OpenAI 쿼터를 새로 조회한다는 뜻은 아닙니다.
