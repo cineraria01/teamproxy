@@ -31,8 +31,9 @@ export function applyFableRouting(AccountManager) {
     // Capacity limits, reservation and failover stay in the upstream method.
     return _tryAcquire.call(this, exclude, null);
   };
-  p.getStatus = function () {
-    return { ...getStatus.call(this), routingPolicy: 'fable-reset' };
+  p.getStatus = function (...args) {
+    // Pass the options through: `{ includeIdentity }` decides whether names reach /teamclaude/status.
+    return { ...getStatus.apply(this, args), routingPolicy: 'fable-reset' };
   };
   p.fableResetRouting = true;
 }
