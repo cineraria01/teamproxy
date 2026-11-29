@@ -191,8 +191,45 @@ test('an unmeasured account is not "no window": the column stays and it draws -'
   assert.doesNotMatch(lines({ accounts: [{ name: 'u', quota: { ...ultraQ } }] })[0], /Ses|none/);
 });
 
+// 지휘 추가 결정 1 (2026-11-29 user: 「다른 빈 공간도 필요 없거나 하면 숨김 처리로 처리」): one rule — a column no row
+// has a value for is not drawn, the plan column is as wide as what it shows. Wk and Fbl always stay.
+const endsAt = { endsAt: new Date(now + 5 * 86_400_000).toISOString() };
+
+test('End column: gone when no account has a date, blank where one account has none, plain and painted', () => {
+  for (const env of [plainEnv, {}]) {
+    const none = lines({ accounts: [{ name: 'a', quota: {} }, { name: 'b', quota: {} }] }, { env }).map(strip);
+    // Nothing after the Fbl gauge (the old row ended in "End [      -       ]").
+    for (const row of none) { assert.doesNotMatch(row, /End/, row); assert.match(row, /Fbl (\[ {5}- {6}\]| {5}- {6}) *$/, row); }
+    const mixed = lines({ accounts: [{ name: 'a', quota: {}, subscription: endsAt }, { name: 'b', quota: {} }] }, { env }).map(strip);
+    assert.match(mixed[1], /End .*D-5/);
+    assert.doesNotMatch(mixed[2], /End/);
+    // The blank is as wide as " End " + the cell, so whatever follows lines up.
+    assert.equal(mixed[2].length, mixed[1].length);
+    assert.equal(mixed[2].slice(mixed[1].indexOf(' End')).trim(), '');
+  }
+});
+
+test('plan column: as wide as the widest plan name or the FLEET label; gone with neither', () => {
+  const max = tier => ({ profile: { rateLimitTier: `default_claude_max_${tier}` } });
+  // Plan names: "Max 20x" (7) is wider than the FLEET label "x2".
+  let rows = lines({ accounts: [{ name: 'a', quota: {}, ...max('20x') }, { name: 'b', quota: {}, ...max('5x') }] });
+  assert.match(rows[0], /^ {5}FLEET {9}x2 {6}pooled /);
+  assert.match(rows[1], /^ {2}1\. a {13}Max 20x active /);
+  assert.match(rows[2], /^ {2}2\. b {13}Max 5x  active /);
+  // No plan names: the FLEET label's width ("x3 +1 off" → 9, "x2" → 2).
+  rows = lines({ accounts: [{ name: 'a', quota: {} }, { name: 'b', quota: {} }, { name: 'c', quota: {} }, { name: 'd', quota: {}, disabled: true }] });
+  assert.match(rows[0], /^ {5}FLEET {9}x3 \+1 off pooled /);
+  assert.match(rows[1], /^ {2}1\. a {13} {10}active /); // name pad + space, then an empty 9-wide plan cell + space
+  rows = lines({ accounts: [{ name: 'a', quota: {} }, { name: 'b', quota: {} }] });
+  assert.match(rows[0], /^ {5}FLEET {9}x2 pooled /);
+  assert.match(rows[1], /^ {2}1\. a {13} {3}active /);
+  // One account, no plan name: no FLEET row, no plan column.
+  assert.match(lines({ accounts: [{ name: 'a', quota: {} }] })[0], /^ {2}1\. a {13}active /);
+});
+
 test('status column: limit, off, error, canceled; an expired rate limit is not shown (audit)', () => {
-  const cell = account => lines({ accounts: [{ name: 'a', quota: {}, ...account }] })[0].slice(27, 34).trim();
+  // One account, no plan name: no plan column, the status cell right after the name.
+  const cell = account => lines({ accounts: [{ name: 'a', quota: {}, ...account }] })[0].slice(19, 26).trim();
   assert.equal(cell({}), 'active');
   assert.equal(cell({ status: 'active', usable: false }), 'limit');
   assert.equal(cell({ status: 'active', usable: false, disabled: true }), 'off');

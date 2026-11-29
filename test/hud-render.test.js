@@ -1,8 +1,10 @@
 // The Node tables draw exactly what the Python footer (src/hud/statusline.py) and Claude status line
 // (statusline/statusline-teamclaude.py) drew on 2026-11-29: test/fixtures/footer-golden (five pools, 0/1/6
 // accounts, limit/error/off/no-5h accounts, widths 80/120/160, colors on and off, proxy down, not installed).
-// One deliberate change since: the no-5h account (lt-5 in claude/six, claude/throttled) leaves its Ses cell blank
-// instead of `Ses none` (tp-footer-hide-no-session, 8 lines); every other render is still the Python one.
+// One deliberate change since (tp-footer-hide-no-session): in the Claude table a column no row has a value for is
+// not drawn and a row without a value leaves blanks — lt-5's `Ses none`, and `End [ - ]` on lt-2/lt-4/lt-6, in
+// claude/six and claude/throttled (24 lines, the same text once those cells are removed). The other pools are
+// still the Python renders byte for byte.
 process.env.TZ = 'Asia/Seoul';
 
 const { test } = await import('node:test');

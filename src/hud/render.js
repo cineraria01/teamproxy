@@ -395,22 +395,22 @@ function claudeBar(theme, ratio, reset, now, { track = DEFAULT_TRACK, stale = fa
 /** The proxy stated this account has no 5-hour window (verified Ultra): quota.sessionWindowStated is false. */
 const noSessionWindow = q => q.sessionWindowStated === false;
 
-/**
- * The Ses column: none when the table has no column, blanks where the proxy stated there is no window (the
- * column stays lined up), else the gauge. "Ses " + the gauge + the space after it.
- */
-function sesCell(theme, lc, column, noWindow, bar) {
-  if (!column) return '';
-  if (noWindow) return ' '.repeat(5 + theme.barWidth + (theme.color ? 0 : 2));
-  return `${lc}Ses${theme.RESET} ${bar()} `;
-}
+/** Cells of a gauge `width` wide: plain gauges are bracketed. */
+const gaugeW = (theme, width) => width + (theme.color ? 0 : 2);
+
+/** A cell of a column the table may leave out: nothing without the column, blanks where this row has no value. */
+const optionalCell = (column, cell, width) => (!column ? '' : cell ?? ' '.repeat(width));
+
+/** The Ses cell ("Ses " + the gauge + the space after it); null where the proxy stated there is no window. */
+const sesCell = (theme, lc, noWindow, bar) => (noWindow ? null : `${lc}Ses${theme.RESET} ${bar} `);
 
 function barsCell(theme, q, now, labelColor, track, stale, sesColumn) {
   const lc = labelColor ?? theme.DIM;
   let model = q.unified7dFable; let modelReset = q.unified7dFableReset;
   // Fable, falling back to the Sonnet window when that is all there is.
   if (model == null && q.unified7dSonnet != null) { model = q.unified7dSonnet; modelReset = q.unified7dSonnetReset; }
-  return sesCell(theme, lc, sesColumn, noSessionWindow(q), () => claudeBar(theme, q.unified5h, q.unified5hReset, now, { track, stale }))
+  const session = sesCell(theme, lc, noSessionWindow(q), claudeBar(theme, q.unified5h, q.unified5hReset, now, { track, stale }));
+  return optionalCell(sesColumn, session, 5 + gaugeW(theme, theme.barWidth))
     + `${lc}Wk${theme.RESET} ${claudeBar(theme, q.unified7d, q.unified7dReset, now, { track, stale })} `
     + `${lc}Fbl${theme.RESET} ${claudeBar(theme, model, modelReset, now, { track, stale })}`;
 }
@@ -484,21 +484,28 @@ export function claudeRows(data, { now = Date.now(), theme = claudeTheme(), pinn
   const accounts = data.accounts;
   const pooled = poolQuota(accounts);
   const rows = [];
-  // The Ses column goes only when every account says it has no 5-hour window; an unmeasured one keeps it.
-  const sesColumn = !accounts.every(a => noSessionWindow(a.quota || {}));
   const rowBg = () => (T.rowBgs.length ? T.rowBgs[rows.length % T.rowBgs.length] : '');
-  // The plan column must fit the FLEET size label ("x3 +1 off" is wider than "Max 20x").
-  let planW = PLAN_W;
+  // One rule for every optional column: a column no row has a value for is not drawn, and the plan column is as
+  // wide as the widest text it shows (the FLEET size label "x3 +1 off", plan names cut at PLAN_W). Wk and Fbl
+  // always stay: their `-` means "not measured yet" and turns into a number within minutes.
+  const size = pooled ? `x${pooled.size}${pooled.off ? ` +${pooled.off} off` : ''}` : '';
+  const plans = new Map(accounts.map(a => [a, slice(planLabel(a) || '', PLAN_W)]));
+  const ends = new Map(accounts.map(a => [a, renewalCell(a, T, now)]));
+  const cols = {
+    plan: Math.max(size.length, ...accounts.map(a => plans.get(a).length)),
+    // Only a window the proxy stated is missing counts: an unmeasured account keeps the column.
+    ses: !accounts.every(a => noSessionWindow(a.quota || {})),
+    end: accounts.some(a => ends.get(a)),
+  };
+  const planCell = (color, text) => (cols.plan ? `${color}${ljust(text, cols.plan)}${T.RESET} ` : '');
   if (pooled) {
-    const size = `x${pooled.size}${pooled.off ? ` +${pooled.off} off` : ''}`;
-    planW = Math.max(planW, size.length);
     const bg = rowBg();
     const track = trackCode(bg);
     // The gutter is wrapped in ANSI codes so the raw line does not begin with whitespace (Claude Code trims it).
     rows.push([`${T.DIM}     ${T.RESET}${T.BOLD}${ljust('FLEET', NAME_W)}${T.RESET} `
-      + `${T.DIM}${ljust(size, planW)}${T.RESET} `
+      + planCell(T.DIM, size)
       + `${T.DIM}${ljust('pooled', STATUS_W)}${T.RESET} `
-      + sesCell(T, T.DIM, sesColumn, pooled.noFive, () => claudeBar(T, ...pooled.five, now, { track }))
+      + optionalCell(cols.ses, sesCell(T, T.DIM, pooled.noFive, claudeBar(T, ...pooled.five, now, { track })), 5 + gaugeW(T, T.barWidth))
       + `${T.DIM}Wk${T.RESET} ${claudeBar(T, ...pooled.seven, now, { track })} `
       + `${T.DIM}Fbl${T.RESET} ${claudeBar(T, ...pooled.fable, now, { track })}`, bg]);
   }
@@ -517,15 +524,14 @@ export function claudeRows(data, { now = Date.now(), theme = claudeTheme(), pinn
     const marker = current ? `${accent}>${T.RESET}` : `${T.DIM} ${T.RESET}`;
     const shown = cursorOn(ljust(name, NAME_W), cursor != null && account.name === cursor);
     const nameCell = current ? `${T.BOLD}${accent}${shown}${T.RESET}` : `${accent}${shown}${T.RESET}`;
-    const plan = slice(planLabel(account) || '', planW);
     const q = account.quota || {};
     // Numbers the proxy has not refreshed for a while (another machine may have used the account): gray, age at the end.
     const stale = account.quotaStale === true && isNum(q.updatedAt);
+    const end = ends.get(account);
     let row = `${marker}${accent}${rjust(String(n), 2)}.${T.RESET} ${nameCell} `
-      + `${accent}${ljust(plan, planW)}${T.RESET} ${statusCell(T, account, now)} `
-      + `${barsCell(T, q, now, accent, trackCode(bg), stale, sesColumn)}`;
-    const unknown = T.color ? `\x1b[100;37m${center('-', END_W)}${T.RESET}` : `[${center('-', END_W)}]`;
-    row += ` ${accent}End${T.RESET} ${renewalCell(account, T, now) || unknown}`;
+      + `${planCell(accent, plans.get(account))}${statusCell(T, account, now)} `
+      + `${barsCell(T, q, now, accent, trackCode(bg), stale, cols.ses)}`
+      + optionalCell(cols.end, end && ` ${accent}End${T.RESET} ${end}`, 5 + gaugeW(T, END_W));
     if (stale) row += ` ${T.DIM}${ageLabel(q.updatedAt, now)}${T.RESET}`;
     // Last on the row, so a narrow pane clips it first. `>` stays on the primary, where most requests go.
     const tags = account.name === data.currentAccount
