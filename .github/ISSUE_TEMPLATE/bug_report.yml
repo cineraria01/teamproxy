@@ -22,8 +22,8 @@ body:
   - type: textarea
     id: status
     attributes:
-      label: Output of `teamcodex status`
-      description: Redact account names. Quota numbers and reset times are the useful part.
+      label: Output of `<pool> status`
+      description: "`teamclaude status`, `teamcodex status`, … for the pool in question. Redact account names. Quota numbers and reset times are the useful part."
       render: text
     validations:
       required: false
@@ -32,8 +32,8 @@ body:
     id: version
     attributes:
       label: Version
-      description: Output of `teamcodex --version` or the npm version you installed.
-      placeholder: "1.0.1"
+      description: Output of `<pool> --version` (package version and the installed commit), or the `.teamproxy-commit` file in the install folder.
+      placeholder: "teamclaude 1.6.1 (71b9d062)"
     validations:
       required: true
 
@@ -42,9 +42,12 @@ body:
     attributes:
       label: Which pool
       options:
-        - Claude (default)
-        - Codex (teamcodex codex ...)
-        - Both running together
+        - Claude (teamclaude)
+        - Codex (teamcodex)
+        - Antigravity (teamagy)
+        - Grok (teamgrok)
+        - Cursor (teamcursor)
+        - Several pools together
     validations:
       required: true
 

@@ -10,7 +10,7 @@ good it otherwise is.
 1. **Zero runtime dependencies.** Node built-in modules only. Nothing goes into `dependencies`.
    This is an advertised property of the project: the proxy handles your credentials, so the supply
    chain surface is kept at zero on purpose.
-2. **ES modules, Node 18+.** The package is `"type": "module"`.
+2. **ES modules, Node 20.19+** (`engines` in package.json; CI runs that floor next to Node 24). The package is `"type": "module"`.
 3. **ESLint globals are explicitly enumerated** in `eslint.config.js`. If you use a global that is not
    listed there (a timer, `crypto`, `TextEncoder`, …), add it to the `globals` map or `no-undef` fails.
 
@@ -21,8 +21,13 @@ There is no build step.
 ```bash
 node src/index.js <command>   # run any CLI command from source
 npm test                      # node --test test/*.test.js
+npm run test:hud              # footer launcher (Python, fake hc/herdr-app) + statusline/test_install.sh
 npm run lint                  # pinned eslint@10.15.0 via npx (no devDependency)
 ```
+
+Inside a session that runs through teamclaude (`TEAMCLAUDE_SESSION_SUPERVISED=1` is inherited) a few
+`run-env`/`run-recovery` tests fail; run the suite as
+`env -u TEAMCLAUDE_SESSION_SUPERVISED -u TEAMCLAUDE_HUD -u TMUX -u TMUX_PANE npm test`.
 
 To exercise the proxy end to end, start `node src/index.js server` in one terminal and
 `node src/index.js run` in another. Use `TEAMCLAUDE_CONFIG=./config.json` to keep a throwaway config
@@ -30,9 +35,11 @@ instead of touching `~/.config/teamclaude.json`.
 
 ## What makes a good PR
 
-- **Tests.** Every behavior change needs a test. The suite is fast (under 10 seconds) and runs on
-  Node's built-in runner, so there is no excuse to skip it.
-- **Lint and tests green before you open the PR.** `npm run lint && npm test`.
+- **Tests.** Every behavior change needs a test. The suite runs on Node's built-in runner and needs
+  no setup (a full run takes a few minutes, mostly real child processes and sockets), so there is no
+  excuse to skip it.
+- **Lint and tests green before you open the PR.** `npm run lint && npm test`, plus `npm run test:hud`
+  when you touched Python or shell (the same three steps `.claude/herdr-verify.sh` runs before a merge).
 - **One concern per PR.** A rotation fix and a TUI tweak are two PRs.
 - **Explain the failure mode.** "Fixes X" is less useful than "when account A is throttled mid-stream
   and B has no measured quota, the request used to hang because …".
@@ -56,8 +63,8 @@ PR description so it gets a closer read.
 
 ## Reporting a bug
 
-Include the command you ran, what you expected, what happened, and the output of `teamcodex status`
-with account names redacted. Never paste tokens, refresh tokens, or the contents of your config file.
+Include the command you ran, what you expected, what happened, `<pool> --version`, and the output of
+`<pool> status` (`teamclaude`, `teamcodex`, `teamagy`, `teamgrok` or `teamcursor`) with account names redacted. Never paste tokens, refresh tokens, or the contents of your config file.
 
 ## Scope
 
