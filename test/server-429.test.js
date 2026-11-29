@@ -4,6 +4,7 @@ import http from 'node:http';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
 import { normalizeContinuityMaxWaitMs } from '../src/config.js';
+import { freezeDate } from './helpers/clock.js';
 
 function listen(server) {
   return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
@@ -284,7 +285,8 @@ test('continuity mode contains a global 429 burst and recovers without surfacing
   }
 });
 
-test('continuity deadline recovers after the legacy overload retry limit', async () => {
+test('continuity deadline recovers after the legacy overload retry limit', async t => {
+  freezeDate(t); // nine attempts inside the deadline: none of them may spend it
   let upstreamHits = 0;
   const upstream = http.createServer((_req, res) => {
     upstreamHits++;
@@ -321,10 +323,14 @@ test('continuity deadline recovers after the legacy overload retry limit', async
   }
 });
 
-test('persistent global 429 on a replay-safe request returns the last upstream response at the continuity deadline', async () => {
+test('persistent global 429 on a replay-safe request returns the last upstream response at the continuity deadline', async t => {
+  // Each upstream answer takes 25 s of deadline time; the 60 s deadline starts at the first 429 (t = 25 s), so the
+  // answers at 50 s and 75 s are retried and the one at 100 s is past it — four attempts, whatever the real latency.
+  const clock = freezeDate(t);
   let upstreamHits = 0;
   const upstream = http.createServer((_req, res) => {
     upstreamHits++;
+    clock.tick(25_000);
     res.writeHead(429, {
       'retry-after': '1',
       'content-type': 'application/json',
@@ -335,26 +341,21 @@ test('persistent global 429 on a replay-safe request returns the last upstream r
   const upstreamPort = await listen(upstream);
   const am = new AccountManager(makeAccountsForServer(1), 0.98);
   const proxy = startContinuityProxy(am, upstreamPort, {
-    continuityMaxWaitMs: 55,
+    continuityMaxWaitMs: 60_000,
     rateLimitFailovers: 0,
   });
   const proxyPort = await listen(proxy);
 
   try {
-    const started = Date.now();
     const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
       method: 'GET',
       signal: AbortSignal.timeout(1000),
     });
     const body = await res.json();
-    const elapsed = Date.now() - started;
     assert.equal(res.status, 429);
-    assert.ok(upstreamHits === body.upstreamAttempt || upstreamHits === body.upstreamAttempt + 1,
-      'terminal body must come from the last fully-read 429; at most one final request may be cut off by the deadline');
-    assert.equal(res.headers.get('x-upstream-attempt'), String(body.upstreamAttempt));
-    assert.ok(upstreamHits >= 3 && upstreamHits <= 8,
-      `deadline retries must stay bounded, saw ${upstreamHits}`);
-    assert.ok(elapsed >= 40 && elapsed < 500, `deadline should bound the wait, took ${elapsed}ms`);
+    assert.equal(upstreamHits, 4, 'the deadline bounds the retries');
+    assert.deepEqual(body, { type: 'error', upstreamAttempt: 4 }, 'the terminal body is the last 429 read');
+    assert.equal(res.headers.get('x-upstream-attempt'), '4');
     assert.equal(am.accounts[0].inflight, 0);
   } finally {
     proxy.close();
@@ -362,7 +363,10 @@ test('persistent global 429 on a replay-safe request returns the last upstream r
   }
 });
 
-test('stalled replay-safe retry returns the last upstream 429 at the continuity deadline', async () => {
+test('stalled replay-safe retry returns the last upstream 429 at the continuity deadline', async t => {
+  // Date frozen: the four 429s spend none of the 70 ms deadline, so the stalled fifth attempt is armed with the whole
+  // 70 ms (a real timer). The upstream timeout is a minute away, so an answer at all means the deadline bounded it.
+  freezeDate(t);
   let upstreamHits = 0;
   const upstream = http.createServer((_req, res) => {
     upstreamHits++;
@@ -380,25 +384,22 @@ test('stalled replay-safe retry returns the last upstream 429 at the continuity 
     continuityMaxWaitMs: 70,
     continuityMaxSleepMs: 10,
     continuityJitterMs: 0,
-    upstreamResponseTimeoutMs: 120,
+    upstreamResponseTimeoutMs: 60_000,
     rateLimitFailovers: 0,
   });
   const proxyPort = await listen(proxy);
 
   try {
-    const started = Date.now();
     const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
       method: 'GET',
       signal: AbortSignal.timeout(1000),
     });
     const responseBody = await res.json();
-    const elapsed = Date.now() - started;
     assert.equal(res.status, 429,
       'a stalled retry must return the last complete 429 instead of a timeout 502');
     assert.deepEqual(responseBody, { type: 'error', upstreamAttempt: 4 });
     assert.equal(res.headers.get('x-upstream-attempt'), '4');
     assert.equal(upstreamHits, 5);
-    assert.ok(elapsed < 150, `continuity deadline should bound the stalled retry, took ${elapsed}ms`);
     assert.equal(am.accounts[0].inflight, 0);
   } finally {
     proxy.close();
@@ -406,7 +407,10 @@ test('stalled replay-safe retry returns the last upstream 429 at the continuity 
   }
 });
 
-test('stalled unsafe retry returns 502 so a 429 retry cannot duplicate its side effect', async () => {
+test('stalled unsafe retry returns 502 so a 429 retry cannot duplicate its side effect', async t => {
+  // Date frozen: the four 429s spend none of the deadline, so the fifth (accepted, stalled) POST always goes out and
+  // its timeout — bounded by the deadline left — is what ends it. Under load the 429s used to spend the 70 ms first.
+  freezeDate(t);
   let upstreamHits = 0;
   let accepted = 0;
   const upstream = http.createServer((_req, res) => {
@@ -469,7 +473,8 @@ test('stalled unsafe retry returns 502 so a 429 retry cannot duplicate its side 
   }
 });
 
-test('expired continuity deadline returns saved 429 without another unsafe upstream attempt', async () => {
+test('expired continuity deadline returns saved 429 without another unsafe upstream attempt', async t => {
+  const clock = freezeDate(t);
   let upstreamHits = 0;
   const upstream = http.createServer((_req, res) => {
     upstreamHits++;
@@ -485,9 +490,7 @@ test('expired continuity deadline returns saved 429 without another unsafe upstr
   let tokenChecks = 0;
   am.ensureTokenFresh = async () => {
     tokenChecks++;
-    if (tokenChecks === 2) {
-      await new Promise(resolve => setTimeout(resolve, 50));
-    }
+    if (tokenChecks === 2) clock.tick(50); // the retry's token check outlasts the 35 ms deadline
   };
   const proxy = startContinuityProxy(am, upstreamPort, {
     continuityMaxWaitMs: 35,
@@ -517,15 +520,17 @@ test('expired continuity deadline returns saved 429 without another unsafe upstr
   }
 });
 
-test('normal inference time before the first 429 does not consume the continuity deadline', async () => {
+test('normal inference time before the first 429 does not consume the continuity deadline', async t => {
+  // The first answer takes 90 ms of deadline time (more than the 55 ms deadline); no other time passes.
+  const clock = freezeDate(t);
+  const started = Date.now();
   let upstreamHits = 0;
   const upstream = http.createServer((_req, res) => {
     upstreamHits++;
     if (upstreamHits === 1) {
-      setTimeout(() => {
-        res.writeHead(429, { 'retry-after': '1', 'content-type': 'application/json' });
-        res.end(JSON.stringify({ type: 'error', attempt: upstreamHits }));
-      }, 90);
+      clock.tick(90);
+      res.writeHead(429, { 'retry-after': '1', 'content-type': 'application/json' });
+      res.end(JSON.stringify({ type: 'error', attempt: upstreamHits }));
       return;
     }
     res.writeHead(200, { 'content-type': 'application/json' });
@@ -540,7 +545,6 @@ test('normal inference time before the first 429 does not consume the continuity
   const proxyPort = await listen(proxy);
 
   try {
-    const started = Date.now();
     const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -622,7 +626,9 @@ test('continuity mode waits for quota reset instead of returning all-accounts-ex
   }
 });
 
-test('continuity deadline bounds a permanently utilization-exhausted fleet', async () => {
+test('continuity deadline bounds a permanently utilization-exhausted fleet', async t => {
+  // Date frozen: the 55 ms deadline never runs out, so only failing fast answers before the 1 s abort.
+  freezeDate(t);
   let upstreamHits = 0;
   const upstream = http.createServer((_req, res) => {
     upstreamHits++;
@@ -637,7 +643,6 @@ test('continuity deadline bounds a permanently utilization-exhausted fleet', asy
   const proxyPort = await listen(proxy);
 
   try {
-    const started = Date.now();
     const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -645,13 +650,10 @@ test('continuity deadline bounds a permanently utilization-exhausted fleet', asy
       signal: AbortSignal.timeout(1000),
     });
     await res.text();
-    const elapsed = Date.now() - started;
     assert.equal(res.status, 429);
     assert.equal(upstreamHits, 0, 'an exhausted fleet must not dispatch upstream before quota reset');
     // The known reset (1h) lies beyond the 55ms budget, so the proxy fails fast
-    // instead of sleeping out the deadline (docs/specs/2026-09-04-codex-usage-limit-fail-fast.md);
-    // the deadline still bounds the worst case.
-    assert.ok(elapsed < 500, `continuity deadline should bound quota wait, took ${elapsed}ms`);
+    // instead of sleeping out the deadline (docs/specs/2026-09-04-codex-usage-limit-fail-fast.md).
     assert.equal(am.accounts[0].inflight, 0);
   } finally {
     proxy.close();
