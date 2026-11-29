@@ -4,6 +4,7 @@ import http from 'node:http';
 import { gzipSync } from 'node:zlib';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
+import { requestEnds } from './helpers/request-end.js';
 
 const HOUR = 3600_000;
 
@@ -1444,37 +1445,53 @@ test('concat failure releases final response reservation before the next request
 });
 
 test('client close during a buffered response cannot reserve after lifecycle release', async () => {
+  // In event order, not 10/40/80 ms sleeps (under load the client was gone before its request reached upstream):
+  // the upstream writes the head of the body → the client closes → the proxy ends that request (lifecycle
+  // released) → only then the tail arrives late → a second request must still get its full buffer.
   let requestCount = 0;
+  let headWritten;
+  const head = new Promise(resolve => { headWritten = resolve; });
+  let releaseTail;
+  const tail = new Promise(resolve => { releaseTail = resolve; });
   const upstream = http.createServer((_req, res) => {
     requestCount += 1;
     res.writeHead(200, { 'content-type': 'application/json' });
     res.write('a'.repeat(256));
-    setTimeout(() => res.end('b'.repeat(256)), 40);
+    if (requestCount === 1) {
+      headWritten();
+      tail.then(() => res.end('b'.repeat(256)));
+    } else {
+      res.end('b'.repeat(256));
+    }
   });
   const upstreamPort = await listen(upstream);
   const manager = new AccountManager(makeAccounts(1), 0.98, 0, 2, 0);
   measureAll(manager);
+  const firstEnd = requestEnds(1);
   const proxy = createProxyServer(manager, {
     upstream: `http://127.0.0.1:${upstreamPort}`,
     maxResponseBytes: 512,
     maxBufferedResponseBytes: 1024,
-  });
+  }, firstEnd.hooks);
   const port = await listen(proxy);
   try {
     await new Promise(resolve => {
       const request = http.request({ hostname: '127.0.0.1', port, path: '/v1/messages', method: 'POST' });
       request.on('error', () => resolve());
+      request.on('close', () => resolve());
       request.end('{}');
-      setTimeout(() => request.destroy(), 10);
+      head.then(() => request.destroy());
     });
-    await new Promise(resolve => setTimeout(resolve, 80));
+    await firstEnd.ended;
+    releaseTail();
     const response = await fetch(`http://127.0.0.1:${port}/v1/messages`, {
       method: 'POST', body: '{}', signal: AbortSignal.timeout(1000),
     });
     assert.equal(response.status, 200);
-    await response.arrayBuffer();
+    assert.equal((await response.arrayBuffer()).byteLength, 512);
     assert.equal(requestCount, 2);
   } finally {
+    releaseTail();
     proxy.close();
     upstream.close();
   }
