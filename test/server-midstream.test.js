@@ -532,11 +532,15 @@ test('stalled non-SSE response returns 502 without poisoning the account or reta
   }
 });
 
-test('stalled replay-safe request fails over to an alternate account', async () => {
+test('stalled replay-safe request fails over to an alternate account', async t => {
+  // The response deadline is a setTimeout. Mocked, it passes only for the stalled first attempt (tick when the
+  // upstream holds it), so the second attempt never races it — under load a healthy answer took longer than 50 ms.
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   let hits = 0;
   const upstream = http.createServer((_req, res) => {
     hits += 1;
     if (hits === 1) {
+      t.mock.timers.tick(50);
       return;
     }
     res.writeHead(200, { 'content-type': 'application/json' });
@@ -563,7 +567,11 @@ test('stalled replay-safe request fails over to an alternate account', async () 
   }
 });
 
-test('upstream response deadline stops after SSE headers and does not truncate a long stream', async () => {
+test('upstream response deadline stops after SSE headers and does not truncate a long stream', async t => {
+  // setTimeout mocked: no time passes until the client holds the first event (the proxy had the headers by then);
+  // then 100 ms pass at once — past the 40 ms response deadline — and the upstream's pause ends with them. Under
+  // load the headers alone used to take longer than the real 40 ms.
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const full = 'event: message_start\ndata: {"type":"message_start"}\n\n'
     + 'event: message_stop\ndata: {"type":"message_stop"}\n\n';
   const upstream = http.createServer(async (_req, res) => {
@@ -578,7 +586,7 @@ test('upstream response deadline stops after SSE headers and does not truncate a
   const proxyPort = await listen(proxy);
 
   try {
-    const result = await streamPost(proxyPort);
+    const result = await streamPost(proxyPort, { onFirstData: () => t.mock.timers.tick(100) });
     assert.equal(result.status, 200);
     assert.equal(result.cleanEnd, true);
     assert.equal(result.body, full);
