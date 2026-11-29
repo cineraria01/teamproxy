@@ -189,12 +189,16 @@ function tomlString(text) {
 }
 
 const SECTION = /^\s*\[\s*ui\s*\.\s*status_line\s*\]\s*(#.*)?$/;
-const KNOWN_GROK_KEYS = new Set(['command', 'refresh_interval']);
+const KNOWN_GROK_KEYS = new Set(['type', 'command', 'refresh_interval']);
+// grok drops a [ui.status_line] without it (1.0.92 configWarnings: `needs type = "builtin" or "command"`).
+const GROK_TYPE = 'type = "command"';
 
 /**
  * grok config.toml: the command now in `[ui.status_line]` and the edit that puts `ours` there — a new section at the
- * end (with `refresh_interval = 10`; grok runs the command again only on events otherwise) or that section's
- * `command` line replaced. Anything else (other keys there, another spelling of the table) is left alone.
+ * end (with `type = "command"` and `refresh_interval = 10`; grok runs the command again only on events otherwise) or
+ * that section's `command` line replaced, plus `type = "command"` under the header when the section has no `type`
+ * (`addsType`: an install from before the type line gets just that line; a `type` the user wrote stays). Anything else
+ * (other keys there, another spelling of the table) is left alone.
  */
 function grokEdit(text, ours) {
   const lines = text.split(/(?<=\n)/).filter(l => l !== '');
@@ -203,7 +207,7 @@ function grokEdit(text, ours) {
   if (headers.length > 1) return { skip: 'grok config.toml has [ui.status_line] twice' };
   if (!headers.length) {
     if (lines.some(l => /status_line/.test(bare(l).replace(/#.*/, '')))) return { skip: 'grok config.toml sets status_line another way' };
-    const section = `[ui.status_line]\ncommand = ${JSON.stringify(ours)}\nrefresh_interval = 10\n`;
+    const section = `[ui.status_line]\n${GROK_TYPE}\ncommand = ${JSON.stringify(ours)}\nrefresh_interval = 10\n`;
     const body = text && !text.endsWith('\n') ? `${text}\n` : text;
     return { current: null, text: `${body}${body.trim() ? '\n' : ''}${section}` };
   }
@@ -213,27 +217,31 @@ function grokEdit(text, ours) {
   if (lines.some((l, i) => (i < head || i >= end) && /status_line/.test(bare(l).replace(/#.*/, '')))) {
     return { skip: 'grok config.toml sets status_line another way' };
   }
-  let commandAt = -1; let current = null;
+  let commandAt = -1; let current = null; let typed = false;
   for (let i = head + 1; i < end; i++) {
     const line = bare(lines[i]);
     if (!line.trim() || line.trim().startsWith('#')) continue;
     const m = /^(\s*)([A-Za-z0-9_-]+)\s*=\s*(.*)$/.exec(line);
     if (!m || !KNOWN_GROK_KEYS.has(m[2])) return { skip: `grok [ui.status_line] has a key teamproxy does not know (${asciiName(m?.[2] ?? line.trim()).slice(0, 40)})` };
+    if (m[2] === 'type') typed = true;
     if (m[2] !== 'command') continue;
     const parsed = tomlString(m[3]);
     if (!parsed || !/^\s*(#.*)?$/.test(parsed.rest)) return { skip: 'grok [ui.status_line] command is not a one-line string' };
     commandAt = i; current = parsed.value;
   }
   const out = [...lines];
-  if (commandAt >= 0) {
+  // Our command already there (any spelling): its line keeps its bytes.
+  if (commandAt >= 0 && current !== ours) {
     const ending = /\r?\n$/.exec(lines[commandAt])?.[0] ?? '';
     out[commandAt] = `${/^\s*/.exec(lines[commandAt])[0]}command = ${JSON.stringify(ours)}${ending}`;
-  } else {
+  }
+  const added = [...(typed ? [] : [GROK_TYPE]), ...(commandAt < 0 ? [`command = ${JSON.stringify(ours)}`] : [])];
+  if (added.length) {
     const ending = /\r?\n$/.exec(lines[head])?.[0] || '\n';
     if (!/\n$/.test(lines[head])) out[head] = `${lines[head]}\n`;
-    out.splice(head + 1, 0, `command = ${JSON.stringify(ours)}${ending}`);
+    out.splice(head + 1, 0, ...added.map(line => `${line}${ending}`));
   }
-  return { current, text: out.join('') };
+  return { current, text: out.join(''), addsType: !typed };
 }
 
 /** The end of the JSON value starting at `i` (valid JSON only: the text was parsed first). */
@@ -372,16 +380,18 @@ export function installStatusLine(pool, { env = process.env, node = nodeOnPath(e
   const edit = pool === 'grok' ? grokEdit(text ?? '', ours) : cursorEdit(text, ours);
   if (edit.skip) return skip(edit.skip);
   const mine = edit.current != null && isOurCommand(pool, edit.current);
+  // Our line as it should be. A grok install from before `type = "command"` is not: it gets that line.
+  const inPlace = edit.current === ours && !edit.addsType;
   if (state?.file === file) {
     if (!mine) return { action: 'removed-by-user', file };
-    if (edit.current === ours) return { action: 'present', file };
+    if (inPlace) return { action: 'present', file };
   }
   const record = { file, command: ours, installedAt: now.toISOString(),
     previous: state?.file === file ? state.previous ?? null : mine ? null : edit.current };
   // The record first: a crash between the two leaves a record without the line ("removed"), never our line
   // without the earlier command it replaced.
   writeAtomic(statePath, `${JSON.stringify(record, null, 2)}\n`);
-  if (mine && edit.current === ours) return { action: 'present', file };
+  if (mine && inPlace) return { action: 'present', file };
   let backup = null;
   try {
     if (text != null) {

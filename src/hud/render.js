@@ -12,7 +12,7 @@ import https from 'node:https';
 import { spawn } from 'node:child_process';
 import { accessSync, constants, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { basename, delimiter, dirname, join } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 
 const ANSI = /\x1b\[[0-9;]*m/g;
@@ -775,7 +775,8 @@ export function isOurStatusLine(command, dir, names = [...STATUSLINE_NODE, ...ST
  */
 export function nodeOnPath(env = process.env) {
   for (const folder of (env.PATH || '').split(delimiter)) {
-    for (const name of folder ? ['node', 'node.exe'] : []) {
+    // A relative entry means another folder from another cwd: never written into lasting settings.
+    for (const name of isAbsolute(folder) ? ['node', 'node.exe'] : []) {
       try { accessSync(join(folder, name), constants.X_OK); return join(folder, name); } catch { /* next */ }
     }
   }

@@ -216,16 +216,19 @@ Herdr 경로는 물려받은 `TEAMCLAUDE_HUD`를 늘 지우고, 하단 줄을 �
   Codex는 `codex --version`이 0.172.0 이상일 때만(더 옛 판은 MCP 서버를 그냥 도구로 띄움), 사용자가 `tui.status_line_provider`를 `-c`나
   `config.toml`에 따로 두면 넣지 않습니다. agy는 사용자가 `--settings`를 주면 넣지 않습니다.
 - **grok·cursor-agent 설치**: 띄울 때 옵션이 없어 사용자 설정 파일에 한 번 씁니다(하단 줄 아래 실행에서도 씀, 그때는 명령이 스스로 표를 뺌).
-  쓰기 전에 `<파일>.bak-teamproxy-<시각>` 백업, 바꾸는 것은 grok은 그 절의 `command` 줄 하나(절이 없으면 절을 새로 붙임), cursor는
+  쓰기 전에 `<파일>.bak-teamproxy-<시각>` 백업, 바꾸는 것은 grok은 그 절의 `command` 줄 하나와, 절에 `type`이 없으면 그 아래
+  `type = "command"` 한 줄(grok은 `type` 없는 절을 버림 — 이 줄 없이 넣은 옛 설치도 다음 `teamgrok run`에 이 한 줄만 받음, 사용자가 적은
+  `type`은 그대로)(절이 없으면 절을 새로 붙임), cursor는
   `statusLine`의 `command` 글자 하나(없으면 그 항목 하나)뿐이고 나머지 바이트는 그대로, 0600으로 임시 파일 + 이름 바꾸기. 원래 있던 상태 줄
   명령은 풀 설정 옆 `<풀 설정>.statusline.json`에 적어 두고 우리 표 **앞에** 같은 stdin으로 먼저 부릅니다(1초 넘으면 버림).
-  grok 그 절에 `command`·`refresh_interval` 밖의 키가 있거나 다른 꼴로 적혀 있으면 손대지 않고 한 줄 알립니다. cursor는 파일이 아직 없으면
+  grok 그 절에 `type`·`command`·`refresh_interval` 밖의 키가 있거나 다른 꼴로 적혀 있으면 손대지 않고 한 줄 알립니다. cursor는 파일이 아직 없으면
   (cursor-agent가 처음 뜰 때 만듦) 다음 실행으로 미룹니다. 한 번 넣은 뒤 사용자가 지우거나 바꾸면 **다시 넣지 않습니다**.
 - 명령은 늘 종료 코드 0, 1.5초 안(상태 읽기 1초). Codex 제공자는 모르는 메서드(-32601) 말고는 오류를 돌려주지 않습니다(읽기는
   프록시가 꺼져도·입력이 이상해도 늘 성공 — 오류 한 번이면 Codex가 그 세션의 상태 줄을 멈춤).
 - grok·cursor-agent에 넣은 명령은 사용자 설정에 남아 `teamgrok`·`teamcursor`를 거치지 않은 맨 `grok`·`cursor-agent`도 부릅니다.
   표는 그 세션의 주소(`GROK_CLI_CHAT_PROXY_BASE_URL`·`CURSOR_API_ENDPOINT`, `<풀> run`이 넣음)가 이 풀의 로컬 포트일 때만 그리고,
-  아니면 원래 상태 줄만 나옵니다. 명령에 적는 node는 PATH의 `node`입니다(Node를 올려도 경로가 그대로, `<풀> update`와 같은 규칙).
+  아니면 원래 상태 줄만 나옵니다. 명령에 적는 node는 PATH의 `node`입니다(Node를 올려도 경로가 그대로, `<풀> update`와 같은 규칙,
+  상대 경로인 PATH 항목은 보지 않음).
   설정 파일이 링크면 링크는 두고 가리키는 파일을 고칩니다. 설치하지 못한 까닭은 같은 까닭이면 한 번만 알립니다. Codex 0.172.0의 상태 스냅샷에는 추론 강도가 없어 표시하지 못합니다(칸이 생기면 읽음).
 - 하지 않는 것: 상태 줄에서 계정 전환 키, Codex 상태 줄의 색, agy·cursor 쉬는 동안 갱신, 깔린 상태 줄을 지우는 명령. 지우려면 백업에서
   되돌리거나 그 줄을 지우면 됩니다(다시 넣지 않음).

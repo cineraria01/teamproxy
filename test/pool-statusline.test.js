@@ -8,9 +8,9 @@ const { spawn, spawnSync } = await import('node:child_process');
 const fs = await import('node:fs');
 const http = await import('node:http');
 const { tmpdir } = await import('node:os');
-const { join } = await import('node:path');
+const { delimiter, join } = await import('node:path');
 const { fileURLToPath } = await import('node:url');
-const { fitPool, renderPool, visibleLen } = await import('../src/hud/render.js');
+const { fitPool, nodeOnPath, renderPool, visibleLen } = await import('../src/hud/render.js');
 const sl = await import('../src/hud/pool-statusline.js');
 const { codexStatusLineArgs, codexStatusLineVersionOk, buildCodexProxyArgs } = await import('../src/codex.js');
 
@@ -538,7 +538,8 @@ test('grok install: once, with a backup, the rest byte for byte, the original re
   const ours = `/n/node /s/pool-statusline.js --pool grok --config ${config}`;
   assert.equal(sl.installStatusLine('grok', opts).action, 'installed');
   const after = fs.readFileSync(file, 'utf8');
-  assert.equal(after, original.replace('command = "echo \\"hi\\""  # mine', `command = ${JSON.stringify(ours)}`));
+  // grok drops a [ui.status_line] without `type` (1.0.92 configWarnings: needs type = "builtin" or "command").
+  assert.equal(after, original.replace('[ui.status_line]\ncommand = "echo \\"hi\\""  # mine', `[ui.status_line]\ntype = "command"\ncommand = ${JSON.stringify(ours)}`));
   assert.equal(mode(file), 0o600);
   assert.equal(backups(grokHome, 'config.toml').length, 1);
   assert.equal(fs.readFileSync(join(grokHome, backups(grokHome, 'config.toml')[0]), 'utf8'), original);
@@ -564,12 +565,12 @@ test('grok install: a new section with refresh_interval; unknown keys or other f
   let logs = [];
   // No file yet: created with only our section.
   assert.equal(sl.installStatusLine('grok', opts('a.json')).action, 'installed');
-  assert.equal(fs.readFileSync(file, 'utf8'), `[ui.status_line]\ncommand = "/n/node /s/x/pool-statusline.js --pool grok --config ${join(dir, 'a.json')}"\nrefresh_interval = 10\n`);
+  assert.equal(fs.readFileSync(file, 'utf8'), `[ui.status_line]\ntype = "command"\ncommand = "/n/node /s/x/pool-statusline.js --pool grok --config ${join(dir, 'a.json')}"\nrefresh_interval = 10\n`);
   assert.equal(mode(file), 0o600);
   const original = 'theme = "dark"';
   fs.writeFileSync(file, original);
   assert.equal(sl.installStatusLine('grok', opts('b.json')).action, 'installed');
-  assert.equal(fs.readFileSync(file, 'utf8'), `${original}\n\n[ui.status_line]\ncommand = "/n/node /s/x/pool-statusline.js --pool grok --config ${join(dir, 'b.json')}"\nrefresh_interval = 10\n`);
+  assert.equal(fs.readFileSync(file, 'utf8'), `${original}\n\n[ui.status_line]\ntype = "command"\ncommand = "/n/node /s/x/pool-statusline.js --pool grok --config ${join(dir, 'b.json')}"\nrefresh_interval = 10\n`);
   for (const [i, text] of ['[ui.status_line]\ncommand = "a"\nenabled = true\n', '[ui]\nstatus_line = { command = "a" }\n', 'ui.status_line.command = "a"\n',
     '[ui.status_line]\ncommand = """a"""\n'].entries()) {
     fs.writeFileSync(file, text);
@@ -578,6 +579,40 @@ test('grok install: a new section with refresh_interval; unknown keys or other f
     assert.equal(fs.readFileSync(file, 'utf8'), text);
     assert.equal(logs.length, 1);
   }
+});
+
+test('grok install: an earlier install without `type` gets that one line on the next run, once; a type of the user\'s own stays', () => {
+  const dir = tmp();
+  const grokHome = join(dir, '.grok'); fs.mkdirSync(grokHome);
+  const file = join(grokHome, 'config.toml');
+  const config = join(dir, 'teamgrok.json');
+  const opts = { env: { HOME: dir, GROK_HOME: grokHome }, node: '/n/node', script: '/s/pool-statusline.js', configPath: config, log: () => {} };
+  const ours = `/n/node /s/pool-statusline.js --pool grok --config ${config}`;
+  // What 595d603 wrote (record included), with the user's lines around it and the command in another spelling.
+  const old = `model = "grok-4"\r\n\n[ui.status_line]  # teamproxy\ncommand = '${ours}'   # kept\nrefresh_interval = 10\n\n[other]\nx = 1`;
+  fs.writeFileSync(file, old, { mode: 0o644 });
+  fs.writeFileSync(`${config}${sl.STATE_SUFFIX}`, `${JSON.stringify({ file, command: ours, installedAt: '2026-11-29T00:00:00.000Z', previous: 'echo prev' }, null, 2)}\n`);
+  assert.equal(sl.installStatusLine('grok', opts).action, 'updated');
+  const fixed = fs.readFileSync(file, 'utf8');
+  assert.equal(fixed, old.replace('[ui.status_line]  # teamproxy\n', '[ui.status_line]  # teamproxy\ntype = "command"\n'));
+  assert.equal(mode(file), 0o600);
+  assert.equal(backups(grokHome, 'config.toml').length, 1);
+  assert.equal(fs.readFileSync(join(grokHome, backups(grokHome, 'config.toml')[0]), 'utf8'), old);
+  assert.equal(JSON.parse(fs.readFileSync(`${config}${sl.STATE_SUFFIX}`, 'utf8')).previous, 'echo prev');
+  // Again: nothing more.
+  assert.equal(sl.installStatusLine('grok', opts).action, 'present');
+  assert.equal(fs.readFileSync(file, 'utf8'), fixed);
+  assert.equal(backups(grokHome, 'config.toml').length, 1);
+  // A type the user wrote is theirs.
+  const theirs = `[ui.status_line]\ncommand = ${JSON.stringify(ours)}\ntype = "builtin"\n`;
+  fs.writeFileSync(file, theirs);
+  assert.equal(sl.installStatusLine('grok', opts).action, 'present');
+  assert.equal(fs.readFileSync(file, 'utf8'), theirs);
+  // The same old install with its record lost is fixed too.
+  fs.writeFileSync(file, `[ui.status_line]\ncommand = ${JSON.stringify(ours)}\nrefresh_interval = 10\n`);
+  fs.unlinkSync(`${config}${sl.STATE_SUFFIX}`);
+  assert.equal(sl.installStatusLine('grok', opts).action, 'updated');
+  assert.equal(fs.readFileSync(file, 'utf8'), `[ui.status_line]\ntype = "command"\ncommand = ${JSON.stringify(ours)}\nrefresh_interval = 10\n`);
 });
 
 test('cursor install: once, with a backup, the rest byte for byte, the original recorded, not again after removal, 0600', () => {
@@ -637,6 +672,13 @@ test('install: the node on PATH (stable across Node upgrades, as `<pool> update`
   assert.equal(sl.installStatusLine('grok', { env: { HOME: dir, GROK_HOME: grokHome, PATH: `${join(dir, 'none')}:${bin}` },
     script: '/s/pool-statusline.js', configPath: config, log: () => {} }).action, 'installed');
   assert.match(fs.readFileSync(join(grokHome, 'config.toml'), 'utf8'), new RegExp(`^command = "${join(bin, 'node')} /s/pool-statusline\\.js `, 'm'));
+  // A relative PATH entry (here `bin`, run from `dir`) is never written into lasting settings.
+  const cwd = process.cwd();
+  try {
+    process.chdir(dir);
+    assert.equal(nodeOnPath({ PATH: `bin${delimiter}.` }), process.execPath);
+    assert.equal(nodeOnPath({ PATH: `bin${delimiter}${bin}` }), join(bin, 'node'));
+  } finally { process.chdir(cwd); }
   // No node on PATH: this process's own.
   const other = join(dir, '.grok2'); fs.mkdirSync(other);
   sl.installStatusLine('grok', { env: { HOME: dir, GROK_HOME: other, PATH: join(dir, 'none') }, script: '/s/pool-statusline.js',
@@ -656,7 +698,7 @@ test('install: a symlinked settings file stays a link, its target gets the edit 
     configPath: join(dir, 'g.json'), log: () => {} });
   assert.equal(result.action, 'installed');
   assert.ok(fs.lstatSync(link).isSymbolicLink());
-  assert.match(fs.readFileSync(real, 'utf8'), /^theme = "dark"\n\n\[ui\.status_line\]\ncommand = "\/n\/node /);
+  assert.match(fs.readFileSync(real, 'utf8'), /^theme = "dark"\n\n\[ui\.status_line\]\ntype = "command"\ncommand = "\/n\/node /);
   assert.equal(backups(dot, 'config.toml').length, 1);
   assert.equal(sl.installStatusLine('grok', { env: { HOME: dir, GROK_HOME: grokHome }, node: '/n/node', script: '/s/pool-statusline.js',
     configPath: join(dir, 'g.json'), log: () => {} }).action, 'present');
