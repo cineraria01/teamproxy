@@ -29,15 +29,28 @@ function run(home, args) {
   return spawnSync(join(home, '.local', 'bin', 'teamclaude'), args, { env, encoding: 'utf8', timeout: 20000 });
 }
 
+// The procStart Claude writes on this OS: Linux the start ticks (field 22 of /proc/<pid>/stat), macOS `ps lstart`.
+// Not lstart on Linux: it is "now − uptime + ticks" there and moves whenever the wall clock steps (chw-wsl, WSL: +3 s
+// twice in 50 s, measured 2026-11-29), so a step between this read and the wrapper's made the guard see another
+// process and this test fail once in 15 concurrent runs.
+async function claudeProcStart(pid) {
+  if (process.platform === 'linux') {
+    const stat = await readFile(`/proc/${pid}/stat`, 'utf8');
+    return stat.slice(stat.lastIndexOf(') ') + 2).split(' ')[19];
+  }
+  return spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], { env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' }, encoding: 'utf8' }).stdout.trim();
+}
+
 test('install doc wrapper refuses to resume a session a live process runs', async (t) => {
   const home = await buildWrapper();
   const live = spawn('sleep', ['60']);
   t.after(async () => { live.kill(); await rm(home, { recursive: true, force: true }); });
-  const lstart = spawnSync('ps', ['-o', 'lstart=', '-p', String(live.pid)], { env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' }, encoding: 'utf8' }).stdout.trim();
+  await new Promise(resolve => live.once('spawn', resolve));
+  const procStart = await claudeProcStart(live.pid);
   const id = '11111111-2222-3333-4444-555555555555';
   // Claude writes compact JSON without a trailing newline
   await writeFile(join(home, '.claude', 'sessions', `${live.pid}.json`),
-    JSON.stringify({ pid: live.pid, sessionId: id, cwd: '/tmp/work', name: 'busy-one', procStart: lstart }));
+    JSON.stringify({ pid: live.pid, sessionId: id, cwd: '/tmp/work', name: 'busy-one', procStart }));
 
   for (const args of [['run', '--', '--resume', id], ['--', '-r', id], [`--resume=${id}`]]) {
     const r = run(home, args);

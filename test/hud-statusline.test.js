@@ -289,15 +289,21 @@ function runStatusLine(payload, env, script = join(ROOT, 'statusline/statusline-
 test('the status line program: reads the proxy, writes a private cache (0600), trusts only its own cache', async () => {
   const status = { currentAccount: 'one', accounts: [{ name: 'one', quota: { unified5h: 0.5 } }, { name: 'two', quota: {} }] };
   let served = 0;
+  const identity = [];
   const server = http.createServer((req, res) => {
+    // The kernel may hand this server a port another test released and still polls (2026-11-29, chw-wsl: a request
+    // without the identity header failed this test once in 15 concurrent runs; the program always sends it). Only a
+    // request carrying this config's key is the program's; anything else is answered 404 and not counted.
+    if (req.headers['x-api-key'] !== 'k-0123456789') { res.writeHead(404); res.end(); return; }
     served++;
-    assert.equal(req.headers['x-teamcodex-status-identity'], '1');
-    assert.equal(req.headers['x-api-key'], 'k-0123456789');
+    identity.push(req.headers['x-teamcodex-status-identity']);
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify(status));
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   try {
+    // Such a stray probe (no key, no identity header) changes nothing.
+    assert.equal((await fetch(`http://127.0.0.1:${server.address().port}/teamclaude/status`)).status, 404);
     const dir = mkdtempSync(join(tmpdir(), 'tp-sl-'));
     writeFileSync(join(dir, 'config.json'), JSON.stringify({ proxy: { port: server.address().port, apiKey: 'k-0123456789' } }));
     const env = { TEAMCLAUDE_CONFIG: join(dir, 'config.json'), TC_SL_CACHE_FILE: join(dir, 'cache.json'), PATH: '/usr/bin:/bin' };
@@ -311,6 +317,7 @@ test('the status line program: reads the proxy, writes a private cache (0600), t
     assert.ok(!readFileSync(join(dir, 'cache.json'), 'utf8').includes('k-0123456789'));
     await runStatusLine('{}', env);
     assert.equal(served, 1, 'the second render used the cache');
+    assert.deepEqual(identity, ['1'], 'the program asks for the identity view');
     // A cache file of another user (a planted /tmp file) is never trusted: this process claims another uid.
     const planted = { accounts: [{ name: 'planted', quota: {} }] };
     writeFileSync(join(dir, 'cache.json'), JSON.stringify(planted));
