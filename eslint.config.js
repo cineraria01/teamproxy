@@ -23,6 +23,7 @@ export default [
         AbortController: 'readonly',
         AbortSignal: 'readonly',
         structuredClone: 'readonly',
+        performance: 'readonly',
       },
     },
     rules: {

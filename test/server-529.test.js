@@ -43,14 +43,14 @@ test('529 after an unsafe POST is not replayed on another account', async () => 
   const proxyPort = await listen(proxy);
 
   try {
-    const started = Date.now();
+    const started = performance.now();
     const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model: 'x', messages: [] }),
     });
     await res.text();
-    const elapsed = Date.now() - started;
+    const elapsed = performance.now() - started;
     assert.equal(res.status, 529);
     assert.equal(upstreamHits, 1, 'an upstream-accepted POST must not be replayed internally');
     assert.ok(elapsed < 2000, `expected immediate passthrough, took ${elapsed}ms`);
@@ -208,10 +208,10 @@ test('TEAMCLAUDE_OVERLOAD_RETRIES=0 disables backoff — failover sweep then imm
   const proxyPort = await listen(proxy);
 
   try {
-    const started = Date.now();
+    const started = performance.now();
     const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, { method: 'GET' });
     await res.text();
-    const elapsed = Date.now() - started;
+    const elapsed = performance.now() - started;
     assert.equal(res.status, 529);                                  // surfaced — retries disabled
     assert.ok(elapsed < 900, `expected no backoff sleep with retries=0, took ${elapsed}ms`);
     assert.equal(upstreamHits, 2, `expected one failover sweep (no backoff rounds), got ${upstreamHits}`);

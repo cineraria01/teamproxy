@@ -574,14 +574,14 @@ for (const scenario of ['disabled', 'auth-error', 'missing']) {
       const port = await listen(server);
       const recovery = buildClaudeRecoveryEnv({ ANTHROPIC_BASE_URL: `http://127.0.0.1:${port}` },
         scenario === 'missing' ? 'unknown-uuid' : 'uuid-0');
-      const started = Date.now();
+      const started = performance.now();
       const response = await fetch(`http://127.0.0.1:${port}/v1/messages`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', authorization: `Bearer ${recovery.ANTHROPIC_AUTH_TOKEN}` },
         body: JSON.stringify({ model: 'claude-fable-5-1', messages: [] }),
         signal: AbortSignal.timeout(5000),
       });
-      answers.push({ status: response.status, body: await response.text(), ms: Date.now() - started });
+      answers.push({ status: response.status, body: await response.text(), ms: performance.now() - started });
     }
     assert.equal(answers[1].status, 429);
     assert.ok(answers[1].ms < 1500, `answered in ${answers[1].ms}ms, not after the continuity budget`);

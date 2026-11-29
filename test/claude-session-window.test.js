@@ -303,8 +303,8 @@ test('warm-up 프로브 경로: 7d만 오는 200 응답 한 번으로 플래그�
     assert.equal(proxy.importProbeTemplate({ model: 'claude-x' }), true);
     assert.equal(am.needsPartialRemeasure(a), true, '플래그 null이면 재측정 대상');
 
-    const t0 = Date.now();
-    while (a.quota.sessionWindowStated !== false && Date.now() - t0 < 3000) {
+    const t0 = performance.now();
+    while (a.quota.sessionWindowStated !== false && performance.now() - t0 < 3000) {
       await new Promise(r => setTimeout(r, 15));
     }
     assert.equal(a.quota.sessionWindowStated, false, '프로브 응답의 상태 코드가 updateQuota로 전달됐다');

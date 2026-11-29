@@ -271,7 +271,7 @@ test('a 401 cascade across the fleet parks nobody and does not loop', async () =
   const proxyPort = await listen(proxy);
 
   try {
-    const startedAt = Date.now();
+    const startedAt = performance.now();
     const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -281,8 +281,8 @@ test('a 401 cascade across the fleet parks nobody and does not loop', async () =
     // With continuity enabled, if the fleet-wide "everyone failed auth" checks
     // stopped counting a non-parked 401 account, this request would sit in the
     // capacity wait until the deadline instead of surfacing its 401.
-    assert.ok(Date.now() - startedAt < 750,
-      `a request nobody authenticates must fail fast, took ${Date.now() - startedAt}ms of a 1500ms continuity deadline`);
+    assert.ok(performance.now() - startedAt < 750,
+      `a request nobody authenticates must fail fast, took ${performance.now() - startedAt}ms of a 1500ms continuity deadline`);
     assert.equal(res.status, 401, 'a request nobody authenticates still surfaces 401, not a 429 backoff');
     assert.match(text, /stay in rotation/, 'the client message must not send the operator re-logging in');
     assert.deepEqual(
@@ -555,14 +555,14 @@ test('a codex cascade does not leave the fleet looking model-capable', async () 
   const proxyPort = await listen(proxy);
 
   try {
-    const startedAt = Date.now();
+    const startedAt = performance.now();
     const res = await fetch(`http://127.0.0.1:${proxyPort}/codex/responses`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model: 'gpt-5.6', input: [] }),
     });
     await res.text();
-    const elapsed = Date.now() - startedAt;
+    const elapsed = performance.now() - startedAt;
     assert.ok(elapsed < continuityMaxWaitMs / 2,
       `the cascade must not be waited out; took ${elapsed}ms of a ${continuityMaxWaitMs}ms deadline`);
     assert.deepEqual(am.accounts.filter(a => a.status === 'error').map(a => a.name), [],

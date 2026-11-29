@@ -135,9 +135,9 @@ test('taskLifecycle: no task → null; restart = End, wait down, Run, wait up; f
   s = fakeRun({ endStatus: 1 });
   let released = 0;
   const fenced = async () => ({ ok: true, release: async () => { released += 1; } });
-  const started = Date.now();
+  const started = performance.now();
   assert.match(await taskLifecycle('restart', { ...opts(s), stopMs: 5000, quiesce: fenced }), /schtasks \/End \/TN teamcodex 실패\(종료 1\)/);
-  assert.ok(Date.now() - started < 1000, 'no wait for a server that was never asked to stop');
+  assert.ok(performance.now() - started < 1000, 'no wait for a server that was never asked to stop');
   assert.equal(released, 1, 'the drain is lifted so the live server serves again');
   assert.deepEqual(s.calls, ['/Query', '/End']);
 });

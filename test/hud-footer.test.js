@@ -321,10 +321,10 @@ test('the footer ends when the launcher is gone (SIGKILL, OOM): no orphan pane',
   await once(gone, 'exit');
   const footerProcess = spawn(process.execPath, [join(ROOT, 'src/hud/footer.js'), '--pool', 'codex', '--config', configPath,
     '--parent-pid', String(gone.pid)], { stdio: ['ignore', 'pipe', 'pipe'] });
-  const started = Date.now();
+  const started = performance.now();
   const [code] = await once(footerProcess, 'exit');
   assert.equal(code, 0);
-  assert.ok(Date.now() - started < 5000);
+  assert.ok(performance.now() - started < 5000);
 });
 
 test('one-shot print: the table, no key line; exit 1 when the proxy does not answer', async t => {

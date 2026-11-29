@@ -511,9 +511,9 @@ test('fully quarantined model dead-ends return promptly without dispatch', async
           continuityJitterMs: 0,
         });
         const proxyPort = await listen(proxy);
-        const startedAt = Date.now();
+        const startedAt = performance.now();
         const response = await post(proxyPort);
-        const elapsedMs = Date.now() - startedAt;
+        const elapsedMs = performance.now() - startedAt;
 
         assert.equal(response.status, 429);
         const retryAfter = Number(response.headers.get('retry-after'));

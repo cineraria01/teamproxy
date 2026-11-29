@@ -448,13 +448,13 @@ test('a byok 429 does not open the process-global cooldown', async (t) => {
     },
   });
 
-  const startedAt = Date.now();
+  const startedAt = performance.now();
   const res = await fetch(`http://127.0.0.1:${port}/byok/v1/messages`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-api-key': BYOK_KEY },
     body: JSON.stringify({ model: 'claude-sonnet-5', messages: [] }),
   });
-  const elapsed = Date.now() - startedAt;
+  const elapsed = performance.now() - startedAt;
 
   assert.equal(res.status, 429);
   assert.ok(elapsed < 800, `byok must fall straight through, took ${elapsed}ms`);

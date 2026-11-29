@@ -1287,13 +1287,13 @@ appendFileSync(process.env.FAKE_CLAUDE_CALLS, JSON.stringify({
   delete env.TEAMCLAUDE_SUPERVISOR_PID;
   delete env.TEAMCLAUDE_SESSION_SUPERVISED;
 
-  const startedAt = Date.now();
+  const startedAt = performance.now();
   const result = await runCli(['run'], {
     cwd: project,
     env,
     stdio: ['ignore', 'pipe', 'pipe'],
   }, 1000);
-  const elapsedMs = Date.now() - startedAt;
+  const elapsedMs = performance.now() - startedAt;
 
   assert.equal(result.status, 1, result.stderr);
   assert.ok(elapsedMs < 750, `deadline took ${elapsedMs}ms`);
@@ -1391,13 +1391,13 @@ if (sessionFlag >= 0) {
   delete env.TEAMCLAUDE_SUPERVISOR_PID;
   delete env.TEAMCLAUDE_SESSION_SUPERVISED;
 
-  const startedAt = Date.now();
+  const startedAt = performance.now();
   const result = await runCli(['run'], {
     cwd: project,
     env,
     stdio: ['ignore', 'pipe', 'pipe'],
   }, 2000);
-  const elapsedMs = Date.now() - startedAt;
+  const elapsedMs = performance.now() - startedAt;
   const calls = await jsonLines(claudeCalls);
 
   assert.equal(result.status, 1, result.stderr);

@@ -85,14 +85,14 @@ test('account-exhaustion 429 switches to the next account immediately, no sleep'
   const proxyPort = await listen(proxy);
 
   try {
-    const started = Date.now();
+    const started = performance.now();
     const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model: 'x', messages: [] }),
     });
     await res.text();
-    const elapsed = Date.now() - started;
+    const elapsed = performance.now() - started;
     assert.equal(res.status, 200);                    // served by the healthy account
     assert.ok(elapsed < 5000, `expected immediate switch, took ${elapsed}ms`); // no 300s sleep
     assert.equal(am.accounts[0].status, 'throttled'); // exhausted account throttled + skipped
@@ -671,7 +671,7 @@ test('zero continuity deadline bounds no-capacity waits by the legacy retry coun
   const proxyPort = await listen(proxy);
 
   try {
-    const started = Date.now();
+    const started = performance.now();
     const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -679,7 +679,7 @@ test('zero continuity deadline bounds no-capacity waits by the legacy retry coun
       signal: AbortSignal.timeout(1000),
     });
     await res.text();
-    const elapsed = Date.now() - started;
+    const elapsed = performance.now() - started;
     assert.equal(res.status, 429);
     assert.ok(elapsed >= 15 && elapsed < 500,
       `legacy retry count should bound two capacity waits, took ${elapsed}ms`);
@@ -767,7 +767,7 @@ test('continuity mode does not wait forever when every account is disabled', asy
   const proxyPort = await listen(proxy);
 
   try {
-    const started = Date.now();
+    const started = performance.now();
     const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -775,7 +775,7 @@ test('continuity mode does not wait forever when every account is disabled', asy
     });
     await res.text();
     assert.equal(res.status, 429);
-    assert.ok(Date.now() - started < 200, 'disabled accounts must terminate without continuity sleep');
+    assert.ok(performance.now() - started < 200, 'disabled accounts must terminate without continuity sleep');
   } finally {
     proxy.close();
   }
@@ -788,7 +788,7 @@ test('continuity mode returns auth failure immediately when no account can authe
   const proxyPort = await listen(proxy);
 
   try {
-    const started = Date.now();
+    const started = performance.now();
     const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -796,7 +796,7 @@ test('continuity mode returns auth failure immediately when no account can authe
       signal: AbortSignal.timeout(1000),
     });
     assert.equal(res.status, 401);
-    assert.ok(Date.now() - started < 200, 'auth-disabled fleets must not enter continuity sleep');
+    assert.ok(performance.now() - started < 200, 'auth-disabled fleets must not enter continuity sleep');
     assert.equal(am.accounts[0].inflight, 0);
   } finally {
     proxy.close();

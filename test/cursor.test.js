@@ -264,7 +264,7 @@ test('h2cFrontServer starts the HTTP/1.1 server\'s connection tracking: a slow h
   const front = h2cFrontServer(h1, h2cSniffer(h1, () => null));
   await new Promise(resolve => front.listen(0, '127.0.0.1', resolve));
   try {
-    const started = Date.now();
+    const started = performance.now();
     const answer = await new Promise(resolve => {
       const socket = net.connect(front.address().port, '127.0.0.1', () => socket.write('GET / HTTP/1.1\r\nHost: x\r\n'));
       let text = '';
@@ -273,7 +273,7 @@ test('h2cFrontServer starts the HTTP/1.1 server\'s connection tracking: a slow h
       setTimeout(() => { socket.destroy(); resolve('still open'); }, 4000);
     });
     assert.match(answer, /^HTTP\/1\.1 408/);
-    assert.ok(Date.now() - started < 3000);
+    assert.ok(performance.now() - started < 3000);
   } finally {
     h1.close();
     await new Promise(resolve => front.close(resolve));
