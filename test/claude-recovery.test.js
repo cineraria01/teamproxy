@@ -2254,6 +2254,8 @@ test('two launchers on one session: only the first watches it, so the session is
   await writeFile(join(dir, `${sessionId}.jsonl`), `${JSON.stringify({ type: 'user', cwd })}\n`);
   const calls = { A: [], B: [] };
   const logs = [];
+  let firstSpawnOfA;
+  const aSpawned = new Promise(resolve => { firstSpawnOfA = resolve; });
   const launcher = (name, writesError) => runClaudeWithRecovery({
     claudeArgs: ['--resume', sessionId],
     childEnv: {},
@@ -2266,6 +2268,7 @@ test('two launchers on one session: only the first watches it, so the session is
     spawnClaude(args) {
       const child = fakeChild();
       calls[name].push([...args]);
+      if (name === 'A' && calls.A.length === 1) firstSpawnOfA();
       if (writesError && calls[name].length === 1) {
         setTimeout(() => appendFile(join(dir, `${sessionId}.jsonl`), `${connectionRefusedRecord(cwd)}\n`), 20);
         setTimeout(() => child.finish(9), 150);
@@ -2281,8 +2284,13 @@ test('two launchers on one session: only the first watches it, so the session is
   });
   // A is the one whose Claude hits the error; B is a healthy second launcher on the same session. B starts once
   // A's first Claude is up — A holds the watch lock by then; started in one tick, whichever lock write lands first wins.
+  // A launcher that ends (or throws) before spawning fails the test at once instead of leaving it waiting forever.
   const runA = launcher('A', true);
-  while (calls.A.length === 0) await new Promise(resolve => setTimeout(resolve, 1));
+  const first = await Promise.race([
+    aSpawned.then(() => 'spawned'),
+    runA.then(result => ({ endedWith: result }), err => ({ threw: err?.stack || String(err) })),
+  ]);
+  if (first !== 'spawned') assert.fail(`launcher A ended before its first Claude: ${JSON.stringify(first)}`);
   const [a, b] = await Promise.all([runA, launcher('B', false)]);
   assert.equal(a.status, 0);
   assert.equal(b.status, 0);
