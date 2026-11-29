@@ -189,8 +189,11 @@ test('anthropic: the same exhaustion keeps the rate_limit_error body', async () 
 
 test('codex: a merely capped pool (quota fine) keeps the generic 429, never usage_limit_reached', async () => {
   let releaseFirst;
+  let firstArrived;
   const firstDone = new Promise(resolve => { releaseFirst = resolve; });
+  const firstReachedUpstream = new Promise(resolve => { firstArrived = resolve; });
   const upstream = http.createServer((req, res) => {
+    if (req.url.endsWith('/responses')) firstArrived(); // not the startup usage poll
     firstDone.then(() => {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ id: 'response-id' }));
@@ -206,7 +209,7 @@ test('codex: a merely capped pool (quota fine) keeps the generic 429, never usag
   const proxyPort = await listen(proxy);
   try {
     const first = postResponses(proxyPort);
-    await new Promise(resolve => setTimeout(resolve, 30)); // let #1 take the only slot
+    await firstReachedUpstream; // #1 holds the only slot once it is upstream (a 30 ms sleep was not enough under load)
     assert.equal(am.accounts[0].inflight, 1);
     const second = await postResponses(proxyPort);
     assert.equal(second.status, 429, second.text);
