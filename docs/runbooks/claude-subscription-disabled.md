@@ -1,8 +1,8 @@
 # Claude Code 조직 구독 접근 비활성화 대응
 
-> 정상 구독 계정의 quota·동시성 상태를 연체로 오판하지 않는 절차와 qjc-agent
-> 세션 상한 복구는
-> [통합 재발 방지 runbook](subscription-and-agent-session-recovery.md)을 함께 따른다.
+> 정상 구독 계정의 quota·동시성 상태를 연체로 오판하지 않는 절차는
+> [통합 재발 방지 runbook](subscription-and-agent-session-recovery.md) §1을 함께 따른다
+> (같은 문서의 qjc-agent 세션 상한 절은 Herdr 운영에서는 쓰지 않는 기록이다).
 
 ## 증상
 
@@ -29,7 +29,7 @@ TeamClaude는 이 exact error code를 반환한 OAuth account만 `error`로 격�
 
 1. Claude Code를 일반 `claude`가 아니라 `teamclaude run`으로 시작했는지 확인합니다.
 2. `teamclaude status`에서 문제 account가 `error`로 바뀌고 다른 active account가 선택됐는지 확인합니다.
-3. 수정 배포 직후라면 별도 터미널에서 `teamclaude restart`하고 listener와 status를 다시 확인합니다. 실행 중인 Claude 세션 내부에서 proxy를 중지하지 않습니다.
+3. 수정을 `teamclaude update`로 배포했다면 그 명령이 재시작과 확인까지 합니다. 손으로 재시작할 때는 별도 터미널에서 `teamclaude restart`하고 listener와 status를 다시 확인합니다. 진행 중인 요청을 최대 15초 기다린 뒤, launchd·systemd가 서버를 감독하면 그 감독을 거쳐(`hc kill teamclaude-proxy` / `systemctl --user restart teamclaude`와 같은 일) 재시작하고 호출한 터미널에서 서버를 띄우지 않습니다. 실행 중인 Claude 세션 내부에서 proxy를 중지하지 않습니다(거부됩니다).
 4. 모든 account가 `error`면 각 조직 관리 설정에서 Claude Code subscription access 허용 여부를 확인합니다.
 
 ## 복구
@@ -42,13 +42,13 @@ TeamClaude는 이 exact error code를 반환한 OAuth account만 `error`로 격�
 
 ```bash
 node --test test/server-403.test.js test/server-401.test.js
-npx eslint src/ test/
+npm run lint
 ```
 
-전체 regression은 시스템 부하 게이트를 거쳐 실행합니다.
+전체 regression은 감독 중인 세션의 표식을 지우고 실행합니다(저장소 CLAUDE.md의 Commands 절).
 
 ```bash
-python3 ~/.claude/scripts/qgate.py run --slot heavy -- npm test
+env -u TEAMCLAUDE_SESSION_SUPERVISED -u TEAMCLAUDE_HUD -u TMUX -u TMUX_PANE npm test
 ```
 
 검증해야 할 세 경계는 exact error code failover, 모든 account 거부 시 마지막 원본 403 보존, error code가 없는 403의 무변경 pass-through입니다.

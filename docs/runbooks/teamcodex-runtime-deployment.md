@@ -1,6 +1,12 @@
 # TeamCodex runtime deployment runbook
 
 > 2026-11-13 tmux 제거: teamproxy는 tmux를 더 쓰지 않는다(하단 줄은 Herdr 분할 창·hc 터미널, 맥 상시 실행은 launchd + hc 터미널 `<풀>-proxy`). 아래의 tmux 이야기는 그때의 기록이다.
+>
+> 2026-11 현재 방법: 갱신은 `teamcodex update`(src/update.js — 포크 커밋으로 설치본 `src/`를 바꾸고, 요청이 0이 되면 drain을 걸고,
+> 감독을 거쳐 재시작한 뒤 검증하고, 실패하면 되돌린다). 재시작만 할 때는 `hc kill teamcodex-proxy`(launchd 라벨 `com.local.teamcodex`의
+> 감시 스크립트가 새로 띄움) 또는 `teamcodex restart`, 리눅스는 `systemctl --user restart teamcodex`. 돌고 있는 판은
+> `x-teamcodex-source-hash` 헤더와 설치본의 `.teamproxy-commit`으로 본다. 아래의 `com.qjc.teamcodex`·artifact·deployer·
+> `teamcodex-manual-rollout.py`·`launchctl kickstart -k` 절차는 옛 기록이다(2026-11-29 도구 삭제).
 
 ## Summary
 
@@ -29,31 +35,30 @@ curl -s -D - -o /dev/null http://127.0.0.1:3457/teamclaude/status \
 
 To identify the source of that hash, reproduce it from a candidate commit: sort
 `src/*.js` by filename, then sha256 the concatenation of `(filename\0content\0)`
-for each file. That is `runtime_source_hash` in the deployer. On 2026-09-05 this
+for each file. That is `runtimeSourceHash` in `src/index.js`. On 2026-09-05 this
 procedure identified commit `182cd3b` as the source of the then-live artifact.
 
-Two corroborating reads, useful when the header is missing or you suspect the
-plist and the running process disagree:
+A corroborating read, useful when the header is missing: the install the running
+server was started from (its supervisor pid is in the state file) records the
+commit `teamcodex update` installed in `.teamproxy-commit`. To ask a behavioural
+question about the running build instead of a version question, grep that
+install directly, for example:
 
 ```bash
-/usr/libexec/PlistBuddy -c 'Print :ProgramArguments' \
-  ~/Library/LaunchAgents/com.qjc.teamcodex.plist
-python3 -c 'import json,os;print(json.load(open(os.path.expanduser("~/.codex/state/teamcodex-runtime-deployer.json")))["active_hash"])'
+PID=$(python3 -c 'import json,os;print(json.load(open(os.path.expanduser("~/.config/teamcodex.server.json")))["pid"])')
+ROOT=$(dirname "$(dirname "$(ps -o args= -p "$PID" | awk '{print $2}')")")
+cat "$ROOT/.teamproxy-commit"
+grep -c usage_limit_reached "$ROOT/src/server.js"
 ```
 
-The plist's second program argument is the artifact's `src/index.js` path, so
-its parent directory is the artifact's `src/` and the artifact tree is one level
-above that. To ask a behavioural question about
-the running build instead of a version question, grep that tree directly, for
-example:
-
-```bash
-ART=$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:1' \
-  ~/Library/LaunchAgents/com.qjc.teamcodex.plist)
-grep -c usage_limit_reached "$(dirname "$ART")/server.js"
-```
+(Until 2026-11 this section read the artifact path from the old plist
+`com.qjc.teamcodex` with `PlistBuddy` and the deployer's `active_hash`; both are
+gone.)
 
 ## Artifact format
+
+> 2026-11-29 도구 삭제 — 기록으로만 남김. 이 절부터 「Path B helper script」까지는 저장소 밖 `teamcodex_runtime_deployer.py`와
+> `scripts/teamcodex-manual-rollout.py`가 있던 때의 절차다. 지금 갱신은 `teamcodex update`, 되돌리기는 그 명령이 실패할 때 스스로 한다.
 
 - **Content-addressed hash**: sort `src/*.js` by filename, then sha256 the
   concatenation of `(filename\0content\0)` for each file
@@ -65,6 +70,8 @@ grep -c usage_limit_reached "$(dirname "$ART")/server.js"
   hash of the materialized tree before use.
 
 ## Known deployer defects (measured 2026-09-05)
+
+> 2026-11-29 도구 삭제 — 기록으로만 남김.
 
 Both defects live in `teamcodex_runtime_deployer.py`, so they affect Path A and
 any Path B cycle that reuses the deployer's own `replace_launchd_job`. Path C
@@ -83,6 +90,8 @@ cron server guard revived it. If you hit it mid-deploy, recover with
 redeploy through Path C rather than retrying the same path.
 
 ## Path A: automatic deploy (canonical)
+
+> 2026-11-29 도구 삭제 — 기록으로만 남김.
 
 `teamcodex_runtime_deployer.py` runs under launchd every 30s:
 
@@ -107,6 +116,8 @@ redeploy through Path C rather than retrying the same path.
    logs `unapproved` and takes no action.
 
 ## Path B: manual staging (used 2026-09-01)
+
+> 2026-11-29 도구 삭제 — 기록으로만 남김.
 
 Use this when `SOURCE_ROOT` cannot be touched, e.g. the main checkout holds
 another session's uncommitted work.
@@ -176,6 +187,8 @@ another session's uncommitted work.
 
 ## Path C: manual rollout script (used 2026-09-05, preferred over Path B)
 
+> 2026-11-29 도구 삭제 — 기록으로만 남김. `scripts/teamcodex-manual-rollout.py`는 저장소에 없다.
+
 `scripts/teamcodex-manual-rollout.py` in this repo deploys an arbitrary commit,
 which Path A cannot do because it only ever hashes `SOURCE_ROOT`.
 
@@ -218,6 +231,8 @@ and if the new runtime misbehaves later, roll back by artifact path rather than
 trusting `last-good` to still point at the previous version.
 
 ## Rollback
+
+> 2026-11-29 도구 삭제 — 기록으로만 남김. 지금은 `teamcodex update`가 검증에 실패하면 백업을 스스로 되돌린다.
 
 Restore the plist backup, then `bootout`/`bootstrap` the service, waiting for the
 teardown between the two as in Path B step 4.
@@ -272,6 +287,8 @@ deploy on the same day. Do not infer behaviour from the absence of a record:
 grep the running tree as shown in
 [Which artifact is live](#which-artifact-is-live), then append the record.
 ## Path B helper script (2026-09-05)
+
+> 2026-11-29 도구 삭제 — 기록으로만 남김.
 
 `scripts/teamcodex-manual-rollout.py` automates Path B end to end and was used
 for the 2026-09-05 reset-credit rollout (`stage <commit>` → artifact hash;
@@ -331,9 +348,12 @@ while `x-teamcodex-active-requests` piled up.
 http://127.0.0.1:3457/teamclaude/status | grep x-teamcodex` — active requests
 climbing while every account's `inflight` is 0 means responses are not being
 ended; then `grep -c 'reservation underflow' ~/.config/teamcodex.launchd.error.log`.
-Roll back with `teamcodex-manual-rollout.py <last-good artifact dir>`; if the
-wedged requests keep the drain fence from reaching zero, skip the fence only
-after confirming account `inflight` is 0 (nothing is being served upstream).
+Roll back with `teamcodex update --ref <last-good commit>` (in 2026-09 this was
+`teamcodex-manual-rollout.py <last-good artifact dir>`, deleted 2026-11-29). If the
+wedged requests keep the active-request count from reaching zero, `update` stops
+with `wait_timeout` and changes nothing; use `--no-restart` and then
+`hc kill teamcodex-proxy` only after confirming account `inflight` is 0 (nothing
+is being served upstream).
 
 ## Deployment record (2026-09-27, local tmux services)
 

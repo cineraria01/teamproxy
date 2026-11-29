@@ -1,5 +1,10 @@
 # Codex pool exhaustion runbook
 
+> 2026-11 현재 방법: 재시작은 `hc kill teamcodex-proxy`(launchd 감시 스크립트가 새로 띄움) 또는 `teamcodex restart`(감독을 거쳐 같은 일을 함),
+> 리눅스는 `systemctl --user restart teamcodex`. 돌고 있는 판은 `/teamclaude/status`의 `x-teamcodex-source-hash` 헤더와 설치본의
+> `.teamproxy-commit`으로 보고, 갱신은 `teamcodex update`. CLI로 넣거나 끈 계정은 실행 중인 서버에 바로 반영된다.
+> 아래의 launchd 라벨 `com.qjc.teamcodex`·`kickstart -k`·artifact 절차는 옛 기록이다.
+
 ## Summary
 
 Codex stops answering and the error is about retries, not about quota. On the
@@ -15,7 +20,7 @@ from plumbing in one command, confirms it against the authoritative per-account
 usage endpoint, and lists the three things that actually restore service.
 
 Related: [TeamCodex runtime deployment](./teamcodex-runtime-deployment.md) for
-which artifact is live and how to roll one out. The alerting that should catch
+which version is live and how to update it (`teamcodex update`). The alerting that should catch
 this before users do is in [Prevention](#prevention).
 
 ## Is it quota or plumbing?
@@ -219,17 +224,22 @@ record has not been through the documented procedure and its behaviour is
 unknown.
 
 A single hash cannot stay a durable "has the fix" test, because every later
-deploy produces a new one. To answer the question directly, read the artifact
-launchd is actually running:
+deploy produces a new one. To answer the question directly, read the install the
+running server was started from (its supervisor pid is in the state file;
+`teamcodex update` records the commit it installed in `.teamproxy-commit`):
 
 ```bash
-ART=$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:1' \
-  ~/Library/LaunchAgents/com.qjc.teamcodex.plist)
-grep -c usage_limit_reached "$(dirname "$ART")/server.js"
+PID=$(python3 -c 'import json,os;print(json.load(open(os.path.expanduser("~/.config/teamcodex.server.json")))["pid"])')
+ROOT=$(dirname "$(dirname "$(ps -o args= -p "$PID" | awk '{print $2}')")")
+cat "$ROOT/.teamproxy-commit"
+grep -c usage_limit_reached "$ROOT/src/server.js"
 ```
 
-A non-zero count means the running artifact carries the fail-fast. `0` means it
+A non-zero count means the running install carries the fail-fast. `0` means it
 predates it. The branch you have checked out is not evidence either way.
+
+(Until 2026-11 this section read the artifact path out of the old launchd plist
+`com.qjc.teamcodex` with `PlistBuddy :ProgramArguments:1`; that layout is gone.)
 
 ## Recovery options
 
@@ -237,25 +247,22 @@ The pool cannot manufacture quota. There are three real moves.
 
 | Option | Action | Cost | Time to effect |
 |---|---|---|---|
-| Add or renew a subscription account | `teamcodex codex login` (browser flow), then `launchctl kickstart -k gui/$(id -u)/com.qjc.teamcodex` so the daemon picks the account up | One more ChatGPT subscription, or reinstating a lapsed one | Minutes, bounded by the browser login and the restart |
-| Disable a downgraded or cancelled account | `teamcodex codex disable <name>` | None. The account was contributing no usable capacity | Immediate for new requests; in-flight requests on it drain |
+| Add or renew a subscription account | `teamcodex login` (browser flow); the CLI applies the new account to the running server at once | One more ChatGPT subscription, or reinstating a lapsed one | Minutes, bounded by the browser login |
+| Disable a downgraded or cancelled account | `teamcodex disable <name>` | None. The account was contributing no usable capacity | Immediate for new requests; in-flight requests on it drain |
 | Wait for the weekly reset | Nothing. Read the reset time from the script above | None, but the pool is down until then | Up to 7 days; ~60 h in the 2026-09-04 incident |
 
 Notes:
 
-- The same binary is `teamclaude codex <cmd>` when installed under that name.
-  Config `provider: "codex"` or `TEAMCLAUDE_PROVIDER=codex` selects the pool
-  (`~/.config/teamcodex.json`, port 3457).
+- In this fork run Codex commands as `teamcodex <cmd>` (the wrapper selects the
+  Codex pool, `~/.config/teamcodex.json`, port 3457). Never put the `codex`
+  prefix after `teamclaude`: that writes Codex accounts into the Claude config file.
 - **Make sure the running server picked the account up.** The CLI asks the live
-  server to reload and prints `Applied to the running server without restarting
-  active connections.` when it worked. If it prints `The running server does not
-  support account-only live reload.` instead, apply it yourself: `R` in the TUI,
-  or a restart. The production daemon is headless, so it needs the restart path:
-  `launchctl kickstart -k gui/$(id -u)/com.qjc.teamcodex`.
-  If that fails with `Could not find service`, the service is missing from the
-  launchd domain rather than merely holding old state, and the fix is
-  `bootstrap` instead. See the
-  [launchd bootout recovery runbook](./teamcodex-launchd-bootout-recovery.md).
+  server to reload (worker SIGHUP or `POST /teamclaude/accounts/sync`) and prints
+  `Applied to the running server without restarting active connections.` when it
+  worked. If it prints `The running server does not support account-only live
+  reload.` instead, the server predates live reload: restart it with
+  `hc kill teamcodex-proxy` or `teamcodex restart` (Linux:
+  `systemctl --user restart teamcodex`).
 - Disabling is the right move for an account that has been downgraded to free or
   whose subscription ended. It stops the account from occupying a slot and
   removes it from the alerting axes that only count enabled accounts. It does
@@ -267,7 +274,7 @@ Notes:
 
 | Action | Why it does not help |
 |---|---|
-| Restarting the proxy (`teamcodex codex restart`, `launchctl kickstart`) | Quota lives upstream, per ChatGPT account. A restart re-reads the same exhausted accounts. It is only required *after* you add an account. |
+| Restarting the proxy (`teamcodex restart`, `hc kill teamcodex-proxy`) | Quota lives upstream, per ChatGPT account. A restart re-reads the same exhausted accounts. Adding an account does not need one either: the CLI applies it to the running server. |
 | Restarting or reviving the SSH tunnel | The tunnel carries the request to a proxy that answers. A 429 proves the path works end to end. |
 | `launchctl bootout` / `bootstrap` of `com.qjc.teamcodex` | That repairs a service missing from the launchd domain. Here the service is up and answering; re-bootstrapping only adds an outage window. |
 | Switching model | The 5h and 7d windows are per account, not per model. Every model on an exhausted account draws on the same window. |

@@ -1,5 +1,8 @@
 # TeamClaude 구독 오판·qjc-agent 세션 상한 재발 방지 runbook
 
+> 2026-11 현재 이 운영 환경(Herdr)에서는 쓰지 않는다 — §2·§3·§4 「Codex 시작 차단」(qjc-agent·qgate·worker tmux·cmux)은 그때의 기록이다.
+> Codex 세션 재개는 ID를 주는 `teamcodex resume <ID>`만 된다. §1(구독 상태 오판 방지)은 지금 코드 그대로 맞다.
+>
 > 2026-11-13 tmux 제거: teamproxy는 tmux를 더 쓰지 않는다(하단 줄은 Herdr 분할 창·hc 터미널, 맥 상시 실행은 launchd + hc 터미널 `<풀>-proxy`). 아래의 tmux 이야기는 그때의 기록이다.
 
 ## 결론
@@ -251,7 +254,7 @@ cwd, branch를 다시 확인하고 연결한다.
 
 ```bash
 node --test test/server-403.test.js test/server-401.test.js
-npx eslint src/ test/
+npm run lint
 python3 ~/qjc-agent-server/bin/qgate.py run \
   --slot heavy --label teamclaude-clean-regression -- \
   env -u TEAMCLAUDE_PROVIDER -u TEAMCLAUDE_SESSION_SUPERVISED npm test
@@ -266,4 +269,3 @@ credential이나 proxy URL은 제거하지 않는다. 테스트 완료 수는 �
 
 - `docs/runbooks/claude-subscription-disabled.md`
 - `docs/runbooks/codex-provider-session-recovery.md`
-- `docs/runbooks/cmux-renderer-session-recovery.md`

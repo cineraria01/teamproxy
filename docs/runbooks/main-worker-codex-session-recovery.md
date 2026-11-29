@@ -1,5 +1,9 @@
 # 메인 cmux ↔ worker Codex 세션 복구 및 재발 방지 runbook
 
+> 2026-11 현재 이 운영 환경(Herdr)에서는 쓰지 않는다 — cmux·qjc-agent·worker tmux에 기대던 절차이고, teamproxy의 cmux 코드는 2026-11-29에 지웠다.
+> Herdr에서는 ID를 주는 `teamcodex resume <ID>`만 된다(ID 없는 `teamcodex resume`은 「세션 ID가 필요합니다」로 종료 1, 최근 세션 고르기 없음).
+> 아래는 2026-08-11 사고의 기록이다.
+>
 > 2026-11-13 tmux 제거: teamproxy는 tmux를 더 쓰지 않는다(하단 줄은 Herdr 분할 창·hc 터미널, 맥 상시 실행은 launchd + hc 터미널 `<풀>-proxy`). 아래의 tmux 이야기는 그때의 기록이다.
 
 ## 목적
