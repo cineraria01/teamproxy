@@ -97,6 +97,12 @@ Herdr `+` 메뉴의 Codex·Grok·Antigravity·Cursor(`cursor-agent`)도 이 함�
 줄 끝에 `2h ago`처럼 경과 시간이 붙습니다(2026-11-10). 다른 기기에서 쓴 사용량이 빠졌을 수 있다는 뜻입니다. 지금 쓸 수 있는
 계정만 이렇게 보이고, 한도 근처·쉼·꺼짐·오류 계정은 원래 색 그대로입니다.
 
+`>`는 풀의 주 계정(대부분의 요청이 가는 곳)입니다. 주 계정이 못 받는 모델(그 계정에 허용되지 않은 모델, 그 계정의 Fable 주간 창
+소진)의 요청은 프록시가 그 요청만 다른 계정으로 보냅니다. 그때 주 계정 줄 끝에 `no mythos-5.2`(Fable 창이면 `no Fbl`),
+그 요청이 실제로 가는 계정 줄 끝에 `mythos-5.2 here`가 붙습니다(2026-11-29). 받을 계정이 하나도 없으면 `no mythos-5.2 (no account)`입니다.
+값은 프록시 상태의 `modelRoutes`(`/teamclaude/status`·`/teamproxy/status`·`status --json`)에서 옵니다. 칸이 좁으면 줄 끝인
+이 꼬리표부터 잘립니다.
+
 ### 세 명령 공통 `--yolo`
 
 `teamclaude --yolo`·`claude --yolo`·`teamcodex --yolo`·`teamagy --yolo`는 승인 없이 실행합니다(2026-10-10 사용자 요청 "--yolo 로 하자 3개모두").

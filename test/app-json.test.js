@@ -111,6 +111,8 @@ test('with a server: usable flags, live-applied changes, status counts', async (
   assert.equal(api1(status).usable, false);
   assert.equal(status.totalCount, 2);
   assert.equal(status.port, t.port);
+  // No model the current account cannot take: an empty list (an older server: also empty).
+  assert.deepEqual(status.modelRoutes, []);
 
   assert.equal((await json(['enable', 'api-1', '--json'])).enabled, true);
   assert.deepEqual(await json(['priority', 'api-1', '5', '--json']), { ok: true, account: 'api-1', priority: 5, tiedWith: [], applied: 'live' });

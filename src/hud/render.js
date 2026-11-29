@@ -456,6 +456,12 @@ export function poolQuota(accounts) {
   };
 }
 
+/** 'claude-mythos-5-2' → 'mythos-5.2', 'claude-sonnet-4-5-20250929' → 'sonnet-4.5': a model in few ASCII cells. */
+function shortModel(model) {
+  return asciiName(String(model).replace(/\[.*\]$/, '').replace(/^claude-/, '').replace(/-\d{8}$/, '')
+    .replace(/-(\d+)-(\d+)$/, '-$1.$2'));
+}
+
 function paintRows(theme, rows) {
   if (!rows.length) return [];
   const width = Math.max(...rows.map(([row]) => visibleLen(row)));
@@ -491,6 +497,10 @@ export function claudeRows(data, { now = Date.now(), theme = claudeTheme(), pinn
       + `${T.DIM}Wk${T.RESET} ${claudeBar(T, ...pooled.seven, now, { track })} `
       + `${T.DIM}Fbl${T.RESET} ${claudeBar(T, ...pooled.fable, now, { track })}`, bg]);
   }
+  // Requests for a model the primary cannot take go elsewhere (the proxy's modelRoutes; none from an older proxy).
+  const routes = Array.isArray(data.modelRoutes) ? data.modelRoutes.filter(r => r && typeof r === 'object') : [];
+  // A route without a model is a model weekly window: the Fbl gauge's.
+  const routeName = r => (r.model ? shortModel(r.model) : 'Fbl');
   for (const { n, account } of displayOrder(accounts)) {
     // The badge stays visible: the name gives way to it.
     const badge = Number.isInteger(account.rank) ? ` #${account.rank}` : '';
@@ -512,6 +522,11 @@ export function claudeRows(data, { now = Date.now(), theme = claudeTheme(), pinn
     const unknown = T.color ? `\x1b[100;37m${center('-', END_W)}${T.RESET}` : `[${center('-', END_W)}]`;
     row += ` ${accent}End${T.RESET} ${renewalCell(account, T, now) || unknown}`;
     if (stale) row += ` ${T.DIM}${ageLabel(q.updatedAt, now)}${T.RESET}`;
+    // Last on the row, so a narrow pane clips it first. `>` stays on the primary, where most requests go.
+    const tags = account.name === data.currentAccount
+      ? routes.map(r => `no ${routeName(r)}${r.account == null ? ' (no account)' : ''}`) : [];
+    tags.push(...routes.filter(r => r.n === n).map(r => `${routeName(r)} here`));
+    if (tags.length) row += ` ${T.MAGENTA}${tags.join(', ')}${T.RESET}`;
     rows.push([row, bg]);
   }
   return paintRows(T, rows);
@@ -570,7 +585,11 @@ export function fromRemote(data) {
       ...(a.end ? { subscription: { endsAt: a.end } } : {}),
     };
   });
-  return { currentAccount: accounts.find(a => a.active)?.name ?? null, accounts: out };
+  return {
+    currentAccount: accounts.find(a => a.active)?.name ?? null,
+    accounts: out,
+    ...(Array.isArray(data.modelRoutes) ? { modelRoutes: data.modelRoutes } : {}),
+  };
 }
 
 /** Field names of older status JSON (disabled, modelWeekly 7d_oi) onto the ones the rows read. */
