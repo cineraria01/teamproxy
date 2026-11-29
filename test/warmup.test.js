@@ -724,7 +724,7 @@ test('two overlapping refreshQuotaAll calls report the same pass and probe once'
     assert.equal(await waitFor(() => am.accounts.every(a => measured(am, a.name))), true);
     const before = seen.length;
     const [r1, r2] = await Promise.all([proxy.refreshQuotaAll(), proxy.refreshQuotaAll()]);
-    assert.deepEqual(r1, { targets: 3, measured: 3 });
+    assert.deepEqual(r1, { targets: 3, measured: 3, unmeasured: [] });
     assert.deepEqual(r2, r1, 'the overlapping call reports the pass it joined');
     assert.equal(seen.length - before, 3, 'one probe per account');
   } finally {
