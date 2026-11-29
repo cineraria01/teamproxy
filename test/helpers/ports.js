@@ -28,17 +28,16 @@ export function listenOn(server, port, host = '127.0.0.1') {
 
 export const listen = (server, host) => listenOn(server, 0, host);
 
-function inUse(port) {
-  return new Promise(resolve => {
-    const socket = net.connect({ port, host: '127.0.0.1', timeout: 1000 });
-    const done = value => { socket.destroy(); resolve(value); };
-    socket.once('connect', () => done(true));
-    socket.once('error', () => done(false));
-    socket.once('timeout', () => done(true));
-  });
+/**
+ * For a launch whose server ends by itself (e.g. no accounts): it lost the port when its output says so, and
+ * throwing EADDRINUSE makes serveOnFreePort start it again on a new port.
+ */
+export function throwIfPortTaken(output) {
+  if (/is already in use|A server is already running/.test(output)) throw Object.assign(new Error(output), { code: 'EADDRINUSE' });
 }
 
-const readJson = path => readFile(path, 'utf8').then(JSON.parse, () => null);
+// A file being written can be read half-done: that reads as "not there yet".
+const readJson = path => readFile(path, 'utf8').then(text => JSON.parse(text)).catch(() => null);
 
 // 'ours' = the state file beside our config records this port AND 127.0.0.1:port answers with that state's
 // lifecycle id; 'theirs' = something else answers there; null = not up yet. The state file alone is not enough:
@@ -65,7 +64,7 @@ async function owner(configPath, port) {
  * starts the server, returning either `{ configPath, child, ... }` for a CLI server (`child` may be a `run` that
  * auto-starts it) — ours once it answers 127.0.0.1:port as the server of that config — or anything else once its own
  * `listenOn(server, port)` succeeded (an in-process server; EADDRINUSE from it means try another port).
- * A launch that lost the port to another process is stopped and repeated on a new port; anything else throws.
+ * A launch that does not end up owning its port is stopped and repeated on a new port, up to `tries` times.
  * Resolves with `{ port, ...whatLaunchReturned }`.
  */
 export async function serveOnFreePort(launch, { timeoutMs = 15_000, tries = 5 } = {}) {
@@ -90,9 +89,10 @@ export async function serveOnFreePort(launch, { timeoutMs = 15_000, tries = 5 } 
       await delay(25);
     }
     if (child) await stopChild(child);
-    const taken = await inUse(port);
-    if (!taken || attempt >= tries) {
-      throw new Error(`the server for ${configPath} did not take port ${port} (${taken ? 'another process holds it' : `exit ${child?.exitCode ?? child?.signalCode ?? 'none'}`}, attempt ${attempt})`);
+    // Not "is the port held now?": the process that took it may already have let it go. A server that cannot
+    // start at all fails every attempt the same way and is reported after the last one.
+    if (attempt >= tries) {
+      throw new Error(`the server for ${configPath} did not take a port in ${tries} attempts (last ${port}, exit ${child?.exitCode ?? child?.signalCode ?? 'none'})`);
     }
   }
 }

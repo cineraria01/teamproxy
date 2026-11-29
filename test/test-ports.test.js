@@ -8,7 +8,7 @@ import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { CLOSED_PORT, listen, listenOn, serveOnFreePort } from './helpers/ports.js';
+import { CLOSED_PORT, listen, listenOn, serveOnFreePort, throwIfPortTaken } from './helpers/ports.js';
 import { stopChild } from './helpers/stop-child.js';
 
 const cliPath = fileURLToPath(new URL('../src/index.js', import.meta.url));
@@ -63,6 +63,30 @@ test('an in-process server: EADDRINUSE from listenOn moves to a new port; listen
   assert.equal(attempts, 2);
   assert.notEqual(port, taken);
   assert.equal(await (await fetch(`http://127.0.0.1:${port}/`, { signal: AbortSignal.timeout(5000) })).text(), 'mine');
+});
+
+test('a CLI server that ended (its port already free again by the time it is checked) is started again', { timeout: 60_000 }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'tp-ports-gone-'));
+  const configPath = join(dir, 'config.json');
+  let attempts = 0;
+  const { child } = await serveOnFreePort(async port => {
+    await writeFile(configPath, JSON.stringify({
+      proxy: { port, apiKey: 'tc-test' }, upstream: 'http://127.0.0.1:9', activeWarmup: false,
+      accounts: [{ name: 'api-test', type: 'apikey', apiKey: 'sk-ant-test' }],
+    }));
+    const env = { ...process.env, TEAMCLAUDE_PROVIDER: 'anthropic', TEAMCLAUDE_CONFIG: configPath };
+    // The first stands for a server that lost the port and exited; whoever took it has let it go already.
+    const args = ++attempts === 1 ? ['-e', 'process.exit(1)'] : [cliPath, 'server'];
+    return { configPath, child: spawn(process.execPath, args, { env, stdio: 'ignore' }) };
+  });
+  t.after(() => stopChild(child));
+  assert.equal(attempts, 2);
+});
+
+test('throwIfPortTaken: the server\'s own words for a lost port become EADDRINUSE, anything else passes', () => {
+  assert.throws(() => throwIfPortTaken('[teamclaude] Port 4 is already in use.'), { code: 'EADDRINUSE' });
+  assert.throws(() => throwIfPortTaken('[teamclaude] A server is already running on port 5 (pid 1).'), { code: 'EADDRINUSE' });
+  throwIfPortTaken('No accounts configured');
 });
 
 test('a launch that fails for another reason is not retried', async () => {
