@@ -365,9 +365,7 @@ is being served upstream).
   The former local `chatgpt_base_url` removal is now included in the fork and its tests.
 - Validation: full Node suite 901 passed, zero failures/skips. tcodex rendering,
   install, login and seven tmux lifecycle scenarios passed; Claude statusline
-  and installer checks passed. The optional legacy Fable routing module is not
-  loaded on this host; its compatibility test fails at the old `_403KeptActiveAt`
-  exclusion expectation against this fork, so it was not enabled.
+  and installer checks passed.
 - Applied authenticated deployment drains, waited for both active request counts
   to reach zero, backed up installed sources, replaced sources, and restarted
   the two tmux proxy sessions. Both live status endpoints returned the expected

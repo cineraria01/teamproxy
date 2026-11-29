@@ -342,7 +342,7 @@ test('the status line program: reads the proxy, writes a private cache (0600), t
   }
 });
 
-test('the whole table: pin, Fable routing, columns, +1 off, row gap, stale rows, colors', () => {
+test('the whole table: pin, columns, +1 off, row gap, stale rows, colors', () => {
   const two = { currentAccount: 'two@example.com', accounts: [{ name: 'one@example.com', quota: {} }, { name: 'two@example.com', quota: {} }] };
   let rows = lines(two, { session: { model: { display_name: 'Fable 5' } }, env: { ...plainEnv, TEAMCLAUDE_STATUSLINE_INDEX: '1' } });
   assert.equal(rows[0], 'Fable 5');
@@ -350,9 +350,6 @@ test('the whole table: pin, Fable routing, columns, +1 off, row gap, stale rows,
   assert.ok(rows[2].startsWith('> 1. one@example.c'));
   assert.ok(rows[3].startsWith('  2. two@example.c'));
   assert.equal(new Set(rows.slice(1).map(r => r.indexOf('Ses'))).size, 1);
-  // Automatic Fable routing must not show an old `claude N` display-only pin.
-  rows = lines({ ...two, routingPolicy: 'fable-reset' }, { env: { ...plainEnv, TEAMCLAUDE_STATUSLINE_INDEX: '1' } });
-  assert.ok(rows.some(r => r.startsWith('> 2. two@example.c')));
   rows = lines({ currentAccount: 'one@example.com', accounts: [
     { name: 'one@example.com', quota: {} }, { name: 'two@example.com', quota: {} }, { name: 'off@example.com', disabled: true, quota: {} },
   ] });

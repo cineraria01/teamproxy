@@ -174,16 +174,13 @@ test('cursor: drawn on the account name, follows the name when the order changes
   assert.ok(!screen().some(l => l.includes('고르기')), 'the key line is hidden too');
 });
 
-test('claude N\'s pin (--pin) marks that row, except under automatic Fable routing (as the status line)', async t => {
-  const status = { current: { currentAccount: 'a', routingPolicy: 'fable-reset',
+test('claude N\'s pin (--pin) marks that row (as the status line)', async t => {
+  const status = { current: { currentAccount: 'a',
     accounts: [{ name: 'a', quota: {} }, { name: 'b', quota: {} }] } };
   const { configPath } = await fakeProxy(t, status);
-  const routed = footerFor('claude', configPath, { pin: 2 });
-  await routed.footer.tick();
-  assert.ok(routed.screen().some(l => l.startsWith('> 1. a')), routed.screen().join('\n'));
-  delete status.current.routingPolicy;
-  await routed.footer.tick();
-  assert.ok(routed.screen().some(l => l.startsWith('> 2. b')), routed.screen().join('\n'));
+  const pinned = footerFor('claude', configPath, { pin: 2 });
+  await pinned.footer.tick();
+  assert.ok(pinned.screen().some(l => l.startsWith('> 2. b')), pinned.screen().join('\n'));
 });
 
 test('기준 3: Enter on an account at its limit asks the proxy (which measures it once) and says why, with the reset; off/error ask nothing',

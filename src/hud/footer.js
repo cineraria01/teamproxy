@@ -126,8 +126,8 @@ export function createFooter({
     if (!state.data) return [`${title}: proxy unavailable or invalid status. Run: ${command} server`];
     const cursor = state.quiet ? null : state.cursor;
     if (pool === 'claude') {
-      // One rule with the status line: --pin stands for TEAMCLAUDE_STATUSLINE_INDEX (dropped under Fable routing).
-      const pinned = pinnedNumber(pin ? { ...env, TEAMCLAUDE_STATUSLINE_INDEX: String(pin) } : env, state.data);
+      // One rule with the status line: --pin stands for TEAMCLAUDE_STATUSLINE_INDEX.
+      const pinned = pinnedNumber(pin ? { ...env, TEAMCLAUDE_STATUSLINE_INDEX: String(pin) } : env);
       return claudeRows(state.data, { now: now(), theme, pinned, cursor });
     }
     return renderPool(state.data, { now: now(), color, width: io.columns(), pool, cursor });

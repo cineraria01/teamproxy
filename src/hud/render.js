@@ -555,10 +555,10 @@ export function claudeRows(data, { now = Date.now(), theme = claudeTheme(), pinn
   return paintRows(T, rows);
 }
 
-/** `claude N`'s pin (TEAMCLAUDE_STATUSLINE_INDEX), dropped under automatic Fable routing. */
-export function pinnedNumber(env, data) {
+/** `claude N`'s pin (TEAMCLAUDE_STATUSLINE_INDEX). */
+export function pinnedNumber(env) {
   const raw = env.TEAMCLAUDE_STATUSLINE_INDEX ?? '';
-  if (!/^\s*[+-]?\d+\s*$/.test(raw) || data?.routingPolicy === 'fable-reset') return null;
+  if (!/^\s*[+-]?\d+\s*$/.test(raw)) return null;
   const n = Number.parseInt(raw, 10);
   return n >= 1 ? n : null;
 }
@@ -575,7 +575,7 @@ export function claudeStatusText(session, data, { now = Date.now(), env = proces
   if (env.TEAMCLAUDE_HUD) return parts.join(' │ ');
   if (data === 'missing') return [...parts, `${T.DIM}teamclaude not installed${T.RESET}`].join(' │ ');
   if (!data) return [...parts, `${T.RED}TC down${T.RESET}`].join(' │ ');
-  return [...parts, ...claudeRows(data, { now, theme: T, pinned: pinnedNumber(env, data) })].join(T.rowSep);
+  return [...parts, ...claudeRows(data, { now, theme: T, pinned: pinnedNumber(env) })].join(T.rowSep);
 }
 
 // ── status shapes ──
