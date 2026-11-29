@@ -2163,6 +2163,63 @@ export class AccountManager {
     account.lastSuccessfulAt = new Date(now).toISOString();
     return account;
   }
+
+  /**
+   * The 401 evidence rule (docs/specs/2026-09-05-auth-401-cascade-guard.md),
+   * one copy for the HTTP/1.1 and cursor h2 paths. Called when `accepted`
+   * accepted a request (2xx / a readable first Connect frame); `refused` maps
+   * each account that answered the SAME request 401 after its refresh chance
+   * to the time that attempt was dispatched. A request another account accepted
+   * is the only evidence a 401 is about the credential, so each refuser gets
+   * one piece: the first marks it suspect (still in rotation), a second one
+   * from an attempt dispatched AFTER the suspicion (an independent request,
+   * not the same flutter twice) parks it as 'auth-revoked' — unless that would
+   * leave no available account. Its own 2xx clears the suspicion. Returns the
+   * accounts parked now.
+   */
+  noteAuthAccepted(accepted, refused, now = Date.now()) {
+    if (accepted._authSuspectAt != null) {
+      delete accepted._authSuspectAt;
+      console.log(`[TeamClaude] "${accepted.name}" accepted a request — 401 suspicion cleared`);
+    }
+    this._authUnjudgedLogged = false;
+    const parked = [];
+    for (const [account, dispatchedAt] of refused ?? []) {
+      if (account === accepted || account.status === 'error' || this.accounts[account.index] !== account) continue;
+      if (account._authSuspectAt == null) {
+        account._authSuspectAt = now;
+        console.log(`[TeamClaude] "${account.name}" refused (401) a request another account accepted — suspect at ${new Date(now).toISOString()}`);
+      } else if (dispatchedAt > account._authSuspectAt) {
+        if (!this.hasOtherAvailableAccount(account)) {
+          console.error(`[TeamClaude] "${account.name}" refused (401) a second accepted request, but it is the last available account — not parked (the next one re-judges)`);
+          continue;
+        }
+        delete account._authSuspectAt;
+        this.markAuthenticationError(account, 'auth-revoked', now);
+        parked.push(account);
+        console.log(`[TeamClaude] "${account.name}" refused (401) a second, independent accepted request — marking account error`);
+      }
+    }
+    return parked;
+  }
+
+  /** A request ended refused (401) with no account accepting it: never evidence; one line per streak. */
+  noteAuthUnaccepted(refused) {
+    if (this._authUnjudgedLogged || !refused?.size) return;
+    this._authUnjudgedLogged = true;
+    console.log(`[TeamClaude] 401 from ${refused.size} account(s) on one request and no account accepted it — not parking (logged once until a request is accepted)`);
+  }
+
+  /** A known probe's 2xx on an 'auth-revoked' park (the recheck): back to rotation. */
+  clearAuthPark(ref) {
+    const account = this._resolveRef(ref);
+    if (!account || account.status !== 'error' || account.errorReason !== 'auth-revoked') return false;
+    account.status = 'active';
+    delete account.errorReason;
+    delete account._errorFromRefresh;
+    this._drainWaiters();
+    return true;
+  }
   /**
    * Update a specific account's credentials from outside (re-import, login, a
    * config sync): OAuth tokens, or an API-key account's new key (`accessToken`;
@@ -2212,6 +2269,7 @@ export class AccountManager {
     // usage-poll terminal streak must not let the very first poll failure on
     // the NEW credential re-escalate straight to quarantine.
     delete account._usageAuthStreak;
+    delete account._authSuspectAt; // the suspicion was about the old credential
     console.log(`[TeamClaude] Updated ${oauth ? 'tokens' : 'API key'} for account "${account.name}"`);
     // Same liveness guard as ensureTokenFresh: never emit a stale index for a
     // removed account (here the path is synchronous, but keep the invariant uniform).
@@ -2555,6 +2613,8 @@ export class AccountManager {
       rateLimitedUntil: a.rateLimitedUntil
         ? new Date(a.rateLimitedUntil).toISOString()
         : null,
+      // One piece of 401 evidence (noteAuthAccepted): when, or null.
+      authSuspect: a._authSuspectAt != null ? new Date(a._authSuspectAt).toISOString() : null,
       unsupportedModels: [...a.unsupportedModels.keys()].filter(model =>
         this._isModelUnsupported(a, model)),
       // Model-capacity marks set by the proxy (ms timestamps keyed by model).

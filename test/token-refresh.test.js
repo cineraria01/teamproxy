@@ -189,11 +189,13 @@ test('new external credentials (updateAccountTokens) heal ANY error cause', asyn
 
 // ── race window: 401 landing on an already-parked account ───────────────────
 // A request dispatched while the account was healthy can come back 401 AFTER a
-// failed sweep refresh already parked the account as refresh-caused. If that
-// 401 arrived on a STILL-VALID token it is account-level rejection evidence,
-// and the label must be demoted so the next token-endpoint success does not
-// revive the account (adversarial-review round 2, HIGH). A 401 on an EXPIRED
-// token proves nothing beyond the expiry and must keep the label.
+// failed sweep refresh already parked the account as refresh-caused. A 401
+// alone parks or relabels nothing (the 401 evidence rule, spec
+// 2026-09-05-auth-401-cascade-guard): the account keeps its refresh-caused
+// label, so the sweep may heal it, and if the API really rejects the new
+// token, two independent refusals other accounts accepted park it then.
+// (Before: a still-valid-token 401 demoted the label to auth-revoked —
+// adversarial-review round 2 — which also dropped a usage-poll tag.)
 
 import http from 'node:http';
 import { createProxyServer } from '../src/server.js';
@@ -245,11 +247,11 @@ async function run401RaceScenario(parkedTokenStillValid) {
   }
 }
 
-test('a 401 on a STILL-VALID token demotes a refresh-caused label (sweep must not revive)', async () => {
+test('a 401 on a STILL-VALID token keeps the refresh-caused label (a 401 alone relabels nothing)', async () => {
   const a = await run401RaceScenario(true);
   assert.equal(a.status, 'error');
-  assert.equal(a._errorFromRefresh, false,
-    'valid-token 401 is account-level rejection evidence — label demoted');
+  assert.equal(a._errorFromRefresh, true,
+    'the evidence rule judges after the sweep — the 401 itself does not demote the label');
 });
 
 test('a 401 on an EXPIRED token keeps the refresh-caused label (expiry explains the 401)', async () => {

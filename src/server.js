@@ -13,7 +13,7 @@ import {
   gunzipSync,
   inflateSync,
 } from 'node:zlib';
-import { isTokenExpiringSoon, normalizeExpiresAt } from './oauth.js';
+import { isTokenExpiringSoon } from './oauth.js';
 import { modelQuotaLabel } from './account-manager.js';
 import { createHostTracker } from './system-metrics.js';
 import { SseFramer, sseErrorEvent, isEventStream } from './sse.js';
@@ -316,17 +316,6 @@ const DEFAULT_STREAM_TOTAL_TIMEOUT_MS = 15 * 60 * 1000;
 const DEFAULT_MAX_BUFFERED_REQUEST_BYTES = 256 * 1024 * 1024;
 const DEFAULT_MAX_BUFFERED_RESPONSE_BYTES = 256 * 1024 * 1024;
 const REQUEST_LOG_BODY_BYTES = 16 * 1024;
-// How many DISTINCT accounts must answer 401 to one request before the proxy
-// stops blaming the credentials and blames the request. One account rejecting a
-// request is account-scoped evidence; two independent accounts rejecting the
-// SAME request is evidence about the only variable they share. See
-// docs/specs/2026-09-05-auth-401-cascade-guard.md (2026-09-05 incident: one
-// request parked most of a pool whose tokens were later proven still valid).
-const AUTH_401_CASCADE_THRESHOLD = 2;
-// Monotonic stamp identifying WHICH request performed a given 401 park, so a
-// cascade rollback only reverts a park it still owns. Process-wide and never
-// persisted; it only has to be unique among live parks.
-let authParkSeq = 0;
 
 // Per account+model memory of a Codex capacity rejection. Selection steers a
 // request away from a cooling account until its deadline, so the client's own
@@ -1303,11 +1292,9 @@ export function createProxyServer(accountManager, config, hooks = {}) {
     let committed = false;
     let finished = false;
     const tried = new Set();
-    // 401 cascade guard, same rule as the HTTP/1.1 path: a second account
-    // refusing the same request blames the request — undo this request's park.
-    const authRefused = new Set();
-    const authParks = [];
-    let authCascade = false;
+    // 401 evidence rule, same as the HTTP/1.1 path: account → dispatch time of
+    // each refusal; judged by noteAuthAccepted when an account accepts.
+    const authRefused = new Map();
     // Exhaustion failovers per request are bounded by rateLimitFailovers (at
     // least one), so one odd request cannot bench the whole pool.
     let exhaustedFailovers = 0;
@@ -1376,7 +1363,8 @@ export function createProxyServer(accountManager, config, hooks = {}) {
       if (!account) {
         // This request's own parks, or logins that were all expired/parked before it (not "out of usage").
         const poolAuth = cursorPoolProblem(accountManager.accounts);
-        if (authParks.length && !accountManager.anyUsable() && !accountManager.anyCapped()) {
+        if (authRefused.size && !accountManager.anyUsable(tried) && !accountManager.anyCapped(tried)) {
+          accountManager.noteAuthUnaccepted(authRefused);
           return deadEnd('unauthenticated', 'TeamCursor: every account failed authentication. Sign in again (teamcursor login).', 60);
         }
         if (poolAuth?.status === 401) return deadEnd('unauthenticated', poolAuth.message, 60); // names TeamCursor itself
@@ -1415,6 +1403,7 @@ export function createProxyServer(accountManager, config, hooks = {}) {
       out[':path'] = path;
       out.authorization = `Bearer ${account.credential}`;
       let up;
+      const dispatchedAt = Date.now();
       try {
         up = cursorSession(origin).request(out);
       } catch {
@@ -1490,45 +1479,18 @@ export function createProxyServer(accountManager, config, hooks = {}) {
             return failOver();
           }
           console.log(`[TeamCursor] "${account.name}" is out of usage — passing it through`);
-        } else if (failure === 'auth' && !authCascade) {
-          if (account.status !== 'error') authRefused.add(account);
-          if (authRefused.size >= AUTH_401_CASCADE_THRESHOLD) {
-            authCascade = true;
-            const restored = [];
-            for (const parked of authParks.splice(0)) {
-              const target = parked.account;
-              if (target._authParkSeq !== parked.seq || target.status !== 'error'
-                  || target.errorReason !== 'auth-revoked' || target._errorFromRefresh !== false) continue;
-              target.status = parked.status;
-              if (parked.errorReason == null) delete target.errorReason;
-              else target.errorReason = parked.errorReason;
-              if (parked.errorFromRefresh === undefined) delete target._errorFromRefresh;
-              else target._errorFromRefresh = parked.errorFromRefresh;
-              if (parked.errorFromUsagePoll !== undefined) target._errorFromUsagePoll = parked.errorFromUsagePoll;
-              delete target._authParkSeq;
-              restored.push(target.name);
-            }
-            console.log(`[TeamCursor] ${authRefused.size} accounts refused one request — request-scoped, not parking accounts`
-              + `${restored.length ? ` (restored ${restored.join(', ')})` : ''}`);
-          } else if (account.status !== 'error') { // another stream of this account may have parked it already
-            const before = {
-              status: account.status,
-              errorReason: account.errorReason ?? null,
-              errorFromRefresh: account._errorFromRefresh,
-              errorFromUsagePoll: account._errorFromUsagePoll,
-            };
-            accountManager.markAuthenticationError(account, 'auth-revoked');
-            if (account.status === 'error' && account.errorReason === 'auth-revoked') {
-              const seq = ++authParkSeq;
-              account._authParkSeq = seq; // ownership stamp for the rollback above
-              authParks.push({ account, seq, ...before });
-            }
-          }
-          // Parked by this stream or by another one on the same account: either way try the next (`tried` bounds it).
-          if (!authCascade && canReplay) {
+        } else if (failure === 'auth') {
+          // Nobody is parked here: the refusal is judged when another account
+          // accepts this stream. One parked meanwhile by its own evidence is no refuser.
+          if (account.status !== 'error') authRefused.set(account, dispatchedAt);
+          // Try every other account (`tried` bounds it): only an acceptance makes the refusals evidence.
+          if (canReplay) {
             console.log(`[TeamCursor] "${account.name}" was refused (unauthenticated) — switching account`);
             return failOver();
           }
+          accountManager.noteAuthUnaccepted(authRefused);
+        } else if (status >= 200 && status < 300) {
+          accountManager.noteAuthAccepted(account, authRefused);
         }
         commit();
       };
@@ -1974,6 +1936,10 @@ export function createProxyServer(accountManager, config, hooks = {}) {
         accountManager.setSubscriptionDisabled(account, false);
         delete account._subscriptionRecheckAt;
       }
+      if (res.ok && accountManager.accounts[account.index] === account && accountManager.clearAuthPark(account)) {
+        console.log(`[TeamClaude] Auth recheck succeeded for "${account.name}" — returning account to rotation`);
+        delete account._subscriptionRecheckAt;
+      }
       const rl = {};
       for (const [k, v] of res.headers.entries()) {
         if (k.startsWith('anthropic-ratelimit-')) rl[k] = v;
@@ -2366,17 +2332,22 @@ export function createProxyServer(accountManager, config, hooks = {}) {
     await Promise.all(targets.map(a => warmupAccount(a, { force: true })));
   }
 
-  // Revalidate only the narrowly classified organization-access quarantine.
-  // Other auth errors stay parked until re-import/login because a generic
-  // probe must never revive revoked credentials. Each account is paced before
+  // Revalidate the two quarantines a known probe can disprove: the narrowly
+  // classified organization-access 403, and an Anthropic request-path
+  // 'auth-revoked' park (the 401 evidence rule's — it can be wrong under a
+  // partial upstream flutter). A probe's 2xx returns the account (in
+  // warmupAccount); a 401 leaves it and is no evidence about anyone. A revoked
+  // credential cannot answer 2xx, so it never returns; refresh-failed parks
+  // keep their own healing (the token sweep). Each account is paced before
   // dispatch so overlapping timer/template triggers cannot duplicate probes.
+  const rechecked = a => (a.subscriptionDisabled === true && a.errorReason === 'subscription-disabled')
+    || (a.provider === 'anthropic' && a.status === 'error' && a.errorReason === 'auth-revoked');
   async function recheckSubscriptionDisabled() {
     if (!activeWarmup || warmupClosed || !hasProbeTemplate()
         || subscriptionRecheckIntervalMs <= 0) return;
     const now = Date.now();
     const targets = accountManager.accounts.filter(a =>
-      a.enabled !== false && a.subscriptionDisabled === true
-      && a.errorReason === 'subscription-disabled'
+      a.enabled !== false && rechecked(a)
       && a.inflight === 0 && !a._warming
       && (!a._subscriptionRecheckAt || now >= a._subscriptionRecheckAt));
     if (!targets.length) return;
@@ -2386,8 +2357,10 @@ export function createProxyServer(accountManager, config, hooks = {}) {
     await Promise.all(targets.map(async account => {
       await accountManager.ensureTokenFresh(account)
         .catch(() => { /* keep quarantined; the next interval retries */ });
-      if (account.errorReason !== 'subscription-disabled') return false;
-      return warmupAccount(account, { force: true });
+      if (!rechecked(account)) return false;
+      // `again`: skip the OAuth usage report — only the probe request's own
+      // answer says whether this credential is accepted for inference.
+      return warmupAccount(account, { force: true, again: account.errorReason === 'auth-revoked' });
     }));
   }
 
@@ -3138,10 +3111,9 @@ export function createProxyServer(accountManager, config, hooks = {}) {
         // tried429/tried5xx/authRetried/auth401 hold account OBJECTS (not indexes),
         // and `held` is the acquired account OBJECT — both stable across a concurrent
         // removeAccount() re-index, so a release/exclude can't target the wrong account.
-        // auth401 = accounts that answered 401 after their refresh chance (cascade
-        // guard input + per-request exclusion); authParked = what THIS request parked,
-        // kept so a cascade can put it back.
-        const ctx = { account: null, status: null, model: null, provider, authRetried: new Set(), auth401: new Set(), authParked: [], authCascade: false, tried429: new Set(), tried5xx: new Set(), triedCapacity: new Set(), overloadRetries: 0, capacityWaits: 0, held: null, queueTimeoutMs, abortSignal: null, affinityKey: sessionAffinity ? (agySessionKey ? agyAffinityObject(agySessionKey) : req.socket) : null, preferredAccountUuid: recoveryAccountUuid, sawModelWeekly: false, byok: byokMatch != null, continuity, continuityDeadlineAt: null, failedFast: false, last429: null, modelFallbacks: config.modelFallbacks || null, fallbackQueue: undefined, streamRecovery, maxResponseBytes, reserveResponseBytes, releaseReservedResponseBytes, reserveAuxiliaryResponseBytes, releaseAuxiliaryResponseBytes, reserveLogResponseBytes, releaseLogResponseBytes, registerIdleLogReservation, upstreamResponseTimeoutMs, streamIdleTimeoutMs, streamTotalTimeoutMs, subscriptionRecheckIntervalMs, resetCredits: resetCreditController, resetCreditAttempts: 0, resetCreditRetried: new Set(), resetCreditBackstopYielded: false, agyExhausted, allowNoAccounts: config.proxy?.allowNoAccounts === true };
+        // auth401 = account → dispatch time of each attempt that answered 401 after
+        // its refresh chance (per-request exclusion + the 401 evidence rule's input).
+        const ctx = { account: null, status: null, model: null, provider, authRetried: new Set(), auth401: new Map(), tried429: new Set(), tried5xx: new Set(), triedCapacity: new Set(), overloadRetries: 0, capacityWaits: 0, held: null, queueTimeoutMs, abortSignal: null, affinityKey: sessionAffinity ? (agySessionKey ? agyAffinityObject(agySessionKey) : req.socket) : null, preferredAccountUuid: recoveryAccountUuid, sawModelWeekly: false, byok: byokMatch != null, continuity, continuityDeadlineAt: null, failedFast: false, last429: null, modelFallbacks: config.modelFallbacks || null, fallbackQueue: undefined, streamRecovery, maxResponseBytes, reserveResponseBytes, releaseReservedResponseBytes, reserveAuxiliaryResponseBytes, releaseAuxiliaryResponseBytes, reserveLogResponseBytes, releaseLogResponseBytes, registerIdleLogReservation, upstreamResponseTimeoutMs, streamIdleTimeoutMs, streamTotalTimeoutMs, subscriptionRecheckIntervalMs, resetCredits: resetCreditController, resetCreditAttempts: 0, resetCreditRetried: new Set(), resetCreditBackstopYielded: false, agyExhausted, allowNoAccounts: config.proxy?.allowNoAccounts === true };
         if (provider === 'cursor') ctx.cursorAgentUpstream = cursorAgentUpstream;
         try {
           if (isStatusRequest) {
@@ -4014,7 +3986,7 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
   const hasUsable = extra => accountManager.anyUsable(requestExclusions(extra), ctx.model);
   const hasCapped = extra => accountManager.anyCapped(requestExclusions(extra), ctx.model);
   // An account that already answered 401 to THIS request is auth-failed FOR this
-  // request even when the cascade guard deliberately left its status intact.
+  // request even though the 401 evidence rule leaves its status intact.
   // Both fleet-wide "everyone failed auth" checks below must see that, or a
   // request nobody will authenticate falls into the continuity capacity wait
   // (and finally a 429) instead of surfacing its 401 promptly.
@@ -4022,8 +3994,8 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
   const fleetModelQuarantined = () => {
     const candidates = accountManager.accounts.filter(candidate =>
       candidate.enabled !== false
-      // `status !== 'error'` alone is not "usable by THIS request": the cascade
-      // guard deliberately leaves a 401'd account un-parked, so without the
+      // `status !== 'error'` alone is not "usable by THIS request": the 401
+      // evidence rule leaves a 401'd account un-parked, so without the
       // ctx.auth401 term an account this request can no longer select would
       // still count as a live model-capable candidate. The codex pre-dispatch
       // fallback then decides against a fallback it should have taken, and the
@@ -4064,7 +4036,7 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
     if (ctx.abortSignal?.aborted || res.destroyed) return;
 
     // On a failover retry, skip accounts already tried for this request.
-    const excludeForSelect = requestExclusions(new Set([...ctx.tried429, ...ctx.tried5xx, ...ctx.auth401]));
+    const excludeForSelect = requestExclusions(new Set([...ctx.tried429, ...ctx.tried5xx, ...ctx.auth401.keys()]));
     if (ctx.held != null) {
       account = ctx.held;
     } else {
@@ -4219,9 +4191,11 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
       : accountManager.accounts;
     if (accts.length > 0 && accts.every(authFailedForRequest)) {
       ctx.status = 401;
-      // A cascade means the accounts are still in rotation on purpose: telling
-      // the operator to re-login would send them after the wrong thing.
-      const requestScoped = ctx.authCascade && accts.some(a => a.status !== 'error');
+      // A refusal no account accepted parks nobody (the 401 evidence rule), so
+      // while any of them is still in rotation, telling the operator to
+      // re-login would send them after the wrong thing.
+      const requestScoped = accts.some(a => a.status !== 'error');
+      if (requestScoped) accountManager.noteAuthUnaccepted(ctx.auth401);
       res.writeHead(401, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(authFailureBody(ctx, requestScoped
         ? `All ${accts.length} accounts rejected this request's authentication; the accounts stay in rotation.`
@@ -4590,6 +4564,14 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
     // A held fold still records the request itself (usage counters / lastUsed
     // live in updateQuota): fold an empty header set instead of skipping.
     accountManager.updateQuota(account, holdHeaderFold ? {} : rateLimitHeaders, { status: upstreamRes.status });
+    // Accepted: the 401 evidence rule judges this request's refusals (spec
+    // 2026-09-05-auth-401-cascade-guard). A park it makes is rechecked with the
+    // known probe on the organization-access recheck's schedule.
+    if (upstreamRes.status >= 200 && upstreamRes.status < 300) {
+      for (const parked of accountManager.noteAuthAccepted(account, ctx.auth401)) {
+        if (ctx.subscriptionRecheckIntervalMs > 0) parked._subscriptionRecheckAt = Date.now() + ctx.subscriptionRecheckIntervalMs;
+      }
+    }
     // 401 = auth failure (stale or revoked token). For OAuth, attempt one
     // forced token refresh and retry the same account (the token may be stale
     // but still refreshable). If that doesn't fix it — refresh fails, the token
@@ -4620,111 +4602,36 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
         }
       }
 
-      // Refresh didn't help (failed / already retried / revoked-but-unexpired)
-      // or it's an API-key account — fail this account out and switch.
-      //
-      // Cascade guard: this account exhausted its refresh chance and still got
-      // 401, so record it. Once AUTH_401_CASCADE_THRESHOLD distinct accounts
-      // have done that for ONE request, the request is the common factor, not
-      // the credentials — stop parking, and put back what this request parked.
-      //
-      // Only UNEXPLAINED 401s count. An account that arrives here already
-      // parked carries evidence of its own (its refresh just failed, or its
-      // grant was revoked), so its 401 is already accounted for without blaming
-      // the request. Counting it would inflate the tally and let the NEXT
-      // account — whose 401 IS unexplained — trip the guard and escape parking
-      // (adversarial review 2026-09-05: with a degraded account visited first,
-      // a genuinely revoked account stayed in rotation, invisible to status).
-      // It needs no ctx.auth401 exclusion either: 'error' already removes it
-      // from selection.
-      //
-      // Another request's 401 on an account already parked is NOT counted as
-      // confirming that park: during an upstream-wide 401 every in-flight
-      // request sees it, and treating those as independent would park the
-      // whole pool (audit atp8laz, 2026-11-29). The cost of leaving the park
-      // revertible is at most one wasted 401 on a truly dead account.
-      if (account.status !== 'error') ctx.auth401.add(account);
-      if (!ctx.authCascade && ctx.auth401.size >= AUTH_401_CASCADE_THRESHOLD) {
-        ctx.authCascade = true;
-        const restored = [];
-        for (const parked of ctx.authParked) {
-          const target = parked.account;
-          // Revert ONLY a park this request still owns and that still reads
-          // exactly as this request wrote it. `_authParkSeq` is the ownership
-          // half: a later park stamps its own sequence, and `updateAccountTokens`
-          // (re-import / login) heals the status outright, so both outrank the
-          // revert. Credential GENERATION deliberately does NOT gate this:
-          // the background `refreshLapsedTokens` sweep bumps the generation
-          // while leaving an 'auth-revoked' park untouched (it only heals
-          // `_errorFromRefresh` accounts), so gating on it would strand a
-          // freshly-refreshed, perfectly valid account in the parked state —
-          // the exact outage this guard exists to prevent (Codex review
-          // 2026-09-05).
-          if (target._authParkSeq !== parked.seq
-              || target.status !== 'error'
-              || target.errorReason !== 'auth-revoked'
-              || target._errorFromRefresh !== false) continue;
-          target.status = parked.status;
-          if (parked.errorReason == null) delete target.errorReason;
-          else target.errorReason = parked.errorReason;
-          if (parked.errorFromRefresh === undefined) delete target._errorFromRefresh;
-          else target._errorFromRefresh = parked.errorFromRefresh;
-          // markAuthenticationError drops the usage-poll cause tag; put it back
-          // so the poll-quarantine healing rules keep applying to this account.
-          if (parked.errorFromUsagePoll !== undefined) target._errorFromUsagePoll = parked.errorFromUsagePoll;
-          delete target._authParkSeq;
-          restored.push(target.name);
-        }
-        ctx.authParked.length = 0;
-        console.log(`[TeamClaude] 401 from ${ctx.auth401.size} accounts on one request — request-scoped rejection, not parking accounts${restored.length > 0 ? ` (restored ${restored.join(', ')})` : ''}`);
-      }
-      if (ctx.authCascade) {
-        // Leave every account's status alone. An account already parked with
-        // its OWN evidence (a failed refresh) keeps that label untouched.
-        console.log(`[TeamClaude] 401 on "${account.name}" — left in rotation (request-scoped rejection)`);
-      } else if (account.status !== 'error') {
-        const before = {
-          status: account.status,
-          errorReason: account.errorReason ?? null,
-          errorFromRefresh: account._errorFromRefresh,
-          errorFromUsagePoll: account._errorFromUsagePoll,
-        };
-        accountManager.markAuthenticationError(account, 'auth-revoked');
-        // Claim the park only if it actually landed the way the rollback
-        // expects. markAuthenticationError has codex cancellation branches that
-        // park under a different reason (or not at all); those are not ours to
-        // revert, so they get no ownership stamp.
-        if (account.status === 'error' && account.errorReason === 'auth-revoked') {
-          const seq = ++authParkSeq;
-          account._authParkSeq = seq; // ownership stamp for the rollback above
-          ctx.authParked.push({ account, seq, ...before });
-        }
-        console.log(`[TeamClaude] 401 on "${account.name}" — auth failed, marking account error`);
-      } else if (account.expiresAt && Date.now() < normalizeExpiresAt(account.expiresAt)) {
-        // A 401 on a still-valid token is account-level rejection evidence.
-        // It must override a refresh-failure label so the sweep cannot revive it.
-        accountManager.markAuthenticationError(account, 'auth-revoked');
-      }
+      // Refresh didn't help (failed / already retried) or it's an API-key
+      // account. Nobody is parked at this moment: a 401 alone cannot tell a bad
+      // credential from a bad request or an upstream flutter (2026-09-05 and
+      // audit atp8laz incidents). Record the refusal with its dispatch time and
+      // switch; the request becomes evidence only if another account accepts
+      // it (noteAuthAccepted, at that 2xx). An account that arrives here
+      // already parked (its forced refresh just failed: the token endpoint's
+      // own verdict) is not a refuser — its 'error' status already excludes it.
+      if (account.status !== 'error') ctx.auth401.set(account, dispatchedAt);
+      console.log(`[TeamClaude] 401 on "${account.name}" — switching (judged when the request is accepted elsewhere)`);
       await accountManager.waitForAccountFlag(account).catch(err => {
         console.error(`[TeamClaude] Failed to persist subscription state for "${account.name}": ${err.message}`);
       });
       if (logDir) {
-        appendLogSection(`=== RESPONSE 401 — auth failure, account marked error ===\n${formatHeaders(upstreamRes.headers, metadataOnlyLog)}`);
+        appendLogSection(`=== RESPONSE 401 — auth failure, switching account ===\n${formatHeaders(upstreamRes.headers, metadataOnlyLog)}`);
         flushRequestLog(logDir, reqId, logSections, hooks);
       }
       if (res.destroyed) return;
       if (retryCount < maxRetries) {
-        // Parked ('error') or, under the cascade guard, merely excluded for this
-        // request via ctx.auth401 — either way this account is out of the next
-        // selection, so the failover cannot loop back onto it.
+        // Excluded for this request via ctx.auth401 (or parked), so the
+        // failover cannot loop back onto it.
         releaseHeld();
         return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir);
       }
       // Retry budget spent with every attempt rejected — surface the 401.
       ctx.status = 401;
+      accountManager.noteAuthUnaccepted(ctx.auth401);
       if (!res.headersSent) {
         res.writeHead(401, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify(authFailureBody(ctx, ctx.authCascade
+        res.end(JSON.stringify(authFailureBody(ctx, ctx.auth401.size > 0
           ? 'All attempted accounts rejected this request\'s authentication; the accounts stay in rotation.'
           : 'All accounts failed authentication.')));
       }

@@ -4,6 +4,13 @@ import http from 'node:http';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
 
+const MEASURED = {
+  'anthropic-ratelimit-unified-5h-utilization': '0.1',
+  'anthropic-ratelimit-unified-5h-reset': String(Math.floor((Date.now() + 3600_000) / 1000)),
+  'anthropic-ratelimit-unified-7d-utilization': '0.1',
+  'anthropic-ratelimit-unified-7d-reset': String(Math.floor((Date.now() + 86400_000) / 1000)),
+};
+
 function listen(server) {
   return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
 }
@@ -16,8 +23,19 @@ function closeServer(server) {
   });
 }
 
-async function codexCancellation401({ endsAt }) {
-  const upstream = http.createServer((_req, res) => {
+// The cancelled account always answers 401. With `healthy`, a second account
+// accepts, so the 401 evidence rule parks the cancelled account on the second
+// independent request (requests repeat until it was dispatched twice);
+// without it nothing ever accepts and nothing is parked.
+async function codexCancellation401({ endsAt, healthy = true }) {
+  let cancelledHits = 0;
+  const upstream = http.createServer((req, res) => {
+    if (String(req.headers.authorization).includes('healthy-token')) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    cancelledHits++;
     res.writeHead(401, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ type: 'error', error: { type: 'authentication_error' } }));
   });
@@ -27,11 +45,15 @@ async function codexCancellation401({ endsAt }) {
     const now = Date.now();
     const am = new AccountManager([{
       name: 'cancelled', provider: 'codex', type: 'oauth', accessToken: 'codex-token',
-      expiresAt: now + 3_600_000,
+      expiresAt: now + 3_600_000, priority: 0,
       subscriptionCancellation: {
         status: 'scheduled', recordedAt: new Date(now - 3_600_000).toISOString(), endsAt,
       },
-    }], 0.98);
+    }, ...(healthy ? [{
+      name: 'healthy', provider: 'codex', type: 'oauth', accessToken: 'healthy-token', expiresAt: now + 3_600_000, priority: 1,
+    }] : [])], 0.98);
+    // Measured and ordered, so the cancelled account is tried first every time.
+    for (const a of am.accounts) am.updateQuota(a, MEASURED, { status: 200 });
     const persisted = [];
     am.onAccountMetadata((_account, metadata) => persisted.push(metadata));
     proxy = createProxyServer(am, {
@@ -39,16 +61,24 @@ async function codexCancellation401({ endsAt }) {
       upstream: `http://127.0.0.1:${upstreamPort}`,
       activeWarmup: false,
       codexUsageRefresh: false,
+      sessionAffinity: false, // the keep-alive socket would stay on the healthy account
     });
     const proxyPort = await listen(proxy);
-    const response = await fetch(`http://127.0.0.1:${proxyPort}/codex/responses`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ model: 'gpt-5.6', input: [] }),
-    });
-    await response.text();
+    let response;
+    for (let i = 0; i < 10 && (i === 0 || (healthy && cancelledHits < 2)); i++) {
+      await new Promise(resolve => setTimeout(resolve, 2)); // apart from the suspicion's millisecond
+      // Codex serves from one account at a time and stays on the one that
+      // served; put the primary back as a re-evaluation would.
+      am.currentIndex = 0;
+      response = await fetch(`http://127.0.0.1:${proxyPort}/codex/responses`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'gpt-5.6', input: [] }),
+      });
+      await response.text();
+    }
     await am.waitForAccountFlag(am.accounts[0]);
-    return { responseStatus: response.status, account: am.accounts[0], persisted };
+    return { responseStatus: response.status, account: am.accounts[0], persisted, cancelledHits };
   } finally {
     await Promise.all([closeServer(proxy), closeServer(upstream)]);
   }
@@ -58,7 +88,7 @@ async function codexCancellation401WithTerminalRefresh({ refreshStatus }) {
   const originalFetch = globalThis.fetch;
   globalThis.fetch = (input, init) => {
     if (String(input) === 'https://auth.openai.com/oauth/token') {
-      return Promise.resolve(new globalThis.Response(
+      return Promise.resolve(new Response(
         refreshStatus === 400 ? JSON.stringify({ error: 'invalid_grant' }) : '',
         { status: refreshStatus, headers: { 'content-type': 'application/json' } },
       ));
@@ -100,11 +130,12 @@ async function codexCancellation401WithTerminalRefresh({ refreshStatus }) {
 }
 
 // Regression (adversarial review): a 401 (auth failure / revoked token) must
-// fail the account out and switch — not get retried as a warm-up target,
-// which would route repeated 401s to the client. Account 'a' has no refresh
-// token, so the proxy can't refresh it: it must mark 'a' error and switch to
-// the healthy account 'b' after a single 401.
-test('a 401 marks the account error and switches, without repeated 401s', async () => {
+// switch at once and not route repeated 401s to the client. Account 'a' has no
+// refresh token, so the proxy can't refresh it. Under the 401 evidence rule
+// (spec 2026-09-05-auth-401-cascade-guard) the first refused-then-accepted
+// request only suspects 'a'; the second independent one parks it, after which
+// it is never dispatched again. (Before: parked after the first 401.)
+test('a 401 switches at once; a second independent refusal another account accepted parks the account', async () => {
   let aHits = 0;
   const upstream = http.createServer((req, res) => {
     const auth = req.headers['authorization'] || '';
@@ -120,26 +151,39 @@ test('a 401 marks the account error and switches, without repeated 401s', async 
   const upstreamPort = await listen(upstream);
 
   const am = new AccountManager([
-    { name: 'a', type: 'oauth', accessToken: 'tok-a', expiresAt: Date.now() + 3600_000 }, // no refreshToken → can't refresh
-    { name: 'b', type: 'oauth', accessToken: 'tok-b', refreshToken: 'r', expiresAt: Date.now() + 3600_000 },
+    { name: 'a', type: 'oauth', accessToken: 'tok-a', expiresAt: Date.now() + 3600_000, priority: 0 }, // no refreshToken → can't refresh
+    { name: 'b', type: 'oauth', accessToken: 'tok-b', refreshToken: 'r', expiresAt: Date.now() + 3600_000, priority: 1 },
   ], 0.98);
+  // Measured and ordered, so 'a' is tried first on every request.
+  for (const a of am.accounts) am.updateQuota(a, MEASURED, { status: 200 });
   const proxy = createProxyServer(am, {
     proxy: { apiKey: 'k' },
     upstream: `http://127.0.0.1:${upstreamPort}`,
     activeWarmup: false, // isolate 401 failover from background warm-up probes
   });
   const proxyPort = await listen(proxy);
-
-  try {
+  const send = async () => {
+    await new Promise(resolve => setTimeout(resolve, 2)); // apart from the suspicion's millisecond
     const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model: 'x', messages: [] }),
     });
     await res.text();
-    assert.equal(res.status, 200);                  // switched to the healthy account
+    return res.status;
+  };
+
+  try {
+    assert.equal(await send(), 200);                // switched to the healthy account
     assert.equal(aHits, 1, `revoked account must not be retried, got ${aHits} hits`);
+    assert.equal(am.accounts[0].status, 'active', 'one piece of evidence only suspects');
+    assert.ok(am.getStatus().accounts[0].authSuspect);
+    assert.equal(await send(), 200);
+    assert.equal(aHits, 2);
     assert.equal(am.accounts[0].status, 'error');   // failed out → excluded from rotation + warm-up
+    assert.equal(am.accounts[0].errorReason, 'auth-revoked');
+    assert.equal(await send(), 200);
+    assert.equal(aHits, 2, 'never dispatched once parked');
   } finally {
     proxy.close();
     upstream.close();
@@ -251,10 +295,10 @@ test('a 401 cascade across the fleet parks nobody and does not loop', async () =
   }
 });
 
-// The FIRST 401 of a request still parks its account (a genuinely revoked
-// account must be caught). When a second account then rejects the same request,
-// that inference is retracted — including for the already-parked one.
-test('a cascade restores the account the same request parked', async () => {
+// Two accounts refuse a request a third accepts: each refuser gets one piece of
+// evidence (suspect), nobody is parked by one request. (Before: the first was
+// parked, then the second refusal rolled the park back.)
+test('two refusals of a request a third account accepts suspect both and park nobody', async () => {
   const upstream = http.createServer((req, res) => {
     const auth = req.headers['authorization'] || '';
     if (auth.includes('tok-c')) {
@@ -287,74 +331,24 @@ test('a cascade restores the account the same request parked', async () => {
     });
     await res.text();
     assert.equal(res.status, 200, 'the request must still fail over to the account that serves it');
-    assert.equal(am.accounts[0].status, 'active', 'the first 401 park must be rolled back by the cascade');
-    assert.equal(am.accounts[0].errorReason ?? null, null, 'the rolled-back account must not keep an error reason');
+    assert.equal(am.accounts[0].status, 'active', 'one request never parks');
+    assert.equal(am.accounts[0].errorReason ?? null, null);
     assert.equal(am.accounts[1].status, 'active');
+    assert.deepEqual(am.getStatus().accounts.map(a => Boolean(a.authSuspect)), [true, true, false]);
   } finally {
     proxy.close();
     upstream.close();
   }
 });
 
-// An upstream that briefly answers 401 to everything (the 2026-09-05
-// incident) while several terminals have requests in flight: each 401 is
-// request-scoped evidence only, so the pool must end with no account parked.
-// Counting another request's 401 on an already-parked account as independent
-// confirmation parked the whole pool (audit atp8laz, 2026-11-29).
-// More concurrent requests than accounts can still park the pool, by timing,
-// with this per-request guard (measured on origin/main, 5 of 10 at 8 on 6) —
-// that needs a structural change, not covered here.
-for (const concurrent of [2, 4]) test(`every account answering 401 to ${concurrent} concurrent requests parks no account`, async () => {
-  const upstream = http.createServer(async (req, res) => {
-    for await (const c of req) void c;
-    setTimeout(() => {
-      res.writeHead(401, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ type: 'error', error: { type: 'authentication_error' } }));
-    }, 20);
-  });
-  const upstreamPort = await listen(upstream);
-
-  const measured = {
-    'anthropic-ratelimit-unified-5h-utilization': '0.1',
-    'anthropic-ratelimit-unified-5h-reset': String(Math.floor((Date.now() + 3600_000) / 1000)),
-    'anthropic-ratelimit-unified-7d-utilization': '0.1',
-    'anthropic-ratelimit-unified-7d-reset': String(Math.floor((Date.now() + 86400_000) / 1000)),
-  };
-  const am = new AccountManager(['a', 'b', 'c', 'd', 'e', 'f'].map((name, priority) => ({
-    name, type: 'oauth', accessToken: `tok-${name}`, expiresAt: Date.now() + 3600_000, priority,
-  })), 0.98);
-  for (const a of am.accounts) am.updateQuota(a, measured, { status: 200 });
-  const proxy = createProxyServer(am, {
-    proxy: { apiKey: 'k' },
-    upstream: `http://127.0.0.1:${upstreamPort}`,
-    activeWarmup: false,
-    sessionAffinity: false,
-  });
-  const proxyPort = await listen(proxy);
-  const send = () => fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ model: 'x', messages: [] }),
-  }).then(async r => { await r.text(); return r.status; });
-
-  try {
-    const statuses = await Promise.all(Array.from({ length: concurrent }, send));
-    assert.ok(statuses.every(s => s === 401), statuses.join(','));
-    assert.deepEqual(am.accounts.filter(a => a.status === 'error').map(a => a.name), [], 'no account parked');
-  } finally {
-    proxy.close();
-    proxy.closeAllConnections();
-    upstream.close();
-    upstream.closeAllConnections();
-  }
-});
+// Concurrent requests during an upstream-wide 401 (2, 4, 8, 16 × 20 rounds)
+// live in test/server-401-storm.test.js with the rest of the evidence rule.
 
 // A failed token refresh is the account's OWN evidence — it does not depend on
-// the request — so an ongoing cascade must neither revive it nor relabel it
-// ('auth-revoked' would also cost it the refresh-sweep self-healing that
-// `_errorFromRefresh` buys). The cascade here is created by the two accounts
-// with UNEXPLAINED 401s; the refresh-failed one is visited afterwards.
-test('a cascade leaves a refresh-failed account parked with its own reason', async () => {
+// the request — so a 401 must neither revive it nor relabel it ('auth-revoked'
+// would also cost it the refresh-sweep self-healing that `_errorFromRefresh`
+// buys). The other two refusals of a request nobody accepted park nobody.
+test('a request nobody accepts leaves a refresh-failed account parked with its own reason', async () => {
   const upstream = http.createServer((_req, res) => {
     res.writeHead(401, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ type: 'error', error: { type: 'authentication_error' } }));
@@ -363,7 +357,7 @@ test('a cascade leaves a refresh-failed account parked with its own reason', asy
 
   const am = new AccountManager([
     { name: 'a', type: 'oauth', accessToken: 'tok-a', expiresAt: Date.now() + 3600_000 }, // unexplained 401 (no refresh)
-    { name: 'b', type: 'oauth', accessToken: 'tok-b', expiresAt: Date.now() + 3600_000 }, // unexplained 401 → trips the cascade
+    { name: 'b', type: 'oauth', accessToken: 'tok-b', expiresAt: Date.now() + 3600_000 }, // unexplained 401 too
     { name: 'c', type: 'oauth', accessToken: 'tok-c', refreshToken: 'r', expiresAt: Date.now() + 3600_000 }, // its own refresh fails
   ], 0.98);
   // Only the 401-triggered FORCED refresh is stubbed; the pre-dispatch
@@ -390,10 +384,10 @@ test('a cascade leaves a refresh-failed account parked with its own reason', asy
     });
     await res.text();
     assert.equal(res.status, 401);
-    assert.equal(am.accounts[0].status, 'active', 'the request-scoped park must be rolled back');
-    assert.equal(am.accounts[1].status, 'active', 'the account that tripped the cascade must not be parked');
+    assert.equal(am.accounts[0].status, 'active', 'a request nobody accepted parks nobody');
+    assert.equal(am.accounts[1].status, 'active');
     assert.equal(am.accounts[2].status, 'error', 'a failed refresh is account-scoped evidence, keep it parked');
-    assert.equal(am.accounts[2].errorReason, 'refresh-failed', 'the cascade must not relabel it auth-revoked');
+    assert.equal(am.accounts[2].errorReason, 'refresh-failed', 'the 401 must not relabel it auth-revoked');
     assert.equal(am.accounts[2]._errorFromRefresh, true, 'and must not strip its refresh-sweep self-healing');
   } finally {
     proxy.close();
@@ -401,13 +395,19 @@ test('a cascade leaves a refresh-failed account parked with its own reason', asy
   }
 });
 
-// Adversarial review 2026-09-05: the cascade tally must ignore accounts that
-// arrive already parked by their OWN evidence. Otherwise a fleet that merely
-// contains one degraded account (common) inflates the count, and the next
-// account — genuinely revoked, with no refresh to fall back on — trips the
-// guard and stays in rotation, invisible in `teamclaude status`.
-test('an account parked by its own failed refresh does not count toward the cascade', async () => {
-  const upstream = http.createServer((_req, res) => {
+// Adversarial review 2026-09-05: an account that arrives already parked by its
+// OWN evidence (its forced refresh failed) is no refuser. A degraded account
+// visited first must not shield the genuinely revoked one behind it: that one
+// still gets its evidence when the healthy third accepts, and is parked on the
+// second independent request. (Before: parked at its first 401 in a pool of two
+// with no accepting account.)
+test('an account parked by its own failed refresh does not shield the next refuser from evidence', async () => {
+  const upstream = http.createServer((req, res) => {
+    if (String(req.headers.authorization).includes('tok-ok')) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
     res.writeHead(401, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ type: 'error', error: { type: 'authentication_error' } }));
   });
@@ -415,10 +415,12 @@ test('an account parked by its own failed refresh does not count toward the casc
 
   const am = new AccountManager([
     // visited FIRST, and parks itself: its forced refresh fails
-    { name: 'refresh-broken', type: 'oauth', accessToken: 'tok-r', refreshToken: 'r', expiresAt: Date.now() + 3600_000 },
+    { name: 'refresh-broken', type: 'oauth', accessToken: 'tok-r', refreshToken: 'r', expiresAt: Date.now() + 3600_000, priority: 0 },
     // visited SECOND, unambiguous: no refresh to try, 401 on a valid token
-    { name: 'revoked', type: 'oauth', accessToken: 'tok-u', expiresAt: Date.now() + 3600_000 },
+    { name: 'revoked', type: 'oauth', accessToken: 'tok-u', expiresAt: Date.now() + 3600_000, priority: 1 },
+    { name: 'ok', type: 'oauth', accessToken: 'tok-ok', expiresAt: Date.now() + 3600_000, priority: 2 },
   ], 0.98);
+  for (const a of am.accounts) am.updateQuota(a, MEASURED, { status: 200 });
   am.ensureTokenFresh = async (account, force) => {
     if (!force || account.name !== 'refresh-broken') return;
     account.status = 'error';
@@ -432,17 +434,26 @@ test('an account parked by its own failed refresh does not count toward the casc
   });
   const proxyPort = await listen(proxy);
 
-  try {
+  const send = async () => {
+    await new Promise(resolve => setTimeout(resolve, 2)); // apart from the suspicion's millisecond
     const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model: 'x', messages: [] }),
     });
     await res.text();
-    assert.equal(res.status, 401);
+    return res.status;
+  };
+
+  try {
+    assert.equal(await send(), 200);
     assert.equal(am.accounts[0].status, 'error', 'the refresh-broken account stays parked on its own evidence');
+    assert.equal(am.accounts[0].errorReason, 'refresh-failed');
+    assert.deepEqual(am.getStatus().accounts.map(a => Boolean(a.authSuspect)), [false, true, false],
+      'the refresh-broken account is no refuser; the revoked one gets its evidence');
+    assert.equal(await send(), 200);
     assert.equal(am.accounts[1].status, 'error',
-      'a single unexplained 401 must still park its account even when a degraded account was visited first');
+      'the revoked account is parked even though a degraded account was visited first');
     assert.equal(am.accounts[1].errorReason, 'auth-revoked');
   } finally {
     proxy.close();
@@ -562,11 +573,11 @@ test('a codex cascade does not leave the fleet looking model-capable', async () 
 
 // Codex review 2026-09-05: the background `refreshLapsedTokens` sweep bumps
 // `_credentialGeneration` but deliberately does NOT heal an 'auth-revoked'
-// park (it only heals `_errorFromRefresh` accounts). If the rollback were
-// gated on the credential generation, a sweep landing between the park and the
-// cascade would strand a freshly-refreshed, perfectly valid account in the
-// parked state — the very outage this guard exists to prevent.
-test('a background token refresh between the park and the cascade does not block the rollback', async () => {
+// park (it only heals `_errorFromRefresh` accounts). The old guard parked at the
+// first 401 and rolled back on the second, so a sweep in between could strand
+// the park. The evidence rule parks nobody for a request nobody accepted, so a
+// sweep landing mid-request must leave the account exactly as it was.
+test('a background token refresh during a request nobody accepts leaves the account in rotation', async () => {
   let sweptDuringRequest = false;
   const am = new AccountManager([
     { name: 'a', type: 'oauth', accessToken: 'tok-a', refreshToken: 'r', expiresAt: Date.now() + 3600_000 },
@@ -604,7 +615,7 @@ test('a background token refresh between the park and the cascade does not block
     assert.equal(res.status, 401);
     assert.ok(sweptDuringRequest, 'the simulated sweep must actually have run mid-request');
     assert.equal(am.accounts[0].status, 'active',
-      'a credential refresh must not strand the parked account — the rollback owns that park');
+      'a credential refresh mid-request must not leave the account parked');
     assert.equal(am.accounts[0].errorReason ?? null, null);
   } finally {
     proxy.close();
@@ -646,10 +657,13 @@ test('Codex 401 body cancelled by the proxy: no uncaught error, the worker keeps
   }
 });
 
+// The subscription-ended inference rides the park, which the 401 evidence rule
+// makes on the second independent request another account accepted.
 test('Codex 401 before a declared subscription end remains an authentication error', async () => {
   const result = await codexCancellation401({ endsAt: new Date(Date.now() + 3_600_000).toISOString() });
 
-  assert.equal(result.responseStatus, 401);
+  assert.equal(result.responseStatus, 200, 'the healthy account serves');
+  assert.equal(result.cancelledHits, 2, 'parked on the second independent refusal');
   assert.equal(result.account.status, 'error');
   assert.equal(result.account.errorReason, 'auth-revoked');
   assert.equal(result.account.subscriptionCancellation.status, 'scheduled');
@@ -659,7 +673,8 @@ test('Codex 401 before a declared subscription end remains an authentication err
 test('Codex 401 after a declared subscription end persists subscription-ended', async () => {
   const result = await codexCancellation401({ endsAt: new Date(Date.now() - 1).toISOString() });
 
-  assert.equal(result.responseStatus, 401);
+  assert.equal(result.responseStatus, 200);
+  assert.equal(result.cancelledHits, 2);
   assert.equal(result.account.status, 'error');
   assert.equal(result.account.errorReason, 'subscription-ended');
   assert.equal(result.account.subscriptionCancellation.status, 'ended');
@@ -670,9 +685,18 @@ test('Codex 401 after a declared subscription end persists subscription-ended', 
 test('Codex 401 on a cancellation with no known date persists subscription-ended', async () => {
   const result = await codexCancellation401({ endsAt: null });
 
-  assert.equal(result.responseStatus, 401);
+  assert.equal(result.responseStatus, 200);
   assert.equal(result.account.errorReason, 'subscription-ended');
   assert.equal(result.account.subscriptionCancellation.status, 'ended');
+});
+
+test('Codex 401 on a one-account pool: no other account accepts, so nothing is parked or inferred', async () => {
+  const result = await codexCancellation401({ endsAt: new Date(Date.now() - 1).toISOString(), healthy: false });
+
+  assert.equal(result.responseStatus, 401);
+  assert.equal(result.account.status, 'active');
+  assert.equal(result.account.subscriptionCancellation.status, 'scheduled');
+  assert.deepEqual(result.persisted, []);
 });
 
 for (const refreshStatus of [401, 400]) {
