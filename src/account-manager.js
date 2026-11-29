@@ -2163,8 +2163,42 @@ export class AccountManager {
     // quarantine by usage-endpoint-only 401/403s (WAF rule, endpoint contract
     // change, plan/scope policy divergence on /wham/usage).
     delete account._usageAuthStreak;
+    this.clearAuthDoubt(account, 'was accepted by the backend (usage poll / completed inference)');
     account.lastSuccessfulAt = new Date(now).toISOString();
     return account;
+  }
+
+  /**
+   * The one place that drops what a 401 left on an account's credential:
+   * the evidence rule's suspicion and the "a forced refresh did not help"
+   * mark (server.js skips the forced refresh while it stands). Called on any
+   * acceptance of the credential by its backend — a proxied 2xx
+   * (noteAuthAccepted), a Codex usage poll success or completed inference
+   * (markAccountSuccess), a known probe's 2xx — and when the credential is
+   * replaced (updateAccountTokens).
+   */
+  clearAuthDoubt(ref, why) {
+    const account = this._resolveRef(ref);
+    if (!account) return;
+    delete account._refreshUnhelpful;
+    if (account._authSuspectAt == null) return;
+    delete account._authSuspectAt;
+    console.log(`[TeamClaude] "${account.name}" ${why} — 401 suspicion cleared`);
+  }
+
+  /**
+   * Codex: a 401 that survived the forced refresh after an operator-declared
+   * cancellation date that has passed is evidence on its own (no other account
+   * has to accept the request): infer subscription-ended through
+   * markAuthenticationError. An unknown date follows the evidence rule.
+   */
+  endIfCancellationPassed(ref, now = Date.now()) {
+    const account = this._resolveRef(ref);
+    const cancellation = normalizeSubscriptionCancellation(account?.subscriptionCancellation);
+    if (account?.provider !== 'codex' || cancellation?.status !== 'scheduled'
+      || cancellation.endsAt == null || !cancellationIsDue(account, now)) return false;
+    this.markAuthenticationError(account, 'auth-revoked', now);
+    return true;
   }
 
   /**
@@ -2177,14 +2211,11 @@ export class AccountManager {
    * one piece: the first marks it suspect (still in rotation), a second one
    * from an attempt dispatched AFTER the suspicion (an independent request,
    * not the same flutter twice) parks it as 'auth-revoked' — unless that would
-   * leave no available account. Its own 2xx clears the suspicion. Returns the
-   * accounts parked now.
+   * leave no available account. Its own 2xx clears the suspicion
+   * (clearAuthDoubt). Returns the accounts parked now.
    */
   noteAuthAccepted(accepted, refused, now = Date.now()) {
-    if (accepted._authSuspectAt != null) {
-      delete accepted._authSuspectAt;
-      console.log(`[TeamClaude] "${accepted.name}" accepted a request — 401 suspicion cleared`);
-    }
+    this.clearAuthDoubt(accepted, 'accepted a request');
     this._authUnjudgedLogged = false;
     const parked = [];
     for (const [account, dispatchedAt] of refused ?? []) {
@@ -2272,7 +2303,7 @@ export class AccountManager {
     // usage-poll terminal streak must not let the very first poll failure on
     // the NEW credential re-escalate straight to quarantine.
     delete account._usageAuthStreak;
-    delete account._authSuspectAt; // the suspicion was about the old credential
+    this.clearAuthDoubt(account, 'has new credentials'); // the doubt was about the old credential
     console.log(`[TeamClaude] Updated ${oauth ? 'tokens' : 'API key'} for account "${account.name}"`);
     // Same liveness guard as ensureTokenFresh: never emit a stale index for a
     // removed account (here the path is synchronous, but keep the invariant uniform).
