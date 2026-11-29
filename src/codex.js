@@ -191,6 +191,8 @@ export function resolveCodexCliBin({
   // TEAMCODEX_CODEX_BIN stays as the explicit escape hatch in both directions.
   if (env.TEAMCODEX_CODEX_BIN) return env.TEAMCODEX_CODEX_BIN;
   if (platform === 'win32') {
+    // The sibling probe below is skipped here: the extension-less `codex` next
+    // to node.exe is npm's POSIX shim, which CreateProcess can't run.
     // npm's codex.cmd shim can't be spawned without a shell (CVE-2024-27980); run the native binary.
     // A global npm install on Windows puts node_modules beside node.exe. Same lookup as the package's
     // own bin/codex.js (0.162.1): the optional platform package @openai/codex-win32-<arch> (nested
@@ -209,8 +211,7 @@ export function resolveCodexCliBin({
     }).map(root => win32.join(root, 'vendor', triple, 'bin', 'codex.exe')).find(exists);
     if (found) return found;
   } else {
-    // win32: the extension-less `codex` next to node.exe is npm's POSIX shim,
-    // which CreateProcess can't run — the bare lookup resolving codex.exe wins.
+    // The CLI co-installed with the running Node (macOS/Linux).
     const sibling = join(dirname(execPath), 'codex');
     if (exists(sibling)) return sibling;
   }

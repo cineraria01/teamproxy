@@ -1932,14 +1932,15 @@ async function proxyWorkerCommand() {
   // Claude surfaces rate limits after account failover instead of opening a
   // shared cooldown for every session. Preserve explicit operator settings.
   config.continuityMode ??= isCodexMode(config);
+  // Live cursor h2 stream count → the supervisor (counted in x-teamcodex-active-requests for the drain).
+  hooks.onCursorStreams = count => {
+    try { if (process.connected) process.send({ type: 'teamcodex:h2-streams', count }); } catch { /* supervisor gone */ }
+  };
   // Reset-credit ledger writes (pending intent before the consume POST and
   // the outcome right after) are persisted immediately: the periodic snapshot
   // is 60 s apart and the exit handler never runs on SIGKILL, so without this
   // a crash right after the backend consumed a credit would forget the
   // cooldown and let a restart redeem the same account again.
-  hooks.onCursorStreams = count => {
-    try { if (process.connected) process.send({ type: 'teamcodex:h2-streams', count }); } catch { /* supervisor gone */ }
-  };
   hooks.onResetCreditLedger = () => {
     try {
       saveQuotaSnapshot();
