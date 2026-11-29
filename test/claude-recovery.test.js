@@ -2279,8 +2279,11 @@ test('two launchers on one session: only the first watches it, so the session is
     },
     log: line => logs.push(line),
   });
-  // A is the one whose Claude hits the error; B is a healthy second launcher on the same session.
-  const [a, b] = await Promise.all([launcher('A', true), launcher('B', false)]);
+  // A is the one whose Claude hits the error; B is a healthy second launcher on the same session. B starts once
+  // A's first Claude is up — A holds the watch lock by then; started in one tick, whichever lock write lands first wins.
+  const runA = launcher('A', true);
+  while (calls.A.length === 0) await new Promise(resolve => setTimeout(resolve, 1));
+  const [a, b] = await Promise.all([runA, launcher('B', false)]);
   assert.equal(a.status, 0);
   assert.equal(b.status, 0);
   assert.deepEqual(calls.A, [['--resume', sessionId], ['--resume', sessionId, 'continue']]);
