@@ -1,4 +1,5 @@
 > 원본(sangrokjung/teamclaude) README 사본이다. teamproxy의 현재 사용법은 [루트 README](../../README.md)를 본다.
+> 설치·명령 절(`npm i -g @karpeleslab/teamclaude`, `teamclaude codex …` 등)은 따르지 말 것 — 이 포크의 설치는 [docs/install/](../install/)이다.
 
 <p align="center">
   <img src="../assets/teamcodex-hero.png" alt="Multiple AI coding accounts flowing through one resilient local proxy" width="100%">
