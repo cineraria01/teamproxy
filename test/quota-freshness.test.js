@@ -10,6 +10,7 @@ import { createProxyServer } from '../src/server.js';
 import { TUI, quotaAge } from '../src/tui.js';
 import { accountViews } from '../src/app-json.js';
 import { eventually } from './helpers/wait.js';
+import { freezeDate } from './helpers/clock.js';
 
 const MIN = 60_000;
 const HOUR = 60 * MIN;
@@ -1060,17 +1061,22 @@ test('a refused probe model is logged once per streak, without the credential', 
   }
 });
 
-test('a template that brings the window: a failed re-measure is the Fable attempt for that age too', async () => {
+test('a template that brings the window: a failed re-measure is the Fable attempt for that age too', async t => {
   const up = await fakeUpstream((req, res) => { res.writeHead(500); res.end(); });
   const am = measuredManager(1);
   withOldFable(am, 0, 1500);                 // Fable stamp 1.5 s old: fresh for another 1.5 s
   makeOld(am, 0, 20_000);                    // 5h/7d old: the idle re-measure sends the (Fable) template
+  // Ages are Date arithmetic: with the wall clock running, a clock step (+2.9 s on WSL) during the old real 2.25 s
+  // sleep pushed the attempt itself past the 3 s age and a second probe was right. Date is frozen; 2.25 s pass
+  // exactly where the test says, and the warm-up ticks (real timers) keep running.
+  const clock = freezeDate(t);
   const proxy = createProxyServer(am, { upstream: up.url, warmupIntervalMs: 20, quotaMaxAgeMs: 3000 });
   await listen(proxy);
   try {
     assert.equal(proxy.importProbeTemplate({ model: 'claude-fable-top', _elicitsModelWeekly: true }), true);
     assert.ok(await waitFor(() => probes(up.seen).length === 1));
-    await settle(2250);                      // the Fable stamp ages out at ~1.5 s
+    clock.tick(2250);                        // the Fable stamp ages out (1.5 s + 2.25 s > 3 s), the attempt does not
+    await settle(300);                       // ~15 warm-up ticks
     assert.equal(probes(up.seen).length, 1, 'no second Fable-shaped probe inside the age');
   } finally {
     await closeProxy(proxy);
