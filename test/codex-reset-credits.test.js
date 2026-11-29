@@ -273,11 +273,11 @@ test('consume: non-reset codes, HTTP errors, garbage bodies and timeouts never t
     assert.match(weird.error, /brand_new_code/);
 
     mode = 'hang';
-    const started = Date.now();
+    const started = performance.now();
     const timeout = await consumeCodexResetCredit({ account: codexAccount(), upstream: upstreamUrl, timeoutMs: 120 });
     assert.equal(timeout.ok, false);
     assert.equal(timeout.code, 'timeout');
-    assert.ok(Date.now() - started < 2000, 'timeout bounds the wait');
+    assert.ok(performance.now() - started < 2000, 'timeout bounds the wait');
 
     const noCred = await consumeCodexResetCredit({ account: codexAccount({ credential: null }), upstream: upstreamUrl });
     assert.equal(noCred.code, 'error');

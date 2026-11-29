@@ -105,8 +105,8 @@ test('a restored throttle still throttles an active account', () => {
 
 function queueBehindFullAccount(am, full) {
   full.inflight = full.maxConcurrent;
-  const started = Date.now();
-  const waiter = am.acquireAccount(null, 2_000).then(account => ({ account, ms: Date.now() - started }));
+  const started = performance.now();
+  const waiter = am.acquireAccount(null, 2_000).then(account => ({ account, ms: performance.now() - started }));
   assert.equal(am._waiters.length, 1, 'the request is queued behind the full account');
   return waiter;
 }
@@ -160,9 +160,9 @@ test('removing the account a waiter was pinned to settles the waiter at once', a
   const am = new AccountManager([oauth('lt-1'), oauth('lt-2')], 0.98, 0, 1);
   const [a] = am.accounts;
   a.inflight = a.maxConcurrent;
-  const started = Date.now();
+  const started = performance.now();
   const waiter = am.acquireAccount(null, 2_000, null, null, null, a.accountUuid)
-    .then(account => ({ account, ms: Date.now() - started }));
+    .then(account => ({ account, ms: performance.now() - started }));
   assert.equal(am._waiters.length, 1);
   am.removeAccount(a.index);
   const { account, ms } = await waiter;

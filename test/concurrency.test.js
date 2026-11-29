@@ -72,20 +72,20 @@ test('overflow queue times out to null when no slot ever frees', async () => {
   measureAll(am);
   await am.acquireAccount(null, 1000); // fill the only account
 
-  const start = Date.now();
+  const start = performance.now();
   const a = await am.acquireAccount(null, 80);
   assert.equal(a, null);
-  assert.ok(Date.now() - start >= 70, 'should have waited roughly the timeout');
+  assert.ok(performance.now() - start>= 70, 'should have waited roughly the timeout');
 });
 
 test('all accounts exhausted by quota returns null immediately (does not queue)', async () => {
   const am = new AccountManager(makeAccounts(2), 0.98, 0, 3);
   measureAll(am, 0.99); // both over threshold → unavailable (not merely capped)
 
-  const start = Date.now();
+  const start = performance.now();
   const a = await am.acquireAccount(null, 1000);
   assert.equal(a, null);
-  assert.ok(Date.now() - start < 200, 'must not wait the full timeout when nothing is merely capped');
+  assert.ok(performance.now() - start< 200, 'must not wait the full timeout when nothing is merely capped');
 });
 
 test('recovery account identity is exact and fails closed when unavailable', async t => {

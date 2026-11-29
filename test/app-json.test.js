@@ -454,13 +454,13 @@ globalThis.fetch = (url, init) => String(url).includes('/wham/usage')
   await startServer();
   config.accounts.push({ ...config.accounts[0], name: 'codex-2', accessToken: 'tok-2', accountId: 'ws-2' });
   writeFileSync(t.configPath, JSON.stringify(config));
-  const started = Date.now();
+  const started = performance.now();
   const res = await fetch(`http://127.0.0.1:${t.port}/teamclaude/accounts/sync`, {
     method: 'POST', headers: { 'x-api-key': 'tc-test' }, signal: AbortSignal.timeout(5_000), // fail, not hang, if it waits again
   });
   assert.equal(res.status, 200);
   assert.deepEqual(await res.json(), { ok: true, total: 2 });
-  assert.ok(Date.now() - started < 5_000, `sync took ${Date.now() - started} ms`);
+  assert.ok(performance.now() - started < 5_000, `sync took ${performance.now() - started} ms`);
 });
 
 test('an older server (no accountsSync in its status) gets no POST: the change reports restart_required', async () => {

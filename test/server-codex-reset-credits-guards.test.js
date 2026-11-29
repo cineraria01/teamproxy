@@ -149,7 +149,7 @@ function startProxy(am, upstreamPort, overrides = {}) {
 }
 
 async function postResponses(proxyPort, path = '/codex/responses', model = 'gpt-5.6') {
-  const started = Date.now();
+  const started = performance.now();
   const response = await fetch(`http://127.0.0.1:${proxyPort}${path}`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -158,7 +158,7 @@ async function postResponses(proxyPort, path = '/codex/responses', model = 'gpt-
   const text = await response.text();
   let json = null;
   try { json = JSON.parse(text); } catch { /* keep raw */ }
-  return { status: response.status, headers: response.headers, text, json, elapsedMs: Date.now() - started };
+  return { status: response.status, headers: response.headers, text, json, elapsedMs: performance.now() - started };
 }
 
 function captureLogs() {

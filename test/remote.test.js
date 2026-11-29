@@ -291,10 +291,10 @@ test('remote on: token + allowed login, 401 slows down, local-only routes stay l
   const noToken = await request(port, '/teamproxy/status', { headers: serve() });
   assert.equal(noToken.status, 401);
   assert.doesNotMatch(noToken.body, /account-a/);
-  const started = Date.now();
+  const started = performance.now();
   const wrong = await request(port, '/teamproxy/status', { headers: serve({ 'x-api-key': 'nope' }) });
   assert.equal(wrong.status, 401);
-  assert.ok(Date.now() - started >= 450, 'consecutive failures are delayed');
+  assert.ok(performance.now() - started >= 450, 'consecutive failures are delayed');
   const otherLogin = await request(port, '/teamproxy/status',
     { headers: serve({ 'tailscale-user-login': 'stranger@example.com', 'x-api-key': TOKEN }) });
   assert.equal(otherLogin.status, 403);

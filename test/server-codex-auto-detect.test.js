@@ -573,12 +573,12 @@ test('the periodic poll cadence still escalates a terminal streak (one step per 
   const h = await startAutoDetectHarness({ warmupIntervalMs: 100 }, { priority: 0 }, { bystander: true });
   try {
     h.wham.status = 401;
-    const started = Date.now();
-    while (h.account.status !== 'error' && Date.now() - started < 3_000) await pause(20);
+    const started = performance.now();
+    while (h.account.status !== 'error' && performance.now() - started < 3_000) await pause(20);
     assert.equal(h.account.status, 'error');
     assert.equal(h.account.errorReason, 'auth-revoked');
     assert.equal(h.token.hits, 1);
-    assert.ok(Date.now() - started >= 2 * 100, 'needed at least threshold-1 more poll intervals');
+    assert.ok(performance.now() - started >= 2 * 100, 'needed at least threshold-1 more poll intervals');
   } finally {
     await h.close();
   }

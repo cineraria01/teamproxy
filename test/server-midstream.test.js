@@ -663,7 +663,7 @@ test('SSE ping traffic cannot outlive the total stream deadline', async () => {
   const proxyPort = await listen(proxy);
 
   try {
-    const started = Date.now();
+    const started = performance.now();
     const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -671,7 +671,7 @@ test('SSE ping traffic cannot outlive the total stream deadline', async () => {
       signal: AbortSignal.timeout(750),
     });
     const body = await res.json();
-    const elapsed = Date.now() - started;
+    const elapsed = performance.now() - started;
     assert.equal(res.status, 529);
     assert.equal(body.error?.type, 'overloaded_error');
     assert.equal(requests, 1, 'a timed-out POST must not be replayed internally');

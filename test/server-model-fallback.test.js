@@ -346,10 +346,10 @@ test('model-tier polling honors continuity deadline when max wait is shorter tha
   const proxyPort = await listen(proxy);
 
   try {
-    const startedAt = Date.now();
+    const startedAt = performance.now();
     const res = await post(proxyPort, 'claude-fable-5');
     const body = await res.json();
-    const elapsed = Date.now() - startedAt;
+    const elapsed = performance.now() - startedAt;
 
     assert.equal(res.status, 429);
     assert.ok(elapsed < 500,
@@ -392,10 +392,10 @@ test('model-tier deadline preserves the saved upstream 429 after multiple sleeps
   const proxyPort = await listen(proxy);
 
   try {
-    const startedAt = Date.now();
+    const startedAt = performance.now();
     const res = await post(proxyPort, 'claude-fable-5');
     const body = await res.json();
-    const elapsed = Date.now() - startedAt;
+    const elapsed = performance.now() - startedAt;
 
     assert.equal(res.status, 429);
     // Bounded = nowhere near the 60 s retry-after; a tighter number fails on a loaded host's round trips alone.
@@ -448,7 +448,7 @@ test('cached fleet-wide Fable exhaustion falls back before continuity sleep', as
   let timeout = null;
 
   try {
-    const startedAt = Date.now();
+    const startedAt = performance.now();
     timeout = setTimeout(() => {
       abort.abort(new Error('fallback entered continuity wait'));
     }, 250);
@@ -464,7 +464,7 @@ test('cached fleet-wide Fable exhaustion falls back before continuity sleep', as
     timeout = null;
 
     const json = await res.json();
-    const elapsed = Date.now() - startedAt;
+    const elapsed = performance.now() - startedAt;
     assert.equal(res.status, 200);
     assert.equal(json.served, 'claude-opus-4-8');
     assert.equal(fableAttempts, 0);

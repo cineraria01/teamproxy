@@ -136,9 +136,9 @@ test('reply parsing stays linear on brace floods (a reply the web text could pro
     `${'{"x":"'.repeat(13_000)}{"content":"ok"}`,
   ];
   for (const text of floods) {
-    const started = Date.now();
+    const started = performance.now();
     parseCursorReply(text, ['ping']);
-    const ms = Date.now() - started;
+    const ms = performance.now() - started;
     assert.ok(ms < 1000, `${text.slice(0, 12)}… (${text.length} chars) took ${ms} ms`); // the per-{ rescan: 5 s for the first
   }
 });
