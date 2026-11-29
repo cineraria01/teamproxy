@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { CLOSED_PORT, listen, serveOnFreePort } from './helpers/ports.js';
+import { stopChild } from './helpers/stop-child.js';
 
 const CLI = fileURLToPath(new URL('../src/index.js', import.meta.url));
 let t;
@@ -50,7 +51,7 @@ globalThis.fetch = async (url, init) => {
 });
 
 afterEach(async () => {
-  for (const child of t.servers) { child.kill('SIGTERM'); await once(child, 'exit').catch(() => {}); }
+  for (const child of t.servers) await stopChild(child); // returns at once for one that already ended
   rmSync(t.dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
 });
 
@@ -82,6 +83,16 @@ async function startServer() {
     return { configPath: t.configPath, child };
   });
 }
+
+// serveOnFreePort keeps every server it launched in t.servers, including one that already ended because another
+// run took its port first. afterEach used to SIGTERM each and wait for its 'exit' — which an ended child never
+// emits again — so the file hung there and the live server after it was never stopped (2026-11-29, three
+// `npm test` runs at once: app-json never finished, its replacement server still running 14 minutes later).
+test('cleanup gets past a server that already exited (a lost port)', async () => {
+  const ended = spawn(process.execPath, ['-e', 'process.exit(1)'], { stdio: 'ignore' });
+  await once(ended, 'exit');
+  t.servers.push(ended);
+});
 
 test('accounts --json without a server: one object, no secrets, masked email', async () => {
   const r = await cli(['accounts', '--json']);

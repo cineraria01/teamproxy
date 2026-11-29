@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { serveOnFreePort, throwIfPortTaken } from './helpers/ports.js';
+import { stopChild } from './helpers/stop-child.js';
 import { waitUntil } from './helpers/wait.js';
 
 const cliPath = fileURLToPath(new URL('../src/index.js', import.meta.url));
@@ -80,7 +81,6 @@ test('proxy.allowNoAccounts: stays up, answers 503 to API calls, and picks up a 
       return r?.status === 200 && JSON.parse(r.text).totalCount === 1;
     }, 'totalCount 1 after SIGHUP');
   } finally {
-    s.child.kill('SIGTERM');
-    await once(s.child, 'exit');
+    await stopChild(s.child); // a server that already ended has no 'exit' left to wait for
   }
 });
