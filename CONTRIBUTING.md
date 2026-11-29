@@ -36,7 +36,8 @@ instead of touching `~/.config/teamclaude.json`.
 ## What makes a good PR
 
 - **Tests.** Every behavior change needs a test. The suite runs on Node's built-in runner and needs
-  no setup (a full run takes a few minutes, mostly real child processes and sockets), so there is no
+  no setup (a full run takes about a minute on a fast machine and a few on a loaded one — it starts real
+  child processes and sockets), so there is no
   excuse to skip it.
 - **Lint and tests green before you open the PR.** `npm run lint && npm test`, plus `npm run test:hud`
   when you touched Python or shell (the same three steps `.claude/herdr-verify.sh` runs before a merge).
