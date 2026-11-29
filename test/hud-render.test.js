@@ -6,7 +6,7 @@ process.env.TZ = 'Asia/Seoul';
 const { test } = await import('node:test');
 const assert = (await import('node:assert/strict')).default;
 const { readFileSync } = await import('node:fs');
-const { claudeStatusText, normalize, renderPool } = await import('../src/hud/render.js');
+const { claudeStatusText, fromRemote, normalize, renderPool } = await import('../src/hud/render.js');
 
 const here = new URL('./fixtures/footer-golden/', import.meta.url);
 const scenarios = JSON.parse(readFileSync(new URL('scenarios.json', here), 'utf8'));
@@ -34,4 +34,55 @@ test('golden: every captured render is drawn byte for byte', () => {
     checked++;
   }
   assert.equal(checked, 92);
+});
+
+// tp-footer-model-route: the primary (lt-5 here) cannot take one model; the proxy sends just those requests to
+// another account and says so in `modelRoutes`. Both rows get a tail after everything else on them.
+const routed = routes => ({ ...clone(scenarios.status['claude/six']), modelRoutes: routes });
+const plain = claude(scenarios.status['claude/six'], false);
+const rowOf = (lines, name) => lines.findIndex(l => l.replace(/\x1b\[[0-9;]*m/g, '').includes(` ${name} `));
+
+test('model routes: the primary row says the model is not served here, the receiving row says it is', () => {
+  const lines = claude(routed([{ model: 'claude-mythos-5-2', reason: 'unsupported', account: 'lt-1', n: 1 }]), false);
+  const primary = rowOf(lines, 'lt-5'); const target = rowOf(lines, 'lt-1');
+  assert.ok(lines[primary].startsWith('>'));
+  assert.equal(lines[primary].trimEnd(), `${plain[primary].trimEnd()} no mythos-5.2`);
+  assert.equal(lines[target].trimEnd(), `${plain[target].trimEnd()} mythos-5.2 here`);
+  // Every other row is the old row (padding aside): the tail is the first thing a narrow pane clips.
+  lines.forEach((line, i) => {
+    if (i !== primary && i !== target) assert.equal(line.trimEnd(), plain[i].trimEnd(), `row ${i}`);
+    assert.ok(line.startsWith(plain[i].trimEnd()), `row ${i} keeps its cells in front`);
+  });
+});
+
+test('model routes: no receiving account, the Fable window, several routes, short names, colors', () => {
+  let lines = claude(routed([{ model: 'claude-mythos-5-2', reason: 'unsupported', account: null, n: null }]), false);
+  assert.match(lines[rowOf(lines, 'lt-5')].trimEnd(), / no mythos-5\.2 \(no account\)$/);
+
+  lines = claude(routed([
+    { model: 'claude-sonnet-4-5-20250929', reason: 'unsupported', account: 'lt-3', n: 3 },
+    { model: null, window: '7d_oi', reason: 'weekly', account: 'lt-3', n: 3 },
+  ]), false);
+  assert.match(lines[rowOf(lines, 'lt-5')].trimEnd(), / no sonnet-4\.5, no Fbl$/);
+  assert.match(lines[rowOf(lines, 'lt-3')].trimEnd(), / sonnet-4\.5 here, Fbl here$/);
+
+  // Painted: the tail is magenta, the cells before it unchanged.
+  const colored = claude(routed([{ model: 'claude-fable-5[1m]', reason: 'unsupported', account: 'lt-1', n: 1 }]), true);
+  const before = claude(scenarios.status['claude/six'], true);
+  const i = rowOf(colored, 'lt-1');
+  assert.ok(colored[i].includes('\x1b[35mfable-5 here\x1b[0m'));
+  assert.equal(colored[i].replace(/ \x1b\[35mfable-5 here\x1b\[0m(\x1b\[48;5;\d+m)?/, '').replace(/ *(\x1b\[0m)?$/, ''),
+    before[i].replace(/ *(\x1b\[0m)?$/, ''));
+
+  // An old proxy (no field) and an empty list draw the golden table.
+  assert.deepEqual(claude(routed([]), false), plain);
+});
+
+test('model routes ride client mode: fromRemote keeps them', () => {
+  const remote = {
+    pool: 'claude',
+    accounts: [{ n: 1, name: 'lt-1', active: false, state: 'ready' }, { n: 2, name: 'lt-3', active: true, state: 'ready' }],
+    modelRoutes: [{ model: 'claude-mythos-5-2', reason: 'unsupported', account: 'lt-1', n: 1 }],
+  };
+  assert.deepEqual(fromRemote(remote).modelRoutes, remote.modelRoutes);
 });

@@ -162,7 +162,9 @@ test('status JSON: claude has every cell, other pools null where the footer has 
     agyGroups: { '3p': { fiveHour: { utilization: 0.2, reset: NOW + 1000 }, weekly: { utilization: 0.5, reset: NOW + 2000 } } },
   };
   const claude = buildTeamproxyStatus(snapshot(quota), { pool: 'claude', version: 'abc12345', now: NOW });
-  assert.deepEqual(Object.keys(claude), ['pool', 'version', 'accounts', 'requests', 'updatedAt']);
+  assert.deepEqual(Object.keys(claude), ['pool', 'version', 'accounts', 'modelRoutes', 'requests', 'updatedAt']);
+  // A snapshot without routes (another pool, an older AccountManager): an empty list.
+  assert.deepEqual(claude.modelRoutes, []);
   assert.deepEqual(claude.requests, { active: 2 });
   assert.equal(claude.updatedAt, '2026-11-13T00:00:00.000Z');
   const [a1, a2] = claude.accounts;

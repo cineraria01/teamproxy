@@ -160,6 +160,8 @@ export function buildTeamproxyStatus(snapshot, { pool, version = null, now = Dat
     pool,
     version,
     accounts,
+    // Where a model the active account cannot take goes ({model, reason, account, n}; AccountManager.modelRoutes).
+    modelRoutes: snapshot.modelRoutes ?? [],
     requests: { active: snapshot.accounts.reduce((sum, a) => sum + (a.inflight || 0), 0) },
     updatedAt: new Date(now).toISOString(),
   };
