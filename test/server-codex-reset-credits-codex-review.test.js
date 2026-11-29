@@ -153,6 +153,9 @@ function startProxy(am, upstreamPort, overrides = {}, hooks = {}) {
 
 async function postResponses(proxyPort, path = '/codex/responses') {
   const started = performance.now();
+  // Two clocks: elapsedMs (monotonic) for "answered without sleeping", wallElapsedMs for a lower bound on a wait the
+  // proxy measures on the wall clock (a retry-after throttle) — a wall-clock step ends it early in real time.
+  const wallStarted = Date.now();
   const response = await fetch(`http://127.0.0.1:${proxyPort}${path}`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -161,7 +164,10 @@ async function postResponses(proxyPort, path = '/codex/responses') {
   const text = await response.text();
   let json = null;
   try { json = JSON.parse(text); } catch { /* keep raw */ }
-  return { status: response.status, headers: response.headers, text, json, elapsedMs: performance.now() - started };
+  return {
+    status: response.status, headers: response.headers, text, json,
+    elapsedMs: performance.now() - started, wallElapsedMs: Date.now() - wallStarted,
+  };
 }
 
 async function withProxy(am, script, overrides, run, hooks = {}) {
@@ -494,7 +500,7 @@ test('the backstop yield re-arms after a fresh cycle: a second legitimate yield 
     assert.doesNotMatch(r.text, /All accounts throttled/);
     assert.equal(calls.responses.length, 5, 'held, genuine, held, genuine, served');
     assert.deepEqual(calls.consume.map(c => c.token), ['Bearer tok-0', 'Bearer tok-0'], 'both redemptions were the operator\'s, none automatic');
-    assert.ok(r.elapsedMs >= 2000 && r.elapsedMs < 7000, `two throttle waits (${r.elapsedMs}ms)`);
+    assert.ok(r.wallElapsedMs >= 2000 && r.elapsedMs < 7000, `two throttle waits (${r.elapsedMs}ms, wall ${r.wallElapsedMs}ms)`);
   });
 });
 

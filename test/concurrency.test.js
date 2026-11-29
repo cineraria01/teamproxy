@@ -1020,15 +1020,20 @@ test('relayRaw bounds an oversized upstream response and releases admission capa
   }
 });
 
-test('relayRaw times out a stalled upstream response and releases admission capacity', async () => {
+test('relayRaw times out a stalled upstream response and releases admission capacity', { timeout: 30_000 }, async t => {
+  // The response deadline is a setTimeout (createUpstreamDeadline). Mocked, it passes only once the first request
+  // is held (tick when its partial body is written), so the second, healthy request never races the real 50 ms —
+  // under load it took longer and got a 502. The stalled body's close is awaited as an event, not polled.
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   let hits = 0;
-  let stalledClosed = false;
+  let stalledClosed;
+  const stalledClosedEvent = new Promise(resolve => { stalledClosed = resolve; });
   const upstream = http.createServer((_req, res) => {
     hits += 1;
     res.writeHead(200, { 'content-type': 'application/json' });
     if (hits === 1) {
-      res.write('{"partial":');
-      res.once('close', () => { stalledClosed = true; });
+      res.once('close', () => stalledClosed());
+      res.write('{"partial":', () => t.mock.timers.tick(50));
       return;
     }
     res.end('{}');
@@ -1053,10 +1058,7 @@ test('relayRaw times out a stalled upstream response and releases admission capa
     const body = await stalled.json();
     assert.equal(stalled.status, 502);
     assert.equal(body.error?.type, 'proxy_error');
-    for (let i = 0; i < 20 && !stalledClosed; i++) {
-      await new Promise(resolve => setTimeout(resolve, 10));
-    }
-    assert.equal(stalledClosed, true, 'the deadline must cancel the stalled upstream body');
+    await stalledClosedEvent; // the deadline must cancel the stalled upstream body (never closing: the test's 30 s limit)
 
     const admitted = await fetch(`http://127.0.0.1:${port}/v1/oauth/token`, {
       method: 'POST',
