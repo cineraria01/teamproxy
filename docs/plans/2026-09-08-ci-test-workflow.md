@@ -1,4 +1,5 @@
 ---
+# 2026-11-29 cmux 코드 삭제 — 이 문서는 기록 (아래의 src/cmux-process-guard.js와 502 감시기는 지금 저장소에 없다)
 status: APPROVED
 created: 2026-09-08
 approved_by: user

@@ -1,5 +1,7 @@
 # Codex exact-session resume implementation plan
 
+> 2026-11-29 cmux 코드 삭제 — 이 문서는 기록. 지금은 ID를 주는 `teamcodex resume <ID>`만 된다(ID 없는 resume은 거절, 종료 1).
+
 ## Tasks
 
 1. [x] Add failing tests for explicit-ID resume, current-cmux-surface resume, and
