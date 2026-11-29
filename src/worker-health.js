@@ -86,7 +86,7 @@ export function unhealthyWorkerAction({
  *
  * A periodic timer that fires late by more than its interval was, by
  * definition, waiting on a blocked loop; the excess is the stall. Measured
- * on the monotonic clock: a wall-clock step (WSL, a laptop waking) is not a
+ * on the monotonic clock: a wall-clock step (WSL's clock sync) is not a
  * stall, and read as one it voided a real broken-worker verdict.
  */
 export function createLoopStallMeter({

@@ -1,8 +1,8 @@
 // "Wait up to N seconds from now" is measured on the monotonic clock (src/platform.js monotonicDeadline / waitFor),
-// never as a Date.now() difference: the wall clock steps (chw-wsl, WSL: +2.7 s every ~35 s) and jumps when a laptop
-// wakes, and every such step used to spend that much of a wait at once (2026-11-29, tp-monotonic-waits). "When that
-// time comes" (a quota reset, a token expiry, rateLimitedUntil, a continuity deadline, a lock file's time) stays on the
-// wall clock. The helper is tested once; each waiting site gets a thin check: Date frozen (test/helpers/clock.js) and
+// never as a Date.now() difference: the wall clock steps (chw-wsl, WSL: +2.7 s every ~35 s), and every such step used
+// to spend that much of a wait at once (2026-11-29, tp-monotonic-waits). "When that time comes" (a quota reset, a token
+// expiry, rateLimitedUntil, a continuity deadline) stays on the wall clock; so, by decision, does the config lock's
+// 120 s wait. The helper is tested once; each waiting site gets a thin check: Date frozen (test/helpers/clock.js) and
 // stepped +3 s at the moment the wait looks at it, the result must not change.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
