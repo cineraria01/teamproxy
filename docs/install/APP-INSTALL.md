@@ -163,9 +163,9 @@ Windows에는 launchd·sh 래퍼·SIGHUP·SIGTERM 핸들러가 없다. 그래서
 `--app`과 `--status`의 끝 줄에서 설치된 풀마다 `run`(서버)과 `cli`(관리 명령 앞부분)를 준다. Windows 끝 줄에는 `label`·`loaded`가 없다(서비스가 없다).
 
 ```json
-{"done": true, "ok": true, "version": "1.5.0", "pools": {
+{"done": true, "ok": true, "version": "<package.json의 version>", "pools": {
   "claude": {"port": 3456, "installed": true, "running": false, "config": "created",
-    "run": {"argv": ["C:\\Users\\me\\AppData\\Local\\Selvi\\teamproxy\\runtime\\node-v24.21.0\\node.exe", "C:\\…\\bundle\\teamproxy-app-1.5.0\\src\\teamclaude.js", "server"],
+    "run": {"argv": ["C:\\Users\\me\\AppData\\Local\\Selvi\\teamproxy\\runtime\\node-v24.21.0\\node.exe", "C:\\…\\bundle\\teamproxy-app-<version>\\src\\teamclaude.js", "server"],
             "env": {"TEAMCLAUDE_CONFIG": "C:\\Users\\me\\.config\\teamclaude.json"},
             "log": "C:\\Users\\me\\AppData\\Local\\Selvi\\teamproxy\\logs\\claude.log"},
     "cli": {"argv": ["…\\node.exe", "…\\src\\teamclaude.js"], "env": {"TEAMCLAUDE_CONFIG": "…\\teamclaude.json"}}},

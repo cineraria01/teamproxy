@@ -10,7 +10,7 @@ launchd·systemd는 이 파일들을 쓰지 않는다. 셀비 앱 모드(앱이 
 
 - Windows 10/11, 관리자 권한은 보통 필요 없다. 작업 만들기가 「액세스가 거부되었습니다」로 막히면, **같은 사용자**가 관리자 그룹일 때만
   「관리자로 실행」한 PowerShell에서 설치기를 한 번 다시 돌린다(다른 관리자 계정으로 돌리면 래퍼·설정·작업이 그 계정 프로필에 깔린다).
-- **Node 18+**(`winget install OpenJS.NodeJS.LTS`)와 **Git**(`winget install Git.Git`)이 PATH에. 설치기를 돌린 그 `node.exe`의 경로가
+- **Node 20.19+**(`winget install OpenJS.NodeJS.LTS`, `package.json`의 `engines`)와 **Git**(`winget install Git.Git`)이 PATH에. 설치기를 돌린 그 `node.exe`의 경로가
   래퍼·서버에 박힌다 — Node를 다른 곳으로 옮기면 설치기를 다시 돌린다.
 - 쓸 CLI는 먼저 깔고 한 번 로그인해 둔다: Claude Code 네이티브(`irm https://claude.ai/install.ps1 | iex` → `%USERPROFILE%\.local\bin\claude.exe`),
   Codex(`npm i -g @openai/codex` — teamproxy가 `%APPDATA%\npm`과 node 옆의 `@openai\codex-win32-<arch>\…\codex.exe`를 찾는다),
