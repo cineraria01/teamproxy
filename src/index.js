@@ -3791,7 +3791,8 @@ async function accountsCommand() {
 
   if (config.accounts.length === 0) {
     console.log('No accounts configured.');
-    console.log('Add one with: teamcodex import, teamcodex login, or teamcodex login --api');
+    const cli = cliName(config);
+    console.log(`Add one with: ${cli} import, ${cli} login, or ${cli} login --api`);
     return;
   }
 
@@ -3981,8 +3982,8 @@ async function apiCommand() {
   const path = args[1];
 
   if (!path) {
-    console.error('Usage: teamcodex api <path> [--account NAME] [--method POST] [--data JSON]');
-    console.error('Example: teamcodex api /api/oauth/claude_cli/roles');
+    console.error(`Usage: ${cliName(config)} api <path> [--account NAME] [--method POST] [--data JSON]`);
+    console.error(`Example: ${cliName(config)} api /api/oauth/claude_cli/roles`);
     process.exit(1);
   }
   if (!isOriginFormTarget(path)) {
@@ -4294,6 +4295,7 @@ Commands:
   priority <name> <n> Set selection priority ("top" = ahead of all, "auto" clears it)
   update [--all]      Update this pool's install to the fork's latest main (--dry-run, --ref, --no-restart, --wait SEC)
   remote on|off|status|token [--rotate]  Phone/remote access through tailscale serve (tailnet only)
+  --version, -v       Print the version
   help                Show this help
 
 agy itself must be signed in once (run \`agy\` and log in); the proxy replaces
@@ -4332,6 +4334,7 @@ Commands:
   priority <name> <n> Set selection priority ("top" = ahead of all, "auto" clears it)
   update [--all]      Update this pool's install to the fork's latest main (--dry-run, --ref, --no-restart, --wait SEC)
   remote on|off|status|token [--rotate]  Phone/remote access through tailscale serve (tailnet only)
+  --version, -v       Print the version
   help                Show this help
 
 grok itself must be signed in once (run \`grok\` and log in, any account); the
@@ -4370,6 +4373,7 @@ Commands:
   priority <name> <n> Set selection priority ("top" = ahead of all, "auto" clears it)
   update [--all]      Update this pool's install to the fork's latest main (--dry-run, --ref, --no-restart, --wait SEC)
   remote on|off|status|token [--rotate]  Phone/remote access through tailscale serve (tailnet only)
+  --version, -v       Print the version
   help                Show this help
 
 cursor-agent itself must be signed in once (cursor-agent login, any account); the
@@ -4388,7 +4392,8 @@ Config: ${getConfigPath()}
   if (cliProvider === 'codex') {
     console.log(`TeamCodex - Multi-account Codex subscription proxy
 
-Usage: teamcodex codex [command] [options]
+Usage: teamcodex [command] [options]
+       node src/index.js codex [command] [options]
 
 Commands:
   server              Start the Codex proxy server
@@ -4414,6 +4419,7 @@ Commands:
   uninstall-claude-wrapper Remove it and restore the prior launchers
   update [--all]      Update this pool's install to the fork's latest main (--dry-run, --ref, --no-restart, --wait SEC)
   remote on|off|status|token [--rotate]  Phone/remote access through tailscale serve (tailnet only)
+  --version, -v       Print the version
   help                Show this help
 
 Options:
@@ -4428,9 +4434,9 @@ Config: ${getConfigPath()}
 `);
     return;
   }
-  console.log(`TeamCodex - one local proxy for Claude Code and Codex accounts
+  console.log(`TeamClaude - Multi-account Claude Code proxy
 
-Usage: teamcodex [command] [options]
+Usage: ${cliName()} [command] [options]
 
 Commands:
   server              Start the proxy server (default)
@@ -4444,7 +4450,7 @@ Commands:
   status              Show proxy & account status (live)
   reload              Re-measure every idle account's usage now (the dashboard's R),
                       then show status
-  accounts            List configured accounts
+  accounts [-v]       List configured accounts (-v: with token expiry)
   reauth <name>       Re-authenticate one existing OAuth account
   remove <name>       Remove an account
   disable <name>      Disable an account (excluded from rotation)
@@ -4457,12 +4463,16 @@ Commands:
                       Mark an account's Claude subscription lapsed (kept out of
                       rotation, survives restarts) or clear the mark
   api <path>          Call an API endpoint with account credentials
+                      (--account NAME, --method GET|POST|..., --data JSON)
   install-claude-wrapper   Install the transparent Claude launcher
   uninstall-claude-wrapper Remove it and restore the prior launchers
   update [--all]      Update this pool's install to the fork's latest main (--dry-run, --ref, --no-restart, --wait SEC)
   remote on|off|status|token [--rotate]  Phone/remote access through tailscale serve (tailnet only)
-  remote use <URL> [--token-file PATH]   Use another machine's pool instead of a local one (token on stdin)
+  remote use <URL> [--token-file PATH] [--no-check]
+                      Use another machine's pool instead of a local one (token on
+                      stdin; --no-check skips the status call that checks it first)
   remote use --off    Back to the local pool
+  --version, -v       Print the version
   help                Show this help
 
 Options:
