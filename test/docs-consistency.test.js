@@ -99,8 +99,11 @@ test('runbooks that show the old launchd label or kickstart lead with the curren
 });
 
 test('fork docs send Codex commands to teamcodex, never `teamclaude codex` (that writes the Claude config)', () => {
+  // A line may name it only to warn against it (it then says where the accounts would land).
   for (const path of [...usageGuides(), ...tracked('docs/runbooks'), 'CLAUDE.md']) {
-    assert.doesNotMatch(read(path), /`teamclaude codex /, `${path} tells people to run teamclaude codex`);
+    const told = read(path).split('\n')
+      .filter(line => /teamclaude codex /.test(line) && !/teamclaude\.json|Claude config|Claude 설정/.test(line));
+    assert.deepEqual(told, [], `${path} tells people to run teamclaude codex`);
   }
 });
 
