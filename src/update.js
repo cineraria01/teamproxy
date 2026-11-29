@@ -15,7 +15,7 @@ import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { emit } from './app-json.js';
 import { STATUSLINE_NODE, STATUSLINE_PYTHON, isOurStatusLine, statusLineCommand } from './hud/render.js';
-import { supervisorOf } from './platform.js';
+import { monotonicDeadline, supervisorOf } from './platform.js';
 
 const DEFAULT_URL = 'https://github.com/cineraria01/teamproxy.git';
 const CODEX_CLIENT_VERSION_FALLBACK = '0.162.1';
@@ -183,7 +183,7 @@ async function updateInstall({ root, entry, repo, stage, target, targetHash, opt
     }
     if (restartPools.length) {
       say(`요청 0 기다림: ${restartPools.map(p => p.pool).join(', ')} (최대 ${opts.waitSec}초)`);
-      const quiet = await quiesce(restartPools, Date.now() + opts.waitSec * 1000, pollMs);
+      const quiet = await quiesce(restartPools, opts.waitSec * 1000, pollMs);
       if (!quiet.ok) {
         entry.result = 'wait_timeout';
         say(`멈춤: 진행 중 요청 ${quiet.active}개 — 이 풀을 쓰는 다른 세션이 쉴 때 다시 실행하세요(--wait로 늘리기). 아무것도 바꾸지 않았습니다`);
@@ -208,7 +208,7 @@ async function updateInstall({ root, entry, repo, stage, target, targetHash, opt
 
     let failure = null;
     for (const p of restartPools) {
-      const quiet = await quiesce([p], Date.now() + opts.waitSec * 1000, pollMs); // drain lease is short: renew per pool
+      const quiet = await quiesce([p], opts.waitSec * 1000, pollMs); // drain lease is short: renew per pool
       if (!quiet.ok) { failure = `${p.pool} 진행 중 요청 ${quiet.active}개`; break; }
       state.restarted.push(p);
       failure = await restartAndVerify(p, pollMs, say);
@@ -273,9 +273,9 @@ async function restartAndVerify(p, pollMs, say, { restoring = false } = {}) {
   say(`다시 띄움: ${p.pool} (${p.method.label})`);
   const r = run(p.method.cmd[0], p.method.cmd.slice(1));
   if (r.status !== 0) return `${p.method.label} 실패(종료 코드 ${r.status})`;
-  const deadline = Date.now() + RESTART_TIMEOUT_MS;
+  const deadline = monotonicDeadline(RESTART_TIMEOUT_MS);
   let fresh = null;
-  while (Date.now() < deadline) {
+  while (!deadline.expired()) {
     fresh = readServer(p.pool, p.configPath);
     if (fresh && fresh.pid !== oldPid) break;
     fresh = null;
@@ -405,7 +405,7 @@ export async function liveStatus(p) {
   }
 }
 
-/** Every pool idle on two consecutive polls, `pollMs` apart. */
+/** Every pool idle on two consecutive polls, `pollMs` apart, before `deadline` (monotonicDeadline) runs out. */
 async function waitIdle(pools, deadline, pollMs) {
   let idleStreak = 0;
   for (;;) {
@@ -413,7 +413,7 @@ async function waitIdle(pools, deadline, pollMs) {
     const active = counts.reduce((n, c) => n + (c ? c.active : 0), 0);
     idleStreak = counts.every(c => c && c.active === 0) ? idleStreak + 1 : 0;
     if (idleStreak >= 2) return { ok: true };
-    if (Date.now() + pollMs > deadline) return { ok: false, active };
+    if (deadline.remainingMs() < pollMs) return { ok: false, active };
     await sleep(pollMs);
   }
 }
@@ -437,9 +437,11 @@ async function drain(p, on) {
 
 /**
  * Idle, then fenced (new requests get 503 + retry-after while the 15 s lease lasts) with zero in flight.
- * `release()` lifts the fence again for a caller whose stop did not go ahead.
+ * `release()` lifts the fence again for a caller whose stop did not go ahead. Gives up after `waitMs` from now,
+ * counted on the monotonic clock (a wall-clock step must not cut in-flight requests early).
  */
-export async function quiesce(pools, deadline, pollMs) {
+export async function quiesce(pools, waitMs, pollMs) {
+  const deadline = monotonicDeadline(waitMs);
   for (;;) {
     const idle = await waitIdle(pools, deadline, pollMs);
     if (!idle.ok) return idle;
@@ -453,7 +455,7 @@ export async function quiesce(pools, deadline, pollMs) {
     }
     if (!active) return { ok: true, release: () => Promise.all(fenced.map(p => drain(p, false))) };
     await Promise.all(fenced.map(p => drain(p, false)));
-    if (Date.now() + pollMs > deadline) return { ok: false, active };
+    if (deadline.remainingMs() < pollMs) return { ok: false, active };
   }
 }
 

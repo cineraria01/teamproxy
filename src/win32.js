@@ -3,6 +3,7 @@
 // scripts/win32/teamclaude.cmd → src/teamclaude-win32.js; installed pools use src/teamproxy-win32.js
 // (scripts/install-win.mjs). Guides: docs/install/INSTALL-WINDOWS.md, INSTALL-ALL.md §9-5.
 import { spawnSync } from 'node:child_process';
+import { waitFor } from './platform.js'; // the one monotonic wait (a cycle: platform.js reads only functions here)
 
 /**
  * The sh wrapper's argument rule (INSTALL-ALL §1-2) for teamclaude.cmd: no arguments or a Claude option opens
@@ -105,17 +106,6 @@ export function decodeSchtasksOutput(bytes) {
     return new TextDecoder('utf-8', { fatal: true }).decode(bytes).replace(/^﻿/, '');
   } catch {
     return new TextDecoder('euc-kr').decode(bytes);
-  }
-}
-
-const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
-
-async function waitFor(check, ms, step) {
-  const deadline = Date.now() + ms;
-  for (;;) {
-    if (await check()) return true;
-    if (Date.now() >= deadline) return false;
-    await pause(step);
   }
 }
 

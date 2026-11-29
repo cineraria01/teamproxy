@@ -85,11 +85,13 @@ export function unhealthyWorkerAction({
  * Running total of how long this process's event loop was blocked.
  *
  * A periodic timer that fires late by more than its interval was, by
- * definition, waiting on a blocked loop; the excess is the stall.
+ * definition, waiting on a blocked loop; the excess is the stall. Measured
+ * on the monotonic clock: a wall-clock step (WSL, a laptop waking) is not a
+ * stall, and read as one it voided a real broken-worker verdict.
  */
 export function createLoopStallMeter({
   tickMs = DEFAULT_STALL_TICK_MS,
-  now = () => Date.now(),
+  now = () => performance.now(),
   schedule = setInterval,
   cancel = clearInterval,
 } = {}) {

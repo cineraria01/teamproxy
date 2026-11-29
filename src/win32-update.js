@@ -68,7 +68,7 @@ function taskPools(ownCli, ownConfigPath) {
 function liveOps(pollMs, say) {
   return {
     live: p => liveStatus(p),
-    quiesce: (pools, deadline) => quiesce(pools, deadline, pollMs),
+    quiesce: (pools, waitMs) => quiesce(pools, waitMs, pollMs),
     probe: p => probeModels(p),
     async restart(p) {
       const failure = await taskLifecycle('restart', { cli: p.pool, isUp: async () => Boolean(await liveStatus(p)), say });
@@ -90,7 +90,7 @@ function liveOps(pollMs, say) {
 }
 
 /**
- * The update itself. `ops`: live(p) → {sourceHash, active} | null, quiesce(pools, deadline) → {ok, active},
+ * The update itself. `ops`: live(p) → {sourceHash, active} | null, quiesce(pools, waitMs) → {ok, active},
  * probe(p) → HTTP status | null, restart(p) / verify(p) → '' or a failure line.
  * Returns { ok, result, message, from?, to?, pools? }.
  */
@@ -134,7 +134,7 @@ export async function updateClone({ root, ref = 'main', dryRun = false, restart 
   for (const p of restartPools) p.before = { accounts: accountSnapshot(p.config), models: await ops.probe(p) };
   if (restartPools.length) {
     say(`요청 0 기다림: ${names} (최대 ${waitSec}초)`);
-    const quiet = await ops.quiesce(restartPools, Date.now() + waitSec * 1000);
+    const quiet = await ops.quiesce(restartPools, waitSec * 1000);
     if (!quiet.ok) return fail('wait_timeout', `진행 중 요청 ${quiet.active}개 — 쉴 때 다시 실행하세요(--wait로 늘리기). 아무것도 바꾸지 않았습니다`, short);
   }
   if (from !== to) {
@@ -147,7 +147,7 @@ export async function updateClone({ root, ref = 'main', dryRun = false, restart 
   const restarted = [];
   let failure = '';
   for (const p of restartPools) {
-    const quiet = await ops.quiesce([p], Date.now() + waitSec * 1000); // the drain lease is short: renew per pool
+    const quiet = await ops.quiesce([p], waitSec * 1000); // the drain lease is short: renew per pool
     if (!quiet.ok) { failure = `${p.pool} 진행 중 요청 ${quiet.active}개`; break; }
     restarted.push(p);
     failure = await ops.restart(p) || await ops.verify(p);

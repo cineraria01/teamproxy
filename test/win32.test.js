@@ -156,7 +156,7 @@ test('quiesce (src/update.js) hands back release(): the drain it engaged is lift
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   try {
     const pool = { config: { proxy: { apiKey: 'k' } }, port: server.address().port, lifecycleId: 'life' };
-    const quiet = await quiesce([pool], Date.now() + 5000, 10);
+    const quiet = await quiesce([pool], 5000, 10);
     assert.equal(quiet.ok, true);
     assert.deepEqual(seen.filter(l => l.includes('drain')), ['POST /teamclaude/deployment/drain']);
     await quiet.release();

@@ -5,7 +5,7 @@ import { once } from 'node:events';
 import { access, chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
 
 const entry = fileURLToPath(new URL('../src/index.js', import.meta.url));
@@ -235,6 +235,28 @@ test('a crashed codex resume of an exact ID resumes that session once', async ()
     assert.deepEqual(resumeTail(invocations[1].args), ['resume', SESSION_ID]);
     assert.ok(invocations[1].args.includes('model="gpt-5"'));
     assert.equal(await exists(fx.tabLog), false);
+  } finally {
+    server.close();
+    await rm(fx.dir, { recursive: true, force: true });
+  }
+});
+
+test('a wall-clock step while the launcher reads its crash receipt still resumes the session (monotonic 5 s)', async () => {
+  // Given: every Date.now() in the launcher reads 3 s later than the one before (a WSL clock step on every call).
+  const server = await receiptServer(SESSION_ID);
+  const fx = await fixture({ port: server.address().port, codexExits: [1, 0] });
+  const jump = join(fx.dir, 'wall-step.mjs');
+  await writeFile(jump, 'const real = Date.now; let n = 0; Date.now = () => real() + 3000 * n++;\n');
+
+  try {
+    // When
+    const result = await runAsync(['codex', 'resume', SESSION_ID],
+      { ...fx.env, NODE_OPTIONS: `--import=${pathToFileURL(jump).href}` });
+
+    // Then
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stderr, /resuming its trusted exact session once/);
+    assert.equal((await fx.invocations()).length, 2);
   } finally {
     server.close();
     await rm(fx.dir, { recursive: true, force: true });

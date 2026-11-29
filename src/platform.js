@@ -144,13 +144,26 @@ export function supervisorOf(pool, configPath) {
   };
 }
 
+/**
+ * A deadline counted on the monotonic clock, for every "wait up to `ms` from now" (stop/restart, update, run's
+ * auto-start, the Windows task, the Codex recovery receipt). A Date.now() deadline moves with the wall clock: a step
+ * (chw-wsl, WSL: +2.7 s every ~35 s) or a laptop waking spent that much of the wait at once — a verifiable server
+ * refused, in-flight requests cut, a good restart rolled back (2026-11-29). "When that time comes" (a quota reset,
+ * a token expiry, `rateLimitedUntil`, a continuity deadline, a lock file's time) stays on the wall clock.
+ */
+export function monotonicDeadline(ms) {
+  const end = performance.now() + Math.max(0, ms);
+  return { remainingMs: () => Math.max(0, end - performance.now()), expired: () => performance.now() >= end };
+}
+
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-async function waitFor(check, ms, step) {
-  const deadline = Date.now() + ms;
+/** true once `check()` passes, asked every `step` ms; false when it still fails after `ms` (monotonic). */
+export async function waitFor(check, ms, step) {
+  const deadline = monotonicDeadline(ms);
   for (;;) {
     if (await check()) return true;
-    if (Date.now() >= deadline) return false;
+    if (deadline.expired()) return false;
     await pause(step);
   }
 }

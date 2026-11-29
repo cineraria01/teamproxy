@@ -106,7 +106,8 @@ import {
   BAD_SAVED_TOKEN, approveClaudeApiKey, claudeGlobalConfigPath, clientChildEnv, clientCommand, clientOf, remoteUseCommand, validToken,
 } from './remote-client.js';
 import {
-  hasProcessTools, processStartToken, psStartTime, serviceLifecycle, serviceStart, unverifiedServerHint, updateCommand,
+  hasProcessTools, monotonicDeadline, processStartToken, psStartTime, serviceLifecycle, serviceStart, unverifiedServerHint,
+  updateCommand,
 } from './platform.js';
 import { RESTART_TIMEOUT_MS, quiesce } from './update.js';
 import {
@@ -2330,16 +2331,6 @@ async function probeServerDetail(port, timeoutMs, expectedLifecycleId = null, pr
   } finally { clearTimeout(timer); }
 }
 
-/**
- * A deadline counted on the monotonic clock. The server lookup, stop and restart measure elapsed time with it: a
- * wall-clock step (chw-wsl, WSL: +2.9 s every ~32 s) moved a Date.now() deadline at once — a 1.5 s lookup budget
- * then read as spent and a verifiable server was refused (2026-11-29).
- */
-function monotonicDeadline(ms) {
-  const end = performance.now() + Math.max(0, ms);
-  return { remainingMs: () => Math.max(0, end - performance.now()), expired: () => performance.now() >= end };
-}
-
 function configuredStatusProbeTimeoutMs(fallbackMs = 1500) {
   const configured = Number(process.env.TEAMCLAUDE_STATUS_PROBE_TIMEOUT_MS);
   if (!Number.isFinite(configured) || configured <= 0) return fallbackMs;
@@ -2384,7 +2375,8 @@ async function findRunningServer(
   const configPort = config?.proxy?.port;
   const state = await readServerState();
   // Upper bound of one lookup (T = configuredStatusProbeTimeoutMs, 1.5 s by default): finding the server ≤ T across
-  // the candidate ports + lsof ≤ 2 × 1 s + ps + the lifecycle-id probe ≤ T of its own = 2T + 2 s ≈ 5 s. Before
+  // the candidate ports + lsof ≤ 2 × 1 s + ps + the lifecycle-id probe ≤ T of its own = 2T + 2 s ≈ 5 s plus what ps
+  // takes (ps has no time limit on purpose: a killed slow ps would refuse a verifiable server again). Before
   // 2026-11-29 the id probe got only what discovery, lsof and ps left of one T, and a loaded machine (or a wall-clock
   // step) left nothing: a verifiable server was refused without being asked. The id probe still must answer.
   const discovery = monotonicDeadline(Number.isFinite(maxProbeWaitMs)
@@ -2477,8 +2469,8 @@ async function ensureProxyRunning(config, maxWaitMs = null, serverArgs = ['serve
   const boundedWaitMs = Number.isFinite(maxWaitMs)
     ? Math.max(0, Math.floor(maxWaitMs))
     : 15_000;
-  const deadline = Date.now() + boundedWaitMs;
-  while (Date.now() < deadline) {
+  const deadline = monotonicDeadline(boundedWaitMs);
+  while (!deadline.expired()) {
     if (launchError) break;
     const started = await findRunningServer(config);
     if (started) return started;
@@ -2500,12 +2492,13 @@ async function waitForClaudeProxyRecovery(config) {
   const maxWaitMs = Number.isFinite(config.continuityMaxWaitMs)
     ? Math.max(0, Math.floor(config.continuityMaxWaitMs))
     : 15 * 60 * 1000;
-  const deadline = Date.now() + maxWaitMs;
+  // Waits from now (continuityMaxWaitMs only lends the length), so both clocks here are monotonic.
+  const deadline = monotonicDeadline(maxWaitMs);
   let recoveryConfig = config;
-  let nextLocalStartAt = 0;
+  let nextLocalStart = monotonicDeadline(0);
 
   while (true) {
-    if (Date.now() >= deadline) {
+    if (deadline.expired()) {
       throw new Error(`Connection recovery timed out after ${maxWaitMs}ms.`);
     }
     const diskConfig = await loadConfig().catch(() => null);
@@ -2522,18 +2515,15 @@ async function waitForClaudeProxyRecovery(config) {
 
     const canStartLocalProxy = Array.isArray(recoveryConfig.accounts)
       && recoveryConfig.accounts.length > 0;
-    if (canStartLocalProxy && Date.now() >= nextLocalStartAt) {
-      nextLocalStartAt = Date.now() + 15_000;
+    if (canStartLocalProxy && nextLocalStart.expired()) {
+      nextLocalStart = monotonicDeadline(15_000);
       try {
-        return await ensureProxyRunning(
-          recoveryConfig,
-          Math.max(0, deadline - Date.now()),
-        );
+        return await ensureProxyRunning(recoveryConfig, deadline.remainingMs());
       } catch {
         // Keep the CLI parent alive while the exact session is parked.
       }
     }
-    await delay(Math.min(pollMs, Math.max(1, deadline - Date.now())));
+    await delay(Math.min(pollMs, Math.max(1, deadline.remainingMs())));
   }
 }
 
@@ -2607,7 +2597,7 @@ async function quiesceRunningServer() {
   const config = (await loadConfig()) ?? {};
   const state = await readServerState();
   const pool = { config, port: state?.port ?? config.proxy?.port, lifecycleId: state?.lifecycle?.id ?? null };
-  return quiesce([pool], Date.now() + 15_000, 1000);
+  return quiesce([pool], 15_000, 1000);
 }
 
 // A pool the platform runs as a service or under a supervisor (src/platform.js: the Windows scheduled task, a
@@ -3416,9 +3406,9 @@ function codexRecoveryArgs(initialArgs, sessionId) {
 }
 
 async function consumeCodexRecoveryReceipt(port, invocationId, timeoutMs = 5000) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const remainingMs = deadline - Date.now();
+  const deadline = monotonicDeadline(timeoutMs);
+  while (!deadline.expired()) {
+    const remainingMs = deadline.remainingMs();
     try {
       const response = await fetch(
         `http://127.0.0.1:${port}${CODEX_RECOVERY_CONSUME_PATH}`,
@@ -3434,7 +3424,7 @@ async function consumeCodexRecoveryReceipt(port, invocationId, timeoutMs = 5000)
         return isCodexSessionId(value?.sessionId) ? value.sessionId : null;
       }
     } catch {}
-    const delayMs = Math.min(200, deadline - Date.now());
+    const delayMs = Math.min(200, deadline.remainingMs());
     if (delayMs > 0) await delay(delayMs);
   }
   return null;
@@ -3573,13 +3563,13 @@ async function runCommand(clientArgsOverride = null) {
       process.exit(1);
     }
     if (codexChildFailedUnexpectedly(result)) {
-      const recoveryDeadline = Date.now() + 5000;
+      const recoveryDeadline = monotonicDeadline(5000);
       const receiptSessionId = await consumeCodexRecoveryReceipt(
         config.proxy.port,
         invocationId,
-        Math.max(1, recoveryDeadline - Date.now()),
+        Math.max(1, recoveryDeadline.remainingMs()),
       );
-      const sessionId = Date.now() < recoveryDeadline
+      const sessionId = !recoveryDeadline.expired()
         ? currentCodexRecoverySession(clientArgs, receiptSessionId)
         : null;
       if (sessionId) {
