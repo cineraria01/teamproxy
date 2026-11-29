@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
+import { eventually } from './helpers/wait.js';
 
 const HOUR = 3600_000;
 
@@ -17,14 +18,7 @@ function listen(server) {
 }
 
 // Poll a predicate until true or the budget runs out (warm-up is async/background).
-async function waitFor(cond, ms = 2000) {
-  const t0 = Date.now();
-  while (Date.now() - t0 < ms) {
-    if (cond()) return true;
-    await new Promise(r => setTimeout(r, 15));
-  }
-  return cond();
-}
+const waitFor = cond => eventually(cond);
 
 // Mirror the real upstream contract: a Max response always carries BOTH the 5h
 // and the 7d window. (A 5h-only mock would leave OAuth accounts permanently
@@ -202,7 +196,7 @@ test('transient 5xx probe failures do not burn the budget — recovery re-measur
     // 4 probes hit 503 (uncounted), then upstream recovers → the next interval
     // probe fully measures the account. With 5xx counted this would have
     // stopped for good at 3 attempts.
-    assert.equal(await waitFor(() => measured(am, 'a1'), 4000), true,
+    assert.equal(await waitFor(() => measured(am, 'a1')), true,
       'account measured after upstream recovered');
     assert.equal(am.accounts[1]._partialProbes || 0, 0, 'budget untouched by transient blips');
   } finally {
@@ -364,7 +358,7 @@ test('the periodic top-up heals a fully-measured account missing only its Fable 
 
     // The periodic top-up pass must heal it with no user action, because the
     // committed template is known to elicit the window.
-    assert.equal(await waitFor(() => am.accounts[0].quota.modelWeekly['7d_oi']?.utilization === 0.5, 3000), true,
+    assert.equal(await waitFor(() => am.accounts[0].quota.modelWeekly['7d_oi']?.utilization === 0.5), true,
       'the top-up pass filled the Fable window without any user action');
   } finally {
     await new Promise(r2 => proxy.close(r2));
@@ -490,7 +484,7 @@ test('topUpPartialQuota caps probes on a genuinely half-reporting upstream (no i
     // The periodic timer fires topUpPartialQuota repeatedly. Each probe leaves
     // the account half-measured (upstream never sends 5h), so _partialProbes
     // climbs to the cap and then needsPartialRemeasure goes false — probing stops.
-    assert.equal(await waitFor(() => (a._partialProbes || 0) >= am.maxWarmupTries, 3000), true,
+    assert.equal(await waitFor(() => (a._partialProbes || 0) >= am.maxWarmupTries), true,
       'the top-up probed up to the cap');
     assert.equal(am.needsPartialRemeasure(a), false, 'capped after maxWarmupTries fruitless probes');
 
@@ -537,7 +531,7 @@ test('topUpPartialQuota resolves a half-measured account when a probe returns bo
     assert.equal(am.warmupCandidates().includes(a), false, 'topUpPartialQuota is the only prober');
 
     // The periodic top-up probes it; the complete response fully measures it.
-    assert.equal(await waitFor(() => am._fullyMeasured(a), 3000), true, 'probe repopulated both windows');
+    assert.equal(await waitFor(() => am._fullyMeasured(a)), true, 'probe repopulated both windows');
     assert.equal(a.quota.unified5h != null, true, 'session window repopulated');
     assert.equal(a._partialProbes, 0, 'fruitless-probe budget reset on a full measurement');
     assert.equal(am.needsPartialRemeasure(a), false, 'no longer a partial-remeasure target — resolved');
@@ -1146,7 +1140,7 @@ async function withFableUpstream({ config = {}, fableStatus = 200 } = {}, fn) {
 
 test('a non-eliciting template still fills the Fable window via a model-swapped probe', async () => {
   await withFableUpstream({}, async ({ am, probes, a }) => {
-    assert.equal(await waitFor(() => a.quota.modelWeekly['7d_oi'] != null, 3000), true, 'Fable window filled');
+    assert.equal(await waitFor(() => a.quota.modelWeekly['7d_oi'] != null), true, 'Fable window filled');
     const fable = probes.filter(p => p.model === 'claude-fable-5-1');
     assert.ok(fable.length >= 1);
     assert.equal(fable[0].max_tokens, 1);
@@ -1161,7 +1155,7 @@ test('a non-eliciting template still fills the Fable window via a model-swapped 
 
 test('a 400 from the Fable probe is not repeated', async () => {
   await withFableUpstream({ fableStatus: 400 }, async ({ am, probes, a }) => {
-    assert.equal(await waitFor(() => probes.some(p => p.model === 'claude-fable-5-1'), 3000), true);
+    assert.equal(await waitFor(() => probes.some(p => p.model === 'claude-fable-5-1')), true);
     await new Promise(r => setTimeout(r, 200));
     assert.equal(probes.filter(p => p.model === 'claude-fable-5-1').length, 1, 'probed once');
     assert.equal(a._mwProbes, am.maxWarmupTries);
@@ -1171,7 +1165,7 @@ test('a 400 from the Fable probe is not repeated', async () => {
 
 test('modelWeeklyProbeModel picks the model, and false or "" turns the Fable probe off', async () => {
   await withFableUpstream({ config: { modelWeeklyProbeModel: 'claude-custom-fable' } }, async ({ probes, a }) => {
-    assert.equal(await waitFor(() => a.quota.modelWeekly['7d_oi'] != null, 3000), true);
+    assert.equal(await waitFor(() => a.quota.modelWeekly['7d_oi'] != null), true);
     assert.ok(probes.some(p => p.model === 'claude-custom-fable'));
     assert.ok(!probes.some(p => p.model === 'claude-fable-5-1'));
   });

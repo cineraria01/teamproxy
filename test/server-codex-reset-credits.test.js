@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
+import { waitUntil } from './helpers/wait.js';
 
 // Automatic redemption of Codex "Full reset" rate-limit reset credits
 // (docs/specs/2026-09-05-codex-reset-credits.md). The pool is weekly-exhausted
@@ -30,14 +31,7 @@ async function readBody(req) {
   return Buffer.concat(chunks).toString('utf8');
 }
 
-async function waitFor(predicate, timeoutMs = 2000) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (predicate()) return;
-    await new Promise(resolve => setTimeout(resolve, 10));
-  }
-  assert.fail('condition was not met before timeout');
-}
+const waitFor = predicate => waitUntil(predicate);
 
 function makeCodexAccounts(n, extra = {}) {
   return Array.from({ length: n }, (_, i) => ({
@@ -390,8 +384,8 @@ test('realistic flow: the startup wham/usage poll learns the count, a reset is f
     assert.equal(calls.consume.length, 1);
     assert.equal(am.accounts[0].quota.codexResetCredits, 2, 'local decrement right after the reset');
     const usageCallsAfterReset = calls.usage.length;
-    await waitFor(() => calls.usage.length > usageCallsAfterReset, 3000);
-    await waitFor(() => am.accounts[0].quota.codexResetCreditsAt > am.accounts[0].quota.codexResetCreditLastAt, 3000);
+    await waitFor(() => calls.usage.length > usageCallsAfterReset);
+    await waitFor(() => am.accounts[0].quota.codexResetCreditsAt > am.accounts[0].quota.codexResetCreditLastAt);
     assert.equal(am.accounts[0].quota.unified7d, 0, 'authoritative refresh confirms the reset');
     assert.equal(am.accounts[0].quota.codexResetCredits, 2, 'authoritative refresh agrees with the local decrement');
   } finally {

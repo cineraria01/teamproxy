@@ -8,6 +8,7 @@ import { spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { stopChild } from './helpers/stop-child.js';
 import { serveOnFreePort } from './helpers/ports.js';
+import { waitUntil } from './helpers/wait.js';
 
 const entry = fileURLToPath(new URL('../src/index.js', import.meta.url));
 // The terminal-tab session rescue was removed on 2026-11-29; machines' configs still carry its two keys.
@@ -15,16 +16,14 @@ const TAB_CLI = ['c', 'mux'].join('');
 const RESCUE_KEY = `${TAB_CLI}SessionRescue`;
 const RESCUE_INTERVAL_KEY = `${TAB_CLI}SessionRescueIntervalMs`;
 
-async function waitForStatus(port, timeoutMs = 8000) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
+function waitForStatus(port) {
+  return waitUntil(async () => {
     try {
       const response = await fetch(`http://127.0.0.1:${port}/teamclaude/status`);
       if (response.ok) return response.json();
     } catch {}
-    await delay(25);
-  }
-  throw new Error('proxy did not start');
+    return null;
+  }, 'proxy did not start', { intervalMs: 25 });
 }
 
 async function exists(path) {

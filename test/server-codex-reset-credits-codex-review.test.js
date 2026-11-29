@@ -5,6 +5,7 @@ import { networkInterfaces } from 'node:os';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
 import { codexResetCreditEligibility } from '../src/codex-reset-credits.js';
+import { waitUntil } from './helpers/wait.js';
 
 // Cross-model (Codex) adversarial review, 2026-09-05: the reset-credit ledger
 // must survive a crash between the consume POST and the next periodic quota
@@ -32,14 +33,7 @@ async function readBody(req) {
   return Buffer.concat(chunks).toString('utf8');
 }
 
-async function waitFor(predicate, timeoutMs = 3000) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (predicate()) return;
-    await new Promise(resolve => setTimeout(resolve, 10));
-  }
-  assert.fail('condition was not met before timeout');
-}
+const waitFor = predicate => waitUntil(predicate);
 
 function externalIPv4() {
   return Object.values(networkInterfaces())
@@ -276,7 +270,7 @@ test('grace holds for BOTH meters on the authoritative poll, then both re-apply 
       const r = await postResponses(proxyPort);
       assert.equal(r.status, 200, r.text);
       const polls = calls.usage.length;
-      await waitFor(() => calls.usage.length > polls, 4000);
+      await waitFor(() => calls.usage.length > polls);
       await new Promise(resolve => setTimeout(resolve, 30));
       assert.equal(am.accounts[0].quota.unified7d, 0, '7d held inside the grace');
       assert.equal(am.accounts[0].quota.unified5h, 0, '5h held inside the grace');

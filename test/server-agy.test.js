@@ -4,6 +4,7 @@ import http from 'node:http';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
 import { AGY_DEFAULT_USER_AGENT } from '../src/agy.js';
+import { waitUntil } from './helpers/wait.js';
 
 const HOUR = 60 * 60 * 1000;
 const AGY_UA = 'antigravity/cli/1.3.3 (aidev_client; os_type=darwin; arch=arm64; cl=1; auth_method=consumer)';
@@ -20,14 +21,7 @@ function closeServer(server) {
   });
 }
 
-async function waitFor(predicate, timeoutMs = 1000) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (predicate()) return;
-    await new Promise(resolve => setTimeout(resolve, 10));
-  }
-  assert.fail('condition was not met before timeout');
-}
+const waitFor = predicate => waitUntil(predicate);
 
 function agyAccount(name, extra = {}) {
   return {

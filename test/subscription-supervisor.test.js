@@ -4,22 +4,13 @@ import { spawn, spawnSync } from 'node:child_process';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { serveOnFreePort } from './helpers/ports.js';
 import { stopChild } from './helpers/stop-child.js';
+import { waitUntil } from './helpers/wait.js';
 
 const entry = fileURLToPath(new URL('../src/index.js', import.meta.url));
 
-async function waitUntil(check, message, timeoutMs = 8000) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const value = await check();
-    if (value) return value;
-    await delay(25);
-  }
-  throw new Error(message);
-}
 
 async function status(port) {
   try {

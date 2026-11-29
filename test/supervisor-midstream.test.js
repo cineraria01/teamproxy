@@ -9,6 +9,7 @@ import { spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { listen, serveOnFreePort } from './helpers/ports.js';
 import { stopChild } from './helpers/stop-child.js';
+import { waitUntil } from './helpers/wait.js';
 
 const entry = fileURLToPath(new URL('../src/index.js', import.meta.url));
 
@@ -23,15 +24,6 @@ function close(server) {
   return new Promise(resolve => server.close(resolve));
 }
 
-async function waitUntil(check, message, timeoutMs = 8000) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const value = await check();
-    if (value) return value;
-    await delay(25);
-  }
-  throw new Error(message);
-}
 
 async function status(port) {
   try {

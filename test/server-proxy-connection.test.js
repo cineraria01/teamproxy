@@ -6,11 +6,11 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { setTimeout as delay } from 'node:timers/promises';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
 import { stopChild } from './helpers/stop-child.js';
 import { listen, serveOnFreePort } from './helpers/ports.js';
+import { waitUntil } from './helpers/wait.js';
 
 const entry = fileURLToPath(new URL('../src/index.js', import.meta.url));
 
@@ -22,15 +22,6 @@ function close(server) {
   });
 }
 
-async function waitUntil(check, message, timeoutMs = 5000) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const value = await check();
-    if (value) return value;
-    await delay(25);
-  }
-  throw new Error(message);
-}
 
 function request({ port, path, method = 'GET', headers = {}, body = '' }) {
   return new Promise((resolve, reject) => {
