@@ -39,7 +39,7 @@ WATCHDOG = ROOT / "scripts/codex_502_watchdog.py"
 ACCOUNT_MANAGER = ROOT / "src/account-manager.js"
 ACCOUNT_MANAGER_SHA256 = "58c91e0dda5fe5bf3c4eb5da738754801c47d3320d7f9f717a644a055174a5eb"
 CONFIG = ROOT / "src/config.js"
-CONFIG_SHA256 = "c61bcdaf4a92829024d7c1d13ae184bec6b62e54b037ad971a4415f5993d92f1"
+CONFIG_SHA256 = "5107f10d225a9d150878173362e85e8933fb4cf8c30ec8e1336b3fc176f129fa"
 WATCHDOG_TESTS = (
     ROOT / "test/test_codex_502_watchdog.py",
     ROOT / "test/test_codex_502_watchdog_variants.py",
