@@ -854,11 +854,17 @@ console.log(JSON.stringify({ ok: response.ok, accounts: body.accounts.length }))
     await waitUntil(() => !isPidAlive(state.pid), 'auto-started supervisor did not exit');
   } finally {
     if (runChild) await stopChild(runChild);
+    const left = await readState(join(dir, 'config.server.json'));
     spawnSync(process.execPath, [entry, 'stop'], {
       encoding: 'utf8',
       env,
       timeout: 10000,
     });
+    // `run` started this supervisor detached: when the test failed before its own stop (or that stop was
+    // refused), end the recorded pids so the server does not outlive the test.
+    for (const pid of [left?.pid, left?.workerPid]) {
+      if (Number.isInteger(pid) && pid > 1 && isPidAlive(pid)) try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ }
+    }
     await rm(dir, { recursive: true, force: true });
   }
 });

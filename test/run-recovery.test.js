@@ -1618,6 +1618,8 @@ if (sessionFlag >= 0) {
 `;
   await writeFile(join(bin, 'claude'), fakeClaude, { mode: 0o755 });
 
+  let stopResult = null;
+  const leftover = [];
   try {
     const result = await runCli(['run'], {
       cwd: project,
@@ -1641,12 +1643,25 @@ if (sessionFlag >= 0) {
       originalSupervisor.kill('SIGKILL');
       await once(originalSupervisor, 'exit');
     }
-    await runCli(['stop'], {
+    // `run` started the replacement supervisor detached; this stop is the only thing that ends it. Its result used
+    // to be dropped, so a refused stop (2026-11-29: a wall-clock step made the identity check refuse) left the
+    // supervisor and its worker running for good. Keep the result, end the recorded pids if they survived, and
+    // fail below.
+    const state = await readFile(join(root, 'config.server.json'), 'utf8').then(JSON.parse).catch(() => null);
+    stopResult = await runCli(['stop'], {
       env: baseEnv,
       stdio: ['ignore', 'pipe', 'pipe'],
-    }).catch(() => {});
+    }).catch(error => ({ status: null, stderr: String(error) }));
+    for (const pid of [state?.pid, state?.workerPid]) {
+      if (!Number.isInteger(pid) || pid <= 1) continue;
+      try { process.kill(pid, 0); } catch { continue; }
+      leftover.push(pid);
+      try { process.kill(pid, 'SIGKILL'); } catch { /* exited meanwhile */ }
+    }
     await rm(root, { recursive: true, force: true });
   }
+  assert.equal(stopResult.status, 0, `stop must end the replacement supervisor: ${stopResult.stderr}`);
+  assert.deepEqual(leftover, [], 'no server of this test may outlive it');
 });
 
 test('real run command isolates ambiguous sessions, resumes Claude, then hands off once', async () => {
