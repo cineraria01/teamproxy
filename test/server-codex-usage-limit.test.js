@@ -77,6 +77,10 @@ function startProxy(am, upstreamPort, overrides = {}) {
 
 async function postResponses(proxyPort, path = '/codex/responses') {
   const started = performance.now();
+  // Two clocks: elapsedMs (monotonic) for "answered without sleeping", wallElapsedMs for a lower bound on a wait the
+  // proxy measures on the wall clock (a quota reset at Date.now() + n) — a wall-clock step ends that wait early in
+  // real time, so only the wall clock can say it lasted n.
+  const wallStarted = Date.now();
   const response = await fetch(`http://127.0.0.1:${proxyPort}${path}`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -85,7 +89,10 @@ async function postResponses(proxyPort, path = '/codex/responses') {
   const text = await response.text();
   let json = null;
   try { json = JSON.parse(text); } catch { /* keep raw */ }
-  return { status: response.status, headers: response.headers, text, json, elapsedMs: performance.now() - started };
+  return {
+    status: response.status, headers: response.headers, text, json,
+    elapsedMs: performance.now() - started, wallElapsedMs: Date.now() - wallStarted,
+  };
 }
 
 function captureLogs() {
@@ -155,7 +162,7 @@ test('codex: a reset inside the continuity budget still waits and succeeds once 
     const r = await postResponses(proxyPort);
     assert.equal(r.status, 200, r.text);
     assert.equal(r.json?.id, 'response-id');
-    assert.ok(r.elapsedMs >= 100 && r.elapsedMs < 4000, `elapsed ${r.elapsedMs}ms`);
+    assert.ok(r.wallElapsedMs >= 100 && r.elapsedMs < 4000, `elapsed ${r.elapsedMs}ms (wall ${r.wallElapsedMs}ms)`);
   } finally {
     await Promise.all([closeServer(proxy), closeServer(upstream)]);
   }

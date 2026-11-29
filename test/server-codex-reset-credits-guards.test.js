@@ -147,6 +147,9 @@ function startProxy(am, upstreamPort, overrides = {}) {
 
 async function postResponses(proxyPort, path = '/codex/responses', model = 'gpt-5.6') {
   const started = performance.now();
+  // Two clocks: elapsedMs (monotonic) for "answered without sleeping", wallElapsedMs for a lower bound on a wait the
+  // proxy measures on the wall clock (a window rollover, a throttle) — a wall-clock step ends it early in real time.
+  const wallStarted = Date.now();
   const response = await fetch(`http://127.0.0.1:${proxyPort}${path}`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -155,7 +158,10 @@ async function postResponses(proxyPort, path = '/codex/responses', model = 'gpt-
   const text = await response.text();
   let json = null;
   try { json = JSON.parse(text); } catch { /* keep raw */ }
-  return { status: response.status, headers: response.headers, text, json, elapsedMs: performance.now() - started };
+  return {
+    status: response.status, headers: response.headers, text, json,
+    elapsedMs: performance.now() - started, wallElapsedMs: Date.now() - wallStarted,
+  };
 }
 
 function captureLogs() {
@@ -675,6 +681,6 @@ test('cooldown 0: a definite no-spend walk still charges the pass, so the wait l
     const r = await postResponses(proxyPort);
     assert.equal(r.status, 200, r.text);
     assert.equal(calls.consume.length, 1, 'exactly one backend attempt per request even without a cooldown');
-    assert.ok(r.elapsedMs >= 250 && r.elapsedMs < 4000, `served after the rollover (${r.elapsedMs}ms)`);
+    assert.ok(r.wallElapsedMs >= 250 && r.elapsedMs < 4000, `served after the rollover (${r.elapsedMs}ms, wall ${r.wallElapsedMs}ms)`);
   });
 });
