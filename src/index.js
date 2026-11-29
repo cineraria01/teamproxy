@@ -25,11 +25,7 @@ import {
   resolveCodexCliBin,
   revokeCodexRefreshToken,
 } from './codex.js';
-import {
-  currentCmuxCodexBaseline,
-  currentCmuxCodexSessionId,
-  isCodexSessionId,
-} from './codex-session.js';
+import { isCodexSessionId } from './codex-session.js';
 import {
   CODEX_INVOCATION_HEADER,
   CODEX_RECOVERY_CONSUME_PATH,
@@ -3330,20 +3326,11 @@ function codexChildFailedUnexpectedly(result) {
     && result.status !== 0 && result.status !== 130;
 }
 
-async function currentCodexRecoverySession(
-  initialArgs,
-  baselineSessionId,
-  receiptSessionId,
-  timeoutMs = 3000,
-) {
-  if (!isCodexSessionId(receiptSessionId)) return null;
-  if (initialArgs[0] === 'resume' && isCodexSessionId(initialArgs[1])) {
-    return initialArgs[1] === receiptSessionId ? initialArgs[1] : null;
-  }
-  if (!process.env.CMUX_SURFACE_ID) return null;
-  const sessionId = await currentCmuxCodexSessionId(timeoutMs).catch(() => null);
-  return sessionId && sessionId !== baselineSessionId && sessionId === receiptSessionId
-    ? sessionId
+// Only a launch that named its exact session is resumed, and only when the proxy's receipt is that session.
+function currentCodexRecoverySession(initialArgs, receiptSessionId) {
+  return isCodexSessionId(receiptSessionId)
+    && initialArgs[0] === 'resume' && initialArgs[1] === receiptSessionId
+    ? receiptSessionId
     : null;
 }
 
@@ -3397,25 +3384,18 @@ async function consumeCodexRecoveryReceipt(port, invocationId, timeoutMs = 5000)
 
 async function codexResumeCommand() {
   const candidate = args[1];
-  let sessionId;
-  let resumeArgs;
+  // Never a recent-session picker: the exact ID is the only way to name the session.
   if (!candidate || candidate === '--' || candidate.startsWith('-')) {
-    try {
-      sessionId = await currentCmuxCodexSessionId();
-    } catch (err) {
-      console.error(`[TeamCodex] ${err.message}`);
-      process.exit(1);
-    }
-    resumeArgs = candidate === '--' ? args.slice(2) : args.slice(1);
-  } else {
-    if (!isCodexSessionId(candidate)) {
-      console.error('[TeamCodex] Invalid Codex SESSION_ID.');
-      process.exit(1);
-    }
-    resumeArgs = args.slice(2);
-    if (resumeArgs[0] === '--') resumeArgs.shift();
-    sessionId = candidate;
+    console.error('[TeamCodex] 세션 ID가 필요합니다 — teamcodex resume <ID>');
+    process.exit(1);
   }
+  if (!isCodexSessionId(candidate)) {
+    console.error('[TeamCodex] Invalid Codex SESSION_ID.');
+    process.exit(1);
+  }
+  const sessionId = candidate;
+  const resumeArgs = args.slice(2);
+  if (resumeArgs[0] === '--') resumeArgs.shift();
   try {
     assertSafeCodexArgs(resumeArgs);
   } catch (err) {
@@ -3511,21 +3491,6 @@ async function runCommand(clientArgsOverride = null) {
     const codexBin = resolveCodexCliBin();
     const invocationId = randomUUID();
     childEnv.TEAMCODEX_INVOCATION_ID = invocationId;
-    const explicitSessionId = clientArgs[0] === 'resume' && isCodexSessionId(clientArgs[1])
-      ? clientArgs[1]
-      : null;
-    const hasCmuxSurface = Boolean(process.env.CMUX_SURFACE_ID);
-    let baselineSessionId = null;
-    let baselineTrusted = Boolean(explicitSessionId) || !hasCmuxSurface;
-    if (!explicitSessionId && hasCmuxSurface) {
-      try {
-        const baseline = await currentCmuxCodexBaseline();
-        baselineSessionId = baseline.sessionId;
-        baselineTrusted = baseline.trusted;
-      } catch {
-        baselineTrusted = false;
-      }
-    }
     let codexRouter;
     try {
       codexRouter = resolveCodexRouter(config, childEnv);
@@ -3556,13 +3521,8 @@ async function runCommand(clientArgsOverride = null) {
         invocationId,
         Math.max(1, recoveryDeadline - Date.now()),
       );
-      const sessionId = baselineTrusted && Date.now() < recoveryDeadline
-        ? await currentCodexRecoverySession(
-          clientArgs,
-          baselineSessionId,
-          receiptSessionId,
-          Math.max(1, recoveryDeadline - Date.now()),
-        )
+      const sessionId = Date.now() < recoveryDeadline
+        ? currentCodexRecoverySession(clientArgs, receiptSessionId)
         : null;
       if (sessionId) {
         console.error('[TeamCodex] Codex exited unexpectedly; resuming its trusted exact session once.');
@@ -4466,7 +4426,7 @@ Commands:
   login               Add an account with an isolated official Codex OAuth login
   import              Import the current ~/.codex/auth.json
   run [-- args...]    Run Codex through the multi-account proxy
-  resume [ID]         Resume the exact ID, or the current cmux tab checkpoint
+  resume <ID>         Resume the exact Codex session ID
   env                 Print an equivalent Codex launch command
   status              Show proxy & account status
   reload              Re-measure every idle account's usage now, then show status
