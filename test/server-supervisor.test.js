@@ -719,9 +719,14 @@ test('supervisor preserves worker session affinity for a public keep-alive conne
   const dir = await mkdtemp(join(tmpdir(), 'teamclaude-supervisor-affinity-'));
   const configPath = join(dir, 'config.json');
   const served = [];
+  const stray = [];
   const reset = String(Math.floor((Date.now() + 60 * 60 * 1000) / 1000));
   const upstream = http.createServer((req, res) => {
-    served.push(req.headers['x-api-key']);
+    // Only the proxy's requests carry an account key. The kernel may hand this upstream a port another test released
+    // and still sends to (2026-11-29, chw-wsl: a sixth request once in 15 concurrent runs); those are not counted.
+    const key = req.headers['x-api-key'];
+    if (key !== 'account-a' && key !== 'account-b') { stray.push(`${req.method} ${req.url}`); res.writeHead(404); res.end(); return; }
+    served.push(key);
     res.writeHead(200, {
       'content-type': 'application/json',
       'anthropic-ratelimit-unified-5h-utilization': '0.1',
@@ -773,7 +778,7 @@ test('supervisor preserves worker session affinity for a public keep-alive conne
     await call();
 
     assert.equal(new Set(served.slice(0, 2)).size, 2, 'cold-start warm-up must measure both accounts');
-    assert.equal(served.length, 5);
+    assert.equal(served.length, 5, `served ${JSON.stringify(served)}, stray ${JSON.stringify(stray)}`);
     assert.ok(
       served.slice(2).every(key => key === served[2]),
       'all measured turns on one public keep-alive socket must retain one worker account',

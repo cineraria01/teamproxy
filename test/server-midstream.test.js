@@ -494,14 +494,20 @@ test('non-SSE response above maxResponseBytes returns 502 without poisoning the 
   }
 });
 
-test('stalled non-SSE response returns 502 without poisoning the account or retaining its slot', async () => {
-  let upstreamClosed = false;
+test('stalled non-SSE response returns 502 without poisoning the account or retaining its slot', async t => {
+  // The response deadline is a setTimeout. Mocked, it passes only once the upstream holds the request (as in the
+  // replay-safe test below): a real 50 ms ran out before a loaded machine even delivered the POST (2026-11-29,
+  // chw-wsl: 502 with 0 upstream hits once in 15 concurrent runs — also a dispatched timeout, also not replayed).
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   let upstreamHits = 0;
+  let markClosed;
+  const upstreamClosed = new Promise(resolve => { markClosed = resolve; });
   const upstream = http.createServer((_req, res) => {
     upstreamHits += 1;
     res.writeHead(200, { 'content-type': 'application/json' });
     res.write('{"partial":');
-    res.once('close', () => { upstreamClosed = true; });
+    res.once('close', markClosed);
+    t.mock.timers.tick(50);
   });
   const upstreamPort = await listen(upstream);
   const am = new AccountManager(makeAccounts(2), 0.98);
@@ -519,8 +525,10 @@ test('stalled non-SSE response returns 502 without poisoning the account or reta
     assert.equal(res.status, 502);
     assert.equal(body.error?.type, 'proxy_error');
     assert.equal(upstreamHits, 1, 'a timed-out POST must not be replayed on the alternate account');
-    for (let i = 0; i < 20 && !upstreamClosed; i++) await delay(10);
-    assert.equal(upstreamClosed, true, 'the deadline must cancel the stalled upstream body');
+    await upstreamClosed; // the deadline must cancel the stalled upstream body (the test's timeout bounds this)
+    // Timers armed under the mock (fetch's own included) must fire before the mock is undone: dropped pending, the
+    // next test's fetch hung on them (measured: the replay-safe test below then timed out 3 of 3).
+    t.mock.timers.tick(10_000);
     assert.equal(am.accounts[0].status, 'active');
     assert.equal(am.accounts[0].inflight, 0, 'the timed-out response must release its account slot');
   } finally {

@@ -6,6 +6,7 @@ import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
 import { waitUntil } from './helpers/wait.js';
 import { listen } from './helpers/ports.js';
+import { freezeDate } from './helpers/clock.js';
 
 // Guards around automatic reset-credit redemption (review round 2, 2026-09-05):
 // the account policy honours every eligibility guard, a request spends at most
@@ -607,7 +608,11 @@ test('the post-reset refresh that only reports legitimate new usage is not logge
   });
 });
 
-test('a fleet walk with no eligible candidate leaves the request\'s pass for a later account-policy redemption', async () => {
+test('a fleet walk with no eligible candidate leaves the request\'s pass for a later account-policy redemption', async t => {
+  // Date frozen: the window rolls over only once the request has hit the dead end (below). With a real 150 ms the
+  // window had already rolled over when a loaded machine delivered the request (2026-11-29, chw-wsl, 1 of 15
+  // concurrent runs: no dead end, so no "no eligible account" line).
+  const clock = freezeDate(t);
   const am = new AccountManager(makeCodexAccounts(1));
   const a = am.accounts[0];
   a.quota.unified7d = 1;
@@ -628,7 +633,10 @@ test('a fleet walk with no eligible candidate leaves the request\'s pass for a l
   },
     { codexResetCreditsPolicy: 'account', continuityMaxSleepMs: 10, continuityMaxWaitMs: 5000 },
     async ({ proxyPort, calls, logs }) => {
-      const r = await postResponses(proxyPort);
+      const pending = postResponses(proxyPort);
+      await waitFor(() => logs.lines.some(l => l.includes('no eligible account')));
+      clock.tick(200);
+      const r = await pending;
       assert.equal(r.status, 200, `${r.text}\n${logs.lines.join('\n')}`);
       assert.ok(logs.lines.some(l => l.includes('no eligible account') && l.includes('credits-unknown')), logs.lines.join('\n'));
       assert.deepEqual(calls.consume.map(c => c.token), ['Bearer tok-0'], 'the 429-branch redemption still had its pass');

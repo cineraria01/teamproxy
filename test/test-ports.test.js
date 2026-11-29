@@ -80,7 +80,10 @@ test('a CLI server that ended (its port already free again by the time it is che
     return { configPath, child: spawn(process.execPath, args, { env, stdio: 'ignore' }) };
   });
   t.after(() => stopChild(child));
-  assert.equal(attempts, 2);
+  // At least 2: the fake that ended, then a real server. A real race can still take the second number before the
+  // server binds it (2026-11-29, chw-wsl: 3 attempts once in 15 concurrent runs) — the helper is meant to retry then.
+  assert.ok(attempts >= 2, `attempts ${attempts}`);
+  assert.equal(child.exitCode, null, 'the server that owns the port is the real one, still running');
 });
 
 test('throwIfPortTaken: the server\'s own words for a lost port become EADDRINUSE, anything else passes', () => {

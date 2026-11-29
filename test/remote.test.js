@@ -632,7 +632,14 @@ test('cursor h2c through tailscale serve is refused before any account or upstre
 
 test('Upgrade and CONNECT requests carrying serve markers never pass the remote gate', { timeout: 20000 }, async t => {
   const seen = [];
-  const upstream = http.createServer((req, res) => { seen.push(req.url); res.end('{}'); });
+  // Whatever this proxy forwards carries an account's key (fixture-a/b); a request without one is another test's,
+  // sent to a port it released that the kernel handed to this upstream (2026-11-29, chw-wsl: once in 15 concurrent
+  // runs) — not counted.
+  const upstream = http.createServer((req, res) => {
+    if (/^fixture-[ab]$/.test(req.headers['x-api-key'] ?? '')) seen.push(req.url);
+    res.end('{}');
+  });
+  upstream.on('connect', (req, socket) => { seen.push(`CONNECT ${req.url}`); socket.destroy(); });
   const upstreamPort = await listen(upstream);
   t.after(() => new Promise(resolve => upstream.close(resolve)));
   const { port } = await startServer(t, { remote: remoteOn, upstream: `http://127.0.0.1:${upstreamPort}` });
