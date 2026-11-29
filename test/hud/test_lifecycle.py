@@ -33,6 +33,14 @@ def alive(pid):
     return result.returncode == 0 and not result.stdout.strip().startswith("Z")
 
 
+def kill_left(pid):
+    """SIGKILL a process the test left behind; one that ended since alive() said yes is already done."""
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
 def drain(fd, into):
     try:
         while chunk := os.read(fd, 4096):
@@ -141,7 +149,7 @@ def herdr_footer():
                 grandchild = int((folder / "cli.pid").read_text())
                 assert stop == "kill" or not jobs or not alive(grandchild), "the CLI was left running"
                 if alive(grandchild):
-                    os.kill(grandchild, signal.SIGKILL)
+                    kill_left(grandchild)
             code = launched.wait(timeout=10)
             reader.join(timeout=2)
             os.close(master)
@@ -150,7 +158,8 @@ def herdr_footer():
             if foot_pid.exists():
                 pid = int(foot_pid.read_text())
                 if alive(pid):
-                    os.kill(pid, signal.SIGKILL)
+                    # The footer ends by itself within a second of its launcher (its parent check): it may be gone now.
+                    kill_left(pid)
             return code, cli, recorded, b"".join(output).decode(), footer_ended
 
         note = "starting without the account footer"
