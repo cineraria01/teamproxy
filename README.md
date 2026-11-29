@@ -8,7 +8,7 @@ Claude Code, Codex CLI, Antigravity CLI(`agy`), Grok Build CLI(`grok`), Cursor C
 다섯 프록시는 한 저장소의 같은 코드로 돌고, 설정·포트·설치본·래퍼·서버는 풀마다 따로 둔다.
 한 계정이 5시간·주간 한도에 가까워지면 다음 요청부터 다른 계정으로 넘긴다. CLI는 주소 하나에만 붙어 있으면 된다.
 
-- 런타임 의존성 0(Node.js 18+ 내장 모듈만). 빌드 단계 없음.
+- 런타임 의존성 0(Node.js 20.19+ 내장 모듈만). 빌드 단계 없음.
 - 다섯 명령 `teamclaude` · `teamcodex` · `teamagy` · `teamgrok` · `teamcursor`. 인자 없이 치면 CLI 아래에 계정별 사용량 하단 줄이 붙는다.
 - 서버는 launchd(macOS, Herdr core 터미널 안)나 systemd(Linux)가 띄우고, 대시보드는 `hc attach <풀>-proxy`로 본다.
 
@@ -55,7 +55,7 @@ Claude Code, Codex CLI, Antigravity CLI(`agy`), Grok Build CLI(`grok`), Cursor C
 
 ## 빠른 시작
 
-설치 절차의 정본은 [`docs/install/INSTALL-ALL.md`](docs/install/INSTALL-ALL.md)다. 세 풀, 래퍼, 계정 로그인,
+설치 절차의 정본은 [`docs/install/INSTALL-ALL.md`](docs/install/INSTALL-ALL.md)다. 다섯 풀, 래퍼, 계정 로그인,
 운영 설정값, launchd, 상태줄까지 순서대로 들어 있다. 앱(셀비 등)이 동의를 받은 뒤 설치하는 비대화형 모드는
 [`docs/install/APP-INSTALL.md`](docs/install/APP-INSTALL.md)다. 새 머신의 Claude Code나 Codex에게 이렇게 시키면 된다.
 
@@ -64,7 +64,7 @@ Claude Code, Codex CLI, Antigravity CLI(`agy`), Grok Build CLI(`grok`), Cursor C
 손으로 할 때의 흐름은 이렇다(세부는 INSTALL-ALL의 각 절).
 
 ```sh
-brew install node git python3             # macOS. node 20+, python 3.9+, claude·codex(·agy) CLI와 Herdr core(hc)는 미리 설치
+brew install node git python3             # macOS. node 20.19+, python 3.9+, claude·codex(·agy) CLI와 Herdr core(hc)는 미리 설치
 git clone https://github.com/cineraria01/teamproxy.git ~/src/teamproxy
 cd ~/src/teamproxy
 python3 scripts/install.py                # Codex 풀 설치본 + ~/.local/bin/teamcodex  (INSTALL-ALL §1)
@@ -92,24 +92,24 @@ npm 레지스트리의 `teamcodex`. 이름은 같지만 이 포크의 수정이 
 | 첫 인자 | 가는 곳 |
 |---|---|
 | 없음, 또는 `-`로 시작하는 옵션 | 그 CLI(Claude Code·Codex·agy·grok·cursor-agent)를 띄우고 아래에 하단 줄을 붙인다(Herdr 터미널 안이면 분할 창, 밖이면 새 hc 터미널). 옵션은 CLI에 그대로 넘긴다 |
-| `--` | 뒤의 것은 CLI 하위 명령. 하단 줄 없이 실행한다 |
+| `--` | 뒤의 것은 CLI 하위 명령. 하단 줄 없이 실행한다. **teamcodex만 예외**: 래퍼가 `-`로 시작하는 첫 인자를 모두 실행기로 보내므로 `teamcodex -- resume <ID>`에도 하단 줄이 붙는다(터미널에서 친 `teamcodex login`도 실행기로 간다) |
 | 그 밖의 낱말(`server`, `status`, `accounts`, `login`, `import`, `enable`, `disable`, `priority`, `reload`, `run`, `env`, `remove` …)과 `-h`/`--help` | 프록시 명령 |
 
 하단 줄 없이 바로 실행하는 경우: 인쇄 모드(`-p`/`--print`, agy는 `--prompt`도, grok은 `--single`·`--prompt-file`·`--prompt-json`도, cursor-agent는 `--list-models`도)와 `--version`, 터미널이 아닌 실행,
 높이가 계정 수 + 12줄보다 낮은 창. 폭이 좁은 창은 하단 줄 오른쪽이 잘린다.
 Herdr 밖에서 띄우면 새 hc 터미널에서 돌고 지금 터미널이 거기에 붙는다. `Ctrl+\`로 떼도 계속 돌고 `hc attach <주소>`로 다시 붙는다.
 `hc`가 없는 기계에서는 하단 줄 없이 CLI만 뜨고 그 이유를 한 줄 알린다(Claude는 상태줄이 계정 표를 그려 조용히 뜬다. 2026-11-13 tmux 하단 줄 제거). 옛 `--keep-alive`는 받아서 버린다.
-`--yolo`를 주면 승인 없이 실행한다. 세 명령 모두 같은 낱말이고, 실행기가 각 CLI의 플래그로 바꿔 넘긴다
+`--yolo`를 주면 승인 없이 실행한다. 다섯 명령 모두 같은 낱말이고, 실행기가 각 CLI의 플래그로 바꿔 넘긴다
 (Claude Code·agy `--dangerously-skip-permissions`, Codex `--dangerously-bypass-approvals-and-sandbox`, grok `--always-approve`, cursor-agent는 자기 `--yolo`).
 2026-10-31부터는 `--yolo` 없이도 기본이다: `<풀> run`(하단 줄, `--` 경로, 인쇄·비터미널 실행 모두)이 같은 플래그를 맨 앞에 붙인다.
 승인·권한·샌드박스 모드를 직접 주면(예: Claude `--permission-mode plan`, Codex `-s read-only`·`-c sandbox_mode=…`, agy·cursor-agent `--mode`, `--sandbox`) 붙이지 않고, Claude 하위 명령(`teamclaude -- mcp list`)도 그대로다.
-Claude Code 대화 세션(하단 줄 경로)에는 `--effort`를 주지 않으면 `--effort xhigh`를 더한다(2026-11-10 사용자 결정, 지휘 기본 Fable 5.2 xhigh, 2026-11-04~11-09에는 max). 모델은 더하지 않는다(`teamclaude run`이 설정의 `launchModel`을 붙인다). 인쇄 모드와 `--` 하위 명령에는 더하지 않는다.
+Claude Code 대화 세션(하단 줄 경로)에는 `--effort`를 주지 않으면 `--effort xhigh`를 더한다(2026-11-10 사용자 결정, 2026-11-04~11-09에는 max). 모델은 더하지 않는다(`teamclaude run`이 설정의 `launchModel`을 붙인다). 인쇄 모드와 `--` 하위 명령에는 더하지 않는다.
 
 ```sh
 # Claude
 teamclaude                          # Claude Code + 하단 줄
 teamclaude -c                       # Claude Code 옵션은 그대로 넘어간다
-teamclaude --yolo                   # 승인 없이(기본값, 세 명령 공통)
+teamclaude --yolo                   # 승인 없이(기본값, 다섯 명령 공통)
 teamclaude -p "이 저장소 요약"        # 인쇄 모드: 하단 줄 없이
 teamclaude -- mcp list              # Claude Code 하위 명령
 teamclaude status                   # 프록시 명령
@@ -213,7 +213,8 @@ claude 1        # 새 세션을 1번 계정에 고정
 claude 2 -c     # 2번 계정에 고정해 최근 세션 이어 가기
 ```
 
-번호는 상태줄과 `teamclaude status`의 위에서 아래 순서다. 하단 줄 안에서 돌 때 Claude 상태줄은 표를 숨기고
+번호는 상태줄·`teamclaude status` 줄 앞의 `N.`(설정 차례 `n`)이다. 줄은 선택 순서(`order`)로 정렬되므로, 순번을 준 풀에서는
+맨 위 줄이 `3.`일 수 있고 그때 `claude 1`은 맨 위가 아니라 `1.` 계정에 고정한다. 하단 줄 안에서 돌 때 Claude 상태줄은 표를 숨기고
 모델 줄만 보인다. 하단 줄 없이 돈 세션(인쇄 모드, 낮은 창 등)에서는 상태줄에 같은 계정 표가 나온다.
 
 ```text
@@ -311,7 +312,8 @@ hc kill teamclaude-proxy                    # 재시작(launchd가 다시 띄운
 
 - 재시작하면 그 프록시를 거치던 진행 중 요청이 끊기고, Codex 쪽은 실행 중인 teamcodex 화면 세션까지 죽는다.
   계정 설정만 바뀐 것이면 재시작하지 말고 위 명령이나 `R`로 반영한다.
-- 설정 파일을 직접 고쳤으면 워커에 SIGHUP을 보내 무중단으로 다시 읽힌다. 워커 pid는 `<설정>.server.json`의 `workerPid`다.
+- 설정 파일의 **계정 칸**(`accounts`)을 직접 고쳤으면 워커에 SIGHUP을 보내 무중단으로 다시 읽힌다. 워커 pid는 `<설정>.server.json`의
+  `workerPid`다. SIGHUP·`R`은 계정만 다시 읽는다 — `switchThreshold`·`quotaMaxAgeMs` 같은 그 밖의 설정은 아래 `<풀> restart`로 반영한다.
 - `<풀> restart`는 진행 중 요청이 끝나기를 기다린 뒤(최대 15초) 감독을 거쳐 다시 띄운다: launchd가 감독하는 hc 터미널
   `<풀>-proxy`면 `hc kill <풀>-proxy`, systemd 사용자 단위면 `systemctl --user restart <풀>`. 친 터미널에서 서버를 돌리지
   않는다. 감독이 있는데 감독 밖 서버가 포트를 쥐고 있으면 그 서버만 끄고 감독이 자기 서버를 띄우기를 기다린다.
@@ -333,7 +335,8 @@ Windows 코드는 따로 된 파일(`scripts/install-win.mjs`, `src/win32*.js`, 
 
 포크 main의 최신판으로 올릴 때는 풀 명령 하나면 된다. 받기 → 로컬 수정 검사 → 요청 0 대기·drain → 백업 → 덮기 → 다시 띄우기 → 확인
 순서로 하고, 확인이 실패하면 백업으로 되돌려 다시 띄운다. 맥(launchd + hc 터미널)·Linux(systemd 사용자 서비스) 같은 명령이다.
-`~/.claude`에 깔린 상태줄 자산(`statusline-*.py`·`teamclaude-selector.sh`·`statusline-autoupdate.sh`)도 함께 맞춘다(손으로 고친 파일은 둔다).
+`~/.claude`에 깔린 상태줄 자산(`statusline-*.mjs`·`teamclaude-render.mjs`·`teamclaude-selector.sh`·`statusline-autoupdate.sh`)도 함께 맞춘다(손으로 고친 파일은 둔다.
+옛 파이썬 상태줄이면 Node 파일을 깐 뒤 `settings.json`의 `statusLine.command`만 Node 명령으로 바꾼다).
 
 ```sh
 teamclaude update --dry-run     # 할 일만 보기
@@ -356,7 +359,8 @@ Linux는 launchd 대신 `python3 scripts/install.py --service`가 Codex 풀용 �
 근거와 세부는 [`CLAUDE.md`](CLAUDE.md)(아키텍처)와 [`docs/specs/`](docs/specs/)에 있다. 여기 적은 것은 그 요약이다.
 
 **프로세스.** supervisor가 공개 포트를 잡고 요청을 버퍼링해 loopback 워커로 넘긴다. 워커가 응답 헤더 전에 죽으면
-요청은 새 워커를 기다렸다가 다시 간다. 공개 리스너는 사라지지 않는다.
+`GET`·`HEAD`·`OPTIONS`와 워커에 아직 닿지 않은 요청은 새 워커를 기다렸다가 다시 간다. 워커가 이미 받은 POST는 다시 보내지 않고
+502로 돌려줘 클라이언트가 다시 보내게 한다. 공개 리스너는 사라지지 않는다.
 
 **계정 고르기.**
 - 처음에는 아직 측정 안 된 계정부터 돌려 쿼터를 잰다. active warm-up이 마지막으로 받아들여진 요청 모양으로 1토큰 요청을 보내
@@ -392,10 +396,11 @@ Linux는 launchd 대신 `python3 scripts/install.py --service`가 Codex 풀용 �
 - 계정 쿼터 소진: 그 계정을 `retry-after`(1초~5분)만큼 쉬게 하고 바로 다른 계정으로 보낸다. 모든 계정이 막히면 429를 돌려준다.
 - 소진이 아닌 429: `rateLimitFailovers`만큼 다른 계정을 시도한다. `continuityMode`가 켜져 있으면 프록시 안에서 기다렸다 재시도한다
   (Claude 기본 꺼짐, Codex 기본 켜짐. INSTALL-ALL 운영값은 둘 다 끔).
-- 401: 토큰을 강제로 갱신해 다시 시도하고, 그래도 거절되면 그 계정을 세운다. 같은 요청을 두 계정이 연달아 거절하면 요청 쪽 문제로 보고
-  계정을 세우지 않는다(401 연쇄 방지).
-- 네트워크 오류로 다른 계정에 다시 보내는 것은 `GET`·`HEAD`·`OPTIONS`뿐이다. 업스트림이 이미 받았을 수 있는 POST는 프록시 안에서
-  다시 보내지 않고 재시도 가능한 오류로 돌려줘 클라이언트가 정하게 한다.
+- 401: 토큰을 강제로 갱신해 다시 시도하고, 그래도 거절되면 그 요청에서만 그 계정을 빼고 다른 계정으로 보낸다. 계정을 세우는 판정은
+  다른 계정이 같은 요청을 받아 준 증거로만 한다(아무 계정도 못 받은 요청은 증거가 아니다). 세부는
+  [`docs/specs/2026-09-05-auth-401-cascade-guard.md`](docs/specs/2026-09-05-auth-401-cascade-guard.md).
+- 네트워크 오류·5xx·첫 이벤트 전 스트림 끊김으로 다른 계정에 다시 보내는 것은 `GET`·`HEAD`·`OPTIONS`뿐이다. 업스트림이 이미 받았을 수 있는
+  POST(Claude Code의 모든 `/v1/messages`)는 프록시 안에서 다시 보내지 않고 재시도 가능한 오류(502·529·5xx 그대로)로 돌려줘 클라이언트가 정하게 한다.
 - `modelFallbacks`를 설정하면 풀 전체가 그 모델 한도에 막혔을 때 정해 둔 다음 모델로 바꿔 보낸다.
 
 **스트림 복구(Claude 풀).** SSE는 완전한 이벤트 단위로만 전달해 클라이언트가 반쪽 JSON을 받지 않게 한다. 스트림이 끝 이벤트 없이
@@ -435,7 +440,7 @@ Linux는 launchd 대신 `python3 scripts/install.py --service`가 Codex 풀용 �
 - 사용량은 계정별 `GetCurrentPeriodUsage`·`GetPlanInfo`를 시작 때, 10분마다, 추론 뒤(2분 넘게 묵었으면), `reload` 때 읽는다. 표시만 하고
   계정을 빼지는 않는다(Cursor는 포함 사용량을 넘어도 계속 쓴다).
 - 응답 바이트가 클라이언트에 가기 전에 HTTP 429나 스트림 끝 오류 `resource_exhausted`가 오면 그 계정을 5분(또는 `retry-after`) 쉬게 하고
-  받아 둔 요청 바이트를 다른 계정으로 다시 보낸다. `unauthenticated`(401)면 그 계정을 세우고 넘기되, 같은 요청을 두 계정이 거절하면 요청 쪽 문제로 보고 세운 것을 되돌린다. 한 요청이 소진으로 넘기는 횟수는 `rateLimitFailovers`(최소 1)까지다. 남은 계정이 없으면 업스트림 응답을
+  받아 둔 요청 바이트를 다른 계정으로 다시 보낸다. `unauthenticated`(401)면 다른 계정으로 넘기고, 계정을 세우는 판정은 위 401과 같은 증거 규칙이다. 한 요청이 소진으로 넘기는 횟수는 `rateLimitFailovers`(최소 1)까지다. 남은 계정이 없으면 업스트림 응답을
   그대로 준다. 실제 한도 소진 응답 모양은 아직 못 봤다(방어적 설계).
 - 대화(`x-blob-encryption-key`, 대화마다 하나)는 그 계정이 못 쓸 때까지 같은 계정에 남는다.
 - **OpenAI 호환 주소** `http://127.0.0.1:3460/v1`(`GET /models`, `POST /chat/completions`, 루프백은 키 없이, teamgrok `3459/v1`과 같은 꼴).
@@ -452,17 +457,39 @@ Linux는 launchd 대신 `python3 scripts/install.py --service`가 Codex 풀용 �
   종량 과금 한도 관리, 토큰 갱신.
 
 **BYOK(선택).** `byok` 설정을 넣었을 때만 `/byok/v1/…` 경로로 외부 "자기 키" 클라이언트를 받는다. Claude Code가 쓰는 `/v1/…`
-요청은 바이트 그대로다. 세부와 위험은 [원본 README 사본](docs/reference/upstream-README.md)의 BYOK 절.
+요청은 바이트 그대로다. 키 경계와 위험은 [`CLAUDE.md`](CLAUDE.md)의 BYOK 절.
+`byok.allowLocalWithoutKey: true`면 루프백 프로세스가 키 없이 `POST /byok/v1/messages`를 쓴다(감독이 저장된 키를 채운다).
 원격(`tailscale serve`, 폰에서 AI 연결)으로 `/byok`를 쓰려면 이 기계 BYOK가 켜져 있어야 한다 — 원격 토큰을 통과한 요청에 BYOK 키를 넣어 주고, 꺼져 있으면 409 `byok_off`(INSTALL-ALL §9-2).
 
-설정 키 전체 목록은 [원본 README 사본의 Configuration 절](docs/reference/upstream-README.md#configuration),
-이 포크의 운영값은 INSTALL-ALL §3.
+설정 키 전체 목록은 [원본 README 사본의 Configuration 절](docs/reference/upstream-README.md#configuration)과 [`config.example.json`](config.example.json),
+이 포크의 운영값은 INSTALL-ALL §3. 코드는 읽지만 위 둘에 없는 운영 키와 환경 변수는 아래 표다(설정 키는 `<풀> restart` 뒤에 반영된다).
+
+| 이름 | 기본값 | 뜻 |
+|---|---|---|
+| `maxBufferedResponseBytes` | 256 MiB | 진행 중인 모든 응답이 함께 쓰는 버퍼 예산(응답 하나는 `maxResponseBytes`) |
+| `workerReadyTimeoutMs` | 30000 | 워커가 뜨거나 바뀌는 동안 감독이 요청을 붙들고 기다리는 한도 |
+| `workerHealthIntervalMs` · `workerHealthTimeoutMs` · `workerHealthFailureThreshold` | 5000 · 5000 · 3 | 감독의 워커 건강 확인 주기·한도·연속 실패 수(넘으면 IPC로 한 번 더 확인한 뒤 워커를 바꾼다) |
+| `workerRecycleGraceMs` | 5000 | 바꿀 워커에 SIGTERM 뒤 SIGKILL까지 주는 시간 |
+| `deploymentDrainLeaseMs` | 15000 | 배포 drain(`update`·`stop`·`restart`가 거는 「새 요청 받지 않음」)이 풀어 주지 않아도 저절로 풀리는 시간 |
+| `subscriptionRecheckIntervalMs` | 900000 | 조직 접근 403·`auth-revoked`로 세운 Claude 계정을 다시 확인하는 주기(`0`이면 자동 확인 끔, R은 그대로) |
+| `continuityJitterMs` | 500 | continuity 대기에 더하는 무작위 지연 |
+| `oauthUsageUrl` | `https://api.anthropic.com/api/oauth/usage` | Claude OAuth 사용량 보고 주소(`false`면 안 부름, 업스트림이 api.anthropic.com이 아니면 기본 없음) |
+| `codexUsageRefresh` · `agyQuotaRefresh` | 켜짐 | Codex `wham/usage`·agy 쿼터 요약 조회(`false`면 끔) |
+| `TEAMPROXY_UPDATE_URL` (환경) | 이 포크 GitHub 주소 | `update`가 받는 저장소. 클론은 `~/src/teamproxy`가 이 포크면 거기, 아니면 `${XDG_CACHE_HOME:-~/.cache}/teamproxy-update` |
+| `TEAMCODEX_CAPACITY_COOLDOWN_MS` (환경) | 600000 | Codex 용량 거절(`server_is_overloaded`) 뒤 그 계정·모델을 식히는 시간 |
+| `TEAMCLAUDE_OVERLOAD_RETRIES` · `TEAMCLAUDE_OVERLOAD_BACKOFF_BASE_MS` · `…_CAP_MS` (환경) | 6 · 1000 · 10000 | 프록시 안에서 일시 429·과부하(재전송해도 되는 요청의 5xx)를 다시 시도할 때 마감 없는 방식(`continuityMaxWaitMs: 0`)의 횟수와 지수 대기(횟수 `0`이면 끔) |
+| `TEAMCLAUDE_STATUS_PROBE_TIMEOUT_MS` (환경) | 1500 | CLI가 실행 중인 서버를 찾을 때 `/teamclaude/status` 한 번의 한도(250~30000) |
+| `TEAMCODEX_CODEX_ROUTER_URL` · `TEAMCODEX_ROUTER_KEY` (환경) | 없음 | `teamcodex run` 앞에 로컬 codex-router를 둘 때(설정 `codexRouter`와 같음) 주소와 호출 키 |
+| `TEAMAGY_SECURITY_BIN` (환경) | macOS `security` | `teamagy import`가 키체인을 읽는 프로그램(다른 OS에서 시험용) |
+| `GROK_HOME` (환경) | `~/.grok` | grok 로그인(`auth.json`)과 바이너리(`bin/grok`)를 찾는 곳 |
+| `TEAMPROXY_APP_HEALTH_WAIT` (환경) | 15 | `install-app.mjs`가 새 서버의 응답을 기다리는 초 |
 
 ## 문서
 
 | 문서 | 내용 |
 |---|---|
-| [`docs/install/INSTALL-ALL.md`](docs/install/INSTALL-ALL.md) | 새 머신에 네 풀과 상태줄 전부 설치(정본) |
+| [`docs/install/INSTALL-ALL.md`](docs/install/INSTALL-ALL.md) | 새 머신에 다섯 풀과 상태줄 전부 설치(정본) |
+| [`docs/install/INSTALL-WINDOWS.md`](docs/install/INSTALL-WINDOWS.md) | Windows PC 설치기(`scripts/install-win.mjs`)와 작업 스케줄러 |
 | [`docs/install/APP-INSTALL.md`](docs/install/APP-INSTALL.md) | 앱용 비대화형 설치(`install-app.mjs --app --json`, Node만 필요), 묶음, `proxy.host` |
 | [`docs/install/HUD.md`](docs/install/HUD.md) | 하단 줄 상세, 에이전트용 `teamcodex run -- exec`, OmO 연결 |
 | [`docs/install/SETUP.md`](docs/install/SETUP.md) | Codex 프록시 준비, Linux systemd, macOS 자동 시작 |
@@ -480,7 +507,7 @@ node src/index.js <명령>                                # 빌드 없이 소스
 TEAMCLAUDE_CONFIG=./config.json node src/index.js server  # 임시 설정으로(config.json은 gitignore)
 npm test                                               # node --test, test/*.test.js(하단 줄·상태줄 그리기 test/hud-*.test.js 포함)
 npm run test:hud                                       # 실행기 수명(Python, 가짜 hc·herdr-app) + statusline/test_install.sh
-npm run lint                                           # eslint
+npm run lint                                           # npx --yes eslint@10.15.0 . (고정 판, devDependency 없음)
 bash .claude/herdr-verify.sh                           # 착지 검사(hc-lane land가 부름): lint + npm test + test:hud
 ```
 
@@ -490,7 +517,7 @@ bash .claude/herdr-verify.sh                           # 착지 검사(hc-lane l
 지킬 것:
 
 - 런타임 의존성 0. `dependencies`에 아무것도 넣지 않는다.
-- ES 모듈, Node 18+. 새 전역(타이머, `crypto` 같은 Web API)을 쓰면 `eslint.config.js`의 `globals`에 더한다.
+- ES 모듈, Node 20.19+(`engines`, CI가 하한 판도 돌린다). 새 전역(타이머, `crypto` 같은 Web API)을 쓰면 `eslint.config.js`의 `globals`에 더한다.
 - 설정 파일은 서버, 대시보드, 외부 CLI가 함께 쓴다. 쓰기 전에 항상 디스크를 다시 읽고(`atomicConfigUpdate`),
   계정은 `accountUuid` 다음 `name`으로 맞춘다. 자세한 규칙은 `CLAUDE.md`.
 - 문서 예시에 계정 주소, 토큰, 프록시 키를 넣지 않는다.
