@@ -1,20 +1,30 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { buildCmuxEnv } from '../src/codex-session.js';
+import { isCodexSessionId } from '../src/codex-session.js';
 
-test('cmux checkpoint lookup does not inherit direct Codex credentials', () => {
-  const env = buildCmuxEnv({
-    PATH: '/usr/bin',
-    CMUX_WORKSPACE_ID: 'workspace',
-    OPENAI_API_KEY: 'value',
-    CODEX_API_KEY: 'value',
-    CODEX_ACCESS_TOKEN: 'value',
-    TEAMCLAUDE_CODEX_PROXY_TOKEN: 'value',
-  });
-
-  assert.deepEqual(env, {
-    PATH: '/usr/bin',
-    CMUX_WORKSPACE_ID: 'workspace',
-  });
+test('isCodexSessionId accepts only an exact UUID', () => {
+  for (const value of [
+    '01900000-0000-7000-8000-000000000001',
+    '01900000-0000-7000-8000-00000000000A',
+    'c0ffee00-1234-4abc-9def-0123456789ab',
+  ]) {
+    assert.equal(isCodexSessionId(value), true, value);
+  }
+  for (const value of [
+    '',
+    'not-a-codex-session-id',
+    '01900000-0000-7000-8000-00000000000',
+    ' 01900000-0000-7000-8000-000000000001',
+    '01900000-0000-7000-8000-000000000001\n',
+    '01900000-0000-0000-8000-000000000001',
+    '01900000-0000-7000-c000-000000000001',
+    '--last',
+    null,
+    undefined,
+    42,
+    { id: '01900000-0000-7000-8000-000000000001' },
+  ]) {
+    assert.equal(isCodexSessionId(value), false, String(value));
+  }
 });
