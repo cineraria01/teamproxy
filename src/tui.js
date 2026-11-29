@@ -264,7 +264,9 @@ export function applyTuiAccountMutation(diskConfig, snapshot, accountManager, mu
 // ── TUI class ────────────────────────────────────────────────
 
 export class TUI {
-  constructor({ accountManager, config, saveConfig, syncAccounts, refreshQuota, reauthenticate, onQuit }) {
+  constructor({ accountManager, config, saveConfig, syncAccounts, refreshQuota, reauthenticate, onQuit, eventLog }) {
+    // optional: the events log (<config>.events.log) for lines the TUI says itself (key actions, R results)
+    this.eventLog = eventLog || null;
     this.am = accountManager;
     this.config = config;
     this.saveConfig = saveConfig;
@@ -311,8 +313,9 @@ export class TUI {
     // Redirect console to activity log
     this._origLog = console.log;
     this._origErr = console.error;
-    console.log = (...a) => this._addLog(a.join(' '));
-    console.error = (...a) => this._addLog(a.join(' '));
+    // { file: false }: the console is teed into the events log already (index.js tees it again after start()).
+    console.log = (...a) => this._addLog(a.join(' '), { file: false });
+    console.error = (...a) => this._addLog(a.join(' '), { file: false });
 
     this.render();
     this.timer = setInterval(() => {
@@ -350,10 +353,11 @@ export class TUI {
     this.active.delete(id);
     const dur = r ? ((Date.now() - r.started) / 1000).toFixed(1) : '?';
     const acct = info.account || r?.account || '?';
-    this._addLog(`${info.method} ${info.path} → ${acct} (${info.status}, ${dur}s)`);
+    this._addLog(`${info.method} ${info.path} → ${acct} (${info.status}, ${dur}s)`, { file: false }); // per request: pane only
   }
 
-  _addLog(msg) {
+  _addLog(msg, { file = true } = {}) {
+    if (file) this.eventLog?.(msg);
     // One row per entry: a multi-line message (an HTML error body) would push the frame up.
     msg = msg.replace(/^\[TeamClaude\]\s*/, '').replace(/[\r\n\t]+/g, ' ');
     this.log.unshift({ t: timestamp(), msg });

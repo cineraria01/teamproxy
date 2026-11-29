@@ -424,6 +424,10 @@ async function serverCommand() {
 
 async function superviseServerCommand() {
   const config = await loadOrCreateConfig();
+  // Activity log `<config>.events.log`: this supervisor's lines — a refused start (unsafe config, port
+  // already served: what a restart loop prints every time) included — the signal that stops it, its exit.
+  const supervisorEvent = teeConsoleToEventLog('supervisor');
+  process.on('exit', code => supervisorEvent(`[TeamClaude] Supervisor exit ${code}`));
   try {
     assertSafeProxyConfig(config);
   } catch (err) {
@@ -446,10 +450,7 @@ async function superviseServerCommand() {
     process.exitCode = 1;
     return;
   }
-  // Activity log `<config>.events.log`: this supervisor's lines, the signal that stops it and how it exits.
-  const supervisorEvent = teeConsoleToEventLog('supervisor');
   supervisorEvent(`[TeamClaude] Supervisor started (port ${port})`);
-  process.on('exit', code => supervisorEvent(`[TeamClaude] Supervisor exit ${code}`));
 
   let maxPublicRequests = publicRequestCapacity(config);
   const maxRequestBytes = Number.isFinite(config.maxRequestBytes) && config.maxRequestBytes > 0
@@ -1889,6 +1890,7 @@ async function proxyWorkerCommand() {
   if (useTUI) {
     tui = new TUI({
       accountManager, config,
+      eventLog: line => workerEvent(`[TUI] ${line}`), // key actions and R results the TUI says itself
       saveConfig: (snapshot, mutation) => atomicConfigUpdate(diskConfig => {
         applyTuiAccountMutation(diskConfig, snapshot, accountManager, mutation);
       }),

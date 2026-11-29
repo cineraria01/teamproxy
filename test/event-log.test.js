@@ -142,7 +142,10 @@ test('a headless server writes supervisor and worker lines, the signal that stop
     proxy: { port, host: '127.0.0.1', apiKey: 'test-proxy-key-0123456789abcdef' },
     tokenRefreshIntervalMs: 0, warmupIntervalMs: 0,
     grokUpstream: 'http://127.0.0.1:9', grokTokenUrl: 'http://127.0.0.1:9/token',
-    accounts: [{ name: 'a', provider: 'grok', type: 'oauth', accessToken: 'at-a', refreshToken: 'rt-a', expiresAt: later }],
+    accounts: [
+      { name: 'a', provider: 'grok', type: 'oauth', accessToken: 'at-a', refreshToken: 'rt-a', expiresAt: later },
+      { name: 'b', provider: 'grok', type: 'oauth', accessToken: 'at-b', refreshToken: 'rt-b', expiresAt: later, priority: 0 },
+    ],
   }));
   const env = { ...process.env, HOME: dir, TEAMCLAUDE_PROVIDER: 'grok', TEAMCLAUDE_CONFIG: configPath };
   delete env.TEAMCLAUDE_SESSION_SUPERVISED;
@@ -151,19 +154,50 @@ test('a headless server writes supervisor and worker lines, the signal that stop
   child.stdout.on('data', c => { output += c; });
   child.stderr.on('data', c => { output += c; });
   const log = join(dir, 'teamgrok.events.log');
+  let current = null;
+  let second = null;
   try {
     for (let i = 0; i < 100 && !(await readFile(log, 'utf8').catch(() => '')).includes('Port:'); i++) {
       await new Promise(resolve => setTimeout(resolve, 100));
     }
+    // The start-up priority wiring (reevalIntervalMs 0 pool): the configured priority account serves first.
+    const status = await fetch(`http://127.0.0.1:${port}/teamclaude/status`, {
+      headers: { 'x-api-key': 'test-proxy-key-0123456789abcdef', 'x-teamcodex-status-identity': '1' },
+    }).then(r => r.json());
+    current = status.currentAccount;
+    // A second `server` on the taken port is refused — the line a restart loop prints every time.
+    second = await new Promise(resolve => {
+      const again = spawn(process.execPath, [ENTRY, 'grok', 'server'], { env, stdio: 'ignore' });
+      again.on('close', resolve);
+    });
   } finally {
     child.kill('SIGTERM');
     await new Promise(resolve => child.on('close', resolve));
   }
+  assert.equal(current, 'b', 'start-up priority: b (priority 0) serves first, not account 0');
+  assert.equal(second, 1);
   const text = await readFile(log, 'utf8');
+  assert.match(text, / supervisor\[\d+\] \[teamgrok\] A server is already running on port \d+/);
+  assert.match(text, / supervisor\[\d+\] .*Supervisor exit 1/);
   assert.match(text, / worker\[\d+\] .*Port: +\d+/, output);
   assert.doesNotMatch(text, /\] $/m, 'blank banner lines are not logged');
   assert.match(text, / supervisor\[\d+\] .*received SIGTERM/);
   assert.match(text, / supervisor\[\d+\] .*exit 0/);
   assert.ok(!text.includes('at-a') && !text.includes('rt-a') && !text.includes('test-proxy-key'), 'no credential in the log');
   assert.equal((await stat(log)).mode & 0o777, 0o600);
+});
+
+test('a supervisor that refuses an unsafe config leaves the refusal and its exit in the log', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'tc-events-'));
+  const configPath = join(dir, 'teamgrok.json');
+  await writeFile(configPath, JSON.stringify({ provider: 'grok', proxy: { port: await freePort() }, accounts: [] }));
+  const env = { ...process.env, HOME: dir, TEAMCLAUDE_PROVIDER: 'grok', TEAMCLAUDE_CONFIG: configPath };
+  delete env.TEAMCLAUDE_SESSION_SUPERVISED;
+  const code = await new Promise(resolve => {
+    spawn(process.execPath, [ENTRY, 'grok', 'server'], { env, stdio: 'ignore' }).on('close', resolve);
+  });
+  assert.equal(code, 1);
+  const text = await readFile(join(dir, 'teamgrok.events.log'), 'utf8');
+  assert.match(text, / supervisor\[\d+\] \[teamgrok\] Server startup requires a non-empty proxy\.apiKey/);
+  assert.match(text, / supervisor\[\d+\] .*Supervisor exit 1/);
 });

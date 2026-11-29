@@ -423,6 +423,18 @@ test('a partial refresh is reported honestly as M/N, not a blanket success', asy
     'partial result surfaced with the failed/skipped remainder called out');
 });
 
+test('the TUI\'s own activity lines reach the events log; console lines (teed already) and per-request lines do not twice', () => {
+  const { tui } = makeTUI(['a0']);
+  const written = [];
+  tui.eventLog = line => written.push(line);
+  tui._addLog('Disabled "a0"');                                   // a key action, said by the TUI itself
+  tui._addLog('[TeamClaude] Switched to account "a0"', { file: false }); // what the console redirect passes
+  tui.onRequestStart(1, { method: 'POST', path: '/v1/messages' });
+  tui.onRequestEnd(1, { method: 'POST', path: '/v1/messages', status: 200, account: 'a0' });
+  assert.deepEqual(written, ['Disabled "a0"']);
+  assert.equal(tui.log.length, 3, 'every line still shows in the pane');
+});
+
 test('a partial refresh names each account it could not measure, and why', async () => {
   const { tui } = makeTUI(['a0']);
   tui.refreshQuota = async () => ({
