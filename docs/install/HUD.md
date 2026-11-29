@@ -98,7 +98,9 @@ Herdr `+` 메뉴의 Codex·Grok·Antigravity·Cursor(`cursor-agent`)도 이 함�
 
 - `Ses`(5시간 창): 프록시가 「이 계정엔 5시간 창이 없다」고 말한 계정(Ultra, `sessionWindowStated: false`)은 빈칸, 모든 계정이
   그렇다면 FLEET 줄과 계정 줄 모두에서 칸을 뺍니다(예전에는 `Ses none`). 아직 재지 않은 계정은 없는 것으로 치지 않아 `-`로
-  그리고 칸도 남습니다. FLEET의 `Ses`는 창이 있는 계정들의 평균입니다.
+  그리고 칸도 남습니다. FLEET의 `Ses`는 창이 있는 계정들의 평균입니다. 원격 풀 클라이언트 모드(`teamclaude remote use`)에서는
+  원격 `/teamproxy/status`의 계정 칸 `fiveHourWindow`(`status --json`과 같은 뜻: `false` 없음·`true` 있음·`null` 모름)로 같은 규칙이
+  먹습니다. 그 칸이 없는 옛 풀을 읽으면 모르는 것으로 쳐 `-`를 그립니다.
 - `End`(종료·갱신일): 날짜를 아는 계정이 하나도 없으면 칸을 빼고, 섞이면 모르는 계정 자리는 빈칸입니다(예전에는 `-`).
 - 요금제 칸: 폭이 실제로 그리는 글(요금제 이름, FLEET의 `x6`·`x3 +1 off`) 가운데 가장 넓은 것에 맞습니다. 둘 다 없으면 칸이 없습니다.
 - `Wk`·`Fbl`은 늘 그립니다. 거기의 `-`는 「아직 안 쟀다」는 뜻이고 몇 분 안에 숫자로 바뀝니다.

@@ -589,6 +589,8 @@ export function fromRemote(data) {
       const gauge = a[field];
       if (gauge && typeof gauge === 'object' && isNum(gauge.pct)) { q[key] = gauge.pct / 100; q[`${key}Reset`] = gauge.resetsAt ?? null; }
     }
+    // An older pool sends no fiveHourWindow: unknown, so the Ses column stays.
+    if (typeof a.fiveHourWindow === 'boolean') q.sessionWindowStated = a.fiveHourWindow;
     return {
       name: a.name ?? null, enabled: a.enabled !== false, priority: a.priority ?? null, order: a.order ?? null, rank: a.rank ?? null,
       usable: typeof a.usable === 'boolean' ? a.usable : !['limit', 'wait', 'cool'].includes(a.state),

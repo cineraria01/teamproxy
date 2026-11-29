@@ -90,3 +90,23 @@ test('model routes ride client mode: fromRemote keeps them', () => {
   };
   assert.deepEqual(fromRemote(remote).modelRoutes, remote.modelRoutes);
 });
+
+test('client mode: fiveHourWindow false on every account drops the Ses column; an unmeasured one or an old proxy keeps it', () => {
+  const account = (n, extra) => ({ n, name: `lt-${n}`, active: n === 1, state: 'ready', usable: true,
+    session: null, weekly: { pct: 10 * n, resetsAt: null }, fable: null, end: null, ...extra });
+  const draw = accounts => claudeStatusText({}, normalize(fromRemote({ pool: 'claude', accounts })),
+    { now: NOW, env: colorEnv(false) }).split('\n');
+  const allUltra = draw([1, 2, 3, 4, 5, 6].map(n => account(n, { fiveHourWindow: false })));
+  assert.equal(allUltra.length, 7);
+  assert.ok(allUltra.every(row => !row.includes('Ses')), allUltra.join('\n'));
+  // One account not measured yet (null): the column stays, that row draws Ses [ - ].
+  const mixed = draw([account(1, { fiveHourWindow: false }), account(2, { fiveHourWindow: null })]);
+  assert.equal(mixed.filter(row => row.includes('Ses [')).length, 2, mixed.join('\n'));
+  // An old proxy sends no fiveHourWindow: the same table as before, every row keeps Ses [ - ].
+  const old = draw([account(1), account(2)]);
+  assert.equal(old.filter(row => row.includes('Ses [')).length, 3, old.join('\n'));
+  assert.equal('sessionWindowStated' in fromRemote({ pool: 'claude', accounts: [account(1)] }).accounts[0].quota, false);
+  // true rides along too (the same value app JSON carries).
+  assert.equal(fromRemote({ pool: 'claude', accounts: [account(1, { fiveHourWindow: true })] }).accounts[0].quota
+    .sessionWindowStated, true);
+});

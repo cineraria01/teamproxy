@@ -172,6 +172,7 @@ test('status JSON: claude has every cell, other pools null where the footer has 
   assert.deepEqual(a1, {
     n: 1, name: 'a1', tag: 'pro', enabled: true, active: true, priority: 1, order: null, rank: null, state: 'busy', usable: true,
     session: { pct: 0, resetsAt: '2026-11-13T01:00:00.000Z' },
+    fiveHourWindow: null,
     weekly: { pct: 90, resetsAt: '2026-11-15T00:00:00.000Z' },
     fable: { pct: 38, resetsAt: '2026-11-14T00:00:00.000Z' },
     thirdParty: null,
@@ -200,6 +201,19 @@ test('status JSON: claude has every cell, other pools null where the footer has 
   // Ultra: the proxy stated there is no 5-hour window.
   assert.equal(buildTeamproxyStatus(snapshot({ ...quota, sessionWindowStated: false }), { pool: 'claude', now: NOW })
     .accounts[0].session, null);
+});
+
+test('status JSON: fiveHourWindow tells "no 5-hour window" (false) from "not measured" (null), as app JSON does', () => {
+  const rows = buildTeamproxyStatus({
+    currentAccount: 'none',
+    accounts: [
+      { name: 'ultra', quota: { unified7d: 0.3, sessionWindowStated: false } },
+      { name: 'unmeasured', quota: {} },
+      { name: 'max', quota: { unified5h: 0.2, unified7d: 0.3, sessionWindowStated: true } },
+    ],
+  }, { pool: 'claude', now: NOW }).accounts;
+  assert.deepEqual(rows.map(r => [r.name, r.session && r.session.pct, r.fiveHourWindow]),
+    [['ultra', null, false], ['unmeasured', null, null], ['max', 20, true]]);
 });
 
 test('accountState matches the footer states', () => {
@@ -305,7 +319,7 @@ test('remote on: token + allowed login, 401 slows down, local-only routes stay l
   assert.equal(status.pool, 'claude');
   assert.deepEqual(status.accounts.map(a => [a.n, a.name, a.enabled]), [[1, 'account-a', true], [2, 'account-b', true]]);
   assert.deepEqual(Object.keys(status.accounts[0]),
-    ['n', 'name', 'tag', 'enabled', 'active', 'priority', 'order', 'rank', 'state', 'usable', 'session', 'weekly', 'fable', 'thirdParty', 'end', 'stale']);
+    ['n', 'name', 'tag', 'enabled', 'active', 'priority', 'order', 'rank', 'state', 'usable', 'session', 'fiveHourWindow', 'weekly', 'fable', 'thirdParty', 'end', 'stale']);
   const bearer = await request(port, '/teamproxy/status', { headers: serve({ authorization: `Bearer ${TOKEN}` }) });
   assert.equal(bearer.status, 200);
 

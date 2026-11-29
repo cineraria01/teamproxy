@@ -148,6 +148,8 @@ export function buildTeamproxyStatus(snapshot, { pool, version = null, now = Dat
       usable: a.usable !== false,
       // grok's rate-limit meter and cursor's included usage ride the footer's first bar too.
       session: q.sessionWindowStated === false ? null : gauge(q.unified5h, q.unified5hReset),
+      // app JSON's fiveHourWindow: false = the proxy saw no 5-hour window, true = it has one, null = unknown.
+      fiveHourWindow: typeof q.sessionWindowStated === 'boolean' ? q.sessionWindowStated : null,
       weekly: pool === 'grok' || pool === 'cursor' ? null : gauge(q.unified7d, q.unified7dReset),
       fable: fable ? gauge(fable.utilization, fable.reset) : null,
       thirdParty: third ? gauge(third.utilization, third.reset) : null,
