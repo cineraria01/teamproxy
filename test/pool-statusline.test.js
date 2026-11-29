@@ -118,6 +118,10 @@ function runCommand(args, { input = '{}', env = {} } = {}) {
   });
 }
 
+/** What `<pool> run` hands the CLI (buildGrokRunEnv / buildCursorRunEnv), which its status line inherits. */
+const via = (pool, port) => (pool === 'grok' ? { GROK_CLI_CHAT_PROXY_BASE_URL: `http://127.0.0.1:${port}/v1` }
+  : { CURSOR_API_ENDPOINT: `http://localhost:${port}` });
+
 function poolConfig(dir, pool, port, extra = {}) {
   const path = join(dir, `team${pool}.json`);
   fs.writeFileSync(path, JSON.stringify({ provider: pool, proxy: { port }, accounts: [] , ...extra }));
@@ -140,10 +144,12 @@ test('command mode: the table at the width the CLI says, nothing under the foote
     assert.equal(hidden.out, '');
     // cursor gives render_width_chars, grok COLUMNS with five lines at most.
     const cursorConfig = poolConfig(dir, 'cursor', proxy.port);
-    const cursor = await runCommand(['--pool', 'cursor', '--config', cursorConfig], { input: JSON.stringify({ render_width_chars: 70 }) });
+    const cursor = await runCommand(['--pool', 'cursor', '--config', cursorConfig], { input: JSON.stringify({ render_width_chars: 70 }), env: via('cursor', proxy.port) });
+    assert.match(cursor.out.replace(ANSI, ''), /^TeamCursor \| 6 accounts/);
     for (const line of cursor.out.trimEnd().split('\n')) assert.ok(visibleLen(line) <= 70, line);
     const grokConfig = poolConfig(dir, 'grok', proxy.port);
-    const grok = await runCommand(['--pool', 'grok', '--config', grokConfig], { env: { COLUMNS: '100' } });
+    const grok = await runCommand(['--pool', 'grok', '--config', grokConfig], { env: { COLUMNS: '100', ...via('grok', proxy.port) } });
+    assert.match(grok.out, /^TeamGrok 6 \|/);
     assert.ok(grok.out.trimEnd().split('\n').length <= 5);
     for (const line of grok.out.trimEnd().split('\n')) assert.ok(visibleLen(line) <= 100, line);
   } finally { await proxy.close(); }
@@ -155,9 +161,9 @@ test('command mode: proxy down → exit 0 within 1.5 s and nothing printed', asy
   const silent = http.createServer(() => {});
   await new Promise(resolve => silent.listen(0, '127.0.0.1', resolve));
   try {
-    for (const port of [1, silent.address().port]) {
-      const config = poolConfig(dir, 'grok', port === 1 ? 65000 : port);
-      const run = await runCommand(['--pool', 'grok', '--config', config]);
+    for (const port of [65000, silent.address().port]) {
+      const config = poolConfig(dir, 'grok', port);
+      const run = await runCommand(['--pool', 'grok', '--config', config], { env: via('grok', port) });
       assert.equal(run.code, 0);
       assert.equal(run.out, '');
       assert.ok(run.ms < 1500, `${run.ms} ms`);
@@ -172,29 +178,52 @@ test('command mode: the original command prints first; failing or hanging it doe
     const config = poolConfig(dir, 'grok', proxy.port);
     const state = `${config}${sl.STATE_SUFFIX}`;
     const write = previous => fs.writeFileSync(state, JSON.stringify({ file: join(dir, 'config.toml'), command: 'x', previous }));
+    const env = { COLUMNS: '120', ...via('grok', proxy.port) };
     // It reads the same stdin.
     write(`sh -c 'read line; echo "mine $line"'`);
-    const first = await runCommand(['--pool', 'grok', '--config', config], { input: '{"a":1}\n', env: { COLUMNS: '120' } });
+    const first = await runCommand(['--pool', 'grok', '--config', config], { input: '{"a":1}\n', env });
     const lines = first.out.trimEnd().split('\n');
     assert.equal(lines[0], 'mine {"a":1}');
     assert.match(lines[1], /^TeamGrok 6 \|/);
     assert.ok(lines.length <= 5, 'the original line counts toward grok\'s five');
     write('exit 3');
-    const failing = await runCommand(['--pool', 'grok', '--config', config], { env: { COLUMNS: '120' } });
+    const failing = await runCommand(['--pool', 'grok', '--config', config], { env });
     assert.equal(failing.code, 0);
     assert.match(failing.out, /^TeamGrok 6 \|/);
     write('sleep 5; echo late');
-    const hanging = await runCommand(['--pool', 'grok', '--config', config], { env: { COLUMNS: '120' } });
+    const hanging = await runCommand(['--pool', 'grok', '--config', config], { env });
     assert.equal(hanging.code, 0);
     assert.match(hanging.out, /^TeamGrok 6 \|/);
     assert.doesNotMatch(hanging.out, /late/);
     assert.ok(hanging.ms < 1500, `${hanging.ms} ms`);
     // Our own command saved as the original never runs again (and a nested copy prints nothing).
     write(`'${process.execPath}' '${SCRIPT}' --pool grok --config '${config}'`);
-    const self = await runCommand(['--pool', 'grok', '--config', config], { env: { COLUMNS: '120' } });
+    const self = await runCommand(['--pool', 'grok', '--config', config], { env });
     assert.equal(self.out.match(/TeamGrok 6/g).length, 1);
-    const nested = await runCommand(['--pool', 'grok', '--config', config], { env: { TEAMCLAUDE_STATUSLINE_WRAPPED: '1' } });
+    const nested = await runCommand(['--pool', 'grok', '--config', config], { env: { ...env, TEAMCLAUDE_STATUSLINE_WRAPPED: '1' } });
     assert.equal(nested.out, '');
+  } finally { await proxy.close(); }
+});
+
+test('command mode: a grok / cursor-agent session not through this pool gets no table, the earlier line still shows', async () => {
+  // The install lives in the user's own settings, so plain `grok` / `cursor-agent` runs call it too.
+  const proxy = await fakeProxy(statusOf('grok', 6));
+  const dir = tmp();
+  try {
+    for (const pool of ['grok', 'cursor']) {
+      const config = poolConfig(dir, pool, proxy.port);
+      fs.writeFileSync(`${config}${sl.STATE_SUFFIX}`, JSON.stringify({ previous: 'echo mine' }));
+      const cases = [{}, via(pool, proxy.port + 1), pool === 'grok' ? { GROK_CLI_CHAT_PROXY_BASE_URL: 'https://cli-chat-proxy.grok.com/v1' }
+        : { CURSOR_API_ENDPOINT: 'https://api2.cursor.sh' }, pool === 'grok' ? { GROK_CLI_CHAT_PROXY_BASE_URL: 'not a url' } : { CURSOR_API_ENDPOINT: '' }];
+      for (const env of cases) {
+        const run = await runCommand(['--pool', pool, '--config', config], { env: pool === 'cursor' ? { ...env } : { COLUMNS: '120', ...env } });
+        assert.equal(run.code, 0);
+        // cursor runs the earlier one without a shell: `echo mine` is still one program and its argument.
+        assert.equal(run.out, 'mine\n', `${pool} ${JSON.stringify(env)}`);
+      }
+      const through = await runCommand(['--pool', pool, '--config', config], { env: via(pool, proxy.port) });
+      assert.match(through.out.replace(ANSI, ''), /^mine\nTeam/);
+    }
   } finally { await proxy.close(); }
 });
 
@@ -207,8 +236,9 @@ test('command mode: cursor runs the original without a shell, split as cursor-ag
   try {
     const config = poolConfig(dir, 'cursor', proxy.port);
     fs.writeFileSync(`${config}${sl.STATE_SUFFIX}`, JSON.stringify({ previous: `${process.execPath} -e "process.stdout.write('one two')"` }));
-    const run = await runCommand(['--pool', 'cursor', '--config', config], { input: '{"render_width_chars":120}' });
+    const run = await runCommand(['--pool', 'cursor', '--config', config], { input: '{"render_width_chars":120}', env: via('cursor', proxy.port) });
     assert.equal(run.out.split('\n')[0], 'one two');
+    assert.match(run.out.replace(ANSI, '').split('\n')[1], /^TeamCursor/);
   } finally { await proxy.close(); }
 });
 
@@ -245,6 +275,9 @@ function mcpSession({ port, width = 120 } = {}) {
   return { send, reply, replies, close, child };
 }
 
+// The shape Codex 0.172.0 sent (measured 2026-11-29), plus two GUESSED fields it did not send: `reasoning_effort`
+// (absent there) and `usage.context.percent_remaining` (`context` was `{}` before the first turn). They pin how
+// codexModelLine reads such fields if Codex adds them; the real names are to be measured after a turn.
 const SNAPSHOT = {
   'com.openai/codex-statusline-state': {
     account: { rate_limits: [] }, app: { cli_version: '0.172.0', display_mode: 'default' },
@@ -593,6 +626,55 @@ test('cursor install: no statusLine yet → one key added in front, the rest byt
   assert.equal(sl.installStatusLine('cursor', { ...opts, env: { HOME: join(dir, 'nobody') }, configPath: join(dir, 'd.json') }).action, 'skipped');
   // A path cursor-agent could not split back is refused.
   assert.equal(sl.installStatusLine('cursor', { ...opts, configPath: join(dir, `e"f.json`) }).action, 'skipped');
+});
+
+test('install: the node on PATH (stable across Node upgrades, as `<pool> update`), not this process\'s versioned path', () => {
+  const dir = tmp();
+  const bin = join(dir, 'bin'); fs.mkdirSync(bin);
+  fs.writeFileSync(join(bin, 'node'), '#!/bin/sh\n'); fs.chmodSync(join(bin, 'node'), 0o755);
+  const grokHome = join(dir, '.grok'); fs.mkdirSync(grokHome);
+  const config = join(dir, 'teamgrok.json');
+  assert.equal(sl.installStatusLine('grok', { env: { HOME: dir, GROK_HOME: grokHome, PATH: `${join(dir, 'none')}:${bin}` },
+    script: '/s/pool-statusline.js', configPath: config, log: () => {} }).action, 'installed');
+  assert.match(fs.readFileSync(join(grokHome, 'config.toml'), 'utf8'), new RegExp(`^command = "${join(bin, 'node')} /s/pool-statusline\\.js `, 'm'));
+  // No node on PATH: this process's own.
+  const other = join(dir, '.grok2'); fs.mkdirSync(other);
+  sl.installStatusLine('grok', { env: { HOME: dir, GROK_HOME: other, PATH: join(dir, 'none') }, script: '/s/pool-statusline.js',
+    configPath: join(dir, 'b.json'), log: () => {} });
+  assert.ok(fs.readFileSync(join(other, 'config.toml'), 'utf8').includes(`command = ${JSON.stringify(`${process.execPath} /s/pool-statusline.js`).slice(0, -1)}`));
+});
+
+test('install: a symlinked settings file stays a link, its target gets the edit and the backup', () => {
+  const dir = tmp();
+  const dot = join(dir, 'dotfiles'); fs.mkdirSync(dot);
+  const real = join(dot, 'config.toml');
+  fs.writeFileSync(real, 'theme = "dark"\n');
+  const grokHome = join(dir, '.grok'); fs.mkdirSync(grokHome);
+  const link = join(grokHome, 'config.toml');
+  fs.symlinkSync(real, link);
+  const result = sl.installStatusLine('grok', { env: { HOME: dir, GROK_HOME: grokHome }, node: '/n/node', script: '/s/pool-statusline.js',
+    configPath: join(dir, 'g.json'), log: () => {} });
+  assert.equal(result.action, 'installed');
+  assert.ok(fs.lstatSync(link).isSymbolicLink());
+  assert.match(fs.readFileSync(real, 'utf8'), /^theme = "dark"\n\n\[ui\.status_line\]\ncommand = "\/n\/node /);
+  assert.equal(backups(dot, 'config.toml').length, 1);
+  assert.equal(sl.installStatusLine('grok', { env: { HOME: dir, GROK_HOME: grokHome }, node: '/n/node', script: '/s/pool-statusline.js',
+    configPath: join(dir, 'g.json'), log: () => {} }).action, 'present');
+});
+
+test('install: a reason not to set it up is said once, not on every launch', () => {
+  const dir = tmp();
+  const grokHome = join(dir, '.grok'); fs.mkdirSync(grokHome);
+  fs.writeFileSync(join(grokHome, 'config.toml'), '[ui.status_line]\ncommand = "a"\nenabled = true\n');
+  const logs = [];
+  const opts = { env: { HOME: dir, GROK_HOME: grokHome }, node: '/n/node', script: '/s/pool-statusline.js', configPath: join(dir, 'g.json'), log: m => logs.push(m) };
+  assert.equal(sl.installStatusLine('grok', opts).action, 'skipped');
+  assert.equal(sl.installStatusLine('grok', opts).action, 'skipped');
+  assert.equal(logs.length, 1);
+  // Once the user fixes it, it goes in.
+  fs.writeFileSync(join(grokHome, 'config.toml'), '[ui.status_line]\ncommand = "a"\n');
+  assert.equal(sl.installStatusLine('grok', opts).action, 'installed');
+  assert.equal(JSON.parse(fs.readFileSync(`${opts.configPath}${sl.STATE_SUFFIX}`, 'utf8')).previous, 'a');
 });
 
 test('install runs for interactive grok and cursor launches only', () => {

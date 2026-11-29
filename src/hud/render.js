@@ -10,9 +10,9 @@
 import http from 'node:http';
 import https from 'node:https';
 import { spawn } from 'node:child_process';
-import { readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { accessSync, constants, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, delimiter, dirname, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 
 const ANSI = /\x1b\[[0-9;]*m/g;
@@ -767,6 +767,19 @@ export function isOurStatusLine(command, dir, names = [...STATUSLINE_NODE, ...ST
   if (!script) return false;
   const resolved = realPath(script.replace(/^~(?=\/|$)/, homedir()));
   return names.some(name => resolved === realPath(join(dir, name)));
+}
+
+/**
+ * `node` on PATH (stable across Node upgrades, like install.sh's `command -v node`), else this Node: the node a
+ * status-line command written into a settings file names (`<pool> update`, src/hud/pool-statusline.js install).
+ */
+export function nodeOnPath(env = process.env) {
+  for (const folder of (env.PATH || '').split(delimiter)) {
+    for (const name of folder ? ['node', 'node.exe'] : []) {
+      try { accessSync(join(folder, name), constants.X_OK); return join(folder, name); } catch { /* next */ }
+    }
+  }
+  return process.execPath;
 }
 
 /** The statusLine command for the wrapper in `dir`, run by `node` (Claude Code runs it through a shell). */

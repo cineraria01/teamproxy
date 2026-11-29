@@ -23,7 +23,7 @@ import { createInterface } from 'node:readline';
 import { randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import {
-  POOLS, addLoginSubscriptions, asciiName, fetchStatus, fitPool, readJson, shellQuote, shellWords,
+  POOLS, addLoginSubscriptions, asciiName, fetchStatus, fitPool, nodeOnPath, proxyTarget, readJson, shellQuote, shellWords,
 } from './render.js';
 
 export const SCRIPT_PATH = fileURLToPath(import.meta.url);
@@ -338,16 +338,29 @@ const stamp = date => date.toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/,
 /**
  * Put our command into grok's or cursor-agent's settings once. Returns { action, file }: installed, updated (our
  * own line under an older node path), present, removed-by-user (installed before and taken out since: never put
- * back), skipped (with one line through `log`).
+ * back), skipped (one line through `log`, once per reason). The settings outlive this Node, so the command names
+ * the `node` on PATH (`nodeOnPath`), as `<pool> update` does for the Claude status line.
  */
-export function installStatusLine(pool, { env = process.env, node = process.execPath, script = SCRIPT_PATH, configPath, log = line => console.error(line), now = new Date() }) {
+export function installStatusLine(pool, { env = process.env, node = nodeOnPath(env), script = SCRIPT_PATH, configPath, log = line => console.error(line), now = new Date() }) {
   const title = POOLS[pool].title;
   const file = pool === 'grok' ? grokConfigFile(env) : cursorConfigFile(env);
-  const skip = why => { log(`[${title}] Status line not set up: ${why}.`); return { action: 'skipped', file }; };
+  const state = readState(configPath);
+  const statePath = `${configPath}${STATE_SUFFIX}`;
+  const skip = why => {
+    // Said once: every launch would repeat it until the user changes something.
+    if (state?.notice !== why) {
+      log(`[${title}] Status line not set up: ${why}.`);
+      try { writeAtomic(statePath, `${JSON.stringify({ ...state, notice: why }, null, 2)}\n`); } catch { /* said again next time */ }
+    }
+    return { action: 'skipped', file };
+  };
   const ours = pool === 'grok' ? shellCommand(node, script, pool, configPath) : cursorCommand(node, script, configPath);
   if (!ours) return skip('a path holds a quote cursor-agent cannot read back');
+  // A settings file kept as a link (a dotfiles folder) stays one: read, back up and replace what it points at.
+  let target = file;
+  try { target = realpathSync(file); } catch { /* not there yet */ }
   let text = null;
-  try { text = readFileSync(file, 'utf8'); } catch (err) {
+  try { text = readFileSync(target, 'utf8'); } catch (err) {
     if (err.code !== 'ENOENT') return skip(`${file} could not be read (${err.code})`);
   }
   if (text == null) {
@@ -358,8 +371,6 @@ export function installStatusLine(pool, { env = process.env, node = process.exec
   }
   const edit = pool === 'grok' ? grokEdit(text ?? '', ours) : cursorEdit(text, ours);
   if (edit.skip) return skip(edit.skip);
-  const statePath = `${configPath}${STATE_SUFFIX}`;
-  const state = readState(configPath);
   const mine = edit.current != null && isOurCommand(pool, edit.current);
   if (state?.file === file) {
     if (!mine) return { action: 'removed-by-user', file };
@@ -374,11 +385,11 @@ export function installStatusLine(pool, { env = process.env, node = process.exec
   let backup = null;
   try {
     if (text != null) {
-      backup = `${file}.bak-teamproxy-${stamp(now)}`;
-      copyFileSync(file, backup);
+      backup = `${target}.bak-teamproxy-${stamp(now)}`;
+      copyFileSync(target, backup);
       chmodSync(backup, 0o600);
     }
-    writeAtomic(file, edit.text);
+    writeAtomic(target, edit.text);
   } catch (err) {
     try { if (state) writeAtomic(statePath, `${JSON.stringify(state, null, 2)}\n`); else unlinkSync(statePath); } catch { /* kept */ }
     return skip(`${file} could not be written (${err.code || err.message})`);
@@ -403,6 +414,25 @@ export async function loadPoolStatus(pool, configPath, timeout = STATUS_TIMEOUT_
 }
 
 const positive = value => (Number.isInteger(value) && value > 0 ? value : null);
+
+// What `<pool> run` hands grok / cursor-agent (buildGrokRunEnv / buildCursorRunEnv); their status line inherits it.
+const POOL_ENDPOINT = { grok: 'GROK_CLI_CHAT_PROXY_BASE_URL', cursor: 'CURSOR_API_ENDPOINT' };
+
+/**
+ * Does this session go through the pool? grok and cursor-agent run the command installed in the user's settings in
+ * every session, plain `grok` / `cursor-agent` too: the table belongs only under one whose endpoint is this pool's
+ * loopback port. agy and codex get it per launch from `<pool> run` only.
+ */
+export function throughPool(pool, env, configPath) {
+  const name = POOL_ENDPOINT[pool];
+  if (!name) return true;
+  let url;
+  try { url = new URL(env[name]); } catch { return false; }
+  if (!['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)) return false;
+  let config = {};
+  try { config = readJson(configPath); } catch { /* defaults */ }
+  try { return Number(url.port) === proxyTarget(config, DEFAULT_PORTS[pool]).port; } catch { return false; }
+}
 
 /** Run the user's earlier status line with the same stdin; '' when it fails, hangs or prints nothing. */
 function runPrevious(pool, command, payload, env, timeout = PREVIOUS_TIMEOUT_MS) {
@@ -438,7 +468,8 @@ function runPrevious(pool, command, payload, env, timeout = PREVIOUS_TIMEOUT_MS)
 /** What the status-line command prints for one call (no trailing newline). */
 export async function commandText({ pool, configPath, payload = '', env = process.env, status = null }) {
   if (env[WRAPPED]) return '';
-  const statusRead = status ?? (env.TEAMCLAUDE_HUD ? Promise.resolve(null) : loadPoolStatus(pool, configPath));
+  const statusRead = status ?? (env.TEAMCLAUDE_HUD || !throughPool(pool, env, configPath) ? Promise.resolve(null)
+    : loadPoolStatus(pool, configPath));
   let session = {};
   try {
     const parsed = JSON.parse(String(payload) || '{}');
@@ -588,7 +619,9 @@ async function main(argv) {
   setTimeout(() => process.exit(0), DEADLINE_MS).unref();
   let out = '';
   try {
-    const status = process.env.TEAMCLAUDE_HUD || process.env[WRAPPED] ? Promise.resolve(null) : loadPoolStatus(pool, configPath);
+    const env = process.env;
+    const status = env.TEAMCLAUDE_HUD || env[WRAPPED] || !throughPool(pool, env, configPath) ? Promise.resolve(null)
+      : loadPoolStatus(pool, configPath);
     const payload = await readStdin(STDIN_WAIT_MS);
     out = await commandText({ pool, configPath, payload, status });
   } catch { /* nothing to show */ }

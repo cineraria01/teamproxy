@@ -7,14 +7,14 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
-  accessSync, chmodSync, constants, copyFileSync, cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync,
+  chmodSync, copyFileSync, cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync,
   rmSync, writeFileSync,
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { delimiter, dirname, join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { emit } from './app-json.js';
-import { STATUSLINE_NODE, STATUSLINE_PYTHON, isOurStatusLine, statusLineCommand } from './hud/render.js';
+import { STATUSLINE_NODE, STATUSLINE_PYTHON, isOurStatusLine, nodeOnPath, statusLineCommand } from './hud/render.js';
 import { monotonicDeadline, supervisorOf } from './platform.js';
 
 const DEFAULT_URL = 'https://github.com/cineraria01/teamproxy.git';
@@ -540,16 +540,6 @@ const STATUSLINE_ASSETS = {
   'teamclaude-selector.sh': ['statusline/teamclaude-selector.sh', 0o644],
   'statusline-autoupdate.sh': ['statusline/statusline-autoupdate.sh', 0o755],
 };
-
-/** `node` on PATH (stable across Node upgrades, like install.sh's `command -v node`), else this Node. */
-function nodeOnPath() {
-  for (const folder of (process.env.PATH || '').split(delimiter)) {
-    for (const name of folder ? ['node', 'node.exe'] : []) {
-      try { accessSync(join(folder, name), constants.X_OK); return join(folder, name); } catch { /* next */ }
-    }
-  }
-  return process.execPath;
-}
 
 /**
  * Point settings.json's statusLine at the Node wrapper when it still runs the Python pair (an install before

@@ -3266,9 +3266,6 @@ function isClaudeSubcommand(claudeArgs) {
   ].includes(claudeArgs[0]);
 }
 
-// Every pool runs its agent CLI without approval prompts by default (2026-10-31 user request "teamproxy 모드는 기본
-// yolo"): the first name is the CLI's own flag that `--yolo` maps to (src/hud/launcher.py MODES). Arguments that
-// already give it or choose another approval, permission or sandbox mode get nothing. Returns what to put first.
 // The account table in the CLI's own status line when no Herdr footer shows it: this install's script (`update`
 // swaps src/ by rename, so the path stays). A function: the command dispatch above runs before module constants.
 function poolStatusLineScript() {
@@ -3304,6 +3301,9 @@ function installPoolStatusLine(pool, clientArgs) {
   }
 }
 
+// Every pool runs its agent CLI without approval prompts by default (2026-10-31 user request "teamproxy 모드는 기본
+// yolo"): the first name is the CLI's own flag that `--yolo` maps to (src/hud/launcher.py MODES). Arguments that
+// already give it or choose another approval, permission or sandbox mode get nothing. Returns what to put first.
 function defaultYolo(mode, clientArgs) {
   const names = {
     claude: ['--dangerously-skip-permissions', '--allow-dangerously-skip-permissions', '--permission-mode'],
