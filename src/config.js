@@ -405,6 +405,10 @@ export function createDefaultConfig() {
     provider,
     proxy: {
       port: { codex: 3457, agy: 3458, grok: 3459, cursor: 3460 }[provider] ?? 3456,
+      // Every NEW config (any pool, any first write) listens on loopback only
+      // (user decision 2026-11-13). A config without the key keeps the runtime
+      // rule (every interface), so existing files behave as before.
+      host: '127.0.0.1',
       apiKey: 'tc-' + randomBytes(24).toString('base64url'),
     },
     upstream: provider === 'codex' ? 'https://chatgpt.com/backend-api/codex'

@@ -749,6 +749,45 @@ test('import stores expiresAt in milliseconds', async () => {
   }
 });
 
+test('a config created for any of the five pools listens on 127.0.0.1 only', () => {
+  const saved = process.env.TEAMCLAUDE_PROVIDER;
+  try {
+    for (const provider of [undefined, 'codex', 'agy', 'grok', 'cursor']) {
+      if (provider === undefined) delete process.env.TEAMCLAUDE_PROVIDER; else process.env.TEAMCLAUDE_PROVIDER = provider;
+      const created = createDefaultConfig();
+      assert.equal(created.provider, provider ?? 'anthropic');
+      assert.equal(created.proxy.host, '127.0.0.1', provider ?? 'anthropic');
+    }
+  } finally {
+    if (saved === undefined) delete process.env.TEAMCLAUDE_PROVIDER; else process.env.TEAMCLAUDE_PROVIDER = saved;
+  }
+});
+
+test('the first CLI write creates the config with proxy.host 127.0.0.1; an existing config without it is left alone', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'tc-host-'));
+  const run = (configPath, ...cliArgs) => new Promise(resolve => {
+    const env = { ...process.env, TEAMCLAUDE_CONFIG: configPath, HOME: dir };
+    delete env.TEAMCLAUDE_PROVIDER;
+    delete env.TEAMCLAUDE_SESSION_SUPERVISED;
+    const child = spawn(process.execPath, [new URL('../src/index.js', import.meta.url).pathname, ...cliArgs], { env });
+    child.on('close', resolve);
+  });
+  try {
+    const fresh = join(dir, 'fresh.json');
+    await run(fresh, 'disable', 'nobody'); // loads-or-creates the config, then finds no such account
+    assert.equal(JSON.parse(await readFile(fresh, 'utf8')).proxy.host, '127.0.0.1');
+
+    const existing = join(dir, 'existing.json');
+    await writeFile(existing, JSON.stringify({ proxy: { port: 45999, apiKey: 'k' }, accounts: [{ name: 'a', type: 'apikey', apiKey: 'sk' }] }));
+    assert.equal(await run(existing, 'disable', 'a'), 0);
+    const after = JSON.parse(await readFile(existing, 'utf8'));
+    assert.equal(after.accounts[0].enabled, false);
+    assert.equal(after.proxy.host, undefined, 'the runtime rule "no host = every interface" is not rewritten');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('disk sync of a new API key heals a parked API-key account and wakes a queued request', async () => {
   const apikey = (key, extra = {}) => ({ name: 'k', type: 'apikey', apiKey: key, maxConcurrent: 1, ...extra });
   const memConfig = { accounts: [apikey('sk-old'), { name: 'busy', type: 'apikey', apiKey: 'sk-busy', maxConcurrent: 1 }] };
