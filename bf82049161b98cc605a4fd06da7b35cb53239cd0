@@ -1,0 +1,9 @@
+Lane: tp-fix-lifecycle
+Coord: t11k8
+Worked-on: mini-m6-2 unknown/unknown
+Audit: 2 pass 높음 0 중간 0 낮음 3
+Merged-by: pro-m5max
+Verified-on: pro-m5max (직접)
+Bounced: 0
+PR: unknown
+Landed: 2026-11-28T23:31:57Z
