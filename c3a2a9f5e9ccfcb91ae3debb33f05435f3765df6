@@ -1,0 +1,9 @@
+Lane: tp-fix-entry-gates
+Coord: t11k8
+Worked-on: chw-wsl unknown/unknown
+Audit: 1 pass 높음 0 중간 0 낮음 2
+Merged-by: pro-m5max
+Verified-on: pro-m5max (직접)
+Bounced: 1 착지 실패(종료 1), 직접 검증(모름)
+PR: unknown
+Landed: 2026-11-28T22:06:50Z
