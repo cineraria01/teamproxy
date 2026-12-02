@@ -1,0 +1,9 @@
+Lane: claude-model-404-failover
+Coord: t3gp
+Worked-on: mini-m4 unknown/unknown
+Audit: 1 pass 높음 unknown 중간 unknown 낮음 unknown
+Merged-by: unknown
+Verified-on: unknown
+Bounced: 0
+PR: unknown
+Landed: 2026-11-21T02:39:11Z
