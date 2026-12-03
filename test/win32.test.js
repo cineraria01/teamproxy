@@ -185,11 +185,17 @@ test('taskUser: the logged-on account from whoami, not USERDOMAIN (an ssh sessio
   const ssh = { USERDOMAIN: 'WORKGROUP', COMPUTERNAME: 'X', USERNAME: 'u' };
   const whoami = out => () => ({ status: 0, stdout: Buffer.from(out) });
   // chw2372 2026-12-03: OpenSSH on a workgroup PC sets USERDOMAIN=WORKGROUP, and WORKGROUP\u maps to no SID.
-  assert.equal(taskUser(ssh, whoami('x\\u\r\n')), 'x\\u');
-  assert.equal(taskUser({ USERDOMAIN: 'CORP', COMPUTERNAME: 'X', USERNAME: 'u' }, whoami('corp\\u\r\n')), 'corp\\u', 'a domain account');
-  // A non-ASCII name comes back in the OEM code page (949 on Korean Windows).
+  // whoami lowercases; the environment's spelling is kept when only case differs (an older install's task stays equal).
+  assert.equal(taskUser(ssh, whoami('x\\u\r\n')), 'X\\u');
+  assert.equal(taskUser({ USERDOMAIN: 'CORP', COMPUTERNAME: 'X', USERNAME: 'u' }, whoami('corp\\u\r\n')), 'CORP\\u', 'a domain account');
+  // A domain account over ssh: USERDOMAIN says WORKGROUP, whoami names the real domain.
+  assert.equal(taskUser(ssh, whoami('corp\\u\r\n')), 'corp\\u');
+  // The name is USERNAME: whoami prints it in the OEM code page — 949 on Korean Windows, 850 (ü = 0x81) elsewhere.
   const cp949 = Buffer.from([0x78, 0x5c, 0xc8, 0xab, 0xb1, 0xe6, 0xb5, 0xbf, 0x0d, 0x0a]);
-  assert.equal(taskUser(ssh, () => ({ status: 0, stdout: cp949 })), 'x\\홍길동');
+  assert.equal(taskUser({ ...ssh, USERNAME: '홍길동' }, () => ({ status: 0, stdout: cp949 })), 'X\\홍길동');
+  const cp850 = Buffer.from([0x70, 0x63, 0x5c, 0x6a, 0x81, 0x72, 0x67, 0x65, 0x6e, 0x0d, 0x0a]);
+  assert.equal(taskUser({ USERDOMAIN: 'PC', COMPUTERNAME: 'PC', USERNAME: 'Jürgen' }, () => ({ status: 0, stdout: cp850 })), 'PC\\Jürgen');
+  assert.equal(taskUser({ COMPUTERNAME: 'X' }, whoami('x\\u\r\n')), 'X\\u', 'no USERNAME: whoami\'s name');
   // No usable whoami answer: the environment, with the workgroup name replaced by the computer's.
   const gone = () => ({ status: null, error: new Error('spawnSync whoami.exe ENOENT'), stdout: null });
   assert.equal(taskUser(ssh, gone), 'X\\u');

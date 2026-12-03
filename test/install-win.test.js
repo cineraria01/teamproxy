@@ -97,7 +97,7 @@ test('an ssh session (USERDOMAIN=WORKGROUP) still gets a task user that has a SI
   const userOf = () => utf16(join(t.fake, 'tasks', 'teamagy.xml')).match(/<UserId>([^<]*)<\/UserId>/)[1];
   const r = await install(['--pools', 'agy', '--no-start'], { ...ssh, TEAMPROXY_WIN_WHOAMI: 'x\\u\r\n' });
   assert.equal(r.code, 0, r.out);
-  assert.equal(userOf(), 'x\\u');
+  assert.equal(userOf(), 'X\\u');
   assert.match(r.out, /주의: agy\(Antigravity CLI\)가 없습니다/);
   rmSync(join(t.fake, 'tasks', 'teamagy.xml'));
   // agy.exe where the official install puts it (not on this PATH): found the way teamagy finds it, no warning.
@@ -110,6 +110,17 @@ test('an ssh session (USERDOMAIN=WORKGROUP) still gets a task user that has a SI
   assert.equal(fallback.code, 0, fallback.out);
   assert.equal(userOf(), 'X\\u');
   if (process.platform === 'win32') assert.doesNotMatch(fallback.out, /agy\(Antigravity CLI\)/);
+});
+
+test('a task an older installer made (USERDOMAIN\\USERNAME) is left as is when whoami answers in lowercase', async () => {
+  // The older installer spelled the user from the environment (no whoami): this run stands in for it.
+  assert.equal((await install(['--pools', 'agy', '--no-start'])).code, 0);
+  const before = calls().length;
+  const again = await install(['--pools', 'agy', '--no-start'], { TEAMPROXY_WIN_WHOAMI: 'pc\\me\r\n' });
+  assert.equal(again.code, 0, again.out);
+  assert.match(again.out, /작업 teamagy 그대로/);
+  assert.ok(!calls().slice(before).some(c => c[0] === '/Create'), again.out);
+  assert.ok(!readdirSync(t.tp).some(f => f.includes('.bak-install-')), 'no backup');
 });
 
 test('default bundle is claude + codex; a second run changes nothing (no backups, no task re-create)', async () => {

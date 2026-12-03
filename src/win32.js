@@ -118,20 +118,27 @@ function whoami(env = process.env) {
 }
 
 /**
- * The account the scheduled tasks run as, `DOMAIN\name`: whoami (the logged-on token: the computer for a local
- * account, the domain for a domain one). USERDOMAIN is not that — OpenSSH on a workgroup PC sets it to WORKGROUP,
- * and `WORKGROUP\name` maps to no SID, so schtasks /Create fails (chw2372 2026-12-03). Without a usable whoami
- * answer: USERDOMAIN\USERNAME, with the workgroup name replaced by COMPUTERNAME; null when there is no USERNAME.
+ * The account the scheduled tasks run as, `DOMAIN\name`. The domain is whoami's (the logged-on token: the computer
+ * for a local account, the domain for a domain one); USERDOMAIN is not that — OpenSSH on a workgroup PC sets it to
+ * WORKGROUP, and `WORKGROUP\name` maps to no SID, so schtasks /Create fails (chw2372 2026-12-03). The name is
+ * USERNAME (whoami prints it in the OEM code page; Node reads the environment as UTF-16). When whoami's domain is
+ * the environment's (USERDOMAIN, the workgroup name replaced by COMPUTERNAME) but for case — whoami lowercases —
+ * the environment's spelling is kept, so a task an older installer made compares equal and is not re-created.
+ * Without a usable whoami answer the environment's domain; null when there is no name at all.
  */
 export function taskUser(env = process.env, run = () => whoami(env)) {
+  const envDomain = env.USERDOMAIN && env.USERDOMAIN.toUpperCase() !== 'WORKGROUP' ? env.USERDOMAIN : env.COMPUTERNAME;
+  let domain = envDomain;
+  let name = env.USERNAME;
   const r = run();
-  if (r?.status === 0 && r.stdout) {
-    const out = decodeSchtasksOutput(Buffer.from(r.stdout)).trim();
-    if (/^[^\\\s]+\\[^\\\r\n]+$/.test(out)) return out;
+  const answer = r?.status === 0 && r.stdout
+    ? /^([^\\\s]+)\\([^\\\r\n]+)$/.exec(decodeSchtasksOutput(Buffer.from(r.stdout)).trim()) : null;
+  if (answer) {
+    if (answer[1].toUpperCase() !== envDomain?.toUpperCase()) domain = answer[1];
+    name ||= answer[2];
   }
-  if (!env.USERNAME) return null;
-  const domain = env.USERDOMAIN && env.USERDOMAIN.toUpperCase() !== 'WORKGROUP' ? env.USERDOMAIN : env.COMPUTERNAME;
-  return domain ? `${domain}\\${env.USERNAME}` : env.USERNAME;
+  if (!name) return null;
+  return domain ? `${domain}\\${name}` : name;
 }
 
 /**
