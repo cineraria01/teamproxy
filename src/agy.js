@@ -5,6 +5,7 @@ import { homedir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { decodeJwtPayload } from './codex.js';
 import { createPkce, openBrowser, raceWithStdinCode, startCallbackServer } from './oauth.js';
+import { PLATFORM, agyBinaryLookup } from './platform.js';
 
 // Antigravity (agy) mode helpers. No proxy state here — pure functions plus the
 // few stateless network calls (token refresh, login, loadCodeAssist). Facts and
@@ -545,13 +546,16 @@ export function agyAffinityKey(url, body) {
   return typeof sessionId === 'string' && sessionId ? `session:${sessionId}` : null;
 }
 
-/** agy binary: TEAMAGY_AGY_BIN → next to node → ~/.local/bin/agy → bare `agy` (PATH). */
+/** agy binary: TEAMAGY_AGY_BIN → next to node → ~/.local/bin/agy → bare `agy` (PATH). Windows: src/platform.js. */
 export function resolveAgyBin({
   env = process.env,
   execPath = process.execPath,
   exists = existsSync,
   home = homedir(),
+  platform = PLATFORM,
 } = {}) {
+  const win = agyBinaryLookup(platform);
+  if (win) return win.resolve({ env, exists });
   if (env.TEAMAGY_AGY_BIN) return env.TEAMAGY_AGY_BIN;
   const sibling = join(dirname(execPath), 'agy');
   if (exists(sibling)) return sibling;
@@ -561,8 +565,10 @@ export function resolveAgyBin({
 }
 
 /** File to scan for the OAuth client: the resolved binary, with a PATH lookup for a bare name. */
-export function locateAgyBinary({ env = process.env, exists = existsSync, ...rest } = {}) {
-  const bin = resolveAgyBin({ env, exists, ...rest });
+export function locateAgyBinary({ env = process.env, exists = existsSync, platform = PLATFORM, ...rest } = {}) {
+  const bin = resolveAgyBin({ env, exists, platform, ...rest });
+  const win = agyBinaryLookup(platform);
+  if (win) return win.locate(bin, { env, exists });
   if (bin.includes('/')) return exists(bin) ? bin : null;
   for (const dir of String(env.PATH || '').split(delimiter)) {
     if (dir && exists(join(dir, bin))) return join(dir, bin);

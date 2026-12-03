@@ -15,6 +15,7 @@ import {
   parseAgyCredentials,
   parseAgyQuotaSummary,
   parseAgyStoredLogin,
+  locateAgyBinary,
   readAgyKeychain,
   resolveAgyBin,
   resolveAgyOAuthClient,
@@ -336,6 +337,24 @@ test('agy binary resolution: env override → next to node → ~/.local/bin → 
     '/home/u/.local/bin/agy',
   );
   assert.equal(resolveAgyBin({ env: { HOME: '/home/u' }, execPath: '/opt/node/bin/node', exists: none }), 'agy');
+  // macOS/Linux: a bare name is searched on PATH as typed.
+  assert.equal(locateAgyBinary({ env: { HOME: '/home/u', PATH: '/usr/bin:/opt/agy' }, execPath: '/opt/node/bin/node',
+    exists: path => path === '/opt/agy/agy', platform: 'linux' }), '/opt/agy/agy');
+});
+
+test('agy binary on Windows (chw2372 2026-12-03): agy.exe on PATH, a backslash TEAMAGY_AGY_BIN, the official install', () => {
+  const local = 'C:\\Users\\ciner\\AppData\\Local';
+  const exe = `${local}\\agy\\bin\\agy.exe`;
+  const win = { execPath: 'C:\\Program Files\\nodejs\\node.exe', home: 'C:\\Users\\ciner', platform: 'win32' };
+  const only = path => p => p === path;
+  // install.ps1 puts its folder first on the user PATH; the file is agy.exe, never an extension-less agy.
+  assert.equal(locateAgyBinary({ ...win, env: { PATH: `${local}\\agy\\bin;C:\\Windows` }, exists: only(exe) }), exe);
+  assert.equal(locateAgyBinary({ ...win, env: { TEAMAGY_AGY_BIN: exe }, exists: only(exe) }), exe);
+  assert.equal(resolveAgyBin({ ...win, env: { TEAMAGY_AGY_BIN: exe }, exists: only(exe) }), exe);
+  // A server the logon task started before PATH changed still finds the official install, and `agy run` spawns it.
+  assert.equal(resolveAgyBin({ ...win, env: { LOCALAPPDATA: local, PATH: 'C:\\Windows' }, exists: only(exe) }), exe);
+  assert.equal(locateAgyBinary({ ...win, env: { LOCALAPPDATA: local, PATH: 'C:\\Windows' }, exists: only(exe) }), exe);
+  assert.equal(locateAgyBinary({ ...win, env: { PATH: 'C:\\Windows' }, exists: () => false }), null);
 });
 
 test('agy run env points Cloud Code at the proxy and drops the pool selectors', () => {

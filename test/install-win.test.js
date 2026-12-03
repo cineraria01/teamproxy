@@ -34,6 +34,8 @@ beforeEach(() => {
     USERPROFILE: home, HOME: home, LOCALAPPDATA: local, USERDOMAIN: 'PC', USERNAME: 'me',
     Path: `${join(home, '.local', 'bin')};C:\\Windows`, NODE_TEST_CONTEXT: process.env.NODE_TEST_CONTEXT || 'child-v8',
     TEAMPROXY_APP_PLATFORM: 'win32', TEAMPROXY_WIN_SCHTASKS: FAKE, FAKE_SCHTASKS_DIR: fake,
+    // No whoami answer unless a test gives one (WSL would otherwise reach the real Windows whoami.exe).
+    TEAMPROXY_WIN_WHOAMI: '',
   });
   t = { dir, home, local, fake, env, tp: join(local, 'teamproxy'), bin: join(home, '.local', 'bin') };
 });
@@ -87,6 +89,27 @@ test('fresh install --pools all: wrapper, server cmd/vbs, task and config per po
   }
   assert.deepEqual(calls().filter(c => c[0] === '/Create').map(c => c[2]).sort(), Object.values(CLIS).sort());
   assert.ok(!calls().some(c => c[0] === '/Run'), '--no-start starts nothing');
+});
+
+test('an ssh session (USERDOMAIN=WORKGROUP) still gets a task user that has a SID: whoami, else COMPUTERNAME', async () => {
+  // chw2372 2026-12-03: WORKGROUP\ciner made schtasks /Create fail with "No mapping between account names and security IDs".
+  const ssh = { USERDOMAIN: 'WORKGROUP', COMPUTERNAME: 'X', USERNAME: 'u' };
+  const userOf = () => utf16(join(t.fake, 'tasks', 'teamagy.xml')).match(/<UserId>([^<]*)<\/UserId>/)[1];
+  const r = await install(['--pools', 'agy', '--no-start'], { ...ssh, TEAMPROXY_WIN_WHOAMI: 'x\\u\r\n' });
+  assert.equal(r.code, 0, r.out);
+  assert.equal(userOf(), 'x\\u');
+  assert.match(r.out, /주의: agy\(Antigravity CLI\)가 없습니다/);
+  rmSync(join(t.fake, 'tasks', 'teamagy.xml'));
+  // agy.exe where the official install puts it (not on this PATH): found the way teamagy finds it, no warning.
+  // Windows paths only exist on Windows (CI windows-latest); test/win32.test.js covers the lookup on any OS.
+  if (process.platform === 'win32') {
+    mkdirSync(join(t.local, 'agy', 'bin'), { recursive: true });
+    writeFileSync(join(t.local, 'agy', 'bin', 'agy.exe'), '');
+  }
+  const fallback = await install(['--pools', 'agy', '--no-start'], ssh);
+  assert.equal(fallback.code, 0, fallback.out);
+  assert.equal(userOf(), 'X\\u');
+  if (process.platform === 'win32') assert.doesNotMatch(fallback.out, /agy\(Antigravity CLI\)/);
 });
 
 test('default bundle is claude + codex; a second run changes nothing (no backups, no task re-create)', async () => {

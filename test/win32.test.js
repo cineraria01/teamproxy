@@ -8,7 +8,9 @@ import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { codexExecConfigError, decodeSchtasksOutput, taskLifecycle, taskStart } from '../src/win32.js';
+import {
+  agyBin, codexExecConfigError, decodeSchtasksOutput, locateWinBinary, taskLifecycle, taskStart, taskUser,
+} from '../src/win32.js';
 import { quiesce } from '../src/update.js';
 import { CLOSED_PORT } from './helpers/ports.js';
 
@@ -177,4 +179,44 @@ test('taskStart: /Run only for an existing task; decodeSchtasksOutput reads UTF-
   assert.equal(decodeSchtasksOutput(Buffer.from(xml, 'utf8')), xml);
   const cp949 = Buffer.from([...Buffer.from('<UserId>PC\\'), 0xc8, 0xab, 0xb1, 0xe6, 0xb5, 0xbf, ...Buffer.from('</UserId>')]);
   assert.equal(decodeSchtasksOutput(cp949), xml);
+});
+
+test('taskUser: the logged-on account from whoami, not USERDOMAIN (an ssh session says WORKGROUP)', () => {
+  const ssh = { USERDOMAIN: 'WORKGROUP', COMPUTERNAME: 'X', USERNAME: 'u' };
+  const whoami = out => () => ({ status: 0, stdout: Buffer.from(out) });
+  // chw2372 2026-12-03: OpenSSH on a workgroup PC sets USERDOMAIN=WORKGROUP, and WORKGROUP\u maps to no SID.
+  assert.equal(taskUser(ssh, whoami('x\\u\r\n')), 'x\\u');
+  assert.equal(taskUser({ USERDOMAIN: 'CORP', COMPUTERNAME: 'X', USERNAME: 'u' }, whoami('corp\\u\r\n')), 'corp\\u', 'a domain account');
+  // A non-ASCII name comes back in the OEM code page (949 on Korean Windows).
+  const cp949 = Buffer.from([0x78, 0x5c, 0xc8, 0xab, 0xb1, 0xe6, 0xb5, 0xbf, 0x0d, 0x0a]);
+  assert.equal(taskUser(ssh, () => ({ status: 0, stdout: cp949 })), 'x\\홍길동');
+  // No usable whoami answer: the environment, with the workgroup name replaced by the computer's.
+  const gone = () => ({ status: null, error: new Error('spawnSync whoami.exe ENOENT'), stdout: null });
+  assert.equal(taskUser(ssh, gone), 'X\\u');
+  assert.equal(taskUser({ USERDOMAIN: 'workgroup', COMPUTERNAME: 'X', USERNAME: 'u' }, gone), 'X\\u');
+  assert.equal(taskUser({ USERDOMAIN: 'PC', COMPUTERNAME: 'PC', USERNAME: 'me' }, gone), 'PC\\me');
+  assert.equal(taskUser({ USERNAME: 'me' }, gone), 'me');
+  assert.equal(taskUser({}, gone), null);
+  assert.equal(taskUser(ssh, whoami('garbage')), 'X\\u', 'an answer that is not DOMAIN\\name is not used');
+  assert.equal(taskUser(ssh, () => ({ status: 1, stdout: Buffer.from('x\\u') })), 'X\\u', 'a failed whoami is not used');
+});
+
+test('agy on Windows: TEAMAGY_AGY_BIN as typed, the official install folder, agy.exe on PATH', () => {
+  const local = 'C:\\Users\\u\\AppData\\Local';
+  const exe = `${local}\\agy\\bin\\agy.exe`;
+  const only = (...paths) => path => paths.includes(path);
+  // The official install (antigravity.google/cli/install.ps1) puts it here; a task-started server may predate its PATH change.
+  assert.equal(agyBin({ env: { LOCALAPPDATA: local, PATH: 'C:\\Windows' }, exists: only(exe) }), exe);
+  assert.equal(agyBin({ env: { TEAMAGY_AGY_BIN: 'D:\\a\\agy.exe', LOCALAPPDATA: local }, exists: only(exe) }), 'D:\\a\\agy.exe');
+  assert.equal(agyBin({ env: { LOCALAPPDATA: local }, exists: () => false }), 'agy', 'else spawn searches PATH itself');
+  // The file the OAuth client is read from: a backslash path is a path; a bare name is searched with spawn's .com/.exe.
+  assert.equal(locateWinBinary('D:\\a\\agy.exe', { env: {}, exists: only('D:\\a\\agy.exe') }), 'D:\\a\\agy.exe');
+  assert.equal(locateWinBinary('D:\\a\\agy.exe', { env: {}, exists: () => false }), null);
+  assert.equal(locateWinBinary('C:/x/agy.exe', { env: {}, exists: only('C:/x/agy.exe') }), 'C:/x/agy.exe');
+  const path = `C:\\Windows;${local}\\agy\\bin;`;
+  assert.equal(locateWinBinary('agy', { env: { PATH: path }, exists: only(exe) }), exe);
+  assert.equal(locateWinBinary('agy', { env: { Path: path }, exists: only(exe) }), exe, 'an env object spelled Path');
+  assert.equal(locateWinBinary('agy', { env: { PATH: path }, exists: only(`${local}\\agy\\bin\\agy`) }), null, 'no extension-less file');
+  assert.equal(locateWinBinary('agy.exe', { env: { PATH: path }, exists: only(exe) }), exe);
+  assert.equal(locateWinBinary('agy', { env: { PATH: `"${local}\\agy\\bin"` }, exists: only(exe) }), exe, 'a quoted PATH entry');
 });

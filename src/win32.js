@@ -3,6 +3,7 @@
 // scripts/win32/teamclaude.cmd → src/teamclaude-win32.js; installed pools use src/teamproxy-win32.js
 // (scripts/install-win.mjs). Guides: docs/install/INSTALL-WINDOWS.md, INSTALL-ALL.md §9-5.
 import { spawnSync } from 'node:child_process';
+import { win32 as winPath } from 'node:path';
 import { waitFor } from './platform.js'; // the one monotonic wait (a cycle: platform.js reads only functions here)
 
 /**
@@ -107,6 +108,58 @@ export function decodeSchtasksOutput(bytes) {
   } catch {
     return new TextDecoder('euc-kr').decode(bytes);
   }
+}
+
+/** whoami.exe; tests (node --test only) give its output in TEAMPROXY_WIN_WHOAMI ('' = no answer). */
+function whoami(env = process.env) {
+  const fake = env.NODE_TEST_CONTEXT ? env.TEAMPROXY_WIN_WHOAMI : undefined;
+  if (fake !== undefined) return { status: fake ? 0 : 1, stdout: Buffer.from(fake) };
+  return spawnSync('whoami.exe', [], { timeout: 10_000 });
+}
+
+/**
+ * The account the scheduled tasks run as, `DOMAIN\name`: whoami (the logged-on token: the computer for a local
+ * account, the domain for a domain one). USERDOMAIN is not that — OpenSSH on a workgroup PC sets it to WORKGROUP,
+ * and `WORKGROUP\name` maps to no SID, so schtasks /Create fails (chw2372 2026-12-03). Without a usable whoami
+ * answer: USERDOMAIN\USERNAME, with the workgroup name replaced by COMPUTERNAME; null when there is no USERNAME.
+ */
+export function taskUser(env = process.env, run = () => whoami(env)) {
+  const r = run();
+  if (r?.status === 0 && r.stdout) {
+    const out = decodeSchtasksOutput(Buffer.from(r.stdout)).trim();
+    if (/^[^\\\s]+\\[^\\\r\n]+$/.test(out)) return out;
+  }
+  if (!env.USERNAME) return null;
+  const domain = env.USERDOMAIN && env.USERDOMAIN.toUpperCase() !== 'WORKGROUP' ? env.USERDOMAIN : env.COMPUTERNAME;
+  return domain ? `${domain}\\${env.USERNAME}` : env.USERNAME;
+}
+
+/**
+ * agy for `agy run` and the OAuth-client scan: TEAMAGY_AGY_BIN as typed, else the official install
+ * (antigravity.google/cli/install.ps1: %LOCALAPPDATA%\agy\bin\agy.exe — a logon-task server may have started before
+ * that put its folder on PATH), else bare `agy`, which spawn finds on PATH as agy.exe.
+ */
+export function agyBin({ env = process.env, exists }) {
+  if (env.TEAMAGY_AGY_BIN) return env.TEAMAGY_AGY_BIN;
+  const official = env.LOCALAPPDATA && winPath.join(env.LOCALAPPDATA, 'agy', 'bin', 'agy.exe');
+  return official && exists(official) ? official : 'agy';
+}
+
+/**
+ * The file `bin` stands for, or null: a path (`\`, `/` or a drive) as is; a bare name searched on PATH the way
+ * spawn (libuv) does — an extension-less name as name.com then name.exe, never the extension-less file.
+ */
+export function locateWinBinary(bin, { env = process.env, exists }) {
+  if (/[\\/]/.test(bin) || /^[A-Za-z]:/.test(bin)) return exists(bin) ? bin : null;
+  const names = winPath.extname(bin) ? [bin] : [`${bin}.com`, `${bin}.exe`];
+  const path = env.PATH ?? env.Path ?? '';
+  for (const raw of String(path).split(';')) {
+    const dir = raw.trim().replace(/^"(.*)"$/, '$1');
+    if (!dir) continue;
+    const found = names.map(name => winPath.join(dir, name)).find(file => exists(file));
+    if (found) return found;
+  }
+  return null;
 }
 
 /**

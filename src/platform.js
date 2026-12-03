@@ -26,6 +26,14 @@ export const hasProcessTools = !WIN32;
  */
 export const poolStatusLine = !WIN32;
 
+/**
+ * How src/agy.js finds the agy binary on Windows (agy.exe, `\` paths, the official install folder — src/win32.js),
+ * or null for its macOS/Linux lookup. `platform` lets tests take either branch on any machine.
+ */
+export function agyBinaryLookup(platform = PLATFORM) {
+  return platform === 'win32' ? { resolve: win32.agyBin, locate: win32.locateWinBinary } : null;
+}
+
 /** Lines `stop`/`restart` print instead of signalling an unverifiable server, or null (macOS/Linux: always). */
 export const unverifiedServerHint = WIN32 ? win32.unverifiedServerHint : () => null;
 

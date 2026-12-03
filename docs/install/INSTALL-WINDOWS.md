@@ -2,7 +2,7 @@
 
 맥·리눅스의 [INSTALL-ALL.md](INSTALL-ALL.md)와 같은 결과(풀마다 래퍼 명령 + 로그온 때 뜨는 서버 + 설정)를 Windows에 한 명령으로 만든다.
 Windows 코드는 따로 된 파일에만 있다(2026-11-18 사용자 「맥이랑 윈도우 코드 섞이면 안된다」): 설치기 `scripts/install-win.mjs`,
-풀 진입점 `src/teamproxy-win32.js`, Windows 동작 `src/win32.js`(래퍼 규칙·teamcodex 가드·작업 스케줄러 stop/restart),
+풀 진입점 `src/teamproxy-win32.js`, Windows 동작 `src/win32.js`(래퍼 규칙·teamcodex 가드·작업 스케줄러 stop/restart·작업 사용자·agy.exe 찾기),
 Windows `update` `src/win32-update.js`. 공통 코드는 `src/platform.js` 한 곳에서 고른다. 맥·리눅스의 sh 래퍼·`install.py`·
 launchd·systemd는 이 파일들을 쓰지 않는다. 셀비 앱 모드(앱이 서버를 띄움)는 [APP-INSTALL.md](APP-INSTALL.md#windows)로 따로다.
 
@@ -14,7 +14,9 @@ launchd·systemd는 이 파일들을 쓰지 않는다. 셀비 앱 모드(앱이 
   래퍼·서버에 박힌다 — Node를 다른 곳으로 옮기면 설치기를 다시 돌린다.
 - 쓸 CLI는 먼저 깔고 한 번 로그인해 둔다: Claude Code 네이티브(`irm https://claude.ai/install.ps1 | iex` → `%USERPROFILE%\.local\bin\claude.exe`),
   Codex(`npm i -g @openai/codex` — teamproxy가 `%APPDATA%\npm`과 node 옆의 `@openai\codex-win32-<arch>\…\codex.exe`를 찾는다),
-  agy·grok(`%USERPROFILE%\.grok\bin\grok.exe`)·cursor-agent는 쓸 때만. 없으면 설치기가 「주의」로 알려 준다.
+  agy(`irm https://antigravity.google/cli/install.ps1 | iex` → `%LOCALAPPDATA%\agy\bin\agy.exe` — teamagy가 `TEAMAGY_AGY_BIN`(`\` 경로 그대로),
+  그 자리, PATH의 `agy.exe` 순으로 찾는다. PATH에 넣기 전에 뜬 작업 서버도 그 자리에서 찾는다)·grok(`%USERPROFILE%\.grok\bin\grok.exe`)·cursor-agent는
+  쓸 때만. 없으면 설치기가 「주의」로 알려 준다.
 - **PowerShell 5.1 주의**: BOM 없는 UTF-8 `.ps1`은 ANSI(CP949)로 읽혀 한국어가 깨진다. 이 설치는 `.ps1`을 쓰지 않는다.
   아래 명령은 창에 그대로 붙여 넣고, 스크립트로 저장할 거면 「UTF-8 with BOM」으로 저장한다. 설치기가 쓰는 `.cmd`는 cmd가
   OEM 코드 페이지로 읽어 ASCII만 넣는다(경로는 `%USERPROFILE%`·`%LOCALAPPDATA%`로 적어 한글 사용자 이름도 괜찮다. 그 밖의 경로에
@@ -36,7 +38,7 @@ node "$env:USERPROFILE\src\teamproxy\scripts\install-win.mjs" --pools all      #
 | 래퍼 | `%USERPROFILE%\.local\bin\team<풀>.cmd` | CRLF·ASCII. `TEAMCLAUDE_CONFIG`를 그 풀 설정으로 고정하고 `node <클론>\src\teamproxy-win32.js <풀> %*` |
 | 서버 | `%LOCALAPPDATA%\teamproxy\team<풀>-server.cmd` | `node <클론>\src\index.js [<풀>] server`, 로그 `%LOCALAPPDATA%\teamproxy\logs\team<풀>.log`(10 MB 넘으면 `.log.1` 하나로 돌림) |
 | 창 없이 | `%LOCALAPPDATA%\teamproxy\team<풀>-server.vbs` | `wscript`가 위 `.cmd`를 숨긴 창으로 띄우고 끝날 때까지 기다린다 |
-| 작업 | 작업 스케줄러 `team<풀>` | 로그온 트리거, InteractiveToken(그 사용자), 실패 시 1분마다 다시(9999번), 겹치면 새것 무시(IgnoreNew), 실행 시간 제한 없음. 만든 XML은 `%LOCALAPPDATA%\teamproxy\team<풀>.task.xml` |
+| 작업 | 작업 스케줄러 `team<풀>` | 로그온 트리거, InteractiveToken(그 사용자 — `whoami`가 주는 `<컴퓨터 또는 도메인>\<이름>`. ssh로 돌려도 된다: OpenSSH가 `USERDOMAIN`을 `WORKGROUP`으로 주어도 쓰지 않는다), 실패 시 1분마다 다시(9999번), 겹치면 새것 무시(IgnoreNew), 실행 시간 제한 없음. 만든 XML은 `%LOCALAPPDATA%\teamproxy\team<풀>.task.xml` |
 | 설정 | `%USERPROFILE%\.config\team<풀>.json` | **없을 때만** 만든다: `proxy.host` `127.0.0.1`(이 PC 밖에 안 열림), `allowNoAccounts`(계정 넣기 전에도 서버가 떠 있음). 있던 설정·계정은 손대지 않는다(host가 루프백이 아니면 「주의」만) |
 
 설치기는 서버가 안 떠 있는 풀의 작업을 바로 한 번 띄운다(`--no-start`면 안 띄움 — 다음 로그온 때 뜬다). 이미 그 포트에서 서버가
@@ -140,7 +142,7 @@ schtasks /Create /TN teamcodex /XML "$env:LOCALAPPDATA\teamproxy\teamcodex.task.
 
 ## 7. 시험
 
-`test/install-win.test.js`(설치기: 래퍼·서버·작업 XML·설정·넘겨받기·시작·원격 모드·Claude 상태 줄), `test/win32.test.js`(진입점·teamcodex 가드·작업으로
-stop/restart), `test/win32-update.test.js`(git 클론 갱신·되돌리기·설치기가 깐 상태 줄 맞추기), `test/codex.test.js`(npm 전역 codex.exe). 어느 OS에서나 돈다:
-`TEAMPROXY_APP_PLATFORM=win32`와 가짜 schtasks(`test/helpers/fake-schtasks.mjs`, `TEAMPROXY_WIN_SCHTASKS`)는 `node --test` 안에서만
-먹는다. 실제 작업 스케줄러·실제 풀은 건드리지 않는다. CI `windows-latest`에서도 같은 시험이 돈다.
+`test/install-win.test.js`(설치기: 래퍼·서버·작업 XML·작업 사용자·설정·넘겨받기·시작·원격 모드·Claude 상태 줄), `test/win32.test.js`(진입점·teamcodex 가드·작업으로
+stop/restart·작업 사용자·agy.exe 찾기), `test/agy.test.js`(agy.exe 찾기 — Windows에서도 고르기를 거쳐), `test/win32-update.test.js`(git 클론 갱신·되돌리기·설치기가 깐 상태 줄 맞추기), `test/codex.test.js`(npm 전역 codex.exe). 어느 OS에서나 돈다:
+`TEAMPROXY_APP_PLATFORM=win32`와 가짜 schtasks(`test/helpers/fake-schtasks.mjs`, `TEAMPROXY_WIN_SCHTASKS`)·가짜 whoami 출력(`TEAMPROXY_WIN_WHOAMI`,
+빈 값 = 답 없음)은 `node --test` 안에서만 먹는다. 실제 작업 스케줄러·실제 풀은 건드리지 않는다. CI `windows-latest`에서도 같은 시험이 돈다.

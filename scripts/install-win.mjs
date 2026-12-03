@@ -18,7 +18,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const src = file => import(pathToFileURL(join(ROOT, 'src', file)).href);
-const { POOLS, decodeSchtasksOutput, schtasks, taskExists } = await src('win32.js');
+const { POOLS, decodeSchtasksOutput, schtasks, taskExists, taskUser } = await src('win32.js');
 const { isOurStatusLine } = await src('hud/render.js');
 const { STATUSLINE_ASSETS } = await src('update.js');
 // Same default bundle as INSTALL-ALL (§1 teamcodex, §1-2 teamclaude); agy·grok·cursor are opt-in there too.
@@ -332,7 +332,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
   L.dir = join(L.local, 'teamproxy');
   const bin = join(home, '.local', 'bin');
   const node = process.execPath;
-  const user = env.USERDOMAIN ? `${env.USERDOMAIN}\\${env.USERNAME}` : env.USERNAME;
+  const user = taskUser(env);
   if (!user) throw new Fail('USERNAME이 없어 작업의 사용자를 정할 수 없습니다.');
   const when = stamp();
   const notes = [];
@@ -488,7 +488,10 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       const { resolveCodexCliBin } = await src('codex.js');
       if (resolveCodexCliBin({ env }) === 'codex' && !where('codex')) notes.push('Codex CLI가 없습니다 — npm i -g @openai/codex');
     }
-    if (pool === 'agy' && !where('agy')) notes.push('agy(Antigravity CLI)가 PATH에 없습니다 — 깔고 agy에서 한 번 로그인');
+    // The lookup teamagy itself uses: the official install folder, then agy.exe on PATH.
+    if (pool === 'agy' && !(await src('agy.js')).locateAgyBinary({ env })) {
+      notes.push('agy(Antigravity CLI)가 없습니다 — PowerShell: irm https://antigravity.google/cli/install.ps1 | iex 뒤 agy에서 한 번 로그인');
+    }
     if (pool === 'grok' && !existsSync(join(home, '.grok', 'bin', 'grok.exe')) && !where('grok')) notes.push('grok(Grok Build CLI)가 없습니다 — 깔고 grok에서 한 번 로그인');
     if (pool === 'cursor' && !where('cursor-agent')) notes.push('cursor-agent가 PATH에 없습니다 — 깔고 cursor-agent login');
   }
