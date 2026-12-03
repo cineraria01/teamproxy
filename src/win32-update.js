@@ -71,7 +71,9 @@ function liveOps(pollMs, say) {
     quiesce: (pools, waitMs) => quiesce(pools, waitMs, pollMs),
     probe: p => probeModels(p),
     async restart(p) {
-      const failure = await taskLifecycle('restart', { cli: p.pool, isUp: async () => Boolean(await liveStatus(p)), say });
+      const failure = await taskLifecycle('restart', {
+        cli: p.pool, port: p.port, root: SELF_ROOT, isUp: async () => Boolean(await liveStatus(p)), say,
+      });
       return failure ?? `작업 ${p.pool}이 없어졌습니다`;
     },
     async verify(p) {

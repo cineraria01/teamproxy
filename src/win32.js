@@ -4,6 +4,7 @@
 // (scripts/install-win.mjs). Guides: docs/install/INSTALL-WINDOWS.md, INSTALL-ALL.md §9-5.
 import { spawnSync } from 'node:child_process';
 import { win32 as winPath } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { waitFor } from './platform.js'; // the one monotonic wait (a cycle: platform.js reads only functions here)
 
 /**
@@ -169,15 +170,93 @@ export function locateWinBinary(bin, { env = process.env, exists }) {
   return null;
 }
 
+/** The clone this code runs from, which is the clone the installed servers run (scripts/install-win.mjs). */
+const SELF_ROOT = winPath.dirname(winPath.dirname(fileURLToPath(import.meta.url)));
+
+/** The PowerShell query behind winProcesses: pids listening on `port`, every node.exe and cmd.exe (CIM). */
+function processQuery(port) {
+  return [
+    "$ProgressPreference = 'SilentlyContinue'",
+    '[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false',
+    `$l = @(Get-NetTCPConnection -State Listen -LocalPort ${port} -ErrorAction SilentlyContinue | ForEach-Object { $_.OwningProcess })`,
+    '$p = @(Get-CimInstance Win32_Process -Filter "Name=\'node.exe\' OR Name=\'cmd.exe\'" | ForEach-Object '
+      + '{ @{ pid = $_.ProcessId; ppid = $_.ParentProcessId; name = $_.Name; cmd = $_.CommandLine } })',
+    'ConvertTo-Json -Compress -Depth 3 @{ listen = $l; procs = $p }',
+  ].join('\n');
+}
+
 /**
- * Stop, and for `restart` start again, a pool the installer runs as the scheduled task `<cli>`. Task Scheduler
- * ends the whole process tree it started, so no pid is ever signalled here. `isUp()` = a TeamClaude server answers
- * on the pool's port. `/End` is a hard stop, so `quiesce()` (idle + deployment drain, src/update.js) runs first;
- * when it times out the stop goes ahead and says so. Returns null when `cli` is a task's name nowhere (the
+ * What runs on this PC, for finding a task's server: { listen: pids on `port`, procs: [{pid, ppid, name, cmd}] }
+ * of node.exe and cmd.exe, or null when it cannot be read (a pid is never taken on faith).
+ */
+export function winProcesses(port, run = spawnSync) {
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) return null;
+  const script = Buffer.from(processQuery(port), 'utf16le').toString('base64');
+  const r = run('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', script],
+    { encoding: 'utf8', timeout: 30_000, windowsHide: true });
+  return r.status === 0 ? parseWinProcesses(r.stdout) : null;
+}
+
+/** The query's JSON (ConvertTo-Json may print a one-element array as its element). null on anything else. */
+export function parseWinProcesses(text) {
+  let j;
+  try { j = JSON.parse(String(text ?? '').replace(/^﻿/, '').trim()); } catch { return null; }
+  if (!j || typeof j !== 'object' || Array.isArray(j)) return null;
+  const list = v => (v == null ? [] : Array.isArray(v) ? v : [v]);
+  const listen = [...new Set(list(j.listen).map(Number).filter(Number.isInteger))];
+  const procs = list(j.procs).filter(p => p && Number.isInteger(p.pid)).map(p => ({
+    pid: p.pid, ppid: Number.isInteger(p.ppid) ? p.ppid : null, name: String(p.name ?? ''), cmd: String(p.cmd ?? ''),
+  }));
+  return { listen, procs };
+}
+
+/** A Windows command line compared as Windows does paths: case, `/` vs `\` and doubled `\` do not matter. */
+const winNorm = s => String(s).toLowerCase().replaceAll('/', '\\').replace(/\\+/g, '\\');
+
+/**
+ * The server the scheduled task `<cli>` started, from a winProcesses snapshot: the one pid on the port is node.exe
+ * running this clone's `src\index.js <prefix> server` (nothing more), and its parent is cmd.exe running
+ * `<cli>-server.cmd` (scripts/install-win.mjs). → { tree: the cmd pid, server: the node pid }, else { why }.
+ */
+export function taskServer(snapshot, { cli, root = SELF_ROOT }) {
+  if (!snapshot) return { why: '프로세스 목록을 읽지 못함(PowerShell)' };
+  const { listen, procs } = snapshot;
+  if (listen.length !== 1) {
+    return { why: listen.length ? `그 포트를 듣는 프로세스가 여럿(pid ${listen.join(', ')})` : '그 포트를 듣는 프로세스를 찾지 못함' };
+  }
+  const pool = Object.values(POOLS).find(p => p.cli === cli);
+  const args = [...(pool?.prefix ?? []), 'server'];
+  const entry = winNorm(winPath.join(root, 'src', 'index.js'));
+  const node = procs.find(p => p.pid === listen[0]);
+  if (!node) return { why: `포트를 듣는 pid ${listen[0]}이 node.exe가 아님` };
+  if (node.name.toLowerCase() !== 'node.exe') return { why: `포트를 듣는 pid ${node.pid}이 node.exe가 아님(${node.name})` };
+  const line = winNorm(node.cmd);
+  const at = line.indexOf(entry);
+  const rest = at >= 0 && (at === 0 || /["\s]/.test(line[at - 1])) ? line.slice(at + entry.length) : null;
+  if (!pool || rest === null || !/^"?(\s|$)/.test(rest) || rest.replace(/^"/, '').trim().split(/\s+/).join(' ') !== args.join(' ')) {
+    return { why: `pid ${node.pid}의 명령줄이 이 클론의 ${winPath.join(root, 'src', 'index.js')} ${args.join(' ')}가 아님: ${node.cmd}` };
+  }
+  const parent = procs.find(p => p.pid === node.ppid);
+  const script = new RegExp(`\\\\${cli.toLowerCase()}-server\\.cmd(?:"|\\s|$)`);
+  if (!parent || parent.name.toLowerCase() !== 'cmd.exe' || !script.test(winNorm(parent.cmd))) {
+    return { why: `node pid ${node.pid}의 부모(pid ${node.ppid})가 ${cli}-server.cmd를 돌리는 cmd.exe가 아님` };
+  }
+  return { tree: parent.pid, server: node.pid };
+}
+
+/**
+ * Stop, and for `restart` start again, a pool the installer runs as the scheduled task `<cli>`. `schtasks /End`
+ * ends only the task's first process, wscript (chw2372 2026-12-03: cmd running `<cli>-server.cmd` and the node
+ * server under it kept the port). So when the server still answers `endMs` after /End, the process tree on `port`
+ * is ended with `taskkill /T /F` — only when taskServer verifies it is this task's (`processes(port)`, the
+ * winProcesses snapshot); anything else is left running and the line says why. `isUp()` = a TeamClaude server
+ * answers on the pool's port. `/End` is a hard stop, so `quiesce()` (idle + deployment drain, src/update.js) runs
+ * first; when it times out the stop goes ahead and says so. Returns null when `cli` is a task's name nowhere (the
  * caller's usual path applies), else an error line or '' on success.
  */
 export async function taskLifecycle(verb, {
-  cli, isUp, quiesce = async () => ({ ok: true }), run = spawnSync, say = console.log, stopMs = 15_000, startMs = 120_000,
+  cli, isUp, port, root = SELF_ROOT, processes = winProcesses, quiesce = async () => ({ ok: true }), run = spawnSync,
+  say = console.log, endMs = 3000, stopMs = 15_000, startMs = 120_000,
 }) {
   if (!taskExists(cli, run)) return null;
   if (await isUp()) {
@@ -189,9 +268,18 @@ export async function taskLifecycle(verb, {
       await quiet.release?.();
       return `schtasks /End /TN ${cli} 실패(종료 ${ended.status})`;
     }
-    if (!await waitFor(async () => !await isUp(), stopMs, 250)) {
-      return `작업 ${cli}을 끝냈지만 서버가 계속 응답합니다 — 이 작업이 띄운 서버가 아닙니다(예: ${cli} run이 자동으로 띄운 것). `
-        + 'netstat -ano | findstr LISTENING 으로 그 포트의 pid를 찾아 tasklist /FI "PID eq <pid>" 로 node.exe인지 본 뒤 taskkill /PID <pid> /T /F';
+    if (!await waitFor(async () => !await isUp(), endMs, 250)) {
+      const found = taskServer(await processes(port), { cli, root });
+      if (found.why) {
+        return `작업 ${cli}을 끝냈지만(schtasks /End) 서버가 계속 응답합니다 — 이 작업이 띄운 서버인지 확인하지 못해 끄지 않았습니다(${found.why}). `
+          + `손으로: netstat -ano | findstr :${port} 로 pid를 찾아 tasklist /FI "PID eq <pid>" 로 무엇인지 본 뒤 taskkill /PID <pid> /T /F`;
+      }
+      const kill = `taskkill /PID ${found.tree} /T /F`;
+      const killed = run('taskkill', ['/PID', String(found.tree), '/T', '/F'], { encoding: 'utf8', timeout: 30_000, windowsHide: true });
+      if (!await waitFor(async () => !await isUp(), stopMs, 250)) {
+        return `${kill}(종료 ${killed.status}) 뒤에도 서버가 계속 응답합니다 — netstat -ano | findstr :${port} 로 보세요`;
+      }
+      say(`[${cli}] 작업 /End 뒤에도 남은 서버(cmd pid ${found.tree} → node pid ${found.server}, ${cli}-server.cmd)를 끝냈습니다(${kill}).`);
     }
     say(`[${cli}] 서버를 껐습니다(작업 ${cli} 끝냄).`);
   } else if (verb === 'stop') {

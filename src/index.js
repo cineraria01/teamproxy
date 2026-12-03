@@ -2630,7 +2630,8 @@ async function exitThroughService(verb) {
     return `the server outside the supervisor (pid ${r.pid ?? '?'}) could not be stopped (${why}).`;
   };
   const failure = await serviceLifecycle(verb, {
-    cli: cliName(), configPath: getConfigPath(), isUp, livePid, stopOutside, quiesce: quiesceRunningServer,
+    cli: cliName(), configPath: getConfigPath(), port: (await loadConfig())?.proxy?.port, isUp, livePid, stopOutside,
+    quiesce: quiesceRunningServer,
   });
   if (failure === null) return;
   if (failure) console.error(`[${cliName()}] ${failure}`);

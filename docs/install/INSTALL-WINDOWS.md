@@ -83,10 +83,14 @@ Get-Content "$env:LOCALAPPDATA\teamproxy\logs\teamcodex.log" -Tail 50
 ## 3. 다시 띄우기·끄기·갱신
 
 - `team<풀> restart` = 요청 0과 drain을 최대 15초 기다린 뒤(넘기면 「진행 중 요청 N개가 끊깁니다」) 작업 `team<풀>`을 끝내고
-  (작업 스케줄러가 그 작업이 띄운 프로세스 트리를 강제로 끝낸다 — 맥의 SIGTERM과 달리 서버의 종료 처리가 돌지 않아 1분마다 쓰는
-  quota 기록의 마지막 1분이 빠질 수 있다) 포트가 비면 다시 띄워
-  응답할 때까지(최대 120초) 기다린다. `team<풀> stop` = 끝내기만(다음 로그온·`restart`·`schtasks /Run /TN team<풀>` 때 다시 뜬다).
-  작업을 끝내도 서버가 계속 응답하면(예: `team<풀> run`이 작업 밖에서 자동으로 띄운 서버) pid에 신호를 보내지 않고 손 절차를 알린 뒤 종료 1.
+  (`schtasks /End`, 강제 종료 — 맥의 SIGTERM과 달리 서버의 종료 처리가 돌지 않아 1분마다 쓰는 quota 기록의 마지막 1분이 빠질 수
+  있다) 포트가 비면 다시 띄워 응답할 때까지(최대 120초) 기다린다. `team<풀> stop` = 끝내기만(다음 로그온·`restart`·
+  `schtasks /Run /TN team<풀>` 때 다시 뜬다).
+  `/End`는 작업의 첫 프로세스(wscript)만 끝낸다 — 그 아래 cmd(`team<풀>-server.cmd`)와 node 서버는 살아서 포트를 계속 쥘 수 있다
+  (2026-12-03 실측). 그래서 `/End` 뒤 3초 안에 포트가 비지 않으면 그 포트를 듣는 pid를 PowerShell(`Get-NetTCPConnection`·
+  `Win32_Process`)로 읽어, 그것이 이 클론의 `src\index.js <풀 접두> server`를 돌리는 node.exe이고 부모가 `team<풀>-server.cmd`를
+  돌리는 cmd.exe일 때만 그 cmd pid를 `taskkill /PID <pid> /T /F`로 끝낸다. 그렇게 확인되지 않는 서버(예: 작업 밖에서 손으로 띄운 것,
+  다른 클론의 것)는 끄지 않고 무엇이 어긋났는지와 손 절차를 알린 뒤 종료 1.
   작업이 없는 기계(앱 모드·옛 손 설치)는 전처럼 안내만 한다([INSTALL-ALL §9-5](INSTALL-ALL.md#9-5-windows--teamclaudecmd와-windows에서만-다른-것)).
 - `team<풀> update` — 로컬 풀이면 어느 풀에서 불러도 같다(클론 하나를 다섯 풀이 같이 쓴다. `--all`도 같은 뜻. 원격 풀 모드의
   teamclaude는 update를 받지 않으니 §4의 git pull):
@@ -126,7 +130,7 @@ teamclaude 래퍼만 만들고 작업·서버는 만들지 않은 채 `teamclaud
 설정 파일은 그대로다. 돌고 있는 서버는 끄지 않는다 — 새 작업으로 옮기려면:
 - 그 서버를 손 설치 **작업**이 띄웠으면(같은 이름 작업) `team<풀> restart`가 그 작업을 끝내고 새 작업으로 띄운다.
 - 콘솔 창·다른 방법으로 띄웠으면 그 창에서 끄거나(`Ctrl+C`), `tasklist /FI "IMAGENAME eq node.exe"`·`netstat -ano | findstr :<포트>`로
-  pid를 확인해 `taskkill /PID <pid> /T /F` 한 뒤 `schtasks /Run /TN team<풀>`. (`restart`는 작업이 띄우지 않은 서버를 끄지 않고 이 안내를 낸다.)
+  pid를 확인해 `taskkill /PID <pid> /T /F` 한 뒤 `schtasks /Run /TN team<풀>`. (`restart`는 작업이 띄운 것으로 확인되지 않는 서버를 끄지 않고 이 안내를 낸다.)
 옛 손 설치의 한 줄 shim(`@call …\scripts\win32\teamclaude.cmd`)도 같은 이름이라 바뀐다.
 
 ## 6. 되돌리기·지우기

@@ -9,7 +9,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  agyBin, codexExecConfigError, decodeSchtasksOutput, locateWinBinary, taskLifecycle, taskStart, taskUser,
+  agyBin, codexExecConfigError, decodeSchtasksOutput, locateWinBinary, parseWinProcesses, taskLifecycle, taskServer, taskStart,
+  taskUser,
 } from '../src/win32.js';
 import { quiesce } from '../src/update.js';
 import { CLOSED_PORT } from './helpers/ports.js';
@@ -79,10 +80,20 @@ test('stop through the task (win32): no server → nothing ended; without the ta
   }
 });
 
-/** A scripted schtasks: /End takes the server down, /Run brings it up (unless told otherwise). */
-function fakeRun({ task = true, endWorks = true, endStatus = 0, runStatus = 0, startsServer = true, up = true } = {}) {
+/**
+ * A scripted schtasks: /End takes the server down, /Run brings it up (unless told otherwise). taskkill is logged as
+ * `taskkill <args>` and takes the server down when `killWorks`.
+ */
+function fakeRun({
+  task = true, endWorks = true, endStatus = 0, runStatus = 0, startsServer = true, up = true, killWorks = true, killStatus = 0,
+} = {}) {
   const state = { up, calls: [] };
-  state.run = (_cmd, args) => {
+  state.run = (cmd, args) => {
+    if (cmd === 'taskkill') {
+      state.calls.push(`taskkill ${args.join(' ')}`);
+      if (killWorks) state.up = false;
+      return { status: killStatus };
+    }
     state.calls.push(args[0]);
     if (args[0] === '/Query') return { status: task ? 0 : 1 };
     if (args[0] === '/End' && endStatus) return { status: endStatus };
@@ -115,7 +126,7 @@ test('taskLifecycle: no task → null; restart = End, wait down, Run, wait up; f
   assert.deepEqual(s.calls, ['/Query', '/Run']);
 
   s = fakeRun({ endWorks: false });
-  assert.match(await taskLifecycle('restart', opts(s)), /계속 응답합니다.*taskkill/);
+  assert.match(await taskLifecycle('restart', { ...opts(s), processes: () => null, endMs: 50 }), /계속 응답합니다.*taskkill/);
   assert.deepEqual(s.calls, ['/Query', '/End'], 'not started again over a server it did not stop');
 
   s = fakeRun({ runStatus: 1 });
@@ -142,6 +153,106 @@ test('taskLifecycle: no task → null; restart = End, wait down, Run, wait up; f
   assert.ok(performance.now() - started < 1000, 'no wait for a server that was never asked to stop');
   assert.equal(released, 1, 'the drain is lifted so the live server serves again');
   assert.deepEqual(s.calls, ['/Query', '/End']);
+});
+
+// chw2372 2026-12-03: `schtasks /End` ended only the task's first process (wscript); cmd running team<pool>-server.cmd
+// and node `index.js <prefix> server` under it kept the port. What the PC showed, as the process query returns it.
+const ROOT = 'C:\\Users\\ciner\\src\\teamproxy';
+const SERVER_CMD = { pid: 23808, ppid: 17604, name: 'cmd.exe', cmd: 'C:\\Windows\\system32\\cmd.exe /d /s /c ""C:\\Users\\ciner\\AppData\\Local\\teamproxy\\teamagy-server.cmd""' };
+const SERVER_NODE = { pid: 15108, ppid: 23808, name: 'node.exe', cmd: '"C:\\Program Files\\nodejs\\\\node.exe" "C:\\Users\\ciner\\src\\teamproxy\\src\\index.js" agy server' };
+const WORKER = { pid: 15300, ppid: 15108, name: 'node.exe', cmd: '"C:\\Program Files\\nodejs\\node.exe" C:\\Users\\ciner\\src\\teamproxy\\src\\index.js agy server' };
+const left = (overrides = {}) => ({ listen: [15108], procs: [SERVER_CMD, { ...SERVER_NODE, ...overrides }, WORKER] });
+
+test('taskLifecycle: /End leaves the task\'s cmd + node on the port → that tree (verified pids only) is ended, then started', async () => {
+  const s = fakeRun({ endWorks: false });
+  const said = [];
+  const asked = [];
+  const processes = port => { asked.push(port); return left(); };
+  const failure = await taskLifecycle('restart', {
+    cli: 'teamagy', port: 3458, root: ROOT, processes, isUp: s.isUp, run: s.run, say: line => said.push(line), endMs: 50, stopMs: 300, startMs: 300,
+  });
+  assert.equal(failure, '');
+  assert.deepEqual(asked, [3458]);
+  assert.deepEqual(s.calls, ['/Query', '/End', 'taskkill /PID 23808 /T /F', '/Run']);
+  assert.match(said.join('\n'), /남은 서버.*cmd pid 23808.*node pid 15108/);
+  assert.equal(s.up, true);
+
+  // stop: same, and nothing started.
+  const t = fakeRun({ endWorks: false });
+  assert.equal(await taskLifecycle('stop', {
+    cli: 'teamagy', port: 3458, root: ROOT, processes: () => left(), isUp: t.isUp, run: t.run, say: () => {}, endMs: 50, stopMs: 300,
+  }), '');
+  assert.deepEqual(t.calls, ['/Query', '/End', 'taskkill /PID 23808 /T /F']);
+  assert.equal(t.up, false);
+
+  // taskkill went through but the port still answers: say so, start nothing.
+  const u = fakeRun({ endWorks: false, killWorks: false, killStatus: 128 });
+  assert.match(await taskLifecycle('restart', {
+    cli: 'teamagy', port: 3458, root: ROOT, processes: () => left(), isUp: u.isUp, run: u.run, say: () => {}, endMs: 50, stopMs: 300,
+  }), /taskkill \/PID 23808 \/T \/F.*종료 128.*계속 응답합니다/);
+  assert.deepEqual(u.calls, ['/Query', '/End', 'taskkill /PID 23808 /T /F']);
+});
+
+test('taskLifecycle: a server it cannot verify as the task\'s is never killed, and the line says why', async () => {
+  const cases = {
+    'process list unreadable': () => null,
+    'another clone': () => left({ cmd: '"C:\\Program Files\\nodejs\\node.exe" "D:\\other\\src\\index.js" agy server' }),
+    'another pool': () => left({ cmd: SERVER_NODE.cmd.replace(' agy server', ' codex server') }),
+    'extra argument': () => left({ cmd: `${SERVER_NODE.cmd} --tui` }),
+    'not node': () => left({ name: 'python.exe' }),
+    'started by run, not the task': () => ({ listen: [15108], procs: [
+      { ...SERVER_CMD, cmd: 'C:\\Windows\\system32\\cmd.exe /c C:\\Users\\ciner\\.local\\bin\\teamagy.cmd run' }, SERVER_NODE] }),
+    'another pool\'s server.cmd': () => ({ listen: [15108], procs: [
+      { ...SERVER_CMD, cmd: SERVER_CMD.cmd.replace('teamagy-server', 'teamgrok-server') }, SERVER_NODE] }),
+    'parent gone': () => ({ listen: [15108], procs: [SERVER_NODE] }),
+    'nobody listens': () => ({ listen: [], procs: [SERVER_CMD, SERVER_NODE] }),
+    'two listeners': () => ({ listen: [15108, 999], procs: [SERVER_CMD, SERVER_NODE] }),
+  };
+  for (const [name, processes] of Object.entries(cases)) {
+    const s = fakeRun({ endWorks: false });
+    const failure = await taskLifecycle('restart', {
+      cli: 'teamagy', port: 3458, root: ROOT, processes, isUp: s.isUp, run: s.run, say: () => {}, endMs: 50, stopMs: 300,
+    });
+    assert.deepEqual(s.calls, ['/Query', '/End'], `${name}: no taskkill, no /Run`);
+    assert.match(failure, /확인하지 못해 끄지 않았습니다/, name);
+    assert.doesNotMatch(failure, /이 작업이 띄운 서버가 아닙니다/, `${name}: the old claim is not made`);
+    assert.match(failure, /taskkill \/PID <pid> \/T \/F/, name);
+  }
+});
+
+test('taskServer: claude has no prefix; case, slashes and doubled backslashes do not matter', () => {
+  const claude = {
+    listen: [7],
+    procs: [
+      { pid: 6, ppid: 1, name: 'CMD.EXE', cmd: 'cmd.exe /d /s /c ""c:\\users\\ciner\\appdata\\local\\teamproxy\\TEAMCLAUDE-server.cmd""' },
+      { pid: 7, ppid: 6, name: 'node.exe', cmd: '"C:\\Program Files\\nodejs\\node.exe" "c:/users/ciner/src/teamproxy\\\\src\\index.js"  server ' },
+    ],
+  };
+  assert.deepEqual(taskServer(claude, { cli: 'teamclaude', root: ROOT }), { tree: 6, server: 7 });
+  assert.match(taskServer(claude, { cli: 'teamcodex', root: ROOT }).why, /index\.js codex server가 아님/);
+  const codexLine = { ...claude, procs: [claude.procs[0], { ...claude.procs[1], cmd: `${claude.procs[1].cmd}`.replace(' server', ' codex server') }] };
+  assert.deepEqual(taskServer(codexLine, { cli: 'teamcodex', root: ROOT }), {
+    why: 'node pid 7의 부모(pid 6)가 teamcodex-server.cmd를 돌리는 cmd.exe가 아님',
+  }, 'teamclaude-server.cmd is not teamcodex\'s');
+  // "server" alone is not "agy server" — and a clone whose path merely starts with ROOT is another clone.
+  assert.ok(taskServer(claude, { cli: 'teamagy', root: ROOT }).why);
+  const longer = { ...claude, procs: [claude.procs[0], { ...claude.procs[1], cmd: 'node "C:\\Users\\ciner\\src\\teamproxy2\\src\\index.js" server' }] };
+  assert.ok(taskServer(longer, { cli: 'teamclaude', root: ROOT }).why);
+});
+
+test('parseWinProcesses: the PowerShell query\'s JSON (BOM, one-element shapes), null on anything else', () => {
+  const text = '\ufeff{"procs":[{"cmd":"C:\\\\Windows\\\\system32\\\\cmd.exe /d /s /c g","pid":27256,"ppid":25964,"name":"cmd.exe"},'
+    + '{"cmd":null,"pid":4,"ppid":0,"name":"node.exe"}],"listen":[15108,15108]}\r\n';
+  assert.deepEqual(parseWinProcesses(text), {
+    listen: [15108],
+    procs: [{ pid: 27256, ppid: 25964, name: 'cmd.exe', cmd: 'C:\\Windows\\system32\\cmd.exe /d /s /c g' }, { pid: 4, ppid: 0, name: 'node.exe', cmd: '' }],
+  });
+  assert.deepEqual(parseWinProcesses('{"procs":{"pid":1,"ppid":0,"name":"cmd.exe","cmd":"x"},"listen":5}'),
+    { listen: [5], procs: [{ pid: 1, ppid: 0, name: 'cmd.exe', cmd: 'x' }] });
+  assert.deepEqual(parseWinProcesses('{"procs":[],"listen":[]}'), { listen: [], procs: [] });
+  assert.equal(parseWinProcesses(''), null);
+  assert.equal(parseWinProcesses('#< CLIXML'), null);
+  assert.equal(parseWinProcesses('[]'), null);
 });
 
 test('quiesce (src/update.js) hands back release(): the drain it engaged is lifted again', async () => {
