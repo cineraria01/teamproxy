@@ -38,7 +38,7 @@ node "$env:USERPROFILE\src\teamproxy\scripts\install-win.mjs" --pools all      #
 | 래퍼 | `%USERPROFILE%\.local\bin\team<풀>.cmd` | CRLF·ASCII. `TEAMCLAUDE_CONFIG`를 그 풀 설정으로 고정하고 `node <클론>\src\teamproxy-win32.js <풀> %*` |
 | 서버 | `%LOCALAPPDATA%\teamproxy\team<풀>-server.cmd` | `node <클론>\src\index.js [<풀>] server`, 로그 `%LOCALAPPDATA%\teamproxy\logs\team<풀>.log`(10 MB 넘으면 `.log.1` 하나로 돌림) |
 | 창 없이 | `%LOCALAPPDATA%\teamproxy\team<풀>-server.vbs` | `wscript`가 위 `.cmd`를 숨긴 창으로 띄우고 끝날 때까지 기다린다 |
-| 작업 | 작업 스케줄러 `team<풀>` | 로그온 트리거, InteractiveToken(그 사용자 — `whoami`가 주는 `<컴퓨터 또는 도메인>\<이름>`. ssh로 돌려도 된다: OpenSSH가 `USERDOMAIN`을 `WORKGROUP`으로 주어도 쓰지 않는다), 실패 시 1분마다 다시(9999번), 겹치면 새것 무시(IgnoreNew), 실행 시간 제한 없음. 만든 XML은 `%LOCALAPPDATA%\teamproxy\team<풀>.task.xml` |
+| 작업 | 작업 스케줄러 `team<풀>` | 로그온 트리거, InteractiveToken(그 사용자 `<컴퓨터 또는 도메인>\<USERNAME>` — 앞쪽은 `whoami`가 주는 것, 대소문자만 다르면 환경 변수 철자. ssh로 돌려도 된다: OpenSSH가 `USERDOMAIN`을 `WORKGROUP`으로 주어도 쓰지 않는다), 실패 시 1분마다 다시(9999번), 겹치면 새것 무시(IgnoreNew), 실행 시간 제한 없음. 만든 XML은 `%LOCALAPPDATA%\teamproxy\team<풀>.task.xml` |
 | 설정 | `%USERPROFILE%\.config\team<풀>.json` | **없을 때만** 만든다: `proxy.host` `127.0.0.1`(이 PC 밖에 안 열림), `allowNoAccounts`(계정 넣기 전에도 서버가 떠 있음). 있던 설정·계정은 손대지 않는다(host가 루프백이 아니면 「주의」만) |
 
 설치기는 서버가 안 떠 있는 풀의 작업을 바로 한 번 띄운다(`--no-start`면 안 띄움 — 다음 로그온 때 뜬다). 이미 그 포트에서 서버가
