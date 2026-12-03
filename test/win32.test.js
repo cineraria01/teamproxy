@@ -9,8 +9,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  agyBin, codexExecConfigError, decodeSchtasksOutput, locateWinBinary, parseWinProcesses, taskLifecycle, taskServer, taskStart,
-  taskUser,
+  agyBin, agyStatusLine, codexExecConfigError, decodeSchtasksOutput, locateWinBinary, parseWinProcesses, taskLifecycle, taskServer,
+  taskStart, taskUser,
 } from '../src/win32.js';
 import { quiesce } from '../src/update.js';
 import { CLOSED_PORT } from './helpers/ports.js';
@@ -336,4 +336,39 @@ test('agy on Windows: TEAMAGY_AGY_BIN as typed, the official install folder, agy
   assert.equal(locateWinBinary('agy', { env: { PATH: path }, exists: only(`${local}\\agy\\bin\\agy`) }), null, 'no extension-less file');
   assert.equal(locateWinBinary('agy.exe', { env: { PATH: path }, exists: only(exe) }), exe);
   assert.equal(locateWinBinary('agy', { env: { PATH: `"${local}\\agy\\bin"` }, exists: only(exe) }), exe, 'a quoted PATH entry');
+});
+
+test('agyStatusLine on Windows: quote-free cmd /c command, PATH fixup, and env fallback for spaces/specials/Unicode', () => {
+  const nodeDir = 'C:\\Program Files\\nodejs';
+  const nodeExe = `${nodeDir}\\node.exe`;
+  const script = 'C:\\Users\\ciner\\src\\teamproxy\\src\\hud\\pool-statusline.js';
+  const config = 'C:\\Users\\ciner\\.config\\teamagy.json';
+  const only = (...paths) => p => paths.includes(p);
+
+  // Clean ASCII paths with node already first on PATH: direct command, zero quotes, zero env overrides.
+  const clean = agyStatusLine({ node: nodeExe, script, configPath: config, env: { Path: `C:\\Windows;${nodeDir}` }, exists: only(nodeExe) });
+  assert.equal(clean.args[0], '--settings');
+  const parsedClean = JSON.parse(clean.args[1]);
+  assert.equal(parsedClean.statusLine.type, 'command');
+  assert.equal(parsedClean.statusLine.stack_with_default, true);
+  assert.equal(parsedClean.statusLine.command, `node ${script} --pool agy --config ${config}`);
+  assert.doesNotMatch(parsedClean.statusLine.command, /"/, 'agy.exe Go exec.Command cmd /c escapes double quotes');
+  assert.deepEqual(clean.env, {});
+
+  // Node missing from PATH (or another node comes first): node.exe folder is prepended to the existing Path key.
+  const other = 'C:\\Other\\node.exe';
+  const prepended = agyStatusLine({ node: nodeExe, script, configPath: config, env: { Path: 'C:\\Other' }, exists: only(other, nodeExe) });
+  assert.deepEqual(prepended.env, { Path: `${nodeDir};C:\\Other` });
+
+  // Paths with spaces, cmd metacharacters or Korean: zero quotes/specials in command, passed through env vars.
+  const spacedScript = 'C:\\Users\\John Doe\\src\\teamproxy\\src\\hud\\pool-statusline.js';
+  const unicodeConfig = 'C:\\Users\\홍길동\\.config\\teamagy&1.json';
+  const special = agyStatusLine({
+    node: nodeExe, script: spacedScript, configPath: unicodeConfig, env: { PATH: nodeDir }, exists: only(nodeExe),
+  });
+  const cmd = JSON.parse(special.args[1]).statusLine.command;
+  assert.doesNotMatch(cmd, /["'&|<>^%!;=]/, 'no double quotes or cmd metacharacters');
+  assert.equal(cmd, 'node -e import(process.env.TEAMPROXY_STATUSLINE_URL).then(function(m){m.main(process.argv.slice(1))}) -- --pool agy');
+  assert.equal(special.env.TEAMPROXY_STATUSLINE_URL, 'file:///C:/Users/John%20Doe/src/teamproxy/src/hud/pool-statusline.js');
+  assert.equal(special.env.TEAMPROXY_STATUSLINE_CONFIG, unicodeConfig);
 });

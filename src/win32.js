@@ -3,8 +3,9 @@
 // scripts/win32/teamclaude.cmd → src/teamclaude-win32.js; installed pools use src/teamproxy-win32.js
 // (scripts/install-win.mjs). Guides: docs/install/INSTALL-WINDOWS.md, INSTALL-ALL.md §9-5.
 import { spawnSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { win32 as winPath } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { waitFor } from './platform.js'; // the one monotonic wait (a cycle: platform.js reads only functions here)
 
 /**
@@ -168,6 +169,58 @@ export function locateWinBinary(bin, { env = process.env, exists }) {
     if (found) return found;
   }
   return null;
+}
+
+/** A word safe unquoted in `cmd.exe /c` (ASCII, no whitespace, quotes or cmd metacharacters). */
+const SAFE_CMD_WORD = /^[A-Za-z0-9_./:\\-]+$/;
+
+/** Convert a Windows (or test POSIX) path to a `file://` URL for dynamic `import()`. */
+function winFileUrl(p) {
+  if (/^[A-Za-z]:[\\/]/.test(p)) {
+    const [drive, ...parts] = p.replaceAll('\\', '/').split('/');
+    return `file:///${drive}/${parts.map(encodeURIComponent).join('/')}`;
+  }
+  if (p.startsWith('\\\\')) {
+    const [host, ...parts] = p.slice(2).replaceAll('\\', '/').split('/');
+    return `file://${host}/${parts.map(encodeURIComponent).join('/')}`;
+  }
+  return pathToFileURL(p).href;
+}
+
+/**
+ * agy `--settings` and child env overrides on Windows. agy.exe runs `statusLine.command` through Go's
+ * `exec.Command("cmd", "/c", command)`, which escapes every `"` to `\"` (measured on chw2372, agy 1.5.23), so
+ * quoted paths like `"C:/Program Files/nodejs/node.exe"` fail in cmd.exe. Bare `node` (with `node.exe`'s folder
+ * prepended to PATH when it is not already the `node` found there) avoids quoting Node; paths with spaces, cmd
+ * metacharacters or non-ASCII go through env vars and `node -e import(...)` with zero quotes or cmd specials.
+ */
+export function agyStatusLine({ node = process.execPath, script, configPath, env = process.env, exists = existsSync }) {
+  const envPatch = {};
+  const isNodeExe = /^node(\.exe)?$/i.test(winPath.basename(node));
+  let nodeWord = 'node';
+  if (isNodeExe) {
+    const found = locateWinBinary('node', { env, exists });
+    if (!found || winNorm(found) !== winNorm(node)) {
+      const pathKey = Object.keys(env).find(k => k.toUpperCase() === 'PATH') ?? 'PATH';
+      const current = env[pathKey];
+      const dir = winPath.dirname(node);
+      envPatch[pathKey] = current ? `${dir};${current}` : dir;
+    }
+  } else if (SAFE_CMD_WORD.test(node)) {
+    nodeWord = node;
+  }
+  let command;
+  if (SAFE_CMD_WORD.test(script) && SAFE_CMD_WORD.test(configPath)) {
+    command = `${nodeWord} ${script} --pool agy --config ${configPath}`;
+  } else {
+    envPatch.TEAMPROXY_STATUSLINE_URL = winFileUrl(script);
+    envPatch.TEAMPROXY_STATUSLINE_CONFIG = configPath;
+    command = `${nodeWord} -e import(process.env.TEAMPROXY_STATUSLINE_URL).then(function(m){m.main(process.argv.slice(1))}) -- --pool agy`;
+  }
+  return {
+    args: ['--settings', JSON.stringify({ statusLine: { type: 'command', command, stack_with_default: true } })],
+    env: envPatch,
+  };
 }
 
 /** The clone this code runs from, which is the clone the installed servers run (scripts/install-win.mjs). */

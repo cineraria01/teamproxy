@@ -7,6 +7,7 @@ import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { OLD_POOL_NAMES } from './config.js';
+import { agySettingsArgs } from './hud/pool-statusline.js';
 import * as win32 from './win32.js';
 import { RESTART_TIMEOUT_MS, updateCommand as unixUpdateCommand } from './update.js';
 import { updateCommand as win32UpdateCommand } from './win32-update.js';
@@ -21,10 +22,21 @@ const DARWIN = PLATFORM === 'darwin';
 export const hasProcessTools = !WIN32;
 
 /**
- * `<pool> run` puts the account table into the CLI's own status line (src/hud/pool-statusline.js): POSIX shell
- * quoting and process groups, measured on macOS/Linux only, so Windows launches get none of it.
+ * `<pool> run` puts the account table into the CLI's own status line (src/hud/pool-statusline.js) for codex, grok
+ * and cursor-agent: POSIX shell quoting and process groups, measured on macOS/Linux only, so Windows launches get
+ * none of those (agy has its own Windows builder in `agyStatusLine`).
  */
 export const poolStatusLine = !WIN32;
+
+/**
+ * How `agy run` attaches the pool status line (`--settings` + child env overrides). Windows uses a quote-free
+ * `cmd /c` command in `src/win32.js`; macOS/Linux use POSIX quoting (`agySettingsArgs`).
+ */
+export function agyStatusLine(opts, platform = PLATFORM) {
+  return platform === 'win32'
+    ? win32.agyStatusLine(opts)
+    : { args: agySettingsArgs(opts), env: {} };
+}
 
 /**
  * How src/agy.js finds the agy binary on Windows (agy.exe, `\` paths, the official install folder — src/win32.js),

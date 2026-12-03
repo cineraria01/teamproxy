@@ -2,7 +2,7 @@
 
 맥·리눅스의 [INSTALL-ALL.md](INSTALL-ALL.md)와 같은 결과(풀마다 래퍼 명령 + 로그온 때 뜨는 서버 + 설정)를 Windows에 한 명령으로 만든다.
 Windows 코드는 따로 된 파일에만 있다(2026-11-18 사용자 「맥이랑 윈도우 코드 섞이면 안된다」): 설치기 `scripts/install-win.mjs`,
-풀 진입점 `src/teamproxy-win32.js`, Windows 동작 `src/win32.js`(래퍼 규칙·teamcodex 가드·작업 스케줄러 stop/restart·작업 사용자·agy.exe 찾기),
+풀 진입점 `src/teamproxy-win32.js`, Windows 동작 `src/win32.js`(래퍼 규칙·teamcodex 가드·작업 스케줄러 stop/restart·작업 사용자·agy.exe 찾기·agy 상태 줄),
 Windows `update` `src/win32-update.js`. 공통 코드는 `src/platform.js` 한 곳에서 고른다. 맥·리눅스의 sh 래퍼·`install.py`·
 launchd·systemd는 이 파일들을 쓰지 않는다. 셀비 앱 모드(앱이 서버를 띄움)는 [APP-INSTALL.md](APP-INSTALL.md#windows)로 따로다.
 

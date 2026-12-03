@@ -492,6 +492,45 @@ test('teamagy run: adds --settings for an interactive launch, not otherwise', as
     assert.equal((await argsOf([], { TEAMCLAUDE_HUD: '1' }))[0], '--dangerously-skip-permissions');
     assert.equal((await argsOf(['--', '-p', 'hi'])).includes('--settings'), false);
     assert.equal((await argsOf(['--', '--settings', '{}'])).filter(a => a === '--settings').length, 1);
+    // Windows gets a quote-free cmd /c command via src/platform.js agyStatusLine.
+    const winArgs = await argsOf([], { NODE_TEST_CONTEXT: 'child-v8', TEAMPROXY_APP_PLATFORM: 'win32' });
+    assert.equal(winArgs[0], '--settings');
+    const winLine = JSON.parse(winArgs[1]).statusLine;
+    assert.equal(winLine.stack_with_default, true);
+    assert.doesNotMatch(winLine.command, /"/);
+    assert.match(winLine.command, /^node /);
+  } finally { await proxy.close(); }
+});
+
+test('pool-statusline env-var entry (Windows spaces/specials fallback): node -e import(...) draws the table', async () => {
+  const dir = tmp();
+  const proxy = await fakeProxy(statusOf('agy', 2));
+  const config = join(dir, 'team agy&1.json');
+  try {
+    fs.writeFileSync(config, JSON.stringify({ proxy: { port: proxy.port } }));
+    const { pathToFileURL } = await import('node:url');
+    const r = await new Promise(resolve => {
+      const child = spawn(process.execPath, [
+        '-e', 'import(process.env.TEAMPROXY_STATUSLINE_URL).then(function(m){m.main(process.argv.slice(1))})',
+        '--', '--pool', 'agy',
+      ], {
+        env: {
+          PATH: process.env.PATH,
+          HOME: dir,
+          TEAMPROXY_STATUSLINE_URL: pathToFileURL(SCRIPT).href,
+          TEAMPROXY_STATUSLINE_CONFIG: config,
+        },
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      let out = ''; let err = '';
+      child.stdout.on('data', c => { out += c; });
+      child.stderr.on('data', c => { err += c; });
+      child.on('close', code => resolve({ code, out, err }));
+      child.stdin.end(JSON.stringify({ terminal_width: 120 }));
+    });
+    assert.equal(r.code, 0, r.stderr);
+    assert.match(r.out, /TeamAgy \| 2 accounts/);
+    assert.match(r.out, /1\.agy-1/);
   } finally { await proxy.close(); }
 });
 

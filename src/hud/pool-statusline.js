@@ -620,10 +620,10 @@ function readStdin(limitMs) {
   });
 }
 
-async function main(argv) {
+export async function main(argv) {
   const { mcp, pool, config, width } = parseArgs(argv);
   if (!Object.hasOwn(MAX_LINES, pool)) process.exit(0);
-  const configPath = config || join(homedir(), '.config', `${POOLS[pool].command}.json`);
+  const configPath = config || process.env.TEAMPROXY_STATUSLINE_CONFIG || join(homedir(), '.config', `${POOLS[pool].command}.json`);
   if (mcp) { serveMcp({ configPath, width: width ?? 100 }); return; }
   // A status line must never fail or hang the CLI that runs it.
   setTimeout(() => process.exit(0), DEADLINE_MS).unref();

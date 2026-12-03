@@ -105,12 +105,12 @@ import {
   resolveCursorBin,
 } from './cursor.js';
 import { isCursorLanePath } from './cursor-openai.js';
-import { agySettingsArgs, installStatusLine, wantsInstall, wantsStatusLine } from './hud/pool-statusline.js';
+import { installStatusLine, wantsInstall, wantsStatusLine } from './hud/pool-statusline.js';
 import {
   BAD_SAVED_TOKEN, approveClaudeApiKey, claudeGlobalConfigPath, clientChildEnv, clientCommand, clientOf, remoteUseCommand, validToken,
 } from './remote-client.js';
 import {
-  hasProcessTools, monotonicDeadline, poolStatusLine, processStartToken, psStartTime, serviceLifecycle, serviceStart,
+  agyStatusLine, hasProcessTools, monotonicDeadline, poolStatusLine, processStartToken, psStartTime, serviceLifecycle, serviceStart,
   unverifiedServerHint, updateCommand,
 } from './platform.js';
 import { RESTART_TIMEOUT_MS, quiesce } from './update.js';
@@ -4874,11 +4874,12 @@ async function agyRunCommand(config = null) {
   if (clientArgs[0] === '--') clientArgs.shift();
   const agyBin = resolveAgyBin();
   // The account table in agy's status line, for this session only (agy never saves --settings).
-  const settings = poolStatusLine && wantsStatusLine('agy', clientArgs, { env: process.env })
-    ? agySettingsArgs({ script: poolStatusLineScript(), configPath: resolve(getConfigPath()) }) : [];
-  const result = spawnSync(agyBin, [...settings, ...defaultYolo('agy', clientArgs), ...clientArgs], {
+  const statusLine = wantsStatusLine('agy', clientArgs, { env: process.env })
+    ? agyStatusLine({ script: poolStatusLineScript(), configPath: resolve(getConfigPath()), env: process.env })
+    : { args: [], env: {} };
+  const result = spawnSync(agyBin, [...statusLine.args, ...defaultYolo('agy', clientArgs), ...clientArgs], {
     stdio: 'inherit',
-    env: buildAgyRunEnv(process.env, running.port),
+    env: { ...buildAgyRunEnv(process.env, running.port), ...statusLine.env },
   });
   if (result.error) {
     console.error(result.error.code === 'ENOENT'
