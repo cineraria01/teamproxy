@@ -1,0 +1,9 @@
+Lane: tp-cursor-rename-teambuild
+Coord: t11k8
+Worked-on: mini-m6-1 claude-opus-5-5/high
+Audit: 2 pass 높음 0 중간 0 낮음 2
+Merged-by: mini-m6-4
+Verified-on: mini-m6-4 (직접)
+Bounced: 0
+PR: #78
+Landed: 2026-12-03T02:42:17Z
