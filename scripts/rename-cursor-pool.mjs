@@ -65,6 +65,13 @@ function inspect() {
   }
   if (existsSync(newConfig)) stop(`${tilde(oldConfig)}과 ${tilde(newConfig)}이 둘 다 있습니다 — 어느 쪽이 맞는지 손으로 정하세요`);
   if (wrapperText === null) stop(`${tilde(wrapper)}이 없습니다 — 감독이 부를 새 래퍼를 본뜰 원본이 없습니다`);
+  // The moved supervisor runs the wrapper's install (PKG), not this checkout: older code there would not know a
+  // teambuild.json supervisor (supervisorOf) and `restart`/`run` would start a server beside launchd/systemd.
+  const pkg = wrapperText.match(/^PKG=["']?([^"'\s]+)/m)?.[1]?.replace(/^\\?\$\{?HOME\}?(?=\/)/, home);
+  if (!pkg) stop(`${tilde(wrapper)}에서 설치본(PKG=…)을 찾지 못했습니다`);
+  if (!read(join(pkg, 'src', 'config.js'))?.includes('OLD_POOL_NAMES')) {
+    stop(`설치본 ${tilde(pkg)}이 아직 옛 코드입니다 — 먼저 ${OLD} update --all로 갱신한 뒤 다시 돌리세요(바꾼 것 없음)`);
+  }
 
   let config;
   try { config = JSON.parse(read(oldConfig)); } catch { stop(`${tilde(oldConfig)}을 JSON으로 읽지 못했습니다`); }

@@ -378,6 +378,28 @@ def check():
             result = subprocess.run([sys.executable, str(HUD / "launcher.py"), *([pool] if pool else []), *arguments],
                                     env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
             assert json.loads(result.stdout) == ["run", "--", *expected], (arguments, result.stdout, result.stderr)
+    # A machine scripts/rename-cursor-pool.mjs has not moved to teambuild yet: only the old wrapper and config.
+    with tempfile.TemporaryDirectory(prefix="tcodex-old-name-") as directory:
+        old = Path(directory) / "teamcursor"
+        old.write_text(f"#!{sys.executable}\nimport json, sys\nprint(json.dumps(['old', *sys.argv[1:]]))\n")
+        old.chmod(0o755)
+        env = {**os.environ, "PATH": directory + os.pathsep + "/usr/bin:/bin", "HOME": directory}
+        result = subprocess.run([sys.executable, str(HUD / "launcher.py"), "--cursor", "-p", "hi"], env=env,
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
+        assert json.loads(result.stdout) == ["old", "run", "--", "-p", "hi"], (result.stdout, result.stderr)
+        home = os.environ.get("HOME")
+        os.environ["HOME"] = directory
+        try:
+            config = Path(directory) / ".config"
+            config.mkdir()
+            assert launcher.config_path("cursor") == str(config / "teambuild.json")
+            (config / "teamcursor.json").write_text("{}")
+            assert launcher.config_path("cursor") == str(config / "teamcursor.json"), "the footer reads the old config"
+            (config / "teambuild.json").write_text("{}")
+            assert launcher.config_path("cursor") == str(config / "teambuild.json"), "once moved, the new one"
+            assert launcher.config_path("grok") == str(config / "teamgrok.json")
+        finally:
+            os.environ["HOME"] = home
     print("PASS: agy print mode and no terminal skip the footer")
     hc_terminal()
     print("PASS: outside Herdr core an interactive launch runs in a new hc terminal")

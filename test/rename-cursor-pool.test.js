@@ -159,6 +159,10 @@ async function makeWorld(platform, { statusLine = 'ours' } = {}) {
   writeFileSync(`${config.slice(0, -5)}.events.log`, 'line\n');
   mkdirSync(`${config.slice(0, -5)}.openai/home`, { recursive: true }); // the OpenAI lane's HOME (src/server.js)
   writeFileSync(join(home, '.local', 'state', 'teamcursor', 'server.log'), 'old log\n');
+  // The wrapper's install (PKG), already updated to code that knows the old names (src/config.js OLD_POOL_NAMES).
+  const pkgConfig = join(home, '.local/share/teamcursor-global/lib/node_modules/teamcodex/src/config.js');
+  mkdirSync(join(pkgConfig, '..'), { recursive: true });
+  writeFileSync(pkgConfig, "export const OLD_POOL_NAMES = Object.freeze({ teambuild: 'teamcursor' });\n");
   const wrapper = join(home, '.local', 'bin', 'teamcursor');
   writeFileSync(wrapper, wrapperText(home, join(fake, 'status.js')), { mode: 0o755 });
   // cursor-agent's settings: our status line (with its install record) or someone else's.
@@ -166,7 +170,7 @@ async function makeWorld(platform, { statusLine = 'ours' } = {}) {
   const cli = join(home, '.cursor', 'cli-config.json');
   writeFileSync(cli, `{\n  "version": 1,\n  "statusLine": {"type": "command", "command": ${JSON.stringify(statusLine === 'ours' ? ours : 'my-own-line.sh')}},\n  "editor": {"vimMode": false}\n}\n`);
   if (statusLine === 'ours') writeFileSync(`${config}.statusline.json`, JSON.stringify({ file: cli, command: ours, previous: null }));
-  const w = { root, home, fake, bin, port, config, wrapper, cli, platform };
+  const w = { root, home, fake, bin, port, config, wrapper, cli, platform, pkgConfig };
   if (platform === 'darwin') {
     const agents = join(home, 'Library', 'LaunchAgents');
     mkdirSync(agents, { recursive: true });
@@ -301,6 +305,20 @@ test('Linux: the systemd unit moves to teambuild.service; someone else\'s cursor
   assert.equal(readFileSync(w.cli, 'utf8'), cliBefore);
   assert.match(r.out, /우리 상태 줄이 아니거나 없음 — 그대로 둠/);
   assert.equal(readdirSync(join(w.home, '.cursor')).length, 1, 'no backup either');
+});
+
+// The wrong order: moving before the install is updated would leave the old code's supervisorOf blind to a
+// teambuild.json supervisor (restart/run would start a server beside launchd), so the script stops first.
+test('an install still on the old code (no OLD_POOL_NAMES): stops, says to update first, changes nothing', async () => {
+  const w = await makeWorld('darwin');
+  writeFileSync(w.pkgConfig, "export function getConfigPath() { return 'teamcursor.json'; }\n");
+  const before = snapshot(w.home);
+  const r = script(w);
+  assert.equal(r.status, 1, r.out);
+  assert.match(r.out, /멈춤: 설치본 ~\/\.local\/share\/teamcursor-global\/lib\/node_modules\/teamcodex이 아직 옛 코드입니다 — 먼저 teamcursor update --all/);
+  assert.deepEqual(snapshot(w.home), before);
+  assert.equal(fakeLog(w), '', 'no supervisor command ran');
+  assert.equal(script(w, ['--dry-run']).status, 1, 'the dry run says so too');
 });
 
 test('an app-mode install (selvi) is not moved', async () => {

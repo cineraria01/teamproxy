@@ -41,12 +41,22 @@ FORWARD = ("CODEX_HOME", "CLAUDE_CONFIG_DIR", "TC_ACCT", "TEAMCLAUDE_STATUSLINE_
 HC_STARTED = "TEAMPROXY_HUD_HC_STARTED"
 
 
+# 2026-12-03 the Cursor pool's commands became teambuild. A machine scripts/rename-cursor-pool.mjs has not moved yet
+# has only the old wrapper on PATH and the old config: the same rule as src/config.js OLD_POOL_NAMES (poolConfigPath)
+# and statusline/teamclaude-selector.sh, copied here (Python cannot import it).
+OLD_NAMES = {"teambuild": "teamcursor"}
+
+
 def config_path(mode):
     """The pool config the footer reads: Claude's is the file `teamclaude` reads (src/config.js getConfigPath)."""
     if mode == "claude":
         return os.environ.get("TEAMCLAUDE_CONFIG") or str(
             Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "teamclaude.json")
-    return str(Path.home() / f".config/{MODES[mode][0]}.json")
+    path = Path.home() / f".config/{MODES[mode][0]}.json"
+    old = OLD_NAMES.get(MODES[mode][0])
+    if old and not path.exists() and (Path.home() / f".config/{old}.json").exists():
+        return str(Path.home() / f".config/{old}.json")
+    return str(path)
 
 
 def remote_client():
@@ -243,7 +253,7 @@ def launch(arguments):
     subcommand = bool(arguments) and arguments[0] == "--"
     if subcommand:
         arguments = arguments[1:]
-    proxy = shutil.which(command)
+    proxy = shutil.which(command) or shutil.which(OLD_NAMES.get(command, command))
     if not proxy:
         sys.exit(f"Requires {command} on PATH")
     # A subcommand after `--` runs without the footer, as the help says (Codex keeps it: `teamcodex -- resume ID`).

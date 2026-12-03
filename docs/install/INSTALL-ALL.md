@@ -199,6 +199,7 @@ Cursor CLI(`cursor-agent`)의 Cursor 계정 풀이다(:3460). cursor-agent에서
 2026-12-03 Cursor가 Grok Build로 이름을 바꿔 명령이 `teambuild`가 되었다(옛 `teamcursor`). 설치 폴더 `teamcursor-global`과
 `TEAMCURSOR_CURSOR_BIN`은 옛 이름 그대로다. 옛 이름으로 깔린 기계는 아래를 새로 하지 말고 `node ~/src/teamproxy/scripts/rename-cursor-pool.mjs`
 (먼저 `--dry-run`)로 옮긴다 — 설정·래퍼·launchd/systemd를 새 이름으로 옮기고 `teamcursor`는 별칭으로 남긴다.
+순서는 **갱신 먼저**(`teamcursor update --all`), 그다음 옮기기다. 래퍼의 설치본이 아직 옛 코드면 스크립트가 바꾸지 않고 멈춘다.
 xAI SuperGrok의 `teamgrok`(§1-4)과는 계정도 서버도 다른 풀이다.
 
 ```sh
