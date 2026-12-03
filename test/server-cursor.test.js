@@ -192,7 +192,7 @@ test('no account left: the upstream answer passes through; nothing left before d
     const end = JSON.parse(second.body.subarray(5).toString());
     assert.equal(second.body[0], 2);
     assert.equal(end.error.code, 'resource_exhausted');
-    assert.match(end.error.message, /TeamCursor pool exhausted/);
+    assert.match(end.error.message, /TeamBuild pool exhausted/);
   } finally {
     await closeAll(proxy.cursorH2, proxy, agent.server);
   }
@@ -581,14 +581,14 @@ test('every login expired or parked before the request: both dead ends say unaut
     assert.equal(stream.body[0], 2);
     const streamEnd = JSON.parse(stream.body.subarray(5).toString()).error;
     assert.equal(streamEnd.code, 'unauthenticated');
-    assert.match(streamEnd.message, /^No TeamCursor account is signed in/, 'one TeamCursor, not "TeamCursor: TeamCursor"');
+    assert.match(streamEnd.message, /^No TeamBuild account is signed in/, 'one TeamBuild, not "TeamBuild: TeamBuild"');
     const unary = await fetch(`${url}/aiserver.v1.DashboardService/GetMe`, {
       method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': 'local-proxy-key' }, body: '{}',
     });
     assert.equal(unary.status, 401);
     const unaryBody = await unary.json();
     assert.equal(unaryBody.code, 'unauthenticated');
-    assert.doesNotMatch(unaryBody.message, /TeamCursor: TeamCursor/);
+    assert.doesNotMatch(unaryBody.message, /TeamBuild: TeamBuild/);
     assert.equal(agent.calls.length + api.calls.length, 0);
   } finally {
     await closeAll(proxy.cursorH2, proxy, agent.server, api.server);

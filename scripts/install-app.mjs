@@ -32,11 +32,15 @@ const POOLS = {
     cmd: 'teamgrok', port: 3459, config: 'teamgrok.json', entry: ['src/index.js', 'grok'],
     env: '-u TEAMCLAUDE_SESSION_SUPERVISED TEAMCLAUDE_PROVIDER=grok ',
   },
+  // teambuild since 2026-12-03 (Cursor → Grok Build). The app finds the pool by its old name (selvi
+  // internal/teamproxy: ~/.local/bin/teamcursor, marker in its first lines), so that name stays as an alias, and
+  // the config keeps its name too (the wrapper names it, nothing to move).
   cursor: {
-    cmd: 'teamcursor', port: 3460, config: 'teamcursor.json', entry: ['src/index.js', 'cursor'],
+    cmd: 'teambuild', alias: 'teamcursor', port: 3460, config: 'teamcursor.json', entry: ['src/index.js', 'cursor'],
     env: '-u TEAMCLAUDE_SESSION_SUPERVISED TEAMCLAUDE_PROVIDER=cursor ',
   },
 };
+const commandNames = pool => [POOLS[pool].cmd, ...(POOLS[pool].alias ? [POOLS[pool].alias] : [])];
 
 class Fail extends Error {
   constructor(code, detail) {
@@ -77,6 +81,7 @@ function layoutFor(home, prefixed) {
     label: pool => LABEL_PREFIX + pool,
     plist: pool => join(home, 'Library/LaunchAgents', `${LABEL_PREFIX}${pool}.plist`),
     wrapper: pool => join(home, '.local/bin', POOLS[pool].cmd),
+    alias: pool => POOLS[pool].alias && join(home, '.local/bin', POOLS[pool].alias),
     prefix: pool => join(root, pool),
     config: pool => join(home, '.config', POOLS[pool].config),
     pkg: pool => join(root, pool, 'lib/node_modules/teamcodex'),
@@ -185,7 +190,8 @@ function foreignAgent(L, pool) {
   if (!existsSync(L.agents)) return null;
   for (const name of readdirSync(L.agents).sort()) {
     if (!name.endsWith('.plist') || name.startsWith(LABEL_PREFIX)) continue;
-    if ((readText(join(L.agents, name)) ?? '').includes(POOLS[pool].cmd)) return name;
+    const text = readText(join(L.agents, name)) ?? '';
+    if (commandNames(pool).some(cmd => text.includes(cmd))) return name;
   }
   return null;
 }
@@ -193,11 +199,14 @@ function foreignAgent(L, pool) {
 async function checkConflicts(L, pools) {
   for (const pool of pools) {
     if (isOurs(L, pool)) continue;
-    const { cmd } = POOLS[pool];
     const port = poolPort(L, pool);
-    const wrapper = readText(L.wrapper(pool));
+    const hand = commandNames(pool).find(cmd => {
+      const text = readText(join(L.bin, cmd));
+      return text !== null && !text.includes(MARKER);
+    });
+    const { cmd } = POOLS[pool];
     let reason = null;
-    if (wrapper !== null && !wrapper.includes(MARKER)) reason = `기존 ${cmd} 명령이 있습니다`;
+    if (hand) reason = `기존 ${hand} 명령이 있습니다`;
     else if (foreignAgent(L, pool)) reason = `다른 launchd 에이전트(${foreignAgent(L, pool)})가 ${cmd}을 씁니다`;
     else if (await portOpen(port)) reason = `포트 ${port}를 다른 프로세스가 쓰고 있습니다`;
     if (reason) throw new Fail('conflict_existing_install', `${pool}: ${reason}. 덮어쓰지 않고 멈춥니다.`);
@@ -285,6 +294,15 @@ async function installPool(L, pool, version, node, npmCli, manifest) {
   } else {
     writeFile(wrapper, text, 0o755);
     step(`wrapper:${pool}`, 'ok', `${cmd} 명령을 만들었습니다`);
+  }
+  if (L.alias(pool)) {
+    const { alias } = POOLS[pool];
+    const aliasText = `#!/bin/sh\n${MARKER} (${alias} = ${cmd}, pool ${pool}); removed by install-app.mjs --uninstall\n`
+      + `exec ${shq(wrapper)} "$@"\n`;
+    if (readText(L.alias(pool)) !== aliasText) {
+      writeFile(L.alias(pool), aliasText, 0o755);
+      step(`wrapper:${pool}`, 'ok', `${alias} 명령(= ${cmd})을 만들었습니다`);
+    }
   }
 
   const origin = await ensureConfig(L, pool, manifest);
@@ -484,7 +502,9 @@ function runUninstall(L, purge) {
   for (const pool of Object.keys(manifest.pools)) {
     launchctl('bootout', `${domain()}/${L.label(pool)}`);
     rmSync(L.plist(pool), { force: true });
-    if ((readText(L.wrapper(pool)) ?? '').includes(MARKER)) rmSync(L.wrapper(pool), { force: true });
+    for (const path of [L.wrapper(pool), L.alias(pool)].filter(Boolean)) {
+      if ((readText(path) ?? '').includes(MARKER)) rmSync(path, { force: true });
+    }
     rmSync(L.prefix(pool), { recursive: true, force: true });
     if (purge) purgeConfig(L, pool, manifest);
     removed.push(pool);

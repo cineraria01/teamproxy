@@ -242,7 +242,7 @@ const DEDICATED_MODE = AGY_MODE ? 'agy' : GROK_MODE ? 'grok' : CURSOR_MODE ? 'cu
 const POOL_LABELS = {
   agy: { tag: 'TeamAgy', name: 'Antigravity (agy)', a: 'an', file: 'teamagy.json', cli: 'teamagy' },
   grok: { tag: 'TeamGrok', name: 'Grok', a: 'a', file: 'teamgrok.json', cli: 'teamgrok' },
-  cursor: { tag: 'TeamCursor', name: 'Cursor', a: 'a', file: 'teamcursor.json', cli: 'teamcursor' },
+  cursor: { tag: 'TeamBuild', name: 'Cursor', a: 'a', file: 'teambuild.json', cli: 'teambuild' },
 };
 // Claude/Codex-only commands are not offered for the Antigravity, Grok or Cursor pool.
 const AGY_UNSUPPORTED_COMMANDS = new Set([
@@ -810,7 +810,7 @@ async function superviseServerCommand() {
     if (isCursorLanePath(req.url) && !isLocal) {
       rejectPublicRequest(req, res, 403, { 'content-type': 'application/json' }, {
         type: 'error',
-        error: { type: 'permission_error', message: 'The TeamCursor lane is local-only.' },
+        error: { type: 'permission_error', message: 'The TeamBuild lane is local-only.' },
       });
       return;
     }
@@ -1652,7 +1652,7 @@ async function superviseServerCommand() {
     // cursor: `localhost` binds both loopbacks explicitly (cursor-agent tries ::1 first).
     const bindHost = cursorSniffer && host === 'localhost' ? '127.0.0.1' : host;
     if (cursorSniffer && (host === '0.0.0.0' || host === '::')) {
-      console.error(`[TeamCursor] proxy.host ${host} exposes the pool beyond this machine; cursor-agent only needs localhost.`
+      console.error(`[TeamBuild] proxy.host ${host} exposes the pool beyond this machine; cursor-agent only needs localhost.`
         + (host === '0.0.0.0' ? ' 0.0.0.0 does not listen on ::1, so cursor-agent\'s h2 (localhost) connection cannot reach it.' : ''));
     }
     publicServer.listen(...(bindHost ? [port, bindHost] : [port]), () => {
@@ -1667,7 +1667,7 @@ async function superviseServerCommand() {
       if (cursorSniffer && (host === '127.0.0.1' || host === 'localhost')) {
         publicServerV6 = net.createServer(cursorSniffer);
         publicServerV6.on('error', err => {
-          console.error(`[TeamCursor] Could not also listen on [::1]:${port} (${err.code || err.message}); `
+          console.error(`[TeamBuild] Could not also listen on [::1]:${port} (${err.code || err.message}); `
             + 'cursor-agent may not reach the proxy over localhost.');
         });
         publicServerV6.listen(port, '::1');
@@ -1728,8 +1728,8 @@ async function proxyWorkerCommand() {
       console.error('  teamgrok login             xAI sign-in (device code) for an account');
       console.error('  teamgrok import            Import the local grok login (~/.grok/auth.json)');
     } else if (cursorMode) {
-      console.error('  teamcursor login           Cursor sign-in (browser) for an account');
-      console.error('  teamcursor import          Import the local cursor-agent login');
+      console.error('  teambuild login           Cursor sign-in (browser) for an account');
+      console.error('  teambuild import          Import the local cursor-agent login');
     } else {
       console.error(`  ${cliName(config)} import          Import from Claude Code`);
       console.error(`  ${cliName(config)} login           OAuth login via browser`);
@@ -2061,7 +2061,7 @@ async function proxyWorkerCommand() {
       console.log('');
       console.log(sep);
       console.log(codexMode ? '  TeamCodex Proxy' : agyMode ? '  TeamAgy Proxy' : grokMode ? '  TeamGrok Proxy'
-        : cursorMode ? '  TeamCursor Proxy' : '  TeamClaude Proxy');
+        : cursorMode ? '  TeamBuild Proxy' : '  TeamClaude Proxy');
       console.log(sep);
       console.log(`  Port:       ${port}`);
       console.log(`  Accounts:   ${accounts.length}`);
@@ -2084,7 +2084,7 @@ async function proxyWorkerCommand() {
           : grokMode
             ? '  Run grok through proxy:    teamgrok run  (or: node src/index.js grok run)'
             : cursorMode
-              ? '  Run cursor-agent through:  teamcursor run  (or: node src/index.js cursor run)'
+              ? '  Run cursor-agent through:  teambuild run  (or: node src/index.js cursor run)'
               : `  Run Claude through proxy:  ${cliName(config)} run`);
       console.log(codexMode
         ? '  Show env vars:             teamcodex codex env'
@@ -2093,7 +2093,7 @@ async function proxyWorkerCommand() {
           : grokMode
             ? '  Show env vars:             teamgrok env  (or: node src/index.js grok env)'
             : cursorMode
-              ? '  Show env vars:             teamcursor env  (or: node src/index.js cursor env)'
+              ? '  Show env vars:             teambuild env  (or: node src/index.js cursor env)'
               : `  Show env vars:             ${cliName(config)} env`);
       console.log(sep);
       console.log('');
@@ -3297,7 +3297,7 @@ function installPoolStatusLine(pool, clientArgs) {
   try {
     installStatusLine(pool, { env: process.env, script: poolStatusLineScript(), configPath: resolve(getConfigPath()) });
   } catch (err) {
-    console.error(`[${pool === 'grok' ? 'TeamGrok' : 'TeamCursor'}] Status line not set up: ${err.message}`);
+    console.error(`[${pool === 'grok' ? 'TeamGrok' : 'TeamBuild'}] Status line not set up: ${err.message}`);
   }
 }
 
@@ -4060,7 +4060,7 @@ async function accountsCommand() {
       const src = a.source ? `, ${a.source}` : '';
       console.log(`  [${i + 1}] ${a.name} (Cursor ${a.planType || 'plan unknown'}${src})`);
       if (a.email && a.email !== a.name) console.log(`       Email: ${a.email}`);
-      // No refresh exists: the expiry is when this account needs `teamcursor login` again.
+      // No refresh exists: the expiry is when this account needs `teambuild login` again.
       if (a.expiresAt) printTokenExpiry(a.expiresAt);
       continue;
     }
@@ -4548,9 +4548,9 @@ Config: ${getConfigPath()}
     return;
   }
   if (CURSOR_MODE) {
-    console.log(`TeamCursor - Multi-account Cursor (cursor-agent) proxy
+    console.log(`TeamBuild - Multi-account Cursor (cursor-agent) proxy
 
-Usage: teamcursor [command] [options]
+Usage: teambuild [command] [options]
        node src/index.js cursor [command] [options]
 
 Commands:
@@ -5164,7 +5164,7 @@ async function cursorLoginCommand(config) {
   try {
     await upsertCursorAccount(config, argValue('--name'), await cursorBrowserLogin(config), 'login');
   } catch (err) {
-    console.error(`[TeamCursor] ${err.message}`);
+    console.error(`[TeamBuild] ${err.message}`);
     process.exit(1);
   }
 }
@@ -5174,16 +5174,16 @@ async function cursorImportCommand(config) {
   try {
     creds = readCursorLocalLogin({ file: argValue('--file') });
   } catch (err) {
-    console.error(`[TeamCursor] Import failed: ${err.message}`);
+    console.error(`[TeamBuild] Import failed: ${err.message}`);
     process.exit(1);
   }
   const expires = creds.expiresAt ? new Date(creds.expiresAt).toISOString() : 'an unknown date';
   console.error(`Warning: the pool now uses the local cursor-agent login's token. Cursor tokens are not refreshed; this one `
-    + `stops working on ${expires}. Prefer \`teamcursor login\` (its own sign-in).`);
+    + `stops working on ${expires}. Prefer \`teambuild login\` (its own sign-in).`);
   try {
     await upsertCursorAccount(config, argValue('--name'), creds, 'import');
   } catch (err) {
-    console.error(`[TeamCursor] Import failed: ${err.message}`);
+    console.error(`[TeamBuild] Import failed: ${err.message}`);
     process.exit(1);
   }
 }
@@ -5191,7 +5191,7 @@ async function cursorImportCommand(config) {
 async function cursorRunCommand(config = null) {
   config ??= await loadOrCreateConfig();
   if (!Array.isArray(config.accounts) || config.accounts.length === 0) {
-    console.error('[TeamCursor] No accounts configured. Add one first: teamcursor login (generic: node src/index.js cursor login).');
+    console.error('[TeamBuild] No accounts configured. Add one first: teambuild login (generic: node src/index.js cursor login).');
     process.exit(1);
   }
   let running;
@@ -5199,7 +5199,7 @@ async function cursorRunCommand(config = null) {
     // The `cursor` prefix survives an entry point that clears TEAMCLAUDE_PROVIDER.
     running = await ensureProxyRunning(config, null, ['cursor', 'server']);
   } catch (err) {
-    console.error(`[TeamCursor] ${err.message}`);
+    console.error(`[TeamBuild] ${err.message}`);
     process.exit(1);
   }
   const clientArgs = args.slice(1);
@@ -5225,7 +5225,7 @@ async function cursorRunCommand(config = null) {
  */
 async function upsertCursorAccount(config, explicitName, creds, source) {
   if (creds.expiresAt && Date.now() >= creds.expiresAt) {
-    throw new Error('this Cursor login has expired; sign in again (teamcursor login)');
+    throw new Error('this Cursor login has expired; sign in again (teambuild login)');
   }
   const upstream = cursorUpstreamOf(config);
   let me = null;
@@ -5527,7 +5527,7 @@ async function remoteCommand() {
 function cliName(config) {
   if (isAgyMode(config)) return 'teamagy';
   if (isGrokMode(config)) return 'teamgrok';
-  if (isCursorMode(config)) return 'teamcursor';
+  if (isCursorMode(config)) return 'teambuild';
   return isCodexMode(config) ? 'teamcodex' : 'teamclaude';
 }
 

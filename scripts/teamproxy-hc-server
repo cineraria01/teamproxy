@@ -1,5 +1,5 @@
 #!/bin/sh
-# teamproxy-hc-server <pool>   (pool: teamclaude teamcodex teamgrok teamagy teamcursor)
+# teamproxy-hc-server <pool>   (pool: teamclaude teamcodex teamgrok teamagy teambuild; teamcursor before scripts/rename-cursor-pool.mjs)
 # launchd (KeepAlive) runs this in the foreground. The proxy itself (`<pool> server`, TUI dashboard)
 # lives in the Herdr core terminal named <pool>-proxy: view it with `hc attach <pool>-proxy`
 # (Ctrl+\ detaches; `q` in the TUI STOPS the proxy and launchd starts a fresh one). Restart: `hc kill <pool>-proxy`.

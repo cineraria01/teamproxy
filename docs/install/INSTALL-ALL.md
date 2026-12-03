@@ -1,4 +1,4 @@
-# teamclaude · teamcodex · teamagy · teamgrok · teamcursor · 상태라인 2종 — 새 머신 설치 프롬프트
+# teamclaude · teamcodex · teamagy · teamgrok · teambuild · 상태라인 2종 — 새 머신 설치 프롬프트
 
 새 머신의 Claude Code(또는 Codex)에 이 문서 전체를 붙여 넣거나, 한 줄로 이렇게 시킨다:
 
@@ -9,7 +9,7 @@
 
 ---
 
-당신은 이 머신에 Claude·Codex·Antigravity(agy) 다계정 프록시와 상태라인 두 개를 설치한다(teamagy·teamgrok·teamcursor는 선택). **모든 소스는
+당신은 이 머신에 Claude·Codex·Antigravity(agy) 다계정 프록시와 상태라인 두 개를 설치한다(teamagy·teamgrok·teambuild는 선택). **모든 소스는
 GitHub `cineraria01` 계정의 포크에서만 가져온다.** `sangrokjung/teamclaude`,
 `jung-wan-kim/teamclaude`, npm의 `@karpeleslab/teamclaude`는 **절대 설치하지 말 것**
 (같은 이름의 원본이지만 우리 수정이 없다). 다른 머신의 `~/.config/teamclaude.json`·
@@ -19,7 +19,7 @@ GitHub `cineraria01` 계정의 포크에서만 가져온다.** `sangrokjung/team
 
 | 구성요소 | 저장소 | 설치 위치 |
 |---|---|---|
-| 프록시 본체(Claude :3456 · Codex :3457 · agy :3458 · grok :3459 · cursor :3460, 다섯 풀이 같은 코드) | `cineraria01/teamproxy` 브랜치 `main`의 최신 커밋(설치기가 브랜치 tip을 받는다) | 프록시마다 따로: `~/.local/share/{teamcodex,teamclaude,teamagy,teamgrok,teamcursor}-global/lib/node_modules/teamcodex` |
+| 프록시 본체(Claude :3456 · Codex :3457 · agy :3458 · grok :3459 · cursor :3460, 다섯 풀이 같은 코드) | `cineraria01/teamproxy` 브랜치 `main`의 최신 커밋(설치기가 브랜치 tip을 받는다) | 프록시마다 따로: `~/.local/share/{teamcodex,teamclaude,teamagy,teamgrok,teamcursor}-global/lib/node_modules/teamcodex`(Cursor 풀 `teambuild`의 설치 폴더는 옛 이름 그대로) |
 | Codex·agy 실행기 + 하단 줄(`src/hud/`), 프록시 설치기(`scripts/install.py`) | 같은 포크(2026-10-10 옛 `cineraria01/teamcodex`를 합침) | 프록시 설치본 안 `…/node_modules/teamcodex/src/hud` |
 | Claude 상태라인 + 계정 선택기(`statusline/`) | 같은 포크(2026-10-10 옛 `cineraria01/teamclaude-statusline`을 합침) | `~/.claude/statusline-*.mjs`, `~/.claude/teamclaude-render.mjs`, `~/.claude/teamclaude-selector.sh` |
 
@@ -35,7 +35,7 @@ command -v hc                   # Herdr core: §4 상시 실행·하단 줄에 �
 command -v claude; command -v codex   # Claude Code·Codex CLI가 먼저 설치돼 있어야 한다
 command -v agy                        # teamagy를 쓸 때만: Antigravity CLI, agy에서 한 번 로그인해 둔다
 ls ~/.grok/bin/grok                   # teamgrok을 쓸 때만: Grok Build CLI, grok에서 한 번 로그인해 둔다
-ls ~/.local/bin/cursor-agent          # teamcursor를 쓸 때만: Cursor CLI, cursor-agent login으로 한 번 로그인해 둔다
+ls ~/.local/bin/cursor-agent          # teambuild를 쓸 때만: Cursor CLI, cursor-agent login으로 한 번 로그인해 둔다
 echo "$PATH" | tr ':' '\n' | grep -x "$HOME/.local/bin" || echo 'PATH에 ~/.local/bin 추가 필요'
 ```
 
@@ -192,29 +192,33 @@ chmod 755 ~/.local/bin/teamgrok
 teamgrok --help | head -3
 ```
 
-### 1-5. Cursor 풀 래퍼 `~/.local/bin/teamcursor` 만들기 (선택)
+### 1-5. Cursor 풀 래퍼 `~/.local/bin/teambuild` 만들기 (선택)
 
 Cursor CLI(`cursor-agent`)의 Cursor 계정 풀이다(:3460). cursor-agent에서 한 번 로그인해 두어야 한다(어느 계정이든;
 프록시가 요청의 인증을 풀 계정 것으로 바꾼다). 추론은 HTTP/2(h2c)로 오므로 프록시는 `localhost`(IPv4·IPv6 루프백)에서 받는다.
+2026-12-03 Cursor가 Grok Build로 이름을 바꿔 명령이 `teambuild`가 되었다(옛 `teamcursor`). 설치 폴더 `teamcursor-global`과
+`TEAMCURSOR_CURSOR_BIN`은 옛 이름 그대로다. 옛 이름으로 깔린 기계는 아래를 새로 하지 말고 `node ~/src/teamproxy/scripts/rename-cursor-pool.mjs`
+(먼저 `--dry-run`)로 옮긴다 — 설정·래퍼·launchd/systemd를 새 이름으로 옮기고 `teamcursor`는 별칭으로 남긴다.
+xAI SuperGrok의 `teamgrok`(§1-4)과는 계정도 서버도 다른 풀이다.
 
 ```sh
 rsync -a ~/.local/share/teamcodex-global/ ~/.local/share/teamcursor-global/
-cat > ~/.local/bin/teamcursor <<EOF
+cat > ~/.local/bin/teambuild <<EOF
 #!/bin/sh
 # Cursor pool (:3460). Own install (~/.local/share/teamcursor-global), cineraria01/teamproxy fork.
 if [ "\${1-}" = cursor ]; then shift; fi
 PKG=\$HOME/.local/share/teamcursor-global/lib/node_modules/teamcodex
 # No args or cursor-agent flags open cursor-agent with the account footer (src/hud/launcher.py --cursor runs
-# teamcursor run -- …; print mode and non-terminal runs skip the footer). A cursor-agent subcommand goes after --.
+# teambuild run -- …; print mode and non-terminal runs skip the footer). A cursor-agent subcommand goes after --.
 case "\${1-}" in
   -h|--help) ;;
   --) shift; set -- run -- "\$@" ;;
   ''|-*) exec python3 "\$PKG/src/hud/launcher.py" --cursor "\$@" ;;
 esac
-exec env -u TEAMCLAUDE_SESSION_SUPERVISED TEAMCLAUDE_PROVIDER=cursor TEAMCLAUDE_CONFIG=\$HOME/.config/teamcursor.json TEAMCURSOR_CURSOR_BIN=\$HOME/.local/bin/cursor-agent $(command -v node) "\$PKG/src/index.js" cursor "\$@"
+exec env -u TEAMCLAUDE_SESSION_SUPERVISED TEAMCLAUDE_PROVIDER=cursor TEAMCLAUDE_CONFIG=\$HOME/.config/teambuild.json TEAMCURSOR_CURSOR_BIN=\$HOME/.local/bin/cursor-agent $(command -v node) "\$PKG/src/index.js" cursor "\$@"
 EOF
-chmod 755 ~/.local/bin/teamcursor
-teamcursor --help | head -3
+chmod 755 ~/.local/bin/teambuild
+teambuild --help | head -3
 ```
 
 ## 2. 계정 로그인
@@ -230,8 +234,8 @@ teamagy login --name pro-2          # (teamagy) 다른 계정은 브라우저 �
 teamagy accounts
 teamgrok login --name grok-1        # (teamgrok) 브라우저에서 기기 코드를 확인해 xAI 로그인, grok 로그인은 그대로
 teamgrok accounts
-teamcursor login --name cursor-1    # (teamcursor) 브라우저에서 Cursor 로그인, cursor-agent 로그인은 그대로
-teamcursor accounts                 # 토큰은 60일 뒤 만료(갱신 없음) — 만료 전에 같은 이름으로 다시 login
+teambuild login --name cursor-1    # (teambuild) 브라우저에서 Cursor 로그인, cursor-agent 로그인은 그대로
+teambuild accounts                 # 토큰은 60일 뒤 만료(갱신 없음) — 만료 전에 같은 이름으로 다시 login
 ```
 
 teamagy의 OAuth 클라이언트 비밀값은 저장소에 없다. 처음 가져올 때 agy 바이너리에서 찾아
@@ -307,7 +311,7 @@ patch('~/.config/teamcodex.json', {
 PY
 ```
 
-포트는 기본값(Claude 3456 · Codex 3457 · agy 3458 · grok 3459 · cursor 3460)을 그대로 쓴다. `teamgrok.json`·`teamcursor.json`도 `"provider": "grok"`·`"provider": "cursor"`로 같은 규칙이다. `teamagy.json`에는 `"provider": "agy"`가 들어가며,
+포트는 기본값(Claude 3456 · Codex 3457 · agy 3458 · grok 3459 · cursor 3460)을 그대로 쓴다. `teamgrok.json`·`teambuild.json`도 `"provider": "grok"`·`"provider": "cursor"`로 같은 규칙이다. `teamagy.json`에는 `"provider": "agy"`가 들어가며,
 다른 풀의 설정 파일로는 teamagy가 실행되지 않는다. Claude 쪽 `proxy.apiKey`는 로그인이
 만든 값을 유지한다(상태라인이 이 키로 status를 읽는다).
 
@@ -330,7 +334,7 @@ Herdr core(`hc`) 터미널 `<풀>-proxy` 안에서 돌린다. `hc`가 먼저 설
 install -m 755 ~/src/teamproxy/scripts/teamproxy-hc-server ~/.local/bin/teamproxy-hc-server   # §1에서 받은 포크
 [ -x ~/.local/bin/hc ] || echo "hc가 ~/.local/bin/hc에 없다: TEAMPROXY_HC를 plist EnvironmentVariables에 넣는다"
 
-mkdir -p ~/.local/state/teamcodex ~/.local/state/teamagy ~/.local/state/teamgrok ~/.local/state/teamcursor ~/Library/Logs
+mkdir -p ~/.local/state/teamcodex ~/.local/state/teamagy ~/.local/state/teamgrok ~/.local/state/teambuild ~/Library/Logs
 python3 - <<'PY'
 import os, plistlib
 from pathlib import Path
@@ -342,9 +346,9 @@ for label, pool, out in [
     ('com.local.teamcodex',  'teamcodex',  home/'.local/state/teamcodex/server.log'),
     ('com.local.teamagy',    'teamagy',    home/'.local/state/teamagy/server.log'),
     ('com.local.teamgrok',   'teamgrok',   home/'.local/state/teamgrok/server.log'),
-    ('com.local.teamcursor', 'teamcursor', home/'.local/state/teamcursor/server.log'),
+    ('com.local.teambuild', 'teambuild', home/'.local/state/teambuild/server.log'),
 ]:
-    if not (home/'.local/bin'/pool).exists():   # teamagy·teamgrok·teamcursor는 §1-3·§1-4·§1-5를 했을 때만
+    if not (home/'.local/bin'/pool).exists():   # teamagy·teamgrok·teambuild는 §1-3·§1-4·§1-5를 했을 때만
         continue
     p = home/'Library/LaunchAgents'/f'{label}.plist'
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -362,13 +366,13 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.local.teamclaude.pli
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.local.teamcodex.plist
 [ -f ~/Library/LaunchAgents/com.local.teamagy.plist ] && launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.local.teamagy.plist
 [ -f ~/Library/LaunchAgents/com.local.teamgrok.plist ] && launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.local.teamgrok.plist
-[ -f ~/Library/LaunchAgents/com.local.teamcursor.plist ] && launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.local.teamcursor.plist
+[ -f ~/Library/LaunchAgents/com.local.teambuild.plist ] && launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.local.teambuild.plist
 sleep 3
 curl -s -o /dev/null -w 'claude %{http_code}\n' http://127.0.0.1:3456/teamclaude/status
 curl -s -o /dev/null -w 'codex  %{http_code}\n' http://127.0.0.1:3457/teamclaude/status
 curl -s -o /dev/null -w 'agy    %{http_code}\n' http://127.0.0.1:3458/teamclaude/status   # teamagy를 했을 때
 curl -s -o /dev/null -w 'grok   %{http_code}\n' http://127.0.0.1:3459/teamclaude/status   # teamgrok을 했을 때
-curl -s -o /dev/null -w 'cursor %{http_code}\n' http://127.0.0.1:3460/teamclaude/status   # teamcursor를 했을 때
+curl -s -o /dev/null -w 'cursor %{http_code}\n' http://127.0.0.1:3460/teamclaude/status   # teambuild를 했을 때
 teamclaude status; teamcodex status; teamagy status
 ```
 
@@ -397,7 +401,7 @@ cd ~/src/teamproxy/statusline && NO_PROBE=1 NO_RELOAD_PATCH=1 ./install.sh   # �
   `statusline-autoupdate.sh`·`teamclaude-selector.sh`, `settings.json`의 `statusLine`(설치한 Node로 래퍼를 실행; Python은 필요 없음),
   셸 rc의 `claude` 함수 블록(`teamclaude`와 같이 하단 줄 붙은 Claude Code, `claude N`은 N번 계정 고정).
   같은 블록은 §1·§1-3~1-5의 풀 래퍼가 있으면 `codex`·`grok`·`agy`·`cursor`·`cursor-agent`도 `teamcodex`·`teamgrok`·
-  `teamagy`·`teamcursor`로 넘긴다(인자 없음·옵션은 하단 줄, 첫 낱말은 `-- …`, `update`·`login`·`logout`은 진짜 CLI, 2026-11-13).
+  `teamagy`·`teambuild`로 넘긴다(인자 없음·옵션은 하단 줄, 첫 낱말은 `-- …`, `update`·`login`·`logout`은 진짜 CLI, 2026-11-13).
   래퍼를 나중에 만들었으면 새 셸부터 먹는다.
 - 자동 업데이트는 기본 꺼짐(`~/.claude/teamclaude-statusline-config.json`의 `autoUpdate: false`).
 
@@ -441,26 +445,26 @@ teamgrok -p "Reply with exactly: OK"                                 # 프록시
 cd ~/some-project && teamgrok                                        # grok 화면 + 하단 계정 줄(RL 사용률, 등급)
 ```
 
-teamcursor를 설치했다면:
+teambuild를 설치했다면:
 
 ```sh
-teamcursor -p "Reply with exactly: OK" --trust                       # 프록시를 거친 cursor-agent 응답
-teamcursor --list-models | head -3                                   # 모델 목록도 프록시를 거친다
-cd ~/some-project && teamcursor                                      # cursor-agent 화면 + 하단 계정 줄(Use 사용량, 요금제)
+teambuild -p "Reply with exactly: OK" --trust                       # 프록시를 거친 cursor-agent 응답
+teambuild --list-models | head -3                                   # 모델 목록도 프록시를 거친다
+cd ~/some-project && teambuild                                      # cursor-agent 화면 + 하단 계정 줄(Use 사용량, 요금제)
 ```
 
 ## 7. 최종 점검표
 
 - [ ] `grep -c isOverloadEvent ~/.local/share/teamcodex-global/lib/node_modules/teamcodex/src/server.js` ≥ 1 — 포크에만 있는 수정이 들어 있다(원본이면 0). `npm ls -g --prefix ~/.local/share/teamcodex-global`은 `teamcodex@<판>`(포크 `package.json`의 `version`)
 - [ ] `buildCodexProxyArgs`가 `chatgpt_base_url` 옵션을 추가하지 않음 — 포크의 `test/codex.test.js`, `test/codex-run.test.js`로 검증
-- [ ] `launchctl list | grep -E 'teamclaude|teamcodex|teamagy|teamgrok|teamcursor'` 설치한 풀 수만큼(기본 두 줄), 상태 0
+- [ ] `launchctl list | grep -E 'teamclaude|teamcodex|teamagy|teamgrok|teambuild'` 설치한 풀 수만큼(기본 두 줄), 상태 0
 - [ ] `teamclaude status`·`teamcodex status`에 계정이 보이고 `curl` status 200
 - [ ] `claude -p "OK" --model claude-fable-5-1` 응답, 하단 상태라인 표시
 - [ ] `teamcodex` 실행 시 하단 상태줄 표시
 - [ ] `teamagy status`에 계정이 보이고 `teamagy -p …`가 응답(teamagy를 했을 때)
 - [ ] `teamgrok status`에 계정이 보이고 `teamgrok -p …`가 응답(teamgrok을 했을 때)
-- [ ] `teamcursor status`에 계정이 보이고 `teamcursor -p …`가 응답(teamcursor를 했을 때)
-- [ ] `~/.config/teamclaude.json`·`teamcodex.json`·`teamagy.json`·`teamgrok.json`·`teamcursor.json`이 0600이고 어떤 git 저장소에도 없음
+- [ ] `teambuild status`에 계정이 보이고 `teambuild -p …`가 응답(teambuild를 했을 때)
+- [ ] `~/.config/teamclaude.json`·`teamcodex.json`·`teamagy.json`·`teamgrok.json`·`teambuild.json`이 0600이고 어떤 git 저장소에도 없음
 
 ## 8. 최신판으로 갱신 — `<풀> update`
 
@@ -566,7 +570,7 @@ Funnel(공개 주소)은 쓰지 않는다. 풀마다 원격 포트가 정해져 
 | teamcodex | 3457 | `…:8457` |
 | teamagy | 3458 | `…:8458` |
 | teamgrok | 3459 | `…:8459` |
-| teamcursor | 3460 | `…:8460` |
+| teambuild | 3460 | `…:8460` |
 
 ### 9-1. 켜기·끄기·토큰
 

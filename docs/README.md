@@ -29,7 +29,7 @@ Day-to-day operation of this fork's five pools is in the
 
 | Guide | Open this when… |
 |---|---|
-| [INSTALL-ALL](install/INSTALL-ALL.md) | 새 macOS·Linux 머신에 다섯 풀(teamclaude·teamcodex·teamagy·teamgrok·teamcursor), 래퍼, launchd·systemd 상시 실행, 상태줄을 처음부터 설치할 때 |
+| [INSTALL-ALL](install/INSTALL-ALL.md) | 새 macOS·Linux 머신에 다섯 풀(teamclaude·teamcodex·teamagy·teamgrok·teambuild), 래퍼, launchd·systemd 상시 실행, 상태줄을 처음부터 설치할 때 |
 | [INSTALL-WINDOWS](install/INSTALL-WINDOWS.md) | Windows PC에 같은 풀을 설치기 한 명령(`scripts/install-win.mjs`)으로 깔거나 `update`·`restart`·`stop`을 맞출 때 |
 | [APP-INSTALL](install/APP-INSTALL.md) | 셀비 같은 앱이 사용자 동의를 받은 뒤 프록시를 비대화형(`install-app.mjs`)으로 설치·확인·제거할 때 |
 | [HUD](install/HUD.md) | CLI 아래 하단 줄(다섯 풀)의 표시·키 조작·실행기 동작을 알아야 하거나, 에이전트·스크립트에서 `teamcodex run -- exec`를 쓸 때 |

@@ -145,7 +145,7 @@ test('command mode: the table at the width the CLI says, nothing under the foote
     // cursor gives render_width_chars, grok COLUMNS with five lines at most.
     const cursorConfig = poolConfig(dir, 'cursor', proxy.port);
     const cursor = await runCommand(['--pool', 'cursor', '--config', cursorConfig], { input: JSON.stringify({ render_width_chars: 70 }), env: via('cursor', proxy.port) });
-    assert.match(cursor.out.replace(ANSI, ''), /^TeamCursor \| 6 accounts/);
+    assert.match(cursor.out.replace(ANSI, ''), /^TeamBuild \| 6 accounts/);
     for (const line of cursor.out.trimEnd().split('\n')) assert.ok(visibleLen(line) <= 70, line);
     const grokConfig = poolConfig(dir, 'grok', proxy.port);
     const grok = await runCommand(['--pool', 'grok', '--config', grokConfig], { env: { COLUMNS: '100', ...via('grok', proxy.port) } });
@@ -238,7 +238,7 @@ test('command mode: cursor runs the original without a shell, split as cursor-ag
     fs.writeFileSync(`${config}${sl.STATE_SUFFIX}`, JSON.stringify({ previous: `${process.execPath} -e "process.stdout.write('one two')"` }));
     const run = await runCommand(['--pool', 'cursor', '--config', config], { input: '{"render_width_chars":120}', env: via('cursor', proxy.port) });
     assert.equal(run.out.split('\n')[0], 'one two');
-    assert.match(run.out.replace(ANSI, '').split('\n')[1], /^TeamCursor/);
+    assert.match(run.out.replace(ANSI, '').split('\n')[1], /^TeamBuild/);
   } finally { await proxy.close(); }
 });
 

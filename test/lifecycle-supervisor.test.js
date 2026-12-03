@@ -93,7 +93,7 @@ console.log(JSON.stringify({ base: process.env.ANTHROPIC_BASE_URL ?? null }));
 
 
 /** A machine: temporary HOME, the Claude pool's default config there, fake supervisor tools on PATH. */
-async function makeWorld({ accounts, proxy = {}, extra = {} } = {}) {
+async function makeWorld({ accounts, proxy = {}, extra = {}, name = 'teamclaude' } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'tp-lifecycle-'));
   const home = join(root, 'home');
   const bin = join(root, 'bin');
@@ -104,7 +104,7 @@ async function makeWorld({ accounts, proxy = {}, extra = {} } = {}) {
     writeFileSync(join(bin, name), body);
     chmodSync(join(bin, name), 0o755);
   }
-  const config = join(home, '.config', 'teamclaude.json');
+  const config = join(home, '.config', `${name}.json`);
   // No port until the world's first server takes one (startServer / setPort); later restarts reuse it.
   const port = CLOSED_PORT;
   writeFileSync(config, JSON.stringify({
@@ -203,8 +203,8 @@ function trackSpawned(w) {
 
 // ── restart / stop through the supervisor ──────────────────────────────────
 
-async function restartThroughSupervisor(t, supervisorEnv, expectedCall) {
-  const w = await makeWorld();
+async function restartThroughSupervisor(t, supervisorEnv, expectedCall, world = {}) {
+  const w = await makeWorld(world);
   const env = envFor(w, supervisorEnv);
   const old = await startServer(w, env);
   const r = await cli(w, ['restart'], env);
@@ -334,6 +334,59 @@ test('stop under a systemd user unit stops the unit', async () => {
   assert.match(logText(w), /^systemctl --user stop teamclaude$/m);
   await waitFor(async () => !await up(w.port), 'server down');
 });
+
+// The Cursor pool's commands became teambuild on 2026-12-03. Until scripts/rename-cursor-pool.mjs moves a machine,
+// the new code runs from the old wrapper on the old names — ~/.config/teamcursor.json, launchd …teamcursor with hc
+// teamcursor-proxy, systemd teamcursor — and must go through that supervisor, never start a server beside it; after
+// the move, through the new one. (`index.js cursor <cmd>` with TEAMCLAUDE_CONFIG is what both wrappers run.)
+const cursorWorld = name => ({ name, accounts: [], proxy: { allowNoAccounts: true }, extra: { provider: 'cursor' } });
+for (const [when, name] of [['before the move', 'teamcursor'], ['after the move', 'teambuild']]) {
+  test(`cursor pool ${when} (${name}.json): restart under launchd goes through hc ${name}-proxy`, t => restartThroughSupervisor(t,
+    { FAKE_HC_LIVE: '1', FAKE_NO_LAUNCHD: undefined, FAKE_LAUNCHD_LABEL: `com.example.${name}`, TEAMCLAUDE_PROVIDER: 'cursor' },
+    new RegExp(`^hc kill ${name}-proxy$`, 'm'), cursorWorld(name)));
+
+  test(`cursor pool ${when} (${name}.json): restart under systemd restarts the unit ${name}`, t => restartThroughSupervisor(t,
+    { FAKE_SYSTEMD: '1', TEAMCLAUDE_PROVIDER: 'cursor' }, new RegExp(`^systemctl --user restart ${name}$`, 'm'), cursorWorld(name)));
+
+  test(`cursor pool ${when} (${name}.json): stop under launchd names the job ${name} and leaves it running`, async () => {
+    const w = await makeWorld(cursorWorld(name));
+    const env = envFor(w, { FAKE_HC_LIVE: '1', FAKE_NO_LAUNCHD: undefined, FAKE_LAUNCHD_LABEL: `com.example.${name}`, TEAMCLAUDE_PROVIDER: 'cursor' });
+    const s = await startServer(w, env);
+    const r = await cli(w, ['cursor', 'stop'], env);
+    assert.equal(r.status, 1, r.stdout + r.stderr);
+    assert.match(r.stderr, new RegExp(`launchctl bootout gui/\\d+/com\\.example\\.${name}\\b`));
+    assert.equal(logText(w), '', 'no restart was triggered');
+    assert.equal(s.child.exitCode, null);
+  });
+
+  test(`cursor pool ${when} (${name}.json): run with the systemd unit between restarts starts the unit ${name}`, async () => {
+    // `run` wants an account; every upstream is a closed port, so nothing leaves this machine.
+    const b64 = value => Buffer.from(JSON.stringify(value)).toString('base64url');
+    const token = `${b64({ alg: 'none' })}.${b64({ sub: 'auth0|u1', exp: 2_000_000_000 })}.x`;
+    const w = await makeWorld({
+      ...cursorWorld(name),
+      accounts: [{ name: 'cursor-1', provider: 'cursor', type: 'oauth', accountUuid: '100', accessToken: token, refreshToken: token, expiresAt: 2_000_000_000_000 }],
+      extra: { provider: 'cursor', cursorUpstream: 'http://127.0.0.1:9', cursorAgentUpstream: 'http://127.0.0.1:9', cursorUsageRefresh: false },
+    });
+    writeFileSync(join(w.bin, 'cursor-agent'), '#!/bin/sh\necho "$CURSOR_API_ENDPOINT"\n');
+    chmodSync(join(w.bin, 'cursor-agent'), 0o755);
+    const env = envFor(w, { FAKE_SYSTEMD: '1', TEAMCLAUDE_PROVIDER: 'cursor', TEAMCURSOR_CURSOR_BIN: join(w.bin, 'cursor-agent') });
+    writeFileSync(join(w.bin, 'systemctl'), FAKE_SYSTEMCTL.replace("process.exit(process.env.FAKE_SYSTEMD === '1' ? 0 : 3)", 'process.exit(3)'));
+    let running;
+    await firstServer(w, async () => {
+      trackSpawned(w);
+      if (existsSync(w.log)) writeFileSync(w.log, '');
+      running = cli(w, ['cursor', 'run', '-p', 'hi'], env, 60000);
+      return {};
+    });
+    const r = await running;
+    trackSpawned(w);
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.match(logText(w), new RegExp(`^systemctl --user start ${name}$`, 'm'));
+    const spawned = [...logText(w).matchAll(/^SPAWN (\d+)$/gm)].map(m => Number(m[1]));
+    assert.deepEqual(spawned, [readState(w)?.pid], 'the only server is the one the unit started');
+  });
+}
 
 // systemctl stop/restart reach only the unit's processes: a server beside the unit (MainPID 0 here) is stopped
 // through the verified signal path, then the unit is stopped / started.

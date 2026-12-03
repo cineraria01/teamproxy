@@ -248,7 +248,7 @@ async function startServer(w, installDir, configPath = w.config) {
   assert.ok(existsSync(state), 'fake server started');
 }
 
-function update(w, args, extraEnv = {}, onStderr = () => {}) {
+function update(w, args, extraEnv = {}, onStderr = () => {}, command = [CLI]) {
   const env = {
     ...process.env, HOME: w.home, PATH: `${w.bin}:${process.env.PATH}`, TEAMCLAUDE_CONFIG: w.config,
     FAKE_LOG: w.log, FAKE_SYSTEMD: '0', FAKE_HC_LIVE: '1', TEAMPROXY_APP_PLATFORM: 'darwin', TEAMPROXY_UPDATE_POLL_MS: '100', TEAMPROXY_UPDATE_URL: w.origin, ...extraEnv,
@@ -256,7 +256,7 @@ function update(w, args, extraEnv = {}, onStderr = () => {}) {
   for (const k of ['XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'TEAMCLAUDE_PROVIDER', 'TEAMCLAUDE_SESSION_SUPERVISED', 'CLAUDE_DIR', 'CLAUDE_CONFIG_DIR']) if (!(k in extraEnv)) delete env[k];
   for (const [k, v] of Object.entries(env)) if (v === undefined) delete env[k];
   return new Promise(resolve => {
-    const child = spawn(process.execPath, [CLI, 'update', '--json', ...args], { env });
+    const child = spawn(process.execPath, [...command, 'update', '--json', ...args], { env });
     let stdout = ''; let stderr = '';
     child.stdout.on('data', d => { stdout += d; });
     child.stderr.on('data', d => { stderr += d; onStderr(stderr, child); });
@@ -471,6 +471,28 @@ test('macOS: a launchd label not ending in .<pool> is found by its teamproxy-hc-
   const other = await update(w2, ['--dry-run'], { ...env, FAKE_LAUNCHD_COMMAND: '/bin/sh /Users/x/.local/bin/teamproxy-hc-server teamclaudex' });
   assert.equal(other.result.installs[0].result, 'no_restart_method');
 });
+
+// 2026-12-03 the Cursor pool's commands became teambuild. A machine's first update is its old updater; from then
+// until scripts/rename-cursor-pool.mjs moves it, the new update runs from the old wrapper (TEAMCLAUDE_CONFIG =
+// teamcursor.json) under launchd …teamcursor / hc teamcursor-proxy, and must restart through that.
+for (const [when, name] of [['before the move', 'teamcursor'], ['after the move', 'teambuild']]) {
+  test(`cursor pool ${when}: update restarts it through launchd ${name} / hc ${name}-proxy`, async () => {
+    const w = await makeWorld();
+    const config = join(w.home, '.config', `${name}.json`);
+    writeFileSync(config, JSON.stringify({ provider: 'cursor', proxy: { port: CLOSED_PORT, apiKey: 'fake-cursor-key' }, accounts: [{ name: 'cursor-1' }] }));
+    w.config = config;
+    await startServer(w, w.claude, config);
+    const { status, result, stderr } = await update(w, [],
+      { TEAMCLAUDE_CONFIG: config, TEAMCLAUDE_PROVIDER: 'cursor', FAKE_LAUNCHD_LABEL: `com.example.${name}` },
+      () => {}, [fileURLToPath(new URL('../src/index.js', import.meta.url)), 'cursor']);
+    assert.equal(status, 0, stderr);
+    assert.equal(result.installs[0].result, 'updated');
+    assert.deepEqual(result.installs[0].pools, [{ pool: 'teambuild', restart: true }]);
+    assert.match(readFileSync(w.log, 'utf8'), new RegExp(`^hc kill ${name}-proxy$`, 'm'));
+    assert.equal(version(w.claude), 'B');
+    try { process.kill(JSON.parse(readFileSync(config.replace(/\.json$/, '.server.json'), 'utf8')).pid, 'SIGKILL'); } catch { /* gone */ }
+  });
+}
 
 test('macOS: a server outside the hc terminal is not supervised: stop before changing anything', async () => {
   const w = await makeWorld();

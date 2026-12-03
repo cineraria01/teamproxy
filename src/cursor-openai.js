@@ -28,7 +28,7 @@ export const CURSOR_LANE_EMPTY_RPCS = new Set([
 export const CURSOR_LANE_FLAGS = ['--disable-codebase-ref', '--disable-indexing', '--disable-auto-update', '--disable-project-configs'];
 // cursor-agent's own permission list in the lane home. Ask mode still reads any file on the machine (measured:
 // Read and Grep returned a file outside the workspace), and a prompt carries text the app took from the web, so
-// a prompt injection could ask for ~/.config/teamcursor.json. No reads, no writes, no shell (empty allowlist).
+// a prompt injection could ask for ~/.config/teambuild.json. No reads, no writes, no shell (empty allowlist).
 export const CURSOR_LANE_PERMISSIONS = Object.freeze({ allow: Object.freeze([]), deny: Object.freeze(['Read(**)', 'Write(**)']) });
 const CURSOR_LANE_CONFIG = Object.freeze({ permissions: CURSOR_LANE_PERMISSIONS, approvalMode: 'allowlist', autoAcceptWebSearch: false });
 // No matcher = every tool cursor-agent runs locally; exit code 2 = block (failClosed: a hook that cannot run blocks too).
@@ -310,17 +310,17 @@ export function classifyCursorRunFailure(message) {
 export function cursorPoolProblem(accounts, now = Date.now()) {
   const enabled = (accounts || []).filter(account => account.enabled !== false);
   if (!enabled.length) {
-    return { status: 401, type: 'authentication_error', message: 'TeamCursor has no enabled account. Sign in with `teamcursor login`.' };
+    return { status: 401, type: 'authentication_error', message: 'TeamBuild has no enabled account. Sign in with `teambuild login`.' };
   }
   const working = enabled.filter(account => account.status !== 'error' && !(account.expiresAt && account.expiresAt <= now));
   if (!working.length) {
-    return { status: 401, type: 'authentication_error', message: 'No TeamCursor account is signed in and working: sign in again with `teamcursor login` (see `teamcursor status`).' };
+    return { status: 401, type: 'authentication_error', message: 'No TeamBuild account is signed in and working: sign in again with `teambuild login` (see `teambuild status`).' };
   }
   const waits = working.map(account => (account.status === 'exhausted' ? Infinity : (account.rateLimitedUntil || 0) - now));
   if (waits.some(ms => ms <= 0)) return null;
   const finite = waits.filter(Number.isFinite);
   const retryAfter = finite.length ? Math.max(1, Math.ceil(Math.min(...finite) / 1000)) : 60;
-  return { status: 429, type: 'insufficient_quota', message: `Every TeamCursor account is out of usage. Retry in ${retryAfter}s.`, retryAfter };
+  return { status: 429, type: 'insufficient_quota', message: `Every TeamBuild account is out of usage. Retry in ${retryAfter}s.`, retryAfter };
 }
 
 /**
@@ -334,7 +334,7 @@ export function prepareLaneHome(dir) {
     mkdirSync(path, { recursive: true, mode: 0o700 });
   }
   const readme = join(dir, 'README.txt');
-  if (!existsSync(readme)) writeFileSync(readme, 'teamcursor OpenAI lane: cursor-agent home for /v1 (and /openai/v1) requests. Safe to delete while the proxy is idle (the next request rebuilds it).\n');
+  if (!existsSync(readme)) writeFileSync(readme, 'teambuild OpenAI lane: cursor-agent home for /v1 (and /openai/v1) requests. Safe to delete while the proxy is idle (the next request rebuilds it).\n');
   return { home, workspace };
 }
 
@@ -615,17 +615,17 @@ export function createCursorOpenAI({ config = {}, accountManager = null, port, d
 
   function failure(res, result) {
     if (result.error?.code === 'ENOENT' && !result.lane) return sendError(res, 503, 'cursor_cli_not_found', cursorCliNotFoundMessage(bin, env));
-    if (result.lane) return sendError(res, 502, 'upstream_error', `TeamCursor: the lane folder ${dir} is not usable: ${result.error.message}`);
+    if (result.lane) return sendError(res, 502, 'upstream_error', `TeamBuild: the lane folder ${dir} is not usable: ${result.error.message}`);
     if (result.error) return sendError(res, 502, 'upstream_error', `cursor-agent could not start: ${result.error.message}`);
-    if (result.tooLarge) return sendError(res, 502, 'upstream_error', 'TeamCursor: cursor-agent printed more than 16 MiB; the run was stopped.');
+    if (result.tooLarge) return sendError(res, 502, 'upstream_error', 'TeamBuild: cursor-agent printed more than 16 MiB; the run was stopped.');
     if (result.timedOut) return sendError(res, 504, 'timeout_error', `cursor-agent did not answer within ${Math.round(timeoutMs / 1000)} s`);
     // The run may have parked or throttled the last account: the pool says why better than the CLI's text.
     const problem = poolProblem();
     if (problem) return sendProblem(res, problem);
     const message = stripAnsi(result.stderr || result.stdout).trim().slice(0, 2000) || `cursor-agent exited with code ${result.code}`;
     const { status, type, retryAfter } = classifyCursorRunFailure(message);
-    // The lane's own dead ends already say "TeamCursor …"; prefix only cursor-agent's own words.
-    return sendError(res, status, type, /^TeamCursor\b/.test(message) ? message : `TeamCursor: ${message}`,
+    // The lane's own dead ends already say "TeamBuild …"; prefix only cursor-agent's own words.
+    return sendError(res, status, type, /^TeamBuild\b/.test(message) ? message : `TeamBuild: ${message}`,
       retryAfter ? { 'retry-after': String(retryAfter) } : undefined);
   }
 
@@ -669,7 +669,7 @@ export function createCursorOpenAI({ config = {}, accountManager = null, port, d
     const problem = poolProblem();
     if (problem) return sendProblem(res, problem);
     if (inflight >= maxConcurrent) {
-      return sendError(res, 429, 'rate_limit_error', `TeamCursor: ${maxConcurrent} completions are already running.`, { 'retry-after': '5' });
+      return sendError(res, 429, 'rate_limit_error', `TeamBuild: ${maxConcurrent} completions are already running.`, { 'retry-after': '5' });
     }
     if (signal.aborted) return;
     inflight += 1;
@@ -708,7 +708,7 @@ export function createCursorOpenAI({ config = {}, accountManager = null, port, d
     if (route === '/v1/models' && req.method === 'GET') return listModels(res);
     if (route === '/v1/chat/completions' && req.method === 'POST') return complete(req, res);
     req.resume();
-    return sendError(res, 404, 'not_found_error', `Not on the TeamCursor OpenAI surface: ${req.method} ${pathname}. Use GET /v1/models or POST /v1/chat/completions.`);
+    return sendError(res, 404, 'not_found_error', `Not on the TeamBuild OpenAI surface: ${req.method} ${pathname}. Use GET /v1/models or POST /v1/chat/completions.`);
   }
 
   return { answerLane, handle };

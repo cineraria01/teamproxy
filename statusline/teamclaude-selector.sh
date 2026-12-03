@@ -109,8 +109,11 @@ while [ -n "$_tp_path" ]; do
     fi
 done
 
-for _tp_entry in codex:teamcodex:codex grok:teamgrok:grok agy:teamagy:agy cursor:teamcursor:cursor-agent \
-        cursor-agent:teamcursor:cursor-agent; do
+# `agent` is the cursor-agent installer's own name for it, and grok's installer (1.0.100) puts an `agent` link to
+# grok ahead of it on PATH, so a bare `agent` ran grok outside any pool. Like every entry here it is a function
+# of interactive shells only: a script's `agent` still finds whichever comes first on PATH.
+for _tp_entry in codex:teamcodex:codex grok:teamgrok:grok agy:teamagy:agy cursor:teambuild:cursor-agent \
+        cursor-agent:teambuild:cursor-agent agent:teambuild:cursor-agent; do
     _tp_name=${_tp_entry%%:*}
     _tp_rest=${_tp_entry#*:}
     _tp_pool=${_tp_rest%%:*}
@@ -120,6 +123,8 @@ for _tp_entry in codex:teamcodex:codex grok:teamgrok:grok agy:teamagy:agy cursor
         *-*) [ -n "${ZSH_VERSION:-}" ] || { [ -n "${BASH_VERSION:-}" ] && ! shopt -oq posix; } || continue ;;
         cursor) [ -z "$_tp_editor" ] || continue ;;
     esac
+    # A machine scripts/rename-cursor-pool.mjs has not moved yet has only the old wrapper name.
+    if [ "$_tp_pool" = teambuild ] && ! command -v teambuild >/dev/null 2>&1; then _tp_pool=teamcursor; fi
     command -v "$_tp_pool" >/dev/null 2>&1 || continue
     # `cursor agent` is how the cursor-agent installer's `cursor` shim starts the agent: alone or with flags it
     # opens the agent like plain `cursor`.

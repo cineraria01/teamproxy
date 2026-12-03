@@ -1,4 +1,4 @@
-# teamclaude · teamcodex · teamagy · teamgrok · teamcursor 하단 줄
+# teamclaude · teamcodex · teamagy · teamgrok · teambuild 하단 줄
 
 2026-10-10부터 프록시 포크 `cineraria01/teamproxy`의 `src/hud/`에 들어 있습니다(옛 `cineraria01/teamcodex`, 그 전 `tcodex` 저장소를 합침).
 프록시 설치본마다 함께 들어가므로 따로 설치하지 않습니다. Claude Code 상태줄은 같은 포크의 [`statusline/`](../../statusline/README.md)입니다.
@@ -84,10 +84,13 @@ Cache last: 98.9% | 148,864/150,566 in | new 1,702
 하단 줄 안에서 뜬 Claude Code에는 `TEAMCLAUDE_HUD=1`이 붙어, Claude 안의 상태줄은 표를 숨기고 모델 줄만 보입니다.
 인쇄 모드(`-p`·`--print`)·`--version`, 터미널이 아닌 실행은 하단 줄 없이 바로 가고, Claude 하위 명령은 `teamclaude -- mcp list`
 (`claude mcp list`)처럼 하단 줄 없이 실행됩니다. `claude N`은 N번 계정에 고정하고 하단 줄에도 그 계정에 `>`가 붙습니다.
-같은 셀렉터가 `codex`·`grok`·`agy`·`cursor`·`cursor-agent`도 같은 규칙으로 `teamcodex`·`teamgrok`·`teamagy`·`teamcursor`에
+같은 셀렉터가 `codex`·`grok`·`agy`·`cursor`·`cursor-agent`도 같은 규칙으로 `teamcodex`·`teamgrok`·`teamagy`·`teambuild`에
 넘깁니다(2026-11-13, 그 풀 래퍼가 있는 기계에서만). 인자 없음·옵션은 하단 줄, 첫 낱말은 `teamX -- …`이고, 하위 명령에는
 grok·agy·cursor는 하단 줄이 없고 Codex는 래퍼가 `--`를 실행기로 보내 붙습니다(아래 「명령은 `teamcodex` 하나」).
 `update`·`login`·`logout`은 진짜 CLI(`cursor`는 `cursor-agent`)로 가고, `cursor agent`(옵션만)는 `cursor`와 같습니다.
+맨 `agent`도 `cursor-agent`와 똑같이 Cursor 풀(`teambuild`)로 갑니다(2026-12-03: grok 1.0.100 설치기가 PATH 앞쪽
+`~/.grok/bin/agent`에 grok 링크를 만들어, 맨 `agent`가 풀 없이 grok을 띄웠다). 함수라 대화형 셸에서만 먹고, 스크립트 안의
+`agent`는 PATH에서 먼저 찾은 것을 씁니다. 옛 이름 래퍼 `teamcursor`만 있는 기계(아직 옮기지 않음)에서는 그쪽으로 넘깁니다.
 Herdr `+` 메뉴의 Codex·Grok·Antigravity·Cursor(`cursor-agent`)도 이 함수를 거쳐 하단 줄이 붙습니다.
 - 같은 이름의 기존 함수·별칭은 이 함수로 바뀝니다. 다만 PATH에 Cursor 편집기의 `cursor`(cursor-agent 설치기의
   `~/.local/bin/cursor` 말고)가 있으면 `cursor`는 편집기 그대로 두고 `cursor-agent`만 넘깁니다.
@@ -130,7 +133,7 @@ Herdr `+` 메뉴의 Codex·Grok·Antigravity·Cursor(`cursor-agent`)도 이 함�
 
 `teamclaude --yolo`·`claude --yolo`·`teamcodex --yolo`·`teamagy --yolo`는 승인 없이 실행합니다(2026-10-10 사용자 요청 "--yolo 로 하자 3개모두").
 실행기가 Claude Code·agy에는 `--dangerously-skip-permissions`, Codex에는 `--dangerously-bypass-approvals-and-sandbox`로 바꿔 넘깁니다.
-`teamgrok --yolo`는 grok의 `--always-approve`가 됩니다(2026-10-15). `teamcursor --yolo`는 cursor-agent의 `--yolo` 그대로입니다(2026-10-24).
+`teamgrok --yolo`는 grok의 `--always-approve`가 됩니다(2026-10-15). `teambuild --yolo`는 cursor-agent의 `--yolo` 그대로입니다(2026-10-24).
 인쇄 모드(`teamagy --yolo -p …`)에도 적용됩니다. 옛 tmux 하단 줄의 `--keep-alive`는 2026-11-13부터 받아서 버립니다(hc 터미널은 늘 떼어도 남음).
 
 2026-10-31부터 승인 없는 실행이 기본입니다(사용자 요청 "teamproxy 모드는 기본 yolo"). `<풀> run`(`src/index.js`)이 위 플래그를 맨 앞에 붙이므로
@@ -225,7 +228,7 @@ Herdr 경로는 물려받은 `TEAMCLAUDE_HUD`를 늘 지우고, 하단 줄을 �
   (cursor-agent가 처음 뜰 때 만듦) 다음 실행으로 미룹니다. 한 번 넣은 뒤 사용자가 지우거나 바꾸면 **다시 넣지 않습니다**.
 - 명령은 늘 종료 코드 0, 1.5초 안(상태 읽기 1초). Codex 제공자는 모르는 메서드(-32601) 말고는 오류를 돌려주지 않습니다(읽기는
   프록시가 꺼져도·입력이 이상해도 늘 성공 — 오류 한 번이면 Codex가 그 세션의 상태 줄을 멈춤).
-- grok·cursor-agent에 넣은 명령은 사용자 설정에 남아 `teamgrok`·`teamcursor`를 거치지 않은 맨 `grok`·`cursor-agent`도 부릅니다.
+- grok·cursor-agent에 넣은 명령은 사용자 설정에 남아 `teamgrok`·`teambuild`를 거치지 않은 맨 `grok`·`cursor-agent`도 부릅니다.
   표는 그 세션의 주소(`GROK_CLI_CHAT_PROXY_BASE_URL`·`CURSOR_API_ENDPOINT`, `<풀> run`이 넣음)가 이 풀의 로컬 포트일 때만 그리고,
   아니면 원래 상태 줄만 나옵니다. 명령에 적는 node는 PATH의 `node`입니다(Node를 올려도 경로가 그대로, `<풀> update`와 같은 규칙,
   상대 경로인 PATH 항목은 보지 않음).
@@ -258,16 +261,16 @@ TeamGrok | 1 accounts | switch 98% | RL rate limit | > selected, * busy
 > 1.grok-1         SuperGr ready      RL [    1%       ]
 ```
 
-### teamcursor (Cursor 풀, 2026-10-24)
+### teambuild (Cursor 풀, 2026-10-24)
 
-`teamcursor`도 같은 실행기를 씁니다(래퍼가 `launcher.py --cursor`로 부름). 막대는 하나(`Use`)로, 이번 결제 주기의 포함 사용량
+`teambuild`도 같은 실행기를 씁니다(래퍼가 `launcher.py --cursor`로 부름). 막대는 하나(`Use`)로, 이번 결제 주기의 포함 사용량
 (`GetCurrentPeriodUsage`의 지출/한도와 Auto·API 사용률 중 가장 찬 값)이고 초기화 시각은 주기 끝입니다. 플랜 칸은 요금제(`Ultra` 등),
 `End` 칸은 없습니다. 인쇄·버전 옵션(`-p`·`--print`·`--list-models`·`-v`·`--version`)과 설정·관리 하위 명령(`status`·`models`·`mcp`·
-`login`·`logout`·`about` 등), 터미널이 아닌 실행은 하단 줄 없이 `teamcursor run -- …`으로 바로 넘어갑니다. 대화 명령(`agent`·`ls`·
+`login`·`logout`·`about` 등), 터미널이 아닌 실행은 하단 줄 없이 `teambuild run -- …`으로 바로 넘어갑니다. 대화 명령(`agent`·`ls`·
 `resume`)은 하단 줄이 붙습니다. 줄바꿈은 Ctrl+J(cursor-agent가 어느 터미널에서나 줄바꿈으로 읽는 키)입니다.
 
 ```text
-TeamCursor | 1 accounts | switch 98% | Use included usage | > selected, * busy
+TeamBuild | 1 accounts | switch 98% | Use included usage | > selected, * busy
 > 1.cursor-1      Ultra   ready      Use [   0% 23d1h  ]
 ```
 

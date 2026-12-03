@@ -482,7 +482,7 @@ test('errors: busy → 429 retry-after 5, timeout → 504, failed run → 502, b
   const broken = await openAIProxy(t, { script: () => ({ stdout: 'Error: something broke', code: 1 }) });
   const failed = await chat(broken.url, { messages: [{ role: 'user', content: 'hi' }] });
   assert.equal(failed.status, 502);
-  assert.deepEqual((await failed.json()).error, { message: 'TeamCursor: Error: something broke', type: 'upstream_error', code: null });
+  assert.deepEqual((await failed.json()).error, { message: 'TeamBuild: Error: something broke', type: 'upstream_error', code: null });
 
   const timeout = await openAIProxy(t, { options: { timeoutMs: 50 }, script: () => null });
   const late = await chat(timeout.url, { messages: [{ role: 'user', content: 'hi' }] });

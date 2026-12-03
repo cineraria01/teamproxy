@@ -9,7 +9,9 @@ Claude Code, Codex CLI, Antigravity CLI(`agy`), Grok Build CLI(`grok`), Cursor C
 한 계정이 5시간·주간 한도에 가까워지면 다음 요청부터 다른 계정으로 넘긴다. CLI는 주소 하나에만 붙어 있으면 된다.
 
 - 런타임 의존성 0(Node.js 20.19+ 내장 모듈만). 빌드 단계 없음.
-- 다섯 명령 `teamclaude` · `teamcodex` · `teamagy` · `teamgrok` · `teamcursor`. 인자 없이 치면 CLI 아래에 계정별 사용량 하단 줄이 붙는다.
+- 다섯 명령 `teamclaude` · `teamcodex` · `teamagy` · `teamgrok` · `teambuild`. 인자 없이 치면 CLI 아래에 계정별 사용량 하단 줄이 붙는다.
+  `teambuild`는 Cursor 풀이다(2026-12-03 Cursor가 Grok Build로 이름을 바꿔 `teamcursor`에서 개명, 옛 이름은 별칭으로 남음, 옮기기는
+  `node scripts/rename-cursor-pool.mjs`). xAI SuperGrok 계정의 `teamgrok`과는 계정도 서버도 다른 풀이다.
 - 서버는 launchd(macOS, Herdr core 터미널 안)나 systemd(Linux)가 띄우고, 대시보드는 `hc attach <풀>-proxy`로 본다.
 
 > 자기 구독 계정만 넣는다. 한 좌석을 여러 사람이 나눠 쓰는 용도는 지원하지 않는다.
@@ -37,7 +39,7 @@ Claude Code, Codex CLI, Antigravity CLI(`agy`), Grok Build CLI(`grok`), Cursor C
 | teamcodex | Codex CLI | ChatGPT OAuth(Codex) | ChatGPT Codex 백엔드 | 5h · 7d |
 | teamagy | Antigravity CLI(`agy`) | Google AI Pro/Ultra | Cloud Code(agy용) | Gemini 그룹 5h·주간, Claude/GPT 그룹(`3p`) 5h·주간 |
 | teamgrok | Grok Build CLI(`grok`), 다른 로컬 클라이언트(Selvi 앱) | xAI SuperGrok(OIDC 기기 코드 로그인) | `cli-chat-proxy.grok.com` | `x-ratelimit` 요청·토큰 사용률(초기화 시각 없음) |
-| teamcursor | Cursor CLI(`cursor-agent`) | Cursor(브라우저 로그인, 60일 세션 토큰) | `api2.cursor.sh`(API) · `agentn.global.api5.cursor.sh`(추론, h2c 양방향 스트림) | 결제 주기의 포함 사용량(표시만) |
+| teambuild | Cursor CLI(`cursor-agent`) | Cursor(브라우저 로그인, 60일 세션 토큰) | `api2.cursor.sh`(API) · `agentn.global.api5.cursor.sh`(추론, h2c 양방향 스트림) | 결제 주기의 포함 사용량(표시만) |
 
 진입점은 하나다. `src/index.js`가 명령을 나누고, `codex`·`agy`·`grok`·`cursor` 접두가 붙으면 그 풀로 돈다
 (`node src/index.js codex …`, `node src/index.js agy …`, `node src/index.js grok …`, `node src/index.js cursor …`). `src/teamclaude.js`는 물려받은
@@ -132,10 +134,10 @@ teamgrok -- models                  # grok 하위 명령
 eval "$(teamgrok env)"              # 직접 띄운 grok을 프록시로(GROK_CLI_CHAT_PROXY_BASE_URL)
 
 # cursor-agent
-teamcursor                          # cursor-agent + 하단 줄
-teamcursor -p "Reply with exactly: OK" # 인쇄 모드
-teamcursor -- models                # cursor-agent 하위 명령
-eval "$(teamcursor env)"            # 직접 띄운 cursor-agent를 프록시로(CURSOR_API_ENDPOINT=http://localhost:<포트>)
+teambuild                          # cursor-agent + 하단 줄
+teambuild -p "Reply with exactly: OK" # 인쇄 모드
+teambuild -- models                # cursor-agent 하위 명령
+eval "$(teambuild env)"            # 직접 띄운 cursor-agent를 프록시로(CURSOR_API_ENDPOINT=http://localhost:<포트>)
 curl -s http://127.0.0.1:3460/v1/models   # OpenAI 호환 주소(앱용, 아래 "cursor 풀")
 ```
 
@@ -143,7 +145,7 @@ curl -s http://127.0.0.1:3460/v1/models   # OpenAI 호환 주소(앱용, 아래 
 Claude Code를 구독 모드로 둔다. `teamcodex run`은 Codex에 프록시 provider 설정을 붙인다. `teamagy run`은 agy에
 `CLOUD_CODE_URL`을 준다(agy는 한 번 로컬 로그인돼 있어야 한다). `teamgrok run`은 grok에
 `GROK_CLI_CHAT_PROXY_BASE_URL=http://127.0.0.1:<포트>/v1`을 준다(grok도 한 번 로컬 로그인돼 있어야 한다, 어느 계정이든).
-`teamcursor run`은 cursor-agent에 `CURSOR_API_ENDPOINT=http://localhost:<포트>`를 준다. 주소는 꼭 `localhost`여야 한다 —
+`teambuild run`은 cursor-agent에 `CURSOR_API_ENDPOINT=http://localhost:<포트>`를 준다. 주소는 꼭 `localhost`여야 한다 —
 IP로 주면 cursor-agent가 추론을 Cursor로 바로 보낸다(cursor-agent도 한 번 로컬 로그인돼 있어야 한다, 어느 계정이든).
 
 ### 에이전트·스크립트에서 Codex 쓰기
@@ -176,7 +178,7 @@ Codex(3줄)·grok(5줄)은 압축 모양이다. 자세한 것은 [HUD](docs/inst
 | teamcodex | `5h` · `7d` · `End`, 맨 아래 `Cache last`(그 창의 최근 요청 캐시 비율) |
 | teamagy | `5h` · `7d`(Gemini 그룹) · `3p`(Claude/GPT 그룹에서 더 찬 창) |
 | teamgrok | `RL`(요청·토큰 중 더 찬 `x-ratelimit` 사용률), 플랜 칸은 구독 등급 |
-| teamcursor | `Use`(이번 결제 주기 포함 사용량, 초기화 = 주기 끝), 플랜 칸은 요금제(`Ultra` 등) |
+| teambuild | `Use`(이번 결제 주기 포함 사용량, 초기화 = 주기 끝), 플랜 칸은 요금제(`Ultra` 등) |
 
 Codex 하단 줄:
 
@@ -235,15 +237,15 @@ Fable 5
 
 ## 풀별 위치
 
-| | teamclaude | teamcodex | teamagy | teamgrok | teamcursor |
+| | teamclaude | teamcodex | teamagy | teamgrok | teambuild |
 |---|---|---|---|---|---|
 | 포트 | 3456 | 3457 | 3458 | 3459 | 3460 |
-| 설정 | `~/.config/teamclaude.json` | `~/.config/teamcodex.json` | `~/.config/teamagy.json` | `~/.config/teamgrok.json` | `~/.config/teamcursor.json` |
-| 설치본 | `~/.local/share/teamclaude-global/lib/node_modules/teamcodex` | `~/.local/share/teamcodex-global/lib/node_modules/teamcodex` | `~/.local/share/teamagy-global/lib/node_modules/teamcodex` | `~/.local/share/teamgrok-global/lib/node_modules/teamcodex` | `~/.local/share/teamcursor-global/lib/node_modules/teamcodex` |
-| 래퍼 | `~/.local/bin/teamclaude` | `~/.local/bin/teamcodex` | `~/.local/bin/teamagy` | `~/.local/bin/teamgrok` | `~/.local/bin/teamcursor` |
+| 설정 | `~/.config/teamclaude.json` | `~/.config/teamcodex.json` | `~/.config/teamagy.json` | `~/.config/teamgrok.json` | `~/.config/teambuild.json` |
+| 설치본 | `~/.local/share/teamclaude-global/lib/node_modules/teamcodex` | `~/.local/share/teamcodex-global/lib/node_modules/teamcodex` | `~/.local/share/teamagy-global/lib/node_modules/teamcodex` | `~/.local/share/teamgrok-global/lib/node_modules/teamcodex` | `~/.local/share/teamcursor-global/lib/node_modules/teamcodex`(옛 이름 그대로) |
+| 래퍼 | `~/.local/bin/teamclaude` | `~/.local/bin/teamcodex` | `~/.local/bin/teamagy` | `~/.local/bin/teamgrok` | `~/.local/bin/teambuild` |
 | 실행 | `src/teamclaude.js` | `src/index.js codex …` | `src/index.js agy …` | `src/index.js grok …` | `src/index.js cursor …` |
-| 대시보드 | `hc attach teamclaude-proxy` | `hc attach teamcodex-proxy` | `hc attach teamagy-proxy` | `hc attach teamgrok-proxy` | `hc attach teamcursor-proxy` |
-| launchd(INSTALL-ALL §4) | `com.local.teamclaude` | `com.local.teamcodex` | `com.local.teamagy` | `com.local.teamgrok` | `com.local.teamcursor` |
+| 대시보드 | `hc attach teamclaude-proxy` | `hc attach teamcodex-proxy` | `hc attach teamagy-proxy` | `hc attach teamgrok-proxy` | `hc attach teambuild-proxy` |
+| launchd(INSTALL-ALL §4) | `com.local.teamclaude` | `com.local.teamcodex` | `com.local.teamagy` | `com.local.teamgrok` | `com.local.teambuild` |
 
 - 설치본을 풀마다 따로 두므로 한 풀을 갱신해도 다른 풀 코드는 그대로다. CLI는 자기 설치본에서 뜬 서버만 알아본다.
 - 설정 파일 옆에 `<설정>.server.json`(supervisor pid·`workerPid`·포트), `<설정>.quota.json`(쿼터 스냅숏),
@@ -284,8 +286,8 @@ Fable 5
 - grok: grok을 한 번 로컬 로그인해 둔다(어느 계정이든). OAuth 클라이언트는 grok의 공개 클라이언트(비밀값 없음)라 코드에 있고
   `grokOAuthClientId`로 바꿀 수 있다. 같은 xAI 사용자(`userId`)를 다시 로그인하면 그 계정을 갱신한다. 계정을 지워도 권한은 취소하지 않는다.
 - cursor: cursor-agent를 한 번 로컬 로그인해 둔다(어느 계정이든). Cursor 토큰은 60일짜리 세션 토큰이고 갱신 수단이 없다
-  (cursor-agent도 만료되면 다시 로그인한다). `teamcursor accounts`가 만료 시각을 보이고, 지나면 그 계정은 `refresh-failed`로
-  빠지니 `teamcursor login --name <같은 이름>`으로 다시 로그인한다. 같은 Cursor 사용자(`userId`)는 그 자리에서 갱신된다.
+  (cursor-agent도 만료되면 다시 로그인한다). `teambuild accounts`가 만료 시각을 보이고, 지나면 그 계정은 `refresh-failed`로
+  빠지니 `teambuild login --name <같은 이름>`으로 다시 로그인한다. 같은 Cursor 사용자(`userId`)는 그 자리에서 갱신된다.
 - 공통: 같은 계정을 한 풀에 두 번 로그인하지 않는다. 일시 오류에 재로그인하지 말고, 재인증은 `reauth`로 한다.
 
 ## 서버 운영
@@ -295,7 +297,7 @@ INSTALL-ALL §4대로 설치하면 launchd가 `~/.local/bin/teamproxy-hc-server 
 
 ```sh
 hc attach teamclaude-proxy                  # 대시보드. Ctrl+\로 분리(보기만: hc read teamclaude-proxy)
-launchctl list | grep -E 'teamclaude|teamcodex|teamagy|teamgrok|teamcursor'
+launchctl list | grep -E 'teamclaude|teamcodex|teamagy|teamgrok|teambuild'
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:3456/teamclaude/status
 hc kill teamclaude-proxy                    # 재시작(launchd가 다시 띄운다)
 ```
@@ -456,7 +458,7 @@ Linux는 launchd 대신 `python3 scripts/install.py --service`가 Codex 풀용 �
   처음 주소 `http://127.0.0.1:3460/openai/v1`도 그대로 받는다(앱 묶음 1.6.0·저장된 주소). `/v1` 아래는 이 두 경로만 받고 나머지 `/v1/…`는
   지금처럼 Cursor로 넘긴다(cursor-agent가 엔드포인트로 보내는 요청에는 `/v1/…`가 없다, 2026.10.22 번들 확인).
   명세 [`docs/specs/2026-10-25-cursor-openai.md`](docs/specs/2026-10-25-cursor-openai.md). Cursor에는 공개 추론 API가 없어서
-  완성 한 번마다 `cursor-agent -p --mode ask`를 풀 전용 HOME(`~/.config/teamcursor.openai`)에서 한 번 돌려 답을 OpenAI 모양으로 바꾼다
+  완성 한 번마다 `cursor-agent -p --mode ask`를 풀 전용 HOME(`~/.config/teambuild.openai`)에서 한 번 돌려 답을 OpenAI 모양으로 바꾼다
   (도구 호출은 프롬프트로 JSON을 받아 되돌림, 그림은 빼고 알림 줄, `stream`은 끝난 뒤 한꺼번에). 모델 목록 맨 앞은 `composer-2.5`.
   그 cursor-agent는 로컬 도구를 하나도 못 쓰고(레인 `cli-config.json` 권한 + 모든 도구를 막는 `hooks.json`), 환경 변수는 허용 목록만
   물려받으며, 자격은 메모리에만 둔다(키체인 창 없음). 레인 폴더는 프록시가 쉬는 동안 지워도 다음 요청이 다시 만든다.

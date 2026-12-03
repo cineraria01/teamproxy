@@ -388,55 +388,55 @@
   "\u001b[48;5;235m\u001b[33m  2.lt-2          -       off       \u001b[0m\u001b[48;5;235m RL \u001b[48;5;238;37m      -      \u001b[0m\u001b[48;5;235m                                      \u001b[0m"
  ],
  "cursor/empty/80/plain": [
-  "TeamCursor | 0 accounts | switch 98% | Use included usage | > selected, * busy",
-  "No accounts. Run: teamcursor login --name cursor-1"
+  "TeamBuild | 0 accounts | switch 98% | Use included usage | > selected, * busy",
+  "No accounts. Run: teambuild login --name cursor-1"
  ],
  "cursor/empty/120/plain": [
-  "TeamCursor | 0 accounts | switch 98% | Use included usage | > selected, * busy",
-  "No accounts. Run: teamcursor login --name cursor-1"
+  "TeamBuild | 0 accounts | switch 98% | Use included usage | > selected, * busy",
+  "No accounts. Run: teambuild login --name cursor-1"
  ],
  "cursor/empty/160/plain": [
-  "TeamCursor | 0 accounts | switch 98% | Use included usage | > selected, * busy",
-  "No accounts. Run: teamcursor login --name cursor-1"
+  "TeamBuild | 0 accounts | switch 98% | Use included usage | > selected, * busy",
+  "No accounts. Run: teambuild login --name cursor-1"
  ],
  "cursor/empty/80/color": [
-  "\u001b[1;36mTeamCursor | 0 accounts | switch 98% | Use included usage | > selected, * busy\u001b[0m",
-  "No accounts. Run: teamcursor login --name cursor-1"
+  "\u001b[1;36mTeamBuild | 0 accounts | switch 98% | Use included usage | > selected, * busy\u001b[0m",
+  "No accounts. Run: teambuild login --name cursor-1"
  ],
  "cursor/empty/120/color": [
-  "\u001b[1;36mTeamCursor | 0 accounts | switch 98% | Use included usage | > selected, * busy\u001b[0m",
-  "No accounts. Run: teamcursor login --name cursor-1"
+  "\u001b[1;36mTeamBuild | 0 accounts | switch 98% | Use included usage | > selected, * busy\u001b[0m",
+  "No accounts. Run: teambuild login --name cursor-1"
  ],
  "cursor/empty/160/color": [
-  "\u001b[1;36mTeamCursor | 0 accounts | switch 98% | Use included usage | > selected, * busy\u001b[0m",
-  "No accounts. Run: teamcursor login --name cursor-1"
+  "\u001b[1;36mTeamBuild | 0 accounts | switch 98% | Use included usage | > selected, * busy\u001b[0m",
+  "No accounts. Run: teambuild login --name cursor-1"
  ],
  "cursor/one/80/plain": [
-  "TeamCursor | 1 accounts | switch 98% | Use included usage | > selected, * busy",
+  "TeamBuild | 1 accounts | switch 98% | Use included usage | > selected, * busy",
   "* 1.lt-1    pro  busy      Use [ 26%  ]"
  ],
  "cursor/one/120/plain": [
-  "TeamCursor | 1 accounts | switch 98% | Use included usage | > selected, * busy",
+  "TeamBuild | 1 accounts | switch 98% | Use included usage | > selected, * busy",
   "* 1.lt-1          pro     busy       Use [   26% 2h5m  ]"
  ],
  "cursor/one/160/plain": [
-  "TeamCursor | 1 accounts | switch 98% | Use included usage | > selected, * busy",
+  "TeamBuild | 1 accounts | switch 98% | Use included usage | > selected, * busy",
   "* 1.lt-1          pro     busy       Use [   26% 2h5m  ]"
  ],
  "cursor/one/80/color": [
-  "\u001b[1;36mTeamCursor | 1 accounts | switch 98% | Use included usage | > selected, * busy\u001b[0m",
+  "\u001b[1;36mTeamBuild | 1 accounts | switch 98% | Use included usage | > selected, * busy\u001b[0m",
   "\u001b[48;5;235m\u001b[32m* 1.lt-1    pro  busy     \u001b[0m\u001b[48;5;235m Use \u001b[42;97m 2\u001b[0m\u001b[48;5;235m\u001b[48;5;238;37m6%  \u001b[0m\u001b[48;5;235m                                           \u001b[0m"
  ],
  "cursor/one/120/color": [
-  "\u001b[1;36mTeamCursor | 1 accounts | switch 98% | Use included usage | > selected, * busy\u001b[0m",
+  "\u001b[1;36mTeamBuild | 1 accounts | switch 98% | Use included usage | > selected, * busy\u001b[0m",
   "\u001b[48;5;235m\u001b[32m* 1.lt-1          pro     busy      \u001b[0m\u001b[48;5;235m Use \u001b[42;97m   \u001b[0m\u001b[48;5;235m\u001b[48;5;238;37m26% 2h5m  \u001b[0m\u001b[48;5;235m                                     \u001b[0m"
  ],
  "cursor/one/160/color": [
-  "\u001b[1;36mTeamCursor | 1 accounts | switch 98% | Use included usage | > selected, * busy\u001b[0m",
+  "\u001b[1;36mTeamBuild | 1 accounts | switch 98% | Use included usage | > selected, * busy\u001b[0m",
   "\u001b[48;5;235m\u001b[32m* 1.lt-1          pro     busy      \u001b[0m\u001b[48;5;235m Use \u001b[42;97m   \u001b[0m\u001b[48;5;235m\u001b[48;5;238;37m26% 2h5m  \u001b[0m\u001b[48;5;235m                                     \u001b[0m"
  ],
  "cursor/six/80/plain": [
-  "TeamCursor | 6 accounts | switch 98% | Use included usage | > selected, * busy",
+  "TeamBuild | 6 accounts | switch 98% | Use included usage | > selected, * busy",
   "  FLEET     x4   avg       Use [ 67%  ]",
   "> 5.lt-5 #1 team ready     Use [  -   ]",
   "* 1.lt-1    pro  busy      Use [ 26%  ]",
@@ -446,7 +446,7 @@
   "  2.lt-2    -    off       Use [  -   ]"
  ],
  "cursor/six/120/plain": [
-  "TeamCursor | 6 accounts | switch 98% | Use included usage | > selected, * busy",
+  "TeamBuild | 6 accounts | switch 98% | Use included usage | > selected, * busy",
   "  FLEET           x4      avg        Use [   67% 40m   ]",
   "> 5.lt-5 #1       team    ready      Use [      -      ]",
   "* 1.lt-1          pro     busy       Use [   26% 2h5m  ]",
@@ -456,7 +456,7 @@
   "  2.lt-2          -       off        Use [      -      ]"
  ],
  "cursor/six/160/plain": [
-  "TeamCursor | 6 accounts | switch 98% | Use included usage | > selected, * busy",
+  "TeamBuild | 6 accounts | switch 98% | Use included usage | > selected, * busy",
   "  FLEET           x4      avg        Use [   67% 40m   ]",
   "> 5.lt-5 #1       team    ready      Use [      -      ]",
   "* 1.lt-1          pro     busy       Use [   26% 2h5m  ]",
@@ -466,7 +466,7 @@
   "  2.lt-2          -       off        Use [      -      ]"
  ],
  "cursor/six/80/color": [
-  "\u001b[1;36mTeamCursor | 6 accounts | switch 98% | Use included usage | > selected, * busy\u001b[0m",
+  "\u001b[1;36mTeamBuild | 6 accounts | switch 98% | Use included usage | > selected, * busy\u001b[0m",
   "\u001b[48;5;235m\u001b[1m  FLEET     x4   avg      \u001b[0m\u001b[48;5;235m Use \u001b[42;97m 67%\u001b[0m\u001b[48;5;235m\u001b[48;5;238;37m  \u001b[0m\u001b[48;5;235m                                           \u001b[0m",
   "\u001b[48;5;239m\u001b[32m> 5.lt-5 #1 team ready    \u001b[0m\u001b[48;5;239m Use \u001b[48;5;242;37m  -   \u001b[0m\u001b[48;5;239m                                           \u001b[0m",
   "\u001b[48;5;235m\u001b[32m* 1.lt-1    pro  busy     \u001b[0m\u001b[48;5;235m Use \u001b[42;97m 2\u001b[0m\u001b[48;5;235m\u001b[48;5;238;37m6%  \u001b[0m\u001b[48;5;235m                                           \u001b[0m",
@@ -476,7 +476,7 @@
   "\u001b[48;5;235m\u001b[33m  2.lt-2    -    off      \u001b[0m\u001b[48;5;235m Use \u001b[48;5;238;37m  -   \u001b[0m\u001b[48;5;235m                                           \u001b[0m"
  ],
  "cursor/six/120/color": [
-  "\u001b[1;36mTeamCursor | 6 accounts | switch 98% | Use included usage | > selected, * busy\u001b[0m",
+  "\u001b[1;36mTeamBuild | 6 accounts | switch 98% | Use included usage | > selected, * busy\u001b[0m",
   "\u001b[48;5;235m\u001b[1m  FLEET           x4      avg       \u001b[0m\u001b[48;5;235m Use \u001b[42;97m   67% 40\u001b[0m\u001b[48;5;235m\u001b[48;5;238;37mm   \u001b[0m\u001b[48;5;235m                                     \u001b[0m",
   "\u001b[48;5;239m\u001b[32m> 5.lt-5 #1       team    ready     \u001b[0m\u001b[48;5;239m Use \u001b[48;5;242;37m      -      \u001b[0m\u001b[48;5;239m                                     \u001b[0m",
   "\u001b[48;5;235m\u001b[32m* 1.lt-1          pro     busy      \u001b[0m\u001b[48;5;235m Use \u001b[42;97m   \u001b[0m\u001b[48;5;235m\u001b[48;5;238;37m26% 2h5m  \u001b[0m\u001b[48;5;235m                                     \u001b[0m",
@@ -486,7 +486,7 @@
   "\u001b[48;5;235m\u001b[33m  2.lt-2          -       off       \u001b[0m\u001b[48;5;235m Use \u001b[48;5;238;37m      -      \u001b[0m\u001b[48;5;235m                                     \u001b[0m"
  ],
  "cursor/six/160/color": [
-  "\u001b[1;36mTeamCursor | 6 accounts | switch 98% | Use included usage | > selected, * busy\u001b[0m",
+  "\u001b[1;36mTeamBuild | 6 accounts | switch 98% | Use included usage | > selected, * busy\u001b[0m",
   "\u001b[48;5;235m\u001b[1m  FLEET           x4      avg       \u001b[0m\u001b[48;5;235m Use \u001b[42;97m   67% 40\u001b[0m\u001b[48;5;235m\u001b[48;5;238;37mm   \u001b[0m\u001b[48;5;235m                                     \u001b[0m",
   "\u001b[48;5;239m\u001b[32m> 5.lt-5 #1       team    ready     \u001b[0m\u001b[48;5;239m Use \u001b[48;5;242;37m      -      \u001b[0m\u001b[48;5;239m                                     \u001b[0m",
   "\u001b[48;5;235m\u001b[32m* 1.lt-1          pro     busy      \u001b[0m\u001b[48;5;235m Use \u001b[42;97m   \u001b[0m\u001b[48;5;235m\u001b[48;5;238;37m26% 2h5m  \u001b[0m\u001b[48;5;235m                                     \u001b[0m",

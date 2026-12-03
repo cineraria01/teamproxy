@@ -363,7 +363,7 @@ def check():
                                     stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
             assert json.loads(result.stdout) == ["run", "--", *arguments], (arguments, result.stdout, result.stderr)
         # --yolo becomes each CLI's own skip-all-approvals flag; --keep-alive (old, ours) is dropped wherever it sits.
-        for name in ("teamclaude", "teamcodex", "teamgrok", "teamcursor"):
+        for name in ("teamclaude", "teamcodex", "teamgrok", "teambuild"):
             (Path(directory) / name).write_text(fake.read_text())
             (Path(directory) / name).chmod(0o755)
         for pool, arguments, expected in (

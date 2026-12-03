@@ -1,5 +1,5 @@
 import { readFile, readdir, mkdir, rmdir, rm, open, rename, link } from 'node:fs/promises';
-import { mkdirSync, openSync, writeSync, fsyncSync, closeSync, renameSync, rmSync, readdirSync, appendFileSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, openSync, writeSync, fsyncSync, closeSync, renameSync, rmSync, readdirSync, appendFileSync, statSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { homedir } from 'node:os';
 import { randomBytes } from 'node:crypto';
@@ -305,9 +305,21 @@ export function getConfigPath() {
   const fileName = provider === 'codex' ? 'teamcodex.json'
     : provider === 'agy' ? 'teamagy.json'
       : provider === 'grok' ? 'teamgrok.json'
-        : provider === 'cursor' ? 'teamcursor.json'
+        : provider === 'cursor' ? 'teambuild.json'
           : 'teamclaude.json';
-  return join(configDir, fileName);
+  return poolConfigPath(configDir, fileName.replace(/\.json$/, ''));
+}
+
+// 2026-12-03 the Cursor pool's commands became teambuild (Cursor was renamed Grok Build). A machine that
+// scripts/rename-cursor-pool.mjs has not moved yet keeps its config, launchd job / systemd unit and wrapper under
+// the old name, so the new code must still find them there (src/platform.js supervisorOf, src/update.js).
+export const OLD_POOL_NAMES = Object.freeze({ teambuild: 'teamcursor' });
+
+/** `<dir>/<pool>.json`, or the old name's file while only that one exists. */
+export function poolConfigPath(dir, pool) {
+  const path = join(dir, `${pool}.json`);
+  const old = Object.hasOwn(OLD_POOL_NAMES, pool) ? join(dir, `${OLD_POOL_NAMES[pool]}.json`) : null;
+  return old && !existsSync(path) && existsSync(old) ? old : path;
 }
 
 // Runtime state for the running server (pid/port), written next to the config so

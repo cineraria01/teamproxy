@@ -46,7 +46,7 @@ body:
         - Codex (teamcodex)
         - Antigravity (teamagy)
         - Grok (teamgrok)
-        - Cursor (teamcursor)
+        - Cursor (teambuild, formerly teamcursor)
         - Several pools together
     validations:
       required: true

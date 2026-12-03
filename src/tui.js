@@ -609,7 +609,7 @@ export class TUI {
       return;
     }
     if (this.config.provider === 'cursor') {
-      this._addLog('Add Cursor accounts from a terminal: teamcursor login (or node src/index.js cursor login), then R');
+      this._addLog('Add Cursor accounts from a terminal: teambuild login (or node src/index.js cursor login), then R');
       return;
     }
     try {
@@ -953,7 +953,7 @@ export class TUI {
     const left = bold(this.config.provider === 'codex' ? ' TeamCodex'
       : this.config.provider === 'agy' ? ' TeamAgy'
         : this.config.provider === 'grok' ? ' TeamGrok'
-          : this.config.provider === 'cursor' ? ' TeamCursor' : ' TeamClaude');
+          : this.config.provider === 'cursor' ? ' TeamBuild' : ' TeamClaude');
     const port = this.config.proxy?.port
       || ({ codex: 3457, agy: 3458, grok: 3459, cursor: 3460 }[this.config.provider] ?? 3456);
     // Host CPU/RAM at a glance (render loop ticks often enough for live CPU%).
@@ -1215,7 +1215,7 @@ export class TUI {
             : this.config.provider === 'grok'
               ? ` ${bold('i')} how to add (teamgrok login)  ${bold('Esc')} cancel`
               : this.config.provider === 'cursor'
-                ? ` ${bold('i')} how to add (teamcursor login)  ${bold('Esc')} cancel`
+                ? ` ${bold('i')} how to add (teambuild login)  ${bold('Esc')} cancel`
                 : ` ${bold('i')}mport Claude Code  ${bold('k')} API key  ${bold('Esc')} cancel`;
       case 'input':
         return ` ${this.inputPrompt}: ${this.inputBuf}█`;

@@ -99,14 +99,15 @@ test('--app installs wrappers, config, launchd agents and nothing else', () => {
   const { steps, done } = app(['--app']);
   assert.equal(done.done && done.ok, true);
   assert.deepEqual(Object.keys(done.pools).sort(), ['agy', 'claude', 'codex', 'cursor', 'grok']);
-  for (const [pool, cmd] of [['claude', 'teamclaude'], ['codex', 'teamcodex'], ['agy', 'teamagy'], ['grok', 'teamgrok'], ['cursor', 'teamcursor']]) {
+  for (const [pool, cmd] of [['claude', 'teamclaude'], ['codex', 'teamcodex'], ['agy', 'teamagy'], ['grok', 'teamgrok'], ['cursor', 'teambuild']]) {
     assert.deepEqual(done.pools[pool], { port: t.ports[pool], label: labelOf(pool), installed: true, running: false, config: 'created' });
     const wrapper = join(t.home, '.local/bin', cmd);
     accessSync(wrapper, constants.X_OK);
     const text = readFileSync(wrapper, 'utf8');
     assert.match(text, /# teamproxy-app/);
     assert.ok(text.includes(`'${t.node}'`), 'wrapper uses the given node, not PATH');
-    const config = JSON.parse(readFileSync(join(t.home, '.config', `${cmd}.json`), 'utf8'));
+    // The cursor config keeps its old name (the app's wrappers name it; nothing to move).
+    const config = JSON.parse(readFileSync(join(t.home, '.config', `${pool === 'cursor' ? 'teamcursor' : cmd}.json`), 'utf8'));
     assert.equal(config.proxy.host, '127.0.0.1');
     assert.equal(config.proxy.allowNoAccounts, true);
     assert.equal(config.proxy.port, t.ports[pool]);
@@ -330,10 +331,16 @@ test('the grok pool: teamgrok wrapper, port, launchd label, and its login comman
   assert.deepEqual(login, { done: true, ok: true, pool: 'grok', account: 'grok-1', argv: [join(t.home, '.local/bin/teamgrok'), 'login', '--name', 'grok-1'] });
 });
 
-test('the cursor pool: teamcursor wrapper, port, launchd label, and its login command', () => {
+test('the cursor pool: teambuild wrapper + teamcursor alias, port, launchd label, and its login command', () => {
   const { done } = app(['--app', '--pools', 'cursor']);
   assert.deepEqual(done.pools.cursor, { port: t.ports.cursor, label: labelOf('cursor'), installed: true, running: false, config: 'created' });
-  const text = readFileSync(join(t.home, '.local/bin/teamcursor'), 'utf8');
+  const text = readFileSync(join(t.home, '.local/bin/teambuild'), 'utf8');
+  // selvi finds the pool by ~/.local/bin/teamcursor with the app marker in its first three lines.
+  const alias = join(t.home, '.local/bin/teamcursor');
+  accessSync(alias, constants.X_OK);
+  const aliasText = readFileSync(alias, 'utf8');
+  assert.ok(aliasText.split('\n').slice(0, 3).some(line => line.startsWith('# teamproxy-app')), aliasText);
+  assert.ok(aliasText.endsWith(`exec '${join(t.home, '.local/bin/teambuild')}' "$@"\n`), aliasText);
   assert.match(text, /-u TEAMCLAUDE_SESSION_SUPERVISED TEAMCLAUDE_PROVIDER=cursor/);
   assert.match(text, /TEAMCLAUDE_CONFIG="\$HOME\/\.config\/teamcursor\.json"/);
   assert.match(text, /src\/index\.js' cursor "\$@"/);
@@ -341,9 +348,21 @@ test('the cursor pool: teamcursor wrapper, port, launchd label, and its login co
   assert.equal(config.provider, 'cursor');
   assert.equal(config.upstream, 'https://api2.cursor.sh');
   assert.equal(config.proxy.host, '127.0.0.1');
-  assert.ok(plistOf('cursor').includes(`<string>${join(t.home, '.local/bin/teamcursor')}</string>\n    <string>server</string>`));
+  assert.ok(plistOf('cursor').includes(`<string>${join(t.home, '.local/bin/teambuild')}</string>\n    <string>server</string>`));
   const login = app(['--login-command', 'cursor']).done;
-  assert.deepEqual(login, { done: true, ok: true, pool: 'cursor', account: 'cursor-1', argv: [join(t.home, '.local/bin/teamcursor'), 'login', '--name', 'cursor-1'] });
+  assert.deepEqual(login, { done: true, ok: true, pool: 'cursor', account: 'cursor-1', argv: [join(t.home, '.local/bin/teambuild'), 'login', '--name', 'cursor-1'] });
+  app(['--uninstall']);
+  assert.equal(existsSync(alias), false, 'the alias goes with the wrapper');
+  assert.equal(existsSync(join(t.home, '.local/bin/teambuild')), false);
+});
+
+test('a hand-installed teamcursor (no app marker) stops the cursor install', () => {
+  mkdirSync(join(t.home, '.local/bin'), { recursive: true });
+  writeFileSync(join(t.home, '.local/bin/teamcursor'), '#!/bin/sh\nexec teambuild "$@"\n', { mode: 0o755 });
+  const { done } = app(['--app', '--pools', 'cursor'], { expect: 1 });
+  assert.equal(done.error, 'conflict_existing_install');
+  assert.match(done.detail, /기존 teamcursor 명령/);
+  assert.equal(readFileSync(join(t.home, '.local/bin/teamcursor'), 'utf8'), '#!/bin/sh\nexec teambuild "$@"\n', 'left alone');
 });
 
 test('the bundle builder is deterministic', () => {

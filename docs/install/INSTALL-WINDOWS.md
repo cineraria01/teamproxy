@@ -1,4 +1,4 @@
-# Windows 설치 — teamclaude · teamcodex · teamagy · teamgrok · teamcursor
+# Windows 설치 — teamclaude · teamcodex · teamagy · teamgrok · teambuild
 
 맥·리눅스의 [INSTALL-ALL.md](INSTALL-ALL.md)와 같은 결과(풀마다 래퍼 명령 + 로그온 때 뜨는 서버 + 설정)를 Windows에 한 명령으로 만든다.
 Windows 코드는 따로 된 파일에만 있다(2026-11-18 사용자 「맥이랑 윈도우 코드 섞이면 안된다」): 설치기 `scripts/install-win.mjs`,

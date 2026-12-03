@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Launch Claude Code (teamclaude --claude), Codex (teamcodex), agy (teamagy --agy), grok (teamgrok --grok) or
-cursor-agent (teamcursor --cursor) with the account footer (footer.js, Node): a Herdr split inside Herdr core, a new
+cursor-agent (teambuild --cursor) with the account footer (footer.js, Node): a Herdr split inside Herdr core, a new
 Herdr core terminal outside it. Without hc the CLI runs alone (tmux footer removed 2026-11-13)."""
 
 import json
@@ -24,7 +24,7 @@ MODES = {
     "codex": ("teamcodex", "Codex", ("V", "version"), "--dangerously-bypass-approvals-and-sandbox"),
     "grok": ("teamgrok", "Grok", ("p", "single", "prompt-file", "prompt-json", "v", "version"), "--always-approve"),
     # --yolo is cursor-agent's own flag already.
-    "cursor": ("teamcursor", "Cursor", ("p", "print", "list-models", "v", "version", "h"), "--yolo"),
+    "cursor": ("teambuild", "Cursor", ("p", "print", "list-models", "v", "version", "h"), "--yolo"),
 }
 # Subcommands that print and exit (or manage settings), so they skip the footer like the oneshot flags.
 # cursor-agent's chat commands (agent, ls, resume) keep it.

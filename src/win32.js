@@ -42,7 +42,7 @@ export const POOLS = {
   codex: { cli: 'teamcodex', config: 'teamcodex.json', port: 3457, prefix: ['codex'] },
   agy: { cli: 'teamagy', config: 'teamagy.json', port: 3458, prefix: ['agy'] },
   grok: { cli: 'teamgrok', config: 'teamgrok.json', port: 3459, prefix: ['grok'] },
-  cursor: { cli: 'teamcursor', config: 'teamcursor.json', port: 3460, prefix: ['cursor'] },
+  cursor: { cli: 'teambuild', config: 'teambuild.json', port: 3460, prefix: ['cursor'] },
 };
 
 /**

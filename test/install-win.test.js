@@ -17,7 +17,7 @@ import { CLOSED_PORT } from './helpers/ports.js';
 const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const INSTALL = join(ROOT, 'scripts', 'install-win.mjs');
 const FAKE = join(ROOT, 'test', 'helpers', 'fake-schtasks.mjs');
-const CLIS = { claude: 'teamclaude', codex: 'teamcodex', agy: 'teamagy', grok: 'teamgrok', cursor: 'teamcursor' };
+const CLIS = { claude: 'teamclaude', codex: 'teamcodex', agy: 'teamagy', grok: 'teamgrok', cursor: 'teambuild' };
 let t;
 
 beforeEach(() => {

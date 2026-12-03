@@ -100,11 +100,11 @@ test('cursor mode has its own config file, port 3460, upstream, and state files'
   const saved = { provider: process.env.TEAMCLAUDE_PROVIDER, config: process.env.TEAMCLAUDE_CONFIG, xdg: process.env.XDG_CONFIG_HOME };
   try {
     delete process.env.TEAMCLAUDE_CONFIG;
-    process.env.XDG_CONFIG_HOME = '/tmp/teamcursor-xdg';
+    process.env.XDG_CONFIG_HOME = '/tmp/teamcursor-xdg-none';
     process.env.TEAMCLAUDE_PROVIDER = 'cursor';
-    assert.equal(getConfigPath(), '/tmp/teamcursor-xdg/teamcursor.json');
-    assert.equal(getServerStatePath(), '/tmp/teamcursor-xdg/teamcursor.server.json');
-    assert.equal(getQuotaCachePath(), '/tmp/teamcursor-xdg/teamcursor.quota.json');
+    assert.equal(getConfigPath(), '/tmp/teamcursor-xdg-none/teambuild.json');
+    assert.equal(getServerStatePath(), '/tmp/teamcursor-xdg-none/teambuild.server.json');
+    assert.equal(getQuotaCachePath(), '/tmp/teamcursor-xdg-none/teambuild.quota.json');
     const config = createDefaultConfig();
     assert.equal(config.provider, 'cursor');
     assert.equal(config.proxy.port, 3460);
@@ -120,13 +120,37 @@ test('cursor mode has its own config file, port 3460, upstream, and state files'
   }
 });
 
-test('the cursor prefix selects teamcursor.json, refuses Claude/Codex-only commands, and never shares a config', async () => {
+test('a machine not yet moved (only teamcursor.json) keeps using it; once teambuild.json exists that one wins', async () => {
+  const saved = { provider: process.env.TEAMCLAUDE_PROVIDER, config: process.env.TEAMCLAUDE_CONFIG, xdg: process.env.XDG_CONFIG_HOME };
+  const dir = await mkdtemp(join(tmpdir(), 'teambuild-old-name-'));
+  try {
+    delete process.env.TEAMCLAUDE_CONFIG;
+    process.env.XDG_CONFIG_HOME = dir;
+    process.env.TEAMCLAUDE_PROVIDER = 'cursor';
+    await writeFile(join(dir, 'teamcursor.json'), '{"provider":"cursor"}');
+    assert.equal(getConfigPath(), join(dir, 'teamcursor.json'));
+    assert.equal(getServerStatePath(), join(dir, 'teamcursor.server.json'));
+    await writeFile(join(dir, 'teambuild.json'), '{"provider":"cursor"}');
+    assert.equal(getConfigPath(), join(dir, 'teambuild.json'));
+    process.env.TEAMCLAUDE_PROVIDER = 'grok';
+    assert.equal(getConfigPath(), join(dir, 'teamgrok.json'), 'only the renamed pool has an old name');
+  } finally {
+    for (const [key, name] of [['provider', 'TEAMCLAUDE_PROVIDER'], ['config', 'TEAMCLAUDE_CONFIG'], ['xdg', 'XDG_CONFIG_HOME']]) {
+      if (saved[key] === undefined) delete process.env[name];
+      else process.env[name] = saved[key];
+    }
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('the cursor prefix selects teambuild.json, refuses Claude/Codex-only commands, and never shares a config', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'teamcursor-help-'));
   try {
     const help = await runCli(['cursor', 'help'], isolatedEnv(dir));
     assert.equal(help.status, 0, help.stderr);
-    assert.match(help.stdout, /TeamCursor/);
-    assert.match(help.stdout, new RegExp(`Config: ${escape(join(dir, 'xdg', 'teamcursor.json'))}`));
+    assert.match(help.stdout, /TeamBuild/);
+    assert.match(help.stdout, /Usage: teambuild /);
+    assert.match(help.stdout, new RegExp(`Config: ${escape(join(dir, 'xdg', 'teambuild.json'))}`));
     for (const command of ['api', 'reauth', 'subscription']) {
       const refused = await runCli([command, 'x'], isolatedEnv(dir, { TEAMCLAUDE_PROVIDER: 'cursor' }));
       assert.equal(refused.status, 1, command);

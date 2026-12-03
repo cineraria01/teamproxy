@@ -6,6 +6,7 @@ import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { OLD_POOL_NAMES } from './config.js';
 import * as win32 from './win32.js';
 import { RESTART_TIMEOUT_MS, updateCommand as unixUpdateCommand } from './update.js';
 import { updateCommand as win32UpdateCommand } from './win32-update.js';
@@ -106,9 +107,13 @@ function launchdLabel(pool) {
  */
 export function supervisorOf(pool, configPath) {
   if (WIN32) return null;
-  const defaults = [join(homedir(), '.config', `${pool}.json`)];
-  if (process.env.XDG_CONFIG_HOME) defaults.push(join(process.env.XDG_CONFIG_HOME, `${pool}.json`));
-  if (configPath && !defaults.includes(configPath)) return null;
+  if (configPath) {
+    // The supervisor carries its config file's name: a pool's old name (OLD_POOL_NAMES) until the machine is moved.
+    const dirs = [join(homedir(), '.config'), ...(process.env.XDG_CONFIG_HOME ? [process.env.XDG_CONFIG_HOME] : [])];
+    const names = [pool, ...(Object.hasOwn(OLD_POOL_NAMES, pool) ? [OLD_POOL_NAMES[pool]] : [])];
+    pool = names.find(name => dirs.some(dir => join(dir, `${name}.json`) === configPath));
+    if (!pool) return null;
+  }
   if (!DARWIN) {
     const running = sh('systemctl', ['--user', 'is-active', '--quiet', pool]).status === 0;
     if (!running && sh('systemctl', ['--user', 'is-enabled', '--quiet', pool]).status !== 0) return null;

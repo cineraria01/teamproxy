@@ -1372,17 +1372,17 @@ export function createProxyServer(accountManager, config, hooks = {}) {
         if (authRefused.size && [...tried].every(failedAuthFor(authRefused))
           && !accountManager.anyUsable(tried) && !accountManager.anyCapped(tried)) {
           accountManager.noteAuthUnaccepted(authRefused);
-          return deadEnd('unauthenticated', 'TeamCursor: every account failed authentication. Sign in again (teamcursor login).', 60);
+          return deadEnd('unauthenticated', 'TeamBuild: every account failed authentication. Sign in again (teambuild login).', 60);
         }
-        if (poolAuth?.status === 401) return deadEnd('unauthenticated', poolAuth.message, 60); // names TeamCursor itself
+        if (poolAuth?.status === 401) return deadEnd('unauthenticated', poolAuth.message, 60); // names TeamBuild itself
         const now = Date.now();
         const throttles = accountManager.accounts
           .filter(a => a.enabled !== false && a.status !== 'error' && a.rateLimitedUntil > now)
           .map(a => a.rateLimitedUntil - now);
         if (networkFailures && !throttles.length) {
           return deadEnd('unavailable', emptyEnds >= networkFailures
-            ? `TeamCursor: ${origin} ended every attempt without an answer.`
-            : `TeamCursor: could not reach ${origin}.`, 5);
+            ? `TeamBuild: ${origin} ended every attempt without an answer.`
+            : `TeamBuild: could not reach ${origin}.`, 5);
         }
         const waitMs = accountManager.anyCapped(tried) ? 1000 : throttles.length ? Math.min(...throttles) : 60_000;
         const retryAfter = Math.max(1, Math.ceil(waitMs / 1000));
@@ -1482,17 +1482,17 @@ export function createProxyServer(accountManager, config, hooks = {}) {
           if (canReplay && exhaustedFailovers < Math.max(1, rateLimitFailovers)
               && (accountManager.anyUsable(others) || accountManager.anyCapped(others))) {
             exhaustedFailovers++;
-            console.log(`[TeamCursor] "${account.name}" is out of usage — switching account`);
+            console.log(`[TeamBuild] "${account.name}" is out of usage — switching account`);
             return failOver();
           }
-          console.log(`[TeamCursor] "${account.name}" is out of usage — passing it through`);
+          console.log(`[TeamBuild] "${account.name}" is out of usage — passing it through`);
         } else if (failure === 'auth') {
           // Nobody is parked here: the refusal is judged when another account
           // accepts this stream. One parked meanwhile by its own evidence is no refuser.
           if (account.status !== 'error') authRefused.set(account, dispatchedAt);
           // Try every other account (`tried` bounds it): only an acceptance makes the refusals evidence.
           if (canReplay) {
-            console.log(`[TeamCursor] "${account.name}" was refused (unauthenticated) — switching account`);
+            console.log(`[TeamBuild] "${account.name}" was refused (unauthenticated) — switching account`);
             return failOver();
           }
           accountManager.noteAuthUnaccepted(authRefused);
@@ -1543,7 +1543,7 @@ export function createProxyServer(accountManager, config, hooks = {}) {
     };
 
     attempt().catch(err => {
-      console.error(`[TeamCursor] Stream error: ${err.message}`);
+      console.error(`[TeamBuild] Stream error: ${err.message}`);
       if (!stream.destroyed) stream.close(http2.constants.NGHTTP2_INTERNAL_ERROR);
     });
   }
@@ -2727,7 +2727,7 @@ export function createProxyServer(accountManager, config, hooks = {}) {
           if (!isLocal) {
             rejectEarlyRequest(req, res, 403, { 'Content-Type': 'application/json' }, {
               type: 'error',
-              error: { type: 'permission_error', message: 'The TeamCursor lane is local-only.' },
+              error: { type: 'permission_error', message: 'The TeamBuild lane is local-only.' },
             });
             return;
           }
@@ -4296,7 +4296,7 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
       if (poolAuth?.status === 401) {
         ctx.status = 401;
         res.writeHead(401, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify(authFailureBody(ctx, poolAuth.message))); // names TeamCursor itself
+        res.end(JSON.stringify(authFailureBody(ctx, poolAuth.message))); // names TeamBuild itself
         return;
       }
       ctx.status = 429;
@@ -4941,7 +4941,7 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
       }
       ctx.last429 = { body: responseBody, headers: responseHeaders };
       const exhausted = ctx.provider === 'grok' && isGrokInferencePath(req.url);
-      const tag = ctx.provider === 'cursor' ? 'TeamCursor' : 'TeamGrok';
+      const tag = ctx.provider === 'cursor' ? 'TeamBuild' : 'TeamGrok';
       if (exhausted) {
         const waitMs = parseRetryAfterMs(upstreamRes.headers.get('retry-after')) || GROK_EXHAUSTED_FALLBACK_MS;
         accountManager.markRateLimited(account, Math.max(1, Math.ceil(waitMs / 1000)));

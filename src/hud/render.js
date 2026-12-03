@@ -166,7 +166,7 @@ export const POOLS = {
   codex: { title: 'TeamCodex', command: 'teamcodex', addAccount: 'teamcodex login --name codex-1' },
   agy: { title: 'TeamAgy', command: 'teamagy', addAccount: 'teamagy import --name pro-1' },
   grok: { title: 'TeamGrok', command: 'teamgrok', addAccount: 'teamgrok login --name grok-1' },
-  cursor: { title: 'TeamCursor', command: 'teamcursor', addAccount: 'teamcursor login --name cursor-1' },
+  cursor: { title: 'TeamBuild', command: 'teambuild', addAccount: 'teambuild login --name cursor-1' },
 };
 
 /**

@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# `sh test_install.sh` (bash in POSIX mode) stops at the first `<(…)` yet exits 0: rerun under plain bash.
+if [ -z "${BASH_VERSION:-}" ] || shopt -oq posix 2>/dev/null; then exec bash "$0" "$@"; fi
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -131,7 +133,7 @@ stub() {
   printf '#!/bin/sh\nprintf "%%s" "%s"; for a; do printf " [%%s]" "$a"; done; echo\n' "$2" > "$1"
   chmod +x "$1"
 }
-for pool in teamcodex teamgrok teamagy teamcursor; do stub "$TEST_BIN/$pool" "$pool"; done
+for pool in teamcodex teamgrok teamagy teambuild; do stub "$TEST_BIN/$pool" "$pool"; done
 for cli in codex grok agy cursor-agent; do stub "$TEST_BIN/$cli" "REAL $cli"; done
 # Hermetic PATH: a real Cursor editor or installer shim on this machine must not decide what `cursor` is.
 SHORT_PATH="$TEST_BIN:/usr/bin:/bin"
@@ -163,7 +165,11 @@ cursor-agent
 cursor-agent -p hi
 cursor-agent agent --yolo
 cursor-agent ls
-cursor-agent login'
+cursor-agent login
+agent
+agent -p hi
+agent ls
+agent login'
 short_expected='teamcodex
 teamcodex [--no-daemon]
 teamcodex [--] [resume] [ID]
@@ -179,18 +185,22 @@ teamagy
 teamagy [-c]
 teamagy [--] [mcp] [list]
 REAL agy [update]
-teamcursor
-teamcursor [--yolo]
-teamcursor
-teamcursor [--yolo]
-teamcursor [--] [agent] [fix] [it]
-teamcursor [--] [agent] []
-teamcursor [--] [ls]
+teambuild
+teambuild [--yolo]
+teambuild
+teambuild [--yolo]
+teambuild [--] [agent] [fix] [it]
+teambuild [--] [agent] []
+teambuild [--] [ls]
 REAL cursor-agent [update]
-teamcursor
-teamcursor [-p] [hi]
-teamcursor [--yolo]
-teamcursor [--] [ls]
+teambuild
+teambuild [-p] [hi]
+teambuild [--yolo]
+teambuild [--] [ls]
+REAL cursor-agent [login]
+teambuild
+teambuild [-p] [hi]
+teambuild [--] [ls]
 REAL cursor-agent [login]'
 check_short() {
   local label=$1 got=$2
@@ -228,14 +238,23 @@ ONLY_CODEX_BIN="$TEST_DIR/only-codex-bin"
 mkdir -p "$ONLY_CODEX_BIN"
 cp "$TEST_BIN/teamcodex" "$ONLY_CODEX_BIN/"
 test "$(PATH="$ONLY_CODEX_BIN:/usr/bin:/bin" bash -c \
-  "source '$SELECTOR'; type -t codex; type -t grok agy cursor cursor-agent || echo none")" = "function
+  "source '$SELECTOR'; type -t codex; type -t grok agy cursor cursor-agent agent || echo none")" = "function
 none"
 test "$(PATH="$ONLY_CODEX_BIN:/usr/bin:/bin" zsh -fc \
-  "grok() { echo mine; }; source '$SELECTOR'; whence -w codex agy cursor cursor-agent; grok")" = "codex: function
+  "grok() { echo mine; }; source '$SELECTOR'; whence -w codex agy cursor cursor-agent agent; grok")" = "codex: function
 agy: none
 cursor: none
 cursor-agent: none
+agent: none
 mine"
+
+# A machine scripts/rename-cursor-pool.mjs has not moved yet has only the old wrapper name: the Cursor names go there.
+OLD_NAME_BIN="$TEST_DIR/old-name-bin"
+mkdir -p "$OLD_NAME_BIN"
+stub "$OLD_NAME_BIN/teamcursor" "teamcursor"
+test "$(PATH="$OLD_NAME_BIN:/usr/bin:/bin" bash -c \
+  "source '$SELECTOR'; cursor ls; agent -p hi")" = "teamcursor [--] [ls]
+teamcursor [-p] [hi]"
 
 # A Cursor editor's `cursor` on PATH keeps its name; `cursor-agent` is still routed. The cursor-agent
 # installer's shim ($HOME/.local/bin/cursor) is not an editor.
@@ -246,18 +265,18 @@ stub "$TEST_HOME/.local/bin/cursor" "SHIM"
 test "$(HOME="$TEST_HOME" PATH="$EDITOR_BIN:$SHORT_PATH" bash -c \
   ". '$SELECTOR'; type -t cursor; cursor .; cursor-agent ls")" = "file
 EDITOR [.]
-teamcursor [--] [ls]"
+teambuild [--] [ls]"
 test "$(HOME="$TEST_HOME" PATH="$EDITOR_BIN:$SHORT_PATH" zsh -fc \
   "source '$SELECTOR'; whence -w cursor cursor-agent")" = "cursor: command
 cursor-agent: function"
 test "$(HOME="$TEST_HOME" PATH="$TEST_HOME/.local/bin:$SHORT_PATH" bash -c \
   ". '$SELECTOR'; type -t cursor; cursor ls")" = "function
-teamcursor [--] [ls]"
+teambuild [--] [ls]"
 
 # POSIX shells cannot name a function `cursor-agent`: sourcing still finishes, `cursor` routes, `cursor-agent` is the CLI.
 for posix_sh in "bash --posix" sh; do
   test "$(PATH="$SHORT_PATH" $posix_sh -c \
-    ". '$SELECTOR'; cursor ls; cursor-agent -p hi")" = "teamcursor [--] [ls]
+    ". '$SELECTOR'; cursor ls; cursor-agent -p hi")" = "teambuild [--] [ls]
 REAL cursor-agent [-p] [hi]"
 done
 

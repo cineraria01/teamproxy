@@ -14,6 +14,7 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { emit } from './app-json.js';
+import { poolConfigPath } from './config.js';
 import { STATUSLINE_NODE, STATUSLINE_PYTHON, isOurStatusLine, nodeOnPath, statusLineCommand } from './hud/render.js';
 import { monotonicDeadline, supervisorOf } from './platform.js';
 
@@ -25,7 +26,7 @@ const POOLS = {
   teamcodex: { prefix: ['codex'], file: 'teamcodex.json', probe: () => ({ path: `/codex/models?client_version=${codexClientVersion()}` }) },
   teamagy: { prefix: ['agy'], file: 'teamagy.json', probe: () => ({ method: 'POST', path: '/v1internal:fetchAvailableModels', body: '{}', headers: { 'content-type': 'application/json' } }) },
   teamgrok: { prefix: ['grok'], file: 'teamgrok.json', probe: () => ({ path: '/v1/models' }) },
-  teamcursor: { prefix: ['cursor'], file: 'teamcursor.json', probe: () => ({ method: 'POST', path: '/aiserver.v1.DashboardService/GetMe', body: '{}', headers: { 'content-type': 'application/json', 'connect-protocol-version': '1' } }) },
+  teambuild: { prefix: ['cursor'], file: 'teambuild.json', probe: () => ({ method: 'POST', path: '/aiserver.v1.DashboardService/GetMe', body: '{}', headers: { 'content-type': 'application/json', 'connect-protocol-version': '1' } }) },
 };
 export const RESTART_TIMEOUT_MS = 120_000; // a cold supervisor shell has taken ~90 s to bring the proxy up
 const SELF_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -312,7 +313,7 @@ function configDir() {
 
 function discoverServers(pool, ownConfigPath) {
   return Object.keys(POOLS).map(name => {
-    const configPath = name === pool ? ownConfigPath : join(configDir(), POOLS[name].file);
+    const configPath = name === pool ? ownConfigPath : poolConfigPath(configDir(), name);
     return readServer(name, configPath);
   }).filter(Boolean);
 }

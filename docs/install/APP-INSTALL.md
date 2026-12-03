@@ -12,7 +12,7 @@
   원천은 **이 설치기가 들어 있는 폴더**다: `<node> <npm-cli.js> install --global --prefix … --ignore-scripts --install-links <이 폴더>`.
   npm은 시스템 것이 아니라 `--node`와 같은 배포본의 `lib/node_modules/npm/bin/npm-cli.js`(node가 심볼릭 링크면 실제 경로 쪽도 찾는다)를 그 node로 실행한다.
   브랜치 tip을 받지 않는다. 런타임 의존성은 0이다.
-- `~/.local/bin/{teamclaude,teamcodex,teamagy,teamgrok,teamcursor}` 래퍼(둘째 줄에 `# teamproxy-app` 표식). 하단 줄·HUD 없이, **`--node` 절대 경로의 node**로 프록시를 바로 실행한다. 래퍼 PATH와 launchd PATH는 그 node 폴더로 시작한다(사용자 PATH·셸 rc는 건드리지 않는다).
+- `~/.local/bin/{teamclaude,teamcodex,teamagy,teamgrok,teambuild}` 래퍼(둘째 줄에 `# teamproxy-app` 표식). Cursor 풀은 2026-12-03부터 `teambuild`이고, 셀비가 찾는 옛 이름 `teamcursor`도 별칭(`exec …/teambuild "$@"`, 같은 표식)으로 함께 깐다. 설정 파일 이름(`teamcursor.json`)과 라벨 `kr.selvi.teamproxy.cursor`는 그대로다. 하단 줄·HUD 없이, **`--node` 절대 경로의 node**로 프록시를 바로 실행한다. 래퍼 PATH와 launchd PATH는 그 node 폴더로 시작한다(사용자 PATH·셸 rc는 건드리지 않는다).
 - 설정 `~/.config/{teamclaude,teamcodex,teamagy,teamgrok,teamcursor}.json`이 없으면 만들고(`0600`) `proxy.apiKey`를 생성, `proxy.host`를 `127.0.0.1`, `proxy.allowNoAccounts`를 `true`로 적는다.
   앱 설치 전부터 있던 설정은 **바꾸지 않는다**(끝 줄과 단계 줄에 `"config":"existing_kept"`, 매니페스트에도 기록). 앱이 만든 설정만 새 키를 채우고 `--purge`로 지운다.
 - launchd 사용자 에이전트 `kr.selvi.teamproxy.<풀>`: `<래퍼> server`, `RunAtLoad`·`KeepAlive`·`ThrottleInterval 10`,
@@ -75,7 +75,7 @@
 {"done": true, "ok": true, "pool": "codex", "account": "codex-2", "argv": ["/Users/me/.local/bin/teamcodex", "login", "--name", "codex-2"]}
 ```
 
-앱은 이 argv를 셸 문자열로 합치지 않고 터미널에 그대로 넘긴다. claude·codex·agy·grok·cursor 모두 `login --name`을 받는다(grok은 `teamgrok login --name grok-N`, cursor는 `teamcursor login --name cursor-N`).
+앱은 이 argv를 셸 문자열로 합치지 않고 터미널에 그대로 넘긴다. claude·codex·agy·grok·cursor 모두 `login --name`을 받는다(grok은 `teamgrok login --name grok-N`, cursor는 `teambuild login --name cursor-N`).
 
 ### 제거
 

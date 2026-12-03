@@ -228,7 +228,7 @@ export function connectErrorFrame(code, message) {
 }
 
 export function cursorExhaustedMessage(retryAfterSeconds) {
-  return `TeamCursor pool exhausted: every account is rate limited. Retry in ${retryAfterSeconds}s.`;
+  return `TeamBuild pool exhausted: every account is rate limited. Retry in ${retryAfterSeconds}s.`;
 }
 
 /** cursor-agent's own login: macOS keychain, else `$XDG_CONFIG_HOME/cursor/auth.json`. */
@@ -269,7 +269,7 @@ export function readCursorLocalLogin({ file = null, platform = process.platform,
   } catch (err) {
     if (err?.code === 'ENOENT') {
       throw new Error(`No cursor-agent login found${platform === 'darwin' && !file ? ' in the keychain or' : ' at'} ${path}. `
-        + 'Sign in with `cursor-agent login` once, or use teamcursor login.');
+        + 'Sign in with `cursor-agent login` once, or use teambuild login.');
     }
     throw err;
   }
