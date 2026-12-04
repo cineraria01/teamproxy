@@ -73,7 +73,7 @@ def herdr_footer():
             "if a[1:2] == ['pane.close']:\n"
             f"    try: os.kill(int(open({str(foot_pid)!r}).read()), signal.SIGTERM)\n"
             "    except (OSError, ValueError): pass\n"
-            "print(json.dumps({'spaces': [{'tabs': [{'terminals': [{'terminal': 't-me', 'pane': 'p-me'}]}]}]}"
+            "print(json.dumps({'spaces': [{'tabs': [{'terminals': [] if os.environ.get('NO_PANE') else [{'terminal': 't-me', 'pane': 'p-me'}]}]}]}"
             " if a == ['ls'] else {'pane': os.environ.get('SPLIT_PANE', 'p-foot'), 'terminal': 't-foot'}"
             " if a[1:2] == ['pane.split'] else {'ok': True}))\n")
         (folder / "core/hc").write_text(
@@ -260,7 +260,12 @@ def herdr_footer():
         }))
         code, cli, recorded, output, _ = run(["--claude"], lines=8)
         assert code == 0 and cli == [["run", "--", "--effort", "xhigh"], "1"], (code, cli)
-        assert [c[:2] for c in recorded] == [["get", "t-me"]] and note not in output, (recorded, output)
+        assert [c[:2] for c in recorded] == [["get", "t-me"], ["ls"]] and note not in output, (recorded, output)
+        # Outside Herdr desktop (an attached hc terminal with no Herdr pane): do NOT suppress the CLI's own
+        # terminal status line even when the desktop app has the teamproxy-hud layout configured.
+        code, cli, recorded, output, _ = run(["--claude"], NO_PANE="1")
+        assert code == 0 and cli == [["run", "--", "--effort", "xhigh"], None], (code, cli)
+        assert [c[:2] for c in recorded] == [["get", "t-me"], ["ls"]], recorded
         # Explicit opt-out restores the split terminal footer even when the mod is installed.
         code, cli, recorded, output, _ = run(["--claude"], TEAMPROXY_HERDR_MOD="0")
         assert code == 0 and cli == [["run", "--", "--effort", "xhigh"], "1"] and any(c[:2] == ["do", "pane.split"] for c in recorded), (code, cli, recorded)
