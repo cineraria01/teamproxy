@@ -677,6 +677,19 @@ teamclaude remote use --off    # 끄기 = 되돌리기 (설정의 client 칸을 
   클라이언트 모드로 옮길 때 그 두 칸을 지운다.
 - 시험: `test/remote-client.test.js`(가짜 원격 서버, 실제 외부 호출 없음).
 
+**Codex·agy·grok 풀도 같다** (2026-12-05): `teamcodex`·`teamagy`·`teamgrok remote use https://<풀 기계>.<tailnet>.ts.net:<8457|8458|8459>`.
+명령·거절·관리 명령은 위와 같고 이름만 그 풀의 것이다(설정은 그 풀의 `team<풀>.json`에 `client`와 `provider`). 표의 칸은 풀마다
+다르다(Codex 주간·5시간, agy 주간·5시간·3p, grok RL). 다른 점:
+
+- `run`은 이 기계 `127.0.0.1`의 임의 포트에 그 실행 동안만 사는 중계를 열고, CLI는 그 중계를 풀로 안다(Codex `-c model_provider`,
+  agy `CLOUD_CODE_URL`, grok `GROK_CLI_CHAT_PROXY_BASE_URL`). 중계가 원격 토큰을 붙이고 CLI 자신의 `authorization`·`x-api-key`는
+  뗀다. 그래서 토큰은 CLI의 환경·인자·화면에 들어가지 않는다(Claude Code의 API 키 모드와 다른 점). CLI가 끝나면 중계도 닫힌다.
+- agy·grok은 이 기계에서 CLI 자체 로그인을 한 번 해 둬야 한다(그 CLI가 로그인 없이 안 뜬다. 요청의 계정 토큰은 풀이 바꿔 끼운다).
+- 이 기계의 상태줄·하단 줄은 없다(읽을 로컬 서버가 없다). Codex 비정상 종료 뒤 자동 이어 하기도 없다(그 영수증은 풀 기계에 있다).
+- Cursor(`teambuild`)는 안 된다: 에이전트 흐름이 HTTP/2(h2c)라 tailscale serve가 풀 기계의 감독 프로세스까지 실어 주지 않는다.
+  `teambuild remote use`는 거절하고 종료 1.
+- 시험: `test/remote-client-pools.test.js`(가짜 원격·가짜 CLI로 중계를 거친 스트리밍과 토큰 미노출).
+
 ### 9-5. Windows — `teamclaude.cmd`와 Windows에서만 다른 것
 
 **Windows 설치는 [INSTALL-WINDOWS.md](INSTALL-WINDOWS.md)의 설치기**(`scripts/install-win.mjs`)가 기본이다 — 원격 풀 모드도

@@ -107,7 +107,8 @@ import {
 import { isCursorLanePath } from './cursor-openai.js';
 import { installStatusLine, wantsInstall, wantsStatusLine } from './hud/pool-statusline.js';
 import {
-  BAD_SAVED_TOKEN, approveClaudeApiKey, claudeGlobalConfigPath, clientChildEnv, clientCommand, clientOf, remoteUseCommand, validToken,
+  BAD_SAVED_TOKEN, CLIENT_POOLS, approveClaudeApiKey, badSavedToken, claudeGlobalConfigPath, clientChildEnv, clientCommand, clientOf,
+  normalizeClientUrl, remoteUseCommand, startRemoteRelay, validToken,
 } from './remote-client.js';
 import {
   agyStatusLine, hasProcessTools, monotonicDeadline, poolStatusLine, processStartToken, psStartTime, serviceLifecycle, serviceStart,
@@ -287,13 +288,15 @@ if (command !== 'help' && command !== '--help' && command !== '-h') {
   }
 }
 
-// Remote pool client mode (`teamclaude remote use <URL>`, src/remote-client.js): Claude pool only, no local
-// server is looked for or started; every command but help and `remote` goes to the remote pool or is refused.
-const REMOTE_CLIENT = !DEDICATED_MODE && !isCodexMode(onDisk) ? clientOf(onDisk) : null;
+// Remote pool client mode (`<pool> remote use <URL>`, src/remote-client.js): Claude, Codex, agy and grok pools
+// (not Cursor: h2c), no local server is looked for or started; every command but help and `remote` goes to the
+// remote pool or is refused.
+const CURRENT_POOL = currentPoolKey(onDisk);
+const REMOTE_CLIENT = CLIENT_POOLS[CURRENT_POOL] ? clientOf(onDisk) : null;
 if (REMOTE_CLIENT && command !== 'remote' && !['help', '--help', '-h'].includes(command)) {
-  // run exits with Claude's code (or re-raises its signal); never fall through to the local commands below.
-  if (command === 'run') await clientRunCommand(REMOTE_CLIENT);
-  process.exit(command === 'run' ? 1 : await clientCommand(command, args, REMOTE_CLIENT));
+  // run exits with the CLI's code (or re-raises its signal); never fall through to the local commands below.
+  if (command === 'run') await clientRunCommand(REMOTE_CLIENT, CURRENT_POOL);
+  process.exit(command === 'run' ? 1 : await clientCommand(command, args, REMOTE_CLIENT, { pool: CURRENT_POOL }));
 }
 
 if (args.includes('--json') && MACHINE_COMMANDS.has(command)) {
@@ -3515,7 +3518,9 @@ async function codexResumeCommand() {
 
 // Client mode `run`: Claude Code in API-key mode against the remote pool. No local proxy, no model fallback or
 // crash recovery (both read the local server); the same default yolo and nested-launch guard as the local pool.
-async function clientRunCommand(client) {
+// Codex, agy and grok go through a loopback relay that adds the token (startRemoteRelay).
+async function clientRunCommand(client, pool = 'claude') {
+  if (pool !== 'claude') return relayedClientRun(client, pool);
   if (process.env.TEAMCLAUDE_SESSION_SUPERVISED === '1') {
     console.error(NESTED_LAUNCH_REFUSAL);
     process.exit(75);
@@ -3541,6 +3546,87 @@ async function clientRunCommand(client) {
     process.exit(1);
   }
   return propagateChildExit(result);
+}
+
+// Client mode `run` for codex/agy/grok: the CLI points at a session-only loopback relay that adds the remote
+// token, so the token is never in its environment or argv. No local server, no status line (it reads a local
+// proxy), no crash resume (its receipt lives on the pool machine).
+async function relayedClientRun(client, pool) {
+  const tag = { codex: 'TeamCodex', agy: 'TeamAgy', grok: 'TeamGrok' }[pool];
+  if (!validToken(client.token)) {
+    console.error(badSavedToken(pool));
+    process.exit(1);
+  }
+  try {
+    normalizeClientUrl(client.url, pool);
+  } catch (err) {
+    console.error(`[${tag}] ${err.message}`);
+    process.exit(1);
+  }
+  const clientArgs = args.slice(1);
+  if (clientArgs[0] === '--') clientArgs.shift();
+  if (pool === 'codex') {
+    try {
+      assertSafeCodexArgs(clientArgs);
+    } catch (err) {
+      console.error(`[TeamCodex] ${err.message}`);
+      process.exit(1);
+    }
+  }
+  const relay = await startRemoteRelay(client, pool);
+  let bin, argv, env, notFound;
+  if (pool === 'codex') {
+    env = { ...process.env };
+    for (const name of ['OPENAI_API_KEY', 'CODEX_API_KEY', 'CODEX_ACCESS_TOKEN', 'TEAMCLAUDE_CODEX_PROXY_TOKEN']) delete env[name];
+    env.TEAMCLAUDE_SESSION_SUPERVISED = '1';
+    env.TEAMCODEX_INVOCATION_ID = randomUUID();
+    bin = resolveCodexCliBin();
+    argv = [...defaultYolo('codex', clientArgs), ...buildCodexProxyArgs(relay.port, clientArgs, { routerBaseUrl: null, statusLine: [] })];
+    notFound = codexCliNotFoundMessage;
+  } else if (pool === 'agy') {
+    env = buildAgyRunEnv(process.env, relay.port);
+    bin = resolveAgyBin();
+    argv = [...defaultYolo('agy', clientArgs), ...clientArgs];
+    notFound = agyCliNotFoundMessage;
+  } else {
+    env = buildGrokRunEnv(process.env, relay.port);
+    bin = resolveGrokBin();
+    argv = [...defaultYolo('grok', clientArgs), ...clientArgs];
+    notFound = grokCliNotFoundMessage;
+  }
+  let result;
+  try {
+    // Never spawnSync: it would block this process's event loop, and with it the relay the CLI talks to.
+    result = await spawnForwardingSignals(bin, argv, env);
+  } finally {
+    await relay.close();
+  }
+  if (result.error) {
+    console.error(result.error.code === 'ENOENT' ? notFound(bin) : `Failed to start ${pool}: ${result.error.message}`);
+    process.exit(1);
+  }
+  return propagateChildExit(result);
+}
+
+/** spawn with the terminal; SIGINT/SIGTERM sent to this process go to the child. Resolves { status, signal } or { error }. */
+function spawnForwardingSignals(bin, argv, env) {
+  return new Promise(resolve => {
+    let child;
+    try {
+      child = spawn(bin, argv, { stdio: 'inherit', env });
+    } catch (error) {
+      resolve({ error });
+      return;
+    }
+    const handlers = ['SIGINT', 'SIGTERM'].map(signal => [signal, () => child.kill(signal)]);
+    for (const [signal, handler] of handlers) process.on(signal, handler);
+    const done = result => {
+      for (const [signal, handler] of handlers) process.off(signal, handler);
+      resolve(result);
+    };
+    child.once('error', error => done({ error }));
+    child.once('exit', (status, signal) => done({ status, signal }));
+  });
 }
 
 async function runCommand(clientArgsOverride = null) {
@@ -4475,6 +4561,16 @@ async function uninstallClaudeWrapperCommand() {
 
 // ── help ────────────────────────────────────────────────────
 
+// The client-mode lines of a pool that has it (CLIENT_POOLS).
+function remoteUseHelp(pool) {
+  const { label, port } = CLIENT_POOLS[pool];
+  return `  remote use <URL> [--token-file PATH] [--no-check]
+                      Use another machine's ${label} pool instead of a local one
+                      (https://<machine>.<tailnet>.ts.net:${port}; token on stdin;
+                      --no-check skips the status call that checks it first)
+  remote use --off    Back to the local pool`;
+}
+
 function showHelp() {
   if (AGY_MODE) {
     console.log(`TeamAgy - Multi-account Antigravity (agy) proxy
@@ -4501,6 +4597,7 @@ Commands:
   use <n|name|auto>   Use this account now, order unchanged, until it cannot serve ("auto" = back to the order)
   update [--all]      Update this pool's install to the fork's latest main (--dry-run, --ref, --no-restart, --wait SEC)
   remote on|off|status|token [--rotate]  Phone/remote access through tailscale serve (tailnet only)
+${remoteUseHelp('agy')}
   --version, -v       Print the version
   help                Show this help
 
@@ -4541,6 +4638,7 @@ Commands:
   use <n|name|auto>   Use this account now, order unchanged, until it cannot serve ("auto" = back to the order)
   update [--all]      Update this pool's install to the fork's latest main (--dry-run, --ref, --no-restart, --wait SEC)
   remote on|off|status|token [--rotate]  Phone/remote access through tailscale serve (tailnet only)
+${remoteUseHelp('grok')}
   --version, -v       Print the version
   help                Show this help
 
@@ -4628,6 +4726,7 @@ Commands:
   uninstall-claude-wrapper Remove it and restore the prior launchers
   update [--all]      Update this pool's install to the fork's latest main (--dry-run, --ref, --no-restart, --wait SEC)
   remote on|off|status|token [--rotate]  Phone/remote access through tailscale serve (tailnet only)
+${remoteUseHelp('codex')}
   --version, -v       Print the version
   help                Show this help
 
@@ -4680,10 +4779,7 @@ Commands:
   uninstall-claude-wrapper Remove it and restore the prior launchers
   update [--all]      Update this pool's install to the fork's latest main (--dry-run, --ref, --no-restart, --wait SEC)
   remote on|off|status|token [--rotate]  Phone/remote access through tailscale serve (tailnet only)
-  remote use <URL> [--token-file PATH] [--no-check]
-                      Use another machine's pool instead of a local one (token on
-                      stdin; --no-check skips the status call that checks it first)
-  remote use --off    Back to the local pool
+${remoteUseHelp('claude')}
   --version, -v       Print the version
   help                Show this help
 
@@ -5399,6 +5495,14 @@ function isCursorMode(config) {
     || process.env.TEAMCLAUDE_PROVIDER === 'cursor';
 }
 
+/** This pool's key (REMOTE_PORTS, CLIENT_POOLS): agy, grok, cursor, codex or claude. */
+function currentPoolKey(config) {
+  if (isAgyMode(config)) return 'agy';
+  if (isGrokMode(config)) return 'grok';
+  if (isCursorMode(config)) return 'cursor';
+  return isCodexMode(config) ? 'codex' : 'claude';
+}
+
 /** The wrapper command of this pool, for "run this next" hints. */
 // Commit of this install (`<pool> update` records it), else of the checkout.
 function installedCommit() {
@@ -5428,14 +5532,15 @@ function tailscaleJson(tsArgs) {
 async function remoteCommand() {
   const sub = args[1];
   const cli = cliName();
-  const pool = cli.replace(/^team/, '');
+  // Not from the command name: teambuild would give 'build', which has no remote port.
+  const pool = currentPoolKey(onDisk);
   if (sub === 'use') {
-    if (pool !== 'claude') {
-      console.error(`${cli} remote use: 원격 풀 클라이언트 모드는 Claude 풀(teamclaude)만 됩니다.`);
+    if (!CLIENT_POOLS[pool]) {
+      console.error(`${cli} remote use: 이 풀은 HTTP/2(h2c)라 tailscale serve로 원격 공유가 안 됩니다. 클라이언트 모드는 teamclaude·teamcodex·teamagy·teamgrok만 됩니다.`);
       return 1;
     }
     return remoteUseCommand(args.slice(2), {
-      config: await loadConfig(), configPath: getConfigPath(), update: atomicConfigUpdate,
+      config: await loadConfig(), configPath: getConfigPath(), update: atomicConfigUpdate, pool,
     });
   }
   if (REMOTE_CLIENT) {

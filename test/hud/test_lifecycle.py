@@ -83,7 +83,7 @@ def herdr_footer():
             "a = sys.argv[2]\n"
             "parent = os.environ.get('HC_PARENT') or None\n"
             "print(json.dumps({'pid': os.getppid(), 'parent': parent} if a == 't-me' else {'pid': int(os.environ['TEST_PID'])}))\n")
-        for name in ("teamcodex", "teamclaude", "teamgrok"):
+        for name in ("teamcodex", "teamclaude", "teamgrok", "teamagy"):
             (folder / name).write_text(
                 f"#!{sys.executable}\nimport json, os, sys, time\n"
                 f"open({str(folder / 'cli.json')!r}, 'w').write(json.dumps([sys.argv[1:], os.environ.get('TEAMCLAUDE_HUD')]))\n"
@@ -92,7 +92,7 @@ def herdr_footer():
                 "slow = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']) if os.environ.get('SLOW') else None\n"
                 f"open({str(folder / 'cli.pid')!r}, 'w').write(str(slow.pid if slow else 0))\n"
                 "slow and slow.wait()\n")
-        for name in ("app/herdr-app", "core/hc", "teamcodex", "teamclaude", "teamgrok"):
+        for name in ("app/herdr-app", "core/hc", "teamcodex", "teamclaude", "teamgrok", "teamagy"):
             (folder / name).chmod(0o755)
 
         def run(arguments, terminal="t-me", stop=None, jobs=True, app=True, core=True, lines=50, **inherited):
@@ -213,6 +213,19 @@ def herdr_footer():
         assert cli == [["run", "--", "--effort", "xhigh"], "1"], cli
         argv = json.loads(recorded[2][2])["argv"]
         assert argv[argv.index("--config") + 1] == str(client), argv
+        # Codex, agy and grok in client mode (their own ~/.config/team<pool>.json): no footer either.
+        for flag, name, plain in (([], "teamcodex", ["run", "--"]), (["--agy"], "teamagy", ["run", "--"]),
+                                  (["--grok"], "teamgrok", ["run", "--"])):
+            pool_config = folder / f"home/.config/{name}.json"
+            before = pool_config.read_text() if pool_config.exists() else None
+            pool_config.write_text(json.dumps({"accounts": [], "client": {"url": "https://pool.example.ts.net:8457", "token": "t"}}))
+            code, cli, recorded, output, _ = run(flag)
+            assert code == 0 and cli == [plain, None], (name, code, cli)
+            assert not recorded and note not in output, (name, recorded, output)
+            if before is None:
+                pool_config.unlink()
+            else:
+                pool_config.write_text(before)
         # A terminal too short for the footer starts the CLI alone instead of refusing, and says why.
         code, cli, recorded, output, _ = run(["--grok"], lines=8)
         assert code == 0 and cli == [["run", "--"], None] and "pane.split" not in str(recorded), (code, cli, recorded)
