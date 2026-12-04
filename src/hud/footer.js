@@ -31,6 +31,9 @@ const CONFIRM_MS = 10_000;
 // Herdr sizes panes in pixels: about 60 px of chrome plus 20 px a row (measured 2026-11-13).
 const CHROME_PX = 60;
 const ROW_PX = 20;
+const MIN_ROW_PX = 10;
+const MAX_ROW_PX = 32;
+const MAX_FOOTER_PX = 420;
 const RESIZE_TRIES = 4;
 const RESIZE_WAIT_MS = 1000;
 
@@ -99,7 +102,7 @@ export function createFooter({
   const theme = claudeTheme(color ? env : { ...env, NO_COLOR: '1' });
   const state = {
     data: null, failure: null, cursor: null, quiet: false, result: null, confirm: null, cache: null, busy: false,
-    resize: { want: null, tries: 0, px: null, until: 0 },
+    resize: { want: null, tries: 0, px: null, lastGot: null, pending: false, until: 0 },
   };
 
   async function load() {
@@ -158,17 +161,27 @@ export function createFooter({
     const got = io.rows();
     const r = state.resize;
     if (!herdr || !got) return;
-    if (got === want) { r.tries = 0; r.want = want; return; }
+    if (r.pending && got !== r.lastGot) r.pending = false;
+    if (got === want) { r.tries = 0; r.want = want; r.lastGot = got; r.pending = false; return; }
     if (want !== r.want) { r.want = want; r.tries = 0; }
     if (r.tries >= RESIZE_TRIES || now() < r.until) return;
     const id = pane();
     if (!id) return;
-    // First the formula; after that, the row height the pane really showed for the last request (`got` rows from
-    // r.px: the height lies between (r.px - chrome) / (got + 1) and / got, so take the middle) and aim at the
-    // middle of the wanted row band.
-    const px = r.px == null ? CHROME_PX + ROW_PX * want
-      : Math.round(CHROME_PX + Math.max(1, (r.px - CHROME_PX) / (got + 0.5)) * (want + 0.5));
-    r.px = Math.max(CHROME_PX + ROW_PX, px);
+    const minPx = CHROME_PX + MIN_ROW_PX;
+    const maxPx = Math.min(MAX_FOOTER_PX, CHROME_PX + MAX_ROW_PX * Math.max(1, want));
+    // First the formula; after that, infer the true row height only when the previous request actually changed `got`.
+    // When Herdr ignores or delays a resize (e.g. a background tab), reusing the unapplied `r.px` against an unchanged
+    // small `got` would multiply `r.px` exponentially and let the footer cover the CLI above it.
+    let px;
+    if (r.px != null && !r.pending) {
+      const rowPx = Math.min(MAX_ROW_PX, Math.max(MIN_ROW_PX, (r.px - CHROME_PX) / (got + 0.5)));
+      px = Math.round(CHROME_PX + rowPx * (want + 0.5));
+    } else {
+      px = CHROME_PX + ROW_PX * want;
+    }
+    r.px = Math.min(maxPx, Math.max(minPx, px));
+    r.lastGot = got;
+    r.pending = true;
     r.tries += 1;
     r.until = now() + RESIZE_WAIT_MS;
     herdr.resize(id, r.px);
@@ -496,8 +509,8 @@ async function main(argv) {
     process.exit(code);
   }
   for (const sig of ['SIGTERM', 'SIGHUP', 'SIGINT']) process.on(sig, () => finish(0));
-  // A resized pane redraws at once (and lets the size check see the new rows).
-  out.on('resize', () => { footer.state.resize.until = 0; footer.draw(); });
+  // A resized pane redraws at once (and lets the size check see the new rows, even after earlier retries timed out).
+  out.on('resize', () => { footer.state.resize.until = 0; footer.state.resize.tries = 0; footer.draw(); });
   if (process.stdin.isTTY) {
     process.stdin.setRawMode(true);
     process.stdin.on('data', async data => {

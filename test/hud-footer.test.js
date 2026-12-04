@@ -291,13 +291,40 @@ test('the footer resizes its own pane to its rows (the rows the terminal has, no
   await footer.tick();
   clock += 1_000; footer.draw();
   assert.equal(size.rows, want);
-  // A Herdr that never applies a resize: at most four tries for one size.
+  // A Herdr that never applies a resize: at most four tries for one size, and never exponential blow-up.
   herdr.resize = (pane, px) => { sent.push([pane, px]); };
   status.current.accounts.pop();
   const count = sent.length;
   await footer.tick();
   for (let i = 0; i < 8; i++) { clock += 1_000; footer.draw(); }
   assert.equal(sent.length - count, 4);
+  for (const [, px] of sent.slice(count)) assert.ok(px <= 420, `unexpected runaway px: ${px}`);
+});
+
+test('fit() never blows up exponentially when Herdr ignores or delays resizes on a short/background pane', async t => {
+  const status = { current: { currentAccount: 'a-1', accounts: [
+    { name: 'a-1', quota: {} }, { name: 'a-2', quota: {} },
+  ] } };
+  const { configPath } = await fakeProxy(t, status);
+  let clock = NOW;
+  const sent = [];
+  // Herdr never changes `rows` (stays 2 while table needs 5 rows — exact reproduction of the 1158px runaway bug).
+  const herdr = { resize(pane, px) { sent.push([pane, px]); } };
+  const { footer, size, screen } = footerFor('agy', configPath, { rows: 2, now: () => clock, herdr, pane: () => 'p-agy' });
+  await footer.tick();
+  const want = screen().length;
+  assert.equal(want, 5);
+  for (let i = 0; i < 6; i++) { clock += 1_000; footer.draw(); }
+  assert.equal(sent.length, 4);
+  // Every retry must stay bounded at the formula height (160px), never compounding into 372 -> 746 -> 1158px.
+  assert.deepEqual(sent.map(([, px]) => px), [160, 160, 160, 160]);
+  // Once the pane actually responds to a resize later (e.g. tab comes back to foreground and emits resize),
+  // calibration resumes cleanly and stays within hard upper bounds.
+  footer.state.resize.tries = 0;
+  footer.state.resize.until = 0;
+  size.rows = 1; // changed from 2 -> 1 (extreme giant font / tiny pane)
+  footer.draw();
+  assert.ok(sent.at(-1)[1] <= 60 + 32 * want && sent.at(-1)[1] <= 420, `capped height expected, got ${sent.at(-1)[1]}`);
 });
 
 test('the footer ends when the launcher is gone (SIGKILL, OOM): no orphan pane', async t => {

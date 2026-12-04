@@ -92,6 +92,41 @@ def with_effort(arguments):
     return [*arguments, "--effort", "xhigh"]
 
 
+def _layout_has_mod(node, mod_name):
+    if isinstance(node, dict):
+        content = node.get("content")
+        if isinstance(content, dict) and content.get("mod") == mod_name:
+            return True
+        return any(_layout_has_mod(child, mod_name) for child in (node.get("children") or ()))
+    if isinstance(node, list):
+        return any(_layout_has_mod(child, mod_name) for child in node)
+    return False
+
+
+def herdr_mod_active(mod_name="teamproxy-hud"):
+    """True when the user's active Herdr layout embeds the native teamproxy-hud mod (so no split terminal footer
+    should be opened alongside it)."""
+    override = os.environ.get("TEAMPROXY_HERDR_MOD", "").strip().lower()
+    if override in ("0", "false", "no", "off"):
+        return False
+    if override in ("1", "true", "yes", "on"):
+        return True
+    app_home = Path(os.environ.get("HERDR_APP_HOME") or (Path.home() / ".config/herdr-app"))
+    if not (app_home / "mods" / mod_name / "main.js").is_file():
+        return False
+    try:
+        layout_name = json.loads((app_home / "shared.json").read_text()).get("layout") or "main"
+    except (OSError, ValueError, AttributeError):
+        return False
+    if not isinstance(layout_name, str) or "/" in layout_name or "\\" in layout_name or ".." in layout_name:
+        return False
+    try:
+        layout_doc = json.loads((app_home / "layouts" / f"{layout_name}.json").read_text())
+    except (OSError, ValueError):
+        return False
+    return _layout_has_mod(layout_doc, mod_name)
+
+
 def herdr_footer(mode, cli):
     """Run the CLI in this Herdr terminal with the account footer as a Herdr split under it. Without
     herdr-app or hc, or when this terminal has no pane (a background hc run), the CLI runs alone and says why in
@@ -147,42 +182,53 @@ def herdr_footer(mode, cli):
             me = os.environ.get("HC_TERMINAL_ID")
             if not me:
                 raise RuntimeError("not in a Herdr terminal")
-            # From the config, not the proxy: `<pool> run` starts a proxy that is not up yet.
-            rows = footer_rows(mode)
-            if shutil.get_terminal_size().lines < rows + 10:
-                raise RuntimeError(f"under {rows + 10} rows")
+            embedded_mod = herdr_mod_active()
             # HC_TERMINAL_ID can be inherited from another terminal (a multiplexer, a pty an agent opened): split only
             # when that terminal's program is on this launcher's own tty.
-            program = str(call(hc, "get", me).get("pid") or 0)
+            info = call(hc, "get", me)
+            program = str(info.get("pid") or 0)
             tty = subprocess.run(["ps", "-o", "tty=", "-p", program], stdin=subprocess.DEVNULL, capture_output=True,
                                  text=True).stdout.strip()
             if not tty or tty != os.ttyname(0).removeprefix("/dev/"):
                 raise RuntimeError(f"{me} is not this terminal")
-            pane = next((t["pane"] for space in call(app, "ls")["spaces"] for tab in space["tabs"]
-                         for t in tab["terminals"] if t["terminal"] == me), None)
-            if not pane:
-                raise RuntimeError(f"{me} has no pane")
-            # The footer finds its own pane id in this file (written once the split answers) to resize itself, and
-            # ends when this launcher is gone (--parent-pid; Codex also reads the cache use of the CLI under it).
-            descriptor, path = tempfile.mkstemp(prefix="teamproxy-footer-", suffix=".pane")
-            os.close(descriptor)
-            pane_file.append(path)
-            pin = os.environ.get("TEAMCLAUDE_STATUSLINE_INDEX", "") if mode == "claude" else ""
-            footer = call(app, "do", "pane.split", json.dumps({
-                "direction": "down", "pane": pane,
-                "argv": [node, str(Path(__file__).resolve().with_name("footer.js")), "--pool", mode,
-                         "--config", config_path(mode), "--parent-pid", str(os.getpid()), "--pane-file", path,
-                         *(["--pin", pin] if pin.isdigit() and int(pin) > 0 else [])]}))
-            if not footer.get("pane"):
-                raise RuntimeError("the split returned no pane")
-            Path(path).write_text(footer["pane"])
-            call(app, "do", "pane.focus", json.dumps({"pane": pane}))
-            # Herdr sizes panes in pixels (about 60 px of chrome plus 20 px a row). This first size is a guess from
-            # the config; the footer then fits its pane to the rows it really draws and really got (footer.js fit).
-            call(app, "do", "layout.resize", json.dumps({"id": footer["pane"], "px": 60 + 20 * rows}))
-            # Every pool's status line (Claude Code's, and src/hud/pool-statusline.js in the other four CLIs) drops
-            # the table the footer already shows.
-            env["TEAMCLAUDE_HUD"] = "1"
+            # Embedded native Herdr HUD mod handles the footer in the layout itself: avoid opening a duplicate split
+            # terminal while still hiding the CLI's own duplicate status-line table.
+            if embedded_mod:
+                env["TEAMCLAUDE_HUD"] = "1"
+            elif info.get("parent"):
+                # Sub-agent / worker terminals belong inside the coordinator's layout rather than spawning another
+                # split footer pane under each worker.
+                pass
+            else:
+                # From the config, not the proxy: `<pool> run` starts a proxy that is not up yet.
+                rows = footer_rows(mode)
+                if shutil.get_terminal_size().lines < rows + 10:
+                    raise RuntimeError(f"under {rows + 10} rows")
+                pane = next((t["pane"] for space in call(app, "ls")["spaces"] for tab in space["tabs"]
+                             for t in tab["terminals"] if t["terminal"] == me), None)
+                if not pane:
+                    raise RuntimeError(f"{me} has no pane")
+                # The footer finds its own pane id in this file (written once the split answers) to resize itself, and
+                # ends when this launcher is gone (--parent-pid; Codex also reads the cache use of the CLI under it).
+                descriptor, path = tempfile.mkstemp(prefix="teamproxy-footer-", suffix=".pane")
+                os.close(descriptor)
+                pane_file.append(path)
+                pin = os.environ.get("TEAMCLAUDE_STATUSLINE_INDEX", "") if mode == "claude" else ""
+                footer = call(app, "do", "pane.split", json.dumps({
+                    "direction": "down", "pane": pane,
+                    "argv": [node, str(Path(__file__).resolve().with_name("footer.js")), "--pool", mode,
+                             "--config", config_path(mode), "--parent-pid", str(os.getpid()), "--pane-file", path,
+                             *(["--pin", pin] if pin.isdigit() and int(pin) > 0 else [])]}))
+                if not footer.get("pane"):
+                    raise RuntimeError("the split returned no pane")
+                Path(path).write_text(footer["pane"])
+                call(app, "do", "pane.focus", json.dumps({"pane": pane}))
+                # Herdr sizes panes in pixels (about 60 px of chrome plus 20 px a row). This first size is a guess from
+                # the config; the footer then fits its pane to the rows it really draws and really got (footer.js fit).
+                call(app, "do", "layout.resize", json.dumps({"id": footer["pane"], "px": min(420, 60 + 20 * rows)}))
+                # Every pool's status line (Claude Code's, and src/hud/pool-statusline.js in the other four CLIs) drops
+                # the table the footer already shows.
+                env["TEAMCLAUDE_HUD"] = "1"
         except Exception as error:
             close()
             footer = {}

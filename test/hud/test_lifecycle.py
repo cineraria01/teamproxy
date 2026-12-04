@@ -80,7 +80,8 @@ def herdr_footer():
             f"#!{sys.executable}\nimport json, os, sys\n{log}"
             # t-me's program is on the launcher's tty; t-other's (this check) is not.
             "a = sys.argv[2]\n"
-            "print(json.dumps({'pid': os.getppid()} if a == 't-me' else {'pid': int(os.environ['TEST_PID'])}))\n")
+            "parent = os.environ.get('HC_PARENT') or None\n"
+            "print(json.dumps({'pid': os.getppid(), 'parent': parent} if a == 't-me' else {'pid': int(os.environ['TEST_PID'])}))\n")
         for name in ("teamcodex", "teamclaude", "teamgrok"):
             (folder / name).write_text(
                 f"#!{sys.executable}\nimport json, os, sys, time\n"
@@ -244,6 +245,27 @@ def herdr_footer():
             code, cli, recorded, output, _ = run([pool] if pool else [], core=False, TEAMCLAUDE_HUD="1")
             assert code == 0 and not recorded and cli == [["run", "--", *argv], None], (pool, code, cli, recorded)
             assert output.count(note) == 1 and f"{command}: {note} (hc not installed)" in output, (pool, output)
+        # Worker / sub-agent terminal (parent != None): skip opening a duplicate split footer pane quietly.
+        code, cli, recorded, output, _ = run(["--claude"], HC_PARENT="t-lead", lines=8)
+        assert code == 0 and cli == [["run", "--", "--effort", "xhigh"], None], (code, cli)
+        assert [c[:2] for c in recorded] == [["get", "t-me"]] and note not in output, (recorded, output)
+        # Active Herdr layout embedding the native teamproxy-hud mod: no split footer pane, TEAMCLAUDE_HUD=1 set.
+        app_home = folder / "home/.config/herdr-app"
+        (app_home / "mods/teamproxy-hud").mkdir(parents=True, exist_ok=True)
+        (app_home / "layouts").mkdir(parents=True, exist_ok=True)
+        (app_home / "mods/teamproxy-hud/main.js").write_text("export default class {}\n")
+        (app_home / "shared.json").write_text(json.dumps({"layout": "teamproxy"}))
+        (app_home / "layouts/teamproxy.json").write_text(json.dumps({
+            "id": "root", "type": "column", "children": [{"id": "hud", "type": "block", "content": {"mod": "teamproxy-hud"}}]
+        }))
+        code, cli, recorded, output, _ = run(["--claude"], lines=8)
+        assert code == 0 and cli == [["run", "--", "--effort", "xhigh"], "1"], (code, cli)
+        assert [c[:2] for c in recorded] == [["get", "t-me"]] and note not in output, (recorded, output)
+        # Explicit opt-out restores the split terminal footer even when the mod is installed.
+        code, cli, recorded, output, _ = run(["--claude"], TEAMPROXY_HERDR_MOD="0")
+        assert code == 0 and cli == [["run", "--", "--effort", "xhigh"], "1"] and any(c[:2] == ["do", "pane.split"] for c in recorded), (code, cli, recorded)
+        # Clean up mock herdr-app layout so subsequent checks see the plain Herdr path.
+        (app_home / "shared.json").unlink()
         # Killing the launcher reaches the CLI and still closes the footer.
         code, cli, recorded, _, _ = run([], stop="term")
         # The shell that started the launcher is not signalled with it (it exits normally, not by SIGTERM).
