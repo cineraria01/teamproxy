@@ -213,21 +213,75 @@ test('remote use refuses while a supervisor or server runs this pool (client mod
   assert.equal(remote.seen.length, 0, 'no token read, no remote call');
   await remote.close();
 
-  // The real check (src/platform.js poolService) on the Windows branch: a teamcodex task for the default config.
+});
+
+// The real check (src/platform.js poolService) with fake supervisor tools: refused with an off line, and once that
+// line is followed (and a login/reboot passes), `remote use` goes through.
+const offLine = stderr => stderr.match(/먼저 내리세요: (.+?)\s{3}/)?.[1];
+
+test('Windows: a teamcodex task refuses remote use; after the printed schtasks /Disable it goes through', async () => {
+  const remote = await fakeRemote(statusFor('codex'));
   const box = await sandbox('codex');
   try {
     const fake = join(box.home, 'schtasks');
     await mkdir(join(fake, 'tasks'), { recursive: true });
-    await writeFile(join(fake, 'tasks', 'teamcodex.xml'), '');
+    // A task as install-win.mjs writes it (UTF-16 with BOM): the logon trigger's Enabled comes first, Settings' later.
+    const xml = '<Task><Triggers><LogonTrigger><Enabled>true</Enabled></LogonTrigger></Triggers>'
+      + '<Settings><IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd></IdleSettings><Enabled>true</Enabled></Settings></Task>';
+    await writeFile(join(fake, 'tasks', 'teamcodex.xml'), Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(xml, 'utf16le')]));
     const configPath = join(box.home, '.config', 'teamcodex.json');
     const env = { ...box.env, TEAMCLAUDE_CONFIG: configPath, NODE_TEST_CONTEXT: process.env.NODE_TEST_CONTEXT,
       TEAMPROXY_APP_PLATFORM: 'win32', TEAMPROXY_WIN_SCHTASKS: fakeSchtasks, FAKE_SCHTASKS_DIR: fake };
-    const r = await cli('codex', ['remote', 'use', 'https://pool.example.ts.net:8457'], env, TOKEN);
+    const r = await cli('codex', ['remote', 'use', remote.url], env, TOKEN);
     assert.equal(r.code, 1, r.stderr);
-    assert.match(r.stderr, /예약 작업 teamcodex이\(가\)[\s\S]*schtasks \/Change \/TN teamcodex \/Disable/);
+    assert.match(r.stderr, /예약 작업 teamcodex이\(가\)/);
+    const off = offLine(r.stderr);
+    assert.equal(off, 'schtasks /Change /TN teamcodex /Disable');
     await assert.rejects(readFile(configPath, 'utf8'));
     noToken(r, 'supervised');
+
+    // Follow the line (the fake keeps the task, as Task Scheduler does: /Query still finds it).
+    const [, ...offArgs] = off.split(' ');
+    await new Promise(resolve => execFile(process.execPath, [fakeSchtasks, ...offArgs], { env }, resolve));
+    assert.match((await readFile(join(fake, 'tasks', 'teamcodex.xml'))).subarray(2).toString('utf16le'),
+      /<LogonTrigger><Enabled>true<\/Enabled>[\s\S]*<Settings>[\s\S]*<Enabled>false<\/Enabled>/);
+    const again = await cli('codex', ['remote', 'use', remote.url], env, TOKEN);
+    assert.equal(again.code, 0, again.stderr);
+    assert.equal(JSON.parse(await readFile(configPath, 'utf8')).client.url, remote.url);
   } finally {
+    await remote.close();
+    await box.cleanup();
+  }
+});
+
+test('macOS: a launchd job refuses remote use; the printed line turns it off for good (survives a login)', { skip: WIN }, async () => {
+  const remote = await fakeRemote(statusFor('codex'));
+  const box = await sandbox('codex');
+  try {
+    const bin = join(box.home, 'bin');
+    await mkdir(bin);
+    // launchctl: the job is listed until booted out; a login (rm booted-out) loads it again unless it was disabled.
+    await writeFile(join(bin, 'launchctl'), `#!/bin/sh
+case "$1" in
+  list) echo "PID	Status	Label"; [ -f "$FAKE_DIR/booted-out" ] || [ -f "$FAKE_DIR/disabled" ] || echo "-	0	com.example.teamcodex" ;;
+  bootout) touch "$FAKE_DIR/booted-out" ;;
+  disable) touch "$FAKE_DIR/disabled" ;;
+esac
+`);
+    await chmod(join(bin, 'launchctl'), 0o755);
+    const configPath = join(box.home, '.config', 'teamcodex.json');
+    const env = { ...box.env, PATH: `${bin}:${box.env.PATH}`, TEAMCLAUDE_CONFIG: configPath, FAKE_DIR: box.home,
+      NODE_TEST_CONTEXT: process.env.NODE_TEST_CONTEXT, TEAMPROXY_APP_PLATFORM: 'darwin' };
+    const r = await cli('codex', ['remote', 'use', remote.url], env, TOKEN);
+    assert.equal(r.code, 1, r.stderr);
+    const off = offLine(r.stderr);
+    assert.match(off, /^launchctl bootout gui\/\d+\/com\.example\.teamcodex && launchctl disable gui\/\d+\/com\.example\.teamcodex$/);
+    await new Promise(resolve => execFile('/bin/sh', ['-c', off], { env }, resolve));
+    await rm(join(box.home, 'booted-out')); // a login: the plist loads again, unless disabled
+    const again = await cli('codex', ['remote', 'use', remote.url], env, TOKEN);
+    assert.equal(again.code, 0, again.stderr);
+  } finally {
+    await remote.close();
     await box.cleanup();
   }
 });

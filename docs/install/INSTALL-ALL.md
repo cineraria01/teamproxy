@@ -683,9 +683,12 @@ teamclaude remote use --off    # 끄기 = 되돌리기 (설정의 client 칸을 
 
 - **먼저 그 풀의 상주 서버를 내린다**(네 풀 모두): 클라이언트 모드에서는 `server`가 거절(종료 1)되어 launchd KeepAlive·systemd·
   Windows 예약 작업이 끝없이 다시 띄우고, `stop`·`restart`도 원격 쪽으로 바뀐다. 그래서 `remote use`는 그 풀의 감독이나 이 설정의
-  서버가 있으면 저장하지 않고 끄는 줄을 보인다 — macOS `launchctl bootout gui/$UID/<라벨>`, Linux `systemctl --user disable --now
-  <풀>`, Windows `schtasks /Change /TN <풀> /Disable`, 손으로 띄운 서버는 `<풀> stop`. Windows 설치기도 클라이언트 설정이면
-  그 풀의 작업을 만들지 않는다.
+  서버가 있으면 저장하지 않고 끄는 줄을 보인다. 모두 다음 로그인·재부팅에도 꺼진 채로 남는 줄이다 — macOS `launchctl bootout
+  gui/$UID/<라벨> && launchctl disable gui/$UID/<라벨>`(bootout만으로는 다음 로그인에 plist가 다시 올라온다), Linux `systemctl
+  --user disable --now <풀>`, Windows `schtasks /Change /TN <풀> /Disable`(꺼진 작업은 남아 있어도 감독으로 치지 않는다), 손으로
+  띄운 서버는 `<풀> stop`. 그 줄을 따른 뒤 `remote use`를 다시 하면 된다. 로컬 풀로 되돌릴 때는 `remote use --off` 뒤 macOS
+  `launchctl enable gui/$UID/<라벨> && launchctl bootstrap gui/$UID ~/Library/LaunchAgents/<라벨>.plist`, Linux `systemctl --user
+  enable --now <풀>`, Windows `schtasks /Change /TN <풀> /Enable`. Windows 설치기도 클라이언트 설정이면 그 풀의 작업을 만들지 않는다.
 
 - `run`은 이 기계 `127.0.0.1`의 임의 포트에 그 실행 동안만 사는 중계를 열고, CLI는 그 중계를 풀로 안다(Codex `-c model_provider`,
   agy `CLOUD_CODE_URL`, grok `GROK_CLI_CHAT_PROXY_BASE_URL`). 중계가 원격 토큰을 붙이고 CLI 자신의 `authorization`·`x-api-key`는
