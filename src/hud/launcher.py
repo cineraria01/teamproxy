@@ -138,9 +138,13 @@ def herdr_footer(mode, cli):
         return json.loads(subprocess.run(args, check=True, stdin=subprocess.DEVNULL, capture_output=True, text=True,
                                          timeout=5).stdout)
 
-    footer, child, pane_file = {}, [], []
+    footer, child, pane_file, labeled = {}, [], [], []
 
     def close():
+        if labeled:
+            subprocess.run([hc, "label", labeled[0], "teamproxy.pool="],
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
+            labeled.clear()
         if footer.get("pane"):
             subprocess.run([app, "do", "pane.close", json.dumps({"pane": footer["pane"]})],
                            stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
@@ -203,8 +207,12 @@ def herdr_footer(mode, cli):
                     raise RuntimeError(f"{me} has no pane")
                 if embedded_mod:
                     # Embedded native Herdr HUD mod handles the footer inside the Herdr desktop window:
-                    # skip the split terminal footer and hide the CLI's duplicate status-line table.
-                    # Plain terminals (without a Herdr desktop pane) raised above and keep their own terminal HUD.
+                    # tag this terminal with its pool so the mod recognizes all 5 pools immediately (even before
+                    # the CLI emits OSC app info, e.g. Cursor's Workspace Trust prompt), skip the split terminal
+                    # footer, and hide the CLI's duplicate status-line table.
+                    subprocess.run([hc, "label", me, f"teamproxy.pool={mode}"],
+                                   stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
+                    labeled.append(me)
                     env["TEAMCLAUDE_HUD"] = "1"
                 else:
                     # From the config, not the proxy: `<pool> run` starts a proxy that is not up yet.

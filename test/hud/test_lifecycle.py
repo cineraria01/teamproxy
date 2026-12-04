@@ -79,6 +79,7 @@ def herdr_footer():
         (folder / "core/hc").write_text(
             f"#!{sys.executable}\nimport json, os, sys\n{log}"
             # t-me's program is on the launcher's tty; t-other's (this check) is not.
+            "if sys.argv[1:2] == ['label']: print('{}'); sys.exit(0)\n"
             "a = sys.argv[2]\n"
             "parent = os.environ.get('HC_PARENT') or None\n"
             "print(json.dumps({'pid': os.getppid(), 'parent': parent} if a == 't-me' else {'pid': int(os.environ['TEST_PID'])}))\n")
@@ -260,7 +261,8 @@ def herdr_footer():
         }))
         code, cli, recorded, output, _ = run(["--claude"], lines=8)
         assert code == 0 and cli == [["run", "--", "--effort", "xhigh"], "1"], (code, cli)
-        assert [c[:2] for c in recorded] == [["get", "t-me"], ["ls"]] and note not in output, (recorded, output)
+        assert [c[:2] for c in recorded] == [["get", "t-me"], ["ls"], ["label", "t-me"], ["label", "t-me"]] and note not in output, (recorded, output)
+        assert recorded[2][2] == "teamproxy.pool=claude" and recorded[3][2] == "teamproxy.pool=", recorded
         # Outside Herdr desktop (an attached hc terminal with no Herdr pane): do NOT suppress the CLI's own
         # terminal status line even when the desktop app has the teamproxy-hud layout configured.
         code, cli, recorded, output, _ = run(["--claude"], NO_PANE="1")
