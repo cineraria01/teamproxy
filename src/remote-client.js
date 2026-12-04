@@ -1,12 +1,14 @@
-// Remote pool client mode: a machine with no pool of its own runs Claude Code
-// against another machine's teamclaude pool through that machine's
-// `tailscale serve` address (`<pool> remote on` there), with the remote token as
-// the API key. The setting lives in this machine's teamclaude config as
-// `client: { url, token }` (written 0600 by config.js). Platform-neutral: the same
-// code on macOS, Linux and Windows (Windows-only pieces are src/win32.js and
+// Remote pool client mode: a machine with no pool of its own runs Claude Code (or Codex, agy, grok) against
+// another machine's pool of that kind through that machine's `tailscale serve` address (`<pool> remote on`
+// there), with the remote token as the API key. The setting lives in this machine's pool config as
+// `client: { url, token }` (written 0600 by config.js). Claude Code takes the token as its API key; the other
+// CLIs talk to a session-only loopback relay (startRemoteRelay) that adds it, so it never enters their env.
+// Platform-neutral: the same code on macOS, Linux and Windows (Windows-only pieces are src/win32.js and
 // scripts/win32/). Guide: docs/install/INSTALL-ALL.md §9-4/§9-5. The token is
 // never printed, logged or put on a command line.
 import { randomBytes } from 'node:crypto';
+import http from 'node:http';
+import https from 'node:https';
 import { readFile, open, realpath, rm, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -14,6 +16,16 @@ import { Writable } from 'node:stream';
 import { createInterface } from 'node:readline';
 import { renameWithRetry } from './config.js';
 import { parsePriority } from './remote.js';
+
+// The pools a machine can use remotely. Cursor (teambuild) is not one: its agent stream is h2c, which
+// `tailscale serve` does not carry to the supervisor.
+export const CLIENT_POOLS = {
+  claude: { cli: 'teamclaude', port: 8456, label: 'Claude', app: 'Claude Code', provider: 'anthropic' },
+  codex: { cli: 'teamcodex', port: 8457, label: 'Codex', app: 'Codex', provider: 'codex' },
+  agy: { cli: 'teamagy', port: 8458, label: 'Antigravity (agy)', app: 'Antigravity (agy)', provider: 'agy' },
+  grok: { cli: 'teamgrok', port: 8459, label: 'Grok', app: 'Grok', provider: 'grok' },
+};
+const poolMeta = pool => CLIENT_POOLS[pool] || CLIENT_POOLS.claude;
 
 /** `config.client` when it names a usable remote pool, else null. */
 export function clientOf(config) {
@@ -26,18 +38,19 @@ export function clientOf(config) {
 const LOOPBACK = new Set(['127.0.0.1', 'localhost', '[::1]']);
 
 /** The pool's origin. https only, except a loopback http address (an SSH tunnel, tests). */
-export function normalizeClientUrl(raw) {
+export function normalizeClientUrl(raw, pool = 'claude') {
+  const { port } = poolMeta(pool);
   let url;
   // Never echo the value: a token pasted where the address goes would land on the screen.
   try { url = new URL(String(raw)); } catch {
-    throw new Error('주소가 아닙니다(https://<기계>.<tailnet>.ts.net:8456 꼴). 토큰을 넣었다면 셸 기록에 남았으니 풀 기계에서 remote token --rotate.');
+    throw new Error(`주소가 아닙니다(https://<기계>.<tailnet>.ts.net:${port} 꼴). 토큰을 넣었다면 셸 기록에 남았으니 풀 기계에서 remote token --rotate.`);
   }
   if (url.username || url.password) throw new Error('주소에 사용자 이름·비밀번호를 넣지 마세요.');
   if (url.protocol !== 'https:' && !(url.protocol === 'http:' && LOOPBACK.has(url.hostname))) {
     throw new Error('주소는 https:// 여야 합니다(평문 http는 이 기계의 루프백 주소만).');
   }
   if ((url.pathname !== '/' && url.pathname !== '') || url.search || url.hash) {
-    throw new Error('주소에는 경로 없이 https://<기계>.<tailnet>.ts.net:8456 꼴만 넣습니다.');
+    throw new Error(`주소에는 경로 없이 https://<기계>.<tailnet>.ts.net:${port} 꼴만 넣습니다.`);
   }
   return url.origin;
 }
@@ -49,7 +62,7 @@ export function validToken(token) {
 }
 
 /** The token from --token-file, else standard input (a terminal gets a prompt that does not echo). */
-export async function readToken({ tokenFile = null, stdin = process.stdin, stderr = process.stderr } = {}) {
+export async function readToken({ tokenFile = null, stdin = process.stdin, stderr = process.stderr, pool = 'claude' } = {}) {
   if (tokenFile) return (await readFile(tokenFile, 'utf8')).trim();
   if (!stdin.isTTY) {
     let text = '';
@@ -59,7 +72,7 @@ export async function readToken({ tokenFile = null, stdin = process.stdin, stder
     }
     return text.trim();
   }
-  stderr.write('원격 토큰(풀 기계의 `teamclaude remote token`)을 붙여 넣고 Enter (화면에 보이지 않음): ');
+  stderr.write(`원격 토큰(풀 기계의 \`${poolMeta(pool).cli} remote token\`)을 붙여 넣고 Enter (화면에 보이지 않음): `);
   const silent = new Writable({ write(_chunk, _enc, done) { done(); } });
   const rl = createInterface({ input: stdin, output: silent, terminal: true });
   try {
@@ -149,14 +162,17 @@ export class RemoteError extends Error {
   }
 }
 
-export const BAD_SAVED_TOKEN = '설정의 원격 토큰이 올바르지 않습니다(출력 가능한 ASCII가 아님). teamclaude remote use <주소>로 다시 넣으세요.';
+export const badSavedToken = (pool = 'claude') =>
+  `설정의 원격 토큰이 올바르지 않습니다(출력 가능한 ASCII가 아님). ${poolMeta(pool).cli} remote use <주소>로 다시 넣으세요.`;
+export const BAD_SAVED_TOKEN = badSavedToken();
 
-function failureLine(status, message) {
-  if (status === 401) return '원격 토큰이 맞지 않습니다(401). 풀 기계의 `teamclaude remote token`으로 보고 `teamclaude remote use <주소>`로 다시 넣으세요.';
+function failureLine(status, message, pool) {
+  const { cli, port } = poolMeta(pool);
+  if (status === 401) return `원격 토큰이 맞지 않습니다(401). 풀 기계의 \`${cli} remote token\`으로 보고 \`${cli} remote use <주소>\`로 다시 넣으세요.`;
   if (status === 403) {
     const hint = /login is not allowed/i.test(message) ? ' — 풀 기계 설정 remote.allowLogins에 이 기기의 Tailscale 로그인을 더하세요.'
-      : /remote access is off/i.test(message) ? ' — 풀 기계에서 `teamclaude remote on`.'
-        : /tailscale serve only/i.test(message) ? ' — 풀 기계의 tailscale serve 주소(https://…ts.net:8456)를 쓰세요.' : '';
+      : /remote access is off/i.test(message) ? ` — 풀 기계에서 \`${cli} remote on\`.`
+        : /tailscale serve only/i.test(message) ? ` — 풀 기계의 tailscale serve 주소(https://…ts.net:${port})를 쓰세요.` : '';
     return `원격이 거절했습니다(403): ${message || '이유 없음'}${hint}`;
   }
   return `원격 오류 HTTP ${status}: ${message || '본문 없음'}`;
@@ -169,8 +185,8 @@ const UNUSABLE = {
 };
 
 /** One call to the remote surface. Throws RemoteError with a one-line Korean cause. */
-export async function remoteCall(client, method, path, body = undefined, { timeoutMs = 10_000, fetchImpl = fetch } = {}) {
-  if (!validToken(client.token)) throw new RemoteError(BAD_SAVED_TOKEN);
+export async function remoteCall(client, method, path, body = undefined, { timeoutMs = 10_000, fetchImpl = fetch, pool = 'claude' } = {}) {
+  if (!validToken(client.token)) throw new RemoteError(badSavedToken(pool));
   let res;
   try {
     res = await fetchImpl(client.url + path, {
@@ -199,7 +215,7 @@ export async function remoteCall(client, method, path, body = undefined, { timeo
     throw new RemoteError(`${data.name ?? '?'}: 지금 쓸 수 없습니다 — ${UNUSABLE[data.reason] || data.reason || '이유 없음'}. 아무것도 바꾸지 않았습니다.`,
       'account_unusable');
   }
-  if (!res.ok) throw new RemoteError(failureLine(res.status, data?.error?.message));
+  if (!res.ok) throw new RemoteError(failureLine(res.status, data?.error?.message, pool));
   if (!data || typeof data !== 'object') throw new RemoteError(`원격 응답을 읽을 수 없습니다(HTTP ${res.status}).`);
   return data;
 }
@@ -231,7 +247,16 @@ function gauge(g, now) {
   return `${g.pct}%${rest ? ' ' + rest : ''}`;
 }
 
+// The gauge columns each pool's status carries (src/remote.js buildTeamproxyStatus); an unknown pool reads as Claude.
+const GAUGES = {
+  claude: [['주간', 'weekly'], ['Fable', 'fable'], ['5시간', 'session']],
+  codex: [['주간', 'weekly'], ['5시간', 'session']],
+  agy: [['주간', 'weekly'], ['5시간', 'session'], ['3p', 'thirdParty']],
+  grok: [['RL', 'session']],
+};
+
 export function formatRemoteStatus(data, url, now = Date.now()) {
+  const gauges = GAUGES[data.pool] || GAUGES.claude;
   // The remote lists config order; rows go in selection order (`order`, then `n`; an older remote keeps its own).
   const listed = [...data.accounts].sort((x, y) => (x.order ?? Infinity) - (y.order ?? Infinity) || (x.n ?? 0) - (y.n ?? 0));
   const rows = listed.map(a => [
@@ -240,14 +265,12 @@ export function formatRemoteStatus(data, url, now = Date.now()) {
     String(a.name ?? '-'),
     (STATE[a.state] || String(a.state ?? '-')) + (a.enabled === false && a.state !== 'off' ? '(꺼짐)' : '')
       + (data.manualAccount?.name != null && data.manualAccount.name === a.name ? '(수동)' : ''),
-    gauge(a.weekly, now),
-    gauge(a.fable, now),
-    a.session === null && data.pool === 'claude' ? '-' : gauge(a.session, now),
+    ...gauges.map(([, key]) => gauge(a[key], now)),
     // The badge number (tied values share it); an older remote without `rank` shows the raw value.
     a.priority == null ? '자동' : a.rank != null ? `#${a.rank}` : String(a.priority),
     a.stale ? '오래된 값' : '',
   ]);
-  const head = ['', '#', '이름', '상태', '주간', 'Fable', '5시간', '우선', ''];
+  const head = ['', '#', '이름', '상태', ...gauges.map(([h]) => h), '우선', ''];
   const widths = head.map((h, i) => Math.max(cells(h), ...rows.map(r => cells(r[i]))));
   const line = r => r.map((c, i) => pad(c, widths[i])).join('  ').trimEnd();
   return [
@@ -278,7 +301,7 @@ export function resolveAccount(accounts, ref) {
 
 // ── commands ───────────────────────────────────────────────
 
-const HERE = 'teamclaude [Claude 옵션] · teamclaude -- <Claude 하위 명령> · status · accounts · reload · restart · '
+const here = ({ cli, app }) => `${cli} [${app} 옵션] · ${cli} -- <${app} 하위 명령> · status · accounts · reload · restart · `
   + 'enable|disable <번호|이름> · priority <번호|이름> <n|top|auto> · use <번호|이름|auto> · remote use';
 
 /**
@@ -286,8 +309,10 @@ const HERE = 'teamclaude [Claude 옵션] · teamclaude -- <Claude 하위 명령>
  * With `--json` stdout carries exactly one JSON object, as for a local pool (docs/install/APP-INSTALL.md):
  * `{ok: true, …}`, or `{ok: false, error, message}` on any failure; lines for people go to `err`.
  */
-export async function clientCommand(command, argvIn, client, { out = console.log, err = console.error, fetchImpl } = {}) {
-  const options = fetchImpl ? { fetchImpl } : {};
+export async function clientCommand(command, argvIn, client, { out = console.log, err = console.error, fetchImpl, pool = 'claude' } = {}) {
+  const meta = poolMeta(pool);
+  const { cli } = meta;
+  const options = { pool, ...(fetchImpl ? { fetchImpl } : {}) };
   const json = argvIn.includes('--json');
   const argv = argvIn.filter(a => a !== '--json');
   const say = json ? err : out;
@@ -321,7 +346,7 @@ export async function clientCommand(command, argvIn, client, { out = console.log
       const raw = argv[2];
       const priority = command === 'priority' ? parsePriority(raw ?? '') : null;
       if (!ref || ref.startsWith('-') || (command === 'priority' && !priority)) {
-        return fail('usage', `사용법: teamclaude ${command} <번호|이름>${command === 'priority' ? ' <n|top|auto>' : ''}`);
+        return fail('usage', `사용법: ${cli} ${command} <번호|이름>${command === 'priority' ? ' <n|top|auto>' : ''}`);
       }
       const account = resolveAccount((await remoteStatus(client, options)).accounts, ref);
       // `name`: the pool acts only while account <n> is still this one (an older pool ignores it).
@@ -355,7 +380,7 @@ export async function clientCommand(command, argvIn, client, { out = console.log
     if (command === 'use') {
       // Manual switchover on the remote pool: running state there, the order and its config untouched.
       const ref = argv[1];
-      if (!ref || ref.startsWith('-')) return fail('usage', '사용법: teamclaude use <번호|이름> (teamclaude use auto = 자동 순서로)');
+      if (!ref || ref.startsWith('-')) return fail('usage', `사용법: ${cli} use <번호|이름> (${cli} use auto = 자동 순서로)`);
       if (ref === 'auto') {
         const r = await remoteCall(client, 'POST', '/teamproxy/use/auto', {}, options);
         if (json) out(JSON.stringify({ ok: true, released: r.released ?? null, account: r.current ?? null, manual: false, applied: 'live' }));
@@ -378,7 +403,7 @@ export async function clientCommand(command, argvIn, client, { out = console.log
       if (json) out(JSON.stringify({ ok: true, account: r.name ?? account.name, n: r.n ?? account.n, manual: true, applied: 'live' }));
       else {
         out(`원격 풀 전체에 적용: 지금 ${r.n ?? account.n}. ${r.name ?? account.name} 사용 (순서는 그대로)`);
-        out('  못 쓰게 되면(한도·꺼짐·오류) 자동 순서로 돌아갑니다. 바로 되돌리기: teamclaude use auto');
+        out(`  못 쓰게 되면(한도·꺼짐·오류) 자동 순서로 돌아갑니다. 바로 되돌리기: ${cli} use auto`);
       }
       return 0;
     }
@@ -386,17 +411,19 @@ export async function clientCommand(command, argvIn, client, { out = console.log
     if (!(e instanceof RemoteError)) throw e;
     return fail(e.code, e.message);
   }
-  const refused = `teamclaude ${command ?? ''}`.trimEnd() + `: 이 기계는 원격 풀 클라이언트(${client.url})라 여기서 할 수 없습니다.`;
+  const refused = `${cli} ${command ?? ''}`.trimEnd() + `: 이 기계는 원격 풀 클라이언트(${client.url})라 여기서 할 수 없습니다.`;
   if (json) fail('remote_client', refused);
   else err(refused);
-  err(`  여기서 되는 것: ${HERE}`);
-  err('  계정 추가·로그인·제거·업데이트·서버 켜고 끄기는 풀 기계에서 하세요. 클라이언트 모드 끄기: teamclaude remote use --off');
+  err(`  여기서 되는 것: ${here(meta)}`);
+  err(`  계정 추가·로그인·제거·업데이트·서버 켜고 끄기는 풀 기계에서 하세요. 클라이언트 모드 끄기: ${cli} remote use --off`);
   err('  (이 기계에 로컬 서버가 있으면 먼저 remote use --off 한 뒤 다룹니다.)');
   return 1;
 }
 
-/** `teamclaude remote use <URL> [--token-file PATH] [--no-check]` · `remote use --off` · `remote use`. */
-export async function remoteUseCommand(argv, { config, configPath, update, out = console.log, err = console.error, stdin, fetchImpl } = {}) {
+/** `<pool> remote use <URL> [--token-file PATH] [--no-check]` · `remote use --off` · `remote use`. */
+export async function remoteUseCommand(argv, { config, configPath, update, out = console.log, err = console.error, stdin, fetchImpl, pool = 'claude' } = {}) {
+  const meta = poolMeta(pool);
+  const { cli, port } = meta;
   const current = clientOf(config);
   if (argv.includes('--off')) {
     if (!config?.client) { out('클라이언트 모드가 이미 꺼져 있습니다.'); return 0; }
@@ -413,7 +440,7 @@ export async function remoteUseCommand(argv, { config, configPath, update, out =
   const positional = argv.filter((a, n) => !a.startsWith('-') && argv[n - 1] !== '--token-file');
   if (!positional.length) {
     out(current ? `클라이언트 모드: ${current.url} (토큰 있음 — 보이지 않음)` : '클라이언트 모드: 꺼짐');
-    out('켜기: teamclaude remote use <https://기계.tailnet.ts.net:8456> (토큰은 표준 입력 또는 --token-file) · 끄기: teamclaude remote use --off');
+    out(`켜기: ${cli} remote use <https://기계.tailnet.ts.net:${port}> (토큰은 표준 입력 또는 --token-file) · 끄기: ${cli} remote use --off`);
     return 0;
   }
   if ((i >= 0 || joined) && !tokenFile) { err('--token-file 뒤에 파일 경로를 주세요.'); return 1; }
@@ -422,24 +449,24 @@ export async function remoteUseCommand(argv, { config, configPath, update, out =
     return 1;
   }
   let url;
-  try { url = normalizeClientUrl(positional[0]); } catch (e) { err(e.message); return 1; }
+  try { url = normalizeClientUrl(positional[0], pool); } catch (e) { err(e.message); return 1; }
   const accounts = Array.isArray(config?.accounts) ? config.accounts.length : 0;
   if (accounts > 0) {
     err(`${configPath}에 로컬 계정 ${accounts}개가 있습니다 — 이 기계는 자기 풀을 씁니다. 클라이언트 모드는 계정 없는 설정에서만 켭니다.`);
     return 1;
   }
   let token;
-  try { token = await readToken({ tokenFile, stdin }); } catch (e) { err(`토큰을 못 읽었습니다: ${e.code || e.message}`); return 1; }
+  try { token = await readToken({ tokenFile, stdin, pool }); } catch (e) { err(`토큰을 못 읽었습니다: ${e.code || e.message}`); return 1; }
   if (!validToken(token)) {
-    err('토큰이 비었거나 공백·제어 문자가 들어 있습니다(토큰 파일은 UTF-8/ASCII로). 풀 기계의 `teamclaude remote token` 값을 그대로 넣으세요.');
+    err(`토큰이 비었거나 공백·제어 문자가 들어 있습니다(토큰 파일은 UTF-8/ASCII로). 풀 기계의 \`${cli} remote token\` 값을 그대로 넣으세요.`);
     return 1;
   }
   const client = { url, token };
   if (!argv.includes('--no-check')) {
     try {
-      const data = await remoteStatus(client, fetchImpl ? { fetchImpl } : {});
-      if (data.pool !== 'claude') {
-        err(`이 주소는 ${data.pool ?? '알 수 없는'} 풀입니다. Claude 풀(:8456) 주소를 넣으세요. 저장하지 않았습니다.`);
+      const data = await remoteStatus(client, { pool, ...(fetchImpl ? { fetchImpl } : {}) });
+      if (data.pool !== pool) {
+        err(`이 주소는 ${data.pool ?? '알 수 없는'} 풀입니다. ${meta.label} 풀(:${port}) 주소를 넣으세요. 저장하지 않았습니다.`);
         return 1;
       }
       out(`원격 풀 확인: ${url} · 계정 ${data.accounts.length}개`);
@@ -450,7 +477,85 @@ export async function remoteUseCommand(argv, { config, configPath, update, out =
       return 1;
     }
   }
-  await update(cfg => { cfg.client = client; });
-  out(`클라이언트 모드 켬: ${configPath}에 저장(토큰은 이 파일에만). 이제 teamclaude가 원격 풀로 Claude Code를 띄웁니다.`);
+  await update(cfg => {
+    cfg.client = client;
+    // The next run reads this file in this pool's mode (poolConfigMismatch): it must name the pool.
+    if (pool !== 'claude') cfg.provider = meta.provider;
+  });
+  out(`클라이언트 모드 켬: ${configPath}에 저장(토큰은 이 파일에만). 이제 ${cli}가 원격 풀로 ${meta.app}를 띄웁니다.`);
+  if (pool === 'agy' || pool === 'grok') out(`  ${meta.app}는 이 기계에서 한 번 직접 로그인해 둬야 합니다(풀이 계정 토큰을 바꿔 끼웁니다).`);
   return 0;
+}
+
+// ── loopback relay (codex, agy, grok) ──────────────────────
+
+const HOP_BY_HOP = new Set(['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'proxy-connection',
+  'te', 'trailer', 'transfer-encoding', 'upgrade', 'host']);
+
+function relayHeaders(headers, drop = []) {
+  const listed = String(headers.connection ?? '').split(',').map(n => n.trim().toLowerCase());
+  const kept = {};
+  for (const [name, value] of Object.entries(headers)) {
+    if (!HOP_BY_HOP.has(name) && !listed.includes(name) && !drop.includes(name)) kept[name] = value;
+  }
+  return kept;
+}
+
+const relayError = (res, status, message) => {
+  res.writeHead(status, { 'content-type': 'application/json' });
+  res.end(JSON.stringify({ type: 'error', error: { type: status === 400 ? 'invalid_request_error' : 'remote_error', message } }));
+};
+
+/**
+ * A session-only HTTP relay on 127.0.0.1 (random port) to the remote pool: the CLI talks to it without any
+ * credential and the relay adds the remote token, so the token never enters the CLI's environment or argv.
+ * The client's own `authorization`/`x-api-key` (its local login) is dropped: the pool injects its account's.
+ * Streams both ways, no timeout (SSE), never follows a redirect. Returns { port, url, close }.
+ */
+export async function startRemoteRelay(client, pool = 'claude') {
+  if (!validToken(client.token)) throw new RemoteError(badSavedToken(pool));
+  const target = new URL(normalizeClientUrl(client.url, pool));
+  const send = target.protocol === 'https:' ? https.request : http.request;
+  const server = http.createServer((req, res) => {
+    if (!req.url || !req.url.startsWith('/') || req.url.startsWith('//')) {
+      return relayError(res, 400, 'Request target must be a path beginning with a single /.');
+    }
+    const headers = relayHeaders(req.headers, ['x-api-key', 'authorization']);
+    headers.host = target.host;
+    headers['x-api-key'] = client.token;
+    let up;
+    try {
+      up = send({
+        protocol: target.protocol, hostname: target.hostname.replace(/^\[|\]$/g, ''), port: target.port || undefined,
+        method: req.method, path: req.url, headers,
+      });
+    } catch (e) {
+      // Only the code: a message may quote a header value.
+      return relayError(res, 502, `원격 풀 연결 오류: ${e.code || 'unknown'}`);
+    }
+    up.on('response', upRes => {
+      res.writeHead(upRes.statusCode, relayHeaders(upRes.headers));
+      upRes.pipe(res);
+      upRes.on('error', () => res.destroy());
+    });
+    up.on('error', e => {
+      if (!res.headersSent) relayError(res, 502, `원격 풀 연결 오류: ${e.code || 'unknown'}`);
+      else res.destroy();
+    });
+    res.on('close', () => { if (!res.writableEnded) up.destroy(); });
+    req.pipe(up);
+  });
+  // A long upload must not be cut; the response side has no timeout either.
+  server.requestTimeout = 0;
+  server.listen(0, '127.0.0.1');
+  await new Promise((resolve, reject) => { server.once('listening', resolve); server.once('error', reject); });
+  const { port } = server.address();
+  return {
+    port,
+    url: `http://127.0.0.1:${port}`,
+    close: () => new Promise(resolve => {
+      server.closeAllConnections?.();
+      server.close(() => resolve());
+    }),
+  };
 }

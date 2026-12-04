@@ -59,10 +59,10 @@ def config_path(mode):
     return str(path)
 
 
-def remote_client():
-    """The Claude pool config names a remote pool (`client.url`, written by `teamclaude remote use`)."""
+def remote_client(mode="claude"):
+    """The pool config names a remote pool (`client.url`, written by `<pool> remote use`)."""
     try:
-        client = json.loads(Path(config_path("claude")).read_text()).get("client") or {}
+        client = json.loads(Path(config_path(mode)).read_text()).get("client") or {}
     except (OSError, ValueError, AttributeError):
         return False
     return isinstance(client, dict) and bool(client.get("url")) and bool(client.get("token"))
@@ -319,9 +319,9 @@ def launch(arguments):
         os.execv(proxy, [proxy, "run", "--", *arguments])
     if mode == "claude" and not subcommand:
         arguments = with_effort(arguments)
-    if mode == "claude" and remote_client():
-        # Client mode (`teamclaude remote use`): no local proxy for the footer to read, so no footer at all —
-        # quietly, not an error line or an empty table. `teamclaude status` shows the remote pool.
+    if mode in ("claude", "codex", "agy", "grok") and remote_client(mode):
+        # Client mode (`<pool> remote use`): no local proxy for the footer to read, so no footer at all —
+        # quietly, not an error line or an empty table. `<pool> status` shows the remote pool.
         os.execv(proxy, [proxy, "run", "--", *arguments])
     hc = shutil.which("hc")
     if hc and not os.environ.get("HC_TERMINAL_ID") and not os.environ.get(HC_STARTED):
