@@ -515,14 +515,11 @@ export function createDefaultConfig() {
     switchThreshold: 0.98,
     tokenRefreshIntervalMs: DEFAULT_TOKEN_REFRESH_INTERVAL_MS,
     // Max simultaneous in-flight requests per account before load spreads to the
-    // next account (per-account `maxConcurrent` overrides this). Tune to just
-    // below where one account starts returning rate/concurrency 429s.
-    // agy fires parallel subagents, background monitors and control calls
-    // beside each stream; match Claude's 20-slot concurrency ceiling so normal
-    // bursts stay on the primary account instead of spilling onto a second one.
-    // grok (storage, traces, session signals) and cursor-agent (dashboard/
-    // analytics) keep 8.
-    maxConcurrentPerAccount: provider === 'agy' ? 20 : ['grok', 'cursor'].includes(provider) ? 8 : 3,
+    // next account (per-account `maxConcurrent` overrides this). All five pools
+    // default to 20 (matching Claude's production setting) so parallel subagents,
+    // background monitors and control calls stay on the primary account instead
+    // of spilling onto a second one.
+    maxConcurrentPerAccount: 20,
     // Keep one client connection's sequential requests on the same account so
     // Anthropic's per-account prompt cache stays warm (a session's turns reuse
     // the keep-alive socket). Soft: concurrent overflow still spreads to other

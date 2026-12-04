@@ -109,7 +109,7 @@ test('cursor mode has its own config file, port 3460, upstream, and state files'
     assert.equal(config.provider, 'cursor');
     assert.equal(config.proxy.port, 3460);
     assert.equal(config.upstream, 'https://api2.cursor.sh');
-    assert.equal(config.maxConcurrentPerAccount, 8);
+    assert.equal(config.maxConcurrentPerAccount, 20);
     process.env.TEAMCLAUDE_PROVIDER = 'grok';
     assert.equal(createDefaultConfig().proxy.port, 3459);
   } finally {

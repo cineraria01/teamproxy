@@ -26,9 +26,6 @@ import {
 } from './render.js';
 
 const DEFAULT_PORTS = { claude: 3456, codex: 3457, agy: 3458, grok: 3459, cursor: 3460 };
-// grok and cursor accounts hold server-side conversation state: the proxy never moves a live conversation.
-// agy follows Claude: a live conversation moves to the chosen account on its next request.
-const STICKY_POOLS = new Set(['grok', 'cursor']);
 const RESULT_MS = 10_000;
 const CONFIRM_MS = 10_000;
 // Herdr sizes panes in pixels: about 60 px of chrome plus 20 px a row (measured 2026-11-13).
@@ -273,9 +270,7 @@ export function createFooter({
     const was = data.accounts.find(a => (data.currentAccountUuid ? a.accountUuid === data.currentAccountUuid
       : a.name === data.currentAccount))?.name;
     if (action === 'use') {
-      say(true, STICKY_POOLS.has(pool)
-        ? `이 계정 쓰기: ${shown} — 새 대화부터 ${shown} (이어 가는 대화는 그 계정에 남음)`
-        : `이 계정 쓰기: ${shown} — 다음 요청부터 ${shown}${was && was !== name ? ` (처리 중인 요청은 ${asciiName(was)}에서 끝남)` : ''}`);
+      say(true, `이 계정 쓰기: ${shown} — 다음 요청부터 ${shown}${was && was !== name ? ` (처리 중인 요청은 ${asciiName(was)}에서 끝남)` : ''}`);
     } else say(true, `${action === 'enable' ? '켬' : '끔'}: ${shown}`);
   }
 

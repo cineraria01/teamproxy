@@ -106,7 +106,7 @@ test('grok mode has its own config file, port 3459, upstream, and state files', 
     assert.equal(config.upstream, 'https://cli-chat-proxy.grok.com');
     assert.equal(config.continuityMode, false);
     assert.equal(config.activeWarmup, false);
-    assert.equal(config.maxConcurrentPerAccount, 8);
+    assert.equal(config.maxConcurrentPerAccount, 20);
     process.env.TEAMCLAUDE_PROVIDER = 'agy';
     assert.equal(createDefaultConfig().proxy.port, 3458);
   } finally {

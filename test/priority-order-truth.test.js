@@ -263,20 +263,8 @@ test('affinity: while the primary stays put, 100 requests move a pinned connecti
   assert.ok(seen.every(n => n === 'A'));
 });
 
-test('affinity: agy moves to a strictly ahead primary like Claude; grok and cursor keep their home', async () => {
-  const agy = new AccountManager([
-    { name: 'A', type: 'oauth', provider: 'agy', accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + 10 * H },
-    { name: 'B', type: 'oauth', provider: 'agy', accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + 10 * H },
-  ], 0.98, 0, 3);
-  agy.currentIndex = 1;
-  const agyKey = {};
-  assert.equal(await take(agy, agyKey), 'B', 'agy initial home');
-  agy.setPriority(agy.accounts[0], 0);
-  assert.equal(agy.currentIndex, 0, 'agy primary');
-  assert.equal(await take(agy, agyKey), 'A', 'agy: moves to strictly ahead primary');
-  assert.equal(agy._affinity.get(agyKey), agy.accounts[0], 'agy: home rewritten');
-
-  for (const provider of ['grok', 'cursor']) {
+test('affinity: agy, grok and cursor move to a strictly ahead primary like Claude (ties keep home)', async () => {
+  for (const provider of ['agy', 'grok', 'cursor']) {
     const am = new AccountManager([
       { name: 'A', type: 'oauth', provider, accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + 10 * H },
       { name: 'B', type: 'oauth', provider, accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + 10 * H },
@@ -284,9 +272,12 @@ test('affinity: agy moves to a strictly ahead primary like Claude; grok and curs
     am.currentIndex = 1;
     const key = {};
     assert.equal(await take(am, key), 'B', provider);
-    am.setPriority(am.accounts[0], 0);
+    am.currentIndex = 0; // tie: home stays on B
+    assert.equal(await take(am, key), 'B', `${provider}: tie keeps home`);
+    am.setPriority(am.accounts[0], 0); // strictly ahead: moves to A and rewrites home
     assert.equal(am.currentIndex, 0, provider);
-    assert.equal(await take(am, key), 'B', `${provider}: the home is kept`);
+    assert.equal(await take(am, key), 'A', `${provider}: moves to strictly ahead primary`);
+    assert.equal(am._affinity.get(key), am.accounts[0], `${provider}: home rewritten`);
   }
 });
 

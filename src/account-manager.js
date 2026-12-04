@@ -539,11 +539,10 @@ export class AccountManager {
         // moves to it, once: the home becomes the primary, and the primary
         // itself changes only on re-evaluation, a preference change or a pick.
         // A tie, a full primary, one that cannot serve this model or is
-        // excluded keeps the home (cache locality). grok and cursor never
-        // move: their accounts hold server-side session state. agy inference
-        // carries full contents/thoughtSignature and switches cleanly like Claude.
-        const primary = ['grok', 'cursor'].includes(a.provider) ? null
-          : this.getActiveAccount(null, model);
+        // excluded keeps the home (cache locality). Every pool follows the
+        // same rule as Claude: a live connection moves once to a strictly
+        // ahead primary or manual pick.
+        const primary = this.getActiveAccount(null, model);
         const ahead = primary && primary === this.manualAccount ? 'the manual account'
           : primary && this.selectionCompare(primary, a, model) < 0 ? 'ahead in the selection order' : null;
         if (ahead && primary !== a && primary === this.accounts[this.currentIndex]
