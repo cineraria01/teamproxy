@@ -766,3 +766,46 @@ test('install runs for interactive grok and cursor launches only', () => {
   assert.equal(sl.wantsInstall('cursor', ['login']), false);
   assert.equal(sl.wantsInstall('cursor', ['--print', 'x']), false);
 });
+
+test('embedded Herdr Desktop HUD suppresses in-app status line inside Herdr panes, but preserves plain terminals', async () => {
+  const dir = tmp();
+  const appHome = join(dir, '.config', 'herdr-app');
+  const stateHome = join(dir, '.local', 'state', 'herdr-core', 'default');
+  fs.mkdirSync(join(appHome, 'mods', 'teamproxy-hud'), { recursive: true });
+  fs.mkdirSync(join(appHome, 'layouts'), { recursive: true });
+  fs.mkdirSync(stateHome, { recursive: true });
+  fs.writeFileSync(join(appHome, 'mods', 'teamproxy-hud', 'main.js'), 'export default class {}\n');
+  fs.writeFileSync(join(appHome, 'shared.json'), JSON.stringify({ layout: 'teamproxy' }));
+  fs.writeFileSync(join(appHome, 'layouts', 'teamproxy.json'), JSON.stringify({
+    id: 'root', type: 'column', children: [{ id: 'hud', type: 'block', content: { mod: 'teamproxy-hud' } }],
+  }));
+  fs.writeFileSync(join(stateHome, 'docs.json'), JSON.stringify({
+    spaces: [{ tabs: [{ root: { content: { terminal: 't-desk' } } }] }],
+  }));
+  const baseEnv = { HOME: dir, HERDR_APP_HOME: appHome, XDG_STATE_HOME: join(dir, '.local', 'state') };
+  // Inside a Herdr Desktop pane (in docs.json): suppress duplicate in-app status line.
+  assert.equal(sl.wantsStatusLine('agy', [], { env: { ...baseEnv, HC_TERMINAL_ID: 't-desk' } }), false);
+  assert.equal(sl.wantsStatusLine('codex', [], { env: { ...baseEnv, HC_TERMINAL_ID: 't-desk' } }), false);
+  // Plain terminal (no HC_TERMINAL_ID) or attached hc terminal not in Herdr Desktop docs.json: keep status line.
+  assert.equal(sl.wantsStatusLine('agy', [], { env: baseEnv }), true);
+  assert.equal(sl.wantsStatusLine('agy', [], { env: { ...baseEnv, HC_TERMINAL_ID: 't-attached' } }), true);
+  // Explicit opt-out restores in-app status line even in a desktop pane.
+  assert.equal(sl.wantsStatusLine('agy', [], { env: { ...baseEnv, HC_TERMINAL_ID: 't-desk', TEAMPROXY_HERDR_MOD: '0' } }), true);
+  // commandText also suppresses the table inside a Herdr Desktop pane while still drawing in plain terminals.
+  const proxy = await fakeProxy(statusOf('agy', 6));
+  try {
+    const configPath = poolConfig(dir, 'agy', proxy.port);
+    const desktopOut = await sl.commandText({
+      pool: 'agy', configPath, payload: JSON.stringify({ terminal_width: 120 }),
+      env: { ...baseEnv, HC_TERMINAL_ID: 't-desk', NO_COLOR: '1' },
+    });
+    assert.equal(desktopOut, '');
+    const plainOut = await sl.commandText({
+      pool: 'agy', configPath, payload: JSON.stringify({ terminal_width: 120 }),
+      env: { ...baseEnv, NO_COLOR: '1' },
+    });
+    assert.match(plainOut, /^TeamAgy \| 6 accounts/);
+  } finally {
+    await proxy.close();
+  }
+});

@@ -23,7 +23,7 @@ import { createInterface } from 'node:readline';
 import { randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import {
-  POOLS, addLoginSubscriptions, asciiName, fetchStatus, fitPool, nodeOnPath, proxyTarget, readJson, shellQuote, shellWords,
+  POOLS, addLoginSubscriptions, asciiName, fetchStatus, fitPool, herdrEmbeddedHudActive, nodeOnPath, proxyTarget, readJson, shellQuote, shellWords,
 } from './render.js';
 
 export const SCRIPT_PATH = fileURLToPath(import.meta.url);
@@ -99,7 +99,7 @@ function codexHasProvider(args, userConfig) {
  * not over the user's own choice (codex `tui.status_line_provider`, agy `--settings`, whose merge is unknown).
  */
 export function wantsStatusLine(pool, args, { env = process.env, userConfig = '' } = {}) {
-  if (env.TEAMCLAUDE_HUD || !interactiveRun(pool, args)) return false;
+  if (env.TEAMCLAUDE_HUD || herdrEmbeddedHudActive(env) || !interactiveRun(pool, args)) return false;
   if (pool === 'codex') return !codexHasProvider(args, userConfig);
   if (pool === 'agy') return !optionsOf(args).some(a => a === '--settings' || a.startsWith('--settings='));
   return false;
@@ -478,8 +478,8 @@ function runPrevious(pool, command, payload, env, timeout = PREVIOUS_TIMEOUT_MS)
 /** What the status-line command prints for one call (no trailing newline). */
 export async function commandText({ pool, configPath, payload = '', env = process.env, status = null }) {
   if (env[WRAPPED]) return '';
-  const statusRead = status ?? (env.TEAMCLAUDE_HUD || !throughPool(pool, env, configPath) ? Promise.resolve(null)
-    : loadPoolStatus(pool, configPath));
+  const statusRead = status ?? (env.TEAMCLAUDE_HUD || herdrEmbeddedHudActive(env) || !throughPool(pool, env, configPath)
+    ? Promise.resolve(null) : loadPoolStatus(pool, configPath));
   let session = {};
   try {
     const parsed = JSON.parse(String(payload) || '{}');

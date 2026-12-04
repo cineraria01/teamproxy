@@ -1049,3 +1049,52 @@ export async function loadClaudeStatus({ env = process.env, now = Date.now() } =
   writePrivate(cachePath, JSON.stringify(data));
   return data;
 }
+
+function layoutHasMod(node, modName) {
+  if (!node || typeof node !== 'object') return false;
+  if (Array.isArray(node)) return node.some(item => layoutHasMod(item, modName));
+  if (node.content && typeof node.content === 'object' && node.content.mod === modName) return true;
+  return Array.isArray(node.children) && node.children.some(child => layoutHasMod(child, modName));
+}
+
+function docsHasTerminal(node, terminalId) {
+  if (!node || typeof node !== 'object') return false;
+  if (Array.isArray(node)) return node.some(item => docsHasTerminal(item, terminalId));
+  if (node.content && typeof node.content === 'object' && node.content.terminal === terminalId) return true;
+  return Object.values(node).some(v => typeof v === 'object' && v !== null && docsHasTerminal(v, terminalId));
+}
+
+/**
+ * True when this process runs inside a Herdr Desktop pane whose active layout already embeds the native
+ * `teamproxy-hud` mod. Plain terminals (no HC_TERMINAL_ID, or an attached hc terminal with no Herdr desktop pane)
+ * return false so they keep their own terminal status-line table.
+ */
+export function herdrEmbeddedHudActive(env = process.env, modName = 'teamproxy-hud') {
+  const override = String(env.TEAMPROXY_HERDR_MOD ?? '').trim().toLowerCase();
+  if (override === '0' || override === 'false' || override === 'no' || override === 'off') return false;
+  if (override === '1' || override === 'true' || override === 'yes' || override === 'on') return true;
+  const me = env.HC_TERMINAL_ID;
+  if (!me) return false;
+  const home = env.HOME || homedir();
+  const appHome = env.HERDR_APP_HOME || join(home, '.config', 'herdr-app');
+  try {
+    statSync(join(appHome, 'mods', modName, 'main.js'));
+  } catch { return false; }
+  let layoutName = 'main';
+  try {
+    const shared = JSON.parse(readFileSync(join(appHome, 'shared.json'), 'utf8'));
+    if (typeof shared?.layout === 'string' && shared.layout) layoutName = shared.layout;
+  } catch { return false; }
+  if (layoutName.includes('/') || layoutName.includes('\\') || layoutName.includes('..')) return false;
+  let layoutDoc;
+  try {
+    layoutDoc = JSON.parse(readFileSync(join(appHome, 'layouts', `${layoutName}.json`), 'utf8'));
+  } catch { return false; }
+  if (!layoutHasMod(layoutDoc, modName)) return false;
+  const stateHome = env.XDG_STATE_HOME || join(home, '.local', 'state');
+  const session = env.HC_SESSION || 'default';
+  try {
+    const docs = JSON.parse(readFileSync(join(stateHome, 'herdr-core', session, 'docs.json'), 'utf8'));
+    return docsHasTerminal(docs, me);
+  } catch { return false; }
+}

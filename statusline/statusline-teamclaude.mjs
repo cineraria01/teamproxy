@@ -24,8 +24,9 @@ export async function statusLine(payload, env = process.env) {
     const parsed = JSON.parse(payload.toString() || '{}');
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) session = parsed;
   } catch { /* no session JSON */ }
-  // Under the account footer the footer already shows the table: no status read at all.
-  const data = env.TEAMCLAUDE_HUD ? null : await render.loadClaudeStatus({ env });
+  // Under the account footer (or embedded Herdr Desktop HUD mod) the footer already shows the table: no status read.
+  const hideTable = Boolean(env.TEAMCLAUDE_HUD) || Boolean(render.herdrEmbeddedHudActive?.(env));
+  const data = hideTable ? null : await render.loadClaudeStatus({ env });
   return render.claudeStatusText(session, data, { env });
 }
 

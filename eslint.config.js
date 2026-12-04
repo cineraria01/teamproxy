@@ -1,5 +1,8 @@
 export default [
   {
+    ignores: ['src/hud/herdr-mods/**'],
+  },
+  {
     languageOptions: {
       ecmaVersion: 2022,
       sourceType: 'module',

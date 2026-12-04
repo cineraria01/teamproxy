@@ -32,7 +32,7 @@ if [ -n "${HERDR_VERIFIED_TREE-}" ]; then
   echo "[herdr-verify] HERDR_VERIFIED_TREE does not match this tree, the work tree or the remote record — verifying"
 fi
 unset HERDR_VERIFIED_TREE
-clean=(env -u TEAMCLAUDE_SESSION_SUPERVISED -u TEAMCLAUDE_HUD -u TMUX -u TMUX_PANE
+clean=(env -u TEAMCLAUDE_SESSION_SUPERVISED -u TEAMCLAUDE_HUD -u TEAMAGY_AGY_BIN -u TMUX -u TMUX_PANE
   -u HERDR_VERIFIED_TREE -u HERDR_VERIFY_GATE -u HERDR_SPEC_VERIFY -u HERDR_VERIFY_PARTS)
 # …and any other HERDR_VERIFY_* / HERDR_SPEC_* control variable: the tests (child processes) never see one (same spec).
 while IFS= read -r v_; do clean+=(-u "$v_"); done < <(compgen -e | grep -E '^HERDR_(VERIFY|SPEC)_' || true)

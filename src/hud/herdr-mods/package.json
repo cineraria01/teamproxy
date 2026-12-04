@@ -1,0 +1,11 @@
+{
+  "name": "herdr-teamproxy-mods",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "TypeScript Herdr GPUI mods for TeamProxy coordinator HUD and embedded worker subpanel",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "node scripts/typecheck.mjs"
+  }
+}
