@@ -87,6 +87,17 @@ export function schtasks(args, run = spawnSync, encoding = 'utf8') {
   return { status: r.status, stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
 }
 
+/**
+ * The task exists and is not turned off (`schtasks /Change /TN <task> /Disable` sets the task's
+ * Settings/Enabled to false; `/Query` still succeeds for it). Read from the task XML, whatever the UI language.
+ */
+export function taskEnabled(task, run = spawnSync) {
+  const r = schtasks(['/Query', '/TN', task, '/XML'], run, 'buffer');
+  if (r.status !== 0) return false;
+  const settings = decodeSchtasksOutput(Buffer.from(r.stdout)).match(/<Settings>([\s\S]*?)<\/Settings>/)?.[1] ?? '';
+  return !/<Enabled>\s*false\s*<\/Enabled>/i.test(settings);
+}
+
 export function taskExists(task, run = spawnSync) {
   return schtasks(['/Query', '/TN', task], run).status === 0;
 }

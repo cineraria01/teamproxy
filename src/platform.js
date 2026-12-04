@@ -167,6 +167,8 @@ export function supervisorOf(pool, configPath) {
     stop: null,
     start: null,
     off: `launchctl bootout gui/${process.getuid?.()}/${label}`,
+    // bootout lasts until the next login (the plist loads again, RunAtLoad + KeepAlive); disable persists.
+    offForGood: `launchctl bootout gui/${process.getuid?.()}/${label} && launchctl disable gui/${process.getuid?.()}/${label}`,
     owns: pid => {
       const t = terminal();
       const root = Number(t?.pid);
@@ -275,11 +277,13 @@ export const serviceStart = WIN32 ? cli => win32.taskStart(cli) : (cli, configPa
 export function poolService(cli, configPath) {
   if (WIN32) {
     // shortcut: the install's config path (install-win.mjs); a config elsewhere is never the task's.
-    if (configPath !== join(homedir(), '.config', `${cli}.json`) || !win32.taskExists(cli)) return null;
+    // A turned-off task restarts nothing: that is what the `off` line below leaves.
+    if (configPath !== join(homedir(), '.config', `${cli}.json`) || !win32.taskEnabled(cli)) return null;
     return { label: `예약 작업 ${cli}`, off: `schtasks /Change /TN ${cli} /Disable` };
   }
   const s = supervisorOf(cli, configPath);
-  return s ? { label: s.label, off: s.off } : null;
+  // Client mode is for good: the off line must survive a login (systemd's `disable --now` already does).
+  return s ? { label: s.label, off: s.offForGood ?? s.off } : null;
 }
 
 /** `<pool> update`: macOS/Linux replace an npm-style install (src/update.js), Windows pulls its git clone. */
