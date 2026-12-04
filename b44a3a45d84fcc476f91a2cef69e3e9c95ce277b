@@ -1,0 +1,9 @@
+Lane: tp-remote-client-pools
+Coord: t14dd
+Worked-on: mini-m6-1 claude-opus-5-5/high
+Audit: 3 pass 높음 0 중간 0 낮음 1
+Merged-by: mini-m6-4
+Verified-on: mini-m6-4 (직접)
+Bounced: 0
+PR: #81
+Landed: 2026-12-04T21:10:53Z
