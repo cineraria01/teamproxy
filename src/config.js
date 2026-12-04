@@ -512,7 +512,7 @@ export function createDefaultConfig() {
         : provider === 'grok' ? 'https://cli-chat-proxy.grok.com'
           : provider === 'cursor' ? 'https://api2.cursor.sh'
             : 'https://api.anthropic.com',
-    switchThreshold: 0.98,
+    switchThreshold: 0.99,
     tokenRefreshIntervalMs: DEFAULT_TOKEN_REFRESH_INTERVAL_MS,
     // Max simultaneous in-flight requests per account before load spreads to the
     // next account (per-account `maxConcurrent` overrides this). All five pools

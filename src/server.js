@@ -6471,7 +6471,7 @@ function modelQuarantineRetryAfter(accounts, model) {
   return Math.max(1, Math.ceil((soonest - now) / 1000));
 }
 
-function computeRetryAfter(accounts, threshold = 0.98, model = null) {
+function computeRetryAfter(accounts, threshold = 0.99, model = null) {
   return fleetRecovery(accounts, threshold, model).retryAfter;
 }
 
@@ -6480,7 +6480,7 @@ function computeRetryAfter(accounts, threshold = 0.98, model = null) {
 // account whose KNOWN reset/throttle sets that wait, or null when the minimum
 // is the 60s quota-healthy fallback (or the fleet is empty), i.e. when the
 // wait is a guess rather than a reset the proxy can compare a budget against.
-function fleetRecovery(accounts, threshold = 0.98, model = null) {
+function fleetRecovery(accounts, threshold = 0.99, model = null) {
   const now = Date.now();
   const modelLabel = modelQuotaLabel(model);
   let soonest = Infinity;

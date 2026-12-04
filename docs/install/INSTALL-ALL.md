@@ -298,13 +298,13 @@ def patch(path, updates):
     d.update(updates); json.dump(d, open(p, 'w'), indent=2, ensure_ascii=False); os.chmod(p, 0o600)
     print(p, {k: d[k] for k in updates})
 patch('~/.config/teamclaude.json', {
-    'switchThreshold': 0.98,
+    'switchThreshold': 0.99,
     'rateLimitFailovers': 3,        # 429 때 계정 4개를 다 돌아본다(기본 1)
     'continuityMode': False,        # 제한 응답을 15분 내부 재시도하며 다른 세션까지 세우던 것 해제
     'launchModel': 'claude-fable-5-1[1m]',   # 새 claude 세션 기본 모델(없으면 sonnet 주입)
 })
 patch('~/.config/teamcodex.json', {
-    'switchThreshold': 0.98,
+    'switchThreshold': 0.99,
     'rateLimitFailovers': 3,        # Claude와 같은 요청별 계정 전환 범위
     'continuityMode': False,        # 제한 응답을 프록시 안에서 장시간 재시도하지 않음
     'modelFallbacks': {},            # 계정 전환 시 요청 모델을 바꾸지 않음

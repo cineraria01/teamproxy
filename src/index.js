@@ -1744,7 +1744,7 @@ async function proxyWorkerCommand() {
     process.exit(1);
   }
 
-  const threshold = config.switchThreshold || 0.98;
+  const threshold = config.switchThreshold || 0.99;
   // An explicit numeric `reevalIntervalMs: 0` (or any number <= 0) disables the
   // 5-minute periodic account re-switching. Require a finite number so a
   // malformed value (false, "", "abc", null, ...) falls back to the default
@@ -3356,7 +3356,7 @@ async function syncLaunchModel(config, claudeArgs, childEnv) {
     if (response.ok) status = await response.json();
   } catch {}
 
-  if (status && topTierUnavailable(status, config.switchThreshold ?? 0.98, requestedModel)) {
+  if (status && topTierUnavailable(status, config.switchThreshold ?? 0.99, requestedModel)) {
     const fallback = displayModel(chain[0]);
     setModelArg(claudeArgs, fallback);
     console.error(`[TeamClaude] ${requestedModel} quota unavailable; launching Claude Code as ${fallback}.`);

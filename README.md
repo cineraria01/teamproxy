@@ -386,7 +386,7 @@ Linux는 launchd 대신 `python3 scripts/install.py --service`가 Codex 풀용 �
   계정당 `quotaMaxAgeMs`에 한 번(실패 포함)이고, 창을 끝내 주지 않는 계정은 세 번 뒤 멈춘다(2026-11-11, 기계마다 Fable 값이
   달랐던 일). probe는 틀의 system 대신 Claude Code 첫 줄만 보낸다(입력 34토큰).
   `quotaMaxAgeMs`를 바꾸거나 끈 것은 `teamclaude restart`(또는 워커 교체) 뒤에 반영된다(`reload`·SIGHUP은 계정만 다시 읽는다).
-- 그 뒤로는 use-or-lose다. `switchThreshold`(기본 0.98) 아래인 계정 중 주간 한도가 가장 빨리 초기화되는 계정을 먼저 쓴다.
+- 그 뒤로는 use-or-lose다. `switchThreshold`(기본 0.99) 아래인 계정 중 주간 한도가 가장 빨리 초기화되는 계정을 먼저 쓴다.
   동률이면 세션 초기화가 빠른 쪽, 그다음 세션 사용률이 낮은 쪽이다. `priority`로 고정한 계정이 이보다 앞선다.
   같은 `priority` 값끼리는 이 자동 순서로 쓴다. 대시보드·`status`·폰 화면·하단 줄·상태줄은 모두 프록시가 실제로 고르는
   이 순서로 줄을 세우고(서버가 내려 주는 `order`로 정렬한다), 순번 배지는 값이 같은 계정에 같은 번호(`#1 #1 #1 #2 …`)를 준다.

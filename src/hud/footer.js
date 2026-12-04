@@ -77,7 +77,7 @@ function unusableReason(account, data, now) {
   if (account.usable !== false) return '';
   if (state === 'cool') return '모델 용량 대기 중';
   const q = account.quota || {};
-  const threshold = typeof data.switchThreshold === 'number' ? data.switchThreshold : 0.98;
+  const threshold = typeof data.switchThreshold === 'number' ? data.switchThreshold : 0.99;
   // The window that binds: the fullest one at the threshold.
   const windows = [[q.unified5h, q.unified5hReset], [q.unified7d, q.unified7dReset]]
     .filter(([used]) => typeof used === 'number' && used >= threshold).sort((a, b) => b[0] - a[0]);

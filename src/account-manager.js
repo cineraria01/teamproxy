@@ -217,7 +217,7 @@ function liveAccount(acct, index, maxConcurrentDefault) {
 }
 
 export class AccountManager {
-  constructor(accounts, switchThreshold = 0.98, reevalIntervalMs = 5 * 60 * 1000, maxConcurrentDefault = 3, overflowQueueMaxDepth = 256) {
+  constructor(accounts, switchThreshold = 0.99, reevalIntervalMs = 5 * 60 * 1000, maxConcurrentDefault = 3, overflowQueueMaxDepth = 256) {
     this.maxConcurrentDefault = coerceMaxConcurrent(maxConcurrentDefault, 3);
     // Hard cap on the overflow queue so a flood of concurrent requests can't grow
     // it (and the buffered bodies / sockets / timers it pins) without bound. Past

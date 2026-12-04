@@ -65,7 +65,7 @@ function accountGeneralQuotaBlocked(account, threshold) {
   return false;
 }
 
-export function isClaudeFleetExhausted(status, threshold = 0.98) {
+export function isClaudeFleetExhausted(status, threshold = 0.99) {
   const accounts = Array.isArray(status?.accounts)
     ? status.accounts.filter(account => account?.enabled !== false)
     : [];
@@ -778,7 +778,7 @@ async function superviseClaude({
           } catch {}
           fleetExhausted = isClaudeFleetExhausted(
             status,
-            config.switchThreshold ?? 0.98,
+            config.switchThreshold ?? 0.99,
           );
         }
         if (config.codexFallbackOnExhaustion === true
@@ -942,7 +942,7 @@ async function superviseClaude({
     } catch {}
 
     if (config.codexFallbackOnExhaustion === true
-        && isClaudeFleetExhausted(status, config.switchThreshold ?? 0.98)) {
+        && isClaudeFleetExhausted(status, config.switchThreshold ?? 0.99)) {
       const handoff = await writeHandoff({
         transcriptPath,
         sessionId,
