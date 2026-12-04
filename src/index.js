@@ -111,7 +111,7 @@ import {
   normalizeClientUrl, remoteUseCommand, startRemoteRelay, validToken,
 } from './remote-client.js';
 import {
-  agyStatusLine, hasProcessTools, monotonicDeadline, poolStatusLine, processStartToken, psStartTime, serviceLifecycle, serviceStart,
+  agyStatusLine, hasProcessTools, monotonicDeadline, poolService, poolStatusLine, processStartToken, psStartTime, serviceLifecycle, serviceStart,
   unverifiedServerHint, updateCommand,
 } from './platform.js';
 import { RESTART_TIMEOUT_MS, quiesce } from './update.js';
@@ -285,7 +285,9 @@ if (command !== 'help' && command !== '--help' && command !== '-h') {
 // (not Cursor: h2c), no local server is looked for or started; every command but help and `remote` goes to the
 // remote pool or is refused.
 const CURRENT_POOL = currentPoolKey(onDisk);
-const REMOTE_CLIENT = CLIENT_POOLS[CURRENT_POOL] ? clientOf(onDisk) : null;
+// The config must be this pool's (`remote use` saves the provider): `teamclaude codex …` reads the Claude config,
+// whose client is a Claude pool.
+const REMOTE_CLIENT = CLIENT_POOLS[CURRENT_POOL]?.provider === (onDisk?.provider ?? 'anthropic') ? clientOf(onDisk) : null;
 if (REMOTE_CLIENT && command !== 'remote' && !['help', '--help', '-h'].includes(command)) {
   // run exits with the CLI's code (or re-raises its signal); never fall through to the local commands below.
   if (command === 'run') await clientRunCommand(REMOTE_CLIENT, CURRENT_POOL);
@@ -3601,7 +3603,10 @@ async function relayedClientRun(client, pool) {
   return propagateChildExit(result);
 }
 
-/** spawn with the terminal; SIGINT/SIGTERM sent to this process go to the child. Resolves { status, signal } or { error }. */
+/**
+ * spawn with the terminal. SIGINT is only swallowed here (a terminal Ctrl-C reaches the child itself; passing it on
+ * would deliver it twice), SIGTERM/SIGHUP sent to this process go to the child. Resolves { status, signal } or { error }.
+ */
 function spawnForwardingSignals(bin, argv, env) {
   return new Promise(resolve => {
     let child;
@@ -3611,7 +3616,7 @@ function spawnForwardingSignals(bin, argv, env) {
       resolve({ error });
       return;
     }
-    const handlers = ['SIGINT', 'SIGTERM'].map(signal => [signal, () => child.kill(signal)]);
+    const handlers = [['SIGINT', () => {}], ...['SIGTERM', 'SIGHUP'].map(signal => [signal, () => child.kill(signal)])];
     for (const [signal, handler] of handlers) process.on(signal, handler);
     const done = result => {
       for (const [signal, handler] of handlers) process.off(signal, handler);
@@ -5532,8 +5537,17 @@ async function remoteCommand() {
       console.error(`${cli} remote use: 이 풀은 HTTP/2(h2c)라 tailscale serve로 원격 공유가 안 됩니다. 클라이언트 모드는 teamclaude·teamcodex·teamagy·teamgrok만 됩니다.`);
       return 1;
     }
+    const config = await loadConfig();
     return remoteUseCommand(args.slice(2), {
-      config: await loadConfig(), configPath: getConfigPath(), update: atomicConfigUpdate, pool,
+      config, configPath: getConfigPath(), update: atomicConfigUpdate, pool,
+      // A supervisor (launchd/systemd/Windows task) or a running server of this pool: client mode would strand it.
+      localServer: async () => {
+        const service = poolService(cli, resolve(getConfigPath()));
+        if (service) return service;
+        // Only a server of this config (its state file): another config's server may share the default port.
+        const running = config && await readServerState() ? await findRunningServer(config) : null;
+        return running ? { label: `서버(pid ${running.pid ?? '?'}, 포트 ${running.port})`, off: `${cli} stop` } : null;
+      },
     });
   }
   if (REMOTE_CLIENT) {

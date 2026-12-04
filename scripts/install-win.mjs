@@ -21,6 +21,7 @@ const src = file => import(pathToFileURL(join(ROOT, 'src', file)).href);
 const { POOLS, decodeSchtasksOutput, schtasks, taskExists, taskUser } = await src('win32.js');
 const { isOurStatusLine } = await src('hud/render.js');
 const { STATUSLINE_ASSETS } = await src('update.js');
+const { CLIENT_POOLS } = await src('remote-client.js');
 // Same default bundle as INSTALL-ALL (§1 teamcodex, §1-2 teamclaude); agy·grok·cursor are opt-in there too.
 const DEFAULT_POOLS = ['claude', 'codex'];
 const USAGE = 'Usage: node scripts\\install-win.mjs [--pools claude,codex,agy,grok,cursor|all] '
@@ -366,8 +367,9 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
         throw new Fail(`${config}을 JSON으로 읽지 못해 아무것도 바꾸지 않았습니다(${err.message}) — 메모장 등으로 BOM·깨진 곳을 고친 뒤 다시`);
       }
     }
-    // A teamclaude config in remote-pool client mode has no local server to run.
-    const client = pool === 'claude' && !remote && existing?.client;
+    // A config in remote-pool client mode (teamclaude/teamcodex/teamagy/teamgrok) has no local server to run:
+    // its `server` is refused, so a task would restart it every minute.
+    const client = Boolean(CLIENT_POOLS[pool]) && !remote && existing?.client;
     say(`${cli}: 래퍼 ${put(join(bin, `${cli}.cmd`), wrapperCmd(pool, ctx))}`);
 
     let port = POOLS[pool].port;
@@ -400,7 +402,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       continue;
     }
     if (client) {
-      notes.push(`${cli}: 설정이 원격 풀 모드(client)라 서버·작업을 만들지 않았습니다 — 로컬 풀로 바꾸려면 teamclaude remote use --off 뒤 다시`);
+      notes.push(`${cli}: 설정이 원격 풀 모드(client)라 서버·작업을 만들지 않았습니다 — 로컬 풀로 바꾸려면 ${cli} remote use --off 뒤 다시`);
       continue;
     }
     say(`${cli}: 서버 ${put(join(L.dir, `${cli}-server.cmd`), serverCmd(pool, ctx))}, 창 없이 ${put(join(L.dir, `${cli}-server.vbs`), serverVbs(pool, ctx))}`);

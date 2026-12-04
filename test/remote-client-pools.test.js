@@ -8,14 +8,15 @@ import http from 'node:http';
 import net from 'node:net';
 import { once } from 'node:events';
 import { execFile } from 'node:child_process';
-import { chmod, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { formatRemoteStatus, startRemoteRelay } from '../src/remote-client.js';
+import { formatRemoteStatus, remoteUseCommand, startRemoteRelay } from '../src/remote-client.js';
 import { CLOSED_PORT } from './helpers/ports.js';
 
 const index = fileURLToPath(new URL('../src/index.js', import.meta.url));
+const fakeSchtasks = fileURLToPath(new URL('./helpers/fake-schtasks.mjs', import.meta.url));
 const TOKEN = 'rt-pools-0123456789abcdefghijklmnopqrstuvwxyzAB';
 const WIN = process.platform === 'win32';
 const POOLS = {
@@ -196,6 +197,54 @@ for (const [pool, meta] of Object.entries(POOLS)) {
     }
   });
 }
+
+test('remote use refuses while a supervisor or server runs this pool (client mode would restart it forever); nothing saved', async () => {
+  const remote = await fakeRemote(statusFor('codex'));
+  const said = [];
+  let updated = false;
+  const code = await remoteUseCommand([remote.url], {
+    config: null, configPath: '/x/teamcodex.json', pool: 'codex', update: async () => { updated = true; },
+    out: l => said.push(l), err: l => said.push(l), stdin: null,
+    localServer: async () => ({ label: 'launchd com.example.teamcodex', off: 'launchctl bootout gui/501/com.example.teamcodex' }),
+  });
+  assert.equal(code, 1);
+  assert.equal(updated, false);
+  assert.match(said.join('\n'), /launchd com\.example\.teamcodex이\(가\) teamcodex 서버를 돌립니다[\s\S]*먼저 내리세요: launchctl bootout/);
+  assert.equal(remote.seen.length, 0, 'no token read, no remote call');
+  await remote.close();
+
+  // The real check (src/platform.js poolService) on the Windows branch: a teamcodex task for the default config.
+  const box = await sandbox('codex');
+  try {
+    const fake = join(box.home, 'schtasks');
+    await mkdir(join(fake, 'tasks'), { recursive: true });
+    await writeFile(join(fake, 'tasks', 'teamcodex.xml'), '');
+    const configPath = join(box.home, '.config', 'teamcodex.json');
+    const env = { ...box.env, TEAMCLAUDE_CONFIG: configPath, NODE_TEST_CONTEXT: process.env.NODE_TEST_CONTEXT,
+      TEAMPROXY_APP_PLATFORM: 'win32', TEAMPROXY_WIN_SCHTASKS: fakeSchtasks, FAKE_SCHTASKS_DIR: fake };
+    const r = await cli('codex', ['remote', 'use', 'https://pool.example.ts.net:8457'], env, TOKEN);
+    assert.equal(r.code, 1, r.stderr);
+    assert.match(r.stderr, /예약 작업 teamcodex이\(가\)[\s\S]*schtasks \/Change \/TN teamcodex \/Disable/);
+    await assert.rejects(readFile(configPath, 'utf8'));
+    noToken(r, 'supervised');
+  } finally {
+    await box.cleanup();
+  }
+});
+
+test('teamclaude codex … (the Claude config, whose client is a Claude pool) is not codex client mode', async () => {
+  const remote = await fakeRemote(statusFor('claude'));
+  const box = await sandbox('codex', { proxy: { port: CLOSED_PORT }, accounts: [], client: { url: remote.url, token: TOKEN } });
+  try {
+    const r = await cli('codex', ['status'], box.env);
+    assert.doesNotMatch(r.stdout, /원격 풀/);
+    assert.equal(remote.seen.length, 0);
+    noToken(r, 'claude config under codex');
+  } finally {
+    await remote.close();
+    await box.cleanup();
+  }
+});
 
 test('teambuild (Cursor): remote use is refused (h2c); remote status names :8460, never :undefined', async () => {
   const box = await sandbox('cursor');

@@ -140,7 +140,7 @@ export function supervisorOf(pool, configPath) {
     const unit = verb => ['systemctl', '--user', verb, pool];
     return {
       label: `systemd user unit ${pool}`, running, restart: unit('restart'), restartLabel: unit('restart').join(' '),
-      stop: unit('stop'), start: unit('start'),
+      stop: unit('stop'), start: unit('start'), off: `systemctl --user disable --now ${pool}`,
       // systemctl stop/restart reach only the unit's own processes, so a server started beside it is not its.
       owns: pid => {
         const main = Number(sh('systemctl', ['--user', 'show', '-p', 'MainPID', '--value', pool]).stdout.trim());
@@ -266,6 +266,21 @@ export const serviceStart = WIN32 ? cli => win32.taskStart(cli) : (cli, configPa
   if (s.start && !s.running) sh(s.start[0], s.start.slice(1));
   return true;
 };
+
+/**
+ * What keeps this pool's server up here, as { label, off } (`off` = the command that turns it off), or null.
+ * `remote use` refuses while one does: in client mode `server` is refused (exit 1), so launchd KeepAlive, a systemd
+ * unit or a Windows task (RestartOnFailure) would restart it forever. Only for the pool's default config, as supervisorOf.
+ */
+export function poolService(cli, configPath) {
+  if (WIN32) {
+    // shortcut: the install's config path (install-win.mjs); a config elsewhere is never the task's.
+    if (configPath !== join(homedir(), '.config', `${cli}.json`) || !win32.taskExists(cli)) return null;
+    return { label: `예약 작업 ${cli}`, off: `schtasks /Change /TN ${cli} /Disable` };
+  }
+  const s = supervisorOf(cli, configPath);
+  return s ? { label: s.label, off: s.off } : null;
+}
 
 /** `<pool> update`: macOS/Linux replace an npm-style install (src/update.js), Windows pulls its git clone. */
 export const updateCommand = WIN32 ? win32UpdateCommand : unixUpdateCommand;
