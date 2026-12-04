@@ -263,8 +263,20 @@ test('affinity: while the primary stays put, 100 requests move a pinned connecti
   assert.ok(seen.every(n => n === 'A'));
 });
 
-test('affinity: agy, grok and cursor keep their home (server-side session state per account)', async () => {
-  for (const provider of ['agy', 'grok', 'cursor']) {
+test('affinity: agy moves to a strictly ahead primary like Claude; grok and cursor keep their home', async () => {
+  const agy = new AccountManager([
+    { name: 'A', type: 'oauth', provider: 'agy', accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + 10 * H },
+    { name: 'B', type: 'oauth', provider: 'agy', accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + 10 * H },
+  ], 0.98, 0, 3);
+  agy.currentIndex = 1;
+  const agyKey = {};
+  assert.equal(await take(agy, agyKey), 'B', 'agy initial home');
+  agy.setPriority(agy.accounts[0], 0);
+  assert.equal(agy.currentIndex, 0, 'agy primary');
+  assert.equal(await take(agy, agyKey), 'A', 'agy: moves to strictly ahead primary');
+  assert.equal(agy._affinity.get(agyKey), agy.accounts[0], 'agy: home rewritten');
+
+  for (const provider of ['grok', 'cursor']) {
     const am = new AccountManager([
       { name: 'A', type: 'oauth', provider, accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + 10 * H },
       { name: 'B', type: 'oauth', provider, accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + 10 * H },

@@ -338,7 +338,8 @@ export class AccountManager {
     // current account then stays sticky and only changes when it becomes
     // unavailable (exhausted / throttled / error) or via per-request 429
     // failover — no timer-driven switching.
-    if (this.reevalIntervalMs > 0 && now - this.lastEvalAt >= this.reevalIntervalMs) {
+    if (this.reevalIntervalMs > 0 && now - this.lastEvalAt >= this.reevalIntervalMs
+        && !(current?.provider === 'agy' && agyModelGroup(model) === '3p')) {
       this.lastEvalAt = now;
       const best = this._selectBest(null, model);
       if (best && best.index !== this.currentIndex) {
@@ -538,9 +539,10 @@ export class AccountManager {
         // moves to it, once: the home becomes the primary, and the primary
         // itself changes only on re-evaluation, a preference change or a pick.
         // A tie, a full primary, one that cannot serve this model or is
-        // excluded keeps the home (cache locality). agy, grok and cursor never
-        // move: their accounts hold server-side session state.
-        const primary = ['agy', 'grok', 'cursor'].includes(a.provider) ? null
+        // excluded keeps the home (cache locality). grok and cursor never
+        // move: their accounts hold server-side session state. agy inference
+        // carries full contents/thoughtSignature and switches cleanly like Claude.
+        const primary = ['grok', 'cursor'].includes(a.provider) ? null
           : this.getActiveAccount(null, model);
         const ahead = primary && primary === this.manualAccount ? 'the manual account'
           : primary && this.selectionCompare(primary, a, model) < 0 ? 'ahead in the selection order' : null;
@@ -2469,7 +2471,7 @@ export class AccountManager {
   /**
    * Start-up (after the quota snapshot restore): the configured priority picks
    * the first account. A pool without the re-evaluation timer
-   * (`reevalIntervalMs <= 0`: agy, grok, cursor) would otherwise stay on
+   * (`reevalIntervalMs <= 0`: grok, cursor) would otherwise stay on
    * account 0, or the snapshot's account, until it became unusable. Moves only
    * when an available account has a strictly smaller priority VALUE than the
    * current one — never on the usage tiebreakers — so a restored primary and

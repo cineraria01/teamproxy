@@ -352,3 +352,48 @@ test('an AccountManager without any agyOAuth object still reaches the re-resolve
   await assert.rejects(manager._refreshAgy('r'), err => err.clientRejected === true);
   assert.equal(recoveries, 1);
 });
+
+test('agy overflow spill returns to the primary once a slot frees, and 3p never moves the gemini primary on reeval', async () => {
+  const manager = new AccountManager([agyAccount('a'), agyAccount('b')], 0.98, 5 * 60 * 1000, 1);
+  const [a, b] = manager.accounts;
+  manager.updateAgyQuota(a, summary({ gemini5h: 0.9, geminiWeekly: 0.9 }));
+  manager.updateAgyQuota(b, summary({ gemini5h: 0.9, geminiWeekly: 0.9 }));
+  // a's weekly resets sooner than b's → a is strictly ahead in selection order.
+  a.quota.unified7dReset = Date.now() + 24 * HOUR;
+  a.quota.agyGroups.gemini.weekly.reset = a.quota.unified7dReset;
+  b.quota.unified7dReset = Date.now() + 72 * HOUR;
+  b.quota.agyGroups.gemini.weekly.reset = b.quota.unified7dReset;
+  manager.currentIndex = a.index;
+
+  // Fill a's single slot so a new trajectory spills to b.
+  const hold = await manager.acquireAccount(null, 0, null, {}, 'gemini-4-neon-low');
+  assert.equal(hold, a);
+  const spilledKey = {};
+  const spilled = await manager.acquireAccount(null, 0, null, spilledKey, 'gemini-4-neon-low');
+  assert.equal(spilled, b, 'overflow spills to b while a is at cap');
+  manager.releaseAccount(spilled);
+  manager.releaseAccount(hold);
+
+  // Once a has a free slot again, the spilled trajectory moves back to a (Claude rule).
+  const returned = await manager.acquireAccount(null, 0, null, spilledKey, 'gemini-4-neon-low');
+  assert.equal(returned, a, 'spilled agy trajectory returns to primary a once a slot frees');
+  manager.releaseAccount(returned);
+
+  // A 3p request arriving after reevalIntervalMs must not flip the gemini currentIndex.
+  manager.lastEvalAt = 0;
+  b.quota.agyGroups['3p'].weekly.reset = Date.now() + 1 * HOUR;
+  a.quota.agyGroups['3p'].weekly.reset = Date.now() + 48 * HOUR;
+  const thirdParty = await manager.acquireAccount(null, 0, null, null, 'claude-opus-5-5-high');
+  assert.equal(thirdParty, a, '3p still uses current while available without clobbering gemini primary');
+  assert.equal(manager.currentIndex, a.index, 'gemini primary stayed on a');
+  manager.releaseAccount(thirdParty);
+
+  // When a's weekly reset is later than b's, a gemini reeval moves currentIndex to b.
+  a.quota.unified7dReset = Date.now() + 96 * HOUR;
+  a.quota.agyGroups.gemini.weekly.reset = a.quota.unified7dReset;
+  manager.lastEvalAt = 0;
+  const moved = await manager.acquireAccount(null, 0, null, spilledKey, 'gemini-4-neon-low');
+  assert.equal(moved, b, 'gemini reeval picks soonest-weekly-reset account and moves live trajectory');
+  assert.equal(manager.currentIndex, b.index);
+  manager.releaseAccount(moved);
+});

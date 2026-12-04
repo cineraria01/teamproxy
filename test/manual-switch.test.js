@@ -182,7 +182,7 @@ test('restart: the snapshot carries the pick and restores it; one that cannot se
   assert.equal(measured(3).exportManual(), null);
 });
 
-test('connection affinity: a live connection moves to the pick once (Claude); agy keeps its sessions', async () => {
+test('connection affinity: a live connection moves to the pick once (Claude, agy); grok keeps its sessions', async () => {
   const am = measured(3);
   const key = {};
   const first = await am.acquireAccount(null, 0, null, key); am.releaseAccount(first);
@@ -200,15 +200,23 @@ test('connection affinity: a live connection moves to the pick once (Claude); ag
   assert.equal(stays.name, 'a2');
   assert.equal(lines.filter(l => /Connection moved from "a0" to "a2"/.test(l)).length, 1, lines.join('\n'));
 
-  const agy = new AccountManager(makeAccounts(2, () => ({ provider: 'agy' })), 0.98, 0, 8);
+  const agy = new AccountManager(makeAccounts(2, () => ({ provider: 'agy' })), 0.98, 0, 20);
+  const agySession = {};
+  const agyHome = await agy.acquireAccount(null, 0, null, agySession); agy.releaseAccount(agyHome);
+  const agyOther = agy.accounts.find(a => a !== agyHome);
+  assert.equal(agy.useAccount(agyOther).ok, true);
+  const agyMoved = await agy.acquireAccount(null, 0, null, agySession); agy.releaseAccount(agyMoved);
+  assert.equal(agyMoved, agyOther, 'a live agy session moves to the manual pick like Claude');
+
+  const grok = new AccountManager(makeAccounts(2, () => ({ provider: 'grok' })), 0.98, 0, 8);
   const session = {};
-  const home = await agy.acquireAccount(null, 0, null, session); agy.releaseAccount(home);
-  const other = agy.accounts.find(a => a !== home);
-  assert.equal(agy.useAccount(other).ok, true);
-  const again = await agy.acquireAccount(null, 0, null, session); agy.releaseAccount(again);
-  assert.equal(again, home, 'a live agy session keeps its account');
-  const fresh = await agy.acquireAccount(null, 0, null, {}); agy.releaseAccount(fresh);
-  assert.equal(fresh, other, 'a new agy session goes to the pick');
+  const home = await grok.acquireAccount(null, 0, null, session); grok.releaseAccount(home);
+  const other = grok.accounts.find(a => a !== home);
+  assert.equal(grok.useAccount(other).ok, true);
+  const again = await grok.acquireAccount(null, 0, null, session); grok.releaseAccount(again);
+  assert.equal(again, home, 'a live grok session keeps its account');
+  const fresh = await grok.acquireAccount(null, 0, null, {}); grok.releaseAccount(fresh);
+  assert.equal(fresh, other, 'a new grok session goes to the pick');
 });
 
 test('codex (one account at a time): the pick is served once the previous account drains', async () => {

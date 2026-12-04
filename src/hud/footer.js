@@ -26,8 +26,9 @@ import {
 } from './render.js';
 
 const DEFAULT_PORTS = { claude: 3456, codex: 3457, agy: 3458, grok: 3459, cursor: 3460 };
-// agy, grok and cursor accounts hold server-side conversation state: the proxy never moves a live conversation.
-const STICKY_POOLS = new Set(['agy', 'grok', 'cursor']);
+// grok and cursor accounts hold server-side conversation state: the proxy never moves a live conversation.
+// agy follows Claude: a live conversation moves to the chosen account on its next request.
+const STICKY_POOLS = new Set(['grok', 'cursor']);
 const RESULT_MS = 10_000;
 const CONFIRM_MS = 10_000;
 // Herdr sizes panes in pixels: about 60 px of chrome plus 20 px a row (measured 2026-11-13).

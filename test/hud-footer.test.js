@@ -130,7 +130,7 @@ test('no 5-hour window on any account: no Ses column, so the row tail fits a pan
   }
 });
 
-test('기준 7: five pools, same keys; agy/grok/cursor say "새 대화부터"', async t => {
+test('기준 7: five pools, same keys; grok/cursor say "새 대화부터", claude/codex/agy say "다음 요청부터"', async t => {
   for (const pool of ['claude', 'codex', 'agy', 'grok', 'cursor']) {
     const status = { current: six(pool) };
     const { configPath, posts } = await fakeProxy(t, status);
@@ -140,7 +140,7 @@ test('기준 7: five pools, same keys; agy/grok/cursor say "새 대화부터"', 
     assert.deepEqual(posts.map(p => [p.path, p.body]), [['/teamproxy/accounts/1/use', { name: 'lt-1' }]], pool);
     assert.equal(posts[0].headers['x-api-key'], KEY);
     const line = screen().at(-1);
-    if (['agy', 'grok', 'cursor'].includes(pool)) assert.match(line, /✓ 이 계정 쓰기: lt-1 — 새 대화부터 lt-1/, pool);
+    if (['grok', 'cursor'].includes(pool)) assert.match(line, /✓ 이 계정 쓰기: lt-1 — 새 대화부터 lt-1/, pool);
     else assert.match(line, /✓ 이 계정 쓰기: lt-1 — 다음 요청부터 lt-1 \(처리 중인 요청은 lt-5에서 끝남\)/, pool);
     await footer.key('esc');
     await footer.key('0'); // no cursor needed: back to the automatic order for the whole pool

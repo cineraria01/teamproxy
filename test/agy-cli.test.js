@@ -72,6 +72,7 @@ test('agy mode has its own config file, port 3458, and state files', () => {
     assert.equal(config.provider, 'agy');
     assert.equal(config.proxy.port, 3458);
     assert.equal(config.upstream, 'https://daily-cloudcode-pa.googleapis.com');
+    assert.equal(config.maxConcurrentPerAccount, 20);
     assert.equal(config.continuityMode, false);
     assert.equal(config.activeWarmup, false);
 

@@ -1749,12 +1749,13 @@ async function proxyWorkerCommand() {
   // 5-minute periodic account re-switching. Require a finite number so a
   // malformed value (false, "", "abc", null, ...) falls back to the default
   // rather than silently disabling switching.
-  // agy keeps server-side state per account (trajectory ACLs, conversations),
-  // so its default never re-prioritizes on a timer: the account changes only
-  // when it cannot serve the request's quota group.
+  // grok and cursor keep server-side state per account, so their default never
+  // re-prioritizes on a timer. agy follows Claude's 5-minute use-or-lose
+  // re-evaluation (measured 2026-12-04: mid-conversation account switch passes
+  // thoughtSignature/trajectory cleanly).
   const reevalIntervalMs = Number.isFinite(config.reevalIntervalMs)
     ? config.reevalIntervalMs
-    : agyMode || grokMode || cursorMode ? 0 : 5 * 60 * 1000;
+    : grokMode || cursorMode ? 0 : 5 * 60 * 1000;
   // Default per-account concurrency cap (max simultaneous in-flight requests an
   // account handles before load spreads to the next account). A per-account
   // `maxConcurrent` overrides this. Must be a positive number, else default 3.
@@ -1807,7 +1808,7 @@ async function proxyWorkerCommand() {
     accountManager.restoreManual(quotaCache.manualAccount);
     console.log(`[TeamClaude] Restored quota snapshot for ${quotaCache.accounts.length} account(s)`);
   }
-  // Pools without the re-evaluation timer (agy, grok, cursor) never re-pick on
+  // Pools without the re-evaluation timer (grok, cursor) never re-pick on
   // their own: start on the configured priority account.
   accountManager.applyStartupPriority();
   const quotaSnapshot = () => ({
