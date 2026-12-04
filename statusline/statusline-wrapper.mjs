@@ -35,7 +35,7 @@ const base = dirname(self);
 
 function readConfig() {
   try {
-    const config = JSON.parse(readFileSync(join(base, 'teamclaude-statusline-config.json'), 'utf8'));
+    const config = JSON.parse(readFileSync(join(base, 'teamclaude-statusline-config.json'), 'utf8').replace(/^\uFEFF/, ''));
     return config && typeof config === 'object' && !Array.isArray(config) ? config : {};
   } catch {
     return {};

@@ -70,7 +70,7 @@ export function parseGrokAuthFile(raw, clientId = GROK_CLIENT_ID) {
   let data = raw;
   if (typeof raw === 'string' || Buffer.isBuffer(raw)) {
     // Fixed wording: a parse error message would quote the start of the file (a token).
-    try { data = JSON.parse(String(raw)); } catch { throw new Error('grok auth.json is not valid JSON'); }
+    try { data = JSON.parse(String(raw).replace(/^\uFEFF/, '')); } catch { throw new Error('grok auth.json is not valid JSON'); }
   }
   if (!data || typeof data !== 'object') throw new Error('grok auth.json is not a JSON object');
   const entries = Object.entries(data).filter(([, v]) => v && typeof v === 'object' && nonEmpty(v.key));

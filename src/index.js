@@ -262,11 +262,18 @@ if (DEDICATED_MODE && AGY_UNSUPPORTED_COMMANDS.has(command)) {
 let onDisk = null;
 if (command !== 'help' && command !== '--help' && command !== '-h') {
   let configExists = false;
+  let configLoadError = null;
   try {
     onDisk = await loadConfig();
     configExists = onDisk != null;
-  } catch {
+  } catch (err) {
+    configLoadError = err;
     configExists = true; // present but unreadable: never an agy config we can vouch for
+  }
+  if (configLoadError && DEDICATED_MODE) {
+    const own = POOL_LABELS[DEDICATED_MODE];
+    console.error(`[${own.tag}] Could not read ${getConfigPath()} (${configLoadError.message}) — refusing to use it.`);
+    process.exit(1);
   }
   if (poolConfigMismatch(onDisk?.provider, DEDICATED_MODE, configExists)) {
     const own = POOL_LABELS[DEDICATED_MODE];
@@ -654,7 +661,7 @@ async function superviseServerCommand() {
     try {
       const { mtimeMs } = statSync(configPath);
       if (mtimeMs !== remoteCache.mtimeMs) {
-        remoteCache = { mtimeMs, remote: JSON.parse(readFileSync(configPath, 'utf8')).remote };
+        remoteCache = { mtimeMs, remote: JSON.parse(readFileSync(configPath, 'utf8').replace(/^\uFEFF/, '')).remote };
       }
     } catch { /* unreadable mid-write: keep the last good settings */ }
     return remoteCache.remote;

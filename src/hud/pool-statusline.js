@@ -289,7 +289,8 @@ const withoutStatusLine = object => JSON.stringify({ ...object, statusLine: unde
  * `command` string replaced, or a `statusLine` member added first; every other byte stays. cursor-agent re-reads
  * the file before it rewrites it, so the member survives.
  */
-function cursorEdit(text, ours) {
+function cursorEdit(rawText, ours) {
+  const text = rawText.replace(/^\uFEFF/, '');
   let parsed;
   try { parsed = JSON.parse(text); } catch { return { skip: 'cursor cli-config.json is not valid JSON' }; }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { skip: 'cursor cli-config.json is not an object' };
@@ -322,7 +323,7 @@ function cursorEdit(text, ours) {
 
 export function readState(configPath) {
   try {
-    const state = JSON.parse(readFileSync(`${configPath}${STATE_SUFFIX}`, 'utf8'));
+    const state = JSON.parse(readFileSync(`${configPath}${STATE_SUFFIX}`, 'utf8').replace(/^\uFEFF/, ''));
     return state && typeof state === 'object' && !Array.isArray(state) ? state : null;
   } catch {
     return null;

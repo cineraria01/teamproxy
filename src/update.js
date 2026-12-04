@@ -552,7 +552,7 @@ function switchStatusLineCommand(dir, { dryRun, stamp }) {
   const path = join(dir, 'settings.json');
   const original = readText(path);
   let settings = null;
-  try { settings = original == null ? null : JSON.parse(original); } catch { return 'other'; }
+  try { settings = original == null ? null : JSON.parse(original.replace(/^\uFEFF/, '')); } catch { return 'other'; }
   const command = settings?.statusLine?.command;
   if (!command) return 'none';
   if (isOurStatusLine(command, dir, STATUSLINE_NODE)) return 'node';
@@ -758,7 +758,7 @@ function readText(path) {
 }
 
 function readJson(path) {
-  try { return JSON.parse(readFileSync(path, 'utf8')); } catch { return null; }
+  try { return JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, '')); } catch { return null; }
 }
 
 function realpathOrNull(p) {

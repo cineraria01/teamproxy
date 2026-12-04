@@ -74,7 +74,7 @@ function parseCodexTokens(raw) {
 
 export async function importCodexCredentials(filePath = '~/.codex/auth.json') {
   const resolvedPath = filePath.replace(/^~/, homedir());
-  const raw = JSON.parse(await readFile(resolvedPath, 'utf-8'));
+  const raw = JSON.parse((await readFile(resolvedPath, 'utf-8')).replace(/^\uFEFF/, ''));
   return parseCodexTokens(raw);
 }
 

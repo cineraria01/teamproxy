@@ -11,7 +11,7 @@ import http from 'node:http';
  */
 export async function importCredentials(filePath) {
   const resolvedPath = filePath.replace(/^~/, homedir());
-  const raw = JSON.parse(await readFile(resolvedPath, 'utf-8'));
+  const raw = JSON.parse((await readFile(resolvedPath, 'utf-8')).replace(/^\uFEFF/, ''));
 
   // Claude Code stores credentials nested under "claudeAiOauth"
   const data = raw.claudeAiOauth || raw;

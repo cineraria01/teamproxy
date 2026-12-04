@@ -242,7 +242,7 @@ export function cursorAuthFilePath(env = process.env, home = homedir(), platform
 export function parseCursorAuthFile(raw) {
   let data;
   // Fixed wording: a parse error message would quote the start of the file (a token).
-  try { data = JSON.parse(String(raw)); } catch { throw new Error('Cursor auth.json is not valid JSON'); }
+  try { data = JSON.parse(String(raw).replace(/^\uFEFF/, '')); } catch { throw new Error('Cursor auth.json is not valid JSON'); }
   if (!nonEmpty(data?.accessToken)) throw new Error('Cursor auth.json has no accessToken');
   return cursorCredentials(data.accessToken, data.refreshToken);
 }

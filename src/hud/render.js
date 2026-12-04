@@ -797,7 +797,7 @@ export function poolConfigPath(pool, env = process.env) {
 }
 
 export function readJson(path) {
-  return JSON.parse(readFileSync(path, 'utf8'));
+  return JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, ''));
 }
 
 /** Port and key of the local proxy in `config` (the key is sent, never shown). */
@@ -943,7 +943,7 @@ export function readOwnJson(path, maxAgeMs = Infinity) {
     const st = statSync(path);
     if (typeof process.getuid === 'function' && st.uid !== process.getuid()) return null;
     if (Date.now() - st.mtimeMs >= maxAgeMs) return null;
-    return JSON.parse(readFileSync(path, 'utf8'));
+    return JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, ''));
   } catch {
     return null;
   }
@@ -1007,9 +1007,11 @@ function runStatusJson(env) {
 /**
  * The Claude pool's status for the status line: the cache when fresh (TC_SL_CACHE_TTL, default 15 s), else the pool
  * Claude Code sends to when that is another machine's (remoteStatusUrl: read first, because a machine may keep an
- * empty local pool running beside it, 2026-11-30), else the running local proxy (+ plan profiles), else
- * `teamclaude status --json` (an older build, or a remote pool in client mode). A remote that does not answer falls
- * through to the local order. Returns the status, null (down or malformed) or 'missing' (no teamclaude).
+ * empty local pool running beside it, 2026-11-30), else the running local proxy (+ plan profiles), else the remote
+ * pool saved in `teamclaude.json` client mode (`client.url`/`client.token`, when Claude Code itself has no remote
+ * ANTHROPIC_BASE_URL — e.g. bare `claude` on Windows), else `teamclaude status --json` (an older build). A remote
+ * that does not answer falls through to the local order. Returns the status, null (down or malformed) or 'missing'
+ * (no teamclaude).
  */
 export async function loadClaudeStatus({ env = process.env, now = Date.now() } = {}) {
   const cachePath = statusCachePath(env);
@@ -1030,19 +1032,33 @@ export async function loadClaudeStatus({ env = process.env, now = Date.now() } =
       writePrivate(failedPath, JSON.stringify({ origin: remote.origin }));
     }
   }
+  let config = {};
   if (!data) {
     try {
-      let config = {};
       try { config = readJson(poolConfigPath('claude', env)); } catch { /* defaults */ }
       data = await addProfiles(await fetchStatus(config, 3456, { timeout: 3000 }), config, `${cachePath}.profiles`, { now });
     } catch {
       data = null;
     }
   }
+  if (!data && !remote) {
+    const client = config?.client;
+    const clientRemote = client && typeof client === 'object'
+      ? remoteStatusUrl({ ANTHROPIC_BASE_URL: client.url, ANTHROPIC_API_KEY: client.token })
+      : null;
+    if (clientRemote && readOwnJson(failedPath, ttlMs)?.origin !== clientRemote.origin) {
+      try {
+        data = { ...await fetchRemoteStatus(clientRemote, client.token), statusSource: null };
+      } catch {
+        data = null;
+        writePrivate(failedPath, JSON.stringify({ origin: clientRemote.origin }));
+      }
+    }
+  }
   if (!data) {
     const run = await runStatusJson(env);
     if (run.missing) return 'missing';
-    try { data = run.code === 0 ? fromRemote(JSON.parse(run.out)) : null; } catch { data = null; }
+    try { data = run.code === 0 ? fromRemote(JSON.parse(run.out.replace(/^\uFEFF/, ''))) : null; } catch { data = null; }
   }
   if (!validStatus(data)) return null;
   normalize(data);
@@ -1082,19 +1098,19 @@ export function herdrEmbeddedHudActive(env = process.env, modName = 'teamproxy-h
   } catch { return false; }
   let layoutName = 'main';
   try {
-    const shared = JSON.parse(readFileSync(join(appHome, 'shared.json'), 'utf8'));
+    const shared = readJson(join(appHome, 'shared.json'));
     if (typeof shared?.layout === 'string' && shared.layout) layoutName = shared.layout;
   } catch { return false; }
   if (layoutName.includes('/') || layoutName.includes('\\') || layoutName.includes('..')) return false;
   let layoutDoc;
   try {
-    layoutDoc = JSON.parse(readFileSync(join(appHome, 'layouts', `${layoutName}.json`), 'utf8'));
+    layoutDoc = readJson(join(appHome, 'layouts', `${layoutName}.json`));
   } catch { return false; }
   if (!layoutHasMod(layoutDoc, modName)) return false;
   const stateHome = env.XDG_STATE_HOME || join(home, '.local', 'state');
   const session = env.HC_SESSION || 'default';
   try {
-    const docs = JSON.parse(readFileSync(join(stateHome, 'herdr-core', session, 'docs.json'), 'utf8'));
+    const docs = readJson(join(stateHome, 'herdr-core', session, 'docs.json'));
     return docsHasTerminal(docs, me);
   } catch { return false; }
 }

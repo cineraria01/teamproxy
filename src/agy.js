@@ -46,9 +46,9 @@ const NETWORK_TIMEOUT_MS = 30_000;
  */
 export function parseAgyStoredLogin(raw) {
   if (raw && typeof raw === 'object' && !Buffer.isBuffer(raw)) return raw;
-  let text = String(raw ?? '').trim();
+  let text = String(raw ?? '').replace(/^\uFEFF/, '').trim();
   if (text.startsWith(KEYRING_PREFIX)) {
-    text = Buffer.from(text.slice(KEYRING_PREFIX.length), 'base64').toString('utf8');
+    text = Buffer.from(text.slice(KEYRING_PREFIX.length), 'base64').toString('utf8').replace(/^\uFEFF/, '');
   }
   return JSON.parse(text);
 }

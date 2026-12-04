@@ -170,5 +170,5 @@ export async function updateClone({ root, ref = 'main', dryRun = false, restart 
 }
 
 function readJson(path) {
-  try { return JSON.parse(readFileSync(path, 'utf8')); } catch { return null; }
+  try { return JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, '')); } catch { return null; }
 }

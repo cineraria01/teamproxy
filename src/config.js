@@ -12,6 +12,14 @@ const DEFAULT_TOKEN_REFRESH_INTERVAL_MS = 300_000;
 const MIN_TOKEN_REFRESH_INTERVAL_MS = 60_000;
 const DEFAULT_CONTINUITY_MAX_WAIT_MS = 15 * 60 * 1000;
 
+function stripUtf8Bom(text) {
+  return String(text).replace(/^\uFEFF/, '');
+}
+
+export function parseJsonText(text) {
+  return JSON.parse(stripUtf8Bom(text));
+}
+
 export function normalizeTokenRefreshIntervalMs(value) {
   if (!Number.isFinite(value)) return DEFAULT_TOKEN_REFRESH_INTERVAL_MS;
   if (value <= 0) return 0;
@@ -124,7 +132,7 @@ async function readConfigLockClaims(queuePath) {
     const claimPath = join(queuePath, name);
     try {
       claims.push({
-        ...JSON.parse(await readFile(claimPath, 'utf8')),
+        ...parseJsonText(await readFile(claimPath, 'utf8')),
         name,
         path: claimPath,
       });
@@ -239,7 +247,7 @@ async function withConfigLock(operation) {
 
         let current = null;
         try {
-          current = JSON.parse(await readFile(lockPath, 'utf8'));
+          current = parseJsonText(await readFile(lockPath, 'utf8'));
         } catch (readErr) {
           if (readErr.code === 'ENOENT') continue;
         }
@@ -258,7 +266,7 @@ async function withConfigLock(operation) {
       return await operation();
     } finally {
       try {
-        const current = JSON.parse(await readFile(lockPath, 'utf8'));
+        const current = parseJsonText(await readFile(lockPath, 'utf8'));
         if (current.pid === process.pid && current.nonce === nonce) {
           await rm(lockPath, { force: true });
         }
@@ -338,7 +346,7 @@ export async function writeServerState(state) {
 
 export async function readServerState() {
   try {
-    return JSON.parse(await readFile(getServerStatePath(), 'utf-8'));
+    return parseJsonText(await readFile(getServerStatePath(), 'utf-8'));
   } catch {
     return null; // missing or unreadable → treat as "no recorded server"
   }
@@ -434,7 +442,7 @@ export function teeConsoleToEventLog(role, { path = getEventLogPath(), maxBytes 
 
 export async function readQuotaCache() {
   try {
-    return JSON.parse(await readFile(getQuotaCachePath(), 'utf-8'));
+    return parseJsonText(await readFile(getQuotaCachePath(), 'utf-8'));
   } catch {
     return null; // missing or unreadable → start unmeasured, exactly as before
   }
@@ -592,7 +600,7 @@ export function createDefaultConfig() {
 export async function loadConfig() {
   const path = getConfigPath();
   try {
-    return JSON.parse(await readFile(path, 'utf-8'));
+    return parseJsonText(await readFile(path, 'utf-8'));
   } catch (err) {
     if (err.code === 'ENOENT') return null;
     throw err;

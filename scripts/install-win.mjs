@@ -238,7 +238,7 @@ export function installClaudeStatusLine({ root, dir, node, dryRun = false, when,
   if (/^[0-9a-f]{40}$/.test(sha) && !fromTree && shaOld !== `${sha}\n` && !dryRun) writeFileSync(shaPath, `${sha}\n`);
 
   let config = {};
-  try { config = JSON.parse(readFileSync(configPath, 'utf8')); } catch { config = {}; }
+  try { config = JSON.parse(readFileSync(configPath, 'utf8').replace(/^\uFEFF/, '')); } catch { config = {}; }
   if (!config || typeof config !== 'object' || Array.isArray(config)) config = {};
   const loaded = JSON.stringify(config);
   const previous = settings.statusLine;
@@ -361,7 +361,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     let existing = null;
     if (existsSync(config)) {
       try {
-        existing = JSON.parse(readFileSync(config, 'utf8'));
+        existing = JSON.parse(readFileSync(config, 'utf8').replace(/^\uFEFF/, ''));
       } catch (err) {
         throw new Fail(`${config}을 JSON으로 읽지 못해 아무것도 바꾸지 않았습니다(${err.message}) — 메모장 등으로 BOM·깨진 곳을 고친 뒤 다시`);
       }

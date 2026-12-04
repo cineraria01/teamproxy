@@ -403,7 +403,7 @@ export async function loadPoolConfig(pool: PoolId): Promise<PoolConfig | null> {
     const raw = await readTextFile(path);
     if (raw == null) continue;
     try {
-      const parsed = JSON.parse(raw) as {
+      const parsed = JSON.parse(raw.replace(/^\uFEFF/, "")) as {
         proxy?: { port?: number; apiKey?: string };
         client?: { url?: string; token?: string };
       };

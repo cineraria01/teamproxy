@@ -326,7 +326,7 @@ async function loadPoolConfig(pool) {
     const raw = await readTextFile(path);
     if (raw == null) continue;
     try {
-      const parsed = JSON.parse(raw);
+      const parsed = JSON.parse(raw.replace(/^\uFEFF/, ""));
       const port = typeof parsed.proxy?.port === "number" && parsed.proxy.port > 0 ? parsed.proxy.port : meta.defaultPort;
       const apiKey = typeof parsed.proxy?.apiKey === "string" && parsed.proxy.apiKey.length > 0 ? parsed.proxy.apiKey : null;
       const remoteClient = Boolean(parsed.client?.url && parsed.client?.token);

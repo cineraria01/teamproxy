@@ -113,7 +113,7 @@ export async function approveClaudeApiKey(key, given) {
   }
   let config = {};
   if (raw != null && raw.trim()) {
-    try { config = JSON.parse(raw); } catch { return { error: 'JSON이 아님' }; }
+    try { config = JSON.parse(raw.replace(/^\uFEFF/, '')); } catch { return { error: 'JSON이 아님' }; }
     if (!config || typeof config !== 'object' || Array.isArray(config)) return { error: 'JSON 객체가 아님' };
   }
   const tail = key.slice(-20);
