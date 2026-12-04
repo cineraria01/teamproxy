@@ -421,7 +421,9 @@ export async function clientCommand(command, argvIn, client, { out = console.log
 }
 
 /** `<pool> remote use <URL> [--token-file PATH] [--no-check]` · `remote use --off` · `remote use`. */
-export async function remoteUseCommand(argv, { config, configPath, update, out = console.log, err = console.error, stdin, fetchImpl, pool = 'claude' } = {}) {
+export async function remoteUseCommand(argv, {
+  config, configPath, update, out = console.log, err = console.error, stdin, fetchImpl, pool = 'claude', localServer = async () => null,
+} = {}) {
   const meta = poolMeta(pool);
   const { cli, port } = meta;
   const current = clientOf(config);
@@ -453,6 +455,13 @@ export async function remoteUseCommand(argv, { config, configPath, update, out =
   const accounts = Array.isArray(config?.accounts) ? config.accounts.length : 0;
   if (accounts > 0) {
     err(`${configPath}에 로컬 계정 ${accounts}개가 있습니다 — 이 기계는 자기 풀을 씁니다. 클라이언트 모드는 계정 없는 설정에서만 켭니다.`);
+    return 1;
+  }
+  // In client mode `server` is refused, so a supervisor would restart it forever, and stop/restart are refused too.
+  const server = await localServer();
+  if (server) {
+    err(`이 기계에서 ${server.label}이(가) ${cli} 서버를 돌립니다 — 클라이언트 모드에서는 서버가 거절되어 끝없이 다시 뜹니다. 저장하지 않았습니다.`);
+    err(`  먼저 내리세요: ${server.off}   그다음 다시 ${cli} remote use <주소>`);
     return 1;
   }
   let token;

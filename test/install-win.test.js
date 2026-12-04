@@ -218,6 +218,16 @@ test('an unreadable config stops before writing anything; a client-mode teamclau
   assert.ok(!existsSync(join(t.fake, 'tasks', 'teamclaude.xml')));
   assert.match(r.out, /원격 풀 모드\(client\)라 서버·작업을 만들지 않았습니다/);
   assert.equal(readFileSync(configOf('claude'), 'utf8'), client);
+
+  // teamcodex/teamagy/teamgrok client mode too: their `server` is refused, a task would restart it every minute.
+  const codexClient = `${JSON.stringify({ provider: 'codex', client: { url: 'https://pool.example.ts.net:8457', token: 'x'.repeat(30) }, accounts: [] })}\n`;
+  writeFileSync(configOf('codex'), codexClient);
+  const codex = await install(['--pools', 'codex', '--no-start']);
+  assert.equal(codex.code, 0, codex.out);
+  assert.ok(existsSync(join(t.bin, 'teamcodex.cmd')));
+  assert.ok(!existsSync(join(t.fake, 'tasks', 'teamcodex.xml')));
+  assert.match(codex.out, /teamcodex: 설정이 원격 풀 모드\(client\)라 서버·작업을 만들지 않았습니다 — 로컬 풀로 바꾸려면 teamcodex remote use --off/);
+  assert.equal(readFileSync(configOf('codex'), 'utf8'), codexClient);
 });
 
 test('a Windows that refuses RestartOnFailure 9999 gets 255, and a rerun keeps it (no re-create)', async () => {
