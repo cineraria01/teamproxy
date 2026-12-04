@@ -7,6 +7,15 @@
 # Tests run without the variables a teamclaude session hands down (run-env/run-recovery fail under them) and without
 # the landing tool's own HERDR_* control variables.
 set -euo pipefail
+# Toolchain key mode (herdr-tools docs/hc-lane/merger-spec-verify.md):
+# Prints the verifier's Node/Python/OS/arch key as one whitespace-free line and exits 0 (no git/subdirs).
+if [ -n "${HERDR_VERIFY_KEY-}" ]; then
+  n_=$(node -v) || exit 1
+  p_=$(python3 -c 'import platform; print(platform.python_version())') || exit 1
+  u_=$(uname -s)/$(uname -m) || exit 1
+  printf 'node%s/py%s/%s\n' "$n_" "$p_" "$u_"
+  exit 0
+fi
 cd "$(git rev-parse --show-toplevel)"
 # Speculative-verify record (herdr-tools docs/hc-lane/merger-spec-verify.md): `hc-lane land` hands down
 # HERDR_VERIFIED_TREE=<tree> only when origin has refs/herdr/verified/<tree> for this same script blob.
