@@ -10,7 +10,7 @@ good it otherwise is.
 1. **Zero runtime dependencies.** Node built-in modules only. Nothing goes into `dependencies`.
    This is an advertised property of the project: the proxy handles your credentials, so the supply
    chain surface is kept at zero on purpose.
-2. **ES modules, Node 20.19+** (`engines` in package.json; CI runs that floor next to Node 24). The package is `"type": "module"`.
+2. **ES modules, Node 26+** (`engines` in package.json; proxy server and installers require Node 26, CI runs Node 26). The package is `"type": "module"`.
 3. **ESLint globals are explicitly enumerated** in `eslint.config.js`. If you use a global that is not
    listed there (a timer, `crypto`, `TextEncoder`, …), add it to the `globals` map or `no-undef` fails.
 

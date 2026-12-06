@@ -28,7 +28,16 @@ entry.write_text('unused test entry')
         npm.chmod(0o755)
         for name in ('node', 'git', 'systemctl', 'loginctl'):
             tool = fakebin / name
-            tool.write_text(f'#!{sys.executable}\n' + '''
+            if name == 'node':
+                tool.write_text(f'#!{sys.executable}\n' + '''
+import json, os, sys
+if sys.argv[1:] == ['-v']:
+    print('v26.13.0')
+    sys.exit(0)
+print(json.dumps({'argv': sys.argv[1:], 'provider': os.environ.get('TEAMCLAUDE_PROVIDER'), 'config': os.environ.get('TEAMCLAUDE_CONFIG'), 'locale': os.environ.get('LC_ALL')}))
+''')
+            else:
+                tool.write_text(f'#!{sys.executable}\n' + '''
 import json, os, sys
 print(json.dumps({'argv': sys.argv[1:], 'provider': os.environ.get('TEAMCLAUDE_PROVIDER'), 'config': os.environ.get('TEAMCLAUDE_CONFIG'), 'locale': os.environ.get('LC_ALL')}))
 ''')

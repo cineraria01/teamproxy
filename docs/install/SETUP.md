@@ -3,7 +3,7 @@
 인자 없이(또는 Codex 옵션만 붙여) 실행하는 `teamcodex`가 실행기와 상태줄입니다. OAuth 로그인과 계정 자동 전환은
 이 저장소(`cineraria01/teamproxy`)의 프록시가 담당합니다. 업스트림(`sangrokjung/teamclaude`)에서는 설치하지 않습니다.
 이 안내는 이 포크의 `main` 브랜치를 설치합니다.
-Node.js 20.19 이상과 npm, Python 3.9 이상, 공식 `codex` 명령이 먼저 설치되어 있어야 합니다.
+Node.js 26 이상(프록시 서버·설치기 모두 Node 26 필요)과 npm, Python 3.9 이상, 공식 `codex` 명령이 먼저 설치되어 있어야 합니다.
 
 이미 `teamcodex status`가 정상이고 설정이 `~/.config/teamcodex.json`에 있다면
 이 단계는 건너뛰고 [실행기 설치](HUD.md#사용)로 돌아가세요.

@@ -70,10 +70,10 @@ test('docs/README.md lists every runbook and install guide', () => {
 const usageGuides = () => ['README.md', 'CONTRIBUTING.md', 'AGENTS.md', ...tracked('docs/install')]
   .filter(path => path.endsWith('.md'));
 
-test('usage guides state the Node floor package.json enforces (20.19), not Node 18', () => {
-  assert.equal(JSON.parse(read('package.json')).engines.node, '>=20.19.0');
+test('usage guides state the Node floor package.json enforces (26), not Node 18 or 20.19', () => {
+  assert.equal(JSON.parse(read('package.json')).engines.node, '>=26');
   for (const path of usageGuides()) {
-    assert.doesNotMatch(read(path), /Node(\.js)? 18\b/, `${path} still says Node 18`);
+    assert.doesNotMatch(read(path), /Node(\.js)? (18|20\.19)\b/, `${path} still says Node 18 or 20.19`);
   }
 });
 

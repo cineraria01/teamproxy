@@ -26,11 +26,11 @@ GitHub `cineraria01` 계정의 포크에서만 가져온다.** `sangrokjung/team
 ## 0. 전제 조건 확인
 
 macOS 기준(Homebrew). Linux면 §4의 launchd 대신 `python3 scripts/install.py --service`(systemd)와
-`docs/install/HUD.md`의 Linux 절을 따른다.
+`docs/install/HUD.md`의 Linux 절을 따른다. **프록시 서버와 설치기는 Node 26 필요**(26 미만이면 시작 단계에서 거절; `status`·`accounts` 같은 클라이언트 조회 명령은 유지).
 
 ```sh
 brew install node git python3   # 없는 것만
-node -v; npm -v; git --version; python3 --version   # node 20.19+, python 3.9+
+node -v; npm -v; git --version; python3 --version   # node 26+, python 3.9+
 command -v hc                   # Herdr core: §4 상시 실행·하단 줄에 쓴다(2026-11-13 tmux 제거)
 command -v claude; command -v codex   # Claude Code·Codex CLI가 먼저 설치돼 있어야 한다
 command -v agy                        # teamagy를 쓸 때만: Antigravity CLI, agy에서 한 번 로그인해 둔다
@@ -707,7 +707,7 @@ teamclaude remote use --off    # 끄기 = 되돌리기 (설정의 client 칸을 
 
 Windows 쪽은 따로 된 파일에만 있다: 래퍼 틀 `scripts/win32/teamclaude.cmd`, 진입점 `src/teamclaude-win32.js`, Windows 동작
 `src/win32.js`(공통 코드는 `src/platform.js` 한 곳에서 고른다). 맥·리눅스 sh 래퍼(§1-2)와 그 경로는 이 파일들을 쓰지 않는다.
-관리자 권한·PowerShell 실행 정책 변경이 필요 없다. Node 20.19+(`node`가 PATH에)와 Claude Code 네이티브 설치
+관리자 권한·PowerShell 실행 정책 변경이 필요 없다. Node 26+(`node`가 PATH에)와 Claude Code 네이티브 설치
 (`%USERPROFILE%\.local\bin\claude.exe`)가 있어야 한다.
 
 ```powershell

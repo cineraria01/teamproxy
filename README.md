@@ -8,7 +8,7 @@ Claude Code, Codex CLI, Antigravity CLI(`agy`), Grok Build CLI(`grok`), Cursor C
 다섯 프록시는 한 저장소의 같은 코드로 돌고, 설정·포트·설치본·래퍼·서버는 풀마다 따로 둔다.
 한 계정이 5시간·주간 한도에 가까워지면 다음 요청부터 다른 계정으로 넘긴다. CLI는 주소 하나에만 붙어 있으면 된다.
 
-- 런타임 의존성 0(Node.js 20.19+ 내장 모듈만). 빌드 단계 없음.
+- 런타임 의존성 0(Node.js 26+ 내장 모듈만). 빌드 단계 없음.
 - 다섯 명령 `teamclaude` · `teamcodex` · `teamagy` · `teamgrok` · `teambuild`. 인자 없이 치면 CLI 아래에 계정별 사용량 하단 줄이 붙는다.
   `teambuild`는 Cursor 풀이다(2026-12-03 Cursor가 Grok Build로 이름을 바꿔 `teamcursor`에서 개명, 옛 이름은 별칭으로 남음, 옮기기는
   `node scripts/rename-cursor-pool.mjs`). xAI SuperGrok 계정의 `teamgrok`과는 계정도 서버도 다른 풀이다.
@@ -67,7 +67,7 @@ Claude Code, Codex CLI, Antigravity CLI(`agy`), Grok Build CLI(`grok`), Cursor C
 손으로 할 때의 흐름은 이렇다(세부는 INSTALL-ALL의 각 절).
 
 ```sh
-brew install node git python3             # macOS. node 20.19+, python 3.9+, claude·codex(·agy) CLI와 Herdr core(hc)는 미리 설치
+brew install node git python3             # macOS. node 26+, python 3.9+, claude·codex(·agy) CLI와 Herdr core(hc)는 미리 설치
 git clone https://github.com/cineraria01/teamproxy.git ~/src/teamproxy
 cd ~/src/teamproxy
 python3 scripts/install.py                # Codex 풀 설치본 + ~/.local/bin/teamcodex  (INSTALL-ALL §1)
@@ -528,7 +528,7 @@ bash .claude/herdr-verify.sh                           # 착지 검사(hc-lane l
 지킬 것:
 
 - 런타임 의존성 0. `dependencies`에 아무것도 넣지 않는다.
-- ES 모듈, Node 20.19+(`engines`, CI가 하한 판도 돌린다). 새 전역(타이머, `crypto` 같은 Web API)을 쓰면 `eslint.config.js`의 `globals`에 더한다.
+- ES 모듈, Node 26+(`engines`, 프록시 서버와 설치기는 26 미만에서 거절). 새 전역(타이머, `crypto` 같은 Web API)을 쓰면 `eslint.config.js`의 `globals`에 더한다.
 - 설정 파일은 서버, 대시보드, 외부 CLI가 함께 쓴다. 쓰기 전에 항상 디스크를 다시 읽고(`atomicConfigUpdate`),
   계정은 `accountUuid` 다음 `name`으로 맞춘다. 자세한 규칙은 `CLAUDE.md`.
 - 문서 예시에 계정 주소, 토큰, 프록시 키를 넣지 않는다.

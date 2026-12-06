@@ -1,10 +1,13 @@
 import os
+import re
 import shlex
 import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import Final
+from typing import Final, Optional
+
+MIN_NODE_MAJOR: Final = 26
 
 # Owner fork only (never the sangrokjung/jung-wan-kim/karpeleslab originals): the fork's
 # default branch carries every local fix, so install its tip rather than a pinned commit.
@@ -54,6 +57,33 @@ esac
 '''
 
 
+def parse_node_major(version: str) -> Optional[int]:
+    match = re.match(r'^v?(\d+)(?:\.|-|$)', version.strip())
+    return int(match.group(1)) if match else None
+
+
+def node_version_error(version: str) -> Optional[str]:
+    major = parse_node_major(version)
+    if major is not None and major >= MIN_NODE_MAJOR:
+        return None
+    raw = version.strip()
+    shown = (raw if raw.startswith('v') else f'v{raw}') if raw else 'unknown'
+    return (
+        f'Node {MIN_NODE_MAJOR}+ required (current: {shown}) — install Node {MIN_NODE_MAJOR} '
+        f'on this machine and point the wrapper at it. / '
+        f'Node {MIN_NODE_MAJOR} 이상이 필요합니다(현재: {shown}) — 이 기계에 Node {MIN_NODE_MAJOR}을 깔고 '
+        f'래퍼가 그 node를 가리키게 하세요.'
+    )
+
+
+def check_node_version(node_bin: str) -> None:
+    probe = subprocess.run([node_bin, '-v'], capture_output=True, text=True, check=False)
+    version = probe.stdout.strip() if probe.returncode == 0 else ''
+    error = node_version_error(version)
+    if error:
+        raise SystemExit(error)
+
+
 def install_proxy(prefix: Path) -> Path:
     existing = shutil.which('teamcodex')
     if existing:
@@ -65,6 +95,7 @@ def install_proxy(prefix: Path) -> Path:
     for dependency in ('npm', 'node', 'git'):
         if not shutil.which(dependency):
             raise SystemExit(f'Install {dependency} first, then rerun python3 install.py.')
+    check_node_version(shutil.which('node'))
     npm_prefix = prefix / 'share/teamcodex-global'
     subprocess.run(['npm', 'install', '--global', '--prefix', str(npm_prefix),
                     '--ignore-scripts', UPSTREAM], check=True)

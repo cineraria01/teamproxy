@@ -9,7 +9,7 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { assertSafeProxyConfig, loadOrCreateConfig, loadConfig, atomicConfigUpdate, getConfigPath, getServerStatePath, writeServerState, readServerState, clearServerState, readQuotaCache, writeQuotaCache, writeQuotaCacheSync, removeQuotaTempFilesSync, normalizeTokenRefreshIntervalMs, applyOAuthTokens, createTokenRefreshPersister, findConfigAccount, planOAuthImport, storedCredentialMatches, syncAccountsFromDisk, teeConsoleToEventLog } from './config.js';
+import { assertSafeProxyConfig, nodeVersionError, loadOrCreateConfig, loadConfig, atomicConfigUpdate, getConfigPath, getServerStatePath, writeServerState, readServerState, clearServerState, readQuotaCache, writeQuotaCache, writeQuotaCacheSync, removeQuotaTempFilesSync, normalizeTokenRefreshIntervalMs, applyOAuthTokens, createTokenRefreshPersister, findConfigAccount, planOAuthImport, storedCredentialMatches, syncAccountsFromDisk, teeConsoleToEventLog } from './config.js';
 import { AccountManager } from './account-manager.js';
 import { createProxyServer, isOriginFormTarget, keyMatches } from './server.js';
 import { applyLocalByokKey, applyRemoteByokKey, matchByokSurface, normalizeByokConfig } from './byok.js';
@@ -429,7 +429,15 @@ switch (command) {
 
 // ── server ──────────────────────────────────────────────────
 
+function assertSupportedServerNode(config = onDisk) {
+  const err = nodeVersionError();
+  if (!err) return;
+  console.error(`[${cliName(config)}] ${err}`);
+  process.exit(1);
+}
+
 async function serverCommand() {
+  assertSupportedServerNode();
   if (process.env[SUPERVISED_WORKER_ENV] === '1') {
     await proxyWorkerCommand();
     return;
@@ -2686,6 +2694,7 @@ async function stopCommand() {
 async function restartCommand() {
   if (refuseSelfDisruptiveLifecycleCommand('restart')) return;
   await exitThroughService('restart');
+  assertSupportedServerNode();
   const r = await stopRunningServer();
   if (r.stopped) {
     console.log(`Stopped previous server (pid ${r.pid}).`);

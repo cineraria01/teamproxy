@@ -22,6 +22,7 @@ const { POOLS, decodeSchtasksOutput, schtasks, taskExists, taskUser } = await sr
 const { isOurStatusLine } = await src('hud/render.js');
 const { STATUSLINE_ASSETS } = await src('update.js');
 const { CLIENT_POOLS } = await src('remote-client.js');
+const { nodeVersionError, runtimeNodeVersion } = await src('config.js');
 // Same default bundle as INSTALL-ALL (§1 teamcodex, §1-2 teamclaude); agy·grok·cursor are opt-in there too.
 const DEFAULT_POOLS = ['claude', 'codex'];
 const USAGE = 'Usage: node scripts\\install-win.mjs [--pools claude,codex,agy,grok,cursor|all] '
@@ -327,6 +328,8 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     return 2;
   }
   const opts = parseArgs(argv);
+  const nodeErr = nodeVersionError(runtimeNodeVersion(env));
+  if (nodeErr) throw new Fail(nodeErr);
   const say = line => console.log(`[install-win] ${line}`);
   const home = env.USERPROFILE || homedir();
   const L = { home, local: env.LOCALAPPDATA || join(home, 'AppData', 'Local') };

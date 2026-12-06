@@ -32,6 +32,27 @@ export function normalizeContinuityMaxWaitMs(value) {
   return Math.max(1, Math.floor(value));
 }
 
+export const MIN_NODE_MAJOR = 26;
+
+export function parseNodeMajor(version) {
+  const match = String(version ?? '').trim().match(/^v?(\d+)(?:\.|-|$)/);
+  return match ? Number(match[1]) : null;
+}
+
+// Test-only override under `node --test` (mirrors src/platform.js TEAMPROXY_APP_PLATFORM).
+export function runtimeNodeVersion(env = process.env, fallback = process.versions.node) {
+  return (env.NODE_TEST_CONTEXT && env.TEAMPROXY_NODE_VERSION) || fallback;
+}
+
+export function nodeVersionError(version = runtimeNodeVersion()) {
+  const major = parseNodeMajor(version);
+  if (major !== null && major >= MIN_NODE_MAJOR) return null;
+  const raw = String(version ?? '').trim();
+  const shown = raw ? (raw.startsWith('v') ? raw : `v${raw}`) : 'unknown';
+  return `Node ${MIN_NODE_MAJOR}+ required (current: ${shown}) — install Node ${MIN_NODE_MAJOR} on this machine and point the wrapper at it. / `
+    + `Node ${MIN_NODE_MAJOR} 이상이 필요합니다(현재: ${shown}) — 이 기계에 Node ${MIN_NODE_MAJOR}을 깔고 래퍼가 그 node를 가리키게 하세요.`;
+}
+
 export function assertSafeProxyConfig(config) {
   if (typeof config?.proxy?.apiKey !== 'string' || config.proxy.apiKey.trim() === '') {
     throw new Error('Server startup requires a non-empty proxy.apiKey.');

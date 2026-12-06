@@ -45,6 +45,6 @@
   "author": "Sangrok Jung",
   "license": "MIT",
   "engines": {
-    "node": ">=20.19.0"
+    "node": ">=26"
   }
 }

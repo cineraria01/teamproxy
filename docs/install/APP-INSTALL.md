@@ -5,7 +5,7 @@
 
 ## 하는 일과 하지 않는 일
 
-필요한 것은 **Node 하나**다(Python·git 불필요). 설치기도 Node 스크립트이고, 앱이 전용 Node를 내려받아 `--node`로 넘기면 시스템 Node가 없어도 된다.
+필요한 것은 **Node 26 이상 하나**다(Node 26 필요, Python·git 불필요). 설치기도 Node 스크립트이고, 앱이 전용 Node를 내려받아 `--node`로 넘기면 시스템 Node가 없어도 된다.
 
 하는 일(사용자 권한으로만, 네트워크 없이. `--with-codex-cli`만 npm 레지스트리를 쓴다):
 - 풀(`claude`·`codex`·`agy`·`grok`·`cursor`)마다 설치 폴더 `~/.local/share/teamproxy-app/<풀>`(npm prefix)에 설치.

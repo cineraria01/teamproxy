@@ -20,8 +20,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 24 = current; 20.19 = the engines floor in package.json.
-        node: ['24', '20.19.0']
+        # Node 26 only (engines >=26; server refuses Node < 26).
+        node: ['26']
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -51,14 +51,14 @@ jobs:
         run: npm run test:hud
 
   windows:
-    name: Node.js 24 / Windows (app mode)
+    name: Node.js 26 / Windows (app mode)
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 24
+          node-version: 26
       # The Windows app path: installer (fake HOME/LOCALAPPDATA), run spec -> real server,
       # accounts/sync and --json changes applied live without lsof/SIGHUP; codex.exe lookup;
       # config writes (rename retry); loopback callback on 127.0.0.1 and ::1.
