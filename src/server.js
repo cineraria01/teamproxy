@@ -87,6 +87,140 @@ import {
 import { createCursorOpenAI, cursorPoolProblem, isCursorOpenAIPath, stripCursorLane } from './cursor-openai.js';
 import { HUD_HTML, buildTeamproxyStatus, isServeRequest, isTeamproxyPath, parsePriority, tiedWith } from './remote.js';
 
+// Native fetch captured before tests may replace globalThis.fetch.
+const NATIVE_FETCH = fetch;
+const UNDICI_GLOBAL_DISPATCHER_RE = /^undici\.globalDispatcher\.(\d+)$/;
+const LEGACY_DISPATCHER_SYMBOL = Symbol.for('undici.globalDispatcher.1');
+const http1PinnedDispatchers = new WeakSet();
+let loggedGlobalHttp1Warning = false;
+
+function findUndiciDispatcherSymbol(target) {
+  let bestSym = null;
+  let bestVersion = -1;
+  for (const sym of Object.getOwnPropertySymbols(target)) {
+    const desc = sym.description;
+    if (typeof desc !== 'string') continue;
+    const match = UNDICI_GLOBAL_DISPATCHER_RE.exec(desc);
+    if (!match || Symbol.for(desc) !== sym) continue;
+    const version = Number(match[1]);
+    if (version > bestVersion && target[sym] != null) {
+      bestVersion = version;
+      bestSym = sym;
+    }
+  }
+  return bestSym;
+}
+
+function readExposedAllowH2(dispatcher) {
+  const readOptions = obj => {
+    if (!obj || typeof obj !== 'object') return null;
+    for (const key of Reflect.ownKeys(obj)) {
+      if (typeof key === 'symbol' && key.description === 'options') {
+        const val = obj[key];
+        if (val && typeof val === 'object') return val;
+      }
+    }
+    return null;
+  };
+  const direct = readOptions(dispatcher);
+  if (direct) return { found: true, allowH2: direct.allowH2 };
+  for (const key of Reflect.ownKeys(dispatcher)) {
+    if (typeof key === 'symbol' && key.description === 'no proxy agent') {
+      const inner = readOptions(dispatcher[key]);
+      if (inner) return { found: true, allowH2: inner.allowH2 };
+    }
+  }
+  return { found: false, allowH2: undefined };
+}
+
+/**
+ * Pin Node's built-in undici fetch dispatcher to an HTTP/1.1 keep-alive
+ * connection pool (`allowH2: false`). Node 26 (undici 8.x) enables HTTP/2 by
+ * default, multiplexing every upstream request onto one TCP/TLS connection so
+ * a single broken h2 session fails the whole account pool.
+ *
+ * Uses zero runtime dependencies by reconstructing the built-in global
+ * dispatcher constructor with `{ allowH2: false }`. If a future Node version
+ * breaks this internal symbol/constructor contract, logs a startup warning
+ * instead of silently falling back to HTTP/2.
+ */
+export function configureHttp1FetchDispatcher({
+  target = globalThis,
+  log = console.error,
+  trigger,
+} = {}) {
+  const warn = reason => {
+    if (target !== globalThis || !loggedGlobalHttp1Warning) {
+      if (target === globalThis) loggedGlobalHttp1Warning = true;
+      log?.(`[TeamClaude] Warning: could not pin upstream fetch to HTTP/1.1 (${reason}); built-in fetch may multiplex upstream requests over HTTP/2`);
+    }
+    return { ok: false, reason };
+  };
+
+  let sym = findUndiciDispatcherSymbol(target);
+  if (!sym) {
+    // Node loads built-in undici lazily on first Web Fetch API access.
+    try { void target.Headers; } catch { /* ignore */ }
+    sym = findUndiciDispatcherSymbol(target);
+  }
+  if (!sym) {
+    try {
+      if (typeof trigger === 'function') {
+        trigger();
+      } else if (target === globalThis && typeof NATIVE_FETCH === 'function') {
+        NATIVE_FETCH('http://127.0.0.1', { signal: AbortSignal.abort() }).catch(() => {});
+      }
+    } catch { /* ignore */ }
+    sym = findUndiciDispatcherSymbol(target);
+  }
+  if (!sym) return warn('global undici dispatcher symbol not found');
+
+  const current = target[sym];
+  if (http1PinnedDispatchers.has(current)) {
+    return { ok: true, alreadyPinned: true, symbol: sym.description };
+  }
+  if (!current || typeof current !== 'object' || typeof current.constructor !== 'function' || current.constructor === Object) {
+    return warn('unsupported global dispatcher constructor');
+  }
+
+  let next;
+  try {
+    next = new current.constructor({ allowH2: false });
+  } catch (err) {
+    return warn(`dispatcher construction failed: ${err?.message || err}`);
+  }
+  if (!next || typeof next.dispatch !== 'function') {
+    try { next?.close?.()?.catch?.(() => {}); } catch { /* best-effort */ }
+    return warn('constructed dispatcher lacks dispatch()');
+  }
+  const exposed = readExposedAllowH2(next);
+  if (exposed.found && exposed.allowH2 !== false) {
+    try { next.close?.()?.catch?.(() => {}); } catch { /* best-effort */ }
+    return warn(`dispatcher did not accept allowH2: false (got ${String(exposed.allowH2)})`);
+  }
+
+  try {
+    target[sym] = next;
+  } catch (err) {
+    try { next.close?.()?.catch?.(() => {}); } catch { /* best-effort */ }
+    return warn(`failed to install dispatcher: ${err?.message || err}`);
+  }
+  http1PinnedDispatchers.add(next);
+
+  // In undici 8 (Node 26), undici.globalDispatcher.1 is a Dispatcher1Wrapper
+  // around globalDispatcher.2; re-wrap so legacy consumers share the new pool.
+  if (sym !== LEGACY_DISPATCHER_SYMBOL) {
+    const legacy = target[LEGACY_DISPATCHER_SYMBOL];
+    if (legacy && typeof legacy.constructor === 'function' && legacy.constructor.name === 'Dispatcher1Wrapper') {
+      try {
+        target[LEGACY_DISPATCHER_SYMBOL] = new legacy.constructor(next);
+      } catch { /* best-effort */ }
+    }
+  }
+  try { current.close?.()?.catch?.(() => {}); } catch { /* best-effort */ }
+  return { ok: true, alreadyPinned: false, symbol: sym.description };
+}
+
 // "Failed authentication for this request": parked, or it refused the request
 // (`refused`: account → dispatch time). The HTTP/1.1 path and the cursor h2
 // path judge "every account failed authentication" with this one predicate.
@@ -453,6 +587,7 @@ function readSmallJson(req, limit = 1024) {
 }
 
 export function createProxyServer(accountManager, config, hooks = {}) {
+  configureHttp1FetchDispatcher();
   const provider = ['codex', 'agy', 'grok', 'cursor'].includes(config.provider)
     ? config.provider
     : 'anthropic';
