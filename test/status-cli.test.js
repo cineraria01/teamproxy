@@ -134,7 +134,7 @@ test('status lists in selection order, shows the badge, and says limit for an un
     account('auto@example.com', { order: 2 }),
   ]));
   assert.equal(res.status, 0, res.stderr);
-  const at = name => res.stdout.indexOf(`\n  ${name}`); // the account's own block, not the "Active account" line
+  const at = name => res.stdout.search(new RegExp(`\\n  \\d+\\. ${name}`)); // the account's own block, not the "Active account" line
   assert.ok(at('lead@') < at('auto@') && at('auto@') < at('full@'), res.stdout);
   const full = res.stdout.slice(at('full@'));
   assert.match(full, /Status:\s+limit \(not usable now\)/);
@@ -166,7 +166,7 @@ test('status appends the age to a stale account and leaves fresh lines alone', a
   ]));
 
   assert.equal(res.status, 0, res.stderr);
-  const block = name => res.stdout.split('\n\n').find(b => b.includes(`  ${name} (`));
+  const block = name => res.stdout.split('\n\n').find(b => b.includes(`${name} (`));
   assert.match(block('fresh@example.com'), /\n {4}Session: {2}10\.0% used {4}Weekly: 20\.0% used\n/);
   assert.match(block('stale@example.com'), /\n {4}Session: {2}10\.0% used {4}Weekly: 20\.0% used {4}\(2h ago\)\n/);
   assert.match(block('api@example.com'), /\n {4}Tokens: {3}50\.0% used {4}Requests: - used {4}\(2h ago\)\n/);
@@ -305,9 +305,9 @@ test('status shows bracketed labels only in human output, keeping raw names in -
     const human = await runCli([entry, 'status'], env);
     assert.equal(human.status, 0, human.stderr);
     assert.match(human.stdout, /^Active account: \[cine\]$/m);
-    assert.match(human.stdout, /^  \[cine\] \(oauth\) \*$/m);
-    assert.match(human.stdout, /^  \[work\] \(oauth\)$/m);
-    assert.match(human.stdout, /^  lt-3 \(oauth\)$/m);
+    assert.match(human.stdout, /^  1\. \[cine\] \(oauth\) \*$/m);
+    assert.match(human.stdout, /^  2\. \[work\] \(oauth\)$/m);
+    assert.match(human.stdout, /^  3\. lt-3 \(oauth\)$/m);
     assert.doesNotMatch(human.stdout, /lt-1|lt-2/);
 
     const json = await runCli([entry, 'status', '--json'], env);
@@ -350,8 +350,8 @@ test('status orders usable accounts first, then unavailable, then disabled, keep
   try {
     const human = await runCli([entry, 'status'], env);
     assert.equal(human.status, 0, human.stderr);
-    const headers = [...human.stdout.matchAll(/^  (\[[^\]]+\]|\S+) \(oauth\)/gm)].map(m => m[1]);
-    assert.deepEqual(headers, ['[cine]', '[next]', '[car]', '[kimron]', '[off]']);
+    const headers = [...human.stdout.matchAll(/^  (\d+)\. (\[[^\]]+\]|\S+) \(oauth\)/gm)].map(m => [Number(m[1]), m[2]]);
+    assert.deepEqual(headers, [[1, '[cine]'], [4, '[next]'], [3, '[car]'], [2, '[kimron]'], [5, '[off]']]);
 
     const json = await runCli([entry, 'status', '--json'], env);
     assert.equal(json.status, 0, json.stderr);
@@ -370,4 +370,23 @@ test('status orders usable accounts first, then unavailable, then disabled, keep
     await proxy.close();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+// `n` is the config number (`use N`), not the row's place after usable-first sorting.
+test('status numbers stay the config number when a limit account sorts later', async () => {
+  const accounts = [
+    account('lt-1 [full]', { usable: false, order: 2 }),
+    account('lt-2 [cine]', { usable: true, order: 1 }),
+  ];
+  const payload = basePayload(accounts);
+  payload.currentAccount = accounts[1].name;
+  payload.currentAccountUuid = accounts[1].accountUuid;
+  const res = await runStatusAgainst(payload);
+  assert.equal(res.status, 0, res.stderr);
+  assert.match(res.stdout, /^Active account: \[cine\]$/m);
+  assert.match(res.stdout, /^  2\. \[cine\] \(oauth\) \*$/m);
+  assert.match(res.stdout, /^  1\. \[full\] \(oauth\)$/m);
+  const cineAt = res.stdout.search(/^  2\. \[cine\]/m);
+  const fullAt = res.stdout.search(/^  1\. \[full\]/m);
+  assert.ok(cineAt !== -1 && cineAt < fullAt, res.stdout);
 });

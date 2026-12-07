@@ -735,3 +735,46 @@ test('a hand-edited Python copy and someone else\'s status line command are left
   assert.equal(readFileSync(join(dir, 'settings.json'), 'utf8'), JSON.stringify(theirs));
   assert.equal(readFileSync(join(dir, 'statusline-wrapper.py'), 'utf8'), '# my own python\n');
 });
+
+// A client-mode config has no local server. `update` still plans this machine's install
+// (`--dry-run`/`--ref`/`--json`) and names no pool to restart. The running code is the
+// install copy: a git checkout is not an install and stops before any file plan.
+test('client mode: update --dry-run prints the overlay plan and restarts no pool', async () => {
+  const w = await makeWorld();
+  const seed = join(w.root, 'seed');
+  const repoRoot = fileURLToPath(new URL('..', import.meta.url));
+  rmSync(join(seed, 'src'), { recursive: true, force: true });
+  cpSync(join(repoRoot, 'src'), join(seed, 'src'), { recursive: true });
+  cpSync(join(repoRoot, 'package.json'), join(seed, 'package.json'));
+  sh(seed, 'git', ['add', '-A']);
+  sh(seed, 'git', ['commit', '-qm', 'R1 real src']);
+  const r1 = sh(seed, 'git', ['rev-parse', 'HEAD']).trim();
+  rmSync(join(w.claude, 'src'), { recursive: true, force: true });
+  const tar = spawnSync('git', ['-C', seed, 'archive', r1, 'src', 'package.json'], { maxBuffer: 64 * 1024 * 1024 });
+  assert.equal(tar.status, 0, String(tar.stderr));
+  const extracted = spawnSync('tar', ['-x', '-C', w.claude], { input: tar.stdout });
+  assert.equal(extracted.status, 0, String(extracted.stderr));
+  const marker = '\n// client-update-marker\n';
+  writeFileSync(join(seed, 'src', 'index.js'), readFileSync(join(seed, 'src', 'index.js'), 'utf8') + marker);
+  sh(seed, 'git', ['add', '-A']);
+  sh(seed, 'git', ['commit', '-qm', 'R2 marker']);
+  sh(seed, 'git', ['push', '-q', w.origin, 'HEAD:main']);
+  const cfg = JSON.parse(readFileSync(w.config, 'utf8'));
+  const token = 'client-token-not-printed';
+  cfg.client = { url: 'https://pool.example.ts.net:8456', token };
+  writeFileSync(w.config, JSON.stringify(cfg));
+  const before = readFileSync(join(w.claude, 'src', 'index.js'));
+  assert.equal(before.includes('client-update-marker'), false);
+  const { status, result, stderr } = await update(
+    w, ['--dry-run', '--ref', 'main'], {}, () => {}, [join(w.claude, 'src', 'teamclaude.js')],
+  );
+  assert.equal(status, 0, stderr);
+  assert.equal(result.ok, true);
+  assert.equal(result.installs[0].result, 'dry_run');
+  assert.match(stderr, /파일 \d+개 바뀜/);
+  assert.match(stderr, /다시 띄울 풀: 없음/);
+  assert.match(stderr, /덮습니다/);
+  assert.doesNotMatch(stderr, /풀 기계/);
+  assert.equal(`${stderr}\n${JSON.stringify(result)}`.includes(token), false);
+  assert.deepEqual(readFileSync(join(w.claude, 'src', 'index.js')), before);
+});

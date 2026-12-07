@@ -290,13 +290,14 @@ if (command !== 'help' && command !== '--help' && command !== '-h') {
 }
 
 // Remote pool client mode (`<pool> remote use <URL>`, src/remote-client.js): Claude, Codex, agy and grok pools
-// (not Cursor: h2c), no local server is looked for or started; every command but help and `remote` goes to the
-// remote pool or is refused.
+// (not Cursor: h2c), no local server is looked for or started. Every command but help, `remote`, and `update`
+// goes to the remote pool or is refused. `update` stays here: the same `updateCommand` as a local pool (this
+// machine's install, or the Windows clone), and with no local server it ends at 「다시 띄울 풀: 없음」.
 const CURRENT_POOL = currentPoolKey(onDisk);
 // The config must be this pool's (`remote use` saves the provider): `teamclaude codex …` reads the Claude config,
 // whose client is a Claude pool.
 const REMOTE_CLIENT = CLIENT_POOLS[CURRENT_POOL]?.provider === (onDisk?.provider ?? 'anthropic') ? clientOf(onDisk) : null;
-if (REMOTE_CLIENT && command !== 'remote' && !['help', '--help', '-h'].includes(command)) {
+if (REMOTE_CLIENT && command !== 'remote' && command !== 'update' && !['help', '--help', '-h'].includes(command)) {
   // run exits with the CLI's code (or re-raises its signal); never fall through to the local commands below.
   if (command === 'run') await clientRunCommand(REMOTE_CLIENT, CURRENT_POOL);
   process.exit(command === 'run' ? 1 : await clientCommand(command, args, REMOTE_CLIENT, { pool: CURRENT_POOL }));
@@ -3889,13 +3890,13 @@ async function statusCommand() {
     console.log(`Switch at:      ${(data.switchThreshold * 100).toFixed(0)}% usage\n`);
 
     // Display order: usable first, then enabled-but-unavailable, then disabled; selection `order` within each bucket.
-    const listed = displayOrder(data.accounts).map(({ account }) => account);
-    for (const acct of listed) {
+    // `n` is the config number (`use N`), from displayOrder — not this row's place after the sort.
+    for (const { n, account: acct } of displayOrder(data.accounts)) {
       const q = acct.quota;
       const current = acct.name === data.currentAccount ? ' *' : '';
 
       const disabledTag = acct.enabled === false ? ' [disabled]' : '';
-      console.log(`  ${displayAccountName(acct.name) || acct.name} (${acct.type})${current}${disabledTag}`);
+      console.log(`  ${n}. ${displayAccountName(acct.name) || acct.name} (${acct.type})${current}${disabledTag}`);
       const reasonTag = acct.status === 'error' && ERROR_REASON_LABELS[acct.errorReason]
         ? ` [${ERROR_REASON_LABELS[acct.errorReason]}]` : '';
       // `active` but not usable now (at the switch threshold, throttled, cooling): say so.

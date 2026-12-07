@@ -92,8 +92,8 @@ Get-Content "$env:LOCALAPPDATA\teamproxy\logs\teamcodex.log" -Tail 50
   돌리는 cmd.exe일 때만 그 cmd pid를 `taskkill /PID <pid> /T /F`로 끝낸다. 그렇게 확인되지 않는 서버(예: 작업 밖에서 손으로 띄운 것,
   다른 클론의 것)는 끄지 않고 무엇이 어긋났는지와 손 절차를 알린 뒤 종료 1.
   작업이 없는 기계(앱 모드·옛 손 설치)는 전처럼 안내만 한다([INSTALL-ALL §9-5](INSTALL-ALL.md#9-5-windows--teamclaudecmd와-windows에서만-다른-것)).
-- `team<풀> update` — 로컬 풀이면 어느 풀에서 불러도 같다(클론 하나를 다섯 풀이 같이 쓴다. `--all`도 같은 뜻. 원격 풀 모드의
-  teamclaude는 update를 받지 않으니 §4의 git pull):
+- `team<풀> update` — 어느 풀에서 불러도 같다(클론 하나를 다섯 풀이 같이 쓴다. `--all`도 같은 뜻. 원격 풀 모드의
+  teamclaude도 이 클론을 당긴다. 다시 띄울 작업이 없으면 「다시 띄울 풀: 없음」 — §4):
   1. 클론이 깨끗하고(추적 파일 수정 없음) `main`에 있어야 한다. 아니면 아무것도 바꾸지 않고 멈춘다(`local_changes`·`not_on_branch`).
   2. `git fetch` 뒤 `origin/main`이 같으면 「이미 최신」(단 `--no-restart` 뒤 옛 코드로 도는 서버는 다시 띄운다). 갈라졌으면 멈춘다(`diverged`).
   3. 작업이 있고 서버가 떠 있는 풀마다 요청 0과 drain을 기다린다(맥 `update`와 같은 순서, `--wait` 기본 600초). 넘기면 아무것도 바꾸지 않는다.
@@ -118,9 +118,9 @@ teamclaude 래퍼만 만들고 작업·서버는 만들지 않은 채 `teamclaud
 `--token-file`이 없으면 붙여 넣기를 묻는다. 연결 전에 저장만 하려면 `--no-check`). `--pools codex,…`를 같이 주면 그 풀들은 로컬로 깐다.
 손으로 만든 로컬 teamclaude 작업이 남아 있으면 지우는 명령을 알려 준다. 끄기: `teamclaude remote use --off`.
 
-갱신: 원격 풀 모드의 teamclaude는 `update`를 받지 않는다(클라이언트 모드는 풀 관리만 원격으로 보낸다). 이 PC에 로컬 풀이 하나도
-없으면 다시 띄울 서버가 없으니 클론만 당긴다: `git -C "$env:USERPROFILE\src\teamproxy" pull --ff-only`. 로컬 풀(`--pools codex` 등)도
-깔았으면 `teamcodex update`가 같은 클론을 갱신한다.
+갱신: `teamclaude update`(`--dry-run`·`--ref`·`--json` 포함)가 이 클론을 당긴다. 다시 띄울 로컬 풀이 없으면 「다시 띄울 풀: 없음」으로
+끝나고, 원격 풀 서버는 건드리지 않는다. 맥 클라이언트도 `teamclaude update`로 된다 — 거기는 클론이 아니라 설치본이라, 클론만
+당겨서는 반영되지 않는다. 로컬 풀(`--pools codex` 등)도 깔았으면 `teamcodex update`가 같은 클론을 갱신한다.
 
 ## 5. 손 설치를 넘겨받기
 

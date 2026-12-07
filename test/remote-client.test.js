@@ -587,7 +587,8 @@ test('client mode: what only the pool machine can do is refused with guidance; r
   const box = await sandbox();
   try {
     await writeFile(box.configPath, JSON.stringify({ proxy: { port: 3456 }, accounts: [], client: { url: remote.url, token: TOKEN } }));
-    for (const cmd of [['login'], ['logout'], ['remove', 'x'], ['update'], ['server'], ['stop'], ['import'], ['env'], [], ['remote', 'on']]) {
+    // `update` is not refused: it updates this machine's install (see test/update.test.js).
+    for (const cmd of [['login'], ['logout'], ['remove', 'x'], ['server'], ['stop'], ['import'], ['env'], [], ['remote', 'on']]) {
       const r = await cli(cmd, box.env);
       assert.equal(r.code, 1, cmd.join(' '));
       assert.match(r.stdout + r.stderr, /풀 기계/, cmd.join(' '));

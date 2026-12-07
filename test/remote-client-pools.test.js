@@ -181,7 +181,8 @@ for (const [pool, meta] of Object.entries(POOLS)) {
       assert.ok(remote.seen.every(r => r.headers['x-api-key'] === TOKEN));
 
       const before = remote.seen.length;
-      for (const cmd of [['login'], ['server'], ['stop'], ['import'], ['remove', 'x'], ['update']]) {
+      // `update` is not refused: it updates this machine's install (see test/update.test.js).
+      for (const cmd of [['login'], ['server'], ['stop'], ['import'], ['remove', 'x']]) {
         const r = await cli(pool, cmd, box.env);
         assert.equal(r.code, 1, cmd.join(' '));
         assert.match(r.stderr, new RegExp(`${meta.cli} ${cmd[0]}: 이 기계는 원격 풀 클라이언트`));

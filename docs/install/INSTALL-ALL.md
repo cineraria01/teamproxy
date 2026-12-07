@@ -665,8 +665,9 @@ teamclaude remote use --off    # 끄기 = 되돌리기 (설정의 client 칸을 
   (순서는 그대로 두고 그 계정을 지금 쓰기, 못 쓰게 되거나 `auto`면 자동 순서로; 표에 `(수동)`)(이름은 앞부분만
   써도 하나로 정해지면 된다) · `restart` = 이 기계에 서버가 없으니 원격 reload로 대신한다(원격 풀 재시작은 원격 API에 없고,
   하면 그 기계 세션이 모두 끊긴다).
-- 여기서 못 하는 것(`login`·`logout`·`import`·`remove`·`update`·`server`·`stop`·`env`·`remote on|off|token` …)은 한국어 안내와
-  종료 1. 원격에 못 닿으면 한 줄(연결 실패·401 토큰·403 허용 로그인·원격 꺼짐)과 종료 1.
+- 여기서 못 하는 것(`login`·`logout`·`import`·`remove`·`server`·`stop`·`env`·`remote on|off|token` …)은 한국어 안내와
+  종료 1. `update`(`--dry-run`·`--ref`·`--json`)는 이 기계에서 돈다(설치본을 덮고, 다시 띄울 로컬 풀이 없으면 「다시 띄울 풀: 없음」.
+  원격 풀 서버는 그대로). 원격에 못 닿으면 한 줄(연결 실패·401 토큰·403 허용 로그인·원격 꺼짐)과 종료 1.
 - 맥·리눅스 sh 래퍼(§1-2)는 그대로 쓴다. 하단 줄(Herdr 분할)은 읽을 로컬 서버가 없어 클라이언트 모드에서는 조용히 띄우지
   않는다(원격 표는 `teamclaude status`). 이 기계에 `statusline/`의 Claude 상태줄을 깔았으면, 로컬 서버가 없을 때 쓰는 `teamclaude status --json`이 원격 응답을
   주고 상태줄이 그 모양을 알아본다(5h·주간·Fable·구독 끝·지금 계정·5시간 창 없음·`no mythos-5.2`/`mythos-5.2 here` 모델 꼬리표, 오래된 값의 나이는 모름). 그리기마다 원격을 한 번 부른다(캐시 TTL 안이면 안 부름).

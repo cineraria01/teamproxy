@@ -303,7 +303,7 @@ export function resolveAccount(accounts, ref) {
 // ── commands ───────────────────────────────────────────────
 
 const here = ({ cli, app }) => `${cli} [${app} 옵션] · ${cli} -- <${app} 하위 명령> · status · accounts · reload · restart · `
-  + 'enable|disable <번호|이름> · priority <번호|이름> <n|top|auto> · use <번호|이름|auto> · remote use';
+  + 'enable|disable <번호|이름> · priority <번호|이름> <n|top|auto> · use <번호|이름|auto> · update · remote use';
 
 /**
  * status/accounts/reload/restart/enable/disable/priority/use and the refusals. Returns the exit code.
@@ -416,7 +416,7 @@ export async function clientCommand(command, argvIn, client, { out = console.log
   if (json) fail('remote_client', refused);
   else err(refused);
   err(`  여기서 되는 것: ${here(meta)}`);
-  err(`  계정 추가·로그인·제거·업데이트·서버 켜고 끄기는 풀 기계에서 하세요. 클라이언트 모드 끄기: ${cli} remote use --off`);
+  err(`  계정 추가·로그인·제거·서버 켜고 끄기는 풀 기계에서 하세요. 클라이언트 모드 끄기: ${cli} remote use --off`);
   err('  (이 기계에 로컬 서버가 있으면 먼저 remote use --off 한 뒤 다룹니다.)');
   return 1;
 }
