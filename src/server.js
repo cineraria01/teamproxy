@@ -5133,8 +5133,17 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
       const group = agyModelGroup(ctx.model);
       // Only an inference call spends the group's quota; a 429 on anything
       // else (countTokens, model lists, …) is treated like capacity.
-      const exhausted = group != null && !verdict.capacity && isAgyInferencePath(req.url);
-      if (exhausted) ctx.agyExhausted?.(account, group, verdict.retryDelayMs);
+      // A capacity 429 on an account already inside the release margin is the
+      // window being spent, not spare upstream capacity: hold the group until
+      // that window resets. The same 429 on an account far from its limit stays
+      // a capacity miss.
+      const nearLimit = group != null && accountManager.agyGroupNearLimit(account, group);
+      const exhausted = group != null && isAgyInferencePath(req.url)
+        && (!verdict.capacity || nearLimit);
+      if (exhausted) {
+        if (verdict.capacity && nearLimit) accountManager.blockAgyGroupUntilReset(account, group);
+        ctx.agyExhausted?.(account, group, verdict.retryDelayMs);
+      }
       ctx.tried429.add(account);
       // The capacity budget counts capacity answers only: an exhausted account before it must not spend it.
       if (!exhausted) ctx.triedCapacity.add(account);
@@ -5241,6 +5250,11 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
         sendSaved429(res, ctx);
         return;
       }
+
+      // A 429 while a window is already inside the release margin counts as
+      // that window being spent. The pin is what isExhausted / isModelExhausted
+      // read below; an account far from its limit is unchanged.
+      accountManager.latchNearQuota(account);
 
       // A model-scoped exhaustion must only exclude this account for that model.
       // Globally throttling it would unnecessarily remove healthy Sonnet/Haiku
