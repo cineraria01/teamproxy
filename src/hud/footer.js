@@ -20,9 +20,9 @@ import { basename } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { fitLine } from '../tui.js';
 import {
-  POOLS, accountState, addLoginSubscriptions, addProfiles, asciiName, cacheRow, claudeRows, claudeTheme, displayOrder,
-  fetchStatus, localRequest, normalize, pinnedNumber, poolConfigPath, proxyTarget, readJson, renderPool, statusCachePath,
-  untilLong,
+  POOLS, accountState, addLoginSubscriptions, addProfiles, asciiName, cacheRow, claudeRows, claudeTheme,
+  displayAccountName, displayOrder, fetchStatus, localRequest, normalize, pinnedNumber, poolConfigPath, proxyTarget,
+  readJson, renderPool, statusCachePath, untilLong,
 } from './render.js';
 
 const DEFAULT_PORTS = { claude: 3456, codex: 3457, agy: 3458, grok: 3459, cursor: 3460 };
@@ -149,7 +149,7 @@ export function createFooter({
     if (state.result && now() >= state.result.until) state.result = null;
     if (state.confirm && now() >= state.confirm.until) state.confirm = null;
     if (watch && !state.quiet) {
-      const line = state.confirm ? ` e를 한 번 더 누르면 ${asciiName(state.confirm.name)} 끔 (다른 키: 그대로 둠)`
+      const line = state.confirm ? ` e를 한 번 더 누르면 ${asciiName(displayAccountName(state.confirm.name))} 끔 (다른 키: 그대로 둠)`
         : state.result ? ` ${state.result.text}` : guide();
       const paintCode = state.confirm || state.result?.ok === false ? RED : state.result ? GREEN : DIM;
       out.push(color ? `${paintCode}${clip(line)}${RESET}` : clip(line));
@@ -251,8 +251,8 @@ export function createFooter({
     try { config = readJson(configPath); } catch { say(false, '설정 파일이 없음'); return; }
     const res = await post(config, '/teamproxy/use/auto', null);
     if (!res) return;
-    if (!res.released) say(true, `이미 자동 순서입니다${res.current ? ` (지금 ${asciiName(res.current)})` : ''}`);
-    else say(true, `자동으로: ${asciiName(res.released)} 수동 풀림${res.current ? ` — 지금 ${asciiName(res.current)}` : ''}`);
+    if (!res.released) say(true, `이미 자동 순서입니다${res.current ? ` (지금 ${asciiName(displayAccountName(res.current))})` : ''}`);
+    else say(true, `자동으로: ${asciiName(displayAccountName(res.released))} 수동 풀림${res.current ? ` — 지금 ${asciiName(displayAccountName(res.current))}` : ''}`);
   }
 
   /** POST one action for the account named `name`, its number looked up in a status read now. */
@@ -263,7 +263,7 @@ export function createFooter({
     const index = data.accounts.findIndex(a => a.name === name);
     if (index < 0) { say(false, '계정 목록이 바뀌었습니다 — 다시 고르세요'); state.cursor = null; return; }
     const account = data.accounts[index];
-    const shown = asciiName(name);
+    const shown = asciiName(displayAccountName(name));
     // Off, errored, rate limited or cooling: nothing to ask. At its limit: the proxy measures it once first
     // (an operator may just have reset it upstream).
     if (action === 'use' && ['off', 'error', 'wait', 'cool'].includes(accountState(account, now()))) {
@@ -283,7 +283,7 @@ export function createFooter({
     const was = data.accounts.find(a => (data.currentAccountUuid ? a.accountUuid === data.currentAccountUuid
       : a.name === data.currentAccount))?.name;
     if (action === 'use') {
-      say(true, `이 계정 쓰기: ${shown} — 다음 요청부터 ${shown}${was && was !== name ? ` (처리 중인 요청은 ${asciiName(was)}에서 끝남)` : ''}`);
+      say(true, `이 계정 쓰기: ${shown} — 다음 요청부터 ${shown}${was && was !== name ? ` (처리 중인 요청은 ${asciiName(displayAccountName(was))}에서 끝남)` : ''}`);
     } else say(true, `${action === 'enable' ? '켬' : '끔'}: ${shown}`);
   }
 

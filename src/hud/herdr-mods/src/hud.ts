@@ -25,7 +25,7 @@ import {
   unusableReason,
 } from "./pools.js";
 
-export { claudeFableWindow, displayAccountName, fleetAverages };
+export { claudeFableWindow, displayAccountName, displayOrder, fleetAverages };
 import type { AccountStatus, ActiveTabContext, PoolConfig, PoolId, ProxyStatus } from "./types.js";
 
 const HUD_NODE_ID = "teamproxy-hud";

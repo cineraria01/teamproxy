@@ -639,3 +639,43 @@ test('restart: the pick comes back from the quota snapshot; one that cannot serv
     assert.equal(JSON.parse((await poolCli(dropped.configPath, ['status', '--json'])).stdout).manualAccount, null);
     assert.doesNotMatch(dropped.log(), /Manual account/);
   });
+
+test('footer: bracketed names show [label] in table and notices while sending raw account.name to proxy', async t => {
+  const status = {
+    current: {
+      currentAccount: 'lt-1 [cine]',
+      switchThreshold: 0.98,
+      accounts: [
+        { name: 'lt-1 [cine]', accountUuid: 'u1', enabled: true, usable: true, status: 'active', order: 1, quota: { unified5h: 0.1, unified7d: 0.2 } },
+        { name: 'lt-2 [beta]', accountUuid: 'u2', enabled: true, usable: true, status: 'active', order: 2, quota: { unified5h: 0.2, unified7d: 0.3 } },
+        { name: 'lt-3', accountUuid: 'u3', enabled: true, usable: true, status: 'active', order: 3, quota: { unified5h: 0.3, unified7d: 0.4 } },
+      ],
+    },
+  };
+  const { configPath, posts } = await fakeProxy(t, status, {
+    answer: path => (path === '/teamproxy/use/auto'
+      ? [200, { ok: true, released: 'lt-2 [beta]', current: 'lt-1 [cine]' }]
+      : [200, { ok: true }]),
+  });
+  const { footer, screen } = footerFor('claude', configPath, { columns: 160 });
+  await footer.tick();
+  const tableText = screen().slice(0, -1).join('\n');
+  assert.match(tableText, /> 1\. \[cine\]/);
+  assert.match(tableText, /2\. \[beta\]/);
+  assert.match(tableText, /3\. lt-3/);
+  assert.doesNotMatch(tableText, /lt-1|lt-2/);
+
+  // 2: manual use posts raw 'lt-2 [beta]' while notice displays [beta] and [cine]
+  await footer.key('2');
+  assert.deepEqual(posts[0], { path: '/teamproxy/accounts/2/use', body: { name: 'lt-2 [beta]' }, headers: posts[0].headers });
+  assert.match(screen().at(-1), /✓ 이 계정 쓰기: \[beta\] — 다음 요청부터 \[beta\] \(처리 중인 요청은 \[cine\]에서 끝남\)/);
+
+  // e (first press): disable confirmation shows [cine]
+  await footer.key('up');
+  await footer.key('e');
+  assert.match(screen().at(-1), /e를 한 번 더 누르면 \[cine\] 끔/);
+
+  // 0: auto release notice shows [beta] and [cine]
+  await footer.key('0');
+  assert.match(screen().at(-1), /✓ 자동으로: \[beta\] 수동 풀림 — 지금 \[cine\]/);
+});

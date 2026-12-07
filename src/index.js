@@ -106,6 +106,7 @@ import {
 } from './cursor.js';
 import { isCursorLanePath } from './cursor-openai.js';
 import { installStatusLine, wantsInstall, wantsStatusLine } from './hud/pool-statusline.js';
+import { displayAccountName, displayOrder } from './hud/render.js';
 import {
   BAD_SAVED_TOKEN, CLIENT_POOLS, approveClaudeApiKey, badSavedToken, claudeGlobalConfigPath, clientChildEnv, clientCommand, clientOf,
   normalizeClientUrl, remoteUseCommand, startRemoteRelay, validToken,
@@ -3880,21 +3881,21 @@ async function statusCommand() {
       const m = h.memory;
       console.log(`Host:           CPU ${cpu} (load ${load} / ${h.cpu.cores} cores)   RAM ${formatBytes(m.usedBytes)}/${formatBytes(m.totalBytes)} (${m.usedPct}%)`);
     }
-    console.log(`Active account: ${data.currentAccount}`);
+    console.log(`Active account: ${displayAccountName(data.currentAccount) || data.currentAccount}`);
     // Absent from older running servers — only print when the payload has it.
     if (data.usableCount != null && data.totalCount != null) {
       console.log(`Usable now:     ${data.usableCount}/${data.totalCount} accounts`);
     }
     console.log(`Switch at:      ${(data.switchThreshold * 100).toFixed(0)}% usage\n`);
 
-    // Selection order (an older server without `order` keeps its array order).
-    const listed = [...data.accounts].sort((x, y) => (x.order ?? Infinity) - (y.order ?? Infinity));
+    // Display order: usable first, then enabled-but-unavailable, then disabled; selection `order` within each bucket.
+    const listed = displayOrder(data.accounts).map(({ account }) => account);
     for (const acct of listed) {
       const q = acct.quota;
       const current = acct.name === data.currentAccount ? ' *' : '';
 
       const disabledTag = acct.enabled === false ? ' [disabled]' : '';
-      console.log(`  ${acct.name} (${acct.type})${current}${disabledTag}`);
+      console.log(`  ${displayAccountName(acct.name) || acct.name} (${acct.type})${current}${disabledTag}`);
       const reasonTag = acct.status === 'error' && ERROR_REASON_LABELS[acct.errorReason]
         ? ` [${ERROR_REASON_LABELS[acct.errorReason]}]` : '';
       // `active` but not usable now (at the switch threshold, throttled, cooling): say so.

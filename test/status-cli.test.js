@@ -282,3 +282,92 @@ test('status distinguishes scheduled cancellation, ended subscription, auth, and
   assert.match(res.stdout, /인증무효/);
   assert.match(res.stdout, /조직의 Claude Code 접근 차단/);
 });
+
+test('status shows bracketed labels only in human output, keeping raw names in --json and accounts', async () => {
+  const accounts = [
+    account('lt-1 [cine]', { order: 1 }),
+    account('  lt-2 [ work ]  ', { order: 2 }),
+    account('lt-3', { order: 3 }),
+  ];
+  const payload = basePayload(accounts);
+  const proxy = await startFakeProxy(payload);
+  const dir = await mkdtemp(join(tmpdir(), 'teamclaude-status-bracket-'));
+  const configPath = join(dir, 'teamclaude.json');
+  await writeFile(configPath, JSON.stringify({
+    provider: 'anthropic',
+    proxy: { port: proxy.port, apiKey: 'k' },
+    accounts: accounts.map(a => ({ name: a.name, accountUuid: a.accountUuid, type: 'apikey', apiKey: 'sk-test' })),
+  }, null, 2));
+
+  const env = { ...process.env, TEAMCLAUDE_CONFIG: configPath };
+  delete env.TEAMCLAUDE_PROVIDER;
+  try {
+    const human = await runCli([entry, 'status'], env);
+    assert.equal(human.status, 0, human.stderr);
+    assert.match(human.stdout, /^Active account: \[cine\]$/m);
+    assert.match(human.stdout, /^  \[cine\] \(oauth\) \*$/m);
+    assert.match(human.stdout, /^  \[work\] \(oauth\)$/m);
+    assert.match(human.stdout, /^  lt-3 \(oauth\)$/m);
+    assert.doesNotMatch(human.stdout, /lt-1|lt-2/);
+
+    const json = await runCli([entry, 'status', '--json'], env);
+    assert.equal(json.status, 0, json.stderr);
+    const parsed = JSON.parse(json.stdout);
+    assert.equal(parsed.currentAccount, 'lt-1 [cine]');
+    assert.deepEqual(parsed.accounts.map(a => a.name), ['lt-1 [cine]', '  lt-2 [ work ]  ', 'lt-3']);
+
+    const list = await runCli([entry, 'accounts'], env);
+    assert.equal(list.status, 0, list.stderr);
+    assert.match(list.stdout, /lt-1 \[cine\]/);
+    assert.match(list.stdout, /lt-2 \[ work \]/);
+    assert.match(list.stdout, /lt-3/);
+  } finally {
+    await proxy.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('status orders usable accounts first, then unavailable, then disabled, keeping order within bucket and raw --json array', async () => {
+  const accounts = [
+    account('lt-1 [cine]', { enabled: true, usable: true, order: 4, priority: 2, rank: 2 }),
+    account('lt-2 [kimron]', { enabled: true, usable: false, order: 2, priority: 1, rank: 1 }),
+    account('lt-3 [car]', { enabled: true, usable: false, order: 1, priority: 1, rank: 1 }),
+    account('lt-4 [next]', { enabled: true, usable: true, order: 5 }),
+    account('lt-5 [off]', { enabled: false, usable: true, order: 3 }),
+  ];
+  const payload = basePayload(accounts);
+  const proxy = await startFakeProxy(payload);
+  const dir = await mkdtemp(join(tmpdir(), 'teamclaude-status-order-'));
+  const configPath = join(dir, 'teamclaude.json');
+  await writeFile(configPath, JSON.stringify({
+    provider: 'anthropic',
+    proxy: { port: proxy.port, apiKey: 'k' },
+    accounts: accounts.map(a => ({ name: a.name, accountUuid: a.accountUuid, type: 'apikey', apiKey: 'sk-test', enabled: a.enabled, priority: a.priority })),
+  }, null, 2));
+
+  const env = { ...process.env, TEAMCLAUDE_CONFIG: configPath };
+  delete env.TEAMCLAUDE_PROVIDER;
+  try {
+    const human = await runCli([entry, 'status'], env);
+    assert.equal(human.status, 0, human.stderr);
+    const headers = [...human.stdout.matchAll(/^  (\[[^\]]+\]|\S+) \(oauth\)/gm)].map(m => m[1]);
+    assert.deepEqual(headers, ['[cine]', '[next]', '[car]', '[kimron]', '[off]']);
+
+    const json = await runCli([entry, 'status', '--json'], env);
+    assert.equal(json.status, 0, json.stderr);
+    const parsed = JSON.parse(json.stdout);
+    assert.deepEqual(
+      parsed.accounts.map(a => [a.name, a.order, a.rank]),
+      [
+        ['lt-1 [cine]', 4, 2],
+        ['lt-2 [kimron]', 2, 1],
+        ['lt-3 [car]', 1, 1],
+        ['lt-4 [next]', 5, null],
+        ['lt-5 [off]', 3, null],
+      ],
+    );
+  } finally {
+    await proxy.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

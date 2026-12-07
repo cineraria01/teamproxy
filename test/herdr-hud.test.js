@@ -128,7 +128,7 @@ const hooks = registerHooks({
 const mod = await import('../src/hud/herdr-mods/dist/teamproxy-hud/main.js');
 hooks.deregister();
 
-const { default: TeamProxyHud, claudeFableWindow, displayAccountName, fleetAverages } = mod;
+const { default: TeamProxyHud, claudeFableWindow, displayAccountName, displayOrder, fleetAverages } = mod;
 
 function collectStrings(node, out = []) {
   if (node == null) return out;
@@ -424,4 +424,63 @@ test('TeamProxyHud actions: display [bracket] in notices while sending raw accou
   } finally {
     globalThis.fetch = origFetch;
   }
+});
+
+test('TeamProxyHud displayOrder: usable first, then unavailable, then disabled; keeps order within bucket and configIndex', () => {
+  const mixed = [
+    { name: 'lt-1 [cine]', enabled: true, usable: true, order: 4, quota: { unified7d: 0.2 } },
+    { name: 'lt-2 [kimron]', enabled: true, usable: false, order: 2, quota: { unified7d: 0.99 } },
+    { name: 'lt-3 [car]', enabled: true, usable: false, order: 1, quota: { unified7d: 0.99 } },
+    { name: 'lt-4 [next]', enabled: true, usable: true, order: 5, quota: { unified7d: 0.3 } },
+    { name: 'lt-5 [off]', enabled: false, usable: true, order: 3, quota: { unified7d: 0.1 } },
+  ];
+
+  assert.deepEqual(
+    displayOrder(mixed).map(({ configIndex, account }) => [configIndex, account.name]),
+    [
+      [1, 'lt-1 [cine]'],
+      [4, 'lt-4 [next]'],
+      [3, 'lt-3 [car]'],
+      [2, 'lt-2 [kimron]'],
+      [5, 'lt-5 [off]'],
+    ],
+  );
+
+  // Without `order` (older proxy): bucket order still applies; received array order kept within each bucket.
+  const noOrder = mixed.map(({ order: _order, ...rest }) => rest);
+  assert.deepEqual(
+    displayOrder(noOrder).map(({ configIndex, account }) => [configIndex, account.name]),
+    [
+      [1, 'lt-1 [cine]'],
+      [4, 'lt-4 [next]'],
+      [2, 'lt-2 [kimron]'],
+      [3, 'lt-3 [car]'],
+      [5, 'lt-5 [off]'],
+    ],
+  );
+
+  const hud = new TeamProxyHud();
+  hostState.pool = 'claude';
+  hud.pool = 'claude';
+  hud.status = { currentAccount: 'lt-1 [cine]', switchThreshold: 0.99, accounts: mixed };
+  const tree = hud.render({}).__node;
+
+  const rowIds = [];
+  const walk = (node) => {
+    if (!node || typeof node !== 'object') return;
+    if (typeof node.props?.id === 'string' && node.props.id.startsWith('tp-acc-claude-')) {
+      rowIds.push([node.props.id, collectStrings(node).find((s) => /^\d+\./.test(s))]);
+    }
+    if (Array.isArray(node.children)) node.children.forEach(walk);
+  };
+  walk(tree);
+  assert.deepEqual(rowIds, [
+    ['tp-acc-claude-1', '1.[cine]'],
+    ['tp-acc-claude-4', '4.[next]'],
+    ['tp-acc-claude-3', '3.[car]'],
+    ['tp-acc-claude-2', '2.[kimron]'],
+    ['tp-acc-claude-5', '5.[off]'],
+  ]);
+  // Original accounts array order is untouched.
+  assert.deepEqual(hud.status.accounts.map((a) => a.name), mixed.map((a) => a.name));
 });

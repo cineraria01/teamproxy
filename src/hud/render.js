@@ -50,6 +50,19 @@ export function asciiName(value) {
   return out;
 }
 
+/** Bracketed label `[...]` of an account name when present, else the trimmed name (matches Herdr HUD). */
+export function displayAccountName(value) {
+  if (value == null) return '';
+  const clean = String(value).trim();
+  if (!clean) return '';
+  const match = /\[([^[\]]+)\]/.exec(clean);
+  if (match) {
+    const inner = match[1].trim();
+    if (inner) return `[${inner}]`;
+  }
+  return clean;
+}
+
 const ISO = /^\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?)?(Z|[+-]\d{2}(:?\d{2})?)?$/i;
 /** Epoch ms of an epoch-ms number or an ISO string (a naive one is local time), else null. */
 export function toMs(value) {
@@ -169,16 +182,30 @@ export const POOLS = {
   cursor: { title: 'TeamBuild', command: 'teambuild', addAccount: 'teambuild login --name cursor-1' },
 };
 
+/** Display bucket: 0 = usable now, 1 = enabled but unavailable (limit/wait/cool/error), 2 = disabled. */
+function displayBucket(account) {
+  if (account.enabled === false || account.disabled === true) return 2;
+  if (account.usable === false || account.status === 'error') return 1;
+  return 0;
+}
+
 /**
- * Rows in display order: the proxy's selection `order` when every row has one; otherwise config order (only a
- * proxy from before 2026-11-23 omits it). `n` is the account number (local status: the position).
+ * Rows in display order: usable accounts first, then enabled-but-unavailable (limit/wait/cool/error),
+ * then disabled; within each bucket, the proxy's selection `order` when every row has one, else received order
+ * (only a proxy from before 2026-11-23 omits it). `n` is the account number (local status: the position).
  */
 export function displayOrder(accounts) {
-  const numbered = accounts.map((a, i) => ({ n: Number.isInteger(a.n) ? a.n : i + 1, account: a }));
-  if (accounts.length && accounts.every(a => Number.isInteger(a.order))) {
-    return numbered.sort((x, y) => x.account.order - y.account.order || x.n - y.n);
-  }
-  return numbered;
+  const numbered = accounts.map((a, i) => ({ n: Number.isInteger(a.n) ? a.n : i + 1, account: a, idx: i }));
+  const hasOrder = accounts.length > 0 && accounts.every(a => Number.isInteger(a.order));
+  return numbered
+    .sort((x, y) => {
+      const bx = displayBucket(x.account);
+      const by = displayBucket(y.account);
+      if (bx !== by) return bx - by;
+      if (hasOrder) return x.account.order - y.account.order || x.n - y.n;
+      return x.idx - y.idx;
+    })
+    .map(({ n, account }) => ({ n, account }));
 }
 
 /** Is this row the pool's current account (`>`)? */
@@ -249,7 +276,7 @@ export function renderPool(data, { now = Date.now(), color = false, width = 100,
       const until = Math.max(...Object.values(account.capacityCooling).map(v => toMs(v) ?? 0));
       label = `cool ${untilShort(until, now)}`;
     }
-    const name = account.name || `account-${n}`;
+    const name = displayAccountName(account.name) || `account-${n}`;
     // The dashboard's priority badge (tied priorities share it); the name gives way so it stays visible.
     const badge = Number.isInteger(account.rank) ? ` #${account.rank}` : '';
     rows.push(row({
@@ -320,7 +347,7 @@ export function fitPool(data, { pool = 'codex', maxLines = 20, width = 100, colo
     const shownState = ['ready', 'busy', 'back'].includes(state) ? '' : ` ${state}`;
     const bars = gauges.map(([label, key]) => `${label}${pct(quotaWindow(quota, key)[0])}`).join(' ');
     const tag = isManual(data, account) ? ' manual' : '';
-    return clipLine(`${marker}${n}.${slice(asciiName(account.name || `account-${n}`), 12)}${shownState} ${bars}${tag}`, width);
+    return clipLine(`${marker}${n}.${slice(asciiName(displayAccountName(account.name) || `account-${n}`), 12)}${shownState} ${bars}${tag}`, width);
   });
   const SEP = ' | ';
   const joined = parts => parts.join(SEP);
@@ -599,7 +626,7 @@ export function claudeRows(data, { now = Date.now(), theme = claudeTheme(), pinn
   for (const { n, account } of displayOrder(accounts)) {
     // The badge stays visible: the name gives way to it.
     const badge = Number.isInteger(account.rank) ? ` #${account.rank}` : '';
-    const name = slice(asciiName(account.name || '?'), NAME_W - badge.length) + badge;
+    const name = slice(asciiName(displayAccountName(account.name) || '?'), NAME_W - badge.length) + badge;
     const current = pinned != null ? n === pinned : account.name === data.currentAccount;
     const accent = T.rowColors.length ? T.rowColors[(n - 1) % T.rowColors.length] : T.DIM;
     const bg = rowBg();

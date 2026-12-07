@@ -544,11 +544,20 @@ export function isManualAccount(account: AccountStatus, status: ProxyStatus): bo
   return Boolean(status.manualAccount?.name && account.name === status.manualAccount.name);
 }
 
+function displayBucket(account: AccountStatus): number {
+  if (account.enabled === false) return 2;
+  if (account.usable === false || account.status === "error") return 1;
+  return 0;
+}
+
 export function displayOrder(accounts: AccountStatus[]): OrderedAccount[] {
   const indexed = accounts.map((account, i) => ({ account, configIndex: i + 1 }));
   const hasOrder = accounts.some((a) => typeof a.order === "number");
-  if (!hasOrder) return indexed;
   return [...indexed].sort((a, b) => {
+    const ba = displayBucket(a.account);
+    const bb = displayBucket(b.account);
+    if (ba !== bb) return ba - bb;
+    if (!hasOrder) return a.configIndex - b.configIndex;
     const oa = typeof a.account.order === "number" ? a.account.order : 9999;
     const ob = typeof b.account.order === "number" ? b.account.order : 9999;
     return oa - ob || a.configIndex - b.configIndex;
