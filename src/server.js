@@ -5251,10 +5251,11 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
         return;
       }
 
-      // A 429 while a window is already inside the release margin counts as
-      // that window being spent. The pin is what isExhausted / isModelExhausted
-      // read below; an account far from its limit is unchanged.
-      accountManager.latchNearQuota(account);
+      // A 429 while a window is inside the release margin counts as that window
+      // being spent. A window already over the threshold explains the 429, so
+      // the latch leaves the others alone. The pin is what isExhausted /
+      // isModelExhausted read below; an account far from its limit is unchanged.
+      accountManager.latchNearQuota(account, ctx.model);
 
       // A model-scoped exhaustion must only exclude this account for that model.
       // Globally throttling it would unnecessarily remove healthy Sonnet/Haiku

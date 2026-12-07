@@ -33,12 +33,13 @@ export const QUOTA_RELEASE_MARGIN = 0.01;
 
 // Keep an over-threshold reading when the new one only dips back into the
 // band, so every reader of the stored number (selection, isUsableView, status)
-// stays limited together. A new window (its reset changed, or the old one
-// already passed) and a drop below the margin take the new reading.
+// stays limited together. A reset that has passed, or moved earlier, is a new
+// window. A reset that only moves later is the same window: an idle 5h reset
+// slides forward by minutes between polls, and a 1s drift must not release.
 function holdUtilization(previous, next, prevReset, nextReset, threshold, now = Date.now()) {
   if (!Number.isFinite(next)) return null;
   if (Number.isFinite(prevReset) && prevReset <= now) return next;
-  if (Number.isFinite(prevReset) && Number.isFinite(nextReset) && prevReset !== nextReset) return next;
+  if (Number.isFinite(prevReset) && Number.isFinite(nextReset) && nextReset < prevReset) return next;
   const floor = threshold - QUOTA_RELEASE_MARGIN;
   if (Number.isFinite(previous) && previous >= threshold && next >= floor && next < threshold) {
     return previous;
@@ -1717,12 +1718,16 @@ export class AccountManager {
           reset,
         };
       };
+      const keptBlock = Number.isFinite(previous[name]?.blockedUntil) && previous[name].blockedUntil > now
+        ? previous[name].blockedUntil
+        : null;
       next[name] = {
         fiveHour: window(groups[name]?.fiveHour, previous[name]?.fiveHour),
         weekly: window(groups[name]?.weekly, previous[name]?.weekly),
-        blockedUntil: Number.isFinite(previous[name]?.blockedUntil) && previous[name].blockedUntil > now
-          ? previous[name].blockedUntil
-          : null,
+        blockedUntil: keptBlock,
+        // Only a near-limit block may lift when the group drops clear of the
+        // margin. A real exhaustion block has no reason and stays.
+        blockedReason: keptBlock != null && previous[name]?.blockedReason === 'near' ? 'near' : null,
       };
     }
     const exhausted = next[exhaustedGroup];
@@ -1731,7 +1736,21 @@ export class AccountManager {
         .filter(w => Number.isFinite(w.reset) && w.reset > now
           && (w.utilization == null || w.utilization >= this.switchThreshold))
         .map(w => w.reset);
-      if (resets.length) exhausted.blockedUntil = Math.max(...resets);
+      if (resets.length) {
+        exhausted.blockedUntil = Math.max(...resets);
+        exhausted.blockedReason = null;
+      }
+    }
+    const floor = this.switchThreshold - QUOTA_RELEASE_MARGIN;
+    for (const entry of Object.values(next)) {
+      if (entry.blockedReason !== 'near') continue;
+      const stillNear = [entry.fiveHour, entry.weekly].some(w =>
+        Number.isFinite(w?.utilization) && w.utilization >= floor
+        && !(Number.isFinite(w.reset) && w.reset <= now));
+      if (!stillNear) {
+        entry.blockedUntil = null;
+        entry.blockedReason = null;
+      }
     }
     account.quota.agyGroups = next;
     account.quota.agyQuotaAt = now;
@@ -1765,8 +1784,10 @@ export class AccountManager {
   }
 
   /**
-   * A near-limit 429 counts as that window being spent. Hold the group until
-   * the window resets; `_isAgyGroupNear` already treats `blockedUntil` as limited.
+   * A near-limit 429 counts as the fullest window of `group` being spent.
+   * Hold that group until that window's reset. Mark the block `near` so a
+   * later reading below the margin can lift it; a real exhaustion block is
+   * left alone. `_isAgyGroupNear` already treats `blockedUntil` as limited.
    */
   blockAgyGroupUntilReset(accountIndex, group) {
     const account = this._resolve(accountIndex);
@@ -1774,12 +1795,17 @@ export class AccountManager {
     if (!account || !entry || (group !== 'gemini' && group !== '3p')) return false;
     const now = Date.now();
     const floor = this.switchThreshold - QUOTA_RELEASE_MARGIN;
-    const resets = [entry.fiveHour, entry.weekly]
-      .filter(window => Number.isFinite(window?.utilization) && window.utilization >= floor
-        && Number.isFinite(window.reset) && window.reset > now)
-      .map(window => window.reset);
-    if (!resets.length) return false;
-    entry.blockedUntil = Math.max(entry.blockedUntil || 0, ...resets);
+    const windows = [entry.fiveHour, entry.weekly].filter(window =>
+      Number.isFinite(window?.utilization) && window.utilization >= floor
+      && Number.isFinite(window.reset) && window.reset > now);
+    if (!windows.length) return false;
+    // Fullest window first; a tie takes the earlier reset.
+    windows.sort((a, b) => b.utilization - a.utilization || a.reset - b.reset);
+    if (entry.blockedReason !== 'near' && Number.isFinite(entry.blockedUntil) && entry.blockedUntil > now) {
+      return false;
+    }
+    entry.blockedUntil = windows[0].reset;
+    entry.blockedReason = 'near';
     console.log(`[TeamAgy] Account "${account.name}" ${group} near its limit and rejected — out of rotation until ${new Date(entry.blockedUntil).toISOString()}`);
     return true;
   }
@@ -1788,27 +1814,48 @@ export class AccountManager {
    * A 429 while a Claude window sits inside the release margin counts as that
    * window being spent. Pin it to the threshold so the existing
    * `>= switchThreshold` check holds until the reset or a clear drop.
-   * agy uses `blockedUntil` instead; grok and cursor do not gate on the meter.
+   * A window already at the threshold explains the 429, so nothing is pinned.
+   * At most one unified window (the one that resets sooner) and, when `model`
+   * has one, only that model-weekly label. agy uses `blockedUntil`. grok,
+   * cursor and codex do not gate on this meter.
    */
-  latchNearQuota(account) {
-    if (!account || account.provider === 'agy' || account.provider === 'grok' || account.provider === 'cursor') {
+  latchNearQuota(account, model) {
+    if (!account || account.provider === 'agy' || account.provider === 'grok'
+        || account.provider === 'cursor' || account.provider === 'codex') {
       return false;
     }
     const now = Date.now();
     const floor = this.switchThreshold - QUOTA_RELEASE_MARGIN;
     const q = account.quota;
+    const live = reset => !(Number.isFinite(reset) && reset <= now);
+    const over = (value, reset) => Number.isFinite(value) && value >= this.switchThreshold && live(reset);
+    const inBand = (value, reset) => Number.isFinite(value) && value >= floor && value < this.switchThreshold && live(reset);
+    const explained = (q.sessionWindowStated !== false && over(q.unified5h, q.unified5hReset))
+      || over(q.unified7d, q.unified7dReset)
+      || Object.values(q.modelWeekly || {}).some(win => win && over(win.utilization, win.reset));
+    if (explained) return false;
+
     let latched = false;
-    const lift = (value, reset) => {
-      if (!Number.isFinite(value) || value < floor || value >= this.switchThreshold) return value;
-      if (Number.isFinite(reset) && reset <= now) return value;
+    const five = q.sessionWindowStated !== false && inBand(q.unified5h, q.unified5hReset);
+    const week = inBand(q.unified7d, q.unified7dReset);
+    if (five && week) {
+      const fiveReset = Number.isFinite(q.unified5hReset) ? q.unified5hReset : Infinity;
+      const weekReset = Number.isFinite(q.unified7dReset) ? q.unified7dReset : Infinity;
+      if (fiveReset <= weekReset) q.unified5h = this.switchThreshold;
+      else q.unified7d = this.switchThreshold;
       latched = true;
-      return this.switchThreshold;
-    };
-    if (q.sessionWindowStated !== false) q.unified5h = lift(q.unified5h, q.unified5hReset);
-    q.unified7d = lift(q.unified7d, q.unified7dReset);
-    for (const win of Object.values(q.modelWeekly || {})) {
-      if (!win) continue;
-      win.utilization = lift(win.utilization, win.reset);
+    } else if (five) {
+      q.unified5h = this.switchThreshold;
+      latched = true;
+    } else if (week) {
+      q.unified7d = this.switchThreshold;
+      latched = true;
+    }
+    const label = modelQuotaLabel(model);
+    const win = label ? q.modelWeekly?.[label] : null;
+    if (win && inBand(win.utilization, win.reset)) {
+      win.utilization = this.switchThreshold;
+      latched = true;
     }
     return latched;
   }
