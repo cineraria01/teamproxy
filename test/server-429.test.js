@@ -99,10 +99,10 @@ test('account-exhaustion 429 switches to the next account immediately, no sleep'
   }
 });
 
-// A Fable 429 while the Fable window is only inside the release margin pins
-// that window. It must not pin the account-level weekly window, so Sonnet
-// stays available. The request model has to reach the latch.
-test('a Fable 429 inside the release margin pins only that model window', async () => {
+// A Fable 429 whose windows are only inside the release margin reports those
+// measurements and nothing else. The proxy does not guess a window and pin it,
+// so Sonnet stays available. Upstream names a real rejection with its own headers.
+test('a Fable 429 inside the release margin does not pin either window', async () => {
   const reset = Math.floor(Date.now() / 1000) + 5 * 24 * 3600;
   const upstream = http.createServer((req, res) => {
     const auth = req.headers['authorization'] || '';
@@ -110,7 +110,9 @@ test('a Fable 429 inside the release margin pins only that model window', async 
       res.writeHead(429, {
         'content-type': 'application/json',
         'retry-after': '60',
-        'anthropic-ratelimit-unified-7d-utilization': '0.50',
+        'anthropic-ratelimit-unified-5h-utilization': '0.2',
+        'anthropic-ratelimit-unified-5h-reset': String(reset),
+        'anthropic-ratelimit-unified-7d-utilization': '0.985',
         'anthropic-ratelimit-unified-7d-reset': String(reset),
         'anthropic-ratelimit-unified-7d_oi-utilization': '0.985',
         'anthropic-ratelimit-unified-7d_oi-reset': String(reset),
@@ -147,11 +149,10 @@ test('a Fable 429 inside the release margin pins only that model window', async 
     await res.text();
     assert.equal(res.status, 200);
     const [a] = am.accounts;
-    assert.equal(a.quota.modelWeekly['7d_oi'].utilization, 0.99);
-    assert.equal(a.quota.unified7d, 0.50);
+    assert.equal(a.quota.modelWeekly['7d_oi'].utilization, 0.985);
+    assert.equal(a.quota.unified7d, 0.985);
     assert.equal(a.status, 'active');
     assert.equal(am._isAvailable(a, 'claude-sonnet-4-5'), true);
-    assert.equal(am._isAvailable(a, 'claude-fable-5'), false);
   } finally {
     proxy.close();
     upstream.close();
