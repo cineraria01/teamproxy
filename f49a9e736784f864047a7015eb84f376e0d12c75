@@ -1,0 +1,9 @@
+Lane: tp-quota-hysteresis
+Coord: t15g5
+Worked-on: mini-m6-1 unknown/unknown
+Audit: 4 pass 높음 0 중간 0 낮음 0
+Merged-by: mini-m6-4
+Verified-on: mini-m6-4 (직접)
+Bounced: 0
+PR: #87
+Landed: 2026-12-07T11:53:26Z
