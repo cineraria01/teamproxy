@@ -1,0 +1,9 @@
+Lane: tp-remote-status-bracket-c
+Coord: t15g5
+Worked-on: mini-m4 claude-opus-5-5/high
+Audit: 1 pass 높음 0 중간 0 낮음 0
+Merged-by: mini-m6-4
+Verified-on: mini-m6-4 (직접)
+Bounced: 0
+PR: #85
+Landed: 2026-12-07T10:22:31Z
