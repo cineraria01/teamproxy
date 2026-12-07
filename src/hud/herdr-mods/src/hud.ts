@@ -9,8 +9,10 @@ import {
   accountVisualState,
   agy3pWindow,
   asciiName,
+  claudeFableWindow,
   collectTabWorkers,
   detectActiveTabContext,
+  displayAccountName,
   displayOrder,
   fetchPoolStatus,
   fleetAverages,
@@ -22,6 +24,8 @@ import {
   untilShort,
   unusableReason,
 } from "./pools.js";
+
+export { claudeFableWindow, displayAccountName, fleetAverages };
 import type { AccountStatus, ActiveTabContext, PoolConfig, PoolId, ProxyStatus } from "./types.js";
 
 const HUD_NODE_ID = "teamproxy-hud";
@@ -296,7 +300,7 @@ export default class TeamProxyHud extends View {
   private runAccountAction(action: "use" | "enable" | "disable", account: AccountStatus, cx: Context): void {
     if (this.busy || !this.pool || !this.config || !this.status) return;
     const nowMs = Date.now();
-    const shown = asciiName(account.name);
+    const shown = displayAccountName(account.name);
 
     if (action === "disable") {
       if (!this.confirmDisable || this.confirmDisable.name !== account.name || nowMs >= this.confirmDisable.until) {
@@ -341,7 +345,7 @@ export default class TeamProxyHud extends View {
         const res = await postPoolAction(cfg, `/teamproxy/accounts/${idx + 1}/${action}`, { name: targetName });
         if (res.status >= 200 && res.status < 300) {
           if (action === "use") {
-            const tail = was && was !== targetName ? ` (처리 중인 요청은 ${asciiName(was)}에서 끝남)` : "";
+            const tail = was && was !== targetName ? ` (처리 중인 요청은 ${displayAccountName(was)}에서 끝남)` : "";
             this.say(true, `이 계정 쓰기: ${shown} — 다음 요청부터 ${shown}${tail}`);
           } else {
             this.say(true, `${action === "enable" ? "켬" : "끔"}: ${shown}`);
@@ -400,9 +404,9 @@ export default class TeamProxyHud extends View {
             const released = typeof d.released === "string" ? d.released : null;
             const current = typeof d.current === "string" ? d.current : null;
             if (!released) {
-              this.say(true, `이미 자동 순서입니다${current ? ` (지금 ${asciiName(current)})` : ""}`);
+              this.say(true, `이미 자동 순서입니다${current ? ` (지금 ${displayAccountName(current)})` : ""}`);
             } else {
-              this.say(true, `자동으로: ${asciiName(released)} 수동 풀림${current ? ` — 지금 ${asciiName(current)}` : ""}`);
+              this.say(true, `자동으로: ${displayAccountName(released)} 수동 풀림${current ? ` — 지금 ${displayAccountName(current)}` : ""}`);
             }
           } else {
             const m = typeof d.measured === "number" ? d.measured : null;
@@ -465,14 +469,17 @@ export default class TeamProxyHud extends View {
     const cur = isCurrentAccount(account, status);
     const manual = isManualAccount(account, status);
     const st = accountVisualState(account, nowMs);
-    const name = asciiName(account.name);
+    const name = displayAccountName(account.name);
     const q = account.quota ?? {};
     const p3Win = agy3pWindow(q);
     const p3 = p3Win.used;
     const p3Reset = p3Win.reset;
+    const fableWin = pool === "claude" ? claudeFableWindow(q) : { used: null, reset: null };
     const show5h = pool !== "claude" || q.sessionWindowStated !== false || typeof q.unified5h === "number";
     const show7d = pool !== "grok" && pool !== "cursor";
+    const showFable = pool === "claude";
     const show3p = pool === "agy";
+    const barW = showFable ? 36 : 46;
 
     const stateColor =
       st === "busy"
@@ -540,8 +547,9 @@ export default class TeamProxyHud extends View {
           .child(`${configIndex}.${name}`),
       )
       .child(div().w(44).flex_none().text_size(11).text_color(stateColor).truncate().child(stateText))
-      .when(show5h, (el) => el.child(renderBar(pool === "grok" ? "RL" : pool === "cursor" ? "Use" : "5h", q.unified5h, q.unified5hReset, nowMs, t)))
-      .when(show7d, (el) => el.child(renderBar("7d", q.unified7d, q.unified7dReset, nowMs, t)))
+      .when(show5h, (el) => el.child(renderBar(pool === "grok" ? "RL" : pool === "cursor" ? "Use" : "5h", q.unified5h, q.unified5hReset, nowMs, t, barW)))
+      .when(show7d, (el) => el.child(renderBar("7d", q.unified7d, q.unified7dReset, nowMs, t, barW)))
+      .when(showFable, (el) => el.child(renderBar("Fbl", fableWin.used, fableWin.reset, nowMs, t, barW)))
       .when(show3p, (el) => el.child(renderBar("3p", p3, p3Reset, nowMs, t, 36)))
       .when(manual, (el) =>
         el.child(
@@ -626,6 +634,7 @@ export default class TeamProxyHud extends View {
     const thresholdPct = typeof status?.switchThreshold === "number" ? `${Math.round(status.switchThreshold * 100)}%` : "99%";
     const ordered = status ? displayOrder(status.accounts) : [];
     const fleet = status && status.accounts.length > 1 ? fleetAverages(status.accounts) : null;
+    const fleetBarW = pool === "claude" ? 36 : 46;
 
     return v_flex()
       .id("tp-hud")
@@ -696,10 +705,11 @@ export default class TeamProxyHud extends View {
             .child(div().w(12).flex_none())
             .child(div().w(150).flex_none().text_size(11).font_semibold().text_color(t.muted).child(`FLEET  x${status?.accounts.length ?? 0}`))
             .child(div().w(44).flex_none().text_size(11).text_color(t.dim).child("avg"))
-            .when(fleet?.avg5h !== null, (row) => row.child(renderBar("5h", fleet?.avg5h, fleet?.soon5h, nowMs, t)))
+            .when(fleet?.avg5h !== null, (row) => row.child(renderBar("5h", fleet?.avg5h, fleet?.soon5h, nowMs, t, fleetBarW)))
             .when(fleet?.avg7d !== null && pool !== "grok" && pool !== "cursor", (row) =>
-              row.child(renderBar("7d", fleet?.avg7d, fleet?.soon7d, nowMs, t)),
+              row.child(renderBar("7d", fleet?.avg7d, fleet?.soon7d, nowMs, t, fleetBarW)),
             )
+            .when(pool === "claude", (row) => row.child(renderBar("Fbl", fleet?.avgFable, fleet?.soonFable, nowMs, t, fleetBarW)))
             .when(pool === "agy", (row) => row.child(renderBar("3p", fleet?.avg3p, null, nowMs, t, 36))),
         ),
       )

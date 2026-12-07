@@ -93,6 +93,17 @@ export function asciiName(raw: string | null | undefined): string {
   return out;
 }
 
+export function displayAccountName(raw: string | null | undefined): string {
+  const clean = asciiName(raw).trim();
+  if (!clean) return "";
+  const match = /\[([^\[\]]+)\]/.exec(clean);
+  if (match) {
+    const inner = match[1].trim();
+    if (inner) return `[${inner}]`;
+  }
+  return clean;
+}
+
 export function isLegacyFooterTerminal(term: RawTerminal | undefined | null): boolean {
   if (!term) return false;
   const cmd = typeof term.command === "string" ? term.command : "";
@@ -484,6 +495,21 @@ export function agy3pWindow(quota: AccountStatus["quota"]): { used: number | nul
   return best ?? { used: null, reset: null };
 }
 
+export function claudeFableWindow(quota: AccountStatus["quota"]): { used: number | null; reset: number | null } {
+  if (!quota) return { used: null, reset: null };
+  if (typeof quota.unified7dFable === "number" && Number.isFinite(quota.unified7dFable)) {
+    return { used: quota.unified7dFable, reset: toMs(quota.unified7dFableReset) };
+  }
+  const weekly = quota.modelWeekly?.["7d_oi"];
+  if (weekly && typeof weekly.utilization === "number" && Number.isFinite(weekly.utilization)) {
+    return { used: weekly.utilization, reset: toMs(weekly.reset) };
+  }
+  if (typeof quota.unified7dSonnet === "number" && Number.isFinite(quota.unified7dSonnet)) {
+    return { used: quota.unified7dSonnet, reset: toMs(quota.unified7dSonnetReset) };
+  }
+  return { used: null, reset: null };
+}
+
 export function accountVisualState(account: AccountStatus, nowMs: number): AccountVisualState {
   if (account.enabled === false) return "off";
   if (account.status === "error") return "error";
@@ -569,16 +595,20 @@ export function fleetAverages(accounts: AccountStatus[]): {
   avg5h: number | null;
   avg7d: number | null;
   avg3p: number | null;
+  avgFable: number | null;
   soon5h: number | null;
   soon7d: number | null;
+  soonFable: number | null;
 } {
   const enabled = accounts.filter((a) => a.enabled !== false);
   const list = enabled.length ? enabled : accounts;
   const vals5h: number[] = [];
   const vals7d: number[] = [];
   const vals3p: number[] = [];
+  const valsFable: number[] = [];
   let soon5h: number | null = null;
   let soon7d: number | null = null;
+  let soonFable: number | null = null;
 
   for (const a of list) {
     const q = a.quota;
@@ -587,6 +617,13 @@ export function fleetAverages(accounts: AccountStatus[]): {
     if (typeof q.unified7d === "number") vals7d.push(q.unified7d);
     const p3 = agy3pWindow(q).used;
     if (typeof p3 === "number") vals3p.push(p3);
+    const fable = claudeFableWindow(q);
+    if (typeof fable.used === "number") {
+      valsFable.push(fable.used);
+      if (typeof fable.reset === "number" && (soonFable === null || fable.reset < soonFable)) {
+        soonFable = fable.reset;
+      }
+    }
     if (typeof q.unified5hReset === "number" && (soon5h === null || q.unified5hReset < soon5h)) {
       soon5h = q.unified5hReset;
     }
@@ -596,5 +633,13 @@ export function fleetAverages(accounts: AccountStatus[]): {
   }
 
   const avg = (arr: number[]) => (arr.length ? arr.reduce((s, v) => s + v, 0) / arr.length : null);
-  return { avg5h: avg(vals5h), avg7d: avg(vals7d), avg3p: avg(vals3p), soon5h, soon7d };
+  return {
+    avg5h: avg(vals5h),
+    avg7d: avg(vals7d),
+    avg3p: avg(vals3p),
+    avgFable: avg(valsFable),
+    soon5h,
+    soon7d,
+    soonFable,
+  };
 }

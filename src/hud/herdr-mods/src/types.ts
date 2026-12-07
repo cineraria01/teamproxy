@@ -34,12 +34,16 @@ export interface AccountQuota {
   unified7d?: number | null;
   unified5hReset?: number | null;
   unified7dReset?: number | null;
+  unified7dFable?: number | null;
+  unified7dFableReset?: number | null;
+  unified7dSonnet?: number | null;
+  unified7dSonnetReset?: number | null;
   sessionWindowStated?: boolean | null;
   agyGroups?: {
     gemini?: QuotaGroup;
     "3p"?: QuotaGroup;
   };
-  modelWeekly?: Record<string, { utilization?: number | null; reset?: number | null }>;
+  modelWeekly?: Record<string, { utilization?: number | null; reset?: number | null; at?: number | null }>;
   grokRateLimit?: {
     requestsUsed?: number | null;
     tokensUsed?: number | null;

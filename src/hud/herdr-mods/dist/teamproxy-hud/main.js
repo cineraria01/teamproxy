@@ -70,6 +70,16 @@ function asciiName(raw) {
   }
   return out;
 }
+function displayAccountName(raw) {
+  const clean = asciiName(raw).trim();
+  if (!clean) return "";
+  const match = /\[([^\[\]]+)\]/.exec(clean);
+  if (match) {
+    const inner = match[1].trim();
+    if (inner) return `[${inner}]`;
+  }
+  return clean;
+}
 function isLegacyFooterTerminal(term) {
   if (!term) return false;
   const cmd = typeof term.command === "string" ? term.command : "";
@@ -393,6 +403,20 @@ function agy3pWindow(quota) {
   }
   return best ?? { used: null, reset: null };
 }
+function claudeFableWindow(quota) {
+  if (!quota) return { used: null, reset: null };
+  if (typeof quota.unified7dFable === "number" && Number.isFinite(quota.unified7dFable)) {
+    return { used: quota.unified7dFable, reset: toMs(quota.unified7dFableReset) };
+  }
+  const weekly = quota.modelWeekly?.["7d_oi"];
+  if (weekly && typeof weekly.utilization === "number" && Number.isFinite(weekly.utilization)) {
+    return { used: weekly.utilization, reset: toMs(weekly.reset) };
+  }
+  if (typeof quota.unified7dSonnet === "number" && Number.isFinite(quota.unified7dSonnet)) {
+    return { used: quota.unified7dSonnet, reset: toMs(quota.unified7dSonnetReset) };
+  }
+  return { used: null, reset: null };
+}
 function accountVisualState(account, nowMs) {
   if (account.enabled === false) return "off";
   if (account.status === "error") return "error";
@@ -472,8 +496,10 @@ function fleetAverages(accounts) {
   const vals5h = [];
   const vals7d = [];
   const vals3p = [];
+  const valsFable = [];
   let soon5h = null;
   let soon7d = null;
+  let soonFable = null;
   for (const a of list) {
     const q = a.quota;
     if (!q) continue;
@@ -481,6 +507,13 @@ function fleetAverages(accounts) {
     if (typeof q.unified7d === "number") vals7d.push(q.unified7d);
     const p3 = agy3pWindow(q).used;
     if (typeof p3 === "number") vals3p.push(p3);
+    const fable = claudeFableWindow(q);
+    if (typeof fable.used === "number") {
+      valsFable.push(fable.used);
+      if (typeof fable.reset === "number" && (soonFable === null || fable.reset < soonFable)) {
+        soonFable = fable.reset;
+      }
+    }
     if (typeof q.unified5hReset === "number" && (soon5h === null || q.unified5hReset < soon5h)) {
       soon5h = q.unified5hReset;
     }
@@ -489,7 +522,15 @@ function fleetAverages(accounts) {
     }
   }
   const avg = (arr) => arr.length ? arr.reduce((s, v) => s + v, 0) / arr.length : null;
-  return { avg5h: avg(vals5h), avg7d: avg(vals7d), avg3p: avg(vals3p), soon5h, soon7d };
+  return {
+    avg5h: avg(vals5h),
+    avg7d: avg(vals7d),
+    avg3p: avg(vals3p),
+    avgFable: avg(valsFable),
+    soon5h,
+    soon7d,
+    soonFable
+  };
 }
 
 // src/hud.ts
@@ -701,7 +742,7 @@ var TeamProxyHud = class extends View {
   runAccountAction(action, account, cx) {
     if (this.busy || !this.pool || !this.config || !this.status) return;
     const nowMs = Date.now();
-    const shown = asciiName(account.name);
+    const shown = displayAccountName(account.name);
     if (action === "disable") {
       if (!this.confirmDisable || this.confirmDisable.name !== account.name || nowMs >= this.confirmDisable.until) {
         this.confirmDisable = { name: account.name, until: nowMs + CONFIRM_MS };
@@ -742,7 +783,7 @@ var TeamProxyHud = class extends View {
         const res = await postPoolAction(cfg, `/teamproxy/accounts/${idx + 1}/${action}`, { name: targetName });
         if (res.status >= 200 && res.status < 300) {
           if (action === "use") {
-            const tail = was && was !== targetName ? ` (\uCC98\uB9AC \uC911\uC778 \uC694\uCCAD\uC740 ${asciiName(was)}\uC5D0\uC11C \uB05D\uB0A8)` : "";
+            const tail = was && was !== targetName ? ` (\uCC98\uB9AC \uC911\uC778 \uC694\uCCAD\uC740 ${displayAccountName(was)}\uC5D0\uC11C \uB05D\uB0A8)` : "";
             this.say(true, `\uC774 \uACC4\uC815 \uC4F0\uAE30: ${shown} \u2014 \uB2E4\uC74C \uC694\uCCAD\uBD80\uD130 ${shown}${tail}`);
           } else {
             this.say(true, `${action === "enable" ? "\uCF2C" : "\uB054"}: ${shown}`);
@@ -797,9 +838,9 @@ var TeamProxyHud = class extends View {
             const released = typeof d.released === "string" ? d.released : null;
             const current = typeof d.current === "string" ? d.current : null;
             if (!released) {
-              this.say(true, `\uC774\uBBF8 \uC790\uB3D9 \uC21C\uC11C\uC785\uB2C8\uB2E4${current ? ` (\uC9C0\uAE08 ${asciiName(current)})` : ""}`);
+              this.say(true, `\uC774\uBBF8 \uC790\uB3D9 \uC21C\uC11C\uC785\uB2C8\uB2E4${current ? ` (\uC9C0\uAE08 ${displayAccountName(current)})` : ""}`);
             } else {
-              this.say(true, `\uC790\uB3D9\uC73C\uB85C: ${asciiName(released)} \uC218\uB3D9 \uD480\uB9BC${current ? ` \u2014 \uC9C0\uAE08 ${asciiName(current)}` : ""}`);
+              this.say(true, `\uC790\uB3D9\uC73C\uB85C: ${displayAccountName(released)} \uC218\uB3D9 \uD480\uB9BC${current ? ` \u2014 \uC9C0\uAE08 ${displayAccountName(current)}` : ""}`);
             }
           } else {
             const m = typeof d.measured === "number" ? d.measured : null;
@@ -833,14 +874,17 @@ var TeamProxyHud = class extends View {
     const cur = isCurrentAccount(account, status);
     const manual = isManualAccount(account, status);
     const st = accountVisualState(account, nowMs);
-    const name = asciiName(account.name);
+    const name = displayAccountName(account.name);
     const q = account.quota ?? {};
     const p3Win = agy3pWindow(q);
     const p3 = p3Win.used;
     const p3Reset = p3Win.reset;
+    const fableWin = pool === "claude" ? claudeFableWindow(q) : { used: null, reset: null };
     const show5h = pool !== "claude" || q.sessionWindowStated !== false || typeof q.unified5h === "number";
     const show7d = pool !== "grok" && pool !== "cursor";
+    const showFable = pool === "claude";
     const show3p = pool === "agy";
+    const barW = showFable ? 36 : 46;
     const stateColor = st === "busy" ? t.ansi2 ?? t.done : st === "ready" || st === "back" ? cur ? t.ansi2 ?? t.done : t.muted : st === "off" ? t.dim : st === "wait" || st === "cool" ? t.ansi3 ?? t.working : t.ansi1 ?? t.blocked;
     const stateText = st === "off" ? "off" : st === "error" ? "err" : st === "wait" ? `wait ${untilShort(account.rateLimitedUntil, nowMs)}`.trim() : st === "cool" ? "cool" : st === "limit" ? "limit" : st === "busy" ? "busy" : st === "back" ? "back" : "ready";
     const isConfirming = this.confirmDisable?.name === account.name && nowMs < this.confirmDisable.until;
@@ -848,7 +892,7 @@ var TeamProxyHud = class extends View {
       div().w(12).flex_none().text_size(11.5).font_bold().text_color(st === "busy" ? t.ansi2 ?? t.done : cur ? t.accent : t.dim).child(st === "busy" ? "*" : cur ? ">" : " ")
     ).child(
       div().w(150).flex_none().truncate().text_size(11.5).font_medium().text_color(st === "off" ? t.dim : t.foreground).child(`${configIndex}.${name}`)
-    ).child(div().w(44).flex_none().text_size(11).text_color(stateColor).truncate().child(stateText)).when(show5h, (el) => el.child(renderBar(pool === "grok" ? "RL" : pool === "cursor" ? "Use" : "5h", q.unified5h, q.unified5hReset, nowMs, t))).when(show7d, (el) => el.child(renderBar("7d", q.unified7d, q.unified7dReset, nowMs, t))).when(show3p, (el) => el.child(renderBar("3p", p3, p3Reset, nowMs, t, 36))).when(
+    ).child(div().w(44).flex_none().text_size(11).text_color(stateColor).truncate().child(stateText)).when(show5h, (el) => el.child(renderBar(pool === "grok" ? "RL" : pool === "cursor" ? "Use" : "5h", q.unified5h, q.unified5hReset, nowMs, t, barW))).when(show7d, (el) => el.child(renderBar("7d", q.unified7d, q.unified7dReset, nowMs, t, barW))).when(showFable, (el) => el.child(renderBar("Fbl", fableWin.used, fableWin.reset, nowMs, t, barW))).when(show3p, (el) => el.child(renderBar("3p", p3, p3Reset, nowMs, t, 36))).when(
       manual,
       (el) => el.child(
         div().px(5).py(1).flex_none().rounded(4).bg(alpha(t.accent, "28")).text_size(10).font_semibold().text_color(t.accent).child("manual")
@@ -895,6 +939,7 @@ var TeamProxyHud = class extends View {
     const thresholdPct = typeof status?.switchThreshold === "number" ? `${Math.round(status.switchThreshold * 100)}%` : "99%";
     const ordered = status ? displayOrder(status.accounts) : [];
     const fleet = status && status.accounts.length > 1 ? fleetAverages(status.accounts) : null;
+    const fleetBarW = pool === "claude" ? 36 : 46;
     return v_flex().id("tp-hud").size_full().min_h(0).bg(t.chrome).border_t(1).border_color(t.border).text_color(t.foreground).overflow_hidden().child(
       h_flex().h(28).w_full().px(10).gap(8).flex_none().items_center().border_b(1).border_color(t.border).child(svg(meta.icon).size(13).flex_none().text_color(t.accent)).child(div().text_size(12).font_semibold().text_color(t.foreground).child(meta.title)).child(
         div().text_size(11).text_color(t.dim).child(
@@ -918,10 +963,10 @@ var TeamProxyHud = class extends View {
     ).when(
       Boolean(fleet),
       (el) => el.child(
-        h_flex().h(22).w_full().px(10).gap(8).flex_none().items_center().bg(t.background).border_b(1).border_color(t.border).child(div().w(12).flex_none()).child(div().w(150).flex_none().text_size(11).font_semibold().text_color(t.muted).child(`FLEET  x${status?.accounts.length ?? 0}`)).child(div().w(44).flex_none().text_size(11).text_color(t.dim).child("avg")).when(fleet?.avg5h !== null, (row) => row.child(renderBar("5h", fleet?.avg5h, fleet?.soon5h, nowMs, t))).when(
+        h_flex().h(22).w_full().px(10).gap(8).flex_none().items_center().bg(t.background).border_b(1).border_color(t.border).child(div().w(12).flex_none()).child(div().w(150).flex_none().text_size(11).font_semibold().text_color(t.muted).child(`FLEET  x${status?.accounts.length ?? 0}`)).child(div().w(44).flex_none().text_size(11).text_color(t.dim).child("avg")).when(fleet?.avg5h !== null, (row) => row.child(renderBar("5h", fleet?.avg5h, fleet?.soon5h, nowMs, t, fleetBarW))).when(
           fleet?.avg7d !== null && pool !== "grok" && pool !== "cursor",
-          (row) => row.child(renderBar("7d", fleet?.avg7d, fleet?.soon7d, nowMs, t))
-        ).when(pool === "agy", (row) => row.child(renderBar("3p", fleet?.avg3p, null, nowMs, t, 36)))
+          (row) => row.child(renderBar("7d", fleet?.avg7d, fleet?.soon7d, nowMs, t, fleetBarW))
+        ).when(pool === "claude", (row) => row.child(renderBar("Fbl", fleet?.avgFable, fleet?.soonFable, nowMs, t, fleetBarW))).when(pool === "agy", (row) => row.child(renderBar("3p", fleet?.avg3p, null, nowMs, t, 36)))
       )
     ).child(
       v_flex().id("tp-acc-scroll").flex_1().min_h(0).px(4).py(3).gap(1).bg(t.background).overflow_y_scrollbar().when(
@@ -947,5 +992,8 @@ var TeamProxyHud = class extends View {
   }
 };
 export {
-  TeamProxyHud as default
+  claudeFableWindow,
+  TeamProxyHud as default,
+  displayAccountName,
+  fleetAverages
 };
