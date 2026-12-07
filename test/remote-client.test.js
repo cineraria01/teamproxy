@@ -199,8 +199,30 @@ test('formatRemoteStatus: one row per account, active mark, priority, stale', ()
   const lines = text.split('\n');
   assert.match(lines[0], /원격 풀 claude · https:\/\/x\.ts\.net:8456 · 판 abc12345 · 처리 중 요청 2/);
   assert.match(lines[2], /^\*\s+1\s+claude-main\s+사용 중\s+45%\s+7%\s+20%\s+자동$/);
-  assert.match(lines[3], /^\s+2\s+claude-spare\s+꺼짐\s+-\s+-\s+-\s+1\s+오래된 값$/);
+  // Off accounts go last (usable first, then unavailable, then off).
+  assert.match(lines[3], /^\s+3\s+work\s+대기\s/);
+  assert.match(lines[4], /^\s+2\s+claude-spare\s+꺼짐\s+-\s+-\s+-\s+1\s+오래된 값$/);
   assert.equal(lines.length, 6);
+});
+
+test('formatRemoteStatus: bracketed labels as names, usable accounts above limited ones whatever their order', () => {
+  const accounts = [
+    { n: 1, name: 'lt-1 [cine]', enabled: true, active: true, order: 3, state: 'ready', usable: true },
+    { n: 2, name: 'lt-2 [kimron]', enabled: true, active: false, order: 2, state: 'limit', usable: false },
+    { n: 3, name: 'lt-3 [car]', enabled: true, active: false, order: 1, state: 'limit', usable: false },
+    { n: 4, name: 'plain', enabled: true, active: false, order: 4, state: 'wait', usable: false },
+    { n: 5, name: 'lt-5 [off]', enabled: false, active: false, order: 5, state: 'off', usable: false },
+    { n: 6, name: 'spare', enabled: true, active: false, order: 6, state: 'ready', usable: true },
+  ];
+  const lines = formatRemoteStatus({ pool: 'claude', accounts, requests: { active: 0 },
+    manualAccount: { name: 'lt-1 [cine]', n: 1 } }, 'https://x.ts.net:8456').split('\n');
+  const rows = lines.slice(2, 8).map(l => l.trim().split(/\s{2,}/).slice(0, 3));
+  assert.deepEqual(rows, [
+    ['*', '1', '[cine]'], ['6', 'spare', '대기'], ['3', '[car]', '한도'],
+    ['2', '[kimron]', '한도'], ['4', 'plain', '한도 대기'], ['5', '[off]', '꺼짐'],
+  ]);
+  // The manual mark still compares the full name.
+  assert.match(lines[2], /\(수동\)/);
 });
 
 test('approveClaudeApiKey: adds the 20-char tail once, keeps other fields, leaves a broken file alone', async () => {

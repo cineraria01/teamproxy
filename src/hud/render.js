@@ -182,10 +182,13 @@ export const POOLS = {
   cursor: { title: 'TeamBuild', command: 'teambuild', addAccount: 'teambuild login --name cursor-1' },
 };
 
-/** Display bucket: 0 = usable now, 1 = enabled but unavailable (limit/wait/cool/error), 2 = disabled. */
+/**
+ * Display bucket: 0 = usable now, 1 = enabled but unavailable (limit/wait/cool/error), 2 = disabled.
+ * Local status carries `status`/`usable`; `/teamproxy/status` (remote) carries `state` instead.
+ */
 function displayBucket(account) {
-  if (account.enabled === false || account.disabled === true) return 2;
-  if (account.usable === false || account.status === 'error') return 1;
+  if (account.enabled === false || account.disabled === true || account.state === 'off') return 2;
+  if (account.usable === false || account.status === 'error' || ['limit', 'wait', 'cool', 'error'].includes(account.state)) return 1;
   return 0;
 }
 

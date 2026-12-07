@@ -16,6 +16,7 @@ import { Writable } from 'node:stream';
 import { createInterface } from 'node:readline';
 import { renameWithRetry } from './config.js';
 import { parsePriority } from './remote.js';
+import { displayAccountName, displayOrder } from './hud/render.js';
 
 // The pools a machine can use remotely. Cursor (teambuild) is not one: its agent stream is h2c, which
 // `tailscale serve` does not carry to the supervisor.
@@ -257,12 +258,12 @@ const GAUGES = {
 
 export function formatRemoteStatus(data, url, now = Date.now()) {
   const gauges = GAUGES[data.pool] || GAUGES.claude;
-  // The remote lists config order; rows go in selection order (`order`, then `n`; an older remote keeps its own).
-  const listed = [...data.accounts].sort((x, y) => (x.order ?? Infinity) - (y.order ?? Infinity) || (x.n ?? 0) - (y.n ?? 0));
+  // The remote lists config order; rows go usable first, then unavailable, then off, each in selection order.
+  const listed = displayOrder(data.accounts).map(({ account }) => account);
   const rows = listed.map(a => [
     a.active ? '*' : '',
     String(a.n ?? ''),
-    String(a.name ?? '-'),
+    displayAccountName(a.name) || '-',
     (STATE[a.state] || String(a.state ?? '-')) + (a.enabled === false && a.state !== 'off' ? '(꺼짐)' : '')
       + (data.manualAccount?.name != null && data.manualAccount.name === a.name ? '(수동)' : ''),
     ...gauges.map(([, key]) => gauge(a[key], now)),
