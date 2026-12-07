@@ -99,6 +99,65 @@ test('account-exhaustion 429 switches to the next account immediately, no sleep'
   }
 });
 
+// A Fable 429 while the Fable window is only inside the release margin pins
+// that window. It must not pin the account-level weekly window, so Sonnet
+// stays available. The request model has to reach the latch.
+test('a Fable 429 inside the release margin pins only that model window', async () => {
+  const reset = Math.floor(Date.now() / 1000) + 5 * 24 * 3600;
+  const upstream = http.createServer((req, res) => {
+    const auth = req.headers['authorization'] || '';
+    if (auth.includes('tok-a')) {
+      res.writeHead(429, {
+        'content-type': 'application/json',
+        'retry-after': '60',
+        'anthropic-ratelimit-unified-7d-utilization': '0.50',
+        'anthropic-ratelimit-unified-7d-reset': String(reset),
+        'anthropic-ratelimit-unified-7d_oi-utilization': '0.985',
+        'anthropic-ratelimit-unified-7d_oi-reset': String(reset),
+      });
+      res.end(JSON.stringify({ type: 'error', error: { type: 'rate_limit_error' } }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true }));
+  });
+  const upstreamPort = await listen(upstream);
+  const am = new AccountManager([
+    { name: 'a', type: 'oauth', provider: 'anthropic', accessToken: 'tok-a', refreshToken: 'r', expiresAt: Date.now() + 3600_000 },
+    { name: 'b', type: 'oauth', provider: 'anthropic', accessToken: 'tok-b', refreshToken: 'r', expiresAt: Date.now() + 3600_000 },
+  ], 0.99, 0);
+  am.updateQuota(am.accounts[0], {
+    'anthropic-ratelimit-unified-7d-utilization': '0.50',
+    'anthropic-ratelimit-unified-7d-reset': String(reset + 3600),
+    'anthropic-ratelimit-unified-7d_oi-utilization': '0.50',
+    'anthropic-ratelimit-unified-7d_oi-reset': String(reset),
+  }, { status: 200 });
+  am.updateQuota(am.accounts[1], {
+    'anthropic-ratelimit-unified-7d-utilization': '0.10',
+    'anthropic-ratelimit-unified-7d-reset': String(reset + 7200),
+  }, { status: 200 });
+  const proxy = startProxy(am, upstreamPort);
+  const proxyPort = await listen(proxy);
+  try {
+    const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'claude-fable-5', messages: [] }),
+    });
+    await res.text();
+    assert.equal(res.status, 200);
+    const [a] = am.accounts;
+    assert.equal(a.quota.modelWeekly['7d_oi'].utilization, 0.99);
+    assert.equal(a.quota.unified7d, 0.50);
+    assert.equal(a.status, 'active');
+    assert.equal(am._isAvailable(a, 'claude-sonnet-4-5'), true);
+    assert.equal(am._isAvailable(a, 'claude-fable-5'), false);
+  } finally {
+    proxy.close();
+    upstream.close();
+  }
+});
+
 // Regression: when every account is exhausted, the proxy must terminate with a
 // bounded number of retries and return 429 — not loop forever.
 test('all accounts exhausted → bounded retries, returns 429', async () => {
