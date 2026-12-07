@@ -22,6 +22,29 @@ const MODEL_WEEKLY_MAX_ENTRIES = 64;
 // Anthropic quota window headers (5h/7d/7d_<label>, standard tokens/requests):
 // any of them on a response, usage report or probe stamps quota.updatedAt.
 const QUOTA_WINDOW_HEADER = /^anthropic-ratelimit-(unified-(5h|7d)|tokens-|requests-)/;
+// A window that has reached switchThreshold stays limited until its reset, or
+// until a later reading falls at least this far under the threshold.
+// Measured 2026-12-07: an agy weekly window chatters by about 0.1 percentage
+// point around 0.99 (0.9903 then 0.989). Each dip looked usable, the next
+// request took a capacity 429, and the following poll was over the line again.
+// One percentage point covers that chatter. Raise this only when a real
+// recovery inside the band must be used before the window resets.
+export const QUOTA_RELEASE_MARGIN = 0.01;
+
+// Keep an over-threshold reading when the new one only dips back into the
+// band, so every reader of the stored number (selection, isUsableView, status)
+// stays limited together. A new window (its reset changed, or the old one
+// already passed) and a drop below the margin take the new reading.
+function holdUtilization(previous, next, prevReset, nextReset, threshold, now = Date.now()) {
+  if (!Number.isFinite(next)) return null;
+  if (Number.isFinite(prevReset) && prevReset <= now) return next;
+  if (Number.isFinite(prevReset) && Number.isFinite(nextReset) && prevReset !== nextReset) return next;
+  const floor = threshold - QUOTA_RELEASE_MARGIN;
+  if (Number.isFinite(previous) && previous >= threshold && next >= floor && next < threshold) {
+    return previous;
+  }
+  return next;
+}
 // Why a manual pick was released (the log line), by AccountManager._manualBlock code.
 const MANUAL_RELEASE_TEXT = {
   removed: 'removed', disabled: 'disabled', error: 'error', throttled: 'throttled',
@@ -1437,16 +1460,26 @@ export class AccountManager {
       return;
     }
 
-    // Unified rate limits (Claude Max)
+    // Unified rate limits (Claude Max). A dip that stays inside the release
+    // margin keeps the over-threshold reading (holdUtilization).
+    const prev5h = account.quota.unified5h;
+    const prev7d = account.quota.unified7d;
+    const prev5hReset = account.quota.unified5hReset;
+    const prev7dReset = account.quota.unified7dReset;
     const u5h = parseFloat(headers['anthropic-ratelimit-unified-5h-utilization']);
     const u7d = parseFloat(headers['anthropic-ratelimit-unified-7d-utilization']);
-    if (!isNaN(u5h)) account.quota.unified5h = u5h;
-    if (!isNaN(u7d)) account.quota.unified7d = u7d;
-
     const r5h = headers['anthropic-ratelimit-unified-5h-reset'];
     const r7d = headers['anthropic-ratelimit-unified-7d-reset'];
-    if (r5h) account.quota.unified5hReset = parseInt(r5h, 10) * 1000;
-    if (r7d) account.quota.unified7dReset = parseInt(r7d, 10) * 1000;
+    const next5hReset = r5h ? parseInt(r5h, 10) * 1000 : prev5hReset;
+    const next7dReset = r7d ? parseInt(r7d, 10) * 1000 : prev7dReset;
+    if (!isNaN(u5h)) {
+      account.quota.unified5h = holdUtilization(prev5h, u5h, prev5hReset, next5hReset, this.switchThreshold);
+    }
+    if (!isNaN(u7d)) {
+      account.quota.unified7d = holdUtilization(prev7d, u7d, prev7dReset, next7dReset, this.switchThreshold);
+    }
+    if (r5h) account.quota.unified5hReset = next5hReset;
+    if (r7d) account.quota.unified7dReset = next7dReset;
 
     // Codex labels windows as primary/secondary, but those positions are not
     // stable: a weekly-only plan can report its 10080-minute window as primary.
@@ -1478,6 +1511,9 @@ export class AccountManager {
     // appear on responses to requests for that model tier, so the value sticks
     // around from the last such request. Matched generically so a renamed or
     // newly added window is picked up as-is.
+    const prevModelWeekly = new Map(Object.entries(account.quota.modelWeekly).map(([label, win]) => [
+      label, { utilization: win?.utilization, reset: win?.reset },
+    ]));
     for (const [key, value] of Object.entries(headers)) {
       const m = /^anthropic-ratelimit-unified-(7d_[a-z0-9_]{1,61})-(utilization|reset)$/.exec(key);
       if (!m) continue;
@@ -1509,6 +1545,13 @@ export class AccountManager {
       // Per-window freshness: these headers arrive only on that tier's
       // responses, so quota.updatedAt (any window) says nothing about them.
       win.at = Date.now();
+    }
+    for (const [label, win] of Object.entries(account.quota.modelWeekly)) {
+      const prev = prevModelWeekly.get(label);
+      if (!prev || !Number.isFinite(win?.utilization)) continue;
+      win.utilization = holdUtilization(
+        prev.utilization, win.utilization, prev.reset, win.reset, this.switchThreshold,
+      );
     }
 
     // Standard rate limits (API key accounts)
@@ -1666,13 +1709,17 @@ export class AccountManager {
     const previous = account.quota.agyGroups || {};
     const next = {};
     for (const name of ['gemini', '3p']) {
-      const window = w => ({
-        utilization: Number.isFinite(w?.utilization) ? w.utilization : null,
-        reset: Number.isFinite(w?.reset) ? w.reset : null,
-      });
+      const window = (w, prev) => {
+        const reset = Number.isFinite(w?.reset) ? w.reset : null;
+        const incoming = Number.isFinite(w?.utilization) ? w.utilization : null;
+        return {
+          utilization: holdUtilization(prev?.utilization, incoming, prev?.reset, reset, this.switchThreshold, now),
+          reset,
+        };
+      };
       next[name] = {
-        fiveHour: window(groups[name]?.fiveHour),
-        weekly: window(groups[name]?.weekly),
+        fiveHour: window(groups[name]?.fiveHour, previous[name]?.fiveHour),
+        weekly: window(groups[name]?.weekly, previous[name]?.weekly),
         blockedUntil: Number.isFinite(previous[name]?.blockedUntil) && previous[name].blockedUntil > now
           ? previous[name].blockedUntil
           : null,
@@ -1704,6 +1751,66 @@ export class AccountManager {
     account.quota.unified5hReset = usage.cycleEnd;
     if (usage.planName) account.planType = usage.planName;
     return true;
+  }
+
+  /** True when a live window of `group` is inside the release margin under switchThreshold. */
+  agyGroupNearLimit(account, group) {
+    const entry = account?.quota?.agyGroups?.[group];
+    if (!entry || (group !== 'gemini' && group !== '3p')) return false;
+    const now = Date.now();
+    const floor = this.switchThreshold - QUOTA_RELEASE_MARGIN;
+    return [entry.fiveHour, entry.weekly].some(window =>
+      Number.isFinite(window?.utilization) && window.utilization >= floor
+      && !(Number.isFinite(window.reset) && window.reset <= now));
+  }
+
+  /**
+   * A near-limit 429 counts as that window being spent. Hold the group until
+   * the window resets; `_isAgyGroupNear` already treats `blockedUntil` as limited.
+   */
+  blockAgyGroupUntilReset(accountIndex, group) {
+    const account = this._resolve(accountIndex);
+    const entry = account?.quota?.agyGroups?.[group];
+    if (!account || !entry || (group !== 'gemini' && group !== '3p')) return false;
+    const now = Date.now();
+    const floor = this.switchThreshold - QUOTA_RELEASE_MARGIN;
+    const resets = [entry.fiveHour, entry.weekly]
+      .filter(window => Number.isFinite(window?.utilization) && window.utilization >= floor
+        && Number.isFinite(window.reset) && window.reset > now)
+      .map(window => window.reset);
+    if (!resets.length) return false;
+    entry.blockedUntil = Math.max(entry.blockedUntil || 0, ...resets);
+    console.log(`[TeamAgy] Account "${account.name}" ${group} near its limit and rejected — out of rotation until ${new Date(entry.blockedUntil).toISOString()}`);
+    return true;
+  }
+
+  /**
+   * A 429 while a Claude window sits inside the release margin counts as that
+   * window being spent. Pin it to the threshold so the existing
+   * `>= switchThreshold` check holds until the reset or a clear drop.
+   * agy uses `blockedUntil` instead; grok and cursor do not gate on the meter.
+   */
+  latchNearQuota(account) {
+    if (!account || account.provider === 'agy' || account.provider === 'grok' || account.provider === 'cursor') {
+      return false;
+    }
+    const now = Date.now();
+    const floor = this.switchThreshold - QUOTA_RELEASE_MARGIN;
+    const q = account.quota;
+    let latched = false;
+    const lift = (value, reset) => {
+      if (!Number.isFinite(value) || value < floor || value >= this.switchThreshold) return value;
+      if (Number.isFinite(reset) && reset <= now) return value;
+      latched = true;
+      return this.switchThreshold;
+    };
+    if (q.sessionWindowStated !== false) q.unified5h = lift(q.unified5h, q.unified5hReset);
+    q.unified7d = lift(q.unified7d, q.unified7dReset);
+    for (const win of Object.values(q.modelWeekly || {})) {
+      if (!win) continue;
+      win.utilization = lift(win.utilization, win.reset);
+    }
+    return latched;
   }
 
   /** agy exhaustion 429: keep (account, group) out of selection for `ms`. Other groups stay routable. */

@@ -86,13 +86,16 @@ async function agyUpstream(route) {
 }
 
 async function agyProxy(accounts, upstreamUrl, extra = {}) {
-  const manager = new AccountManager(accounts, 0.98, 0, 8);
+  const config = { ...extra };
+  const switchThreshold = config.switchThreshold ?? 0.98;
+  delete config.switchThreshold;
+  const manager = new AccountManager(accounts, switchThreshold, 0, 8);
   const proxy = createProxyServer(manager, {
     provider: 'agy',
     proxy: { apiKey: 'local-proxy-key' },
     agyUpstream: upstreamUrl,
     agyQuotaRefresh: false,
-    ...extra,
+    ...config,
   });
   const port = await listen(proxy);
   return { manager, proxy, url: `http://127.0.0.1:${port}` };
@@ -194,6 +197,92 @@ test('an exhaustion 429 blocks that account\'s group, refreshes its summary, and
     assert.equal(manager._isAvailable(a, 'gemini-3.6-flash-low'), false);
     assert.equal(manager._isAvailable(a, 'claude-opus-5-5-high'), true, 'the Claude/GPT group stays routable');
     assert.equal(a.status, 'active', 'the account itself is not throttled');
+  } finally {
+    await Promise.all([closeServer(proxy), closeServer(upstream.server)]);
+  }
+});
+
+test('a MODEL_CAPACITY 429 on an account inside the release margin blocks that group until its reset', async () => {
+  const upstream = await agyUpstream((call, res) => {
+    if (call.headers.authorization === 'Bearer tok-near') {
+      res.writeHead(429, { 'content-type': 'application/json' });
+      res.end(exhausted429('MODEL_CAPACITY_EXHAUSTED', '5s'));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end('{"response":{}}');
+  });
+  const weeklyReset = Date.now() + 100 * HOUR;
+  const { manager, proxy, url } = await agyProxy(
+    [agyAccount('near'), agyAccount('other')],
+    upstream.url,
+    { switchThreshold: 0.99 },
+  );
+  const [near] = manager.accounts;
+  manager.updateAgyQuota(near, {
+    gemini: {
+      fiveHour: { utilization: 0.1, reset: Date.now() + 3 * HOUR },
+      weekly: { utilization: 0.989, reset: weeklyReset },
+    },
+    '3p': {
+      fiveHour: { utilization: 0, reset: Date.now() + 2 * HOUR },
+      weekly: { utilization: 0, reset: Date.now() + 90 * HOUR },
+    },
+  });
+  try {
+    const response = await fetch(`${url}/v1internal:generateContent`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: inferenceBody('gemini-2.5-pro'),
+    });
+    assert.equal(response.status, 200);
+    assert.deepEqual(upstream.calls.map(call => call.headers.authorization), ['Bearer tok-near', 'Bearer tok-other']);
+    const until = near.quota.agyGroups.gemini.blockedUntil;
+    assert.ok(until >= weeklyReset - 1000 && until <= weeklyReset + 1000, 'blocked until the weekly reset');
+    assert.equal(manager._isAvailable(near, 'gemini-2.5-pro'), false);
+    assert.equal(manager.getStatus().accounts[0].usable, false);
+    assert.equal(near.status, 'active', 'the account is at its limit, not throttled');
+  } finally {
+    await Promise.all([closeServer(proxy), closeServer(upstream.server)]);
+  }
+});
+
+test('a MODEL_CAPACITY 429 on an account far from its limit stays unthrottled', async () => {
+  const upstream = await agyUpstream((call, res) => {
+    if (call.headers.authorization === 'Bearer tok-far') {
+      res.writeHead(429, { 'content-type': 'application/json' });
+      res.end(exhausted429('MODEL_CAPACITY_EXHAUSTED', '5s'));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end('{"response":{}}');
+  });
+  const { manager, proxy, url } = await agyProxy(
+    [agyAccount('far'), agyAccount('other')],
+    upstream.url,
+    { switchThreshold: 0.99 },
+  );
+  const [far] = manager.accounts;
+  manager.updateAgyQuota(far, {
+    gemini: {
+      fiveHour: { utilization: 0.1, reset: Date.now() + 3 * HOUR },
+      weekly: { utilization: 0.30, reset: Date.now() + 100 * HOUR },
+    },
+    '3p': {
+      fiveHour: { utilization: 0, reset: Date.now() + 2 * HOUR },
+      weekly: { utilization: 0, reset: Date.now() + 90 * HOUR },
+    },
+  });
+  try {
+    const response = await fetch(`${url}/v1internal:generateContent`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: inferenceBody('gemini-2.5-pro'),
+    });
+    assert.equal(response.status, 200);
+    assert.equal(far.quota.agyGroups.gemini.blockedUntil, null);
+    assert.equal(manager._isAvailable(far, 'gemini-2.5-pro'), true);
+    assert.equal(far.status, 'active');
   } finally {
     await Promise.all([closeServer(proxy), closeServer(upstream.server)]);
   }
