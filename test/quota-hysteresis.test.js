@@ -129,7 +129,7 @@ test('a model weekly window keeps the same hold', () => {
   assert.equal(manager._isAvailable(a, 'claude-fable-5'), true);
 });
 
-test('a Fable 429 inside the margin leaves the measured windows and Sonnet usable', () => {
+test('an in-band reading stays measured and leaves Sonnet usable', () => {
   const now = Date.now();
   const sec = ms => String(Math.floor(ms / 1000));
   const manager = new AccountManager([account('c')], 0.99, 0);
@@ -205,20 +205,19 @@ test('a real agy exhaustion block stays when the summary drops, a near-limit blo
   assert.equal(after._isAvailable(restored, 'gemini-2.5-pro'), true);
 });
 
-test('an omitted agy fraction does not turn a near-limit block into an exhaustion block', () => {
+test('an omitted agy fraction turns a near-limit block into an exhaustion block until reset', () => {
   const manager = new AccountManager([account('a', 'agy')], 0.99, 0);
   const [a] = manager.accounts;
   const weeklyReset = Date.now() + 100 * HOUR;
   manager.updateAgyQuota(a, agyGroups({ weekly: 0.985, weeklyReset }));
   assert.equal(manager.blockAgyGroupUntilReset(a, 'gemini'), true);
   assert.equal(a.quota.agyGroups.gemini.blockedReason, 'near');
-
-  // A post-429 summary omits remainingFraction (proto3 drops zero). That unknown
-  // bucket must not relabel the near-limit block as a real exhaustion.
+  // The 429 path then marks the group exhausted. proto3 omits a zero
+  // remainingFraction, and that missing bucket counts as spent.
+  manager.blockAgyGroup(a, 'gemini', 5000);
   manager.updateAgyQuota(a, agyGroups({ weekly: null, weeklyReset }), 'gemini');
-  manager.updateAgyQuota(a, agyGroups({ weekly: 0.40, weeklyReset }));
-  assert.equal(a.quota.agyGroups.gemini.blockedUntil, null);
+  const until = a.quota.agyGroups.gemini.blockedUntil;
+  assert.ok(until >= weeklyReset - 1000 && until <= weeklyReset + 1000);
   assert.equal(a.quota.agyGroups.gemini.blockedReason, null);
-  assert.equal(a.quota.agyGroups.gemini.weekly.utilization, 0.40);
-  assert.equal(manager._isAvailable(a, 'gemini-2.5-pro'), true);
+  assert.equal(manager._isAvailable(a, 'gemini-2.5-pro'), false);
 });

@@ -1738,10 +1738,9 @@ export class AccountManager {
         .map(w => w.reset);
       if (resets.length) {
         exhausted.blockedUntil = Math.max(...resets);
-        // A missing fraction counts as spent here. That must not relabel a
-        // near-limit block: an unknown bucket would otherwise stick until the
-        // reset instead of lifting when the group drops clear.
-        if (exhausted.blockedReason !== 'near') exhausted.blockedReason = null;
+        // A missing fraction counts as spent (proto3 omits zero). That is a
+        // real exhaustion, so a near-limit reason must not keep it liftable.
+        exhausted.blockedReason = null;
       }
     }
     const floor = this.switchThreshold - QUOTA_RELEASE_MARGIN;
