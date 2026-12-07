@@ -129,74 +129,23 @@ test('a model weekly window keeps the same hold', () => {
   assert.equal(manager._isAvailable(a, 'claude-fable-5'), true);
 });
 
-test('a 429 already explained by a spent window does not pin the windows still under the line', () => {
+test('a Fable 429 inside the margin leaves the measured windows and Sonnet usable', () => {
   const now = Date.now();
   const sec = ms => String(Math.floor(ms / 1000));
   const manager = new AccountManager([account('c')], 0.99, 0);
   const [a] = manager.accounts;
   manager.updateQuota(a, {
-    'anthropic-ratelimit-unified-status': 'rejected',
-    'anthropic-ratelimit-unified-5h-utilization': '1',
-    'anthropic-ratelimit-unified-5h-reset': sec(now + 2 * HOUR),
-    'anthropic-ratelimit-unified-7d-utilization': '0.985',
-    'anthropic-ratelimit-unified-7d-reset': sec(now + 120 * HOUR),
-  }, { status: 429 });
-  assert.equal(manager.latchNearQuota(a, 'claude-sonnet-4-5'), false);
-  assert.equal(a.quota.unified7d, 0.985);
-  a.quota.unified5hReset = Date.now() - 1;
-  assert.equal(manager._isAvailable(a, 'claude-sonnet-4-5'), true, 'after the 5h reset the weekly window is still under the line');
-
-  const model = new AccountManager([account('m')], 0.99, 0);
-  const [b] = model.accounts;
-  model.updateQuota(b, {
-    'anthropic-ratelimit-unified-7d-utilization': '0.985',
-    'anthropic-ratelimit-unified-7d-reset': sec(now + 120 * HOUR),
-    'anthropic-ratelimit-unified-7d_oi-utilization': '1',
-    'anthropic-ratelimit-unified-7d_oi-reset': sec(now + 120 * HOUR),
-  }, { status: 429 });
-  assert.equal(model._isAvailable(b, 'claude-sonnet-4-5'), true);
-  assert.equal(model.latchNearQuota(b, 'claude-fable-5'), false);
-  assert.equal(b.quota.unified7d, 0.985);
-  assert.equal(model._isAvailable(b, 'claude-sonnet-4-5'), true, 'a spent Fable window does not take Sonnet');
-  assert.equal(model.isExhausted(b), false);
-});
-
-test('a 429 pins only the model window of the request, and only the sooner unified window', () => {
-  const now = Date.now();
-  const sec = ms => String(Math.floor(ms / 1000));
-  const headers = {
-    'anthropic-ratelimit-unified-5h-utilization': '0.985',
+    'anthropic-ratelimit-unified-5h-utilization': '0.2',
     'anthropic-ratelimit-unified-5h-reset': sec(now + 2 * HOUR),
     'anthropic-ratelimit-unified-7d-utilization': '0.985',
     'anthropic-ratelimit-unified-7d-reset': sec(now + 120 * HOUR),
     'anthropic-ratelimit-unified-7d_oi-utilization': '0.985',
     'anthropic-ratelimit-unified-7d_oi-reset': sec(now + 120 * HOUR),
-  };
-  const sonnet = new AccountManager([account('s')], 0.99, 0);
-  const [s] = sonnet.accounts;
-  sonnet.updateQuota(s, headers, { status: 429 });
-  assert.equal(sonnet.latchNearQuota(s, 'claude-sonnet-4-5'), true);
-  assert.equal(s.quota.unified5h, 0.99, 'the sooner 5h window is the one pinned');
-  assert.equal(s.quota.unified7d, 0.985);
-  assert.equal(s.quota.modelWeekly['7d_oi'].utilization, 0.985, 'Sonnet does not pin the Fable window');
-
-  const fable = new AccountManager([account('f')], 0.99, 0);
-  const [f] = fable.accounts;
-  fable.updateQuota(f, headers, { status: 429 });
-  assert.equal(fable.latchNearQuota(f, 'claude-fable-5'), true);
-  assert.equal(f.quota.unified5h, 0.99);
-  assert.equal(f.quota.unified7d, 0.985);
-  assert.equal(f.quota.modelWeekly['7d_oi'].utilization, 0.99, 'only the request model window is pinned');
-  assert.equal(fable._isAvailable(f, 'claude-sonnet-4-5'), false, 'the pinned 5h window is an account limit');
-});
-
-test('a Codex account is not latched', () => {
-  const manager = new AccountManager([account('x', 'codex')], 0.99, 0);
-  const [a] = manager.accounts;
-  a.quota.unified7d = 0.985;
-  a.quota.unified7dReset = Date.now() + 100 * HOUR;
-  assert.equal(manager.latchNearQuota(a, 'gpt-5'), false);
+  }, { status: 429 });
   assert.equal(a.quota.unified7d, 0.985);
+  assert.equal(a.quota.modelWeekly['7d_oi'].utilization, 0.985);
+  assert.equal(manager._isAvailable(a, 'claude-sonnet-4-5'), true, 'an in-band Fable 429 does not take Sonnet');
+  assert.equal(manager.isExhausted(a), false);
 });
 
 test('a near-limit agy block follows the fullest window and lifts when that group drops clear', () => {
@@ -254,4 +203,22 @@ test('a real agy exhaustion block stays when the summary drops, a near-limit blo
   assert.equal(after._isAvailable(restored, 'gemini-2.5-pro'), false);
   after.updateAgyQuota(restored, agyGroups({ weekly: 0.40, weeklyReset }));
   assert.equal(after._isAvailable(restored, 'gemini-2.5-pro'), true);
+});
+
+test('an omitted agy fraction does not turn a near-limit block into an exhaustion block', () => {
+  const manager = new AccountManager([account('a', 'agy')], 0.99, 0);
+  const [a] = manager.accounts;
+  const weeklyReset = Date.now() + 100 * HOUR;
+  manager.updateAgyQuota(a, agyGroups({ weekly: 0.985, weeklyReset }));
+  assert.equal(manager.blockAgyGroupUntilReset(a, 'gemini'), true);
+  assert.equal(a.quota.agyGroups.gemini.blockedReason, 'near');
+
+  // A post-429 summary omits remainingFraction (proto3 drops zero). That unknown
+  // bucket must not relabel the near-limit block as a real exhaustion.
+  manager.updateAgyQuota(a, agyGroups({ weekly: null, weeklyReset }), 'gemini');
+  manager.updateAgyQuota(a, agyGroups({ weekly: 0.40, weeklyReset }));
+  assert.equal(a.quota.agyGroups.gemini.blockedUntil, null);
+  assert.equal(a.quota.agyGroups.gemini.blockedReason, null);
+  assert.equal(a.quota.agyGroups.gemini.weekly.utilization, 0.40);
+  assert.equal(manager._isAvailable(a, 'gemini-2.5-pro'), true);
 });

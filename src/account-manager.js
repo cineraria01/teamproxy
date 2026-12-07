@@ -1738,7 +1738,10 @@ export class AccountManager {
         .map(w => w.reset);
       if (resets.length) {
         exhausted.blockedUntil = Math.max(...resets);
-        exhausted.blockedReason = null;
+        // A missing fraction counts as spent here. That must not relabel a
+        // near-limit block: an unknown bucket would otherwise stick until the
+        // reset instead of lifting when the group drops clear.
+        if (exhausted.blockedReason !== 'near') exhausted.blockedReason = null;
       }
     }
     const floor = this.switchThreshold - QUOTA_RELEASE_MARGIN;
@@ -1808,56 +1811,6 @@ export class AccountManager {
     entry.blockedReason = 'near';
     console.log(`[TeamAgy] Account "${account.name}" ${group} near its limit and rejected — out of rotation until ${new Date(entry.blockedUntil).toISOString()}`);
     return true;
-  }
-
-  /**
-   * A 429 while a Claude window sits inside the release margin counts as that
-   * window being spent. Pin it to the threshold so the existing
-   * `>= switchThreshold` check holds until the reset or a clear drop.
-   * A window already at the threshold explains the 429, so nothing is pinned.
-   * At most one unified window (the one that resets sooner) and, when `model`
-   * has one, only that model-weekly label. agy uses `blockedUntil`. grok,
-   * cursor and codex do not gate on this meter.
-   */
-  latchNearQuota(account, model) {
-    if (!account || account.provider === 'agy' || account.provider === 'grok'
-        || account.provider === 'cursor' || account.provider === 'codex') {
-      return false;
-    }
-    const now = Date.now();
-    const floor = this.switchThreshold - QUOTA_RELEASE_MARGIN;
-    const q = account.quota;
-    const live = reset => !(Number.isFinite(reset) && reset <= now);
-    const over = (value, reset) => Number.isFinite(value) && value >= this.switchThreshold && live(reset);
-    const inBand = (value, reset) => Number.isFinite(value) && value >= floor && value < this.switchThreshold && live(reset);
-    const explained = (q.sessionWindowStated !== false && over(q.unified5h, q.unified5hReset))
-      || over(q.unified7d, q.unified7dReset)
-      || Object.values(q.modelWeekly || {}).some(win => win && over(win.utilization, win.reset));
-    if (explained) return false;
-
-    let latched = false;
-    const five = q.sessionWindowStated !== false && inBand(q.unified5h, q.unified5hReset);
-    const week = inBand(q.unified7d, q.unified7dReset);
-    if (five && week) {
-      const fiveReset = Number.isFinite(q.unified5hReset) ? q.unified5hReset : Infinity;
-      const weekReset = Number.isFinite(q.unified7dReset) ? q.unified7dReset : Infinity;
-      if (fiveReset <= weekReset) q.unified5h = this.switchThreshold;
-      else q.unified7d = this.switchThreshold;
-      latched = true;
-    } else if (five) {
-      q.unified5h = this.switchThreshold;
-      latched = true;
-    } else if (week) {
-      q.unified7d = this.switchThreshold;
-      latched = true;
-    }
-    const label = modelQuotaLabel(model);
-    const win = label ? q.modelWeekly?.[label] : null;
-    if (win && inBand(win.utilization, win.reset)) {
-      win.utilization = this.switchThreshold;
-      latched = true;
-    }
-    return latched;
   }
 
   /** agy exhaustion 429: keep (account, group) out of selection for `ms`. Other groups stay routable. */
