@@ -432,13 +432,12 @@ impl AppState {
                 let mut tasks = Vec::new();
                 if !self.tray_initialized {
                     self.tray_initialized = true;
-                    if let Some((handle, rx)) = tray::init_system_tray(self.always_on) {
-                        self.tray = Some(handle);
-                        let stream = futures_util::stream::unfold(rx, |mut rx| async move {
-                            rx.recv().await.map(|cmd| (cmd, rx))
-                        });
-                        tasks.push(Task::run(stream, Message::TrayEvent));
-                    }
+                    let (handle, rx) = tray::init_system_tray(self.always_on);
+                    self.tray = handle;
+                    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+                        rx.recv().await.map(|cmd| (cmd, rx))
+                    });
+                    tasks.push(Task::run(stream, Message::TrayEvent));
                 }
                 if self.start_minimized {
                     self.start_minimized = false;

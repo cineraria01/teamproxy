@@ -237,6 +237,13 @@ pub fn activate_current_app() {
     imp::activate_current_app();
 }
 
+/// Register a callback invoked when the OS asks an already-running GUI app to reopen
+/// its main window (for example, clicking the macOS Dock icon or launching the `.app`
+/// bundle again while the window is hidden in the system tray).
+pub fn register_app_reopen_handler(callback: std::sync::Arc<dyn Fn() + Send + Sync>) {
+    imp::register_app_reopen_handler(callback);
+}
+
 /// Platform-neutral process signal classification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProcessSignal {

@@ -600,3 +600,66 @@ pub(crate) fn activate_current_app() {
     // `NSApplication::sharedApplication().activateIgnoringOtherApps(true)` and
     // `makeKeyAndOrderFront(None)` without requiring System Events Automation permissions.
 }
+
+static REOPEN_HANDLER: std::sync::OnceLock<std::sync::Arc<dyn Fn() + Send + Sync>> =
+    std::sync::OnceLock::new();
+
+pub(crate) fn register_app_reopen_handler(callback: std::sync::Arc<dyn Fn() + Send + Sync>) {
+    use objc2::ffi::{class_addMethod, object_getClass};
+    use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
+    use objc2::{msg_send, sel, Encode};
+
+    let _ = REOPEN_HANDLER.set(callback);
+
+    unsafe extern "C-unwind" fn handle_reopen(
+        _this: *mut AnyObject,
+        _cmd: Sel,
+        _sender: *mut AnyObject,
+        _has_visible_windows: Bool,
+    ) -> Bool {
+        if let Some(cb) = REOPEN_HANDLER.get() {
+            cb();
+        }
+        Bool::YES
+    }
+
+    let Some(ns_app_cls) = AnyClass::get(c"NSApplication") else {
+        return;
+    };
+
+    let bool_enc = Bool::ENCODING;
+    let Ok(types) = std::ffi::CString::new(format!("{bool_enc}@:@{bool_enc}")) else {
+        return;
+    };
+
+    unsafe {
+        let app: *mut AnyObject = msg_send![ns_app_cls, sharedApplication];
+        if app.is_null() {
+            return;
+        }
+        let delegate: *mut AnyObject = msg_send![app, delegate];
+        if delegate.is_null() {
+            return;
+        }
+        let retained: *mut AnyObject = msg_send![delegate, retain];
+        let cls = object_getClass(delegate as *const AnyObject) as *mut AnyClass;
+        if !cls.is_null() {
+            let imp: Imp = std::mem::transmute::<
+                unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, Bool) -> Bool,
+                Imp,
+            >(handle_reopen);
+            let _ = class_addMethod(
+                cls,
+                sel!(applicationShouldHandleReopen:hasVisibleWindows:),
+                imp,
+                types.as_ptr(),
+            );
+            // Force NSApplication to rebuild its cached delegate selector flags so
+            // macOS dispatches Dock icon / Finder / Spotlight reopen events here.
+            let nil: *mut AnyObject = std::ptr::null_mut();
+            let _: () = msg_send![app, setDelegate: nil];
+            let _: () = msg_send![app, setDelegate: retained];
+        }
+        let _: () = msg_send![retained, release];
+    }
+}

@@ -624,3 +624,5 @@ impl SignalWatcher {
 }
 
 pub(crate) fn activate_current_app() {}
+
+pub(crate) fn register_app_reopen_handler(_callback: std::sync::Arc<dyn Fn() + Send + Sync>) {}

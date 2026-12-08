@@ -52,13 +52,25 @@ fn always_on_menu_label(always_on: bool) -> &'static str {
     }
 }
 
-/// Initialize the OS system tray icon + menu on the main thread.
-/// Returns `None` cleanly on headless environments where no system tray exists.
+/// Initialize the OS system tray icon + menu and OS reopen hook (e.g. macOS Dock click)
+/// on the main thread. Always returns the command channel so Dock/reopen events work
+/// even if a tray icon cannot be created on headless environments.
 pub fn init_system_tray(
     always_on: bool,
-) -> Option<(SystemTrayHandle, mpsc::UnboundedReceiver<TrayCommand>)> {
-    let (rgba, w, h) = decode_png_rgba(TRAY_ICON_PNG)?;
-    let icon = TrayIconImage::from_rgba(rgba, w, h).ok()?;
+) -> (Option<SystemTrayHandle>, mpsc::UnboundedReceiver<TrayCommand>) {
+    let (tx, rx) = mpsc::unbounded_channel::<TrayCommand>();
+
+    let tx_reopen = tx.clone();
+    teamproxy_platform::register_app_reopen_handler(std::sync::Arc::new(move || {
+        let _ = tx_reopen.send(TrayCommand::OpenDashboard);
+    }));
+
+    let Some((rgba, w, h)) = decode_png_rgba(TRAY_ICON_PNG) else {
+        return (None, rx);
+    };
+    let Ok(icon) = TrayIconImage::from_rgba(rgba, w, h) else {
+        return (None, rx);
+    };
 
     let menu = Menu::new();
     let open_item = MenuItem::new("대시보드 열기", true, None);
@@ -72,7 +84,6 @@ pub fn init_system_tray(
     let _ = menu.append(&PredefinedMenuItem::separator());
     let _ = menu.append(&quit_item);
 
-    let (tx, rx) = mpsc::unbounded_channel::<TrayCommand>();
     let tx_menu = tx.clone();
     MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |ev: MenuEvent| {
         if ev.id == open_id {
@@ -106,15 +117,15 @@ pub fn init_system_tray(
         Ok(t) => t,
         Err(e) => {
             eprintln!("[teamproxy-gui] 시스템 트레이 초기화 실패: {e}");
-            return None;
+            return (None, rx);
         }
     };
 
-    Some((
-        SystemTrayHandle {
+    (
+        Some(SystemTrayHandle {
             _tray: tray,
             status_item,
-        },
+        }),
         rx,
-    ))
+    )
 }
