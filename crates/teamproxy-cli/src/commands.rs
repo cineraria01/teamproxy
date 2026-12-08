@@ -1530,6 +1530,101 @@ async fn cmd_api(pool: PoolKind, config_path: &Path, args: &[String]) -> Result<
 
 // ── Status, accounts, and account management commands ────────────────────
 
+/// Enrich a remote `/teamproxy/status` JSON payload with local-mode `--json` parity fields
+/// (`currentAccount`, `usableCount`, `totalCount`, `fiveHour`, `sevenDay`, `plan`, `type`,
+/// `provider`, `quotaStale`, `rateLimitedUntil`, `error`) while preserving all remote fields.
+fn enrich_remote_status_json(pool: PoolKind, data: &mut Value) {
+    let Some(obj) = data.as_object_mut() else {
+        return;
+    };
+    let mut current_account: Option<String> = None;
+    let mut usable_count: usize = 0;
+    let mut total_count: usize = 0;
+
+    if let Some(arr) = obj.get_mut("accounts").and_then(|v| v.as_array_mut()) {
+        total_count = arr.len();
+        for acct in arr.iter_mut() {
+            let Some(a) = acct.as_object_mut() else {
+                continue;
+            };
+            let enabled = a.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+            let usable = a.get("usable").and_then(|v| v.as_bool()).unwrap_or(false);
+            if enabled && usable {
+                usable_count += 1;
+            }
+            if current_account.is_none()
+                && a.get("active").and_then(|v| v.as_bool()) == Some(true)
+            {
+                current_account = a
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+            }
+            if !a.contains_key("type") {
+                a.insert("type".to_string(), json!("oauth"));
+            }
+            if !a.contains_key("provider") {
+                a.insert("provider".to_string(), json!(pool.as_provider_str()));
+            }
+            if !a.contains_key("plan") {
+                let plan = a.get("tag").cloned().unwrap_or(Value::Null);
+                a.insert("plan".to_string(), plan);
+            }
+            if !a.contains_key("quotaStale") {
+                let stale = a.get("stale").cloned().unwrap_or(json!(false));
+                a.insert("quotaStale".to_string(), stale);
+            }
+            if !a.contains_key("fiveHour") {
+                let fh = a
+                    .get("session")
+                    .and_then(|s| s.as_object())
+                    .map(|s| {
+                        json!({
+                            "usedPct": s.get("pct").cloned().unwrap_or(Value::Null),
+                            "resetsAt": s.get("resetsAt").cloned().unwrap_or(Value::Null),
+                        })
+                    })
+                    .unwrap_or(Value::Null);
+                a.insert("fiveHour".to_string(), fh);
+            }
+            if !a.contains_key("sevenDay") {
+                let sd = a
+                    .get("weekly")
+                    .and_then(|w| w.as_object())
+                    .map(|w| {
+                        json!({
+                            "usedPct": w.get("pct").cloned().unwrap_or(Value::Null),
+                            "resetsAt": w.get("resetsAt").cloned().unwrap_or(Value::Null),
+                        })
+                    })
+                    .unwrap_or(Value::Null);
+                a.insert("sevenDay".to_string(), sd);
+            }
+            if !a.contains_key("rateLimitedUntil") {
+                a.insert("rateLimitedUntil".to_string(), Value::Null);
+            }
+            if !a.contains_key("error") {
+                let err_val = if a.get("state").and_then(|v| v.as_str()) == Some("error") {
+                    json!("error")
+                } else {
+                    Value::Null
+                };
+                a.insert("error".to_string(), err_val);
+            }
+        }
+    }
+
+    obj.insert("ok".to_string(), json!(true));
+    obj.insert("running".to_string(), json!(true));
+    obj.insert("remote".to_string(), json!(true));
+    obj.insert(
+        "currentAccount".to_string(),
+        current_account.map(Value::String).unwrap_or(Value::Null),
+    );
+    obj.insert("usableCount".to_string(), json!(usable_count));
+    obj.insert("totalCount".to_string(), json!(total_count));
+}
+
 async fn cmd_status(pool: PoolKind, config_path: &Path, args: &[String]) -> Result<i32> {
     let as_json = has_flag(args, "--json");
     let cfg = load_config(config_path)?.unwrap_or_else(|| TeamProxyConfig::create_default(pool));
@@ -1537,11 +1632,7 @@ async fn cmd_status(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
     if let Some(ref client) = cfg.client {
         let mut data = remote_call(client, Method::GET, "/teamproxy/status", None).await?;
         if as_json {
-            if let Some(obj) = data.as_object_mut() {
-                obj.insert("ok".to_string(), json!(true));
-                obj.insert("running".to_string(), json!(true));
-                obj.insert("remote".to_string(), json!(true));
-            }
+            enrich_remote_status_json(pool, &mut data);
             println!("{data}");
         } else {
             println!("{} (원격: {})", pool.display_title(), client.url);
@@ -1628,9 +1719,10 @@ async fn cmd_accounts(pool: PoolKind, config_path: &Path, args: &[String]) -> Re
     let cfg = load_config(config_path)?.unwrap_or_else(|| TeamProxyConfig::create_default(pool));
 
     if let Some(ref client) = cfg.client {
-        let data = remote_call(client, Method::GET, "/teamproxy/status", None).await?;
-        let accounts = data.get("accounts").cloned().unwrap_or_else(|| json!([]));
+        let mut data = remote_call(client, Method::GET, "/teamproxy/status", None).await?;
         if as_json {
+            enrich_remote_status_json(pool, &mut data);
+            let accounts = data.get("accounts").cloned().unwrap_or_else(|| json!([]));
             println!(
                 "{}",
                 json!({
@@ -1638,6 +1730,9 @@ async fn cmd_accounts(pool: PoolKind, config_path: &Path, args: &[String]) -> Re
                     "running": true,
                     "remote": true,
                     "pool": pool.pool_key(),
+                    "currentAccount": data.get("currentAccount").cloned().unwrap_or(Value::Null),
+                    "usableCount": data.get("usableCount").cloned().unwrap_or(json!(0)),
+                    "totalCount": data.get("totalCount").cloned().unwrap_or(json!(0)),
                     "accounts": accounts,
                 })
             );
@@ -1802,6 +1897,42 @@ async fn cmd_priority(pool: PoolKind, config_path: &Path, args: &[String]) -> Re
     let target = &pos[0];
     let parsed = parse_priority(&Value::String(pos[1].clone()))
         .ok_or_else(|| anyhow!("잘못된 우선순위 값입니다: {}", pos[1]))?;
+
+    let cfg = load_config(config_path)?.unwrap_or_else(|| TeamProxyConfig::create_default(pool));
+    if let Some(ref client) = cfg.client {
+        let st = remote_call(client, Method::GET, "/teamproxy/status", None).await?;
+        let found_n = st
+            .get("accounts")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| {
+                arr.iter()
+                    .find(|a| a.get("name").and_then(|v| v.as_str()) == Some(target.as_str()))
+            })
+            .and_then(|a| a.get("n").and_then(|v| v.as_u64()));
+        let Some(n) = found_n else {
+            if as_json {
+                return Ok(emit_json_err("account_not_found", "계정을 찾을 수 없습니다."));
+            }
+            return Err(anyhow!("원격 계정 \"{target}\"을 찾을 수 없습니다."));
+        };
+        let mut res = remote_call(
+            client,
+            Method::POST,
+            &format!("/teamproxy/accounts/{n}/priority"),
+            Some(&json!({ "name": target, "priority": pos[1] })),
+        )
+        .await?;
+        if as_json {
+            if let Some(obj) = res.as_object_mut() {
+                obj.entry("ok".to_string()).or_insert(json!(true));
+                obj.entry("applied".to_string()).or_insert(json!("remote"));
+            }
+            println!("{res}");
+        } else {
+            println!("[{}] 원격 계정 \"{target}\" 우선순위 {} 설정 완료.", pool.display_title(), pos[1]);
+        }
+        return Ok(0);
+    }
 
     let mut found = false;
     let mut new_prio: Option<i64> = None;
@@ -2142,6 +2273,137 @@ async fn cmd_byok(pool: PoolKind, config_path: &Path, args: &[String]) -> Result
     let pos = positional_args(args, &["--config", "--prefix"]);
     let sub = pos.first().map(String::as_str).unwrap_or("status");
     let allow_local = has_flag(args, "--allow-local-without-key");
+
+    // In remote client mode, manage BYOK directly on the remote TeamProxy server so
+    // `/byok/*` calls through the local loopback relay or Tailscale URL succeed immediately.
+    let existing_cfg =
+        load_config(config_path)?.unwrap_or_else(|| TeamProxyConfig::create_default(pool));
+    if let Some(ref client) = existing_cfg.client {
+        let local_port = existing_cfg.effective_port();
+        match sub {
+            "on" | "enable" => {
+                let body = if allow_local {
+                    json!({ "allowLocalWithoutKey": true })
+                } else {
+                    json!({})
+                };
+                let mut data =
+                    remote_call(client, Method::POST, "/teamproxy/byok/enable", Some(&body)).await?;
+                let prefix = data
+                    .get("prefix")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("/byok");
+                let local_base = teamproxy_core::byok::format_byok_base_url(local_port, prefix);
+                let remote_base = format!(
+                    "{}{}/v1",
+                    client.url.trim_end_matches('/'),
+                    prefix.trim_end_matches('/')
+                );
+                if let Some(obj) = data.as_object_mut() {
+                    obj.insert("remote".to_string(), json!(true));
+                    obj.insert("localBaseUrl".to_string(), json!(local_base));
+                    obj.insert("remoteBaseUrl".to_string(), json!(remote_base));
+                    obj.insert("baseUrl".to_string(), json!(local_base));
+                    obj.insert("applied".to_string(), json!("remote"));
+                }
+                if as_json {
+                    println!("{data}");
+                } else {
+                    println!(
+                        "[{}] 원격 서버({}) BYOK 활성화 완료.",
+                        pool.display_title(),
+                        client.url
+                    );
+                    println!("  로컬 중계 Base URL : {local_base}");
+                    println!("  원격 Base URL      : {remote_base}");
+                    if let Some(k) = data.get("apiKey").and_then(|v| v.as_str()) {
+                        println!("  API Key            : {k}");
+                    }
+                }
+                return Ok(0);
+            }
+            "off" | "disable" => {
+                let mut data =
+                    remote_call(client, Method::POST, "/teamproxy/byok/disable", None).await?;
+                if let Some(obj) = data.as_object_mut() {
+                    obj.insert("remote".to_string(), json!(true));
+                    obj.insert("applied".to_string(), json!("remote"));
+                }
+                if as_json {
+                    println!("{data}");
+                } else {
+                    println!(
+                        "[{}] 원격 서버({}) BYOK를 껐습니다.",
+                        pool.display_title(),
+                        client.url
+                    );
+                }
+                return Ok(0);
+            }
+            "rotate" => {
+                let mut data =
+                    remote_call(client, Method::POST, "/teamproxy/byok/rotate", None).await?;
+                if let Some(obj) = data.as_object_mut() {
+                    obj.insert("remote".to_string(), json!(true));
+                    obj.insert("applied".to_string(), json!("remote"));
+                }
+                if as_json {
+                    println!("{data}");
+                } else {
+                    println!(
+                        "[{}] 원격 서버({}) BYOK 키를 재발급했습니다.",
+                        pool.display_title(),
+                        client.url
+                    );
+                    if let Some(k) = data.get("apiKey").and_then(|v| v.as_str()) {
+                        println!("  API Key : {k}");
+                    }
+                }
+                return Ok(0);
+            }
+            "status" => {
+                let mut data =
+                    remote_call(client, Method::GET, "/teamproxy/byok/status", None).await?;
+                let prefix = data
+                    .get("prefix")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("/byok");
+                let local_base = teamproxy_core::byok::format_byok_base_url(local_port, prefix);
+                let remote_base = format!(
+                    "{}{}/v1",
+                    client.url.trim_end_matches('/'),
+                    prefix.trim_end_matches('/')
+                );
+                if let Some(obj) = data.as_object_mut() {
+                    obj.insert("remote".to_string(), json!(true));
+                    obj.insert("localBaseUrl".to_string(), json!(local_base));
+                    obj.insert("remoteBaseUrl".to_string(), json!(remote_base));
+                    obj.insert("baseUrl".to_string(), json!(local_base));
+                }
+                if as_json {
+                    println!("{data}");
+                } else {
+                    let enabled = data
+                        .get("enabled")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    println!(
+                        "[{}] 원격({}) BYOK 상태: {}",
+                        pool.display_title(),
+                        client.url,
+                        if enabled { "켜짐" } else { "꺼짐" }
+                    );
+                    println!("  로컬 중계 Base URL : {local_base}");
+                    println!("  원격 Base URL      : {remote_base}");
+                    if let Some(k) = data.get("apiKey").and_then(|v| v.as_str()) {
+                        println!("  API Key            : {k}");
+                    }
+                }
+                return Ok(0);
+            }
+            _ => {}
+        }
+    }
 
     match sub {
         "on" | "enable" => {

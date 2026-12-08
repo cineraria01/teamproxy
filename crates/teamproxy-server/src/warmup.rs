@@ -87,9 +87,14 @@ impl WarmupController {
     }
 
     pub fn record_agy_user_agent(&self, ua: &str) {
-        if !ua.trim().is_empty() {
-            self.inner.lock().unwrap().latest_agy_ua = Some(ua.to_string());
+        let trimmed = ua.trim();
+        if trimmed.to_ascii_lowercase().starts_with("antigravity/") {
+            self.inner.lock().unwrap().latest_agy_ua = Some(trimmed.to_string());
         }
+    }
+
+    pub fn latest_agy_user_agent(&self) -> Option<String> {
+        self.inner.lock().unwrap().latest_agy_ua.clone()
     }
 
     pub fn record_grok_client_version(&self, ver: &str) {

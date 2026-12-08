@@ -35,6 +35,7 @@ struct CapturedReq {
     origin_seen: bool,
     referer: Option<String>,
     x_title: Option<String>,
+    user_agent: Option<String>,
     body: Vec<u8>,
 }
 
@@ -90,6 +91,11 @@ where
                             .get("x-title")
                             .and_then(|v| v.to_str().ok())
                             .map(str::to_string);
+                        let user_agent = req
+                            .headers()
+                            .get("user-agent")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
                         let body = req
                             .into_body()
                             .collect()
@@ -103,6 +109,7 @@ where
                             origin_seen,
                             referer,
                             x_title,
+                            user_agent,
                             body,
                         };
                         cap.lock().unwrap().push(rec.clone());
@@ -976,6 +983,170 @@ async fn agy_reload_measures_quota_with_token_refreshed_in_same_pass() {
         .unwrap();
     assert_eq!(res["measured"], 1, "reload result: {res}");
     assert!(captured.lock().unwrap().iter().all(|r| r.auth.as_deref() != Some("Bearer agy-old")));
+
+    proxy.shutdown(Duration::from_secs(2)).await;
+    up_handle.abort();
+}
+
+#[tokio::test]
+async fn pool_status_aliases_and_remote_byok_all_paths_and_relay_status_interop() {
+    let (up_port, captured, up_handle) = spawn_fake_upstream(|req| {
+        Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from(
+                json!({ "ok": true, "path": req.path }).to_string(),
+            )))
+            .unwrap()
+    })
+    .await;
+
+    let mut cfg = two_account_anthropic_config(up_port);
+    cfg.remote = Some(RemoteConfig {
+        enabled: true,
+        token: Some("remote-token-interop-1234567890".to_string()),
+        port: Some(8456),
+        allow_logins: vec!["alice@example.com".to_string()],
+        extra: Default::default(),
+    });
+    let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+
+    // 1. All pool-specific local control status aliases resolve locally without hitting upstream.
+    for path in [
+        "/teamclaude/status",
+        "/teamcodex/status",
+        "/teamagy/status",
+        "/teamgrok/status",
+        "/teamcursor/status",
+        "/teambuild/status",
+        "/teamgateway/status",
+    ] {
+        let resp = client
+            .get(format!("{}{}", proxy.base_url(), path))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "local status alias failed: {path}");
+        let val: Value = resp.json().await.unwrap();
+        assert_eq!(val["totalCount"], 2, "missing totalCount on {path}: {val}");
+    }
+    assert!(captured.lock().unwrap().is_empty());
+
+    // 2. Enable BYOK over remote Tailscale control plane (`POST /teamproxy/byok/enable`).
+    let enable_resp = client
+        .post(format!("{}/teamproxy/byok/enable", proxy.base_url()))
+        .header("tailscale-user-login", "alice@example.com")
+        .header("x-api-key", "remote-token-interop-1234567890")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(enable_resp.status(), StatusCode::OK);
+    let enable_json: Value = enable_resp.json().await.unwrap();
+    assert_eq!(enable_json["enabled"], true);
+
+    // 3. Remote relay (`start_remote_relay`) translates local `/teamclaude/status` and
+    //    auto-fills BYOK key on remote server for BOTH `GET /byok/v1/models` and `POST /byok/v1/messages`.
+    let (relay_port, relay_shut) = start_remote_relay(
+        proxy.base_url(),
+        "remote-token-interop-1234567890".to_string(),
+    )
+    .await
+    .unwrap();
+
+    let st_resp: Value = client
+        .get(format!("http://127.0.0.1:{relay_port}/teamclaude/status"))
+        .header("tailscale-user-login", "alice@example.com")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(st_resp["totalCount"], 2, "relay status missing totalCount: {st_resp}");
+    assert_eq!(st_resp["usableCount"], 2, "relay status missing usableCount: {st_resp}");
+
+    let models_resp = client
+        .get(format!("http://127.0.0.1:{relay_port}/byok/v1/models?limit=10"))
+        .header("tailscale-user-login", "alice@example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(models_resp.status(), StatusCode::OK);
+    let models_body: Value = models_resp.json().await.unwrap();
+    assert_eq!(models_body["path"], "/v1/models?limit=10");
+
+    let msg_resp = client
+        .post(format!("http://127.0.0.1:{relay_port}/byok/v1/messages"))
+        .header("tailscale-user-login", "alice@example.com")
+        .header("content-type", "application/json")
+        .body(r#"{"model":"claude-sonnet-4","messages":[]}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(msg_resp.status(), StatusCode::OK);
+    let msg_body: Value = msg_resp.json().await.unwrap();
+    assert_eq!(msg_body["path"], "/v1/messages");
+
+    let _ = relay_shut.send(true);
+    proxy.shutdown(Duration::from_secs(2)).await;
+    up_handle.abort();
+}
+
+#[tokio::test]
+async fn agy_injects_antigravity_user_agent_for_third_party_clients() {
+    let (up_port, captured, up_handle) = spawn_fake_upstream(|req| {
+        let ua = req.user_agent.as_deref().unwrap_or("");
+        if !ua.to_ascii_lowercase().starts_with("antigravity/") {
+            return Response::builder()
+                .status(StatusCode::FORBIDDEN)
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::from(r#"{"error":{"code":403,"status":"PERMISSION_DENIED"}}"#)))
+                .unwrap();
+        }
+        Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from(r#"{"models":{}}"#)))
+            .unwrap()
+    })
+    .await;
+
+    let mut cfg = TeamProxyConfig::create_default(PoolKind::Agy);
+    cfg.proxy.port = 0;
+    cfg.agy_upstream = Some(format!("http://127.0.0.1:{up_port}"));
+    cfg.accounts = vec![AccountConfig {
+        name: "agy-1".to_string(),
+        account_type: "oauth".to_string(),
+        provider: Some("agy".to_string()),
+        access_token: Some("agy-valid".to_string()),
+        expires_at: Some(9_999_999_999_999),
+        enabled: Some(true),
+        ..Default::default()
+    }];
+
+    let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+
+    // Third-party client (like Suya AI Studio) sends a non-antigravity User-Agent.
+    let resp = client
+        .post(format!("{}/v1internal:fetchAvailableModels", proxy.base_url()))
+        .header("content-type", "application/json")
+        .header("user-agent", "suya-ai-studio/0.2.1")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let seen_ua = captured.lock().unwrap()[0]
+        .user_agent
+        .clone()
+        .unwrap_or_default();
+    assert!(
+        seen_ua.to_ascii_lowercase().starts_with("antigravity/"),
+        "expected antigravity UA, got {seen_ua}"
+    );
 
     proxy.shutdown(Duration::from_secs(2)).await;
     up_handle.abort();

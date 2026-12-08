@@ -1146,20 +1146,80 @@ pub async fn fetch_dashboard_snapshot(selected_pool: PoolKind) -> DashboardSnaps
                     build_accounts_from_live(pool, &tp_json, tc_json.as_ref(), &cfg, now);
                 let byok_norm = normalize_byok_config(cfg.byok.as_ref());
                 let live_byok = tp_json.get("byok");
-                let byok_base_url = if endpoint.is_remote {
-                    format!("{}/byok/v1", endpoint.base_url.trim_end_matches('/'))
+                // When connected to a remote pool, also query `/teamproxy/byok/status` so the
+                // GUI displays the remote server's real BYOK key and flags rather than local ones.
+                let remote_byok_detail: Option<Value> = if endpoint.is_remote {
+                    if let Some(ref client) = remote_client {
+                        match apply_control_auth(
+                            client.get(format!("{}/teamproxy/byok/status", endpoint.base_url)),
+                            endpoint.api_key.as_deref(),
+                        )
+                        .send()
+                        .await
+                        {
+                            Ok(r) if r.status().is_success() => r.json::<Value>().await.ok(),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
                 } else {
-                    teamproxy_core::byok::format_byok_base_url(port, &byok_norm.prefix)
+                    None
                 };
-                let byok = ByokViewState {
-                    enabled: live_byok
-                        .and_then(|b| b.get("enabled"))
+                let byok_prefix = remote_byok_detail
+                    .as_ref()
+                    .and_then(|b| b.get("prefix"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&byok_norm.prefix);
+                let byok_base_url = if endpoint.is_remote && !local_running {
+                    format!(
+                        "{}{}/v1",
+                        endpoint.base_url.trim_end_matches('/'),
+                        byok_prefix.trim_end_matches('/')
+                    )
+                } else {
+                    teamproxy_core::byok::format_byok_base_url(port, byok_prefix)
+                };
+                let byok_enabled = remote_byok_detail
+                    .as_ref()
+                    .and_then(|b| b.get("enabled"))
+                    .and_then(|v| v.as_bool())
+                    .or_else(|| {
+                        live_byok
+                            .and_then(|b| b.get("enabled"))
+                            .and_then(|v| v.as_bool())
+                    })
+                    .unwrap_or(byok_norm.enabled);
+                let byok_api_key = if endpoint.is_remote {
+                    remote_byok_detail
+                        .as_ref()
+                        .and_then(|b| b.get("apiKey"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string()
+                } else {
+                    byok_norm.api_key.clone()
+                };
+                let byok_has_key = if endpoint.is_remote {
+                    remote_byok_detail
+                        .as_ref()
+                        .and_then(|b| b.get("hasKey"))
                         .and_then(|v| v.as_bool())
-                        .unwrap_or(byok_norm.enabled),
-                    has_key: !byok_norm.api_key.is_empty(),
-                    api_key: byok_norm.api_key.clone(),
+                        .unwrap_or(!byok_api_key.is_empty())
+                } else {
+                    !byok_norm.api_key.is_empty()
+                };
+                let byok_allow_local = remote_byok_detail
+                    .as_ref()
+                    .and_then(|b| b.get("allowLocalWithoutKey"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(byok_norm.allow_local_without_key);
+                let byok = ByokViewState {
+                    enabled: byok_enabled,
+                    has_key: byok_has_key,
+                    api_key: byok_api_key,
                     base_url: byok_base_url,
-                    allow_local_without_key: byok_norm.allow_local_without_key,
+                    allow_local_without_key: byok_allow_local,
                     inflight: live_byok
                         .and_then(|b| b.get("inflight"))
                         .and_then(|v| v.as_u64())
@@ -1722,11 +1782,12 @@ pub async fn byok_enable_auto(pool: PoolKind) -> Result<ByokActionOutcome, Strin
     let cfg_path = get_config_path(Some(pool));
     let cfg = load_or_create_config(&cfg_path, pool).map_err(|e| e.to_string())?;
     let port = pool_effective_port(&cfg_path, &cfg);
+    let endpoint = resolve_pool_endpoint(&cfg_path, &cfg);
 
-    if let Some(client) = local_http_client(2500) {
+    if let Some(client) = local_http_client(if endpoint.is_remote { 6000 } else { 2500 }) {
         if let Ok(resp) = apply_control_auth(
-            client.post(format!("http://127.0.0.1:{port}/teamproxy/byok/enable")),
-            cfg.proxy.api_key.as_deref(),
+            client.post(format!("{}/teamproxy/byok/enable", endpoint.base_url)),
+            endpoint.api_key.as_deref(),
         )
         .json(&json!({}))
         .send()
@@ -1740,12 +1801,21 @@ pub async fn byok_enable_auto(pool: PoolKind) -> Result<ByokActionOutcome, Strin
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                let base_url = data
-                    .get("baseUrl")
+                let prefix = data
+                    .get("prefix")
                     .and_then(|v| v.as_str())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| teamproxy_core::byok::format_byok_base_url(port, "/byok"));
-                let msg = if generated {
+                    .unwrap_or("/byok");
+                let base_url = if endpoint.is_remote {
+                    teamproxy_core::byok::format_byok_base_url(port, prefix)
+                } else {
+                    data.get("baseUrl")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| teamproxy_core::byok::format_byok_base_url(port, prefix))
+                };
+                let msg = if endpoint.is_remote {
+                    "원격 서버에 BYOK를 켰습니다 (로컬 중계 및 원격 접속 즉시 반영)."
+                } else if generated {
                     "새 고정 API 키를 자동 생성하고 BYOK를 켰습니다 (실행 중 서버 즉시 반영)."
                 } else {
                     "기존 고정 API 키로 BYOK를 켰습니다 (실행 중 서버 즉시 반영)."
@@ -1759,6 +1829,13 @@ pub async fn byok_enable_auto(pool: PoolKind) -> Result<ByokActionOutcome, Strin
                 });
             }
         }
+    }
+
+    if endpoint.is_remote {
+        return Err(format!(
+            "원격 서버({})에서 BYOK를 켜지 못했습니다. 원격 서버 연결을 확인하세요.",
+            endpoint.base_url
+        ));
     }
 
     let mut outcome_opt = None;
@@ -1786,20 +1863,30 @@ pub async fn byok_enable_auto(pool: PoolKind) -> Result<ByokActionOutcome, Strin
 pub async fn byok_disable_keep_key(pool: PoolKind) -> Result<String, String> {
     let cfg_path = get_config_path(Some(pool));
     let cfg = load_or_create_config(&cfg_path, pool).map_err(|e| e.to_string())?;
-    let port = pool_effective_port(&cfg_path, &cfg);
+    let endpoint = resolve_pool_endpoint(&cfg_path, &cfg);
 
-    if let Some(client) = local_http_client(2500) {
+    if let Some(client) = local_http_client(if endpoint.is_remote { 6000 } else { 2500 }) {
         if let Ok(resp) = apply_control_auth(
-            client.post(format!("http://127.0.0.1:{port}/teamproxy/byok/disable")),
-            cfg.proxy.api_key.as_deref(),
+            client.post(format!("{}/teamproxy/byok/disable", endpoint.base_url)),
+            endpoint.api_key.as_deref(),
         )
         .send()
         .await
         {
             if resp.status().is_success() {
-                return Ok("BYOK를 껐습니다 (기존 고정키는 보존되어 다시 켤 때 재사용됩니다).".to_string());
+                return Ok(if endpoint.is_remote {
+                    "원격 서버의 BYOK를 껐습니다 (기존 고정키는 보존됩니다).".to_string()
+                } else {
+                    "BYOK를 껐습니다 (기존 고정키는 보존되어 다시 켤 때 재사용됩니다).".to_string()
+                });
             }
         }
+    }
+    if endpoint.is_remote {
+        return Err(format!(
+            "원격 서버({})에서 BYOK를 끄지 못했습니다.",
+            endpoint.base_url
+        ));
     }
     let updated = atomic_config_update(&cfg_path, pool, |c| {
         disable_byok(c);
@@ -1813,20 +1900,30 @@ pub async fn byok_disable_keep_key(pool: PoolKind) -> Result<String, String> {
 pub async fn byok_rotate(pool: PoolKind) -> Result<String, String> {
     let cfg_path = get_config_path(Some(pool));
     let cfg = load_or_create_config(&cfg_path, pool).map_err(|e| e.to_string())?;
-    let port = pool_effective_port(&cfg_path, &cfg);
+    let endpoint = resolve_pool_endpoint(&cfg_path, &cfg);
 
-    if let Some(client) = local_http_client(2500) {
+    if let Some(client) = local_http_client(if endpoint.is_remote { 6000 } else { 2500 }) {
         if let Ok(resp) = apply_control_auth(
-            client.post(format!("http://127.0.0.1:{port}/teamproxy/byok/rotate")),
-            cfg.proxy.api_key.as_deref(),
+            client.post(format!("{}/teamproxy/byok/rotate", endpoint.base_url)),
+            endpoint.api_key.as_deref(),
         )
         .send()
         .await
         {
             if resp.status().is_success() {
-                return Ok("새 고정 API 키로 재발급하고 실행 중 서버에 즉시 반영했습니다.".to_string());
+                return Ok(if endpoint.is_remote {
+                    "원격 서버의 BYOK 고정 API 키를 재발급했습니다.".to_string()
+                } else {
+                    "새 고정 API 키로 재발급하고 실행 중 서버에 즉시 반영했습니다.".to_string()
+                });
             }
         }
+    }
+    if endpoint.is_remote {
+        return Err(format!(
+            "원격 서버({})의 BYOK 키를 재발급하지 못했습니다.",
+            endpoint.base_url
+        ));
     }
     let updated = atomic_config_update(&cfg_path, pool, |c| {
         let _ = rotate_byok_key(c);
@@ -1839,6 +1936,32 @@ pub async fn byok_rotate(pool: PoolKind) -> Result<String, String> {
 
 pub async fn byok_set_allow_local(pool: PoolKind, allow: bool) -> Result<String, String> {
     let cfg_path = get_config_path(Some(pool));
+    let existing_cfg = load_or_create_config(&cfg_path, pool).map_err(|e| e.to_string())?;
+    let endpoint = resolve_pool_endpoint(&cfg_path, &existing_cfg);
+    if endpoint.is_remote {
+        if let Some(client) = local_http_client(6000) {
+            if let Ok(resp) = apply_control_auth(
+                client.post(format!("{}/teamproxy/byok/enable", endpoint.base_url)),
+                endpoint.api_key.as_deref(),
+            )
+            .json(&json!({ "allowLocalWithoutKey": allow }))
+            .send()
+            .await
+            {
+                if resp.status().is_success() {
+                    return Ok(if allow {
+                        "원격 서버의 로컬 무키 접속을 허용했습니다.".to_string()
+                    } else {
+                        "원격 서버에 고정 API 키 검증을 적용합니다.".to_string()
+                    });
+                }
+            }
+        }
+        return Err(format!(
+            "원격 서버({})의 BYOK 옵션을 바꾸지 못했습니다.",
+            endpoint.base_url
+        ));
+    }
     let updated = atomic_config_update(&cfg_path, pool, |c| {
         let b = c.byok.get_or_insert_with(Default::default);
         b.allow_local_without_key = Some(allow);

@@ -567,6 +567,20 @@ fn relay_full_body(bytes: impl Into<Bytes>) -> RelayBoxBody {
     BodyExt::boxed(Full::new(bytes.into()).map_err(|never| match never {}))
 }
 
+fn is_local_pool_status_path(path_and_query: &str) -> bool {
+    let path_only = path_and_query.split('?').next().unwrap_or("");
+    matches!(
+        path_only,
+        "/teamclaude/status"
+            | "/teamcodex/status"
+            | "/teamagy/status"
+            | "/teamgrok/status"
+            | "/teamcursor/status"
+            | "/teambuild/status"
+            | "/teamgateway/status"
+    )
+}
+
 async fn relay_one(
     req: Request<Incoming>,
     target_base: &str,
@@ -579,7 +593,13 @@ async fn relay_one(
         .path_and_query()
         .map(|pq| pq.as_str())
         .unwrap_or("/");
-    let url = format!("{target_base}{path_and_query}");
+    let translate_status = method == Method::GET && is_local_pool_status_path(path_and_query);
+    let effective_path = if translate_status {
+        "/teamproxy/status"
+    } else {
+        path_and_query
+    };
+    let url = format!("{target_base}{effective_path}");
     let mut outbound = client.request(method, &url);
     for (name, val) in req.headers() {
         let lower = name.as_str();
@@ -619,6 +639,43 @@ async fn relay_one(
     match outbound.send().await {
         Ok(mut resp) => {
             let status = resp.status();
+            if translate_status && status.is_success() {
+                let raw_bytes = resp.bytes().await.unwrap_or_default();
+                let out_bytes = if let Ok(mut val) = serde_json::from_slice::<Value>(&raw_bytes) {
+                    if let Some(obj) = val.as_object_mut() {
+                        let accts = obj
+                            .get("accounts")
+                            .and_then(|v| v.as_array())
+                            .cloned()
+                            .unwrap_or_default();
+                        let total = accts.len();
+                        let usable = accts
+                            .iter()
+                            .filter(|a| {
+                                a.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true)
+                                    && a.get("usable").and_then(|v| v.as_bool()).unwrap_or(false)
+                            })
+                            .count();
+                        let current = accts
+                            .iter()
+                            .find(|a| a.get("active").and_then(|v| v.as_bool()) == Some(true))
+                            .and_then(|a| a.get("name").and_then(|v| v.as_str()))
+                            .map(|s| Value::String(s.to_string()))
+                            .unwrap_or(Value::Null);
+                        obj.insert("totalCount".to_string(), json!(total));
+                        obj.insert("usableCount".to_string(), json!(usable));
+                        obj.insert("currentAccount".to_string(), current);
+                    }
+                    Bytes::from(val.to_string())
+                } else {
+                    raw_bytes
+                };
+                return Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "application/json")
+                    .body(relay_full_body(out_bytes))
+                    .unwrap();
+            }
             let mut builder = Response::builder().status(status);
             for (name, val) in resp.headers() {
                 let lower = name.as_str();

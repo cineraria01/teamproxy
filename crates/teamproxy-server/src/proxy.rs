@@ -59,7 +59,7 @@ use teamproxy_core::config::{
 use teamproxy_core::metrics::HostTracker;
 use teamproxy_core::providers::agy::{
     agy_affinity_key, agy_auth_error_body, agy_exhausted_body, agy_model_group, classify_agy_429,
-    is_agy_inference_path, rewrite_agy_project, AGY_EXHAUSTED_FALLBACK_MS,
+    is_agy_inference_path, rewrite_agy_project, AGY_DEFAULT_USER_AGENT, AGY_EXHAUSTED_FALLBACK_MS,
 };
 use teamproxy_core::providers::gateway::{
     is_openrouter_target, join_gateway_upstream_url, resolve_account_base_url,
@@ -89,6 +89,27 @@ type BoxBody = http_body_util::combinators::BoxBody<Bytes, Infallible>;
 
 fn full_body(bytes: impl Into<Bytes>) -> BoxBody {
     Full::new(bytes.into()).boxed()
+}
+
+/// Normalize pool-specific local control prefixes (`/teamclaude/*`, `/teamcodex/*`,
+/// `/teamagy/*`, `/teamgrok/*`, `/teamcursor/*`, `/teambuild/*`, `/teamgateway/*`)
+/// onto `/teamclaude/*` so local apps (including Suya AI Studio) can query any pool's
+/// status/control surface without leaking to upstream.
+fn normalize_local_control_path(path: &str) -> Option<String> {
+    for prefix in [
+        "/teamclaude/",
+        "/teamcodex/",
+        "/teamagy/",
+        "/teamgrok/",
+        "/teamcursor/",
+        "/teambuild/",
+        "/teamgateway/",
+    ] {
+        if let Some(rest) = path.strip_prefix(prefix) {
+            return Some(format!("/teamclaude/{rest}"));
+        }
+    }
+    None
 }
 
 fn json_response(status: StatusCode, body: Value) -> Response<BoxBody> {
@@ -533,8 +554,8 @@ async fn handle_http_request(
             .iter()
             .any(|k| constant_time_key_matches(k.as_deref(), &proxy_api_key));
 
-    // Control paths under `/teamclaude/*`
-    if path_only.starts_with("/teamclaude/") {
+    // Control paths under `/teamclaude/*`, `/teamcodex/*`, `/teamagy/*`, `/teamgrok/*`, `/teamcursor/*`, `/teambuild/*`, `/teamgateway/*`
+    if let Some(ctrl_path) = normalize_local_control_path(path_only) {
         if is_remote_serve {
             return json_response(
                 StatusCode::FORBIDDEN,
@@ -547,7 +568,7 @@ async fn handle_http_request(
                 json!({ "error": { "type": "authentication_error", "message": "Invalid proxy API key." } }),
             );
         }
-        return handle_teamclaude_control(req, method, path_only, &headers, peer_is_loopback, proxy_key_ok, shared)
+        return handle_teamclaude_control(req, method, &ctrl_path, &headers, peer_is_loopback, proxy_key_ok, shared)
             .await;
     }
 
@@ -595,10 +616,18 @@ async fn handle_http_request(
                 json!({ "error": { "type": "not_found_error", "message": "Path is not reachable on the BYOK surface." } }),
             );
         }
-        // Auto-fill BYOK key for allowLocalWithoutKey (loopback) or Tailscale remote callers.
-        if (is_remote_serve || (peer_is_loopback && byok_cfg.allow_local_without_key))
-            && should_auto_fill_byok_key(method.as_str(), &raw_target, &headers, &byok_cfg)
-        {
+        // Auto-fill BYOK key:
+        // - Tailscale-authenticated remote callers already passed login allowlist + remote token
+        //   auth (which stripped `x-api-key`/`authorization`), so fill `byok_cfg.api_key` on any
+        //   allowlisted BYOK endpoint when no client key header remains.
+        // - Loopback `allowLocalWithoutKey` stays strictly gated by `should_auto_fill_byok_key`.
+        let auto_fill_remote = is_remote_serve
+            && !headers.contains_key("x-api-key")
+            && !headers.contains_key("authorization");
+        let auto_fill_local = peer_is_loopback
+            && byok_cfg.allow_local_without_key
+            && should_auto_fill_byok_key(method.as_str(), &raw_target, &headers, &byok_cfg);
+        if auto_fill_remote || auto_fill_local {
             if let Ok(hv) = HeaderValue::from_str(&byok_cfg.api_key) {
                 headers.insert("x-api-key", hv);
             }
@@ -2271,7 +2300,27 @@ async fn send_upstream_request(
                 );
             }
         }
-        PoolKind::Agy | PoolKind::Cursor => {
+        PoolKind::Agy => {
+            out_headers.insert(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&format!("Bearer {credential}"))?,
+            );
+            // Google Cloud Code Assist requires an `antigravity/...` User-Agent (returns 403 otherwise).
+            let has_agy_ua = out_headers
+                .get(http::header::USER_AGENT)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|ua| ua.trim().to_ascii_lowercase().starts_with("antigravity/"));
+            if !has_agy_ua {
+                let ua = shared
+                    .warmup
+                    .latest_agy_user_agent()
+                    .unwrap_or_else(|| AGY_DEFAULT_USER_AGENT.to_string());
+                if let Ok(hv) = HeaderValue::from_str(&ua) {
+                    out_headers.insert(http::header::USER_AGENT, hv);
+                }
+            }
+        }
+        PoolKind::Cursor => {
             out_headers.insert(
                 http::header::AUTHORIZATION,
                 HeaderValue::from_str(&format!("Bearer {credential}"))?,
