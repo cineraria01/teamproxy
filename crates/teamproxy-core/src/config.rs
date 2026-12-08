@@ -466,7 +466,8 @@ pub struct TeamProxyConfig {
     pub grok_token_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grok_device_url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    // Canonical `grokOAuthClientId` (error text, docs); `load_config` adopts the `grokOauthClientId` spelling.
+    #[serde(rename = "grokOAuthClientId", default, skip_serializing_if = "Option::is_none")]
     pub grok_oauth_client_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grok_client_version: Option<String>,
@@ -618,10 +619,18 @@ pub fn load_config(path: &Path) -> Result<Option<TeamProxyConfig>> {
         Ok(text) => {
             let mut cfg: TeamProxyConfig = parse_json_text(&text)?;
             // Not a serde alias: configs holding both spellings would fail with "duplicate field".
-            let legacy = |key: &str| cfg.extra.get(key).and_then(Value::as_str).map(str::to_string);
-            let (id, secret) = (legacy("agyOauthClientId"), legacy("agyOauthClientSecret"));
-            cfg.agy_oauth_client_id = cfg.agy_oauth_client_id.or(id);
-            cfg.agy_oauth_client_secret = cfg.agy_oauth_client_secret.or(secret);
+            // Blank values count as unset, matching how the providers read these fields.
+            let extra = &cfg.extra;
+            let adopt = |field: &mut Option<String>, legacy_key: &str| {
+                if field.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                    if let Some(v) = extra.get(legacy_key).and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+                        *field = Some(v.to_string());
+                    }
+                }
+            };
+            adopt(&mut cfg.agy_oauth_client_id, "agyOauthClientId");
+            adopt(&mut cfg.agy_oauth_client_secret, "agyOauthClientSecret");
+            adopt(&mut cfg.grok_oauth_client_id, "grokOauthClientId");
             Ok(Some(cfg))
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -1031,6 +1040,42 @@ mod tests {
         let reparsed: TeamProxyConfig = parse_json_text(&serialized).unwrap();
         assert_eq!(reparsed.extra.get("customLegacyField").unwrap()["keep"], true);
         assert_eq!(reparsed.accounts[0].extra.get("extraFlag").unwrap(), 42);
+    }
+
+    #[test]
+    fn grok_oauth_client_id_loads_canonical_and_legacy_spellings() {
+        let dir = tempfile::tempdir().unwrap();
+        let load = |name: &str, body: &str| {
+            let p = dir.path().join(name);
+            fs::write(&p, body).unwrap();
+            load_config(&p).unwrap().unwrap()
+        };
+        let id = |c: &TeamProxyConfig| c.grok_oauth_client_id.clone();
+        // Canonical only, legacy only, both (canonical wins, legacy kept losslessly).
+        assert_eq!(id(&load("a.json", r#"{"grokOAuthClientId":"new"}"#)).as_deref(), Some("new"));
+        assert_eq!(id(&load("b.json", r#"{"grokOauthClientId":"old"}"#)).as_deref(), Some("old"));
+        let c = load("c.json", r#"{"grokOAuthClientId":"new","grokOauthClientId":"old"}"#);
+        assert_eq!(id(&c).as_deref(), Some("new"));
+        assert_eq!(c.extra.get("grokOauthClientId").unwrap(), "old");
+        // Blank canonical counts as unset; blank legacy fills nothing.
+        let d = load("d.json", r#"{"grokOAuthClientId":"  ","grokOauthClientId":"old"}"#);
+        assert_eq!(id(&d).as_deref(), Some("old"));
+        assert_eq!(id(&load("e.json", r#"{"grokOauthClientId":""}"#)), None);
+        // Saves under the canonical key.
+        let p = dir.path().join("f.json");
+        save_config_atomic(&p, &load("b2.json", r#"{"grokOauthClientId":"old"}"#)).unwrap();
+        let raw: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(raw["grokOAuthClientId"], "old");
+    }
+
+    #[test]
+    fn agy_oauth_legacy_fallback_skips_blank_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.json");
+        fs::write(&p, r#"{"agyOAuthClientId":"","agyOauthClientId":"rs-id","agyOauthClientSecret":" "}"#).unwrap();
+        let c = load_config(&p).unwrap().unwrap();
+        assert_eq!(c.agy_oauth_client_id.as_deref(), Some("rs-id"));
+        assert_eq!(c.agy_oauth_client_secret, None);
     }
 
     #[test]

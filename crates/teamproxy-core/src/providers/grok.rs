@@ -179,7 +179,10 @@ pub fn read_grok_auth_file(path: Option<&Path>, client_id: Option<&str>) -> Resu
             e.into()
         }
     })?;
-    parse_grok_auth_file(&raw, client_id.unwrap_or(GROK_CLIENT_ID))
+    let cid = client_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(GROK_CLIENT_ID);
+    parse_grok_auth_file(&raw, cid)
 }
 
 pub async fn refresh_grok_access_token(
@@ -525,4 +528,23 @@ pub fn build_grok_run_env(port: u16) -> HashMap<String, String> {
     env.remove("TEAMCLAUDE_PROVIDER");
     env.remove("TEAMCLAUDE_CONFIG");
     env
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_grok_auth_file_treats_blank_client_id_as_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("auth.json");
+        let body = serde_json::json!({
+            format!("grok::{GROK_CLIENT_ID}"): {
+                "key": "at", "refresh_token": "rt", "oidc_client_id": GROK_CLIENT_ID
+            }
+        });
+        fs::write(&p, body.to_string()).unwrap();
+        let creds = read_grok_auth_file(Some(&p), Some("  ")).unwrap();
+        assert_eq!(creds.client_id.as_deref(), Some(GROK_CLIENT_ID));
+    }
 }
