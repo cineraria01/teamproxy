@@ -75,6 +75,18 @@ pub struct ByokEnableResult {
 
 /// Enable BYOK on `config`. If `byok.apiKey` is absent, placeholder, or weak (< 20 chars),
 /// automatically generates a strong CSPRNG fixed key (`byok-<64 hex>`).
+/// Canonical unified BYOK Base URL displayed across GUI, CLI, and control APIs.
+/// Always uses `<prefix>/v1` (e.g. `http://127.0.0.1:3456/byok/v1`); the proxy server
+/// accepts both `<prefix>` and `<prefix>/v1` bidirectionally via `match_byok_surface`.
+pub fn format_byok_base_url(port: u16, prefix: &str) -> String {
+    let clean = prefix.trim_end_matches('/');
+    if clean.ends_with("/v1") {
+        format!("http://127.0.0.1:{port}{clean}")
+    } else {
+        format!("http://127.0.0.1:{port}{clean}/v1")
+    }
+}
+
 pub fn enable_byok(config: &mut TeamProxyConfig) -> ByokEnableResult {
     let port = config.effective_port();
     let default_min_usable = if config.pool_kind() == crate::config::PoolKind::Gateway {
@@ -108,7 +120,7 @@ pub fn enable_byok(config: &mut TeamProxyConfig) -> ByokEnableResult {
         enabled: true,
         generated,
         api_key,
-        base_url: format!("http://127.0.0.1:{port}{prefix}"),
+        base_url: format_byok_base_url(port, &prefix),
         prefix,
         allow_local_without_key: allow_local,
         min_usable_accounts: min_usable,
@@ -287,7 +299,38 @@ fn collapse_slashes(path: &str) -> String {
     collapsed
 }
 
+fn is_bare_ai_api_path(pathname: &str) -> bool {
+    const BARE_EXACT_OR_SUBPATH: &[&str] = &[
+        "/messages",
+        "/chat/completions",
+        "/completions",
+        "/responses",
+        "/models",
+        "/embeddings",
+        "/moderations",
+        "/files",
+        "/batches",
+        "/realtime",
+    ];
+    const BARE_DIR_PREFIXES: &[&str] = &["/images/", "/audio/"];
+
+    if BARE_DIR_PREFIXES.iter().any(|p| pathname.starts_with(p)) {
+        return true;
+    }
+    BARE_EXACT_OR_SUBPATH.iter().any(|base| {
+        pathname == *base
+            || pathname
+                .strip_prefix(base)
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
 /// Match a request URL against the BYOK prefix (segment-exact) and return the canonical upstream path.
+///
+/// Bidirectionally normalizes `/v1` so both Anthropic SDKs (which append `/v1/messages` to a
+/// unified `/byok/v1` base URL, producing `/byok/v1/v1/messages`) and OpenAI SDKs (which may be
+/// pointed at `/byok` without `/v1`, producing `/byok/chat/completions`) work seamlessly while
+/// never rewriting control-plane or unsafe paths.
 pub fn match_byok_surface(url: &str, prefix: &str) -> Option<String> {
     if url.is_empty() || prefix.is_empty() || !url.starts_with(prefix) {
         return None;
@@ -304,7 +347,35 @@ pub fn match_byok_surface(url: &str, prefix: &str) -> Option<String> {
     } else {
         rest.to_string()
     };
-    Some(collapse_slashes(&normalized))
+    let collapsed = collapse_slashes(&normalized);
+    if has_unsafe_segments(&collapsed) {
+        return Some(collapsed);
+    }
+
+    let (pathname, query) = match collapsed.find('?') {
+        Some(idx) => (&collapsed[..idx], &collapsed[idx..]),
+        None => (collapsed.as_str(), ""),
+    };
+
+    // 1. Collapse duplicate `/v1/v1/...` (e.g. Anthropic SDK pointing at unified `.../byok/v1`).
+    let mut path_str = pathname;
+    while let Some(after) = path_str.strip_prefix("/v1/v1") {
+        if after.is_empty() || after.starts_with('/') {
+            path_str = &path_str[3..];
+        } else {
+            break;
+        }
+    }
+    if path_str != pathname {
+        return Some(format!("{path_str}{query}"));
+    }
+
+    // 2. Prepend `/v1` for known bare AI API paths when caller omitted `/v1` (e.g. `.../byok`).
+    if is_bare_ai_api_path(pathname) {
+        return Some(format!("/v1{pathname}{query}"));
+    }
+
+    Some(collapsed)
 }
 
 /// Enforce the BYOK allow-list: only `/v1/...` plain API paths, blocking control planes,
@@ -578,11 +649,55 @@ mod tests {
             match_byok_surface("/byok/v1/messages", "/byok").as_deref(),
             Some("/v1/messages")
         );
+        // Bidirectional `/v1` normalization for unified `/byok/v1` & bare `/byok` base URLs
+        assert_eq!(
+            match_byok_surface("/byok/v1/v1/messages", "/byok").as_deref(),
+            Some("/v1/messages")
+        );
+        assert_eq!(
+            match_byok_surface("/byok/v1/v1/messages?beta=true", "/byok").as_deref(),
+            Some("/v1/messages?beta=true")
+        );
+        assert_eq!(
+            match_byok_surface("/byok/messages", "/byok").as_deref(),
+            Some("/v1/messages")
+        );
+        assert_eq!(
+            match_byok_surface("/byok/chat/completions", "/byok").as_deref(),
+            Some("/v1/chat/completions")
+        );
+        assert_eq!(
+            match_byok_surface("/byok/responses", "/byok").as_deref(),
+            Some("/v1/responses")
+        );
+        assert_eq!(
+            match_byok_surface("/byok/models", "/byok").as_deref(),
+            Some("/v1/models")
+        );
+        assert_eq!(
+            format_byok_base_url(3456, "/byok"),
+            "http://127.0.0.1:3456/byok/v1"
+        );
+        assert_eq!(
+            format_byok_base_url(3457, "/byok/v1"),
+            "http://127.0.0.1:3457/byok/v1"
+        );
         assert_eq!(match_byok_surface("/byokish/v1/messages", "/byok"), None);
         assert_eq!(
             match_byok_surface("/byok//teamclaude/status", "/byok").as_deref(),
             Some("/teamclaude/status")
         );
+        // Security invariants remain intact across duplicate/bare forms
+        assert_eq!(
+            match_byok_surface("/byok/v1/v1/oauth/token", "/byok").as_deref(),
+            Some("/v1/oauth/token")
+        );
+        assert!(!is_allowed_byok_upstream_path("/v1/oauth/token", false));
+        assert_eq!(
+            match_byok_surface("/byok/oauth/token", "/byok").as_deref(),
+            Some("/oauth/token")
+        );
+        assert!(!is_allowed_byok_upstream_path("/oauth/token", false));
         assert!(!is_allowed_byok_upstream_path("/teamclaude/status", false));
         assert!(!is_allowed_byok_upstream_path("/teamproxy/status", false));
         assert!(!is_allowed_byok_upstream_path("/v1/oauth/token", false));

@@ -1165,7 +1165,7 @@ mod tests {
             enabled: true,
             generated: true,
             api_key: key.to_string(),
-            base_url: "http://127.0.0.1:3456/byok".to_string(),
+            base_url: "http://127.0.0.1:3456/byok/v1".to_string(),
             message: "새 고정 API 키를 자동 생성하고 BYOK를 켰습니다.".to_string(),
         })));
 

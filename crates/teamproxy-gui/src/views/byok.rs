@@ -86,41 +86,22 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
             mask_secret(&byok.api_key)
         };
 
-        let openai_base_url = format!("{}/v1", byok.base_url.trim_end_matches('/'));
-        let show_openai_url = !matches!(d.pool, teamproxy_core::config::PoolKind::Anthropic);
-        let show_anthropic_url = matches!(
-            d.pool,
-            teamproxy_core::config::PoolKind::Anthropic | teamproxy_core::config::PoolKind::Gateway
-        );
+        let unified_base_url = if byok.base_url.trim_end_matches('/').ends_with("/v1") {
+            byok.base_url.trim_end_matches('/').to_string()
+        } else {
+            format!("{}/v1", byok.base_url.trim_end_matches('/'))
+        };
 
         let base_url_box = container(
             row![
-                text(&byok.base_url).size(14).color(p.text),
+                text(unified_base_url.clone()).size(14).color(p.text),
                 space::horizontal(),
                 button(text("주소 복사").size(12))
                     .padding([6, 12])
                     .style(theme::btn_secondary(mode))
                     .on_press(Message::CopyText(
-                        byok.base_url.clone(),
-                        "Anthropic BYOK 주소를".to_string(),
-                    )),
-            ]
-            .align_y(Alignment::Center),
-        )
-        .width(Length::Fill)
-        .padding([10, 14])
-        .style(theme::subtle_box_style(mode));
-
-        let openai_url_box = container(
-            row![
-                text(openai_base_url.clone()).size(14).color(p.text),
-                space::horizontal(),
-                button(text("주소 복사").size(12))
-                    .padding([6, 12])
-                    .style(theme::btn_secondary(mode))
-                    .on_press(Message::CopyText(
-                        openai_base_url.clone(),
-                        "OpenAI 호환 BYOK 주소를".to_string(),
+                        unified_base_url.clone(),
+                        "BYOK 주소를".to_string(),
                     )),
             ]
             .align_y(Alignment::Center),
@@ -175,7 +156,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
         ]
         .spacing(12);
 
-        let mut card_col = column![
+        let card_col = column![
             row![
                 text("외부 앱 연결 정보").size(16).color(p.text),
                 space::horizontal(),
@@ -185,37 +166,26 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
                     .on_press_maybe((!busy).then_some(Message::ByokDisable)),
             ]
             .align_y(Alignment::Center),
+            text("BYOK Base URL (모든 풀 통일 주소 · /byok 및 /byok/v1 자동 호환)")
+                .size(12)
+                .color(p.text_muted),
+            base_url_box,
+            text("고정 API 키 (CSPRNG 69자 안전 키)").size(12).color(p.text_muted),
+            key_box,
+            rule::horizontal(1).style(theme::divider_style(mode)),
+            local_toggle,
+            text(if d.pool == teamproxy_core::config::PoolKind::Anthropic {
+                "Claude 풀은 BYOK 요청에 Claude Code 마커를 자동 주입하며, 일반 CLI 경로는 바이트 단위로 영향받지 않습니다."
+            } else {
+                "이 풀은 본문 변형 없이 원문 그대로 전달하면서 고정 API 키 검증 · CORS · 브라우저 헤더 제거를 적용합니다."
+            })
+            .size(11)
+            .color(p.text_dim),
+            rule::horizontal(1).style(theme::divider_style(mode)),
+            text("실시간 BYOK 요청 통계").size(13).color(p.text_muted),
+            stats_row,
         ]
         .spacing(12);
-
-        if show_openai_url {
-            card_col = card_col
-                .push(text("OpenAI 호환 Base URL (ChatGPT 앱 · Cursor · VS Code · OpenWebUI 등)").size(12).color(p.text_muted))
-                .push(openai_url_box);
-        }
-        if show_anthropic_url {
-            card_col = card_col
-                .push(text("Anthropic 호환 Base URL (Claude API 앱 · Claude Code 등)").size(12).color(p.text_muted))
-                .push(base_url_box);
-        }
-
-        card_col = card_col
-            .push(text("고정 API 키 (CSPRNG 69자 안전 키)").size(12).color(p.text_muted))
-            .push(key_box)
-            .push(rule::horizontal(1).style(theme::divider_style(mode)))
-            .push(local_toggle)
-            .push(
-                text(if d.pool == teamproxy_core::config::PoolKind::Anthropic {
-                    "Claude 풀은 BYOK 요청에 Claude Code 마커를 자동 주입하며, 일반 CLI 경로는 바이트 단위로 영향받지 않습니다."
-                } else {
-                    "이 풀은 본문 변형 없이 원문 그대로 전달하면서 고정 API 키 검증 · CORS · 브라우저 헤더 제거를 적용합니다."
-                })
-                .size(11)
-                .color(p.text_dim),
-            )
-            .push(rule::horizontal(1).style(theme::divider_style(mode)))
-            .push(text("실시간 BYOK 요청 통계").size(13).color(p.text_muted))
-            .push(stats_row);
 
         container(card_col)
             .width(Length::Fill)

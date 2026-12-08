@@ -2201,7 +2201,7 @@ async fn cmd_byok(pool: PoolKind, config_path: &Path, args: &[String]) -> Result
         "status" => {
             let cfg = load_config(config_path)?.unwrap_or_else(|| TeamProxyConfig::create_default(pool));
             let norm = normalize_byok_config(cfg.byok.as_ref());
-            let base_url = format!("http://127.0.0.1:{}{}", cfg.effective_port(), norm.prefix);
+            let base_url = teamproxy_core::byok::format_byok_base_url(cfg.effective_port(), &norm.prefix);
             let stored_key = cfg.byok.as_ref().and_then(|b| b.api_key.clone());
             if as_json {
                 println!(

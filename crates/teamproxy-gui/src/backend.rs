@@ -142,7 +142,7 @@ impl Default for ByokViewState {
             enabled: false,
             has_key: false,
             api_key: String::new(),
-            base_url: "http://127.0.0.1:3456/byok".to_string(),
+            base_url: "http://127.0.0.1:3456/byok/v1".to_string(),
             allow_local_without_key: false,
             inflight: 0,
             admitted: 0,
@@ -235,7 +235,7 @@ impl PoolDetailSnapshot {
             total_active_requests: 0,
             accounts: Vec::new(),
             byok: ByokViewState {
-                base_url: format!("http://127.0.0.1:{port}/byok"),
+                base_url: teamproxy_core::byok::format_byok_base_url(port, "/byok"),
                 ..Default::default()
             },
             remote: RemoteViewState {
@@ -1097,7 +1097,7 @@ pub async fn fetch_dashboard_snapshot(selected_pool: PoolKind) -> DashboardSnaps
                         .unwrap_or(byok_norm.enabled),
                     has_key: !byok_norm.api_key.is_empty(),
                     api_key: byok_norm.api_key.clone(),
-                    base_url: format!("http://127.0.0.1:{port}{}", byok_norm.prefix),
+                    base_url: teamproxy_core::byok::format_byok_base_url(port, &byok_norm.prefix),
                     allow_local_without_key: byok_norm.allow_local_without_key,
                     inflight: live_byok
                         .and_then(|b| b.get("inflight"))
@@ -1174,7 +1174,7 @@ pub async fn fetch_dashboard_snapshot(selected_pool: PoolKind) -> DashboardSnaps
                     enabled: byok_norm.enabled,
                     has_key: !byok_norm.api_key.is_empty(),
                     api_key: byok_norm.api_key,
-                    base_url: format!("http://127.0.0.1:{port}{}", byok_norm.prefix),
+                    base_url: teamproxy_core::byok::format_byok_base_url(port, &byok_norm.prefix),
                     allow_local_without_key: byok_norm.allow_local_without_key,
                     inflight: 0,
                     admitted: 0,
@@ -1643,7 +1643,7 @@ pub async fn byok_enable_auto(pool: PoolKind) -> Result<ByokActionOutcome, Strin
                     .get("baseUrl")
                     .and_then(|v| v.as_str())
                     .map(str::to_string)
-                    .unwrap_or_else(|| format!("http://127.0.0.1:{port}/byok"));
+                    .unwrap_or_else(|| teamproxy_core::byok::format_byok_base_url(port, "/byok"));
                 let msg = if generated {
                     "새 고정 API 키를 자동 생성하고 BYOK를 켰습니다 (실행 중 서버 즉시 반영)."
                 } else {

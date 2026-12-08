@@ -1035,7 +1035,7 @@ async fn handle_teamproxy_control(
                 "ok": true,
                 "enabled": byok_norm.enabled,
                 "prefix": byok_norm.prefix,
-                "baseUrl": format!("http://127.0.0.1:{port}{}", byok_norm.prefix),
+                "baseUrl": teamproxy_core::byok::format_byok_base_url(port, &byok_norm.prefix),
                 "hasKey": !stored_key.is_empty(),
                 "apiKey": if byok_norm.enabled { Value::String(byok_norm.api_key.clone()) } else { Value::Null },
                 "allowLocalWithoutKey": byok_norm.allow_local_without_key,

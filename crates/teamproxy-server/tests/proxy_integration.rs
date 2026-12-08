@@ -379,6 +379,22 @@ async fn byok_auto_key_control_api_isolation_and_direct_claude_byte_identity() {
     assert_eq!(forwarded_byok["system"][0]["text"], CLAUDE_CODE_SYSTEM_MARKER);
     assert_eq!(forwarded_byok["system"][1]["text"], "Custom user prompt");
 
+    // 3b. Unified `/byok/v1` used by Anthropic SDK (`/byok/v1/v1/messages`) AND bare `/byok/messages` both normalize to `/v1/messages`!
+    for alt_path in ["/byok/v1/v1/messages", "/byok/messages"] {
+        let alt_ok: Value = client
+            .post(format!("{}{alt_path}", proxy.base_url()))
+            .header("x-api-key", &byok_key)
+            .header("content-type", "application/json")
+            .body(r#"{"model":"claude-sonnet-4","system":"Unified test"}"#)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(alt_ok["path"], "/v1/messages", "failed for {alt_path}");
+    }
+
     // 4. Direct Claude Code `/v1/messages` request arrives BYTE-FOR-BYTE IDENTICAL!
     captured.lock().unwrap().clear();
     let exact_raw = br#"{"model":"claude-sonnet-4",  "customSpacing" : 123, "system":"raw"}"#;
@@ -888,6 +904,25 @@ async fn non_anthropic_byok_preserves_body_bytes_without_claude_marker() {
         assert!(!caps[0].origin_seen);
         assert_eq!(caps[0].body, raw_payload);
         assert!(!String::from_utf8_lossy(&caps[0].body).contains(CLAUDE_CODE_SYSTEM_MARKER));
+    }
+
+    // 5. Bare `/byok/chat/completions` and duplicate `/byok/v1/v1/chat/completions` both
+    //    normalize cleanly to `/v1/chat/completions` with byte-identical payload!
+    for alt_path in ["/byok/chat/completions", "/byok/v1/v1/chat/completions"] {
+        captured.lock().unwrap().clear();
+        let resp = client
+            .post(format!("http://127.0.0.1:{}{alt_path}", proxy.port))
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {byok_key}"))
+            .body(raw_payload.to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "failed for {alt_path}");
+        let caps = captured.lock().unwrap();
+        assert_eq!(caps.len(), 1);
+        assert_eq!(caps[0].path, "/v1/chat/completions", "failed for {alt_path}");
+        assert_eq!(caps[0].body, raw_payload);
     }
 
     proxy.shutdown(Duration::from_secs(2)).await;
