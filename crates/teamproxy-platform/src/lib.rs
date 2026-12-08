@@ -14,6 +14,9 @@ mod macos;
 mod linux;
 #[cfg(target_os = "windows")]
 mod windows;
+// Pure Windows script/XML renderers: also built under `test` on every OS so they are checked everywhere.
+#[cfg(any(target_os = "windows", test))]
+mod windows_render;
 
 #[cfg(target_os = "macos")]
 use macos as imp;

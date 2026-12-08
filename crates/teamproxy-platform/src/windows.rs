@@ -1,5 +1,6 @@
 #![cfg(target_os = "windows")]
 
+use crate::windows_render::{render_server_cmd, render_server_vbs, render_task_xml, task_process_query};
 use crate::{ProcessIdentity, ServiceConfig, ServiceStatus};
 use anyhow::{anyhow, Context, Result};
 use std::ffi::OsStr;
@@ -70,15 +71,6 @@ pub fn default_log_dir() -> PathBuf {
     local_app_data().join("teamproxy").join("logs")
 }
 
-fn xml_escape(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
-}
-
 fn task_user() -> String {
     if let Ok(out) = hidden_command("whoami").output() {
         if out.status.success() {
@@ -89,52 +81,6 @@ fn task_user() -> String {
         }
     }
     std::env::var("USERNAME").unwrap_or_else(|_| "User".to_string())
-}
-
-fn render_task_xml(config: &ServiceConfig, runner_cmd: &Path) -> String {
-    let user = xml_escape(&task_user());
-    let cmd = xml_escape(&runner_cmd.to_string_lossy());
-    format!(
-        r#"<?xml version="1.0" encoding="UTF-16"?>
-<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo>
-    <Description>TeamProxy ({pool})</Description>
-  </RegistrationInfo>
-  <Triggers>
-    <LogonTrigger>
-      <Enabled>true</Enabled>
-      <UserId>{user}</UserId>
-    </LogonTrigger>
-  </Triggers>
-  <Principals>
-    <Principal id="Author">
-      <UserId>{user}</UserId>
-      <LogonType>InteractiveToken</LogonType>
-      <RunLevel>LeastPrivilege</RunLevel>
-    </Principal>
-  </Principals>
-  <Settings>
-    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
-    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
-    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
-    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
-    <Enabled>true</Enabled>
-    <Hidden>true</Hidden>
-    <RestartOnFailure>
-      <Interval>PT1M</Interval>
-      <Count>9999</Count>
-    </RestartOnFailure>
-  </Settings>
-  <Actions Context="Author">
-    <Exec>
-      <Command>wscript.exe</Command>
-      <Arguments>"{cmd}"</Arguments>
-    </Exec>
-  </Actions>
-</Task>
-"#,
-        pool = xml_escape(&config.pool)
-    )
 }
 
 pub fn service_install(config: &ServiceConfig) -> Result<ServiceStatus> {
@@ -148,31 +94,12 @@ pub fn service_install(config: &ServiceConfig) -> Result<ServiceStatus> {
     let vbs_path = dir.join(format!("{}-server.vbs", config.label));
     let xml_path = dir.join(format!("{}-task.xml", config.label));
 
-    let mut cmd_body = String::from("@echo off\r\nsetlocal\r\n");
-    for (k, v) in &config.env {
-        cmd_body.push_str(&format!("set \"{k}={v}\"\r\n"));
-    }
-    let args = config
-        .args
-        .iter()
-        .map(|a| format!("\"{}\"", a.replace('"', "\"\"")))
-        .collect::<Vec<_>>()
-        .join(" ");
-    cmd_body.push_str(&format!(
-        "\"{}\" {} >> \"{}\" 2>&1\r\n",
-        config.program.to_string_lossy(),
-        args,
-        config.log_path.to_string_lossy()
-    ));
-    write_atomic_file(&cmd_path, cmd_body.as_bytes(), false)?;
+    // A running cmd re-reads its batch file after each command, and `/Run` below would start a second server.
+    let _ = service_stop(&config.label);
+    write_atomic_file(&cmd_path, render_server_cmd(config).as_bytes(), false)?;
+    write_atomic_file(&vbs_path, render_server_vbs(&cmd_path).as_bytes(), false)?;
 
-    let vbs_body = format!(
-        "CreateObject(\"WScript.Shell\").Run \"\"\"{}\"\"\", 0, False\r\n",
-        cmd_path.to_string_lossy()
-    );
-    write_atomic_file(&vbs_path, vbs_body.as_bytes(), false)?;
-
-    let xml = render_task_xml(config, &vbs_path);
+    let xml = render_task_xml(config, &task_user(), &vbs_path);
     write_atomic_file(&xml_path, xml.as_bytes(), false)?;
 
     let out = hidden_command("schtasks")
@@ -287,6 +214,21 @@ pub fn service_start(label: &str) -> Result<()> {
 }
 
 pub fn service_stop(label: &str) -> Result<()> {
+    // `/End` ends only the task's wscript; the cmd and server under it would keep the port, so end that tree first.
+    let query = task_process_query(&local_app_data().join("teamproxy"), label);
+    if let Ok(out) = hidden_command("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &query])
+        .output()
+    {
+        for pid in String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| l.trim().parse::<u32>().ok())
+        {
+            let _ = hidden_command("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .output();
+        }
+    }
     let out = hidden_command("schtasks")
         .args(["/End", "/TN", label])
         .output()

@@ -1888,7 +1888,8 @@ pub async fn install_cli_and_services(register_service: bool) -> Result<String, 
             let _ = create_multicall_link(&cli_bin, &bin_dir, "teamcursor");
         }
         let cfg_path = pool_config_path(&cfg_dir, pool);
-        if !cfg_path.exists() {
+        // Same rule as `teamproxy install`: only a registered server needs a config before login.
+        if register_service && !cfg_path.exists() {
             let mut def = TeamProxyConfig::create_default(pool);
             def.proxy.allow_no_accounts = Some(true);
             save_config_atomic(&cfg_path, &def)
