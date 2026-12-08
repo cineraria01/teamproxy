@@ -1074,6 +1074,7 @@ mod tests {
                 pool,
                 port: pool.default_port(),
                 running: true,
+                local_running: true,
                 pid: Some(4242),
                 config_path: "/tmp/teamclaude.json".to_string(),
                 active_account: Some("claude-1".to_string()),

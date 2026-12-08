@@ -4250,7 +4250,7 @@ dependencies = [
 
 [[package]]
 name = "teamproxy-cli"
-version = "2.0.9"
+version = "2.0.10"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4269,7 +4269,7 @@ dependencies = [
 
 [[package]]
 name = "teamproxy-core"
-version = "2.0.9"
+version = "2.0.10"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4301,7 +4301,7 @@ dependencies = [
 
 [[package]]
 name = "teamproxy-gui"
-version = "2.0.9"
+version = "2.0.10"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4321,7 +4321,7 @@ dependencies = [
 
 [[package]]
 name = "teamproxy-platform"
-version = "2.0.9"
+version = "2.0.10"
 dependencies = [
  "anyhow",
  "objc2 0.6.5",
@@ -4333,7 +4333,7 @@ dependencies = [
 
 [[package]]
 name = "teamproxy-server"
-version = "2.0.9"
+version = "2.0.10"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -5746,7 +5746,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "2.0.9"
+version = "2.0.10"
 dependencies = [
  "anyhow",
  "flate2",

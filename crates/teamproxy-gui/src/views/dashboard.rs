@@ -61,11 +61,36 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
     };
 
     let server_btns: Element<'_, Message> = if is_remote_client {
-        button(text("원격 연결 설정").size(13))
-            .padding([7, 14])
-            .style(theme::btn_secondary(mode))
-            .on_press(Message::SelectNav(crate::state::NavTab::Remote))
-            .into()
+        let mut r = row![
+            button(text("원격 설정").size(13))
+                .padding([7, 12])
+                .style(theme::btn_secondary(mode))
+                .on_press(Message::SelectNav(crate::state::NavTab::Remote)),
+        ]
+        .spacing(8);
+        if d.local_running {
+            r = r
+                .push(
+                    button(text("로컬 재시작").size(13))
+                        .padding([7, 12])
+                        .style(theme::btn_secondary(mode))
+                        .on_press_maybe((!busy).then_some(Message::RestartServer)),
+                )
+                .push(
+                    button(text("로컬 중지").size(13))
+                        .padding([7, 12])
+                        .style(theme::btn_danger(mode))
+                        .on_press_maybe((!busy).then_some(Message::StopServer)),
+                );
+        } else {
+            r = r.push(
+                button(text("로컬 서버 시작").size(13))
+                    .padding([7, 12])
+                    .style(theme::btn_success(mode))
+                    .on_press_maybe((!busy).then_some(Message::StartServer)),
+            );
+        }
+        r.into()
     } else if d.running {
         row![
             button(text("재시작").size(13))
@@ -88,7 +113,12 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
     };
 
     let subtitle_text = if let Some(ref url) = d.remote.client_url {
-        format!("원격 서버: {url} · 설정 파일: {}", d.config_path)
+        let local_note = if d.local_running {
+            format!(" · 로컬 :{} 실행 중", d.port)
+        } else {
+            String::new()
+        };
+        format!("원격 서버: {url}{local_note} · 설정 파일: {}", d.config_path)
     } else {
         format!("설정 파일: {}", d.config_path)
     };

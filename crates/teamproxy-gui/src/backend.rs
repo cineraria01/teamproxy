@@ -205,6 +205,9 @@ pub struct PoolDetailSnapshot {
     pub pool: PoolKind,
     pub port: u16,
     pub running: bool,
+    /// True when the local proxy server on `127.0.0.1:{port}` is running (tracked
+    /// independently so remote-client pools can display AND control both remote & local).
+    pub local_running: bool,
     pub pid: Option<u32>,
     pub config_path: String,
     pub active_account: Option<String>,
@@ -226,6 +229,7 @@ impl PoolDetailSnapshot {
             pool,
             port,
             running: false,
+            local_running: false,
             pid: None,
             config_path: get_config_path(Some(pool)).to_string_lossy().to_string(),
             active_account: None,
@@ -1089,12 +1093,26 @@ pub async fn fetch_dashboard_snapshot(selected_pool: PoolKind) -> DashboardSnaps
             } else {
                 None
             };
-            (pool, cfg_path, cfg, port, endpoint, is_selected, live)
+            let local_running = if is_selected && endpoint.is_remote {
+                if let Some(c) = &local_c {
+                    let local_ep = PoolControlEndpoint {
+                        base_url: format!("http://127.0.0.1:{port}"),
+                        api_key: cfg.proxy.api_key.clone(),
+                        is_remote: false,
+                    };
+                    probe_pool_live(c, &local_ep, false).await.is_some()
+                } else {
+                    false
+                }
+            } else {
+                live.is_some() && !endpoint.is_remote
+            };
+            (pool, cfg_path, cfg, port, endpoint, is_selected, live, local_running)
         }
     });
     let probed = futures_util::future::join_all(probe_futs).await;
 
-    for (pool, cfg_path, cfg, port, endpoint, is_selected, live) in probed {
+    for (pool, cfg_path, cfg, port, endpoint, is_selected, live, local_running) in probed {
         if let Some((tp_json, tc_json)) = live {
             let raw_accts = tp_json
                 .get("accounts")
@@ -1172,16 +1190,17 @@ pub async fn fetch_dashboard_snapshot(selected_pool: PoolKind) -> DashboardSnaps
                         .or_else(|| tc_json.as_ref().and_then(|v| v.get("host"))),
                 )
                 .unwrap_or_else(sample_host_metrics);
-                let pid = if endpoint.is_remote {
-                    None
-                } else {
+                let pid = if local_running {
                     read_server_state(&cfg_path).map(|s| s.pid)
+                } else {
+                    None
                 };
 
                 selected_detail = PoolDetailSnapshot {
                     pool,
                     port,
                     running: true,
+                    local_running,
                     pid,
                     config_path: cfg_path.to_string_lossy().to_string(),
                     active_account,
@@ -1240,7 +1259,12 @@ pub async fn fetch_dashboard_snapshot(selected_pool: PoolKind) -> DashboardSnaps
                     pool,
                     port,
                     running: false,
-                    pid: None,
+                    local_running,
+                    pid: if local_running {
+                        read_server_state(&cfg_path).map(|s| s.pid)
+                    } else {
+                        None
+                    },
                     config_path: cfg_path.to_string_lossy().to_string(),
                     active_account: None,
                     manual_account: None,
@@ -1339,12 +1363,18 @@ pub async fn server_start(pool: PoolKind) -> Result<String, String> {
         }
     }
 
-    // Prefer installed OS service if available.
+    // Prefer installed AND enabled OS service if available; if the OS service is
+    // disabled (e.g. Windows ScheduledTask in Disabled state) or fails to start,
+    // seamlessly fall back to launching the hidden local background daemon directly.
     let label = ServiceConfig::default_label(pool.pool_key());
     if let Ok(st) = service_status(&label) {
-        if st.installed {
-            service_start(&label).map_err(|e| format!("OS 서비스 시작 실패: {e}"))?;
-            wait_until_server_up(port, cfg.proxy.api_key.as_deref(), Duration::from_secs(6)).await?;
+        if st.installed
+            && st.enabled
+            && service_start(&label).is_ok()
+            && wait_until_server_up(port, cfg.proxy.api_key.as_deref(), Duration::from_secs(6))
+                .await
+                .is_ok()
+        {
             return Ok(format!(
                 "{} OS 서비스를 시작했습니다 (포트 {port}).",
                 pool_display_label(pool)
