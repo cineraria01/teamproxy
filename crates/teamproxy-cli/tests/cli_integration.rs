@@ -370,6 +370,24 @@ fn shortcut_alias_and_default_yolo_rules_match_fleet_contract() {
     assert!(inv.invoked_as_pool_alias);
     assert_eq!(inv.pool, PoolKind::Anthropic);
 
+    // Windows `.cmd` shims invoke `"teamproxy.exe" <pool> %*` — bare pool prefix must also default to `run`, not `server`.
+    for (prefix, want_pool) in [
+        ("claude", PoolKind::Anthropic),
+        ("codex", PoolKind::Codex),
+        ("agy", PoolKind::Agy),
+        ("grok", PoolKind::Grok),
+        ("cursor", PoolKind::Cursor),
+        ("gateway", PoolKind::Gateway),
+    ] {
+        let inv_win = resolve_multicall(&[
+            r"C:\Users\me\AppData\Local\Programs\TeamProxy\teamproxy.exe".to_string(),
+            prefix.to_string(),
+        ]);
+        assert!(inv_win.invoked_as_pool_alias, "prefix={prefix}");
+        assert_eq!(inv_win.pool, want_pool);
+        assert!(inv_win.args.is_empty());
+    }
+
     let inv_tp = resolve_multicall(&["/Users/me/.local/bin/teamproxy".to_string()]);
     assert!(!inv_tp.invoked_as_pool_alias);
 

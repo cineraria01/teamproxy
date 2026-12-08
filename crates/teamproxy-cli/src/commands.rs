@@ -115,7 +115,7 @@ pub fn resolve_multicall(argv: &[String]) -> ResolvedInvocation {
     ResolvedInvocation {
         pool,
         dedicated_mode,
-        invoked_as_pool_alias: from_bin.is_some(),
+        invoked_as_pool_alias: from_bin.is_some() || from_prefix.is_some(),
         args: rest,
     }
 }
@@ -406,6 +406,13 @@ async fn notify_running_server_sync(config_path: &Path, cfg: &TeamProxyConfig) -
     "restart_required"
 }
 
+fn format_opt_pid(pid: Option<u32>) -> String {
+    match pid {
+        Some(p) => format!(" (pid {p})"),
+        None => String::new(),
+    }
+}
+
 // ── Server lifecycle commands ────────────────────────────────────────────
 
 async fn cmd_server(pool: PoolKind, config_path: &Path, args: &[String]) -> Result<i32> {
@@ -423,9 +430,9 @@ async fn cmd_server(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
 
     if let Some((port, pid, _)) = probe_running_server(config_path, &cfg).await {
         return Err(anyhow!(
-            "포트 {port}에서 이미 {} 서버가 실행 중입니다 (pid {:?}).",
+            "포트 {port}에서 이미 {} 서버가 실행 중입니다{}.",
             pool.display_title(),
-            pid
+            format_opt_pid(pid)
         ));
     }
 
@@ -487,9 +494,9 @@ async fn cmd_server(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
 async fn spawn_daemon_server(pool: PoolKind, config_path: &Path, cfg: &TeamProxyConfig) -> Result<i32> {
     if let Some((port, pid, _)) = probe_running_server(config_path, cfg).await {
         println!(
-            "[{}] 이미 실행 중입니다 (포트 {port}, pid {:?}).",
+            "[{}] 이미 실행 중입니다 (포트 {port}{}).",
             pool.display_title(),
-            pid
+            pid.map(|p| format!(", pid {p}")).unwrap_or_default()
         );
         return Ok(0);
     }
@@ -521,9 +528,9 @@ async fn spawn_daemon_server(pool: PoolKind, config_path: &Path, cfg: &TeamProxy
         tokio::time::sleep(Duration::from_millis(150)).await;
         if let Some((port, pid, _)) = probe_running_server(config_path, cfg).await {
             println!(
-                "[{}] 백그라운드 서버가 시작되었습니다 (포트 {port}, pid {:?}).",
+                "[{}] 백그라운드 서버가 시작되었습니다 (포트 {port}{}).",
                 pool.display_title(),
-                pid
+                pid.map(|p| format!(", pid {p}")).unwrap_or_default()
             );
             return Ok(0);
         }

@@ -408,10 +408,12 @@ pub fn create_multicall_link(target_bin: &Path, bin_dir: &Path, alias_name: &str
     fs::create_dir_all(bin_dir)?;
     let shim_path = bin_dir.join(format!("{alias_name}.cmd"));
     let prefix = match alias_name {
+        "teamclaude" => "claude",
         "teamcodex" => "codex",
         "teamagy" => "agy",
         "teamgrok" => "grok",
         "teambuild" | "teamcursor" => "cursor",
+        "teamgateway" => "gateway",
         _ => "",
     };
     let line = if prefix.is_empty() {
