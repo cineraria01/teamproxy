@@ -1,0 +1,9 @@
+Lane: tp-win-service-install
+Coord: t160p
+Worked-on: mini-m6-1 claude-opus-5-5/high
+Audit: 1 pass 높음 0 중간 2 낮음 1
+Merged-by: mini-m6-4
+Verified-on: mini-m6-3 (추측)
+Bounced: 0
+PR: #90
+Landed: 2026-12-08T11:16:34Z
