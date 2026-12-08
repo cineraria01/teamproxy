@@ -12,6 +12,8 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
     let d = &state.detail;
     let busy = state.busy_action.is_some();
 
+    let is_remote_client = d.remote.client_url.as_deref().is_some_and(|u| !u.is_empty());
+
     // ── Top Toolbar ──────────────────────────────────────────────────────
     let status_badge = if d.running {
         container(
@@ -20,9 +22,13 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
                     .width(7)
                     .height(7)
                     .style(theme::dot_style(p.success)),
-                text(match d.pid {
-                    Some(pid) => format!("실행 중 (PID {pid})"),
-                    None => "실행 중".to_string(),
+                text(if is_remote_client {
+                    "원격 연결됨".to_string()
+                } else {
+                    match d.pid {
+                        Some(pid) => format!("실행 중 (PID {pid})"),
+                        None => "실행 중".to_string(),
+                    }
                 })
                 .size(12)
                 .color(p.success),
@@ -39,7 +45,13 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
                     .width(7)
                     .height(7)
                     .style(theme::dot_style(p.text_dim)),
-                text("중지됨").size(12).color(p.text_muted),
+                text(if is_remote_client {
+                    "원격 연결 끊김"
+                } else {
+                    "중지됨"
+                })
+                .size(12)
+                .color(p.text_muted),
             ]
             .spacing(6)
             .align_y(Alignment::Center),
@@ -48,7 +60,13 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
         .style(theme::badge_style(p.card_elevated, p.text_muted))
     };
 
-    let server_btns: Element<'_, Message> = if d.running {
+    let server_btns: Element<'_, Message> = if is_remote_client {
+        button(text("원격 연결 설정").size(13))
+            .padding([7, 14])
+            .style(theme::btn_secondary(mode))
+            .on_press(Message::SelectNav(crate::state::NavTab::Remote))
+            .into()
+    } else if d.running {
         row![
             button(text("재시작").size(13))
                 .padding([7, 12])
@@ -69,20 +87,34 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
             .into()
     };
 
+    let subtitle_text = if let Some(ref url) = d.remote.client_url {
+        format!("원격 서버: {url} · 설정 파일: {}", d.config_path)
+    } else {
+        format!("설정 파일: {}", d.config_path)
+    };
+
     let toolbar = row![
         column![
             row![
                 text(format!("{} 풀", pool_display_label(d.pool)))
                     .size(22)
                     .color(p.text),
-                container(text(format!(":{}", d.port)).size(12).color(p.accent))
-                    .padding([3, 8])
-                    .style(theme::badge_style(p.accent_soft, p.accent)),
+                container(
+                    text(if is_remote_client {
+                        "원격".to_string()
+                    } else {
+                        format!(":{}", d.port)
+                    })
+                    .size(12)
+                    .color(p.accent)
+                )
+                .padding([3, 8])
+                .style(theme::badge_style(p.accent_soft, p.accent)),
                 status_badge,
             ]
             .spacing(10)
             .align_y(Alignment::Center),
-            text(format!("설정 파일: {}", d.config_path))
+            text(subtitle_text)
                 .size(11)
                 .color(p.text_dim),
         ]

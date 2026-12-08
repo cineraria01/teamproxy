@@ -590,14 +590,39 @@ fn pool_effective_port(config_path: &Path, cfg: &TeamProxyConfig) -> u16 {
     cfg.effective_port()
 }
 
+#[derive(Debug, Clone)]
+struct PoolControlEndpoint {
+    base_url: String,
+    api_key: Option<String>,
+    is_remote: bool,
+}
+
+fn resolve_pool_endpoint(config_path: &Path, cfg: &TeamProxyConfig) -> PoolControlEndpoint {
+    if let Some(ref client) = cfg.client {
+        let url = client.url.trim().trim_end_matches('/');
+        if !url.is_empty() {
+            return PoolControlEndpoint {
+                base_url: url.to_string(),
+                api_key: (!client.token.is_empty()).then(|| client.token.clone()),
+                is_remote: true,
+            };
+        }
+    }
+    let port = pool_effective_port(config_path, cfg);
+    PoolControlEndpoint {
+        base_url: format!("http://127.0.0.1:{port}"),
+        api_key: cfg.proxy.api_key.clone(),
+        is_remote: false,
+    }
+}
+
 async fn probe_pool_live(
     client: &reqwest::Client,
-    port: u16,
-    api_key: Option<&str>,
+    endpoint: &PoolControlEndpoint,
     detailed: bool,
 ) -> Option<(Value, Option<Value>)> {
-    let tp_url = format!("http://127.0.0.1:{port}/teamproxy/status");
-    let resp = apply_control_auth(client.get(&tp_url), api_key)
+    let tp_url = format!("{}/teamproxy/status", endpoint.base_url);
+    let resp = apply_control_auth(client.get(&tp_url), endpoint.api_key.as_deref())
         .send()
         .await
         .ok()?;
@@ -605,9 +630,11 @@ async fn probe_pool_live(
         return None;
     }
     let tp_json: Value = resp.json().await.ok()?;
-    let tc_json = if detailed {
-        let tc_url = format!("http://127.0.0.1:{port}/teamclaude/status");
-        let tc_req = apply_control_auth(client.get(&tc_url), api_key)
+    // Remote Tailscale endpoints expose `/teamproxy/status` (which already includes all
+    // accounts, quotas, states, host, and BYOK stats); only query `/teamclaude/status` locally.
+    let tc_json = if detailed && !endpoint.is_remote {
+        let tc_url = format!("{}/teamclaude/status", endpoint.base_url);
+        let tc_req = apply_control_auth(client.get(&tc_url), endpoint.api_key.as_deref())
             .header("x-teamcodex-status-identity", "1");
         match tc_req.send().await {
             Ok(r) if r.status().is_success() => r.json::<Value>().await.ok(),
@@ -1038,25 +1065,36 @@ fn collect_install_status() -> InstallViewState {
 
 pub async fn fetch_dashboard_snapshot(selected_pool: PoolKind) -> DashboardSnapshot {
     let now = now_ms();
-    let client = local_http_client(700);
+    let local_client = local_http_client(700);
+    let remote_client = local_http_client(2500);
     let mut overviews = Vec::with_capacity(PoolKind::ALL.len());
     let mut selected_detail = PoolDetailSnapshot::empty(selected_pool);
 
-    for pool in PoolKind::ALL {
-        let cfg_path = get_config_path(Some(pool));
-        let cfg = load_config(&cfg_path)
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| TeamProxyConfig::create_default(pool));
-        let port = pool_effective_port(&cfg_path, &cfg);
-        let is_selected = pool == selected_pool;
+    // Probe all 6 pools concurrently (local loopback + remote Tailscale client URLs).
+    let probe_futs = PoolKind::ALL.iter().map(|&pool| {
+        let local_c = local_client.clone();
+        let remote_c = remote_client.clone();
+        async move {
+            let cfg_path = get_config_path(Some(pool));
+            let cfg = load_config(&cfg_path)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| TeamProxyConfig::create_default(pool));
+            let port = pool_effective_port(&cfg_path, &cfg);
+            let endpoint = resolve_pool_endpoint(&cfg_path, &cfg);
+            let is_selected = pool == selected_pool;
+            let http = if endpoint.is_remote { &remote_c } else { &local_c };
+            let live = if let Some(c) = http {
+                probe_pool_live(c, &endpoint, is_selected).await
+            } else {
+                None
+            };
+            (pool, cfg_path, cfg, port, endpoint, is_selected, live)
+        }
+    });
+    let probed = futures_util::future::join_all(probe_futs).await;
 
-        let live = if let Some(ref c) = client {
-            probe_pool_live(c, port, cfg.proxy.api_key.as_deref(), is_selected).await
-        } else {
-            None
-        };
-
+    for (pool, cfg_path, cfg, port, endpoint, is_selected, live) in probed {
         if let Some((tp_json, tc_json)) = live {
             let raw_accts = tp_json
                 .get("accounts")
@@ -1090,6 +1128,11 @@ pub async fn fetch_dashboard_snapshot(selected_pool: PoolKind) -> DashboardSnaps
                     build_accounts_from_live(pool, &tp_json, tc_json.as_ref(), &cfg, now);
                 let byok_norm = normalize_byok_config(cfg.byok.as_ref());
                 let live_byok = tp_json.get("byok");
+                let byok_base_url = if endpoint.is_remote {
+                    format!("{}/byok/v1", endpoint.base_url.trim_end_matches('/'))
+                } else {
+                    teamproxy_core::byok::format_byok_base_url(port, &byok_norm.prefix)
+                };
                 let byok = ByokViewState {
                     enabled: live_byok
                         .and_then(|b| b.get("enabled"))
@@ -1097,7 +1140,7 @@ pub async fn fetch_dashboard_snapshot(selected_pool: PoolKind) -> DashboardSnaps
                         .unwrap_or(byok_norm.enabled),
                     has_key: !byok_norm.api_key.is_empty(),
                     api_key: byok_norm.api_key.clone(),
-                    base_url: teamproxy_core::byok::format_byok_base_url(port, &byok_norm.prefix),
+                    base_url: byok_base_url,
                     allow_local_without_key: byok_norm.allow_local_without_key,
                     inflight: live_byok
                         .and_then(|b| b.get("inflight"))
@@ -1129,7 +1172,11 @@ pub async fn fetch_dashboard_snapshot(selected_pool: PoolKind) -> DashboardSnaps
                         .or_else(|| tc_json.as_ref().and_then(|v| v.get("host"))),
                 )
                 .unwrap_or_else(sample_host_metrics);
-                let pid = read_server_state(&cfg_path).map(|s| s.pid);
+                let pid = if endpoint.is_remote {
+                    None
+                } else {
+                    read_server_state(&cfg_path).map(|s| s.pid)
+                };
 
                 selected_detail = PoolDetailSnapshot {
                     pool,
@@ -1280,12 +1327,14 @@ pub async fn server_start(pool: PoolKind) -> Result<String, String> {
     }
     let port = cfg.effective_port();
 
-    // Check if already running.
+    // Check if already running locally.
+    let local_ep = PoolControlEndpoint {
+        base_url: format!("http://127.0.0.1:{port}"),
+        api_key: cfg.proxy.api_key.clone(),
+        is_remote: false,
+    };
     if let Some(client) = local_http_client(600) {
-        if probe_pool_live(&client, port, cfg.proxy.api_key.as_deref(), false)
-            .await
-            .is_some()
-        {
+        if probe_pool_live(&client, &local_ep, false).await.is_some() {
             return Ok(format!("{} 서버가 이미 포트 {port}에서 실행 중입니다.", pool_display_label(pool)));
         }
     }
@@ -1344,8 +1393,13 @@ pub async fn server_start(pool: PoolKind) -> Result<String, String> {
 async fn wait_until_server_up(port: u16, api_key: Option<&str>, timeout: Duration) -> Result<(), String> {
     let deadline = tokio::time::Instant::now() + timeout;
     let client = local_http_client(600).ok_or_else(|| "HTTP 클라이언트 생성 실패".to_string())?;
+    let local_ep = PoolControlEndpoint {
+        base_url: format!("http://127.0.0.1:{port}"),
+        api_key: api_key.map(str::to_string),
+        is_remote: false,
+    };
     while tokio::time::Instant::now() < deadline {
-        if probe_pool_live(&client, port, api_key, false).await.is_some() {
+        if probe_pool_live(&client, &local_ep, false).await.is_some() {
             return Ok(());
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -1415,11 +1469,12 @@ pub async fn account_use(pool: PoolKind, n: usize, name: String) -> Result<Strin
     let cfg = load_config(&cfg_path)
         .map_err(|e| e.to_string())?
         .unwrap_or_else(|| TeamProxyConfig::create_default(pool));
-    let port = pool_effective_port(&cfg_path, &cfg);
-    let client = local_http_client(2000).ok_or_else(|| "HTTP 클라이언트 생성 실패".to_string())?;
+    let ep = resolve_pool_endpoint(&cfg_path, &cfg);
+    let timeout = if ep.is_remote { 5000 } else { 2000 };
+    let client = local_http_client(timeout).ok_or_else(|| "HTTP 클라이언트 생성 실패".to_string())?;
     let resp = apply_control_auth(
-        client.post(format!("http://127.0.0.1:{port}/teamproxy/accounts/{n}/use")),
-        cfg.proxy.api_key.as_deref(),
+        client.post(format!("{}/teamproxy/accounts/{n}/use", ep.base_url)),
+        ep.api_key.as_deref(),
     )
     .json(&json!({ "name": name }))
     .send()
@@ -1443,11 +1498,12 @@ pub async fn account_use_auto(pool: PoolKind) -> Result<String, String> {
     let cfg = load_config(&cfg_path)
         .map_err(|e| e.to_string())?
         .unwrap_or_else(|| TeamProxyConfig::create_default(pool));
-    let port = pool_effective_port(&cfg_path, &cfg);
-    let client = local_http_client(2000).ok_or_else(|| "HTTP 클라이언트 생성 실패".to_string())?;
+    let ep = resolve_pool_endpoint(&cfg_path, &cfg);
+    let timeout = if ep.is_remote { 5000 } else { 2000 };
+    let client = local_http_client(timeout).ok_or_else(|| "HTTP 클라이언트 생성 실패".to_string())?;
     let resp = apply_control_auth(
-        client.post(format!("http://127.0.0.1:{port}/teamproxy/use/auto")),
-        cfg.proxy.api_key.as_deref(),
+        client.post(format!("{}/teamproxy/use/auto", ep.base_url)),
+        ep.api_key.as_deref(),
     )
     .send()
     .await
@@ -1468,14 +1524,13 @@ pub async fn account_set_enabled(
     let cfg = load_config(&cfg_path)
         .map_err(|e| e.to_string())?
         .unwrap_or_else(|| TeamProxyConfig::create_default(pool));
-    let port = pool_effective_port(&cfg_path, &cfg);
+    let ep = resolve_pool_endpoint(&cfg_path, &cfg);
+    let timeout = if ep.is_remote { 5000 } else { 2000 };
     let action = if enable { "enable" } else { "disable" };
-    if let Some(client) = local_http_client(2000) {
+    if let Some(client) = local_http_client(timeout) {
         if let Ok(resp) = apply_control_auth(
-            client.post(format!(
-                "http://127.0.0.1:{port}/teamproxy/accounts/{n}/{action}"
-            )),
-            cfg.proxy.api_key.as_deref(),
+            client.post(format!("{}/teamproxy/accounts/{n}/{action}", ep.base_url)),
+            ep.api_key.as_deref(),
         )
         .json(&json!({ "name": name }))
         .send()
@@ -1488,9 +1543,14 @@ pub async fn account_set_enabled(
                     format!("계정 \"{name}\"을 껐습니다.")
                 });
             }
+            if ep.is_remote {
+                return Err(format!("원격 계정 상태 변경 실패 (HTTP {})", resp.status().as_u16()));
+            }
+        } else if ep.is_remote {
+            return Err(format!("원격 서버({})에 연결할 수 없습니다.", ep.base_url));
         }
     }
-    // Offline fallback: update config directly.
+    // Offline fallback: update local config directly.
     atomic_config_update(&cfg_path, pool, |c| {
         let acct = c
             .accounts
@@ -1518,17 +1578,16 @@ pub async fn account_set_priority(
     let cfg = load_config(&cfg_path)
         .map_err(|e| e.to_string())?
         .unwrap_or_else(|| TeamProxyConfig::create_default(pool));
-    let port = pool_effective_port(&cfg_path, &cfg);
+    let ep = resolve_pool_endpoint(&cfg_path, &cfg);
+    let timeout = if ep.is_remote { 5000 } else { 2000 };
     let prio_val = match priority {
         Some(v) => json!(v),
         None => json!("auto"),
     };
-    if let Some(client) = local_http_client(2000) {
+    if let Some(client) = local_http_client(timeout) {
         if let Ok(resp) = apply_control_auth(
-            client.post(format!(
-                "http://127.0.0.1:{port}/teamproxy/accounts/{n}/priority"
-            )),
-            cfg.proxy.api_key.as_deref(),
+            client.post(format!("{}/teamproxy/accounts/{n}/priority", ep.base_url)),
+            ep.api_key.as_deref(),
         )
         .json(&json!({ "name": name, "priority": prio_val }))
         .send()
@@ -1540,6 +1599,11 @@ pub async fn account_set_priority(
                     None => format!("계정 \"{name}\" 우선순위를 자동(해제)으로 바꿨습니다."),
                 });
             }
+            if ep.is_remote {
+                return Err(format!("원격 우선순위 변경 실패 (HTTP {})", resp.status().as_u16()));
+            }
+        } else if ep.is_remote {
+            return Err(format!("원격 서버({})에 연결할 수 없습니다.", ep.base_url));
         }
     }
     atomic_config_update(&cfg_path, pool, |c| {
@@ -1563,13 +1627,12 @@ pub async fn account_remove(pool: PoolKind, n: usize, name: String) -> Result<St
     let cfg = load_config(&cfg_path)
         .map_err(|e| e.to_string())?
         .unwrap_or_else(|| TeamProxyConfig::create_default(pool));
-    let port = pool_effective_port(&cfg_path, &cfg);
-    if let Some(client) = local_http_client(2000) {
+    let ep = resolve_pool_endpoint(&cfg_path, &cfg);
+    let timeout = if ep.is_remote { 5000 } else { 2000 };
+    if let Some(client) = local_http_client(timeout) {
         if let Ok(resp) = apply_control_auth(
-            client.post(format!(
-                "http://127.0.0.1:{port}/teamproxy/accounts/{n}/remove"
-            )),
-            cfg.proxy.api_key.as_deref(),
+            client.post(format!("{}/teamproxy/accounts/{n}/remove", ep.base_url)),
+            ep.api_key.as_deref(),
         )
         .json(&json!({ "name": name }))
         .send()
@@ -1578,6 +1641,11 @@ pub async fn account_remove(pool: PoolKind, n: usize, name: String) -> Result<St
             if resp.status().is_success() {
                 return Ok(format!("계정 \"{name}\"을 제거하고 실행 중 서버에 반영했습니다."));
             }
+            if ep.is_remote {
+                return Err(format!("원격 계정 제거 실패 (HTTP {})", resp.status().as_u16()));
+            }
+        } else if ep.is_remote {
+            return Err(format!("원격 서버({})에 연결할 수 없습니다.", ep.base_url));
         }
     }
     let updated = atomic_config_update(&cfg_path, pool, |c| {
@@ -1598,18 +1666,20 @@ pub async fn reload_pool(pool: PoolKind) -> Result<String, String> {
     let cfg = load_config(&cfg_path)
         .map_err(|e| e.to_string())?
         .unwrap_or_else(|| TeamProxyConfig::create_default(pool));
-    let port = pool_effective_port(&cfg_path, &cfg);
+    let ep = resolve_pool_endpoint(&cfg_path, &cfg);
     let client = local_http_client(8000).ok_or_else(|| "HTTP 클라이언트 생성 실패".to_string())?;
     let resp = apply_control_auth(
-        client.post(format!("http://127.0.0.1:{port}/teamproxy/reload")),
-        cfg.proxy.api_key.as_deref(),
+        client.post(format!("{}/teamproxy/reload", ep.base_url)),
+        ep.api_key.as_deref(),
     )
     .send()
     .await;
     match resp {
         Ok(r) if r.status().is_success() => Ok("사용량·쿼터를 새로고침했습니다.".to_string()),
         Ok(r) if r.status().as_u16() == 409 => {
-            let _ = notify_running_server_sync(&cfg_path, &cfg).await;
+            if !ep.is_remote {
+                let _ = notify_running_server_sync(&cfg_path, &cfg).await;
+            }
             Ok("설정 동기화를 완료했습니다 (첫 요청 이후 쿼터 워밍업이 활성화됩니다).".to_string())
         }
         _ => Ok("오프라인 설정에서 상태를 다시 읽었습니다.".to_string()),
@@ -2725,8 +2795,51 @@ mod tests {
         });
 
         let client = local_http_client(1500).unwrap();
-        let res = probe_pool_live(&client, port, Some("secret-key-123"), false).await;
+        let ep = PoolControlEndpoint {
+            base_url: format!("http://127.0.0.1:{port}"),
+            api_key: Some("secret-key-123".to_string()),
+            is_remote: false,
+        };
+        let res = probe_pool_live(&client, &ep, false).await;
         assert!(res.is_some());
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn resolve_pool_endpoint_uses_remote_client_and_probes_remote_accounts() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req_text = String::from_utf8_lossy(&buf[..n]).to_lowercase();
+            assert!(req_text.contains("x-api-key: remote-tok-999"));
+            let body = r#"{"pool":"claude","accounts":[{"n":1,"name":"lt-1 [cine]","usable":true,"active":true,"state":"ready"}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+        cfg.client = Some(RemoteClientConfig {
+            url: format!("http://127.0.0.1:{port}/"),
+            token: "remote-tok-999".to_string(),
+            extra: Default::default(),
+        });
+        let ep = resolve_pool_endpoint(Path::new("/tmp/nonexistent-tp.json"), &cfg);
+        assert!(ep.is_remote);
+        assert_eq!(ep.base_url, format!("http://127.0.0.1:{port}"));
+        assert_eq!(ep.api_key.as_deref(), Some("remote-tok-999"));
+
+        let client = local_http_client(1500).unwrap();
+        let (tp_json, tc_json) = probe_pool_live(&client, &ep, true).await.unwrap();
+        assert!(tc_json.is_none());
+        assert_eq!(tp_json["accounts"].as_array().unwrap().len(), 1);
+        assert_eq!(tp_json["accounts"][0]["name"], "lt-1 [cine]");
         srv.await.unwrap();
     }
 }
