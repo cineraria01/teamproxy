@@ -463,17 +463,16 @@ impl AppState {
                 TrayCommand::OpenDashboard => {
                     self.window_hidden = false;
                     teamproxy_platform::activate_current_app();
+                    let restore = |id: window::Id| {
+                        window::set_mode(id, window::Mode::Windowed)
+                            .chain(window::minimize(id, false))
+                            .chain(window::gain_focus(id))
+                    };
                     if let Some(id) = self.window_id {
-                        Task::batch([
-                            window::set_mode(id, window::Mode::Windowed),
-                            window::gain_focus(id),
-                        ])
+                        restore(id)
                     } else {
-                        window::oldest().then(|opt| match opt {
-                            Some(id) => Task::batch([
-                                window::set_mode(id, window::Mode::Windowed),
-                                window::gain_focus(id),
-                            ]),
+                        window::oldest().then(move |opt| match opt {
+                            Some(id) => restore(id),
                             None => Task::none(),
                         })
                     }

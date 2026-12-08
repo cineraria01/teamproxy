@@ -32,6 +32,17 @@ fn app_theme(state: &AppState) -> Theme {
     state.theme_mode.to_iced_theme()
 }
 
+fn main_window_settings() -> window::Settings {
+    window::Settings {
+        size: Size::new(1180.0, 780.0),
+        min_size: Some(Size::new(920.0, 620.0)),
+        position: window::Position::Centered,
+        icon: tray::decode_window_icon(),
+        exit_on_close_request: false,
+        ..Default::default()
+    }
+}
+
 pub fn main() -> iced::Result {
     // Initialize pure-Rust TLS provider before any HTTPS calls.
     teamproxy_core::tls::ensure_crypto_provider();
@@ -45,14 +56,6 @@ pub fn main() -> iced::Result {
         .unwrap_or(Font::DEFAULT);
     let font_bytes = cjk_font.map(|f| f.bytes);
 
-    let win = window::Settings {
-        size: Size::new(1180.0, 780.0),
-        min_size: Some(Size::new(920.0, 620.0)),
-        position: window::Position::Centered,
-        icon: tray::decode_window_icon(),
-        ..Default::default()
-    };
-
     iced::application(
         move || AppState::boot(font_bytes.clone(), start_minimized),
         AppState::update,
@@ -63,7 +66,18 @@ pub fn main() -> iced::Result {
     .subscription(subscription)
     .default_font(default_font)
     .antialiasing(true)
+    .window(main_window_settings())
     .exit_on_close_request(false)
-    .window(win)
     .run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn main_window_settings_keeps_app_resident_in_tray_on_close() {
+        let win = main_window_settings();
+        assert!(!win.exit_on_close_request);
+    }
 }
