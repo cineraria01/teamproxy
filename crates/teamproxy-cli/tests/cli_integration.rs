@@ -355,3 +355,41 @@ fn gateway_multicall_add_presets_and_env_command() {
     assert!(env_txt.contains("OPENAI_BASE_URL=\"http://127.0.0.1:3461/v1\""));
     assert!(env_txt.contains("ANTHROPIC_BASE_URL=\"http://127.0.0.1:3461\""));
 }
+
+#[test]
+fn shortcut_alias_and_default_yolo_rules_match_fleet_contract() {
+    use teamproxy_cli::commands::apply_default_yolo_args;
+
+    let inv = resolve_multicall(&["/Users/me/.local/bin/teamclaude".to_string()]);
+    assert!(inv.invoked_as_pool_alias);
+    assert_eq!(inv.pool, PoolKind::Anthropic);
+
+    let inv_tp = resolve_multicall(&["/Users/me/.local/bin/teamproxy".to_string()]);
+    assert!(!inv_tp.invoked_as_pool_alias);
+
+    // Default yolo injected for prompt runs, skipped for management subcommands or --no-yolo.
+    assert_eq!(
+        apply_default_yolo_args(PoolKind::Anthropic, &["-p".into(), "hi".into()]),
+        vec!["--dangerously-skip-permissions", "-p", "hi"]
+    );
+    assert_eq!(
+        apply_default_yolo_args(PoolKind::Anthropic, &["--no-yolo".into(), "-p".into(), "hi".into()]),
+        vec!["-p", "hi"]
+    );
+    assert_eq!(
+        apply_default_yolo_args(PoolKind::Anthropic, &["mcp".into(), "list".into()]),
+        vec!["mcp", "list"]
+    );
+    assert_eq!(
+        apply_default_yolo_args(PoolKind::Codex, &["exec".into(), "hi".into()]),
+        vec!["--dangerously-bypass-approvals-and-sandbox", "exec", "hi"]
+    );
+    assert_eq!(
+        apply_default_yolo_args(PoolKind::Grok, &["-p".into(), "hi".into()]),
+        vec!["--always-approve", "-p", "hi"]
+    );
+    assert_eq!(
+        apply_default_yolo_args(PoolKind::Cursor, &["-p".into(), "hi".into()]),
+        vec!["--yolo", "-p", "hi"]
+    );
+}

@@ -61,6 +61,7 @@ use teamproxy_server::{start_proxy_server, TEAMPROXY_VERSION};
 pub struct ResolvedInvocation {
     pub pool: PoolKind,
     pub dedicated_mode: Option<PoolKind>,
+    pub invoked_as_pool_alias: bool,
     pub args: Vec<String>,
 }
 
@@ -114,6 +115,7 @@ pub fn resolve_multicall(argv: &[String]) -> ResolvedInvocation {
     ResolvedInvocation {
         pool,
         dedicated_mode,
+        invoked_as_pool_alias: from_bin.is_some(),
         args: rest,
     }
 }
@@ -165,14 +167,33 @@ fn emit_json_err(code: &str, message: &str) -> i32 {
     1
 }
 
+fn flag_value_before_sep(args: &[String], flag: &str) -> Option<String> {
+    let head = match args.iter().position(|a| a == "--") {
+        Some(idx) => &args[..idx],
+        None => args,
+    };
+    flag_value(head, flag)
+}
+
 /// Top-level CLI execution returning process exit code.
 pub async fn dispatch(argv: &[String]) -> i32 {
     let inv = resolve_multicall(argv);
-    let cmd = inv.args.first().map(String::as_str).unwrap_or("server");
-    let sub_args = if inv.args.is_empty() {
-        &[][..]
-    } else {
-        &inv.args[1..]
+    let (cmd, sub_args): (&str, &[String]) = match inv.args.first().map(String::as_str) {
+        None => {
+            if inv.invoked_as_pool_alias {
+                ("run", &[][..])
+            } else {
+                ("server", &[][..])
+            }
+        }
+        Some("--") => ("run", &inv.args[1..]),
+        Some(first)
+            if first.starts_with('-')
+                && !matches!(first, "-h" | "--help" | "-V" | "--version") =>
+        {
+            ("run", &inv.args[..])
+        }
+        Some(first) => (first, &inv.args[1..]),
     };
 
     if matches!(cmd, "-h" | "--help" | "help") {
@@ -198,7 +219,7 @@ pub async fn dispatch(argv: &[String]) -> i32 {
         return cmd_statusline(inv.pool, sub_args).await;
     }
 
-    let config_path = flag_value(sub_args, "--config")
+    let config_path = flag_value_before_sep(sub_args, "--config")
         .map(|p| teamproxy_platform::expand_tilde(&p))
         .unwrap_or_else(|| get_config_path(Some(inv.pool)));
 
@@ -542,6 +563,187 @@ async fn cmd_restart(pool: PoolKind, config_path: &Path, _args: &[String]) -> Re
 
 // ── `run` & `resume` ─────────────────────────────────────────────────────
 
+/// Normalize `--yolo`/`--no-yolo` and inject pool-native default approval skip flags
+/// for interactive/prompt runs while leaving management subcommands untouched.
+pub fn apply_default_yolo_args(pool: PoolKind, raw_args: &[String]) -> Vec<String> {
+    let mut no_yolo = false;
+    let mut explicit_yolo = false;
+    let mut args = Vec::with_capacity(raw_args.len() + 1);
+    for a in raw_args {
+        if a == "--no-yolo" {
+            no_yolo = true;
+            continue;
+        }
+        if a == "--yolo" && pool != PoolKind::Cursor {
+            explicit_yolo = true;
+            continue;
+        }
+        args.push(a.clone());
+    }
+    if no_yolo {
+        return args;
+    }
+    if args
+        .iter()
+        .any(|a| matches!(a.as_str(), "-h" | "--help" | "-v" | "-V" | "--version"))
+    {
+        return args;
+    }
+    let first_pos = args.first().map(String::as_str);
+    let is_mgmt_subcmd = matches!(
+        first_pos,
+        Some(
+            "mcp"
+                | "auth"
+                | "login"
+                | "logout"
+                | "update"
+                | "config"
+                | "doctor"
+                | "completion"
+                | "models"
+                | "help"
+                | "version"
+        )
+    );
+    if is_mgmt_subcmd && !explicit_yolo {
+        return args;
+    }
+    match pool {
+        PoolKind::Anthropic => {
+            let has_perm = args.iter().any(|a| {
+                a == "--dangerously-skip-permissions"
+                    || a == "--permission-mode"
+                    || a.starts_with("--permission-mode=")
+            });
+            if !has_perm {
+                args.insert(0, "--dangerously-skip-permissions".to_string());
+            }
+        }
+        PoolKind::Codex => {
+            let has_perm = args.iter().any(|a| {
+                a == "--dangerously-bypass-approvals-and-sandbox"
+                    || a == "--full-auto"
+                    || a == "--ask-for-approval"
+                    || a == "-a"
+                    || a == "--sandbox"
+                    || a == "-s"
+            });
+            if !has_perm {
+                let pos = args.iter().position(|a| a == "exec").unwrap_or(0);
+                args.insert(pos, "--dangerously-bypass-approvals-and-sandbox".to_string());
+            }
+        }
+        PoolKind::Agy => {
+            let has_perm = args
+                .iter()
+                .any(|a| a == "--dangerously-skip-permissions" || a == "--yolo");
+            if !has_perm {
+                args.insert(0, "--dangerously-skip-permissions".to_string());
+            }
+        }
+        PoolKind::Grok => {
+            let has_perm = args.iter().any(|a| a == "--always-approve" || a == "--yolo");
+            if !has_perm {
+                args.insert(0, "--always-approve".to_string());
+            }
+        }
+        PoolKind::Cursor => {
+            let has_perm = args
+                .iter()
+                .any(|a| a == "--yolo" || a == "-f" || a == "--force");
+            if !has_perm {
+                args.insert(0, "--yolo".to_string());
+            }
+        }
+        PoolKind::Gateway => {}
+    }
+    args
+}
+
+/// Pre-approve the last 20 characters of a remote client's proxy token inside `~/.claude.json`
+/// so Claude Code does not block on an interactive API key approval prompt.
+fn preapprove_claude_api_key(token: &str) {
+    let suffix: String = token
+        .chars()
+        .rev()
+        .take(20)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    if suffix.is_empty() {
+        return;
+    }
+    let path = teamproxy_platform::expand_tilde("~/.claude.json");
+    let mut root: Value = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .filter(|v: &Value| v.is_object())
+        .unwrap_or_else(|| json!({}));
+    let approved = root
+        .as_object_mut()
+        .unwrap()
+        .entry("customApiKeyResponses")
+        .or_insert_with(|| json!({}))
+        .as_object_mut();
+    let Some(obj) = approved else { return };
+    let arr = obj
+        .entry("approved")
+        .or_insert_with(|| json!([]))
+        .as_array_mut();
+    let Some(list) = arr else { return };
+    if list.iter().any(|v| v.as_str() == Some(suffix.as_str())) {
+        return;
+    }
+    list.push(Value::String(suffix));
+    if let Ok(bytes) = serde_json::to_vec_pretty(&root) {
+        let tmp = path.with_extension("json.tmp-teamproxy");
+        if std::fs::write(&tmp, &bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
+/// On headless worker Macs without a local `claude /login`, supply an OAuth token from the
+/// local pool config (`lt-1` first, else first enabled OAuth account) so Claude Code enters
+/// subscription mode cleanly; requests still route through the local proxy which swaps credentials.
+fn resolve_claude_oauth_fallback(cfg: &TeamProxyConfig) -> Option<String> {
+    if std::env::var("CLAUDE_CODE_OAUTH_TOKEN")
+        .ok()
+        .is_some_and(|v| !v.is_empty())
+    {
+        return None;
+    }
+    if let Ok(out) = Command::new("claude")
+        .args(["auth", "status"])
+        .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
+        .output()
+    {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if stdout.contains("\"loggedIn\":true") || stdout.contains("\"loggedIn\": true") {
+            return None;
+        }
+    }
+    let candidate = cfg
+        .accounts
+        .iter()
+        .find(|a| {
+            a.enabled != Some(false)
+                && a.account_type == "oauth"
+                && (a.name == "lt-1" || a.name.starts_with("lt-1 "))
+                && a.access_token.as_deref().is_some_and(|t| !t.is_empty())
+        })
+        .or_else(|| {
+            cfg.accounts.iter().find(|a| {
+                a.enabled != Some(false)
+                    && a.account_type == "oauth"
+                    && a.access_token.as_deref().is_some_and(|t| !t.is_empty())
+            })
+        });
+    candidate.and_then(|a| a.access_token.clone())
+}
+
 async fn cmd_run(
     pool: PoolKind,
     config_path: &Path,
@@ -549,14 +751,15 @@ async fn cmd_run(
     is_resume: bool,
 ) -> Result<i32> {
     let cfg = load_or_create_config(config_path, pool)?;
-    let user_args: Vec<String> = if args.first().map(String::as_str) == Some("--") {
+    let raw_user_args: Vec<String> = if args.first().map(String::as_str) == Some("--") {
         args[1..].to_vec()
     } else {
         args.to_vec()
     };
+    let user_args = apply_default_yolo_args(pool, &raw_user_args);
 
     if is_resume && pool == PoolKind::Codex {
-        let session_id = user_args.first().map(String::as_str).unwrap_or("");
+        let session_id = raw_user_args.first().map(String::as_str).unwrap_or("");
         if !is_codex_session_id(session_id) {
             eprintln!("세션 ID가 필요합니다 — teamcodex resume <ID>");
             return Ok(1);
@@ -569,6 +772,7 @@ async fn cmd_run(
             return Err(anyhow!("Cursor(teambuild) 풀은 원격 클라이언트 모드를 지원하지 않습니다."));
         }
         if pool == PoolKind::Anthropic {
+            preapprove_claude_api_key(&client.token);
             let mut cmd = Command::new("claude");
             if is_resume {
                 cmd.arg("--resume");
@@ -620,10 +824,11 @@ fn spawn_pool_cli(
             }
             cmd.args(user_args)
                 .env("ANTHROPIC_BASE_URL", format!("http://127.0.0.1:{port}"))
+                .env_remove("ANTHROPIC_API_KEY")
                 .env("ENABLE_TOOL_SEARCH", "true")
                 .env("TEAMCLAUDE_SESSION_SUPERVISED", "1");
-            if let Some(ref key) = cfg.proxy.api_key {
-                cmd.env("ANTHROPIC_API_KEY", key);
+            if let Some(tok) = resolve_claude_oauth_fallback(cfg) {
+                cmd.env("CLAUDE_CODE_OAUTH_TOKEN", tok);
             }
             let st = cmd.status()?;
             Ok(st.code().unwrap_or(1))
