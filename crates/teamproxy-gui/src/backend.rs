@@ -256,7 +256,7 @@ impl PoolDetailSnapshot {
 pub struct DashboardSnapshot {
     pub overviews: Vec<PoolOverview>,
     pub detail: PoolDetailSnapshot,
-    pub install: InstallViewState,
+    pub install: Option<InstallViewState>,
 }
 
 #[derive(Debug, Clone)]
@@ -585,6 +585,22 @@ fn local_http_client(timeout_ms: u64) -> Option<reqwest::Client> {
     build_http_client(Some(Duration::from_millis(timeout_ms)), false).ok()
 }
 
+/// Persistent loopback HTTP client with keep-alive pooling and fast failure on closed ports.
+fn shared_local_client() -> Option<&'static reqwest::Client> {
+    static CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| build_http_client(Some(Duration::from_millis(350)), false).ok())
+        .as_ref()
+}
+
+/// Persistent remote Tailscale HTTPS client that reuses TCP sockets and TLS sessions across ticks.
+fn shared_remote_client() -> Option<&'static reqwest::Client> {
+    static CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| build_http_client(Some(Duration::from_millis(2500)), false).ok())
+        .as_ref()
+}
+
 fn pool_effective_port(config_path: &Path, cfg: &TeamProxyConfig) -> u16 {
     if let Some(st) = read_server_state(config_path) {
         if st.pid > 0 && is_process_alive(st.pid) && st.port > 0 {
@@ -626,6 +642,25 @@ async fn probe_pool_live(
     detailed: bool,
 ) -> Option<(Value, Option<Value>)> {
     let tp_url = format!("{}/teamproxy/status", endpoint.base_url);
+    if detailed && !endpoint.is_remote {
+        let tc_url = format!("{}/teamclaude/status", endpoint.base_url);
+        let tp_fut = apply_control_auth(client.get(&tp_url), endpoint.api_key.as_deref()).send();
+        let tc_fut = apply_control_auth(client.get(&tc_url), endpoint.api_key.as_deref())
+            .header("x-teamcodex-status-identity", "1")
+            .send();
+        let (tp_res, tc_res) = tokio::join!(tp_fut, tc_fut);
+        let tp_resp = tp_res.ok()?;
+        if !tp_resp.status().is_success() {
+            return None;
+        }
+        let tp_json: Value = tp_resp.json().await.ok()?;
+        let tc_json = match tc_res {
+            Ok(r) if r.status().is_success() => r.json::<Value>().await.ok(),
+            _ => None,
+        };
+        return Some((tp_json, tc_json));
+    }
+
     let resp = apply_control_auth(client.get(&tp_url), endpoint.api_key.as_deref())
         .send()
         .await
@@ -634,20 +669,7 @@ async fn probe_pool_live(
         return None;
     }
     let tp_json: Value = resp.json().await.ok()?;
-    // Remote Tailscale endpoints expose `/teamproxy/status` (which already includes all
-    // accounts, quotas, states, host, and BYOK stats); only query `/teamclaude/status` locally.
-    let tc_json = if detailed && !endpoint.is_remote {
-        let tc_url = format!("{}/teamclaude/status", endpoint.base_url);
-        let tc_req = apply_control_auth(client.get(&tc_url), endpoint.api_key.as_deref())
-            .header("x-teamcodex-status-identity", "1");
-        match tc_req.send().await {
-            Ok(r) if r.status().is_success() => r.json::<Value>().await.ok(),
-            _ => None,
-        }
-    } else {
-        None
-    };
-    Some((tp_json, tc_json))
+    Some((tp_json, None))
 }
 
 fn build_accounts_from_live(
@@ -1034,30 +1056,41 @@ fn collect_install_status() -> InstallViewState {
     let teamproxy_bin = find_teamproxy_cli_bin().map(|p| p.to_string_lossy().to_string());
     let is_win = platform_name() == "windows";
 
-    let pools = PoolKind::ALL
-        .iter()
-        .map(|&pool| {
-            let cli_name = pool.cli_name().to_string();
-            let link_path = if is_win {
-                bin_dir.join(format!("{cli_name}.cmd"))
-            } else {
-                bin_dir.join(&cli_name)
-            };
-            let link_installed = link_path.symlink_metadata().is_ok() || link_path.exists();
-            let label = ServiceConfig::default_label(pool.pool_key());
-            let svc = service_status(&label).ok();
-            let cfg_exists = pool_config_path(&cfg_dir, pool).exists();
-            InstallPoolStatus {
-                pool,
-                cli_name,
-                link_installed,
-                service_label: label,
-                service_installed: svc.as_ref().is_some_and(|s| s.installed),
-                service_running: svc.as_ref().is_some_and(|s| s.running),
-                config_exists: cfg_exists,
-            }
-        })
-        .collect();
+    // Probe all 6 OS services concurrently so Windows `schtasks` calls don't serialize 6x.
+    let pools = std::thread::scope(|s| {
+        let handles: Vec<_> = PoolKind::ALL
+            .iter()
+            .map(|&pool| {
+                let bin_dir = &bin_dir;
+                let cfg_dir = &cfg_dir;
+                s.spawn(move || {
+                    let cli_name = pool.cli_name().to_string();
+                    let link_path = if is_win {
+                        bin_dir.join(format!("{cli_name}.cmd"))
+                    } else {
+                        bin_dir.join(&cli_name)
+                    };
+                    let link_installed = link_path.symlink_metadata().is_ok() || link_path.exists();
+                    let label = ServiceConfig::default_label(pool.pool_key());
+                    let svc = service_status(&label).ok();
+                    let cfg_exists = pool_config_path(cfg_dir, pool).exists();
+                    InstallPoolStatus {
+                        pool,
+                        cli_name,
+                        link_installed,
+                        service_label: label,
+                        service_installed: svc.as_ref().is_some_and(|s| s.installed),
+                        service_running: svc.as_ref().is_some_and(|s| s.running),
+                        config_exists: cfg_exists,
+                    }
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok())
+            .collect()
+    });
 
     InstallViewState {
         bin_dir: bin_dir.to_string_lossy().to_string(),
@@ -1067,285 +1100,377 @@ fn collect_install_status() -> InstallViewState {
     }
 }
 
-pub async fn fetch_dashboard_snapshot(selected_pool: PoolKind) -> DashboardSnapshot {
-    let now = now_ms();
-    let local_client = local_http_client(700);
-    let remote_client = local_http_client(2500);
-    let mut overviews = Vec::with_capacity(PoolKind::ALL.len());
-    let mut selected_detail = PoolDetailSnapshot::empty(selected_pool);
+/// Async off-thread wrapper for install/service status (invoked only on boot and Install tab).
+pub async fn fetch_install_status() -> InstallViewState {
+    tokio::task::spawn_blocking(collect_install_status)
+        .await
+        .unwrap_or_default()
+}
 
-    // Probe all 6 pools concurrently (local loopback + remote Tailscale client URLs).
-    let probe_futs = PoolKind::ALL.iter().map(|&pool| {
-        let local_c = local_client.clone();
-        let remote_c = remote_client.clone();
-        async move {
-            let cfg_path = get_config_path(Some(pool));
-            let cfg = load_config(&cfg_path)
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| TeamProxyConfig::create_default(pool));
-            let port = pool_effective_port(&cfg_path, &cfg);
-            let endpoint = resolve_pool_endpoint(&cfg_path, &cfg);
-            let is_selected = pool == selected_pool;
-            let http = if endpoint.is_remote { &remote_c } else { &local_c };
-            let live = if let Some(c) = http {
-                probe_pool_live(c, &endpoint, is_selected).await
+/// Build an instant (<1ms) offline preview from local config + cached `.quota.json` so switching
+/// to an uncached pool never flashes a blank empty screen while live probing runs.
+pub fn build_instant_offline_detail(pool: PoolKind) -> PoolDetailSnapshot {
+    let now = now_ms();
+    let cfg_path = get_config_path(Some(pool));
+    let cfg = load_config(&cfg_path)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| TeamProxyConfig::create_default(pool));
+    let port = cfg.effective_port();
+    let (accounts, usable_cnt) = build_accounts_from_offline_config(pool, &cfg_path, &cfg, now);
+    let byok_norm = normalize_byok_config(cfg.byok.as_ref());
+    let byok = ByokViewState {
+        enabled: byok_norm.enabled,
+        has_key: !byok_norm.api_key.is_empty(),
+        api_key: byok_norm.api_key,
+        base_url: teamproxy_core::byok::format_byok_base_url(port, &byok_norm.prefix),
+        allow_local_without_key: byok_norm.allow_local_without_key,
+        inflight: 0,
+        admitted: 0,
+        rejected: 0,
+    };
+    let rem = cfg.remote.clone().unwrap_or_default();
+    let remote = RemoteViewState {
+        enabled: rem.enabled,
+        port: rem.port.unwrap_or_else(|| pool.default_remote_port()),
+        has_token: rem.token.as_deref().is_some_and(|t| !t.is_empty()),
+        token: rem.token.unwrap_or_default(),
+        allow_logins: rem.allow_logins,
+        client_url: cfg.client.as_ref().map(|c| c.url.clone()),
+    };
+    PoolDetailSnapshot {
+        pool,
+        port,
+        running: false,
+        local_running: false,
+        pid: None,
+        config_path: cfg_path.to_string_lossy().to_string(),
+        active_account: None,
+        manual_account: None,
+        usable: usable_cnt,
+        total: accounts.len(),
+        total_active_requests: 0,
+        accounts,
+        byok,
+        remote,
+        host: HostSummary::default(),
+        last_updated_ms: now,
+    }
+}
+
+async fn probe_single_pool(
+    pool: PoolKind,
+    detailed: bool,
+    now: i64,
+) -> (PoolOverview, Option<PoolDetailSnapshot>) {
+    let cfg_path = get_config_path(Some(pool));
+    let cfg = load_config(&cfg_path)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| TeamProxyConfig::create_default(pool));
+    let port = pool_effective_port(&cfg_path, &cfg);
+    let endpoint = resolve_pool_endpoint(&cfg_path, &cfg);
+    let local_c = shared_local_client();
+    let remote_c = shared_remote_client();
+    let http = if endpoint.is_remote { remote_c } else { local_c };
+
+    // Run primary live status, local relay check, and remote BYOK detail concurrently.
+    let (live, local_running_remote, remote_byok_detail) = if detailed && endpoint.is_remote {
+        let live_fut = async {
+            match http {
+                Some(c) => probe_pool_live(c, &endpoint, true).await,
+                None => None,
+            }
+        };
+        let local_fut = async {
+            if let Some(c) = local_c {
+                let local_ep = PoolControlEndpoint {
+                    base_url: format!("http://127.0.0.1:{port}"),
+                    api_key: cfg.proxy.api_key.clone(),
+                    is_remote: false,
+                };
+                probe_pool_live(c, &local_ep, false).await.is_some()
+            } else {
+                false
+            }
+        };
+        let byok_fut = async {
+            if let Some(c) = remote_c {
+                match apply_control_auth(
+                    c.get(format!("{}/teamproxy/byok/status", endpoint.base_url)),
+                    endpoint.api_key.as_deref(),
+                )
+                .send()
+                .await
+                {
+                    Ok(r) if r.status().is_success() => r.json::<Value>().await.ok(),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        };
+        tokio::join!(live_fut, local_fut, byok_fut)
+    } else {
+        let live = match http {
+            Some(c) => probe_pool_live(c, &endpoint, detailed).await,
+            None => None,
+        };
+        (live, false, None)
+    };
+
+    let local_running = if endpoint.is_remote {
+        local_running_remote
+    } else {
+        live.is_some()
+    };
+
+    if let Some((tp_json, tc_json)) = live {
+        let raw_accts = tp_json
+            .get("accounts")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let total = raw_accts.len();
+        let usable = raw_accts
+            .iter()
+            .filter(|a| a.get("usable").and_then(|v| v.as_bool()).unwrap_or(false))
+            .count();
+        let active = raw_accts
+            .iter()
+            .find(|a| a.get("active").and_then(|v| v.as_bool()).unwrap_or(false))
+            .and_then(|a| a.get("name").and_then(|v| v.as_str()))
+            .map(str::to_string);
+        let manual = extract_manual_account_name(tp_json.get("manualAccount"));
+
+        let overview = PoolOverview {
+            pool,
+            port,
+            running: true,
+            usable,
+            total,
+            active_account: active,
+            manual_account: manual,
+        };
+
+        let detail = if detailed {
+            let (accounts, active_account, manual_account, usable_cnt, total_reqs) =
+                build_accounts_from_live(pool, &tp_json, tc_json.as_ref(), &cfg, now);
+            let byok_norm = normalize_byok_config(cfg.byok.as_ref());
+            let live_byok = tp_json.get("byok");
+            let byok_prefix = remote_byok_detail
+                .as_ref()
+                .and_then(|b| b.get("prefix"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(&byok_norm.prefix);
+            let byok_base_url = if endpoint.is_remote && !local_running {
+                format!(
+                    "{}{}/v1",
+                    endpoint.base_url.trim_end_matches('/'),
+                    byok_prefix.trim_end_matches('/')
+                )
+            } else {
+                teamproxy_core::byok::format_byok_base_url(port, byok_prefix)
+            };
+            let byok_enabled = remote_byok_detail
+                .as_ref()
+                .and_then(|b| b.get("enabled"))
+                .and_then(|v| v.as_bool())
+                .or_else(|| {
+                    live_byok
+                        .and_then(|b| b.get("enabled"))
+                        .and_then(|v| v.as_bool())
+                })
+                .unwrap_or(byok_norm.enabled);
+            let byok_api_key = if endpoint.is_remote {
+                remote_byok_detail
+                    .as_ref()
+                    .and_then(|b| b.get("apiKey"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string()
+            } else {
+                byok_norm.api_key.clone()
+            };
+            let byok_has_key = if endpoint.is_remote {
+                remote_byok_detail
+                    .as_ref()
+                    .and_then(|b| b.get("hasKey"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(!byok_api_key.is_empty())
+            } else {
+                !byok_norm.api_key.is_empty()
+            };
+            let byok_allow_local = remote_byok_detail
+                .as_ref()
+                .and_then(|b| b.get("allowLocalWithoutKey"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(byok_norm.allow_local_without_key);
+            let byok = ByokViewState {
+                enabled: byok_enabled,
+                has_key: byok_has_key,
+                api_key: byok_api_key,
+                base_url: byok_base_url,
+                allow_local_without_key: byok_allow_local,
+                inflight: live_byok
+                    .and_then(|b| b.get("inflight"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0),
+                admitted: live_byok
+                    .and_then(|b| b.get("admitted"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0),
+                rejected: live_byok
+                    .and_then(|b| b.get("rejected"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0),
+            };
+
+            let rem = cfg.remote.clone().unwrap_or_default();
+            let remote = RemoteViewState {
+                enabled: rem.enabled,
+                port: rem.port.unwrap_or_else(|| pool.default_remote_port()),
+                has_token: rem.token.as_deref().is_some_and(|t| !t.is_empty()),
+                token: rem.token.unwrap_or_default(),
+                allow_logins: rem.allow_logins,
+                client_url: cfg.client.as_ref().map(|c| c.url.clone()),
+            };
+
+            let host = parse_host_from_live(
+                tp_json
+                    .get("host")
+                    .or_else(|| tc_json.as_ref().and_then(|v| v.get("host"))),
+            )
+            .unwrap_or_else(sample_host_metrics);
+            let pid = if local_running {
+                read_server_state(&cfg_path).map(|s| s.pid)
             } else {
                 None
             };
-            let local_running = if is_selected && endpoint.is_remote {
-                if let Some(c) = &local_c {
-                    let local_ep = PoolControlEndpoint {
-                        base_url: format!("http://127.0.0.1:{port}"),
-                        api_key: cfg.proxy.api_key.clone(),
-                        is_remote: false,
-                    };
-                    probe_pool_live(c, &local_ep, false).await.is_some()
-                } else {
-                    false
-                }
-            } else {
-                live.is_some() && !endpoint.is_remote
-            };
-            (pool, cfg_path, cfg, port, endpoint, is_selected, live, local_running)
-        }
-    });
-    let probed = futures_util::future::join_all(probe_futs).await;
 
-    for (pool, cfg_path, cfg, port, endpoint, is_selected, live, local_running) in probed {
-        if let Some((tp_json, tc_json)) = live {
-            let raw_accts = tp_json
-                .get("accounts")
-                .and_then(|v| v.as_array())
-                .cloned()
-                .unwrap_or_default();
-            let total = raw_accts.len();
-            let usable = raw_accts
-                .iter()
-                .filter(|a| a.get("usable").and_then(|v| v.as_bool()).unwrap_or(false))
-                .count();
-            let active = raw_accts
-                .iter()
-                .find(|a| a.get("active").and_then(|v| v.as_bool()).unwrap_or(false))
-                .and_then(|a| a.get("name").and_then(|v| v.as_str()))
-                .map(str::to_string);
-            let manual = extract_manual_account_name(tp_json.get("manualAccount"));
-
-            overviews.push(PoolOverview {
+            Some(PoolDetailSnapshot {
                 pool,
                 port,
                 running: true,
-                usable,
-                total,
-                active_account: active.clone(),
-                manual_account: manual.clone(),
-            });
-
-            if is_selected {
-                let (accounts, active_account, manual_account, usable_cnt, total_reqs) =
-                    build_accounts_from_live(pool, &tp_json, tc_json.as_ref(), &cfg, now);
-                let byok_norm = normalize_byok_config(cfg.byok.as_ref());
-                let live_byok = tp_json.get("byok");
-                // When connected to a remote pool, also query `/teamproxy/byok/status` so the
-                // GUI displays the remote server's real BYOK key and flags rather than local ones.
-                let remote_byok_detail: Option<Value> = if endpoint.is_remote {
-                    if let Some(ref client) = remote_client {
-                        match apply_control_auth(
-                            client.get(format!("{}/teamproxy/byok/status", endpoint.base_url)),
-                            endpoint.api_key.as_deref(),
-                        )
-                        .send()
-                        .await
-                        {
-                            Ok(r) if r.status().is_success() => r.json::<Value>().await.ok(),
-                            _ => None,
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                let byok_prefix = remote_byok_detail
-                    .as_ref()
-                    .and_then(|b| b.get("prefix"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(&byok_norm.prefix);
-                let byok_base_url = if endpoint.is_remote && !local_running {
-                    format!(
-                        "{}{}/v1",
-                        endpoint.base_url.trim_end_matches('/'),
-                        byok_prefix.trim_end_matches('/')
-                    )
-                } else {
-                    teamproxy_core::byok::format_byok_base_url(port, byok_prefix)
-                };
-                let byok_enabled = remote_byok_detail
-                    .as_ref()
-                    .and_then(|b| b.get("enabled"))
-                    .and_then(|v| v.as_bool())
-                    .or_else(|| {
-                        live_byok
-                            .and_then(|b| b.get("enabled"))
-                            .and_then(|v| v.as_bool())
-                    })
-                    .unwrap_or(byok_norm.enabled);
-                let byok_api_key = if endpoint.is_remote {
-                    remote_byok_detail
-                        .as_ref()
-                        .and_then(|b| b.get("apiKey"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string()
-                } else {
-                    byok_norm.api_key.clone()
-                };
-                let byok_has_key = if endpoint.is_remote {
-                    remote_byok_detail
-                        .as_ref()
-                        .and_then(|b| b.get("hasKey"))
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(!byok_api_key.is_empty())
-                } else {
-                    !byok_norm.api_key.is_empty()
-                };
-                let byok_allow_local = remote_byok_detail
-                    .as_ref()
-                    .and_then(|b| b.get("allowLocalWithoutKey"))
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(byok_norm.allow_local_without_key);
-                let byok = ByokViewState {
-                    enabled: byok_enabled,
-                    has_key: byok_has_key,
-                    api_key: byok_api_key,
-                    base_url: byok_base_url,
-                    allow_local_without_key: byok_allow_local,
-                    inflight: live_byok
-                        .and_then(|b| b.get("inflight"))
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0),
-                    admitted: live_byok
-                        .and_then(|b| b.get("admitted"))
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0),
-                    rejected: live_byok
-                        .and_then(|b| b.get("rejected"))
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0),
-                };
-
-                let rem = cfg.remote.clone().unwrap_or_default();
-                let remote = RemoteViewState {
-                    enabled: rem.enabled,
-                    port: rem.port.unwrap_or_else(|| pool.default_remote_port()),
-                    has_token: rem.token.as_deref().is_some_and(|t| !t.is_empty()),
-                    token: rem.token.unwrap_or_default(),
-                    allow_logins: rem.allow_logins,
-                    client_url: cfg.client.as_ref().map(|c| c.url.clone()),
-                };
-
-                let host = parse_host_from_live(
-                    tp_json
-                        .get("host")
-                        .or_else(|| tc_json.as_ref().and_then(|v| v.get("host"))),
-                )
-                .unwrap_or_else(sample_host_metrics);
-                let pid = if local_running {
-                    read_server_state(&cfg_path).map(|s| s.pid)
-                } else {
-                    None
-                };
-
-                selected_detail = PoolDetailSnapshot {
-                    pool,
-                    port,
-                    running: true,
-                    local_running,
-                    pid,
-                    config_path: cfg_path.to_string_lossy().to_string(),
-                    active_account,
-                    manual_account,
-                    usable: usable_cnt,
-                    total: accounts.len(),
-                    total_active_requests: total_reqs,
-                    accounts,
-                    byok,
-                    remote,
-                    host,
-                    last_updated_ms: now,
-                };
-            }
+                local_running,
+                pid,
+                config_path: cfg_path.to_string_lossy().to_string(),
+                active_account,
+                manual_account,
+                usable: usable_cnt,
+                total: accounts.len(),
+                total_active_requests: total_reqs,
+                accounts,
+                byok,
+                remote,
+                host,
+                last_updated_ms: now,
+            })
         } else {
-            let total = cfg.accounts.len();
-            let usable = cfg
-                .accounts
-                .iter()
-                .filter(|a| a.enabled.unwrap_or(true))
-                .count();
-            overviews.push(PoolOverview {
+            None
+        };
+        (overview, detail)
+    } else {
+        let total = cfg.accounts.len();
+        let usable = cfg
+            .accounts
+            .iter()
+            .filter(|a| a.enabled.unwrap_or(true))
+            .count();
+        let overview = PoolOverview {
+            pool,
+            port,
+            running: false,
+            usable,
+            total,
+            active_account: None,
+            manual_account: None,
+        };
+        let detail = if detailed {
+            let (accounts, usable_cnt) =
+                build_accounts_from_offline_config(pool, &cfg_path, &cfg, now);
+            let byok_norm = normalize_byok_config(cfg.byok.as_ref());
+            let byok = ByokViewState {
+                enabled: byok_norm.enabled,
+                has_key: !byok_norm.api_key.is_empty(),
+                api_key: byok_norm.api_key,
+                base_url: teamproxy_core::byok::format_byok_base_url(port, &byok_norm.prefix),
+                allow_local_without_key: byok_norm.allow_local_without_key,
+                inflight: 0,
+                admitted: 0,
+                rejected: 0,
+            };
+            let rem = cfg.remote.clone().unwrap_or_default();
+            let remote = RemoteViewState {
+                enabled: rem.enabled,
+                port: rem.port.unwrap_or_else(|| pool.default_remote_port()),
+                has_token: rem.token.as_deref().is_some_and(|t| !t.is_empty()),
+                token: rem.token.unwrap_or_default(),
+                allow_logins: rem.allow_logins,
+                client_url: cfg.client.as_ref().map(|c| c.url.clone()),
+            };
+            Some(PoolDetailSnapshot {
                 pool,
                 port,
                 running: false,
-                usable,
-                total,
+                local_running,
+                pid: if local_running {
+                    read_server_state(&cfg_path).map(|s| s.pid)
+                } else {
+                    None
+                },
+                config_path: cfg_path.to_string_lossy().to_string(),
                 active_account: None,
                 manual_account: None,
-            });
+                usable: usable_cnt,
+                total: accounts.len(),
+                total_active_requests: 0,
+                accounts,
+                byok,
+                remote,
+                host: sample_host_metrics(),
+                last_updated_ms: now,
+            })
+        } else {
+            None
+        };
+        (overview, detail)
+    }
+}
 
-            if is_selected {
-                let (accounts, usable_cnt) =
-                    build_accounts_from_offline_config(pool, &cfg_path, &cfg, now);
-                let byok_norm = normalize_byok_config(cfg.byok.as_ref());
-                let byok = ByokViewState {
-                    enabled: byok_norm.enabled,
-                    has_key: !byok_norm.api_key.is_empty(),
-                    api_key: byok_norm.api_key,
-                    base_url: teamproxy_core::byok::format_byok_base_url(port, &byok_norm.prefix),
-                    allow_local_without_key: byok_norm.allow_local_without_key,
-                    inflight: 0,
-                    admitted: 0,
-                    rejected: 0,
-                };
-                let rem = cfg.remote.clone().unwrap_or_default();
-                let remote = RemoteViewState {
-                    enabled: rem.enabled,
-                    port: rem.port.unwrap_or_else(|| pool.default_remote_port()),
-                    has_token: rem.token.as_deref().is_some_and(|t| !t.is_empty()),
-                    token: rem.token.unwrap_or_default(),
-                    allow_logins: rem.allow_logins,
-                    client_url: cfg.client.as_ref().map(|c| c.url.clone()),
-                };
-                selected_detail = PoolDetailSnapshot {
-                    pool,
-                    port,
-                    running: false,
-                    local_running,
-                    pid: if local_running {
-                        read_server_state(&cfg_path).map(|s| s.pid)
-                    } else {
-                        None
-                    },
-                    config_path: cfg_path.to_string_lossy().to_string(),
-                    active_account: None,
-                    manual_account: None,
-                    usable: usable_cnt,
-                    total: accounts.len(),
-                    total_active_requests: 0,
-                    accounts,
-                    byok,
-                    remote,
-                    host: sample_host_metrics(),
-                    last_updated_ms: now,
-                };
-            }
+/// Fast-path probe for ONLY the currently selected pool (never waits on closed ports of other
+/// pools or OS service queries; typically completes in 2–45ms).
+pub async fn fetch_selected_pool_snapshot(pool: PoolKind) -> (PoolOverview, PoolDetailSnapshot) {
+    let now = now_ms();
+    let (overview, detail_opt) = probe_single_pool(pool, true, now).await;
+    (
+        overview,
+        detail_opt.unwrap_or_else(|| PoolDetailSnapshot::empty(pool)),
+    )
+}
+
+/// Full 6-pool concurrent dashboard snapshot using persistent HTTP clients and ZERO OS service
+/// subprocesses (`install` status is fetched separately on boot and on the Install tab).
+pub async fn fetch_dashboard_snapshot(selected_pool: PoolKind) -> DashboardSnapshot {
+    let now = now_ms();
+    let futs = PoolKind::ALL
+        .iter()
+        .map(|&pool| probe_single_pool(pool, pool == selected_pool, now));
+    let results = futures_util::future::join_all(futs).await;
+
+    let mut overviews = Vec::with_capacity(PoolKind::ALL.len());
+    let mut selected_detail = PoolDetailSnapshot::empty(selected_pool);
+    for (overview, detail_opt) in results {
+        overviews.push(overview);
+        if let Some(detail) = detail_opt {
+            selected_detail = detail;
         }
     }
 
-    let install = collect_install_status();
     DashboardSnapshot {
         overviews,
         detail: selected_detail,
-        install,
+        install: None,
     }
 }
 

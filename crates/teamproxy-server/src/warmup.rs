@@ -1,6 +1,7 @@
 //! Active warmup probe templates (2-slot: window/plain), Fable model swap,
 //! periodic quota polling across all 5 pools, OAuth token refresh sweep, and `.quota.json` persistence.
 
+use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -259,23 +260,30 @@ impl WarmupController {
             }
             PoolKind::Agy => {
                 let ua = self.inner.lock().unwrap().latest_agy_ua.clone();
-                for acct in &targets {
-                    let token = self.fresh_credential(acct.id, &acct.credential).await;
-                    match fetch_agy_quota_summary(
-                        &token,
-                        &self.upstream,
-                        ua.as_deref(),
-                        acct.project_id.as_deref(),
-                    )
-                    .await
-                    {
-                        Ok(groups) => {
-                            self.am.update_agy_quota(acct.id, groups, None);
-                            measured += 1;
+                let futs = targets.iter().map(|acct| {
+                    let ua = ua.clone();
+                    async move {
+                        let token = self.fresh_credential(acct.id, &acct.credential).await;
+                        match fetch_agy_quota_summary(
+                            &token,
+                            &self.upstream,
+                            ua.as_deref(),
+                            acct.project_id.as_deref(),
+                        )
+                        .await
+                        {
+                            Ok(groups) => {
+                                self.am.update_agy_quota(acct.id, groups, None);
+                                Ok(())
+                            }
+                            Err(e) => Err((acct.name.clone(), e.to_string())),
                         }
-                        Err(e) => {
-                            unmeasured.push(json!({ "name": acct.name, "reason": e.to_string() }));
-                        }
+                    }
+                });
+                for res in join_all(futs).await {
+                    match res {
+                        Ok(()) => measured += 1,
+                        Err((name, reason)) => unmeasured.push(json!({ "name": name, "reason": reason })),
                     }
                 }
             }
@@ -342,7 +350,9 @@ impl WarmupController {
                         .clone()
                         .or_else(|| inner.plain_template.clone())
                 };
-                if tpl.is_none() && self.anthropic_usage_url.is_none() {
+                let usage_api_enabled = self.anthropic_usage_url.as_deref() != Some("");
+                let has_oauth = targets.iter().any(|a| a.account_type == "oauth");
+                if tpl.is_none() && !(usage_api_enabled && has_oauth) {
                     return json!({
                         "unavailable": true,
                         "targets": targets.len(),
@@ -350,12 +360,26 @@ impl WarmupController {
                         "unmeasured": unmeasured,
                     });
                 }
-                for acct in &targets {
-                    let token = self.fresh_credential(acct.id, &acct.credential).await;
-                    if self.probe_anthropic_account(acct.id, &acct.account_type, &token, tpl.as_ref()).await {
+                let futs = targets.iter().map(|acct| {
+                    let tpl_ref = tpl.clone();
+                    async move {
+                        let token = self.fresh_credential(acct.id, &acct.credential).await;
+                        let ok = self
+                            .probe_anthropic_account(
+                                acct.id,
+                                &acct.account_type,
+                                &token,
+                                tpl_ref.as_ref(),
+                            )
+                            .await;
+                        (acct.name.clone(), ok)
+                    }
+                });
+                for (name, ok) in join_all(futs).await {
+                    if ok {
                         measured += 1;
                     } else {
-                        unmeasured.push(json!({ "name": acct.name, "reason": "probe_no_headers" }));
+                        unmeasured.push(json!({ "name": name, "reason": "probe_no_headers" }));
                     }
                 }
             }
@@ -387,7 +411,7 @@ impl WarmupController {
                 let disabled = inner.anthropic_usage_disabled_creds.contains(credential);
                 backoff || disabled
             };
-            if !skip && self.anthropic_usage_url.is_some() {
+            if !skip && self.anthropic_usage_url.as_deref() != Some("") {
                 match fetch_anthropic_usage(credential, self.anthropic_usage_url.as_deref()).await {
                     AnthropicUsageOutcome::Ok(val) => {
                         let mut headers = http::HeaderMap::new();
@@ -509,8 +533,72 @@ impl WarmupController {
         false
     }
 
-    /// Spawn background maintenance loop (expired-window sweep, token refresh, periodic snapshot).
-    pub fn spawn_background(self, token_refresh_interval_ms: u64, mut shut_rx: watch::Receiver<bool>) {
+    /// Background read-only quota refresh executed shortly after server startup and on each
+    /// periodic warmup tick so GUI/CLI status shows fresh values even before inference traffic.
+    async fn refresh_stale_quotas(&self) {
+        let now = now_ms();
+        let stale_ms = self.warmup_interval_ms.max(60_000) as i64;
+        match self.provider {
+            PoolKind::Agy | PoolKind::Codex | PoolKind::Cursor | PoolKind::Gateway => {
+                let _ = self.refresh_quota_all().await;
+            }
+            PoolKind::Anthropic => {
+                if self.anthropic_usage_url.as_deref() == Some("") {
+                    return;
+                }
+                let status = self.am.get_status(false);
+                let fresh_names: HashSet<String> = status
+                    .get("accounts")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|a| {
+                                let name = a.get("name")?.as_str()?;
+                                let enabled = a.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+                                let updated_at = a
+                                    .get("quota")
+                                    .and_then(|q| q.get("updatedAt"))
+                                    .and_then(|v| v.as_i64());
+                                let is_fresh = updated_at
+                                    .is_some_and(|ts| now.saturating_sub(ts) < stale_ms);
+                                (!enabled || is_fresh).then(|| name.to_string())
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let targets: Vec<_> = self
+                    .am
+                    .list_all_accounts()
+                    .into_iter()
+                    .filter(|a| a.account_type == "oauth" && !fresh_names.contains(&a.name))
+                    .collect();
+                if targets.is_empty() {
+                    return;
+                }
+                // Background auto-poll uses only the read-only `/api/oauth/usage` endpoint
+                // (passing `tpl = None` so background warmup never spends inference tokens).
+                let futs = targets.iter().map(|acct| async move {
+                    let token = self.fresh_credential(acct.id, &acct.credential).await;
+                    self.probe_anthropic_account(acct.id, &acct.account_type, &token, None)
+                        .await
+                });
+                let results = join_all(futs).await;
+                if results.into_iter().any(|ok| ok) {
+                    self.save_quota_snapshot_now();
+                }
+            }
+            PoolKind::Grok => {}
+        }
+    }
+
+    /// Spawn background maintenance loop (startup & periodic quota refresh, expired-window sweep,
+    /// token refresh, and periodic snapshot persistence).
+    pub fn spawn_background(
+        self,
+        token_refresh_interval_ms: u64,
+        auto_poll_quotas: bool,
+        mut shut_rx: watch::Receiver<bool>,
+    ) {
         let warmup_ms = self.warmup_interval_ms;
         tokio::spawn(async move {
             let mut snap_tick = tokio::time::interval(Duration::from_secs(60));
@@ -527,6 +615,21 @@ impl WarmupController {
             sweep_tick.tick().await;
             if let Some(ref mut wt) = warmup_tick {
                 wt.tick().await;
+            }
+
+            // One-shot startup quota refresh after a brief settle delay so dashboards show live
+            // values right after boot without waiting for the first user request.
+            if auto_poll_quotas && warmup_ms > 0 {
+                let startup_self = self.clone();
+                let mut startup_shut = shut_rx.clone();
+                tokio::spawn(async move {
+                    tokio::select! {
+                        _ = startup_shut.changed() => {}
+                        _ = tokio::time::sleep(Duration::from_millis(1500)) => {
+                            startup_self.refresh_stale_quotas().await;
+                        }
+                    }
+                });
             }
 
             loop {
@@ -553,6 +656,9 @@ impl WarmupController {
                         }
                     } => {
                         self.am.sweep_expired();
+                        if auto_poll_quotas {
+                            self.refresh_stale_quotas().await;
+                        }
                     }
                 }
             }

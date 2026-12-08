@@ -8,6 +8,7 @@ use crate::theme::AppThemeMode;
 use crate::tray::{self, SystemTrayHandle, TrayCommand};
 use iced::task::Handle as TaskHandle;
 use iced::{window, Task};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use teamproxy_core::config::{now_ms, PoolKind};
 use teamproxy_core::providers::gateway::GatewayPreset;
@@ -132,6 +133,12 @@ pub enum Message {
     // Lifecycle & polling & tray
     TickRefresh,
     SnapshotLoaded(Box<DashboardSnapshot>),
+    SelectedPoolLoaded {
+        seq: u64,
+        overview: Box<PoolOverview>,
+        detail: Box<PoolDetailSnapshot>,
+    },
+    InstallStatusLoaded(Box<InstallViewState>),
     FontLoaded(Result<(), iced::font::Error>),
     WindowOpened(window::Id),
     WindowCloseRequested(window::Id),
@@ -220,6 +227,9 @@ pub struct AppState {
     pub nav_tab: NavTab,
     pub overviews: Vec<PoolOverview>,
     pub detail: PoolDetailSnapshot,
+    pub detail_cache: HashMap<PoolKind, PoolDetailSnapshot>,
+    pub selected_seq: u64,
+    pub refresh_in_flight: bool,
     pub install: InstallViewState,
     pub busy_action: Option<String>,
     pub toast: Option<Toast>,
@@ -262,6 +272,9 @@ impl AppState {
             nav_tab: NavTab::Dashboard,
             overviews,
             detail: PoolDetailSnapshot::empty(selected_pool),
+            detail_cache: HashMap::new(),
+            selected_seq: 0,
+            refresh_in_flight: false,
             install: InstallViewState::default(),
             busy_action: None,
             toast: None,
@@ -295,10 +308,26 @@ impl AppState {
         state.start_minimized = start_minimized;
         state.instance_guard = instance_guard;
         let pool = state.selected_pool;
+        state.detail = backend::build_instant_offline_detail(pool);
+        state.selected_seq = 1;
+        state.refresh_in_flight = true;
+        let seq = state.selected_seq;
+        // Fast-path selected pool arrives in ~2–45ms; full 6-pool overview & OS install status
+        // run independently in parallel without blocking the active dashboard view.
+        let fast_task = Task::perform(backend::fetch_selected_pool_snapshot(pool), move |(ov, det)| {
+            Message::SelectedPoolLoaded {
+                seq,
+                overview: Box::new(ov),
+                detail: Box::new(det),
+            }
+        });
         let fetch_task = Task::perform(backend::fetch_dashboard_snapshot(pool), |s| {
             Message::SnapshotLoaded(Box::new(s))
         });
-        let mut tasks = vec![fetch_task];
+        let install_task = Task::perform(backend::fetch_install_status(), |inst| {
+            Message::InstallStatusLoaded(Box::new(inst))
+        });
+        let mut tasks = vec![fast_task, fetch_task, install_task];
         if let Some(bytes) = cjk_font_bytes {
             tasks.push(iced::font::load(bytes).map(Message::FontLoaded));
         }
@@ -320,15 +349,35 @@ impl AppState {
     }
 
     pub fn apply_snapshot(&mut self, snap: DashboardSnapshot) {
+        self.refresh_in_flight = false;
         self.overviews = snap.overviews;
+        self.detail_cache
+            .insert(snap.detail.pool, snap.detail.clone());
         if snap.detail.pool == self.selected_pool {
             self.detail = snap.detail;
         }
-        self.install = snap.install;
+        if let Some(install) = snap.install {
+            self.install = install;
+        }
         if let Some(ref t) = self.toast {
             if now_ms() - t.created_at_ms > 7_000 {
                 self.toast = None;
             }
+        }
+    }
+
+    pub fn apply_selected_pool_update(
+        &mut self,
+        seq: u64,
+        overview: PoolOverview,
+        detail: PoolDetailSnapshot,
+    ) {
+        if let Some(slot) = self.overviews.iter_mut().find(|o| o.pool == overview.pool) {
+            *slot = overview;
+        }
+        self.detail_cache.insert(detail.pool, detail.clone());
+        if seq == self.selected_seq && detail.pool == self.selected_pool {
+            self.detail = detail;
         }
     }
 
@@ -475,14 +524,34 @@ impl AppState {
                             .chain(window::minimize(id, false))
                             .chain(window::gain_focus(id))
                     };
-                    if let Some(id) = self.window_id {
+                    let win_task = if let Some(id) = self.window_id {
                         restore(id)
                     } else {
                         window::oldest().then(move |opt| match opt {
                             Some(id) => restore(id),
                             None => Task::none(),
                         })
-                    }
+                    };
+                    let pool = self.selected_pool;
+                    self.selected_seq = self.selected_seq.saturating_add(1);
+                    let seq = self.selected_seq;
+                    let fast_task = Task::perform(
+                        backend::fetch_selected_pool_snapshot(pool),
+                        move |(ov, det)| Message::SelectedPoolLoaded {
+                            seq,
+                            overview: Box::new(ov),
+                            detail: Box::new(det),
+                        },
+                    );
+                    let full_task = if !self.refresh_in_flight {
+                        self.refresh_in_flight = true;
+                        Task::perform(backend::fetch_dashboard_snapshot(pool), |s| {
+                            Message::SnapshotLoaded(Box::new(s))
+                        })
+                    } else {
+                        Task::none()
+                    };
+                    Task::batch([win_task, fast_task, full_task])
                 }
                 TrayCommand::QuitApp => iced::exit(),
             },
@@ -565,13 +634,29 @@ impl AppState {
                 )
             }
             Message::TickRefresh => {
+                if self.window_hidden || self.refresh_in_flight {
+                    return Task::none();
+                }
+                self.refresh_in_flight = true;
                 let pool = self.selected_pool;
                 Task::perform(backend::fetch_dashboard_snapshot(pool), |s| {
-                Message::SnapshotLoaded(Box::new(s))
-            })
+                    Message::SnapshotLoaded(Box::new(s))
+                })
             }
             Message::SnapshotLoaded(snap) => {
                 self.apply_snapshot(*snap);
+                Task::none()
+            }
+            Message::SelectedPoolLoaded {
+                seq,
+                overview,
+                detail,
+            } => {
+                self.apply_selected_pool_update(seq, *overview, *detail);
+                Task::none()
+            }
+            Message::InstallStatusLoaded(install) => {
+                self.install = *install;
                 Task::none()
             }
             Message::SelectPool(pool) => {
@@ -579,15 +664,32 @@ impl AppState {
                     self.selected_pool = pool;
                     self.show_byok_key = false;
                     self.show_remote_token = false;
-                    self.detail = PoolDetailSnapshot::empty(pool);
+                    // Never wipe to an empty screen: show cached snapshot (0ms) or instant offline preview.
+                    self.detail = self
+                        .detail_cache
+                        .get(&pool)
+                        .cloned()
+                        .unwrap_or_else(|| backend::build_instant_offline_detail(pool));
                 }
-                Task::perform(backend::fetch_dashboard_snapshot(pool), |s| {
-                Message::SnapshotLoaded(Box::new(s))
-            })
+                self.selected_seq = self.selected_seq.saturating_add(1);
+                let seq = self.selected_seq;
+                Task::perform(backend::fetch_selected_pool_snapshot(pool), move |(ov, det)| {
+                    Message::SelectedPoolLoaded {
+                        seq,
+                        overview: Box::new(ov),
+                        detail: Box::new(det),
+                    }
+                })
             }
             Message::SelectNav(tab) => {
                 self.nav_tab = tab;
-                Task::none()
+                if tab == NavTab::Install {
+                    Task::perform(backend::fetch_install_status(), |inst| {
+                        Message::InstallStatusLoaded(Box::new(inst))
+                    })
+                } else {
+                    Task::none()
+                }
             }
             Message::ToggleTheme => {
                 self.theme_mode = self.theme_mode.toggle();
@@ -964,9 +1066,27 @@ impl AppState {
                     }
                 }
                 let pool = self.selected_pool;
-                Task::perform(backend::fetch_dashboard_snapshot(pool), |s| {
-                Message::SnapshotLoaded(Box::new(s))
-            })
+                self.selected_seq = self.selected_seq.saturating_add(1);
+                let seq = self.selected_seq;
+                let fast_task = Task::perform(
+                    backend::fetch_selected_pool_snapshot(pool),
+                    move |(ov, det)| Message::SelectedPoolLoaded {
+                        seq,
+                        overview: Box::new(ov),
+                        detail: Box::new(det),
+                    },
+                );
+                let full_task = Task::perform(backend::fetch_dashboard_snapshot(pool), |s| {
+                    Message::SnapshotLoaded(Box::new(s))
+                });
+                if self.nav_tab == NavTab::Install {
+                    let install_task = Task::perform(backend::fetch_install_status(), |inst| {
+                        Message::InstallStatusLoaded(Box::new(inst))
+                    });
+                    Task::batch([fast_task, full_task, install_task])
+                } else {
+                    Task::batch([fast_task, full_task])
+                }
             }
             Message::DismissToast => {
                 self.toast = None;
@@ -1092,8 +1212,53 @@ mod tests {
                 },
                 last_updated_ms: now_ms(),
             },
-            install: InstallViewState::default(),
+            install: Some(InstallViewState::default()),
         }
+    }
+
+    #[test]
+    fn instant_cached_pool_switch_stale_seq_rejection_and_inflight_guard() {
+        let mut st = AppState::initial();
+        let claude_snap = sample_snapshot(PoolKind::Anthropic);
+        let agy_snap = sample_snapshot(PoolKind::Agy);
+
+        // Seed cache for both Claude and AGY
+        let _ = st.update(Message::SnapshotLoaded(Box::new(claude_snap)));
+        let _ = st.update(Message::SelectPool(PoolKind::Agy));
+        let agy_seq = st.selected_seq;
+        let _ = st.update(Message::SelectedPoolLoaded {
+            seq: agy_seq,
+            overview: Box::new(agy_snap.overviews[2].clone()),
+            detail: Box::new(agy_snap.detail.clone()),
+        });
+        assert_eq!(st.detail.pool, PoolKind::Agy);
+        assert_eq!(st.detail.accounts.len(), 3);
+
+        // Switching back to Claude immediately renders cached Claude data (0ms, no blank wipe!)
+        let _ = st.update(Message::SelectPool(PoolKind::Anthropic));
+        assert_eq!(st.detail.pool, PoolKind::Anthropic);
+        assert_eq!(st.detail.accounts.len(), 3);
+        assert!(st.detail.running);
+
+        // Stale AGY response from earlier sequence cannot overwrite current Claude detail
+        let _ = st.update(Message::SelectedPoolLoaded {
+            seq: agy_seq,
+            overview: Box::new(agy_snap.overviews[2].clone()),
+            detail: Box::new(agy_snap.detail.clone()),
+        });
+        assert_eq!(st.detail.pool, PoolKind::Anthropic);
+
+        // TickRefresh sets refresh_in_flight and skips overlapping ticks; hidden window skips ticks
+        assert!(!st.refresh_in_flight);
+        let _ = st.update(Message::TickRefresh);
+        assert!(st.refresh_in_flight);
+        let _ = st.update(Message::SnapshotLoaded(Box::new(sample_snapshot(
+            PoolKind::Anthropic,
+        ))));
+        assert!(!st.refresh_in_flight);
+        st.window_hidden = true;
+        let _ = st.update(Message::TickRefresh);
+        assert!(!st.refresh_in_flight);
     }
 
     #[test]

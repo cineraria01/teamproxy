@@ -352,7 +352,7 @@ pub async fn start_proxy_server(
     });
 
     let (shut_tx, shut_rx) = watch::channel(false);
-    warmup.spawn_background(token_refresh_ms, shut_rx.clone());
+    warmup.spawn_background(token_refresh_ms, write_state_files, shut_rx.clone());
 
     let mut join_handles = Vec::new();
     join_handles.push(spawn_accept_loop(listener, shared.clone(), shut_rx.clone()));
