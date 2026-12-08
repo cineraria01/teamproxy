@@ -127,6 +127,9 @@ fn cli_binary_json_commands_byok_auto_key_and_mismatch_guard() {
     // 5. install & uninstall --purge into temporary directories
     let bin_dir = tmp.path().join("bin");
     let cfg_dir = tmp.path().join("cfg");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    let kept_cfg = "{\"accounts\":[],\"keep\":\"me\"}\n";
+    std::fs::write(cfg_dir.join("teamclaude.json"), kept_cfg).unwrap();
     let inst = Command::new(bin_path())
         .args([
             "install",
@@ -144,9 +147,12 @@ fn cli_binary_json_commands_byok_auto_key_and_mismatch_guard() {
     let inst_json: Value = serde_json::from_slice(&inst.stdout).unwrap();
     assert_eq!(inst_json["done"], true);
     assert_eq!(inst_json["ok"], true);
-    assert!(cfg_dir.join("teamclaude.json").exists());
-    assert!(cfg_dir.join("teamcodex.json").exists());
-    assert!(cfg_dir.join("teambuild.json").exists());
+    // Without --service no server runs, so install leaves pool configs alone: kept if present, never created.
+    assert_eq!(std::fs::read_to_string(cfg_dir.join("teamclaude.json")).unwrap(), kept_cfg);
+    assert_eq!(inst_json["pools"]["claude"]["config"], "existing_kept");
+    assert!(!cfg_dir.join("teamcodex.json").exists());
+    assert!(!cfg_dir.join("teambuild.json").exists());
+    assert_eq!(inst_json["pools"]["codex"]["config"], "not_created");
 
     let uninst = Command::new(bin_path())
         .args([

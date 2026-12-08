@@ -12,7 +12,8 @@ use std::path::{Path, PathBuf};
 mod macos;
 #[cfg(target_os = "linux")]
 mod linux;
-#[cfg(target_os = "windows")]
+// Also built under `test` on every OS so the pure Windows script/XML renderers are checked everywhere.
+#[cfg(any(target_os = "windows", test))]
 mod windows;
 
 #[cfg(target_os = "macos")]

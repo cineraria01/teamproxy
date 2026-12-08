@@ -1,4 +1,5 @@
-#![cfg(target_os = "windows")]
+#![cfg(any(target_os = "windows", test))]
+#![cfg_attr(not(target_os = "windows"), allow(dead_code))]
 
 use crate::{ProcessIdentity, ServiceConfig, ServiceStatus};
 use anyhow::{anyhow, Context, Result};
@@ -69,8 +70,53 @@ fn task_user() -> String {
     std::env::var("USERNAME").unwrap_or_else(|_| "User".to_string())
 }
 
-fn render_task_xml(config: &ServiceConfig, runner_cmd: &Path) -> String {
-    let user = xml_escape(&task_user());
+/// Server wrapper the task runs: keeps one old log of up to 10 MB, runs the server, returns its exit code.
+fn render_server_cmd(config: &ServiceConfig) -> String {
+    let mut cmd_body = String::from("@echo off\r\nsetlocal\r\n");
+    for (k, v) in &config.env {
+        cmd_body.push_str(&format!("set \"{k}={v}\"\r\n"));
+    }
+    cmd_body.push_str(&format!("set \"LOG={}\"\r\n", config.log_path.to_string_lossy()));
+    cmd_body.push_str(
+        "if exist \"%LOG%\" for %%F in (\"%LOG%\") do if %%~zF GTR 10485760 move /y \"%LOG%\" \"%LOG%.1\" >nul\r\n",
+    );
+    let args = config
+        .args
+        .iter()
+        .map(|a| format!("\"{}\"", a.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(" ");
+    // `call` reads ERRORLEVEL after the server exits; a bare `exit /b` ends 0 under `cmd /c`.
+    cmd_body.push_str(&format!(
+        "\"{}\" {} >> \"%LOG%\" 2>&1 & call exit /b %%ERRORLEVEL%%\r\n",
+        config.program.to_string_lossy(),
+        args,
+    ));
+    cmd_body
+}
+
+/// wscript waits for the hidden cmd (`, 0, True`), so the task stays Running as long as the server and sees its exit code.
+fn render_server_vbs(cmd_path: &Path) -> String {
+    // cmd /s /c ""path"": the outer quotes are always the ones removed, whatever the path holds.
+    format!(
+        "Set shell = CreateObject(\"WScript.Shell\")\r\n\
+         WScript.Quit shell.Run(\"cmd.exe /d /s /c \"\"\"\"{}\"\"\"\"\", 0, True)\r\n",
+        cmd_path.to_string_lossy()
+    )
+}
+
+/// PowerShell that prints the pids whose command line runs this task's `.vbs` or `.cmd` (wscript and cmd), never itself.
+fn task_process_query(dir: &Path, label: &str) -> String {
+    let lit = |p: PathBuf| p.to_string_lossy().replace('\'', "''");
+    format!(
+        "$n = @('{}', '{}'); Get-CimInstance Win32_Process | Where-Object {{ $c = $_.CommandLine; $_.ProcessId -ne $PID -and $c -and ($n | Where-Object {{ $c.IndexOf($_, [StringComparison]::OrdinalIgnoreCase) -ge 0 }}) }} | ForEach-Object {{ $_.ProcessId }}",
+        lit(dir.join(format!("{label}-server.vbs"))),
+        lit(dir.join(format!("{label}-server.cmd"))),
+    )
+}
+
+fn render_task_xml(config: &ServiceConfig, user: &str, runner_cmd: &Path) -> String {
+    let user = xml_escape(user);
     let cmd = xml_escape(&runner_cmd.to_string_lossy());
     format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
@@ -106,7 +152,7 @@ fn render_task_xml(config: &ServiceConfig, runner_cmd: &Path) -> String {
   <Actions Context="Author">
     <Exec>
       <Command>wscript.exe</Command>
-      <Arguments>"{cmd}"</Arguments>
+      <Arguments>//B //Nologo "{cmd}"</Arguments>
     </Exec>
   </Actions>
 </Task>
@@ -126,31 +172,12 @@ pub fn service_install(config: &ServiceConfig) -> Result<ServiceStatus> {
     let vbs_path = dir.join(format!("{}-server.vbs", config.label));
     let xml_path = dir.join(format!("{}-task.xml", config.label));
 
-    let mut cmd_body = String::from("@echo off\r\nsetlocal\r\n");
-    for (k, v) in &config.env {
-        cmd_body.push_str(&format!("set \"{k}={v}\"\r\n"));
-    }
-    let args = config
-        .args
-        .iter()
-        .map(|a| format!("\"{}\"", a.replace('"', "\"\"")))
-        .collect::<Vec<_>>()
-        .join(" ");
-    cmd_body.push_str(&format!(
-        "\"{}\" {} >> \"{}\" 2>&1\r\n",
-        config.program.to_string_lossy(),
-        args,
-        config.log_path.to_string_lossy()
-    ));
-    write_atomic_file(&cmd_path, cmd_body.as_bytes(), false)?;
+    // A running cmd re-reads its batch file after each command, and `/Run` below would start a second server.
+    let _ = service_stop(&config.label);
+    write_atomic_file(&cmd_path, render_server_cmd(config).as_bytes(), false)?;
+    write_atomic_file(&vbs_path, render_server_vbs(&cmd_path).as_bytes(), false)?;
 
-    let vbs_body = format!(
-        "CreateObject(\"WScript.Shell\").Run \"\"\"{}\"\"\", 0, False\r\n",
-        cmd_path.to_string_lossy()
-    );
-    write_atomic_file(&vbs_path, vbs_body.as_bytes(), false)?;
-
-    let xml = render_task_xml(config, &vbs_path);
+    let xml = render_task_xml(config, &task_user(), &vbs_path);
     write_atomic_file(&xml_path, xml.as_bytes(), false)?;
 
     let out = Command::new("schtasks")
@@ -265,6 +292,21 @@ pub fn service_start(label: &str) -> Result<()> {
 }
 
 pub fn service_stop(label: &str) -> Result<()> {
+    // `/End` ends only the task's wscript; the cmd and server under it would keep the port, so end that tree first.
+    let query = task_process_query(&local_app_data().join("teamproxy"), label);
+    if let Ok(out) = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &query])
+        .output()
+    {
+        for pid in String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| l.trim().parse::<u32>().ok())
+        {
+            let _ = Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .output();
+        }
+    }
     let out = Command::new("schtasks")
         .args(["/End", "/TN", label])
         .output()
@@ -626,3 +668,66 @@ impl SignalWatcher {
 pub(crate) fn activate_current_app() {}
 
 pub(crate) fn register_app_reopen_handler(_callback: std::sync::Arc<dyn Fn() + Send + Sync>) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_config() -> ServiceConfig {
+        ServiceConfig {
+            pool: "claude".to_string(),
+            label: "teamclaude".to_string(),
+            program: PathBuf::from(r"C:\Users\u\.local\bin\teamproxy.exe"),
+            args: vec!["claude".to_string(), "server".to_string()],
+            env: vec![("TEAMCLAUDE_CONFIG".to_string(), r"C:\Users\u\.config\teamclaude.json".to_string())],
+            log_path: PathBuf::from(r"C:\Users\u\AppData\Local\teamproxy\logs\claude.log"),
+        }
+    }
+
+    #[test]
+    fn server_vbs_waits_for_the_hidden_cmd_and_returns_its_exit_code() {
+        let vbs = render_server_vbs(Path::new(r"C:\Users\u\AppData\Local\teamproxy\teamclaude-server.cmd"));
+        assert_eq!(
+            vbs,
+            "Set shell = CreateObject(\"WScript.Shell\")\r\n\
+             WScript.Quit shell.Run(\"cmd.exe /d /s /c \"\"\"\"C:\\Users\\u\\AppData\\Local\\teamproxy\\teamclaude-server.cmd\"\"\"\"\", 0, True)\r\n"
+        );
+    }
+
+    #[test]
+    fn server_cmd_rotates_log_and_passes_server_exit_code() {
+        let cmd = render_server_cmd(&sample_config());
+        assert!(cmd.starts_with("@echo off\r\nsetlocal\r\n"));
+        assert!(cmd.contains("set \"TEAMCLAUDE_CONFIG=C:\\Users\\u\\.config\\teamclaude.json\"\r\n"));
+        assert!(cmd.contains("set \"LOG=C:\\Users\\u\\AppData\\Local\\teamproxy\\logs\\claude.log\"\r\n"));
+        assert!(cmd.contains(
+            "if exist \"%LOG%\" for %%F in (\"%LOG%\") do if %%~zF GTR 10485760 move /y \"%LOG%\" \"%LOG%.1\" >nul\r\n"
+        ));
+        assert!(cmd.ends_with(
+            "\"C:\\Users\\u\\.local\\bin\\teamproxy.exe\" \"claude\" \"server\" >> \"%LOG%\" 2>&1 & call exit /b %%ERRORLEVEL%%\r\n"
+        ));
+        assert!(!cmd.replace("\r\n", "").contains('\n'), "cmd lines must be CRLF");
+    }
+
+    #[test]
+    fn task_xml_runs_wscript_in_batch_mode_on_the_vbs() {
+        let xml = render_task_xml(&sample_config(), r"PC\u", Path::new(r"C:\t\teamclaude-server.vbs"));
+        assert!(xml.contains("<Command>wscript.exe</Command>"));
+        assert!(xml.contains("<Arguments>//B //Nologo \"C:\\t\\teamclaude-server.vbs\"</Arguments>"));
+        assert!(xml.contains("<UserId>PC\\u</UserId>"));
+        assert!(parse_task_xml_enabled(&xml));
+    }
+
+    #[test]
+    fn task_process_query_matches_only_this_tasks_scripts_and_not_itself() {
+        let dir = Path::new(r"C:\Users\o'k\AppData\Local\teamproxy");
+        let q = task_process_query(dir, "teamagy");
+        for name in ["teamagy-server.vbs", "teamagy-server.cmd"] {
+            let quoted = dir.join(name).to_string_lossy().replace('\'', "''");
+            assert!(q.contains(&format!("'{quoted}'")), "{q}");
+        }
+        assert!(q.contains(r"o''k"));
+        assert!(q.contains("$_.ProcessId -ne $PID"));
+        assert!(q.contains("OrdinalIgnoreCase"));
+    }
+}

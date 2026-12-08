@@ -2514,8 +2514,11 @@ async fn cmd_install(args: &[String]) -> i32 {
         }
 
         let cfg_path = pool_config_path(&cfg_dir, *pool);
+        // Only a registered server needs a config before login (`allowNoAccounts`); links alone leave none behind.
         let cfg_status = if cfg_path.exists() {
             "existing_kept"
+        } else if !register_service {
+            "not_created"
         } else {
             let mut def = TeamProxyConfig::create_default(*pool);
             def.proxy.allow_no_accounts = Some(true);
