@@ -15,6 +15,7 @@ artifacts/
 # Local agent/session artifacts — never published
 .codex/
 .claude/*
+!.claude/herdr-verify.sh
 .omo/
 .omc/
 .deployment-backups/

@@ -43,7 +43,7 @@ This file is the single source of truth for agents working on **`teamproxy`** (`
 
 ## Hard constraints (do not break these)
 
-1. **100% Pure Rust — zero legacy JS/TS/Python/Shell files.** `git ls-files '*.js' '*.mjs' '*.ts' '*.py' '*.sh' '*.cmd'` must stay `0`.
+1. **100% Pure Rust — zero legacy JS/TS/Python/Shell files.** `git ls-files '*.js' '*.mjs' '*.ts' '*.py' '*.sh' '*.cmd' ':!.claude/herdr-verify.sh'` must stay `0`. The only exception is `.claude/herdr-verify.sh`, the landing-check contract `hc-lane land`/the merger require (it only runs the verification commands below).
 2. **Zero OpenSSL / `native-tls` / C-crypto dependencies.** Always use `rustls` + `rustls-rustcrypto` + `webpki-roots` (`default-features = false`). `cargo tree | grep -iE "openssl|native-tls|aws-lc|ring"` must remain empty so cross-OS checks work with zero C toolchains.
 3. **Strict OS isolation.** All `#[cfg(target_os|unix|windows)]` code belongs exclusively in `crates/teamproxy-platform/src/{macos,linux,windows}.rs`.
 4. **Never hardcode `agy` OAuth secrets.** Always resolve via config override or binary scan + side-effect-free token probe.
