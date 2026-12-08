@@ -27,6 +27,9 @@ pub const AGY_DEFAULT_USER_AGENT: &str =
 pub const AGY_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 pub const AGY_AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 pub const AGY_EXHAUSTED_FALLBACK_MS: i64 = 5 * 60 * 1000;
+/// Last-known-good preservation window for transiently dropped `fetchAvailableModels` keys (30m).
+pub const AGY_MODEL_CATALOG_TTL_MS: i64 = 30 * 60 * 1000;
+const AGY_MODEL_CATALOG_MAX_ENTRIES: usize = 256;
 
 // Public prefixes only — secrets are NEVER hardcoded in the repository.
 const AGY_CLIENT_ID_PREFIX: &[u8] = b"1071006060591-";
@@ -637,6 +640,77 @@ pub fn is_agy_inference_path(url: &str) -> bool {
     path == "/v1internal:streamGenerateContent" || path == "/v1internal:generateContent"
 }
 
+pub fn is_agy_fetch_models_path(url: &str) -> bool {
+    url.split('?').next().unwrap_or("") == "/v1internal:fetchAvailableModels"
+}
+
+/// Last-known-good `models` map preservation for `/v1internal:fetchAvailableModels`.
+///
+/// Upstream Antigravity occasionally omits an active placeholder model key (e.g.
+/// `MODEL_PLACEHOLDER_M532`) on a periodic background refresh; when that happens the CLI
+/// overwrites its in-memory model table and fails locally until the next refresh cycle.
+/// This catalog keeps recently observed entries for `ttl_ms` and re-injects only entries
+/// missing from a fresh HTTP 200 JSON response while leaving every newly returned model
+/// (including fresh `quotaInfo`) untouched.
+#[derive(Debug, Default)]
+pub struct AgyModelCatalog {
+    entries: HashMap<String, (Value, i64)>,
+}
+
+impl AgyModelCatalog {
+    /// Merge recently observed model definitions missing from `body`.
+    /// Returns `Some((merged_json_bytes, restored_count))` only when at least one missing
+    /// model entry was preserved; otherwise returns `None` so callers pass through raw bytes.
+    pub fn preserve_response(
+        &mut self,
+        body: &[u8],
+        now: i64,
+        ttl_ms: i64,
+    ) -> Option<(Vec<u8>, usize)> {
+        if body.is_empty() || ttl_ms <= 0 {
+            return None;
+        }
+        let mut root: Value = serde_json::from_slice(body).ok()?;
+        let obj = root.as_object_mut()?;
+        if obj.contains_key("error") {
+            return None;
+        }
+        let models = obj.get_mut("models")?.as_object_mut()?;
+
+        self.entries
+            .retain(|_, (_, seen_at)| now.saturating_sub(*seen_at) <= ttl_ms);
+
+        for (k, v) in models.iter() {
+            self.entries.insert(k.clone(), (v.clone(), now));
+        }
+
+        if self.entries.len() > AGY_MODEL_CATALOG_MAX_ENTRIES {
+            let mut order: Vec<(String, i64)> = self
+                .entries
+                .iter()
+                .map(|(k, (_, seen))| (k.clone(), *seen))
+                .collect();
+            order.sort_by_key(|(_, seen)| *seen);
+            let excess = self.entries.len() - AGY_MODEL_CATALOG_MAX_ENTRIES;
+            for (k, _) in order.into_iter().take(excess) {
+                self.entries.remove(&k);
+            }
+        }
+
+        let mut restored = 0usize;
+        for (k, (val, _)) in &self.entries {
+            if !models.contains_key(k) {
+                models.insert(k.clone(), val.clone());
+                restored += 1;
+            }
+        }
+        if restored == 0 {
+            return None;
+        }
+        serde_json::to_vec(&root).ok().map(|bytes| (bytes, restored))
+    }
+}
+
 fn bucket_group(bucket: &Value, group: &Value) -> Option<&'static str> {
     let id = bucket.get("bucketId").and_then(|v| v.as_str()).unwrap_or("");
     if id.starts_with("gemini-") {
@@ -932,5 +1006,71 @@ mod tests {
         let found = extract_agy_oauth_client(&fake_bin);
         assert_eq!(found.client_ids, vec![client_id]);
         assert_eq!(found.client_secrets, vec![expected_secret]);
+    }
+
+    #[test]
+    fn agy_model_catalog_preserves_transiently_dropped_models_and_expires_after_ttl() {
+        let mut cat = AgyModelCatalog::default();
+        let ttl = 30 * 60 * 1000;
+        let t0 = 1_700_000_000_000i64;
+
+        let full = serde_json::to_vec(&json!({
+            "models": {
+                "gemini-4-neon-high": {
+                    "displayName": "Gemini 4 Neon (High)",
+                    "model": "MODEL_PLACEHOLDER_M532",
+                    "quotaInfo": { "remainingFraction": 0.65 }
+                },
+                "gemini-3-flash": {
+                    "displayName": "Gemini 3 Flash",
+                    "model": "MODEL_PLACEHOLDER_M18",
+                    "quotaInfo": { "remainingFraction": 0.80 }
+                }
+            },
+            "defaultAgentModelId": "gemini-4-neon-high"
+        }))
+        .unwrap();
+
+        // First observation: nothing missing, pass through untouched.
+        assert!(cat.preserve_response(&full, t0, ttl).is_none());
+
+        // Transient omission 6 minutes later: M532 dropped while flash has fresh quota.
+        let partial = serde_json::to_vec(&json!({
+            "models": {
+                "gemini-3-flash": {
+                    "displayName": "Gemini 3 Flash",
+                    "model": "MODEL_PLACEHOLDER_M18",
+                    "quotaInfo": { "remainingFraction": 0.55 }
+                }
+            }
+        }))
+        .unwrap();
+        let (merged_bytes, restored) = cat
+            .preserve_response(&partial, t0 + 6 * 60 * 1000, ttl)
+            .expect("missing model should be restored");
+        assert_eq!(restored, 1);
+        let merged: Value = serde_json::from_slice(&merged_bytes).unwrap();
+        assert_eq!(
+            merged["models"]["gemini-4-neon-high"]["model"],
+            "MODEL_PLACEHOLDER_M532"
+        );
+        assert_eq!(
+            merged["models"]["gemini-3-flash"]["quotaInfo"]["remainingFraction"],
+            0.55
+        );
+
+        // Once full response returns again, no rewrite needed.
+        assert!(cat.preserve_response(&full, t0 + 12 * 60 * 1000, ttl).is_none());
+
+        // After TTL passes without seeing M532, it expires naturally.
+        assert!(cat
+            .preserve_response(&partial, t0 + 12 * 60 * 1000 + ttl + 1, ttl)
+            .is_none());
+
+        // Malformed or error payloads pass through untouched.
+        assert!(cat.preserve_response(b"not json", t0, ttl).is_none());
+        assert!(cat
+            .preserve_response(br#"{"error":{"code":429}}"#, t0, ttl)
+            .is_none());
     }
 }

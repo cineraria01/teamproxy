@@ -59,7 +59,8 @@ use teamproxy_core::config::{
 use teamproxy_core::metrics::HostTracker;
 use teamproxy_core::providers::agy::{
     agy_affinity_key, agy_auth_error_body, agy_exhausted_body, agy_model_group, classify_agy_429,
-    is_agy_inference_path, rewrite_agy_project, AGY_DEFAULT_USER_AGENT, AGY_EXHAUSTED_FALLBACK_MS,
+    is_agy_fetch_models_path, is_agy_inference_path, rewrite_agy_project, AgyModelCatalog,
+    AGY_DEFAULT_USER_AGENT, AGY_EXHAUSTED_FALLBACK_MS, AGY_MODEL_CATALOG_TTL_MS,
 };
 use teamproxy_core::providers::gateway::{
     is_openrouter_target, join_gateway_upstream_url, resolve_account_base_url,
@@ -205,6 +206,7 @@ struct ServerShared {
     draining: Arc<AtomicBool>,
     lifecycle_id: String,
     shared_cooldown_until: Mutex<i64>,
+    agy_model_catalog: Mutex<AgyModelCatalog>,
 }
 
 /// Handle to a running `ProxyServer` (used by CLI `server` command and integration tests).
@@ -349,6 +351,7 @@ pub async fn start_proxy_server(
         draining: draining.clone(),
         lifecycle_id,
         shared_cooldown_until: Mutex::new(0),
+        agy_model_catalog: Mutex::new(AgyModelCatalog::default()),
     });
 
     let (shut_tx, shut_rx) = watch::channel(false);
@@ -1477,16 +1480,39 @@ async fn forward_request(
         eff_exclude.extend(&tried_capacity);
         let ex_opt = (!eff_exclude.is_empty()).then_some(&eff_exclude);
 
-        let acquired = shared
+        // AGY metadata endpoints (`fetchAvailableModels`, `loadCodeAssist`) carry no `model`
+        // field; prefer a Gemini-usable account so clients see healthy quota & catalog, and
+        // fall back to any non-errored account if every account's Gemini quota is exhausted
+        // (preserving 3p Claude/GPT sessions).
+        let agy_meta_prefer_gemini =
+            pool == PoolKind::Agy && current_model.is_none() && !is_agy_inference_path(&target);
+        let primary_model = if agy_meta_prefer_gemini {
+            Some("gemini")
+        } else {
+            current_model.as_deref()
+        };
+        let mut acquired = shared
             .account_manager
             .acquire_account(
                 ex_opt,
                 queue_timeout_ms,
                 affinity_key.as_deref(),
-                current_model.as_deref(),
+                primary_model,
                 None,
             )
             .await;
+        if acquired.is_none() && agy_meta_prefer_gemini {
+            acquired = shared
+                .account_manager
+                .acquire_account(
+                    ex_opt,
+                    queue_timeout_ms,
+                    affinity_key.as_deref(),
+                    None,
+                    None,
+                )
+                .await;
+        }
 
         let Some(acct) = acquired else {
             // 1. Codex automatic reset-credit redemption (fleet policy) before fallback / fail-fast.
@@ -1955,6 +1981,26 @@ async fn forward_request(
                 body,
             } => {
                 shared.account_manager.release_account(acct.id);
+                let body = if pool == PoolKind::Agy
+                    && status.is_success()
+                    && is_agy_fetch_models_path(&target)
+                {
+                    let preserved = shared.agy_model_catalog.lock().unwrap().preserve_response(
+                        &body,
+                        now_ms(),
+                        AGY_MODEL_CATALOG_TTL_MS,
+                    );
+                    if let Some((merged_bytes, restored)) = preserved {
+                        tracing::warn!(
+                            "[TeamAgy] fetchAvailableModels 응답에서 누락된 모델 {restored}개를 직전 정상 카탈로그에서 보전했습니다."
+                        );
+                        Bytes::from(merged_bytes)
+                    } else {
+                        body
+                    }
+                } else {
+                    body
+                };
                 return build_buffered_response(status, &headers, body);
             }
             AttemptOutcome::Auth401 {

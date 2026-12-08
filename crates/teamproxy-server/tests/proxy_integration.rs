@@ -1151,3 +1151,170 @@ async fn agy_injects_antigravity_user_agent_for_third_party_clients() {
     proxy.shutdown(Duration::from_secs(2)).await;
     up_handle.abort();
 }
+
+#[tokio::test]
+async fn agy_metadata_prefers_usable_gemini_account_and_preserves_dropped_models() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use teamproxy_core::providers::agy::{AgyGroupQuota, AgyGroups, AgyWindow};
+
+    let call_num = Arc::new(AtomicUsize::new(0));
+    let call_num_up = call_num.clone();
+    let (up_port, captured, up_handle) = spawn_fake_upstream(move |_req| {
+        let n = call_num_up.fetch_add(1, Ordering::SeqCst);
+        let payload = if n == 0 {
+            json!({
+                "models": {
+                    "gemini-4-neon-high": {
+                        "displayName": "Gemini 4 Neon (High)",
+                        "model": "MODEL_PLACEHOLDER_M532",
+                        "quotaInfo": { "remainingFraction": 0.65 }
+                    },
+                    "gemini-3-flash": {
+                        "displayName": "Gemini 3 Flash",
+                        "model": "MODEL_PLACEHOLDER_M18",
+                        "quotaInfo": { "remainingFraction": 0.80 }
+                    }
+                }
+            })
+        } else {
+            // Upstream transiently omits M532 while updating flash quota.
+            json!({
+                "models": {
+                    "gemini-3-flash": {
+                        "displayName": "Gemini 3 Flash",
+                        "model": "MODEL_PLACEHOLDER_M18",
+                        "quotaInfo": { "remainingFraction": 0.50 }
+                    }
+                }
+            })
+        };
+        Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from(payload.to_string())))
+            .unwrap()
+    })
+    .await;
+
+    let mut cfg = TeamProxyConfig::create_default(PoolKind::Agy);
+    cfg.proxy.port = 0;
+    cfg.agy_upstream = Some(format!("http://127.0.0.1:{up_port}"));
+    cfg.accounts = vec![
+        AccountConfig {
+            name: "agy-exhausted".to_string(),
+            account_type: "oauth".to_string(),
+            provider: Some("agy".to_string()),
+            access_token: Some("agy-tok-1".to_string()),
+            expires_at: Some(9_999_999_999_999),
+            enabled: Some(true),
+            ..Default::default()
+        },
+        AccountConfig {
+            name: "agy-healthy".to_string(),
+            account_type: "oauth".to_string(),
+            provider: Some("agy".to_string()),
+            access_token: Some("agy-tok-2".to_string()),
+            expires_at: Some(9_999_999_999_999),
+            enabled: Some(true),
+            ..Default::default()
+        },
+    ];
+
+    let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+    let future_reset = teamproxy_core::config::now_ms() + 3_600_000;
+    let accts = proxy.account_manager.list_all_accounts();
+    let id1 = accts.iter().find(|a| a.name == "agy-exhausted").unwrap().id;
+    let id2 = accts.iter().find(|a| a.name == "agy-healthy").unwrap().id;
+
+    // Account 1: Gemini weekly 99.5% exhausted (3p still free); Account 2: Gemini 20% usable.
+    proxy.account_manager.update_agy_quota(
+        id1,
+        AgyGroups {
+            gemini: AgyGroupQuota {
+                five_hour: AgyWindow { utilization: Some(0.0), reset: Some(future_reset) },
+                weekly: AgyWindow { utilization: Some(0.995), reset: Some(future_reset) },
+                ..Default::default()
+            },
+            third_party: AgyGroupQuota {
+                five_hour: AgyWindow::default(),
+                weekly: AgyWindow { utilization: Some(0.01), reset: Some(future_reset) },
+                ..Default::default()
+            },
+        },
+        None,
+    );
+    proxy.account_manager.update_agy_quota(
+        id2,
+        AgyGroups {
+            gemini: AgyGroupQuota {
+                five_hour: AgyWindow { utilization: Some(0.20), reset: Some(future_reset) },
+                weekly: AgyWindow { utilization: Some(0.20), reset: Some(future_reset) },
+                ..Default::default()
+            },
+            third_party: AgyGroupQuota::default(),
+        },
+        None,
+    );
+
+    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+
+    // 1. First fetchAvailableModels must route to agy-healthy (Bearer agy-tok-2), NOT exhausted acct1.
+    let r1 = client
+        .post(format!("{}/v1internal:fetchAvailableModels", proxy.base_url()))
+        .header("content-type", "application/json")
+        .header("user-agent", "antigravity/cli/1.5.26")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    let b1: Value = r1.json().await.unwrap();
+    assert_eq!(b1["models"]["gemini-4-neon-high"]["model"], "MODEL_PLACEHOLDER_M532");
+    assert_eq!(
+        captured.lock().unwrap()[0].auth.as_deref(),
+        Some("Bearer agy-tok-2")
+    );
+
+    // 2. Second fetchAvailableModels drops M532 upstream; proxy must preserve it & keep fresh flash quota.
+    let r2 = client
+        .post(format!("{}/v1internal:fetchAvailableModels", proxy.base_url()))
+        .header("content-type", "application/json")
+        .header("user-agent", "antigravity/cli/1.5.26")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+    let b2: Value = r2.json().await.unwrap();
+    assert_eq!(b2["models"]["gemini-4-neon-high"]["model"], "MODEL_PLACEHOLDER_M532");
+    assert_eq!(b2["models"]["gemini-3-flash"]["quotaInfo"]["remainingFraction"], 0.50);
+
+    // 3. Even if every account's Gemini quota is exhausted, metadata calls fall back cleanly (never 429)
+    //    so 3p Claude/GPT sessions still work.
+    proxy.account_manager.update_agy_quota(
+        id2,
+        AgyGroups {
+            gemini: AgyGroupQuota {
+                five_hour: AgyWindow { utilization: Some(0.0), reset: Some(future_reset) },
+                weekly: AgyWindow { utilization: Some(0.995), reset: Some(future_reset) },
+                ..Default::default()
+            },
+            third_party: AgyGroupQuota::default(),
+        },
+        None,
+    );
+    let r3 = client
+        .post(format!("{}/v1internal:fetchAvailableModels", proxy.base_url()))
+        .header("content-type", "application/json")
+        .header("user-agent", "antigravity/cli/1.5.26")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r3.status(), StatusCode::OK);
+    let b3: Value = r3.json().await.unwrap();
+    assert_eq!(b3["models"]["gemini-4-neon-high"]["model"], "MODEL_PLACEHOLDER_M532");
+
+    proxy.shutdown(Duration::from_secs(2)).await;
+    up_handle.abort();
+}
