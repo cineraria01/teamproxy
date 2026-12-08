@@ -13,82 +13,61 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
     let busy = state.busy_action.is_some();
     let header = column![
         row![
-            text("TeamProxy").size(20).color(p.text),
-            space::horizontal(),
-            container(text(format!("v{APP_VERSION}")).size(11).color(p.accent))
-                .padding([2, 8])
+            text("TeamProxy").size(18).color(p.text),
+            container(text(format!("v{APP_VERSION}")).size(10).color(p.accent))
+                .padding([2, 6])
                 .style(theme::badge_style(p.accent_soft, p.accent)),
+            space::horizontal(),
+            button(text(mode.label()).size(11))
+                .padding([3, 8])
+                .style(theme::btn_secondary(mode))
+                .on_press(Message::ToggleTheme),
         ]
+        .spacing(6)
         .align_y(Alignment::Center),
         text("6개 풀 통합 로컬 프록시")
-            .size(12)
+            .size(11)
             .color(p.text_muted),
-        button(
-            row![
-                text(mode.label()).size(12),
-            ]
-            .align_y(Alignment::Center)
-        )
-        .width(Length::Fill)
-        .padding([6, 10])
-        .style(theme::btn_secondary(mode))
-        .on_press(Message::ToggleTheme),
     ]
-    .spacing(8);
+    .spacing(4);
 
-    // Prominent one-click Always-On (Autostart + Tray Residency + CLI 6-pool links + Auto-start pools)
-    let always_on_badge = if state.always_on {
-        container(text("켜짐").size(10).color(p.success))
-            .padding([2, 7])
-            .style(theme::badge_style(p.success_soft, p.success))
-    } else {
-        container(text("꺼짐").size(10).color(p.text_dim))
-            .padding([2, 7])
-            .style(theme::badge_style(p.card_bg, p.text_dim))
-    };
+    // Compact Always-On card (fits cleanly without pushing nav items off-screen)
     let always_on_btn = if state.always_on {
-        button(text("로그인 자동 시작 끄기").size(11))
-            .width(Length::Fill)
-            .padding([6, 10])
-            .style(theme::btn_secondary(mode))
+        button(text("켜짐").size(10))
+            .padding([3, 9])
+            .style(theme::btn_success(mode))
             .on_press_maybe((!busy).then_some(Message::ToggleAlwaysOn(false)))
     } else {
-        button(text("원클릭 자동 시작 켜기").size(11))
-            .width(Length::Fill)
-            .padding([6, 10])
-            .style(theme::btn_success(mode))
+        button(text("꺼짐").size(10))
+            .padding([3, 9])
+            .style(theme::btn_secondary(mode))
             .on_press_maybe((!busy).then_some(Message::ToggleAlwaysOn(true)))
     };
     let always_on_card = container(
         column![
             row![
-                text("항상 켜두기 (트레이 상주)").size(12).color(p.text),
+                text("로그인 자동 시작").size(11).color(p.text),
                 space::horizontal(),
-                always_on_badge,
+                always_on_btn,
             ]
             .align_y(Alignment::Center),
-            text(if state.always_on {
-                "창을 닫아도 상단 메뉴바에서 계속 실행되며 로그인 시 자동 시작됩니다."
-            } else {
-                "창을 닫아도 트레이에 살아 있습니다. 버튼으로 로그인 자동 시작도 켤 수 있습니다."
-            })
-            .size(10)
-            .color(p.text_muted),
-            always_on_btn,
+            text("창을 닫아도 트레이에 상주합니다")
+                .size(10)
+                .color(p.text_dim),
         ]
-        .spacing(6),
+        .spacing(4),
     )
     .width(Length::Fill)
-    .padding(10)
+    .padding([7, 10])
     .style(theme::subtle_box_style(mode));
 
-    let mut pool_list = column![text("AI 풀 선택").size(11).color(p.text_dim)].spacing(6);
+    let mut pool_list = column![text("AI 풀 선택").size(11).color(p.text_dim)].spacing(4);
     for ov in &state.overviews {
         let selected = ov.pool == state.selected_pool;
         let dot_color = if ov.running { p.success } else { p.text_dim };
-        let status_dot = container(space().width(9).height(9))
-            .width(9)
-            .height(9)
+        let status_dot = container(space().width(8).height(8))
+            .width(8)
+            .height(8)
             .style(theme::dot_style(dot_color));
 
         let count_text = format!("{}/{}", ov.usable, ov.total);
@@ -111,20 +90,20 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
         let card_body = column![
             row![
                 status_dot,
-                text(pool_display_label(ov.pool)).size(13).color(p.text),
+                text(pool_display_label(ov.pool)).size(12).color(p.text),
                 space::horizontal(),
-                text(count_text).size(12).color(if ov.usable > 0 {
+                text(count_text).size(11).color(if ov.usable > 0 {
                     p.success
                 } else {
                     p.text_dim
                 }),
             ]
-            .spacing(8)
+            .spacing(7)
             .align_y(Alignment::Center),
             row![
-                text(format!("포트 {}", ov.port)).size(11).color(p.text_dim),
+                text(format!("포트 {}", ov.port)).size(10).color(p.text_dim),
                 space::horizontal(),
-                text(subtitle).size(11).color(if ov.running {
+                text(subtitle).size(10).color(if ov.running {
                     p.text_muted
                 } else {
                     p.text_dim
@@ -132,12 +111,12 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
             ]
             .align_y(Alignment::Center),
         ]
-        .spacing(4);
+        .spacing(2);
 
         pool_list = pool_list.push(
             button(card_body)
                 .width(Length::Fill)
-                .padding([9, 10])
+                .padding([6, 10])
                 .style(theme::btn_sidebar_item(mode, selected))
                 .on_press(Message::SelectPool(ov.pool)),
         );
@@ -150,13 +129,13 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
         (NavTab::Install, "설치 · CLI 도구"),
     ];
 
-    let mut nav_col = column![text("메뉴").size(11).color(p.text_dim)].spacing(4);
+    let mut nav_col = column![text("메뉴").size(11).color(p.text_dim)].spacing(3);
     for (tab, label) in nav_items {
         let selected = state.nav_tab == tab;
         nav_col = nav_col.push(
-            button(text(label).size(13))
+            button(text(label).size(12))
                 .width(Length::Fill)
-                .padding([8, 12])
+                .padding([6, 10])
                 .style(theme::btn_sidebar_item(mode, selected))
                 .on_press(Message::SelectNav(tab)),
         );
@@ -166,27 +145,30 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
         .map(|dt| dt.with_timezone(&chrono::Local).format("%H:%M:%S").to_string())
         .unwrap_or_else(|| "-".to_string());
 
-    let footer = if let Some(ref busy) = state.busy_action {
-        container(text(busy).size(11).color(p.accent))
+    let footer_row: Element<'_, Message> = if let Some(ref busy) = state.busy_action {
+        container(text(busy).size(10).color(p.accent))
             .width(Length::Fill)
-            .padding([6, 10])
+            .padding([5, 8])
             .style(theme::badge_style(p.accent_soft, p.accent))
+            .into()
     } else {
-        container(
-            text(format!("2초마다 동기화 · {updated_time}"))
-                .size(11)
+        row![
+            text(format!("동기화 {updated_time}"))
+                .size(10)
                 .color(p.text_dim),
-        )
+            space::horizontal(),
+            button(text("완전 종료").size(10))
+                .padding([4, 9])
+                .style(theme::btn_secondary(mode))
+                .on_press(Message::QuitApp),
+        ]
+        .align_y(Alignment::Center)
         .width(Length::Fill)
-        .padding([4, 6])
+        .into()
     };
 
-    let quit_btn = button(text("완전 종료").size(11))
-        .width(Length::Fill)
-        .padding([5, 10])
-        .style(theme::btn_secondary(mode))
-        .on_press(Message::QuitApp);
-
+    // Hide scrollbar track completely in sidebar (all items fit cleanly at 780px;
+    // wheel/trackpad still scrolls smoothly if window is resized down to 620px).
     let scroll_body = scrollable(
         column![
             always_on_card,
@@ -195,19 +177,22 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
             rule::horizontal(1).style(theme::divider_style(mode)),
             nav_col,
         ]
-        .spacing(8)
+        .spacing(7)
         .width(Length::Fill),
     )
+    .direction(scrollable::Direction::Vertical(
+        scrollable::Scrollbar::hidden(),
+    ))
     .width(Length::Fill)
     .height(Length::Fill);
 
-    let content = column![header, scroll_body, footer, quit_btn]
+    let content = column![header, scroll_body, footer_row]
         .spacing(8)
         .padding(12)
         .height(Length::Fill);
 
     container(content)
-        .width(248)
+        .width(244)
         .height(Length::Fill)
         .style(theme::sidebar_style(mode))
         .into()

@@ -24,6 +24,13 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
 
     let main_pane = container(
         scrollable(container(main_content).padding(24).width(Length::Fill))
+            .direction(scrollable::Direction::Vertical(
+                scrollable::Scrollbar::new()
+                    .width(5)
+                    .scroller_width(5)
+                    .margin(2),
+            ))
+            .style(theme::scrollable_style(mode))
             .width(Length::Fill)
             .height(Length::Fill),
     )

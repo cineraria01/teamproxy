@@ -1,6 +1,6 @@
 //! Modern Korean-first Dark Slate & Light visual themes for TeamProxy GUI.
 
-use iced::widget::{button, container, progress_bar, rule, text_input};
+use iced::widget::{button, container, progress_bar, rule, scrollable, text_input};
 use iced::{Background, Border, Color, Shadow, Theme, Vector};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,8 +26,8 @@ impl AppThemeMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Dark => "라이트 테마",
-            Self::Light => "다크 테마",
+            Self::Dark => "라이트",
+            Self::Light => "다크",
         }
     }
 }
@@ -477,5 +477,38 @@ pub fn input_style(mode: AppThemeMode) -> impl Fn(&Theme, text_input::Status) ->
             value: p.text,
             selection: p.accent_soft,
         }
+    }
+}
+
+pub fn scrollable_style(
+    mode: AppThemeMode,
+) -> impl Fn(&Theme, scrollable::Status) -> scrollable::Style {
+    let p = palette(mode);
+    move |theme, status| {
+        let mut base = scrollable::default(theme, status);
+        let scroller_color = match status {
+            scrollable::Status::Dragged { .. } => p.text_muted,
+            scrollable::Status::Hovered {
+                is_vertical_scrollbar_hovered: true,
+                ..
+            } => p.border_strong,
+            _ => p.border,
+        };
+        let rail = scrollable::Rail {
+            background: None,
+            border: Border::default(),
+            scroller: scrollable::Scroller {
+                background: Background::Color(scroller_color),
+                border: Border {
+                    color: Color::TRANSPARENT,
+                    width: 0.0,
+                    radius: 4.0.into(),
+                },
+            },
+        };
+        base.vertical_rail = rail;
+        base.horizontal_rail = rail;
+        base.gap = None;
+        base
     }
 }
