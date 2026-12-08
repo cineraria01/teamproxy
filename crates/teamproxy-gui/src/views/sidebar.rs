@@ -47,13 +47,13 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
             .style(theme::badge_style(p.card_bg, p.text_dim))
     };
     let always_on_btn = if state.always_on {
-        button(text("상주 끄기").size(11))
+        button(text("로그인 자동 시작 끄기").size(11))
             .width(Length::Fill)
             .padding([6, 10])
             .style(theme::btn_secondary(mode))
             .on_press_maybe((!busy).then_some(Message::ToggleAlwaysOn(false)))
     } else {
-        button(text("원클릭 자동 상주 켜기").size(11))
+        button(text("원클릭 자동 시작 켜기").size(11))
             .width(Length::Fill)
             .padding([6, 10])
             .style(theme::btn_success(mode))
@@ -62,15 +62,15 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
     let always_on_card = container(
         column![
             row![
-                text("항상 켜두기 (자동 실행)").size(12).color(p.text),
+                text("항상 켜두기 (트레이 상주)").size(12).color(p.text),
                 space::horizontal(),
                 always_on_badge,
             ]
             .align_y(Alignment::Center),
             text(if state.always_on {
-                "창을 닫아도 트레이에서 계속 실행됩니다."
+                "창을 닫아도 상단 메뉴바에서 계속 실행되며 로그인 시 자동 시작됩니다."
             } else {
-                "로그인 자동 실행 · CLI 6종 · 트레이 상주"
+                "창을 닫아도 트레이에 살아 있습니다. 버튼으로 로그인 자동 시작도 켤 수 있습니다."
             })
             .size(10)
             .color(p.text_muted),
@@ -175,6 +175,12 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
         .padding([4, 6])
     };
 
+    let quit_btn = button(text("완전 종료").size(11))
+        .width(Length::Fill)
+        .padding([5, 10])
+        .style(theme::btn_secondary(mode))
+        .on_press(Message::QuitApp);
+
     let content = column![
         header,
         always_on_card,
@@ -184,6 +190,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
         nav_col,
         space::vertical(),
         footer,
+        quit_btn,
     ]
     .spacing(10)
     .padding(12)

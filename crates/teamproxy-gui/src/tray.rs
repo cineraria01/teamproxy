@@ -46,9 +46,9 @@ impl SystemTrayHandle {
 
 fn always_on_menu_label(always_on: bool) -> &'static str {
     if always_on {
-        "자동 상주: 켜짐 (창 닫아도 상주)"
+        "메뉴바 상주 중 · 로그인 자동 시작: 켜짐"
     } else {
-        "자동 상주: 꺼짐"
+        "메뉴바 상주 중 · 로그인 자동 시작: 꺼짐"
     }
 }
 
@@ -97,12 +97,18 @@ pub fn init_system_tray(
         }
     }));
 
-    let tray = TrayIconBuilder::new()
+    let tray = match TrayIconBuilder::new()
         .with_tooltip("TeamProxy — AI 풀 로컬 프록시")
         .with_icon(icon)
         .with_menu(Box::new(menu))
         .build()
-        .ok()?;
+    {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("[teamproxy-gui] 시스템 트레이 초기화 실패: {e}");
+            return None;
+        }
+    };
 
     Some((
         SystemTrayHandle {

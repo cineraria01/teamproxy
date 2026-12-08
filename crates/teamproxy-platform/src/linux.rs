@@ -547,3 +547,5 @@ impl SignalWatcher {
         }
     }
 }
+
+pub(crate) fn activate_current_app() {}

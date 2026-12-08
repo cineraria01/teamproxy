@@ -232,6 +232,11 @@ pub fn autostart_status() -> bool {
     imp::autostart_status()
 }
 
+/// Bring the current GUI application window/process to the foreground on the host OS.
+pub fn activate_current_app() {
+    imp::activate_current_app();
+}
+
 /// Platform-neutral process signal classification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProcessSignal {

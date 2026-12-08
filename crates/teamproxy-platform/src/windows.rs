@@ -622,3 +622,5 @@ impl SignalWatcher {
         crate::ProcessSignal::Shutdown
     }
 }
+
+pub(crate) fn activate_current_app() {}

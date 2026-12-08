@@ -594,3 +594,16 @@ impl SignalWatcher {
         }
     }
 }
+
+pub(crate) fn activate_current_app() {
+    let pid = std::process::id();
+    let script = format!(
+        "tell application \"System Events\" to set frontmost of first process whose unix id is {pid} to true"
+    );
+    let _ = Command::new("/usr/bin/osascript")
+        .args(["-e", &script])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}

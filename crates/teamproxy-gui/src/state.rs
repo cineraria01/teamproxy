@@ -136,6 +136,7 @@ pub enum Message {
     WindowOpened(window::Id),
     WindowCloseRequested(window::Id),
     TrayEvent(TrayCommand),
+    QuitApp,
     ToggleAlwaysOn(bool),
     AlwaysOnFinished(bool, Result<String, String>),
 
@@ -448,16 +449,20 @@ impl AppState {
             }
             Message::WindowCloseRequested(id) => {
                 self.window_id = Some(id);
-                if self.always_on {
+                // Always stay resident in the system tray on close (like Suya Apps),
+                // exiting only on explicit Quit or headless environments without a tray.
+                let headless_no_tray = self.tray_initialized && self.tray.is_none();
+                if headless_no_tray && !self.always_on {
+                    iced::exit()
+                } else {
                     self.window_hidden = true;
                     window::set_mode(id, window::Mode::Hidden)
-                } else {
-                    iced::exit()
                 }
             }
             Message::TrayEvent(cmd) => match cmd {
                 TrayCommand::OpenDashboard => {
                     self.window_hidden = false;
+                    teamproxy_platform::activate_current_app();
                     if let Some(id) = self.window_id {
                         Task::batch([
                             window::set_mode(id, window::Mode::Windowed),
@@ -475,6 +480,7 @@ impl AppState {
                 }
                 TrayCommand::QuitApp => iced::exit(),
             },
+            Message::QuitApp => iced::exit(),
             Message::ToggleAlwaysOn(enable) => {
                 self.busy_action = Some(if enable {
                     "항상 켜두기 설정 및 활성 풀 시작 중...".to_string()
@@ -1291,19 +1297,25 @@ mod tests {
         let _ = st.update(Message::SelectGatewayPreset(GatewayPreset::Custom));
         assert_eq!(st.add_modal.as_ref().unwrap().gateway_url, "");
 
-        // Always-On activation sets flag and hides window on close request instead of quitting
-        let _ = st.update(Message::AlwaysOnFinished(
-            true,
-            Ok("항상 켜두기 활성화".to_string()),
-        ));
-        assert!(st.always_on);
+        // Even before toggling Always-On, closing the window stays resident in tray (like Suya Apps).
+        assert!(!st.always_on);
         assert!(!st.window_hidden);
-
         let fake_id = window::Id::unique();
         let _ = st.update(Message::WindowCloseRequested(fake_id));
         assert!(st.window_hidden);
 
         // Tray "OpenDashboard" restores window visibility
+        let _ = st.update(Message::TrayEvent(TrayCommand::OpenDashboard));
+        assert!(!st.window_hidden);
+
+        // Always-On activation sets login autostart flag and still hides on close
+        let _ = st.update(Message::AlwaysOnFinished(
+            true,
+            Ok("항상 켜두기 활성화".to_string()),
+        ));
+        assert!(st.always_on);
+        let _ = st.update(Message::WindowCloseRequested(fake_id));
+        assert!(st.window_hidden);
         let _ = st.update(Message::TrayEvent(TrayCommand::OpenDashboard));
         assert!(!st.window_hidden);
     }
