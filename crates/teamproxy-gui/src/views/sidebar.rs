@@ -3,7 +3,7 @@
 use crate::backend::{pool_display_label, APP_VERSION};
 use crate::state::{AppState, Message, NavTab};
 use crate::theme;
-use iced::widget::{button, column, container, row, rule, space, text};
+use iced::widget::{button, column, container, row, rule, scrollable, space, text};
 use iced::{Alignment, Element, Length};
 
 pub fn view(state: &AppState) -> Element<'_, Message> {
@@ -92,7 +92,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
             .style(theme::dot_style(dot_color));
 
         let count_text = format!("{}/{}", ov.usable, ov.total);
-        let subtitle = if ov.running {
+        let raw_subtitle = if ov.running {
             ov.manual_account
                 .as_deref()
                 .map(|m| format!("수동: {m}"))
@@ -100,6 +100,12 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
                 .unwrap_or_else(|| "실행 중".to_string())
         } else {
             "중지됨".to_string()
+        };
+        let subtitle: String = if raw_subtitle.chars().count() > 16 {
+            let prefix: String = raw_subtitle.chars().take(15).collect();
+            format!("{prefix}…")
+        } else {
+            raw_subtitle
         };
 
         let card_body = column![
@@ -181,23 +187,27 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
         .style(theme::btn_secondary(mode))
         .on_press(Message::QuitApp);
 
-    let content = column![
-        header,
-        always_on_card,
-        rule::horizontal(1).style(theme::divider_style(mode)),
-        pool_list,
-        rule::horizontal(1).style(theme::divider_style(mode)),
-        nav_col,
-        space::vertical(),
-        footer,
-        quit_btn,
-    ]
-    .spacing(10)
-    .padding(12)
+    let scroll_body = scrollable(
+        column![
+            always_on_card,
+            rule::horizontal(1).style(theme::divider_style(mode)),
+            pool_list,
+            rule::horizontal(1).style(theme::divider_style(mode)),
+            nav_col,
+        ]
+        .spacing(8)
+        .width(Length::Fill),
+    )
+    .width(Length::Fill)
     .height(Length::Fill);
 
+    let content = column![header, scroll_body, footer, quit_btn]
+        .spacing(8)
+        .padding(12)
+        .height(Length::Fill);
+
     container(content)
-        .width(236)
+        .width(248)
         .height(Length::Fill)
         .style(theme::sidebar_style(mode))
         .into()

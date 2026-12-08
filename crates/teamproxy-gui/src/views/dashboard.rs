@@ -123,35 +123,30 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
         format!("설정 파일: {}", d.config_path)
     };
 
-    let toolbar = row![
-        column![
-            row![
-                text(format!("{} 풀", pool_display_label(d.pool)))
-                    .size(22)
-                    .color(p.text),
-                container(
-                    text(if is_remote_client {
-                        "원격".to_string()
-                    } else {
-                        format!(":{}", d.port)
-                    })
-                    .size(12)
-                    .color(p.accent)
-                )
-                .padding([3, 8])
-                .style(theme::badge_style(p.accent_soft, p.accent)),
-                status_badge,
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center),
-            text(subtitle_text)
-                .size(11)
-                .color(p.text_dim),
+    let toolbar = column![
+        row![
+            text(format!("{} 풀", pool_display_label(d.pool)))
+                .size(22)
+                .color(p.text),
+            container(
+                text(if is_remote_client {
+                    "원격".to_string()
+                } else {
+                    format!(":{}", d.port)
+                })
+                .size(12)
+                .color(p.accent)
+            )
+            .padding([3, 8])
+            .style(theme::badge_style(p.accent_soft, p.accent)),
+            status_badge,
         ]
-        .spacing(4),
-        space::horizontal(),
+        .spacing(10)
+        .align_y(Alignment::Center),
+        text(subtitle_text).size(11).color(p.text_dim),
         row![
             server_btns,
+            space::horizontal(),
             button(text("사용량 새로고침").size(13))
                 .padding([7, 12])
                 .style(theme::btn_secondary(mode))
@@ -162,9 +157,11 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
                 .on_press(Message::OpenAddAccountModal),
         ]
         .spacing(8)
-        .align_y(Alignment::Center),
+        .align_y(Alignment::Center)
+        .width(Length::Fill),
     ]
-    .align_y(Alignment::Center);
+    .spacing(8)
+    .width(Length::Fill);
 
     // ── Summary Cards Row ────────────────────────────────────────────────
     let active_title = d
@@ -268,19 +265,19 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
     let unusable_accounts: Vec<&AccountCardVm> =
         d.accounts.iter().filter(|a| !a.usable).collect();
 
-    let section_header = row![
+    let section_header = column![
         text(format!(
             "사용 가능 계정 ({}개 · 리셋 시간 임박 순)",
             usable_accounts.len()
         ))
         .size(15)
         .color(p.text),
-        space::horizontal(),
         text("사용 가능한 계정이 리셋 시간 순으로 위에 표시되고, 한도·오류·꺼짐 계정은 아래로 내려갑니다.")
             .size(11)
             .color(p.text_dim),
     ]
-    .align_y(Alignment::Center);
+    .spacing(3)
+    .width(Length::Fill);
 
     let accounts_body: Element<'_, Message> = if d.accounts.is_empty() {
         container(
@@ -324,20 +321,20 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
         }
         if !unusable_accounts.is_empty() {
             let unavail_header = container(
-                row![
+                column![
                     text(format!(
                         "사용 불가 계정 ({}개 · 한도·제한·오류·꺼짐)",
                         unusable_accounts.len()
                     ))
                     .size(14)
                     .color(p.text_muted),
-                    space::horizontal(),
                     text("초기화가 빠른 순서대로 표시됩니다")
                         .size(11)
                         .color(p.text_dim),
                 ]
-                .align_y(Alignment::Center),
+                .spacing(2),
             )
+            .width(Length::Fill)
             .padding([10, 0]);
             list = list.push(unavail_header);
             for acct in &unusable_accounts {

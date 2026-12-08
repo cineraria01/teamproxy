@@ -1400,7 +1400,7 @@ pub async fn server_start(pool: PoolKind) -> Result<String, String> {
     let mut cmd = Command::new(&bin);
     teamproxy_platform::configure_hidden_command(&mut cmd);
     cmd.args([
-        pool.as_provider_str(),
+        pool.pool_key(),
         "server",
         "--config",
         &cfg_path.to_string_lossy(),

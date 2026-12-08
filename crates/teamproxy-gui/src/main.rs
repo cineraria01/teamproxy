@@ -75,8 +75,8 @@ pub fn main() -> iced::Result {
         .unwrap_or(Font::DEFAULT);
     let font_bytes = cjk_font.map(|f| f.bytes);
 
-    iced::application(
-        move || AppState::boot(font_bytes.clone(), start_minimized, instance_guard.clone()),
+    let mut app = iced::application(
+        move || AppState::boot(None, start_minimized, instance_guard.clone()),
         AppState::update,
         views::view,
     )
@@ -86,8 +86,11 @@ pub fn main() -> iced::Result {
     .default_font(default_font)
     .antialiasing(true)
     .window(main_window_settings())
-    .exit_on_close_request(false)
-    .run()
+    .exit_on_close_request(false);
+    if let Some(bytes) = font_bytes {
+        app = app.font(bytes);
+    }
+    app.run()
 }
 
 #[cfg(test)]

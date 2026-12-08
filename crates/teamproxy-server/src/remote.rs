@@ -7,13 +7,14 @@ use base64::Engine;
 use bytes::Bytes;
 use chrono::{TimeZone, Utc};
 use http::{HeaderMap, Method, Request, Response, StatusCode};
-use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
+use http_body_util::{BodyExt, Full, StreamBody};
+use hyper::body::{Frame, Incoming};
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,8 +22,10 @@ use teamproxy_core::byok::constant_time_key_matches;
 use teamproxy_core::config::{AccountConfig, PoolKind, RemoteClientConfig, RemoteConfig};
 use teamproxy_core::tls::build_http_client;
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use url::Url;
+
+type RelayBoxBody = http_body_util::combinators::BoxBody<Bytes, Infallible>;
 
 pub const SERVE_HEADERS: &[&str] = &[
     "tailscale-user-login",
@@ -512,7 +515,17 @@ pub async fn start_remote_relay(
     remote_url: String,
     remote_token: String,
 ) -> Result<(u16, watch::Sender<bool>)> {
-    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
+    start_remote_relay_on_port(0, remote_url, remote_token).await
+}
+
+/// Bind a local streaming HTTP/1.1 relay on `127.0.0.1:<bind_port>` (or ephemeral when `0`)
+/// forwarding requests to a remote Tailscale TeamProxy server with `x-api-key` auth.
+pub async fn start_remote_relay_on_port(
+    bind_port: u16,
+    remote_url: String,
+    remote_token: String,
+) -> Result<(u16, watch::Sender<bool>)> {
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], bind_port))).await?;
     let port = listener.local_addr()?.port();
     let (shut_tx, mut shut_rx) = watch::channel(false);
     let target_base = Arc::new(remote_url.trim_end_matches('/').to_string());
@@ -550,12 +563,16 @@ pub async fn start_remote_relay(
     Ok((port, shut_tx))
 }
 
+fn relay_full_body(bytes: impl Into<Bytes>) -> RelayBoxBody {
+    BodyExt::boxed(Full::new(bytes.into()).map_err(|never| match never {}))
+}
+
 async fn relay_one(
     req: Request<Incoming>,
     target_base: &str,
     token: &str,
     client: &reqwest::Client,
-) -> Response<Full<Bytes>> {
+) -> Response<RelayBoxBody> {
     let method = req.method().clone();
     let path_and_query = req
         .uri()
@@ -584,13 +601,15 @@ async fn relay_one(
         }
         outbound = outbound.header(name, val);
     }
-    outbound = outbound.header("x-api-key", token);
+    if !token.is_empty() {
+        outbound = outbound.header("x-api-key", token);
+    }
     let body_bytes = match req.into_body().collect().await {
         Ok(b) => b.to_bytes(),
         Err(_) => {
             return Response::builder()
                 .status(StatusCode::BAD_REQUEST)
-                .body(Full::new(Bytes::from_static(b"invalid body")))
+                .body(relay_full_body(Bytes::from_static(b"invalid body")))
                 .unwrap();
         }
     };
@@ -598,26 +617,45 @@ async fn relay_one(
         outbound = outbound.body(body_bytes);
     }
     match outbound.send().await {
-        Ok(resp) => {
+        Ok(mut resp) => {
             let status = resp.status();
             let mut builder = Response::builder().status(status);
             for (name, val) in resp.headers() {
                 let lower = name.as_str();
                 if matches!(
                     lower,
-                    "connection" | "transfer-encoding" | "keep-alive" | "content-length"
+                    "connection"
+                        | "transfer-encoding"
+                        | "keep-alive"
+                        | "content-length"
+                        | "content-encoding"
                 ) {
                     continue;
                 }
                 builder = builder.header(name, val);
             }
-            let bytes = resp.bytes().await.unwrap_or_default();
-            builder.body(Full::new(bytes)).unwrap()
+            let (tx, rx) = mpsc::channel::<std::result::Result<Frame<Bytes>, Infallible>>(32);
+            tokio::spawn(async move {
+                while let Ok(Some(chunk)) = resp.chunk().await {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    if tx.send(Ok(Frame::data(chunk))).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+                rx.recv().await.map(|item| (item, rx))
+            });
+            builder
+                .body(BodyExt::boxed(StreamBody::new(stream)))
+                .unwrap()
         }
         Err(err) => Response::builder()
             .status(StatusCode::BAD_GATEWAY)
             .header("content-type", "application/json")
-            .body(Full::new(Bytes::from(
+            .body(relay_full_body(Bytes::from(
                 json!({ "error": { "type": "api_error", "message": format!("Remote relay failed: {err}") } })
                     .to_string(),
             )))

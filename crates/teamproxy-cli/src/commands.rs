@@ -52,7 +52,7 @@ use teamproxy_platform::{
 };
 use teamproxy_server::remote::{
     apply_account_action_to_config, new_remote_token, normalize_client_url, parse_priority,
-    remote_call, start_remote_relay, tied_with, valid_remote_token,
+    remote_call, start_remote_relay, start_remote_relay_on_port, tied_with, valid_remote_token,
 };
 use teamproxy_server::{start_proxy_server, TEAMPROXY_VERSION};
 
@@ -88,7 +88,7 @@ pub fn resolve_multicall(argv: &[String]) -> ResolvedInvocation {
     if let Some(first) = rest.first() {
         let lower = first.to_ascii_lowercase();
         let matched = match lower.as_str() {
-            "claude" => Some(PoolKind::Anthropic),
+            "claude" | "anthropic" => Some(PoolKind::Anthropic),
             "codex" => Some(PoolKind::Codex),
             "agy" => Some(PoolKind::Agy),
             "grok" => Some(PoolKind::Grok),
@@ -410,12 +410,6 @@ async fn notify_running_server_sync(config_path: &Path, cfg: &TeamProxyConfig) -
 
 async fn cmd_server(pool: PoolKind, config_path: &Path, args: &[String]) -> Result<i32> {
     let mut cfg = load_or_create_config(config_path, pool)?;
-    if cfg.client.is_some() {
-        return Err(anyhow!(
-            "원격 클라이언트 모드에서는 로컬 서버를 시작할 수 없습니다(`{} remote use --off`로 해제).",
-            pool.cli_name()
-        ));
-    }
     if let Some(port_str) = flag_value(args, "--port") {
         cfg.proxy.port = port_str.parse::<u16>()?;
     }
@@ -433,6 +427,46 @@ async fn cmd_server(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
             pool.display_title(),
             pid
         ));
+    }
+
+    // In remote client mode, bind a local streaming relay on `127.0.0.1:{port}` that forwards
+    // requests (including `/teamproxy/*`, `/v1/*`, `/byok/v1/*`) to the remote pool server so
+    // both remote pooling and local port access work seamlessly together.
+    if let Some(ref remote_client) = cfg.client {
+        let port = cfg.effective_port();
+        let (bound_port, shut_tx) = start_remote_relay_on_port(
+            port,
+            remote_client.url.clone(),
+            remote_client.token.clone(),
+        )
+        .await?;
+        let pid = std::process::id();
+        let _ = teamproxy_core::config::write_server_state(
+            config_path,
+            &teamproxy_core::config::ServerStateFile {
+                pid,
+                port: bound_port,
+                provider: pool.as_provider_str().to_string(),
+                started_at: chrono::Utc::now().to_rfc3339(),
+                start_token: teamproxy_platform::process_start_token(pid),
+                lifecycle_id: Some(format!("relay-{pid}")),
+                config_path: Some(config_path.to_string_lossy().to_string()),
+            },
+        );
+        println!(
+            "[{}] 원격 중계 서버가 시작되었습니다: http://127.0.0.1:{bound_port} -> {}",
+            pool.display_title(),
+            remote_client.url
+        );
+        let mut watcher = teamproxy_platform::SignalWatcher::new();
+        loop {
+            if matches!(watcher.next().await, teamproxy_platform::ProcessSignal::Shutdown) {
+                break;
+            }
+        }
+        let _ = shut_tx.send(true);
+        clear_server_state(config_path);
+        return Ok(0);
     }
 
     let handle = start_proxy_server(cfg, Some(config_path.to_path_buf()), true).await?;
@@ -468,13 +502,12 @@ async fn spawn_daemon_server(pool: PoolKind, config_path: &Path, cfg: &TeamProxy
         .open(log_dir.join(format!("{}.log", pool.pool_key())))?;
     let log_err = log_file.try_clone()?;
 
-    let mut child_args = Vec::new();
-    if pool != PoolKind::Anthropic {
-        child_args.push(pool.as_provider_str().to_string());
-    }
-    child_args.push("server".to_string());
-    child_args.push("--config".to_string());
-    child_args.push(config_path.to_string_lossy().to_string());
+    let child_args = vec![
+        pool.pool_key().to_string(),
+        "server".to_string(),
+        "--config".to_string(),
+        config_path.to_string_lossy().to_string(),
+    ];
 
     let mut cmd = Command::new(&exe);
     teamproxy_platform::configure_hidden_command(&mut cmd);
