@@ -232,6 +232,18 @@ pub fn autostart_status() -> bool {
     imp::autostart_status()
 }
 
+/// Configure a `std::process::Command` so background child processes never flash a
+/// visible console/CMD window on Windows (`CREATE_NO_WINDOW`). No-op on Unix.
+pub fn configure_hidden_command(cmd: &mut std::process::Command) {
+    imp::configure_hidden_command(cmd);
+}
+
+/// Configure a `tokio::process::Command` so background child processes never flash a
+/// visible console/CMD window on Windows (`CREATE_NO_WINDOW`). No-op on Unix.
+pub fn configure_hidden_tokio_command(cmd: &mut tokio::process::Command) {
+    imp::configure_hidden_tokio_command(cmd);
+}
+
 /// Bring the current GUI application window/process to the foreground on the host OS.
 pub fn activate_current_app() {
     imp::activate_current_app();

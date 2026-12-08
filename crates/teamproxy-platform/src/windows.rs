@@ -2,14 +2,36 @@
 
 use crate::{ProcessIdentity, ServiceConfig, ServiceStatus};
 use anyhow::{anyhow, Context, Result};
+use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const PLATFORM_NAME: &str = "windows";
+
+/// Win32 `CREATE_NO_WINDOW` creation flag preventing console child processes
+/// (`schtasks`, `tasklist`, `reg.exe`, `powershell`, `teamproxy.exe`) from flashing
+/// black CMD windows when invoked from the GUI.
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn hidden_command(program: impl AsRef<OsStr>) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.stdin(Stdio::null());
+    cmd
+}
+
+pub(crate) fn configure_hidden_command(cmd: &mut Command) {
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+pub(crate) fn configure_hidden_tokio_command(cmd: &mut tokio::process::Command) {
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
 
 pub fn default_service_label(pool: &str) -> String {
     match pool {
@@ -58,7 +80,7 @@ fn xml_escape(value: &str) -> String {
 }
 
 fn task_user() -> String {
-    if let Ok(out) = Command::new("whoami").output() {
+    if let Ok(out) = hidden_command("whoami").output() {
         if out.status.success() {
             let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
             if !s.is_empty() {
@@ -153,7 +175,7 @@ pub fn service_install(config: &ServiceConfig) -> Result<ServiceStatus> {
     let xml = render_task_xml(config, &vbs_path);
     write_atomic_file(&xml_path, xml.as_bytes(), false)?;
 
-    let out = Command::new("schtasks")
+    let out = hidden_command("schtasks")
         .args([
             "/Create",
             "/TN",
@@ -176,7 +198,7 @@ pub fn service_install(config: &ServiceConfig) -> Result<ServiceStatus> {
 
 pub fn service_uninstall(label: &str) -> Result<()> {
     let _ = service_stop(label);
-    let _ = Command::new("schtasks")
+    let _ = hidden_command("schtasks")
         .args(["/Delete", "/TN", label, "/F"])
         .status();
     let dir = local_app_data().join("teamproxy");
@@ -207,7 +229,7 @@ pub fn parse_task_xml_enabled(xml: &str) -> bool {
 }
 
 pub fn service_status(label: &str) -> Result<ServiceStatus> {
-    let xml_out = Command::new("schtasks")
+    let xml_out = hidden_command("schtasks")
         .args(["/Query", "/TN", label, "/XML"])
         .output()
         .context("failed to run schtasks /Query /XML")?;
@@ -224,7 +246,7 @@ pub fn service_status(label: &str) -> Result<ServiceStatus> {
     let xml_text = String::from_utf8_lossy(&xml_out.stdout);
     let enabled = parse_task_xml_enabled(&xml_text);
 
-    let list_out = Command::new("schtasks")
+    let list_out = hidden_command("schtasks")
         .args(["/Query", "/TN", label, "/FO", "LIST", "/V"])
         .output()
         .ok();
@@ -251,7 +273,7 @@ pub fn service_status(label: &str) -> Result<ServiceStatus> {
 }
 
 pub fn service_start(label: &str) -> Result<()> {
-    let out = Command::new("schtasks")
+    let out = hidden_command("schtasks")
         .args(["/Run", "/TN", label])
         .output()
         .context("schtasks /Run failed")?;
@@ -265,7 +287,7 @@ pub fn service_start(label: &str) -> Result<()> {
 }
 
 pub fn service_stop(label: &str) -> Result<()> {
-    let out = Command::new("schtasks")
+    let out = hidden_command("schtasks")
         .args(["/End", "/TN", label])
         .output()
         .context("schtasks /End failed")?;
@@ -299,9 +321,8 @@ pub fn read_keychain_secret(service: &str, account: &str) -> Result<Option<Strin
 }
 
 pub fn open_browser(url: &str) -> Result<()> {
-    Command::new("cmd")
+    hidden_command("cmd")
         .args(["/c", "start", "", url])
-        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -313,7 +334,7 @@ fn query_win_process(pid: u32) -> Option<(String, String)> {
     let script = format!(
         "$p = Get-CimInstance Win32_Process -Filter \"ProcessId = {pid}\"; if ($p) {{ Write-Output \"$($p.CreationDate)|$($p.CommandLine)\" }}"
     );
-    let out = Command::new("powershell")
+    let out = hidden_command("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .output()
         .ok()?;
@@ -334,7 +355,7 @@ pub fn is_process_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
-    let out = Command::new("tasklist")
+    let out = hidden_command("tasklist")
         .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
         .output();
     if let Ok(o) = out {
@@ -376,7 +397,7 @@ pub fn terminate_verified_process(expected: &ProcessIdentity) -> Result<bool> {
             ));
         }
     }
-    let status = Command::new("taskkill")
+    let status = hidden_command("taskkill")
         .args(["/PID", &expected.pid.to_string(), "/T", "/F"])
         .status()
         .context("taskkill failed")?;
@@ -573,7 +594,7 @@ const WIN_RUN_VALUE: &str = "TeamProxy";
 
 pub fn autostart_enable(gui_bin: &Path) -> Result<()> {
     let cmd_data = format!("\"{}\" --minimized", gui_bin.to_string_lossy());
-    let output = Command::new("reg.exe")
+    let output = hidden_command("reg.exe")
         .args([
             "add",
             WIN_RUN_KEY,
@@ -597,14 +618,14 @@ pub fn autostart_enable(gui_bin: &Path) -> Result<()> {
 }
 
 pub fn autostart_disable() -> Result<()> {
-    let _ = Command::new("reg.exe")
+    let _ = hidden_command("reg.exe")
         .args(["delete", WIN_RUN_KEY, "/v", WIN_RUN_VALUE, "/f"])
         .output();
     Ok(())
 }
 
 pub fn autostart_status() -> bool {
-    Command::new("reg.exe")
+    hidden_command("reg.exe")
         .args(["query", WIN_RUN_KEY, "/v", WIN_RUN_VALUE])
         .output()
         .is_ok_and(|o| o.status.success())

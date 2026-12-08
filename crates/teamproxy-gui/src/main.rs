@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 //! TeamProxy native desktop GUI (`iced` 0.14) — Korean-first, 3-OS (macOS/Windows/Linux)
 //! with GPU (`wgpu`) + software fallback (`tiny-skia`), system CJK font loading,
 //! 3-OS pure-Rust system tray, and one-click Always-On autostart.

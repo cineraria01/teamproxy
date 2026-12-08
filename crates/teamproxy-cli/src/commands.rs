@@ -476,8 +476,9 @@ async fn spawn_daemon_server(pool: PoolKind, config_path: &Path, cfg: &TeamProxy
     child_args.push("--config".to_string());
     child_args.push(config_path.to_string_lossy().to_string());
 
-    Command::new(&exe)
-        .args(&child_args)
+    let mut cmd = Command::new(&exe);
+    teamproxy_platform::configure_hidden_command(&mut cmd);
+    cmd.args(&child_args)
         .stdin(Stdio::null())
         .stdout(Stdio::from(log_file))
         .stderr(Stdio::from(log_err))

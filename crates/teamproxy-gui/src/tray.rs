@@ -9,6 +9,7 @@ use tokio::sync::mpsc;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon as TrayIconImage, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
+const WINDOW_ICON_ICO: &[u8] = include_bytes!("../assets/icon.ico");
 const WINDOW_ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 const TRAY_ICON_PNG: &[u8] = include_bytes!("../assets/tray-icon.png");
 
@@ -27,9 +28,43 @@ fn decode_png_rgba(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     Some((buf, info.width, info.height))
 }
 
-/// Decode embedded `icon.png` into an `iced::window::Icon`.
+/// Extract a PNG image of at most 256×256 from embedded `icon.ico` (prefers 64×64 or 256×256)
+/// so Win32 `CreateIcon` (`ICON_SMALL`) and Linux X11/Wayland window icons always succeed crisply.
+fn extract_ico_png(ico: &[u8], preferred_size: u32) -> Option<&[u8]> {
+    if ico.len() < 6 {
+        return None;
+    }
+    let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
+    if ico.len() < 6 + count * 16 {
+        return None;
+    }
+    let mut best: Option<(u32, &[u8])> = None;
+    for i in 0..count {
+        let off = 6 + i * 16;
+        let w = if ico[off] == 0 { 256 } else { ico[off] as u32 };
+        let size = u32::from_le_bytes([ico[off + 8], ico[off + 9], ico[off + 10], ico[off + 11]])
+            as usize;
+        let data_off =
+            u32::from_le_bytes([ico[off + 12], ico[off + 13], ico[off + 14], ico[off + 15]])
+                as usize;
+        let slice = ico.get(data_off..data_off.checked_add(size)?)?;
+        if !slice.starts_with(b"\x89PNG") {
+            continue;
+        }
+        if w == preferred_size {
+            return Some(slice);
+        }
+        if w <= 256 && best.is_none_or(|(bw, _)| w > bw) {
+            best = Some((w, slice));
+        }
+    }
+    best.map(|(_, s)| s)
+}
+
+/// Decode an embedded crisp 64×64 (or <=256×256) PNG icon into an `iced::window::Icon`.
 pub fn decode_window_icon() -> Option<iced::window::Icon> {
-    let (rgba, w, h) = decode_png_rgba(WINDOW_ICON_PNG)?;
+    let png_bytes = extract_ico_png(WINDOW_ICON_ICO, 64).unwrap_or(WINDOW_ICON_PNG);
+    let (rgba, w, h) = decode_png_rgba(png_bytes)?;
     iced::window::icon::from_rgba(rgba, w, h).ok()
 }
 

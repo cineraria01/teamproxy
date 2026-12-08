@@ -1318,20 +1318,21 @@ pub async fn server_start(pool: PoolKind) -> Result<String, String> {
         .try_clone()
         .map_err(|e| format!("로그 파일 복제 실패: {e}"))?;
 
-    Command::new(&bin)
-        .args([
-            pool.as_provider_str(),
-            "server",
-            "--config",
-            &cfg_path.to_string_lossy(),
-        ])
-        .env("TEAMCLAUDE_PROVIDER", pool.as_provider_str())
-        .env("TEAMCLAUDE_CONFIG", &cfg_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(stdout_file))
-        .stderr(Stdio::from(stderr_file))
-        .spawn()
-        .map_err(|e| format!("프록시 서버 실행 실패({}): {e}", bin.display()))?;
+    let mut cmd = Command::new(&bin);
+    teamproxy_platform::configure_hidden_command(&mut cmd);
+    cmd.args([
+        pool.as_provider_str(),
+        "server",
+        "--config",
+        &cfg_path.to_string_lossy(),
+    ])
+    .env("TEAMCLAUDE_PROVIDER", pool.as_provider_str())
+    .env("TEAMCLAUDE_CONFIG", &cfg_path)
+    .stdin(Stdio::null())
+    .stdout(Stdio::from(stdout_file))
+    .stderr(Stdio::from(stderr_file))
+    .spawn()
+    .map_err(|e| format!("프록시 서버 실행 실패({}): {e}", bin.display()))?;
 
     wait_until_server_up(port, cfg.proxy.api_key.as_deref(), Duration::from_secs(6)).await?;
     Ok(format!(
@@ -1782,7 +1783,9 @@ pub async fn remote_set_enabled(pool: PoolKind, enable: bool) -> Result<String, 
     let local_port = updated.effective_port();
     let ts = default_tailscale_bin();
     if enable {
-        let _ = Command::new(&ts)
+        let mut cmd = Command::new(&ts);
+        teamproxy_platform::configure_hidden_command(&mut cmd);
+        let _ = cmd
             .args([
                 "serve",
                 "--bg",
@@ -1791,7 +1794,9 @@ pub async fn remote_set_enabled(pool: PoolKind, enable: bool) -> Result<String, 
             ])
             .status();
     } else {
-        let _ = Command::new(&ts)
+        let mut cmd = Command::new(&ts);
+        teamproxy_platform::configure_hidden_command(&mut cmd);
+        let _ = cmd
             .args(["serve", &format!("--https={remote_port}"), "off"])
             .status();
     }
@@ -2235,7 +2240,9 @@ async fn run_codex_cli_login(
         args.push("--device-auth".to_string());
     }
 
-    let mut child = tokio::process::Command::new(&codex_bin)
+    let mut codex_cmd = tokio::process::Command::new(&codex_bin);
+    teamproxy_platform::configure_hidden_tokio_command(&mut codex_cmd);
+    let mut child = codex_cmd
         .args(&args)
         .env("CODEX_HOME", &tmp_dir)
         .stdin(Stdio::null())
