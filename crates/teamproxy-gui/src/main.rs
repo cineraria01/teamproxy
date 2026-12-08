@@ -1,0 +1,69 @@
+//! TeamProxy native desktop GUI (`iced` 0.14) — Korean-first, 3-OS (macOS/Windows/Linux)
+//! with GPU (`wgpu`) + software fallback (`tiny-skia`), system CJK font loading,
+//! 3-OS pure-Rust system tray, and one-click Always-On autostart.
+
+mod backend;
+mod state;
+mod theme;
+mod tray;
+mod views;
+
+use iced::{window, Font, Size, Subscription, Theme};
+use state::{AppState, Message};
+use std::time::Duration;
+
+fn subscription(_state: &AppState) -> Subscription<Message> {
+    Subscription::batch([
+        iced::time::every(Duration::from_secs(2)).map(|_| Message::TickRefresh),
+        window::open_events().map(Message::WindowOpened),
+        window::close_requests().map(Message::WindowCloseRequested),
+    ])
+}
+
+fn title(state: &AppState) -> String {
+    format!(
+        "TeamProxy v{} — {} 풀",
+        backend::APP_VERSION,
+        backend::pool_display_label(state.selected_pool)
+    )
+}
+
+fn app_theme(state: &AppState) -> Theme {
+    state.theme_mode.to_iced_theme()
+}
+
+pub fn main() -> iced::Result {
+    // Initialize pure-Rust TLS provider before any HTTPS calls.
+    teamproxy_core::tls::ensure_crypto_provider();
+
+    let start_minimized = std::env::args().any(|a| a == "--minimized");
+
+    let cjk_font = teamproxy_platform::find_system_cjk_font();
+    let default_font = cjk_font
+        .as_ref()
+        .map(|f| Font::with_name(f.family))
+        .unwrap_or(Font::DEFAULT);
+    let font_bytes = cjk_font.map(|f| f.bytes);
+
+    let win = window::Settings {
+        size: Size::new(1180.0, 780.0),
+        min_size: Some(Size::new(920.0, 620.0)),
+        position: window::Position::Centered,
+        icon: tray::decode_window_icon(),
+        ..Default::default()
+    };
+
+    iced::application(
+        move || AppState::boot(font_bytes.clone(), start_minimized),
+        AppState::update,
+        views::view,
+    )
+    .title(title)
+    .theme(app_theme)
+    .subscription(subscription)
+    .default_font(default_font)
+    .antialiasing(true)
+    .exit_on_close_request(false)
+    .window(win)
+    .run()
+}

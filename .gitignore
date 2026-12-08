@@ -1,7 +1,9 @@
-node_modules/
+# Rust build & release packaging artifacts
+/target/
+/dist/
+
+# Local throwaway configs & runtime state (templates stay tracked)
 config.json
-# State a throwaway ./config.json server writes beside it (.server.json, .quota.json, .lock, .openai/ — account names,
-# UUIDs, usage); the two templates stay tracked.
 config.*.json
 config.json.*
 !config.example.json
@@ -10,21 +12,14 @@ config.json.*
 artifacts/
 .qa/
 
-# Local agent/session artifacts — never published (they carry account emails,
-# host paths and machine-local state).
+# Local agent/session artifacts — never published
 .codex/
 .claude/*
-# …except the landing check `hc-lane land` runs (no machine state in it).
-!.claude/herdr-verify.sh
 .omo/
+.omc/
 .deployment-backups/
 review-snapshots/
 
-# Python bytecode (the .py sources are tracked; the cache is redundant)
-__pycache__/
-*.pyc
-dist/
-
-# Tool/session state
-.omc/
+# OS metadata
 .DS_Store
+Thumbs.db

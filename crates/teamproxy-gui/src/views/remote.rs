@@ -1,0 +1,198 @@
+//! Remote Tailscale serve & remote pool client connection view.
+
+use crate::backend::pool_display_label;
+use crate::state::{mask_secret, AppState, Message};
+use crate::theme;
+use iced::widget::{button, column, container, row, rule, space, text, text_input};
+use iced::{Alignment, Element, Length};
+use teamproxy_core::config::PoolKind;
+
+pub fn view(state: &AppState) -> Element<'_, Message> {
+    let mode = state.theme_mode;
+    let p = theme::palette(mode);
+    let d = &state.detail;
+    let rem = &d.remote;
+    let busy = state.busy_action.is_some();
+
+    let header = row![
+        column![
+            text(format!("{} · 원격 연결 (Tailscale)", pool_display_label(d.pool)))
+                .size(22)
+                .color(p.text),
+            text("Tailscale Serve로 이 컴퓨터의 풀을 안전하게 공유하거나, 다른 컴퓨터의 원격 풀에 연결합니다.")
+                .size(13)
+                .color(p.text_muted),
+        ]
+        .spacing(4),
+        space::horizontal(),
+        if rem.enabled {
+            container(text(format!("공유 켜짐 (HTTPS :{})", rem.port)).size(12).color(p.success))
+                .padding([5, 12])
+                .style(theme::badge_style(p.success_soft, p.success))
+        } else {
+            container(text("공유 꺼짐").size(12).color(p.text_muted))
+                .padding([5, 12])
+                .style(theme::badge_style(p.card_elevated, p.text_muted))
+        },
+    ]
+    .align_y(Alignment::Center);
+
+    // ── Host sharing card ────────────────────────────────────────────────
+    let displayed_token = if state.show_remote_token {
+        rem.token.clone()
+    } else {
+        mask_secret(&rem.token)
+    };
+    let logins_text = if rem.allow_logins.is_empty() {
+        "제한 없음 (원격 토큰 인증 사용)".to_string()
+    } else {
+        rem.allow_logins.join(", ")
+    };
+
+    let host_card = container(
+        column![
+            row![
+                text("이 컴퓨터의 풀 공유 (Tailscale Serve)").size(16).color(p.text),
+                space::horizontal(),
+                if rem.enabled {
+                    button(text("원격 공유 끄기").size(12))
+                        .padding([6, 14])
+                        .style(theme::btn_danger(mode))
+                        .on_press_maybe((!busy).then_some(Message::ToggleRemoteEnabled(false)))
+                } else {
+                    button(text("원격 공유 켜기").size(12))
+                        .padding([6, 14])
+                        .style(theme::btn_primary(mode))
+                        .on_press_maybe((!busy).then_some(Message::ToggleRemoteEnabled(true)))
+                },
+            ]
+            .align_y(Alignment::Center),
+            text(format!(
+                "HTTPS 포트: {}  →  로컬 http://127.0.0.1:{}",
+                rem.port, d.port
+            ))
+            .size(12)
+            .color(p.text_muted),
+            text(format!("허용 Tailscale 로그인: {logins_text}"))
+                .size(12)
+                .color(p.text_muted),
+            text("원격 접속 토큰").size(12).color(p.text_muted),
+            container(
+                row![
+                    text(displayed_token).size(13).color(p.text),
+                    space::horizontal(),
+                    button(
+                        text(if state.show_remote_token {
+                            "숨기기"
+                        } else {
+                            "보기"
+                        })
+                        .size(12),
+                    )
+                    .padding([6, 10])
+                    .style(theme::btn_secondary(mode))
+                    .on_press(Message::ToggleShowRemoteToken),
+                    button(text("복사").size(12))
+                        .padding([6, 12])
+                        .style(theme::btn_secondary(mode))
+                        .on_press_maybe(rem.has_token.then(|| {
+                            Message::CopyText(rem.token.clone(), "원격 토큰을".to_string())
+                        })),
+                    button(text("토큰 재발급").size(12))
+                        .padding([6, 12])
+                        .style(theme::btn_danger(mode))
+                        .on_press_maybe((!busy).then_some(Message::RequestRemoteRotateToken)),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding([10, 14])
+            .style(theme::subtle_box_style(mode)),
+        ]
+        .spacing(10),
+    )
+    .width(Length::Fill)
+    .padding(20)
+    .style(theme::card_style(mode));
+
+    // ── Client mode card ─────────────────────────────────────────────────
+    let client_card: Element<'_, Message> = if d.pool == PoolKind::Cursor {
+        container(
+            column![
+                text("원격 풀 클라이언트 연결").size(16).color(p.text),
+                text("Cursor / Build 풀은 로컬 전용(h2c)이므로 원격 클라이언트 모드를 지원하지 않습니다.")
+                    .size(13)
+                    .color(p.text_muted),
+            ]
+            .spacing(8),
+        )
+        .width(Length::Fill)
+        .padding(20)
+        .style(theme::card_style(mode))
+        .into()
+    } else if let Some(ref connected_url) = rem.client_url {
+        container(
+            column![
+                row![
+                    text("원격 풀에 연결됨").size(16).color(p.text),
+                    space::horizontal(),
+                    button(text("연결 해제").size(12))
+                        .padding([6, 14])
+                        .style(theme::btn_danger(mode))
+                        .on_press_maybe((!busy).then_some(Message::DisconnectRemoteClient)),
+                ]
+                .align_y(Alignment::Center),
+                container(text(connected_url).size(14).color(p.success))
+                    .width(Length::Fill)
+                    .padding([10, 14])
+                    .style(theme::subtle_box_style(mode)),
+                text("이 컴퓨터에서 CLI를 실행하면 자동으로 위 원격 풀을 통해 요청이 전달됩니다.")
+                    .size(12)
+                    .color(p.text_muted),
+            ]
+            .spacing(10),
+        )
+        .width(Length::Fill)
+        .padding(20)
+        .style(theme::card_style(mode))
+        .into()
+    } else {
+        container(
+            column![
+                text("다른 컴퓨터의 원격 풀에 연결 (remote use)").size(16).color(p.text),
+                text("로컬 계정이 없는 빈 풀에서 호스트의 Tailscale HTTPS 주소와 원격 토큰을 입력하면 바로 연결됩니다.")
+                    .size(12)
+                    .color(p.text_muted),
+                rule::horizontal(1).style(theme::divider_style(mode)),
+                text("원격 풀 주소 (URL)").size(12).color(p.text_muted),
+                text_input("예: https://my-mac.tail1234.ts.net:8443", &state.remote_client_url_input)
+                    .padding(10)
+                    .style(theme::input_style(mode))
+                    .on_input(Message::RemoteClientUrlChanged),
+                text("원격 접속 토큰").size(12).color(p.text_muted),
+                text_input("호스트에서 복사한 원격 토큰 입력", &state.remote_client_token_input)
+                    .secure(true)
+                    .padding(10)
+                    .style(theme::input_style(mode))
+                    .on_input(Message::RemoteClientTokenChanged),
+                row![
+                    button(text("원격 풀 연결").size(13))
+                        .padding([9, 18])
+                        .style(theme::btn_primary(mode))
+                        .on_press_maybe((!busy).then_some(Message::SubmitRemoteClientConnect)),
+                ],
+            ]
+            .spacing(10),
+        )
+        .width(Length::Fill)
+        .padding(20)
+        .style(theme::card_style(mode))
+        .into()
+    };
+
+    column![header, host_card, client_card]
+        .spacing(18)
+        .width(Length::Fill)
+        .into()
+}

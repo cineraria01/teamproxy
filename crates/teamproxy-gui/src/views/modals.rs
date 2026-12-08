@@ -1,0 +1,511 @@
+//! Modals (Add Account / Direct Login, Confirmation Dialogs) and Toast Banner.
+
+use crate::backend::{default_import_hint, pool_display_label};
+use crate::state::{
+    AddAccountModalState, AddAccountTab, AppState, ConfirmAction, LoginFlowState, Message, Toast,
+};
+use crate::theme::{self, AppThemeMode};
+use iced::widget::{button, checkbox, column, container, opaque, row, rule, space, text, text_input};
+use iced::{Alignment, Element, Length};
+use teamproxy_core::config::PoolKind;
+use teamproxy_core::providers::gateway::GatewayPreset;
+
+pub fn toast_banner<'a>(mode: AppThemeMode, toast: &'a Toast) -> Element<'a, Message> {
+    let p = theme::palette(mode);
+    let fg = if toast.is_error { p.danger } else { p.success };
+    container(
+        row![
+            text(&toast.message).size(13).color(fg),
+            button(text("닫기").size(11))
+                .padding([3, 8])
+                .style(theme::btn_secondary(mode))
+                .on_press(Message::DismissToast),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center),
+    )
+    .padding([10, 14])
+    .style(theme::toast_style(mode, toast.is_error))
+    .into()
+}
+
+pub fn add_account_modal<'a>(
+    state: &'a AppState,
+    modal: &'a AddAccountModalState,
+) -> Element<'a, Message> {
+    let mode = state.theme_mode;
+    let p = theme::palette(mode);
+    let busy = state.busy_action.is_some();
+    let is_waiting = matches!(modal.flow, LoginFlowState::Waiting { .. });
+
+    let title = if modal.is_reauth {
+        format!("{} · 계정 재인증", pool_display_label(modal.pool))
+    } else {
+        format!("{} · 계정 추가 / 로그인", pool_display_label(modal.pool))
+    };
+
+    let header = row![
+        text(title).size(18).color(p.text),
+        space::horizontal(),
+        button(text("닫기").size(12))
+            .padding([5, 10])
+            .style(theme::btn_secondary(mode))
+            .on_press(Message::CloseAddAccountModal),
+    ]
+    .align_y(Alignment::Center);
+
+    let card = if modal.pool == PoolKind::Gateway {
+        container(
+            column![
+                header,
+                rule::horizontal(1).style(theme::divider_style(mode)),
+                gateway_add_body(mode, modal, busy),
+            ]
+            .spacing(14),
+        )
+        .width(560)
+        .padding(22)
+        .style(theme::modal_card_style(mode))
+    } else {
+        // 3 tabs: Browser Login, Import CLI, API Key (shown for Anthropic/Grok)
+        let mut tabs = row![
+            button(text("① 브라우저 로그인").size(12))
+                .padding([7, 12])
+                .style(theme::btn_tab(mode, modal.tab == AddAccountTab::Browser))
+                .on_press_maybe(
+                    (!is_waiting).then_some(Message::SetAddAccountTab(AddAccountTab::Browser)),
+                ),
+            button(text("② 기존 CLI 가져오기").size(12))
+                .padding([7, 12])
+                .style(theme::btn_tab(mode, modal.tab == AddAccountTab::Import))
+                .on_press_maybe(
+                    (!is_waiting).then_some(Message::SetAddAccountTab(AddAccountTab::Import)),
+                ),
+        ]
+        .spacing(8);
+
+        if matches!(modal.pool, PoolKind::Anthropic | PoolKind::Grok) {
+            tabs = tabs.push(
+                button(text("③ API 키 추가").size(12))
+                    .padding([7, 12])
+                    .style(theme::btn_tab(mode, modal.tab == AddAccountTab::ApiKey))
+                    .on_press_maybe(
+                        (!is_waiting).then_some(Message::SetAddAccountTab(AddAccountTab::ApiKey)),
+                    ),
+            );
+        }
+
+        let body: Element<'a, Message> = match modal.tab {
+            AddAccountTab::Browser => browser_login_tab(mode, modal),
+            AddAccountTab::Import => import_tab(mode, modal, busy),
+            AddAccountTab::ApiKey => api_key_tab(mode, modal, busy),
+        };
+
+        container(
+            column![
+                header,
+                rule::horizontal(1).style(theme::divider_style(mode)),
+                tabs,
+                body,
+            ]
+            .spacing(14),
+        )
+        .width(560)
+        .padding(22)
+        .style(theme::modal_card_style(mode))
+    };
+
+    opaque(
+        container(card)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .style(theme::modal_backdrop_style(mode)),
+    )
+}
+
+fn gateway_add_body<'a>(
+    mode: AppThemeMode,
+    modal: &'a AddAccountModalState,
+    busy: bool,
+) -> Element<'a, Message> {
+    let p = theme::palette(mode);
+    let mut preset_row = row![].spacing(8);
+    for preset in GatewayPreset::ALL {
+        preset_row = preset_row.push(
+            button(text(preset.display_name()).size(12))
+                .padding([8, 12])
+                .style(theme::btn_tab(mode, modal.gateway_preset == preset))
+                .on_press(Message::SelectGatewayPreset(preset)),
+        );
+    }
+
+    let url_placeholder = match modal.gateway_preset {
+        GatewayPreset::OpenRouter => "https://openrouter.ai/api",
+        GatewayPreset::OpenGateway => "https://apis.opengateway.ai",
+        GatewayPreset::Custom => "예: https://api.deepseek.com 또는 http://127.0.0.1:11434/v1",
+    };
+
+    let mut col = column![
+        text("프리셋 선택 (OpenAI · Anthropic 호환 게이트웨이)")
+            .size(12)
+            .color(p.text_muted),
+        preset_row,
+        text("Base URL").size(12).color(p.text_muted),
+        text_input(url_placeholder, &modal.gateway_url)
+            .padding(10)
+            .style(theme::input_style(mode))
+            .on_input(Message::GatewayUrlChanged),
+        text("계정 이름 (비워 두면 자동 부여)").size(12).color(p.text_muted),
+        text_input("예: openrouter-1", &modal.account_name)
+            .padding(10)
+            .style(theme::input_style(mode))
+            .on_input(Message::AddModalNameChanged),
+        text("API 키").size(12).color(p.text_muted),
+        row![
+            text_input("sk-or-v1-... 또는 게이트웨이 키", &modal.api_key)
+                .secure(!modal.show_api_key)
+                .padding(10)
+                .style(theme::input_style(mode))
+                .on_input(Message::AddModalApiKeyChanged),
+            button(text(if modal.show_api_key { "숨기기" } else { "보기" }).size(12))
+                .padding([10, 12])
+                .style(theme::btn_secondary(mode))
+                .on_press(Message::AddModalToggleShowApiKey),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+        text("기본 모델 (선택 사항)").size(12).color(p.text_muted),
+        text_input("예: anthropic/claude-sonnet-4", &modal.gateway_model)
+            .padding(10)
+            .style(theme::input_style(mode))
+            .on_input(Message::GatewayModelChanged),
+    ]
+    .spacing(9);
+
+    if let LoginFlowState::Error(ref err) = modal.flow {
+        col = col.push(
+            container(text(format!("추가 오류: {err}")).size(12).color(p.danger))
+                .width(Length::Fill)
+                .padding([8, 12])
+                .style(theme::badge_style(p.danger_soft, p.danger)),
+        );
+    }
+
+    col = col.push(
+        row![
+            space::horizontal(),
+            button(text("게이트웨이 키 추가").size(13))
+                .padding([9, 18])
+                .style(theme::btn_primary(mode))
+                .on_press_maybe((!busy).then_some(Message::SubmitGatewayAccount)),
+        ],
+    );
+    col.into()
+}
+
+fn browser_login_tab<'a>(
+    mode: AppThemeMode,
+    modal: &'a AddAccountModalState,
+) -> Element<'a, Message> {
+    let p = theme::palette(mode);
+    let mut col = column![
+        text("계정 이름 (비워 두면 자동 번호 부여)").size(12).color(p.text_muted),
+        text_input("예: claude-1", &modal.account_name)
+            .padding(10)
+            .style(theme::input_style(mode))
+            .on_input(Message::AddModalNameChanged),
+    ]
+    .spacing(10);
+
+    if modal.pool == PoolKind::Codex {
+        col = col.push(
+            checkbox(modal.device_auth)
+                .label("디바이스 코드 모드 (--device-auth · 원격/헤드리스 환경용)")
+                .on_toggle(Message::AddModalDeviceAuthToggled)
+                .text_size(13),
+        );
+    }
+
+    match &modal.flow {
+        LoginFlowState::Idle => {
+            col = col.push(
+                text("버튼을 누르면 기본 브라우저가 자동으로 열리고, 로그인 완료 시 설정 저장 및 실행 중 서버에 즉시 반영됩니다.")
+                    .size(12)
+                    .color(p.text_muted),
+            );
+            col = col.push(
+                row![
+                    space::horizontal(),
+                    button(text("브라우저로 로그인 시작").size(14))
+                        .padding([10, 20])
+                        .style(theme::btn_primary(mode))
+                        .on_press(Message::StartBrowserLogin),
+                ]
+                .align_y(Alignment::Center),
+            );
+        }
+        LoginFlowState::Waiting {
+            auth_url,
+            user_code,
+            supports_manual_code,
+            status_text,
+        } => {
+            col = col.push(
+                container(text(status_text).size(13).color(p.accent))
+                    .width(Length::Fill)
+                    .padding([10, 14])
+                    .style(theme::badge_style(p.accent_soft, p.accent)),
+            );
+
+            if let Some(code) = user_code {
+                col = col.push(
+                    container(
+                        column![
+                            text("인증 코드 (브라우저에 아래 코드를 입력하세요)")
+                                .size(12)
+                                .color(p.text_muted),
+                            row![
+                                text(code).size(26).color(p.text),
+                                space::horizontal(),
+                                button(text("코드 복사").size(13))
+                                    .padding([8, 14])
+                                    .style(theme::btn_primary(mode))
+                                    .on_press(Message::CopyText(
+                                        code.clone(),
+                                        "인증 코드를".to_string(),
+                                    )),
+                            ]
+                            .align_y(Alignment::Center),
+                        ]
+                        .spacing(8),
+                    )
+                    .width(Length::Fill)
+                    .padding(14)
+                    .style(theme::code_box_style(mode)),
+                );
+            }
+
+            if let Some(url) = auth_url {
+                col = col.push(
+                    row![
+                        button(text("URL 다시 열기").size(12))
+                            .padding([7, 14])
+                            .style(theme::btn_primary(mode))
+                            .on_press(Message::OpenUrl(url.clone())),
+                        button(text("URL 복사").size(12))
+                            .padding([7, 14])
+                            .style(theme::btn_secondary(mode))
+                            .on_press(Message::CopyText(
+                                url.clone(),
+                                "로그인 URL을".to_string(),
+                            )),
+                    ]
+                    .spacing(8),
+                );
+            }
+
+            if *supports_manual_code {
+                col = col.push(rule::horizontal(1).style(theme::divider_style(mode)));
+                col = col.push(
+                    text("콜백이 자동으로 돌아오지 않는 경우, 브라우저에 표시된 인증 코드(또는 콜백 URL)를 붙여넣으세요:")
+                        .size(12)
+                        .color(p.text_muted),
+                );
+                col = col.push(
+                    row![
+                        text_input("인증 코드 또는 콜백 URL 붙여넣기", &modal.manual_code_input)
+                            .padding(9)
+                            .style(theme::input_style(mode))
+                            .on_input(Message::AddModalManualCodeChanged)
+                            .on_submit(Message::SubmitManualAuthCode),
+                        button(text("제출").size(13))
+                            .padding([9, 16])
+                            .style(theme::btn_success(mode))
+                            .on_press(Message::SubmitManualAuthCode),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                );
+            }
+        }
+        LoginFlowState::Error(err) => {
+            col = col.push(
+                container(text(format!("로그인 오류: {err}")).size(12).color(p.danger))
+                    .width(Length::Fill)
+                    .padding([10, 12])
+                    .style(theme::badge_style(p.danger_soft, p.danger)),
+            );
+            col = col.push(
+                row![
+                    space::horizontal(),
+                    button(text("다시 시도").size(13))
+                        .padding([9, 18])
+                        .style(theme::btn_primary(mode))
+                        .on_press(Message::StartBrowserLogin),
+                ],
+            );
+        }
+    }
+
+    col.into()
+}
+
+fn import_tab<'a>(
+    mode: AppThemeMode,
+    modal: &'a AddAccountModalState,
+    busy: bool,
+) -> Element<'a, Message> {
+    let p = theme::palette(mode);
+    let hint = default_import_hint(modal.pool);
+    let mut col = column![
+        text(format!("기본 가져오기 경로: {hint}"))
+            .size(12)
+            .color(p.accent),
+        text("계정 이름 (비워 두면 자동 부여)").size(12).color(p.text_muted),
+        text_input("예: claude-1", &modal.account_name)
+            .padding(10)
+            .style(theme::input_style(mode))
+            .on_input(Message::AddModalNameChanged),
+        text("직접 파일 경로 지정 (선택 사항 · --file)")
+            .size(12)
+            .color(p.text_muted),
+        text_input("비워 두면 위 기본 경로/키체인에서 자동으로 읽습니다", &modal.import_file)
+            .padding(10)
+            .style(theme::input_style(mode))
+            .on_input(Message::AddModalImportFileChanged),
+    ]
+    .spacing(10);
+
+    if let LoginFlowState::Error(ref err) = modal.flow {
+        col = col.push(
+            container(text(format!("가져오기 오류: {err}")).size(12).color(p.danger))
+                .width(Length::Fill)
+                .padding([8, 12])
+                .style(theme::badge_style(p.danger_soft, p.danger)),
+        );
+    }
+
+    col = col.push(
+        row![
+            space::horizontal(),
+            button(text("기존 CLI 로그인 가져오기").size(13))
+                .padding([9, 18])
+                .style(theme::btn_primary(mode))
+                .on_press_maybe((!busy).then_some(Message::SubmitImportAccount)),
+        ],
+    );
+    col.into()
+}
+
+fn api_key_tab<'a>(
+    mode: AppThemeMode,
+    modal: &'a AddAccountModalState,
+    busy: bool,
+) -> Element<'a, Message> {
+    let p = theme::palette(mode);
+    let mut col = column![
+        text("계정 이름").size(12).color(p.text_muted),
+        text_input("예: claude-api-1", &modal.account_name)
+            .padding(10)
+            .style(theme::input_style(mode))
+            .on_input(Message::AddModalNameChanged),
+        text("API 키").size(12).color(p.text_muted),
+        row![
+            text_input("sk-ant-...", &modal.api_key)
+                .secure(!modal.show_api_key)
+                .padding(10)
+                .style(theme::input_style(mode))
+                .on_input(Message::AddModalApiKeyChanged),
+            button(text(if modal.show_api_key { "숨기기" } else { "보기" }).size(12))
+                .padding([10, 12])
+                .style(theme::btn_secondary(mode))
+                .on_press(Message::AddModalToggleShowApiKey),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    ]
+    .spacing(10);
+
+    if let LoginFlowState::Error(ref err) = modal.flow {
+        col = col.push(
+            container(text(format!("추가 오류: {err}")).size(12).color(p.danger))
+                .width(Length::Fill)
+                .padding([8, 12])
+                .style(theme::badge_style(p.danger_soft, p.danger)),
+        );
+    }
+
+    col = col.push(
+        row![
+            space::horizontal(),
+            button(text("API 키 계정 추가").size(13))
+                .padding([9, 18])
+                .style(theme::btn_primary(mode))
+                .on_press_maybe((!busy).then_some(Message::SubmitApiKeyAccount)),
+        ],
+    );
+    col.into()
+}
+
+pub fn confirm_modal<'a>(
+    mode: AppThemeMode,
+    action: &'a ConfirmAction,
+) -> Element<'a, Message> {
+    let p = theme::palette(mode);
+    let (title, body, confirm_label) = match action {
+        ConfirmAction::RemoveAccount { name, .. } => (
+            "계정 제거 확인",
+            format!("계정 \"{name}\"을 정말 제거할까요?\n제거하면 설정에서 삭제되고 실행 중인 프록시에도 즉시 반영됩니다."),
+            "제거하기",
+        ),
+        ConfirmAction::RotateByokKey { .. } => (
+            "BYOK 고정 API 키 재발급",
+            "새 고정 API 키를 발급하면 기존 키로 연결된 외부 AI 앱의 인증이 즉시 중단됩니다.\n계속 진행할까요?".to_string(),
+            "새 키 발급",
+        ),
+        ConfirmAction::RotateRemoteToken { .. } => (
+            "원격 접속 토큰 재발급",
+            "원격 토큰을 새로 발급하면 기존 토큰을 쓰는 원격 클라이언트를 다시 연결해야 합니다.\n계속 진행할까요?".to_string(),
+            "재발급",
+        ),
+        ConfirmAction::UninstallAll { .. } => (
+            "CLI 링크 · 서비스 제거 확인",
+            "설치된 5개 풀 CLI 심볼릭 링크와 OS 자동 시작 서비스를 모두 제거할까요?\n(계정 설정 파일은 그대로 유지됩니다.)".to_string(),
+            "제거하기",
+        ),
+    };
+
+    let card = container(
+        column![
+            text(title).size(17).color(p.text),
+            text(body).size(13).color(p.text_muted),
+            row![
+                space::horizontal(),
+                button(text("취소").size(13))
+                    .padding([8, 16])
+                    .style(theme::btn_secondary(mode))
+                    .on_press(Message::ConfirmModalCancel),
+                button(text(confirm_label).size(13))
+                    .padding([8, 16])
+                    .style(theme::btn_danger(mode))
+                    .on_press(Message::ConfirmModalProceed),
+            ]
+            .spacing(10),
+        ]
+        .spacing(16),
+    )
+    .width(440)
+    .padding(22)
+    .style(theme::modal_card_style(mode));
+
+    opaque(
+        container(card)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .style(theme::modal_backdrop_style(mode)),
+    )
+}

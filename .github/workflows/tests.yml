@@ -1,4 +1,4 @@
-name: Tests
+name: Rust CI (macOS / Windows / Linux)
 
 on:
   push:
@@ -9,70 +9,61 @@ permissions:
   contents: read
 
 concurrency:
-  group: tests-${{ github.workflow }}-${{ github.ref }}
+  group: rust-ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
-  test:
-    name: Node.js ${{ matrix.node }} / Ubuntu
-    runs-on: ubuntu-latest
+  check-and-test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        # Node 26 only (engines >=26; server refuses Node < 26).
-        node: ['26']
+        include:
+          - name: macOS (Apple Silicon)
+            os: macos-latest
+          - name: Linux (Ubuntu)
+            os: ubuntu-latest
+          - name: Windows (MSVC)
+            os: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: ${{ matrix.node }}
-      - name: Install test system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install --yes zsh locales
-          sudo locale-gen ko_KR.UTF-8
-      - name: Check required system tools
-        run: |
-          node --version
-          python3 --version
-          command -v lsof
-          test -x /bin/zsh
-          /bin/zsh --version
-          locale -a | grep -Eiq '^ko_KR\.utf-?8$'
-      - name: Lint
-        run: npm run lint
-      # Flags go before the files (`npm test -- --flag` would land after test/*.test.js and be ignored).
-      - name: Run all tests
-        if: ${{ !cancelled() }}
-        run: node --test --test-concurrency=1 test/*.test.js
-      - name: Footer and status line tests (Python)
-        if: ${{ !cancelled() }}
-        run: npm run test:hud
 
-  windows:
-    name: Node.js 26 / Windows (app mode)
-    runs-on: windows-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
         with:
-          node-version: 26
-      # The Windows app path: installer (fake HOME/LOCALAPPDATA), run spec -> real server,
-      # accounts/sync and --json changes applied live without lsof/SIGHUP; codex.exe lookup;
-      # config writes (rename retry); loopback callback on 127.0.0.1 and ::1.
-      - name: App mode tests
-        run: node --test test/app-installer-win.test.js test/codex.test.js test/config.test.js test/oauth-callback.test.js
-      # Remote pool client mode (teamclaude remote use), the real scripts/win32/teamclaude.cmd through cmd.exe,
-      # and the win32 stop/restart guidance, natively.
-      - name: Remote client tests
-        run: node --test test/remote-client.test.js
-      # Windows installs (scripts/install-win.mjs) with a fake schtasks, the pool entry and task stop/restart,
-      # and update on a git clone (local repos only).
-      - name: Windows install tests
-        run: node --test test/install-win.test.js test/win32.test.js test/win32-update.test.js
-      # Login cancel without SIGTERM (stdin line / EOF, not on a NUL stdin) and the sync route (no wait on quota);
-      # the rest of the file needs sh.
-      - name: App login and sync tests
-        run: node --test --test-name-pattern="on stdin cancels|EOF cancels a claude|not a pipe|pasted before the race|accounts/sync. key required|slow quota" test/app-json.test.js
+          components: clippy
+
+      - name: Cache Cargo registry and build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Pure-Rust TLS & OS isolation & legacy audit
+        shell: bash
+        run: |
+          if cargo tree | grep -iE "openssl|native-tls|aws-lc|ring"; then
+            echo "ERROR: Forbidden OpenSSL / native-tls / C-crypto crate detected!"
+            exit 1
+          fi
+          if grep -rn "cfg(.*\(target_os\|windows\|unix\)" crates/ | grep -v "^crates/teamproxy-platform/"; then
+            echo "ERROR: OS-specific cfg leaked outside crates/teamproxy-platform!"
+            exit 1
+          fi
+          LEGACY_COUNT=$(git ls-files '*.js' '*.mjs' '*.ts' '*.py' '*.sh' '*.cmd' | wc -l | tr -d ' ')
+          if [ "$LEGACY_COUNT" != "0" ]; then
+            echo "ERROR: Legacy JS/TS/Python/Shell files still tracked ($LEGACY_COUNT)!"
+            exit 1
+          fi
+          echo "Audits passed: pure-Rust TLS, strict OS isolation, zero legacy scripts."
+
+      - name: Clippy (-D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test workspace
+        run: cargo test --workspace
+
+      - name: Build release binaries
+        run: cargo build --release --workspace

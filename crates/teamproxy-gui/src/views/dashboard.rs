@@ -1,0 +1,530 @@
+//! Main Dashboard view: server control toolbar, summary cards, and ordered account cards with quota gauges.
+
+use crate::backend::{pool_display_label, AccountCardVm, GaugeVm};
+use crate::state::{AppState, Message};
+use crate::theme::{self, AppThemeMode};
+use iced::widget::{button, column, container, progress_bar, row, space, text};
+use iced::{Alignment, Color, Element, Length};
+
+pub fn view(state: &AppState) -> Element<'_, Message> {
+    let mode = state.theme_mode;
+    let p = theme::palette(mode);
+    let d = &state.detail;
+    let busy = state.busy_action.is_some();
+
+    // ── Top Toolbar ──────────────────────────────────────────────────────
+    let status_badge = if d.running {
+        container(
+            row![
+                container(space().width(7).height(7))
+                    .width(7)
+                    .height(7)
+                    .style(theme::dot_style(p.success)),
+                text(match d.pid {
+                    Some(pid) => format!("실행 중 (PID {pid})"),
+                    None => "실행 중".to_string(),
+                })
+                .size(12)
+                .color(p.success),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .padding([4, 10])
+        .style(theme::badge_style(p.success_soft, p.success))
+    } else {
+        container(
+            row![
+                container(space().width(7).height(7))
+                    .width(7)
+                    .height(7)
+                    .style(theme::dot_style(p.text_dim)),
+                text("중지됨").size(12).color(p.text_muted),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .padding([4, 10])
+        .style(theme::badge_style(p.card_elevated, p.text_muted))
+    };
+
+    let server_btns: Element<'_, Message> = if d.running {
+        row![
+            button(text("재시작").size(13))
+                .padding([7, 12])
+                .style(theme::btn_secondary(mode))
+                .on_press_maybe((!busy).then_some(Message::RestartServer)),
+            button(text("중지").size(13))
+                .padding([7, 12])
+                .style(theme::btn_danger(mode))
+                .on_press_maybe((!busy).then_some(Message::StopServer)),
+        ]
+        .spacing(8)
+        .into()
+    } else {
+        button(text("서버 시작").size(13))
+            .padding([7, 14])
+            .style(theme::btn_success(mode))
+            .on_press_maybe((!busy).then_some(Message::StartServer))
+            .into()
+    };
+
+    let toolbar = row![
+        column![
+            row![
+                text(format!("{} 풀", pool_display_label(d.pool)))
+                    .size(22)
+                    .color(p.text),
+                container(text(format!(":{}", d.port)).size(12).color(p.accent))
+                    .padding([3, 8])
+                    .style(theme::badge_style(p.accent_soft, p.accent)),
+                status_badge,
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+            text(format!("설정 파일: {}", d.config_path))
+                .size(11)
+                .color(p.text_dim),
+        ]
+        .spacing(4),
+        space::horizontal(),
+        row![
+            server_btns,
+            button(text("사용량 새로고침").size(13))
+                .padding([7, 12])
+                .style(theme::btn_secondary(mode))
+                .on_press_maybe((!busy).then_some(Message::ReloadPool)),
+            button(text("+ 계정 추가 / 로그인").size(13))
+                .padding([7, 14])
+                .style(theme::btn_primary(mode))
+                .on_press(Message::OpenAddAccountModal),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    ]
+    .align_y(Alignment::Center);
+
+    // ── Summary Cards Row ────────────────────────────────────────────────
+    let active_title = d
+        .manual_account
+        .as_deref()
+        .or(d.active_account.as_deref())
+        .unwrap_or("선택된 계정 없음");
+    let mode_badge: Element<'_, Message> = if d.manual_account.is_some() {
+        row![
+            container(text("수동 고정").size(11).color(p.warning))
+                .padding([2, 8])
+                .style(theme::badge_style(p.warning_soft, p.warning)),
+            button(text("자동으로 복귀").size(11))
+                .padding([3, 8])
+                .style(theme::btn_secondary(mode))
+                .on_press_maybe((!busy).then_some(Message::UseAuto)),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .into()
+    } else {
+        container(text("자동 선택").size(11).color(p.success))
+            .padding([2, 8])
+            .style(theme::badge_style(p.success_soft, p.success))
+            .into()
+    };
+
+    let card_active = container(
+        column![
+            row![
+                text("현재 활성 계정").size(12).color(p.text_muted),
+                space::horizontal(),
+                mode_badge,
+            ]
+            .align_y(Alignment::Center),
+            text(active_title).size(18).color(p.text),
+            text(if d.running {
+                format!("CLI 명령: {} run", d.pool.cli_name())
+            } else {
+                "서버를 시작하면 자동으로 계정을 선택합니다.".to_string()
+            })
+            .size(11)
+            .color(p.text_dim),
+        ]
+        .spacing(6),
+    )
+    .width(Length::FillPortion(2))
+    .padding(16)
+    .style(theme::card_style(mode));
+
+    let card_accounts = container(
+        column![
+            text("가용 계정").size(12).color(p.text_muted),
+            row![
+                text(format!("{}", d.usable)).size(22).color(if d.usable > 0 {
+                    p.success
+                } else {
+                    p.warning
+                }),
+                text(format!(" / {}개", d.total))
+                    .size(14)
+                    .color(p.text_muted),
+            ]
+            .align_y(Alignment::End),
+            text(format!("진행 중 요청 {}건", d.total_active_requests))
+                .size(11)
+                .color(p.text_dim),
+        ]
+        .spacing(6),
+    )
+    .width(Length::FillPortion(1))
+    .padding(16)
+    .style(theme::card_style(mode));
+
+    let cpu_str = d
+        .host
+        .cpu_percent
+        .map(|c| format!("CPU {c:.1}%"))
+        .unwrap_or_else(|| "CPU -".to_string());
+    let mem_str = match d.host.mem_used_pct {
+        Some(pct) => format!("RAM {:.0}% ({})", pct, d.host.mem_text),
+        None => format!("RAM {}", d.host.mem_text),
+    };
+    let card_host = container(
+        column![
+            text("호스트 상태").size(12).color(p.text_muted),
+            text(cpu_str).size(18).color(p.text),
+            text(mem_str).size(11).color(p.text_dim),
+        ]
+        .spacing(6),
+    )
+    .width(Length::FillPortion(1))
+    .padding(16)
+    .style(theme::card_style(mode));
+
+    let summary_row = row![card_active, card_accounts, card_host].spacing(12);
+
+    // ── Account Cards List ───────────────────────────────────────────────
+    let usable_accounts: Vec<&AccountCardVm> =
+        d.accounts.iter().filter(|a| a.usable).collect();
+    let unusable_accounts: Vec<&AccountCardVm> =
+        d.accounts.iter().filter(|a| !a.usable).collect();
+
+    let section_header = row![
+        text(format!(
+            "사용 가능 계정 ({}개 · 리셋 시간 임박 순)",
+            usable_accounts.len()
+        ))
+        .size(15)
+        .color(p.text),
+        space::horizontal(),
+        text("사용 가능한 계정이 리셋 시간 순으로 위에 표시되고, 한도·오류·꺼짐 계정은 아래로 내려갑니다.")
+            .size(11)
+            .color(p.text_dim),
+    ]
+    .align_y(Alignment::Center);
+
+    let accounts_body: Element<'_, Message> = if d.accounts.is_empty() {
+        container(
+            column![
+                text("아직 등록된 계정이 없습니다.")
+                    .size(17)
+                    .color(p.text),
+                text("오른쪽 상단 버튼이나 아래 버튼을 눌러 브라우저 로그인 또는 기존 CLI 계정 가져오기로 바로 시작하세요.")
+                    .size(13)
+                    .color(p.text_muted),
+                button(text("+ 첫 계정 추가 / 로그인").size(14))
+                    .padding([10, 18])
+                    .style(theme::btn_primary(mode))
+                    .on_press(Message::OpenAddAccountModal),
+            ]
+            .spacing(12)
+            .align_x(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .padding(36)
+        .align_x(Alignment::Center)
+        .style(theme::card_style(mode))
+        .into()
+    } else {
+        let mut list = column![].spacing(12);
+        if usable_accounts.is_empty() {
+            list = list.push(
+                container(
+                    text("현재 바로 사용할 수 있는 계정이 없습니다. 아래 계정들이 초기화되기를 기다리거나 새 계정을 추가하세요.")
+                        .size(13)
+                        .color(p.text_muted),
+                )
+                .width(Length::Fill)
+                .padding(16)
+                .style(theme::card_style(mode)),
+            );
+        } else {
+            for acct in &usable_accounts {
+                list = list.push(account_card(mode, acct, d.running, busy));
+            }
+        }
+        if !unusable_accounts.is_empty() {
+            let unavail_header = container(
+                row![
+                    text(format!(
+                        "사용 불가 계정 ({}개 · 한도·제한·오류·꺼짐)",
+                        unusable_accounts.len()
+                    ))
+                    .size(14)
+                    .color(p.text_muted),
+                    space::horizontal(),
+                    text("초기화가 빠른 순서대로 표시됩니다")
+                        .size(11)
+                        .color(p.text_dim),
+                ]
+                .align_y(Alignment::Center),
+            )
+            .padding([10, 0]);
+            list = list.push(unavail_header);
+            for acct in &unusable_accounts {
+                list = list.push(account_card(mode, acct, d.running, busy));
+            }
+        }
+        list.into()
+    };
+
+    column![toolbar, summary_row, section_header, accounts_body]
+        .spacing(18)
+        .width(Length::Fill)
+        .into()
+}
+
+fn account_card<'a>(
+    mode: AppThemeMode,
+    acct: &'a AccountCardVm,
+    server_running: bool,
+    busy: bool,
+) -> Element<'a, Message> {
+    let p = theme::palette(mode);
+
+    let rank_badge = match acct.priority {
+        Some(pr) => container(text(format!("#{pr} 고정")).size(11).color(p.accent))
+            .padding([3, 8])
+            .style(theme::badge_style(p.accent_soft, p.accent)),
+        None => container(
+            text(match acct.order {
+                Some(ord) => format!("자동 {ord}순"),
+                None => "자동".to_string(),
+            })
+            .size(11)
+            .color(p.text_muted),
+        )
+        .padding([3, 8])
+        .style(theme::badge_style(p.card_elevated, p.text_muted)),
+    };
+
+    let (st_bg, st_fg): (Color, Color) = if acct.is_manual {
+        (p.warning_soft, p.warning)
+    } else {
+        match acct.status_code.as_str() {
+            "active" => (p.success_soft, p.success),
+            "ready" => (p.accent_soft, p.accent),
+            "limited" | "throttled" | "rate_limited" | "cooldown" => (p.warning_soft, p.warning),
+            "error" | "auth" | "auth-revoked" | "reauth" | "expired" => (p.danger_soft, p.danger),
+            _ => (p.card_elevated, p.text_dim),
+        }
+    };
+    let status_badge = container(text(&acct.status_label).size(11).color(st_fg))
+        .padding([3, 9])
+        .style(theme::badge_style(st_bg, st_fg));
+
+    let mut meta_row = row![rank_badge, text(&acct.name).size(16).color(p.text)]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+    if let Some(ref gp) = acct.gateway_preset {
+        let label = match gp.as_str() {
+            "openrouter" => "OpenRouter",
+            "opengateway" => "OpenGateway.ai",
+            _ => "Custom",
+        };
+        meta_row = meta_row.push(
+            container(text(label).size(10).color(p.accent))
+                .padding([2, 7])
+                .style(theme::badge_style(p.accent_soft, p.accent)),
+        );
+    } else if !acct.plan.is_empty() {
+        meta_row = meta_row.push(
+            container(text(acct.plan.to_uppercase()).size(10).color(p.text_muted))
+                .padding([2, 7])
+                .style(theme::badge_style(p.card_elevated, p.text_muted)),
+        );
+    }
+    if let Some(ref dm) = acct.default_model {
+        meta_row = meta_row.push(
+            container(text(dm).size(10).color(p.text_muted))
+                .padding([2, 7])
+                .style(theme::badge_style(p.card_elevated, p.text_muted)),
+        );
+    }
+    if !acct.email_masked.is_empty() {
+        meta_row = meta_row.push(text(&acct.email_masked).size(12).color(p.text_muted));
+    } else if let Some(ref url) = acct.base_url {
+        meta_row = meta_row.push(text(url).size(11).color(p.text_muted));
+    }
+    meta_row = meta_row.push(space::horizontal());
+
+    if let Some(credits) = acct.reset_credits {
+        meta_row = meta_row.push(
+            container(text(format!("리셋 크레딧 {credits}")).size(11).color(p.accent))
+                .padding([3, 8])
+                .style(theme::badge_style(p.accent_soft, p.accent)),
+        );
+    }
+    if acct.active_requests > 0 {
+        meta_row = meta_row.push(
+            container(
+                text(format!("요청 {}건", acct.active_requests))
+                    .size(11)
+                    .color(p.accent),
+            )
+            .padding([3, 8])
+            .style(theme::badge_style(p.accent_soft, p.accent)),
+        );
+    }
+    meta_row = meta_row.push(status_badge);
+
+    // ── Quota Gauges Row ─────────────────────────────────────────────────
+    let mut gauges_row = row![].spacing(16);
+    for g in &acct.gauges {
+        gauges_row = gauges_row.push(gauge_widget(mode, g));
+    }
+
+    // ── Action Buttons Row ───────────────────────────────────────────────
+    let use_btn: Element<'a, Message> = if acct.is_manual {
+        button(text("자동으로").size(12))
+            .padding([5, 10])
+            .style(theme::btn_secondary(mode))
+            .on_press_maybe((!busy && server_running).then_some(Message::UseAuto))
+            .into()
+    } else {
+        button(text("바로 쓰기").size(12))
+            .padding([5, 10])
+            .style(theme::btn_primary(mode))
+            .on_press_maybe(
+                (!busy && server_running && acct.enabled && acct.usable)
+                    .then(|| Message::UseAccount(acct.n, acct.name.clone())),
+            )
+            .into()
+    };
+
+    let toggle_btn = button(text(if acct.enabled { "끄기" } else { "켜기" }).size(12))
+        .padding([5, 10])
+        .style(theme::btn_secondary(mode))
+        .on_press_maybe(
+            (!busy).then(|| Message::ToggleAccountEnabled(acct.n, acct.name.clone(), !acct.enabled)),
+        );
+
+    let up_btn = button(text("▲").size(12))
+        .padding([5, 9])
+        .style(theme::btn_secondary(mode))
+        .on_press_maybe((!busy).then(|| Message::MovePriorityUp(acct.n, acct.name.clone())));
+
+    let down_btn = button(text("▼").size(12))
+        .padding([5, 9])
+        .style(theme::btn_secondary(mode))
+        .on_press_maybe((!busy).then(|| Message::MovePriorityDown(acct.n, acct.name.clone())));
+
+    let mut actions = row![use_btn, toggle_btn, up_btn, down_btn]
+        .spacing(6)
+        .align_y(Alignment::Center);
+
+    if acct.priority.is_some() {
+        actions = actions.push(
+            button(text("순위 해제").size(12))
+                .padding([5, 10])
+                .style(theme::btn_secondary(mode))
+                .on_press_maybe((!busy).then(|| Message::ClearPriority(acct.n, acct.name.clone()))),
+        );
+    }
+
+    actions = actions.push(space::horizontal());
+
+    if acct.can_reauth {
+        actions = actions.push(
+            button(text("재인증").size(12))
+                .padding([5, 10])
+                .style(theme::btn_secondary(mode))
+                .on_press_maybe((!busy).then(|| Message::OpenReauthModal(acct.name.clone()))),
+        );
+    }
+
+    actions = actions.push(
+        button(text("제거").size(12))
+            .padding([5, 10])
+            .style(theme::btn_danger(mode))
+            .on_press_maybe(
+                (!busy).then(|| Message::RequestRemoveAccount(acct.n, acct.name.clone())),
+            ),
+    );
+
+    let mut body = column![meta_row].spacing(12);
+    if !acct.gauges.is_empty() {
+        body = body.push(gauges_row);
+    }
+    if let Some(ref err) = acct.error_message {
+        body = body.push(
+            container(text(format!("오류: {err}")).size(12).color(p.danger))
+                .width(Length::Fill)
+                .padding([6, 10])
+                .style(theme::badge_style(p.danger_soft, p.danger)),
+        );
+    }
+    body = body.push(actions);
+
+    container(body)
+        .width(Length::Fill)
+        .padding(16)
+        .style(theme::account_card_style(mode, acct.is_active || acct.is_manual))
+        .into()
+}
+
+fn gauge_widget<'a>(mode: AppThemeMode, g: &'a GaugeVm) -> Element<'a, Message> {
+    let p = theme::palette(mode);
+    match g.percent {
+        Some(pct) => {
+            let color = theme::gauge_color(mode, pct);
+            let bar = progress_bar(0.0..=100.0, pct)
+                .length(Length::Fill)
+                .girth(8)
+                .style(theme::gauge_bar_style(mode, pct));
+
+            let mut col = column![
+                row![
+                    text(&g.label).size(12).color(p.text_muted),
+                    space::horizontal(),
+                    text(format!("{pct:.0}%")).size(12).color(color),
+                ]
+                .align_y(Alignment::Center),
+                bar,
+            ]
+            .spacing(5)
+            .width(Length::Fill);
+
+            if !g.reset_text.is_empty() {
+                col = col.push(text(&g.reset_text).size(11).color(p.text_dim));
+            }
+            col.into()
+        }
+        None => {
+            let note = g.note.as_deref().unwrap_or("데이터 없음");
+            column![
+                row![
+                    text(&g.label).size(12).color(p.text_muted),
+                    space::horizontal(),
+                    text(note).size(11).color(p.text_dim),
+                ]
+                .align_y(Alignment::Center),
+                progress_bar(0.0..=100.0, 0.0)
+                    .length(Length::Fill)
+                    .girth(6)
+                    .style(theme::gauge_bar_style(mode, 0.0)),
+            ]
+            .spacing(5)
+            .width(Length::Fill)
+            .into()
+        }
+    }
+}
