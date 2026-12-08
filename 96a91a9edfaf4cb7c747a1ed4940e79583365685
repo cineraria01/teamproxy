@@ -1,0 +1,9 @@
+Lane: tp-agy-client-key-fix
+Coord: t160p
+Worked-on: mini-m6-2 claude-opus-5-5/high
+Audit: 1 pass 높음 0 중간 0 낮음 2
+Merged-by: mini-m6-4
+Verified-on: mini-m6-3 (추측)
+Bounced: 1 착지 실패(종료 1), 직접 검증(추측 준비 실패)
+PR: #88
+Landed: 2026-12-08T10:34:47Z
