@@ -928,3 +928,55 @@ async fn non_anthropic_byok_preserves_body_bytes_without_claude_marker() {
     proxy.shutdown(Duration::from_secs(2)).await;
     up_handle.abort();
 }
+
+#[tokio::test]
+async fn agy_reload_measures_quota_with_token_refreshed_in_same_pass() {
+    let (up_port, captured, up_handle) = spawn_fake_upstream(|req| {
+        let (status, body) = if req.path == "/token" {
+            (StatusCode::OK, r#"{"access_token":"agy-new","expires_in":3600}"#)
+        } else if req.auth.as_deref() == Some("Bearer agy-new") {
+            (StatusCode::OK, r#"{"groups":[]}"#)
+        } else {
+            (StatusCode::UNAUTHORIZED, r#"{"error":"stale token"}"#)
+        };
+        Response::builder()
+            .status(status)
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from(body)))
+            .unwrap()
+    })
+    .await;
+
+    let mut cfg = TeamProxyConfig::create_default(PoolKind::Agy);
+    cfg.proxy.port = 0;
+    cfg.agy_upstream = Some(format!("http://127.0.0.1:{up_port}"));
+    cfg.agy_token_url = Some(format!("http://127.0.0.1:{up_port}/token"));
+    cfg.agy_oauth_client_id = Some("cid".to_string());
+    cfg.agy_oauth_client_secret = Some("csec".to_string());
+    cfg.accounts = vec![AccountConfig {
+        name: "agy-1".to_string(),
+        account_type: "oauth".to_string(),
+        provider: Some("agy".to_string()),
+        access_token: Some("agy-old".to_string()),
+        refresh_token: Some("agy-rt".to_string()),
+        expires_at: Some(1_000),
+        enabled: Some(true),
+        ..Default::default()
+    }];
+
+    let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+    let res: Value = client
+        .post(format!("http://127.0.0.1:{}/teamproxy/reload", proxy.port))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(res["measured"], 1, "reload result: {res}");
+    assert!(captured.lock().unwrap().iter().all(|r| r.auth.as_deref() != Some("Bearer agy-old")));
+
+    proxy.shutdown(Duration::from_secs(2)).await;
+    up_handle.abort();
+}

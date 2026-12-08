@@ -187,6 +187,16 @@ impl WarmupController {
         }
     }
 
+    /// Refresh the OAuth token if due, then return the account's live credential (the snapshot taken before may be stale).
+    async fn fresh_credential(&self, account_id: u64, snapshot: &str) -> String {
+        let _ = self.am.ensure_token_fresh(account_id, false).await;
+        self.am
+            .list_all_accounts()
+            .into_iter()
+            .find(|a| a.id == account_id)
+            .map_or_else(|| snapshot.to_string(), |a| a.credential)
+    }
+
     /// Force-refresh quota across every eligible account (invoked by `POST /teamclaude/reload` / `/teamproxy/reload`).
     pub async fn refresh_quota_all(&self) -> Value {
         let targets = self.am.list_all_accounts();
@@ -196,14 +206,7 @@ impl WarmupController {
         match self.provider {
             PoolKind::Codex => {
                 for acct in &targets {
-                    let _ = self.am.ensure_token_fresh(acct.id, false).await;
-                    let latest_token = self
-                        .am
-                        .list_all_accounts()
-                        .into_iter()
-                        .find(|a| a.id == acct.id)
-                        .map(|a| a.credential)
-                        .unwrap_or_else(|| acct.credential.clone());
+                    let latest_token = self.fresh_credential(acct.id, &acct.credential).await;
                     match fetch_codex_usage(
                         &latest_token,
                         acct.account_id.as_deref(),
@@ -252,9 +255,9 @@ impl WarmupController {
             PoolKind::Agy => {
                 let ua = self.inner.lock().unwrap().latest_agy_ua.clone();
                 for acct in &targets {
-                    let _ = self.am.ensure_token_fresh(acct.id, false).await;
+                    let token = self.fresh_credential(acct.id, &acct.credential).await;
                     match fetch_agy_quota_summary(
-                        &acct.credential,
+                        &token,
                         &self.upstream,
                         ua.as_deref(),
                         acct.project_id.as_deref(),
@@ -343,8 +346,8 @@ impl WarmupController {
                     });
                 }
                 for acct in &targets {
-                    let _ = self.am.ensure_token_fresh(acct.id, false).await;
-                    if self.probe_anthropic_account(acct.id, &acct.account_type, &acct.credential, tpl.as_ref()).await {
+                    let token = self.fresh_credential(acct.id, &acct.credential).await;
+                    if self.probe_anthropic_account(acct.id, &acct.account_type, &token, tpl.as_ref()).await {
                         measured += 1;
                     } else {
                         unmeasured.push(json!({ "name": acct.name, "reason": "probe_no_headers" }));

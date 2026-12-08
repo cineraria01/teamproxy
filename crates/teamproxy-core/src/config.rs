@@ -453,9 +453,10 @@ pub struct TeamProxyConfig {
     pub agy_token_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agy_auth_url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    // Canonical key spelling is the Node-era `agyOAuth…`; `load_config` adopts the Rust 2.0.0~2.0.4 `agyOauth…` spelling.
+    #[serde(rename = "agyOAuthClientId", default, skip_serializing_if = "Option::is_none")]
     pub agy_oauth_client_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "agyOAuthClientSecret", default, skip_serializing_if = "Option::is_none")]
     pub agy_oauth_client_secret: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agy_usage_active_ms: Option<u64>,
@@ -614,7 +615,15 @@ pub fn parse_json_text<T: for<'de> Deserialize<'de>>(text: &str) -> Result<T> {
 /// Load a config file if present, returning `Ok(None)` on ENOENT.
 pub fn load_config(path: &Path) -> Result<Option<TeamProxyConfig>> {
     match fs::read_to_string(path) {
-        Ok(text) => Ok(Some(parse_json_text(&text)?)),
+        Ok(text) => {
+            let mut cfg: TeamProxyConfig = parse_json_text(&text)?;
+            // Not a serde alias: configs holding both spellings would fail with "duplicate field".
+            let legacy = |key: &str| cfg.extra.get(key).and_then(Value::as_str).map(str::to_string);
+            let (id, secret) = (legacy("agyOauthClientId"), legacy("agyOauthClientSecret"));
+            cfg.agy_oauth_client_id = cfg.agy_oauth_client_id.or(id);
+            cfg.agy_oauth_client_secret = cfg.agy_oauth_client_secret.or(secret);
+            Ok(Some(cfg))
+        }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err.into()),
     }
@@ -1022,6 +1031,41 @@ mod tests {
         let reparsed: TeamProxyConfig = parse_json_text(&serialized).unwrap();
         assert_eq!(reparsed.extra.get("customLegacyField").unwrap()["keep"], true);
         assert_eq!(reparsed.accounts[0].extra.get("extraFlag").unwrap(), 42);
+    }
+
+    #[test]
+    fn agy_oauth_client_keys_load_node_and_rust_spellings() {
+        let dir = tempfile::tempdir().unwrap();
+        let load = |name: &str, body: &str| {
+            let p = dir.path().join(name);
+            fs::write(&p, body).unwrap();
+            load_config(&p).unwrap().unwrap()
+        };
+        // (a) Node spelling only.
+        let a = load("a.json", r#"{"agyOAuthClientId":"node-id","agyOAuthClientSecret":"node-sec"}"#);
+        assert_eq!(a.agy_oauth_client_id.as_deref(), Some("node-id"));
+        assert_eq!(a.agy_oauth_client_secret.as_deref(), Some("node-sec"));
+        // (b) Rust 2.0.0~2.0.4 spelling only.
+        let b = load("b.json", r#"{"agyOauthClientId":"rs-id","agyOauthClientSecret":"rs-sec"}"#);
+        assert_eq!(b.agy_oauth_client_id.as_deref(), Some("rs-id"));
+        assert_eq!(b.agy_oauth_client_secret.as_deref(), Some("rs-sec"));
+        // (c) Both: no duplicate-field error, Node spelling wins, other key kept losslessly.
+        let c = load(
+            "c.json",
+            r#"{"agyOAuthClientId":"node-id","agyOauthClientId":"rs-id","agyOAuthClientSecret":"node-sec","agyOauthClientSecret":"rs-sec"}"#,
+        );
+        assert_eq!(c.agy_oauth_client_id.as_deref(), Some("node-id"));
+        assert_eq!(c.agy_oauth_client_secret.as_deref(), Some("node-sec"));
+        assert_eq!(c.extra.get("agyOauthClientId").unwrap(), "rs-id");
+        // (d) Save + reload keeps the value under the canonical Node key.
+        let p = dir.path().join("d.json");
+        save_config_atomic(&p, &b).unwrap();
+        let raw: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(raw["agyOAuthClientId"], "rs-id");
+        assert_eq!(raw["agyOAuthClientSecret"], "rs-sec");
+        let d = load_config(&p).unwrap().unwrap();
+        assert_eq!(d.agy_oauth_client_id.as_deref(), Some("rs-id"));
+        assert_eq!(d.agy_oauth_client_secret.as_deref(), Some("rs-sec"));
     }
 
     #[test]
