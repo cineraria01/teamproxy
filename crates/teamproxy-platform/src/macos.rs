@@ -663,3 +663,144 @@ pub(crate) fn register_app_reopen_handler(callback: std::sync::Arc<dyn Fn() + Se
         let _: () = msg_send![retained, release];
     }
 }
+
+pub(crate) enum SingleInstanceOutcome {
+    Primary(SingleInstanceGuard),
+    Secondary { notified: bool },
+}
+
+pub(crate) struct SingleInstanceGuard {
+    _lock_file: fs::File,
+    sock_path: PathBuf,
+    shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    slot: std::sync::Arc<crate::ActivationSlot>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl SingleInstanceGuard {
+    pub(crate) fn set_activation_handler(&self, handler: std::sync::Arc<dyn Fn() + Send + Sync>) {
+        self.slot.set_handler(handler);
+    }
+}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        self.shutdown
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = std::os::unix::net::UnixStream::connect(&self.sock_path);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+        let _ = fs::remove_file(&self.sock_path);
+    }
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn single_instance_socket_path(dir: &Path, app_name: &str) -> PathBuf {
+    let direct = dir.join(format!("{app_name}.sock"));
+    if direct.as_os_str().len() <= 92 {
+        return direct;
+    }
+    let h = fnv1a_64(dir.to_string_lossy().as_bytes());
+    std::env::temp_dir().join(format!("{app_name}-{h:016x}.sock"))
+}
+
+pub(crate) fn acquire_single_instance(
+    dir: &Path,
+    app_name: &str,
+    notify_existing: bool,
+) -> Result<SingleInstanceOutcome> {
+    use std::io::Read;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    fs::create_dir_all(dir)?;
+    let lock_path = dir.join(format!("{app_name}.lock"));
+    let lock_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)
+        .with_context(|| format!("failed to open single-instance lock {}", lock_path.display()))?;
+    let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
+
+    let sock_path = single_instance_socket_path(dir, app_name);
+    match lock_file.try_lock() {
+        Ok(()) => {
+            if sock_path.exists() {
+                let _ = fs::remove_file(&sock_path);
+            }
+            let listener = UnixListener::bind(&sock_path).with_context(|| {
+                format!(
+                    "failed to bind single-instance socket {}",
+                    sock_path.display()
+                )
+            })?;
+            let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
+
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let slot = Arc::new(crate::ActivationSlot::new());
+            let shutdown_bg = Arc::clone(&shutdown);
+            let slot_bg = Arc::clone(&slot);
+            let handle = thread::Builder::new()
+                .name(format!("{app_name}-single-instance"))
+                .spawn(move || {
+                    for conn in listener.incoming() {
+                        if shutdown_bg.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        if let Ok(mut stream) = conn {
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                            let mut buf = [0u8; 32];
+                            if let Ok(n) = stream.read(&mut buf) {
+                                if buf[..n].starts_with(b"SHOW") {
+                                    slot_bg.trigger();
+                                }
+                            }
+                        }
+                    }
+                })
+                .ok();
+
+            Ok(SingleInstanceOutcome::Primary(SingleInstanceGuard {
+                _lock_file: lock_file,
+                sock_path,
+                shutdown,
+                slot,
+                thread: handle,
+            }))
+        }
+        Err(fs::TryLockError::WouldBlock) => {
+            if !notify_existing {
+                return Ok(SingleInstanceOutcome::Secondary { notified: false });
+            }
+            let mut notified = false;
+            for _ in 0..10 {
+                if let Ok(mut stream) = UnixStream::connect(&sock_path) {
+                    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+                    if stream.write_all(b"SHOW\n").is_ok() {
+                        let _ = stream.flush();
+                        notified = true;
+                    }
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            Ok(SingleInstanceOutcome::Secondary { notified })
+        }
+        Err(fs::TryLockError::Error(err)) => Err(err.into()),
+    }
+}

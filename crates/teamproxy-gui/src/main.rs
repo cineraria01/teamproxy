@@ -49,6 +49,23 @@ pub fn main() -> iced::Result {
 
     let start_minimized = std::env::args().any(|a| a == "--minimized");
 
+    // Enforce OS-kernel single-instance guard before creating any window or system tray.
+    // A duplicate launch sends a local IPC activation signal to restore the existing window
+    // (unless `--minimized` autostart) and exits cleanly.
+    let instance_guard = match teamproxy_platform::acquire_gui_single_instance(
+        "teamproxy-gui",
+        !start_minimized,
+    ) {
+        Ok(teamproxy_platform::SingleInstanceAcquisition::Primary(guard)) => {
+            Some(std::sync::Arc::new(guard))
+        }
+        Ok(teamproxy_platform::SingleInstanceAcquisition::Secondary { .. }) => return Ok(()),
+        Err(err) => {
+            eprintln!("[teamproxy-gui] 단일 인스턴스 잠금 초기화 경고: {err}");
+            None
+        }
+    };
+
     let cjk_font = teamproxy_platform::find_system_cjk_font();
     let default_font = cjk_font
         .as_ref()
@@ -57,7 +74,7 @@ pub fn main() -> iced::Result {
     let font_bytes = cjk_font.map(|f| f.bytes);
 
     iced::application(
-        move || AppState::boot(font_bytes.clone(), start_minimized),
+        move || AppState::boot(font_bytes.clone(), start_minimized, instance_guard.clone()),
         AppState::update,
         views::view,
     )

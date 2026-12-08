@@ -234,6 +234,7 @@ pub struct AppState {
     pub window_hidden: bool,
     pub tray: Option<SystemTrayHandle>,
     pub tray_initialized: bool,
+    pub instance_guard: Option<Arc<teamproxy_platform::SingleInstanceGuard>>,
     pub add_modal: Option<AddAccountModalState>,
     pub confirm_modal: Option<ConfirmAction>,
     pub active_login_handle: Option<TaskHandle>,
@@ -275,6 +276,7 @@ impl AppState {
             window_hidden: false,
             tray: None,
             tray_initialized: false,
+            instance_guard: None,
             add_modal: None,
             confirm_modal: None,
             active_login_handle: None,
@@ -282,11 +284,16 @@ impl AppState {
         }
     }
 
-    pub fn boot(cjk_font_bytes: Option<Vec<u8>>, start_minimized: bool) -> (Self, Task<Message>) {
+    pub fn boot(
+        cjk_font_bytes: Option<Vec<u8>>,
+        start_minimized: bool,
+        instance_guard: Option<Arc<teamproxy_platform::SingleInstanceGuard>>,
+    ) -> (Self, Task<Message>) {
         let mut state = Self::initial();
         let prefs = backend::load_gui_preferences();
         state.always_on = prefs.always_on || start_minimized;
         state.start_minimized = start_minimized;
+        state.instance_guard = instance_guard;
         let pool = state.selected_pool;
         let fetch_task = Task::perform(backend::fetch_dashboard_snapshot(pool), |s| {
             Message::SnapshotLoaded(Box::new(s))
@@ -432,7 +439,8 @@ impl AppState {
                 let mut tasks = Vec::new();
                 if !self.tray_initialized {
                     self.tray_initialized = true;
-                    let (handle, rx) = tray::init_system_tray(self.always_on);
+                    let (handle, rx) =
+                        tray::init_system_tray(self.always_on, self.instance_guard.as_deref());
                     self.tray = handle;
                     let stream = futures_util::stream::unfold(rx, |mut rx| async move {
                         rx.recv().await.map(|cmd| (cmd, rx))

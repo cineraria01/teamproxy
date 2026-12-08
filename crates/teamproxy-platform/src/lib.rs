@@ -244,6 +244,100 @@ pub fn register_app_reopen_handler(callback: std::sync::Arc<dyn Fn() + Send + Sy
     imp::register_app_reopen_handler(callback);
 }
 
+/// Result of acquiring the per-user GUI single-instance OS kernel lock.
+pub enum SingleInstanceAcquisition {
+    /// This process acquired the kernel lock and is the primary GUI instance.
+    /// Hold [`SingleInstanceGuard`] for the lifetime of the app; dropping it
+    /// stops the activation listener and releases the kernel lock.
+    Primary(SingleInstanceGuard),
+    /// Another GUI instance already holds the kernel lock.
+    /// `notified` is `true` when an activation signal was delivered to bring
+    /// the existing window to the foreground.
+    Secondary { notified: bool },
+}
+
+/// Platform-neutral activation callback slot shared by OS single-instance listeners.
+pub(crate) struct ActivationSlot {
+    handler: std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>,
+    pending: std::sync::atomic::AtomicBool,
+}
+
+impl ActivationSlot {
+    pub(crate) fn new() -> Self {
+        Self {
+            handler: std::sync::Mutex::new(None),
+            pending: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn trigger(&self) {
+        let cb = {
+            let guard = self.handler.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref cb) = *guard {
+                Some(std::sync::Arc::clone(cb))
+            } else {
+                self.pending.store(true, std::sync::atomic::Ordering::SeqCst);
+                None
+            }
+        };
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+
+    pub(crate) fn set_handler(&self, cb: std::sync::Arc<dyn Fn() + Send + Sync>) {
+        let replay = {
+            let mut guard = self.handler.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(std::sync::Arc::clone(&cb));
+            self.pending.swap(false, std::sync::atomic::Ordering::SeqCst)
+        };
+        if replay {
+            cb();
+        }
+    }
+}
+
+/// Live OS kernel lock and local IPC listener guard for the primary GUI instance.
+pub struct SingleInstanceGuard(imp::SingleInstanceGuard);
+
+impl SingleInstanceGuard {
+    /// Register the callback invoked whenever a secondary launch asks to show/focus
+    /// the existing GUI window. Any activation received before registration replays immediately.
+    pub fn set_activation_handler(&self, handler: std::sync::Arc<dyn Fn() + Send + Sync>) {
+        self.0.set_activation_handler(handler);
+    }
+}
+
+/// Acquire the per-user GUI single-instance OS kernel lock under `default_config_dir()`.
+///
+/// If another instance already holds the lock:
+/// - `notify_existing = true`: sends an activation signal over local IPC so the running
+///   instance restores/focuses its window, then returns `Secondary { notified }`.
+/// - `notify_existing = false` (e.g. `--minimized` login autostart): returns
+///   `Secondary { notified: false }` quietly without disturbing the running instance.
+pub fn acquire_gui_single_instance(
+    app_name: &str,
+    notify_existing: bool,
+) -> Result<SingleInstanceAcquisition> {
+    acquire_single_instance_in(&default_config_dir(), app_name, notify_existing)
+}
+
+/// Acquire a single-instance OS kernel lock rooted at an explicit directory (primarily for tests).
+pub fn acquire_single_instance_in(
+    dir: &Path,
+    app_name: &str,
+    notify_existing: bool,
+) -> Result<SingleInstanceAcquisition> {
+    match imp::acquire_single_instance(dir, app_name, notify_existing)? {
+        imp::SingleInstanceOutcome::Primary(guard) => {
+            Ok(SingleInstanceAcquisition::Primary(SingleInstanceGuard(guard)))
+        }
+        imp::SingleInstanceOutcome::Secondary { notified } => {
+            Ok(SingleInstanceAcquisition::Secondary { notified })
+        }
+    }
+}
+
 /// Platform-neutral process signal classification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProcessSignal {
@@ -310,5 +404,118 @@ mod tests {
             assert!(!f.bytes.is_empty());
             assert!(f.path.exists());
         }
+    }
+
+    fn unique_test_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "tp-si-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn single_instance_blocks_second_and_notifies_primary() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let dir = unique_test_dir("notify");
+        let primary = match acquire_single_instance_in(&dir, "tp-test-gui", true).unwrap() {
+            SingleInstanceAcquisition::Primary(g) => g,
+            SingleInstanceAcquisition::Secondary { .. } => panic!("expected primary"),
+        };
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_cb = Arc::clone(&hits);
+        primary.set_activation_handler(Arc::new(move || {
+            hits_cb.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        // Secondary launch with notify_existing=true must fail to become primary and notify primary.
+        match acquire_single_instance_in(&dir, "tp-test-gui", true).unwrap() {
+            SingleInstanceAcquisition::Primary(_) => panic!("duplicate launch must be blocked"),
+            SingleInstanceAcquisition::Secondary { notified } => assert!(notified),
+        }
+
+        // Wait briefly for the listener thread to dispatch callback.
+        for _ in 0..40 {
+            if hits.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Secondary launch with notify_existing=false (--minimized) must NOT trigger activation.
+        match acquire_single_instance_in(&dir, "tp-test-gui", false).unwrap() {
+            SingleInstanceAcquisition::Primary(_) => panic!("minimized duplicate must be blocked"),
+            SingleInstanceAcquisition::Secondary { notified } => assert!(!notified),
+        }
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Dropping primary releases kernel lock so a fresh launch becomes primary again.
+        drop(primary);
+        match acquire_single_instance_in(&dir, "tp-test-gui", true).unwrap() {
+            SingleInstanceAcquisition::Primary(g2) => drop(g2),
+            SingleInstanceAcquisition::Secondary { .. } => {
+                panic!("lock must be released after primary exits")
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_instance_replays_early_activation_when_handler_registered() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let dir = unique_test_dir("early");
+        let primary = match acquire_single_instance_in(&dir, "tp-test-early", true).unwrap() {
+            SingleInstanceAcquisition::Primary(g) => g,
+            SingleInstanceAcquisition::Secondary { .. } => panic!("expected primary"),
+        };
+
+        // Secondary fires BEFORE primary calls set_activation_handler.
+        match acquire_single_instance_in(&dir, "tp-test-early", true).unwrap() {
+            SingleInstanceAcquisition::Secondary { notified } => assert!(notified),
+            SingleInstanceAcquisition::Primary(_) => panic!("duplicate must be blocked"),
+        }
+        std::thread::sleep(std::time::Duration::from_millis(80));
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_cb = Arc::clone(&hits);
+        primary.set_activation_handler(Arc::new(move || {
+            hits_cb.fetch_add(1, Ordering::SeqCst);
+        }));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        drop(primary);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_instance_recovers_after_stale_files_left_behind() {
+        let dir = unique_test_dir("stale");
+        // Simulate leftover lock + stale socket/ipc files after a hard crash (no live lock holder).
+        std::fs::write(dir.join("tp-test-stale.lock"), b"stale").unwrap();
+        std::fs::write(dir.join("tp-test-stale.sock"), b"stale").unwrap();
+        std::fs::write(dir.join("tp-test-stale.ipc"), b"12345 stale").unwrap();
+
+        let primary = match acquire_single_instance_in(&dir, "tp-test-stale", true).unwrap() {
+            SingleInstanceAcquisition::Primary(g) => g,
+            SingleInstanceAcquisition::Secondary { .. } => {
+                panic!("stale files without live kernel lock must not block primary")
+            }
+        };
+        drop(primary);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

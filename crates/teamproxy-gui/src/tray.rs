@@ -52,11 +52,12 @@ fn always_on_menu_label(always_on: bool) -> &'static str {
     }
 }
 
-/// Initialize the OS system tray icon + menu and OS reopen hook (e.g. macOS Dock click)
-/// on the main thread. Always returns the command channel so Dock/reopen events work
-/// even if a tray icon cannot be created on headless environments.
+/// Initialize the OS system tray icon + menu, OS reopen hook (e.g. macOS Dock click),
+/// and single-instance local IPC activation handler on the main thread. Always returns
+/// the command channel so Dock/IPC reopen events work even if no tray exists.
 pub fn init_system_tray(
     always_on: bool,
+    instance_guard: Option<&teamproxy_platform::SingleInstanceGuard>,
 ) -> (Option<SystemTrayHandle>, mpsc::UnboundedReceiver<TrayCommand>) {
     let (tx, rx) = mpsc::unbounded_channel::<TrayCommand>();
 
@@ -64,6 +65,13 @@ pub fn init_system_tray(
     teamproxy_platform::register_app_reopen_handler(std::sync::Arc::new(move || {
         let _ = tx_reopen.send(TrayCommand::OpenDashboard);
     }));
+
+    if let Some(guard) = instance_guard {
+        let tx_ipc = tx.clone();
+        guard.set_activation_handler(std::sync::Arc::new(move || {
+            let _ = tx_ipc.send(TrayCommand::OpenDashboard);
+        }));
+    }
 
     let Some((rgba, w, h)) = decode_png_rgba(TRAY_ICON_PNG) else {
         return (None, rx);

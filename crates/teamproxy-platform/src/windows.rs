@@ -626,3 +626,151 @@ impl SignalWatcher {
 pub(crate) fn activate_current_app() {}
 
 pub(crate) fn register_app_reopen_handler(_callback: std::sync::Arc<dyn Fn() + Send + Sync>) {}
+
+pub(crate) enum SingleInstanceOutcome {
+    Primary(SingleInstanceGuard),
+    Secondary { notified: bool },
+}
+
+pub(crate) struct SingleInstanceGuard {
+    _lock_file: fs::File,
+    ipc_path: PathBuf,
+    port: u16,
+    shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    slot: std::sync::Arc<crate::ActivationSlot>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl SingleInstanceGuard {
+    pub(crate) fn set_activation_handler(&self, handler: std::sync::Arc<dyn Fn() + Send + Sync>) {
+        self.slot.set_handler(handler);
+    }
+}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        self.shutdown
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = std::net::TcpStream::connect(("127.0.0.1", self.port));
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+        let _ = fs::remove_file(&self.ipc_path);
+    }
+}
+
+fn generate_ipc_token() -> String {
+    use rand::RngCore;
+    let mut raw = [0u8; 32];
+    rand::rng().fill_bytes(&mut raw);
+    let mut out = String::with_capacity(64);
+    for b in raw {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+pub(crate) fn acquire_single_instance(
+    dir: &Path,
+    app_name: &str,
+    notify_existing: bool,
+) -> Result<SingleInstanceOutcome> {
+    use std::io::Read;
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    use subtle::ConstantTimeEq;
+
+    fs::create_dir_all(dir)?;
+    let lock_path = dir.join(format!("{app_name}.lock"));
+    let ipc_path = dir.join(format!("{app_name}.ipc"));
+    let lock_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .with_context(|| format!("failed to open single-instance lock {}", lock_path.display()))?;
+
+    match lock_file.try_lock() {
+        Ok(()) => {
+            let listener = TcpListener::bind(("127.0.0.1", 0))
+                .context("failed to bind local single-instance IPC listener")?;
+            let port = listener.local_addr()?.port();
+            let token = generate_ipc_token();
+            let descriptor = format!("{port} {token}\n");
+            write_atomic_file(&ipc_path, descriptor.as_bytes(), true)?;
+
+            let expected = format!("SHOW {token}");
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let slot = Arc::new(crate::ActivationSlot::new());
+            let shutdown_bg = Arc::clone(&shutdown);
+            let slot_bg = Arc::clone(&slot);
+            let handle = thread::Builder::new()
+                .name(format!("{app_name}-single-instance"))
+                .spawn(move || {
+                    for conn in listener.incoming() {
+                        if shutdown_bg.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        if let Ok(mut stream) = conn {
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                            let mut buf = [0u8; 160];
+                            if let Ok(n) = stream.read(&mut buf) {
+                                let line = String::from_utf8_lossy(&buf[..n]);
+                                let trimmed = line.trim();
+                                if trimmed.len() == expected.len()
+                                    && bool::from(trimmed.as_bytes().ct_eq(expected.as_bytes()))
+                                {
+                                    slot_bg.trigger();
+                                }
+                            }
+                        }
+                    }
+                })
+                .ok();
+
+            Ok(SingleInstanceOutcome::Primary(SingleInstanceGuard {
+                _lock_file: lock_file,
+                ipc_path,
+                port,
+                shutdown,
+                slot,
+                thread: handle,
+            }))
+        }
+        Err(fs::TryLockError::WouldBlock) => {
+            if !notify_existing {
+                return Ok(SingleInstanceOutcome::Secondary { notified: false });
+            }
+            let mut notified = false;
+            for _ in 0..10 {
+                if let Ok(text) = fs::read_to_string(&ipc_path) {
+                    let mut parts = text.split_whitespace();
+                    if let (Some(port_str), Some(token)) = (parts.next(), parts.next()) {
+                        if let Ok(port) = port_str.parse::<u16>() {
+                            if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) {
+                                let _ =
+                                    stream.set_write_timeout(Some(Duration::from_millis(500)));
+                                if stream
+                                    .write_all(format!("SHOW {token}\n").as_bytes())
+                                    .is_ok()
+                                {
+                                    let _ = stream.flush();
+                                    notified = true;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            Ok(SingleInstanceOutcome::Secondary { notified })
+        }
+        Err(fs::TryLockError::Error(err)) => Err(err.into()),
+    }
+}
