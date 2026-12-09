@@ -1,0 +1,9 @@
+Lane: teamproxy-agy-usability-fix
+Coord: t147r
+Worked-on: mini-m6-2 unknown/unknown
+Audit: 2 pass 높음 0 중간 1 낮음 0
+Merged-by: mini-m6-4
+Verified-on: mini-m6-2 (추측)
+Bounced: 0
+PR: #92
+Landed: 2026-12-09T08:40:36Z
