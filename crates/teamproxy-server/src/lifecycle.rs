@@ -241,7 +241,7 @@ impl LifecycleOps for SystemOps {
         launch: &ServerLaunch,
     ) -> anyhow::Result<Box<dyn SpawnedServer>> {
         // Daemon logs may carry account e-mails: private dir (0700) + private file (0600).
-        let log = teamproxy_platform::default_log_dir().join(format!("{}.log", pool.pool_key()));
+        let log = server_log_path(pool);
         let out = teamproxy_platform::open_private_log_file(&log)?;
         let err = out.try_clone()?;
         let mut cmd = Command::new(&launch.cli_bin);
@@ -270,6 +270,12 @@ where
     tokio::task::spawn_blocking(move || f(ops.as_ref()))
         .await
         .map_err(|e| os_err("수명주기 작업 오류", e))
+}
+
+/// The log file a pool's local server writes to — the one path the background daemon, the OS
+/// service definition and the CLI/GUI share (`<log dir>/<pool>.log`).
+pub fn server_log_path(pool: PoolKind) -> PathBuf {
+    teamproxy_platform::default_log_dir().join(format!("{}.log", pool.pool_key()))
 }
 
 // ── Probe ────────────────────────────────────────────────────────────────

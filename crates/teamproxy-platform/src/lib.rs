@@ -1026,6 +1026,69 @@ pub fn remove_multicall_link(bin_dir: &Path, alias_name: &str) -> Result<bool> {
     imp::remove_multicall_link(bin_dir, alias_name)
 }
 
+/// The generic multicall command name `install` links next to the pool aliases.
+pub const SELF_LINK_NAME: &str = "teamproxy";
+
+/// What installing does with the `teamproxy` command in a bin directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelfLinkPlan {
+    /// Nothing there, or an old link/shim: (re)create it for the running binary.
+    Create,
+    /// The running binary already is the `teamproxy` command there (installed straight into the
+    /// bin directory): leave it.
+    AlreadyTarget,
+    /// A real `teamproxy` binary that is some other copy sits there: it is never replaced,
+    /// deleted or shadowed by a shim.
+    KeepExistingBinary,
+}
+
+/// The path of the `teamproxy` link/shim this OS creates in `bin_dir` (`teamproxy` symlink on
+/// Unix, `teamproxy.cmd` shim on Windows).
+pub fn self_link_path(bin_dir: &Path) -> PathBuf {
+    imp::multicall_link_path(bin_dir, SELF_LINK_NAME)
+}
+
+/// The path a real `teamproxy` executable would have in `bin_dir` (`teamproxy`, `teamproxy.exe`).
+pub fn self_binary_path(bin_dir: &Path) -> PathBuf {
+    bin_dir.join(format!("{SELF_LINK_NAME}{}", std::env::consts::EXE_SUFFIX))
+}
+
+/// Decide [`SelfLinkPlan`] for the running `exe` and `bin_dir` — the single rule the CLI
+/// `install` and the GUI installer share.
+pub fn plan_self_link(exe: &Path, bin_dir: &Path) -> SelfLinkPlan {
+    plan_self_link_at(exe, &self_binary_path(bin_dir), &self_link_path(bin_dir))
+}
+
+/// [`plan_self_link`] over explicit paths: `binary` is where a real executable would sit, `shim`
+/// where the link/shim goes (the same path on Unix).
+pub(crate) fn plan_self_link_at(exe: &Path, binary: &Path, shim: &Path) -> SelfLinkPlan {
+    if same_file(exe, binary) || same_file(exe, shim) {
+        return SelfLinkPlan::AlreadyTarget;
+    }
+    let real_file = |p: &Path| p.symlink_metadata().is_ok_and(|m| m.file_type().is_file());
+    // A real binary under the command name: Unix would replace it with the link, Windows would
+    // shadow it (or be shadowed) with a shim — never touch it.
+    if real_file(binary) {
+        return SelfLinkPlan::KeepExistingBinary;
+    }
+    SelfLinkPlan::Create
+}
+
+/// `uninstall` may remove the `teamproxy` command in `bin_dir` only when it is the link/shim an
+/// install created — never a real binary placed there. Nothing there → `false`.
+pub fn self_link_removable(bin_dir: &Path) -> bool {
+    self_link_removable_at(&self_binary_path(bin_dir), &self_link_path(bin_dir))
+}
+
+pub(crate) fn self_link_removable_at(binary: &Path, shim: &Path) -> bool {
+    match shim.symlink_metadata() {
+        Ok(m) if m.file_type().is_symlink() => true,
+        // A launcher shim with its own name (`teamproxy.cmd`) next to — not instead of — the binary.
+        Ok(m) => m.file_type().is_file() && shim != binary,
+        Err(_) => false,
+    }
+}
+
 /// Resolve a binary name against `PATH`: Unix requires an execute bit; Windows tries
 /// `.exe`, `.com`, `.cmd`, `.bat` before the bare name (an npm POSIX shim is not runnable there).
 pub fn resolve_binary_in_path(name: &str) -> Option<PathBuf> {
@@ -1955,6 +2018,58 @@ mod tests {
             dir.join("com.hyeongsu.teamclaude.plist.teamproxy-legacy-bak-1700000000-2")
         );
         assert!(!third.to_string_lossy().ends_with(".plist"));
+    }
+
+    #[test]
+    fn self_link_plan_unix_shape_keeps_a_real_binary_and_relinks_otherwise() {
+        let dir = unique_test_dir("self-link-unix");
+        let exe = dir.join("app").join("teamproxy");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"running").unwrap();
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let link = bin.join("teamproxy");
+        // Unix: the link and a real binary share one path.
+        assert_eq!(plan_self_link_at(&exe, &link, &link), SelfLinkPlan::Create);
+        assert!(!self_link_removable_at(&link, &link), "nothing there");
+        assert_eq!(plan_self_link_at(&exe, &exe, &exe), SelfLinkPlan::AlreadyTarget);
+        std::fs::write(&link, b"another copy").unwrap();
+        assert_eq!(plan_self_link_at(&exe, &link, &link), SelfLinkPlan::KeepExistingBinary);
+        assert!(!self_link_removable_at(&link, &link), "a real binary is never removable");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn self_link_plan_windows_shape_uses_the_cmd_shim_and_never_shadows_an_exe() {
+        let dir = unique_test_dir("self-link-win");
+        let exe = dir.join("app").join("teamproxy.exe");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"running").unwrap();
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let binary = bin.join("teamproxy.exe");
+        let shim = bin.join("teamproxy.cmd");
+        assert_eq!(plan_self_link_at(&exe, &binary, &shim), SelfLinkPlan::Create);
+        // An earlier shim is ours: rewritten on install, removable on uninstall.
+        std::fs::write(&shim, b"@echo off").unwrap();
+        assert_eq!(plan_self_link_at(&exe, &binary, &shim), SelfLinkPlan::Create);
+        assert!(self_link_removable_at(&binary, &shim));
+        // The running binary installed straight into bin: leave it.
+        assert_eq!(plan_self_link_at(&binary, &binary, &shim), SelfLinkPlan::AlreadyTarget);
+        // A separate real teamproxy.exe there: kept, never shadowed by a new shim.
+        std::fs::write(&binary, b"another copy").unwrap();
+        assert_eq!(plan_self_link_at(&exe, &binary, &shim), SelfLinkPlan::KeepExistingBinary);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn self_link_paths_follow_this_os_multicall_layout() {
+        let bin = Path::new("bin");
+        assert_eq!(self_link_path(bin), imp::multicall_link_path(bin, SELF_LINK_NAME));
+        assert_eq!(
+            self_binary_path(bin),
+            bin.join(format!("teamproxy{}", std::env::consts::EXE_SUFFIX))
+        );
     }
 
     #[test]

@@ -465,9 +465,14 @@ pub fn write_atomic_file(path: &Path, content: &[u8], secret_mode: bool) -> Resu
         .unwrap_or_else(|| anyhow!("atomic rename failed")))
 }
 
+/// Where `create_multicall_link` puts `alias_name` in `bin_dir`: a `<alias>.cmd` launcher shim.
+pub(crate) fn multicall_link_path(bin_dir: &Path, alias_name: &str) -> PathBuf {
+    bin_dir.join(format!("{alias_name}.cmd"))
+}
+
 pub fn create_multicall_link(target_bin: &Path, bin_dir: &Path, alias_name: &str) -> Result<PathBuf> {
     fs::create_dir_all(bin_dir)?;
-    let shim_path = bin_dir.join(format!("{alias_name}.cmd"));
+    let shim_path = multicall_link_path(bin_dir, alias_name);
     // Never overwrite the target itself with a shim that would call itself; other shims are rewritten.
     if crate::plan_multicall_link(target_bin, &shim_path)? == crate::ExistingLink::AlreadyTarget {
         return Ok(shim_path);
@@ -490,7 +495,7 @@ pub fn create_multicall_link(target_bin: &Path, bin_dir: &Path, alias_name: &str
 }
 
 pub fn remove_multicall_link(bin_dir: &Path, alias_name: &str) -> Result<bool> {
-    let shim_path = bin_dir.join(format!("{alias_name}.cmd"));
+    let shim_path = multicall_link_path(bin_dir, alias_name);
     if shim_path.exists() {
         fs::remove_file(&shim_path)?;
         return Ok(true);

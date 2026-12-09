@@ -598,9 +598,14 @@ pub fn write_atomic_file(path: &Path, content: &[u8], secret_mode: bool) -> Resu
     Ok(())
 }
 
+/// Where `create_multicall_link` puts `alias_name` in `bin_dir`: a symlink of that exact name.
+pub(crate) fn multicall_link_path(bin_dir: &Path, alias_name: &str) -> PathBuf {
+    bin_dir.join(alias_name)
+}
+
 pub fn create_multicall_link(target_bin: &Path, bin_dir: &Path, alias_name: &str) -> Result<PathBuf> {
     fs::create_dir_all(bin_dir)?;
-    let link_path = bin_dir.join(alias_name);
+    let link_path = multicall_link_path(bin_dir, alias_name);
     match crate::plan_multicall_link(target_bin, &link_path)? {
         crate::ExistingLink::AlreadyTarget => return Ok(link_path),
         crate::ExistingLink::Replace => fs::remove_file(&link_path)?,
@@ -617,7 +622,7 @@ fn is_executable_file(path: &Path) -> bool {
 }
 
 pub fn remove_multicall_link(bin_dir: &Path, alias_name: &str) -> Result<bool> {
-    let link_path = bin_dir.join(alias_name);
+    let link_path = multicall_link_path(bin_dir, alias_name);
     // Only the symlink `create_multicall_link` makes is ours: a real file of that name (another
     // install, the binary itself) is never deleted.
     if link_path.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
