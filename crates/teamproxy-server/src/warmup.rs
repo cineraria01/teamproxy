@@ -425,9 +425,15 @@ impl WarmupController {
             }
             PoolKind::Grok => {
                 let ver = self.inner.lock().unwrap().latest_grok_ver.clone();
-                for acct in &targets {
-                    match fetch_grok_user(&acct.credential, &self.upstream, ver.as_deref()).await {
-                        Ok(_) => measured += 1,
+                // Disabled and parked (error) accounts are not measured: their lookup would only fail.
+                let usable: HashSet<u64> = self.am.enabled_non_error_account_ids();
+                for acct in targets.iter().filter(|a| usable.contains(&a.id)) {
+                    let token = self.fresh_credential(acct.id, &acct.credential).await;
+                    match fetch_grok_user(&token, &self.upstream, ver.as_deref()).await {
+                        Ok(user) => {
+                            self.am.update_grok_user_meta(acct.id, &user);
+                            measured += 1;
+                        }
                         Err(e) => {
                             unmeasured.push(json!({ "name": acct.name, "reason": e.to_string() }));
                         }
@@ -764,6 +770,9 @@ impl WarmupController {
                     tokio::select! {
                         _ = startup_shut.changed() => {}
                         _ = tokio::time::sleep(Duration::from_millis(1500)) => {
+                            // Renew tokens that lapsed while the server was down first, so they
+                            // are persisted right after boot and the quota pass uses them.
+                            startup_self.am.refresh_lapsed_tokens().await;
                             startup_self.refresh_stale_quotas().await;
                         }
                     }
@@ -781,10 +790,7 @@ impl WarmupController {
                         self.save_quota_snapshot_now();
                     }
                     _ = sweep_tick.tick() => {
-                        let targets = self.am.list_all_accounts();
-                        for acct in targets {
-                            let _ = self.am.ensure_token_fresh(acct.id, false).await;
-                        }
+                        self.am.refresh_lapsed_tokens().await;
                     }
                     _ = async {
                         if let Some(ref mut wt) = warmup_tick {

@@ -1,6 +1,7 @@
 //! Configuration schema, 5-pool path resolution, atomic persistence, cross-process locking,
 //! and account identity / import helpers. 100% bidirectionally compatible with existing JSON files.
 
+use crate::providers::RefreshedTokens;
 use crate::subscription::SubscriptionCancellation;
 use anyhow::{anyhow, Context, Result};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -856,6 +857,106 @@ pub fn disk_is_staler(disk_expires_at: Option<i64>, live_expires_at: Option<i64>
     }
 }
 
+/// True when the stored credential is still the exact pair a refresh started from (rotation CAS check).
+pub fn stored_credential_matches(
+    account: &AccountConfig,
+    previous_access_token: &str,
+    previous_refresh_token: Option<&str>,
+) -> bool {
+    account.access_token.as_deref() == Some(previous_access_token)
+        && account.refresh_token.as_deref() == previous_refresh_token
+}
+
+/// Write a refreshed OAuth token set into a stored account. Absent/empty optional values keep the
+/// stored ones (a provider that does not rotate its refresh token returns none).
+pub fn apply_oauth_tokens(account: &mut AccountConfig, tokens: &RefreshedTokens) {
+    let non_empty = |v: &Option<String>| v.clone().filter(|s| !s.is_empty());
+    account.access_token = Some(tokens.access_token.clone());
+    if let Some(rt) = non_empty(&tokens.refresh_token) {
+        account.refresh_token = Some(rt);
+    }
+    if let Some(exp) = normalize_expires_at(tokens.expires_at) {
+        account.expires_at = Some(exp);
+    }
+    if let Some(idt) = non_empty(&tokens.id_token) {
+        account.id_token = Some(idt);
+    }
+    if let Some(aid) = non_empty(&tokens.account_id) {
+        account.account_id = Some(aid.clone());
+        account.account_uuid = Some(aid);
+    }
+    if let Some(email) = non_empty(&tokens.email) {
+        account.email = Some(email);
+    }
+    if let Some(pt) = non_empty(&tokens.plan_type) {
+        account.plan_type = Some(pt);
+    }
+}
+
+/// The OAuth token set currently stored on an account, or `None` when it has no access token.
+pub fn stored_oauth_tokens(account: &AccountConfig) -> Option<RefreshedTokens> {
+    Some(RefreshedTokens {
+        access_token: account.access_token.clone().filter(|s| !s.is_empty())?,
+        refresh_token: account.refresh_token.clone(),
+        id_token: account.id_token.clone(),
+        account_id: account.account_id.clone(),
+        email: account.email.clone(),
+        plan_type: account.plan_type.clone(),
+        expires_at: account.expires_at,
+    })
+}
+
+/// Result of persisting one refreshed credential: the account as it now stands on disk, and
+/// whether the disk already held a newer credential (written by another process) that was kept.
+#[derive(Debug, Clone)]
+pub struct PersistedTokens {
+    pub account: AccountConfig,
+    pub conflict: bool,
+}
+
+/// Persist a refreshed OAuth credential to the config file under the cross-process config lock.
+///
+/// The disk account is overwritten only when it still holds the credential the refresh started
+/// from, or when its expiry is older than the new one (an earlier failed save of ours). Otherwise
+/// another process already rotated it: nothing is written and `conflict` is reported so the caller
+/// can adopt the newer disk credential. Returns `Ok(None)` when the file or account is missing —
+/// a missing config file is never created here.
+pub fn persist_refreshed_tokens(
+    path: &Path,
+    account_uuid: Option<&str>,
+    name: &str,
+    previous_access_token: &str,
+    previous_refresh_token: Option<&str>,
+    new_tokens: &RefreshedTokens,
+) -> Result<Option<PersistedTokens>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let _guard = acquire_config_lock(path, Duration::from_secs(30))?;
+    let Some(mut config) = load_config(path)? else {
+        return Ok(None);
+    };
+    let Some(idx) = find_account_index_by_identity(&config.accounts, account_uuid, name) else {
+        return Ok(None);
+    };
+    let disk = &mut config.accounts[idx];
+    let writable = stored_credential_matches(disk, previous_access_token, previous_refresh_token)
+        || disk_is_staler(disk.expires_at, new_tokens.expires_at);
+    if !writable {
+        return Ok(Some(PersistedTokens {
+            account: disk.clone(),
+            conflict: true,
+        }));
+    }
+    apply_oauth_tokens(disk, new_tokens);
+    let account = disk.clone();
+    save_config_atomic(path, &config)?;
+    Ok(Some(PersistedTokens {
+        account,
+        conflict: false,
+    }))
+}
+
 #[derive(Debug, Clone)]
 pub struct OAuthImportInput {
     pub preferred_name: Option<String>,
@@ -1134,5 +1235,259 @@ mod tests {
         let new_path = dir.path().join("teambuild.json");
         fs::write(&new_path, "{}").unwrap();
         assert_eq!(pool_config_path(dir.path(), PoolKind::Cursor), new_path);
+    }
+
+    // ── Refreshed OAuth credential persistence ─────────────────────────
+
+    const EXP_OLD: i64 = 4_000_000_000_000;
+    const EXP_NEW: i64 = 4_000_000_600_000;
+    const EXP_EXTERNAL: i64 = 4_000_001_200_000;
+
+    fn oauth_account(at: &str, rt: Option<&str>, expires_at: Option<i64>) -> AccountConfig {
+        AccountConfig {
+            name: "grok-1".to_string(),
+            account_type: "oauth".to_string(),
+            provider: Some("grok".to_string()),
+            account_uuid: Some("uuid-grok-1".to_string()),
+            access_token: Some(at.to_string()),
+            refresh_token: rt.map(str::to_string),
+            expires_at,
+            ..Default::default()
+        }
+    }
+
+    fn refreshed(at: &str, rt: Option<&str>, expires_at: Option<i64>) -> RefreshedTokens {
+        RefreshedTokens {
+            access_token: at.to_string(),
+            refresh_token: rt.map(str::to_string),
+            id_token: None,
+            account_id: None,
+            email: None,
+            plan_type: None,
+            expires_at,
+        }
+    }
+
+    /// A grok pool config file whose single account holds `at`/`rt`, plus unknown fields that a
+    /// persist must carry through untouched.
+    fn write_grok_config(path: &Path, at: &str, rt: &str, expires_at: i64) {
+        let raw = serde_json::json!({
+            "provider": "grok",
+            "customTop": { "keep": true },
+            "accounts": [
+                {
+                    "name": "grok-1",
+                    "type": "oauth",
+                    "provider": "grok",
+                    "accountUuid": "uuid-grok-1",
+                    "email": "user@example.com",
+                    "accessToken": at,
+                    "refreshToken": rt,
+                    "expiresAt": expires_at,
+                    "priority": 3,
+                    "extraFlag": 7
+                }
+            ]
+        });
+        fs::write(path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+    }
+
+    fn disk_account(path: &Path) -> Value {
+        let raw: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        raw["accounts"][0].clone()
+    }
+
+    #[test]
+    fn stored_credential_matches_requires_exact_token_pair() {
+        let a = oauth_account("at-1", Some("rt-1"), None);
+        assert!(stored_credential_matches(&a, "at-1", Some("rt-1")));
+        assert!(!stored_credential_matches(&a, "at-2", Some("rt-1")));
+        assert!(!stored_credential_matches(&a, "at-1", Some("rt-2")));
+        assert!(!stored_credential_matches(&a, "at-1", None));
+        let no_rt = oauth_account("at-1", None, None);
+        assert!(stored_credential_matches(&no_rt, "at-1", None));
+        assert!(!stored_credential_matches(&no_rt, "at-1", Some("rt-1")));
+    }
+
+    #[test]
+    fn apply_oauth_tokens_rotates_keeps_and_normalizes() {
+        // Rotation: every non-empty value is taken; account_id re-keys account_uuid too.
+        let mut a = oauth_account("at-1", Some("rt-1"), Some(EXP_OLD));
+        let mut t = refreshed("at-2", Some("rt-2"), Some(EXP_NEW));
+        t.id_token = Some("idt-2".to_string());
+        t.account_id = Some("acct-2".to_string());
+        t.email = Some("new@example.com".to_string());
+        t.plan_type = Some("SuperGrok".to_string());
+        apply_oauth_tokens(&mut a, &t);
+        assert_eq!(a.access_token.as_deref(), Some("at-2"));
+        assert_eq!(a.refresh_token.as_deref(), Some("rt-2"));
+        assert_eq!(a.expires_at, Some(EXP_NEW));
+        assert_eq!(a.id_token.as_deref(), Some("idt-2"));
+        assert_eq!(a.account_id.as_deref(), Some("acct-2"));
+        assert_eq!(a.account_uuid.as_deref(), Some("acct-2"));
+        assert_eq!(a.email.as_deref(), Some("new@example.com"));
+        assert_eq!(a.plan_type.as_deref(), Some("SuperGrok"));
+
+        // No rotation: a missing refresh token keeps the stored one, missing expiry keeps it too.
+        let mut b = oauth_account("at-1", Some("rt-1"), Some(EXP_OLD));
+        apply_oauth_tokens(&mut b, &refreshed("at-2", None, None));
+        assert_eq!(b.access_token.as_deref(), Some("at-2"));
+        assert_eq!(b.refresh_token.as_deref(), Some("rt-1"));
+        assert_eq!(b.expires_at, Some(EXP_OLD));
+
+        // Empty strings never blank out stored values.
+        let mut c = oauth_account("at-1", Some("rt-1"), None);
+        c.email = Some("keep@example.com".to_string());
+        c.account_uuid = Some("uuid-keep".to_string());
+        let mut e = refreshed("at-2", Some(""), None);
+        e.id_token = Some(String::new());
+        e.account_id = Some(String::new());
+        e.email = Some(String::new());
+        e.plan_type = Some(String::new());
+        apply_oauth_tokens(&mut c, &e);
+        assert_eq!(c.refresh_token.as_deref(), Some("rt-1"));
+        assert_eq!(c.email.as_deref(), Some("keep@example.com"));
+        assert_eq!(c.account_uuid.as_deref(), Some("uuid-keep"));
+        assert_eq!(c.account_id, None);
+        assert_eq!(c.id_token, None);
+        assert_eq!(c.plan_type, None);
+
+        // Seconds-based expiry is stored as milliseconds.
+        let mut d = oauth_account("at-1", Some("rt-1"), None);
+        apply_oauth_tokens(&mut d, &refreshed("at-2", None, Some(4_000_000_000)));
+        assert_eq!(d.expires_at, Some(4_000_000_000_000));
+    }
+
+    #[test]
+    fn stored_oauth_tokens_reads_back_account_credential() {
+        let mut a = oauth_account("at-1", Some("rt-1"), Some(EXP_OLD));
+        a.email = Some("user@example.com".to_string());
+        let t = stored_oauth_tokens(&a).unwrap();
+        assert_eq!(t.access_token, "at-1");
+        assert_eq!(t.refresh_token.as_deref(), Some("rt-1"));
+        assert_eq!(t.expires_at, Some(EXP_OLD));
+        assert_eq!(t.email.as_deref(), Some("user@example.com"));
+        assert!(stored_oauth_tokens(&oauth_account("", Some("rt-1"), None)).is_none());
+        let mut none = oauth_account("x", None, None);
+        none.access_token = None;
+        assert!(stored_oauth_tokens(&none).is_none());
+    }
+
+    #[test]
+    fn persist_refreshed_tokens_missing_file_creates_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        let path = sub.join("teamgrok.json");
+        let out = persist_refreshed_tokens(
+            &path,
+            Some("uuid-grok-1"),
+            "grok-1",
+            "at-1",
+            Some("rt-1"),
+            &refreshed("at-2", Some("rt-2"), Some(EXP_NEW)),
+        )
+        .unwrap();
+        assert!(out.is_none());
+        assert!(!path.exists());
+        assert!(!PathBuf::from(format!("{}.lock", path.to_string_lossy())).exists());
+        assert!(!sub.exists());
+    }
+
+    #[test]
+    fn persist_refreshed_tokens_cas_match_writes_and_keeps_other_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("teamgrok.json");
+        write_grok_config(&path, "at-1", "rt-1", EXP_OLD);
+        let out = persist_refreshed_tokens(
+            &path,
+            Some("uuid-grok-1"),
+            "grok-1",
+            "at-1",
+            Some("rt-1"),
+            &refreshed("at-2", Some("rt-2"), Some(EXP_NEW)),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!out.conflict);
+        assert_eq!(out.account.access_token.as_deref(), Some("at-2"));
+        assert_eq!(out.account.refresh_token.as_deref(), Some("rt-2"));
+
+        let raw: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let acc = &raw["accounts"][0];
+        assert_eq!(acc["accessToken"], "at-2");
+        assert_eq!(acc["refreshToken"], "rt-2");
+        assert_eq!(acc["expiresAt"], EXP_NEW);
+        // Everything the refresh did not produce survives the rewrite.
+        assert_eq!(acc["accountUuid"], "uuid-grok-1");
+        assert_eq!(acc["email"], "user@example.com");
+        assert_eq!(acc["priority"], 3);
+        assert_eq!(acc["extraFlag"], 7);
+        assert_eq!(raw["customTop"]["keep"], true);
+        assert_eq!(raw["provider"], "grok");
+        // The cross-process lock is released.
+        assert!(!PathBuf::from(format!("{}.lock", path.to_string_lossy())).exists());
+
+        // Unknown identity: nothing to persist into.
+        let none = persist_refreshed_tokens(
+            &path,
+            Some("uuid-other"),
+            "other",
+            "at-2",
+            Some("rt-2"),
+            &refreshed("at-3", Some("rt-3"), Some(EXP_EXTERNAL)),
+        )
+        .unwrap();
+        assert!(none.is_none());
+        assert_eq!(disk_account(&path)["accessToken"], "at-2");
+    }
+
+    #[test]
+    fn persist_refreshed_tokens_keeps_newer_external_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("teamgrok.json");
+        // Another process already rotated rt-1 and saved a later-expiring credential.
+        write_grok_config(&path, "at-external", "rt-external", EXP_EXTERNAL);
+        let before = fs::read(&path).unwrap();
+        let out = persist_refreshed_tokens(
+            &path,
+            Some("uuid-grok-1"),
+            "grok-1",
+            "at-1",
+            Some("rt-1"),
+            &refreshed("at-2", Some("rt-2"), Some(EXP_NEW)),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(out.conflict);
+        assert_eq!(out.account.access_token.as_deref(), Some("at-external"));
+        assert_eq!(out.account.refresh_token.as_deref(), Some("rt-external"));
+        assert_eq!(out.account.expires_at, Some(EXP_EXTERNAL));
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(!PathBuf::from(format!("{}.lock", path.to_string_lossy())).exists());
+    }
+
+    #[test]
+    fn persist_refreshed_tokens_overwrites_staler_disk_credential() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("teamgrok.json");
+        // An earlier save of ours failed: the disk pair is not the one we refreshed from, but older.
+        write_grok_config(&path, "at-0", "rt-0", EXP_OLD);
+        let out = persist_refreshed_tokens(
+            &path,
+            Some("uuid-grok-1"),
+            "grok-1",
+            "at-1",
+            Some("rt-1"),
+            &refreshed("at-2", Some("rt-2"), Some(EXP_NEW)),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!out.conflict);
+        let acc = disk_account(&path);
+        assert_eq!(acc["accessToken"], "at-2");
+        assert_eq!(acc["refreshToken"], "rt-2");
+        assert_eq!(acc["expiresAt"], EXP_NEW);
+        assert_eq!(acc["extraFlag"], 7);
+        assert_eq!(acc["priority"], 3);
     }
 }

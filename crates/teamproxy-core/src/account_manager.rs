@@ -18,7 +18,9 @@ use crate::providers::anthropic::{model_quota_label, refresh_access_token};
 use crate::providers::codex::refresh_codex_access_token;
 use crate::providers::cursor::CursorUsage;
 use crate::providers::gateway::GatewayCreditInfo;
-use crate::providers::grok::{parse_grok_rate_limit, refresh_grok_access_token, GrokRateLimit};
+use crate::providers::grok::{
+    parse_grok_rate_limit, refresh_grok_access_token, GrokRateLimit, GrokUser,
+};
 use crate::providers::{RefreshError, RefreshedTokens};
 use crate::subscription::{
     cancellation_is_due, normalize_subscription_cancellation, subscription_snapshot,
@@ -29,6 +31,7 @@ use http::HeaderMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::oneshot;
@@ -354,11 +357,37 @@ struct ManagerState {
     endpoints: RefreshEndpoints,
 }
 
+/// One successful OAuth refresh, handed to the `on_token_refresh` hook so the server can persist
+/// the rotated credential. `new_tokens` carries the credential the account now holds (a refresh
+/// token the provider did not rotate is the kept previous one).
+#[derive(Debug, Clone)]
+pub struct TokenRefreshEvent {
+    pub account_id: u64,
+    pub account_uuid: Option<String>,
+    pub name: String,
+    pub previous_access_token: String,
+    pub previous_refresh_token: Option<String>,
+    pub new_tokens: RefreshedTokens,
+}
+
+pub type TokenRefreshHook = Arc<dyn Fn(TokenRefreshEvent) + Send + Sync>;
+
 /// Thread-safe, async-capable account manager shared across proxy handlers, warmup loops, and CLI/control APIs.
 #[derive(Clone)]
 pub struct AccountManager {
     state: Arc<Mutex<ManagerState>>,
     refresh_locks: Arc<tokio::sync::Mutex<HashMap<u64, Arc<tokio::sync::Mutex<()>>>>>,
+    token_refresh_hook: Arc<Mutex<Option<TokenRefreshHook>>>,
+    sweep_in_flight: Arc<AtomicBool>,
+}
+
+/// Clears the token-sweep single-flight flag even when the sweep future is dropped mid-await.
+struct SweepFlagReset(Arc<AtomicBool>);
+
+impl Drop for SweepFlagReset {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 impl AccountManager {
@@ -426,7 +455,18 @@ impl AccountManager {
                 endpoints,
             })),
             refresh_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            token_refresh_hook: Arc::new(Mutex::new(None)),
+            sweep_in_flight: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Register the hook called (outside the state lock) after every successful OAuth refresh.
+    /// Replaces any previously registered hook.
+    pub fn on_token_refresh<F>(&self, hook: F)
+    where
+        F: Fn(TokenRefreshEvent) + Send + Sync + 'static,
+    {
+        *self.token_refresh_hook.lock().unwrap() = Some(Arc::new(hook));
     }
 
     pub fn pool_kind(&self) -> PoolKind {
@@ -1707,11 +1747,15 @@ impl AccountManager {
         match res {
             Ok(tokens) => {
                 let mut healed = false;
+                let mut event = None;
                 if let Some(a) = st.account_by_id_mut(account_id) {
+                    // Removed meanwhile, or another path (disk sync, import) already replaced the
+                    // credential we refreshed from: this late result must not win, nor be persisted.
                     if a.credential != prev_cred || a.refresh_token.as_deref() != Some(&refresh_token)
                     {
                         return Ok(None);
                     }
+                    let previous_uuid = a.account_uuid.clone();
                     a.credential = tokens.access_token.clone();
                     if let Some(ref rt) = tokens.refresh_token {
                         a.refresh_token = Some(rt.clone());
@@ -1727,6 +1771,9 @@ impl AccountManager {
                         a.account_id = Some(aid.clone());
                         a.account_uuid = Some(aid.clone());
                     }
+                    if let Some(email) = tokens.email.as_deref().filter(|s| !s.is_empty()) {
+                        a.email = Some(email.to_string());
+                    }
                     if a.status == AccountStatus::Error && a.error_from_refresh {
                         a.status = AccountStatus::Active;
                         a.error_from_refresh = false;
@@ -1735,9 +1782,28 @@ impl AccountManager {
                         healed = true;
                     }
                     a.refresh_retry_at = None;
+                    event = Some(TokenRefreshEvent {
+                        account_id,
+                        // The identity the stored config still has (the refresh may re-key it).
+                        account_uuid: previous_uuid,
+                        name: a.name.clone(),
+                        previous_access_token: prev_cred,
+                        previous_refresh_token: Some(refresh_token),
+                        new_tokens: RefreshedTokens {
+                            refresh_token: a.refresh_token.clone(),
+                            ..tokens.clone()
+                        },
+                    });
                 }
                 if healed {
                     st.drain_waiters(now);
+                }
+                drop(st);
+                if let Some(event) = event {
+                    let hook = self.token_refresh_hook.lock().unwrap().clone();
+                    if let Some(hook) = hook {
+                        hook(event);
+                    }
                 }
                 Ok(Some(tokens))
             }
@@ -1758,6 +1824,96 @@ impl AccountManager {
                     st.mark_auth_error_by_id(account_id, "refresh-failed", now);
                 }
                 Err(err)
+            }
+        }
+    }
+
+    /// Background token sweep: refresh every OAuth account whose token lapsed or is about to
+    /// (disabled accounts included, so their refresh chain never goes stale), plus error accounts
+    /// with unknown expiry. Accounts inside their failed-refresh backoff (`refresh_retry_at`) are
+    /// skipped. Single-flight: an overlapping call returns 0 at once. Returns the number of targets.
+    pub async fn refresh_lapsed_tokens(&self) -> usize {
+        if self
+            .sweep_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return 0;
+        }
+        let _reset = SweepFlagReset(self.sweep_in_flight.clone());
+        let targets: Vec<(u64, bool)> = {
+            let st = self.state.lock().unwrap();
+            let now = now_ms();
+            st.accounts
+                .iter()
+                .filter(|a| {
+                    a.account_type == "oauth"
+                        && a.refresh_token.as_deref().is_some_and(|s| !s.is_empty())
+                        && a.refresh_retry_at.is_none_or(|t| now >= t)
+                        && (a.status == AccountStatus::Error
+                            || is_token_expiring_soon(a.expires_at, 5 * 60 * 1000))
+                })
+                // A still-valid error account is a no-op unless its expiry is unknown, so a
+                // request-rejected account is not rotated on every sweep.
+                .map(|a| (a.id, a.status == AccountStatus::Error && a.expires_at.is_none()))
+                .collect()
+        };
+        for &(id, force) in &targets {
+            // A failure keeps the account parked until a later sweep (after its backoff) succeeds.
+            let _ = self.ensure_token_fresh(id, force).await;
+        }
+        targets.len()
+    }
+
+    /// Adopt the newer credential another process wrote to disk (a refresh-persist CAS conflict).
+    /// Kept out when the disk credential is strictly staler than the live one. Returns true when taken.
+    pub fn adopt_disk_tokens(&self, account_id: u64, disk: &AccountConfig) -> bool {
+        let mut st = self.state.lock().unwrap();
+        let Some(a) = st.account_by_id_mut(account_id) else {
+            return false;
+        };
+        if !a.adopt_stored_credential(disk) {
+            return false;
+        }
+        info!("[TeamProxy] Kept newer disk credential for account \"{}\"", a.name);
+        st.drain_waiters(now_ms());
+        true
+    }
+
+    /// True while the account still holds exactly this credential (a pending save is still ours to make).
+    pub fn still_holds_tokens(
+        &self,
+        account_id: u64,
+        access_token: &str,
+        refresh_token: Option<&str>,
+    ) -> bool {
+        let st = self.state.lock().unwrap();
+        st.accounts.iter().any(|a| {
+            a.id == account_id
+                && a.credential == access_token
+                && a.refresh_token.as_deref() == refresh_token
+        })
+    }
+
+    /// Apply the xAI `/v1/user` lookup: subscription tier, email, team, and (only when unset) the user id.
+    pub fn update_grok_user_meta(&self, account_id: u64, user: &GrokUser) {
+        let non_empty = |v: &Option<String>| v.clone().filter(|s| !s.trim().is_empty());
+        let mut st = self.state.lock().unwrap();
+        let Some(a) = st.account_by_id_mut(account_id) else {
+            return;
+        };
+        if let Some(tier) = non_empty(&user.tier) {
+            a.plan_type = Some(tier);
+        }
+        if let Some(email) = non_empty(&user.email) {
+            a.email = Some(email);
+        }
+        if let Some(team) = non_empty(&user.team_id) {
+            a.team_id = Some(team);
+        }
+        if a.account_uuid.as_deref().is_none_or(|s| s.trim().is_empty()) {
+            if let Some(uid) = non_empty(&user.user_id) {
+                a.account_uuid = Some(uid);
             }
         }
     }
@@ -1866,27 +2022,7 @@ impl AccountManager {
 
             // Update credentials unless disk is strictly staler.
             if da.account_type == "oauth" {
-                if let Some(ref tok) = da.access_token {
-                    let changed = a.credential != *tok || a.refresh_token != da.refresh_token;
-                    if changed && !disk_is_staler(da.expires_at, a.expires_at) {
-                        a.credential = tok.clone();
-                        if let Some(ref rt) = da.refresh_token {
-                            a.refresh_token = Some(rt.clone());
-                        }
-                        a.expires_at = normalize_expires_at(da.expires_at);
-                        if a.status == AccountStatus::Error
-                            && a.error_reason.as_deref() != Some("subscription-ended")
-                        {
-                            a.status = AccountStatus::Active;
-                            a.error_reason = None;
-                            a.error_from_refresh = false;
-                            a.error_from_usage_poll = false;
-                        }
-                        a.auth_suspect_at = None;
-                        a.refresh_unhelpful = false;
-                        a.usage_auth_streak = 0;
-                    }
-                }
+                a.adopt_stored_credential(da);
             } else if da.account_type == "apikey" {
                 if let Some(ref key) = da.api_key {
                     if a.credential != *key {
@@ -2033,6 +2169,16 @@ impl AccountManager {
     pub fn list_all_accounts(&self) -> Vec<AcquiredAccount> {
         let st = self.state.lock().unwrap();
         st.accounts.iter().map(AcquiredAccount::from).collect()
+    }
+
+    /// Ids of accounts that are enabled and not parked in the error state.
+    pub fn enabled_non_error_account_ids(&self) -> HashSet<u64> {
+        let st = self.state.lock().unwrap();
+        st.accounts
+            .iter()
+            .filter(|a| a.enabled && a.status != AccountStatus::Error)
+            .map(|a| a.id)
+            .collect()
     }
 
     /// Return credential-free status JSON (matching `AccountManager.getStatus` contract).
@@ -2360,6 +2506,39 @@ fn build_live_account(
         remeasure_at: 0,
         last_fruitless_probe_at: 0,
         last_successful_at: None,
+    }
+}
+
+impl LiveAccount {
+    /// Take a stored (disk) OAuth credential unless it is unchanged or strictly staler than the
+    /// live one. A new credential clears auth-failure evidence and the refresh backoff, and heals
+    /// an error state other than `subscription-ended`. Returns true when the credential was taken.
+    fn adopt_stored_credential(&mut self, da: &AccountConfig) -> bool {
+        let Some(tok) = da.access_token.as_deref().filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        let changed = self.credential != tok || self.refresh_token != da.refresh_token;
+        if !changed || disk_is_staler(da.expires_at, self.expires_at) {
+            return false;
+        }
+        self.credential = tok.to_string();
+        if let Some(ref rt) = da.refresh_token {
+            self.refresh_token = Some(rt.clone());
+        }
+        self.expires_at = normalize_expires_at(da.expires_at);
+        if self.status == AccountStatus::Error
+            && self.error_reason.as_deref() != Some("subscription-ended")
+        {
+            self.status = AccountStatus::Active;
+            self.error_reason = None;
+            self.error_from_refresh = false;
+            self.error_from_usage_poll = false;
+        }
+        self.auth_suspect_at = None;
+        self.refresh_unhelpful = false;
+        self.usage_auth_streak = 0;
+        self.refresh_retry_at = None;
+        true
     }
 }
 
@@ -3748,5 +3927,359 @@ mod tests {
             assert!(!st.is_usable_now_by_id(id, now));
         }
         assert_eq!(am.get_status(true)["accounts"][0]["usable"], false);
+    }
+
+    // ── OAuth refresh hook, background sweep, and disk-credential adoption ──
+
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Maps the posted `refresh_token` to an HTTP status and JSON body.
+    type TokenHandler = Arc<dyn Fn(&str) -> (u16, String) + Send + Sync>;
+
+    /// Read one HTTP/1.1 request and return its body (the token form).
+    async fn read_request_body(sock: &mut tokio::net::TcpStream) -> String {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+            let n = sock.read(&mut chunk).await.unwrap_or(0);
+            if n == 0 {
+                return String::new();
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        };
+        let head = String::from_utf8_lossy(&buf[..header_end]).to_ascii_lowercase();
+        let content_length = head
+            .lines()
+            .find_map(|l| l.strip_prefix("content-length:"))
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        while buf.len() < header_end + content_length {
+            let n = sock.read(&mut chunk).await.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        String::from_utf8_lossy(&buf[header_end..]).into_owned()
+    }
+
+    /// Loopback-only OAuth token endpoint. Returns its URL, a request counter, and the task to abort.
+    async fn spawn_token_server(
+        handler: TokenHandler,
+    ) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        let task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let body = read_request_body(&mut sock).await;
+                counter.fetch_add(1, Ordering::SeqCst);
+                let rt = url::form_urlencoded::parse(body.as_bytes())
+                    .find(|(k, _)| k == "refresh_token")
+                    .map(|(_, v)| v.into_owned())
+                    .unwrap_or_default();
+                let (status, json) = handler(&rt);
+                let resp = format!(
+                    "HTTP/1.1 {status} Mock\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{json}",
+                    json.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        (format!("http://{addr}/oauth2/token"), hits, task)
+    }
+
+    fn make_grok_account(name: &str, at: &str, rt: &str, expires_at: i64) -> AccountConfig {
+        AccountConfig {
+            name: name.to_string(),
+            account_type: "oauth".to_string(),
+            provider: Some("grok".to_string()),
+            account_uuid: Some(format!("uuid-{name}")),
+            access_token: Some(at.to_string()),
+            refresh_token: Some(rt.to_string()),
+            expires_at: Some(expires_at),
+            ..Default::default()
+        }
+    }
+
+    fn grok_manager(token_url: Option<&str>, accounts: Vec<AccountConfig>) -> AccountManager {
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Grok);
+        cfg.grok_token_url = token_url.map(str::to_string);
+        cfg.accounts = accounts;
+        AccountManager::from_config(&cfg)
+    }
+
+    /// xAI-style rotating token endpoint: rt-1 -> at-2/rt-2 once; any reused refresh token is
+    /// rejected with `invalid_grant`, like the real single-use rotation.
+    fn rotating_handler() -> TokenHandler {
+        let used = Arc::new(Mutex::new(HashSet::<String>::new()));
+        Arc::new(move |rt: &str| {
+            if !used.lock().unwrap().insert(rt.to_string()) || rt != "rt-1" {
+                return (400, r#"{"error":"invalid_grant"}"#.to_string());
+            }
+            (
+                200,
+                r#"{"access_token":"at-2","refresh_token":"rt-2","expires_in":3600,"token_type":"Bearer"}"#
+                    .to_string(),
+            )
+        })
+    }
+
+    #[tokio::test]
+    async fn grok_refresh_rotation_fires_token_refresh_hook_once() {
+        let (url, hits, server) = spawn_token_server(rotating_handler()).await;
+        let am = grok_manager(
+            Some(&url),
+            vec![make_grok_account("grok-1", "at-1", "rt-1", now_ms() - 1000)],
+        );
+        let id = am.list_all_accounts()[0].id;
+        let events = Arc::new(Mutex::new(Vec::<TokenRefreshEvent>::new()));
+        let sink = events.clone();
+        am.on_token_refresh(move |e| sink.lock().unwrap().push(e));
+
+        let before = now_ms();
+        let tokens = am.ensure_token_fresh(id, false).await.unwrap().unwrap();
+        assert_eq!(tokens.access_token, "at-2");
+        assert_eq!(tokens.refresh_token.as_deref(), Some("rt-2"));
+        {
+            let ev = events.lock().unwrap();
+            assert_eq!(ev.len(), 1);
+            let e = &ev[0];
+            assert_eq!(e.account_id, id);
+            assert_eq!(e.name, "grok-1");
+            assert_eq!(e.account_uuid.as_deref(), Some("uuid-grok-1"));
+            assert_eq!(e.previous_access_token, "at-1");
+            assert_eq!(e.previous_refresh_token.as_deref(), Some("rt-1"));
+            assert_eq!(e.new_tokens.access_token, "at-2");
+            assert_eq!(e.new_tokens.refresh_token.as_deref(), Some("rt-2"));
+            let exp = e.new_tokens.expires_at.unwrap();
+            assert!(exp >= before + 3_590_000 && exp <= now_ms() + 3_600_000);
+        }
+        assert!(am.still_holds_tokens(id, "at-2", Some("rt-2")));
+
+        // Now fresh: no second refresh, no second hook call.
+        assert!(am.ensure_token_fresh(id, false).await.unwrap().is_none());
+        assert_eq!(events.lock().unwrap().len(), 1);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // A second process still holding the consumed rt-1 gets invalid_grant: terminal, no hook.
+        let other = grok_manager(
+            Some(&url),
+            vec![make_grok_account("grok-1", "at-1", "rt-1", now_ms() - 1000)],
+        );
+        let other_events = Arc::new(Mutex::new(0usize));
+        let other_sink = other_events.clone();
+        other.on_token_refresh(move |_| *other_sink.lock().unwrap() += 1);
+        let other_id = other.list_all_accounts()[0].id;
+        let err = other.ensure_token_fresh(other_id, false).await.unwrap_err();
+        assert!(err.terminal_authentication);
+        assert_eq!(*other_events.lock().unwrap(), 0);
+        {
+            let st = other.state.lock().unwrap();
+            assert_eq!(st.accounts[0].status, AccountStatus::Error);
+            assert_eq!(st.accounts[0].error_reason.as_deref(), Some("refresh-failed"));
+        }
+        // It recovers by adopting the credential the first process persisted.
+        let disk = make_grok_account("grok-1", "at-2", "rt-2", tokens.expires_at.unwrap());
+        assert!(other.adopt_disk_tokens(other_id, &disk));
+        assert!(other.still_holds_tokens(other_id, "at-2", Some("rt-2")));
+        assert_eq!(other.state.lock().unwrap().accounts[0].status, AccountStatus::Active);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn token_refresh_hook_keeps_unrotated_refresh_token() {
+        let handler: TokenHandler = Arc::new(|_rt: &str| {
+            (200, r#"{"access_token":"at-2","expires_in":3600}"#.to_string())
+        });
+        let (url, hits, server) = spawn_token_server(handler).await;
+        let am = grok_manager(
+            Some(&url),
+            vec![make_grok_account("grok-1", "at-1", "rt-1", now_ms() - 1000)],
+        );
+        let id = am.list_all_accounts()[0].id;
+        let events = Arc::new(Mutex::new(Vec::<TokenRefreshEvent>::new()));
+        let sink = events.clone();
+        am.on_token_refresh(move |e| sink.lock().unwrap().push(e));
+        am.ensure_token_fresh(id, false).await.unwrap().unwrap();
+        let ev = events.lock().unwrap();
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].new_tokens.access_token, "at-2");
+        assert_eq!(ev[0].new_tokens.refresh_token.as_deref(), Some("rt-1"));
+        assert!(am.still_holds_tokens(id, "at-2", Some("rt-1")));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn refresh_lapsed_tokens_respects_backoff_and_single_flight() {
+        let handler: TokenHandler =
+            Arc::new(|_rt: &str| (500, r#"{"error":"server_error"}"#.to_string()));
+        let (url, hits, server) = spawn_token_server(handler).await;
+        let am = grok_manager(
+            Some(&url),
+            vec![
+                make_grok_account("grok-1", "at-1", "rt-1", now_ms() - 1000),
+                // Valid for an hour and healthy: never a sweep target.
+                make_grok_account("grok-fresh", "at-f", "rt-f", now_ms() + 3_600_000),
+            ],
+        );
+
+        assert_eq!(am.refresh_lapsed_tokens().await, 1);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        {
+            let st = am.state.lock().unwrap();
+            assert!(st.accounts[0].refresh_retry_at.is_some_and(|t| t > now_ms()));
+            // A 500 is not terminal: the account is parked by backoff, not errored.
+            assert_eq!(st.accounts[0].status, AccountStatus::Active);
+            assert!(st.accounts[1].refresh_retry_at.is_none());
+        }
+
+        // Inside the backoff window the failed account is skipped: no second token call.
+        assert_eq!(am.refresh_lapsed_tokens().await, 0);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Once the backoff lapses, an overlapping sweep is a no-op (single flight).
+        am.state.lock().unwrap().accounts[0].refresh_retry_at = Some(now_ms() - 1);
+        am.sweep_in_flight.store(true, Ordering::SeqCst);
+        assert_eq!(am.refresh_lapsed_tokens().await, 0);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        am.sweep_in_flight.store(false, Ordering::SeqCst);
+        assert_eq!(am.refresh_lapsed_tokens().await, 1);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        // The flag is released after every sweep.
+        assert!(!am.sweep_in_flight.load(Ordering::SeqCst));
+        server.abort();
+    }
+
+    #[test]
+    fn adopt_disk_tokens_heals_newer_and_rejects_staler() {
+        let now = now_ms();
+        let am = grok_manager(
+            None,
+            vec![make_grok_account("grok-1", "at-1", "rt-1", now + 3_600_000)],
+        );
+        let id = am.list_all_accounts()[0].id;
+        am.mark_authentication_error(id, "refresh-failed");
+        {
+            let mut st = am.state.lock().unwrap();
+            st.accounts[0].error_from_refresh = true;
+            st.accounts[0].refresh_retry_at = Some(now + 60_000);
+            assert_eq!(st.accounts[0].status, AccountStatus::Error);
+        }
+
+        // Newer disk credential: taken, account healed, backoff cleared.
+        let newer = make_grok_account("grok-1", "at-2", "rt-2", now + 7_200_000);
+        assert!(am.adopt_disk_tokens(id, &newer));
+        {
+            let st = am.state.lock().unwrap();
+            let a = &st.accounts[0];
+            assert_eq!(a.credential, "at-2");
+            assert_eq!(a.refresh_token.as_deref(), Some("rt-2"));
+            assert_eq!(a.expires_at, Some(now + 7_200_000));
+            assert_eq!(a.status, AccountStatus::Active);
+            assert_eq!(a.error_reason, None);
+            assert!(!a.error_from_refresh);
+            assert_eq!(a.refresh_retry_at, None);
+        }
+
+        // Unchanged or staler disk credential: refused, live credential kept.
+        assert!(!am.adopt_disk_tokens(id, &newer));
+        let staler = make_grok_account("grok-1", "at-old", "rt-old", now + 1_800_000);
+        assert!(!am.adopt_disk_tokens(id, &staler));
+        assert!(am.still_holds_tokens(id, "at-2", Some("rt-2")));
+
+        // subscription-ended stays an error even when a newer credential is taken.
+        {
+            let mut st = am.state.lock().unwrap();
+            st.accounts[0].status = AccountStatus::Error;
+            st.accounts[0].error_reason = Some("subscription-ended".to_string());
+        }
+        let newest = make_grok_account("grok-1", "at-3", "rt-3", now + 10_800_000);
+        assert!(am.adopt_disk_tokens(id, &newest));
+        {
+            let st = am.state.lock().unwrap();
+            assert_eq!(st.accounts[0].credential, "at-3");
+            assert_eq!(st.accounts[0].status, AccountStatus::Error);
+            assert_eq!(st.accounts[0].error_reason.as_deref(), Some("subscription-ended"));
+        }
+
+        // Unknown account id.
+        assert!(!am.adopt_disk_tokens(id + 999, &newest));
+    }
+
+    #[test]
+    fn still_holds_tokens_matches_exact_live_pair() {
+        let am = grok_manager(
+            None,
+            vec![make_grok_account("grok-1", "at-1", "rt-1", now_ms() + 3_600_000)],
+        );
+        let id = am.list_all_accounts()[0].id;
+        assert!(am.still_holds_tokens(id, "at-1", Some("rt-1")));
+        assert!(!am.still_holds_tokens(id, "at-2", Some("rt-1")));
+        assert!(!am.still_holds_tokens(id, "at-1", Some("rt-2")));
+        assert!(!am.still_holds_tokens(id, "at-1", None));
+        assert!(!am.still_holds_tokens(id + 999, "at-1", Some("rt-1")));
+    }
+
+    #[test]
+    fn update_grok_user_meta_fills_tier_email_team_and_unset_uuid_only() {
+        let now = now_ms();
+        let am = grok_manager(
+            None,
+            vec![
+                make_grok_account("grok-1", "at-1", "rt-1", now + 3_600_000),
+                make_grok_account("grok-2", "at-2", "rt-2", now + 3_600_000),
+            ],
+        );
+        let ids: Vec<u64> = am.list_all_accounts().iter().map(|a| a.id).collect();
+        am.state.lock().unwrap().accounts[0].account_uuid = None;
+        let user = GrokUser {
+            user_id: Some("user-1".to_string()),
+            email: Some("g@example.com".to_string()),
+            team_id: Some("team-1".to_string()),
+            tier: Some("SuperGrok".to_string()),
+            has_grok_code_access: Some(true),
+        };
+        am.update_grok_user_meta(ids[0], &user);
+        am.update_grok_user_meta(ids[1], &user);
+        {
+            let st = am.state.lock().unwrap();
+            for a in &st.accounts {
+                assert_eq!(a.plan_type.as_deref(), Some("SuperGrok"));
+                assert_eq!(a.email.as_deref(), Some("g@example.com"));
+                assert_eq!(a.team_id.as_deref(), Some("team-1"));
+            }
+            assert_eq!(st.accounts[0].account_uuid.as_deref(), Some("user-1"));
+            // An existing identity is never re-keyed by the user lookup.
+            assert_eq!(st.accounts[1].account_uuid.as_deref(), Some("uuid-grok-2"));
+        }
+
+        // Blank or missing values keep what is stored.
+        let blank = GrokUser {
+            user_id: Some("user-other".to_string()),
+            email: None,
+            team_id: Some("  ".to_string()),
+            tier: Some(" ".to_string()),
+            has_grok_code_access: None,
+        };
+        am.update_grok_user_meta(ids[0], &blank);
+        {
+            let st = am.state.lock().unwrap();
+            let a = &st.accounts[0];
+            assert_eq!(a.plan_type.as_deref(), Some("SuperGrok"));
+            assert_eq!(a.email.as_deref(), Some("g@example.com"));
+            assert_eq!(a.team_id.as_deref(), Some("team-1"));
+            assert_eq!(a.account_uuid.as_deref(), Some("user-1"));
+        }
+        // Unknown id is ignored.
+        am.update_grok_user_meta(ids[1] + 999, &user);
     }
 }

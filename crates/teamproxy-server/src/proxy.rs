@@ -40,7 +40,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use teamproxy_core::account_manager::{
-    AccountManager, ANTHROPIC_MODEL_NOT_FOUND_TTL_MS, CODEX_MODEL_UNSUPPORTED_TTL_MS,
+    AccountManager, TokenRefreshEvent, ANTHROPIC_MODEL_NOT_FOUND_TTL_MS,
+    CODEX_MODEL_UNSUPPORTED_TTL_MS,
 };
 use teamproxy_core::byok::{
     admit_byok, apply_byok_request, clear_shared_byok_basic_auth, constant_time_key_matches,
@@ -56,8 +57,10 @@ use teamproxy_core::codex_reset_credits::{
     ResetCreditOutcomeKind,
 };
 use teamproxy_core::config::{
-    atomic_config_update, clear_server_state, get_quota_cache_path, load_config, now_ms,
-    parse_json_text, write_server_state, PoolKind, ServerStateFile, TeamProxyConfig,
+    apply_oauth_tokens, atomic_config_update, clear_server_state, find_account_index_by_identity,
+    get_quota_cache_path, load_config, now_ms, parse_json_text, persist_refreshed_tokens,
+    redact_log_line, stored_oauth_tokens, write_server_state, PersistedTokens, PoolKind,
+    ServerStateFile, TeamProxyConfig,
 };
 use teamproxy_core::metrics::HostTracker;
 use teamproxy_core::providers::agy::{
@@ -83,7 +86,7 @@ use teamproxy_core::tls::build_http_client;
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
-use tracing::info;
+use tracing::{info, warn};
 use url::Url;
 use uuid::Uuid;
 
@@ -289,6 +292,123 @@ pub struct ProxyHandle {
     draining: Arc<AtomicBool>,
     shutdown_tx: watch::Sender<bool>,
     join_handles: Vec<tokio::task::JoinHandle<()>>,
+    token_saves_pending: Arc<AtomicUsize>,
+}
+
+/// Delay before retrying a refreshed-token save that failed.
+const TOKEN_SAVE_RETRY_MS: u64 = 60_000;
+/// How long shutdown waits for in-flight refreshed-token saves (the config lock times out at 30s).
+const TOKEN_SAVE_SHUTDOWN_WAIT: Duration = Duration::from_secs(35);
+
+/// Persists every successful OAuth refresh to the config file. Rotating providers (xAI, Codex)
+/// revoke the previous refresh token on each refresh, so a refresh kept only in memory leaves a
+/// spent refresh token on disk that fails with `invalid_grant` after the next restart.
+#[derive(Clone)]
+struct TokenPersister {
+    pool: PoolKind,
+    config_path: PathBuf,
+    shared: std::sync::Weak<ServerShared>,
+    /// Serializes this server's saves so an older refresh never lands after a newer one.
+    persist_lock: Arc<tokio::sync::Mutex<()>>,
+    pending: Arc<AtomicUsize>,
+    shut_rx: watch::Receiver<bool>,
+    runtime: tokio::runtime::Handle,
+}
+
+struct PendingSave(Arc<AtomicUsize>);
+
+impl Drop for PendingSave {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl TokenPersister {
+    /// Called synchronously from the refresh hook; counts the save as pending before it is spawned
+    /// so `ProxyHandle::shutdown` cannot miss it.
+    fn schedule(&self, event: TokenRefreshEvent) {
+        self.pending.fetch_add(1, Ordering::AcqRel);
+        let pending = PendingSave(self.pending.clone());
+        let this = self.clone();
+        self.runtime.spawn(async move {
+            let _pending = pending;
+            this.run(event).await;
+        });
+    }
+
+    async fn run(mut self, event: TokenRefreshEvent) {
+        let mut last_attempt = false;
+        loop {
+            match self.save_once(&event).await {
+                Ok(()) => return,
+                Err(err) => warn!(
+                    "[{}] Failed to save refreshed token for account \"{}\": {}",
+                    self.pool.display_title(),
+                    event.name,
+                    redact_log_line(&format!("{err:#}"))
+                ),
+            }
+            if last_attempt || *self.shut_rx.borrow() {
+                return;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(TOKEN_SAVE_RETRY_MS)) => {}
+                // Shutting down: make one last attempt now instead of losing a rotated token.
+                _ = self.shut_rx.changed() => last_attempt = true,
+            }
+            // A later refresh or import replaced the credential (and saves its own), or the
+            // account is gone: nothing of ours is left to save.
+            let still_ours = self.shared.upgrade().is_none_or(|s| {
+                s.account_manager.still_holds_tokens(
+                    event.account_id,
+                    &event.new_tokens.access_token,
+                    event.new_tokens.refresh_token.as_deref(),
+                )
+            });
+            if !still_ours {
+                return;
+            }
+        }
+    }
+
+    async fn save_once(&self, event: &TokenRefreshEvent) -> Result<()> {
+        let _order = self.persist_lock.lock().await;
+        let path = self.config_path.clone();
+        let ev = event.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            persist_refreshed_tokens(
+                &path,
+                ev.account_uuid.as_deref(),
+                &ev.name,
+                &ev.previous_access_token,
+                ev.previous_refresh_token.as_deref(),
+                &ev.new_tokens,
+            )
+        })
+        .await
+        .map_err(|e| anyhow!("token save task failed: {e}"))??;
+        let Some(PersistedTokens { account: disk, conflict }) = outcome else {
+            return Ok(());
+        };
+        let Some(shared) = self.shared.upgrade() else {
+            return Ok(());
+        };
+        // The just-written (or newer, kept) disk value is authoritative for the long-lived config copy.
+        if let Some(tokens) = stored_oauth_tokens(&disk) {
+            let mut cfg = shared.config.write().unwrap();
+            if let Some(i) = find_account_index_by_identity(
+                &cfg.accounts,
+                event.account_uuid.as_deref(),
+                &event.name,
+            ) {
+                apply_oauth_tokens(&mut cfg.accounts[i], &tokens);
+            }
+        }
+        if conflict && disk.access_token.as_deref().is_some_and(|s| !s.is_empty()) {
+            shared.account_manager.adopt_disk_tokens(event.account_id, &disk);
+        }
+        Ok(())
+    }
 }
 
 impl ProxyHandle {
@@ -312,6 +432,13 @@ impl ProxyHandle {
         let _ = self.shutdown_tx.send(true);
         for h in self.join_handles.drain(..) {
             let _ = h.await;
+        }
+        // A refreshed token rotated just before shutdown must reach disk before a restart reloads it.
+        let save_deadline = tokio::time::Instant::now() + TOKEN_SAVE_SHUTDOWN_WAIT;
+        while self.token_saves_pending.load(Ordering::Acquire) > 0
+            && tokio::time::Instant::now() < save_deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
         if let Some(ref p) = self.config_path {
             clear_server_state(p);
@@ -437,6 +564,19 @@ pub async fn start_proxy_server(
     });
 
     let (shut_tx, shut_rx) = watch::channel(false);
+    let token_saves_pending = Arc::new(AtomicUsize::new(0));
+    if let Some(ref cfg_path) = config_path {
+        let persister = TokenPersister {
+            pool,
+            config_path: cfg_path.clone(),
+            shared: Arc::downgrade(&shared),
+            persist_lock: Arc::new(tokio::sync::Mutex::new(())),
+            pending: token_saves_pending.clone(),
+            shut_rx: shut_rx.clone(),
+            runtime: tokio::runtime::Handle::current(),
+        };
+        am.on_token_refresh(move |event| persister.schedule(event));
+    }
     warmup.spawn_background(token_refresh_ms, write_state_files, shut_rx.clone());
 
     let mut join_handles = Vec::new();
@@ -462,6 +602,7 @@ pub async fn start_proxy_server(
         draining,
         shutdown_tx: shut_tx,
         join_handles,
+        token_saves_pending,
     })
 }
 
@@ -878,8 +1019,20 @@ async fn handle_http_request(
             shared.warmup.record_agy_user_agent(ua);
         }
     } else if pool == PoolKind::Grok {
-        if let Some(ua) = headers.get("user-agent").and_then(|v| v.to_str().ok()) {
-            if let Some(ver) = ua.strip_prefix("grok-shell/").and_then(|s| s.split_whitespace().next()) {
+        // Only the real Grok CLI (`grok-shell/…`) teaches the version other clients borrow. Its
+        // `x-grok-client-version` header is the upstream-facing value; the User-Agent build
+        // number is a different version and is only the fallback when that header is absent.
+        if let Some(ua_ver) = headers
+            .get("user-agent")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|ua| ua.strip_prefix("grok-shell/"))
+        {
+            let header_ver = headers
+                .get("x-grok-client-version")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(ver) = header_ver.or_else(|| ua_ver.split_whitespace().next()) {
                 shared.warmup.record_grok_client_version(ver);
             }
         }

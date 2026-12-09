@@ -24,7 +24,10 @@ use std::time::Duration;
 use teamproxy_core::byok::{
     ensure_shared_byok_config, set_shared_byok_basic_auth, CLAUDE_CODE_SYSTEM_MARKER,
 };
-use teamproxy_core::config::{AccountConfig, ByokConfig, PoolKind, RemoteConfig, TeamProxyConfig};
+use teamproxy_core::config::{
+    load_config, now_ms, save_config_atomic, AccountConfig, ByokConfig, PoolKind, RemoteConfig,
+    TeamProxyConfig,
+};
 use teamproxy_core::providers::cursor::{connect_error_frame, peek_connect_frame, ConnectFramePeek};
 use teamproxy_core::tls::build_http_client;
 use teamproxy_server::remote::start_remote_relay;
@@ -40,6 +43,7 @@ struct CapturedReq {
     referer: Option<String>,
     x_title: Option<String>,
     user_agent: Option<String>,
+    grok_client_version: Option<String>,
     body: Vec<u8>,
 }
 
@@ -100,6 +104,11 @@ where
                             .get("user-agent")
                             .and_then(|v| v.to_str().ok())
                             .map(str::to_string);
+                        let grok_client_version = req
+                            .headers()
+                            .get("x-grok-client-version")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
                         let body = req
                             .into_body()
                             .collect()
@@ -114,6 +123,7 @@ where
                             referer,
                             x_title,
                             user_agent,
+                            grok_client_version,
                             body,
                         };
                         cap.lock().unwrap().push(rec.clone());
@@ -2819,4 +2829,367 @@ async fn agy_single_flight_refresh_queues_pending_exhausted_group_without_droppi
 
     proxy.shutdown(Duration::from_secs(2)).await;
     up_handle.abort();
+}
+
+// ── OAuth refresh persistence (xAI rotates the refresh token on every refresh) ──
+
+type RotateHook = Arc<dyn Fn(usize) + Send + Sync>;
+
+/// Loopback stand-in for xAI. `/oauth2/token` rotates `rt-N` into (`at-N+1`, `rt-N+1`, 60 s expiry)
+/// and answers a spent refresh token with `400 {"error":"invalid_grant"}` — exactly what xAI
+/// does. `/v1/user` and inference accept only the current access token.
+struct GrokMock {
+    port: u16,
+    captured: Arc<Mutex<Vec<CapturedReq>>>,
+    handle: tokio::task::JoinHandle<()>,
+    token_calls: Arc<AtomicUsize>,
+    invalid_grants: Arc<AtomicUsize>,
+}
+
+async fn spawn_grok_mock(token_failure: Option<StatusCode>, on_rotate: Option<RotateHook>) -> GrokMock {
+    let generation = Arc::new(AtomicUsize::new(1));
+    let token_calls = Arc::new(AtomicUsize::new(0));
+    let invalid_grants = Arc::new(AtomicUsize::new(0));
+    let (gen, calls, invalid) = (generation.clone(), token_calls.clone(), invalid_grants.clone());
+    let (port, captured, handle) = spawn_fake_upstream(move |req| {
+        let reply = |status: StatusCode, body: Value| {
+            Response::builder()
+                .status(status)
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::from(body.to_string())))
+                .unwrap()
+        };
+        let current = gen.load(Ordering::SeqCst);
+        if req.path == "/oauth2/token" {
+            calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(status) = token_failure {
+                return reply(status, json!({ "error": "server_error" }));
+            }
+            let form = String::from_utf8_lossy(&req.body).to_string();
+            let presented = form
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("refresh_token="))
+                .unwrap_or("")
+                .to_string();
+            if presented != format!("rt-{current}") {
+                invalid.fetch_add(1, Ordering::SeqCst);
+                return reply(StatusCode::BAD_REQUEST, json!({ "error": "invalid_grant" }));
+            }
+            let next = current + 1;
+            gen.store(next, Ordering::SeqCst);
+            if let Some(ref hook) = on_rotate {
+                hook(next);
+            }
+            return reply(
+                StatusCode::OK,
+                json!({
+                    "access_token": format!("at-{next}"),
+                    "refresh_token": format!("rt-{next}"),
+                    "expires_in": 60,
+                    "token_type": "Bearer",
+                }),
+            );
+        }
+        if req.auth.as_deref() != Some(format!("Bearer at-{current}").as_str()) {
+            return reply(StatusCode::UNAUTHORIZED, json!({ "error": "stale token" }));
+        }
+        if req.path.starts_with("/v1/user") {
+            return reply(
+                StatusCode::OK,
+                json!({
+                    "userId": "user-1",
+                    "email": "grok@example.test",
+                    "teamId": "team-1",
+                    "subscriptionTier": "SuperGrok",
+                }),
+            );
+        }
+        reply(StatusCode::OK, json!({ "ok": true, "path": req.path }))
+    })
+    .await;
+    GrokMock {
+        port,
+        captured,
+        handle,
+        token_calls,
+        invalid_grants,
+    }
+}
+
+/// One-account Grok pool pointed at the mock, written to `<tmp>/teamgrok.json` like a real login.
+fn grok_persist_config(
+    mock_port: u16,
+    tmp: &tempfile::TempDir,
+    expires_at: i64,
+) -> (TeamProxyConfig, PathBuf) {
+    let mut cfg = TeamProxyConfig::create_default(PoolKind::Grok);
+    isolate_shared_byok(&mut cfg, tmp);
+    cfg.proxy.port = 0;
+    cfg.proxy.host = Some("127.0.0.1".to_string());
+    cfg.grok_upstream = Some(format!("http://127.0.0.1:{mock_port}"));
+    cfg.grok_token_url = Some(format!("http://127.0.0.1:{mock_port}/oauth2/token"));
+    cfg.active_warmup = Some(false);
+    cfg.accounts = vec![AccountConfig {
+        name: "grok-1".to_string(),
+        account_type: "oauth".to_string(),
+        provider: Some("grok".to_string()),
+        access_token: Some("at-1".to_string()),
+        refresh_token: Some("rt-1".to_string()),
+        expires_at: Some(expires_at),
+        enabled: Some(true),
+        ..Default::default()
+    }];
+    let cfg_path = tmp.path().join("teamgrok.json");
+    save_config_atomic(&cfg_path, &cfg).unwrap();
+    (cfg, cfg_path)
+}
+
+fn disk_account(cfg_path: &std::path::Path) -> AccountConfig {
+    load_config(cfg_path).unwrap().unwrap().accounts[0].clone()
+}
+
+/// `POST /teamgrok/reload` authenticated with the proxy key stored in the pool's config file.
+async fn post_grok_reload(port: u16, cfg_path: &std::path::Path) -> Value {
+    let key = load_config(cfg_path).unwrap().unwrap().proxy.api_key.unwrap();
+    build_http_client(Some(Duration::from_secs(10)), false)
+        .unwrap()
+        .post(format!("http://127.0.0.1:{port}/teamgrok/reload"))
+        .header("x-api-key", key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+async fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    for _ in 0..250 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+#[tokio::test]
+async fn grok_rotated_refresh_token_is_persisted_and_survives_restart() {
+    let mock = spawn_grok_mock(None, None).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, cfg_path) = grok_persist_config(mock.port, &tmp, 1_000);
+
+    let proxy = start_proxy_server(cfg, Some(cfg_path.clone()), false).await.unwrap();
+    let res = post_grok_reload(proxy.port, &cfg_path).await;
+    assert_eq!(res["measured"], 1, "reload result: {res}");
+    // Shutdown right after the refresh: it must still wait for the rotated token to reach disk.
+    proxy.shutdown(Duration::from_secs(2)).await;
+    let disk = disk_account(&cfg_path);
+    assert_eq!(disk.access_token.as_deref(), Some("at-2"));
+    assert_eq!(disk.refresh_token.as_deref(), Some("rt-2"));
+    assert!(disk.expires_at.is_some_and(|e| e > now_ms()));
+
+    // Restart from what is on disk, as `teamgrok server` does after a reboot: the next refresh
+    // must use rt-2 (rt-1 is spent upstream) and keep the account active.
+    let reloaded = load_config(&cfg_path).unwrap().unwrap();
+    let proxy2 = start_proxy_server(reloaded, Some(cfg_path.clone()), false).await.unwrap();
+    let res2 = post_grok_reload(proxy2.port, &cfg_path).await;
+    assert_eq!(res2["measured"], 1, "reload after restart: {res2}");
+    let status = proxy2.account_manager.get_status(true);
+    assert_eq!(status["accounts"][0]["status"], "active", "status: {status}");
+    assert!(status["accounts"][0]["errorReason"].is_null(), "status: {status}");
+    proxy2.shutdown(Duration::from_secs(2)).await;
+    let disk = disk_account(&cfg_path);
+    assert_eq!(disk.access_token.as_deref(), Some("at-3"));
+    assert_eq!(disk.refresh_token.as_deref(), Some("rt-3"));
+    assert_eq!(mock.invalid_grants.load(Ordering::SeqCst), 0, "a spent refresh token was replayed");
+    assert_eq!(mock.token_calls.load(Ordering::SeqCst), 2);
+    mock.handle.abort();
+}
+
+#[tokio::test]
+async fn late_refresh_keeps_newer_disk_credential_and_adopts_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("teamgrok.json");
+    let external_expiry = now_ms() + 10 * 60 * 60 * 1000;
+    // Another process (a second server or the CLI) rotates and saves while our refresh is in flight.
+    let hook_path = cfg_path.clone();
+    let on_rotate: RotateHook = Arc::new(move |_| {
+        let mut disk = load_config(&hook_path).unwrap().unwrap();
+        disk.accounts[0].access_token = Some("at-external".to_string());
+        disk.accounts[0].refresh_token = Some("rt-external".to_string());
+        disk.accounts[0].expires_at = Some(external_expiry);
+        save_config_atomic(&hook_path, &disk).unwrap();
+    });
+    let mock = spawn_grok_mock(None, Some(on_rotate)).await;
+    let (cfg, cfg_path) = grok_persist_config(mock.port, &tmp, 1_000);
+
+    let proxy = start_proxy_server(cfg, Some(cfg_path.clone()), false).await.unwrap();
+    let res = post_grok_reload(proxy.port, &cfg_path).await;
+    assert_eq!(res["measured"], 1, "reload result: {res}");
+    let am = proxy.account_manager.clone();
+    wait_until("the live account to adopt the newer disk credential", || {
+        am.list_all_accounts()[0].credential == "at-external"
+    })
+    .await;
+    assert_eq!(am.list_all_accounts()[0].refresh_token.as_deref(), Some("rt-external"));
+    proxy.shutdown(Duration::from_secs(2)).await;
+
+    let disk = disk_account(&cfg_path);
+    assert_eq!(disk.access_token.as_deref(), Some("at-external"));
+    assert_eq!(disk.refresh_token.as_deref(), Some("rt-external"));
+    assert_eq!(disk.expires_at, Some(external_expiry));
+    mock.handle.abort();
+}
+
+#[tokio::test]
+async fn refresh_overwrites_disk_credential_left_staler_by_a_failed_save() {
+    let mock = spawn_grok_mock(None, None).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, cfg_path) = grok_persist_config(mock.port, &tmp, 1_000);
+    // Disk lags the live credential (an earlier save failed): different tokens, older expiry.
+    let mut stale = load_config(&cfg_path).unwrap().unwrap();
+    stale.accounts[0].access_token = Some("at-0".to_string());
+    stale.accounts[0].refresh_token = Some("rt-0".to_string());
+    stale.accounts[0].expires_at = Some(500);
+    save_config_atomic(&cfg_path, &stale).unwrap();
+
+    let proxy = start_proxy_server(cfg, Some(cfg_path.clone()), false).await.unwrap();
+    let res = post_grok_reload(proxy.port, &cfg_path).await;
+    assert_eq!(res["measured"], 1, "reload result: {res}");
+    proxy.shutdown(Duration::from_secs(2)).await;
+
+    let disk = disk_account(&cfg_path);
+    assert_eq!(disk.access_token.as_deref(), Some("at-2"));
+    assert_eq!(disk.refresh_token.as_deref(), Some("rt-2"));
+    mock.handle.abort();
+}
+
+#[tokio::test]
+async fn lapsed_token_sweep_honors_failed_refresh_backoff() {
+    let mock = spawn_grok_mock(Some(StatusCode::INTERNAL_SERVER_ERROR), None).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, cfg_path) = grok_persist_config(mock.port, &tmp, 1_000);
+
+    let proxy = start_proxy_server(cfg, Some(cfg_path.clone()), false).await.unwrap();
+    assert_eq!(proxy.account_manager.refresh_lapsed_tokens().await, 1);
+    assert_eq!(mock.token_calls.load(Ordering::SeqCst), 1);
+    // Inside the backoff window the next sweep must not hit the token endpoint again.
+    assert_eq!(proxy.account_manager.refresh_lapsed_tokens().await, 0);
+    assert_eq!(mock.token_calls.load(Ordering::SeqCst), 1);
+    proxy.shutdown(Duration::from_secs(2)).await;
+
+    let disk = disk_account(&cfg_path);
+    assert_eq!(disk.access_token.as_deref(), Some("at-1"));
+    assert_eq!(disk.refresh_token.as_deref(), Some("rt-1"));
+    mock.handle.abort();
+}
+
+#[tokio::test]
+async fn grok_records_x_grok_client_version_header_over_user_agent_build() {
+    let mock = spawn_grok_mock(None, None).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, _cfg_path) = grok_persist_config(mock.port, &tmp, 9_999_999_999_999);
+    let master_key = ensure_shared_byok_config(&tmp.path().join("teamproxy-byok.json"))
+        .unwrap()
+        .api_key;
+
+    let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+    let r_cli = client
+        .post(format!("{}/v1/responses", proxy.base_url()))
+        .header("user-agent", "grok-shell/2.0.13 (linux)")
+        .header("x-grok-client-version", "1.0.104")
+        .header("content-type", "application/json")
+        .body(r#"{"model":"grok-4","input":"hi"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_cli.status(), StatusCode::OK);
+
+    // A third-party BYOK client sends no version header: it must borrow the CLI's header value.
+    let r_byok = client
+        .post(format!("{}/byok/v1/responses", proxy.base_url()))
+        .header("x-api-key", &master_key)
+        .header("content-type", "application/json")
+        .body(r#"{"model":"grok-4","input":"hi"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_byok.status(), StatusCode::OK);
+    let versions: Vec<Option<String>> = mock
+        .captured
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.path == "/v1/responses")
+        .map(|r| r.grok_client_version.clone())
+        .collect();
+    assert_eq!(
+        versions,
+        vec![Some("1.0.104".to_string()), Some("1.0.104".to_string())]
+    );
+
+    proxy.shutdown(Duration::from_secs(2)).await;
+    mock.handle.abort();
+}
+
+#[tokio::test]
+async fn grok_reload_refreshes_token_first_and_records_subscription_tier() {
+    let mock = spawn_grok_mock(None, None).await;
+    let tmp = tempfile::tempdir().unwrap();
+    // Not yet expired, but inside the 5-minute refresh window.
+    let (mut cfg, cfg_path) = grok_persist_config(mock.port, &tmp, now_ms() + 60_000);
+    cfg.accounts.push(AccountConfig {
+        name: "grok-off".to_string(),
+        account_type: "oauth".to_string(),
+        provider: Some("grok".to_string()),
+        access_token: Some("at-off".to_string()),
+        refresh_token: Some("rt-off".to_string()),
+        expires_at: Some(9_999_999_999_999),
+        enabled: Some(false),
+        ..Default::default()
+    });
+    save_config_atomic(&cfg_path, &cfg).unwrap();
+
+    let proxy = start_proxy_server(cfg, Some(cfg_path.clone()), false).await.unwrap();
+    let res = post_grok_reload(proxy.port, &cfg_path).await;
+    assert_eq!(res["measured"], 1, "reload result: {res}");
+
+    let user_auths: Vec<Option<String>> = mock
+        .captured
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.path.starts_with("/v1/user"))
+        .map(|r| r.auth.clone())
+        .collect();
+    assert_eq!(
+        user_auths,
+        vec![Some("Bearer at-2".to_string())],
+        "the lookup must use the refreshed token and skip the disabled account"
+    );
+    let status = proxy.account_manager.get_status(true);
+    let acct = status["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "grok-1")
+        .unwrap()
+        .clone();
+    assert_eq!(acct["planType"], "SuperGrok", "status: {status}");
+    let live = proxy
+        .account_manager
+        .list_all_accounts()
+        .into_iter()
+        .find(|a| a.name == "grok-1")
+        .unwrap();
+    assert_eq!(live.email.as_deref(), Some("grok@example.test"));
+    assert_eq!(live.team_id.as_deref(), Some("team-1"));
+    assert_eq!(live.account_uuid.as_deref(), Some("user-1"));
+    proxy.shutdown(Duration::from_secs(2)).await;
+
+    let disk = disk_account(&cfg_path);
+    assert_eq!(disk.access_token.as_deref(), Some("at-2"));
+    mock.handle.abort();
 }
