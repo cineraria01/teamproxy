@@ -119,6 +119,100 @@ fn validate_suyalabs_identity(identity: &str) -> Result<()> {
     Ok(())
 }
 
+const APP_BUNDLE_NAME: &str = "TeamProxy.app";
+/// `.noindex` suffix keeps Spotlight from indexing the staged app copy.
+const DMG_STAGE_DIR_NAME: &str = ".dmg-stage.noindex";
+const LEGACY_DMG_STAGE_DIR_NAME: &str = ".dmg-stage";
+#[cfg(not(test))]
+const LSREGISTER: &str = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
+
+fn dmg_stage_dir(dist: &Path) -> PathBuf {
+    dist.join(DMG_STAGE_DIR_NAME)
+}
+
+/// DMG staging folder that is (re)created empty and always removed when dropped,
+/// so an error between staging and `hdiutil create` never leaves a stray app copy behind.
+struct StageDirGuard {
+    dir: PathBuf,
+}
+
+impl StageDirGuard {
+    fn create(dir: PathBuf) -> Result<Self> {
+        if dir.exists() {
+            fs::remove_dir_all(&dir)
+                .with_context(|| format!("DMG 스테이징 폴더 정리 실패: {}", dir.display()))?;
+        }
+        fs::create_dir_all(&dir)
+            .with_context(|| format!("DMG 스테이징 폴더 생성 실패: {}", dir.display()))?;
+        Ok(Self { dir })
+    }
+
+    fn path(&self) -> &Path {
+        &self.dir
+    }
+}
+
+impl Drop for StageDirGuard {
+    fn drop(&mut self) {
+        unregister_from_launch_services(&self.dir.join(APP_BUNDLE_NAME));
+        if self.dir.exists() {
+            if let Err(e) = fs::remove_dir_all(&self.dir) {
+                eprintln!(
+                    "[xtask] 경고: DMG 스테이징 폴더 삭제 실패 ({}): {e}",
+                    self.dir.display()
+                );
+            }
+        }
+    }
+}
+
+/// Best-effort `lsregister -u`; never fails the build.
+#[cfg(not(test))]
+fn unregister_from_launch_services(app: &Path) {
+    if !app.exists() {
+        return;
+    }
+    match Command::new(LSREGISTER).arg("-u").arg(app).output() {
+        Ok(out) if out.status.success() => {
+            println!("[xtask] LaunchServices 등록 해제: {}", app.display());
+        }
+        Ok(out) => eprintln!(
+            "[xtask] 경고: lsregister -u 실패 (exit {:?}, 계속 진행): {}",
+            out.status.code(),
+            app.display()
+        ),
+        Err(e) => eprintln!(
+            "[xtask] 경고: lsregister 실행 실패 (계속 진행): {} — {e}",
+            app.display()
+        ),
+    }
+}
+
+/// Tests never touch the host LaunchServices database; they only record the request.
+#[cfg(test)]
+fn unregister_from_launch_services(app: &Path) {
+    tests::UNREGISTERED.with(|calls| calls.borrow_mut().push(app.to_path_buf()));
+}
+
+/// Unregister the locally assembled `dist/TeamProxy.app` from LaunchServices and delete it.
+/// Failures are reported as warnings only: the DMG is already complete at this point.
+fn discard_local_app_bundle(app_dir: &Path) {
+    unregister_from_launch_services(app_dir);
+    if !app_dir.exists() {
+        return;
+    }
+    match fs::remove_dir_all(app_dir) {
+        Ok(()) => println!(
+            "[xtask] 로컬 앱 번들 삭제 (Spotlight 중복 방지): {}",
+            app_dir.display()
+        ),
+        Err(e) => eprintln!(
+            "[xtask] 경고: 로컬 앱 번들 삭제 실패, 직접 지워 주세요 ({}): {e}",
+            app_dir.display()
+        ),
+    }
+}
+
 pub fn package_macos(sign: bool, notarize: bool, target: Option<&str>) -> Result<()> {
     if teamproxy_platform::platform_name() != "macos" {
         bail!("package-macos는 macOS 호스트에서만 실행할 수 있습니다.");
@@ -146,7 +240,7 @@ pub fn package_macos(sign: bool, notarize: bool, target: Option<&str>) -> Result
 
     let dist = root.join("dist");
     fs::create_dir_all(&dist)?;
-    let app_dir = dist.join("TeamProxy.app");
+    let app_dir = dist.join(APP_BUNDLE_NAME);
     if app_dir.exists() {
         fs::remove_dir_all(&app_dir)?;
     }
@@ -249,37 +343,44 @@ pub fn package_macos(sign: bool, notarize: bool, target: Option<&str>) -> Result
         fs::remove_file(&dmg_path)?;
     }
 
-    let stage_dir = dist.join(".dmg-stage");
-    if stage_dir.exists() {
-        fs::remove_dir_all(&stage_dir)?;
-    }
-    fs::create_dir_all(&stage_dir)?;
-    // Preserve code signature & permissions when copying .app bundle via `ditto`
-    run_checked(
-        Command::new("ditto").args([
-            app_dir.as_os_str(),
-            stage_dir.join("TeamProxy.app").as_os_str(),
-        ]),
-        "ditto TeamProxy.app",
-    )?;
-    teamproxy_platform::create_multicall_link(Path::new("/Applications"), &stage_dir, "Applications")?;
+    // Older builds staged into an indexable `dist/.dmg-stage`; drop any leftover so Spotlight forgets it.
+    let _ = fs::remove_dir_all(dist.join(LEGACY_DMG_STAGE_DIR_NAME));
+    {
+        // The guard removes `.dmg-stage.noindex` on every exit path, including `?` errors below.
+        let stage = StageDirGuard::create(dmg_stage_dir(&dist))?;
+        // Preserve code signature & permissions when copying .app bundle via `ditto`
+        run_checked(
+            Command::new("ditto").args([
+                app_dir.as_os_str(),
+                stage.path().join(APP_BUNDLE_NAME).as_os_str(),
+            ]),
+            "ditto TeamProxy.app",
+        )?;
+        teamproxy_platform::create_multicall_link(
+            Path::new("/Applications"),
+            stage.path(),
+            "Applications",
+        )?;
 
-    run_checked(
-        Command::new("hdiutil").args([
-            "create",
-            "-volname",
-            "TeamProxy",
-            "-srcfolder",
-            &stage_dir.to_string_lossy(),
-            "-ov",
-            "-format",
-            "UDZO",
-            &dmg_path.to_string_lossy(),
-        ]),
-        "hdiutil create DMG",
-    )?;
-    let _ = fs::remove_dir_all(&stage_dir);
+        run_checked(
+            Command::new("hdiutil").args([
+                "create",
+                "-volname",
+                "TeamProxy",
+                "-srcfolder",
+                &stage.path().to_string_lossy(),
+                "-ov",
+                "-format",
+                "UDZO",
+                &dmg_path.to_string_lossy(),
+            ]),
+            "hdiutil create DMG",
+        )?;
+    }
     println!("[xtask] DMG 생성 완료: {}", dmg_path.display());
+    // The DMG now carries the app; a leftover `dist/TeamProxy.app` would show up next to
+    // `/Applications/TeamProxy.app` in Spotlight / Launchpad, so unregister and delete it.
+    discard_local_app_bundle(&app_dir);
 
     if let Some(ref env_map) = asc {
         if sign {
@@ -548,6 +649,90 @@ pub fn generate_checksums(dir: &Path) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+
+    thread_local! {
+        /// Paths the cfg(test) `unregister_from_launch_services` stub was asked to unregister.
+        pub(super) static UNREGISTERED: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn take_unregistered() -> Vec<PathBuf> {
+        UNREGISTERED.with(|calls| std::mem::take(&mut *calls.borrow_mut()))
+    }
+
+    fn fresh_tmp(tag: &str) -> PathBuf {
+        let tmp = std::env::temp_dir().join(format!("xtask-{tag}-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        tmp
+    }
+
+    fn fake_app_bundle(dir: &Path) {
+        let macos = dir.join("Contents").join("MacOS");
+        fs::create_dir_all(&macos).unwrap();
+        fs::write(macos.join("teamproxy-gui"), b"bin").unwrap();
+        fs::write(dir.join("Contents").join("Info.plist"), b"plist").unwrap();
+    }
+
+    #[test]
+    fn dmg_stage_dir_is_excluded_from_spotlight() {
+        let dist = Path::new("/tmp/dist");
+        let stage = dmg_stage_dir(dist);
+        assert_eq!(stage, dist.join(".dmg-stage.noindex"));
+        assert!(stage.file_name().unwrap().to_string_lossy().ends_with(".noindex"));
+        assert_ne!(stage, dist.join(LEGACY_DMG_STAGE_DIR_NAME));
+    }
+
+    #[test]
+    fn stage_guard_recreates_empty_dir_and_cleans_up_on_drop() {
+        let dist = fresh_tmp("stage-guard");
+        let stage_path = dmg_stage_dir(&dist);
+        fs::create_dir_all(stage_path.join("stale")).unwrap();
+        take_unregistered();
+        {
+            let stage = StageDirGuard::create(stage_path.clone()).unwrap();
+            assert!(stage.path().is_dir());
+            assert!(!stage.path().join("stale").exists(), "이전 스테이징 잔여물이 비워져야 함");
+            fake_app_bundle(&stage.path().join(APP_BUNDLE_NAME));
+        }
+        assert!(!stage_path.exists(), "drop 시 스테이징 폴더가 지워져야 함");
+        assert_eq!(take_unregistered(), vec![stage_path.join(APP_BUNDLE_NAME)]);
+        let _ = fs::remove_dir_all(&dist);
+    }
+
+    #[test]
+    fn stage_guard_cleans_up_when_a_later_step_fails() {
+        fn staged_then_fail(stage_path: PathBuf) -> Result<()> {
+            let stage = StageDirGuard::create(stage_path)?;
+            fake_app_bundle(&stage.path().join(APP_BUNDLE_NAME));
+            bail!("hdiutil create DMG 실패 (모의)");
+        }
+        let dist = fresh_tmp("stage-guard-err");
+        let stage_path = dmg_stage_dir(&dist);
+        assert!(staged_then_fail(stage_path.clone()).is_err());
+        assert!(!stage_path.exists(), "오류 경로에서도 스테이징 폴더가 지워져야 함");
+        let _ = fs::remove_dir_all(&dist);
+    }
+
+    #[test]
+    fn discard_local_app_bundle_unregisters_then_deletes_and_keeps_dmg() {
+        let dist = fresh_tmp("discard-app");
+        let app = dist.join(APP_BUNDLE_NAME);
+        fake_app_bundle(&app);
+        let dmg = dist.join("TeamProxy-2.0.0-macos-arm64.dmg");
+        fs::write(&dmg, b"dmg").unwrap();
+        take_unregistered();
+
+        discard_local_app_bundle(&app);
+        assert!(!app.exists(), "dist/TeamProxy.app이 지워져야 함");
+        assert!(dmg.is_file(), "DMG는 남아야 함");
+        assert_eq!(take_unregistered(), vec![app.clone()]);
+
+        // Second call (already gone) must not panic or error.
+        discard_local_app_bundle(&app);
+        assert!(!app.exists());
+        let _ = fs::remove_dir_all(&dist);
+    }
 
     #[test]
     fn signing_identity_guard_blocks_selvi_and_requires_suyalabs() {
