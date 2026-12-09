@@ -514,21 +514,29 @@ impl AccountManager {
         if st.manual_now(now).is_some() {
             return false;
         }
-        let Some(best_id) = st.select_best(None, None, now) else {
+        let primary_model = st.primary_model();
+        let Some(best_id) = st.select_best(None, primary_model, now) else {
             return false;
         };
         let best_idx = st.index_of_id(best_id).unwrap();
         if best_idx == st.current_index {
             return false;
         }
-        let cur_prio = st
+        let cur_usable = st
             .accounts
             .get(st.current_index)
-            .map(|a| a.priority.unwrap_or(i64::MAX))
-            .unwrap_or(i64::MAX);
-        let best_prio = st.accounts[best_idx].priority.unwrap_or(i64::MAX);
-        if best_prio >= cur_prio {
-            return false;
+            .map(|a| a.id)
+            .is_some_and(|cur_id| st.is_usable_now_by_id(cur_id, now));
+        if cur_usable {
+            let cur_prio = st
+                .accounts
+                .get(st.current_index)
+                .map(|a| a.priority.unwrap_or(i64::MAX))
+                .unwrap_or(i64::MAX);
+            let best_prio = st.accounts[best_idx].priority.unwrap_or(i64::MAX);
+            if best_prio >= cur_prio {
+                return false;
+            }
         }
         st.current_index = best_idx;
         true
@@ -1999,23 +2007,30 @@ impl AccountManager {
         let total_count = accounts_json.len();
         let mut root = serde_json::Map::new();
         if include_identity {
-            let cur_usable = usable_flags.get(st.current_index).copied().unwrap_or(false);
-            let cur_acct = st.accounts.get(st.current_index);
+            let cur_idx = manual_id
+                .and_then(|mid| st.index_of_id(mid))
+                .filter(|&idx| usable_flags.get(idx).copied().unwrap_or(false))
+                .or_else(|| {
+                    usable_flags
+                        .get(st.current_index)
+                        .copied()
+                        .unwrap_or(false)
+                        .then_some(st.current_index)
+                })
+                .or_else(|| {
+                    order_ids
+                        .iter()
+                        .filter_map(|&id| st.index_of_id(id))
+                        .find(|&idx| usable_flags.get(idx).copied().unwrap_or(false))
+                });
+            let cur_acct = cur_idx.and_then(|idx| st.accounts.get(idx));
             root.insert(
                 "currentAccount".to_string(),
-                if cur_usable {
-                    json!(cur_acct.map(|a| a.name.clone()))
-                } else {
-                    Value::Null
-                },
+                json!(cur_acct.map(|a| a.name.clone())),
             );
             root.insert(
                 "currentAccountUuid".to_string(),
-                if cur_usable {
-                    json!(cur_acct.and_then(|a| a.account_uuid.clone()))
-                } else {
-                    Value::Null
-                },
+                json!(cur_acct.and_then(|a| a.account_uuid.clone())),
             );
             root.insert("modelRoutes".to_string(), json!(st.model_routes(now)));
             let manual_val = manual_id.and_then(|mid| {
@@ -2705,6 +2720,10 @@ impl ManagerState {
         Some("limit")
     }
 
+    fn primary_model(&self) -> Option<&'static str> {
+        (self.provider == PoolKind::Agy).then_some("gemini")
+    }
+
     fn release_manual_inner(&mut self, why: &str, repick: bool, now: i64) -> Option<String> {
         let id = self.manual_account_id.take()?;
         let name = self.account_by_id(id).map(|a| a.name.clone());
@@ -2712,7 +2731,8 @@ impl ManagerState {
             info!("[TeamClaude] Manual account \"{n}\" released: {why} — back to the automatic order");
         }
         if repick {
-            if let Some(best_id) = self.select_best(None, None, now) {
+            let primary_model = self.primary_model();
+            if let Some(best_id) = self.select_best(None, primary_model, now) {
                 if let Some(idx) = self.index_of_id(best_id) {
                     self.current_index = idx;
                 }
@@ -2909,8 +2929,19 @@ impl ManagerState {
         let current_ok = current_id.is_some_and(|cid| self.is_available_by_id(cid, model, now));
         if !current_ok {
             let best = self.select_best(None, model, now);
-            if model.is_some() && current_id.is_some_and(|cid| self.is_available_by_id(cid, None, now))
-            {
+            let keep_current_sticky = model.is_some()
+                && current_id.is_some_and(|cid| {
+                    let is_agy = self
+                        .account_by_id(cid)
+                        .is_some_and(|a| a.provider == PoolKind::Agy);
+                    if is_agy {
+                        agy_model_group(model) != Some("gemini")
+                            && self.is_available_by_id(cid, Some("gemini"), now)
+                    } else {
+                        self.is_available_by_id(cid, None, now)
+                    }
+                });
+            if keep_current_sticky {
                 return best;
             }
             if let Some(bid) = best {
@@ -3162,7 +3193,8 @@ impl ManagerState {
         if self.manual_now(now).is_some() {
             return;
         }
-        let Some(best_id) = self.select_best(None, None, now) else {
+        let primary_model = self.primary_model();
+        let Some(best_id) = self.select_best(None, primary_model, now) else {
             return;
         };
         let best_idx = self.index_of_id(best_id).unwrap();
@@ -3170,11 +3202,11 @@ impl ManagerState {
             return;
         }
         let cur_id = self.accounts.get(self.current_index).map(|a| a.id);
-        let cur_avail = cur_id.is_some_and(|cid| self.is_available_by_id(cid, None, now));
+        let cur_avail = cur_id.is_some_and(|cid| self.is_available_by_id(cid, primary_model, now));
         let strictly_better = cur_id.is_some_and(|cid| {
             let best = self.account_by_id(best_id).unwrap();
             let cur = self.account_by_id(cid).unwrap();
-            self.selection_compare(best, cur, None, now) == std::cmp::Ordering::Less
+            self.selection_compare(best, cur, primary_model, now) == std::cmp::Ordering::Less
         });
         if cur_avail && !strictly_better {
             return;
@@ -3226,5 +3258,171 @@ impl ManagerState {
         a.error_reason = Some(reason.to_string());
         a.error_from_refresh = reason == "refresh-failed";
         a.error_from_usage_poll = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_agy_account(name: &str, enabled: Option<bool>, priority: Option<i64>) -> AccountConfig {
+        AccountConfig {
+            name: name.to_string(),
+            account_type: "oauth".to_string(),
+            provider: Some("agy".to_string()),
+            account_uuid: Some(format!("uuid-{name}")),
+            access_token: Some(format!("tok-{name}")),
+            refresh_token: Some(format!("rt-{name}")),
+            enabled,
+            priority,
+            ..Default::default()
+        }
+    }
+
+    fn make_agy_groups(gemini_util: f64, third_party_util: f64, reset_ms: i64) -> AgyGroups {
+        AgyGroups {
+            gemini: AgyGroupQuota {
+                five_hour: AgyWindow {
+                    utilization: Some(gemini_util),
+                    reset: Some(reset_ms),
+                },
+                weekly: AgyWindow {
+                    utilization: Some(gemini_util),
+                    reset: Some(reset_ms + 86_400_000),
+                },
+                blocked_until: None,
+                blocked_reason: None,
+            },
+            third_party: AgyGroupQuota {
+                five_hour: AgyWindow {
+                    utilization: Some(third_party_util),
+                    reset: Some(reset_ms),
+                },
+                weekly: AgyWindow {
+                    utilization: Some(third_party_util),
+                    reset: Some(reset_ms + 86_400_000),
+                },
+                blocked_until: None,
+                blocked_reason: None,
+            },
+        }
+    }
+
+    #[test]
+    fn agy_gemini_exhausted_reports_usable_current_account_and_advances_current_index() {
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Agy);
+        cfg.accounts = vec![
+            make_agy_account("agy-1", None, None),
+            make_agy_account("agy-2", None, None),
+        ];
+        let am = AccountManager::from_config(&cfg);
+        let accts = am.list_all_accounts();
+        let reset_ms = now_ms() + 3_600_000;
+
+        // agy-1: gemini 100% exhausted, 3p available; agy-2: both available.
+        am.update_agy_quota(accts[0].id, make_agy_groups(1.0, 0.1, reset_ms), None);
+        am.update_agy_quota(accts[1].id, make_agy_groups(0.2, 0.2, reset_ms), None);
+
+        // Even before any request (current_index is still 0), get_status must report agy-2, not null.
+        assert_eq!(am.state.lock().unwrap().current_index, 0);
+        let status = am.get_status(true);
+        assert_eq!(status["currentAccount"], "agy-2");
+        assert_eq!(status["currentAccountUuid"], "uuid-agy-2");
+        assert_eq!(status["usableCount"], 1);
+        assert_eq!(status["accounts"][0]["usable"], false);
+        assert_eq!(status["accounts"][1]["usable"], true);
+
+        // Gemini request must route to agy-2 AND advance current_index from 0 to 1.
+        let active = am
+            .get_active_account(None, Some("gemini-2.5-pro"))
+            .expect("agy-2 should serve gemini-2.5-pro");
+        assert_eq!(active.name, "agy-2");
+        assert_eq!(am.state.lock().unwrap().current_index, 1);
+        assert_eq!(am.get_status(true)["currentAccount"], "agy-2");
+    }
+
+    #[test]
+    fn agy_3p_only_exhausted_routes_3p_without_moving_current_account() {
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Agy);
+        cfg.accounts = vec![
+            make_agy_account("agy-1", None, None),
+            make_agy_account("agy-2", None, None),
+        ];
+        let am = AccountManager::from_config(&cfg);
+        let accts = am.list_all_accounts();
+        let reset_ms = now_ms() + 3_600_000;
+
+        // agy-1: gemini available, 3p 100% exhausted; agy-2: both available.
+        am.update_agy_quota(accts[0].id, make_agy_groups(0.1, 1.0, reset_ms), None);
+        am.update_agy_quota(accts[1].id, make_agy_groups(0.2, 0.2, reset_ms), None);
+
+        // 3p request bypasses to agy-2, while current_index and currentAccount stay pinned on agy-1.
+        let routed = am
+            .get_active_account(None, Some("claude-sonnet-4"))
+            .expect("agy-2 should serve claude-sonnet-4");
+        assert_eq!(routed.name, "agy-2");
+        assert_eq!(am.state.lock().unwrap().current_index, 0);
+        assert_eq!(am.get_status(true)["currentAccount"], "agy-1");
+    }
+
+    #[test]
+    fn agy_all_gemini_exhausted_reports_null_current_account() {
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Agy);
+        cfg.accounts = vec![
+            make_agy_account("agy-1", None, None),
+            make_agy_account("agy-2", None, None),
+        ];
+        let am = AccountManager::from_config(&cfg);
+        let accts = am.list_all_accounts();
+        let reset_ms = now_ms() + 3_600_000;
+
+        am.update_agy_quota(accts[0].id, make_agy_groups(1.0, 0.1, reset_ms), None);
+        am.update_agy_quota(accts[1].id, make_agy_groups(1.0, 0.1, reset_ms), None);
+
+        let status = am.get_status(true);
+        assert!(status["currentAccount"].is_null());
+        assert!(status["currentAccountUuid"].is_null());
+        assert_eq!(status["usableCount"], 0);
+    }
+
+    #[test]
+    fn apply_startup_priority_moves_off_unusable_zero_account() {
+        let reset_ms = now_ms() + 3_600_000;
+
+        // Case 1: AGY index-0 has gemini exhausted, index-1 is usable with equal priority.
+        let mut cfg_exhausted = TeamProxyConfig::create_default(PoolKind::Agy);
+        cfg_exhausted.accounts = vec![
+            make_agy_account("agy-1", None, None),
+            make_agy_account("agy-2", None, None),
+        ];
+        let am_exhausted = AccountManager::from_config(&cfg_exhausted);
+        let accts = am_exhausted.list_all_accounts();
+        am_exhausted.update_agy_quota(accts[0].id, make_agy_groups(1.0, 0.1, reset_ms), None);
+        am_exhausted.update_agy_quota(accts[1].id, make_agy_groups(0.2, 0.2, reset_ms), None);
+
+        assert!(am_exhausted.apply_startup_priority());
+        assert_eq!(am_exhausted.state.lock().unwrap().current_index, 1);
+        assert_eq!(am_exhausted.get_status(true)["currentAccount"], "agy-2");
+
+        // Case 2: index-0 is disabled, index-1 is enabled and usable with equal priority.
+        let mut cfg_disabled = TeamProxyConfig::create_default(PoolKind::Agy);
+        cfg_disabled.accounts = vec![
+            make_agy_account("agy-1", Some(false), None),
+            make_agy_account("agy-2", Some(true), None),
+        ];
+        let am_disabled = AccountManager::from_config(&cfg_disabled);
+        assert!(am_disabled.apply_startup_priority());
+        assert_eq!(am_disabled.state.lock().unwrap().current_index, 1);
+        assert_eq!(am_disabled.get_status(true)["currentAccount"], "agy-2");
+
+        // Case 3: both usable with equal priority -> keeps index 0 (no unnecessary churn).
+        let mut cfg_both_ok = TeamProxyConfig::create_default(PoolKind::Agy);
+        cfg_both_ok.accounts = vec![
+            make_agy_account("agy-1", None, None),
+            make_agy_account("agy-2", None, None),
+        ];
+        let am_both_ok = AccountManager::from_config(&cfg_both_ok);
+        assert!(!am_both_ok.apply_startup_priority());
+        assert_eq!(am_both_ok.state.lock().unwrap().current_index, 0);
     }
 }

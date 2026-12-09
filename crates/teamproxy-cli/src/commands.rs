@@ -11,7 +11,12 @@ use teamproxy_core::app_json::{
     account_views, format_login_auth_url, format_login_done_err, format_login_done_ok,
     format_login_waiting,
 };
-use teamproxy_core::byok::{disable_byok, enable_byok, normalize_byok_config, rotate_byok_key};
+use teamproxy_core::byok::{
+    clear_shared_byok_basic_auth, disable_byok, enable_byok, ensure_shared_byok_config,
+    format_byok_base_url, get_shared_byok_path, normalize_byok_config_with_shared,
+    rotate_byok_key, rotate_shared_byok_key, set_shared_byok_basic_auth, SHARED_BYOK_ENV_VAR,
+    SHARED_BYOK_FILENAME,
+};
 use teamproxy_core::codex_session::is_codex_session_id;
 use teamproxy_core::config::{
     atomic_config_update, clear_server_state, get_config_path, get_quota_cache_path,
@@ -327,8 +332,14 @@ fn print_help(pool: PoolKind) {
   subscription <이름> cancel|clear|disabled|ok    구독 해지/비활성 추적
 
 BYOK & 원격:
-  byok on|off|rotate|status [--allow-local-without-key] [--json]
+  byok on|off|rotate [--shared]|status [--allow-local-without-key] [--json]
       BYOK 고정키 자동 생성·켜기·끄기·교체·상태 조회
+  byok shared status|rotate [--json]
+      전 풀 공용 BYOK 마스터 키 상태 조회·재발급
+  byok auth set --user <아이디> (--password <비밀번호> | --password-stdin) [--json]
+      공용 BYOK HTTP Basic Auth 계정 설정
+  byok auth clear [--json]
+      공용 BYOK HTTP Basic Auth 해제
   remote on|off|status|token [--rotate]|use <URL> [--off]
       Tailscale serve 원격 접근 및 원격 클라이언트 모드
   api <METHOD> <PATH> [--data JSON]               프록시 경유 API 호출
@@ -2273,13 +2284,54 @@ async fn cmd_env(pool: PoolKind, config_path: &Path, _args: &[String]) -> Result
     Ok(0)
 }
 
-// ── BYOK subcommand (auto-generating strong fixed key on `byok on`) ──────
+// ── BYOK subcommand (shared master key, Basic Auth, and per-pool controls) ─
+
+fn strip_sensitive_byok_fields(val: &mut Value) {
+    if let Some(obj) = val.as_object_mut() {
+        obj.remove("password");
+        obj.remove("passwordHash");
+        obj.remove("password_hash");
+    }
+}
+
+fn read_byok_auth_credentials(args: &[String]) -> Result<(String, String)> {
+    let user = flag_value(args, "--user")
+        .or_else(|| flag_value(args, "--username"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("--user <아이디>를 지정해야 합니다."))?;
+    if user.contains(':') {
+        return Err(anyhow!(
+            "BYOK Basic Auth 아이디에는 ':' 문자를 사용할 수 없습니다."
+        ));
+    }
+    let pass = if has_flag(args, "--password-stdin") {
+        let mut buf = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)?;
+        buf.trim_end_matches(['\r', '\n']).to_string()
+    } else if let Some(p) = flag_value(args, "--password") {
+        p
+    } else {
+        return Err(anyhow!(
+            "--password <비밀번호> 또는 --password-stdin 중 하나를 지정해야 합니다."
+        ));
+    };
+    if pass.is_empty() {
+        return Err(anyhow!("BYOK Basic Auth 비밀번호는 비어 있을 수 없습니다."));
+    }
+    Ok((user, pass))
+}
 
 async fn cmd_byok(pool: PoolKind, config_path: &Path, args: &[String]) -> Result<i32> {
     let as_json = has_flag(args, "--json");
-    let pos = positional_args(args, &["--config", "--prefix"]);
+    let pos = positional_args(
+        args,
+        &["--config", "--prefix", "--user", "--username", "--password"],
+    );
     let sub = pos.first().map(String::as_str).unwrap_or("status");
+    let sub2 = pos.get(1).map(String::as_str);
     let allow_local = has_flag(args, "--allow-local-without-key");
+    let is_shared_flag = has_flag(args, "--shared");
 
     // In remote client mode, manage BYOK directly on the remote TeamProxy server so
     // `/byok/*` calls through the local loopback relay or Tailscale URL succeed immediately.
@@ -2296,11 +2348,12 @@ async fn cmd_byok(pool: PoolKind, config_path: &Path, args: &[String]) -> Result
                 };
                 let mut data =
                     remote_call(client, Method::POST, "/teamproxy/byok/enable", Some(&body)).await?;
+                strip_sensitive_byok_fields(&mut data);
                 let prefix = data
                     .get("prefix")
                     .and_then(|v| v.as_str())
                     .unwrap_or("/byok");
-                let local_base = teamproxy_core::byok::format_byok_base_url(local_port, prefix);
+                let local_base = format_byok_base_url(local_port, prefix);
                 let remote_base = format!(
                     "{}{}/v1",
                     client.url.trim_end_matches('/'),
@@ -2332,6 +2385,7 @@ async fn cmd_byok(pool: PoolKind, config_path: &Path, args: &[String]) -> Result
             "off" | "disable" => {
                 let mut data =
                     remote_call(client, Method::POST, "/teamproxy/byok/disable", None).await?;
+                strip_sensitive_byok_fields(&mut data);
                 if let Some(obj) = data.as_object_mut() {
                     obj.insert("remote".to_string(), json!(true));
                     obj.insert("applied".to_string(), json!("remote"));
@@ -2347,9 +2401,38 @@ async fn cmd_byok(pool: PoolKind, config_path: &Path, args: &[String]) -> Result
                 }
                 return Ok(0);
             }
+            "rotate" if is_shared_flag => {
+                let mut data =
+                    remote_call(client, Method::POST, "/teamproxy/byok/shared/rotate", None)
+                        .await?;
+                strip_sensitive_byok_fields(&mut data);
+                if let Some(obj) = data.as_object_mut() {
+                    obj.insert("remote".to_string(), json!(true));
+                    obj.insert("shared".to_string(), json!(true));
+                    obj.insert("applied".to_string(), json!("remote"));
+                }
+                if as_json {
+                    println!("{data}");
+                } else {
+                    println!(
+                        "[공용 BYOK] 원격 서버({}) 공용 마스터 키를 재발급했습니다.",
+                        client.url
+                    );
+                    if let Some(k) = data
+                        .get("apiKey")
+                        .or_else(|| data.get("sharedApiKey"))
+                        .and_then(|v| v.as_str())
+                    {
+                        println!("  마스터 API Key : {k}");
+                    }
+                    println!("  6개 풀 전체에 즉시 반영됩니다.");
+                }
+                return Ok(0);
+            }
             "rotate" => {
                 let mut data =
                     remote_call(client, Method::POST, "/teamproxy/byok/rotate", None).await?;
+                strip_sensitive_byok_fields(&mut data);
                 if let Some(obj) = data.as_object_mut() {
                     obj.insert("remote".to_string(), json!(true));
                     obj.insert("applied".to_string(), json!("remote"));
@@ -2368,14 +2451,156 @@ async fn cmd_byok(pool: PoolKind, config_path: &Path, args: &[String]) -> Result
                 }
                 return Ok(0);
             }
+            "shared" => match sub2.unwrap_or("status") {
+                "status" => {
+                    let mut data =
+                        remote_call(client, Method::GET, "/teamproxy/byok/shared/status", None)
+                            .await?;
+                    strip_sensitive_byok_fields(&mut data);
+                    if let Some(obj) = data.as_object_mut() {
+                        obj.insert("remote".to_string(), json!(true));
+                        obj.insert("shared".to_string(), json!(true));
+                    }
+                    if as_json {
+                        println!("{data}");
+                    } else {
+                        let shared_enabled = data
+                            .get("sharedEnabled")
+                            .or_else(|| data.get("enabled"))
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        println!(
+                            "[공용 BYOK] 원격({}) 상태: {}",
+                            client.url,
+                            if shared_enabled { "켜짐" } else { "꺼짐" }
+                        );
+                        if let Some(k) = data
+                            .get("sharedApiKey")
+                            .or_else(|| data.get("apiKey"))
+                            .and_then(|v| v.as_str())
+                        {
+                            println!("  마스터 API Key : {k}");
+                        }
+                        let basic_on = data
+                            .get("basicAuthEnabled")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let user = data.get("username").and_then(|v| v.as_str()).unwrap_or("");
+                        if basic_on {
+                            println!("  Basic Auth     : 켜짐 (사용자: {user})");
+                        } else {
+                            println!("  Basic Auth     : 꺼짐");
+                        }
+                    }
+                    return Ok(0);
+                }
+                "rotate" => {
+                    let mut data =
+                        remote_call(client, Method::POST, "/teamproxy/byok/shared/rotate", None)
+                            .await?;
+                    strip_sensitive_byok_fields(&mut data);
+                    if let Some(obj) = data.as_object_mut() {
+                        obj.insert("remote".to_string(), json!(true));
+                        obj.insert("shared".to_string(), json!(true));
+                        obj.insert("applied".to_string(), json!("remote"));
+                    }
+                    if as_json {
+                        println!("{data}");
+                    } else {
+                        println!(
+                            "[공용 BYOK] 원격 서버({}) 공용 마스터 키를 재발급했습니다.",
+                            client.url
+                        );
+                        if let Some(k) = data
+                            .get("apiKey")
+                            .or_else(|| data.get("sharedApiKey"))
+                            .and_then(|v| v.as_str())
+                        {
+                            println!("  마스터 API Key : {k}");
+                        }
+                        println!("  6개 풀 전체에 즉시 반영됩니다.");
+                    }
+                    return Ok(0);
+                }
+                other => {
+                    return Err(anyhow!(
+                        "알 수 없는 byok shared 하위 명령: {other} (status|rotate)"
+                    ));
+                }
+            },
+            "auth" => match sub2.unwrap_or("") {
+                "set" => {
+                    let (user, pass) = read_byok_auth_credentials(args)?;
+                    let body = json!({ "username": user, "password": pass });
+                    let mut data = remote_call(
+                        client,
+                        Method::POST,
+                        "/teamproxy/byok/shared/auth",
+                        Some(&body),
+                    )
+                    .await?;
+                    strip_sensitive_byok_fields(&mut data);
+                    if let Some(obj) = data.as_object_mut() {
+                        obj.insert("remote".to_string(), json!(true));
+                        obj.insert("applied".to_string(), json!("remote"));
+                    }
+                    if as_json {
+                        println!("{data}");
+                    } else {
+                        let shown_user = data
+                            .get("username")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(&user);
+                        println!(
+                            "[공용 BYOK] 원격 서버({}) HTTP Basic Auth 계정을 설정했습니다.",
+                            client.url
+                        );
+                        println!("  사용자 아이디 : {shown_user}");
+                        println!("  6개 풀 전체에 즉시 반영됩니다.");
+                    }
+                    return Ok(0);
+                }
+                "clear" => {
+                    let body = json!({ "clear": true });
+                    let mut data = remote_call(
+                        client,
+                        Method::POST,
+                        "/teamproxy/byok/shared/auth",
+                        Some(&body),
+                    )
+                    .await?;
+                    strip_sensitive_byok_fields(&mut data);
+                    if let Some(obj) = data.as_object_mut() {
+                        obj.insert("remote".to_string(), json!(true));
+                        obj.insert("applied".to_string(), json!("remote"));
+                    }
+                    if as_json {
+                        println!("{data}");
+                    } else {
+                        println!(
+                            "[공용 BYOK] 원격 서버({}) HTTP Basic Auth 설정을 해제했습니다.",
+                            client.url
+                        );
+                        println!("  6개 풀 전체에 즉시 반영됩니다.");
+                    }
+                    return Ok(0);
+                }
+                _ => {
+                    return Err(anyhow!(
+                        "사용법: {} byok auth set --user <아이디> (--password <비밀번호> | --password-stdin) | clear",
+                        pool.cli_name()
+                    ));
+                }
+            },
             "status" => {
                 let mut data =
                     remote_call(client, Method::GET, "/teamproxy/byok/status", None).await?;
+                strip_sensitive_byok_fields(&mut data);
                 let prefix = data
                     .get("prefix")
                     .and_then(|v| v.as_str())
                     .unwrap_or("/byok");
-                let local_base = teamproxy_core::byok::format_byok_base_url(local_port, prefix);
+                let local_base = format_byok_base_url(local_port, prefix);
                 let remote_base = format!(
                     "{}{}/v1",
                     client.url.trim_end_matches('/'),
@@ -2404,6 +2629,17 @@ async fn cmd_byok(pool: PoolKind, config_path: &Path, args: &[String]) -> Result
                     println!("  원격 Base URL      : {remote_base}");
                     if let Some(k) = data.get("apiKey").and_then(|v| v.as_str()) {
                         println!("  API Key            : {k}");
+                    }
+                    if let Some(sk) = data.get("sharedApiKey").and_then(|v| v.as_str()) {
+                        println!("  공용 마스터 키     : {sk}");
+                    }
+                    if let Some(basic_on) = data.get("basicAuthEnabled").and_then(|v| v.as_bool()) {
+                        let user = data.get("username").and_then(|v| v.as_str()).unwrap_or("");
+                        if basic_on {
+                            println!("  Basic Auth         : 켜짐 (사용자: {user})");
+                        } else {
+                            println!("  Basic Auth         : 꺼짐");
+                        }
                     }
                 }
                 return Ok(0);
@@ -2480,6 +2716,36 @@ async fn cmd_byok(pool: PoolKind, config_path: &Path, args: &[String]) -> Result
             }
             Ok(0)
         }
+        "rotate" if is_shared_flag => {
+            let shared_path = get_shared_byok_path();
+            let updated = rotate_shared_byok_key(&shared_path)?;
+            let basic_auth_enabled = updated.has_basic_auth();
+            let username = if basic_auth_enabled {
+                updated.username.clone()
+            } else {
+                String::new()
+            };
+            if as_json {
+                println!(
+                    "{}",
+                    json!({
+                        "ok": true,
+                        "shared": true,
+                        "apiKey": updated.api_key,
+                        "sharedEnabled": updated.enabled,
+                        "sharedConfigPath": shared_path.to_string_lossy(),
+                        "basicAuthEnabled": basic_auth_enabled,
+                        "username": username,
+                    })
+                );
+            } else {
+                println!("[공용 BYOK] 공용 마스터 키를 재발급했습니다.");
+                println!("  마스터 API Key : {}", updated.api_key);
+                println!("  설정 파일      : {}", shared_path.display());
+                println!("  6개 풀 전체에 즉시 반영됩니다.");
+            }
+            Ok(0)
+        }
         "rotate" => {
             let mut fresh = String::new();
             let updated = atomic_config_update(config_path, pool, |cfg| {
@@ -2501,11 +2767,173 @@ async fn cmd_byok(pool: PoolKind, config_path: &Path, args: &[String]) -> Result
             }
             Ok(0)
         }
+        "shared" => match sub2.unwrap_or("status") {
+            "status" => {
+                let shared_path = get_shared_byok_path();
+                let shared = ensure_shared_byok_config(&shared_path)?;
+                let has_shared_key = shared.has_valid_key();
+                let shared_api_key_val = if shared.enabled && has_shared_key {
+                    Value::String(shared.api_key.clone())
+                } else {
+                    Value::Null
+                };
+                let basic_auth_enabled = shared.has_basic_auth();
+                let username = if basic_auth_enabled {
+                    shared.username.clone()
+                } else {
+                    String::new()
+                };
+                if as_json {
+                    println!(
+                        "{}",
+                        json!({
+                            "ok": true,
+                            "shared": true,
+                            "sharedEnabled": shared.enabled,
+                            "hasSharedKey": has_shared_key,
+                            "sharedApiKey": shared_api_key_val,
+                            "apiKey": if shared.enabled && has_shared_key {
+                                Value::String(shared.api_key.clone())
+                            } else {
+                                Value::Null
+                            },
+                            "prefix": shared.prefix,
+                            "minUsableAccounts": shared.min_usable_accounts,
+                            "maxConcurrent": shared.max_concurrent,
+                            "sharedConfigPath": shared_path.to_string_lossy(),
+                            "basicAuthEnabled": basic_auth_enabled,
+                            "username": username,
+                        })
+                    );
+                } else {
+                    println!(
+                        "[공용 BYOK] 상태: {}",
+                        if shared.enabled { "켜짐" } else { "꺼짐" }
+                    );
+                    println!(
+                        "  마스터 API Key : {}",
+                        if shared.enabled && has_shared_key {
+                            shared.api_key.as_str()
+                        } else if !shared.enabled {
+                            "꺼짐"
+                        } else {
+                            "미설정"
+                        }
+                    );
+                    if basic_auth_enabled {
+                        println!("  Basic Auth     : 켜짐 (사용자: {username})");
+                    } else {
+                        println!("  Basic Auth     : 꺼짐");
+                    }
+                    println!("  설정 파일      : {}", shared_path.display());
+                }
+                Ok(0)
+            }
+            "rotate" => {
+                let shared_path = get_shared_byok_path();
+                let updated = rotate_shared_byok_key(&shared_path)?;
+                let basic_auth_enabled = updated.has_basic_auth();
+                let username = if basic_auth_enabled {
+                    updated.username.clone()
+                } else {
+                    String::new()
+                };
+                if as_json {
+                    println!(
+                        "{}",
+                        json!({
+                            "ok": true,
+                            "shared": true,
+                            "apiKey": updated.api_key,
+                            "sharedEnabled": updated.enabled,
+                            "sharedConfigPath": shared_path.to_string_lossy(),
+                            "basicAuthEnabled": basic_auth_enabled,
+                            "username": username,
+                        })
+                    );
+                } else {
+                    println!("[공용 BYOK] 공용 마스터 키를 재발급했습니다.");
+                    println!("  마스터 API Key : {}", updated.api_key);
+                    println!("  설정 파일      : {}", shared_path.display());
+                    println!("  6개 풀 전체에 즉시 반영됩니다.");
+                }
+                Ok(0)
+            }
+            other => Err(anyhow!(
+                "알 수 없는 byok shared 하위 명령: {other} (status|rotate)"
+            )),
+        },
+        "auth" => match sub2.unwrap_or("") {
+            "set" => {
+                let (user, pass) = read_byok_auth_credentials(args)?;
+                let shared_path = get_shared_byok_path();
+                let updated = set_shared_byok_basic_auth(&shared_path, &user, &pass)?;
+                let basic_auth_enabled = updated.has_basic_auth();
+                let username = if basic_auth_enabled {
+                    updated.username.clone()
+                } else {
+                    String::new()
+                };
+                if as_json {
+                    println!(
+                        "{}",
+                        json!({
+                            "ok": true,
+                            "basicAuthEnabled": basic_auth_enabled,
+                            "username": username,
+                            "sharedConfigPath": shared_path.to_string_lossy(),
+                        })
+                    );
+                } else {
+                    println!("[공용 BYOK] HTTP Basic Auth 계정을 설정했습니다.");
+                    println!("  사용자 아이디 : {username}");
+                    println!("  6개 풀 전체에 즉시 반영됩니다.");
+                }
+                Ok(0)
+            }
+            "clear" => {
+                let shared_path = get_shared_byok_path();
+                let _updated = clear_shared_byok_basic_auth(&shared_path)?;
+                if as_json {
+                    println!(
+                        "{}",
+                        json!({
+                            "ok": true,
+                            "basicAuthEnabled": false,
+                            "username": "",
+                            "sharedConfigPath": shared_path.to_string_lossy(),
+                        })
+                    );
+                } else {
+                    println!("[공용 BYOK] HTTP Basic Auth 설정을 해제했습니다.");
+                    println!("  6개 풀 전체에 즉시 반영됩니다.");
+                }
+                Ok(0)
+            }
+            _ => Err(anyhow!(
+                "사용법: {} byok auth set --user <아이디> (--password <비밀번호> | --password-stdin) | clear",
+                pool.cli_name()
+            )),
+        },
         "status" => {
             let cfg = load_config(config_path)?.unwrap_or_else(|| TeamProxyConfig::create_default(pool));
-            let norm = normalize_byok_config(cfg.byok.as_ref());
-            let base_url = teamproxy_core::byok::format_byok_base_url(cfg.effective_port(), &norm.prefix);
+            let shared_path = get_shared_byok_path();
+            let shared = ensure_shared_byok_config(&shared_path)?;
+            let norm = normalize_byok_config_with_shared(cfg.byok.as_ref(), Some(&shared));
+            let base_url = format_byok_base_url(cfg.effective_port(), &norm.prefix);
             let stored_key = cfg.byok.as_ref().and_then(|b| b.api_key.clone());
+            let has_shared_key = shared.has_valid_key();
+            let shared_api_key_val = if shared.enabled && has_shared_key {
+                Value::String(shared.api_key.clone())
+            } else {
+                Value::Null
+            };
+            let basic_auth_enabled = shared.has_basic_auth();
+            let username = if basic_auth_enabled {
+                shared.username.clone()
+            } else {
+                String::new()
+            };
             if as_json {
                 println!(
                     "{}",
@@ -2514,12 +2942,22 @@ async fn cmd_byok(pool: PoolKind, config_path: &Path, args: &[String]) -> Result
                         "enabled": norm.enabled,
                         "prefix": norm.prefix,
                         "baseUrl": base_url,
-                        "hasKey": stored_key.as_deref().is_some_and(|k| !k.is_empty()),
-                        "apiKey": if norm.enabled { stored_key } else { None },
+                        "hasKey": !norm.api_key.is_empty() || stored_key.as_deref().is_some_and(|k| !k.is_empty()),
+                        "apiKey": if norm.enabled && !norm.api_key.is_empty() {
+                            Value::String(norm.api_key.clone())
+                        } else {
+                            Value::Null
+                        },
                         "allowLocalWithoutKey": norm.allow_local_without_key,
                         "minUsableAccounts": norm.min_usable_accounts,
                         "maxConcurrent": norm.max_concurrent,
                         "error": norm.error,
+                        "sharedEnabled": shared.enabled,
+                        "hasSharedKey": has_shared_key,
+                        "sharedApiKey": shared_api_key_val,
+                        "sharedConfigPath": shared_path.to_string_lossy(),
+                        "basicAuthEnabled": basic_auth_enabled,
+                        "username": username,
                     })
                 );
             } else {
@@ -2528,17 +2966,33 @@ async fn cmd_byok(pool: PoolKind, config_path: &Path, args: &[String]) -> Result
                     pool.display_title(),
                     if norm.enabled { "켜짐" } else { "꺼짐" }
                 );
-                println!("  Base URL : {base_url}");
-                if norm.enabled {
-                    println!("  API Key  : {}", norm.api_key);
+                println!("  Base URL       : {base_url}");
+                if norm.enabled && !norm.api_key.is_empty() {
+                    println!("  API Key        : {}", norm.api_key);
                 } else if let Some(ref err) = norm.error {
-                    println!("  안내     : {err}");
+                    println!("  안내           : {err}");
                 }
+                println!(
+                    "  공용 마스터 키 : {}",
+                    if shared.enabled && has_shared_key {
+                        shared.api_key.as_str()
+                    } else if !shared.enabled {
+                        "꺼짐"
+                    } else {
+                        "미설정"
+                    }
+                );
+                if basic_auth_enabled {
+                    println!("  Basic Auth     : 켜짐 (사용자: {username})");
+                } else {
+                    println!("  Basic Auth     : 꺼짐");
+                }
+                println!("  공용 설정 파일 : {}", shared_path.display());
             }
             Ok(0)
         }
         other => Err(anyhow!(
-            "알 수 없는 byok 하위 명령: {other} (on|off|rotate|status)"
+            "알 수 없는 byok 하위 명령: {other} (on|off|rotate [--shared]|status|shared|auth)"
         )),
     }
 }
@@ -2878,6 +3332,28 @@ async fn cmd_install(args: &[String]) -> i32 {
         );
     }
 
+    let shared_byok_path = match std::env::var(SHARED_BYOK_ENV_VAR) {
+        Ok(explicit) if !explicit.trim().is_empty() => {
+            teamproxy_platform::expand_tilde(explicit.trim())
+        }
+        _ => cfg_dir.join(SHARED_BYOK_FILENAME),
+    };
+    let shared_byok_existed = shared_byok_path.exists();
+    let shared_byok = match ensure_shared_byok_config(&shared_byok_path) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            if as_json {
+                return emit_json_err("shared_byok_failed", &e.to_string());
+            }
+            eprintln!(
+                "공용 BYOK 설정 초기화 실패({}): {e}",
+                shared_byok_path.display()
+            );
+            return 1;
+        }
+    };
+    let shared_byok_created = !shared_byok_existed;
+
     if as_json {
         println!(
             "{}",
@@ -2887,6 +3363,12 @@ async fn cmd_install(args: &[String]) -> i32 {
                 "version": TEAMPROXY_VERSION,
                 "binDir": bin_dir.to_string_lossy(),
                 "pools": installed_pools,
+                "sharedByok": {
+                    "path": shared_byok_path.to_string_lossy(),
+                    "created": shared_byok_created,
+                    "enabled": shared_byok.enabled,
+                    "hasKey": shared_byok.has_valid_key(),
+                },
             })
         );
     } else {
@@ -2894,6 +3376,15 @@ async fn cmd_install(args: &[String]) -> i32 {
             "teamproxy {TEAMPROXY_VERSION} 설치 완료 ({}개 풀, 링크 폴더: {}).",
             pools.len(),
             bin_dir.display()
+        );
+        println!(
+            "  공용 BYOK 설정: {} ({})",
+            shared_byok_path.display(),
+            if shared_byok_created {
+                "신규 생성됨"
+            } else {
+                "기존 설정 유지"
+            }
         );
     }
     0

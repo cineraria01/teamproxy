@@ -418,6 +418,8 @@ pub struct TeamProxyConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub byok: Option<ByokConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_byok_config: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote: Option<RemoteConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client: Option<RemoteClientConfig>,
@@ -598,6 +600,16 @@ impl TeamProxyConfig {
             .unwrap_or(DEFAULT_SWITCH_THRESHOLD)
     }
 
+    pub fn effective_shared_byok_path(&self) -> PathBuf {
+        if let Some(ref explicit) = self.shared_byok_config {
+            let trimmed = explicit.trim();
+            if !trimmed.is_empty() {
+                return teamproxy_platform::expand_tilde(trimmed);
+            }
+        }
+        crate::byok::get_shared_byok_path()
+    }
+
     pub fn assert_safe_for_server(&self) -> Result<()> {
         let key = self.proxy.api_key.as_deref().unwrap_or("").trim();
         if key.is_empty() {
@@ -651,7 +663,7 @@ struct LockRecord {
     nonce: String,
 }
 
-struct ConfigLockGuard {
+pub(crate) struct ConfigLockGuard {
     lock_path: PathBuf,
     nonce: String,
 }
@@ -668,7 +680,7 @@ impl Drop for ConfigLockGuard {
     }
 }
 
-fn acquire_config_lock(config_path: &Path, timeout: Duration) -> Result<ConfigLockGuard> {
+pub(crate) fn acquire_config_lock(config_path: &Path, timeout: Duration) -> Result<ConfigLockGuard> {
     if let Some(parent) = config_path.parent() {
         fs::create_dir_all(parent)?;
     }

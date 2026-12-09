@@ -465,6 +465,11 @@ pub fn confirm_modal<'a>(
             "새 고정 API 키를 발급하면 기존 키로 연결된 외부 AI 앱의 인증이 즉시 중단됩니다.\n계속 진행할까요?".to_string(),
             "새 키 발급",
         ),
+        ConfirmAction::RotateSharedByokKey => (
+            "전 풀 공통 BYOK 마스터 키 재발급",
+            "6개 풀 전체에 즉시 적용되며 기존 마스터 키를 쓰던 외부 앱은 새 키로 교체해야 합니다.\n계속 진행할까요?".to_string(),
+            "마스터 키 재발급",
+        ),
         ConfirmAction::RotateRemoteToken { .. } => (
             "원격 접속 토큰 재발급",
             "원격 토큰을 새로 발급하면 기존 토큰을 쓰는 원격 클라이언트를 다시 연결해야 합니다.\n계속 진행할까요?".to_string(),

@@ -43,10 +43,13 @@ use teamproxy_core::account_manager::{
     AccountManager, ANTHROPIC_MODEL_NOT_FOUND_TTL_MS, CODEX_MODEL_UNSUPPORTED_TTL_MS,
 };
 use teamproxy_core::byok::{
-    admit_byok, apply_byok_request, constant_time_key_matches, disable_byok, enable_byok,
-    is_allowed_byok_upstream_path, match_byok_surface, normalize_byok_config, rotate_byok_key,
-    scrub_byok_headers_only, should_auto_fill_byok_key, NormalizedByokConfig,
-    CLIENT_CREDENTIAL_PATHS, PREFLIGHT_HEADERS,
+    admit_byok, apply_byok_request, clear_shared_byok_basic_auth, constant_time_key_matches,
+    disable_byok, enable_byok, ensure_shared_byok_config, format_byok_base_url,
+    is_allowed_byok_upstream_path, match_byok_surface, normalize_byok_config_with_shared,
+    normalize_prefix, rotate_byok_key, rotate_shared_byok_key, scrub_byok_headers_only,
+    set_shared_byok_basic_auth, set_shared_byok_enabled, should_auto_fill_byok_key,
+    verify_byok_request_auth, NormalizedByokConfig, SharedByokConfig, CLIENT_CREDENTIAL_PATHS,
+    DEFAULT_BYOK_PREFIX, PREFLIGHT_HEADERS,
 };
 use teamproxy_core::codex_reset_credits::{
     classify_reset_credit_outcome, consume_codex_reset_credit, CodexResetCreditsConfig,
@@ -54,7 +57,7 @@ use teamproxy_core::codex_reset_credits::{
 };
 use teamproxy_core::config::{
     atomic_config_update, clear_server_state, get_quota_cache_path, load_config, now_ms,
-    write_server_state, PoolKind, ServerStateFile, TeamProxyConfig,
+    parse_json_text, write_server_state, PoolKind, ServerStateFile, TeamProxyConfig,
 };
 use teamproxy_core::metrics::HostTracker;
 use teamproxy_core::providers::agy::{
@@ -175,13 +178,18 @@ struct ByokStats {
 }
 
 impl ByokStats {
-    fn snapshot(&self, cfg: &NormalizedByokConfig) -> Value {
+    fn snapshot(&self, cfg: &NormalizedByokConfig, port: u16) -> Value {
         if !cfg.enabled {
             return Value::Null;
         }
         json!({
             "enabled": true,
             "prefix": cfg.prefix,
+            "baseUrl": format_byok_base_url(port, &cfg.prefix),
+            "sharedEnabled": cfg.shared_enabled,
+            "hasSharedKey": !cfg.shared_api_key.is_empty(),
+            "basicAuthEnabled": cfg.basic_auth_enabled,
+            "username": if cfg.basic_auth_enabled { cfg.username.as_str() } else { "" },
             "allowLocalWithoutKey": cfg.allow_local_without_key,
             "minUsableAccounts": cfg.min_usable_accounts,
             "maxConcurrent": cfg.max_concurrent,
@@ -193,9 +201,21 @@ impl ByokStats {
     }
 }
 
+struct SharedByokCache {
+    last_bytes: Option<Vec<u8>>,
+    parsed: Option<SharedByokConfig>,
+}
+
+fn parse_shared_byok_bytes(bytes: &[u8]) -> Option<SharedByokConfig> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    parse_json_text::<SharedByokConfig>(text).ok()
+}
+
 struct ServerShared {
     config: RwLock<TeamProxyConfig>,
     byok_cfg: RwLock<NormalizedByokConfig>,
+    shared_byok_path: PathBuf,
+    shared_byok_cache: Mutex<SharedByokCache>,
     byok_stats: ByokStats,
     config_path: Option<PathBuf>,
     account_manager: AccountManager,
@@ -207,6 +227,56 @@ struct ServerShared {
     lifecycle_id: String,
     shared_cooldown_until: Mutex<i64>,
     agy_model_catalog: Mutex<AgyModelCatalog>,
+}
+
+impl ServerShared {
+    /// Resolve the latest BYOK configuration by comparing raw bytes of the shared BYOK file
+    /// against the in-memory cache (deterministic zero-restart hot reload across all pools).
+    fn resolve_byok_config(&self) -> (NormalizedByokConfig, Option<SharedByokConfig>) {
+        let disk_bytes = match std::fs::read(&self.shared_byok_path) {
+            Ok(bytes) => Some(bytes),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => {
+                let cached = self.shared_byok_cache.lock().unwrap().parsed.clone();
+                let pool_byok = self.config.read().unwrap().byok.clone();
+                let norm =
+                    normalize_byok_config_with_shared(pool_byok.as_ref(), cached.as_ref());
+                return (norm, cached);
+            }
+        };
+
+        let (shared_cfg, changed) = {
+            let mut cache = self.shared_byok_cache.lock().unwrap();
+            if cache.last_bytes == disk_bytes {
+                (cache.parsed.clone(), false)
+            } else {
+                let parsed = disk_bytes.as_deref().and_then(parse_shared_byok_bytes);
+                cache.last_bytes = disk_bytes;
+                cache.parsed = parsed.clone();
+                (parsed, true)
+            }
+        };
+
+        let pool_byok = self.config.read().unwrap().byok.clone();
+        let norm = normalize_byok_config_with_shared(pool_byok.as_ref(), shared_cfg.as_ref());
+        if changed {
+            *self.byok_cfg.write().unwrap() = norm.clone();
+        }
+        (norm, shared_cfg)
+    }
+
+    fn refresh_shared_byok_cache(&self, updated: &SharedByokConfig) -> NormalizedByokConfig {
+        let disk_bytes = std::fs::read(&self.shared_byok_path).ok();
+        {
+            let mut cache = self.shared_byok_cache.lock().unwrap();
+            cache.last_bytes = disk_bytes;
+            cache.parsed = Some(updated.clone());
+        }
+        let pool_byok = self.config.read().unwrap().byok.clone();
+        let norm = normalize_byok_config_with_shared(pool_byok.as_ref(), Some(updated));
+        *self.byok_cfg.write().unwrap() = norm.clone();
+        norm
+    }
 }
 
 /// Handle to a running `ProxyServer` (used by CLI `server` command and integration tests).
@@ -311,7 +381,14 @@ pub async fn start_proxy_server(
         None
     };
 
-    let byok_norm = normalize_byok_config(config.byok.as_ref());
+    let shared_byok_path = config.effective_shared_byok_path();
+    let ensured_shared = ensure_shared_byok_config(&shared_byok_path).ok();
+    let initial_shared_bytes = std::fs::read(&shared_byok_path).ok();
+    let shared_byok = initial_shared_bytes
+        .as_deref()
+        .and_then(parse_shared_byok_bytes)
+        .or(ensured_shared);
+    let byok_norm = normalize_byok_config_with_shared(config.byok.as_ref(), shared_byok.as_ref());
     let lifecycle_id = Uuid::new_v4().to_string();
     let active_requests = Arc::new(AtomicUsize::new(0));
     let draining = Arc::new(AtomicBool::new(false));
@@ -341,6 +418,11 @@ pub async fn start_proxy_server(
     let shared = Arc::new(ServerShared {
         config: RwLock::new(config),
         byok_cfg: RwLock::new(byok_norm),
+        shared_byok_path,
+        shared_byok_cache: Mutex::new(SharedByokCache {
+            last_bytes: initial_shared_bytes,
+            parsed: shared_byok,
+        }),
         byok_stats: ByokStats::default(),
         config_path: config_path.clone(),
         account_manager: am.clone(),
@@ -576,19 +658,25 @@ async fn handle_http_request(
     }
 
     // 4. BYOK surface handling (`/byok/...` — structurally isolated from `/v1/...`).
-    let byok_cfg = shared.byok_cfg.read().unwrap().clone();
+    let (byok_cfg, shared_byok_opt) = shared.resolve_byok_config();
     let pool = shared.account_manager.pool_kind();
 
     // Check if a Tailscale-admitted remote request hits `/byok/...` while BYOK is disabled -> 409 byok_off.
     if is_remote_serve && !byok_cfg.enabled {
-        let configured_prefix = shared
+        let pool_prefix = shared
             .config
             .read()
             .unwrap()
             .byok
             .as_ref()
-            .and_then(|b| b.prefix.clone())
-            .unwrap_or_else(|| "/byok".to_string());
+            .and_then(|b| b.prefix.as_deref())
+            .and_then(|p| normalize_prefix(Some(p)));
+        let shared_prefix = shared_byok_opt
+            .as_ref()
+            .and_then(|s| normalize_prefix(Some(s.prefix.as_str())));
+        let configured_prefix = pool_prefix
+            .or(shared_prefix)
+            .unwrap_or_else(|| DEFAULT_BYOK_PREFIX.to_string());
         if match_byok_surface(&raw_target, &configured_prefix).is_some() {
             return json_response(
                 StatusCode::CONFLICT,
@@ -612,8 +700,9 @@ async fn handle_http_request(
             }
             return builder.body(full_body(Bytes::new())).unwrap();
         }
-        // Strict allow-list: only `/v1/...` plain API paths, no control planes/OAuth/dot-segments.
-        if !is_allowed_byok_upstream_path(canonical_path, pool == PoolKind::Cursor) {
+        // Strict allow-list: only `/v1/...` plain API paths (plus `/v1internal:<rpc>` for Agy),
+        // no control planes/OAuth/dot-segments.
+        if !is_allowed_byok_upstream_path(canonical_path, pool) {
             return json_response(
                 StatusCode::NOT_FOUND,
                 json!({ "error": { "type": "not_found_error", "message": "Path is not reachable on the BYOK surface." } }),
@@ -621,8 +710,8 @@ async fn handle_http_request(
         }
         // Auto-fill BYOK key:
         // - Tailscale-authenticated remote callers already passed login allowlist + remote token
-        //   auth (which stripped `x-api-key`/`authorization`), so fill `byok_cfg.api_key` on any
-        //   allowlisted BYOK endpoint when no client key header remains.
+        //   auth (which stripped `x-api-key`/`authorization`), so fill the effective BYOK key on
+        //   any allowlisted BYOK endpoint when no client key header remains.
         // - Loopback `allowLocalWithoutKey` stays strictly gated by `should_auto_fill_byok_key`.
         let auto_fill_remote = is_remote_serve
             && !headers.contains_key("x-api-key")
@@ -631,16 +720,20 @@ async fn handle_http_request(
             && byok_cfg.allow_local_without_key
             && should_auto_fill_byok_key(method.as_str(), &raw_target, &headers, &byok_cfg);
         if auto_fill_remote || auto_fill_local {
-            if let Ok(hv) = HeaderValue::from_str(&byok_cfg.api_key) {
-                headers.insert("x-api-key", hv);
+            let fill_key = if !byok_cfg.api_key.is_empty() {
+                &byok_cfg.api_key
+            } else {
+                &byok_cfg.shared_api_key
+            };
+            if !fill_key.is_empty() {
+                if let Ok(hv) = HeaderValue::from_str(fill_key) {
+                    headers.insert("x-api-key", hv);
+                }
             }
         }
-        // Constant-time BYOK API key verification (does NOT inherit localhost auth bypass).
-        let byok_keys = presented_keys(&headers);
-        let byok_key_ok = byok_keys
-            .iter()
-            .any(|k| constant_time_key_matches(k.as_deref(), &byok_cfg.api_key));
-        if !byok_key_ok {
+        // Constant-time BYOK verification: shared master key, pool key, or HTTP Basic Auth
+        // (does NOT inherit localhost auth bypass).
+        if !verify_byok_request_auth(&headers, &byok_cfg) {
             shared.byok_stats.rejected.fetch_add(1, Ordering::Relaxed);
             return json_response(
                 StatusCode::UNAUTHORIZED,
@@ -855,13 +948,16 @@ async fn handle_teamclaude_control(
                 == Some("1");
         let mut status = shared.account_manager.get_status(include_identity);
         let host = serde_json::to_value(shared.host_tracker.sample()).unwrap_or(Value::Null);
-        let byok_cfg = shared.byok_cfg.read().unwrap().clone();
+        let (byok_cfg, _) = shared.resolve_byok_config();
         let cfg = shared.config.read().unwrap().clone();
         let pool = cfg.pool_kind();
         if let Some(obj) = status.as_object_mut() {
             obj.insert("host".to_string(), host);
             obj.insert("accountsSync".to_string(), json!(true));
-            obj.insert("byok".to_string(), shared.byok_stats.snapshot(&byok_cfg));
+            obj.insert(
+                "byok".to_string(),
+                shared.byok_stats.snapshot(&byok_cfg, cfg.effective_port()),
+            );
             if include_identity {
                 obj.insert("lifecycleId".to_string(), json!(shared.lifecycle_id));
             }
@@ -908,8 +1004,9 @@ async fn handle_teamclaude_control(
             match load_config(cfg_path) {
                 Ok(Some(disk)) => {
                     shared.account_manager.sync_accounts_from_disk(&disk);
-                    *shared.byok_cfg.write().unwrap() = normalize_byok_config(disk.byok.as_ref());
                     *shared.config.write().unwrap() = disk;
+                    let (norm, _) = shared.resolve_byok_config();
+                    *shared.byok_cfg.write().unwrap() = norm;
                     return json_response(
                         StatusCode::OK,
                         json!({ "ok": true, "total": shared.account_manager.account_count() }),
@@ -1039,22 +1136,23 @@ async fn handle_teamproxy_control(
 
     if method == Method::GET && path == "/teamproxy/status" {
         let snapshot = shared.account_manager.get_status(true);
-        let byok_cfg = shared.byok_cfg.read().unwrap().clone();
+        let (byok_cfg, _) = shared.resolve_byok_config();
+        let port = shared.config.read().unwrap().effective_port();
         let host = serde_json::to_value(shared.host_tracker.sample()).unwrap_or(Value::Null);
         let body = build_teamproxy_status(
             &snapshot,
             pool,
             TEAMPROXY_VERSION,
-            shared.byok_stats.snapshot(&byok_cfg),
+            shared.byok_stats.snapshot(&byok_cfg, port),
             host,
         );
         return json_response(StatusCode::OK, body);
     }
 
-    // BYOK management endpoints (`/teamproxy/byok/status|enable|disable|rotate`)
+    // BYOK management endpoints (`/teamproxy/byok/status|enable|disable|rotate` & `/teamproxy/byok/shared/*`)
     if method == Method::GET && path == "/teamproxy/byok/status" {
+        let (byok_norm, _) = shared.resolve_byok_config();
         let cfg = shared.config.read().unwrap().clone();
-        let byok_norm = shared.byok_cfg.read().unwrap().clone();
         let port = cfg.effective_port();
         let stored_key = cfg
             .byok
@@ -1067,20 +1165,70 @@ async fn handle_teamproxy_control(
                 "ok": true,
                 "enabled": byok_norm.enabled,
                 "prefix": byok_norm.prefix,
-                "baseUrl": teamproxy_core::byok::format_byok_base_url(port, &byok_norm.prefix),
-                "hasKey": !stored_key.is_empty(),
-                "apiKey": if byok_norm.enabled { Value::String(byok_norm.api_key.clone()) } else { Value::Null },
+                "baseUrl": format_byok_base_url(port, &byok_norm.prefix),
+                "hasKey": !stored_key.is_empty() || !byok_norm.api_key.is_empty(),
+                "apiKey": if byok_norm.enabled && !byok_norm.api_key.is_empty() {
+                    Value::String(byok_norm.api_key.clone())
+                } else {
+                    Value::Null
+                },
+                "sharedEnabled": byok_norm.shared_enabled,
+                "hasSharedKey": !byok_norm.shared_api_key.is_empty(),
+                "sharedApiKey": if !byok_norm.shared_api_key.is_empty() {
+                    Value::String(byok_norm.shared_api_key.clone())
+                } else {
+                    Value::Null
+                },
+                "basicAuthEnabled": byok_norm.basic_auth_enabled,
+                "username": if byok_norm.basic_auth_enabled { byok_norm.username.as_str() } else { "" },
                 "allowLocalWithoutKey": byok_norm.allow_local_without_key,
                 "minUsableAccounts": byok_norm.min_usable_accounts,
                 "maxConcurrent": byok_norm.max_concurrent,
                 "error": byok_norm.error,
-                "stats": shared.byok_stats.snapshot(&byok_norm),
+                "stats": shared.byok_stats.snapshot(&byok_norm, port),
+            }),
+        );
+    }
+
+    if method == Method::GET && path == "/teamproxy/byok/shared/status" {
+        let (_, shared_opt) = shared.resolve_byok_config();
+        let shared_cfg = shared_opt.unwrap_or(SharedByokConfig {
+            enabled: false,
+            ..SharedByokConfig::default()
+        });
+        let norm_prefix = normalize_prefix(Some(&shared_cfg.prefix))
+            .unwrap_or_else(|| DEFAULT_BYOK_PREFIX.to_string());
+        let port = shared.config.read().unwrap().effective_port();
+        return json_response(
+            StatusCode::OK,
+            json!({
+                "ok": true,
+                "enabled": shared_cfg.enabled,
+                "sharedEnabled": shared_cfg.enabled,
+                "hasSharedKey": shared_cfg.has_valid_key(),
+                "apiKey": if shared_cfg.has_valid_key() {
+                    Value::String(shared_cfg.api_key.clone())
+                } else {
+                    Value::Null
+                },
+                "basicAuthEnabled": shared_cfg.has_basic_auth(),
+                "username": if shared_cfg.has_basic_auth() { shared_cfg.username.as_str() } else { "" },
+                "prefix": norm_prefix,
+                "minUsableAccounts": shared_cfg.min_usable_accounts,
+                "maxConcurrent": shared_cfg.max_concurrent,
+                "baseUrl": format_byok_base_url(port, &norm_prefix),
             }),
         );
     }
 
     if method != Method::POST {
-        let status = if matches!(path, "/teamproxy/status" | "/teamproxy/hud" | "/teamproxy/byok/status") {
+        let status = if matches!(
+            path,
+            "/teamproxy/status"
+                | "/teamproxy/hud"
+                | "/teamproxy/byok/status"
+                | "/teamproxy/byok/shared/status"
+        ) {
             StatusCode::METHOD_NOT_ALLOWED
         } else {
             StatusCode::NOT_FOUND
@@ -1088,6 +1236,134 @@ async fn handle_teamproxy_control(
         return json_response(
             status,
             json!({ "error": { "type": "not_found_error", "message": "Unknown teamproxy resource." } }),
+        );
+    }
+
+    if path == "/teamproxy/byok/shared/rotate" {
+        match rotate_shared_byok_key(&shared.shared_byok_path) {
+            Ok(updated) => {
+                shared.refresh_shared_byok_cache(&updated);
+                return json_response(
+                    StatusCode::OK,
+                    json!({
+                        "ok": true,
+                        "apiKey": updated.api_key,
+                        "sharedEnabled": updated.enabled,
+                        "hasSharedKey": updated.has_valid_key(),
+                        "basicAuthEnabled": updated.has_basic_auth(),
+                        "username": if updated.has_basic_auth() { updated.username.as_str() } else { "" },
+                    }),
+                );
+            }
+            Err(e) => {
+                return json_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "error": { "type": "byok_shared_rotate_failed", "message": e.to_string() } }),
+                );
+            }
+        }
+    }
+
+    if path == "/teamproxy/byok/shared/auth" {
+        let body_raw = read_bounded_body(req.into_body(), 16 * 1024)
+            .await
+            .unwrap_or_default();
+        let body_json: Value = match serde_json::from_slice::<Value>(&body_raw) {
+            Ok(v) if v.is_object() => v,
+            _ => {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": { "type": "invalid_request_error", "message": "Invalid JSON body." } }),
+                );
+            }
+        };
+        let clear = body_json
+            .get("clear")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let enabled_opt = body_json.get("enabled").and_then(|v| v.as_bool());
+        let username_opt = body_json.get("username").and_then(|v| v.as_str());
+        let password_opt = body_json.get("password").and_then(|v| v.as_str());
+
+        let should_clear = clear
+            || (username_opt.is_some_and(|u| u.trim().is_empty())
+                && password_opt.is_none_or(str::is_empty));
+        let set_creds = if should_clear {
+            None
+        } else {
+            match (username_opt, password_opt) {
+                (Some(u), Some(p)) => {
+                    let trimmed_u = u.trim();
+                    if trimmed_u.is_empty() || trimmed_u.contains(':') || p.is_empty() {
+                        return json_response(
+                            StatusCode::BAD_REQUEST,
+                            json!({ "error": { "type": "invalid_request_error", "message": "Invalid Basic Auth username or password." } }),
+                        );
+                    }
+                    Some((trimmed_u, p))
+                }
+                (Some(_), None) | (None, Some(_)) => {
+                    return json_response(
+                        StatusCode::BAD_REQUEST,
+                        json!({ "error": { "type": "invalid_request_error", "message": "Both username and password are required to set Basic Auth." } }),
+                    );
+                }
+                (None, None) => None,
+            }
+        };
+
+        if enabled_opt.is_none() && !should_clear && set_creds.is_none() {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                json!({ "error": { "type": "invalid_request_error", "message": "Specify enabled, clear, or username and password." } }),
+            );
+        }
+
+        let mut updated_opt: Option<SharedByokConfig> = None;
+        if let Some(en) = enabled_opt {
+            match set_shared_byok_enabled(&shared.shared_byok_path, en) {
+                Ok(u) => updated_opt = Some(u),
+                Err(e) => {
+                    return json_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({ "error": { "type": "byok_shared_auth_failed", "message": e.to_string() } }),
+                    );
+                }
+            }
+        }
+        if should_clear {
+            match clear_shared_byok_basic_auth(&shared.shared_byok_path) {
+                Ok(u) => updated_opt = Some(u),
+                Err(e) => {
+                    return json_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({ "error": { "type": "byok_shared_auth_failed", "message": e.to_string() } }),
+                    );
+                }
+            }
+        } else if let Some((u, p)) = set_creds {
+            match set_shared_byok_basic_auth(&shared.shared_byok_path, u, p) {
+                Ok(updated) => updated_opt = Some(updated),
+                Err(e) => {
+                    return json_response(
+                        StatusCode::BAD_REQUEST,
+                        json!({ "error": { "type": "invalid_request_error", "message": e.to_string() } }),
+                    );
+                }
+            }
+        }
+
+        let updated = updated_opt.expect("at least one shared BYOK auth action executed");
+        shared.refresh_shared_byok_cache(&updated);
+        return json_response(
+            StatusCode::OK,
+            json!({
+                "ok": true,
+                "sharedEnabled": updated.enabled,
+                "hasSharedKey": updated.has_valid_key(),
+                "basicAuthEnabled": updated.has_basic_auth(),
+                "username": if updated.has_basic_auth() { updated.username.as_str() } else { "" },
+            }),
         );
     }
 
@@ -1120,8 +1396,9 @@ async fn handle_teamproxy_control(
         };
         match update_res {
             Ok(updated_cfg) => {
-                *shared.byok_cfg.write().unwrap() = normalize_byok_config(updated_cfg.byok.as_ref());
                 *shared.config.write().unwrap() = updated_cfg;
+                let (norm, _) = shared.resolve_byok_config();
+                *shared.byok_cfg.write().unwrap() = norm;
                 let enabled_res = res_opt.unwrap();
                 return json_response(
                     StatusCode::OK,
@@ -1160,8 +1437,9 @@ async fn handle_teamproxy_control(
         };
         match update_res {
             Ok(updated_cfg) => {
-                *shared.byok_cfg.write().unwrap() = normalize_byok_config(updated_cfg.byok.as_ref());
                 *shared.config.write().unwrap() = updated_cfg;
+                let (norm, _) = shared.resolve_byok_config();
+                *shared.byok_cfg.write().unwrap() = norm;
                 return json_response(StatusCode::OK, json!({ "ok": true, "enabled": false }));
             }
             Err(e) => {
@@ -1187,8 +1465,9 @@ async fn handle_teamproxy_control(
         };
         match update_res {
             Ok(updated_cfg) => {
-                *shared.byok_cfg.write().unwrap() = normalize_byok_config(updated_cfg.byok.as_ref());
                 *shared.config.write().unwrap() = updated_cfg;
+                let (norm, _) = shared.resolve_byok_config();
+                *shared.byok_cfg.write().unwrap() = norm;
                 return json_response(
                     StatusCode::OK,
                     json!({ "ok": true, "apiKey": fresh_key }),
@@ -2275,9 +2554,10 @@ async fn send_upstream_request(
             cfg.effective_upstream()
         };
 
-        // Codex CLI calls `/codex/responses` against the proxy; strip leading `/codex` when base already ends with `/codex`.
+        // Codex CLI calls `/codex/responses` and BYOK clients call `/v1/responses` or `/v1/models`;
+        // strip leading `/codex` and `/v1` at segment boundaries when base already ends with `/codex`.
         let rel_target = if pool == PoolKind::Codex && base.ends_with("/codex") {
-            target.strip_prefix("/codex").unwrap_or(target)
+            normalize_codex_upstream_target(target)
         } else {
             target
         };
@@ -2475,4 +2755,63 @@ fn tokio_stream_from_rx(
 /// Helper to confirm `model_quota_label` is wired cleanly across server + core.
 pub fn server_model_quota_label(model: Option<&str>) -> Option<&'static str> {
     model_quota_label(model)
+}
+
+fn strip_leading_segment<'a>(target: &'a str, segment: &str) -> &'a str {
+    let Some(rest) = target.strip_prefix(segment) else {
+        return target;
+    };
+    if rest.is_empty() || rest.starts_with('/') || rest.starts_with('?') {
+        rest
+    } else {
+        target
+    }
+}
+
+/// Normalize a Codex upstream target when the configured upstream base already ends with `/codex`:
+/// 1. Strip a leading `/codex` segment (if present).
+/// 2. Strip a leading `/v1` segment (if present) without touching `/v10` or `/v1beta`.
+fn normalize_codex_upstream_target(target: &str) -> &str {
+    let after_codex = strip_leading_segment(target, "/codex");
+    strip_leading_segment(after_codex, "/v1")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_codex_upstream_target;
+
+    #[test]
+    fn codex_upstream_target_strips_codex_and_v1_at_segment_boundaries() {
+        assert_eq!(normalize_codex_upstream_target("/v1/responses"), "/responses");
+        assert_eq!(normalize_codex_upstream_target("/v1/models"), "/models");
+        assert_eq!(
+            normalize_codex_upstream_target("/codex/responses"),
+            "/responses"
+        );
+        assert_eq!(
+            normalize_codex_upstream_target("/codex/v1/responses?foo=1"),
+            "/responses?foo=1"
+        );
+        assert_eq!(
+            normalize_codex_upstream_target("/v1/responses?a=1"),
+            "/responses?a=1"
+        );
+        assert_eq!(normalize_codex_upstream_target("/codex"), "");
+        assert_eq!(normalize_codex_upstream_target("/codex?x=1"), "?x=1");
+        assert_eq!(normalize_codex_upstream_target("/v1"), "");
+        assert_eq!(normalize_codex_upstream_target("/v1?x=1"), "?x=1");
+        assert_eq!(
+            normalize_codex_upstream_target("/v10/responses"),
+            "/v10/responses"
+        );
+        assert_eq!(
+            normalize_codex_upstream_target("/v1beta/models"),
+            "/v1beta/models"
+        );
+        assert_eq!(
+            normalize_codex_upstream_target("/codex2/responses"),
+            "/codex2/responses"
+        );
+        assert_eq!(normalize_codex_upstream_target("/responses"), "/responses");
+    }
 }

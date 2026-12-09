@@ -12,7 +12,12 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use teamproxy_core::app_json::mask_email;
-use teamproxy_core::byok::{disable_byok, enable_byok, normalize_byok_config, rotate_byok_key};
+use teamproxy_core::byok::{
+    clear_shared_byok_basic_auth, disable_byok, enable_byok, ensure_shared_byok_config,
+    format_byok_base_url, get_shared_byok_path, normalize_byok_config_with_shared,
+    rotate_byok_key, rotate_shared_byok_key, set_shared_byok_basic_auth, SharedByokConfig,
+    DEFAULT_BYOK_PREFIX, DEFAULT_MAX_CONCURRENT, DEFAULT_MIN_USABLE_ACCOUNTS,
+};
 use teamproxy_core::config::{
     atomic_config_update, clear_server_state, get_config_path, get_quota_cache_path,
     get_server_state_path, load_config, load_or_create_config, now_ms, plan_oauth_import,
@@ -152,6 +157,70 @@ impl Default for ByokViewState {
 }
 
 #[derive(Debug, Clone)]
+pub struct SharedByokViewState {
+    pub enabled: bool,
+    pub has_key: bool,
+    pub api_key: String,
+    pub basic_auth_enabled: bool,
+    pub username: String,
+    pub prefix: String,
+    pub min_usable_accounts: usize,
+    pub max_concurrent: usize,
+}
+
+impl Default for SharedByokViewState {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            has_key: false,
+            api_key: String::new(),
+            basic_auth_enabled: false,
+            username: String::new(),
+            prefix: DEFAULT_BYOK_PREFIX.to_string(),
+            min_usable_accounts: DEFAULT_MIN_USABLE_ACCOUNTS,
+            max_concurrent: DEFAULT_MAX_CONCURRENT,
+        }
+    }
+}
+
+fn shared_byok_view_from_config(cfg: &SharedByokConfig) -> SharedByokViewState {
+    let basic_auth_enabled = cfg.has_basic_auth();
+    SharedByokViewState {
+        enabled: cfg.enabled,
+        has_key: cfg.has_valid_key(),
+        api_key: if cfg.has_valid_key() {
+            cfg.api_key.trim().to_string()
+        } else {
+            String::new()
+        },
+        basic_auth_enabled,
+        username: if basic_auth_enabled {
+            cfg.username.trim().to_string()
+        } else {
+            String::new()
+        },
+        prefix: if cfg.prefix.trim().is_empty() {
+            DEFAULT_BYOK_PREFIX.to_string()
+        } else {
+            cfg.prefix.trim().to_string()
+        },
+        min_usable_accounts: cfg.min_usable_accounts,
+        max_concurrent: cfg.max_concurrent.max(1),
+    }
+}
+
+fn load_shared_byok_raw() -> Option<SharedByokConfig> {
+    ensure_shared_byok_config(&get_shared_byok_path()).ok()
+}
+
+pub fn load_shared_byok_view_state() -> SharedByokViewState {
+    load_shared_byok_raw()
+        .as_ref()
+        .map(shared_byok_view_from_config)
+        .unwrap_or_default()
+}
+
+#[derive(Debug, Clone)]
 pub struct RemoteViewState {
     pub enabled: bool,
     pub port: u16,
@@ -256,6 +325,7 @@ impl PoolDetailSnapshot {
 pub struct DashboardSnapshot {
     pub overviews: Vec<PoolOverview>,
     pub detail: PoolDetailSnapshot,
+    pub shared_byok: SharedByokViewState,
     pub install: Option<InstallViewState>,
 }
 
@@ -1118,12 +1188,13 @@ pub fn build_instant_offline_detail(pool: PoolKind) -> PoolDetailSnapshot {
         .unwrap_or_else(|| TeamProxyConfig::create_default(pool));
     let port = cfg.effective_port();
     let (accounts, usable_cnt) = build_accounts_from_offline_config(pool, &cfg_path, &cfg, now);
-    let byok_norm = normalize_byok_config(cfg.byok.as_ref());
+    let shared_opt = load_shared_byok_raw();
+    let byok_norm = normalize_byok_config_with_shared(cfg.byok.as_ref(), shared_opt.as_ref());
     let byok = ByokViewState {
         enabled: byok_norm.enabled,
         has_key: !byok_norm.api_key.is_empty(),
         api_key: byok_norm.api_key,
-        base_url: teamproxy_core::byok::format_byok_base_url(port, &byok_norm.prefix),
+        base_url: format_byok_base_url(port, &byok_norm.prefix),
         allow_local_without_key: byok_norm.allow_local_without_key,
         inflight: 0,
         admitted: 0,
@@ -1162,6 +1233,7 @@ async fn probe_single_pool(
     pool: PoolKind,
     detailed: bool,
     now: i64,
+    shared: Option<&SharedByokConfig>,
 ) -> (PoolOverview, Option<PoolDetailSnapshot>) {
     let cfg_path = get_config_path(Some(pool));
     let cfg = load_config(&cfg_path)
@@ -1256,7 +1328,7 @@ async fn probe_single_pool(
         let detail = if detailed {
             let (accounts, active_account, manual_account, usable_cnt, total_reqs) =
                 build_accounts_from_live(pool, &tp_json, tc_json.as_ref(), &cfg, now);
-            let byok_norm = normalize_byok_config(cfg.byok.as_ref());
+            let byok_norm = normalize_byok_config_with_shared(cfg.byok.as_ref(), shared);
             let live_byok = tp_json.get("byok");
             let byok_prefix = remote_byok_detail
                 .as_ref()
@@ -1389,12 +1461,12 @@ async fn probe_single_pool(
         let detail = if detailed {
             let (accounts, usable_cnt) =
                 build_accounts_from_offline_config(pool, &cfg_path, &cfg, now);
-            let byok_norm = normalize_byok_config(cfg.byok.as_ref());
+            let byok_norm = normalize_byok_config_with_shared(cfg.byok.as_ref(), shared);
             let byok = ByokViewState {
                 enabled: byok_norm.enabled,
                 has_key: !byok_norm.api_key.is_empty(),
                 api_key: byok_norm.api_key,
-                base_url: teamproxy_core::byok::format_byok_base_url(port, &byok_norm.prefix),
+                base_url: format_byok_base_url(port, &byok_norm.prefix),
                 allow_local_without_key: byok_norm.allow_local_without_key,
                 inflight: 0,
                 admitted: 0,
@@ -1442,7 +1514,8 @@ async fn probe_single_pool(
 /// pools or OS service queries; typically completes in 2–45ms).
 pub async fn fetch_selected_pool_snapshot(pool: PoolKind) -> (PoolOverview, PoolDetailSnapshot) {
     let now = now_ms();
-    let (overview, detail_opt) = probe_single_pool(pool, true, now).await;
+    let shared_raw = load_shared_byok_raw();
+    let (overview, detail_opt) = probe_single_pool(pool, true, now, shared_raw.as_ref()).await;
     (
         overview,
         detail_opt.unwrap_or_else(|| PoolDetailSnapshot::empty(pool)),
@@ -1453,9 +1526,14 @@ pub async fn fetch_selected_pool_snapshot(pool: PoolKind) -> (PoolOverview, Pool
 /// subprocesses (`install` status is fetched separately on boot and on the Install tab).
 pub async fn fetch_dashboard_snapshot(selected_pool: PoolKind) -> DashboardSnapshot {
     let now = now_ms();
-    let futs = PoolKind::ALL
-        .iter()
-        .map(|&pool| probe_single_pool(pool, pool == selected_pool, now));
+    let shared_raw = load_shared_byok_raw();
+    let shared_byok = shared_raw
+        .as_ref()
+        .map(shared_byok_view_from_config)
+        .unwrap_or_default();
+    let futs = PoolKind::ALL.iter().map(|&pool| {
+        probe_single_pool(pool, pool == selected_pool, now, shared_raw.as_ref())
+    });
     let results = futures_util::future::join_all(futs).await;
 
     let mut overviews = Vec::with_capacity(PoolKind::ALL.len());
@@ -1470,6 +1548,7 @@ pub async fn fetch_dashboard_snapshot(selected_pool: PoolKind) -> DashboardSnaps
     DashboardSnapshot {
         overviews,
         detail: selected_detail,
+        shared_byok,
         install: None,
     }
 }
@@ -1899,6 +1978,44 @@ pub async fn reload_pool(pool: PoolKind) -> Result<String, String> {
         }
         _ => Ok("오프라인 설정에서 상태를 다시 읽었습니다.".to_string()),
     }
+}
+
+// ── Shared BYOK Operations (All 6 Pools Unified) ─────────────────────────
+
+pub async fn shared_byok_rotate() -> Result<SharedByokViewState, String> {
+    let cfg = rotate_shared_byok_key(&get_shared_byok_path())
+        .map_err(|e| format!("전 풀 공통 BYOK 마스터 키 재발급 실패: {e}"))?;
+    Ok(shared_byok_view_from_config(&cfg))
+}
+
+pub async fn shared_byok_set_auth(
+    username: String,
+    password: String,
+) -> Result<SharedByokViewState, String> {
+    let trimmed_user = username.trim();
+    if trimmed_user.is_empty() {
+        return Err("Basic Auth 아이디를 입력하세요.".to_string());
+    }
+    if trimmed_user.contains(':') {
+        return Err("Basic Auth 아이디에는 콜론(':')을 사용할 수 없습니다.".to_string());
+    }
+    if password.is_empty() {
+        return Err("Basic Auth 비밀번호를 입력하세요.".to_string());
+    }
+    let user_owned = trimmed_user.to_string();
+    let cfg = tokio::task::spawn_blocking(move || {
+        set_shared_byok_basic_auth(&get_shared_byok_path(), &user_owned, &password)
+    })
+    .await
+    .map_err(|e| format!("Basic Auth 설정 작업 오류: {e}"))?
+    .map_err(|e| format!("Basic Auth 설정 저장 실패: {e}"))?;
+    Ok(shared_byok_view_from_config(&cfg))
+}
+
+pub async fn shared_byok_clear_auth() -> Result<SharedByokViewState, String> {
+    let cfg = clear_shared_byok_basic_auth(&get_shared_byok_path())
+        .map_err(|e| format!("Basic Auth 해제 실패: {e}"))?;
+    Ok(shared_byok_view_from_config(&cfg))
 }
 
 // ── BYOK Operations (One-click Auto Fixed Key) ───────────────────────────

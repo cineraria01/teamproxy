@@ -10,7 +10,7 @@ Claude Code, Codex CLI, Antigravity CLI(`agy`), Grok Build CLI(`grok`), Cursor C
 - **3대 OS 네이티브 지원**: macOS(`launchd`·Keychain), Windows(`schtasks`·`.cmd` 멀티콜 심), Linux(`systemd --user`·`secret-tool`/파일). OS별 코드는 모두 `crates/teamproxy-platform`에만 격리됩니다.
 - **6개 완전 격리 풀**: `teamclaude (3456)` · `teamcodex (3457)` · `teamagy (3458)` · `teamgrok (3459)` · `teambuild (3460, 구 teamcursor)` · `teamgateway (3461, OpenRouter · OpenGateway.ai · Custom)`.
 - **쉬운 한국어 네이티브 GUI (`teamproxy-gui`)**: GPU 가속(`wgpu`) + 소프트웨어 폴백(`tiny-skia`) + 3대 OS 시스템 한글 폰트 + 3대 OS 시스템 트레이 상주 + 원클릭 **항상 켜두기(로그인 자동 실행 · CLI 6종 설치 · 활성 풀 자동 시작)**.
-- **전 풀 원클릭 BYOK**: 기본값은 `enabled: false`이며, 외부 AI 앱에서 고정 API 키가 필요할 때 클릭/명령 한 번으로 CSPRNG 69자 안전 고정키(`byok-...`)를 자동 생성해 활성화합니다(Claude 풀은 마커 주입, 나머지 5개 풀은 원문 본문 무변형).
+- **전 풀 통합 BYOK (기본 ON)**: 6개 풀 모두 `http://127.0.0.1:<포트>/byok/v1` (`3456`~`3461`) 통일 주소와 공용 설정 `~/.config/teamproxy-byok.json`(`TEAMPROXY_BYOK_CONFIG` 경로 재정의, `0600` 원자적 쓰기)으로 기본 활성화(`minUsableAccounts: 1`, 1계정 허용)됩니다. 공통 마스터 키(`x-api-key`/`Bearer`) · 풀 개별 키(하위 호환) · 순수 Rust PBKDF2-HMAC-SHA256 HTTP Basic Auth(`Authorization: Basic`) 3종 인증을 재시작 없는 핫리로드로 지원합니다(풀별 `byok.enabled = false` 또는 공용 `enabled = false` 개별 제어 존중; Claude 마커 주입, Agy `/v1internal:*` · Codex `/v1/*` 자동 정규화, Cursor `/byok/v1/models` · `/chat/completions` 지원).
 
 > 자기 구독 계정만 사용합니다. 한 좌석을 여러 사람이 공유하거나 한도를 우회하지 않으며, 이미 결제한 한도를 마감 임박(Use-or-Lose) 순으로 깔끔하게 소진하도록 돕습니다.
 
@@ -18,14 +18,14 @@ Claude Code, Codex CLI, Antigravity CLI(`agy`), Grok Build CLI(`grok`), Cursor C
 
 ## 6개 풀 요약
 
-| 풀 | CLI 명령 | 기본 포트 | 설정 파일 | 업스트림 | 쿼터 창 |
-|---|---|---:|---|---|---|
-| Claude | `teamclaude` | 3456 | `~/.config/teamclaude.json` | Anthropic API | 5h · 7d · Fable 주간(`7d_oi`) |
-| Codex | `teamcodex` | 3457 | `~/.config/teamcodex.json` | ChatGPT Codex | 5h · 7d · 리셋 크레딧 |
-| Antigravity | `teamagy` | 3458 | `~/.config/teamagy.json` | Cloud Code (`agy`) | `gemini` 5h/7d · `3p` 5h/7d |
-| Grok | `teamgrok` | 3459 | `~/.config/teamgrok.json` | `cli-chat-proxy.grok.com` | `x-ratelimit-*` |
-| Cursor / Build | `teambuild` (`teamcursor`) | 3460 | `~/.config/teambuild.json` | `api2.cursor.sh` · `agentn.global.api5.cursor.sh` (`h2c`) | 결제 주기 사용량 |
-| 게이트웨이 | `teamgateway` | 3461 | `~/.config/teamgateway.json` | OpenRouter · OpenGateway.ai · Custom Base URL | OpenRouter `/v1/key` 잔액·사용량 |
+| 풀 | CLI 명령 | 기본 포트 | BYOK 통일 주소 | 설정 파일 | 업스트림 | 쿼터 창 |
+|---|---|---:|---|---|---|---|
+| Claude | `teamclaude` | 3456 | `http://127.0.0.1:3456/byok/v1` | `~/.config/teamclaude.json` | Anthropic API | 5h · 7d · Fable 주간(`7d_oi`) |
+| Codex | `teamcodex` | 3457 | `http://127.0.0.1:3457/byok/v1` | `~/.config/teamcodex.json` | ChatGPT Codex | 5h · 7d · 리셋 크레딧 |
+| Antigravity | `teamagy` | 3458 | `http://127.0.0.1:3458/byok/v1` | `~/.config/teamagy.json` | Cloud Code (`agy`) | `gemini` 5h/7d · `3p` 5h/7d |
+| Grok | `teamgrok` | 3459 | `http://127.0.0.1:3459/byok/v1` | `~/.config/teamgrok.json` | `cli-chat-proxy.grok.com` | `x-ratelimit-*` |
+| Cursor / Build | `teambuild` (`teamcursor`) | 3460 | `http://127.0.0.1:3460/byok/v1` | `~/.config/teambuild.json` | `api2.cursor.sh` · `agentn.global.api5.cursor.sh` (`h2c`) | 결제 주기 사용량 |
+| 게이트웨이 | `teamgateway` | 3461 | `http://127.0.0.1:3461/byok/v1` | `~/.config/teamgateway.json` | OpenRouter · OpenGateway.ai · Custom Base URL | OpenRouter `/v1/key` 잔액·사용량 |
 
 ---
 
@@ -67,7 +67,7 @@ cargo build --release --workspace
 ### 3. CLI 멀티콜 링크 & OS 자동 시작 서비스 원클릭 설치
 
 ```bash
-# 5개 풀 멀티콜 명령(teamclaude, teamcodex, teamagy, teamgrok, teambuild) 설치
+# 6개 풀 멀티콜 명령(teamclaude, teamcodex, teamagy, teamgrok, teambuild, teamgateway) 설치
 ./target/release/teamproxy install
 
 # OS 자동 시작 서비스(launchd / systemd / schtasks)까지 함께 등록
@@ -95,11 +95,15 @@ teamclaude use <계정|auto>    # 수동 전환 / 자동 복귀
 teamclaude priority <계정> <번호|auto>
 teamclaude enable <계정> / disable <계정> / remove <계정>
 
-# BYOK 원클릭 자동 고정키 (기본값: 꺼짐)
-teamclaude byok status --json # 현재 상태 조회
-teamclaude byok on            # 키가 없으면 69자 CSPRNG 고정키(byok-...) 자동 생성 후 즉시 활성화
-teamclaude byok rotate        # 새 고정키로 즉시 재발급
-teamclaude byok off           # 비활성화 (기존 키 보존)
+# 전 풀 통합 BYOK (기본 ON · ~/.config/teamproxy-byok.json · 재시작 없이 핫리로드)
+teamclaude byok status --json            # 선택 풀 + 공용 마스터 키/Basic Auth 상태 조회
+teamclaude byok shared status            # 6개 풀 공통 BYOK 상태 조회
+teamclaude byok shared rotate            # 전 풀 공통 마스터 키 재발급 (6개 풀 즉시 반영)
+teamclaude byok rotate --shared          # 위와 동일 (공통 마스터 키 재발급 단축 옵션)
+teamclaude byok auth set <아이디>        # 전 풀 공통 HTTP Basic Auth 설정 (PBKDF2-HMAC-SHA256)
+teamclaude byok auth clear               # 전 풀 공통 HTTP Basic Auth 해제
+teamclaude byok on / off / rotate        # 개별 풀 BYOK 켜기 · 끄기(키 보존) · 풀 개별 키 재발급
+# 제어 API: GET /teamproxy/byok/shared/status, POST /teamproxy/byok/shared/{rotate,auth}
 
 # 원격 Tailscale 공유 및 클라이언트 연결
 teamclaude remote on / off / status / token --rotate

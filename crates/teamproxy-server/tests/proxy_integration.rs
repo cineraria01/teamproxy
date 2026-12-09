@@ -8,6 +8,7 @@
 //! - Tailscale serve remote auth/rejection + header stripping + `409 byok_off` + `start_remote_relay`
 //! - Cursor `h2c` prior-knowledge bidirectional stream failover
 
+use base64::Engine;
 use bytes::Bytes;
 use http::{Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -16,11 +17,14 @@ use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use serde_json::{json, Value};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use teamproxy_core::byok::CLAUDE_CODE_SYSTEM_MARKER;
-use teamproxy_core::config::{AccountConfig, PoolKind, RemoteConfig, TeamProxyConfig};
+use teamproxy_core::byok::{
+    ensure_shared_byok_config, set_shared_byok_basic_auth, CLAUDE_CODE_SYSTEM_MARKER,
+};
+use teamproxy_core::config::{AccountConfig, ByokConfig, PoolKind, RemoteConfig, TeamProxyConfig};
 use teamproxy_core::providers::cursor::{connect_error_frame, peek_connect_frame, ConnectFramePeek};
 use teamproxy_core::tls::build_http_client;
 use teamproxy_server::remote::start_remote_relay;
@@ -126,6 +130,17 @@ where
     (port, captured, handle)
 }
 
+fn isolate_shared_byok(cfg: &mut TeamProxyConfig, dir: &tempfile::TempDir) -> PathBuf {
+    let path = dir.path().join("teamproxy-byok.json");
+    cfg.shared_byok_config = Some(path.to_string_lossy().to_string());
+    path
+}
+
+fn basic_auth_header(user: &str, pass: &str) -> String {
+    let encoded = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
+    format!("Basic {encoded}")
+}
+
 fn two_account_anthropic_config(upstream_port: u16) -> TeamProxyConfig {
     let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
     cfg.proxy.port = 0;
@@ -189,7 +204,9 @@ async fn exhaustion_429_fails_over_and_post_5xx_never_replays() {
     })
     .await;
 
-    let cfg = two_account_anthropic_config(up_port);
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let mut cfg = two_account_anthropic_config(up_port);
+    isolate_shared_byok(&mut cfg, &tmp_dir);
     let proxy = start_proxy_server(cfg, None, false).await.unwrap();
     let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
 
@@ -268,7 +285,9 @@ async fn midstream_korean_sse_truncation_injects_synthetic_overloaded_error() {
         let _ = sock.shutdown().await;
     });
 
-    let cfg = two_account_anthropic_config(up_port);
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let mut cfg = two_account_anthropic_config(up_port);
+    isolate_shared_byok(&mut cfg, &tmp_dir);
     let proxy = start_proxy_server(cfg, None, false).await.unwrap();
     let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
 
@@ -311,7 +330,8 @@ async fn byok_auto_key_control_api_isolation_and_direct_claude_byte_identity() {
 
     let tmp_dir = tempfile::tempdir().unwrap();
     let cfg_path = tmp_dir.path().join("teamclaude.json");
-    let cfg = two_account_anthropic_config(up_port);
+    let mut cfg = two_account_anthropic_config(up_port);
+    isolate_shared_byok(&mut cfg, &tmp_dir);
     teamproxy_core::config::save_config_atomic(&cfg_path, &cfg).unwrap();
 
     let proxy = start_proxy_server(cfg, Some(cfg_path.clone()), false)
@@ -477,7 +497,13 @@ async fn remote_tailscale_auth_stripping_byok_off_and_local_relay() {
     })
     .await;
 
+    let tmp_dir = tempfile::tempdir().unwrap();
     let mut cfg = two_account_anthropic_config(up_port);
+    isolate_shared_byok(&mut cfg, &tmp_dir);
+    cfg.byok = Some(ByokConfig {
+        enabled: false,
+        ..Default::default()
+    });
     cfg.remote = Some(RemoteConfig {
         enabled: true,
         token: Some("remote-secret-token-abcdef123456".to_string()),
@@ -617,7 +643,9 @@ async fn cursor_h2c_prior_knowledge_connect_stream_failover() {
         }
     });
 
+    let tmp_dir = tempfile::tempdir().unwrap();
     let mut cfg = TeamProxyConfig::create_default(PoolKind::Cursor);
+    isolate_shared_byok(&mut cfg, &tmp_dir);
     cfg.proxy.port = 0;
     cfg.proxy.host = Some("127.0.0.1".to_string());
     cfg.proxy.api_key = Some("tc-cursor-key-1234567890".to_string());
@@ -720,7 +748,9 @@ async fn gateway_pool_presets_url_join_openrouter_quota_and_429_failover() {
     })
     .await;
 
+    let tmp_dir = tempfile::tempdir().unwrap();
     let mut cfg = TeamProxyConfig::create_default(PoolKind::Gateway);
+    isolate_shared_byok(&mut cfg, &tmp_dir);
     cfg.proxy.port = 0;
     cfg.openrouter_key_url = Some(format!("http://127.0.0.1:{up_port}/api/v1/key"));
     cfg.accounts = vec![
@@ -834,6 +864,7 @@ async fn non_anthropic_byok_preserves_body_bytes_without_claude_marker() {
     }];
 
     let tmp_dir = tempfile::tempdir().unwrap();
+    isolate_shared_byok(&mut gw_cfg, &tmp_dir);
     let cfg_path = tmp_dir.path().join("teamgateway.json");
     teamproxy_core::config::save_config_atomic(&cfg_path, &gw_cfg).unwrap();
 
@@ -954,7 +985,9 @@ async fn agy_reload_measures_quota_with_token_refreshed_in_same_pass() {
     })
     .await;
 
+    let tmp_dir = tempfile::tempdir().unwrap();
     let mut cfg = TeamProxyConfig::create_default(PoolKind::Agy);
+    isolate_shared_byok(&mut cfg, &tmp_dir);
     cfg.proxy.port = 0;
     cfg.agy_upstream = Some(format!("http://127.0.0.1:{up_port}"));
     cfg.agy_token_url = Some(format!("http://127.0.0.1:{up_port}/token"));
@@ -1001,7 +1034,9 @@ async fn pool_status_aliases_and_remote_byok_all_paths_and_relay_status_interop(
     })
     .await;
 
+    let tmp_dir = tempfile::tempdir().unwrap();
     let mut cfg = two_account_anthropic_config(up_port);
+    isolate_shared_byok(&mut cfg, &tmp_dir);
     cfg.remote = Some(RemoteConfig {
         enabled: true,
         token: Some("remote-token-interop-1234567890".to_string()),
@@ -1113,7 +1148,9 @@ async fn agy_injects_antigravity_user_agent_for_third_party_clients() {
     })
     .await;
 
+    let tmp_dir = tempfile::tempdir().unwrap();
     let mut cfg = TeamProxyConfig::create_default(PoolKind::Agy);
+    isolate_shared_byok(&mut cfg, &tmp_dir);
     cfg.proxy.port = 0;
     cfg.agy_upstream = Some(format!("http://127.0.0.1:{up_port}"));
     cfg.accounts = vec![AccountConfig {
@@ -1196,7 +1233,9 @@ async fn agy_metadata_prefers_usable_gemini_account_and_preserves_dropped_models
     })
     .await;
 
+    let tmp_dir = tempfile::tempdir().unwrap();
     let mut cfg = TeamProxyConfig::create_default(PoolKind::Agy);
+    isolate_shared_byok(&mut cfg, &tmp_dir);
     cfg.proxy.port = 0;
     cfg.agy_upstream = Some(format!("http://127.0.0.1:{up_port}"));
     cfg.accounts = vec![
@@ -1316,5 +1355,623 @@ async fn agy_metadata_prefers_usable_gemini_account_and_preserves_dropped_models
     assert_eq!(b3["models"]["gemini-4-neon-high"]["model"], "MODEL_PLACEHOLDER_M532");
 
     proxy.shutdown(Duration::from_secs(2)).await;
+    up_handle.abort();
+}
+
+#[tokio::test]
+async fn all_six_pools_unified_byok_single_account_master_key_and_basic_auth() {
+    let (up_port, captured, up_handle) = spawn_fake_upstream(|req| {
+        Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from(
+                json!({
+                    "ok": true,
+                    "path": req.path,
+                    "auth": req.auth,
+                    "originSeen": req.origin_seen,
+                    "userAgent": req.user_agent,
+                    "body": String::from_utf8_lossy(&req.body),
+                })
+                .to_string(),
+            )))
+            .unwrap()
+    })
+    .await;
+
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let shared_path = tmp_dir.path().join("teamproxy-byok.json");
+    let shared_cfg = ensure_shared_byok_config(&shared_path).unwrap();
+    let master_key = shared_cfg.api_key.clone();
+    set_shared_byok_basic_auth(&shared_path, "byok-user", "byok-pass-2026").unwrap();
+    let basic_auth = basic_auth_header("byok-user", "byok-pass-2026");
+    let shared_path_str = shared_path.to_string_lossy().to_string();
+
+    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+
+    // 1. Claude (Anthropic) — 1 account, marker injection + Origin strip + master key & Basic Auth
+    {
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+        cfg.proxy.port = 0;
+        cfg.proxy.host = Some("127.0.0.1".to_string());
+        cfg.upstream = Some(format!("http://127.0.0.1:{up_port}"));
+        cfg.active_warmup = Some(false);
+        cfg.shared_byok_config = Some(shared_path_str.clone());
+        cfg.accounts = vec![AccountConfig {
+            name: "claude-solo".to_string(),
+            account_type: "oauth".to_string(),
+            provider: Some("anthropic".to_string()),
+            access_token: Some("claude-solo-tok".to_string()),
+            enabled: Some(true),
+            ..Default::default()
+        }];
+        let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+
+        let r_key: Value = client
+            .post(format!("{}/byok/v1/messages", proxy.base_url()))
+            .header("x-api-key", &master_key)
+            .header("origin", "https://external.example")
+            .header("content-type", "application/json")
+            .body(r#"{"model":"claude-sonnet-4","system":"Solo prompt"}"#)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(r_key["path"], "/v1/messages");
+        assert_eq!(r_key["originSeen"], false);
+        let fwd_body: Value = serde_json::from_str(r_key["body"].as_str().unwrap()).unwrap();
+        assert_eq!(fwd_body["system"][0]["text"], CLAUDE_CODE_SYSTEM_MARKER);
+        assert_eq!(fwd_body["system"][1]["text"], "Solo prompt");
+
+        let r_basic = client
+            .post(format!("{}/byok/v1/messages", proxy.base_url()))
+            .header("authorization", &basic_auth)
+            .header("content-type", "application/json")
+            .body(r#"{"model":"claude-sonnet-4","messages":[]}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_basic.status(), StatusCode::OK);
+
+        let r_bad = client
+            .post(format!("{}/byok/v1/messages", proxy.base_url()))
+            .header("x-api-key", "wrong-key")
+            .body(r#"{"model":"claude-sonnet-4"}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_bad.status(), StatusCode::UNAUTHORIZED);
+
+        proxy.shutdown(Duration::from_secs(2)).await;
+    }
+
+    // 2. Codex — 1 account, upstream ends with `/backend-api/codex`
+    //    `/byok/v1/responses` -> `/backend-api/codex/responses` (NOT `/v1/responses`!)
+    //    `/byok/v1/models` -> `/backend-api/codex/models`
+    //    Direct CLI `POST /codex/responses` -> `/backend-api/codex/responses`
+    {
+        captured.lock().unwrap().clear();
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Codex);
+        cfg.proxy.port = 0;
+        cfg.proxy.host = Some("127.0.0.1".to_string());
+        cfg.upstream = Some(format!("http://127.0.0.1:{up_port}/backend-api/codex"));
+        cfg.active_warmup = Some(false);
+        cfg.continuity_mode = Some(false);
+        cfg.shared_byok_config = Some(shared_path_str.clone());
+        cfg.accounts = vec![AccountConfig {
+            name: "codex-solo".to_string(),
+            account_type: "oauth".to_string(),
+            provider: Some("codex".to_string()),
+            access_token: Some("codex-solo-tok".to_string()),
+            account_id: Some("acct-codex-1".to_string()),
+            enabled: Some(true),
+            ..Default::default()
+        }];
+        let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+
+        let raw_codex = br#"{"model":"gpt-5","input":"hello codex"}"#;
+        let r_resp: Value = client
+            .post(format!("{}/byok/v1/responses", proxy.base_url()))
+            .header("authorization", format!("Bearer {master_key}"))
+            .header("content-type", "application/json")
+            .body(raw_codex.to_vec())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(r_resp["path"], "/backend-api/codex/responses");
+        assert_eq!(r_resp["body"].as_str().unwrap().as_bytes(), raw_codex);
+
+        let r_models: Value = client
+            .get(format!("{}/byok/v1/models", proxy.base_url()))
+            .header("authorization", &basic_auth)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(r_models["path"], "/backend-api/codex/models");
+
+        // Direct CLI path regression check
+        let r_cli: Value = client
+            .post(format!("{}/codex/responses", proxy.base_url()))
+            .header("content-type", "application/json")
+            .body(raw_codex.to_vec())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(r_cli["path"], "/backend-api/codex/responses");
+
+        proxy.shutdown(Duration::from_secs(2)).await;
+    }
+
+    // 3. Agy — 1 account, `/byok/v1/v1internal:generateContent`,
+    //    `/byok/v1/v1internal:fetchAvailableModels`, `/byok/v1internal:generateContent`
+    //    all normalize to `/v1internal:...`, auto-inject `antigravity/...` UA, and rewrite `project`!
+    {
+        captured.lock().unwrap().clear();
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Agy);
+        cfg.proxy.port = 0;
+        cfg.proxy.host = Some("127.0.0.1".to_string());
+        cfg.agy_upstream = Some(format!("http://127.0.0.1:{up_port}"));
+        cfg.active_warmup = Some(false);
+        cfg.shared_byok_config = Some(shared_path_str.clone());
+        cfg.accounts = vec![AccountConfig {
+            name: "agy-solo".to_string(),
+            account_type: "oauth".to_string(),
+            provider: Some("agy".to_string()),
+            access_token: Some("agy-solo-tok".to_string()),
+            project_id: Some("proj-agy-rewritten".to_string()),
+            expires_at: Some(9_999_999_999_999),
+            enabled: Some(true),
+            ..Default::default()
+        }];
+        let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+
+        for (req_path, auth_hdr) in [
+            ("/byok/v1/v1internal:generateContent", format!("Bearer {master_key}")),
+            ("/byok/v1internal:generateContent", basic_auth.clone()),
+        ] {
+            let r: Value = client
+                .post(format!("{}{req_path}", proxy.base_url()))
+                .header("authorization", auth_hdr)
+                .header("user-agent", "third-party-sdk/1.0")
+                .header("content-type", "application/json")
+                .body(r#"{"model":"gemini-3-flash","project":"client-proj","request":{}}"#)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(r["path"], "/v1internal:generateContent", "path={req_path}");
+            assert!(
+                r["userAgent"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .starts_with("antigravity/"),
+                "expected antigravity UA for {req_path}, got {}",
+                r["userAgent"]
+            );
+            let fwd: Value = serde_json::from_str(r["body"].as_str().unwrap()).unwrap();
+            assert_eq!(fwd["project"], "proj-agy-rewritten");
+        }
+
+        let r_fetch: Value = client
+            .post(format!(
+                "{}/byok/v1/v1internal:fetchAvailableModels",
+                proxy.base_url()
+            ))
+            .header("x-api-key", &master_key)
+            .header("user-agent", "third-party-sdk/1.0")
+            .header("content-type", "application/json")
+            .body("{}")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(r_fetch["path"], "/v1internal:fetchAvailableModels");
+        assert!(r_fetch["userAgent"]
+            .as_str()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .starts_with("antigravity/"));
+
+        proxy.shutdown(Duration::from_secs(2)).await;
+    }
+
+    // 4. Grok — 1 account, `/byok/v1/responses` & `/byok/v1/models`, body untouched
+    {
+        captured.lock().unwrap().clear();
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Grok);
+        cfg.proxy.port = 0;
+        cfg.proxy.host = Some("127.0.0.1".to_string());
+        cfg.grok_upstream = Some(format!("http://127.0.0.1:{up_port}"));
+        cfg.active_warmup = Some(false);
+        cfg.shared_byok_config = Some(shared_path_str.clone());
+        cfg.accounts = vec![AccountConfig {
+            name: "grok-solo".to_string(),
+            account_type: "oauth".to_string(),
+            provider: Some("grok".to_string()),
+            access_token: Some("grok-solo-tok".to_string()),
+            expires_at: Some(9_999_999_999_999),
+            enabled: Some(true),
+            ..Default::default()
+        }];
+        let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+
+        let raw_grok = br#"{"model":"grok-4",  "input":"unchanged"}"#;
+        let r_resp: Value = client
+            .post(format!("{}/byok/v1/responses", proxy.base_url()))
+            .header("x-api-key", &master_key)
+            .header("content-type", "application/json")
+            .body(raw_grok.to_vec())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(r_resp["path"], "/v1/responses");
+        assert_eq!(r_resp["body"].as_str().unwrap().as_bytes(), raw_grok);
+
+        let r_models: Value = client
+            .get(format!("{}/byok/v1/models", proxy.base_url()))
+            .header("authorization", &basic_auth)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(r_models["path"], "/v1/models");
+
+        proxy.shutdown(Duration::from_secs(2)).await;
+    }
+
+    // 5. Cursor (Build) — 1 account, `/byok/v1/models` 200 OK, `/byok/v1/chat/completions`
+    //    reaches `handle_cursor_openai_http`, `/byok/teamcursor-lane` & `/byok/openai/v1/models` 404!
+    {
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Cursor);
+        cfg.proxy.port = 0;
+        cfg.proxy.host = Some("127.0.0.1".to_string());
+        cfg.upstream = Some(format!("http://127.0.0.1:{up_port}"));
+        cfg.active_warmup = Some(false);
+        cfg.shared_byok_config = Some(shared_path_str.clone());
+        cfg.accounts = vec![AccountConfig {
+            name: "cursor-solo".to_string(),
+            account_type: "oauth".to_string(),
+            provider: Some("cursor".to_string()),
+            access_token: Some("cursor-solo-tok".to_string()),
+            enabled: Some(true),
+            ..Default::default()
+        }];
+        let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+
+        let r_models = client
+            .get(format!("{}/byok/v1/models", proxy.base_url()))
+            .header("x-api-key", &master_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_models.status(), StatusCode::OK);
+        let models_json: Value = r_models.json().await.unwrap();
+        assert_eq!(models_json["object"], "list");
+        assert!(!models_json["data"].as_array().unwrap().is_empty());
+
+        let r_chat = client
+            .post(format!("{}/byok/v1/chat/completions", proxy.base_url()))
+            .header("authorization", &basic_auth)
+            .header("content-type", "application/json")
+            .body(r#"{"model":"auto","messages":[{"role":"user","content":"hi"}]}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_chat.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let chat_json: Value = r_chat.json().await.unwrap();
+        assert!(chat_json["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("cursor-agent"));
+
+        for blocked in ["/byok/teamcursor-lane", "/byok/openai/v1/models"] {
+            let r_blocked = client
+                .get(format!("{}{blocked}", proxy.base_url()))
+                .header("x-api-key", &master_key)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                r_blocked.status(),
+                StatusCode::NOT_FOUND,
+                "expected 404 for {blocked}"
+            );
+        }
+
+        proxy.shutdown(Duration::from_secs(2)).await;
+    }
+
+    // 6. Gateway — 1 account, `/byok/v1/chat/completions` via master key & Basic Auth
+    {
+        captured.lock().unwrap().clear();
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Gateway);
+        cfg.proxy.port = 0;
+        cfg.proxy.host = Some("127.0.0.1".to_string());
+        cfg.active_warmup = Some(false);
+        cfg.shared_byok_config = Some(shared_path_str.clone());
+        cfg.accounts = vec![AccountConfig {
+            name: "gw-solo".to_string(),
+            account_type: "apikey".to_string(),
+            provider: Some("gateway".to_string()),
+            api_key: Some("gw-solo-key".to_string()),
+            base_url: Some(format!("http://127.0.0.1:{up_port}/v1")),
+            gateway_preset: Some("custom".to_string()),
+            enabled: Some(true),
+            ..Default::default()
+        }];
+        let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+
+        let raw_gw = br#"{"model":"gpt-4o","messages":[{"role":"user","content":"gw byok"}]}"#;
+        for auth_hdr in [format!("Bearer {master_key}"), basic_auth.clone()] {
+            let r: Value = client
+                .post(format!("{}/byok/v1/chat/completions", proxy.base_url()))
+                .header("authorization", auth_hdr)
+                .header("content-type", "application/json")
+                .body(raw_gw.to_vec())
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(r["path"], "/v1/chat/completions");
+            assert_eq!(r["body"].as_str().unwrap().as_bytes(), raw_gw);
+        }
+
+        proxy.shutdown(Duration::from_secs(2)).await;
+    }
+
+    up_handle.abort();
+}
+
+#[tokio::test]
+async fn shared_byok_control_api_and_cross_pool_zero_restart_hot_reload() {
+    let (up_port, _captured, up_handle) = spawn_fake_upstream(|req| {
+        Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from(
+                json!({ "ok": true, "path": req.path }).to_string(),
+            )))
+            .unwrap()
+    })
+    .await;
+
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let shared_path = tmp_dir.path().join("teamproxy-byok.json");
+    let shared_path_str = shared_path.to_string_lossy().to_string();
+
+    // Pool A: Claude
+    let mut cfg_a = TeamProxyConfig::create_default(PoolKind::Anthropic);
+    cfg_a.proxy.port = 0;
+    cfg_a.proxy.host = Some("127.0.0.1".to_string());
+    cfg_a.upstream = Some(format!("http://127.0.0.1:{up_port}"));
+    cfg_a.active_warmup = Some(false);
+    cfg_a.shared_byok_config = Some(shared_path_str.clone());
+    cfg_a.accounts = vec![AccountConfig {
+        name: "claude-a".to_string(),
+        account_type: "oauth".to_string(),
+        provider: Some("anthropic".to_string()),
+        access_token: Some("claude-a-tok".to_string()),
+        enabled: Some(true),
+        ..Default::default()
+    }];
+
+    // Pool B: Codex
+    let mut cfg_b = TeamProxyConfig::create_default(PoolKind::Codex);
+    cfg_b.proxy.port = 0;
+    cfg_b.proxy.host = Some("127.0.0.1".to_string());
+    cfg_b.upstream = Some(format!("http://127.0.0.1:{up_port}/backend-api/codex"));
+    cfg_b.active_warmup = Some(false);
+    cfg_b.continuity_mode = Some(false);
+    cfg_b.shared_byok_config = Some(shared_path_str);
+    cfg_b.accounts = vec![AccountConfig {
+        name: "codex-b".to_string(),
+        account_type: "oauth".to_string(),
+        provider: Some("codex".to_string()),
+        access_token: Some("codex-b-tok".to_string()),
+        enabled: Some(true),
+        ..Default::default()
+    }];
+
+    let proxy_a = start_proxy_server(cfg_a, None, false).await.unwrap();
+    let proxy_b = start_proxy_server(cfg_b, None, false).await.unwrap();
+    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+
+    // 1. Both pools expose identical initial shared master key via `/teamproxy/byok/shared/status`.
+    let st_a: Value = client
+        .get(format!("{}/teamproxy/byok/shared/status", proxy_a.base_url()))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let st_b: Value = client
+        .get(format!("{}/teamproxy/byok/shared/status", proxy_b.base_url()))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(st_a["ok"], true);
+    assert_eq!(st_a["sharedEnabled"], true);
+    assert_eq!(st_a["hasSharedKey"], true);
+    assert_eq!(st_a["basicAuthEnabled"], false);
+    assert_eq!(st_a["apiKey"], st_b["apiKey"]);
+    let key_v1 = st_a["apiKey"].as_str().unwrap().to_string();
+    assert_eq!(key_v1.len(), 69);
+
+    // Non-GET on `/teamproxy/byok/shared/status` returns 405 Method Not Allowed.
+    let m405 = client
+        .delete(format!("{}/teamproxy/byok/shared/status", proxy_a.base_url()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(m405.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+    // 2. Pool A sets Basic Auth -> Pool B accepts Basic Auth immediately WITHOUT restart!
+    let secret_pw = "SuperSecret!Pass#2026";
+    let auth_set_resp = client
+        .post(format!("{}/teamproxy/byok/shared/auth", proxy_a.base_url()))
+        .json(&json!({ "username": "teamadmin", "password": secret_pw }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(auth_set_resp.status(), StatusCode::OK);
+    let auth_set_text = auth_set_resp.text().await.unwrap();
+    assert!(!auth_set_text.contains("passwordHash"));
+    assert!(!auth_set_text.contains("pbkdf2-sha256"));
+    assert!(!auth_set_text.contains(secret_pw));
+    let auth_set_json: Value = serde_json::from_str(&auth_set_text).unwrap();
+    assert_eq!(auth_set_json["ok"], true);
+    assert_eq!(auth_set_json["basicAuthEnabled"], true);
+    assert_eq!(auth_set_json["username"], "teamadmin");
+
+    // Verify none of the status endpoints on Pool B leak password or hash.
+    for ep in [
+        "/teamproxy/byok/shared/status",
+        "/teamproxy/byok/status",
+        "/teamproxy/status",
+        "/teamclaude/status",
+    ] {
+        let text = client
+            .get(format!("{}{ep}", proxy_b.base_url()))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(!text.contains("passwordHash"), "leaked passwordHash on {ep}");
+        assert!(!text.contains("pbkdf2-sha256"), "leaked hash on {ep}");
+        assert!(!text.contains(secret_pw), "leaked password on {ep}");
+    }
+
+    let basic_ok = basic_auth_header("teamadmin", secret_pw);
+    let b_basic_resp = client
+        .post(format!("{}/byok/v1/responses", proxy_b.base_url()))
+        .header("authorization", &basic_ok)
+        .header("content-type", "application/json")
+        .body(r#"{"model":"gpt-5","input":"hot-reload basic"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(b_basic_resp.status(), StatusCode::OK);
+
+    // 3. Pool A rotates shared master key -> Pool B rejects old key (401) and accepts new key (200) immediately!
+    let rot_text = client
+        .post(format!("{}/teamproxy/byok/shared/rotate", proxy_a.base_url()))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!rot_text.contains("passwordHash"));
+    assert!(!rot_text.contains(secret_pw));
+    let rot_json: Value = serde_json::from_str(&rot_text).unwrap();
+    assert_eq!(rot_json["ok"], true);
+    let key_v2 = rot_json["apiKey"].as_str().unwrap().to_string();
+    assert_eq!(key_v2.len(), 69);
+    assert_ne!(key_v2, key_v1);
+
+    let b_old_key = client
+        .post(format!("{}/byok/v1/responses", proxy_b.base_url()))
+        .header("x-api-key", &key_v1)
+        .header("content-type", "application/json")
+        .body(r#"{"model":"gpt-5","input":"old key"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(b_old_key.status(), StatusCode::UNAUTHORIZED);
+
+    let b_new_key = client
+        .post(format!("{}/byok/v1/responses", proxy_b.base_url()))
+        .header("x-api-key", &key_v2)
+        .header("content-type", "application/json")
+        .body(r#"{"model":"gpt-5","input":"new key"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(b_new_key.status(), StatusCode::OK);
+
+    // 4. Pool A clears Basic Auth -> Pool B rejects Basic Auth (401) immediately, new master key still works!
+    let clear_json: Value = client
+        .post(format!("{}/teamproxy/byok/shared/auth", proxy_a.base_url()))
+        .json(&json!({ "clear": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(clear_json["ok"], true);
+    assert_eq!(clear_json["basicAuthEnabled"], false);
+    assert_eq!(clear_json["username"], "");
+
+    let b_basic_after_clear = client
+        .post(format!("{}/byok/v1/responses", proxy_b.base_url()))
+        .header("authorization", &basic_ok)
+        .header("content-type", "application/json")
+        .body(r#"{"model":"gpt-5","input":"cleared basic"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(b_basic_after_clear.status(), StatusCode::UNAUTHORIZED);
+
+    let b_new_key_still_ok = client
+        .post(format!("{}/byok/v1/responses", proxy_b.base_url()))
+        .header("authorization", format!("Bearer {key_v2}"))
+        .header("content-type", "application/json")
+        .body(r#"{"model":"gpt-5","input":"still ok"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(b_new_key_still_ok.status(), StatusCode::OK);
+
+    // 5. Invalid `/teamproxy/byok/shared/auth` payloads return 400.
+    for invalid_payload in [
+        json!({}),
+        json!({ "username": "bad:name", "password": "pw" }),
+        json!({ "username": "onlyuser" }),
+    ] {
+        let r_400 = client
+            .post(format!("{}/teamproxy/byok/shared/auth", proxy_a.base_url()))
+            .json(&invalid_payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            r_400.status(),
+            StatusCode::BAD_REQUEST,
+            "expected 400 for {invalid_payload}"
+        );
+    }
+
+    proxy_a.shutdown(Duration::from_secs(2)).await;
+    proxy_b.shutdown(Duration::from_secs(2)).await;
     up_handle.abort();
 }

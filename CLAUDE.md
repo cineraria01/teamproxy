@@ -4,7 +4,7 @@ This file is the single source of truth for agents working on **`teamproxy`** (`
 
 ## What this is
 
-`teamproxy` is a **100% pure-Rust** multi-pool local proxy, multicall CLI, and native desktop GUI (`iced` 0.14) managing five completely isolated account pools:
+`teamproxy` is a **100% pure-Rust** multi-pool local proxy, multicall CLI, and native desktop GUI (`iced` 0.14) managing six completely isolated account pools:
 
 | Pool | `PoolKind` | CLI alias | Default Port | Default Config | Upstream |
 |---|---|---|---:|---|---|
@@ -25,20 +25,20 @@ This file is the single source of truth for agents working on **`teamproxy`** (`
    - `tls.rs`: pure-Rust TLS via `rustls` + `rustls-rustcrypto` + `webpki-roots` (`default-features = false`).
    - `config.rs`: lossless `camelCase` JSON (`#[serde(flatten)] extra`), `pool_config_mismatch` guard protecting dedicated pools (`agy`/`grok`/`cursor`), lockfile + dead-PID stale lock recovery, atomic saves, `plan_oauth_import`, `redact_log_line`.
    - `account_manager.rs`: `use-or-lose` selection (`priority` → soonest future weekly reset → session reset → lowest session utilization), dense `order_rank`, per-account concurrency slots + FIFO overflow queue, Codex `singleActiveAccount` drain, manual switchover + auto-fallback + `.quota.json` snapshot persistence, 401 evidence rule (`authSuspect` → 2nd strike `auth-revoked`, last-account circuit breaker), Ultra no-5h window (`sessionWindowStated`), model-specific weekly quotas (`7d_oi`), Codex cancellation tracking + auto-detection watchdog + durable reset-credit ledger & 2-min grace window.
-   - `byok.rs`: default `enabled = false`, CSPRNG `generate_byok_api_key()` (`byok-` + 64 hex = 69 chars), `enable_byok` (auto-generates key when missing/placeholder/<20 chars), `rotate_byok_key`, `disable_byok` (preserves key), path-segment isolation, control-plane 404 blocking, Claude Code system marker injection, browser header scrubbing, constant-time SHA-256 comparison (`subtle`).
+   - `byok.rs`: unified 6-pool BYOK (`http://127.0.0.1:<port>/byok/v1`, ports `3456`–`3461`) backed by shared config `~/.config/teamproxy-byok.json` (`TEAMPROXY_BYOK_CONFIG` override, `0600` atomic writes). Default ON across all pools with `minUsableAccounts: 1` (single-account ready, while honoring explicit per-pool `byok.enabled = false` or shared `enabled = false`). Auto-generates a CSPRNG 69-char master key (`byok-` + 64 hex), supports 3 auth modes — shared master key (`x-api-key`/`Bearer`), legacy per-pool `byok.apiKey`, and pure-Rust PBKDF2-HMAC-SHA256 HTTP Basic Auth (`Authorization: Basic`) — with zero-restart hot reload, path-segment isolation, control-plane 404 blocking, Claude Code system marker injection, browser header scrubbing, and constant-time comparison (`subtle`).
    - `sse.rs`: raw-byte `\n\n`/`\r\n\r\n` `SseFramer` (UTF-8 multibyte safe) + synthetic retryable `overloaded_error` generator.
    - `providers/{anthropic,codex,agy,grok,cursor}.rs`: OAuth PKCE/device/browser-poll/import/refresh, `agy` secret-free binary scan + token-endpoint probe, `cursor` 5-byte Connect envelope peek & OpenAI compatibility surface.
 3. **`crates/teamproxy-server`** — Async proxy server (`hyper 1.x` + `h2` + `tokio-rustls`):
-   - `proxy.rs`: dual `127.0.0.1`/`[::1]` bind, Cursor `h2c` prior-knowledge (`PRI `) sniffer, `/teamproxy/*` & `/teamclaude/*` control APIs (incl. `/teamproxy/byok/{status,enable,disable,rotate}` and `/teamproxy/accounts/<n>/{enable,disable,priority,use,remove}` with `409 account_changed`), untouched `/v1/oauth/token` relay, non-idempotent POST no-replay rule, SSE midstream truncation recovery, graceful drain.
+   - `proxy.rs`: dual `127.0.0.1`/`[::1]` bind, Cursor `h2c` prior-knowledge (`PRI `) sniffer, `/teamproxy/*` & `/teamclaude/*` control APIs (incl. `/teamproxy/byok/{status,enable,disable,rotate}`, `/teamproxy/byok/shared/{status,rotate,auth}`, and `/teamproxy/accounts/<n>/{enable,disable,priority,use,remove}` with `409 account_changed`), untouched `/v1/oauth/token` relay, unified BYOK routing (hot-reloading `~/.config/teamproxy-byok.json`, Agy `/v1internal:*` & Codex `/v1/*` path normalization, Cursor `/byok/v1/models` & `/byok/v1/chat/completions`), non-idempotent POST no-replay rule, SSE midstream truncation recovery, graceful drain.
    - `cursor_h2.rs`: HTTP/2 Connect stream failover.
    - `remote.rs`: Tailscale Serve header auth/strip, `409 byok_off` guard, `remote_call`, `start_remote_relay`.
    - `warmup.rs`: 2-slot active warmup probe + Fable model swap.
 4. **`crates/teamproxy-cli`** — Multicall single binary `teamproxy`:
-   - `argv[0]` routing (`teamclaude`, `teamcodex`, `teamagy`, `teamgrok`, `teambuild`, `teamcursor`, `teamproxy`) + pool prefix + `TEAMCLAUDE_PROVIDER`.
-   - Full subcommand set, `--json` contracts, statusline renderer + Codex `--mcp` JSON-RPC 2.0 server, `install`/`uninstall`, `gui` launcher.
+   - `argv[0]` routing (`teamclaude`, `teamcodex`, `teamagy`, `teamgrok`, `teambuild`, `teamcursor`, `teamgateway`, `teamproxy`) + pool prefix + `TEAMCLAUDE_PROVIDER`.
+   - Full subcommand set (incl. `byok rotate --shared`, `byok shared status|rotate`, `byok auth set|clear`), `--json` contracts, statusline renderer + Codex `--mcp` JSON-RPC 2.0 server, `install`/`uninstall`, `gui` launcher.
 5. **`crates/teamproxy-gui`** — Pure-Rust native desktop GUI (`iced` 0.14):
    - GPU (`wgpu`) + software fallback (`tiny-skia`) + automatic 3-OS system CJK font loading + pure-Rust 3-OS system tray (`tray-icon` with `ksni` on Linux) + one-click Always-On autostart (`--minimized` + close-to-tray).
-   - Korean-first Dark Slate / Light themes, 2-second live sync across all 6 pools (usable accounts sorted first by soonest reset time, unusable below), offline config fallback, server start/stop/restart, browser OAuth / device-code / manual-code-paste / CLI import / Gateway presets (`OpenRouter` / `OpenGateway.ai` / `Custom`), one-click BYOK auto fixed-key screen, Tailscale remote management, one-click CLI/service installer.
+   - Korean-first Dark Slate / Light themes, 2-second live sync across all 6 pools (usable accounts sorted first by soonest reset time, unusable below), offline config fallback, server start/stop/restart, browser OAuth / device-code / manual-code-paste / CLI import / Gateway presets (`OpenRouter` / `OpenGateway.ai` / `Custom`), unified 6-pool BYOK card (shared master key, PBKDF2 HTTP Basic Auth, 6-pool `/byok/v1` quick-copy list) + per-pool BYOK controls, Tailscale remote management, one-click CLI/service installer.
 6. **`crates/xtask`** — Pure-Rust icon renderer (`icon.png`, `tray-icon.png`, `AppIcon.icns`, `icon.ico`), 3-OS packager (`package-macos`, `package-windows`, `package-linux`), and SuyaLabs-only (`9LNWS9X5P2`) macOS codesign/notarization runner (strictly blocks Selvi `22SPZTUMWM`).
 
 ## Hard constraints (do not break these)

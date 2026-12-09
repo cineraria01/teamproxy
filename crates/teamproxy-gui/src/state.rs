@@ -2,7 +2,7 @@
 
 use crate::backend::{
     self, AccountCardVm, ByokActionOutcome, DashboardSnapshot, InstallViewState, LoginStreamEvent,
-    PoolDetailSnapshot, PoolOverview,
+    PoolDetailSnapshot, PoolOverview, SharedByokViewState,
 };
 use crate::theme::AppThemeMode;
 use crate::tray::{self, SystemTrayHandle, TrayCommand};
@@ -113,6 +113,7 @@ pub enum ConfirmAction {
     RotateByokKey {
         pool: PoolKind,
     },
+    RotateSharedByokKey,
     RotateRemoteToken {
         pool: PoolKind,
     },
@@ -197,6 +198,13 @@ pub enum Message {
     RequestByokRotate,
     ToggleShowByokKey,
     ToggleByokAllowLocal(bool),
+    ToggleShowSharedByokKey,
+    RequestSharedByokRotate,
+    SharedByokUserChanged(String),
+    SharedByokPasswordChanged(String),
+    SubmitSharedByokAuth,
+    ClearSharedByokAuth,
+    SharedByokActionFinished(String, Result<SharedByokViewState, String>),
 
     // Remote controls
     ToggleRemoteEnabled(bool),
@@ -234,6 +242,10 @@ pub struct AppState {
     pub busy_action: Option<String>,
     pub toast: Option<Toast>,
     pub show_byok_key: bool,
+    pub shared_byok: SharedByokViewState,
+    pub show_shared_byok_key: bool,
+    pub shared_auth_user_input: String,
+    pub shared_auth_pass_input: String,
     pub show_remote_token: bool,
     pub remote_client_url_input: String,
     pub remote_client_token_input: String,
@@ -279,6 +291,10 @@ impl AppState {
             busy_action: None,
             toast: None,
             show_byok_key: false,
+            shared_byok: SharedByokViewState::default(),
+            show_shared_byok_key: false,
+            shared_auth_user_input: String::new(),
+            shared_auth_pass_input: String::new(),
             show_remote_token: false,
             remote_client_url_input: String::new(),
             remote_client_token_input: String::new(),
@@ -309,6 +325,10 @@ impl AppState {
         state.instance_guard = instance_guard;
         let pool = state.selected_pool;
         state.detail = backend::build_instant_offline_detail(pool);
+        state.shared_byok = backend::load_shared_byok_view_state();
+        if state.shared_auth_user_input.is_empty() && !state.shared_byok.username.is_empty() {
+            state.shared_auth_user_input = state.shared_byok.username.clone();
+        }
         state.selected_seq = 1;
         state.refresh_in_flight = true;
         let seq = state.selected_seq;
@@ -355,6 +375,10 @@ impl AppState {
             .insert(snap.detail.pool, snap.detail.clone());
         if snap.detail.pool == self.selected_pool {
             self.detail = snap.detail;
+        }
+        self.shared_byok = snap.shared_byok;
+        if self.shared_auth_user_input.is_empty() && !self.shared_byok.username.is_empty() {
+            self.shared_auth_user_input = self.shared_byok.username.clone();
         }
         if let Some(install) = snap.install {
             self.install = install;
@@ -946,6 +970,64 @@ impl AppState {
                     Message::ActionFinished,
                 )
             }
+            Message::ToggleShowSharedByokKey => {
+                self.show_shared_byok_key = !self.show_shared_byok_key;
+                Task::none()
+            }
+            Message::RequestSharedByokRotate => {
+                self.confirm_modal = Some(ConfirmAction::RotateSharedByokKey);
+                Task::none()
+            }
+            Message::SharedByokUserChanged(val) => {
+                self.shared_auth_user_input = val;
+                Task::none()
+            }
+            Message::SharedByokPasswordChanged(val) => {
+                self.shared_auth_pass_input = val;
+                Task::none()
+            }
+            Message::SubmitSharedByokAuth => {
+                let user = self.shared_auth_user_input.clone();
+                let pass = self.shared_auth_pass_input.clone();
+                self.busy_action = Some("전 풀 공통 Basic Auth 저장 중...".to_string());
+                Task::perform(backend::shared_byok_set_auth(user, pass), |res| {
+                    Message::SharedByokActionFinished(
+                        "전 풀 공통 Basic Auth 인증을 저장했습니다 (6개 풀 즉시 반영).".to_string(),
+                        res,
+                    )
+                })
+            }
+            Message::ClearSharedByokAuth => {
+                self.busy_action = Some("전 풀 공통 Basic Auth 해제 중...".to_string());
+                Task::perform(backend::shared_byok_clear_auth(), |res| {
+                    Message::SharedByokActionFinished(
+                        "전 풀 공통 Basic Auth 인증을 해제했습니다 (6개 풀 즉시 반영).".to_string(),
+                        res,
+                    )
+                })
+            }
+            Message::SharedByokActionFinished(ok_msg, res) => {
+                self.busy_action = None;
+                match res {
+                    Ok(shared) => {
+                        self.shared_byok = shared;
+                        self.shared_auth_pass_input.clear();
+                        if self.shared_byok.basic_auth_enabled {
+                            self.shared_auth_user_input = self.shared_byok.username.clone();
+                        } else if !ok_msg.contains("재발급") {
+                            self.shared_auth_user_input.clear();
+                        }
+                        self.push_toast(ok_msg, false);
+                    }
+                    Err(err) => {
+                        self.push_toast(err, true);
+                    }
+                }
+                let pool = self.selected_pool;
+                Task::perform(backend::fetch_dashboard_snapshot(pool), |s| {
+                    Message::SnapshotLoaded(Box::new(s))
+                })
+            }
             Message::ToggleRemoteEnabled(enable) => {
                 let pool = self.selected_pool;
                 self.busy_action = Some(if enable {
@@ -1027,6 +1109,17 @@ impl AppState {
                         self.show_byok_key = true;
                         self.busy_action = Some("BYOK 고정키 재발급 중...".to_string());
                         Task::perform(backend::byok_rotate(pool), Message::ActionFinished)
+                    }
+                    ConfirmAction::RotateSharedByokKey => {
+                        self.show_shared_byok_key = true;
+                        self.busy_action = Some("전 풀 공통 BYOK 마스터 키 재발급 중...".to_string());
+                        Task::perform(backend::shared_byok_rotate(), |res| {
+                            Message::SharedByokActionFinished(
+                                "전 풀 공통 BYOK 마스터 키를 재발급했습니다 (6개 풀 즉시 반영)."
+                                    .to_string(),
+                                res,
+                            )
+                        })
                     }
                     ConfirmAction::RotateRemoteToken { pool } => {
                         self.show_remote_token = true;
@@ -1212,6 +1305,7 @@ mod tests {
                 },
                 last_updated_ms: now_ms(),
             },
+            shared_byok: SharedByokViewState::default(),
             install: Some(InstallViewState::default()),
         }
     }
@@ -1490,5 +1584,109 @@ mod tests {
         assert!(st.window_hidden);
         let _ = st.update(Message::TrayEvent(TrayCommand::OpenDashboard));
         assert!(!st.window_hidden);
+    }
+
+    #[test]
+    fn shared_byok_toggle_rotate_modal_and_basic_auth_transitions() {
+        let mut st = AppState::initial();
+        assert!(!st.show_shared_byok_key);
+        assert!(st.shared_byok.enabled);
+        assert!(!st.shared_byok.basic_auth_enabled);
+
+        // Toggle shared master key visibility
+        let _ = st.update(Message::ToggleShowSharedByokKey);
+        assert!(st.show_shared_byok_key);
+        let _ = st.update(Message::ToggleShowSharedByokKey);
+        assert!(!st.show_shared_byok_key);
+
+        // Snapshot populates username input only when input is empty
+        let mut snap = sample_snapshot(PoolKind::Anthropic);
+        let master_key = "byok-abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567";
+        snap.shared_byok = SharedByokViewState {
+            enabled: true,
+            has_key: true,
+            api_key: master_key.to_string(),
+            basic_auth_enabled: true,
+            username: "team-admin".to_string(),
+            prefix: "/byok".to_string(),
+            min_usable_accounts: 1,
+            max_concurrent: 2,
+        };
+        let _ = st.update(Message::SnapshotLoaded(Box::new(snap.clone())));
+        assert_eq!(st.shared_byok.api_key, master_key);
+        assert!(st.shared_byok.basic_auth_enabled);
+        assert_eq!(st.shared_auth_user_input, "team-admin");
+
+        // User editing input must not be overwritten by periodic SnapshotLoaded
+        let _ = st.update(Message::SharedByokUserChanged("custom-user".to_string()));
+        let _ = st.update(Message::SharedByokPasswordChanged("s3cr3t-pass!".to_string()));
+        let _ = st.update(Message::SnapshotLoaded(Box::new(snap)));
+        assert_eq!(st.shared_auth_user_input, "custom-user");
+        assert_eq!(st.shared_auth_pass_input, "s3cr3t-pass!");
+
+        // RequestSharedByokRotate opens RotateSharedByokKey confirm modal
+        let _ = st.update(Message::RequestSharedByokRotate);
+        assert_eq!(st.confirm_modal, Some(ConfirmAction::RotateSharedByokKey));
+        let _ = st.update(Message::ConfirmModalCancel);
+        assert!(st.confirm_modal.is_none());
+
+        // ConfirmModalProceed on RotateSharedByokKey reveals key and sets busy_action
+        let _ = st.update(Message::RequestSharedByokRotate);
+        let _ = st.update(Message::ConfirmModalProceed);
+        assert!(st.confirm_modal.is_none());
+        assert!(st.show_shared_byok_key);
+        assert!(st
+            .busy_action
+            .as_deref()
+            .is_some_and(|b| b.contains("마스터 키")));
+
+        // SharedByokActionFinished (Basic Auth saved) clears password input immediately and updates state
+        let saved_view = SharedByokViewState {
+            enabled: true,
+            has_key: true,
+            api_key: master_key.to_string(),
+            basic_auth_enabled: true,
+            username: "custom-user".to_string(),
+            prefix: "/byok".to_string(),
+            min_usable_accounts: 1,
+            max_concurrent: 2,
+        };
+        let _ = st.update(Message::SharedByokActionFinished(
+            "전 풀 공통 Basic Auth 인증을 저장했습니다 (6개 풀 즉시 반영).".to_string(),
+            Ok(saved_view),
+        ));
+        assert!(st.busy_action.is_none());
+        assert!(st.shared_auth_pass_input.is_empty());
+        assert_eq!(st.shared_auth_user_input, "custom-user");
+        assert!(st.shared_byok.basic_auth_enabled);
+        assert!(st
+            .toast
+            .as_ref()
+            .is_some_and(|t| !t.is_error && !t.message.contains("s3cr3t-pass!")));
+
+        // ClearSharedByokAuth completion clears both username and password inputs
+        st.shared_auth_pass_input = "temp-pass".to_string();
+        let cleared_view = SharedByokViewState {
+            enabled: true,
+            has_key: true,
+            api_key: master_key.to_string(),
+            basic_auth_enabled: false,
+            username: String::new(),
+            prefix: "/byok".to_string(),
+            min_usable_accounts: 1,
+            max_concurrent: 2,
+        };
+        let _ = st.update(Message::SharedByokActionFinished(
+            "전 풀 공통 Basic Auth 인증을 해제했습니다 (6개 풀 즉시 반영).".to_string(),
+            Ok(cleared_view),
+        ));
+        assert!(!st.shared_byok.basic_auth_enabled);
+        assert!(st.shared_byok.username.is_empty());
+        assert!(st.shared_auth_user_input.is_empty());
+        assert!(st.shared_auth_pass_input.is_empty());
+        assert!(st
+            .toast
+            .as_ref()
+            .is_some_and(|t| !t.is_error && t.message.contains("해제")));
     }
 }

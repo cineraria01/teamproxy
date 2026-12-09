@@ -1,25 +1,30 @@
-//! Easy one-click BYOK configuration view with automatic CSPRNG fixed API key generation.
+//! Unified BYOK view: shared 6-pool master key & HTTP Basic Auth card + per-pool BYOK controls.
 
 use crate::backend::pool_display_label;
 use crate::state::{mask_secret, AppState, Message};
 use crate::theme;
-use iced::widget::{button, column, container, row, rule, space, text, toggler};
+use iced::widget::{button, column, container, row, rule, space, text, text_input, toggler};
 use iced::{Alignment, Element, Length};
+use teamproxy_core::byok::format_byok_base_url;
+use teamproxy_core::config::PoolKind;
 
 pub fn view(state: &AppState) -> Element<'_, Message> {
     let mode = state.theme_mode;
     let p = theme::palette(mode);
     let d = &state.detail;
     let byok = &d.byok;
+    let shared = &state.shared_byok;
     let busy = state.busy_action.is_some();
+
+    let shared_card = shared_byok_card(state, mode, busy);
 
     let header = row![
         column![
-            text(format!("{} · BYOK 외부 앱 연결", pool_display_label(d.pool)))
-                .size(22)
+            text(format!("{} · 개별 풀 BYOK 설정", pool_display_label(d.pool)))
+                .size(19)
                 .color(p.text),
-            text("외부 AI 앱·에디터·브라우저에서 고정 API 키로 이 풀에 연결합니다.")
-                .size(13)
+            text("기본 켜짐 · 풀별 개별 ON/OFF 가능하며, 이 풀 전용 고정키·로컬 무키 접속·실시간 통계를 관리합니다.")
+                .size(12)
                 .color(p.text_muted),
         ]
         .spacing(4),
@@ -29,7 +34,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
                 .padding([5, 12])
                 .style(theme::badge_style(p.success_soft, p.success))
         } else {
-            container(text("BYOK 꺼짐 (기본)").size(12).color(p.text_muted))
+            container(text("이 풀 개별 꺼짐").size(12).color(p.text_muted))
                 .padding([5, 12])
                 .style(theme::badge_style(p.card_elevated, p.text_muted))
         },
@@ -38,10 +43,10 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
 
     let main_card: Element<'_, Message> = if !byok.enabled {
         let mut col = column![
-            text("기본 모드: 일반 CLI 프록시로 동작합니다.")
+            text("이 풀은 개별적으로 BYOK가 꺼져 있습니다.")
                 .size(16)
                 .color(p.text),
-            text("외부 AI 앱이나 브라우저 도구에서 고정 API 키로 연결하고 싶을 때만 아래 버튼으로 켜세요. 고정키를 직접 만들 줄 몰라도 안전한 69자 키(byok-...)가 자동으로 생성됩니다.")
+            text("전 풀 공통 BYOK는 기본 켜짐 상태이며, 이 풀만 개별적으로 꺼 둔 상태입니다. 다시 켜면 공통 마스터 키 또는 이 풀 전용 고정키(69자 CSPRNG)로 외부 AI 앱에서 바로 연결할 수 있습니다.")
                 .size(13)
                 .color(p.text_muted),
         ]
@@ -63,9 +68,9 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
         col = col.push(
             button(
                 text(if byok.has_key {
-                    "BYOK 켜기 (보존된 고정키 사용)"
+                    "이 풀 BYOK 켜기 (보존된 고정키 사용)"
                 } else {
-                    "BYOK 켜기 (고정키 자동 생성)"
+                    "이 풀 BYOK 켜기 (고정키 자동 생성)"
                 })
                 .size(14),
             )
@@ -128,11 +133,13 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
                 button(text("키 복사").size(12))
                     .padding([6, 12])
                     .style(theme::btn_primary(mode))
-                    .on_press(Message::CopyText(
-                        byok.api_key.clone(),
-                        "BYOK 고정 API 키를".to_string(),
-                    )),
-                button(text("새 키로 재발급").size(12))
+                    .on_press_maybe(byok.has_key.then(|| {
+                        Message::CopyText(
+                            byok.api_key.clone(),
+                            "BYOK 고정 API 키를".to_string(),
+                        )
+                    })),
+                button(text("이 풀 키 재발급").size(12))
                     .padding([6, 12])
                     .style(theme::btn_danger(mode))
                     .on_press_maybe((!busy).then_some(Message::RequestByokRotate)),
@@ -156,11 +163,19 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
         ]
         .spacing(12);
 
+        let pool_note = match d.pool {
+            PoolKind::Anthropic => "Claude 풀은 BYOK 요청에 Claude Code 마커를 자동 주입하며, 일반 CLI 경로는 바이트 단위로 영향받지 않습니다.",
+            PoolKind::Agy => "Antigravity 풀은 /byok/v1internal:* 경로를 자동 정규화해 전달하며, 공통 마스터 키 · Basic Auth를 모두 허용합니다.",
+            PoolKind::Codex => "Codex 풀은 /byok/v1/* 경로를 자동 정규화해 전달하며, 일반 CLI 경로와 독립된 BYOK 인증을 적용합니다.",
+            PoolKind::Cursor => "Cursor / Build 풀은 /byok/v1/models · /byok/v1/chat/completions OpenAI 호환 경로를 지원합니다.",
+            _ => "이 풀은 본문 변형 없이 원문 그대로 전달하면서 공통 마스터 키 · 풀 개별 키 · Basic Auth 검증, CORS, 브라우저 헤더 제거를 적용합니다.",
+        };
+
         let card_col = column![
             row![
-                text("외부 앱 연결 정보").size(16).color(p.text),
+                text("외부 앱 연결 정보 (선택한 풀)").size(16).color(p.text),
                 space::horizontal(),
-                button(text("BYOK 끄기").size(12))
+                button(text("이 풀 BYOK 끄기").size(12))
                     .padding([6, 14])
                     .style(theme::btn_danger(mode))
                     .on_press_maybe((!busy).then_some(Message::ByokDisable)),
@@ -170,17 +185,13 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
                 .size(12)
                 .color(p.text_muted),
             base_url_box,
-            text("고정 API 키 (CSPRNG 69자 안전 키)").size(12).color(p.text_muted),
+            text("유효 API 키 (풀 개별 키 우선 · 미설정 시 공통 마스터 키 사용)")
+                .size(12)
+                .color(p.text_muted),
             key_box,
             rule::horizontal(1).style(theme::divider_style(mode)),
             local_toggle,
-            text(if d.pool == teamproxy_core::config::PoolKind::Anthropic {
-                "Claude 풀은 BYOK 요청에 Claude Code 마커를 자동 주입하며, 일반 CLI 경로는 바이트 단위로 영향받지 않습니다."
-            } else {
-                "이 풀은 본문 변형 없이 원문 그대로 전달하면서 고정 API 키 검증 · CORS · 브라우저 헤더 제거를 적용합니다."
-            })
-            .size(11)
-            .color(p.text_dim),
+            text(pool_note).size(11).color(p.text_dim),
             rule::horizontal(1).style(theme::divider_style(mode)),
             text("실시간 BYOK 요청 통계").size(13).color(p.text_muted),
             stats_row,
@@ -197,9 +208,18 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
     let guide_card = container(
         column![
             text("연결 방법 안내").size(15).color(p.text),
-            text("• OpenAI/Anthropic 호환 앱의 API Base URL에 위 주소를 넣고, API Key에 고정 키를 붙여넣으세요.")
-                .size(12)
-                .color(p.text_muted),
+            text(format!(
+                "• 6개 풀 모두 http://127.0.0.1:<포트>{}/v1 통일 주소로 연결하며, 공통 마스터 키(x-api-key / Bearer), 풀 개별 키, HTTP Basic Auth(Authorization: Basic) 3종 인증을 모두 지원합니다.",
+                shared.prefix.trim_end_matches('/')
+            ))
+            .size(12)
+            .color(p.text_muted),
+            text(format!(
+                "• 전 풀 기본 BYOK ON · 최소 가용 계정 {}개(minUsableAccounts: {}) · 동시 요청 한도 {}개이며, ~/.config/teamproxy-byok.json 변경 시 서버 재시작 없이 즉시 핫리로드됩니다.",
+                shared.min_usable_accounts, shared.min_usable_accounts, shared.max_concurrent
+            ))
+            .size(12)
+            .color(p.text_muted),
             text("• 제어면(/teamproxy/*, /teamclaude/*, /v1/oauth/token)은 BYOK 경로에서 원천 차단(404)됩니다.")
                 .size(12)
                 .color(p.text_muted),
@@ -210,10 +230,209 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
     .padding(18)
     .style(theme::card_style(mode));
 
-    column![header, main_card, guide_card]
+    column![shared_card, header, main_card, guide_card]
         .spacing(18)
         .width(Length::Fill)
         .into()
+}
+
+fn shared_byok_card<'a>(
+    state: &'a AppState,
+    mode: theme::AppThemeMode,
+    busy: bool,
+) -> Element<'a, Message> {
+    let p = theme::palette(mode);
+    let shared = &state.shared_byok;
+
+    let status_badge = if shared.enabled {
+        container(text("6개 풀 기본 ON").size(12).color(p.success))
+            .padding([5, 11])
+            .style(theme::badge_style(p.success_soft, p.success))
+    } else {
+        container(text("공통 BYOK 꺼짐").size(12).color(p.text_muted))
+            .padding([5, 11])
+            .style(theme::badge_style(p.card_elevated, p.text_muted))
+    };
+
+    let basic_badge = if shared.basic_auth_enabled {
+        container(
+            text(format!("Basic Auth 활성 (아이디: {})", shared.username))
+                .size(12)
+                .color(p.accent),
+        )
+        .padding([5, 11])
+        .style(theme::badge_style(p.accent_soft, p.accent))
+    } else {
+        container(text("Basic Auth 미설정").size(12).color(p.text_muted))
+            .padding([5, 11])
+            .style(theme::badge_style(p.card_elevated, p.text_muted))
+    };
+
+    let card_header = row![
+        column![
+            text("전 풀 공통 BYOK 인증 (6개 풀 통합)")
+                .size(20)
+                .color(p.text),
+            text("마스터 키 또는 Basic Auth를 한 번 설정하면 6개 풀 모두에 재시작 없이 즉시 반영됩니다 (~/.config/teamproxy-byok.json).")
+                .size(12)
+                .color(p.text_muted),
+        ]
+        .spacing(4),
+        space::horizontal(),
+        row![status_badge, basic_badge]
+            .spacing(8)
+            .align_y(Alignment::Center),
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center);
+
+    let displayed_master = if state.show_shared_byok_key {
+        shared.api_key.clone()
+    } else {
+        mask_secret(&shared.api_key)
+    };
+
+    let master_key_box = container(
+        row![
+            text(displayed_master).size(13).color(p.text),
+            space::horizontal(),
+            button(
+                text(if state.show_shared_byok_key {
+                    "숨기기"
+                } else {
+                    "보기"
+                })
+                .size(12),
+            )
+            .padding([6, 10])
+            .style(theme::btn_secondary(mode))
+            .on_press(Message::ToggleShowSharedByokKey),
+            button(text("키 복사").size(12))
+                .padding([6, 12])
+                .style(theme::btn_primary(mode))
+                .on_press_maybe(shared.has_key.then(|| {
+                    Message::CopyText(
+                        shared.api_key.clone(),
+                        "전 풀 공통 BYOK 마스터 키를".to_string(),
+                    )
+                })),
+            button(text("재발급").size(12))
+                .padding([6, 12])
+                .style(theme::btn_danger(mode))
+                .on_press_maybe((!busy).then_some(Message::RequestSharedByokRotate)),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .padding([10, 14])
+    .style(theme::subtle_box_style(mode));
+
+    let mut auth_header = row![
+        text("Basic Auth (아이디 · 비밀번호)")
+            .size(14)
+            .color(p.text),
+        space::horizontal(),
+    ]
+    .align_y(Alignment::Center);
+
+    if shared.basic_auth_enabled {
+        auth_header = auth_header.push(
+            container(
+                text(format!("아이디: {}", shared.username))
+                    .size(11)
+                    .color(p.success),
+            )
+            .padding([4, 10])
+            .style(theme::badge_style(p.success_soft, p.success)),
+        );
+    }
+
+    let auth_controls = row![
+        text_input("아이디 입력 (예: teamproxy)", &state.shared_auth_user_input)
+            .padding(9)
+            .style(theme::input_style(mode))
+            .on_input(Message::SharedByokUserChanged),
+        text_input("비밀번호 입력", &state.shared_auth_pass_input)
+            .secure(true)
+            .padding(9)
+            .style(theme::input_style(mode))
+            .on_input(Message::SharedByokPasswordChanged)
+            .on_submit(Message::SubmitSharedByokAuth),
+        button(text("저장").size(12))
+            .padding([9, 16])
+            .style(theme::btn_primary(mode))
+            .on_press_maybe((!busy).then_some(Message::SubmitSharedByokAuth)),
+        button(text("해제").size(12))
+            .padding([9, 14])
+            .style(theme::btn_danger(mode))
+            .on_press_maybe(
+                (!busy && shared.basic_auth_enabled).then_some(Message::ClearSharedByokAuth),
+            ),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    let mut urls_col = column![].spacing(6);
+    for pool in PoolKind::ALL {
+        let port = state
+            .overviews
+            .iter()
+            .find(|o| o.pool == pool)
+            .map(|o| o.port)
+            .unwrap_or_else(|| pool.default_port());
+        let url = format_byok_base_url(port, &shared.prefix);
+        let pool_label = format!("{} (:{port})", pool_display_label(pool));
+        let copy_label = format!("{} BYOK 주소를", pool_display_label(pool));
+        urls_col = urls_col.push(
+            container(
+                row![
+                    container(text(pool_label).size(12).color(p.accent))
+                        .width(148)
+                        .padding([3, 8])
+                        .style(theme::badge_style(p.accent_soft, p.accent)),
+                    text(url.clone()).size(13).color(p.text),
+                    space::horizontal(),
+                    button(text("복사").size(12))
+                        .padding([5, 12])
+                        .style(theme::btn_secondary(mode))
+                        .on_press(Message::CopyText(url, copy_label)),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding([7, 12])
+            .style(theme::subtle_box_style(mode)),
+        );
+    }
+
+    container(
+        column![
+            card_header,
+            rule::horizontal(1).style(theme::divider_style(mode)),
+            text("공통 마스터 키 (6개 풀 공용 · x-api-key / Authorization: Bearer)")
+                .size(12)
+                .color(p.text_muted),
+            master_key_box,
+            rule::horizontal(1).style(theme::divider_style(mode)),
+            auth_header,
+            text("순수 Rust PBKDF2-HMAC-SHA256 해시로 안전하게 저장되며, 저장 직후 비밀번호 입력란은 자동으로 비워집니다.")
+                .size(11)
+                .color(p.text_dim),
+            auth_controls,
+            rule::horizontal(1).style(theme::divider_style(mode)),
+            text("6개 풀 통일 접속 주소 (http://127.0.0.1:3456~3461/byok/v1)")
+                .size(12)
+                .color(p.text_muted),
+            urls_col,
+        ]
+        .spacing(11),
+    )
+    .width(Length::Fill)
+    .padding(22)
+    .style(theme::card_style(mode))
+    .into()
 }
 
 fn stat_tile<'a>(

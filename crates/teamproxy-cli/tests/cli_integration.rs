@@ -5,7 +5,8 @@
 //! - `statusline` rendering (normal, Ultra 5h-dropped, compact `fit_pool`) and Codex `--mcp` JSON-RPC 2.0
 
 use serde_json::{json, Value};
-use std::process::Command;
+use std::io::Write;
+use std::process::{Command, Stdio};
 use teamproxy_cli::commands::resolve_multicall;
 use teamproxy_cli::statusline::{codex_model_line, fit_pool, handle_mcp_line, render_pool_table};
 use teamproxy_core::config::{save_config_atomic, AccountConfig, PoolKind, TeamProxyConfig};
@@ -63,10 +64,13 @@ fn cli_binary_json_commands_byok_auto_key_and_mismatch_guard() {
     ];
     save_config_atomic(&cfg_path, &cfg).unwrap();
 
+    let shared_byok_path = tmp.path().join("teamproxy-byok.json");
+
     let run = |args: &[&str]| {
         Command::new(bin_path())
             .args(args)
             .env("TEAMCLAUDE_CONFIG", &cfg_path)
+            .env("TEAMPROXY_BYOK_CONFIG", &shared_byok_path)
             .env_remove("TEAMCLAUDE_PROVIDER")
             .output()
             .unwrap()
@@ -141,12 +145,15 @@ fn cli_binary_json_commands_byok_auto_key_and_mismatch_guard() {
             cfg_dir.to_str().unwrap(),
             "--json",
         ])
+        .env("TEAMPROXY_BYOK_CONFIG", &shared_byok_path)
         .output()
         .unwrap();
     assert!(inst.status.success());
     let inst_json: Value = serde_json::from_slice(&inst.stdout).unwrap();
     assert_eq!(inst_json["done"], true);
     assert_eq!(inst_json["ok"], true);
+    assert_eq!(inst_json["sharedByok"]["enabled"], true);
+    assert_eq!(inst_json["sharedByok"]["hasKey"], true);
     // Without --service no server runs, so install leaves pool configs alone: kept if present, never created.
     assert_eq!(std::fs::read_to_string(cfg_dir.join("teamclaude.json")).unwrap(), kept_cfg);
     assert_eq!(inst_json["pools"]["claude"]["config"], "existing_kept");
@@ -166,6 +173,7 @@ fn cli_binary_json_commands_byok_auto_key_and_mismatch_guard() {
             "--purge",
             "--json",
         ])
+        .env("TEAMPROXY_BYOK_CONFIG", &shared_byok_path)
         .output()
         .unwrap();
     assert!(uninst.status.success());
@@ -280,6 +288,7 @@ fn gateway_multicall_add_presets_and_env_command() {
     let bin = env!("CARGO_BIN_EXE_teamproxy");
     let dir = tempfile::tempdir().unwrap();
     let cfg_path = dir.path().join("teamgateway.json");
+    let shared_byok_path = dir.path().join("teamproxy-byok.json");
 
     // 1. Add OpenRouter preset
     let out1 = std::process::Command::new(bin)
@@ -298,6 +307,7 @@ fn gateway_multicall_add_presets_and_env_command() {
             "--config",
             &cfg_path.to_string_lossy(),
         ])
+        .env("TEAMPROXY_BYOK_CONFIG", &shared_byok_path)
         .output()
         .unwrap();
     assert!(out1.status.success(), "stderr: {}", String::from_utf8_lossy(&out1.stderr));
@@ -321,6 +331,7 @@ fn gateway_multicall_add_presets_and_env_command() {
             "--config",
             &cfg_path.to_string_lossy(),
         ])
+        .env("TEAMPROXY_BYOK_CONFIG", &shared_byok_path)
         .output()
         .unwrap();
     assert!(out2.status.success());
@@ -342,6 +353,7 @@ fn gateway_multicall_add_presets_and_env_command() {
             "--config",
             &cfg_path.to_string_lossy(),
         ])
+        .env("TEAMPROXY_BYOK_CONFIG", &shared_byok_path)
         .output()
         .unwrap();
     assert!(!out_bad.status.success());
@@ -354,6 +366,7 @@ fn gateway_multicall_add_presets_and_env_command() {
             "--config",
             &cfg_path.to_string_lossy(),
         ])
+        .env("TEAMPROXY_BYOK_CONFIG", &shared_byok_path)
         .output()
         .unwrap();
     assert!(out_env.status.success());
@@ -416,4 +429,213 @@ fn shortcut_alias_and_default_yolo_rules_match_fleet_contract() {
         apply_default_yolo_args(PoolKind::Cursor, &["-p".into(), "hi".into()]),
         vec!["--yolo", "-p", "hi"]
     );
+}
+
+#[test]
+fn cli_unified_shared_byok_status_rotate_auth_and_install() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("teamclaude.json");
+    let shared_path = tmp.path().join("teamproxy-byok.json");
+
+    let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+    cfg.proxy.port = 19457;
+    cfg.byok = None;
+    save_config_atomic(&cfg_path, &cfg).unwrap();
+
+    let run = |args: &[&str]| {
+        Command::new(bin_path())
+            .args(args)
+            .env("TEAMCLAUDE_CONFIG", &cfg_path)
+            .env("TEAMPROXY_BYOK_CONFIG", &shared_path)
+            .env_remove("TEAMCLAUDE_PROVIDER")
+            .output()
+            .unwrap()
+    };
+
+    // 1. Initial `byok status --json` auto-creates `teamproxy-byok.json` with shared defaults.
+    assert!(!shared_path.exists());
+    let out_status = run(&["byok", "status", "--json"]);
+    assert!(
+        out_status.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_status.stderr)
+    );
+    assert!(shared_path.exists());
+    let st1: Value = serde_json::from_slice(&out_status.stdout).unwrap();
+    assert_eq!(st1["ok"], true);
+    assert_eq!(st1["enabled"], true);
+    assert_eq!(st1["sharedEnabled"], true);
+    assert_eq!(st1["hasSharedKey"], true);
+    assert_eq!(st1["minUsableAccounts"], 1);
+    assert_eq!(st1["basicAuthEnabled"], false);
+    assert_eq!(st1["username"], "");
+    let key1 = st1["sharedApiKey"].as_str().unwrap().to_string();
+    assert!(key1.starts_with("byok-"));
+    assert_eq!(key1.len(), 69);
+    assert_eq!(st1["apiKey"], key1);
+
+    // 2. `byok rotate --shared --json` and `byok shared rotate --json` replace master key on disk.
+    let out_rot1 = run(&["byok", "rotate", "--shared", "--json"]);
+    assert!(
+        out_rot1.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_rot1.stderr)
+    );
+    let rot1: Value = serde_json::from_slice(&out_rot1.stdout).unwrap();
+    assert_eq!(rot1["ok"], true);
+    assert_eq!(rot1["shared"], true);
+    let key2 = rot1["apiKey"].as_str().unwrap().to_string();
+    assert!(key2.starts_with("byok-"));
+    assert_eq!(key2.len(), 69);
+    assert_ne!(key2, key1);
+    let disk1: Value = serde_json::from_str(&std::fs::read_to_string(&shared_path).unwrap()).unwrap();
+    assert_eq!(disk1["apiKey"], key2);
+
+    let out_rot2 = run(&["byok", "shared", "rotate", "--json"]);
+    assert!(
+        out_rot2.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_rot2.stderr)
+    );
+    let rot2: Value = serde_json::from_slice(&out_rot2.stdout).unwrap();
+    assert_eq!(rot2["ok"], true);
+    assert_eq!(rot2["shared"], true);
+    let key3 = rot2["apiKey"].as_str().unwrap().to_string();
+    assert!(key3.starts_with("byok-"));
+    assert_eq!(key3.len(), 69);
+    assert_ne!(key3, key2);
+    let disk2: Value = serde_json::from_str(&std::fs::read_to_string(&shared_path).unwrap()).unwrap();
+    assert_eq!(disk2["apiKey"], key3);
+
+    // 3. `byok auth set --user alice --password-stdin --json` hashes with PBKDF2 and never leaks password or hash.
+    let secret_pw = "SuperSecret-Byok!Pass#2026";
+    let mut child = Command::new(bin_path())
+        .args(["byok", "auth", "set", "--user", "alice", "--password-stdin", "--json"])
+        .env("TEAMCLAUDE_CONFIG", &cfg_path)
+        .env("TEAMPROXY_BYOK_CONFIG", &shared_path)
+        .env_remove("TEAMCLAUDE_PROVIDER")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(stdin, "{secret_pw}").unwrap();
+    }
+    let out_auth_set = child.wait_with_output().unwrap();
+    assert!(
+        out_auth_set.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_auth_set.stderr)
+    );
+    let auth_set_stdout = String::from_utf8_lossy(&out_auth_set.stdout);
+    assert!(!auth_set_stdout.contains(secret_pw));
+    assert!(!auth_set_stdout.contains("pbkdf2-sha256"));
+    assert!(!auth_set_stdout.contains("passwordHash"));
+    let auth_set_json: Value = serde_json::from_str(&auth_set_stdout).unwrap();
+    assert_eq!(auth_set_json["ok"], true);
+    assert_eq!(auth_set_json["basicAuthEnabled"], true);
+    assert_eq!(auth_set_json["username"], "alice");
+
+    // Verify `byok status --json` reflects Basic Auth without leaking password/hash.
+    let out_status2 = run(&["byok", "status", "--json"]);
+    assert!(out_status2.status.success());
+    let status2_stdout = String::from_utf8_lossy(&out_status2.stdout);
+    assert!(!status2_stdout.contains(secret_pw));
+    assert!(!status2_stdout.contains("pbkdf2-sha256"));
+    assert!(!status2_stdout.contains("passwordHash"));
+    let st2: Value = serde_json::from_str(&status2_stdout).unwrap();
+    assert_eq!(st2["basicAuthEnabled"], true);
+    assert_eq!(st2["username"], "alice");
+    assert_eq!(st2["sharedApiKey"], key3);
+
+    // Verify on-disk `teamproxy-byok.json` stores PBKDF2-SHA256 hash and zero plaintext.
+    let disk_raw = std::fs::read_to_string(&shared_path).unwrap();
+    assert!(!disk_raw.contains(secret_pw));
+    let disk3: Value = serde_json::from_str(&disk_raw).unwrap();
+    assert_eq!(disk3["username"], "alice");
+    let stored_hash = disk3["passwordHash"].as_str().unwrap();
+    assert!(
+        stored_hash.starts_with("pbkdf2-sha256$100000$"),
+        "unexpected hash: {stored_hash}"
+    );
+
+    // 4. `byok auth clear --json` removes Basic Auth credentials.
+    let out_auth_clear = run(&["byok", "auth", "clear", "--json"]);
+    assert!(
+        out_auth_clear.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_auth_clear.stderr)
+    );
+    let auth_clear_json: Value = serde_json::from_slice(&out_auth_clear.stdout).unwrap();
+    assert_eq!(auth_clear_json["ok"], true);
+    assert_eq!(auth_clear_json["basicAuthEnabled"], false);
+    assert_eq!(auth_clear_json["username"], "");
+
+    let out_status3 = run(&["byok", "status", "--json"]);
+    assert!(out_status3.status.success());
+    let st3: Value = serde_json::from_slice(&out_status3.stdout).unwrap();
+    assert_eq!(st3["basicAuthEnabled"], false);
+    assert_eq!(st3["username"], "");
+
+    // 5. `install --bin-dir ... --config-dir ... --json` initializes `teamproxy-byok.json` and preserves existing key on re-run.
+    let inst_bin_dir = tmp.path().join("inst-bin");
+    let inst_cfg_dir = tmp.path().join("inst-cfg");
+    let inst_shared_path = inst_cfg_dir.join("teamproxy-byok.json");
+    assert!(!inst_shared_path.exists());
+
+    let inst1 = Command::new(bin_path())
+        .args([
+            "install",
+            "--pools",
+            "claude",
+            "--bin-dir",
+            inst_bin_dir.to_str().unwrap(),
+            "--config-dir",
+            inst_cfg_dir.to_str().unwrap(),
+            "--json",
+        ])
+        .env("TEAMPROXY_BYOK_CONFIG", &inst_shared_path)
+        .output()
+        .unwrap();
+    assert!(
+        inst1.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&inst1.stderr)
+    );
+    let inst1_json: Value = serde_json::from_slice(&inst1.stdout).unwrap();
+    assert_eq!(inst1_json["ok"], true);
+    assert_eq!(inst1_json["sharedByok"]["created"], true);
+    assert_eq!(inst1_json["sharedByok"]["enabled"], true);
+    assert_eq!(inst1_json["sharedByok"]["hasKey"], true);
+    assert!(inst_shared_path.exists());
+    let inst_disk1: Value =
+        serde_json::from_str(&std::fs::read_to_string(&inst_shared_path).unwrap()).unwrap();
+    let inst_key1 = inst_disk1["apiKey"].as_str().unwrap().to_string();
+    assert!(inst_key1.starts_with("byok-"));
+    assert_eq!(inst_key1.len(), 69);
+
+    let inst2 = Command::new(bin_path())
+        .args([
+            "install",
+            "--pools",
+            "claude",
+            "--bin-dir",
+            inst_bin_dir.to_str().unwrap(),
+            "--config-dir",
+            inst_cfg_dir.to_str().unwrap(),
+            "--json",
+        ])
+        .env("TEAMPROXY_BYOK_CONFIG", &inst_shared_path)
+        .output()
+        .unwrap();
+    assert!(inst2.status.success());
+    let inst2_json: Value = serde_json::from_slice(&inst2.stdout).unwrap();
+    assert_eq!(inst2_json["sharedByok"]["created"], false);
+    assert_eq!(inst2_json["sharedByok"]["enabled"], true);
+    assert_eq!(inst2_json["sharedByok"]["hasKey"], true);
+    let inst_disk2: Value =
+        serde_json::from_str(&std::fs::read_to_string(&inst_shared_path).unwrap()).unwrap();
+    assert_eq!(inst_disk2["apiKey"].as_str().unwrap(), inst_key1);
 }
