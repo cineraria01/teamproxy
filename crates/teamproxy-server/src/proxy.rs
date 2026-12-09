@@ -2481,7 +2481,7 @@ async fn relay_raw(
     let resp = match tokio::time::timeout_at(deadline, req.send()).await {
         Ok(Ok(resp)) => resp,
         Ok(Err(e)) => {
-            warn!("[TeamClaude] Raw relay error: {}", redact_log_line(&e.to_string()));
+            warn!("[TeamClaude] Raw relay error: {}", redact_log_line(&e.without_url().to_string()));
             return proxy_error_response(StatusCode::BAD_GATEWAY, "Upstream unreachable");
         }
         Err(_) => return proxy_error_response(StatusCode::BAD_GATEWAY, "Upstream response timed out."),
@@ -2537,7 +2537,7 @@ async fn read_response_bounded(
         let mut stream = resp.bytes_stream();
         let mut out = bytes::BytesMut::new();
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| ResponseReadError::Io(e.to_string()))?;
+            let chunk = chunk.map_err(|e| ResponseReadError::Io(e.without_url().to_string()))?;
             if out.len().saturating_add(chunk.len()) > max_bytes {
                 return Err(ResponseReadError::TooLarge);
             }
@@ -2627,13 +2627,41 @@ async fn forward_request(
     // Accounts already redeemed+retried once by the account policy in this request.
     let mut reset_credit_retried = HashSet::<u64>::new();
     let mut last_429: Option<(StatusCode, HeaderMap, Bytes)> = None;
-    let max_loops = (shared.account_manager.account_count().max(1) * 4) + 8;
+    // 429s dispatched before a reset credit landed, retried without excluding the account.
+    let mut stale_429_retries = 0usize;
+    // Last retryable upstream 5xx, answered if the defensive guard below ever trips.
+    let mut last_5xx: Option<(StatusCode, HeaderMap, Bytes)> = None;
 
-    for _ in 0..max_loops {
+    // Termination: every `continue` below spends a bounded budget — an exclusion (at most the
+    // pool size), the overload retry count, the continuity deadline (every wait is cut at it),
+    // the model fallback chain, the single reset-credit pass, `reset_credit_retried`, or
+    // `stale_429_retries` — and each budget runs out into a real answer (last 5xx / saved 429 /
+    // pool-native 429 or 401). The guard below is only a backstop against a future branch that
+    // forgets to spend one: it counts passes since the last timed wait (a continuity request
+    // may legitimately wait many times inside its deadline) and is sized so no budgeted path
+    // reaches it.
+    let n_accounts = shared.account_manager.account_count().max(1);
+    let loop_guard = n_accounts * (overload_policy().max_retries as usize + 2) + fallback_queue.len() + 16;
+    let mut passes_since_wait = 0usize;
+    loop {
         // A global (non-exhaustion) 429 opened the shared cooldown: wait it out inside the
         // continuity budget before selecting (canonical `continuity.waitGlobal`).
-        if continuity_enabled {
-            wait_shared_cooldown(&shared, continuity_deadline).await;
+        if continuity_enabled && wait_shared_cooldown(&shared, continuity_deadline).await {
+            passes_since_wait = 0;
+        }
+        passes_since_wait += 1;
+        if passes_since_wait > loop_guard {
+            warn!(
+                "[{}] Request retry loop hit its defensive guard ({loop_guard} passes without a wait); answering with the last upstream error",
+                pool.display_title()
+            );
+            if let Some((st, hdrs, bytes)) = last_5xx.take().or_else(|| last_429.take()) {
+                return build_buffered_response(st, &hdrs, bytes);
+            }
+            return proxy_error_response(
+                StatusCode::BAD_GATEWAY,
+                "Proxy retry budget exhausted without an upstream answer.",
+            );
         }
         let mut eff_exclude = exclude.clone();
         eff_exclude.extend(&tried_capacity);
@@ -2760,6 +2788,7 @@ async fn forward_request(
                         .unwrap_or(1000)
                         .min(remaining_ms) as u64;
                     tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+                    passes_since_wait = 0;
                     reset_exclusions(&mut exclude, &auth401);
                     continue;
                 }
@@ -3437,7 +3466,11 @@ async fn forward_request(
 
                 // A 429 dispatched before this account's reset credit landed describes the
                 // pre-reset meter: retry instead of throttling the freshly reset account.
-                if stale_after_reset {
+                // Bounded like the canonical retry budget (one retry per pool account).
+                if stale_after_reset
+                    && stale_429_retries < shared.account_manager.account_count().max(1)
+                {
+                    stale_429_retries += 1;
                     continue;
                 }
 
@@ -3589,7 +3622,8 @@ async fn forward_request(
                 let deadline_open = continuity_deadline.is_some_and(|d| now_ms() < d);
                 let legacy_open = continuity_deadline.is_none() && overload_retries < policy.max_retries;
                 if continuity_enabled && !is_byok && (deadline_open || legacy_open) {
-                    let retry_ms = parse_retry_after_ms(&headers, now_ms()).max(1000);
+                    // Canonical: the upstream retry-after (default 60 s, clamped to 1 s..5 min).
+                    let retry_ms = parse_retry_after_secs(&headers, 60, 300) * 1000;
                     let wait_ms = retry_ms.max(policy.backoff_ms(overload_retries));
                     overload_retries += 1;
                     {
@@ -3623,6 +3657,7 @@ async fn forward_request(
                     );
                 }
                 // (1) Fail this request over to an account not yet 5xx'd for it.
+                last_5xx = Some((status, headers.clone(), body.clone()));
                 exclude.insert(acct.id);
                 tried_5xx.insert(acct.id);
                 if shared
@@ -3680,12 +3715,6 @@ async fn forward_request(
             }
         }
     }
-
-    json_response_with_retry(
-        StatusCode::TOO_MANY_REQUESTS,
-        json!({ "error": { "type": "rate_limit_error", "message": "No eligible account available." } }),
-        5,
-    )
 }
 
 /// Start a fresh selection pass (after a wait or a model fallback): per-attempt exclusions are
@@ -3696,7 +3725,8 @@ fn reset_exclusions(exclude: &mut HashSet<u64>, auth401: &HashMap<u64, i64>) {
 }
 
 /// Sleep until the shared (global 429) cooldown ends, bounded by the continuity deadline.
-async fn wait_shared_cooldown(shared: &ServerShared, continuity_deadline: Option<i64>) {
+/// Returns whether it actually waited.
+async fn wait_shared_cooldown(shared: &ServerShared, continuity_deadline: Option<i64>) -> bool {
     let until = *shared.shared_cooldown_until.lock().unwrap();
     let now = now_ms();
     let mut wait = until - now;
@@ -3705,7 +3735,9 @@ async fn wait_shared_cooldown(shared: &ServerShared, continuity_deadline: Option
     }
     if wait > 0 {
         tokio::time::sleep(Duration::from_millis(wait as u64)).await;
+        return true;
     }
+    false
 }
 
 /// One Codex reset-credit redemption through the account manager's single helper (per-account
@@ -4055,7 +4087,7 @@ where
         }),
         Ok(None) => ChunkRead::End,
         Ok(Some(Ok(b))) => ChunkRead::Data(b),
-        Ok(Some(Err(e))) => ChunkRead::Failed(e.to_string()),
+        Ok(Some(Err(e))) => ChunkRead::Failed(e.without_url().to_string()),
     }
 }
 
@@ -4480,7 +4512,9 @@ async fn send_upstream_request(
     // Only the response HEAD is bounded here (`upstreamResponseTimeoutMs`); a streamed body is
     // bounded per chunk by the relay, a buffered body by the same deadline in the caller.
     match tokio::time::timeout_at(deadline, req.send()).await {
-        Ok(res) => Ok(res?),
+        // `without_url`: the upstream URL can carry secrets (a Gateway base_url query) and this
+        // message reaches the client in the 502 body.
+        Ok(res) => res.map_err(|e| anyhow!(e.without_url())),
         Err(_) => Err(anyhow!("Upstream response timed out")),
     }
 }

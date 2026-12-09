@@ -25,7 +25,7 @@ use std::time::Duration;
 use teamproxy_core::account_manager::AccountManager;
 use teamproxy_core::config::{now_ms, PoolKind, TeamProxyConfig};
 use teamproxy_core::providers::cursor::{
-    cursor_lane_env, enforce_cursor_lane_config, lane_session_token, prepare_cursor_lane_home,
+    cursor_lane_env, cursor_openai_pathname, enforce_cursor_lane_config, lane_session_token, prepare_cursor_lane_home,
     prune_cursor_lane_chats, resolve_cursor_bin, CURSOR_LANE_CHAT_KEEP_MS,
     CURSOR_LANE_EMPTY_RPCS, CURSOR_LANE_EXCHANGE_PATH, CURSOR_LANE_FLAGS,
     CURSOR_OPENAI_DEFAULT_MODEL,
@@ -1544,7 +1544,7 @@ impl CursorLane {
         body: &[u8],
         am: &AccountManager,
     ) -> Response<Full<Bytes>> {
-        let pathname = path.split('?').next().unwrap_or("");
+        let pathname = cursor_openai_pathname(path); // same folding as `is_cursor_openai_path`
         let route = pathname
             .strip_prefix("/openai")
             .filter(|rest| rest == &"/v1" || rest.starts_with("/v1/"))

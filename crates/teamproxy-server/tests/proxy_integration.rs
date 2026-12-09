@@ -4408,6 +4408,167 @@ async fn cursor_http1_agent_stream_first_frame_exhaustion_fails_over() {
     up.handle.abort();
 }
 
+/// Short overload backoff for the 5xx / global-429 budget tests (canonical env knobs; the
+/// retry count keeps its default of 6).
+fn fast_overload_backoff() {
+    std::env::set_var("TEAMCLAUDE_OVERLOAD_BACKOFF_BASE_MS", "50");
+    std::env::set_var("TEAMCLAUDE_OVERLOAD_BACKOFF_CAP_MS", "50");
+}
+
+#[tokio::test]
+async fn replay_safe_5xx_on_a_large_pool_spends_its_backoff_budget_and_stays_5xx() {
+    fast_overload_backoff();
+    let up = raw_upstream(|_, _| vec![Step::Send(json_reply("503 Service Unavailable", "", "{}"))]).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = pool_config(
+        PoolKind::Anthropic,
+        format!("http://127.0.0.1:{}", up.port),
+        &["a", "b", "c"],
+        &tmp,
+    );
+    let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+    let client = build_http_client(Some(Duration::from_secs(30)), false).unwrap();
+    let r = client
+        .get(format!("{}/v1/models", proxy.base_url()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE, "never turned into a 429");
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["error"]["type"], "overloaded_error");
+    // Every account once per pass: the first pass plus 6 backoff passes.
+    assert_eq!(up.heads.lock().unwrap().len(), 3 * (6 + 1));
+
+    proxy.shutdown(Duration::from_secs(2)).await;
+    up.handle.abort();
+}
+
+#[tokio::test]
+async fn continuity_global_429_waits_out_its_deadline_and_replays_the_upstream_429() {
+    fast_overload_backoff();
+    let up = raw_upstream(|_, _| {
+        vec![Step::Send(json_reply(
+            "429 Too Many Requests",
+            "retry-after: 1\r\n",
+            r#"{"error":{"type":"upstream_marker_429"}}"#,
+        ))]
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let names = ["a", "b", "c", "d", "e", "f"];
+    let mut cfg = pool_config(
+        PoolKind::Codex,
+        format!("http://127.0.0.1:{}/backend-api/codex", up.port),
+        &names,
+        &tmp,
+    );
+    cfg.continuity_mode = Some(true);
+    cfg.continuity_max_wait_ms = Some(7000);
+    // Every account is tried in each pass, so the old fixed cap (4n+8 = 32 loops) was reached
+    // after ~5 one-second cooldowns, well inside this 7 s budget.
+    cfg.rate_limit_failovers = Some(names.len() - 1);
+    let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+    let client = build_http_client(Some(Duration::from_secs(30)), false).unwrap();
+    let started = std::time::Instant::now();
+    let r = client
+        .post(format!("{}/responses", proxy.base_url()))
+        .header("content-type", "application/json")
+        .body(r#"{"model":"gpt-5","input":"hi"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["error"]["type"], "upstream_marker_429", "{body}");
+    // Held for the continuity budget (many more passes than the old fixed loop cap allowed).
+    assert!(started.elapsed() >= Duration::from_millis(6500));
+    assert!(up.heads.lock().unwrap().len() > names.len() * 4 + 8);
+
+    proxy.shutdown(Duration::from_secs(2)).await;
+    up.handle.abort();
+}
+
+#[tokio::test]
+async fn cursor_lane_over_http1_is_local_only_answers_the_key_exchange_and_strips_its_prefix() {
+    use teamproxy_server::cursor_lane::cursor_lane_api_key;
+    let up = raw_upstream(|_, _| vec![Step::Send(json_reply("200 OK", "", r#"{"up":true}"#))]).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = pool_config(PoolKind::Cursor, format!("http://127.0.0.1:{}", up.port), &["u1"], &tmp);
+    hermetic_cursor_lane(&mut cfg, &tmp);
+    let remote_token = "remote-token-cursor-lane-fence-12345";
+    cfg.remote = Some(RemoteConfig {
+        enabled: true,
+        token: Some(remote_token.to_string()),
+        port: None,
+        allow_logins: vec!["alice@example.com".to_string()],
+        extra: Default::default(),
+    });
+    let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+    let lane = |p: &str| format!("{}/teamcursor-lane{p}", proxy.base_url());
+
+    // ① Through tailscale serve (not a local caller) the lane is refused, never relayed.
+    let fenced = client
+        .post(lane("/aiserver.v1.AiService/Anything"))
+        .header("tailscale-user-login", "alice@example.com")
+        .header("x-api-key", remote_token)
+        .header("content-type", "application/json")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fenced.status(), StatusCode::FORBIDDEN);
+    assert!(up.heads.lock().unwrap().is_empty());
+
+    // ② The per-process key exchange is answered locally: right key → session token, wrong → 401.
+    let ok: Value = client
+        .post(lane("/auth/exchange_user_api_key"))
+        .header("authorization", format!("Bearer {}", cursor_lane_api_key()))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(ok["accessToken"].as_str().is_some_and(|t| !t.is_empty()), "{ok}");
+    let bad = client
+        .post(lane("/auth/exchange_user_api_key"))
+        .header("authorization", "Bearer key_wrong")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
+    // Emptied plugin/skill RPC: an empty JSON message, answered locally.
+    let empty = client
+        .post(lane("/aiserver.v1.DashboardService/GetEffectiveUserPlugins"))
+        .header("content-type", "application/json")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty.status(), StatusCode::OK);
+    assert_eq!(empty.text().await.unwrap(), "{}");
+    assert!(up.heads.lock().unwrap().is_empty());
+
+    // ③ Any other lane call goes upstream without the prefix, under the account's bearer.
+    let relayed = client
+        .post(lane("/aiserver.v1.AiService/Anything?x=1"))
+        .header("authorization", "Bearer lane-session-token")
+        .header("content-type", "application/json")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(relayed.status(), StatusCode::OK);
+    let head = up.heads.lock().unwrap()[0].clone();
+    assert!(head.starts_with("post /aiserver.v1.aiservice/anything?x=1 http/1.1"), "{head}");
+    assert!(head.contains("authorization: bearer tok-u1"), "{head}");
+    assert!(!head.contains("lane-session-token"), "{head}");
+
+    proxy.shutdown(Duration::from_secs(2)).await;
+    up.handle.abort();
+}
+
 #[tokio::test]
 async fn cursor_pool_on_all_ipv4_interfaces_also_listens_on_ipv6_loopback() {
     // Skip cleanly where the host has no IPv6 loopback at all.

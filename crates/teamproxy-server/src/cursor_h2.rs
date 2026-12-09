@@ -240,10 +240,13 @@ async fn pump_client_body(mut body: h2::RecvStream, shared: Arc<RequestShared>) 
     let mut drained = shared.drained.subscribe();
     loop {
         loop {
+            // Wait only once sent chunks are being dropped (`drop_sent`): only then does the
+            // writer's progress free space and ring `drained`. Below the replay cap everything is
+            // kept, and reaching the cap sets `drop_sent` (same `>=` as below), so the two
+            // conditions cannot disagree at the boundary.
             let full = {
                 let log = shared.log.lock().unwrap();
-                log.buffered >= shared.replay_cap.max(REQUEST_HIGH_WATER)
-                    || (log.drop_sent && log.buffered >= REQUEST_HIGH_WATER)
+                log.drop_sent && log.buffered >= REQUEST_HIGH_WATER
             };
             if !full {
                 break;
@@ -258,8 +261,8 @@ async fn pump_client_body(mut body: h2::RecvStream, shared: Arc<RequestShared>) 
                 {
                     let mut log = shared.log.lock().unwrap();
                     log.buffered += len;
-                    if log.buffered > shared.replay_cap {
-                        log.drop_sent = true; // no replay past the cap
+                    if log.buffered >= shared.replay_cap {
+                        log.drop_sent = true; // no replay from the cap on
                     }
                     log.chunks.push_back(chunk);
                 }

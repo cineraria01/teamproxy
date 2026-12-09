@@ -506,12 +506,13 @@ where
     let code = tokio::select! {
         cb = &mut callback => cb?,
         manual = manual_code_rx => {
-            match manual.ok().map(|raw| parse_manual_anthropic_code(&raw, Some(&state))) {
-                Some(Ok(Some(code))) => code,
-                Some(Err(e)) => return Err(e),
-                // An empty paste (or no manual channel at all) never cancels the login:
-                // the browser callback is still the way in, under its original deadline.
-                _ => callback.await?,
+            // The manual channel closing (the GUI cancelling the sign-in) ends the login.
+            let raw = manual.map_err(|_| anyhow!("로그인 대기 중 취소되었습니다."))?;
+            match parse_manual_anthropic_code(&raw, Some(&state))? {
+                Some(code) => code,
+                // An empty paste never cancels the login: the browser callback is still the
+                // way in, under its original deadline.
+                None => callback.await?,
             }
         }
     };
@@ -845,6 +846,22 @@ mod tests {
             AnthropicUsageOutcome::RateLimited { retry_after_ms } => assert_eq!(retry_after_ms, 42_000),
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn closing_the_manual_channel_cancels_the_login_at_once() {
+        let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+        let login = tokio::spawn(async move {
+            login_anthropic_oauth_with_manual(Some("http://127.0.0.1:9/token"), rx, |_| {}).await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(tx);
+        let err = tokio::time::timeout(Duration::from_secs(2), login)
+            .await
+            .expect("a cancelled login must end at once")
+            .unwrap()
+            .unwrap_err();
+        assert!(err.to_string().contains("취소"), "{err}");
     }
 
     #[tokio::test]

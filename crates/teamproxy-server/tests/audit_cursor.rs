@@ -141,6 +141,7 @@ fn main() {
         lane_local_answers_check_key_and_content_type,
         h2_agent_run_streams_both_ways_before_request_end,
         h2_failover_replays_request_to_next_account,
+        h2_request_hitting_replay_cap_exactly_does_not_stall,
         h2_lane_answers_locally_and_strips_prefix,
         h2_draining_answers_in_request_shape,
         h2_no_account_left_is_unauthenticated_when_all_refused,
@@ -156,6 +157,7 @@ fn main() {
         openai_agent_errors_map_to_openai_errors,
         openai_pool_problem_answers_before_spawn,
         openai_bad_requests,
+        proxy_http1_openai_completion_reaches_fake_agent,
         lane_options_from_config,
     ];
     let mut failed = Vec::new();
@@ -611,6 +613,55 @@ async fn h2_failover_replays_request_to_next_account() {
     up_task.abort();
 }
 
+/// Audit M2: a body that lands exactly on the replay cap (1 MiB = 64 × 16 KiB) must keep flowing
+/// to a unary upstream that answers only after END_STREAM.
+async fn h2_request_hitting_replay_cap_exactly_does_not_stall() {
+    const FRAME: usize = 16 * 1024;
+    const FRAMES: usize = 128; // 2 MiB; the relay's replay cap is 1 MiB = 64 frames exactly
+    let handler: UpstreamHandler = Arc::new(|req, mut respond, _seen| {
+        Box::pin(async move {
+            let mut body = req.into_body();
+            let got = read_all(&mut body).await;
+            let resp = Response::builder().status(200).header("content-type", "application/proto").body(()).unwrap();
+            let mut send = respond.send_response(resp, false).unwrap();
+            let _ = send.send_data(Bytes::from((got.len() as u64).to_be_bytes().to_vec()), true);
+        })
+    });
+    let (up, _seen, up_task) = spawn_h2_upstream(handler).await;
+    let relay = spawn_relay(&["tok-a"], &up).await;
+    let (mut client, conn) = h2_client(relay.port).await;
+    let (resp_fut, mut send) = client
+        .send_request(rpc(relay.port, "/aiserver.v1.Big/Upload", "application/proto"), false)
+        .unwrap();
+    let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let sent2 = sent.clone();
+    let sender = tokio::spawn(async move {
+        for i in 0..FRAMES {
+            loop {
+                send.reserve_capacity(FRAME);
+                if send.capacity() >= FRAME {
+                    break;
+                }
+                match std::future::poll_fn(|cx| send.poll_capacity(cx)).await {
+                    Some(Ok(_)) => {}
+                    _ => return,
+                }
+            }
+            send.send_data(Bytes::from(vec![b'x'; FRAME]), i + 1 == FRAMES).unwrap();
+            sent2.fetch_add(FRAME, Ordering::SeqCst);
+        }
+    });
+    let resp = tokio::time::timeout(Duration::from_secs(15), resp_fut).await;
+    let n = sent.load(Ordering::SeqCst);
+    assert!(resp.is_ok(), "stalled after {n} request bytes (cap 1048576)");
+    let all = read_all(&mut resp.unwrap().unwrap().into_body()).await;
+    assert_eq!(u64::from_be_bytes(all[..8].try_into().unwrap()) as usize, FRAME * FRAMES);
+    let _ = sender.await;
+    conn.abort();
+    relay.handle.abort();
+    up_task.abort();
+}
+
 async fn h2_lane_answers_locally_and_strips_prefix() {
     let handler: UpstreamHandler = Arc::new(|req, mut respond, seen| {
         Box::pin(async move {
@@ -896,8 +947,9 @@ async fn openai_tool_calls_only_offered() {
 
 async fn openai_models_list_and_cache() {
     let f = lane_fixture(|_| {}, &["tok-a"]);
-    for _ in 0..2 {
-        let (status, _, v) = body_json(f.lane.handle_openai(&Method::GET, "/v1/models", &[], &f.am).await).await;
+    // Audit L8: a trailing slash is the same route.
+    for path in ["/v1/models", "/v1/models/"] {
+        let (status, _, v) = body_json(f.lane.handle_openai(&Method::GET, path, &[], &f.am).await).await;
         assert_eq!(status, StatusCode::OK, "{v}");
         let ids: Vec<&str> = v["data"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap()).collect();
         assert_eq!(ids, ["composer-2.5", "auto", "gpt-5.2"]);
@@ -1034,6 +1086,51 @@ async fn openai_bad_requests() {
     let (status, _, _) = body_json(f.lane.handle_openai(&Method::DELETE, "/v1/models", &[], &f.am).await).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert!(records(&f.dir).is_empty());
+}
+
+/// Audit M4 ④: the OpenAI lane's success path through the real proxy (HTTP/1.1
+/// `POST /v1/chat/completions` → `CursorLane` → fake cursor-agent → OpenAI JSON). The lane fence,
+/// key exchange and prefix stripping over HTTP/1.1 are covered in proxy_integration.
+async fn proxy_http1_openai_completion_reaches_fake_agent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let lane_dir = tmp.path().join("teambuild.openai");
+    let mut cfg = cursor_config(&["tok-a"]);
+    cfg.proxy.port = 0;
+    cfg.proxy.host = Some("127.0.0.1".to_string());
+    cfg.active_warmup = Some(false);
+    cfg.shared_byok_config = Some(tmp.path().join("teamproxy-byok.json").to_string_lossy().into_owned());
+    // Unreachable upstreams: this path must not leave the machine.
+    cfg.upstream = Some("http://127.0.0.1:9".to_string());
+    cfg.cursor_agent_upstream = Some("http://127.0.0.1:9".to_string());
+    cfg.extra.insert(
+        "cursorOpenAI".to_string(),
+        json!({
+            "bin": std::env::current_exe().unwrap().to_string_lossy(),
+            "dir": lane_dir.to_string_lossy(),
+            "timeoutMs": 20000,
+        }),
+    );
+    let proxy = teamproxy_server::start_proxy_server(cfg, None, false).await.unwrap();
+    let client = teamproxy_core::tls::build_http_client(Some(Duration::from_secs(30)), false).unwrap();
+    let resp = client
+        .post(format!("{}/v1/chat/completions", proxy.base_url()))
+        .header("content-type", "application/json")
+        .body(chat_body("echo", json!({})))
+        .send()
+        .await
+        .unwrap();
+    let status = resp.status();
+    let v: Value = resp.json().await.unwrap();
+    assert_eq!(status.as_u16(), 200, "{v}");
+    assert_eq!(v["object"], "chat.completion");
+    assert_eq!(v["choices"][0]["message"]["content"], "hi from fake");
+    let rec = &records(&lane_dir)[0];
+    assert_eq!(
+        rec["env"]["CURSOR_API_ENDPOINT"],
+        format!("http://localhost:{}/teamcursor-lane", proxy.port)
+    );
+    assert_eq!(rec["env"]["CURSOR_API_KEY"], cursor_lane_api_key());
+    proxy.shutdown(Duration::from_secs(2)).await;
 }
 
 async fn lane_options_from_config() {

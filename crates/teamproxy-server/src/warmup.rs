@@ -785,26 +785,39 @@ impl WarmupController {
     /// Force-refresh quota across every eligible account (`POST /teamclaude/reload` /
     /// `/teamproxy/reload`). Single-flight: a call that arrives while a pass runs joins it and
     /// gets the same result instead of finding every account busy (`joinQuotaReload`).
+    ///
+    /// The pass runs on its own task: a caller that hangs up (HTTP client gone, timeout) never
+    /// strands it half-way — e.g. inside a token refresh holding that account's refresh lock.
+    /// The task clears the single-flight slot itself when it ends, joined or not.
     pub async fn refresh_quota_all(&self) -> Value {
-        let (seq, pass) = {
+        let pass = {
             let mut inner = self.inner.lock().unwrap();
-            if let Some((seq, pass)) = inner.quota_reload.as_ref() {
-                (*seq, pass.clone())
+            if let Some((_, pass)) = inner.quota_reload.as_ref() {
+                pass.clone()
             } else {
                 inner.quota_reload_seq += 1;
                 let seq = inner.quota_reload_seq;
                 let me = self.clone();
-                let pass: QuotaReload = async move { me.run_quota_pass().await }.boxed().shared();
+                let task = tokio::spawn(async move {
+                    let result = me.run_quota_pass().await;
+                    let mut inner = me.inner.lock().unwrap();
+                    if inner.quota_reload.as_ref().is_some_and(|(s, _)| *s == seq) {
+                        inner.quota_reload = None;
+                    }
+                    result
+                });
+                let pass: QuotaReload = async move {
+                    task.await.unwrap_or_else(|e| {
+                        json!({ "targets": 0, "measured": 0, "unmeasured": [], "error": e.to_string() })
+                    })
+                }
+                .boxed()
+                .shared();
                 inner.quota_reload = Some((seq, pass.clone()));
-                (seq, pass)
+                pass
             }
         };
-        let result = pass.await;
-        let mut inner = self.inner.lock().unwrap();
-        if inner.quota_reload.as_ref().is_some_and(|(s, _)| *s == seq) {
-            inner.quota_reload = None;
-        }
-        result
+        pass.await
     }
 
     async fn run_quota_pass(&self) -> Value {
@@ -1885,6 +1898,48 @@ mod tests {
             .await
             .expect("background loop stops on shutdown")
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_reload_caller_hanging_up_never_strands_the_pass_holding_a_refresh_lock() {
+        let up = mock(|req| {
+            if req.target.contains("token") {
+                Reply {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: json!({ "access_token": "new", "refresh_token": "rt2", "expires_in": 3600 })
+                        .to_string(),
+                    delay_ms: 1500,
+                }
+            } else {
+                reply(
+                    200,
+                    &json!({ "rate_limit": { "primary_window": {
+                        "window_minutes": 300, "used_percent": 10.0, "reset_after_seconds": 3600 } } })
+                    .to_string(),
+                )
+            }
+        })
+        .await;
+        let mut a = oauth("c1", PoolKind::Codex);
+        a.expires_at = Some(now_ms() + 60_000); // due: the pass refreshes it first
+        let mut cfg = config(PoolKind::Codex, &up.url("/backend-api/codex"), vec![a]);
+        cfg.codex_token_url = Some(up.url("/oauth/token"));
+        let w = controller(&cfg);
+        let id = id_of(&w, "c1");
+        let hung_up = tokio::time::timeout(Duration::from_millis(300), w.refresh_quota_all()).await;
+        assert!(hung_up.is_err(), "the caller must hang up mid-pass");
+        let r = tokio::time::timeout(Duration::from_secs(5), w.am.ensure_token_fresh(id, true)).await;
+        assert!(r.is_ok(), "refresh lock stranded by a dropped reload caller");
+        // The orphaned pass still finished and freed the single-flight slot.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while w.inner.lock().unwrap().quota_reload.is_some() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("single-flight slot cleared by the pass itself");
+        assert!(up.hits("/backend-api/wham/usage") >= 1);
     }
 
     #[tokio::test]

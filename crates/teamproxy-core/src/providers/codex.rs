@@ -404,6 +404,8 @@ fn resolve_codex_router_with(
     } else {
         match router {
             None | Some(Value::Null) => return Ok(None),
+            // `if (!router) return null` — an empty string is "off", like a missing key.
+            Some(Value::String(s)) if s.trim().is_empty() => return Ok(None),
             Some(Value::String(s)) => s.clone(),
             Some(Value::Object(obj)) => {
                 if obj.get("enabled") == Some(&Value::Bool(false)) {
@@ -687,6 +689,13 @@ mod tests {
     #[test]
     fn codex_router_is_off_unless_configured_and_loopback_only() {
         assert_eq!(resolve_codex_router_with(None, None, None, no_secret).unwrap(), None);
+        for blank in ["", "   "] {
+            assert_eq!(
+                resolve_codex_router_with(Some(&json!(blank)), None, None, no_secret).unwrap(),
+                None,
+                "a blank codexRouter string is off"
+            );
+        }
         assert_eq!(
             resolve_codex_router_with(
                 Some(&json!({"enabled": false, "baseUrl": "http://127.0.0.1:4202/v1"})),

@@ -478,8 +478,18 @@ pub fn is_cursor_lane_path(path: &str) -> bool {
     strip_cursor_lane(path).1
 }
 
-pub fn is_cursor_openai_path(path: &str) -> bool {
+/// The pathname of an OpenAI-surface request: query dropped, one trailing slash folded
+/// (`/v1/models/` is `/v1/models`).
+pub fn cursor_openai_pathname(path: &str) -> &str {
     let pathname = path.split('?').next().unwrap_or("");
+    match pathname.strip_suffix('/') {
+        Some(rest) if !rest.is_empty() => rest,
+        _ => pathname,
+    }
+}
+
+pub fn is_cursor_openai_path(path: &str) -> bool {
+    let pathname = cursor_openai_pathname(path);
     pathname == "/v1/models"
         || pathname == "/v1/chat/completions"
         || pathname == CURSOR_OPENAI_PREFIX
@@ -743,6 +753,17 @@ mod tests {
         assert!(is_cursor_openai_path("/v1/chat/completions?foo=1"));
         assert!(is_cursor_openai_path("/openai/v1/models"));
         assert!(!is_cursor_openai_path("/v1/tokens/oidc"));
+    }
+
+    #[test]
+    fn cursor_openai_path_folds_one_trailing_slash() {
+        assert!(is_cursor_openai_path("/v1/models/"));
+        assert!(is_cursor_openai_path("/v1/chat/completions/?stream=1"));
+        assert!(is_cursor_openai_path("/openai/v1/"));
+        assert_eq!(cursor_openai_pathname("/v1/models/"), "/v1/models");
+        assert_eq!(cursor_openai_pathname("/"), "/");
+        assert!(!is_cursor_openai_path("/v1/models//"));
+        assert!(!is_cursor_openai_path("/v1/"));
         assert_eq!(
             strip_cursor_lane("/teamcursor-lane/agent.v1.AgentService/Run"),
             ("/agent.v1.AgentService/Run".to_string(), true)
