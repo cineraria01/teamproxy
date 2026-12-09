@@ -25,7 +25,7 @@ use teamproxy_core::byok::{
     ensure_shared_byok_config, set_shared_byok_basic_auth, CLAUDE_CODE_SYSTEM_MARKER,
 };
 use teamproxy_core::config::{
-    load_config, now_ms, save_config_atomic, AccountConfig, ByokConfig, PoolKind, RemoteConfig,
+    atomic_config_update, load_config, now_ms, save_config_atomic, AccountConfig, ByokConfig, PoolKind, RemoteConfig,
     TeamProxyConfig,
 };
 use teamproxy_core::providers::cursor::{connect_error_frame, peek_connect_frame, ConnectFramePeek};
@@ -5026,4 +5026,162 @@ async fn continuity_global_cooldown_sleeps_at_most_continuity_max_sleep() {
 
     proxy.shutdown(Duration::from_secs(2)).await;
     up.handle.abort();
+}
+
+#[tokio::test]
+async fn remote_byok_enable_and_rotate_manage_the_pool_key_without_ever_returning_it() {
+    let up = raw_upstream(|_, _| vec![Step::Send(json_reply("200 OK", "", "{}"))]).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = pool_config(
+        PoolKind::Anthropic,
+        format!("http://127.0.0.1:{}", up.port),
+        &["a"],
+        &tmp,
+    );
+    let token = "remote-token-byok-enable-rotate-123456";
+    remote_on(&mut cfg, token);
+    let local = control_client(&cfg);
+    let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+    let remote = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+    let url = |p: &str| format!("{}{p}", proxy.base_url());
+    let local_key = || async {
+        let v: Value = local.get(url("/teamproxy/byok/status")).send().await.unwrap().json().await.unwrap();
+        v["apiKey"].as_str().unwrap().to_string()
+    };
+    let assert_keyless = |what: &str, text: &str, secrets: &[&str]| {
+        let v: Value = serde_json::from_str(text).unwrap();
+        assert!(v["apiKey"].is_null(), "{what}: {text}");
+        assert_eq!(v["hasKey"], true, "{what}: {text}");
+        assert!(!text.contains("byok-"), "{what}: no BYOK key material at all: {text}");
+        for s in secrets {
+            assert!(!text.contains(s), "{what}: {text}");
+        }
+    };
+
+    // Locally the operator gets the key (that is how it is handed out).
+    let enabled: Value = local
+        .post(url("/teamproxy/byok/enable"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let key = enabled["apiKey"].as_str().unwrap().to_string();
+    assert!(key.starts_with("byok-"), "{enabled}");
+    assert_eq!(enabled["hasKey"], true);
+
+    // Remotely: an already-enabled pool answers enable (empty body, `{}`) without its key.
+    let empty = as_served(remote.post(url("/teamproxy/byok/enable")), token).send().await.unwrap();
+    assert_eq!(empty.status(), StatusCode::OK);
+    assert_keyless("enable (empty body)", &empty.text().await.unwrap(), &[&key]);
+    let braces = as_served(remote.post(url("/teamproxy/byok/enable")), token)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(braces.status(), StatusCode::OK);
+    assert_keyless("enable ({})", &braces.text().await.unwrap(), &[&key]);
+
+    // Remote rotate stays allowed (remote management) and really rotates — the new key stays home.
+    let rotated = as_served(remote.post(url("/teamproxy/byok/rotate")), token).send().await.unwrap();
+    assert_eq!(rotated.status(), StatusCode::OK);
+    let rotated_text = rotated.text().await.unwrap();
+    let fresh = local_key().await;
+    assert_ne!(fresh, key, "the remote rotate took effect");
+    assert_keyless("rotate", &rotated_text, &[&key, &fresh]);
+
+    // Local rotate still hands the new key to the operator.
+    let local_rotated: Value = local.post(url("/teamproxy/byok/rotate")).send().await.unwrap().json().await.unwrap();
+    let newest = local_rotated["apiKey"].as_str().unwrap();
+    assert!(newest.starts_with("byok-") && newest != fresh, "{local_rotated}");
+    assert_eq!(local_key().await, newest);
+
+    proxy.shutdown(Duration::from_secs(2)).await;
+    up.handle.abort();
+}
+
+/// Two more refreshes land while the first save is still waiting for the config lock: the
+/// superseded middle token is never written, yet the rotation chain on disk stays intact and the
+/// account never re-adopts a spent credential. Every access token is a JWT with the same `exp`
+/// (second-resolution expiries of refreshes within one second): `disk_is_staler` cannot tell old
+/// from new, only the CAS chain can.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refreshes_that_outrun_their_saves_keep_the_disk_rotation_chain_intact() {
+    const EXP_SECS: i64 = 2_000_000_000;
+    fn jwt(n: usize) -> String {
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(format!(r#"{{"exp":{EXP_SECS},"n":{n}}}"#));
+        format!("e30.{payload}.sig")
+    }
+    let generation = Arc::new(AtomicUsize::new(1));
+    let invalid = Arc::new(AtomicUsize::new(0));
+    let (gen, bad) = (generation.clone(), invalid.clone());
+    let (port, _captured, handle) = spawn_fake_upstream(move |req| {
+        let reply = |status: u16, body: Value| {
+            Response::builder()
+                .status(status)
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::from(body.to_string())))
+                .unwrap()
+        };
+        if req.path != "/oauth2/token" {
+            return reply(200, json!({}));
+        }
+        let current = gen.load(Ordering::SeqCst);
+        let form = String::from_utf8_lossy(&req.body).to_string();
+        let presented = form.split('&').find_map(|kv| kv.strip_prefix("refresh_token=")).unwrap_or("");
+        if presented != format!("rt-{current}") {
+            bad.fetch_add(1, Ordering::SeqCst);
+            return reply(400, json!({ "error": "invalid_grant" }));
+        }
+        let next = current + 1;
+        gen.store(next, Ordering::SeqCst);
+        reply(200, json!({ "access_token": jwt(next), "refresh_token": format!("rt-{next}") }))
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut cfg, cfg_path) = grok_persist_config(port, &tmp, EXP_SECS * 1000);
+    cfg.accounts[0].access_token = Some(jwt(1));
+    save_config_atomic(&cfg_path, &cfg).unwrap();
+    let proxy = start_proxy_server(cfg, Some(cfg_path.clone()), false).await.unwrap();
+    let id = proxy.account_manager.list_all_accounts()[0].id;
+
+    // Hold the cross-process config lock, as another `teamgrok` command writing the file would.
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+    let lock_path = cfg_path.clone();
+    let holder = std::thread::spawn(move || {
+        atomic_config_update(&lock_path, PoolKind::Grok, |_| {
+            held_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            Ok(())
+        })
+        .unwrap();
+    });
+    held_rx.recv().unwrap();
+
+    // at-1 → at-2: its save takes the save lock and waits for the config lock.
+    proxy.account_manager.ensure_token_fresh(id, true).await.unwrap().unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // at-2 → at-3 → at-4 while that save waits: their saves queue behind it.
+    proxy.account_manager.ensure_token_fresh(id, true).await.unwrap().unwrap();
+    proxy.account_manager.ensure_token_fresh(id, true).await.unwrap().unwrap();
+    release_tx.send(()).unwrap();
+    holder.join().unwrap();
+
+    // Let every queued save finish, then check nothing walked the chain back.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let disk = disk_account(&cfg_path);
+    assert_eq!(disk.access_token.as_deref(), Some(jwt(4).as_str()), "the newest token is on disk");
+    assert_eq!(disk.refresh_token.as_deref(), Some("rt-4"));
+    let live = proxy.account_manager.list_all_accounts()[0].clone();
+    assert_eq!(live.credential, jwt(4), "a spent credential was re-adopted");
+    assert_eq!(live.refresh_token.as_deref(), Some("rt-4"));
+    // The next refresh uses the live (unspent) refresh token.
+    proxy.account_manager.ensure_token_fresh(id, true).await.unwrap().unwrap();
+    assert_eq!(invalid.load(Ordering::SeqCst), 0, "a spent refresh token was replayed");
+
+    proxy.shutdown(Duration::from_secs(2)).await;
+    handle.abort();
 }

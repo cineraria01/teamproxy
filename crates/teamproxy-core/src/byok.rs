@@ -572,20 +572,19 @@ pub fn extract_bearer_or_api_keys(headers: &HeaderMap) -> Vec<String> {
         }
     }
     for val in headers.get_all(http::header::AUTHORIZATION) {
-        if let Ok(raw) = val.to_str() {
-            let trimmed = raw.trim();
-            if trimmed
-                .get(..7)
-                .is_some_and(|p| p.eq_ignore_ascii_case("bearer "))
-            {
-                let token = trimmed[7..].trim();
-                if !token.is_empty() {
-                    keys.push(token.to_string());
-                }
-            }
+        if let Some(token) = val.to_str().ok().and_then(bearer_credential) {
+            keys.push(token.to_string());
         }
     }
     keys
+}
+
+/// The one `Authorization: Bearer <token>` rule: leading whitespace ignored, the scheme in any
+/// letter case, a space or tab after it, and a non-empty token (surrounding whitespace trimmed).
+pub fn bearer_credential(value: &str) -> Option<&str> {
+    let (scheme, token) = value.trim_start().split_once([' ', '\t'])?;
+    let token = token.trim();
+    (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
 }
 
 /// Authenticate an incoming BYOK request via shared master key, pool key, or HTTP Basic Auth.
@@ -2073,6 +2072,16 @@ mod tests {
                 assert!(!is_allowed_byok_upstream_path(expected, pool), "{raw} {pool:?}");
             }
         }
+    }
+
+    #[test]
+    fn byok_key_extraction_uses_the_shared_bearer_rule() {
+        let mut h = HeaderMap::new();
+        h.append(http::header::AUTHORIZATION, "bearer\tk-tab".parse().unwrap());
+        h.append(http::header::AUTHORIZATION, "  BEARER  k-space ".parse().unwrap());
+        h.append(http::header::AUTHORIZATION, "Basic dXNlcjpwYXNz".parse().unwrap());
+        h.append(http::header::AUTHORIZATION, "Bearer   ".parse().unwrap());
+        assert_eq!(extract_bearer_or_api_keys(&h), vec!["k-tab", "k-space"]);
     }
 
     #[test]

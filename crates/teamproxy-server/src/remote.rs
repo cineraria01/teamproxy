@@ -19,9 +19,11 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 use teamproxy_core::account_manager::threshold_consistent_pct;
-use teamproxy_core::byok::constant_time_key_matches;
+use teamproxy_core::byok::{canonical_byok_pathname, constant_time_key_matches, has_unsafe_segments};
 use teamproxy_core::config::{
-    AccountConfig, PoolKind, RemoteClientConfig, RemoteConfig, DEFAULT_SWITCH_THRESHOLD,
+    AccountConfig, PoolKind, RemoteClientConfig, RemoteConfig, TeamProxyConfig,
+    DEFAULT_CONTINUITY_MAX_WAIT_MS, DEFAULT_STREAM_IDLE_TIMEOUT_MS,
+    DEFAULT_SWITCH_THRESHOLD, DEFAULT_UPSTREAM_RESPONSE_TIMEOUT_MS,
 };
 use teamproxy_core::config::DEFAULT_MAX_REQUEST_BYTES;
 use teamproxy_core::tls::{build_http_client_with_timeouts, HttpTimeouts};
@@ -41,20 +43,53 @@ const RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct RelayTimeouts {
     /// Reading the local client's request body.
     pub request_body: Duration,
-    /// From sending upstream until the response head arrives.
+    /// From sending upstream until the response head arrives. The remote pool may hold a request
+    /// before its head for as long as it legitimately waits: the continuity wait for an exhausted
+    /// pool (`continuityMaxWaitMs`), then one upstream answer (`upstreamResponseTimeoutMs`), plus
+    /// one connect bound for its own upstream connection.
     pub response_headers: Duration,
     /// Longest silence between two response-body chunks (SSE streams run for minutes, but
     /// never go quiet this long).
     pub stream_idle: Duration,
 }
 
-impl Default for RelayTimeouts {
-    fn default() -> Self {
+impl RelayTimeouts {
+    /// The relay deadlines for a config, from the same keys and defaults the server uses
+    /// (`continuityMaxWaitMs`, `upstreamResponseTimeoutMs`, `streamIdleTimeoutMs`).
+    pub fn from_config(cfg: &TeamProxyConfig) -> Self {
+        Self::from_settings(
+            cfg.continuity_max_wait_ms,
+            cfg.upstream_response_timeout_ms,
+            cfg.stream_idle_timeout_ms,
+        )
+    }
+
+    fn from_settings(
+        continuity_max_wait_ms: Option<u64>,
+        upstream_response_timeout_ms: Option<u64>,
+        stream_idle_timeout_ms: Option<u64>,
+    ) -> Self {
+        // An unset continuity wait is the default one; `0` turns the wait off. The response and
+        // idle bounds treat non-positive values as unset, like the server's `IoLimits`.
+        let continuity = continuity_max_wait_ms.unwrap_or(DEFAULT_CONTINUITY_MAX_WAIT_MS);
+        let upstream = upstream_response_timeout_ms
+            .filter(|&ms| ms > 0)
+            .unwrap_or(DEFAULT_UPSTREAM_RESPONSE_TIMEOUT_MS);
+        let idle = stream_idle_timeout_ms
+            .filter(|&ms| ms > 0)
+            .unwrap_or(DEFAULT_STREAM_IDLE_TIMEOUT_MS);
         Self {
             request_body: Duration::from_secs(30),
-            response_headers: Duration::from_secs(300),
-            stream_idle: Duration::from_secs(300),
+            response_headers: Duration::from_millis(continuity.saturating_add(upstream))
+                .saturating_add(RELAY_CONNECT_TIMEOUT),
+            stream_idle: Duration::from_millis(idle),
         }
+    }
+}
+
+impl Default for RelayTimeouts {
+    fn default() -> Self {
+        Self::from_settings(None, None, None)
     }
 }
 
@@ -192,11 +227,8 @@ pub fn presented_keys(headers: &HeaderMap) -> [Option<String>; 2] {
     let bearer = single_header_str(headers, "authorization")
         .ok()
         .flatten()
-        .and_then(|s| {
-            let (scheme, rest) = s.trim_start().split_once([' ', '\t'])?;
-            let token = rest.trim();
-            (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then(|| token.to_string())
-        });
+        .and_then(teamproxy_core::byok::bearer_credential)
+        .map(str::to_string);
     [api_key, bearer]
 }
 
@@ -823,77 +855,54 @@ fn is_local_pool_status_path(path_and_query: &str) -> bool {
     LOCAL_POOL_STATUS_PATHS.contains(&path_only)
 }
 
-/// One pass of `%XX` decoding (a malformed escape is kept as is).
-fn percent_decode_once(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hex = |b: u8| (b as char).to_digit(16);
-            if let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
-                out.push((h * 16 + l) as u8);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
+/// Why the relay refuses a request target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RelayRefusal {
+    /// The target is not a URL the relay can build (answer 400).
+    Malformed,
+    /// The target reaches, or could be re-read as reaching, the control surface (answer 403).
+    Forbidden,
 }
 
-/// The path's segments as a lenient server might route them: percent-decoded until stable,
-/// `\` read as `/`, lowercased, `;params` dropped, empty and `.` segments skipped, `..` applied.
-/// `None` when decoding does not settle (layered encodings are never trusted).
-fn normalized_path_segments(path: &str) -> Option<Vec<String>> {
-    let mut decoded = path.to_string();
-    let mut settled = false;
-    for _ in 0..4 {
-        let next = percent_decode_once(&decoded);
-        if next == decoded {
-            settled = true;
-            break;
-        }
-        decoded = next;
+/// The exact URL the relay sends for `method path_and_query`, and whether the answer is reshaped
+/// as a pool status. The relay injects the remote token, so any local caller would otherwise drive
+/// the remote pool's control surface.
+///
+/// The check runs on the URL that is sent, never on a second reading of the raw target:
+/// - a target with a `.`/`..` segment, `\`, or an encoded `.`/`/`/`\` (`%2e`, `%2f`, `%5c`) —
+///   anything a URL parser or the remote could re-resolve — is refused outright
+///   (`teamproxy_core::byok::has_unsafe_segments`, the BYOK path rule);
+/// - on the built URL's path, only the read-only `GET /teamproxy/status`, `GET /teamproxy/hud`
+///   and `GET /<pool>/status`, spelled exactly, pass on the `/teamproxy/*` / `/team<pool>/*`
+///   surface.
+fn relay_outbound_url(
+    target_base: &str,
+    method: &Method,
+    path_and_query: &str,
+) -> std::result::Result<(Url, bool), RelayRefusal> {
+    if has_unsafe_segments(path_and_query) {
+        return Err(RelayRefusal::Forbidden);
     }
-    if !settled {
-        return None;
-    }
-    let mut segments: Vec<String> = Vec::new();
-    for raw in decoded.replace('\\', "/").to_ascii_lowercase().split('/') {
-        let seg = raw.split(';').next().unwrap_or("").trim();
-        match seg {
-            "" | "." => {}
-            ".." => {
-                segments.pop();
-            }
-            other => segments.push(other.to_string()),
-        }
-    }
-    Some(segments)
-}
-
-/// Whether the relay may forward `method path_and_query`. The relay injects the remote token, so
-/// any local caller (a browser page included) would otherwise drive the remote pool's control
-/// surface: only the read-only `GET /teamproxy/status`, `GET /teamproxy/hud` and
-/// `GET /<pool>/status`, spelled exactly, pass; every other `/teamproxy/*` / `/team<pool>/*`
-/// target (however encoded) is refused.
-fn relay_target_allowed(method: &Method, path_and_query: &str) -> bool {
-    let path_only = path_and_query.split('?').next().unwrap_or("");
-    let Some(segments) = normalized_path_segments(path_only) else {
-        return false;
+    let translate_status = *method == Method::GET && is_local_pool_status_path(path_and_query);
+    let effective = if translate_status {
+        "/teamproxy/status"
+    } else {
+        path_and_query
     };
-    let is_control = segments
-        .first()
-        .is_some_and(|first| CONTROL_SEGMENTS.contains(&first.as_str()));
-    if !is_control {
-        return true;
+    let url = Url::parse(&format!("{target_base}{effective}")).map_err(|_| RelayRefusal::Malformed)?;
+    let sent_path = url.path();
+    // Decoded and slash-collapsed, so `/%74eamproxy/…` or `//teamproxy/…` still reads as control.
+    let decoded = canonical_byok_pathname(sent_path).ok_or(RelayRefusal::Forbidden)?;
+    let is_control = decoded
+        .split('/')
+        .find(|s| !s.is_empty())
+        .is_some_and(|first| CONTROL_SEGMENTS.iter().any(|c| c.eq_ignore_ascii_case(first)));
+    let allowed = !is_control
+        || (*method == Method::GET && matches!(sent_path, "/teamproxy/status" | "/teamproxy/hud"));
+    if !allowed {
+        return Err(RelayRefusal::Forbidden);
     }
-    *method == Method::GET
-        && (path_only == "/teamproxy/status"
-            || path_only == "/teamproxy/hud"
-            || LOCAL_POOL_STATUS_PATHS.contains(&path_only))
+    Ok((url, translate_status))
 }
 
 /// Read a response body into memory, at most `limit` bytes, with `idle` as the longest silence.
@@ -981,22 +990,21 @@ async fn relay_one(
         .uri()
         .path_and_query()
         .map(|pq| pq.as_str())
-        .unwrap_or("/")
-        .to_string();
-    if !relay_target_allowed(&method, &path_and_query) {
-        return relay_error(
-            StatusCode::FORBIDDEN,
-            "Control endpoints are not relayed to the remote pool.",
-        );
-    }
-    let translate_status = method == Method::GET && is_local_pool_status_path(&path_and_query);
-    let effective_path = if translate_status {
-        "/teamproxy/status"
-    } else {
-        path_and_query.as_str()
+        .unwrap_or("/");
+    // The URL checked is the URL sent: no later parse can re-resolve it onto another path.
+    let (url, translate_status) = match relay_outbound_url(target_base, &method, path_and_query) {
+        Ok(out) => out,
+        Err(RelayRefusal::Forbidden) => {
+            return relay_error(
+                StatusCode::FORBIDDEN,
+                "Control endpoints are not relayed to the remote pool.",
+            )
+        }
+        Err(RelayRefusal::Malformed) => {
+            return relay_error(StatusCode::BAD_REQUEST, "Request target is not a valid path.")
+        }
     };
-    let url = format!("{target_base}{effective_path}");
-    let mut outbound = client.request(method, &url);
+    let mut outbound = client.request(method, url);
     // The client's own credentials are dropped (the remote pool injects its account's), and
     // `accept-encoding` is left to reqwest: it then negotiates only codecs it decodes itself, so
     // the relayed body is always identity (a client-requested `zstd` would otherwise arrive
@@ -1262,30 +1270,57 @@ mod tests {
         assert_eq!(presented_keys(&hm(&[("x-api-key", b"\xffbin")]))[0], None);
     }
 
+    /// The audit's bypass shapes (atpssco-9u7awp H1): `%2f` + `..` that a decoding check reads as
+    /// a plain path while the URL parser resolves only the raw `..` onto the control surface.
+    const ENCODED_SLASH_DOT_DOT_BYPASSES: &[(Method, &str)] = &[
+        (Method::POST, "/teamproxy/a%2f..%2f..%2f..%2fv1/../reload"),
+        (Method::POST, "/teamproxy/accounts/1/a%2f..%2f..%2f..%2f..%2fv1/../use"),
+        (Method::GET, "/teamproxy/byok/x%2f..%2f..%2f..%2fv1/../status"),
+        (Method::POST, "/teamclaude/x%2f..%2f..%2fv1/../reload"),
+    ];
+
+    fn sent(method: &Method, path: &str) -> std::result::Result<(String, bool), RelayRefusal> {
+        relay_outbound_url("https://h.ts.net:8456", method, path).map(|(url, t)| (url.to_string(), t))
+    }
+
     #[test]
     fn relay_target_allows_only_exact_read_only_status_paths_on_the_control_surface() {
-        for path in [
-            "/teamproxy/status",
-            "/teamproxy/status?x=1",
-            "/teamproxy/hud",
-            "/teamclaude/status",
-            "/teamcodex/status",
-            "/teamagy/status",
-            "/teamgrok/status",
-            "/teambuild/status",
-            "/teamcursor/status",
-            "/teamgateway/status",
+        for (path, expect) in [
+            ("/teamproxy/status", "/teamproxy/status"),
+            ("/teamproxy/status?x=1", "/teamproxy/status?x=1"),
+            ("/teamproxy/hud", "/teamproxy/hud"),
+            ("/teamclaude/status", "/teamproxy/status"),
+            ("/teamcodex/status", "/teamproxy/status"),
+            ("/teamagy/status", "/teamproxy/status"),
+            ("/teamgrok/status", "/teamproxy/status"),
+            ("/teambuild/status", "/teamproxy/status"),
+            ("/teamcursor/status", "/teamproxy/status"),
+            ("/teamgateway/status", "/teamproxy/status"),
             // Not the control surface: inference and BYOK traffic.
-            "/v1/messages?beta=true",
-            "/byok/v1/models",
-            "/v1internal:streamGenerateContent?alt=sse",
-            "/backend-api/codex/responses",
-            "/",
+            ("/v1/messages?beta=true", "/v1/messages?beta=true"),
+            ("/byok/v1/models", "/byok/v1/models"),
+            ("/v1internal:streamGenerateContent?alt=sse", "/v1internal:streamGenerateContent?alt=sse"),
+            ("/backend-api/codex/responses", "/backend-api/codex/responses"),
+            ("/", "/"),
         ] {
-            assert!(relay_target_allowed(&Method::GET, path), "GET {path}");
+            let (url, _) = sent(&Method::GET, path).unwrap_or_else(|e| panic!("GET {path}: {e:?}"));
+            assert_eq!(url, format!("https://h.ts.net:8456{expect}"), "GET {path}");
         }
-        assert!(relay_target_allowed(&Method::POST, "/v1/messages"));
+        assert!(sent(&Method::GET, "/teamgrok/status").unwrap().1, "reshaped as pool status");
+        assert!(!sent(&Method::GET, "/teamproxy/status").unwrap().1);
+        assert!(sent(&Method::POST, "/v1/messages").is_ok());
+        for (method, path) in ENCODED_SLASH_DOT_DOT_BYPASSES {
+            assert_eq!(sent(method, path), Err(RelayRefusal::Forbidden), "{method} {path}");
+        }
         for (method, path) in [
+            // Any encoded separator / dot, or a dot segment, is refused even off the control surface.
+            (Method::POST, "/v1/a%2fb"),
+            (Method::POST, "/v1/a%2Fb"),
+            (Method::POST, "/v1/a%5cb"),
+            (Method::POST, "/v1/%2e/messages"),
+            (Method::POST, "/v1/./messages"),
+            (Method::POST, "/v1/x/../messages"),
+            (Method::POST, "/v1\\messages"),
             (Method::POST, "/teamproxy/status"),
             (Method::HEAD, "/teamproxy/status"),
             (Method::POST, "/teamclaude/status"),
@@ -1314,10 +1349,10 @@ mod tests {
             (Method::GET, "/teamproxy\\byok\\status"),
             (Method::GET, "/teamproxy//status"),
             (Method::GET, "/teamproxy/status/"),
-            // Encoding that never settles is refused outright.
+            // Layered encodings are refused outright.
             (Method::GET, "/%2525252574eamproxy/status"),
         ] {
-            assert!(!relay_target_allowed(&method, path), "{method} {path}");
+            assert_eq!(sent(&method, path), Err(RelayRefusal::Forbidden), "{method} {path}");
         }
     }
 
@@ -1429,6 +1464,57 @@ mod tests {
         assert_eq!(heads.len(), 4, "{heads:?}");
         assert!(heads[2].starts_with("GET /teamproxy/status "), "{}", heads[2]);
         let _ = shut.send(true);
+    }
+
+    #[tokio::test]
+    async fn relay_refuses_encoded_slash_dot_dot_control_bypasses_before_upstream() {
+        let up = upstream(OK_JSON.to_vec(), Duration::ZERO).await;
+        let (port, shut) = relay(&up.base, RelayTimeouts::default()).await;
+        for (method, path) in ENCODED_SLASH_DOT_DOT_BYPASSES {
+            let resp = raw(
+                port,
+                &format!(
+                    "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                ),
+            )
+            .await;
+            assert!(resp.starts_with("HTTP/1.1 403"), "{method} {path} -> {resp}");
+            assert!(resp.contains("permission_error"), "{resp}");
+        }
+        assert!(up.heads.lock().unwrap().is_empty(), "a bypass reached the remote pool");
+        let _ = shut.send(true);
+    }
+
+    #[test]
+    fn relay_header_bound_covers_the_remote_continuity_wait() {
+        // Defaults: the remote may wait 15 min for an exhausted pool before its head, then one
+        // upstream answer — the relay must not cut that off at 5 min.
+        let d = RelayTimeouts::default();
+        assert!(d.response_headers >= Duration::from_millis(DEFAULT_CONTINUITY_MAX_WAIT_MS));
+        assert!(d.response_headers >= Duration::from_secs(15 * 60));
+        assert_eq!(
+            d.response_headers,
+            Duration::from_millis(DEFAULT_CONTINUITY_MAX_WAIT_MS + DEFAULT_UPSTREAM_RESPONSE_TIMEOUT_MS)
+                + RELAY_CONNECT_TIMEOUT
+        );
+        assert_eq!(d.request_body, Duration::from_secs(30));
+        assert_eq!(d.stream_idle, Duration::from_secs(300));
+
+        // The same config keys the server reads move the bound.
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Codex);
+        cfg.continuity_max_wait_ms = Some(60_000);
+        cfg.upstream_response_timeout_ms = Some(600_000);
+        cfg.stream_idle_timeout_ms = Some(120_000);
+        let t = RelayTimeouts::from_config(&cfg);
+        assert_eq!(t.response_headers, Duration::from_millis(660_000) + RELAY_CONNECT_TIMEOUT);
+        assert_eq!(t.stream_idle, Duration::from_millis(120_000));
+        // Continuity off: one upstream answer (+ connect); non-positive response bound = default.
+        cfg.continuity_max_wait_ms = Some(0);
+        cfg.upstream_response_timeout_ms = Some(0);
+        assert_eq!(
+            RelayTimeouts::from_config(&cfg).response_headers,
+            Duration::from_millis(DEFAULT_UPSTREAM_RESPONSE_TIMEOUT_MS) + RELAY_CONNECT_TIMEOUT
+        );
     }
 
     #[tokio::test]

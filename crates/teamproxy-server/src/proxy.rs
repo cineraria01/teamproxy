@@ -514,6 +514,8 @@ struct TokenPersister {
     shared: std::sync::Weak<ServerShared>,
     /// Serializes this server's saves so an older refresh never lands after a newer one.
     persist_lock: Arc<tokio::sync::Mutex<()>>,
+    /// The newest refresh event scheduled per account (see [`TokenPersister::pending_write`]).
+    latest: Arc<Mutex<HashMap<u64, TokenRefreshEvent>>>,
     pending: Arc<AtomicUsize>,
     shut_rx: watch::Receiver<bool>,
     runtime: tokio::runtime::Handle,
@@ -531,6 +533,10 @@ impl TokenPersister {
     /// Called synchronously from the refresh hook; counts the save as pending before it is spawned
     /// so `ProxyHandle::shutdown` cannot miss it.
     fn schedule(&self, event: TokenRefreshEvent) {
+        self.latest
+            .lock()
+            .unwrap()
+            .insert(event.account_id, event.clone());
         self.pending.fetch_add(1, Ordering::AcqRel);
         let pending = PendingSave(self.pending.clone());
         let this = self.clone();
@@ -564,23 +570,44 @@ impl TokenPersister {
         }
     }
 
+    /// What this event's save still has to write, decided under the save lock.
+    ///
+    /// - The account still holds the event's tokens: write them.
+    /// - A newer refresh of ours replaced them while this save waited: never write the superseded
+    ///   tokens — write the tokens the account holds now (the newest scheduled event's), on this
+    ///   event's CAS base. The disk still holds this event's previous credential, which the newer
+    ///   event's own base (our now-superseded tokens) would never match: skipping here would
+    ///   break the rotation chain and leave the newer save conflicting with a spent credential.
+    /// - Anything else replaced them (an import, a disk adoption) or the account is gone:
+    ///   nothing of ours is left to save.
+    fn pending_write(&self, event: &TokenRefreshEvent) -> Option<TokenRefreshEvent> {
+        let Some(shared) = self.shared.upgrade() else {
+            return Some(event.clone());
+        };
+        let holds = |access: &str, refresh: Option<&str>| {
+            shared
+                .account_manager
+                .still_holds_tokens(event.account_id, access, refresh)
+        };
+        if holds(&event.new_tokens.access_token, event.new_tokens.refresh_token.as_deref()) {
+            return Some(event.clone());
+        }
+        let latest = self.latest.lock().unwrap().get(&event.account_id).cloned()?;
+        holds(&latest.new_tokens.access_token, latest.new_tokens.refresh_token.as_deref()).then(|| {
+            TokenRefreshEvent {
+                new_tokens: latest.new_tokens,
+                ..event.clone()
+            }
+        })
+    }
+
     async fn save_once(&self, event: &TokenRefreshEvent) -> Result<()> {
         let _order = self.persist_lock.lock().await;
-        // Checked under the save lock: while this save waited, a newer refresh or an import may
-        // have replaced the credential (its own save carries the newer tokens) or the account was
-        // removed — writing ours now would only land an older token after the newer one.
-        let still_ours = self.shared.upgrade().is_none_or(|s| {
-            s.account_manager.still_holds_tokens(
-                event.account_id,
-                &event.new_tokens.access_token,
-                event.new_tokens.refresh_token.as_deref(),
-            )
-        });
-        if !still_ours {
+        let Some(ev) = self.pending_write(event) else {
             return Ok(());
-        }
+        };
         let path = self.config_path.clone();
-        let ev = event.clone();
+        let written_access = ev.new_tokens.access_token.clone();
         let outcome = tokio::task::spawn_blocking(move || {
             persist_refreshed_tokens(
                 &path,
@@ -596,11 +623,19 @@ impl TokenPersister {
         let Some(PersistedTokens { account: disk, conflict }) = outcome else {
             return Ok(());
         };
+        // A conflict whose disk value already is our token: an earlier save carried it there.
+        let already_on_disk = conflict && disk.access_token.as_deref() == Some(written_access.as_str());
         info!(
-            "[{}] Saved the refreshed token for account \"{}\" to disk{}",
+            "[{}] {} for account \"{}\"",
             self.pool.display_title(),
-            event.name,
-            if conflict { " (a newer disk credential was kept)" } else { "" }
+            if already_on_disk {
+                "Refreshed token already on disk"
+            } else if conflict {
+                "Kept the newer disk credential instead of the refreshed token"
+            } else {
+                "Saved the refreshed token to disk"
+            },
+            event.name
         );
         let Some(shared) = self.shared.upgrade() else {
             return Ok(());
@@ -1057,6 +1092,7 @@ pub async fn start_proxy_server(
             config_path: cfg_path.clone(),
             shared: Arc::downgrade(&shared),
             persist_lock: Arc::new(tokio::sync::Mutex::new(())),
+            latest: Arc::new(Mutex::new(HashMap::new())),
             pending: token_saves_pending.clone(),
             shut_rx: shut_rx.clone(),
             runtime: tokio::runtime::Handle::current(),
@@ -2053,6 +2089,18 @@ async fn handle_teamclaude_control(
 
 // ── Control plane: `/teamproxy/*` (local, GUI & remote) ──────────────────
 
+/// The one rule for a BYOK key in a `/teamproxy/byok/*` answer (status, enable, rotate): the
+/// plaintext goes to the local operator only. A Tailscale-served caller gets `null` (the answer's
+/// `hasKey` / `hasSharedKey` says whether one exists) — it may manage BYOK remotely, but a key
+/// never travels over the remote surface. An empty key is `null` for everyone.
+fn byok_key_for_caller(key: &str, is_remote_serve: bool) -> Value {
+    if is_remote_serve || key.is_empty() {
+        Value::Null
+    } else {
+        Value::String(key.to_string())
+    }
+}
+
 async fn handle_teamproxy_control(
     req: Request<Incoming>,
     method: Method,
@@ -2112,8 +2160,6 @@ async fn handle_teamproxy_control(
             .as_ref()
             .and_then(|b| b.api_key.clone())
             .unwrap_or_default();
-        // Plaintext keys are shown to the local operator only; a remote caller learns whether
-        // they exist (`hasKey` / `hasSharedKey`), never their value.
         return json_response(
             StatusCode::OK,
             json!({
@@ -2122,18 +2168,13 @@ async fn handle_teamproxy_control(
                 "prefix": byok_norm.prefix,
                 "baseUrl": format_byok_base_url(port, &byok_norm.prefix),
                 "hasKey": !stored_key.is_empty() || !byok_norm.api_key.is_empty(),
-                "apiKey": if !is_remote_serve && byok_norm.enabled && !byok_norm.api_key.is_empty() {
-                    Value::String(byok_norm.api_key.clone())
-                } else {
-                    Value::Null
-                },
+                "apiKey": byok_key_for_caller(
+                    if byok_norm.enabled { &byok_norm.api_key } else { "" },
+                    is_remote_serve,
+                ),
                 "sharedEnabled": byok_norm.shared_enabled,
                 "hasSharedKey": !byok_norm.shared_api_key.is_empty(),
-                "sharedApiKey": if !is_remote_serve && !byok_norm.shared_api_key.is_empty() {
-                    Value::String(byok_norm.shared_api_key.clone())
-                } else {
-                    Value::Null
-                },
+                "sharedApiKey": byok_key_for_caller(&byok_norm.shared_api_key, is_remote_serve),
                 "basicAuthEnabled": byok_norm.basic_auth_enabled,
                 "username": if byok_norm.basic_auth_enabled { byok_norm.username.as_str() } else { "" },
                 "allowLocalWithoutKey": byok_norm.allow_local_without_key,
@@ -2161,11 +2202,10 @@ async fn handle_teamproxy_control(
                 "enabled": shared_cfg.enabled,
                 "sharedEnabled": shared_cfg.enabled,
                 "hasSharedKey": shared_cfg.has_valid_key(),
-                "apiKey": if shared_cfg.has_valid_key() {
-                    Value::String(shared_cfg.api_key.clone())
-                } else {
-                    Value::Null
-                },
+                "apiKey": byok_key_for_caller(
+                    if shared_cfg.has_valid_key() { &shared_cfg.api_key } else { "" },
+                    is_remote_serve,
+                ),
                 "basicAuthEnabled": shared_cfg.has_basic_auth(),
                 "username": if shared_cfg.has_basic_auth() { shared_cfg.username.as_str() } else { "" },
                 "prefix": norm_prefix,
@@ -2203,7 +2243,7 @@ async fn handle_teamproxy_control(
                     StatusCode::OK,
                     json!({
                         "ok": true,
-                        "apiKey": updated.api_key,
+                        "apiKey": byok_key_for_caller(&updated.api_key, is_remote_serve),
                         "sharedEnabled": updated.enabled,
                         "hasSharedKey": updated.has_valid_key(),
                         "basicAuthEnabled": updated.has_basic_auth(),
@@ -2360,7 +2400,8 @@ async fn handle_teamproxy_control(
                         "ok": true,
                         "enabled": enabled_res.enabled,
                         "generated": enabled_res.generated,
-                        "apiKey": enabled_res.api_key,
+                        "hasKey": !enabled_res.api_key.is_empty(),
+                        "apiKey": byok_key_for_caller(&enabled_res.api_key, is_remote_serve),
                         "prefix": enabled_res.prefix,
                         "baseUrl": enabled_res.base_url,
                         "allowLocalWithoutKey": enabled_res.allow_local_without_key,
@@ -2405,7 +2446,11 @@ async fn handle_teamproxy_control(
                 shared.install_config(updated_cfg);
                 return json_response(
                     StatusCode::OK,
-                    json!({ "ok": true, "apiKey": fresh_key }),
+                    json!({
+                        "ok": true,
+                        "hasKey": !fresh_key.is_empty(),
+                        "apiKey": byok_key_for_caller(&fresh_key, is_remote_serve),
+                    }),
                 );
             }
             Err(e) => {
@@ -2578,13 +2623,8 @@ async fn handle_teamproxy_control(
 
 // ── Untouched raw relay (`/v1/oauth/token`) ──────────────────────────────
 
-/// The credential of a `Bearer` authorization value (scheme matched case-insensitively,
-/// surrounding whitespace ignored); `None` for any other scheme or an empty token.
-fn bearer_credential(value: &str) -> Option<&str> {
-    let (scheme, token) = value.trim().split_once(' ')?;
-    let token = token.trim();
-    (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
-}
+/// The one `Bearer` rule shared with BYOK auth and `remote::presented_keys`.
+use teamproxy_core::byok::bearer_credential;
 
 async fn relay_raw(
     shared: &ServerShared,
@@ -5017,6 +5057,8 @@ mod tests {
         assert_eq!(bearer_credential("Bearer abc"), Some("abc"));
         assert_eq!(bearer_credential("bearer abc"), Some("abc"));
         assert_eq!(bearer_credential("BEARER  abc "), Some("abc"));
+        assert_eq!(bearer_credential("Bearer\tabc"), Some("abc"));
+        assert_eq!(bearer_credential(" bearer\t abc"), Some("abc"));
         assert_eq!(bearer_credential("Basic abc"), None);
         assert_eq!(bearer_credential("Bearer"), None);
         assert_eq!(bearer_credential("Bearer   "), None);

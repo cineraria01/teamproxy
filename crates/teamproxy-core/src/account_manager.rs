@@ -464,6 +464,10 @@ struct ManagerState {
     accounts: Vec<LiveAccount>,
     current_index: usize,
     serving_account_id: Option<u64>,
+    /// Single-active-account: the current pick when the busy serving period began. The serving
+    /// account may differ from it (a one-off retry or model bypass); the current pick moving
+    /// away from it is a switch that drains the serving account.
+    serving_home: Option<u64>,
     single_active_account: bool,
     manual_account_id: Option<u64>,
     switch_threshold: f64,
@@ -706,6 +710,7 @@ impl AccountManager {
                 accounts,
                 current_index: 0,
                 serving_account_id: None,
+                serving_home: None,
                 single_active_account: provider == PoolKind::Codex,
                 manual_account_id: None,
                 switch_threshold,
@@ -2229,12 +2234,13 @@ impl AccountManager {
     }
 
     fn reset_credit_flight(&self, account_id: u64) -> Arc<ResetCreditFlight> {
-        self.reset_credit_flights
-            .lock()
-            .unwrap()
-            .entry(account_id)
-            .or_default()
-            .clone()
+        // Same lock order and removal rule as `refresh_lock`.
+        let st = self.lock_state();
+        let mut map = self.reset_credit_flights.lock().unwrap();
+        if st.account_by_id(account_id).is_none() {
+            return map.get(&account_id).cloned().unwrap_or_default();
+        }
+        map.entry(account_id).or_default().clone()
     }
 
     fn reset_credit_in_flight(&self, account_id: u64) -> bool {
@@ -2428,10 +2434,19 @@ impl AccountManager {
 
     /// The per-account refresh single-flight lock (created on first use).
     fn refresh_lock(&self, account_id: u64) -> Arc<tokio::sync::Mutex<()>> {
-        self.refresh_locks
-            .lock()
-            .unwrap()
-            .entry(account_id)
+        // The state lock is held across the map update so a removal (which drops the entry
+        // after its state lock) can never be followed by a late re-insert. Lock order: state,
+        // then map; nothing takes them the other way round.
+        let st = self.lock_state();
+        let mut map = self.refresh_locks.lock().unwrap();
+        if st.account_by_id(account_id).is_none() {
+            // Removed (or never existed): an unregistered lock, nothing left behind.
+            return map
+                .get(&account_id)
+                .cloned()
+                .unwrap_or_else(|| Arc::new(tokio::sync::Mutex::new(())));
+        }
+        map.entry(account_id)
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
             .clone()
     }
@@ -3100,11 +3115,20 @@ impl AccountManager {
         let mut st = self.lock_state();
         let now = now_ms();
         // The same identity rule as every other config ⇄ live match (disk sync, persistence):
-        // uuid when both sides know one, otherwise the name.
+        // uuid when both sides know one, otherwise the name. An exact uuid match is looked for
+        // first, so a uuid-less account listed earlier under the same name cannot take it.
         let find = |accounts: &[LiveAccount], uuid: Option<&str>, name: &str| {
-            accounts.iter().position(|a| {
-                same_account_identity(a.account_uuid.as_deref(), &a.name, uuid, name)
-            })
+            uuid.filter(|u| !u.is_empty())
+                .and_then(|u| {
+                    accounts
+                        .iter()
+                        .position(|a| a.account_uuid.as_deref() == Some(u))
+                })
+                .or_else(|| {
+                    accounts.iter().position(|a| {
+                        same_account_identity(a.account_uuid.as_deref(), &a.name, uuid, name)
+                    })
+                })
         };
         for s in &snap.accounts {
             let Some(pos) = find(&st.accounts, s.account_uuid.as_deref(), &s.name) else {
@@ -4350,57 +4374,65 @@ impl ManagerState {
         }
     }
 
-    /// Single-active-account (Codex) target for one request — the account the pool should be
-    /// serving now, decided BEFORE looking at the busy serving account: the manual pick, else
-    /// the current pick (re-evaluated every `reeval_interval_ms`), else the best available one.
-    /// The current pick moves only on a manual pick, a re-evaluation, or a current account that
-    /// can no longer serve; a model-only bypass (`keep_current_sticky`) leaves it in place.
+    /// Single-active-account (Codex): settle the POOL's current pick and return it. It moves
+    /// only for a real switch — a manual pick, a re-evaluation to a strictly better account
+    /// (every `reeval_interval_ms`), or a current account that can no longer serve the pool.
+    /// Per-request reasons — this request's `exclude` (a retry), or a model the current account
+    /// does not serve (`keep_current_sticky`) — never move it; those requests get a one-off
+    /// account from [`Self::single_active_target`].
+    fn single_active_settle_current(&mut self, model: Option<&str>, now: i64) -> Option<u64> {
+        if let Some(mid) = self.manual_now(now) {
+            return Some(mid);
+        }
+        let cid = self.accounts.get(self.current_index).map(|a| a.id)?;
+        if self.is_available_by_id(cid, model, now) {
+            if self.reeval_interval_ms > 0 && now - self.last_eval_at >= self.reeval_interval_ms {
+                self.last_eval_at = now;
+                // Pool-level, so `exclude` plays no part. Switch only to a strictly better
+                // account (as `reprioritize`): every switch costs a drain pause here, so a tie
+                // never moves the pool.
+                if let Some(bid) = self.select_best(None, model, now) {
+                    let strictly_better = bid != cid
+                        && match (self.account_by_id(bid), self.account_by_id(cid)) {
+                            (Some(b), Some(c)) => {
+                                self.selection_compare(b, c, model, now)
+                                    == std::cmp::Ordering::Less
+                            }
+                            _ => false,
+                        };
+                    if strictly_better {
+                        self.current_index = self.index_of_id(bid)?;
+                        return Some(bid);
+                    }
+                }
+            }
+            return Some(cid);
+        }
+        if self.keep_current_sticky(cid, model, now) {
+            return Some(cid);
+        }
+        let best = self.select_best(None, model, now)?;
+        self.current_index = self.index_of_id(best)?;
+        self.last_eval_at = now;
+        Some(best)
+    }
+
+    /// Single-active-account: the account a request goes to when no account is busy — the
+    /// current pick, or, when this request excludes it (a retry) or needs a model it does not
+    /// serve, a one-off pick that leaves the current pick in place.
     fn single_active_target(
         &mut self,
         exclude: Option<&HashSet<u64>>,
         model: Option<&str>,
         now: i64,
     ) -> Option<u64> {
-        let excluded = |id: u64| exclude.is_some_and(|e| e.contains(&id));
-        if let Some(mid) = self.manual_now(now) {
-            if !excluded(mid) && self.is_available_by_id(mid, model, now) {
-                return Some(mid);
-            }
-            return self.select_best(exclude, model, now);
-        }
-        let cur_id = self.accounts.get(self.current_index).map(|a| a.id);
-        if let Some(cid) = cur_id.filter(|&cid| !excluded(cid)) {
-            if self.is_available_by_id(cid, model, now) {
-                if self.reeval_interval_ms > 0 && now - self.last_eval_at >= self.reeval_interval_ms
-                {
-                    self.last_eval_at = now;
-                    // Switch only to a strictly better account (as `reprioritize`): every
-                    // switch costs a drain pause here, so a tie never moves the pool.
-                    if let Some(bid) = self.select_best(None, model, now) {
-                        let strictly_better = bid != cid
-                            && match (self.account_by_id(bid), self.account_by_id(cid)) {
-                                (Some(b), Some(c)) => {
-                                    self.selection_compare(b, c, model, now)
-                                        == std::cmp::Ordering::Less
-                                }
-                                _ => false,
-                            };
-                        if strictly_better {
-                            self.current_index = self.index_of_id(bid)?;
-                            return Some(bid);
-                        }
-                    }
-                }
+        if let Some(cid) = self.single_active_settle_current(model, now) {
+            if !exclude.is_some_and(|e| e.contains(&cid)) && self.is_available_by_id(cid, model, now)
+            {
                 return Some(cid);
             }
-            if self.keep_current_sticky(cid, model, now) {
-                return self.select_best(exclude, model, now);
-            }
         }
-        let best = self.select_best(exclude, model, now)?;
-        self.current_index = self.index_of_id(best)?;
-        self.last_eval_at = now;
-        Some(best)
+        self.select_best(exclude, model, now)
     }
 
     /// Single-active-account: the serving account still has requests in flight.
@@ -4409,9 +4441,18 @@ impl ManagerState {
             .filter(|&sid| self.account_by_id(sid).is_some_and(|a| a.inflight > 0))
     }
 
-    /// Single-active-account: a request that found no slot may wait because the pool is
-    /// switching — a removed serving account is still draining, or the busy serving account
-    /// is not the account this request should go to (it is served once that one drains).
+    /// Single-active-account: the pool's current pick moved away from the pick the busy
+    /// serving period started under (manual pick, re-evaluation, unusable current). The busy
+    /// account takes no more requests then — it drains, and the pool continues on the new pick.
+    fn single_active_switching(&self) -> bool {
+        self.serving_busy_id().is_some()
+            && self.accounts.get(self.current_index).map(|a| a.id) != self.serving_home
+    }
+
+    /// Single-active-account: a request that found no slot may wait — a removed serving
+    /// account is still draining, or the busy account cannot take this request (a switch is
+    /// draining, it is excluded, it does not serve the model, or it is full) and some account
+    /// can once it drains.
     fn single_active_switch_pending(
         &mut self,
         exclude: Option<&HashSet<u64>>,
@@ -4424,11 +4465,22 @@ impl ManagerState {
         if self.draining_serving.is_some_and(|(_, n)| n > 0) {
             return true;
         }
-        let Some(sid) = self.serving_busy_id() else {
+        if self.serving_busy_id().is_none() {
             return false;
-        };
-        self.single_active_target(exclude, model, now)
-            .is_some_and(|target| target != sid)
+        }
+        self.single_active_target(exclude, model, now).is_some()
+    }
+
+    /// Single-active-account: reserve a slot on `id`. An idle pool starts a new serving period
+    /// under the current pick; a busy one is joined.
+    fn single_active_serve(&mut self, id: u64) -> Option<AcquiredAccount> {
+        let idx = self.index_of_id(id)?;
+        if self.serving_busy_id().is_none() {
+            self.serving_account_id = Some(id);
+            self.serving_home = self.accounts.get(self.current_index).map(|a| a.id);
+        }
+        self.accounts[idx].inflight += 1;
+        Some(AcquiredAccount::from(&self.accounts[idx]))
     }
 
     fn any_capped(&mut self, exclude: Option<&HashSet<u64>>, model: Option<&str>, now: i64) -> bool {
@@ -4453,42 +4505,37 @@ impl ManagerState {
         now: i64,
     ) -> Option<AcquiredAccount> {
         if self.single_active_account {
+            // One account serves at a time (Codex sequential routing, dd2445e): while an account
+            // is busy a request joins it or waits for it to drain — a failover retry or a
+            // model bypass never starts a second account alongside it. A real switch of the
+            // current pick (manual, re-evaluation, unusable) stops new requests from joining
+            // the busy account, so it drains even under steady load instead of starving the
+            // switch. Queued requests: see `single_active_switch_pending`.
             if self.draining_serving.is_some_and(|(_, n)| n > 0) {
                 return None;
             }
-            // Decide where this request should go first; only then look at the busy serving
-            // account. Handing it more requests whenever it is busy would starve every switch
-            // (manual pick, re-evaluation) under steady load, since it would never drain.
-            let chosen_id = match preferred_uuid {
-                Some(uuid) => self
-                    .accounts
+            let chosen_id = if let Some(uuid) = preferred_uuid {
+                self.accounts
                     .iter()
                     .find(|a| a.account_uuid.as_deref() == Some(uuid))
-                    .map(|a| a.id),
-                None => self.single_active_target(exclude, model, now),
-            }?;
-            if self.serving_busy_id().is_some_and(|sid| sid != chosen_id) {
-                // Queued (see `single_active_switch_pending`): served once the old one drains.
-                return None;
-            }
-
-            if !self.is_available_by_id(chosen_id, model, now)
+                    .map(|a| a.id)?
+            } else if let Some(sid) = self.serving_busy_id() {
+                self.single_active_settle_current(model, now);
+                if self.single_active_switching() {
+                    return None;
+                }
+                sid
+            } else {
+                self.single_active_target(exclude, model, now)?
+            };
+            if self.serving_busy_id().is_some_and(|sid| sid != chosen_id)
+                || !self.is_available_by_id(chosen_id, model, now)
                 || exclude.is_some_and(|e| e.contains(&chosen_id))
                 || !self.has_capacity_by_id(chosen_id)
             {
                 return None;
             }
-            if let Some(uuid) = preferred_uuid {
-                if self.account_by_id(chosen_id)?.account_uuid.as_deref() != Some(uuid) {
-                    return None;
-                }
-            }
-            // The current pick was already settled by `single_active_target` (a model-only
-            // bypass or a preferred-uuid request does not move it).
-            let idx = self.index_of_id(chosen_id)?;
-            self.serving_account_id = Some(chosen_id);
-            self.accounts[idx].inflight += 1;
-            return Some(AcquiredAccount::from(&self.accounts[idx]));
+            return self.single_active_serve(chosen_id);
         }
 
         if let Some(uuid) = preferred_uuid {
@@ -6884,6 +6931,141 @@ mod tests {
             am.reset_credit_flights.lock().unwrap().keys().copied().collect();
         assert_eq!(locks, HashSet::from([ids[2]]));
         assert_eq!(flights, HashSet::from([ids[2]]));
+    }
+
+    // ---- audit atpssco-9u7awp: M3, M4, lows 13 / 17 / 18 ----------------------------------
+
+    #[tokio::test]
+    async fn codex_retry_excluding_the_busy_account_waits_and_keeps_the_pool() {
+        let am = codex_pool();
+        let held = am.acquire_account(None, 0, None, None, None).await.unwrap();
+        assert_eq!(held.name, "a");
+        let ex = HashSet::from([held.id]);
+        // The retry does not start a second account next to the busy one, and does not move
+        // the pool either: ordinary requests keep joining `a`.
+        assert!(am.acquire_account(Some(&ex), 0, None, None, None).await.is_none());
+        assert_eq!(am.state.lock().unwrap().current_index, 0);
+        let joined = am.acquire_account(None, 0, None, None, None).await.unwrap();
+        assert_eq!(joined.name, "a");
+        // Queued, the retry is served on `b` once `a` drains — as a one-off.
+        let am2 = am.clone();
+        let ex2 = ex.clone();
+        let retry =
+            tokio::spawn(async move { am2.acquire_account(Some(&ex2), 5_000, None, None, None).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        am.release_account(held.id);
+        am.release_account(joined.id);
+        let served = retry.await.unwrap().expect("served after the drain");
+        assert_eq!(served.name, "b");
+        assert_eq!(am.state.lock().unwrap().current_index, 0, "the pool stays on a");
+        am.release_account(served.id);
+        let next = am.acquire_account(None, 0, None, None, None).await.unwrap();
+        assert_eq!(next.name, "a");
+    }
+
+    #[tokio::test]
+    async fn codex_busy_model_bypass_is_joined_instead_of_blocking_the_pool() {
+        let am = codex_pool();
+        let ids = ids_of(&am);
+        am.mark_model_unsupported(ids[0], "gpt-x", 60_000);
+        let bypass = am
+            .acquire_account(None, 0, None, Some("gpt-x"), None)
+            .await
+            .unwrap();
+        assert_eq!(bypass.name, "b");
+        // A request `b` can also serve joins it at once (one account at a time, no stall).
+        let plain = am
+            .acquire_account(None, 0, None, Some("gpt-y"), None)
+            .await
+            .expect("not blocked behind the bypass");
+        assert_eq!(plain.name, "b");
+        assert_eq!(am.state.lock().unwrap().current_index, 0, "the pick stays on a");
+        am.release_account(bypass.id);
+        am.release_account(plain.id);
+        assert_eq!(
+            am.acquire_account(None, 0, None, Some("gpt-y"), None)
+                .await
+                .unwrap()
+                .name,
+            "a"
+        );
+    }
+
+    #[tokio::test]
+    async fn codex_model_bypass_waits_for_the_busy_account_then_runs_one_off() {
+        let am = codex_pool();
+        let ids = ids_of(&am);
+        let held = am.acquire_account(None, 0, None, None, None).await.unwrap();
+        assert_eq!(held.name, "a");
+        am.mark_model_unsupported(ids[0], "gpt-x", 60_000);
+        // `a` cannot serve gpt-x: the bypass waits for it instead of running `b` alongside.
+        assert!(am
+            .acquire_account(None, 0, None, Some("gpt-x"), None)
+            .await
+            .is_none());
+        let am2 = am.clone();
+        let queued = tokio::spawn(async move {
+            am2.acquire_account(None, 5_000, None, Some("gpt-x"), None).await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        am.release_account(held.id);
+        assert_eq!(queued.await.unwrap().expect("served").name, "b");
+        assert_eq!(am.state.lock().unwrap().current_index, 0);
+    }
+
+    #[tokio::test]
+    async fn codex_reevaluation_ignores_the_request_exclude() {
+        let am = codex_pool();
+        let ids = ids_of(&am);
+        {
+            let mut st = am.state.lock().unwrap();
+            st.accounts[1].priority = Some(1); // b strictly better
+            st.last_eval_at = 0;
+        }
+        // The pool moves to b, but this request excludes b: it still gets an account.
+        let ex = HashSet::from([ids[1]]);
+        let got = am.acquire_account(Some(&ex), 0, None, None, None).await.unwrap();
+        assert_eq!(got.name, "a");
+        assert_eq!(am.state.lock().unwrap().current_index, 1);
+    }
+
+    #[test]
+    fn removed_account_late_callers_leave_no_flight_entries() {
+        let am = manager(PoolKind::Codex, vec![acct("codex", "a"), acct("codex", "b")]);
+        let gone = ids_of(&am)[0];
+        assert!(am.remove_account_by_index(0));
+        let _ = am.refresh_lock(gone);
+        let _ = am.reset_credit_flight(gone);
+        assert!(!am.refresh_locks.lock().unwrap().contains_key(&gone));
+        assert!(!am.reset_credit_flights.lock().unwrap().contains_key(&gone));
+        // A live account still gets its shared entry.
+        let live = ids_of(&am)[0];
+        assert!(Arc::ptr_eq(&am.refresh_lock(live), &am.refresh_lock(live)));
+    }
+
+    #[test]
+    fn import_quota_snapshot_prefers_an_exact_uuid_over_an_earlier_name_match() {
+        let mut first = acct("anthropic", "a");
+        first.account_uuid = None;
+        let mut second = acct("anthropic", "a");
+        second.account_uuid = Some("u-a".to_string());
+        let am = manager(PoolKind::Anthropic, vec![first, second]);
+        let snap = QuotaSnapshot {
+            accounts: vec![SavedAccountQuota {
+                account_uuid: Some("u-a".to_string()),
+                name: "a".to_string(),
+                quota: QuotaState {
+                    unified5h: Some(0.7),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        am.import_quota_snapshot(&snap);
+        let st = am.state.lock().unwrap();
+        assert_eq!(st.accounts[0].quota.unified5h, None);
+        assert_eq!(st.accounts[1].quota.unified5h, Some(0.7));
     }
 
     #[test]

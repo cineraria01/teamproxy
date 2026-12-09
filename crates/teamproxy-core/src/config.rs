@@ -1851,7 +1851,13 @@ mod tests {
                 let counter = Arc::clone(&counter);
                 thread::spawn(move || {
                     for _ in 0..15 {
-                        let _g = acquire_config_lock(&cfg, Duration::from_secs(30)).unwrap();
+                        // The lock is not fair: a releasing thread re-acquires at once while
+                        // waiters poll every 20–50 ms, so one waiter can sit out every other
+                        // thread's whole run (90 cycles). On a heavily loaded machine a cycle can
+                        // take hundreds of ms, which a 30 s bound missed (seen 3× under parallel
+                        // cargo builds, never a broken exclusion). This test asserts exclusion,
+                        // not fairness, so the bound only has to rule out a real deadlock.
+                        let _g = acquire_config_lock(&cfg, Duration::from_secs(300)).unwrap();
                         let n: u32 = fs::read_to_string(&*counter).unwrap().parse().unwrap();
                         thread::yield_now();
                         fs::write(&*counter, (n + 1).to_string()).unwrap();
