@@ -20,10 +20,9 @@ use teamproxy_core::byok::{
 };
 use teamproxy_core::config::{
     atomic_config_update, clear_server_state, get_config_path, get_quota_cache_path,
-    get_server_state_path, is_token_expiring_soon, load_config, load_or_create_config,
-    normalize_expires_at, now_ms, plan_oauth_import, pool_config_path, read_server_state,
-    AccountConfig, OAuthImportInput, PoolKind, RemoteClientConfig, RemoteConfig, ServerStateFile,
-    TeamProxyConfig, DEFAULT_TOKEN_REFRESH_INTERVAL_MS,
+    get_server_state_path, load_config, load_or_create_config, now_ms, plan_oauth_import,
+    pool_config_path, read_server_state, AccountConfig, OAuthImportInput, PoolKind,
+    RemoteClientConfig, RemoteConfig, ServerStateFile, TeamProxyConfig,
 };
 use teamproxy_core::subscription::normalize_subscription_cancellation;
 use teamproxy_core::metrics::HostTracker;
@@ -39,20 +38,22 @@ use teamproxy_core::providers::codex::{
     import_codex_credentials, resolve_codex_cli_bin, revoke_codex_refresh_token,
 };
 use teamproxy_core::providers::cursor::{
-    fetch_cursor_me, fetch_cursor_usage, login_cursor_browser, read_cursor_local_login,
+    fetch_cursor_me, login_cursor_browser, read_cursor_local_login,
 };
+use teamproxy_core::providers::enrich::enrich_oauth_input;
 use teamproxy_core::providers::gateway::{
     join_gateway_upstream_url, resolve_account_base_url, GatewayPreset,
 };
 use teamproxy_core::providers::grok::{
-    fetch_grok_user, login_grok_device, read_grok_auth_file, refresh_grok_access_token,
+    fetch_grok_user, login_grok_device, read_grok_auth_file,
 };
 use teamproxy_core::tls::build_http_client;
 use teamproxy_platform::{
     autostart_disable, autostart_enable, autostart_status, create_multicall_link, default_bin_dir,
     default_config_dir, default_log_dir, default_tailscale_bin, detect_legacy_services,
     expand_tilde, is_process_alive, open_browser, platform_name, process_identity_matches,
-    remove_multicall_link, resolve_binary_in_path, retire_legacy_services, send_sighup,
+    remove_multicall_link, resolve_binary_in_path, restart_legacy_services,
+    retire_legacy_services, send_sighup, stop_legacy_services,
     service_install, service_start, service_status, service_stop, service_uninstall,
     terminate_verified_process, write_atomic_file, LegacyService, ProcessIdentity, ServiceConfig,
 };
@@ -1988,16 +1989,33 @@ pub async fn server_start(pool: PoolKind) -> Result<String, String> {
     }
     let port = cfg.effective_port();
 
-    // Check if already running locally.
-    let local_ep = PoolControlEndpoint {
-        base_url: format!("http://127.0.0.1:{port}"),
-        api_key: cfg.proxy.api_key.clone(),
-        is_remote: false,
-    };
-    if let Some(client) = local_http_client(600) {
-        if probe_pool_live(&client, &local_ep, false).await.is_some() {
-            return Ok(format!("{} 서버가 이미 포트 {port}에서 실행 중입니다.", pool_display_label(pool)));
-        }
+    // Already running? Judged by the verified `.server.json` process or the open port — never by
+    // `/teamproxy/status` alone (a relay forwards it to the remote, so a down remote would look
+    // like "not running" and a second server would be spawned onto the busy port).
+    let local = probe_local_server(&cfg_path, port).await;
+    if local.verified_state.is_some() {
+        return Ok(format!("{} 서버가 이미 포트 {port}에서 실행 중입니다.", pool_display_label(pool)));
+    }
+    if local.port_open {
+        // Port taken without our state file: a pool server answers its status, anything else
+        // is a foreign process the new server could not bind next to.
+        let local_ep = PoolControlEndpoint {
+            base_url: format!("http://127.0.0.1:{port}"),
+            api_key: cfg.proxy.api_key.clone(),
+            is_remote: false,
+        };
+        let answers = match local_http_client(600) {
+            Some(client) => probe_pool_live(&client, &local_ep, false).await.is_some(),
+            None => false,
+        };
+        return if answers {
+            Ok(format!("{} 서버가 이미 포트 {port}에서 실행 중입니다.", pool_display_label(pool)))
+        } else {
+            Err(format!(
+                "포트 {port}를 다른 프로세스가 쓰고 있어 {} 서버를 시작할 수 없습니다.",
+                pool_display_label(pool)
+            ))
+        };
     }
 
     // Prefer installed AND enabled OS service if available; if the OS service is
@@ -2008,9 +2026,7 @@ pub async fn server_start(pool: PoolKind) -> Result<String, String> {
         if st.installed
             && st.enabled
             && service_start(&label).is_ok()
-            && wait_until_server_up(port, cfg.proxy.api_key.as_deref(), Duration::from_secs(6))
-                .await
-                .is_ok()
+            && wait_until_port_open(port, Duration::from_secs(6)).await.is_ok()
         {
             return Ok(format!(
                 "{} OS 서비스를 시작했습니다 (포트 {port}).",
@@ -2051,19 +2067,11 @@ pub async fn server_start(pool: PoolKind) -> Result<String, String> {
         .spawn()
         .map_err(|e| format!("프록시 서버 실행 실패({}): {e}", bin.display()))?;
 
+    // Ready = the child is still alive and its port accepts connections (a relay to a down
+    // remote is up even though its `/teamproxy/status` cannot answer).
     let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
-    let client = local_http_client(600).ok_or_else(|| "HTTP 클라이언트 생성 실패".to_string());
-    let local_ep = PoolControlEndpoint {
-        base_url: format!("http://127.0.0.1:{port}"),
-        api_key: cfg.proxy.api_key.clone(),
-        is_remote: false,
-    };
     let outcome = loop {
-        let client = match client.as_ref() {
-            Ok(c) => c,
-            Err(e) => break Err(e.clone()),
-        };
-        if probe_pool_live(client, &local_ep, false).await.is_some() {
+        if port_accepts_tcp(port).await {
             break Ok(());
         }
         if let Ok(Some(status)) = child.try_wait() {
@@ -2100,16 +2108,10 @@ fn reap_child_in_background(mut child: std::process::Child) {
         });
 }
 
-async fn wait_until_server_up(port: u16, api_key: Option<&str>, timeout: Duration) -> Result<(), String> {
+async fn wait_until_port_open(port: u16, timeout: Duration) -> Result<(), String> {
     let deadline = tokio::time::Instant::now() + timeout;
-    let client = local_http_client(600).ok_or_else(|| "HTTP 클라이언트 생성 실패".to_string())?;
-    let local_ep = PoolControlEndpoint {
-        base_url: format!("http://127.0.0.1:{port}"),
-        api_key: api_key.map(str::to_string),
-        is_remote: false,
-    };
     while tokio::time::Instant::now() < deadline {
-        if probe_pool_live(&client, &local_ep, false).await.is_some() {
+        if port_accepts_tcp(port).await {
             return Ok(());
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -2120,18 +2122,88 @@ async fn wait_until_server_up(port: u16, api_key: Option<&str>, timeout: Duratio
     ))
 }
 
+// ── Local server liveness (process / port, never `/teamproxy/*` HTTP) ────
+
+const PORT_CONNECT_TIMEOUT: Duration = Duration::from_millis(300);
+
+/// `127.0.0.1:<port>` accepts a TCP connection (a pool server and a relay both listen there).
+async fn port_accepts_tcp(port: u16) -> bool {
+    matches!(
+        tokio::time::timeout(
+            PORT_CONNECT_TIMEOUT,
+            tokio::net::TcpStream::connect(("127.0.0.1", port))
+        )
+        .await,
+        Ok(Ok(_))
+    )
+}
+
+fn port_accepts_tcp_blocking(port: u16) -> bool {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    std::net::TcpStream::connect_timeout(&addr, PORT_CONNECT_TIMEOUT).is_ok()
+}
+
+/// What is known about the local server of a pool, from the OS rather than its HTTP API: a relay
+/// (`client` mode) forwards `/teamproxy/*` to the remote, so HTTP only answers "does the pool
+/// answer", not "is a local server running".
+#[derive(Debug, Clone)]
+struct LocalServerProbe {
+    /// `.server.json` whose process passed the shared identity check (token + `team` command).
+    verified_state: Option<ServerStateFile>,
+    /// The pool's local port accepts TCP connections.
+    port_open: bool,
+}
+
+impl LocalServerProbe {
+    /// A local server (pool or relay) is up and must be stopped/restarted for a mode change.
+    fn running(&self) -> bool {
+        self.verified_state.is_some() || self.port_open
+    }
+
+    /// SIGHUP target, same condition as the CLI: only the verified `.server.json` process, and
+    /// only while its port is up (a process that is still starting or already draining is not
+    /// signalled).
+    fn sighup_target(&self) -> Option<u32> {
+        if self.port_open {
+            self.verified_state.as_ref().map(|s| s.pid)
+        } else {
+            None
+        }
+    }
+}
+
+async fn probe_local_server(config_path: &Path, port: u16) -> LocalServerProbe {
+    let state = read_server_state(config_path);
+    let verified_state = tokio::task::spawn_blocking(move || {
+        state.filter(server_state_identity_verified)
+    })
+    .await
+    .ok()
+    .flatten();
+    LocalServerProbe {
+        verified_state,
+        port_open: port_accepts_tcp(port).await,
+    }
+}
+
 pub async fn server_stop(pool: PoolKind) -> Result<String, String> {
     tokio::task::spawn_blocking(move || stop_pool_server_blocking(pool))
         .await
         .map_err(|e| format!("서버 중지 작업 오류: {e}"))?
 }
 
-/// Stop everything that serves `pool` locally: the OS service, any legacy
-/// (`com.hyeongsu.team*`) service that would respawn and re-take the port, and the process
-/// recorded in `.server.json` (multicall `teamclaude`/`teamagy`/… or `teamproxy`, verified by
-/// its start token rather than by command name).
+/// Stop everything that serves `pool` locally for this session: the OS service, a loaded legacy
+/// (`com.hyeongsu.team*`) service (only `bootout` — its definition stays, so it starts again at
+/// the next login; retiring it permanently is install's job), and the process recorded in
+/// `.server.json` (verified by the shared token + `team` command-line rule).
 fn stop_pool_server_blocking(pool: PoolKind) -> Result<String, String> {
     let cfg_path = get_config_path(Some(pool));
+    // Resolved before `.server.json` is cleared below.
+    let port = load_config(&cfg_path)
+        .ok()
+        .flatten()
+        .map(|c| pool_effective_port(&cfg_path, &c))
+        .unwrap_or_else(|| pool.default_port());
     let label = ServiceConfig::default_label(pool.pool_key());
     let mut done: Vec<String> = Vec::new();
 
@@ -2142,15 +2214,12 @@ fn stop_pool_server_blocking(pool: PoolKind) -> Result<String, String> {
         }
     }
 
-    if detect_legacy_services(pool.pool_key())
-        .iter()
-        .any(|l| l.loaded || l.running)
-    {
-        let retired = retire_legacy_services(pool.pool_key())
-            .map_err(|e| format!("레거시 서비스 정리 실패: {e}"))?;
-        if !retired.is_empty() {
-            let labels: Vec<&str> = retired.iter().map(|l| l.label.as_str()).collect();
-            done.push(format!("레거시 서비스 정리({})", labels.join(", ")));
+    if legacy_stop_needed(&detect_legacy_services(pool.pool_key())) {
+        let stopped = stop_legacy_services(pool.pool_key())
+            .map_err(|e| format!("레거시 서비스 중지 실패: {e}"))?;
+        if !stopped.is_empty() {
+            let labels: Vec<&str> = stopped.iter().map(|l| l.label.as_str()).collect();
+            done.push(format!("레거시 서비스 중지({}, 다음 로그인 때 다시 시작)", labels.join(", ")));
         }
     }
 
@@ -2168,11 +2237,71 @@ fn stop_pool_server_blocking(pool: PoolKind) -> Result<String, String> {
         }
     }
 
+    if let Some(err) = stop_unowned_port_error(pool, !done.is_empty(), port, || {
+        port_accepts_tcp_blocking(port)
+    }) {
+        return Err(err);
+    }
+
     Ok(if done.is_empty() {
         format!("{} 실행 중인 서버가 없습니다.", pool_display_label(pool))
     } else {
         format!("{} 서버를 중지했습니다 ({}).", pool_display_label(pool), done.join(" · "))
     })
+}
+
+/// A legacy service needs a session stop when it is loaded or running.
+fn legacy_stop_needed(legacy: &[LegacyService]) -> bool {
+    legacy.iter().any(|l| l.loaded || l.running)
+}
+
+/// Same rule as the CLI: when nothing we own was stopped but the pool port is still served, the
+/// server is unknown to us (no `.server.json`) — report it instead of claiming "no server".
+fn stop_unowned_port_error(
+    pool: PoolKind,
+    stopped_anything: bool,
+    port: u16,
+    port_open: impl FnOnce() -> bool,
+) -> Option<String> {
+    (!stopped_anything && port_open()).then(|| {
+        format!(
+            "{} 포트 {port}에 서버가 떠 있지만 상태 파일(.server.json)이 없어 안전하게 중지할 수 없습니다. 해당 프로세스를 직접 종료하세요.",
+            pool_display_label(pool)
+        )
+    })
+}
+
+/// How `restart` brings the pool server back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RestartPlan {
+    /// A legacy `com.hyeongsu.team*` service owns the server: `kickstart` it so it keeps running
+    /// under its own (login-persistent) definition instead of being replaced by a daemon.
+    Legacy,
+    /// Stop whatever runs, wait for the port to close, start again.
+    StopStart,
+}
+
+/// `server_pid`: the verified `.server.json` process, if any. A running legacy service owns the
+/// server when its PID is that process (or either PID is unknown); a loaded but idle legacy
+/// service owns the pool when no other server is recorded.
+fn plan_restart(legacy: &[LegacyService], server_pid: Option<u32>) -> RestartPlan {
+    let owns = legacy.iter().any(|l| match (l.running, l.pid, server_pid) {
+        (true, Some(lp), Some(sp)) => lp == sp,
+        (true, _, _) => true,
+        (false, _, None) => l.loaded,
+        (false, _, Some(_)) => false,
+    });
+    if owns {
+        RestartPlan::Legacy
+    } else {
+        RestartPlan::StopStart
+    }
+}
+
+/// Install with a service retires legacy services (permanently): they would fight the new
+/// service for the same port. A links-only install leaves them alone.
+fn legacy_retire_needed(register_service: bool, legacy: &[LegacyService]) -> bool {
+    register_service && !legacy.is_empty()
 }
 
 /// Text every multicall name shares (`teamproxy`, `teamclaude`, `teamagy`, … → `team`), derived
@@ -2226,25 +2355,39 @@ pub async fn server_restart(pool: PoolKind) -> Result<String, String> {
         .unwrap_or_else(|| TeamProxyConfig::create_default(pool));
     // Resolve the bound port before stopping (`.server.json` is cleared by the stop).
     let port = pool_effective_port(&cfg_path, &cfg);
+    let local = probe_local_server(&cfg_path, port).await;
+    let server_pid = local.verified_state.as_ref().map(|s| s.pid);
+    let legacy = tokio::task::spawn_blocking(move || detect_legacy_services(pool.pool_key()))
+        .await
+        .map_err(|e| format!("레거시 서비스 확인 작업 오류: {e}"))?;
+    if plan_restart(&legacy, server_pid) == RestartPlan::Legacy {
+        let restarted = tokio::task::spawn_blocking(move || restart_legacy_services(pool.pool_key()))
+            .await
+            .map_err(|e| format!("레거시 서비스 재시작 작업 오류: {e}"))?
+            .map_err(|e| format!("레거시 서비스 재시작 실패: {e}"))?;
+        wait_until_port_open(port, Duration::from_secs(6)).await?;
+        let labels: Vec<&str> = restarted.iter().map(|l| l.label.as_str()).collect();
+        return Ok(format!(
+            "{} 레거시 서비스를 재시작했습니다 ({}, 포트 {port}).",
+            pool_display_label(pool),
+            labels.join(", ")
+        ));
+    }
     server_stop(pool).await?;
-    wait_until_server_down(port, cfg.proxy.api_key.as_deref(), Duration::from_secs(6)).await?;
+    wait_until_server_down(&cfg_path, port, Duration::from_secs(6)).await?;
     server_start(pool).await
 }
 
+/// Wait until no local server is left: neither a verified `.server.json` process nor an open
+/// port. A draining (503) or key-mismatched (401) server still counts as running.
 async fn wait_until_server_down(
+    config_path: &Path,
     port: u16,
-    api_key: Option<&str>,
     timeout: Duration,
 ) -> Result<(), String> {
     let deadline = tokio::time::Instant::now() + timeout;
-    let client = local_http_client(400).ok_or_else(|| "HTTP 클라이언트 생성 실패".to_string())?;
-    let local_ep = PoolControlEndpoint {
-        base_url: format!("http://127.0.0.1:{port}"),
-        api_key: api_key.map(str::to_string),
-        is_remote: false,
-    };
     loop {
-        if probe_pool_live(&client, &local_ep, false).await.is_none() {
+        if !probe_local_server(config_path, port).await.running() {
             return Ok(());
         }
         if tokio::time::Instant::now() >= deadline {
@@ -2261,7 +2404,8 @@ async fn wait_until_server_down(
 
 /// Make a running local server re-read its config (accounts, BYOK, remote, proxy key). The HTTP
 /// `/teamclaude/accounts/sync` call is synchronous; when it is unavailable, `SIGHUP` to the
-/// verified `.server.json` process triggers the same `reload_from_disk` in the server.
+/// verified `.server.json` process whose port is up triggers the same `reload_from_disk`
+/// (the CLI's condition, see [`LocalServerProbe::sighup_target`]).
 async fn notify_running_server_sync(config_path: &Path, cfg: &TeamProxyConfig) -> bool {
     let port = pool_effective_port(config_path, cfg);
     if let Some(client) = local_http_client(1500) {
@@ -2275,14 +2419,12 @@ async fn notify_running_server_sync(config_path: &Path, cfg: &TeamProxyConfig) -
             return true;
         }
     }
-    let Some(state) = read_server_state(config_path) else {
+    let Some(pid) = probe_local_server(config_path, port).await.sighup_target() else {
         return false;
     };
-    tokio::task::spawn_blocking(move || {
-        server_state_identity_verified(&state) && send_sighup(state.pid).unwrap_or(false)
-    })
-    .await
-    .unwrap_or(false)
+    tokio::task::spawn_blocking(move || send_sighup(pid).unwrap_or(false))
+        .await
+        .unwrap_or(false)
 }
 
 // ── Account Operations ───────────────────────────────────────────────────
@@ -2732,12 +2874,24 @@ pub async fn byok_rotate(pool: PoolKind) -> Result<String, String> {
     }
     // Only the key changes; `byok.enabled` (explicit or inherited) is left exactly as it was.
     let updated = atomic_config_update(&cfg_path, pool, |c| {
-        let _ = rotate_byok_key(c);
+        apply_byok_rotate(c);
         Ok(())
     })
     .map_err(|e| e.to_string())?;
     let synced = notify_running_server_sync(&cfg_path, &updated).await;
     Ok(format!("새 고정 API 키로 재발급했습니다 ({}).", saved_suffix(synced)))
+}
+
+/// Config change of the "local without key" toggle: only `allowLocalWithoutKey` moves;
+/// `byok.enabled` keeps its value (an inherited `None` stays inherited).
+fn apply_byok_allow_local(cfg: &mut TeamProxyConfig, allow: bool) {
+    cfg.byok.get_or_insert_with(Default::default).allow_local_without_key = Some(allow);
+}
+
+/// Config change of a key rotation: only the per-pool key moves; `byok.enabled` is untouched.
+/// Returns the new key.
+fn apply_byok_rotate(cfg: &mut TeamProxyConfig) -> String {
+    rotate_byok_key(cfg)
 }
 
 pub async fn byok_set_allow_local(pool: PoolKind, allow: bool) -> Result<String, String> {
@@ -2793,8 +2947,7 @@ pub async fn byok_set_allow_local(pool: PoolKind, allow: bool) -> Result<String,
     // Only the option changes: `byok.enabled` keeps its value (an inherited `None` stays
     // inherited from the shared switch instead of being pinned on or off).
     let updated = atomic_config_update(&cfg_path, pool, |c| {
-        let b = c.byok.get_or_insert_with(Default::default);
-        b.allow_local_without_key = Some(allow);
+        apply_byok_allow_local(c, allow);
         Ok(())
     })
     .map_err(|e| e.to_string())?;
@@ -2969,20 +3122,9 @@ async fn restart_local_server_for_mode_change(
         return Ok(String::new());
     };
     let cfg_path = get_config_path(Some(pool));
-    let api_key = load_config(&cfg_path)
-        .ok()
-        .flatten()
-        .and_then(|c| c.proxy.api_key);
-    let local_ep = PoolControlEndpoint {
-        base_url: format!("http://127.0.0.1:{port}"),
-        api_key,
-        is_remote: false,
-    };
-    let running = match local_http_client(600) {
-        Some(c) => probe_pool_live(&c, &local_ep, false).await.is_some(),
-        None => false,
-    };
-    if !running {
+    // Process/port liveness, not HTTP: disconnecting usually happens *because* the remote is
+    // down, and then the relay's `/teamproxy/status` fails although the relay is still running.
+    if !probe_local_server(&cfg_path, port).await.running() {
         return Ok(String::new());
     }
     server_restart(pool)
@@ -3027,7 +3169,7 @@ fn install_cli_and_services_blocking(cli_bin: &Path, register_service: bool) -> 
         if register_service {
             // A legacy `com.hyeongsu.team*` service serves the same port; registering the new
             // service next to it would leave two daemons fighting, so it is retired first.
-            if !detect_legacy_services(pool.pool_key()).is_empty() {
+            if legacy_retire_needed(register_service, &detect_legacy_services(pool.pool_key())) {
                 let retired = retire_legacy_services(pool.pool_key()).map_err(|e| {
                     format!("{} 레거시 서비스 정리 실패: {e}", pool_display_label(pool))
                 })?;
@@ -3150,8 +3292,15 @@ pub fn start_browser_login_stream(
         let _ = tx.send(LoginStreamEvent::Finished(res));
     });
 
-    // The stream owns the task guard: when iced drops the stream (modal closed / aborted), the
-    // login task is aborted with it instead of running on and saving a credential later.
+    guarded_event_stream(rx, task)
+}
+
+/// Stream of `rx` that owns `task`: when iced drops the stream (modal closed / aborted), the
+/// task is aborted with it instead of running on and saving a credential later.
+fn guarded_event_stream<E: Send + 'static, T: Send + 'static>(
+    rx: mpsc::UnboundedReceiver<E>,
+    task: tokio::task::JoinHandle<T>,
+) -> impl Stream<Item = E> {
     futures_util::stream::unfold((rx, AbortOnDrop(task)), |(mut rx, guard)| async move {
         rx.recv().await.map(|ev| (ev, (rx, guard)))
     })
@@ -3549,9 +3698,8 @@ fn apply_oauth_import(
     Ok((name, previous))
 }
 
-/// Same rule as CLI `reauth`: the new login's account UUID must equal the target's, or, when
-/// either side lacks a UUID, its email must equal the target's email (or its name when the
-/// target never stored an email).
+/// Same rule as CLI `reauth`: when the target has a UUID the new login's UUID must equal it;
+/// only a target without UUID is matched by email (or by its name when it never stored one).
 fn verify_reauth_identity(
     accounts: &[AccountConfig],
     target: &str,
@@ -3566,11 +3714,14 @@ fn verify_reauth_identity(
     }
     let non_empty = |v: Option<&str>| v.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
     let mismatch = || anyhow!("로그인한 계정이 재인증 대상 \"{target}\"과 일치하지 않아 저장하지 않았습니다.");
-    if let (Some(want), Some(got)) = (
-        non_empty(acct.account_uuid.as_deref()),
-        non_empty(input.account_uuid.as_deref()),
-    ) {
-        return if want == got { Ok(()) } else { Err(mismatch()) };
+    // CLI rule: a target with a UUID is matched by UUID only — a login without (or with another)
+    // UUID never passes on email.
+    if let Some(want) = non_empty(acct.account_uuid.as_deref()) {
+        return if non_empty(input.account_uuid.as_deref()).as_deref() == Some(want.as_str()) {
+            Ok(())
+        } else {
+            Err(mismatch())
+        };
     }
     let want_email = non_empty(acct.email.as_deref()).unwrap_or_else(|| acct.name.trim().to_string());
     match non_empty(input.email.as_deref()) {
@@ -3645,10 +3796,10 @@ pub async fn import_existing_cli_account(
     let file = file_override
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    // Agy: the OAuth client that will refresh this credential, persisted with the account.
-    let mut agy_client: Option<(String, String)> = None;
+    // Grok: the client id recorded in the imported auth file (used if a refresh is needed).
+    let mut grok_client_id: Option<String> = None;
 
-    let input = match pool {
+    let mut input = match pool {
         PoolKind::Anthropic => {
             let src = file.as_deref().unwrap_or("~/.claude/.credentials.json");
             let creds = import_claude_credentials(src).map_err(|e| e.to_string())?;
@@ -3698,20 +3849,6 @@ pub async fn import_existing_cli_account(
             } else {
                 read_agy_keychain_login().map_err(|e| e.to_string())?
             };
-            // Same metadata as a GUI/CLI login: the refreshing OAuth client plus tier/project.
-            let bin = resolve_agy_bin();
-            let resolved = resolve_agy_oauth_client(
-                &cfg,
-                None,
-                bin.is_file().then_some(bin.as_path()),
-                None,
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-            agy_client = Some((resolved.client_id, resolved.client_secret));
-            let ca = load_agy_code_assist(&creds.access_token, &cfg.effective_upstream(), None)
-                .await
-                .ok();
             OAuthImportInput {
                 preferred_name: clean_name,
                 provider: PoolKind::Agy,
@@ -3720,9 +3857,9 @@ pub async fn import_existing_cli_account(
                 account_id: None,
                 email: creds.email,
                 team_id: None,
-                plan_type: ca.as_ref().and_then(|x| x.tier_id.clone()),
-                tier_id: ca.as_ref().and_then(|x| x.tier_id.clone()),
-                project_id: ca.as_ref().and_then(|x| x.project_id.clone()),
+                plan_type: None,
+                tier_id: None,
+                project_id: None,
                 access_token: creds.access_token,
                 refresh_token: Some(creds.refresh_token),
                 id_token: creds.id_token,
@@ -3731,46 +3868,18 @@ pub async fn import_existing_cli_account(
         }
         PoolKind::Grok => {
             let path = file.as_deref().map(expand_tilde);
-            let mut creds =
-                read_grok_auth_file(path.as_deref(), cfg.grok_oauth_client_id.as_deref())
-                    .map_err(|e| e.to_string())?;
-            // A token about to expire is refreshed now (same window the account manager uses),
-            // so the saved credential and the `/v1/user` lookup below are valid.
-            if is_token_expiring_soon(creds.expires_at, DEFAULT_TOKEN_REFRESH_INTERVAL_MS as i64) {
-                let client_id = creds
-                    .client_id
-                    .clone()
-                    .or_else(|| cfg.grok_oauth_client_id.clone());
-                let fresh = refresh_grok_access_token(
-                    &creds.refresh_token,
-                    client_id.as_deref(),
-                    cfg.grok_token_url.as_deref(),
-                )
-                .await
-                .map_err(|e| format!("만료 임박 Grok 토큰 갱신 실패: {}", e.message))?;
-                creds.access_token = fresh.access_token;
-                if let Some(rt) = fresh.refresh_token.filter(|s| !s.is_empty()) {
-                    creds.refresh_token = rt;
-                }
-                creds.id_token = fresh.id_token.or(creds.id_token);
-                creds.expires_at = fresh.expires_at;
-            }
-            let user = fetch_grok_user(
-                &creds.access_token,
-                &cfg.effective_upstream(),
-                cfg.grok_client_version.as_deref(),
-            )
-            .await
-            .ok();
+            let creds = read_grok_auth_file(path.as_deref(), cfg.grok_oauth_client_id.as_deref())
+                .map_err(|e| e.to_string())?;
+            grok_client_id = creds.client_id.clone();
             OAuthImportInput {
                 preferred_name: clean_name,
                 provider: PoolKind::Grok,
                 source: "import".to_string(),
-                account_uuid: user.as_ref().and_then(|u| u.user_id.clone()).or(creds.account_uuid),
+                account_uuid: creds.account_uuid,
                 account_id: None,
-                email: user.as_ref().and_then(|u| u.email.clone()).or(creds.email),
-                team_id: user.as_ref().and_then(|u| u.team_id.clone()).or(creds.team_id),
-                plan_type: user.as_ref().and_then(|u| u.tier.clone()),
+                email: creds.email,
+                team_id: creds.team_id,
+                plan_type: None,
                 tier_id: None,
                 project_id: None,
                 access_token: creds.access_token,
@@ -3782,27 +3891,15 @@ pub async fn import_existing_cli_account(
         PoolKind::Cursor => {
             let path = file.as_deref().map(expand_tilde);
             let creds = read_cursor_local_login(path.as_deref()).map_err(|e| e.to_string())?;
-            if normalize_expires_at(creds.expires_at).is_some_and(|exp| exp <= now_ms()) {
-                return Err(
-                    "Cursor 로컬 로그인 토큰이 이미 만료되었습니다. Cursor에서 다시 로그인한 뒤 가져오세요."
-                        .to_string(),
-                );
-            }
-            let upstream = cfg.effective_upstream();
-            let (me, usage) = tokio::join!(
-                fetch_cursor_me(&creds.access_token, &upstream),
-                fetch_cursor_usage(&creds.access_token, &upstream)
-            );
-            let me = me.ok();
             OAuthImportInput {
                 preferred_name: clean_name,
                 provider: PoolKind::Cursor,
                 source: "import".to_string(),
-                account_uuid: me.as_ref().and_then(|m| m.user_id.clone()).or(creds.account_uuid),
+                account_uuid: creds.account_uuid,
                 account_id: None,
-                email: me.as_ref().and_then(|m| m.email.clone()),
+                email: None,
                 team_id: None,
-                plan_type: usage.ok().and_then(|u| u.plan_name),
+                plan_type: None,
                 tier_id: None,
                 project_id: None,
                 access_token: creds.access_token,
@@ -3816,12 +3913,20 @@ pub async fn import_existing_cli_account(
         }
     };
 
+    // Same metadata/refresh rule as CLI `import` (shared core function): Agy/Grok refresh only
+    // when expiring within 5 minutes (so a valid Agy token needs no agy binary), Cursor rejects an
+    // expired token, metadata lookups that fail keep the imported values.
+    let enriched = enrich_oauth_input(pool, &cfg, &mut input, grok_client_id.as_deref())
+        .await
+        .map_err(|e| e.to_string())?;
+
     let mut saved_name = String::new();
     let updated = atomic_config_update(&cfg_path, pool, |c| {
         let (name, _previous) =
             apply_oauth_import(&mut c.accounts, input.clone(), reauth_target.as_deref())?;
         saved_name = name;
-        if let Some((ref id, ref secret)) = agy_client {
+        // Cache the Agy OAuth client a refresh had to resolve (the account manager reuses it).
+        if let Some((ref id, ref secret)) = enriched.agy_oauth_client {
             c.agy_oauth_client_id = Some(id.clone());
             c.agy_oauth_client_secret = Some(secret.clone());
         }
@@ -4741,13 +4846,20 @@ mod tests {
         assert_eq!(accts[0].access_token, None);
         assert_eq!(accts.len(), 2);
 
-        // No UUID on the login: email must match (case-insensitive).
+        // Target has a UUID: a login without UUID never passes, not even with the same email
+        // (CLI rule, audit low 26).
         let mut accts = base.clone();
-        assert!(apply_oauth_import(&mut accts, reauth_input(None, Some("T@Example.com")), Some("target")).is_ok());
-        let mut accts = base.clone();
-        assert!(apply_oauth_import(&mut accts, reauth_input(None, Some("x@example.com")), Some("target")).is_err());
+        assert!(apply_oauth_import(&mut accts, reauth_input(None, Some("t@example.com")), Some("target")).is_err());
         let mut accts = base.clone();
         assert!(apply_oauth_import(&mut accts, reauth_input(None, None), Some("target")).is_err());
+
+        // Target without UUID: email must match (case-insensitive).
+        let mut no_uuid = test_oauth_account("target", true);
+        no_uuid.email = Some("t@example.com".to_string());
+        let mut accts = vec![no_uuid.clone()];
+        assert!(apply_oauth_import(&mut accts, reauth_input(None, Some("T@Example.com")), Some("target")).is_ok());
+        let mut accts = vec![no_uuid];
+        assert!(apply_oauth_import(&mut accts, reauth_input(None, Some("x@example.com")), Some("target")).is_err());
 
         // Target without UUID/email: compared by name (CLI rule); a UUID that belongs to a
         // different entry makes the plan land elsewhere -> rejected.
@@ -4827,12 +4939,175 @@ mod tests {
 
     #[tokio::test]
     async fn restart_waits_until_the_old_server_port_is_closed() {
-        let (port, handle) = spawn_fixed_http("200 OK", r#"{"pool":"claude","accounts":[]}"#).await;
-        let err = wait_until_server_down(port, None, Duration::from_millis(400)).await.unwrap_err();
+        let no_state = unique_temp_dir("wait-down").join("teamclaude.json");
+        // A draining/unauthorized server (non-2xx) is still running: HTTP failure ≠ down.
+        let (port, handle) = spawn_fixed_http("503 Service Unavailable", r#"{"error":"draining"}"#).await;
+        let err = wait_until_server_down(&no_state, port, Duration::from_millis(400))
+            .await
+            .unwrap_err();
         assert!(err.contains("재시작을 중단"), "{err}");
         handle.abort();
         let _ = handle.await;
-        assert!(wait_until_server_down(port, None, Duration::from_secs(2)).await.is_ok());
+        assert!(wait_until_server_down(&no_state, port, Duration::from_secs(2)).await.is_ok());
+        if let Some(dir) = no_state.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// A relay whose remote is down: it still listens locally, but `/teamproxy/status` (forwarded
+    /// to the dead remote) fails. The old HTTP check called it "not running" and skipped the
+    /// restart on disconnect (audit M4); the process/port probe must see it as running.
+    #[tokio::test]
+    async fn relay_with_dead_remote_is_running_and_gets_restarted_on_mode_change() {
+        let no_state = unique_temp_dir("relay-dead-remote").join("teamclaude.json");
+        let (port, handle) =
+            spawn_fixed_http("502 Bad Gateway", r#"{"error":"remote_unreachable"}"#).await;
+        let ep = PoolControlEndpoint {
+            base_url: format!("http://127.0.0.1:{port}"),
+            api_key: None,
+            is_remote: false,
+        };
+        let client = local_http_client(1000).unwrap();
+        assert!(probe_pool_live(&client, &ep, false).await.is_none());
+        let probe = probe_local_server(&no_state, port).await;
+        assert!(probe.port_open);
+        assert!(probe.running(), "mode change must restart the relay");
+        // No verified `.server.json` -> no SIGHUP target even though the port is up.
+        assert_eq!(probe.sighup_target(), None);
+        handle.abort();
+        let _ = handle.await;
+        assert!(!probe_local_server(&no_state, port).await.running());
+        if let Some(dir) = no_state.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn sighup_fallback_only_for_a_verified_process_with_its_port_up() {
+        let state = ServerStateFile {
+            pid: 4242,
+            port: 3456,
+            provider: "claude".to_string(),
+            started_at: "2026-12-10T00:00:00Z".to_string(),
+            start_token: Some("tok".to_string()),
+            lifecycle_id: None,
+            config_path: None,
+        };
+        let probe = |verified: bool, port_open: bool| LocalServerProbe {
+            verified_state: verified.then(|| state.clone()),
+            port_open,
+        };
+        assert_eq!(probe(true, true).sighup_target(), Some(4242));
+        assert_eq!(probe(true, false).sighup_target(), None);
+        assert_eq!(probe(false, true).sighup_target(), None);
+        assert_eq!(probe(false, false).sighup_target(), None);
+        assert!(probe(true, false).running());
+        assert!(probe(false, true).running());
+        assert!(!probe(false, false).running());
+    }
+
+    #[test]
+    fn byok_option_and_rotation_keep_enabled_in_all_three_states() {
+        for enabled in [None, Some(false), Some(true)] {
+            let mut cfg = TeamProxyConfig::create_default(PoolKind::Codex);
+            cfg.byok = Some(teamproxy_core::config::ByokConfig {
+                enabled,
+                api_key: Some("byok-old".to_string()),
+                ..Default::default()
+            });
+            apply_byok_allow_local(&mut cfg, true);
+            let b = cfg.byok.as_ref().unwrap();
+            assert_eq!(b.enabled, enabled, "allow-local changed enabled {enabled:?}");
+            assert_eq!(b.allow_local_without_key, Some(true));
+
+            let fresh = apply_byok_rotate(&mut cfg);
+            let b = cfg.byok.as_ref().unwrap();
+            assert_eq!(b.enabled, enabled, "rotate changed enabled {enabled:?}");
+            assert_ne!(fresh, "byok-old");
+            assert_eq!(b.api_key.as_deref(), Some(fresh.as_str()));
+            assert_eq!(b.allow_local_without_key, Some(true));
+        }
+        // No `byok` block at all: the toggle creates one that still inherits (`None`).
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+        cfg.byok = None;
+        apply_byok_allow_local(&mut cfg, false);
+        assert_eq!(cfg.byok.as_ref().unwrap().enabled, None);
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+        cfg.byok = None;
+        apply_byok_rotate(&mut cfg);
+        assert_eq!(cfg.byok.as_ref().unwrap().enabled, None);
+    }
+
+    #[tokio::test]
+    async fn closing_the_login_stream_aborts_the_task_and_cleans_its_temp_dir() {
+        let dir = unique_temp_dir("login-cancel");
+        std::fs::write(dir.join("auth.json"), b"{}").unwrap();
+        let (tx, rx) = mpsc::unbounded_channel::<&'static str>();
+        let (alive_tx, alive_rx) = oneshot::channel::<()>();
+        let task_dir = dir.clone();
+        let task = tokio::spawn(async move {
+            let _tmp = TempDirGuard(task_dir);
+            let _alive = alive_tx;
+            let _ = tx.send("auth-url");
+            std::future::pending::<()>().await;
+        });
+        let mut stream = Box::pin(guarded_event_stream(rx, task));
+        assert_eq!(futures_util::StreamExt::next(&mut stream).await, Some("auth-url"));
+        // Modal closed: iced drops the stream -> the login task is aborted, its temp dir removed.
+        drop(stream);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), alive_rx).await.is_ok(),
+            "login task still alive after the stream was dropped"
+        );
+        assert!(!dir.exists(), "temp dir left behind: {}", dir.display());
+
+        // TempDirGuard also cleans up on a normal exit path.
+        let dir2 = unique_temp_dir("login-tmp-normal");
+        drop(TempDirGuard(dir2.clone()));
+        assert!(!dir2.exists());
+    }
+
+    #[test]
+    fn legacy_services_are_stopped_on_stop_kickstarted_on_restart_retired_only_on_install() {
+        let svc = |running: bool, loaded: bool, pid: Option<u32>| LegacyService {
+            label: "com.hyeongsu.teamclaude".to_string(),
+            path: Some(PathBuf::from("/tmp/com.hyeongsu.teamclaude.plist")),
+            loaded,
+            running,
+            pid,
+        };
+        // Install: retire only when registering the new service and a legacy one exists.
+        assert!(legacy_retire_needed(true, &[svc(false, false, None)]));
+        assert!(!legacy_retire_needed(false, &[svc(true, true, Some(1))]));
+        assert!(!legacy_retire_needed(true, &[]));
+
+        // Stop: a loaded/running legacy service gets a session stop (never retired by stop).
+        assert!(legacy_stop_needed(&[svc(true, true, Some(7))]));
+        assert!(legacy_stop_needed(&[svc(false, true, None)]));
+        assert!(!legacy_stop_needed(&[svc(false, false, None)]));
+        assert!(!legacy_stop_needed(&[]));
+
+        // Restart: the legacy service is kickstarted when it owns the pool server.
+        assert_eq!(plan_restart(&[svc(true, true, Some(7))], Some(7)), RestartPlan::Legacy);
+        assert_eq!(plan_restart(&[svc(true, true, Some(7))], None), RestartPlan::Legacy);
+        assert_eq!(plan_restart(&[svc(true, true, None)], Some(9)), RestartPlan::Legacy);
+        assert_eq!(plan_restart(&[svc(false, true, None)], None), RestartPlan::Legacy);
+        assert_eq!(plan_restart(&[svc(true, true, Some(7))], Some(9)), RestartPlan::StopStart);
+        assert_eq!(plan_restart(&[svc(false, true, None)], Some(9)), RestartPlan::StopStart);
+        assert_eq!(plan_restart(&[svc(false, false, None)], None), RestartPlan::StopStart);
+        assert_eq!(plan_restart(&[], Some(9)), RestartPlan::StopStart);
+    }
+
+    #[test]
+    fn stop_reports_a_served_port_without_state_file() {
+        let err = stop_unowned_port_error(PoolKind::Codex, false, 3457, || true).unwrap();
+        assert!(err.contains("3457") && err.contains(".server.json"), "{err}");
+        assert!(stop_unowned_port_error(PoolKind::Codex, false, 3457, || false).is_none());
+        // Something we own was stopped: the port may still be closing -> no error, no probe.
+        assert!(stop_unowned_port_error(PoolKind::Codex, true, 3457, || {
+            panic!("port must not be probed after a stop")
+        })
+        .is_none());
     }
 
     #[tokio::test]

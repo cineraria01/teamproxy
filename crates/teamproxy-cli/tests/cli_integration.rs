@@ -132,6 +132,23 @@ fn serve_one(
     out.flush()
 }
 
+/// Wait for `child` at most `limit`; past it the child (exact pid) is killed and the test fails
+/// instead of hanging.
+fn wait_with_deadline(mut child: std::process::Child, limit: Duration) -> std::process::Output {
+    let start = std::time::Instant::now();
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            return child.wait_with_output().unwrap();
+        }
+        if start.elapsed() > limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("child did not exit within {limit:?}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// A TCP port nothing listens on (bound once, then released).
 fn closed_port() -> u16 {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1038,7 +1055,7 @@ fn statusline_mcp_answers_even_inside_teamclaude_hud() {
         let mut stdin = child.stdin.take().unwrap();
         writeln!(stdin, r#"{{"jsonrpc":"2.0","id":1,"method":"initialize"}}"#).unwrap();
     } // stdin closed → server loop ends
-    let out = child.wait_with_output().unwrap();
+    let out = wait_with_deadline(child, Duration::from_secs(20));
     let text = String::from_utf8_lossy(&out.stdout);
     let first = text.lines().next().unwrap_or("");
     let reply: Value = serde_json::from_str(first).unwrap_or(Value::Null);
@@ -1080,10 +1097,55 @@ fn daemon_server_honours_port_override_and_reports_early_exit() {
     let t0 = std::time::Instant::now();
     let out = run_in(tmp.path(), &cfg_path, &["server", "--daemon", "--port", &busy_port, "--config", cfg_s]);
     drop(busy);
-    assert!(!out.status.success());
+    if out.status.success() {
+        // Never leave an unexpected daemon behind: stop it (verified pid) before failing.
+        let _ = run_in(tmp.path(), &cfg_path, &["stop", "--json", "--config", cfg_s]);
+    }
+    assert!(!out.status.success(), "daemon must not start on a busy port");
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("바로 종료"), "stderr: {err}");
     assert!(t0.elapsed() < Duration::from_secs(6), "took {:?}", t0.elapsed());
+}
+
+#[test]
+fn codex_import_never_revokes_the_replaced_refresh_token() {
+    // Any revoke call would land on this loopback mock (never on OpenAI).
+    let mock = MockServer::start(|_, _| (200, json!({})));
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("teamcodex.json");
+    let mut cfg = TeamProxyConfig::create_default(PoolKind::Codex);
+    cfg.proxy.port = closed_port();
+    cfg.codex_revoke_url = Some(format!("{}/oauth/revoke", mock.url()));
+    cfg.accounts = vec![AccountConfig {
+        name: "work".into(),
+        account_type: "oauth".into(),
+        provider: Some("codex".into()),
+        account_uuid: Some("acct-1".into()),
+        account_id: Some("acct-1".into()),
+        access_token: Some("old-at".into()),
+        refresh_token: Some("old-rt".into()),
+        ..Default::default()
+    }];
+    save_config_atomic(&cfg_path, &cfg).unwrap();
+    let auth = tmp.path().join("auth.json");
+    std::fs::write(
+        &auth,
+        json!({ "tokens": { "access_token": "new-at", "refresh_token": "new-rt", "account_id": "acct-1" } })
+            .to_string(),
+    )
+    .unwrap();
+
+    let out = run_in(
+        tmp.path(),
+        &cfg_path,
+        &["codex", "import", "--file", auth.to_str().unwrap(), "--json", "--config", cfg_path.to_str().unwrap()],
+    );
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let j: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(j["account"], "work");
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert_eq!(saved["accounts"][0]["refreshToken"], "new-rt");
+    assert!(mock.seen().is_empty(), "import must not revoke: {:?}", mock.seen());
 }
 
 #[test]

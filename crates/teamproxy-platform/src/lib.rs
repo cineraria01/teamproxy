@@ -101,8 +101,23 @@ pub fn detect_legacy_services(pool: &str) -> Vec<LegacyService> {
 
 /// Unload/stop legacy services for `pool` and move their definitions aside (backup), returning what was retired.
 /// Each returned entry's `path` is where the definition was backed up to (if it had one).
+/// Permanent (they no longer start at login): meant for install, not for stop/restart.
 pub fn retire_legacy_services(pool: &str) -> Result<Vec<LegacyService>> {
     imp::retire_legacy_services(pool)
+}
+
+/// Stop `pool`'s loaded legacy services for this login session only (macOS `launchctl bootout`,
+/// waiting for the process to exit); their definitions stay, so they start again at next login.
+/// Returns the stopped services as they are afterwards. Always empty outside macOS.
+pub fn stop_legacy_services(pool: &str) -> Result<Vec<LegacyService>> {
+    imp::stop_legacy_services(pool)
+}
+
+/// Restart `pool`'s legacy services: a loaded one is `kickstart -k`ed, one whose definition exists
+/// but is not loaded is enabled, bootstrapped and kickstarted. Returns the restarted services as
+/// they are afterwards. Always empty outside macOS.
+pub fn restart_legacy_services(pool: &str) -> Result<Vec<LegacyService>> {
+    imp::restart_legacy_services(pool)
 }
 
 /// Pure `launchctl list` / legacy-LaunchAgent logic. Built for macOS and for tests on every OS,
@@ -111,6 +126,7 @@ pub fn retire_legacy_services(pool: &str) -> Result<Vec<LegacyService>> {
 pub(crate) mod launchd {
     use super::{legacy_service_labels, LegacyService, ServiceConfig};
     use std::path::{Path, PathBuf};
+    use std::time::Duration;
 
     pub(crate) fn xml_escape(value: &str) -> String {
         value
@@ -319,6 +335,221 @@ pub(crate) mod launchd {
             })
             .collect();
         (!running.is_empty()).then(|| format!("legacy LaunchAgent running: {}", running.join(", ")))
+    }
+
+    /// launchd's default `ExitTimeOut` (seconds between SIGTERM and SIGKILL when a job is stopped).
+    pub(crate) const LAUNCHD_DEFAULT_EXIT_TIMEOUT_SECS: u64 = 20;
+
+    /// `ExitTimeOut` from a plist; `0` means "wait forever" to launchd, which we never do, so it
+    /// falls back to the default like a missing key.
+    pub(crate) fn plist_exit_timeout_secs(plist: &str) -> Option<u64> {
+        let key = plist.find("<key>ExitTimeOut</key>")?;
+        let rest = &plist[key + "<key>ExitTimeOut</key>".len()..];
+        let open = rest.find("<integer>")?;
+        if !rest[..open].trim().is_empty() {
+            return None;
+        }
+        let value = &rest[open + "<integer>".len()..];
+        let close = value.find("</integer>")?;
+        value[..close].trim().parse::<u64>().ok().filter(|&s| s > 0)
+    }
+
+    /// How long to wait for a booted-out job's process to exit: its own `ExitTimeOut`, else launchd's default.
+    pub(crate) fn exit_wait(plist: Option<&str>) -> Duration {
+        Duration::from_secs(
+            plist
+                .and_then(plist_exit_timeout_secs)
+                .unwrap_or(LAUNCHD_DEFAULT_EXIT_TIMEOUT_SECS),
+        )
+    }
+
+    /// One `launchctl`/file action. Plans are pure lists of these, so their order is unit-tested on
+    /// every OS; `macos.rs` only executes them (`gui/<uid>` is filled in there).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) enum LaunchctlStep {
+        /// Write the service plist (atomically).
+        WritePlist { path: PathBuf, contents: String },
+        /// `launchctl bootout gui/<uid>/<label>` (a job launchd does not know counts as done).
+        Bootout { label: String },
+        /// `launchctl enable gui/<uid>/<label>` (clears a persisted `disable`).
+        Enable { label: String },
+        /// `launchctl bootstrap gui/<uid> <plist>`.
+        Bootstrap { plist: PathBuf },
+        /// `launchctl kickstart [-k] gui/<uid>/<label>`; `restart` kills a running instance first.
+        Kickstart { label: String, restart: bool },
+        /// Wait until `pid` has exited (port released), failing after `timeout`.
+        WaitExit { label: String, pid: u32, timeout: Duration },
+        /// Move a plist (retire to backup, or restore from it).
+        MovePlist { label: String, from: PathBuf, to: PathBuf },
+    }
+
+    use LaunchctlStep as S;
+
+    /// `service_start`: a loaded job only needs `kickstart`; an unloaded (or disabled) one must be
+    /// enabled and bootstrapped from its plist first, which must exist.
+    pub(crate) fn plan_service_start(
+        label: &str,
+        loaded: bool,
+        plist: &Path,
+        plist_exists: bool,
+    ) -> anyhow::Result<Vec<LaunchctlStep>> {
+        let mut steps = Vec::new();
+        if !loaded {
+            if !plist_exists {
+                anyhow::bail!("service {label} is not installed ({} missing)", plist.display());
+            }
+            steps.push(S::Enable { label: label.to_string() });
+            steps.push(S::Bootstrap { plist: plist.to_path_buf() });
+        }
+        steps.push(S::Kickstart { label: label.to_string(), restart: false });
+        Ok(steps)
+    }
+
+    /// `service_stop`: only a loaded job is booted out (stopping is idempotent).
+    pub(crate) fn plan_service_stop(label: &str, loaded: bool) -> Vec<LaunchctlStep> {
+        if loaded {
+            vec![S::Bootout { label: label.to_string() }]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Retiring legacy agents (install only): boot out, wait for the process to exit within its
+    /// `ExitTimeOut`, then move the plist to its backup. `undo` puts every retired agent back
+    /// (plist home again, and bootstrapped again if it was loaded) for when the install fails.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) struct RetirePlan {
+        pub(crate) steps: Vec<LaunchctlStep>,
+        pub(crate) undo: Vec<LaunchctlStep>,
+        /// The legacy services as they will be afterwards (`path` = backup location).
+        pub(crate) retired: Vec<LegacyService>,
+    }
+
+    pub(crate) fn plan_retire_legacy(
+        legacy: &[LegacyService],
+        backup_dir: &Path,
+        unix_secs: u64,
+        exit_timeout: impl Fn(&LegacyService) -> Duration,
+        exists: impl Fn(&Path) -> bool,
+    ) -> RetirePlan {
+        let mut plan = RetirePlan {
+            steps: Vec::new(),
+            undo: Vec::new(),
+            retired: Vec::new(),
+        };
+        for svc in legacy {
+            let label = svc.label.clone();
+            if svc.loaded {
+                plan.steps.push(S::Bootout { label: label.clone() });
+            }
+            if let Some(pid) = svc.pid {
+                plan.steps.push(S::WaitExit {
+                    label: label.clone(),
+                    pid,
+                    timeout: exit_timeout(svc),
+                });
+            }
+            let mut after = LegacyService {
+                label: label.clone(),
+                path: None,
+                loaded: false,
+                running: false,
+                pid: None,
+            };
+            if let Some(plist) = &svc.path {
+                let backup = legacy_backup_path(backup_dir, &label, unix_secs, &exists);
+                plan.steps.push(S::MovePlist {
+                    label: label.clone(),
+                    from: plist.clone(),
+                    to: backup.clone(),
+                });
+                plan.undo.push(S::MovePlist {
+                    label: label.clone(),
+                    from: backup.clone(),
+                    to: plist.clone(),
+                });
+                if svc.loaded {
+                    plan.undo.push(S::Enable { label: label.clone() });
+                    plan.undo.push(S::Bootstrap { plist: plist.clone() });
+                }
+                after.path = Some(backup);
+            }
+            plan.retired.push(after);
+        }
+        plan
+    }
+
+    /// `service_install`: retire same-pool legacy agents (a KeepAlive job fighting for the port would
+    /// crash-loop on EADDRINUSE), write the plist, then bootout → enable → bootstrap our own job.
+    pub(crate) fn plan_service_install(
+        retire: &RetirePlan,
+        label: &str,
+        plist: &Path,
+        contents: String,
+    ) -> Vec<LaunchctlStep> {
+        let mut steps = retire.steps.clone();
+        steps.push(S::WritePlist { path: plist.to_path_buf(), contents });
+        steps.push(S::Bootout { label: label.to_string() });
+        steps.push(S::Enable { label: label.to_string() });
+        steps.push(S::Bootstrap { plist: plist.to_path_buf() });
+        steps
+    }
+
+    /// Stopping a pool (`stop`/`restart` without a teamproxy service): boot out loaded legacy agents
+    /// for this login session only and wait for their processes; their plists stay, so they come
+    /// back at the next login.
+    pub(crate) fn plan_stop_legacy(
+        legacy: &[LegacyService],
+        exit_timeout: impl Fn(&LegacyService) -> Duration,
+    ) -> Vec<LaunchctlStep> {
+        let mut steps = Vec::new();
+        for svc in legacy.iter().filter(|s| s.loaded) {
+            steps.push(S::Bootout { label: svc.label.clone() });
+            if let Some(pid) = svc.pid {
+                steps.push(S::WaitExit {
+                    label: svc.label.clone(),
+                    pid,
+                    timeout: exit_timeout(svc),
+                });
+            }
+        }
+        steps
+    }
+
+    /// Restarting a pool served by a legacy agent: a loaded one is `kickstart -k`ed; one with a plist
+    /// that is not loaded (e.g. stopped earlier this session) is enabled, bootstrapped and kickstarted.
+    pub(crate) fn plan_restart_legacy(legacy: &[LegacyService]) -> Vec<LaunchctlStep> {
+        let mut steps = Vec::new();
+        for svc in legacy {
+            let label = svc.label.clone();
+            if svc.loaded {
+                steps.push(S::Kickstart { label, restart: true });
+            } else if let Some(plist) = &svc.path {
+                steps.push(S::Enable { label: label.clone() });
+                steps.push(S::Bootstrap { plist: plist.clone() });
+                steps.push(S::Kickstart { label, restart: false });
+            }
+        }
+        steps
+    }
+
+    /// Labels a plan acts on, in order and without repeats.
+    pub(crate) fn step_labels(steps: &[LaunchctlStep]) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for step in steps {
+            let label = match step {
+                S::Bootout { label }
+                | S::Enable { label }
+                | S::Kickstart { label, .. }
+                | S::WaitExit { label, .. }
+                | S::MovePlist { label, .. } => label,
+                S::WritePlist { .. } | S::Bootstrap { .. } => continue,
+            };
+            if !out.contains(label) {
+                out.push(label.clone());
+            }
+        }
+        out
     }
 }
 
@@ -786,6 +1017,7 @@ impl Default for SignalWatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[cfg(unix)]
     #[test]
@@ -996,6 +1228,178 @@ mod tests {
             log_path: PathBuf::from("/tmp/l.log"),
         });
         assert_eq!(launchd::plist_env_value(&no_env, SERVICE_CONFIG_ENV), None);
+    }
+
+    fn legacy(label: &str, plist: Option<&str>, loaded: bool, pid: Option<u32>) -> LegacyService {
+        LegacyService {
+            label: label.to_string(),
+            path: plist.map(PathBuf::from),
+            loaded,
+            running: pid.is_some(),
+            pid,
+        }
+    }
+
+    #[test]
+    fn plan_service_start_bootstraps_unloaded_plist_before_kickstart() {
+        use launchd::LaunchctlStep as S;
+        let plist = Path::new("/Users/u/Library/LaunchAgents/com.teamproxy.claude.plist");
+        let kick = S::Kickstart { label: "com.teamproxy.claude".into(), restart: false };
+        // Loaded: kickstart only.
+        assert_eq!(
+            launchd::plan_service_start("com.teamproxy.claude", true, plist, true).unwrap(),
+            vec![kick.clone()]
+        );
+        // Unloaded (or disabled) plist: enable → bootstrap → kickstart.
+        assert_eq!(
+            launchd::plan_service_start("com.teamproxy.claude", false, plist, true).unwrap(),
+            vec![
+                S::Enable { label: "com.teamproxy.claude".into() },
+                S::Bootstrap { plist: plist.to_path_buf() },
+                kick,
+            ]
+        );
+        // Not installed: error, no launchctl call.
+        assert!(launchd::plan_service_start("com.teamproxy.claude", false, plist, false).is_err());
+        assert_eq!(
+            launchd::plan_service_stop("com.teamproxy.claude", true),
+            vec![S::Bootout { label: "com.teamproxy.claude".into() }]
+        );
+        assert!(launchd::plan_service_stop("com.teamproxy.claude", false).is_empty());
+    }
+
+    #[test]
+    fn plan_install_retires_legacy_then_bootouts_enables_bootstraps_and_undo_restores() {
+        use launchd::LaunchctlStep as S;
+        let agents = "/Users/u/Library/LaunchAgents";
+        let backup_dir = Path::new("/Users/u/Library/Application Support/teamproxy/legacy-launchagents");
+        let teambuild_plist = format!("{agents}/com.hyeongsu.teambuild.plist");
+        let teamcursor_plist = format!("{agents}/com.hyeongsu.teamcursor.plist");
+        let olds = vec![
+            legacy("com.hyeongsu.teambuild", Some(&teambuild_plist), true, Some(812)),
+            legacy("com.hyeongsu.teamcursor", Some(&teamcursor_plist), false, None),
+        ];
+        let retire = launchd::plan_retire_legacy(
+            &olds,
+            backup_dir,
+            1_700_000_000,
+            |svc| Duration::from_secs(if svc.label.ends_with("teambuild") { 45 } else { 20 }),
+            |_| false,
+        );
+        let bak = |label: &str| backup_dir.join(format!("{label}.plist.teamproxy-legacy-bak-1700000000"));
+        assert_eq!(
+            retire.steps,
+            vec![
+                S::Bootout { label: "com.hyeongsu.teambuild".into() },
+                S::WaitExit {
+                    label: "com.hyeongsu.teambuild".into(),
+                    pid: 812,
+                    timeout: Duration::from_secs(45)
+                },
+                S::MovePlist {
+                    label: "com.hyeongsu.teambuild".into(),
+                    from: teambuild_plist.clone().into(),
+                    to: bak("com.hyeongsu.teambuild"),
+                },
+                S::MovePlist {
+                    label: "com.hyeongsu.teamcursor".into(),
+                    from: teamcursor_plist.clone().into(),
+                    to: bak("com.hyeongsu.teamcursor"),
+                },
+            ]
+        );
+        // Undo: plists home again; the one that was loaded is bootstrapped again.
+        assert_eq!(
+            retire.undo,
+            vec![
+                S::MovePlist {
+                    label: "com.hyeongsu.teambuild".into(),
+                    from: bak("com.hyeongsu.teambuild"),
+                    to: teambuild_plist.clone().into(),
+                },
+                S::Enable { label: "com.hyeongsu.teambuild".into() },
+                S::Bootstrap { plist: teambuild_plist.clone().into() },
+                S::MovePlist {
+                    label: "com.hyeongsu.teamcursor".into(),
+                    from: bak("com.hyeongsu.teamcursor"),
+                    to: teamcursor_plist.clone().into(),
+                },
+            ]
+        );
+        assert_eq!(retire.retired[0].path, Some(bak("com.hyeongsu.teambuild")));
+        assert!(retire.retired.iter().all(|r| !r.loaded && !r.running && r.pid.is_none()));
+
+        let own = PathBuf::from(format!("{agents}/com.teamproxy.cursor.plist"));
+        let steps = launchd::plan_service_install(&retire, "com.teamproxy.cursor", &own, "<plist/>".into());
+        assert_eq!(&steps[..retire.steps.len()], &retire.steps[..], "legacy is retired first");
+        assert_eq!(
+            &steps[retire.steps.len()..],
+            &[
+                S::WritePlist { path: own.clone(), contents: "<plist/>".into() },
+                S::Bootout { label: "com.teamproxy.cursor".into() },
+                S::Enable { label: "com.teamproxy.cursor".into() },
+                S::Bootstrap { plist: own },
+            ]
+        );
+    }
+
+    #[test]
+    fn plan_stop_legacy_only_boots_out_and_never_moves_plists() {
+        use launchd::LaunchctlStep as S;
+        let olds = vec![
+            legacy("com.hyeongsu.teamclaude", Some("/a/com.hyeongsu.teamclaude.plist"), true, Some(77)),
+            legacy("com.hyeongsu.teamcursor", Some("/a/com.hyeongsu.teamcursor.plist"), false, None),
+        ];
+        let steps = launchd::plan_stop_legacy(&olds, |_| Duration::from_secs(20));
+        assert_eq!(
+            steps,
+            vec![
+                S::Bootout { label: "com.hyeongsu.teamclaude".into() },
+                S::WaitExit {
+                    label: "com.hyeongsu.teamclaude".into(),
+                    pid: 77,
+                    timeout: Duration::from_secs(20)
+                },
+            ]
+        );
+        assert!(!steps.iter().any(|s| matches!(s, S::MovePlist { .. })));
+        assert_eq!(launchd::step_labels(&steps), vec!["com.hyeongsu.teamclaude".to_string()]);
+    }
+
+    #[test]
+    fn plan_restart_legacy_kickstarts_loaded_and_bootstraps_stopped_ones() {
+        use launchd::LaunchctlStep as S;
+        let olds = vec![
+            legacy("com.hyeongsu.teambuild", Some("/a/com.hyeongsu.teambuild.plist"), true, Some(5)),
+            legacy("com.hyeongsu.teamcursor", Some("/a/com.hyeongsu.teamcursor.plist"), false, None),
+            // Loaded without a plist on disk still restarts in place.
+            legacy("com.hyeongsu.teamgrok", None, true, None),
+        ];
+        assert_eq!(
+            launchd::plan_restart_legacy(&olds),
+            vec![
+                S::Kickstart { label: "com.hyeongsu.teambuild".into(), restart: true },
+                S::Enable { label: "com.hyeongsu.teamcursor".into() },
+                S::Bootstrap { plist: "/a/com.hyeongsu.teamcursor.plist".into() },
+                S::Kickstart { label: "com.hyeongsu.teamcursor".into(), restart: false },
+                S::Kickstart { label: "com.hyeongsu.teamgrok".into(), restart: true },
+            ]
+        );
+        assert!(launchd::plan_restart_legacy(&[legacy("x", None, false, None)]).is_empty());
+    }
+
+    #[test]
+    fn exit_wait_uses_plist_exit_timeout_else_launchd_default() {
+        let with = "<dict>\n  <key>ExitTimeOut</key>\n  <integer>45</integer>\n</dict>";
+        assert_eq!(launchd::plist_exit_timeout_secs(with), Some(45));
+        assert_eq!(launchd::exit_wait(Some(with)), Duration::from_secs(45));
+        let zero = "<key>ExitTimeOut</key><integer>0</integer>";
+        assert_eq!(launchd::exit_wait(Some(zero)), Duration::from_secs(launchd::LAUNCHD_DEFAULT_EXIT_TIMEOUT_SECS));
+        let none = "<dict><key>KeepAlive</key><true/></dict>";
+        assert_eq!(launchd::exit_wait(Some(none)), Duration::from_secs(20));
+        assert_eq!(launchd::exit_wait(None), Duration::from_secs(20));
+        // ExitTimeOut key not followed by an integer is ignored.
+        assert_eq!(launchd::plist_exit_timeout_secs("<key>ExitTimeOut</key><string>9</string><integer>3</integer>"), None);
     }
 
     #[test]

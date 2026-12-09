@@ -1,9 +1,10 @@
 #![cfg(target_os = "macos")]
 
 use crate::launchd::{
-    find_entry, legacy_backup_path, legacy_running_detail, legacy_services_from,
-    parse_launchctl_list, plist_env_value, pool_for_service_label, render_plist, xml_escape,
-    LaunchctlEntry,
+    exit_wait, find_entry, legacy_running_detail, legacy_services_from, parse_launchctl_list,
+    plan_restart_legacy, plan_retire_legacy, plan_service_install, plan_service_start,
+    plan_service_stop, plan_stop_legacy, plist_env_value, pool_for_service_label, render_plist,
+    step_labels, xml_escape, LaunchctlEntry, LaunchctlStep, RetirePlan,
 };
 use crate::{ProcessIdentity, ServiceConfig, ServiceStatus};
 use anyhow::{anyhow, Context, Result};
@@ -13,7 +14,7 @@ use std::os::unix::fs::{symlink, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const PLATFORM_NAME: &str = "macos";
 
@@ -122,54 +123,107 @@ fn launchctl_bootout(label: &str) -> Result<()> {
     Ok(())
 }
 
-/// Boot out `pool`'s legacy LaunchAgents (other than `keep`), wait for their processes to exit so the
-/// port is free, and move their plists out of `LaunchAgents` so launchd never loads them again.
-fn retire_legacy_except(pool: &str, keep: Option<&str>) -> Result<Vec<crate::LegacyService>> {
+/// Execute one planned step (plans come from `crate::launchd::plan_*`, which are unit-tested).
+fn run_step(step: &LaunchctlStep) -> Result<()> {
+    let domain = gui_domain();
+    match step {
+        LaunchctlStep::WritePlist { path, contents } => {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            write_atomic_file(path, contents.as_bytes(), false)
+        }
+        LaunchctlStep::Bootout { label } => launchctl_bootout(label),
+        LaunchctlStep::Enable { label } => launchctl_run(&["enable", &format!("{domain}/{label}")]),
+        LaunchctlStep::Bootstrap { plist } => {
+            launchctl_run(&["bootstrap", &domain, &plist.to_string_lossy()])
+        }
+        LaunchctlStep::Kickstart { label, restart } => {
+            let target = format!("{domain}/{label}");
+            if *restart {
+                launchctl_run(&["kickstart", "-k", &target])
+            } else {
+                launchctl_run(&["kickstart", &target])
+            }
+        }
+        LaunchctlStep::WaitExit { label, pid, timeout } => {
+            let deadline = Instant::now() + *timeout;
+            while is_process_alive(*pid) {
+                if Instant::now() >= deadline {
+                    return Err(anyhow!(
+                        "{label} (pid {pid}) is still running {}s after bootout",
+                        timeout.as_secs()
+                    ));
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            Ok(())
+        }
+        LaunchctlStep::MovePlist { label, from, to } => {
+            if let Some(parent) = to.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::rename(from, to).with_context(|| {
+                format!("failed to move {label} plist {} to {}", from.display(), to.display())
+            })
+        }
+    }
+}
+
+fn run_steps(steps: &[LaunchctlStep]) -> Result<()> {
+    steps.iter().try_for_each(run_step)
+}
+
+/// `ExitTimeOut`-based wait for a legacy job's process (launchd default when the plist has none).
+fn legacy_exit_wait(svc: &crate::LegacyService) -> Duration {
+    let text = svc.path.as_deref().and_then(|p| fs::read_to_string(p).ok());
+    exit_wait(text.as_deref())
+}
+
+/// Plan retiring `pool`'s legacy LaunchAgents (other than `keep`): bootout, wait for the process to
+/// exit so the port is free, and move the plists out of `LaunchAgents` so launchd never loads them again.
+fn plan_retire_for(pool: &str, keep: Option<&str>) -> Result<RetirePlan> {
     let entries = launchctl_entries()?;
-    let mut retired = legacy_services_from(pool, keep, &entries, existing_plist);
-    let backup_dir = legacy_backup_dir();
+    let legacy = legacy_services_from(pool, keep, &entries, existing_plist);
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    for svc in &mut retired {
-        if svc.loaded {
-            launchctl_bootout(&svc.label)
-                .with_context(|| format!("failed to unload legacy LaunchAgent {}", svc.label))?;
-        }
-        if let Some(pid) = svc.pid {
-            let mut gone = false;
-            for _ in 0..100 {
-                if !is_process_alive(pid) {
-                    gone = true;
-                    break;
-                }
-                thread::sleep(Duration::from_millis(50));
-            }
-            if !gone {
-                return Err(anyhow!(
-                    "legacy LaunchAgent {} (pid {pid}) is still running after bootout",
-                    svc.label
-                ));
-            }
-        }
-        svc.loaded = false;
-        svc.running = false;
-        svc.pid = None;
-        if let Some(plist) = svc.path.take() {
-            fs::create_dir_all(&backup_dir)?;
-            let backup = legacy_backup_path(&backup_dir, &svc.label, secs, Path::exists);
-            fs::rename(&plist, &backup).with_context(|| {
-                format!(
-                    "failed to move legacy plist {} to {}",
-                    plist.display(),
-                    backup.display()
-                )
-            })?;
-            svc.path = Some(backup);
-        }
-    }
-    Ok(retired)
+    Ok(plan_retire_legacy(
+        &legacy,
+        &legacy_backup_dir(),
+        secs,
+        legacy_exit_wait,
+        Path::exists,
+    ))
+}
+
+fn retire_legacy_except(pool: &str, keep: Option<&str>) -> Result<Vec<crate::LegacyService>> {
+    let plan = plan_retire_for(pool, keep)?;
+    run_steps(&plan.steps).context("failed to retire legacy LaunchAgent")?;
+    Ok(plan.retired)
+}
+
+/// Legacy services of `pool` (fresh `launchctl list`) restricted to `labels`.
+fn legacy_state_of(pool: &str, labels: &[String]) -> Vec<crate::LegacyService> {
+    detect_legacy_services(pool)
+        .into_iter()
+        .filter(|svc| labels.contains(&svc.label))
+        .collect()
+}
+
+pub fn stop_legacy_services(pool: &str) -> Result<Vec<crate::LegacyService>> {
+    let legacy = legacy_services_from(pool, None, &launchctl_entries()?, existing_plist);
+    let steps = plan_stop_legacy(&legacy, legacy_exit_wait);
+    run_steps(&steps).context("failed to stop legacy LaunchAgent")?;
+    Ok(legacy_state_of(pool, &step_labels(&steps)))
+}
+
+pub fn restart_legacy_services(pool: &str) -> Result<Vec<crate::LegacyService>> {
+    let legacy = legacy_services_from(pool, None, &launchctl_entries()?, existing_plist);
+    let steps = plan_restart_legacy(&legacy);
+    run_steps(&steps).context("failed to restart legacy LaunchAgent")?;
+    Ok(legacy_state_of(pool, &step_labels(&steps)))
 }
 
 /// Backups of retired legacy plists (outside `LaunchAgents`, which launchd loads wholesale at login).
@@ -201,16 +255,29 @@ pub fn service_install(config: &ServiceConfig) -> Result<ServiceStatus> {
         fs::create_dir_all(parent)?;
     }
     // A legacy agent on the same port would make the new KeepAlive service crash-loop on EADDRINUSE.
-    let retired = retire_legacy_except(&config.pool, Some(&config.label))?;
-    fs::create_dir_all(launch_agents_dir())?;
+    let retire = plan_retire_for(&config.pool, Some(&config.label))?;
+    run_steps(&retire.steps).context("failed to retire legacy LaunchAgent")?;
+    let retired = retire.retired.clone();
     let path = plist_path(&config.label);
-    let plist = render_plist(config);
-    write_atomic_file(&path, plist.as_bytes(), false)?;
-
-    let domain = gui_domain();
-    launchctl_bootout(&config.label)?;
-    launchctl_run(&["enable", &format!("{domain}/{}", config.label)])?;
-    launchctl_run(&["bootstrap", &domain, &path.to_string_lossy()])?;
+    let steps = plan_service_install(&retire, &config.label, &path, render_plist(config));
+    if let Err(err) = run_steps(&steps[retire.steps.len()..]) {
+        if retire.undo.is_empty() {
+            return Err(err);
+        }
+        // Put the retired legacy agents back so the pool is not left without any server.
+        let backups: Vec<String> = retired
+            .iter()
+            .filter_map(|r| r.path.as_ref().map(|p| format!("{} → {}", r.label, p.display())))
+            .collect();
+        let restore = match run_steps(&retire.undo) {
+            Ok(()) => "legacy LaunchAgent restored".to_string(),
+            Err(undo_err) => format!("restoring legacy LaunchAgent failed: {undo_err:#}"),
+        };
+        return Err(err.context(format!(
+            "service install failed after retiring legacy LaunchAgent (backups: {}); {restore}",
+            backups.join(", ")
+        )));
+    }
     let mut status = service_status(&config.label)?;
     if !retired.is_empty() {
         let names: Vec<String> = retired
@@ -274,29 +341,14 @@ pub fn service_status(label: &str) -> Result<ServiceStatus> {
 }
 
 pub fn service_start(label: &str) -> Result<()> {
-    let domain = gui_domain();
     let path = plist_path(label);
-    let target = format!("{domain}/{label}");
     let loaded = find_entry(&launchctl_entries()?, label).is_some();
-    if !loaded {
-        // `kickstart` only works on a loaded job; an unloaded (or disabled) plist must be bootstrapped first.
-        if !path.exists() {
-            return Err(anyhow!(
-                "service {label} is not installed ({} missing)",
-                path.display()
-            ));
-        }
-        launchctl_run(&["enable", &target])?;
-        launchctl_run(&["bootstrap", &domain, &path.to_string_lossy()])?;
-    }
-    launchctl_run(&["kickstart", &target])
+    run_steps(&plan_service_start(label, loaded, &path, path.exists())?)
 }
 
 pub fn service_stop(label: &str) -> Result<()> {
-    if find_entry(&launchctl_entries()?, label).is_none() {
-        return Ok(());
-    }
-    launchctl_bootout(label)
+    let loaded = find_entry(&launchctl_entries()?, label).is_some();
+    run_steps(&plan_service_stop(label, loaded))
 }
 
 pub fn service_restart(label: &str) -> Result<()> {

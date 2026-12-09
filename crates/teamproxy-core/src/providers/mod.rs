@@ -4,6 +4,7 @@ pub mod agy;
 pub mod anthropic;
 pub mod codex;
 pub mod cursor;
+pub mod enrich;
 pub mod gateway;
 pub mod grok;
 

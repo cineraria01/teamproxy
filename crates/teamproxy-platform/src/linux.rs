@@ -507,6 +507,14 @@ pub fn retire_legacy_services(_pool: &str) -> Result<Vec<crate::LegacyService>> 
     Ok(Vec::new())
 }
 
+pub fn stop_legacy_services(_pool: &str) -> Result<Vec<crate::LegacyService>> {
+    Ok(Vec::new())
+}
+
+pub fn restart_legacy_services(_pool: &str) -> Result<Vec<crate::LegacyService>> {
+    Ok(Vec::new())
+}
+
 pub fn default_codex_bin_candidates() -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Ok(exe) = std::env::current_exe() {

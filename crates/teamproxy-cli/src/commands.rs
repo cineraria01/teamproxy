@@ -28,10 +28,10 @@ use teamproxy_core::config::{
     PoolKind, RemoteClientConfig, RemoteConfig, TeamProxyConfig,
 };
 use teamproxy_core::providers::agy::{
-    build_agy_run_env, load_agy_code_assist, login_agy_oauth, parse_agy_credentials,
-    parse_agy_stored_login, read_agy_keychain_login, refresh_agy_access_token, resolve_agy_bin,
-    resolve_agy_oauth_client,
+    build_agy_run_env, login_agy_oauth, parse_agy_credentials, parse_agy_stored_login,
+    read_agy_keychain_login, resolve_agy_bin, resolve_agy_oauth_client,
 };
+use teamproxy_core::providers::enrich::enrich_oauth_input as core_enrich_oauth_input;
 use teamproxy_core::providers::anthropic::{
     fetch_profile, import_credentials as import_claude_credentials, login_anthropic_oauth,
 };
@@ -40,15 +40,13 @@ use teamproxy_core::providers::codex::{
     resolve_codex_cli_bin, revoke_codex_refresh_token, CodexCredentials,
 };
 use teamproxy_core::providers::cursor::{
-    build_cursor_run_env, fetch_cursor_me, fetch_cursor_usage, login_cursor_browser,
-    read_cursor_local_login, resolve_cursor_bin,
+    build_cursor_run_env, login_cursor_browser, read_cursor_local_login, resolve_cursor_bin,
 };
 use teamproxy_core::providers::gateway::{
     build_gateway_run_env, resolve_account_base_url, GatewayPreset,
 };
 use teamproxy_core::providers::grok::{
-    build_grok_run_env, fetch_grok_user, login_grok_device, read_grok_auth_file,
-    refresh_grok_access_token, resolve_grok_bin,
+    build_grok_run_env, login_grok_device, read_grok_auth_file, resolve_grok_bin,
 };
 use teamproxy_core::subscription::{
     apply_subscription_cancellation, cancellation_ends_at, selector_matches,
@@ -57,8 +55,9 @@ use teamproxy_core::tls::build_http_client;
 use teamproxy_platform::{
     create_multicall_link, default_bin_dir, default_config_dir, default_log_dir,
     default_tailscale_bin, detect_legacy_services, is_process_alive, open_browser,
-    remove_multicall_link, resolve_binary_in_path, retire_legacy_services, send_sighup,
-    service_install, service_restart, service_status, service_stop, service_uninstall,
+    remove_multicall_link, resolve_binary_in_path, restart_legacy_services, retire_legacy_services,
+    send_sighup, service_install, service_restart, service_status, service_stop,
+    service_uninstall, stop_legacy_services,
     terminate_verified_process, write_atomic_file, LegacyService, ProcessIdentity, ServiceConfig,
 };
 use teamproxy_server::remote::{
@@ -104,6 +103,32 @@ pub fn multicall_command_needle() -> String {
     first[..common].to_string()
 }
 
+/// The pool an `argv[1]` pool prefix names: a pool name (`claude`, `anthropic`, `codex`, …,
+/// including the `pool_key` / provider strings daemon and service children are started with)
+/// or a multicall alias name (`teamclaude`, …).
+fn pool_prefix(arg: &str) -> Option<PoolKind> {
+    let lower = arg.to_ascii_lowercase();
+    let named = match lower.as_str() {
+        "claude" | "anthropic" => Some(PoolKind::Anthropic),
+        "codex" => Some(PoolKind::Codex),
+        "agy" => Some(PoolKind::Agy),
+        "grok" => Some(PoolKind::Grok),
+        "cursor" | "build" => Some(PoolKind::Cursor),
+        "gateway" | "gw" => Some(PoolKind::Gateway),
+        _ => None,
+    };
+    named.or_else(|| {
+        MULTICALL_BIN_NAMES
+            .iter()
+            .find(|(name, _)| *name == lower)
+            .and_then(|(_, pool)| *pool)
+    })
+}
+
+/// Contract with the processes teamproxy starts itself: a daemon child
+/// ([`ServerOverrides::daemon_child_args`]) and an OS service ([`service_program_args`]) run
+/// `<current exe> <pool> server …`. Whatever name that exe has (`teamproxy`, or an alias such
+/// as `teamclaude`), this resolves back to the same pool and the `server` command.
 pub fn resolve_multicall(argv: &[String]) -> ResolvedInvocation {
     let bin_stem = argv
         .first()
@@ -119,22 +144,22 @@ pub fn resolve_multicall(argv: &[String]) -> ResolvedInvocation {
 
     let mut rest: Vec<String> = argv.iter().skip(1).cloned().collect();
     let mut from_prefix = None;
-    // A pool alias (`teamclaude`, …) already names its pool; only the generic `teamproxy`
-    // binary reads a pool prefix from `argv[1]`, so `teamclaude codex …` is never re-routed.
-    if let Some(first) = rest.first().filter(|_| from_bin.is_none()) {
-        let lower = first.to_ascii_lowercase();
-        let matched = match lower.as_str() {
-            "claude" | "anthropic" => Some(PoolKind::Anthropic),
-            "codex" => Some(PoolKind::Codex),
-            "agy" => Some(PoolKind::Agy),
-            "grok" => Some(PoolKind::Grok),
-            "cursor" | "build" => Some(PoolKind::Cursor),
-            "gateway" | "gw" => Some(PoolKind::Gateway),
-            _ => None,
-        };
-        if let Some(p) = matched {
-            from_prefix = Some(p);
-            rest.remove(0);
+    if let Some(prefix_pool) = rest.first().and_then(|a| pool_prefix(a)) {
+        match from_bin {
+            // Generic `teamproxy <pool> …`: the prefix picks the pool.
+            None => {
+                from_prefix = Some(prefix_pool);
+                rest.remove(0);
+            }
+            // `teamclaude claude …` / `teamclaude anthropic …`: a redundant prefix for the
+            // alias's own pool is dropped. Daemon children and OS services are started as
+            // `<exe> <pool> server …`, and on macOS `current_exe()` may still be the alias
+            // symlink (older service definitions certainly are).
+            Some(bin_pool) if bin_pool == prefix_pool => {
+                rest.remove(0);
+            }
+            // Another pool's name after an alias is a command/argument, never a re-route.
+            Some(_) => {}
         }
     }
 
@@ -567,6 +592,24 @@ impl ServerOverrides {
     }
 }
 
+/// The real binary behind this process. macOS `current_exe()` can return the alias symlink
+/// (`~/.local/bin/teamclaude`); children and OS services must run the binary itself.
+fn canonical_current_exe() -> Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    exe.canonicalize()
+        .map_err(|e| anyhow!("실행 파일 경로를 정규화하지 못했습니다({}): {e}", exe.display()))
+}
+
+/// argv (after the program) an OS service runs the pool server with.
+pub fn service_program_args(pool: PoolKind, cfg_path: &Path) -> Vec<String> {
+    vec![
+        pool.as_provider_str().to_string(),
+        "server".to_string(),
+        "--config".to_string(),
+        cfg_path.to_string_lossy().to_string(),
+    ]
+}
+
 async fn cmd_server(pool: PoolKind, config_path: &Path, args: &[String]) -> Result<i32> {
     let overrides = ServerOverrides::from_args(args)?;
     let mut cfg = load_or_create_config(config_path, pool)?;
@@ -675,7 +718,7 @@ async fn start_daemon_server(
     if let Some((port, pid, _)) = probe_running_server(config_path, cfg).await {
         return Ok(DaemonOutcome { port, pid, already_running: true });
     }
-    let exe = std::env::current_exe()?;
+    let exe = canonical_current_exe()?;
     let log_dir = default_log_dir();
     std::fs::create_dir_all(&log_dir)?;
     let log_path = log_dir.join(format!("{}.log", pool.pool_key()));
@@ -782,8 +825,8 @@ struct StopOutcome {
     /// The OS service label when the service manager stopped it.
     service: Option<String>,
     pid: Option<u32>,
-    /// Legacy services retired (unloaded, definition backed up) so they cannot respawn the server.
-    legacy_retired: Vec<LegacyService>,
+    /// Legacy services stopped for this session (definitions kept: they start again at login).
+    legacy_stopped: Vec<LegacyService>,
 }
 
 impl StopOutcome {
@@ -792,7 +835,7 @@ impl StopOutcome {
             "ok": true,
             "stopped": self.stopped,
             "pid": self.pid,
-            "legacyRetired": serde_json::to_value(&self.legacy_retired).unwrap_or_else(|_| json!([])),
+            "legacyStopped": serde_json::to_value(&self.legacy_stopped).unwrap_or_else(|_| json!([])),
         });
         if let Some(ref label) = self.service {
             v["service"] = json!(label);
@@ -816,38 +859,74 @@ impl StopOutcome {
             }
             _ => println!("[{}] 실행 중인 서버가 없습니다.", pool.display_title()),
         }
-        for l in &self.legacy_retired {
-            match l.path {
-                Some(ref p) => println!(
-                    "[{}] 옛 서비스 {}를 정리했습니다 (정의 파일 백업: {}).",
-                    pool.display_title(),
-                    l.label,
-                    p.display()
-                ),
-                None => println!("[{}] 옛 서비스 {}를 정리했습니다.", pool.display_title(), l.label),
-            }
+        for l in &self.legacy_stopped {
+            println!(
+                "[{}] 옛 서비스 {}를 이번 세션 동안 내렸습니다 (정의는 그대로라 다음 로그인 때 다시 뜹니다).",
+                pool.display_title(),
+                l.label
+            );
         }
     }
 }
 
-/// Retire legacy services (e.g. `com.hyeongsu.teamclaude`) that serve the same pool, so they
-/// cannot respawn a stopped server or fight a new one for the port. They run the default pool
-/// config, so only a stop of that config touches them (a temporary or custom config never does).
-fn retire_legacy_for_config(pool: PoolKind, config_path: &Path) -> Result<Vec<LegacyService>> {
-    if !service_manages_config(pool, config_path)
-        || detect_legacy_services(pool.pool_key()).is_empty()
-    {
-        return Ok(Vec::new());
-    }
-    retire_legacy_services(pool.pool_key())
+/// Whether a legacy service (e.g. `com.hyeongsu.teamclaude`) is the one serving this pool's
+/// config. Legacy services run the default pool config, so a temporary or custom config never
+/// touches them; a legacy service counts when its definition exists or it is loaded.
+pub fn legacy_owns_server(owns_config: bool, legacy: &[LegacyService]) -> bool {
+    owns_config && legacy.iter().any(|l| l.loaded || l.running || l.path.is_some())
 }
 
-/// Stop whatever serves `config_path`: legacy services for the pool are retired first, then the
-/// server goes down through the OS service manager when it owns it, else by signalling the
-/// verified pid from `.server.json`.
+/// `stop` brings loaded legacy services down for this session only (never retires them —
+/// that is `install --service`'s job). Returns whether to call `stop_legacy_services`.
+pub fn plan_stop_legacy(owns_config: bool, legacy: &[LegacyService]) -> bool {
+    owns_config && legacy.iter().any(|l| l.loaded || l.running)
+}
+
+/// Whether `stop` actually stopped a running server: a legacy service that was running before
+/// the bootout, the new OS service, or the verified `.server.json` pid.
+pub fn stop_result_stopped(legacy_running_before: bool, service_stopped: bool, pid_terminated: bool) -> bool {
+    legacy_running_before || service_stopped || pid_terminated
+}
+
+/// How `restart` brings a pool server back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestartPlan {
+    /// The installed (new) OS service owns the config: restart it.
+    Service(String),
+    /// A legacy service owns the pool server: kickstart it (its definition stays).
+    Legacy,
+    /// No service owns it: stop the server, start a background daemon.
+    Daemon,
+}
+
+pub fn plan_restart(
+    owns_config: bool,
+    service_installed: bool,
+    label: &str,
+    legacy: &[LegacyService],
+) -> RestartPlan {
+    if owns_config && service_installed {
+        RestartPlan::Service(label.to_string())
+    } else if legacy_owns_server(owns_config, legacy) {
+        RestartPlan::Legacy
+    } else {
+        RestartPlan::Daemon
+    }
+}
+
+/// Stop whatever serves `config_path`: loaded legacy services for the pool are taken down for
+/// this session first (so launchd cannot respawn the server), then the server goes down through
+/// the OS service manager when it owns it, else by signalling the verified pid from `.server.json`.
 async fn stop_server(pool: PoolKind, config_path: &Path) -> Result<StopOutcome> {
     let cfg = load_config(config_path)?.unwrap_or_else(|| TeamProxyConfig::create_default(pool));
-    let legacy_retired = retire_legacy_for_config(pool, config_path)?;
+    let owns_config = service_manages_config(pool, config_path);
+    let legacy = if owns_config { detect_legacy_services(pool.pool_key()) } else { Vec::new() };
+    let legacy_running_before = legacy.iter().any(|l| l.running);
+    let legacy_stopped = if plan_stop_legacy(owns_config, &legacy) {
+        stop_legacy_services(pool.pool_key())?
+    } else {
+        Vec::new()
+    };
     let state = read_server_state(config_path);
     let state_pid = state.as_ref().map(|s| s.pid);
 
@@ -855,23 +934,34 @@ async fn stop_server(pool: PoolKind, config_path: &Path) -> Result<StopOutcome> 
         service_stop(&label)?;
         clear_server_state(config_path);
         return Ok(StopOutcome {
-            stopped: true,
+            stopped: stop_result_stopped(legacy_running_before, true, false),
             service: Some(label),
             pid: state_pid,
-            legacy_retired,
+            legacy_stopped,
         });
     }
 
     let Some(state) = state else {
-        if probe_running_server(config_path, &cfg).await.is_none() {
-            return Ok(StopOutcome { stopped: false, service: None, pid: None, legacy_retired });
+        if legacy_running_before || probe_running_server(config_path, &cfg).await.is_none() {
+            return Ok(StopOutcome {
+                stopped: stop_result_stopped(legacy_running_before, false, false),
+                service: None,
+                pid: None,
+                legacy_stopped,
+            });
         }
         return Err(anyhow!("실행 중인 서버의 상태 파일(.server.json)이 없어 안전하게 중지할 수 없습니다."));
     };
 
-    let stopped = terminate_verified_process(&server_identity(&state))?;
+    // After a legacy bootout the recorded pid is usually gone already (terminate → false).
+    let terminated = terminate_verified_process(&server_identity(&state))?;
     clear_server_state(config_path);
-    Ok(StopOutcome { stopped, service: None, pid: Some(state.pid), legacy_retired })
+    Ok(StopOutcome {
+        stopped: stop_result_stopped(legacy_running_before, false, terminated),
+        service: None,
+        pid: Some(state.pid),
+        legacy_stopped,
+    })
 }
 
 /// The identity a `.server.json` pid must prove before it is signalled: its recorded start
@@ -899,18 +989,43 @@ async fn cmd_restart(pool: PoolKind, config_path: &Path, args: &[String]) -> Res
     let as_json = has_flag(args, "--json");
     let overrides = ServerOverrides::from_args(args)?;
     let label = ServiceConfig::default_label(pool.pool_key());
-    // An installed service (running or not) owns this config: restart it through the service
+    // A service that owns this config (running or not) is restarted through its service
     // manager instead of spawning a stray daemon that would fight it for the port.
-    let service_installed = service_manages_config(pool, config_path)
-        && service_status(&label).is_ok_and(|st| st.installed);
-    if service_installed {
-        service_restart(&label)?;
-        if as_json {
-            println!("{}", json!({ "ok": true, "restarted": true, "service": label }));
-        } else {
-            println!("[{}] OS 서비스를 재시작했습니다 ({label}).", pool.display_title());
+    let owns_config = service_manages_config(pool, config_path);
+    let service_installed = owns_config && service_status(&label).is_ok_and(|st| st.installed);
+    let legacy = if owns_config { detect_legacy_services(pool.pool_key()) } else { Vec::new() };
+    match plan_restart(owns_config, service_installed, &label, &legacy) {
+        RestartPlan::Service(label) => {
+            service_restart(&label)?;
+            if as_json {
+                println!("{}", json!({ "ok": true, "restarted": true, "service": label }));
+            } else {
+                println!("[{}] OS 서비스를 재시작했습니다 ({label}).", pool.display_title());
+            }
+            return Ok(0);
         }
-        return Ok(0);
+        RestartPlan::Legacy => {
+            let restarted = restart_legacy_services(pool.pool_key())?;
+            let ok = !restarted.is_empty();
+            if as_json {
+                println!(
+                    "{}",
+                    json!({
+                        "ok": ok,
+                        "restarted": ok,
+                        "legacyRestarted": serde_json::to_value(&restarted).unwrap_or_else(|_| json!([])),
+                    })
+                );
+            } else if ok {
+                for l in &restarted {
+                    println!("[{}] 옛 서비스 {}를 재시작했습니다.", pool.display_title(), l.label);
+                }
+            } else {
+                eprintln!("[{}] 옛 서비스를 다시 띄우지 못했습니다.", pool.display_title());
+            }
+            return Ok(if ok { 0 } else { 1 });
+        }
+        RestartPlan::Daemon => {}
     }
     let stopped = stop_server(pool, config_path).await?;
     if !as_json {
@@ -1389,7 +1504,9 @@ async fn cmd_login(pool: PoolKind, config_path: &Path, args: &[String]) -> Resul
 
     let import_input =
         oauth_login_input(pool, config_path, &cfg, preferred_name, device_auth, as_json).await?;
+    let new_refresh = import_input.refresh_token.clone();
     let saved = save_oauth_account(pool, config_path, import_input, None).await?;
+    revoke_replaced_login_token(pool, &saved, new_refresh.as_deref()).await;
     if as_json {
         println!("{}", format_login_done_ok(&saved.name, Some(saved.applied)));
     } else {
@@ -1643,16 +1760,8 @@ fn cache_agy_oauth_client(config_path: &Path, client_id: &str, client_secret: &s
     });
 }
 
-/// How close to expiry a token may be before login/import refreshes it first.
-const IMPORT_REFRESH_MARGIN_MS: i64 = 5 * 60 * 1000;
-
-fn expires_within(expires_at: Option<i64>, margin_ms: i64) -> bool {
-    expires_at.is_some_and(|t| t <= now_ms() + margin_ms)
-}
-
-/// Fill the account metadata the server needs (identity, plan, tier, project) the same way for
-/// `login` and `import`, refreshing a token that is about to expire where the pool allows it.
-/// `grok_client_id` is the OAuth client the imported Grok tokens were issued to.
+/// The shared core enrichment (`teamproxy_core::providers::enrich`), with the Antigravity
+/// OAuth client it resolved cached in this config (a failed cache write is not an error).
 async fn enrich_oauth_input(
     pool: PoolKind,
     config_path: &Path,
@@ -1660,112 +1769,49 @@ async fn enrich_oauth_input(
     input: &mut OAuthImportInput,
     grok_client_id: Option<&str>,
 ) -> Result<()> {
-    match pool {
-        PoolKind::Agy => {
-            if expires_within(input.expires_at, IMPORT_REFRESH_MARGIN_MS) {
-                let refresh = input
-                    .refresh_token
-                    .clone()
-                    .ok_or_else(|| anyhow!("Antigravity 토큰이 만료되었고 갱신 토큰이 없습니다. 다시 로그인하세요."))?;
-                let bin = resolve_agy_bin();
-                let resolved =
-                    resolve_agy_oauth_client(cfg, None, bin.is_file().then_some(bin.as_path()), None)
-                        .await?;
-                cache_agy_oauth_client(config_path, &resolved.client_id, &resolved.client_secret);
-                let fresh = refresh_agy_access_token(
-                    &refresh,
-                    Some(&resolved.client_id),
-                    Some(&resolved.client_secret),
-                    cfg.agy_token_url.as_deref(),
-                )
-                .await
-                .map_err(|e| anyhow!("Antigravity 토큰 갱신 실패: {e}"))?;
-                apply_refreshed(input, fresh);
-            }
-            if let Ok(ca) =
-                load_agy_code_assist(&input.access_token, &cfg.effective_upstream(), None).await
-            {
-                input.plan_type = ca.tier_id.clone().or(input.plan_type.take());
-                input.tier_id = ca.tier_id.or(input.tier_id.take());
-                input.project_id = ca.project_id.or(input.project_id.take());
-            }
-        }
-        PoolKind::Grok => {
-            if expires_within(input.expires_at, IMPORT_REFRESH_MARGIN_MS) {
-                let refresh = input
-                    .refresh_token
-                    .clone()
-                    .ok_or_else(|| anyhow!("Grok 토큰이 만료되었고 갱신 토큰이 없습니다. 다시 로그인하세요."))?;
-                let client_id = grok_client_id.or(cfg.grok_oauth_client_id.as_deref());
-                let fresh =
-                    refresh_grok_access_token(&refresh, client_id, cfg.grok_token_url.as_deref())
-                        .await
-                        .map_err(|e| anyhow!("Grok 토큰 갱신 실패: {e}"))?;
-                apply_refreshed(input, fresh);
-            }
-            if let Ok(user) = fetch_grok_user(
-                &input.access_token,
-                &cfg.effective_upstream(),
-                cfg.grok_client_version.as_deref(),
-            )
-            .await
-            {
-                input.account_uuid = user.user_id.or(input.account_uuid.take());
-                input.email = user.email.or(input.email.take());
-                input.team_id = user.team_id.or(input.team_id.take());
-                input.plan_type = user.tier.or(input.plan_type.take());
-            }
-        }
-        PoolKind::Cursor => {
-            // Cursor rotates nothing a CLI import could use: an expired token is useless.
-            if expires_within(input.expires_at, 0) {
-                return Err(anyhow!(
-                    "Cursor 로그인 토큰이 만료되었습니다. `cursor-agent login` 또는 `teambuild login`으로 다시 로그인하세요."
-                ));
-            }
-            let upstream = cfg.effective_upstream();
-            if let Ok(me) = fetch_cursor_me(&input.access_token, &upstream).await {
-                input.account_uuid = me.user_id.or(input.account_uuid.take());
-                input.email = me.email.or(input.email.take());
-            }
-            if let Ok(usage) = fetch_cursor_usage(&input.access_token, &upstream).await {
-                input.plan_type = usage.plan_name.or(input.plan_type.take());
-            }
-        }
-        PoolKind::Anthropic | PoolKind::Codex | PoolKind::Gateway => {}
+    let outcome = core_enrich_oauth_input(pool, cfg, input, grok_client_id).await?;
+    if let Some((id, secret)) = outcome.agy_oauth_client {
+        cache_agy_oauth_client(config_path, &id, &secret);
     }
     Ok(())
-}
-
-fn apply_refreshed(
-    input: &mut OAuthImportInput,
-    fresh: teamproxy_core::providers::RefreshedTokens,
-) {
-    input.access_token = fresh.access_token;
-    if let Some(rt) = fresh.refresh_token.filter(|s| !s.is_empty()) {
-        input.refresh_token = Some(rt);
-    }
-    if fresh.id_token.is_some() {
-        input.id_token = fresh.id_token;
-    }
-    if fresh.expires_at.is_some() {
-        input.expires_at = fresh.expires_at;
-    }
-    if fresh.email.is_some() {
-        input.email = fresh.email;
-    }
 }
 
 /// An OAuth account written to the config.
 struct SavedAccount {
     name: String,
     applied: &'static str,
+    /// The refresh token the saved account had before (it may now be orphaned).
+    previous_refresh_token: Option<String>,
+    /// Config as written (revoke endpoint overrides etc.).
+    config: TeamProxyConfig,
+}
+
+/// The Codex refresh token a new *login* (login / reauth) replaces and should revoke: the
+/// previous one, when it differs from the new one. Import never revokes — it copies tokens the
+/// local Codex CLI still uses, and revoking the older one could log both out.
+pub fn codex_refresh_to_revoke(
+    pool: PoolKind,
+    previous: Option<&str>,
+    new: Option<&str>,
+) -> Option<String> {
+    if pool != PoolKind::Codex {
+        return None;
+    }
+    let prev = previous.filter(|p| !p.is_empty())?;
+    (Some(prev) != new).then(|| prev.to_string())
+}
+
+/// After a fresh login replaced an account's tokens, revoke the Codex refresh token it orphaned.
+async fn revoke_replaced_login_token(pool: PoolKind, saved: &SavedAccount, new_refresh: Option<&str>) {
+    if let Some(rt) = codex_refresh_to_revoke(pool, saved.previous_refresh_token.as_deref(), new_refresh) {
+        let _ = revoke_codex_refresh_token(&rt, saved.config.codex_revoke_url.as_deref()).await;
+    }
 }
 
 /// Save a logged-in / imported OAuth account through `plan_oauth_import` (metadata merge,
-/// `subscriptionDisabled` reset), revoke a replaced Codex refresh token, and tell a running
-/// server. With `must_replace = Some(name)` the plan has to land on that existing account
-/// (reauth) or nothing is written.
+/// `subscriptionDisabled` reset) and tell a running server. Revoking a replaced token is the
+/// caller's decision (login / reauth do, import does not). With `must_replace = Some(name)`
+/// the plan has to land on that existing account (reauth) or nothing is written.
 async fn save_oauth_account(
     pool: PoolKind,
     config_path: &Path,
@@ -1791,16 +1837,13 @@ async fn save_oauth_account(
         Ok(())
     })?;
 
-    if pool == PoolKind::Codex {
-        if let Some(prev_rt) = old_refresh {
-            if Some(prev_rt.as_str()) != input.refresh_token.as_deref() {
-                let _ = revoke_codex_refresh_token(&prev_rt, updated_cfg.codex_revoke_url.as_deref()).await;
-            }
-        }
-    }
-
     let applied = notify_running_server_sync(config_path, &updated_cfg).await;
-    Ok(SavedAccount { name: saved_name, applied })
+    Ok(SavedAccount {
+        name: saved_name,
+        applied,
+        previous_refresh_token: old_refresh,
+        config: updated_cfg,
+    })
 }
 
 async fn cmd_import(pool: PoolKind, config_path: &Path, args: &[String]) -> Result<i32> {
@@ -2080,7 +2123,9 @@ async fn cmd_reauth(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
         return Err(anyhow!("로그인한 계정이 \"{name}\"과 일치하지 않아 중단했습니다."));
     }
     input.source = "reauth".to_string();
+    let new_refresh = input.refresh_token.clone();
     let saved = save_oauth_account(pool, config_path, input, Some(&target.name)).await?;
+    revoke_replaced_login_token(pool, &saved, new_refresh.as_deref()).await;
     if as_json {
         println!("{}", format_login_done_ok(&saved.name, Some(saved.applied)));
     } else {
@@ -4041,7 +4086,7 @@ async fn cmd_install(args: &[String]) -> i32 {
         .map(|p| teamproxy_platform::expand_tilde(&p))
         .unwrap_or_else(default_config_dir);
 
-    let exe = match std::env::current_exe() {
+    let exe = match canonical_current_exe() {
         Ok(p) => p,
         Err(e) => {
             if as_json {
@@ -4102,12 +4147,7 @@ async fn cmd_install(args: &[String]) -> i32 {
                 pool: pool.pool_key().to_string(),
                 label: label.clone(),
                 program: exe.clone(),
-                args: vec![
-                    pool.as_provider_str().to_string(),
-                    "server".to_string(),
-                    "--config".to_string(),
-                    cfg_path.to_string_lossy().to_string(),
-                ],
+                args: service_program_args(*pool, &cfg_path),
                 env: vec![
                     (
                         "TEAMCLAUDE_CONFIG".to_string(),
@@ -4209,6 +4249,15 @@ async fn cmd_install(args: &[String]) -> i32 {
     }
 }
 
+/// Per-pool service removals that failed (`uninstall` then reports `ok:false`, exit 1).
+pub fn uninstall_service_failures(services: &serde_json::Map<String, Value>) -> Vec<String> {
+    services
+        .iter()
+        .filter(|(_, r)| r["action"] == "error")
+        .map(|(pool, r)| format!("{pool}: {}", r["error"].as_str().unwrap_or("")))
+        .collect()
+}
+
 fn cmd_uninstall(args: &[String]) -> i32 {
     let as_json = has_flag(args, "--json");
     let purge = has_flag(args, "--purge");
@@ -4252,15 +4301,18 @@ fn cmd_uninstall(args: &[String]) -> i32 {
         removed.push(pool.pool_key());
     }
 
+    let failures = uninstall_service_failures(&services);
+    let ok = failures.is_empty();
     if as_json {
         println!(
             "{}",
             json!({
                 "done": true,
-                "ok": true,
+                "ok": ok,
                 "removed": removed,
                 "purged": purge,
                 "services": services,
+                "serviceFailures": failures,
             })
         );
     } else {
@@ -4273,8 +4325,15 @@ fn cmd_uninstall(args: &[String]) -> i32 {
                 println!("  {pool}: OS 서비스는 기본 설정용이라 건드리지 않았습니다.");
             }
         }
+        for f in &failures {
+            eprintln!("  서비스 제거 실패: {f}");
+        }
     }
-    0
+    if ok {
+        0
+    } else {
+        1
+    }
 }
 
 /// Locate the `teamproxy-gui` binary beside the CLI executable, in `~/.local/bin`, or on `PATH`.
@@ -4380,6 +4439,115 @@ mod tests {
         let inv = resolve_multicall(&s(&["teamproxy", "codex", "status"]));
         assert_eq!(inv.pool, PoolKind::Codex);
         assert_eq!(inv.args, s(&["status"]));
+    }
+
+    #[test]
+    fn alias_with_its_own_pool_prefix_resolves_to_that_pool_and_command() {
+        for argv in [
+            s(&["/x/teamclaude", "anthropic", "server"]),
+            s(&["/x/teamclaude", "claude", "server"]),
+            s(&["/x/teamclaude", "teamclaude", "server"]),
+        ] {
+            let inv = resolve_multicall(&argv);
+            assert_eq!(inv.pool, PoolKind::Anthropic, "{argv:?}");
+            assert_eq!(inv.args, s(&["server"]), "{argv:?}");
+        }
+        // Another pool's name after an alias stays an argument.
+        let inv = resolve_multicall(&s(&["/x/teamclaude", "codex", "server"]));
+        assert_eq!(inv.pool, PoolKind::Anthropic);
+        assert_eq!(inv.args, s(&["codex", "server"]));
+    }
+
+    #[test]
+    fn daemon_and_service_children_round_trip_through_any_argv0() {
+        let cfg = Path::new("/cfg/pool.json");
+        for &(alias, alias_pool) in MULTICALL_BIN_NAMES {
+            for pool in PoolKind::ALL {
+                // A child runs as the generic binary, or as the alias it was launched through
+                // (macOS `current_exe()` / older service definitions) — only for that alias's pool.
+                if alias_pool.is_some_and(|p| p != pool) {
+                    continue;
+                }
+                let argv0 = format!("/x/{alias}");
+                for child in [
+                    ServerOverrides { port: Some(1234), host: None }.daemon_child_args(pool, cfg),
+                    service_program_args(pool, cfg),
+                ] {
+                    let mut argv = vec![argv0.clone()];
+                    argv.extend(child.clone());
+                    let inv = resolve_multicall(&argv);
+                    assert_eq!(inv.pool, pool, "{argv:?}");
+                    assert_eq!(inv.args.first().map(String::as_str), Some("server"), "{argv:?}");
+                    assert_eq!(inv.args[1..], child[2..], "{argv:?}");
+                }
+            }
+        }
+    }
+
+    fn legacy(loaded: bool, running: bool, path: bool) -> LegacyService {
+        LegacyService {
+            label: "com.hyeongsu.teamclaude".into(),
+            path: path.then(|| PathBuf::from("/x/com.hyeongsu.teamclaude.plist")),
+            loaded,
+            running,
+            pid: running.then_some(77),
+        }
+    }
+
+    #[test]
+    fn stop_takes_legacy_down_for_the_session_and_never_for_foreign_configs() {
+        let running = [legacy(true, true, true)];
+        let loaded_idle = [legacy(true, false, true)];
+        let defined_only = [legacy(false, false, true)];
+        assert!(plan_stop_legacy(true, &running));
+        assert!(plan_stop_legacy(true, &loaded_idle));
+        // Not loaded: nothing to bring down (and stop never retires).
+        assert!(!plan_stop_legacy(true, &defined_only));
+        // A temporary / custom config never touches the machine's legacy services.
+        assert!(!plan_stop_legacy(false, &running));
+        assert!(!plan_stop_legacy(true, &[]));
+        // `stopped` reflects what really went down.
+        assert!(stop_result_stopped(true, false, false), "legacy server was running");
+        assert!(!stop_result_stopped(false, false, false), "nothing was running");
+        assert!(stop_result_stopped(false, false, true));
+        assert!(stop_result_stopped(false, true, false));
+    }
+
+    #[test]
+    fn restart_plan_prefers_new_service_then_legacy_owner_then_daemon() {
+        let lbl = "teamproxy.claude";
+        assert_eq!(
+            plan_restart(true, true, lbl, &[legacy(true, true, true)]),
+            RestartPlan::Service(lbl.into())
+        );
+        assert_eq!(plan_restart(true, false, lbl, &[legacy(true, true, true)]), RestartPlan::Legacy);
+        // A legacy definition that is not loaded is kickstarted back too (never replaced by a daemon).
+        assert_eq!(plan_restart(true, false, lbl, &[legacy(false, false, true)]), RestartPlan::Legacy);
+        assert_eq!(plan_restart(true, false, lbl, &[]), RestartPlan::Daemon);
+        // Foreign config: neither the service nor the legacy owns it.
+        assert_eq!(plan_restart(false, true, lbl, &[legacy(true, true, true)]), RestartPlan::Daemon);
+    }
+
+    #[test]
+    fn uninstall_reports_failed_service_removal() {
+        let mut m = serde_json::Map::new();
+        m.insert("claude".into(), json!({ "action": "removed", "label": "a" }));
+        m.insert("codex".into(), json!({ "action": "skipped_not_owned" }));
+        assert!(uninstall_service_failures(&m).is_empty());
+        m.insert("grok".into(), json!({ "action": "error", "label": "g", "error": "denied" }));
+        assert_eq!(uninstall_service_failures(&m), vec!["grok: denied".to_string()]);
+    }
+
+    #[test]
+    fn only_a_new_login_revokes_the_replaced_codex_refresh_token() {
+        assert_eq!(
+            codex_refresh_to_revoke(PoolKind::Codex, Some("old"), Some("new")).as_deref(),
+            Some("old")
+        );
+        assert_eq!(codex_refresh_to_revoke(PoolKind::Codex, Some("same"), Some("same")), None);
+        assert_eq!(codex_refresh_to_revoke(PoolKind::Codex, None, Some("new")), None);
+        assert_eq!(codex_refresh_to_revoke(PoolKind::Codex, Some(""), Some("new")), None);
+        assert_eq!(codex_refresh_to_revoke(PoolKind::Grok, Some("old"), Some("new")), None);
     }
 
     #[test]

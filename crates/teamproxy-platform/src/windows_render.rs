@@ -127,7 +127,7 @@ fn ps_literal(value: &str) -> String {
 pub(crate) fn task_state_query(label: &str) -> String {
     format!(
         "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); \
-         $t = Get-ScheduledTask -TaskName {} -ErrorAction SilentlyContinue | Select-Object -First 1; \
+         $t = Get-ScheduledTask -TaskPath '\\' -TaskName {} -ErrorAction SilentlyContinue | Select-Object -First 1; \
          if ($t) {{ Write-Output ([string]$t.State) }} else {{ Write-Output '{TASK_MISSING_MARKER}' }}",
         ps_literal(label)
     )
@@ -353,6 +353,8 @@ mod tests {
     fn task_state_query_and_parser_use_locale_independent_state_names() {
         let q = task_state_query("team'x");
         assert!(q.contains("-TaskName 'team''x'"), "{q}");
+        // Root folder only: a same-named task in another folder is not ours.
+        assert!(q.contains("Get-ScheduledTask -TaskPath '\\' -TaskName"), "{q}");
         assert!(q.contains("[string]$t.State"));
         assert!(q.contains("UTF8Encoding"));
         assert_eq!(parse_task_state("Running\r\n"), TaskState::Running);

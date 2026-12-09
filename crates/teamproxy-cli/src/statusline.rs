@@ -51,7 +51,7 @@ pub fn display_account_name(value: &str) -> String {
 /// are never split; when the cut drops text after a style was opened, a reset (`ESC[0m`) is
 /// appended so the colour cannot bleed into the next line.
 pub fn truncate_ansi_visible(s: &str, width: usize) -> String {
-    let mut out = String::with_capacity(s.len().min(width * 4 + 8));
+    let mut out = String::with_capacity(s.len().min(width.saturating_mul(4).saturating_add(8)));
     let mut visible = 0usize;
     let mut saw_escape = false;
     let mut truncated = false;
@@ -1010,6 +1010,8 @@ mod tests {
         assert_eq!(visible_len(&cut6), 6);
         // Plain text: same as chars().take().
         assert_eq!(truncate_ansi_visible("hello world", 5), "hello");
+        // A huge width never overflows the capacity estimate.
+        assert_eq!(truncate_ansi_visible(colored, usize::MAX), colored);
     }
 
     #[test]
