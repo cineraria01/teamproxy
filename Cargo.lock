@@ -5752,6 +5752,7 @@ dependencies = [
  "flate2",
  "hex",
  "png",
+ "serde_json",
  "sha2",
  "tar",
  "teamproxy-platform",

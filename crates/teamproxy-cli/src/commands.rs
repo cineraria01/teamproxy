@@ -1,6 +1,9 @@
 //! Multicall pool detection and full CLI command implementations for teamproxy.
 
-use crate::statusline::{fetch_local_pool_status, fit_pool, render_pool_table, run_mcp_statusline_server};
+use crate::statusline::{
+    fetch_local_pool_status, fit_pool, probe_running_server, render_pool_table,
+    run_mcp_statusline_server,
+};
 use anyhow::{anyhow, Result};
 use http::Method;
 use serde_json::{json, Value};
@@ -26,24 +29,26 @@ use teamproxy_core::config::{
 };
 use teamproxy_core::providers::agy::{
     build_agy_run_env, load_agy_code_assist, login_agy_oauth, parse_agy_credentials,
-    parse_agy_stored_login, read_agy_keychain_login, resolve_agy_bin, resolve_agy_oauth_client,
+    parse_agy_stored_login, read_agy_keychain_login, refresh_agy_access_token, resolve_agy_bin,
+    resolve_agy_oauth_client,
 };
 use teamproxy_core::providers::anthropic::{
     fetch_profile, import_credentials as import_claude_credentials, login_anthropic_oauth,
 };
 use teamproxy_core::providers::codex::{
     assert_safe_codex_args, build_codex_proxy_args, import_codex_credentials,
-    resolve_codex_cli_bin, revoke_codex_refresh_token,
+    resolve_codex_cli_bin, revoke_codex_refresh_token, CodexCredentials,
 };
 use teamproxy_core::providers::cursor::{
-    build_cursor_run_env, fetch_cursor_me, login_cursor_browser, read_cursor_local_login,
-    resolve_cursor_bin,
+    build_cursor_run_env, fetch_cursor_me, fetch_cursor_usage, login_cursor_browser,
+    read_cursor_local_login, resolve_cursor_bin,
 };
 use teamproxy_core::providers::gateway::{
     build_gateway_run_env, resolve_account_base_url, GatewayPreset,
 };
 use teamproxy_core::providers::grok::{
-    build_grok_run_env, fetch_grok_user, login_grok_device, read_grok_auth_file, resolve_grok_bin,
+    build_grok_run_env, fetch_grok_user, login_grok_device, read_grok_auth_file,
+    refresh_grok_access_token, resolve_grok_bin,
 };
 use teamproxy_core::subscription::{
     apply_subscription_cancellation, cancellation_ends_at, selector_matches,
@@ -51,9 +56,10 @@ use teamproxy_core::subscription::{
 use teamproxy_core::tls::build_http_client;
 use teamproxy_platform::{
     create_multicall_link, default_bin_dir, default_config_dir, default_log_dir,
-    default_tailscale_bin, is_process_alive, open_browser, remove_multicall_link, send_sighup,
-    service_install, service_restart, service_stop, service_uninstall, terminate_verified_process,
-    ProcessIdentity, ServiceConfig,
+    default_tailscale_bin, detect_legacy_services, is_process_alive, open_browser,
+    remove_multicall_link, resolve_binary_in_path, retire_legacy_services, send_sighup,
+    service_install, service_restart, service_status, service_stop, service_uninstall,
+    terminate_verified_process, write_atomic_file, LegacyService, ProcessIdentity, ServiceConfig,
 };
 use teamproxy_server::remote::{
     apply_account_action_to_config, new_remote_token, normalize_client_url, parse_priority,
@@ -70,6 +76,34 @@ pub struct ResolvedInvocation {
     pub args: Vec<String>,
 }
 
+/// Every `argv[0]` name the multicall binary answers to, with the pool a pool alias pins.
+pub const MULTICALL_BIN_NAMES: &[(&str, Option<PoolKind>)] = &[
+    ("teamproxy", None),
+    ("teamclaude", Some(PoolKind::Anthropic)),
+    ("teamcodex", Some(PoolKind::Codex)),
+    ("teamagy", Some(PoolKind::Agy)),
+    ("teamgrok", Some(PoolKind::Grok)),
+    ("teambuild", Some(PoolKind::Cursor)),
+    ("teamcursor", Some(PoolKind::Cursor)),
+    ("teamgateway", Some(PoolKind::Gateway)),
+];
+
+/// Text every multicall name shares (their common prefix), so a server's command line can be
+/// verified whichever alias started it (`teamclaude server`, `teamproxy claude server`, …).
+pub fn multicall_command_needle() -> String {
+    let mut names = MULTICALL_BIN_NAMES.iter().map(|(n, _)| *n);
+    let first = names.next().unwrap_or_default();
+    let common = names.fold(first.len(), |len, n| {
+        first
+            .bytes()
+            .zip(n.bytes())
+            .take(len)
+            .take_while(|(a, b)| a == b)
+            .count()
+    });
+    first[..common].to_string()
+}
+
 pub fn resolve_multicall(argv: &[String]) -> ResolvedInvocation {
     let bin_stem = argv
         .first()
@@ -78,19 +112,16 @@ pub fn resolve_multicall(argv: &[String]) -> ResolvedInvocation {
         .unwrap_or("teamproxy")
         .to_ascii_lowercase();
 
-    let from_bin = match bin_stem.as_str() {
-        "teamclaude" => Some(PoolKind::Anthropic),
-        "teamcodex" => Some(PoolKind::Codex),
-        "teamagy" => Some(PoolKind::Agy),
-        "teamgrok" => Some(PoolKind::Grok),
-        "teambuild" | "teamcursor" => Some(PoolKind::Cursor),
-        "teamgateway" => Some(PoolKind::Gateway),
-        _ => None,
-    };
+    let from_bin = MULTICALL_BIN_NAMES
+        .iter()
+        .find(|(name, _)| *name == bin_stem)
+        .and_then(|(_, pool)| *pool);
 
     let mut rest: Vec<String> = argv.iter().skip(1).cloned().collect();
     let mut from_prefix = None;
-    if let Some(first) = rest.first() {
+    // A pool alias (`teamclaude`, …) already names its pool; only the generic `teamproxy`
+    // binary reads a pool prefix from `argv[1]`, so `teamclaude codex …` is never re-routed.
+    if let Some(first) = rest.first().filter(|_| from_bin.is_none()) {
         let lower = first.to_ascii_lowercase();
         let matched = match lower.as_str() {
             "claude" | "anthropic" => Some(PoolKind::Anthropic),
@@ -141,22 +172,61 @@ fn flag_value(args: &[String], flag: &str) -> Option<String> {
     None
 }
 
-fn positional_args(args: &[String], value_flags: &[&str]) -> Vec<String> {
+/// Every value of a repeatable flag (`--header A --header B`, `--header=A`), before any `--`.
+fn flag_values(args: &[String], flag: &str) -> Vec<String> {
+    let head = match args.iter().position(|a| a == "--") {
+        Some(idx) => &args[..idx],
+        None => args,
+    };
+    let prefix = format!("{flag}=");
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < head.len() {
+        if head[i] == flag {
+            if let Some(v) = head.get(i + 1) {
+                out.push(v.clone());
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(v) = head[i].strip_prefix(&prefix) {
+            out.push(v.to_string());
+        }
+        i += 1;
+    }
+    out
+}
+
+/// A negative number (`-1`, `-2.5`) is a value, not a flag.
+fn is_negative_number(arg: &str) -> bool {
+    arg.strip_prefix('-')
+        .is_some_and(|rest| !rest.is_empty() && rest.parse::<f64>().is_ok())
+}
+
+/// Positional arguments: flags (and the values of `value_flags`) are skipped only before `--`;
+/// everything after `--` is positional, and negative numbers (`priority x -1`) are kept.
+pub fn positional_args(args: &[String], value_flags: &[&str]) -> Vec<String> {
     let mut out = Vec::new();
     let mut skip_next = false;
+    let mut after_sep = false;
     for a in args {
+        if after_sep {
+            out.push(a.clone());
+            continue;
+        }
         if skip_next {
             skip_next = false;
             continue;
         }
         if a == "--" {
+            after_sep = true;
             continue;
         }
         if value_flags.iter().any(|f| a == f) {
             skip_next = true;
             continue;
         }
-        if a.starts_with('-') {
+        if a.starts_with('-') && !is_negative_number(a) {
             continue;
         }
         out.push(a.clone());
@@ -191,7 +261,9 @@ pub async fn dispatch(argv: &[String]) -> i32 {
                 ("server", &[][..])
             }
         }
-        Some("--") => ("run", &inv.args[1..]),
+        // Keep the `--` so `run` knows everything after it belongs to the pool CLI
+        // (`teamclaude -- --config x` must not read `--config` as teamproxy's own flag).
+        Some("--") => ("run", &inv.args[..]),
         Some(first)
             if first.starts_with('-')
                 && !matches!(first, "-h" | "--help" | "-V" | "--version") =>
@@ -215,7 +287,7 @@ pub async fn dispatch(argv: &[String]) -> i32 {
         return cmd_install(sub_args).await;
     }
     if cmd == "uninstall" {
-        return cmd_uninstall(sub_args).await;
+        return cmd_uninstall(sub_args);
     }
     if cmd == "gui" {
         return cmd_gui(sub_args);
@@ -340,15 +412,16 @@ BYOK & 원격:
       공용 BYOK HTTP Basic Auth 계정 설정
   byok auth clear [--json]
       공용 BYOK HTTP Basic Auth 해제
-  remote on|off|status|token [--rotate]|use <URL> [--off]
+  remote on [--allow-login <로그인,...>] [--port N]|off|status|token [--rotate]|use <URL> [--off]
       Tailscale serve 원격 접근 및 원격 클라이언트 모드
-  api <METHOD> <PATH> [--data JSON]               프록시 경유 API 호출
+      (--allow-login 생략 시 현재 tailscale 로그인을 자동 허용)
+  api <METHOD> <PATH> [--data JSON] [--header "이름: 값"]...  프록시 경유 API 호출
   env                                             셸 환경변수 export 출력
 
 설치 & 도구:
   statusline [--mcp] [--pool <풀>] [--width N]    터미널/Codex MCP 상태줄
-  install [--pools claude,codex,agy,grok,cursor] [--service] [--json]
-  uninstall [--purge] [--json]
+  install [--pools claude,codex,agy,grok,cursor,gateway] [--service] [--json]
+  uninstall [--pools <풀,...>] [--purge] [--json]   (풀 이름이 틀리면 아무것도 지우지 않음)
   gui                                             데스크톱 GUI 실행"#,
         title = pool.display_title()
     );
@@ -356,65 +429,83 @@ BYOK & 원격:
 
 // ── Live server discovery & reload helper ────────────────────────────────
 
-async fn probe_running_server(config_path: &Path, cfg: &TeamProxyConfig) -> Option<(u16, Option<u32>, Value)> {
-    let state = read_server_state(config_path);
-    let mut ports = Vec::new();
-    if let Some(ref st) = state {
-        ports.push(st.port);
-    }
-    let cfg_port = cfg.effective_port();
-    if !ports.contains(&cfg_port) {
-        ports.push(cfg_port);
-    }
-    let client = build_http_client(Some(Duration::from_millis(1500)), false).ok()?;
-    let key = cfg.proxy.api_key.as_deref().unwrap_or("");
-    for port in ports {
-        let mut req = client
-            .get(format!("http://127.0.0.1:{port}/teamclaude/status"))
-            .header("x-teamcodex-status-identity", "1");
-        if !key.is_empty() {
-            req = req.header("x-api-key", key);
-        }
-        if let Ok(resp) = req.send().await {
-            if resp.status().is_success() {
-                if let Ok(val) = resp.json::<Value>().await {
-                    if val.get("accounts").is_some() {
-                        let pid = state.as_ref().and_then(|s| (s.port == port).then_some(s.pid));
-                        return Some((port, pid, val));
-                    }
-                }
-            }
+/// How a running server was told about a config change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncPath {
+    /// No server is running: the change waits in the config file.
+    NotRunning,
+    /// `POST /teamclaude/accounts/sync` succeeded (synchronous).
+    Http,
+    /// HTTP sync failed or is not offered; SIGHUP went to the verified `.server.json` pid.
+    Sighup,
+    /// Neither worked.
+    Failed,
+}
+
+impl SyncPath {
+    /// The `applied` value commands report: `live` only when a delivery actually succeeded.
+    pub fn applied_label(self) -> &'static str {
+        match self {
+            SyncPath::NotRunning => "config_only",
+            SyncPath::Http | SyncPath::Sighup => "live",
+            SyncPath::Failed => "restart_required",
         }
     }
-    None
+}
+
+/// HTTP sync first; only when it fails, SIGHUP — and only to a `.server.json` pid that proves
+/// its identity (recorded start token, teamproxy command line).
+pub fn choose_sync_path(
+    running: bool,
+    http_synced: bool,
+    sighup: impl FnOnce() -> bool,
+) -> SyncPath {
+    if !running {
+        SyncPath::NotRunning
+    } else if http_synced {
+        SyncPath::Http
+    } else if sighup() {
+        SyncPath::Sighup
+    } else {
+        SyncPath::Failed
+    }
 }
 
 async fn notify_running_server_sync(config_path: &Path, cfg: &TeamProxyConfig) -> &'static str {
-    let Some((port, pid, status)) = probe_running_server(config_path, cfg).await else {
-        return "config_only";
-    };
-    if let Some(p) = pid {
-        if send_sighup(p).unwrap_or(false) {
-            // Also hit HTTP sync when advertised so state is guaranteed consistent synchronously.
-            if status.get("accountsSync").and_then(|v| v.as_bool()) != Some(true) {
-                return "live";
-            }
-        }
-    }
-    if status.get("accountsSync").and_then(|v| v.as_bool()) == Some(true) {
-        if let Ok(client) = build_http_client(Some(Duration::from_secs(5)), false) {
-            let mut req = client.post(format!("http://127.0.0.1:{port}/teamclaude/accounts/sync"));
-            if let Some(ref k) = cfg.proxy.api_key {
-                req = req.header("x-api-key", k);
-            }
-            if let Ok(resp) = req.send().await {
-                if resp.status().is_success() {
-                    return "live";
+    let probed = probe_running_server(config_path, cfg).await;
+    let mut http_synced = false;
+    if let Some((port, _, ref status)) = probed {
+        if status.get("accountsSync").and_then(|v| v.as_bool()) == Some(true) {
+            if let Ok(client) = build_http_client(Some(Duration::from_secs(5)), false) {
+                let mut req =
+                    client.post(format!("http://127.0.0.1:{port}/teamclaude/accounts/sync"));
+                if let Some(ref k) = cfg.proxy.api_key {
+                    req = req.header("x-api-key", k);
+                }
+                if let Ok(resp) = req.send().await {
+                    http_synced = resp.status().is_success();
                 }
             }
         }
     }
-    "restart_required"
+    let path = choose_sync_path(probed.is_some(), http_synced, || {
+        // The pid must be the one `.server.json` records for the port that answered.
+        let Some((_, Some(_), _)) = probed else {
+            return false;
+        };
+        let Some(state) = read_server_state(config_path) else {
+            return false;
+        };
+        let identity = server_identity(&state);
+        teamproxy_platform::process_identity_matches(&identity)
+            && send_sighup(state.pid).unwrap_or(false)
+    });
+    tracing::info!(
+        config = %config_path.display(),
+        via = ?path,
+        "running server notified of config change"
+    );
+    path.applied_label()
 }
 
 fn format_opt_pid(pid: Option<u32>) -> String {
@@ -426,17 +517,63 @@ fn format_opt_pid(pid: Option<u32>) -> String {
 
 // ── Server lifecycle commands ────────────────────────────────────────────
 
-async fn cmd_server(pool: PoolKind, config_path: &Path, args: &[String]) -> Result<i32> {
-    let mut cfg = load_or_create_config(config_path, pool)?;
-    if let Some(port_str) = flag_value(args, "--port") {
-        cfg.proxy.port = port_str.parse::<u16>()?;
-    }
-    if let Some(host) = flag_value(args, "--host") {
-        cfg.proxy.host = Some(host);
+/// `--port` / `--host` given on the command line; applied to the in-process config and passed
+/// on to a daemon child so the parent probes the same address the child binds.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServerOverrides {
+    pub port: Option<u16>,
+    pub host: Option<String>,
+}
+
+impl ServerOverrides {
+    pub fn from_args(args: &[String]) -> Result<Self> {
+        let port = match flag_value_before_sep(args, "--port") {
+            Some(raw) => Some(
+                raw.parse::<u16>()
+                    .map_err(|_| anyhow!("--port 값이 올바르지 않습니다: {raw}"))?,
+            ),
+            None => None,
+        };
+        let host = flag_value_before_sep(args, "--host").filter(|h| !h.trim().is_empty());
+        Ok(Self { port, host })
     }
 
+    pub fn apply(&self, cfg: &mut TeamProxyConfig) {
+        if let Some(p) = self.port {
+            cfg.proxy.port = p;
+        }
+        if let Some(ref h) = self.host {
+            cfg.proxy.host = Some(h.clone());
+        }
+    }
+
+    /// Child `server` argv for a daemon that must bind exactly what the parent will probe.
+    pub fn daemon_child_args(&self, pool: PoolKind, config_path: &Path) -> Vec<String> {
+        let mut out = vec![
+            pool.pool_key().to_string(),
+            "server".to_string(),
+            "--config".to_string(),
+            config_path.to_string_lossy().to_string(),
+        ];
+        if let Some(p) = self.port {
+            out.push("--port".to_string());
+            out.push(p.to_string());
+        }
+        if let Some(ref h) = self.host {
+            out.push("--host".to_string());
+            out.push(h.clone());
+        }
+        out
+    }
+}
+
+async fn cmd_server(pool: PoolKind, config_path: &Path, args: &[String]) -> Result<i32> {
+    let overrides = ServerOverrides::from_args(args)?;
+    let mut cfg = load_or_create_config(config_path, pool)?;
+    overrides.apply(&mut cfg);
+
     if has_flag(args, "--daemon") {
-        return spawn_daemon_server(pool, config_path, &cfg).await;
+        return spawn_daemon_server(pool, config_path, &cfg, &overrides).await;
     }
 
     if let Some((port, pid, _)) = probe_running_server(config_path, &cfg).await {
@@ -495,41 +632,63 @@ async fn cmd_server(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
         handle.port
     );
 
-    // Wait for Ctrl-C / SIGTERM (and handle SIGHUP reload on Unix).
-    wait_for_shutdown_signal(config_path, handle.account_manager.clone()).await;
+    // Wait for Ctrl-C / SIGTERM; SIGHUP reloads the whole config (accounts, remote, byok, proxy key).
+    wait_for_shutdown_signal(&handle).await;
     println!("[{}] 요청 드레인 후 서버를 종료합니다...", pool.display_title());
     handle.shutdown(Duration::from_secs(10)).await;
     Ok(0)
 }
 
-async fn spawn_daemon_server(pool: PoolKind, config_path: &Path, cfg: &TeamProxyConfig) -> Result<i32> {
-    if let Some((port, pid, _)) = probe_running_server(config_path, cfg).await {
+/// Where a background server came up (or that one was already running).
+struct DaemonOutcome {
+    port: u16,
+    pid: Option<u32>,
+    already_running: bool,
+}
+
+async fn spawn_daemon_server(
+    pool: PoolKind,
+    config_path: &Path,
+    cfg: &TeamProxyConfig,
+    overrides: &ServerOverrides,
+) -> Result<i32> {
+    let out = start_daemon_server(pool, config_path, cfg, overrides).await?;
+    let pid = out.pid.map(|p| format!(", pid {p}")).unwrap_or_default();
+    if out.already_running {
+        println!("[{}] 이미 실행 중입니다 (포트 {}{pid}).", pool.display_title(), out.port);
+    } else {
         println!(
-            "[{}] 이미 실행 중입니다 (포트 {port}{}).",
+            "[{}] 백그라운드 서버가 시작되었습니다 (포트 {}{pid}).",
             pool.display_title(),
-            pid.map(|p| format!(", pid {p}")).unwrap_or_default()
+            out.port
         );
-        return Ok(0);
+    }
+    Ok(0)
+}
+
+async fn start_daemon_server(
+    pool: PoolKind,
+    config_path: &Path,
+    cfg: &TeamProxyConfig,
+    overrides: &ServerOverrides,
+) -> Result<DaemonOutcome> {
+    if let Some((port, pid, _)) = probe_running_server(config_path, cfg).await {
+        return Ok(DaemonOutcome { port, pid, already_running: true });
     }
     let exe = std::env::current_exe()?;
     let log_dir = default_log_dir();
     std::fs::create_dir_all(&log_dir)?;
+    let log_path = log_dir.join(format!("{}.log", pool.pool_key()));
     let log_file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(log_dir.join(format!("{}.log", pool.pool_key())))?;
+        .open(&log_path)?;
     let log_err = log_file.try_clone()?;
-
-    let child_args = vec![
-        pool.pool_key().to_string(),
-        "server".to_string(),
-        "--config".to_string(),
-        config_path.to_string_lossy().to_string(),
-    ];
 
     let mut cmd = Command::new(&exe);
     teamproxy_platform::configure_hidden_command(&mut cmd);
-    cmd.args(&child_args)
+    let mut child = cmd
+        .args(overrides.daemon_child_args(pool, config_path))
         .stdin(Stdio::null())
         .stdout(Stdio::from(log_file))
         .stderr(Stdio::from(log_err))
@@ -537,108 +696,321 @@ async fn spawn_daemon_server(pool: PoolKind, config_path: &Path, cfg: &TeamProxy
 
     for _ in 0..40 {
         tokio::time::sleep(Duration::from_millis(150)).await;
+        // A child that already exited (port taken, bad config, …) will never answer: say so now.
+        if let Some(status) = child.try_wait()? {
+            return Err(anyhow!(
+                "백그라운드 서버가 바로 종료되었습니다(종료 코드 {:?}). 로그: {}",
+                status.code(),
+                log_path.display()
+            ));
+        }
         if let Some((port, pid, _)) = probe_running_server(config_path, cfg).await {
-            println!(
-                "[{}] 백그라운드 서버가 시작되었습니다 (포트 {port}{}).",
-                pool.display_title(),
-                pid.map(|p| format!(", pid {p}")).unwrap_or_default()
-            );
-            return Ok(0);
+            return Ok(DaemonOutcome { port, pid, already_running: false });
         }
     }
-    Err(anyhow!("백그라운드 서버가 6초 내에 응답하지 않았습니다."))
+    Err(anyhow!(
+        "백그라운드 서버가 6초 내에 응답하지 않았습니다. 로그: {}",
+        log_path.display()
+    ))
 }
 
-async fn wait_for_shutdown_signal(
-    config_path: &Path,
-    am: teamproxy_core::account_manager::AccountManager,
-) {
+async fn wait_for_shutdown_signal(handle: &teamproxy_server::ProxyHandle) {
     let mut watcher = teamproxy_platform::SignalWatcher::new();
     loop {
         match watcher.next().await {
             teamproxy_platform::ProcessSignal::Shutdown => break,
-            teamproxy_platform::ProcessSignal::Reload => {
-                if let Ok(Some(disk)) = load_config(config_path) {
-                    am.sync_accounts_from_disk(&disk);
-                    eprintln!("[teamproxy] SIGHUP 수신 — 디스크 계정 동기화 완료");
-                }
+            teamproxy_platform::ProcessSignal::Reload => match handle.reload_from_disk().await {
+                Ok(n) => eprintln!("[teamproxy] SIGHUP 수신 — 설정 전체 다시 읽음 (계정 {n}개)"),
+                Err(e) => eprintln!("[teamproxy] SIGHUP 수신 — 설정 다시 읽기 실패: {e}"),
+            },
+        }
+    }
+}
+
+/// The OS service label when the OS service manager owns the server serving `config_path`.
+///
+/// Stopping such a server by pid would just get it respawned (launchd `KeepAlive`, systemd
+/// `Restart=`), so it has to go through the service manager instead. A service owns the server
+/// when its recorded pid is the server's pid, or — where the OS does not report a pid — when the
+/// server runs the service's own config (the default pool config the service is installed with).
+fn service_owning_server(pool: PoolKind, config_path: &Path, server_pid: Option<u32>) -> Option<String> {
+    let label = ServiceConfig::default_label(pool.pool_key());
+    let st = service_status(&label).ok()?;
+    if !(st.installed && st.running) {
+        return None;
+    }
+    let owns = match (st.pid, server_pid) {
+        (Some(svc), Some(srv)) => svc == srv,
+        (Some(_), None) => false,
+        (None, _) => service_manages_config(pool, config_path),
+    };
+    owns.then_some(label)
+}
+
+/// Whether the installed OS service for `pool` runs `config_path`. The one ownership rule for
+/// stop, restart, uninstall and legacy-service retirement.
+fn service_manages_config(pool: PoolKind, config_path: &Path) -> bool {
+    let label = ServiceConfig::default_label(pool.pool_key());
+    service_owns_config(
+        teamproxy_platform::service_config_path(&label).as_deref(),
+        &pool_config_path(&default_config_dir(), pool),
+        config_path,
+    )
+}
+
+/// Ownership rule: the config the service definition names (`TEAMCLAUDE_CONFIG`) when it is
+/// known; otherwise the service is taken to run the default pool config.
+pub fn service_owns_config(
+    service_config: Option<&Path>,
+    default_config: &Path,
+    config_path: &Path,
+) -> bool {
+    same_path(service_config.unwrap_or(default_config), config_path)
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => a == b,
+    }
+}
+
+/// What stopping a pool server did.
+struct StopOutcome {
+    /// A process was actually stopped (false: nothing was running).
+    stopped: bool,
+    /// The OS service label when the service manager stopped it.
+    service: Option<String>,
+    pid: Option<u32>,
+    /// Legacy services retired (unloaded, definition backed up) so they cannot respawn the server.
+    legacy_retired: Vec<LegacyService>,
+}
+
+impl StopOutcome {
+    fn to_json(&self) -> Value {
+        let mut v = json!({
+            "ok": true,
+            "stopped": self.stopped,
+            "pid": self.pid,
+            "legacyRetired": serde_json::to_value(&self.legacy_retired).unwrap_or_else(|_| json!([])),
+        });
+        if let Some(ref label) = self.service {
+            v["service"] = json!(label);
+        }
+        if !self.stopped {
+            v["reason"] = json!("not_running");
+        }
+        v
+    }
+
+    fn print(&self, pool: PoolKind) {
+        match (&self.service, self.stopped, self.pid) {
+            (Some(label), _, _) => {
+                println!("[{}] OS 서비스를 중지했습니다 ({label}).", pool.display_title())
+            }
+            (None, true, Some(pid)) => {
+                println!("[{}] 서버를 중지했습니다 (pid {pid}).", pool.display_title())
+            }
+            (None, false, Some(_)) => {
+                println!("[{}] 서버가 이미 종료되어 있었습니다.", pool.display_title())
+            }
+            _ => println!("[{}] 실행 중인 서버가 없습니다.", pool.display_title()),
+        }
+        for l in &self.legacy_retired {
+            match l.path {
+                Some(ref p) => println!(
+                    "[{}] 옛 서비스 {}를 정리했습니다 (정의 파일 백업: {}).",
+                    pool.display_title(),
+                    l.label,
+                    p.display()
+                ),
+                None => println!("[{}] 옛 서비스 {}를 정리했습니다.", pool.display_title(), l.label),
             }
         }
     }
 }
 
-async fn cmd_stop(pool: PoolKind, config_path: &Path, args: &[String]) -> Result<i32> {
-    let as_json = has_flag(args, "--json");
+/// Retire legacy services (e.g. `com.hyeongsu.teamclaude`) that serve the same pool, so they
+/// cannot respawn a stopped server or fight a new one for the port. They run the default pool
+/// config, so only a stop of that config touches them (a temporary or custom config never does).
+fn retire_legacy_for_config(pool: PoolKind, config_path: &Path) -> Result<Vec<LegacyService>> {
+    if !service_manages_config(pool, config_path)
+        || detect_legacy_services(pool.pool_key()).is_empty()
+    {
+        return Ok(Vec::new());
+    }
+    retire_legacy_services(pool.pool_key())
+}
+
+/// Stop whatever serves `config_path`: legacy services for the pool are retired first, then the
+/// server goes down through the OS service manager when it owns it, else by signalling the
+/// verified pid from `.server.json`.
+async fn stop_server(pool: PoolKind, config_path: &Path) -> Result<StopOutcome> {
     let cfg = load_config(config_path)?.unwrap_or_else(|| TeamProxyConfig::create_default(pool));
-    let Some(state) = read_server_state(config_path) else {
+    let legacy_retired = retire_legacy_for_config(pool, config_path)?;
+    let state = read_server_state(config_path);
+    let state_pid = state.as_ref().map(|s| s.pid);
+
+    if let Some(label) = service_owning_server(pool, config_path, state_pid) {
+        service_stop(&label)?;
+        clear_server_state(config_path);
+        return Ok(StopOutcome {
+            stopped: true,
+            service: Some(label),
+            pid: state_pid,
+            legacy_retired,
+        });
+    }
+
+    let Some(state) = state else {
         if probe_running_server(config_path, &cfg).await.is_none() {
-            if as_json {
-                println!("{}", json!({ "ok": true, "stopped": false, "reason": "not_running" }));
-            } else {
-                println!("[{}] 실행 중인 서버가 없습니다.", pool.display_title());
-            }
-            return Ok(0);
+            return Ok(StopOutcome { stopped: false, service: None, pid: None, legacy_retired });
         }
         return Err(anyhow!("실행 중인 서버의 상태 파일(.server.json)이 없어 안전하게 중지할 수 없습니다."));
     };
 
-    let identity = ProcessIdentity {
-        pid: state.pid,
-        start_token: state.start_token,
-        command_contains: None,
-    };
-    let stopped = terminate_verified_process(&identity)?;
+    let stopped = terminate_verified_process(&server_identity(&state))?;
     clear_server_state(config_path);
-    if as_json {
-        println!("{}", json!({ "ok": true, "stopped": stopped, "pid": state.pid }));
-    } else if stopped {
-        println!("[{}] 서버를 중지했습니다 (pid {}).", pool.display_title(), state.pid);
+    Ok(StopOutcome { stopped, service: None, pid: Some(state.pid), legacy_retired })
+}
+
+/// The identity a `.server.json` pid must prove before it is signalled: its recorded start
+/// token when there is one, and always a teamproxy multicall command line (a reused pid of
+/// some other program never matches).
+fn server_identity(state: &teamproxy_core::config::ServerStateFile) -> ProcessIdentity {
+    ProcessIdentity {
+        pid: state.pid,
+        start_token: state.start_token.clone().filter(|t| !t.trim().is_empty()),
+        command_contains: Some(multicall_command_needle()),
+    }
+}
+
+async fn cmd_stop(pool: PoolKind, config_path: &Path, args: &[String]) -> Result<i32> {
+    let out = stop_server(pool, config_path).await?;
+    if has_flag(args, "--json") {
+        println!("{}", out.to_json());
     } else {
-        println!("[{}] 서버가 이미 종료되어 있었습니다.", pool.display_title());
+        out.print(pool);
     }
     Ok(0)
 }
 
-async fn cmd_restart(pool: PoolKind, config_path: &Path, _args: &[String]) -> Result<i32> {
+async fn cmd_restart(pool: PoolKind, config_path: &Path, args: &[String]) -> Result<i32> {
+    let as_json = has_flag(args, "--json");
+    let overrides = ServerOverrides::from_args(args)?;
     let label = ServiceConfig::default_label(pool.pool_key());
-    if let Ok(st) = teamproxy_platform::service_status(&label) {
-        if st.installed && st.running {
-            service_restart(&label)?;
+    // An installed service (running or not) owns this config: restart it through the service
+    // manager instead of spawning a stray daemon that would fight it for the port.
+    let service_installed = service_manages_config(pool, config_path)
+        && service_status(&label).is_ok_and(|st| st.installed);
+    if service_installed {
+        service_restart(&label)?;
+        if as_json {
+            println!("{}", json!({ "ok": true, "restarted": true, "service": label }));
+        } else {
             println!("[{}] OS 서비스를 재시작했습니다 ({label}).", pool.display_title());
-            return Ok(0);
         }
+        return Ok(0);
     }
-    let _ = cmd_stop(pool, config_path, &[]).await?;
-    let cfg = load_or_create_config(config_path, pool)?;
-    spawn_daemon_server(pool, config_path, &cfg).await
+    let stopped = stop_server(pool, config_path).await?;
+    if !as_json {
+        stopped.print(pool);
+    }
+    let mut cfg = load_or_create_config(config_path, pool)?;
+    overrides.apply(&mut cfg);
+    if !as_json {
+        return spawn_daemon_server(pool, config_path, &cfg, &overrides).await;
+    }
+    let started = start_daemon_server(pool, config_path, &cfg, &overrides).await?;
+    println!(
+        "{}",
+        json!({
+            "ok": true,
+            "restarted": true,
+            "stoppedPid": stopped.pid,
+            "port": started.port,
+            "pid": started.pid,
+        })
+    );
+    Ok(0)
 }
 
 // ── `run` & `resume` ─────────────────────────────────────────────────────
 
-/// Normalize `--yolo`/`--no-yolo` and inject pool-native default approval skip flags
-/// for interactive/prompt runs while leaving management subcommands untouched.
-pub fn apply_default_yolo_args(pool: PoolKind, raw_args: &[String]) -> Vec<String> {
-    let mut no_yolo = false;
-    let mut explicit_yolo = false;
-    let mut args = Vec::with_capacity(raw_args.len() + 1);
-    for a in raw_args {
+/// `run` / `resume` arguments split into teamproxy's own switches and the pool CLI's arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunArgs {
+    /// `--no-yolo` was given: inject no approval-skip flag.
+    pub no_yolo: bool,
+    /// `--yolo` was given: inject even for management subcommands.
+    pub explicit_yolo: bool,
+    /// Arguments for the pool CLI, verbatim (teamproxy's `--` separator removed).
+    pub passthrough: Vec<String>,
+}
+
+/// Split `run`/`resume` args. teamproxy's own flags (`--config <path>`, `--yolo`, `--no-yolo`)
+/// are recognised only before the first `--`; that `--` is dropped and everything after it is
+/// passed to the pool CLI untouched (so `-- --yolo` reaches the CLI as its own flag).
+/// Cursor's CLI has its own native `--yolo`, so for Cursor it always passes through.
+pub fn parse_run_args(pool: PoolKind, raw_args: &[String]) -> RunArgs {
+    let sep = raw_args.iter().position(|a| a == "--");
+    let (head, tail) = match sep {
+        Some(i) => (&raw_args[..i], &raw_args[i + 1..]),
+        None => (raw_args, &raw_args[..0]),
+    };
+    let mut out = RunArgs { no_yolo: false, explicit_yolo: false, passthrough: Vec::new() };
+    let mut i = 0;
+    while i < head.len() {
+        let a = head[i].as_str();
+        if a == "--config" {
+            i += 2;
+            continue;
+        }
+        if a.starts_with("--config=") {
+            i += 1;
+            continue;
+        }
         if a == "--no-yolo" {
-            no_yolo = true;
+            out.no_yolo = true;
+            i += 1;
             continue;
         }
         if a == "--yolo" && pool != PoolKind::Cursor {
-            explicit_yolo = true;
+            out.explicit_yolo = true;
+            i += 1;
             continue;
         }
-        args.push(a.clone());
+        out.passthrough.push(head[i].clone());
+        i += 1;
     }
+    out.passthrough.extend(tail.iter().cloned());
+    out
+}
+
+/// Normalize `--yolo`/`--no-yolo` and inject pool-native default approval skip flags
+/// for interactive/prompt runs while leaving management subcommands untouched.
+pub fn apply_default_yolo_args(pool: PoolKind, raw_args: &[String]) -> Vec<String> {
+    inject_default_yolo(pool, parse_run_args(pool, raw_args))
+}
+
+/// Inject the pool's approval-skip flag into already-split run args. The pool CLI's own
+/// arguments are scanned only up to the CLI's own `--` (prompt text after it is not a flag).
+pub fn inject_default_yolo(pool: PoolKind, run: RunArgs) -> Vec<String> {
+    let RunArgs { no_yolo, explicit_yolo, passthrough: mut args } = run;
     if no_yolo {
         return args;
     }
-    if args
-        .iter()
-        .any(|a| matches!(a.as_str(), "-h" | "--help" | "-v" | "-V" | "--version"))
-    {
+    let scan_end = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    let flags: Vec<&str> = args[..scan_end].iter().map(String::as_str).collect();
+    let has = |pred: &dyn Fn(&str) -> bool| flags.iter().any(|a| pred(a));
+    let has_opt = |names: &[&str]| {
+        has(&|a: &str| {
+            names
+                .iter()
+                .any(|n| a == *n || a.strip_prefix(n).is_some_and(|rest| rest.starts_with('=')))
+        })
+    };
+    if has(&|a: &str| matches!(a, "-h" | "--help" | "-v" | "-V" | "--version")) {
         return args;
     }
     let first_pos = args.first().map(String::as_str);
@@ -661,50 +1033,49 @@ pub fn apply_default_yolo_args(pool: PoolKind, raw_args: &[String]) -> Vec<Strin
     if is_mgmt_subcmd && !explicit_yolo {
         return args;
     }
+    // Short options also take an attached value (`-sread-only`).
+    let has_short = |names: &[&str]| {
+        has(&|a: &str| {
+            !a.starts_with("--") && names.iter().any(|n| a.len() > n.len() && a.starts_with(n))
+        })
+    };
     match pool {
         PoolKind::Anthropic => {
-            let has_perm = args.iter().any(|a| {
-                a == "--dangerously-skip-permissions"
-                    || a == "--permission-mode"
-                    || a.starts_with("--permission-mode=")
-            });
-            if !has_perm {
+            if !has_opt(&["--dangerously-skip-permissions", "--permission-mode"]) {
                 args.insert(0, "--dangerously-skip-permissions".to_string());
             }
         }
         PoolKind::Codex => {
-            let has_perm = args.iter().any(|a| {
-                a == "--dangerously-bypass-approvals-and-sandbox"
-                    || a == "--full-auto"
-                    || a == "--ask-for-approval"
-                    || a == "-a"
-                    || a == "--sandbox"
-                    || a == "-s"
-            });
+            let has_perm = has_opt(&[
+                "--dangerously-bypass-approvals-and-sandbox",
+                "--full-auto",
+                "--ask-for-approval",
+                "-a",
+                "--sandbox",
+                "-s",
+            ]) || has_short(&["-a", "-s"]);
             if !has_perm {
-                let pos = args.iter().position(|a| a == "exec").unwrap_or(0);
+                // Root flag before `exec`; for `resume` it goes right after the subcommand,
+                // which must stay first for the TeamCodex provider overrides.
+                let pos = match args.first().map(String::as_str) {
+                    Some("resume") => 1,
+                    _ => args[..scan_end].iter().position(|a| a == "exec").unwrap_or(0),
+                };
                 args.insert(pos, "--dangerously-bypass-approvals-and-sandbox".to_string());
             }
         }
         PoolKind::Agy => {
-            let has_perm = args
-                .iter()
-                .any(|a| a == "--dangerously-skip-permissions" || a == "--yolo");
-            if !has_perm {
+            if !has_opt(&["--dangerously-skip-permissions", "--yolo"]) {
                 args.insert(0, "--dangerously-skip-permissions".to_string());
             }
         }
         PoolKind::Grok => {
-            let has_perm = args.iter().any(|a| a == "--always-approve" || a == "--yolo");
-            if !has_perm {
+            if !has_opt(&["--always-approve", "--yolo"]) {
                 args.insert(0, "--always-approve".to_string());
             }
         }
         PoolKind::Cursor => {
-            let has_perm = args
-                .iter()
-                .any(|a| a == "--yolo" || a == "-f" || a == "--force");
-            if !has_perm {
+            if !has_opt(&["--yolo", "-f", "--force"]) {
                 args.insert(0, "--yolo".to_string());
             }
         }
@@ -713,9 +1084,41 @@ pub fn apply_default_yolo_args(pool: PoolKind, raw_args: &[String]) -> Vec<Strin
     args
 }
 
+/// Map `resume <SESSION_ID> [args…]` onto each pool CLI's native resume form, before the
+/// approval-skip flag is injected (so the flag can never split `--resume` from its id).
+pub fn resume_cli_args(pool: PoolKind, passthrough: Vec<String>) -> Result<Vec<String>> {
+    match pool {
+        // `claude --resume <id>` / `cursor-agent --resume <id>`.
+        PoolKind::Anthropic | PoolKind::Cursor => {
+            let mut out = vec!["--resume".to_string()];
+            out.extend(passthrough);
+            Ok(out)
+        }
+        // `codex resume <id>`: an exact session id only (no `--last`/`--all`).
+        PoolKind::Codex => {
+            let session_id = passthrough.first().map(String::as_str).unwrap_or("");
+            if !is_codex_session_id(session_id) {
+                return Err(anyhow!("세션 ID가 필요합니다 — teamcodex resume <ID>"));
+            }
+            let mut out = vec!["resume".to_string()];
+            out.extend(passthrough);
+            Ok(out)
+        }
+        PoolKind::Agy | PoolKind::Grok | PoolKind::Gateway => Err(anyhow!(
+            "{}에는 세션 재개(resume) 플래그 매핑이 없습니다. CLI 자체 인자로 넘기세요: {} run -- <CLI 인자...>",
+            pool.display_title(),
+            pool.cli_name()
+        )),
+    }
+}
+
 /// Pre-approve the last 20 characters of a remote client's proxy token inside `~/.claude.json`
 /// so Claude Code does not block on an interactive API key approval prompt.
-fn preapprove_claude_api_key(token: &str) {
+///
+/// Only a missing file starts from `{}`. A file that cannot be read, is not JSON, or whose
+/// approval list has an unexpected shape is never overwritten (that would wipe Claude Code's
+/// whole settings), so the caller gets an error instead. Returns whether the file changed.
+pub fn preapprove_claude_api_key_at(path: &Path, token: &str) -> Result<bool> {
     let suffix: String = token
         .chars()
         .rev()
@@ -725,49 +1128,58 @@ fn preapprove_claude_api_key(token: &str) {
         .rev()
         .collect();
     if suffix.is_empty() {
-        return;
+        return Ok(false);
     }
-    let path = teamproxy_platform::expand_tilde("~/.claude.json");
-    let mut root: Value = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .filter(|v: &Value| v.is_object())
-        .unwrap_or_else(|| json!({}));
-    let approved = root
-        .as_object_mut()
-        .unwrap()
+    let mut root: Value = match std::fs::read_to_string(path) {
+        Ok(s) => serde_json::from_str(&s)
+            .map_err(|e| anyhow!("{}를 JSON으로 읽지 못해 건드리지 않았습니다: {e}", path.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(e) => return Err(anyhow!("{}를 읽지 못해 건드리지 않았습니다: {e}", path.display())),
+    };
+    let Some(obj) = root.as_object_mut() else {
+        return Err(anyhow!("{}가 JSON 객체가 아니라 건드리지 않았습니다.", path.display()));
+    };
+    let Some(responses) = obj
         .entry("customApiKeyResponses")
         .or_insert_with(|| json!({}))
-        .as_object_mut();
-    let Some(obj) = approved else { return };
-    let arr = obj
+        .as_object_mut()
+    else {
+        return Err(anyhow!("{}의 customApiKeyResponses 모양이 달라 건드리지 않았습니다.", path.display()));
+    };
+    let Some(list) = responses
         .entry("approved")
         .or_insert_with(|| json!([]))
-        .as_array_mut();
-    let Some(list) = arr else { return };
+        .as_array_mut()
+    else {
+        return Err(anyhow!("{}의 approved 목록 모양이 달라 건드리지 않았습니다.", path.display()));
+    };
     if list.iter().any(|v| v.as_str() == Some(suffix.as_str())) {
-        return;
+        return Ok(false);
     }
     list.push(Value::String(suffix));
-    if let Ok(bytes) = serde_json::to_vec_pretty(&root) {
-        let tmp = path.with_extension("json.tmp-teamproxy");
-        if std::fs::write(&tmp, &bytes).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
-        }
+    let bytes = serde_json::to_vec_pretty(&root)?;
+    write_atomic_file(path, &bytes, true)?;
+    Ok(true)
+}
+
+fn preapprove_claude_api_key(token: &str) {
+    let path = teamproxy_platform::expand_tilde("~/.claude.json");
+    if let Err(e) = preapprove_claude_api_key_at(&path, token) {
+        eprintln!("[teamclaude] API 키 사전 승인 생략: {e}");
     }
 }
 
 /// On headless worker Macs without a local `claude /login`, supply an OAuth token from the
 /// local pool config (`lt-1` first, else first enabled OAuth account) so Claude Code enters
 /// subscription mode cleanly; requests still route through the local proxy which swaps credentials.
-fn resolve_claude_oauth_fallback(cfg: &TeamProxyConfig) -> Option<String> {
+fn resolve_claude_oauth_fallback(cfg: &TeamProxyConfig, claude_bin: &Path) -> Option<String> {
     if std::env::var("CLAUDE_CODE_OAUTH_TOKEN")
         .ok()
         .is_some_and(|v| !v.is_empty())
     {
         return None;
     }
-    if let Ok(out) = Command::new("claude")
+    if let Ok(out) = Command::new(claude_bin)
         .args(["auth", "status"])
         .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
         .output()
@@ -803,20 +1215,7 @@ async fn cmd_run(
     is_resume: bool,
 ) -> Result<i32> {
     let cfg = load_or_create_config(config_path, pool)?;
-    let raw_user_args: Vec<String> = if args.first().map(String::as_str) == Some("--") {
-        args[1..].to_vec()
-    } else {
-        args.to_vec()
-    };
-    let user_args = apply_default_yolo_args(pool, &raw_user_args);
-
-    if is_resume && pool == PoolKind::Codex {
-        let session_id = raw_user_args.first().map(String::as_str).unwrap_or("");
-        if !is_codex_session_id(session_id) {
-            eprintln!("세션 ID가 필요합니다 — teamcodex resume <ID>");
-            return Ok(1);
-        }
-    }
+    let user_args = build_pool_cli_args(pool, args, is_resume)?;
 
     // Client mode (remote pool)
     if let Some(ref client) = cfg.client {
@@ -825,10 +1224,7 @@ async fn cmd_run(
         }
         if pool == PoolKind::Anthropic {
             preapprove_claude_api_key(&client.token);
-            let mut cmd = Command::new("claude");
-            if is_resume {
-                cmd.arg("--resume");
-            }
+            let mut cmd = Command::new(resolve_claude_bin()?);
             cmd.args(&user_args)
                 .env_remove("ANTHROPIC_AUTH_TOKEN")
                 .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
@@ -836,102 +1232,118 @@ async fn cmd_run(
                 .env("ANTHROPIC_API_KEY", &client.token)
                 .env("ENABLE_TOOL_SEARCH", "true")
                 .env("TEAMCLAUDE_SESSION_SUPERVISED", "1");
-            let status = cmd.status()?;
-            return Ok(status.code().unwrap_or(1));
+            return run_child(cmd).await;
         }
 
         // Codex / Agy / Grok client mode: spin up ephemeral local streaming relay.
         let (relay_port, shut_tx) = start_remote_relay(client.url.clone(), client.token.clone()).await?;
-        let exit = spawn_pool_cli(pool, relay_port, &cfg, &user_args, is_resume)?;
+        let exit = spawn_pool_cli(pool, relay_port, &cfg, &user_args).await;
         let _ = shut_tx.send(true);
-        return Ok(exit);
+        return exit;
     }
 
     // Local mode: ensure server is running (auto-start daemon if needed).
-    let port = if let Some((p, _, _)) = probe_running_server(config_path, &cfg).await {
-        p
-    } else {
-        spawn_daemon_server(pool, config_path, &cfg).await?;
-        probe_running_server(config_path, &cfg)
-            .await
-            .map(|(p, _, _)| p)
-            .unwrap_or_else(|| cfg.effective_port())
+    let port = match probe_running_server(config_path, &cfg).await {
+        Some((p, _, _)) => p,
+        None => {
+            start_daemon_server(pool, config_path, &cfg, &ServerOverrides::default())
+                .await?
+                .port
+        }
     };
 
-    spawn_pool_cli(pool, port, &cfg, &user_args, is_resume)
+    spawn_pool_cli(pool, port, &cfg, &user_args).await
 }
 
-fn spawn_pool_cli(
+/// Final pool CLI argv for `run` / `resume`: teamproxy's own flags removed, the resume
+/// selector mapped onto the CLI's native form, then the approval-skip flag injected.
+pub fn build_pool_cli_args(pool: PoolKind, args: &[String], is_resume: bool) -> Result<Vec<String>> {
+    let mut run = parse_run_args(pool, args);
+    if is_resume {
+        run.passthrough = resume_cli_args(pool, run.passthrough)?;
+    }
+    Ok(inject_default_yolo(pool, run))
+}
+
+/// `claude` resolved on `PATH` (also finds `claude.cmd` / `claude.exe` on Windows).
+fn resolve_claude_bin() -> Result<PathBuf> {
+    resolve_binary_in_path("claude")
+        .ok_or_else(|| anyhow!("claude CLI를 PATH에서 찾지 못했습니다. Claude Code를 먼저 설치하세요."))
+}
+
+/// teamproxy's own routing variables must never leak into a pool CLI (a nested teamproxy
+/// call inside it would otherwise be pinned to this pool/config).
+fn scrub_teamproxy_env(cmd: &mut Command) -> &mut Command {
+    cmd.env_remove("TEAMCLAUDE_PROVIDER").env_remove("TEAMCLAUDE_CONFIG")
+}
+
+/// Run an interactive child to completion off the async workers (the relay / server tasks
+/// keep running meanwhile) and return its exit code.
+async fn run_child(mut cmd: Command) -> Result<i32> {
+    scrub_teamproxy_env(&mut cmd);
+    let status = tokio::task::spawn_blocking(move || cmd.status())
+        .await
+        .map_err(|e| anyhow!("CLI 실행 작업 실패: {e}"))??;
+    Ok(status.code().unwrap_or(1))
+}
+
+async fn spawn_pool_cli(
     pool: PoolKind,
     port: u16,
     cfg: &TeamProxyConfig,
     user_args: &[String],
-    is_resume: bool,
 ) -> Result<i32> {
     match pool {
         PoolKind::Anthropic => {
-            let mut cmd = Command::new("claude");
-            if is_resume {
-                cmd.arg("--resume");
-            }
+            let bin = resolve_claude_bin()?;
+            let mut cmd = Command::new(&bin);
             cmd.args(user_args)
                 .env("ANTHROPIC_BASE_URL", format!("http://127.0.0.1:{port}"))
                 .env_remove("ANTHROPIC_API_KEY")
+                .env_remove("ANTHROPIC_AUTH_TOKEN")
                 .env("ENABLE_TOOL_SEARCH", "true")
                 .env("TEAMCLAUDE_SESSION_SUPERVISED", "1");
-            if let Some(tok) = resolve_claude_oauth_fallback(cfg) {
+            let cfg_owned = cfg.clone();
+            let bin_owned = bin.clone();
+            let fallback = tokio::task::spawn_blocking(move || {
+                resolve_claude_oauth_fallback(&cfg_owned, &bin_owned)
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(tok) = fallback {
                 cmd.env("CLAUDE_CODE_OAUTH_TOKEN", tok);
             }
-            let st = cmd.status()?;
-            Ok(st.code().unwrap_or(1))
+            run_child(cmd).await
         }
         PoolKind::Codex => {
-            let mut full_user_args = Vec::new();
-            if is_resume {
-                full_user_args.push("resume".to_string());
-            }
-            full_user_args.extend(user_args.iter().cloned());
-            assert_safe_codex_args(&full_user_args)?;
+            assert_safe_codex_args(user_args)?;
             let bin = resolve_codex_cli_bin();
             let router = teamproxy_core::providers::codex::resolve_codex_router(cfg)?;
             let final_args = build_codex_proxy_args(
                 port,
-                &full_user_args,
+                user_args,
                 router.as_ref().map(|r| r.base_url.as_str()),
                 &[],
             );
-            let st = Command::new(&bin).args(&final_args).status()?;
-            Ok(st.code().unwrap_or(1))
+            let mut cmd = Command::new(&bin);
+            cmd.args(&final_args);
+            run_child(cmd).await
         }
         PoolKind::Agy => {
-            let bin = resolve_agy_bin();
-            let env_map = build_agy_run_env(port);
-            let st = Command::new(&bin)
-                .args(user_args)
-                .env_clear()
-                .envs(env_map)
-                .status()?;
-            Ok(st.code().unwrap_or(1))
+            let mut cmd = Command::new(resolve_agy_bin());
+            cmd.args(user_args).env_clear().envs(build_agy_run_env(port));
+            run_child(cmd).await
         }
         PoolKind::Grok => {
-            let bin = resolve_grok_bin();
-            let env_map = build_grok_run_env(port);
-            let st = Command::new(&bin)
-                .args(user_args)
-                .env_clear()
-                .envs(env_map)
-                .status()?;
-            Ok(st.code().unwrap_or(1))
+            let mut cmd = Command::new(resolve_grok_bin());
+            cmd.args(user_args).env_clear().envs(build_grok_run_env(port));
+            run_child(cmd).await
         }
         PoolKind::Cursor => {
-            let bin = resolve_cursor_bin();
-            let env_map = build_cursor_run_env(port);
-            let st = Command::new(&bin)
-                .args(user_args)
-                .env_clear()
-                .envs(env_map)
-                .status()?;
-            Ok(st.code().unwrap_or(1))
+            let mut cmd = Command::new(resolve_cursor_bin());
+            cmd.args(user_args).env_clear().envs(build_cursor_run_env(port));
+            run_child(cmd).await
         }
         PoolKind::Gateway => {
             let default_model = cfg
@@ -949,8 +1361,9 @@ fn spawn_pool_cli(
                 }
                 return Ok(0);
             };
-            let st = Command::new(prog).args(prog_args).envs(env_map).status()?;
-            Ok(st.code().unwrap_or(1))
+            let mut cmd = Command::new(prog);
+            cmd.args(prog_args).envs(env_map);
+            run_child(cmd).await
         }
     }
 }
@@ -974,7 +1387,34 @@ async fn cmd_login(pool: PoolKind, config_path: &Path, args: &[String]) -> Resul
         }
     }
 
-    let import_input: OAuthImportInput = match pool {
+    let import_input =
+        oauth_login_input(pool, config_path, &cfg, preferred_name, device_auth, as_json).await?;
+    let saved = save_oauth_account(pool, config_path, import_input, None).await?;
+    if as_json {
+        println!("{}", format_login_done_ok(&saved.name, Some(saved.applied)));
+    } else {
+        println!(
+            "[{}] 계정 \"{}\" 저장 완료 (반영: {}).",
+            pool.display_title(),
+            saved.name,
+            saved.applied
+        );
+    }
+    Ok(0)
+}
+
+/// Run the pool's interactive OAuth login and return the identity + tokens to save, with the
+/// same metadata enrichment `import` uses. In `--json` mode stdout carries only JSON events
+/// (`auth_url`, `waiting`); anything a child CLI prints goes to stderr.
+async fn oauth_login_input(
+    pool: PoolKind,
+    config_path: &Path,
+    cfg: &TeamProxyConfig,
+    preferred_name: Option<String>,
+    device_auth: bool,
+    as_json: bool,
+) -> Result<OAuthImportInput> {
+    let mut input: OAuthImportInput = match pool {
         PoolKind::Anthropic => {
             let tokens = login_anthropic_oauth(cfg.anthropic_token_url.as_deref(), |url| {
                 if as_json {
@@ -1011,54 +1451,13 @@ async fn cmd_login(pool: PoolKind, config_path: &Path, args: &[String]) -> Resul
             }
         }
         PoolKind::Codex => {
-            let codex_bin = resolve_codex_cli_bin();
-            let tmp_dir = std::env::temp_dir().join(format!(
-                "teamcodex-login-{}-{}",
-                std::process::id(),
-                now_ms()
-            ));
-            std::fs::create_dir_all(&tmp_dir)?;
-            let mut login_args = vec![
-                "login".to_string(),
-                "-c".to_string(),
-                "cli_auth_credentials_store=\"file\"".to_string(),
-            ];
-            if device_auth {
-                login_args.push("--device-auth".to_string());
-            }
-            let status = Command::new(&codex_bin)
-                .args(&login_args)
-                .env("CODEX_HOME", &tmp_dir)
-                .status();
-            let auth_path = tmp_dir.join("auth.json");
-            let creds = match status {
-                Ok(st) if st.success() => import_codex_credentials(&auth_path.to_string_lossy()),
-                Ok(st) => Err(anyhow!("Codex login exited with status {:?}", st.code())),
-                Err(e) => Err(anyhow!("Codex CLI 실행 실패({}): {e}", codex_bin.display())),
-            };
-            let _ = std::fs::remove_dir_all(&tmp_dir);
-            let creds = creds?;
-            OAuthImportInput {
-                preferred_name,
-                provider: PoolKind::Codex,
-                source: "login".to_string(),
-                account_uuid: Some(creds.account_uuid),
-                account_id: Some(creds.account_id),
-                email: creds.email,
-                team_id: None,
-                plan_type: creds.plan_type,
-                tier_id: None,
-                project_id: None,
-                access_token: creds.access_token,
-                refresh_token: Some(creds.refresh_token),
-                id_token: creds.id_token,
-                expires_at: creds.expires_at,
-            }
+            let creds = codex_cli_login(device_auth, as_json).await?;
+            codex_import_input(preferred_name, "login", creds)
         }
         PoolKind::Agy => {
             let bin = resolve_agy_bin();
             let resolved = resolve_agy_oauth_client(
-                &cfg,
+                cfg,
                 None,
                 bin.is_file().then_some(bin.as_path()),
                 None,
@@ -1080,15 +1479,7 @@ async fn cmd_login(pool: PoolKind, config_path: &Path, args: &[String]) -> Resul
                 },
             )
             .await?;
-            let ca = load_agy_code_assist(&creds.access_token, &cfg.effective_upstream(), None)
-                .await
-                .ok();
-            // Cache resolved OAuth client into 0600 config.
-            let _ = atomic_config_update(config_path, pool, |c| {
-                c.agy_oauth_client_id = Some(resolved.client_id.clone());
-                c.agy_oauth_client_secret = Some(resolved.client_secret.clone());
-                Ok(())
-            });
+            cache_agy_oauth_client(config_path, &resolved.client_id, &resolved.client_secret);
             OAuthImportInput {
                 preferred_name,
                 provider: PoolKind::Agy,
@@ -1097,9 +1488,9 @@ async fn cmd_login(pool: PoolKind, config_path: &Path, args: &[String]) -> Resul
                 account_id: None,
                 email: creds.email,
                 team_id: None,
-                plan_type: ca.as_ref().and_then(|x| x.tier_id.clone()),
-                tier_id: ca.as_ref().and_then(|x| x.tier_id.clone()),
-                project_id: ca.as_ref().and_then(|x| x.project_id.clone()),
+                plan_type: None,
+                tier_id: None,
+                project_id: None,
                 access_token: creds.access_token,
                 refresh_token: Some(creds.refresh_token),
                 id_token: creds.id_token,
@@ -1122,22 +1513,15 @@ async fn cmd_login(pool: PoolKind, config_path: &Path, args: &[String]) -> Resul
                 },
             )
             .await?;
-            let user = fetch_grok_user(
-                &creds.access_token,
-                &cfg.effective_upstream(),
-                cfg.grok_client_version.as_deref(),
-            )
-            .await
-            .ok();
             OAuthImportInput {
                 preferred_name,
                 provider: PoolKind::Grok,
                 source: "login".to_string(),
-                account_uuid: user.as_ref().and_then(|u| u.user_id.clone()).or(creds.account_uuid),
+                account_uuid: creds.account_uuid,
                 account_id: None,
-                email: user.as_ref().and_then(|u| u.email.clone()).or(creds.email),
-                team_id: user.as_ref().and_then(|u| u.team_id.clone()).or(creds.team_id),
-                plan_type: user.as_ref().and_then(|u| u.tier.clone()),
+                email: creds.email,
+                team_id: creds.team_id,
+                plan_type: None,
                 tier_id: None,
                 project_id: None,
                 access_token: creds.access_token,
@@ -1161,16 +1545,13 @@ async fn cmd_login(pool: PoolKind, config_path: &Path, args: &[String]) -> Resul
                 },
             )
             .await?;
-            let me = fetch_cursor_me(&creds.access_token, &cfg.effective_upstream())
-                .await
-                .ok();
             OAuthImportInput {
                 preferred_name,
                 provider: PoolKind::Cursor,
                 source: "login".to_string(),
-                account_uuid: me.as_ref().and_then(|m| m.user_id.clone()).or(creds.account_uuid),
+                account_uuid: creds.account_uuid,
                 account_id: None,
-                email: me.as_ref().and_then(|m| m.email.clone()),
+                email: None,
                 team_id: None,
                 plan_type: None,
                 tier_id: None,
@@ -1187,13 +1568,222 @@ async fn cmd_login(pool: PoolKind, config_path: &Path, args: &[String]) -> Resul
             ));
         }
     };
+    enrich_oauth_input(pool, config_path, cfg, &mut input, None).await?;
+    Ok(input)
+}
 
+/// Run `codex login` in a throwaway `CODEX_HOME` and read the tokens it wrote. In `--json`
+/// mode the Codex CLI's own output goes to stderr so stdout stays a JSON event stream.
+async fn codex_cli_login(device_auth: bool, as_json: bool) -> Result<CodexCredentials> {
+    let codex_bin = resolve_codex_cli_bin();
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "teamcodex-login-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    teamproxy_platform::create_private_dir_all(&tmp_dir)?;
+    let mut login_args = vec![
+        "login".to_string(),
+        "-c".to_string(),
+        "cli_auth_credentials_store=\"file\"".to_string(),
+    ];
+    if device_auth {
+        login_args.push("--device-auth".to_string());
+    }
+    if as_json {
+        println!("{}", format_login_waiting());
+    }
+    let mut cmd = Command::new(&codex_bin);
+    cmd.args(&login_args).env("CODEX_HOME", &tmp_dir);
+    if as_json {
+        cmd.stdout(Stdio::from(std::io::stderr()));
+    }
+    let status = tokio::task::spawn_blocking(move || {
+        scrub_teamproxy_env(&mut cmd);
+        cmd.status()
+    })
+    .await
+    .map_err(|e| anyhow!("Codex 로그인 작업 실패: {e}"))?;
+    let auth_path = tmp_dir.join("auth.json");
+    let creds = match status {
+        Ok(st) if st.success() => import_codex_credentials(&auth_path.to_string_lossy()),
+        Ok(st) => Err(anyhow!("Codex login exited with status {:?}", st.code())),
+        Err(e) => Err(anyhow!("Codex CLI 실행 실패({}): {e}", codex_bin.display())),
+    };
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    creds
+}
+
+fn codex_import_input(preferred_name: Option<String>, source: &str, creds: CodexCredentials) -> OAuthImportInput {
+    OAuthImportInput {
+        preferred_name,
+        provider: PoolKind::Codex,
+        source: source.to_string(),
+        account_uuid: Some(creds.account_uuid),
+        account_id: Some(creds.account_id),
+        email: creds.email,
+        team_id: None,
+        plan_type: creds.plan_type,
+        tier_id: None,
+        project_id: None,
+        access_token: creds.access_token,
+        refresh_token: Some(creds.refresh_token),
+        id_token: creds.id_token,
+        expires_at: creds.expires_at,
+    }
+}
+
+/// Remember the resolved Antigravity OAuth client in the (0600) config so later refreshes
+/// need no binary scan.
+fn cache_agy_oauth_client(config_path: &Path, client_id: &str, client_secret: &str) {
+    let _ = atomic_config_update(config_path, PoolKind::Agy, |c| {
+        c.agy_oauth_client_id = Some(client_id.to_string());
+        c.agy_oauth_client_secret = Some(client_secret.to_string());
+        Ok(())
+    });
+}
+
+/// How close to expiry a token may be before login/import refreshes it first.
+const IMPORT_REFRESH_MARGIN_MS: i64 = 5 * 60 * 1000;
+
+fn expires_within(expires_at: Option<i64>, margin_ms: i64) -> bool {
+    expires_at.is_some_and(|t| t <= now_ms() + margin_ms)
+}
+
+/// Fill the account metadata the server needs (identity, plan, tier, project) the same way for
+/// `login` and `import`, refreshing a token that is about to expire where the pool allows it.
+/// `grok_client_id` is the OAuth client the imported Grok tokens were issued to.
+async fn enrich_oauth_input(
+    pool: PoolKind,
+    config_path: &Path,
+    cfg: &TeamProxyConfig,
+    input: &mut OAuthImportInput,
+    grok_client_id: Option<&str>,
+) -> Result<()> {
+    match pool {
+        PoolKind::Agy => {
+            if expires_within(input.expires_at, IMPORT_REFRESH_MARGIN_MS) {
+                let refresh = input
+                    .refresh_token
+                    .clone()
+                    .ok_or_else(|| anyhow!("Antigravity 토큰이 만료되었고 갱신 토큰이 없습니다. 다시 로그인하세요."))?;
+                let bin = resolve_agy_bin();
+                let resolved =
+                    resolve_agy_oauth_client(cfg, None, bin.is_file().then_some(bin.as_path()), None)
+                        .await?;
+                cache_agy_oauth_client(config_path, &resolved.client_id, &resolved.client_secret);
+                let fresh = refresh_agy_access_token(
+                    &refresh,
+                    Some(&resolved.client_id),
+                    Some(&resolved.client_secret),
+                    cfg.agy_token_url.as_deref(),
+                )
+                .await
+                .map_err(|e| anyhow!("Antigravity 토큰 갱신 실패: {e}"))?;
+                apply_refreshed(input, fresh);
+            }
+            if let Ok(ca) =
+                load_agy_code_assist(&input.access_token, &cfg.effective_upstream(), None).await
+            {
+                input.plan_type = ca.tier_id.clone().or(input.plan_type.take());
+                input.tier_id = ca.tier_id.or(input.tier_id.take());
+                input.project_id = ca.project_id.or(input.project_id.take());
+            }
+        }
+        PoolKind::Grok => {
+            if expires_within(input.expires_at, IMPORT_REFRESH_MARGIN_MS) {
+                let refresh = input
+                    .refresh_token
+                    .clone()
+                    .ok_or_else(|| anyhow!("Grok 토큰이 만료되었고 갱신 토큰이 없습니다. 다시 로그인하세요."))?;
+                let client_id = grok_client_id.or(cfg.grok_oauth_client_id.as_deref());
+                let fresh =
+                    refresh_grok_access_token(&refresh, client_id, cfg.grok_token_url.as_deref())
+                        .await
+                        .map_err(|e| anyhow!("Grok 토큰 갱신 실패: {e}"))?;
+                apply_refreshed(input, fresh);
+            }
+            if let Ok(user) = fetch_grok_user(
+                &input.access_token,
+                &cfg.effective_upstream(),
+                cfg.grok_client_version.as_deref(),
+            )
+            .await
+            {
+                input.account_uuid = user.user_id.or(input.account_uuid.take());
+                input.email = user.email.or(input.email.take());
+                input.team_id = user.team_id.or(input.team_id.take());
+                input.plan_type = user.tier.or(input.plan_type.take());
+            }
+        }
+        PoolKind::Cursor => {
+            // Cursor rotates nothing a CLI import could use: an expired token is useless.
+            if expires_within(input.expires_at, 0) {
+                return Err(anyhow!(
+                    "Cursor 로그인 토큰이 만료되었습니다. `cursor-agent login` 또는 `teambuild login`으로 다시 로그인하세요."
+                ));
+            }
+            let upstream = cfg.effective_upstream();
+            if let Ok(me) = fetch_cursor_me(&input.access_token, &upstream).await {
+                input.account_uuid = me.user_id.or(input.account_uuid.take());
+                input.email = me.email.or(input.email.take());
+            }
+            if let Ok(usage) = fetch_cursor_usage(&input.access_token, &upstream).await {
+                input.plan_type = usage.plan_name.or(input.plan_type.take());
+            }
+        }
+        PoolKind::Anthropic | PoolKind::Codex | PoolKind::Gateway => {}
+    }
+    Ok(())
+}
+
+fn apply_refreshed(
+    input: &mut OAuthImportInput,
+    fresh: teamproxy_core::providers::RefreshedTokens,
+) {
+    input.access_token = fresh.access_token;
+    if let Some(rt) = fresh.refresh_token.filter(|s| !s.is_empty()) {
+        input.refresh_token = Some(rt);
+    }
+    if fresh.id_token.is_some() {
+        input.id_token = fresh.id_token;
+    }
+    if fresh.expires_at.is_some() {
+        input.expires_at = fresh.expires_at;
+    }
+    if fresh.email.is_some() {
+        input.email = fresh.email;
+    }
+}
+
+/// An OAuth account written to the config.
+struct SavedAccount {
+    name: String,
+    applied: &'static str,
+}
+
+/// Save a logged-in / imported OAuth account through `plan_oauth_import` (metadata merge,
+/// `subscriptionDisabled` reset), revoke a replaced Codex refresh token, and tell a running
+/// server. With `must_replace = Some(name)` the plan has to land on that existing account
+/// (reauth) or nothing is written.
+async fn save_oauth_account(
+    pool: PoolKind,
+    config_path: &Path,
+    input: OAuthImportInput,
+    must_replace: Option<&str>,
+) -> Result<SavedAccount> {
     let mut saved_name = String::new();
-    let mut old_codex_rt: Option<String> = None;
+    let mut old_refresh: Option<String> = None;
     let updated_cfg = atomic_config_update(config_path, pool, |c| {
-        let planned = plan_oauth_import(&c.accounts, import_input.clone());
+        let planned = plan_oauth_import(&c.accounts, input.clone());
+        if let Some(want) = must_replace {
+            let target_idx = c.accounts.iter().position(|a| a.name == want);
+            if planned.index.is_none() || planned.index != target_idx {
+                return Err(anyhow!("로그인한 계정이 \"{want}\"과 일치하지 않아 중단했습니다."));
+            }
+        }
         saved_name = planned.account.name.clone();
-        old_codex_rt = planned.previous_refresh_token;
+        old_refresh = planned.previous_refresh_token;
         match planned.index {
             Some(i) => c.accounts[i] = planned.account,
             None => c.accounts.push(planned.account),
@@ -1202,20 +1792,15 @@ async fn cmd_login(pool: PoolKind, config_path: &Path, args: &[String]) -> Resul
     })?;
 
     if pool == PoolKind::Codex {
-        if let Some(prev_rt) = old_codex_rt {
-            if Some(prev_rt.as_str()) != import_input.refresh_token.as_deref() {
+        if let Some(prev_rt) = old_refresh {
+            if Some(prev_rt.as_str()) != input.refresh_token.as_deref() {
                 let _ = revoke_codex_refresh_token(&prev_rt, updated_cfg.codex_revoke_url.as_deref()).await;
             }
         }
     }
 
     let applied = notify_running_server_sync(config_path, &updated_cfg).await;
-    if as_json {
-        println!("{}", format_login_done_ok(&saved_name, Some(applied)));
-    } else {
-        println!("[{}] 계정 \"{saved_name}\" 저장 완료 (반영: {applied}).", pool.display_title());
-    }
-    Ok(0)
+    Ok(SavedAccount { name: saved_name, applied })
 }
 
 async fn cmd_import(pool: PoolKind, config_path: &Path, args: &[String]) -> Result<i32> {
@@ -1224,7 +1809,8 @@ async fn cmd_import(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
     let preferred_name = flag_value(args, "--name");
     let cfg = load_or_create_config(config_path, pool)?;
 
-    let input = match pool {
+    let mut grok_client_id: Option<String> = None;
+    let mut input = match pool {
         PoolKind::Anthropic => {
             let src = file.as_deref().unwrap_or("~/.claude/.credentials.json");
             let creds = import_claude_credentials(src)?;
@@ -1248,23 +1834,7 @@ async fn cmd_import(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
         }
         PoolKind::Codex => {
             let src = file.as_deref().unwrap_or("~/.codex/auth.json");
-            let creds = import_codex_credentials(src)?;
-            OAuthImportInput {
-                preferred_name,
-                provider: PoolKind::Codex,
-                source: "import".to_string(),
-                account_uuid: Some(creds.account_uuid),
-                account_id: Some(creds.account_id),
-                email: creds.email,
-                team_id: None,
-                plan_type: creds.plan_type,
-                tier_id: None,
-                project_id: None,
-                access_token: creds.access_token,
-                refresh_token: Some(creds.refresh_token),
-                id_token: creds.id_token,
-                expires_at: creds.expires_at,
-            }
+            codex_import_input(preferred_name, "import", import_codex_credentials(src)?)
         }
         PoolKind::Agy => {
             let creds = if let Some(ref f) = file {
@@ -1294,6 +1864,7 @@ async fn cmd_import(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
         PoolKind::Grok => {
             let path = file.as_deref().map(teamproxy_platform::expand_tilde);
             let creds = read_grok_auth_file(path.as_deref(), cfg.grok_oauth_client_id.as_deref())?;
+            grok_client_id = creds.client_id.clone();
             OAuthImportInput {
                 preferred_name,
                 provider: PoolKind::Grok,
@@ -1337,22 +1908,21 @@ async fn cmd_import(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
             ));
         }
     };
+    enrich_oauth_input(pool, config_path, &cfg, &mut input, grok_client_id.as_deref()).await?;
 
-    let mut saved_name = String::new();
-    let updated_cfg = atomic_config_update(config_path, pool, |c| {
-        let planned = plan_oauth_import(&c.accounts, input.clone());
-        saved_name = planned.account.name.clone();
-        match planned.index {
-            Some(i) => c.accounts[i] = planned.account,
-            None => c.accounts.push(planned.account),
-        }
-        Ok(())
-    })?;
-    let applied = notify_running_server_sync(config_path, &updated_cfg).await;
+    let saved = save_oauth_account(pool, config_path, input, None).await?;
     if as_json {
-        println!("{}", json!({ "ok": true, "account": saved_name, "applied": applied }));
+        println!(
+            "{}",
+            json!({ "ok": true, "account": saved.name, "applied": saved.applied })
+        );
     } else {
-        println!("[{}] 계정 \"{saved_name}\" 가져오기 완료 (반영: {applied}).", pool.display_title());
+        println!(
+            "[{}] 계정 \"{}\" 가져오기 완료 (반영: {}).",
+            pool.display_title(),
+            saved.name,
+            saved.applied
+        );
     }
     Ok(0)
 }
@@ -1456,9 +2026,26 @@ async fn cmd_add_gateway(pool: PoolKind, config_path: &Path, args: &[String]) ->
     Ok(0)
 }
 
+/// Whether a fresh login is the same account as `target`: the account UUID when the target
+/// has one, else the e-mail (the target's stored e-mail, or its name when it was named by e-mail).
+pub fn reauth_identity_matches(
+    target: &AccountConfig,
+    login_uuid: Option<&str>,
+    login_email: Option<&str>,
+) -> bool {
+    match target.account_uuid.as_deref().filter(|u| !u.is_empty()) {
+        Some(uuid) => login_uuid == Some(uuid),
+        None => {
+            let want = target.email.as_deref().unwrap_or(&target.name);
+            login_email.is_some_and(|e| e.eq_ignore_ascii_case(want))
+        }
+    }
+}
+
 async fn cmd_reauth(pool: PoolKind, config_path: &Path, args: &[String]) -> Result<i32> {
-    if !matches!(pool, PoolKind::Anthropic | PoolKind::Codex) {
-        return Err(anyhow!("reauth는 claude/codex 풀에서만 지원됩니다."));
+    let as_json = has_flag(args, "--json");
+    if pool == PoolKind::Gateway {
+        return Err(anyhow!("게이트웨이 풀은 API 키 계정이라 재인증이 없습니다."));
     }
     let pos = positional_args(args, &["--config"]);
     let name = pos
@@ -1478,48 +2065,47 @@ async fn cmd_reauth(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
         return Err(anyhow!("계정 \"{name}\"이 비활성 상태입니다."));
     }
 
-    // Re-login and verify identity matches target UUID or email before overwriting.
-    let login_args: Vec<String> = args
-        .iter()
-        .filter(|a| *a != name)
-        .cloned()
-        .collect();
-    if pool == PoolKind::Anthropic {
-        let tokens = login_anthropic_oauth(cfg.anthropic_token_url.as_deref(), |url| {
-            println!("재인증 브라우저 주소:\n  {url}");
-            let _ = open_browser(url);
-        })
-        .await?;
-        let profile = fetch_profile(&tokens.access_token, None).await;
-        let same_uuid = target.account_uuid.is_some() && target.account_uuid == profile.account_uuid;
-        let same_email = target.account_uuid.is_none()
-            && profile
-                .email
-                .as_deref()
-                .is_some_and(|e| e.eq_ignore_ascii_case(&target.name));
-        if !same_uuid && !same_email {
-            return Err(anyhow!("로그인한 계정이 \"{name}\"과 일치하지 않아 중단했습니다."));
-        }
-        let updated = atomic_config_update(config_path, pool, |c| {
-            if let Some(a) = c.accounts.iter_mut().find(|a| a.name == *name) {
-                a.access_token = Some(tokens.access_token.clone());
-                a.refresh_token = tokens.refresh_token.clone();
-                a.expires_at = tokens.expires_at;
-                a.import_from = None;
-                a.source = Some("reauth".to_string());
-            }
-            Ok(())
-        })?;
-        let applied = notify_running_server_sync(config_path, &updated).await;
-        if has_flag(args, "--json") {
-            println!("{}", json!({ "ok": true, "account": name, "applied": applied }));
-        } else {
-            println!("[{}] 계정 \"{name}\" 재인증 완료 (반영: {applied}).", pool.display_title());
-        }
-        return Ok(0);
+    // Re-login with the same flow as `login` (JSON events in --json mode), then verify the
+    // identity before anything is overwritten.
+    let mut input = oauth_login_input(
+        pool,
+        config_path,
+        &cfg,
+        Some(target.name.clone()),
+        has_flag(args, "--device-auth"),
+        as_json,
+    )
+    .await?;
+    if !reauth_identity_matches(&target, input.account_uuid.as_deref(), input.email.as_deref()) {
+        return Err(anyhow!("로그인한 계정이 \"{name}\"과 일치하지 않아 중단했습니다."));
     }
-    let _ = login_args;
-    Err(anyhow!("Codex 재인증은 `teamcodex login --name {name}` 또는 `teamcodex import`를 사용하세요."))
+    input.source = "reauth".to_string();
+    let saved = save_oauth_account(pool, config_path, input, Some(&target.name)).await?;
+    if as_json {
+        println!("{}", format_login_done_ok(&saved.name, Some(saved.applied)));
+    } else {
+        println!(
+            "[{}] 계정 \"{}\" 재인증 완료 (반영: {}).",
+            pool.display_title(),
+            saved.name,
+            saved.applied
+        );
+    }
+    Ok(0)
+}
+
+/// `--header "Name: value"` → `(Name, value)`; the name must be a valid HTTP token.
+pub fn parse_header_arg(raw: &str) -> Result<(String, String)> {
+    let (name, value) = raw
+        .split_once(':')
+        .ok_or_else(|| anyhow!("--header는 \"이름: 값\" 꼴이어야 합니다: {raw}"))?;
+    let name = name.trim();
+    let value = value.trim();
+    http::header::HeaderName::from_bytes(name.as_bytes())
+        .map_err(|_| anyhow!("헤더 이름이 올바르지 않습니다: {name}"))?;
+    http::header::HeaderValue::from_str(value)
+        .map_err(|_| anyhow!("헤더 값이 올바르지 않습니다: {name}"))?;
+    Ok((name.to_string(), value.to_string()))
 }
 
 async fn cmd_api(pool: PoolKind, config_path: &Path, args: &[String]) -> Result<i32> {
@@ -1533,17 +2119,37 @@ async fn cmd_api(pool: PoolKind, config_path: &Path, args: &[String]) -> Result<
     if !teamproxy_server::is_origin_form_target(path) {
         return Err(anyhow!("PATH는 `/`로 시작하는 origin-form이어야 합니다."));
     }
-    let port = probe_running_server(config_path, &cfg)
-        .await
-        .map(|(p, _, _)| p)
-        .unwrap_or_else(|| cfg.effective_port());
+    let headers = flag_values(args, "--header")
+        .iter()
+        .map(|h| parse_header_arg(h))
+        .collect::<Result<Vec<_>>>()?;
+    // Remote client mode talks to the remote pool with its token; local mode to the live port.
+    let (base_url, api_key) = match cfg.client {
+        Some(ref client) => (client.url.trim_end_matches('/').to_string(), Some(client.token.clone())),
+        None => {
+            let port = probe_running_server(config_path, &cfg)
+                .await
+                .map(|(p, _, _)| p)
+                .unwrap_or_else(|| cfg.effective_port());
+            (format!("http://127.0.0.1:{port}"), cfg.proxy.api_key.clone())
+        }
+    };
     let client = build_http_client(Some(Duration::from_secs(60)), false)?;
-    let mut req = client.request(method, format!("http://127.0.0.1:{port}{path}"));
-    if let Some(ref key) = cfg.proxy.api_key {
+    let mut req = client.request(method, format!("{base_url}{path}"));
+    if let Some(ref key) = api_key {
         req = req.header("x-api-key", key);
     }
+    let has_content_type = headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("content-type"));
+    for (k, v) in &headers {
+        req = req.header(k.as_str(), v.as_str());
+    }
     if let Some(data) = flag_value(args, "--data") {
-        req = req.header("content-type", "application/json").body(data);
+        if !has_content_type {
+            req = req.header("content-type", "application/json");
+        }
+        req = req.body(data);
     }
     let resp = req.send().await?;
     let status = resp.status();
@@ -1628,8 +2234,12 @@ fn enrich_remote_status_json(pool: PoolKind, data: &mut Value) {
                 a.insert("rateLimitedUntil".to_string(), Value::Null);
             }
             if !a.contains_key("error") {
+                // Same value local mode reports: the cause (`auth-revoked`, …) when known.
                 let err_val = if a.get("state").and_then(|v| v.as_str()) == Some("error") {
-                    json!("error")
+                    a.get("errorReason")
+                        .filter(|v| v.as_str().is_some_and(|s| !s.is_empty()))
+                        .cloned()
+                        .unwrap_or_else(|| json!("error"))
                 } else {
                     Value::Null
                 };
@@ -1794,12 +2404,62 @@ async fn cmd_accounts(pool: PoolKind, config_path: &Path, args: &[String]) -> Re
     Ok(0)
 }
 
+/// The remote pool's current account number for `name` (the `n` its account routes take).
+async fn remote_account_n(client: &RemoteClientConfig, name: &str) -> Result<Option<u64>> {
+    let st = remote_call(client, Method::GET, "/teamproxy/status", None).await?;
+    Ok(st
+        .get("accounts")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| {
+            arr.iter()
+                .find(|a| a.get("name").and_then(|v| v.as_str()) == Some(name))
+        })
+        .and_then(|a| a.get("n").and_then(|v| v.as_u64())))
+}
+
+fn remote_account_not_found(name: &str, as_json: bool) -> Result<i32> {
+    if as_json {
+        return Ok(emit_json_err(
+            "account_not_found",
+            &format!("원격 계정 \"{name}\"을 찾을 수 없습니다."),
+        ));
+    }
+    Err(anyhow!("원격 계정 \"{name}\"을 찾을 수 없습니다."))
+}
+
+fn mark_remote_applied(res: &mut Value) {
+    if let Some(obj) = res.as_object_mut() {
+        obj.entry("ok".to_string()).or_insert(json!(true));
+        obj.entry("applied".to_string()).or_insert(json!("remote"));
+    }
+}
+
 async fn cmd_remove(pool: PoolKind, config_path: &Path, args: &[String]) -> Result<i32> {
     let as_json = has_flag(args, "--json");
     let pos = positional_args(args, &["--config"]);
     let target = pos
         .first()
         .ok_or_else(|| anyhow!("사용법: {} remove <계정 이름>", pool.cli_name()))?;
+    let cfg = load_config(config_path)?.unwrap_or_else(|| TeamProxyConfig::create_default(pool));
+    if let Some(ref client) = cfg.client {
+        let Some(n) = remote_account_n(client, target).await? else {
+            return remote_account_not_found(target, as_json);
+        };
+        let mut res = remote_call(
+            client,
+            Method::POST,
+            &format!("/teamproxy/accounts/{n}/remove"),
+            Some(&json!({ "name": target })),
+        )
+        .await?;
+        if as_json {
+            mark_remote_applied(&mut res);
+            println!("{res}");
+        } else {
+            println!("[{}] 원격 계정 \"{target}\" 삭제 완료.", pool.display_title());
+        }
+        return Ok(0);
+    }
     let mut found = false;
     let updated = atomic_config_update(config_path, pool, |c| {
         if let Some(idx) = c.accounts.iter().position(|a| a.name == *target) {
@@ -1843,20 +2503,11 @@ async fn cmd_toggle_enabled(
     })?;
     let cfg = load_config(config_path)?.unwrap_or_else(|| TeamProxyConfig::create_default(pool));
     if let Some(ref client) = cfg.client {
-        let st = remote_call(client, Method::GET, "/teamproxy/status", None).await?;
-        let found = st
-            .get("accounts")
-            .and_then(|v| v.as_array())
-            .and_then(|arr| {
-                arr.iter()
-                    .find(|a| a.get("name").and_then(|v| v.as_str()) == Some(target.as_str()))
-            })
-            .and_then(|a| a.get("n").and_then(|v| v.as_u64()));
-        let Some(n) = found else {
-            return Ok(emit_json_err("account_not_found", "계정을 찾을 수 없습니다."));
+        let Some(n) = remote_account_n(client, target).await? else {
+            return remote_account_not_found(target, as_json);
         };
         let action = if enable { "enable" } else { "disable" };
-        let res = remote_call(
+        let mut res = remote_call(
             client,
             Method::POST,
             &format!("/teamproxy/accounts/{n}/{action}"),
@@ -1864,6 +2515,7 @@ async fn cmd_toggle_enabled(
         )
         .await?;
         if as_json {
+            mark_remote_applied(&mut res);
             println!("{res}");
         } else {
             println!("[{}] 원격 계정 \"{target}\" {} 완료.", pool.display_title(), if enable { "활성화" } else { "비활성화" });
@@ -1924,20 +2576,8 @@ async fn cmd_priority(pool: PoolKind, config_path: &Path, args: &[String]) -> Re
 
     let cfg = load_config(config_path)?.unwrap_or_else(|| TeamProxyConfig::create_default(pool));
     if let Some(ref client) = cfg.client {
-        let st = remote_call(client, Method::GET, "/teamproxy/status", None).await?;
-        let found_n = st
-            .get("accounts")
-            .and_then(|v| v.as_array())
-            .and_then(|arr| {
-                arr.iter()
-                    .find(|a| a.get("name").and_then(|v| v.as_str()) == Some(target.as_str()))
-            })
-            .and_then(|a| a.get("n").and_then(|v| v.as_u64()));
-        let Some(n) = found_n else {
-            if as_json {
-                return Ok(emit_json_err("account_not_found", "계정을 찾을 수 없습니다."));
-            }
-            return Err(anyhow!("원격 계정 \"{target}\"을 찾을 수 없습니다."));
+        let Some(n) = remote_account_n(client, target).await? else {
+            return remote_account_not_found(target, as_json);
         };
         let mut res = remote_call(
             client,
@@ -1947,10 +2587,7 @@ async fn cmd_priority(pool: PoolKind, config_path: &Path, args: &[String]) -> Re
         )
         .await?;
         if as_json {
-            if let Some(obj) = res.as_object_mut() {
-                obj.entry("ok".to_string()).or_insert(json!(true));
-                obj.entry("applied".to_string()).or_insert(json!("remote"));
-            }
+            mark_remote_applied(&mut res);
             println!("{res}");
         } else {
             println!("[{}] 원격 계정 \"{target}\" 우선순위 {} 설정 완료.", pool.display_title(), pos[1]);
@@ -2004,6 +2641,25 @@ async fn cmd_priority(pool: PoolKind, config_path: &Path, args: &[String]) -> Re
     Ok(0)
 }
 
+/// A non-2xx control-API answer as the command's failure (never reported as success).
+fn http_failure(code: &str, status: reqwest::StatusCode, body: &Value, as_json: bool) -> Result<i32> {
+    let detail = body
+        .get("error")
+        .and_then(|e| e.get("message").or(Some(e)))
+        .and_then(|v| v.as_str())
+        .or_else(|| body.get("message").and_then(|v| v.as_str()))
+        .unwrap_or("");
+    let msg = if detail.is_empty() {
+        format!("서버가 HTTP {}로 거절했습니다.", status.as_u16())
+    } else {
+        format!("서버가 HTTP {}로 거절했습니다: {detail}", status.as_u16())
+    };
+    if as_json {
+        return Ok(emit_json_err(code, &msg));
+    }
+    Err(anyhow!(msg))
+}
+
 async fn cmd_use(pool: PoolKind, config_path: &Path, args: &[String]) -> Result<i32> {
     let as_json = has_flag(args, "--json");
     let pos = positional_args(args, &["--config"]);
@@ -2035,7 +2691,11 @@ async fn cmd_use(pool: PoolKind, config_path: &Path, args: &[String]) -> Result<
             .header("x-api-key", &api_key)
             .send()
             .await?;
+        let st = resp.status();
         let val: Value = resp.json().await.unwrap_or(Value::Null);
+        if !st.is_success() {
+            return http_failure("use_auto_failed", st, &val, as_json);
+        }
         if as_json {
             println!(
                 "{}",
@@ -2053,13 +2713,16 @@ async fn cmd_use(pool: PoolKind, config_path: &Path, args: &[String]) -> Result<
         return Ok(0);
     }
 
-    let status_val: Value = client
+    let status_resp = client
         .get(format!("{base_url}/teamproxy/status"))
         .header("x-api-key", &api_key)
         .send()
-        .await?
-        .json()
         .await?;
+    let status_code = status_resp.status();
+    let status_val: Value = status_resp.json().await.unwrap_or(Value::Null);
+    if !status_code.is_success() {
+        return http_failure("status_failed", status_code, &status_val, as_json);
+    }
     let accounts = status_val
         .get("accounts")
         .and_then(|v| v.as_array())
@@ -2256,10 +2919,9 @@ async fn cmd_env(pool: PoolKind, config_path: &Path, _args: &[String]) -> Result
     let port = cfg.effective_port();
     match pool {
         PoolKind::Anthropic => {
+            // No ANTHROPIC_API_KEY: Claude Code would switch from subscription (OAuth) mode to
+            // API-key mode; `run` launches it the same way (base URL only).
             println!("export ANTHROPIC_BASE_URL=\"http://127.0.0.1:{port}\"");
-            if let Some(ref k) = cfg.proxy.api_key {
-                println!("export ANTHROPIC_API_KEY=\"{k}\"");
-            }
         }
         PoolKind::Codex => {
             println!("export TEAMCODEX_BASE_URL=\"http://127.0.0.1:{port}/codex\"");
@@ -3005,65 +3667,154 @@ async fn cmd_byok(pool: PoolKind, config_path: &Path, args: &[String]) -> Result
 
 // ── Remote Tailscale serve & client-mode commands ────────────────────────
 
+/// Run one `tailscale` command; a non-zero exit is an error carrying its stderr.
+fn run_tailscale(ts: &Path, args: &[&str]) -> Result<()> {
+    let mut cmd = Command::new(ts);
+    teamproxy_platform::configure_hidden_command(&mut cmd);
+    let out = cmd
+        .args(args)
+        .output()
+        .map_err(|e| anyhow!("tailscale 실행 실패({}): {e}", ts.display()))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(anyhow!(
+            "tailscale {} 실패 (종료 코드 {:?}): {}",
+            args.join(" "),
+            out.status.code(),
+            stderr.trim()
+        ));
+    }
+    Ok(())
+}
+
+/// The login (`LoginName`) of the user this machine's tailscale is signed in as, from
+/// `tailscale status --json` (`Self.UserID` → `User[<id>].LoginName`).
+pub fn parse_tailscale_self_login(status: &Value) -> Option<String> {
+    let uid = status.get("Self")?.get("UserID")?;
+    let key = match uid {
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => s.clone(),
+        _ => return None,
+    };
+    status
+        .get("User")?
+        .get(&key)?
+        .get("LoginName")?
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn detect_tailscale_login(ts: &Path) -> Option<String> {
+    let mut cmd = Command::new(ts);
+    teamproxy_platform::configure_hidden_command(&mut cmd);
+    let out = cmd.args(["status", "--json"]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let val: Value = serde_json::from_slice(&out.stdout).ok()?;
+    parse_tailscale_self_login(&val)
+}
+
 async fn cmd_remote(pool: PoolKind, config_path: &Path, args: &[String]) -> Result<i32> {
     let as_json = has_flag(args, "--json");
-    let pos = positional_args(args, &["--config", "--token-file", "--port"]);
+    let pos = positional_args(args, &["--config", "--token-file", "--port", "--allow-login"]);
     let sub = pos.first().map(String::as_str).unwrap_or("status");
 
     match sub {
         "on" => {
-            let mut token_out = String::new();
-            let mut remote_port = pool.default_remote_port();
+            let port_override = match flag_value(args, "--port") {
+                Some(raw) => Some(
+                    raw.parse::<u16>()
+                        .map_err(|_| anyhow!("--port 값이 올바르지 않습니다: {raw}"))?,
+                ),
+                None => None,
+            };
+            let current =
+                load_config(config_path)?.unwrap_or_else(|| TeamProxyConfig::create_default(pool));
+            let current_remote = current.remote.clone().unwrap_or_default();
+            let remote_port = port_override
+                .or(current_remote.port)
+                .unwrap_or_else(|| pool.default_remote_port());
+            let local_port = current.effective_port();
+            let ts = default_tailscale_bin();
+
+            // The server only admits listed Tailscale logins, so an empty list would lock
+            // everyone out: take `--allow-login`, else keep the saved list, else the login
+            // this machine's tailscale is signed in as.
+            let explicit: Vec<String> = flag_values(args, "--allow-login")
+                .iter()
+                .flat_map(|v| v.split(','))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+            let allow_logins = if !explicit.is_empty() {
+                explicit
+            } else if !current_remote.allow_logins.is_empty() {
+                current_remote.allow_logins.clone()
+            } else {
+                let login = detect_tailscale_login(&ts).ok_or_else(|| {
+                    anyhow!("허용할 Tailscale 로그인을 찾지 못했습니다. --allow-login <로그인>으로 지정하세요.")
+                })?;
+                vec![login]
+            };
+
+            run_tailscale(
+                &ts,
+                &[
+                    "serve",
+                    "--bg",
+                    &format!("--https={remote_port}"),
+                    &format!("http://127.0.0.1:{local_port}"),
+                ],
+            )?;
             let updated = atomic_config_update(config_path, pool, |cfg| {
                 let rem = cfg.remote.get_or_insert_with(RemoteConfig::default);
                 rem.enabled = true;
                 if rem.token.as_deref().unwrap_or("").is_empty() {
                     rem.token = Some(new_remote_token());
                 }
-                if let Some(p) = flag_value(args, "--port").and_then(|s| s.parse::<u16>().ok()) {
+                if let Some(p) = port_override {
                     rem.port = Some(p);
                 }
-                token_out = rem.token.clone().unwrap_or_default();
-                remote_port = rem.port.unwrap_or_else(|| pool.default_remote_port());
+                rem.allow_logins = allow_logins.clone();
                 Ok(())
             })?;
-            let local_port = updated.effective_port();
-            let ts = default_tailscale_bin();
-            let _ = Command::new(&ts)
-                .args([
-                    "serve",
-                    "--bg",
-                    &format!("--https={remote_port}"),
-                    &format!("http://127.0.0.1:{local_port}"),
-                ])
-                .status();
             let applied = notify_running_server_sync(config_path, &updated).await;
             if as_json {
                 println!(
                     "{}",
-                    json!({ "ok": true, "enabled": true, "port": remote_port, "applied": applied })
+                    json!({
+                        "ok": true,
+                        "enabled": true,
+                        "port": remote_port,
+                        "allowLogins": allow_logins,
+                        "applied": applied,
+                    })
                 );
             } else {
                 println!(
-                    "[{}] 원격 접속(Tailscale serve https:{remote_port} -> 127.0.0.1:{local_port})을 켰습니다 (반영: {applied}).",
-                    pool.display_title()
+                    "[{}] 원격 접속(Tailscale serve https:{remote_port} -> 127.0.0.1:{local_port})을 켰습니다 (허용 로그인: {}, 반영: {applied}).",
+                    pool.display_title(),
+                    allow_logins.join(", ")
                 );
             }
             Ok(0)
         }
         "off" => {
             let mut remote_port = pool.default_remote_port();
+            // Close the server side first (safe direction), then drop the tailscale route.
             let updated = atomic_config_update(config_path, pool, |cfg| {
                 let rem = cfg.remote.get_or_insert_with(RemoteConfig::default);
                 rem.enabled = false;
                 remote_port = rem.port.unwrap_or_else(|| pool.default_remote_port());
                 Ok(())
             })?;
-            let ts = default_tailscale_bin();
-            let _ = Command::new(&ts)
-                .args(["serve", &format!("--https={remote_port}"), "off"])
-                .status();
             let applied = notify_running_server_sync(config_path, &updated).await;
+            let ts = default_tailscale_bin();
+            run_tailscale(&ts, &["serve", &format!("--https={remote_port}"), "off"])?;
             if as_json {
                 println!("{}", json!({ "ok": true, "enabled": false, "applied": applied }));
             } else {
@@ -3074,15 +3825,18 @@ async fn cmd_remote(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
         "token" => {
             let rotate = has_flag(args, "--rotate");
             let mut token = String::new();
+            let mut changed = false;
             let updated = atomic_config_update(config_path, pool, |cfg| {
                 let rem = cfg.remote.get_or_insert_with(RemoteConfig::default);
                 if rotate || rem.token.as_deref().unwrap_or("").is_empty() {
                     rem.token = Some(new_remote_token());
+                    changed = true;
                 }
                 token = rem.token.clone().unwrap_or_default();
                 Ok(())
             })?;
-            if rotate {
+            // A new token (first issue or rotation) must reach a running server.
+            if changed {
                 let _ = notify_running_server_sync(config_path, &updated).await;
             }
             if as_json {
@@ -3189,11 +3943,6 @@ async fn cmd_remote(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
 // ── Statusline & Codex MCP server ────────────────────────────────────────
 
 async fn cmd_statusline(default_pool: PoolKind, args: &[String]) -> i32 {
-    if std::env::var("TEAMCLAUDE_HUD").is_ok_and(|v| !v.is_empty())
-        || std::env::var("TEAMCLAUDE_STATUSLINE_WRAPPED").is_ok_and(|v| !v.is_empty())
-    {
-        return 0;
-    }
     let pool = flag_value(args, "--pool")
         .and_then(|s| PoolKind::from_str_loose(&s))
         .unwrap_or(default_pool);
@@ -3204,12 +3953,20 @@ async fn cmd_statusline(default_pool: PoolKind, args: &[String]) -> i32 {
         .and_then(|s| s.parse::<usize>().ok())
         .filter(|&w| w > 0)
         .unwrap_or(100);
-    let color = !has_flag(args, "--no-color") && std::env::var("NO_COLOR").is_err();
 
+    // The Codex MCP server is a JSON-RPC peer, not a printed status line: the HUD guards below
+    // (which only stop a nested terminal status line from printing twice) must never make it
+    // exit silently, or Codex sees its MCP server die on startup.
     if has_flag(args, "--mcp") {
         run_mcp_statusline_server(&config_path, width).await;
         return 0;
     }
+    if std::env::var("TEAMCLAUDE_HUD").is_ok_and(|v| !v.is_empty())
+        || std::env::var("TEAMCLAUDE_STATUSLINE_WRAPPED").is_ok_and(|v| !v.is_empty())
+    {
+        return 0;
+    }
+    let color = !has_flag(args, "--no-color") && std::env::var("NO_COLOR").is_err();
 
     let max_lines = match pool {
         PoolKind::Codex => 3,
@@ -3227,22 +3984,55 @@ async fn cmd_statusline(default_pool: PoolKind, args: &[String]) -> i32 {
 
 // ── Install / Uninstall / GUI ────────────────────────────────────────────
 
-fn parse_pools_flag(args: &[String]) -> Vec<PoolKind> {
-    if let Some(raw) = flag_value(args, "--pools") {
-        let parsed: Vec<PoolKind> = raw
-            .split(',')
-            .filter_map(PoolKind::from_str_loose)
-            .collect();
-        if !parsed.is_empty() {
-            return parsed;
+/// Pools named by `--pools a,b,…` (all pools only when the flag is absent). Any name that is
+/// not a pool — a typo, an empty list, a missing value — is an error, never "all pools":
+/// `uninstall --purge` acts on exactly the pools named.
+pub fn parse_pools_flag(args: &[String]) -> Result<Vec<PoolKind>> {
+    let present = args
+        .iter()
+        .take_while(|a| *a != "--")
+        .any(|a| a == "--pools" || a.starts_with("--pools="));
+    if !present {
+        return Ok(PoolKind::ALL.to_vec());
+    }
+    let raw = flag_value_before_sep(args, "--pools")
+        .ok_or_else(|| anyhow!("--pools 값이 없습니다 (예: --pools claude,codex)."))?;
+    let mut pools = Vec::new();
+    let mut unknown = Vec::new();
+    for name in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        match PoolKind::from_str_loose(name) {
+            Some(p) if !pools.contains(&p) => pools.push(p),
+            Some(_) => {}
+            None => unknown.push(name.to_string()),
         }
     }
-    PoolKind::ALL.to_vec()
+    if !unknown.is_empty() {
+        return Err(anyhow!(
+            "알 수 없는 풀 이름: {} (가능: claude, codex, agy, grok, cursor, gateway)",
+            unknown.join(", ")
+        ));
+    }
+    if pools.is_empty() {
+        return Err(anyhow!("--pools에 풀 이름이 없습니다 (예: --pools claude,codex)."));
+    }
+    Ok(pools)
+}
+
+/// Report a usage error for install/uninstall in the requested output mode.
+fn usage_failure(as_json: bool, code: &str, msg: &str) -> i32 {
+    if as_json {
+        return emit_json_err(code, msg);
+    }
+    eprintln!("{msg}");
+    1
 }
 
 async fn cmd_install(args: &[String]) -> i32 {
     let as_json = has_flag(args, "--json");
-    let pools = parse_pools_flag(args);
+    let pools = match parse_pools_flag(args) {
+        Ok(p) => p,
+        Err(e) => return usage_failure(as_json, "usage", &e.to_string()),
+    };
     let register_service = has_flag(args, "--service");
     let bin_dir = flag_value(args, "--bin-dir")
         .map(|p| teamproxy_platform::expand_tilde(&p))
@@ -3263,6 +4053,7 @@ async fn cmd_install(args: &[String]) -> i32 {
     };
 
     let mut installed_pools = serde_json::Map::new();
+    let mut service_failures: Vec<String> = Vec::new();
     for pool in &pools {
         let alias = pool.cli_name();
         if let Err(e) = create_multicall_link(&exe, &bin_dir, alias) {
@@ -3296,7 +4087,16 @@ async fn cmd_install(args: &[String]) -> i32 {
         };
 
         let mut svc_status = Value::Null;
+        let mut retired = Value::Null;
         if register_service {
+            // A legacy service on the same port would fight the new one: retire it first.
+            match retire_legacy_services(pool.pool_key()) {
+                Ok(list) => retired = serde_json::to_value(&list).unwrap_or(Value::Null),
+                Err(e) => {
+                    service_failures.push(format!("{} 옛 서비스 정리: {e}", pool.cli_name()));
+                    retired = json!({ "error": e.to_string() });
+                }
+            }
             let label = ServiceConfig::default_label(pool.pool_key());
             let svc_cfg = ServiceConfig {
                 pool: pool.pool_key().to_string(),
@@ -3322,7 +4122,10 @@ async fn cmd_install(args: &[String]) -> i32 {
             };
             match service_install(&svc_cfg) {
                 Ok(st) => svc_status = serde_json::to_value(st).unwrap_or(Value::Null),
-                Err(e) => svc_status = json!({ "error": e.to_string() }),
+                Err(e) => {
+                    service_failures.push(format!("{} 서비스 등록({label}): {e}", pool.cli_name()));
+                    svc_status = json!({ "error": e.to_string() });
+                }
             }
         }
 
@@ -3334,6 +4137,7 @@ async fn cmd_install(args: &[String]) -> i32 {
                 "config": cfg_status,
                 "configPath": cfg_path.to_string_lossy(),
                 "service": svc_status,
+                "legacyRetired": retired,
             }),
         );
     }
@@ -3359,13 +4163,15 @@ async fn cmd_install(args: &[String]) -> i32 {
         }
     };
     let shared_byok_created = !shared_byok_existed;
+    let ok = service_failures.is_empty();
 
     if as_json {
         println!(
             "{}",
             json!({
                 "done": true,
-                "ok": true,
+                "ok": ok,
+                "serviceFailures": service_failures,
                 "version": TEAMPROXY_VERSION,
                 "binDir": bin_dir.to_string_lossy(),
                 "pools": installed_pools,
@@ -3392,14 +4198,24 @@ async fn cmd_install(args: &[String]) -> i32 {
                 "기존 설정 유지"
             }
         );
+        for f in &service_failures {
+            eprintln!("  서비스 등록 실패: {f}");
+        }
     }
-    0
+    if ok {
+        0
+    } else {
+        1
+    }
 }
 
-async fn cmd_uninstall(args: &[String]) -> i32 {
+fn cmd_uninstall(args: &[String]) -> i32 {
     let as_json = has_flag(args, "--json");
     let purge = has_flag(args, "--purge");
-    let pools = parse_pools_flag(args);
+    let pools = match parse_pools_flag(args) {
+        Ok(p) => p,
+        Err(e) => return usage_failure(as_json, "usage", &e.to_string()),
+    };
     let bin_dir = flag_value(args, "--bin-dir")
         .map(|p| teamproxy_platform::expand_tilde(&p))
         .unwrap_or_else(default_bin_dir);
@@ -3408,16 +4224,27 @@ async fn cmd_uninstall(args: &[String]) -> i32 {
         .unwrap_or_else(default_config_dir);
 
     let mut removed = Vec::new();
+    let mut services = serde_json::Map::new();
     for pool in &pools {
-        let label = ServiceConfig::default_label(pool.pool_key());
-        let _ = service_stop(&label);
-        let _ = service_uninstall(&label);
+        let cfg_path = pool_config_path(&cfg_dir, *pool);
+        // The OS service is installed for the default pool config; uninstalling some other
+        // config (`--config-dir /tmp/x`, tests) must never stop or remove the machine's service.
+        let service_result = if service_manages_config(*pool, &cfg_path) {
+            let label = ServiceConfig::default_label(pool.pool_key());
+            let _ = service_stop(&label);
+            match service_uninstall(&label) {
+                Ok(()) => json!({ "label": label, "action": "removed" }),
+                Err(e) => json!({ "label": label, "action": "error", "error": e.to_string() }),
+            }
+        } else {
+            json!({ "action": "skipped_not_owned" })
+        };
+        services.insert(pool.pool_key().to_string(), service_result);
         let _ = remove_multicall_link(&bin_dir, pool.cli_name());
         if *pool == PoolKind::Cursor {
             let _ = remove_multicall_link(&bin_dir, "teamcursor");
         }
         if purge {
-            let cfg_path = pool_config_path(&cfg_dir, *pool);
             let _ = std::fs::remove_file(&cfg_path);
             let _ = std::fs::remove_file(get_server_state_path(&cfg_path));
             let _ = std::fs::remove_file(get_quota_cache_path(&cfg_path));
@@ -3433,6 +4260,7 @@ async fn cmd_uninstall(args: &[String]) -> i32 {
                 "ok": true,
                 "removed": removed,
                 "purged": purge,
+                "services": services,
             })
         );
     } else {
@@ -3440,6 +4268,11 @@ async fn cmd_uninstall(args: &[String]) -> i32 {
             "teamproxy 제거 완료 (풀: {:?}, 설정 삭제: {purge}).",
             removed
         );
+        for (pool, r) in &services {
+            if r["action"] == "skipped_not_owned" {
+                println!("  {pool}: OS 서비스는 기본 설정용이라 건드리지 않았습니다.");
+            }
+        }
     }
     0
 }
@@ -3490,4 +4323,314 @@ fn gui_bin_name() -> &'static str {
 pub fn check_pid_alive(pid: u32) -> bool {
     let _unused: Option<AccountConfig> = None;
     is_process_alive(pid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn parse_pools_flag_rejects_typos_and_never_falls_back_to_all() {
+        assert_eq!(parse_pools_flag(&s(&["--purge"])).unwrap(), PoolKind::ALL.to_vec());
+        assert_eq!(
+            parse_pools_flag(&s(&["--pools", "claude,codex"])).unwrap(),
+            vec![PoolKind::Anthropic, PoolKind::Codex]
+        );
+        assert_eq!(
+            parse_pools_flag(&s(&["--pools=cursor, build"])).unwrap(),
+            vec![PoolKind::Cursor]
+        );
+        for bad in [
+            s(&["--pools", "claude,cdex", "--purge"]),
+            s(&["--pools", "cdex"]),
+            s(&["--pools"]),
+            s(&["--pools", "--purge"]),
+            s(&["--pools="]),
+            s(&["--pools", ",,"]),
+        ] {
+            let err = parse_pools_flag(&bad);
+            assert!(err.is_err(), "{bad:?} must be rejected, got {err:?}");
+        }
+    }
+
+    #[test]
+    fn positional_args_keeps_negative_numbers_and_everything_after_separator() {
+        assert_eq!(
+            positional_args(&s(&["alpha", "-1", "--json"]), &["--config"]),
+            s(&["alpha", "-1"])
+        );
+        assert_eq!(
+            positional_args(&s(&["--config", "x", "beta", "--", "--weird", "-v"]), &["--config"]),
+            s(&["beta", "--weird", "-v"])
+        );
+        assert!(is_negative_number("-2.5"));
+        assert!(!is_negative_number("-v"));
+        assert!(!is_negative_number("-"));
+    }
+
+    #[test]
+    fn alias_binaries_never_reinterpret_argv1_as_pool_prefix() {
+        let inv = resolve_multicall(&s(&["/usr/bin/teamclaude", "codex", "status"]));
+        assert_eq!(inv.pool, PoolKind::Anthropic);
+        assert_eq!(inv.args, s(&["codex", "status"]));
+        let inv = resolve_multicall(&s(&["teamproxy", "codex", "status"]));
+        assert_eq!(inv.pool, PoolKind::Codex);
+        assert_eq!(inv.args, s(&["status"]));
+    }
+
+    #[test]
+    fn multicall_needle_matches_every_alias() {
+        let needle = multicall_command_needle();
+        assert_eq!(needle, "team");
+        for (name, _) in MULTICALL_BIN_NAMES {
+            assert!(name.contains(&needle), "{name}");
+        }
+    }
+
+    #[test]
+    fn run_args_strip_teamproxy_flags_only_before_separator() {
+        let run = parse_run_args(
+            PoolKind::Anthropic,
+            &s(&["--config", "a.json", "--yolo", "-p", "hi", "--", "--config", "b", "--yolo"]),
+        );
+        assert!(run.explicit_yolo);
+        assert!(!run.no_yolo);
+        assert_eq!(run.passthrough, s(&["-p", "hi", "--config", "b", "--yolo"]));
+
+        let run = parse_run_args(PoolKind::Codex, &s(&["--config=a.json", "--no-yolo", "exec", "x"]));
+        assert!(run.no_yolo);
+        assert_eq!(run.passthrough, s(&["exec", "x"]));
+        // Cursor's own `--yolo` is a CLI flag and passes through.
+        let run = parse_run_args(PoolKind::Cursor, &s(&["--yolo", "-p", "x"]));
+        assert_eq!(run.passthrough, s(&["--yolo", "-p", "x"]));
+    }
+
+    #[test]
+    fn codex_yolo_detects_equals_and_attached_forms_and_ignores_text_after_separator() {
+        for given in [
+            s(&["--sandbox=read-only", "exec", "x"]),
+            s(&["--ask-for-approval=never", "exec", "x"]),
+            s(&["-a=never", "exec", "x"]),
+            s(&["-s=workspace-write", "exec", "x"]),
+            s(&["-sread-only", "exec", "x"]),
+            s(&["exec", "-s", "read-only", "x"]),
+        ] {
+            assert_eq!(
+                apply_default_yolo_args(PoolKind::Codex, &given),
+                given,
+                "explicit permission flag must suppress injection: {given:?}"
+            );
+        }
+        // A `-s` that is prompt text after the CLI's own `--` is not a flag.
+        assert_eq!(
+            apply_default_yolo_args(PoolKind::Codex, &s(&["--", "exec", "--", "-s"])),
+            s(&["--dangerously-bypass-approvals-and-sandbox", "exec", "--", "-s"])
+        );
+    }
+
+    #[test]
+    fn resume_keeps_session_id_next_to_resume_flag_for_every_pool() {
+        assert_eq!(
+            build_pool_cli_args(PoolKind::Anthropic, &s(&["sess-123"]), true).unwrap(),
+            s(&["--dangerously-skip-permissions", "--resume", "sess-123"])
+        );
+        assert_eq!(
+            build_pool_cli_args(PoolKind::Anthropic, &s(&["--no-yolo", "sess-1", "--", "-p", "x"]), true)
+                .unwrap(),
+            s(&["--resume", "sess-1", "-p", "x"])
+        );
+        assert_eq!(
+            build_pool_cli_args(PoolKind::Cursor, &s(&["chat-9"]), true).unwrap(),
+            s(&["--yolo", "--resume", "chat-9"])
+        );
+        let uuid = "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
+        assert!(is_codex_session_id(uuid));
+        assert_eq!(
+            build_pool_cli_args(PoolKind::Codex, &s(&[uuid]), true).unwrap(),
+            s(&["resume", "--dangerously-bypass-approvals-and-sandbox", uuid])
+        );
+        assert!(build_pool_cli_args(PoolKind::Codex, &s(&["--last"]), true).is_err());
+        for pool in [PoolKind::Agy, PoolKind::Grok, PoolKind::Gateway] {
+            let err = build_pool_cli_args(pool, &s(&["x"]), true).unwrap_err().to_string();
+            assert!(err.contains("resume"), "{pool:?}: {err}");
+        }
+        // Plain `run` is unchanged for these pools.
+        assert_eq!(
+            build_pool_cli_args(PoolKind::Grok, &s(&["-p", "hi"]), false).unwrap(),
+            s(&["--always-approve", "-p", "hi"])
+        );
+    }
+
+    #[test]
+    fn preapprove_never_overwrites_unreadable_or_foreign_claude_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".claude.json");
+        let token = "tok-0123456789abcdefghijklmnop";
+        let suffix: String = token.chars().skip(token.len() - 20).collect();
+
+        // Missing file: created with only the approval (0600 on unix).
+        assert!(preapprove_claude_api_key_at(&path, token).unwrap());
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(v["customApiKeyResponses"]["approved"][0], json!(suffix));
+        // Idempotent.
+        assert!(!preapprove_claude_api_key_at(&path, token).unwrap());
+
+        // Existing settings are kept.
+        std::fs::write(&path, r#"{"theme":"dark","customApiKeyResponses":{"rejected":["x"]}}"#).unwrap();
+        assert!(preapprove_claude_api_key_at(&path, token).unwrap());
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(v["theme"], "dark");
+        assert_eq!(v["customApiKeyResponses"]["rejected"][0], "x");
+        assert_eq!(v["customApiKeyResponses"]["approved"][0], json!(suffix));
+
+        // Broken JSON / non-object / odd shape: error, file untouched.
+        for raw in [
+            "{ not json",
+            "[1,2,3]",
+            r#"{"customApiKeyResponses":{"approved":"nope"}}"#,
+        ] {
+            std::fs::write(&path, raw).unwrap();
+            assert!(preapprove_claude_api_key_at(&path, token).is_err(), "{raw}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+        }
+    }
+
+    #[test]
+    fn reauth_identity_uses_uuid_then_stored_email_then_name() {
+        let with_uuid = AccountConfig {
+            name: "main".into(),
+            account_uuid: Some("u-1".into()),
+            email: Some("a@x.com".into()),
+            ..Default::default()
+        };
+        assert!(reauth_identity_matches(&with_uuid, Some("u-1"), Some("other@x.com")));
+        assert!(!reauth_identity_matches(&with_uuid, Some("u-2"), Some("a@x.com")));
+
+        let email_only = AccountConfig {
+            name: "work".into(),
+            email: Some("Bob@X.com".into()),
+            ..Default::default()
+        };
+        assert!(reauth_identity_matches(&email_only, None, Some("bob@x.com")));
+        assert!(!reauth_identity_matches(&email_only, None, Some("work")));
+
+        let named_by_email = AccountConfig { name: "c@x.com".into(), ..Default::default() };
+        assert!(reauth_identity_matches(&named_by_email, Some("u-9"), Some("C@x.com")));
+        assert!(!reauth_identity_matches(&named_by_email, None, None));
+    }
+
+    #[test]
+    fn sync_tries_http_first_and_sighup_only_as_fallback() {
+        use std::cell::Cell;
+        // HTTP worked: SIGHUP is never attempted.
+        let tried = Cell::new(false);
+        let p = choose_sync_path(true, true, || {
+            tried.set(true);
+            true
+        });
+        assert_eq!(p, SyncPath::Http);
+        assert!(!tried.get(), "SIGHUP must not be sent when HTTP sync succeeded");
+        assert_eq!(p.applied_label(), "live");
+        // HTTP failed: a verified SIGHUP still makes it live, and says so.
+        let p = choose_sync_path(true, false, || true);
+        assert_eq!(p, SyncPath::Sighup);
+        assert_eq!(p.applied_label(), "live");
+        // Neither (e.g. pid failed identity checks): restart required.
+        assert_eq!(choose_sync_path(true, false, || false).applied_label(), "restart_required");
+        // No server: config only, nothing attempted.
+        let tried = Cell::new(false);
+        let p = choose_sync_path(false, false, || {
+            tried.set(true);
+            true
+        });
+        assert_eq!(p.applied_label(), "config_only");
+        assert!(!tried.get());
+    }
+
+    #[test]
+    fn service_ownership_uses_definition_path_then_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let x = dir.path().join("x.json");
+        let y = dir.path().join("y.json");
+        let def = dir.path().join("default.json");
+        for p in [&x, &y, &def] {
+            std::fs::write(p, "{}").unwrap();
+        }
+        // Definition names x: only x is owned (even if it is not the default path).
+        assert!(service_owns_config(Some(&x), &def, &x));
+        assert!(!service_owns_config(Some(&y), &def, &x));
+        assert!(!service_owns_config(Some(&x), &def, &def));
+        // Same file through a different spelling still matches (canonicalized).
+        let x_alias = dir.path().join(".").join("x.json");
+        assert!(service_owns_config(Some(&x), &def, &x_alias));
+        // Unknown definition: the default pool config rule.
+        assert!(service_owns_config(None, &def, &def));
+        assert!(!service_owns_config(None, &def, &x));
+        // Paths that do not exist compare literally.
+        let ghost = dir.path().join("ghost.json");
+        assert!(service_owns_config(Some(&ghost), &def, &ghost));
+        assert!(!service_owns_config(None, &def, &ghost));
+    }
+
+    #[test]
+    fn server_identity_always_checks_command_line_and_recorded_token() {
+        let st = teamproxy_core::config::ServerStateFile {
+            pid: 4242,
+            port: 1,
+            provider: "anthropic".into(),
+            started_at: String::new(),
+            start_token: Some("tok".into()),
+            lifecycle_id: None,
+            config_path: None,
+        };
+        let id = server_identity(&st);
+        assert_eq!(id.start_token.as_deref(), Some("tok"));
+        assert_eq!(id.command_contains.as_deref(), Some("team"));
+        // An old record without a token is still guarded by the command line.
+        let old = teamproxy_core::config::ServerStateFile { start_token: Some("  ".into()), ..st };
+        let id = server_identity(&old);
+        assert_eq!(id.start_token, None);
+        assert_eq!(id.command_contains.as_deref(), Some("team"));
+        // A pid that is not alive never matches (so no SIGHUP is sent).
+        let dead = ProcessIdentity { pid: u32::MAX - 7, start_token: None, command_contains: Some("team".into()) };
+        assert!(!teamproxy_platform::process_identity_matches(&dead));
+    }
+
+    #[test]
+    fn tailscale_self_login_and_header_args_parse() {
+        let st = json!({
+            "Self": { "UserID": 12345 },
+            "User": { "12345": { "LoginName": "me@example.com" }, "7": { "LoginName": "x@y" } }
+        });
+        assert_eq!(parse_tailscale_self_login(&st).as_deref(), Some("me@example.com"));
+        assert_eq!(parse_tailscale_self_login(&json!({ "Self": {} })), None);
+
+        assert_eq!(
+            parse_header_arg("X-Trace:  abc ").unwrap(),
+            ("X-Trace".to_string(), "abc".to_string())
+        );
+        assert!(parse_header_arg("no-colon").is_err());
+        assert!(parse_header_arg("bad name: v").is_err());
+        assert_eq!(
+            flag_values(&s(&["--header", "A: 1", "--header=B: 2", "--", "--header", "C: 3"]), "--header"),
+            s(&["A: 1", "B: 2"])
+        );
+    }
+
+    #[test]
+    fn daemon_child_gets_port_and_host_overrides() {
+        let o = ServerOverrides::from_args(&s(&["--port", "19999", "--host", "127.0.0.1"])).unwrap();
+        let args = o.daemon_child_args(PoolKind::Codex, Path::new("/tmp/c.json"));
+        assert_eq!(
+            args,
+            s(&["codex", "server", "--config", "/tmp/c.json", "--port", "19999", "--host", "127.0.0.1"])
+        );
+        assert!(ServerOverrides::from_args(&s(&["--port", "abc"])).is_err());
+        let plain = ServerOverrides::default().daemon_child_args(PoolKind::Codex, Path::new("c"));
+        assert_eq!(plain.len(), 4);
+    }
 }

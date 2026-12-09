@@ -89,20 +89,38 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
                 .style(theme::badge_style(p.card_elevated, p.text_dim))
         };
 
+        let mut name_col = column![
+            text(pool_display_label(ps.pool)).size(13).color(p.text),
+            text(&ps.service_label).size(11).color(p.text_dim),
+        ]
+        .spacing(2);
+        // Legacy `com.hyeongsu.team*` services serve the same port as the new service; install
+        // (with service) retires them first, so the user sees what will be cleaned up.
+        for legacy in &ps.legacy_services {
+            let state = if legacy.running {
+                match legacy.pid {
+                    Some(pid) => format!("실행 중 · PID {pid}"),
+                    None => "실행 중".to_string(),
+                }
+            } else if legacy.loaded {
+                "등록됨".to_string()
+            } else {
+                "정의 파일만 남음".to_string()
+            };
+            name_col = name_col.push(
+                text(format!(
+                    "레거시 서비스 {} ({state}) — 서비스 설치 시 정리(백업)됩니다",
+                    legacy.label
+                ))
+                .size(11)
+                .color(p.warning),
+            );
+        }
+
         let row_item = container(
-            row![
-                column![
-                    text(pool_display_label(ps.pool)).size(13).color(p.text),
-                    text(&ps.service_label).size(11).color(p.text_dim),
-                ]
-                .spacing(2),
-                space::horizontal(),
-                cfg_badge,
-                link_badge,
-                svc_badge,
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
+            row![name_col, space::horizontal(), cfg_badge, link_badge, svc_badge]
+                .spacing(8)
+                .align_y(Alignment::Center),
         )
         .width(Length::Fill)
         .padding([10, 14])

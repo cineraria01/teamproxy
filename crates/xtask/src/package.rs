@@ -54,12 +54,81 @@ fn run_checked(cmd: &mut Command, label: &str) -> Result<String> {
     })
 }
 
+/// Icon assets every package needs (macOS bundle, Linux/GUI window, Windows exe, tray).
+const REQUIRED_ICONS: [&str; 4] = ["AppIcon.icns", "icon.png", "icon.ico", "tray-icon.png"];
+
+fn missing_icons(dir: &Path) -> Vec<&'static str> {
+    REQUIRED_ICONS
+        .into_iter()
+        .filter(|name| !dir.join(name).is_file())
+        .collect()
+}
+
 fn ensure_icons_exist(root: &Path) -> Result<()> {
     let dir = assets_dir(root);
-    if !dir.join("AppIcon.icns").is_file() || !dir.join("icon.png").is_file() {
+    if !missing_icons(&dir).is_empty() {
         icons::generate_all_icons(&dir)?;
     }
+    let still_missing = missing_icons(&dir);
+    if !still_missing.is_empty() {
+        bail!("아이콘 생성 후에도 없는 파일: {}", still_missing.join(", "));
+    }
     Ok(())
+}
+
+/// Release archive architecture label from a target triple (`x86_64-…` → `x64`, `aarch64-…` → `arm64`),
+/// or from the host when no `--target` is given.
+fn arch_label(target: Option<&str>) -> String {
+    let arch = match target {
+        Some(t) => t.split('-').next().unwrap_or(t),
+        None => std::env::consts::ARCH,
+    };
+    match arch {
+        "x86_64" => "x64".to_string(),
+        "aarch64" => "arm64".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Final result of `xcrun notarytool submit --wait --output-format json`.
+#[derive(Debug, PartialEq, Eq)]
+struct NotaryOutcome {
+    id: String,
+    status: String,
+    message: String,
+}
+
+/// Parse notarytool's JSON and require `status == "Accepted"`; `Invalid`/`Rejected`/`In Progress`
+/// (timeout) all fail so stapling never runs on an un-notarized DMG.
+fn parse_notary_submit(json: &str) -> Result<NotaryOutcome> {
+    // notarytool may print progress lines before the JSON object.
+    let start = json
+        .find('{')
+        .ok_or_else(|| anyhow!("notarytool 출력에 JSON이 없습니다: {}", json.trim()))?;
+    let value: serde_json::Value = serde_json::from_str(json[start..].trim())
+        .with_context(|| format!("notarytool JSON 파싱 실패: {}", json.trim()))?;
+    let field = |k: &str| {
+        value
+            .get(k)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let outcome = NotaryOutcome {
+        id: field("id"),
+        status: field("status"),
+        message: field("message"),
+    };
+    if outcome.status != "Accepted" {
+        bail!(
+            "Apple 공증 실패: status={:?} id={} message={:?} — 상세: xcrun notarytool log {} --key … --key-id … --issuer …",
+            outcome.status,
+            outcome.id,
+            outcome.message,
+            outcome.id
+        );
+    }
+    Ok(outcome)
 }
 
 fn build_release_bins(root: &Path, target: Option<&str>) -> Result<PathBuf> {
@@ -213,14 +282,29 @@ fn discard_local_app_bundle(app_dir: &Path) {
     }
 }
 
+/// The locally assembled `dist/TeamProxy.app`. Dropping it (after the DMG is built, or on any error
+/// on the way) unregisters it from LaunchServices and deletes it, so no stray copy ever shows up
+/// next to `/Applications/TeamProxy.app` in Spotlight / Launchpad.
+struct LocalAppBundleGuard {
+    dir: PathBuf,
+}
+
+impl Drop for LocalAppBundleGuard {
+    fn drop(&mut self) {
+        discard_local_app_bundle(&self.dir);
+    }
+}
+
 pub fn package_macos(sign: bool, notarize: bool, target: Option<&str>) -> Result<()> {
     if teamproxy_platform::platform_name() != "macos" {
         bail!("package-macos는 macOS 호스트에서만 실행할 수 있습니다.");
     }
+    // Apple only notarizes signed code, so `--notarize` always signs.
+    let sign = sign || notarize;
     let root = workspace_root();
     ensure_icons_exist(&root)?;
 
-    let asc = if sign || notarize {
+    let asc = if sign {
         let env_map = load_suyalabs_asc_env()?;
         let identity = env_map
             .get("APPLE_SIGNING_IDENTITY")
@@ -244,6 +328,9 @@ pub fn package_macos(sign: bool, notarize: bool, target: Option<&str>) -> Result
     if app_dir.exists() {
         fs::remove_dir_all(&app_dir)?;
     }
+    let app_guard = LocalAppBundleGuard {
+        dir: app_dir.clone(),
+    };
     let macos_dir = app_dir.join("Contents").join("MacOS");
     let res_dir = app_dir.join("Contents").join("Resources");
     fs::create_dir_all(&macos_dir)?;
@@ -329,16 +416,8 @@ pub fn package_macos(sign: bool, notarize: bool, target: Option<&str>) -> Result
     }
 
     // Build DMG staging folder with TeamProxy.app + /Applications symlink
-    let arch_label = match target {
-        Some(t) if t.starts_with("x86_64") => "x64",
-        Some(t) if t.starts_with("aarch64") => "arm64",
-        _ => match std::env::consts::ARCH {
-            "aarch64" => "arm64",
-            "x86_64" => "x64",
-            other => other,
-        },
-    };
-    let dmg_path = dist.join(format!("TeamProxy-{VERSION}-macos-{arch_label}.dmg"));
+    let arch = arch_label(target);
+    let dmg_path = dist.join(format!("TeamProxy-{VERSION}-macos-{arch}.dmg"));
     if dmg_path.exists() {
         fs::remove_file(&dmg_path)?;
     }
@@ -378,9 +457,8 @@ pub fn package_macos(sign: bool, notarize: bool, target: Option<&str>) -> Result
         )?;
     }
     println!("[xtask] DMG 생성 완료: {}", dmg_path.display());
-    // The DMG now carries the app; a leftover `dist/TeamProxy.app` would show up next to
-    // `/Applications/TeamProxy.app` in Spotlight / Launchpad, so unregister and delete it.
-    discard_local_app_bundle(&app_dir);
+    // The DMG now carries the app: unregister and delete `dist/TeamProxy.app` right away.
+    drop(app_guard);
 
     if let Some(ref env_map) = asc {
         if sign {
@@ -425,10 +503,16 @@ pub fn package_macos(sign: bool, notarize: bool, target: Option<&str>) -> Result
                     "--issuer",
                     issuer_id,
                     "--wait",
+                    "--output-format",
+                    "json",
                 ]),
                 "xcrun notarytool submit",
             )?;
-            println!("[xtask] notarytool 결과:\n{}", notary_out.trim());
+            let notary = parse_notary_submit(&notary_out)?;
+            println!(
+                "[xtask] notarytool 공증 승인: id={} status={} ({})",
+                notary.id, notary.status, notary.message
+            );
 
             let staple_out = run_checked(
                 Command::new("xcrun").args(["stapler", "staple", &dmg_path.to_string_lossy()]),
@@ -468,16 +552,11 @@ pub fn staple_macos(dmg_override: Option<&str>) -> Result<()> {
         bail!("staple-macos는 macOS 호스트에서만 실행할 수 있습니다.");
     }
     let root = workspace_root();
-    let arch_label = match std::env::consts::ARCH {
-        "aarch64" => "arm64",
-        "x86_64" => "x64",
-        other => other,
-    };
     let dmg_path = match dmg_override {
         Some(p) => PathBuf::from(p),
         None => root
             .join("dist")
-            .join(format!("TeamProxy-{VERSION}-macos-{arch_label}.dmg")),
+            .join(format!("TeamProxy-{VERSION}-macos-{}.dmg", arch_label(None))),
     };
     if !dmg_path.is_file() {
         bail!("DMG 파일을 찾지 못했습니다: {}", dmg_path.display());
@@ -535,7 +614,7 @@ pub fn package_windows(target: Option<&str>) -> Result<()> {
 
     let dist = root.join("dist");
     fs::create_dir_all(&dist)?;
-    let zip_path = dist.join(format!("TeamProxy-{VERSION}-windows-x64.zip"));
+    let zip_path = dist.join(format!("TeamProxy-{VERSION}-windows-{}.zip", arch_label(target)));
     let file = File::create(&zip_path)?;
     let mut zip = ZipWriter::new(file);
     let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
@@ -568,7 +647,7 @@ pub fn package_linux(target: Option<&str>) -> Result<()> {
 
     let dist = root.join("dist");
     fs::create_dir_all(&dist)?;
-    let tgz_path = dist.join(format!("TeamProxy-{VERSION}-linux-x64.tar.gz"));
+    let tgz_path = dist.join(format!("TeamProxy-{VERSION}-linux-{}.tar.gz", arch_label(target)));
     let file = File::create(&tgz_path)?;
     let enc = GzEncoder::new(file, Compression::default());
     let mut tar_builder = tar::Builder::new(enc);
@@ -732,6 +811,81 @@ mod tests {
         discard_local_app_bundle(&app);
         assert!(!app.exists());
         let _ = fs::remove_dir_all(&dist);
+    }
+
+    #[test]
+    fn local_app_bundle_guard_removes_dist_app_when_packaging_fails_midway() {
+        fn assemble_then_fail(app: PathBuf) -> Result<()> {
+            let _guard = LocalAppBundleGuard { dir: app.clone() };
+            fake_app_bundle(&app);
+            bail!("codesign 실패 (모의)");
+        }
+        let dist = fresh_tmp("app-guard-err");
+        let app = dist.join(APP_BUNDLE_NAME);
+        take_unregistered();
+        assert!(assemble_then_fail(app.clone()).is_err());
+        assert!(!app.exists(), "중도 실패에도 dist/TeamProxy.app이 지워져야 함");
+        assert_eq!(take_unregistered(), vec![app.clone()]);
+        let _ = fs::remove_dir_all(&dist);
+    }
+
+    #[test]
+    fn arch_label_follows_target_triple_or_host() {
+        assert_eq!(arch_label(Some("x86_64-pc-windows-msvc")), "x64");
+        assert_eq!(arch_label(Some("aarch64-pc-windows-msvc")), "arm64");
+        assert_eq!(arch_label(Some("aarch64-unknown-linux-gnu")), "arm64");
+        assert_eq!(arch_label(Some("x86_64-apple-darwin")), "x64");
+        assert_eq!(arch_label(Some("riscv64gc-unknown-linux-gnu")), "riscv64gc");
+        let host = match std::env::consts::ARCH {
+            "x86_64" => "x64",
+            "aarch64" => "arm64",
+            other => other,
+        };
+        assert_eq!(arch_label(None), host);
+    }
+
+    #[test]
+    fn notary_result_must_be_accepted() {
+        let ok = parse_notary_submit(
+            "Conducting pre-submission checks...\n{\"id\":\"2efe2717-52ef-43a5-96dc-0797e4ca1041\",\"status\":\"Accepted\",\"message\":\"Processing complete\"}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            ok,
+            NotaryOutcome {
+                id: "2efe2717-52ef-43a5-96dc-0797e4ca1041".into(),
+                status: "Accepted".into(),
+                message: "Processing complete".into(),
+            }
+        );
+        for bad in [
+            r#"{"id":"abc","status":"Invalid","message":"Processing complete"}"#,
+            r#"{"id":"abc","status":"In Progress","message":"timed out"}"#,
+            r#"{"id":"abc","message":"no status"}"#,
+            "Successfully uploaded file",
+            "{not json",
+        ] {
+            assert!(parse_notary_submit(bad).is_err(), "{bad:?} must fail");
+        }
+        let err = parse_notary_submit(r#"{"id":"abc","status":"Invalid","message":"x"}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("notarytool log abc"), "{err}");
+    }
+
+    #[test]
+    fn icon_check_requires_all_four_assets() {
+        let dir = fresh_tmp("icons");
+        assert_eq!(missing_icons(&dir), REQUIRED_ICONS.to_vec());
+        for name in ["AppIcon.icns", "icon.png"] {
+            fs::write(dir.join(name), b"x").unwrap();
+        }
+        assert_eq!(missing_icons(&dir), vec!["icon.ico", "tray-icon.png"]);
+        for name in ["icon.ico", "tray-icon.png"] {
+            fs::write(dir.join(name), b"x").unwrap();
+        }
+        assert!(missing_icons(&dir).is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

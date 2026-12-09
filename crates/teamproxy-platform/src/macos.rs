@@ -1,5 +1,10 @@
 #![cfg(target_os = "macos")]
 
+use crate::launchd::{
+    find_entry, legacy_backup_path, legacy_running_detail, legacy_services_from,
+    parse_launchctl_list, plist_env_value, pool_for_service_label, render_plist, xml_escape,
+    LaunchctlEntry,
+};
 use crate::{ProcessIdentity, ServiceConfig, ServiceStatus};
 use anyhow::{anyhow, Context, Result};
 use std::fs::{self, OpenOptions};
@@ -59,101 +64,173 @@ fn gui_domain() -> String {
     format!("gui/{uid}")
 }
 
-fn xml_escape(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
-}
-
-fn render_plist(config: &ServiceConfig) -> String {
-    let mut program_args = String::new();
-    program_args.push_str(&format!(
-        "        <string>{}</string>\n",
-        xml_escape(&config.program.to_string_lossy())
-    ));
-    for arg in &config.args {
-        program_args.push_str(&format!("        <string>{}</string>\n", xml_escape(arg)));
-    }
-
-    let mut env_entries = String::new();
-    for (k, v) in &config.env {
-        env_entries.push_str(&format!(
-            "        <key>{}</key>\n        <string>{}</string>\n",
-            xml_escape(k),
-            xml_escape(v)
+/// Rows of `launchctl list` for the user's GUI domain.
+fn launchctl_entries() -> Result<Vec<LaunchctlEntry>> {
+    let out = Command::new("launchctl")
+        .arg("list")
+        .output()
+        .context("failed to run launchctl list")?;
+    if !out.status.success() {
+        return Err(anyhow!(
+            "launchctl list failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
-    let env_block = if env_entries.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "    <key>EnvironmentVariables</key>\n    <dict>\n{env_entries}    </dict>\n"
-        )
-    };
+    Ok(parse_launchctl_list(&String::from_utf8_lossy(&out.stdout)))
+}
 
-    let log = xml_escape(&config.log_path.to_string_lossy());
-    format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>{label}</string>
-    <key>ProgramArguments</key>
-    <array>
-{program_args}    </array>
-{env_block}    <key>RunAtLoad</key>
-    <true/>
-    <key>KeepAlive</key>
-    <true/>
-    <key>ThrottleInterval</key>
-    <integer>10</integer>
-    <key>StandardOutPath</key>
-    <string>{log}</string>
-    <key>StandardErrorPath</key>
-    <string>{log}</string>
-</dict>
-</plist>
-"#,
-        label = xml_escape(&config.label),
-    )
+/// Plist of `label` in `~/Library/LaunchAgents`, when it exists.
+fn existing_plist(label: &str) -> Option<PathBuf> {
+    let path = plist_path(label);
+    path.exists().then_some(path)
+}
+
+fn launchctl_run(args: &[&str]) -> Result<()> {
+    let out = Command::new("launchctl")
+        .args(args)
+        .output()
+        .with_context(|| format!("failed to run launchctl {}", args.join(" ")))?;
+    if !out.status.success() {
+        return Err(anyhow!(
+            "launchctl {} failed: {}",
+            args.first().copied().unwrap_or_default(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+/// `launchctl bootout gui/<uid>/<label>`; a label launchd no longer knows counts as already booted out.
+fn launchctl_bootout(label: &str) -> Result<()> {
+    let target = format!("{}/{label}", gui_domain());
+    let out = Command::new("launchctl")
+        .args(["bootout", &target])
+        .output()
+        .context("failed to run launchctl bootout")?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let still_loaded = launchctl_entries()
+        .map(|entries| find_entry(&entries, label).is_some())
+        .unwrap_or(true);
+    if still_loaded {
+        return Err(anyhow!(
+            "launchctl bootout {target} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+/// Boot out `pool`'s legacy LaunchAgents (other than `keep`), wait for their processes to exit so the
+/// port is free, and move their plists out of `LaunchAgents` so launchd never loads them again.
+fn retire_legacy_except(pool: &str, keep: Option<&str>) -> Result<Vec<crate::LegacyService>> {
+    let entries = launchctl_entries()?;
+    let mut retired = legacy_services_from(pool, keep, &entries, existing_plist);
+    let backup_dir = legacy_backup_dir();
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    for svc in &mut retired {
+        if svc.loaded {
+            launchctl_bootout(&svc.label)
+                .with_context(|| format!("failed to unload legacy LaunchAgent {}", svc.label))?;
+        }
+        if let Some(pid) = svc.pid {
+            let mut gone = false;
+            for _ in 0..100 {
+                if !is_process_alive(pid) {
+                    gone = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            if !gone {
+                return Err(anyhow!(
+                    "legacy LaunchAgent {} (pid {pid}) is still running after bootout",
+                    svc.label
+                ));
+            }
+        }
+        svc.loaded = false;
+        svc.running = false;
+        svc.pid = None;
+        if let Some(plist) = svc.path.take() {
+            fs::create_dir_all(&backup_dir)?;
+            let backup = legacy_backup_path(&backup_dir, &svc.label, secs, Path::exists);
+            fs::rename(&plist, &backup).with_context(|| {
+                format!(
+                    "failed to move legacy plist {} to {}",
+                    plist.display(),
+                    backup.display()
+                )
+            })?;
+            svc.path = Some(backup);
+        }
+    }
+    Ok(retired)
+}
+
+/// Backups of retired legacy plists (outside `LaunchAgents`, which launchd loads wholesale at login).
+fn legacy_backup_dir() -> PathBuf {
+    home_dir()
+        .join("Library")
+        .join("Application Support")
+        .join("teamproxy")
+        .join("legacy-launchagents")
+}
+
+/// Environment value `key` recorded in the installed plist of `label` (see `render_plist`).
+pub(crate) fn service_env_value(label: &str, key: &str) -> Option<String> {
+    let text = fs::read_to_string(plist_path(label)).ok()?;
+    plist_env_value(&text, key)
+}
+
+pub fn detect_legacy_services(pool: &str) -> Vec<crate::LegacyService> {
+    let entries = launchctl_entries().unwrap_or_default();
+    legacy_services_from(pool, None, &entries, existing_plist)
+}
+
+pub fn retire_legacy_services(pool: &str) -> Result<Vec<crate::LegacyService>> {
+    retire_legacy_except(pool, None)
 }
 
 pub fn service_install(config: &ServiceConfig) -> Result<ServiceStatus> {
     if let Some(parent) = config.log_path.parent() {
         fs::create_dir_all(parent)?;
     }
+    // A legacy agent on the same port would make the new KeepAlive service crash-loop on EADDRINUSE.
+    let retired = retire_legacy_except(&config.pool, Some(&config.label))?;
     fs::create_dir_all(launch_agents_dir())?;
     let path = plist_path(&config.label);
     let plist = render_plist(config);
     write_atomic_file(&path, plist.as_bytes(), false)?;
 
     let domain = gui_domain();
-    let _ = Command::new("launchctl")
-        .args(["bootout", &format!("{domain}/{}", config.label)])
-        .status();
-    let _ = Command::new("launchctl")
-        .args(["enable", &format!("{domain}/{}", config.label)])
-        .status();
-    let out = Command::new("launchctl")
-        .args(["bootstrap", &domain, &path.to_string_lossy()])
-        .output()
-        .context("failed to run launchctl bootstrap")?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(anyhow!("launchctl bootstrap failed: {}", stderr.trim()));
+    launchctl_bootout(&config.label)?;
+    launchctl_run(&["enable", &format!("{domain}/{}", config.label)])?;
+    launchctl_run(&["bootstrap", &domain, &path.to_string_lossy()])?;
+    let mut status = service_status(&config.label)?;
+    if !retired.is_empty() {
+        let names: Vec<String> = retired
+            .iter()
+            .map(|r| match &r.path {
+                Some(backup) => format!("{} (plist backed up to {})", r.label, backup.display()),
+                None => r.label.clone(),
+            })
+            .collect();
+        let note = format!("retired legacy LaunchAgent: {}", names.join(", "));
+        status.detail = Some(match status.detail.take() {
+            Some(d) => format!("{d}; {note}"),
+            None => note,
+        });
     }
-    service_status(&config.label)
+    Ok(status)
 }
 
 pub fn service_uninstall(label: &str) -> Result<()> {
-    let domain = gui_domain();
-    let _ = Command::new("launchctl")
-        .args(["bootout", &format!("{domain}/{label}")])
-        .status();
+    launchctl_bootout(label)?;
     let path = plist_path(label);
     if path.exists() {
         fs::remove_file(&path)?;
@@ -163,21 +240,26 @@ pub fn service_uninstall(label: &str) -> Result<()> {
 
 pub fn service_status(label: &str) -> Result<ServiceStatus> {
     let installed = plist_path(label).exists();
-    let out = Command::new("launchctl")
-        .arg("list")
-        .output()
-        .context("failed to run launchctl list")?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let mut loaded = false;
-    let mut pid = None;
-    for line in stdout.lines() {
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() >= 3 && cols[2] == label {
-            loaded = true;
-            if let Ok(p) = cols[0].parse::<u32>() {
-                pid = Some(p);
-            }
-            break;
+    let entries = launchctl_entries()?;
+    let entry = find_entry(&entries, label);
+    let loaded = entry.is_some();
+    let pid = entry.and_then(|e| e.pid);
+    let legacy = pool_for_service_label(label)
+        .map(|pool| legacy_services_from(pool, Some(label), &entries, existing_plist))
+        .unwrap_or_default();
+    let mut detail = if loaded {
+        Some("launchd loaded".to_string())
+    } else if installed {
+        Some("plist present (not loaded)".to_string())
+    } else {
+        None
+    };
+    if pid.is_none() {
+        if let Some(note) = legacy_running_detail(&legacy) {
+            detail = Some(match detail {
+                Some(d) => format!("{d}; {note}"),
+                None => note,
+            });
         }
     }
     Ok(ServiceStatus {
@@ -186,13 +268,8 @@ pub fn service_status(label: &str) -> Result<ServiceStatus> {
         enabled: loaded || installed,
         running: pid.is_some(),
         pid,
-        detail: if loaded {
-            Some("launchd loaded".to_string())
-        } else if installed {
-            Some("plist present (not loaded)".to_string())
-        } else {
-            None
-        },
+        detail,
+        legacy,
     })
 }
 
@@ -200,45 +277,26 @@ pub fn service_start(label: &str) -> Result<()> {
     let domain = gui_domain();
     let path = plist_path(label);
     let target = format!("{domain}/{label}");
-    let status = service_status(label)?;
-    if !status.enabled && path.exists() {
-        let out = Command::new("launchctl")
-            .args(["bootstrap", &domain, &path.to_string_lossy()])
-            .output()
-            .context("launchctl bootstrap failed")?;
-        if !out.status.success() {
+    let loaded = find_entry(&launchctl_entries()?, label).is_some();
+    if !loaded {
+        // `kickstart` only works on a loaded job; an unloaded (or disabled) plist must be bootstrapped first.
+        if !path.exists() {
             return Err(anyhow!(
-                "launchctl bootstrap failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
+                "service {label} is not installed ({} missing)",
+                path.display()
             ));
         }
+        launchctl_run(&["enable", &target])?;
+        launchctl_run(&["bootstrap", &domain, &path.to_string_lossy()])?;
     }
-    let out = Command::new("launchctl")
-        .args(["kickstart", &target])
-        .output()
-        .context("launchctl kickstart failed")?;
-    if !out.status.success() {
-        return Err(anyhow!(
-            "launchctl kickstart failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    Ok(())
+    launchctl_run(&["kickstart", &target])
 }
 
 pub fn service_stop(label: &str) -> Result<()> {
-    let domain = gui_domain();
-    let out = Command::new("launchctl")
-        .args(["bootout", &format!("{domain}/{label}")])
-        .output()
-        .context("launchctl bootout failed")?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        if !stderr.contains("Could not find service") {
-            return Err(anyhow!("launchctl bootout failed: {}", stderr.trim()));
-        }
+    if find_entry(&launchctl_entries()?, label).is_none() {
+        return Ok(());
     }
-    Ok(())
+    launchctl_bootout(label)
 }
 
 pub fn service_restart(label: &str) -> Result<()> {
@@ -334,31 +392,19 @@ fn process_command_line(pid: u32) -> Option<String> {
     }
 }
 
+pub(crate) fn verify_process_identity(expected: &ProcessIdentity) -> Result<()> {
+    crate::check_process_identity(
+        expected,
+        || process_start_token(expected.pid),
+        || process_command_line(expected.pid),
+    )
+}
+
 pub fn terminate_verified_process(expected: &ProcessIdentity) -> Result<bool> {
     if !is_process_alive(expected.pid) {
         return Ok(false);
     }
-    if let Some(ref want_token) = expected.start_token {
-        let actual = process_start_token(expected.pid);
-        if actual.as_deref() != Some(want_token.as_str()) {
-            return Err(anyhow!(
-                "refused to signal pid {}: start token mismatch (expected {:?}, actual {:?})",
-                expected.pid,
-                want_token,
-                actual
-            ));
-        }
-    }
-    if let Some(ref needle) = expected.command_contains {
-        let actual = process_command_line(expected.pid).unwrap_or_default();
-        if !actual.contains(needle) {
-            return Err(anyhow!(
-                "refused to signal pid {}: command does not contain {:?}",
-                expected.pid,
-                needle
-            ));
-        }
-    }
+    verify_process_identity(expected)?;
     let _ = Command::new("kill")
         .args(["-TERM", &expected.pid.to_string()])
         .status();
@@ -396,15 +442,7 @@ pub fn write_atomic_file(path: &Path, content: &[u8], secret_mode: bool) -> Resu
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let file_name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| "file".to_string());
-    let tmp = path.with_file_name(format!(".{file_name}.tmp-{}-{stamp}", std::process::id()));
+    let tmp = crate::atomic_temp_path(path);
     let mode = if secret_mode { 0o600 } else { 0o644 };
     {
         let mut f = OpenOptions::new()
@@ -428,11 +466,19 @@ pub fn write_atomic_file(path: &Path, content: &[u8], secret_mode: bool) -> Resu
 pub fn create_multicall_link(target_bin: &Path, bin_dir: &Path, alias_name: &str) -> Result<PathBuf> {
     fs::create_dir_all(bin_dir)?;
     let link_path = bin_dir.join(alias_name);
-    if link_path.symlink_metadata().is_ok() {
-        fs::remove_file(&link_path)?;
+    match crate::plan_multicall_link(target_bin, &link_path)? {
+        crate::ExistingLink::AlreadyTarget => return Ok(link_path),
+        crate::ExistingLink::Replace => fs::remove_file(&link_path)?,
+        crate::ExistingLink::Absent => {}
     }
     symlink(target_bin, &link_path)?;
     Ok(link_path)
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    fs::metadata(path)
+        .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
 }
 
 pub fn remove_multicall_link(bin_dir: &Path, alias_name: &str) -> Result<bool> {
@@ -447,12 +493,12 @@ pub fn remove_multicall_link(bin_dir: &Path, alias_name: &str) -> Result<bool> {
 pub fn resolve_binary_in_path(name: &str) -> Option<PathBuf> {
     let candidate = PathBuf::from(name);
     if name.contains('/') {
-        return candidate.is_file().then_some(candidate);
+        return is_executable_file(&candidate).then_some(candidate);
     }
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
         let p = dir.join(name);
-        if p.is_file() {
+        if is_executable_file(&p) {
             return Some(p);
         }
     }

@@ -1,15 +1,19 @@
 //! Pure-Rust statusline renderer for all 5 pools (Claude Code, Codex, Agy, Grok, Cursor)
 //! plus the Codex line-delimited stdio MCP status-line provider (`teamproxy statusline --mcp`).
 
-use serde_json::{json, Value};
+use http::Method;
+use serde_json::{json, Map, Value};
+use std::borrow::Cow;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use teamproxy_core::account_manager::threshold_consistent_pct;
-use teamproxy_core::config::{load_config, now_ms, PoolKind, DEFAULT_SWITCH_THRESHOLD};
+use teamproxy_core::config::{
+    load_config, now_ms, read_server_state, PoolKind, TeamProxyConfig, DEFAULT_SWITCH_THRESHOLD,
+};
 use teamproxy_core::tls::build_http_client;
-use teamproxy_server::remote::account_state;
+use teamproxy_server::remote::{account_state, remote_call_with_timeout};
 
 pub const MCP_RESOURCE_URI: &str = "ui://teamproxy/footer";
 pub const CODEX_SNAPSHOT_KEY: &str = "com.openai/codex-statusline-state";
@@ -41,6 +45,175 @@ pub fn display_account_name(value: &str) -> String {
         }
     }
     clean.to_string()
+}
+
+/// Cut `s` to `width` visible columns. ANSI CSI sequences (`ESC [ … final`) take no width and
+/// are never split; when the cut drops text after a style was opened, a reset (`ESC[0m`) is
+/// appended so the colour cannot bleed into the next line.
+pub fn truncate_ansi_visible(s: &str, width: usize) -> String {
+    let mut out = String::with_capacity(s.len().min(width * 4 + 8));
+    let mut visible = 0usize;
+    let mut saw_escape = false;
+    let mut truncated = false;
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.peek() == Some(&'[') {
+            // Copy the whole CSI sequence: ESC '[' params… final byte (0x40..=0x7E).
+            out.push(ch);
+            out.push(chars.next().unwrap_or('['));
+            for c in chars.by_ref() {
+                out.push(c);
+                if ('\x40'..='\x7e').contains(&c) {
+                    break;
+                }
+            }
+            saw_escape = true;
+            continue;
+        }
+        if visible >= width {
+            truncated = true;
+            break;
+        }
+        out.push(ch);
+        visible += 1;
+    }
+    if truncated && saw_escape && !out.ends_with("\x1b[0m") {
+        out.push_str("\x1b[0m");
+    }
+    out
+}
+
+/// Every state [`account_state`] can produce; a payload that already carries one of these
+/// (the remote `/teamproxy/status` schema) is shown as-is.
+const ROW_STATES: [&str; 8] = ["off", "error", "wait", "cool", "busy", "limit", "back", "ready"];
+
+/// The row state: the server-computed `state` when the payload has it, else derived locally.
+fn row_state(acct: &Value, now: i64) -> &'static str {
+    acct.get("state")
+        .and_then(|v| v.as_str())
+        .and_then(|s| ROW_STATES.iter().find(|k| **k == s).copied())
+        .unwrap_or_else(|| account_state(acct, now))
+}
+
+fn iso_to_ms(v: Option<&Value>) -> Option<i64> {
+    match v? {
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => chrono::DateTime::parse_from_rfc3339(s)
+            .ok()
+            .map(|dt| dt.timestamp_millis()),
+        _ => None,
+    }
+}
+
+/// A remote `{pct, resetsAt}` gauge as the local `(utilization, reset_ms)` pair.
+fn remote_gauge(g: Option<&Value>) -> Option<(f64, Option<i64>)> {
+    let g = g?.as_object()?;
+    let pct = g.get("pct")?.as_f64()?;
+    Some((pct / 100.0, iso_to_ms(g.get("resetsAt"))))
+}
+
+/// Whether an account entry uses the remote `/teamproxy/status` schema (`tag`, `state`,
+/// `session`/`weekly` gauges) rather than the local snapshot (`planType`, `status`, `quota`).
+fn is_remote_account(a: &Value) -> bool {
+    a.get("quota").is_none()
+        && ["state", "tag", "session", "weekly"]
+            .iter()
+            .any(|k| a.get(*k).is_some())
+}
+
+fn remote_account_to_local(a: &Map<String, Value>) -> Value {
+    let mut o = a.clone();
+    let state = a.get("state").and_then(|v| v.as_str());
+    if !o.contains_key("planType") {
+        o.insert("planType".into(), a.get("tag").cloned().unwrap_or(Value::Null));
+    }
+    if !o.contains_key("status") {
+        o.insert(
+            "status".into(),
+            json!(if state == Some("error") { "error" } else { "active" }),
+        );
+    }
+    if !o.contains_key("inflight") {
+        o.insert("inflight".into(), json!(u64::from(state == Some("busy"))));
+    }
+    let mut q = Map::new();
+    if let Some((u, r)) = remote_gauge(a.get("session")) {
+        q.insert("unified5h".into(), json!(u));
+        q.insert("unified5hReset".into(), json!(r));
+    }
+    if let Some((u, r)) = remote_gauge(a.get("weekly")) {
+        q.insert("unified7d".into(), json!(u));
+        q.insert("unified7dReset".into(), json!(r));
+    }
+    if let Some(sws) = a.get("fiveHourWindow").and_then(|v| v.as_bool()) {
+        q.insert("sessionWindowStated".into(), json!(sws));
+    }
+    if let Some((u, r)) = remote_gauge(a.get("thirdParty")) {
+        q.insert(
+            "agyGroups".into(),
+            json!({ "3p": { "weekly": { "utilization": u, "reset": r } } }),
+        );
+    }
+    if let Some(credit) = a.get("gatewayCredit").filter(|v| !v.is_null()) {
+        q.insert("gatewayCredit".into(), credit.clone());
+    }
+    o.insert("quota".into(), Value::Object(q));
+    Value::Object(o)
+}
+
+/// The status payload in the shape the renderers read. The local `/teamclaude/status` snapshot
+/// passes through untouched; the remote `/teamproxy/status` schema (`tag`, `active`, `state`,
+/// `errorReason`, `session`/`weekly` `{pct, resetsAt}`, `fiveHourWindow`, `thirdParty`,
+/// `gatewayCredit`) is mapped onto it, so remote rows keep their real state (an `error` account
+/// is not shown as `limit`) and their gauges. Idempotent.
+pub fn normalize_status_for_render(data: &Value) -> Cow<'_, Value> {
+    let Some(accounts) = data.get("accounts").and_then(|v| v.as_array()) else {
+        return Cow::Borrowed(data);
+    };
+    if !accounts.iter().any(is_remote_account) {
+        return Cow::Borrowed(data);
+    }
+    let mut out = data.clone();
+    let mut current: Option<String> = None;
+    if let Some(arr) = out.get_mut("accounts").and_then(|v| v.as_array_mut()) {
+        for acct in arr.iter_mut() {
+            if !is_remote_account(acct) {
+                continue;
+            }
+            if let Some(obj) = acct.as_object() {
+                if current.is_none() && obj.get("active").and_then(|v| v.as_bool()) == Some(true) {
+                    current = obj.get("name").and_then(|v| v.as_str()).map(str::to_string);
+                }
+                *acct = remote_account_to_local(obj);
+            }
+        }
+    }
+    if let Some(obj) = out.as_object_mut() {
+        if obj.get("currentAccount").is_none_or(|v| v.is_null()) {
+            if let Some(c) = current {
+                obj.insert("currentAccount".into(), json!(c));
+            }
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// `$used/$limit` (or `$used`) for a Gateway account's credit, empty when unknown.
+fn gateway_credit_text(q: &Value) -> String {
+    let Some(c) = q.get("gatewayCredit") else {
+        return String::new();
+    };
+    let limit = c.get("limit").and_then(|v| v.as_f64());
+    let usage = c.get("usage").and_then(|v| v.as_f64()).or_else(|| {
+        let rem = c.get("limitRemaining").and_then(|v| v.as_f64())?;
+        Some(limit? - rem)
+    });
+    match (usage, limit) {
+        (Some(u), Some(l)) => format!("${u:.2}/${l:.2}"),
+        (Some(u), None) => format!("${u:.2}"),
+        (None, Some(l)) => format!("-/${l:.2}"),
+        (None, None) => String::new(),
+    }
 }
 
 fn until_short(reset_ms: Option<i64>, now: i64) -> String {
@@ -179,6 +352,8 @@ fn sorted_accounts(accounts: &[Value]) -> Vec<(usize, &Value)> {
 
 /// Render a full multi-row status table for any of the 5 pools.
 pub fn render_pool_table(data: &Value, pool: PoolKind, width: usize, color: bool, now: i64) -> Vec<String> {
+    let normalized = normalize_status_for_render(data);
+    let data = normalized.as_ref();
     let empty = Vec::new();
     let accounts = data
         .get("accounts")
@@ -239,7 +414,7 @@ pub fn render_pool_table(data: &Value, pool: PoolKind, width: usize, color: bool
 
     for (n, acct) in sorted_accounts(accounts) {
         let q = acct.get("quota").unwrap_or(&Value::Null);
-        let state = account_state(acct, now);
+        let state = row_state(acct, now);
         let busy = acct.get("inflight").and_then(|v| v.as_u64()).unwrap_or(0) > 0;
         let name_raw = acct.get("name").and_then(|v| v.as_str()).unwrap_or("");
         let is_cur = current_name.is_some() && current_name == Some(name_raw);
@@ -288,6 +463,18 @@ pub fn render_pool_table(data: &Value, pool: PoolKind, width: usize, color: bool
                     " Use {}",
                     render_bar(u5, r5, now, bar_w, color, switch_threshold)
                 ));
+            }
+            // Gateway keys have one credit window: its utilization is reported as `unified7d`.
+            PoolKind::Gateway => {
+                line.push_str(&format!(
+                    " Credit {}",
+                    render_bar(u7, r7, now, bar_w, color, switch_threshold)
+                ));
+                let credit = gateway_credit_text(q);
+                if !credit.is_empty() {
+                    line.push(' ');
+                    line.push_str(&credit);
+                }
             }
             PoolKind::Agy => {
                 line.push_str(&format!(
@@ -357,14 +544,17 @@ pub fn fit_pool(
     if max_lines == 0 || width == 0 {
         return Vec::new();
     }
+    let normalized = normalize_status_for_render(data);
+    let data = normalized.as_ref();
     let full = render_pool_table(data, pool, width, color, now);
     let lead_lines = usize::from(lead.is_some());
     if full.len() + lead_lines <= max_lines {
         let mut out = Vec::new();
         if let Some(l) = lead {
-            out.push(l.chars().take(width).collect());
+            out.push(truncate_ansi_visible(l, width));
         }
-        out.extend(full.into_iter().map(|s| s.chars().take(width).collect()));
+        // Colored rows carry escape sequences: cut by visible width, never inside an escape.
+        out.extend(full.iter().map(|s| truncate_ansi_visible(s, width)));
         return out;
     }
 
@@ -378,7 +568,7 @@ pub fn fit_pool(
         Some(l) if !l.is_empty() => format!("{l} | {head}"),
         _ => head,
     };
-    let mut lines = vec![first_line.chars().take(width).collect()];
+    let mut lines = vec![truncate_ansi_visible(&first_line, width)];
 
     let switch_threshold = data
         .get("switchThreshold")
@@ -394,7 +584,7 @@ pub fn fit_pool(
         .into_iter()
         .map(|(n, acct)| {
             let q = acct.get("quota").unwrap_or(&Value::Null);
-            let state = account_state(acct, now);
+            let state = row_state(acct, now);
             let busy = acct.get("inflight").and_then(|v| v.as_u64()).unwrap_or(0) > 0;
             let name_raw = acct.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let marker = if busy {
@@ -417,6 +607,7 @@ pub fn fit_pool(
             let bars = match pool {
                 PoolKind::Grok => format!("RL{}", pct_fmt(q.get("unified5h").and_then(|v| v.as_f64()))),
                 PoolKind::Cursor => format!("Use{}", pct_fmt(q.get("unified5h").and_then(|v| v.as_f64()))),
+                PoolKind::Gateway => format!("Cr{}", pct_fmt(q.get("unified7d").and_then(|v| v.as_f64()))),
                 _ => format!(
                     "5h{} 7d{}",
                     pct_fmt(q.get("unified5h").and_then(|v| v.as_f64())),
@@ -449,7 +640,7 @@ pub fn fit_pool(
                 break;
             }
         }
-        lines.push(row_items.join(" | "));
+        lines.push(truncate_ansi_visible(&row_items.join(" | "), width));
     }
     if idx < cells.len() && lines.len() > 1 {
         let mut left = cells.len() - idx;
@@ -459,10 +650,7 @@ pub fn fit_pool(
             parts.pop();
             left += 1;
         }
-        *last = format!("{} +{left}", parts.join(" | "))
-            .chars()
-            .take(width)
-            .collect();
+        *last = truncate_ansi_visible(&format!("{} +{left}", parts.join(" | ")), width);
     }
     lines
 }
@@ -619,22 +807,64 @@ pub fn handle_mcp_line(line: &str, width: usize, cached_status: Option<&Value>) 
     }))
 }
 
+/// Find the live server for `config_path`: the port it recorded in `.server.json` first (it may
+/// differ from the config after `--port`), then the configured port. Returns
+/// `(port, pid if the state file names this port, local status snapshot)`.
+pub async fn probe_running_server(
+    config_path: &Path,
+    cfg: &TeamProxyConfig,
+) -> Option<(u16, Option<u32>, Value)> {
+    let state = read_server_state(config_path);
+    let mut ports = Vec::new();
+    if let Some(ref st) = state {
+        ports.push(st.port);
+    }
+    let cfg_port = cfg.effective_port();
+    if !ports.contains(&cfg_port) {
+        ports.push(cfg_port);
+    }
+    let client = build_http_client(Some(Duration::from_millis(1500)), false).ok()?;
+    let key = cfg.proxy.api_key.as_deref().unwrap_or("");
+    for port in ports {
+        let mut req = client
+            .get(format!("http://127.0.0.1:{port}/teamclaude/status"))
+            .header("x-teamcodex-status-identity", "1");
+        if !key.is_empty() {
+            req = req.header("x-api-key", key);
+        }
+        if let Ok(resp) = req.send().await {
+            if resp.status().is_success() {
+                if let Ok(val) = resp.json::<Value>().await {
+                    if val.get("accounts").is_some() {
+                        let pid = state.as_ref().and_then(|s| (s.port == port).then_some(s.pid));
+                        return Some((port, pid, val));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// How long a status line waits for a remote pool before showing nothing.
+const STATUSLINE_REMOTE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Status for the status line / MCP footer: the remote pool's `/teamproxy/status` in remote
+/// client mode (`cfg.client`), else the local server found via `.server.json` or the config port.
 pub async fn fetch_local_pool_status(config_path: &Path) -> Option<Value> {
     let cfg = load_config(config_path).ok()??;
-    let port = cfg.effective_port();
-    let api_key = cfg.proxy.api_key.as_deref().unwrap_or("");
-    let client = build_http_client(Some(Duration::from_millis(1000)), false).ok()?;
-    let mut req = client
-        .get(format!("http://127.0.0.1:{port}/teamclaude/status"))
-        .header("x-teamcodex-status-identity", "1");
-    if !api_key.is_empty() {
-        req = req.header("x-api-key", api_key);
+    if let Some(ref client) = cfg.client {
+        return remote_call_with_timeout(
+            client,
+            Method::GET,
+            "/teamproxy/status",
+            None,
+            STATUSLINE_REMOTE_TIMEOUT,
+        )
+        .await
+        .ok();
     }
-    let resp = req.send().await.ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    resp.json::<Value>().await.ok()
+    probe_running_server(config_path, &cfg).await.map(|(_, _, v)| v)
 }
 
 /// Run the Codex MCP statusline server over stdio.
@@ -642,7 +872,7 @@ pub async fn run_mcp_statusline_server(config_path: &Path, width: usize) {
     let cache: Arc<RwLock<Option<Value>>> = Arc::new(RwLock::new(None));
     let bg_cache = cache.clone();
     let bg_path = config_path.to_path_buf();
-    tokio::spawn(async move {
+    let poller = tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(2));
         loop {
             tick.tick().await;
@@ -654,16 +884,22 @@ pub async fn run_mcp_statusline_server(config_path: &Path, width: usize) {
     // Seed immediately before entering stdin loop.
     *cache.write().unwrap() = fetch_local_pool_status(config_path).await;
 
-    let stdin = io::stdin();
-    let mut stdout = io::stdout();
-    for line_res in stdin.lock().lines() {
-        let Ok(line) = line_res else { break };
-        let snapshot = cache.read().unwrap().clone();
-        if let Some(reply) = handle_mcp_line(&line, width, snapshot.as_ref()) {
-            let _ = writeln!(stdout, "{reply}");
-            let _ = stdout.flush();
+    // Blocking stdin reads run on the blocking pool so the async poller keeps refreshing.
+    let loop_cache = cache.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        let stdin = io::stdin();
+        let mut stdout = io::stdout();
+        for line_res in stdin.lock().lines() {
+            let Ok(line) = line_res else { break };
+            let snapshot = loop_cache.read().unwrap().clone();
+            if let Some(reply) = handle_mcp_line(&line, width, snapshot.as_ref()) {
+                let _ = writeln!(stdout, "{reply}");
+                let _ = stdout.flush();
+            }
         }
-    }
+    })
+    .await;
+    poller.abort();
 }
 
 #[cfg(test)]
@@ -741,5 +977,145 @@ mod tests {
             "compact fit_pool should show 5h98 7d99, got {:?}",
             compact
         );
+    }
+
+    fn visible_len(s: &str) -> usize {
+        let mut n = 0;
+        let mut chars = s.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\x1b' && chars.peek() == Some(&'[') {
+                for c2 in chars.by_ref() {
+                    if ('\x40'..='\x7e').contains(&c2) && c2 != '[' {
+                        break;
+                    }
+                }
+                continue;
+            }
+            n += 1;
+        }
+        n
+    }
+
+    #[test]
+    fn truncate_ansi_visible_counts_only_visible_columns_and_resets() {
+        let colored = "\x1b[42;97mabcdef\x1b[0m\x1b[100;37mghij\x1b[0m";
+        // Fits: unchanged.
+        assert_eq!(truncate_ansi_visible(colored, 10), colored);
+        // Cut inside the first span: escape kept whole, reset appended.
+        let cut = truncate_ansi_visible(colored, 3);
+        assert_eq!(cut, "\x1b[42;97mabc\x1b[0m");
+        // Cut at a span boundary never leaves a dangling escape.
+        let cut6 = truncate_ansi_visible(colored, 6);
+        assert!(cut6.ends_with("\x1b[0m"), "{cut6:?}");
+        assert_eq!(visible_len(&cut6), 6);
+        // Plain text: same as chars().take().
+        assert_eq!(truncate_ansi_visible("hello world", 5), "hello");
+    }
+
+    #[test]
+    fn colored_fit_pool_rows_stay_within_width() {
+        let now = 1_700_000_000_000i64;
+        let status = json!({
+            "switchThreshold": 0.99,
+            "accounts": [{
+                "name": "a-very-long-account-name", "planType": "max", "enabled": true,
+                "status": "active", "usable": true, "inflight": 0, "order": 1,
+                "quota": { "unified5h": 0.5, "unified7d": 0.75 }
+            }]
+        });
+        for width in [20usize, 37, 60] {
+            for line in fit_pool(&status, PoolKind::Anthropic, 20, width, true, None, now) {
+                assert!(visible_len(&line) <= width, "width {width}: {line:?}");
+                let opens = line.matches("\x1b[").count();
+                assert!(opens == 0 || line.ends_with("\x1b[0m"), "unterminated color: {line:?}");
+            }
+        }
+    }
+
+    fn remote_status() -> Value {
+        json!({
+            "pool": "claude",
+            "version": "2.0.18",
+            "manualAccount": null,
+            "accounts": [
+                {
+                    "n": 1, "name": "alpha", "tag": "max", "enabled": true, "active": true,
+                    "priority": null, "order": 1, "rank": 1, "state": "ready", "usable": true,
+                    "session": { "pct": 42, "resetsAt": "2023-11-14T23:13:20.000Z" },
+                    "fiveHourWindow": true,
+                    "weekly": { "pct": 73, "resetsAt": null },
+                    "stale": false, "errorReason": null
+                },
+                {
+                    "n": 2, "name": "beta", "tag": "pro", "enabled": true, "active": false,
+                    "state": "error", "usable": false,
+                    "session": null, "fiveHourWindow": null, "weekly": null,
+                    "errorReason": "auth-revoked"
+                },
+                {
+                    "n": 3, "name": "gamma", "tag": "pro", "enabled": true, "active": false,
+                    "state": "wait", "usable": false,
+                    "session": { "pct": 100, "resetsAt": null }, "weekly": null
+                }
+            ]
+        })
+    }
+
+    #[test]
+    fn remote_status_schema_renders_real_state_and_gauges() {
+        let now = 1_700_000_000_000i64;
+        let rows = render_pool_table(&remote_status(), PoolKind::Anthropic, 100, false, now);
+        let alpha = rows.iter().find(|r| r.contains("alpha")).unwrap();
+        assert!(alpha.contains("42%"), "{alpha}");
+        assert!(alpha.contains("73%"), "{alpha}");
+        assert!(alpha.contains("max"), "tag -> plan column: {alpha}");
+        assert!(alpha.starts_with('>'), "active account is the selected one: {alpha}");
+        let beta = rows.iter().find(|r| r.contains("beta")).unwrap();
+        assert!(beta.contains("error"), "{beta}");
+        assert!(!beta.contains("limit"), "error must not show as limit: {beta}");
+        let gamma = rows.iter().find(|r| r.contains("gamma")).unwrap();
+        assert!(gamma.contains("wait"), "{gamma}");
+
+        let compact = fit_pool(&remote_status(), PoolKind::Anthropic, 2, 200, false, None, now);
+        let joined = compact.join("\n");
+        assert!(joined.contains("5h42 7d73"), "{joined}");
+        assert!(joined.contains("beta error"), "{joined}");
+
+        // Local snapshots are passed through untouched.
+        let local = json!({ "accounts": [{ "name": "x", "quota": { "unified5h": 0.1 } }] });
+        assert!(matches!(normalize_status_for_render(&local), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn gateway_rows_show_credit_gauge_and_amounts() {
+        let now = 1_700_000_000_000i64;
+        let local = json!({
+            "accounts": [{
+                "name": "or-main", "planType": "OR", "enabled": true, "status": "active",
+                "usable": true, "inflight": 0,
+                "quota": {
+                    "unified7d": 0.3,
+                    "gatewayCredit": { "usage": 15.0, "limit": 50.0, "limitRemaining": 35.0 }
+                }
+            }]
+        });
+        let rows = render_pool_table(&local, PoolKind::Gateway, 100, false, now);
+        assert!(rows[1].contains("Credit"), "{}", rows[1]);
+        assert!(rows[1].contains("30%"), "{}", rows[1]);
+        assert!(rows[1].contains("$15.00/$50.00"), "{}", rows[1]);
+
+        let remote = json!({
+            "accounts": [{
+                "n": 1, "name": "or-main", "tag": "OR", "enabled": true, "active": true,
+                "state": "ready", "usable": true, "session": null,
+                "weekly": { "pct": 30, "resetsAt": null },
+                "gatewayCredit": { "limit": 50.0, "limitRemaining": 35.0 }
+            }]
+        });
+        let rows = render_pool_table(&remote, PoolKind::Gateway, 100, false, now);
+        assert!(rows[1].contains("30%"), "{}", rows[1]);
+        assert!(rows[1].contains("$15.00/$50.00"), "{}", rows[1]);
+        let compact = fit_pool(&remote, PoolKind::Gateway, 1, 100, false, None, now);
+        assert!(compact.iter().all(|l| !l.contains("5h")), "{compact:?}");
     }
 }

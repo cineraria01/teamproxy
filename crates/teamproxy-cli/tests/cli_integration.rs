@@ -5,14 +5,191 @@
 //! - `statusline` rendering (normal, Ultra 5h-dropped, compact `fit_pool`) and Codex `--mcp` JSON-RPC 2.0
 
 use serde_json::{json, Value};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use teamproxy_cli::commands::resolve_multicall;
 use teamproxy_cli::statusline::{codex_model_line, fit_pool, handle_mcp_line, render_pool_table};
-use teamproxy_core::config::{save_config_atomic, AccountConfig, PoolKind, TeamProxyConfig};
+use teamproxy_core::config::{
+    save_config_atomic, write_server_state, AccountConfig, PoolKind, RemoteClientConfig,
+    ServerStateFile, TeamProxyConfig,
+};
 
 fn bin_path() -> &'static str {
     env!("CARGO_BIN_EXE_teamproxy")
+}
+
+/// One request a [`MockServer`] received.
+#[derive(Debug, Clone)]
+struct SeenRequest {
+    method: String,
+    path: String,
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
+/// Minimal loopback HTTP/1.1 server (no external traffic). `route(method, path)` returns
+/// `(status, json body)`; every request is recorded. Dropping it stops the accept loop.
+struct MockServer {
+    port: u16,
+    seen: Arc<Mutex<Vec<SeenRequest>>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl MockServer {
+    fn start<F>(route: F) -> Self
+    where
+        F: Fn(&str, &str) -> (u16, Value) + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (seen2, stop2) = (seen.clone(), stop.clone());
+        let route = Arc::new(route);
+        let handle = std::thread::spawn(move || {
+            while !stop2.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = serve_one(stream, &*route, &seen2);
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(10)),
+                }
+            }
+        });
+        Self { port, seen, stop, handle: Some(handle) }
+    }
+
+    fn url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    fn seen(&self) -> Vec<SeenRequest> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+impl Drop for MockServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn serve_one(
+    stream: TcpStream,
+    route: &(dyn Fn(&str, &str) -> (u16, Value) + Send + Sync),
+    seen: &Mutex<Vec<SeenRequest>>,
+) -> std::io::Result<()> {
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut request_line = String::new();
+    reader.read_line(&mut request_line)?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let path = parts.next().unwrap_or("").to_string();
+    let mut headers = Vec::new();
+    let mut content_length = 0usize;
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        let line = line.trim_end();
+        if line.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let (k, v) = (k.trim().to_ascii_lowercase(), v.trim().to_string());
+            if k == "content-length" {
+                content_length = v.parse().unwrap_or(0);
+            }
+            headers.push((k, v));
+        }
+    }
+    let mut body = vec![0u8; content_length];
+    reader.read_exact(&mut body)?;
+    seen.lock().unwrap().push(SeenRequest {
+        method: method.clone(),
+        path: path.clone(),
+        headers,
+        body: String::from_utf8_lossy(&body).to_string(),
+    });
+    let (status, json_body) = route(&method, &path);
+    let text = json_body.to_string();
+    let mut out = stream;
+    write!(
+        out,
+        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
+        text.len()
+    )?;
+    out.flush()
+}
+
+/// A TCP port nothing listens on (bound once, then released).
+fn closed_port() -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    l.local_addr().unwrap().port()
+}
+
+/// The remote `/teamproxy/status` schema (as built by `teamproxy_server::remote::build_teamproxy_status`).
+fn remote_status_body() -> Value {
+    json!({
+        "pool": "claude",
+        "version": "2.0.18",
+        "manualAccount": null,
+        "byok": null,
+        "accounts": [
+            {
+                "n": 1, "name": "alpha", "tag": "max", "enabled": true, "active": true,
+                "priority": null, "order": 1, "rank": 1, "state": "ready", "usable": true,
+                "session": { "pct": 42, "resetsAt": null }, "fiveHourWindow": true,
+                "weekly": { "pct": 73, "resetsAt": null }, "stale": false, "errorReason": null
+            },
+            {
+                "n": 2, "name": "beta", "tag": "pro", "enabled": true, "active": false,
+                "priority": null, "order": 2, "rank": 2, "state": "error", "usable": false,
+                "session": null, "fiveHourWindow": null, "weekly": null, "stale": false,
+                "errorReason": "auth-revoked"
+            }
+        ]
+    })
+}
+
+/// A Claude config in remote client mode pointing at `url`, under a throwaway HOME.
+fn remote_client_env(url: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("teamclaude.json");
+    let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+    cfg.proxy.port = closed_port();
+    cfg.client = Some(RemoteClientConfig {
+        url: url.to_string(),
+        token: "remote-token-abc".to_string(),
+        extra: Default::default(),
+    });
+    save_config_atomic(&cfg_path, &cfg).unwrap();
+    (tmp, cfg_path)
+}
+
+fn run_in(home: &std::path::Path, cfg_path: &std::path::Path, args: &[&str]) -> std::process::Output {
+    Command::new(bin_path())
+        .args(args)
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("TEAMCLAUDE_CONFIG", cfg_path)
+        .env("TEAMPROXY_BYOK_CONFIG", home.join("teamproxy-byok.json"))
+        .env_remove("TEAMCLAUDE_PROVIDER")
+        .env_remove("TEAMCLAUDE_HUD")
+        .env_remove("TEAMCLAUDE_STATUSLINE_WRAPPED")
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap()
 }
 
 #[test]
@@ -178,6 +355,46 @@ fn cli_binary_json_commands_byok_auto_key_and_mismatch_guard() {
         .unwrap();
     assert!(uninst.status.success());
     assert!(!cfg_dir.join("teamclaude.json").exists());
+    // A non-default config dir does not own the machine's OS services: none were touched.
+    let uninst_json: Value = serde_json::from_slice(&uninst.stdout).unwrap();
+    for pool in ["claude", "codex", "cursor"] {
+        assert_eq!(
+            uninst_json["services"][pool]["action"], "skipped_not_owned",
+            "{pool}: {uninst_json}"
+        );
+    }
+}
+
+#[test]
+fn uninstall_of_non_default_config_never_touches_os_services() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_dir = tmp.path().join("cfg");
+    let bin_dir = tmp.path().join("bin");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::write(cfg_dir.join("teamgrok.json"), "{\"accounts\":[]}\n").unwrap();
+    let out = Command::new(bin_path())
+        .args([
+            "uninstall",
+            "--pools",
+            "grok,gateway",
+            "--bin-dir",
+            bin_dir.to_str().unwrap(),
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+            "--purge",
+            "--json",
+        ])
+        .env("HOME", tmp.path())
+        .env("TEAMPROXY_BYOK_CONFIG", tmp.path().join("teamproxy-byok.json"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let j: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(j["services"]["grok"]["action"], "skipped_not_owned", "{j}");
+    assert_eq!(j["services"]["gateway"]["action"], "skipped_not_owned", "{j}");
+    assert!(j["services"]["grok"].get("label").is_none(), "no service label was acted on: {j}");
+    // The config it was pointed at is still purged.
+    assert!(!cfg_dir.join("teamgrok.json").exists());
 }
 
 #[test]
@@ -638,4 +855,250 @@ fn cli_unified_shared_byok_status_rotate_auth_and_install() {
     let inst_disk2: Value =
         serde_json::from_str(&std::fs::read_to_string(&inst_shared_path).unwrap()).unwrap();
     assert_eq!(inst_disk2["apiKey"].as_str().unwrap(), inst_key1);
+}
+
+#[test]
+fn uninstall_purge_with_mistyped_pool_deletes_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_dir = tmp.path().join("cfg");
+    let bin_dir = tmp.path().join("bin");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    for f in ["teamclaude.json", "teamcodex.json", "teamagy.json"] {
+        std::fs::write(cfg_dir.join(f), "{\"accounts\":[]}\n").unwrap();
+    }
+    for pools in ["claude,cdex", "cdex", "--purge", ""] {
+        let mut args = vec!["uninstall", "--bin-dir", bin_dir.to_str().unwrap()];
+        args.extend(["--config-dir", cfg_dir.to_str().unwrap()]);
+        if pools.is_empty() {
+            args.push("--pools");
+            args.push("--purge");
+        } else {
+            args.extend(["--pools", pools, "--purge"]);
+        }
+        args.push("--json");
+        let out = Command::new(bin_path())
+            .args(&args)
+            .env("HOME", tmp.path())
+            .env("TEAMPROXY_BYOK_CONFIG", tmp.path().join("teamproxy-byok.json"))
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "pools={pools:?} must fail");
+        let j: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(j["ok"], false);
+        assert_eq!(j["error"], "usage");
+        for f in ["teamclaude.json", "teamcodex.json", "teamagy.json"] {
+            assert!(cfg_dir.join(f).exists(), "pools={pools:?} deleted {f}");
+        }
+    }
+}
+
+#[test]
+fn remote_client_status_accounts_and_statusline_use_remote_schema() {
+    let mock = MockServer::start(|method, path| match (method, path) {
+        ("GET", "/teamproxy/status") => (200, remote_status_body()),
+        ("POST", "/teamproxy/accounts/1/remove") => (200, json!({ "ok": true, "removed": "alpha" })),
+        ("POST", "/teamproxy/use/auto") => (403, json!({ "error": { "message": "forbidden" } })),
+        ("GET", "/teamproxy/ping") => (200, json!({ "pong": true })),
+        _ => (404, json!({ "error": "not_found" })),
+    });
+    let (home, cfg_path) = remote_client_env(&mock.url());
+    let home = home.path();
+
+    // 1. Text status: the error account shows `error`, not `limit`; gauges show real percentages.
+    let out = run_in(home, &cfg_path, &["status"]);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8_lossy(&out.stdout);
+    let beta = text.lines().find(|l| l.contains("beta")).expect("beta row");
+    assert!(beta.contains("error") && !beta.contains("limit"), "{beta}");
+    let alpha = text.lines().find(|l| l.contains("alpha")).expect("alpha row");
+    assert!(alpha.contains("42%") && alpha.contains("73%"), "{alpha}");
+
+    // 2. JSON status: `error` carries the server's errorReason.
+    let out = run_in(home, &cfg_path, &["status", "--json"]);
+    let j: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(j["currentAccount"], "alpha");
+    assert_eq!(j["accounts"][1]["error"], "auth-revoked");
+    assert_eq!(j["accounts"][0]["fiveHour"]["usedPct"], 42);
+
+    // 3. statusline reads the remote pool (cfg.client) instead of the local port.
+    let out = run_in(
+        home,
+        &cfg_path,
+        &["statusline", "--pool", "claude", "--config", cfg_path.to_str().unwrap(), "--no-color"],
+    );
+    assert!(out.status.success());
+    let line = String::from_utf8_lossy(&out.stdout);
+    assert!(line.contains("alpha") && line.contains("beta"), "{line}");
+    assert!(line.contains("error"), "{line}");
+
+    // 4. remove in remote mode posts to the remote account route.
+    let out = run_in(home, &cfg_path, &["remove", "alpha", "--json"]);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let j: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(j["applied"], "remote");
+    let seen = mock.seen();
+    let rm = seen
+        .iter()
+        .find(|r| r.path == "/teamproxy/accounts/1/remove")
+        .expect("remote remove call");
+    assert_eq!(rm.method, "POST");
+    assert!(rm.body.contains("alpha"));
+
+    // 5. Not-found in text mode fails with a message, not a JSON blob on stdout.
+    let out = run_in(home, &cfg_path, &["disable", "ghost"]);
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty(), "stdout: {}", String::from_utf8_lossy(&out.stdout));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("ghost"));
+
+    // 6. `use auto` answered 403 is a failure, never reported as success.
+    let out = run_in(home, &cfg_path, &["use", "auto", "--json"]);
+    assert!(!out.status.success());
+    let j: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(j["ok"], false);
+    assert!(j["message"].as_str().unwrap().contains("403"));
+
+    // 7. `api --header` is really sent, to the remote pool, with the remote token.
+    let out = run_in(
+        home,
+        &cfg_path,
+        &["api", "GET", "/teamproxy/ping", "--header", "X-Trace-Id: t-123"],
+    );
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let seen = mock.seen();
+    let ping = seen.iter().find(|r| r.path == "/teamproxy/ping").expect("ping");
+    assert!(ping.headers.iter().any(|(k, v)| k == "x-trace-id" && v == "t-123"));
+    assert!(ping.headers.iter().any(|(k, v)| k == "x-api-key" && v == "remote-token-abc"));
+}
+
+#[test]
+fn statusline_uses_port_from_server_state_file() {
+    let local_status = json!({
+        "currentAccount": "solo",
+        "switchThreshold": 0.99,
+        "accounts": [{
+            "name": "solo", "planType": "max", "enabled": true, "status": "active",
+            "usable": true, "inflight": 0, "order": 1,
+            "quota": { "unified5h": 0.25, "unified7d": 0.5 }
+        }]
+    });
+    let mock = MockServer::start(move |_, path| {
+        if path == "/teamclaude/status" {
+            (200, local_status.clone())
+        } else {
+            (404, json!({}))
+        }
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("teamclaude.json");
+    let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+    cfg.proxy.port = closed_port();
+    save_config_atomic(&cfg_path, &cfg).unwrap();
+    // The live server bound another port (`server --port`), recorded in `.server.json`.
+    write_server_state(
+        &cfg_path,
+        &ServerStateFile {
+            pid: std::process::id(),
+            port: mock.port,
+            provider: "anthropic".to_string(),
+            started_at: "2026-12-10T00:00:00Z".to_string(),
+            start_token: None,
+            lifecycle_id: None,
+            config_path: Some(cfg_path.to_string_lossy().to_string()),
+        },
+    )
+    .unwrap();
+    let out = run_in(
+        tmp.path(),
+        &cfg_path,
+        &["statusline", "--pool", "claude", "--config", cfg_path.to_str().unwrap(), "--no-color"],
+    );
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("solo") && text.contains("25%"), "{text}");
+}
+
+#[test]
+fn statusline_mcp_answers_even_inside_teamclaude_hud() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("teamcodex.json");
+    let mut cfg = TeamProxyConfig::create_default(PoolKind::Codex);
+    cfg.proxy.port = closed_port();
+    save_config_atomic(&cfg_path, &cfg).unwrap();
+    let mut child = Command::new(bin_path())
+        .args(["codex", "statusline", "--mcp", "--config", cfg_path.to_str().unwrap()])
+        .env("HOME", tmp.path())
+        .env("TEAMCLAUDE_HUD", "1")
+        .env("TEAMCLAUDE_STATUSLINE_WRAPPED", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(stdin, r#"{{"jsonrpc":"2.0","id":1,"method":"initialize"}}"#).unwrap();
+    } // stdin closed → server loop ends
+    let out = child.wait_with_output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    let first = text.lines().next().unwrap_or("");
+    let reply: Value = serde_json::from_str(first).unwrap_or(Value::Null);
+    assert_eq!(reply["id"], 1, "stdout: {text}");
+    assert_eq!(reply["result"]["protocolVersion"], "2025-06-18");
+}
+
+#[test]
+fn daemon_server_honours_port_override_and_reports_early_exit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("teamclaude.json");
+    let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+    cfg.proxy.port = closed_port();
+    cfg.proxy.allow_no_accounts = Some(true);
+    // Never reach a real upstream.
+    cfg.upstream = Some(format!("http://127.0.0.1:{}", closed_port()));
+    save_config_atomic(&cfg_path, &cfg).unwrap();
+    let cfg_s = cfg_path.to_str().unwrap();
+
+    // 1. `--port` reaches the daemon child: it binds the override, not the config port.
+    let want = closed_port();
+    let want_s = want.to_string();
+    let out = run_in(tmp.path(), &cfg_path, &["server", "--daemon", "--port", &want_s, "--config", cfg_s]);
+    let started = out.status.success();
+    let state = teamproxy_core::config::read_server_state(&cfg_path);
+    // Always stop what was started before asserting.
+    let stop = run_in(tmp.path(), &cfg_path, &["stop", "--json", "--config", cfg_s]);
+    assert!(started, "stdout: {} stderr: {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let state = state.expect("daemon wrote .server.json");
+    assert_eq!(state.port, want, "daemon must bind --port");
+    assert!(stop.status.success(), "stop stderr: {}", String::from_utf8_lossy(&stop.stderr));
+    let sj: Value = serde_json::from_slice(&stop.stdout).unwrap();
+    assert_eq!(sj["stopped"], true, "{sj}");
+    assert_eq!(sj["pid"], state.pid);
+
+    // 2. A child that cannot bind exits at once: reported as such, not a 6-second timeout.
+    let busy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let busy_port = busy.local_addr().unwrap().port().to_string();
+    let t0 = std::time::Instant::now();
+    let out = run_in(tmp.path(), &cfg_path, &["server", "--daemon", "--port", &busy_port, "--config", cfg_s]);
+    drop(busy);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("바로 종료"), "stderr: {err}");
+    assert!(t0.elapsed() < Duration::from_secs(6), "took {:?}", t0.elapsed());
+}
+
+#[test]
+fn run_passthrough_never_leaks_teamproxy_flags_into_pool_cli() {
+    use teamproxy_cli::commands::build_pool_cli_args;
+    let args: Vec<String> = ["--config", "/x/teamclaude.json", "--", "--config", "mine", "-p", "hi"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let built = build_pool_cli_args(PoolKind::Anthropic, &args, false).unwrap();
+    assert_eq!(
+        built,
+        vec!["--dangerously-skip-permissions", "--config", "mine", "-p", "hi"]
+    );
+    // `teamclaude -- --config x` keeps the `--` for `run`, so `--config` is the CLI's.
+    let inv = resolve_multicall(&["teamclaude".to_string(), "--".to_string(), "--config".to_string(), "x".to_string()]);
+    assert_eq!(inv.args, vec!["--", "--config", "x"]);
 }

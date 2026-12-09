@@ -57,19 +57,23 @@ pub struct AddAccountModalState {
     pub gateway_model: String,
     pub flow: LoginFlowState,
     pub is_reauth: bool,
+    /// Identity of the current modal attempt (open, login start, submit). Results carrying an
+    /// older value belong to a closed/replaced modal and are ignored.
+    pub seq: u64,
 }
 
+/// Default gateway preset a new Gateway modal starts with.
+pub const DEFAULT_GATEWAY_PRESET: GatewayPreset = GatewayPreset::OpenRouter;
+
 impl AddAccountModalState {
-    pub fn new(pool: PoolKind, suggested_name: String) -> Self {
-        let default_preset = GatewayPreset::OpenRouter;
+    /// `suggested_name` is the first unused name for the pool (for Gateway: for the default
+    /// preset, see [`DEFAULT_GATEWAY_PRESET`]).
+    pub fn new(pool: PoolKind, suggested_name: String, seq: u64) -> Self {
+        let default_preset = DEFAULT_GATEWAY_PRESET;
         Self {
             pool,
             tab: AddAccountTab::Browser,
-            account_name: if pool == PoolKind::Gateway {
-                "openrouter-1".to_string()
-            } else {
-                suggested_name
-            },
+            account_name: suggested_name,
             device_auth: false,
             import_file: String::new(),
             api_key: String::new(),
@@ -80,11 +84,12 @@ impl AddAccountModalState {
             gateway_model: String::new(),
             flow: LoginFlowState::Idle,
             is_reauth: false,
+            seq,
         }
     }
 
-    pub fn for_reauth(pool: PoolKind, existing_name: String) -> Self {
-        let default_preset = GatewayPreset::OpenRouter;
+    pub fn for_reauth(pool: PoolKind, existing_name: String, seq: u64) -> Self {
+        let default_preset = DEFAULT_GATEWAY_PRESET;
         Self {
             pool,
             tab: AddAccountTab::Browser,
@@ -99,7 +104,19 @@ impl AddAccountModalState {
             gateway_model: String::new(),
             flow: LoginFlowState::Idle,
             is_reauth: true,
+            seq,
         }
+    }
+
+    /// The ③ API-key tab exists only for adding a new Claude account: other pools have no
+    /// API-key accounts, and a re-authentication must replace an OAuth credential.
+    pub fn api_key_tab_available(&self) -> bool {
+        self.pool == PoolKind::Anthropic && !self.is_reauth
+    }
+
+    /// Re-authentication target (the locked account name), if this modal is a reauth.
+    pub fn reauth_target(&self) -> Option<String> {
+        self.is_reauth.then(|| self.account_name.clone())
     }
 }
 
@@ -133,7 +150,12 @@ pub struct Toast {
 pub enum Message {
     // Lifecycle & polling & tray
     TickRefresh,
-    SnapshotLoaded(Box<DashboardSnapshot>),
+    /// Full 6-pool snapshot; `seq` orders it against other fetches so a slow, older response
+    /// never overwrites newer data.
+    SnapshotLoaded {
+        seq: u64,
+        snap: Box<DashboardSnapshot>,
+    },
     SelectedPoolLoaded {
         seq: u64,
         overview: Box<PoolOverview>,
@@ -187,13 +209,15 @@ pub enum Message {
     AddModalManualCodeChanged(String),
     StartBrowserLogin,
     SubmitManualAuthCode,
-    LoginEvent(LoginStreamEvent),
+    /// Login/import/API-key/gateway progress for the modal attempt `seq` (see
+    /// [`AddAccountModalState::seq`]).
+    LoginEvent(u64, LoginStreamEvent),
     SubmitImportAccount,
     SubmitApiKeyAccount,
 
     // BYOK controls
     ByokEnableAuto,
-    ByokEnableFinished(Result<ByokActionOutcome, String>),
+    ByokEnableFinished(PoolKind, Result<ByokActionOutcome, String>),
     ByokDisable,
     RequestByokRotate,
     ToggleShowByokKey,
@@ -236,8 +260,16 @@ pub struct AppState {
     pub overviews: Vec<PoolOverview>,
     pub detail: PoolDetailSnapshot,
     pub detail_cache: HashMap<PoolKind, PoolDetailSnapshot>,
+    /// Monotonic id of the most recently issued snapshot fetch (fast or full).
     pub selected_seq: u64,
+    /// Per pool: fetch id of the data currently shown (overview + detail/cache). Older
+    /// responses for that pool are dropped.
+    pub pool_data_seq: HashMap<PoolKind, u64>,
+    /// Fetch id that last set `shared_byok` (snapshots issued before an action are ignored).
+    pub shared_byok_seq: u64,
     pub refresh_in_flight: bool,
+    /// Fetch id of the periodic refresh currently in flight.
+    pub refresh_seq: u64,
     pub install: InstallViewState,
     pub busy_action: Option<String>,
     pub toast: Option<Toast>,
@@ -245,6 +277,9 @@ pub struct AppState {
     pub shared_byok: SharedByokViewState,
     pub show_shared_byok_key: bool,
     pub shared_auth_user_input: String,
+    /// The user is editing the Basic Auth username; periodic snapshots must not overwrite it
+    /// (not even when the field was cleared to retype it).
+    pub shared_auth_user_dirty: bool,
     pub shared_auth_pass_input: String,
     pub show_remote_token: bool,
     pub remote_client_url_input: String,
@@ -258,6 +293,11 @@ pub struct AppState {
     pub tray_initialized: bool,
     pub instance_guard: Option<Arc<teamproxy_platform::SingleInstanceGuard>>,
     pub add_modal: Option<AddAccountModalState>,
+    /// Last issued modal attempt id (see [`AddAccountModalState::seq`]).
+    pub modal_seq: u64,
+    /// `busy_action` was set by an add-account modal submission (so only that modal's close or
+    /// result may clear it, never another running action's indicator).
+    pub modal_busy_owned: bool,
     pub confirm_modal: Option<ConfirmAction>,
     pub active_login_handle: Option<TaskHandle>,
     pub manual_code_tx: Option<Arc<Mutex<Option<oneshot::Sender<String>>>>>,
@@ -286,7 +326,10 @@ impl AppState {
             detail: PoolDetailSnapshot::empty(selected_pool),
             detail_cache: HashMap::new(),
             selected_seq: 0,
+            pool_data_seq: HashMap::new(),
+            shared_byok_seq: 0,
             refresh_in_flight: false,
+            refresh_seq: 0,
             install: InstallViewState::default(),
             busy_action: None,
             toast: None,
@@ -294,6 +337,7 @@ impl AppState {
             shared_byok: SharedByokViewState::default(),
             show_shared_byok_key: false,
             shared_auth_user_input: String::new(),
+            shared_auth_user_dirty: false,
             shared_auth_pass_input: String::new(),
             show_remote_token: false,
             remote_client_url_input: String::new(),
@@ -307,6 +351,8 @@ impl AppState {
             tray_initialized: false,
             instance_guard: None,
             add_modal: None,
+            modal_seq: 0,
+            modal_busy_owned: false,
             confirm_modal: None,
             active_login_handle: None,
             manual_code_tx: None,
@@ -320,30 +366,18 @@ impl AppState {
     ) -> (Self, Task<Message>) {
         let mut state = Self::initial();
         let prefs = backend::load_gui_preferences();
-        state.always_on = prefs.always_on || start_minimized;
+        // The OS autostart registration (synced into `prefs`) is the truth for Always-On.
+        state.always_on = prefs.always_on;
         state.start_minimized = start_minimized;
         state.instance_guard = instance_guard;
         let pool = state.selected_pool;
         state.detail = backend::build_instant_offline_detail(pool);
         state.shared_byok = backend::load_shared_byok_view_state();
-        if state.shared_auth_user_input.is_empty() && !state.shared_byok.username.is_empty() {
-            state.shared_auth_user_input = state.shared_byok.username.clone();
-        }
-        state.selected_seq = 1;
-        state.refresh_in_flight = true;
-        let seq = state.selected_seq;
+        state.sync_shared_auth_user_input();
         // Fast-path selected pool arrives in ~2–45ms; full 6-pool overview & OS install status
         // run independently in parallel without blocking the active dashboard view.
-        let fast_task = Task::perform(backend::fetch_selected_pool_snapshot(pool), move |(ov, det)| {
-            Message::SelectedPoolLoaded {
-                seq,
-                overview: Box::new(ov),
-                detail: Box::new(det),
-            }
-        });
-        let fetch_task = Task::perform(backend::fetch_dashboard_snapshot(pool), |s| {
-            Message::SnapshotLoaded(Box::new(s))
-        });
+        let fast_task = state.fast_snapshot_task();
+        let fetch_task = state.periodic_snapshot_task();
         let install_task = Task::perform(backend::fetch_install_status(), |inst| {
             Message::InstallStatusLoaded(Box::new(inst))
         });
@@ -368,17 +402,120 @@ impl AppState {
         });
     }
 
-    pub fn apply_snapshot(&mut self, snap: DashboardSnapshot) {
-        self.refresh_in_flight = false;
-        self.overviews = snap.overviews;
-        self.detail_cache
-            .insert(snap.detail.pool, snap.detail.clone());
-        if snap.detail.pool == self.selected_pool {
-            self.detail = snap.detail;
-        }
-        self.shared_byok = snap.shared_byok;
-        if self.shared_auth_user_input.is_empty() && !self.shared_byok.username.is_empty() {
+    /// Next snapshot fetch id (shared by fast and full fetches so their results are comparable).
+    fn next_fetch_seq(&mut self) -> u64 {
+        self.selected_seq = self.selected_seq.saturating_add(1);
+        self.selected_seq
+    }
+
+    fn pool_seq(&self, pool: PoolKind) -> u64 {
+        self.pool_data_seq.get(&pool).copied().unwrap_or(0)
+    }
+
+    /// Fast path: only the selected pool (2–45ms).
+    fn fast_snapshot_task(&mut self) -> Task<Message> {
+        let pool = self.selected_pool;
+        let seq = self.next_fetch_seq();
+        Task::perform(backend::fetch_selected_pool_snapshot(pool), move |(ov, det)| {
+            Message::SelectedPoolLoaded {
+                seq,
+                overview: Box::new(ov),
+                detail: Box::new(det),
+            }
+        })
+    }
+
+    /// Full 6-pool snapshot (after actions; does not touch the periodic-refresh guard).
+    fn full_snapshot_task(&mut self) -> Task<Message> {
+        let pool = self.selected_pool;
+        let seq = self.next_fetch_seq();
+        Task::perform(backend::fetch_dashboard_snapshot(pool), move |s| {
+            Message::SnapshotLoaded {
+                seq,
+                snap: Box::new(s),
+            }
+        })
+    }
+
+    /// Full snapshot that owns the periodic-refresh slot (at most one in flight).
+    fn periodic_snapshot_task(&mut self) -> Task<Message> {
+        let task = self.full_snapshot_task();
+        self.refresh_in_flight = true;
+        self.refresh_seq = self.selected_seq;
+        task
+    }
+
+    /// Keep the Basic Auth username field in step with the saved value unless the user is
+    /// editing it.
+    fn sync_shared_auth_user_input(&mut self) {
+        if !self.shared_auth_user_dirty {
             self.shared_auth_user_input = self.shared_byok.username.clone();
+        }
+    }
+
+    pub fn is_remote_client(&self) -> bool {
+        self.detail
+            .remote
+            .client_url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty())
+    }
+
+    fn bump_modal_seq(&mut self) -> u64 {
+        self.modal_seq = self.modal_seq.saturating_add(1);
+        self.modal_seq
+    }
+
+    fn set_modal_busy(&mut self, label: &str) {
+        self.busy_action = Some(label.to_string());
+        self.modal_busy_owned = true;
+    }
+
+    fn release_modal_busy(&mut self) {
+        if self.modal_busy_owned {
+            self.busy_action = None;
+            self.modal_busy_owned = false;
+        }
+    }
+
+    /// Close the add-account modal: stop its login task and invalidate every result still in
+    /// flight for it (those carry an older modal seq).
+    fn close_add_modal(&mut self) {
+        self.cancel_active_login();
+        self.add_modal = None;
+        self.bump_modal_seq();
+        self.release_modal_busy();
+    }
+
+    pub fn apply_snapshot(&mut self, seq: u64, snap: DashboardSnapshot) {
+        if self.refresh_in_flight && seq == self.refresh_seq {
+            self.refresh_in_flight = false;
+        }
+        let detail_fresh = seq > self.pool_seq(snap.detail.pool);
+        let mut fresh_pools = Vec::new();
+        for ov in snap.overviews {
+            if seq > self.pool_seq(ov.pool) {
+                fresh_pools.push(ov.pool);
+                if let Some(slot) = self.overviews.iter_mut().find(|o| o.pool == ov.pool) {
+                    *slot = ov;
+                }
+            }
+        }
+        if detail_fresh {
+            let detail = snap.detail;
+            if detail.pool == self.selected_pool {
+                self.detail = detail.clone();
+            }
+            fresh_pools.push(detail.pool);
+            self.detail_cache.insert(detail.pool, detail);
+        }
+        for pool in fresh_pools {
+            self.pool_data_seq.insert(pool, seq);
+        }
+        if seq > self.shared_byok_seq {
+            self.shared_byok_seq = seq;
+            self.shared_byok = snap.shared_byok;
+            self.sync_shared_auth_user_input();
         }
         if let Some(install) = snap.install {
             self.install = install;
@@ -396,13 +533,18 @@ impl AppState {
         overview: PoolOverview,
         detail: PoolDetailSnapshot,
     ) {
+        let pool = detail.pool;
+        if seq <= self.pool_seq(pool) {
+            return;
+        }
+        self.pool_data_seq.insert(pool, seq);
         if let Some(slot) = self.overviews.iter_mut().find(|o| o.pool == overview.pool) {
             *slot = overview;
         }
-        self.detail_cache.insert(detail.pool, detail.clone());
-        if seq == self.selected_seq && detail.pool == self.selected_pool {
-            self.detail = detail;
+        if pool == self.selected_pool {
+            self.detail = detail.clone();
         }
+        self.detail_cache.insert(pool, detail);
     }
 
     pub fn cancel_active_login(&mut self) {
@@ -443,7 +585,12 @@ impl AppState {
         }
     }
 
-    pub fn apply_login_event(&mut self, ev: LoginStreamEvent) -> bool {
+    pub fn apply_login_event(&mut self, seq: u64, ev: LoginStreamEvent) -> bool {
+        // A result for a modal that was closed or replaced (or an earlier attempt in it) is
+        // stale: it must neither reopen/close the current modal nor clear another busy state.
+        if self.add_modal.as_ref().map(|m| m.seq) != Some(seq) {
+            return false;
+        }
         let mut need_refresh = false;
         match ev {
             LoginStreamEvent::AuthUrl {
@@ -487,14 +634,15 @@ impl AppState {
                 self.active_login_handle = None;
                 self.manual_code_tx = None;
                 self.add_modal = None;
-                self.busy_action = None;
+                self.bump_modal_seq();
+                self.release_modal_busy();
                 self.push_toast(ok_msg, false);
                 need_refresh = true;
             }
             LoginStreamEvent::Finished(Err(err_msg)) => {
                 self.active_login_handle = None;
                 self.manual_code_tx = None;
-                self.busy_action = None;
+                self.release_modal_busy();
                 if let Some(ref mut modal) = self.add_modal {
                     modal.flow = LoginFlowState::Error(err_msg.clone());
                 }
@@ -522,21 +670,24 @@ impl AppState {
                 }
                 if self.start_minimized {
                     self.start_minimized = false;
-                    self.window_hidden = true;
-                    tasks.push(window::set_mode(id, window::Mode::Hidden));
+                    // Starting hidden is only safe when a tray icon exists to bring it back.
+                    if window_can_hide(self.tray.is_some()) {
+                        self.window_hidden = true;
+                        tasks.push(window::set_mode(id, window::Mode::Hidden));
+                    }
                 }
                 Task::batch(tasks)
             }
             Message::WindowCloseRequested(id) => {
                 self.window_id = Some(id);
-                // Always stay resident in the system tray on close (like Suya Apps),
-                // exiting only on explicit Quit or headless environments without a tray.
-                let headless_no_tray = self.tray_initialized && self.tray.is_none();
-                if headless_no_tray && !self.always_on {
-                    iced::exit()
-                } else {
+                // Stay resident in the system tray on close (like Suya Apps). Without a tray
+                // icon (not created yet, or unavailable) a hidden window could never be restored,
+                // so closing exits — regardless of Always-On or `--minimized`.
+                if window_can_hide(self.tray.is_some()) {
                     self.window_hidden = true;
                     window::set_mode(id, window::Mode::Hidden)
+                } else {
+                    iced::exit()
                 }
             }
             Message::TrayEvent(cmd) => match cmd {
@@ -556,22 +707,9 @@ impl AppState {
                             None => Task::none(),
                         })
                     };
-                    let pool = self.selected_pool;
-                    self.selected_seq = self.selected_seq.saturating_add(1);
-                    let seq = self.selected_seq;
-                    let fast_task = Task::perform(
-                        backend::fetch_selected_pool_snapshot(pool),
-                        move |(ov, det)| Message::SelectedPoolLoaded {
-                            seq,
-                            overview: Box::new(ov),
-                            detail: Box::new(det),
-                        },
-                    );
+                    let fast_task = self.fast_snapshot_task();
                     let full_task = if !self.refresh_in_flight {
-                        self.refresh_in_flight = true;
-                        Task::perform(backend::fetch_dashboard_snapshot(pool), |s| {
-                            Message::SnapshotLoaded(Box::new(s))
-                        })
+                        self.periodic_snapshot_task()
                     } else {
                         Task::none()
                     };
@@ -610,22 +748,18 @@ impl AppState {
                         self.push_toast(err, true);
                     }
                 }
-                let pool = self.selected_pool;
-                Task::perform(backend::fetch_dashboard_snapshot(pool), |s| {
-                    Message::SnapshotLoaded(Box::new(s))
-                })
+                self.full_snapshot_task()
             }
             Message::SelectGatewayPreset(preset) => {
+                let accounts = &self.detail.accounts;
                 if let Some(ref mut modal) = self.add_modal {
                     modal.gateway_preset = preset;
                     modal.gateway_url = preset.default_base_url().to_string();
-                    if modal.account_name.is_empty()
-                        || modal.account_name.starts_with("openrouter-")
-                        || modal.account_name.starts_with("opengateway-")
-                        || modal.account_name.starts_with("custom-")
-                        || modal.account_name.starts_with("gateway-")
-                    {
-                        modal.account_name = format!("{}-1", preset.id());
+                    // Replace only an auto-suggested name, with the first unused one for the
+                    // new preset (`openrouter-2` when `openrouter-1` exists).
+                    if is_auto_gateway_name(&modal.account_name) {
+                        modal.account_name =
+                            backend::suggest_account_name_with_prefix(preset.id(), accounts);
                     }
                 }
                 Task::none()
@@ -643,32 +777,30 @@ impl AppState {
                 Task::none()
             }
             Message::SubmitGatewayAccount => {
-                let Some(ref modal) = self.add_modal else {
+                let seq = self.bump_modal_seq();
+                let Some(ref mut modal) = self.add_modal else {
                     return Task::none();
                 };
+                modal.seq = seq;
                 let preset = modal.gateway_preset;
                 let name = modal.account_name.clone();
                 let api_key = modal.api_key.clone();
                 let url = modal.gateway_url.clone();
                 let model = modal.gateway_model.clone();
-                self.busy_action = Some("게이트웨이 키 추가 중...".to_string());
+                self.set_modal_busy("게이트웨이 키 추가 중...");
                 Task::perform(
                     backend::add_gateway_account(preset, name, api_key, url, model),
-                    |res| Message::LoginEvent(LoginStreamEvent::Finished(res)),
+                    move |res| Message::LoginEvent(seq, LoginStreamEvent::Finished(res)),
                 )
             }
             Message::TickRefresh => {
                 if self.window_hidden || self.refresh_in_flight {
                     return Task::none();
                 }
-                self.refresh_in_flight = true;
-                let pool = self.selected_pool;
-                Task::perform(backend::fetch_dashboard_snapshot(pool), |s| {
-                    Message::SnapshotLoaded(Box::new(s))
-                })
+                self.periodic_snapshot_task()
             }
-            Message::SnapshotLoaded(snap) => {
-                self.apply_snapshot(*snap);
+            Message::SnapshotLoaded { seq, snap } => {
+                self.apply_snapshot(seq, *snap);
                 Task::none()
             }
             Message::SelectedPoolLoaded {
@@ -688,6 +820,9 @@ impl AppState {
                     self.selected_pool = pool;
                     self.show_byok_key = false;
                     self.show_remote_token = false;
+                    // Remote URL/token typed for one pool must never be submitted for another.
+                    self.remote_client_url_input.clear();
+                    self.remote_client_token_input.clear();
                     // Never wipe to an empty screen: show cached snapshot (0ms) or instant offline preview.
                     self.detail = self
                         .detail_cache
@@ -695,15 +830,7 @@ impl AppState {
                         .cloned()
                         .unwrap_or_else(|| backend::build_instant_offline_detail(pool));
                 }
-                self.selected_seq = self.selected_seq.saturating_add(1);
-                let seq = self.selected_seq;
-                Task::perform(backend::fetch_selected_pool_snapshot(pool), move |(ov, det)| {
-                    Message::SelectedPoolLoaded {
-                        seq,
-                        overview: Box::new(ov),
-                        detail: Box::new(det),
-                    }
-                })
+                self.fast_snapshot_task()
             }
             Message::SelectNav(tab) => {
                 self.nav_tab = tab;
@@ -762,19 +889,24 @@ impl AppState {
             }
             Message::MovePriorityUp(n, name) => {
                 let pool = self.selected_pool;
-                let target = compute_move_priority(&self.detail.accounts, &name, true);
+                // `None`: nothing to move (already #1 or unknown) — never send "auto" by accident.
+                let Some(target) = compute_move_priority(&self.detail.accounts, &name, true) else {
+                    return Task::none();
+                };
                 self.busy_action = Some(format!("계정 \"{name}\" 우선순위 올리는 중..."));
                 Task::perform(
-                    backend::account_set_priority(pool, n, name, target),
+                    backend::account_set_priority(pool, n, name, Some(target)),
                     Message::ActionFinished,
                 )
             }
             Message::MovePriorityDown(n, name) => {
                 let pool = self.selected_pool;
-                let target = compute_move_priority(&self.detail.accounts, &name, false);
+                let Some(target) = compute_move_priority(&self.detail.accounts, &name, false) else {
+                    return Task::none();
+                };
                 self.busy_action = Some(format!("계정 \"{name}\" 우선순위 내리는 중..."));
                 Task::perform(
-                    backend::account_set_priority(pool, n, name, target),
+                    backend::account_set_priority(pool, n, name, Some(target)),
                     Message::ActionFinished,
                 )
             }
@@ -795,25 +927,57 @@ impl AppState {
                 Task::none()
             }
             Message::OpenReauthModal(name) => {
-                self.cancel_active_login();
-                self.add_modal = Some(AddAccountModalState::for_reauth(self.selected_pool, name));
+                if self.is_remote_client() {
+                    self.push_toast(
+                        "원격 풀에 연결된 동안에는 이 PC에서 계정을 재인증할 수 없습니다 (원격 서버에서 진행하세요).",
+                        true,
+                    );
+                    return Task::none();
+                }
+                let reauthable = self
+                    .detail
+                    .accounts
+                    .iter()
+                    .any(|a| a.name == name && a.can_reauth);
+                if !reauthable {
+                    self.push_toast(format!("계정 \"{name}\"은 재인증할 수 없습니다."), true);
+                    return Task::none();
+                }
+                self.close_add_modal();
+                let seq = self.bump_modal_seq();
+                self.add_modal = Some(AddAccountModalState::for_reauth(self.selected_pool, name, seq));
                 Task::none()
             }
             Message::OpenAddAccountModal => {
-                self.cancel_active_login();
-                let suggested =
-                    backend::suggest_next_account_name(self.selected_pool, &self.detail.accounts);
-                self.add_modal = Some(AddAccountModalState::new(self.selected_pool, suggested));
+                if self.is_remote_client() {
+                    self.push_toast(
+                        "원격 풀에 연결된 동안에는 이 PC에 계정을 추가할 수 없습니다 (원격 서버에서 추가하거나 연결을 해제하세요).",
+                        true,
+                    );
+                    return Task::none();
+                }
+                self.close_add_modal();
+                let suggested = if self.selected_pool == PoolKind::Gateway {
+                    backend::suggest_account_name_with_prefix(
+                        DEFAULT_GATEWAY_PRESET.id(),
+                        &self.detail.accounts,
+                    )
+                } else {
+                    backend::suggest_next_account_name(self.selected_pool, &self.detail.accounts)
+                };
+                let seq = self.bump_modal_seq();
+                self.add_modal = Some(AddAccountModalState::new(self.selected_pool, suggested, seq));
                 Task::none()
             }
             Message::CloseAddAccountModal => {
-                self.cancel_active_login();
-                self.add_modal = None;
-                self.busy_action = None;
+                self.close_add_modal();
                 Task::none()
             }
             Message::SetAddAccountTab(tab) => {
                 if let Some(ref mut modal) = self.add_modal {
+                    if tab == AddAccountTab::ApiKey && !modal.api_key_tab_available() {
+                        return Task::none();
+                    }
                     modal.tab = tab;
                     if matches!(modal.flow, LoginFlowState::Error(_)) {
                         modal.flow = LoginFlowState::Idle;
@@ -823,7 +987,10 @@ impl AppState {
             }
             Message::AddModalNameChanged(val) => {
                 if let Some(ref mut modal) = self.add_modal {
-                    modal.account_name = val;
+                    // A reauth is bound to its target account; its name is locked.
+                    if !modal.is_reauth {
+                        modal.account_name = val;
+                    }
                 }
                 Task::none()
             }
@@ -859,11 +1026,14 @@ impl AppState {
             }
             Message::StartBrowserLogin => {
                 self.cancel_active_login();
+                let seq = self.bump_modal_seq();
                 let Some(ref mut modal) = self.add_modal else {
                     return Task::none();
                 };
+                modal.seq = seq;
                 let pool = modal.pool;
                 let preferred_name = Some(modal.account_name.clone());
+                let reauth_target = modal.reauth_target();
                 let device_auth = modal.device_auth;
                 modal.flow = LoginFlowState::Waiting {
                     auth_url: None,
@@ -873,8 +1043,15 @@ impl AppState {
                 };
                 let (tx, rx) = oneshot::channel::<String>();
                 self.manual_code_tx = Some(Arc::new(Mutex::new(Some(tx))));
-                let stream = backend::start_browser_login_stream(pool, preferred_name, device_auth, rx);
-                let (task, handle) = Task::run(stream, Message::LoginEvent).abortable();
+                let stream = backend::start_browser_login_stream(
+                    pool,
+                    preferred_name,
+                    device_auth,
+                    reauth_target,
+                    rx,
+                );
+                let (task, handle) =
+                    Task::run(stream, move |ev| Message::LoginEvent(seq, ev)).abortable();
                 self.active_login_handle = Some(handle);
                 task
             }
@@ -884,56 +1061,76 @@ impl AppState {
                 }
                 Task::none()
             }
-            Message::LoginEvent(ev) => {
-                if self.apply_login_event(ev) {
-                    let pool = self.selected_pool;
-                    Task::perform(backend::fetch_dashboard_snapshot(pool), |s| {
-                Message::SnapshotLoaded(Box::new(s))
-            })
+            Message::LoginEvent(seq, ev) => {
+                if self.apply_login_event(seq, ev) {
+                    self.full_snapshot_task()
                 } else {
                     Task::none()
                 }
             }
             Message::SubmitImportAccount => {
-                let Some(ref modal) = self.add_modal else {
+                let seq = self.bump_modal_seq();
+                let Some(ref mut modal) = self.add_modal else {
                     return Task::none();
                 };
+                modal.seq = seq;
                 let pool = modal.pool;
                 let name = Some(modal.account_name.clone());
                 let file = Some(modal.import_file.clone());
-                self.busy_action = Some("기존 CLI 로그인 가져오는 중...".to_string());
+                let reauth_target = modal.reauth_target();
+                self.set_modal_busy("기존 CLI 로그인 가져오는 중...");
                 Task::perform(
-                    backend::import_existing_cli_account(pool, name, file),
-                    |res| Message::LoginEvent(LoginStreamEvent::Finished(res)),
+                    backend::import_existing_cli_account(pool, name, file, reauth_target),
+                    move |res| Message::LoginEvent(seq, LoginStreamEvent::Finished(res)),
                 )
             }
             Message::SubmitApiKeyAccount => {
-                let Some(ref modal) = self.add_modal else {
+                let seq = self.bump_modal_seq();
+                let Some(ref mut modal) = self.add_modal else {
                     return Task::none();
                 };
+                if !modal.api_key_tab_available() {
+                    return Task::none();
+                }
+                modal.seq = seq;
                 let pool = modal.pool;
                 let name = modal.account_name.clone();
                 let api_key = modal.api_key.clone();
-                self.busy_action = Some("API 키 계정 추가 중...".to_string());
+                self.set_modal_busy("API 키 계정 추가 중...");
                 Task::perform(
                     backend::add_api_key_account(pool, name, api_key),
-                    |res| Message::LoginEvent(LoginStreamEvent::Finished(res)),
+                    move |res| Message::LoginEvent(seq, LoginStreamEvent::Finished(res)),
                 )
             }
             Message::ByokEnableAuto => {
                 let pool = self.selected_pool;
                 self.busy_action = Some("BYOK 켜고 고정키 준비 중...".to_string());
-                Task::perform(backend::byok_enable_auto(pool), Message::ByokEnableFinished)
+                Task::perform(backend::byok_enable_auto(pool), move |res| {
+                    Message::ByokEnableFinished(pool, res)
+                })
             }
-            Message::ByokEnableFinished(res) => {
+            Message::ByokEnableFinished(pool, res) => {
                 self.busy_action = None;
                 match res {
                     Ok(out) => {
-                        self.detail.byok.enabled = out.enabled;
-                        self.detail.byok.has_key = !out.api_key.is_empty();
-                        self.detail.byok.api_key = out.api_key;
-                        self.detail.byok.base_url = out.base_url;
-                        if out.generated {
+                        // Apply to the pool the action ran for; the user may have switched pools.
+                        let target = if self.detail.pool == pool {
+                            Some(&mut self.detail)
+                        } else {
+                            self.detail_cache.get_mut(&pool)
+                        };
+                        if let Some(detail) = target {
+                            detail.byok.enabled = out.enabled;
+                            detail.byok.has_key = !out.api_key.is_empty();
+                            detail.byok.api_key = out.api_key;
+                            detail.byok.base_url = out.base_url;
+                        }
+                        if self.detail.pool == pool {
+                            self.detail_cache.insert(pool, self.detail.clone());
+                        }
+                        // Snapshots issued before this action carry the old BYOK state.
+                        self.pool_data_seq.insert(pool, self.selected_seq);
+                        if out.generated && self.selected_pool == pool {
                             self.show_byok_key = true;
                         }
                         self.push_toast(out.message, false);
@@ -942,10 +1139,7 @@ impl AppState {
                         self.push_toast(err, true);
                     }
                 }
-                let pool = self.selected_pool;
-                Task::perform(backend::fetch_dashboard_snapshot(pool), |s| {
-                Message::SnapshotLoaded(Box::new(s))
-            })
+                self.full_snapshot_task()
             }
             Message::ByokDisable => {
                 let pool = self.selected_pool;
@@ -980,6 +1174,7 @@ impl AppState {
             }
             Message::SharedByokUserChanged(val) => {
                 self.shared_auth_user_input = val;
+                self.shared_auth_user_dirty = true;
                 Task::none()
             }
             Message::SharedByokPasswordChanged(val) => {
@@ -1011,11 +1206,15 @@ impl AppState {
                 match res {
                     Ok(shared) => {
                         self.shared_byok = shared;
+                        // Snapshots issued before this action carry the old shared config.
+                        self.shared_byok_seq = self.selected_seq;
                         self.shared_auth_pass_input.clear();
                         if self.shared_byok.basic_auth_enabled {
                             self.shared_auth_user_input = self.shared_byok.username.clone();
+                            self.shared_auth_user_dirty = false;
                         } else if !ok_msg.contains("재발급") {
                             self.shared_auth_user_input.clear();
+                            self.shared_auth_user_dirty = false;
                         }
                         self.push_toast(ok_msg, false);
                     }
@@ -1023,10 +1222,7 @@ impl AppState {
                         self.push_toast(err, true);
                     }
                 }
-                let pool = self.selected_pool;
-                Task::perform(backend::fetch_dashboard_snapshot(pool), |s| {
-                    Message::SnapshotLoaded(Box::new(s))
-                })
+                self.full_snapshot_task()
             }
             Message::ToggleRemoteEnabled(enable) => {
                 let pool = self.selected_pool;
@@ -1158,20 +1354,8 @@ impl AppState {
                         self.push_toast(err, true);
                     }
                 }
-                let pool = self.selected_pool;
-                self.selected_seq = self.selected_seq.saturating_add(1);
-                let seq = self.selected_seq;
-                let fast_task = Task::perform(
-                    backend::fetch_selected_pool_snapshot(pool),
-                    move |(ov, det)| Message::SelectedPoolLoaded {
-                        seq,
-                        overview: Box::new(ov),
-                        detail: Box::new(det),
-                    },
-                );
-                let full_task = Task::perform(backend::fetch_dashboard_snapshot(pool), |s| {
-                    Message::SnapshotLoaded(Box::new(s))
-                });
+                let fast_task = self.fast_snapshot_task();
+                let full_task = self.full_snapshot_task();
                 if self.nav_tab == NavTab::Install {
                     let install_task = Task::perform(backend::fetch_install_status(), |inst| {
                         Message::InstallStatusLoaded(Box::new(inst))
@@ -1189,7 +1373,9 @@ impl AppState {
     }
 }
 
-/// Compute target priority value when clicking ▲ (up) or ▼ (down) on an account card.
+/// Target priority when clicking ▲ (up) or ▼ (down) on an account card; `None` means there is
+/// nothing to do (unknown account, or ▲ on an account already at the top `#1`/below). ▲ always
+/// lowers the number and ▼ always raises it, so a click never moves a card the wrong way.
 pub fn compute_move_priority(
     accounts: &[AccountCardVm],
     name: &str,
@@ -1203,15 +1389,38 @@ pub fn compute_move_priority(
         .unwrap_or(0);
     if move_up {
         match current.priority {
-            Some(p) => Some((p - 1).max(1)),
+            Some(p) if p <= 1 => None,
+            Some(p) => Some(p - 1),
             None => Some(1),
         }
     } else {
         match current.priority {
-            Some(p) => Some(p + 1),
-            None => Some((max_prio + 1).max(2)),
+            Some(p) => Some(p.saturating_add(1)),
+            None => Some(max_prio.saturating_add(1).max(2)),
         }
     }
+}
+
+/// Hiding the window (close-to-tray, `--minimized` start) is only allowed while a tray icon
+/// exists to restore it; otherwise the app would keep running with no way back to the window.
+pub fn window_can_hide(tray_available: bool) -> bool {
+    tray_available
+}
+
+/// Whether a Gateway account name is an auto-suggestion (`<preset>-<n>`, legacy `gateway-<n>`,
+/// or empty) that a preset switch may replace, as opposed to a name the user typed.
+fn is_auto_gateway_name(name: &str) -> bool {
+    let name = name.trim();
+    name.is_empty()
+        || GatewayPreset::ALL
+            .iter()
+            .map(|p| p.id())
+            .chain(["gateway"])
+            .any(|prefix| {
+                name.strip_prefix(prefix)
+                    .and_then(|rest| rest.strip_prefix('-'))
+                    .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+            })
 }
 
 pub fn mask_secret(raw: &str) -> String {
@@ -1310,6 +1519,15 @@ mod tests {
         }
     }
 
+    /// A `SnapshotLoaded` for a freshly issued fetch (newer than anything applied so far).
+    fn fresh_snapshot(st: &mut AppState, snap: DashboardSnapshot) -> Message {
+        st.selected_seq += 1;
+        Message::SnapshotLoaded {
+            seq: st.selected_seq,
+            snap: Box::new(snap),
+        }
+    }
+
     #[test]
     fn instant_cached_pool_switch_stale_seq_rejection_and_inflight_guard() {
         let mut st = AppState::initial();
@@ -1317,7 +1535,8 @@ mod tests {
         let agy_snap = sample_snapshot(PoolKind::Agy);
 
         // Seed cache for both Claude and AGY
-        let _ = st.update(Message::SnapshotLoaded(Box::new(claude_snap)));
+        let msg = fresh_snapshot(&mut st, claude_snap);
+        let _ = st.update(msg);
         let _ = st.update(Message::SelectPool(PoolKind::Agy));
         let agy_seq = st.selected_seq;
         let _ = st.update(Message::SelectedPoolLoaded {
@@ -1346,9 +1565,11 @@ mod tests {
         assert!(!st.refresh_in_flight);
         let _ = st.update(Message::TickRefresh);
         assert!(st.refresh_in_flight);
-        let _ = st.update(Message::SnapshotLoaded(Box::new(sample_snapshot(
-            PoolKind::Anthropic,
-        ))));
+        let seq = st.refresh_seq;
+        let _ = st.update(Message::SnapshotLoaded {
+            seq,
+            snap: Box::new(sample_snapshot(PoolKind::Anthropic)),
+        });
         assert!(!st.refresh_in_flight);
         st.window_hidden = true;
         let _ = st.update(Message::TickRefresh);
@@ -1382,15 +1603,16 @@ mod tests {
     fn snapshot_sync_and_priority_moves() {
         let mut st = AppState::initial();
         let snap = sample_snapshot(PoolKind::Anthropic);
-        let _ = st.update(Message::SnapshotLoaded(Box::new(snap)));
+        let msg = fresh_snapshot(&mut st, snap);
+        let _ = st.update(msg);
 
         assert!(st.detail.running);
         assert_eq!(st.detail.accounts.len(), 3);
         assert_eq!(st.detail.active_account.as_deref(), Some("claude-1"));
 
-        // Priority calculations: #2 up -> #1, #1 up -> stays #1, auto up -> #1
+        // Priority calculations: #2 up -> #1, #1 up -> no action (already top), auto up -> #1
         assert_eq!(compute_move_priority(&st.detail.accounts, "claude-2", true), Some(1));
-        assert_eq!(compute_move_priority(&st.detail.accounts, "claude-1", true), Some(1));
+        assert_eq!(compute_move_priority(&st.detail.accounts, "claude-1", true), None);
         assert_eq!(compute_move_priority(&st.detail.accounts, "claude-3", true), Some(1));
         // #1 down -> #2, #2 down -> #3, auto down -> max(2)+1 = #3
         assert_eq!(compute_move_priority(&st.detail.accounts, "claude-1", false), Some(2));
@@ -1429,7 +1651,7 @@ mod tests {
         assert!(!st.show_byok_key);
 
         let key = "byok-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        let _ = st.update(Message::ByokEnableFinished(Ok(ByokActionOutcome {
+        let _ = st.update(Message::ByokEnableFinished(PoolKind::Anthropic, Ok(ByokActionOutcome {
             enabled: true,
             generated: true,
             api_key: key.to_string(),
@@ -1449,17 +1671,18 @@ mod tests {
     #[test]
     fn login_modal_device_code_manual_submit_and_completion_flow() {
         let mut st = AppState::initial();
-        st.apply_snapshot(sample_snapshot(PoolKind::Anthropic));
+        st.apply_snapshot(1, sample_snapshot(PoolKind::Anthropic));
 
         let _ = st.update(Message::OpenAddAccountModal);
         let modal = st.add_modal.as_ref().expect("modal opened");
         assert_eq!(modal.account_name, "claude-4");
         assert_eq!(modal.flow, LoginFlowState::Idle);
+        let seq = modal.seq;
 
         // Wire a test manual code oneshot channel and emit AuthUrl event.
         let (tx, mut rx) = oneshot::channel::<String>();
         st.manual_code_tx = Some(Arc::new(Mutex::new(Some(tx))));
-        let _ = st.update(Message::LoginEvent(LoginStreamEvent::AuthUrl {
+        let _ = st.update(Message::LoginEvent(seq, LoginStreamEvent::AuthUrl {
             url: "https://claude.ai/oauth/authorize?state=abc".to_string(),
             user_code: Some("ABCD-1234".to_string()),
             supports_manual_code: true,
@@ -1487,7 +1710,7 @@ mod tests {
         assert_eq!(rx.try_recv().ok().as_deref(), Some("code-xyz#abc"));
 
         // Login error keeps modal open for retry.
-        let _ = st.update(Message::LoginEvent(LoginStreamEvent::Finished(Err(
+        let _ = st.update(Message::LoginEvent(seq, LoginStreamEvent::Finished(Err(
             "토큰 교환 실패".to_string(),
         ))));
         assert!(st.add_modal.is_some());
@@ -1497,7 +1720,7 @@ mod tests {
         );
 
         // Login success closes modal and emits success toast.
-        let _ = st.update(Message::LoginEvent(LoginStreamEvent::Finished(Ok(
+        let _ = st.update(Message::LoginEvent(seq, LoginStreamEvent::Finished(Ok(
             "계정 \"claude-4\" 저장 완료".to_string(),
         ))));
         assert!(st.add_modal.is_none());
@@ -1509,7 +1732,8 @@ mod tests {
         let mut st = AppState::initial();
         let snap = sample_snapshot(PoolKind::Codex);
         let _ = st.update(Message::SelectPool(PoolKind::Codex));
-        let _ = st.update(Message::SnapshotLoaded(Box::new(snap)));
+        let msg = fresh_snapshot(&mut st, snap);
+        let _ = st.update(msg);
 
         // Manual switchover sets busy indicator
         let _ = st.update(Message::UseAccount(2, "claude-2".to_string()));
@@ -1545,12 +1769,15 @@ mod tests {
         let mut st = AppState::initial();
         let _ = st.update(Message::SelectPool(PoolKind::Gateway));
         assert_eq!(st.selected_pool, PoolKind::Gateway);
+        // Isolate from whatever the real ~/.config gateway pool holds.
+        st.detail.accounts.clear();
 
         // Open add modal for Gateway -> OpenRouter default preset & URL
         let _ = st.update(Message::OpenAddAccountModal);
         let m = st.add_modal.as_ref().unwrap();
         assert_eq!(m.gateway_preset, GatewayPreset::OpenRouter);
         assert_eq!(m.gateway_url, "https://openrouter.ai/api");
+        assert_eq!(m.account_name, "openrouter-1");
 
         // Switch preset -> OpenGateway.ai auto-fills URL and name
         let _ = st.update(Message::SelectGatewayPreset(GatewayPreset::OpenGateway));
@@ -1563,27 +1790,53 @@ mod tests {
         let _ = st.update(Message::SelectGatewayPreset(GatewayPreset::Custom));
         assert_eq!(st.add_modal.as_ref().unwrap().gateway_url, "");
 
-        // Even before toggling Always-On, closing the window stays resident in tray (like Suya Apps).
+        // Close-to-tray needs a tray icon. Headless (no tray, as here) a hidden window could
+        // never come back, so closing exits instead of hiding — Always-On or not.
+        assert!(window_can_hide(true));
+        assert!(!window_can_hide(false));
+        assert!(st.tray.is_none());
         assert!(!st.always_on);
         assert!(!st.window_hidden);
         let fake_id = window::Id::unique();
         let _ = st.update(Message::WindowCloseRequested(fake_id));
-        assert!(st.window_hidden);
-
-        // Tray "OpenDashboard" restores window visibility
-        let _ = st.update(Message::TrayEvent(TrayCommand::OpenDashboard));
         assert!(!st.window_hidden);
 
-        // Always-On activation sets login autostart flag and still hides on close
+        // Always-On activation sets login autostart flag, still never hides without a tray
         let _ = st.update(Message::AlwaysOnFinished(
             true,
             Ok("항상 켜두기 활성화".to_string()),
         ));
         assert!(st.always_on);
         let _ = st.update(Message::WindowCloseRequested(fake_id));
-        assert!(st.window_hidden);
+        assert!(!st.window_hidden);
+
+        // Tray "OpenDashboard" always leaves the window visible
         let _ = st.update(Message::TrayEvent(TrayCommand::OpenDashboard));
         assert!(!st.window_hidden);
+    }
+
+    #[test]
+    fn gateway_preset_switch_suggests_first_unused_number_and_keeps_typed_names() {
+        let mut st = AppState::initial();
+        let _ = st.update(Message::SelectPool(PoolKind::Gateway));
+        st.detail.accounts = vec![
+            sample_account(1, "openrouter-1", None, Some(1)),
+            sample_account(2, "opengateway-1", None, Some(2)),
+            sample_account(3, "opengateway-2", None, Some(3)),
+        ];
+        let _ = st.update(Message::OpenAddAccountModal);
+        assert_eq!(st.add_modal.as_ref().unwrap().account_name, "openrouter-2");
+        let _ = st.update(Message::SelectGatewayPreset(GatewayPreset::OpenGateway));
+        assert_eq!(st.add_modal.as_ref().unwrap().account_name, "opengateway-3");
+
+        // A name the user typed survives a preset switch.
+        let _ = st.update(Message::AddModalNameChanged("my-router".to_string()));
+        let _ = st.update(Message::SelectGatewayPreset(GatewayPreset::OpenRouter));
+        assert_eq!(st.add_modal.as_ref().unwrap().account_name, "my-router");
+        assert!(is_auto_gateway_name("custom-12"));
+        assert!(is_auto_gateway_name(""));
+        assert!(!is_auto_gateway_name("openrouter-x"));
+        assert!(!is_auto_gateway_name("openrouter-"));
     }
 
     #[test]
@@ -1612,7 +1865,8 @@ mod tests {
             min_usable_accounts: 1,
             max_concurrent: 2,
         };
-        let _ = st.update(Message::SnapshotLoaded(Box::new(snap.clone())));
+        let msg = fresh_snapshot(&mut st, snap.clone());
+        let _ = st.update(msg);
         assert_eq!(st.shared_byok.api_key, master_key);
         assert!(st.shared_byok.basic_auth_enabled);
         assert_eq!(st.shared_auth_user_input, "team-admin");
@@ -1620,9 +1874,17 @@ mod tests {
         // User editing input must not be overwritten by periodic SnapshotLoaded
         let _ = st.update(Message::SharedByokUserChanged("custom-user".to_string()));
         let _ = st.update(Message::SharedByokPasswordChanged("s3cr3t-pass!".to_string()));
-        let _ = st.update(Message::SnapshotLoaded(Box::new(snap)));
+        let msg = fresh_snapshot(&mut st, snap.clone());
+        let _ = st.update(msg);
         assert_eq!(st.shared_auth_user_input, "custom-user");
         assert_eq!(st.shared_auth_pass_input, "s3cr3t-pass!");
+
+        // Not even when the user cleared the field to retype it.
+        let _ = st.update(Message::SharedByokUserChanged(String::new()));
+        let msg = fresh_snapshot(&mut st, snap);
+        let _ = st.update(msg);
+        assert_eq!(st.shared_auth_user_input, "");
+        let _ = st.update(Message::SharedByokUserChanged("custom-user".to_string()));
 
         // RequestSharedByokRotate opens RotateSharedByokKey confirm modal
         let _ = st.update(Message::RequestSharedByokRotate);
@@ -1688,5 +1950,204 @@ mod tests {
             .toast
             .as_ref()
             .is_some_and(|t| !t.is_error && t.message.contains("해제")));
+    }
+
+    // ── Batch 4 regression tests ─────────────────────────────────────────
+
+    #[test]
+    fn stale_full_snapshot_never_overwrites_newer_data() {
+        let mut st = AppState::initial();
+        // Newer fast-path result (seq 5) for the selected pool.
+        let mut fresh = sample_snapshot(PoolKind::Anthropic);
+        fresh.detail.active_account = Some("claude-2".to_string());
+        fresh.overviews[0].active_account = Some("claude-2".to_string());
+        st.selected_seq = 5;
+        let _ = st.update(Message::SelectedPoolLoaded {
+            seq: 5,
+            overview: Box::new(fresh.overviews[0].clone()),
+            detail: Box::new(fresh.detail.clone()),
+        });
+        assert_eq!(st.detail.active_account.as_deref(), Some("claude-2"));
+
+        // A full snapshot issued earlier (seq 3) lands late: it must not roll the pool back.
+        let mut stale = sample_snapshot(PoolKind::Anthropic);
+        stale.detail.active_account = Some("claude-1".to_string());
+        stale.overviews[0].active_account = Some("claude-1".to_string());
+        stale.shared_byok.api_key = "byok-old".to_string();
+        let _ = st.update(Message::SnapshotLoaded {
+            seq: 3,
+            snap: Box::new(stale.clone()),
+        });
+        assert_eq!(st.detail.active_account.as_deref(), Some("claude-2"));
+        assert_eq!(
+            st.detail_cache[&PoolKind::Anthropic].active_account.as_deref(),
+            Some("claude-2")
+        );
+        assert_eq!(st.overviews[0].active_account.as_deref(), Some("claude-2"));
+        // Pools without newer data still take the (older but first) overview.
+        assert_eq!(st.overviews[1].pool, PoolKind::Codex);
+        assert_eq!(st.shared_byok.api_key, "byok-old");
+
+        // A shared-BYOK action result is not reverted by a snapshot issued before it.
+        let mut action_view = st.shared_byok.clone();
+        action_view.api_key = "byok-new".to_string();
+        let _ = st.update(Message::SharedByokActionFinished(
+            "전 풀 공통 BYOK 마스터 키를 재발급했습니다 (6개 풀 즉시 반영).".to_string(),
+            Ok(action_view),
+        ));
+        let issued_after_action = st.selected_seq;
+        let _ = st.update(Message::SnapshotLoaded {
+            seq: 4,
+            snap: Box::new(stale),
+        });
+        assert_eq!(st.shared_byok.api_key, "byok-new");
+        assert!(issued_after_action > 5);
+    }
+
+    #[test]
+    fn closed_modal_results_are_ignored_and_never_clear_other_busy_actions() {
+        let mut st = AppState::initial();
+        st.apply_snapshot(1, sample_snapshot(PoolKind::Anthropic));
+
+        // Import submitted, then the modal is closed while it runs.
+        let _ = st.update(Message::OpenAddAccountModal);
+        let _ = st.update(Message::SetAddAccountTab(AddAccountTab::Import));
+        let _ = st.update(Message::SubmitImportAccount);
+        let import_seq = st.add_modal.as_ref().unwrap().seq;
+        assert!(st.modal_busy_owned);
+        let _ = st.update(Message::CloseAddAccountModal);
+        assert!(st.add_modal.is_none());
+        assert!(st.busy_action.is_none());
+
+        // Another action is now running; the late import result must not touch it.
+        let _ = st.update(Message::StartServer);
+        let toast_before = st.toast.clone();
+        let _ = st.update(Message::LoginEvent(
+            import_seq,
+            LoginStreamEvent::Finished(Ok("계정 \"late\"을 가져왔습니다.".to_string())),
+        ));
+        assert_eq!(st.busy_action.as_deref(), Some("서버 시작 중..."));
+        assert_eq!(st.toast, toast_before);
+        assert!(st.add_modal.is_none());
+
+        // Closing a modal never clears a busy state the modal did not start.
+        let _ = st.update(Message::OpenAddAccountModal);
+        let _ = st.update(Message::CloseAddAccountModal);
+        assert_eq!(st.busy_action.as_deref(), Some("서버 시작 중..."));
+
+        // Events of an earlier login attempt in a reopened modal are ignored as well.
+        let _ = st.update(Message::ActionFinished(Ok("ok".to_string())));
+        let _ = st.update(Message::OpenAddAccountModal);
+        let old_seq = st.add_modal.as_ref().unwrap().seq;
+        let _ = st.update(Message::CloseAddAccountModal);
+        let _ = st.update(Message::OpenAddAccountModal);
+        let _ = st.update(Message::LoginEvent(
+            old_seq,
+            LoginStreamEvent::Finished(Err("old failure".to_string())),
+        ));
+        assert_eq!(st.add_modal.as_ref().unwrap().flow, LoginFlowState::Idle);
+    }
+
+    #[test]
+    fn byok_enable_result_applies_only_to_its_own_pool() {
+        let mut st = AppState::initial();
+        st.apply_snapshot(1, sample_snapshot(PoolKind::Anthropic));
+        let codex_detail = {
+            let mut d = sample_snapshot(PoolKind::Codex).detail;
+            d.byok.enabled = false;
+            d
+        };
+        st.detail_cache.insert(PoolKind::Codex, codex_detail);
+        let before = st.detail.byok.clone();
+        let _ = st.update(Message::ByokEnableFinished(
+            PoolKind::Codex,
+            Ok(ByokActionOutcome {
+                enabled: true,
+                generated: true,
+                api_key: "byok-codex".to_string(),
+                base_url: "http://127.0.0.1:3457/byok/v1".to_string(),
+                message: "켰습니다".to_string(),
+            }),
+        ));
+        assert_eq!(st.detail.pool, PoolKind::Anthropic);
+        assert_eq!(st.detail.byok.api_key, before.api_key);
+        assert_eq!(st.detail.byok.enabled, before.enabled);
+        assert!(!st.show_byok_key);
+        let cached = &st.detail_cache[&PoolKind::Codex];
+        assert!(cached.byok.enabled);
+        assert_eq!(cached.byok.api_key, "byok-codex");
+    }
+
+    #[test]
+    fn reauth_modal_is_identity_bound_and_remote_mode_blocks_local_accounts() {
+        let mut st = AppState::initial();
+        st.apply_snapshot(1, sample_snapshot(PoolKind::Anthropic));
+
+        // New Claude account: API-key tab available.
+        let _ = st.update(Message::OpenAddAccountModal);
+        assert!(st.add_modal.as_ref().unwrap().api_key_tab_available());
+
+        // Reauth: name locked, API-key tab hidden/refused, target passed to the backend.
+        let _ = st.update(Message::OpenReauthModal("claude-2".to_string()));
+        let m = st.add_modal.as_ref().unwrap();
+        assert!(m.is_reauth && !m.api_key_tab_available());
+        assert_eq!(m.reauth_target().as_deref(), Some("claude-2"));
+        let _ = st.update(Message::AddModalNameChanged("someone-else".to_string()));
+        let _ = st.update(Message::SetAddAccountTab(AddAccountTab::ApiKey));
+        let m = st.add_modal.as_ref().unwrap();
+        assert_eq!(m.account_name, "claude-2");
+        assert_eq!(m.tab, AddAccountTab::Browser);
+        let _ = st.update(Message::SubmitApiKeyAccount);
+        assert!(st.busy_action.is_none());
+
+        // Unknown / API-key-only accounts cannot be reauthenticated.
+        let _ = st.update(Message::CloseAddAccountModal);
+        let _ = st.update(Message::OpenReauthModal("ghost".to_string()));
+        assert!(st.add_modal.is_none());
+        assert!(st.toast.as_ref().is_some_and(|t| t.is_error));
+
+        // Grok has no API-key accounts.
+        let grok = AddAccountModalState::new(PoolKind::Grok, "grok-1".to_string(), 1);
+        assert!(!grok.api_key_tab_available());
+
+        // Remote-client pool: no local add / reauth.
+        st.toast = None;
+        st.detail.remote.client_url = Some("https://host.ts.net:8444".to_string());
+        assert!(st.is_remote_client());
+        let _ = st.update(Message::OpenAddAccountModal);
+        assert!(st.add_modal.is_none());
+        let _ = st.update(Message::OpenReauthModal("claude-2".to_string()));
+        assert!(st.add_modal.is_none());
+        assert!(st.toast.as_ref().is_some_and(|t| t.is_error && t.message.contains("원격")));
+    }
+
+    #[test]
+    fn pool_switch_clears_remote_inputs_and_priority_moves_never_go_backwards() {
+        let mut st = AppState::initial();
+        let _ = st.update(Message::RemoteClientUrlChanged("https://a.ts.net:8444".to_string()));
+        let _ = st.update(Message::RemoteClientTokenChanged("tok-a".to_string()));
+        let _ = st.update(Message::SelectPool(PoolKind::Codex));
+        assert!(st.remote_client_url_input.is_empty());
+        assert!(st.remote_client_token_input.is_empty());
+
+        let accounts = vec![
+            sample_account(1, "zero", Some(0), Some(1)),
+            sample_account(2, "neg", Some(-3), Some(2)),
+            sample_account(3, "five", Some(5), Some(3)),
+        ];
+        // ▲ on an account already at/above #1 is a no-op (never raises its number).
+        assert_eq!(compute_move_priority(&accounts, "zero", true), None);
+        assert_eq!(compute_move_priority(&accounts, "neg", true), None);
+        assert_eq!(compute_move_priority(&accounts, "five", true), Some(4));
+        // ▼ always raises the number.
+        assert_eq!(compute_move_priority(&accounts, "neg", false), Some(-2));
+        assert_eq!(compute_move_priority(&accounts, "missing", false), None);
+
+        // A no-op move sends nothing and leaves no busy indicator.
+        st.detail.accounts = accounts;
+        let _ = st.update(Message::MovePriorityUp(1, "zero".to_string()));
+        assert!(st.busy_action.is_none());
+        let _ = st.update(Message::MovePriorityUp(3, "five".to_string()));
+        assert!(st.busy_action.is_some());
     }
 }

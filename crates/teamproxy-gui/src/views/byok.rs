@@ -153,7 +153,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
 
         let local_toggle = toggler(byok.allow_local_without_key)
             .label("로컬(127.0.0.1)에서 키 없이 접속 허용 (allowLocalWithoutKey)")
-            .on_toggle(Message::ToggleByokAllowLocal)
+            .on_toggle_maybe((!busy).then_some(Message::ToggleByokAllowLocal))
             .text_size(13);
 
         let stats_row = row![
@@ -358,7 +358,7 @@ fn shared_byok_card<'a>(
             .padding(9)
             .style(theme::input_style(mode))
             .on_input(Message::SharedByokPasswordChanged)
-            .on_submit(Message::SubmitSharedByokAuth),
+            .on_submit_maybe((!busy).then_some(Message::SubmitSharedByokAuth)),
         button(text("저장").size(12))
             .padding([9, 16])
             .style(theme::btn_primary(mode))

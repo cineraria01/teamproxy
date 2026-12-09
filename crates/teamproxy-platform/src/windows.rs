@@ -1,6 +1,10 @@
 #![cfg(target_os = "windows")]
 
-use crate::windows_render::{render_server_cmd, render_server_vbs, render_task_xml, task_process_query};
+use crate::windows_render::{
+    cmd_env_value, encode_utf16le_bom, parse_task_state, parse_whoami_sid, render_multicall_shim,
+    render_server_cmd, render_server_vbs, render_task_xml, task_process_query, task_state_query,
+    TaskState,
+};
 use crate::{ProcessIdentity, ServiceConfig, ServiceStatus};
 use anyhow::{anyhow, Context, Result};
 use std::ffi::OsStr;
@@ -10,7 +14,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 pub const PLATFORM_NAME: &str = "windows";
 
@@ -95,12 +99,13 @@ pub fn service_install(config: &ServiceConfig) -> Result<ServiceStatus> {
     let xml_path = dir.join(format!("{}-task.xml", config.label));
 
     // A running cmd re-reads its batch file after each command, and `/Run` below would start a second server.
-    let _ = service_stop(&config.label);
+    service_stop(&config.label)?;
     write_atomic_file(&cmd_path, render_server_cmd(config).as_bytes(), false)?;
-    write_atomic_file(&vbs_path, render_server_vbs(&cmd_path).as_bytes(), false)?;
+    // wscript and `schtasks /XML` read UTF-16LE+BOM regardless of the ANSI code page (non-ASCII user paths).
+    write_atomic_file(&vbs_path, &encode_utf16le_bom(&render_server_vbs(&cmd_path)), false)?;
 
     let xml = render_task_xml(config, &task_user(), &vbs_path);
-    write_atomic_file(&xml_path, xml.as_bytes(), false)?;
+    write_atomic_file(&xml_path, &encode_utf16le_bom(&xml), false)?;
 
     let out = hidden_command("schtasks")
         .args([
@@ -119,7 +124,8 @@ pub fn service_install(config: &ServiceConfig) -> Result<ServiceStatus> {
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
-    let _ = service_start(&config.label);
+    service_start(&config.label)
+        .with_context(|| format!("scheduled task {} was registered but did not start", config.label))?;
     service_status(&config.label)
 }
 
@@ -138,64 +144,40 @@ pub fn service_uninstall(label: &str) -> Result<()> {
     Ok(())
 }
 
-/// Inspect `<Enabled>` inside the task XML so a disabled task is never misreported as enabled.
-pub fn parse_task_xml_enabled(xml: &str) -> bool {
-    if let Some(settings_start) = xml.find("<Settings>") {
-        let rest = &xml[settings_start..];
-        if let Some(end) = rest.find("</Settings>") {
-            let settings = &rest[..end];
-            if let Some(s) = settings.find("<Enabled>") {
-                let after = &settings[s + "<Enabled>".len()..];
-                if let Some(e) = after.find("</Enabled>") {
-                    return after[..e].trim().eq_ignore_ascii_case("true");
-                }
-            }
-        }
+/// Environment value `key` recorded in the installed server `.cmd` of `label` (UTF-8, see `render_server_cmd`).
+pub(crate) fn service_env_value(label: &str, key: &str) -> Option<String> {
+    let path = local_app_data()
+        .join("teamproxy")
+        .join(format!("{label}-server.cmd"));
+    cmd_env_value(&String::from_utf8_lossy(&fs::read(path).ok()?), key)
+}
+
+/// State of the scheduled task from `Get-ScheduledTask` (locale-independent enum name, UTF-8 output).
+fn query_task_state(label: &str) -> Result<TaskState> {
+    let out = hidden_command("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &task_state_query(label)])
+        .output()
+        .context("failed to run powershell Get-ScheduledTask")?;
+    if !out.status.success() {
+        return Err(anyhow!(
+            "Get-ScheduledTask failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
     }
-    true
+    Ok(parse_task_state(&String::from_utf8_lossy(&out.stdout)))
 }
 
 pub fn service_status(label: &str) -> Result<ServiceStatus> {
-    let xml_out = hidden_command("schtasks")
-        .args(["/Query", "/TN", label, "/XML"])
-        .output()
-        .context("failed to run schtasks /Query /XML")?;
-    if !xml_out.status.success() {
-        return Ok(ServiceStatus {
-            label: label.to_string(),
-            installed: false,
-            enabled: false,
-            running: false,
-            pid: None,
-            detail: None,
-        });
-    }
-    let xml_text = String::from_utf8_lossy(&xml_out.stdout);
-    let enabled = parse_task_xml_enabled(&xml_text);
-
-    let list_out = hidden_command("schtasks")
-        .args(["/Query", "/TN", label, "/FO", "LIST", "/V"])
-        .output()
-        .ok();
-    let running = list_out
-        .as_ref()
-        .map(|o| {
-            let text = String::from_utf8_lossy(&o.stdout);
-            text.lines().any(|line| {
-                let lower = line.to_ascii_lowercase();
-                (lower.contains("status:") || lower.contains("상태:"))
-                    && (lower.contains("running") || lower.contains("실행 중"))
-            })
-        })
-        .unwrap_or(false);
-
+    let state = query_task_state(label)?;
+    let installed = state != TaskState::Missing;
     Ok(ServiceStatus {
         label: label.to_string(),
-        installed: true,
-        enabled,
-        running,
+        installed,
+        enabled: installed && state != TaskState::Disabled,
+        running: state == TaskState::Running,
         pid: None,
-        detail: Some(if enabled { "schtasks enabled" } else { "schtasks disabled" }.to_string()),
+        detail: installed.then(|| format!("scheduled task {state:?}")),
+        legacy: Vec::new(),
     })
 }
 
@@ -233,17 +215,19 @@ pub fn service_stop(label: &str) -> Result<()> {
         .args(["/End", "/TN", label])
         .output()
         .context("schtasks /End failed")?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        if !stderr.to_ascii_lowercase().contains("not currently running") {
-            return Err(anyhow!("schtasks /End failed: {}", stderr.trim()));
-        }
+    // `/End` fails (with a localized message) when the task is missing or not running: stopping is
+    // idempotent, so only a task that is still Running counts as a failure.
+    if !out.status.success() && query_task_state(label)? == TaskState::Running {
+        return Err(anyhow!(
+            "schtasks /End failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
     }
     Ok(())
 }
 
 pub fn service_restart(label: &str) -> Result<()> {
-    let _ = service_stop(label);
+    service_stop(label)?;
     thread::sleep(Duration::from_millis(500));
     service_start(label)
 }
@@ -262,13 +246,15 @@ pub fn read_keychain_secret(service: &str, account: &str) -> Result<Option<Strin
     Ok(None)
 }
 
+/// `url` is already checked by `crate::validate_browser_url` (http(s), no spaces/quotes/controls).
+/// No `cmd /c start`: cmd would split the URL at `&`/`|` and run the rest as commands.
 pub fn open_browser(url: &str) -> Result<()> {
-    hidden_command("cmd")
-        .args(["/c", "start", "", url])
+    hidden_command("rundll32.exe")
+        .args(["url.dll,FileProtocolHandler", url])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .context("failed to launch browser via cmd /c start")?;
+        .context("failed to launch browser via rundll32 url.dll,FileProtocolHandler")?;
     Ok(())
 }
 
@@ -332,29 +318,22 @@ pub fn process_start_token(pid: u32) -> Option<String> {
     query_win_process(pid).map(|(creation, _)| format!("win:{creation}"))
 }
 
+pub(crate) fn verify_process_identity(expected: &ProcessIdentity) -> Result<()> {
+    // One PowerShell query answers both checks, and only when a check is actually requested.
+    let info = std::cell::OnceCell::new();
+    let query = || info.get_or_init(|| query_win_process(expected.pid)).clone();
+    crate::check_process_identity(
+        expected,
+        || query().map(|(creation, _)| format!("win:{creation}")),
+        || query().map(|(_, cmd)| cmd),
+    )
+}
+
 pub fn terminate_verified_process(expected: &ProcessIdentity) -> Result<bool> {
     if !is_process_alive(expected.pid) {
         return Ok(false);
     }
-    let info = query_win_process(expected.pid);
-    if let Some(ref want_token) = expected.start_token {
-        let actual = info.as_ref().map(|(c, _)| format!("win:{c}"));
-        if actual.as_deref() != Some(want_token.as_str()) {
-            return Err(anyhow!(
-                "refused to terminate pid {}: start token mismatch",
-                expected.pid
-            ));
-        }
-    }
-    if let Some(ref needle) = expected.command_contains {
-        let actual = info.as_ref().map(|(_, cmd)| cmd.as_str()).unwrap_or("");
-        if !actual.contains(needle) {
-            return Err(anyhow!(
-                "refused to terminate pid {}: command line mismatch",
-                expected.pid
-            ));
-        }
-    }
+    verify_process_identity(expected)?;
     let status = hidden_command("taskkill")
         .args(["/PID", &expected.pid.to_string(), "/T", "/F"])
         .status()
@@ -372,23 +351,56 @@ pub fn create_private_dir_all(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn write_atomic_file(path: &Path, content: &[u8], _secret_mode: bool) -> Result<()> {
+/// SID of the current user (`whoami /user`), looked up once per process.
+fn current_user_sid() -> Option<&'static str> {
+    static SID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    SID.get_or_init(|| {
+        let out = hidden_command("whoami")
+            .args(["/user", "/fo", "csv", "/nh"])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        parse_whoami_sid(&String::from_utf8_lossy(&out.stdout))
+    })
+    .as_deref()
+}
+
+/// Replace inherited ACEs with a single full-control entry for the current user (by SID, so a
+/// non-ASCII account name never matters), the Windows counterpart of Unix mode 0600.
+fn restrict_to_current_user(path: &Path) -> Result<()> {
+    let sid = current_user_sid().ok_or_else(|| anyhow!("could not determine the current user SID"))?;
+    let out = hidden_command("icacls")
+        .arg(path)
+        .args(["/inheritance:r", "/grant:r", &format!("*{sid}:(F)")])
+        .output()
+        .context("failed to run icacls")?;
+    if !out.status.success() {
+        return Err(anyhow!("icacls exited with {:?}", out.status.code()));
+    }
+    Ok(())
+}
+
+pub fn write_atomic_file(path: &Path, content: &[u8], secret_mode: bool) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let file_name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| "file".to_string());
-    let tmp = path.with_file_name(format!(".{file_name}.tmp-{}-{stamp}", std::process::id()));
+    let tmp = crate::atomic_temp_path(path);
     {
         let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
         f.write_all(content)?;
         f.sync_all()?;
+    }
+    if secret_mode {
+        // The rename keeps the temp file's ACL. Failing to tighten it is not fatal: the profile folder
+        // ACL already limits access to the user and administrators.
+        if let Err(err) = restrict_to_current_user(&tmp) {
+            eprintln!(
+                "[teamproxy] warning: could not restrict {} to the current user: {err:#}",
+                path.display()
+            );
+        }
     }
     // Windows AV / search indexer retry loop (~1.4s total across 8 attempts).
     let mut last_err = None;
@@ -412,6 +424,10 @@ pub fn write_atomic_file(path: &Path, content: &[u8], _secret_mode: bool) -> Res
 pub fn create_multicall_link(target_bin: &Path, bin_dir: &Path, alias_name: &str) -> Result<PathBuf> {
     fs::create_dir_all(bin_dir)?;
     let shim_path = bin_dir.join(format!("{alias_name}.cmd"));
+    // Never overwrite the target itself with a shim that would call itself; other shims are rewritten.
+    if crate::plan_multicall_link(target_bin, &shim_path)? == crate::ExistingLink::AlreadyTarget {
+        return Ok(shim_path);
+    }
     let prefix = match alias_name {
         "teamclaude" => "claude",
         "teamcodex" => "codex",
@@ -421,16 +437,11 @@ pub fn create_multicall_link(target_bin: &Path, bin_dir: &Path, alias_name: &str
         "teamgateway" => "gateway",
         _ => "",
     };
-    let line = if prefix.is_empty() {
-        format!("@echo off\r\n\"{}\" %*\r\n", target_bin.to_string_lossy())
-    } else {
-        format!(
-            "@echo off\r\n\"{}\" {} %*\r\n",
-            target_bin.to_string_lossy(),
-            prefix
-        )
-    };
-    write_atomic_file(&shim_path, line.as_bytes(), false)?;
+    write_atomic_file(
+        &shim_path,
+        render_multicall_shim(target_bin, prefix).as_bytes(),
+        false,
+    )?;
     Ok(shim_path)
 }
 
@@ -449,7 +460,9 @@ pub fn resolve_binary_in_path(name: &str) -> Option<PathBuf> {
         return candidate.is_file().then_some(candidate);
     }
     let path_var = std::env::var_os("PATH")?;
-    let exts = ["", ".exe", ".com", ".cmd", ".bat"];
+    // Runnable extensions first: npm installs an extensionless POSIX shell shim next to `name.cmd`,
+    // and Windows cannot execute that one.
+    let exts = [".exe", ".com", ".cmd", ".bat", ""];
     for dir in std::env::split_paths(&path_var) {
         for ext in exts {
             let p = dir.join(format!("{name}{ext}"));
@@ -480,6 +493,15 @@ pub fn default_cursor_auth_file() -> PathBuf {
 
 pub fn default_agy_bin_candidates() -> Vec<PathBuf> {
     vec![local_app_data().join("agy").join("bin").join("agy.exe")]
+}
+
+/// Legacy `com.hyeongsu.team*` services only ever existed as macOS LaunchAgents.
+pub fn detect_legacy_services(_pool: &str) -> Vec<crate::LegacyService> {
+    Vec::new()
+}
+
+pub fn retire_legacy_services(_pool: &str) -> Result<Vec<crate::LegacyService>> {
+    Ok(Vec::new())
 }
 
 pub fn default_codex_bin_candidates() -> Vec<PathBuf> {

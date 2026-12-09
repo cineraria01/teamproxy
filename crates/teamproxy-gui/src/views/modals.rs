@@ -67,7 +67,7 @@ pub fn add_account_modal<'a>(
         .padding(22)
         .style(theme::modal_card_style(mode))
     } else {
-        // 3 tabs: Browser Login, Import CLI, API Key (shown for Anthropic/Grok)
+        // Tabs: Browser Login, Import CLI, and API Key only when adding a new Claude account.
         let mut tabs = row![
             button(text("① 브라우저 로그인").size(12))
                 .padding([7, 12])
@@ -84,7 +84,7 @@ pub fn add_account_modal<'a>(
         ]
         .spacing(8);
 
-        if matches!(modal.pool, PoolKind::Anthropic | PoolKind::Grok) {
+        if modal.api_key_tab_available() {
             tabs = tabs.push(
                 button(text("③ API 키 추가").size(12))
                     .padding([7, 12])
@@ -98,7 +98,10 @@ pub fn add_account_modal<'a>(
         let body: Element<'a, Message> = match modal.tab {
             AddAccountTab::Browser => browser_login_tab(mode, modal),
             AddAccountTab::Import => import_tab(mode, modal, busy),
-            AddAccountTab::ApiKey => api_key_tab(mode, modal, busy),
+            AddAccountTab::ApiKey if modal.api_key_tab_available() => {
+                api_key_tab(mode, modal, busy)
+            }
+            AddAccountTab::ApiKey => browser_login_tab(mode, modal),
         };
 
         container(
@@ -211,11 +214,8 @@ fn browser_login_tab<'a>(
 ) -> Element<'a, Message> {
     let p = theme::palette(mode);
     let mut col = column![
-        text("계정 이름 (비워 두면 자동 번호 부여)").size(12).color(p.text_muted),
-        text_input("예: claude-1", &modal.account_name)
-            .padding(10)
-            .style(theme::input_style(mode))
-            .on_input(Message::AddModalNameChanged),
+        account_name_label(modal, "계정 이름 (비워 두면 자동 번호 부여)", p.text_muted),
+        account_name_input(mode, modal, "예: claude-1"),
     ]
     .spacing(10);
 
@@ -352,6 +352,35 @@ fn browser_login_tab<'a>(
     col.into()
 }
 
+fn account_name_label<'a>(
+    modal: &AddAccountModalState,
+    add_label: &'a str,
+    color: iced::Color,
+) -> Element<'a, Message> {
+    let label = if modal.is_reauth {
+        "재인증 대상 계정 (같은 계정으로 로그인해야 저장됩니다)"
+    } else {
+        add_label
+    };
+    text(label).size(12).color(color).into()
+}
+
+/// Account name field; locked (read-only) for a re-authentication, whose target is fixed.
+fn account_name_input<'a>(
+    mode: AppThemeMode,
+    modal: &'a AddAccountModalState,
+    placeholder: &'a str,
+) -> Element<'a, Message> {
+    let input = text_input(placeholder, &modal.account_name)
+        .padding(10)
+        .style(theme::input_style(mode));
+    if modal.is_reauth {
+        input.into()
+    } else {
+        input.on_input(Message::AddModalNameChanged).into()
+    }
+}
+
 fn import_tab<'a>(
     mode: AppThemeMode,
     modal: &'a AddAccountModalState,
@@ -363,11 +392,8 @@ fn import_tab<'a>(
         text(format!("기본 가져오기 경로: {hint}"))
             .size(12)
             .color(p.accent),
-        text("계정 이름 (비워 두면 자동 부여)").size(12).color(p.text_muted),
-        text_input("예: claude-1", &modal.account_name)
-            .padding(10)
-            .style(theme::input_style(mode))
-            .on_input(Message::AddModalNameChanged),
+        account_name_label(modal, "계정 이름 (비워 두면 자동 부여)", p.text_muted),
+        account_name_input(mode, modal, "예: claude-1"),
         text("직접 파일 경로 지정 (선택 사항 · --file)")
             .size(12)
             .color(p.text_muted),
@@ -475,9 +501,17 @@ pub fn confirm_modal<'a>(
             "원격 토큰을 새로 발급하면 기존 토큰을 쓰는 원격 클라이언트를 다시 연결해야 합니다.\n계속 진행할까요?".to_string(),
             "재발급",
         ),
-        ConfirmAction::UninstallAll { .. } => (
+        ConfirmAction::UninstallAll { purge } => (
             "CLI 링크 · 서비스 제거 확인",
-            "설치된 5개 풀 CLI 심볼릭 링크와 OS 자동 시작 서비스를 모두 제거할까요?\n(계정 설정 파일은 그대로 유지됩니다.)".to_string(),
+            format!(
+                "설치된 {}개 풀 CLI 심볼릭 링크와 OS 자동 시작 서비스를 모두 제거할까요?\n{}",
+                PoolKind::ALL.len(),
+                if *purge {
+                    "(풀 설정 파일·서버 상태·쿼터 캐시도 함께 삭제되며 되돌릴 수 없습니다.)"
+                } else {
+                    "(계정 설정 파일은 그대로 유지됩니다.)"
+                }
+            ),
             "제거하기",
         ),
     };

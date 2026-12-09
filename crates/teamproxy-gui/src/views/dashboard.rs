@@ -151,10 +151,12 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
                 .padding([7, 12])
                 .style(theme::btn_secondary(mode))
                 .on_press_maybe((!busy).then_some(Message::ReloadPool)),
+            // Remote-client pools hold no local accounts: adding one here would write a local
+            // config entry the remote pool never sees.
             button(text("+ 계정 추가 / 로그인").size(13))
                 .padding([7, 14])
                 .style(theme::btn_primary(mode))
-                .on_press(Message::OpenAddAccountModal),
+                .on_press_maybe((!is_remote_client).then_some(Message::OpenAddAccountModal)),
         ]
         .spacing(8)
         .align_y(Alignment::Center)
@@ -291,7 +293,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
                 button(text("+ 첫 계정 추가 / 로그인").size(14))
                     .padding([10, 18])
                     .style(theme::btn_primary(mode))
-                    .on_press(Message::OpenAddAccountModal),
+                    .on_press_maybe((!is_remote_client).then_some(Message::OpenAddAccountModal)),
             ]
             .spacing(12)
             .align_x(Alignment::Center),
@@ -316,7 +318,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
             );
         } else {
             for acct in &usable_accounts {
-                list = list.push(account_card(mode, acct, d.running, busy));
+                list = list.push(account_card(mode, acct, d.running, busy, is_remote_client));
             }
         }
         if !unusable_accounts.is_empty() {
@@ -338,7 +340,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
             .padding([10, 0]);
             list = list.push(unavail_header);
             for acct in &unusable_accounts {
-                list = list.push(account_card(mode, acct, d.running, busy));
+                list = list.push(account_card(mode, acct, d.running, busy, is_remote_client));
             }
         }
         list.into()
@@ -355,6 +357,7 @@ fn account_card<'a>(
     acct: &'a AccountCardVm,
     server_running: bool,
     busy: bool,
+    is_remote_client: bool,
 ) -> Element<'a, Message> {
     let p = theme::palette(mode);
 
@@ -492,7 +495,8 @@ fn account_card<'a>(
 
     actions = actions.push(space::horizontal());
 
-    if acct.can_reauth {
+    // Re-authentication writes the local config, so it is unavailable for remote-pool accounts.
+    if acct.can_reauth && !is_remote_client {
         actions = actions.push(
             button(text("재인증").size(12))
                 .padding([5, 10])
@@ -544,7 +548,7 @@ fn status_badge_colors(
         (p.success_soft, p.success)
     } else {
         match status_code {
-            "active" | "busy" => (p.success_soft, p.success),
+            "active" | "busy" | "back" => (p.success_soft, p.success),
             "ready" | "ok" => (p.accent_soft, p.accent),
             "limit" | "limited" | "throttled" | "rate_limited" | "wait" | "cool" | "cooldown" => {
                 (p.warning_soft, p.warning)

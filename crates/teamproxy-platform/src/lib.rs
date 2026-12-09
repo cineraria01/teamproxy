@@ -58,6 +58,346 @@ pub struct ServiceStatus {
     pub running: bool,
     pub pid: Option<u32>,
     pub detail: Option<String>,
+    /// Legacy services (e.g. `com.hyeongsu.teamclaude`) found for the same pool. They bind the same
+    /// port, so a running one keeps this service from starting. Always empty outside macOS.
+    #[serde(default)]
+    pub legacy: Vec<LegacyService>,
+}
+
+/// A legacy (pre-teamproxy, e.g. `com.hyeongsu.teamclaude`) OS service that serves the same pool/port.
+///
+/// Contract shared by CLI and GUI: detect with [`detect_legacy_services`], retire (unload + back up
+/// the definition so it can never fight the new service for the port) with [`retire_legacy_services`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LegacyService {
+    pub label: String,
+    /// Definition file (plist / unit / task) if it still exists on disk.
+    pub path: Option<PathBuf>,
+    /// Registered with the OS service manager (e.g. present in `launchctl list`).
+    pub loaded: bool,
+    pub running: bool,
+    pub pid: Option<u32>,
+}
+
+/// Legacy service labels that historically ran `pool` ("claude", "codex", "agy", "grok", "cursor", "gateway").
+/// Pure and OS-independent so CLI/GUI tests can rely on it.
+pub fn legacy_service_labels(pool: &str) -> Vec<String> {
+    let names: &[&str] = match pool {
+        "claude" | "anthropic" => &["teamclaude"],
+        "codex" => &["teamcodex"],
+        "agy" => &["teamagy"],
+        "grok" => &["teamgrok"],
+        "cursor" | "build" => &["teambuild", "teamcursor"],
+        "gateway" => &["teamgateway"],
+        _ => &[],
+    };
+    names.iter().map(|n| format!("com.hyeongsu.{n}")).collect()
+}
+
+/// Detect legacy services for `pool` that exist on this machine (empty where the OS never had them).
+pub fn detect_legacy_services(pool: &str) -> Vec<LegacyService> {
+    imp::detect_legacy_services(pool)
+}
+
+/// Unload/stop legacy services for `pool` and move their definitions aside (backup), returning what was retired.
+/// Each returned entry's `path` is where the definition was backed up to (if it had one).
+pub fn retire_legacy_services(pool: &str) -> Result<Vec<LegacyService>> {
+    imp::retire_legacy_services(pool)
+}
+
+/// Pure `launchctl list` / legacy-LaunchAgent logic. Built for macOS and for tests on every OS,
+/// so the parsing is checked by the Linux/Windows verification too.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) mod launchd {
+    use super::{legacy_service_labels, LegacyService, ServiceConfig};
+    use std::path::{Path, PathBuf};
+
+    pub(crate) fn xml_escape(value: &str) -> String {
+        value
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+            .replace('\'', "&apos;")
+    }
+
+    fn xml_unescape(value: &str) -> String {
+        value
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+            .replace("&amp;", "&")
+    }
+
+    pub(crate) fn render_plist(config: &ServiceConfig) -> String {
+        let mut program_args = String::new();
+        program_args.push_str(&format!(
+            "        <string>{}</string>\n",
+            xml_escape(&config.program.to_string_lossy())
+        ));
+        for arg in &config.args {
+            program_args.push_str(&format!("        <string>{}</string>\n", xml_escape(arg)));
+        }
+
+        let mut env_entries = String::new();
+        for (k, v) in &config.env {
+            env_entries.push_str(&format!(
+                "        <key>{}</key>\n        <string>{}</string>\n",
+                xml_escape(k),
+                xml_escape(v)
+            ));
+        }
+        let env_block = if env_entries.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "    <key>EnvironmentVariables</key>\n    <dict>\n{env_entries}    </dict>\n"
+            )
+        };
+
+        let log = xml_escape(&config.log_path.to_string_lossy());
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{label}</string>
+    <key>ProgramArguments</key>
+    <array>
+{program_args}    </array>
+{env_block}    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+    <key>StandardOutPath</key>
+    <string>{log}</string>
+    <key>StandardErrorPath</key>
+    <string>{log}</string>
+</dict>
+</plist>
+"#,
+            label = xml_escape(&config.label),
+        )
+    }
+
+    /// Value of `key` inside the plist's `EnvironmentVariables` dict (the inverse of [`render_plist`]).
+    pub(crate) fn plist_env_value(plist: &str, key: &str) -> Option<String> {
+        let start = plist.find("<key>EnvironmentVariables</key>")?;
+        let rest = &plist[start..];
+        let dict_open = rest.find("<dict>")? + "<dict>".len();
+        let dict_close = rest[dict_open..].find("</dict>")? + dict_open;
+        let mut body = &rest[dict_open..dict_close];
+        let mut found = None;
+        while let Some(k_start) = body.find("<key>") {
+            let after_key = &body[k_start + "<key>".len()..];
+            let k_end = after_key.find("</key>")?;
+            let name = xml_unescape(after_key[..k_end].trim());
+            let after = &after_key[k_end + "</key>".len()..];
+            let s_start = after.find("<string>")? + "<string>".len();
+            let s_end = after[s_start..].find("</string>")? + s_start;
+            if name == key {
+                found = Some(xml_unescape(&after[s_start..s_end]));
+            }
+            body = &after[s_end + "</string>".len()..];
+        }
+        found
+    }
+
+    /// Pool keys that own a service (see [`legacy_service_labels`]).
+    const SERVICE_POOLS: [&str; 6] = ["claude", "codex", "agy", "grok", "cursor", "gateway"];
+
+    /// One row of `launchctl list` (`PID\tStatus\tLabel`, PID `-` when not running).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) struct LaunchctlEntry {
+        pub(crate) pid: Option<u32>,
+        pub(crate) label: String,
+    }
+
+    pub(crate) fn parse_launchctl_list(stdout: &str) -> Vec<LaunchctlEntry> {
+        let mut out = Vec::new();
+        for line in stdout.lines() {
+            let cols: Vec<&str> = if line.contains('\t') {
+                line.splitn(3, '\t').map(str::trim).collect()
+            } else {
+                line.split_whitespace().collect()
+            };
+            if cols.len() < 3 || cols[2].is_empty() {
+                continue;
+            }
+            // Header row: `PID Status Label`.
+            if cols[0] == "PID" && cols[2] == "Label" {
+                continue;
+            }
+            let pid = cols[0].parse::<u32>().ok().filter(|&p| p > 0);
+            if pid.is_none() && cols[0] != "-" {
+                continue;
+            }
+            out.push(LaunchctlEntry {
+                pid,
+                label: cols[2].to_string(),
+            });
+        }
+        out
+    }
+
+    pub(crate) fn find_entry<'a>(entries: &'a [LaunchctlEntry], label: &str) -> Option<&'a LaunchctlEntry> {
+        entries.iter().find(|e| e.label == label)
+    }
+
+    /// Pool served by a service label: `com.teamproxy.claude`, `kr.selvi.teamproxy.claude`,
+    /// `com.hyeongsu.teamclaude` → `claude`; `com.hyeongsu.teamcursor` → `cursor`.
+    pub(crate) fn pool_for_service_label(label: &str) -> Option<&'static str> {
+        let last = label.rsplit('.').next()?;
+        SERVICE_POOLS.iter().copied().find(|pool| {
+            *pool == last
+                || legacy_service_labels(pool)
+                    .iter()
+                    .any(|legacy| legacy.rsplit('.').next() == Some(last))
+        })
+    }
+
+    /// Legacy services for `pool` that are loaded in launchd or still have a plist (`plist_for`
+    /// returns the plist path when it exists). `exclude` skips the label being managed itself.
+    pub(crate) fn legacy_services_from(
+        pool: &str,
+        exclude: Option<&str>,
+        entries: &[LaunchctlEntry],
+        plist_for: impl Fn(&str) -> Option<PathBuf>,
+    ) -> Vec<LegacyService> {
+        legacy_service_labels(pool)
+            .into_iter()
+            .filter(|label| Some(label.as_str()) != exclude)
+            .filter_map(|label| {
+                let entry = find_entry(entries, &label);
+                let path = plist_for(&label);
+                if entry.is_none() && path.is_none() {
+                    return None;
+                }
+                let pid = entry.and_then(|e| e.pid);
+                Some(LegacyService {
+                    label,
+                    path,
+                    loaded: entry.is_some(),
+                    running: pid.is_some(),
+                    pid,
+                })
+            })
+            .collect()
+    }
+
+    /// Where a retired legacy plist is moved: outside `LaunchAgents` (launchd loads every file there
+    /// at login, whatever its extension), named `<label>.plist.teamproxy-legacy-bak-<secs>[-n]`.
+    pub(crate) fn legacy_backup_path(
+        backup_dir: &Path,
+        label: &str,
+        unix_secs: u64,
+        exists: impl Fn(&Path) -> bool,
+    ) -> PathBuf {
+        let base = format!("{label}.plist.teamproxy-legacy-bak-{unix_secs}");
+        let mut candidate = backup_dir.join(&base);
+        let mut n = 1u32;
+        while exists(&candidate) {
+            candidate = backup_dir.join(format!("{base}-{n}"));
+            n += 1;
+        }
+        candidate
+    }
+
+    /// Status detail suffix naming running legacy services, e.g.
+    /// `legacy LaunchAgent running: com.hyeongsu.teamclaude (pid 812)`.
+    pub(crate) fn legacy_running_detail(legacy: &[LegacyService]) -> Option<String> {
+        let running: Vec<String> = legacy
+            .iter()
+            .filter(|l| l.running)
+            .map(|l| match l.pid {
+                Some(pid) => format!("{} (pid {pid})", l.label),
+                None => l.label.clone(),
+            })
+            .collect();
+        (!running.is_empty()).then(|| format!("legacy LaunchAgent running: {}", running.join(", ")))
+    }
+}
+
+/// Unique temp file name next to `path` for an atomic write. The per-process sequence keeps two
+/// writers in the same process from ever choosing the same name, even within one clock tick.
+pub(crate) fn atomic_temp_path(path: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "file".to_string());
+    path.with_file_name(format!(".{file_name}.tmp-{}-{stamp}-{seq}", std::process::id()))
+}
+
+/// `true` when both paths name the same file: same absolute spelling, or same canonical target.
+pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
+    if let (Ok(x), Ok(y)) = (std::path::absolute(a), std::path::absolute(b)) {
+        if x == y {
+            return true;
+        }
+    }
+    matches!(
+        (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+        (Ok(x), Ok(y)) if x == y
+    )
+}
+
+/// What already sits at a multicall link path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExistingLink {
+    /// Nothing there yet.
+    Absent,
+    /// Something unrelated (an old link, a stale shim); safe to replace.
+    Replace,
+    /// The link path already is, or resolves to, the target binary: it must be left untouched
+    /// (removing it would delete the target or break the chain the target is reached through).
+    AlreadyTarget,
+}
+
+/// Check a multicall link before touching it, so installing can never delete the target binary
+/// (alias path == target, e.g. `teamclaude install` run through `~/.local/bin/teamclaude`) or create
+/// a self/cyclic symlink (target resolving through the link). A missing target is an error.
+pub(crate) fn plan_multicall_link(target_bin: &Path, link_path: &Path) -> Result<ExistingLink> {
+    if std::fs::metadata(target_bin).is_err() {
+        anyhow::bail!("link target does not exist: {}", target_bin.display());
+    }
+    if same_file(target_bin, link_path) {
+        return Ok(ExistingLink::AlreadyTarget);
+    }
+    if link_path.symlink_metadata().is_err() {
+        return Ok(ExistingLink::Absent);
+    }
+    Ok(ExistingLink::Replace)
+}
+
+/// Only `http://` / `https://` URLs without whitespace, quotes or control characters may be handed to
+/// the OS opener, so a crafted string can never run a local file/app or break out of an argument.
+pub(crate) fn validate_browser_url(url: &str) -> Result<()> {
+    let lower = url.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"));
+    match rest {
+        Some(host) if !host.is_empty() => {}
+        _ => anyhow::bail!("refusing to open non-http(s) URL: {url:?}"),
+    }
+    if url
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || c == '"')
+    {
+        anyhow::bail!("refusing to open URL with whitespace, quote or control characters: {url:?}");
+    }
+    Ok(())
 }
 
 /// Recorded process identity used to verify a process before signalling it.
@@ -114,6 +454,18 @@ pub fn service_uninstall(label: &str) -> Result<()> {
     imp::service_uninstall(label)
 }
 
+/// Environment variable carrying the pool config path in a service definition.
+const SERVICE_CONFIG_ENV: &str = "TEAMCLAUDE_CONFIG";
+
+/// Config path (`TEAMCLAUDE_CONFIG`) recorded in the installed service definition for `label`
+/// (macOS plist `EnvironmentVariables`, systemd unit `Environment=`, Windows server `.cmd` `set`).
+/// `None` when no definition is installed or it carries no such value.
+pub fn service_config_path(label: &str) -> Option<PathBuf> {
+    imp::service_env_value(label, SERVICE_CONFIG_ENV)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
 /// Query status of an OS-managed user service.
 pub fn service_status(label: &str) -> Result<ServiceStatus> {
     imp::service_status(label)
@@ -139,8 +491,10 @@ pub fn read_keychain_secret(service: &str, account: &str) -> Result<Option<Strin
     imp::read_keychain_secret(service, account)
 }
 
-/// Open a URL in the user's default browser (non-blocking, best-effort).
+/// Open an `http(s)://` URL in the user's default browser (non-blocking, best-effort).
+/// Any other scheme, or a URL with whitespace/quote/control characters, is refused.
 pub fn open_browser(url: &str) -> Result<()> {
+    validate_browser_url(url)?;
     imp::open_browser(url)
 }
 
@@ -152,6 +506,44 @@ pub fn is_process_alive(pid: u32) -> bool {
 /// Return a stable process start token (`ps lstart` on macOS, `linux:<boot_id>:<starttime>` on Linux, creation time on Windows).
 pub fn process_start_token(pid: u32) -> Option<String> {
     imp::process_start_token(pid)
+}
+
+/// `true` when `expected.pid` is alive and matches `expected` (start token, command line substring)
+/// under the same rule [`terminate_verified_process`] applies — without signalling the process.
+pub fn process_identity_matches(expected: &ProcessIdentity) -> bool {
+    is_process_alive(expected.pid) && imp::verify_process_identity(expected).is_ok()
+}
+
+/// The one identity rule for every OS: a recorded start token must equal the live one, and a
+/// recorded command substring must appear in the live command line. The OS supplies how to read
+/// both (lazily: a check that is not requested never queries the OS).
+pub(crate) fn check_process_identity(
+    expected: &ProcessIdentity,
+    start_token: impl FnOnce() -> Option<String>,
+    command_line: impl FnOnce() -> Option<String>,
+) -> Result<()> {
+    if let Some(ref want_token) = expected.start_token {
+        let actual = start_token();
+        if actual.as_deref() != Some(want_token.as_str()) {
+            anyhow::bail!(
+                "refused to signal pid {}: start token mismatch (expected {:?}, actual {:?})",
+                expected.pid,
+                want_token,
+                actual
+            );
+        }
+    }
+    if let Some(ref needle) = expected.command_contains {
+        let actual = command_line().unwrap_or_default();
+        if !actual.contains(needle.as_str()) {
+            anyhow::bail!(
+                "refused to signal pid {}: command does not contain {:?}",
+                expected.pid,
+                needle
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Verify that `pid` matches `expected` identity and terminate it gracefully (or forcefully after timeout).
@@ -177,6 +569,8 @@ pub fn create_private_dir_all(path: &Path) -> Result<()> {
 }
 
 /// Create a multicall link or launcher shim for `alias_name` pointing to `target_bin` inside `bin_dir`.
+/// `target_bin` must exist. Refuses to replace the target binary itself or to create a self/cyclic
+/// link; an existing symlink that already resolves to `target_bin` is left as it is.
 pub fn create_multicall_link(target_bin: &Path, bin_dir: &Path, alias_name: &str) -> Result<PathBuf> {
     imp::create_multicall_link(target_bin, bin_dir, alias_name)
 }
@@ -186,7 +580,8 @@ pub fn remove_multicall_link(bin_dir: &Path, alias_name: &str) -> Result<bool> {
     imp::remove_multicall_link(bin_dir, alias_name)
 }
 
-/// Resolve a binary name against `PATH` (handling `.exe`/`.com` on Windows).
+/// Resolve a binary name against `PATH`: Unix requires an execute bit; Windows tries
+/// `.exe`, `.com`, `.cmd`, `.bat` before the bare name (an npm POSIX shim is not runnable there).
 pub fn resolve_binary_in_path(name: &str) -> Option<PathBuf> {
     imp::resolve_binary_in_path(name)
 }
@@ -439,6 +834,317 @@ mod tests {
         write_atomic_file(&path, b"{\"ok\":true}\n", true).unwrap();
         let read = std::fs::read_to_string(&path).unwrap();
         assert_eq!(read, "{\"ok\":true}\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn identity_rule_checks_only_what_was_recorded() {
+        let ident = |token: Option<&str>, cmd: Option<&str>| ProcessIdentity {
+            pid: 42,
+            start_token: token.map(str::to_string),
+            command_contains: cmd.map(str::to_string),
+        };
+        let live = |s: &str| {
+            let s = s.to_string();
+            move || Some(s)
+        };
+        let never = || -> Option<String> { panic!("unrequested check must not query the OS") };
+        assert!(check_process_identity(&ident(None, None), never, never).is_ok());
+        assert!(check_process_identity(&ident(Some("t1"), None), live("t1"), never).is_ok());
+        assert!(check_process_identity(&ident(Some("t1"), None), live("t2"), never).is_err());
+        assert!(check_process_identity(&ident(Some("t1"), None), || None, never).is_err());
+        assert!(check_process_identity(&ident(None, Some("team")), never, live("/bin/teamproxy claude server")).is_ok());
+        assert!(check_process_identity(&ident(None, Some("team")), never, live("/usr/bin/sleep 5")).is_err());
+        assert!(check_process_identity(&ident(None, Some("team")), never, || None).is_err());
+    }
+
+    #[test]
+    fn process_identity_matches_live_process_without_signalling_it() {
+        let pid = std::process::id();
+        let me = ProcessIdentity {
+            pid,
+            start_token: process_start_token(pid),
+            command_contains: None,
+        };
+        assert!(process_identity_matches(&me));
+        assert!(!process_identity_matches(&ProcessIdentity {
+            start_token: Some("not-the-real-token".into()),
+            ..me.clone()
+        }));
+        assert!(!process_identity_matches(&ProcessIdentity {
+            command_contains: Some("\u{1}no-such-command-substring\u{1}".into()),
+            ..me.clone()
+        }));
+        // Still alive: matching never signals.
+        assert!(is_process_alive(pid));
+    }
+
+    #[test]
+    fn atomic_temp_paths_never_repeat_within_a_process() {
+        let target = Path::new("/tmp/x/teamclaude.json");
+        let names: std::collections::HashSet<PathBuf> =
+            (0..1000).map(|_| atomic_temp_path(target)).collect();
+        assert_eq!(names.len(), 1000);
+        assert!(names.iter().all(|p| p.parent() == target.parent()));
+    }
+
+    #[test]
+    fn concurrent_atomic_writes_to_one_file_all_succeed() {
+        let dir = unique_test_dir("atomic-race");
+        let path = dir.join("cfg.json");
+        let handles: Vec<_> = (0..16)
+            .map(|i| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..20 {
+                        write_atomic_file(&path, format!("writer-{i}").as_bytes(), true)?;
+                    }
+                    anyhow::Ok(())
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap().unwrap();
+        }
+        assert!(std::fs::read_to_string(&path).unwrap().starts_with("writer-"));
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name() != "cfg.json")
+            .collect();
+        assert!(leftovers.is_empty(), "temp files left behind: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn browser_urls_must_be_plain_http_or_https() {
+        assert!(validate_browser_url("https://claude.ai/oauth/authorize?a=1&b=2").is_ok());
+        assert!(validate_browser_url("HTTP://127.0.0.1:3456/x").is_ok());
+        for bad in [
+            "file:///etc/passwd",
+            "calc.exe",
+            "javascript:alert(1)",
+            "https://",
+            "https://a.example/ & calc",
+            "https://a.example/\"x",
+            "https://a.example/\nx",
+            "ms-settings:privacy",
+        ] {
+            assert!(validate_browser_url(bad).is_err(), "{bad:?} must be refused");
+            assert!(open_browser(bad).is_err(), "{bad:?} must never reach the OS opener");
+        }
+    }
+
+    #[test]
+    fn launchctl_list_parsing_handles_running_stopped_and_header() {
+        let out = "PID\tStatus\tLabel\n\
+                   812\t0\tcom.hyeongsu.teamclaude\n\
+                   -\t78\tcom.hyeongsu.teamcodex\n\
+                   -\t0\tcom.teamproxy.claude\n\
+                   garbage line\n";
+        let entries = launchd::parse_launchctl_list(out);
+        assert_eq!(
+            entries,
+            vec![
+                launchd::LaunchctlEntry { pid: Some(812), label: "com.hyeongsu.teamclaude".into() },
+                launchd::LaunchctlEntry { pid: None, label: "com.hyeongsu.teamcodex".into() },
+                launchd::LaunchctlEntry { pid: None, label: "com.teamproxy.claude".into() },
+            ]
+        );
+        assert!(launchd::find_entry(&entries, "com.teamproxy.claude").is_some());
+        assert!(launchd::find_entry(&entries, "com.teamproxy.grok").is_none());
+    }
+
+    #[test]
+    fn plist_env_value_round_trips_rendered_plist() {
+        for value in [
+            "/Users/u/.config/teamclaude.json",
+            "/Users/홍 길동/a&b <c> \"d\" 'e'/teamclaude.json",
+            "/Users/u/&amp;literal/c.json",
+        ] {
+            let config = ServiceConfig {
+                pool: "claude".to_string(),
+                label: "com.teamproxy.claude".to_string(),
+                program: PathBuf::from("/Users/u/.local/bin/teamproxy"),
+                args: vec!["claude".to_string(), "server".to_string()],
+                env: vec![
+                    ("TEAMCLAUDE_PROVIDER".to_string(), "claude".to_string()),
+                    ("TEAMCLAUDE_CONFIG".to_string(), value.to_string()),
+                ],
+                log_path: PathBuf::from("/Users/u/Library/Logs/teamproxy/claude.log"),
+            };
+            let plist = launchd::render_plist(&config);
+            assert_eq!(
+                launchd::plist_env_value(&plist, SERVICE_CONFIG_ENV).as_deref(),
+                Some(value),
+                "{plist}"
+            );
+            assert_eq!(
+                launchd::plist_env_value(&plist, "TEAMCLAUDE_PROVIDER").as_deref(),
+                Some("claude")
+            );
+            assert_eq!(launchd::plist_env_value(&plist, "MISSING"), None);
+            // `Label`/`StandardOutPath` keys outside the env dict never match.
+            assert_eq!(launchd::plist_env_value(&plist, "Label"), None);
+        }
+        let no_env = launchd::render_plist(&ServiceConfig {
+            pool: "codex".to_string(),
+            label: "com.teamproxy.codex".to_string(),
+            program: PathBuf::from("/bin/teamproxy"),
+            args: Vec::new(),
+            env: Vec::new(),
+            log_path: PathBuf::from("/tmp/l.log"),
+        });
+        assert_eq!(launchd::plist_env_value(&no_env, SERVICE_CONFIG_ENV), None);
+    }
+
+    #[test]
+    fn service_labels_map_back_to_their_pool() {
+        assert_eq!(launchd::pool_for_service_label("com.teamproxy.claude"), Some("claude"));
+        assert_eq!(launchd::pool_for_service_label("kr.selvi.teamproxy.codex"), Some("codex"));
+        assert_eq!(launchd::pool_for_service_label("com.hyeongsu.teamclaude"), Some("claude"));
+        assert_eq!(launchd::pool_for_service_label("com.hyeongsu.teamcursor"), Some("cursor"));
+        assert_eq!(launchd::pool_for_service_label("com.hyeongsu.teambuild"), Some("cursor"));
+        assert_eq!(launchd::pool_for_service_label("com.teamproxy.gateway"), Some("gateway"));
+        assert_eq!(launchd::pool_for_service_label("com.teamproxy.gui"), None);
+    }
+
+    #[test]
+    fn legacy_services_are_found_by_launchd_entry_or_plist_and_skip_the_managed_label() {
+        let entries = launchd::parse_launchctl_list(
+            "PID\tStatus\tLabel\n812\t0\tcom.hyeongsu.teambuild\n-\t0\tcom.teamproxy.cursor\n",
+        );
+        let plist_dir = PathBuf::from("/Users/u/Library/LaunchAgents");
+        let plists = |label: &str| {
+            (label == "com.hyeongsu.teamcursor").then(|| plist_dir.join(format!("{label}.plist")))
+        };
+        let found = launchd::legacy_services_from("cursor", None, &entries, plists);
+        assert_eq!(
+            found,
+            vec![
+                LegacyService {
+                    label: "com.hyeongsu.teambuild".into(),
+                    path: None,
+                    loaded: true,
+                    running: true,
+                    pid: Some(812),
+                },
+                LegacyService {
+                    label: "com.hyeongsu.teamcursor".into(),
+                    path: Some(plist_dir.join("com.hyeongsu.teamcursor.plist")),
+                    loaded: false,
+                    running: false,
+                    pid: None,
+                },
+            ]
+        );
+        let excluded =
+            launchd::legacy_services_from("cursor", Some("com.hyeongsu.teambuild"), &entries, plists);
+        assert_eq!(excluded.len(), 1);
+        assert_eq!(excluded[0].label, "com.hyeongsu.teamcursor");
+        assert!(launchd::legacy_services_from("grok", None, &entries, |_| None).is_empty());
+
+        assert_eq!(
+            launchd::legacy_running_detail(&found).as_deref(),
+            Some("legacy LaunchAgent running: com.hyeongsu.teambuild (pid 812)")
+        );
+        assert_eq!(launchd::legacy_running_detail(&excluded), None);
+    }
+
+    #[test]
+    fn legacy_backup_path_never_overwrites_and_never_ends_in_plist() {
+        let dir = Path::new("/backup");
+        let first = launchd::legacy_backup_path(dir, "com.hyeongsu.teamclaude", 1700000000, |_| false);
+        assert_eq!(
+            first,
+            dir.join("com.hyeongsu.teamclaude.plist.teamproxy-legacy-bak-1700000000")
+        );
+        let taken = [first.clone(), dir.join("com.hyeongsu.teamclaude.plist.teamproxy-legacy-bak-1700000000-1")];
+        let third = launchd::legacy_backup_path(dir, "com.hyeongsu.teamclaude", 1700000000, |p| {
+            taken.iter().any(|t| t == p)
+        });
+        assert_eq!(
+            third,
+            dir.join("com.hyeongsu.teamclaude.plist.teamproxy-legacy-bak-1700000000-2")
+        );
+        assert!(!third.to_string_lossy().ends_with(".plist"));
+    }
+
+    #[test]
+    fn multicall_link_plan_refuses_self_and_target_replacement() {
+        let dir = unique_test_dir("link-plan");
+        let target = dir.join("teamproxy");
+        std::fs::write(&target, b"bin").unwrap();
+        assert!(plan_multicall_link(&dir.join("missing"), &dir.join("teamclaude")).is_err());
+        assert_eq!(
+            plan_multicall_link(&target, &target).unwrap(),
+            ExistingLink::AlreadyTarget
+        );
+        assert_eq!(
+            plan_multicall_link(&target, &dir.join("teamclaude")).unwrap(),
+            ExistingLink::Absent
+        );
+        std::fs::write(dir.join("stale.cmd"), b"old shim").unwrap();
+        assert_eq!(
+            plan_multicall_link(&target, &dir.join("stale.cmd")).unwrap(),
+            ExistingLink::Replace
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn multicall_link_never_deletes_target_or_creates_a_cycle() {
+        let dir = unique_test_dir("link-unix");
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let target = bin.join("teamproxy");
+        std::fs::write(&target, b"real-binary").unwrap();
+
+        // alias == target file name in the same dir: the binary is left untouched (not deleted/relinked).
+        assert_eq!(create_multicall_link(&target, &bin, "teamproxy").unwrap(), target);
+        assert!(!std::fs::symlink_metadata(&target).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read(&target).unwrap(), b"real-binary");
+
+        // Normal link, then an idempotent re-run.
+        let link = create_multicall_link(&target, &bin, "teamclaude").unwrap();
+        assert_eq!(std::fs::read_link(&link).unwrap(), target);
+        assert_eq!(create_multicall_link(&target, &bin, "teamclaude").unwrap(), link);
+
+        // Target given through the alias link itself (`teamclaude install` run via the link): no self-loop.
+        create_multicall_link(&link, &bin, "teamclaude").unwrap();
+        assert_eq!(std::fs::read_link(&link).unwrap(), target);
+        assert_eq!(std::fs::read(&link).unwrap(), b"real-binary");
+
+        // Target reached through another link that points at the alias: still resolves, no cycle.
+        let via = dir.join("via");
+        std::os::unix::fs::symlink(&link, &via).unwrap();
+        create_multicall_link(&via, &bin, "teamclaude").unwrap();
+        assert_eq!(std::fs::read(&via).unwrap(), b"real-binary");
+
+        // A stale link to some other file is replaced.
+        let other = dir.join("old-teamproxy");
+        std::fs::write(&other, b"old").unwrap();
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&other, &link).unwrap();
+        create_multicall_link(&target, &bin, "teamclaude").unwrap();
+        assert_eq!(std::fs::read_link(&link).unwrap(), target);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_binary_requires_execute_bit() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = unique_test_dir("exec-bit");
+        let plain = dir.join("tool-plain");
+        let exe = dir.join("tool-exe");
+        std::fs::write(&plain, b"#!/bin/sh\n").unwrap();
+        std::fs::write(&exe, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(resolve_binary_in_path(&plain.to_string_lossy()), None);
+        assert_eq!(resolve_binary_in_path(&exe.to_string_lossy()), Some(exe.clone()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

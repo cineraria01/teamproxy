@@ -8,7 +8,7 @@ use std::os::unix::fs::{symlink, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 pub const PLATFORM_NAME: &str = "linux";
 
@@ -55,18 +55,80 @@ fn unit_path(label: &str) -> PathBuf {
     systemd_user_dir().join(name)
 }
 
+/// One systemd word: `%` doubled (systemd expands `%h`, `%u`… specifiers in `ExecStart=` and
+/// `Environment=`), quoted with C escapes when it holds whitespace, `"` or `\`.
 fn systemd_escape(arg: &str) -> String {
+    let arg = arg.replace('%', "%%");
     if arg.is_empty() || arg.chars().any(|c| c.is_whitespace() || c == '"' || c == '\\') {
         format!("\"{}\"", arg.replace('\\', "\\\\").replace('"', "\\\""))
     } else {
-        arg.to_string()
+        arg
     }
 }
 
+/// `ExecStart=` word: additionally `$` → `$$`, since systemd substitutes `$VAR` there.
+fn systemd_exec_word(arg: &str) -> String {
+    systemd_escape(&arg.replace('$', "$$"))
+}
+
+/// Words of a systemd value line, undoing [`systemd_escape`] (quotes, `\\`/`\"`, `%%`).
+fn systemd_words(value: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut chars = value.chars().peekable();
+    loop {
+        while chars.next_if(|c| c.is_whitespace()).is_some() {}
+        let Some(&first) = chars.peek() else { break };
+        let mut word = String::new();
+        if first == '"' {
+            chars.next();
+            while let Some(c) = chars.next() {
+                match c {
+                    '"' => break,
+                    '\\' => word.extend(chars.next()),
+                    other => word.push(other),
+                }
+            }
+        } else {
+            while let Some(c) = chars.next_if(|c| !c.is_whitespace()) {
+                if c == '\\' {
+                    word.extend(chars.next());
+                } else {
+                    word.push(c);
+                }
+            }
+        }
+        words.push(word.replace("%%", "%"));
+    }
+    words
+}
+
+/// Value of `key` from the unit's `Environment=` lines (the inverse of [`render_unit`]).
+fn unit_env_value(unit: &str, key: &str) -> Option<String> {
+    let mut found = None;
+    for line in unit.lines() {
+        let Some(rest) = line.trim().strip_prefix("Environment=") else {
+            continue;
+        };
+        for word in systemd_words(rest) {
+            if let Some((k, v)) = word.split_once('=') {
+                if k == key {
+                    found = Some(v.to_string());
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Environment value `key` recorded in the installed unit of `label`.
+pub(crate) fn service_env_value(label: &str, key: &str) -> Option<String> {
+    unit_env_value(&fs::read_to_string(unit_path(label)).ok()?, key)
+}
+
 fn render_unit(config: &ServiceConfig) -> String {
-    let mut exec_parts = vec![systemd_escape(&config.program.to_string_lossy())];
+    let mut exec_parts = vec![systemd_exec_word(&config.program.to_string_lossy())];
     for a in &config.args {
-        exec_parts.push(systemd_escape(a));
+        exec_parts.push(systemd_exec_word(a));
     }
     let exec_start = exec_parts.join(" ");
     let mut env_lines = String::new();
@@ -105,15 +167,18 @@ pub fn service_install(config: &ServiceConfig) -> Result<ServiceStatus> {
     let _ = Command::new("systemctl")
         .args(["--user", "daemon-reload"])
         .status();
-    let out = Command::new("systemctl")
-        .args(["--user", "enable", "--now", &config.label])
-        .output()
-        .context("failed to run systemctl --user enable --now")?;
-    if !out.status.success() {
-        return Err(anyhow!(
-            "systemctl enable --now failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+    // `enable --now` leaves an already running unit on its old binary/env; restart always runs the new unit.
+    for verb in ["enable", "restart"] {
+        let out = Command::new("systemctl")
+            .args(["--user", verb, &config.label])
+            .output()
+            .with_context(|| format!("failed to run systemctl --user {verb}"))?;
+        if !out.status.success() {
+            return Err(anyhow!(
+                "systemctl {verb} failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
     }
     service_status(&config.label)
 }
@@ -162,6 +227,7 @@ pub fn service_status(label: &str) -> Result<ServiceStatus> {
         running: active,
         pid,
         detail: Some(if active { "systemd active" } else { "systemd inactive" }.to_string()),
+        legacy: Vec::new(),
     })
 }
 
@@ -251,7 +317,18 @@ pub fn is_process_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
-    Path::new(&format!("/proc/{pid}")).exists()
+    match fs::read_to_string(format!("/proc/{pid}/stat")) {
+        // A zombie (`Z`) or dead (`X`) entry keeps `/proc/<pid>` but is no longer running.
+        Ok(stat) => !matches!(proc_stat_state(&stat), Some('Z' | 'X')),
+        Err(_) => Path::new(&format!("/proc/{pid}")).exists(),
+    }
+}
+
+/// State letter from `/proc/<pid>/stat` (the field right after the `)` closing the command name,
+/// which may itself contain spaces and parentheses).
+fn proc_stat_state(stat: &str) -> Option<char> {
+    let close = stat.rfind(')')?;
+    stat.get(close + 1..)?.split_whitespace().next()?.chars().next()
 }
 
 pub fn process_start_token(pid: u32) -> Option<String> {
@@ -289,31 +366,19 @@ fn process_command_line(pid: u32) -> Option<String> {
     Some(text)
 }
 
+pub(crate) fn verify_process_identity(expected: &ProcessIdentity) -> Result<()> {
+    crate::check_process_identity(
+        expected,
+        || process_start_token(expected.pid),
+        || process_command_line(expected.pid),
+    )
+}
+
 pub fn terminate_verified_process(expected: &ProcessIdentity) -> Result<bool> {
     if !is_process_alive(expected.pid) {
         return Ok(false);
     }
-    if let Some(ref want_token) = expected.start_token {
-        let actual = process_start_token(expected.pid);
-        if actual.as_deref() != Some(want_token.as_str()) {
-            return Err(anyhow!(
-                "refused to signal pid {}: start token mismatch (expected {:?}, actual {:?})",
-                expected.pid,
-                want_token,
-                actual
-            ));
-        }
-    }
-    if let Some(ref needle) = expected.command_contains {
-        let actual = process_command_line(expected.pid).unwrap_or_default();
-        if !actual.contains(needle) {
-            return Err(anyhow!(
-                "refused to signal pid {}: command does not contain {:?}",
-                expected.pid,
-                needle
-            ));
-        }
-    }
+    verify_process_identity(expected)?;
     let _ = Command::new("kill")
         .args(["-TERM", &expected.pid.to_string()])
         .status();
@@ -351,15 +416,7 @@ pub fn write_atomic_file(path: &Path, content: &[u8], secret_mode: bool) -> Resu
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let file_name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| "file".to_string());
-    let tmp = path.with_file_name(format!(".{file_name}.tmp-{}-{stamp}", std::process::id()));
+    let tmp = crate::atomic_temp_path(path);
     let mode = if secret_mode { 0o600 } else { 0o644 };
     {
         let mut f = OpenOptions::new()
@@ -383,11 +440,19 @@ pub fn write_atomic_file(path: &Path, content: &[u8], secret_mode: bool) -> Resu
 pub fn create_multicall_link(target_bin: &Path, bin_dir: &Path, alias_name: &str) -> Result<PathBuf> {
     fs::create_dir_all(bin_dir)?;
     let link_path = bin_dir.join(alias_name);
-    if link_path.symlink_metadata().is_ok() {
-        fs::remove_file(&link_path)?;
+    match crate::plan_multicall_link(target_bin, &link_path)? {
+        crate::ExistingLink::AlreadyTarget => return Ok(link_path),
+        crate::ExistingLink::Replace => fs::remove_file(&link_path)?,
+        crate::ExistingLink::Absent => {}
     }
     symlink(target_bin, &link_path)?;
     Ok(link_path)
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    fs::metadata(path)
+        .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
 }
 
 pub fn remove_multicall_link(bin_dir: &Path, alias_name: &str) -> Result<bool> {
@@ -402,12 +467,12 @@ pub fn remove_multicall_link(bin_dir: &Path, alias_name: &str) -> Result<bool> {
 pub fn resolve_binary_in_path(name: &str) -> Option<PathBuf> {
     let candidate = PathBuf::from(name);
     if name.contains('/') {
-        return candidate.is_file().then_some(candidate);
+        return is_executable_file(&candidate).then_some(candidate);
     }
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
         let p = dir.join(name);
-        if p.is_file() {
+        if is_executable_file(&p) {
             return Some(p);
         }
     }
@@ -431,6 +496,15 @@ pub fn default_agy_bin_candidates() -> Vec<PathBuf> {
     }
     out.push(home_dir().join(".local").join("bin").join("agy"));
     out
+}
+
+/// Legacy `com.hyeongsu.team*` services only ever existed as macOS LaunchAgents.
+pub fn detect_legacy_services(_pool: &str) -> Vec<crate::LegacyService> {
+    Vec::new()
+}
+
+pub fn retire_legacy_services(_pool: &str) -> Result<Vec<crate::LegacyService>> {
+    Ok(Vec::new())
 }
 
 pub fn default_codex_bin_candidates() -> Vec<PathBuf> {
@@ -701,5 +775,76 @@ pub(crate) fn acquire_single_instance(
             Ok(SingleInstanceOutcome::Secondary { notified })
         }
         Err(fs::TryLockError::Error(err)) => Err(err.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unit_config(env_value: &str) -> ServiceConfig {
+        ServiceConfig {
+            pool: "claude".to_string(),
+            label: "teamclaude".to_string(),
+            program: PathBuf::from("/home/u/.local/bin/teamproxy"),
+            args: vec!["claude".to_string(), "server".to_string()],
+            env: vec![
+                ("TEAMCLAUDE_PROVIDER".to_string(), "claude".to_string()),
+                ("TEAMCLAUDE_CONFIG".to_string(), env_value.to_string()),
+            ],
+            log_path: PathBuf::from("/home/u/.local/state/teamproxy/logs/claude.log"),
+        }
+    }
+
+    #[test]
+    fn unit_env_value_round_trips_rendered_unit() {
+        for value in [
+            "/home/u/.config/teamclaude.json",
+            "/home/홍 길동/my configs/team\"claude\".json",
+            r"/home/u/back\slash/100%/$HOME/c.json",
+        ] {
+            let unit = render_unit(&unit_config(value));
+            assert_eq!(unit_env_value(&unit, "TEAMCLAUDE_CONFIG").as_deref(), Some(value), "{unit}");
+            assert_eq!(unit_env_value(&unit, "TEAMCLAUDE_PROVIDER").as_deref(), Some("claude"));
+            assert_eq!(unit_env_value(&unit, "MISSING"), None);
+        }
+    }
+
+    #[test]
+    fn unit_escapes_systemd_specifiers_and_exec_variables() {
+        let mut config = unit_config("/data/100%h.json");
+        config.args = vec!["$HOME".to_string(), "50%".to_string()];
+        let unit = render_unit(&config);
+        assert!(unit.contains("Environment=TEAMCLAUDE_CONFIG=/data/100%%h.json\n"), "{unit}");
+        assert!(unit.contains("ExecStart=/home/u/.local/bin/teamproxy $$HOME 50%%\n"), "{unit}");
+        assert_eq!(systemd_words("a \"b c\" d\\ e"), vec!["a", "b c", "d e"]);
+    }
+
+    #[test]
+    fn proc_stat_state_reads_letter_after_command_name() {
+        assert_eq!(proc_stat_state("123 (bash) S 1 123 123 0"), Some('S'));
+        assert_eq!(proc_stat_state("77 (we ird) (x)) Z 1 77"), Some('Z'));
+        assert_eq!(proc_stat_state("9 (srv) X 1"), Some('X'));
+        assert_eq!(proc_stat_state("garbage"), None);
+    }
+
+    #[test]
+    fn zombie_child_is_not_alive() {
+        let mut child = Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        // Not reaped yet: once it exits it stays a zombie (`Z`) with `/proc/<pid>` still present.
+        let mut zombie = false;
+        for _ in 0..200 {
+            let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+            if proc_stat_state(&stat) == Some('Z') {
+                zombie = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(zombie, "child should become a zombie before being reaped");
+        assert!(Path::new(&format!("/proc/{pid}")).exists());
+        assert!(!is_process_alive(pid));
+        child.wait().unwrap();
     }
 }
