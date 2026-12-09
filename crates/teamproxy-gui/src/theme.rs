@@ -224,6 +224,23 @@ pub fn badge_style(bg: Color, fg: Color) -> impl Fn(&Theme) -> container::Style 
     }
 }
 
+/// Full-width notice box (error banner, warnings): a squared box, not a pill — a pill radius on
+/// a multi-line message clips its corners.
+pub const ALERT_BOX_RADIUS: f32 = 8.0;
+
+pub fn alert_box_style(bg: Color, fg: Color) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(bg)),
+        text_color: Some(fg),
+        border: Border {
+            color: Color { a: 0.45, ..fg },
+            width: 1.0,
+            radius: ALERT_BOX_RADIUS.into(),
+        },
+        ..Default::default()
+    }
+}
+
 pub fn dot_style(color: Color) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
         background: Some(Background::Color(color)),

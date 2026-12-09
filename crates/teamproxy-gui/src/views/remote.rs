@@ -7,6 +7,10 @@ use iced::widget::{button, column, container, row, rule, space, text, text_input
 use iced::{Alignment, Element, Length};
 use teamproxy_core::config::PoolKind;
 
+/// Shown while `allowLogins` is empty: the server then refuses every remote request (403).
+pub const ALLOW_LOGINS_EMPTY_TEXT: &str =
+    "허용 Tailscale 로그인: 미설정 (모든 원격 요청이 403 차단됨 — 허용 로그인을 추가하세요)";
+
 pub fn view(state: &AppState) -> Element<'_, Message> {
     let mode = state.theme_mode;
     let p = theme::palette(mode);
@@ -43,11 +47,64 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
     } else {
         mask_secret(&rem.token)
     };
-    let logins_text = if rem.allow_logins.is_empty() {
-        "제한 없음 (원격 토큰 인증 사용)".to_string()
+    // The server answers only the Tailscale logins listed here; an empty list blocks everyone.
+    let logins_header: Element<'_, Message> = if rem.allow_logins.is_empty() {
+        container(
+            text(ALLOW_LOGINS_EMPTY_TEXT)
+                .size(12)
+                .color(p.warning),
+        )
+        .width(Length::Fill)
+        .padding([8, 12])
+        .style(theme::alert_box_style(p.warning_soft, p.warning))
+        .into()
     } else {
-        rem.allow_logins.join(", ")
+        text(format!("허용 Tailscale 로그인 ({}개)", rem.allow_logins.len()))
+            .size(12)
+            .color(p.text_muted)
+            .into()
     };
+    let mut logins_col = column![logins_header].spacing(6);
+    for login in &rem.allow_logins {
+        logins_col = logins_col.push(
+            container(
+                row![
+                    text(login).size(13).color(p.text),
+                    space::horizontal(),
+                    button(text("삭제").size(12))
+                        .padding([5, 10])
+                        .style(theme::btn_danger(mode))
+                        .on_press_maybe(
+                            (!busy).then(|| Message::RemoveRemoteAllowLogin(login.clone())),
+                        ),
+                ]
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding([6, 12])
+            .style(theme::subtle_box_style(mode)),
+        );
+    }
+    logins_col = logins_col.push(
+        row![
+            text_input("허용할 Tailscale 로그인 (예: user@example.com)", &state.remote_allow_login_input)
+                .padding(9)
+                .style(theme::input_style(mode))
+                .on_input(Message::RemoteAllowLoginChanged)
+                .on_submit_maybe((!busy).then_some(Message::SubmitRemoteAllowLogin)),
+            button(text("추가").size(12))
+                .padding([9, 16])
+                .style(theme::btn_primary(mode))
+                .on_press_maybe((!busy).then_some(Message::SubmitRemoteAllowLogin)),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    );
+    logins_col = logins_col.push(
+        text("원격 공유를 켤 때 목록이 비어 있으면 이 컴퓨터의 Tailscale 로그인이 자동으로 등록됩니다.")
+            .size(11)
+            .color(p.text_dim),
+    );
 
     let host_card = container(
         column![
@@ -73,9 +130,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
             ))
             .size(12)
             .color(p.text_muted),
-            text(format!("허용 Tailscale 로그인: {logins_text}"))
-                .size(12)
-                .color(p.text_muted),
+            logins_col,
             text("원격 접속 토큰").size(12).color(p.text_muted),
             container(
                 row![
@@ -169,13 +224,15 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
                 text_input("예: https://my-mac.tail1234.ts.net:8443", &state.remote_client_url_input)
                     .padding(10)
                     .style(theme::input_style(mode))
-                    .on_input(Message::RemoteClientUrlChanged),
+                    .on_input(Message::RemoteClientUrlChanged)
+                    .on_submit_maybe((!busy).then_some(Message::SubmitRemoteClientConnect)),
                 text("원격 접속 토큰").size(12).color(p.text_muted),
                 text_input("호스트에서 복사한 원격 토큰 입력", &state.remote_client_token_input)
                     .secure(true)
                     .padding(10)
                     .style(theme::input_style(mode))
-                    .on_input(Message::RemoteClientTokenChanged),
+                    .on_input(Message::RemoteClientTokenChanged)
+                    .on_submit_maybe((!busy).then_some(Message::SubmitRemoteClientConnect)),
                 row![
                     button(text("원격 풀 연결").size(13))
                         .padding([9, 18])
@@ -195,4 +252,16 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
         .spacing(18)
         .width(Length::Fill)
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_allow_list_is_shown_as_blocking_not_unrestricted() {
+        assert!(ALLOW_LOGINS_EMPTY_TEXT.contains("미설정"));
+        assert!(ALLOW_LOGINS_EMPTY_TEXT.contains("403"));
+        assert!(!ALLOW_LOGINS_EMPTY_TEXT.contains("제한 없음"));
+    }
 }

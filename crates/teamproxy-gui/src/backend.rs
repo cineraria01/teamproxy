@@ -7,28 +7,30 @@ use futures_util::Stream;
 use http::Method;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
-use teamproxy_core::app_json::mask_email;
+use teamproxy_core::app_json::{describe_error_reason_ko, mask_email};
 use teamproxy_core::byok::{
     clear_shared_byok_basic_auth, disable_byok, enable_byok, ensure_shared_byok_config,
     format_byok_base_url, get_shared_byok_path, normalize_byok_config_with_shared,
-    rotate_byok_key, rotate_shared_byok_key, set_shared_byok_basic_auth, SharedByokConfig,
-    DEFAULT_BYOK_PREFIX, DEFAULT_MAX_CONCURRENT, DEFAULT_MIN_USABLE_ACCOUNTS,
+    rotate_byok_key, rotate_shared_byok_key, set_shared_byok_basic_auth, set_shared_byok_enabled,
+    SharedByokConfig, DEFAULT_BYOK_PREFIX, DEFAULT_MAX_CONCURRENT, DEFAULT_MIN_USABLE_ACCOUNTS,
 };
 use teamproxy_core::config::{
-    atomic_config_update, clear_server_state, get_config_path, get_quota_cache_path,
-    get_server_state_path, load_config, load_or_create_config, now_ms, plan_oauth_import,
-    pool_config_path, read_server_state, AccountConfig, OAuthImportInput, PoolKind,
-    RemoteClientConfig, RemoteConfig, ServerStateFile, TeamProxyConfig,
+    atomic_config_update, get_config_path, get_quota_cache_path, get_server_state_path,
+    load_config, load_or_create_config, now_ms, plan_oauth_import, pool_config_path,
+    read_server_state, AccountConfig, OAuthImportInput, PoolKind, RemoteClientConfig,
+    RemoteConfig, TeamProxyConfig,
 };
+use teamproxy_core::lifecycle::{RestartPlan, SyncOutcome};
 use teamproxy_core::subscription::normalize_subscription_cancellation;
 use teamproxy_core::metrics::HostTracker;
 use teamproxy_core::providers::agy::{
-    load_agy_code_assist, login_agy_oauth, parse_agy_credentials, parse_agy_stored_login,
-    read_agy_keychain_login, resolve_agy_bin, resolve_agy_oauth_client,
+    login_agy_oauth, parse_agy_credentials, parse_agy_stored_login, read_agy_keychain_login,
+    resolve_agy_bin, resolve_agy_oauth_client,
 };
 use teamproxy_core::providers::anthropic::{
     fetch_profile, import_credentials as import_claude_credentials,
@@ -37,25 +39,24 @@ use teamproxy_core::providers::anthropic::{
 use teamproxy_core::providers::codex::{
     import_codex_credentials, resolve_codex_cli_bin, revoke_codex_refresh_token,
 };
-use teamproxy_core::providers::cursor::{
-    fetch_cursor_me, login_cursor_browser, read_cursor_local_login,
-};
+use teamproxy_core::providers::cursor::{login_cursor_browser, read_cursor_local_login};
 use teamproxy_core::providers::enrich::enrich_oauth_input;
 use teamproxy_core::providers::gateway::{
     join_gateway_upstream_url, resolve_account_base_url, GatewayPreset,
 };
-use teamproxy_core::providers::grok::{
-    fetch_grok_user, login_grok_device, read_grok_auth_file,
-};
+use teamproxy_core::providers::grok::{login_grok_device, read_grok_auth_file};
 use teamproxy_core::tls::build_http_client;
 use teamproxy_platform::{
-    autostart_disable, autostart_enable, autostart_status, create_multicall_link, default_bin_dir,
-    default_config_dir, default_log_dir, default_tailscale_bin, detect_legacy_services,
-    expand_tilde, is_process_alive, open_browser, platform_name, process_identity_matches,
-    remove_multicall_link, resolve_binary_in_path, restart_legacy_services,
-    retire_legacy_services, send_sighup, stop_legacy_services,
-    service_install, service_start, service_status, service_stop, service_uninstall,
-    terminate_verified_process, write_atomic_file, LegacyService, ProcessIdentity, ServiceConfig,
+    autostart_disable, autostart_enable, autostart_status, create_multicall_link,
+    create_unique_private_dir, default_bin_dir, default_config_dir, default_log_dir,
+    default_tailscale_bin, expand_tilde, is_process_alive, open_browser, platform_name,
+    private_temp_root, remove_multicall_link, resolve_binary_in_path, service_install,
+    service_status, service_stop, service_uninstall, write_atomic_file, LegacyService,
+    ServiceConfig,
+};
+use teamproxy_server::lifecycle::{
+    local_server_port, notify_running_server_sync as notify_server_sync, probe_local_server,
+    restart_local_server, stop_local_server, RestartReport, StopReport,
 };
 use teamproxy_server::remote::{
     new_remote_token, normalize_client_url, remote_call, valid_remote_token,
@@ -124,7 +125,15 @@ pub struct AccountCardVm {
     pub is_active: bool,
     pub is_manual: bool,
     pub active_requests: u64,
+    /// Korean description of the server `errorReason` code (shared CLI/GUI table), ending in
+    /// the raw code for support/search.
     pub error_message: Option<String>,
+    /// Re-login fixes the error (shared table), so the card offers one-click reauth.
+    pub needs_reauth: bool,
+    /// The quota reading is older than the server's staleness limit.
+    pub quota_stale: bool,
+    /// Scheduled (or reached) subscription end, ISO-8601, when the provider reported one.
+    pub subscription_end: Option<String>,
     pub gauges: Vec<GaugeVm>,
     pub weekly_reset_ms: Option<i64>,
     pub session_reset_ms: Option<i64>,
@@ -258,6 +267,8 @@ pub struct InstallPoolStatus {
     pub service_installed: bool,
     pub service_running: bool,
     pub config_exists: bool,
+    /// Where this pool's server writes its output (service and background daemon alike).
+    pub log_path: String,
     /// Legacy (`com.hyeongsu.team*`) services still present for this pool; they fight the new
     /// service for the same port, so installing the new service retires them first.
     pub legacy_services: Vec<LegacyService>,
@@ -288,6 +299,8 @@ pub struct PoolDetailSnapshot {
     pub local_running: bool,
     pub pid: Option<u32>,
     pub config_path: String,
+    /// This pool's local server log (see [`server_log_path`]).
+    pub log_path: String,
     pub active_account: Option<String>,
     pub manual_account: Option<String>,
     pub usable: usize,
@@ -310,6 +323,7 @@ impl PoolDetailSnapshot {
             local_running: false,
             pid: None,
             config_path: get_config_path(Some(pool)).to_string_lossy().to_string(),
+            log_path: server_log_path(pool).to_string_lossy().to_string(),
             active_account: None,
             manual_account: None,
             usable: 0,
@@ -371,6 +385,64 @@ pub fn pool_display_label(pool: PoolKind) -> &'static str {
     }
 }
 
+/// The log file a pool's local server writes to — the same path the OS service definition and
+/// the shared lifecycle's background daemon use (`<log dir>/<pool>.log`).
+pub fn server_log_path(pool: PoolKind) -> PathBuf {
+    default_log_dir().join(format!("{}.log", pool.pool_key()))
+}
+
+/// Label of a pool's primary quota gauge (the `session` window of `/teamproxy/status`, i.e.
+/// `unified5h`): what that window measures differs per provider.
+pub fn primary_gauge_label(pool: PoolKind) -> &'static str {
+    match pool {
+        PoolKind::Cursor => "포함 사용량",
+        PoolKind::Grok => "요청 한도",
+        PoolKind::Gateway => "크레딧",
+        PoolKind::Anthropic | PoolKind::Codex | PoolKind::Agy => "5시간(Ses)",
+    }
+}
+
+/// Korean text for an account `errorReason` code (the shared CLI/GUI table) and whether a
+/// re-login fixes it.
+fn error_view(reason: &str) -> (String, bool) {
+    let info = describe_error_reason_ko(reason);
+    (info.display(reason), info.needs_reauth)
+}
+
+/// The account manager's staleness threshold
+/// ([`teamproxy_core::account_manager::quota_stale_after_ms`]) applied to an offline
+/// reading. Without an `updatedAt` nothing is stale.
+fn quota_reading_stale(updated_at: Option<i64>, quota_max_age_ms: Option<u64>, now: i64) -> bool {
+    let stale_ms = teamproxy_core::account_manager::quota_stale_after_ms(quota_max_age_ms);
+    updated_at.is_some_and(|t| now - t > stale_ms)
+}
+
+/// The subscription end the server reports for Claude/Codex accounts (`/teamproxy/status`
+/// `end`), derived offline from the recorded cancellation.
+fn offline_subscription_end(pool: PoolKind, acct: &AccountConfig) -> Option<String> {
+    if !matches!(pool, PoolKind::Anthropic | PoolKind::Codex) {
+        return None;
+    }
+    normalize_subscription_cancellation(acct.subscription_cancellation.as_ref())
+        .and_then(|c| c.ends_at)
+        .filter(|s| !s.trim().is_empty())
+}
+
+/// Badge text for a subscription end date (`YYYY-MM-DD`, local time).
+pub fn subscription_end_badge(end: &str, now: i64) -> String {
+    let Some(ms) = parse_reset_ms(Some(&Value::String(end.to_string()))) else {
+        return format!("구독 종료 {end}");
+    };
+    let date = chrono::DateTime::from_timestamp_millis(ms)
+        .map(|dt| dt.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string())
+        .unwrap_or_else(|| end.to_string());
+    if ms <= now {
+        format!("구독 종료됨 ({date})")
+    } else {
+        format!("구독 종료 예정 {date}")
+    }
+}
+
 /// Persisted GUI preferences (`~/.config/teamproxy-gui.json`).
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -412,39 +484,84 @@ pub fn save_gui_preferences(prefs: &GuiPreferences) -> Result<()> {
 pub async fn enable_always_on_mode() -> Result<String, String> {
     let gui_exe = std::env::current_exe()
         .map_err(|e| format!("GUI 실행 경로를 확인하지 못했습니다: {e}"))?;
-    autostart_enable(&gui_exe).map_err(|e| format!("OS 자동 실행 등록 실패: {e}"))?;
-    let _ = install_cli_and_services(false).await;
+    run_blocking("OS 자동 실행 등록", move || {
+        autostart_enable(&gui_exe).map_err(|e| format!("OS 자동 실행 등록 실패: {e}"))
+    })
+    .await?;
+    // Autostart is registered at this point, so a failed CLI install is reported, not fatal.
+    let cli_note = match install_cli_and_services(false).await {
+        Ok(_) => "CLI 명령 설치".to_string(),
+        Err(e) => format!("CLI 명령 설치 실패: {e} — 설치 탭에서 다시 시도하세요"),
+    };
     let started = autostart_active_pool_servers().await?;
-    save_gui_preferences(&GuiPreferences { always_on: true })
-        .map_err(|e| format!("GUI 설정 저장 실패: {e}"))?;
+    run_blocking("GUI 설정 저장", || {
+        save_gui_preferences(&GuiPreferences { always_on: true })
+            .map_err(|e| format!("GUI 설정 저장 실패: {e}"))
+    })
+    .await?;
     Ok(format!(
-        "항상 켜두기를 활성화했습니다 (로그인 자동 실행 등록 · CLI 6종 설치 · {started})."
+        "항상 켜두기를 활성화했습니다 (로그인 자동 실행 등록 · {cli_note} · {started})."
     ))
 }
 
 pub async fn disable_always_on_mode() -> Result<String, String> {
-    autostart_disable().map_err(|e| format!("OS 자동 실행 해제 실패: {e}"))?;
-    save_gui_preferences(&GuiPreferences { always_on: false })
-        .map_err(|e| format!("GUI 설정 저장 실패: {e}"))?;
+    run_blocking("항상 켜두기 해제", || {
+        autostart_disable().map_err(|e| format!("OS 자동 실행 해제 실패: {e}"))?;
+        save_gui_preferences(&GuiPreferences { always_on: false })
+            .map_err(|e| format!("GUI 설정 저장 실패: {e}"))
+    })
+    .await?;
     Ok("항상 켜두기를 껐습니다 (로그인 시 자동 실행 해제 · 창을 닫으면 트레이에 남고, 트레이 메뉴 「종료」로 완전히 끝낼 수 있습니다).".to_string())
 }
 
-/// Start proxy servers for every pool that has at least 1 configured account.
+/// Run blocking OS / file work off the async runtime; a panicked or cancelled job is reported
+/// as `<what> 작업 오류`.
+async fn run_blocking<T, F>(what: &str, f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| format!("{what} 작업 오류: {e}"))?
+}
+
+/// A pool whose server should run at login: it has accounts, or it relays to a remote pool.
+fn pool_wants_server(cfg: &TeamProxyConfig) -> bool {
+    !cfg.accounts.is_empty() || cfg.client.is_some()
+}
+
+/// Start the proxy server of every pool that has an account or a remote-client connection.
+/// Pools that fail to start are named in the result instead of being skipped silently.
 pub async fn autostart_active_pool_servers() -> Result<String, String> {
     let mut started_pools = Vec::new();
+    let mut failed_pools = Vec::new();
     for pool in PoolKind::ALL {
         let cfg_path = get_config_path(Some(pool));
         if let Ok(Some(cfg)) = load_config(&cfg_path) {
-            if !cfg.accounts.is_empty() && server_start(pool).await.is_ok() {
-                started_pools.push(pool_display_label(pool));
+            if pool_wants_server(&cfg) {
+                match server_start(pool).await {
+                    Ok(_) => started_pools.push(pool_display_label(pool).to_string()),
+                    Err(e) => failed_pools.push(format!("{}: {e}", pool_display_label(pool))),
+                }
             }
         }
     }
-    if started_pools.is_empty() {
-        Ok("활성 풀 대기 중".to_string())
-    } else {
-        Ok(format!("활성 풀 {}개 자동 실행 ({})", started_pools.len(), started_pools.join(", ")))
+    let mut parts = Vec::new();
+    if started_pools.is_empty() && failed_pools.is_empty() {
+        parts.push("활성 풀 대기 중".to_string());
     }
+    if !started_pools.is_empty() {
+        parts.push(format!(
+            "활성 풀 {}개 자동 실행 ({})",
+            started_pools.len(),
+            started_pools.join(", ")
+        ));
+    }
+    if !failed_pools.is_empty() {
+        parts.push(format!("시작 실패 — {}", failed_pools.join(" / ")));
+    }
+    Ok(parts.join(" · "))
 }
 
 pub async fn add_gateway_account(
@@ -504,15 +621,12 @@ pub async fn add_gateway_account(
     })
     .map_err(|e| e.to_string())?;
 
-    let synced = notify_running_server_sync(&cfg_path, &updated).await;
-    Ok(if synced {
-        format!(
-            "{} 계정 \"{saved_name}\"을 추가하고 실행 중 서버에 즉시 반영했습니다.",
-            preset.display_name()
-        )
-    } else {
-        format!("{} 계정 \"{saved_name}\"을 추가했습니다.", preset.display_name())
-    })
+    let synced = sync_running_server(PoolKind::Gateway, &cfg_path, &updated).await;
+    Ok(format!(
+        "{} 계정 \"{saved_name}\"을 추가했습니다 ({}).",
+        preset.display_name(),
+        saved_suffix(synced)
+    ))
 }
 
 fn parse_reset_ms(reset_val: Option<&Value>) -> Option<i64> {
@@ -866,9 +980,22 @@ fn build_accounts_from_live(
 
         // `errorReason` is the server contract on both `/teamproxy/status` (local and remote)
         // and `/teamclaude/status`; the bare `error` key is only a legacy fallback.
-        let error_message = live_error_reason(a)
-            .or_else(|| tc_acct.and_then(live_error_reason))
-            .map(describe_error_reason);
+        let error_reason = live_error_reason(a).or_else(|| tc_acct.and_then(live_error_reason));
+        let (error_message, needs_reauth) = match error_reason.map(error_view) {
+            Some((msg, reauth)) => (Some(msg), reauth),
+            None => (None, false),
+        };
+        let quota_stale = a
+            .get("stale")
+            .and_then(|v| v.as_bool())
+            .or_else(|| tc_acct.and_then(|v| v.get("quotaStale")).and_then(|v| v.as_bool()))
+            .unwrap_or(false);
+        let subscription_end = a
+            .get("end")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
 
         let email_raw = cfg_acct
             .and_then(|c| c.email.as_deref())
@@ -914,24 +1041,7 @@ fn build_accounts_from_live(
                         .filter(|v| !v.is_null())
                 });
             if let Some(c) = gc {
-                let usage = c.get("usage").and_then(|v| v.as_f64());
-                let limit = c.get("limit").and_then(|v| v.as_f64());
-                let rem = c.get("limitRemaining").and_then(|v| v.as_f64());
-                let pct = ratio_to_pct(c.get("utilization").and_then(|v| v.as_f64()));
-                let summary = match (usage, limit, rem) {
-                    (Some(u), Some(l), Some(r)) => {
-                        format!("사용 ${u:.2} / 한도 ${l:.2} (잔여 ${r:.2})")
-                    }
-                    (Some(u), Some(l), None) => format!("사용 ${u:.2} / 한도 ${l:.2}"),
-                    (Some(u), None, _) => format!("누적 사용 ${u:.2} (한도 무제한)"),
-                    _ => "잔액 정보 확인됨".to_string(),
-                };
-                gauges.push(GaugeVm {
-                    label: "게이트웨이 크레딧".to_string(),
-                    percent: pct,
-                    reset_text: summary.clone(),
-                    note: pct.is_none().then_some(summary),
-                });
+                gauges.push(gateway_credit_gauge(c));
             } else {
                 gauges.push(GaugeVm {
                     label: "게이트웨이 상태".to_string(),
@@ -946,10 +1056,11 @@ fn build_accounts_from_live(
             }
         } else {
             let tc_quota = tc_acct.and_then(|v| v.get("quota"));
+            let primary_label = primary_gauge_label(pool);
             let five_hour_window = a.get("fiveHourWindow").and_then(|v| v.as_bool());
             if five_hour_window == Some(false) {
                 gauges.push(GaugeVm {
-                    label: "5시간(Ses)".to_string(),
+                    label: primary_label.to_string(),
                     percent: None,
                     reset_text: String::new(),
                     note: Some("5시간 제한 없음 (Ultra)".to_string()),
@@ -965,14 +1076,14 @@ fn build_accounts_from_live(
                 session_reset_ms = parse_reset_ms(r_val);
                 let reset_text = format_reset_remaining(r_val, now);
                 gauges.push(GaugeVm {
-                    label: "5시간(Ses)".to_string(),
+                    label: primary_label.to_string(),
                     percent: pct,
                     reset_text,
                     note: None,
                 });
-            } else if !matches!(pool, PoolKind::Cursor) {
+            } else {
                 gauges.push(GaugeVm {
-                    label: "5시간(Ses)".to_string(),
+                    label: primary_label.to_string(),
                     percent: None,
                     reset_text: String::new(),
                     note: Some("측정 대기".to_string()),
@@ -1059,6 +1170,9 @@ fn build_accounts_from_live(
             is_manual,
             active_requests: inflight,
             error_message,
+            needs_reauth,
+            quota_stale,
+            subscription_end,
             gauges,
             weekly_reset_ms,
             session_reset_ms,
@@ -1095,16 +1209,33 @@ fn live_error_reason(account: &Value) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
-/// Korean description for a server `errorReason` code, keeping the raw code for support/search.
-fn describe_error_reason(reason: &str) -> String {
-    let korean = match reason {
-        "auth-revoked" => "인증이 취소되었습니다 — 재인증(재로그인)이 필요합니다",
-        "refresh-failed" => "토큰 갱신에 실패했습니다 — 재인증이 필요할 수 있습니다",
-        "subscription-disabled" => "조직 구독 접근이 거부되었습니다",
-        "subscription-ended" => "구독이 종료되었습니다",
-        _ => return reason.to_string(),
+/// Gauge for a Gateway `gatewayCredit` block (live status or offline `.quota.json`). When the
+/// provider omits `utilization` / `usage` they are derived from `limit - limitRemaining`, the
+/// same rule the account manager uses for the threshold.
+fn gateway_credit_gauge(c: &Value) -> GaugeVm {
+    let num = |k: &str| c.get(k).and_then(|v| v.as_f64()).filter(|v| v.is_finite());
+    let limit = num("limit");
+    let rem = num("limitRemaining");
+    let usage = num("usage").or_else(|| match (limit, rem) {
+        (Some(l), Some(r)) => Some((l - r).max(0.0)),
+        _ => None,
+    });
+    let pct = ratio_to_pct(num("utilization")).or_else(|| match (limit, rem) {
+        (Some(l), Some(r)) if l > 0.0 => unit_ratio_to_pct(Some(1.0 - r / l)),
+        _ => None,
+    });
+    let summary = match (usage, limit, rem) {
+        (Some(u), Some(l), Some(r)) => format!("사용 ${u:.2} / 한도 ${l:.2} (잔여 ${r:.2})"),
+        (Some(u), Some(l), None) => format!("사용 ${u:.2} / 한도 ${l:.2}"),
+        (Some(u), None, _) => format!("누적 사용 ${u:.2} (한도 무제한)"),
+        _ => "잔액 정보 확인됨".to_string(),
     };
-    format!("{korean} ({reason})")
+    GaugeVm {
+        label: primary_gauge_label(PoolKind::Gateway).to_string(),
+        percent: pct,
+        reset_text: summary.clone(),
+        note: pct.is_none().then_some(summary),
+    }
 }
 
 struct CachedQuotaEntry {
@@ -1300,12 +1431,18 @@ fn build_accounts_from_offline_config(
             let mut gauges = Vec::new();
             let mut session_reset_ms = None;
             let mut weekly_reset_ms = None;
+            let gateway_credit = (pool == PoolKind::Gateway)
+                .then(|| q.and_then(|v| v.get("gatewayCredit")).filter(|v| v.is_object()))
+                .flatten();
             if pool == PoolKind::Gateway {
-                gauges.push(GaugeVm {
-                    label: "게이트웨이 상태".to_string(),
-                    percent: None,
-                    reset_text: String::new(),
-                    note: Some("서버 중지됨".to_string()),
+                gauges.push(match gateway_credit {
+                    Some(c) => gateway_credit_gauge(c),
+                    None => GaugeVm {
+                        label: "게이트웨이 상태".to_string(),
+                        percent: None,
+                        reset_text: String::new(),
+                        note: Some("서버 중지됨".to_string()),
+                    },
                 });
             } else {
                 let sws = q
@@ -1314,14 +1451,19 @@ fn build_accounts_from_offline_config(
                 let agy_gemini = (pool == PoolKind::Agy)
                     .then(|| q.and_then(|v| v.get("agyGroups")).and_then(|g| g.get("gemini")))
                     .flatten();
+                // Cursor keeps its included-usage reading in `cursorUsage` (the server mirrors it
+                // into `unified5h`; an older cache may only have the former).
+                let cursor_usage = (pool == PoolKind::Cursor)
+                    .then(|| q.and_then(|v| v.get("cursorUsage")).filter(|v| v.is_object()))
+                    .flatten();
                 if sws == Some(false) {
                     gauges.push(GaugeVm {
-                        label: "5시간(Ses)".to_string(),
+                        label: primary_gauge_label(pool).to_string(),
                         percent: None,
                         reset_text: String::new(),
                         note: Some("5시간 제한 없음 (Ultra)".to_string()),
                     });
-                } else if !matches!(pool, PoolKind::Cursor) {
+                } else {
                     let u5 = q
                         .and_then(|v| v.get("unified5h"))
                         .and_then(|v| v.as_f64())
@@ -1329,6 +1471,11 @@ fn build_accounts_from_offline_config(
                             agy_gemini
                                 .and_then(|gm| gm.get("fiveHour"))
                                 .and_then(|w| w.get("utilization"))
+                                .and_then(|v| v.as_f64())
+                        })
+                        .or_else(|| {
+                            cursor_usage
+                                .and_then(|cu| cu.get("utilization"))
                                 .and_then(|v| v.as_f64())
                         });
                     let pct = unit_ratio_to_pct(u5);
@@ -1340,11 +1487,12 @@ fn build_accounts_from_offline_config(
                                 .and_then(|gm| gm.get("fiveHour"))
                                 .and_then(|w| w.get("reset"))
                                 .filter(|v| !v.is_null())
-                        });
+                        })
+                        .or_else(|| cursor_usage.and_then(|cu| cu.get("cycleEnd")).filter(|v| !v.is_null()));
                     session_reset_ms = parse_reset_ms(r_val);
                     let reset_text = format_reset_remaining(r_val, now);
                     gauges.push(GaugeVm {
-                        label: "5시간(Ses)".to_string(),
+                        label: primary_gauge_label(pool).to_string(),
                         percent: pct,
                         reset_text,
                         note: if pct.is_none() {
@@ -1410,6 +1558,17 @@ fn build_accounts_from_offline_config(
                 "ready"
             };
             let status_label = status_code_to_korean(status_code, false, false).to_string();
+            let (error_message, needs_reauth) = match subscription_reason.map(error_view) {
+                Some((msg, reauth)) => (Some(msg), reauth),
+                None => (None, false),
+            };
+            let quota_stale = enabled
+                && subscription_reason.is_none()
+                && quota_reading_stale(
+                    q.and_then(|v| v.get("updatedAt")).and_then(|v| v.as_i64()),
+                    cfg.quota_max_age_ms,
+                    now,
+                );
             AccountCardVm {
                 n: idx + 1,
                 name: acct.name.clone(),
@@ -1425,7 +1584,10 @@ fn build_accounts_from_offline_config(
                 is_active: false,
                 is_manual: false,
                 active_requests: 0,
-                error_message: subscription_reason.map(describe_error_reason),
+                error_message,
+                needs_reauth,
+                quota_stale,
+                subscription_end: offline_subscription_end(pool, acct),
                 gauges,
                 weekly_reset_ms,
                 session_reset_ms,
@@ -1496,9 +1658,13 @@ fn collect_install_status() -> InstallViewState {
                         link_installed,
                         service_label: label,
                         service_installed: svc.as_ref().is_some_and(|s| s.installed),
-                        service_running: svc.as_ref().is_some_and(|s| s.running),
+                        service_running: svc.as_ref().is_some_and(|s| {
+                            service_running_verified(s.running, s.pid, is_process_alive)
+                        }),
                         config_exists: cfg_exists,
-                        legacy_services: detect_legacy_services(pool.pool_key()),
+                        log_path: server_log_path(pool).to_string_lossy().to_string(),
+                        // `service_status` already detected them; no second OS query.
+                        legacy_services: svc.map(|s| s.legacy).unwrap_or_default(),
                     }
                 })
             })
@@ -1515,6 +1681,12 @@ fn collect_install_status() -> InstallViewState {
         teamproxy_bin,
         pools,
     }
+}
+
+/// A service counts as running only when its reported PID (if any) is still alive: a stale PID
+/// from the service manager must not show "실행 중".
+fn service_running_verified(running: bool, pid: Option<u32>, alive: impl Fn(u32) -> bool) -> bool {
+    running && pid.is_none_or(alive)
 }
 
 /// Async off-thread wrapper for install/service status (invoked only on boot and Install tab).
@@ -1563,6 +1735,7 @@ pub fn build_instant_offline_detail(pool: PoolKind) -> PoolDetailSnapshot {
         local_running: false,
         pid: None,
         config_path: cfg_path.to_string_lossy().to_string(),
+        log_path: server_log_path(pool).to_string_lossy().to_string(),
         active_account: None,
         manual_account: None,
         usable: usable_cnt,
@@ -1601,18 +1774,9 @@ async fn probe_single_pool(
                 None => None,
             }
         };
-        let local_fut = async {
-            if let Some(c) = local_c {
-                let local_ep = PoolControlEndpoint {
-                    base_url: format!("http://127.0.0.1:{port}"),
-                    api_key: cfg.proxy.api_key.clone(),
-                    is_remote: false,
-                };
-                probe_pool_live(c, &local_ep, false).await.is_some()
-            } else {
-                false
-            }
-        };
+        // The local relay forwards `/teamproxy/status` to the remote, so a down remote would make
+        // an HTTP probe call a running relay "stopped": liveness comes from the shared OS probe.
+        let local_fut = async { probe_local_server(&cfg_path, port).await.running() };
         let byok_fut = async {
             if let Some(c) = remote_c {
                 match apply_control_auth(
@@ -1774,6 +1938,7 @@ async fn probe_single_pool(
                 local_running,
                 pid,
                 config_path: cfg_path.to_string_lossy().to_string(),
+                log_path: server_log_path(pool).to_string_lossy().to_string(),
                 active_account,
                 manual_account,
                 usable: usable_cnt,
@@ -1834,6 +1999,7 @@ async fn probe_single_pool(
                     None
                 },
                 config_path: cfg_path.to_string_lossy().to_string(),
+                log_path: server_log_path(pool).to_string_lossy().to_string(),
                 active_account: None,
                 manual_account: None,
                 usable: usable_cnt,
@@ -1976,18 +2142,11 @@ fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
 
 pub async fn server_start(pool: PoolKind) -> Result<String, String> {
     let cfg_path = get_config_path(Some(pool));
-    let mut cfg = load_or_create_config(&cfg_path, pool).map_err(|e| e.to_string())?;
-    if needs_allow_no_accounts(&cfg) {
-        // Locked read-modify-write: a concurrent CLI/GUI writer must not lose its change.
-        cfg = atomic_config_update(&cfg_path, pool, |c| {
-            if needs_allow_no_accounts(c) {
-                c.proxy.allow_no_accounts = Some(true);
-            }
-            Ok(())
-        })
-        .map_err(|e| format!("설정 저장 실패({}): {e}", cfg_path.display()))?;
-    }
-    let port = cfg.effective_port();
+    let cfg = {
+        let cfg_path = cfg_path.clone();
+        run_blocking("설정 준비", move || prepare_start_config(&cfg_path, pool)).await?
+    };
+    let port = local_server_port(&cfg_path, &cfg).await;
 
     // Already running? Judged by the verified `.server.json` process or the open port — never by
     // `/teamproxy/status` alone (a relay forwards it to the remote, so a down remote would look
@@ -2018,80 +2177,33 @@ pub async fn server_start(pool: PoolKind) -> Result<String, String> {
         };
     }
 
-    // Prefer installed AND enabled OS service if available; if the OS service is
-    // disabled (e.g. Windows ScheduledTask in Disabled state) or fails to start,
-    // seamlessly fall back to launching the hidden local background daemon directly.
-    let label = ServiceConfig::default_label(pool.pool_key());
-    if let Ok(st) = service_status(&label) {
-        if st.installed
-            && st.enabled
-            && service_start(&label).is_ok()
-            && wait_until_port_open(port, Duration::from_secs(6)).await.is_ok()
-        {
-            return Ok(format!(
-                "{} OS 서비스를 시작했습니다 (포트 {port}).",
-                pool_display_label(pool)
-            ));
-        }
+    // Nothing runs: start it through the one shared rule — the owning OS service (installed and
+    // enabled), else the owning legacy service, else a background daemon — exactly as `restart`.
+    let bin = find_teamproxy_cli_bin().ok_or_else(missing_cli_bin_error)?;
+    let report = restart_local_server(pool, &cfg_path, port, &bin)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(describe_restart(pool, &report, "시작"))
+}
+
+fn missing_cli_bin_error() -> String {
+    "teamproxy CLI 바이너리를 찾을 수 없습니다. 같은 폴더나 PATH에 배치하세요.".to_string()
+}
+
+/// Load (or create) the pool config for a start; an account-less local config gets
+/// `proxy.allowNoAccounts` under the config lock (a concurrent CLI/GUI writer keeps its change).
+fn prepare_start_config(cfg_path: &Path, pool: PoolKind) -> Result<TeamProxyConfig, String> {
+    let cfg = load_or_create_config(cfg_path, pool).map_err(|e| e.to_string())?;
+    if !needs_allow_no_accounts(&cfg) {
+        return Ok(cfg);
     }
-
-    // Spawn local background daemon via `teamproxy <pool> server`.
-    let bin = find_teamproxy_cli_bin()
-        .ok_or_else(|| "teamproxy CLI 바이너리를 찾을 수 없습니다. 같은 폴더나 PATH에 배치하세요.".to_string())?;
-    let log_dir = default_log_dir();
-    let _ = std::fs::create_dir_all(&log_dir);
-    let log_file = log_dir.join(format!("{}.log", pool.pool_key()));
-    let stdout_file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_file)
-        .map_err(|e| format!("로그 파일 열기 실패: {e}"))?;
-    let stderr_file = stdout_file
-        .try_clone()
-        .map_err(|e| format!("로그 파일 복제 실패: {e}"))?;
-
-    let mut cmd = Command::new(&bin);
-    teamproxy_platform::configure_hidden_command(&mut cmd);
-    let mut child = cmd
-        .args([
-            pool.pool_key(),
-            "server",
-            "--config",
-            &cfg_path.to_string_lossy(),
-        ])
-        .env("TEAMCLAUDE_PROVIDER", pool.as_provider_str())
-        .env("TEAMCLAUDE_CONFIG", &cfg_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(stdout_file))
-        .stderr(Stdio::from(stderr_file))
-        .spawn()
-        .map_err(|e| format!("프록시 서버 실행 실패({}): {e}", bin.display()))?;
-
-    // Ready = the child is still alive and its port accepts connections (a relay to a down
-    // remote is up even though its `/teamproxy/status` cannot answer).
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
-    let outcome = loop {
-        if port_accepts_tcp(port).await {
-            break Ok(());
+    atomic_config_update(cfg_path, pool, |c| {
+        if needs_allow_no_accounts(c) {
+            c.proxy.allow_no_accounts = Some(true);
         }
-        if let Ok(Some(status)) = child.try_wait() {
-            break Err(format!(
-                "프록시 서버가 시작 직후 종료되었습니다 ({status}). 로그: {}",
-                log_file.display()
-            ));
-        }
-        if tokio::time::Instant::now() >= deadline {
-            break Err(format!("서버가 포트 {port}에서 6초 내에 응답하지 않았습니다."));
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    };
-    // The daemon outlives this call; wait on it off-thread so its exit is reaped (no zombie).
-    reap_child_in_background(child);
-    outcome?;
-    Ok(format!(
-        "{} 프록시 서버를 시작했습니다 (포트 {port}).",
-        pool_display_label(pool)
-    ))
+        Ok(())
+    })
+    .map_err(|e| format!("설정 저장 실패({}): {e}", cfg_path.display()))
 }
 
 /// A config with no accounts needs `proxy.allowNoAccounts` before a local server will start;
@@ -2100,331 +2212,100 @@ fn needs_allow_no_accounts(cfg: &TeamProxyConfig) -> bool {
     cfg.accounts.is_empty() && cfg.client.is_none() && cfg.proxy.allow_no_accounts != Some(true)
 }
 
-fn reap_child_in_background(mut child: std::process::Child) {
-    let _ = std::thread::Builder::new()
-        .name("teamproxy-server-reaper".to_string())
-        .spawn(move || {
-            let _ = child.wait();
-        });
-}
-
-async fn wait_until_port_open(port: u16, timeout: Duration) -> Result<(), String> {
-    let deadline = tokio::time::Instant::now() + timeout;
-    while tokio::time::Instant::now() < deadline {
-        if port_accepts_tcp(port).await {
-            return Ok(());
+/// User message for a shared-lifecycle start/restart (`verb`: "시작" | "재시작").
+fn describe_restart(pool: PoolKind, report: &RestartReport, verb: &str) -> String {
+    let label = pool_display_label(pool);
+    let port = report.port;
+    match &report.plan {
+        RestartPlan::Service(service) => {
+            format!("{label} OS 서비스({service})를 {verb}했습니다 (포트 {port}).")
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-    Err(format!(
-        "서버가 포트 {port}에서 {}초 내에 응답하지 않았습니다.",
-        timeout.as_secs()
-    ))
-}
-
-// ── Local server liveness (process / port, never `/teamproxy/*` HTTP) ────
-
-const PORT_CONNECT_TIMEOUT: Duration = Duration::from_millis(300);
-
-/// `127.0.0.1:<port>` accepts a TCP connection (a pool server and a relay both listen there).
-async fn port_accepts_tcp(port: u16) -> bool {
-    matches!(
-        tokio::time::timeout(
-            PORT_CONNECT_TIMEOUT,
-            tokio::net::TcpStream::connect(("127.0.0.1", port))
-        )
-        .await,
-        Ok(Ok(_))
-    )
-}
-
-fn port_accepts_tcp_blocking(port: u16) -> bool {
-    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    std::net::TcpStream::connect_timeout(&addr, PORT_CONNECT_TIMEOUT).is_ok()
-}
-
-/// What is known about the local server of a pool, from the OS rather than its HTTP API: a relay
-/// (`client` mode) forwards `/teamproxy/*` to the remote, so HTTP only answers "does the pool
-/// answer", not "is a local server running".
-#[derive(Debug, Clone)]
-struct LocalServerProbe {
-    /// `.server.json` whose process passed the shared identity check (token + `team` command).
-    verified_state: Option<ServerStateFile>,
-    /// The pool's local port accepts TCP connections.
-    port_open: bool,
-}
-
-impl LocalServerProbe {
-    /// A local server (pool or relay) is up and must be stopped/restarted for a mode change.
-    fn running(&self) -> bool {
-        self.verified_state.is_some() || self.port_open
-    }
-
-    /// SIGHUP target, same condition as the CLI: only the verified `.server.json` process, and
-    /// only while its port is up (a process that is still starting or already draining is not
-    /// signalled).
-    fn sighup_target(&self) -> Option<u32> {
-        if self.port_open {
-            self.verified_state.as_ref().map(|s| s.pid)
-        } else {
-            None
+        RestartPlan::Legacy => {
+            let labels: Vec<&str> = report.legacy_restarted.iter().map(|l| l.label.as_str()).collect();
+            format!("{label} 레거시 서비스를 {verb}했습니다 ({}, 포트 {port}).", labels.join(", "))
         }
+        RestartPlan::Daemon => format!("{label} 프록시 서버를 {verb}했습니다 (포트 {port})."),
     }
 }
 
-async fn probe_local_server(config_path: &Path, port: u16) -> LocalServerProbe {
-    let state = read_server_state(config_path);
-    let verified_state = tokio::task::spawn_blocking(move || {
-        state.filter(server_state_identity_verified)
-    })
-    .await
-    .ok()
-    .flatten();
-    LocalServerProbe {
-        verified_state,
-        port_open: port_accepts_tcp(port).await,
+/// User message for a shared-lifecycle stop.
+fn describe_stop(pool: PoolKind, report: &StopReport) -> String {
+    let label = pool_display_label(pool);
+    if !report.stopped {
+        return format!("{label} 실행 중인 서버가 없습니다.");
     }
-}
-
-pub async fn server_stop(pool: PoolKind) -> Result<String, String> {
-    tokio::task::spawn_blocking(move || stop_pool_server_blocking(pool))
-        .await
-        .map_err(|e| format!("서버 중지 작업 오류: {e}"))?
-}
-
-/// Stop everything that serves `pool` locally for this session: the OS service, a loaded legacy
-/// (`com.hyeongsu.team*`) service (only `bootout` — its definition stays, so it starts again at
-/// the next login; retiring it permanently is install's job), and the process recorded in
-/// `.server.json` (verified by the shared token + `team` command-line rule).
-fn stop_pool_server_blocking(pool: PoolKind) -> Result<String, String> {
-    let cfg_path = get_config_path(Some(pool));
-    // Resolved before `.server.json` is cleared below.
-    let port = load_config(&cfg_path)
-        .ok()
-        .flatten()
-        .map(|c| pool_effective_port(&cfg_path, &c))
-        .unwrap_or_else(|| pool.default_port());
-    let label = ServiceConfig::default_label(pool.pool_key());
     let mut done: Vec<String> = Vec::new();
-
-    if let Ok(st) = service_status(&label) {
-        if st.installed && st.running {
-            service_stop(&label).map_err(|e| format!("OS 서비스 중지 실패: {e}"))?;
-            done.push("OS 서비스 중지".to_string());
+    if let Some(ref service) = report.service {
+        done.push(format!("OS 서비스 {service} 중지"));
+    }
+    if !report.legacy_stopped.is_empty() {
+        let labels: Vec<&str> = report.legacy_stopped.iter().map(|l| l.label.as_str()).collect();
+        done.push(format!("레거시 서비스 중지({}, 다음 로그인 때 다시 시작)", labels.join(", ")));
+    }
+    if report.pid_terminated {
+        if let Some(pid) = report.pid {
+            done.push(format!("서버 PID {pid} 중지"));
         }
     }
-
-    if legacy_stop_needed(&detect_legacy_services(pool.pool_key())) {
-        let stopped = stop_legacy_services(pool.pool_key())
-            .map_err(|e| format!("레거시 서비스 중지 실패: {e}"))?;
-        if !stopped.is_empty() {
-            let labels: Vec<&str> = stopped.iter().map(|l| l.label.as_str()).collect();
-            done.push(format!("레거시 서비스 중지({}, 다음 로그인 때 다시 시작)", labels.join(", ")));
-        }
-    }
-
-    if let Some(state) = read_server_state(&cfg_path) {
-        let alive = state.pid > 0 && is_process_alive(state.pid);
-        match server_process_identity(&state, alive) {
-            Some(ident) => {
-                if terminate_verified_process(&ident).map_err(|e| e.to_string())? {
-                    done.push(format!("서버 PID {} 중지", state.pid));
-                }
-                clear_server_state(&cfg_path);
-            }
-            // The recorded process is gone: the state file is stale.
-            None => clear_server_state(&cfg_path),
-        }
-    }
-
-    if let Some(err) = stop_unowned_port_error(pool, !done.is_empty(), port, || {
-        port_accepts_tcp_blocking(port)
-    }) {
-        return Err(err);
-    }
-
-    Ok(if done.is_empty() {
-        format!("{} 실행 중인 서버가 없습니다.", pool_display_label(pool))
+    if done.is_empty() {
+        format!("{label} 서버를 중지했습니다.")
     } else {
-        format!("{} 서버를 중지했습니다 ({}).", pool_display_label(pool), done.join(" · "))
-    })
-}
-
-/// A legacy service needs a session stop when it is loaded or running.
-fn legacy_stop_needed(legacy: &[LegacyService]) -> bool {
-    legacy.iter().any(|l| l.loaded || l.running)
-}
-
-/// Same rule as the CLI: when nothing we own was stopped but the pool port is still served, the
-/// server is unknown to us (no `.server.json`) — report it instead of claiming "no server".
-fn stop_unowned_port_error(
-    pool: PoolKind,
-    stopped_anything: bool,
-    port: u16,
-    port_open: impl FnOnce() -> bool,
-) -> Option<String> {
-    (!stopped_anything && port_open()).then(|| {
-        format!(
-            "{} 포트 {port}에 서버가 떠 있지만 상태 파일(.server.json)이 없어 안전하게 중지할 수 없습니다. 해당 프로세스를 직접 종료하세요.",
-            pool_display_label(pool)
-        )
-    })
-}
-
-/// How `restart` brings the pool server back.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RestartPlan {
-    /// A legacy `com.hyeongsu.team*` service owns the server: `kickstart` it so it keeps running
-    /// under its own (login-persistent) definition instead of being replaced by a daemon.
-    Legacy,
-    /// Stop whatever runs, wait for the port to close, start again.
-    StopStart,
-}
-
-/// `server_pid`: the verified `.server.json` process, if any. A running legacy service owns the
-/// server when its PID is that process (or either PID is unknown); a loaded but idle legacy
-/// service owns the pool when no other server is recorded.
-fn plan_restart(legacy: &[LegacyService], server_pid: Option<u32>) -> RestartPlan {
-    let owns = legacy.iter().any(|l| match (l.running, l.pid, server_pid) {
-        (true, Some(lp), Some(sp)) => lp == sp,
-        (true, _, _) => true,
-        (false, _, None) => l.loaded,
-        (false, _, Some(_)) => false,
-    });
-    if owns {
-        RestartPlan::Legacy
-    } else {
-        RestartPlan::StopStart
+        format!("{label} 서버를 중지했습니다 ({}).", done.join(" · "))
     }
 }
 
-/// Install with a service retires legacy services (permanently): they would fight the new
-/// service for the same port. A links-only install leaves them alone.
-fn legacy_retire_needed(register_service: bool, legacy: &[LegacyService]) -> bool {
-    register_service && !legacy.is_empty()
-}
-
-/// Text every multicall name shares (`teamproxy`, `teamclaude`, `teamagy`, … → `team`), derived
-/// from the pool CLI names so a server's command line is recognised whichever alias started it.
-/// Same rule as the CLI's `multicall_command_needle`.
-fn multicall_command_needle() -> String {
-    let mut names = PoolKind::ALL
-        .iter()
-        .map(|p| p.cli_name())
-        .chain(["teamproxy", "teamcursor"]);
-    let first = names.next().unwrap_or_default();
-    let common = names.fold(first.len(), |len, n| {
-        first
-            .bytes()
-            .zip(n.bytes())
-            .take(len)
-            .take_while(|(a, b)| a == b)
-            .count()
-    });
-    first[..common].to_string()
-}
-
-/// Identity a `.server.json` process must prove before it is signalled (stop or SIGHUP), the
-/// rule shared with the CLI: a recorded start token must match the live one, and the command
-/// line must always contain the multicall prefix. An old record without a token is accepted on
-/// the command-line check alone. `None` when the process is gone (stale state file).
-fn server_process_identity(state: &ServerStateFile, alive: bool) -> Option<ProcessIdentity> {
-    alive.then(|| ProcessIdentity {
-        pid: state.pid,
-        start_token: state
-            .start_token
-            .as_deref()
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-            .map(str::to_string),
-        command_contains: Some(multicall_command_needle()),
-    })
-}
-
-/// True when `.server.json` still describes a live teamproxy server process (same rule as stop).
-fn server_state_identity_verified(state: &ServerStateFile) -> bool {
-    state.pid > 0
-        && server_process_identity(state, is_process_alive(state.pid))
-            .is_some_and(|ident| process_identity_matches(&ident))
-}
-
-pub async fn server_restart(pool: PoolKind) -> Result<String, String> {
+/// The pool config (or its default) and the port its local server is bound to.
+async fn pool_config_and_port(pool: PoolKind) -> Result<(PathBuf, TeamProxyConfig, u16), String> {
     let cfg_path = get_config_path(Some(pool));
     let cfg = load_config(&cfg_path)
         .map_err(|e| e.to_string())?
         .unwrap_or_else(|| TeamProxyConfig::create_default(pool));
-    // Resolve the bound port before stopping (`.server.json` is cleared by the stop).
-    let port = pool_effective_port(&cfg_path, &cfg);
-    let local = probe_local_server(&cfg_path, port).await;
-    let server_pid = local.verified_state.as_ref().map(|s| s.pid);
-    let legacy = tokio::task::spawn_blocking(move || detect_legacy_services(pool.pool_key()))
-        .await
-        .map_err(|e| format!("레거시 서비스 확인 작업 오류: {e}"))?;
-    if plan_restart(&legacy, server_pid) == RestartPlan::Legacy {
-        let restarted = tokio::task::spawn_blocking(move || restart_legacy_services(pool.pool_key()))
-            .await
-            .map_err(|e| format!("레거시 서비스 재시작 작업 오류: {e}"))?
-            .map_err(|e| format!("레거시 서비스 재시작 실패: {e}"))?;
-        wait_until_port_open(port, Duration::from_secs(6)).await?;
-        let labels: Vec<&str> = restarted.iter().map(|l| l.label.as_str()).collect();
-        return Ok(format!(
-            "{} 레거시 서비스를 재시작했습니다 ({}, 포트 {port}).",
-            pool_display_label(pool),
-            labels.join(", ")
-        ));
-    }
-    server_stop(pool).await?;
-    wait_until_server_down(&cfg_path, port, Duration::from_secs(6)).await?;
-    server_start(pool).await
+    let port = local_server_port(&cfg_path, &cfg).await;
+    Ok((cfg_path, cfg, port))
 }
 
-/// Wait until no local server is left: neither a verified `.server.json` process nor an open
-/// port. A draining (503) or key-mismatched (401) server still counts as running.
-async fn wait_until_server_down(
-    config_path: &Path,
-    port: u16,
-    timeout: Duration,
-) -> Result<(), String> {
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        if !probe_local_server(config_path, port).await.running() {
-            return Ok(());
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Err(format!(
-                "포트 {port}의 서버가 {}초 안에 종료되지 않아 재시작을 중단했습니다.",
-                timeout.as_secs()
-            ));
-        }
-        tokio::time::sleep(Duration::from_millis(150)).await;
-    }
+/// Stop everything that serves `pool` locally (shared lifecycle): the owning OS service, loaded
+/// legacy services for this session, then the verified `.server.json` process.
+pub async fn server_stop(pool: PoolKind) -> Result<String, String> {
+    let (cfg_path, _cfg, port) = pool_config_and_port(pool).await?;
+    let report = stop_local_server(pool, &cfg_path, port)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(describe_stop(pool, &report))
+}
+
+/// Restart the pool's local server through the shared [`plan_restart`] rule (owning OS service,
+/// else owning legacy service, else stop + background daemon).
+///
+/// [`plan_restart`]: teamproxy_core::lifecycle::plan_restart
+pub async fn server_restart(pool: PoolKind) -> Result<String, String> {
+    let (cfg_path, _cfg, port) = pool_config_and_port(pool).await?;
+    let bin = find_teamproxy_cli_bin().ok_or_else(missing_cli_bin_error)?;
+    let report = restart_local_server(pool, &cfg_path, port, &bin)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(describe_restart(pool, &report, "재시작"))
 }
 
 // ── Helper: notify running server to sync from disk ──────────────────────
 
-/// Make a running local server re-read its config (accounts, BYOK, remote, proxy key). The HTTP
-/// `/teamclaude/accounts/sync` call is synchronous; when it is unavailable, `SIGHUP` to the
-/// verified `.server.json` process whose port is up triggers the same `reload_from_disk`
-/// (the CLI's condition, see [`LocalServerProbe::sighup_target`]).
-async fn notify_running_server_sync(config_path: &Path, cfg: &TeamProxyConfig) -> bool {
-    let port = pool_effective_port(config_path, cfg);
-    if let Some(client) = local_http_client(1500) {
-        let url = format!("http://127.0.0.1:{port}/teamclaude/accounts/sync");
-        if matches!(
-            apply_control_auth(client.post(&url), cfg.proxy.api_key.as_deref())
-                .send()
-                .await,
-            Ok(r) if r.status().is_success()
-        ) {
-            return true;
+/// Tell the pool's running local server that its config changed (shared lifecycle: HTTP sync,
+/// SIGHUP fallback only to the verified process; a relay or an unverifiable port holder needs a
+/// restart instead).
+async fn sync_running_server(pool: PoolKind, cfg_path: &Path, cfg: &TeamProxyConfig) -> SyncOutcome {
+    let port = local_server_port(cfg_path, cfg).await;
+    notify_server_sync(pool, cfg_path, port).await
+}
+
+/// How a saved config change reached the running server, for the result toast.
+fn saved_suffix(outcome: SyncOutcome) -> &'static str {
+    match outcome {
+        SyncOutcome::NotRunning => "설정 저장됨",
+        SyncOutcome::LiveReloaded => "설정 저장 · 실행 중 서버 반영",
+        SyncOutcome::RestartRequired => {
+            "설정 저장됨 · 실행 중인 서버에 반영하려면 서버를 재시작하세요"
         }
     }
-    let Some(pid) = probe_local_server(config_path, port).await.sighup_target() else {
-        return false;
-    };
-    tokio::task::spawn_blocking(move || send_sighup(pid).unwrap_or(false))
-        .await
-        .unwrap_or(false)
 }
 
 // ── Account Operations ───────────────────────────────────────────────────
@@ -2519,14 +2400,6 @@ async fn post_account_action(
     }
 }
 
-fn saved_suffix(synced: bool) -> &'static str {
-    if synced {
-        "설정 저장 · 실행 중 서버 반영"
-    } else {
-        "설정 저장됨"
-    }
-}
-
 pub async fn account_use_auto(pool: PoolKind) -> Result<String, String> {
     let cfg_path = get_config_path(Some(pool));
     let cfg = load_config(&cfg_path)
@@ -2582,7 +2455,7 @@ pub async fn account_set_enabled(
         Ok(())
     })
     .map_err(|e| e.to_string())?;
-    let synced = notify_running_server_sync(&cfg_path, &updated).await;
+    let synced = sync_running_server(pool, &cfg_path, &updated).await;
     Ok(format!("계정 \"{name}\"을 {verb} ({}).", saved_suffix(synced)))
 }
 
@@ -2624,7 +2497,7 @@ pub async fn account_set_priority(
         Ok(())
     })
     .map_err(|e| e.to_string())?;
-    let synced = notify_running_server_sync(&cfg_path, &updated).await;
+    let synced = sync_running_server(pool, &cfg_path, &updated).await;
     Ok(match priority {
         Some(v) => format!("계정 \"{name}\" 우선순위를 #{v}로 바꿨습니다 ({}).", saved_suffix(synced)),
         None => format!("계정 \"{name}\" 우선순위를 해제했습니다 ({}).", saved_suffix(synced)),
@@ -2656,7 +2529,7 @@ pub async fn account_remove(pool: PoolKind, n: usize, name: String) -> Result<St
         Ok(())
     })
     .map_err(|e| e.to_string())?;
-    let synced = notify_running_server_sync(&cfg_path, &updated).await;
+    let synced = sync_running_server(pool, &cfg_path, &updated).await;
     Ok(format!("계정 \"{name}\"을 제거했습니다 ({}).", saved_suffix(synced)))
 }
 
@@ -2676,8 +2549,10 @@ pub async fn reload_pool(pool: PoolKind) -> Result<String, String> {
     match resp {
         Ok(r) if r.status().is_success() => Ok("사용량·쿼터를 새로고침했습니다.".to_string()),
         Ok(r) if r.status().as_u16() == 409 => {
-            if !ep.is_remote {
-                let _ = notify_running_server_sync(&cfg_path, &cfg).await;
+            if !ep.is_remote && sync_running_server(pool, &cfg_path, &cfg).await == SyncOutcome::RestartRequired {
+                return Err(
+                    "실행 중인 서버가 설정 동기화를 받지 않았습니다 — 서버를 재시작하세요.".to_string(),
+                );
             }
             Ok("설정 동기화를 완료했습니다 (첫 요청 이후 쿼터 워밍업이 활성화됩니다).".to_string())
         }
@@ -2688,8 +2563,22 @@ pub async fn reload_pool(pool: PoolKind) -> Result<String, String> {
 // ── Shared BYOK Operations (All 6 Pools Unified) ─────────────────────────
 
 pub async fn shared_byok_rotate() -> Result<SharedByokViewState, String> {
-    let cfg = rotate_shared_byok_key(&get_shared_byok_path())
-        .map_err(|e| format!("전 풀 공통 BYOK 마스터 키 재발급 실패: {e}"))?;
+    let cfg = run_blocking("공통 BYOK 마스터 키 재발급", || {
+        rotate_shared_byok_key(&get_shared_byok_path())
+            .map_err(|e| format!("전 풀 공통 BYOK 마스터 키 재발급 실패: {e}"))
+    })
+    .await?;
+    Ok(shared_byok_view_from_config(&cfg))
+}
+
+/// Turn this computer's shared BYOK switch (`teamproxy-byok.json` `enabled`) on or off; pools
+/// without an explicit per-pool `byok.enabled` follow it (servers hot-reload the file).
+pub async fn shared_byok_set_enabled(enabled: bool) -> Result<SharedByokViewState, String> {
+    let cfg = run_blocking("공통 BYOK 켜기/끄기", move || {
+        set_shared_byok_enabled(&get_shared_byok_path(), enabled)
+            .map_err(|e| format!("공통 BYOK 설정 저장 실패: {e}"))
+    })
+    .await?;
     Ok(shared_byok_view_from_config(&cfg))
 }
 
@@ -2718,8 +2607,11 @@ pub async fn shared_byok_set_auth(
 }
 
 pub async fn shared_byok_clear_auth() -> Result<SharedByokViewState, String> {
-    let cfg = clear_shared_byok_basic_auth(&get_shared_byok_path())
-        .map_err(|e| format!("Basic Auth 해제 실패: {e}"))?;
+    let cfg = run_blocking("Basic Auth 해제", || {
+        clear_shared_byok_basic_auth(&get_shared_byok_path())
+            .map_err(|e| format!("Basic Auth 해제 실패: {e}"))
+    })
+    .await?;
     Ok(shared_byok_view_from_config(&cfg))
 }
 
@@ -2791,19 +2683,19 @@ pub async fn byok_enable_auto(pool: PoolKind) -> Result<ByokActionOutcome, Strin
         Ok(())
     })
     .map_err(|e| e.to_string())?;
-    let _ = notify_running_server_sync(&cfg_path, &updated).await;
+    let synced = sync_running_server(pool, &cfg_path, &updated).await;
     let res = outcome_opt.ok_or_else(|| "BYOK 설정 갱신 결과를 받지 못했습니다.".to_string())?;
     let msg = if res.generated {
-        "새 고정 API 키를 자동 생성해 저장하고 BYOK를 켰습니다."
+        "새 고정 API 키를 자동 생성해 저장하고 BYOK를 켰습니다"
     } else {
-        "보존된 고정 API 키로 BYOK를 켰습니다."
+        "보존된 고정 API 키로 BYOK를 켰습니다"
     };
     Ok(ByokActionOutcome {
         enabled: true,
         generated: res.generated,
         api_key: res.api_key,
         base_url: res.base_url,
-        message: msg.to_string(),
+        message: format!("{msg} ({}).", saved_suffix(synced)),
     })
 }
 
@@ -2840,8 +2732,8 @@ pub async fn byok_disable_keep_key(pool: PoolKind) -> Result<String, String> {
         Ok(())
     })
     .map_err(|e| e.to_string())?;
-    let _ = notify_running_server_sync(&cfg_path, &updated).await;
-    Ok("BYOK를 껐습니다 (기존 고정키는 보존됩니다).".to_string())
+    let synced = sync_running_server(pool, &cfg_path, &updated).await;
+    Ok(format!("BYOK를 껐습니다 (기존 고정키는 보존됩니다 · {}).", saved_suffix(synced)))
 }
 
 pub async fn byok_rotate(pool: PoolKind) -> Result<String, String> {
@@ -2878,7 +2770,7 @@ pub async fn byok_rotate(pool: PoolKind) -> Result<String, String> {
         Ok(())
     })
     .map_err(|e| e.to_string())?;
-    let synced = notify_running_server_sync(&cfg_path, &updated).await;
+    let synced = sync_running_server(pool, &cfg_path, &updated).await;
     Ok(format!("새 고정 API 키로 재발급했습니다 ({}).", saved_suffix(synced)))
 }
 
@@ -2952,12 +2844,12 @@ pub async fn byok_set_allow_local(pool: PoolKind, allow: bool) -> Result<String,
     })
     .map_err(|e| e.to_string())?;
     // The server's config reload installs the new BYOK view immediately.
-    let synced = notify_running_server_sync(&cfg_path, &updated).await;
-    let applied = if synced { " (실행 중 서버 즉시 반영)" } else { "" };
+    let synced = sync_running_server(pool, &cfg_path, &updated).await;
+    let applied = saved_suffix(synced);
     Ok(if allow {
-        format!("로컬(127.0.0.1) 무키 접속을 허용했습니다{applied}.")
+        format!("로컬(127.0.0.1) 무키 접속을 허용했습니다 ({applied}).")
     } else {
-        format!("로컬 접속에도 고정 API 키 검증을 적용합니다{applied}.")
+        format!("로컬 접속에도 고정 API 키 검증을 적용합니다 ({applied}).")
     })
 }
 
@@ -2983,20 +2875,36 @@ pub async fn remote_set_enabled(pool: PoolKind, enable: bool) -> Result<String, 
         vec!["serve".to_string(), format!("--https={remote_port}"), "off".to_string()]
     };
 
+    // The server answers remote calls only for logins in `allowLogins`; an empty list blocks
+    // every one of them (403). Turning sharing on with none would look on but serve nobody, so
+    // this machine's own Tailscale login is registered — detected before anything changes.
+    let self_login = if enable && current.remote.as_ref().is_none_or(|r| r.allow_logins.is_empty()) {
+        Some(detect_tailscale_self_login().await?)
+    } else {
+        None
+    };
+
     // Turning on: Tailscale must accept the route before the config claims remote access is on.
     if enable {
         run_tailscale(&serve_args).await?;
     }
+    let mut registered_login: Option<String> = None;
     let updated = atomic_config_update(&cfg_path, pool, |cfg| {
         let rem = cfg.remote.get_or_insert_with(RemoteConfig::default);
         rem.enabled = enable;
         if enable && rem.token.as_deref().unwrap_or("").is_empty() {
             rem.token = Some(new_remote_token());
         }
+        if let Some(ref login) = self_login {
+            if rem.allow_logins.is_empty() {
+                rem.allow_logins.push(login.clone());
+                registered_login = Some(login.clone());
+            }
+        }
         Ok(())
     })
     .map_err(|e| e.to_string())?;
-    let _ = notify_running_server_sync(&cfg_path, &updated).await;
+    let synced = sync_running_server(pool, &cfg_path, &updated).await;
     // Turning off: the config is off first (the server stops accepting remote calls), then the
     // Tailscale route is removed; a failure there is reported rather than hidden.
     if !enable {
@@ -3004,28 +2912,47 @@ pub async fn remote_set_enabled(pool: PoolKind, enable: bool) -> Result<String, 
             format!("원격 접속 설정은 껐지만 Tailscale 경로 해제에 실패했습니다: {e}")
         })?;
     }
+    let login_note = registered_login
+        .map(|l| format!(" · 허용 로그인 {l} 자동 등록"))
+        .unwrap_or_default();
     Ok(if enable {
-        format!("Tailscale 원격 접속(HTTPS {remote_port} → 127.0.0.1:{local_port})을 켰습니다.")
+        format!(
+            "Tailscale 원격 접속(HTTPS {remote_port} → 127.0.0.1:{local_port})을 켰습니다 ({}{login_note}).",
+            saved_suffix(synced)
+        )
     } else {
-        "Tailscale 원격 접속을 껐습니다.".to_string()
+        format!("Tailscale 원격 접속을 껐습니다 ({}).", saved_suffix(synced))
     })
 }
 
-/// Run `tailscale <args>` off the UI thread and turn a spawn failure or non-zero exit into an error.
-async fn run_tailscale(args: &[String]) -> Result<(), String> {
+/// The Tailscale CLI: the platform's default location when it exists there, else `tailscale`
+/// found on `PATH`, else the default (so the spawn error names the expected binary).
+fn tailscale_bin() -> PathBuf {
+    let default = default_tailscale_bin();
+    if default.is_file() {
+        return default;
+    }
+    resolve_binary_in_path("tailscale").unwrap_or(default)
+}
+
+/// Run `tailscale <args>` off the UI thread; stdout on success, a spawn failure or non-zero exit
+/// as an error.
+async fn run_tailscale_capture(args: &[String]) -> Result<String, String> {
     let args = args.to_vec();
-    let ts = default_tailscale_bin();
+    let ts = tailscale_bin();
     let ts_for_task = ts.clone();
-    let output = tokio::task::spawn_blocking(move || {
+    let what = args.first().cloned().unwrap_or_default();
+    let output = run_blocking("tailscale 실행", move || {
         let mut cmd = Command::new(&ts_for_task);
         teamproxy_platform::configure_hidden_command(&mut cmd);
-        cmd.args(&args).stdin(Stdio::null()).output()
+        cmd.args(&args)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("tailscale 실행 실패({}): {e}", ts_for_task.display()))
     })
-    .await
-    .map_err(|e| format!("tailscale 실행 작업 오류: {e}"))?
-    .map_err(|e| format!("tailscale 실행 실패({}): {e}", ts.display()))?;
+    .await?;
     if output.status.success() {
-        return Ok(());
+        return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -3033,7 +2960,110 @@ async fn run_tailscale(args: &[String]) -> Result<(), String> {
         .into_iter()
         .find(|s| !s.is_empty())
         .unwrap_or("출력 없음");
-    Err(format!("tailscale serve 실패 ({}): {detail}", output.status))
+    Err(format!("tailscale {what} 실패 ({}, {}): {detail}", output.status, ts.display()))
+}
+
+async fn run_tailscale(args: &[String]) -> Result<(), String> {
+    run_tailscale_capture(args).await.map(|_| ())
+}
+
+/// This machine's Tailscale login (`tailscale status --json`), for the default `allowLogins`.
+async fn detect_tailscale_self_login() -> Result<String, String> {
+    let fail = |why: String| {
+        format!(
+            "이 컴퓨터의 Tailscale 로그인을 확인하지 못해 원격 공유를 켜지 않았습니다 ({why}). \
+             허용 로그인을 직접 추가한 뒤 다시 켜세요."
+        )
+    };
+    let raw = run_tailscale_capture(&["status".to_string(), "--json".to_string()])
+        .await
+        .map_err(fail)?;
+    let status: Value = serde_json::from_str(&raw)
+        .map_err(|e| fail(format!("tailscale status 출력을 읽지 못함: {e}")))?;
+    parse_tailscale_self_login(&status)
+        .ok_or_else(|| fail("로그인 정보가 없거나 태그 기기로 로그인됨".to_string()))
+}
+
+/// The login of the user this node belongs to, from `tailscale status --json`:
+/// `Self.UserID` → `User["<id>"].LoginName`. A tagged node (`tagged-devices`) has no user login.
+pub fn parse_tailscale_self_login(status: &Value) -> Option<String> {
+    let key = match status.get("Self")?.get("UserID")? {
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => s.trim().to_string(),
+        _ => return None,
+    };
+    let login = status.get("User")?.get(&key)?.get("LoginName")?.as_str()?.trim();
+    (!login.is_empty() && login != "tagged-devices").then(|| login.to_string())
+}
+
+/// A Tailscale login as typed into the allow list: trimmed, one token (the server compares the
+/// `Tailscale-User-Login` header exactly).
+pub fn normalize_allow_login(raw: &str) -> Result<String, String> {
+    let login = raw.trim();
+    if login.is_empty() {
+        return Err("허용할 Tailscale 로그인(예: user@example.com)을 입력하세요.".to_string());
+    }
+    if login.chars().any(|c| c.is_whitespace() || c == ',') || login.len() > 256 {
+        return Err("Tailscale 로그인은 공백·쉼표 없이 하나씩 입력하세요.".to_string());
+    }
+    Ok(login.to_string())
+}
+
+/// Add `login` unless it is already listed. Returns whether the list changed.
+fn add_allow_login(list: &mut Vec<String>, login: &str) -> bool {
+    if list.iter().any(|l| l == login) {
+        return false;
+    }
+    list.push(login.to_string());
+    true
+}
+
+/// Remove `login`. Returns whether the list changed.
+fn remove_allow_login(list: &mut Vec<String>, login: &str) -> bool {
+    let before = list.len();
+    list.retain(|l| l != login);
+    list.len() != before
+}
+
+pub async fn remote_add_allow_login(pool: PoolKind, raw_login: String) -> Result<String, String> {
+    let login = normalize_allow_login(&raw_login)?;
+    let cfg_path = get_config_path(Some(pool));
+    let mut added = false;
+    let updated = atomic_config_update(&cfg_path, pool, |cfg| {
+        let rem = cfg.remote.get_or_insert_with(RemoteConfig::default);
+        added = add_allow_login(&mut rem.allow_logins, &login);
+        Ok(())
+    })
+    .map_err(|e| e.to_string())?;
+    if !added {
+        return Err(format!("{login}은 이미 허용 로그인에 있습니다."));
+    }
+    let synced = sync_running_server(pool, &cfg_path, &updated).await;
+    Ok(format!("허용 로그인 {login}을 추가했습니다 ({}).", saved_suffix(synced)))
+}
+
+pub async fn remote_remove_allow_login(pool: PoolKind, login: String) -> Result<String, String> {
+    let cfg_path = get_config_path(Some(pool));
+    let mut removed = false;
+    let mut now_empty = false;
+    let updated = atomic_config_update(&cfg_path, pool, |cfg| {
+        if let Some(rem) = cfg.remote.as_mut() {
+            removed = remove_allow_login(&mut rem.allow_logins, &login);
+            now_empty = rem.enabled && rem.allow_logins.is_empty();
+        }
+        Ok(())
+    })
+    .map_err(|e| e.to_string())?;
+    if !removed {
+        return Err(format!("허용 로그인 {login}을 찾을 수 없습니다."));
+    }
+    let synced = sync_running_server(pool, &cfg_path, &updated).await;
+    let warn = if now_empty {
+        " — 허용 로그인이 비어 모든 원격 요청이 403으로 차단됩니다"
+    } else {
+        ""
+    };
+    Ok(format!("허용 로그인 {login}을 삭제했습니다 ({}){warn}.", saved_suffix(synced)))
 }
 
 pub async fn remote_rotate_token(pool: PoolKind) -> Result<String, String> {
@@ -3044,8 +3074,8 @@ pub async fn remote_rotate_token(pool: PoolKind) -> Result<String, String> {
         Ok(())
     })
     .map_err(|e| e.to_string())?;
-    let _ = notify_running_server_sync(&cfg_path, &updated).await;
-    Ok("원격 접속 토큰을 새로 발급했습니다.".to_string())
+    let synced = sync_running_server(pool, &cfg_path, &updated).await;
+    Ok(format!("원격 접속 토큰을 새로 발급했습니다 ({}).", saved_suffix(synced)))
 }
 
 pub async fn remote_connect_client(
@@ -3143,11 +3173,42 @@ pub async fn install_cli_and_services(register_service: bool) -> Result<String, 
         .map_err(|e| format!("설치 작업 오류: {e}"))?
 }
 
+/// The `teamproxy` command itself gets a link in `bin_dir` unless the binary already lives
+/// there under that name (a link would then replace — or point at — itself).
+fn self_link_needed(cli_bin: &Path, bin_dir: &Path) -> bool {
+    let same_dir = match (cli_bin.parent(), std::fs::canonicalize(bin_dir).ok()) {
+        (Some(dir), Some(canon_bin_dir)) => std::fs::canonicalize(dir)
+            .map(|d| d == canon_bin_dir)
+            .unwrap_or(dir == bin_dir),
+        (Some(dir), None) => dir == bin_dir,
+        (None, _) => false,
+    };
+    let named_teamproxy = cli_bin
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("teamproxy"));
+    !(same_dir && named_teamproxy)
+}
+
+/// `bin_dir/teamproxy` is a link/shim install created (never a real binary placed there): only
+/// then may uninstall remove it.
+fn self_link_removable(bin_dir: &Path) -> bool {
+    bin_dir
+        .join("teamproxy")
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_symlink())
+        || bin_dir.join("teamproxy.cmd").is_file()
+}
+
 fn install_cli_and_services_blocking(cli_bin: &Path, register_service: bool) -> Result<String, String> {
     let bin_dir = default_bin_dir();
     let cfg_dir = default_config_dir();
     let mut retired_labels: Vec<String> = Vec::new();
 
+    if self_link_needed(cli_bin, &bin_dir) {
+        create_multicall_link(cli_bin, &bin_dir, "teamproxy")
+            .map_err(|e| format!("심볼릭 링크 생성 실패(teamproxy): {e}"))?;
+    }
     for pool in PoolKind::ALL {
         create_multicall_link(cli_bin, &bin_dir, pool.cli_name())
             .map_err(|e| format!("심볼릭 링크 생성 실패({}): {e}", pool.cli_name()))?;
@@ -3167,15 +3228,13 @@ fn install_cli_and_services_blocking(cli_bin: &Path, register_service: bool) -> 
             .map_err(|e| format!("기본 설정 생성 실패({}): {e}", cfg_path.display()))?;
         }
         if register_service {
-            // A legacy `com.hyeongsu.team*` service serves the same port; registering the new
-            // service next to it would leave two daemons fighting, so it is retired first.
-            if legacy_retire_needed(register_service, &detect_legacy_services(pool.pool_key())) {
-                let retired = retire_legacy_services(pool.pool_key()).map_err(|e| {
-                    format!("{} 레거시 서비스 정리 실패: {e}", pool_display_label(pool))
-                })?;
-                retired_labels.extend(retired.into_iter().map(|l| l.label));
-            }
             let label = ServiceConfig::default_label(pool.pool_key());
+            // `service_install` itself retires (and backs up) legacy `com.hyeongsu.team*`
+            // services of the pool, restoring them if the install fails; they are only listed
+            // here for the result message.
+            let legacy_before: Vec<String> = service_status(&label)
+                .map(|s| s.legacy.into_iter().map(|l| l.label).collect())
+                .unwrap_or_default();
             let svc_cfg = ServiceConfig {
                 pool: pool.pool_key().to_string(),
                 label,
@@ -3196,10 +3255,11 @@ fn install_cli_and_services_blocking(cli_bin: &Path, register_service: bool) -> 
                         pool.as_provider_str().to_string(),
                     ),
                 ],
-                log_path: default_log_dir().join(format!("{}.log", pool.pool_key())),
+                log_path: server_log_path(pool),
             };
             service_install(&svc_cfg)
                 .map_err(|e| format!("{} 자동 시작 서비스 등록 실패: {e}", pool_display_label(pool)))?;
+            retired_labels.extend(legacy_before);
         }
     }
     let pool_count = PoolKind::ALL.len();
@@ -3222,22 +3282,57 @@ fn install_cli_and_services_blocking(cli_bin: &Path, register_service: bool) -> 
 }
 
 pub async fn uninstall_cli_and_services(purge: bool) -> Result<String, String> {
+    run_blocking("제거", move || uninstall_cli_and_services_blocking(purge)).await
+}
+
+/// Remove every service, link and (with `purge`) pool file; every step is attempted and each
+/// failure is reported instead of being swallowed.
+fn uninstall_cli_and_services_blocking(purge: bool) -> Result<String, String> {
     let bin_dir = default_bin_dir();
     let cfg_dir = default_config_dir();
+    let mut failures: Vec<String> = Vec::new();
+    let mut note = |what: String, res: Result<(), String>| {
+        if let Err(e) = res {
+            failures.push(format!("{what}: {e}"));
+        }
+    };
     for pool in PoolKind::ALL {
         let label = ServiceConfig::default_label(pool.pool_key());
-        let _ = service_stop(&label);
-        let _ = service_uninstall(&label);
-        let _ = remove_multicall_link(&bin_dir, pool.cli_name());
+        if let Some(st) = service_status(&label).ok().filter(|s| s.installed) {
+            if st.running {
+                note(format!("{label} 중지"), service_stop(&label).map_err(|e| e.to_string()));
+            }
+            note(format!("{label} 제거"), service_uninstall(&label).map_err(|e| e.to_string()));
+        }
+        let mut aliases = vec![pool.cli_name()];
         if pool == PoolKind::Cursor {
-            let _ = remove_multicall_link(&bin_dir, "teamcursor");
+            aliases.push("teamcursor");
+        }
+        for alias in aliases {
+            note(
+                format!("{alias} 링크 제거"),
+                remove_multicall_link(&bin_dir, alias).map(|_| ()).map_err(|e| e.to_string()),
+            );
         }
         if purge {
             let cfg_path = pool_config_path(&cfg_dir, pool);
-            let _ = std::fs::remove_file(&cfg_path);
-            let _ = std::fs::remove_file(get_server_state_path(&cfg_path));
-            let _ = std::fs::remove_file(get_quota_cache_path(&cfg_path));
+            for path in [
+                get_server_state_path(&cfg_path),
+                get_quota_cache_path(&cfg_path),
+                cfg_path,
+            ] {
+                note(format!("{} 삭제", path.display()), remove_file_if_present(&path));
+            }
         }
+    }
+    if self_link_removable(&bin_dir) {
+        note(
+            "teamproxy 링크 제거".to_string(),
+            remove_multicall_link(&bin_dir, "teamproxy").map(|_| ()).map_err(|e| e.to_string()),
+        );
+    }
+    if !failures.is_empty() {
+        return Err(format!("일부 항목을 제거하지 못했습니다: {}", failures.join(" / ")));
     }
     Ok(if purge {
         "CLI 심볼릭 링크와 OS 자동 시작 서비스를 제거하고, 풀 설정·상태·쿼터 캐시 파일도 삭제했습니다."
@@ -3245,6 +3340,14 @@ pub async fn uninstall_cli_and_services(purge: bool) -> Result<String, String> {
     } else {
         "CLI 심볼릭 링크와 OS 자동 시작 서비스를 제거했습니다 (계정 설정 파일은 유지됩니다).".to_string()
     })
+}
+
+fn remove_file_if_present(path: &Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 // ── Account Login / Import / API Key ─────────────────────────────────────
@@ -3333,7 +3436,10 @@ async fn run_browser_login(
 
     let _ = tx.send(LoginStreamEvent::Status("로그인 세션을 준비하는 중...".to_string()));
 
-    let import_input: OAuthImportInput = match pool {
+    // Identity/plan metadata beyond what the login itself returns is filled by the shared
+    // `enrich_oauth_input` below (same rule as CLI `login`/`import`).
+    let mut agy_oauth_client: Option<(String, String)> = None;
+    let mut import_input: OAuthImportInput = match pool {
         PoolKind::Anthropic => {
             let tx_cb = tx.clone();
             let tokens = login_anthropic_oauth_with_manual(
@@ -3355,7 +3461,7 @@ async fn run_browser_login(
             OAuthImportInput {
                 preferred_name: clean_name,
                 provider: PoolKind::Anthropic,
-                source: "login".to_string(),
+                source: oauth_source("login", reauth_target.is_some()),
                 account_uuid: profile.account_uuid,
                 account_id: None,
                 email: profile.email,
@@ -3380,7 +3486,7 @@ async fn run_browser_login(
             OAuthImportInput {
                 preferred_name: clean_name,
                 provider: PoolKind::Codex,
-                source: "login".to_string(),
+                source: oauth_source("login", reauth_target.is_some()),
                 account_uuid: Some(creds.account_uuid),
                 account_id: Some(creds.account_id),
                 email: creds.email,
@@ -3424,25 +3530,20 @@ async fn run_browser_login(
             )
             .await
             .map_err(|e| e.to_string())?;
-            let ca = load_agy_code_assist(&creds.access_token, &cfg.effective_upstream(), None)
-                .await
-                .ok();
-            let _ = atomic_config_update(&cfg_path, pool, |c| {
-                c.agy_oauth_client_id = Some(resolved.client_id.clone());
-                c.agy_oauth_client_secret = Some(resolved.client_secret.clone());
-                Ok(())
-            });
+            // The resolved OAuth client is cached with the account below (the account manager
+            // refreshes with it).
+            agy_oauth_client = Some((resolved.client_id.clone(), resolved.client_secret.clone()));
             OAuthImportInput {
                 preferred_name: clean_name,
                 provider: PoolKind::Agy,
-                source: "login".to_string(),
+                source: oauth_source("login", reauth_target.is_some()),
                 account_uuid: Some(creds.account_uuid),
                 account_id: None,
                 email: creds.email,
                 team_id: None,
-                plan_type: ca.as_ref().and_then(|x| x.tier_id.clone()),
-                tier_id: ca.as_ref().and_then(|x| x.tier_id.clone()),
-                project_id: ca.as_ref().and_then(|x| x.project_id.clone()),
+                plan_type: None,
+                tier_id: None,
+                project_id: None,
                 access_token: creds.access_token,
                 refresh_token: Some(creds.refresh_token),
                 id_token: creds.id_token,
@@ -3466,22 +3567,15 @@ async fn run_browser_login(
             )
             .await
             .map_err(|e| e.to_string())?;
-            let user = fetch_grok_user(
-                &creds.access_token,
-                &cfg.effective_upstream(),
-                cfg.grok_client_version.as_deref(),
-            )
-            .await
-            .ok();
             OAuthImportInput {
                 preferred_name: clean_name,
                 provider: PoolKind::Grok,
-                source: "login".to_string(),
-                account_uuid: user.as_ref().and_then(|u| u.user_id.clone()).or(creds.account_uuid),
+                source: oauth_source("login", reauth_target.is_some()),
+                account_uuid: creds.account_uuid,
                 account_id: None,
-                email: user.as_ref().and_then(|u| u.email.clone()).or(creds.email),
-                team_id: user.as_ref().and_then(|u| u.team_id.clone()).or(creds.team_id),
-                plan_type: user.as_ref().and_then(|u| u.tier.clone()),
+                email: creds.email,
+                team_id: creds.team_id,
+                plan_type: None,
                 tier_id: None,
                 project_id: None,
                 access_token: creds.access_token,
@@ -3506,16 +3600,13 @@ async fn run_browser_login(
             )
             .await
             .map_err(|e| e.to_string())?;
-            let me = fetch_cursor_me(&creds.access_token, &cfg.effective_upstream())
-                .await
-                .ok();
             OAuthImportInput {
                 preferred_name: clean_name,
                 provider: PoolKind::Cursor,
-                source: "login".to_string(),
-                account_uuid: me.as_ref().and_then(|m| m.user_id.clone()).or(creds.account_uuid),
+                source: oauth_source("login", reauth_target.is_some()),
+                account_uuid: creds.account_uuid,
                 account_id: None,
-                email: me.as_ref().and_then(|m| m.email.clone()),
+                email: None,
                 team_id: None,
                 plan_type: None,
                 tier_id: None,
@@ -3531,6 +3622,12 @@ async fn run_browser_login(
         }
     };
 
+    let _ = tx.send(LoginStreamEvent::Status("계정 정보를 확인하는 중...".to_string()));
+    let enriched = enrich_oauth_input(pool, &cfg, &mut import_input, None)
+        .await
+        .map_err(|e| e.to_string())?;
+    let agy_oauth_client = enriched.agy_oauth_client.or(agy_oauth_client);
+
     let mut saved_name = String::new();
     let mut old_codex_rt: Option<String> = None;
     let updated_cfg = atomic_config_update(&cfg_path, pool, |c| {
@@ -3538,6 +3635,10 @@ async fn run_browser_login(
             apply_oauth_import(&mut c.accounts, import_input.clone(), reauth_target.as_deref())?;
         saved_name = name;
         old_codex_rt = prev_rt;
+        if let Some((ref id, ref secret)) = agy_oauth_client {
+            c.agy_oauth_client_id = Some(id.clone());
+            c.agy_oauth_client_secret = Some(secret.clone());
+        }
         Ok(())
     })
     .map_err(|e| e.to_string())?;
@@ -3551,12 +3652,23 @@ async fn run_browser_login(
         }
     }
 
-    let synced = notify_running_server_sync(&cfg_path, &updated_cfg).await;
-    Ok(if synced {
-        format!("계정 \"{saved_name}\"을 저장하고 실행 중 서버에 즉시 반영했습니다.")
-    } else {
-        format!("계정 \"{saved_name}\"을 저장했습니다.")
-    })
+    let synced = sync_running_server(pool, &cfg_path, &updated_cfg).await;
+    Ok(format!("계정 \"{saved_name}\"을 저장했습니다 ({}).", saved_suffix(synced)))
+}
+
+/// `source` recorded on an OAuth account: `reauth` when the login replaced an existing
+/// account's credential, otherwise how it was added (`login` / `import`).
+fn oauth_source(added_by: &str, reauth: bool) -> String {
+    if reauth { "reauth" } else { added_by }.to_string()
+}
+
+/// `TEAMCLAUDE_*` variables of `vars`: a child CLI (e.g. `codex login`) must not inherit the
+/// proxy's pool/config pins.
+fn teamclaude_env_keys(vars: impl IntoIterator<Item = (OsString, OsString)>) -> Vec<OsString> {
+    vars.into_iter()
+        .map(|(k, _)| k)
+        .filter(|k| k.to_str().is_some_and(|s| s.starts_with("TEAMCLAUDE_")))
+        .collect()
 }
 
 async fn run_codex_cli_login(
@@ -3564,12 +3676,13 @@ async fn run_codex_cli_login(
     tx: &mpsc::UnboundedSender<LoginStreamEvent>,
 ) -> Result<teamproxy_core::providers::codex::CodexCredentials, String> {
     let codex_bin = resolve_codex_cli_bin();
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "teamcodex-gui-login-{}-{}",
-        std::process::id(),
-        now_ms()
-    ));
-    std::fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
+    // A fresh private (0700) `CODEX_HOME` under the config dir, never the shared system temp dir:
+    // the login writes a live credential there.
+    let tmp_dir = run_blocking("임시 폴더 생성", || {
+        create_unique_private_dir(&private_temp_root(), "codex-login-")
+            .map_err(|e| format!("Codex 로그인 임시 폴더 생성 실패: {e}"))
+    })
+    .await?;
     // Removed on success, failure and cancellation alike (the dir holds a fresh auth.json).
     let tmp_guard = TempDirGuard(tmp_dir.clone());
     let mut args = vec![
@@ -3583,6 +3696,9 @@ async fn run_codex_cli_login(
 
     let mut codex_cmd = tokio::process::Command::new(&codex_bin);
     teamproxy_platform::configure_hidden_tokio_command(&mut codex_cmd);
+    for key in teamclaude_env_keys(std::env::vars_os()) {
+        codex_cmd.env_remove(key);
+    }
     // `kill_on_drop`: cancelling the login (modal closed) drops this future and must not leave
     // a `codex login` process holding its localhost callback port.
     let mut child = codex_cmd
@@ -3807,7 +3923,7 @@ pub async fn import_existing_cli_account(
             OAuthImportInput {
                 preferred_name: clean_name,
                 provider: PoolKind::Anthropic,
-                source: "import".to_string(),
+                source: oauth_source("import", reauth_target.is_some()),
                 account_uuid: profile.account_uuid,
                 account_id: None,
                 email: profile.email,
@@ -3827,7 +3943,7 @@ pub async fn import_existing_cli_account(
             OAuthImportInput {
                 preferred_name: clean_name,
                 provider: PoolKind::Codex,
-                source: "import".to_string(),
+                source: oauth_source("import", reauth_target.is_some()),
                 account_uuid: Some(creds.account_uuid),
                 account_id: Some(creds.account_id),
                 email: creds.email,
@@ -3852,7 +3968,7 @@ pub async fn import_existing_cli_account(
             OAuthImportInput {
                 preferred_name: clean_name,
                 provider: PoolKind::Agy,
-                source: "import".to_string(),
+                source: oauth_source("import", reauth_target.is_some()),
                 account_uuid: Some(creds.account_uuid),
                 account_id: None,
                 email: creds.email,
@@ -3874,7 +3990,7 @@ pub async fn import_existing_cli_account(
             OAuthImportInput {
                 preferred_name: clean_name,
                 provider: PoolKind::Grok,
-                source: "import".to_string(),
+                source: oauth_source("import", reauth_target.is_some()),
                 account_uuid: creds.account_uuid,
                 account_id: None,
                 email: creds.email,
@@ -3894,7 +4010,7 @@ pub async fn import_existing_cli_account(
             OAuthImportInput {
                 preferred_name: clean_name,
                 provider: PoolKind::Cursor,
-                source: "import".to_string(),
+                source: oauth_source("import", reauth_target.is_some()),
                 account_uuid: creds.account_uuid,
                 account_id: None,
                 email: None,
@@ -3934,12 +4050,8 @@ pub async fn import_existing_cli_account(
     })
     .map_err(|e| e.to_string())?;
 
-    let synced = notify_running_server_sync(&cfg_path, &updated).await;
-    Ok(if synced {
-        format!("기존 CLI 계정 \"{saved_name}\"을 가져와 서버에 즉시 반영했습니다.")
-    } else {
-        format!("기존 CLI 계정 \"{saved_name}\"을 가져왔습니다.")
-    })
+    let synced = sync_running_server(pool, &cfg_path, &updated).await;
+    Ok(format!("기존 CLI 계정 \"{saved_name}\"을 가져왔습니다 ({}).", saved_suffix(synced)))
 }
 
 pub async fn add_api_key_account(
@@ -3979,12 +4091,8 @@ pub async fn add_api_key_account(
         Ok(())
     })
     .map_err(|e| e.to_string())?;
-    let synced = notify_running_server_sync(&cfg_path, &updated).await;
-    Ok(if synced {
-        format!("API 키 계정 \"{name}\"을 추가하고 실행 중 서버에 반영했습니다.")
-    } else {
-        format!("API 키 계정 \"{name}\"을 추가했습니다.")
-    })
+    let synced = sync_running_server(pool, &cfg_path, &updated).await;
+    Ok(format!("API 키 계정 \"{name}\"을 추가했습니다 ({}).", saved_suffix(synced)))
 }
 
 pub fn default_import_hint(pool: PoolKind) -> &'static str {
@@ -4753,56 +4861,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn stop_identity_uses_start_token_not_command_name() {
-        let state = |token: Option<&str>| ServerStateFile {
-            pid: 4242,
-            port: 3457,
-            provider: "codex".to_string(),
-            started_at: "2026-12-10T00:00:00Z".to_string(),
-            start_token: token.map(str::to_string),
-            lifecycle_id: None,
-            config_path: None,
-        };
-        // Every multicall alias shares the `team` prefix, which is what the command line must hold.
-        assert_eq!(multicall_command_needle(), "team");
-        for alias in PoolKind::ALL.iter().map(|p| p.cli_name()).chain(["teamproxy", "teamcursor"]) {
-            assert!(alias.contains(&multicall_command_needle()), "{alias}");
-        }
-        // Recorded token -> must match, plus the command-line check (CLI rule).
-        let ident = server_process_identity(&state(Some("tok-1")), true).unwrap();
-        assert_eq!(ident.pid, 4242);
-        assert_eq!(ident.start_token.as_deref(), Some("tok-1"));
-        assert_eq!(ident.command_contains.as_deref(), Some("team"));
-        // Old record without a token: not refused, verified by the command line alone.
-        let legacy = server_process_identity(&state(None), true).unwrap();
-        assert_eq!(legacy.start_token, None);
-        assert_eq!(legacy.command_contains.as_deref(), Some("team"));
-        assert_eq!(server_process_identity(&state(Some("  ")), true).unwrap().start_token, None);
-        // Dead process -> stale state, nothing to signal.
-        assert!(server_process_identity(&state(None), false).is_none());
-
-        // SIGHUP fallback uses the same rule. This test binary (`teamproxy_gui-…`) carries the
-        // `team` prefix, so a tokenless record of it verifies; a wrong token never does.
-        let own = std::process::id();
-        let mut me = state(None);
-        me.pid = own;
-        assert!(server_state_identity_verified(&me));
-        me.start_token = Some("definitely-not-the-token".to_string());
-        assert!(!server_state_identity_verified(&me));
-        if let Some(tok) = teamproxy_platform::process_start_token(own) {
-            me.start_token = Some(tok);
-            assert!(server_state_identity_verified(&me));
-        }
-        // A live process whose command line lacks the prefix is never signalled.
-        let foreign = ProcessIdentity {
-            pid: own,
-            start_token: None,
-            command_contains: Some("definitely-not-in-this-command-line".to_string()),
-        };
-        assert!(!process_identity_matches(&foreign));
-    }
-
     fn reauth_input(uuid: Option<&str>, email: Option<&str>) -> OAuthImportInput {
         OAuthImportInput {
             preferred_name: Some("target".to_string()),
@@ -4937,23 +4995,6 @@ mod tests {
         assert_eq!(describe_control_error(502, &Value::Null), "HTTP 502");
     }
 
-    #[tokio::test]
-    async fn restart_waits_until_the_old_server_port_is_closed() {
-        let no_state = unique_temp_dir("wait-down").join("teamclaude.json");
-        // A draining/unauthorized server (non-2xx) is still running: HTTP failure ≠ down.
-        let (port, handle) = spawn_fixed_http("503 Service Unavailable", r#"{"error":"draining"}"#).await;
-        let err = wait_until_server_down(&no_state, port, Duration::from_millis(400))
-            .await
-            .unwrap_err();
-        assert!(err.contains("재시작을 중단"), "{err}");
-        handle.abort();
-        let _ = handle.await;
-        assert!(wait_until_server_down(&no_state, port, Duration::from_secs(2)).await.is_ok());
-        if let Some(dir) = no_state.parent() {
-            let _ = std::fs::remove_dir_all(dir);
-        }
-    }
-
     /// A relay whose remote is down: it still listens locally, but `/teamproxy/status` (forwarded
     /// to the dead remote) fails. The old HTTP check called it "not running" and skipped the
     /// restart on disconnect (audit M4); the process/port probe must see it as running.
@@ -4980,30 +5021,6 @@ mod tests {
         if let Some(dir) = no_state.parent() {
             let _ = std::fs::remove_dir_all(dir);
         }
-    }
-
-    #[test]
-    fn sighup_fallback_only_for_a_verified_process_with_its_port_up() {
-        let state = ServerStateFile {
-            pid: 4242,
-            port: 3456,
-            provider: "claude".to_string(),
-            started_at: "2026-12-10T00:00:00Z".to_string(),
-            start_token: Some("tok".to_string()),
-            lifecycle_id: None,
-            config_path: None,
-        };
-        let probe = |verified: bool, port_open: bool| LocalServerProbe {
-            verified_state: verified.then(|| state.clone()),
-            port_open,
-        };
-        assert_eq!(probe(true, true).sighup_target(), Some(4242));
-        assert_eq!(probe(true, false).sighup_target(), None);
-        assert_eq!(probe(false, true).sighup_target(), None);
-        assert_eq!(probe(false, false).sighup_target(), None);
-        assert!(probe(true, false).running());
-        assert!(probe(false, true).running());
-        assert!(!probe(false, false).running());
     }
 
     #[test]
@@ -5068,46 +5085,314 @@ mod tests {
     }
 
     #[test]
-    fn legacy_services_are_stopped_on_stop_kickstarted_on_restart_retired_only_on_install() {
-        let svc = |running: bool, loaded: bool, pid: Option<u32>| LegacyService {
+    fn lifecycle_reports_become_korean_start_stop_restart_messages() {
+        let legacy = LegacyService {
             label: "com.hyeongsu.teamclaude".to_string(),
             path: Some(PathBuf::from("/tmp/com.hyeongsu.teamclaude.plist")),
-            loaded,
-            running,
-            pid,
+            loaded: true,
+            running: true,
+            pid: Some(7),
         };
-        // Install: retire only when registering the new service and a legacy one exists.
-        assert!(legacy_retire_needed(true, &[svc(false, false, None)]));
-        assert!(!legacy_retire_needed(false, &[svc(true, true, Some(1))]));
-        assert!(!legacy_retire_needed(true, &[]));
+        let report = |plan: RestartPlan| RestartReport {
+            plan,
+            port: 3456,
+            stopped: None,
+            legacy_restarted: vec![legacy.clone()],
+        };
+        let svc = describe_restart(
+            PoolKind::Anthropic,
+            &report(RestartPlan::Service("com.teamproxy.claude".to_string())),
+            "시작",
+        );
+        assert!(svc.contains("OS 서비스(com.teamproxy.claude)를 시작") && svc.contains("3456"), "{svc}");
+        let leg = describe_restart(PoolKind::Anthropic, &report(RestartPlan::Legacy), "재시작");
+        assert!(leg.contains("레거시 서비스를 재시작") && leg.contains("com.hyeongsu.teamclaude"), "{leg}");
+        let daemon = describe_restart(PoolKind::Codex, &report(RestartPlan::Daemon), "시작");
+        assert!(daemon.contains("Codex 프록시 서버를 시작") && daemon.contains("3456"), "{daemon}");
 
-        // Stop: a loaded/running legacy service gets a session stop (never retired by stop).
-        assert!(legacy_stop_needed(&[svc(true, true, Some(7))]));
-        assert!(legacy_stop_needed(&[svc(false, true, None)]));
-        assert!(!legacy_stop_needed(&[svc(false, false, None)]));
-        assert!(!legacy_stop_needed(&[]));
-
-        // Restart: the legacy service is kickstarted when it owns the pool server.
-        assert_eq!(plan_restart(&[svc(true, true, Some(7))], Some(7)), RestartPlan::Legacy);
-        assert_eq!(plan_restart(&[svc(true, true, Some(7))], None), RestartPlan::Legacy);
-        assert_eq!(plan_restart(&[svc(true, true, None)], Some(9)), RestartPlan::Legacy);
-        assert_eq!(plan_restart(&[svc(false, true, None)], None), RestartPlan::Legacy);
-        assert_eq!(plan_restart(&[svc(true, true, Some(7))], Some(9)), RestartPlan::StopStart);
-        assert_eq!(plan_restart(&[svc(false, true, None)], Some(9)), RestartPlan::StopStart);
-        assert_eq!(plan_restart(&[svc(false, false, None)], None), RestartPlan::StopStart);
-        assert_eq!(plan_restart(&[], Some(9)), RestartPlan::StopStart);
+        // Nothing ran: not an error, but never "stopped".
+        let idle = describe_stop(PoolKind::Grok, &StopReport::default());
+        assert!(idle.contains("실행 중인 서버가 없습니다"), "{idle}");
+        let stopped = describe_stop(
+            PoolKind::Anthropic,
+            &StopReport {
+                stopped: true,
+                service: Some("com.teamproxy.claude".to_string()),
+                pid: Some(4242),
+                pid_terminated: true,
+                legacy_stopped: vec![legacy],
+            },
+        );
+        assert!(
+            stopped.contains("OS 서비스 com.teamproxy.claude 중지")
+                && stopped.contains("레거시 서비스 중지(com.hyeongsu.teamclaude")
+                && stopped.contains("서버 PID 4242 중지"),
+            "{stopped}"
+        );
+        // A recorded pid that was not ours to terminate is not claimed as stopped.
+        let svc_only = describe_stop(
+            PoolKind::Anthropic,
+            &StopReport {
+                stopped: true,
+                service: Some("svc".to_string()),
+                pid: Some(9),
+                pid_terminated: false,
+                legacy_stopped: Vec::new(),
+            },
+        );
+        assert!(!svc_only.contains("PID"), "{svc_only}");
     }
 
     #[test]
-    fn stop_reports_a_served_port_without_state_file() {
-        let err = stop_unowned_port_error(PoolKind::Codex, false, 3457, || true).unwrap();
-        assert!(err.contains("3457") && err.contains(".server.json"), "{err}");
-        assert!(stop_unowned_port_error(PoolKind::Codex, false, 3457, || false).is_none());
-        // Something we own was stopped: the port may still be closing -> no error, no probe.
-        assert!(stop_unowned_port_error(PoolKind::Codex, true, 3457, || {
-            panic!("port must not be probed after a stop")
-        })
-        .is_none());
+    fn sync_outcome_tells_the_user_when_a_restart_is_needed() {
+        assert_eq!(saved_suffix(SyncOutcome::NotRunning), "설정 저장됨");
+        assert!(saved_suffix(SyncOutcome::LiveReloaded).contains("실행 중 서버 반영"));
+        let restart = saved_suffix(SyncOutcome::RestartRequired);
+        assert!(restart.contains("재시작"), "{restart}");
+        assert!(!restart.contains("반영 ·"), "{restart}");
+    }
+
+    #[test]
+    fn tailscale_self_login_is_read_from_status_json() {
+        // Shape of `tailscale status --json`: `Self.UserID` keys into the `User` map (string keys).
+        let status = json!({
+            "Version": "1.80.0",
+            "BackendState": "Running",
+            "Self": {"ID": "nABC", "HostName": "mac", "UserID": 123456789, "Online": true},
+            "User": {
+                "123456789": {"ID": 123456789, "LoginName": "owner@example.com", "DisplayName": "Owner"},
+                "42": {"ID": 42, "LoginName": "other@example.com"}
+            }
+        });
+        assert_eq!(parse_tailscale_self_login(&status).as_deref(), Some("owner@example.com"));
+        // String user ids are accepted too.
+        let mut s2 = status.clone();
+        s2["Self"]["UserID"] = json!("42");
+        assert_eq!(parse_tailscale_self_login(&s2).as_deref(), Some("other@example.com"));
+        // Logged out / unknown user / tagged node / blank login -> no login to register.
+        assert_eq!(parse_tailscale_self_login(&json!({"BackendState": "NeedsLogin"})), None);
+        let mut missing = status.clone();
+        missing["Self"]["UserID"] = json!(7);
+        assert_eq!(parse_tailscale_self_login(&missing), None);
+        let mut tagged = status.clone();
+        tagged["User"]["123456789"]["LoginName"] = json!("tagged-devices");
+        assert_eq!(parse_tailscale_self_login(&tagged), None);
+        let mut blank = status;
+        blank["User"]["123456789"]["LoginName"] = json!("  ");
+        assert_eq!(parse_tailscale_self_login(&blank), None);
+    }
+
+    #[test]
+    fn allow_login_list_edits_are_validated_and_deduplicated() {
+        assert_eq!(normalize_allow_login("  me@example.com ").as_deref(), Ok("me@example.com"));
+        assert!(normalize_allow_login("   ").is_err());
+        assert!(normalize_allow_login("a@x.com, b@x.com").is_err());
+        assert!(normalize_allow_login("a b").is_err());
+
+        let mut list = vec!["a@x.com".to_string()];
+        assert!(!add_allow_login(&mut list, "a@x.com"));
+        assert!(add_allow_login(&mut list, "b@x.com"));
+        assert_eq!(list, vec!["a@x.com".to_string(), "b@x.com".to_string()]);
+        assert!(remove_allow_login(&mut list, "a@x.com"));
+        assert!(!remove_allow_login(&mut list, "a@x.com"));
+        assert_eq!(list, vec!["b@x.com".to_string()]);
+    }
+
+    #[test]
+    fn primary_gauge_label_matches_what_each_pool_measures() {
+        assert_eq!(primary_gauge_label(PoolKind::Cursor), "포함 사용량");
+        assert_eq!(primary_gauge_label(PoolKind::Grok), "요청 한도");
+        assert_eq!(primary_gauge_label(PoolKind::Gateway), "크레딧");
+        for pool in [PoolKind::Anthropic, PoolKind::Codex, PoolKind::Agy] {
+            assert_eq!(primary_gauge_label(pool), "5시간(Ses)");
+        }
+        // Live cards use the same labels for the session window.
+        let now = now_ms();
+        let tp = json!({"accounts": [{"n": 1, "name": "c1", "usable": true, "state": "ready",
+            "session": {"pct": 40.0, "resetsAt": null}}]});
+        for pool in [PoolKind::Cursor, PoolKind::Grok, PoolKind::Codex] {
+            let cfg = TeamProxyConfig::create_default(pool);
+            let (cards, ..) = build_accounts_from_live(pool, &tp, None, &cfg, now);
+            assert_eq!(cards[0].gauges[0].label, primary_gauge_label(pool), "{pool:?}");
+            assert_eq!(cards[0].gauges[0].percent, Some(40.0));
+        }
+    }
+
+    #[test]
+    fn gateway_credit_falls_back_to_limit_minus_remaining() {
+        let g = gateway_credit_gauge(&json!({"limit": 20.0, "limitRemaining": 5.0}));
+        assert_eq!(g.label, "크레딧");
+        assert_eq!(g.percent, Some(75.0));
+        assert!(g.reset_text.contains("사용 $15.00") && g.reset_text.contains("잔여 $5.00"), "{}", g.reset_text);
+        // A reported utilization / usage wins over the derived values.
+        let g = gateway_credit_gauge(&json!({"usage": 3.0, "limit": 20.0, "limitRemaining": 5.0, "utilization": 0.1}));
+        assert_eq!(g.percent, Some(10.0));
+        assert!(g.reset_text.contains("사용 $3.00"));
+        // Unlimited key: no gauge percentage, usage note instead.
+        let g = gateway_credit_gauge(&json!({"usage": 1.5}));
+        assert_eq!(g.percent, None);
+        assert!(g.note.as_deref().unwrap().contains("한도 무제한"));
+
+        // Live: the `gatewayCredit` block of `/teamproxy/status` without utilization.
+        let tp = json!({"accounts": [{"n": 1, "name": "or-1", "usable": true, "state": "ready",
+            "gatewayCredit": {"limit": 10.0, "limitRemaining": 2.5}}]});
+        let cfg = TeamProxyConfig::create_default(PoolKind::Gateway);
+        let (cards, ..) = build_accounts_from_live(PoolKind::Gateway, &tp, None, &cfg, now_ms());
+        assert_eq!(cards[0].gauges[0].percent, Some(75.0));
+    }
+
+    #[test]
+    fn offline_cache_shows_cursor_usage_gateway_credit_and_stale_badges() {
+        let now = now_ms();
+        let cycle_end = now + 3 * 24 * 3_600_000;
+        let cache = json!({"accounts": [
+            {"name": "cur-1", "quota": {"cursorUsage": {"utilization": 0.42, "cycleEnd": cycle_end}, "updatedAt": now}},
+            {"name": "cur-old", "quota": {"unified5h": 0.1, "updatedAt": now - 3 * 3_600_000}},
+        ]});
+        let (path, qpath) = temp_config_path_with_quota("offline-cursor", &cache);
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Cursor);
+        cfg.quota_max_age_ms = Some(900_000);
+        cfg.accounts = vec![test_oauth_account("cur-1", true), test_oauth_account("cur-old", true)];
+        let (cards, _) = build_accounts_from_offline_config(PoolKind::Cursor, &path, &cfg, now);
+        let _ = std::fs::remove_file(&qpath);
+        let cur = cards.iter().find(|c| c.name == "cur-1").unwrap();
+        assert_eq!(cur.gauges.len(), 1);
+        assert_eq!(cur.gauges[0].label, "포함 사용량");
+        assert_eq!(cur.gauges[0].percent, Some(42.0));
+        assert!(cur.gauges[0].reset_text.contains("일"), "{}", cur.gauges[0].reset_text);
+        assert!(!cur.quota_stale);
+        let old = cards.iter().find(|c| c.name == "cur-old").unwrap();
+        assert!(old.quota_stale, "a 3h-old reading is older than 2 x 15min");
+
+        let cache = json!({"accounts": [
+            {"name": "or-1", "quota": {"gatewayCredit": {"usage": 4.0, "limit": 8.0, "limitRemaining": 4.0}}},
+            {"name": "or-2", "quota": {}},
+        ]});
+        let (path, qpath) = temp_config_path_with_quota("offline-gateway", &cache);
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Gateway);
+        let mut k1 = test_oauth_account("or-1", true);
+        k1.account_type = "apikey".to_string();
+        let mut k2 = test_oauth_account("or-2", true);
+        k2.account_type = "apikey".to_string();
+        cfg.accounts = vec![k1, k2];
+        let (cards, _) = build_accounts_from_offline_config(PoolKind::Gateway, &path, &cfg, now);
+        let _ = std::fs::remove_file(&qpath);
+        let g1 = cards.iter().find(|c| c.name == "or-1").unwrap();
+        assert_eq!(g1.gauges[0].label, "크레딧");
+        assert_eq!(g1.gauges[0].percent, Some(50.0));
+        let g2 = cards.iter().find(|c| c.name == "or-2").unwrap();
+        assert_eq!(g2.gauges[0].note.as_deref(), Some("서버 중지됨"));
+
+        // Staleness rule mirrors the account manager.
+        assert!(!quota_reading_stale(None, None, now));
+        assert!(!quota_reading_stale(Some(now - 29 * 60_000), None, now));
+        assert!(quota_reading_stale(Some(now - 31 * 60_000), None, now));
+        assert!(quota_reading_stale(Some(now - 31 * 60_000), Some(0), now));
+        assert!(!quota_reading_stale(Some(now - 31 * 60_000), Some(3_600_000), now));
+    }
+
+    #[test]
+    fn error_reason_and_subscription_end_reach_the_card() {
+        let now = now_ms();
+        let tp = json!({"accounts": [
+            {"n": 1, "name": "a1", "state": "error", "usable": false, "errorReason": "refresh-failed",
+             "stale": true, "end": "2099-01-02T00:00:00Z"},
+            {"n": 2, "name": "a2", "state": "error", "usable": false, "errorReason": "subscription-disabled"},
+            {"n": 3, "name": "a3", "state": "ready", "usable": true},
+        ]});
+        let cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+        let (cards, ..) = build_accounts_from_live(PoolKind::Anthropic, &tp, None, &cfg, now);
+        let a1 = cards.iter().find(|c| c.name == "a1").unwrap();
+        assert!(a1.error_message.as_deref().unwrap().ends_with("(refresh-failed)"));
+        assert!(a1.needs_reauth);
+        assert!(a1.quota_stale);
+        assert_eq!(a1.subscription_end.as_deref(), Some("2099-01-02T00:00:00Z"));
+        let a2 = cards.iter().find(|c| c.name == "a2").unwrap();
+        assert!(!a2.needs_reauth, "a re-login does not fix an organization denial");
+        assert!(a2.error_message.as_deref().unwrap().contains("(subscription-disabled)"));
+        let a3 = cards.iter().find(|c| c.name == "a3").unwrap();
+        assert!(a3.error_message.is_none() && !a3.needs_reauth && !a3.quota_stale);
+
+        // Offline: a scheduled Codex cancellation shows its end date, an ended one parks.
+        let mut acct = test_oauth_account("cx", true);
+        acct.subscription_cancellation = Some(teamproxy_core::subscription::SubscriptionCancellation {
+            status: "scheduled".to_string(),
+            recorded_at: "2026-01-01T00:00:00Z".to_string(),
+            ends_at: Some("2026-01-03T00:00:00Z".to_string()),
+            ended_at: None,
+            evidence: None,
+        });
+        // The shared normalizer writes millisecond ISO-8601 (same as the server's `end`).
+        assert_eq!(
+            offline_subscription_end(PoolKind::Codex, &acct).as_deref(),
+            Some("2026-01-03T00:00:00.000Z")
+        );
+        assert_eq!(offline_subscription_end(PoolKind::Grok, &acct), None);
+
+        let future = subscription_end_badge("2099-01-02T00:00:00Z", now);
+        assert!(future.starts_with("구독 종료 예정 2099-01-0"), "{future}");
+        let past = subscription_end_badge("2020-01-02T00:00:00Z", now);
+        assert!(past.starts_with("구독 종료됨 (2020-01-0"), "{past}");
+        assert_eq!(subscription_end_badge("soon", now), "구독 종료 soon");
+    }
+
+    #[test]
+    fn install_rules_for_the_self_link_and_service_liveness() {
+        let dir = unique_temp_dir("self-link");
+        let bin_dir = dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        // The binary already lives in the link folder as `teamproxy` -> no self link.
+        assert!(!self_link_needed(&bin_dir.join("teamproxy"), &bin_dir));
+        assert!(!self_link_needed(&bin_dir.join("teamproxy.exe"), &bin_dir));
+        // Elsewhere, or under another name -> a `teamproxy` link is installed.
+        assert!(self_link_needed(&dir.join("app").join("teamproxy"), &bin_dir));
+        assert!(self_link_needed(&bin_dir.join("teamproxy-real"), &bin_dir));
+
+        // Uninstall only removes a link, never a real binary placed there.
+        assert!(!self_link_removable(&bin_dir));
+        std::fs::write(bin_dir.join("teamproxy"), b"real binary").unwrap();
+        assert!(!self_link_removable(&bin_dir));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // A service reported running with a dead PID is not "실행 중".
+        assert!(service_running_verified(true, None, |_| false));
+        assert!(service_running_verified(true, Some(5), |_| true));
+        assert!(!service_running_verified(true, Some(5), |_| false));
+        assert!(!service_running_verified(false, Some(5), |_| true));
+    }
+
+    #[test]
+    fn oauth_source_and_child_env_rules() {
+        assert_eq!(oauth_source("login", false), "login");
+        assert_eq!(oauth_source("import", false), "import");
+        assert_eq!(oauth_source("login", true), "reauth");
+        assert_eq!(oauth_source("import", true), "reauth");
+
+        let vars = vec![
+            (OsString::from("TEAMCLAUDE_CONFIG"), OsString::from("/x.json")),
+            (OsString::from("TEAMCLAUDE_PROVIDER"), OsString::from("codex")),
+            (OsString::from("PATH"), OsString::from("/bin")),
+            (OsString::from("XTEAMCLAUDE_NOT"), OsString::from("1")),
+        ];
+        assert_eq!(
+            teamclaude_env_keys(vars),
+            vec![OsString::from("TEAMCLAUDE_CONFIG"), OsString::from("TEAMCLAUDE_PROVIDER")]
+        );
+    }
+
+    #[test]
+    fn autostart_covers_pools_with_accounts_or_a_remote_client() {
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Codex);
+        assert!(!pool_wants_server(&cfg));
+        cfg.client = Some(RemoteClientConfig {
+            url: "https://host.ts.net:8444".to_string(),
+            token: "tok".to_string(),
+            extra: Default::default(),
+        });
+        assert!(pool_wants_server(&cfg));
+        cfg.client = None;
+        cfg.accounts.push(test_oauth_account("a", true));
+        assert!(pool_wants_server(&cfg));
     }
 
     #[tokio::test]
@@ -5161,6 +5446,9 @@ mod tests {
             is_manual: false,
             active_requests: 0,
             error_message: None,
+            needs_reauth: false,
+            quota_stale: false,
+            subscription_end: None,
             gauges: Vec::new(),
             weekly_reset_ms: None,
             session_reset_ms: None,

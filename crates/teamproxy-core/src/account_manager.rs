@@ -96,6 +96,18 @@ pub fn threshold_consistent_pct(util: f64, switch_threshold: f64) -> i64 {
     }
 }
 
+/// How old (ms) a quota reading may get before it counts as stale, from the config's
+/// `quotaMaxAgeMs` (default 15 min): twice the max age, or 30 min when the max age is 0.
+/// The one rule the account manager and the GUI's offline cards both use.
+pub fn quota_stale_after_ms(quota_max_age_ms: Option<u64>) -> i64 {
+    let max_age = quota_max_age_ms.unwrap_or(900_000) as i64;
+    if max_age > 0 {
+        max_age * 2
+    } else {
+        30 * 60 * 1000
+    }
+}
+
 /// `anthropic-ratelimit-unified-<7d_label>-<utilization|reset>` → `(label, field)`, with the
 /// label shape the JS reference accepts (`7d_[a-z0-9_]{1,61}`).
 fn parse_model_weekly_header(key: &str) -> Option<(&str, &str)> {
@@ -674,12 +686,7 @@ impl AccountManager {
             .filter(|&n| n >= 1)
             .unwrap_or(3);
         let max_queue_depth = config.overflow_queue_max_depth.unwrap_or(256);
-        let quota_max_age = config.quota_max_age_ms.unwrap_or(900_000) as i64;
-        let quota_stale_ms = if quota_max_age > 0 {
-            quota_max_age * 2
-        } else {
-            30 * 60 * 1000
-        };
+        let quota_stale_ms = quota_stale_after_ms(config.quota_max_age_ms);
 
         let mut next_id = 1u64;
         let accounts = config

@@ -42,7 +42,11 @@ fn main() -> Result<()> {
         }
         "staple-macos" => package::staple_macos(rest.first().map(String::as_str)),
         "package-windows" => package::package_windows(target.as_deref()),
-        "package-linux" => package::package_linux(target.as_deref()),
+        "package-linux" => {
+            let cli_only = has_flag(rest, "--cli-only");
+            let cli_target = flag_value(rest, "--cli-target");
+            package::package_linux(target.as_deref(), cli_only, cli_target.as_deref())
+        }
         "checksums" => {
             let dir = match rest.first() {
                 Some(p) => std::path::PathBuf::from(p),
@@ -67,8 +71,16 @@ fn print_usage() {
   cargo run -p xtask -- package-macos [--sign] [--notarize] [--target <triple>]
   cargo run -p xtask -- staple-macos [dmg_path]
   cargo run -p xtask -- package-windows [--target <triple>]
-  cargo run -p xtask -- package-linux [--target <triple>]
+  cargo run -p xtask -- package-linux [--target <triple>] [--cli-target <triple>] [--cli-only]
   cargo run -p xtask -- checksums [dir]
+
+package-linux:
+  --cli-only             teamproxy CLI만 묶음: TeamProxy-<버전>-linux-<arch>[-musl]-cli.tar.gz
+  --cli-target <triple>  CLI만 이 타깃으로 빌드 (예: x86_64-unknown-linux-musl — 정적 CLI라
+                         GLIBC 2.35 등 오래된 배포판에서도 실행). GUI는 --target(없으면 호스트)
+package-macos --notarize:
+  asc.env의 ASC_KEYCHAIN_PROFILE을 우선 쓰고, 없으면 ASC_KEY_ID·ASC_ISSUER_ID·ASC_KEY_PATH가
+  모두 있어야 빌드를 시작합니다. 서명마다 TeamIdentifier=9LNWS9X5P2를 다시 확인합니다.
 "#
     );
 }

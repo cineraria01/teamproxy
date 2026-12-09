@@ -240,10 +240,9 @@ impl LifecycleOps for SystemOps {
         config_path: &Path,
         launch: &ServerLaunch,
     ) -> anyhow::Result<Box<dyn SpawnedServer>> {
-        let log_dir = teamproxy_platform::default_log_dir();
-        std::fs::create_dir_all(&log_dir)?;
-        let log = log_dir.join(format!("{}.log", pool.pool_key()));
-        let out = std::fs::OpenOptions::new().create(true).append(true).open(&log)?;
+        // Daemon logs may carry account e-mails: private dir (0700) + private file (0600).
+        let log = teamproxy_platform::default_log_dir().join(format!("{}.log", pool.pool_key()));
+        let out = teamproxy_platform::open_private_log_file(&log)?;
         let err = out.try_clone()?;
         let mut cmd = Command::new(&launch.cli_bin);
         teamproxy_platform::configure_hidden_command(&mut cmd);

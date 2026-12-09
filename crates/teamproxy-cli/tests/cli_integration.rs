@@ -354,6 +354,10 @@ fn cli_binary_json_commands_byok_auto_key_and_mismatch_guard() {
     assert!(!cfg_dir.join("teamcodex.json").exists());
     assert!(!cfg_dir.join("teambuild.json").exists());
     assert_eq!(inst_json["pools"]["codex"]["config"], "not_created");
+    // The generic `teamproxy` name is linked next to the pool aliases.
+    assert_eq!(inst_json["selfLink"]["name"], "teamproxy", "{inst_json}");
+    assert_eq!(inst_json["selfLink"]["status"], "linked", "{inst_json}");
+    assert!(inst_json["pools"]["claude"].get("legacyRetired").is_none(), "{inst_json}");
 
     let uninst = Command::new(bin_path())
         .args([
@@ -380,6 +384,149 @@ fn cli_binary_json_commands_byok_auto_key_and_mismatch_guard() {
             "{pool}: {uninst_json}"
         );
     }
+    // Other pools may still use the generic link: a partial uninstall keeps it.
+    assert_eq!(uninst_json["selfLink"], "kept_other_pools", "{uninst_json}");
+}
+
+#[test]
+fn full_uninstall_removes_the_teamproxy_link_but_never_a_real_binary() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_dir = tmp.path().join("cfg");
+    let bin_dir = tmp.path().join("bin");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new(bin_path())
+            .args(args)
+            .args(["--bin-dir", bin_dir.to_str().unwrap(), "--config-dir", cfg_dir.to_str().unwrap(), "--json"])
+            .env("HOME", tmp.path())
+            .env("TEAMPROXY_BYOK_CONFIG", tmp.path().join("teamproxy-byok.json"))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?} stderr: {}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let inst = run(&["install"]);
+    assert_eq!(inst["selfLink"]["status"], "linked", "{inst}");
+    // Re-running install finds the link already pointing at this binary.
+    assert_eq!(run(&["install"])["selfLink"]["status"], "already_target");
+    let link = bin_dir.join("teamproxy");
+    let link_is_symlink = link.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink());
+    let un = run(&["uninstall"]);
+    if link_is_symlink {
+        assert_eq!(un["selfLink"], "removed", "{un}");
+        assert!(link.symlink_metadata().is_err(), "link must be gone");
+    }
+
+    // A real binary named `teamproxy` in the link folder is never replaced nor deleted.
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::fs::write(&link, b"real binary").unwrap();
+    assert_eq!(run(&["install"])["selfLink"]["status"], "kept_existing_binary");
+    assert_eq!(run(&["uninstall"])["selfLink"], "kept_real_binary");
+    assert_eq!(std::fs::read(&link).unwrap(), b"real binary");
+}
+
+#[test]
+fn json_after_double_dash_is_not_teamproxys_and_errors_end_with_done() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("teamclaude.json");
+    std::fs::write(&cfg_path, "{ not json").unwrap();
+    // `--json` before `--`: the error is one terminal JSON line (`done` + `ok:false`).
+    let out = run_in(tmp.path(), &cfg_path, &["status", "--json", "--config", cfg_path.to_str().unwrap()]);
+    assert!(!out.status.success());
+    let j: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(j["done"], true, "{j}");
+    assert_eq!(j["ok"], false);
+    assert_eq!(j["error"], "config_error");
+    // `--json` after `--` belongs to the pool CLI: teamproxy answers in text on stderr, stdout empty.
+    let out = run_in(tmp.path(), &cfg_path, &["status", "--config", cfg_path.to_str().unwrap(), "--", "--json"]);
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty(), "stdout: {}", String::from_utf8_lossy(&out.stdout));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("설정을 읽지 못했습니다"));
+}
+
+#[test]
+fn doctor_runs_read_only_without_a_server_and_reports_json() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_dir = tmp.path().join("cfg");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    // Claude: a config with remote sharing on and nobody allowed (403 lockout), and one account
+    // the config itself marks as parked.
+    let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+    cfg.proxy.port = closed_port();
+    cfg.remote = Some(teamproxy_core::config::RemoteConfig { enabled: true, ..Default::default() });
+    cfg.accounts = vec![AccountConfig {
+        name: "org".into(),
+        account_type: "oauth".into(),
+        subscription_disabled: Some(true),
+        ..Default::default()
+    }];
+    let claude_cfg = cfg_dir.join("teamclaude.json");
+    save_config_atomic(&claude_cfg, &cfg).unwrap();
+    // Codex: broken JSON.
+    std::fs::write(cfg_dir.join("teamcodex.json"), "{ broken").unwrap();
+    let before: Vec<_> = std::fs::read_dir(&cfg_dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+    let claude_bytes = std::fs::read(&claude_cfg).unwrap();
+
+    let child = Command::new(bin_path())
+        .args(["doctor", "--json", "--config-dir", cfg_dir.to_str().unwrap()])
+        .env("HOME", tmp.path())
+        .env("USERPROFILE", tmp.path())
+        .env("XDG_CONFIG_HOME", tmp.path().join("xdg"))
+        .env("TEAMPROXY_BYOK_CONFIG", tmp.path().join("teamproxy-byok.json"))
+        .env("PATH", tmp.path().join("empty-path"))
+        .env_remove("TEAMCLAUDE_CONFIG")
+        .env_remove("TEAMCLAUDE_PROVIDER")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let out = wait_with_deadline(child, Duration::from_secs(60));
+    // Errors found → exit 1, but the report is complete JSON.
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let j: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(j["ok"], false);
+    let checks = j["checks"].as_array().unwrap();
+    let find = |area: &str, pool: Option<&str>, level: &str| {
+        checks.iter().find(|c| {
+            c["area"] == area && c["level"] == level && pool.is_none_or(|p| c["pool"] == p)
+        })
+    };
+    // (a) configs: broken codex JSON is an error, missing pools are info, shared BYOK missing.
+    assert!(find("config", Some("codex"), "error").is_some(), "{j}");
+    assert!(find("config", Some("grok"), "info").is_some(), "{j}");
+    assert!(find("config", Some("claude"), "ok").is_some(), "{j}");
+    assert!(find("byok", None, "warn").is_some(), "{j}");
+    // (b) no server anywhere.
+    assert!(find("server", Some("claude"), "info").is_some(), "{j}");
+    // (d) the 403 lockout with its fix.
+    let lock = find("remote", Some("claude"), "error").expect("remote lockout reported");
+    assert!(lock["fix"].as_str().unwrap().contains("--allow-login"), "{lock}");
+    // (e) the parked account with Korean text and a recovery command.
+    let acct = find("account", Some("claude"), "warn").expect("account reported");
+    assert!(acct["message"].as_str().unwrap().contains("조직 구독 접근이 거부되었습니다"), "{acct}");
+    assert!(acct["fix"].as_str().unwrap().contains("teamclaude subscription org ok"), "{acct}");
+    // (f) an empty PATH: the multicall names and external CLIs are reported missing.
+    let path = find("path", None, "warn").expect("missing multicall names reported");
+    assert!(path["message"].as_str().unwrap().contains("teamproxy"), "{path}");
+    assert!(find("cli", None, "info").unwrap()["message"].as_str().unwrap().contains("claude"));
+
+    // Read-only: nothing was created or rewritten.
+    let after: Vec<_> = std::fs::read_dir(&cfg_dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(before, after);
+    assert_eq!(std::fs::read(&claude_cfg).unwrap(), claude_bytes);
+    assert!(!tmp.path().join("teamproxy-byok.json").exists());
+
+    // Text mode prints the same findings in Korean.
+    let text = Command::new(bin_path())
+        .args(["doctor", "--config-dir", cfg_dir.to_str().unwrap()])
+        .env("HOME", tmp.path())
+        .env("USERPROFILE", tmp.path())
+        .env("TEAMPROXY_BYOK_CONFIG", tmp.path().join("teamproxy-byok.json"))
+        .env("PATH", tmp.path().join("empty-path"))
+        .output()
+        .unwrap();
+    let t = String::from_utf8_lossy(&text.stdout);
+    assert!(t.contains("[오류]") && t.contains("403") && t.contains("결과: 오류"), "{t}");
 }
 
 #[test]
@@ -605,8 +752,32 @@ fn gateway_multicall_add_presets_and_env_command() {
         .unwrap();
     assert!(out_env.status.success());
     let env_txt = String::from_utf8_lossy(&out_env.stdout);
-    assert!(env_txt.contains("OPENAI_BASE_URL=\"http://127.0.0.1:3461/v1\""));
-    assert!(env_txt.contains("ANTHROPIC_BASE_URL=\"http://127.0.0.1:3461\""));
+    assert!(env_txt.contains("export OPENAI_BASE_URL='http://127.0.0.1:3461/v1'"), "{env_txt}");
+    assert!(env_txt.contains("export ANTHROPIC_BASE_URL='http://127.0.0.1:3461'"), "{env_txt}");
+
+    // 5. A default model carrying shell syntax is printed as one inert single-quoted word.
+    let hostile_cfg = dir.path().join("teamgateway-hostile.json");
+    let out_add = std::process::Command::new(bin)
+        .args([
+            "gateway", "add", "--preset", "openrouter", "--name", "evil", "--api-key", "sk-or-v1-x",
+            "--model", "m'; touch pwned; echo '$(id)\"", "--json", "--config", &hostile_cfg.to_string_lossy(),
+        ])
+        .env("TEAMPROXY_BYOK_CONFIG", &shared_byok_path)
+        .output()
+        .unwrap();
+    assert!(out_add.status.success(), "stderr: {}", String::from_utf8_lossy(&out_add.stderr));
+    let out_env = std::process::Command::new(bin)
+        .args(["gateway", "env", "--config", &hostile_cfg.to_string_lossy()])
+        .env("TEAMPROXY_BYOK_CONFIG", &shared_byok_path)
+        .output()
+        .unwrap();
+    let env_txt = String::from_utf8_lossy(&out_env.stdout);
+    let model_lines: Vec<&str> = env_txt.lines().filter(|l| l.contains("touch pwned")).collect();
+    assert!(!model_lines.is_empty(), "{env_txt}");
+    for line in model_lines {
+        let (_, value) = line.split_once('=').unwrap();
+        assert_eq!(value, r#"'m'\''; touch pwned; echo '\''$(id)"'"#, "{line}");
+    }
 }
 
 #[test]
@@ -1091,7 +1262,8 @@ fn daemon_server_honours_port_override_and_reports_early_exit() {
     assert_eq!(sj["stopped"], true, "{sj}");
     assert_eq!(sj["pid"], state.pid);
 
-    // 2. A child that cannot bind exits at once: reported as such, not a 6-second timeout.
+    // 2. A port another program holds (no `.server.json`, no teamproxy status answer) is never
+    //    reported as "already running" nor fought over: refused at once, not a 6-second timeout.
     let busy = TcpListener::bind("127.0.0.1:0").unwrap();
     let busy_port = busy.local_addr().unwrap().port().to_string();
     let t0 = std::time::Instant::now();
@@ -1103,8 +1275,33 @@ fn daemon_server_honours_port_override_and_reports_early_exit() {
     }
     assert!(!out.status.success(), "daemon must not start on a busy port");
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("바로 종료"), "stderr: {err}");
+    assert!(err.contains(&format!("포트 {busy_port}")) && err.contains("상태 파일"), "stderr: {err}");
     assert!(t0.elapsed() < Duration::from_secs(6), "took {:?}", t0.elapsed());
+
+    // 3. A second `server --daemon` while one runs reports it instead of starting another;
+    //    `restart --json` goes through the shared plan (a daemon for a foreign config).
+    let first = run_in(tmp.path(), &cfg_path, &["server", "--daemon", "--port", &want_s, "--config", cfg_s]);
+    let again = run_in(tmp.path(), &cfg_path, &["server", "--daemon", "--port", &want_s, "--config", cfg_s]);
+    let restart = run_in(tmp.path(), &cfg_path, &["restart", "--json", "--port", &want_s, "--config", cfg_s]);
+    let after_restart = teamproxy_core::config::read_server_state(&cfg_path);
+    let stop = run_in(tmp.path(), &cfg_path, &["stop", "--json", "--config", cfg_s]);
+    assert!(first.status.success(), "stderr: {}", String::from_utf8_lossy(&first.stderr));
+    assert!(again.status.success(), "stderr: {}", String::from_utf8_lossy(&again.stderr));
+    assert!(String::from_utf8_lossy(&again.stdout).contains("이미 실행 중"), "{}", String::from_utf8_lossy(&again.stdout));
+    assert!(restart.status.success(), "stderr: {}", String::from_utf8_lossy(&restart.stderr));
+    let rj: Value = serde_json::from_slice(&restart.stdout).unwrap();
+    assert_eq!(rj["plan"], "daemon", "{rj}");
+    assert_eq!(rj["port"], want, "{rj}");
+    let new_state = after_restart.expect("restarted daemon wrote .server.json");
+    assert_eq!(rj["pid"], new_state.pid, "{rj}");
+    assert_ne!(rj["stoppedPid"], rj["pid"], "a new process: {rj}");
+    let sj: Value = serde_json::from_slice(&stop.stdout).unwrap();
+    assert_eq!(sj["stopped"], true, "{sj}");
+    // The daemon log is private (0600) where the OS has modes.
+    let log = tmp.path().join(".local/state/teamproxy/logs/claude.log");
+    if let Some(private) = teamproxy_platform::file_is_private(&log) {
+        assert!(private, "{} must be 0600", log.display());
+    }
 }
 
 #[test]

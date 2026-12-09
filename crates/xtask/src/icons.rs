@@ -311,6 +311,14 @@ fn write_ico_file(path: &Path, entries: &[(u32, Vec<u8>)]) -> Result<()> {
     Ok(())
 }
 
+/// File names [`generate_all_icons`] writes into the assets dir (the packager's required set is
+/// built from these, so the two can never drift apart).
+pub const MASTER_PNG: &str = "icon-1024.png";
+pub const WINDOW_PNG: &str = "icon.png";
+pub const TRAY_PNG: &str = "tray-icon.png";
+pub const APP_ICNS: &str = "AppIcon.icns";
+pub const WINDOWS_ICO: &str = "icon.ico";
+
 pub fn generate_all_icons(assets_dir: &Path) -> Result<()> {
     fs::create_dir_all(assets_dir)?;
 
@@ -322,9 +330,9 @@ pub fn generate_all_icons(assets_dir: &Path) -> Result<()> {
     let rgba_32 = render_rgba(32, true);
     let rgba_16 = render_rgba(16, true);
 
-    write_png_file(&assets_dir.join("icon-1024.png"), 1024, &rgba_1024)?;
-    write_png_file(&assets_dir.join("icon.png"), 512, &rgba_512)?;
-    write_png_file(&assets_dir.join("tray-icon.png"), 32, &rgba_32)?;
+    write_png_file(&assets_dir.join(MASTER_PNG), 1024, &rgba_1024)?;
+    write_png_file(&assets_dir.join(WINDOW_PNG), 512, &rgba_512)?;
+    write_png_file(&assets_dir.join(TRAY_PNG), 32, &rgba_32)?;
 
     let icns_entries = vec![
         (*b"ic07", encode_png_bytes(128, &rgba_128)?),
@@ -332,7 +340,7 @@ pub fn generate_all_icons(assets_dir: &Path) -> Result<()> {
         (*b"ic09", encode_png_bytes(512, &rgba_512)?),
         (*b"ic10", encode_png_bytes(1024, &rgba_1024)?),
     ];
-    write_icns_file(&assets_dir.join("AppIcon.icns"), &icns_entries)?;
+    write_icns_file(&assets_dir.join(APP_ICNS), &icns_entries)?;
 
     let ico_entries = vec![
         (16, encode_png_bytes(16, &rgba_16)?),
@@ -340,7 +348,7 @@ pub fn generate_all_icons(assets_dir: &Path) -> Result<()> {
         (64, encode_png_bytes(64, &rgba_64)?),
         (256, encode_png_bytes(256, &rgba_256)?),
     ];
-    write_ico_file(&assets_dir.join("icon.ico"), &ico_entries)?;
+    write_ico_file(&assets_dir.join(WINDOWS_ICO), &ico_entries)?;
 
     println!(
         "[xtask] 아이콘 생성 완료: {}",

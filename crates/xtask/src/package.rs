@@ -16,6 +16,11 @@ use std::process::Command;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
+/// File name prefix of every release archive of this version (`TeamProxy-<ver>-…`).
+fn release_prefix() -> String {
+    format!("TeamProxy-{VERSION}-")
+}
+
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const SUYALABS_REQUIRED_TEAM: &str = "9LNWS9X5P2";
 const FORBIDDEN_SELVI_TEAM: &str = "22SPZTUMWM";
@@ -54,8 +59,14 @@ fn run_checked(cmd: &mut Command, label: &str) -> Result<String> {
     })
 }
 
-/// Icon assets every package needs (macOS bundle, Linux/GUI window, Windows exe, tray).
-const REQUIRED_ICONS: [&str; 4] = ["AppIcon.icns", "icon.png", "icon.ico", "tray-icon.png"];
+/// Icon assets every package needs (macOS bundle, Linux/GUI window, Windows exe, tray) — the
+/// names `icons::generate_all_icons` writes, so a regenerated set always satisfies this check.
+const REQUIRED_ICONS: [&str; 4] = [
+    icons::APP_ICNS,
+    icons::WINDOW_PNG,
+    icons::WINDOWS_ICO,
+    icons::TRAY_PNG,
+];
 
 fn missing_icons(dir: &Path) -> Vec<&'static str> {
     REQUIRED_ICONS
@@ -131,22 +142,49 @@ fn parse_notary_submit(json: &str) -> Result<NotaryOutcome> {
     Ok(outcome)
 }
 
-fn build_release_bins(root: &Path, target: Option<&str>) -> Result<PathBuf> {
-    let mut cmd = Command::new("cargo");
-    cmd.current_dir(root)
-        .args(["build", "--release", "--bin", "teamproxy", "--bin", "teamproxy-gui"]);
-    if let Some(t) = target {
-        cmd.args(["--target", t]);
+/// Executable file suffix for a target triple (`.exe` for Windows), or the host's without one.
+fn exe_suffix(target: Option<&str>) -> &'static str {
+    match target {
+        Some(t) if t.contains("-windows") => ".exe",
+        Some(_) => "",
+        None => std::env::consts::EXE_SUFFIX,
     }
-    let status = cmd.status().context("cargo build --release 실행 실패")?;
-    if !status.success() {
-        bail!("cargo build --release 실패 (exit {:?})", status.code());
-    }
-    let out_dir = match target {
+}
+
+/// Where `cargo build --release [--target t]` puts binary `bin_name`.
+fn release_bin_path(root: &Path, bin_name: &str, target: Option<&str>) -> PathBuf {
+    let dir = match target {
         Some(t) => root.join("target").join(t).join("release"),
         None => root.join("target").join("release"),
     };
-    Ok(out_dir)
+    dir.join(format!("{bin_name}{}", exe_suffix(target)))
+}
+
+/// `cargo build --release --bin <bin_name> [--target <triple>]`, returning the built binary.
+/// One binary per call, so the CLI and the GUI can be built for different targets
+/// (e.g. a static musl CLI next to a host-glibc GUI).
+fn build_release_bin(root: &Path, bin_name: &str, target: Option<&str>) -> Result<PathBuf> {
+    let mut cmd = Command::new("cargo");
+    cmd.current_dir(root)
+        .args(["build", "--release", "--bin", bin_name]);
+    if let Some(t) = target {
+        cmd.args(["--target", t]);
+    }
+    let status = cmd
+        .status()
+        .with_context(|| format!("cargo build --release --bin {bin_name} 실행 실패"))?;
+    if !status.success() {
+        bail!(
+            "cargo build --release --bin {bin_name}{} 실패 (exit {:?})",
+            target.map(|t| format!(" --target {t}")).unwrap_or_default(),
+            status.code()
+        );
+    }
+    let path = release_bin_path(root, bin_name, target);
+    if !path.is_file() {
+        bail!("릴리스 바이너리를 찾지 못했습니다: {}", path.display());
+    }
+    Ok(path)
 }
 
 /// Parse `~/.config/suyalabs/apple/asc.env` without ever printing secret values.
@@ -172,6 +210,143 @@ fn load_suyalabs_asc_env() -> Result<HashMap<String, String>> {
         }
     }
     Ok(map)
+}
+
+/// How `notarytool` authenticates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NotaryAuth {
+    /// `ASC_KEYCHAIN_PROFILE`: credentials stored with `notarytool store-credentials` (preferred).
+    KeychainProfile(String),
+    /// App Store Connect API key (`ASC_KEY_ID` / `ASC_ISSUER_ID` / `ASC_KEY_PATH`).
+    ApiKey {
+        key_id: String,
+        issuer_id: String,
+        key_path: PathBuf,
+    },
+}
+
+impl NotaryAuth {
+    /// `notarytool submit` authentication arguments.
+    fn args(&self) -> Vec<String> {
+        match self {
+            NotaryAuth::KeychainProfile(profile) => {
+                vec!["--keychain-profile".into(), profile.clone()]
+            }
+            NotaryAuth::ApiKey {
+                key_id,
+                issuer_id,
+                key_path,
+            } => vec![
+                "--key".into(),
+                key_path.to_string_lossy().into_owned(),
+                "--key-id".into(),
+                key_id.clone(),
+                "--issuer".into(),
+                issuer_id.clone(),
+            ],
+        }
+    }
+}
+
+/// Everything signing (and, with `--notarize`, notarizing) needs, validated up front from
+/// `asc.env` — before any build — so a missing value fails in seconds, not after a release build.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SigningConfig {
+    identity: String,
+    notary: Option<NotaryAuth>,
+}
+
+impl SigningConfig {
+    fn from_env(
+        env: &HashMap<String, String>,
+        notarize: bool,
+        file_exists: impl Fn(&Path) -> bool,
+    ) -> Result<Self> {
+        let get = |k: &str| env.get(k).map(|v| v.trim()).filter(|v| !v.is_empty());
+        let identity = get("APPLE_SIGNING_IDENTITY")
+            .ok_or_else(|| anyhow!("asc.env에 APPLE_SIGNING_IDENTITY가 없습니다."))?
+            .to_string();
+        validate_suyalabs_identity(&identity)?;
+        let notary = if !notarize {
+            None
+        } else if let Some(profile) = get("ASC_KEYCHAIN_PROFILE") {
+            Some(NotaryAuth::KeychainProfile(profile.to_string()))
+        } else {
+            let missing: Vec<&str> = ["ASC_KEY_ID", "ASC_ISSUER_ID", "ASC_KEY_PATH"]
+                .into_iter()
+                .filter(|k| get(k).is_none())
+                .collect();
+            if !missing.is_empty() {
+                bail!(
+                    "공증(--notarize)에 필요한 값이 asc.env에 없습니다: {} (또는 ASC_KEYCHAIN_PROFILE)",
+                    missing.join(", ")
+                );
+            }
+            let key_path = teamproxy_platform::expand_tilde(get("ASC_KEY_PATH").unwrap_or_default());
+            if !file_exists(&key_path) {
+                bail!("ASC p8 키 파일을 찾지 못했습니다: {}", key_path.display());
+            }
+            Some(NotaryAuth::ApiKey {
+                key_id: get("ASC_KEY_ID").unwrap_or_default().to_string(),
+                issuer_id: get("ASC_ISSUER_ID").unwrap_or_default().to_string(),
+                key_path,
+            })
+        };
+        Ok(Self { identity, notary })
+    }
+}
+
+/// Check `codesign -dv --verbose=4` output of a signed item: it must name SuyaLabs' team
+/// (`TeamIdentifier=9LNWS9X5P2`, on every such line) and must not mention Selvi's team anywhere.
+/// An ad-hoc signature has `TeamIdentifier=not set` and fails too.
+fn verify_team_identifier(details: &str) -> Result<()> {
+    if details.contains(FORBIDDEN_SELVI_TEAM) {
+        bail!("보안 차단: 서명 결과에 셀비 팀 ID({FORBIDDEN_SELVI_TEAM})가 있습니다.");
+    }
+    let teams: Vec<&str> = details
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("TeamIdentifier="))
+        .map(str::trim)
+        .collect();
+    if teams.is_empty() {
+        bail!("서명 결과에 TeamIdentifier가 없습니다.");
+    }
+    if let Some(other) = teams.iter().find(|t| **t != SUYALABS_REQUIRED_TEAM) {
+        bail!(
+            "보안 차단: 서명 TeamIdentifier={other} — 수야랩스 팀 ID({SUYALABS_REQUIRED_TEAM})여야 합니다."
+        );
+    }
+    Ok(())
+}
+
+/// Read back the signature of `item` and run [`verify_team_identifier`] on it (codesign prints
+/// the details on stderr).
+fn verify_signed_team(item: &Path) -> Result<()> {
+    let out = Command::new("codesign")
+        .args(["-dv", "--verbose=4"])
+        .arg(item)
+        .output()
+        .with_context(|| format!("codesign -dv 실행 실패 ({})", item.display()))?;
+    let details = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    if !out.status.success() {
+        bail!(
+            "codesign -dv 실패 ({}, exit {:?}): {}",
+            item.display(),
+            out.status.code(),
+            details.trim()
+        );
+    }
+    verify_team_identifier(&details)
+        .with_context(|| format!("서명 사후 검증 실패: {}", item.display()))?;
+    println!(
+        "[xtask] 서명 팀 확인 (TeamIdentifier={SUYALABS_REQUIRED_TEAM}): {}",
+        item.display()
+    );
+    Ok(())
 }
 
 fn validate_suyalabs_identity(identity: &str) -> Result<()> {
@@ -304,23 +479,19 @@ pub fn package_macos(sign: bool, notarize: bool, target: Option<&str>) -> Result
     let root = workspace_root();
     ensure_icons_exist(&root)?;
 
-    let asc = if sign {
-        let env_map = load_suyalabs_asc_env()?;
-        let identity = env_map
-            .get("APPLE_SIGNING_IDENTITY")
-            .ok_or_else(|| anyhow!("asc.env에 APPLE_SIGNING_IDENTITY가 없습니다."))?;
-        validate_suyalabs_identity(identity)?;
-        Some(env_map)
+    // Fail fast: every signing/notarization value is checked before the (long) release build.
+    let signing = if sign {
+        Some(SigningConfig::from_env(
+            &load_suyalabs_asc_env()?,
+            notarize,
+            Path::is_file,
+        )?)
     } else {
         None
     };
 
-    let rel_dir = build_release_bins(&root, target)?;
-    let gui_bin = rel_dir.join("teamproxy-gui");
-    let cli_bin = rel_dir.join("teamproxy");
-    if !gui_bin.is_file() || !cli_bin.is_file() {
-        bail!("릴리스 바이너리를 찾지 못했습니다: {}", rel_dir.display());
-    }
+    let gui_bin = build_release_bin(&root, "teamproxy-gui", target)?;
+    let cli_bin = build_release_bin(&root, "teamproxy", target)?;
 
     let dist = root.join("dist");
     fs::create_dir_all(&dist)?;
@@ -383,36 +554,34 @@ pub fn package_macos(sign: bool, notarize: bool, target: Option<&str>) -> Result
     fs::write(app_dir.join("Contents").join("Info.plist"), info_plist)?;
     println!("[xtask] macOS 앱 번들 조립 완료: {}", app_dir.display());
 
-    // Codesign inner binaries -> app bundle -> verify deep strict
-    if let Some(ref env_map) = asc {
-        if sign {
-            let identity = env_map.get("APPLE_SIGNING_IDENTITY").unwrap();
-            for item in [&dst_cli, &dst_gui, &app_dir] {
-                run_checked(
-                    Command::new("codesign").args([
-                        "--force",
-                        "--options",
-                        "runtime",
-                        "--timestamp",
-                        "--sign",
-                        identity,
-                        &item.to_string_lossy(),
-                    ]),
-                    &format!("codesign ({})", item.display()),
-                )?;
-            }
-            let verify_out = run_checked(
+    // Codesign inner binaries -> app bundle -> verify deep strict, each checked for SuyaLabs' team.
+    if let Some(ref signing) = signing {
+        for item in [&dst_cli, &dst_gui, &app_dir] {
+            run_checked(
                 Command::new("codesign").args([
-                    "--verify",
-                    "--deep",
-                    "--strict",
-                    "--verbose=2",
-                    &app_dir.to_string_lossy(),
+                    "--force",
+                    "--options",
+                    "runtime",
+                    "--timestamp",
+                    "--sign",
+                    &signing.identity,
+                    &item.to_string_lossy(),
                 ]),
-                "codesign --verify --deep --strict",
+                &format!("codesign ({})", item.display()),
             )?;
-            println!("[xtask] codesign 검증 통과:\n{}", verify_out.trim());
+            verify_signed_team(item)?;
         }
+        let verify_out = run_checked(
+            Command::new("codesign").args([
+                "--verify",
+                "--deep",
+                "--strict",
+                "--verbose=2",
+                &app_dir.to_string_lossy(),
+            ]),
+            "codesign --verify --deep --strict",
+        )?;
+        println!("[xtask] codesign 검증 통과:\n{}", verify_out.trim());
     }
 
     // Build DMG staging folder with TeamProxy.app + /Applications symlink
@@ -460,52 +629,27 @@ pub fn package_macos(sign: bool, notarize: bool, target: Option<&str>) -> Result
     // The DMG now carries the app: unregister and delete `dist/TeamProxy.app` right away.
     drop(app_guard);
 
-    if let Some(ref env_map) = asc {
-        if sign {
-            let identity = env_map.get("APPLE_SIGNING_IDENTITY").unwrap();
-            run_checked(
-                Command::new("codesign").args([
-                    "--force",
-                    "--timestamp",
-                    "--sign",
-                    identity,
-                    &dmg_path.to_string_lossy(),
-                ]),
-                "codesign DMG",
-            )?;
-            println!("[xtask] DMG 서명 완료");
-        }
-        if notarize {
-            let key_id = env_map
-                .get("ASC_KEY_ID")
-                .ok_or_else(|| anyhow!("asc.env에 ASC_KEY_ID가 없습니다."))?;
-            let issuer_id = env_map
-                .get("ASC_ISSUER_ID")
-                .ok_or_else(|| anyhow!("asc.env에 ASC_ISSUER_ID가 없습니다."))?;
-            let key_path_raw = env_map
-                .get("ASC_KEY_PATH")
-                .ok_or_else(|| anyhow!("asc.env에 ASC_KEY_PATH가 없습니다."))?;
-            let key_path = teamproxy_platform::expand_tilde(key_path_raw);
-            if !key_path.is_file() {
-                bail!("ASC p8 키 파일을 찾지 못했습니다: {}", key_path.display());
-            }
-
+    if let Some(ref signing) = signing {
+        run_checked(
+            Command::new("codesign").args([
+                "--force",
+                "--timestamp",
+                "--sign",
+                &signing.identity,
+                &dmg_path.to_string_lossy(),
+            ]),
+            "codesign DMG",
+        )?;
+        verify_signed_team(&dmg_path)?;
+        println!("[xtask] DMG 서명 완료");
+        if let Some(ref auth) = signing.notary {
             println!("[xtask] Apple notarytool 공증 제출 중 (완료까지 대기)...");
             let notary_out = run_checked(
-                Command::new("xcrun").args([
-                    "notarytool",
-                    "submit",
-                    &dmg_path.to_string_lossy(),
-                    "--key",
-                    &key_path.to_string_lossy(),
-                    "--key-id",
-                    key_id,
-                    "--issuer",
-                    issuer_id,
-                    "--wait",
-                    "--output-format",
-                    "json",
-                ]),
+                Command::new("xcrun")
+                    .args(["notarytool", "submit"])
+                    .arg(&dmg_path)
+                    .args(auth.args())
+                    .args(["--wait", "--output-format", "json"]),
                 "xcrun notarytool submit",
             )?;
             let notary = parse_notary_submit(&notary_out)?;
@@ -561,6 +705,8 @@ pub fn staple_macos(dmg_override: Option<&str>) -> Result<()> {
     if !dmg_path.is_file() {
         bail!("DMG 파일을 찾지 못했습니다: {}", dmg_path.display());
     }
+    // Never staple/publish a DMG signed by anyone but SuyaLabs.
+    verify_signed_team(&dmg_path)?;
     let staple_out = run_checked(
         Command::new("xcrun").args(["stapler", "staple", &dmg_path.to_string_lossy()]),
         "xcrun stapler staple",
@@ -602,15 +748,24 @@ fn readme_release_txt() -> String {
     )
 }
 
+fn readme_cli_txt() -> String {
+    format!(
+        "TeamProxy CLI v{VERSION} (100% Pure Rust, no desktop GUI)\n\
+         ========================================\n\
+         1. Put `teamproxy` on PATH (e.g. ~/.local/bin) and run `teamproxy --help`.\n\
+         2. `teamproxy install` registers the user services and the CLI aliases\n\
+            (teamclaude, teamcodex, teamagy, teamgrok, teambuild, teamgateway).\n"
+    )
+}
+
 pub fn package_windows(target: Option<&str>) -> Result<()> {
     let root = workspace_root();
     ensure_icons_exist(&root)?;
-    let rel_dir = build_release_bins(&root, target)?;
-    let gui_bin = rel_dir.join("teamproxy-gui.exe");
-    let cli_bin = rel_dir.join("teamproxy.exe");
-    if !gui_bin.is_file() || !cli_bin.is_file() {
-        bail!("Windows 릴리스 바이너리를 찾지 못했습니다: {}", rel_dir.display());
+    if let Some(t) = target.filter(|t| !t.contains("-windows")) {
+        bail!("package-windows에는 Windows 타깃만 쓸 수 있습니다: {t}");
     }
+    let gui_bin = build_release_bin(&root, "teamproxy-gui", target)?;
+    let cli_bin = build_release_bin(&root, "teamproxy", target)?;
 
     let dist = root.join("dist");
     fs::create_dir_all(&dist)?;
@@ -621,10 +776,9 @@ pub fn package_windows(target: Option<&str>) -> Result<()> {
 
     for (name, path) in [("teamproxy-gui.exe", &gui_bin), ("teamproxy.exe", &cli_bin)] {
         zip.start_file(name, opts)?;
-        let mut f = File::open(path)?;
-        let mut buf = Vec::new();
-        f.read_to_end(&mut buf)?;
-        zip.write_all(&buf)?;
+        // Stream the binary instead of loading it whole into memory.
+        let mut f = File::open(path).with_context(|| format!("파일 열기 실패: {}", path.display()))?;
+        std::io::copy(&mut f, &mut zip)?;
     }
     zip.start_file("README.txt", opts)?;
     zip.write_all(readme_release_txt().as_bytes())?;
@@ -635,32 +789,79 @@ pub fn package_windows(target: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-pub fn package_linux(target: Option<&str>) -> Result<()> {
-    let root = workspace_root();
-    ensure_icons_exist(&root)?;
-    let rel_dir = build_release_bins(&root, target)?;
-    let gui_bin = rel_dir.join("teamproxy-gui");
-    let cli_bin = rel_dir.join("teamproxy");
-    if !gui_bin.is_file() || !cli_bin.is_file() {
-        bail!("Linux 릴리스 바이너리를 찾지 못했습니다: {}", rel_dir.display());
+/// What `package-linux` builds: the GUI (unless `--cli-only`) for `--target` (host when absent),
+/// the CLI for `--cli-target` (else `--target`), and the archive name. Pure, so names are tested.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LinuxPackagePlan {
+    /// `Some(target)` = include the GUI built for `target` (`None` inside = host).
+    gui: Option<Option<String>>,
+    cli_target: Option<String>,
+    archive: String,
+}
+
+fn plan_linux_package(
+    target: Option<&str>,
+    cli_only: bool,
+    cli_target: Option<&str>,
+) -> Result<LinuxPackagePlan> {
+    for t in [target, cli_target].into_iter().flatten() {
+        if !t.contains("-linux") {
+            bail!("package-linux에는 Linux 타깃만 쓸 수 있습니다: {t}");
+        }
     }
+    let cli = cli_target.or(target);
+    let archive = if cli_only {
+        // `-musl`: a static CLI that runs on any glibc (e.g. Ubuntu 22.04 / GLIBC 2.35).
+        let libc = if cli.is_some_and(|t| t.contains("musl")) { "-musl" } else { "" };
+        format!("{}linux-{}{libc}-cli.tar.gz", release_prefix(), arch_label(cli))
+    } else {
+        format!("{}linux-{}.tar.gz", release_prefix(), arch_label(target))
+    };
+    Ok(LinuxPackagePlan {
+        gui: (!cli_only).then(|| target.map(str::to_string)),
+        cli_target: cli.map(str::to_string),
+        archive,
+    })
+}
+
+fn append_text(tar_builder: &mut tar::Builder<GzEncoder<File>>, name: &str, text: &str) -> Result<()> {
+    let mut header = tar::Header::new_gnu();
+    header.set_size(text.len() as u64);
+    header.set_mode(0o644);
+    header.set_cksum();
+    tar_builder.append_data(&mut header, name, text.as_bytes())?;
+    Ok(())
+}
+
+pub fn package_linux(target: Option<&str>, cli_only: bool, cli_target: Option<&str>) -> Result<()> {
+    let plan = plan_linux_package(target, cli_only, cli_target)?;
+    let root = workspace_root();
+    let gui_bin = match &plan.gui {
+        Some(gui_target) => {
+            ensure_icons_exist(&root)?;
+            Some(build_release_bin(&root, "teamproxy-gui", gui_target.as_deref())?)
+        }
+        None => None,
+    };
+    let cli_bin = build_release_bin(&root, "teamproxy", plan.cli_target.as_deref())?;
 
     let dist = root.join("dist");
     fs::create_dir_all(&dist)?;
-    let tgz_path = dist.join(format!("TeamProxy-{VERSION}-linux-{}.tar.gz", arch_label(target)));
+    let tgz_path = dist.join(&plan.archive);
     let file = File::create(&tgz_path)?;
     let enc = GzEncoder::new(file, Compression::default());
     let mut tar_builder = tar::Builder::new(enc);
 
-    tar_builder.append_path_with_name(&gui_bin, "teamproxy-gui")?;
+    if let Some(gui_bin) = &gui_bin {
+        tar_builder.append_path_with_name(gui_bin, "teamproxy-gui")?;
+    }
     tar_builder.append_path_with_name(&cli_bin, "teamproxy")?;
-
-    let readme = readme_release_txt().replace("\r\n", "\n");
-    let mut header = tar::Header::new_gnu();
-    header.set_size(readme.len() as u64);
-    header.set_mode(0o644);
-    header.set_cksum();
-    tar_builder.append_data(&mut header, "README.txt", readme.as_bytes())?;
+    let readme = if gui_bin.is_some() {
+        readme_release_txt().replace("\r\n", "\n")
+    } else {
+        readme_cli_txt()
+    };
+    append_text(&mut tar_builder, "README.txt", &readme)?;
 
     let enc = tar_builder.into_inner()?;
     enc.finish()?;
@@ -670,8 +871,11 @@ pub fn package_linux(target: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-fn is_release_archive(name: &str) -> bool {
-    name.ends_with(".dmg") || name.ends_with(".zip") || name.ends_with(".tar.gz")
+/// A release archive of the current version (`TeamProxy-<ver>-….{dmg,zip,tar.gz}`); archives
+/// of older versions left in `dist/` are not part of this release's checksums.
+fn is_current_release_archive(name: &str) -> bool {
+    name.starts_with(&release_prefix())
+        && (name.ends_with(".dmg") || name.ends_with(".zip") || name.ends_with(".tar.gz"))
 }
 
 fn sha256_file_hex(path: &Path) -> Result<String> {
@@ -688,8 +892,9 @@ fn sha256_file_hex(path: &Path) -> Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-/// Generate standard sorted `SHA256SUMS.txt` (`<64-hex>  <filename>`) for all release archives
-/// (`.dmg`, `.zip`, `.tar.gz`) in `dir`.
+/// Generate standard sorted `SHA256SUMS.txt` (`<64-hex>  <filename>`) for this version's release
+/// archives (`TeamProxy-<ver>-*.{dmg,zip,tar.gz}`) in `dir`, written atomically (temp file +
+/// rename) so a reader never sees a half-written list.
 pub fn generate_checksums(dir: &Path) -> Result<PathBuf> {
     if !dir.is_dir() {
         bail!("체크섬 대상 디렉터리가 존재하지 않습니다: {}", dir.display());
@@ -702,7 +907,7 @@ pub fn generate_checksums(dir: &Path) -> Result<PathBuf> {
             continue;
         }
         let name = entry.file_name().to_string_lossy().to_string();
-        if is_release_archive(&name) {
+        if is_current_release_archive(&name) {
             archives.push((name, path));
         }
     }
@@ -715,7 +920,7 @@ pub fn generate_checksums(dir: &Path) -> Result<PathBuf> {
     }
 
     let out_path = dir.join("SHA256SUMS.txt");
-    fs::write(&out_path, content.as_bytes())
+    teamproxy_platform::write_atomic_file(&out_path, content.as_bytes(), false)
         .with_context(|| format!("SHA256SUMS.txt 쓰기 실패: {}", out_path.display()))?;
     println!(
         "[xtask] SHA256SUMS.txt 생성 완료 ({}개 아카이브): {}",
@@ -902,32 +1107,163 @@ mod tests {
     }
 
     #[test]
-    fn generates_sorted_standard_sha256sums_for_release_archives_only() {
-        let tmp = std::env::temp_dir().join(format!("xtask-sha256-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
-        fs::create_dir_all(&tmp).unwrap();
-
-        fs::write(tmp.join("TeamProxy-2.0.0-windows-x64.zip"), b"win-zip-bytes").unwrap();
-        fs::write(tmp.join("TeamProxy-2.0.0-macos-arm64.dmg"), b"mac-dmg-bytes").unwrap();
-        fs::write(tmp.join("TeamProxy-2.0.0-linux-x64.tar.gz"), b"lin-tgz-bytes").unwrap();
+    fn generates_sorted_standard_sha256sums_for_current_version_archives_only() {
+        let tmp = fresh_tmp("sha256");
+        let v = VERSION;
+        let win = format!("TeamProxy-{v}-windows-x64.zip");
+        let mac = format!("TeamProxy-{v}-macos-arm64.dmg");
+        let lin = format!("TeamProxy-{v}-linux-x64.tar.gz");
+        let cli = format!("TeamProxy-{v}-linux-x64-musl-cli.tar.gz");
+        fs::write(tmp.join(&win), b"win-zip-bytes").unwrap();
+        fs::write(tmp.join(&mac), b"mac-dmg-bytes").unwrap();
+        fs::write(tmp.join(&lin), b"lin-tgz-bytes").unwrap();
+        fs::write(tmp.join(&cli), b"cli-tgz-bytes").unwrap();
         fs::write(tmp.join("README.txt"), b"ignored-non-archive").unwrap();
+        // Archives of other versions (or other products) left in dist/ are not part of this release.
+        fs::write(tmp.join("TeamProxy-0.0.1-linux-x64.tar.gz"), b"old").unwrap();
+        fs::write(tmp.join(format!("Other-{v}-linux-x64.tar.gz")), b"other").unwrap();
+        // A stale list is replaced, not appended to.
+        fs::write(tmp.join("SHA256SUMS.txt"), b"stale\n").unwrap();
 
         let sums_path = generate_checksums(&tmp).unwrap();
         assert_eq!(sums_path, tmp.join("SHA256SUMS.txt"));
 
         let text = fs::read_to_string(&sums_path).unwrap();
         let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 3);
-
-        let expected_lin = hex::encode(Sha256::digest(b"lin-tgz-bytes"));
-        let expected_mac = hex::encode(Sha256::digest(b"mac-dmg-bytes"));
-        let expected_win = hex::encode(Sha256::digest(b"win-zip-bytes"));
-
-        assert_eq!(lines[0], format!("{expected_lin}  TeamProxy-2.0.0-linux-x64.tar.gz"));
-        assert_eq!(lines[1], format!("{expected_mac}  TeamProxy-2.0.0-macos-arm64.dmg"));
-        assert_eq!(lines[2], format!("{expected_win}  TeamProxy-2.0.0-windows-x64.zip"));
-        assert!(!text.contains("README.txt"));
-
+        let line = |bytes: &[u8], name: &str| format!("{}  {name}", hex::encode(Sha256::digest(bytes)));
+        assert_eq!(
+            lines,
+            vec![
+                line(b"cli-tgz-bytes", &cli),
+                line(b"lin-tgz-bytes", &lin),
+                line(b"mac-dmg-bytes", &mac),
+                line(b"win-zip-bytes", &win),
+            ]
+        );
+        assert!(!text.contains("README.txt") && !text.contains("0.0.1") && !text.contains("stale"));
+        // Atomic write: no temp file left next to the list.
+        let leftovers: Vec<String> = fs::read_dir(&tmp)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn linux_package_names_cli_only_and_musl_archives() {
+        let v = VERSION;
+        // --cli-only with a musl CLI target: static CLI archive, marked `-musl`.
+        let p = plan_linux_package(None, true, Some("x86_64-unknown-linux-musl")).unwrap();
+        assert_eq!(p.archive, format!("TeamProxy-{v}-linux-x64-musl-cli.tar.gz"));
+        assert_eq!(p.gui, None, "--cli-only never builds the GUI");
+        assert_eq!(p.cli_target.as_deref(), Some("x86_64-unknown-linux-musl"));
+        // --cli-only falls back to --target for the CLI.
+        let p = plan_linux_package(Some("aarch64-unknown-linux-musl"), true, None).unwrap();
+        assert_eq!(p.archive, format!("TeamProxy-{v}-linux-arm64-musl-cli.tar.gz"));
+        assert_eq!(p.cli_target.as_deref(), Some("aarch64-unknown-linux-musl"));
+        // --cli-only for a glibc target: no `-musl` mark.
+        let p = plan_linux_package(Some("x86_64-unknown-linux-gnu"), true, None).unwrap();
+        assert_eq!(p.archive, format!("TeamProxy-{v}-linux-x64-cli.tar.gz"));
+        // Full desktop package: GUI for the host, CLI for --cli-target, regular archive name.
+        let p = plan_linux_package(None, false, Some("x86_64-unknown-linux-musl")).unwrap();
+        assert_eq!(p.gui, Some(None));
+        assert_eq!(p.cli_target.as_deref(), Some("x86_64-unknown-linux-musl"));
+        assert_eq!(p.archive, format!("TeamProxy-{v}-linux-{}.tar.gz", arch_label(None)));
+        // Defaults: host GUI + host CLI.
+        let p = plan_linux_package(None, false, None).unwrap();
+        assert_eq!((p.gui, p.cli_target), (Some(None), None));
+        // Non-Linux triples are refused.
+        assert!(plan_linux_package(None, true, Some("x86_64-pc-windows-msvc")).is_err());
+        assert!(plan_linux_package(Some("aarch64-apple-darwin"), false, None).is_err());
+    }
+
+    #[test]
+    fn release_bin_path_follows_target_and_exe_suffix() {
+        let root = Path::new("/w");
+        assert_eq!(
+            release_bin_path(root, "teamproxy", Some("x86_64-unknown-linux-musl")),
+            PathBuf::from("/w/target/x86_64-unknown-linux-musl/release/teamproxy")
+        );
+        assert_eq!(
+            release_bin_path(root, "teamproxy-gui", Some("x86_64-pc-windows-msvc")),
+            PathBuf::from("/w/target/x86_64-pc-windows-msvc/release/teamproxy-gui.exe")
+        );
+        assert_eq!(
+            release_bin_path(root, "teamproxy", None),
+            PathBuf::from(format!("/w/target/release/teamproxy{}", std::env::consts::EXE_SUFFIX))
+        );
+    }
+
+    #[test]
+    fn codesign_details_must_name_suyalabs_team_only() {
+        let ok = "Executable=/dist/TeamProxy.app/Contents/MacOS/teamproxy-gui\n\
+                  Identifier=com.suyalabs.teamproxy\n\
+                  Authority=Developer ID Application: Hyeongsu Kim (9LNWS9X5P2)\n\
+                  Authority=Developer ID Certification Authority\n\
+                  TeamIdentifier=9LNWS9X5P2\n";
+        assert!(verify_team_identifier(ok).is_ok());
+        let selvi = ok.replace("9LNWS9X5P2", "22SPZTUMWM");
+        assert!(verify_team_identifier(&selvi).unwrap_err().to_string().contains("22SPZTUMWM"));
+        // Selvi anywhere (e.g. an Authority line) fails even if TeamIdentifier looks right.
+        let mixed = format!("{ok}Authority=Developer ID Application: Hanul Choi (22SPZTUMWM)\n");
+        assert!(verify_team_identifier(&mixed).is_err());
+        assert!(verify_team_identifier(&ok.replace("9LNWS9X5P2", "ZZZZZZZZZZ")).is_err());
+        assert!(verify_team_identifier("Signature=adhoc\nTeamIdentifier=not set\n").is_err());
+        assert!(verify_team_identifier("Executable=/x\n").is_err(), "missing TeamIdentifier");
+        // Every TeamIdentifier line must match.
+        assert!(verify_team_identifier(&format!("{ok}TeamIdentifier=ABCDEFGHIJ\n")).is_err());
+    }
+
+    fn env(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn signing_config_fails_fast_and_prefers_keychain_profile() {
+        let identity = ("APPLE_SIGNING_IDENTITY", "Developer ID Application: Hyeongsu Kim (9LNWS9X5P2)");
+        // Signing only: identity is enough.
+        let cfg = SigningConfig::from_env(&env(&[identity]), false, |_| false).unwrap();
+        assert_eq!(cfg.notary, None);
+        assert!(SigningConfig::from_env(&env(&[]), false, |_| true).is_err());
+        let selvi = ("APPLE_SIGNING_IDENTITY", "Developer ID Application: Hanul Choi (22SPZTUMWM)");
+        assert!(SigningConfig::from_env(&env(&[selvi]), false, |_| true).is_err());
+
+        // Notarize without any credentials: every missing key is named before any build.
+        let err = SigningConfig::from_env(&env(&[identity, ("ASC_KEY_ID", " ")]), true, |_| true)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("ASC_KEY_ID") && err.contains("ASC_ISSUER_ID") && err.contains("ASC_KEY_PATH"),
+            "{err}"
+        );
+        // API key whose file is missing.
+        let api = [identity, ("ASC_KEY_ID", "K1"), ("ASC_ISSUER_ID", "I1"), ("ASC_KEY_PATH", "/k/AuthKey.p8")];
+        assert!(SigningConfig::from_env(&env(&api), true, |_| false).is_err());
+        let cfg = SigningConfig::from_env(&env(&api), true, |p| p == Path::new("/k/AuthKey.p8")).unwrap();
+        assert_eq!(
+            cfg.notary.as_ref().unwrap().args(),
+            vec!["--key", "/k/AuthKey.p8", "--key-id", "K1", "--issuer", "I1"]
+        );
+        // Keychain profile wins over the API key and needs no key file.
+        let mut both = api.to_vec();
+        both.push(("ASC_KEYCHAIN_PROFILE", "suyalabs-notary"));
+        let cfg = SigningConfig::from_env(&env(&both), true, |_| false).unwrap();
+        assert_eq!(cfg.notary, Some(NotaryAuth::KeychainProfile("suyalabs-notary".into())));
+        assert_eq!(cfg.notary.unwrap().args(), vec!["--keychain-profile", "suyalabs-notary"]);
+    }
+
+    #[test]
+    fn required_icons_are_generated_and_committed() {
+        // The GUI embeds these at compile time and every package ships them.
+        let committed = assets_dir(&workspace_root());
+        assert!(missing_icons(&committed).is_empty(), "{:?}", missing_icons(&committed));
+        // A regenerated set satisfies the packager's check by construction.
+        let dir = fresh_tmp("icons-generated");
+        icons::generate_all_icons(&dir).unwrap();
+        assert!(missing_icons(&dir).is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

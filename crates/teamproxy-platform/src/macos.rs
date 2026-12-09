@@ -2,9 +2,10 @@
 
 use crate::launchd::{
     exit_wait, find_entry, legacy_running_detail, legacy_services_from, parse_launchctl_list,
-    plan_restart_legacy, plan_retire_legacy, plan_service_install, plan_service_start,
-    plan_service_stop, plan_stop_legacy, plist_env_value, pool_for_service_label, render_plist,
-    step_labels, xml_escape, LaunchctlEntry, LaunchctlStep, RetirePlan,
+    plan_install_rollback, plan_restart_legacy, plan_retire_legacy, plan_service_install,
+    plan_service_start, plan_service_stop, plan_stop_legacy, plist_env_value,
+    pool_for_service_label, render_plist, step_labels, xml_escape, LaunchctlEntry, LaunchctlStep,
+    RetirePlan, RunningJob,
 };
 use crate::{ProcessIdentity, ServiceConfig, ServiceStatus};
 use anyhow::{anyhow, Context, Result};
@@ -167,11 +168,50 @@ fn run_step(step: &LaunchctlStep) -> Result<()> {
                 format!("failed to move {label} plist {} to {}", from.display(), to.display())
             })
         }
+        LaunchctlStep::RemovePlist { path } => match fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Err(anyhow!(e).context(format!("failed to remove {}", path.display())))
+            }
+            _ => Ok(()),
+        },
     }
 }
 
 fn run_steps(steps: &[LaunchctlStep]) -> Result<()> {
     steps.iter().try_for_each(run_step)
+}
+
+/// Run `steps` in order; on failure also report how many steps had already succeeded, so the
+/// caller can revert exactly those.
+fn run_steps_counted(steps: &[LaunchctlStep]) -> std::result::Result<(), (usize, anyhow::Error)> {
+    for (i, step) in steps.iter().enumerate() {
+        run_step(step).map_err(|e| (i, e))?;
+    }
+    Ok(())
+}
+
+/// Run a rollback plan to the end even when one step fails (each later step still helps), and
+/// summarize the outcome for the error message.
+fn run_rollback(steps: &[LaunchctlStep], what: &str) -> String {
+    let failures: Vec<String> = steps
+        .iter()
+        .filter_map(|step| run_step(step).err().map(|e| format!("{e:#}")))
+        .collect();
+    if failures.is_empty() {
+        format!("{what} restored")
+    } else {
+        format!("restoring {what} failed: {}", failures.join("; "))
+    }
+}
+
+/// The live process of `label` (from `entries`) and how long to wait for it after `bootout`.
+fn running_job(entries: &[LaunchctlEntry], label: &str, plist: Option<&Path>) -> Option<RunningJob> {
+    let pid = find_entry(entries, label)?.pid?;
+    let text = plist.and_then(|p| fs::read_to_string(p).ok());
+    Some(RunningJob {
+        pid,
+        exit_timeout: exit_wait(text.as_deref()),
+    })
 }
 
 /// `ExitTimeOut`-based wait for a legacy job's process (launchd default when the plist has none).
@@ -198,9 +238,23 @@ fn plan_retire_for(pool: &str, keep: Option<&str>) -> Result<RetirePlan> {
     ))
 }
 
+/// Run the retire steps; when one fails, revert exactly the steps that already ran (last first)
+/// so no legacy agent is left half-retired (booted out with its plist still moved away).
+fn run_retire(plan: &RetirePlan) -> Result<()> {
+    if let Err((executed, err)) = run_steps_counted(&plan.steps) {
+        let undo = plan.undo_after(executed);
+        if undo.is_empty() {
+            return Err(err.context("failed to retire legacy LaunchAgent"));
+        }
+        let restore = run_rollback(&undo, "legacy LaunchAgent");
+        return Err(err.context(format!("failed to retire legacy LaunchAgent; {restore}")));
+    }
+    Ok(())
+}
+
 fn retire_legacy_except(pool: &str, keep: Option<&str>) -> Result<Vec<crate::LegacyService>> {
     let plan = plan_retire_for(pool, keep)?;
-    run_steps(&plan.steps).context("failed to retire legacy LaunchAgent")?;
+    run_retire(&plan)?;
     Ok(plan.retired)
 }
 
@@ -221,7 +275,7 @@ pub fn stop_legacy_services(pool: &str) -> Result<Vec<crate::LegacyService>> {
 
 pub fn restart_legacy_services(pool: &str) -> Result<Vec<crate::LegacyService>> {
     let legacy = legacy_services_from(pool, None, &launchctl_entries()?, existing_plist);
-    let steps = plan_restart_legacy(&legacy);
+    let steps = plan_restart_legacy(&legacy, legacy_exit_wait);
     run_steps(&steps).context("failed to restart legacy LaunchAgent")?;
     Ok(legacy_state_of(pool, &step_labels(&steps)))
 }
@@ -256,23 +310,26 @@ pub fn service_install(config: &ServiceConfig) -> Result<ServiceStatus> {
     }
     // A legacy agent on the same port would make the new KeepAlive service crash-loop on EADDRINUSE.
     let retire = plan_retire_for(&config.pool, Some(&config.label))?;
-    run_steps(&retire.steps).context("failed to retire legacy LaunchAgent")?;
+    run_retire(&retire)?;
     let retired = retire.retired.clone();
     let path = plist_path(&config.label);
-    let steps = plan_service_install(&retire, &config.label, &path, render_plist(config));
+    // Our own job's old process (reinstall) must be gone before the new one binds the port.
+    let running = running_job(&launchctl_entries()?, &config.label, existing_plist(&config.label).as_deref());
+    let steps = plan_service_install(&retire, &config.label, &path, render_plist(config), running);
     if let Err(err) = run_steps(&steps[retire.steps.len()..]) {
-        if retire.undo.is_empty() {
+        if retire.steps.is_empty() {
             return Err(err);
         }
-        // Put the retired legacy agents back so the pool is not left without any server.
+        // Put the retired legacy agents back so the pool is not left without any server — after
+        // removing our half-installed job, which would otherwise fight them at the next login.
         let backups: Vec<String> = retired
             .iter()
             .filter_map(|r| r.path.as_ref().map(|p| format!("{} → {}", r.label, p.display())))
             .collect();
-        let restore = match run_steps(&retire.undo) {
-            Ok(()) => "legacy LaunchAgent restored".to_string(),
-            Err(undo_err) => format!("restoring legacy LaunchAgent failed: {undo_err:#}"),
-        };
+        let restore = run_rollback(
+            &plan_install_rollback(&retire, &config.label, &path),
+            "legacy LaunchAgent",
+        );
         return Err(err.context(format!(
             "service install failed after retiring legacy LaunchAgent (backups: {}); {restore}",
             backups.join(", ")
@@ -347,8 +404,10 @@ pub fn service_start(label: &str) -> Result<()> {
 }
 
 pub fn service_stop(label: &str) -> Result<()> {
-    let loaded = find_entry(&launchctl_entries()?, label).is_some();
-    run_steps(&plan_service_stop(label, loaded))
+    let entries = launchctl_entries()?;
+    let loaded = find_entry(&entries, label).is_some();
+    let running = running_job(&entries, label, existing_plist(label).as_deref());
+    run_steps(&plan_service_stop(label, loaded, running))
 }
 
 pub fn service_restart(label: &str) -> Result<()> {
@@ -490,6 +549,30 @@ pub fn create_private_dir_all(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Create exactly `path` (non-recursive, fails with `AlreadyExists` if present) with mode 0700.
+pub(crate) fn create_private_dir_exclusive(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new().recursive(false).mode(0o700).create(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+}
+
+pub(crate) fn open_private_log_file(path: &Path) -> Result<fs::File> {
+    let f = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("open log {}", path.display()))?;
+    // An older build may have created the log 0644: tighten it in place.
+    f.set_permissions(fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("chmod 0600 {}", path.display()))?;
+    Ok(f)
+}
+
+pub(crate) fn file_is_private(path: &Path) -> Option<bool> {
+    fs::metadata(path).ok().map(|m| m.permissions().mode() & 0o077 == 0)
+}
+
 pub fn write_atomic_file(path: &Path, content: &[u8], secret_mode: bool) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -535,7 +618,9 @@ fn is_executable_file(path: &Path) -> bool {
 
 pub fn remove_multicall_link(bin_dir: &Path, alias_name: &str) -> Result<bool> {
     let link_path = bin_dir.join(alias_name);
-    if link_path.symlink_metadata().is_ok() {
+    // Only the symlink `create_multicall_link` makes is ours: a real file of that name (another
+    // install, the binary itself) is never deleted.
+    if link_path.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
         fs::remove_file(&link_path)?;
         return Ok(true);
     }
@@ -804,22 +889,50 @@ impl Drop for SingleInstanceGuard {
     }
 }
 
-fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for &b in bytes {
-        hash ^= b as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    hash
+/// Longest socket path used (`sun_path` is 104 bytes on macOS, NUL included; kept with margin).
+const SOCKET_PATH_MAX: usize = 92;
+
+/// A real directory (not a symlink) owned by `uid` that nobody else can enter or write.
+fn is_private_dir_of(path: &Path, uid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    fs::symlink_metadata(path)
+        .map(|m| m.is_dir() && m.uid() == uid && m.mode() & 0o077 == 0)
+        .unwrap_or(false)
 }
 
-fn single_instance_socket_path(dir: &Path, app_name: &str) -> PathBuf {
-    let direct = dir.join(format!("{app_name}.sock"));
-    if direct.as_os_str().len() <= 92 {
-        return direct;
+/// Socket path for the single-instance listener (see `crate::plan_single_instance_socket`),
+/// with its parent directory created/verified private. `uid` is the owner of our lock file.
+fn single_instance_socket_path(dir: &Path, app_name: &str, uid: u32) -> Result<PathBuf> {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute() && is_private_dir_of(p, uid));
+    let plan = crate::plan_single_instance_socket(
+        dir,
+        app_name,
+        runtime.as_deref(),
+        &std::env::temp_dir(),
+        SOCKET_PATH_MAX,
+    )
+    .ok_or_else(|| anyhow!("no single-instance socket path short enough for {}", dir.display()))?;
+    match &plan.parent {
+        crate::SocketParent::Runtime => {}
+        crate::SocketParent::Private(parent) => create_private_dir_all(parent)?,
+        crate::SocketParent::SharedTemp(parent) => {
+            match create_private_dir_exclusive(parent) {
+                Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+                    return Err(anyhow!(e).context(format!("create {}", parent.display())));
+                }
+                _ => {}
+            }
+            if !is_private_dir_of(parent, uid) {
+                return Err(anyhow!(
+                    "refusing single-instance socket directory {}: not a private directory of this user",
+                    parent.display()
+                ));
+            }
+        }
     }
-    let h = fnv1a_64(dir.to_string_lossy().as_bytes());
-    std::env::temp_dir().join(format!("{app_name}-{h:016x}.sock"))
+    Ok(plan.socket)
 }
 
 pub(crate) fn acquire_single_instance(
@@ -846,7 +959,11 @@ pub(crate) fn acquire_single_instance(
         .with_context(|| format!("failed to open single-instance lock {}", lock_path.display()))?;
     let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
 
-    let sock_path = single_instance_socket_path(dir, app_name);
+    let uid = {
+        use std::os::unix::fs::MetadataExt;
+        lock_file.metadata()?.uid()
+    };
+    let sock_path = single_instance_socket_path(dir, app_name, uid)?;
     match lock_file.try_lock() {
         Ok(()) => {
             if sock_path.exists() {

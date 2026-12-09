@@ -22,4 +22,6 @@ teamproxy-core = { path = "../teamproxy-core" }
 teamproxy-platform = { path = "../teamproxy-platform" }
 teamproxy-server = { path = "../teamproxy-server" }
 tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
 tray-icon = { version = "0.28", default-features = false, features = ["ksni"] }

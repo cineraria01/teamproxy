@@ -3,6 +3,7 @@
 //! so the generated scripts are checked by the 3-OS verification, not only on a Windows machine.
 
 use crate::ServiceConfig;
+use anyhow::{bail, Result};
 use std::path::{Path, PathBuf};
 
 fn xml_escape(value: &str) -> String {
@@ -14,42 +15,76 @@ fn xml_escape(value: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-/// Literal text inside a `.cmd` file: `%` starts a variable expansion there even inside quotes.
-pub(crate) fn cmd_literal(value: &str) -> String {
-    value.replace('%', "%%")
+/// Refuse `\r`, `\n` and `\0`: in a `.cmd`/`.vbs` file a line break ends the quoted text and
+/// starts a new command or statement, and no escape exists for it.
+fn reject_line_breaks(value: &str, what: &str) -> Result<()> {
+    if value.contains(['\r', '\n', '\0']) {
+        bail!("{what} must not contain line breaks or NUL characters: {value:?}");
+    }
+    Ok(())
+}
+
+/// Literal text inside a `.cmd` file: `%` starts a variable expansion there even inside quotes,
+/// so it is doubled; line breaks and NUL are refused.
+pub(crate) fn cmd_literal(value: &str) -> Result<String> {
+    reject_line_breaks(value, "batch file text")?;
+    Ok(value.replace('%', "%%"))
+}
+
+/// Text placed between `"…"` in a `.cmd` file (a `set "K=V"` value, a quoted path): a `"` would
+/// close the quotes and let `&`, `|`, `>` … run as commands, and cmd has no escape for it there,
+/// so it is refused (Windows paths never contain one).
+fn cmd_quoted(value: &str, what: &str) -> Result<String> {
+    if value.contains('"') {
+        bail!("{what} must not contain a double quote: {value:?}");
+    }
+    cmd_literal(value)
 }
 
 /// cmd reads a batch file in the console code page (e.g. CP949), so UTF-8 bytes of a non-ASCII path
 /// (`C:\Users\홍길동\…`) would be garbled; switching to 65001 first makes every later line read as UTF-8.
-const CMD_UTF8_CODEPAGE: &str = "chcp 65001 >nul\r\n";
+/// `chcp` failing (no console) must neither print nor stop the script.
+const CMD_UTF8_CODEPAGE: &str = "chcp 65001 >nul 2>nul\r\n";
+
+/// `setlocal` that also turns delayed expansion off whatever the registry default is, so a `!`
+/// in a path or argument is never expanded as `!VAR!`.
+const CMD_SETLOCAL: &str = "setlocal EnableExtensions DisableDelayedExpansion\r\n";
 
 /// Server wrapper the task runs: keeps one old log of up to 10 MB, runs the server, returns its exit code.
-pub(crate) fn render_server_cmd(config: &ServiceConfig) -> String {
+pub(crate) fn render_server_cmd(config: &ServiceConfig) -> Result<String> {
     // Runs in its own hidden console, so the code page change needs no restore.
-    let mut cmd_body = format!("@echo off\r\n{CMD_UTF8_CODEPAGE}setlocal\r\n");
+    let mut cmd_body = format!("@echo off\r\n{CMD_UTF8_CODEPAGE}{CMD_SETLOCAL}");
     for (k, v) in &config.env {
-        cmd_body.push_str(&format!("set \"{}={}\"\r\n", cmd_literal(k), cmd_literal(v)));
+        if k.is_empty() || k.contains('=') {
+            bail!("invalid service environment variable name: {k:?}");
+        }
+        cmd_body.push_str(&format!(
+            "set \"{}={}\"\r\n",
+            cmd_quoted(k, "service environment variable name")?,
+            cmd_quoted(v, "service environment value")?
+        ));
     }
     cmd_body.push_str(&format!(
         "set \"LOG={}\"\r\n",
-        cmd_literal(&config.log_path.to_string_lossy())
+        cmd_quoted(&config.log_path.to_string_lossy(), "service log path")?
     ));
     cmd_body.push_str(
         "if exist \"%LOG%\" for %%F in (\"%LOG%\") do if %%~zF GTR 10485760 move /y \"%LOG%\" \"%LOG%.1\" >nul\r\n",
     );
+    // Inside quotes `""` stands for one `"` (the quoting never ends), so arguments keep theirs.
     let args = config
         .args
         .iter()
-        .map(|a| format!("\"{}\"", cmd_literal(&a.replace('"', "\"\""))))
-        .collect::<Vec<_>>()
+        .map(|a| Ok(format!("\"{}\"", cmd_literal(&a.replace('"', "\"\""))?)))
+        .collect::<Result<Vec<_>>>()?
         .join(" ");
     // `call` reads ERRORLEVEL after the server exits; a bare `exit /b` ends 0 under `cmd /c`.
     cmd_body.push_str(&format!(
         "\"{}\" {} >> \"%LOG%\" 2>&1 & call exit /b %%ERRORLEVEL%%\r\n",
-        cmd_literal(&config.program.to_string_lossy()),
+        cmd_quoted(&config.program.to_string_lossy(), "server program path")?,
         args,
     ));
-    cmd_body
+    Ok(cmd_body)
 }
 
 /// Value of `key` from the `set "KEY=VALUE"` lines of a rendered server `.cmd` (the inverse of
@@ -75,23 +110,25 @@ pub(crate) fn cmd_env_value(cmd: &str, key: &str) -> Option<String> {
 /// Multicall launcher `teamclaude.cmd` etc.: runs `target` (with the pool `prefix`, if any) under
 /// code page 65001 so a non-ASCII target path survives, then restores the caller's code page
 /// (an interactive console keeps it after the shim exits) and returns the program's exit code.
-pub(crate) fn render_multicall_shim(target: &Path, prefix: &str) -> String {
+/// The saved code page is the number after `:` in `chcp`'s output with spaces and a trailing `.`
+/// trimmed (`Aktive Codepage: 850.`); when none was read the code page is left as it is.
+pub(crate) fn render_multicall_shim(target: &Path, prefix: &str) -> Result<String> {
     let prefix = if prefix.is_empty() {
         String::new()
     } else {
-        format!(" {}", cmd_literal(prefix))
+        format!(" {}", cmd_literal(prefix)?)
     };
-    format!(
+    Ok(format!(
         "@echo off\r\n\
-         setlocal\r\n\
-         for /f \"tokens=2 delims=:\" %%P in ('chcp') do set \"TEAMPROXY_PREV_CP=%%P\"\r\n\
+         {CMD_SETLOCAL}\
+         for /f \"tokens=2 delims=:\" %%P in ('chcp') do for /f \"tokens=1 delims=. \" %%Q in (\"%%P\") do set \"TEAMPROXY_PREV_CP=%%Q\"\r\n\
          {CMD_UTF8_CODEPAGE}\
          \"{}\"{prefix} %*\r\n\
          set \"TEAMPROXY_RC=%ERRORLEVEL%\"\r\n\
-         chcp %TEAMPROXY_PREV_CP% >nul\r\n\
+         if defined TEAMPROXY_PREV_CP chcp %TEAMPROXY_PREV_CP% >nul 2>nul\r\n\
          exit /b %TEAMPROXY_RC%\r\n",
-        cmd_literal(&target.to_string_lossy()),
-    )
+        cmd_quoted(&target.to_string_lossy(), "multicall target path")?,
+    ))
 }
 
 /// UTF-16LE with a BOM: what `schtasks /Create /XML` (whose XML declares `encoding="UTF-16"`) and
@@ -149,25 +186,108 @@ pub(crate) fn parse_task_state(stdout: &str) -> TaskState {
     }
 }
 
-/// SID from `whoami /user /fo csv /nh` (`"pc\user","S-1-5-21-…"`); the user name part may be in
-/// any code page, the SID is always ASCII.
+/// Fields of one CSV record (`"a","b ""q""",c`): quotes removed, `""` inside quotes is one `"`.
+fn csv_fields(line: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut field = String::new();
+    let mut quoted = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' if quoted && chars.peek() == Some(&'"') => {
+                chars.next();
+                field.push('"');
+            }
+            '"' => quoted = !quoted,
+            ',' if !quoted => fields.push(std::mem::take(&mut field)),
+            other => field.push(other),
+        }
+    }
+    fields.push(field);
+    fields
+}
+
+/// SID from `whoami /user /fo csv /nh` (`"pc\user","S-1-5-21-…"`): the last field of the last
+/// record. Only that field is read — a user or domain name may itself contain `S-1-` (and be in
+/// any code page) — and it must be a well-formed SID.
 pub(crate) fn parse_whoami_sid(stdout: &str) -> Option<String> {
-    let start = stdout.find("S-1-")?;
-    let sid: String = stdout[start..]
-        .chars()
-        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
-        .collect();
-    (sid.len() > "S-1-".len()).then_some(sid)
+    let record = stdout.lines().map(str::trim).rfind(|l| !l.is_empty())?;
+    let sid = csv_fields(record).pop()?.trim().to_string();
+    let valid = sid
+        .strip_prefix("S-1-")
+        .is_some_and(|rest| {
+            !rest.is_empty()
+                && rest.split('-').all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
+        });
+    valid.then_some(sid)
 }
 
 /// wscript waits for the hidden cmd (`, 0, True`), so the task stays Running as long as the server and sees its exit code.
-pub(crate) fn render_server_vbs(cmd_path: &Path) -> String {
-    // cmd /s /c ""path"": the outer quotes are always the ones removed, whatever the path holds.
-    format!(
+/// The path sits inside a VBScript string (where `"` is written `""`) and then on a `cmd /c`
+/// command line, which expands `%VAR%` even inside quotes and has no escape for it there; so a
+/// `"`, `%`, line break or NUL in the path is refused rather than rendered.
+pub(crate) fn render_server_vbs(cmd_path: &Path) -> Result<String> {
+    let path = cmd_path.to_string_lossy();
+    reject_line_breaks(&path, "server script path")?;
+    if path.contains(['"', '%']) {
+        bail!("server script path must not contain '\"' or '%': {path:?}");
+    }
+    // cmd /s /c ""path"": the outer quotes are always the ones removed, whatever the path holds;
+    // /v:off keeps a `!` in the path literal whatever the registry default for delayed expansion.
+    Ok(format!(
         "Set shell = CreateObject(\"WScript.Shell\")\r\n\
-         WScript.Quit shell.Run(\"cmd.exe /d /s /c \"\"\"\"{}\"\"\"\"\", 0, True)\r\n",
-        cmd_path.to_string_lossy()
+         WScript.Quit shell.Run(\"cmd.exe /d /v:off /s /c \"\"\"\"{path}\"\"\"\"\", 0, True)\r\n"
+    ))
+}
+
+/// PowerShell printing `<creation UTC, ISO 8601>|<creation, legacy text>|<command line>` of
+/// `pid` (UTF-8), or nothing when no such process exists. The UTC round-trip form is the start
+/// token: it does not depend on time zone or culture. The legacy text is what older builds
+/// recorded, so their pid files still verify (see [`win_start_token_for`]).
+pub(crate) fn win_process_query(pid: u32) -> String {
+    format!(
+        "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); \
+         $p = Get-CimInstance Win32_Process -Filter \"ProcessId = {pid}\"; \
+         if ($p) {{ Write-Output \"$($p.CreationDate.ToUniversalTime().ToString('o'))|$($p.CreationDate)|$($p.CommandLine)\" }}"
     )
+}
+
+/// One process as read by [`win_process_query`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WinProcessInfo {
+    pub(crate) created_utc: String,
+    pub(crate) created_legacy: String,
+    pub(crate) command: String,
+}
+
+pub(crate) fn parse_win_process(stdout: &str) -> Option<WinProcessInfo> {
+    let line = stdout.lines().map(str::trim).find(|l| !l.is_empty())?;
+    // The command line may itself contain `|`: it is the last field.
+    let mut parts = line.splitn(3, '|');
+    let created_utc = parts.next()?.trim().to_string();
+    let created_legacy = parts.next()?.trim().to_string();
+    let command = parts.next().unwrap_or("").trim().to_string();
+    (!created_utc.is_empty()).then_some(WinProcessInfo {
+        created_utc,
+        created_legacy,
+        command,
+    })
+}
+
+/// Start token of a live process: `win:<creation UTC ISO 8601>`.
+pub(crate) fn win_start_token(info: &WinProcessInfo) -> String {
+    format!("win:{}", info.created_utc)
+}
+
+/// Live start token to compare with `recorded`: a token an older build recorded in the legacy
+/// form is compared in that form, every other one in the current UTC form.
+pub(crate) fn win_start_token_for(info: &WinProcessInfo, recorded: &str) -> String {
+    let legacy = format!("win:{}", info.created_legacy);
+    if !info.created_legacy.is_empty() && recorded == legacy {
+        legacy
+    } else {
+        win_start_token(info)
+    }
 }
 
 /// PowerShell that prints the pids whose command line runs this task's `.vbs` or `.cmd` (wscript and cmd), never itself.
@@ -243,18 +363,36 @@ mod tests {
 
     #[test]
     fn server_vbs_waits_for_the_hidden_cmd_and_returns_its_exit_code() {
-        let vbs = render_server_vbs(Path::new(r"C:\Users\u\AppData\Local\teamproxy\teamclaude-server.cmd"));
+        let vbs =
+            render_server_vbs(Path::new(r"C:\Users\u\AppData\Local\teamproxy\teamclaude-server.cmd")).unwrap();
         assert_eq!(
             vbs,
             "Set shell = CreateObject(\"WScript.Shell\")\r\n\
-             WScript.Quit shell.Run(\"cmd.exe /d /s /c \"\"\"\"C:\\Users\\u\\AppData\\Local\\teamproxy\\teamclaude-server.cmd\"\"\"\"\", 0, True)\r\n"
+             WScript.Quit shell.Run(\"cmd.exe /d /v:off /s /c \"\"\"\"C:\\Users\\u\\AppData\\Local\\teamproxy\\teamclaude-server.cmd\"\"\"\"\", 0, True)\r\n"
         );
+        // `&` and non-ASCII stay inside the cmd quotes; nothing else is needed for them.
+        assert!(render_server_vbs(Path::new(r"C:\Users\a&b 홍\t.cmd")).is_ok());
+    }
+
+    #[test]
+    fn server_vbs_refuses_paths_that_could_break_out_of_the_string_or_expand() {
+        for bad in [
+            "C:\\Users\\a\"\r\nCreateObject(\"x\")\\t.cmd",
+            "C:\\Users\\a\nb\\t.cmd",
+            "C:\\Users\\a\0b\\t.cmd",
+            "C:\\Users\\a\"b\\t.cmd",
+            "C:\\Users\\%USERNAME%\\t.cmd",
+        ] {
+            assert!(render_server_vbs(Path::new(bad)).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
     fn server_cmd_rotates_log_and_passes_server_exit_code() {
-        let cmd = render_server_cmd(&sample_config());
-        assert!(cmd.starts_with("@echo off\r\nchcp 65001 >nul\r\nsetlocal\r\n"));
+        let cmd = render_server_cmd(&sample_config()).unwrap();
+        assert!(cmd.starts_with(
+            "@echo off\r\nchcp 65001 >nul 2>nul\r\nsetlocal EnableExtensions DisableDelayedExpansion\r\n"
+        ));
         assert!(cmd.contains("set \"TEAMCLAUDE_CONFIG=C:\\Users\\u\\.config\\teamclaude.json\"\r\n"));
         assert!(cmd.contains("set \"LOG=C:\\Users\\u\\AppData\\Local\\teamproxy\\logs\\claude.log\"\r\n"));
         assert!(cmd.contains(
@@ -281,12 +419,47 @@ mod tests {
         config.program = PathBuf::from(r"C:\Users\홍길동\100%\teamproxy.exe");
         config.env = vec![("TEAMCLAUDE_CONFIG".to_string(), r"C:\Users\홍길동\%TEMP%\c.json".to_string())];
         config.args = vec!["50%".to_string()];
-        let cmd = render_server_cmd(&config);
-        let chcp = cmd.find("chcp 65001 >nul\r\n").expect("chcp line");
+        let cmd = render_server_cmd(&config).unwrap();
+        let chcp = cmd.find("chcp 65001 >nul 2>nul\r\n").expect("chcp line");
         let first_non_ascii = cmd.find('홍').expect("non-ascii path");
         assert!(chcp < first_non_ascii, "code page must switch before any non-ASCII line");
         assert!(cmd.contains("set \"TEAMCLAUDE_CONFIG=C:\\Users\\홍길동\\%%TEMP%%\\c.json\"\r\n"));
         assert!(cmd.contains("\"C:\\Users\\홍길동\\100%%\\teamproxy.exe\" \"50%%\" >> \"%LOG%\""));
+    }
+
+    #[test]
+    fn server_cmd_refuses_injection_and_keeps_argument_quotes_closed() {
+        // Each of these would end the quoted text or the line and run the rest as a command.
+        let injections = ["x\r\ncalc.exe", "x\ncalc", "x\0y"];
+        for bad in injections {
+            let mut c = sample_config();
+            c.env = vec![("TEAMCLAUDE_CONFIG".to_string(), bad.to_string())];
+            assert!(render_server_cmd(&c).is_err(), "env {bad:?}");
+            let mut c = sample_config();
+            c.args = vec![bad.to_string()];
+            assert!(render_server_cmd(&c).is_err(), "arg {bad:?}");
+            let mut c = sample_config();
+            c.program = PathBuf::from(bad);
+            assert!(render_server_cmd(&c).is_err(), "program {bad:?}");
+            let mut c = sample_config();
+            c.log_path = PathBuf::from(bad);
+            assert!(render_server_cmd(&c).is_err(), "log {bad:?}");
+        }
+        // A `"` cannot be escaped inside `set "K=V"` or a quoted path: refused there.
+        let mut c = sample_config();
+        c.env = vec![("TEAMCLAUDE_CONFIG".to_string(), "a\" & calc & \"".to_string())];
+        assert!(render_server_cmd(&c).is_err());
+        let mut c = sample_config();
+        c.log_path = PathBuf::from("C:\\l\" & calc & \".log");
+        assert!(render_server_cmd(&c).is_err());
+        let mut c = sample_config();
+        c.env = vec![("A=B".to_string(), "x".to_string())];
+        assert!(render_server_cmd(&c).is_err(), "env name with '='");
+        // In an argument `"` is doubled, so the quoting never closes around `&`.
+        let mut c = sample_config();
+        c.args = vec!["a\" & calc & \"b".to_string(), "!PATH!".to_string()];
+        let cmd = render_server_cmd(&c).unwrap();
+        assert!(cmd.contains(" \"a\"\" & calc & \"\"b\" \"!PATH!\" >> "), "{cmd}");
     }
 
     #[test]
@@ -300,7 +473,7 @@ mod tests {
                 ("TEAMCLAUDE_PROVIDER".to_string(), "claude".to_string()),
                 ("TEAMCLAUDE_CONFIG".to_string(), value.to_string()),
             ];
-            let cmd = render_server_cmd(&config);
+            let cmd = render_server_cmd(&config).unwrap();
             assert_eq!(cmd_env_value(&cmd, "TEAMCLAUDE_CONFIG").as_deref(), Some(value), "{cmd}");
             assert_eq!(cmd_env_value(&cmd, "teamclaude_config").as_deref(), Some(value));
             assert_eq!(cmd_env_value(&cmd, "TEAMCLAUDE_PROVIDER").as_deref(), Some("claude"));
@@ -312,25 +485,30 @@ mod tests {
 
     #[test]
     fn multicall_shim_switches_to_utf8_restores_codepage_and_returns_exit_code() {
-        let shim = render_multicall_shim(Path::new(r"C:\Users\홍길동\.local\bin\100%\teamproxy.exe"), "claude");
+        let shim =
+            render_multicall_shim(Path::new(r"C:\Users\홍길동\.local\bin\100%\teamproxy.exe"), "claude").unwrap();
         let lines: Vec<&str> = shim.split("\r\n").collect();
         assert_eq!(lines[0], "@echo off");
-        assert_eq!(lines[1], "setlocal");
+        assert_eq!(lines[1], "setlocal EnableExtensions DisableDelayedExpansion");
+        // Code page = the number after `:`, with spaces and a trailing `.` (`Aktive Codepage: 850.`) trimmed.
         assert_eq!(
             lines[2],
-            "for /f \"tokens=2 delims=:\" %%P in ('chcp') do set \"TEAMPROXY_PREV_CP=%%P\""
+            "for /f \"tokens=2 delims=:\" %%P in ('chcp') do for /f \"tokens=1 delims=. \" %%Q in (\"%%P\") do set \"TEAMPROXY_PREV_CP=%%Q\""
         );
-        assert_eq!(lines[3], "chcp 65001 >nul");
+        assert_eq!(lines[3], "chcp 65001 >nul 2>nul");
         assert_eq!(lines[4], "\"C:\\Users\\홍길동\\.local\\bin\\100%%\\teamproxy.exe\" claude %*");
         assert_eq!(lines[5], "set \"TEAMPROXY_RC=%ERRORLEVEL%\"");
-        assert_eq!(lines[6], "chcp %TEAMPROXY_PREV_CP% >nul");
+        assert_eq!(lines[6], "if defined TEAMPROXY_PREV_CP chcp %TEAMPROXY_PREV_CP% >nul 2>nul");
         assert_eq!(lines[7], "exit /b %TEAMPROXY_RC%");
         assert!(shim.ends_with("\r\n"));
         assert!(lines[..4].iter().all(|l| l.is_ascii()), "lines before chcp 65001 must be ASCII");
         assert!(!shim.replace("\r\n", "").contains('\n'), "shim lines must be CRLF");
 
-        let bare = render_multicall_shim(Path::new(r"C:\bin\teamproxy.exe"), "");
+        let bare = render_multicall_shim(Path::new(r"C:\bin\teamproxy.exe"), "").unwrap();
         assert!(bare.contains("\"C:\\bin\\teamproxy.exe\" %*\r\n"));
+        for bad in ["C:\\bin\\a\r\ncalc.exe", "C:\\bin\\a\"&calc&\".exe", "C:\\bin\\a\0.exe"] {
+            assert!(render_multicall_shim(Path::new(bad), "claude").is_err(), "{bad:?}");
+        }
     }
 
     #[test]
@@ -372,6 +550,49 @@ mod tests {
             Some("S-1-5-21-111-222-333-1001")
         );
         assert_eq!(parse_whoami_sid("no sid here"), None);
+        // A user/domain name that itself contains `S-1-` (or commas, quotes) is never taken for the SID.
+        assert_eq!(
+            parse_whoami_sid("\"pc\\S-1-5-18-fake, \"\"x\"\"\",\"S-1-5-21-9-8-7-1002\"\r\n").as_deref(),
+            Some("S-1-5-21-9-8-7-1002")
+        );
+        // The last field must itself be a SID.
+        assert_eq!(parse_whoami_sid("\"pc\\S-1-5-21-1-2-3-4\",\"nope\"\r\n"), None);
+        assert_eq!(parse_whoami_sid("\"pc\\u\",\"S-1-\"\r\n"), None);
+        assert_eq!(parse_whoami_sid("\"pc\\u\",\"S-1-5-21-1-2-3-4; calc\"\r\n"), None);
+        assert_eq!(parse_whoami_sid(""), None);
+    }
+
+    #[test]
+    fn win_process_query_reads_utc_creation_time_in_utf8_and_keeps_old_tokens_valid() {
+        let q = win_process_query(4242);
+        assert!(q.starts_with("[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false);"), "{q}");
+        assert!(q.contains("\"ProcessId = 4242\""), "{q}");
+        assert!(q.contains("$p.CreationDate.ToUniversalTime().ToString('o')"), "{q}");
+
+        let info = parse_win_process(
+            "2026-12-10T06:04:05.1234560Z|12/10/2026 15:04:05|\"C:\\bin\\teamproxy.exe\" claude server | x\r\n",
+        )
+        .unwrap();
+        assert_eq!(
+            info,
+            WinProcessInfo {
+                created_utc: "2026-12-10T06:04:05.1234560Z".into(),
+                created_legacy: "12/10/2026 15:04:05".into(),
+                command: "\"C:\\bin\\teamproxy.exe\" claude server | x".into(),
+            }
+        );
+        assert_eq!(win_start_token(&info), "win:2026-12-10T06:04:05.1234560Z");
+        // A token recorded by this build compares in the UTC form…
+        assert_eq!(
+            win_start_token_for(&info, "win:2026-12-10T06:04:05.1234560Z"),
+            "win:2026-12-10T06:04:05.1234560Z"
+        );
+        // …one an older build recorded still matches its own (legacy) form…
+        assert_eq!(win_start_token_for(&info, "win:12/10/2026 15:04:05"), "win:12/10/2026 15:04:05");
+        // …and anything else gets the UTC form (so it mismatches).
+        assert_eq!(win_start_token_for(&info, "win:other"), "win:2026-12-10T06:04:05.1234560Z");
+        assert_eq!(parse_win_process(""), None);
+        assert_eq!(parse_win_process("|x|y"), None);
     }
 
     #[test]

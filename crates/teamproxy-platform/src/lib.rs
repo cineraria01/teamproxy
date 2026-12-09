@@ -113,9 +113,10 @@ pub fn stop_legacy_services(pool: &str) -> Result<Vec<LegacyService>> {
     imp::stop_legacy_services(pool)
 }
 
-/// Restart `pool`'s legacy services: a loaded one is `kickstart -k`ed, one whose definition exists
-/// but is not loaded is enabled, bootstrapped and kickstarted. Returns the restarted services as
-/// they are afterwards. Always empty outside macOS.
+/// Restart `pool`'s legacy service: exactly one is restarted (running > loaded > first with a
+/// definition on disk); every other loaded one is only stopped first, since they share the port.
+/// A loaded one is `kickstart -k`ed; an unloaded one is bootstrapped and kickstarted (never
+/// re-enabled). Returns the touched services as they are afterwards. Always empty outside macOS.
 pub fn restart_legacy_services(pool: &str) -> Result<Vec<LegacyService>> {
     imp::restart_legacy_services(pool)
 }
@@ -381,6 +382,8 @@ pub(crate) mod launchd {
         WaitExit { label: String, pid: u32, timeout: Duration },
         /// Move a plist (retire to backup, or restore from it).
         MovePlist { label: String, from: PathBuf, to: PathBuf },
+        /// Delete a plist (a missing file counts as done).
+        RemovePlist { path: PathBuf },
     }
 
     use LaunchctlStep as S;
@@ -405,24 +408,65 @@ pub(crate) mod launchd {
         Ok(steps)
     }
 
-    /// `service_stop`: only a loaded job is booted out (stopping is idempotent).
-    pub(crate) fn plan_service_stop(label: &str, loaded: bool) -> Vec<LaunchctlStep> {
+    /// A job's live process as `launchctl list` shows it, with how long to wait for it to exit
+    /// after `bootout` (its plist `ExitTimeOut`, see [`exit_wait`]).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct RunningJob {
+        pub(crate) pid: u32,
+        pub(crate) exit_timeout: Duration,
+    }
+
+    /// `bootout label`, then — when the job had a live process — wait for that process to exit, so
+    /// the port is really free before anything else binds it.
+    fn bootout_and_wait(label: &str, running: Option<RunningJob>) -> Vec<LaunchctlStep> {
+        let mut steps = vec![S::Bootout { label: label.to_string() }];
+        if let Some(job) = running {
+            steps.push(S::WaitExit {
+                label: label.to_string(),
+                pid: job.pid,
+                timeout: job.exit_timeout,
+            });
+        }
+        steps
+    }
+
+    /// `service_stop`: only a loaded job is booted out (stopping is idempotent); a running one is
+    /// also waited for until its process has exited.
+    pub(crate) fn plan_service_stop(
+        label: &str,
+        loaded: bool,
+        running: Option<RunningJob>,
+    ) -> Vec<LaunchctlStep> {
         if loaded {
-            vec![S::Bootout { label: label.to_string() }]
+            bootout_and_wait(label, running)
         } else {
             Vec::new()
         }
     }
 
     /// Retiring legacy agents (install only): boot out, wait for the process to exit within its
-    /// `ExitTimeOut`, then move the plist to its backup. `undo` puts every retired agent back
-    /// (plist home again, and bootstrapped again if it was loaded) for when the install fails.
+    /// `ExitTimeOut`, then move the plist to its backup. Every step carries its own undo, so a
+    /// failure part-way reverts exactly the steps that already ran ([`RetirePlan::undo_after`]).
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub(crate) struct RetirePlan {
         pub(crate) steps: Vec<LaunchctlStep>,
-        pub(crate) undo: Vec<LaunchctlStep>,
+        /// `step_undo[i]` reverts `steps[i]` (empty when there is nothing to revert, e.g. `WaitExit`).
+        pub(crate) step_undo: Vec<Vec<LaunchctlStep>>,
         /// The legacy services as they will be afterwards (`path` = backup location).
         pub(crate) retired: Vec<LegacyService>,
+    }
+
+    impl RetirePlan {
+        /// Undo for the first `executed` steps (the ones that succeeded), last step first: a moved
+        /// plist goes home before its job is bootstrapped from there again.
+        pub(crate) fn undo_after(&self, executed: usize) -> Vec<LaunchctlStep> {
+            self.step_undo[..executed.min(self.step_undo.len())]
+                .iter()
+                .rev()
+                .flatten()
+                .cloned()
+                .collect()
+        }
     }
 
     pub(crate) fn plan_retire_legacy(
@@ -434,20 +478,37 @@ pub(crate) mod launchd {
     ) -> RetirePlan {
         let mut plan = RetirePlan {
             steps: Vec::new(),
-            undo: Vec::new(),
+            step_undo: Vec::new(),
             retired: Vec::new(),
         };
+        let mut push = |step: LaunchctlStep, undo: Vec<LaunchctlStep>| {
+            plan.steps.push(step);
+            plan.step_undo.push(undo);
+        };
+        let mut retired = Vec::new();
         for svc in legacy {
             let label = svc.label.clone();
             if svc.loaded {
-                plan.steps.push(S::Bootout { label: label.clone() });
+                // A booted-out job comes back only from a plist on disk (its home path: the
+                // `MovePlist` undo, which runs first, has put it back there).
+                let undo = match &svc.path {
+                    Some(plist) => vec![
+                        S::Enable { label: label.clone() },
+                        S::Bootstrap { plist: plist.clone() },
+                    ],
+                    None => Vec::new(),
+                };
+                push(S::Bootout { label: label.clone() }, undo);
             }
             if let Some(pid) = svc.pid {
-                plan.steps.push(S::WaitExit {
-                    label: label.clone(),
-                    pid,
-                    timeout: exit_timeout(svc),
-                });
+                push(
+                    S::WaitExit {
+                        label: label.clone(),
+                        pid,
+                        timeout: exit_timeout(svc),
+                    },
+                    Vec::new(),
+                );
             }
             let mut after = LegacyService {
                 label: label.clone(),
@@ -458,40 +519,57 @@ pub(crate) mod launchd {
             };
             if let Some(plist) = &svc.path {
                 let backup = legacy_backup_path(backup_dir, &label, unix_secs, &exists);
-                plan.steps.push(S::MovePlist {
-                    label: label.clone(),
-                    from: plist.clone(),
-                    to: backup.clone(),
-                });
-                plan.undo.push(S::MovePlist {
-                    label: label.clone(),
-                    from: backup.clone(),
-                    to: plist.clone(),
-                });
-                if svc.loaded {
-                    plan.undo.push(S::Enable { label: label.clone() });
-                    plan.undo.push(S::Bootstrap { plist: plist.clone() });
-                }
+                push(
+                    S::MovePlist {
+                        label: label.clone(),
+                        from: plist.clone(),
+                        to: backup.clone(),
+                    },
+                    vec![S::MovePlist {
+                        label: label.clone(),
+                        from: backup.clone(),
+                        to: plist.clone(),
+                    }],
+                );
                 after.path = Some(backup);
             }
-            plan.retired.push(after);
+            retired.push(after);
         }
+        plan.retired = retired;
         plan
     }
 
     /// `service_install`: retire same-pool legacy agents (a KeepAlive job fighting for the port would
-    /// crash-loop on EADDRINUSE), write the plist, then bootout → enable → bootstrap our own job.
+    /// crash-loop on EADDRINUSE), write the plist, then bootout (and wait for the old process, when
+    /// our job was running) → enable → bootstrap our own job.
     pub(crate) fn plan_service_install(
         retire: &RetirePlan,
         label: &str,
         plist: &Path,
         contents: String,
+        running: Option<RunningJob>,
     ) -> Vec<LaunchctlStep> {
         let mut steps = retire.steps.clone();
         steps.push(S::WritePlist { path: plist.to_path_buf(), contents });
-        steps.push(S::Bootout { label: label.to_string() });
+        steps.extend(bootout_and_wait(label, running));
         steps.push(S::Enable { label: label.to_string() });
         steps.push(S::Bootstrap { plist: plist.to_path_buf() });
+        steps
+    }
+
+    /// Rollback when our own job failed to install after legacy agents were retired: first boot
+    /// out our half-installed job and delete its plist (otherwise both it and the restored legacy
+    /// agent would load at the next login and fight for the port), then undo every retire step.
+    pub(crate) fn plan_install_rollback(
+        retire: &RetirePlan,
+        label: &str,
+        plist: &Path,
+    ) -> Vec<LaunchctlStep> {
+        let mut steps = vec![
+            S::Bootout { label: label.to_string() },
+            S::RemovePlist { path: plist.to_path_buf() },
+        ];
+        steps.extend(retire.undo_after(retire.steps.len()));
         steps
     }
 
@@ -516,19 +594,41 @@ pub(crate) mod launchd {
         steps
     }
 
-    /// Restarting a pool served by a legacy agent: a loaded one is `kickstart -k`ed; one with a plist
-    /// that is not loaded (e.g. stopped earlier this session) is enabled, bootstrapped and kickstarted.
-    pub(crate) fn plan_restart_legacy(legacy: &[LegacyService]) -> Vec<LaunchctlStep> {
+    /// Restarting a pool served by legacy agents: they all bind the same port, so exactly one is
+    /// restarted — the running one, else a loaded one, else the first with a plist on disk (e.g.
+    /// stopped earlier this session). Every other loaded agent is only booted out (and waited for),
+    /// before the chosen one restarts, so it cannot hold the port. A loaded agent is
+    /// `kickstart -k`ed; an unloaded one is bootstrapped from its plist and kickstarted — never
+    /// `enable`d, so an agent the user disabled stays disabled.
+    pub(crate) fn plan_restart_legacy(
+        legacy: &[LegacyService],
+        exit_timeout: impl Fn(&LegacyService) -> Duration,
+    ) -> Vec<LaunchctlStep> {
+        let chosen = legacy
+            .iter()
+            .position(|s| s.running)
+            .or_else(|| legacy.iter().position(|s| s.loaded))
+            .or_else(|| legacy.iter().position(|s| s.path.is_some()));
+        let Some(chosen) = chosen else {
+            return Vec::new();
+        };
         let mut steps = Vec::new();
-        for svc in legacy {
-            let label = svc.label.clone();
-            if svc.loaded {
-                steps.push(S::Kickstart { label, restart: true });
-            } else if let Some(plist) = &svc.path {
-                steps.push(S::Enable { label: label.clone() });
-                steps.push(S::Bootstrap { plist: plist.clone() });
-                steps.push(S::Kickstart { label, restart: false });
+        for (i, svc) in legacy.iter().enumerate() {
+            if i != chosen && svc.loaded {
+                let running = svc.pid.map(|pid| RunningJob {
+                    pid,
+                    exit_timeout: exit_timeout(svc),
+                });
+                steps.extend(bootout_and_wait(&svc.label, running));
             }
+        }
+        let svc = &legacy[chosen];
+        let label = svc.label.clone();
+        if svc.loaded {
+            steps.push(S::Kickstart { label, restart: true });
+        } else if let Some(plist) = &svc.path {
+            steps.push(S::Bootstrap { plist: plist.clone() });
+            steps.push(S::Kickstart { label, restart: false });
         }
         steps
     }
@@ -543,7 +643,7 @@ pub(crate) mod launchd {
                 | S::Kickstart { label, .. }
                 | S::WaitExit { label, .. }
                 | S::MovePlist { label, .. } => label,
-                S::WritePlist { .. } | S::Bootstrap { .. } => continue,
+                S::WritePlist { .. } | S::Bootstrap { .. } | S::RemovePlist { .. } => continue,
             };
             if !out.contains(label) {
                 out.push(label.clone());
@@ -551,6 +651,69 @@ pub(crate) mod launchd {
         }
         out
     }
+}
+
+/// Where the Unix single-instance activation socket lives, and what its parent directory is.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SocketParent {
+    /// `$XDG_RUNTIME_DIR`: already private to the user (checked by the caller before planning).
+    Runtime,
+    /// A private (0700) directory under the lock's own directory, created with its parents.
+    Private(PathBuf),
+    /// A per-user 0700 directory created directly under the shared temp dir; because others can
+    /// create names there, it must be verified (real directory, ours, 0700) before use.
+    SharedTemp(PathBuf),
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SocketPlacement {
+    pub(crate) socket: PathBuf,
+    pub(crate) parent: SocketParent,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+/// Place the single-instance socket of `app_name` for the lock directory `dir` — never directly
+/// in the shared temp dir, where another user could pre-create or race the name. In order:
+/// `$XDG_RUNTIME_DIR` (when the caller found it private), a private `teamproxy-run` directory
+/// next to the lock, or — when that path exceeds `max_len` (the `sun_path` limit) — a short
+/// per-user 0700 directory `tp-<hash>` under `temp_dir`. Socket names in shared parents carry a
+/// hash of `dir`, so two lock directories never share a socket. `None` when even the short
+/// path is too long.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+pub(crate) fn plan_single_instance_socket(
+    dir: &Path,
+    app_name: &str,
+    runtime_dir: Option<&Path>,
+    temp_dir: &Path,
+    max_len: usize,
+) -> Option<SocketPlacement> {
+    let h = fnv1a_64(dir.to_string_lossy().as_bytes());
+    let fits = |p: &Path| p.as_os_str().len() <= max_len;
+    if let Some(runtime) = runtime_dir {
+        let socket = runtime.join(format!("{app_name}-{h:016x}.sock"));
+        if fits(&socket) {
+            return Some(SocketPlacement { socket, parent: SocketParent::Runtime });
+        }
+    }
+    let private = dir.join("teamproxy-run");
+    let socket = private.join(format!("{app_name}.sock"));
+    if fits(&socket) {
+        return Some(SocketPlacement { socket, parent: SocketParent::Private(private) });
+    }
+    let shared = temp_dir.join(format!("tp-{h:016x}"));
+    let socket = shared.join(format!("{app_name}.sock"));
+    fits(&socket).then_some(SocketPlacement { socket, parent: SocketParent::SharedTemp(shared) })
 }
 
 /// Unique temp file name next to `path` for an atomic write. The per-process sequence keeps two
@@ -799,6 +962,58 @@ pub fn create_private_dir_all(path: &Path) -> Result<()> {
     imp::create_private_dir_all(path)
 }
 
+/// Create one fresh private directory `parent/<prefix><32 hex>` for a short-lived secret
+/// workspace (e.g. a temporary `CODEX_HOME`): `parent` is created privately first, the leaf name
+/// carries 128 random bits, and the leaf is created non-recursively (an existing path is never
+/// reused) with mode 0700 on Unix. Retries a few names on the (practically impossible) collision.
+pub fn create_unique_private_dir(parent: &Path, prefix: &str) -> Result<PathBuf> {
+    use rand::RngCore;
+    create_private_dir_all(parent)?;
+    let mut last_err = None;
+    for _ in 0..8 {
+        let mut bytes = [0u8; 16];
+        rand::rng().fill_bytes(&mut bytes);
+        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let path = parent.join(format!("{prefix}{hex}"));
+        match imp::create_private_dir_exclusive(&path) {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last_err = Some(e),
+            Err(e) => return Err(anyhow::Error::new(e).context(format!("create {}", path.display()))),
+        }
+    }
+    Err(anyhow::anyhow!(
+        "could not create a unique private directory under {}: {}",
+        parent.display(),
+        last_err.map(|e| e.to_string()).unwrap_or_default()
+    ))
+}
+
+/// The private scratch root for short-lived secret workspaces: `default_config_dir()/tmp`
+/// (never the shared system temp dir). Callers pass it to [`create_unique_private_dir`].
+pub fn private_temp_root() -> PathBuf {
+    default_config_dir().join("tmp")
+}
+
+/// Whether `path` is readable/writable by its owner only. Unix: `Some(mode & 0o077 == 0)`;
+/// `None` when the file cannot be inspected or on Windows (ACLs, not mode bits — the profile
+/// directory already keeps it to the user).
+pub fn file_is_private(path: &Path) -> Option<bool> {
+    imp::file_is_private(path)
+}
+
+/// Open a daemon/server log file for appending, privately: the parent directory is created as a
+/// private directory (Unix 0700), the file is created with mode 0600 and an existing file is
+/// corrected to 0600 (logs may carry account e-mails). Windows: plain create/append — the
+/// profile ACLs already keep it to the user.
+pub fn open_private_log_file(path: &Path) -> Result<std::fs::File> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            create_private_dir_all(parent)?;
+        }
+    }
+    imp::open_private_log_file(path)
+}
+
 /// Create a multicall link or launcher shim for `alias_name` pointing to `target_bin` inside `bin_dir`.
 /// `target_bin` must exist. Refuses to replace the target binary itself or to create a self/cyclic
 /// link; an existing symlink that already resolves to `target_bin` is left as it is.
@@ -1044,6 +1259,111 @@ mod tests {
     }
 
     #[test]
+    fn unique_private_dirs_are_fresh_private_and_never_reused() {
+        let parent = unique_test_dir("unique-private").join("tmp");
+        let a = create_unique_private_dir(&parent, "codex-home-").unwrap();
+        let b = create_unique_private_dir(&parent, "codex-home-").unwrap();
+        assert_ne!(a, b);
+        for dir in [&a, &b] {
+            assert!(dir.is_dir());
+            assert_eq!(dir.parent(), Some(parent.as_path()));
+            let name = dir.file_name().unwrap().to_string_lossy().to_string();
+            let hex = name.strip_prefix("codex-home-").expect("prefix kept");
+            assert_eq!(hex.len(), 32, "128 random bits as hex: {name}");
+            assert!(hex.chars().all(|c| c.is_ascii_hexdigit()));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&a), 0o700);
+            assert_eq!(mode(&parent), 0o700);
+        }
+        assert_eq!(private_temp_root(), default_config_dir().join("tmp"));
+        let _ = std::fs::remove_dir_all(parent.parent().unwrap());
+    }
+
+    #[test]
+    fn private_log_file_is_created_private_and_tightens_an_existing_one() {
+        use std::io::Write;
+        let dir = unique_test_dir("private-log").join("logs");
+        let log = dir.join("claude.log");
+        open_private_log_file(&log).unwrap().write_all(b"one\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&log), 0o600);
+            assert_eq!(file_is_private(&log), Some(true));
+            assert_eq!(mode(&dir), 0o700);
+            // An older 0644 log is corrected and appended to, never truncated.
+            std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o644)).unwrap();
+            open_private_log_file(&log).unwrap().write_all(b"two\n").unwrap();
+            assert_eq!(mode(&log), 0o600);
+        }
+        #[cfg(not(unix))]
+        open_private_log_file(&log).unwrap().write_all(b"two\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "one\ntwo\n");
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_is_private_reports_group_or_world_access() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = unique_test_dir("file-private");
+        let f = dir.join("secret.json");
+        std::fs::write(&f, b"{}").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(file_is_private(&f), Some(true));
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(file_is_private(&f), Some(false));
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert_eq!(file_is_private(&f), Some(false));
+        assert_eq!(file_is_private(&dir.join("missing.json")), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_instance_socket_is_placed_privately_and_never_directly_in_shared_tmp() {
+        let tmp = Path::new("/tmp");
+        let runtime = Path::new("/run/user/1000");
+        let cfg = Path::new("/home/u/.config");
+        // XDG runtime dir first; the name carries a hash of the lock dir.
+        let p = plan_single_instance_socket(cfg, "teamproxy-gui", Some(runtime), tmp, 96).unwrap();
+        assert_eq!(p.parent, SocketParent::Runtime);
+        assert_eq!(p.socket.parent(), Some(runtime));
+        let name = p.socket.file_name().unwrap().to_string_lossy().to_string();
+        assert!(name.starts_with("teamproxy-gui-") && name.ends_with(".sock"), "{name}");
+        let other = plan_single_instance_socket(Path::new("/home/v/.config"), "teamproxy-gui", Some(runtime), tmp, 96)
+            .unwrap();
+        assert_ne!(p.socket, other.socket, "different lock dirs never share a socket");
+
+        // No runtime dir: a private dir next to the lock.
+        let p = plan_single_instance_socket(cfg, "teamproxy-gui", None, tmp, 96).unwrap();
+        assert_eq!(p.parent, SocketParent::Private(cfg.join("teamproxy-run")));
+        assert_eq!(p.socket, cfg.join("teamproxy-run").join("teamproxy-gui.sock"));
+
+        // Lock dir too long for sun_path: a short per-user dir under tmp, never tmp itself.
+        let long = PathBuf::from(format!("/home/u/{}", "x".repeat(120)));
+        let p = plan_single_instance_socket(&long, "teamproxy-gui", None, tmp, 96).unwrap();
+        let SocketParent::SharedTemp(parent) = &p.parent else {
+            panic!("expected a shared-temp private dir: {p:?}");
+        };
+        assert_eq!(parent.parent(), Some(tmp));
+        assert!(parent.file_name().unwrap().to_string_lossy().starts_with("tp-"));
+        assert_eq!(p.socket.parent(), Some(parent.as_path()));
+        assert!(p.socket.as_os_str().len() <= 96);
+        // A too-long runtime dir falls through to the next choice.
+        let long_runtime = PathBuf::from(format!("/run/{}", "r".repeat(100)));
+        let p = plan_single_instance_socket(cfg, "teamproxy-gui", Some(&long_runtime), tmp, 96).unwrap();
+        assert!(matches!(p.parent, SocketParent::Private(_)));
+        // Nothing fits: no placement (the caller reports an error instead of binding a cut path).
+        let long_tmp = PathBuf::from(format!("/{}", "t".repeat(100)));
+        assert!(plan_single_instance_socket(&long, "teamproxy-gui", None, &long_tmp, 96).is_none());
+    }
+
+    #[test]
     fn expand_tilde_handles_home() {
         let home = home_dir();
         assert_eq!(expand_tilde("~"), home);
@@ -1262,10 +1582,29 @@ mod tests {
         // Not installed: error, no launchctl call.
         assert!(launchd::plan_service_start("com.teamproxy.claude", false, plist, false).is_err());
         assert_eq!(
-            launchd::plan_service_stop("com.teamproxy.claude", true),
+            launchd::plan_service_stop("com.teamproxy.claude", true, None),
             vec![S::Bootout { label: "com.teamproxy.claude".into() }]
         );
-        assert!(launchd::plan_service_stop("com.teamproxy.claude", false).is_empty());
+        assert!(launchd::plan_service_stop("com.teamproxy.claude", false, None).is_empty());
+    }
+
+    #[test]
+    fn plan_service_stop_waits_for_the_running_process_after_bootout() {
+        use launchd::LaunchctlStep as S;
+        let running = launchd::RunningJob { pid: 4242, exit_timeout: Duration::from_secs(30) };
+        assert_eq!(
+            launchd::plan_service_stop("com.teamproxy.claude", true, Some(running)),
+            vec![
+                S::Bootout { label: "com.teamproxy.claude".into() },
+                S::WaitExit {
+                    label: "com.teamproxy.claude".into(),
+                    pid: 4242,
+                    timeout: Duration::from_secs(30)
+                },
+            ]
+        );
+        // Not loaded: nothing to stop, even with a stale pid.
+        assert!(launchd::plan_service_stop("com.teamproxy.claude", false, Some(running)).is_empty());
     }
 
     #[test]
@@ -1308,29 +1647,31 @@ mod tests {
                 },
             ]
         );
-        // Undo: plists home again; the one that was loaded is bootstrapped again.
-        assert_eq!(
-            retire.undo,
-            vec![
-                S::MovePlist {
-                    label: "com.hyeongsu.teambuild".into(),
-                    from: bak("com.hyeongsu.teambuild"),
-                    to: teambuild_plist.clone().into(),
-                },
-                S::Enable { label: "com.hyeongsu.teambuild".into() },
-                S::Bootstrap { plist: teambuild_plist.clone().into() },
-                S::MovePlist {
-                    label: "com.hyeongsu.teamcursor".into(),
-                    from: bak("com.hyeongsu.teamcursor"),
-                    to: teamcursor_plist.clone().into(),
-                },
-            ]
-        );
+        // Full undo (every step ran), last step first: plists home again; the one that was
+        // loaded is bootstrapped again from its home path.
+        let undo_teamcursor = S::MovePlist {
+            label: "com.hyeongsu.teamcursor".into(),
+            from: bak("com.hyeongsu.teamcursor"),
+            to: teamcursor_plist.clone().into(),
+        };
+        let undo_teambuild_move = S::MovePlist {
+            label: "com.hyeongsu.teambuild".into(),
+            from: bak("com.hyeongsu.teambuild"),
+            to: teambuild_plist.clone().into(),
+        };
+        let undo_teambuild_load = [
+            S::Enable { label: "com.hyeongsu.teambuild".into() },
+            S::Bootstrap { plist: teambuild_plist.clone().into() },
+        ];
+        let mut full = vec![undo_teamcursor.clone(), undo_teambuild_move.clone()];
+        full.extend(undo_teambuild_load.clone());
+        assert_eq!(retire.undo_after(retire.steps.len()), full);
         assert_eq!(retire.retired[0].path, Some(bak("com.hyeongsu.teambuild")));
         assert!(retire.retired.iter().all(|r| !r.loaded && !r.running && r.pid.is_none()));
 
         let own = PathBuf::from(format!("{agents}/com.teamproxy.cursor.plist"));
-        let steps = launchd::plan_service_install(&retire, "com.teamproxy.cursor", &own, "<plist/>".into());
+        let steps =
+            launchd::plan_service_install(&retire, "com.teamproxy.cursor", &own, "<plist/>".into(), None);
         assert_eq!(&steps[..retire.steps.len()], &retire.steps[..], "legacy is retired first");
         assert_eq!(
             &steps[retire.steps.len()..],
@@ -1341,6 +1682,100 @@ mod tests {
                 S::Bootstrap { plist: own },
             ]
         );
+    }
+
+    #[test]
+    fn retire_failure_part_way_undoes_only_the_steps_that_ran() {
+        use launchd::LaunchctlStep as S;
+        let teambuild_plist = PathBuf::from("/a/com.hyeongsu.teambuild.plist");
+        let olds = vec![
+            legacy("com.hyeongsu.teambuild", Some("/a/com.hyeongsu.teambuild.plist"), true, Some(812)),
+            legacy("com.hyeongsu.teamcursor", Some("/a/com.hyeongsu.teamcursor.plist"), false, None),
+        ];
+        let retire =
+            launchd::plan_retire_legacy(&olds, Path::new("/bak"), 7, |_| Duration::from_secs(20), |_| false);
+        assert_eq!(retire.steps.len(), retire.step_undo.len());
+        // steps: [Bootout teambuild, WaitExit teambuild, MovePlist teambuild, MovePlist teamcursor]
+        // Bootout failed: nothing ran, nothing to undo.
+        assert!(retire.undo_after(0).is_empty());
+        // WaitExit failed (process still alive): only the bootout ran → bootstrap it back from home.
+        assert_eq!(
+            retire.undo_after(1),
+            vec![
+                S::Enable { label: "com.hyeongsu.teambuild".into() },
+                S::Bootstrap { plist: teambuild_plist.clone() },
+            ]
+        );
+        // teamcursor's move failed: teambuild's plist comes home first, then its job is reloaded;
+        // teamcursor (never moved) is not touched.
+        let undo = retire.undo_after(3);
+        assert_eq!(
+            undo,
+            vec![
+                S::MovePlist {
+                    label: "com.hyeongsu.teambuild".into(),
+                    from: PathBuf::from("/bak/com.hyeongsu.teambuild.plist.teamproxy-legacy-bak-7"),
+                    to: teambuild_plist.clone(),
+                },
+                S::Enable { label: "com.hyeongsu.teambuild".into() },
+                S::Bootstrap { plist: teambuild_plist },
+            ]
+        );
+        assert!(!launchd::step_labels(&undo).contains(&"com.hyeongsu.teamcursor".to_string()));
+        // Out-of-range counts are clamped.
+        assert_eq!(retire.undo_after(99), retire.undo_after(retire.steps.len()));
+        // A loaded legacy job without a plist on disk cannot be bootstrapped back.
+        let no_plist = launchd::plan_retire_legacy(
+            &[legacy("com.hyeongsu.teamgrok", None, true, None)],
+            Path::new("/bak"),
+            7,
+            |_| Duration::from_secs(20),
+            |_| false,
+        );
+        assert_eq!(no_plist.steps, vec![S::Bootout { label: "com.hyeongsu.teamgrok".into() }]);
+        assert!(no_plist.undo_after(1).is_empty());
+    }
+
+    #[test]
+    fn install_waits_for_own_old_process_and_rollback_removes_own_job_before_restoring_legacy() {
+        use launchd::LaunchctlStep as S;
+        let olds = vec![legacy(
+            "com.hyeongsu.teamclaude",
+            Some("/a/com.hyeongsu.teamclaude.plist"),
+            true,
+            Some(77),
+        )];
+        let retire =
+            launchd::plan_retire_legacy(&olds, Path::new("/bak"), 9, |_| Duration::from_secs(20), |_| false);
+        let own = PathBuf::from("/a/com.teamproxy.claude.plist");
+        let running = launchd::RunningJob { pid: 500, exit_timeout: Duration::from_secs(5) };
+        let steps =
+            launchd::plan_service_install(&retire, "com.teamproxy.claude", &own, "<p/>".into(), Some(running));
+        assert_eq!(
+            &steps[retire.steps.len()..],
+            &[
+                S::WritePlist { path: own.clone(), contents: "<p/>".into() },
+                S::Bootout { label: "com.teamproxy.claude".into() },
+                S::WaitExit {
+                    label: "com.teamproxy.claude".into(),
+                    pid: 500,
+                    timeout: Duration::from_secs(5)
+                },
+                S::Enable { label: "com.teamproxy.claude".into() },
+                S::Bootstrap { plist: own.clone() },
+            ]
+        );
+        let rollback = launchd::plan_install_rollback(&retire, "com.teamproxy.claude", &own);
+        assert_eq!(
+            &rollback[..2],
+            &[
+                S::Bootout { label: "com.teamproxy.claude".into() },
+                S::RemovePlist { path: own },
+            ],
+            "our half-installed job goes first, so it never loads next to the restored legacy agent"
+        );
+        assert_eq!(&rollback[2..], &retire.undo_after(retire.steps.len())[..]);
+        assert!(matches!(rollback.last(), Some(S::Bootstrap { .. })));
     }
 
     #[test]
@@ -1367,25 +1802,73 @@ mod tests {
     }
 
     #[test]
-    fn plan_restart_legacy_kickstarts_loaded_and_bootstraps_stopped_ones() {
+    fn plan_restart_legacy_restarts_exactly_one_agent_per_pool() {
         use launchd::LaunchctlStep as S;
+        let wait = |_: &LegacyService| Duration::from_secs(20);
+        let build_plist = "/a/com.hyeongsu.teambuild.plist";
+        let cursor_plist = "/a/com.hyeongsu.teamcursor.plist";
+
+        // Running one wins; the other loaded agent is only booted out (and waited for) first.
         let olds = vec![
-            legacy("com.hyeongsu.teambuild", Some("/a/com.hyeongsu.teambuild.plist"), true, Some(5)),
-            legacy("com.hyeongsu.teamcursor", Some("/a/com.hyeongsu.teamcursor.plist"), false, None),
-            // Loaded without a plist on disk still restarts in place.
-            legacy("com.hyeongsu.teamgrok", None, true, None),
+            legacy("com.hyeongsu.teambuild", Some(build_plist), true, None),
+            legacy("com.hyeongsu.teamcursor", Some(cursor_plist), true, Some(5)),
         ];
         assert_eq!(
-            launchd::plan_restart_legacy(&olds),
+            launchd::plan_restart_legacy(&olds, wait),
             vec![
-                S::Kickstart { label: "com.hyeongsu.teambuild".into(), restart: true },
-                S::Enable { label: "com.hyeongsu.teamcursor".into() },
-                S::Bootstrap { plist: "/a/com.hyeongsu.teamcursor.plist".into() },
-                S::Kickstart { label: "com.hyeongsu.teamcursor".into(), restart: false },
-                S::Kickstart { label: "com.hyeongsu.teamgrok".into(), restart: true },
+                S::Bootout { label: "com.hyeongsu.teambuild".into() },
+                S::Kickstart { label: "com.hyeongsu.teamcursor".into(), restart: true },
             ]
         );
-        assert!(launchd::plan_restart_legacy(&[legacy("x", None, false, None)]).is_empty());
+
+        // Two running (one crash-looping): the first running one is kept, the other is booted out
+        // and waited for before the kickstart.
+        let both = vec![
+            legacy("com.hyeongsu.teambuild", Some(build_plist), true, Some(4)),
+            legacy("com.hyeongsu.teamcursor", Some(cursor_plist), true, Some(5)),
+        ];
+        assert_eq!(
+            launchd::plan_restart_legacy(&both, wait),
+            vec![
+                S::Bootout { label: "com.hyeongsu.teamcursor".into() },
+                S::WaitExit {
+                    label: "com.hyeongsu.teamcursor".into(),
+                    pid: 5,
+                    timeout: Duration::from_secs(20)
+                },
+                S::Kickstart { label: "com.hyeongsu.teambuild".into(), restart: true },
+            ]
+        );
+
+        // Nothing running: a loaded agent beats one that only has a plist; the unloaded plist is
+        // never enabled or bootstrapped.
+        let loaded_vs_plist = vec![
+            legacy("com.hyeongsu.teambuild", Some(build_plist), false, None),
+            legacy("com.hyeongsu.teamcursor", None, true, None),
+        ];
+        assert_eq!(
+            launchd::plan_restart_legacy(&loaded_vs_plist, wait),
+            vec![S::Kickstart { label: "com.hyeongsu.teamcursor".into(), restart: true }]
+        );
+
+        // Nothing loaded: only the first plist is bootstrapped (no `enable`: a disabled agent stays
+        // disabled) and kickstarted.
+        let stopped = vec![
+            legacy("com.hyeongsu.teambuild", Some(build_plist), false, None),
+            legacy("com.hyeongsu.teamcursor", Some(cursor_plist), false, None),
+        ];
+        let steps = launchd::plan_restart_legacy(&stopped, wait);
+        assert_eq!(
+            steps,
+            vec![
+                S::Bootstrap { plist: build_plist.into() },
+                S::Kickstart { label: "com.hyeongsu.teambuild".into(), restart: false },
+            ]
+        );
+        assert!(!steps.iter().any(|s| matches!(s, S::Enable { .. })));
+
+        assert!(launchd::plan_restart_legacy(&[legacy("x", None, false, None)], wait).is_empty());
+        assert!(launchd::plan_restart_legacy(&[], wait).is_empty());
     }
 
     #[test]

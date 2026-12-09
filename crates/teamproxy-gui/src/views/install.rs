@@ -92,6 +92,18 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
         let mut name_col = column![
             text(pool_display_label(ps.pool)).size(13).color(p.text),
             text(&ps.service_label).size(11).color(p.text_dim),
+            row![
+                text(format!("서버 로그: {}", ps.log_path)).size(11).color(p.text_dim),
+                button(text("로그 경로 복사").size(11))
+                    .padding([2, 8])
+                    .style(theme::btn_secondary(mode))
+                    .on_press(Message::CopyText(
+                        ps.log_path.clone(),
+                        format!("{} 서버 로그 경로를", pool_display_label(ps.pool)),
+                    )),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
         ]
         .spacing(2);
         // Legacy `com.hyeongsu.team*` services serve the same port as the new service; install

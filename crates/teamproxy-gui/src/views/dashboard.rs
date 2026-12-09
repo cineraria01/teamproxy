@@ -1,7 +1,7 @@
 //! Main Dashboard view: server control toolbar, summary cards, and ordered account cards with quota gauges.
 
-use crate::backend::{pool_display_label, AccountCardVm, GaugeVm};
-use crate::state::{AppState, Message};
+use crate::backend::{pool_display_label, subscription_end_badge, AccountCardVm, GaugeVm};
+use crate::state::{shows_inline_reauth, shows_remove_button, AppState, Message};
 use crate::theme::{self, AppThemeMode};
 use iced::widget::{button, column, container, progress_bar, row, space, text};
 use iced::{Alignment, Color, Element, Length};
@@ -144,6 +144,15 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
         .spacing(10)
         .align_y(Alignment::Center),
         text(subtitle_text).size(11).color(p.text_dim),
+        row![
+            text(format!("서버 로그: {}", d.log_path)).size(11).color(p.text_dim),
+            button(text("로그 경로 복사").size(11))
+                .padding([3, 8])
+                .style(theme::btn_secondary(mode))
+                .on_press(Message::CopyText(d.log_path.clone(), "서버 로그 경로를".to_string())),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
         row![
             server_btns,
             space::horizontal(),
@@ -318,7 +327,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
             );
         } else {
             for acct in &usable_accounts {
-                list = list.push(account_card(mode, acct, d.running, busy, is_remote_client));
+                list = list.push(account_card(mode, acct, d.running, busy, is_remote_client, d.last_updated_ms));
             }
         }
         if !unusable_accounts.is_empty() {
@@ -340,7 +349,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
             .padding([10, 0]);
             list = list.push(unavail_header);
             for acct in &unusable_accounts {
-                list = list.push(account_card(mode, acct, d.running, busy, is_remote_client));
+                list = list.push(account_card(mode, acct, d.running, busy, is_remote_client, d.last_updated_ms));
             }
         }
         list.into()
@@ -358,6 +367,7 @@ fn account_card<'a>(
     server_running: bool,
     busy: bool,
     is_remote_client: bool,
+    now: i64,
 ) -> Element<'a, Message> {
     let p = theme::palette(mode);
 
@@ -419,6 +429,20 @@ fn account_card<'a>(
     }
     meta_row = meta_row.push(space::horizontal());
 
+    if let Some(ref end) = acct.subscription_end {
+        meta_row = meta_row.push(
+            container(text(subscription_end_badge(end, now)).size(11).color(p.warning))
+                .padding([3, 8])
+                .style(theme::badge_style(p.warning_soft, p.warning)),
+        );
+    }
+    if acct.quota_stale {
+        meta_row = meta_row.push(
+            container(text("사용량 오래됨").size(11).color(p.text_muted))
+                .padding([3, 8])
+                .style(theme::badge_style(p.card_elevated, p.text_muted)),
+        );
+    }
     if let Some(credits) = acct.reset_credits {
         meta_row = meta_row.push(
             container(text(format!("리셋 크레딧 {credits}")).size(11).color(p.accent))
@@ -505,25 +529,43 @@ fn account_card<'a>(
         );
     }
 
-    actions = actions.push(
-        button(text("제거").size(12))
-            .padding([5, 10])
-            .style(theme::btn_danger(mode))
-            .on_press_maybe(
-                (!busy).then(|| Message::RequestRemoveAccount(acct.n, acct.name.clone())),
-            ),
-    );
+    // A remote-client pool's accounts live in the remote config: removing one here would only
+    // touch the local file (the server would reject or ignore it).
+    if shows_remove_button(is_remote_client) {
+        actions = actions.push(
+            button(text("제거").size(12))
+                .padding([5, 10])
+                .style(theme::btn_danger(mode))
+                .on_press_maybe(
+                    (!busy).then(|| Message::RequestRemoveAccount(acct.n, acct.name.clone())),
+                ),
+        );
+    }
 
     let mut body = column![meta_row].spacing(12);
     if !acct.gauges.is_empty() {
         body = body.push(gauges_row);
     }
     if let Some(ref err) = acct.error_message {
+        let mut banner = row![text(format!("오류: {err}"))
+            .size(12)
+            .color(p.danger)
+            .width(Length::Fill)]
+        .spacing(10)
+        .align_y(Alignment::Center);
+        if shows_inline_reauth(is_remote_client, acct) {
+            banner = banner.push(
+                button(text("지금 재인증").size(12))
+                    .padding([5, 12])
+                    .style(theme::btn_danger(mode))
+                    .on_press_maybe((!busy).then(|| Message::OpenReauthModal(acct.name.clone()))),
+            );
+        }
         body = body.push(
-            container(text(format!("오류: {err}")).size(12).color(p.danger))
+            container(banner)
                 .width(Length::Fill)
-                .padding([6, 10])
-                .style(theme::badge_style(p.danger_soft, p.danger)),
+                .padding([8, 12])
+                .style(theme::alert_box_style(p.danger_soft, p.danger)),
         );
     }
     body = body.push(actions);

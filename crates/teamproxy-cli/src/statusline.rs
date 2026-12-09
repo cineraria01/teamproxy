@@ -51,12 +51,21 @@ pub fn display_account_name(value: &str) -> String {
 /// are never split; when the cut drops text after a style was opened, a reset (`ESC[0m`) is
 /// appended so the colour cannot bleed into the next line.
 pub fn truncate_ansi_visible(s: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
     let mut out = String::with_capacity(s.len().min(width.saturating_mul(4).saturating_add(8)));
     let mut visible = 0usize;
     let mut saw_escape = false;
     let mut truncated = false;
     let mut chars = s.chars().peekable();
     while let Some(ch) = chars.next() {
+        // At the boundary, stop before copying anything more — a style opened past the last
+        // visible column would only be closed again by the reset below.
+        if visible >= width {
+            truncated = true;
+            break;
+        }
         if ch == '\x1b' && chars.peek() == Some(&'[') {
             // Copy the whole CSI sequence: ESC '[' params… final byte (0x40..=0x7E).
             out.push(ch);
@@ -69,10 +78,6 @@ pub fn truncate_ansi_visible(s: &str, width: usize) -> String {
             }
             saw_escape = true;
             continue;
-        }
-        if visible >= width {
-            truncated = true;
-            break;
         }
         out.push(ch);
         visible += 1;
@@ -509,7 +514,9 @@ pub fn render_pool_table(data: &Value, pool: PoolKind, width: usize, color: bool
                 if !drop_5h {
                     let sws = q.get("sessionWindowStated").and_then(|v| v.as_bool());
                     if sws == Some(false) {
-                        line.push_str(&format!(" 5h {}", center("none", bar_w + 2)));
+                        // Same visible width as a bar: coloured bars have no brackets.
+                        let cell_w = if color { bar_w } else { bar_w + 2 };
+                        line.push_str(&format!(" 5h {}", center("none", cell_w)));
                     } else {
                         line.push_str(&format!(
                             " 5h {}",
@@ -644,7 +651,9 @@ pub fn fit_pool(
     }
     if idx < cells.len() && lines.len() > 1 {
         let mut left = cells.len() - idx;
-        let last = lines.last_mut().unwrap();
+        let Some(last) = lines.last_mut() else {
+            return lines;
+        };
         let mut parts: Vec<String> = last.split(" | ").map(str::to_string).collect();
         while parts.len() > 1 && format!("{} +{left}", parts.join(" | ")).chars().count() > width {
             parts.pop();
@@ -877,12 +886,13 @@ pub async fn run_mcp_statusline_server(config_path: &Path, width: usize) {
         loop {
             tick.tick().await;
             let latest = fetch_local_pool_status(&bg_path).await;
-            *bg_cache.write().unwrap() = latest;
+            // A poisoned lock still holds a usable snapshot: keep serving it.
+            *bg_cache.write().unwrap_or_else(|e| e.into_inner()) = latest;
         }
     });
 
     // Seed immediately before entering stdin loop.
-    *cache.write().unwrap() = fetch_local_pool_status(config_path).await;
+    *cache.write().unwrap_or_else(|e| e.into_inner()) = fetch_local_pool_status(config_path).await;
 
     // Blocking stdin reads run on the blocking pool so the async poller keeps refreshing.
     let loop_cache = cache.clone();
@@ -891,7 +901,7 @@ pub async fn run_mcp_statusline_server(config_path: &Path, width: usize) {
         let mut stdout = io::stdout();
         for line_res in stdin.lock().lines() {
             let Ok(line) = line_res else { break };
-            let snapshot = loop_cache.read().unwrap().clone();
+            let snapshot = loop_cache.read().unwrap_or_else(|e| e.into_inner()).clone();
             if let Some(reply) = handle_mcp_line(&line, width, snapshot.as_ref()) {
                 let _ = writeln!(stdout, "{reply}");
                 let _ = stdout.flush();
@@ -1012,6 +1022,41 @@ mod tests {
         assert_eq!(truncate_ansi_visible("hello world", 5), "hello");
         // A huge width never overflows the capacity estimate.
         assert_eq!(truncate_ansi_visible(colored, usize::MAX), colored);
+    }
+
+    #[test]
+    fn truncate_ansi_visible_zero_width_and_no_style_past_the_boundary() {
+        let colored = "\x1b[42;97mabcdef\x1b[0m\x1b[100;37mghij\x1b[0m";
+        assert_eq!(truncate_ansi_visible(colored, 0), "");
+        assert_eq!(truncate_ansi_visible("abc", 0), "");
+        // Cut exactly at the end of the first span: the next span's style is never opened.
+        let cut = truncate_ansi_visible(colored, 6);
+        assert_eq!(cut, "\x1b[42;97mabcdef\x1b[0m");
+        assert!(!cut.contains("100;37"), "{cut:?}");
+    }
+
+    #[test]
+    fn ultra_none_cell_is_as_wide_as_a_bar_with_and_without_color() {
+        let now = 1_700_000_000_000i64;
+        // One Ultra account (no 5h window) next to a normal one keeps the 5h column.
+        let status = json!({
+            "switchThreshold": 0.99,
+            "accounts": [
+                { "name": "ultra", "planType": "max", "enabled": true, "status": "active", "usable": true,
+                  "inflight": 0, "order": 1,
+                  "quota": { "unified5h": null, "unified7d": 0.5, "sessionWindowStated": false } },
+                { "name": "normal", "planType": "max", "enabled": true, "status": "active", "usable": true,
+                  "inflight": 0, "order": 2,
+                  "quota": { "unified5h": 0.25, "unified7d": 0.5 } }
+            ]
+        });
+        for color in [false, true] {
+            let rows = render_pool_table(&status, PoolKind::Anthropic, 120, color, now);
+            let ultra = rows.iter().find(|r| r.contains("ultra")).unwrap();
+            let normal = rows.iter().find(|r| r.contains("normal")).unwrap();
+            assert!(ultra.contains("none"), "{ultra:?}");
+            assert_eq!(visible_len(ultra), visible_len(normal), "color={color}: {ultra:?} vs {normal:?}");
+        }
     }
 
     #[test]

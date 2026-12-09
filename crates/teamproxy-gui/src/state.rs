@@ -9,8 +9,9 @@ use crate::tray::{self, SystemTrayHandle, TrayCommand};
 use iced::task::Handle as TaskHandle;
 use iced::{window, Task};
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::{Arc, Mutex};
-use teamproxy_core::config::{now_ms, PoolKind};
+use teamproxy_core::config::{now_ms, redact_log_line, PoolKind};
 use teamproxy_core::providers::gateway::GatewayPreset;
 use teamproxy_platform::open_browser;
 use tokio::sync::oneshot;
@@ -228,15 +229,23 @@ pub enum Message {
     SharedByokPasswordChanged(String),
     SubmitSharedByokAuth,
     ClearSharedByokAuth,
+    /// This computer's shared BYOK switch (`teamproxy-byok.json` `enabled`).
+    ToggleSharedByokEnabled(bool),
     SharedByokActionFinished(String, Result<SharedByokViewState, String>),
 
     // Remote controls
     ToggleRemoteEnabled(bool),
     RequestRemoteRotateToken,
     ToggleShowRemoteToken,
+    RemoteAllowLoginChanged(String),
+    SubmitRemoteAllowLogin,
+    RemoveRemoteAllowLogin(String),
     RemoteClientUrlChanged(String),
     RemoteClientTokenChanged(String),
     SubmitRemoteClientConnect,
+    /// Result of [`Message::SubmitRemoteClientConnect`]: only a successful connect clears the
+    /// typed token.
+    RemoteClientConnectFinished(Result<String, String>),
     DisconnectRemoteClient,
 
     // Install / CLI controls
@@ -245,6 +254,8 @@ pub enum Message {
     RequestUninstall(bool),
 
     // Modals, clipboard, browser, toasts
+    /// `Esc`: close the topmost modal (confirm dialog first, then the add-account modal).
+    EscapePressed,
     ConfirmModalProceed,
     ConfirmModalCancel,
     CopyText(String, String),
@@ -282,6 +293,8 @@ pub struct AppState {
     pub shared_auth_user_dirty: bool,
     pub shared_auth_pass_input: String,
     pub show_remote_token: bool,
+    /// Tailscale login being typed for the remote-sharing allow list.
+    pub remote_allow_login_input: String,
     pub remote_client_url_input: String,
     pub remote_client_token_input: String,
     pub install_with_service: bool,
@@ -340,6 +353,7 @@ impl AppState {
             shared_auth_user_dirty: false,
             shared_auth_pass_input: String::new(),
             show_remote_token: false,
+            remote_allow_login_input: String::new(),
             remote_client_url_input: String::new(),
             remote_client_token_input: String::new(),
             install_with_service: true,
@@ -394,12 +408,45 @@ impl AppState {
         (state, Task::batch(tasks))
     }
 
+    /// Show a toast. Error text often embeds provider/CLI output, so it is passed through the
+    /// shared secret redaction first (tokens, keys, credential fields never reach the screen).
     pub fn push_toast(&mut self, message: impl Into<String>, is_error: bool) {
+        let message = message.into();
         self.toast = Some(Toast {
-            message: message.into(),
+            message: if is_error { redact_log_line(&message) } else { message },
             is_error,
             created_at_ms: now_ms(),
         });
+    }
+
+    /// Run an add-account submission (import / API key / gateway) as an abortable task owned by
+    /// the modal: closing or replacing the modal aborts it, like a browser login.
+    fn run_modal_submission<F>(&mut self, seq: u64, fut: F) -> Task<Message>
+    where
+        F: Future<Output = Result<String, String>> + Send + 'static,
+    {
+        self.cancel_active_login();
+        let (task, handle) = Task::perform(fut, move |res| {
+            Message::LoginEvent(seq, LoginStreamEvent::Finished(res))
+        })
+        .abortable();
+        self.active_login_handle = Some(handle);
+        task
+    }
+
+    /// Refresh everything an action may have changed (selected pool fast, all pools, and the
+    /// install status when that tab is shown).
+    fn refresh_after_action(&mut self) -> Task<Message> {
+        let fast_task = self.fast_snapshot_task();
+        let full_task = self.full_snapshot_task();
+        if self.nav_tab == NavTab::Install {
+            let install_task = Task::perform(backend::fetch_install_status(), |inst| {
+                Message::InstallStatusLoaded(Box::new(inst))
+            });
+            Task::batch([fast_task, full_task, install_task])
+        } else {
+            Task::batch([fast_task, full_task])
+        }
     }
 
     /// Next snapshot fetch id (shared by fast and full fetches so their results are comparable).
@@ -788,9 +835,9 @@ impl AppState {
                 let url = modal.gateway_url.clone();
                 let model = modal.gateway_model.clone();
                 self.set_modal_busy("게이트웨이 키 추가 중...");
-                Task::perform(
+                self.run_modal_submission(
+                    seq,
                     backend::add_gateway_account(preset, name, api_key, url, model),
-                    move |res| Message::LoginEvent(seq, LoginStreamEvent::Finished(res)),
                 )
             }
             Message::TickRefresh => {
@@ -823,6 +870,7 @@ impl AppState {
                     // Remote URL/token typed for one pool must never be submitted for another.
                     self.remote_client_url_input.clear();
                     self.remote_client_token_input.clear();
+                    self.remote_allow_login_input.clear();
                     // Never wipe to an empty screen: show cached snapshot (0ms) or instant offline preview.
                     self.detail = self
                         .detail_cache
@@ -1079,9 +1127,9 @@ impl AppState {
                 let file = Some(modal.import_file.clone());
                 let reauth_target = modal.reauth_target();
                 self.set_modal_busy("기존 CLI 로그인 가져오는 중...");
-                Task::perform(
+                self.run_modal_submission(
+                    seq,
                     backend::import_existing_cli_account(pool, name, file, reauth_target),
-                    move |res| Message::LoginEvent(seq, LoginStreamEvent::Finished(res)),
                 )
             }
             Message::SubmitApiKeyAccount => {
@@ -1097,10 +1145,7 @@ impl AppState {
                 let name = modal.account_name.clone();
                 let api_key = modal.api_key.clone();
                 self.set_modal_busy("API 키 계정 추가 중...");
-                Task::perform(
-                    backend::add_api_key_account(pool, name, api_key),
-                    move |res| Message::LoginEvent(seq, LoginStreamEvent::Finished(res)),
-                )
+                self.run_modal_submission(seq, backend::add_api_key_account(pool, name, api_key))
             }
             Message::ByokEnableAuto => {
                 let pool = self.selected_pool;
@@ -1201,10 +1246,26 @@ impl AppState {
                     )
                 })
             }
+            Message::ToggleSharedByokEnabled(enabled) => {
+                self.busy_action = Some(if enabled {
+                    "이 컴퓨터 공용 BYOK 켜는 중...".to_string()
+                } else {
+                    "이 컴퓨터 공용 BYOK 끄는 중...".to_string()
+                });
+                let ok_msg = if enabled {
+                    "이 컴퓨터 공용 BYOK를 켰습니다 (개별 설정이 없는 풀에 즉시 반영)."
+                } else {
+                    "이 컴퓨터 공용 BYOK를 껐습니다 (개별로 켠 풀은 그대로 유지)."
+                };
+                Task::perform(backend::shared_byok_set_enabled(enabled), move |res| {
+                    Message::SharedByokActionFinished(ok_msg.to_string(), res)
+                })
+            }
             Message::SharedByokActionFinished(ok_msg, res) => {
                 self.busy_action = None;
                 match res {
                     Ok(shared) => {
+                        let auth_was_set = self.shared_byok.basic_auth_enabled;
                         self.shared_byok = shared;
                         // Snapshots issued before this action carry the old shared config.
                         self.shared_byok_seq = self.selected_seq;
@@ -1212,7 +1273,9 @@ impl AppState {
                         if self.shared_byok.basic_auth_enabled {
                             self.shared_auth_user_input = self.shared_byok.username.clone();
                             self.shared_auth_user_dirty = false;
-                        } else if !ok_msg.contains("재발급") {
+                        } else if auth_was_set {
+                            // Basic Auth was just cleared; a key rotation or the ON/OFF switch
+                            // leaves a username being typed alone.
                             self.shared_auth_user_input.clear();
                             self.shared_auth_user_dirty = false;
                         }
@@ -1246,6 +1309,34 @@ impl AppState {
                 self.show_remote_token = !self.show_remote_token;
                 Task::none()
             }
+            Message::RemoteAllowLoginChanged(val) => {
+                self.remote_allow_login_input = val;
+                Task::none()
+            }
+            Message::SubmitRemoteAllowLogin => {
+                let login = match backend::normalize_allow_login(&self.remote_allow_login_input) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        self.push_toast(e, true);
+                        return Task::none();
+                    }
+                };
+                let pool = self.selected_pool;
+                self.remote_allow_login_input.clear();
+                self.busy_action = Some(format!("허용 로그인 {login} 추가 중..."));
+                Task::perform(
+                    backend::remote_add_allow_login(pool, login),
+                    Message::ActionFinished,
+                )
+            }
+            Message::RemoveRemoteAllowLogin(login) => {
+                let pool = self.selected_pool;
+                self.busy_action = Some(format!("허용 로그인 {login} 삭제 중..."));
+                Task::perform(
+                    backend::remote_remove_allow_login(pool, login),
+                    Message::ActionFinished,
+                )
+            }
             Message::RemoteClientUrlChanged(val) => {
                 self.remote_client_url_input = val;
                 Task::none()
@@ -1261,8 +1352,15 @@ impl AppState {
                 self.busy_action = Some("원격 풀 연결 확인 중...".to_string());
                 Task::perform(
                     backend::remote_connect_client(pool, url, token),
-                    Message::ActionFinished,
+                    Message::RemoteClientConnectFinished,
                 )
+            }
+            Message::RemoteClientConnectFinished(res) => {
+                // A failed connect keeps the typed token so the user can fix the URL and retry.
+                if res.is_ok() {
+                    self.remote_client_token_input.clear();
+                }
+                self.update(Message::ActionFinished(res))
             }
             Message::DisconnectRemoteClient => {
                 let pool = self.selected_pool;
@@ -1290,6 +1388,14 @@ impl AppState {
             }
             Message::ConfirmModalCancel => {
                 self.confirm_modal = None;
+                Task::none()
+            }
+            Message::EscapePressed => {
+                if self.confirm_modal.is_some() {
+                    self.confirm_modal = None;
+                } else if self.add_modal.is_some() {
+                    self.close_add_modal();
+                }
                 Task::none()
             }
             Message::ConfirmModalProceed => {
@@ -1344,26 +1450,14 @@ impl AppState {
                 Task::none()
             }
             Message::ActionFinished(res) => {
+                // The busy indicator is cleared, so no modal owns it any more.
                 self.busy_action = None;
+                self.modal_busy_owned = false;
                 match res {
-                    Ok(msg) => {
-                        self.remote_client_token_input.clear();
-                        self.push_toast(msg, false);
-                    }
-                    Err(err) => {
-                        self.push_toast(err, true);
-                    }
+                    Ok(msg) => self.push_toast(msg, false),
+                    Err(err) => self.push_toast(err, true),
                 }
-                let fast_task = self.fast_snapshot_task();
-                let full_task = self.full_snapshot_task();
-                if self.nav_tab == NavTab::Install {
-                    let install_task = Task::perform(backend::fetch_install_status(), |inst| {
-                        Message::InstallStatusLoaded(Box::new(inst))
-                    });
-                    Task::batch([fast_task, full_task, install_task])
-                } else {
-                    Task::batch([fast_task, full_task])
-                }
+                self.refresh_after_action()
             }
             Message::DismissToast => {
                 self.toast = None;
@@ -1405,6 +1499,17 @@ pub fn compute_move_priority(
 /// exists to restore it; otherwise the app would keep running with no way back to the window.
 pub fn window_can_hide(tray_available: bool) -> bool {
     tray_available
+}
+
+/// The error banner offers one-click "지금 재인증" when a re-login fixes the account's error and
+/// the credential lives on this computer (a remote-client pool's accounts are on the remote).
+pub fn shows_inline_reauth(is_remote_client: bool, acct: &AccountCardVm) -> bool {
+    !is_remote_client && acct.needs_reauth && acct.can_reauth
+}
+
+/// Removing an account writes the local config, which a remote-client pool does not own.
+pub fn shows_remove_button(is_remote_client: bool) -> bool {
+    !is_remote_client
 }
 
 /// Whether a Gateway account name is an auto-suggestion (`<preset>-<n>`, legacy `gateway-<n>`,
@@ -1457,6 +1562,9 @@ mod tests {
             is_manual: false,
             active_requests: 0,
             error_message: None,
+            needs_reauth: false,
+            quota_stale: false,
+            subscription_end: None,
             gauges: vec![GaugeVm {
                 label: "5시간(Ses)".to_string(),
                 percent: Some(35.0),
@@ -1499,6 +1607,7 @@ mod tests {
                 local_running: true,
                 pid: Some(4242),
                 config_path: "/tmp/teamclaude.json".to_string(),
+                log_path: "/tmp/logs/claude.log".to_string(),
                 active_account: Some("claude-1".to_string()),
                 manual_account: None,
                 usable: 3,
@@ -2149,5 +2258,130 @@ mod tests {
         assert!(st.busy_action.is_none());
         let _ = st.update(Message::MovePriorityUp(3, "five".to_string()));
         assert!(st.busy_action.is_some());
+    }
+
+    #[test]
+    fn inline_reauth_only_for_reauth_fixable_local_accounts() {
+        let mut acct = sample_account(1, "a", None, Some(1));
+        acct.error_message = Some("인증이 취소되었습니다 (auth-revoked)".to_string());
+        acct.needs_reauth = true;
+        assert!(shows_inline_reauth(false, &acct));
+        // A remote-client pool's credential is not on this computer.
+        assert!(!shows_inline_reauth(true, &acct));
+        // A re-login does not fix it (e.g. subscription ended).
+        acct.needs_reauth = false;
+        assert!(!shows_inline_reauth(false, &acct));
+        // API-key accounts have no OAuth credential to replace.
+        acct.needs_reauth = true;
+        acct.can_reauth = false;
+        assert!(!shows_inline_reauth(false, &acct));
+
+        assert!(shows_remove_button(false));
+        assert!(!shows_remove_button(true));
+
+        // The inline button opens the identity-bound reauth modal for that account.
+        let mut st = AppState::initial();
+        st.apply_snapshot(1, sample_snapshot(PoolKind::Anthropic));
+        let _ = st.update(Message::OpenReauthModal("claude-1".to_string()));
+        assert_eq!(st.add_modal.as_ref().and_then(|m| m.reauth_target()).as_deref(), Some("claude-1"));
+    }
+
+    #[test]
+    fn error_toasts_are_redacted_and_only_a_successful_connect_clears_the_token() {
+        let mut st = AppState::initial();
+        st.push_toast("로그인 실패: access_token=sk-ant-oat01-SECRETSECRETSECRET1234", true);
+        let msg = &st.toast.as_ref().unwrap().message;
+        assert!(!msg.contains("SECRETSECRET"), "{msg}");
+        assert!(msg.contains("[redacted]"), "{msg}");
+        // Success messages are shown as written.
+        st.push_toast("계정 \"a\"을 추가했습니다.", false);
+        assert_eq!(st.toast.as_ref().unwrap().message, "계정 \"a\"을 추가했습니다.");
+
+        // Some other action finishing never wipes a token being typed.
+        let _ = st.update(Message::RemoteClientTokenChanged("tok-typed".to_string()));
+        let _ = st.update(Message::ActionFinished(Ok("다른 작업 완료".to_string())));
+        assert_eq!(st.remote_client_token_input, "tok-typed");
+        // A failed connect keeps it for a retry; a successful one clears it.
+        let _ = st.update(Message::RemoteClientConnectFinished(Err("연결 실패".to_string())));
+        assert_eq!(st.remote_client_token_input, "tok-typed");
+        assert!(st.busy_action.is_none());
+        let _ = st.update(Message::RemoteClientConnectFinished(Ok("연결됨".to_string())));
+        assert!(st.remote_client_token_input.is_empty());
+
+        // ActionFinished clears the busy indicator and with it any modal ownership.
+        st.busy_action = Some("x".to_string());
+        st.modal_busy_owned = true;
+        let _ = st.update(Message::ActionFinished(Err("실패".to_string())));
+        assert!(st.busy_action.is_none());
+        assert!(!st.modal_busy_owned);
+    }
+
+    #[test]
+    fn modal_submissions_are_abortable_and_escape_closes_the_top_modal() {
+        let mut st = AppState::initial();
+        st.apply_snapshot(1, sample_snapshot(PoolKind::Anthropic));
+        let _ = st.update(Message::OpenAddAccountModal);
+        let _ = st.update(Message::SetAddAccountTab(AddAccountTab::Import));
+        let _ = st.update(Message::SubmitImportAccount);
+        assert!(st.active_login_handle.is_some(), "import submission must be abortable");
+        assert!(st.modal_busy_owned);
+        let _ = st.update(Message::SetAddAccountTab(AddAccountTab::ApiKey));
+        let _ = st.update(Message::AddModalApiKeyChanged("sk-ant-api".to_string()));
+        let _ = st.update(Message::SubmitApiKeyAccount);
+        assert!(st.active_login_handle.is_some(), "API-key submission must be abortable");
+
+        // Esc closes the confirm dialog first, the add-account modal next (aborting its task).
+        st.confirm_modal = Some(ConfirmAction::RotateSharedByokKey);
+        let _ = st.update(Message::EscapePressed);
+        assert!(st.confirm_modal.is_none());
+        assert!(st.add_modal.is_some());
+        let _ = st.update(Message::EscapePressed);
+        assert!(st.add_modal.is_none());
+        assert!(st.active_login_handle.is_none());
+        assert!(st.busy_action.is_none() && !st.modal_busy_owned);
+        // Nothing open: a no-op.
+        let _ = st.update(Message::EscapePressed);
+
+        // Gateway submission too.
+        st.selected_pool = PoolKind::Gateway;
+        st.detail.pool = PoolKind::Gateway;
+        let _ = st.update(Message::OpenAddAccountModal);
+        let _ = st.update(Message::SubmitGatewayAccount);
+        assert!(st.active_login_handle.is_some(), "gateway submission must be abortable");
+    }
+
+    #[test]
+    fn allow_login_input_is_validated_before_sending_and_cleared_on_pool_switch() {
+        let mut st = AppState::initial();
+        let _ = st.update(Message::RemoteAllowLoginChanged("a@x.com, b@x.com".to_string()));
+        let _ = st.update(Message::SubmitRemoteAllowLogin);
+        assert!(st.busy_action.is_none());
+        assert!(st.toast.as_ref().is_some_and(|t| t.is_error));
+        assert_eq!(st.remote_allow_login_input, "a@x.com, b@x.com");
+
+        let _ = st.update(Message::RemoteAllowLoginChanged(" me@example.com ".to_string()));
+        let _ = st.update(Message::SubmitRemoteAllowLogin);
+        assert!(st.busy_action.as_deref().is_some_and(|b| b.contains("me@example.com")));
+        assert!(st.remote_allow_login_input.is_empty());
+
+        st.busy_action = None;
+        let _ = st.update(Message::RemoteAllowLoginChanged("typed@x.com".to_string()));
+        let _ = st.update(Message::SelectPool(PoolKind::Codex));
+        assert!(st.remote_allow_login_input.is_empty());
+    }
+
+    #[test]
+    fn shared_byok_switch_keeps_a_username_being_typed() {
+        let mut st = AppState::initial();
+        let _ = st.update(Message::SharedByokUserChanged("typing".to_string()));
+        let _ = st.update(Message::ToggleSharedByokEnabled(false));
+        assert!(st.busy_action.as_deref().is_some_and(|b| b.contains("공용 BYOK")));
+        let off = SharedByokViewState {
+            enabled: false,
+            ..SharedByokViewState::default()
+        };
+        let _ = st.update(Message::SharedByokActionFinished("껐습니다".to_string(), Ok(off)));
+        assert!(!st.shared_byok.enabled);
+        assert_eq!(st.shared_auth_user_input, "typing");
     }
 }

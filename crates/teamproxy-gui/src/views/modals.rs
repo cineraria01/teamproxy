@@ -134,6 +134,7 @@ fn gateway_add_body<'a>(
     busy: bool,
 ) -> Element<'a, Message> {
     let p = theme::palette(mode);
+    let submit = (!busy).then_some(Message::SubmitGatewayAccount);
     let mut preset_row = row![].spacing(8);
     for preset in GatewayPreset::ALL {
         preset_row = preset_row.push(
@@ -159,19 +160,22 @@ fn gateway_add_body<'a>(
         text_input(url_placeholder, &modal.gateway_url)
             .padding(10)
             .style(theme::input_style(mode))
-            .on_input(Message::GatewayUrlChanged),
+            .on_input(Message::GatewayUrlChanged)
+            .on_submit_maybe(submit.clone()),
         text("계정 이름 (비워 두면 자동 부여)").size(12).color(p.text_muted),
         text_input("예: openrouter-1", &modal.account_name)
             .padding(10)
             .style(theme::input_style(mode))
-            .on_input(Message::AddModalNameChanged),
+            .on_input(Message::AddModalNameChanged)
+            .on_submit_maybe(submit.clone()),
         text("API 키").size(12).color(p.text_muted),
         row![
             text_input("sk-or-v1-... 또는 게이트웨이 키", &modal.api_key)
                 .secure(!modal.show_api_key)
                 .padding(10)
                 .style(theme::input_style(mode))
-                .on_input(Message::AddModalApiKeyChanged),
+                .on_input(Message::AddModalApiKeyChanged)
+                .on_submit_maybe(submit.clone()),
             button(text(if modal.show_api_key { "숨기기" } else { "보기" }).size(12))
                 .padding([10, 12])
                 .style(theme::btn_secondary(mode))
@@ -183,17 +187,13 @@ fn gateway_add_body<'a>(
         text_input("예: anthropic/claude-sonnet-4", &modal.gateway_model)
             .padding(10)
             .style(theme::input_style(mode))
-            .on_input(Message::GatewayModelChanged),
+            .on_input(Message::GatewayModelChanged)
+            .on_submit_maybe(submit.clone()),
     ]
     .spacing(9);
 
     if let LoginFlowState::Error(ref err) = modal.flow {
-        col = col.push(
-            container(text(format!("추가 오류: {err}")).size(12).color(p.danger))
-                .width(Length::Fill)
-                .padding([8, 12])
-                .style(theme::badge_style(p.danger_soft, p.danger)),
-        );
+        col = col.push(error_box(mode, format!("추가 오류: {err}")));
     }
 
     col = col.push(
@@ -202,10 +202,26 @@ fn gateway_add_body<'a>(
             button(text("게이트웨이 키 추가").size(13))
                 .padding([9, 18])
                 .style(theme::btn_primary(mode))
-                .on_press_maybe((!busy).then_some(Message::SubmitGatewayAccount)),
+                .on_press_maybe(submit),
         ],
     );
     col.into()
+}
+
+/// Squared error notice inside a modal (multi-line messages must not be clipped by a pill).
+fn error_box<'a>(mode: AppThemeMode, message: String) -> Element<'a, Message> {
+    let p = theme::palette(mode);
+    container(text(message).size(12).color(p.danger))
+        .width(Length::Fill)
+        .padding([8, 12])
+        .style(theme::alert_box_style(p.danger_soft, p.danger))
+        .into()
+}
+
+/// Enter in a field of the browser-login tab starts the login (or retries after an error);
+/// while a login is already waiting it does nothing.
+fn browser_login_submit(modal: &AddAccountModalState) -> Option<Message> {
+    (!matches!(modal.flow, LoginFlowState::Waiting { .. })).then_some(Message::StartBrowserLogin)
 }
 
 fn browser_login_tab<'a>(
@@ -215,7 +231,7 @@ fn browser_login_tab<'a>(
     let p = theme::palette(mode);
     let mut col = column![
         account_name_label(modal, "계정 이름 (비워 두면 자동 번호 부여)", p.text_muted),
-        account_name_input(mode, modal, "예: claude-1"),
+        account_name_input(mode, modal, "예: claude-1", browser_login_submit(modal)),
     ]
     .spacing(10);
 
@@ -331,12 +347,7 @@ fn browser_login_tab<'a>(
             }
         }
         LoginFlowState::Error(err) => {
-            col = col.push(
-                container(text(format!("로그인 오류: {err}")).size(12).color(p.danger))
-                    .width(Length::Fill)
-                    .padding([10, 12])
-                    .style(theme::badge_style(p.danger_soft, p.danger)),
-            );
+            col = col.push(error_box(mode, format!("로그인 오류: {err}")));
             col = col.push(
                 row![
                     space::horizontal(),
@@ -366,14 +377,17 @@ fn account_name_label<'a>(
 }
 
 /// Account name field; locked (read-only) for a re-authentication, whose target is fixed.
+/// `submit`: what Enter in the field does (the tab's primary action).
 fn account_name_input<'a>(
     mode: AppThemeMode,
     modal: &'a AddAccountModalState,
     placeholder: &'a str,
+    submit: Option<Message>,
 ) -> Element<'a, Message> {
     let input = text_input(placeholder, &modal.account_name)
         .padding(10)
-        .style(theme::input_style(mode));
+        .style(theme::input_style(mode))
+        .on_submit_maybe(submit);
     if modal.is_reauth {
         input.into()
     } else {
@@ -388,29 +402,26 @@ fn import_tab<'a>(
 ) -> Element<'a, Message> {
     let p = theme::palette(mode);
     let hint = default_import_hint(modal.pool);
+    let submit = (!busy).then_some(Message::SubmitImportAccount);
     let mut col = column![
         text(format!("기본 가져오기 경로: {hint}"))
             .size(12)
             .color(p.accent),
         account_name_label(modal, "계정 이름 (비워 두면 자동 부여)", p.text_muted),
-        account_name_input(mode, modal, "예: claude-1"),
+        account_name_input(mode, modal, "예: claude-1", submit.clone()),
         text("직접 파일 경로 지정 (선택 사항 · --file)")
             .size(12)
             .color(p.text_muted),
         text_input("비워 두면 위 기본 경로/키체인에서 자동으로 읽습니다", &modal.import_file)
             .padding(10)
             .style(theme::input_style(mode))
-            .on_input(Message::AddModalImportFileChanged),
+            .on_input(Message::AddModalImportFileChanged)
+            .on_submit_maybe(submit.clone()),
     ]
     .spacing(10);
 
     if let LoginFlowState::Error(ref err) = modal.flow {
-        col = col.push(
-            container(text(format!("가져오기 오류: {err}")).size(12).color(p.danger))
-                .width(Length::Fill)
-                .padding([8, 12])
-                .style(theme::badge_style(p.danger_soft, p.danger)),
-        );
+        col = col.push(error_box(mode, format!("가져오기 오류: {err}")));
     }
 
     col = col.push(
@@ -419,7 +430,7 @@ fn import_tab<'a>(
             button(text("기존 CLI 로그인 가져오기").size(13))
                 .padding([9, 18])
                 .style(theme::btn_primary(mode))
-                .on_press_maybe((!busy).then_some(Message::SubmitImportAccount)),
+                .on_press_maybe(submit),
         ],
     );
     col.into()
@@ -431,19 +442,22 @@ fn api_key_tab<'a>(
     busy: bool,
 ) -> Element<'a, Message> {
     let p = theme::palette(mode);
+    let submit = (!busy).then_some(Message::SubmitApiKeyAccount);
     let mut col = column![
         text("계정 이름").size(12).color(p.text_muted),
         text_input("예: claude-api-1", &modal.account_name)
             .padding(10)
             .style(theme::input_style(mode))
-            .on_input(Message::AddModalNameChanged),
+            .on_input(Message::AddModalNameChanged)
+            .on_submit_maybe(submit.clone()),
         text("API 키").size(12).color(p.text_muted),
         row![
             text_input("sk-ant-...", &modal.api_key)
                 .secure(!modal.show_api_key)
                 .padding(10)
                 .style(theme::input_style(mode))
-                .on_input(Message::AddModalApiKeyChanged),
+                .on_input(Message::AddModalApiKeyChanged)
+                .on_submit_maybe(submit.clone()),
             button(text(if modal.show_api_key { "숨기기" } else { "보기" }).size(12))
                 .padding([10, 12])
                 .style(theme::btn_secondary(mode))
@@ -455,12 +469,7 @@ fn api_key_tab<'a>(
     .spacing(10);
 
     if let LoginFlowState::Error(ref err) = modal.flow {
-        col = col.push(
-            container(text(format!("추가 오류: {err}")).size(12).color(p.danger))
-                .width(Length::Fill)
-                .padding([8, 12])
-                .style(theme::badge_style(p.danger_soft, p.danger)),
-        );
+        col = col.push(error_box(mode, format!("추가 오류: {err}")));
     }
 
     col = col.push(
@@ -469,7 +478,7 @@ fn api_key_tab<'a>(
             button(text("API 키 계정 추가").size(13))
                 .padding([9, 18])
                 .style(theme::btn_primary(mode))
-                .on_press_maybe((!busy).then_some(Message::SubmitApiKeyAccount)),
+                .on_press_maybe(submit),
         ],
     );
     col.into()
@@ -547,4 +556,24 @@ pub fn confirm_modal<'a>(
             .align_y(Alignment::Center)
             .style(theme::modal_backdrop_style(mode)),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enter_starts_a_browser_login_only_when_none_is_waiting() {
+        let mut modal = AddAccountModalState::new(PoolKind::Anthropic, "claude-1".to_string(), 1);
+        assert!(matches!(browser_login_submit(&modal), Some(Message::StartBrowserLogin)));
+        modal.flow = LoginFlowState::Waiting {
+            auth_url: None,
+            user_code: None,
+            supports_manual_code: true,
+            status_text: String::new(),
+        };
+        assert!(browser_login_submit(&modal).is_none());
+        modal.flow = LoginFlowState::Error("x".to_string());
+        assert!(matches!(browser_login_submit(&modal), Some(Message::StartBrowserLogin)));
+    }
 }

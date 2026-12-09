@@ -4316,6 +4316,8 @@ dependencies = [
  "teamproxy-platform",
  "teamproxy-server",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
  "tray-icon",
 ]
 

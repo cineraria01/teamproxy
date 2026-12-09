@@ -1,9 +1,10 @@
 #![cfg(target_os = "windows")]
 
 use crate::windows_render::{
-    cmd_env_value, encode_utf16le_bom, parse_task_state, parse_whoami_sid, render_multicall_shim,
-    render_server_cmd, render_server_vbs, render_task_xml, task_process_query, task_state_query,
-    TaskState,
+    cmd_env_value, encode_utf16le_bom, parse_task_state, parse_whoami_sid, parse_win_process,
+    render_multicall_shim, render_server_cmd, render_server_vbs, render_task_xml,
+    task_process_query, task_state_query, win_process_query, win_start_token, win_start_token_for,
+    TaskState, WinProcessInfo,
 };
 use crate::{ProcessIdentity, ServiceConfig, ServiceStatus};
 use anyhow::{anyhow, Context, Result};
@@ -98,11 +99,14 @@ pub fn service_install(config: &ServiceConfig) -> Result<ServiceStatus> {
     let vbs_path = dir.join(format!("{}-server.vbs", config.label));
     let xml_path = dir.join(format!("{}-task.xml", config.label));
 
+    // Render first: a value that cannot be written safely stops the install before anything changes.
+    let server_cmd = render_server_cmd(config)?;
+    let server_vbs = render_server_vbs(&cmd_path)?;
     // A running cmd re-reads its batch file after each command, and `/Run` below would start a second server.
     service_stop(&config.label)?;
-    write_atomic_file(&cmd_path, render_server_cmd(config).as_bytes(), false)?;
+    write_atomic_file(&cmd_path, server_cmd.as_bytes(), false)?;
     // wscript and `schtasks /XML` read UTF-16LE+BOM regardless of the ANSI code page (non-ASCII user paths).
-    write_atomic_file(&vbs_path, &encode_utf16le_bom(&render_server_vbs(&cmd_path)), false)?;
+    write_atomic_file(&vbs_path, &encode_utf16le_bom(&server_vbs), false)?;
 
     let xml = render_task_xml(config, &task_user(), &vbs_path);
     write_atomic_file(&xml_path, &encode_utf16le_bom(&xml), false)?;
@@ -130,15 +134,28 @@ pub fn service_install(config: &ServiceConfig) -> Result<ServiceStatus> {
 }
 
 pub fn service_uninstall(label: &str) -> Result<()> {
-    let _ = service_stop(label);
-    let _ = hidden_command("schtasks")
+    // Stopping is idempotent for a missing or idle task; a task that keeps running is an error,
+    // since deleting it would orphan the server on the port.
+    service_stop(label)?;
+    let out = hidden_command("schtasks")
         .args(["/Delete", "/TN", label, "/F"])
-        .status();
+        .output()
+        .context("failed to run schtasks /Delete")?;
+    // `/Delete` reports a missing task with a localized message: only that case is fine.
+    if !out.status.success() && query_task_state(label)? != TaskState::Missing {
+        return Err(anyhow!(
+            "schtasks /Delete failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
     let dir = local_app_data().join("teamproxy");
     for suffix in ["-server.cmd", "-server.vbs", "-task.xml"] {
         let p = dir.join(format!("{label}{suffix}"));
-        if p.exists() {
-            let _ = fs::remove_file(p);
+        match fs::remove_file(&p) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(anyhow!(e).context(format!("failed to remove {}", p.display())));
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -258,25 +275,16 @@ pub fn open_browser(url: &str) -> Result<()> {
     Ok(())
 }
 
-fn query_win_process(pid: u32) -> Option<(String, String)> {
-    let script = format!(
-        "$p = Get-CimInstance Win32_Process -Filter \"ProcessId = {pid}\"; if ($p) {{ Write-Output \"$($p.CreationDate)|$($p.CommandLine)\" }}"
-    );
+/// Creation time and command line of `pid` (UTF-8 PowerShell output, see `win_process_query`).
+fn query_win_process(pid: u32) -> Option<WinProcessInfo> {
     let out = hidden_command("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .args(["-NoProfile", "-NonInteractive", "-Command", &win_process_query(pid)])
         .output()
         .ok()?;
     if !out.status.success() {
         return None;
     }
-    let line = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if line.is_empty() {
-        return None;
-    }
-    let mut parts = line.splitn(2, '|');
-    let creation = parts.next()?.trim().to_string();
-    let cmd = parts.next().unwrap_or("").trim().to_string();
-    Some((creation, cmd))
+    parse_win_process(&String::from_utf8_lossy(&out.stdout))
 }
 
 pub fn is_process_alive(pid: u32) -> bool {
@@ -315,17 +323,18 @@ pub fn process_start_token(pid: u32) -> Option<String> {
     if pid == 0 {
         return None;
     }
-    query_win_process(pid).map(|(creation, _)| format!("win:{creation}"))
+    query_win_process(pid).map(|info| win_start_token(&info))
 }
 
 pub(crate) fn verify_process_identity(expected: &ProcessIdentity) -> Result<()> {
     // One PowerShell query answers both checks, and only when a check is actually requested.
     let info = std::cell::OnceCell::new();
     let query = || info.get_or_init(|| query_win_process(expected.pid)).clone();
+    let recorded = expected.start_token.as_deref().unwrap_or_default();
     crate::check_process_identity(
         expected,
-        || query().map(|(creation, _)| format!("win:{creation}")),
-        || query().map(|(_, cmd)| cmd),
+        || query().map(|info| win_start_token_for(&info, recorded)),
+        || query().map(|info| info.command),
     )
 }
 
@@ -338,7 +347,18 @@ pub fn terminate_verified_process(expected: &ProcessIdentity) -> Result<bool> {
         .args(["/PID", &expected.pid.to_string(), "/T", "/F"])
         .status()
         .context("taskkill failed")?;
-    Ok(status.success())
+    // `taskkill /F` returns before the process is gone; callers rebind its port right after.
+    for _ in 0..40 {
+        if !is_process_alive(expected.pid) {
+            return Ok(true);
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    Err(anyhow!(
+        "pid {} is still running 2s after taskkill /F (exit {:?})",
+        expected.pid,
+        status.code()
+    ))
 }
 
 pub fn send_sighup(_pid: u32) -> Result<bool> {
@@ -349,6 +369,25 @@ pub fn send_sighup(_pid: u32) -> Result<bool> {
 pub fn create_private_dir_all(path: &Path) -> Result<()> {
     fs::create_dir_all(path)?;
     Ok(())
+}
+
+/// Create exactly `path` (non-recursive, fails with `AlreadyExists` if present). The profile
+/// ACLs under the config dir already keep it to the current user.
+pub(crate) fn create_private_dir_exclusive(path: &Path) -> std::io::Result<()> {
+    fs::create_dir(path)
+}
+
+pub(crate) fn open_private_log_file(path: &Path) -> Result<fs::File> {
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .with_context(|| format!("open log {}", path.display()))
+}
+
+/// Windows protects files with ACLs, not mode bits: nothing to report.
+pub(crate) fn file_is_private(_path: &Path) -> Option<bool> {
+    None
 }
 
 /// SID of the current user (`whoami /user`), looked up once per process.
@@ -389,17 +428,22 @@ pub fn write_atomic_file(path: &Path, content: &[u8], secret_mode: bool) -> Resu
     let tmp = crate::atomic_temp_path(path);
     {
         let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-        f.write_all(content)?;
-        f.sync_all()?;
-    }
-    if secret_mode {
-        // The rename keeps the temp file's ACL. Failing to tighten it is not fatal: the profile folder
-        // ACL already limits access to the user and administrators.
-        if let Err(err) = restrict_to_current_user(&tmp) {
-            eprintln!(
-                "[teamproxy] warning: could not restrict {} to the current user: {err:#}",
-                path.display()
-            );
+        if secret_mode {
+            // Tighten the still-empty file before any secret byte reaches it (the rename keeps
+            // this ACL). Fail closed: never write a secret into a file others may read.
+            if let Err(err) = restrict_to_current_user(&tmp) {
+                drop(f);
+                let _ = fs::remove_file(&tmp);
+                return Err(err.context(format!(
+                    "could not restrict {} to the current user; secret not written",
+                    path.display()
+                )));
+            }
+        }
+        if let Err(err) = f.write_all(content).and_then(|()| f.sync_all()) {
+            drop(f);
+            let _ = fs::remove_file(&tmp);
+            return Err(err.into());
         }
     }
     // Windows AV / search indexer retry loop (~1.4s total across 8 attempts).
@@ -439,7 +483,7 @@ pub fn create_multicall_link(target_bin: &Path, bin_dir: &Path, alias_name: &str
     };
     write_atomic_file(
         &shim_path,
-        render_multicall_shim(target_bin, prefix).as_bytes(),
+        render_multicall_shim(target_bin, prefix)?.as_bytes(),
         false,
     )?;
     Ok(shim_path)

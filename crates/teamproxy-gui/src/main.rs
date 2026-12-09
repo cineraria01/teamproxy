@@ -10,16 +10,37 @@ mod theme;
 mod tray;
 mod views;
 
-use iced::{window, Font, Size, Subscription, Theme};
+use iced::{keyboard, window, Font, Size, Subscription, Theme};
 use state::{AppState, Message};
 use std::time::Duration;
+use tracing_subscriber::EnvFilter;
 
 fn subscription(_state: &AppState) -> Subscription<Message> {
     Subscription::batch([
         iced::time::every(Duration::from_secs(2)).map(|_| Message::TickRefresh),
         window::open_events().map(Message::WindowOpened),
         window::close_requests().map(Message::WindowCloseRequested),
+        keyboard::listen().filter_map(escape_message),
     ])
+}
+
+/// `Esc` (not consumed by a focused widget) closes the topmost modal.
+fn escape_message(event: keyboard::Event) -> Option<Message> {
+    match event {
+        keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Escape),
+            ..
+        } => Some(Message::EscapePressed),
+        _ => None,
+    }
+}
+
+/// Diagnostics go to stderr; `RUST_LOG` overrides the default `warn` level (same as the CLI).
+fn init_tracing() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn")))
+        .with_writer(std::io::stderr)
+        .try_init();
 }
 
 fn title(state: &AppState) -> String {
@@ -48,6 +69,7 @@ fn main_window_settings() -> window::Settings {
 pub fn main() -> iced::Result {
     // Initialize pure-Rust TLS provider before any HTTPS calls.
     teamproxy_core::tls::ensure_crypto_provider();
+    init_tracing();
 
     let start_minimized = std::env::args().any(|a| a == "--minimized");
 
@@ -63,7 +85,7 @@ pub fn main() -> iced::Result {
         }
         Ok(teamproxy_platform::SingleInstanceAcquisition::Secondary { .. }) => return Ok(()),
         Err(err) => {
-            eprintln!("[teamproxy-gui] 단일 인스턴스 잠금 초기화 경고: {err}");
+            tracing::warn!("단일 인스턴스 잠금 초기화 경고: {err}");
             None
         }
     };
@@ -101,5 +123,26 @@ mod tests {
     fn main_window_settings_keeps_app_resident_in_tray_on_close() {
         let win = main_window_settings();
         assert!(!win.exit_on_close_request);
+    }
+
+    #[test]
+    fn only_a_plain_escape_press_closes_modals() {
+        let press = |key: keyboard::Key| keyboard::Event::KeyPressed {
+            modified_key: key.clone(),
+            key,
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::default(),
+            text: None,
+            repeat: false,
+        };
+        assert!(matches!(
+            escape_message(press(keyboard::Key::Named(keyboard::key::Named::Escape))),
+            Some(Message::EscapePressed)
+        ));
+        assert!(escape_message(press(keyboard::Key::Named(keyboard::key::Named::Enter))).is_none());
+        assert!(escape_message(press(keyboard::Key::Character("a".into()))).is_none());
     }
 }

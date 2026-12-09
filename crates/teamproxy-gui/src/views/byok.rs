@@ -270,10 +270,15 @@ fn shared_byok_card<'a>(
 
     let card_header = row![
         column![
-            text("전 풀 공통 BYOK 인증 (6개 풀 통합)")
-                .size(20)
-                .color(p.text),
-            text("마스터 키 또는 Basic Auth를 한 번 설정하면 6개 풀 모두에 재시작 없이 즉시 반영됩니다 (~/.config/teamproxy-byok.json).")
+            row![
+                text("전 풀 공통 BYOK 인증 (6개 풀 통합)").size(20).color(p.text),
+                container(text("이 컴퓨터 공용 설정").size(11).color(p.accent))
+                    .padding([3, 9])
+                    .style(theme::badge_style(p.accent_soft, p.accent)),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+            text("이 컴퓨터의 6개 풀이 함께 쓰는 설정입니다 (~/.config/teamproxy-byok.json). 마스터 키 또는 Basic Auth를 한 번 설정하면 재시작 없이 즉시 반영됩니다.")
                 .size(12)
                 .color(p.text_muted),
         ]
@@ -285,6 +290,11 @@ fn shared_byok_card<'a>(
     ]
     .spacing(12)
     .align_y(Alignment::Center);
+
+    let enabled_toggle = toggler(shared.enabled)
+        .label("공용 BYOK 켜기 (풀별로 따로 켜거나 끈 풀은 그 설정을 따릅니다)")
+        .on_toggle_maybe((!busy).then_some(Message::ToggleSharedByokEnabled))
+        .text_size(13);
 
     let displayed_master = if state.show_shared_byok_key {
         shared.api_key.clone()
@@ -352,7 +362,8 @@ fn shared_byok_card<'a>(
         text_input("아이디 입력 (예: teamproxy)", &state.shared_auth_user_input)
             .padding(9)
             .style(theme::input_style(mode))
-            .on_input(Message::SharedByokUserChanged),
+            .on_input(Message::SharedByokUserChanged)
+            .on_submit_maybe((!busy).then_some(Message::SubmitSharedByokAuth)),
         text_input("비밀번호 입력", &state.shared_auth_pass_input)
             .secure(true)
             .padding(9)
@@ -410,6 +421,7 @@ fn shared_byok_card<'a>(
     container(
         column![
             card_header,
+            enabled_toggle,
             rule::horizontal(1).style(theme::divider_style(mode)),
             text("공통 마스터 키 (6개 풀 공용 · x-api-key / Authorization: Bearer)")
                 .size(12)

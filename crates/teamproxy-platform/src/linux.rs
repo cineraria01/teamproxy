@@ -55,20 +55,44 @@ fn unit_path(label: &str) -> PathBuf {
     systemd_user_dir().join(name)
 }
 
+/// Refuse values that would end the line they are written on (a new unit directive, desktop key,
+/// …) or truncate it: `\r`, `\n`, `\0`. No escaping makes them safe in every consumer.
+fn reject_line_breaks(value: &str, what: &str) -> Result<()> {
+    if value.contains(['\r', '\n', '\0']) {
+        return Err(anyhow!(
+            "{what} must not contain line breaks or NUL characters: {value:?}"
+        ));
+    }
+    Ok(())
+}
+
 /// One systemd word: `%` doubled (systemd expands `%h`, `%u`… specifiers in `ExecStart=` and
-/// `Environment=`), quoted with C escapes when it holds whitespace, `"` or `\`.
-fn systemd_escape(arg: &str) -> String {
+/// `Environment=`), quoted with C escapes when it holds whitespace, a quote, `\` or `;` (a lone
+/// `;` separates commands in `ExecStart=`). Line breaks and NUL are refused.
+fn systemd_escape(arg: &str) -> Result<String> {
+    reject_line_breaks(arg, "service unit value")?;
     let arg = arg.replace('%', "%%");
-    if arg.is_empty() || arg.chars().any(|c| c.is_whitespace() || c == '"' || c == '\\') {
-        format!("\"{}\"", arg.replace('\\', "\\\\").replace('"', "\\\""))
+    if arg.is_empty()
+        || arg
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | ';'))
+    {
+        Ok(format!("\"{}\"", arg.replace('\\', "\\\\").replace('"', "\\\"")))
     } else {
-        arg
+        Ok(arg)
     }
 }
 
 /// `ExecStart=` word: additionally `$` → `$$`, since systemd substitutes `$VAR` there.
-fn systemd_exec_word(arg: &str) -> String {
+fn systemd_exec_word(arg: &str) -> Result<String> {
     systemd_escape(&arg.replace('$', "$$"))
+}
+
+/// A unit setting whose whole rest-of-line is one value (`Description=`, `StandardOutput=append:`):
+/// `%` doubled for the specifier expansion, line breaks and NUL refused.
+fn systemd_line_value(value: &str, what: &str) -> Result<String> {
+    reject_line_breaks(value, what)?;
+    Ok(value.replace('%', "%%"))
 }
 
 /// Words of a systemd value line, undoing [`systemd_escape`] (quotes, `\\`/`\"`, `%%`).
@@ -125,18 +149,22 @@ pub(crate) fn service_env_value(label: &str, key: &str) -> Option<String> {
     unit_env_value(&fs::read_to_string(unit_path(label)).ok()?, key)
 }
 
-fn render_unit(config: &ServiceConfig) -> String {
-    let mut exec_parts = vec![systemd_exec_word(&config.program.to_string_lossy())];
+fn render_unit(config: &ServiceConfig) -> Result<String> {
+    let mut exec_parts = vec![systemd_exec_word(&config.program.to_string_lossy())?];
     for a in &config.args {
-        exec_parts.push(systemd_exec_word(a));
+        exec_parts.push(systemd_exec_word(a)?);
     }
     let exec_start = exec_parts.join(" ");
     let mut env_lines = String::new();
     for (k, v) in &config.env {
-        env_lines.push_str(&format!("Environment={}\n", systemd_escape(&format!("{k}={v}"))));
+        if k.is_empty() || k.contains(['=', ' ', '\t']) {
+            return Err(anyhow!("invalid service environment variable name: {k:?}"));
+        }
+        env_lines.push_str(&format!("Environment={}\n", systemd_escape(&format!("{k}={v}"))?));
     }
-    let log = config.log_path.to_string_lossy();
-    format!(
+    let log = systemd_line_value(&config.log_path.to_string_lossy(), "service log path")?;
+    let pool = systemd_line_value(&config.pool, "service pool name")?;
+    Ok(format!(
         r#"[Unit]
 Description=TeamProxy ({pool})
 After=network-online.target
@@ -151,9 +179,8 @@ StandardError=append:{log}
 
 [Install]
 WantedBy=default.target
-"#,
-        pool = config.pool
-    )
+"#
+    ))
 }
 
 pub fn service_install(config: &ServiceConfig) -> Result<ServiceStatus> {
@@ -162,7 +189,7 @@ pub fn service_install(config: &ServiceConfig) -> Result<ServiceStatus> {
     }
     fs::create_dir_all(systemd_user_dir())?;
     let path = unit_path(&config.label);
-    write_atomic_file(&path, render_unit(config).as_bytes(), false)?;
+    write_atomic_file(&path, render_unit(config)?.as_bytes(), false)?;
 
     let _ = Command::new("systemctl")
         .args(["--user", "daemon-reload"])
@@ -183,17 +210,67 @@ pub fn service_install(config: &ServiceConfig) -> Result<ServiceStatus> {
     service_status(&config.label)
 }
 
-pub fn service_uninstall(label: &str) -> Result<()> {
-    let _ = Command::new("systemctl")
-        .args(["--user", "disable", "--now", label])
-        .status();
-    let path = unit_path(label);
-    if path.exists() {
-        fs::remove_file(&path)?;
+/// `LoadState` of a user unit (`loaded`, `not-found`, `masked`, …): locale-independent, unlike
+/// the error text of a failed `systemctl` call.
+fn unit_load_state(label: &str) -> Result<String> {
+    let out = Command::new("systemctl")
+        .args(["--user", "show", "-p", "LoadState", "--value", label])
+        .output()
+        .context("failed to run systemctl --user show")?;
+    if !out.status.success() {
+        return Err(anyhow!(
+            "systemctl show {label} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
     }
-    let _ = Command::new("systemctl")
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// A failed `disable --now` is fine only when systemd does not know the unit at all.
+fn disable_failure_is_absent_unit(load_state: &str) -> bool {
+    load_state == "not-found"
+}
+
+pub fn service_uninstall(label: &str) -> Result<()> {
+    let out = Command::new("systemctl")
+        .args(["--user", "disable", "--now", label])
+        .output()
+        .context("failed to run systemctl --user disable --now")?;
+    if !out.status.success() && !disable_failure_is_absent_unit(&unit_load_state(label)?) {
+        return Err(anyhow!(
+            "systemctl disable --now {label} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    // Never delete the unit file of a server that is still running: it would keep the port with
+    // no unit left to stop it.
+    let still_active = Command::new("systemctl")
+        .args(["--user", "is-active", "--quiet", label])
+        .status()
+        .context("failed to run systemctl --user is-active")?
+        .success();
+    if still_active {
+        return Err(anyhow!(
+            "{label} is still running after systemctl disable --now; unit file kept"
+        ));
+    }
+    let path = unit_path(label);
+    match fs::remove_file(&path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(anyhow!(e).context(format!("failed to remove {}", path.display())));
+        }
+        _ => {}
+    }
+    let out = Command::new("systemctl")
         .args(["--user", "daemon-reload"])
-        .status();
+        .output()
+        .context("failed to run systemctl --user daemon-reload")?;
+    if !out.status.success() {
+        return Err(anyhow!(
+            "systemctl daemon-reload failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
     Ok(())
 }
 
@@ -412,6 +489,30 @@ pub fn create_private_dir_all(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Create exactly `path` (non-recursive, fails with `AlreadyExists` if present) with mode 0700.
+pub(crate) fn create_private_dir_exclusive(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new().recursive(false).mode(0o700).create(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+}
+
+pub(crate) fn open_private_log_file(path: &Path) -> Result<fs::File> {
+    let f = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("open log {}", path.display()))?;
+    // An older build may have created the log 0644: tighten it in place.
+    f.set_permissions(fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("chmod 0600 {}", path.display()))?;
+    Ok(f)
+}
+
+pub(crate) fn file_is_private(path: &Path) -> Option<bool> {
+    fs::metadata(path).ok().map(|m| m.permissions().mode() & 0o077 == 0)
+}
+
 pub fn write_atomic_file(path: &Path, content: &[u8], secret_mode: bool) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -457,7 +558,9 @@ fn is_executable_file(path: &Path) -> bool {
 
 pub fn remove_multicall_link(bin_dir: &Path, alias_name: &str) -> Result<bool> {
     let link_path = bin_dir.join(alias_name);
-    if link_path.symlink_metadata().is_ok() {
+    // Only the symlink `create_multicall_link` makes is ours: a real file of that name (another
+    // install, the binary itself) is never deleted.
+    if link_path.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
         fs::remove_file(&link_path)?;
         return Ok(true);
     }
@@ -581,13 +684,34 @@ fn gui_autostart_desktop_path() -> PathBuf {
         .join("teamproxy.desktop")
 }
 
+/// One argument of a desktop-entry `Exec=` key, per the Desktop Entry spec: quoted, with `"`,
+/// `` ` ``, `$` and `\` backslash-escaped inside the quotes; then the general string escape
+/// (`\` → `\\`, applied by readers before the quoting rule); then `%` → `%%` (field codes).
+/// Line breaks and NUL are refused — they would start a new key.
+fn desktop_exec_arg(arg: &str) -> Result<String> {
+    reject_line_breaks(arg, "autostart Exec argument")?;
+    let mut quoted = String::with_capacity(arg.len() + 2);
+    quoted.push('"');
+    for c in arg.chars() {
+        if matches!(c, '"' | '`' | '$' | '\\') {
+            quoted.push('\\');
+        }
+        quoted.push(c);
+    }
+    quoted.push('"');
+    Ok(quoted.replace('\\', "\\\\").replace('%', "%%"))
+}
+
+fn render_autostart_desktop(gui_bin: &Path) -> Result<String> {
+    let exec = desktop_exec_arg(&gui_bin.to_string_lossy())?;
+    Ok(format!(
+        "[Desktop Entry]\nType=Application\nName=TeamProxy\nComment=Multi-pool local AI proxy manager\nExec={exec} --minimized\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
+    ))
+}
+
 pub fn autostart_enable(gui_bin: &Path) -> Result<()> {
-    let desktop_path = gui_autostart_desktop_path();
-    let exec_line = gui_bin.to_string_lossy().replace('"', "\\\"");
-    let content = format!(
-        "[Desktop Entry]\nType=Application\nName=TeamProxy\nComment=Multi-pool local AI proxy manager\nExec=\"{exec_line}\" --minimized\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
-    );
-    write_atomic_file(&desktop_path, content.as_bytes(), false)
+    let content = render_autostart_desktop(gui_bin)?;
+    write_atomic_file(&gui_autostart_desktop_path(), content.as_bytes(), false)
 }
 
 pub fn autostart_disable() -> Result<()> {
@@ -676,22 +800,50 @@ impl Drop for SingleInstanceGuard {
     }
 }
 
-fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for &b in bytes {
-        hash ^= b as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    hash
+/// Longest socket path used (`sun_path` is 108 bytes on Linux, NUL included; kept with margin).
+const SOCKET_PATH_MAX: usize = 96;
+
+/// A real directory (not a symlink) owned by `uid` that nobody else can enter or write.
+fn is_private_dir_of(path: &Path, uid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    fs::symlink_metadata(path)
+        .map(|m| m.is_dir() && m.uid() == uid && m.mode() & 0o077 == 0)
+        .unwrap_or(false)
 }
 
-fn single_instance_socket_path(dir: &Path, app_name: &str) -> PathBuf {
-    let direct = dir.join(format!("{app_name}.sock"));
-    if direct.as_os_str().len() <= 96 {
-        return direct;
+/// Socket path for the single-instance listener (see `crate::plan_single_instance_socket`),
+/// with its parent directory created/verified private. `uid` is the owner of our lock file.
+fn single_instance_socket_path(dir: &Path, app_name: &str, uid: u32) -> Result<PathBuf> {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute() && is_private_dir_of(p, uid));
+    let plan = crate::plan_single_instance_socket(
+        dir,
+        app_name,
+        runtime.as_deref(),
+        &std::env::temp_dir(),
+        SOCKET_PATH_MAX,
+    )
+    .ok_or_else(|| anyhow!("no single-instance socket path short enough for {}", dir.display()))?;
+    match &plan.parent {
+        crate::SocketParent::Runtime => {}
+        crate::SocketParent::Private(parent) => create_private_dir_all(parent)?,
+        crate::SocketParent::SharedTemp(parent) => {
+            match create_private_dir_exclusive(parent) {
+                Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+                    return Err(anyhow!(e).context(format!("create {}", parent.display())));
+                }
+                _ => {}
+            }
+            if !is_private_dir_of(parent, uid) {
+                return Err(anyhow!(
+                    "refusing single-instance socket directory {}: not a private directory of this user",
+                    parent.display()
+                ));
+            }
+        }
     }
-    let h = fnv1a_64(dir.to_string_lossy().as_bytes());
-    std::env::temp_dir().join(format!("{app_name}-{h:016x}.sock"))
+    Ok(plan.socket)
 }
 
 pub(crate) fn acquire_single_instance(
@@ -718,7 +870,11 @@ pub(crate) fn acquire_single_instance(
         .with_context(|| format!("failed to open single-instance lock {}", lock_path.display()))?;
     let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
 
-    let sock_path = single_instance_socket_path(dir, app_name);
+    let uid = {
+        use std::os::unix::fs::MetadataExt;
+        lock_file.metadata()?.uid()
+    };
+    let sock_path = single_instance_socket_path(dir, app_name, uid)?;
     match lock_file.try_lock() {
         Ok(()) => {
             if sock_path.exists() {
@@ -811,7 +967,7 @@ mod tests {
             "/home/홍 길동/my configs/team\"claude\".json",
             r"/home/u/back\slash/100%/$HOME/c.json",
         ] {
-            let unit = render_unit(&unit_config(value));
+            let unit = render_unit(&unit_config(value)).unwrap();
             assert_eq!(unit_env_value(&unit, "TEAMCLAUDE_CONFIG").as_deref(), Some(value), "{unit}");
             assert_eq!(unit_env_value(&unit, "TEAMCLAUDE_PROVIDER").as_deref(), Some("claude"));
             assert_eq!(unit_env_value(&unit, "MISSING"), None);
@@ -822,10 +978,117 @@ mod tests {
     fn unit_escapes_systemd_specifiers_and_exec_variables() {
         let mut config = unit_config("/data/100%h.json");
         config.args = vec!["$HOME".to_string(), "50%".to_string()];
-        let unit = render_unit(&config);
+        let unit = render_unit(&config).unwrap();
         assert!(unit.contains("Environment=TEAMCLAUDE_CONFIG=/data/100%%h.json\n"), "{unit}");
         assert!(unit.contains("ExecStart=/home/u/.local/bin/teamproxy $$HOME 50%%\n"), "{unit}");
         assert_eq!(systemd_words("a \"b c\" d\\ e"), vec!["a", "b c", "d e"]);
+    }
+
+    #[test]
+    fn unit_doubles_percent_in_description_and_log_and_quotes_risky_words() {
+        let mut config = unit_config("/c.json");
+        config.pool = "cl%aude".to_string();
+        config.log_path = PathBuf::from("/home/u/100%u logs/claude.log");
+        config.args = vec!["it's".to_string(), ";".to_string(), "a;b".to_string()];
+        let unit = render_unit(&config).unwrap();
+        assert!(unit.contains("Description=TeamProxy (cl%%aude)\n"), "{unit}");
+        assert!(unit.contains("StandardOutput=append:/home/u/100%%u logs/claude.log\n"), "{unit}");
+        assert!(unit.contains("StandardError=append:/home/u/100%%u logs/claude.log\n"), "{unit}");
+        // A quote would open a systemd quoted word; a lone `;` would start a second command.
+        assert!(unit.contains("ExecStart=/home/u/.local/bin/teamproxy \"it's\" \";\" \"a;b\"\n"), "{unit}");
+        let exec = unit.lines().find_map(|l| l.strip_prefix("ExecStart=")).unwrap();
+        assert_eq!(
+            systemd_words(exec),
+            vec!["/home/u/.local/bin/teamproxy", "it's", ";", "a;b"]
+        );
+    }
+
+    #[test]
+    fn unit_refuses_line_breaks_and_nul_everywhere() {
+        let bad = ["a\nExecStartPre=/bin/evil", "a\rb", "a\0b"];
+        for value in bad {
+            assert!(render_unit(&unit_config(value)).is_err(), "env {value:?}");
+            let mut c = unit_config("/c.json");
+            c.args = vec![value.to_string()];
+            assert!(render_unit(&c).is_err(), "arg {value:?}");
+            let mut c = unit_config("/c.json");
+            c.program = PathBuf::from(value);
+            assert!(render_unit(&c).is_err(), "program {value:?}");
+            let mut c = unit_config("/c.json");
+            c.log_path = PathBuf::from(value);
+            assert!(render_unit(&c).is_err(), "log {value:?}");
+            let mut c = unit_config("/c.json");
+            c.pool = value.to_string();
+            assert!(render_unit(&c).is_err(), "pool {value:?}");
+        }
+        let mut c = unit_config("/c.json");
+        c.env.push(("A=B".to_string(), "x".to_string()));
+        assert!(render_unit(&c).is_err(), "env name with '='");
+    }
+
+    #[test]
+    fn autostart_desktop_exec_is_fully_escaped() {
+        let entry = render_autostart_desktop(Path::new("/opt/team proxy/bin/teamproxy-gui")).unwrap();
+        assert!(entry.contains("\nExec=\"/opt/team proxy/bin/teamproxy-gui\" --minimized\n"), "{entry}");
+        // `"`, `` ` ``, `$`, `\` are backslash-escaped inside the quotes, then every `\` doubled by
+        // the string-escape layer; `%` doubled for field codes.
+        let entry = render_autostart_desktop(Path::new("/h/a\"b`c$d\\e%f/gui")).unwrap();
+        assert!(
+            entry.contains("\nExec=\"/h/a\\\\\"b\\\\`c\\\\$d\\\\\\\\e%%f/gui\" --minimized\n"),
+            "{entry}"
+        );
+        for bad in ["/h/a\nExec=/bin/evil", "/h/a\rb", "/h/a\0b"] {
+            assert!(render_autostart_desktop(Path::new(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn uninstall_ignores_a_failed_disable_only_for_an_unknown_unit() {
+        assert!(disable_failure_is_absent_unit("not-found"));
+        for state in ["loaded", "masked", "error", "bad-setting", ""] {
+            assert!(!disable_failure_is_absent_unit(state), "{state:?}");
+        }
+    }
+
+    #[test]
+    fn single_instance_socket_parent_is_private() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::env::temp_dir().join(format!("tp-sock-priv-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let uid = fs::metadata(&dir).unwrap().uid();
+        let sock = single_instance_socket_path(&dir, "tp-test-sock", uid).unwrap();
+        let parent = sock.parent().unwrap();
+        assert!(is_private_dir_of(parent, uid), "{}", parent.display());
+        assert_ne!(parent, std::env::temp_dir().as_path(), "never directly in the shared temp dir");
+        // A same-named directory that is not private (or a symlink) is refused, not reused.
+        let open = dir.join("open");
+        fs::create_dir_all(&open).unwrap();
+        fs::set_permissions(&open, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!is_private_dir_of(&open, uid));
+        let link = dir.join("link");
+        symlink(parent, &link).unwrap();
+        assert!(!is_private_dir_of(&link, uid));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_multicall_link_deletes_only_symlinks_never_a_real_binary() {
+        let dir = std::env::temp_dir().join(format!("tp-rm-link-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("teamproxy");
+        fs::write(&real, b"real binary").unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
+        // A real file under an alias name is left alone.
+        assert!(!remove_multicall_link(&dir, "teamproxy").unwrap());
+        assert_eq!(fs::read(&real).unwrap(), b"real binary");
+        // Our own symlink is removed; the target survives.
+        create_multicall_link(&real, &dir, "teamclaude").unwrap();
+        assert!(remove_multicall_link(&dir, "teamclaude").unwrap());
+        assert!(dir.join("teamclaude").symlink_metadata().is_err());
+        assert!(real.exists());
+        // Nothing there: no-op.
+        assert!(!remove_multicall_link(&dir, "teamclaude").unwrap());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
