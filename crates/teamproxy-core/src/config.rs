@@ -423,6 +423,13 @@ pub struct TeamProxyConfig {
     pub request_body_timeout_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_limit_failovers: Option<usize>,
+    /// First wait (ms) of the upstream-overload (`529`/`overloaded_error`) retry backoff.
+    /// `None` keeps the server's built-in default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overload_backoff_base_ms: Option<u64>,
+    /// Upper bound (ms) of one upstream-overload retry wait. `None` keeps the built-in default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overload_backoff_cap_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_fallbacks: Option<HashMap<String, Vec<String>>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -622,13 +629,51 @@ impl TeamProxyConfig {
         crate::byok::get_shared_byok_path()
     }
 
+    /// Refuse to start a server with an unusable `proxy.apiKey`: always when it is empty, and —
+    /// when the listener is reachable from other hosts ([`is_loopback_bind_host`] is false) —
+    /// also when it is a placeholder (`change-me`, `replace`) or shorter than
+    /// [`MIN_EXPOSED_PROXY_API_KEY_LENGTH`]. Loopback binds keep accepting short keys.
     pub fn assert_safe_for_server(&self) -> Result<()> {
         let key = self.proxy.api_key.as_deref().unwrap_or("").trim();
         if key.is_empty() {
             return Err(anyhow!("Server startup requires a non-empty proxy.apiKey."));
         }
+        let host = self.proxy.host.as_deref();
+        if !is_loopback_bind_host(host) && is_weak_exposed_proxy_key(key) {
+            return Err(anyhow!(
+                "proxy.host {} is reachable from other machines, so proxy.apiKey must be a unique secret of at least {MIN_EXPOSED_PROXY_API_KEY_LENGTH} characters (not a placeholder). Set a strong proxy.apiKey or bind proxy.host to 127.0.0.1.",
+                host.map(str::trim).filter(|h| !h.is_empty()).unwrap_or("0.0.0.0")
+            ));
+        }
         Ok(())
     }
+}
+
+/// Minimum `proxy.apiKey` length when the proxy listens beyond loopback.
+pub const MIN_EXPOSED_PROXY_API_KEY_LENGTH: usize = 16;
+
+/// True when `proxy.host` binds loopback only (`127.0.0.0/8`, `::1`, `localhost`). An omitted or
+/// empty host binds every IPv4 interface, and an unparsable one counts as exposed (fail closed).
+pub fn is_loopback_bind_host(host: Option<&str>) -> bool {
+    let Some(raw) = host.map(str::trim).filter(|h| !h.is_empty()) else {
+        return false;
+    };
+    if raw.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let bare = raw
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(raw);
+    bare.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn is_weak_exposed_proxy_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    key.chars().count() < MIN_EXPOSED_PROXY_API_KEY_LENGTH
+        || lower.contains("change-me")
+        || lower.contains("replace")
 }
 
 /// Strip leading UTF-8 BOM and parse JSON.
@@ -1271,7 +1316,7 @@ pub fn redact_log_line(text: &str) -> String {
         vec![
             (
                 Regex::new(
-                    r#"((?:^|[^\w-])(?i:access_token|refresh_token|id_token|accessToken|refreshToken|idToken|apiKey|api_key|x-api-key|client_secret|clientSecret|password)"?\s*[:=]\s*"?)[^"\s,}&]+"#,
+                    r#"((?:^|[^\w-])(?i:access_token|refresh_token|id_token|accessToken|refreshToken|idToken|apiKey|api_key|x-api-key|client_secret|clientSecret|password|passwordHash|password_hash|token|remoteToken)["']?\s*[:=]\s*["']?)[^"'\s,}&]+"#,
                 )
                 .unwrap(),
                 "${1}[redacted]",
@@ -1280,6 +1325,16 @@ pub fn redact_log_line(text: &str) -> String {
                 Regex::new(r#"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}"#).unwrap(),
                 "$1 [redacted]",
             ),
+            // Whole credential-bearing header values (any scheme, cookies) to the end of the line.
+            (
+                Regex::new(r#"(?i)\b(authorization|cookie|set-cookie)(["']?\s*[:=]\s*)[^\r\n]+"#)
+                    .unwrap(),
+                "${1}${2}[redacted]",
+            ),
+            (Regex::new(r#"pbkdf2-sha256\$[^\s"']+"#).unwrap(), "[redacted]"),
+            (Regex::new(r"\bkey_[0-9a-fA-F]{32,}\b").unwrap(), "[redacted]"),
+            (Regex::new(r"\bxai-[A-Za-z0-9_-]{16,}").unwrap(), "[redacted]"),
+            (Regex::new(r"\bAIza[0-9A-Za-z_-]{35}\b").unwrap(), "[redacted]"),
             (Regex::new(r"\bsk-[A-Za-z0-9_-]{16,}").unwrap(), "[redacted]"),
             (
                 Regex::new(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*").unwrap(),
@@ -1701,22 +1756,34 @@ mod tests {
         let cfg = dir.path().join("teamclaude.json");
         let lock = lock_path_of(&cfg);
 
-        // An old 0-byte lock (writer crashed between create and write) is reclaimed at once.
+        // An old 0-byte lock (writer crashed between create and write) is reclaimed at once, on
+        // its mtime alone. The watch-for-unchanged-content path needs the full grace (60 s) while
+        // the attempt gives up after 30 s, so acquiring at all proves the mtime path took it —
+        // no wall-clock bound that a loaded machine could miss.
         fs::write(&lock, b"").unwrap();
-        age_file(&lock, Duration::from_secs(60));
-        let started = Instant::now();
-        let guard = acquire_config_lock(&cfg, Duration::from_secs(10)).unwrap();
-        assert!(started.elapsed() < Duration::from_secs(3));
+        age_file(&lock, Duration::from_secs(120));
+        let guard =
+            acquire_config_lock_with_grace(&cfg, Duration::from_secs(30), Duration::from_secs(60))
+                .unwrap();
         let rec: LockRecord = serde_json::from_str(&fs::read_to_string(&lock).unwrap()).unwrap();
         assert_eq!(rec.pid, std::process::id());
         drop(guard);
         assert!(!lock.exists());
 
-        // A fresh corrupt lock is reclaimed once it stays unchanged for the grace period.
-        fs::write(&lock, b"{\"pid\":").unwrap();
+        // A fresh corrupt lock is reclaimed once it stays unchanged for the grace period. Its
+        // mtime is in the future (a skewed clock), so the mtime path can never fire and only the
+        // watched-unchanged path can: acquisition cannot come before the grace has elapsed since
+        // the attempt started, however slowly this test runs.
         let started = Instant::now();
+        fs::write(&lock, b"{\"pid\":").unwrap();
+        OpenOptions::new()
+            .write(true)
+            .open(&lock)
+            .unwrap()
+            .set_modified(SystemTime::now() + Duration::from_secs(3600))
+            .unwrap();
         let guard =
-            acquire_config_lock_with_grace(&cfg, Duration::from_secs(10), Duration::from_millis(200))
+            acquire_config_lock_with_grace(&cfg, Duration::from_secs(30), Duration::from_millis(200))
                 .unwrap();
         assert!(started.elapsed() >= Duration::from_millis(200));
         drop(guard);
@@ -1914,14 +1981,113 @@ mod tests {
             ("token 1//0gAbCdEfGhIjKlMnOpQrSt end", "token [redacted] end"),
             ("key byok-My_Custom-Secret.Value9 end", "key [redacted] end"),
             ("key byok-0123456789abcdef0123456789 end", "key [redacted] end"),
-            ("Authorization: Bearer abcdefgh12345", "Authorization: Bearer [redacted]"),
+            ("Authorization: Bearer abcdefgh12345", "Authorization: [redacted]"),
+            ("upstream said Bearer abcdefgh12345 twice", "upstream said Bearer [redacted] twice"),
         ];
         for (input, expected) in cases {
             assert_eq!(redact_log_line(input), expected, "input: {input}");
         }
         // Ordinary text is untouched.
-        for plain in ["byok surface enabled", "a/1//short", "passwords are hashed", "my_access_token_count 3"] {
+        for plain in [
+            "byok surface enabled",
+            "a/1//short",
+            "passwords are hashed",
+            "my_access_token_count 3",
+            "token refresh failed (HTTP 400)",
+            "cookies: 3 cached",
+            "x-token-count=4",
+            "keyboard_layout set",
+            "AIzaShort",
+        ] {
             assert_eq!(redact_log_line(plain), plain);
         }
+    }
+
+    #[test]
+    fn redact_log_line_covers_tokens_hashes_provider_keys_and_credential_headers() {
+        let cases = [
+            // `token` / `remoteToken` / `passwordHash` / `password_hash`, double and single quotes.
+            (r#"{"token":"rt-abcdef","x":1}"#, r#"{"token":"[redacted]","x":1}"#),
+            ("{'token': 'rt-abcdef'}", "{'token': '[redacted]'}"),
+            (r#""remoteToken": "tok-123""#, r#""remoteToken": "[redacted]""#),
+            ("{'remoteToken':'tok-123'}", "{'remoteToken':'[redacted]'}"),
+            (r#"{"passwordHash":"abc"}"#, r#"{"passwordHash":"[redacted]"}"#),
+            ("password_hash='abc'", "password_hash='[redacted]'"),
+            ("token=abc&x=1", "token=[redacted]&x=1"),
+            // PBKDF2 hashes anywhere in the text.
+            (
+                "stored pbkdf2-sha256$100000$00ff$aabbcc end",
+                "stored [redacted] end",
+            ),
+            // Provider key shapes.
+            (
+                "key key_0123456789abcdef0123456789ABCDEF ok",
+                "key [redacted] ok",
+            ),
+            ("grok xai-AbCdEf0123456789_- ok", "grok [redacted] ok"),
+            (
+                "google AIzaSyA0123456789abcdefghijklmnopqrstuv ok",
+                "google [redacted] ok",
+            ),
+            // Credential headers, whatever the scheme, to the end of the line only.
+            ("authorization: Digest user=x\nnext line", "authorization: [redacted]\nnext line"),
+            ("Cookie: sid=abc; theme=dark", "Cookie: [redacted]"),
+            ("set-cookie=sid=abc; Path=/", "set-cookie=[redacted]"),
+            (r#"{"authorization":"Basic YWxpY2U6cHc="}"#, r#"{"authorization":[redacted]"#),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(redact_log_line(input), expected, "input: {input}");
+        }
+    }
+
+    #[test]
+    fn exposed_bind_refuses_weak_proxy_key_but_loopback_keeps_accepting_it() {
+        let cfg = |host: Option<&str>, key: &str| {
+            let mut c = TeamProxyConfig::create_default(PoolKind::Anthropic);
+            c.proxy.host = host.map(str::to_string);
+            c.proxy.api_key = Some(key.to_string());
+            c
+        };
+        let strong = "tc-7f3a9c1e5b2d4f6a8c0e";
+        // Empty keys never start, whatever the bind.
+        for host in [Some("127.0.0.1"), Some("0.0.0.0"), None] {
+            assert!(cfg(host, "  ").assert_safe_for_server().is_err(), "{host:?}");
+        }
+        // Loopback binds keep accepting short/placeholder keys (tests, local-only installs).
+        for host in ["127.0.0.1", "localhost", "LOCALHOST", "::1", "[::1]", "127.0.0.2"] {
+            for key in ["k", "short-key", "tc-change-me-to-a-secret", "replace", strong] {
+                assert!(cfg(Some(host), key).assert_safe_for_server().is_ok(), "{host} {key}");
+            }
+        }
+        // Exposed binds (omitted host = 0.0.0.0, wildcard, external IP, unparsable).
+        for host in [None, Some(""), Some("0.0.0.0"), Some("::"), Some("[::]"), Some("192.168.1.20"), Some("my-host")] {
+            for weak in ["k", "fifteen-chars-x", "tc-change-me-to-a-secret", "replace", "please-REPLACE-this-key"] {
+                let err = cfg(host, weak).assert_safe_for_server().unwrap_err().to_string();
+                assert!(err.contains("proxy.apiKey"), "{host:?} {weak}: {err}");
+                assert!(!err.contains(weak), "the key must not be echoed: {err}");
+            }
+            assert!(cfg(host, strong).assert_safe_for_server().is_ok(), "{host:?}");
+            assert!(cfg(host, "sixteen-chars-ok").assert_safe_for_server().is_ok(), "{host:?}");
+        }
+        // A generated default config (loopback host + CSPRNG key) is always safe, even exposed.
+        let mut generated = TeamProxyConfig::create_default(PoolKind::Codex);
+        assert!(generated.assert_safe_for_server().is_ok());
+        generated.proxy.host = Some("0.0.0.0".to_string());
+        assert!(generated.assert_safe_for_server().is_ok());
+    }
+
+    #[test]
+    fn overload_backoff_fields_round_trip_in_camel_case() {
+        let cfg: TeamProxyConfig =
+            parse_json_text(r#"{"overloadBackoffBaseMs":50,"overloadBackoffCapMs":75}"#).unwrap();
+        assert_eq!(cfg.overload_backoff_base_ms, Some(50));
+        assert_eq!(cfg.overload_backoff_cap_ms, Some(75));
+        assert!(cfg.extra.is_empty());
+        let raw = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(raw["overloadBackoffBaseMs"], 50);
+        assert_eq!(raw["overloadBackoffCapMs"], 75);
+        let unset = serde_json::to_value(TeamProxyConfig::create_default(PoolKind::Anthropic)).unwrap();
+        assert!(unset.get("overloadBackoffBaseMs").is_none());
+        assert!(unset.get("overloadBackoffCapMs").is_none());
     }
 }

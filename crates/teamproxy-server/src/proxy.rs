@@ -45,12 +45,14 @@ use teamproxy_core::account_manager::{
     ANTHROPIC_MODEL_NOT_FOUND_TTL_MS, CODEX_MODEL_UNSUPPORTED_TTL_MS,
 };
 use teamproxy_core::byok::{
-    admit_byok, apply_byok_request, clear_shared_byok_basic_auth, constant_time_key_matches,
+    admit_byok, apply_byok_request, canonical_byok_pathname, clear_shared_byok_basic_auth,
+    constant_time_key_matches,
     disable_byok, enable_byok, ensure_shared_byok_config, format_byok_base_url,
     is_allowed_byok_upstream_path, match_byok_surface, normalize_byok_config_with_shared,
     normalize_prefix, rotate_byok_key, rotate_shared_byok_key, scrub_byok_headers_only,
     set_shared_byok_basic_auth, set_shared_byok_enabled, should_auto_fill_byok_key,
-    verify_byok_request_auth_async, NormalizedByokConfig, SharedByokConfig, CLIENT_CREDENTIAL_PATHS,
+    verify_byok_request_auth_limited, ByokAuthOutcome, NormalizedByokConfig, SharedByokConfig,
+    CLIENT_CREDENTIAL_PATHS,
     DEFAULT_BYOK_PREFIX, PREFLIGHT_HEADERS,
 };
 use teamproxy_core::codex_reset_credits::{
@@ -70,7 +72,8 @@ use teamproxy_core::providers::agy::{
     AGY_EXHAUSTED_FALLBACK_MS, AGY_MODEL_CATALOG_TTL_MS,
 };
 use teamproxy_core::providers::gateway::{
-    is_openrouter_target, join_gateway_upstream_url, resolve_account_base_url,
+    check_gateway_request_target, is_openrouter_target, join_gateway_upstream_url,
+    resolve_account_base_url,
     DEFAULT_OPENROUTER_REFERER, DEFAULT_OPENROUTER_TITLE,
 };
 use teamproxy_core::providers::anthropic::{is_anthropic_model_not_found, model_quota_label};
@@ -107,6 +110,9 @@ pub const TEAMPROXY_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// TCP/TLS handshake bound for upstream connections.
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Cursor h2c: TCP + TLS + h2 handshake bound per upstream attempt (no config knob exists for
+/// it; a stalled handshake must fail over to the next account well before the response bound).
+const CURSOR_H2_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Defaults mirroring the canonical server (`DEFAULT_*` in `src/server.js` / `src/index.js`).
 const DEFAULT_MAX_REQUEST_BYTES: usize = 33_554_432;
 const DEFAULT_MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
@@ -371,6 +377,9 @@ struct ServerShared {
     remote_failures: AtomicU32,
     /// Cursor pool: the isolated OpenAI lane (`cursorOpenAI.enabled: false` → `None`).
     cursor_lane: Option<Arc<CursorLane>>,
+    /// The listener is bound to a loopback address (`proxy.host` 127.0.0.1 / ::1 / localhost):
+    /// every caller is local, so the loopback `Host` fence applies to all of them.
+    bind_is_loopback: bool,
 }
 
 struct RemoteCache {
@@ -405,10 +414,12 @@ impl ServerShared {
         cache.remote.clone()
     }
 
-    /// Replace the long-lived config copy, re-deriving the BYOK view and the remote cache.
+    /// Replace the long-lived config copy, re-deriving the BYOK view, the remote cache and the
+    /// warm-up controller's own settings copy (one install path for every reload and edit).
     /// The runtime-bound port (`proxy.port`, possibly an OS-assigned ephemeral port) is kept:
     /// the disk value is the configured port, not the socket this process actually owns.
     fn install_config(&self, mut next: TeamProxyConfig) {
+        self.warmup.apply_config(&next);
         {
             let mut cfg = self.config.write().unwrap();
             next.proxy.port = cfg.proxy.port;
@@ -549,23 +560,25 @@ impl TokenPersister {
                 // Shutting down: make one last attempt now instead of losing a rotated token.
                 _ = self.shut_rx.changed() => last_attempt = true,
             }
-            // A later refresh or import replaced the credential (and saves its own), or the
-            // account is gone: nothing of ours is left to save.
-            let still_ours = self.shared.upgrade().is_none_or(|s| {
-                s.account_manager.still_holds_tokens(
-                    event.account_id,
-                    &event.new_tokens.access_token,
-                    event.new_tokens.refresh_token.as_deref(),
-                )
-            });
-            if !still_ours {
-                return;
-            }
+            // The retry re-checks (under the save lock) that the credential is still ours.
         }
     }
 
     async fn save_once(&self, event: &TokenRefreshEvent) -> Result<()> {
         let _order = self.persist_lock.lock().await;
+        // Checked under the save lock: while this save waited, a newer refresh or an import may
+        // have replaced the credential (its own save carries the newer tokens) or the account was
+        // removed — writing ours now would only land an older token after the newer one.
+        let still_ours = self.shared.upgrade().is_none_or(|s| {
+            s.account_manager.still_holds_tokens(
+                event.account_id,
+                &event.new_tokens.access_token,
+                event.new_tokens.refresh_token.as_deref(),
+            )
+        });
+        if !still_ours {
+            return Ok(());
+        }
         let path = self.config_path.clone();
         let ev = event.clone();
         let outcome = tokio::task::spawn_blocking(move || {
@@ -583,6 +596,12 @@ impl TokenPersister {
         let Some(PersistedTokens { account: disk, conflict }) = outcome else {
             return Ok(());
         };
+        info!(
+            "[{}] Saved the refreshed token for account \"{}\" to disk{}",
+            self.pool.display_title(),
+            event.name,
+            if conflict { " (a newer disk credential was kept)" } else { "" }
+        );
         let Some(shared) = self.shared.upgrade() else {
             return Ok(());
         };
@@ -628,6 +647,11 @@ impl MetaPersister {
             let pool = this.pool;
             let ev = event.clone();
             let saved = run_blocking(move || {
+                // A flag is mirrored into an existing config only: a deleted config file (the
+                // operator removed the pool) is never recreated holding just this account flag.
+                if !path.exists() {
+                    return Err(anyhow!("config file {} no longer exists", path.display()));
+                }
                 atomic_config_update(&path, pool, |cfg| {
                     let Some(i) =
                         find_account_index_by_identity(&cfg.accounts, ev.account_uuid.as_deref(), &ev.name)
@@ -691,7 +715,7 @@ async fn ensure_agy_oauth_client(
     if client.source != "config" {
         if let Some(path) = config_path.map(std::path::Path::to_path_buf) {
             let (id, secret) = (client.client_id.clone(), client.client_secret.clone());
-            run_blocking(move || {
+            let cached = run_blocking(move || {
                 atomic_config_update(&path, PoolKind::Agy, |cfg| {
                     if cfg.pool_kind() != PoolKind::Agy {
                         return Err(anyhow!("not an Antigravity (agy) config — not writing to it"));
@@ -701,7 +725,21 @@ async fn ensure_agy_oauth_client(
                     Ok(())
                 })
             })
-            .await?;
+            .await;
+            // The client was verified against the token endpoint: a cache that cannot be
+            // written only costs a re-probe after a restart, never this run's refreshes.
+            match cached {
+                Ok(_) => info!(
+                    "[{}] Cached the verified OAuth client ({}) in the config file.",
+                    PoolKind::Agy.display_title(),
+                    client.source
+                ),
+                Err(e) => warn!(
+                    "[{}] Verified OAuth client could not be cached in the config file: {}",
+                    PoolKind::Agy.display_title(),
+                    redact_log_line(&format!("{e:#}"))
+                ),
+            }
         }
     }
     Ok(client)
@@ -848,8 +886,9 @@ pub async fn start_proxy_server(
                 config.agy_oauth_client_secret = Some(client.client_secret);
             }
             Err(e) => warn!(
-                "[TeamAgy] {} Token refresh is unavailable until it is configured.",
-                redact_log_line(&e.to_string())
+                "[{}] {} Token refresh is unavailable until it is configured.",
+                pool.display_title(),
+                redact_log_line(&format!("{e:#}"))
             ),
         }
     }
@@ -1007,6 +1046,7 @@ pub async fn start_proxy_server(
         remote_cache: Mutex::new(remote_cache),
         remote_failures: AtomicU32::new(0),
         cursor_lane,
+        bind_is_loopback: bind_ip.is_loopback(),
     });
 
     let (shut_tx, shut_rx) = watch::channel(false);
@@ -1101,6 +1141,8 @@ async fn handle_tcp_connection(mut stream: TcpStream, peer: SocketAddr, shared: 
             let prefixed = PrefixedStream::new(head.to_vec(), stream);
             if is_h2_preface_head(&head) {
                 let cfg = shared.config.read().unwrap().clone();
+                // The same request/response bounds as the HTTP/1.1 path (one `IoLimits` rule).
+                let limits = IoLimits::from_config(&cfg);
                 let h2_ctx = CursorH2Context {
                     account_manager: shared.account_manager.clone(),
                     api_upstream: cfg.effective_upstream(),
@@ -1109,9 +1151,12 @@ async fn handle_tcp_connection(mut stream: TcpStream, peer: SocketAddr, shared: 
                         .unwrap_or_else(|| CURSOR_DEFAULT_AGENT_UPSTREAM.to_string()),
                     active_streams: shared.active_requests.clone(),
                     draining: shared.draining.clone(),
-                    max_request_bytes: cfg.max_request_bytes.unwrap_or(33_554_432),
-                    rate_limit_failovers: cfg.rate_limit_failovers.unwrap_or(1),
+                    max_request_bytes: limits.max_request_bytes,
                     queue_timeout_ms: cfg.overflow_queue_timeout_ms.unwrap_or(15_000),
+                    connect_timeout: CURSOR_H2_CONNECT_TIMEOUT,
+                    response_timeout: limits.upstream_response_timeout,
+                    stream_idle_timeout: limits.stream_idle_timeout,
+                    warmup: Some(shared.warmup.clone()),
                 };
                 serve_cursor_h2_connection(prefixed, peer, h2_ctx).await;
                 return;
@@ -1215,6 +1260,8 @@ async fn handle_http_request(
 
     let is_remote_serve = serve_req && peer_is_loopback;
     let is_local = peer_is_loopback && !serve_req;
+    let host_fence =
+        loopback_host_fence_applies(is_remote_serve, shared.bind_is_loopback, peer_is_loopback);
 
     // Draining (graceful shutdown): refuse new work and close the connection so the client
     // reconnects to the next server. The status probe and a local Cursor lane call (it belongs
@@ -1289,6 +1336,11 @@ async fn handle_http_request(
                 StatusCode::UNAUTHORIZED,
                 json!({ "error": { "type": "authentication_error", "message": "Invalid proxy API key." } }),
             );
+        }
+        if host_fence {
+            if let Some(denied) = loopback_request_fence(&headers) {
+                return denied;
+            }
         }
         return handle_teamclaude_control(req, method, &ctrl_path, &headers, peer_is_loopback, proxy_key_ok, shared)
             .await;
@@ -1370,13 +1422,26 @@ async fn handle_http_request(
             }
         }
         // Constant-time BYOK verification: shared master key, pool key, or HTTP Basic Auth
-        // (does NOT inherit localhost auth bypass).
-        if !verify_byok_request_auth_async(&headers, &byok_cfg).await {
-            shared.byok_stats.rejected.fetch_add(1, Ordering::Relaxed);
-            return json_response(
-                StatusCode::UNAUTHORIZED,
-                json!({ "error": { "type": "authentication_error", "message": "Invalid BYOK API key." } }),
-            );
+        // (does NOT inherit localhost auth bypass). A Basic Auth check needs one of the few
+        // process-wide PBKDF2 slots and runs off the async workers; with every slot busy the
+        // request is deferred (429), so a Basic Auth flood cannot pin the CPU or the reactor.
+        match verify_byok_request_auth_limited(&headers, &byok_cfg).await {
+            ByokAuthOutcome::Authorized => {}
+            ByokAuthOutcome::Busy => {
+                shared.byok_stats.rejected.fetch_add(1, Ordering::Relaxed);
+                return json_response_with_retry(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    json!({ "error": { "type": "rate_limit_error", "message": "BYOK Basic Auth verification is busy; retry shortly." } }),
+                    1,
+                );
+            }
+            ByokAuthOutcome::Denied => {
+                shared.byok_stats.rejected.fetch_add(1, Ordering::Relaxed);
+                return json_response(
+                    StatusCode::UNAUTHORIZED,
+                    json!({ "error": { "type": "authentication_error", "message": "Invalid BYOK API key." } }),
+                );
+            }
         }
         // BYOK admission gate: yield when pool headroom is thin or BYOK concurrency is full.
         // The in-flight slot is reserved atomically here (CAS) and held by a guard from now on.
@@ -1395,11 +1460,20 @@ async fn handle_http_request(
             );
         }
         byok_guard = Some(ByokInflightGuard(shared.clone()));
-    } else if !peer_is_loopback && !is_remote_serve && !proxy_key_ok {
-        return json_response(
-            StatusCode::UNAUTHORIZED,
-            json!({ "error": { "type": "authentication_error", "message": "Invalid proxy API key." } }),
-        );
+    } else {
+        if !peer_is_loopback && !is_remote_serve && !proxy_key_ok {
+            return json_response(
+                StatusCode::UNAUTHORIZED,
+                json!({ "error": { "type": "authentication_error", "message": "Invalid proxy API key." } }),
+            );
+        }
+        // Inference, Cursor OpenAI and lane paths ride the pool's credentials: a rebound or
+        // cross-site browser page must not reach them through the loopback trust path.
+        if host_fence {
+            if let Some(denied) = loopback_request_fence(&headers) {
+                return denied;
+            }
+        }
     }
 
     // Cursor lane fence: lane paths are loopback-only (whatever the pool — meaningless elsewhere).
@@ -1473,7 +1547,23 @@ async fn handle_http_request(
     //    - Anthropic BYOK injects Claude Code `system` marker + scrubs browser headers.
     //    - Non-Anthropic BYOK (Codex/Agy/Grok/Cursor/Gateway) ONLY scrubs browser headers
     //      and preserves request body bytes untouched!
-    let effective_target = byok_match
+    //    A BYOK request goes upstream on the pathname the allow-list judged (decoded, collapsed,
+    //    trailing-slash trimmed) plus its original query — never the still-encoded spelling,
+    //    which the upstream could decode into a path the allow-list never saw.
+    let byok_target = match byok_match.as_deref() {
+        Some(matched) => {
+            let (path, query) = matched.split_at(matched.find('?').unwrap_or(matched.len()));
+            let Some(canonical) = canonical_byok_pathname(path) else {
+                return json_response(
+                    StatusCode::NOT_FOUND,
+                    json!({ "error": { "type": "not_found_error", "message": "Path is not reachable on the BYOK surface." } }),
+                );
+            };
+            Some(format!("{canonical}{query}"))
+        }
+        None => None,
+    };
+    let effective_target = byok_target
         .clone()
         .or_else(|| lane_target.clone())
         .unwrap_or_else(|| raw_target.clone());
@@ -1498,7 +1588,7 @@ async fn handle_http_request(
     if pool == PoolKind::Cursor && lane_target.is_none() && is_cursor_openai_path(effective_pathname) {
         if let Some(lane) = shared.cursor_lane.clone() {
             return lane
-                .handle_openai(&method, &effective_target, &body_bytes, &shared.account_manager)
+                .handle_openai(&method, &effective_target, &headers, &body_bytes, &shared.account_manager)
                 .await
                 .map(|b| b.map_err(|never: Infallible| match never {}).boxed());
         }
@@ -1642,8 +1732,11 @@ fn admit_local_teamproxy(
         .api_key
         .clone()
         .filter(|k| !k.is_empty());
+    // A token left behind by `remote off` is not a live credential: only an enabled remote
+    // surface lends its token to the local control plane.
     let remote_token = shared
         .current_remote()
+        .filter(|r| r.enabled)
         .and_then(|r| r.token)
         .filter(|t| !t.is_empty());
     if proxy_key.is_none() && remote_token.is_none() {
@@ -1665,6 +1758,36 @@ fn admit_local_teamproxy(
         StatusCode::UNAUTHORIZED,
         json!({ "type": "error", "error": { "type": "authentication_error", "message": "The teamproxy surface needs the proxy API key or the remote token." } }),
     ))
+}
+
+/// Whether a non-BYOK request rides the loopback trust path and so must carry a loopback `Host`
+/// (DNS-rebinding fence). True when the listener itself is loopback-bound or the peer is a
+/// loopback socket — not for a Tailscale-served request (its `Host` is the tailnet name), and not
+/// for a direct non-loopback peer of an all-interfaces bind (a Docker container dialing
+/// `host.docker.internal` with the proxy API key: authenticated by that key, not by locality).
+fn loopback_host_fence_applies(is_remote_serve: bool, bind_is_loopback: bool, peer_is_loopback: bool) -> bool {
+    !is_remote_serve && (bind_is_loopback || peer_is_loopback)
+}
+
+/// DNS-rebinding / CSRF fence for a non-BYOK request on the loopback trust path: the `Host`
+/// must name a loopback address and the request must not carry browser cross-site markers.
+/// A missing `Host` passes: every browser sends one (a page cannot remove it), so a request
+/// without it is a local raw client (HTTP/1.0), not a rebound page; a repeated `Host`, a
+/// non-text one or a non-loopback name is refused.
+fn loopback_request_fence(headers: &HeaderMap) -> Option<Response<BoxBody>> {
+    let mut hosts = headers.get_all(http::header::HOST).iter();
+    let host_ok = match (hosts.next(), hosts.next()) {
+        (None, _) => true,
+        (Some(h), None) => is_loopback_host(h.to_str().ok().map(str::trim)),
+        (Some(_), Some(_)) => false,
+    };
+    if !host_ok || is_cross_site(headers) {
+        return Some(json_response(
+            StatusCode::FORBIDDEN,
+            json!({ "type": "error", "error": { "type": "permission_error", "message": "Cross-site or non-loopback-host request to a local proxy surface." } }),
+        ));
+    }
+    None
 }
 
 enum BodyReadError {
@@ -1716,7 +1839,7 @@ fn body_read_error_response(err: BodyReadError) -> Response<BoxBody> {
         ),
         BodyReadError::Io(e) => (
             StatusCode::BAD_REQUEST,
-            format!("Failed reading request body: {e}"),
+            format!("Failed reading request body: {}", redact_log_line(&e)),
         ),
     };
     Response::builder()
@@ -1731,16 +1854,25 @@ fn body_read_error_response(err: BodyReadError) -> Response<BoxBody> {
 }
 
 /// Read a small JSON control body. `Ok(Value::Null)` for an empty body; `Err` carries the
-/// 413/408/400 (too large, timed out, broken, or not JSON) to answer with.
+/// 413/408/400 (too large, timed out, broken, or not JSON) to answer with. A non-empty body must
+/// be declared `application/json` (415 otherwise): a browser can send a "simple" cross-site
+/// `text/plain` POST without a CORS preflight, and that body must never reach a control action.
 async fn read_control_json(
-    body: Incoming,
+    req: Request<Incoming>,
     timeout: Duration,
 ) -> std::result::Result<Value, Response<BoxBody>> {
-    let raw = read_bounded_body(body, CONTROL_BODY_MAX_BYTES, timeout)
+    let json_declared = teamproxy_core::byok::is_json_content_type(req.headers());
+    let raw = read_bounded_body(req.into_body(), CONTROL_BODY_MAX_BYTES, timeout)
         .await
         .map_err(body_read_error_response)?;
     if raw.is_empty() {
         return Ok(Value::Null);
+    }
+    if !json_declared {
+        return Err(json_response(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            json!({ "error": { "type": "invalid_request_error", "message": "Control request bodies must be sent as Content-Type: application/json." } }),
+        ));
     }
     serde_json::from_slice(&raw).map_err(|_| {
         json_response(
@@ -1834,7 +1966,7 @@ async fn handle_teamclaude_control(
     }
 
     if method == Method::POST && path == "/teamclaude/rotate" {
-        let parsed = match read_control_json(req.into_body(), body_timeout).await {
+        let parsed = match read_control_json(req, body_timeout).await {
             Ok(v) => v,
             Err(resp) => return resp,
         };
@@ -1959,6 +2091,17 @@ async fn handle_teamproxy_control(
         return json_response(StatusCode::OK, body);
     }
 
+    // The shared BYOK master key and its Basic Auth unlock every pool on this machine: reading or
+    // changing them is a local operator action, never one a Tailscale-served caller may take.
+    if is_remote_serve
+        && (path == "/teamproxy/byok/shared" || path.starts_with("/teamproxy/byok/shared/"))
+    {
+        return json_response(
+            StatusCode::FORBIDDEN,
+            json!({ "error": { "type": "permission_error", "message": "Shared BYOK settings are local-only." } }),
+        );
+    }
+
     // BYOK management endpoints (`/teamproxy/byok/status|enable|disable|rotate` & `/teamproxy/byok/shared/*`)
     if method == Method::GET && path == "/teamproxy/byok/status" {
         let (byok_norm, _) = shared.resolve_byok_config();
@@ -1969,6 +2112,8 @@ async fn handle_teamproxy_control(
             .as_ref()
             .and_then(|b| b.api_key.clone())
             .unwrap_or_default();
+        // Plaintext keys are shown to the local operator only; a remote caller learns whether
+        // they exist (`hasKey` / `hasSharedKey`), never their value.
         return json_response(
             StatusCode::OK,
             json!({
@@ -1977,14 +2122,14 @@ async fn handle_teamproxy_control(
                 "prefix": byok_norm.prefix,
                 "baseUrl": format_byok_base_url(port, &byok_norm.prefix),
                 "hasKey": !stored_key.is_empty() || !byok_norm.api_key.is_empty(),
-                "apiKey": if byok_norm.enabled && !byok_norm.api_key.is_empty() {
+                "apiKey": if !is_remote_serve && byok_norm.enabled && !byok_norm.api_key.is_empty() {
                     Value::String(byok_norm.api_key.clone())
                 } else {
                     Value::Null
                 },
                 "sharedEnabled": byok_norm.shared_enabled,
                 "hasSharedKey": !byok_norm.shared_api_key.is_empty(),
-                "sharedApiKey": if !byok_norm.shared_api_key.is_empty() {
+                "sharedApiKey": if !is_remote_serve && !byok_norm.shared_api_key.is_empty() {
                     Value::String(byok_norm.shared_api_key.clone())
                 } else {
                     Value::Null
@@ -2069,14 +2214,14 @@ async fn handle_teamproxy_control(
             Err(e) => {
                 return json_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    json!({ "error": { "type": "byok_shared_rotate_failed", "message": e.to_string() } }),
+                    json!({ "error": { "type": "byok_shared_rotate_failed", "message": redact_log_line(&e.to_string()) } }),
                 );
             }
         }
     }
 
     if path == "/teamproxy/byok/shared/auth" {
-        let body_json: Value = match read_control_json(req.into_body(), body_timeout).await {
+        let body_json: Value = match read_control_json(req, body_timeout).await {
             Ok(v) if v.is_object() => v,
             Err(resp) => return resp,
             Ok(_) => {
@@ -2137,7 +2282,7 @@ async fn handle_teamproxy_control(
                 Err(e) => {
                     return json_response(
                         StatusCode::INTERNAL_SERVER_ERROR,
-                        json!({ "error": { "type": "byok_shared_auth_failed", "message": e.to_string() } }),
+                        json!({ "error": { "type": "byok_shared_auth_failed", "message": redact_log_line(&e.to_string()) } }),
                     );
                 }
             }
@@ -2149,7 +2294,7 @@ async fn handle_teamproxy_control(
                 Err(e) => {
                     return json_response(
                         StatusCode::INTERNAL_SERVER_ERROR,
-                        json!({ "error": { "type": "byok_shared_auth_failed", "message": e.to_string() } }),
+                        json!({ "error": { "type": "byok_shared_auth_failed", "message": redact_log_line(&e.to_string()) } }),
                     );
                 }
             }
@@ -2161,7 +2306,7 @@ async fn handle_teamproxy_control(
                 Err(e) => {
                     return json_response(
                         StatusCode::BAD_REQUEST,
-                        json!({ "error": { "type": "invalid_request_error", "message": e.to_string() } }),
+                        json!({ "error": { "type": "invalid_request_error", "message": redact_log_line(&e.to_string()) } }),
                     );
                 }
             }
@@ -2182,10 +2327,18 @@ async fn handle_teamproxy_control(
     }
 
     if path == "/teamproxy/byok/enable" {
-        let body_json = match read_control_json(req.into_body(), body_timeout).await {
+        let body_json = match read_control_json(req, body_timeout).await {
             Ok(v) => v,
             Err(resp) => return resp,
         };
+        // `allowLocalWithoutKey` opens BYOK to every local process without a key: a local
+        // operator decision a remote caller may not make (refused, not silently ignored).
+        if is_remote_serve && body_json.get("allowLocalWithoutKey").is_some() {
+            return json_response(
+                StatusCode::FORBIDDEN,
+                json!({ "error": { "type": "permission_error", "message": "allowLocalWithoutKey can only be changed locally." } }),
+            );
+        }
         let allow_local = body_json
             .get("allowLocalWithoutKey")
             .and_then(|v| v.as_bool());
@@ -2219,7 +2372,7 @@ async fn handle_teamproxy_control(
             Err(e) => {
                 return json_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    json!({ "error": { "type": "byok_enable_failed", "message": e.to_string() } }),
+                    json!({ "error": { "type": "byok_enable_failed", "message": redact_log_line(&e.to_string()) } }),
                 );
             }
         }
@@ -2239,7 +2392,7 @@ async fn handle_teamproxy_control(
             Err(e) => {
                 return json_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    json!({ "error": { "type": "byok_disable_failed", "message": e.to_string() } }),
+                    json!({ "error": { "type": "byok_disable_failed", "message": redact_log_line(&e.to_string()) } }),
                 );
             }
         }
@@ -2258,7 +2411,7 @@ async fn handle_teamproxy_control(
             Err(e) => {
                 return json_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    json!({ "error": { "type": "byok_rotate_failed", "message": e.to_string() } }),
+                    json!({ "error": { "type": "byok_rotate_failed", "message": redact_log_line(&e.to_string()) } }),
                 );
             }
         }
@@ -2323,7 +2476,7 @@ async fn handle_teamproxy_control(
         );
     };
 
-    let body_json = match read_control_json(req.into_body(), body_timeout).await {
+    let body_json = match read_control_json(req, body_timeout).await {
         Ok(v) => v,
         Err(resp) => return resp,
     };
@@ -2418,12 +2571,20 @@ async fn handle_teamproxy_control(
         }
         Err(e) => json_response(
             StatusCode::INTERNAL_SERVER_ERROR,
-            json!({ "error": { "type": "account_action_failed", "message": e.to_string() } }),
+            json!({ "error": { "type": "account_action_failed", "message": redact_log_line(&e.to_string()) } }),
         ),
     }
 }
 
 // ── Untouched raw relay (`/v1/oauth/token`) ──────────────────────────────
+
+/// The credential of a `Bearer` authorization value (scheme matched case-insensitively,
+/// surrounding whitespace ignored); `None` for any other scheme or an empty token.
+fn bearer_credential(value: &str) -> Option<&str> {
+    let (scheme, token) = value.trim().split_once(' ')?;
+    let token = token.trim();
+    (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
+}
 
 async fn relay_raw(
     shared: &ServerShared,
@@ -2453,8 +2614,10 @@ async fn relay_raw(
         {
             continue;
         }
+        // Every `Authorization` value is judged (the map iterates repeated headers one by one),
+        // and the scheme is case-insensitive (RFC 9110 §11.1): `bearer <proxy key>` stays home too.
         if k == http::header::AUTHORIZATION {
-            let bearer = v.to_str().ok().and_then(|s| s.strip_prefix("Bearer "));
+            let bearer = v.to_str().ok().and_then(bearer_credential);
             if proxy_key
                 .as_deref()
                 .is_some_and(|pk| constant_time_key_matches(bearer, pk))
@@ -2481,7 +2644,11 @@ async fn relay_raw(
     let resp = match tokio::time::timeout_at(deadline, req.send()).await {
         Ok(Ok(resp)) => resp,
         Ok(Err(e)) => {
-            warn!("[TeamClaude] Raw relay error: {}", redact_log_line(&e.without_url().to_string()));
+            warn!(
+                "[{}] Raw relay error: {}",
+                shared.account_manager.pool_kind().display_title(),
+                redact_log_line(&e.without_url().to_string())
+            );
             return proxy_error_response(StatusCode::BAD_GATEWAY, "Upstream unreachable");
         }
         Err(_) => return proxy_error_response(StatusCode::BAD_GATEWAY, "Upstream response timed out."),
@@ -2570,6 +2737,19 @@ async fn forward_request(
     let mut guards = Some(guards);
     let cfg = shared.config.read().unwrap().clone();
     let pool = cfg.pool_kind();
+    if pool == PoolKind::Gateway {
+        // A path that would climb out of the gateway base is the client's fault: refuse it before
+        // any account is spent instead of reporting it as an upstream connection failure.
+        if let Err(err) = check_gateway_request_target(&target) {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                json!({
+                    "type": "error",
+                    "error": { "type": "invalid_request_error", "message": err.to_string() }
+                }),
+            );
+        }
+    }
     let limits = IoLimits::from_config(&cfg);
     // Codex runtimes can keep a deprecated field after a model upgrade (normalizeCodexRequestBody).
     let orig_body = if pool == PoolKind::Codex {
@@ -2640,8 +2820,11 @@ async fn forward_request(
     // forgets to spend one: it counts passes since the last timed wait (a continuity request
     // may legitimately wait many times inside its deadline) and is sized so no budgeted path
     // reaches it.
+    // Each fallback model restarts the exclusions, so every model in the chain may walk the
+    // whole pool again: the guard grows by one pool walk per fallback model.
     let n_accounts = shared.account_manager.account_count().max(1);
-    let loop_guard = n_accounts * (overload_policy().max_retries as usize + 2) + fallback_queue.len() + 16;
+    let overload = overload_policy(&cfg);
+    let loop_guard = n_accounts * (overload.max_retries as usize + 2) + fallback_queue.len() * n_accounts + 16;
     let mut passes_since_wait = 0usize;
     loop {
         // A global (non-exhaustion) 429 opened the shared cooldown: wait it out inside the
@@ -2946,8 +3129,14 @@ async fn forward_request(
                             && !shared.account_manager.is_refresh_unhelpful(acct.id)
                         {
                             forced_refresh_tried = true;
-                            if let Ok(Some(new_toks)) =
-                                shared.account_manager.ensure_token_fresh(acct.id, true).await
+                            // Refresh only if the refused token is still the account's: when N
+                            // concurrent requests hit the same 401, the first one rotates and the
+                            // rest retry on its token — a rotating provider (Grok, Codex) is never
+                            // spun N times, revoking each refresh token it just issued.
+                            if let Ok(Some(new_toks)) = shared
+                                .account_manager
+                                .ensure_token_fresh_if_matching(acct.id, &live_cred)
+                                .await
                             {
                                 refreshed_on_401 = true;
                                 live_cred = new_toks.access_token;
@@ -3139,6 +3328,7 @@ async fn forward_request(
                     am: shared.account_manager.clone(),
                     warmup: shared.warmup.clone(),
                     acct_id: acct.id,
+                    acct_name: acct.name.clone(),
                     refresh_on_end: status
                         .is_success()
                         .then(|| UsageRefresh::after(pool, &target))
@@ -3358,7 +3548,8 @@ async fn forward_request(
                     );
                     if let Some((merged_bytes, restored)) = preserved {
                         tracing::warn!(
-                            "[TeamAgy] fetchAvailableModels 응답에서 누락된 모델 {restored}개를 직전 정상 카탈로그에서 보전했습니다."
+                            "[{}] fetchAvailableModels 응답에서 누락된 모델 {restored}개를 직전 정상 카탈로그에서 보전했습니다.",
+                            pool.display_title()
                         );
                         Bytes::from(merged_bytes)
                     } else {
@@ -3388,10 +3579,18 @@ async fn forward_request(
                 if still_live && !ended {
                     auth401.insert(acct.id, dispatched_at);
                 }
-                if shared
+                let switching = shared
                     .account_manager
-                    .has_candidate(Some(&exclude), current_model.as_deref())
-                {
+                    .has_candidate(Some(&exclude), current_model.as_deref());
+                warn!(
+                    "[{}] HTTP 401 from account \"{}\"{}{} — {}",
+                    pool.display_title(),
+                    acct.name,
+                    if forced_refresh_tried { " after a token refresh" } else { "" },
+                    if ended { " (subscription cancellation passed)" } else { "" },
+                    if switching { "switching to another account" } else { "no other account left" }
+                );
+                if switching {
                     continue;
                 }
                 return build_buffered_response(StatusCode::UNAUTHORIZED, &headers, body);
@@ -3399,7 +3598,8 @@ async fn forward_request(
             AttemptOutcome::SubscriptionDisabled403 { headers, body } => {
                 drop(slot);
                 warn!(
-                    "[TeamClaude] 403 subscription access disabled on \"{}\" — marking account error and switching",
+                    "[{}] 403 subscription access disabled on \"{}\" — marking account error and switching",
+                    pool.display_title(),
                     acct.name
                 );
                 exclude.insert(acct.id);
@@ -3454,6 +3654,14 @@ async fn forward_request(
                 stale_after_reset,
             } => {
                 drop(slot);
+                info!(
+                    "[{}] HTTP 429 from account \"{}\" (model {}, retry-after {}ms{}) — judging exhaustion and failover",
+                    pool.display_title(),
+                    acct.name,
+                    current_model.as_deref().unwrap_or("-"),
+                    parse_retry_after_ms(&headers, now_ms()),
+                    if stale_after_reset { ", dispatched before a reset credit" } else { "" }
+                );
                 if matches!(pool, PoolKind::Anthropic | PoolKind::Codex)
                     && !headers.contains_key("retry-after")
                 {
@@ -3548,7 +3756,11 @@ async fn forward_request(
                                 credits_mark_ttl_ms(&headers, m),
                             );
                             exclude.insert(acct.id);
-                            if shared.account_manager.has_candidate(Some(&exclude), Some(m)) {
+                            // Replay while an account may still serve the model, or a
+                            // configured fallback model remains (like the 404 entitlement case).
+                            if shared.account_manager.has_candidate(Some(&exclude), Some(m))
+                                || !fallback_queue.is_empty()
+                            {
                                 continue;
                             }
                             return build_buffered_response(StatusCode::TOO_MANY_REQUESTS, &headers, body);
@@ -3618,13 +3830,18 @@ async fn forward_request(
                 // Failover budget spent: a continuity request cools down internally (the shared
                 // cooldown every continuity request waits on at the top of the loop) and retries
                 // the fleet. BYOK never opens it — that would stall every other client.
-                let policy = overload_policy();
+                let policy = &overload;
                 let deadline_open = continuity_deadline.is_some_and(|d| now_ms() < d);
                 let legacy_open = continuity_deadline.is_none() && overload_retries < policy.max_retries;
                 if continuity_enabled && !is_byok && (deadline_open || legacy_open) {
-                    // Canonical: the upstream retry-after (default 60 s, clamped to 1 s..5 min).
+                    // Canonical: the upstream retry-after (default 60 s, clamped to 1 s..5 min),
+                    // but one shared-cooldown sleep never exceeds `continuityMaxSleepMs`: a long
+                    // retry-after is re-checked in bounded steps like the exhaustion sleep, never
+                    // one wait that stalls every continuity request on this proxy for minutes.
                     let retry_ms = parse_retry_after_secs(&headers, 60, 300) * 1000;
-                    let wait_ms = retry_ms.max(policy.backoff_ms(overload_retries));
+                    let wait_ms = retry_ms
+                        .max(policy.backoff_ms(overload_retries))
+                        .clamp(CONTINUITY_MIN_SLEEP_MS, continuity_max_sleep_ms.max(CONTINUITY_MIN_SLEEP_MS));
                     overload_retries += 1;
                     {
                         let mut cd = shared.shared_cooldown_until.lock().unwrap();
@@ -3667,12 +3884,13 @@ async fn forward_request(
                     continue;
                 }
                 // (2) Every account 5xx'd: upstream overload. Back off and retry the fleet.
-                let policy = overload_policy();
+                let policy = &overload;
                 if overload_retries < policy.max_retries {
                     let retry_ms = parse_retry_after_ms(&headers, now_ms());
                     let wait_ms = retry_ms.max(policy.backoff_ms(overload_retries));
                     overload_retries += 1;
                     tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                    passes_since_wait = 0;
                     for id in tried_5xx.drain() {
                         exclude.remove(&id);
                     }
@@ -3708,7 +3926,7 @@ async fn forward_request(
                         "type": "error",
                         "error": {
                             "type": "api_error",
-                            "message": format!("Upstream connection failed after dispatch. Request was not replayed. ({msg})")
+                            "message": format!("Upstream connection failed after dispatch. Request was not replayed. ({})", redact_log_line(&msg))
                         }
                     }),
                 );
@@ -3716,6 +3934,9 @@ async fn forward_request(
         }
     }
 }
+
+/// Shortest shared-cooldown sleep a continuity 429 opens (a zero wait would spin the loop).
+const CONTINUITY_MIN_SLEEP_MS: u64 = 10;
 
 /// Start a fresh selection pass (after a wait or a model fallback): per-attempt exclusions are
 /// forgotten, but an account that refused THIS request's authentication stays excluded for it.
@@ -3898,8 +4119,9 @@ fn credits_mark_ttl_ms(headers: &HeaderMap, model: &str) -> i64 {
     }
 }
 
-/// Upstream-overload backoff (`TEAMCLAUDE_OVERLOAD_*`, canonical defaults 6 retries,
-/// 1 s base doubling, 10 s cap).
+/// Upstream-overload backoff (canonical defaults 6 retries, 1 s base doubling, 10 s cap). The
+/// base and cap come from the config (`overloadBackoffBaseMs` / `overloadBackoffCapMs`) when set,
+/// else from the `TEAMCLAUDE_OVERLOAD_*` environment knobs; the retry count from the environment.
 struct OverloadPolicy {
     max_retries: u32,
     base_ms: u64,
@@ -3914,18 +4136,21 @@ impl OverloadPolicy {
     }
 }
 
-fn overload_policy() -> OverloadPolicy {
+fn overload_policy(cfg: &TeamProxyConfig) -> OverloadPolicy {
     let env_int = |name: &str, default: i64| {
         std::env::var(name)
             .ok()
             .and_then(|v| v.trim().parse::<i64>().ok())
             .unwrap_or(default)
     };
-    let base_ms = env_int("TEAMCLAUDE_OVERLOAD_BACKOFF_BASE_MS", 1000).max(50) as u64;
+    let knob = |configured: Option<u64>, env: &str, default: i64| {
+        configured.unwrap_or_else(|| env_int(env, default).max(0) as u64)
+    };
+    let base_ms = knob(cfg.overload_backoff_base_ms, "TEAMCLAUDE_OVERLOAD_BACKOFF_BASE_MS", 1000).max(50);
     OverloadPolicy {
         max_retries: env_int("TEAMCLAUDE_OVERLOAD_RETRIES", 6).clamp(0, i64::from(u32::MAX)) as u32,
         base_ms,
-        cap_ms: (env_int("TEAMCLAUDE_OVERLOAD_BACKOFF_CAP_MS", 10_000).max(0) as u64).max(base_ms),
+        cap_ms: knob(cfg.overload_backoff_cap_ms, "TEAMCLAUDE_OVERLOAD_BACKOFF_CAP_MS", 10_000).max(base_ms),
     }
 }
 
@@ -3974,6 +4199,26 @@ fn agy_usage_from_response(response: &Value) -> Option<(u64, u64)> {
     Some((input as u64, (total - input) as u64))
 }
 
+/// `(input, output)` from one finished `usage` object in either family: Anthropic / Responses
+/// (`input_tokens` family + `output_tokens`) or OpenAI Chat Completions (`prompt_tokens` +
+/// `completion_tokens`). A family's own fields win, so a payload carrying both is never
+/// counted twice.
+fn usage_pair(usage: &Value) -> (u64, u64) {
+    let field = |k: &str| usage.get(k).and_then(Value::as_u64);
+    let has_input_family = ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"]
+        .iter()
+        .any(|k| field(k).is_some());
+    let input = if has_input_family {
+        sum_input_tokens(usage)
+    } else {
+        field("prompt_tokens").unwrap_or(0)
+    };
+    let output = field("output_tokens")
+        .or_else(|| field("completion_tokens"))
+        .unwrap_or(0);
+    (input, output)
+}
+
 fn usage_from_event_json(data: &Value) -> Option<(u64, u64)> {
     match data.get("type").and_then(Value::as_str) {
         Some("message_start") => {
@@ -3984,22 +4229,24 @@ fn usage_from_event_json(data: &Value) -> Option<(u64, u64)> {
             let out = data.get("usage")?.get("output_tokens")?.as_u64()?;
             Some((0, out))
         }
-        Some("response.completed") => {
-            let usage = data.get("response")?.get("usage")?;
-            Some((
-                sum_input_tokens(usage),
-                usage.get("output_tokens").and_then(Value::as_u64).unwrap_or(0),
-            ))
+        Some("response.completed") => Some(usage_pair(data.get("response")?.get("usage")?)),
+        _ => {
+            // OpenAI Chat Completions streams carry `usage: null` on every chunk but the final
+            // one (`stream_options.include_usage`), which holds the request's totals.
+            if let Some(usage) = data.get("usage").filter(|u| u.is_object()) {
+                return Some(usage_pair(usage));
+            }
+            agy_usage_from_response(data.get("response")?)
         }
-        _ => agy_usage_from_response(data.get("response")?),
     }
 }
 
-/// Usage carried by one SSE event (its first `data: ` line).
+/// Usage carried by one SSE event (its first `data:` line; the space after the colon is
+/// optional and may be a tab, as the SSE grammar allows any client to send).
 fn usage_from_sse_event(event: &[u8]) -> Option<(u64, u64)> {
     let text = String::from_utf8_lossy(event);
-    let line = text.split('\n').find(|l| l.starts_with("data: "))?;
-    let data: Value = serde_json::from_str(line["data: ".len()..].trim_end_matches('\r')).ok()?;
+    let payload = text.split('\n').find_map(|l| l.strip_prefix("data:"))?;
+    let data: Value = serde_json::from_str(payload.trim_start_matches([' ', '\t']).trim_end_matches('\r')).ok()?;
     usage_from_event_json(&data)
 }
 
@@ -4007,10 +4254,7 @@ fn usage_from_sse_event(event: &[u8]) -> Option<(u64, u64)> {
 fn usage_from_body(body: &[u8]) -> Option<(u64, u64)> {
     let json: Value = serde_json::from_slice(body).ok()?;
     if let Some(usage) = json.get("usage").filter(|u| u.is_object()) {
-        return Some((
-            sum_input_tokens(usage),
-            usage.get("output_tokens").and_then(Value::as_u64).unwrap_or(0),
-        ));
+        return Some(usage_pair(usage));
     }
     agy_usage_from_response(json.get("response")?)
 }
@@ -4098,6 +4342,8 @@ struct StreamRelay {
     am: AccountManager,
     warmup: WarmupController,
     acct_id: u64,
+    /// Account name for operator logs.
+    acct_name: String,
     refresh_on_end: Option<UsageRefresh>,
     parse_usage: bool,
     idle: Duration,
@@ -4184,7 +4430,9 @@ where
             }
             ChunkRead::Failed(msg) => {
                 warn!(
-                    "[TeamProxy] Upstream stream failed mid-response: {}",
+                    "[{}] Upstream stream failed mid-response on \"{}\": {}",
+                    relay.am.pool_kind().display_title(),
+                    relay.acct_name,
                     redact_log_line(&msg)
                 );
                 let _ = tx.send(Err(std::io::Error::other(msg))).await;
@@ -4254,7 +4502,9 @@ async fn relay_recovered<S>(
     } else if !framer.passthrough {
         if let Some(ref msg) = failure {
             warn!(
-                "[TeamClaude] Upstream stream failed mid-response: {}",
+                "[{}] Upstream stream failed mid-response on \"{}\": {}",
+                relay.am.pool_kind().display_title(),
+                relay.acct_name,
                 redact_log_line(msg)
             );
         }
@@ -4264,6 +4514,17 @@ async fn relay_recovered<S>(
             "Upstream stream ended before terminal event."
         });
         let _ = tx.send(Ok(Frame::data(Bytes::from(synth)))).await;
+    } else if let Some(msg) = failure {
+        // Framing degraded to passthrough (an oversized frame): no synthetic event can be
+        // injected safely, so the failure aborts the client body — a truncation the client
+        // sees, never a clean end of stream.
+        warn!(
+            "[{}] Upstream stream failed mid-response on \"{}\" (passthrough framing): {}",
+            relay.am.pool_kind().display_title(),
+            relay.acct_name,
+            redact_log_line(&msg)
+        );
+        let _ = tx.send(Err(std::io::Error::other(msg))).await;
     }
     if relay.parse_usage {
         usage.finish(&relay.am, relay.acct_id);
@@ -4712,6 +4973,173 @@ mod tests {
         assert_eq!(p.backoff_ms(0), 1000);
         assert_eq!(p.backoff_ms(2), 4000);
         assert_eq!(p.backoff_ms(40), 10_000);
+    }
+
+    #[test]
+    fn loopback_host_fence_applies_to_the_loopback_trust_path_only() {
+        // (is_remote_serve, bind_is_loopback, peer_is_loopback)
+        assert!(loopback_host_fence_applies(false, true, true), "loopback bind");
+        assert!(loopback_host_fence_applies(false, false, true), "all-interfaces bind, loopback peer");
+        assert!(
+            !loopback_host_fence_applies(false, false, false),
+            "all-interfaces bind, Docker / LAN peer: judged by the proxy API key, not the Host"
+        );
+        assert!(!loopback_host_fence_applies(true, false, true), "Tailscale serve");
+        assert!(!loopback_host_fence_applies(true, true, true), "Tailscale serve on a loopback bind");
+    }
+
+    #[test]
+    fn loopback_request_fence_refuses_rebound_hosts_and_cross_site_markers() {
+        let ok = |pairs: &[(&str, &str)]| loopback_request_fence(&headers(pairs)).is_none();
+        assert!(ok(&[("host", "127.0.0.1:3456")]));
+        assert!(ok(&[("host", "localhost:3457")]));
+        assert!(ok(&[("host", "LOCALHOST")]));
+        assert!(ok(&[("host", "[::1]:3460")]));
+        // No Host at all: a local raw (HTTP/1.0) client — a browser always sends one.
+        assert!(ok(&[]));
+        assert!(ok(&[("host", "127.0.0.1:3456"), ("sec-fetch-site", "same-origin")]));
+        assert!(ok(&[("host", "127.0.0.1:3456"), ("origin", "http://127.0.0.1:3456")]));
+
+        assert!(!ok(&[("host", "evil.example:3456")]), "DNS-rebound name");
+        assert!(!ok(&[("host", "host.docker.internal:3456")]), "non-loopback name on a loopback peer");
+        assert!(!ok(&[("host", "127.0.0.1.evil.example")]));
+        assert!(!ok(&[("host", "")]));
+        assert!(!ok(&[("host", "127.0.0.1:3456"), ("host", "evil.example")]), "repeated Host");
+        assert!(!ok(&[("host", "127.0.0.1:3456"), ("sec-fetch-site", "cross-site")]));
+        assert!(!ok(&[("host", "127.0.0.1:3456"), ("origin", "https://evil.example")]));
+        let mut non_ascii = HeaderMap::new();
+        non_ascii.insert(http::header::HOST, HeaderValue::from_bytes(b"127.0.0.1\xff").unwrap());
+        assert!(loopback_request_fence(&non_ascii).is_some(), "non-text Host");
+    }
+
+    #[test]
+    fn bearer_credentials_match_the_scheme_case_insensitively() {
+        assert_eq!(bearer_credential("Bearer abc"), Some("abc"));
+        assert_eq!(bearer_credential("bearer abc"), Some("abc"));
+        assert_eq!(bearer_credential("BEARER  abc "), Some("abc"));
+        assert_eq!(bearer_credential("Basic abc"), None);
+        assert_eq!(bearer_credential("Bearer"), None);
+        assert_eq!(bearer_credential("Bearer   "), None);
+    }
+
+    #[test]
+    fn openai_usage_and_data_lines_without_a_space_are_counted() {
+        // Chat Completions body.
+        assert_eq!(
+            usage_from_body(br#"{"choices":[],"usage":{"prompt_tokens":11,"completion_tokens":4,"total_tokens":15}}"#),
+            Some((11, 4))
+        );
+        // Chat Completions stream: `usage: null` on content chunks, totals on the final chunk.
+        assert_eq!(
+            usage_from_sse_event(br#"data: {"choices":[{"delta":{"content":"hi"}}],"usage":null}"#),
+            None
+        );
+        assert_eq!(
+            usage_from_sse_event(br#"data: {"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":2}}"#),
+            Some((9, 2))
+        );
+        // `data:` with no space, and with a tab.
+        assert_eq!(
+            usage_from_sse_event(br#"data:{"usage":{"prompt_tokens":1,"completion_tokens":1}}"#),
+            Some((1, 1))
+        );
+        assert_eq!(
+            usage_from_sse_event(b"data:\t{\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}"),
+            Some((0, 5))
+        );
+        // A payload naming both families is counted once, by its own (Anthropic/Responses) fields.
+        assert_eq!(
+            usage_from_body(br#"{"usage":{"input_tokens":3,"output_tokens":2,"prompt_tokens":3,"completion_tokens":2}}"#),
+            Some((3, 2))
+        );
+        // Responses API `response.created` carries `usage: null`: nothing counted.
+        assert_eq!(
+            usage_from_sse_event(br#"data: {"type":"response.created","response":{"usage":null}}"#),
+            None
+        );
+        assert_eq!(usage_from_sse_event(b"data: [DONE]"), None);
+    }
+
+    #[test]
+    fn overload_backoff_prefers_the_config_over_the_environment_defaults() {
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+        cfg.overload_backoff_base_ms = Some(120);
+        cfg.overload_backoff_cap_ms = Some(300);
+        let p = overload_policy(&cfg);
+        assert_eq!((p.base_ms, p.cap_ms), (120, 300));
+        assert_eq!(p.backoff_ms(0), 120);
+        assert_eq!(p.backoff_ms(1), 240);
+        assert_eq!(p.backoff_ms(5), 300);
+        // The floor and the cap-above-base rule hold for configured values too.
+        cfg.overload_backoff_base_ms = Some(1);
+        cfg.overload_backoff_cap_ms = Some(0);
+        let p = overload_policy(&cfg);
+        assert_eq!((p.base_ms, p.cap_ms), (50, 50));
+    }
+
+    /// Lives in the library's unit-test binary (its own process): holding every process-wide
+    /// PBKDF2 slot here cannot starve the Basic Auth tests of the integration binary.
+    #[tokio::test]
+    async fn byok_basic_auth_is_deferred_with_429_while_every_pbkdf2_slot_is_busy() {
+        use teamproxy_core::byok::{
+            ensure_shared_byok_config, set_shared_byok_basic_auth, try_acquire_pbkdf2_permit,
+            PBKDF2_MAX_CONCURRENT_VERIFIES,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let byok_path = tmp.path().join("teamproxy-byok.json");
+        let master = ensure_shared_byok_config(&byok_path).unwrap().api_key;
+        set_shared_byok_basic_auth(&byok_path, "teamuser", "Right-Pass-1").unwrap();
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+        cfg.shared_byok_config = Some(byok_path.to_string_lossy().to_string());
+        cfg.proxy.port = 0;
+        cfg.proxy.host = Some("127.0.0.1".to_string());
+        // A closed loopback port: an admitted request fails upstream (502), never leaves the host.
+        cfg.upstream = Some("http://127.0.0.1:9".to_string());
+        cfg.active_warmup = Some(false);
+        cfg.accounts = vec![teamproxy_core::config::AccountConfig {
+            name: "a".to_string(),
+            account_type: "oauth".to_string(),
+            provider: Some("anthropic".to_string()),
+            access_token: Some("tok-a".to_string()),
+            ..Default::default()
+        }];
+        let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+        let client = teamproxy_core::tls::build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+        let basic = |pass: &str| {
+            use base64::Engine;
+            format!(
+                "Basic {}",
+                base64::engine::general_purpose::STANDARD.encode(format!("teamuser:{pass}"))
+            )
+        };
+        let call = |name: &'static str, value: String| {
+            client
+                .post(format!("{}/byok/v1/messages", proxy.base_url()))
+                .header(name, value)
+                .header("content-type", "application/json")
+                .body(r#"{"model":"claude-sonnet-4","messages":[]}"#)
+                .send()
+        };
+
+        let held: Vec<_> = (0..PBKDF2_MAX_CONCURRENT_VERIFIES)
+            .map(|_| try_acquire_pbkdf2_permit().expect("a free PBKDF2 slot"))
+            .collect();
+        let busy = call("authorization", basic("Right-Pass-1")).await.unwrap();
+        assert_eq!(busy.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(busy.headers().contains_key("retry-after"));
+        // An API key never needs a PBKDF2 slot.
+        let keyed = call("x-api-key", master.clone()).await.unwrap();
+        assert_ne!(keyed.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_ne!(keyed.status(), StatusCode::UNAUTHORIZED);
+        drop(held);
+
+        let wrong = call("authorization", basic("wrong")).await.unwrap();
+        assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+        let right = call("authorization", basic("Right-Pass-1")).await.unwrap();
+        assert_ne!(right.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_ne!(right.status(), StatusCode::UNAUTHORIZED);
+
+        proxy.shutdown(Duration::from_secs(2)).await;
     }
 
     #[test]

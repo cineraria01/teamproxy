@@ -317,9 +317,16 @@ pub async fn resolve_agy_oauth_client(
 
     let fix = "set agyOAuthClientId and agyOAuthClientSecret in the TeamAgy config.";
     let scanned = if let Some(path) = binary_path {
-        let bytes = fs::read(path)
-            .map_err(|e| anyhow!("Could not read the agy binary at {}: {e}", path.display()))?;
-        extract_agy_oauth_client(&bytes)
+        // Reading and byte-scanning the agy binary (tens of MB) is blocking work: it runs on the
+        // blocking pool so a server-side recovery never stalls the async workers.
+        let path = path.to_path_buf();
+        tokio::task::spawn_blocking(move || -> Result<AgyOAuthCandidates> {
+            let bytes = fs::read(&path)
+                .map_err(|e| anyhow!("Could not read the agy binary at {}: {e}", path.display()))?;
+            Ok(extract_agy_oauth_client(&bytes))
+        })
+        .await
+        .map_err(|e| anyhow!("agy binary scan task failed: {e}"))??
     } else {
         AgyOAuthCandidates {
             client_ids: Vec::new(),
@@ -529,7 +536,7 @@ where
     if !(200..300).contains(&status) {
         return Err(anyhow!(
             "Google token exchange failed ({status}): {}",
-            text.chars().take(200).collect::<String>()
+            crate::config::redact_log_line(&text.chars().take(200).collect::<String>())
         ));
     }
     let data: Value = serde_json::from_str(&text)?;
@@ -1042,6 +1049,44 @@ mod tests {
         let found = extract_agy_oauth_client(&fake_bin);
         assert_eq!(found.client_ids, vec![client_id]);
         assert_eq!(found.client_secrets, vec![expected_secret]);
+    }
+
+    /// The binary read + scan runs on the blocking pool (works even on a single-threaded runtime,
+    /// whose only worker must never be held by the scan) and keeps its errors.
+    #[tokio::test(flavor = "current_thread")]
+    async fn binary_scan_runs_off_the_reactor_and_keeps_its_errors() {
+        let cfg = TeamProxyConfig::create_default(crate::config::PoolKind::Agy);
+        let dir = tempfile::tempdir().unwrap();
+
+        let missing = dir.path().join("no-such-agy");
+        let err = resolve_agy_oauth_client(&cfg, None, Some(&missing), None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Could not read the agy binary"), "{err}");
+
+        // A large binary with no OAuth strings: scanned off-thread, then the usual
+        // "could not find" error (no candidates, so no token endpoint is ever contacted).
+        let bin = dir.path().join("agy");
+        fs::write(&bin, vec![b'x'; 8 * 1024 * 1024]).unwrap();
+        let ticks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ticker = {
+            let ticks = ticks.clone();
+            tokio::spawn(async move {
+                loop {
+                    ticks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    tokio::task::yield_now().await;
+                }
+            })
+        };
+        let err = resolve_agy_oauth_client(&cfg, None, Some(&bin), None)
+            .await
+            .unwrap_err()
+            .to_string();
+        ticker.abort();
+        assert!(err.contains("Could not find the agy OAuth client"), "{err}");
+        // While the scan was awaited the single runtime thread kept running other tasks.
+        assert!(ticks.load(std::sync::atomic::Ordering::Relaxed) > 0);
     }
 
     #[test]

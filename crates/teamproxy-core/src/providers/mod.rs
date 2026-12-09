@@ -236,18 +236,28 @@ async fn serve_callback_connection(
         return;
     }
     let params: HashMap<_, _> = parsed.query_pairs().into_owned().collect();
-    let (resp, outcome) = if let Some(err) = params.get("error") {
+    // Only a request carrying this login's `state` may settle the login. Anything else — a
+    // mismatched or missing state, including a stateless `?error=` that any local page can fire —
+    // gets a 400 and leaves the one-shot untouched, so the real callback still completes it.
+    let state_ok =
+        expected.is_empty() || params.get("state").map(String::as_str) == Some(expected.as_str());
+    let (resp, outcome) = if !state_ok {
+        const BODY: &str = "OAuth state mismatch; login waits.";
+        (
+            format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{BODY}",
+                BODY.len()
+            ),
+            None,
+        )
+    } else if let Some(err) = params.get("error") {
         let desc = params.get("error_description").cloned().unwrap_or_default();
         (
             callback_html_response("<html><body><h2>Authentication failed</h2><p>You can close this tab.</p></body></html>"),
-            Some(Err(anyhow!("OAuth error: {err} - {desc}"))),
-        )
-    } else if !expected.is_empty()
-        && params.get("state").map(String::as_str) != Some(expected.as_str())
-    {
-        (
-            callback_html_response("<html><body><h2>Authentication failed</h2><p>State mismatch. You can close this tab.</p></body></html>"),
-            Some(Err(anyhow!("OAuth state mismatch"))),
+            Some(Err(anyhow!(
+                "OAuth error: {}",
+                crate::config::redact_log_line(&format!("{err} - {desc}"))
+            ))),
         )
     } else if let Some(code) = params.get("code").cloned() {
         let resp = match &success_loc {
@@ -614,10 +624,47 @@ mod tests {
         assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
         assert_eq!(server.wait_for_code(Duration::from_secs(5)).await.unwrap(), "xyz");
 
+        // A wrong state is answered 400 and does not end the login: the real callback still wins.
         let server = OAuthCallbackServer::start("st".to_string(), None).await.unwrap();
         let port = server.port;
-        let _ = send_raw(port, "GET /callback?code=xyz&state=other HTTP/1.1\r\n\r\n").await;
-        let err = server.wait_for_code(Duration::from_secs(5)).await.unwrap_err();
-        assert!(err.to_string().contains("state mismatch"), "{err}");
+        let resp = send_raw(port, "GET /callback?code=xyz&state=other HTTP/1.1\r\n\r\n").await;
+        assert!(resp.starts_with("HTTP/1.1 400"), "{resp}");
+        let resp = send_raw(port, "GET /callback?code=good&state=st HTTP/1.1\r\n\r\n").await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        assert_eq!(server.wait_for_code(Duration::from_secs(5)).await.unwrap(), "good");
+    }
+
+    #[tokio::test]
+    async fn forged_or_stateless_callbacks_never_consume_the_login() {
+        let server = OAuthCallbackServer::start("st".to_string(), None).await.unwrap();
+        let port = server.port;
+        for forged in [
+            // Any local page can fire these at the loopback port.
+            "GET /callback?error=access_denied HTTP/1.1\r\n\r\n",
+            "GET /callback?error=access_denied&state=other HTTP/1.1\r\n\r\n",
+            "GET /callback?error=x&error_description=y&state= HTTP/1.1\r\n\r\n",
+            "GET /callback?code=evil HTTP/1.1\r\n\r\n",
+            "GET /callback?code=evil&state=ST HTTP/1.1\r\n\r\n",
+        ] {
+            let resp = send_raw(port, forged).await;
+            assert!(resp.starts_with("HTTP/1.1 400"), "{forged}: {resp}");
+            let content_length: usize = resp
+                .lines()
+                .find_map(|l| l.strip_prefix("Content-Length: "))
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert_eq!(resp.split("\r\n\r\n").nth(1).unwrap().len(), content_length);
+        }
+        // The provider's own error with the right state still settles the login, redacted.
+        let resp = send_raw(
+            port,
+            "GET /callback?error=denied&error_description=refresh_token%3Drt-leak&state=st HTTP/1.1\r\n\r\n",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        let err = server.wait_for_code(Duration::from_secs(5)).await.unwrap_err().to_string();
+        assert!(err.starts_with("OAuth error: denied"), "{err}");
+        assert!(!err.contains("rt-leak"), "{err}");
     }
 }

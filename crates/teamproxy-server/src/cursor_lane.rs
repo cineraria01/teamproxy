@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 use teamproxy_core::account_manager::AccountManager;
-use teamproxy_core::config::{now_ms, PoolKind, TeamProxyConfig};
+use teamproxy_core::config::{now_ms, redact_log_line, PoolKind, TeamProxyConfig};
 use teamproxy_core::providers::cursor::{
     cursor_lane_env, cursor_openai_pathname, enforce_cursor_lane_config, lane_session_token, prepare_cursor_lane_home,
     prune_cursor_lane_chats, resolve_cursor_bin, CURSOR_LANE_CHAT_KEEP_MS,
@@ -1062,8 +1062,9 @@ impl CursorLaneOptions {
             Some(b) => (teamproxy_platform::expand_tilde(b), CursorBinSource::Config),
             None => (resolve_cursor_bin(), CursorBinSource::Resolved),
         };
+        // `0` would kill every run at once: non-positive means "use the default".
         let timeout_ms = json_finite_f64(opts.get("timeoutMs"))
-            .filter(|v| *v >= 0.0)
+            .filter(|v| *v > 0.0)
             .map(|v| v as u64)
             .unwrap_or(CURSOR_OPENAI_DEFAULT_TIMEOUT_MS);
         let max_concurrent = json_finite_f64(opts.get("maxConcurrent"))
@@ -1356,7 +1357,8 @@ impl CursorLane {
         } else {
             &result.stderr
         };
-        let cleaned = strip_ansi(text);
+        // The child's own output goes back to the client and the log: never with a secret in it.
+        let cleaned = redact_log_line(&strip_ansi(text));
         let mut message: String = cleaned.trim().chars().take(2000).collect();
         if message.is_empty() {
             message = format!(
@@ -1377,6 +1379,12 @@ impl CursorLane {
         } else {
             format!("TeamBuild: {message}")
         };
+        tracing::warn!(
+            "[{}] cursor-agent run failed (exit {}, HTTP {}): {message}",
+            PoolKind::Cursor.display_title(),
+            result.code.map_or_else(|| "none".to_string(), |c| c.to_string()),
+            class.status
+        );
         error_response(class.status, class.kind, &message, class.retry_after)
     }
 
@@ -1537,10 +1545,14 @@ impl CursorLane {
     /// `/v1/chat/completions`, `/openai/v1/...`; query allowed). `body` is the already-buffered
     /// request body (the caller enforces `maxRequestBytes`). When the client hangs up, the caller
     /// drops this future and the running cursor-agent is killed.
+    ///
+    /// A completion must say `Content-Type: application/json` (415 otherwise): a browser page can
+    /// send a "simple" cross-site `text/plain` POST without a CORS preflight, never a JSON one.
     pub async fn handle_openai(
         self: &Arc<Self>,
         method: &Method,
         path: &str,
+        headers: &HeaderMap,
         body: &[u8],
         am: &AccountManager,
     ) -> Response<Full<Bytes>> {
@@ -1553,6 +1565,14 @@ impl CursorLane {
             return self.list_models(am).await;
         }
         if route == "/v1/chat/completions" && *method == Method::POST {
+            if !teamproxy_core::byok::is_json_content_type(headers) {
+                return error_response(
+                    415,
+                    "invalid_request_error",
+                    "TeamBuild: send the completion as Content-Type: application/json.",
+                    None,
+                );
+            }
             return self.complete(body, am).await;
         }
         error_response(

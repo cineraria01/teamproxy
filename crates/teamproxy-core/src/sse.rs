@@ -9,7 +9,6 @@ use std::sync::OnceLock;
 
 /// Maximum buffered bytes before degrading to raw passthrough (4 MiB).
 pub const SSE_MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
-const MAX_TERMINAL_DATA_PARSE: usize = 2048;
 
 const TERMINAL_EVENTS: &[&str] = &[
     "message_stop",
@@ -33,6 +32,85 @@ pub fn sse_error_event(message: &str) -> String {
         }
     });
     format!("event: error\ndata: {payload}\n\n")
+}
+
+fn skip_json_ws(bytes: &[u8], mut i: usize) -> usize {
+    while bytes.get(i).is_some_and(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r')) {
+        i += 1;
+    }
+    i
+}
+
+/// For a JSON string opening at `bytes[open]` (`"`), the byte range of its raw contents and the
+/// index just after its closing quote. Escapes are skipped, never decoded.
+fn scan_json_string(bytes: &[u8], open: usize) -> Option<(std::ops::Range<usize>, usize)> {
+    let mut k = open + 1;
+    loop {
+        match *bytes.get(k)? {
+            b'\\' => k += 2,
+            b'"' => return Some((open + 1..k, k + 1)),
+            _ => k += 1,
+        }
+    }
+}
+
+/// The string value of `key` among the top-level members of the JSON object `data`, found by a
+/// single forward scan without building a `serde_json::Value` — terminal frames such as
+/// `response.completed` carry the whole response and can be megabytes. Nested objects/arrays and
+/// string contents are skipped, so a `"type"` inside them never counts. `None` when `data` is
+/// not an object, the key is absent or its value is not a string, or the text is malformed first.
+fn top_level_json_string_field<'a>(data: &'a str, key: &str) -> Option<&'a str> {
+    let bytes = data.as_bytes();
+    let mut i = skip_json_ws(bytes, 0);
+    if bytes.get(i) != Some(&b'{') {
+        return None;
+    }
+    i += 1;
+    let mut depth = 1usize;
+    let mut expect_key = true;
+    loop {
+        i = skip_json_ws(bytes, i);
+        match *bytes.get(i)? {
+            b'"' => {
+                let (range, after) = scan_json_string(bytes, i)?;
+                i = after;
+                if depth == 1 && expect_key {
+                    let colon = skip_json_ws(bytes, i);
+                    if bytes.get(colon) != Some(&b':') {
+                        return None;
+                    }
+                    i = colon + 1;
+                    expect_key = false;
+                    if &data[range] == key {
+                        let value = skip_json_ws(bytes, i);
+                        if bytes.get(value) != Some(&b'"') {
+                            return None;
+                        }
+                        let (value_range, _) = scan_json_string(bytes, value)?;
+                        return Some(&data[value_range]);
+                    }
+                }
+            }
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return None;
+                }
+                i += 1;
+            }
+            b',' => {
+                if depth == 1 {
+                    expect_key = true;
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
 }
 
 /// Find the byte index immediately AFTER the last `\n\n` or `\r\n\r\n` in `buf[search_from..]`.
@@ -159,29 +237,28 @@ impl SseFramer {
                     self.saw_terminal = true;
                     return;
                 }
-                continue;
             }
             if data_lines.is_empty() {
                 continue;
             }
             let joined = data_lines.join("\n");
             let data = joined.trim();
+            // `[DONE]` ends the stream whatever event name the frame carries.
             if data == "[DONE]" {
                 self.saw_terminal = true;
                 return;
             }
-            if data.len() > MAX_TERMINAL_DATA_PARSE || !data.starts_with('{') {
+            // A named event decides by its name; only unnamed frames go by the JSON `type`.
+            if last_event.is_some() {
                 continue;
             }
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(data) {
-                if let Some(kind) = val.get("type").and_then(|v| v.as_str()) {
-                    if kind == "response.completed" {
-                        self.saw_response_completed = true;
-                    }
-                    if TERMINAL_EVENTS.contains(&kind) {
-                        self.saw_terminal = true;
-                        return;
-                    }
+            if let Some(kind) = top_level_json_string_field(data, "type") {
+                if kind == "response.completed" {
+                    self.saw_response_completed = true;
+                }
+                if TERMINAL_EVENTS.contains(&kind) {
+                    self.saw_terminal = true;
+                    return;
                 }
             }
         }
@@ -266,6 +343,84 @@ mod tests {
         let mut f2 = SseFramer::default();
         let _ = f2.push(b"data: [DONE]\r\n\r\n");
         assert!(f2.saw_terminal);
+    }
+
+    #[test]
+    fn done_after_a_non_terminal_event_name_still_ends_the_stream() {
+        for frame in [
+            &b"event: content_block_delta\ndata: [DONE]\n\n"[..],
+            b"event: response.output_text.delta\r\ndata:[DONE]\r\n\r\n",
+            b"event:\tping\ndata:\t[DONE]\n\n",
+        ] {
+            let mut f = SseFramer::default();
+            let _ = f.push(frame);
+            assert!(f.saw_terminal, "{:?}", String::from_utf8_lossy(frame));
+        }
+        // A named non-terminal event is not overridden by a JSON `type` in its data.
+        let mut f = SseFramer::default();
+        let _ = f.push(b"event: content_block_delta\ndata: {\"type\":\"error\"}\n\n");
+        assert!(!f.saw_terminal);
+    }
+
+    fn big_padding() -> String {
+        "x".repeat(4096)
+    }
+
+    #[test]
+    fn large_unnamed_json_frames_are_scanned_for_a_top_level_terminal_type() {
+        // Responses API `response.completed` carries the whole response (well over 2 KiB).
+        let completed = format!(
+            "data: {{\"type\":\"response.completed\",\"response\":{{\"output\":\"{}\"}}}}\n\n",
+            big_padding()
+        );
+        assert!(completed.len() > 2048);
+        let mut f = SseFramer::default();
+        let _ = f.push(completed.as_bytes());
+        assert!(f.saw_terminal);
+        assert!(f.saw_response_completed);
+
+        // The top-level `type` may come after a large nested object.
+        let failed = format!(
+            "data: {{\"response\":{{\"type\":\"x\",\"blob\":[{{\"a\":\"{}\"}}]}},\"type\":\"response.failed\"}}\n\n",
+            big_padding()
+        );
+        let mut f = SseFramer::default();
+        let _ = f.push(failed.as_bytes());
+        assert!(f.saw_terminal);
+        assert!(!f.saw_response_completed);
+
+        // Not terminal: a terminal-looking `type` only nested or inside a string value.
+        for frame in [
+            format!(
+                "data: {{\"type\":\"response.output_text.delta\",\"item\":{{\"type\":\"error\",\"t\":\"{}\"}}}}\n\n",
+                big_padding()
+            ),
+            format!(
+                "data: {{\"text\":\"\\\"type\\\":\\\"error\\\" {}\",\"type\":\"delta\"}}\n\n",
+                big_padding()
+            ),
+            format!("data: [{{\"type\":\"error\"}},\"{}\"]\n\n", big_padding()),
+            format!("data: {{\"type\":7,\"pad\":\"{}\"}}\n\n", big_padding()),
+        ] {
+            let mut f = SseFramer::default();
+            let _ = f.push(frame.as_bytes());
+            assert!(!f.saw_terminal, "{}", &frame[..80]);
+        }
+    }
+
+    #[test]
+    fn top_level_json_string_field_scans_only_the_outer_object() {
+        let get = |s| top_level_json_string_field(s, "type");
+        assert_eq!(get(r#"{"type":"message_stop"}"#), Some("message_stop"));
+        assert_eq!(get(" {\n \"a\" : [1,{\"type\":\"no\"}], \"type\" :\t\"yes\" }"), Some("yes"));
+        assert_eq!(get(r#"{"a":"}\"","type":"after-escapes"}"#), Some("after-escapes"));
+        assert_eq!(get(r#"{"한글":"값","type":"ok"}"#), Some("ok"));
+        assert_eq!(get(r#"{"nested":{"type":"error"}}"#), None);
+        assert_eq!(get(r#"{"type":null}"#), None);
+        assert_eq!(get(r#"["type","error"]"#), None);
+        assert_eq!(get(r#"{"type""#), None);
+        assert_eq!(get(r#"{"type":"unterminated"#), None);
+        assert_eq!(get(""), None);
     }
 
     /// A framer already degraded to raw passthrough (frame larger than its buffer).

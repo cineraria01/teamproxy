@@ -1,7 +1,7 @@
 //! Anthropic (Claude Code) OAuth PKCE login, token refresh, profile, usage report,
 //! and model-quota classification helpers.
 
-use crate::config::{normalize_expires_at, now_ms};
+use crate::config::{normalize_expires_at, now_ms, redact_log_line};
 use crate::providers::{
     create_pkce, oauth_response_expires_at, random_oauth_state, OAuthCallbackServer, RefreshError,
     RefreshedTokens,
@@ -98,27 +98,27 @@ pub struct AnthropicUsageHeaders {
 
 /// Translate an `/api/oauth/usage` report into `anthropic-ratelimit-unified-*` headers.
 /// A window counts only with a utilization in `0..=100` and a future `resets_at`
-/// (seconds = `ceil(at / 1000)`); Fable weekly limits (`limits[]`, `weekly_scoped`, no surface)
-/// become `7d_oi`. A report with no valid window is an error.
+/// (seconds = `ceil(at / 1000)`); Fable/Mythos weekly limits (`limits[]`, `weekly_scoped`, no
+/// surface, display name `Fable …`/`Mythos …`) become `7d_oi` — the most utilized one when the
+/// report lists several. A report with no valid window is an error.
 pub fn parse_anthropic_usage_headers(val: &Value, now_ms: i64) -> Result<AnthropicUsageHeaders> {
     let mut headers = http::HeaderMap::new();
-    let mut put = |label: &str, percent: Option<&Value>, reset: Option<&Value>| {
-        let Some(pct) = percent.and_then(Value::as_f64).filter(|p| p.is_finite()) else {
-            return;
-        };
+    // A usable window: utilization percent in `0..=100` and a future reset (epoch ms).
+    let window = |percent: Option<&Value>, reset: Option<&Value>| -> Option<(f64, i64)> {
+        let pct = percent.and_then(Value::as_f64).filter(|p| p.is_finite())?;
         if !(0.0..=100.0).contains(&pct) {
-            return;
+            return None;
         }
-        let Some(at) = reset
+        let at = reset
             .and_then(Value::as_str)
             .and_then(|s| chrono::DateTime::parse_from_rfc3339(s.trim()).ok())
-            .map(|dt| dt.timestamp_millis())
-        else {
+            .map(|dt| dt.timestamp_millis())?;
+        (at > now_ms).then_some((pct, at))
+    };
+    let mut put = |label: &str, found: Option<(f64, i64)>| {
+        let Some((pct, at)) = found else {
             return;
         };
-        if at <= now_ms {
-            return;
-        }
         let reset_secs = at.div_euclid(1000) + i64::from(at.rem_euclid(1000) != 0);
         let util = (pct / 100.0).to_string();
         for (suffix, value) in [("utilization", util), ("reset", reset_secs.to_string())] {
@@ -135,17 +135,24 @@ pub fn parse_anthropic_usage_headers(val: &Value, now_ms: i64) -> Result<Anthrop
     let five = val.get("five_hour");
     put(
         "5h",
-        five.and_then(|w| w.get("utilization")),
-        five.and_then(|w| w.get("resets_at")),
+        window(
+            five.and_then(|w| w.get("utilization")),
+            five.and_then(|w| w.get("resets_at")),
+        ),
     );
     let seven = val.get("seven_day");
     put(
         "7d",
-        seven.and_then(|w| w.get("utilization")),
-        seven.and_then(|w| w.get("resets_at")),
+        window(
+            seven.and_then(|w| w.get("utilization")),
+            seven.and_then(|w| w.get("resets_at")),
+        ),
     );
-    static FABLE: OnceLock<Regex> = OnceLock::new();
-    let fable = FABLE.get_or_init(|| Regex::new(r"(?i)^fable(?:\s|$)").expect("valid fable regex"));
+    static OI_TIER: OnceLock<Regex> = OnceLock::new();
+    let oi_tier = OI_TIER.get_or_init(|| {
+        Regex::new(r"(?i)^(?:fable|mythos)(?:\s|$)").expect("valid Fable/Mythos regex")
+    });
+    let mut tightest_oi: Option<(f64, i64)> = None;
     for limit in val.get("limits").and_then(Value::as_array).into_iter().flatten() {
         let scope = limit.get("scope");
         let surface = scope.and_then(|s| s.get("surface"));
@@ -161,11 +168,16 @@ pub fn parse_anthropic_usage_headers(val: &Value, now_ms: i64) -> Result<Anthrop
             .unwrap_or("");
         if limit.get("kind").and_then(Value::as_str) == Some("weekly_scoped")
             && !surface_set
-            && fable.is_match(display)
+            && oi_tier.is_match(display)
         {
-            put("7d_oi", limit.get("percent"), limit.get("resets_at"));
+            if let Some(found) = window(limit.get("percent"), limit.get("resets_at")) {
+                if tightest_oi.is_none_or(|(pct, _)| found.0 > pct) {
+                    tightest_oi = Some(found);
+                }
+            }
         }
     }
+    put("7d_oi", tightest_oi);
     if headers.is_empty() {
         return Err(anyhow!("No valid quota windows"));
     }
@@ -269,7 +281,10 @@ pub async fn refresh_access_token(
                     }
                     let text = r.text().await.unwrap_or_default();
                     return Err(RefreshError {
-                        message: format!("Token refresh failed ({status}): {text}"),
+                        message: format!(
+                            "Token refresh failed ({status}): {}",
+                            redact_log_line(&text)
+                        ),
                         terminal_authentication: status == 400 || status == 401,
                         invalid_client: false,
                         status: Some(status),
@@ -359,7 +374,10 @@ pub async fn fetch_profile(
     let text = resp.text().await.unwrap_or_default();
     if !(200..300).contains(&status) {
         return AnthropicProfile {
-            error: Some(format!("HTTP {status}: {}", text.chars().take(200).collect::<String>())),
+            error: Some(format!(
+                "HTTP {status}: {}",
+                redact_log_line(&text.chars().take(200).collect::<String>())
+            )),
             ..Default::default()
         };
     }
@@ -536,7 +554,10 @@ where
     let status = resp.status().as_u16();
     let text = resp.text().await.unwrap_or_default();
     if !(200..300).contains(&status) {
-        return Err(anyhow!("Token exchange failed ({status}): {text}"));
+        return Err(anyhow!(
+            "Token exchange failed ({status}): {}",
+            redact_log_line(&text)
+        ));
     }
     let data: Value = serde_json::from_str(&text)?;
     let access_token = data
@@ -737,6 +758,38 @@ mod tests {
         assert_eq!(hdr(h, "anthropic-ratelimit-unified-7d_oi-utilization"), Some("0.8"));
         assert!(h.get("anthropic-ratelimit-unified-status").is_none());
         assert!(!parsed.no_five_hour);
+    }
+
+    #[test]
+    fn usage_report_maps_mythos_weekly_limits_to_the_oi_window_too() {
+        let limit = |name: &str, pct: f64| {
+            json!({ "kind": "weekly_scoped", "percent": pct, "resets_at": iso(NOW + 3_600_000),
+                    "scope": { "model": { "display_name": name } } })
+        };
+        let oi = |limits: Vec<Value>| {
+            let val = json!({
+                "seven_day": { "utilization": 1.0, "resets_at": iso(NOW + 86_400_000) },
+                "limits": limits,
+            });
+            let parsed = parse_anthropic_usage_headers(&val, NOW).unwrap();
+            hdr(&parsed.headers, "anthropic-ratelimit-unified-7d_oi-utilization").map(str::to_string)
+        };
+        assert_eq!(oi(vec![limit("Mythos 5", 40.0)]).as_deref(), Some("0.4"));
+        assert_eq!(oi(vec![limit("MYTHOS", 41.0)]).as_deref(), Some("0.41"));
+        assert_eq!(oi(vec![limit("mythos\t5.2", 42.0)]).as_deref(), Some("0.42"));
+        // Names that merely start with the tier word do not count.
+        assert_eq!(oi(vec![limit("Mythology 1", 90.0)]), None);
+        assert_eq!(oi(vec![limit("Mythos-5", 90.0)]), None);
+        assert_eq!(oi(vec![limit("Opus 5", 90.0)]), None);
+        // Fable and Mythos both listed: the most utilized one is the binding window, in any order.
+        assert_eq!(
+            oi(vec![limit("Fable 5", 70.0), limit("Mythos 5", 30.0)]).as_deref(),
+            Some("0.7")
+        );
+        assert_eq!(
+            oi(vec![limit("Mythos 5", 30.0), limit("Fable 5", 70.0)]).as_deref(),
+            Some("0.7")
+        );
     }
 
     #[test]

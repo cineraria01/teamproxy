@@ -8,6 +8,7 @@ pub mod byok;
 pub mod codex_reset_credits;
 pub mod codex_session;
 pub mod config;
+pub mod lifecycle;
 pub mod metrics;
 pub mod providers;
 pub mod sse;

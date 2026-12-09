@@ -9,8 +9,8 @@ use crate::codex_reset_credits::{
     CodexResetCreditsConfig, ResetCreditOutcome, ResetCreditOutcomeKind,
 };
 use crate::config::{
-    disk_is_staler, is_token_expiring_soon, normalize_expires_at, now_ms, same_account_identity,
-    AccountConfig, PoolKind, TeamProxyConfig,
+    disk_is_staler, is_token_expiring_soon, normalize_expires_at, now_ms, redact_log_line,
+    same_account_identity, AccountConfig, PoolKind, TeamProxyConfig,
 };
 use crate::providers::agy::{
     agy_model_group, refresh_agy_access_token, AgyGroupQuota, AgyGroups, AgyWindow,
@@ -38,7 +38,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::sync::oneshot;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 pub const QUOTA_RELEASE_MARGIN: f64 = 0.01;
 pub const RESTORED_WAIT_CAP_MS: i64 = 7 * 24 * 60 * 60 * 1000;
@@ -154,6 +154,34 @@ fn iso_from_ms(ms: i64) -> String {
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
+/// A refreshed token set under the same rules `config::apply_oauth_tokens` applies to the disk
+/// copy: empty optional strings read as absent, and the expiry is normalized to milliseconds.
+fn normalized_tokens(tokens: &RefreshedTokens) -> RefreshedTokens {
+    let non_empty = |v: &Option<String>| v.clone().filter(|s| !s.is_empty());
+    RefreshedTokens {
+        access_token: tokens.access_token.clone(),
+        refresh_token: non_empty(&tokens.refresh_token),
+        id_token: non_empty(&tokens.id_token),
+        account_id: non_empty(&tokens.account_id),
+        email: non_empty(&tokens.email),
+        plan_type: non_empty(&tokens.plan_type),
+        expires_at: normalize_expires_at(tokens.expires_at),
+    }
+}
+
+/// The OAuth token set a live account holds right now.
+fn live_tokens(a: &LiveAccount) -> RefreshedTokens {
+    RefreshedTokens {
+        access_token: a.credential.clone(),
+        refresh_token: a.refresh_token.clone(),
+        id_token: a.id_token.clone(),
+        account_id: a.account_id.clone(),
+        email: a.email.clone(),
+        plan_type: a.plan_type.clone(),
+        expires_at: normalize_expires_at(a.expires_at),
+    }
+}
+
 /// `null` (or a missing field, with `#[serde(default)]`) reads as the type's default, so an older
 /// or hand-edited `.quota.json` never fails the whole snapshot.
 fn null_default<'de, D, T>(d: D) -> Result<T, D::Error>
@@ -244,6 +272,13 @@ pub struct UsageStats {
     #[serde(deserialize_with = "null_default")]
     pub total_requests: u64,
     pub last_used: Option<String>,
+}
+
+impl UsageStats {
+    fn record_request(&mut self, now: i64) {
+        self.total_requests += 1;
+        self.last_used = Some(iso_from_ms(now));
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -537,7 +572,9 @@ pub const AGY_RECOVER_PAUSE_MS: i64 = REFRESH_SWEEP_RETRY_MS;
 #[derive(Clone)]
 pub struct AccountManager {
     state: Arc<Mutex<ManagerState>>,
-    refresh_locks: Arc<tokio::sync::Mutex<HashMap<u64, Arc<tokio::sync::Mutex<()>>>>>,
+    /// Per-account refresh single-flight locks. The map lock itself is never held across an
+    /// await; entries of removed accounts are dropped with the account (ids are never reused).
+    refresh_locks: Arc<Mutex<HashMap<u64, Arc<tokio::sync::Mutex<()>>>>>,
     token_refresh_hook: Arc<Mutex<Option<TokenRefreshHook>>>,
     account_meta_hook: Arc<Mutex<Option<AccountMetaHook>>>,
     agy_recover_hook: Arc<Mutex<Option<AgyOAuthRecoverHook>>>,
@@ -687,7 +724,7 @@ impl AccountManager {
                 meta_events: Vec::new(),
                 agy_recover_paused_until: 0,
             })),
-            refresh_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            refresh_locks: Arc::new(Mutex::new(HashMap::new())),
             token_refresh_hook: Arc::new(Mutex::new(None)),
             account_meta_hook: Arc::new(Mutex::new(None)),
             agy_recover_hook: Arc::new(Mutex::new(None)),
@@ -848,13 +885,15 @@ impl AccountManager {
             .accounts
             .get(index)
             .is_some_and(|a| st.manual_account_id == Some(a.id));
-        st.remove_at(index);
+        let removed = st.remove_at(index);
         let now = now_ms();
         st.drain_waiters(now);
         // A released manual pick hands the order back to use-or-lose ranking at once.
         if was_manual {
             st.reprioritize(now);
         }
+        drop(st);
+        self.forget_account_flights(&[removed.id]);
         true
     }
 
@@ -944,7 +983,8 @@ impl AccountManager {
         st.last_eval_at = now;
         if prev != Some(id) {
             info!(
-                "[TeamClaude] Manual account \"{name}\" selected — used until it cannot serve or auto is chosen"
+                "[{}] Manual account \"{name}\" selected — used until it cannot serve or auto is chosen",
+                st.provider.display_title()
             );
         }
         ManualUseOutcome {
@@ -996,6 +1036,12 @@ impl AccountManager {
         st.last_eval_at = now;
         let prev = failed_id.and_then(|id| st.account_by_id(id));
         let curr = &st.accounts[next_idx];
+        info!(
+            "[{}] Switched account \"{}\" → \"{}\"",
+            st.provider.display_title(),
+            prev.map(|a| a.name.as_str()).unwrap_or("-"),
+            curr.name
+        );
         json!({
             "rotated": true,
             "previousAccount": prev.map(|a| a.name.clone()),
@@ -1040,7 +1086,10 @@ impl AccountManager {
                 return None;
             }
             let can_queue = match preferred_uuid {
-                None => st.any_capped(exclude, model, now),
+                None => {
+                    st.any_capped(exclude, model, now)
+                        || st.single_active_switch_pending(exclude, model, now)
+                }
                 Some(uuid) => st
                     .accounts
                     .iter()
@@ -1134,7 +1183,24 @@ impl AccountManager {
     }
 
     /// Fold upstream response headers into an account's quota state (Anthropic, Codex, Grok, Cursor).
+    /// Counts the response as a served request (`usage.total_requests`, `usage.last_used`).
     pub fn update_quota(&self, account_id: u64, headers: &HeaderMap, status: Option<u16>) {
+        self.fold_quota_headers(account_id, headers, status, true);
+    }
+
+    /// [`Self::update_quota`] for responses that are not a served request — the background
+    /// usage poll and warmup probes: quota is folded in, the request counters are left alone.
+    pub fn update_quota_observed(&self, account_id: u64, headers: &HeaderMap, status: Option<u16>) {
+        self.fold_quota_headers(account_id, headers, status, false);
+    }
+
+    fn fold_quota_headers(
+        &self,
+        account_id: u64,
+        headers: &HeaderMap,
+        status: Option<u16>,
+        record_request: bool,
+    ) {
         let mut st = self.lock_state();
         let now = now_ms();
         let threshold = st.switch_threshold;
@@ -1179,13 +1245,15 @@ impl AccountManager {
                 }
                 st.accounts[pos].quota.grok_rate_limit = Some(merged);
             }
-            st.accounts[pos].usage.total_requests += 1;
-            st.accounts[pos].usage.last_used = Some(iso_from_ms(now));
+            if record_request {
+                st.accounts[pos].usage.record_request(now);
+            }
             return;
         }
         if provider == PoolKind::Cursor {
-            st.accounts[pos].usage.total_requests += 1;
-            st.accounts[pos].usage.last_used = Some(iso_from_ms(now));
+            if record_request {
+                st.accounts[pos].usage.record_request(now);
+            }
             return;
         }
 
@@ -1351,8 +1419,9 @@ impl AccountManager {
         if saw_any_anthropic_window {
             q.updated_at = Some(now);
         }
-        st.accounts[pos].usage.total_requests += 1;
-        st.accounts[pos].usage.last_used = Some(iso_from_ms(now));
+        if record_request {
+            st.accounts[pos].usage.record_request(now);
+        }
     }
 
     /// Fold authoritative Codex `/wham/usage` payload into quota state.
@@ -1429,6 +1498,13 @@ impl AccountManager {
                     applied = true;
                 }
             }
+        }
+        if applied {
+            // The authoritative reading may have pushed the current account over its limit, or
+            // freed another one: move the current pick off an unusable account now (the
+            // single-active pool then drains toward it) and hand freed slots to waiters.
+            st.reprioritize_if_current_unusable(now);
+            st.drain_waiters(now);
         }
         applied || held_by_grace
     }
@@ -1805,9 +1881,18 @@ impl AccountManager {
             if a.status == AccountStatus::Error {
                 return;
             }
+            let newly = a.status != AccountStatus::Throttled;
             a.status = AccountStatus::Throttled;
             let capped_ms = (retry_after_seconds as i64 * 1000).clamp(1000, RESTORED_WAIT_CAP_MS);
             a.rate_limited_until = Some(now + capped_ms);
+            if newly {
+                warn!(
+                    "[{}] Account \"{}\" rate limited (429) — throttled for {}s",
+                    a.provider.display_title(),
+                    a.name,
+                    capped_ms / 1000
+                );
+            }
         }
     }
 
@@ -1849,6 +1934,14 @@ impl AccountManager {
         let mut st = self.lock_state();
         let now = now_ms();
         st.mark_auth_error_by_id(account_id, reason, now);
+        if let Some(a) = st.account_by_id(account_id) {
+            warn!(
+                "[{}] Account \"{}\" parked: {}",
+                a.provider.display_title(),
+                a.name,
+                redact_log_line(a.error_reason.as_deref().unwrap_or(reason))
+            );
+        }
     }
 
     pub fn mark_account_success(&self, account_id: u64) {
@@ -1919,6 +2012,7 @@ impl AccountManager {
         }
         st.auth_unjudged_logged = false;
 
+        let title = st.provider.display_title();
         let mut parked = Vec::new();
         for (&refuser_id, &dispatched_at) in refused {
             if refuser_id == accepted_id {
@@ -1934,20 +2028,24 @@ impl AccountManager {
                 None => {
                     st.accounts[pos].auth_suspect_at = Some(now);
                     info!(
-                        "[TeamClaude] \"{}\" refused (401) a request another account accepted — marked suspect",
+                        "[{title}] \"{}\" refused (401) a request another account accepted — marked suspect",
                         st.accounts[pos].name
                     );
                 }
                 Some(suspect_at) if dispatched_at > suspect_at => {
                     if !st.has_other_available_by_id(refuser_id, now) {
                         error!(
-                            "[TeamClaude] \"{}\" refused (401) a second accepted request, but it is the last available account — not parked (circuit breaker)",
+                            "[{title}] \"{}\" refused (401) a second accepted request, but it is the last available account — not parked (circuit breaker)",
                             st.accounts[pos].name
                         );
                         continue;
                     }
                     st.accounts[pos].auth_suspect_at = None;
                     st.mark_auth_error_by_id(refuser_id, "auth-revoked", now);
+                    warn!(
+                        "[{title}] \"{}\" refused (401) a second accepted request — parked (auth-revoked)",
+                        st.accounts[pos].name
+                    );
                     parked.push(refuser_id);
                 }
                 Some(_) => {}
@@ -2220,11 +2318,11 @@ impl AccountManager {
                 a.quota.codex_reset_credit_last_outcome = Some("pending".to_string());
                 Ok(AcquiredAccount::from(&*a))
             } else {
-                Err(a.status)
+                Err((a.status, a.name.clone()))
             }
         };
         let result = match acct {
-            Err(status) => {
+            Err((status, name)) => {
                 let outcome = ResetCreditOutcome {
                     ok: false,
                     code: "token_refresh_failed".to_string(),
@@ -2234,8 +2332,9 @@ impl AccountManager {
                     error: None,
                 };
                 self.apply_reset_credit_outcome(account_id, &outcome);
-                error!(
-                    "[TeamCodex] Reset credit on account {account_id} skipped — credential unusable (status {})",
+                warn!(
+                    "[{}] Reset credit on account \"{name}\" skipped — credential unusable (status {})",
+                    PoolKind::Codex.display_title(),
                     status.as_str()
                 );
                 on_ledger();
@@ -2248,9 +2347,22 @@ impl AccountManager {
             }
             Ok(acct) => {
                 on_ledger();
+                let name = acct.name.clone();
                 let outcome = consume(acct).await;
                 let reset = self.apply_reset_credit_outcome(account_id, &outcome);
                 let kind = classify_reset_credit_outcome(&outcome);
+                let title = PoolKind::Codex.display_title();
+                if reset {
+                    info!(
+                        "[{title}] Reset credit on account \"{name}\" redeemed — windows reset ({:?})",
+                        outcome.windows_reset
+                    );
+                } else {
+                    warn!(
+                        "[{title}] Reset credit on account \"{name}\" not applied: {} ({kind:?})",
+                        redact_log_line(&outcome.code)
+                    );
+                }
                 on_ledger();
                 ResetCreditRedeemResult {
                     reset,
@@ -2314,6 +2426,33 @@ impl AccountManager {
         true
     }
 
+    /// The per-account refresh single-flight lock (created on first use).
+    fn refresh_lock(&self, account_id: u64) -> Arc<tokio::sync::Mutex<()>> {
+        self.refresh_locks
+            .lock()
+            .unwrap()
+            .entry(account_id)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    /// Drop the per-account single-flight entries (refresh lock, reset-credit flight) of
+    /// removed accounts. Account ids are never reused, so a holder of a dropped entry finishes
+    /// on its own copy and nobody else can contend on it.
+    fn forget_account_flights(&self, removed: &[u64]) {
+        if removed.is_empty() {
+            return;
+        }
+        self.refresh_locks
+            .lock()
+            .unwrap()
+            .retain(|id, _| !removed.contains(id));
+        self.reset_credit_flights
+            .lock()
+            .unwrap()
+            .retain(|id, _| !removed.contains(id));
+    }
+
     /// Coalesced single-flight OAuth token refresh per account.
     /// Returns updated `RefreshedTokens` when a refresh occurred, or `None` when already fresh.
     pub async fn ensure_token_fresh(
@@ -2321,14 +2460,42 @@ impl AccountManager {
         account_id: u64,
         force: bool,
     ) -> Result<Option<RefreshedTokens>, RefreshError> {
-        let lock = {
-            let mut map = self.refresh_locks.lock().await;
-            map.entry(account_id)
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-                .clone()
-        };
+        let lock = self.refresh_lock(account_id);
         let _guard = lock.lock().await;
+        self.refresh_holding_lock(account_id, force).await
+    }
 
+    /// Forced refresh after an upstream 401, coalesced across concurrent 401s on one account.
+    /// Inside the account's refresh lock: when the account no longer holds `failed_credential`
+    /// (another 401 handler, the sweep, or a disk sync replaced it while this caller waited),
+    /// the current token set is returned without any network refresh, so N concurrent 401s on
+    /// a rotating-refresh provider (Grok, Codex) rotate the refresh token once, not N times.
+    /// Otherwise it behaves exactly like `ensure_token_fresh(account_id, true)`.
+    pub async fn ensure_token_fresh_if_matching(
+        &self,
+        account_id: u64,
+        failed_credential: &str,
+    ) -> Result<Option<RefreshedTokens>, RefreshError> {
+        let lock = self.refresh_lock(account_id);
+        let _guard = lock.lock().await;
+        {
+            let st = self.lock_state();
+            let Some(a) = st.account_by_id(account_id) else {
+                return Ok(None);
+            };
+            if !a.credential.is_empty() && a.credential != failed_credential {
+                return Ok(Some(live_tokens(a)));
+            }
+        }
+        self.refresh_holding_lock(account_id, true).await
+    }
+
+    /// The refresh itself; the caller holds the account's refresh lock.
+    async fn refresh_holding_lock(
+        &self,
+        account_id: u64,
+        force: bool,
+    ) -> Result<Option<RefreshedTokens>, RefreshError> {
         let (provider, account_type, refresh_token, prev_cred, endpoints) = {
             let mut st = self.lock_state();
             let now = now_ms();
@@ -2400,11 +2567,16 @@ impl AccountManager {
                         return Ok(None);
                     }
                     let previous_uuid = a.account_uuid.clone();
+                    // Same rules as `config::apply_oauth_tokens` (the disk copy): an absent or
+                    // empty optional value keeps the held one, and the expiry is normalized to ms.
+                    let tokens = normalized_tokens(&tokens);
                     a.credential = tokens.access_token.clone();
                     if let Some(ref rt) = tokens.refresh_token {
                         a.refresh_token = Some(rt.clone());
                     }
-                    a.expires_at = tokens.expires_at;
+                    if let Some(exp) = tokens.expires_at {
+                        a.expires_at = Some(exp);
+                    }
                     if let Some(ref idt) = tokens.id_token {
                         a.id_token = Some(idt.clone());
                     }
@@ -2415,9 +2587,14 @@ impl AccountManager {
                         a.account_id = Some(aid.clone());
                         a.account_uuid = Some(aid.clone());
                     }
-                    if let Some(email) = tokens.email.as_deref().filter(|s| !s.is_empty()) {
-                        a.email = Some(email.to_string());
+                    if let Some(ref email) = tokens.email {
+                        a.email = Some(email.clone());
                     }
+                    info!(
+                        "[{}] OAuth token refreshed for account \"{}\"",
+                        provider.display_title(),
+                        a.name
+                    );
                     if a.status == AccountStatus::Error && a.error_from_refresh {
                         a.status = AccountStatus::Active;
                         a.error_from_refresh = false;
@@ -2443,22 +2620,29 @@ impl AccountManager {
                     st.drain_waiters(now);
                 }
                 drop(st);
+                // What the account now holds (normalized, an unrotated refresh token kept).
+                let held = event
+                    .as_ref()
+                    .map(|e| e.new_tokens.clone())
+                    .unwrap_or_else(|| normalized_tokens(&tokens));
                 if let Some(event) = event {
                     let hook = self.token_refresh_hook.lock().unwrap().clone();
                     if let Some(hook) = hook {
                         hook(event);
                     }
                 }
-                Ok(Some(tokens))
+                Ok(Some(held))
             }
             Err(err) => {
-                error!(
-                    "[TeamClaude] Token refresh failed for account {account_id}: {}",
-                    err.message
-                );
                 let Some(pos) = st.index_of_id(account_id) else {
                     return Err(err);
                 };
+                warn!(
+                    "[{}] OAuth token refresh failed for account \"{}\": {}",
+                    provider.display_title(),
+                    st.accounts[pos].name,
+                    redact_log_line(&err.message)
+                );
                 // Removed meanwhile is handled above; another path (disk sync, import, a newer
                 // refresh) replaced the credential we refreshed from: the failure of the old
                 // refresh token says nothing about the account now.
@@ -2561,7 +2745,10 @@ impl AccountManager {
                     }
                     Err(e) => {
                         st.agy_recover_paused_until = now_ms() + AGY_RECOVER_PAUSE_MS;
-                        error!("[TeamAgy] Could not re-resolve the OAuth client: {e}");
+                        error!(
+                            "[TeamAgy] Could not re-resolve the OAuth client: {}",
+                            redact_log_line(&format!("{e:#}"))
+                        );
                     }
                 }
             }
@@ -2578,6 +2765,14 @@ impl AccountManager {
         )
         .await;
         if retried.as_ref().is_err_and(|e| e.invalid_client) {
+            // The re-resolved client is refused too: a failed recovery like any other. Without
+            // the pause every later refresh would re-run the (binary scan + probe) recovery.
+            // A newer client adopted meanwhile (disk sync clears the pause) is left alone.
+            let mut st = self.lock_state();
+            if st.endpoints.agy_client_id == current.0 && st.endpoints.agy_client_secret == current.1
+            {
+                st.agy_recover_paused_until = now_ms() + AGY_RECOVER_PAUSE_MS;
+            }
             error!("[TeamAgy] The re-resolved OAuth client was refused as well (invalid_client); set agyOAuthClientSecret in the TeamAgy config");
         }
         retried
@@ -2630,7 +2825,11 @@ impl AccountManager {
         if !a.adopt_stored_credential(disk) {
             return false;
         }
-        info!("[TeamProxy] Kept newer disk credential for account \"{}\"", a.name);
+        info!(
+            "[{}] Kept newer disk credential for account \"{}\"",
+            a.provider.display_title(),
+            a.name
+        );
         st.drain_waiters(now_ms());
         true
     }
@@ -2679,6 +2878,8 @@ impl AccountManager {
         let mut st = self.lock_state();
         let now = now_ms();
         let mut added = 0usize;
+        let mut removed_ids = Vec::new();
+        let title = st.provider.display_title();
 
         // 1. Remove accounts no longer on disk (remove_at keeps the current/manual/serving
         //    references and affinity pointing at the same accounts after the re-index).
@@ -2690,7 +2891,8 @@ impl AccountManager {
             });
             if !exists {
                 let removed = st.remove_at(i);
-                info!("[TeamClaude] Removed account \"{}\" from live config", removed.name);
+                info!("[{title}] Removed account \"{}\" from live config", removed.name);
+                removed_ids.push(removed.id);
             }
         }
 
@@ -2834,6 +3036,8 @@ impl AccountManager {
                 st.endpoints.agy_client_secret = Some(csec.to_string());
                 // A new client is worth trying at once, even inside a failed-recovery pause.
                 st.agy_recover_paused_until = 0;
+                st.clear_refresh_backoff(PoolKind::Agy);
+                info!("[{title}] Adopted the OAuth client from disk");
             }
         }
         if let Some(gid) = disk
@@ -2844,11 +3048,15 @@ impl AccountManager {
         {
             if st.endpoints.grok_client_id.as_deref() != Some(gid) {
                 st.endpoints.grok_client_id = Some(gid.to_string());
+                st.clear_refresh_backoff(PoolKind::Grok);
+                info!("[{title}] Adopted the OAuth client id from disk");
             }
         }
 
         st.drain_waiters(now);
         st.reprioritize(now);
+        drop(st);
+        self.forget_account_flights(&removed_ids);
         added
     }
 
@@ -2891,15 +3099,17 @@ impl AccountManager {
     pub fn import_quota_snapshot(&self, snap: &QuotaSnapshot) {
         let mut st = self.lock_state();
         let now = now_ms();
+        // The same identity rule as every other config ⇄ live match (disk sync, persistence):
+        // uuid when both sides know one, otherwise the name.
+        let find = |accounts: &[LiveAccount], uuid: Option<&str>, name: &str| {
+            accounts.iter().position(|a| {
+                same_account_identity(a.account_uuid.as_deref(), &a.name, uuid, name)
+            })
+        };
         for s in &snap.accounts {
-            let pos = match s.account_uuid.as_deref().filter(|u| !u.is_empty()) {
-                Some(u) => st
-                    .accounts
-                    .iter()
-                    .position(|a| a.account_uuid.as_deref() == Some(u)),
-                None => st.accounts.iter().position(|a| a.name == s.name),
+            let Some(pos) = find(&st.accounts, s.account_uuid.as_deref(), &s.name) else {
+                continue;
             };
-            let Some(pos) = pos else { continue };
             let a = &mut st.accounts[pos];
             let mut q = s.quota.clone();
             q.unified_status = None;
@@ -2936,18 +3146,12 @@ impl AccountManager {
             }
         }
         if let Some(ref saved_manual) = snap.manual_account {
-            let id = match saved_manual.account_uuid.as_deref().filter(|u| !u.is_empty()) {
-                Some(u) => st
-                    .accounts
-                    .iter()
-                    .find(|a| a.account_uuid.as_deref() == Some(u))
-                    .map(|a| a.id),
-                None => st
-                    .accounts
-                    .iter()
-                    .find(|a| a.name == saved_manual.name)
-                    .map(|a| a.id),
-            };
+            let id = find(
+                &st.accounts,
+                saved_manual.account_uuid.as_deref(),
+                &saved_manual.name,
+            )
+            .map(|pos| st.accounts[pos].id);
             if let Some(mid) = id {
                 if st.manual_block(mid, false, now).is_none() {
                     let idx = st.index_of_id(mid).unwrap();
@@ -3884,7 +4088,10 @@ impl ManagerState {
         let id = self.manual_account_id.take()?;
         let name = self.account_by_id(id).map(|a| a.name.clone());
         if let Some(ref n) = name {
-            info!("[TeamClaude] Manual account \"{n}\" released: {why} — back to the automatic order");
+            info!(
+                "[{}] Manual account \"{n}\" released: {why} — back to the automatic order",
+                self.provider.display_title()
+            );
         }
         if repick {
             let primary_model = self.primary_model();
@@ -4085,19 +4292,7 @@ impl ManagerState {
         let current_ok = current_id.is_some_and(|cid| self.is_available_by_id(cid, model, now));
         if !current_ok {
             let best = self.select_best(None, model, now);
-            let keep_current_sticky = model.is_some()
-                && current_id.is_some_and(|cid| {
-                    let is_agy = self
-                        .account_by_id(cid)
-                        .is_some_and(|a| a.provider == PoolKind::Agy);
-                    if is_agy {
-                        agy_model_group(model) != Some("gemini")
-                            && self.is_available_by_id(cid, Some("gemini"), now)
-                    } else {
-                        self.is_available_by_id(cid, None, now)
-                    }
-                });
-            if keep_current_sticky {
+            if current_id.is_some_and(|cid| self.keep_current_sticky(cid, model, now)) {
                 return best;
             }
             if let Some(bid) = best {
@@ -4138,6 +4333,104 @@ impl ManagerState {
         Some(cid)
     }
 
+    /// The current account cannot serve this `model` but still serves the pool's primary model:
+    /// the request is routed around it for this model only and the current pick stays put.
+    fn keep_current_sticky(&mut self, cid: u64, model: Option<&str>, now: i64) -> bool {
+        if model.is_none() {
+            return false;
+        }
+        let is_agy = self
+            .account_by_id(cid)
+            .is_some_and(|a| a.provider == PoolKind::Agy);
+        if is_agy {
+            agy_model_group(model) != Some("gemini")
+                && self.is_available_by_id(cid, Some("gemini"), now)
+        } else {
+            self.is_available_by_id(cid, None, now)
+        }
+    }
+
+    /// Single-active-account (Codex) target for one request — the account the pool should be
+    /// serving now, decided BEFORE looking at the busy serving account: the manual pick, else
+    /// the current pick (re-evaluated every `reeval_interval_ms`), else the best available one.
+    /// The current pick moves only on a manual pick, a re-evaluation, or a current account that
+    /// can no longer serve; a model-only bypass (`keep_current_sticky`) leaves it in place.
+    fn single_active_target(
+        &mut self,
+        exclude: Option<&HashSet<u64>>,
+        model: Option<&str>,
+        now: i64,
+    ) -> Option<u64> {
+        let excluded = |id: u64| exclude.is_some_and(|e| e.contains(&id));
+        if let Some(mid) = self.manual_now(now) {
+            if !excluded(mid) && self.is_available_by_id(mid, model, now) {
+                return Some(mid);
+            }
+            return self.select_best(exclude, model, now);
+        }
+        let cur_id = self.accounts.get(self.current_index).map(|a| a.id);
+        if let Some(cid) = cur_id.filter(|&cid| !excluded(cid)) {
+            if self.is_available_by_id(cid, model, now) {
+                if self.reeval_interval_ms > 0 && now - self.last_eval_at >= self.reeval_interval_ms
+                {
+                    self.last_eval_at = now;
+                    // Switch only to a strictly better account (as `reprioritize`): every
+                    // switch costs a drain pause here, so a tie never moves the pool.
+                    if let Some(bid) = self.select_best(None, model, now) {
+                        let strictly_better = bid != cid
+                            && match (self.account_by_id(bid), self.account_by_id(cid)) {
+                                (Some(b), Some(c)) => {
+                                    self.selection_compare(b, c, model, now)
+                                        == std::cmp::Ordering::Less
+                                }
+                                _ => false,
+                            };
+                        if strictly_better {
+                            self.current_index = self.index_of_id(bid)?;
+                            return Some(bid);
+                        }
+                    }
+                }
+                return Some(cid);
+            }
+            if self.keep_current_sticky(cid, model, now) {
+                return self.select_best(exclude, model, now);
+            }
+        }
+        let best = self.select_best(exclude, model, now)?;
+        self.current_index = self.index_of_id(best)?;
+        self.last_eval_at = now;
+        Some(best)
+    }
+
+    /// Single-active-account: the serving account still has requests in flight.
+    fn serving_busy_id(&self) -> Option<u64> {
+        self.serving_account_id
+            .filter(|&sid| self.account_by_id(sid).is_some_and(|a| a.inflight > 0))
+    }
+
+    /// Single-active-account: a request that found no slot may wait because the pool is
+    /// switching — a removed serving account is still draining, or the busy serving account
+    /// is not the account this request should go to (it is served once that one drains).
+    fn single_active_switch_pending(
+        &mut self,
+        exclude: Option<&HashSet<u64>>,
+        model: Option<&str>,
+        now: i64,
+    ) -> bool {
+        if !self.single_active_account {
+            return false;
+        }
+        if self.draining_serving.is_some_and(|(_, n)| n > 0) {
+            return true;
+        }
+        let Some(sid) = self.serving_busy_id() else {
+            return false;
+        };
+        self.single_active_target(exclude, model, now)
+            .is_some_and(|target| target != sid)
+    }
+
     fn any_capped(&mut self, exclude: Option<&HashSet<u64>>, model: Option<&str>, now: i64) -> bool {
         let ids: Vec<u64> = self.accounts.iter().map(|a| a.id).collect();
         for id in ids {
@@ -4160,32 +4453,24 @@ impl ManagerState {
         now: i64,
     ) -> Option<AcquiredAccount> {
         if self.single_active_account {
-            self.manual_now(now);
             if self.draining_serving.is_some_and(|(_, n)| n > 0) {
                 return None;
             }
-            let serving_busy_id = self.serving_account_id.filter(|&sid| {
-                self.account_by_id(sid).is_some_and(|a| a.inflight > 0)
-            });
-            let cur_id = self.accounts.get(self.current_index).map(|a| a.id);
-            let chosen_id = if let Some(sid) = serving_busy_id {
-                Some(sid)
-            } else if let Some(uuid) = preferred_uuid {
-                self.accounts
+            // Decide where this request should go first; only then look at the busy serving
+            // account. Handing it more requests whenever it is busy would starve every switch
+            // (manual pick, re-evaluation) under steady load, since it would never drain.
+            let chosen_id = match preferred_uuid {
+                Some(uuid) => self
+                    .accounts
                     .iter()
                     .find(|a| a.account_uuid.as_deref() == Some(uuid))
-                    .map(|a| a.id)
-            } else if let Some(cid) = cur_id {
-                if self.is_available_by_id(cid, model, now)
-                    && !exclude.is_some_and(|e| e.contains(&cid))
-                {
-                    Some(cid)
-                } else {
-                    self.select_best(exclude, model, now)
-                }
-            } else {
-                self.select_best(exclude, model, now)
+                    .map(|a| a.id),
+                None => self.single_active_target(exclude, model, now),
             }?;
+            if self.serving_busy_id().is_some_and(|sid| sid != chosen_id) {
+                // Queued (see `single_active_switch_pending`): served once the old one drains.
+                return None;
+            }
 
             if !self.is_available_by_id(chosen_id, model, now)
                 || exclude.is_some_and(|e| e.contains(&chosen_id))
@@ -4198,9 +4483,10 @@ impl ManagerState {
                     return None;
                 }
             }
+            // The current pick was already settled by `single_active_target` (a model-only
+            // bypass or a preferred-uuid request does not move it).
             let idx = self.index_of_id(chosen_id)?;
             self.serving_account_id = Some(chosen_id);
-            self.current_index = idx;
             self.accounts[idx].inflight += 1;
             return Some(AcquiredAccount::from(&self.accounts[idx]));
         }
@@ -4335,7 +4621,10 @@ impl ManagerState {
                 continue;
             }
             let can_wait = match waiter.preferred_uuid.as_deref() {
-                None => self.any_capped(ex, waiter.model.as_deref(), now),
+                None => {
+                    self.any_capped(ex, waiter.model.as_deref(), now)
+                        || self.single_active_switch_pending(ex, waiter.model.as_deref(), now)
+                }
                 Some(uuid) => self
                     .accounts
                     .iter()
@@ -4608,6 +4897,14 @@ impl ManagerState {
         self.affinity.insert(key.to_string(), id);
     }
 
+    /// A new OAuth client for `pool` is new evidence for every refresh it refused: lift the
+    /// failed-refresh backoff of that pool's accounts so the next sweep retries them at once.
+    fn clear_refresh_backoff(&mut self, pool: PoolKind) {
+        for a in self.accounts.iter_mut().filter(|a| a.provider == pool) {
+            a.refresh_retry_at = None;
+        }
+    }
+
     /// Remove the account at `pos`, re-index the rest, and fix up every index/id reference
     /// (current pick, manual pick, Codex serving account, affinity).
     fn remove_at(&mut self, pos: usize) -> LiveAccount {
@@ -4624,7 +4921,8 @@ impl ManagerState {
         if self.manual_account_id == Some(removed.id) {
             self.manual_account_id = None;
             info!(
-                "[TeamClaude] Manual account \"{}\" released: removed — back to the automatic order",
+                "[{}] Manual account \"{}\" released: removed — back to the automatic order",
+                self.provider.display_title(),
                 removed.name
             );
         }
@@ -6247,5 +6545,352 @@ mod tests {
                 .as_deref(),
             Some("token_refresh_failed")
         );
+    }
+
+    // ---- 2nd-pass audit regressions (hardening lane, items 11, 12, 14, 16) ------------------
+
+    #[tokio::test]
+    async fn concurrent_401s_rotate_the_refresh_token_once() {
+        // Slow rotating endpoint so all callers pile up on the account's refresh lock.
+        let used = Arc::new(Mutex::new(HashSet::<String>::new()));
+        let handler: TokenHandler = Arc::new(move |rt: &str| {
+            std::thread::sleep(Duration::from_millis(30));
+            if !used.lock().unwrap().insert(rt.to_string()) || rt != "rt-1" {
+                return (400, r#"{"error":"invalid_grant"}"#.to_string());
+            }
+            (
+                200,
+                r#"{"access_token":"at-2","refresh_token":"rt-2","expires_in":3600}"#.to_string(),
+            )
+        });
+        let (url, hits, server) = spawn_token_server(handler).await;
+        let am = grok_manager(
+            Some(&url),
+            vec![make_grok_account("grok-1", "at-1", "rt-1", now_ms() + 3_600_000)],
+        );
+        let id = ids_of(&am)[0];
+        let events = Arc::new(AtomicUsize::new(0));
+        let sink = events.clone();
+        am.on_token_refresh(move |_| {
+            sink.fetch_add(1, Ordering::SeqCst);
+        });
+
+        // N requests that all went out with at-1 and all got a 401 back.
+        let tasks: Vec<_> = (0..8)
+            .map(|_| {
+                let am = am.clone();
+                tokio::spawn(async move { am.ensure_token_fresh_if_matching(id, "at-1").await })
+            })
+            .collect();
+        for t in tasks {
+            let got = t.await.unwrap().expect("no caller sees a reused-token failure");
+            assert_eq!(got.expect("tokens").access_token, "at-2");
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "one network refresh for N 401s");
+        assert_eq!(events.load(Ordering::SeqCst), 1, "one persist event");
+        assert!(am.still_holds_tokens(id, "at-2", Some("rt-2")));
+        assert_eq!(
+            am.state.lock().unwrap().accounts[0].status,
+            AccountStatus::Active,
+            "a reused refresh token never parked the account"
+        );
+
+        // A late 401 for the old token is answered from memory; a 401 for the current one
+        // forces a refresh as `ensure_token_fresh(id, true)` does (rt-2 is refused here).
+        let late = am.ensure_token_fresh_if_matching(id, "at-1").await.unwrap();
+        assert_eq!(late.unwrap().refresh_token.as_deref(), Some("rt-2"));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(am.ensure_token_fresh_if_matching(id, "at-2").await.is_err());
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        server.abort();
+    }
+
+    #[test]
+    fn update_quota_observed_folds_quota_without_counting_a_request() {
+        let am = manager(PoolKind::Anthropic, vec![acct("anthropic", "a")]);
+        let id = ids_of(&am)[0];
+        let h = headers(&[
+            ("anthropic-ratelimit-unified-5h-utilization", "0.3".to_string()),
+            ("anthropic-ratelimit-unified-7d-utilization", "0.2".to_string()),
+        ]);
+        am.update_quota_observed(id, &h, Some(200));
+        {
+            let st = am.state.lock().unwrap();
+            assert_eq!(st.accounts[0].quota.unified5h, Some(0.3));
+            assert_eq!(st.accounts[0].quota.unified7d, Some(0.2));
+            assert_eq!(st.accounts[0].usage.total_requests, 0);
+            assert!(st.accounts[0].usage.last_used.is_none());
+        }
+        am.update_quota(id, &h, Some(200));
+        let st = am.state.lock().unwrap();
+        assert_eq!(st.accounts[0].usage.total_requests, 1);
+        assert!(st.accounts[0].usage.last_used.is_some());
+    }
+
+    #[test]
+    fn update_quota_observed_never_counts_grok_or_cursor_requests() {
+        for (pool, provider) in [(PoolKind::Grok, "grok"), (PoolKind::Cursor, "cursor")] {
+            let am = manager(pool, vec![acct(provider, "a")]);
+            let id = ids_of(&am)[0];
+            am.update_quota_observed(id, &HeaderMap::new(), Some(200));
+            assert_eq!(am.state.lock().unwrap().accounts[0].usage.total_requests, 0);
+            am.update_quota(id, &HeaderMap::new(), Some(200));
+            assert_eq!(am.state.lock().unwrap().accounts[0].usage.total_requests, 1);
+        }
+    }
+
+    fn codex_pool() -> AccountManager {
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Codex);
+        cfg.max_concurrent_per_account = Some(3);
+        cfg.accounts = vec![acct("codex", "a"), acct("codex", "b")];
+        AccountManager::from_config(&cfg)
+    }
+
+    #[tokio::test]
+    async fn codex_manual_switch_is_not_starved_by_a_busy_serving_account() {
+        let am = codex_pool();
+        let held = am.acquire_account(None, 0, None, None, None).await.unwrap();
+        assert_eq!(held.name, "a");
+        assert!(am.use_account("b").ok);
+        // Steady load: no new request lands on the busy old account, so it can drain.
+        for _ in 0..3 {
+            assert!(am.acquire_account(None, 0, None, None, None).await.is_none());
+        }
+        assert_eq!(inflight_of(&am, held.id), 1);
+        // A request that may wait is queued and served by the new pick once `a` drains.
+        let am2 = am.clone();
+        let queued =
+            tokio::spawn(async move { am2.acquire_account(None, 5_000, None, None, None).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(am.state.lock().unwrap().waiters.len(), 1);
+        am.release_account(held.id);
+        let got = queued.await.unwrap().expect("served after the drain");
+        assert_eq!(got.name, "b");
+        assert_eq!(am.state.lock().unwrap().serving_account_id, Some(got.id));
+        // b serves alone now: more requests join it up to its capacity.
+        let more = am.acquire_account(None, 0, None, None, None).await.unwrap();
+        assert_eq!(more.name, "b");
+    }
+
+    #[tokio::test]
+    async fn codex_reevaluation_switches_after_the_serving_account_drains() {
+        let am = codex_pool();
+        let held = am.acquire_account(None, 0, None, None, None).await.unwrap();
+        assert_eq!(held.name, "a");
+        {
+            // b became strictly better; the re-evaluation interval has passed.
+            let mut st = am.state.lock().unwrap();
+            st.accounts[1].priority = Some(1);
+            st.last_eval_at = 0;
+        }
+        assert!(am.acquire_account(None, 0, None, None, None).await.is_none());
+        assert_eq!(am.state.lock().unwrap().current_index, 1, "re-evaluated to b");
+        am.release_account(held.id);
+        let next = am.acquire_account(None, 0, None, None, None).await.unwrap();
+        assert_eq!(next.name, "b");
+    }
+
+    #[tokio::test]
+    async fn codex_reevaluation_tie_never_moves_the_pool() {
+        let am = codex_pool();
+        let held = am.acquire_account(None, 0, None, None, None).await.unwrap();
+        am.state.lock().unwrap().last_eval_at = 0;
+        let second = am.acquire_account(None, 0, None, None, None).await.unwrap();
+        assert_eq!(second.id, held.id, "equal accounts: the busy one keeps serving");
+        assert_eq!(am.state.lock().unwrap().current_index, 0);
+    }
+
+    #[tokio::test]
+    async fn codex_model_bypass_keeps_the_current_pick() {
+        let am = codex_pool();
+        let ids = ids_of(&am);
+        am.mark_model_unsupported(ids[0], "gpt-x", 60_000);
+        let bypass = am
+            .acquire_account(None, 0, None, Some("gpt-x"), None)
+            .await
+            .unwrap();
+        assert_eq!(bypass.name, "b");
+        assert_eq!(
+            am.state.lock().unwrap().current_index,
+            0,
+            "a model-only bypass does not move the current pick"
+        );
+        am.release_account(bypass.id);
+        let normal = am.acquire_account(None, 0, None, None, None).await.unwrap();
+        assert_eq!(normal.name, "a");
+    }
+
+    #[tokio::test]
+    async fn codex_usage_over_limit_moves_the_pick_and_drains_toward_it() {
+        let am = codex_pool();
+        let held = am.acquire_account(None, 0, None, None, None).await.unwrap();
+        assert_eq!(held.name, "a");
+        let payload = json!({
+            "rate_limit": {
+                "primary_window": {
+                    "used_percent": 100.0,
+                    "window_minutes": CODEX_SESSION_WINDOW_MINUTES,
+                    "reset_after_seconds": 3600
+                }
+            }
+        });
+        assert!(am.update_codex_usage(held.id, &payload));
+        assert_eq!(am.state.lock().unwrap().current_index, 1, "moved off the spent account");
+        let am2 = am.clone();
+        let queued =
+            tokio::spawn(async move { am2.acquire_account(None, 5_000, None, None, None).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        am.release_account(held.id);
+        assert_eq!(queued.await.unwrap().expect("served").name, "b");
+    }
+
+    #[tokio::test]
+    async fn agy_refused_reresolved_client_pauses_recovery() {
+        let (url, _hits, server) = spawn_form_token_server(agy_client_handler()).await;
+        let (am, _cfg) = agy_manager(&url, "bad");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        am.set_agy_oauth_recover(move |_rejected| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            async move {
+                Ok(AgyOAuthClientPair {
+                    client_id: "cid".to_string(),
+                    client_secret: "also-bad".to_string(),
+                })
+            }
+        });
+        let id = ids_of(&am)[0];
+        let err = am.ensure_token_fresh(id, true).await.unwrap_err();
+        assert!(err.invalid_client);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(am.state.lock().unwrap().agy_recover_paused_until > now_ms());
+        // Inside the pause the re-resolved (refused) client is not re-resolved again.
+        assert!(am.ensure_token_fresh(id, true).await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    #[test]
+    fn sync_from_disk_new_oauth_client_lifts_the_refresh_backoff() {
+        // agy: a new client id/secret pair.
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Agy);
+        cfg.agy_oauth_client_id = Some("cid".to_string());
+        cfg.agy_oauth_client_secret = Some("old".to_string());
+        cfg.accounts = vec![acct("agy", "a"), acct("agy", "b")];
+        let am = AccountManager::from_config(&cfg);
+        for a in am.state.lock().unwrap().accounts.iter_mut() {
+            a.refresh_retry_at = Some(now_ms() + REFRESH_SWEEP_RETRY_MS);
+        }
+        am.sync_accounts_from_disk(&cfg);
+        assert!(
+            am.state.lock().unwrap().accounts.iter().all(|a| a.refresh_retry_at.is_some()),
+            "an unchanged client keeps the backoff"
+        );
+        let mut disk = cfg.clone();
+        disk.agy_oauth_client_secret = Some("new".to_string());
+        am.sync_accounts_from_disk(&disk);
+        assert!(am.state.lock().unwrap().accounts.iter().all(|a| a.refresh_retry_at.is_none()));
+
+        // grok: a new client id.
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Grok);
+        cfg.accounts = vec![acct("grok", "g")];
+        let am = AccountManager::from_config(&cfg);
+        am.state.lock().unwrap().accounts[0].refresh_retry_at = Some(now_ms() + 60_000);
+        let mut disk = cfg.clone();
+        disk.grok_oauth_client_id = Some("new-client".to_string());
+        am.sync_accounts_from_disk(&disk);
+        assert!(am.state.lock().unwrap().accounts[0].refresh_retry_at.is_none());
+    }
+
+    #[test]
+    fn refreshed_tokens_are_normalized_like_the_disk_copy() {
+        let raw = RefreshedTokens {
+            access_token: "at".to_string(),
+            refresh_token: Some(String::new()),
+            id_token: Some(String::new()),
+            account_id: Some(String::new()),
+            email: Some(String::new()),
+            plan_type: Some("plus".to_string()),
+            expires_at: Some(1_900_000_000), // seconds
+        };
+        let n = normalized_tokens(&raw);
+        assert_eq!(n.refresh_token, None);
+        assert_eq!(n.id_token, None);
+        assert_eq!(n.account_id, None);
+        assert_eq!(n.email, None);
+        assert_eq!(n.plan_type.as_deref(), Some("plus"));
+        assert_eq!(n.expires_at, Some(1_900_000_000_000));
+        // The stored copy agrees field for field.
+        let mut disk = acct("codex", "a");
+        crate::config::apply_oauth_tokens(&mut disk, &raw);
+        assert_eq!(disk.refresh_token.as_deref(), Some("rt-a"));
+        assert_eq!(disk.expires_at, n.expires_at);
+        assert_eq!(normalized_tokens(&n).expires_at, n.expires_at, "idempotent");
+    }
+
+    #[test]
+    fn import_quota_snapshot_uses_the_shared_identity_rule() {
+        let mut a = acct("anthropic", "a");
+        a.account_uuid = None; // live account that never learned its uuid
+        let am = manager(PoolKind::Anthropic, vec![a, acct("anthropic", "b")]);
+        let saved = |uuid: &str, name: &str, util: f64| SavedAccountQuota {
+            account_uuid: Some(uuid.to_string()),
+            name: name.to_string(),
+            quota: QuotaState {
+                unified5h: Some(util),
+                ..Default::default()
+            },
+            rate_limited_until: None,
+            usage: UsageStats::default(),
+        };
+        let snap = QuotaSnapshot {
+            current_account: None,
+            manual_account: Some(SavedManualAccount {
+                name: "a".to_string(),
+                account_uuid: Some("uuid-from-elsewhere".to_string()),
+            }),
+            accounts: vec![
+                // uuid only on the snapshot side: matched by name.
+                saved("uuid-from-elsewhere", "a", 0.4),
+                // uuid on both sides and different: a different account despite the name.
+                saved("uuid-other", "b", 0.9),
+            ],
+            probe_template: None,
+        };
+        am.import_quota_snapshot(&snap);
+        let st = am.state.lock().unwrap();
+        assert_eq!(st.accounts[0].quota.unified5h, Some(0.4));
+        assert_eq!(st.accounts[1].quota.unified5h, None);
+        assert_eq!(st.manual_account_id, Some(st.accounts[0].id));
+    }
+
+    #[tokio::test]
+    async fn removed_accounts_drop_their_refresh_and_reset_credit_entries() {
+        let am = manager(
+            PoolKind::Codex,
+            vec![acct("codex", "a"), acct("codex", "b"), acct("codex", "c")],
+        );
+        let ids = ids_of(&am);
+        for &id in &ids {
+            let _ = am.refresh_lock(id);
+            let _ = am.reset_credit_flight(id);
+        }
+        assert!(am.remove_account_by_index(0));
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Codex);
+        cfg.accounts = vec![acct("codex", "c")];
+        am.sync_accounts_from_disk(&cfg);
+        let locks: HashSet<u64> = am.refresh_locks.lock().unwrap().keys().copied().collect();
+        let flights: HashSet<u64> =
+            am.reset_credit_flights.lock().unwrap().keys().copied().collect();
+        assert_eq!(locks, HashSet::from([ids[2]]));
+        assert_eq!(flights, HashSet::from([ids[2]]));
+    }
+
+    #[test]
+    fn async_if_matching_entry_point_stays_send() {
+        fn assert_send<T: Send>(_: &T) {}
+        let am = manager(PoolKind::Grok, vec![acct("grok", "a")]);
+        let fut = am.ensure_token_fresh_if_matching(1, "tok-a");
+        assert_send(&fut);
     }
 }

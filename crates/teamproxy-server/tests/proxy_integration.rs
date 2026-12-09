@@ -3067,7 +3067,10 @@ async fn grok_rotated_refresh_token_is_persisted_and_survives_restart() {
 
     // Restart from what is on disk, as `teamgrok server` does after a reboot: the next refresh
     // must use rt-2 (rt-1 is spent upstream) and keep the account active.
-    let reloaded = load_config(&cfg_path).unwrap().unwrap();
+    // The disk port is the pool's real one (teamgrok 3459): a test restart binds an ephemeral
+    // port so it never collides with a running proxy on this machine.
+    let mut reloaded = load_config(&cfg_path).unwrap().unwrap();
+    reloaded.proxy.port = 0;
     let proxy2 = start_proxy_server(reloaded, Some(cfg_path.clone()), false).await.unwrap();
     let res2 = post_grok_reload(proxy2.port, &cfg_path).await;
     assert_eq!(res2["measured"], 1, "reload after restart: {res2}");
@@ -4408,24 +4411,25 @@ async fn cursor_http1_agent_stream_first_frame_exhaustion_fails_over() {
     up.handle.abort();
 }
 
-/// Short overload backoff for the 5xx / global-429 budget tests (canonical env knobs; the
-/// retry count keeps its default of 6).
-fn fast_overload_backoff() {
-    std::env::set_var("TEAMCLAUDE_OVERLOAD_BACKOFF_BASE_MS", "50");
-    std::env::set_var("TEAMCLAUDE_OVERLOAD_BACKOFF_CAP_MS", "50");
+/// Short overload backoff for the 5xx / global-429 budget tests, injected through this server's
+/// own config (never a process-wide env var that would leak into every concurrent test); the
+/// retry count keeps its default of 6.
+fn fast_overload_backoff(cfg: &mut TeamProxyConfig) {
+    cfg.overload_backoff_base_ms = Some(50);
+    cfg.overload_backoff_cap_ms = Some(50);
 }
 
 #[tokio::test]
 async fn replay_safe_5xx_on_a_large_pool_spends_its_backoff_budget_and_stays_5xx() {
-    fast_overload_backoff();
     let up = raw_upstream(|_, _| vec![Step::Send(json_reply("503 Service Unavailable", "", "{}"))]).await;
     let tmp = tempfile::tempdir().unwrap();
-    let cfg = pool_config(
+    let mut cfg = pool_config(
         PoolKind::Anthropic,
         format!("http://127.0.0.1:{}", up.port),
         &["a", "b", "c"],
         &tmp,
     );
+    fast_overload_backoff(&mut cfg);
     let proxy = start_proxy_server(cfg, None, false).await.unwrap();
     let client = build_http_client(Some(Duration::from_secs(30)), false).unwrap();
     let r = client
@@ -4445,7 +4449,6 @@ async fn replay_safe_5xx_on_a_large_pool_spends_its_backoff_budget_and_stays_5xx
 
 #[tokio::test]
 async fn continuity_global_429_waits_out_its_deadline_and_replays_the_upstream_429() {
-    fast_overload_backoff();
     let up = raw_upstream(|_, _| {
         vec![Step::Send(json_reply(
             "429 Too Many Requests",
@@ -4462,6 +4465,7 @@ async fn continuity_global_429_waits_out_its_deadline_and_replays_the_upstream_4
         &names,
         &tmp,
     );
+    fast_overload_backoff(&mut cfg);
     cfg.continuity_mode = Some(true);
     cfg.continuity_max_wait_ms = Some(7000);
     // Every account is tried in each pass, so the old fixed cap (4n+8 = 32 loops) was reached
@@ -4584,4 +4588,442 @@ async fn cursor_pool_on_all_ipv4_interfaces_also_listens_on_ipv6_loopback() {
     assert!(v6.is_ok(), "cursor-agent dials ::1 first for localhost");
     drop(v6);
     proxy.shutdown(Duration::from_secs(2)).await;
+}
+
+// ── 2nd security hardening: control bodies, remote BYOK, DNS rebinding, BYOK paths ──
+
+/// A tailscale-served request as the local `tailscale serve` hands it over (allowed login +
+/// remote token).
+fn as_served(rb: reqwest::RequestBuilder, token: &str) -> reqwest::RequestBuilder {
+    rb.header("tailscale-user-login", "alice@example.com").header("x-api-key", token)
+}
+
+fn remote_on(cfg: &mut TeamProxyConfig, token: &str) {
+    cfg.remote = Some(RemoteConfig {
+        enabled: true,
+        token: Some(token.to_string()),
+        port: None,
+        allow_logins: vec!["alice@example.com".to_string()],
+        extra: Default::default(),
+    });
+}
+
+#[tokio::test]
+async fn control_bodies_need_a_json_content_type_so_simple_cross_site_posts_are_refused() {
+    let up = raw_upstream(|_, _| vec![Step::Send(json_reply("200 OK", "", "{}"))]).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = pool_config(
+        PoolKind::Anthropic,
+        format!("http://127.0.0.1:{}", up.port),
+        &["a", "b"],
+        &tmp,
+    );
+    let client = control_client(&cfg);
+    let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+    let url = |p: &str| format!("{}{p}", proxy.base_url());
+
+    // A browser's "simple" POST (`text/plain`, no preflight) never reaches a control action.
+    for ct in ["text/plain", "application/x-www-form-urlencoded", "multipart/form-data; boundary=x"] {
+        let r = client
+            .post(url("/teamproxy/accounts/2/priority"))
+            .header("content-type", ct)
+            .body(r#"{"priority":"top"}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE, "{ct}");
+    }
+    let no_ct = client
+        .post(url("/teamclaude/rotate"))
+        .body(r#"{"model":"claude-sonnet-4"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_ct.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    assert_eq!(account_status(&proxy, "b")["priority"], 2, "the refused body changed nothing");
+
+    // Declared JSON (any case, with parameters) is read; an empty body needs no type.
+    let ok = client
+        .post(url("/teamproxy/accounts/2/priority"))
+        .header("content-type", "Application/JSON; charset=utf-8")
+        .body(r#"{"priority":"top"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+    let empty = client.post(url("/teamproxy/accounts/2/disable")).send().await.unwrap();
+    assert_eq!(empty.status(), StatusCode::OK);
+
+    proxy.shutdown(Duration::from_secs(2)).await;
+    up.handle.abort();
+}
+
+#[tokio::test]
+async fn remote_serve_cannot_read_or_change_shared_byok_or_read_plaintext_keys() {
+    let up = raw_upstream(|_, _| vec![Step::Send(json_reply("200 OK", "", "{}"))]).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = pool_config(
+        PoolKind::Anthropic,
+        format!("http://127.0.0.1:{}", up.port),
+        &["a"],
+        &tmp,
+    );
+    let token = "remote-token-shared-byok-fence-123456";
+    remote_on(&mut cfg, token);
+    let byok_path = PathBuf::from(cfg.shared_byok_config.clone().unwrap());
+    let shared_before = ensure_shared_byok_config(&byok_path).unwrap();
+    let local = control_client(&cfg);
+    let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+    let remote = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+    let url = |p: &str| format!("{}{p}", proxy.base_url());
+
+    // The local operator enables the pool key and sees both keys in plaintext.
+    let enabled: Value = local
+        .post(url("/teamproxy/byok/enable"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pool_key = enabled["apiKey"].as_str().unwrap().to_string();
+    let local_status: Value = local.get(url("/teamproxy/byok/status")).send().await.unwrap().json().await.unwrap();
+    assert!(local_status["apiKey"].as_str().is_some_and(|k| !k.is_empty()), "{local_status}");
+    assert_eq!(local_status["sharedApiKey"], shared_before.api_key.as_str());
+    let local_effective_key = local_status["apiKey"].as_str().unwrap().to_string();
+    let allow_local_before = local_status["allowLocalWithoutKey"].clone();
+
+    // Remotely: existence only, never the value.
+    let r = as_served(remote.get(url("/teamproxy/byok/status")), token).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let text = r.text().await.unwrap();
+    let remote_status: Value = serde_json::from_str(&text).unwrap();
+    assert!(remote_status["apiKey"].is_null(), "{remote_status}");
+    assert!(remote_status["sharedApiKey"].is_null(), "{remote_status}");
+    assert_eq!(remote_status["hasKey"], true);
+    assert_eq!(remote_status["hasSharedKey"], true);
+    for secret in [&pool_key, &local_effective_key, &shared_before.api_key] {
+        assert!(!text.contains(secret.as_str()), "{text}");
+    }
+
+    // Every shared BYOK endpoint is local-only, read or write.
+    for (method, path, body) in [
+        ("GET", "/teamproxy/byok/shared/status", None),
+        ("POST", "/teamproxy/byok/shared/rotate", None),
+        ("POST", "/teamproxy/byok/shared/auth", Some(json!({ "username": "eve", "password": "Pwned-Pass-1" }))),
+        ("POST", "/teamproxy/byok/shared/auth", Some(json!({ "enabled": false }))),
+    ] {
+        let mut rb = as_served(remote.request(method.parse().unwrap(), url(path)), token);
+        if let Some(b) = body {
+            rb = rb.json(&b);
+        }
+        let r = rb.send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN, "{method} {path}");
+        let text = r.text().await.unwrap();
+        assert!(!text.contains(&shared_before.api_key), "{method} {path}: {text}");
+    }
+    let shared_after = ensure_shared_byok_config(&byok_path).unwrap();
+    assert_eq!(shared_after.api_key, shared_before.api_key, "the master key was not rotated");
+    assert_eq!(shared_after.enabled, shared_before.enabled);
+    assert!(!shared_after.has_basic_auth(), "no Basic Auth was planted");
+
+    // `allowLocalWithoutKey` is a local decision: refused remotely, not silently dropped.
+    let flipped = json!(!allow_local_before.as_bool().unwrap());
+    let r = as_served(remote.post(url("/teamproxy/byok/enable")), token)
+        .json(&json!({ "allowLocalWithoutKey": flipped }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    let local_status: Value = local.get(url("/teamproxy/byok/status")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(local_status["allowLocalWithoutKey"], allow_local_before);
+    // Locally the same call is allowed.
+    let r = local
+        .post(url("/teamproxy/byok/enable"))
+        .json(&json!({ "allowLocalWithoutKey": flipped }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let local_status: Value = local.get(url("/teamproxy/byok/status")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(local_status["allowLocalWithoutKey"], flipped);
+
+    proxy.shutdown(Duration::from_secs(2)).await;
+    up.handle.abort();
+}
+
+#[tokio::test]
+async fn loopback_requests_with_a_rebound_host_or_cross_site_markers_are_refused() {
+    let up = raw_upstream(|_, _| vec![Step::Send(json_reply("200 OK", "", r#"{"ok":true}"#))]).await;
+    let tmp = tempfile::tempdir().unwrap();
+    // All IPv4 interfaces (like lucy), dialed from loopback: the loopback trust path applies.
+    let mut cfg = pool_config(
+        PoolKind::Anthropic,
+        format!("http://127.0.0.1:{}", up.port),
+        &["a"],
+        &tmp,
+    );
+    cfg.proxy.host = Some("0.0.0.0".to_string());
+    let key = cfg.proxy.api_key.clone().unwrap();
+    let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+    let port = proxy.port;
+    let body = r#"{"model":"claude-sonnet-4","messages":[]}"#;
+    let raw_post = |host: &str| {
+        format!(
+            "POST /v1/messages HTTP/1.1\r\nHost: {host}\r\nX-Api-Key: {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    };
+
+    // A DNS-rebound page (its own name in `Host`) and a non-loopback name from a loopback peer.
+    for host in [format!("evil.example:{port}"), format!("host.docker.internal:{port}")] {
+        let r = raw_http(port, raw_post(&host).as_bytes()).await;
+        assert!(r.starts_with("HTTP/1.1 403"), "{host}: {r}");
+        let r = raw_http(
+            port,
+            format!("GET /teamclaude/status HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes(),
+        )
+        .await;
+        assert!(r.starts_with("HTTP/1.1 403"), "pool status via {host}: {r}");
+    }
+    assert!(up.heads.lock().unwrap().is_empty(), "nothing reached the upstream");
+
+    // Browser cross-site markers on a loopback Host.
+    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+    for (name, value) in [("origin", "https://evil.example"), ("sec-fetch-site", "cross-site")] {
+        let r = client
+            .post(format!("http://127.0.0.1:{port}/v1/messages"))
+            .header("x-api-key", &key)
+            .header("content-type", "application/json")
+            .header(name, value)
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN, "{name}");
+    }
+    assert!(up.heads.lock().unwrap().is_empty(), "nothing reached the upstream");
+
+    // Loopback names pass; so does a raw local client that sends no Host at all (HTTP/1.0).
+    for host in [format!("127.0.0.1:{port}"), format!("localhost:{port}")] {
+        let r = raw_http(port, raw_post(&host).as_bytes()).await;
+        assert!(r.starts_with("HTTP/1.1 200"), "{host}: {r}");
+    }
+    let no_host = raw_http(port, b"GET /teamclaude/status HTTP/1.0\r\n\r\n").await;
+    assert!(no_host.starts_with("HTTP/1.0 200") || no_host.starts_with("HTTP/1.1 200"), "{no_host}");
+    assert_eq!(up.heads.lock().unwrap().len(), 2);
+
+    proxy.shutdown(Duration::from_secs(2)).await;
+    up.handle.abort();
+}
+
+#[tokio::test]
+async fn byok_double_encoding_and_matrix_params_are_refused_and_upstream_gets_the_canonical_path() {
+    let (up_port, captured, up_handle) = spawn_fake_upstream(|_| {
+        Response::builder()
+            .status(200)
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
+            .unwrap()
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = pool_config(PoolKind::Anthropic, format!("http://127.0.0.1:{up_port}"), &["a"], &tmp);
+    let byok_path = PathBuf::from(cfg.shared_byok_config.clone().unwrap());
+    let master = ensure_shared_byok_config(&byok_path).unwrap().api_key;
+    let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+    let call = |path: &str| {
+        client
+            .post(format!("{}{path}", proxy.base_url()))
+            .header("x-api-key", &master)
+            .header("content-type", "application/json")
+            .body(r#"{"model":"claude-sonnet-4","messages":[]}"#)
+            .send()
+    };
+
+    for path in [
+        "/byok/v1/%252e%252e/oauth/token",
+        "/byok/v1/messages%252f..%252f..%252fteamproxy",
+        "/byok/v1/messages;a=1",
+        "/byok/v1/oauth;x/token",
+        "/byok/v1/%253b",
+    ] {
+        let r = call(path).await.unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND, "{path}");
+    }
+    assert!(captured.lock().unwrap().is_empty(), "nothing reached the upstream");
+
+    // An encoded (but single-encoded, allowed) spelling goes upstream as the decoded pathname
+    // the allow-list judged, with the original query.
+    let r = call("/byok/v1/%6Dessages/?beta=true").await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let seen = captured.lock().unwrap().last().unwrap().path.clone();
+    assert_eq!(seen, "/v1/messages?beta=true");
+
+    proxy.shutdown(Duration::from_secs(2)).await;
+    up_handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_401s_on_one_account_rotate_its_oauth_token_once() {
+    // The first refresh holds the token endpoint long enough for every other request's 401 to
+    // queue on the same account's refresh lock.
+    let hook: RotateHook = Arc::new(|_| std::thread::sleep(Duration::from_millis(300)));
+    let mock = spawn_grok_mock(None, Some(hook)).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut cfg, _cfg_path) = grok_persist_config(mock.port, &tmp, now_ms() + 60 * 60 * 1000);
+    // A credential the upstream already refuses (generation 1 expects `at-1`).
+    cfg.accounts[0].access_token = Some("at-0".to_string());
+    cfg.max_concurrent_per_account = Some(8);
+    let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+    let client = build_http_client(Some(Duration::from_secs(20)), false).unwrap();
+    let send = || {
+        client
+            .post(format!("{}/v1/responses", proxy.base_url()))
+            .header("content-type", "application/json")
+            .body(r#"{"model":"grok-4","input":"hi"}"#)
+            .send()
+    };
+    let answers = futures_util::future::join_all((0..5).map(|_| send())).await;
+    for r in answers {
+        assert_eq!(r.unwrap().status(), StatusCode::OK);
+    }
+    let refused = mock
+        .captured
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| c.auth.as_deref() == Some("Bearer at-0"))
+        .count();
+    assert!(refused >= 2, "several requests met the 401 concurrently ({refused})");
+    assert_eq!(mock.token_calls.load(Ordering::SeqCst), 1, "one rotation for all of them");
+    assert_eq!(mock.invalid_grants.load(Ordering::SeqCst), 0);
+
+    proxy.shutdown(Duration::from_secs(2)).await;
+    mock.handle.abort();
+}
+
+#[tokio::test]
+async fn openai_chat_completion_usage_is_counted_buffered_and_streamed() {
+    let up = raw_upstream(|_, body| {
+        if String::from_utf8_lossy(body).contains("\"stream\":true") {
+            let mut out = sse_head();
+            out.extend_from_slice(b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}],\"usage\":null}\n\n");
+            out.extend_from_slice(b"data:{\"choices\":[],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":5}}\n\n");
+            out.extend_from_slice(b"data: [DONE]\n\n");
+            return vec![Step::Send(out)];
+        }
+        vec![Step::Send(json_reply(
+            "200 OK",
+            "",
+            r#"{"choices":[{"message":{"content":"hi"}}],"usage":{"prompt_tokens":11,"completion_tokens":4,"total_tokens":15}}"#,
+        ))]
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = pool_config(PoolKind::Gateway, format!("http://127.0.0.1:{}", up.port), &["g"], &tmp);
+    let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+
+    let r = client
+        .post(format!("{}/v1/chat/completions", proxy.base_url()))
+        .header("content-type", "application/json")
+        .body(r#"{"model":"gpt-4o","messages":[]}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let _ = r.bytes().await.unwrap();
+    assert_eq!(account_status(&proxy, "g")["usage"]["totalInputTokens"], 11);
+    assert_eq!(account_status(&proxy, "g")["usage"]["totalOutputTokens"], 4);
+
+    let r = client
+        .post(format!("{}/v1/chat/completions", proxy.base_url()))
+        .header("content-type", "application/json")
+        .body(r#"{"model":"gpt-4o","stream":true,"messages":[]}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let _ = r.bytes().await.unwrap();
+    wait_until("streamed usage counted", || {
+        account_status(&proxy, "g")["usage"]["totalInputTokens"] == 31
+    })
+    .await;
+    assert_eq!(account_status(&proxy, "g")["usage"]["totalOutputTokens"], 9);
+
+    proxy.shutdown(Duration::from_secs(2)).await;
+    up.handle.abort();
+}
+
+#[tokio::test]
+async fn gateway_escaping_paths_are_a_client_error_and_never_reach_upstream() {
+    let up = raw_upstream(|_, _| vec![Step::Send(json_reply("200 OK", "", "{}"))]).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = pool_config(PoolKind::Gateway, format!("http://127.0.0.1:{}", up.port), &["g"], &tmp);
+    let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+
+    for path in ["/v1/chat%2fcompletions", "/v1/%5cadmin", "/v1/chat%2Fcompletions"] {
+        let r = client
+            .post(format!("{}{path}", proxy.base_url()))
+            .header("content-type", "application/json")
+            .body(r#"{"model":"gpt-4o","messages":[]}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "path={path}");
+        let body: Value = r.json().await.unwrap();
+        assert_eq!(body["error"]["type"], "invalid_request_error", "path={path}");
+    }
+    assert!(up.heads.lock().unwrap().is_empty(), "an escaping path reached upstream");
+    let status = account_status(&proxy, "g");
+    assert_eq!(status["usage"]["totalRequests"], 0, "status: {status}");
+
+    proxy.shutdown(Duration::from_secs(2)).await;
+    up.handle.abort();
+}
+
+#[tokio::test]
+async fn continuity_global_cooldown_sleeps_at_most_continuity_max_sleep() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let up = raw_upstream(move |_, _| {
+        // Both accounts answer a non-exhaustion 429 that names a 5-minute wait, then recover.
+        if seen.fetch_add(1, Ordering::SeqCst) < 2 {
+            return vec![Step::Send(json_reply("429 Too Many Requests", "retry-after: 300\r\n", r#"{"error":{"type":"busy"}}"#))];
+        }
+        vec![Step::Send(json_reply("200 OK", "", r#"{"ok":true}"#))]
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = pool_config(
+        PoolKind::Codex,
+        format!("http://127.0.0.1:{}/backend-api/codex", up.port),
+        &["a", "b"],
+        &tmp,
+    );
+    fast_overload_backoff(&mut cfg);
+    cfg.continuity_mode = Some(true);
+    cfg.continuity_max_wait_ms = Some(20_000);
+    cfg.continuity_max_sleep_ms = Some(100);
+    let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+    let client = build_http_client(Some(Duration::from_secs(30)), false).unwrap();
+    let started = std::time::Instant::now();
+    let r = client
+        .post(format!("{}/responses", proxy.base_url()))
+        .header("content-type", "application/json")
+        .body(r#"{"model":"gpt-5","input":"hi"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    // One bounded cooldown step (100 ms), not the upstream's 300 s nor the 20 s budget.
+    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+    proxy.shutdown(Duration::from_secs(2)).await;
+    up.handle.abort();
 }

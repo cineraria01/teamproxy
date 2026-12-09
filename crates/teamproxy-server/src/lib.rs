@@ -3,6 +3,7 @@
 
 pub mod cursor_h2;
 pub mod cursor_lane;
+pub mod lifecycle;
 pub mod proxy;
 pub mod remote;
 pub mod warmup;

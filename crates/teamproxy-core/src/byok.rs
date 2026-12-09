@@ -24,9 +24,47 @@ pub const MIN_API_KEY_LENGTH: usize = 20;
 pub const SHARED_BYOK_FILENAME: &str = "teamproxy-byok.json";
 pub const SHARED_BYOK_ENV_VAR: &str = "TEAMPROXY_BYOK_CONFIG";
 pub const PBKDF2_ITERATIONS: u32 = 100_000;
+/// Stored hashes below this work factor are rejected as invalid (never verified).
+pub const PBKDF2_MIN_ITERATIONS: u32 = 100_000;
+/// Upper bound on a stored hash's work factor, so a tampered file cannot make one check unbounded.
+pub const PBKDF2_MAX_ITERATIONS: u32 = 2_000_000;
+/// Process-wide cap on concurrent PBKDF2 Basic Auth derivations (each is ~100k HMAC rounds).
+pub const PBKDF2_MAX_CONCURRENT_VERIFIES: usize = 4;
+
+static PBKDF2_VERIFY_SLOTS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(PBKDF2_MAX_CONCURRENT_VERIFIES);
+
+/// Take one of the [`PBKDF2_MAX_CONCURRENT_VERIFIES`] process-wide PBKDF2 verification slots
+/// without waiting. `None` means every slot is busy: the caller answers `429` instead of queueing
+/// more CPU-bound derivations (a Basic Auth flood must not starve the proxy).
+pub fn try_acquire_pbkdf2_permit() -> Option<tokio::sync::SemaphorePermit<'static>> {
+    PBKDF2_VERIFY_SLOTS.try_acquire().ok()
+}
 
 const PLACEHOLDER_API_KEYS: &[&str] = &["byok-change-me-to-a-secret"];
-const RESERVED_FIRST_SEGMENTS: &[&str] = &["v1", "teamclaude", "teamproxy"];
+/// First path segments owned by local control planes and lanes. They can never be a BYOK prefix,
+/// never gain a `/v1` prefix from a `/v1`-terminated BYOK prefix, and are compared ASCII
+/// case-insensitively.
+const RESERVED_FIRST_SEGMENTS: &[&str] = &[
+    "v1",
+    "teamclaude",
+    "teamproxy",
+    "teamcodex",
+    "teamagy",
+    "teamgrok",
+    "teamcursor",
+    "teambuild",
+    "teamgateway",
+    "teamcursor-lane",
+];
+/// Agy `/v1internal:<rpc>` methods reachable through BYOK: inference and model listing only.
+/// Account/ACL RPCs (`loadCodeAssist`, `onboardUser`, `writeTrajectoryAcls`, …) stay blocked.
+const AGY_BYOK_RPCS: &[&str] = &[
+    "generateContent",
+    "streamGenerateContent",
+    "countTokens",
+    "fetchAvailableModels",
+];
 const BROWSER_HEADERS: &[&str] = &["origin", "referer", "cookie"];
 const BROWSER_HEADER_PREFIXES: &[&str] = &["sec-fetch-", "sec-ch-", "x-forwarded-"];
 pub const CLIENT_CREDENTIAL_PATHS: &[&str] = &[
@@ -432,7 +470,7 @@ fn parse_byok_password_hash(stored_hash: &str) -> Option<(u32, Vec<u8>, [u8; 32]
         return None;
     }
     let iterations: u32 = iter_str.parse().ok()?;
-    if !(1..=2_000_000).contains(&iterations) {
+    if !(PBKDF2_MIN_ITERATIONS..=PBKDF2_MAX_ITERATIONS).contains(&iterations) {
         return None;
     }
     if salt_hex.is_empty() {
@@ -563,28 +601,61 @@ pub fn verify_byok_request_auth(headers: &HeaderMap, cfg: &NormalizedByokConfig)
             && verify_byok_basic_auth(headers, &cfg.username, &cfg.password_hash))
 }
 
-/// Async form of [`verify_byok_request_auth`]: API-key checks run inline (cheap), and the single
-/// PBKDF2 Basic Auth check runs on `tokio::task::spawn_blocking` so it never stalls the reactor.
-pub async fn verify_byok_request_auth_async(headers: &HeaderMap, cfg: &NormalizedByokConfig) -> bool {
+/// Result of [`verify_byok_request_auth_limited`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ByokAuthOutcome {
+    /// A key or the Basic Auth pair matched.
+    Authorized,
+    /// No presented credential matched (`401`).
+    Denied,
+    /// A Basic Auth check was needed but every PBKDF2 slot is busy (`429`, retry shortly).
+    Busy,
+}
+
+/// Authenticate a BYOK request with the PBKDF2 work bounded process-wide.
+///
+/// API-key checks run inline (cheap). The single Basic Auth check takes one of the
+/// [`PBKDF2_MAX_CONCURRENT_VERIFIES`] slots ([`try_acquire_pbkdf2_permit`]) without waiting and
+/// runs on `tokio::task::spawn_blocking`; the slot moves into that task, so it stays held until
+/// the derivation really ends even if the request future is dropped. No free slot -> `Busy`.
+pub async fn verify_byok_request_auth_limited(
+    headers: &HeaderMap,
+    cfg: &NormalizedByokConfig,
+) -> ByokAuthOutcome {
     if !cfg.enabled {
-        return false;
+        return ByokAuthOutcome::Denied;
     }
     if verify_byok_api_keys(headers, cfg) {
-        return true;
+        return ByokAuthOutcome::Authorized;
     }
     if !cfg.basic_auth_enabled {
-        return false;
+        return ByokAuthOutcome::Denied;
     }
     let Some((user, pass)) = first_basic_credentials(headers) else {
-        return false;
+        return ByokAuthOutcome::Denied;
+    };
+    let Some(permit) = try_acquire_pbkdf2_permit() else {
+        return ByokAuthOutcome::Busy;
     };
     let expected_user = cfg.username.clone();
     let expected_hash = cfg.password_hash.clone();
-    tokio::task::spawn_blocking(move || {
+    let ok = tokio::task::spawn_blocking(move || {
+        let _slot = permit;
         verify_byok_basic_credentials(&user, &pass, &expected_user, &expected_hash)
     })
     .await
-    .unwrap_or(false)
+    .unwrap_or(false);
+    if ok {
+        ByokAuthOutcome::Authorized
+    } else {
+        ByokAuthOutcome::Denied
+    }
+}
+
+/// Boolean form of [`verify_byok_request_auth_limited`]: `Busy` counts as not authorized.
+/// Callers that can answer `429` should use the limited form to tell the two apart.
+pub async fn verify_byok_request_auth_async(headers: &HeaderMap, cfg: &NormalizedByokConfig) -> bool {
+    verify_byok_request_auth_limited(headers, cfg).await == ByokAuthOutcome::Authorized
 }
 
 /// Constant-time match of any presented `x-api-key` / `Bearer` key against the shared master
@@ -661,10 +732,16 @@ pub fn normalize_prefix(raw: Option<&str>) -> Option<String> {
         format!("/{trimmed}")
     };
     let first_seg = prefixed.split('/').nth(1)?;
-    if first_seg.is_empty() || RESERVED_FIRST_SEGMENTS.contains(&first_seg) {
+    if first_seg.is_empty() || is_reserved_first_segment(first_seg) {
         return None;
     }
     Some(prefixed)
+}
+
+fn is_reserved_first_segment(segment: &str) -> bool {
+    RESERVED_FIRST_SEGMENTS
+        .iter()
+        .any(|reserved| reserved.eq_ignore_ascii_case(segment))
 }
 
 /// Merge per-pool BYOK overrides with the shared BYOK configuration.
@@ -840,9 +917,12 @@ fn percent_decode(raw: &str) -> Option<String> {
 /// Only the part before the first raw `?` is the pathname. Rejected: a raw `#` (fragments are
 /// never part of a request target), malformed `%` escapes or non-UTF-8 results, encoded `/`
 /// or `\` (`%2f`/`%5c`, which would re-split segments after decoding), raw `\`, decoded `?`/`#`,
-/// control characters, and `.`/`..` segments (raw or percent-encoded). The returned pathname
-/// is percent-decoded, has duplicate slashes collapsed, and has trailing slashes trimmed, so
-/// `/v1/%6fauth/token/` and `/v1//oauth/token` both canonicalize to `/v1/oauth/token`.
+/// control characters, `.`/`..` segments (raw or percent-encoded), and a `%` or `;` still present
+/// after the single decode (double encoding such as `%252e%252e`, which a second decoder
+/// upstream would turn into `..`, and `;` matrix parameters that some routers strip). The
+/// returned pathname is percent-decoded, has duplicate slashes collapsed, and has trailing
+/// slashes trimmed, so `/v1/%6fauth/token/` and `/v1//oauth/token` both canonicalize to
+/// `/v1/oauth/token`. Letter case is kept; callers compare case-insensitively.
 pub fn canonical_byok_pathname(path: &str) -> Option<String> {
     if path.is_empty() || path.contains('#') {
         return None;
@@ -855,7 +935,7 @@ pub fn canonical_byok_pathname(path: &str) -> Option<String> {
     let decoded = percent_decode(raw_pathname)?;
     if decoded
         .chars()
-        .any(|c| matches!(c, '\\' | '?' | '#') || c.is_control())
+        .any(|c| matches!(c, '\\' | '?' | '#' | '%' | ';') || c.is_control())
     {
         return None;
     }
@@ -1000,70 +1080,59 @@ fn prefix_ends_with_v1(prefix: &str) -> bool {
     prefix.trim_end_matches('/').rsplit('/').next() == Some("v1")
 }
 
-/// Paths that must never gain a `/v1` prefix from a `/v1`-terminated BYOK prefix.
+/// Paths that must never gain a `/v1` prefix from a `/v1`-terminated BYOK prefix: control planes
+/// and lanes ([`RESERVED_FIRST_SEGMENTS`]), OAuth/credential/OpenAI-lane roots, and Agy RPCs.
+/// Compared ASCII case-insensitively.
 fn is_unprefixable_byok_path(pathname: &str) -> bool {
-    const KEEP_FIRST_SEGMENTS: &[&str] = &[
-        "v1",
-        "teamclaude",
-        "teamproxy",
-        "oauth",
-        "api",
-        "openai",
-        "teamcursor-lane",
-    ];
-    let first = pathname.trim_start_matches('/').split('/').next().unwrap_or("");
-    first.is_empty() || first.starts_with("v1internal:") || KEEP_FIRST_SEGMENTS.contains(&first)
+    const KEEP_FIRST_SEGMENTS: &[&str] = &["oauth", "api", "openai"];
+    let first = pathname
+        .trim_start_matches('/')
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    first.is_empty()
+        || first.starts_with("v1internal:")
+        || is_reserved_first_segment(&first)
+        || KEEP_FIRST_SEGMENTS.contains(&first.as_str())
 }
 
-/// Enforce the BYOK allow-list: `/v1/...` plain API paths (plus `/v1internal:<rpc>` for Agy),
-/// blocking control planes, `/v1/oauth/token`, `CLIENT_CREDENTIAL_PATHS`, cursor OpenAI/lane
-/// paths, and dot segments.
+/// Enforce the BYOK allow-list: `/v1/...` plain API paths (plus the [`AGY_BYOK_RPCS`]
+/// `/v1internal:<rpc>` methods for Agy), blocking everything under `/v1/oauth`, the `/v1`
+/// [`CLIENT_CREDENTIAL_PATHS`], the Cursor lane under `/v1`, and dot segments.
 pub fn is_allowed_byok_upstream_path(canonical_path: &str, pool: PoolKind) -> bool {
-    // Every rule below runs on the decoded, slash-collapsed, trailing-slash-trimmed pathname,
-    // so `/v1/%6fauth/token`, `/v1/oauth/token/` and `/v1/%63ode/x` cannot dodge the checks.
+    // Every rule below runs on the decoded, slash-collapsed, trailing-slash-trimmed, ASCII
+    // lowercased pathname, so `/v1/%6fauth/token`, `/v1/oauth/token/`, `/V1/OAuth/token` and
+    // `/v1/%63ode/x` cannot dodge the checks.
     let Some(pathname) = canonical_byok_pathname(canonical_path) else {
         return false;
     };
-    let pathname = pathname.as_str();
-    if pool == PoolKind::Agy {
-        if let Some(rpc) = pathname.strip_prefix("/v1internal:") {
-            return !rpc.is_empty()
-                && rpc
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'-' | b'_'));
-        }
+    let pathname = pathname.to_ascii_lowercase();
+    if let Some(rpc) = pathname.strip_prefix("/v1internal:") {
+        return pool == PoolKind::Agy
+            && AGY_BYOK_RPCS
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(rpc));
     }
-    if !pathname.starts_with("/v1/") {
-        return false;
-    }
-    if pathname == "/v1/oauth/token" {
+    if !pathname.starts_with("/v1/") || path_is_under(&pathname, "/v1/oauth") {
         return false;
     }
     if CLIENT_CREDENTIAL_PATHS
         .iter()
-        .any(|p| path_is_under(pathname, p))
+        .any(|p| path_is_under(&pathname, p))
     {
         return false;
     }
-    if pool == PoolKind::Cursor
-        && (pathname.starts_with("/openai/v1")
-            || path_is_under(pathname, "/teamcursor-lane")
-            || pathname.starts_with("/v1/teamcursor-lane"))
-    {
-        return false;
-    }
-    true
+    !(pool == PoolKind::Cursor && path_is_under(&pathname, "/v1/teamcursor-lane"))
 }
 
 /// `pathname` (already trailing-slash-trimmed) equals `prefix` (ignoring its trailing slash),
-/// or lies under it.
+/// or lies under it segment-wise (`/v1/oauthx` is not under `/v1/oauth`).
 fn path_is_under(pathname: &str, prefix: &str) -> bool {
     let base = prefix.trim_end_matches('/');
-    pathname.starts_with(prefix)
-        || pathname == base
-        || pathname
-            .strip_prefix(base)
-            .is_some_and(|rest| rest.starts_with('/'))
+    pathname
+        .strip_prefix(base)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 pub fn is_browser_header(name_lower: &str) -> bool {
@@ -1109,23 +1178,27 @@ pub fn should_auto_fill_byok_key(
     if headers.contains_key("x-api-key") || headers.contains_key("authorization") {
         return false;
     }
-    let ct = headers
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    if !ct
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .eq_ignore_ascii_case("application/json")
-    {
+    if !is_json_content_type(headers) {
         return false;
     }
     if headers.keys().any(|k| is_browser_header(k.as_str())) {
         return false;
     }
     true
+}
+
+/// The one `Content-Type: application/json` rule (parameters such as `; charset=utf-8` and any
+/// letter case allowed). Exactly one header value is required: a repeated `Content-Type` is
+/// ambiguous, so it never counts as JSON.
+pub fn is_json_content_type(headers: &HeaderMap) -> bool {
+    let mut values = headers.get_all(http::header::CONTENT_TYPE).iter();
+    let (Some(only), None) = (values.next(), values.next()) else {
+        return false;
+    };
+    only.to_str()
+        .ok()
+        .and_then(|ct| ct.split(';').next())
+        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
 }
 
 fn marker_present(system: &Value) -> bool {
@@ -1440,16 +1513,92 @@ mod tests {
             "pbkdf2-sha256$2000001$00112233$0000000000000000000000000000000000000000000000000000000000000000"
         ));
         assert!(!is_valid_byok_password_hash(
-            "pbkdf2-sha256$1000$nothex$0000000000000000000000000000000000000000000000000000000000000000"
+            "pbkdf2-sha256$100000$nothex$0000000000000000000000000000000000000000000000000000000000000000"
         ));
         assert!(!is_valid_byok_password_hash(
-            "pbkdf2-sha256$1000$$0000000000000000000000000000000000000000000000000000000000000000"
+            "pbkdf2-sha256$100000$$0000000000000000000000000000000000000000000000000000000000000000"
         ));
-        assert!(!is_valid_byok_password_hash("pbkdf2-sha256$1000$00112233$deadbeef"));
+        assert!(!is_valid_byok_password_hash("pbkdf2-sha256$100000$00112233$deadbeef"));
         assert!(!is_valid_byok_password_hash(
-            "pbkdf2-sha256$1000$00112233$0000000000000000000000000000000000000000000000000000000000000000$extra"
+            "pbkdf2-sha256$100000$00112233$0000000000000000000000000000000000000000000000000000000000000000$extra"
         ));
-        assert!(!verify_byok_password("anything", "pbkdf2-sha256$1000$00112233$deadbeef"));
+        assert!(!verify_byok_password("anything", "pbkdf2-sha256$100000$00112233$deadbeef"));
+    }
+
+    #[test]
+    fn stored_password_hash_below_minimum_work_factor_is_rejected() {
+        let digest = "0000000000000000000000000000000000000000000000000000000000000000";
+        let with_iters = |n: u32| format!("pbkdf2-sha256${n}$00112233${digest}");
+        assert!(!is_valid_byok_password_hash(&with_iters(1)));
+        assert!(!is_valid_byok_password_hash(&with_iters(1_000)));
+        assert!(!is_valid_byok_password_hash(&with_iters(PBKDF2_MIN_ITERATIONS - 1)));
+        assert!(is_valid_byok_password_hash(&with_iters(PBKDF2_MIN_ITERATIONS)));
+        assert!(is_valid_byok_password_hash(&with_iters(PBKDF2_MAX_ITERATIONS)));
+        assert!(!is_valid_byok_password_hash(&with_iters(PBKDF2_MAX_ITERATIONS + 1)));
+        // A weak stored hash disables Basic Auth instead of being verified cheaply: the correct
+        // password for a 1-round hash is refused.
+        let weak = format!(
+            "pbkdf2-sha256$1${}${}",
+            hex::encode([0x24_u8; 16]),
+            hex::encode(pbkdf2_hmac_sha256(b"right", &[0x24_u8; 16], 1))
+        );
+        assert!(!verify_byok_password("right", &weak));
+        let shared = SharedByokConfig {
+            username: "alice".into(),
+            password_hash: weak,
+            ..SharedByokConfig::default()
+        };
+        assert!(!shared.has_basic_auth());
+        // The generated hash always meets the floor.
+        assert_eq!(PBKDF2_ITERATIONS, PBKDF2_MIN_ITERATIONS);
+    }
+
+    /// Serializes the tests that take process-wide PBKDF2 slots, so one holding every slot never
+    /// turns another's Basic Auth check into `Busy`.
+    static PBKDF2_SLOT_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[tokio::test]
+    async fn pbkdf2_verifications_are_capped_process_wide() {
+        let _serial = PBKDF2_SLOT_TESTS.lock().await;
+        // Hold every slot, as a Basic Auth flood would.
+        let held: Vec<_> = (0..PBKDF2_MAX_CONCURRENT_VERIFIES)
+            .map(|_| try_acquire_pbkdf2_permit().expect("free slot"))
+            .collect();
+        assert!(try_acquire_pbkdf2_permit().is_none());
+
+        let mut cfg = alice_basic_cfg();
+        cfg.shared_api_key = generate_byok_api_key();
+        let mut basic = HeaderMap::new();
+        basic.append(http::header::AUTHORIZATION, basic_header("alice", "right"));
+        // Basic Auth needs a slot: none free -> Busy (the caller answers 429), never a derivation.
+        assert_eq!(
+            verify_byok_request_auth_limited(&basic, &cfg).await,
+            ByokAuthOutcome::Busy
+        );
+        assert!(!verify_byok_request_auth_async(&basic, &cfg).await);
+        // API keys never need a slot.
+        let mut key = HeaderMap::new();
+        key.insert("x-api-key", cfg.shared_api_key.parse().unwrap());
+        assert_eq!(
+            verify_byok_request_auth_limited(&key, &cfg).await,
+            ByokAuthOutcome::Authorized
+        );
+        // No Basic header at all is a plain denial, not Busy.
+        assert_eq!(
+            verify_byok_request_auth_limited(&HeaderMap::new(), &cfg).await,
+            ByokAuthOutcome::Denied
+        );
+
+        drop(held);
+        assert_eq!(
+            verify_byok_request_auth_limited(&basic, &cfg).await,
+            ByokAuthOutcome::Authorized
+        );
+        // The slot is released when the derivation finishes.
+        let all: Vec<_> = (0..PBKDF2_MAX_CONCURRENT_VERIFIES)
+            .map(|_| try_acquire_pbkdf2_permit().expect("slot released"))
+            .collect();
+        drop(all);
     }
 
     #[test]
@@ -1473,18 +1622,18 @@ mod tests {
             None
         );
 
-        let salt = [0x42_u8; 16];
-        let dk = pbkdf2_hmac_sha256(b"pa:ss:word", &salt, 100);
-        let fast_hash = format!("pbkdf2-sha256$100${}${}", hex::encode(salt), hex::encode(dk));
+        // PBKDF2-HMAC-SHA256("pa:ss:word", 16 x 0x42, 100_000), computed independently
+        // (Python `hashlib.pbkdf2_hmac`) so the test does not spend a derivation building it.
+        let fast_hash = HASH_PA_SS_WORD;
 
         let mut headers = HeaderMap::new();
         headers.insert(
             http::header::AUTHORIZATION,
             format!("Basic {encoded}").parse().unwrap(),
         );
-        assert!(verify_byok_basic_auth(&headers, "alice", &fast_hash));
-        assert!(!verify_byok_basic_auth(&headers, "bob", &fast_hash));
-        assert!(!verify_byok_basic_auth(&headers, "", &fast_hash));
+        assert!(verify_byok_basic_auth(&headers, "alice", fast_hash));
+        assert!(!verify_byok_basic_auth(&headers, "bob", fast_hash));
+        assert!(!verify_byok_basic_auth(&headers, "", fast_hash));
         assert!(!verify_byok_basic_auth(&headers, "alice", "invalid-hash"));
 
         let wrong_pass_enc = base64::engine::general_purpose::STANDARD.encode("alice:wrong");
@@ -1493,7 +1642,7 @@ mod tests {
             http::header::AUTHORIZATION,
             format!("Basic {wrong_pass_enc}").parse().unwrap(),
         );
-        assert!(!verify_byok_basic_auth(&wrong_headers, "alice", &fast_hash));
+        assert!(!verify_byok_basic_auth(&wrong_headers, "alice", fast_hash));
     }
 
     #[test]
@@ -1563,9 +1712,7 @@ mod tests {
 
     #[test]
     fn normalize_with_shared_and_three_auth_methods() {
-        let salt = [0x11_u8; 16];
-        let dk = pbkdf2_hmac_sha256(b"supersecret", &salt, 100);
-        let hash = format!("pbkdf2-sha256$100${}${}", hex::encode(salt), hex::encode(dk));
+        let hash = HASH_SUPERSECRET.to_string();
         let shared_key = generate_byok_api_key();
         let pool_key = generate_byok_api_key();
 
@@ -1832,6 +1979,155 @@ mod tests {
     }
 
     #[test]
+    fn byok_pathname_rejects_double_encoding_and_matrix_parameters() {
+        for unsafe_path in [
+            "/v1/%252e%252e/teamclaude/status",
+            "/v1/%252E%252E/x",
+            "/v1/messages%2525",
+            "/v1/%25/x",
+            "/v1/messages;a=1",
+            "/v1/messages%3ba=1",
+            "/v1/oauth;x/token",
+            "/v1/%3B",
+        ] {
+            assert_eq!(canonical_byok_pathname(unsafe_path), None, "{unsafe_path}");
+            assert!(has_unsafe_segments(unsafe_path), "{unsafe_path}");
+            for pool in PoolKind::ALL {
+                assert!(!is_allowed_byok_upstream_path(unsafe_path, pool), "{unsafe_path} {pool:?}");
+            }
+        }
+        // The query is not part of the pathname: `%`/`;` there stay allowed.
+        assert_eq!(
+            canonical_byok_pathname("/v1/messages?q=%25;x").as_deref(),
+            Some("/v1/messages")
+        );
+        assert!(is_allowed_byok_upstream_path("/v1/messages?q=%2525;a", PoolKind::Anthropic));
+    }
+
+    #[test]
+    fn byok_allowlist_is_case_insensitive_and_blocks_whole_oauth_subtree() {
+        for pool in PoolKind::ALL {
+            for blocked in [
+                "/v1/oauth",
+                "/v1/oauth/",
+                "/v1/oauth/token",
+                "/v1/oauth/authorize",
+                "/v1/oauth/revoke/x",
+                "/v1/OAuth/token",
+                "/V1/OAUTH/TOKEN",
+                "/v1/%4fauth/token",
+                "/v1/Code/sessions",
+                "/V1/CODE",
+                "/TeamClaude/status",
+                "/TEAMPROXY/status",
+            ] {
+                assert!(!is_allowed_byok_upstream_path(blocked, pool), "{blocked} {pool:?}");
+            }
+            // Siblings that merely share a prefix are ordinary API paths.
+            assert!(is_allowed_byok_upstream_path("/v1/oauthx", pool), "{pool:?}");
+            assert!(is_allowed_byok_upstream_path("/v1/codex/x", pool), "{pool:?}");
+            assert!(is_allowed_byok_upstream_path("/V1/messages", pool), "{pool:?}");
+        }
+        assert!(!is_allowed_byok_upstream_path("/v1/TeamCursor-Lane/x", PoolKind::Cursor));
+        assert!(!is_allowed_byok_upstream_path("/V1/teamcursor-lane", PoolKind::Cursor));
+    }
+
+    #[test]
+    fn reserved_segments_cover_every_pool_and_ignore_case() {
+        for seg in [
+            "v1",
+            "teamclaude",
+            "teamproxy",
+            "teamcodex",
+            "teamagy",
+            "teamgrok",
+            "teamcursor",
+            "teambuild",
+            "teamgateway",
+            "teamcursor-lane",
+            "TeamCodex",
+            "V1",
+            "TEAMPROXY",
+        ] {
+            assert_eq!(normalize_prefix(Some(seg)), None, "{seg}");
+            assert_eq!(normalize_prefix(Some(&format!("/{seg}/x"))), None, "{seg}");
+        }
+        assert_eq!(normalize_prefix(Some("/byok")).as_deref(), Some("/byok"));
+        assert_eq!(normalize_prefix(Some("teamcodexish")).as_deref(), Some("/teamcodexish"));
+
+        // A `/v1`-terminated prefix never `/v1`-prefixes a pool control path, in any case.
+        let p = "/byok/v1";
+        for (raw, expected) in [
+            ("/byok/v1/teamcodex/status", "/teamcodex/status"),
+            ("/byok/v1/TeamAgy/status", "/TeamAgy/status"),
+            ("/byok/v1/teamgrok/status", "/teamgrok/status"),
+            ("/byok/v1/teambuild/status", "/teambuild/status"),
+            ("/byok/v1/teamcursor/status", "/teamcursor/status"),
+            ("/byok/v1/teamgateway/status", "/teamgateway/status"),
+            ("/byok/v1/TEAMCURSOR-LANE/x", "/TEAMCURSOR-LANE/x"),
+            ("/byok/v1/OAuth/token", "/OAuth/token"),
+            ("/byok/v1/API/oauth/validate", "/API/oauth/validate"),
+        ] {
+            assert_eq!(match_byok_surface(raw, p).as_deref(), Some(expected), "{raw}");
+            for pool in PoolKind::ALL {
+                assert!(!is_allowed_byok_upstream_path(expected, pool), "{raw} {pool:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn json_content_type_needs_exactly_one_json_value() {
+        let with = |values: &[&str]| {
+            let mut h = HeaderMap::new();
+            for v in values {
+                h.append(http::header::CONTENT_TYPE, v.parse().unwrap());
+            }
+            is_json_content_type(&h)
+        };
+        assert!(with(&["application/json"]));
+        assert!(with(&["Application/JSON; charset=utf-8"]));
+        assert!(!with(&[]));
+        assert!(!with(&["text/plain"]));
+        assert!(!with(&["application/json-patch+json"]));
+        // A repeated Content-Type is ambiguous, whichever value comes first.
+        assert!(!with(&["application/json", "text/plain"]));
+        assert!(!with(&["text/plain", "application/json"]));
+    }
+
+    #[test]
+    fn agy_byok_rpc_allowlist_admits_inference_only() {
+        for rpc in ["generateContent", "streamGenerateContent", "countTokens", "fetchAvailableModels"] {
+            let path = format!("/v1internal:{rpc}");
+            assert!(is_allowed_byok_upstream_path(&path, PoolKind::Agy), "{rpc}");
+            assert!(
+                is_allowed_byok_upstream_path(&format!("{path}?alt=sse"), PoolKind::Agy),
+                "{rpc}"
+            );
+            for pool in PoolKind::ALL.into_iter().filter(|p| *p != PoolKind::Agy) {
+                assert!(!is_allowed_byok_upstream_path(&path, pool), "{rpc} {pool:?}");
+            }
+        }
+        for blocked in [
+            "/v1internal:loadCodeAssist",
+            "/v1internal:onboardUser",
+            "/v1internal:writeTrajectoryAcls",
+            "/v1internal:retrieveUserQuotaSummary",
+            "/v1internal:LOADCODEASSIST",
+            "/V1INTERNAL:onboardUser",
+            "/v1internal:generateContentX",
+            "/v1internal:generateContent:x",
+            "/v1internal:generateContent/x",
+            "/v1internal:%6coadCodeAssist",
+        ] {
+            assert!(!is_allowed_byok_upstream_path(blocked, PoolKind::Agy), "{blocked}");
+        }
+        // Normalized from the unified base URL, the account RPC still fails the allow-list.
+        let routed = match_byok_surface("/byok/v1/v1internal:loadCodeAssist", "/byok").unwrap();
+        assert_eq!(routed, "/v1internal:loadCodeAssist");
+        assert!(!is_allowed_byok_upstream_path(&routed, PoolKind::Agy));
+    }
+
+    #[test]
     fn v1_terminated_prefix_keeps_plain_v1_endpoints_and_blocks_control_paths() {
         let p = "/byok/v1";
         assert_eq!(match_byok_surface("/byok/v1/threads", p).as_deref(), Some("/v1/threads"));
@@ -1868,14 +2164,19 @@ mod tests {
         assert_eq!(match_byok_surface("/byok/threads", "/byok").as_deref(), Some("/threads"));
     }
 
-    fn fast_basic_cfg(user: &str, password: &str) -> NormalizedByokConfig {
-        let salt = [0x24_u8; 16];
-        let dk = pbkdf2_hmac_sha256(password.as_bytes(), &salt, 10);
+    // Stored hashes at the minimum accepted work factor (100_000), each computed independently with
+    // Python `hashlib.pbkdf2_hmac("sha256", password, salt, 100000)`.
+    const HASH_PA_SS_WORD: &str = "pbkdf2-sha256$100000$42424242424242424242424242424242$7240a04ed798a9a7235252cc431cfbd273753a9d37ecf16f9e22f902d62a13d9";
+    const HASH_SUPERSECRET: &str = "pbkdf2-sha256$100000$11111111111111111111111111111111$348619c5a2feb3730ed39c00cdc5a916bb374a04ed91366e269363bc9ed89b10";
+    const HASH_RIGHT: &str = "pbkdf2-sha256$100000$24242424242424242424242424242424$02a994ee5a363a8c8b08bac5f93d488e34359d834ddf0beca39df23b86c5e6fc";
+
+    /// Basic Auth config for user `alice` whose password is `right` ([`HASH_RIGHT`]).
+    fn alice_basic_cfg() -> NormalizedByokConfig {
         let mut cfg = NormalizedByokConfig::disabled(None);
         cfg.enabled = true;
         cfg.basic_auth_enabled = true;
-        cfg.username = user.to_string();
-        cfg.password_hash = format!("pbkdf2-sha256$10${}${}", hex::encode(salt), hex::encode(dk));
+        cfg.username = "alice".to_string();
+        cfg.password_hash = HASH_RIGHT.to_string();
         cfg
     }
 
@@ -1890,7 +2191,7 @@ mod tests {
 
     #[test]
     fn basic_auth_checks_only_the_first_valid_basic_header() {
-        let cfg = fast_basic_cfg("alice", "right");
+        let cfg = alice_basic_cfg();
         // Many stacked wrong Basic headers followed by the right one: only the first is checked.
         let mut stacked = HeaderMap::new();
         for _ in 0..50 {
@@ -1914,7 +2215,8 @@ mod tests {
 
     #[tokio::test]
     async fn async_auth_offloads_basic_and_matches_sync_result() {
-        let mut cfg = fast_basic_cfg("alice", "right");
+        let _serial = PBKDF2_SLOT_TESTS.lock().await;
+        let mut cfg = alice_basic_cfg();
         cfg.shared_api_key = generate_byok_api_key();
 
         let mut ok = HeaderMap::new();

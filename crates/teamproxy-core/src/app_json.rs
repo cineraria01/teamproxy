@@ -2,6 +2,7 @@
 //! `--json` account views, email masking, and line-JSON login events.
 
 use crate::config::AccountConfig;
+use crate::subscription::normalize_subscription_cancellation;
 use chrono::{TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -180,17 +181,66 @@ pub fn account_views(config_accounts: &[AccountConfig], live_status: Option<&Val
                     .and_then(|l| l.get("errorReason"))
                     .and_then(|v| v.as_str())
                     .map(str::to_string)
-                    .or_else(|| {
-                        if c.subscription_disabled == Some(true) {
-                            Some("subscription-disabled".to_string())
-                        } else {
-                            None
-                        }
-                    }),
+                    .or_else(|| offline_subscription_error_reason(c).map(str::to_string)),
                 claude_gpt,
             }
         })
         .collect()
+}
+
+/// Error reason implied by the config alone (no live server reason): the account manager parks
+/// an Anthropic organization that denied access (`subscriptionDisabled`) and a Codex
+/// subscription recorded as `ended` until those flags change. A cancellation that is only
+/// scheduled stays usable (the server turns it into `ended` only on a terminal auth failure).
+pub fn offline_subscription_error_reason(account: &AccountConfig) -> Option<&'static str> {
+    if account.subscription_disabled == Some(true) {
+        return Some("subscription-disabled");
+    }
+    normalize_subscription_cancellation(account.subscription_cancellation.as_ref())
+        .filter(|c| c.status == "ended")
+        .map(|_| "subscription-ended")
+}
+
+/// Korean description of an account `errorReason` code (server `/teamclaude/status`,
+/// `accounts --json` `error`): what happened, what to do, and whether re-login fixes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ErrorReasonInfo {
+    pub summary: &'static str,
+    pub action: &'static str,
+    pub needs_reauth: bool,
+}
+
+impl ErrorReasonInfo {
+    /// `"<summary> — <action> (<code>)"`, keeping the raw code for support/search.
+    pub fn display(&self, reason: &str) -> String {
+        format!("{} — {} ({})", self.summary, self.action, reason.trim())
+    }
+}
+
+/// The one table of account error reasons for the CLI and the GUI. Unknown codes get a generic
+/// description (callers keep the raw code visible through [`ErrorReasonInfo::display`]).
+pub fn describe_error_reason_ko(reason: &str) -> ErrorReasonInfo {
+    let (summary, action, needs_reauth) = match reason.trim() {
+        "auth-revoked" => ("인증이 취소되었습니다", "재인증(재로그인)이 필요합니다", true),
+        "refresh-failed" => ("토큰 갱신에 실패했습니다", "재인증이 필요할 수 있습니다", true),
+        "usage-auth" => (
+            "사용량 조회 인증이 계속 거부되었습니다",
+            "재인증이 필요할 수 있습니다",
+            true,
+        ),
+        "subscription-disabled" => (
+            "조직 구독 접근이 거부되었습니다",
+            "조직 관리자에게 구독·접근 권한을 확인하세요",
+            false,
+        ),
+        "subscription-ended" => (
+            "구독이 종료되었습니다",
+            "구독을 다시 시작하거나 이 계정을 끄세요",
+            false,
+        ),
+        _ => ("계정 오류가 발생했습니다", "서버 로그를 확인하세요", false),
+    };
+    ErrorReasonInfo { summary, action, needs_reauth }
 }
 
 /// Emit one NDJSON event line for `<pool> login --json`.
@@ -243,6 +293,69 @@ pub fn format_login_done_err(error: &str, message: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn error_reasons_have_korean_descriptions_and_reauth_flags() {
+        let unknown = describe_error_reason_ko("no-such-code");
+        for (code, reauth) in [
+            ("auth-revoked", true),
+            ("refresh-failed", true),
+            ("usage-auth", true),
+            ("subscription-disabled", false),
+            ("subscription-ended", false),
+        ] {
+            let info = describe_error_reason_ko(code);
+            assert_ne!(info, unknown, "{code} must be described");
+            assert_eq!(info.needs_reauth, reauth, "{code}");
+            assert!(!info.summary.is_empty() && !info.action.is_empty());
+        }
+        let msg = describe_error_reason_ko("auth-revoked").display("auth-revoked");
+        assert!(msg.contains("재인증") && msg.ends_with("(auth-revoked)"), "{msg}");
+        assert_eq!(describe_error_reason_ko(" auth-revoked "), describe_error_reason_ko("auth-revoked"));
+        assert!(!unknown.needs_reauth);
+        assert!(unknown.display("weird").ends_with("(weird)"));
+    }
+
+    fn ended_cancellation() -> crate::subscription::SubscriptionCancellation {
+        crate::subscription::SubscriptionCancellation {
+            status: "ended".into(),
+            recorded_at: "2026-01-01T00:00:00.000Z".into(),
+            ends_at: Some("2026-02-01T00:00:00.000Z".into()),
+            ended_at: Some("2026-02-02T00:00:00.000Z".into()),
+            evidence: Some("auth-failure-after-cancellation".into()),
+        }
+    }
+
+    #[test]
+    fn offline_views_report_ended_codex_subscription() {
+        let ended = AccountConfig {
+            name: "c".into(),
+            subscription_cancellation: Some(ended_cancellation()),
+            ..Default::default()
+        };
+        let scheduled = AccountConfig {
+            name: "s".into(),
+            subscription_cancellation: Some(crate::subscription::SubscriptionCancellation {
+                status: "scheduled".into(),
+                ended_at: None,
+                evidence: None,
+                ..ended_cancellation()
+            }),
+            ..Default::default()
+        };
+        let disabled = AccountConfig {
+            name: "d".into(),
+            subscription_disabled: Some(true),
+            ..Default::default()
+        };
+        let views = account_views(&[ended.clone(), scheduled, disabled], None);
+        assert_eq!(views[0].error.as_deref(), Some("subscription-ended"));
+        assert_eq!(views[1].error, None);
+        assert_eq!(views[2].error.as_deref(), Some("subscription-disabled"));
+        // A live server's own reason wins over the config flags.
+        let live = json!({ "accounts": [{ "name": "c", "errorReason": "auth-revoked" }] });
+        assert_eq!(account_views(&[ended], Some(&live))[0].error.as_deref(), Some("auth-revoked"));
+    }
 
     #[test]
     fn masks_emails() {

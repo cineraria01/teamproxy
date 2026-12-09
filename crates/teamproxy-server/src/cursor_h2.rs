@@ -10,6 +10,7 @@
 
 use crate::cursor_lane::{cursor_lane_local_answer, cursor_pool_problem};
 use crate::remote::{is_loopback_ip, is_serve_request};
+use crate::warmup::WarmupController;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Request, Response, StatusCode};
 use serde_json::{json, Value};
@@ -20,8 +21,9 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+use std::time::Duration;
 use teamproxy_core::account_manager::AccountManager;
-use teamproxy_core::config::now_ms;
+use teamproxy_core::config::{now_ms, redact_log_line, PoolKind};
 use teamproxy_core::providers::cursor::{
     classify_cursor_failure, connect_error_frame, cursor_affinity_key, cursor_exhausted_message,
     is_cursor_agent_path, peek_connect_frame, strip_cursor_lane, ConnectFramePeek,
@@ -42,6 +44,8 @@ pub const H2_PREFACE_HEAD: &[u8] = b"PRI ";
 const REQUEST_HIGH_WATER: usize = 1024 * 1024;
 /// A first response frame bigger than this is passed on undecided.
 const FIRST_FRAME_MAX: usize = 4 * 1024 * 1024;
+/// The pool this relay serves (log prefix).
+const POOL: PoolKind = PoolKind::Cursor;
 
 /// A stream wrapper that yields already-peeked prefix bytes before delegating to the inner `TcpStream`.
 pub struct PrefixedStream {
@@ -105,8 +109,16 @@ pub struct CursorH2Context {
     pub draining: Arc<AtomicBool>,
     /// Request bytes kept for a replay on another account (past this, no replay).
     pub max_request_bytes: usize,
-    pub rate_limit_failovers: usize,
     pub queue_timeout_ms: u64,
+    /// TCP + TLS + h2 handshake to the upstream, per attempt.
+    pub connect_timeout: Duration,
+    /// Upstream response headers after the stream opened, per attempt.
+    pub response_timeout: Duration,
+    /// Longest quiet spell on a response stream: no upstream bytes and no new client bytes (a
+    /// bidirectional RPC is legitimately quiet upstream while the client works).
+    pub stream_idle_timeout: Duration,
+    /// Usage fast lane: a completed stream refreshes its account's Cursor usage.
+    pub warmup: Option<WarmupController>,
 }
 
 /// Serve one h2c prior-knowledge connection (only allowed from loopback peers).
@@ -390,6 +402,28 @@ fn retry_after_secs(headers: &HeaderMap, now: i64) -> Option<u64> {
     (ms > 0).then(|| (ms as u64).div_ceil(1000))
 }
 
+/// Wait for `fut` unless the stream goes quiet for `idle`: the clock restarts on every new client
+/// chunk (`activity`), so only silence in both directions counts. `None` = idle timeout.
+/// (`fut` must be cancel-safe: `RecvStream::data`/`trailers` are.)
+async fn within_idle<F: std::future::Future>(
+    fut: F,
+    idle: Duration,
+    activity: &mut watch::Receiver<u64>,
+) -> Option<F::Output> {
+    tokio::pin!(fut);
+    let sleep = tokio::time::sleep(idle);
+    tokio::pin!(sleep);
+    loop {
+        tokio::select! {
+            out = &mut fut => return Some(out),
+            Ok(()) = activity.changed() => {
+                sleep.as_mut().reset(tokio::time::Instant::now() + idle);
+            }
+            _ = &mut sleep => return None,
+        }
+    }
+}
+
 async fn handle_cursor_h2_stream(
     req: Request<h2::RecvStream>,
     mut respond: h2::server::SendResponse<Bytes>,
@@ -483,10 +517,9 @@ async fn handle_cursor_h2_stream(
     let affinity_key = cursor_affinity_key(&parts.headers);
     let mut tried: HashSet<u64> = HashSet::new();
     let mut auth_refused: HashMap<u64, i64> = HashMap::new();
-    let mut exhausted_failovers = 0usize;
     let mut network_failures = 0usize;
     let mut empty_ends = 0usize;
-    let max_exhausted = ctx.rate_limit_failovers.max(1);
+    let idle = ctx.stream_idle_timeout;
 
     loop {
         if !shared.replayable() {
@@ -524,29 +557,74 @@ async fn handle_cursor_h2_stream(
             .unwrap_or(acct.credential);
 
         let dispatched_at = now_ms();
-        let Ok((resp_fut, send_stream)) = open_upstream_stream(
-            &upstream_origin,
-            &parts.method,
-            &clean_path,
-            &parts.headers,
-            &credential,
-        )
-        .await
-        else {
-            network_failures += 1;
-            tried.insert(acct.id);
-            continue;
+        let opened = tokio::select! {
+            r = tokio::time::timeout(
+                ctx.connect_timeout,
+                open_upstream_stream(
+                    &upstream_origin,
+                    &parts.method,
+                    &clean_path,
+                    &parts.headers,
+                    &credential,
+                ),
+            ) => r,
+            _ = poll_fn(|cx| respond.poll_reset(cx)) => return,
+        };
+        let (resp_fut, send_stream) = match opened {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(e)) => {
+                tracing::warn!(
+                    "[{}] \"{}\": could not reach {upstream_origin}: {}",
+                    POOL.display_title(),
+                    acct.name,
+                    redact_log_line(&format!("{e:#}"))
+                );
+                network_failures += 1;
+                tried.insert(acct.id);
+                continue;
+            }
+            Err(_) => {
+                tracing::warn!(
+                    "[{}] \"{}\": no connection to {upstream_origin} within {} ms",
+                    POOL.display_title(),
+                    acct.name,
+                    ctx.connect_timeout.as_millis()
+                );
+                network_failures += 1;
+                tried.insert(acct.id);
+                continue;
+            }
         };
         let writer = AbortOnDrop(tokio::spawn(write_upstream(send_stream, shared.clone())));
 
         let resp = tokio::select! {
-            r = resp_fut => r,
+            r = tokio::time::timeout(ctx.response_timeout, resp_fut) => r,
             _ = poll_fn(|cx| respond.poll_reset(cx)) => return,
         };
-        let Ok(resp) = resp else {
-            network_failures += 1;
-            tried.insert(acct.id);
-            continue;
+        let resp = match resp {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(e)) => {
+                tracing::warn!(
+                    "[{}] \"{}\": {upstream_origin} broke the stream before answering: {}",
+                    POOL.display_title(),
+                    acct.name,
+                    redact_log_line(&e.to_string())
+                );
+                network_failures += 1;
+                tried.insert(acct.id);
+                continue;
+            }
+            Err(_) => {
+                tracing::warn!(
+                    "[{}] \"{}\": {upstream_origin} sent no answer within {} ms",
+                    POOL.display_title(),
+                    acct.name,
+                    ctx.response_timeout.as_millis()
+                );
+                network_failures += 1;
+                tried.insert(acct.id);
+                continue;
+            }
         };
         let status = resp.status();
         let headers = resp.headers().clone();
@@ -556,6 +634,7 @@ async fn handle_cursor_h2_stream(
         // first Connect envelope.
         let mut held: Vec<Bytes> = Vec::new();
         let mut end_code: Option<String> = None;
+        let mut activity = shared.changed.subscribe();
         if status == StatusCode::OK && streaming && agent {
             let enc = headers
                 .get("connect-content-encoding")
@@ -565,8 +644,17 @@ async fn handle_cursor_h2_stream(
             let mut buf: Vec<u8> = Vec::new();
             let lost = loop {
                 let next = tokio::select! {
-                    n = recv.data() => n,
+                    n = within_idle(recv.data(), idle, &mut activity) => n,
                     _ = poll_fn(|cx| respond.poll_reset(cx)) => return,
+                };
+                let Some(next) = next else {
+                    tracing::warn!(
+                        "[{}] \"{}\": {upstream_origin} went quiet for {} ms before its first frame",
+                        POOL.display_title(),
+                        acct.name,
+                        idle.as_millis()
+                    );
+                    break true;
                 };
                 match next {
                     Some(Ok(chunk)) => {
@@ -612,18 +700,22 @@ async fn handle_cursor_h2_stream(
                     .unwrap_or((CURSOR_EXHAUSTED_FALLBACK_MS / 1000) as u64)
                     .max(1);
                 am.mark_rate_limited(acct.id, wait_secs);
-                let mut others = tried.clone();
-                others.insert(acct.id);
-                if can_replay
-                    && exhausted_failovers < max_exhausted
-                    && am.has_candidate(Some(&others), None)
-                {
-                    exhausted_failovers += 1;
-                    tried.insert(acct.id);
-                    tracing::info!("[TeamBuild] \"{}\" is out of usage — switching account", acct.name);
+                // Every usable account is tried once (`tried` + `has_candidate`), not a fixed
+                // number of failovers: a pool of N exhausted accounts walks all N.
+                tried.insert(acct.id);
+                if can_replay && am.has_candidate(Some(&tried), None) {
+                    tracing::info!(
+                        "[{}] \"{}\" is out of usage (retry in {wait_secs}s) — switching account",
+                        POOL.display_title(),
+                        acct.name
+                    );
                     continue;
                 }
-                tracing::info!("[TeamBuild] \"{}\" is out of usage — passing it through", acct.name);
+                tracing::info!(
+                    "[{}] \"{}\" is out of usage (retry in {wait_secs}s) — no account left, passing it through",
+                    POOL.display_title(),
+                    acct.name
+                );
             }
             Some("auth") => {
                 if am.enabled_non_error_account_ids().contains(&acct.id) {
@@ -632,7 +724,8 @@ async fn handle_cursor_h2_stream(
                 if can_replay {
                     tried.insert(acct.id);
                     tracing::info!(
-                        "[TeamBuild] \"{}\" was refused (unauthenticated) — switching account",
+                        "[{}] \"{}\" was refused (unauthenticated) — switching account",
+                        POOL.display_title(),
                         acct.name
                     );
                     continue;
@@ -669,37 +762,67 @@ async fn handle_cursor_h2_stream(
                 return;
             }
         }
+        let went_quiet = |what: &str| {
+            tracing::warn!(
+                "[{}] \"{}\": {upstream_origin} went quiet for {} ms {what} — stream reset",
+                POOL.display_title(),
+                acct.name,
+                idle.as_millis()
+            );
+        };
         loop {
             let next = tokio::select! {
-                n = recv.data() => n,
+                n = within_idle(recv.data(), idle, &mut activity) => n,
                 _ = poll_fn(|cx| client_send.poll_reset(cx)) => return,
             };
             match next {
-                Some(Ok(chunk)) => {
+                Some(Some(Ok(chunk))) => {
                     let len = chunk.len();
                     if !send_with_capacity(&mut client_send, chunk, false).await {
                         return;
                     }
                     let _ = recv.flow_control().release_capacity(len);
                 }
-                None => break,
-                Some(Err(_)) => {
+                Some(None) => break,
+                Some(Some(Err(_))) => {
+                    client_send.send_reset(h2::Reason::INTERNAL_ERROR);
+                    return;
+                }
+                None => {
+                    went_quiet("mid-stream");
                     client_send.send_reset(h2::Reason::INTERNAL_ERROR);
                     return;
                 }
             }
         }
-        match recv.trailers().await {
-            Ok(Some(trailers)) => {
+        let trailers = tokio::select! {
+            t = within_idle(recv.trailers(), idle, &mut activity) => t,
+            _ = poll_fn(|cx| client_send.poll_reset(cx)) => return,
+        };
+        match trailers {
+            Some(Ok(Some(trailers))) => {
                 let _ = client_send.send_trailers(trailers);
             }
-            Ok(None) => {
+            Some(Ok(None)) => {
                 let _ = client_send.send_data(Bytes::new(), true);
             }
-            Err(_) => client_send.send_reset(h2::Reason::INTERNAL_ERROR),
+            Some(Err(_)) => {
+                client_send.send_reset(h2::Reason::INTERNAL_ERROR);
+                return;
+            }
+            None => {
+                went_quiet("before its trailers");
+                client_send.send_reset(h2::Reason::INTERNAL_ERROR);
+                return;
+            }
         }
         drop(writer);
         drop(slot); // the account slot is held for the whole response stream
+        if status.is_success() && failure.is_none() {
+            if let Some(warmup) = &ctx.warmup {
+                warmup.maybe_refresh_cursor_usage(acct.id);
+            }
+        }
         return;
     }
 

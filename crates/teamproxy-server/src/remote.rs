@@ -36,6 +36,31 @@ type RelayBoxBody = http_body_util::combinators::BoxBody<Bytes, std::io::Error>;
 /// TCP/TLS connect bound for the client-mode relay's upstream connection.
 const RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Deadlines of the client-mode relay. Connect is bounded separately ([`RELAY_CONNECT_TIMEOUT`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelayTimeouts {
+    /// Reading the local client's request body.
+    pub request_body: Duration,
+    /// From sending upstream until the response head arrives.
+    pub response_headers: Duration,
+    /// Longest silence between two response-body chunks (SSE streams run for minutes, but
+    /// never go quiet this long).
+    pub stream_idle: Duration,
+}
+
+impl Default for RelayTimeouts {
+    fn default() -> Self {
+        Self {
+            request_body: Duration::from_secs(30),
+            response_headers: Duration::from_secs(300),
+            stream_idle: Duration::from_secs(300),
+        }
+    }
+}
+
+/// Largest remote `/teamproxy/status` body the relay buffers to reshape it for a pool status path.
+pub const RELAY_STATUS_MAX_BYTES: usize = 4 * 1024 * 1024;
+
 /// Hop-by-hop headers never relayed in either direction (`HOP_BY_HOP` in `src/remote-client.js`).
 const RELAY_HOP_BY_HOP: &[&str] = &[
     "connection",
@@ -98,6 +123,19 @@ pub fn strip_serve_headers(headers: &mut HeaderMap) {
     }
 }
 
+/// The single value of header `name`: `Ok(None)` when absent, `Err(())` when it repeats or is not
+/// visible ASCII (an ambiguous or binary value never passes a security check).
+fn single_header_str<'a>(headers: &'a HeaderMap, name: &str) -> std::result::Result<Option<&'a str>, ()> {
+    let mut values = headers.get_all(name).iter();
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(());
+    }
+    first.to_str().map(Some).map_err(|_| ())
+}
+
 pub fn is_loopback_host(host: Option<&str>) -> bool {
     let Some(h) = host else { return false };
     let name = if h.starts_with('[') {
@@ -111,38 +149,54 @@ pub fn is_loopback_host(host: Option<&str>) -> bool {
     )
 }
 
+/// Fail-closed browser cross-site check: `true` (block) for a `Sec-Fetch-Site` other than
+/// `same-origin`/`none`, an `Origin` whose host:port is not the request `Host`, and for any of
+/// those headers repeated or carrying non-ASCII bytes.
 pub fn is_cross_site(headers: &HeaderMap) -> bool {
-    if let Some(site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
-        if site != "same-origin" && site != "none" {
-            return true;
-        }
+    match single_header_str(headers, "sec-fetch-site") {
+        Err(()) => return true,
+        Ok(Some(site)) if site != "same-origin" && site != "none" => return true,
+        Ok(_) => {}
     }
-    if let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) {
-        let host = headers.get("host").and_then(|v| v.to_str().ok()).unwrap_or("");
-        match Url::parse(origin) {
-            Ok(parsed) => {
-                let origin_host = match parsed.port() {
-                    Some(p) => format!("{}:{p}", parsed.host_str().unwrap_or("")),
-                    None => parsed.host_str().unwrap_or("").to_string(),
-                };
-                return origin_host != host;
-            }
-            Err(_) => return true,
-        }
+    let origin = match single_header_str(headers, "origin") {
+        Err(()) => return true,
+        Ok(None) => return false,
+        Ok(Some(origin)) => origin,
+    };
+    let host = match single_header_str(headers, "host") {
+        Err(()) => return true,
+        Ok(host) => host.unwrap_or(""),
+    };
+    let Ok(parsed) = Url::parse(origin) else {
+        return true;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return true;
     }
-    false
+    let origin_host = match parsed.port() {
+        Some(p) => format!("{}:{p}", parsed.host_str().unwrap_or("")),
+        None => parsed.host_str().unwrap_or("").to_string(),
+    };
+    !origin_host.eq_ignore_ascii_case(host)
 }
 
+/// The credentials a request presents: `[x-api-key, Authorization: Bearer <token>]`. The scheme
+/// is matched case-insensitively; a header sent more than once yields `None` for its slot (an
+/// ambiguous credential never authenticates).
 pub fn presented_keys(headers: &HeaderMap) -> [Option<String>; 2] {
-    let api_key = headers
-        .get("x-api-key")
-        .and_then(|v| v.to_str().ok())
+    let api_key = single_header_str(headers, "x-api-key")
+        .ok()
+        .flatten()
+        .filter(|k| !k.is_empty())
         .map(str::to_string);
-    let bearer = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))
-        .map(str::to_string);
+    let bearer = single_header_str(headers, "authorization")
+        .ok()
+        .flatten()
+        .and_then(|s| {
+            let (scheme, rest) = s.trim_start().split_once([' ', '\t'])?;
+            let token = rest.trim();
+            (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then(|| token.to_string())
+        });
     [api_key, bearer]
 }
 
@@ -622,6 +676,17 @@ pub async fn start_remote_relay_on_port(
     remote_url: String,
     remote_token: String,
 ) -> Result<(u16, watch::Sender<bool>)> {
+    start_remote_relay_with_timeouts(bind_port, remote_url, remote_token, RelayTimeouts::default())
+        .await
+}
+
+/// [`start_remote_relay_on_port`] with explicit relay deadlines.
+pub async fn start_remote_relay_with_timeouts(
+    bind_port: u16,
+    remote_url: String,
+    remote_token: String,
+    timeouts: RelayTimeouts,
+) -> Result<(u16, watch::Sender<bool>)> {
     // The relay injects the token into every request, so both are checked before listening:
     // a malformed origin or a token with non-printable bytes must not reach the wire.
     if !valid_remote_token(&remote_token) {
@@ -633,7 +698,7 @@ pub async fn start_remote_relay_on_port(
     let (shut_tx, mut shut_rx) = watch::channel(false);
     let target_base = Arc::new(origin);
     let token = Arc::new(remote_token);
-    // Connect is bounded; the response side has no deadline (SSE streams run for minutes).
+    // Connect is bounded here; the response head and body silences by `timeouts` per request.
     let client = Arc::new(build_http_client_with_timeouts(
         HttpTimeouts {
             connect: Some(RELAY_CONNECT_TIMEOUT),
@@ -659,7 +724,9 @@ pub async fn start_remote_relay_on_port(
                             let token = token.clone();
                             let client = client.clone();
                             async move {
-                                Ok::<_, hyper::Error>(relay_one(req, &target_base, &token, &client).await)
+                                Ok::<_, hyper::Error>(
+                                    relay_one(req, &target_base, &token, &client, timeouts).await,
+                                )
                             }
                         });
                         let _ = hyper::server::conn::http1::Builder::new()
@@ -679,10 +746,12 @@ fn relay_full_body(bytes: impl Into<Bytes>) -> RelayBoxBody {
 }
 
 fn relay_error(status: StatusCode, message: &str) -> Response<RelayBoxBody> {
-    let error_type = if status == StatusCode::BAD_REQUEST || status == StatusCode::PAYLOAD_TOO_LARGE {
-        "invalid_request_error"
-    } else {
-        "remote_error"
+    let error_type = match status {
+        StatusCode::BAD_REQUEST | StatusCode::PAYLOAD_TOO_LARGE | StatusCode::REQUEST_TIMEOUT => {
+            "invalid_request_error"
+        }
+        StatusCode::FORBIDDEN => "permission_error",
+        _ => "remote_error",
     };
     Response::builder()
         .status(status)
@@ -725,18 +794,161 @@ fn relayable_headers<'a>(
     })
 }
 
+/// Per-pool local status paths the relay answers from the remote `/teamproxy/status`.
+const LOCAL_POOL_STATUS_PATHS: &[&str] = &[
+    "/teamclaude/status",
+    "/teamcodex/status",
+    "/teamagy/status",
+    "/teamgrok/status",
+    "/teamcursor/status",
+    "/teambuild/status",
+    "/teamgateway/status",
+];
+
+/// First path segments that address the proxy's own control surface (`/teamproxy/*` and the
+/// per-pool `/team<pool>/*` aliases the server folds onto `/teamclaude/*`).
+const CONTROL_SEGMENTS: &[&str] = &[
+    "teamproxy",
+    "teamclaude",
+    "teamcodex",
+    "teamagy",
+    "teamgrok",
+    "teamcursor",
+    "teambuild",
+    "teamgateway",
+];
+
 fn is_local_pool_status_path(path_and_query: &str) -> bool {
     let path_only = path_and_query.split('?').next().unwrap_or("");
-    matches!(
-        path_only,
-        "/teamclaude/status"
-            | "/teamcodex/status"
-            | "/teamagy/status"
-            | "/teamgrok/status"
-            | "/teamcursor/status"
-            | "/teambuild/status"
-            | "/teamgateway/status"
-    )
+    LOCAL_POOL_STATUS_PATHS.contains(&path_only)
+}
+
+/// One pass of `%XX` decoding (a malformed escape is kept as is).
+fn percent_decode_once(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = |b: u8| (b as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The path's segments as a lenient server might route them: percent-decoded until stable,
+/// `\` read as `/`, lowercased, `;params` dropped, empty and `.` segments skipped, `..` applied.
+/// `None` when decoding does not settle (layered encodings are never trusted).
+fn normalized_path_segments(path: &str) -> Option<Vec<String>> {
+    let mut decoded = path.to_string();
+    let mut settled = false;
+    for _ in 0..4 {
+        let next = percent_decode_once(&decoded);
+        if next == decoded {
+            settled = true;
+            break;
+        }
+        decoded = next;
+    }
+    if !settled {
+        return None;
+    }
+    let mut segments: Vec<String> = Vec::new();
+    for raw in decoded.replace('\\', "/").to_ascii_lowercase().split('/') {
+        let seg = raw.split(';').next().unwrap_or("").trim();
+        match seg {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            other => segments.push(other.to_string()),
+        }
+    }
+    Some(segments)
+}
+
+/// Whether the relay may forward `method path_and_query`. The relay injects the remote token, so
+/// any local caller (a browser page included) would otherwise drive the remote pool's control
+/// surface: only the read-only `GET /teamproxy/status`, `GET /teamproxy/hud` and
+/// `GET /<pool>/status`, spelled exactly, pass; every other `/teamproxy/*` / `/team<pool>/*`
+/// target (however encoded) is refused.
+fn relay_target_allowed(method: &Method, path_and_query: &str) -> bool {
+    let path_only = path_and_query.split('?').next().unwrap_or("");
+    let Some(segments) = normalized_path_segments(path_only) else {
+        return false;
+    };
+    let is_control = segments
+        .first()
+        .is_some_and(|first| CONTROL_SEGMENTS.contains(&first.as_str()));
+    if !is_control {
+        return true;
+    }
+    *method == Method::GET
+        && (path_only == "/teamproxy/status"
+            || path_only == "/teamproxy/hud"
+            || LOCAL_POOL_STATUS_PATHS.contains(&path_only))
+}
+
+/// Read a response body into memory, at most `limit` bytes, with `idle` as the longest silence.
+async fn read_body_capped(
+    resp: &mut reqwest::Response,
+    limit: usize,
+    idle: Duration,
+) -> std::result::Result<Bytes, &'static str> {
+    let mut buf = bytes::BytesMut::new();
+    loop {
+        match tokio::time::timeout(idle, resp.chunk()).await {
+            Err(_) => return Err("timeout"),
+            Ok(Err(_)) => return Err("stream error"),
+            Ok(Ok(None)) => return Ok(buf.freeze()),
+            Ok(Ok(Some(chunk))) => {
+                if buf.len() + chunk.len() > limit {
+                    return Err("too large");
+                }
+                buf.extend_from_slice(&chunk);
+            }
+        }
+    }
+}
+
+/// Add `totalCount` / `usableCount` / `currentAccount` to a remote `/teamproxy/status` body (the
+/// shape a local `/<pool>/status` caller expects); a non-JSON body passes through.
+fn reshape_pool_status(raw_bytes: Bytes) -> Bytes {
+    let Ok(mut val) = serde_json::from_slice::<Value>(&raw_bytes) else {
+        return raw_bytes;
+    };
+    if let Some(obj) = val.as_object_mut() {
+        let accts = obj
+            .get("accounts")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let total = accts.len();
+        let usable = accts
+            .iter()
+            .filter(|a| {
+                a.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true)
+                    && a.get("usable").and_then(|v| v.as_bool()).unwrap_or(false)
+            })
+            .count();
+        let current = accts
+            .iter()
+            .find(|a| a.get("active").and_then(|v| v.as_bool()) == Some(true))
+            .and_then(|a| a.get("name").and_then(|v| v.as_str()))
+            .map(|s| Value::String(s.to_string()))
+            .unwrap_or(Value::Null);
+        obj.insert("totalCount".to_string(), json!(total));
+        obj.insert("usableCount".to_string(), json!(usable));
+        obj.insert("currentAccount".to_string(), current);
+    }
+    Bytes::from(val.to_string())
 }
 
 async fn relay_one(
@@ -744,6 +956,7 @@ async fn relay_one(
     target_base: &str,
     token: &str,
     client: &reqwest::Client,
+    timeouts: RelayTimeouts,
 ) -> Response<RelayBoxBody> {
     let method = req.method().clone();
     // Only origin-form targets are appended to the remote origin; absolute-form (`http://x/…`),
@@ -755,16 +968,32 @@ async fn relay_one(
             "Request target must be a path beginning with a single /.",
         );
     }
+    // The relay listens on loopback and adds the remote token: a page reaching it through DNS
+    // rebinding (foreign `Host`) or a cross-site browser request must not ride that token.
+    let host_ok = matches!(single_header_str(req.headers(), "host"), Ok(host) if is_loopback_host(host));
+    if !host_ok {
+        return relay_error(StatusCode::FORBIDDEN, "Host must be a loopback address.");
+    }
+    if is_cross_site(req.headers()) {
+        return relay_error(StatusCode::FORBIDDEN, "Cross-site requests are refused.");
+    }
     let path_and_query = req
         .uri()
         .path_and_query()
         .map(|pq| pq.as_str())
-        .unwrap_or("/");
-    let translate_status = method == Method::GET && is_local_pool_status_path(path_and_query);
+        .unwrap_or("/")
+        .to_string();
+    if !relay_target_allowed(&method, &path_and_query) {
+        return relay_error(
+            StatusCode::FORBIDDEN,
+            "Control endpoints are not relayed to the remote pool.",
+        );
+    }
+    let translate_status = method == Method::GET && is_local_pool_status_path(&path_and_query);
     let effective_path = if translate_status {
         "/teamproxy/status"
     } else {
-        path_and_query
+        path_and_query.as_str()
     };
     let url = format!("{target_base}{effective_path}");
     let mut outbound = client.request(method, &url);
@@ -779,12 +1008,23 @@ async fn relay_one(
         outbound = outbound.header(name, val);
     }
     outbound = outbound.header("x-api-key", token);
-    let body_bytes = match http_body_util::Limited::new(req.into_body(), DEFAULT_MAX_REQUEST_BYTES)
-        .collect()
-        .await
-    {
-        Ok(b) => b.to_bytes(),
-        Err(err) => {
+    let collected = tokio::time::timeout(
+        timeouts.request_body,
+        http_body_util::Limited::new(req.into_body(), DEFAULT_MAX_REQUEST_BYTES).collect(),
+    )
+    .await;
+    let body_bytes = match collected {
+        Err(_) => {
+            return relay_error(
+                StatusCode::REQUEST_TIMEOUT,
+                &format!(
+                    "Request body was not received within {}s.",
+                    timeouts.request_body.as_secs_f64()
+                ),
+            )
+        }
+        Ok(Ok(b)) => b.to_bytes(),
+        Ok(Err(err)) => {
             return if err.is::<http_body_util::LengthLimitError>() {
                 relay_error(
                     StatusCode::PAYLOAD_TOO_LARGE,
@@ -798,44 +1038,30 @@ async fn relay_one(
     if !body_bytes.is_empty() {
         outbound = outbound.body(body_bytes);
     }
-    match outbound.send().await {
+    let sent = match tokio::time::timeout(timeouts.response_headers, outbound.send()).await {
+        Ok(sent) => sent,
+        Err(_) => {
+            return relay_error(StatusCode::GATEWAY_TIMEOUT, "원격 풀 연결 오류: timeout");
+        }
+    };
+    match sent {
         Ok(mut resp) => {
             let status = resp.status();
             if translate_status && status.is_success() {
-                let raw_bytes = resp.bytes().await.unwrap_or_default();
-                let out_bytes = if let Ok(mut val) = serde_json::from_slice::<Value>(&raw_bytes) {
-                    if let Some(obj) = val.as_object_mut() {
-                        let accts = obj
-                            .get("accounts")
-                            .and_then(|v| v.as_array())
-                            .cloned()
-                            .unwrap_or_default();
-                        let total = accts.len();
-                        let usable = accts
-                            .iter()
-                            .filter(|a| {
-                                a.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true)
-                                    && a.get("usable").and_then(|v| v.as_bool()).unwrap_or(false)
-                            })
-                            .count();
-                        let current = accts
-                            .iter()
-                            .find(|a| a.get("active").and_then(|v| v.as_bool()) == Some(true))
-                            .and_then(|a| a.get("name").and_then(|v| v.as_str()))
-                            .map(|s| Value::String(s.to_string()))
-                            .unwrap_or(Value::Null);
-                        obj.insert("totalCount".to_string(), json!(total));
-                        obj.insert("usableCount".to_string(), json!(usable));
-                        obj.insert("currentAccount".to_string(), current);
-                    }
-                    Bytes::from(val.to_string())
-                } else {
-                    raw_bytes
-                };
+                let raw_bytes =
+                    match read_body_capped(&mut resp, RELAY_STATUS_MAX_BYTES, timeouts.stream_idle).await {
+                        Ok(b) => b,
+                        Err(cause) => {
+                            return relay_error(
+                                StatusCode::BAD_GATEWAY,
+                                &format!("원격 상태 응답 오류: {cause}"),
+                            )
+                        }
+                    };
                 return Response::builder()
                     .status(StatusCode::OK)
                     .header("content-type", "application/json")
-                    .body(relay_full_body(out_bytes))
+                    .body(relay_full_body(reshape_pool_status(raw_bytes)))
                     .unwrap();
             }
             let mut builder = Response::builder().status(status);
@@ -843,35 +1069,37 @@ async fn relay_one(
             for (name, val) in relayable_headers(resp.headers(), &["content-length", "content-encoding"]) {
                 builder = builder.header(name, val);
             }
+            let stream_idle = timeouts.stream_idle;
             let (tx, rx) = mpsc::channel::<std::result::Result<Frame<Bytes>, std::io::Error>>(32);
             tokio::spawn(async move {
                 loop {
                     let next = tokio::select! {
                         // The local client went away: stop reading (and drop) the upstream body.
                         _ = tx.closed() => break,
-                        next = resp.chunk() => next,
+                        next = tokio::time::timeout(stream_idle, resp.chunk()) => next,
                     };
-                    match next {
-                        Ok(Some(chunk)) => {
+                    let failure = match next {
+                        Ok(Ok(Some(chunk))) => {
                             if chunk.is_empty() {
                                 continue;
                             }
                             if tx.send(Ok(Frame::data(chunk))).await.is_err() {
                                 break;
                             }
+                            continue;
                         }
-                        Ok(None) => break,
-                        Err(err) => {
-                            // Propagate: hyper aborts the response so the client sees truncation.
-                            let _ = tx
-                                .send(Err(std::io::Error::other(format!(
-                                    "remote relay upstream body failed: {}",
-                                    if err.is_timeout() { "timeout" } else { "stream error" }
-                                ))))
-                                .await;
-                            break;
-                        }
-                    }
+                        Ok(Ok(None)) => break,
+                        Err(_) => "idle timeout",
+                        Ok(Err(err)) if err.is_timeout() => "timeout",
+                        Ok(Err(_)) => "stream error",
+                    };
+                    // Propagate: hyper aborts the response so the client sees truncation.
+                    let _ = tx
+                        .send(Err(std::io::Error::other(format!(
+                            "remote relay upstream body failed: {failure}"
+                        ))))
+                        .await;
+                    break;
                 }
             });
             let stream = futures_util::stream::unfold(rx, |mut rx| async move {
@@ -954,3 +1182,372 @@ load();setInterval(function(){if(!document.hidden)load()},10000);
 document.addEventListener('visibilitychange',function(){if(!document.hidden)load()});
 })();
 </script></body></html>"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    const TOKEN: &str = "remote-relay-token-0123456789";
+
+    fn hm(pairs: &[(&str, &[u8])]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for (k, v) in pairs {
+            h.append(
+                http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                http::HeaderValue::from_bytes(v).unwrap(),
+            );
+        }
+        h
+    }
+
+    #[test]
+    fn is_cross_site_fails_closed_on_repeated_non_ascii_and_foreign_values() {
+        // Allowed: no browser headers, same-origin fetch, matching Origin (host case-insensitive).
+        assert!(!is_cross_site(&hm(&[])));
+        assert!(!is_cross_site(&hm(&[("sec-fetch-site", b"same-origin")])));
+        assert!(!is_cross_site(&hm(&[("sec-fetch-site", b"none")])));
+        assert!(!is_cross_site(&hm(&[
+            ("host", b"LocalHost:3456"),
+            ("origin", b"http://localhost:3456"),
+        ])));
+        // Blocked: cross-site fetch, a foreign/`null`/non-http Origin, no Host to compare.
+        assert!(is_cross_site(&hm(&[("sec-fetch-site", b"cross-site")])));
+        assert!(is_cross_site(&hm(&[("sec-fetch-site", b"same-site")])));
+        assert!(is_cross_site(&hm(&[("host", b"127.0.0.1:3456"), ("origin", b"https://evil.example")])));
+        assert!(is_cross_site(&hm(&[("host", b"127.0.0.1:3456"), ("origin", b"null")])));
+        assert!(is_cross_site(&hm(&[("host", b"127.0.0.1:3456"), ("origin", b"file://127.0.0.1:3456")])));
+        assert!(is_cross_site(&hm(&[("origin", b"http://127.0.0.1:3456")])));
+        // Repeated values: the second one used to be ignored.
+        assert!(is_cross_site(&hm(&[
+            ("sec-fetch-site", b"same-origin"),
+            ("sec-fetch-site", b"cross-site"),
+        ])));
+        assert!(is_cross_site(&hm(&[
+            ("host", b"127.0.0.1:3456"),
+            ("origin", b"http://127.0.0.1:3456"),
+            ("origin", b"https://evil.example"),
+        ])));
+        assert!(is_cross_site(&hm(&[
+            ("host", b"127.0.0.1:3456"),
+            ("host", b"evil.example"),
+            ("origin", b"http://127.0.0.1:3456"),
+        ])));
+        // Non-ASCII bytes used to make the header "absent" and pass.
+        assert!(is_cross_site(&hm(&[("sec-fetch-site", b"cross-site\xff")])));
+        assert!(is_cross_site(&hm(&[("host", b"127.0.0.1:3456"), ("origin", b"http://\xc3\xa9vil")])));
+    }
+
+    #[test]
+    fn presented_keys_bearer_scheme_is_case_insensitive_and_repeats_are_refused() {
+        for auth in ["Bearer tok-1", "bearer tok-1", "BEARER   tok-1  ", "BeArEr\ttok-1"] {
+            let h = hm(&[("authorization", auth.as_bytes())]);
+            assert_eq!(presented_keys(&h), [None, Some("tok-1".to_string())], "{auth}");
+        }
+        assert_eq!(presented_keys(&hm(&[("authorization", b"Basic dXNlcjpwdw==")]))[1], None);
+        assert_eq!(presented_keys(&hm(&[("authorization", b"Bearer")]))[1], None);
+        assert_eq!(presented_keys(&hm(&[("authorization", b"Bearer ")]))[1], None);
+        assert_eq!(
+            presented_keys(&hm(&[("x-api-key", b"k-1"), ("authorization", b"bearer b-1")])),
+            [Some("k-1".to_string()), Some("b-1".to_string())]
+        );
+        // A repeated credential header is ambiguous: its slot is empty.
+        assert_eq!(
+            presented_keys(&hm(&[("authorization", b"Bearer a"), ("authorization", b"Bearer b")]))[1],
+            None
+        );
+        assert_eq!(presented_keys(&hm(&[("x-api-key", b"a"), ("x-api-key", b"b")]))[0], None);
+        assert_eq!(presented_keys(&hm(&[("x-api-key", b"\xffbin")]))[0], None);
+    }
+
+    #[test]
+    fn relay_target_allows_only_exact_read_only_status_paths_on_the_control_surface() {
+        for path in [
+            "/teamproxy/status",
+            "/teamproxy/status?x=1",
+            "/teamproxy/hud",
+            "/teamclaude/status",
+            "/teamcodex/status",
+            "/teamagy/status",
+            "/teamgrok/status",
+            "/teambuild/status",
+            "/teamcursor/status",
+            "/teamgateway/status",
+            // Not the control surface: inference and BYOK traffic.
+            "/v1/messages?beta=true",
+            "/byok/v1/models",
+            "/v1internal:streamGenerateContent?alt=sse",
+            "/backend-api/codex/responses",
+            "/",
+        ] {
+            assert!(relay_target_allowed(&Method::GET, path), "GET {path}");
+        }
+        assert!(relay_target_allowed(&Method::POST, "/v1/messages"));
+        for (method, path) in [
+            (Method::POST, "/teamproxy/status"),
+            (Method::HEAD, "/teamproxy/status"),
+            (Method::POST, "/teamclaude/status"),
+            (Method::GET, "/teamproxy/byok/status"),
+            (Method::GET, "/teamproxy/byok/shared/status"),
+            (Method::POST, "/teamproxy/byok/shared/rotate"),
+            (Method::POST, "/teamproxy/accounts/1/use"),
+            (Method::POST, "/teamproxy/reload"),
+            (Method::POST, "/teamproxy/use/auto"),
+            (Method::POST, "/teamclaude/reload"),
+            (Method::POST, "/teamclaude/accounts/sync"),
+            (Method::POST, "/teamcodex/rotate"),
+            (Method::GET, "/teamproxy"),
+            (Method::GET, "/teamproxy/"),
+            // Spelling tricks a lenient router could fold back onto the control surface.
+            (Method::GET, "/TeamProxy/status"),
+            (Method::GET, "/TEAMPROXY/byok/status"),
+            (Method::GET, "/%74eamproxy/byok/status"),
+            (Method::GET, "/%2574eamproxy/byok/status"),
+            (Method::GET, "/teamproxy%2fbyok%2fstatus"),
+            (Method::GET, "/v1/../teamproxy/reload"),
+            (Method::GET, "/v1/%2e%2e/teamproxy/reload"),
+            (Method::GET, "/./teamproxy/byok/status"),
+            (Method::GET, "/teamproxy/status/../byok/status"),
+            (Method::GET, "/teamproxy;x=1/byok/status"),
+            (Method::GET, "/teamproxy\\byok\\status"),
+            (Method::GET, "/teamproxy//status"),
+            (Method::GET, "/teamproxy/status/"),
+            // Encoding that never settles is refused outright.
+            (Method::GET, "/%2525252574eamproxy/status"),
+        ] {
+            assert!(!relay_target_allowed(&method, path), "{method} {path}");
+        }
+    }
+
+    struct Upstream {
+        base: String,
+        heads: Arc<Mutex<Vec<String>>>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for Upstream {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    /// Loopback upstream that records each request head and answers with `response` after
+    /// `delay`, then holds the connection open briefly. No external traffic; aborted on drop.
+    async fn upstream(response: Vec<u8>, delay: Duration) -> Upstream {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let heads = Arc::new(Mutex::new(Vec::new()));
+        let seen = heads.clone();
+        let response = Arc::new(response);
+        let task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let seen = seen.clone();
+                let response = response.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    seen.lock().unwrap().push(String::from_utf8_lossy(&buf).to_string());
+                    tokio::time::sleep(delay).await;
+                    let _ = stream.write_all(&response).await;
+                    let _ = stream.flush().await;
+                    // A stalled chunked body stays stalled while the connection is held.
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                });
+            }
+        });
+        Upstream { base, heads, task }
+    }
+
+    async fn relay(base: &str, timeouts: RelayTimeouts) -> (u16, watch::Sender<bool>) {
+        start_remote_relay_with_timeouts(0, base.to_string(), TOKEN.to_string(), timeouts)
+            .await
+            .unwrap()
+    }
+
+    async fn raw(port: u16, request: &str) -> String {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut out = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut out)).await;
+        String::from_utf8_lossy(&out).to_string()
+    }
+
+    const OK_JSON: &[u8] =
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+
+    #[tokio::test]
+    async fn relay_refuses_foreign_host_cross_site_and_control_paths_before_upstream() {
+        let up = upstream(OK_JSON.to_vec(), Duration::ZERO).await;
+        let (port, shut) = relay(&up.base, RelayTimeouts::default()).await;
+        for request in [
+            // DNS rebinding: a page on evil.example resolved to 127.0.0.1.
+            "GET /v1/models HTTP/1.1\r\nHost: evil.example:3456\r\nConnection: close\r\n\r\n".to_string(),
+            "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n"
+                .to_string(),
+            "GET /v1/models HTTP/1.0\r\n\r\n".to_string(),
+            // Cross-site browser requests with a loopback Host.
+            format!("POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://evil.example\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            format!("GET /teamproxy/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nSec-Fetch-Site: cross-site\r\nConnection: close\r\n\r\n"),
+            // Control-surface writes and secret reads.
+            format!("POST /teamproxy/accounts/1/use HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            format!("GET /teamproxy/byok/shared/status HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n"),
+            format!("POST /teamclaude/reload HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            format!("GET /%74eamproxy/byok/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
+            format!("GET /v1/../teamproxy/reload HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
+        ] {
+            let resp = raw(port, &request).await;
+            assert!(resp.starts_with("HTTP/1.1 403") || resp.starts_with("HTTP/1.0 403"), "{request:?} -> {resp}");
+            assert!(resp.contains("permission_error"), "{resp}");
+        }
+        assert!(up.heads.lock().unwrap().is_empty(), "upstream was contacted");
+
+        // Allowed: read-only status on a loopback Host, and plain inference paths.
+        for (path, host) in [
+            ("/teamproxy/status", format!("127.0.0.1:{port}")),
+            ("/teamproxy/hud", format!("localhost:{port}")),
+            ("/teamcodex/status", format!("[::1]:{port}")),
+            ("/v1/models", format!("127.0.0.1:{port}")),
+        ] {
+            let resp = raw(
+                port,
+                &format!(
+                    "GET {path} HTTP/1.1\r\nHost: {host}\r\nSec-Fetch-Site: same-origin\r\nConnection: close\r\n\r\n"
+                ),
+            )
+            .await;
+            assert!(resp.starts_with("HTTP/1.1 200"), "{path}: {resp}");
+        }
+        let heads = up.heads.lock().unwrap().clone();
+        assert_eq!(heads.len(), 4, "{heads:?}");
+        assert!(heads[2].starts_with("GET /teamproxy/status "), "{}", heads[2]);
+        let _ = shut.send(true);
+    }
+
+    #[tokio::test]
+    async fn relay_times_out_waiting_for_the_response_head() {
+        let up = upstream(OK_JSON.to_vec(), Duration::from_secs(3)).await;
+        let timeouts = RelayTimeouts {
+            response_headers: Duration::from_millis(200),
+            ..RelayTimeouts::default()
+        };
+        let (port, shut) = relay(&up.base, timeouts).await;
+        let started = std::time::Instant::now();
+        let resp = raw(
+            port,
+            &format!("GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 504"), "{resp}");
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        let _ = shut.send(true);
+    }
+
+    #[tokio::test]
+    async fn relay_times_out_a_silent_request_body() {
+        let up = upstream(OK_JSON.to_vec(), Duration::ZERO).await;
+        let timeouts = RelayTimeouts {
+            request_body: Duration::from_millis(200),
+            ..RelayTimeouts::default()
+        };
+        let (port, shut) = relay(&up.base, timeouts).await;
+        // Announces 10 bytes, sends 2, then goes quiet.
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        stream
+            .write_all(
+                format!("POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 10\r\n\r\n{{}}")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut out = vec![0u8; 1024];
+        let n = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut out))
+            .await
+            .expect("relay answered")
+            .unwrap();
+        let resp = String::from_utf8_lossy(&out[..n]).to_string();
+        assert!(resp.starts_with("HTTP/1.1 408"), "{resp}");
+        assert!(up.heads.lock().unwrap().is_empty());
+        let _ = shut.send(true);
+    }
+
+    #[tokio::test]
+    async fn relay_truncates_a_stream_that_goes_idle() {
+        // One chunk, then silence (the mock holds the connection open).
+        let up = upstream(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nhello\n\r\n"
+                .to_vec(),
+            Duration::ZERO,
+        )
+        .await;
+        let timeouts = RelayTimeouts {
+            stream_idle: Duration::from_millis(300),
+            ..RelayTimeouts::default()
+        };
+        let (port, shut) = relay(&up.base, timeouts).await;
+        let started = std::time::Instant::now();
+        let resp = raw(
+            port,
+            &format!("GET /v1/stream HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        assert!(resp.contains("hello"), "{resp}");
+        // No terminating chunk: the client sees truncation, well before the mock lets go.
+        assert!(!resp.contains("\r\n0\r\n\r\n"), "{resp}");
+        assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+        let _ = shut.send(true);
+    }
+
+    #[tokio::test]
+    async fn relay_reshapes_pool_status_and_caps_its_size() {
+        let body = br#"{"accounts":[{"name":"a","active":true,"usable":true},{"name":"b","usable":false}]}"#;
+        let mut ok = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        ok.extend_from_slice(body);
+        let up = upstream(ok, Duration::ZERO).await;
+        let (port, shut) = relay(&up.base, RelayTimeouts::default()).await;
+        let resp = raw(
+            port,
+            &format!("GET /teamclaude/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        let json_start = resp.find("\r\n\r\n").unwrap() + 4;
+        let val: Value = serde_json::from_str(&resp[json_start..]).unwrap();
+        assert_eq!(val["totalCount"], 2);
+        assert_eq!(val["usableCount"], 1);
+        assert_eq!(val["currentAccount"], "a");
+        assert!(up.heads.lock().unwrap()[0].starts_with("GET /teamproxy/status "));
+        let _ = shut.send(true);
+
+        // A status body past the cap is refused, not buffered.
+        let huge = vec![b' '; RELAY_STATUS_MAX_BYTES + 1];
+        let mut big = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            huge.len()
+        )
+        .into_bytes();
+        big.extend_from_slice(&huge);
+        let up = upstream(big, Duration::ZERO).await;
+        let (port, shut) = relay(&up.base, RelayTimeouts::default()).await;
+        let resp = raw(
+            port,
+            &format!("GET /teamgrok/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 502"), "{}", &resp[..resp.len().min(200)]);
+        assert!(resp.contains("too large"), "{}", &resp[..resp.len().min(300)]);
+        let _ = shut.send(true);
+    }
+}

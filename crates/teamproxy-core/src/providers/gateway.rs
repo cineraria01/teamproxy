@@ -174,11 +174,17 @@ pub fn join_gateway_upstream_url(base_url: &str, request_target: &str) -> Result
         return Err(anyhow!("게이트웨이 Base URL에 자격증명을 포함할 수 없습니다."));
     }
 
+    check_gateway_request_target(request_target)?;
     let target = request_target.split('#').next().unwrap_or("");
     let (req_path, req_query) = match target.split_once('?') {
         Some((p, q)) => (p, Some(q)),
         None => (target, None),
     };
+    if gateway_path_escapes(url.path()) {
+        return Err(anyhow!(
+            "게이트웨이 경로에 `.`·`..` 세그먼트나 인코딩된 `.`·`/`·`\\`(%2e·%2f·%5c)를 쓸 수 없습니다."
+        ));
+    }
     let base_segments: Vec<&str> = url.path().split('/').filter(|s| !s.is_empty()).collect();
     let req_segments: Vec<&str> = req_path.split('/').filter(|s| !s.is_empty()).collect();
     let overlap = (1..=base_segments.len().min(req_segments.len()))
@@ -213,6 +219,35 @@ pub fn join_gateway_upstream_url(base_url: &str, request_target: &str) -> Result
         out.pop();
     }
     Ok(out)
+}
+
+/// The client-supplied half of [`join_gateway_upstream_url`]: refuse a request target with control
+/// characters or a path that could climb out of the base path. A failure here is the caller's
+/// fault (answer 400), unlike a broken Base URL.
+pub fn check_gateway_request_target(request_target: &str) -> Result<()> {
+    // `join_gateway_upstream_url` runs this same check, so the server's early 400 and the join can
+    // never disagree about which targets are refused.
+    if request_target.chars().any(char::is_control) {
+        return Err(anyhow!("게이트웨이 요청 경로에 제어 문자를 쓸 수 없습니다."));
+    }
+    let target = request_target.split('#').next().unwrap_or("");
+    let req_path = target.split_once('?').map_or(target, |(p, _)| p);
+    if gateway_path_escapes(req_path) {
+        return Err(anyhow!(
+            "게이트웨이 경로에 `.`·`..` 세그먼트나 인코딩된 `.`·`/`·`\\`(%2e·%2f·%5c)를 쓸 수 없습니다."
+        ));
+    }
+    Ok(())
+}
+
+/// A path that could climb out of the gateway base path once joined or re-decoded upstream: a
+/// `.`/`..` segment, a raw `\`, or a percent-encoded `.`, `/` or `\` (`%2e`, `%2f`, `%5c`, any
+/// letter case).
+fn gateway_path_escapes(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    path.contains('\\')
+        || ["%2e", "%2f", "%5c"].iter().any(|enc| lower.contains(enc))
+        || path.split('/').any(|seg| seg == "." || seg == "..")
 }
 
 /// Build the OpenRouter `/v1/key` URL honoring a test override hook (`openrouterKeyUrl`).
@@ -281,7 +316,7 @@ pub async fn fetch_openrouter_key_quota(
     if !(200..300).contains(&status) {
         return Err(anyhow!(
             "OpenRouter /v1/key failed (HTTP {status}): {}",
-            text.chars().take(160).collect::<String>()
+            crate::config::redact_log_line(&text.chars().take(160).collect::<String>())
         ));
     }
     let val: Value = serde_json::from_str(&text)?;
@@ -395,6 +430,49 @@ mod tests {
             "https://gw.example"
         );
         assert!(join_gateway_upstream_url("https://u:p@gw.example", "/v1").is_err());
+    }
+
+    #[test]
+    fn gateway_join_refuses_dot_segments_encoded_separators_and_control_chars() {
+        let base = "https://openrouter.ai/api";
+        for target in [
+            "/v1/../admin",
+            "/v1/./models",
+            "..",
+            "../v1/models",
+            "/v1/%2e%2e/admin",
+            "/v1/%2E%2E/admin",
+            "/v1/%2e/models",
+            "/v1/a%2eb",
+            "/v1/models%2fkeys",
+            "/v1/models%2Fkeys",
+            "/v1/models%5ckeys",
+            "/v1/models%5Ckeys",
+            "/v1\\..\\admin",
+            "/v1/models\r\nX-Injected: 1",
+            "/v1/models\0",
+            "/v1/models?x=\n1",
+            "/v1/mo\tdels",
+        ] {
+            assert!(join_gateway_upstream_url(base, target).is_err(), "{target:?}");
+        }
+        // The URL parser already resolves dot segments (raw or `%2e`) in the configured base, but
+        // an encoded separator survives parsing there and is refused too.
+        assert_eq!(
+            join_gateway_upstream_url("https://gw.example/v1/x/%2e%2e", "/v1/models").unwrap(),
+            "https://gw.example/v1/models"
+        );
+        assert!(join_gateway_upstream_url("https://gw.example/v1%2fadmin", "/v1/models").is_err());
+        assert!(join_gateway_upstream_url("https://gw.example/v1%5Cadmin", "/v1/models").is_err());
+        // Dots inside a segment and encoded bytes in the query stay legal.
+        assert_eq!(
+            join_gateway_upstream_url(base, "/v1/models/gpt-4.1?q=a%2fb%2e").unwrap(),
+            "https://openrouter.ai/api/v1/models/gpt-4.1?q=a%2fb%2e"
+        );
+        assert_eq!(
+            join_gateway_upstream_url(base, "/v1/files/.well").unwrap(),
+            "https://openrouter.ai/api/v1/files/.well"
+        );
     }
 
     #[test]

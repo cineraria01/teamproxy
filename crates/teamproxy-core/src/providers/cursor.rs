@@ -581,9 +581,24 @@ fn write_if_changed(path: &Path, text: &str) -> Result<()> {
     teamproxy_platform::write_atomic_file(path, text.as_bytes(), true)
 }
 
+/// Every local tool family the lane's cursor-agent could reach, denied outright: file reads and
+/// writes (relative and absolute globs), shell/bash, grep/glob, web fetch, and MCP tools.
+pub const CURSOR_LANE_DENY: [&str; 10] = [
+    "Read(**)",
+    "Write(**)",
+    "Shell(**)",
+    "Bash(**)",
+    "Read(/**)",
+    "Write(/**)",
+    "Grep(**)",
+    "Glob(**)",
+    "WebFetch(**)",
+    "MCP(**)",
+];
+
 /// Keep the lane's tool fence in place before every run (cursor-agent keeps what it finds there):
-/// - `$XDG_CONFIG_HOME/cursor/cli-config.json` (= `CURSOR_CONFIG_DIR`): the lane permissions (no
-///   reads, no writes, empty allowlist), `approvalMode: allowlist`, `autoAcceptWebSearch: false`, and
+/// - `$XDG_CONFIG_HOME/cursor/cli-config.json` (= `CURSOR_CONFIG_DIR`): the lane permissions
+///   ([`CURSOR_LANE_DENY`], empty allowlist), `approvalMode: allowlist`, `autoAcceptWebSearch: false`, and
 ///   `useHttp1ForAgent: false` so the agent stream stays on h2 (streamed, not buffered); other keys
 ///   cursor-agent wrote there are kept.
 /// - `~/.cursor/hooks.json`: a preToolUse hook that blocks every local tool (exit 2, fail closed).
@@ -600,7 +615,7 @@ pub fn enforce_cursor_lane_config(lane_home: &Path) -> Result<()> {
     config.entry("version").or_insert(json!(1));
     config.insert(
         "permissions".to_string(),
-        json!({ "allow": [], "deny": ["Read(**)", "Write(**)"] }),
+        json!({ "allow": [], "deny": CURSOR_LANE_DENY }),
     );
     config.insert("approvalMode".to_string(), json!("allowlist"));
     config.insert("autoAcceptWebSearch".to_string(), json!(false));
@@ -852,9 +867,16 @@ mod tests {
         assert_eq!(cfg["useHttp1ForAgent"], false);
         assert_eq!(cfg["approvalMode"], "allowlist");
         assert_eq!(cfg["autoAcceptWebSearch"], false);
+        // The full deny fence in this exact order; a user-written allow entry is dropped.
         assert_eq!(
             cfg["permissions"],
-            json!({ "allow": [], "deny": ["Read(**)", "Write(**)"] })
+            json!({
+                "allow": [],
+                "deny": [
+                    "Read(**)", "Write(**)", "Shell(**)", "Bash(**)", "Read(/**)",
+                    "Write(/**)", "Grep(**)", "Glob(**)", "WebFetch(**)", "MCP(**)"
+                ]
+            })
         );
         let hooks: Value = serde_json::from_str(
             &fs::read_to_string(lane.home.join(".cursor").join("hooks.json")).unwrap(),

@@ -9,13 +9,15 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use teamproxy_core::account_manager::{
     AccountManager, AcquiredAccount, QuotaSnapshot, QuotaState, ANTHROPIC_MODEL_NOT_FOUND_TTL_MS,
 };
 use teamproxy_core::byok::CLAUDE_CODE_SYSTEM_MARKER;
-use teamproxy_core::config::{get_quota_cache_path, now_ms, PoolKind, TeamProxyConfig};
+use teamproxy_core::config::{
+    get_quota_cache_path, now_ms, redact_log_line, PoolKind, TeamProxyConfig,
+};
 use teamproxy_core::providers::agy::fetch_agy_quota_summary;
 use teamproxy_core::providers::anthropic::{
     fetch_anthropic_usage, is_anthropic_model_not_found, parse_anthropic_usage_headers,
@@ -29,6 +31,7 @@ use teamproxy_core::providers::gateway::{
 use teamproxy_core::providers::grok::fetch_grok_user;
 use teamproxy_core::tls::build_http_client;
 use tokio::sync::watch;
+use tracing::warn;
 
 /// How many accounts one quota pass measures at once.
 const POLL_CONCURRENCY: usize = 8;
@@ -117,6 +120,28 @@ impl Drop for InflightGuard {
     }
 }
 
+/// Owned by a running forced quota pass: frees its single-flight slot when the pass ends —
+/// including a panic or a cancelled task — unless a newer pass already took the slot.
+struct QuotaReloadSlot {
+    inner: Arc<Mutex<WarmupInner>>,
+    seq: u64,
+}
+
+impl Drop for QuotaReloadSlot {
+    fn drop(&mut self) {
+        let finished = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.quota_reload.as_ref().is_some_and(|(s, _)| *s == self.seq) {
+                inner.quota_reload.take()
+            } else {
+                None
+            }
+        };
+        // Dropped after the lock is released: it may be the last handle to the pass future.
+        drop(finished);
+    }
+}
+
 /// Coalescing `.quota.json` writer: serialization and the file write run on the blocking pool,
 /// one at a time, and a snapshot superseded by a newer one before it got its turn is skipped.
 #[derive(Default)]
@@ -130,6 +155,8 @@ struct SnapshotJob {
     seq: u64,
     path: PathBuf,
     snap: QuotaSnapshot,
+    /// `PoolKind::display_title` of the pool, for the failure warning.
+    pool_title: &'static str,
 }
 
 impl SnapshotJob {
@@ -138,9 +165,20 @@ impl SnapshotJob {
         if self.writer.latest.load(Ordering::SeqCst) != self.seq {
             return;
         }
-        if let Ok(mut text) = serde_json::to_string_pretty(&self.snap) {
-            text.push('\n');
-            let _ = teamproxy_platform::write_atomic_file(&self.path, text.as_bytes(), true);
+        let written = serde_json::to_string_pretty(&self.snap)
+            .map_err(|e| e.to_string())
+            .and_then(|mut text| {
+                text.push('\n');
+                teamproxy_platform::write_atomic_file(&self.path, text.as_bytes(), true)
+                    .map_err(|e| e.to_string())
+            });
+        if let Err(e) = written {
+            warn!(
+                "[{}] quota snapshot {} not saved: {}",
+                self.pool_title,
+                self.path.display(),
+                redact_log_line(&e)
+            );
         }
     }
 }
@@ -212,11 +250,10 @@ fn build_probe_body(template: &ProbeTemplate, model: &str, claude_code_line: boo
     body
 }
 
-#[derive(Clone)]
-pub struct WarmupController {
-    am: AccountManager,
-    config_path: Option<PathBuf>,
-    provider: PoolKind,
+/// The config-derived knobs of a [`WarmupController`], swapped as a whole on reload
+/// ([`WarmupController::apply_config`]) so one pass never mixes two configs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WarmupSettings {
     upstream: String,
     active_warmup: bool,
     /// Resolved usage-report URL (`None` = off: warmup off, disabled, or a custom upstream).
@@ -229,13 +266,23 @@ pub struct WarmupController {
     codex_usage_active_ms: u64,
     cursor_usage_active_ms: u64,
     grok_fallback_version: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct WarmupController {
+    am: AccountManager,
+    config_path: Option<PathBuf>,
+    provider: PoolKind,
+    settings: Arc<RwLock<Arc<WarmupSettings>>>,
+    /// Bumped by [`WarmupController::apply_config`] when the settings change, so the background
+    /// loop re-reads its cadence.
+    settings_rev: Arc<watch::Sender<u64>>,
     inner: Arc<Mutex<WarmupInner>>,
     snapshots: Arc<SnapshotWriter>,
 }
 
-impl WarmupController {
-    pub fn new(am: AccountManager, config: &TeamProxyConfig, config_path: Option<PathBuf>) -> Self {
-        let provider = config.pool_kind();
+impl WarmupSettings {
+    fn from_config(provider: PoolKind, config: &TeamProxyConfig) -> Self {
         let model_weekly_probe_model = match &config.model_weekly_probe_model {
             Some(Value::Bool(false)) => None,
             Some(Value::String(s)) if s.trim().is_empty() => None,
@@ -255,9 +302,6 @@ impl WarmupController {
             .then(|| resolve_anthropic_usage_url(usage_setting.as_ref(), &upstream))
             .flatten();
         Self {
-            am,
-            config_path,
-            provider,
             upstream,
             active_warmup,
             anthropic_usage_url,
@@ -274,9 +318,58 @@ impl WarmupController {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string),
+        }
+    }
+}
+
+impl WarmupController {
+    pub fn new(am: AccountManager, config: &TeamProxyConfig, config_path: Option<PathBuf>) -> Self {
+        let provider = config.pool_kind();
+        Self {
+            am,
+            config_path,
+            provider,
+            settings: Arc::new(RwLock::new(Arc::new(WarmupSettings::from_config(provider, config)))),
+            settings_rev: Arc::new(watch::Sender::new(0)),
             inner: Arc::new(Mutex::new(WarmupInner::default())),
             snapshots: Arc::new(SnapshotWriter::default()),
         }
+    }
+
+    /// The settings in force now (one consistent snapshot per use).
+    fn settings(&self) -> Arc<WarmupSettings> {
+        self.settings
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Take a reloaded config's warmup settings (upstream, usage URLs, probe model, cadences,
+    /// thresholds). The pool kind is fixed for the controller's life; the background loop picks up
+    /// a changed `warmupIntervalMs` on its next turn.
+    pub fn apply_config(&self, cfg: &TeamProxyConfig) {
+        let next = WarmupSettings::from_config(self.provider, cfg);
+        let changed = {
+            let mut cur = self.settings.write().unwrap_or_else(|e| e.into_inner());
+            if **cur == next {
+                false
+            } else {
+                *cur = Arc::new(next);
+                true
+            }
+        };
+        if changed {
+            self.settings_rev.send_modify(|rev| *rev = rev.wrapping_add(1));
+        }
+    }
+
+    /// One operational warning about an account's quota poll / warmup probe, secrets redacted.
+    fn warn_account(&self, account: &str, what: &str, detail: &str) {
+        warn!(
+            "[{}] {account}: {what}: {}",
+            self.provider.display_title(),
+            redact_log_line(detail)
+        );
     }
 
     pub fn record_agy_user_agent(&self, ua: &str) {
@@ -309,7 +402,7 @@ impl WarmupController {
         system: Option<Value>,
         elicits_model_weekly: bool,
     ) {
-        if !self.active_warmup || self.provider != PoolKind::Anthropic {
+        if !self.settings().active_warmup || self.provider != PoolKind::Anthropic {
             return;
         }
         let tpl = ProbeTemplate {
@@ -382,6 +475,7 @@ impl WarmupController {
             seq,
             path: get_quota_cache_path(cfg_path),
             snap,
+            pool_title: self.provider.display_title(),
         })
     }
 
@@ -507,20 +601,23 @@ impl WarmupController {
             while let Some(acct) = controller.account_by_id(account_id) {
                 let token = controller.fresh_credential(acct.id, &acct.credential).await;
                 let ua = controller.latest_agy_user_agent();
-                if let Ok(groups) = fetch_agy_quota_summary(
+                match fetch_agy_quota_summary(
                     &token,
-                    &controller.upstream,
+                    &controller.settings().upstream,
                     ua.as_deref(),
                     acct.project_id.as_deref(),
                 )
                 .await
                 {
-                    controller.am.update_agy_quota(
-                        account_id,
-                        groups,
-                        current_exhausted.as_deref(),
-                    );
-                    controller.save_quota_snapshot_now();
+                    Ok(groups) => {
+                        controller.am.update_agy_quota(
+                            account_id,
+                            groups,
+                            current_exhausted.as_deref(),
+                        );
+                        controller.save_quota_snapshot_now();
+                    }
+                    Err(e) => controller.warn_account(&acct.name, "quota refresh failed", &e.to_string()),
                 }
 
                 let next_exhausted = {
@@ -559,10 +656,11 @@ impl WarmupController {
     /// Trigger a background AGY quota refresh after inference when the account's quota measurement
     /// is missing or older than `agy_usage_active_ms`.
     pub fn maybe_refresh_agy_quota(&self, account_id: u64) {
-        if self.provider != PoolKind::Agy || self.agy_usage_active_ms == 0 {
+        let active_ms = self.settings().agy_usage_active_ms;
+        if self.provider != PoolKind::Agy || active_ms == 0 {
             return;
         }
-        let max_age_ms = self.agy_usage_active_ms.min(i64::MAX as u64) as i64;
+        let max_age_ms = active_ms.min(i64::MAX as u64) as i64;
         let stale = match self.am.agy_quota_at(account_id) {
             Some(at) => now_ms().saturating_sub(at) >= max_age_ms,
             None => true,
@@ -633,14 +731,16 @@ impl WarmupController {
     /// Codex fast lane (`maybeRefreshCodexUsage`): call when a request on `account_id` completes.
     pub fn maybe_refresh_codex_usage(&self, account_id: u64) {
         if self.provider == PoolKind::Codex {
-            self.maybe_refresh_usage(account_id, self.codex_usage_active_ms, |q| q.codex_usage_at);
+            let active_ms = self.settings().codex_usage_active_ms;
+            self.maybe_refresh_usage(account_id, active_ms, |q| q.codex_usage_at);
         }
     }
 
     /// Cursor fast lane (`maybeRefreshCursorUsage`): call when an agent stream on `account_id` completes.
     pub fn maybe_refresh_cursor_usage(&self, account_id: u64) {
         if self.provider == PoolKind::Cursor {
-            self.maybe_refresh_usage(account_id, self.cursor_usage_active_ms, |q| {
+            let active_ms = self.settings().cursor_usage_active_ms;
+            self.maybe_refresh_usage(account_id, active_ms, |q| {
                 q.cursor_usage.as_ref().and_then(|u| u.at)
             });
         }
@@ -653,7 +753,8 @@ impl WarmupController {
             return Err("no credential".to_string());
         }
         let token = self.fresh_credential(acct.id, &acct.credential).await;
-        match fetch_codex_usage(&token, acct.account_id.as_deref(), &self.upstream).await {
+        let upstream = self.settings().upstream.clone();
+        match fetch_codex_usage(&token, acct.account_id.as_deref(), &upstream).await {
             CodexUsagePollResult::Ok(payload) => {
                 if self.am.update_codex_usage(acct.id, &payload) {
                     self.am.mark_account_success(acct.id);
@@ -663,20 +764,25 @@ impl WarmupController {
                 }
             }
             CodexUsagePollResult::AuthError(code) => {
+                self.warn_account(&acct.name, "usage poll refused", &format!("HTTP {code}"));
                 self.watch_codex_auth_failure(acct).await;
                 Err(format!("HTTP {code}"))
             }
-            CodexUsagePollResult::TransientError(err) => Err(err),
+            CodexUsagePollResult::TransientError(err) => {
+                self.warn_account(&acct.name, "usage poll failed", &err);
+                Err(err)
+            }
         }
     }
 
     /// `watchCodexAuthOutcome` + `confirmCodexAuthFailure`: the streak (paced, consumed on
     /// escalation, never grown for an already-parked account) lives in the AccountManager.
     async fn watch_codex_auth_failure(&self, acct: &AcquiredAccount) {
+        let settings = self.settings();
         if !self.am.record_codex_usage_auth_failure(
             acct.id,
-            self.codex_auth_failure_threshold,
-            self.warmup_interval_ms.min(i64::MAX as u64) as i64,
+            settings.codex_auth_failure_threshold,
+            settings.warmup_interval_ms.min(i64::MAX as u64) as i64,
         ) {
             return;
         }
@@ -690,7 +796,7 @@ impl WarmupController {
         let Some(live) = self.account_by_id(acct.id) else {
             return;
         };
-        match fetch_codex_usage(&live.credential, live.account_id.as_deref(), &self.upstream).await {
+        match fetch_codex_usage(&live.credential, live.account_id.as_deref(), &settings.upstream).await {
             CodexUsagePollResult::AuthError(_) => {
                 // Never re-marks an account another path parked meanwhile; respects the
                 // last-available-account circuit breaker.
@@ -709,9 +815,9 @@ impl WarmupController {
         if acct.credential.is_empty() {
             return Err("no credential".to_string());
         }
-        let usage = fetch_cursor_usage(&acct.credential, &self.upstream)
+        let usage = fetch_cursor_usage(&acct.credential, &self.settings().upstream)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| self.poll_failed(acct, e))?;
         if self.am.update_cursor_usage(acct.id, usage) {
             Ok(())
         } else {
@@ -719,33 +825,43 @@ impl WarmupController {
         }
     }
 
+    /// Log a failed quota poll for `acct` (redacted) and hand back its reason.
+    fn poll_failed(&self, acct: &AcquiredAccount, err: impl std::fmt::Display) -> String {
+        let reason = err.to_string();
+        self.warn_account(&acct.name, "quota poll failed", &reason);
+        reason
+    }
+
     async fn refresh_agy_account(&self, acct: &AcquiredAccount, ua: Option<&str>) -> Result<(), String> {
         let token = self.fresh_credential(acct.id, &acct.credential).await;
-        let groups = fetch_agy_quota_summary(&token, &self.upstream, ua, acct.project_id.as_deref())
-            .await
-            .map_err(|e| e.to_string())?;
+        let groups =
+            fetch_agy_quota_summary(&token, &self.settings().upstream, ua, acct.project_id.as_deref())
+                .await
+                .map_err(|e| self.poll_failed(acct, e))?;
         self.am.update_agy_quota(acct.id, groups, None);
         Ok(())
     }
 
     async fn refresh_grok_account(&self, acct: &AcquiredAccount, ver: Option<&str>) -> Result<(), String> {
         let token = self.fresh_credential(acct.id, &acct.credential).await;
-        let user = fetch_grok_user(&token, &self.upstream, ver)
+        let user = fetch_grok_user(&token, &self.settings().upstream, ver)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| self.poll_failed(acct, e))?;
         self.am.update_grok_user_meta(acct.id, &user);
         Ok(())
     }
 
     async fn refresh_gateway_account(&self, acct: &AcquiredAccount) -> Result<(), String> {
+        let settings = self.settings();
         let base = resolve_account_base_url(
             acct.base_url.as_deref(),
             acct.gateway_preset.as_deref(),
-            &self.upstream,
+            &settings.upstream,
         );
-        let credit = fetch_openrouter_key_quota(&acct.credential, &base, self.openrouter_key_url.as_deref())
-            .await
-            .map_err(|e| e.to_string())?;
+        let credit =
+            fetch_openrouter_key_quota(&acct.credential, &base, settings.openrouter_key_url.as_deref())
+                .await
+                .map_err(|e| self.poll_failed(acct, e))?;
         self.am.update_gateway_credit(acct.id, credit);
         Ok(())
     }
@@ -754,9 +870,15 @@ impl WarmupController {
     /// its limit): the measurement a reload takes for it, nothing more. Grok has no quota to
     /// poll and a gateway key is measured only on OpenRouter. Any failure is `false`.
     pub async fn remeasure_account(&self, account_id: u64) -> bool {
+        if self.provider == PoolKind::Anthropic {
+            // A manual `use` is the moment to pay a due refresh: the usage report and the probe
+            // both skip a lapsing token, so measuring with it would always come back empty.
+            let _ = self.am.ensure_token_fresh(account_id, false).await;
+        }
         let Some(acct) = self.account_by_id(account_id) else {
             return false;
         };
+        let settings = self.settings();
         let measured = match self.provider {
             PoolKind::Codex => self.refresh_codex_account(&acct).await.is_ok(),
             PoolKind::Agy => {
@@ -769,11 +891,11 @@ impl WarmupController {
                 is_openrouter_target(
                     acct.gateway_preset.as_deref(),
                     acct.base_url.as_deref(),
-                    &self.upstream,
+                    &settings.upstream,
                 ) && self.refresh_gateway_account(&acct).await.is_ok()
             }
             PoolKind::Anthropic => {
-                self.active_warmup && self.warmup_account(&acct, true, None, false).await.is_ok()
+                settings.active_warmup && self.warmup_account(&acct, true, None, false).await.is_ok()
             }
         };
         if measured {
@@ -788,25 +910,29 @@ impl WarmupController {
     ///
     /// The pass runs on its own task: a caller that hangs up (HTTP client gone, timeout) never
     /// strands it half-way — e.g. inside a token refresh holding that account's refresh lock.
-    /// The task clears the single-flight slot itself when it ends, joined or not.
+    /// The task owns a [`QuotaReloadSlot`] that frees the single-flight slot when the task ends
+    /// in any way — finished, panicked or cancelled — so a failed pass never wedges later reloads.
     pub async fn refresh_quota_all(&self) -> Value {
         let pass = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((_, pass)) = inner.quota_reload.as_ref() {
                 pass.clone()
             } else {
                 inner.quota_reload_seq += 1;
                 let seq = inner.quota_reload_seq;
                 let me = self.clone();
-                let task = tokio::spawn(async move {
-                    let result = me.run_quota_pass().await;
-                    let mut inner = me.inner.lock().unwrap();
-                    if inner.quota_reload.as_ref().is_some_and(|(s, _)| *s == seq) {
-                        inner.quota_reload = None;
-                    }
-                    result
-                });
+                // The task is spawned on the first poll, outside this lock: the slot guard it
+                // owns takes the lock when dropped, which `spawn` itself does on a runtime that
+                // is shutting down.
                 let pass: QuotaReload = async move {
+                    let slot = QuotaReloadSlot {
+                        inner: me.inner.clone(),
+                        seq,
+                    };
+                    let task = tokio::spawn(async move {
+                        let _slot = slot;
+                        me.run_quota_pass().await
+                    });
                     task.await.unwrap_or_else(|e| {
                         json!({ "targets": 0, "measured": 0, "unmeasured": [], "error": e.to_string() })
                     })
@@ -852,7 +978,7 @@ impl WarmupController {
                 // Disabled and parked accounts are not measured: their lookup would only fail.
                 let ver = self
                     .latest_grok_client_version()
-                    .or_else(|| self.grok_fallback_version.clone());
+                    .or_else(|| self.settings().grok_fallback_version.clone());
                 let targets = self.am.list_poll_targets();
                 let outcomes = self
                     .for_each_account(&targets, |acct| {
@@ -872,6 +998,7 @@ impl WarmupController {
             PoolKind::Gateway => {
                 // Only OpenRouter keys have a key-quota endpoint; another gateway's key is never
                 // sent to it (the test override only redirects the URL).
+                let upstream = self.settings().upstream.clone();
                 let targets: Vec<_> = self
                     .am
                     .list_poll_targets()
@@ -880,7 +1007,7 @@ impl WarmupController {
                         is_openrouter_target(
                             a.gateway_preset.as_deref(),
                             a.base_url.as_deref(),
-                            &self.upstream,
+                            &upstream,
                         )
                     })
                     .collect();
@@ -957,7 +1084,8 @@ impl WarmupController {
 
     /// The model a Fable-window (7d_*) probe sends for this OAuth account: `Some(None)` = the
     /// template as committed (it already elicits the window), `Some(Some(m))` = the template with
-    /// only the model swapped to `modelWeeklyProbeModel`, `None` = no such probe.
+    /// only the model swapped to `modelWeeklyProbeModel`, `None` = no such probe. A swap model
+    /// this account was refused (entitlement 404, still marked) is not sent again.
     fn model_weekly_model(&self, account_id: u64) -> Option<Option<String>> {
         if !self.has_probe_template() {
             return None;
@@ -968,14 +1096,21 @@ impl WarmupController {
         {
             return Some(None);
         }
-        self.model_weekly_probe_model.clone().map(Some)
+        self.settings()
+            .model_weekly_probe_model
+            .clone()
+            .filter(|m| !self.am.is_model_unsupported(account_id, m))
+            .map(Some)
     }
 
     /// Forced Anthropic fleet re-measure (R): revive lapsed tokens first (an explicit user action
     /// is the moment to pay that refresh), then measure each account by its usage report, else a
     /// Fable-shaped probe falling back to the committed template, else the template.
     async fn refresh_anthropic_quota_all(&self) -> Value {
-        if !self.active_warmup || (!self.has_probe_template() && self.anthropic_usage_url.is_none()) {
+        let settings = self.settings();
+        if !settings.active_warmup
+            || (!self.has_probe_template() && settings.anthropic_usage_url.is_none())
+        {
             return json!({
                 "unavailable": true,
                 "targets": 0,
@@ -1057,7 +1192,8 @@ impl WarmupController {
     /// is skipped), honours the per-account 429/403 back-off and the scopeless-credential mark,
     /// and asks at most once a minute unless `force`.
     async fn refresh_anthropic_usage(&self, acct: &AcquiredAccount, force: bool) -> Result<(), String> {
-        let Some(url) = self.anthropic_usage_url.as_deref() else {
+        let settings = self.settings();
+        let Some(url) = settings.anthropic_usage_url.as_deref() else {
             return Err("no usage report for this upstream".to_string());
         };
         if acct.account_type != "oauth" {
@@ -1099,7 +1235,8 @@ impl WarmupController {
             .insert(acct.id, now);
         match fetch_anthropic_usage(&acct.credential, url).await {
             AnthropicUsageOutcome::Ok(val) => {
-                let parsed = parse_anthropic_usage_headers(&val, now_ms()).map_err(|e| e.to_string())?;
+                let parsed =
+                    parse_anthropic_usage_headers(&val, now_ms()).map_err(|e| self.poll_failed(acct, e))?;
                 let mut headers = parsed.headers;
                 // Carry the account's current per-response verdict: a usage report states none.
                 if let Some(status) = self
@@ -1111,9 +1248,9 @@ impl WarmupController {
                     headers.insert("anthropic-ratelimit-unified-status", status);
                 }
                 // Only an explicit `five_hour: null` states "no 5-hour window" (Ultra); an idle
-                // window without a reset says nothing about it.
+                // window without a reset says nothing about it. A poll is not a served request.
                 self.am
-                    .update_quota(acct.id, &headers, parsed.no_five_hour.then_some(200));
+                    .update_quota_observed(acct.id, &headers, parsed.no_five_hour.then_some(200));
                 let mut inner = self.inner.lock().unwrap();
                 inner.anthropic_usage_backoff.remove(&acct.id);
                 inner.anthropic_usage_scopeless.remove(&acct.id);
@@ -1143,6 +1280,7 @@ impl WarmupController {
             }
             AnthropicUsageOutcome::Error(e) => Err(e),
         }
+        .inspect_err(|reason| self.warn_account(&acct.name, "usage report failed", reason))
     }
 
     /// Measure one Anthropic account (`warmupAccount`): the usage report first (unless `again`),
@@ -1188,7 +1326,7 @@ impl WarmupController {
             let body = build_probe_body(&base, &model, swap_model.is_some() && acct.account_type == "oauth");
             let client = build_http_client(Some(PROBE_TIMEOUT), false).map_err(|e| e.to_string())?;
             let mut req = client
-                .post(format!("{}/v1/messages", self.upstream.trim_end_matches('/')))
+                .post(format!("{}/v1/messages", self.settings().upstream.trim_end_matches('/')))
                 .header("content-type", "application/json")
                 .header("anthropic-version", &base.version)
                 .json(&body);
@@ -1200,7 +1338,11 @@ impl WarmupController {
             } else {
                 req.header("x-api-key", &acct.credential)
             };
-            let resp = req.send().await.map_err(|e| format!("probe failed: {e}"))?;
+            let resp = req.send().await.map_err(|e| {
+                let reason = format!("probe failed: {}", e.without_url());
+                self.warn_account(&acct.name, "warmup probe failed", &reason);
+                reason
+            })?;
             let status = resp.status().as_u16();
             let mut rl = http::HeaderMap::new();
             for (k, v) in resp.headers() {
@@ -1223,7 +1365,8 @@ impl WarmupController {
                     .and_then(|v| v.to_str().ok())
                     == Some("rejected");
             if (ok || exhausted_429) && !rl.is_empty() {
-                self.am.update_quota(acct.id, &rl, Some(status));
+                // A probe measures the account; it is not a request the pool served.
+                self.am.update_quota_observed(acct.id, &rl, Some(status));
                 // A Fable-shaped probe rejected for that model's window alone (5h/7d under the
                 // threshold) is not the account's exhaustion: don't leave the per-response
                 // `rejected` that parks the whole account until its next response.
@@ -1254,6 +1397,7 @@ impl WarmupController {
                     continue;
                 }
             }
+            self.warn_account(&acct.name, &format!("warmup probe ({model}) refused"), &why);
             return Err(why);
         }
     }
@@ -1266,11 +1410,12 @@ impl WarmupController {
                 let _ = self.refresh_quota_all().await;
             }
             PoolKind::Anthropic => {
-                if self.anthropic_usage_url.is_none() {
+                let settings = self.settings();
+                if settings.anthropic_usage_url.is_none() {
                     return;
                 }
                 let now = now_ms();
-                let stale_ms = self.warmup_interval_ms.max(60_000).min(i64::MAX as u64) as i64;
+                let stale_ms = settings.warmup_interval_ms.max(60_000).min(i64::MAX as u64) as i64;
                 let views = self.account_views();
                 // Background polling reads only the usage report: no inference tokens are spent
                 // and no token is refreshed (a lapsed one is skipped until a real refresh).
@@ -1310,17 +1455,14 @@ impl WarmupController {
         auto_poll_quotas: bool,
         mut shut_rx: watch::Receiver<bool>,
     ) -> tokio::task::JoinHandle<()> {
-        let warmup_ms = self.warmup_interval_ms;
+        let mut settings_rx = self.settings_rev.subscribe();
         tokio::spawn(async move {
             let mut snap_tick = tokio::time::interval(Duration::from_secs(60));
             let mut sweep_tick = tokio::time::interval(Duration::from_millis(
                 token_refresh_interval_ms.max(60_000),
             ));
-            let mut warmup_tick = if warmup_ms > 0 {
-                Some(tokio::time::interval(Duration::from_millis(warmup_ms.max(10_000))))
-            } else {
-                None
-            };
+            let mut warmup_ms = self.settings().warmup_interval_ms;
+            let mut warmup_tick = warmup_ticker(warmup_ms);
             // Skip immediate first tick
             snap_tick.tick().await;
             sweep_tick.tick().await;
@@ -1330,28 +1472,44 @@ impl WarmupController {
 
             // One-shot startup quota refresh after a brief settle delay so dashboards show live
             // values right after boot without waiting for the first user request — also when the
-            // periodic poll is off (`warmupIntervalMs: 0` turns off only the cadence).
-            if auto_poll_quotas {
+            // periodic poll is off (`warmupIntervalMs: 0` turns off only the cadence). Joined on
+            // shutdown: skipped if shutdown comes during the settle delay, else finished (a token
+            // refresh is never cut half-way) before the final snapshot.
+            let mut startup = auto_poll_quotas.then(|| {
                 let startup_self = self.clone();
                 let mut startup_shut = shut_rx.clone();
                 tokio::spawn(async move {
                     tokio::select! {
                         _ = startup_shut.changed() => {}
-                        _ = tokio::time::sleep(Duration::from_millis(1500)) => {
+                        _ = tokio::time::sleep(STARTUP_SETTLE) => {
                             // Renew tokens that lapsed while the server was down first, so they
                             // are persisted right after boot and the quota pass uses them.
                             startup_self.am.refresh_lapsed_tokens().await;
                             startup_self.refresh_stale_quotas().await;
                         }
                     }
-                });
-            }
+                })
+            });
 
             loop {
                 tokio::select! {
                     _ = shut_rx.changed() => {
+                        if let Some(task) = startup.take() {
+                            let _ = task.await;
+                        }
                         self.flush_quota_snapshot().await;
                         break;
+                    }
+                    Ok(()) = settings_rx.changed() => {
+                        // A reload changed the cadence: restart the poll clock on the new one.
+                        let next_ms = self.settings().warmup_interval_ms;
+                        if next_ms != warmup_ms {
+                            warmup_ms = next_ms;
+                            warmup_tick = warmup_ticker(warmup_ms);
+                            if let Some(ref mut wt) = warmup_tick {
+                                wt.tick().await;
+                            }
+                        }
                     }
                     _ = snap_tick.tick() => {
                         self.am.sweep_expired();
@@ -1376,6 +1534,14 @@ impl WarmupController {
             }
         })
     }
+}
+
+/// Settle delay before the one-shot startup quota refresh.
+const STARTUP_SETTLE: Duration = Duration::from_millis(1500);
+
+/// The periodic quota-poll clock for `warmupIntervalMs` (`0` = no cadence; floor 10 s).
+fn warmup_ticker(warmup_ms: u64) -> Option<tokio::time::Interval> {
+    (warmup_ms > 0).then(|| tokio::time::interval(Duration::from_millis(warmup_ms.max(10_000))))
 }
 
 #[cfg(test)]
@@ -1574,18 +1740,18 @@ mod tests {
     #[test]
     fn usage_report_is_never_derived_for_a_custom_upstream() {
         let cfg = config(PoolKind::Anthropic, "http://127.0.0.1:9", vec![]);
-        assert_eq!(controller(&cfg).anthropic_usage_url, None);
+        assert_eq!(controller(&cfg).settings().anthropic_usage_url, None);
         let real = config(PoolKind::Anthropic, "https://api.anthropic.com", vec![]);
         assert_eq!(
-            controller(&real).anthropic_usage_url.as_deref(),
+            controller(&real).settings().anthropic_usage_url.as_deref(),
             Some("https://api.anthropic.com/api/oauth/usage")
         );
         let mut off = real.clone();
         off.extra.insert("oauthUsageUrl".to_string(), json!(false));
-        assert_eq!(controller(&off).anthropic_usage_url, None);
+        assert_eq!(controller(&off).settings().anthropic_usage_url, None);
         let mut no_warmup = real.clone();
         no_warmup.active_warmup = Some(false);
-        assert_eq!(controller(&no_warmup).anthropic_usage_url, None);
+        assert_eq!(controller(&no_warmup).settings().anthropic_usage_url, None);
     }
 
     #[tokio::test]
@@ -1980,5 +2146,232 @@ mod tests {
         t.system = Some(json!("custom"));
         assert_eq!(build_probe_body(&t, "x", false)["system"], json!("custom"));
         assert_eq!(build_probe_body(&t, "x", false)["model"], json!("x"));
+    }
+
+    fn codex_usage_body() -> String {
+        json!({ "rate_limit": { "primary_window": {
+            "window_minutes": 300, "used_percent": 10.0, "reset_after_seconds": 3600 } } })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn apply_config_swaps_in_reloaded_settings() {
+        let old = mock(|_| reply(200, &codex_usage_body())).await;
+        let new = mock(|_| reply(200, &codex_usage_body())).await;
+        let cfg = config(PoolKind::Codex, &old.url("/backend-api/codex"), vec![oauth("c", PoolKind::Codex)]);
+        let w = controller(&cfg);
+        let rev = *w.settings_rev.borrow();
+
+        // An unchanged config is not a change (the background loop is not woken).
+        w.apply_config(&cfg);
+        assert_eq!(*w.settings_rev.borrow(), rev);
+
+        let mut reloaded = cfg.clone();
+        reloaded.upstream = Some(new.url("/backend-api/codex"));
+        reloaded.warmup_interval_ms = Some(120_000);
+        reloaded.codex_auth_failure_threshold = Some(7);
+        w.apply_config(&reloaded);
+        assert_ne!(*w.settings_rev.borrow(), rev, "a change wakes the background loop");
+        let s = w.settings();
+        assert_eq!(s.warmup_interval_ms, 120_000);
+        assert_eq!(s.codex_auth_failure_threshold, 7);
+
+        let res = w.refresh_quota_all().await;
+        assert_eq!(res["measured"], 1, "{res}");
+        assert_eq!(old.hits("/backend-api/wham/usage"), 0, "the old upstream is not polled");
+        assert_eq!(new.hits("/backend-api/wham/usage"), 1);
+
+        // Anthropic: the usage-report URL follows the reload too (and turns off with warmup).
+        let mut a = config(PoolKind::Anthropic, "https://api.anthropic.com", vec![]);
+        let wa = controller(&a);
+        assert!(wa.settings().anthropic_usage_url.is_some());
+        a.active_warmup = Some(false);
+        wa.apply_config(&a);
+        assert_eq!(wa.settings().anthropic_usage_url, None);
+        assert!(!wa.settings().active_warmup);
+    }
+
+    #[tokio::test]
+    async fn reload_slot_guard_frees_the_slot_on_panic_and_cancel_but_not_a_newer_pass() {
+        let w = controller(&config(PoolKind::Codex, "http://127.0.0.1:9", vec![]));
+        let occupy = |seq: u64| {
+            let pass: QuotaReload = async { json!({}) }.boxed().shared();
+            let mut inner = w.inner.lock().unwrap();
+            inner.quota_reload_seq = seq;
+            inner.quota_reload = Some((seq, pass));
+        };
+        let slot_seq = || w.inner.lock().unwrap().quota_reload.as_ref().map(|(s, _)| *s);
+
+        // A pass that panics.
+        occupy(1);
+        let guard = QuotaReloadSlot { inner: w.inner.clone(), seq: 1 };
+        let panicked = tokio::spawn(async move {
+            let _slot = guard;
+            panic!("quota pass blew up");
+        })
+        .await;
+        assert!(panicked.unwrap_err().is_panic());
+        assert_eq!(slot_seq(), None, "a panicked pass must not wedge the slot");
+
+        // A pass whose task is cancelled mid-way.
+        occupy(2);
+        let guard = QuotaReloadSlot { inner: w.inner.clone(), seq: 2 };
+        let task = tokio::spawn(async move {
+            let _slot = guard;
+            std::future::pending::<()>().await;
+        });
+        tokio::task::yield_now().await;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(slot_seq(), None, "a cancelled pass must not wedge the slot");
+
+        // A stale guard leaves a newer pass's slot alone.
+        occupy(4);
+        drop(QuotaReloadSlot { inner: w.inner.clone(), seq: 3 });
+        assert_eq!(slot_seq(), Some(4));
+    }
+
+    #[tokio::test]
+    async fn reload_after_a_finished_pass_starts_a_fresh_one() {
+        let up = mock(|_| reply(200, &codex_usage_body())).await;
+        let cfg = config(PoolKind::Codex, &up.url("/backend-api/codex"), vec![oauth("c", PoolKind::Codex)]);
+        let w = controller(&cfg);
+        assert_eq!(w.refresh_quota_all().await["measured"], 1);
+        assert!(w.inner.lock().unwrap().quota_reload.is_none(), "slot freed when the pass ends");
+        assert_eq!(w.refresh_quota_all().await["measured"], 1);
+        assert_eq!(up.hits("/backend-api/wham/usage"), 2);
+    }
+
+    #[tokio::test]
+    async fn manual_remeasure_refreshes_a_lapsing_anthropic_token_first() {
+        let usage = json!({ "seven_day": { "utilization": 10.0, "resets_at": iso_in(86_400_000) } }).to_string();
+        let up = mock(move |req| {
+            if req.target.starts_with("/oauth/token") {
+                reply(
+                    200,
+                    &json!({ "access_token": "tok-new", "refresh_token": "rt-new", "expires_in": 28_800 })
+                        .to_string(),
+                )
+            } else {
+                reply(200, &usage)
+            }
+        })
+        .await;
+        let mut acct = oauth("a", PoolKind::Anthropic);
+        acct.expires_at = Some(now_ms() + 60_000); // inside the 5-minute skew: measuring would skip it
+        let mut cfg = config(PoolKind::Anthropic, "http://127.0.0.1:9", vec![acct]);
+        cfg.anthropic_usage_url = Some(up.url("/api/oauth/usage"));
+        cfg.anthropic_token_url = Some(up.url("/oauth/token"));
+        let w = controller(&cfg);
+        assert!(w.remeasure_account(id_of(&w, "a")).await);
+        let seen = up.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(seen[0].target.starts_with("/oauth/token"), "{seen:?}");
+        assert_eq!(seen[1].header("authorization"), Some("Bearer tok-new"));
+    }
+
+    #[test]
+    fn fable_swap_skips_a_model_this_account_was_refused() {
+        let cfg = config(
+            PoolKind::Anthropic,
+            "http://127.0.0.1:9",
+            vec![oauth("a", PoolKind::Anthropic), oauth("b", PoolKind::Anthropic)],
+        );
+        let w = controller(&cfg);
+        w.commit_probe_template("claude-plain", "2023-06-01", None, None, false);
+        let (a, b) = (id_of(&w, "a"), id_of(&w, "b"));
+        w.am
+            .mark_model_unsupported(a, DEFAULT_MODEL_WEEKLY_PROBE_MODEL, ANTHROPIC_MODEL_NOT_FOUND_TTL_MS);
+        assert_eq!(w.model_weekly_model(a), None, "a refused swap model is not probed again");
+        assert_eq!(
+            w.model_weekly_model(b),
+            Some(Some(DEFAULT_MODEL_WEEKLY_PROBE_MODEL.to_string()))
+        );
+    }
+
+    #[tokio::test]
+    async fn background_usage_poll_and_probe_do_not_count_as_served_requests() {
+        let usage = json!({ "seven_day": { "utilization": 10.0, "resets_at": iso_in(86_400_000) } }).to_string();
+        let up = mock(move |req| {
+            if req.target.starts_with("/api/oauth/usage") {
+                reply(200, &usage)
+            } else {
+                Reply {
+                    status: 200,
+                    headers: vec![("anthropic-ratelimit-unified-5h-utilization", "0.2".to_string())],
+                    body: "{}".to_string(),
+                    delay_ms: 0,
+                }
+            }
+        })
+        .await;
+        let mut key = oauth("k", PoolKind::Anthropic);
+        key.account_type = "apikey".to_string();
+        key.access_token = None;
+        key.refresh_token = None;
+        key.api_key = Some("sk-k".to_string());
+        let mut cfg = config(PoolKind::Anthropic, &up.url(""), vec![oauth("o", PoolKind::Anthropic), key]);
+        cfg.anthropic_usage_url = Some(up.url("/api/oauth/usage"));
+        let w = controller(&cfg);
+        w.commit_probe_template("claude-plain", "2023-06-01", None, None, false);
+        // OAuth account: usage report; API-key account: warmup probe.
+        let res = w.refresh_quota_all().await;
+        assert_eq!(res["measured"], 2, "{res}");
+        assert!(up.hits("/api/oauth/usage") >= 1 && up.hits("/v1/messages") >= 1);
+        let st = w.am.get_status(true);
+        for i in 0..2 {
+            let acct = &st["accounts"][i];
+            assert_eq!(acct["usage"]["totalRequests"], json!(0), "{acct}");
+            assert!(acct["usage"]["lastUsed"].is_null(), "{acct}");
+            assert!(acct["quota"]["updatedAt"].is_i64(), "the measurement still landed: {acct}");
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_refresh_is_joined_on_shutdown_not_left_running() {
+        let up = mock(|_| Reply {
+            status: 200,
+            headers: Vec::new(),
+            body: codex_usage_body(),
+            delay_ms: 1_000,
+        })
+        .await;
+        let mut cfg = config(PoolKind::Codex, &up.url("/backend-api/codex"), vec![oauth("c", PoolKind::Codex)]);
+        cfg.warmup_interval_ms = Some(0);
+        let w = controller(&cfg);
+        let id = id_of(&w, "c");
+        let (shut_tx, shut_rx) = watch::channel(false);
+        let handle = w.clone().spawn_background(3_600_000, true, shut_rx);
+        // Past the settle delay: the startup poll is in flight (the mock answers after 1 s).
+        tokio::time::sleep(STARTUP_SETTLE + Duration::from_millis(300)).await;
+        assert_eq!(up.hits("/backend-api/wham/usage"), 1);
+        let _ = shut_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("background loop stops on shutdown")
+            .unwrap();
+        // The loop ended only after the startup work did: its measurement is already in.
+        assert!(
+            w.am.account_quota(id).and_then(|q| q.codex_usage_at).is_some(),
+            "startup refresh outlived the background loop"
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_during_the_startup_settle_skips_the_startup_refresh() {
+        let up = mock(|_| reply(200, &codex_usage_body())).await;
+        let mut cfg = config(PoolKind::Codex, &up.url("/backend-api/codex"), vec![oauth("c", PoolKind::Codex)]);
+        cfg.warmup_interval_ms = Some(0);
+        let w = controller(&cfg);
+        let (shut_tx, shut_rx) = watch::channel(false);
+        let handle = w.clone().spawn_background(3_600_000, true, shut_rx);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = shut_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("shutdown is not held up by the settle delay")
+            .unwrap();
+        tokio::time::sleep(STARTUP_SETTLE + Duration::from_millis(300)).await;
+        assert_eq!(up.hits("/backend-api/wham/usage"), 0, "no startup poll after shutdown");
     }
 }

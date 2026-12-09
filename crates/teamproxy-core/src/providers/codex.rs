@@ -1,7 +1,7 @@
 //! Codex (ChatGPT OAuth) credentials import, token refresh/revoke, `/wham/usage`,
 //! native 429 body, and CLI proxy argument builder.
 
-use crate::config::{now_ms, TeamProxyConfig};
+use crate::config::{now_ms, redact_log_line, TeamProxyConfig};
 use crate::providers::{
     decode_jwt_payload, jwt_exp_ms, oauth_response_expires_at, RefreshError, RefreshedTokens,
 };
@@ -64,24 +64,56 @@ struct CodexClaims {
 fn codex_claims(id_token: Option<&str>, access_token: &str) -> CodexClaims {
     let id_claims = id_token.map(decode_jwt_payload).unwrap_or_default();
     let access_claims = decode_jwt_payload(access_token);
-    let auth_claims = [&id_claims, &access_claims]
-        .into_iter()
-        .find_map(|claims| claims.get(OPENAI_AUTH_CLAIM).and_then(Value::as_object));
+    // Each auth field is taken from the first token that actually carries it: an id_token whose
+    // auth claim has a plan but no account id must not hide the access token's account id.
+    let auth_field = |field: &str| {
+        [&id_claims, &access_claims].into_iter().find_map(|claims| {
+            claims
+                .get(OPENAI_AUTH_CLAIM)
+                .and_then(Value::as_object)
+                .and_then(|m| non_empty_str(m.get(field)))
+                .map(str::to_string)
+        })
+    };
     let profile_claims = access_claims
         .get(OPENAI_PROFILE_CLAIM)
         .and_then(Value::as_object);
     CodexClaims {
-        account_id: auth_claims
-            .and_then(|m| non_empty_str(m.get("chatgpt_account_id")))
-            .map(str::to_string),
+        account_id: auth_field("chatgpt_account_id"),
         email: non_empty_str(id_claims.get("email"))
             .or_else(|| profile_claims.and_then(|m| non_empty_str(m.get("email"))))
             .map(str::to_string),
-        plan_type: auth_claims
-            .and_then(|m| non_empty_str(m.get("chatgpt_plan_type")))
-            .map(str::to_string),
+        plan_type: auth_field("chatgpt_plan_type"),
         expires_at: jwt_exp_ms(&access_claims),
     }
+}
+
+/// OAuth error codes meaning the refresh token itself is dead (re-login needed), whether the
+/// server sends them as `{"error":"<code>"}` or `{"error":{"code":"<code>",…}}`.
+const CODEX_TERMINAL_REFRESH_CODES: &[&str] = &[
+    "invalid_grant",
+    "refresh_token_expired",
+    "refresh_token_reused",
+    "refresh_token_invalidated",
+];
+
+/// The OAuth error code of a failed refresh body: `error` as a string, else `error.code`.
+fn codex_refresh_error_code(body: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(body).ok()?;
+    let error = v.get("error")?;
+    error
+        .as_str()
+        .or_else(|| error.get("code").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(str::to_string)
+}
+
+/// A failed refresh is terminal on `401`, or on `400` carrying a dead-token code
+/// ([`CODEX_TERMINAL_REFRESH_CODES`]) in either error shape.
+fn codex_refresh_is_terminal(status: u16, code: Option<&str>) -> bool {
+    status == 401
+        || (status == 400 && code.is_some_and(|c| CODEX_TERMINAL_REFRESH_CODES.contains(&c)))
 }
 
 pub fn parse_codex_credentials_json(raw: &Value) -> Result<CodexCredentials> {
@@ -150,14 +182,15 @@ pub async fn refresh_codex_access_token(
     let status = resp.status().as_u16();
     let text = resp.text().await.unwrap_or_default();
     if !(200..300).contains(&status) {
-        let mut terminal = status == 401;
-        if status == 400 {
-            if let Ok(v) = serde_json::from_str::<Value>(&text) {
-                terminal = v.get("error").and_then(|e| e.as_str()) == Some("invalid_grant");
-            }
-        }
+        let code = codex_refresh_error_code(&text);
+        let terminal = codex_refresh_is_terminal(status, code.as_deref());
+        // Only the server's error code is quoted (never the body), and it is redacted anyway.
+        let detail = code
+            .as_deref()
+            .map(|c| format!(" {}", redact_log_line(c)))
+            .unwrap_or_default();
         return Err(RefreshError {
-            message: format!("Codex token refresh failed ({status})"),
+            message: format!("Codex token refresh failed ({status}{detail})"),
             terminal_authentication: terminal,
             invalid_client: false,
             status: Some(status),
@@ -658,6 +691,68 @@ mod tests {
         assert_eq!(t.email.as_deref(), Some("a@example.com"));
         assert_eq!(t.refresh_token.as_deref(), Some("rt"));
         assert!(t.expires_at.unwrap() >= before + 3_600_000);
+    }
+
+    #[test]
+    fn account_id_and_plan_are_found_independently_across_both_tokens() {
+        // The id_token's auth claim holds only the plan; the access token holds only the account.
+        let id_token = fake_jwt(&json!({
+            OPENAI_AUTH_CLAIM: { "chatgpt_plan_type": "plus", "chatgpt_account_id": "" },
+            "email": "i@example.com",
+        }));
+        let access = fake_jwt(&json!({
+            OPENAI_AUTH_CLAIM: { "chatgpt_account_id": "acct-from-access" },
+        }));
+        let c = codex_claims(Some(&id_token), &access);
+        assert_eq!(c.account_id.as_deref(), Some("acct-from-access"));
+        assert_eq!(c.plan_type.as_deref(), Some("plus"));
+        assert_eq!(c.email.as_deref(), Some("i@example.com"));
+
+        // And the other way round: account in the id_token, plan only in the access token.
+        let id_token = fake_jwt(&json!({ OPENAI_AUTH_CLAIM: { "chatgpt_account_id": "acct-id" } }));
+        let access = fake_jwt(&json!({ OPENAI_AUTH_CLAIM: { "chatgpt_plan_type": "pro" } }));
+        let c = codex_claims(Some(&id_token), &access);
+        assert_eq!(c.account_id.as_deref(), Some("acct-id"));
+        assert_eq!(c.plan_type.as_deref(), Some("pro"));
+
+        // When both carry a value the id_token wins, as before.
+        let id_token = fake_jwt(&json!({ OPENAI_AUTH_CLAIM: { "chatgpt_account_id": "a1", "chatgpt_plan_type": "team" } }));
+        let access = fake_jwt(&json!({ OPENAI_AUTH_CLAIM: { "chatgpt_account_id": "a2", "chatgpt_plan_type": "free" } }));
+        let c = codex_claims(Some(&id_token), &access);
+        assert_eq!(c.account_id.as_deref(), Some("a1"));
+        assert_eq!(c.plan_type.as_deref(), Some("team"));
+    }
+
+    #[tokio::test]
+    async fn refresh_failure_classifies_string_and_object_error_codes() {
+        let cases: [(u16, &str, bool); 10] = [
+            (400, r#"{"error":"invalid_grant"}"#, true),
+            (400, r#"{"error":{"code":"refresh_token_reused","message":"Your refresh token has already been used"}}"#, true),
+            (400, r#"{"error":{"code":"refresh_token_expired"}}"#, true),
+            (400, r#"{"error":{"code":"refresh_token_invalidated","type":"invalid_request_error"}}"#, true),
+            (401, r#"{"error":{"code":"refresh_token_reused"}}"#, true),
+            (401, "not json", true),
+            (400, r#"{"error":{"code":"invalid_request"}}"#, false),
+            (400, r#"{"error":"invalid_request"}"#, false),
+            (400, "<html>bad gateway</html>", false),
+            (500, r#"{"error":{"code":"refresh_token_reused"}}"#, false),
+        ];
+        for (status, body, terminal) in cases {
+            let body = body.to_string();
+            let mock = spawn_mock(move |_| MockResponse::json(status, body.clone())).await;
+            let err = refresh_codex_access_token("rt-secret-value", Some(&mock.url("/oauth/token")))
+                .await
+                .unwrap_err();
+            assert_eq!(err.terminal_authentication, terminal, "{status} -> {}", err.message);
+            assert_eq!(err.status, Some(status));
+            assert!(err.message.starts_with(&format!("Codex token refresh failed ({status}")));
+            assert!(!err.message.contains("rt-secret-value"), "{}", err.message);
+        }
+        assert_eq!(
+            codex_refresh_error_code(r#"{"error":{"code":"refresh_token_reused"}}"#).as_deref(),
+            Some("refresh_token_reused")
+        );
+        assert_eq!(codex_refresh_error_code(r#"{"error":{"message":"x"}}"#), None);
     }
 
     #[test]
