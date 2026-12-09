@@ -1,0 +1,9 @@
+Lane: teamproxy-polish-cli-plat-gui
+Coord: t147r
+Worked-on: hyeongsu-wsl claude-opus-5-5/high
+Audit: 1 pass 높음 0 중간 6 낮음 38
+Merged-by: mini-m6-4
+Verified-on: mini-m6-2 (추측)
+Bounced: 0
+PR: #98
+Landed: 2026-12-09T23:43:52Z
