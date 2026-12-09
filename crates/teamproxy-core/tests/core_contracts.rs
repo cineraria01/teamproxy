@@ -11,12 +11,14 @@ use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use teamproxy_core::account_manager::{AccountManager, AccountStatus};
+use teamproxy_core::account_manager::{threshold_consistent_pct, AccountManager, AccountStatus};
 use teamproxy_core::codex_reset_credits::{CodexResetCreditsConfig, ResetCreditOutcome};
 use teamproxy_core::config::{
     now_ms, parse_json_text, AccountConfig, PoolKind, TeamProxyConfig,
 };
-use teamproxy_core::providers::agy::resolve_agy_oauth_client;
+use teamproxy_core::providers::agy::{
+    resolve_agy_oauth_client, AgyGroupQuota, AgyGroups, AgyWindow,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -461,4 +463,254 @@ async fn agy_oauth_binary_scan_and_token_probe_without_hardcoded_secret() {
     assert_eq!(resolved.client_secret, good_secret);
     assert_eq!(resolved.source, "probe");
     server_task.abort();
+}
+
+fn make_agy_groups_opt(
+    gemini_5h: Option<f64>,
+    gemini_5h_reset: Option<i64>,
+    gemini_weekly: Option<f64>,
+    gemini_weekly_reset: Option<i64>,
+) -> AgyGroups {
+    AgyGroups {
+        gemini: AgyGroupQuota {
+            five_hour: AgyWindow {
+                utilization: gemini_5h,
+                reset: gemini_5h_reset,
+            },
+            weekly: AgyWindow {
+                utilization: gemini_weekly,
+                reset: gemini_weekly_reset,
+            },
+            blocked_until: None,
+            blocked_reason: None,
+        },
+        third_party: AgyGroupQuota {
+            five_hour: AgyWindow {
+                utilization: Some(0.10),
+                reset: gemini_5h_reset,
+            },
+            weekly: AgyWindow {
+                utilization: Some(0.10),
+                reset: gemini_weekly_reset,
+            },
+            blocked_until: None,
+            blocked_reason: None,
+        },
+    }
+}
+
+#[test]
+fn threshold_consistent_pct_respects_threshold_boundary() {
+    assert_eq!(threshold_consistent_pct(0.9882, 0.99), 98);
+    assert_eq!(threshold_consistent_pct(0.9903, 0.99), 99);
+    assert_eq!(threshold_consistent_pct(0.30, 0.99), 30);
+    assert_eq!(threshold_consistent_pct(0.508, 0.99), 51);
+    assert_eq!(threshold_consistent_pct(0.0, 0.99), 0);
+    assert_eq!(threshold_consistent_pct(1.0, 0.99), 100);
+    assert_eq!(threshold_consistent_pct(-0.25, 0.99), 0);
+    assert_eq!(threshold_consistent_pct(1.25, 0.99), 100);
+    assert_eq!(threshold_consistent_pct(0.985, 0.99), 98);
+    assert_eq!(threshold_consistent_pct(0.99, 0.99), 99);
+    assert_eq!(threshold_consistent_pct(0.985, 0.986), 98);
+    assert_eq!(threshold_consistent_pct(0.986, 0.986), 99);
+}
+
+#[test]
+fn agy_near_limit_capacity_429_blocks_until_reset_switches_and_auto_releases_on_recovery() {
+    let mut cfg = TeamProxyConfig::create_default(PoolKind::Agy);
+    cfg.accounts = vec![
+        make_account("agy-1", "agy", "tok1"),
+        make_account("agy-2", "agy", "tok2"),
+    ];
+    let am = AccountManager::from_config(&cfg);
+    let accts = am.list_all_accounts();
+    let id1 = accts[0].id;
+    let id2 = accts[1].id;
+    let reset_5h = now_ms() + 3_600_000;
+    let reset_7d = now_ms() + 86_400_000;
+
+    assert!(am.agy_quota_at(id1).is_none());
+    am.update_agy_quota(
+        id1,
+        make_agy_groups_opt(Some(0.9882), Some(reset_5h), Some(0.20), Some(reset_7d)),
+        None,
+    );
+    am.update_agy_quota(
+        id2,
+        make_agy_groups_opt(Some(0.10), Some(reset_5h), Some(0.10), Some(reset_7d)),
+        None,
+    );
+    assert!(am.agy_quota_at(id1).is_some());
+    assert!(am.agy_group_near_limit(id1, "gemini"));
+    assert!(!am.agy_group_near_limit(id2, "gemini"));
+
+    // Capacity 429 near limit: block_agy_group_until_reset(..., false) followed by block_agy_group.
+    assert!(am.block_agy_group_until_reset(id1, "gemini", false));
+    am.block_agy_group(id1, "gemini", 5_000);
+
+    let st1 = am.get_status(true);
+    assert_eq!(st1["accounts"][0]["usable"], false);
+    assert_eq!(st1["accounts"][0]["quota"]["agyGroups"]["gemini"]["blockedUntil"], reset_5h);
+    assert_eq!(st1["accounts"][0]["quota"]["agyGroups"]["gemini"]["blockedReason"], "near");
+    assert_eq!(st1["currentAccount"], "agy-2");
+    assert_eq!(st1["usableCount"], 1);
+
+    // Still near limit (0.985 >= 0.99 - 0.01): stays blocked.
+    am.update_agy_quota(
+        id1,
+        make_agy_groups_opt(Some(0.985), Some(reset_5h), Some(0.20), Some(reset_7d)),
+        None,
+    );
+    let st2 = am.get_status(true);
+    assert_eq!(st2["accounts"][0]["usable"], false);
+    assert_eq!(st2["accounts"][0]["quota"]["agyGroups"]["gemini"]["blockedReason"], "near");
+
+    // Recovers below 0.98 (0.975): auto-releases the "near" block.
+    am.update_agy_quota(
+        id1,
+        make_agy_groups_opt(Some(0.975), Some(reset_5h), Some(0.20), Some(reset_7d)),
+        None,
+    );
+    let st3 = am.get_status(true);
+    assert_eq!(st3["accounts"][0]["usable"], true);
+    assert!(st3["accounts"][0]["quota"]["agyGroups"]["gemini"]["blockedUntil"].is_null());
+    assert!(st3["accounts"][0]["quota"]["agyGroups"]["gemini"]["blockedReason"].is_null());
+    assert_eq!(st3["usableCount"], 2);
+}
+
+#[test]
+fn agy_near_limit_real_exhaustion_429_persists_until_reset_even_on_recovery() {
+    let mut cfg = TeamProxyConfig::create_default(PoolKind::Agy);
+    cfg.accounts = vec![
+        make_account("agy-1", "agy", "tok1"),
+        make_account("agy-2", "agy", "tok2"),
+    ];
+    let am = AccountManager::from_config(&cfg);
+    let accts = am.list_all_accounts();
+    let id1 = accts[0].id;
+    let id2 = accts[1].id;
+    let reset_5h = now_ms() + 3_600_000;
+    let reset_7d = now_ms() + 86_400_000;
+
+    am.update_agy_quota(
+        id1,
+        make_agy_groups_opt(Some(0.9882), Some(reset_5h), Some(0.20), Some(reset_7d)),
+        None,
+    );
+    am.update_agy_quota(
+        id2,
+        make_agy_groups_opt(Some(0.10), Some(reset_5h), Some(0.10), Some(reset_7d)),
+        None,
+    );
+
+    assert!(am.block_agy_group_until_reset(id1, "gemini", true));
+    let st1 = am.get_status(true);
+    assert_eq!(st1["accounts"][0]["usable"], false);
+    assert_eq!(st1["accounts"][0]["quota"]["agyGroups"]["gemini"]["blockedUntil"], reset_5h);
+    assert!(st1["accounts"][0]["quota"]["agyGroups"]["gemini"]["blockedReason"].is_null());
+    assert_eq!(st1["currentAccount"], "agy-2");
+
+    // Subsequent 97.5% poll must NOT release a real exhaustion block.
+    am.update_agy_quota(
+        id1,
+        make_agy_groups_opt(Some(0.975), Some(reset_5h), Some(0.20), Some(reset_7d)),
+        None,
+    );
+    let st2 = am.get_status(true);
+    assert_eq!(st2["accounts"][0]["usable"], false);
+    assert_eq!(st2["accounts"][0]["quota"]["agyGroups"]["gemini"]["blockedUntil"], reset_5h);
+    assert!(st2["accounts"][0]["quota"]["agyGroups"]["gemini"]["blockedReason"].is_null());
+}
+
+#[test]
+fn agy_proto3_none_exhaustion_blocks_as_real_and_promotes_existing_near_block() {
+    let mut cfg = TeamProxyConfig::create_default(PoolKind::Agy);
+    cfg.accounts = vec![
+        make_account("agy-1", "agy", "tok1"),
+        make_account("agy-2", "agy", "tok2"),
+    ];
+    let am = AccountManager::from_config(&cfg);
+    let accts = am.list_all_accounts();
+    let id1 = accts[0].id;
+    let id2 = accts[1].id;
+    let reset_5h = now_ms() + 3_600_000;
+    let reset_7d = now_ms() + 86_400_000;
+
+    // Start with a "near" block on agy-1.
+    am.update_agy_quota(
+        id1,
+        make_agy_groups_opt(Some(0.9882), Some(reset_5h), Some(0.20), Some(reset_7d)),
+        None,
+    );
+    am.update_agy_quota(
+        id2,
+        make_agy_groups_opt(Some(0.10), Some(reset_5h), Some(0.10), Some(reset_7d)),
+        None,
+    );
+    assert!(am.block_agy_group_until_reset(id1, "gemini", false));
+    assert_eq!(
+        am.get_status(true)["accounts"][0]["quota"]["agyGroups"]["gemini"]["blockedReason"],
+        "near"
+    );
+
+    // Exhausted quota poll with proto3 omitted 0% remaining (utilization = None) promotes to real exhaustion.
+    am.update_agy_quota(
+        id1,
+        make_agy_groups_opt(None, Some(reset_5h), Some(0.20), Some(reset_7d)),
+        Some("gemini"),
+    );
+    let st1 = am.get_status(true);
+    assert_eq!(st1["accounts"][0]["usable"], false);
+    assert_eq!(st1["accounts"][0]["quota"]["agyGroups"]["gemini"]["blockedUntil"], reset_5h);
+    assert!(st1["accounts"][0]["quota"]["agyGroups"]["gemini"]["blockedReason"].is_null());
+    assert_eq!(st1["currentAccount"], "agy-2");
+
+    // Must remain blocked even if a later reading drops to 0.975.
+    am.update_agy_quota(
+        id1,
+        make_agy_groups_opt(Some(0.975), Some(reset_5h), Some(0.20), Some(reset_7d)),
+        None,
+    );
+    let st2 = am.get_status(true);
+    assert_eq!(st2["accounts"][0]["usable"], false);
+    assert_eq!(st2["accounts"][0]["quota"]["agyGroups"]["gemini"]["blockedUntil"], reset_5h);
+}
+
+#[test]
+fn agy_update_quota_releases_hold_utilization_when_reset_window_advances() {
+    let mut cfg = TeamProxyConfig::create_default(PoolKind::Agy);
+    cfg.accounts = vec![make_account("agy-1", "agy", "tok1")];
+    let am = AccountManager::from_config(&cfg);
+    let id = am.list_all_accounts()[0].id;
+    let reset1 = now_ms() + 3_600_000;
+    let reset2 = reset1 + 5 * 3_600_000;
+    let reset_7d = now_ms() + 86_400_000;
+
+    // Initial exhaustion >= 0.99.
+    am.update_agy_quota(
+        id,
+        make_agy_groups_opt(Some(0.995), Some(reset1), Some(0.20), Some(reset_7d)),
+        None,
+    );
+    assert_eq!(am.get_status(true)["accounts"][0]["usable"], false);
+
+    // Same reset window with 0.985 -> hold_utilization preserves 0.995.
+    am.update_agy_quota(
+        id,
+        make_agy_groups_opt(Some(0.985), Some(reset1), Some(0.20), Some(reset_7d)),
+        None,
+    );
+    let st_held = am.get_status(true);
+    assert_eq!(st_held["accounts"][0]["quota"]["unified5h"], 0.995);
+    assert_eq!(st_held["accounts"][0]["usable"], false);
+
+    // Next window (reset advances to reset2 > reset1) with 0.985 -> hold releases.
+    am.update_agy_quota(
+        id,
+        make_agy_groups_opt(Some(0.985), Some(reset2), Some(0.20), Some(reset_7d)),
+        None,
+    );
+    let st_released = am.get_status(true);
+    assert_eq!(st_released["accounts"][0]["quota"]["unified5h"], 0.985);
+    assert_eq!(st_released["accounts"][0]["usable"], true);
 }

@@ -374,17 +374,8 @@ fn account_card<'a>(
         .style(theme::badge_style(p.card_elevated, p.text_muted)),
     };
 
-    let (st_bg, st_fg): (Color, Color) = if acct.is_manual {
-        (p.warning_soft, p.warning)
-    } else {
-        match acct.status_code.as_str() {
-            "active" => (p.success_soft, p.success),
-            "ready" => (p.accent_soft, p.accent),
-            "limited" | "throttled" | "rate_limited" | "cooldown" => (p.warning_soft, p.warning),
-            "error" | "auth" | "auth-revoked" | "reauth" | "expired" => (p.danger_soft, p.danger),
-            _ => (p.card_elevated, p.text_dim),
-        }
-    };
+    let (st_bg, st_fg) =
+        status_badge_colors(mode, &acct.status_code, acct.is_active, acct.is_manual);
     let status_badge = container(text(&acct.status_label).size(11).color(st_fg))
         .padding([3, 9])
         .style(theme::badge_style(st_bg, st_fg));
@@ -540,6 +531,46 @@ fn account_card<'a>(
         .into()
 }
 
+fn status_badge_colors(
+    mode: AppThemeMode,
+    status_code: &str,
+    is_active: bool,
+    is_manual: bool,
+) -> (Color, Color) {
+    let p = theme::palette(mode);
+    if is_manual {
+        (p.warning_soft, p.warning)
+    } else if is_active {
+        (p.success_soft, p.success)
+    } else {
+        match status_code {
+            "active" | "busy" => (p.success_soft, p.success),
+            "ready" | "ok" => (p.accent_soft, p.accent),
+            "limit" | "limited" | "throttled" | "rate_limited" | "wait" | "cool" | "cooldown" => {
+                (p.warning_soft, p.warning)
+            }
+            "err" | "error" | "auth" | "auth-revoked" | "reauth" | "expired" => {
+                (p.danger_soft, p.danger)
+            }
+            _ => (p.card_elevated, p.text_dim),
+        }
+    }
+}
+
+pub(crate) fn format_gauge_pct(pct: f32) -> String {
+    let clamped = if pct.is_finite() {
+        pct.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    if (95.0..100.0).contains(&clamped) {
+        let floored = ((clamped * 10.0).floor() / 10.0).min(99.9);
+        format!("{floored:.1}%")
+    } else {
+        format!("{clamped:.0}%")
+    }
+}
+
 fn gauge_widget<'a>(mode: AppThemeMode, g: &'a GaugeVm) -> Element<'a, Message> {
     let p = theme::palette(mode);
     match g.percent {
@@ -554,7 +585,7 @@ fn gauge_widget<'a>(mode: AppThemeMode, g: &'a GaugeVm) -> Element<'a, Message> 
                 row![
                     text(&g.label).size(12).color(p.text_muted),
                     space::horizontal(),
-                    text(format!("{pct:.0}%")).size(12).color(color),
+                    text(format_gauge_pct(pct)).size(12).color(color),
                 ]
                 .align_y(Alignment::Center),
                 bar,
@@ -585,5 +616,53 @@ fn gauge_widget<'a>(mode: AppThemeMode, g: &'a GaugeVm) -> Element<'a, Message> 
             .width(Length::Fill)
             .into()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_gauge_pct_preserves_boundary_tenths_with_floor() {
+        assert_eq!(format_gauge_pct(98.82), "98.8%");
+        assert_eq!(format_gauge_pct(99.03), "99.0%");
+        assert_eq!(format_gauge_pct(99.99), "99.9%");
+        assert_eq!(format_gauge_pct(95.0), "95.0%");
+        assert_eq!(format_gauge_pct(50.4), "50%");
+        assert_eq!(format_gauge_pct(0.0), "0%");
+        assert_eq!(format_gauge_pct(100.0), "100%");
+        assert_eq!(format_gauge_pct(105.0), "100%");
+    }
+
+    #[test]
+    fn status_badge_colors_cover_active_and_limit_states() {
+        let p = theme::palette(AppThemeMode::Dark);
+        assert_eq!(
+            status_badge_colors(AppThemeMode::Dark, "ready", true, false),
+            (p.success_soft, p.success)
+        );
+        assert_eq!(
+            status_badge_colors(AppThemeMode::Dark, "ready", true, true),
+            (p.warning_soft, p.warning)
+        );
+        assert_eq!(
+            status_badge_colors(AppThemeMode::Dark, "ready", false, false),
+            (p.accent_soft, p.accent)
+        );
+        for code in ["limit", "wait", "cool", "limited", "cooldown"] {
+            assert_eq!(
+                status_badge_colors(AppThemeMode::Dark, code, false, false),
+                (p.warning_soft, p.warning)
+            );
+        }
+        assert_eq!(
+            status_badge_colors(AppThemeMode::Dark, "error", false, false),
+            (p.danger_soft, p.danger)
+        );
+        assert_eq!(
+            status_badge_colors(AppThemeMode::Dark, "disabled", false, false),
+            (p.card_elevated, p.text_dim)
+        );
     }
 }

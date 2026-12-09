@@ -6,7 +6,8 @@ use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
-use teamproxy_core::config::{load_config, now_ms, PoolKind};
+use teamproxy_core::account_manager::threshold_consistent_pct;
+use teamproxy_core::config::{load_config, now_ms, PoolKind, DEFAULT_SWITCH_THRESHOLD};
 use teamproxy_core::tls::build_http_client;
 use teamproxy_server::remote::account_state;
 
@@ -84,7 +85,14 @@ fn ljust(s: &str, width: usize) -> String {
     format!("{clipped}{}", " ".repeat(width.saturating_sub(len)))
 }
 
-fn render_bar(util: Option<f64>, reset_ms: Option<i64>, now: i64, width: usize, color: bool) -> String {
+fn render_bar(
+    util: Option<f64>,
+    reset_ms: Option<i64>,
+    now: i64,
+    width: usize,
+    color: bool,
+    switch_threshold: f64,
+) -> String {
     let Some(val) = util.filter(|v| v.is_finite()) else {
         let text = center("-", width);
         return if color {
@@ -94,7 +102,7 @@ fn render_bar(util: Option<f64>, reset_ms: Option<i64>, now: i64, width: usize, 
         };
     };
     let ratio = val.clamp(0.0, 1.0);
-    let pct_str = format!("{}%", (ratio * 100.0).round() as i64);
+    let pct_str = format!("{}%", threshold_consistent_pct(ratio, switch_threshold));
     let rem = until_short(reset_ms, now);
     let full_label = if rem.is_empty() {
         pct_str.clone()
@@ -176,9 +184,12 @@ pub fn render_pool_table(data: &Value, pool: PoolKind, width: usize, color: bool
         .get("accounts")
         .and_then(|v| v.as_array())
         .unwrap_or(&empty);
-    let threshold = data
+    let switch_threshold_opt = data
         .get("switchThreshold")
         .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite() && *v > 0.0 && *v <= 1.0);
+    let switch_threshold = switch_threshold_opt.unwrap_or(DEFAULT_SWITCH_THRESHOLD);
+    let threshold = switch_threshold_opt
         .map(|v| format!("{}%", (v * 100.0).round() as i64))
         .unwrap_or_else(|| "-".to_string());
     let legend = match pool {
@@ -267,16 +278,22 @@ pub fn render_pool_table(data: &Value, pool: PoolKind, width: usize, color: bool
         );
         match pool {
             PoolKind::Grok => {
-                line.push_str(&format!(" RL {}", render_bar(u5, r5, now, bar_w, color)));
+                line.push_str(&format!(
+                    " RL {}",
+                    render_bar(u5, r5, now, bar_w, color, switch_threshold)
+                ));
             }
             PoolKind::Cursor => {
-                line.push_str(&format!(" Use {}", render_bar(u5, r5, now, bar_w, color)));
+                line.push_str(&format!(
+                    " Use {}",
+                    render_bar(u5, r5, now, bar_w, color, switch_threshold)
+                ));
             }
             PoolKind::Agy => {
                 line.push_str(&format!(
                     " 5h {} 7d {}",
-                    render_bar(u5, r5, now, bar_w, color),
-                    render_bar(u7, r7, now, bar_w, color)
+                    render_bar(u5, r5, now, bar_w, color, switch_threshold),
+                    render_bar(u7, r7, now, bar_w, color, switch_threshold)
                 ));
                 let g3 = q.get("agyGroups").and_then(|g| g.get("3p"));
                 let (u3, r3) = g3
@@ -296,7 +313,10 @@ pub fn render_pool_table(data: &Value, pool: PoolKind, width: usize, color: bool
                     })
                     .map(|(u, r)| (Some(u), r))
                     .unwrap_or((None, None));
-                line.push_str(&format!(" 3p {}", render_bar(u3, r3, now, bar_w, color)));
+                line.push_str(&format!(
+                    " 3p {}",
+                    render_bar(u3, r3, now, bar_w, color, switch_threshold)
+                ));
             }
             _ => {
                 if !drop_5h {
@@ -304,10 +324,16 @@ pub fn render_pool_table(data: &Value, pool: PoolKind, width: usize, color: bool
                     if sws == Some(false) {
                         line.push_str(&format!(" 5h {}", center("none", bar_w + 2)));
                     } else {
-                        line.push_str(&format!(" 5h {}", render_bar(u5, r5, now, bar_w, color)));
+                        line.push_str(&format!(
+                            " 5h {}",
+                            render_bar(u5, r5, now, bar_w, color, switch_threshold)
+                        ));
                     }
                 }
-                line.push_str(&format!(" 7d {}", render_bar(u7, r7, now, bar_w, color)));
+                line.push_str(&format!(
+                    " 7d {}",
+                    render_bar(u7, r7, now, bar_w, color, switch_threshold)
+                ));
             }
         }
         if manual_name.is_some() && manual_name == Some(name_raw) {
@@ -354,6 +380,11 @@ pub fn fit_pool(
     };
     let mut lines = vec![first_line.chars().take(width).collect()];
 
+    let switch_threshold = data
+        .get("switchThreshold")
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite() && *v > 0.0 && *v <= 1.0)
+        .unwrap_or(DEFAULT_SWITCH_THRESHOLD);
     let current_name = data.get("currentAccount").and_then(|v| v.as_str());
     let manual_name = data
         .get("manualAccount")
@@ -380,7 +411,7 @@ pub fn fit_pool(
             };
             let pct_fmt = |v: Option<f64>| {
                 v.filter(|x| x.is_finite())
-                    .map(|x| format!("{}", (x.clamp(0.0, 1.0) * 100.0).round() as i64))
+                    .map(|x| format!("{}", threshold_consistent_pct(x, switch_threshold)))
                     .unwrap_or_else(|| "-".to_string())
             };
             let bars = match pool {
@@ -632,5 +663,83 @@ pub async fn run_mcp_statusline_server(config_path: &Path, width: usize) {
             let _ = writeln!(stdout, "{reply}");
             let _ = stdout.flush();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_bar_and_pool_table_match_switch_threshold_rounding() {
+        let now = 1_700_000_000_000i64;
+        let below = render_bar(Some(0.9882), None, now, 13, false, 0.99);
+        assert!(below.contains("98%"), "expected 98%, got {below}");
+        assert!(!below.contains("99%"), "must not round up to 99%: {below}");
+
+        let at_or_above = render_bar(Some(0.9903), None, now, 13, false, 0.99);
+        assert!(at_or_above.contains("99%"), "expected 99%, got {at_or_above}");
+
+        let status = json!({
+            "currentAccount": "agy-1",
+            "switchThreshold": 0.99,
+            "accounts": [
+                {
+                    "name": "agy-1",
+                    "planType": "pro",
+                    "enabled": true,
+                    "status": "active",
+                    "usable": true,
+                    "inflight": 0,
+                    "order": 1,
+                    "quota": {
+                        "unified5h": 0.9882,
+                        "unified7d": 0.9903
+                    }
+                }
+            ]
+        });
+        let rows = render_pool_table(&status, PoolKind::Agy, 100, false, now);
+        assert!(rows[1].contains("98%"), "row should show 98%: {}", rows[1]);
+        assert!(rows[1].contains("99%"), "row should show 99%: {}", rows[1]);
+
+        let compact_status = json!({
+            "currentAccount": "agy-1",
+            "switchThreshold": 0.99,
+            "accounts": [
+                {
+                    "name": "agy-1",
+                    "planType": "pro",
+                    "enabled": true,
+                    "status": "active",
+                    "usable": true,
+                    "inflight": 0,
+                    "order": 1,
+                    "quota": {
+                        "unified5h": 0.9882,
+                        "unified7d": 0.9903
+                    }
+                },
+                {
+                    "name": "agy-2",
+                    "planType": "pro",
+                    "enabled": true,
+                    "status": "active",
+                    "usable": true,
+                    "inflight": 0,
+                    "order": 2,
+                    "quota": {
+                        "unified5h": 0.10,
+                        "unified7d": 0.20
+                    }
+                }
+            ]
+        });
+        let compact = fit_pool(&compact_status, PoolKind::Agy, 2, 100, false, None, now);
+        assert!(
+            compact.iter().any(|line| line.contains("5h98 7d99")),
+            "compact fit_pool should show 5h98 7d99, got {:?}",
+            compact
+        );
     }
 }

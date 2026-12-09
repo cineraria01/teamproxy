@@ -46,6 +46,31 @@ struct WarmupInner {
     anthropic_usage_disabled_creds: HashSet<String>,
     latest_agy_ua: Option<String>,
     latest_grok_ver: Option<String>,
+    agy_refreshing: HashSet<u64>,
+    agy_pending_exhausted: HashMap<u64, HashSet<String>>,
+}
+
+struct AgyRefreshGuard {
+    inner: Arc<Mutex<WarmupInner>>,
+    account_id: u64,
+    armed: bool,
+}
+
+impl AgyRefreshGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for AgyRefreshGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Ok(mut inner) = self.inner.lock() {
+                inner.agy_refreshing.remove(&self.account_id);
+                inner.agy_pending_exhausted.remove(&self.account_id);
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -60,6 +85,7 @@ pub struct WarmupController {
     model_weekly_probe_model: Option<String>,
     codex_auth_failure_threshold: usize,
     warmup_interval_ms: u64,
+    agy_usage_active_ms: u64,
     inner: Arc<Mutex<WarmupInner>>,
 }
 
@@ -83,6 +109,7 @@ impl WarmupController {
             model_weekly_probe_model,
             codex_auth_failure_threshold: config.codex_auth_failure_threshold.unwrap_or(3),
             warmup_interval_ms: config.warmup_interval_ms.unwrap_or(300_000),
+            agy_usage_active_ms: config.agy_usage_active_ms.unwrap_or(120_000),
             inner: Arc::new(Mutex::new(WarmupInner::default())),
         }
     }
@@ -201,6 +228,115 @@ impl WarmupController {
             .into_iter()
             .find(|a| a.id == account_id)
             .map_or_else(|| snapshot.to_string(), |a| a.credential)
+    }
+
+    /// Background single-flight AGY quota refresh. If a refresh is already running for `account_id`,
+    /// any `Some(exhausted_group)` is queued so exhaustion confirmation is never dropped.
+    pub fn refresh_agy_account_in_background(
+        &self,
+        account_id: u64,
+        exhausted_group: Option<String>,
+    ) {
+        if self.provider != PoolKind::Agy {
+            return;
+        }
+        {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.agy_refreshing.contains(&account_id) {
+                if let Some(group) = exhausted_group {
+                    inner
+                        .agy_pending_exhausted
+                        .entry(account_id)
+                        .or_default()
+                        .insert(group);
+                }
+                return;
+            }
+            inner.agy_refreshing.insert(account_id);
+        }
+
+        let mut guard = AgyRefreshGuard {
+            inner: self.inner.clone(),
+            account_id,
+            armed: true,
+        };
+        let controller = self.clone();
+        tokio::spawn(async move {
+            let mut current_exhausted = exhausted_group;
+            loop {
+                let acct = controller
+                    .am
+                    .list_all_accounts()
+                    .into_iter()
+                    .find(|a| a.id == account_id);
+                let Some(acct) = acct else {
+                    break;
+                };
+                let token = controller.fresh_credential(acct.id, &acct.credential).await;
+                let ua = controller.latest_agy_user_agent();
+                if let Ok(groups) = fetch_agy_quota_summary(
+                    &token,
+                    &controller.upstream,
+                    ua.as_deref(),
+                    acct.project_id.as_deref(),
+                )
+                .await
+                {
+                    controller.am.update_agy_quota(
+                        account_id,
+                        groups,
+                        current_exhausted.as_deref(),
+                    );
+                    controller.save_quota_snapshot_now();
+                }
+
+                let next_exhausted = {
+                    let mut inner = controller.inner.lock().unwrap();
+                    let popped = inner
+                        .agy_pending_exhausted
+                        .get_mut(&account_id)
+                        .and_then(|pending| {
+                            let next = pending.iter().next().cloned()?;
+                            pending.remove(&next);
+                            Some((next, pending.is_empty()))
+                        });
+                    match popped {
+                        Some((next, is_empty)) => {
+                            if is_empty {
+                                inner.agy_pending_exhausted.remove(&account_id);
+                            }
+                            Some(next)
+                        }
+                        None => {
+                            inner.agy_pending_exhausted.remove(&account_id);
+                            inner.agy_refreshing.remove(&account_id);
+                            guard.disarm();
+                            None
+                        }
+                    }
+                };
+                match next_exhausted {
+                    Some(next) => current_exhausted = Some(next),
+                    None => break,
+                }
+            }
+        });
+    }
+
+    /// Trigger a background AGY quota refresh after inference when the account's quota measurement
+    /// is missing or older than `agy_usage_active_ms`.
+    pub fn maybe_refresh_agy_quota(&self, account_id: u64) {
+        if self.provider != PoolKind::Agy || self.agy_usage_active_ms == 0 {
+            return;
+        }
+        let max_age_ms = self.agy_usage_active_ms.min(i64::MAX as u64) as i64;
+        let stale = match self.am.agy_quota_at(account_id) {
+            Some(at) => now_ms().saturating_sub(at) >= max_age_ms,
+            None => true,
+        };
+        if stale {
+            self.refresh_agy_account_in_background(account_id, None);
+        }
     }
 
     /// Force-refresh quota across every eligible account (invoked by `POST /teamclaude/reload` / `/teamproxy/reload`).
@@ -384,7 +520,9 @@ impl WarmupController {
                 }
             }
         }
-        self.save_quota_snapshot_now();
+        if measured > 0 {
+            self.save_quota_snapshot_now();
+        }
         json!({
             "targets": targets.len(),
             "measured": measured,

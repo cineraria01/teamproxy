@@ -596,7 +596,13 @@ fn status_code_to_korean(code: &str, is_manual: bool, is_active: bool) -> &'stat
                 "대기"
             }
         }
-        "ready" | "ok" => "대기",
+        "ready" | "ok" => {
+            if is_active {
+                "활성"
+            } else {
+                "대기"
+            }
+        }
         "limit" | "limited" | "throttled" | "rate_limited" => "한도",
         "wait" => "제한",
         "cool" | "cooldown" => "냉각",
@@ -633,9 +639,26 @@ fn gauge_pct_from_value(v: Option<&Value>) -> Option<f32> {
 }
 
 fn ratio_to_pct(v: Option<f64>) -> Option<f32> {
-    let r = v?;
+    let r = v.filter(|x| x.is_finite())?;
     let pct = if r <= 1.0 { r * 100.0 } else { r };
     Some(pct.clamp(0.0, 100.0) as f32)
+}
+
+fn unit_ratio_to_pct(v: Option<f64>) -> Option<f32> {
+    let u = v.filter(|x| x.is_finite())?;
+    Some((u.clamp(0.0, 1.0) * 100.0) as f32)
+}
+
+fn extract_agy_3p_window(q: &Value) -> Option<(f64, Option<&Value>)> {
+    let g3 = q.get("agyGroups")?.get("3p")?;
+    [g3.get("fiveHour"), g3.get("weekly")]
+        .into_iter()
+        .flatten()
+        .filter_map(|w| {
+            let u = w.get("utilization")?.as_f64().filter(|v| v.is_finite())?;
+            Some((u, w.get("reset")))
+        })
+        .max_by(|(ux, _), (uy, _)| ux.partial_cmp(uy).unwrap_or(std::cmp::Ordering::Equal))
 }
 
 pub fn suggest_next_account_name(pool: PoolKind, existing: &[AccountCardVm]) -> String {
@@ -895,6 +918,7 @@ fn build_accounts_from_live(
                 });
             }
         } else {
+            let tc_quota = tc_acct.and_then(|v| v.get("quota"));
             let five_hour_window = a.get("fiveHourWindow").and_then(|v| v.as_bool());
             if five_hour_window == Some(false) {
                 gauges.push(GaugeVm {
@@ -904,7 +928,12 @@ fn build_accounts_from_live(
                     note: Some("5시간 제한 없음 (Ultra)".to_string()),
                 });
             } else if let Some(ses) = a.get("session").filter(|v| !v.is_null()) {
-                let pct = gauge_pct_from_value(ses.get("pct"));
+                let pct = unit_ratio_to_pct(
+                    tc_quota
+                        .and_then(|q| q.get("unified5h"))
+                        .and_then(|v| v.as_f64()),
+                )
+                .or_else(|| gauge_pct_from_value(ses.get("pct")));
                 let r_val = extract_reset_val(ses);
                 session_reset_ms = parse_reset_ms(r_val);
                 let reset_text = format_reset_remaining(r_val, now);
@@ -924,7 +953,12 @@ fn build_accounts_from_live(
             }
 
             if let Some(wk) = a.get("weekly").filter(|v| !v.is_null()) {
-                let pct = gauge_pct_from_value(wk.get("pct"));
+                let pct = unit_ratio_to_pct(
+                    tc_quota
+                        .and_then(|q| q.get("unified7d"))
+                        .and_then(|v| v.as_f64()),
+                )
+                .or_else(|| gauge_pct_from_value(wk.get("pct")));
                 let r_val = extract_reset_val(wk);
                 weekly_reset_ms = parse_reset_ms(r_val);
                 let reset_text = format_reset_remaining(r_val, now);
@@ -944,17 +978,29 @@ fn build_accounts_from_live(
             }
 
             if let Some(fbl) = a.get("fable").filter(|v| !v.is_null()) {
+                let pct = unit_ratio_to_pct(
+                    tc_quota
+                        .and_then(|q| q.get("modelWeekly"))
+                        .and_then(|mw| mw.get("7d_oi"))
+                        .and_then(|w| w.get("utilization"))
+                        .and_then(|v| v.as_f64()),
+                )
+                .or_else(|| gauge_pct_from_value(fbl.get("pct")));
                 gauges.push(GaugeVm {
                     label: "모델 주간(Fbl)".to_string(),
-                    percent: gauge_pct_from_value(fbl.get("pct")),
+                    percent: pct,
                     reset_text: format_reset_remaining(extract_reset_val(fbl), now),
                     note: None,
                 });
             }
             if let Some(tp3) = a.get("thirdParty").filter(|v| !v.is_null()) {
+                let pct = tc_quota
+                    .and_then(extract_agy_3p_window)
+                    .and_then(|(u, _)| unit_ratio_to_pct(Some(u)))
+                    .or_else(|| gauge_pct_from_value(tp3.get("pct")));
                 gauges.push(GaugeVm {
                     label: "3P 그룹(3p)".to_string(),
-                    percent: gauge_pct_from_value(tp3.get("pct")),
+                    percent: pct,
                     reset_text: format_reset_remaining(extract_reset_val(tp3), now),
                     note: None,
                 });
@@ -1001,28 +1047,184 @@ fn build_accounts_from_live(
     (cards, active_name, manual, usable_count, total_reqs)
 }
 
+struct CachedQuotaEntry {
+    quota: Option<Value>,
+    rate_limited_until_ms: Option<i64>,
+}
+
+fn parse_cached_quota_entry(val: &Value) -> CachedQuotaEntry {
+    let rate_limited_until_ms = parse_reset_ms(val.get("rateLimitedUntil"));
+    let quota = match val.get("quota") {
+        Some(q) if q.is_object() => Some(q.clone()),
+        _ if val.is_object() => Some(val.clone()),
+        _ => None,
+    };
+    CachedQuotaEntry {
+        quota,
+        rate_limited_until_ms,
+    }
+}
+
+fn parse_quota_cache_map(raw: &Value) -> HashMap<String, CachedQuotaEntry> {
+    let mut map = HashMap::new();
+    let Some(accounts) = raw.get("accounts") else {
+        return map;
+    };
+    if let Some(arr) = accounts.as_array() {
+        for item in arr {
+            if let Some(name) = item.get("name").and_then(|v| v.as_str()) {
+                map.insert(name.to_string(), parse_cached_quota_entry(item));
+            }
+        }
+    } else if let Some(obj) = accounts.as_object() {
+        for (name, item) in obj {
+            map.insert(name.clone(), parse_cached_quota_entry(item));
+        }
+    }
+    map
+}
+
+fn is_window_live(reset_val: Option<&Value>, now: i64) -> bool {
+    !parse_reset_ms(reset_val).is_some_and(|r| now >= r)
+}
+
+fn is_window_over_threshold(
+    util: Option<f64>,
+    reset_val: Option<&Value>,
+    threshold: f64,
+    now: i64,
+) -> bool {
+    util.is_some_and(|u| u.is_finite() && u >= threshold) && is_window_live(reset_val, now)
+}
+
+fn is_offline_account_limited(
+    pool: PoolKind,
+    entry: Option<&CachedQuotaEntry>,
+    threshold: f64,
+    now: i64,
+) -> bool {
+    let Some(entry) = entry else {
+        return false;
+    };
+    if entry.rate_limited_until_ms.is_some_and(|until| until > now) {
+        return true;
+    }
+    let Some(q) = entry.quota.as_ref() else {
+        return false;
+    };
+    match pool {
+        PoolKind::Grok | PoolKind::Cursor => false,
+        PoolKind::Agy => {
+            if let Some(gemini) = q
+                .get("agyGroups")
+                .and_then(|g| g.get("gemini"))
+                .filter(|v| v.is_object())
+            {
+                if parse_reset_ms(gemini.get("blockedUntil")).is_some_and(|until| until > now) {
+                    return true;
+                }
+                let fh_over = gemini.get("fiveHour").is_some_and(|w| {
+                    is_window_over_threshold(
+                        w.get("utilization").and_then(|v| v.as_f64()),
+                        w.get("reset"),
+                        threshold,
+                        now,
+                    )
+                });
+                let wk_over = gemini.get("weekly").is_some_and(|w| {
+                    is_window_over_threshold(
+                        w.get("utilization").and_then(|v| v.as_f64()),
+                        w.get("reset"),
+                        threshold,
+                        now,
+                    )
+                });
+                fh_over || wk_over
+            } else {
+                is_window_over_threshold(
+                    q.get("unified5h").and_then(|v| v.as_f64()),
+                    q.get("unified5hReset"),
+                    threshold,
+                    now,
+                ) || is_window_over_threshold(
+                    q.get("unified7d").and_then(|v| v.as_f64()),
+                    q.get("unified7dReset"),
+                    threshold,
+                    now,
+                )
+            }
+        }
+        _ => {
+            let sws = q.get("sessionWindowStated").and_then(|v| v.as_bool());
+            let ses_over = sws != Some(false)
+                && is_window_over_threshold(
+                    q.get("unified5h").and_then(|v| v.as_f64()),
+                    q.get("unified5hReset"),
+                    threshold,
+                    now,
+                );
+            let wk_over = is_window_over_threshold(
+                q.get("unified7d").and_then(|v| v.as_f64()),
+                q.get("unified7dReset"),
+                threshold,
+                now,
+            );
+            let tok_over = match (
+                q.get("tokensLimit").and_then(|v| v.as_i64()),
+                q.get("tokensRemaining").and_then(|v| v.as_i64()),
+            ) {
+                (Some(lim), Some(rem)) if lim > 0 => is_window_over_threshold(
+                    Some(1.0 - rem as f64 / lim as f64),
+                    q.get("tokensReset").or_else(|| q.get("resetsAt")),
+                    threshold,
+                    now,
+                ),
+                _ => false,
+            };
+            let req_over = match (
+                q.get("requestsLimit").and_then(|v| v.as_i64()),
+                q.get("requestsRemaining").and_then(|v| v.as_i64()),
+            ) {
+                (Some(lim), Some(rem)) if lim > 0 => is_window_over_threshold(
+                    Some(1.0 - rem as f64 / lim as f64),
+                    q.get("requestsReset").or_else(|| q.get("resetsAt")),
+                    threshold,
+                    now,
+                ),
+                _ => false,
+            };
+            ses_over || wk_over || tok_over || req_over
+        }
+    }
+}
+
 fn build_accounts_from_offline_config(
     pool: PoolKind,
     config_path: &Path,
     cfg: &TeamProxyConfig,
     now: i64,
 ) -> (Vec<AccountCardVm>, usize) {
-    let quota_cache: HashMap<String, Value> = std::fs::read_to_string(get_quota_cache_path(config_path))
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .and_then(|v| v.get("accounts").cloned())
-        .and_then(|v| serde_json::from_value(v).ok())
-        .unwrap_or_default();
+    let quota_cache: HashMap<String, CachedQuotaEntry> =
+        std::fs::read_to_string(get_quota_cache_path(config_path))
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .map(|v| parse_quota_cache_map(&v))
+            .unwrap_or_default();
 
-    let mut usable = 0usize;
+    let threshold = cfg.effective_switch_threshold();
+    let mut usable_count = 0usize;
     let mut cards: Vec<AccountCardVm> = cfg
         .accounts
         .iter()
         .enumerate()
         .map(|(idx, acct)| {
             let enabled = acct.enabled.unwrap_or(true);
-            if enabled {
-                usable += 1;
+            let entry = quota_cache.get(&acct.name);
+            let q = entry.and_then(|e| e.quota.as_ref());
+            let limited = enabled && is_offline_account_limited(pool, entry, threshold, now);
+            let usable = enabled && !limited;
+            if usable {
+                usable_count += 1;
             }
             let email_masked = mask_email(acct.email.as_deref()).unwrap_or_default();
             let plan = acct
@@ -1030,7 +1232,6 @@ fn build_accounts_from_offline_config(
                 .clone()
                 .or_else(|| acct.tier_id.clone())
                 .unwrap_or_default();
-            let q = quota_cache.get(&acct.name);
             let mut gauges = Vec::new();
             let mut session_reset_ms = None;
             let mut weekly_reset_ms = None;
@@ -1045,6 +1246,9 @@ fn build_accounts_from_offline_config(
                 let sws = q
                     .and_then(|v| v.get("sessionWindowStated"))
                     .and_then(|v| v.as_bool());
+                let agy_gemini = (pool == PoolKind::Agy)
+                    .then(|| q.and_then(|v| v.get("agyGroups")).and_then(|g| g.get("gemini")))
+                    .flatten();
                 if sws == Some(false) {
                     gauges.push(GaugeVm {
                         label: "5시간(Ses)".to_string(),
@@ -1053,8 +1257,25 @@ fn build_accounts_from_offline_config(
                         note: Some("5시간 제한 없음 (Ultra)".to_string()),
                     });
                 } else if !matches!(pool, PoolKind::Cursor) {
-                    let pct = ratio_to_pct(q.and_then(|v| v.get("unified5h")).and_then(|v| v.as_f64()));
-                    let r_val = q.and_then(|v| v.get("unified5hReset"));
+                    let u5 = q
+                        .and_then(|v| v.get("unified5h"))
+                        .and_then(|v| v.as_f64())
+                        .or_else(|| {
+                            agy_gemini
+                                .and_then(|gm| gm.get("fiveHour"))
+                                .and_then(|w| w.get("utilization"))
+                                .and_then(|v| v.as_f64())
+                        });
+                    let pct = unit_ratio_to_pct(u5);
+                    let r_val = q
+                        .and_then(|v| v.get("unified5hReset"))
+                        .filter(|v| !v.is_null())
+                        .or_else(|| {
+                            agy_gemini
+                                .and_then(|gm| gm.get("fiveHour"))
+                                .and_then(|w| w.get("reset"))
+                                .filter(|v| !v.is_null())
+                        });
                     session_reset_ms = parse_reset_ms(r_val);
                     let reset_text = format_reset_remaining(r_val, now);
                     gauges.push(GaugeVm {
@@ -1069,8 +1290,25 @@ fn build_accounts_from_offline_config(
                     });
                 }
                 if !matches!(pool, PoolKind::Grok | PoolKind::Cursor) {
-                    let pct = ratio_to_pct(q.and_then(|v| v.get("unified7d")).and_then(|v| v.as_f64()));
-                    let r_val = q.and_then(|v| v.get("unified7dReset"));
+                    let u7 = q
+                        .and_then(|v| v.get("unified7d"))
+                        .and_then(|v| v.as_f64())
+                        .or_else(|| {
+                            agy_gemini
+                                .and_then(|gm| gm.get("weekly"))
+                                .and_then(|w| w.get("utilization"))
+                                .and_then(|v| v.as_f64())
+                        });
+                    let pct = unit_ratio_to_pct(u7);
+                    let r_val = q
+                        .and_then(|v| v.get("unified7dReset"))
+                        .filter(|v| !v.is_null())
+                        .or_else(|| {
+                            agy_gemini
+                                .and_then(|gm| gm.get("weekly"))
+                                .and_then(|w| w.get("reset"))
+                                .filter(|v| !v.is_null())
+                        });
                     weekly_reset_ms = parse_reset_ms(r_val);
                     let reset_text = format_reset_remaining(r_val, now);
                     gauges.push(GaugeVm {
@@ -1084,20 +1322,38 @@ fn build_accounts_from_offline_config(
                         },
                     });
                 }
+                if pool == PoolKind::Agy {
+                    if let Some((u3p, r3p)) = q.and_then(extract_agy_3p_window) {
+                        if let Some(pct) = unit_ratio_to_pct(Some(u3p)) {
+                            gauges.push(GaugeVm {
+                                label: "3P 그룹(3p)".to_string(),
+                                percent: Some(pct),
+                                reset_text: format_reset_remaining(r3p, now),
+                                note: None,
+                            });
+                        }
+                    }
+                }
             }
-            let status_code = if enabled { "ready" } else { "disabled" }.to_string();
-            let status_label = if enabled { "대기" } else { "꺼짐" }.to_string();
+            let status_code = if !enabled {
+                "disabled"
+            } else if limited {
+                "limit"
+            } else {
+                "ready"
+            };
+            let status_label = status_code_to_korean(status_code, false, false).to_string();
             AccountCardVm {
                 n: idx + 1,
                 name: acct.name.clone(),
                 plan,
                 email_masked,
-                status_code,
+                status_code: status_code.to_string(),
                 status_label,
-                order: if enabled { Some(idx + 1) } else { None },
+                order: if usable { Some(idx + 1) } else { None },
                 priority: acct.priority,
                 enabled,
-                usable: enabled,
+                usable,
                 is_active: false,
                 is_manual: false,
                 active_requests: 0,
@@ -1117,7 +1373,7 @@ fn build_accounts_from_offline_config(
         .collect();
 
     sort_account_cards(&mut cards, now);
-    (cards, usable)
+    (cards, usable_count)
 }
 
 fn collect_install_status() -> InstallViewState {
@@ -1443,24 +1699,19 @@ async fn probe_single_pool(
         };
         (overview, detail)
     } else {
-        let total = cfg.accounts.len();
-        let usable = cfg
-            .accounts
-            .iter()
-            .filter(|a| a.enabled.unwrap_or(true))
-            .count();
+        let (accounts, usable_cnt) =
+            build_accounts_from_offline_config(pool, &cfg_path, &cfg, now);
+        let total = accounts.len();
         let overview = PoolOverview {
             pool,
             port,
             running: false,
-            usable,
+            usable: usable_cnt,
             total,
             active_account: None,
             manual_account: None,
         };
         let detail = if detailed {
-            let (accounts, usable_cnt) =
-                build_accounts_from_offline_config(pool, &cfg_path, &cfg, now);
             let byok_norm = normalize_byok_config_with_shared(cfg.byok.as_ref(), shared);
             let byok = ByokViewState {
                 enabled: byok_norm.enabled,
@@ -3236,5 +3487,383 @@ mod tests {
         assert_eq!(tp_json["accounts"].as_array().unwrap().len(), 1);
         assert_eq!(tp_json["accounts"][0]["name"], "lt-1 [cine]");
         srv.await.unwrap();
+    }
+
+    fn temp_config_path_with_quota(tag: &str, quota_json: &Value) -> (PathBuf, PathBuf) {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let pid = std::process::id();
+        let cfg_path = std::env::temp_dir().join(format!("teamproxy-gui-test-{tag}-{pid}-{id}.json"));
+        let quota_path = get_quota_cache_path(&cfg_path);
+        std::fs::write(&quota_path, serde_json::to_string(quota_json).unwrap()).unwrap();
+        (cfg_path, quota_path)
+    }
+
+    fn test_oauth_account(name: &str, enabled: bool) -> AccountConfig {
+        AccountConfig {
+            name: name.to_string(),
+            account_type: "oauth".to_string(),
+            enabled: Some(enabled),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn status_code_to_korean_distinguishes_active_ready_from_standby() {
+        assert_eq!(status_code_to_korean("ready", false, true), "활성");
+        assert_eq!(status_code_to_korean("ready", false, false), "대기");
+        assert_eq!(status_code_to_korean("ok", false, true), "활성");
+        assert_eq!(status_code_to_korean("ok", false, false), "대기");
+        assert_eq!(status_code_to_korean("ready", true, true), "수동");
+        assert_eq!(status_code_to_korean("limit", false, false), "한도");
+    }
+
+    #[test]
+    fn build_accounts_from_live_prefers_tc_json_precise_ratios_and_3p_max() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-08T08:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let tp = json!({
+            "pool": "agy",
+            "accounts": [
+                {
+                    "n": 1,
+                    "name": "agy-active",
+                    "enabled": true,
+                    "active": true,
+                    "order": 1,
+                    "state": "ready",
+                    "usable": true,
+                    "session": { "pct": 99, "resetsAt": "2026-12-08T12:00:00Z" },
+                    "weekly": { "pct": 99, "resetsAt": "2026-12-10T08:00:00Z" },
+                    "thirdParty": { "pct": 99, "resetsAt": "2026-12-09T08:00:00Z" }
+                },
+                {
+                    "n": 2,
+                    "name": "agy-standby",
+                    "enabled": true,
+                    "active": false,
+                    "order": 2,
+                    "state": "ready",
+                    "usable": true,
+                    "session": { "pct": 42, "resetsAt": "2026-12-08T13:00:00Z" },
+                    "weekly": { "pct": 99, "resetsAt": "2026-12-11T08:00:00Z" },
+                    "thirdParty": { "pct": 77, "resetsAt": "2026-12-09T12:00:00Z" }
+                }
+            ]
+        });
+        let tc = json!({
+            "currentAccount": "agy-active",
+            "accounts": [
+                {
+                    "name": "agy-active",
+                    "inflight": 0,
+                    "quota": {
+                        "unified5h": 0.9882,
+                        "unified7d": 0.9903,
+                        "agyGroups": {
+                            "gemini": {
+                                "fiveHour": { "utilization": 0.9882, "reset": now + 3_600_000 },
+                                "weekly": { "utilization": 0.9903, "reset": now + 86_400_000 }
+                            },
+                            "3p": {
+                                "fiveHour": { "utilization": 0.45, "reset": now + 3_600_000 },
+                                "weekly": { "utilization": 0.9865, "reset": now + 86_400_000 }
+                            }
+                        }
+                    }
+                }
+            ]
+        });
+        let cfg = TeamProxyConfig::create_default(PoolKind::Agy);
+        let (cards, active, _, usable, _) =
+            build_accounts_from_live(PoolKind::Agy, &tp, Some(&tc), &cfg, now);
+        assert_eq!(active.as_deref(), Some("agy-active"));
+        assert_eq!(usable, 2);
+
+        let a1 = cards.iter().find(|c| c.name == "agy-active").unwrap();
+        assert_eq!(a1.status_label, "활성");
+        let g_ses = a1.gauges.iter().find(|g| g.label == "5시간(Ses)").unwrap();
+        let g_wk = a1.gauges.iter().find(|g| g.label == "주간(Wk)").unwrap();
+        let g_3p = a1.gauges.iter().find(|g| g.label == "3P 그룹(3p)").unwrap();
+        assert!((g_ses.percent.unwrap() - 98.82).abs() < 0.001);
+        assert!((g_wk.percent.unwrap() - 99.03).abs() < 0.001);
+        assert!((g_3p.percent.unwrap() - 98.65).abs() < 0.001);
+
+        // Account missing from tc_json falls back to tp_json integer pct.
+        let a2 = cards.iter().find(|c| c.name == "agy-standby").unwrap();
+        assert_eq!(a2.status_label, "대기");
+        assert_eq!(
+            a2.gauges.iter().find(|g| g.label == "5시간(Ses)").unwrap().percent,
+            Some(42.0)
+        );
+        assert_eq!(
+            a2.gauges.iter().find(|g| g.label == "주간(Wk)").unwrap().percent,
+            Some(99.0)
+        );
+        assert_eq!(
+            a2.gauges.iter().find(|g| g.label == "3P 그룹(3p)").unwrap().percent,
+            Some(77.0)
+        );
+    }
+
+    #[test]
+    fn offline_config_parses_array_quota_cache_and_classifies_limited_accounts() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-08T08:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let future = now + 3_600_000;
+        let quota_json = json!({
+            "currentAccount": "agy-ok",
+            "accounts": [
+                {
+                    "name": "agy-ok",
+                    "quota": {
+                        "unified5h": 0.40,
+                        "unified5hReset": future,
+                        "unified7d": 0.9882,
+                        "unified7dReset": future,
+                        "agyGroups": {
+                            "gemini": {
+                                "fiveHour": { "utilization": 0.40, "reset": future },
+                                "weekly": { "utilization": 0.9882, "reset": future },
+                                "blockedUntil": null
+                            },
+                            "3p": {
+                                "fiveHour": { "utilization": 0.25, "reset": future },
+                                "weekly": { "utilization": 0.62, "reset": future },
+                                "blockedUntil": null
+                            }
+                        }
+                    },
+                    "rateLimitedUntil": null
+                },
+                {
+                    "name": "agy-wk-limit",
+                    "quota": {
+                        "unified5h": 0.20,
+                        "unified5hReset": future,
+                        "unified7d": 0.9903,
+                        "unified7dReset": future,
+                        "agyGroups": {
+                            "gemini": {
+                                "fiveHour": { "utilization": 0.20, "reset": future },
+                                "weekly": { "utilization": 0.9903, "reset": future },
+                                "blockedUntil": null
+                            }
+                        }
+                    },
+                    "rateLimitedUntil": null
+                },
+                {
+                    "name": "agy-blocked",
+                    "quota": {
+                        "unified5h": 0.10,
+                        "unified5hReset": future,
+                        "unified7d": 0.30,
+                        "unified7dReset": future,
+                        "agyGroups": {
+                            "gemini": {
+                                "fiveHour": { "utilization": 0.10, "reset": future },
+                                "weekly": { "utilization": 0.30, "reset": future },
+                                "blockedUntil": future
+                            }
+                        }
+                    },
+                    "rateLimitedUntil": null
+                },
+                {
+                    "name": "agy-rl",
+                    "quota": {
+                        "unified5h": 0.10,
+                        "unified5hReset": future,
+                        "unified7d": 0.10,
+                        "unified7dReset": future
+                    },
+                    "rateLimitedUntil": future
+                }
+            ]
+        });
+
+        let (cfg_path, quota_path) = temp_config_path_with_quota("agy-offline", &quota_json);
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Agy);
+        cfg.switch_threshold = Some(0.99);
+        cfg.accounts = vec![
+            test_oauth_account("agy-ok", true),
+            test_oauth_account("agy-wk-limit", true),
+            test_oauth_account("agy-blocked", true),
+            test_oauth_account("agy-rl", true),
+            test_oauth_account("agy-off", false),
+        ];
+
+        let (cards, usable_count) =
+            build_accounts_from_offline_config(PoolKind::Agy, &cfg_path, &cfg, now);
+        let _ = std::fs::remove_file(&quota_path);
+
+        assert_eq!(usable_count, 1);
+        let by_name: HashMap<&str, &AccountCardVm> =
+            cards.iter().map(|c| (c.name.as_str(), c)).collect();
+
+        let ok = by_name["agy-ok"];
+        assert!(ok.usable);
+        assert_eq!(ok.status_code, "ready");
+        assert_eq!(ok.status_label, "대기");
+        assert!(ok.order.is_some());
+        let ok_wk = ok.gauges.iter().find(|g| g.label == "주간(Wk)").unwrap();
+        assert!((ok_wk.percent.unwrap() - 98.82).abs() < 0.001);
+        let ok_3p = ok.gauges.iter().find(|g| g.label == "3P 그룹(3p)").unwrap();
+        assert!((ok_3p.percent.unwrap() - 62.0).abs() < 0.001);
+
+        for name in ["agy-wk-limit", "agy-blocked", "agy-rl"] {
+            let c = by_name[name];
+            assert!(!c.usable, "{name} should be unusable");
+            assert_eq!(c.status_code, "limit", "{name} status_code");
+            assert_eq!(c.status_label, "한도", "{name} status_label");
+            assert_eq!(c.order, None, "{name} order");
+        }
+
+        let off = by_name["agy-off"];
+        assert!(!off.usable);
+        assert_eq!(off.status_code, "disabled");
+        assert_eq!(off.status_label, "꺼짐");
+    }
+
+    #[test]
+    fn offline_config_recovers_accounts_when_windows_and_blocks_expired() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-08T08:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let past = now - 60_000;
+        let future = now + 3_600_000;
+        let quota_json = json!({
+            "accounts": [
+                {
+                    "name": "agy-expired-all",
+                    "quota": {
+                        "unified5h": 1.0,
+                        "unified5hReset": past,
+                        "unified7d": 0.995,
+                        "unified7dReset": past,
+                        "agyGroups": {
+                            "gemini": {
+                                "fiveHour": { "utilization": 1.0, "reset": past },
+                                "weekly": { "utilization": 0.995, "reset": past },
+                                "blockedUntil": past
+                            }
+                        }
+                    },
+                    "rateLimitedUntil": past
+                },
+                {
+                    "name": "agy-still-blocked",
+                    "quota": {
+                        "agyGroups": {
+                            "gemini": {
+                                "fiveHour": { "utilization": 1.0, "reset": past },
+                                "weekly": { "utilization": 0.20, "reset": future },
+                                "blockedUntil": future
+                            }
+                        }
+                    },
+                    "rateLimitedUntil": null
+                }
+            ]
+        });
+
+        let (cfg_path, quota_path) = temp_config_path_with_quota("agy-expired", &quota_json);
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Agy);
+        cfg.switch_threshold = Some(0.99);
+        cfg.accounts = vec![
+            test_oauth_account("agy-expired-all", true),
+            test_oauth_account("agy-still-blocked", true),
+        ];
+
+        let (cards, usable_count) =
+            build_accounts_from_offline_config(PoolKind::Agy, &cfg_path, &cfg, now);
+        let _ = std::fs::remove_file(&quota_path);
+
+        assert_eq!(usable_count, 1);
+        let recovered = cards.iter().find(|c| c.name == "agy-expired-all").unwrap();
+        assert!(recovered.usable);
+        assert_eq!(recovered.status_code, "ready");
+        assert_eq!(recovered.status_label, "대기");
+
+        let blocked = cards.iter().find(|c| c.name == "agy-still-blocked").unwrap();
+        assert!(!blocked.usable);
+        assert_eq!(blocked.status_code, "limit");
+        assert_eq!(blocked.status_label, "한도");
+    }
+
+    #[test]
+    fn offline_config_respects_anthropic_ultra_and_grok_pool_rules() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-08T08:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let future = now + 3_600_000;
+
+        // Anthropic Ultra (sessionWindowStated: false) ignores unified5h, still gates on unified7d.
+        let claude_quota = json!({
+            "accounts": [
+                {
+                    "name": "ultra-ok",
+                    "quota": {
+                        "sessionWindowStated": false,
+                        "unified5h": 1.0,
+                        "unified5hReset": future,
+                        "unified7d": 0.50,
+                        "unified7dReset": future
+                    }
+                },
+                {
+                    "name": "ultra-wk-limit",
+                    "quota": {
+                        "sessionWindowStated": false,
+                        "unified7d": 0.99,
+                        "unified7dReset": future
+                    }
+                }
+            ]
+        });
+        let (c_path, c_qpath) = temp_config_path_with_quota("claude-ultra", &claude_quota);
+        let mut c_cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+        c_cfg.switch_threshold = Some(0.99);
+        c_cfg.accounts = vec![
+            test_oauth_account("ultra-ok", true),
+            test_oauth_account("ultra-wk-limit", true),
+        ];
+        let (c_cards, c_usable) =
+            build_accounts_from_offline_config(PoolKind::Anthropic, &c_path, &c_cfg, now);
+        let _ = std::fs::remove_file(&c_qpath);
+        assert_eq!(c_usable, 1);
+        assert!(c_cards.iter().find(|c| c.name == "ultra-ok").unwrap().usable);
+        assert!(!c_cards.iter().find(|c| c.name == "ultra-wk-limit").unwrap().usable);
+
+        // Grok does not meter-gate on unified5h, but still honors rateLimitedUntil > now.
+        let grok_quota = json!({
+            "accounts": [
+                {
+                    "name": "grok-high-meter",
+                    "quota": { "unified5h": 1.0, "unified5hReset": future },
+                    "rateLimitedUntil": null
+                },
+                {
+                    "name": "grok-rl",
+                    "quota": { "unified5h": 0.1, "unified5hReset": future },
+                    "rateLimitedUntil": future
+                }
+            ]
+        });
+        let (g_path, g_qpath) = temp_config_path_with_quota("grok-rules", &grok_quota);
+        let mut g_cfg = TeamProxyConfig::create_default(PoolKind::Grok);
+        g_cfg.accounts = vec![
+            test_oauth_account("grok-high-meter", true),
+            test_oauth_account("grok-rl", true),
+        ];
+        let (g_cards, g_usable) =
+            build_accounts_from_offline_config(PoolKind::Grok, &g_path, &g_cfg, now);
+        let _ = std::fs::remove_file(&g_qpath);
+        assert_eq!(g_usable, 1);
+        assert!(g_cards.iter().find(|c| c.name == "grok-high-meter").unwrap().usable);
+        assert!(!g_cards.iter().find(|c| c.name == "grok-rl").unwrap().usable);
     }
 }

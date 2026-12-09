@@ -55,7 +55,7 @@ fn hold_utilization(
         return Some(n);
     }
     if let (Some(pr), Some(nr)) = (prev_reset, next_reset) {
-        if nr < pr {
+        if nr != pr {
             return Some(n);
         }
     }
@@ -66,6 +66,23 @@ fn hold_utilization(
         }
     }
     Some(n)
+}
+
+/// Round utilization `0.0..=1.0` to an integer percentage `0..=100` consistent with
+/// `switch_threshold`: values strictly below `switch_threshold` never round up to the
+/// threshold percentage, and values at or above never round down below it.
+pub fn threshold_consistent_pct(util: f64, switch_threshold: f64) -> i64 {
+    let clamped = util.clamp(0.0, 1.0);
+    let rounded = (clamped * 100.0).round() as i64;
+    let thr = switch_threshold.clamp(0.0, 1.0);
+    let thr_pct = (thr * 100.0).round() as i64;
+    if clamped < thr && rounded >= thr_pct && thr_pct > 0 {
+        thr_pct - 1
+    } else if clamped >= thr && rounded < thr_pct {
+        thr_pct
+    } else {
+        rounded
+    }
 }
 
 fn parse_iso_ms(raw: &str) -> Option<i64> {
@@ -994,6 +1011,69 @@ impl AccountManager {
         applied || held_by_grace
     }
 
+    pub fn agy_quota_at(&self, account_id: u64) -> Option<i64> {
+        let st = self.state.lock().unwrap();
+        st.account_by_id(account_id).and_then(|a| a.quota.agy_quota_at)
+    }
+
+    pub fn agy_group_near_limit(&self, account_id: u64, group: &str) -> bool {
+        let st = self.state.lock().unwrap();
+        let now = now_ms();
+        let floor = st.switch_threshold - QUOTA_RELEASE_MARGIN;
+        let Some(entry) = st
+            .account_by_id(account_id)
+            .and_then(|a| a.quota.agy_groups.as_ref())
+            .and_then(|g| g.get(group))
+        else {
+            return false;
+        };
+        [&entry.five_hour, &entry.weekly].iter().any(|w| {
+            !w.reset.is_some_and(|r| r <= now) && w.utilization.is_some_and(|u| u >= floor)
+        })
+    }
+
+    pub fn block_agy_group_until_reset(
+        &self,
+        account_id: u64,
+        group: &str,
+        real_exhaustion: bool,
+    ) -> bool {
+        let mut st = self.state.lock().unwrap();
+        let now = now_ms();
+        let floor = st.switch_threshold - QUOTA_RELEASE_MARGIN;
+        let Some(pos) = st.index_of_id(account_id) else {
+            return false;
+        };
+        let Some(entry) = st.accounts[pos]
+            .quota
+            .agy_groups
+            .as_mut()
+            .and_then(|g| g.get_mut(group))
+        else {
+            return false;
+        };
+        let max_reset = [&entry.five_hour, &entry.weekly]
+            .into_iter()
+            .filter(|w| {
+                w.utilization.is_some_and(|u| u >= floor) && w.reset.is_some_and(|r| r > now)
+            })
+            .filter_map(|w| w.reset)
+            .max();
+        let Some(max_reset) = max_reset else {
+            return false;
+        };
+        let prev = entry.blocked_until.unwrap_or(0);
+        let prev_is_real = entry.blocked_reason.is_none() && prev >= max_reset;
+        entry.blocked_until = Some(prev.max(max_reset));
+        if real_exhaustion {
+            entry.blocked_reason = None;
+        } else if !prev_is_real {
+            entry.blocked_reason = Some("near".to_string());
+        }
+        st.reprioritize_if_current_unusable(now);
+        true
+    }
+
     /// Fold an agy `retrieveUserQuotaSummary` into `quota.agyGroups` and mirror `gemini` into unified5h/7d.
     pub fn update_agy_quota(
         &self,
@@ -1004,6 +1084,7 @@ impl AccountManager {
         let mut st = self.state.lock().unwrap();
         let now = now_ms();
         let threshold = st.switch_threshold;
+        let floor = threshold - QUOTA_RELEASE_MARGIN;
         let Some(pos) = st.index_of_id(account_id) else {
             return false;
         };
@@ -1034,7 +1115,9 @@ impl AccountManager {
                     reset: incoming.weekly.reset,
                 },
                 blocked_until: kept_block,
-                blocked_reason: if kept_block.is_some() && old.blocked_reason.as_deref() == Some("near") {
+                blocked_reason: if kept_block.is_some()
+                    && old.blocked_reason.as_deref() == Some("near")
+                {
                     Some("near".to_string())
                 } else {
                     None
@@ -1047,16 +1130,46 @@ impl AccountManager {
         };
         if let Some(grp_name) = exhausted_group {
             if let Some(entry) = next.get_mut(grp_name) {
-                let max_reset = [entry.five_hour.clone(), entry.weekly.clone()]
+                let hard_reset = [&entry.five_hour, &entry.weekly]
                     .into_iter()
                     .filter(|w| {
                         w.reset.is_some_and(|r| r > now)
-                            && (w.utilization.is_none() || w.utilization.is_some_and(|u| u >= threshold))
+                            && (w.utilization.is_none()
+                                || w.utilization.is_some_and(|u| u >= threshold))
                     })
                     .filter_map(|w| w.reset)
                     .max();
-                if let Some(r) = max_reset {
-                    entry.blocked_until = Some(r);
+                if let Some(r) = hard_reset {
+                    let prev = entry.blocked_until.unwrap_or(0);
+                    entry.blocked_until = Some(prev.max(r));
+                    entry.blocked_reason = None;
+                } else {
+                    let near_reset = [&entry.five_hour, &entry.weekly]
+                        .into_iter()
+                        .filter(|w| {
+                            w.reset.is_some_and(|r| r > now)
+                                && w.utilization.is_some_and(|u| u >= floor)
+                        })
+                        .filter_map(|w| w.reset)
+                        .max();
+                    if let Some(r) = near_reset {
+                        let prev = entry.blocked_until.unwrap_or(0);
+                        let prev_is_real = entry.blocked_reason.is_none() && prev >= r;
+                        entry.blocked_until = Some(prev.max(r));
+                        if !prev_is_real {
+                            entry.blocked_reason = Some("near".to_string());
+                        }
+                    }
+                }
+            }
+        }
+        for entry in [&mut next.gemini, &mut next.third_party] {
+            if entry.blocked_reason.as_deref() == Some("near") {
+                let still_near = [&entry.five_hour, &entry.weekly].iter().any(|w| {
+                    !w.reset.is_some_and(|r| r <= now) && w.utilization.is_some_and(|u| u >= floor)
+                });
+                if !still_near {
+                    entry.blocked_until = None;
                     entry.blocked_reason = None;
                 }
             }
@@ -1068,6 +1181,7 @@ impl AccountManager {
         q.unified7d_reset = next.gemini.weekly.reset;
         q.agy_groups = Some(next);
         q.agy_quota_at = Some(now);
+        st.reprioritize_if_current_unusable(now);
         true
     }
 
@@ -1082,10 +1196,14 @@ impl AccountManager {
             .agy_groups
             .get_or_insert_with(AgyGroups::default);
         if let Some(entry) = groups.get_mut(group) {
+            let prev = entry.blocked_until.unwrap_or(0);
             let until = now + duration_ms;
-            entry.blocked_until = Some(entry.blocked_until.unwrap_or(0).max(until));
-            entry.blocked_reason = None;
+            if prev <= now {
+                entry.blocked_reason = None;
+            }
+            entry.blocked_until = Some(prev.max(until));
         }
+        st.reprioritize_if_current_unusable(now);
     }
 
     pub fn agy_recovery_ms(&self, model: Option<&str>) -> Option<i64> {
@@ -2414,6 +2532,16 @@ impl ManagerState {
             .any(|&until| until > now || a.inflight > 0)
     }
 
+    fn is_capacity_cooling_active(&self, a: &LiveAccount, model: Option<&str>, now: i64) -> bool {
+        if let Some(m) = model {
+            return a
+                .capacity_cooldown
+                .get(m)
+                .is_some_and(|&until| until > now);
+        }
+        a.capacity_cooldown.values().any(|&until| until > now)
+    }
+
     fn is_window_near_by_id(&self, id: u64, label: &str, now: i64) -> bool {
         let Some(a) = self.account_by_id(id) else {
             return false;
@@ -2566,16 +2694,22 @@ impl ManagerState {
             return false;
         }
         if self.accounts[pos].status == AccountStatus::Throttled {
-            if let Some(until) = self.accounts[pos].rate_limited_until {
-                if now < until {
-                    return false;
-                }
-                self.accounts[pos].status = AccountStatus::Active;
-                self.accounts[pos].rate_limited_until = None;
+            if self.accounts[pos]
+                .rate_limited_until
+                .is_some_and(|until| now < until)
+            {
+                return false;
             }
+            self.accounts[pos].status = AccountStatus::Active;
+            self.accounts[pos].rate_limited_until = None;
         }
         if self.accounts[pos].status == AccountStatus::Error {
             return false;
+        }
+        if self.accounts[pos].inflight == 0 {
+            self.accounts[pos]
+                .capacity_cooldown
+                .retain(|_, &mut until| until > now);
         }
         if self.is_capacity_cooling(&self.accounts[pos], model, now) {
             return false;
@@ -2595,12 +2729,25 @@ impl ManagerState {
         let Some(pos) = self.index_of_id(id) else {
             return false;
         };
+        if self.accounts[pos].status == AccountStatus::Throttled
+            && self.accounts[pos]
+                .rate_limited_until
+                .is_none_or(|u| now >= u)
+        {
+            self.accounts[pos].status = AccountStatus::Active;
+            self.accounts[pos].rate_limited_until = None;
+        }
+        if self.accounts[pos].inflight == 0 {
+            self.accounts[pos]
+                .capacity_cooldown
+                .retain(|_, &mut until| until > now);
+        }
         let a = &self.accounts[pos];
         let throttled = a.rate_limited_until.is_some_and(|u| now < u);
         if !a.enabled
             || a.status != AccountStatus::Active
             || throttled
-            || self.is_capacity_cooling(a, None, now)
+            || self.is_capacity_cooling_active(a, None, now)
         {
             return false;
         }
@@ -2627,10 +2774,13 @@ impl ManagerState {
                     }) && live_iso(q.requests_reset.as_deref().or(q.resets_at.as_deref())))
             }
         };
+        let throttled = a.rate_limited_until.is_some_and(|u| now < u);
+        let status_ok = a.status == AccountStatus::Active
+            || (a.status == AccountStatus::Throttled && !throttled);
         if !a.enabled
-            || a.status != AccountStatus::Active
-            || a.rate_limited_until.is_some_and(|u| now < u)
-            || self.is_capacity_cooling(a, model, now)
+            || !status_ok
+            || throttled
+            || self.is_capacity_cooling_active(a, model, now)
             || near
         {
             return false;
@@ -2705,7 +2855,7 @@ impl ManagerState {
         let ok = if view_only {
             self.is_usable_view(&self.accounts[pos], None, now)
         } else {
-            self.is_available_by_id(id, None, now) && self.is_usable_now_by_id(id, now)
+            self.is_usable_now_by_id(id, now)
         };
         if ok {
             return None;
@@ -2714,7 +2864,7 @@ impl ManagerState {
         if a.rate_limited_until.is_some_and(|u| now < u) {
             return Some("throttled");
         }
-        if self.is_capacity_cooling(a, None, now) {
+        if self.is_capacity_cooling_active(a, None, now) {
             return Some("cooling");
         }
         Some("limit")
@@ -3215,6 +3365,14 @@ impl ManagerState {
         self.last_eval_at = now;
     }
 
+    fn reprioritize_if_current_unusable(&mut self, now: i64) {
+        if let Some(cur_id) = self.accounts.get(self.current_index).map(|a| a.id) {
+            if !self.is_usable_now_by_id(cur_id, now) {
+                self.reprioritize(now);
+            }
+        }
+    }
+
     fn has_other_available_by_id(&mut self, account_id: u64, now: i64) -> bool {
         let ids: Vec<u64> = self
             .accounts
@@ -3323,8 +3481,8 @@ mod tests {
         am.update_agy_quota(accts[0].id, make_agy_groups(1.0, 0.1, reset_ms), None);
         am.update_agy_quota(accts[1].id, make_agy_groups(0.2, 0.2, reset_ms), None);
 
-        // Even before any request (current_index is still 0), get_status must report agy-2, not null.
-        assert_eq!(am.state.lock().unwrap().current_index, 0);
+        // Exhausting the current account immediately reprioritizes to agy-2.
+        assert_eq!(am.state.lock().unwrap().current_index, 1);
         let status = am.get_status(true);
         assert_eq!(status["currentAccount"], "agy-2");
         assert_eq!(status["currentAccountUuid"], "uuid-agy-2");
@@ -3332,7 +3490,10 @@ mod tests {
         assert_eq!(status["accounts"][0]["usable"], false);
         assert_eq!(status["accounts"][1]["usable"], true);
 
-        // Gemini request must route to agy-2 AND advance current_index from 0 to 1.
+        // Even if current_index is stuck on 0 (e.g. restored snapshot before any request),
+        // get_status still reports agy-2, and a gemini request advances current_index to 1.
+        am.state.lock().unwrap().current_index = 0;
+        assert_eq!(am.get_status(true)["currentAccount"], "agy-2");
         let active = am
             .get_active_account(None, Some("gemini-2.5-pro"))
             .expect("agy-2 should serve gemini-2.5-pro");
@@ -3399,6 +3560,8 @@ mod tests {
         let accts = am_exhausted.list_all_accounts();
         am_exhausted.update_agy_quota(accts[0].id, make_agy_groups(1.0, 0.1, reset_ms), None);
         am_exhausted.update_agy_quota(accts[1].id, make_agy_groups(0.2, 0.2, reset_ms), None);
+        // Simulate startup snapshot restoring current_index on exhausted index-0.
+        am_exhausted.state.lock().unwrap().current_index = 0;
 
         assert!(am_exhausted.apply_startup_priority());
         assert_eq!(am_exhausted.state.lock().unwrap().current_index, 1);
@@ -3424,5 +3587,143 @@ mod tests {
         let am_both_ok = AccountManager::from_config(&cfg_both_ok);
         assert!(!am_both_ok.apply_startup_priority());
         assert_eq!(am_both_ok.state.lock().unwrap().current_index, 0);
+    }
+
+    #[test]
+    fn hold_utilization_releases_when_reset_advances() {
+        let now = 1_000_000i64;
+        let prev_reset = Some(now + 60_000);
+        let threshold = 0.99;
+
+        // Same reset window: holds previous >= threshold within QUOTA_RELEASE_MARGIN.
+        assert_eq!(
+            hold_utilization(Some(0.995), Some(0.985), prev_reset, prev_reset, threshold, now),
+            Some(0.995)
+        );
+        // Reset timestamp advances into a new window (nr > pr): releases previous hold.
+        assert_eq!(
+            hold_utilization(
+                Some(0.995),
+                Some(0.985),
+                prev_reset,
+                Some(now + 18_000_000),
+                threshold,
+                now
+            ),
+            Some(0.985)
+        );
+        // Reset timestamp moves earlier (nr < pr): also releases hold.
+        assert_eq!(
+            hold_utilization(
+                Some(0.995),
+                Some(0.985),
+                prev_reset,
+                Some(now + 30_000),
+                threshold,
+                now
+            ),
+            Some(0.985)
+        );
+        // Previous reset already expired (pr <= now): releases hold.
+        assert_eq!(
+            hold_utilization(
+                Some(0.995),
+                Some(0.985),
+                Some(now - 1),
+                prev_reset,
+                threshold,
+                now
+            ),
+            Some(0.985)
+        );
+    }
+
+    #[test]
+    fn expired_throttled_recovers_to_active_in_get_status_and_is_usable_now() {
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Agy);
+        cfg.accounts = vec![
+            make_agy_account("agy-1", None, None),
+            make_agy_account("agy-2", None, None),
+        ];
+        let am = AccountManager::from_config(&cfg);
+        let now = now_ms();
+
+        {
+            let mut st = am.state.lock().unwrap();
+            st.accounts[0].status = AccountStatus::Throttled;
+            st.accounts[0].rate_limited_until = Some(now - 1_000);
+            st.accounts[1].status = AccountStatus::Throttled;
+            st.accounts[1].rate_limited_until = Some(now + 60_000);
+
+            // Read-only view is already consistent with recovery for expired Throttled.
+            assert!(st.is_usable_view(&st.accounts[0], None, now));
+            assert!(!st.is_usable_view(&st.accounts[1], None, now));
+        }
+
+        let status = am.get_status(true);
+        assert_eq!(status["accounts"][0]["status"], "active");
+        assert_eq!(status["accounts"][0]["usable"], true);
+        assert!(status["accounts"][0]["rateLimitedUntil"].is_null());
+        assert_eq!(status["accounts"][1]["status"], "throttled");
+        assert_eq!(status["accounts"][1]["usable"], false);
+        assert_eq!(status["usableCount"], 1);
+        assert_eq!(status["currentAccount"], "agy-1");
+
+        // Also verify direct is_usable_now_by_id recovery when rate_limited_until is None.
+        {
+            let mut st = am.state.lock().unwrap();
+            let id0 = st.accounts[0].id;
+            st.accounts[0].status = AccountStatus::Throttled;
+            st.accounts[0].rate_limited_until = None;
+            assert!(st.is_usable_now_by_id(id0, now));
+            assert_eq!(st.accounts[0].status, AccountStatus::Active);
+            assert!(st.accounts[0].rate_limited_until.is_none());
+        }
+    }
+
+    #[test]
+    fn expired_capacity_cooldown_with_inflight_stays_usable_and_prunes_when_idle() {
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Agy);
+        cfg.accounts = vec![make_agy_account("agy-1", None, None)];
+        let am = AccountManager::from_config(&cfg);
+        let now = now_ms();
+        let id = am.list_all_accounts()[0].id;
+
+        {
+            let mut st = am.state.lock().unwrap();
+            st.accounts[0]
+                .capacity_cooldown
+                .insert("gemini-2.5-pro".to_string(), now - 1_000);
+            st.accounts[0].inflight = 1;
+
+            // Usability reports true (no active cooldown), while routing serialization stays active.
+            assert!(st.is_usable_view(&st.accounts[0], None, now));
+            assert!(st.is_usable_now_by_id(id, now));
+            assert!(!st.is_available_by_id(id, Some("gemini-2.5-pro"), now));
+            assert_eq!(st.accounts[0].capacity_cooldown.len(), 1);
+        }
+
+        let st_busy = am.get_status(true);
+        assert_eq!(st_busy["accounts"][0]["usable"], true);
+        assert_eq!(st_busy["usableCount"], 1);
+
+        // Once inflight drops to 0, expired cooldown entries are pruned.
+        {
+            let mut st = am.state.lock().unwrap();
+            st.accounts[0].inflight = 0;
+            assert!(st.is_usable_now_by_id(id, now));
+            assert!(st.accounts[0].capacity_cooldown.is_empty());
+        }
+
+        // An active (future) cooldown still marks the account unusable.
+        {
+            let mut st = am.state.lock().unwrap();
+            st.accounts[0]
+                .capacity_cooldown
+                .insert("gemini-2.5-pro".to_string(), now + 60_000);
+            assert!(!st.is_usable_view(&st.accounts[0], None, now));
+            assert!(!st.is_usable_now_by_id(id, now));
+        }
+        assert_eq!(am.get_status(true)["accounts"][0]["usable"], false);
     }
 }

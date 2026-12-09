@@ -18,8 +18,11 @@ use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
+use teamproxy_core::account_manager::threshold_consistent_pct;
 use teamproxy_core::byok::constant_time_key_matches;
-use teamproxy_core::config::{AccountConfig, PoolKind, RemoteClientConfig, RemoteConfig};
+use teamproxy_core::config::{
+    AccountConfig, PoolKind, RemoteClientConfig, RemoteConfig, DEFAULT_SWITCH_THRESHOLD,
+};
 use teamproxy_core::tls::build_http_client;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
@@ -266,10 +269,10 @@ fn iso_opt(val: Option<&Value>) -> Option<String> {
     None
 }
 
-fn gauge(util: Option<f64>, reset: Option<&Value>) -> Value {
+fn gauge(util: Option<f64>, reset: Option<&Value>, switch_threshold: f64) -> Value {
     match util.filter(|u| u.is_finite()) {
         Some(u) => json!({
-            "pct": (u.clamp(0.0, 1.0) * 100.0).round() as i64,
+            "pct": threshold_consistent_pct(u, switch_threshold),
             "resetsAt": iso_opt(reset),
         }),
         None => Value::Null,
@@ -323,6 +326,11 @@ pub fn build_teamproxy_status(
     host_metrics: Value,
 ) -> Value {
     let now_ms = teamproxy_core::config::now_ms();
+    let switch_threshold = snapshot
+        .get("switchThreshold")
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite() && *v > 0.0 && *v <= 1.0)
+        .unwrap_or(DEFAULT_SWITCH_THRESHOLD);
     let pool_key = pool.pool_key();
     let current = snapshot
         .get("currentAccount")
@@ -373,6 +381,7 @@ pub fn build_teamproxy_status(
                 gauge(
                     q.get("unified5h").and_then(|v| v.as_f64()),
                     q.get("unified5hReset"),
+                    switch_threshold,
                 )
             };
             let weekly = if matches!(pool, PoolKind::Grok | PoolKind::Cursor) {
@@ -381,6 +390,7 @@ pub fn build_teamproxy_status(
                 gauge(
                     q.get("unified7d").and_then(|v| v.as_f64()),
                     q.get("unified7dReset"),
+                    switch_threshold,
                 )
             };
             json!({
@@ -397,8 +407,8 @@ pub fn build_teamproxy_status(
                 "session": session,
                 "fiveHourWindow": sws,
                 "weekly": weekly,
-                "fable": fable.map(|f| gauge(f.get("utilization").and_then(|v| v.as_f64()), f.get("reset"))).unwrap_or(Value::Null),
-                "thirdParty": third.map(|t| gauge(t.get("utilization").and_then(|v| v.as_f64()), t.get("reset"))).unwrap_or(Value::Null),
+                "fable": fable.map(|f| gauge(f.get("utilization").and_then(|v| v.as_f64()), f.get("reset"), switch_threshold)).unwrap_or(Value::Null),
+                "thirdParty": third.map(|t| gauge(t.get("utilization").and_then(|v| v.as_f64()), t.get("reset"), switch_threshold)).unwrap_or(Value::Null),
                 "end": if matches!(pool, PoolKind::Anthropic | PoolKind::Codex) {
                     iso_opt(a.get("subscription").and_then(|s| s.get("endsAt")))
                 } else {

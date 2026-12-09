@@ -1975,3 +1975,566 @@ async fn shared_byok_control_api_and_cross_pool_zero_restart_hot_reload() {
     proxy_b.shutdown(Duration::from_secs(2)).await;
     up_handle.abort();
 }
+
+fn two_account_agy_config(upstream_port: u16) -> TeamProxyConfig {
+    let mut cfg = TeamProxyConfig::create_default(PoolKind::Agy);
+    cfg.proxy.port = 0;
+    cfg.proxy.host = Some("127.0.0.1".to_string());
+    cfg.proxy.api_key = Some("tc-agy-test-key-1234567890".to_string());
+    cfg.agy_upstream = Some(format!("http://127.0.0.1:{upstream_port}"));
+    cfg.active_warmup = Some(false);
+    cfg.switch_threshold = Some(0.99);
+    cfg.accounts = vec![
+        AccountConfig {
+            name: "agy-1".to_string(),
+            account_type: "oauth".to_string(),
+            provider: Some("agy".to_string()),
+            access_token: Some("agy-tok-1".to_string()),
+            expires_at: Some(9_999_999_999_999),
+            enabled: Some(true),
+            priority: Some(1),
+            ..Default::default()
+        },
+        AccountConfig {
+            name: "agy-2".to_string(),
+            account_type: "oauth".to_string(),
+            provider: Some("agy".to_string()),
+            access_token: Some("agy-tok-2".to_string()),
+            expires_at: Some(9_999_999_999_999),
+            enabled: Some(true),
+            priority: Some(2),
+            ..Default::default()
+        },
+    ];
+    cfg
+}
+
+#[tokio::test]
+async fn agy_near_limit_capacity_429_blocks_until_reset_fails_over_and_refreshes_proto3_zero() {
+    use teamproxy_core::providers::agy::{AgyGroupQuota, AgyGroups, AgyWindow};
+
+    let future_reset_dt = chrono::Utc::now() + chrono::Duration::hours(1);
+    let future_reset_iso = future_reset_dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let future_reset_ms = chrono::DateTime::parse_from_rfc3339(&future_reset_iso)
+        .unwrap()
+        .timestamp_millis();
+    let reset_iso_up = future_reset_iso.clone();
+
+    let (up_port, captured, up_handle) = spawn_fake_upstream(move |req| {
+        if req.path == "/v1internal:retrieveUserQuotaSummary" {
+            let payload = if req.auth.as_deref() == Some("Bearer agy-tok-1") {
+                // Proto3 omits `remainingFraction` when 0.0 -> parser produces `utilization: None`.
+                json!({
+                    "groups": [{
+                        "displayName": "Gemini",
+                        "buckets": [
+                            { "bucketId": "gemini-5h", "window": "5h", "resetTime": reset_iso_up },
+                            { "bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 0.50, "resetTime": reset_iso_up }
+                        ]
+                    }]
+                })
+            } else {
+                json!({
+                    "groups": [{
+                        "displayName": "Gemini",
+                        "buckets": [
+                            { "bucketId": "gemini-5h", "window": "5h", "remainingFraction": 0.80, "resetTime": reset_iso_up },
+                            { "bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 0.80, "resetTime": reset_iso_up }
+                        ]
+                    }]
+                })
+            };
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::from(payload.to_string())))
+                .unwrap();
+        }
+        if req.path == "/v1internal:generateContent"
+            && req.auth.as_deref() == Some("Bearer agy-tok-1")
+        {
+            return Response::builder()
+                .status(StatusCode::TOO_MANY_REQUESTS)
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::from(
+                    json!({
+                        "error": {
+                            "code": 429,
+                            "message": "No capacity available for model gemini-3-pro",
+                            "status": "RESOURCE_EXHAUSTED",
+                            "details": [
+                                { "@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "MODEL_CAPACITY_EXHAUSTED" },
+                                { "@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "5s" }
+                            ]
+                        }
+                    })
+                    .to_string(),
+                )))
+                .unwrap();
+        }
+        Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from(
+                json!({ "ok": true, "auth": req.auth }).to_string(),
+            )))
+            .unwrap()
+    })
+    .await;
+
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let mut cfg = two_account_agy_config(up_port);
+    isolate_shared_byok(&mut cfg, &tmp_dir);
+    let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+
+    let accts = proxy.account_manager.list_all_accounts();
+    let id1 = accts.iter().find(|a| a.name == "agy-1").unwrap().id;
+    let id2 = accts.iter().find(|a| a.name == "agy-2").unwrap().id;
+
+    // Account 1 is at 98.82% (near 99% threshold); Account 2 is healthy at 20%.
+    proxy.account_manager.update_agy_quota(
+        id1,
+        AgyGroups {
+            gemini: AgyGroupQuota {
+                five_hour: AgyWindow {
+                    utilization: Some(0.9882),
+                    reset: Some(future_reset_ms),
+                },
+                weekly: AgyWindow {
+                    utilization: Some(0.40),
+                    reset: Some(future_reset_ms),
+                },
+                ..Default::default()
+            },
+            third_party: AgyGroupQuota::default(),
+        },
+        None,
+    );
+    proxy.account_manager.update_agy_quota(
+        id2,
+        AgyGroups {
+            gemini: AgyGroupQuota {
+                five_hour: AgyWindow {
+                    utilization: Some(0.20),
+                    reset: Some(future_reset_ms),
+                },
+                weekly: AgyWindow {
+                    utilization: Some(0.20),
+                    reset: Some(future_reset_ms),
+                },
+                ..Default::default()
+            },
+            third_party: AgyGroupQuota::default(),
+        },
+        None,
+    );
+
+    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+    let resp = client
+        .post(format!("{}/v1internal:generateContent", proxy.base_url()))
+        .header("content-type", "application/json")
+        .header("user-agent", "antigravity/cli/1.5.26")
+        .body(r#"{"model":"gemini-3-pro","request":{}}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["auth"], "Bearer agy-tok-2");
+
+    // Immediately after failover, acct-1 must already be blocked until reset (`usable: false`).
+    let immediate = proxy.account_manager.get_status(true);
+    let imm_a1 = immediate["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "agy-1")
+        .unwrap();
+    assert_eq!(imm_a1["usable"], false);
+    assert!(
+        imm_a1["quota"]["agyGroups"]["gemini"]["blockedUntil"]
+            .as_i64()
+            .unwrap_or(0)
+            >= future_reset_ms,
+        "expected acct-1 blocked until reset {future_reset_ms}, got {imm_a1}"
+    );
+
+    // Wait for background post-429 `retrieveUserQuotaSummary` (proto3 omitted remainingFraction)
+    // to confirm real exhaustion and clear `"near"` blockedReason.
+    let mut confirmed = false;
+    for _ in 0..100 {
+        let saw_refresh = captured.lock().unwrap().iter().any(|r| {
+            r.path == "/v1internal:retrieveUserQuotaSummary"
+                && r.auth.as_deref() == Some("Bearer agy-tok-1")
+        });
+        let st = proxy.account_manager.get_status(true);
+        let a1 = st["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == "agy-1")
+            .unwrap();
+        if saw_refresh && a1["quota"]["agyGroups"]["gemini"]["blockedReason"].is_null() {
+            confirmed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        confirmed,
+        "expected post-429 retrieveUserQuotaSummary to confirm real exhaustion (proto3 omitted remainingFraction)"
+    );
+
+    let st: Value = client
+        .get(format!("{}/teamclaude/status", proxy.base_url()))
+        .header("x-api-key", "tc-agy-test-key-1234567890")
+        .header("x-teamcodex-status-identity", "1")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let a1 = st["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "agy-1")
+        .unwrap();
+    assert_eq!(a1["usable"], false);
+    assert!(
+        a1["quota"]["agyGroups"]["gemini"]["blockedUntil"]
+            .as_i64()
+            .unwrap_or(0)
+            >= future_reset_ms
+    );
+    assert!(a1["quota"]["agyGroups"]["gemini"]["blockedReason"].is_null());
+    assert_eq!(st["currentAccount"], "agy-2");
+
+    let tp: Value = client
+        .get(format!("{}/teamproxy/status", proxy.base_url()))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tp_a1 = tp["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "agy-1")
+        .unwrap();
+    let tp_a2 = tp["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "agy-2")
+        .unwrap();
+    assert_eq!(tp_a1["usable"], false);
+    assert_eq!(tp_a1["state"], "limit");
+    assert_eq!(tp_a2["usable"], true);
+    assert_eq!(tp_a2["active"], true);
+
+    proxy.shutdown(Duration::from_secs(2)).await;
+    up_handle.abort();
+}
+
+#[tokio::test]
+async fn agy_near_limit_exhaustion_429_blocks_until_reset_fails_over_and_refreshes_quota() {
+    use teamproxy_core::providers::agy::{AgyGroupQuota, AgyGroups, AgyWindow};
+
+    let future_reset_dt = chrono::Utc::now() + chrono::Duration::hours(1);
+    let future_reset_iso = future_reset_dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let future_reset_ms = chrono::DateTime::parse_from_rfc3339(&future_reset_iso)
+        .unwrap()
+        .timestamp_millis();
+    let reset_iso_up = future_reset_iso.clone();
+
+    let (up_port, captured, up_handle) = spawn_fake_upstream(move |req| {
+        if req.path == "/v1internal:retrieveUserQuotaSummary" {
+            let remaining = if req.auth.as_deref() == Some("Bearer agy-tok-1") {
+                0.0
+            } else {
+                0.80
+            };
+            let payload = json!({
+                "groups": [{
+                    "displayName": "Gemini",
+                    "buckets": [
+                        { "bucketId": "gemini-5h", "window": "5h", "remainingFraction": remaining, "resetTime": reset_iso_up },
+                        { "bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 0.50, "resetTime": reset_iso_up }
+                    ]
+                }]
+            });
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::from(payload.to_string())))
+                .unwrap();
+        }
+        if req.path == "/v1internal:generateContent"
+            && req.auth.as_deref() == Some("Bearer agy-tok-1")
+        {
+            return Response::builder()
+                .status(StatusCode::TOO_MANY_REQUESTS)
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::from(
+                    json!({
+                        "error": {
+                            "code": 429,
+                            "message": "Quota exhausted for model gemini-3-pro",
+                            "status": "RESOURCE_EXHAUSTED",
+                            "details": [
+                                { "@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "QUOTA_EXHAUSTED" },
+                                { "@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "60s" }
+                            ]
+                        }
+                    })
+                    .to_string(),
+                )))
+                .unwrap();
+        }
+        Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from(
+                json!({ "ok": true, "auth": req.auth }).to_string(),
+            )))
+            .unwrap()
+    })
+    .await;
+
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let mut cfg = two_account_agy_config(up_port);
+    isolate_shared_byok(&mut cfg, &tmp_dir);
+    let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+
+    let accts = proxy.account_manager.list_all_accounts();
+    let id1 = accts.iter().find(|a| a.name == "agy-1").unwrap().id;
+    let id2 = accts.iter().find(|a| a.name == "agy-2").unwrap().id;
+
+    proxy.account_manager.update_agy_quota(
+        id1,
+        AgyGroups {
+            gemini: AgyGroupQuota {
+                five_hour: AgyWindow {
+                    utilization: Some(0.9882),
+                    reset: Some(future_reset_ms),
+                },
+                weekly: AgyWindow {
+                    utilization: Some(0.40),
+                    reset: Some(future_reset_ms),
+                },
+                ..Default::default()
+            },
+            third_party: AgyGroupQuota::default(),
+        },
+        None,
+    );
+    proxy.account_manager.update_agy_quota(
+        id2,
+        AgyGroups {
+            gemini: AgyGroupQuota {
+                five_hour: AgyWindow {
+                    utilization: Some(0.20),
+                    reset: Some(future_reset_ms),
+                },
+                weekly: AgyWindow {
+                    utilization: Some(0.20),
+                    reset: Some(future_reset_ms),
+                },
+                ..Default::default()
+            },
+            third_party: AgyGroupQuota::default(),
+        },
+        None,
+    );
+
+    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+    let resp = client
+        .post(format!("{}/v1internal:generateContent", proxy.base_url()))
+        .header("content-type", "application/json")
+        .header("user-agent", "antigravity/cli/1.5.26")
+        .body(r#"{"model":"gemini-3-pro","request":{}}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["auth"], "Bearer agy-tok-2");
+
+    // Exhaustion 429 at near-limit must block until reset immediately with real exhaustion (`blockedReason: null`).
+    let immediate = proxy.account_manager.get_status(true);
+    let imm_a1 = immediate["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "agy-1")
+        .unwrap();
+    assert_eq!(imm_a1["usable"], false);
+    assert!(
+        imm_a1["quota"]["agyGroups"]["gemini"]["blockedUntil"]
+            .as_i64()
+            .unwrap_or(0)
+            >= future_reset_ms
+    );
+    assert!(imm_a1["quota"]["agyGroups"]["gemini"]["blockedReason"].is_null());
+
+    // Wait for background post-429 `retrieveUserQuotaSummary` call.
+    let mut saw_refresh = false;
+    for _ in 0..100 {
+        if captured.lock().unwrap().iter().any(|r| {
+            r.path == "/v1internal:retrieveUserQuotaSummary"
+                && r.auth.as_deref() == Some("Bearer agy-tok-1")
+        }) {
+            saw_refresh = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        saw_refresh,
+        "expected post-429 retrieveUserQuotaSummary call for agy-1"
+    );
+
+    let st = proxy.account_manager.get_status(true);
+    let a1 = st["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "agy-1")
+        .unwrap();
+    assert_eq!(a1["usable"], false);
+    assert!(
+        a1["quota"]["agyGroups"]["gemini"]["blockedUntil"]
+            .as_i64()
+            .unwrap_or(0)
+            >= future_reset_ms
+    );
+    assert!(a1["quota"]["agyGroups"]["gemini"]["blockedReason"].is_null());
+    assert_eq!(st["currentAccount"], "agy-2");
+
+    proxy.shutdown(Duration::from_secs(2)).await;
+    up_handle.abort();
+}
+
+#[tokio::test]
+async fn teamproxy_status_pct_matches_switch_threshold_boundary() {
+    use teamproxy_core::providers::agy::{AgyGroupQuota, AgyGroups, AgyWindow};
+
+    let (up_port, _captured, up_handle) = spawn_fake_upstream(|_| {
+        Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
+            .unwrap()
+    })
+    .await;
+
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let mut cfg = two_account_agy_config(up_port);
+    isolate_shared_byok(&mut cfg, &tmp_dir);
+    let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+
+    let future_reset_ms = teamproxy_core::config::now_ms() + 3_600_000;
+    let accts = proxy.account_manager.list_all_accounts();
+    let id1 = accts.iter().find(|a| a.name == "agy-1").unwrap().id;
+    let id2 = accts.iter().find(|a| a.name == "agy-2").unwrap().id;
+
+    proxy.account_manager.update_agy_quota(
+        id1,
+        AgyGroups {
+            gemini: AgyGroupQuota {
+                five_hour: AgyWindow {
+                    utilization: Some(0.9882),
+                    reset: Some(future_reset_ms),
+                },
+                weekly: AgyWindow {
+                    utilization: Some(0.9903),
+                    reset: Some(future_reset_ms),
+                },
+                ..Default::default()
+            },
+            third_party: AgyGroupQuota {
+                five_hour: AgyWindow {
+                    utilization: Some(0.9882),
+                    reset: Some(future_reset_ms),
+                },
+                weekly: AgyWindow {
+                    utilization: Some(0.20),
+                    reset: Some(future_reset_ms),
+                },
+                ..Default::default()
+            },
+        },
+        None,
+    );
+    proxy.account_manager.update_agy_quota(
+        id2,
+        AgyGroups {
+            gemini: AgyGroupQuota {
+                five_hour: AgyWindow {
+                    utilization: Some(0.20),
+                    reset: Some(future_reset_ms),
+                },
+                weekly: AgyWindow {
+                    utilization: Some(0.9903),
+                    reset: Some(future_reset_ms),
+                },
+                ..Default::default()
+            },
+            third_party: AgyGroupQuota {
+                five_hour: AgyWindow {
+                    utilization: Some(0.9903),
+                    reset: Some(future_reset_ms),
+                },
+                weekly: AgyWindow {
+                    utilization: Some(0.10),
+                    reset: Some(future_reset_ms),
+                },
+                ..Default::default()
+            },
+        },
+        None,
+    );
+
+    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+    let tp: Value = client
+        .get(format!("{}/teamproxy/status", proxy.base_url()))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let a1 = tp["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "agy-1")
+        .unwrap();
+    let a2 = tp["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "agy-2")
+        .unwrap();
+
+    assert_eq!(a1["session"]["pct"], 98, "0.9882 @ 0.99 must display 98: {a1}");
+    assert_eq!(a1["weekly"]["pct"], 99, "0.9903 @ 0.99 must display 99: {a1}");
+    assert_eq!(
+        a1["thirdParty"]["pct"], 98,
+        "0.9882 @ 0.99 on 3p must display 98: {a1}"
+    );
+    assert_eq!(a2["session"]["pct"], 20, "0.20 must display 20: {a2}");
+    assert_eq!(a2["weekly"]["pct"], 99, "0.9903 @ 0.99 must display 99: {a2}");
+    assert_eq!(
+        a2["thirdParty"]["pct"], 99,
+        "0.9903 @ 0.99 on 3p must display 99: {a2}"
+    );
+
+    proxy.shutdown(Duration::from_secs(2)).await;
+    up_handle.abort();
+}

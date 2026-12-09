@@ -2157,7 +2157,11 @@ async fn forward_request(
                     // Direct raw SSE passthrough (Codex / Agy / Grok / streamRecovery=false).
                     let (tx, rx) = mpsc::channel::<std::result::Result<Frame<Bytes>, Infallible>>(32);
                     let am = shared.account_manager.clone();
+                    let warmup = shared.warmup.clone();
                     let acct_id = acct.id;
+                    let refresh_agy_on_end = status.is_success()
+                        && pool == PoolKind::Agy
+                        && is_agy_inference_path(&target);
                     tokio::spawn(async move {
                         let mut stream = response.bytes_stream();
                         while let Some(item) = stream.next().await {
@@ -2171,6 +2175,9 @@ async fn forward_request(
                             }
                         }
                         am.release_account(acct_id);
+                        if refresh_agy_on_end {
+                            warmup.maybe_refresh_agy_quota(acct_id);
+                        }
                     });
                     return build_stream_response(status, &headers, rx);
                 }
@@ -2260,6 +2267,9 @@ async fn forward_request(
                 body,
             } => {
                 shared.account_manager.release_account(acct.id);
+                if status.is_success() && pool == PoolKind::Agy && is_agy_inference_path(&target) {
+                    shared.warmup.maybe_refresh_agy_quota(acct.id);
+                }
                 let body = if pool == PoolKind::Agy
                     && status.is_success()
                     && is_agy_fetch_models_path(&target)
@@ -2332,13 +2342,28 @@ async fn forward_request(
                 if pool == PoolKind::Agy {
                     let cls = classify_agy_429(&body);
                     let grp = agy_model_group(current_model.as_deref());
-                    if is_agy_inference_path(&target) && !cls.capacity {
+                    let near_limit = grp
+                        .is_some_and(|g| shared.account_manager.agy_group_near_limit(acct.id, g));
+                    let exhausted =
+                        grp.is_some() && is_agy_inference_path(&target) && (!cls.capacity || near_limit);
+                    if exhausted {
                         if let Some(g) = grp {
+                            if near_limit {
+                                let _ = shared.account_manager.block_agy_group_until_reset(
+                                    acct.id,
+                                    g,
+                                    !cls.capacity,
+                                );
+                            }
                             let ms = cls
                                 .retry_delay_ms
                                 .unwrap_or(AGY_EXHAUSTED_FALLBACK_MS)
                                 .clamp(1000, 7 * 24 * 60 * 60 * 1000);
                             shared.account_manager.block_agy_group(acct.id, g, ms);
+                            shared.warmup.save_quota_snapshot_now();
+                            shared
+                                .warmup
+                                .refresh_agy_account_in_background(acct.id, Some(g.to_string()));
                         }
                         exclude.insert(acct.id);
                         continue;
