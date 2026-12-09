@@ -544,8 +544,8 @@ fn agy_near_limit_capacity_429_blocks_until_reset_switches_and_auto_releases_on_
     assert!(am.agy_group_near_limit(id1, "gemini"));
     assert!(!am.agy_group_near_limit(id2, "gemini"));
 
-    // Capacity 429 near limit: block_agy_group_until_reset(..., false) followed by block_agy_group.
-    assert!(am.block_agy_group_until_reset(id1, "gemini", false));
+    // Capacity 429 near limit: block_agy_group_until_reset followed by block_agy_group.
+    assert!(am.block_agy_group_until_reset(id1, "gemini"));
     am.block_agy_group(id1, "gemini", 5_000);
 
     let st1 = am.get_status(true);
@@ -579,7 +579,7 @@ fn agy_near_limit_capacity_429_blocks_until_reset_switches_and_auto_releases_on_
 }
 
 #[test]
-fn agy_near_limit_real_exhaustion_429_persists_until_reset_even_on_recovery() {
+fn agy_block_until_reset_and_exhaustion_pin_fullest_explaining_window_not_weekly() {
     let mut cfg = TeamProxyConfig::create_default(PoolKind::Agy);
     cfg.accounts = vec![
         make_account("agy-1", "agy", "tok1"),
@@ -590,11 +590,12 @@ fn agy_near_limit_real_exhaustion_429_persists_until_reset_even_on_recovery() {
     let id1 = accts[0].id;
     let id2 = accts[1].id;
     let reset_5h = now_ms() + 3_600_000;
-    let reset_7d = now_ms() + 86_400_000;
+    let reset_7d = now_ms() + 6 * 86_400_000;
 
+    // 5h is 0.995 (explains the 429), weekly is 0.982 (in band, resets in 6 days).
     am.update_agy_quota(
         id1,
-        make_agy_groups_opt(Some(0.9882), Some(reset_5h), Some(0.20), Some(reset_7d)),
+        make_agy_groups_opt(Some(0.995), Some(reset_5h), Some(0.982), Some(reset_7d)),
         None,
     );
     am.update_agy_quota(
@@ -603,23 +604,35 @@ fn agy_near_limit_real_exhaustion_429_persists_until_reset_even_on_recovery() {
         None,
     );
 
-    assert!(am.block_agy_group_until_reset(id1, "gemini", true));
+    // Near-limit block pins the fullest window (5h), NOT the 6-day weekly reset.
+    assert!(am.block_agy_group_until_reset(id1, "gemini"));
     let st1 = am.get_status(true);
     assert_eq!(st1["accounts"][0]["usable"], false);
     assert_eq!(st1["accounts"][0]["quota"]["agyGroups"]["gemini"]["blockedUntil"], reset_5h);
-    assert!(st1["accounts"][0]["quota"]["agyGroups"]["gemini"]["blockedReason"].is_null());
+    assert_eq!(st1["accounts"][0]["quota"]["agyGroups"]["gemini"]["blockedReason"], "near");
     assert_eq!(st1["currentAccount"], "agy-2");
 
-    // Subsequent 97.5% poll must NOT release a real exhaustion block.
+    // Post-429 real exhaustion refresh also pins only the >= threshold window (5h), not 6-day weekly.
     am.update_agy_quota(
         id1,
-        make_agy_groups_opt(Some(0.975), Some(reset_5h), Some(0.20), Some(reset_7d)),
-        None,
+        make_agy_groups_opt(Some(0.995), Some(reset_5h), Some(0.982), Some(reset_7d)),
+        Some("gemini"),
     );
     let st2 = am.get_status(true);
-    assert_eq!(st2["accounts"][0]["usable"], false);
     assert_eq!(st2["accounts"][0]["quota"]["agyGroups"]["gemini"]["blockedUntil"], reset_5h);
     assert!(st2["accounts"][0]["quota"]["agyGroups"]["gemini"]["blockedReason"].is_null());
+
+    // An active real exhaustion block must not be downgraded to "near" or lifted on recovery.
+    assert!(!am.block_agy_group_until_reset(id1, "gemini"));
+    am.update_agy_quota(
+        id1,
+        make_agy_groups_opt(Some(0.40), Some(reset_5h), Some(0.40), Some(reset_7d)),
+        None,
+    );
+    let st3 = am.get_status(true);
+    assert_eq!(st3["accounts"][0]["usable"], false);
+    assert_eq!(st3["accounts"][0]["quota"]["agyGroups"]["gemini"]["blockedUntil"], reset_5h);
+    assert!(st3["accounts"][0]["quota"]["agyGroups"]["gemini"]["blockedReason"].is_null());
 }
 
 #[test]
@@ -647,7 +660,7 @@ fn agy_proto3_none_exhaustion_blocks_as_real_and_promotes_existing_near_block() 
         make_agy_groups_opt(Some(0.10), Some(reset_5h), Some(0.10), Some(reset_7d)),
         None,
     );
-    assert!(am.block_agy_group_until_reset(id1, "gemini", false));
+    assert!(am.block_agy_group_until_reset(id1, "gemini"));
     assert_eq!(
         am.get_status(true)["accounts"][0]["quota"]["agyGroups"]["gemini"]["blockedReason"],
         "near"
@@ -677,40 +690,55 @@ fn agy_proto3_none_exhaustion_blocks_as_real_and_promotes_existing_near_block() 
 }
 
 #[test]
-fn agy_update_quota_releases_hold_utilization_when_reset_window_advances() {
+fn agy_hold_utilization_survives_later_reset_drift_and_releases_on_earlier_or_expired_reset() {
     let mut cfg = TeamProxyConfig::create_default(PoolKind::Agy);
     cfg.accounts = vec![make_account("agy-1", "agy", "tok1")];
     let am = AccountManager::from_config(&cfg);
     let id = am.list_all_accounts()[0].id;
-    let reset1 = now_ms() + 3_600_000;
-    let reset2 = reset1 + 5 * 3_600_000;
+    let reset_5h = now_ms() + 3_600_000;
     let reset_7d = now_ms() + 86_400_000;
 
-    // Initial exhaustion >= 0.99.
+    // Initial weekly reading >= 0.99.
     am.update_agy_quota(
         id,
-        make_agy_groups_opt(Some(0.995), Some(reset1), Some(0.20), Some(reset_7d)),
+        make_agy_groups_opt(Some(0.20), Some(reset_5h), Some(0.9903), Some(reset_7d)),
         None,
     );
     assert_eq!(am.get_status(true)["accounts"][0]["usable"], false);
 
-    // Same reset window with 0.985 -> hold_utilization preserves 0.995.
+    // 1s later reset drift with 0.989 dip is the SAME window -> keeps 0.9903 hold (JS ae43942).
     am.update_agy_quota(
         id,
-        make_agy_groups_opt(Some(0.985), Some(reset1), Some(0.20), Some(reset_7d)),
+        make_agy_groups_opt(Some(0.20), Some(reset_5h), Some(0.989), Some(reset_7d + 1_000)),
         None,
     );
-    let st_held = am.get_status(true);
-    assert_eq!(st_held["accounts"][0]["quota"]["unified5h"], 0.995);
-    assert_eq!(st_held["accounts"][0]["usable"], false);
+    let st_drift = am.get_status(true);
+    assert_eq!(st_drift["accounts"][0]["quota"]["unified7d"], 0.9903);
+    assert_eq!(st_drift["accounts"][0]["usable"], false);
 
-    // Next window (reset advances to reset2 > reset1) with 0.985 -> hold releases.
+    // Earlier reset (nr < pr) indicates a genuinely new window -> releases hold.
     am.update_agy_quota(
         id,
-        make_agy_groups_opt(Some(0.985), Some(reset2), Some(0.20), Some(reset_7d)),
+        make_agy_groups_opt(Some(0.20), Some(reset_5h), Some(0.985), Some(reset_7d - 60_000)),
         None,
     );
-    let st_released = am.get_status(true);
-    assert_eq!(st_released["accounts"][0]["quota"]["unified5h"], 0.985);
-    assert_eq!(st_released["accounts"][0]["usable"], true);
+    let st_earlier = am.get_status(true);
+    assert_eq!(st_earlier["accounts"][0]["quota"]["unified7d"], 0.985);
+    assert_eq!(st_earlier["accounts"][0]["usable"], true);
+
+    // Expired previous reset (pr <= now) also releases hold.
+    let past_reset = now_ms() - 1_000;
+    am.update_agy_quota(
+        id,
+        make_agy_groups_opt(Some(0.20), Some(reset_5h), Some(0.995), Some(past_reset)),
+        None,
+    );
+    am.update_agy_quota(
+        id,
+        make_agy_groups_opt(Some(0.20), Some(reset_5h), Some(0.985), Some(reset_7d)),
+        None,
+    );
+    let st_expired = am.get_status(true);
+    assert_eq!(st_expired["accounts"][0]["quota"]["unified7d"], 0.985);
+    assert_eq!(st_expired["accounts"][0]["usable"], true);
 }

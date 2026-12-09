@@ -2364,7 +2364,8 @@ async fn agy_near_limit_exhaustion_429_blocks_until_reset_fails_over_and_refresh
     let body: Value = resp.json().await.unwrap();
     assert_eq!(body["auth"], "Bearer agy-tok-2");
 
-    // Exhaustion 429 at near-limit must block until reset immediately with real exhaustion (`blockedReason: null`).
+    // Exhaustion 429 blocks immediately for retryDelay (60s) with real exhaustion (`blockedReason: null`),
+    // then post-429 `retrieveUserQuotaSummary` confirms the exhausted window and extends to its reset.
     let immediate = proxy.account_manager.get_status(true);
     let imm_a1 = immediate["accounts"]
         .as_array()
@@ -2377,25 +2378,37 @@ async fn agy_near_limit_exhaustion_429_blocks_until_reset_fails_over_and_refresh
         imm_a1["quota"]["agyGroups"]["gemini"]["blockedUntil"]
             .as_i64()
             .unwrap_or(0)
-            >= future_reset_ms
+            > teamproxy_core::config::now_ms()
     );
     assert!(imm_a1["quota"]["agyGroups"]["gemini"]["blockedReason"].is_null());
 
-    // Wait for background post-429 `retrieveUserQuotaSummary` call.
-    let mut saw_refresh = false;
+    // Wait for background post-429 `retrieveUserQuotaSummary` call and check that `update_agy_quota`
+    // confirms real exhaustion until `future_reset_ms`.
+    let mut confirmed = false;
     for _ in 0..100 {
-        if captured.lock().unwrap().iter().any(|r| {
+        let saw_req = captured.lock().unwrap().iter().any(|r| {
             r.path == "/v1internal:retrieveUserQuotaSummary"
                 && r.auth.as_deref() == Some("Bearer agy-tok-1")
-        }) {
-            saw_refresh = true;
+        });
+        let st_check = proxy.account_manager.get_status(true);
+        let a1_check = st_check["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == "agy-1")
+            .unwrap();
+        let blocked_until = a1_check["quota"]["agyGroups"]["gemini"]["blockedUntil"]
+            .as_i64()
+            .unwrap_or(0);
+        if saw_req && blocked_until >= future_reset_ms {
+            confirmed = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(
-        saw_refresh,
-        "expected post-429 retrieveUserQuotaSummary call for agy-1"
+        confirmed,
+        "expected post-429 retrieveUserQuotaSummary to confirm exhaustion until future_reset_ms"
     );
 
     let st = proxy.account_manager.get_status(true);
@@ -2534,6 +2547,275 @@ async fn teamproxy_status_pct_matches_switch_threshold_boundary() {
         a2["thirdParty"]["pct"], 99,
         "0.9903 @ 0.99 on 3p must display 99: {a2}"
     );
+
+    proxy.shutdown(Duration::from_secs(2)).await;
+    up_handle.abort();
+}
+
+#[tokio::test]
+async fn agy_single_flight_refresh_queues_pending_exhausted_group_without_dropping() {
+    use http_body_util::BodyExt;
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use teamproxy_core::providers::agy::{AgyGroupQuota, AgyGroups, AgyWindow};
+    use tokio::net::TcpListener;
+    use tokio::sync::Notify;
+
+    let future_reset_dt = chrono::Utc::now() + chrono::Duration::hours(2);
+    let future_reset_iso = future_reset_dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let future_reset_ms = chrono::DateTime::parse_from_rfc3339(&future_reset_iso)
+        .unwrap()
+        .timestamp_millis();
+
+    let first_started = Arc::new(Notify::new());
+    let release_first = Arc::new(Notify::new());
+    let quota_calls = Arc::new(AtomicUsize::new(0));
+    let quota_inflight = Arc::new(AtomicUsize::new(0));
+    let quota_max_inflight = Arc::new(AtomicUsize::new(0));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_port = listener.local_addr().unwrap().port();
+    let first_started_srv = first_started.clone();
+    let release_first_srv = release_first.clone();
+    let quota_calls_srv = quota_calls.clone();
+    let quota_inflight_srv = quota_inflight.clone();
+    let quota_max_inflight_srv = quota_max_inflight.clone();
+    let reset_iso_srv = future_reset_iso.clone();
+
+    let up_handle = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let first_started = first_started_srv.clone();
+            let release_first = release_first_srv.clone();
+            let quota_calls = quota_calls_srv.clone();
+            let quota_inflight = quota_inflight_srv.clone();
+            let quota_max_inflight = quota_max_inflight_srv.clone();
+            let reset_iso = reset_iso_srv.clone();
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let _ = http1::Builder::new()
+                    .serve_connection(
+                        io,
+                        service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                            let first_started = first_started.clone();
+                            let release_first = release_first.clone();
+                            let quota_calls = quota_calls.clone();
+                            let quota_inflight = quota_inflight.clone();
+                            let quota_max_inflight = quota_max_inflight.clone();
+                            let reset_iso = reset_iso.clone();
+                            async move {
+                                let path = req.uri().path().to_string();
+                                let auth = req
+                                    .headers()
+                                    .get("authorization")
+                                    .and_then(|v| v.to_str().ok())
+                                    .map(str::to_string);
+                                let _ = req.into_body().collect().await;
+
+                                if path == "/v1internal:retrieveUserQuotaSummary" {
+                                    let call_no = quota_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                                    let cur = quota_inflight.fetch_add(1, Ordering::SeqCst) + 1;
+                                    quota_max_inflight.fetch_max(cur, Ordering::SeqCst);
+                                    if call_no == 1 {
+                                        first_started.notify_one();
+                                        release_first.notified().await;
+                                    }
+                                    quota_inflight.fetch_sub(1, Ordering::SeqCst);
+                                    let payload = json!({
+                                        "groups": [
+                                            {
+                                                "displayName": "Gemini",
+                                                "buckets": [
+                                                    { "bucketId": "gemini-5h", "window": "5h", "resetTime": reset_iso },
+                                                    { "bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 0.60, "resetTime": reset_iso }
+                                                ]
+                                            },
+                                            {
+                                                "displayName": "Claude",
+                                                "buckets": [
+                                                    { "bucketId": "3p-5h", "window": "5h", "resetTime": reset_iso },
+                                                    { "bucketId": "3p-weekly", "window": "weekly", "remainingFraction": 0.60, "resetTime": reset_iso }
+                                                ]
+                                            }
+                                        ]
+                                    });
+                                    return Ok::<_, std::convert::Infallible>(
+                                        Response::builder()
+                                            .status(StatusCode::OK)
+                                            .header("content-type", "application/json")
+                                            .body(Full::new(Bytes::from(payload.to_string())))
+                                            .unwrap(),
+                                    );
+                                }
+
+                                if path == "/v1internal:generateContent"
+                                    && auth.as_deref() == Some("Bearer agy-tok-1")
+                                {
+                                    return Ok(Response::builder()
+                                        .status(StatusCode::TOO_MANY_REQUESTS)
+                                        .header("content-type", "application/json")
+                                        .body(Full::new(Bytes::from(
+                                            json!({
+                                                "error": {
+                                                    "code": 429,
+                                                    "message": "Quota exhausted",
+                                                    "status": "RESOURCE_EXHAUSTED",
+                                                    "details": [
+                                                        { "@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "QUOTA_EXHAUSTED" },
+                                                        { "@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "60s" }
+                                                    ]
+                                                }
+                                            })
+                                            .to_string(),
+                                        )))
+                                        .unwrap());
+                                }
+
+                                Ok(Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "application/json")
+                                    .body(Full::new(Bytes::from(
+                                        json!({ "ok": true, "auth": auth }).to_string(),
+                                    )))
+                                    .unwrap())
+                            }
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let mut cfg = two_account_agy_config(up_port);
+    isolate_shared_byok(&mut cfg, &tmp_dir);
+    let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+
+    let accts = proxy.account_manager.list_all_accounts();
+    let id1 = accts.iter().find(|a| a.name == "agy-1").unwrap().id;
+    let id2 = accts.iter().find(|a| a.name == "agy-2").unwrap().id;
+    let init_groups_1 = AgyGroups {
+        gemini: AgyGroupQuota {
+            five_hour: AgyWindow {
+                utilization: Some(0.50),
+                reset: Some(future_reset_ms),
+            },
+            weekly: AgyWindow {
+                utilization: Some(0.40),
+                reset: Some(future_reset_ms),
+            },
+            ..Default::default()
+        },
+        third_party: AgyGroupQuota {
+            five_hour: AgyWindow {
+                utilization: Some(0.50),
+                reset: Some(future_reset_ms),
+            },
+            weekly: AgyWindow {
+                utilization: Some(0.40),
+                reset: Some(future_reset_ms),
+            },
+            ..Default::default()
+        },
+    };
+    let init_groups_2 = AgyGroups {
+        gemini: AgyGroupQuota {
+            five_hour: AgyWindow {
+                utilization: Some(0.20),
+                reset: Some(future_reset_ms),
+            },
+            weekly: AgyWindow {
+                utilization: Some(0.20),
+                reset: Some(future_reset_ms),
+            },
+            ..Default::default()
+        },
+        // Mark 3p exhausted on agy-2 so the 3p request routes to agy-1 while agy-1's first refresh is paused.
+        third_party: AgyGroupQuota {
+            five_hour: AgyWindow {
+                utilization: Some(0.995),
+                reset: Some(future_reset_ms),
+            },
+            weekly: AgyWindow {
+                utilization: Some(0.40),
+                reset: Some(future_reset_ms),
+            },
+            ..Default::default()
+        },
+    };
+    proxy.account_manager.update_agy_quota(id1, init_groups_1, None);
+    proxy.account_manager.update_agy_quota(id2, init_groups_2, None);
+
+    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+
+    // 1. Gemini exhaustion 429 on agy-1 starts the first background refresh and pauses at the upstream barrier.
+    let resp1 = client
+        .post(format!("{}/v1internal:generateContent", proxy.base_url()))
+        .header("content-type", "application/json")
+        .header("user-agent", "antigravity/cli/1.5.26")
+        .body(r#"{"model":"gemini-3-pro","request":{}}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp1.status(), StatusCode::OK);
+    tokio::time::timeout(Duration::from_secs(5), first_started.notified())
+        .await
+        .expect("first background retrieveUserQuotaSummary should start");
+
+    // 2. While the first refresh is still in-flight, a 3p exhaustion 429 arrives on agy-1.
+    //    `3p` is still routable on agy-1 (and exhausted on agy-2), so agy-1 is selected,
+    //    gets 429, and queues `"3p"` in `agy_pending_exhausted` instead of spawning a concurrent refresh.
+    let resp2 = client
+        .post(format!("{}/v1internal:generateContent", proxy.base_url()))
+        .header("content-type", "application/json")
+        .header("user-agent", "antigravity/cli/1.5.26")
+        .body(r#"{"model":"claude-sonnet-4-5","request":{}}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // Single-flight invariant: still only 1 refresh in flight while paused.
+    assert_eq!(quota_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(quota_max_inflight.load(Ordering::SeqCst), 1);
+
+    // 3. Release the first refresh; the queued `"3p"` exhausted group must run sequentially next.
+    release_first.notify_one();
+    let mut both_confirmed = false;
+    for _ in 0..100 {
+        let calls = quota_calls.load(Ordering::SeqCst);
+        let st = proxy.account_manager.get_status(true);
+        let a1 = st["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == "agy-1")
+            .unwrap();
+        let g_until = a1["quota"]["agyGroups"]["gemini"]["blockedUntil"]
+            .as_i64()
+            .unwrap_or(0);
+        let p_until = a1["quota"]["agyGroups"]["3p"]["blockedUntil"]
+            .as_i64()
+            .unwrap_or(0);
+        let g_real = a1["quota"]["agyGroups"]["gemini"]["blockedReason"].is_null();
+        let p_real = a1["quota"]["agyGroups"]["3p"]["blockedReason"].is_null();
+        if calls >= 2 && g_until >= future_reset_ms && p_until >= future_reset_ms && g_real && p_real {
+            both_confirmed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        both_confirmed,
+        "queued 3p exhaustion refresh must run sequentially after gemini refresh (calls={})",
+        quota_calls.load(Ordering::SeqCst)
+    );
+    assert_eq!(quota_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(quota_max_inflight.load(Ordering::SeqCst), 1);
 
     proxy.shutdown(Duration::from_secs(2)).await;
     up_handle.abort();

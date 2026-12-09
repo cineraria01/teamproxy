@@ -2348,11 +2348,10 @@ async fn forward_request(
                         grp.is_some() && is_agy_inference_path(&target) && (!cls.capacity || near_limit);
                     if exhausted {
                         if let Some(g) = grp {
-                            if near_limit {
+                            if cls.capacity && near_limit {
                                 let _ = shared.account_manager.block_agy_group_until_reset(
                                     acct.id,
                                     g,
-                                    !cls.capacity,
                                 );
                             }
                             let ms = cls

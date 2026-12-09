@@ -42,6 +42,11 @@ pub const CODEX_MODEL_UNSUPPORTED_TTL_MS: i64 = 30 * 60 * 1000;
 pub const ANTHROPIC_MODEL_NOT_FOUND_TTL_MS: i64 = 6 * 60 * 60 * 1000;
 pub const REFRESH_SWEEP_RETRY_MS: i64 = 5 * 60 * 1000;
 
+// Keep an over-threshold reading when the new one only dips back into the
+// band, so every reader of the stored number (selection, is_usable_view, status)
+// stays limited together. A reset that has passed, or moved earlier, is a new
+// window. A reset that only moves later is the same window: an idle 5h reset
+// slides forward by minutes between polls, and a 1s drift must not release (JS ae43942).
 fn hold_utilization(
     previous: Option<f64>,
     next: Option<f64>,
@@ -55,7 +60,7 @@ fn hold_utilization(
         return Some(n);
     }
     if let (Some(pr), Some(nr)) = (prev_reset, next_reset) {
-        if nr != pr {
+        if nr < pr {
             return Some(n);
         }
     }
@@ -1032,12 +1037,11 @@ impl AccountManager {
         })
     }
 
-    pub fn block_agy_group_until_reset(
-        &self,
-        account_id: u64,
-        group: &str,
-        real_exhaustion: bool,
-    ) -> bool {
+    /// A near-limit capacity 429 counts as the fullest window of `group` being spent.
+    /// Hold that group until that window's reset (tie-breaking on the earlier reset),
+    /// marked `"near"` so a later clear drop below the margin lifts it; an active real
+    /// exhaustion block is left alone (matches JS `ae43942`).
+    pub fn block_agy_group_until_reset(&self, account_id: u64, group: &str) -> bool {
         let mut st = self.state.lock().unwrap();
         let now = now_ms();
         let floor = st.switch_threshold - QUOTA_RELEASE_MARGIN;
@@ -1052,24 +1056,26 @@ impl AccountManager {
         else {
             return false;
         };
-        let max_reset = [&entry.five_hour, &entry.weekly]
+        let mut windows: Vec<(f64, i64)> = [&entry.five_hour, &entry.weekly]
             .into_iter()
-            .filter(|w| {
-                w.utilization.is_some_and(|u| u >= floor) && w.reset.is_some_and(|r| r > now)
+            .filter_map(|w| {
+                let u = w.utilization.filter(|v| v.is_finite() && *v >= floor)?;
+                let r = w.reset.filter(|&r| r > now)?;
+                Some((u, r))
             })
-            .filter_map(|w| w.reset)
-            .max();
-        let Some(max_reset) = max_reset else {
+            .collect();
+        if windows.is_empty() {
             return false;
-        };
-        let prev = entry.blocked_until.unwrap_or(0);
-        let prev_is_real = entry.blocked_reason.is_none() && prev >= max_reset;
-        entry.blocked_until = Some(prev.max(max_reset));
-        if real_exhaustion {
-            entry.blocked_reason = None;
-        } else if !prev_is_real {
-            entry.blocked_reason = Some("near".to_string());
         }
+        // Fullest window first; a tie takes the earlier reset.
+        windows.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        if entry.blocked_reason.as_deref() != Some("near")
+            && entry.blocked_until.is_some_and(|b| b > now)
+        {
+            return false;
+        }
+        entry.blocked_until = Some(windows[0].1);
+        entry.blocked_reason = Some("near".to_string());
         st.reprioritize_if_current_unusable(now);
         true
     }
@@ -1144,15 +1150,16 @@ impl AccountManager {
                     entry.blocked_until = Some(prev.max(r));
                     entry.blocked_reason = None;
                 } else {
-                    let near_reset = [&entry.five_hour, &entry.weekly]
+                    let mut near_windows: Vec<(f64, i64)> = [&entry.five_hour, &entry.weekly]
                         .into_iter()
-                        .filter(|w| {
-                            w.reset.is_some_and(|r| r > now)
-                                && w.utilization.is_some_and(|u| u >= floor)
+                        .filter_map(|w| {
+                            let u = w.utilization.filter(|v| v.is_finite() && *v >= floor)?;
+                            let r = w.reset.filter(|&r| r > now)?;
+                            Some((u, r))
                         })
-                        .filter_map(|w| w.reset)
-                        .max();
-                    if let Some(r) = near_reset {
+                        .collect();
+                    near_windows.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                    if let Some(&(_, r)) = near_windows.first() {
                         let prev = entry.blocked_until.unwrap_or(0);
                         let prev_is_real = entry.blocked_reason.is_none() && prev >= r;
                         entry.blocked_until = Some(prev.max(r));
@@ -3590,7 +3597,7 @@ mod tests {
     }
 
     #[test]
-    fn hold_utilization_releases_when_reset_advances() {
+    fn hold_utilization_keeps_later_reset_and_releases_on_earlier_or_expired_reset() {
         let now = 1_000_000i64;
         let prev_reset = Some(now + 60_000);
         let threshold = 0.99;
@@ -3600,7 +3607,18 @@ mod tests {
             hold_utilization(Some(0.995), Some(0.985), prev_reset, prev_reset, threshold, now),
             Some(0.995)
         );
-        // Reset timestamp advances into a new window (nr > pr): releases previous hold.
+        // Reset timestamp drifts later (+1s or +5h while old window is still live): same window, keeps hold (JS ae43942).
+        assert_eq!(
+            hold_utilization(
+                Some(0.9903),
+                Some(0.989),
+                prev_reset,
+                Some(now + 61_000),
+                threshold,
+                now
+            ),
+            Some(0.9903)
+        );
         assert_eq!(
             hold_utilization(
                 Some(0.995),
@@ -3610,9 +3628,9 @@ mod tests {
                 threshold,
                 now
             ),
-            Some(0.985)
+            Some(0.995)
         );
-        // Reset timestamp moves earlier (nr < pr): also releases hold.
+        // Reset timestamp moves earlier (nr < pr): new window, releases hold.
         assert_eq!(
             hold_utilization(
                 Some(0.995),
@@ -3624,7 +3642,7 @@ mod tests {
             ),
             Some(0.985)
         );
-        // Previous reset already expired (pr <= now): releases hold.
+        // Previous reset already expired (pr <= now): new window, releases hold.
         assert_eq!(
             hold_utilization(
                 Some(0.995),
@@ -3635,6 +3653,11 @@ mod tests {
                 now
             ),
             Some(0.985)
+        );
+        // Clear drop below release margin (0.975 < 0.98): releases hold even on same window.
+        assert_eq!(
+            hold_utilization(Some(0.995), Some(0.975), prev_reset, prev_reset, threshold, now),
+            Some(0.975)
         );
     }
 
