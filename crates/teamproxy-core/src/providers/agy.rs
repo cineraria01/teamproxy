@@ -4,13 +4,15 @@
 
 use crate::config::{now_ms, TeamProxyConfig};
 use crate::providers::{
-    create_pkce, decode_jwt_payload, random_oauth_state, OAuthCallbackServer, RefreshError,
-    RefreshedTokens,
+    child_env_os, create_pkce, decode_jwt_payload, json_finite_f64, oauth_response_expires_at,
+    random_oauth_state, OAuthCallbackServer, RefreshError, RefreshedTokens,
 };
 use crate::tls::build_http_client;
 use anyhow::{anyhow, Result};
-use base64::engine::general_purpose::STANDARD;
+use base64::alphabet;
+use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use base64::Engine;
+use std::ffi::OsString;
 use chrono::DateTime;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -66,10 +68,32 @@ pub struct AgyCredentials {
     pub client_id: Option<String>,
 }
 
+/// Node `Buffer.from(text, 'base64')` leniency: whitespace/newlines anywhere, missing or extra `=`
+/// padding, URL-safe `-`/`_`, and non-canonical trailing bits are all accepted.
+fn decode_lenient_base64(text: &str) -> Result<Vec<u8>> {
+    const LENIENT: GeneralPurpose = GeneralPurpose::new(
+        &alphabet::STANDARD,
+        GeneralPurposeConfig::new()
+            .with_decode_padding_mode(DecodePaddingMode::Indifferent)
+            .with_decode_allow_trailing_bits(true),
+    );
+    let cleaned: String = text
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .map(|c| match c {
+            '-' => '+',
+            '_' => '/',
+            other => other,
+        })
+        .collect();
+    let unpadded = cleaned.trim_end_matches('=');
+    Ok(LENIENT.decode(unpadded)?)
+}
+
 pub fn parse_agy_stored_login(raw: &str) -> Result<Value> {
     let trimmed = raw.strip_prefix('\u{feff}').unwrap_or(raw).trim();
     let json_text = if let Some(b64) = trimmed.strip_prefix(KEYRING_PREFIX) {
-        let bytes = STANDARD.decode(b64.trim())?;
+        let bytes = decode_lenient_base64(b64)?;
         let s = String::from_utf8(bytes)?;
         s.strip_prefix('\u{feff}').unwrap_or(&s).to_string()
     } else {
@@ -363,8 +387,8 @@ pub async fn refresh_agy_access_token(
     token_url_override: Option<&str>,
 ) -> std::result::Result<RefreshedTokens, RefreshError> {
     let (Some(cid), Some(csec)) = (
-        client_id.filter(|s| !s.is_empty()),
-        client_secret.filter(|s| !s.is_empty()),
+        client_id.map(str::trim).filter(|s| !s.is_empty()),
+        client_secret.map(str::trim).filter(|s| !s.is_empty()),
     ) else {
         return Err(RefreshError {
             message: "Antigravity OAuth client is not configured (agyOAuthClientId / agyOAuthClientSecret)".to_string(),
@@ -421,7 +445,6 @@ pub async fn refresh_agy_access_token(
         .filter(|s| !s.is_empty())
         .unwrap_or(refresh_token)
         .to_string();
-    let secs = data.get("expires_in").and_then(|v| v.as_i64()).unwrap_or(3600);
     Ok(RefreshedTokens {
         access_token,
         refresh_token: Some(next_refresh),
@@ -432,7 +455,7 @@ pub async fn refresh_agy_access_token(
         account_id: None,
         email: None,
         plan_type: None,
-        expires_at: Some(now_ms() + secs * 1000),
+        expires_at: Some(oauth_response_expires_at(&data, now_ms(), 3600)),
     })
 }
 
@@ -510,11 +533,11 @@ where
         ));
     }
     let data: Value = serde_json::from_str(&text)?;
-    let secs = data.get("expires_in").and_then(|v| v.as_i64()).unwrap_or(3600);
-    let expiry_iso = chrono::Utc::now()
-        .checked_add_signed(chrono::Duration::seconds(secs))
-        .unwrap_or_else(chrono::Utc::now)
-        .to_rfc3339();
+    let expiry_iso = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
+        oauth_response_expires_at(&data, now_ms(), 3600),
+    )
+    .unwrap_or_else(chrono::Utc::now)
+    .to_rfc3339();
     let stored = json!({
         "token": {
             "access_token": data.get("access_token"),
@@ -582,28 +605,41 @@ pub async fn load_agy_code_assist(
     })
 }
 
+/// `null` (or a missing field, via `#[serde(default)]`) reads as the type's default, so a partly
+/// damaged `.quota.json` keeps every group it still can instead of dropping the whole block.
+fn null_as_default<'de, D, T>(de: D) -> std::result::Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(de)?.unwrap_or_default())
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct AgyWindow {
     pub utilization: Option<f64>,
     pub reset: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct AgyGroupQuota {
+    #[serde(deserialize_with = "null_as_default")]
     pub five_hour: AgyWindow,
+    #[serde(deserialize_with = "null_as_default")]
     pub weekly: AgyWindow,
-    #[serde(default)]
     pub blocked_until: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub blocked_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AgyGroups {
+    #[serde(deserialize_with = "null_as_default")]
     pub gemini: AgyGroupQuota,
-    #[serde(rename = "3p")]
+    #[serde(rename = "3p", deserialize_with = "null_as_default")]
     pub third_party: AgyGroupQuota,
 }
 
@@ -753,9 +789,11 @@ pub fn parse_agy_quota_summary(payload: &Value) -> AgyGroups {
             let Some(name) = bucket_group(bucket, group) else {
                 continue;
             };
+            // `window || bucketId suffix` — an empty window string falls back like a missing one.
             let window = bucket
                 .get("window")
                 .and_then(|v| v.as_str())
+                .filter(|w| !w.is_empty())
                 .or_else(|| {
                     bucket
                         .get("bucketId")
@@ -768,10 +806,7 @@ pub fn parse_agy_quota_summary(payload: &Value) -> AgyGroups {
             if !is_5h && !is_weekly {
                 continue;
             }
-            let remaining = bucket
-                .get("remainingFraction")
-                .and_then(|v| v.as_f64())
-                .filter(|v| v.is_finite());
+            let remaining = json_finite_f64(bucket.get("remainingFraction"));
             let reset = bucket
                 .get("resetTime")
                 .and_then(|v| v.as_str())
@@ -980,12 +1015,13 @@ pub fn resolve_agy_bin() -> PathBuf {
     teamproxy_platform::resolve_binary_in_path("agy").unwrap_or_else(|| PathBuf::from("agy"))
 }
 
-pub fn build_agy_run_env(port: u16) -> HashMap<String, String> {
-    let mut env: HashMap<String, String> = std::env::vars().collect();
-    env.insert("CLOUD_CODE_URL".to_string(), format!("http://127.0.0.1:{port}"));
-    env.remove("TEAMCLAUDE_PROVIDER");
-    env.remove("TEAMCLAUDE_CONFIG");
-    env
+/// `agy run` env: the user's own (non-UTF-8 entries kept) with Cloud Code pointed at the proxy and
+/// the pool selectors dropped so a pool CLI agy spawns is not pointed at the TeamAgy config.
+pub fn build_agy_run_env(port: u16) -> HashMap<OsString, OsString> {
+    child_env_os(
+        &[("CLOUD_CODE_URL", format!("http://127.0.0.1:{port}"))],
+        &["TEAMCLAUDE_PROVIDER", "TEAMCLAUDE_CONFIG"],
+    )
 }
 
 #[cfg(test)]
@@ -1072,5 +1108,81 @@ mod tests {
         assert!(cat
             .preserve_response(br#"{"error":{"code":429}}"#, t0, ttl)
             .is_none());
+    }
+
+    use crate::providers::test_support::{spawn_mock, MockResponse};
+
+    #[test]
+    fn quota_summary_empty_window_falls_back_to_the_bucket_id() {
+        let payload = json!({
+            "groups": [{
+                "buckets": [
+                    { "bucketId": "gemini-5h", "window": "", "remainingFraction": 0.25,
+                      "resetTime": "2030-01-01T00:00:00Z" },
+                    { "bucketId": "3p-weekly", "window": "", "remainingFraction": "0.5" }
+                ]
+            }]
+        });
+        let g = parse_agy_quota_summary(&payload);
+        assert_eq!(g.gemini.five_hour.utilization, Some(0.75));
+        assert!(g.gemini.five_hour.reset.is_some());
+        assert_eq!(g.third_party.weekly.utilization, Some(0.5));
+    }
+
+    #[test]
+    fn stored_login_base64_tolerates_whitespace_and_missing_padding() {
+        let json_text = r#"{"token":{"access_token":"a","refresh_token":"r"}}"#;
+        let b64 = STANDARD_FOR_TEST.encode(json_text);
+        let unpadded = b64.trim_end_matches('=');
+        let wrapped: String = unpadded
+            .as_bytes()
+            .chunks(10)
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n ");
+        let v = parse_agy_stored_login(&format!("{KEYRING_PREFIX}{wrapped}\r\n")).unwrap();
+        assert_eq!(v["token"]["refresh_token"], "r");
+        let padded = parse_agy_stored_login(&format!("{KEYRING_PREFIX}{b64}")).unwrap();
+        assert_eq!(padded, v);
+    }
+
+    const STANDARD_FOR_TEST: GeneralPurpose =
+        GeneralPurpose::new(&alphabet::STANDARD, GeneralPurposeConfig::new());
+
+    #[tokio::test]
+    async fn refresh_trims_the_oauth_client_and_skips_non_positive_lifetimes() {
+        let mock =
+            spawn_mock(|_| MockResponse::json(200, r#"{"access_token":"new","expires_in":0}"#)).await;
+        let before = now_ms();
+        let t = refresh_agy_access_token("rt", Some(" cid \n"), Some("\tsecret "), Some(&mock.url("/token")))
+            .await
+            .unwrap();
+        assert_eq!(t.access_token, "new");
+        assert!(t.expires_at.unwrap() >= before + 3_600_000);
+        let first = mock.requests.lock().unwrap()[0].clone();
+        assert!(first.body.contains("client_id=cid&"), "{}", first.body);
+        assert!(first.body.ends_with("client_secret=secret"), "{}", first.body);
+        assert_eq!(
+            first.header("content-type"),
+            Some("application/x-www-form-urlencoded")
+        );
+
+        let blank = refresh_agy_access_token("rt", Some("  "), Some("s"), Some(&mock.url("/token")))
+            .await
+            .unwrap_err();
+        assert!(blank.invalid_client);
+    }
+
+    #[test]
+    fn quota_groups_survive_partial_snapshot_damage() {
+        let g: AgyGroups = serde_json::from_value(json!({
+            "gemini": { "fiveHour": null, "weekly": { "utilization": 0.5 } }
+        }))
+        .unwrap();
+        assert_eq!(g.gemini.weekly.utilization, Some(0.5));
+        assert!(g.gemini.five_hour.utilization.is_none());
+        assert!(g.third_party.weekly.utilization.is_none());
+        let null_group: AgyGroups = serde_json::from_value(json!({ "3p": null })).unwrap();
+        assert!(null_group.gemini.blocked_until.is_none());
     }
 }

@@ -1,14 +1,18 @@
 //! Codex (ChatGPT OAuth) credentials import, token refresh/revoke, `/wham/usage`,
 //! native 429 body, and CLI proxy argument builder.
 
-use crate::config::now_ms;
-use crate::providers::{decode_jwt_payload, RefreshError, RefreshedTokens};
+use crate::config::{now_ms, TeamProxyConfig};
+use crate::providers::{
+    decode_jwt_payload, jwt_exp_ms, oauth_response_expires_at, RefreshError, RefreshedTokens,
+};
 use crate::tls::build_http_client;
 use anyhow::{anyhow, Result};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
 use url::Url;
 
@@ -17,8 +21,14 @@ pub const CODEX_REVOKE_ENDPOINT: &str = "https://auth.openai.com/oauth/revoke";
 pub const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 pub const OPENAI_AUTH_CLAIM: &str = "https://api.openai.com/auth";
 pub const OPENAI_PROFILE_CLAIM: &str = "https://api.openai.com/profile";
-pub const CODEX_ACTOR_AUTHORIZATION_HEADER: &str = "x-codex-actor-authorization";
+/// Placeholder actor header that switches on Codex's `image_gen` tool for a login-free provider
+/// (codex-rs reads exactly this name). The proxy strips it before forwarding upstream.
+pub const CODEX_ACTOR_AUTHORIZATION_HEADER: &str = "x-openai-actor-authorization";
 pub const CODEX_STATUSLINE_SERVER: &str = "teamproxy_statusline";
+/// First Codex CLI with `tui.status_line_provider` and the `tui_extensions_statusline` feature.
+const CODEX_STATUSLINE_MIN_VERSION: [u64; 3] = [0, 172, 0];
+/// Sent only to the local codex-router (which relays it here); the proxy replaces it upstream.
+const CODEX_POOL_PLACEHOLDER_BEARER: &str = "teamcodex-pool";
 
 const KNOWN_CODEX_PLAN_TYPES: &[&str] = &[
     "free", "go", "plus", "pro", "team", "business", "enterprise", "edu", "unknown",
@@ -37,21 +47,52 @@ pub struct CodexCredentials {
     pub expires_at: Option<i64>,
 }
 
+fn non_empty_str(value: Option<&Value>) -> Option<&str> {
+    value.and_then(Value::as_str).filter(|s| !s.is_empty())
+}
+
+/// Identity read from a Codex token pair's JWT claims. Every field takes the first candidate
+/// that actually carries a value (JS `a || b`): an empty string or a `null`/non-object claim
+/// falls through to the next candidate instead of shadowing it.
+struct CodexClaims {
+    account_id: Option<String>,
+    email: Option<String>,
+    plan_type: Option<String>,
+    expires_at: Option<i64>,
+}
+
+fn codex_claims(id_token: Option<&str>, access_token: &str) -> CodexClaims {
+    let id_claims = id_token.map(decode_jwt_payload).unwrap_or_default();
+    let access_claims = decode_jwt_payload(access_token);
+    let auth_claims = [&id_claims, &access_claims]
+        .into_iter()
+        .find_map(|claims| claims.get(OPENAI_AUTH_CLAIM).and_then(Value::as_object));
+    let profile_claims = access_claims
+        .get(OPENAI_PROFILE_CLAIM)
+        .and_then(Value::as_object);
+    CodexClaims {
+        account_id: auth_claims
+            .and_then(|m| non_empty_str(m.get("chatgpt_account_id")))
+            .map(str::to_string),
+        email: non_empty_str(id_claims.get("email"))
+            .or_else(|| profile_claims.and_then(|m| non_empty_str(m.get("email"))))
+            .map(str::to_string),
+        plan_type: auth_claims
+            .and_then(|m| non_empty_str(m.get("chatgpt_plan_type")))
+            .map(str::to_string),
+        expires_at: jwt_exp_ms(&access_claims),
+    }
+}
+
 pub fn parse_codex_credentials_json(raw: &Value) -> Result<CodexCredentials> {
     let tokens = raw
         .get("tokens")
         .and_then(|v| v.as_object())
         .ok_or_else(|| anyhow!("Codex auth.json must contain a \"tokens\" object"))?;
-    let access_token = tokens
-        .get("access_token")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
+    let access_token = non_empty_str(tokens.get("access_token"))
         .ok_or_else(|| anyhow!("Codex auth.json is missing tokens.access_token"))?
         .to_string();
-    let refresh_token = tokens
-        .get("refresh_token")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
+    let refresh_token = non_empty_str(tokens.get("refresh_token"))
         .ok_or_else(|| anyhow!("Codex auth.json is missing tokens.refresh_token"))?
         .to_string();
     let id_token = tokens
@@ -59,48 +100,11 @@ pub fn parse_codex_credentials_json(raw: &Value) -> Result<CodexCredentials> {
         .and_then(|v| v.as_str())
         .map(str::to_string);
 
-    let id_claims = id_token
-        .as_deref()
-        .map(decode_jwt_payload)
-        .unwrap_or_default();
-    let access_claims = decode_jwt_payload(&access_token);
-    let auth_claims = id_claims
-        .get(OPENAI_AUTH_CLAIM)
-        .or_else(|| access_claims.get(OPENAI_AUTH_CLAIM))
-        .and_then(|v| v.as_object());
-    let profile_claims = access_claims
-        .get(OPENAI_PROFILE_CLAIM)
-        .and_then(|v| v.as_object());
-
-    let account_id = tokens
-        .get("account_id")
-        .and_then(|v| v.as_str())
-        .or_else(|| {
-            auth_claims
-                .and_then(|m| m.get("chatgpt_account_id"))
-                .and_then(|v| v.as_str())
-        })
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| anyhow!("Codex auth.json is missing the ChatGPT account id"))?
-        .to_string();
-
-    let email = id_claims
-        .get("email")
-        .and_then(|v| v.as_str())
-        .or_else(|| {
-            profile_claims
-                .and_then(|m| m.get("email"))
-                .and_then(|v| v.as_str())
-        })
-        .map(str::to_string);
-    let plan_type = auth_claims
-        .and_then(|m| m.get("chatgpt_plan_type"))
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
-    let expires_at = access_claims
-        .get("exp")
-        .and_then(|v| v.as_i64())
-        .map(|s| s * 1000);
+    let claims = codex_claims(id_token.as_deref(), &access_token);
+    let account_id = non_empty_str(tokens.get("account_id"))
+        .map(str::to_string)
+        .or(claims.account_id)
+        .ok_or_else(|| anyhow!("Codex auth.json is missing the ChatGPT account id"))?;
 
     Ok(CodexCredentials {
         access_token,
@@ -108,9 +112,9 @@ pub fn parse_codex_credentials_json(raw: &Value) -> Result<CodexCredentials> {
         id_token,
         account_uuid: account_id.clone(),
         account_id,
-        email,
-        plan_type,
-        expires_at,
+        email: claims.email,
+        plan_type: claims.plan_type,
+        expires_at: claims.expires_at,
     })
 }
 
@@ -178,49 +182,19 @@ pub async fn refresh_codex_access_token(
         .and_then(|v| v.as_str())
         .map(str::to_string);
 
-    let id_claims = id_token
-        .as_deref()
-        .map(decode_jwt_payload)
-        .unwrap_or_default();
-    let access_claims = decode_jwt_payload(&access_token);
-    let auth_claims = id_claims
-        .get(OPENAI_AUTH_CLAIM)
-        .or_else(|| access_claims.get(OPENAI_AUTH_CLAIM))
-        .and_then(|v| v.as_object());
-    let profile_claims = access_claims
-        .get(OPENAI_PROFILE_CLAIM)
-        .and_then(|v| v.as_object());
-    let expires_at = access_claims
-        .get("exp")
-        .and_then(|v| v.as_i64())
-        .map(|s| s * 1000)
-        .or_else(|| {
-            let secs = data.get("expires_in").and_then(|v| v.as_i64()).unwrap_or(3600);
-            Some(now_ms() + secs * 1000)
-        });
+    let claims = codex_claims(id_token.as_deref(), &access_token);
+    let expires_at = claims
+        .expires_at
+        .unwrap_or_else(|| oauth_response_expires_at(&data, now_ms(), 3600));
 
     Ok(RefreshedTokens {
         access_token,
         refresh_token: Some(next_refresh),
         id_token,
-        account_id: auth_claims
-            .and_then(|m| m.get("chatgpt_account_id"))
-            .and_then(|v| v.as_str())
-            .map(str::to_string),
-        email: id_claims
-            .get("email")
-            .and_then(|v| v.as_str())
-            .or_else(|| {
-                profile_claims
-                    .and_then(|m| m.get("email"))
-                    .and_then(|v| v.as_str())
-            })
-            .map(str::to_string),
-        plan_type: auth_claims
-            .and_then(|m| m.get("chatgpt_plan_type"))
-            .and_then(|v| v.as_str())
-            .map(str::to_string),
-        expires_at,
+        account_id: claims.account_id,
+        email: claims.email,
+        plan_type: claims.plan_type,
+        expires_at: Some(expires_at),
     })
 }
 
@@ -352,14 +326,170 @@ pub fn resolve_codex_cli_bin() -> PathBuf {
     teamproxy_platform::resolve_binary_in_path("codex").unwrap_or_else(|| PathBuf::from("codex"))
 }
 
-/// Build the `-c` overrides that route the Codex CLI through our local proxy.
+/// Drop request-body fields a Codex runtime keeps after a model upgrade that the upstream
+/// rejects (`prompt_cache_retention`). `Some(new_body)` only when something was removed — the
+/// caller then sends the new bytes (and their length); `None` = forward the body untouched.
+pub fn normalize_codex_request_body(body: &[u8]) -> Option<Vec<u8>> {
+    let mut val: Value = serde_json::from_slice(body).ok()?;
+    let obj = val.as_object_mut()?;
+    obj.remove("prompt_cache_retention")?;
+    serde_json::to_vec(&val).ok()
+}
+
+/// A local codex-router in front of this pool (`codexRouter` config or `TEAMCODEX_CODEX_ROUTER_URL`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodexRouter {
+    /// Loopback base URL with the router caller key embedded (`/_codex-router/<key>/...`).
+    pub base_url: String,
+    pub caller_key: String,
+}
+
+fn default_codex_router_caller_key_file() -> PathBuf {
+    teamproxy_platform::home_dir()
+        .join(".codex")
+        .join("codex-router")
+        .join("caller-secret")
+}
+
+fn read_codex_router_caller_secret(path: &Path) -> Result<String> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(text.trim().to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(anyhow!(
+            "could not read codex-router caller key at {}: {e}",
+            path.display()
+        )),
+    }
+}
+
+/// `encodeURIComponent`: everything but `A-Z a-z 0-9 - _ . ! ~ * ' ( )` is percent-encoded.
+fn encode_uri_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Resolve the optional codex-router (off unless configured). Only a loopback `http://` origin
+/// without userinfo is accepted, because the launched Codex sends the caller key to it.
+/// The caller key is `TEAMCODEX_ROUTER_KEY`, else the router's `caller-secret` file.
+pub fn resolve_codex_router(config: &TeamProxyConfig) -> Result<Option<CodexRouter>> {
+    let env_url = std::env::var("TEAMCODEX_CODEX_ROUTER_URL").ok();
+    let env_key = std::env::var("TEAMCODEX_ROUTER_KEY").ok();
+    resolve_codex_router_with(
+        config.extra.get("codexRouter"),
+        env_url.as_deref(),
+        env_key.as_deref(),
+        read_codex_router_caller_secret,
+    )
+}
+
+fn resolve_codex_router_with(
+    router: Option<&Value>,
+    env_url: Option<&str>,
+    env_key: Option<&str>,
+    read_secret: impl Fn(&Path) -> Result<String>,
+) -> Result<Option<CodexRouter>> {
+    let candidate = if let Some(from_env) = env_url {
+        let trimmed = from_env.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("off") {
+            return Ok(None);
+        }
+        trimmed.to_string()
+    } else {
+        match router {
+            None | Some(Value::Null) => return Ok(None),
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Object(obj)) => {
+                if obj.get("enabled") == Some(&Value::Bool(false)) {
+                    return Ok(None);
+                }
+                match obj.get("baseUrl").and_then(Value::as_str) {
+                    Some(base) => base.to_string(),
+                    None => return Ok(None),
+                }
+            }
+            Some(_) => return Ok(None),
+        }
+    };
+    let url = Url::parse(&candidate)
+        .map_err(|_| anyhow!("codexRouter.baseUrl is not a valid URL: {candidate}"))?;
+    let loopback = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
+    if url.scheme() != "http" || !loopback || !url.username().is_empty() || url.password().is_some()
+    {
+        return Err(anyhow!(
+            "codexRouter.baseUrl must be a loopback http:// origin: {candidate}"
+        ));
+    }
+    let preset = env_key.map(str::trim).unwrap_or("");
+    let caller_key = if !preset.is_empty() {
+        preset.to_string()
+    } else {
+        let key_file = router
+            .and_then(Value::as_object)
+            .and_then(|o| o.get("callerKeyFile"))
+            .and_then(Value::as_str)
+            .map(teamproxy_platform::expand_tilde)
+            .unwrap_or_else(default_codex_router_caller_key_file);
+        let key = read_secret(&key_file)?;
+        if key.is_empty() {
+            return Err(anyhow!(
+                "codex-router caller key not found at {}; is codex-router installed? Set codexRouter.callerKeyFile, TEAMCODEX_ROUTER_KEY, or turn codexRouter off.",
+                key_file.display()
+            ));
+        }
+        key
+    };
+    let path = url.path().trim_end_matches('/');
+    let base_url = format!(
+        "{}/_codex-router/{}{path}",
+        url.origin().ascii_serialization(),
+        encode_uri_component(&caller_key)
+    );
+    Ok(Some(CodexRouter {
+        base_url,
+        caller_key,
+    }))
+}
+
+/// Does `codex --version` output name a Codex with the status line provider (>= 0.172.0)?
+pub fn codex_statusline_version_ok(output: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"codex-cli (\d+)\.(\d+)\.(\d+)").expect("valid regex"));
+    let Some(caps) = re.captures(output) else {
+        return false;
+    };
+    let got: Vec<u64> = (1..=3)
+        .map(|i| caps[i].parse::<u64>().unwrap_or(u64::MAX))
+        .collect();
+    got.as_slice() >= CODEX_STATUSLINE_MIN_VERSION.as_slice()
+}
+
+/// Build the `-c` overrides that route the Codex CLI through our local proxy — or, with
+/// `router_base_url` (from [`resolve_codex_router`]), through the local codex-router in front of it.
 pub fn build_codex_proxy_args(
     port: u16,
     user_args: &[String],
+    router_base_url: Option<&str>,
     status_line_args: &[String],
 ) -> Vec<String> {
+    let mut image_headers = format!("\"{CODEX_ACTOR_AUTHORIZATION_HEADER}\" = \"teamcodex\"");
+    if router_base_url.is_some() {
+        image_headers.push_str(&format!(
+            ", \"authorization\" = \"Bearer {CODEX_POOL_PLACEHOLDER_BEARER}\""
+        ));
+    }
+    let (name, base_url) = match router_base_url {
+        Some(router) => ("TeamCodex via Codex Router", router.to_string()),
+        None => ("TeamCodex", format!("http://127.0.0.1:{port}/codex")),
+    };
     let provider = format!(
-        "name = \"TeamCodex\", base_url = \"http://127.0.0.1:{port}/codex\", wire_api = \"responses\", requires_openai_auth = false, supports_websockets = false, http_headers = {{ \"{CODEX_ACTOR_AUTHORIZATION_HEADER}\" = \"teamcodex\" }}, env_http_headers = {{ \"X-TeamCodex-Invocation\" = \"TEAMCODEX_INVOCATION_ID\" }}"
+        "name = \"{name}\", base_url = \"{base_url}\", wire_api = \"responses\", requires_openai_auth = false, supports_websockets = false, http_headers = {{ {image_headers} }}, env_http_headers = {{ \"X-TeamCodex-Invocation\" = \"TEAMCODEX_INVOCATION_ID\" }}"
     );
     let mut overrides = vec![
         "-c".to_string(),
@@ -469,4 +599,154 @@ pub fn codex_statusline_args(
             "tui.status_line_provider={{ server = \"{CODEX_STATUSLINE_SERVER}\", tool = \"statusline\" }}"
         ),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::providers::test_support::{fake_jwt, spawn_mock, MockResponse};
+
+    #[test]
+    fn actor_header_is_the_name_codex_reads() {
+        assert_eq!(CODEX_ACTOR_AUTHORIZATION_HEADER, "x-openai-actor-authorization");
+        let args = build_codex_proxy_args(3457, &[], None, &[]);
+        assert!(args[4].contains("\"x-openai-actor-authorization\" = \"teamcodex\""), "{}", args[4]);
+    }
+
+    #[test]
+    fn credentials_fall_back_past_empty_and_null_candidates() {
+        let id_token = fake_jwt(&json!({
+            OPENAI_AUTH_CLAIM: null,
+            "email": "",
+        }));
+        let access = fake_jwt(&json!({
+            OPENAI_AUTH_CLAIM: { "chatgpt_account_id": "acct-from-access", "chatgpt_plan_type": "pro" },
+            OPENAI_PROFILE_CLAIM: { "email": "p@example.com" },
+            "exp": 1_800_000_000.5,
+        }));
+        let creds = parse_codex_credentials_json(&json!({
+            "tokens": { "access_token": access, "refresh_token": "rt", "id_token": id_token, "account_id": "" }
+        }))
+        .unwrap();
+        assert_eq!(creds.account_id, "acct-from-access");
+        assert_eq!(creds.email.as_deref(), Some("p@example.com"));
+        assert_eq!(creds.plan_type.as_deref(), Some("pro"));
+        assert_eq!(creds.expires_at, Some(1_800_000_000_500));
+
+        let no_account = parse_codex_credentials_json(&json!({
+            "tokens": { "access_token": fake_jwt(&json!({})), "refresh_token": "rt", "account_id": "" }
+        }));
+        assert!(no_account.is_err());
+    }
+
+    #[tokio::test]
+    async fn refresh_falls_back_past_null_id_claims_and_non_positive_expires_in() {
+        let access = fake_jwt(&json!({
+            OPENAI_AUTH_CLAIM: { "chatgpt_account_id": "acct-a" },
+            OPENAI_PROFILE_CLAIM: { "email": "a@example.com" },
+        }));
+        let id_token = fake_jwt(&json!({ OPENAI_AUTH_CLAIM: null, "email": "" }));
+        let body = json!({ "access_token": access, "id_token": id_token, "expires_in": 0 }).to_string();
+        let mock = spawn_mock(move |_| MockResponse::json(200, body.clone())).await;
+        let before = now_ms();
+        let t = refresh_codex_access_token("rt", Some(&mock.url("/oauth/token")))
+            .await
+            .unwrap();
+        assert_eq!(t.account_id.as_deref(), Some("acct-a"));
+        assert_eq!(t.email.as_deref(), Some("a@example.com"));
+        assert_eq!(t.refresh_token.as_deref(), Some("rt"));
+        assert!(t.expires_at.unwrap() >= before + 3_600_000);
+    }
+
+    #[test]
+    fn request_body_drops_only_prompt_cache_retention() {
+        let out = normalize_codex_request_body(br#"{"model":"m","prompt_cache_retention":"24h","input":[]}"#)
+            .unwrap();
+        let v: Value = serde_json::from_slice(&out).unwrap();
+        assert!(v.get("prompt_cache_retention").is_none());
+        assert_eq!(v["model"], "m");
+        assert!(normalize_codex_request_body(br#"{"model":"m"}"#).is_none());
+        assert!(normalize_codex_request_body(b"not json").is_none());
+        assert!(normalize_codex_request_body(br#"[{"prompt_cache_retention":1}]"#).is_none());
+    }
+
+    #[test]
+    fn statusline_needs_codex_0_172_or_newer() {
+        assert!(codex_statusline_version_ok("codex-cli 0.172.0"));
+        assert!(codex_statusline_version_ok("codex-cli 0.180.3\n"));
+        assert!(codex_statusline_version_ok("codex-cli 1.0.0"));
+        assert!(!codex_statusline_version_ok("codex-cli 0.171.9"));
+        assert!(!codex_statusline_version_ok("codex 0.200.0"));
+        assert!(!codex_statusline_version_ok(""));
+    }
+
+    fn no_secret(_: &Path) -> Result<String> {
+        Ok(String::new())
+    }
+
+    #[test]
+    fn codex_router_is_off_unless_configured_and_loopback_only() {
+        assert_eq!(resolve_codex_router_with(None, None, None, no_secret).unwrap(), None);
+        assert_eq!(
+            resolve_codex_router_with(
+                Some(&json!({"enabled": false, "baseUrl": "http://127.0.0.1:4202/v1"})),
+                None,
+                Some("k"),
+                no_secret
+            )
+            .unwrap(),
+            None
+        );
+        // The environment override wins, and "off" turns the router off.
+        assert_eq!(
+            resolve_codex_router_with(Some(&json!("http://127.0.0.1:1/v1")), Some(" off "), Some("k"), no_secret)
+                .unwrap(),
+            None
+        );
+        for bad in ["https://127.0.0.1:4202/v1", "http://10.0.0.2:4202/v1", "http://u:p@localhost/v1"] {
+            assert!(resolve_codex_router_with(Some(&json!(bad)), None, Some("k"), no_secret).is_err(), "{bad}");
+        }
+        let r = resolve_codex_router_with(
+            Some(&json!({"baseUrl": "http://127.0.0.1:4202/v1/"})),
+            None,
+            Some("key/with space"),
+            no_secret,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(r.base_url, "http://127.0.0.1:4202/_codex-router/key%2Fwith%20space/v1");
+        // No preset key: the caller-secret file is read, and an absent one is an error.
+        let from_file = resolve_codex_router_with(
+            Some(&json!({"baseUrl": "http://localhost:4202/v1", "callerKeyFile": "/x/secret"})),
+            None,
+            None,
+            |p: &Path| {
+                assert_eq!(p, Path::new("/x/secret"));
+                Ok("filekey".to_string())
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(from_file.caller_key, "filekey");
+        assert!(resolve_codex_router_with(Some(&json!("http://[::1]:4202/v1")), None, None, no_secret).is_err());
+    }
+
+    #[test]
+    fn proxy_args_route_through_the_router_with_a_placeholder_bearer() {
+        let args = build_codex_proxy_args(
+            3457,
+            &["exec".to_string()],
+            Some("http://127.0.0.1:4202/_codex-router/k/v1"),
+            &[],
+        );
+        assert_eq!(args[0], "--no-daemon");
+        let provider = &args[4];
+        assert!(provider.contains("base_url = \"http://127.0.0.1:4202/_codex-router/k/v1\""));
+        assert!(provider.contains("TeamCodex via Codex Router"));
+        assert!(provider.contains("\"authorization\" = \"Bearer teamcodex-pool\""));
+        assert_eq!(args.last().map(String::as_str), Some("exec"));
+        let direct = build_codex_proxy_args(3457, &[], None, &[]);
+        assert!(direct[4].contains("base_url = \"http://127.0.0.1:3457/codex\""));
+        assert!(!direct[4].contains("\"authorization\" = \"Bearer"));
+    }
 }

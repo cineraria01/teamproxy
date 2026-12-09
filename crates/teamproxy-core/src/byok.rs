@@ -112,7 +112,7 @@ pub fn enable_byok(config: &mut TeamProxyConfig) -> ByokEnableResult {
     };
     let prefix = normalize_prefix(byok.prefix.as_deref()).unwrap_or_else(|| DEFAULT_BYOK_PREFIX.to_string());
     byok.prefix = Some(prefix.clone());
-    byok.enabled = true;
+    byok.enabled = Some(true);
     let allow_local = byok.allow_local_without_key.unwrap_or(false);
     byok.allow_local_without_key = Some(allow_local);
     let min_usable = byok.min_usable_accounts.unwrap_or(default_min_usable);
@@ -135,7 +135,8 @@ pub fn enable_byok(config: &mut TeamProxyConfig) -> ByokEnableResult {
     }
 }
 
-/// Rotate `byok.apiKey` to a freshly generated CSPRNG fixed key.
+/// Rotate `byok.apiKey` to a freshly generated CSPRNG fixed key. Never touches `byok.enabled`,
+/// so an inherited (`None`) or explicit state survives rotation.
 pub fn rotate_byok_key(config: &mut TeamProxyConfig) -> String {
     let fresh = generate_byok_api_key();
     let byok = config.byok.get_or_insert_with(ByokConfig::default);
@@ -146,7 +147,7 @@ pub fn rotate_byok_key(config: &mut TeamProxyConfig) -> String {
 /// Disable BYOK while preserving the stored `apiKey` so re-enabling does not break client apps.
 pub fn disable_byok(config: &mut TeamProxyConfig) {
     let byok = config.byok.get_or_insert_with(ByokConfig::default);
-    byok.enabled = false;
+    byok.enabled = Some(false);
 }
 
 fn default_true() -> bool {
@@ -488,24 +489,37 @@ pub fn verify_byok_basic_auth(
     expected_username: &str,
     expected_password_hash: &str,
 ) -> bool {
+    let Some((user, pass)) = first_basic_credentials(headers) else {
+        return false;
+    };
+    verify_byok_basic_credentials(&user, &pass, expected_username, expected_password_hash)
+}
+
+/// The first well-formed `Authorization: Basic` credential pair. Only this one is ever checked,
+/// so a request stacking many Basic headers costs at most one PBKDF2 derivation.
+pub fn first_basic_credentials(headers: &HeaderMap) -> Option<(String, String)> {
+    headers
+        .get_all(http::header::AUTHORIZATION)
+        .iter()
+        .filter_map(|val| val.to_str().ok())
+        .find_map(parse_basic_auth_header)
+}
+
+/// Check one Basic credential pair (username in constant time, password via PBKDF2) without
+/// short-circuiting on the username, so timing does not reveal which half was wrong.
+pub fn verify_byok_basic_credentials(
+    user: &str,
+    pass: &str,
+    expected_username: &str,
+    expected_password_hash: &str,
+) -> bool {
     let expected_user = expected_username.trim();
     if expected_user.is_empty() || !is_valid_byok_password_hash(expected_password_hash) {
         return false;
     }
-    for val in headers.get_all(http::header::AUTHORIZATION) {
-        let Ok(raw) = val.to_str() else {
-            continue;
-        };
-        let Some((user, pass)) = parse_basic_auth_header(raw) else {
-            continue;
-        };
-        let user_ok = constant_time_key_matches(Some(user.as_str()), expected_user);
-        let pass_ok = verify_byok_password(&pass, expected_password_hash);
-        if user_ok && pass_ok {
-            return true;
-        }
-    }
-    false
+    let user_ok = constant_time_key_matches(Some(user), expected_user);
+    let pass_ok = verify_byok_password(pass, expected_password_hash);
+    user_ok && pass_ok
 }
 
 /// Extract candidate API keys from `x-api-key` and `Authorization: Bearer ...` headers.
@@ -537,10 +551,45 @@ pub fn extract_bearer_or_api_keys(headers: &HeaderMap) -> Vec<String> {
 }
 
 /// Authenticate an incoming BYOK request via shared master key, pool key, or HTTP Basic Auth.
+///
+/// Runs the PBKDF2 Basic Auth derivation inline; async callers should use
+/// [`verify_byok_request_auth_async`], which moves that derivation off the runtime threads.
 pub fn verify_byok_request_auth(headers: &HeaderMap, cfg: &NormalizedByokConfig) -> bool {
     if !cfg.enabled {
         return false;
     }
+    verify_byok_api_keys(headers, cfg)
+        || (cfg.basic_auth_enabled
+            && verify_byok_basic_auth(headers, &cfg.username, &cfg.password_hash))
+}
+
+/// Async form of [`verify_byok_request_auth`]: API-key checks run inline (cheap), and the single
+/// PBKDF2 Basic Auth check runs on `tokio::task::spawn_blocking` so it never stalls the reactor.
+pub async fn verify_byok_request_auth_async(headers: &HeaderMap, cfg: &NormalizedByokConfig) -> bool {
+    if !cfg.enabled {
+        return false;
+    }
+    if verify_byok_api_keys(headers, cfg) {
+        return true;
+    }
+    if !cfg.basic_auth_enabled {
+        return false;
+    }
+    let Some((user, pass)) = first_basic_credentials(headers) else {
+        return false;
+    };
+    let expected_user = cfg.username.clone();
+    let expected_hash = cfg.password_hash.clone();
+    tokio::task::spawn_blocking(move || {
+        verify_byok_basic_credentials(&user, &pass, &expected_user, &expected_hash)
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// Constant-time match of any presented `x-api-key` / `Bearer` key against the shared master
+/// key, the pool key, or the effective key.
+fn verify_byok_api_keys(headers: &HeaderMap, cfg: &NormalizedByokConfig) -> bool {
     let keys = extract_bearer_or_api_keys(headers);
     for k in &keys {
         if !cfg.shared_api_key.is_empty()
@@ -557,7 +606,7 @@ pub fn verify_byok_request_auth(headers: &HeaderMap, cfg: &NormalizedByokConfig)
             return true;
         }
     }
-    cfg.basic_auth_enabled && verify_byok_basic_auth(headers, &cfg.username, &cfg.password_hash)
+    false
 }
 
 /// Normalized runtime BYOK configuration.
@@ -670,7 +719,7 @@ pub fn normalize_byok_config_with_shared(
 
     match pool_raw {
         Some(cfg) => {
-            if !cfg.enabled {
+            if !cfg.is_enabled(shared_enabled) {
                 return make_disabled(None);
             }
             let prefix = if let Some(raw_prefix) = cfg.prefix.as_deref() {
@@ -785,16 +834,49 @@ fn percent_decode(raw: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// Fail closed on raw or percent-encoded `.` or `..` path segments.
-pub fn has_unsafe_segments(path: &str) -> bool {
-    if path.is_empty() {
-        return true;
+/// Decode the pathname of a BYOK target into the form an upstream server would route on, or
+/// `None` when it cannot be represented unambiguously (fail closed).
+///
+/// Only the part before the first raw `?` is the pathname. Rejected: a raw `#` (fragments are
+/// never part of a request target), malformed `%` escapes or non-UTF-8 results, encoded `/`
+/// or `\` (`%2f`/`%5c`, which would re-split segments after decoding), raw `\`, decoded `?`/`#`,
+/// control characters, and `.`/`..` segments (raw or percent-encoded). The returned pathname
+/// is percent-decoded, has duplicate slashes collapsed, and has trailing slashes trimmed, so
+/// `/v1/%6fauth/token/` and `/v1//oauth/token` both canonicalize to `/v1/oauth/token`.
+pub fn canonical_byok_pathname(path: &str) -> Option<String> {
+    if path.is_empty() || path.contains('#') {
+        return None;
     }
-    let Some(decoded) = percent_decode(path) else {
-        return true;
-    };
-    let pathname = decoded.split(['?', '#']).next().unwrap_or("");
-    pathname.split('/').any(|seg| seg == "." || seg == "..")
+    let raw_pathname = path.split('?').next().unwrap_or("");
+    let lower = raw_pathname.to_ascii_lowercase();
+    if raw_pathname.contains('\\') || lower.contains("%2f") || lower.contains("%5c") {
+        return None;
+    }
+    let decoded = percent_decode(raw_pathname)?;
+    if decoded
+        .chars()
+        .any(|c| matches!(c, '\\' | '?' | '#') || c.is_control())
+    {
+        return None;
+    }
+    let mut out = String::with_capacity(decoded.len());
+    for seg in decoded.split('/').filter(|s| !s.is_empty()) {
+        if seg == "." || seg == ".." {
+            return None;
+        }
+        out.push('/');
+        out.push_str(seg);
+    }
+    if out.is_empty() {
+        out.push('/');
+    }
+    Some(out)
+}
+
+/// Fail closed on raw or percent-encoded `.`/`..` segments, encoded or raw path separators
+/// (`%2f`, `%5c`, `\`), fragments, and malformed escapes (see [`canonical_byok_pathname`]).
+pub fn has_unsafe_segments(path: &str) -> bool {
+    canonical_byok_pathname(path).is_none()
 }
 
 fn collapse_slashes(path: &str) -> String {
@@ -903,17 +985,46 @@ pub fn match_byok_surface(url: &str, prefix: &str) -> Option<String> {
         return Some(format!("/v1{pathname}{query}"));
     }
 
+    // 4. A prefix that itself ends in the `/v1` segment (e.g. `/byok/v1`) already consumed the
+    //    API version, so every remaining plain API path (`/threads`, `/assistants/...`) maps to
+    //    `/v1/...`. Control-plane, OAuth, credential and lane paths are never rewritten, so they
+    //    keep failing the allow-list (404).
+    if prefix_ends_with_v1(prefix) && !is_unprefixable_byok_path(pathname) {
+        return Some(format!("/v1{pathname}{query}"));
+    }
+
     Some(collapsed)
+}
+
+fn prefix_ends_with_v1(prefix: &str) -> bool {
+    prefix.trim_end_matches('/').rsplit('/').next() == Some("v1")
+}
+
+/// Paths that must never gain a `/v1` prefix from a `/v1`-terminated BYOK prefix.
+fn is_unprefixable_byok_path(pathname: &str) -> bool {
+    const KEEP_FIRST_SEGMENTS: &[&str] = &[
+        "v1",
+        "teamclaude",
+        "teamproxy",
+        "oauth",
+        "api",
+        "openai",
+        "teamcursor-lane",
+    ];
+    let first = pathname.trim_start_matches('/').split('/').next().unwrap_or("");
+    first.is_empty() || first.starts_with("v1internal:") || KEEP_FIRST_SEGMENTS.contains(&first)
 }
 
 /// Enforce the BYOK allow-list: `/v1/...` plain API paths (plus `/v1internal:<rpc>` for Agy),
 /// blocking control planes, `/v1/oauth/token`, `CLIENT_CREDENTIAL_PATHS`, cursor OpenAI/lane
 /// paths, and dot segments.
 pub fn is_allowed_byok_upstream_path(canonical_path: &str, pool: PoolKind) -> bool {
-    if has_unsafe_segments(canonical_path) {
+    // Every rule below runs on the decoded, slash-collapsed, trailing-slash-trimmed pathname,
+    // so `/v1/%6fauth/token`, `/v1/oauth/token/` and `/v1/%63ode/x` cannot dodge the checks.
+    let Some(pathname) = canonical_byok_pathname(canonical_path) else {
         return false;
-    }
-    let pathname = canonical_path.split('?').next().unwrap_or("");
+    };
+    let pathname = pathname.as_str();
     if pool == PoolKind::Agy {
         if let Some(rpc) = pathname.strip_prefix("/v1internal:") {
             return !rpc.is_empty()
@@ -928,17 +1039,31 @@ pub fn is_allowed_byok_upstream_path(canonical_path: &str, pool: PoolKind) -> bo
     if pathname == "/v1/oauth/token" {
         return false;
     }
-    if CLIENT_CREDENTIAL_PATHS.iter().any(|p| pathname.starts_with(p)) {
+    if CLIENT_CREDENTIAL_PATHS
+        .iter()
+        .any(|p| path_is_under(pathname, p))
+    {
         return false;
     }
     if pool == PoolKind::Cursor
         && (pathname.starts_with("/openai/v1")
-            || pathname.starts_with("/teamcursor-lane")
+            || path_is_under(pathname, "/teamcursor-lane")
             || pathname.starts_with("/v1/teamcursor-lane"))
     {
         return false;
     }
     true
+}
+
+/// `pathname` (already trailing-slash-trimmed) equals `prefix` (ignoring its trailing slash),
+/// or lies under it.
+fn path_is_under(pathname: &str, prefix: &str) -> bool {
+    let base = prefix.trim_end_matches('/');
+    pathname.starts_with(prefix)
+        || pathname == base
+        || pathname
+            .strip_prefix(base)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 pub fn is_browser_header(name_lower: &str) -> bool {
@@ -1165,14 +1290,14 @@ mod tests {
     #[test]
     fn rejects_weak_or_placeholder_manual_keys() {
         let weak = ByokConfig {
-            enabled: true,
+            enabled: Some(true),
             api_key: Some("short-key".to_string()),
             ..Default::default()
         };
         assert!(!normalize_byok_config(Some(&weak)).enabled);
 
         let placeholder = ByokConfig {
-            enabled: true,
+            enabled: Some(true),
             api_key: Some("byok-change-me-to-a-secret".to_string()),
             ..Default::default()
         };
@@ -1467,7 +1592,7 @@ mod tests {
 
         // 2. Explicit pool `enabled: false` is respected
         let pool_off = ByokConfig {
-            enabled: false,
+            enabled: Some(false),
             ..Default::default()
         };
         let norm_pool_off = normalize_byok_config_with_shared(Some(&pool_off), Some(&shared));
@@ -1481,7 +1606,7 @@ mod tests {
 
         // 4. Explicit pool `enabled: true` with its own key + shared -> all 3 auth methods work
         let pool_on = ByokConfig {
-            enabled: true,
+            enabled: Some(true),
             api_key: Some(pool_key.clone()),
             ..Default::default()
         };
@@ -1605,5 +1730,208 @@ mod tests {
             "/teamclaude/status",
             PoolKind::Cursor
         ));
+    }
+
+    fn shared_with_key(enabled: bool) -> SharedByokConfig {
+        SharedByokConfig {
+            enabled,
+            api_key: generate_byok_api_key(),
+            ..SharedByokConfig::default()
+        }
+    }
+
+    #[test]
+    fn pool_byok_enabled_none_inherits_shared_and_rotation_keeps_it() {
+        let shared_on = shared_with_key(true);
+        let shared_off = shared_with_key(false);
+
+        // A pool `byok` section without `enabled` (e.g. only a prefix or key) inherits shared.
+        let inherit = ByokConfig {
+            prefix: Some("/byok".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(inherit.enabled, None);
+        assert!(normalize_byok_config_with_shared(Some(&inherit), Some(&shared_on)).enabled);
+        assert!(!normalize_byok_config_with_shared(Some(&inherit), Some(&shared_off)).enabled);
+        // Only an explicit `Some(false)` turns the pool off while shared is on.
+        let off = ByokConfig {
+            enabled: Some(false),
+            ..Default::default()
+        };
+        assert!(!normalize_byok_config_with_shared(Some(&off), Some(&shared_on)).enabled);
+
+        // Rotation on a pool that never had a `byok` section must not write `enabled: false`.
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+        assert!(cfg.byok.is_none());
+        let rotated = rotate_byok_key(&mut cfg);
+        assert_eq!(cfg.byok.as_ref().unwrap().enabled, None);
+        let norm = normalize_byok_config_with_shared(cfg.byok.as_ref(), Some(&shared_on));
+        assert!(norm.enabled);
+        assert_eq!(norm.pool_api_key, rotated);
+        // Rotation preserves an explicit `Some(true)` as well.
+        enable_byok(&mut cfg);
+        rotate_byok_key(&mut cfg);
+        assert_eq!(cfg.byok.as_ref().unwrap().enabled, Some(true));
+
+        // Serialization omits an inherited flag and round-trips explicit ones.
+        let json = serde_json::to_value(&inherit).unwrap();
+        assert!(json.get("enabled").is_none());
+        let parsed: ByokConfig = serde_json::from_str(r#"{"enabled":false}"#).unwrap();
+        assert_eq!(parsed.enabled, Some(false));
+        let parsed: ByokConfig = serde_json::from_str(r#"{"apiKey":"x"}"#).unwrap();
+        assert_eq!(parsed.enabled, None);
+        assert!(inherit.is_enabled(true));
+        assert!(!inherit.is_enabled(false));
+        assert!(!off.is_enabled(true));
+    }
+
+    #[test]
+    fn byok_allowlist_blocks_encoded_fragment_and_trailing_slash_bypasses() {
+        for pool in [PoolKind::Anthropic, PoolKind::Codex, PoolKind::Cursor] {
+            for blocked in [
+                "/v1/oauth/token/",
+                "/v1/oauth/token//",
+                "/v1//oauth/token",
+                "/v1/%6fauth/token",
+                "/v1/%6Fauth/token",
+                "/v1/oauth%2ftoken",
+                "/v1/oauth%2Ftoken",
+                "/v1/oauth%5ctoken",
+                "/v1/oauth\\token",
+                "/v1/messages#frag",
+                "/v1/messages%23frag",
+                "/v1/messages%3fx=1",
+                "/v1/%63ode/",
+                "/v1/%63ode",
+                "/v1/code",
+                "/v1/code/sessions",
+                "/v1/%2e%2e/teamclaude/status",
+                "/v1/%2E/messages",
+                "/v1/messages%",
+                "/v1/messages%zz",
+                "/v1/messages%00",
+            ] {
+                assert!(
+                    !is_allowed_byok_upstream_path(blocked, pool),
+                    "{blocked} must be blocked for {pool:?}"
+                );
+            }
+            assert!(is_allowed_byok_upstream_path("/v1/messages?beta=true", pool));
+            assert!(is_allowed_byok_upstream_path("/v1/messages/", pool));
+            assert!(is_allowed_byok_upstream_path("/v1/messages?q=a%2fb", pool));
+        }
+        assert!(!is_allowed_byok_upstream_path("/v1/%74eamcursor-lane", PoolKind::Cursor));
+        assert!(!is_allowed_byok_upstream_path("/v1/teamcursor-lane/", PoolKind::Cursor));
+        assert!(has_unsafe_segments("/v1/a%2fb"));
+        assert!(has_unsafe_segments("/v1/a#b"));
+        assert!(!has_unsafe_segments("/v1/messages?x=%2f"));
+        assert_eq!(
+            canonical_byok_pathname("/v1//%6fauth/token/?a=b").as_deref(),
+            Some("/v1/oauth/token")
+        );
+    }
+
+    #[test]
+    fn v1_terminated_prefix_keeps_plain_v1_endpoints_and_blocks_control_paths() {
+        let p = "/byok/v1";
+        assert_eq!(match_byok_surface("/byok/v1/threads", p).as_deref(), Some("/v1/threads"));
+        assert_eq!(
+            match_byok_surface("/byok/v1/assistants/a1?limit=2", p).as_deref(),
+            Some("/v1/assistants/a1?limit=2")
+        );
+        assert_eq!(match_byok_surface("/byok/v1/messages", p).as_deref(), Some("/v1/messages"));
+        assert_eq!(match_byok_surface("/byok/v1/v1/messages", p).as_deref(), Some("/v1/messages"));
+        assert_eq!(
+            match_byok_surface("/byok/v1/v1internal:generateContent", p).as_deref(),
+            Some("/v1internal:generateContent")
+        );
+        assert!(is_allowed_byok_upstream_path(
+            &match_byok_surface("/byok/v1/threads", p).unwrap(),
+            PoolKind::Codex
+        ));
+        for blocked in [
+            "/byok/v1/teamclaude/status",
+            "/byok/v1/teamproxy/status",
+            "/byok/v1/oauth/token",
+            "/byok/v1/api/oauth/validate",
+            "/byok/v1/openai/v1/models",
+            "/byok/v1/teamcursor-lane/x",
+            "/byok/v1/v1/oauth/token",
+        ] {
+            let canonical = match_byok_surface(blocked, p).unwrap();
+            assert!(
+                !is_allowed_byok_upstream_path(&canonical, PoolKind::Cursor),
+                "{blocked} -> {canonical} must stay blocked"
+            );
+        }
+        // A `/byok` prefix leaves non-AI bare paths unprefixed (blocked) as before.
+        assert_eq!(match_byok_surface("/byok/threads", "/byok").as_deref(), Some("/threads"));
+    }
+
+    fn fast_basic_cfg(user: &str, password: &str) -> NormalizedByokConfig {
+        let salt = [0x24_u8; 16];
+        let dk = pbkdf2_hmac_sha256(password.as_bytes(), &salt, 10);
+        let mut cfg = NormalizedByokConfig::disabled(None);
+        cfg.enabled = true;
+        cfg.basic_auth_enabled = true;
+        cfg.username = user.to_string();
+        cfg.password_hash = format!("pbkdf2-sha256$10${}${}", hex::encode(salt), hex::encode(dk));
+        cfg
+    }
+
+    fn basic_header(user: &str, pass: &str) -> http::HeaderValue {
+        format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"))
+        )
+        .parse()
+        .unwrap()
+    }
+
+    #[test]
+    fn basic_auth_checks_only_the_first_valid_basic_header() {
+        let cfg = fast_basic_cfg("alice", "right");
+        // Many stacked wrong Basic headers followed by the right one: only the first is checked.
+        let mut stacked = HeaderMap::new();
+        for _ in 0..50 {
+            stacked.append(http::header::AUTHORIZATION, basic_header("alice", "wrong"));
+        }
+        stacked.append(http::header::AUTHORIZATION, basic_header("alice", "right"));
+        assert!(!verify_byok_basic_auth(&stacked, &cfg.username, &cfg.password_hash));
+        assert!(!verify_byok_request_auth(&stacked, &cfg));
+
+        // Non-Basic / malformed headers before the first valid Basic header are skipped.
+        let mut mixed = HeaderMap::new();
+        mixed.append(http::header::AUTHORIZATION, "Bearer nope".parse().unwrap());
+        mixed.append(http::header::AUTHORIZATION, "Basic !!!".parse().unwrap());
+        mixed.append(http::header::AUTHORIZATION, basic_header("alice", "right"));
+        assert!(verify_byok_request_auth(&mixed, &cfg));
+        assert_eq!(
+            first_basic_credentials(&mixed),
+            Some(("alice".to_string(), "right".to_string()))
+        );
+    }
+
+    #[tokio::test]
+    async fn async_auth_offloads_basic_and_matches_sync_result() {
+        let mut cfg = fast_basic_cfg("alice", "right");
+        cfg.shared_api_key = generate_byok_api_key();
+
+        let mut ok = HeaderMap::new();
+        ok.append(http::header::AUTHORIZATION, basic_header("alice", "right"));
+        assert!(verify_byok_request_auth_async(&ok, &cfg).await);
+
+        let mut bad = HeaderMap::new();
+        bad.append(http::header::AUTHORIZATION, basic_header("alice", "wrong"));
+        bad.append(http::header::AUTHORIZATION, basic_header("alice", "right"));
+        assert!(!verify_byok_request_auth_async(&bad, &cfg).await);
+
+        let mut key = HeaderMap::new();
+        key.insert("x-api-key", cfg.shared_api_key.parse().unwrap());
+        assert!(verify_byok_request_auth_async(&key, &cfg).await);
+
+        let mut disabled = cfg.clone();
+        disabled.enabled = false;
+        assert!(!verify_byok_request_auth_async(&ok, &disabled).await);
     }
 }

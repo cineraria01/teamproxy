@@ -122,73 +122,97 @@ pub fn account_effective_base_url(acct: &AccountConfig, pool_fallback: &str) -> 
     )
 }
 
-/// True if this gateway account targets OpenRouter (either by preset or hostname).
-pub fn is_openrouter_target(preset: Option<&str>, base_url: Option<&str>) -> bool {
-    if preset
-        .and_then(GatewayPreset::from_str_loose)
-        .is_some_and(|p| p == GatewayPreset::OpenRouter)
-    {
+/// True if this gateway account is an OpenRouter account: its preset says so explicitly, or its
+/// effective base URL (its `baseUrl`, else its preset's, else the pool `upstream`) is hosted on
+/// `openrouter.ai` or a subdomain of it. The URL is judged on the parsed host only, so
+/// `https://openrouter.ai.evil.example` or a path containing "openrouter.ai" is not OpenRouter,
+/// while a preset-less account on the default OpenRouter pool upstream is.
+pub fn is_openrouter_target(
+    preset: Option<&str>,
+    base_url: Option<&str>,
+    pool_fallback: &str,
+) -> bool {
+    if preset.and_then(GatewayPreset::from_str_loose) == Some(GatewayPreset::OpenRouter) {
         return true;
     }
-    base_url.is_some_and(|u| u.to_ascii_lowercase().contains("openrouter.ai"))
+    let resolved = resolve_account_base_url(base_url, preset, pool_fallback);
+    let Ok(url) = Url::parse(&resolved) else {
+        return false;
+    };
+    url.host_str().is_some_and(|host| {
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        host == "openrouter.ai" || host.ends_with(".openrouter.ai")
+    })
 }
 
-/// Join a gateway account's `base_url` with an incoming request `path_and_query`
-/// without ever producing `/v1/v1` duplication.
+/// Join a gateway account's `base_url` with an incoming request target (`path?query`).
+///
+/// Path and query are handled separately: the base's own query (e.g. `?key=…`) is kept and the
+/// request's query appended after it, and the longest run of trailing base path segments that the
+/// request path repeats at its start is not doubled (`/v1` + `/v1/…`, `/api/v1` + `/api/v1/…`,
+/// `/api` + `/api/v1/…`). A relative target is treated as rooted.
 ///
 /// Examples:
 /// - `https://openrouter.ai/api` + `/v1/chat/completions` -> `https://openrouter.ai/api/v1/chat/completions`
 /// - `https://openrouter.ai/api/v1` + `/v1/chat/completions` -> `https://openrouter.ai/api/v1/chat/completions`
+/// - `https://openrouter.ai/api` + `/api/v1/models` -> `https://openrouter.ai/api/v1/models`
 /// - `https://apis.opengateway.ai` + `/v1/messages?beta=true` -> `https://apis.opengateway.ai/v1/messages?beta=true`
-/// - `https://apis.opengateway.ai/v1` + `/v1/messages` -> `https://apis.opengateway.ai/v1/messages`
+/// - `https://gw.example/v1?tenant=a` + `/v1/messages?beta=true` -> `https://gw.example/v1/messages?tenant=a&beta=true`
 pub fn join_gateway_upstream_url(base_url: &str, request_target: &str) -> Result<String> {
-    let trimmed_base = base_url.trim().trim_end_matches('/');
+    let trimmed_base = base_url.trim();
     if trimmed_base.is_empty() {
         return Err(anyhow!("게이트웨이 Base URL이 비어 있습니다."));
     }
-    let parsed_base = Url::parse(trimmed_base)
+    let mut url = Url::parse(trimmed_base)
         .map_err(|e| anyhow!("유효하지 않은 게이트웨이 Base URL({trimmed_base}): {e}"))?;
-    if !matches!(parsed_base.scheme(), "http" | "https") {
+    if !matches!(url.scheme(), "http" | "https") {
         return Err(anyhow!(
             "게이트웨이 Base URL은 http:// 또는 https://로 시작해야 합니다."
         ));
     }
-    if !parsed_base.username().is_empty() || parsed_base.password().is_some() {
+    if !url.username().is_empty() || url.password().is_some() {
         return Err(anyhow!("게이트웨이 Base URL에 자격증명을 포함할 수 없습니다."));
     }
 
-    let (raw_path, query) = match request_target.split_once('?') {
+    let target = request_target.split('#').next().unwrap_or("");
+    let (req_path, req_query) = match target.split_once('?') {
         Some((p, q)) => (p, Some(q)),
-        None => (request_target, None),
+        None => (target, None),
     };
-    let clean_path = if raw_path.starts_with('/') {
-        raw_path
-    } else {
-        // Guard against unusual relative targets
-        return Ok(format!("{trimmed_base}/{raw_path}"));
-    };
-
-    let base_path = parsed_base.path().trim_end_matches('/');
-    let rel_path = if base_path.ends_with("/v1")
-        && (clean_path == "/v1" || clean_path.starts_with("/v1/"))
-    {
-        clean_path.strip_prefix("/v1").unwrap_or(clean_path)
-    } else if base_path.ends_with("/api/v1")
-        && (clean_path == "/api/v1" || clean_path.starts_with("/api/v1/"))
-    {
-        clean_path.strip_prefix("/api/v1").unwrap_or(clean_path)
-    } else {
-        clean_path
-    };
-
-    let mut combined = format!("{trimmed_base}{rel_path}");
-    if let Some(q) = query {
-        if !q.is_empty() {
-            combined.push('?');
-            combined.push_str(q);
-        }
+    let base_segments: Vec<&str> = url.path().split('/').filter(|s| !s.is_empty()).collect();
+    let req_segments: Vec<&str> = req_path.split('/').filter(|s| !s.is_empty()).collect();
+    let overlap = (1..=base_segments.len().min(req_segments.len()))
+        .rev()
+        .find(|&n| base_segments[base_segments.len() - n..] == req_segments[..n])
+        .unwrap_or(0);
+    let mut path = String::new();
+    for seg in base_segments.iter().chain(req_segments[overlap..].iter()) {
+        path.push('/');
+        path.push_str(seg);
     }
-    Ok(combined)
+    if req_path.ends_with('/') && req_segments.len() > overlap {
+        path.push('/');
+    }
+    if path.is_empty() {
+        path.push('/');
+    }
+    url.set_path(&path);
+
+    let query: Vec<&str> = [url.query(), req_query]
+        .into_iter()
+        .flatten()
+        .filter(|q| !q.is_empty())
+        .collect();
+    let joined_query = query.join("&");
+    url.set_query((!joined_query.is_empty()).then_some(joined_query.as_str()));
+    url.set_fragment(None);
+
+    let mut out = url.to_string();
+    // A bare origin serializes with a trailing `/` (`https://host/`); keep the old shape for it.
+    if path == "/" && url.query().is_none() && !req_path.ends_with('/') {
+        out.pop();
+    }
+    Ok(out)
 }
 
 /// Build the OpenRouter `/v1/key` URL honoring a test override hook (`openrouterKeyUrl`).
@@ -218,14 +242,13 @@ pub fn parse_openrouter_key_response(val: &Value) -> Option<GatewayCreditInfo> {
         return None;
     }
 
+    // `usage` is the key's lifetime spend, while a key with `limit_reset` (daily/weekly/monthly)
+    // gets its limit back each period: `limit_remaining` is the only figure for the current
+    // period, so it wins; `usage / limit` is the fallback for a key that reports no remainder.
     let utilization = match limit {
-        Some(lim) if lim > 0.0 => {
-            if let Some(u) = usage {
-                Some((u / lim).clamp(0.0, 1.0))
-            } else {
-                limit_remaining.map(|rem| (1.0 - (rem / lim)).clamp(0.0, 1.0))
-            }
-        }
+        Some(lim) if lim > 0.0 => limit_remaining
+            .map(|rem| (1.0 - (rem / lim)).clamp(0.0, 1.0))
+            .or_else(|| usage.map(|u| (u / lim).clamp(0.0, 1.0))),
         _ => None,
     };
 
@@ -346,6 +369,61 @@ mod tests {
         assert_eq!(info.limit_remaining, Some(37.5));
         assert_eq!(info.utilization, Some(0.25));
         assert_eq!(info.is_free_tier, Some(false));
+    }
+
+    #[test]
+    fn joins_keep_base_query_and_drop_overlapping_api_segments() {
+        assert_eq!(
+            join_gateway_upstream_url("https://gw.example/v1?tenant=a", "/v1/messages?beta=true").unwrap(),
+            "https://gw.example/v1/messages?tenant=a&beta=true"
+        );
+        assert_eq!(
+            join_gateway_upstream_url("https://openrouter.ai/api", "/api/v1/models").unwrap(),
+            "https://openrouter.ai/api/v1/models"
+        );
+        assert_eq!(
+            join_gateway_upstream_url("https://openrouter.ai/api/v1", "/api/v1/key").unwrap(),
+            "https://openrouter.ai/api/v1/key"
+        );
+        // A relative target keeps its query instead of being glued on verbatim.
+        assert_eq!(
+            join_gateway_upstream_url("https://gw.example/base", "v1/models?x=1").unwrap(),
+            "https://gw.example/base/v1/models?x=1"
+        );
+        assert_eq!(
+            join_gateway_upstream_url("https://gw.example", "").unwrap(),
+            "https://gw.example"
+        );
+        assert!(join_gateway_upstream_url("https://u:p@gw.example", "/v1").is_err());
+    }
+
+    #[test]
+    fn openrouter_is_recognized_by_preset_or_exact_host() {
+        let pool = OPENROUTER_DEFAULT_BASE_URL;
+        // A preset-less account on the default (OpenRouter) pool upstream.
+        assert!(is_openrouter_target(None, None, pool));
+        assert!(is_openrouter_target(None, Some("https://eu.openrouter.ai/api"), "https://x"));
+        assert!(is_openrouter_target(Some("openrouter"), Some("http://127.0.0.1:1/api/v1"), pool));
+        // Substring look-alikes are not OpenRouter.
+        assert!(!is_openrouter_target(None, Some("https://openrouter.ai.evil.example/api"), pool));
+        assert!(!is_openrouter_target(None, Some("https://proxy.example/openrouter.ai/api"), pool));
+        assert!(!is_openrouter_target(Some("opengateway"), None, pool));
+        assert!(!is_openrouter_target(None, None, "https://apis.opengateway.ai"));
+    }
+
+    #[test]
+    fn key_quota_prefers_the_period_remainder_over_lifetime_usage() {
+        // A daily-reset key: lifetime usage exceeds the limit, but today 40 of 50 remain.
+        let info = parse_openrouter_key_response(&json!({
+            "data": { "usage": 120.0, "limit": 50.0, "limit_remaining": 40.0, "limit_reset": "daily" }
+        }))
+        .unwrap();
+        assert!((info.utilization.unwrap() - 0.2).abs() < 1e-9, "{info:?}");
+        let no_remaining = parse_openrouter_key_response(&json!({
+            "data": { "usage": 10.0, "limit": 40.0 }
+        }))
+        .unwrap();
+        assert_eq!(no_remaining.utilization, Some(0.25));
     }
 
     #[test]

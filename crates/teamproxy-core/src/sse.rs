@@ -3,7 +3,9 @@
 //! Splits strictly on raw byte `\n\n` / `\r\n\r\n` boundaries so chunks ending in the middle
 //! of multi-byte UTF-8 sequences (e.g., Korean characters) never corrupt text or desync buffers.
 
+use regex::Regex;
 use serde_json::json;
+use std::sync::OnceLock;
 
 /// Maximum buffered bytes before degrading to raw passthrough (4 MiB).
 pub const SSE_MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
@@ -192,23 +194,24 @@ impl SseFramer {
         let mut combined = Vec::with_capacity(self.raw_tail.len() + chunk.len());
         combined.extend_from_slice(&self.raw_tail);
         combined.extend_from_slice(chunk);
-        let hay = String::from_utf8_lossy(&combined).replace("\r\n", "\n");
-        if hay.contains("\n\nevent: response.completed\n")
-            || hay.contains("\n\nevent:response.completed\n")
-        {
+        // Same patterns as `_scanRaw` in `src/sse.js`: one optional space or tab after the colon,
+        // trailing spaces/tabs before the line end, and `\n` or `\r\n` line endings.
+        static RAW_PATTERNS: OnceLock<(Regex, Regex, Regex)> = OnceLock::new();
+        let (completed_re, terminal_re, done_re) = RAW_PATTERNS.get_or_init(|| {
+            (
+                Regex::new(r"\r?\n\r?\nevent:[ \t]?response\.completed[ \t]*\r?\n").unwrap(),
+                Regex::new(
+                    r"\r?\n\r?\nevent:[ \t]?(?:message_stop|error|response\.(?:completed|failed|incomplete))[ \t]*\r?\n",
+                )
+                .unwrap(),
+                Regex::new(r"\r?\ndata:[ \t]?\[DONE\]").unwrap(),
+            )
+        });
+        let hay = String::from_utf8_lossy(&combined);
+        if completed_re.is_match(&hay) {
             self.saw_response_completed = true;
         }
-        for term in TERMINAL_EVENTS {
-            if hay.contains(&format!("\n\nevent: {term}\n"))
-                || hay.contains(&format!("\n\nevent:{term}\n"))
-            {
-                self.saw_terminal = true;
-                break;
-            }
-        }
-        if !self.saw_terminal
-            && (hay.contains("\ndata: [DONE]") || hay.contains("\ndata:[DONE]"))
-        {
+        if terminal_re.is_match(&hay) || done_re.is_match(&hay) {
             self.saw_terminal = true;
         }
         let keep = combined.len().min(64);
@@ -263,5 +266,53 @@ mod tests {
         let mut f2 = SseFramer::default();
         let _ = f2.push(b"data: [DONE]\r\n\r\n");
         assert!(f2.saw_terminal);
+    }
+
+    /// A framer already degraded to raw passthrough (frame larger than its buffer).
+    fn passthrough_framer() -> SseFramer {
+        let mut f = SseFramer::new(8);
+        let out = f.push(b"data: {\"partial\":\"0123456789\"}").unwrap();
+        assert!(!out.is_empty());
+        assert!(f.passthrough);
+        assert!(!f.saw_terminal);
+        f
+    }
+
+    #[test]
+    fn passthrough_scan_accepts_tab_and_trailing_whitespace_like_js() {
+        for chunk in [
+            &b"\n\nevent:\tmessage_stop\ndata: {}\n\n"[..],
+            b"\n\nevent: message_stop \t\r\ndata: {}\r\n\r\n",
+            b"\r\n\r\nevent:error\r\ndata: {}\r\n\r\n",
+            b"\n\nevent:\tresponse.failed  \ndata: {}\n\n",
+            b"\ndata:\t[DONE]\n\n",
+        ] {
+            let mut f = passthrough_framer();
+            let _ = f.push(chunk);
+            assert!(f.saw_terminal, "{:?}", String::from_utf8_lossy(chunk));
+        }
+
+        let mut f = passthrough_framer();
+        let _ = f.push(b"\n\nevent:\tresponse.completed \n");
+        assert!(f.saw_terminal);
+        assert!(f.saw_response_completed);
+
+        // A marker split across chunks is still seen through the carried tail.
+        let mut f = passthrough_framer();
+        let _ = f.push(b"\n\nevent:\tmessage_");
+        assert!(!f.saw_terminal);
+        let _ = f.push(b"stop\t\n");
+        assert!(f.saw_terminal);
+
+        // Not terminal: two spaces after the colon, a longer event name, or text inside data.
+        for chunk in [
+            &b"\n\nevent:  message_stop\n"[..],
+            b"\n\nevent: message_stopped\n",
+            b"\ndata: {\"text\":\"event: message_stop\"}\n\n",
+        ] {
+            let mut f = passthrough_framer();
+            let _ = f.push(chunk);
+            assert!(!f.saw_terminal, "{:?}", String::from_utf8_lossy(chunk));
+        }
     }
 }

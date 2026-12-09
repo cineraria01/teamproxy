@@ -146,6 +146,35 @@ fn isolate_shared_byok(cfg: &mut TeamProxyConfig, dir: &tempfile::TempDir) -> Pa
     path
 }
 
+/// Control-plane client: the local `/teamproxy/*` surface needs the proxy API key (or the remote
+/// token) whenever one is configured (canonical `admitLocalTeamproxy`), so every control call
+/// made with this client presents the config's `proxy.apiKey`.
+fn control_client(cfg: &TeamProxyConfig) -> reqwest::Client {
+    let mut headers = http::HeaderMap::new();
+    if let Some(key) = cfg.proxy.api_key.as_deref() {
+        headers.insert("x-api-key", key.parse().unwrap());
+    }
+    reqwest::Client::builder()
+        .use_preconfigured_tls(teamproxy_core::tls::build_rustls_client_config(&[b"http/1.1"]))
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(10))
+        .default_headers(headers)
+        .build()
+        .unwrap()
+}
+
+/// The Cursor OpenAI lane never spawns a real cursor-agent in tests (a missing binary) and keeps
+/// its lane home inside the test's temp dir.
+fn hermetic_cursor_lane(cfg: &mut TeamProxyConfig, dir: &tempfile::TempDir) {
+    cfg.extra.insert(
+        "cursorOpenAI".to_string(),
+        json!({
+            "bin": dir.path().join("no-such-cursor-agent").to_string_lossy(),
+            "dir": dir.path().join("cursor-lane").to_string_lossy(),
+        }),
+    );
+}
+
 fn basic_auth_header(user: &str, pass: &str) -> String {
     let encoded = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
     format!("Basic {encoded}")
@@ -343,14 +372,23 @@ async fn byok_auto_key_control_api_isolation_and_direct_claude_byte_identity() {
     let mut cfg = two_account_anthropic_config(up_port);
     isolate_shared_byok(&mut cfg, &tmp_dir);
     teamproxy_core::config::save_config_atomic(&cfg_path, &cfg).unwrap();
+    let ctl = control_client(&cfg);
 
     let proxy = start_proxy_server(cfg, Some(cfg_path.clone()), false)
         .await
         .unwrap();
     let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
 
+    // The local control surface refuses a caller without the configured proxy key.
+    let keyless = client
+        .post(format!("{}/teamproxy/byok/enable", proxy.base_url()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(keyless.status(), StatusCode::UNAUTHORIZED);
+
     // 1. Enable BYOK via `/teamproxy/byok/enable` -> auto-generates strong 69-char fixed key!
-    let enable_resp: Value = client
+    let enable_resp: Value = ctl
         .post(format!("{}/teamproxy/byok/enable", proxy.base_url()))
         .send()
         .await
@@ -447,7 +485,7 @@ async fn byok_auto_key_control_api_isolation_and_direct_claude_byte_identity() {
 
     // 5. Control plane: stale `name` on `/teamproxy/accounts/1/disable` -> 409 `account_changed`;
     //    matching `name` succeeds!
-    let stale_resp = client
+    let stale_resp = ctl
         .post(format!("{}/teamproxy/accounts/1/disable", proxy.base_url()))
         .json(&json!({ "name": "wrong-name" }))
         .send()
@@ -457,7 +495,7 @@ async fn byok_auto_key_control_api_isolation_and_direct_claude_byte_identity() {
     let stale_json: Value = stale_resp.json().await.unwrap();
     assert_eq!(stale_json["error"], "account_changed");
 
-    let disable_ok: Value = client
+    let disable_ok: Value = ctl
         .post(format!("{}/teamproxy/accounts/1/disable", proxy.base_url()))
         .json(&json!({ "name": "acct-1" }))
         .send()
@@ -470,7 +508,7 @@ async fn byok_auto_key_control_api_isolation_and_direct_claude_byte_identity() {
     assert_eq!(disable_ok["enabled"], false);
 
     // Rotate & disable BYOK via control plane.
-    let rot: Value = client
+    let rot: Value = ctl
         .post(format!("{}/teamproxy/byok/rotate", proxy.base_url()))
         .send()
         .await
@@ -480,7 +518,7 @@ async fn byok_auto_key_control_api_isolation_and_direct_claude_byte_identity() {
         .unwrap();
     assert_ne!(rot["apiKey"].as_str().unwrap(), byok_key);
 
-    let off: Value = client
+    let off: Value = ctl
         .post(format!("{}/teamproxy/byok/disable", proxy.base_url()))
         .send()
         .await
@@ -511,7 +549,7 @@ async fn remote_tailscale_auth_stripping_byok_off_and_local_relay() {
     let mut cfg = two_account_anthropic_config(up_port);
     isolate_shared_byok(&mut cfg, &tmp_dir);
     cfg.byok = Some(ByokConfig {
-        enabled: false,
+        enabled: Some(false),
         ..Default::default()
     });
     cfg.remote = Some(RemoteConfig {
@@ -656,6 +694,7 @@ async fn cursor_h2c_prior_knowledge_connect_stream_failover() {
     let tmp_dir = tempfile::tempdir().unwrap();
     let mut cfg = TeamProxyConfig::create_default(PoolKind::Cursor);
     isolate_shared_byok(&mut cfg, &tmp_dir);
+    hermetic_cursor_lane(&mut cfg, &tmp_dir);
     cfg.proxy.port = 0;
     cfg.proxy.host = Some("127.0.0.1".to_string());
     cfg.proxy.api_key = Some("tc-cursor-key-1234567890".to_string());
@@ -791,6 +830,7 @@ async fn gateway_pool_presets_url_join_openrouter_quota_and_429_failover() {
         },
     ];
 
+    let ctl = control_client(&cfg);
     let proxy = start_proxy_server(cfg, None, false).await.unwrap();
     let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
 
@@ -822,14 +862,14 @@ async fn gateway_pool_presets_url_join_openrouter_quota_and_429_failover() {
     }
 
     // 2. Reload polls OpenRouter `/api/v1/key` and populates `gatewayCredit` + `weekly` utilization.
-    let reload = client
+    let reload = ctl
         .post(format!("http://127.0.0.1:{}/teamproxy/reload", proxy.port))
         .send()
         .await
         .unwrap();
     assert_eq!(reload.status(), StatusCode::OK);
 
-    let st: Value = client
+    let st: Value = ctl
         .get(format!("http://127.0.0.1:{}/teamproxy/status", proxy.port))
         .send()
         .await
@@ -877,6 +917,7 @@ async fn non_anthropic_byok_preserves_body_bytes_without_claude_marker() {
     isolate_shared_byok(&mut gw_cfg, &tmp_dir);
     let cfg_path = tmp_dir.path().join("teamgateway.json");
     teamproxy_core::config::save_config_atomic(&cfg_path, &gw_cfg).unwrap();
+    let ctl = control_client(&gw_cfg);
 
     let proxy = start_proxy_server(gw_cfg, Some(cfg_path), false)
         .await
@@ -884,7 +925,7 @@ async fn non_anthropic_byok_preserves_body_bytes_without_claude_marker() {
     let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
 
     // 1. Enable BYOK -> auto-generates 69-char CSPRNG fixed key.
-    let enable_json: Value = client
+    let enable_json: Value = ctl
         .post(format!(
             "http://127.0.0.1:{}/teamproxy/byok/enable",
             proxy.port
@@ -999,6 +1040,7 @@ async fn agy_reload_measures_quota_with_token_refreshed_in_same_pass() {
     let mut cfg = TeamProxyConfig::create_default(PoolKind::Agy);
     isolate_shared_byok(&mut cfg, &tmp_dir);
     cfg.proxy.port = 0;
+    hermetic_agy_client(&mut cfg, up_port);
     cfg.agy_upstream = Some(format!("http://127.0.0.1:{up_port}"));
     cfg.agy_token_url = Some(format!("http://127.0.0.1:{up_port}/token"));
     cfg.agy_oauth_client_id = Some("cid".to_string());
@@ -1014,9 +1056,9 @@ async fn agy_reload_measures_quota_with_token_refreshed_in_same_pass() {
         ..Default::default()
     }];
 
+    let ctl = control_client(&cfg);
     let proxy = start_proxy_server(cfg, None, false).await.unwrap();
-    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
-    let res: Value = client
+    let res: Value = ctl
         .post(format!("http://127.0.0.1:{}/teamproxy/reload", proxy.port))
         .send()
         .await
@@ -1162,6 +1204,7 @@ async fn agy_injects_antigravity_user_agent_for_third_party_clients() {
     let mut cfg = TeamProxyConfig::create_default(PoolKind::Agy);
     isolate_shared_byok(&mut cfg, &tmp_dir);
     cfg.proxy.port = 0;
+    hermetic_agy_client(&mut cfg, up_port);
     cfg.agy_upstream = Some(format!("http://127.0.0.1:{up_port}"));
     cfg.accounts = vec![AccountConfig {
         name: "agy-1".to_string(),
@@ -1247,6 +1290,7 @@ async fn agy_metadata_prefers_usable_gemini_account_and_preserves_dropped_models
     let mut cfg = TeamProxyConfig::create_default(PoolKind::Agy);
     isolate_shared_byok(&mut cfg, &tmp_dir);
     cfg.proxy.port = 0;
+    hermetic_agy_client(&mut cfg, up_port);
     cfg.agy_upstream = Some(format!("http://127.0.0.1:{up_port}"));
     cfg.accounts = vec![
         AccountConfig {
@@ -1531,6 +1575,7 @@ async fn all_six_pools_unified_byok_single_account_master_key_and_basic_auth() {
         let mut cfg = TeamProxyConfig::create_default(PoolKind::Agy);
         cfg.proxy.port = 0;
         cfg.proxy.host = Some("127.0.0.1".to_string());
+        hermetic_agy_client(&mut cfg, up_port);
         cfg.agy_upstream = Some(format!("http://127.0.0.1:{up_port}"));
         cfg.active_warmup = Some(false);
         cfg.shared_byok_config = Some(shared_path_str.clone());
@@ -1651,9 +1696,11 @@ async fn all_six_pools_unified_byok_single_account_master_key_and_basic_auth() {
     }
 
     // 5. Cursor (Build) — 1 account, `/byok/v1/models` 200 OK, `/byok/v1/chat/completions`
-    //    reaches `handle_cursor_openai_http`, `/byok/teamcursor-lane` & `/byok/openai/v1/models` 404!
+    //    reaches the OpenAI lane (no cursor-agent here → 503 naming it),
+    //    `/byok/teamcursor-lane` & `/byok/openai/v1/models` 404!
     {
         let mut cfg = TeamProxyConfig::create_default(PoolKind::Cursor);
+        hermetic_cursor_lane(&mut cfg, &tmp_dir);
         cfg.proxy.port = 0;
         cfg.proxy.host = Some("127.0.0.1".to_string());
         cfg.upstream = Some(format!("http://127.0.0.1:{up_port}"));
@@ -1669,16 +1716,20 @@ async fn all_six_pools_unified_byok_single_account_master_key_and_basic_auth() {
         }];
         let proxy = start_proxy_server(cfg, None, false).await.unwrap();
 
+        // The BYOK key admits the request onto the OpenAI lane; with no cursor-agent installed the
+        // lane answers 503 naming it (the model list comes from `cursor-agent --list-models`).
         let r_models = client
             .get(format!("{}/byok/v1/models", proxy.base_url()))
             .header("x-api-key", &master_key)
             .send()
             .await
             .unwrap();
-        assert_eq!(r_models.status(), StatusCode::OK);
+        assert_eq!(r_models.status(), StatusCode::SERVICE_UNAVAILABLE);
         let models_json: Value = r_models.json().await.unwrap();
-        assert_eq!(models_json["object"], "list");
-        assert!(!models_json["data"].as_array().unwrap().is_empty());
+        assert!(models_json["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("cursor-agent"));
 
         let r_chat = client
             .post(format!("{}/byok/v1/chat/completions", proxy.base_url()))
@@ -1805,12 +1856,24 @@ async fn shared_byok_control_api_and_cross_pool_zero_restart_hot_reload() {
         ..Default::default()
     }];
 
+    let ctl_a = control_client(&cfg_a);
+    let ctl_b = control_client(&cfg_b);
     let proxy_a = start_proxy_server(cfg_a, None, false).await.unwrap();
     let proxy_b = start_proxy_server(cfg_b, None, false).await.unwrap();
     let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
 
     // 1. Both pools expose identical initial shared master key via `/teamproxy/byok/shared/status`.
-    let st_a: Value = client
+    // Without the proxy key the shared master key is not readable locally either.
+    let keyless = client
+        .get(format!("{}/teamproxy/byok/shared/status", proxy_a.base_url()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(keyless.status(), StatusCode::UNAUTHORIZED);
+    let keyless_text = keyless.text().await.unwrap();
+    assert!(!keyless_text.contains("byok-"), "{keyless_text}");
+
+    let st_a: Value = ctl_a
         .get(format!("{}/teamproxy/byok/shared/status", proxy_a.base_url()))
         .send()
         .await
@@ -1818,7 +1881,7 @@ async fn shared_byok_control_api_and_cross_pool_zero_restart_hot_reload() {
         .json()
         .await
         .unwrap();
-    let st_b: Value = client
+    let st_b: Value = ctl_b
         .get(format!("{}/teamproxy/byok/shared/status", proxy_b.base_url()))
         .send()
         .await
@@ -1835,7 +1898,7 @@ async fn shared_byok_control_api_and_cross_pool_zero_restart_hot_reload() {
     assert_eq!(key_v1.len(), 69);
 
     // Non-GET on `/teamproxy/byok/shared/status` returns 405 Method Not Allowed.
-    let m405 = client
+    let m405 = ctl_a
         .delete(format!("{}/teamproxy/byok/shared/status", proxy_a.base_url()))
         .send()
         .await
@@ -1844,7 +1907,7 @@ async fn shared_byok_control_api_and_cross_pool_zero_restart_hot_reload() {
 
     // 2. Pool A sets Basic Auth -> Pool B accepts Basic Auth immediately WITHOUT restart!
     let secret_pw = "SuperSecret!Pass#2026";
-    let auth_set_resp = client
+    let auth_set_resp = ctl_a
         .post(format!("{}/teamproxy/byok/shared/auth", proxy_a.base_url()))
         .json(&json!({ "username": "teamadmin", "password": secret_pw }))
         .send()
@@ -1867,7 +1930,7 @@ async fn shared_byok_control_api_and_cross_pool_zero_restart_hot_reload() {
         "/teamproxy/status",
         "/teamclaude/status",
     ] {
-        let text = client
+        let text = ctl_b
             .get(format!("{}{ep}", proxy_b.base_url()))
             .send()
             .await
@@ -1892,7 +1955,7 @@ async fn shared_byok_control_api_and_cross_pool_zero_restart_hot_reload() {
     assert_eq!(b_basic_resp.status(), StatusCode::OK);
 
     // 3. Pool A rotates shared master key -> Pool B rejects old key (401) and accepts new key (200) immediately!
-    let rot_text = client
+    let rot_text = ctl_a
         .post(format!("{}/teamproxy/byok/shared/rotate", proxy_a.base_url()))
         .send()
         .await
@@ -1929,7 +1992,7 @@ async fn shared_byok_control_api_and_cross_pool_zero_restart_hot_reload() {
     assert_eq!(b_new_key.status(), StatusCode::OK);
 
     // 4. Pool A clears Basic Auth -> Pool B rejects Basic Auth (401) immediately, new master key still works!
-    let clear_json: Value = client
+    let clear_json: Value = ctl_a
         .post(format!("{}/teamproxy/byok/shared/auth", proxy_a.base_url()))
         .json(&json!({ "clear": true }))
         .send()
@@ -1968,7 +2031,7 @@ async fn shared_byok_control_api_and_cross_pool_zero_restart_hot_reload() {
         json!({ "username": "bad:name", "password": "pw" }),
         json!({ "username": "onlyuser" }),
     ] {
-        let r_400 = client
+        let r_400 = ctl_a
             .post(format!("{}/teamproxy/byok/shared/auth", proxy_a.base_url()))
             .json(&invalid_payload)
             .send()
@@ -1986,11 +2049,22 @@ async fn shared_byok_control_api_and_cross_pool_zero_restart_hot_reload() {
     up_handle.abort();
 }
 
+const AGY_TEST_PROXY_KEY: &str = "tc-agy-test-key-1234567890";
+
+/// A configured agy OAuth client keeps the server from discovering one at start (a binary scan
+/// verified against Google's token endpoint) — tests never leave the machine.
+fn hermetic_agy_client(cfg: &mut TeamProxyConfig, upstream_port: u16) {
+    cfg.agy_oauth_client_id = Some("test-agy-client-id".to_string());
+    cfg.agy_oauth_client_secret = Some("test-agy-client-secret".to_string());
+    cfg.agy_token_url = Some(format!("http://127.0.0.1:{upstream_port}/token"));
+}
+
 fn two_account_agy_config(upstream_port: u16) -> TeamProxyConfig {
     let mut cfg = TeamProxyConfig::create_default(PoolKind::Agy);
     cfg.proxy.port = 0;
     cfg.proxy.host = Some("127.0.0.1".to_string());
-    cfg.proxy.api_key = Some("tc-agy-test-key-1234567890".to_string());
+    cfg.proxy.api_key = Some(AGY_TEST_PROXY_KEY.to_string());
+    hermetic_agy_client(&mut cfg, upstream_port);
     cfg.agy_upstream = Some(format!("http://127.0.0.1:{upstream_port}"));
     cfg.active_warmup = Some(false);
     cfg.switch_threshold = Some(0.99);
@@ -2223,6 +2297,7 @@ async fn agy_near_limit_capacity_429_blocks_until_reset_fails_over_and_refreshes
 
     let tp: Value = client
         .get(format!("{}/teamproxy/status", proxy.base_url()))
+        .header("x-api-key", AGY_TEST_PROXY_KEY)
         .send()
         .await
         .unwrap()
@@ -2525,6 +2600,7 @@ async fn teamproxy_status_pct_matches_switch_threshold_boundary() {
     let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
     let tp: Value = client
         .get(format!("{}/teamproxy/status", proxy.base_url()))
+        .header("x-api-key", AGY_TEST_PROXY_KEY)
         .send()
         .await
         .unwrap()
@@ -3192,4 +3268,1159 @@ async fn grok_reload_refreshes_token_first_and_records_subscription_tier() {
     let disk = disk_account(&cfg_path);
     assert_eq!(disk.access_token.as_deref(), Some("at-2"));
     mock.handle.abort();
+}
+
+// ── Audit regressions (proxy.rs): control-plane auth, stream lifetimes, timeouts, headers ──
+//
+// Every upstream below is a raw loopback mock owned by the test (no traffic leaves the machine),
+// and every proxy is shut down at the end of its test.
+
+/// One scripted step of a raw upstream connection.
+enum Step {
+    Send(Vec<u8>),
+    Sleep(u64),
+    /// Keep the connection open until the proxy closes it (counted in `peer_closed`).
+    HoldUntilPeerClose,
+}
+
+struct RawUpstream {
+    port: u16,
+    heads: Arc<Mutex<Vec<String>>>,
+    bodies: Arc<Mutex<Vec<Vec<u8>>>>,
+    peer_closed: Arc<AtomicUsize>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+/// Raw HTTP/1.1 upstream, one request per connection: `script(lowercased_head, body)` returns
+/// what to write (with pauses). Every request head (lower-cased) and body is recorded.
+async fn raw_upstream<F>(script: F) -> RawUpstream
+where
+    F: Fn(&str, &[u8]) -> Vec<Step> + Send + Sync + 'static,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let heads = Arc::new(Mutex::new(Vec::new()));
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    let peer_closed = Arc::new(AtomicUsize::new(0));
+    let script = Arc::new(script);
+    let (h, b, pc) = (heads.clone(), bodies.clone(), peer_closed.clone());
+    let handle = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let (h, b, pc, script) = (h.clone(), b.clone(), pc.clone(), script.clone());
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    match sock.read(&mut byte).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(_) => head.push(byte[0]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+                let len = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                let mut body = vec![0u8; len];
+                if len > 0 && sock.read_exact(&mut body).await.is_err() {
+                    return;
+                }
+                h.lock().unwrap().push(head.clone());
+                b.lock().unwrap().push(body.clone());
+                for step in script(&head, &body) {
+                    match step {
+                        Step::Send(bytes) => {
+                            if sock.write_all(&bytes).await.is_err() {
+                                return;
+                            }
+                            let _ = sock.flush().await;
+                        }
+                        Step::Sleep(ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
+                        Step::HoldUntilPeerClose => {
+                            let mut sink = [0u8; 256];
+                            while let Ok(n) = sock.read(&mut sink).await {
+                                if n == 0 {
+                                    break;
+                                }
+                            }
+                            pc.fetch_add(1, Ordering::SeqCst);
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    RawUpstream {
+        port,
+        heads,
+        bodies,
+        peer_closed,
+        handle,
+    }
+}
+
+fn sse_head() -> Vec<u8> {
+    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n".to_vec()
+}
+
+/// A complete JSON response; `extra_headers` lines must each end with `\r\n`.
+fn json_reply(status_line: &str, extra_headers: &str, body: &str) -> Vec<u8> {
+    format!(
+        "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{extra_headers}\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+/// Send a raw request to the proxy and read the whole answer (the proxy closes the connection).
+async fn raw_http(port: u16, request: &[u8]) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    stream.write_all(request).await.unwrap();
+    let mut out = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut out)).await;
+    String::from_utf8_lossy(&out).to_string()
+}
+
+/// A pool config with oauth accounts named `names` (credential `tok-<name>`, no refresh token),
+/// continuity off, shared BYOK isolated in `dir`.
+fn pool_config(pool: PoolKind, upstream: String, names: &[&str], dir: &tempfile::TempDir) -> TeamProxyConfig {
+    let mut cfg = TeamProxyConfig::create_default(pool);
+    isolate_shared_byok(&mut cfg, dir);
+    cfg.proxy.port = 0;
+    cfg.proxy.host = Some("127.0.0.1".to_string());
+    cfg.upstream = Some(upstream);
+    cfg.active_warmup = Some(false);
+    cfg.continuity_mode = Some(false);
+    cfg.warmup_interval_ms = Some(0);
+    cfg.accounts = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| AccountConfig {
+            name: name.to_string(),
+            account_type: "oauth".to_string(),
+            provider: Some(pool.as_provider_str().to_string()),
+            access_token: Some(format!("tok-{name}")),
+            priority: Some(i as i64 + 1),
+            enabled: Some(true),
+            ..Default::default()
+        })
+        .collect();
+    cfg
+}
+
+fn account_status(proxy: &teamproxy_server::ProxyHandle, name: &str) -> Value {
+    proxy.account_manager.get_status(true)["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == name)
+        .cloned()
+        .unwrap()
+}
+
+const SSE_MESSAGE_START: &[u8] = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":7,\"cache_read_input_tokens\":3}}}\n\n";
+const SSE_MESSAGE_STOP: &[u8] = b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+
+#[tokio::test]
+async fn local_teamproxy_surface_needs_key_same_site_loopback_host_and_remote_cannot_remove() {
+    let up = raw_upstream(|_, _| vec![Step::Send(json_reply("200 OK", "", "{}"))]).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = pool_config(
+        PoolKind::Anthropic,
+        format!("http://127.0.0.1:{}", up.port),
+        &["a", "b"],
+        &tmp,
+    );
+    let remote_token = "remote-token-for-local-surface-123456";
+    cfg.remote = Some(RemoteConfig {
+        enabled: true,
+        token: Some(remote_token.to_string()),
+        port: None,
+        allow_logins: vec!["alice@example.com".to_string()],
+        extra: Default::default(),
+    });
+    let key = cfg.proxy.api_key.clone().unwrap();
+    let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+    let url = |p: &str| format!("{}{p}", proxy.base_url());
+
+    // No key: refused (the shared BYOK master key and account removal included).
+    for (method, path) in [
+        ("GET", "/teamproxy/status"),
+        ("GET", "/teamproxy/byok/status"),
+        ("GET", "/teamproxy/byok/shared/status"),
+        ("POST", "/teamproxy/accounts/2/remove"),
+    ] {
+        let r = client
+            .request(method.parse().unwrap(), url(path))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "{method} {path}");
+    }
+    assert_eq!(proxy.account_manager.account_count(), 2);
+
+    // The proxy key or the remote token opens it; the static HUD shell needs neither.
+    for (name, value) in [("x-api-key", key.clone()), ("authorization", format!("Bearer {remote_token}"))] {
+        let r = client.get(url("/teamproxy/status")).header(name, value).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "{name}");
+    }
+    let hud = client.get(url("/teamproxy/hud")).send().await.unwrap();
+    assert_eq!(hud.status(), StatusCode::OK);
+
+    // A keyed cross-site POST and a non-loopback Host are still refused.
+    let cross = client
+        .post(url("/teamproxy/use/auto"))
+        .header("x-api-key", &key)
+        .header("origin", "https://evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross.status(), StatusCode::FORBIDDEN);
+    let rebound = raw_http(
+        proxy.port,
+        format!("GET /teamproxy/status HTTP/1.1\r\nHost: evil.example:{}\r\nX-Api-Key: {key}\r\nConnection: close\r\n\r\n", proxy.port).as_bytes(),
+    )
+    .await;
+    assert!(rebound.starts_with("HTTP/1.1 403"), "{rebound}");
+
+    // Through tailscale serve the account actions stay available, removal does not.
+    let serve = |rb: reqwest::RequestBuilder| {
+        rb.header("tailscale-user-login", "alice@example.com")
+            .header("x-api-key", remote_token)
+    };
+    let removed = serve(client.post(url("/teamproxy/accounts/2/remove"))).send().await.unwrap();
+    assert_eq!(removed.status(), StatusCode::FORBIDDEN);
+    assert_eq!(proxy.account_manager.account_count(), 2);
+    let disabled = serve(client.post(url("/teamproxy/accounts/2/disable"))).send().await.unwrap();
+    assert_eq!(disabled.status(), StatusCode::OK);
+
+    proxy.shutdown(Duration::from_secs(2)).await;
+    up.handle.abort();
+}
+
+#[tokio::test]
+async fn stream_keeps_slot_and_counters_until_it_ends_and_client_disconnect_stops_upstream() {
+    use futures_util::StreamExt;
+    let up = raw_upstream(|_, _| {
+        vec![
+            Step::Send(sse_head()),
+            Step::Send(SSE_MESSAGE_START.to_vec()),
+            Step::HoldUntilPeerClose,
+        ]
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = pool_config(
+        PoolKind::Anthropic,
+        format!("http://127.0.0.1:{}", up.port),
+        &["solo"],
+        &tmp,
+    );
+    let byok_path = std::path::PathBuf::from(cfg.shared_byok_config.clone().unwrap());
+    let mut shared = ensure_shared_byok_config(&byok_path).unwrap();
+    shared.max_concurrent = 1;
+    shared.min_usable_accounts = 1;
+    teamproxy_core::byok::save_shared_byok_config_atomic(&byok_path, &shared).unwrap();
+    let master = shared.api_key.clone();
+    let ctl = control_client(&cfg);
+    let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+    let body = r#"{"model":"claude-sonnet-4","stream":true,"messages":[]}"#;
+
+    // 1. Plain stream: the account slot and the active-request count are held while it runs.
+    let resp = client
+        .post(format!("{}/v1/messages", proxy.base_url()))
+        .header("content-type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut stream = resp.bytes_stream();
+    let first = stream.next().await.unwrap().unwrap();
+    assert!(String::from_utf8_lossy(&first).contains("message_start"));
+    assert_eq!(proxy.active_requests(), 1);
+    assert_eq!(account_status(&proxy, "solo")["inflight"], 1);
+
+    // Client goes away: the relay stops reading upstream at once and every counter is released.
+    drop(stream);
+    wait_until("upstream connection closed by the relay", || {
+        up.peer_closed.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    wait_until("slot and active count released", || {
+        proxy.active_requests() == 0 && account_status(&proxy, "solo")["inflight"] == 0
+    })
+    .await;
+    // The relayed message_start frame was accounted (input + cache-read tokens).
+    assert_eq!(account_status(&proxy, "solo")["usage"]["totalInputTokens"], 10);
+
+    // 2. BYOK: the in-flight slot covers the whole stream, so the gate holds maxConcurrent=1.
+    let byok = |c: &reqwest::Client| {
+        c.post(format!("{}/byok/v1/messages", proxy.base_url()))
+            .header("x-api-key", &master)
+            .header("content-type", "application/json")
+            .body(body)
+    };
+    let r1 = byok(&client).send().await.unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    let mut s1 = r1.bytes_stream();
+    let _ = s1.next().await.unwrap().unwrap();
+    let status: Value = ctl
+        .get(format!("{}/teamclaude/status", proxy.base_url()))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["byok"]["inflight"], 1);
+    let r2 = byok(&client).send().await.unwrap();
+    assert_eq!(r2.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    drop(s1);
+    wait_until("second upstream closed", || up.peer_closed.load(Ordering::SeqCst) == 2).await;
+    let mut released = false;
+    for _ in 0..100 {
+        let st: Value = ctl
+            .get(format!("{}/teamclaude/status", proxy.base_url()))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if st["byok"]["inflight"] == 0 {
+            released = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(released, "BYOK in-flight slot was not released after the stream ended");
+    let r3 = byok(&client).send().await.unwrap();
+    assert_eq!(r3.status(), StatusCode::OK);
+    drop(r3);
+
+    proxy.shutdown(Duration::from_secs(2)).await;
+    up.handle.abort();
+}
+
+#[tokio::test]
+async fn sse_outlives_the_header_timeout_while_idle_stalls_and_silent_upstreams_are_bounded() {
+    let script = |_: &str, body: &[u8]| -> Vec<Step> {
+        let text = String::from_utf8_lossy(body);
+        if text.contains("\"long\"") {
+            let mut steps = vec![Step::Send(sse_head())];
+            for i in 0..8 {
+                steps.push(Step::Sleep(100));
+                steps.push(Step::Send(format!("data: {{\"i\":{i}}}\n\n").into_bytes()));
+            }
+            steps
+        } else if text.contains("\"stall\"") {
+            vec![
+                Step::Send(sse_head()),
+                Step::Send(b"data: {\"i\":0}\n\n".to_vec()),
+                Step::HoldUntilPeerClose,
+            ]
+        } else if text.contains("\"anthropic-stall\"") {
+            vec![
+                Step::Send(sse_head()),
+                Step::Send(SSE_MESSAGE_START.to_vec()),
+                Step::HoldUntilPeerClose,
+            ]
+        } else {
+            vec![Step::HoldUntilPeerClose]
+        }
+    };
+    let up = raw_upstream(script).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut codex_cfg = pool_config(
+        PoolKind::Codex,
+        format!("http://127.0.0.1:{}/backend-api/codex", up.port),
+        &["c1"],
+        &tmp,
+    );
+    codex_cfg.upstream_response_timeout_ms = Some(300);
+    codex_cfg.stream_idle_timeout_ms = Some(400);
+    let mut claude_cfg = pool_config(
+        PoolKind::Anthropic,
+        format!("http://127.0.0.1:{}", up.port),
+        &["a1"],
+        &tmp,
+    );
+    claude_cfg.upstream_response_timeout_ms = Some(300);
+    claude_cfg.stream_idle_timeout_ms = Some(400);
+    let codex = start_proxy_server(codex_cfg, None, false).await.unwrap();
+    let claude = start_proxy_server(claude_cfg, None, false).await.unwrap();
+    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+    let post = |base: String, path: &str, input: &str| {
+        client
+            .post(format!("{base}{path}"))
+            .header("content-type", "application/json")
+            .body(json!({ "model": "gpt-5", "stream": true, "input": input }).to_string())
+    };
+
+    // 1. A healthy stream running far longer than upstreamResponseTimeoutMs is relayed in full.
+    let long = post(codex.base_url(), "/responses", "long").send().await.unwrap();
+    assert_eq!(long.status(), StatusCode::OK);
+    let text = String::from_utf8(long.bytes().await.unwrap().to_vec()).unwrap();
+    for i in 0..8 {
+        assert!(text.contains(&format!("{{\"i\":{i}}}")), "missing chunk {i}: {text}");
+    }
+
+    // 2. A raw (non-recovery) stream that stalls past streamIdleTimeoutMs is cut visibly.
+    let started = std::time::Instant::now();
+    let stall = post(codex.base_url(), "/responses", "stall").send().await.unwrap();
+    assert_eq!(stall.status(), StatusCode::OK);
+    assert!(stall.bytes().await.is_err(), "a stalled stream must not end cleanly");
+    assert!(started.elapsed() < Duration::from_secs(3));
+
+    // 3. An upstream that never answers is bounded by upstreamResponseTimeoutMs.
+    let started = std::time::Instant::now();
+    let silent = post(codex.base_url(), "/responses", "silent").send().await.unwrap();
+    assert_eq!(silent.status(), StatusCode::BAD_GATEWAY);
+    assert!(started.elapsed() < Duration::from_secs(3));
+
+    // 4. Anthropic streamRecovery: a stall after the first frame ends with a retryable error event.
+    let stall = post(claude.base_url(), "/v1/messages", "anthropic-stall").send().await.unwrap();
+    assert_eq!(stall.status(), StatusCode::OK);
+    let text = String::from_utf8(stall.bytes().await.unwrap().to_vec()).unwrap();
+    assert!(text.contains("message_start"), "{text}");
+    assert!(text.contains("overloaded_error"), "{text}");
+
+    wait_until("stalled upstreams released", || up.peer_closed.load(Ordering::SeqCst) >= 3).await;
+    codex.shutdown(Duration::from_secs(2)).await;
+    claude.shutdown(Duration::from_secs(2)).await;
+    up.handle.abort();
+}
+
+#[tokio::test]
+async fn response_size_request_size_and_slow_request_body_get_explicit_errors() {
+    let big = format!("{{\"blob\":\"{}\"}}", "a".repeat(4096));
+    let up = raw_upstream(move |_, _| vec![Step::Send(json_reply("200 OK", "", &big))]).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = pool_config(
+        PoolKind::Anthropic,
+        format!("http://127.0.0.1:{}", up.port),
+        &["a1"],
+        &tmp,
+    );
+    cfg.max_response_bytes = Some(1024);
+    cfg.max_request_bytes = Some(1024);
+    cfg.request_body_timeout_ms = Some(300);
+    let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+
+    let resp = client
+        .post(format!("{}/v1/messages", proxy.base_url()))
+        .header("content-type", "application/json")
+        .body(r#"{"model":"claude-sonnet-4","messages":[]}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    let err: Value = resp.json().await.unwrap();
+    assert_eq!(err["error"]["type"], "proxy_error");
+
+    let oversized = format!(
+        "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 2048\r\n\r\n{}",
+        "x".repeat(2048)
+    );
+    let answer = raw_http(proxy.port, oversized.as_bytes()).await;
+    assert!(answer.starts_with("HTTP/1.1 413"), "{answer}");
+
+    let started = std::time::Instant::now();
+    let slow = raw_http(
+        proxy.port,
+        b"POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{",
+    )
+    .await;
+    assert!(slow.starts_with("HTTP/1.1 408"), "{slow}");
+    assert!(started.elapsed() < Duration::from_secs(3));
+
+    proxy.shutdown(Duration::from_secs(2)).await;
+    up.handle.abort();
+}
+
+#[tokio::test]
+async fn codex_drops_local_invocation_headers_and_prompt_cache_retention() {
+    let up = raw_upstream(|_, _| vec![Step::Send(json_reply("200 OK", "", r#"{"ok":true}"#))]).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = pool_config(
+        PoolKind::Codex,
+        format!("http://127.0.0.1:{}/backend-api/codex", up.port),
+        &["c1"],
+        &tmp,
+    );
+    let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+    let resp = client
+        .post(format!("{}/responses", proxy.base_url()))
+        .header("content-type", "application/json")
+        .header("x-openai-actor-authorization", "Bearer actor-secret")
+        .header("x-teamcodex-invocation", "1")
+        .body(r#"{"model":"gpt-5","prompt_cache_retention":"24h","input":"hi"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let head = up.heads.lock().unwrap()[0].clone();
+    assert!(!head.contains("x-openai-actor-authorization"), "{head}");
+    assert!(!head.contains("actor-secret"), "{head}");
+    assert!(!head.contains("x-teamcodex-invocation"), "{head}");
+    assert!(head.contains("authorization: bearer tok-c1"), "{head}");
+    let sent: Value = serde_json::from_slice(&up.bodies.lock().unwrap()[0]).unwrap();
+    assert!(sent.get("prompt_cache_retention").is_none(), "{sent}");
+    assert_eq!(sent["input"], "hi");
+
+    proxy.shutdown(Duration::from_secs(2)).await;
+    up.handle.abort();
+}
+
+#[tokio::test]
+async fn a_request_every_account_refused_is_a_prompt_401_even_in_continuity_mode() {
+    let up = raw_upstream(|_, _| {
+        vec![Step::Send(json_reply(
+            "401 Unauthorized",
+            "",
+            r#"{"error":{"type":"authentication_error"}}"#,
+        ))]
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = pool_config(
+        PoolKind::Codex,
+        format!("http://127.0.0.1:{}/backend-api/codex", up.port),
+        &["c1", "c2"],
+        &tmp,
+    );
+    cfg.continuity_mode = Some(true);
+    cfg.continuity_max_wait_ms = Some(900_000);
+    let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+    let started = std::time::Instant::now();
+    let resp = client
+        .post(format!("{}/responses", proxy.base_url()))
+        .header("content-type", "application/json")
+        .body(r#"{"model":"gpt-5","input":"hi"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert_eq!(up.heads.lock().unwrap().len(), 2);
+
+    proxy.shutdown(Duration::from_secs(2)).await;
+    up.handle.abort();
+}
+
+#[tokio::test]
+async fn cursor_http1_429_passes_through_and_model_window_429_never_throttles_the_account() {
+    let up = raw_upstream(|head, _| {
+        if head.contains("bearer tok-k1") && head.contains("/v1/messages") {
+            let reset = now_ms() / 1000 + 3600;
+            return vec![Step::Send(json_reply(
+                "429 Too Many Requests",
+                &format!(
+                    "retry-after: 60\r\nanthropic-ratelimit-unified-7d_oi-utilization: 1.0\r\nanthropic-ratelimit-unified-7d_oi-reset: {reset}\r\n"
+                ),
+                r#"{"type":"error","error":{"type":"rate_limit_error","message":"model window"}}"#,
+            ))];
+        }
+        if head.contains("/aiserver.v1.") {
+            return vec![Step::Send(json_reply(
+                "429 Too Many Requests",
+                "retry-after: 30\r\n",
+                r#"{"code":"resource_exhausted"}"#,
+            ))];
+        }
+        vec![Step::Send(json_reply("200 OK", "", r#"{"ok":true}"#))]
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cursor_cfg = pool_config(
+        PoolKind::Cursor,
+        format!("http://127.0.0.1:{}", up.port),
+        &["u1", "u2"],
+        &tmp,
+    );
+    hermetic_cursor_lane(&mut cursor_cfg, &tmp);
+    let claude_cfg = pool_config(
+        PoolKind::Anthropic,
+        format!("http://127.0.0.1:{}", up.port),
+        &["k1", "k2"],
+        &tmp,
+    );
+    let cursor = start_proxy_server(cursor_cfg, None, false).await.unwrap();
+    let claude = start_proxy_server(claude_cfg, None, false).await.unwrap();
+    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+
+    // Cursor over HTTP/1.1: the upstream 429 reaches the client untouched, no failover.
+    let r = client
+        .post(format!("{}/aiserver.v1.DashboardService/GetUsage", cursor.base_url()))
+        .header("content-type", "application/json")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(r.headers()["retry-after"], "30");
+    assert_eq!(up.heads.lock().unwrap().len(), 1);
+    assert!(account_status(&cursor, "u1")["rateLimitedUntil"].is_null());
+
+    // Anthropic model-window (7d_oi) 429: fail over for that model, no account-wide throttle.
+    let r = client
+        .post(format!("{}/v1/messages", claude.base_url()))
+        .header("content-type", "application/json")
+        .body(r#"{"model":"claude-fable-5","messages":[]}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert!(account_status(&claude, "k1")["rateLimitedUntil"].is_null());
+
+    cursor.shutdown(Duration::from_secs(2)).await;
+    claude.shutdown(Duration::from_secs(2)).await;
+    up.handle.abort();
+}
+
+#[tokio::test]
+async fn anthropic_subscription_403_parks_persists_and_fails_over_and_lone_404_stays_404() {
+    let up = raw_upstream(|head, body| {
+        if String::from_utf8_lossy(body).contains("claude-missing") {
+            return vec![Step::Send(json_reply(
+                "404 Not Found",
+                "",
+                r#"{"type":"error","error":{"type":"not_found_error","message":"model: claude-missing"}}"#,
+            ))];
+        }
+        if head.contains("bearer tok-s1") {
+            return vec![Step::Send(json_reply(
+                "403 Forbidden",
+                "",
+                r#"{"type":"error","error":{"type":"permission_error","message":"no","details":{"error_code":"oauth_not_allowed_for_organization"}}}"#,
+            ))];
+        }
+        vec![Step::Send(json_reply("200 OK", "", r#"{"ok":true}"#))]
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("teamclaude.json");
+    let cfg = pool_config(
+        PoolKind::Anthropic,
+        format!("http://127.0.0.1:{}", up.port),
+        &["s1", "s2"],
+        &tmp,
+    );
+    save_config_atomic(&cfg_path, &cfg).unwrap();
+    let proxy = start_proxy_server(cfg, Some(cfg_path.clone()), false).await.unwrap();
+    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+
+    let r = client
+        .post(format!("{}/v1/messages", proxy.base_url()))
+        .header("content-type", "application/json")
+        .body(r#"{"model":"claude-sonnet-4","messages":[]}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let s1 = account_status(&proxy, "s1");
+    assert_eq!(s1["status"], "error");
+    assert_eq!(s1["errorReason"], "subscription-disabled");
+    wait_until("subscriptionDisabled persisted", || {
+        load_config(&cfg_path).unwrap().unwrap().accounts[0].subscription_disabled == Some(true)
+    })
+    .await;
+
+    // A model no account serves: the real 404 passes through (never a 429).
+    let r = client
+        .post(format!("{}/v1/messages", proxy.base_url()))
+        .header("content-type", "application/json")
+        .body(r#"{"model":"claude-missing","messages":[]}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+
+    proxy.shutdown(Duration::from_secs(2)).await;
+    up.handle.abort();
+}
+
+#[tokio::test]
+async fn repeated_headers_survive_and_connection_listed_and_local_keys_never_leave() {
+    let up = raw_upstream(|_, _| {
+        vec![Step::Send(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\nConnection: close, x-up-hop\r\nX-Up-Hop: 1\r\n\r\n{}"
+                .to_vec(),
+        )]
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = pool_config(
+        PoolKind::Anthropic,
+        format!("http://127.0.0.1:{}", up.port),
+        &["a1"],
+        &tmp,
+    );
+    let key = cfg.proxy.api_key.clone().unwrap();
+    let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+
+    let body = r#"{"model":"claude-sonnet-4","messages":[]}"#;
+    let answer = raw_http(
+        proxy.port,
+        format!(
+            "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAnthropic-Beta: one\r\nAnthropic-Beta: two\r\nConnection: close, x-drop\r\nX-Drop: secret\r\n\r\n{body}",
+            body.len()
+        )
+        .as_bytes(),
+    )
+    .await
+    .to_ascii_lowercase();
+    assert!(answer.starts_with("http/1.1 200"), "{answer}");
+    assert!(answer.contains("set-cookie: a=1") && answer.contains("set-cookie: b=2"), "{answer}");
+    assert!(!answer.contains("x-up-hop"), "{answer}");
+    let head = up.heads.lock().unwrap()[0].clone();
+    assert!(head.contains("anthropic-beta: one") && head.contains("anthropic-beta: two"), "{head}");
+    assert!(!head.contains("x-drop"), "{head}");
+
+    // The untouched OAuth relay never forwards the local proxy key.
+    let oauth_body = r#"{"grant_type":"refresh_token"}"#;
+    let answer = raw_http(
+        proxy.port,
+        format!(
+            "POST /v1/oauth/token HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nX-Api-Key: {key}\r\nAuthorization: Bearer {key}\r\nConnection: close\r\n\r\n{oauth_body}",
+            oauth_body.len()
+        )
+        .as_bytes(),
+    )
+    .await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    let head = up.heads.lock().unwrap()[1].clone();
+    assert!(head.starts_with("post /v1/oauth/token"), "{head}");
+    assert!(!head.contains(&key.to_ascii_lowercase()), "{head}");
+
+    proxy.shutdown(Duration::from_secs(2)).await;
+    up.handle.abort();
+}
+
+#[tokio::test]
+async fn serve_strips_only_the_matching_remote_token_so_byok_basic_auth_is_judged() {
+    let up = raw_upstream(|_, _| vec![Step::Send(json_reply("200 OK", "", r#"{"ok":true}"#))]).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = pool_config(
+        PoolKind::Anthropic,
+        format!("http://127.0.0.1:{}", up.port),
+        &["a1"],
+        &tmp,
+    );
+    let remote_token = "remote-token-basic-auth-check-123456";
+    cfg.remote = Some(RemoteConfig {
+        enabled: true,
+        token: Some(remote_token.to_string()),
+        port: None,
+        allow_logins: vec!["alice@example.com".to_string()],
+        extra: Default::default(),
+    });
+    let byok_path = std::path::PathBuf::from(cfg.shared_byok_config.clone().unwrap());
+    ensure_shared_byok_config(&byok_path).unwrap();
+    set_shared_byok_basic_auth(&byok_path, "teamuser", "Right-Pass-1").unwrap();
+    let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+    let call = |basic: String| {
+        client
+            .post(format!("{}/byok/v1/messages", proxy.base_url()))
+            .header("tailscale-user-login", "alice@example.com")
+            .header("x-api-key", remote_token)
+            .header("authorization", basic)
+            .header("content-type", "application/json")
+            .body(r#"{"model":"claude-sonnet-4","messages":[]}"#)
+            .send()
+    };
+    let wrong = call(basic_auth_header("teamuser", "wrong")).await.unwrap();
+    assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+    let right = call(basic_auth_header("teamuser", "Right-Pass-1")).await.unwrap();
+    assert_eq!(right.status(), StatusCode::OK);
+
+    proxy.shutdown(Duration::from_secs(2)).await;
+    up.handle.abort();
+}
+
+#[tokio::test]
+async fn draining_answers_new_requests_503_with_connection_close_while_streams_finish() {
+    use futures_util::StreamExt;
+    let up = raw_upstream(|_, _| {
+        vec![
+            Step::Send(sse_head()),
+            Step::Send(SSE_MESSAGE_START.to_vec()),
+            Step::Sleep(600),
+            Step::Send(SSE_MESSAGE_STOP.to_vec()),
+        ]
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = pool_config(
+        PoolKind::Anthropic,
+        format!("http://127.0.0.1:{}", up.port),
+        &["a1"],
+        &tmp,
+    );
+    let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+    let port = proxy.port;
+    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+    let resp = client
+        .post(format!("{}/v1/messages", proxy.base_url()))
+        .header("content-type", "application/json")
+        .body(r#"{"model":"claude-sonnet-4","stream":true,"messages":[]}"#)
+        .send()
+        .await
+        .unwrap();
+    let mut stream = resp.bytes_stream();
+    let first = stream.next().await.unwrap().unwrap();
+    assert!(String::from_utf8_lossy(&first).contains("message_start"));
+
+    let shutdown = tokio::spawn(async move { proxy.shutdown(Duration::from_secs(5)).await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let refused = raw_http(port, b"GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        .await
+        .to_ascii_lowercase();
+    assert!(refused.starts_with("http/1.1 503"), "{refused}");
+    assert!(refused.contains("connection: close"), "{refused}");
+
+    // The in-flight stream still completes.
+    let mut rest = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        rest.extend_from_slice(&chunk.unwrap());
+    }
+    assert!(String::from_utf8_lossy(&rest).contains("message_stop"));
+    shutdown.await.unwrap();
+    up.handle.abort();
+}
+
+#[tokio::test]
+async fn server_state_file_is_removed_only_by_the_run_that_owns_it() {
+    let up = raw_upstream(|_, _| vec![Step::Send(json_reply("200 OK", "", "{}"))]).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("teamclaude.json");
+    let cfg = pool_config(
+        PoolKind::Anthropic,
+        format!("http://127.0.0.1:{}", up.port),
+        &["a1"],
+        &tmp,
+    );
+    save_config_atomic(&cfg_path, &cfg).unwrap();
+    let state_of = || teamproxy_core::config::read_server_state(&cfg_path);
+
+    // 1. The owner removes its own file.
+    let proxy = start_proxy_server(cfg.clone(), Some(cfg_path.clone()), true).await.unwrap();
+    assert_eq!(state_of().unwrap().lifecycle_id.as_deref(), Some(proxy.lifecycle_id()));
+    proxy.shutdown(Duration::from_secs(2)).await;
+    assert!(state_of().is_none());
+
+    // 2. A newer run replaced the file: the old run leaves it alone.
+    let proxy = start_proxy_server(cfg.clone(), Some(cfg_path.clone()), true).await.unwrap();
+    let mut newer = state_of().unwrap();
+    newer.lifecycle_id = Some("newer-run".to_string());
+    teamproxy_core::config::write_server_state(&cfg_path, &newer).unwrap();
+    proxy.shutdown(Duration::from_secs(2)).await;
+    assert_eq!(state_of().unwrap().lifecycle_id.as_deref(), Some("newer-run"));
+
+    // 3. A run that never wrote the file never removes it.
+    let proxy = start_proxy_server(cfg, Some(cfg_path.clone()), false).await.unwrap();
+    proxy.shutdown(Duration::from_secs(2)).await;
+    assert_eq!(state_of().unwrap().lifecycle_id.as_deref(), Some("newer-run"));
+    up.handle.abort();
+}
+
+#[tokio::test]
+async fn remote_settings_follow_the_config_file_and_reload_keeps_the_bound_port() {
+    let up = raw_upstream(|_, _| vec![Step::Send(json_reply("200 OK", "", "{}"))]).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("teamclaude.json");
+    let mut cfg = pool_config(
+        PoolKind::Anthropic,
+        format!("http://127.0.0.1:{}", up.port),
+        &["a1", "a2"],
+        &tmp,
+    );
+    save_config_atomic(&cfg_path, &cfg).unwrap();
+    let ctl = control_client(&cfg);
+    let proxy = start_proxy_server(cfg.clone(), Some(cfg_path.clone()), false).await.unwrap();
+    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+    let remote_token = "remote-token-mtime-reload-1234567890";
+    let serve_status = |token: &str| {
+        client
+            .get(format!("{}/teamproxy/status", proxy.base_url()))
+            .header("tailscale-user-login", "alice@example.com")
+            .header("x-api-key", token.to_string())
+            .send()
+    };
+
+    let off = serve_status(remote_token).await.unwrap();
+    assert_eq!(off.status(), StatusCode::FORBIDDEN);
+
+    // `remote on` writes the config file: the running proxy follows it without a restart.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    cfg.remote = Some(RemoteConfig {
+        enabled: true,
+        token: Some(remote_token.to_string()),
+        port: None,
+        allow_logins: vec!["alice@example.com".to_string()],
+        extra: Default::default(),
+    });
+    save_config_atomic(&cfg_path, &cfg).unwrap();
+    let on = serve_status(remote_token).await.unwrap();
+    assert_eq!(on.status(), StatusCode::OK);
+
+    // A wrong token is answered after a back-off delay.
+    let started = std::time::Instant::now();
+    let bad = serve_status("not-the-token").await.unwrap();
+    assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
+    assert!(started.elapsed() >= Duration::from_millis(200));
+
+    // Live reload and account actions keep the port this process actually bound.
+    assert_eq!(proxy.reload_from_disk().await.unwrap(), 2);
+    let disabled = ctl
+        .post(format!("{}/teamproxy/accounts/2/disable", proxy.base_url()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(disabled.status(), StatusCode::OK);
+    let byok: Value = ctl
+        .get(format!("{}/teamproxy/byok/status", proxy.base_url()))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let base_url = byok["baseUrl"].as_str().unwrap();
+    assert!(base_url.contains(&format!(":{}/", proxy.port)), "{base_url}");
+
+    proxy.shutdown(Duration::from_secs(2)).await;
+    up.handle.abort();
+}
+
+#[tokio::test]
+async fn manual_reset_credit_needs_a_named_account_and_reports_failure_as_409() {
+    let up = raw_upstream(|head, _| {
+        if head.contains("/wham/rate-limit-reset-credits/consume") {
+            return vec![Step::Send(json_reply("500 Internal Server Error", "", r#"{"error":"x"}"#))];
+        }
+        vec![Step::Send(json_reply("200 OK", "", "{}"))]
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = pool_config(
+        PoolKind::Codex,
+        format!("http://127.0.0.1:{}/backend-api/codex", up.port),
+        &["c1"],
+        &tmp,
+    );
+    let ctl = control_client(&cfg);
+    let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+    let route = format!("{}/teamclaude/codex/reset-credit", proxy.base_url());
+
+    let unnamed = ctl.post(&route).send().await.unwrap();
+    assert_eq!(unnamed.status(), StatusCode::NOT_FOUND);
+    let unknown = ctl.post(format!("{route}?account=nope")).send().await.unwrap();
+    assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+    let with_body = ctl.post(format!("{route}?account=c1")).body("{}").send().await.unwrap();
+    assert_eq!(with_body.status(), StatusCode::BAD_REQUEST);
+    assert!(up.heads.lock().unwrap().is_empty());
+
+    // URL-encoded name; the consume POST fails upstream → 409 (nothing was reset).
+    let failed = ctl.post(format!("{route}?account=c%31")).send().await.unwrap();
+    assert_eq!(failed.status(), StatusCode::CONFLICT);
+    let out: Value = failed.json().await.unwrap();
+    assert_eq!(out["account"], "c1");
+    assert_eq!(out["reset"], false);
+    assert!(up
+        .heads
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|h| h.contains("/wham/rate-limit-reset-credits/consume")));
+
+    proxy.shutdown(Duration::from_secs(2)).await;
+    up.handle.abort();
+}
+
+#[tokio::test]
+async fn agy_server_start_discovers_and_caches_an_unconfigured_oauth_client() {
+    // A fake agy binary carrying candidate client strings, verified against a loopback token
+    // endpoint (400 invalid_grant = the pair is valid, 401 invalid_client = it is not).
+    let secret_prefix = ["GOC", "SPX-"].concat();
+    let good_secret = format!("{secret_prefix}ProxyStartSecret1234567890ab");
+    let bad_secret = format!("{secret_prefix}ProxyWrongSecret1234567890ab");
+    let good_id = format!("{}-{}.{}", "1071006060591", "proxystart01", "apps.googleusercontent.com");
+    let server_secret = good_secret.clone();
+    let up = raw_upstream(move |_, body| {
+        if String::from_utf8_lossy(body).contains(&server_secret) {
+            vec![Step::Send(json_reply("400 Bad Request", "", r#"{"error":"invalid_grant"}"#))]
+        } else {
+            vec![Step::Send(json_reply("401 Unauthorized", "", r#"{"error":"invalid_client"}"#))]
+        }
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let fake_bin = tmp.path().join("agy");
+    std::fs::write(&fake_bin, format!("ELF..{good_id}..{bad_secret}..{good_secret}TAIL")).unwrap();
+    std::env::set_var("TEAMAGY_AGY_BIN", &fake_bin);
+
+    let cfg_path = tmp.path().join("teamagy.json");
+    let mut cfg = TeamProxyConfig::create_default(PoolKind::Agy);
+    isolate_shared_byok(&mut cfg, &tmp);
+    cfg.proxy.port = 0;
+    cfg.proxy.host = Some("127.0.0.1".to_string());
+    cfg.agy_upstream = Some(format!("http://127.0.0.1:{}", up.port));
+    cfg.agy_token_url = Some(format!("http://127.0.0.1:{}/token", up.port));
+    cfg.active_warmup = Some(false);
+    cfg.accounts = vec![AccountConfig {
+        name: "agy-1".to_string(),
+        account_type: "oauth".to_string(),
+        provider: Some("agy".to_string()),
+        access_token: Some("agy-tok".to_string()),
+        enabled: Some(true),
+        ..Default::default()
+    }];
+    save_config_atomic(&cfg_path, &cfg).unwrap();
+    let proxy = start_proxy_server(cfg, Some(cfg_path.clone()), false).await.unwrap();
+    std::env::remove_var("TEAMAGY_AGY_BIN");
+
+    let disk = load_config(&cfg_path).unwrap().unwrap();
+    assert_eq!(disk.agy_oauth_client_id.as_deref(), Some(good_id.as_str()));
+    assert_eq!(disk.agy_oauth_client_secret.as_deref(), Some(good_secret.as_str()));
+
+    proxy.shutdown(Duration::from_secs(2)).await;
+    up.handle.abort();
+}
+
+#[tokio::test]
+async fn manual_use_of_an_account_at_its_limit_remeasures_it_once_first() {
+    let up = raw_upstream(|head, _| {
+        let reset = now_ms() / 1000 + 3600;
+        if head.starts_with("get /backend-api/wham/usage") {
+            let body = json!({
+                "rate_limit": { "primary_window": { "window_minutes": 300, "used_percent": 5, "reset_at": reset } }
+            })
+            .to_string();
+            return vec![Step::Send(json_reply("200 OK", "", &body))];
+        }
+        vec![Step::Send(json_reply(
+            "200 OK",
+            &format!(
+                "x-codex-primary-used-percent: 100\r\nx-codex-primary-window-minutes: 300\r\nx-codex-primary-reset-at: {reset}\r\n"
+            ),
+            r#"{"ok":true}"#,
+        ))]
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = pool_config(
+        PoolKind::Codex,
+        format!("http://127.0.0.1:{}/backend-api/codex", up.port),
+        &["c1", "c2"],
+        &tmp,
+    );
+    let ctl = control_client(&cfg);
+    let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+
+    // The response meter puts c1 at 100% of its 5h window.
+    let r = client
+        .post(format!("{}/responses", proxy.base_url()))
+        .header("content-type", "application/json")
+        .body(r#"{"model":"gpt-5","input":"hi"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert!(!account_status(&proxy, "c1")["usable"].as_bool().unwrap());
+
+    // `use` measures it once (5% upstream) instead of refusing on the stale 100%.
+    let used = ctl
+        .post(format!("{}/teamproxy/accounts/1/use", proxy.base_url()))
+        .json(&json!({ "name": "c1" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(used.status(), StatusCode::OK);
+    assert!(up
+        .heads
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|h| h.starts_with("get /backend-api/wham/usage")));
+
+    proxy.shutdown(Duration::from_secs(2)).await;
+    up.handle.abort();
+}
+
+#[tokio::test]
+async fn cursor_http1_agent_stream_first_frame_exhaustion_fails_over() {
+    let up = raw_upstream(|head, _| {
+        let mut head_bytes =
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/connect+proto\r\nConnection: close\r\n\r\n".to_vec();
+        if head.contains("bearer tok-u1") {
+            head_bytes.extend(connect_error_frame("resource_exhausted", "out of usage"));
+            return vec![Step::Send(head_bytes)];
+        }
+        // u2: one data envelope, then a clean end-of-stream envelope.
+        head_bytes.extend([0x00, 0, 0, 0, 2]);
+        head_bytes.extend(b"ok");
+        head_bytes.extend([0x02, 0, 0, 0, 2]);
+        head_bytes.extend(b"{}");
+        vec![Step::Send(head_bytes)]
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = pool_config(
+        PoolKind::Cursor,
+        format!("http://127.0.0.1:{}", up.port),
+        &["u1", "u2"],
+        &tmp,
+    );
+    hermetic_cursor_lane(&mut cfg, &tmp);
+    cfg.cursor_agent_upstream = Some(format!("http://127.0.0.1:{}", up.port));
+    let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+    let resp = client
+        .post(format!("{}/agent.v1.AgentService/Run", proxy.base_url()))
+        .header("content-type", "application/connect+proto")
+        .body(vec![0u8, 0, 0, 0, 0])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.bytes().await.unwrap();
+    assert_eq!(&body[5..7], b"ok", "the client sees u2's stream");
+    assert!(!account_status(&proxy, "u1")["rateLimitedUntil"].is_null());
+    assert_eq!(up.heads.lock().unwrap().len(), 2);
+
+    proxy.shutdown(Duration::from_secs(2)).await;
+    up.handle.abort();
+}
+
+#[tokio::test]
+async fn cursor_pool_on_all_ipv4_interfaces_also_listens_on_ipv6_loopback() {
+    // Skip cleanly where the host has no IPv6 loopback at all.
+    if TcpListener::bind("[::1]:0").await.is_err() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = pool_config(PoolKind::Cursor, "http://127.0.0.1:9".to_string(), &["u1"], &tmp);
+    hermetic_cursor_lane(&mut cfg, &tmp);
+    cfg.proxy.host = Some("0.0.0.0".to_string());
+    let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+    let v6 = TcpStream::connect(("::1", proxy.port)).await;
+    assert!(v6.is_ok(), "cursor-agent dials ::1 first for localhost");
+    drop(v6);
+    proxy.shutdown(Duration::from_secs(2)).await;
 }

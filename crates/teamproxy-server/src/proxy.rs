@@ -13,9 +13,9 @@
 //! - graceful drain & `.server.json` lifecycle management.
 
 use crate::cursor_h2::{
-    handle_cursor_openai_http, is_h2_preface_head, serve_cursor_h2_connection, CursorH2Context,
-    PrefixedStream,
+    is_h2_preface_head, serve_cursor_h2_connection, CursorH2Context, PrefixedStream,
 };
+use crate::cursor_lane::{answer_cursor_lane_http, CursorLane, CursorLaneOptions};
 use crate::remote::{
     apply_account_action_to_config, build_teamproxy_status, is_cross_site, is_loopback_host,
     is_loopback_ip, is_serve_request, parse_priority, presented_keys, remote_verdict,
@@ -36,12 +36,13 @@ use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use teamproxy_core::account_manager::{
-    AccountManager, TokenRefreshEvent, ANTHROPIC_MODEL_NOT_FOUND_TTL_MS,
-    CODEX_MODEL_UNSUPPORTED_TTL_MS,
+    AccountManager, AccountMetaChange, AccountMetaEvent, AgyOAuthClientPair,
+    ResetCreditEligibility, ResetCreditRedeemResult, TokenRefreshEvent,
+    ANTHROPIC_MODEL_NOT_FOUND_TTL_MS, CODEX_MODEL_UNSUPPORTED_TTL_MS,
 };
 use teamproxy_core::byok::{
     admit_byok, apply_byok_request, clear_shared_byok_basic_auth, constant_time_key_matches,
@@ -49,40 +50,52 @@ use teamproxy_core::byok::{
     is_allowed_byok_upstream_path, match_byok_surface, normalize_byok_config_with_shared,
     normalize_prefix, rotate_byok_key, rotate_shared_byok_key, scrub_byok_headers_only,
     set_shared_byok_basic_auth, set_shared_byok_enabled, should_auto_fill_byok_key,
-    verify_byok_request_auth, NormalizedByokConfig, SharedByokConfig, CLIENT_CREDENTIAL_PATHS,
+    verify_byok_request_auth_async, NormalizedByokConfig, SharedByokConfig, CLIENT_CREDENTIAL_PATHS,
     DEFAULT_BYOK_PREFIX, PREFLIGHT_HEADERS,
 };
 use teamproxy_core::codex_reset_credits::{
-    classify_reset_credit_outcome, consume_codex_reset_credit, CodexResetCreditsConfig,
-    ResetCreditOutcomeKind,
+    consume_codex_reset_credit, CodexResetCreditsConfig, ResetCreditOutcomeKind,
 };
 use teamproxy_core::config::{
     apply_oauth_tokens, atomic_config_update, clear_server_state, find_account_index_by_identity,
     get_quota_cache_path, load_config, now_ms, parse_json_text, persist_refreshed_tokens,
-    redact_log_line, stored_oauth_tokens, write_server_state, PersistedTokens, PoolKind,
-    ServerStateFile, TeamProxyConfig,
+    read_server_state, redact_log_line, stored_oauth_tokens, write_server_state, PersistedTokens,
+    PoolKind, RemoteConfig, ServerStateFile, TeamProxyConfig,
 };
 use teamproxy_core::metrics::HostTracker;
 use teamproxy_core::providers::agy::{
     agy_affinity_key, agy_auth_error_body, agy_exhausted_body, agy_model_group, classify_agy_429,
-    is_agy_fetch_models_path, is_agy_inference_path, rewrite_agy_project, AgyModelCatalog,
-    AGY_DEFAULT_USER_AGENT, AGY_EXHAUSTED_FALLBACK_MS, AGY_MODEL_CATALOG_TTL_MS,
+    is_agy_fetch_models_path, is_agy_inference_path, resolve_agy_bin, resolve_agy_oauth_client,
+    rewrite_agy_project, AgyModelCatalog, ResolvedAgyClient, AGY_DEFAULT_USER_AGENT,
+    AGY_EXHAUSTED_FALLBACK_MS, AGY_MODEL_CATALOG_TTL_MS,
 };
 use teamproxy_core::providers::gateway::{
     is_openrouter_target, join_gateway_upstream_url, resolve_account_base_url,
     DEFAULT_OPENROUTER_REFERER, DEFAULT_OPENROUTER_TITLE,
 };
 use teamproxy_core::providers::anthropic::{is_anthropic_model_not_found, model_quota_label};
-use teamproxy_core::providers::codex::{codex_usage_limit_body, is_codex_overload_code};
-use teamproxy_core::providers::cursor::{
-    is_cursor_agent_path, is_cursor_lane_path, is_cursor_openai_path, CURSOR_DEFAULT_AGENT_UPSTREAM,
+use teamproxy_core::providers::codex::{
+    codex_usage_limit_body, is_codex_overload_code, normalize_codex_request_body,
+    CODEX_ACTOR_AUTHORIZATION_HEADER,
 };
+
+/// Marker header the `teamcodex` wrapper sets on its own Codex invocations: local only, never
+/// forwarded upstream (canonical `CODEX_INVOCATION_HEADER`).
+const CODEX_INVOCATION_HEADER: &str = "x-teamcodex-invocation";
+use teamproxy_core::providers::cursor::{
+    classify_cursor_failure, is_cursor_agent_path, is_cursor_lane_path, is_cursor_openai_path,
+    peek_connect_frame, strip_cursor_lane, ConnectFramePeek, CURSOR_DEFAULT_AGENT_UPSTREAM,
+    CURSOR_EXHAUSTED_FALLBACK_MS,
+};
+
+/// A first Connect envelope larger than this is not inspected (passed on as data).
+const CONNECT_FIRST_FRAME_MAX_BYTES: usize = 4 * 1024 * 1024;
 use teamproxy_core::providers::grok::{
     grok_affinity_key, grok_exhausted_body, is_grok_inference_path, rewrite_grok_identity_headers,
     GROK_DEFAULT_CLIENT_VERSION, GROK_EXHAUSTED_FALLBACK_MS,
 };
 use teamproxy_core::sse::{is_event_stream, sse_error_event, SseFramer};
-use teamproxy_core::tls::build_http_client;
+use teamproxy_core::tls::{build_http_client_with_timeouts, HttpTimeouts};
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
@@ -92,10 +105,65 @@ use uuid::Uuid;
 
 pub const TEAMPROXY_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-type BoxBody = http_body_util::combinators::BoxBody<Bytes, Infallible>;
+/// TCP/TLS handshake bound for upstream connections.
+const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Defaults mirroring the canonical server (`DEFAULT_*` in `src/server.js` / `src/index.js`).
+const DEFAULT_MAX_REQUEST_BYTES: usize = 33_554_432;
+const DEFAULT_MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+const DEFAULT_UPSTREAM_RESPONSE_TIMEOUT_MS: u64 = 5 * 60 * 1000;
+const DEFAULT_STREAM_IDLE_TIMEOUT_MS: u64 = 5 * 60 * 1000;
+const DEFAULT_REQUEST_BODY_TIMEOUT_MS: u64 = 30_000;
+/// Small JSON control bodies (`/teamclaude/*`, `/teamproxy/*`).
+const CONTROL_BODY_MAX_BYTES: usize = 16 * 1024;
+
+/// Per-request I/O bounds resolved from the config (non-positive values fall back to defaults).
+#[derive(Clone, Copy)]
+struct IoLimits {
+    max_request_bytes: usize,
+    max_response_bytes: usize,
+    upstream_response_timeout: Duration,
+    stream_idle_timeout: Duration,
+    stream_total_timeout: Option<Duration>,
+    request_body_timeout: Duration,
+}
+
+impl IoLimits {
+    fn from_config(cfg: &TeamProxyConfig) -> Self {
+        let ms = |v: Option<u64>, d: u64| Duration::from_millis(v.filter(|&n| n > 0).unwrap_or(d));
+        Self {
+            max_request_bytes: cfg
+                .max_request_bytes
+                .filter(|&n| n > 0)
+                .unwrap_or(DEFAULT_MAX_REQUEST_BYTES),
+            max_response_bytes: cfg
+                .max_response_bytes
+                .filter(|&n| n > 0)
+                .unwrap_or(DEFAULT_MAX_RESPONSE_BYTES),
+            upstream_response_timeout: ms(
+                cfg.upstream_response_timeout_ms,
+                DEFAULT_UPSTREAM_RESPONSE_TIMEOUT_MS,
+            ),
+            stream_idle_timeout: ms(cfg.stream_idle_timeout_ms, DEFAULT_STREAM_IDLE_TIMEOUT_MS),
+            stream_total_timeout: cfg
+                .stream_total_timeout_ms
+                .filter(|&n| n > 0)
+                .map(Duration::from_millis),
+            request_body_timeout: ms(cfg.request_body_timeout_ms, DEFAULT_REQUEST_BODY_TIMEOUT_MS),
+        }
+    }
+}
+
+/// Response body type. The error side is a real `io::Error` so a relayed stream that breaks
+/// mid-response can abort the client connection (truncation is visible, never a clean end).
+type BoxBody = http_body_util::combinators::BoxBody<Bytes, std::io::Error>;
+
+/// Channel item feeding a streamed response body.
+type StreamItem = std::result::Result<Frame<Bytes>, std::io::Error>;
 
 fn full_body(bytes: impl Into<Bytes>) -> BoxBody {
-    Full::new(bytes.into()).boxed()
+    Full::new(bytes.into())
+        .map_err(|never: Infallible| match never {})
+        .boxed()
 }
 
 /// Normalize pool-specific local control prefixes (`/teamclaude/*`, `/teamcodex/*`,
@@ -159,17 +227,58 @@ fn is_hop_by_hop(name: &str) -> bool {
     )
 }
 
-fn parse_retry_after_secs(headers: &HeaderMap, default_secs: u64, max_secs: u64) -> u64 {
-    let raw = headers
+/// Header names listed in a `Connection` header (RFC 9110 §7.6.1): hop-by-hop for this message.
+fn connection_header_names(headers: &HeaderMap) -> HashSet<String> {
+    headers
+        .get_all(http::header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
+/// Static hop-by-hop list plus the names a `Connection` header made hop-by-hop.
+fn is_hop_header(name: &str, dynamic: &HashSet<String>) -> bool {
+    is_hop_by_hop(name) || dynamic.contains(name)
+}
+
+/// The longest wait an upstream may name (agy's weekly window is the longest real one).
+const UPSTREAM_WAIT_CAP_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+
+/// `Retry-After` as milliseconds: delta-seconds or an HTTP-date (`0` when absent/unparsable/past),
+/// capped at [`UPSTREAM_WAIT_CAP_MS`] (mirrors `parseRetryAfterMs`).
+fn parse_retry_after_ms(headers: &HeaderMap, now: i64) -> u64 {
+    let Some(raw) = headers
         .get("retry-after")
         .and_then(|v| v.to_str().ok())
-        .map(str::trim);
-    if let Some(s) = raw {
-        if let Ok(n) = s.parse::<u64>() {
-            return n.clamp(1, max_secs);
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return 0;
+    };
+    let ms: i64 = if let Ok(secs) = raw.parse::<f64>() {
+        if secs.is_finite() {
+            (secs * 1000.0) as i64
+        } else {
+            0
         }
+    } else if let Ok(date) = chrono::DateTime::parse_from_rfc2822(raw) {
+        date.timestamp_millis() - now
+    } else {
+        0
+    };
+    (ms.max(0) as u64).min(UPSTREAM_WAIT_CAP_MS)
+}
+
+/// `Retry-After` in whole seconds clamped to `[1, max_secs]`, `default_secs` when absent.
+fn parse_retry_after_secs(headers: &HeaderMap, default_secs: u64, max_secs: u64) -> u64 {
+    let ms = parse_retry_after_ms(headers, now_ms());
+    if ms == 0 {
+        return default_secs.clamp(1, max_secs);
     }
-    default_secs.clamp(1, max_secs)
+    ms.div_ceil(1000).clamp(1, max_secs)
 }
 
 #[derive(Default)]
@@ -181,6 +290,31 @@ struct ByokStats {
 }
 
 impl ByokStats {
+    /// Atomically reserve one BYOK in-flight slot through the admission gate (CAS loop), so a
+    /// burst cannot all read the same `inflight` and overshoot `maxConcurrent`.
+    fn try_reserve(
+        &self,
+        usable: usize,
+        cfg: &NormalizedByokConfig,
+    ) -> std::result::Result<(), teamproxy_core::byok::ByokAdmission> {
+        let mut rejected = None;
+        let res = self
+            .inflight
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                let adm = admit_byok(usable, cur, cfg);
+                if adm.ok {
+                    Some(cur + 1)
+                } else {
+                    rejected = Some(adm);
+                    None
+                }
+            });
+        match res {
+            Ok(_) => Ok(()),
+            Err(_) => Err(rejected.expect("admission verdict recorded on rejection")),
+        }
+    }
+
     fn snapshot(&self, cfg: &NormalizedByokConfig, port: u16) -> Value {
         if !cfg.enabled {
             return Value::Null;
@@ -230,9 +364,65 @@ struct ServerShared {
     lifecycle_id: String,
     shared_cooldown_until: Mutex<i64>,
     agy_model_catalog: Mutex<AgyModelCatalog>,
+    /// `remote` settings re-read whenever the config file's mtime changes, so
+    /// `remote on|off|token --rotate` applies without a restart.
+    remote_cache: Mutex<RemoteCache>,
+    /// Consecutive counted remote-auth failures (drives [`failure_delay_ms`]).
+    remote_failures: AtomicU32,
+    /// Cursor pool: the isolated OpenAI lane (`cursorOpenAI.enabled: false` → `None`).
+    cursor_lane: Option<Arc<CursorLane>>,
+}
+
+struct RemoteCache {
+    mtime: Option<std::time::SystemTime>,
+    remote: Option<RemoteConfig>,
+}
+
+/// Consecutive remote-auth failures slow the answer down: 250 ms, 500 ms, … capped at 5 s.
+fn failure_delay_ms(consecutive_failures: u32) -> u64 {
+    (250 * u64::from(consecutive_failures.max(1))).min(5000)
+}
+
+fn file_mtime(path: &std::path::Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
 impl ServerShared {
+    /// Current remote-access settings. The config file is re-read only when its mtime changed
+    /// (lightweight per-request check); an unreadable/mid-write file keeps the last good value.
+    fn current_remote(&self) -> Option<RemoteConfig> {
+        let Some(path) = self.config_path.as_deref() else {
+            return self.config.read().unwrap().remote.clone();
+        };
+        let mtime = file_mtime(path);
+        let mut cache = self.remote_cache.lock().unwrap();
+        if mtime.is_some() && mtime != cache.mtime {
+            if let Ok(Some(disk)) = load_config(path) {
+                cache.mtime = mtime;
+                cache.remote = disk.remote;
+            }
+        }
+        cache.remote.clone()
+    }
+
+    /// Replace the long-lived config copy, re-deriving the BYOK view and the remote cache.
+    /// The runtime-bound port (`proxy.port`, possibly an OS-assigned ephemeral port) is kept:
+    /// the disk value is the configured port, not the socket this process actually owns.
+    fn install_config(&self, mut next: TeamProxyConfig) {
+        {
+            let mut cfg = self.config.write().unwrap();
+            next.proxy.port = cfg.proxy.port;
+            *cfg = next;
+        }
+        if let Some(path) = self.config_path.as_deref() {
+            let mut cache = self.remote_cache.lock().unwrap();
+            cache.mtime = file_mtime(path);
+            cache.remote = self.config.read().unwrap().remote.clone();
+        }
+        let (norm, _) = self.resolve_byok_config();
+        *self.byok_cfg.write().unwrap() = norm;
+    }
+
     /// Resolve the latest BYOK configuration by comparing raw bytes of the shared BYOK file
     /// against the in-memory cache (deterministic zero-restart hot reload across all pools).
     fn resolve_byok_config(&self) -> (NormalizedByokConfig, Option<SharedByokConfig>) {
@@ -293,6 +483,9 @@ pub struct ProxyHandle {
     shutdown_tx: watch::Sender<bool>,
     join_handles: Vec<tokio::task::JoinHandle<()>>,
     token_saves_pending: Arc<AtomicUsize>,
+    shared: Arc<ServerShared>,
+    /// True only when this process wrote `.server.json` itself; only then may shutdown remove it.
+    owns_state_file: bool,
 }
 
 /// Delay before retrying a refreshed-token save that failed.
@@ -411,6 +604,109 @@ impl TokenPersister {
     }
 }
 
+/// Persists account flags the account manager changes at runtime (`on_account_meta_change`).
+#[derive(Clone)]
+struct MetaPersister {
+    pool: PoolKind,
+    config_path: PathBuf,
+    shared: std::sync::Weak<ServerShared>,
+    /// Serializes this server's flag saves so an older transition never lands after a newer one.
+    persist_lock: Arc<tokio::sync::Mutex<()>>,
+    pending: Arc<AtomicUsize>,
+    runtime: tokio::runtime::Handle,
+}
+
+impl MetaPersister {
+    fn schedule(&self, event: AccountMetaEvent) {
+        self.pending.fetch_add(1, Ordering::AcqRel);
+        let pending = PendingSave(self.pending.clone());
+        let this = self.clone();
+        self.runtime.spawn(async move {
+            let _pending = pending;
+            let _order = this.persist_lock.lock().await;
+            let path = this.config_path.clone();
+            let pool = this.pool;
+            let ev = event.clone();
+            let saved = run_blocking(move || {
+                atomic_config_update(&path, pool, |cfg| {
+                    let Some(i) =
+                        find_account_index_by_identity(&cfg.accounts, ev.account_uuid.as_deref(), &ev.name)
+                    else {
+                        return Ok(());
+                    };
+                    apply_account_meta(&mut cfg.accounts[i], &ev.change);
+                    Ok(())
+                })
+            })
+            .await;
+            match saved {
+                Ok(_) => {
+                    if let Some(shared) = this.shared.upgrade() {
+                        let mut cfg = shared.config.write().unwrap();
+                        if let Some(i) = find_account_index_by_identity(
+                            &cfg.accounts,
+                            event.account_uuid.as_deref(),
+                            &event.name,
+                        ) {
+                            apply_account_meta(&mut cfg.accounts[i], &event.change);
+                        }
+                    }
+                }
+                Err(err) => warn!(
+                    "[{}] Failed to persist account state for \"{}\": {}",
+                    this.pool.display_title(),
+                    event.name,
+                    redact_log_line(&format!("{err:#}"))
+                ),
+            }
+        });
+    }
+}
+
+fn apply_account_meta(account: &mut teamproxy_core::config::AccountConfig, change: &AccountMetaChange) {
+    match change {
+        AccountMetaChange::SubscriptionCancellation(c) => account.subscription_cancellation = c.clone(),
+        AccountMetaChange::SubscriptionDisabled(d) => {
+            account.subscription_disabled = d.then_some(true);
+        }
+    }
+}
+
+fn agy_oauth_client_configured(config: &TeamProxyConfig) -> bool {
+    let set = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.trim().is_empty());
+    set(&config.agy_oauth_client_id) && set(&config.agy_oauth_client_secret)
+}
+
+/// The agy OAuth client (`ensureAgyOAuthClient`): config override, else the installed binary's
+/// candidates verified against the token endpoint. A probed (not configured) client is cached
+/// in the 0600 config file — never in the repository. `rejected_secret` is never reused.
+async fn ensure_agy_oauth_client(
+    config: &TeamProxyConfig,
+    config_path: Option<&std::path::Path>,
+    rejected_secret: Option<&str>,
+) -> Result<ResolvedAgyClient> {
+    let bin = resolve_agy_bin();
+    let bin = bin.is_file().then_some(bin);
+    let client = resolve_agy_oauth_client(config, None, bin.as_deref(), rejected_secret).await?;
+    if client.source != "config" {
+        if let Some(path) = config_path.map(std::path::Path::to_path_buf) {
+            let (id, secret) = (client.client_id.clone(), client.client_secret.clone());
+            run_blocking(move || {
+                atomic_config_update(&path, PoolKind::Agy, |cfg| {
+                    if cfg.pool_kind() != PoolKind::Agy {
+                        return Err(anyhow!("not an Antigravity (agy) config — not writing to it"));
+                    }
+                    cfg.agy_oauth_client_id = Some(id);
+                    cfg.agy_oauth_client_secret = Some(secret);
+                    Ok(())
+                })
+            })
+            .await?;
+        }
+    }
+    Ok(client)
+}
+
 impl ProxyHandle {
     pub fn active_requests(&self) -> usize {
         self.active_requests.load(Ordering::Relaxed)
@@ -420,9 +716,23 @@ impl ProxyHandle {
         format!("http://127.0.0.1:{}", self.port)
     }
 
+    /// Lifecycle id this server wrote into `.server.json` (identity of this process's run).
+    pub fn lifecycle_id(&self) -> &str {
+        &self.shared.lifecycle_id
+    }
+
+    /// Re-read the config file and apply it live: accounts (`sync_accounts_from_disk`), the
+    /// long-lived config copy, the BYOK view and the remote settings, in one step. The bound
+    /// port is preserved (the disk port may be `0` or differ from the socket actually owned).
+    /// Returns the account count after the sync.
+    pub async fn reload_from_disk(&self) -> Result<usize> {
+        reload_shared_from_disk(&self.shared).await
+    }
+
     /// Gracefully drain active requests (up to `drain_timeout`) and stop all listeners.
+    /// While draining, new requests are answered `503` with `Connection: close`.
     pub async fn shutdown(mut self, drain_timeout: Duration) {
-        self.draining.store(true, Ordering::Relaxed);
+        self.draining.store(true, Ordering::Release);
         let deadline = tokio::time::Instant::now() + drain_timeout;
         while self.active_requests.load(Ordering::Relaxed) > 0
             && tokio::time::Instant::now() < deadline
@@ -430,6 +740,9 @@ impl ProxyHandle {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         let _ = self.shutdown_tx.send(true);
+        if let Some(lane) = self.shared.cursor_lane.as_ref() {
+            lane.kill_live_agents();
+        }
         for h in self.join_handles.drain(..) {
             let _ = h.await;
         }
@@ -440,10 +753,74 @@ impl ProxyHandle {
         {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        if let Some(ref p) = self.config_path {
-            clear_server_state(p);
+        // Only the process that claimed the state file may remove it, and only while it is still
+        // ours: a server that lost the port race, or one whose file a newer run already replaced,
+        // must not strip the live server's discovery record.
+        if self.owns_state_file {
+            if let Some(ref p) = self.config_path {
+                let still_ours = read_server_state(p).is_some_and(|s| {
+                    s.lifecycle_id.as_deref() == Some(self.shared.lifecycle_id.as_str())
+                });
+                if still_ours {
+                    clear_server_state(p);
+                }
+            }
         }
     }
+}
+
+/// Load the config from disk and install it (see [`ProxyHandle::reload_from_disk`]).
+async fn reload_shared_from_disk(shared: &Arc<ServerShared>) -> Result<usize> {
+    let Some(path) = shared.config_path.clone() else {
+        return Ok(shared.account_manager.account_count());
+    };
+    let disk = tokio::task::spawn_blocking(move || load_config(&path))
+        .await
+        .map_err(|e| anyhow!("config load task failed: {e}"))??
+        .ok_or_else(|| anyhow!("Config file missing."))?;
+    disk.assert_safe_for_server()?;
+    shared.account_manager.sync_accounts_from_disk(&disk);
+    shared.install_config(disk);
+    Ok(shared.account_manager.account_count())
+}
+
+/// Run blocking file/lock/CPU work (config lock, atomic write, PBKDF2) on the blocking pool.
+async fn run_blocking<T, F>(work: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T> + Send + 'static,
+{
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| anyhow!("blocking task failed: {e}"))?
+}
+
+/// Apply a config mutation and return the updated config plus the mutation's own result.
+/// With a config file this is the locked atomic file update, run on the blocking pool (the
+/// lock wait and the write never stall an async worker); without one the in-memory copy is
+/// edited (tests / ephemeral servers).
+async fn update_config<T, F>(shared: &ServerShared, mutate: F) -> Result<(TeamProxyConfig, T)>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut TeamProxyConfig) -> Result<T> + Send + 'static,
+{
+    let pool = shared.account_manager.pool_kind();
+    let Some(path) = shared.config_path.clone() else {
+        let mut cfg = shared.config.read().unwrap().clone();
+        let out = mutate(&mut cfg)?;
+        return Ok((cfg, out));
+    };
+    tokio::task::spawn_blocking(move || {
+        let mut out = None;
+        let cfg = atomic_config_update(&path, pool, |c| {
+            out = Some(mutate(c)?);
+            Ok(())
+        })?;
+        let out = out.ok_or_else(|| anyhow!("config update produced no result"))?;
+        Ok((cfg, out))
+    })
+    .await
+    .map_err(|e| anyhow!("config update task failed: {e}"))?
 }
 
 /// Start the async proxy server for `config`. Pass `port = 0` to let the OS assign an ephemeral port.
@@ -462,7 +839,49 @@ pub async fn start_proxy_server(
         ));
     }
 
+    // agy: without a configured OAuth client, discover it now (binary scan verified against the
+    // token endpoint, then cached in the 0600 config) so token refresh works from the start.
+    if pool == PoolKind::Agy && !agy_oauth_client_configured(&config) {
+        match ensure_agy_oauth_client(&config, config_path.as_deref(), None).await {
+            Ok(client) => {
+                config.agy_oauth_client_id = Some(client.client_id);
+                config.agy_oauth_client_secret = Some(client.client_secret);
+            }
+            Err(e) => warn!(
+                "[TeamAgy] {} Token refresh is unavailable until it is configured.",
+                redact_log_line(&e.to_string())
+            ),
+        }
+    }
+
     let am = AccountManager::from_config(&config);
+    if pool == PoolKind::Agy {
+        // invalid_client on a refresh: resolve the client again (a hand-edited secret on disk
+        // wins over a fresh binary probe; the rejected secret is never reused). The account
+        // manager single-flights this, pauses it after a failure and retries the refresh once.
+        let recover_cfg = config.clone();
+        let recover_path = config_path.clone();
+        am.set_agy_oauth_recover(move |rejected: Option<String>| {
+            let mut base = recover_cfg.clone();
+            let path = recover_path.clone();
+            async move {
+                if let Some(p) = path.clone() {
+                    let disk = tokio::task::spawn_blocking(move || load_config(&p)).await;
+                    if let Ok(Ok(Some(disk))) = disk {
+                        if disk.pool_kind() == PoolKind::Agy {
+                            base.agy_oauth_client_id = disk.agy_oauth_client_id;
+                            base.agy_oauth_client_secret = disk.agy_oauth_client_secret;
+                        }
+                    }
+                }
+                let client = ensure_agy_oauth_client(&base, path.as_deref(), rejected.as_deref()).await?;
+                Ok(AgyOAuthClientPair {
+                    client_id: client.client_id,
+                    client_secret: client.client_secret,
+                })
+            }
+        });
+    }
     let warmup = WarmupController::new(am.clone(), &config, config_path.clone());
 
     // Restore persisted quota snapshot if available.
@@ -498,9 +917,12 @@ pub async fn start_proxy_server(
     let bound_port = local_addr.port();
     config.proxy.port = bound_port;
 
-    // Cursor mode: if bound to IPv4 loopback, also bind IPv6 `[::1]` on the same port
-    // because cursor-agent connects to `::1` first for `http://localhost:<port>`.
-    let v6_listener = if pool == PoolKind::Cursor && bind_ip == IpAddr::V4(Ipv4Addr::LOCALHOST) {
+    // Cursor mode: when bound to IPv4 (loopback or all IPv4 interfaces), also bind IPv6 `[::1]`
+    // on the same port because cursor-agent connects to `::1` first for `http://localhost:<port>`
+    // (an IPv4 `0.0.0.0` socket never listens on `::1`).
+    let v6_listener = if pool == PoolKind::Cursor
+        && matches!(bind_ip, IpAddr::V4(v4) if v4.is_loopback() || v4.is_unspecified())
+    {
         TcpListener::bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), bound_port))
             .await
             .ok()
@@ -519,13 +941,20 @@ pub async fn start_proxy_server(
     let lifecycle_id = Uuid::new_v4().to_string();
     let active_requests = Arc::new(AtomicUsize::new(0));
     let draining = Arc::new(AtomicBool::new(false));
-    let http_client = build_http_client(
-        Some(Duration::from_millis(
-            config.upstream_response_timeout_ms.unwrap_or(300_000),
-        )),
+    // No client-wide total timeout: a healthy SSE stream must never be cut at a fixed
+    // wall-clock deadline. Response headers are bounded per request
+    // (`upstreamResponseTimeoutMs`), stream chunks by `streamIdleTimeoutMs` /
+    // `streamTotalTimeoutMs`, buffered bodies by `maxResponseBytes`.
+    let http_client = build_http_client_with_timeouts(
+        HttpTimeouts {
+            connect: Some(UPSTREAM_CONNECT_TIMEOUT),
+            read: None,
+            total: None,
+        },
         false,
     )?;
 
+    let mut owns_state_file = false;
     if write_state_files {
         if let Some(ref cfg_path) = config_path {
             let state = ServerStateFile {
@@ -537,9 +966,23 @@ pub async fn start_proxy_server(
                 lifecycle_id: Some(lifecycle_id.clone()),
                 config_path: Some(cfg_path.to_string_lossy().to_string()),
             };
-            let _ = write_server_state(cfg_path, &state);
+            match write_server_state(cfg_path, &state) {
+                Ok(()) => owns_state_file = true,
+                Err(e) => warn!(
+                    "[{}] Failed to write server state file: {}",
+                    pool.display_title(),
+                    redact_log_line(&format!("{e:#}"))
+                ),
+            }
         }
     }
+    let remote_cache = RemoteCache {
+        mtime: config_path.as_deref().and_then(file_mtime),
+        remote: config.remote.clone(),
+    };
+    // The lane's cursor-agent children dial this pool's own (bound) port.
+    let cursor_lane = CursorLaneOptions::from_config(&config, config_path.as_deref(), bound_port)
+        .map(CursorLane::new);
 
     let token_refresh_ms = config.token_refresh_interval_ms.unwrap_or(300_000);
     let shared = Arc::new(ServerShared {
@@ -561,6 +1004,9 @@ pub async fn start_proxy_server(
         lifecycle_id,
         shared_cooldown_until: Mutex::new(0),
         agy_model_catalog: Mutex::new(AgyModelCatalog::default()),
+        remote_cache: Mutex::new(remote_cache),
+        remote_failures: AtomicU32::new(0),
+        cursor_lane,
     });
 
     let (shut_tx, shut_rx) = watch::channel(false);
@@ -576,10 +1022,23 @@ pub async fn start_proxy_server(
             runtime: tokio::runtime::Handle::current(),
         };
         am.on_token_refresh(move |event| persister.schedule(event));
-    }
-    warmup.spawn_background(token_refresh_ms, write_state_files, shut_rx.clone());
 
+        // Account flags the account manager changes at runtime (Codex subscription
+        // cancellation "scheduled" ⇄ "ended", Anthropic subscription-disabled) are mirrored
+        // into the config so a restart keeps them.
+        let meta = MetaPersister {
+            pool,
+            config_path: cfg_path.clone(),
+            shared: Arc::downgrade(&shared),
+            persist_lock: Arc::new(tokio::sync::Mutex::new(())),
+            pending: token_saves_pending.clone(),
+            runtime: tokio::runtime::Handle::current(),
+        };
+        am.on_account_meta_change(move |event| meta.schedule(event));
+    }
     let mut join_handles = Vec::new();
+    // Joined on shutdown: the background loop writes its final quota snapshot before exiting.
+    join_handles.push(warmup.spawn_background(token_refresh_ms, write_state_files, shut_rx.clone()));
     join_handles.push(spawn_accept_loop(listener, shared.clone(), shut_rx.clone()));
     if let Some(v6) = v6_listener {
         join_handles.push(spawn_accept_loop(v6, shared.clone(), shut_rx));
@@ -603,6 +1062,8 @@ pub async fn start_proxy_server(
         shutdown_tx: shut_tx,
         join_handles,
         token_saves_pending,
+        shared,
+        owns_state_file,
     })
 }
 
@@ -666,6 +1127,8 @@ async fn serve_http1_stream<IO>(io: IO, peer: SocketAddr, conn_id: String, share
 where
     IO: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
 {
+    let am = shared.account_manager.clone();
+    let conn_key = conn_id.clone();
     let svc = service_fn(move |req: Request<Incoming>| {
         let shared = shared.clone();
         let conn_id = conn_id.clone();
@@ -675,19 +1138,50 @@ where
         .keep_alive(true)
         .serve_connection(io, svc)
         .await;
+    // The connection-scoped affinity key dies with the connection.
+    am.forget_affinity(&conn_key);
 }
 
 struct ActiveReqGuard(Arc<AtomicUsize>);
 impl Drop for ActiveReqGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
+/// Holds one reserved BYOK in-flight slot (see [`ByokStats::try_reserve`]).
 struct ByokInflightGuard(Arc<ServerShared>);
 impl Drop for ByokInflightGuard {
     fn drop(&mut self) {
-        self.0.byok_stats.inflight.fetch_sub(1, Ordering::Relaxed);
+        self.0.byok_stats.inflight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Request-lifetime counters. A streamed response moves them into its relay task so the
+/// active-request count (drain) and BYOK in-flight count cover the whole stream, not just
+/// the time until the headers went out.
+struct RequestGuards {
+    _active: ActiveReqGuard,
+    _byok: Option<ByokInflightGuard>,
+}
+
+/// One per-account concurrency slot from `acquire_account`. Dropping it releases the slot,
+/// so every exit path (buffered return, failover `continue`, stream end, client disconnect,
+/// task panic) gives the slot back exactly once.
+struct AccountSlotGuard {
+    am: AccountManager,
+    id: u64,
+}
+
+impl AccountSlotGuard {
+    fn new(am: &AccountManager, id: u64) -> Self {
+        Self { am: am.clone(), id }
+    }
+}
+
+impl Drop for AccountSlotGuard {
+    fn drop(&mut self) {
+        self.am.release_account(self.id);
     }
 }
 
@@ -720,45 +1214,44 @@ async fn handle_http_request(
     }
 
     let is_remote_serve = serve_req && peer_is_loopback;
+    let is_local = peer_is_loopback && !serve_req;
+
+    // Draining (graceful shutdown): refuse new work and close the connection so the client
+    // reconnects to the next server. The status probe and a local Cursor lane call (it belongs
+    // to a completion that is already admitted) still pass.
+    if shared.draining.load(Ordering::Acquire)
+        && !(method == Method::GET && path_only == "/teamclaude/status")
+        && !(is_local && is_cursor_lane_path(path_only))
+    {
+        return Response::builder()
+            .status(StatusCode::SERVICE_UNAVAILABLE)
+            .header("content-type", "application/json")
+            .header("retry-after", "1")
+            .header(http::header::CONNECTION, "close")
+            .body(full_body(
+                json!({ "error": { "type": "overloaded_error", "message": "Proxy is draining for shutdown." } })
+                    .to_string(),
+            ))
+            .unwrap();
+    }
+
     if is_remote_serve {
-        let remote_cfg = shared.config.read().unwrap().remote.clone();
-        let shell_only = method == Method::GET && path_only == "/teamproxy/hud";
-        match remote_verdict(&headers, remote_cfg.as_ref(), shell_only) {
-            RemoteVerdict::Allow => {
-                // Strip serve markers and remote token so they never leak upstream.
-                strip_serve_headers(&mut headers);
-                if !shell_only {
-                    headers.remove("x-api-key");
-                    headers.remove("authorization");
-                }
-            }
-            RemoteVerdict::Deny {
-                status,
-                error_type,
-                message,
-            } => {
-                return json_response(
-                    StatusCode::from_u16(status).unwrap_or(StatusCode::FORBIDDEN),
-                    json!({ "error": { "type": error_type, "message": message } }),
-                );
-            }
+        if let Some(denied) = admit_serve_request(&shared, &method, path_only, &mut headers).await {
+            return denied;
         }
     }
 
     // 2. Local / remote `/teamproxy/*` control plane.
     if path_only.starts_with("/teamproxy/") {
         if !is_remote_serve {
-            if !peer_is_loopback || !is_loopback_host(headers.get("host").and_then(|v| v.to_str().ok())) {
+            if !peer_is_loopback {
                 return json_response(
                     StatusCode::FORBIDDEN,
-                    json!({ "error": { "type": "permission_error", "message": "Local /teamproxy/* requires loopback host." } }),
+                    json!({ "error": { "type": "permission_error", "message": "Teamproxy remote surface is served through tailscale serve only." } }),
                 );
             }
-            if method == Method::POST && is_cross_site(&headers) {
-                return json_response(
-                    StatusCode::FORBIDDEN,
-                    json!({ "error": { "type": "permission_error", "message": "Cross-site POST to /teamproxy/* is refused." } }),
-                );
+            if let Some(denied) = admit_local_teamproxy(&shared, &method, path_only, &headers) {
+                return denied;
             }
         }
         return handle_teamproxy_control(req, method, path_only, headers, is_remote_serve, shared)
@@ -775,10 +1268,13 @@ async fn handle_http_request(
         .clone()
         .unwrap_or_default();
     let keys = presented_keys(&headers);
-    let proxy_key_ok = !proxy_api_key.is_empty()
+    let proxy_key_matches = !proxy_api_key.is_empty()
         && keys
             .iter()
             .any(|k| constant_time_key_matches(k.as_deref(), &proxy_api_key));
+    // Loopback callers need the key only when one is configured; a direct non-loopback caller
+    // always needs a matching key (an unset key never opens the pool beyond this machine).
+    let proxy_key_ok = proxy_key_matches || (peer_is_loopback && proxy_api_key.is_empty());
 
     // Control paths under `/teamclaude/*`, `/teamcodex/*`, `/teamagy/*`, `/teamgrok/*`, `/teamcursor/*`, `/teambuild/*`, `/teamgateway/*`
     if let Some(ctrl_path) = normalize_local_control_path(path_only) {
@@ -832,6 +1328,7 @@ async fn handle_http_request(
         None
     };
 
+    let mut byok_guard: Option<ByokInflightGuard> = None;
     if let Some(ref canonical_path) = byok_match {
         // Local OPTIONS preflight answered directly (never relayed upstream).
         if method == Method::OPTIONS {
@@ -874,7 +1371,7 @@ async fn handle_http_request(
         }
         // Constant-time BYOK verification: shared master key, pool key, or HTTP Basic Auth
         // (does NOT inherit localhost auth bypass).
-        if !verify_byok_request_auth(&headers, &byok_cfg) {
+        if !verify_byok_request_auth_async(&headers, &byok_cfg).await {
             shared.byok_stats.rejected.fetch_add(1, Ordering::Relaxed);
             return json_response(
                 StatusCode::UNAUTHORIZED,
@@ -882,10 +1379,9 @@ async fn handle_http_request(
             );
         }
         // BYOK admission gate: yield when pool headroom is thin or BYOK concurrency is full.
+        // The in-flight slot is reserved atomically here (CAS) and held by a guard from now on.
         let usable = shared.account_manager.usable_count();
-        let inflight = shared.byok_stats.inflight.load(Ordering::Relaxed);
-        let adm = admit_byok(usable, inflight, &byok_cfg);
-        if !adm.ok {
+        if let Err(adm) = shared.byok_stats.try_reserve(usable, &byok_cfg) {
             shared.byok_stats.rejected.fetch_add(1, Ordering::Relaxed);
             return json_response_with_retry(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -898,6 +1394,7 @@ async fn handle_http_request(
                 adm.retry_after,
             );
         }
+        byok_guard = Some(ByokInflightGuard(shared.clone()));
     } else if !peer_is_loopback && !is_remote_serve && !proxy_key_ok {
         return json_response(
             StatusCode::UNAUTHORIZED,
@@ -905,12 +1402,25 @@ async fn handle_http_request(
         );
     }
 
-    // Cursor lane fence: lane paths are loopback-only.
-    if pool == PoolKind::Cursor && is_cursor_lane_path(path_only) && (!peer_is_loopback || is_remote_serve) {
+    // Cursor lane fence: lane paths are loopback-only (whatever the pool — meaningless elsewhere).
+    if is_cursor_lane_path(path_only) && !is_local {
         return json_response(
             StatusCode::FORBIDDEN,
-            json!({ "error": { "type": "permission_error", "message": "Cursor lane is local-only." } }),
+            json!({ "error": { "type": "permission_error", "message": "The TeamBuild lane is local-only." } }),
         );
+    }
+    // The lane's cursor-agent children dial `/teamcursor-lane/...`: the prefix is stripped, the
+    // API-key exchange and the emptied RPCs are answered here, the rest goes upstream bare.
+    let mut lane_target: Option<String> = None;
+    if pool == PoolKind::Cursor && shared.cursor_lane.is_some() {
+        let (stripped, is_lane) = strip_cursor_lane(&raw_target);
+        if is_lane {
+            let lane_pathname = stripped.split('?').next().unwrap_or("/");
+            if let Some(resp) = answer_cursor_lane_http(&method, lane_pathname, &headers) {
+                return resp.map(|b| b.map_err(|never: Infallible| match never {}).boxed());
+            }
+            lane_target = Some(stripped);
+        }
     }
 
     // Bare GET/HEAD / on non-Anthropic pools returns local 404.
@@ -926,8 +1436,8 @@ async fn handle_http_request(
 
     // 5. Admission capacity check before buffering body.
     let capacity = shared.account_manager.total_capacity().max(1);
-    let current_active = shared.active_requests.fetch_add(1, Ordering::Relaxed);
-    let _active_guard = ActiveReqGuard(shared.active_requests.clone());
+    let current_active = shared.active_requests.fetch_add(1, Ordering::AcqRel);
+    let active_guard = ActiveReqGuard(shared.active_requests.clone());
     if current_active >= capacity {
         if byok_match.is_some() {
             shared.byok_stats.rejected.fetch_add(1, Ordering::Relaxed);
@@ -938,43 +1448,35 @@ async fn handle_http_request(
             5,
         );
     }
-
-    let _byok_guard = if byok_match.is_some() {
-        shared.byok_stats.inflight.fetch_add(1, Ordering::Relaxed);
+    if byok_guard.is_some() {
         shared.byok_stats.admitted.fetch_add(1, Ordering::Relaxed);
-        Some(ByokInflightGuard(shared.clone()))
-    } else {
-        None
+    }
+    let guards = RequestGuards {
+        _active: active_guard,
+        _byok: byok_guard,
     };
 
-    // 6. Buffer request body under maxRequestBytes (413 if exceeded).
-    let max_req_bytes = shared
-        .config
-        .read()
-        .unwrap()
-        .max_request_bytes
-        .unwrap_or(33_554_432);
-    let mut body_bytes = match read_bounded_body(req.into_body(), max_req_bytes).await {
+    // 6. Buffer request body under maxRequestBytes (413 too large / 408 timed out / 400 broken).
+    let limits = IoLimits::from_config(&shared.config.read().unwrap());
+    let mut body_bytes = match read_bounded_body(
+        req.into_body(),
+        limits.max_request_bytes,
+        limits.request_body_timeout,
+    )
+    .await
+    {
         Ok(b) => b,
-        Err(BodyReadError::TooLarge) => {
-            return json_response(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                json!({ "error": { "type": "invalid_request_error", "message": "Request body exceeds maxRequestBytes." } }),
-            );
-        }
-        Err(BodyReadError::Io(e)) => {
-            return json_response(
-                StatusCode::BAD_REQUEST,
-                json!({ "error": { "type": "invalid_request_error", "message": format!("Failed reading body: {e}") } }),
-            );
-        }
+        Err(e) => return body_read_error_response(e),
     };
 
     // 7. Compute effective upstream target and apply BYOK header/body policy.
     //    - Anthropic BYOK injects Claude Code `system` marker + scrubs browser headers.
     //    - Non-Anthropic BYOK (Codex/Agy/Grok/Cursor/Gateway) ONLY scrubs browser headers
     //      and preserves request body bytes untouched!
-    let effective_target = byok_match.clone().unwrap_or_else(|| raw_target.clone());
+    let effective_target = byok_match
+        .clone()
+        .or_else(|| lane_target.clone())
+        .unwrap_or_else(|| raw_target.clone());
     let effective_pathname = effective_target.split('?').next().unwrap_or("/");
     let is_byok = byok_match.is_some();
     if is_byok {
@@ -990,16 +1492,16 @@ async fn handle_http_request(
     }
 
     // Cursor OpenAI-compatible HTTP surface (`/v1/models`, `/v1/chat/completions`, `/openai/v1/*`,
-    // and `/byok/v1/models`, `/byok/v1/chat/completions`).
-    if pool == PoolKind::Cursor && is_cursor_openai_path(effective_pathname) {
-        return handle_cursor_openai_http(
-            &method,
-            &effective_target,
-            &body_bytes,
-            &shared.account_manager,
-        )
-        .await
-        .map(Full::boxed);
+    // and the unified BYOK `/byok/v1/models`, `/byok/v1/chat/completions`) runs on the isolated
+    // lane (cursor-agent children). Dropping this future (client gone) kills the child. Without a
+    // lane (`cursorOpenAI.enabled: false`) these paths are ordinary upstream paths.
+    if pool == PoolKind::Cursor && lane_target.is_none() && is_cursor_openai_path(effective_pathname) {
+        if let Some(lane) = shared.cursor_lane.clone() {
+            return lane
+                .handle_openai(&method, &effective_target, &body_bytes, &shared.account_manager)
+                .await
+                .map(|b| b.map_err(|never: Infallible| match never {}).boxed());
+        }
     }
 
     // 8. Anthropic untouched raw relays (`POST /v1/oauth/token` & `CLIENT_CREDENTIAL_PATHS`).
@@ -1054,31 +1556,198 @@ async fn handle_http_request(
         body_bytes,
         conn_id,
         is_byok,
+        guards,
     )
     .await
 }
 
+/// A request through `tailscale serve` (loopback peer + serve headers): allowed login + remote
+/// token (mirrors `admitServeRequest`). On success the serve markers are stripped, and the
+/// `x-api-key` / `Authorization: Bearer` header is removed only when it IS the remote token, so
+/// a separate credential (e.g. BYOK HTTP Basic Auth) survives. Counted failures are answered
+/// after an increasing delay. Returns the rejection response, if any.
+async fn admit_serve_request(
+    shared: &ServerShared,
+    method: &Method,
+    path_only: &str,
+    headers: &mut HeaderMap,
+) -> Option<Response<BoxBody>> {
+    let remote = shared.current_remote();
+    let shell_only = *method == Method::GET && path_only == "/teamproxy/hud";
+    match remote_verdict(headers, remote.as_ref(), shell_only) {
+        RemoteVerdict::Allow => {
+            if !shell_only {
+                shared.remote_failures.store(0, Ordering::Release);
+            }
+            strip_serve_headers(headers);
+            let token = remote
+                .as_ref()
+                .and_then(|r| r.token.as_deref())
+                .unwrap_or_default();
+            let [api_key, bearer] = presented_keys(headers);
+            if !token.is_empty() && constant_time_key_matches(api_key.as_deref(), token) {
+                headers.remove("x-api-key");
+            }
+            if !token.is_empty() && constant_time_key_matches(bearer.as_deref(), token) {
+                headers.remove(http::header::AUTHORIZATION);
+            }
+            None
+        }
+        RemoteVerdict::Deny {
+            status,
+            error_type,
+            message,
+        } => {
+            // "Remote access is off" is a configuration answer, not a guess: never slowed down.
+            let remote_on = remote
+                .as_ref()
+                .is_some_and(|r| r.enabled && r.token.as_deref().is_some_and(|t| !t.is_empty()));
+            if remote_on {
+                let failures = shared.remote_failures.fetch_add(1, Ordering::AcqRel) + 1;
+                tokio::time::sleep(Duration::from_millis(failure_delay_ms(failures))).await;
+            }
+            Some(json_response(
+                StatusCode::from_u16(status).unwrap_or(StatusCode::FORBIDDEN),
+                json!({ "type": "error", "error": { "type": error_type, "message": message } }),
+            ))
+        }
+    }
+}
+
+/// Local `/teamproxy/*` admission (mirrors `admitLocalTeamproxy`): loopback `Host` only, no
+/// cross-site non-GET, and — whenever `proxy.apiKey` or `remote.token` is configured — one of
+/// them presented as `x-api-key` / `Authorization: Bearer` (constant-time). Only the static HUD
+/// shell (`GET /teamproxy/hud`) is open without a key. Returns the rejection response, if any.
+fn admit_local_teamproxy(
+    shared: &ServerShared,
+    method: &Method,
+    path_only: &str,
+    headers: &HeaderMap,
+) -> Option<Response<BoxBody>> {
+    let host_ok = is_loopback_host(headers.get("host").and_then(|v| v.to_str().ok()));
+    if !host_ok || (*method != Method::GET && is_cross_site(headers)) {
+        return Some(json_response(
+            StatusCode::FORBIDDEN,
+            json!({ "type": "error", "error": { "type": "permission_error", "message": "Cross-site or non-loopback-host request to the teamproxy surface." } }),
+        ));
+    }
+    if *method == Method::GET && path_only == "/teamproxy/hud" {
+        return None;
+    }
+    let proxy_key = shared
+        .config
+        .read()
+        .unwrap()
+        .proxy
+        .api_key
+        .clone()
+        .filter(|k| !k.is_empty());
+    let remote_token = shared
+        .current_remote()
+        .and_then(|r| r.token)
+        .filter(|t| !t.is_empty());
+    if proxy_key.is_none() && remote_token.is_none() {
+        return None;
+    }
+    let presented = presented_keys(headers);
+    let accepted = presented.iter().any(|k| {
+        proxy_key
+            .as_deref()
+            .is_some_and(|pk| constant_time_key_matches(k.as_deref(), pk))
+            || remote_token
+                .as_deref()
+                .is_some_and(|rt| constant_time_key_matches(k.as_deref(), rt))
+    });
+    if accepted {
+        return None;
+    }
+    Some(json_response(
+        StatusCode::UNAUTHORIZED,
+        json!({ "type": "error", "error": { "type": "authentication_error", "message": "The teamproxy surface needs the proxy API key or the remote token." } }),
+    ))
+}
+
 enum BodyReadError {
     TooLarge,
+    TimedOut,
     Io(String),
 }
 
-async fn read_bounded_body(mut body: Incoming, max_bytes: usize) -> std::result::Result<Vec<u8>, BodyReadError> {
-    let mut out = Vec::new();
-    while let Some(frame_res) = body.frame().await {
-        match frame_res {
-            Ok(frame) => {
-                if let Ok(data) = frame.into_data() {
-                    if out.len() + data.len() > max_bytes {
-                        return Err(BodyReadError::TooLarge);
+/// Buffer a client request body under `max_bytes` within `timeout` (slow-loris bound).
+async fn read_bounded_body(
+    mut body: Incoming,
+    max_bytes: usize,
+    timeout: Duration,
+) -> std::result::Result<Vec<u8>, BodyReadError> {
+    let read = async {
+        let mut out = Vec::new();
+        while let Some(frame_res) = body.frame().await {
+            match frame_res {
+                Ok(frame) => {
+                    if let Ok(data) = frame.into_data() {
+                        if out.len().saturating_add(data.len()) > max_bytes {
+                            return Err(BodyReadError::TooLarge);
+                        }
+                        out.extend_from_slice(&data);
                     }
-                    out.extend_from_slice(&data);
                 }
+                Err(e) => return Err(BodyReadError::Io(e.to_string())),
             }
-            Err(e) => return Err(BodyReadError::Io(e.to_string())),
         }
+        Ok(out)
+    };
+    match tokio::time::timeout(timeout, read).await {
+        Ok(res) => res,
+        Err(_) => Err(BodyReadError::TimedOut),
     }
-    Ok(out)
+}
+
+/// The explicit client error for a body that could not be buffered: 413 too large,
+/// 408 timed out, 400 broken stream. The connection is closed (the rest of the body is unread).
+fn body_read_error_response(err: BodyReadError) -> Response<BoxBody> {
+    let (status, message) = match err {
+        BodyReadError::TooLarge => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Request body too large".to_string(),
+        ),
+        BodyReadError::TimedOut => (
+            StatusCode::REQUEST_TIMEOUT,
+            "Request body timed out".to_string(),
+        ),
+        BodyReadError::Io(e) => (
+            StatusCode::BAD_REQUEST,
+            format!("Failed reading request body: {e}"),
+        ),
+    };
+    Response::builder()
+        .status(status)
+        .header("content-type", "application/json")
+        .header(http::header::CONNECTION, "close")
+        .body(full_body(
+            json!({ "type": "error", "error": { "type": "invalid_request_error", "message": message } })
+                .to_string(),
+        ))
+        .unwrap()
+}
+
+/// Read a small JSON control body. `Ok(Value::Null)` for an empty body; `Err` carries the
+/// 413/408/400 (too large, timed out, broken, or not JSON) to answer with.
+async fn read_control_json(
+    body: Incoming,
+    timeout: Duration,
+) -> std::result::Result<Value, Response<BoxBody>> {
+    let raw = read_bounded_body(body, CONTROL_BODY_MAX_BYTES, timeout)
+        .await
+        .map_err(body_read_error_response)?;
+    if raw.is_empty() {
+        return Ok(Value::Null);
+    }
+    serde_json::from_slice(&raw).map_err(|_| {
+        json_response(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": { "type": "invalid_request_error", "message": "Invalid JSON body." } }),
+        )
+    })
 }
 
 // ── Control plane: `/teamclaude/*` ───────────────────────────────────────
@@ -1152,42 +1821,23 @@ async fn handle_teamclaude_control(
         );
     }
 
+    let body_timeout = IoLimits::from_config(&shared.config.read().unwrap()).request_body_timeout;
+
     if method == Method::POST && path == "/teamclaude/accounts/sync" {
-        if let Some(ref cfg_path) = shared.config_path {
-            match load_config(cfg_path) {
-                Ok(Some(disk)) => {
-                    shared.account_manager.sync_accounts_from_disk(&disk);
-                    *shared.config.write().unwrap() = disk;
-                    let (norm, _) = shared.resolve_byok_config();
-                    *shared.byok_cfg.write().unwrap() = norm;
-                    return json_response(
-                        StatusCode::OK,
-                        json!({ "ok": true, "total": shared.account_manager.account_count() }),
-                    );
-                }
-                Ok(None) => {
-                    return json_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        json!({ "error": { "type": "account_sync_failed", "message": "Config file missing." } }),
-                    );
-                }
-                Err(e) => {
-                    return json_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        json!({ "error": { "type": "account_sync_failed", "message": e.to_string() } }),
-                    );
-                }
-            }
-        }
-        return json_response(
-            StatusCode::OK,
-            json!({ "ok": true, "total": shared.account_manager.account_count() }),
-        );
+        return match reload_shared_from_disk(&shared).await {
+            Ok(total) => json_response(StatusCode::OK, json!({ "ok": true, "total": total })),
+            Err(e) => json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({ "error": { "type": "account_sync_failed", "message": redact_log_line(&e.to_string()) } }),
+            ),
+        };
     }
 
     if method == Method::POST && path == "/teamclaude/rotate" {
-        let body = read_bounded_body(req.into_body(), 16 * 1024).await.unwrap_or_default();
-        let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        let parsed = match read_control_json(req.into_body(), body_timeout).await {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
         let model = parsed.get("model").and_then(|v| v.as_str());
         let failed_uuid = parsed.get("failedAccountUuid").and_then(|v| v.as_str());
         let res = shared
@@ -1208,11 +1858,6 @@ async fn handle_teamclaude_control(
     }
 
     if method == Method::POST && path == "/teamclaude/codex/reset-credit" {
-        let query = req.uri().query().unwrap_or("");
-        let target_name = query
-            .split('&')
-            .find_map(|pair| pair.strip_prefix("account="))
-            .map(str::to_string);
         let cfg = shared.config.read().unwrap().clone();
         if cfg.pool_kind() != PoolKind::Codex {
             return json_response(
@@ -1220,39 +1865,50 @@ async fn handle_teamclaude_control(
                 json!({ "error": { "type": "not_found_error", "message": "Codex pool only." } }),
             );
         }
-        let accts = shared.account_manager.list_all_accounts();
-        let target = match target_name {
-            Some(ref n) => accts.into_iter().find(|a| a.name == *n),
-            None => accts.into_iter().next(),
-        };
+        // Body-free operator trigger naming its account explicitly (`?account=<name>`,
+        // URL-decoded) — never "whichever account happens to be first".
+        let body_free = req
+            .headers()
+            .get(http::header::CONTENT_LENGTH)
+            .is_none_or(|v| v.as_bytes() == b"0")
+            && !req.headers().contains_key(http::header::TRANSFER_ENCODING);
+        if !body_free {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                json!({ "type": "error", "error": { "type": "invalid_request_error", "message": "Reset credit redemption does not accept a body; pass ?account=<name>." } }),
+            );
+        }
+        let requested = req.uri().query().and_then(|q| {
+            url::form_urlencoded::parse(q.as_bytes())
+                .find(|(k, _)| k == "account")
+                .map(|(_, v)| v.into_owned())
+        });
+        let target = requested.filter(|n| !n.is_empty()).and_then(|n| {
+            shared
+                .account_manager
+                .list_all_accounts()
+                .into_iter()
+                .find(|a| a.name == n)
+        });
         let Some(acct) = target else {
             return json_response(
                 StatusCode::NOT_FOUND,
-                json!({ "error": { "type": "not_found_error", "message": "Account not found." } }),
+                json!({ "type": "error", "error": { "type": "not_found_error", "message": "Unknown Codex account; pass ?account=<name>." } }),
             );
         };
-        let rc_cfg = CodexResetCreditsConfig::from_config(&cfg);
-        shared.account_manager.mark_reset_credit_pending(acct.id);
-        shared.warmup.save_quota_snapshot_now();
-        let outcome = consume_codex_reset_credit(
-            &acct.credential,
-            acct.account_id.as_deref(),
-            &cfg.effective_upstream(),
-            rc_cfg.timeout_ms,
-            None,
-        )
-        .await;
-        let reset_applied = shared
-            .account_manager
-            .apply_reset_credit_outcome(acct.id, &outcome);
-        shared.warmup.save_quota_snapshot_now();
+        // Explicit operator intent bypasses the automatic eligibility (cooldown, reserve,
+        // exhaustion) but keeps the per-account single flight; the token is refreshed first.
+        let result = redeem_reset_credit(&shared, &cfg, acct.id, None).await;
+        let reset = result.as_ref().is_some_and(|r| r.reset);
         return json_response(
-            StatusCode::OK,
+            if reset { StatusCode::OK } else { StatusCode::CONFLICT },
             json!({
-                "ok": outcome.ok,
+                "ok": reset,
                 "account": acct.name,
-                "resetApplied": reset_applied,
-                "outcome": outcome,
+                "reset": reset,
+                "resetApplied": reset,
+                "joined": result.as_ref().is_some_and(|r| r.joined),
+                "outcome": result.as_ref().map(|r| serde_json::to_value(&r.outcome).unwrap_or(Value::Null)),
             }),
         );
     }
@@ -1270,10 +1926,11 @@ async fn handle_teamproxy_control(
     method: Method,
     path: &str,
     _headers: HeaderMap,
-    _is_remote_serve: bool,
+    is_remote_serve: bool,
     shared: Arc<ServerShared>,
 ) -> Response<BoxBody> {
     let pool = shared.account_manager.pool_kind();
+    let body_timeout = IoLimits::from_config(&shared.config.read().unwrap()).request_body_timeout;
 
     if method == Method::GET && path == "/teamproxy/hud" {
         return Response::builder()
@@ -1393,7 +2050,8 @@ async fn handle_teamproxy_control(
     }
 
     if path == "/teamproxy/byok/shared/rotate" {
-        match rotate_shared_byok_key(&shared.shared_byok_path) {
+        let p = shared.shared_byok_path.clone();
+        match run_blocking(move || rotate_shared_byok_key(&p)).await {
             Ok(updated) => {
                 shared.refresh_shared_byok_cache(&updated);
                 return json_response(
@@ -1418,12 +2076,10 @@ async fn handle_teamproxy_control(
     }
 
     if path == "/teamproxy/byok/shared/auth" {
-        let body_raw = read_bounded_body(req.into_body(), 16 * 1024)
-            .await
-            .unwrap_or_default();
-        let body_json: Value = match serde_json::from_slice::<Value>(&body_raw) {
+        let body_json: Value = match read_control_json(req.into_body(), body_timeout).await {
             Ok(v) if v.is_object() => v,
-            _ => {
+            Err(resp) => return resp,
+            Ok(_) => {
                 return json_response(
                     StatusCode::BAD_REQUEST,
                     json!({ "error": { "type": "invalid_request_error", "message": "Invalid JSON body." } }),
@@ -1473,8 +2129,10 @@ async fn handle_teamproxy_control(
         }
 
         let mut updated_opt: Option<SharedByokConfig> = None;
+        let byok_path = shared.shared_byok_path.clone();
         if let Some(en) = enabled_opt {
-            match set_shared_byok_enabled(&shared.shared_byok_path, en) {
+            let p = byok_path.clone();
+            match run_blocking(move || set_shared_byok_enabled(&p, en)).await {
                 Ok(u) => updated_opt = Some(u),
                 Err(e) => {
                     return json_response(
@@ -1485,7 +2143,8 @@ async fn handle_teamproxy_control(
             }
         }
         if should_clear {
-            match clear_shared_byok_basic_auth(&shared.shared_byok_path) {
+            let p = byok_path.clone();
+            match run_blocking(move || clear_shared_byok_basic_auth(&p)).await {
                 Ok(u) => updated_opt = Some(u),
                 Err(e) => {
                     return json_response(
@@ -1495,7 +2154,9 @@ async fn handle_teamproxy_control(
                 }
             }
         } else if let Some((u, p)) = set_creds {
-            match set_shared_byok_basic_auth(&shared.shared_byok_path, u, p) {
+            let (u, p, path) = (u.to_string(), p.to_string(), byok_path.clone());
+            // PBKDF2 hashing is CPU-bound: keep it off the async workers.
+            match run_blocking(move || set_shared_byok_basic_auth(&path, &u, &p)).await {
                 Ok(updated) => updated_opt = Some(updated),
                 Err(e) => {
                     return json_response(
@@ -1521,38 +2182,25 @@ async fn handle_teamproxy_control(
     }
 
     if path == "/teamproxy/byok/enable" {
-        let body_raw = read_bounded_body(req.into_body(), 16 * 1024).await.unwrap_or_default();
-        let body_json: Value = serde_json::from_slice(&body_raw).unwrap_or(Value::Null);
+        let body_json = match read_control_json(req.into_body(), body_timeout).await {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
         let allow_local = body_json
             .get("allowLocalWithoutKey")
             .and_then(|v| v.as_bool());
-        let mut res_opt = None;
-        let update_res = if let Some(ref cfg_path) = shared.config_path {
-            atomic_config_update(cfg_path, pool, |cfg| {
-                if let Some(al) = allow_local {
-                    cfg.byok
-                        .get_or_insert_with(Default::default)
-                        .allow_local_without_key = Some(al);
-                }
-                res_opt = Some(enable_byok(cfg));
-                Ok(())
-            })
-        } else {
-            let mut cfg = shared.config.read().unwrap().clone();
+        let update_res = update_config(&shared, move |cfg| {
             if let Some(al) = allow_local {
                 cfg.byok
                     .get_or_insert_with(Default::default)
                     .allow_local_without_key = Some(al);
             }
-            res_opt = Some(enable_byok(&mut cfg));
-            Ok(cfg)
-        };
+            Ok(enable_byok(cfg))
+        })
+        .await;
         match update_res {
-            Ok(updated_cfg) => {
-                *shared.config.write().unwrap() = updated_cfg;
-                let (norm, _) = shared.resolve_byok_config();
-                *shared.byok_cfg.write().unwrap() = norm;
-                let enabled_res = res_opt.unwrap();
+            Ok((updated_cfg, enabled_res)) => {
+                shared.install_config(updated_cfg);
                 return json_response(
                     StatusCode::OK,
                     json!({
@@ -1578,21 +2226,14 @@ async fn handle_teamproxy_control(
     }
 
     if path == "/teamproxy/byok/disable" {
-        let update_res = if let Some(ref cfg_path) = shared.config_path {
-            atomic_config_update(cfg_path, pool, |cfg| {
-                disable_byok(cfg);
-                Ok(())
-            })
-        } else {
-            let mut cfg = shared.config.read().unwrap().clone();
-            disable_byok(&mut cfg);
-            Ok(cfg)
-        };
+        let update_res = update_config(&shared, |cfg| {
+            disable_byok(cfg);
+            Ok(())
+        })
+        .await;
         match update_res {
-            Ok(updated_cfg) => {
-                *shared.config.write().unwrap() = updated_cfg;
-                let (norm, _) = shared.resolve_byok_config();
-                *shared.byok_cfg.write().unwrap() = norm;
+            Ok((updated_cfg, ())) => {
+                shared.install_config(updated_cfg);
                 return json_response(StatusCode::OK, json!({ "ok": true, "enabled": false }));
             }
             Err(e) => {
@@ -1605,22 +2246,10 @@ async fn handle_teamproxy_control(
     }
 
     if path == "/teamproxy/byok/rotate" {
-        let mut fresh_key = String::new();
-        let update_res = if let Some(ref cfg_path) = shared.config_path {
-            atomic_config_update(cfg_path, pool, |cfg| {
-                fresh_key = rotate_byok_key(cfg);
-                Ok(())
-            })
-        } else {
-            let mut cfg = shared.config.read().unwrap().clone();
-            fresh_key = rotate_byok_key(&mut cfg);
-            Ok(cfg)
-        };
+        let update_res = update_config(&shared, |cfg| Ok(rotate_byok_key(cfg))).await;
         match update_res {
-            Ok(updated_cfg) => {
-                *shared.config.write().unwrap() = updated_cfg;
-                let (norm, _) = shared.resolve_byok_config();
-                *shared.byok_cfg.write().unwrap() = norm;
+            Ok((updated_cfg, fresh_key)) => {
+                shared.install_config(updated_cfg);
                 return json_response(
                     StatusCode::OK,
                     json!({ "ok": true, "apiKey": fresh_key }),
@@ -1677,6 +2306,14 @@ async fn handle_teamproxy_control(
             json!({ "error": { "type": "not_found_error", "message": "Unknown teamproxy action." } }),
         );
     }
+    // The remote surface offers the account actions of the canonical server only
+    // (enable/disable/priority/use); deleting an account is a local operator action.
+    if is_remote_serve && action == "remove" {
+        return json_response(
+            StatusCode::FORBIDDEN,
+            json!({ "error": { "type": "permission_error", "message": "Account removal is local-only." } }),
+        );
+    }
 
     let all = shared.account_manager.list_all_accounts();
     let Some(acct) = all.get(n - 1).cloned() else {
@@ -1686,19 +2323,9 @@ async fn handle_teamproxy_control(
         );
     };
 
-    let raw_body = read_bounded_body(req.into_body(), 16 * 1024).await.unwrap_or_default();
-    let body_json: Value = if raw_body.is_empty() {
-        Value::Null
-    } else {
-        match serde_json::from_slice(&raw_body) {
-            Ok(v) => v,
-            Err(_) => {
-                return json_response(
-                    StatusCode::BAD_REQUEST,
-                    json!({ "error": { "type": "invalid_request_error", "message": "Invalid JSON body." } }),
-                );
-            }
-        }
+    let body_json = match read_control_json(req.into_body(), body_timeout).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
     };
 
     // Guard stale UI selections via `name` -> 409 account_changed.
@@ -1712,7 +2339,13 @@ async fn handle_teamproxy_control(
     }
 
     if action == "use" {
-        let verdict = shared.account_manager.use_account(&acct.name);
+        // Manual switchover (useAccountNow): an account blocked only by its limit is measured once
+        // first — the operator may just have reset it upstream, which local numbers cannot know.
+        let mut verdict = shared.account_manager.use_account(&acct.name);
+        if !verdict.ok && verdict.reason == Some("limit") {
+            shared.warmup.remeasure_account(acct.id).await;
+            verdict = shared.account_manager.use_account(&acct.name);
+        }
         if !verdict.ok {
             return json_response(
                 StatusCode::CONFLICT,
@@ -1748,43 +2381,29 @@ async fn handle_teamproxy_control(
         None
     };
 
-    let mut tied_names = Vec::new();
-    let mut after_enabled = None;
-    let mut after_priority = None;
-    let update_res = if let Some(ref cfg_path) = shared.config_path {
-        atomic_config_update(cfg_path, pool, |cfg| {
-            let Some(idx) = cfg.accounts.iter().position(|a| a.name == acct.name) else {
-                return Err(anyhow!("Account \"{}\" is not in the config.", acct.name));
-            };
-            if action == "remove" {
-                cfg.accounts.remove(idx);
-            } else {
-                apply_account_action_to_config(&mut cfg.accounts, idx, action, prio_edit.as_ref());
-                tied_names = tied_with(&cfg.accounts, idx);
-                after_enabled = Some(cfg.accounts[idx].enabled != Some(false));
-                after_priority = cfg.accounts[idx].priority;
-            }
-            Ok(())
-        })
-    } else {
-        let mut cfg = shared.config.read().unwrap().clone();
-        if let Some(idx) = cfg.accounts.iter().position(|a| a.name == acct.name) {
-            if action == "remove" {
-                cfg.accounts.remove(idx);
-            } else {
-                apply_account_action_to_config(&mut cfg.accounts, idx, action, prio_edit.as_ref());
-                tied_names = tied_with(&cfg.accounts, idx);
-                after_enabled = Some(cfg.accounts[idx].enabled != Some(false));
-                after_priority = cfg.accounts[idx].priority;
-            }
+    let acct_name = acct.name.clone();
+    let action_owned = action.to_string();
+    let update_res = update_config(&shared, move |cfg| {
+        let Some(idx) = cfg.accounts.iter().position(|a| a.name == acct_name) else {
+            return Err(anyhow!("Account \"{}\" is not in the config.", acct_name));
+        };
+        if action_owned == "remove" {
+            cfg.accounts.remove(idx);
+            return Ok((Vec::new(), None, None));
         }
-        Ok(cfg)
-    };
+        apply_account_action_to_config(&mut cfg.accounts, idx, &action_owned, prio_edit.as_ref());
+        Ok((
+            tied_with(&cfg.accounts, idx),
+            Some(cfg.accounts[idx].enabled != Some(false)),
+            cfg.accounts[idx].priority,
+        ))
+    })
+    .await;
 
     match update_res {
-        Ok(updated_cfg) => {
+        Ok((updated_cfg, (tied_names, after_enabled, after_priority))) => {
             shared.account_manager.sync_accounts_from_disk(&updated_cfg);
-            *shared.config.write().unwrap() = updated_cfg;
+            shared.install_config(updated_cfg);
             json_response(
                 StatusCode::OK,
                 json!({
@@ -1813,42 +2432,130 @@ async fn relay_raw(
     headers: &HeaderMap,
     body: Vec<u8>,
 ) -> Response<BoxBody> {
-    let upstream = shared.config.read().unwrap().effective_upstream();
+    let (upstream, proxy_key, limits) = {
+        let cfg = shared.config.read().unwrap();
+        (
+            cfg.effective_upstream(),
+            cfg.proxy.api_key.clone().filter(|k| !k.is_empty()),
+            IoLimits::from_config(&cfg),
+        )
+    };
     let url = format!("{}{}", upstream.trim_end_matches('/'), target);
-    let mut req = shared.http_client.request(method, &url);
+    let conn_names = connection_header_names(headers);
+    let mut out = HeaderMap::new();
     for (k, v) in headers {
         let lower = k.as_str();
-        if is_hop_by_hop(lower) || lower == "accept-encoding" || lower == "content-length" {
+        if is_hop_header(lower, &conn_names)
+            || lower == "accept-encoding"
+            || lower == "content-length"
+            // The local proxy key never leaves this machine.
+            || lower == "x-api-key"
+        {
             continue;
         }
-        req = req.header(k, v);
+        if k == http::header::AUTHORIZATION {
+            let bearer = v.to_str().ok().and_then(|s| s.strip_prefix("Bearer "));
+            if proxy_key
+                .as_deref()
+                .is_some_and(|pk| constant_time_key_matches(bearer, pk))
+            {
+                continue;
+            }
+        }
+        out.append(k.clone(), v.clone());
     }
+    for (name, default) in [
+        (http::header::CONTENT_TYPE, "application/json"),
+        (http::header::ACCEPT, "application/json"),
+        (http::header::USER_AGENT, "node"),
+    ] {
+        if !out.contains_key(&name) {
+            out.insert(name, HeaderValue::from_static(default));
+        }
+    }
+    let mut req = shared.http_client.request(method, &url).headers(out);
     if !body.is_empty() {
         req = req.body(body);
     }
-    match req.send().await {
-        Ok(resp) => {
-            let status = resp.status();
-            let mut builder = Response::builder().status(status);
-            for (k, v) in resp.headers() {
-                let lower = k.as_str();
-                if is_hop_by_hop(lower) || lower == "content-encoding" || lower == "content-length" {
-                    continue;
-                }
-                builder = builder.header(k, v);
-            }
-            let bytes = resp.bytes().await.unwrap_or_default();
-            builder.body(full_body(bytes)).unwrap()
+    let deadline = tokio::time::Instant::now() + limits.upstream_response_timeout;
+    let resp = match tokio::time::timeout_at(deadline, req.send()).await {
+        Ok(Ok(resp)) => resp,
+        Ok(Err(e)) => {
+            warn!("[TeamClaude] Raw relay error: {}", redact_log_line(&e.to_string()));
+            return proxy_error_response(StatusCode::BAD_GATEWAY, "Upstream unreachable");
         }
-        Err(e) => json_response(
+        Err(_) => return proxy_error_response(StatusCode::BAD_GATEWAY, "Upstream response timed out."),
+    };
+    let status = resp.status();
+    let resp_headers = resp.headers().clone();
+    match read_response_bounded(resp, limits.max_response_bytes, Some(deadline)).await {
+        Ok(bytes) => build_buffered_response(status, &resp_headers, bytes),
+        Err(ResponseReadError::TooLarge) => proxy_error_response(
             StatusCode::BAD_GATEWAY,
-            json!({ "error": { "type": "api_error", "message": format!("OAuth relay failed: {e}") } }),
+            "Upstream response exceeded the proxy limit.",
         ),
+        Err(ResponseReadError::TimedOut) => {
+            proxy_error_response(StatusCode::BAD_GATEWAY, "Upstream response timed out.")
+        }
+        Err(ResponseReadError::Io(_)) => {
+            proxy_error_response(StatusCode::BAD_GATEWAY, "Upstream unreachable")
+        }
+    }
+}
+
+fn proxy_error_response(status: StatusCode, message: &str) -> Response<BoxBody> {
+    Response::builder()
+        .status(status)
+        .header("content-type", "application/json")
+        .body(full_body(
+            json!({ "type": "error", "error": { "type": "proxy_error", "message": message } })
+                .to_string(),
+        ))
+        .unwrap()
+}
+
+enum ResponseReadError {
+    TooLarge,
+    TimedOut,
+    Io(String),
+}
+
+/// Read an upstream (non-SSE) response body under `max_bytes`, optionally by `deadline`.
+/// The upstream body is dropped (connection aborted) as soon as the cap is crossed.
+async fn read_response_bounded(
+    resp: reqwest::Response,
+    max_bytes: usize,
+    deadline: Option<tokio::time::Instant>,
+) -> std::result::Result<Bytes, ResponseReadError> {
+    if resp
+        .content_length()
+        .is_some_and(|n| n > max_bytes as u64)
+    {
+        return Err(ResponseReadError::TooLarge);
+    }
+    let read = async move {
+        let mut stream = resp.bytes_stream();
+        let mut out = bytes::BytesMut::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|e| ResponseReadError::Io(e.to_string()))?;
+            if out.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(ResponseReadError::TooLarge);
+            }
+            out.extend_from_slice(&chunk);
+        }
+        Ok(out.freeze())
+    };
+    match deadline {
+        Some(d) => tokio::time::timeout_at(d, read)
+            .await
+            .unwrap_or(Err(ResponseReadError::TimedOut)),
+        None => read.await,
     }
 }
 
 // ── Main proxied request forwarding loop ─────────────────────────────────
 
+#[allow(clippy::too_many_arguments)]
 async fn forward_request(
     shared: Arc<ServerShared>,
     method: Method,
@@ -1857,9 +2564,19 @@ async fn forward_request(
     orig_body: Vec<u8>,
     conn_id: &str,
     is_byok: bool,
+    guards: RequestGuards,
 ) -> Response<BoxBody> {
+    // Moved into a stream relay task when the answer is streamed; dropped on return otherwise.
+    let mut guards = Some(guards);
     let cfg = shared.config.read().unwrap().clone();
     let pool = cfg.pool_kind();
+    let limits = IoLimits::from_config(&cfg);
+    // Codex runtimes can keep a deprecated field after a model upgrade (normalizeCodexRequestBody).
+    let orig_body = if pool == PoolKind::Codex {
+        normalize_codex_request_body(&orig_body).unwrap_or(orig_body)
+    } else {
+        orig_body
+    };
     let replay_safe = matches!(method, Method::GET | Method::HEAD | Method::OPTIONS);
     let queue_timeout_ms = cfg.overflow_queue_timeout_ms.unwrap_or(15_000);
     let rate_limit_failovers = cfg.rate_limit_failovers.unwrap_or(1);
@@ -1902,12 +2619,22 @@ async fn forward_request(
     let mut exclude = HashSet::<u64>::new();
     let mut tried_non_exhaustion_429 = 0usize;
     let mut tried_capacity = HashSet::<u64>::new();
+    // Accounts that answered a retryable 5xx / pre-stream failure to THIS request.
+    let mut tried_5xx = HashSet::<u64>::new();
+    let mut overload_retries = 0u32;
     let mut auth401 = HashMap::<u64, i64>::new();
     let mut reset_credit_pass_spent = false;
+    // Accounts already redeemed+retried once by the account policy in this request.
+    let mut reset_credit_retried = HashSet::<u64>::new();
     let mut last_429: Option<(StatusCode, HeaderMap, Bytes)> = None;
     let max_loops = (shared.account_manager.account_count().max(1) * 4) + 8;
 
     for _ in 0..max_loops {
+        // A global (non-exhaustion) 429 opened the shared cooldown: wait it out inside the
+        // continuity budget before selecting (canonical `continuity.waitGlobal`).
+        if continuity_enabled {
+            wait_shared_cooldown(&shared, continuity_deadline).await;
+        }
         let mut eff_exclude = exclude.clone();
         eff_exclude.extend(&tried_capacity);
         let ex_opt = (!eff_exclude.is_empty()).then_some(&eff_exclude);
@@ -1947,42 +2674,60 @@ async fn forward_request(
         }
 
         let Some(acct) = acquired else {
+            // 0. Every account this request could still use refused its authentication (or is
+            //    parked): that is an auth problem, answered before any reset-credit spend, model
+            //    fallback or continuity wait would turn it into a quota answer.
+            if !auth401.is_empty() {
+                let live = shared.account_manager.enabled_non_error_account_ids();
+                if live.iter().all(|id| auth401.contains_key(id)) {
+                    return match pool {
+                        PoolKind::Agy => json_response(
+                            StatusCode::UNAUTHORIZED,
+                            agy_auth_error_body("TeamAgy: every account failed authentication."),
+                        ),
+                        _ => json_response(
+                            StatusCode::UNAUTHORIZED,
+                            json!({ "type": "error", "error": { "type": "authentication_error", "message": "All attempted accounts rejected this request's authentication; the accounts stay in rotation." } }),
+                        ),
+                    };
+                }
+            }
+
             // 1. Codex automatic reset-credit redemption (fleet policy) before fallback / fail-fast.
+            //    One pass per request; a walk that found no eligible candidate leaves the pass
+            //    for a later account-policy redemption.
             if pool == PoolKind::Codex && reset_credits_cfg.enabled && !reset_credit_pass_spent {
                 let cands = shared
                     .account_manager
                     .rank_codex_reset_credit_candidates(&reset_credits_cfg, current_model.as_deref());
-                if !cands.is_empty() {
-                    reset_credit_pass_spent = true;
-                    let mut redeemed = false;
-                    for cand in cands {
-                        shared.account_manager.mark_reset_credit_pending(cand.id);
-                        shared.warmup.save_quota_snapshot_now();
-                        let outcome = consume_codex_reset_credit(
-                            &cand.credential,
-                            cand.account_id.as_deref(),
-                            &cfg.effective_upstream(),
-                            reset_credits_cfg.timeout_ms,
-                            None,
-                        )
-                        .await;
-                        let kind = classify_reset_credit_outcome(&outcome);
-                        let applied = shared
-                            .account_manager
-                            .apply_reset_credit_outcome(cand.id, &outcome);
-                        shared.warmup.save_quota_snapshot_now();
-                        if applied {
-                            exclude.remove(&cand.id);
-                            redeemed = true;
-                            break;
-                        }
-                        if kind != ResetCreditOutcomeKind::NoSpend {
-                            break;
-                        }
-                    }
-                    if redeemed {
+                let mut redeemed = false;
+                for cand in cands {
+                    let Some(r) = redeem_reset_credit(
+                        &shared,
+                        &cfg,
+                        cand.id,
+                        Some(ResetCreditEligibility {
+                            cfg: &reset_credits_cfg,
+                            model: current_model.as_deref(),
+                        }),
+                    )
+                    .await
+                    else {
                         continue;
+                    };
+                    if r.reset {
+                        reset_credit_pass_spent = true;
+                        exclude.remove(&cand.id);
+                        redeemed = true;
+                        break;
                     }
+                    if r.kind != ResetCreditOutcomeKind::NoSpend {
+                        reset_credit_pass_spent = true;
+                        break;
+                    }
+                }
+                if redeemed {
+                    continue;
                 }
             }
 
@@ -1995,7 +2740,7 @@ async fn forward_request(
                         if let Ok(rewritten) = serde_json::to_vec(&json_body) {
                             current_body = rewritten;
                             current_model = Some(next_model);
-                            exclude.clear();
+                            reset_exclusions(&mut exclude, &auth401);
                             continue;
                         }
                     }
@@ -2015,35 +2760,14 @@ async fn forward_request(
                         .unwrap_or(1000)
                         .min(remaining_ms) as u64;
                     tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
-                    exclude.clear();
+                    reset_exclusions(&mut exclude, &auth401);
                     continue;
                 }
             }
 
             // 4. Dead end: replay saved upstream 429, else format pool-native 429/401.
             if let Some((st, hdrs, bytes)) = last_429 {
-                let mut builder = Response::builder().status(st);
-                for (k, v) in &hdrs {
-                    if !is_hop_by_hop(k.as_str())
-                        && k.as_str() != "content-encoding"
-                        && k.as_str() != "content-length"
-                    {
-                        builder = builder.header(k, v);
-                    }
-                }
-                return builder.body(full_body(bytes)).unwrap();
-            }
-            if !auth401.is_empty() {
-                return match pool {
-                    PoolKind::Agy => json_response(
-                        StatusCode::UNAUTHORIZED,
-                        agy_auth_error_body("TeamAgy: every account failed authentication."),
-                    ),
-                    _ => json_response(
-                        StatusCode::UNAUTHORIZED,
-                        json!({ "error": { "type": "authentication_error", "message": "Every pooled account failed authentication." } }),
-                    ),
-                };
+                return build_buffered_response(st, &hdrs, bytes);
             }
             let (rec_ms, plan_type) = shared
                 .account_manager
@@ -2093,8 +2817,22 @@ async fn forward_request(
             };
         };
 
+        // The slot is owned by this guard from here on: every exit path releases it once.
+        let slot = AccountSlotGuard::new(&shared.account_manager, acct.id);
+
         // Ensure OAuth token is fresh before dispatching.
         let _ = shared.account_manager.ensure_token_fresh(acct.id, false).await;
+        // The refresh may have parked the account (refresh failure / revoked) or the operator
+        // may have removed it meanwhile: never dispatch on a retired or errored credential.
+        if !shared
+            .account_manager
+            .enabled_non_error_account_ids()
+            .contains(&acct.id)
+        {
+            drop(slot);
+            exclude.insert(acct.id);
+            continue;
+        }
         let mut live_cred = shared
             .account_manager
             .list_all_accounts()
@@ -2102,11 +2840,19 @@ async fn forward_request(
             .find(|a| a.id == acct.id)
             .map(|a| a.credential)
             .unwrap_or_else(|| acct.credential.clone());
+        // The reset marker as this dispatch saw it: a later reset credit changes it.
+        let reset_at_dispatch = if pool == PoolKind::Codex {
+            shared.account_manager.codex_reset_credit_reset_at(acct.id)
+        } else {
+            None
+        };
 
         // Same-account 401 refresh retry loop (keeps slot).
+        let mut forced_refresh_tried = false;
         let mut refreshed_on_401 = false;
         let outcome = loop {
             let dispatched_at = now_ms();
+            let deadline = tokio::time::Instant::now() + limits.upstream_response_timeout;
             let attempt_body = if pool == PoolKind::Agy {
                 rewrite_agy_project(
                     current_body.clone(),
@@ -2127,6 +2873,7 @@ async fn forward_request(
                 attempt_body,
                 &acct,
                 &live_cred,
+                deadline,
             )
             .await;
 
@@ -2136,27 +2883,47 @@ async fn forward_request(
                     let status = resp.status();
                     let resp_headers = resp.headers().clone();
 
+                    // A response to a request dispatched before this account's reset credit
+                    // landed describes the pre-reset meter: its headers must not re-mark the
+                    // freshly reset account, and its 429 is retried rather than throttled.
+                    let stale_after_reset = pool == PoolKind::Codex && {
+                        let now_reset = shared.account_manager.codex_reset_credit_reset_at(acct.id);
+                        now_reset.is_some() && now_reset != reset_at_dispatch
+                    };
+                    // A held fold still records the request itself (usage / lastUsed).
+                    let no_headers = HeaderMap::new();
+                    shared.account_manager.update_quota(
+                        acct.id,
+                        if stale_after_reset { &no_headers } else { &resp_headers },
+                        Some(status.as_u16()),
+                    );
+
                     // 401 handling: one forced refresh retry (unless refresh_unhelpful), then evidence rule.
                     if status == StatusCode::UNAUTHORIZED {
-                        let body_bytes = resp.bytes().await.unwrap_or_default();
-                        if !refreshed_on_401
-                            && acct.account_type == "oauth"
-                            && pool != PoolKind::Cursor
-                            && !shared.account_manager.is_refresh_unhelpful(acct.id)
-                        {
-                            refreshed_on_401 = true;
-                            if let Ok(Some(new_toks)) =
-                                shared.account_manager.ensure_token_fresh(acct.id, true).await
-                            {
-                                live_cred = new_toks.access_token;
-                                continue;
-                            }
-                        }
+                        let body_bytes =
+                            match read_response_bounded(resp, limits.max_response_bytes, Some(deadline)).await {
+                                Ok(b) => b,
+                                Err(_) => Bytes::new(),
+                            };
+                        // A freshly refreshed token refused as well: no forced refresh on this
+                        // account's 401s until it is accepted or gets new credentials.
                         if refreshed_on_401 {
                             shared.account_manager.mark_refresh_unhelpful(acct.id);
                         }
-                        if pool == PoolKind::Codex {
-                            shared.account_manager.end_if_cancellation_passed(acct.id);
+                        if !forced_refresh_tried
+                            && acct.account_type == "oauth"
+                            && acct.refresh_token.as_deref().is_some_and(|t| !t.is_empty())
+                            && pool != PoolKind::Cursor
+                            && !shared.account_manager.is_refresh_unhelpful(acct.id)
+                        {
+                            forced_refresh_tried = true;
+                            if let Ok(Some(new_toks)) =
+                                shared.account_manager.ensure_token_fresh(acct.id, true).await
+                            {
+                                refreshed_on_401 = true;
+                                live_cred = new_toks.access_token;
+                                continue;
+                            }
                         }
                         break AttemptOutcome::Auth401 {
                             dispatched_at,
@@ -2165,10 +2932,81 @@ async fn forward_request(
                         };
                     }
 
+                    // Every other status is read here as a bounded buffered body, except a
+                    // success/pass-through event stream (relayed chunk by chunk below).
+                    let ct = resp_headers
+                        .get("content-type")
+                        .and_then(|v| v.to_str().ok());
+                    let codex_implicit_stream = ct.is_none()
+                        && pool == PoolKind::Codex
+                        && method == Method::POST
+                        && status.is_success()
+                        && serde_json::from_slice::<Value>(&current_body)
+                            .ok()
+                            .and_then(|v| v.get("stream").and_then(Value::as_bool))
+                            == Some(true);
+                    // Cursor agent RPCs over HTTP/1.1 (`useHttp1ForAgent`) answer a Connect
+                    // server stream: relayed live, never buffered whole.
+                    let connect_stream = pool == PoolKind::Cursor
+                        && ct.is_some_and(|c| c.starts_with("application/connect+"));
+                    let streaming = (is_event_stream(ct) || codex_implicit_stream || connect_stream)
+                        && status != StatusCode::TOO_MANY_REQUESTS
+                        && !status.is_server_error()
+                        && !(status == StatusCode::NOT_FOUND && pool == PoolKind::Anthropic)
+                        && !(status == StatusCode::BAD_REQUEST && pool == PoolKind::Codex)
+                        && !(status == StatusCode::FORBIDDEN && pool == PoolKind::Anthropic);
+                    if streaming {
+                        // A Connect stream is judged by its first envelope (below), not its status.
+                        if status.is_success() && !connect_stream {
+                            on_upstream_success(&shared, pool, acct.id, &auth401);
+                            commit_anthropic_template(
+                                &shared, pool, is_byok, &method, &target, &orig_headers,
+                                &current_body, current_model.as_deref(), status, &resp_headers,
+                            );
+                        }
+                        break AttemptOutcome::StreamResponse {
+                            status,
+                            headers: resp_headers,
+                            response: resp,
+                        };
+                    }
+                    let body_bytes =
+                        match read_response_bounded(resp, limits.max_response_bytes, Some(deadline)).await {
+                            Ok(b) => b,
+                            Err(ResponseReadError::TooLarge) => {
+                                break AttemptOutcome::ResponseTooLarge { status }
+                            }
+                            Err(ResponseReadError::TimedOut) => {
+                                break AttemptOutcome::NetworkError("Upstream response timed out".to_string())
+                            }
+                            Err(ResponseReadError::Io(e)) => break AttemptOutcome::NetworkError(e),
+                        };
+
                     // 429 handling
                     if status == StatusCode::TOO_MANY_REQUESTS {
-                        let body_bytes = resp.bytes().await.unwrap_or_default();
                         break AttemptOutcome::RateLimited429 {
+                            headers: resp_headers,
+                            body: body_bytes,
+                            stale_after_reset,
+                        };
+                    }
+
+                    // Anthropic 403 "subscription access disabled" on an OAuth account: park +
+                    // persist the account and replay elsewhere (the upstream rejected the request
+                    // before doing work). Any other 403 passes through untouched.
+                    if status == StatusCode::FORBIDDEN
+                        && pool == PoolKind::Anthropic
+                        && acct.account_type == "oauth"
+                    {
+                        if is_claude_subscription_access_disabled(&body_bytes) {
+                            shared.account_manager.set_subscription_disabled(acct.id, true);
+                            break AttemptOutcome::SubscriptionDisabled403 {
+                                headers: resp_headers,
+                                body: body_bytes,
+                            };
+                        }
+                        break AttemptOutcome::BufferedPassThrough {
+                            status,
                             headers: resp_headers,
                             body: body_bytes,
                         };
@@ -2176,7 +3014,6 @@ async fn forward_request(
 
                     // 404 model entitlement check (Anthropic)
                     if status == StatusCode::NOT_FOUND && pool == PoolKind::Anthropic {
-                        let body_bytes = resp.bytes().await.unwrap_or_default();
                         let text = String::from_utf8_lossy(&body_bytes);
                         if is_anthropic_model_not_found(&text, current_model.as_deref()) {
                             break AttemptOutcome::ModelNotFound404 {
@@ -2191,12 +3028,14 @@ async fn forward_request(
                         };
                     }
 
-                    // 400 Codex unsupported model quarantine (fail closed — never replay original POST).
-                    if status == StatusCode::BAD_REQUEST && pool == PoolKind::Codex {
-                        let body_bytes = resp.bytes().await.unwrap_or_default();
-                        let text = String::from_utf8_lossy(&body_bytes);
-                        if text.contains("model_not_found") || text.contains("not supported") {
-                            if let Some(ref m) = current_model {
+                    // 400 Codex unsupported model quarantine (exact upstream sentence, OAuth
+                    // accounts only; fail closed — never replay the original POST).
+                    if status == StatusCode::BAD_REQUEST
+                        && pool == PoolKind::Codex
+                        && acct.account_type == "oauth"
+                    {
+                        if let Some(ref m) = current_model {
+                            if is_codex_chatgpt_model_unsupported(&body_bytes, m) {
                                 shared.account_manager.mark_model_unsupported(
                                     acct.id,
                                     m,
@@ -2213,7 +3052,6 @@ async fn forward_request(
 
                     // 5xx handling (check Codex explicit overload 503 before no-replay rule).
                     if status.is_server_error() {
-                        let body_bytes = resp.bytes().await.unwrap_or_default();
                         if pool == PoolKind::Codex && status == StatusCode::SERVICE_UNAVAILABLE {
                             let code = serde_json::from_slice::<Value>(&body_bytes)
                                 .ok()
@@ -2239,127 +3077,195 @@ async fn forward_request(
 
                     // Success (or other 4xx pass-through)
                     if status.is_success() {
-                        if !auth401.is_empty() {
-                            shared.account_manager.note_auth_accepted(acct.id, &auth401);
+                        on_upstream_success(&shared, pool, acct.id, &auth401);
+                        if let Some((input, output)) = usage_from_body(&body_bytes) {
+                            shared.account_manager.update_usage(acct.id, input, output);
                         }
-                        shared.account_manager.mark_account_success(acct.id);
+                        commit_anthropic_template(
+                            &shared, pool, is_byok, &method, &target, &orig_headers,
+                            &current_body, current_model.as_deref(), status, &resp_headers,
+                        );
                     }
-                    shared
-                        .account_manager
-                        .update_quota(acct.id, &resp_headers, Some(status.as_u16()));
-
-                    // Commit Anthropic warmup template on genuine POST /v1/messages (never BYOK).
-                    if status.is_success()
-                        && pool == PoolKind::Anthropic
-                        && !is_byok
-                        && method == Method::POST
-                        && target.split('?').next() == Some("/v1/messages")
-                    {
-                        if let Some(ref model) = current_model {
-                            let ver = orig_headers
-                                .get("anthropic-version")
-                                .and_then(|v| v.to_str().ok())
-                                .unwrap_or("2023-06-01");
-                            let beta = orig_headers
-                                .get("anthropic-beta")
-                                .and_then(|v| v.to_str().ok());
-                            let sys = serde_json::from_slice::<Value>(&current_body)
-                                .ok()
-                                .and_then(|v| v.get("system").cloned());
-                            let elicits_mw = resp_headers
-                                .keys()
-                                .any(|k| k.as_str().starts_with("anthropic-ratelimit-unified-7d_"));
-                            shared.warmup.commit_probe_template(model, ver, beta, sys, elicits_mw);
-                        }
-                    }
-
-                    let ct = resp_headers
-                        .get("content-type")
-                        .and_then(|v| v.to_str().ok());
-                    if is_event_stream(ct) {
-                        break AttemptOutcome::StreamResponse {
-                            status,
-                            headers: resp_headers,
-                            response: resp,
-                        };
-                    } else {
-                        match resp.bytes().await {
-                            Ok(bytes) => {
-                                break AttemptOutcome::BufferedPassThrough {
-                                    status,
-                                    headers: resp_headers,
-                                    body: bytes,
-                                }
-                            }
-                            Err(e) => break AttemptOutcome::NetworkError(e.to_string()),
-                        }
-                    }
+                    break AttemptOutcome::BufferedPassThrough {
+                        status,
+                        headers: resp_headers,
+                        body: body_bytes,
+                    };
                 }
             }
         };
-
-        // Release slot before handling failover or returning buffered response.
-        // For streaming responses, we pass slot release into the stream task so inflight stays accurate!
+        // Every non-stream arm below drops `slot` (the slot is released before any failover or
+        // buffered answer); a streamed answer moves it into its relay task.
         match outcome {
             AttemptOutcome::StreamResponse {
                 status,
                 headers,
                 response,
             } => {
-                if !stream_recovery {
-                    // Direct raw SSE passthrough (Codex / Agy / Grok / streamRecovery=false).
-                    let (tx, rx) = mpsc::channel::<std::result::Result<Frame<Bytes>, Infallible>>(32);
-                    let am = shared.account_manager.clone();
-                    let warmup = shared.warmup.clone();
-                    let acct_id = acct.id;
-                    let refresh_agy_on_end = status.is_success()
-                        && pool == PoolKind::Agy
-                        && is_agy_inference_path(&target);
-                    tokio::spawn(async move {
-                        let mut stream = response.bytes_stream();
-                        while let Some(item) = stream.next().await {
-                            match item {
-                                Ok(chunk) => {
-                                    if tx.send(Ok(Frame::data(chunk))).await.is_err() {
-                                        break;
+                let total_deadline = limits
+                    .stream_total_timeout
+                    .map(|t| tokio::time::Instant::now() + t);
+                let mut stream = Box::pin(response.bytes_stream());
+                let relay = StreamRelay {
+                    am: shared.account_manager.clone(),
+                    warmup: shared.warmup.clone(),
+                    acct_id: acct.id,
+                    refresh_on_end: status
+                        .is_success()
+                        .then(|| UsageRefresh::after(pool, &target))
+                        .flatten(),
+                    parse_usage: status.is_success() && !has_content_coding(&headers),
+                    idle: limits.stream_idle_timeout,
+                    total_deadline,
+                    slot,
+                    guards: None,
+                };
+
+                // Cursor agent stream over HTTP/1.1: the first Connect envelope decides, like the
+                // h2 path — an end-of-stream `resource_exhausted` / `unauthenticated` before any
+                // data is an account answer (throttle / record the refusal) and fails over.
+                let target_path = target.split('?').next().unwrap_or("");
+                let connect_ct = headers
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|c| c.starts_with("application/connect+"));
+                if pool == PoolKind::Cursor
+                    && status == StatusCode::OK
+                    && connect_ct
+                    && is_cursor_agent_path(target_path)
+                {
+                    let encoding = headers
+                        .get("connect-content-encoding")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    let mut held: Vec<u8> = Vec::new();
+                    let first = loop {
+                        match next_chunk(&mut stream, relay.idle, relay.total_deadline).await {
+                            ChunkRead::Data(chunk) => {
+                                held.extend_from_slice(&chunk);
+                                match peek_connect_frame(&held, &encoding) {
+                                    Some(ConnectFramePeek::EndStream { error_code }) => {
+                                        break Some(error_code)
                                     }
+                                    Some(ConnectFramePeek::DataMessage) => break Some(None),
+                                    None if held.len() > CONNECT_FIRST_FRAME_MAX_BYTES => {
+                                        break Some(None)
+                                    }
+                                    None => {}
                                 }
-                                Err(_) => break,
+                            }
+                            ChunkRead::End | ChunkRead::Failed(_) => break None,
+                        }
+                    };
+                    let Some(end_code) = first else {
+                        // Ended before a readable envelope: a 200 without an end frame would
+                        // hang cursor-agent — treat it as a lost upstream.
+                        drop(relay);
+                        exclude.insert(acct.id);
+                        if shared
+                            .account_manager
+                            .has_candidate(Some(&exclude), current_model.as_deref())
+                        {
+                            continue;
+                        }
+                        return proxy_error_response(StatusCode::BAD_GATEWAY, "Upstream stream lost before its first frame.");
+                    };
+                    let failure = classify_cursor_failure(status.as_u16(), end_code.as_deref());
+                    if failure.is_none() {
+                        on_upstream_success(&shared, pool, acct.id, &auth401);
+                    }
+                    match failure {
+                        Some("exhausted") => {
+                            let wait_ms = match parse_retry_after_ms(&headers, now_ms()) {
+                                0 => CURSOR_EXHAUSTED_FALLBACK_MS as u64,
+                                ms => ms,
+                            };
+                            shared
+                                .account_manager
+                                .mark_rate_limited(acct.id, wait_ms.div_ceil(1000).max(1));
+                            exclude.insert(acct.id);
+                            if shared
+                                .account_manager
+                                .has_candidate(Some(&exclude), current_model.as_deref())
+                            {
+                                drop(relay);
+                                continue;
                             }
                         }
-                        am.release_account(acct_id);
-                        if refresh_agy_on_end {
-                            warmup.maybe_refresh_agy_quota(acct_id);
+                        Some("auth") => {
+                            if shared
+                                .account_manager
+                                .enabled_non_error_account_ids()
+                                .contains(&acct.id)
+                            {
+                                auth401.insert(acct.id, now_ms());
+                            }
+                            exclude.insert(acct.id);
+                            if shared
+                                .account_manager
+                                .has_candidate(Some(&exclude), current_model.as_deref())
+                            {
+                                drop(relay);
+                                continue;
+                            }
                         }
-                    });
+                        _ => {}
+                    }
+                    let (tx, rx) = mpsc::channel::<StreamItem>(32);
+                    let relay = StreamRelay {
+                        guards: guards.take(),
+                        parse_usage: false,
+                        ..relay
+                    };
+                    let prefixed = futures_util::stream::iter([Ok(Bytes::from(held))]).chain(stream);
+                    tokio::spawn(relay_passthrough(prefixed, tx, relay));
                     return build_stream_response(status, &headers, rx);
                 }
 
-                // Anthropic streamRecovery: deferred headers until first complete SSE frame!
-                let mut stream = response.bytes_stream();
+                if !stream_recovery {
+                    // Direct raw SSE passthrough (Codex / Agy / Grok / Cursor / streamRecovery=false).
+                    let (tx, rx) = mpsc::channel::<StreamItem>(32);
+                    let relay = StreamRelay {
+                        guards: guards.take(),
+                        ..relay
+                    };
+                    tokio::spawn(relay_passthrough(stream, tx, relay));
+                    return build_stream_response(status, &headers, rx);
+                }
+
+                // Anthropic streamRecovery: deferred headers until the first complete SSE frame,
+                // so an upstream that dies before producing anything stays replayable.
                 let mut framer = SseFramer::default();
                 let mut first_frame: Option<Vec<u8>> = None;
                 let mut pre_stream_err = false;
-                while let Some(item) = stream.next().await {
-                    match item {
-                        Ok(chunk) => {
+                loop {
+                    match next_chunk(&mut stream, relay.idle, relay.total_deadline).await {
+                        ChunkRead::Data(chunk) => {
                             if let Some(frame) = framer.push(&chunk) {
                                 first_frame = Some(frame);
                                 break;
                             }
                         }
-                        Err(_) => {
+                        ChunkRead::End => break,
+                        ChunkRead::Failed(_) => {
                             pre_stream_err = true;
                             break;
                         }
                     }
                 }
                 let Some(initial_bytes) = first_frame else {
-                    shared.account_manager.release_account(acct.id);
+                    drop(relay);
                     if pre_stream_err || !framer.saw_terminal {
                         if replay_safe {
                             exclude.insert(acct.id);
-                            continue;
+                            tried_5xx.insert(acct.id);
+                            if shared
+                                .account_manager
+                                .has_candidate(Some(&exclude), current_model.as_deref())
+                            {
+                                continue;
+                            }
                         }
                         return json_response_with_retry(
                             StatusCode::from_u16(529).unwrap(),
@@ -2377,51 +3283,40 @@ async fn forward_request(
                     return build_buffered_response(status, &headers, Bytes::from(framer.take_pending()));
                 };
 
-                let (tx, rx) = mpsc::channel::<std::result::Result<Frame<Bytes>, Infallible>>(32);
-                let am = shared.account_manager.clone();
-                let acct_id = acct.id;
-                tokio::spawn(async move {
-                    if tx.send(Ok(Frame::data(Bytes::from(initial_bytes)))).await.is_err() {
-                        am.release_account(acct_id);
-                        return;
-                    }
-                    let mut stream_err = false;
-                    while let Some(item) = stream.next().await {
-                        match item {
-                            Ok(chunk) => {
-                                if let Some(out) = framer.push(&chunk) {
-                                    if tx.send(Ok(Frame::data(Bytes::from(out)))).await.is_err() {
-                                        am.release_account(acct_id);
-                                        return;
-                                    }
-                                }
-                            }
-                            Err(_) => {
-                                stream_err = true;
-                                break;
-                            }
-                        }
-                    }
-                    if stream_err || !framer.saw_terminal {
-                        let synth = sse_error_event(if stream_err {
-                            "Upstream stream interrupted mid-response."
-                        } else {
-                            "Upstream stream ended before terminal event."
-                        });
-                        let _ = tx.send(Ok(Frame::data(Bytes::from(synth)))).await;
-                    }
-                    am.release_account(acct_id);
-                });
+                let (tx, rx) = mpsc::channel::<StreamItem>(32);
+                let relay = StreamRelay {
+                    guards: guards.take(),
+                    ..relay
+                };
+                tokio::spawn(relay_recovered(stream, framer, initial_bytes, tx, relay));
                 return build_stream_response(status, &headers, rx);
+            }
+            AttemptOutcome::ResponseTooLarge { status } => {
+                drop(slot);
+                warn!(
+                    "[{}] Upstream HTTP {} response exceeded maxResponseBytes ({} bytes)",
+                    pool.display_title(),
+                    status.as_u16(),
+                    limits.max_response_bytes
+                );
+                return proxy_error_response(
+                    StatusCode::BAD_GATEWAY,
+                    &format!(
+                        "Upstream response exceeded the {}-byte response limit.",
+                        limits.max_response_bytes
+                    ),
+                );
             }
             AttemptOutcome::BufferedPassThrough {
                 status,
                 headers,
                 body,
             } => {
-                shared.account_manager.release_account(acct.id);
-                if status.is_success() && pool == PoolKind::Agy && is_agy_inference_path(&target) {
-                    shared.warmup.maybe_refresh_agy_quota(acct.id);
+                drop(slot);
+                if status.is_success() {
+                    if let Some(refresh) = UsageRefresh::after(pool, &target) {
+                        refresh.run(&shared.warmup, acct.id);
+                    }
                 }
                 let body = if pool == PoolKind::Agy
                     && status.is_success()
@@ -2450,17 +3345,45 @@ async fn forward_request(
                 headers,
                 body,
             } => {
-                shared.account_manager.release_account(acct.id);
+                drop(slot);
                 exclude.insert(acct.id);
-                auth401.insert(acct.id, dispatched_at);
-                // If no other accounts remain, loop exits cleanly; also save last 401 if needed.
-                if shared.account_manager.account_count() <= exclude.len() {
-                    return build_buffered_response(StatusCode::UNAUTHORIZED, &headers, body);
+                // A refusal parks nobody (401 evidence rule): it is recorded for this request and
+                // judged only if another account accepts it. An account that is already parked,
+                // or a Codex account past its declared cancellation date, is not a refuser.
+                let still_live = shared
+                    .account_manager
+                    .enabled_non_error_account_ids()
+                    .contains(&acct.id);
+                let ended =
+                    pool == PoolKind::Codex && shared.account_manager.end_if_cancellation_passed(acct.id);
+                if still_live && !ended {
+                    auth401.insert(acct.id, dispatched_at);
                 }
-                continue;
+                if shared
+                    .account_manager
+                    .has_candidate(Some(&exclude), current_model.as_deref())
+                {
+                    continue;
+                }
+                return build_buffered_response(StatusCode::UNAUTHORIZED, &headers, body);
+            }
+            AttemptOutcome::SubscriptionDisabled403 { headers, body } => {
+                drop(slot);
+                warn!(
+                    "[TeamClaude] 403 subscription access disabled on \"{}\" — marking account error and switching",
+                    acct.name
+                );
+                exclude.insert(acct.id);
+                if shared
+                    .account_manager
+                    .has_candidate(Some(&exclude), current_model.as_deref())
+                {
+                    continue;
+                }
+                return build_buffered_response(StatusCode::FORBIDDEN, &headers, body);
             }
             AttemptOutcome::ModelNotFound404 { headers, body } => {
-                shared.account_manager.release_account(acct.id);
+                drop(slot);
                 if let Some(ref m) = current_model {
                     shared.account_manager.mark_model_unsupported(
                         acct.id,
@@ -2469,28 +3392,59 @@ async fn forward_request(
                     );
                 }
                 exclude.insert(acct.id);
-                if shared.account_manager.account_count() <= exclude.len() && fallback_queue.is_empty() {
-                    return build_buffered_response(StatusCode::NOT_FOUND, &headers, body);
+                // Replay only while an account may still serve the model, or a configured
+                // fallback model remains; otherwise the real 404 passes through (never a 429).
+                if shared
+                    .account_manager
+                    .has_candidate(Some(&exclude), current_model.as_deref())
+                    || !fallback_queue.is_empty()
+                {
+                    continue;
                 }
-                continue;
+                return build_buffered_response(StatusCode::NOT_FOUND, &headers, body);
             }
             AttemptOutcome::ExplicitCapacity503 { headers, body } => {
-                shared.account_manager.release_account(acct.id);
+                drop(slot);
                 tried_capacity.insert(acct.id);
                 if let Some(ref m) = current_model {
                     shared.account_manager.mark_capacity_cooldown(acct.id, m, 30_000);
                 }
-                if shared.account_manager.account_count() <= tried_capacity.len() {
-                    return build_buffered_response(StatusCode::SERVICE_UNAVAILABLE, &headers, body);
-                }
-                continue;
-            }
-            AttemptOutcome::RateLimited429 { headers, body } => {
-                shared.account_manager.release_account(acct.id);
-                shared
+                let mut tried = exclude.clone();
+                tried.extend(&tried_capacity);
+                if shared
                     .account_manager
-                    .update_quota(acct.id, &headers, Some(429));
+                    .has_candidate(Some(&tried), current_model.as_deref())
+                {
+                    continue;
+                }
+                return build_buffered_response(StatusCode::SERVICE_UNAVAILABLE, &headers, body);
+            }
+            AttemptOutcome::RateLimited429 {
+                mut headers,
+                body,
+                stale_after_reset,
+            } => {
+                drop(slot);
+                if matches!(pool, PoolKind::Anthropic | PoolKind::Codex)
+                    && !headers.contains_key("retry-after")
+                {
+                    let secs = parse_retry_after_secs(&headers, 60, 300);
+                    if let Ok(v) = HeaderValue::from_str(&secs.to_string()) {
+                        headers.insert("retry-after", v);
+                    }
+                }
                 last_429 = Some((StatusCode::TOO_MANY_REQUESTS, headers.clone(), body.clone()));
+
+                // A 429 dispatched before this account's reset credit landed describes the
+                // pre-reset meter: retry instead of throttling the freshly reset account.
+                if stale_after_reset {
+                    continue;
+                }
+
+                // Cursor (HTTP/1.1): passed through untouched, no account state.
+                if pool == PoolKind::Cursor {
+                    return build_buffered_response(StatusCode::TOO_MANY_REQUESTS, &headers, body);
+                }
 
                 if pool == PoolKind::Agy {
                     let cls = classify_agy_429(&body);
@@ -2549,63 +3503,103 @@ async fn forward_request(
                     continue;
                 }
 
-                // Anthropic & Codex 429 classification
-                let model_exhausted =
-                    shared
-                        .account_manager
-                        .is_model_exhausted(acct.id, current_model.as_deref());
-                let exhausted = shared.account_manager.is_exhausted(acct.id);
+                // Anthropic credits_required: this account's model allowance (Fable/Mythos) is
+                // used up with usage credits off. Nothing was generated: mark the account for
+                // the model and replay elsewhere; with none left the real 429 passes through.
+                if pool == PoolKind::Anthropic {
+                    if let Some(ref m) = current_model {
+                        if is_anthropic_credits_required(&body, &headers, m) {
+                            shared.account_manager.mark_model_unsupported(
+                                acct.id,
+                                m,
+                                credits_mark_ttl_ms(&headers, m),
+                            );
+                            exclude.insert(acct.id);
+                            if shared.account_manager.has_candidate(Some(&exclude), Some(m)) {
+                                continue;
+                            }
+                            return build_buffered_response(StatusCode::TOO_MANY_REQUESTS, &headers, body);
+                        }
+                    }
+                }
 
-                if model_exhausted && !exhausted {
-                    // Model-scoped weekly limit (7d_oi): fail over without globally throttling account.
+                // A model-scoped exhaustion (`7d_<label>`) only excludes this account for that
+                // model; throttling the whole account would remove its healthy capacity for
+                // every other model.
+                if shared
+                    .account_manager
+                    .is_model_exhausted(acct.id, current_model.as_deref())
+                {
                     exclude.insert(acct.id);
                     continue;
                 }
 
-                if exhausted {
-                    let retry_secs = parse_retry_after_secs(&headers, 60, 300);
-                    shared.account_manager.mark_rate_limited(acct.id, retry_secs);
-
-                    // Codex account-policy reset credit: redeem and retry same account once.
+                if shared.account_manager.is_exhausted(acct.id) {
+                    // Codex account policy: redeem a reset credit on THIS account and retry it,
+                    // before throttling/switching (once per account, within the request's pass).
                     if pool == PoolKind::Codex
                         && reset_credits_cfg.enabled
                         && reset_credits_cfg.policy == "account"
                         && !reset_credit_pass_spent
+                        && !reset_credit_retried.contains(&acct.id)
                     {
-                        reset_credit_pass_spent = true;
-                        shared.account_manager.mark_reset_credit_pending(acct.id);
-                        shared.warmup.save_quota_snapshot_now();
-                        let outcome = consume_codex_reset_credit(
-                            &live_cred,
-                            acct.account_id.as_deref(),
-                            &cfg.effective_upstream(),
-                            reset_credits_cfg.timeout_ms,
-                            None,
+                        let attempt = redeem_reset_credit(
+                            &shared,
+                            &cfg,
+                            acct.id,
+                            Some(ResetCreditEligibility {
+                                cfg: &reset_credits_cfg,
+                                model: current_model.as_deref(),
+                            }),
                         )
                         .await;
-                        let applied = shared
-                            .account_manager
-                            .apply_reset_credit_outcome(acct.id, &outcome);
-                        shared.warmup.save_quota_snapshot_now();
-                        if applied {
-                            continue;
+                        if let Some(r) = attempt {
+                            if r.kind != ResetCreditOutcomeKind::NoSpend {
+                                reset_credit_pass_spent = true;
+                            }
+                            if r.reset {
+                                reset_credit_retried.insert(acct.id);
+                                continue;
+                            }
                         }
                     }
-
+                    let retry_secs = parse_retry_after_secs(&headers, 60, 300);
+                    shared.account_manager.mark_rate_limited(acct.id, retry_secs);
                     exclude.insert(acct.id);
                     continue;
                 }
 
-                // Non-exhaustion 429: try up to `rateLimitFailovers` alternate accounts, do not poison account.
+                // Non-exhaustion 429: try up to `rateLimitFailovers` alternate accounts without
+                // poisoning the account.
                 tried_non_exhaustion_429 += 1;
-                if tried_non_exhaustion_429 <= rate_limit_failovers {
+                let mut tried = exclude.clone();
+                tried.insert(acct.id);
+                if tried_non_exhaustion_429 <= rate_limit_failovers
+                    && shared
+                        .account_manager
+                        .has_candidate(Some(&tried), current_model.as_deref())
+                {
                     exclude.insert(acct.id);
                     continue;
                 }
-                if !is_byok {
-                    let cd_secs = parse_retry_after_secs(&headers, 5, 30);
-                    let mut cd = shared.shared_cooldown_until.lock().unwrap();
-                    *cd = (*cd).max(now_ms() + cd_secs as i64 * 1000);
+                // Failover budget spent: a continuity request cools down internally (the shared
+                // cooldown every continuity request waits on at the top of the loop) and retries
+                // the fleet. BYOK never opens it — that would stall every other client.
+                let policy = overload_policy();
+                let deadline_open = continuity_deadline.is_some_and(|d| now_ms() < d);
+                let legacy_open = continuity_deadline.is_none() && overload_retries < policy.max_retries;
+                if continuity_enabled && !is_byok && (deadline_open || legacy_open) {
+                    let retry_ms = parse_retry_after_ms(&headers, now_ms()).max(1000);
+                    let wait_ms = retry_ms.max(policy.backoff_ms(overload_retries));
+                    overload_retries += 1;
+                    {
+                        let mut cd = shared.shared_cooldown_until.lock().unwrap();
+                        *cd = (*cd).max(now_ms() + wait_ms as i64);
+                    }
+                    reset_exclusions(&mut exclude, &auth401);
+                    tried_5xx.clear();
+                    tried_non_exhaustion_429 = 0;
+                    continue;
                 }
                 return build_buffered_response(StatusCode::TOO_MANY_REQUESTS, &headers, body);
             }
@@ -2614,31 +3608,62 @@ async fn forward_request(
                 headers,
                 body,
             } => {
-                shared.account_manager.release_account(acct.id);
-                if replay_safe {
-                    exclude.insert(acct.id);
-                    if shared.account_manager.account_count() > exclude.len() {
-                        continue;
-                    }
-                    return build_buffered_response(status, &headers, body);
+                drop(slot);
+                if !replay_safe {
+                    // Non-idempotent POST: NEVER replay 5xx! Return complete overloaded_error.
+                    return json_response(
+                        status,
+                        json!({
+                            "type": "error",
+                            "error": {
+                                "type": "overloaded_error",
+                                "message": format!("Upstream overloaded (HTTP {}). Request was not replayed.", status.as_u16())
+                            }
+                        }),
+                    );
                 }
-                // Non-idempotent POST: NEVER replay 5xx! Return complete overloaded_error.
+                // (1) Fail this request over to an account not yet 5xx'd for it.
+                exclude.insert(acct.id);
+                tried_5xx.insert(acct.id);
+                if shared
+                    .account_manager
+                    .has_candidate(Some(&exclude), current_model.as_deref())
+                {
+                    continue;
+                }
+                // (2) Every account 5xx'd: upstream overload. Back off and retry the fleet.
+                let policy = overload_policy();
+                if overload_retries < policy.max_retries {
+                    let retry_ms = parse_retry_after_ms(&headers, now_ms());
+                    let wait_ms = retry_ms.max(policy.backoff_ms(overload_retries));
+                    overload_retries += 1;
+                    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                    for id in tried_5xx.drain() {
+                        exclude.remove(&id);
+                    }
+                    continue;
+                }
+                // (3) Backoff budget spent: surface the 5xx rather than hold the client forever.
+                let _ = body;
                 return json_response(
                     status,
                     json!({
                         "type": "error",
                         "error": {
                             "type": "overloaded_error",
-                            "message": format!("Upstream overloaded (HTTP {}). Request was not replayed.", status.as_u16())
+                            "message": format!("Upstream overloaded (HTTP {}). Retried {}x.", status.as_u16(), overload_retries)
                         }
                     }),
                 );
             }
             AttemptOutcome::NetworkError(msg) => {
-                shared.account_manager.release_account(acct.id);
+                drop(slot);
                 if replay_safe {
                     exclude.insert(acct.id);
-                    if shared.account_manager.account_count() > exclude.len() {
+                    if shared
+                        .account_manager
+                        .has_candidate(Some(&exclude), current_model.as_deref())
+                    {
                         continue;
                     }
                 }
@@ -2663,6 +3688,557 @@ async fn forward_request(
     )
 }
 
+/// Start a fresh selection pass (after a wait or a model fallback): per-attempt exclusions are
+/// forgotten, but an account that refused THIS request's authentication stays excluded for it.
+fn reset_exclusions(exclude: &mut HashSet<u64>, auth401: &HashMap<u64, i64>) {
+    exclude.clear();
+    exclude.extend(auth401.keys().copied());
+}
+
+/// Sleep until the shared (global 429) cooldown ends, bounded by the continuity deadline.
+async fn wait_shared_cooldown(shared: &ServerShared, continuity_deadline: Option<i64>) {
+    let until = *shared.shared_cooldown_until.lock().unwrap();
+    let now = now_ms();
+    let mut wait = until - now;
+    if let Some(d) = continuity_deadline {
+        wait = wait.min(d - now);
+    }
+    if wait > 0 {
+        tokio::time::sleep(Duration::from_millis(wait as u64)).await;
+    }
+}
+
+/// One Codex reset-credit redemption through the account manager's single helper (per-account
+/// single flight, atomic eligibility + `pending` claim, token refresh first, ledger persisted
+/// before and after the consume POST). `eligibility = None` is the operator's manual route.
+async fn redeem_reset_credit(
+    shared: &ServerShared,
+    cfg: &TeamProxyConfig,
+    account_id: u64,
+    eligibility: Option<ResetCreditEligibility<'_>>,
+) -> Option<ResetCreditRedeemResult> {
+    let upstream = cfg.effective_upstream();
+    let timeout_ms = CodexResetCreditsConfig::from_config(cfg).timeout_ms;
+    let warmup = shared.warmup.clone();
+    shared
+        .account_manager
+        .redeem_codex_reset_credit(
+            account_id,
+            eligibility,
+            |acct| async move {
+                consume_codex_reset_credit(
+                    &acct.credential,
+                    acct.account_id.as_deref(),
+                    &upstream,
+                    timeout_ms,
+                    None,
+                )
+                .await
+            },
+            || warmup.save_quota_snapshot_now(),
+        )
+        .await
+}
+
+/// Bookkeeping for an accepted (2xx) upstream answer: the 401 evidence rule judges this
+/// request's refusals, the account's error state clears, and a 2xx is live proof that a
+/// lapsed Anthropic subscription serves again.
+fn on_upstream_success(shared: &ServerShared, pool: PoolKind, account_id: u64, auth401: &HashMap<u64, i64>) {
+    let am = &shared.account_manager;
+    if !auth401.is_empty() {
+        am.note_auth_accepted(account_id, auth401);
+    }
+    am.mark_account_success(account_id);
+    if pool == PoolKind::Anthropic {
+        am.set_subscription_disabled(account_id, false);
+    }
+}
+
+/// Commit the Anthropic warm-up template on a genuine `POST /v1/messages` (never BYOK).
+#[allow(clippy::too_many_arguments)]
+fn commit_anthropic_template(
+    shared: &ServerShared,
+    pool: PoolKind,
+    is_byok: bool,
+    method: &Method,
+    target: &str,
+    orig_headers: &HeaderMap,
+    body: &[u8],
+    model: Option<&str>,
+    status: StatusCode,
+    resp_headers: &HeaderMap,
+) {
+    if !status.is_success()
+        || pool != PoolKind::Anthropic
+        || is_byok
+        || *method != Method::POST
+        || target.split('?').next() != Some("/v1/messages")
+    {
+        return;
+    }
+    let Some(model) = model else { return };
+    let ver = orig_headers
+        .get("anthropic-version")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("2023-06-01");
+    let beta = orig_headers
+        .get("anthropic-beta")
+        .and_then(|v| v.to_str().ok());
+    let sys = serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|v| v.get("system").cloned());
+    let elicits_mw = resp_headers
+        .keys()
+        .any(|k| k.as_str().starts_with("anthropic-ratelimit-unified-7d_"));
+    shared.warmup.commit_probe_template(model, ver, beta, sys, elicits_mw);
+}
+
+/// Anthropic 403 for an OAuth account whose organization disabled Claude Code subscription access.
+fn is_claude_subscription_access_disabled(body: &[u8]) -> bool {
+    let Ok(v) = serde_json::from_slice::<Value>(body) else {
+        return false;
+    };
+    let err = &v["error"];
+    err["type"] == "permission_error"
+        && err["details"]["error_code"] == "oauth_not_allowed_for_organization"
+}
+
+/// The exact Codex 400 for a model a ChatGPT-account login cannot use (`isCodexChatGptModelUnsupported`).
+fn is_codex_chatgpt_model_unsupported(body: &[u8], model: &str) -> bool {
+    let model_ok = (1..=128).contains(&model.len())
+        && model
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'));
+    if !model_ok {
+        return false;
+    }
+    let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(body) else {
+        return false;
+    };
+    obj.len() == 1
+        && obj.get("detail").and_then(Value::as_str)
+            == Some(
+                format!("The '{model}' model is not supported when using Codex with a ChatGPT account.")
+                    .as_str(),
+            )
+}
+
+/// Anthropic 429 `credits_required` for a model on its own window (Fable/Mythos) with usage
+/// credits off; the long-context variant (same code) is about the request, not the account.
+fn is_anthropic_credits_required(body: &[u8], headers: &HeaderMap, model: &str) -> bool {
+    if model_quota_label(Some(model)).is_none() {
+        return false;
+    }
+    let claim = headers
+        .get("anthropic-ratelimit-unified-representative-claim")
+        .and_then(|v| v.to_str().ok());
+    if claim.is_some_and(|c| c != "overage") {
+        return false;
+    }
+    let Ok(v) = serde_json::from_slice::<Value>(body) else {
+        return false;
+    };
+    let err = &v["error"];
+    err["details"]["error_code"] == "credits_required"
+        && !err["message"]
+            .as_str()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .contains("long context")
+}
+
+/// Until the model window's reset when the 429 names one (at most a week), else 6 h.
+fn credits_mark_ttl_ms(headers: &HeaderMap, model: &str) -> i64 {
+    let Some(label) = model_quota_label(Some(model)) else {
+        return ANTHROPIC_MODEL_NOT_FOUND_TTL_MS;
+    };
+    let reset_ms = headers
+        .get(format!("anthropic-ratelimit-unified-{label}-reset").as_str())
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|n| n.is_finite())
+        .map(|secs| (secs * 1000.0) as i64);
+    let ttl = reset_ms.map(|r| r - now_ms()).unwrap_or(0);
+    if ttl > 0 && ttl <= UPSTREAM_WAIT_CAP_MS as i64 {
+        ttl
+    } else {
+        ANTHROPIC_MODEL_NOT_FOUND_TTL_MS
+    }
+}
+
+/// Upstream-overload backoff (`TEAMCLAUDE_OVERLOAD_*`, canonical defaults 6 retries,
+/// 1 s base doubling, 10 s cap).
+struct OverloadPolicy {
+    max_retries: u32,
+    base_ms: u64,
+    cap_ms: u64,
+}
+
+impl OverloadPolicy {
+    fn backoff_ms(&self, attempt: u32) -> u64 {
+        self.base_ms
+            .saturating_mul(1u64 << attempt.min(30))
+            .min(self.cap_ms)
+    }
+}
+
+fn overload_policy() -> OverloadPolicy {
+    let env_int = |name: &str, default: i64| {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .unwrap_or(default)
+    };
+    let base_ms = env_int("TEAMCLAUDE_OVERLOAD_BACKOFF_BASE_MS", 1000).max(50) as u64;
+    OverloadPolicy {
+        max_retries: env_int("TEAMCLAUDE_OVERLOAD_RETRIES", 6).clamp(0, i64::from(u32::MAX)) as u32,
+        base_ms,
+        cap_ms: (env_int("TEAMCLAUDE_OVERLOAD_BACKOFF_CAP_MS", 10_000).max(0) as u64).max(base_ms),
+    }
+}
+
+/// True when the upstream applied a content coding (the relayed bytes are not plain SSE text).
+fn has_content_coding(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(http::header::CONTENT_ENCODING)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(str::trim)
+        .any(|e| !e.is_empty() && !e.eq_ignore_ascii_case("identity"))
+}
+
+// ── Token usage accounting (`parseSSEUsage` / `extractUsageFromBody`) ─────
+
+/// Anthropic splits the prompt into three input families; fold all of them.
+fn sum_input_tokens(usage: &Value) -> u64 {
+    ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"]
+        .iter()
+        .map(|k| usage.get(k).and_then(Value::as_u64).unwrap_or(0))
+        .sum()
+}
+
+/// Agy (Gemini) usage from a finished `response` object (`agyUsageFromResponse`).
+fn agy_usage_from_response(response: &Value) -> Option<(u64, u64)> {
+    let usage = response.get("usageMetadata")?.as_object()?;
+    let finished = response
+        .get("candidates")?
+        .as_array()?
+        .iter()
+        .any(|c| c.get("finishReason").is_some_and(|f| f.as_str().is_some_and(|s| !s.is_empty())));
+    if !finished {
+        return None;
+    }
+    let total = usage.get("totalTokenCount").and_then(Value::as_f64)?;
+    if !total.is_finite() || total <= 0.0 {
+        return None;
+    }
+    let prompt = usage
+        .get("promptTokenCount")
+        .and_then(Value::as_f64)
+        .filter(|n| n.is_finite())
+        .unwrap_or(0.0);
+    let input = prompt.max(0.0).min(total);
+    Some((input as u64, (total - input) as u64))
+}
+
+fn usage_from_event_json(data: &Value) -> Option<(u64, u64)> {
+    match data.get("type").and_then(Value::as_str) {
+        Some("message_start") => {
+            let usage = data.get("message")?.get("usage")?;
+            Some((sum_input_tokens(usage), 0))
+        }
+        Some("message_delta") => {
+            let out = data.get("usage")?.get("output_tokens")?.as_u64()?;
+            Some((0, out))
+        }
+        Some("response.completed") => {
+            let usage = data.get("response")?.get("usage")?;
+            Some((
+                sum_input_tokens(usage),
+                usage.get("output_tokens").and_then(Value::as_u64).unwrap_or(0),
+            ))
+        }
+        _ => agy_usage_from_response(data.get("response")?),
+    }
+}
+
+/// Usage carried by one SSE event (its first `data: ` line).
+fn usage_from_sse_event(event: &[u8]) -> Option<(u64, u64)> {
+    let text = String::from_utf8_lossy(event);
+    let line = text.split('\n').find(|l| l.starts_with("data: "))?;
+    let data: Value = serde_json::from_str(line["data: ".len()..].trim_end_matches('\r')).ok()?;
+    usage_from_event_json(&data)
+}
+
+/// Usage carried by a buffered JSON response body.
+fn usage_from_body(body: &[u8]) -> Option<(u64, u64)> {
+    let json: Value = serde_json::from_slice(body).ok()?;
+    if let Some(usage) = json.get("usage").filter(|u| u.is_object()) {
+        return Some((
+            sum_input_tokens(usage),
+            usage.get("output_tokens").and_then(Value::as_u64).unwrap_or(0),
+        ));
+    }
+    agy_usage_from_response(json.get("response")?)
+}
+
+/// Side buffer splitting relayed SSE bytes on event boundaries (raw bytes, so a split never
+/// lands inside a UTF-8 sequence) for usage accounting. Bounded: an event larger than the cap
+/// is dropped from accounting, never from the relay.
+#[derive(Default)]
+struct UsageScanner {
+    buf: Vec<u8>,
+}
+
+impl UsageScanner {
+    const MAX_EVENT_BYTES: usize = 1 << 20;
+
+    fn feed(&mut self, chunk: &[u8], am: &AccountManager, account_id: u64) {
+        self.buf.extend_from_slice(chunk);
+        while let Some((end, sep)) = find_event_boundary(&self.buf) {
+            if let Some((input, output)) = usage_from_sse_event(&self.buf[..end]) {
+                am.update_usage(account_id, input, output);
+            }
+            self.buf.drain(..end + sep);
+        }
+        if self.buf.len() > Self::MAX_EVENT_BYTES {
+            self.buf.clear();
+        }
+    }
+
+    fn finish(&mut self, am: &AccountManager, account_id: u64) {
+        if !self.buf.iter().all(u8::is_ascii_whitespace) {
+            if let Some((input, output)) = usage_from_sse_event(&self.buf) {
+                am.update_usage(account_id, input, output);
+            }
+        }
+        self.buf.clear();
+    }
+}
+
+/// Earliest SSE event boundary: `(event_end, separator_len)` for `\n\n` or `\r\n\r\n`.
+fn find_event_boundary(buf: &[u8]) -> Option<(usize, usize)> {
+    let lf = buf.windows(2).position(|w| w == b"\n\n").map(|p| (p, 2));
+    let crlf = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| (p, 4));
+    match (lf, crlf) {
+        (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+        (a, b) => a.or(b),
+    }
+}
+
+// ── Streamed response relay ───────────────────────────────────────────────
+
+enum ChunkRead {
+    Data(Bytes),
+    End,
+    Failed(String),
+}
+
+/// Next upstream body chunk, bounded by the idle timeout and the (optional) total deadline.
+async fn next_chunk<S>(stream: &mut S, idle: Duration, total_deadline: Option<tokio::time::Instant>) -> ChunkRead
+where
+    S: futures_util::Stream<Item = reqwest::Result<Bytes>> + Unpin,
+{
+    let (wait, total_sooner) = match total_deadline {
+        Some(d) => {
+            let left = d.saturating_duration_since(tokio::time::Instant::now());
+            (left.min(idle), left <= idle)
+        }
+        None => (idle, false),
+    };
+    match tokio::time::timeout(wait.max(Duration::from_millis(1)), stream.next()).await {
+        Err(_) => ChunkRead::Failed(if total_sooner {
+            "Upstream SSE total timeout".to_string()
+        } else {
+            format!("Upstream SSE idle timeout after {}ms", idle.as_millis())
+        }),
+        Ok(None) => ChunkRead::End,
+        Ok(Some(Ok(b))) => ChunkRead::Data(b),
+        Ok(Some(Err(e))) => ChunkRead::Failed(e.to_string()),
+    }
+}
+
+/// Everything a stream relay task owns for the lifetime of the streamed answer: the account
+/// slot and the request counters are released only when the relay ends (completion, upstream
+/// failure, or client disconnect).
+struct StreamRelay {
+    am: AccountManager,
+    warmup: WarmupController,
+    acct_id: u64,
+    refresh_on_end: Option<UsageRefresh>,
+    parse_usage: bool,
+    idle: Duration,
+    total_deadline: Option<tokio::time::Instant>,
+    slot: AccountSlotGuard,
+    guards: Option<RequestGuards>,
+}
+
+impl StreamRelay {
+    fn finish(self) {
+        let StreamRelay {
+            warmup,
+            acct_id,
+            refresh_on_end,
+            slot,
+            guards,
+            ..
+        } = self;
+        drop(slot);
+        drop(guards);
+        if let Some(refresh) = refresh_on_end {
+            refresh.run(&warmup, acct_id);
+        }
+    }
+}
+
+/// Live quota/usage re-measure after a completed request (each paced and single-flighted
+/// inside the warm-up controller): agy quota after an inference call, Codex `/wham/usage`,
+/// Cursor usage.
+#[derive(Clone, Copy)]
+enum UsageRefresh {
+    Agy,
+    Codex,
+    Cursor,
+}
+
+impl UsageRefresh {
+    fn after(pool: PoolKind, target: &str) -> Option<Self> {
+        match pool {
+            PoolKind::Agy if is_agy_inference_path(target) => Some(Self::Agy),
+            PoolKind::Codex => Some(Self::Codex),
+            PoolKind::Cursor => Some(Self::Cursor),
+            _ => None,
+        }
+    }
+
+    fn run(self, warmup: &WarmupController, account_id: u64) {
+        match self {
+            Self::Agy => warmup.maybe_refresh_agy_quota(account_id),
+            Self::Codex => warmup.maybe_refresh_codex_usage(account_id),
+            Self::Cursor => warmup.maybe_refresh_cursor_usage(account_id),
+        }
+    }
+}
+
+/// Raw SSE passthrough (no framing). A client disconnect stops reading upstream at once; an
+/// upstream failure (error, idle/total timeout) aborts the client body so the truncation is
+/// visible instead of looking like a clean end.
+async fn relay_passthrough<S>(mut stream: S, tx: mpsc::Sender<StreamItem>, relay: StreamRelay)
+where
+    S: futures_util::Stream<Item = reqwest::Result<Bytes>> + Unpin + Send + 'static,
+{
+    let mut usage = UsageScanner::default();
+    loop {
+        let next = tokio::select! {
+            _ = tx.closed() => None,
+            r = next_chunk(&mut stream, relay.idle, relay.total_deadline) => Some(r),
+        };
+        let Some(next) = next else { break };
+        match next {
+            ChunkRead::Data(chunk) => {
+                if relay.parse_usage {
+                    usage.feed(&chunk, &relay.am, relay.acct_id);
+                }
+                if tx.send(Ok(Frame::data(chunk))).await.is_err() {
+                    break;
+                }
+            }
+            ChunkRead::End => {
+                if relay.parse_usage {
+                    usage.finish(&relay.am, relay.acct_id);
+                }
+                break;
+            }
+            ChunkRead::Failed(msg) => {
+                warn!(
+                    "[TeamProxy] Upstream stream failed mid-response: {}",
+                    redact_log_line(&msg)
+                );
+                let _ = tx.send(Err(std::io::Error::other(msg))).await;
+                break;
+            }
+        }
+    }
+    relay.finish();
+}
+
+/// Anthropic `streamRecovery` relay: whole SSE frames only; a stream that dies (or times out,
+/// or ends) before its terminal event gets a clean retryable `overloaded_error` event — unless
+/// framing degraded to passthrough (oversized frame), where an injection could corrupt the
+/// parse and the stream ends plainly.
+async fn relay_recovered<S>(
+    mut stream: S,
+    mut framer: SseFramer,
+    initial: Vec<u8>,
+    tx: mpsc::Sender<StreamItem>,
+    relay: StreamRelay,
+) where
+    S: futures_util::Stream<Item = reqwest::Result<Bytes>> + Unpin + Send + 'static,
+{
+    let mut usage = UsageScanner::default();
+    if relay.parse_usage {
+        usage.feed(&initial, &relay.am, relay.acct_id);
+    }
+    if tx.send(Ok(Frame::data(Bytes::from(initial)))).await.is_err() {
+        relay.finish();
+        return;
+    }
+    let mut failure: Option<String> = None;
+    loop {
+        let next = tokio::select! {
+            _ = tx.closed() => None,
+            r = next_chunk(&mut stream, relay.idle, relay.total_deadline) => Some(r),
+        };
+        let Some(next) = next else {
+            relay.finish();
+            return;
+        };
+        match next {
+            ChunkRead::Data(chunk) => {
+                if let Some(out) = framer.push(&chunk) {
+                    if relay.parse_usage {
+                        usage.feed(&out, &relay.am, relay.acct_id);
+                    }
+                    if tx.send(Ok(Frame::data(Bytes::from(out)))).await.is_err() {
+                        relay.finish();
+                        return;
+                    }
+                }
+            }
+            ChunkRead::End => break,
+            ChunkRead::Failed(msg) => {
+                failure = Some(msg);
+                break;
+            }
+        }
+    }
+    if framer.saw_terminal {
+        // Complete stream: trailing bytes after the terminal event, for byte fidelity.
+        let pending = framer.take_pending();
+        if !pending.is_empty() {
+            let _ = tx.send(Ok(Frame::data(Bytes::from(pending)))).await;
+        }
+    } else if !framer.passthrough {
+        if let Some(ref msg) = failure {
+            warn!(
+                "[TeamClaude] Upstream stream failed mid-response: {}",
+                redact_log_line(msg)
+            );
+        }
+        let synth = sse_error_event(if failure.is_some() {
+            "Upstream stream interrupted mid-response."
+        } else {
+            "Upstream stream ended before terminal event."
+        });
+        let _ = tx.send(Ok(Frame::data(Bytes::from(synth)))).await;
+    }
+    if relay.parse_usage {
+        usage.finish(&relay.am, relay.acct_id);
+    }
+    relay.finish();
+}
+
 enum AttemptOutcome {
     StreamResponse {
         status: StatusCode,
@@ -2679,6 +4255,11 @@ enum AttemptOutcome {
         headers: HeaderMap,
         body: Bytes,
     },
+    /// Anthropic 403 `oauth_not_allowed_for_organization`: the account was parked.
+    SubscriptionDisabled403 {
+        headers: HeaderMap,
+        body: Bytes,
+    },
     ModelNotFound404 {
         headers: HeaderMap,
         body: Bytes,
@@ -2690,6 +4271,12 @@ enum AttemptOutcome {
     RateLimited429 {
         headers: HeaderMap,
         body: Bytes,
+        /// Dispatched before this account's reset credit landed (Codex).
+        stale_after_reset: bool,
+    },
+    /// A buffered (non-SSE) upstream body crossed `maxResponseBytes`.
+    ResponseTooLarge {
+        status: StatusCode,
     },
     ServerError5xx {
         status: StatusCode,
@@ -2710,6 +4297,7 @@ async fn send_upstream_request(
     body: Vec<u8>,
     acct: &teamproxy_core::account_manager::AcquiredAccount,
     credential: &str,
+    deadline: tokio::time::Instant,
 ) -> Result<reqwest::Response> {
     let full_url = if pool == PoolKind::Gateway {
         let acct_base = resolve_account_base_url(
@@ -2745,19 +4333,20 @@ async fn send_upstream_request(
         return Err(anyhow!("upstream URL must not carry credentials"));
     }
 
+    let conn_names = connection_header_names(orig_headers);
     let mut out_headers = HeaderMap::new();
     for (k, v) in orig_headers {
         let lower = k.as_str();
-        if is_hop_by_hop(lower)
+        if is_hop_header(lower, &conn_names)
             || lower == "accept-encoding"
             || lower == "content-length"
             || lower == "x-api-key"
             || lower == "authorization"
+            || lower == "chatgpt-account-id"
+            || lower == CODEX_INVOCATION_HEADER
+            || lower == CODEX_ACTOR_AUTHORIZATION_HEADER
             || (pool == PoolKind::Gateway && lower == "anthropic-api-key")
         {
-            continue;
-        }
-        if pool == PoolKind::Codex && lower == "chatgpt-account-id" {
             continue;
         }
         if pool == PoolKind::Agy
@@ -2768,12 +4357,8 @@ async fn send_upstream_request(
         if matches!(pool, PoolKind::Grok | PoolKind::Cursor) && lower == "cookie" {
             continue;
         }
-        if let (Ok(hn), Ok(hv)) = (
-            HeaderName::from_bytes(lower.as_bytes()),
-            HeaderValue::from_bytes(v.as_bytes()),
-        ) {
-            out_headers.insert(hn, hv);
-        }
+        // `append`: repeated request headers (e.g. several `anthropic-beta`) all reach upstream.
+        out_headers.append(k.clone(), v.clone());
     }
 
     // Provider-specific auth & identity header injection.
@@ -2856,7 +4441,11 @@ async fn send_upstream_request(
                 http::header::AUTHORIZATION,
                 HeaderValue::from_str(&format!("Bearer {credential}"))?,
             );
-            if is_openrouter_target(acct.gateway_preset.as_deref(), acct.base_url.as_deref()) {
+            if is_openrouter_target(
+                acct.gateway_preset.as_deref(),
+                acct.base_url.as_deref(),
+                &cfg.effective_upstream(),
+            ) {
                 if !out_headers.contains_key("http-referer") {
                     let referer = acct
                         .http_referer
@@ -2881,49 +4470,60 @@ async fn send_upstream_request(
         }
     }
 
-    let mut req = shared.http_client.request(method.clone(), full_url);
-    for (k, v) in &out_headers {
-        req = req.header(k, v);
-    }
+    let mut req = shared
+        .http_client
+        .request(method.clone(), full_url)
+        .headers(out_headers);
     if !body.is_empty() {
         req = req.body(body);
     }
-    Ok(req.send().await?)
+    // Only the response HEAD is bounded here (`upstreamResponseTimeoutMs`); a streamed body is
+    // bounded per chunk by the relay, a buffered body by the same deadline in the caller.
+    match tokio::time::timeout_at(deadline, req.send()).await {
+        Ok(res) => Ok(res?),
+        Err(_) => Err(anyhow!("Upstream response timed out")),
+    }
 }
 
-fn build_buffered_response(status: StatusCode, headers: &HeaderMap, body: Bytes) -> Response<BoxBody> {
-    let mut builder = Response::builder().status(status);
+/// Copy upstream response headers onto a client response: hop-by-hop (static and
+/// `Connection`-listed) and the re-framed `content-encoding`/`content-length` are dropped;
+/// repeated headers (e.g. several `set-cookie`) are all kept.
+fn copy_response_headers(
+    mut builder: http::response::Builder,
+    headers: &HeaderMap,
+) -> http::response::Builder {
+    let conn_names = connection_header_names(headers);
     for (k, v) in headers {
         let lower = k.as_str();
-        if is_hop_by_hop(lower) || lower == "content-encoding" || lower == "content-length" {
+        if is_hop_header(lower, &conn_names) || lower == "content-encoding" || lower == "content-length" {
             continue;
         }
         builder = builder.header(k, v);
     }
-    builder.body(full_body(body)).unwrap()
+    builder
+}
+
+fn build_buffered_response(status: StatusCode, headers: &HeaderMap, body: Bytes) -> Response<BoxBody> {
+    copy_response_headers(Response::builder().status(status), headers)
+        .body(full_body(body))
+        .unwrap()
 }
 
 fn build_stream_response(
     status: StatusCode,
     headers: &HeaderMap,
-    rx: mpsc::Receiver<std::result::Result<Frame<Bytes>, Infallible>>,
+    rx: mpsc::Receiver<StreamItem>,
 ) -> Response<BoxBody> {
-    let mut builder = Response::builder().status(status);
-    for (k, v) in headers {
-        let lower = k.as_str();
-        if is_hop_by_hop(lower) || lower == "content-encoding" || lower == "content-length" {
-            continue;
-        }
-        builder = builder.header(k, v);
-    }
     let stream = tokio_stream_from_rx(rx);
     let body = BodyExt::boxed(StreamBody::new(stream));
-    builder.body(body).unwrap()
+    copy_response_headers(Response::builder().status(status), headers)
+        .body(body)
+        .unwrap()
 }
 
 fn tokio_stream_from_rx(
-    rx: mpsc::Receiver<std::result::Result<Frame<Bytes>, Infallible>>,
-) -> impl futures_util::Stream<Item = std::result::Result<Frame<Bytes>, Infallible>> {
+    rx: mpsc::Receiver<StreamItem>,
+) -> impl futures_util::Stream<Item = StreamItem> {
     futures_util::stream::unfold(rx, |mut rx| async move {
         rx.recv().await.map(|item| (item, rx))
     })
@@ -2955,7 +4555,137 @@ fn normalize_codex_upstream_target(target: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_codex_upstream_target;
+    use super::*;
+
+    fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for (k, v) in pairs {
+            h.append(HeaderName::from_bytes(k.as_bytes()).unwrap(), HeaderValue::from_str(v).unwrap());
+        }
+        h
+    }
+
+    #[test]
+    fn retry_after_reads_delta_seconds_and_http_dates_with_a_cap() {
+        let now = 1_700_000_000_000;
+        assert_eq!(parse_retry_after_ms(&headers(&[("retry-after", "30")]), now), 30_000);
+        let in_90s = chrono::DateTime::from_timestamp_millis(now + 90_000)
+            .unwrap()
+            .to_rfc2822()
+            .replace("+0000", "GMT");
+        assert_eq!(parse_retry_after_ms(&headers(&[("retry-after", &in_90s)]), now), 90_000);
+        let past = chrono::DateTime::from_timestamp_millis(now - 5_000).unwrap().to_rfc2822();
+        assert_eq!(parse_retry_after_ms(&headers(&[("retry-after", &past)]), now), 0);
+        assert_eq!(parse_retry_after_ms(&headers(&[("retry-after", "garbage")]), now), 0);
+        assert_eq!(
+            parse_retry_after_ms(&headers(&[("retry-after", "99999999")]), now),
+            UPSTREAM_WAIT_CAP_MS
+        );
+        assert_eq!(parse_retry_after_ms(&HeaderMap::new(), now), 0);
+        assert_eq!(parse_retry_after_secs(&HeaderMap::new(), 60, 300), 60);
+        assert_eq!(parse_retry_after_secs(&headers(&[("retry-after", "1.2")]), 60, 300), 2);
+    }
+
+    #[test]
+    fn connection_listed_names_are_hop_by_hop_for_that_message() {
+        let h = headers(&[("connection", "close, X-Drop"), ("connection", " keep-alive ,x-two")]);
+        let names = connection_header_names(&h);
+        assert!(is_hop_header("x-drop", &names));
+        assert!(is_hop_header("x-two", &names));
+        assert!(is_hop_header("transfer-encoding", &names));
+        assert!(!is_hop_header("x-keep", &names));
+    }
+
+    #[test]
+    fn usage_is_read_from_sse_events_and_buffered_bodies() {
+        let am_free = |ev: &[u8]| usage_from_sse_event(ev);
+        assert_eq!(
+            am_free(b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":4,\"cache_creation_input_tokens\":2,\"cache_read_input_tokens\":1}}}"),
+            Some((7, 0))
+        );
+        assert_eq!(
+            am_free(b"data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":9}}"),
+            Some((0, 9))
+        );
+        assert_eq!(
+            am_free(b"data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":3,\"output_tokens\":5}}}"),
+            Some((3, 5))
+        );
+        assert_eq!(
+            am_free(b"data: {\"response\":{\"usageMetadata\":{\"totalTokenCount\":10,\"promptTokenCount\":6},\"candidates\":[{\"finishReason\":\"STOP\"}]}}"),
+            Some((6, 4))
+        );
+        // An unfinished agy candidate carries running totals: not counted yet.
+        assert_eq!(
+            am_free(b"data: {\"response\":{\"usageMetadata\":{\"totalTokenCount\":10},\"candidates\":[{}]}}"),
+            None
+        );
+        assert_eq!(usage_from_body(br#"{"usage":{"input_tokens":2,"output_tokens":3}}"#), Some((2, 3)));
+        assert_eq!(usage_from_body(b"not json"), None);
+        assert_eq!(find_event_boundary(b"a\r\n\r\nb\n\nc"), Some((1, 4)));
+        assert_eq!(find_event_boundary(b"a\n\nb\r\n\r\n"), Some((1, 2)));
+        assert_eq!(find_event_boundary(b"partial"), None);
+    }
+
+    #[test]
+    fn codex_unsupported_model_needs_the_exact_single_key_sentence() {
+        let body = br#"{"detail":"The 'gpt-5.9' model is not supported when using Codex with a ChatGPT account."}"#;
+        assert!(is_codex_chatgpt_model_unsupported(body, "gpt-5.9"));
+        assert!(!is_codex_chatgpt_model_unsupported(body, "gpt-5"));
+        assert!(!is_codex_chatgpt_model_unsupported(
+            br#"{"detail":"The 'gpt-5.9' model is not supported when using Codex with a ChatGPT account.","x":1}"#,
+            "gpt-5.9"
+        ));
+        assert!(!is_codex_chatgpt_model_unsupported(br#"{"error":"model_not_found"}"#, "gpt-5.9"));
+        assert!(!is_codex_chatgpt_model_unsupported(body, "bad model"));
+    }
+
+    #[test]
+    fn credits_required_is_a_model_window_answer_not_a_long_context_one() {
+        let body = br#"{"type":"error","error":{"type":"rate_limit_error","message":"out","details":{"error_code":"credits_required"}}}"#;
+        assert!(is_anthropic_credits_required(body, &HeaderMap::new(), "claude-fable-5"));
+        assert!(!is_anthropic_credits_required(body, &HeaderMap::new(), "claude-sonnet-4"));
+        let long = br#"{"error":{"message":"Long context needs credits","details":{"error_code":"credits_required"}}}"#;
+        assert!(!is_anthropic_credits_required(long, &HeaderMap::new(), "claude-fable-5"));
+        let five_hour_claim = headers(&[("anthropic-ratelimit-unified-representative-claim", "five_hour")]);
+        assert!(!is_anthropic_credits_required(body, &five_hour_claim, "claude-fable-5"));
+        let reset = now_ms() / 1000 + 3600;
+        let h = headers(&[("anthropic-ratelimit-unified-7d_oi-reset", &reset.to_string())]);
+        let ttl = credits_mark_ttl_ms(&h, "claude-fable-5");
+        assert!(ttl > 3_500_000 && ttl <= 3_600_000, "{ttl}");
+        assert_eq!(credits_mark_ttl_ms(&HeaderMap::new(), "claude-fable-5"), ANTHROPIC_MODEL_NOT_FOUND_TTL_MS);
+    }
+
+    #[test]
+    fn subscription_disabled_403_is_matched_narrowly() {
+        assert!(is_claude_subscription_access_disabled(
+            br#"{"error":{"type":"permission_error","details":{"error_code":"oauth_not_allowed_for_organization"}}}"#
+        ));
+        assert!(!is_claude_subscription_access_disabled(br#"{"error":{"type":"permission_error"}}"#));
+        assert!(!is_claude_subscription_access_disabled(b"<html>"));
+    }
+
+    #[test]
+    fn remote_failure_delay_and_overload_backoff_grow_to_their_caps() {
+        assert_eq!(failure_delay_ms(0), 250);
+        assert_eq!(failure_delay_ms(3), 750);
+        assert_eq!(failure_delay_ms(1000), 5000);
+        let p = OverloadPolicy {
+            max_retries: 6,
+            base_ms: 1000,
+            cap_ms: 10_000,
+        };
+        assert_eq!(p.backoff_ms(0), 1000);
+        assert_eq!(p.backoff_ms(2), 4000);
+        assert_eq!(p.backoff_ms(40), 10_000);
+    }
+
+    #[test]
+    fn content_coding_detection_ignores_identity() {
+        assert!(!has_content_coding(&HeaderMap::new()));
+        assert!(!has_content_coding(&headers(&[("content-encoding", "identity")])));
+        assert!(has_content_coding(&headers(&[("content-encoding", "gzip")])));
+    }
 
     #[test]
     fn codex_upstream_target_strips_codex_and_v1_at_segment_boundaries() {

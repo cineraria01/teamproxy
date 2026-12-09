@@ -893,7 +893,13 @@ fn spawn_pool_cli(
             full_user_args.extend(user_args.iter().cloned());
             assert_safe_codex_args(&full_user_args)?;
             let bin = resolve_codex_cli_bin();
-            let final_args = build_codex_proxy_args(port, &full_user_args, &[]);
+            let router = teamproxy_core::providers::codex::resolve_codex_router(cfg)?;
+            let final_args = build_codex_proxy_args(
+                port,
+                &full_user_args,
+                router.as_ref().map(|r| r.base_url.as_str()),
+                &[],
+            );
             let st = Command::new(&bin).args(&final_args).status()?;
             Ok(st.code().unwrap_or(1))
         }

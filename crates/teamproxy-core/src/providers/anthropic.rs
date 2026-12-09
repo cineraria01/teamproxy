@@ -2,7 +2,10 @@
 //! and model-quota classification helpers.
 
 use crate::config::{normalize_expires_at, now_ms};
-use crate::providers::{create_pkce, random_oauth_state, OAuthCallbackServer, RefreshError, RefreshedTokens};
+use crate::providers::{
+    create_pkce, oauth_response_expires_at, random_oauth_state, OAuthCallbackServer, RefreshError,
+    RefreshedTokens,
+};
 use crate::tls::build_http_client;
 use anyhow::{anyhow, Result};
 use regex::Regex;
@@ -36,7 +39,8 @@ pub fn model_quota_label(model: Option<&str>) -> Option<&'static str> {
     re.is_match(m).then_some("7d_oi")
 }
 
-/// Detect Anthropic entitlement 404 (`not_found_error` mentioning `model: <id>`).
+/// Detect Anthropic entitlement 404: `not_found_error` whose message is exactly `model: <id>`.
+/// The upstream never knows a bracket suffix (`[1m]`), so the model is compared without it.
 pub fn is_anthropic_model_not_found(body: &str, model: Option<&str>) -> bool {
     let Some(model) = model.filter(|m| !m.is_empty()) else {
         return false;
@@ -46,8 +50,133 @@ pub fn is_anthropic_model_not_found(body: &str, model: Option<&str>) -> bool {
     };
     let err = val.get("error");
     let kind = err.and_then(|e| e.get("type")).and_then(|v| v.as_str());
-    let msg = err.and_then(|e| e.get("message")).and_then(|v| v.as_str()).unwrap_or("");
-    kind == Some("not_found_error") && msg.contains(&format!("model: {model}"))
+    let msg = err.and_then(|e| e.get("message")).and_then(|v| v.as_str());
+    kind == Some("not_found_error")
+        && msg == Some(format!("model: {}", strip_model_bracket_suffix(model)).as_str())
+}
+
+/// Drop one trailing `[...]` suffix (`claude-opus-4[1m]` → `claude-opus-4`).
+fn strip_model_bracket_suffix(model: &str) -> &str {
+    if let Some(stripped) = model.strip_suffix(']') {
+        if let Some(open) = stripped.rfind('[') {
+            if !stripped[open + 1..].contains(']') {
+                return &model[..open];
+            }
+        }
+    }
+    model
+}
+
+/// Where to read an OAuth account's own usage report. `false` (or an empty string) disables it,
+/// a non-empty string names the endpoint (tests point it at a fixture), otherwise it is derived
+/// only when the upstream is the real `https://api.anthropic.com` — a custom or fixture upstream
+/// never receives an unexpected GET against the production usage endpoint.
+pub fn resolve_anthropic_usage_url(configured: Option<&Value>, upstream: &str) -> Option<String> {
+    match configured {
+        Some(Value::Bool(false)) => return None,
+        Some(Value::String(s)) => {
+            let s = s.trim();
+            return (!s.is_empty()).then(|| s.to_string());
+        }
+        _ => {}
+    }
+    let url = Url::parse(upstream.trim()).ok()?;
+    if url.scheme() == "https" && url.host_str() == Some("api.anthropic.com") {
+        Some(format!("{}/api/oauth/usage", url.origin().ascii_serialization()))
+    } else {
+        None
+    }
+}
+
+/// Quota headers synthesized from an `/api/oauth/usage` report, ready for `update_quota`.
+#[derive(Debug, Clone)]
+pub struct AnthropicUsageHeaders {
+    pub headers: http::HeaderMap,
+    /// `five_hour: null` stated explicitly (the account has no 5-hour window, e.g. Ultra).
+    pub no_five_hour: bool,
+}
+
+/// Translate an `/api/oauth/usage` report into `anthropic-ratelimit-unified-*` headers.
+/// A window counts only with a utilization in `0..=100` and a future `resets_at`
+/// (seconds = `ceil(at / 1000)`); Fable weekly limits (`limits[]`, `weekly_scoped`, no surface)
+/// become `7d_oi`. A report with no valid window is an error.
+pub fn parse_anthropic_usage_headers(val: &Value, now_ms: i64) -> Result<AnthropicUsageHeaders> {
+    let mut headers = http::HeaderMap::new();
+    let mut put = |label: &str, percent: Option<&Value>, reset: Option<&Value>| {
+        let Some(pct) = percent.and_then(Value::as_f64).filter(|p| p.is_finite()) else {
+            return;
+        };
+        if !(0.0..=100.0).contains(&pct) {
+            return;
+        }
+        let Some(at) = reset
+            .and_then(Value::as_str)
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s.trim()).ok())
+            .map(|dt| dt.timestamp_millis())
+        else {
+            return;
+        };
+        if at <= now_ms {
+            return;
+        }
+        let reset_secs = at.div_euclid(1000) + i64::from(at.rem_euclid(1000) != 0);
+        let util = (pct / 100.0).to_string();
+        for (suffix, value) in [("utilization", util), ("reset", reset_secs.to_string())] {
+            if let (Ok(name), Ok(hv)) = (
+                http::HeaderName::from_bytes(
+                    format!("anthropic-ratelimit-unified-{label}-{suffix}").as_bytes(),
+                ),
+                http::HeaderValue::from_str(&value),
+            ) {
+                headers.insert(name, hv);
+            }
+        }
+    };
+    let five = val.get("five_hour");
+    put(
+        "5h",
+        five.and_then(|w| w.get("utilization")),
+        five.and_then(|w| w.get("resets_at")),
+    );
+    let seven = val.get("seven_day");
+    put(
+        "7d",
+        seven.and_then(|w| w.get("utilization")),
+        seven.and_then(|w| w.get("resets_at")),
+    );
+    static FABLE: OnceLock<Regex> = OnceLock::new();
+    let fable = FABLE.get_or_init(|| Regex::new(r"(?i)^fable(?:\s|$)").expect("valid fable regex"));
+    for limit in val.get("limits").and_then(Value::as_array).into_iter().flatten() {
+        let scope = limit.get("scope");
+        let surface = scope.and_then(|s| s.get("surface"));
+        let surface_set = surface.is_some_and(|s| match s {
+            Value::Null | Value::Bool(false) => false,
+            Value::String(s) => !s.is_empty(),
+            _ => true,
+        });
+        let display = scope
+            .and_then(|s| s.get("model"))
+            .and_then(|m| m.get("display_name"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if limit.get("kind").and_then(Value::as_str) == Some("weekly_scoped")
+            && !surface_set
+            && fable.is_match(display)
+        {
+            put("7d_oi", limit.get("percent"), limit.get("resets_at"));
+        }
+    }
+    if headers.is_empty() {
+        return Err(anyhow!("No valid quota windows"));
+    }
+    let no_five_hour = val
+        .as_object()
+        .and_then(|o| o.get("five_hour"))
+        .is_some_and(Value::is_null);
+    Ok(AnthropicUsageHeaders {
+        headers,
+        no_five_hour,
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -162,11 +291,7 @@ pub async fn refresh_access_token(
                     .filter(|s| !s.is_empty())
                     .unwrap_or(refresh_token)
                     .to_string();
-                let expires_at = normalize_expires_at(data.get("expires_at").and_then(|v| v.as_i64()))
-                    .or_else(|| {
-                        let secs = data.get("expires_in").and_then(|v| v.as_i64()).unwrap_or(3600);
-                        Some(now_ms() + secs * 1000)
-                    });
+                let expires_at = Some(oauth_response_expires_at(&data, now_ms(), 3600));
                 return Ok(RefreshedTokens {
                     access_token,
                     refresh_token: Some(next_refresh),
@@ -301,26 +426,47 @@ pub fn build_anthropic_auth_url(
 }
 
 /// Parse a manually pasted Anthropic OAuth code, `code#state`, or full callback URL.
-pub fn parse_manual_anthropic_code(raw: &str) -> Option<String> {
+///
+/// `Ok(None)` = nothing usable was pasted (keep waiting for the browser callback).
+/// A `state` carried by the paste (URL query or `#state`) that differs from `expected_state`
+/// is an error, like the loopback callback's own state check.
+pub fn parse_manual_anthropic_code(
+    raw: &str,
+    expected_state: Option<&str>,
+) -> Result<Option<String>> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return None;
+        return Ok(None);
     }
+    let expected = expected_state.filter(|s| !s.is_empty());
+    let check_state = |got: &str| -> Result<()> {
+        match expected {
+            Some(exp) if !got.is_empty() && got != exp => Err(anyhow!("OAuth state mismatch")),
+            _ => Ok(()),
+        }
+    };
     if let Ok(parsed) = Url::parse(trimmed) {
-        if let Some((_, code)) = parsed.query_pairs().find(|(k, _)| k == "code") {
-            let c = code.trim();
-            if !c.is_empty() {
-                return Some(c.to_string());
+        let code = parsed
+            .query_pairs()
+            .find(|(k, _)| k == "code")
+            .map(|(_, v)| v.trim().to_string())
+            .filter(|c| !c.is_empty());
+        if let Some(code) = code {
+            if let Some((_, state)) = parsed.query_pairs().find(|(k, _)| k == "state") {
+                check_state(state.trim())?;
             }
+            return Ok(Some(code));
         }
     }
-    let before_hash = trimmed.split('#').next().unwrap_or(trimmed).trim();
-    let code_only = before_hash.split('&').next().unwrap_or(before_hash).trim();
-    if code_only.is_empty() {
-        None
-    } else {
-        Some(code_only.to_string())
+    let (before_hash, after_hash) = match trimmed.split_once('#') {
+        Some((code, state)) => (code.trim(), Some(state.trim())),
+        None => (trimmed, None),
+    };
+    if let Some(state) = after_hash {
+        check_state(state)?;
     }
+    let code_only = before_hash.split('&').next().unwrap_or(before_hash).trim();
+    Ok((!code_only.is_empty()).then(|| code_only.to_string()))
 }
 
 /// Interactive or machine-JSON Anthropic OAuth PKCE login.
@@ -355,12 +501,18 @@ where
     let auth_url = build_anthropic_auth_url(&redirect_uri, &pkce.code_challenge, &state)?;
     on_auth_url(&auth_url);
 
+    let callback = server.wait_for_code(Duration::from_secs(600));
+    tokio::pin!(callback);
     let code = tokio::select! {
-        cb = server.wait_for_code(Duration::from_secs(600)) => cb?,
+        cb = &mut callback => cb?,
         manual = manual_code_rx => {
-            let raw = manual.map_err(|_| anyhow!("로그인 대기 중 취소되었습니다."))?;
-            parse_manual_anthropic_code(&raw)
-                .ok_or_else(|| anyhow!("유효한 인증 코드를 찾을 수 없습니다."))?
+            match manual.ok().map(|raw| parse_manual_anthropic_code(&raw, Some(&state))) {
+                Some(Ok(Some(code))) => code,
+                Some(Err(e)) => return Err(e),
+                // An empty paste (or no manual channel at all) never cancels the login:
+                // the browser callback is still the way in, under its original deadline.
+                _ => callback.await?,
+            }
         }
     };
     let token_url = token_url_override
@@ -389,17 +541,15 @@ where
     let access_token = data
         .get("access_token")
         .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow!("Token exchange missing access_token"))?
         .to_string();
     let refresh_token = data
         .get("refresh_token")
         .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let expires_at = normalize_expires_at(data.get("expires_at").and_then(|v| v.as_i64()))
-        .or_else(|| {
-            let secs = data.get("expires_in").and_then(|v| v.as_i64()).unwrap_or(3600);
-            Some(now_ms() + secs * 1000)
-        });
+    let expires_at = Some(oauth_response_expires_at(&data, now_ms(), 3600));
     Ok(RefreshedTokens {
         access_token,
         refresh_token,
@@ -421,13 +571,51 @@ pub enum AnthropicUsageOutcome {
     Error(String),
 }
 
-pub async fn fetch_anthropic_usage(
-    access_token: &str,
-    usage_url_override: Option<&str>,
-) -> AnthropicUsageOutcome {
-    let url = usage_url_override
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(ANTHROPIC_USAGE_URL);
+/// Back-off for a usage-report 429 (jitter excluded): `Retry-After` seconds when positive, else an
+/// HTTP-date still in the future, else 5 minutes; capped at 1 hour.
+pub fn anthropic_usage_retry_after_ms(retry_after: Option<&str>, now_ms: i64) -> u64 {
+    const DEFAULT_MS: i64 = 300_000;
+    const CAP_MS: i64 = 3_600_000;
+    let raw = retry_after.map(str::trim).filter(|s| !s.is_empty());
+    let wait = raw
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|secs| secs.is_finite() && *secs > 0.0)
+        .map(|secs| (secs * 1000.0).round() as i64)
+        .or_else(|| {
+            raw.and_then(|s| chrono::DateTime::parse_from_rfc2822(s).ok())
+                .map(|dt| dt.timestamp_millis() - now_ms)
+                .filter(|ms| *ms > 0)
+        })
+        .unwrap_or(DEFAULT_MS);
+    wait.clamp(1, CAP_MS) as u64
+}
+
+/// True for the usage endpoint's "this credential lacks `user:profile`" 403
+/// (`permission_error` with `oauth_scope_insufficient` or a `required_scopes` list naming it).
+fn is_usage_scope_insufficient(body: &str) -> bool {
+    let Ok(val) = serde_json::from_str::<Value>(body) else {
+        return false;
+    };
+    let Some(err) = val.get("error") else {
+        return false;
+    };
+    if err.get("type").and_then(Value::as_str) != Some("permission_error") {
+        return false;
+    }
+    let details = err.get("details");
+    details
+        .and_then(|d| d.get("error_code"))
+        .and_then(Value::as_str)
+        == Some("oauth_scope_insufficient")
+        || details
+            .and_then(|d| d.get("required_scopes"))
+            .and_then(Value::as_array)
+            .is_some_and(|scopes| scopes.iter().any(|s| s.as_str() == Some("user:profile")))
+}
+
+/// GET an OAuth account's usage report. `usage_url` comes from [`resolve_anthropic_usage_url`].
+pub async fn fetch_anthropic_usage(access_token: &str, usage_url: &str) -> AnthropicUsageOutcome {
+    let url = usage_url;
     let Ok(client) = build_http_client(Some(Duration::from_secs(15)), false) else {
         return AnthropicUsageOutcome::Error("failed to build HTTP client".to_string());
     };
@@ -450,18 +638,12 @@ pub async fn fetch_anthropic_usage(
         .map(str::to_string);
     let text = resp.text().await.unwrap_or_default();
     if status == 429 {
-        let secs = retry_after_header
-            .as_deref()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or(300)
-            .clamp(1, 3600);
         return AnthropicUsageOutcome::RateLimited {
-            retry_after_ms: secs * 1000,
+            retry_after_ms: anthropic_usage_retry_after_ms(retry_after_header.as_deref(), now_ms()),
         };
     }
     if status == 403 {
-        let lower = text.to_ascii_lowercase();
-        if lower.contains("oauth_scope_insufficient") || lower.contains("user:profile") {
+        if is_usage_scope_insufficient(&text) {
             return AnthropicUsageOutcome::ScopeInsufficient;
         }
         return AnthropicUsageOutcome::Forbidden;
@@ -472,5 +654,244 @@ pub async fn fetch_anthropic_usage(
     match serde_json::from_str::<Value>(&text) {
         Ok(v) => AnthropicUsageOutcome::Ok(v),
         Err(e) => AnthropicUsageOutcome::Error(format!("invalid usage JSON: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::providers::test_support::{spawn_mock, MockResponse};
+
+    const NOW: i64 = 1_800_000_000_000;
+
+    fn iso(ms: i64) -> String {
+        chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms)
+            .unwrap()
+            .to_rfc3339()
+    }
+
+    fn hdr<'a>(h: &'a http::HeaderMap, name: &str) -> Option<&'a str> {
+        h.get(name).and_then(|v| v.to_str().ok())
+    }
+
+    #[test]
+    fn model_not_found_is_an_exact_match_on_the_bracketless_model() {
+        let body = r#"{"type":"error","error":{"type":"not_found_error","message":"model: claude-mythos-5-2"}}"#;
+        assert!(is_anthropic_model_not_found(body, Some("claude-mythos-5-2")));
+        assert!(is_anthropic_model_not_found(body, Some("claude-mythos-5-2[1m]")));
+        // A prefix of the refused model, or extra text, is not the entitlement verdict.
+        assert!(!is_anthropic_model_not_found(body, Some("claude-mythos-5")));
+        let wrapped = r#"{"error":{"type":"not_found_error","message":"unknown model: claude-x (see docs)"}}"#;
+        assert!(!is_anthropic_model_not_found(wrapped, Some("claude-x")));
+        assert!(!is_anthropic_model_not_found(body, None));
+    }
+
+    #[test]
+    fn usage_url_is_derived_only_for_the_real_anthropic_api() {
+        assert_eq!(
+            resolve_anthropic_usage_url(None, "https://api.anthropic.com").as_deref(),
+            Some("https://api.anthropic.com/api/oauth/usage")
+        );
+        assert_eq!(resolve_anthropic_usage_url(None, "http://127.0.0.1:9/"), None);
+        assert_eq!(resolve_anthropic_usage_url(None, "https://gateway.example"), None);
+        assert_eq!(resolve_anthropic_usage_url(None, "http://api.anthropic.com"), None);
+        assert_eq!(
+            resolve_anthropic_usage_url(Some(&json!(false)), "https://api.anthropic.com"),
+            None
+        );
+        assert_eq!(
+            resolve_anthropic_usage_url(Some(&json!("")), "https://api.anthropic.com"),
+            None
+        );
+        assert_eq!(
+            resolve_anthropic_usage_url(Some(&json!("http://127.0.0.1:1/u")), "http://x")
+                .as_deref(),
+            Some("http://127.0.0.1:1/u")
+        );
+    }
+
+    #[test]
+    fn usage_report_becomes_unified_headers_with_fable_window() {
+        let val = json!({
+            "five_hour": { "utilization": 37.0, "resets_at": iso(NOW + 1_500) },
+            "seven_day": { "utilization": 12.5, "resets_at": iso(NOW + 86_400_000) },
+            "limits": [
+                { "kind": "weekly_scoped", "percent": 80.0, "resets_at": iso(NOW + 3_600_000),
+                  "scope": { "model": { "display_name": "Fable 5" } } },
+                { "kind": "weekly_scoped", "percent": 99.0, "resets_at": iso(NOW + 3_600_000),
+                  "scope": { "surface": "web", "model": { "display_name": "Fable 5" } } },
+                { "kind": "weekly_scoped", "percent": 50.0, "resets_at": iso(NOW + 3_600_000),
+                  "scope": { "model": { "display_name": "Fabled" } } }
+            ]
+        });
+        let parsed = parse_anthropic_usage_headers(&val, NOW).unwrap();
+        let h = &parsed.headers;
+        assert_eq!(hdr(h, "anthropic-ratelimit-unified-5h-utilization"), Some("0.37"));
+        // ceil(ms / 1000): a reset 1.5 s ahead rounds up.
+        assert_eq!(
+            hdr(h, "anthropic-ratelimit-unified-5h-reset"),
+            Some(((NOW + 2_000) / 1000).to_string().as_str())
+        );
+        assert_eq!(hdr(h, "anthropic-ratelimit-unified-7d-utilization"), Some("0.125"));
+        assert_eq!(hdr(h, "anthropic-ratelimit-unified-7d_oi-utilization"), Some("0.8"));
+        assert!(h.get("anthropic-ratelimit-unified-status").is_none());
+        assert!(!parsed.no_five_hour);
+    }
+
+    #[test]
+    fn usage_report_drops_invalid_windows_and_states_no_five_hour_only_when_null() {
+        // Out-of-range utilization, past reset, and missing reset are all dropped.
+        let val = json!({
+            "five_hour": { "utilization": 10.0 },
+            "seven_day": { "utilization": 140.0, "resets_at": iso(NOW + 1000) },
+        });
+        assert!(parse_anthropic_usage_headers(&val, NOW).is_err());
+        let past = json!({ "seven_day": { "utilization": 10.0, "resets_at": iso(NOW - 1) } });
+        assert!(parse_anthropic_usage_headers(&past, NOW).is_err());
+
+        // An idle 5h window (no reset) is not "no 5h window".
+        let idle = json!({
+            "five_hour": { "utilization": 0.0, "resets_at": null },
+            "seven_day": { "utilization": 5.0, "resets_at": iso(NOW + 1000) },
+        });
+        let parsed = parse_anthropic_usage_headers(&idle, NOW).unwrap();
+        assert!(!parsed.no_five_hour);
+        assert!(parsed.headers.get("anthropic-ratelimit-unified-5h-utilization").is_none());
+
+        let ultra = json!({
+            "five_hour": null,
+            "seven_day": { "utilization": 5.0, "resets_at": iso(NOW + 1000) },
+        });
+        assert!(parse_anthropic_usage_headers(&ultra, NOW).unwrap().no_five_hour);
+    }
+
+    #[test]
+    fn manual_code_checks_state_in_url_and_hash_forms() {
+        let st = Some("expected");
+        assert_eq!(parse_manual_anthropic_code("  ", st).unwrap(), None);
+        assert_eq!(
+            parse_manual_anthropic_code("abc#expected", st).unwrap().as_deref(),
+            Some("abc")
+        );
+        assert!(parse_manual_anthropic_code("abc#other", st).is_err());
+        assert_eq!(
+            parse_manual_anthropic_code("http://localhost:1/callback?code=c1&state=expected", st)
+                .unwrap()
+                .as_deref(),
+            Some("c1")
+        );
+        assert!(parse_manual_anthropic_code("http://localhost:1/callback?code=c1&state=bad", st).is_err());
+        assert_eq!(
+            parse_manual_anthropic_code("plain-code", st).unwrap().as_deref(),
+            Some("plain-code")
+        );
+    }
+
+    #[test]
+    fn usage_retry_after_honours_seconds_dates_and_caps() {
+        assert_eq!(anthropic_usage_retry_after_ms(Some("120"), NOW), 120_000);
+        assert_eq!(anthropic_usage_retry_after_ms(Some("0"), NOW), 300_000);
+        assert_eq!(anthropic_usage_retry_after_ms(Some("-4"), NOW), 300_000);
+        assert_eq!(anthropic_usage_retry_after_ms(None, NOW), 300_000);
+        assert_eq!(anthropic_usage_retry_after_ms(Some("999999"), NOW), 3_600_000);
+        let future = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(NOW + 90_000)
+            .unwrap()
+            .to_rfc2822();
+        assert_eq!(anthropic_usage_retry_after_ms(Some(&future), NOW), 90_000);
+        let past = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(NOW - 90_000)
+            .unwrap()
+            .to_rfc2822();
+        assert_eq!(anthropic_usage_retry_after_ms(Some(&past), NOW), 300_000);
+    }
+
+    #[tokio::test]
+    async fn usage_403_scope_verdict_reads_the_error_structure() {
+        let mock = spawn_mock(|req| match req.target.as_str() {
+            "/scope" => MockResponse::json(
+                403,
+                r#"{"error":{"type":"permission_error","details":{"error_code":"oauth_scope_insufficient"}}}"#,
+            ),
+            "/scopes" => MockResponse::json(
+                403,
+                r#"{"error":{"type":"permission_error","details":{"required_scopes":["user:profile"]}}}"#,
+            ),
+            // Mentions the scope in free text only: an ordinary 403.
+            _ => MockResponse::json(403, r#"{"error":{"type":"forbidden","message":"needs user:profile"}}"#),
+        })
+        .await;
+        assert!(matches!(
+            fetch_anthropic_usage("t", &mock.url("/scope")).await,
+            AnthropicUsageOutcome::ScopeInsufficient
+        ));
+        assert!(matches!(
+            fetch_anthropic_usage("t", &mock.url("/scopes")).await,
+            AnthropicUsageOutcome::ScopeInsufficient
+        ));
+        assert!(matches!(
+            fetch_anthropic_usage("t", &mock.url("/other")).await,
+            AnthropicUsageOutcome::Forbidden
+        ));
+    }
+
+    #[tokio::test]
+    async fn usage_429_backs_off_by_retry_after() {
+        let mock = spawn_mock(|_| MockResponse {
+            status: 429,
+            headers: vec![("retry-after", "42".to_string())],
+            body: String::new(),
+        })
+        .await;
+        match fetch_anthropic_usage("t", &mock.url("/u")).await {
+            AnthropicUsageOutcome::RateLimited { retry_after_ms } => assert_eq!(retry_after_ms, 42_000),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_manual_input_keeps_waiting_for_the_browser_callback() {
+        let token = spawn_mock(|_| {
+            MockResponse::json(200, r#"{"access_token":"at","refresh_token":"","expires_in":-1}"#)
+        })
+        .await;
+        let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+        let (url_tx, url_rx) = std::sync::mpsc::channel::<String>();
+        let login = tokio::spawn({
+            let token_url = token.url("/token");
+            async move {
+                login_anthropic_oauth_with_manual(Some(&token_url), rx, move |u| {
+                    let _ = url_tx.send(u.to_string());
+                })
+                .await
+            }
+        });
+        let auth_url = tokio::task::spawn_blocking(move || url_rx.recv().unwrap())
+            .await
+            .unwrap();
+        let parsed = Url::parse(&auth_url).unwrap();
+        let q: std::collections::HashMap<_, _> = parsed.query_pairs().into_owned().collect();
+        let redirect = Url::parse(&q["redirect_uri"]).unwrap();
+        let state = q["state"].clone();
+
+        tx.send("   ".to_string()).unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!login.is_finished(), "an empty paste cancelled the login");
+
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", redirect.port().unwrap()))
+            .await
+            .unwrap();
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        s.write_all(format!("GET /callback?code=cb&state={state} HTTP/1.1\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut sink = Vec::new();
+        let _ = s.read_to_end(&mut sink).await;
+
+        let tokens = login.await.unwrap().unwrap();
+        assert_eq!(tokens.access_token, "at");
+        // An empty refresh token is no refresh token; a negative lifetime falls back to 1 h.
+        assert_eq!(tokens.refresh_token, None);
+        assert!(tokens.expires_at.unwrap() > now_ms() + 3_000_000);
+        let reqs = token.requests.lock().unwrap();
+        assert!(reqs[0].body.contains(r#""code":"cb""#));
     }
 }

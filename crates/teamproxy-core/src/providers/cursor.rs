@@ -3,7 +3,7 @@
 //! peek & error framing, OpenAI surface prompt/reply helpers, and lane config helpers.
 
 use crate::config::now_ms;
-use crate::providers::{create_pkce, decode_jwt_payload};
+use crate::providers::{child_env_os, create_pkce, decode_jwt_payload, json_finite_f64, jwt_exp_ms};
 use crate::tls::build_http_client;
 use anyhow::{anyhow, Result};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -66,11 +67,7 @@ pub fn cursor_credentials(
         return Err(anyhow!("Cursor login has no access token"));
     }
     let claims = decode_jwt_payload(tok);
-    let exp = claims
-        .get("exp")
-        .and_then(|v| v.as_i64())
-        .filter(|&e| e > 0)
-        .map(|e| e * 1000);
+    let exp = jwt_exp_ms(&claims);
     Ok(CursorCredentials {
         access_token: tok.to_string(),
         refresh_token: refresh_token
@@ -235,7 +232,8 @@ pub struct CursorUsage {
 
 pub fn parse_cursor_usage(usage: &Value, plan: Option<&Value>) -> CursorUsage {
     let p = usage.get("planUsage").unwrap_or(&Value::Null);
-    let num = |v: Option<&Value>| v.and_then(|x| x.as_f64()).filter(|n| n.is_finite());
+    // Connect-JSON carries int64/uint64 fields as strings (`"billingCycleEnd": "1794850584000"`).
+    let num = json_finite_f64;
     let spend = num(p.get("totalSpend"));
     let limit = num(p.get("limit"));
     let auto_pct = num(p.get("autoPercentUsed"));
@@ -250,15 +248,14 @@ pub fn parse_cursor_usage(usage: &Value, plan: Option<&Value>) -> CursorUsage {
         let u = (pct / 100.0).clamp(0.0, 1.0);
         max_u = Some(max_u.map_or(u, |prev| prev.max(u)));
     }
-    let cycle_end = usage
-        .get("billingCycleEnd")
-        .and_then(|v| v.as_i64())
+    let cycle_end = num(usage.get("billingCycleEnd"))
         .or_else(|| {
-            plan.and_then(|pl| pl.get("planInfo"))
-                .and_then(|pi| pi.get("billingCycleEnd"))
-                .and_then(|v| v.as_i64())
+            num(plan
+                .and_then(|pl| pl.get("planInfo"))
+                .and_then(|pi| pi.get("billingCycleEnd")))
         })
-        .filter(|&c| c > 0);
+        .filter(|&c| c > 0.0)
+        .map(|c| c as i64);
     CursorUsage {
         plan_name: plan
             .and_then(|pl| pl.get("planInfo"))
@@ -321,25 +318,21 @@ pub fn peek_connect_frame(buf: &[u8], encoding: &str) -> Option<ConnectFramePeek
     if (flags & 0x02) == 0 {
         return Some(ConnectFramePeek::DataMessage);
     }
-    if buf.len() < 5 + length {
+    // `5 + length` cannot wrap on a 32-bit `usize` with a hostile u32 length.
+    let end = 5usize.checked_add(length)?;
+    if buf.len() < end {
         return None;
     }
-    let payload = &buf[5..5 + length];
+    let payload = &buf[5..end];
     let decoded_bytes: Vec<u8> = if (flags & 0x01) != 0 {
-        if encoding.eq_ignore_ascii_case("br") {
-            let mut out = Vec::new();
-            let mut dec = brotli::Decompressor::new(payload, 4096);
-            if dec.read_to_end(&mut out).is_err() {
-                return Some(ConnectFramePeek::EndStream { error_code: None });
-            }
-            out
+        let decoded = if encoding.eq_ignore_ascii_case("br") {
+            read_capped(brotli::Decompressor::new(payload, 4096))
         } else {
-            let mut out = Vec::new();
-            let mut dec = GzDecoder::new(payload);
-            if dec.read_to_end(&mut out).is_err() {
-                return Some(ConnectFramePeek::EndStream { error_code: None });
-            }
-            out
+            read_capped(GzDecoder::new(payload))
+        };
+        match decoded {
+            Some(out) => out,
+            None => return Some(ConnectFramePeek::EndStream { error_code: None }),
         }
     } else {
         payload.to_vec()
@@ -353,6 +346,21 @@ pub fn peek_connect_frame(buf: &[u8], encoding: &str) -> Option<ConnectFramePeek
                 .map(str::to_string)
         });
     Some(ConnectFramePeek::EndStream { error_code })
+}
+
+/// Largest decompressed end-of-stream payload `peek_connect_frame` reads (an error JSON is a few
+/// hundred bytes; a compression bomb must not inflate into memory).
+pub const CONNECT_END_STREAM_MAX_DECODED: u64 = 1024 * 1024;
+
+/// Decompress at most `CONNECT_END_STREAM_MAX_DECODED` bytes; `None` on a decode error or when the
+/// payload inflates past the cap (the frame is then an end-of-stream with no readable code).
+fn read_capped(reader: impl Read) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    reader
+        .take(CONNECT_END_STREAM_MAX_DECODED + 1)
+        .read_to_end(&mut out)
+        .ok()?;
+    (out.len() as u64 <= CONNECT_END_STREAM_MAX_DECODED).then_some(out)
 }
 
 pub fn classify_cursor_failure(status: u16, end_stream_code: Option<&str>) -> Option<&'static str> {
@@ -439,16 +447,14 @@ pub fn resolve_cursor_bin() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("cursor-agent"))
 }
 
-pub fn build_cursor_run_env(port: u16) -> HashMap<String, String> {
-    let mut env: HashMap<String, String> = std::env::vars().collect();
-    // Must be `localhost` so cursor-agent routes agent streams to our local proxy.
-    env.insert(
-        "CURSOR_API_ENDPOINT".to_string(),
-        format!("http://localhost:{port}"),
-    );
-    env.remove("TEAMCLAUDE_PROVIDER");
-    env.remove("TEAMCLAUDE_CONFIG");
-    env
+/// `cursor run` env: the user's own (raw OS strings, so a non-UTF-8 variable never panics),
+/// backend pointed at the proxy. The host must be `localhost` — with an IP, cursor-agent sends
+/// inference straight to Cursor.
+pub fn build_cursor_run_env(port: u16) -> HashMap<OsString, OsString> {
+    child_env_os(
+        &[("CURSOR_API_ENDPOINT", format!("http://localhost:{port}"))],
+        &["TEAMCLAUDE_PROVIDER", "TEAMCLAUDE_CONFIG"],
+    )
 }
 
 // ── Cursor OpenAI-compatible surface & isolated lane helpers ─────────────
@@ -480,45 +486,233 @@ pub fn is_cursor_openai_path(path: &str) -> bool {
         || pathname.starts_with(&format!("{CURSOR_OPENAI_PREFIX}/"))
 }
 
+/// An unsigned session-JWT look-alike for the lane's children: the proxy swaps every bearer for the account's.
 pub fn lane_session_token() -> String {
-    let sec = now_ms() / 1000;
+    lane_session_token_at(now_ms())
+}
+
+/// `lane_session_token` for a given clock (epoch ms).
+pub fn lane_session_token_at(now: i64) -> String {
+    #[derive(Serialize)]
+    struct Claims<'a> {
+        sub: &'a str,
+        #[serde(rename = "type")]
+        kind: &'a str,
+        time: String,
+        exp: i64,
+    }
+    let sec = now.div_euclid(1000);
     let h = URL_SAFE_NO_PAD.encode(r#"{"alg":"none","typ":"JWT"}"#);
-    let p = URL_SAFE_NO_PAD.encode(
-        json!({
-            "sub": "teamcursor|lane",
-            "type": "session",
-            "time": sec.to_string(),
-            "exp": sec + 365 * 24 * 3600
-        })
-        .to_string(),
-    );
+    let claims = Claims {
+        sub: "teamcursor|lane",
+        kind: "session",
+        time: sec.to_string(),
+        exp: sec + 365 * 24 * 3600,
+    };
+    let p = URL_SAFE_NO_PAD.encode(serde_json::to_string(&claims).unwrap_or_default());
     format!("{h}.{p}.lane")
 }
 
-/// Write isolated lane permissions (`deny Read(**) Write(**)` + preToolUse `exit 2`) before each run.
+/// The lane's API-key exchange (cursor-agent trades `CURSOR_API_KEY` for a session token here).
+pub const CURSOR_LANE_EXCHANGE_PATH: &str = "/auth/exchange_user_api_key";
+
+/// cursor-agent's hidden switches: no language server (an `npx typescript-language-server` per run,
+/// 5–50 s), no indexing, no self-update, no workspace rules.
+pub const CURSOR_LANE_FLAGS: &[&str] = &[
+    "--disable-codebase-ref",
+    "--disable-indexing",
+    "--disable-auto-update",
+    "--disable-project-configs",
+];
+
+/// Lane chats and transcripts (they hold the prompts) are dropped after this long.
+pub const CURSOR_LANE_CHAT_KEEP_MS: i64 = 60 * 60 * 1000;
+
+/// The lane's own home and workspace (see `prepare_cursor_lane_home`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CursorLaneHome {
+    pub home: PathBuf,
+    pub workspace: PathBuf,
+}
+
+/// The lane's own home: cursor-agent's settings, chats and caches live here, never in the user's
+/// `~/.cursor`, so the user's hooks, MCP servers and plugins stay out and the user's local login is
+/// not needed. Called before every run (the folder may have been deleted while the proxy was idle).
+pub fn prepare_cursor_lane_home(dir: &Path) -> Result<CursorLaneHome> {
+    let home = dir.join("home");
+    let workspace = dir.join("workspace");
+    // Owner-only (0700): chats and transcripts under it hold the prompts.
+    for path in [
+        dir.to_path_buf(),
+        home.clone(),
+        workspace.clone(),
+        home.join(".config"),
+        home.join(".cache"),
+        home.join(".local").join("share"),
+        home.join(".local").join("state"),
+    ] {
+        teamproxy_platform::create_private_dir_all(&path)?;
+    }
+    let readme = dir.join("README.txt");
+    if !readme.exists() {
+        teamproxy_platform::write_atomic_file(
+            &readme,
+            b"teambuild OpenAI lane: cursor-agent home for /v1 (and /openai/v1) requests. Safe to delete while the proxy is idle (the next request rebuilds it).\n",
+            false,
+        )?;
+    }
+    Ok(CursorLaneHome { home, workspace })
+}
+
+fn write_if_changed(path: &Path, text: &str) -> Result<()> {
+    if fs::read_to_string(path).ok().as_deref() == Some(text) {
+        return Ok(());
+    }
+    teamproxy_platform::write_atomic_file(path, text.as_bytes(), true)
+}
+
+/// Keep the lane's tool fence in place before every run (cursor-agent keeps what it finds there):
+/// - `$XDG_CONFIG_HOME/cursor/cli-config.json` (= `CURSOR_CONFIG_DIR`): the lane permissions (no
+///   reads, no writes, empty allowlist), `approvalMode: allowlist`, `autoAcceptWebSearch: false`, and
+///   `useHttp1ForAgent: false` so the agent stream stays on h2 (streamed, not buffered); other keys
+///   cursor-agent wrote there are kept.
+/// - `~/.cursor/hooks.json`: a preToolUse hook that blocks every local tool (exit 2, fail closed).
 pub fn enforce_cursor_lane_config(lane_home: &Path) -> Result<()> {
-    let cursor_dir = lane_home.join(".cursor");
-    fs::create_dir_all(&cursor_dir)?;
-    let cli_cfg = json!({
-        "permissions": { "allow": [], "deny": ["Read(**)", "Write(**)"] },
-        "approvalMode": "allowlist",
-        "autoAcceptWebSearch": false
-    });
+    let config_dir = lane_home.join(".config").join("cursor");
+    let config_path = config_dir.join("cli-config.json");
+    let mut config = match fs::read_to_string(&config_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+    {
+        Some(Value::Object(existing)) => existing,
+        _ => serde_json::Map::new(),
+    };
+    config.entry("version").or_insert(json!(1));
+    config.insert(
+        "permissions".to_string(),
+        json!({ "allow": [], "deny": ["Read(**)", "Write(**)"] }),
+    );
+    config.insert("approvalMode".to_string(), json!("allowlist"));
+    config.insert("autoAcceptWebSearch".to_string(), json!(false));
+    config.insert("useHttp1ForAgent".to_string(), json!(false));
+    teamproxy_platform::create_private_dir_all(&config_dir)?;
+    write_if_changed(
+        &config_path,
+        &format!("{}\n", serde_json::to_string_pretty(&Value::Object(config))?),
+    )?;
     let hooks = json!({
         "version": 1,
         "hooks": { "preToolUse": [{ "command": "exit 2", "failClosed": true }] }
     });
-    teamproxy_platform::write_atomic_file(
-        &cursor_dir.join("cli-config.json"),
-        serde_json::to_string_pretty(&cli_cfg)?.as_bytes(),
-        true,
-    )?;
-    teamproxy_platform::write_atomic_file(
+    let cursor_dir = lane_home.join(".cursor");
+    teamproxy_platform::create_private_dir_all(&cursor_dir)?;
+    write_if_changed(
         &cursor_dir.join("hooks.json"),
-        serde_json::to_string_pretty(&hooks)?.as_bytes(),
-        true,
-    )?;
-    Ok(())
+        &format!("{}\n", serde_json::to_string_pretty(&hooks)?),
+    )
+}
+
+/// Drop the lane's chats and transcripts older than `keep_ms`. cursor-agent keeps one of each per
+/// run (they hold the prompts): `$XDG_CONFIG_HOME/cursor/chats/<workspace hash>/<chat>` and
+/// `~/.cursor/projects/<workspace>/agent-transcripts/<chat>`.
+pub fn prune_cursor_lane_chats(home: &Path, now: i64, keep_ms: i64) {
+    fn children(dir: &Path) -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .map(|rd| rd.filter_map(|e| e.ok().map(|e| e.path())).collect())
+            .unwrap_or_default()
+    }
+    let mut runs: Vec<PathBuf> = children(&home.join(".config").join("cursor").join("chats"))
+        .iter()
+        .flat_map(|d| children(d))
+        .collect();
+    runs.extend(
+        children(&home.join(".cursor").join("projects"))
+            .iter()
+            .flat_map(|p| children(&p.join("agent-transcripts"))),
+    );
+    for path in runs {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue; // raced with another run
+        };
+        let modified_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(now);
+        if now - modified_ms > keep_ms {
+            let _ = if meta.is_dir() {
+                fs::remove_dir_all(&path)
+            } else {
+                fs::remove_file(&path)
+            };
+        }
+    }
+}
+
+/// Parent variables a lane child keeps (case-insensitive; `LC_*` by prefix); everything else is
+/// dropped. cursor-agent reads 100+ `CURSOR_*` / `AGENT_CLI_*` switches and `CURSOR_CONFIG_DIR` /
+/// `CURSOR_DATA_DIR` win over HOME and XDG, so inherited they would move the lane's fence elsewhere.
+/// No `*_proxy`: the lane only needs the localhost endpoint, and cursor-agent sends it through an
+/// HTTP(S)_PROXY even when NO_PROXY lists localhost.
+pub const CURSOR_LANE_ENV_KEEP: &[&str] = &[
+    "path", "tmpdir", "tmp", "temp", "lang", "language", "tz", "user", "logname", "shell",
+    "node_extra_ca_certs", "ssl_cert_file", "ssl_cert_dir", "systemroot", "systemdrive", "windir",
+    "comspec", "pathext", "programdata", "programfiles", "programfiles(x86)", "programw6432",
+    "number_of_processors", "processor_architecture", "os", "username", "computername",
+];
+
+/// A lane child's whole environment: the whitelisted parent variables (raw OS strings; a key that
+/// is not UTF-8 matches nothing and is dropped) plus the lane's own home, endpoint and per-process
+/// API key. `AGENT_CLI_CREDENTIAL_STORE=memory` keeps the exchanged lane token off the OS keychain
+/// (on macOS the default store blocks 30 s on a "Keychain Not Found" dialog in the lane home).
+pub fn cursor_lane_env<I>(
+    parent: I,
+    port: u16,
+    home: &Path,
+    api_key: &str,
+    windows: bool,
+) -> Vec<(OsString, OsString)>
+where
+    I: IntoIterator<Item = (OsString, OsString)>,
+{
+    let mut child: Vec<(OsString, OsString)> = parent
+        .into_iter()
+        .filter(|(key, _)| {
+            key.to_str().is_some_and(|k| {
+                let lower = k.to_ascii_lowercase();
+                CURSOR_LANE_ENV_KEEP.contains(&lower.as_str()) || lower.starts_with("lc_")
+            })
+        })
+        .collect();
+    let path = |p: PathBuf| p.into_os_string();
+    let mut set = vec![
+        ("HOME", path(home.to_path_buf())),
+        ("XDG_CONFIG_HOME", path(home.join(".config"))),
+        ("XDG_CACHE_HOME", path(home.join(".cache"))),
+        ("XDG_DATA_HOME", path(home.join(".local").join("share"))),
+        ("XDG_STATE_HOME", path(home.join(".local").join("state"))),
+        ("CURSOR_CONFIG_DIR", path(home.join(".config").join("cursor"))),
+        ("CURSOR_DATA_DIR", path(home.join(".cursor"))),
+        (
+            "CURSOR_API_ENDPOINT",
+            OsString::from(format!("http://localhost:{port}{CURSOR_LANE_PREFIX}")),
+        ),
+        ("CURSOR_API_KEY", OsString::from(api_key)),
+        ("AGENT_CLI_CREDENTIAL_STORE", OsString::from("memory")),
+        ("DIRENV_DISABLE", OsString::from("1")),
+        ("NO_COLOR", OsString::from("1")),
+    ];
+    if windows {
+        set.push(("USERPROFILE", path(home.to_path_buf())));
+        set.push(("APPDATA", path(home.join("AppData").join("Roaming"))));
+        set.push(("LOCALAPPDATA", path(home.join("AppData").join("Local"))));
+    }
+    for (key, value) in set {
+        child.retain(|(k, _)| k.as_os_str() != key);
+        child.push((OsString::from(key), value));
+    }
+    child
 }
 
 #[cfg(test)]
@@ -553,5 +747,128 @@ mod tests {
             strip_cursor_lane("/teamcursor-lane/agent.v1.AgentService/Run"),
             ("/agent.v1.AgentService/Run".to_string(), true)
         );
+    }
+
+    fn end_frame(flags: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = vec![flags];
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn cursor_peek_connect_frame_caps_decompression_and_length() {
+        use flate2::write::GzEncoder;
+        use std::io::Write;
+        // A gzip bomb: 4 MiB of zeros inflates past the 1 MiB cap → no code read, no 4 MiB buffer.
+        let mut enc = GzEncoder::new(Vec::new(), flate2::Compression::best());
+        enc.write_all(&vec![0u8; 4 * 1024 * 1024]).unwrap();
+        let bomb = enc.finish().unwrap();
+        assert!(bomb.len() < 64 * 1024);
+        assert_eq!(
+            peek_connect_frame(&end_frame(0x03, &bomb), "gzip"),
+            Some(ConnectFramePeek::EndStream { error_code: None })
+        );
+        // Just under the cap still decodes (a JSON error padded with spaces).
+        let mut padded = br#"{"error":{"code":"unauthenticated"}}"#.to_vec();
+        padded.resize(CONNECT_END_STREAM_MAX_DECODED as usize, b' ');
+        let mut enc = GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(&padded).unwrap();
+        assert_eq!(
+            peek_connect_frame(&end_frame(0x03, &enc.finish().unwrap()), "gzip"),
+            Some(ConnectFramePeek::EndStream {
+                error_code: Some("unauthenticated".to_string())
+            })
+        );
+        // A u32::MAX length is just "incomplete", never an overflow or a slice panic.
+        assert_eq!(peek_connect_frame(&[0x02, 0xff, 0xff, 0xff, 0xff, 1], "gzip"), None);
+    }
+
+    #[test]
+    fn cursor_parse_usage_reads_connect_json_string_numbers() {
+        let usage = json!({
+            "planUsage": { "totalSpend": "1500", "limit": "2000", "autoPercentUsed": "12.5" },
+            "billingCycleEnd": "1794850584000"
+        });
+        let u = parse_cursor_usage(&usage, None);
+        assert_eq!(u.spend, Some(1500.0));
+        assert_eq!(u.limit, Some(2000.0));
+        assert_eq!(u.auto_percent_used, Some(12.5));
+        assert_eq!(u.cycle_end, Some(1_794_850_584_000));
+        assert_eq!(u.utilization, Some(0.75));
+        let plan = json!({ "planInfo": { "billingCycleEnd": "1794850584001", "planName": "Pro" } });
+        let u = parse_cursor_usage(&json!({ "billingCycleEnd": "soon" }), Some(&plan));
+        assert_eq!(u.cycle_end, Some(1_794_850_584_001));
+        assert_eq!(u.plan_name.as_deref(), Some("Pro"));
+    }
+
+    #[test]
+    fn cursor_credentials_accept_float_exp() {
+        let payload = URL_SAFE_NO_PAD.encode(r#"{"sub":"u1","exp":1794850584.5}"#);
+        let creds = cursor_credentials(&format!("h.{payload}.s"), None).unwrap();
+        assert_eq!(creds.expires_at, Some(1_794_850_584_500));
+        assert_eq!(creds.account_uuid.as_deref(), Some("u1"));
+    }
+
+    #[test]
+    fn cursor_lane_config_lands_in_cursor_config_dir_and_keeps_other_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let lane = prepare_cursor_lane_home(dir.path()).unwrap();
+        assert!(lane.workspace.is_dir());
+        assert!(lane.home.join(".local").join("state").is_dir());
+        assert!(dir.path().join("README.txt").is_file());
+        let cfg_path = lane.home.join(".config").join("cursor").join("cli-config.json");
+        fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+        fs::write(
+            &cfg_path,
+            r#"{"version":3,"model":"x","useHttp1ForAgent":true,"permissions":{"allow":["Shell(**)"]}}"#,
+        )
+        .unwrap();
+        enforce_cursor_lane_config(&lane.home).unwrap();
+        let cfg: Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(cfg["version"], 3);
+        assert_eq!(cfg["model"], "x");
+        assert_eq!(cfg["useHttp1ForAgent"], false);
+        assert_eq!(cfg["approvalMode"], "allowlist");
+        assert_eq!(cfg["autoAcceptWebSearch"], false);
+        assert_eq!(
+            cfg["permissions"],
+            json!({ "allow": [], "deny": ["Read(**)", "Write(**)"] })
+        );
+        let hooks: Value = serde_json::from_str(
+            &fs::read_to_string(lane.home.join(".cursor").join("hooks.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(hooks["hooks"]["preToolUse"][0]["command"], "exit 2");
+        assert_eq!(hooks["hooks"]["preToolUse"][0]["failClosed"], true);
+        // Not the old (ignored) location.
+        assert!(!lane.home.join(".cursor").join("cli-config.json").exists());
+    }
+
+    #[test]
+    fn cursor_lane_prune_drops_old_chats_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let chat = home.join(".config/cursor/chats/hash1/chat-a");
+        let transcript = home.join(".cursor/projects/ws/agent-transcripts/t1.jsonl");
+        fs::create_dir_all(&chat).unwrap();
+        fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        fs::write(&transcript, "x").unwrap();
+        let now = now_ms();
+        prune_cursor_lane_chats(home, now, CURSOR_LANE_CHAT_KEEP_MS);
+        assert!(chat.exists() && transcript.exists());
+        prune_cursor_lane_chats(home, now + 2 * CURSOR_LANE_CHAT_KEEP_MS, CURSOR_LANE_CHAT_KEEP_MS);
+        assert!(!chat.exists() && !transcript.exists());
+        assert!(home.join(".config/cursor/chats/hash1").exists());
+    }
+
+    #[test]
+    fn cursor_run_env_is_os_string_safe() {
+        let env = build_cursor_run_env(3460);
+        assert_eq!(
+            env.get(&OsString::from("CURSOR_API_ENDPOINT")),
+            Some(&OsString::from("http://localhost:3460"))
+        );
+        assert!(!env.contains_key(&OsString::from("TEAMCLAUDE_CONFIG")));
     }
 }

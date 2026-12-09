@@ -340,6 +340,13 @@ pub fn send_sighup(pid: u32) -> Result<bool> {
     Ok(status.success())
 }
 
+pub fn create_private_dir_all(path: &Path) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
 pub fn write_atomic_file(path: &Path, content: &[u8], secret_mode: bool) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;

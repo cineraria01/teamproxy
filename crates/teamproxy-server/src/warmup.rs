@@ -1,20 +1,25 @@
 //! Active warmup probe templates (2-slot: window/plain), Fable model swap,
-//! periodic quota polling across all 5 pools, OAuth token refresh sweep, and `.quota.json` persistence.
+//! periodic quota polling across all pools, OAuth token refresh sweep, and `.quota.json` persistence.
 
-use futures_util::future::join_all;
+use futures_util::future::{BoxFuture, FutureExt, Shared};
+use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use teamproxy_core::account_manager::{AccountManager, ANTHROPIC_MODEL_NOT_FOUND_TTL_MS};
+use teamproxy_core::account_manager::{
+    AccountManager, AcquiredAccount, QuotaSnapshot, QuotaState, ANTHROPIC_MODEL_NOT_FOUND_TTL_MS,
+};
 use teamproxy_core::byok::CLAUDE_CODE_SYSTEM_MARKER;
 use teamproxy_core::config::{get_quota_cache_path, now_ms, PoolKind, TeamProxyConfig};
 use teamproxy_core::providers::agy::fetch_agy_quota_summary;
 use teamproxy_core::providers::anthropic::{
-    fetch_anthropic_usage, is_anthropic_model_not_found, AnthropicUsageOutcome,
-    DEFAULT_MODEL_WEEKLY_PROBE_MODEL,
+    fetch_anthropic_usage, is_anthropic_model_not_found, parse_anthropic_usage_headers,
+    resolve_anthropic_usage_url, AnthropicUsageOutcome, DEFAULT_MODEL_WEEKLY_PROBE_MODEL,
 };
 use teamproxy_core::providers::codex::{fetch_codex_usage, CodexUsagePollResult};
 use teamproxy_core::providers::cursor::fetch_cursor_usage;
@@ -24,6 +29,19 @@ use teamproxy_core::providers::gateway::{
 use teamproxy_core::providers::grok::fetch_grok_user;
 use teamproxy_core::tls::build_http_client;
 use tokio::sync::watch;
+
+/// How many accounts one quota pass measures at once.
+const POLL_CONCURRENCY: usize = 8;
+/// A warmup probe (`max_tokens: 1`) is bounded like the original (`WARMUP_PROBE_TIMEOUT_MS`).
+const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+/// The usage report is asked at most once a minute per account unless forced (R / reload).
+const ANTHROPIC_USAGE_MIN_INTERVAL_MS: i64 = 60_000;
+/// Same "expiring soon" window as `isTokenExpiringSoon` — background work never refreshes a token.
+const TOKEN_EXPIRY_SKEW_MS: i64 = 5 * 60 * 1000;
+/// 403 from the usage report is deterministic: wait an hour (plus jitter).
+const ANTHROPIC_USAGE_FORBIDDEN_BACKOFF_MS: i64 = 3_600_000;
+/// Machines sharing tokens must not retry the usage report in lockstep.
+const ANTHROPIC_USAGE_JITTER_MS: i64 = 60_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -38,16 +56,27 @@ pub struct ProbeTemplate {
     pub provisional: bool,
 }
 
-#[derive(Debug, Default)]
+type QuotaReload = Shared<BoxFuture<'static, Value>>;
+
+#[derive(Default)]
 struct WarmupInner {
     window_template: Option<ProbeTemplate>,
     plain_template: Option<ProbeTemplate>,
     anthropic_usage_backoff: HashMap<u64, i64>,
-    anthropic_usage_disabled_creds: HashSet<String>,
+    /// Account → fingerprint of the credential that lacks `user:profile` (never the credential itself).
+    anthropic_usage_scopeless: HashMap<u64, u64>,
+    anthropic_usage_checked_at: HashMap<u64, i64>,
+    anthropic_usage_inflight: HashSet<u64>,
     latest_agy_ua: Option<String>,
     latest_grok_ver: Option<String>,
     agy_refreshing: HashSet<u64>,
     agy_pending_exhausted: HashMap<u64, HashSet<String>>,
+    /// Codex/Cursor active fast lane: single-flight set and attempt pacing per account.
+    usage_refreshing: HashSet<u64>,
+    usage_attempt_at: HashMap<u64, i64>,
+    /// The running forced quota pass (R / reload) that a later caller joins.
+    quota_reload: Option<(u64, QuotaReload)>,
+    quota_reload_seq: u64,
 }
 
 struct AgyRefreshGuard {
@@ -73,6 +102,116 @@ impl Drop for AgyRefreshGuard {
     }
 }
 
+/// Removes an account from a per-account single-flight set when the work ends (or is dropped).
+struct InflightGuard {
+    inner: Arc<Mutex<WarmupInner>>,
+    account_id: u64,
+    pick: fn(&mut WarmupInner) -> &mut HashSet<u64>,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut inner) = self.inner.lock() {
+            (self.pick)(&mut inner).remove(&self.account_id);
+        }
+    }
+}
+
+/// Coalescing `.quota.json` writer: serialization and the file write run on the blocking pool,
+/// one at a time, and a snapshot superseded by a newer one before it got its turn is skipped.
+#[derive(Default)]
+struct SnapshotWriter {
+    latest: AtomicU64,
+    write_lock: Mutex<()>,
+}
+
+struct SnapshotJob {
+    writer: Arc<SnapshotWriter>,
+    seq: u64,
+    path: PathBuf,
+    snap: QuotaSnapshot,
+}
+
+impl SnapshotJob {
+    fn write(self) {
+        let _turn = self.writer.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.writer.latest.load(Ordering::SeqCst) != self.seq {
+            return;
+        }
+        if let Ok(mut text) = serde_json::to_string_pretty(&self.snap) {
+            text.push('\n');
+            let _ = teamproxy_platform::write_atomic_file(&self.path, text.as_bytes(), true);
+        }
+    }
+}
+
+/// The parts of an account's live state that `AcquiredAccount` does not carry (read from one
+/// `get_status` per pass, so a whole fleet costs one lock).
+#[derive(Debug, Clone, Default)]
+struct AccountView {
+    status: String,
+    error_reason: Option<String>,
+    inflight: u64,
+    updated_at: Option<i64>,
+}
+
+impl AccountView {
+    fn is_error(&self) -> bool {
+        self.status == "error"
+    }
+
+    fn subscription_disabled(&self) -> bool {
+        self.is_error() && self.error_reason.as_deref() == Some("subscription-disabled")
+    }
+}
+
+struct AccountViews {
+    by_name: HashMap<String, AccountView>,
+}
+
+impl AccountViews {
+    fn get(&self, name: &str) -> AccountView {
+        self.by_name.get(name).cloned().unwrap_or_default()
+    }
+}
+
+fn credential_fingerprint(credential: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    credential.hash(&mut h);
+    h.finish()
+}
+
+fn token_expiring_soon(expires_at: Option<i64>, now: i64) -> bool {
+    expires_at.is_some_and(|at| now + TOKEN_EXPIRY_SKEW_MS >= at)
+}
+
+fn jitter_ms() -> i64 {
+    rand::random_range(0..ANTHROPIC_USAGE_JITTER_MS)
+}
+
+/// The probe body (`buildProbeBody`): one `ping`, `max_tokens: 1`; the Claude Code system line
+/// when asked (an OAuth model swap) or when the template already carried it, else the
+/// template's own system, else none.
+fn build_probe_body(template: &ProbeTemplate, model: &str, claude_code_line: bool) -> Value {
+    let starts_with_marker =
+        |v: Option<&Value>| v.and_then(Value::as_str).is_some_and(|s| s.starts_with(CLAUDE_CODE_SYSTEM_MARKER));
+    let template_has_marker = match template.system.as_ref() {
+        Some(Value::Array(blocks)) => blocks.iter().any(|b| starts_with_marker(b.get("text"))),
+        other => starts_with_marker(other),
+    };
+    let mut body = json!({
+        "model": model,
+        "max_tokens": 1,
+        "messages": [{ "role": "user", "content": "ping" }],
+    });
+    if claude_code_line || template_has_marker {
+        body["system"] = json!(CLAUDE_CODE_SYSTEM_MARKER);
+    } else if let Some(sys) = template.system.as_ref().filter(|s| !s.is_null()) {
+        body["system"] = sys.clone();
+    }
+    body
+}
+
 #[derive(Clone)]
 pub struct WarmupController {
     am: AccountManager,
@@ -80,13 +219,18 @@ pub struct WarmupController {
     provider: PoolKind,
     upstream: String,
     active_warmup: bool,
+    /// Resolved usage-report URL (`None` = off: warmup off, disabled, or a custom upstream).
     anthropic_usage_url: Option<String>,
     openrouter_key_url: Option<String>,
     model_weekly_probe_model: Option<String>,
     codex_auth_failure_threshold: usize,
     warmup_interval_ms: u64,
     agy_usage_active_ms: u64,
+    codex_usage_active_ms: u64,
+    cursor_usage_active_ms: u64,
+    grok_fallback_version: Option<String>,
     inner: Arc<Mutex<WarmupInner>>,
+    snapshots: Arc<SnapshotWriter>,
 }
 
 impl WarmupController {
@@ -98,19 +242,40 @@ impl WarmupController {
             Some(Value::String(s)) => Some(s.clone()),
             _ => Some(DEFAULT_MODEL_WEEKLY_PROBE_MODEL.to_string()),
         };
+        let upstream = config.effective_upstream();
+        let active_warmup = config.active_warmup.unwrap_or(provider == PoolKind::Anthropic);
+        // `anthropicUsageUrl` (string) wins; the original's `oauthUsageUrl` (string or `false`)
+        // is honoured from the lossless extras.
+        let usage_setting = config
+            .anthropic_usage_url
+            .clone()
+            .map(Value::String)
+            .or_else(|| config.extra.get("oauthUsageUrl").cloned());
+        let anthropic_usage_url = (provider == PoolKind::Anthropic && active_warmup)
+            .then(|| resolve_anthropic_usage_url(usage_setting.as_ref(), &upstream))
+            .flatten();
         Self {
             am,
             config_path,
             provider,
-            upstream: config.effective_upstream(),
-            active_warmup: config.active_warmup.unwrap_or(provider == PoolKind::Anthropic),
-            anthropic_usage_url: config.anthropic_usage_url.clone(),
+            upstream,
+            active_warmup,
+            anthropic_usage_url,
             openrouter_key_url: config.openrouter_key_url.clone(),
             model_weekly_probe_model,
             codex_auth_failure_threshold: config.codex_auth_failure_threshold.unwrap_or(3),
             warmup_interval_ms: config.warmup_interval_ms.unwrap_or(300_000),
             agy_usage_active_ms: config.agy_usage_active_ms.unwrap_or(120_000),
+            codex_usage_active_ms: config.codex_usage_active_ms.unwrap_or(60_000),
+            cursor_usage_active_ms: config.cursor_usage_active_ms.unwrap_or(120_000),
+            grok_fallback_version: config
+                .grok_client_version
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
             inner: Arc::new(Mutex::new(WarmupInner::default())),
+            snapshots: Arc::new(SnapshotWriter::default()),
         }
     }
 
@@ -208,26 +373,102 @@ impl WarmupController {
         }
     }
 
+    fn prepare_snapshot(&self) -> Option<SnapshotJob> {
+        let cfg_path = self.config_path.as_ref()?;
+        let snap = self.am.export_quota_snapshot(self.export_probe_template());
+        let seq = self.snapshots.latest.fetch_add(1, Ordering::SeqCst) + 1;
+        Some(SnapshotJob {
+            writer: self.snapshots.clone(),
+            seq,
+            path: get_quota_cache_path(cfg_path),
+            snap,
+        })
+    }
+
+    /// Persist `.quota.json` without blocking the caller: the state is captured now, while
+    /// serialization and the atomic write run on the blocking pool (newest snapshot wins).
     pub fn save_quota_snapshot_now(&self) {
-        let Some(ref cfg_path) = self.config_path else {
+        let Some(job) = self.prepare_snapshot() else {
             return;
         };
-        let snap = self.am.export_quota_snapshot(self.export_probe_template());
-        let path = get_quota_cache_path(cfg_path);
-        if let Ok(mut text) = serde_json::to_string_pretty(&snap) {
-            text.push('\n');
-            let _ = teamproxy_platform::write_atomic_file(&path, text.as_bytes(), true);
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                handle.spawn_blocking(move || job.write());
+            }
+            Err(_) => job.write(),
         }
+    }
+
+    /// Persist `.quota.json` and wait until it is on disk (shutdown path).
+    pub async fn flush_quota_snapshot(&self) {
+        if let Some(job) = self.prepare_snapshot() {
+            let _ = tokio::task::spawn_blocking(move || job.write()).await;
+        }
+    }
+
+    fn account_views(&self) -> AccountViews {
+        let status = self.am.get_status(true);
+        let mut by_name = HashMap::new();
+        for a in status
+            .get("accounts")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let Some(name) = a.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            by_name.insert(
+                name.to_string(),
+                AccountView {
+                    status: a
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    error_reason: a
+                        .get("errorReason")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    inflight: a.get("inflight").and_then(Value::as_u64).unwrap_or(0),
+                    updated_at: a
+                        .get("quota")
+                        .and_then(|q| q.get("updatedAt"))
+                        .and_then(Value::as_i64),
+                },
+            );
+        }
+        AccountViews { by_name }
+    }
+
+    fn account_by_id(&self, account_id: u64) -> Option<AcquiredAccount> {
+        self.am
+            .list_all_accounts()
+            .into_iter()
+            .find(|a| a.id == account_id)
     }
 
     /// Refresh the OAuth token if due, then return the account's live credential (the snapshot taken before may be stale).
     async fn fresh_credential(&self, account_id: u64, snapshot: &str) -> String {
         let _ = self.am.ensure_token_fresh(account_id, false).await;
-        self.am
-            .list_all_accounts()
-            .into_iter()
-            .find(|a| a.id == account_id)
+        self.account_by_id(account_id)
             .map_or_else(|| snapshot.to_string(), |a| a.credential)
+    }
+
+    fn inflight_guard(
+        &self,
+        account_id: u64,
+        pick: fn(&mut WarmupInner) -> &mut HashSet<u64>,
+    ) -> Option<InflightGuard> {
+        let mut inner = self.inner.lock().unwrap();
+        if !pick(&mut inner).insert(account_id) {
+            return None;
+        }
+        Some(InflightGuard {
+            inner: self.inner.clone(),
+            account_id,
+            pick,
+        })
     }
 
     /// Background single-flight AGY quota refresh. If a refresh is already running for `account_id`,
@@ -263,15 +504,7 @@ impl WarmupController {
         let controller = self.clone();
         tokio::spawn(async move {
             let mut current_exhausted = exhausted_group;
-            loop {
-                let acct = controller
-                    .am
-                    .list_all_accounts()
-                    .into_iter()
-                    .find(|a| a.id == account_id);
-                let Some(acct) = acct else {
-                    break;
-                };
+            while let Some(acct) = controller.account_by_id(account_id) {
                 let token = controller.fresh_credential(acct.id, &acct.credential).await;
                 let ua = controller.latest_agy_user_agent();
                 if let Ok(groups) = fetch_agy_quota_summary(
@@ -339,191 +572,343 @@ impl WarmupController {
         }
     }
 
-    /// Force-refresh quota across every eligible account (invoked by `POST /teamclaude/reload` / `/teamproxy/reload`).
-    pub async fn refresh_quota_all(&self) -> Value {
-        let targets = self.am.list_all_accounts();
-        let mut measured = 0usize;
-        let mut unmeasured: Vec<Value> = Vec::new();
+    /// Active fast lane shared by Codex and Cursor: after a completed request, re-measure the
+    /// serving account in the background once its authoritative usage stamp is older than
+    /// `active_ms`. Single-flight per account; a failed attempt still paces the next one.
+    fn maybe_refresh_usage(
+        &self,
+        account_id: u64,
+        active_ms: u64,
+        measured_at: fn(&QuotaState) -> Option<i64>,
+    ) {
+        if active_ms == 0 {
+            return;
+        }
+        let active_ms = active_ms.min(i64::MAX as u64) as i64;
+        let now = now_ms();
+        {
+            let inner = self.inner.lock().unwrap();
+            if inner.usage_refreshing.contains(&account_id)
+                || inner
+                    .usage_attempt_at
+                    .get(&account_id)
+                    .is_some_and(|&at| now.saturating_sub(at) < active_ms)
+            {
+                return;
+            }
+        }
+        let Some(acct) = self.account_by_id(account_id) else {
+            return;
+        };
+        if self
+            .am
+            .account_quota(account_id)
+            .and_then(|q| measured_at(&q))
+            .is_some_and(|at| now.saturating_sub(at) < active_ms)
+        {
+            return;
+        }
+        let Some(guard) = self.inflight_guard(account_id, |i| &mut i.usage_refreshing) else {
+            return;
+        };
+        self.inner
+            .lock()
+            .unwrap()
+            .usage_attempt_at
+            .insert(account_id, now);
+        let controller = self.clone();
+        tokio::spawn(async move {
+            let _guard = guard;
+            let measured = match controller.provider {
+                PoolKind::Codex => controller.refresh_codex_account(&acct).await.is_ok(),
+                PoolKind::Cursor => controller.refresh_cursor_account(&acct).await.is_ok(),
+                _ => false,
+            };
+            if measured {
+                controller.save_quota_snapshot_now();
+            }
+        });
+    }
 
-        match self.provider {
-            PoolKind::Codex => {
-                for acct in &targets {
-                    let latest_token = self.fresh_credential(acct.id, &acct.credential).await;
-                    match fetch_codex_usage(
-                        &latest_token,
-                        acct.account_id.as_deref(),
-                        &self.upstream,
-                    )
-                    .await
-                    {
-                        CodexUsagePollResult::Ok(payload) => {
-                            self.am.update_codex_usage(acct.id, &payload);
-                            self.am.mark_account_success(acct.id);
-                            measured += 1;
-                        }
-                        CodexUsagePollResult::AuthError(code) => {
-                            if self.am.record_codex_usage_auth_failure(
-                                acct.id,
-                                self.codex_auth_failure_threshold,
-                                self.warmup_interval_ms as i64,
-                            ) {
-                                let _ = self.am.ensure_token_fresh(acct.id, true).await;
-                                let refreshed = self
-                                    .am
-                                    .list_all_accounts()
-                                    .into_iter()
-                                    .find(|a| a.id == acct.id)
-                                    .map(|a| a.credential)
-                                    .unwrap_or(latest_token);
-                                if let CodexUsagePollResult::AuthError(_) = fetch_codex_usage(
-                                    &refreshed,
-                                    acct.account_id.as_deref(),
-                                    &self.upstream,
-                                )
-                                .await
-                                {
-                                    self.am
-                                        .park_from_codex_usage_watchdog(acct.id, "auth-revoked");
-                                }
-                            }
-                            unmeasured.push(json!({ "name": acct.name, "reason": format!("HTTP {code}") }));
-                        }
-                        CodexUsagePollResult::TransientError(err) => {
-                            unmeasured.push(json!({ "name": acct.name, "reason": err }));
-                        }
-                    }
+    /// Codex fast lane (`maybeRefreshCodexUsage`): call when a request on `account_id` completes.
+    pub fn maybe_refresh_codex_usage(&self, account_id: u64) {
+        if self.provider == PoolKind::Codex {
+            self.maybe_refresh_usage(account_id, self.codex_usage_active_ms, |q| q.codex_usage_at);
+        }
+    }
+
+    /// Cursor fast lane (`maybeRefreshCursorUsage`): call when an agent stream on `account_id` completes.
+    pub fn maybe_refresh_cursor_usage(&self, account_id: u64) {
+        if self.provider == PoolKind::Cursor {
+            self.maybe_refresh_usage(account_id, self.cursor_usage_active_ms, |q| {
+                q.cursor_usage.as_ref().and_then(|u| u.at)
+            });
+        }
+    }
+
+    /// One Codex account's `/wham/usage`, doubling as a credential health check: only a paced
+    /// streak of 401/403 escalates (forced refresh + confirm re-poll) to a quarantine.
+    async fn refresh_codex_account(&self, acct: &AcquiredAccount) -> Result<(), String> {
+        if acct.credential.is_empty() {
+            return Err("no credential".to_string());
+        }
+        let token = self.fresh_credential(acct.id, &acct.credential).await;
+        match fetch_codex_usage(&token, acct.account_id.as_deref(), &self.upstream).await {
+            CodexUsagePollResult::Ok(payload) => {
+                if self.am.update_codex_usage(acct.id, &payload) {
+                    self.am.mark_account_success(acct.id);
+                    Ok(())
+                } else {
+                    Err("usage not applied".to_string())
                 }
             }
+            CodexUsagePollResult::AuthError(code) => {
+                self.watch_codex_auth_failure(acct).await;
+                Err(format!("HTTP {code}"))
+            }
+            CodexUsagePollResult::TransientError(err) => Err(err),
+        }
+    }
+
+    /// `watchCodexAuthOutcome` + `confirmCodexAuthFailure`: the streak (paced, consumed on
+    /// escalation, never grown for an already-parked account) lives in the AccountManager.
+    async fn watch_codex_auth_failure(&self, acct: &AcquiredAccount) {
+        if !self.am.record_codex_usage_auth_failure(
+            acct.id,
+            self.codex_auth_failure_threshold,
+            self.warmup_interval_ms.min(i64::MAX as u64) as i64,
+        ) {
+            return;
+        }
+        // Step 1: one forced refresh. A terminal refresh failure parks inside ensure_token_fresh;
+        // a park found now ends the confirmation (a refresh-caused one becomes poll-healable).
+        let _ = self.am.ensure_token_fresh(acct.id, true).await;
+        if self.am.claim_refresh_park_for_usage_poll(acct.id) {
+            return;
+        }
+        // Step 2: confirm with the (possibly refreshed) credential.
+        let Some(live) = self.account_by_id(acct.id) else {
+            return;
+        };
+        match fetch_codex_usage(&live.credential, live.account_id.as_deref(), &self.upstream).await {
+            CodexUsagePollResult::AuthError(_) => {
+                // Never re-marks an account another path parked meanwhile; respects the
+                // last-available-account circuit breaker.
+                self.am.park_from_codex_usage_watchdog(acct.id, "auth-revoked");
+            }
+            CodexUsagePollResult::Ok(payload) => {
+                if self.am.update_codex_usage(acct.id, &payload) {
+                    self.am.mark_account_success(acct.id);
+                }
+            }
+            CodexUsagePollResult::TransientError(_) => {}
+        }
+    }
+
+    async fn refresh_cursor_account(&self, acct: &AcquiredAccount) -> Result<(), String> {
+        if acct.credential.is_empty() {
+            return Err("no credential".to_string());
+        }
+        let usage = fetch_cursor_usage(&acct.credential, &self.upstream)
+            .await
+            .map_err(|e| e.to_string())?;
+        if self.am.update_cursor_usage(acct.id, usage) {
+            Ok(())
+        } else {
+            Err("usage not applied".to_string())
+        }
+    }
+
+    async fn refresh_agy_account(&self, acct: &AcquiredAccount, ua: Option<&str>) -> Result<(), String> {
+        let token = self.fresh_credential(acct.id, &acct.credential).await;
+        let groups = fetch_agy_quota_summary(&token, &self.upstream, ua, acct.project_id.as_deref())
+            .await
+            .map_err(|e| e.to_string())?;
+        self.am.update_agy_quota(acct.id, groups, None);
+        Ok(())
+    }
+
+    async fn refresh_grok_account(&self, acct: &AcquiredAccount, ver: Option<&str>) -> Result<(), String> {
+        let token = self.fresh_credential(acct.id, &acct.credential).await;
+        let user = fetch_grok_user(&token, &self.upstream, ver)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.am.update_grok_user_meta(acct.id, &user);
+        Ok(())
+    }
+
+    async fn refresh_gateway_account(&self, acct: &AcquiredAccount) -> Result<(), String> {
+        let base = resolve_account_base_url(
+            acct.base_url.as_deref(),
+            acct.gateway_preset.as_deref(),
+            &self.upstream,
+        );
+        let credit = fetch_openrouter_key_quota(&acct.credential, &base, self.openrouter_key_url.as_deref())
+            .await
+            .map_err(|e| e.to_string())?;
+        self.am.update_gateway_credit(acct.id, credit);
+        Ok(())
+    }
+
+    /// One account's numbers now (`remeasureAccount`, used by a manual `use` of an account at
+    /// its limit): the measurement a reload takes for it, nothing more. Grok has no quota to
+    /// poll and a gateway key is measured only on OpenRouter. Any failure is `false`.
+    pub async fn remeasure_account(&self, account_id: u64) -> bool {
+        let Some(acct) = self.account_by_id(account_id) else {
+            return false;
+        };
+        let measured = match self.provider {
+            PoolKind::Codex => self.refresh_codex_account(&acct).await.is_ok(),
             PoolKind::Agy => {
-                let ua = self.inner.lock().unwrap().latest_agy_ua.clone();
-                let futs = targets.iter().map(|acct| {
-                    let ua = ua.clone();
-                    async move {
-                        let token = self.fresh_credential(acct.id, &acct.credential).await;
-                        match fetch_agy_quota_summary(
-                            &token,
-                            &self.upstream,
-                            ua.as_deref(),
-                            acct.project_id.as_deref(),
-                        )
-                        .await
-                        {
-                            Ok(groups) => {
-                                self.am.update_agy_quota(acct.id, groups, None);
-                                Ok(())
-                            }
-                            Err(e) => Err((acct.name.clone(), e.to_string())),
-                        }
-                    }
-                });
-                for res in join_all(futs).await {
-                    match res {
-                        Ok(()) => measured += 1,
-                        Err((name, reason)) => unmeasured.push(json!({ "name": name, "reason": reason })),
-                    }
-                }
+                let ua = self.latest_agy_user_agent();
+                self.refresh_agy_account(&acct, ua.as_deref()).await.is_ok()
             }
-            PoolKind::Grok => {
-                let ver = self.inner.lock().unwrap().latest_grok_ver.clone();
-                // Disabled and parked (error) accounts are not measured: their lookup would only fail.
-                let usable: HashSet<u64> = self.am.enabled_non_error_account_ids();
-                for acct in targets.iter().filter(|a| usable.contains(&a.id)) {
-                    let token = self.fresh_credential(acct.id, &acct.credential).await;
-                    match fetch_grok_user(&token, &self.upstream, ver.as_deref()).await {
-                        Ok(user) => {
-                            self.am.update_grok_user_meta(acct.id, &user);
-                            measured += 1;
-                        }
-                        Err(e) => {
-                            unmeasured.push(json!({ "name": acct.name, "reason": e.to_string() }));
-                        }
-                    }
-                }
-            }
-            PoolKind::Cursor => {
-                for acct in &targets {
-                    match fetch_cursor_usage(&acct.credential, &self.upstream).await {
-                        Ok(usage) => {
-                            self.am.update_cursor_usage(acct.id, usage);
-                            measured += 1;
-                        }
-                        Err(e) => {
-                            unmeasured.push(json!({ "name": acct.name, "reason": e.to_string() }));
-                        }
-                    }
-                }
-            }
+            PoolKind::Cursor => self.refresh_cursor_account(&acct).await.is_ok(),
+            PoolKind::Grok => false,
             PoolKind::Gateway => {
-                for acct in &targets {
-                    if !is_openrouter_target(
-                        acct.gateway_preset.as_deref(),
-                        acct.base_url.as_deref(),
-                    ) && self.openrouter_key_url.is_none()
-                    {
-                        continue;
-                    }
-                    let base = resolve_account_base_url(
-                        acct.base_url.as_deref(),
-                        acct.gateway_preset.as_deref(),
-                        &self.upstream,
-                    );
-                    match fetch_openrouter_key_quota(
-                        &acct.credential,
-                        &base,
-                        self.openrouter_key_url.as_deref(),
-                    )
-                    .await
-                    {
-                        Ok(credit) => {
-                            self.am.update_gateway_credit(acct.id, credit);
-                            measured += 1;
-                        }
-                        Err(e) => {
-                            unmeasured.push(json!({ "name": acct.name, "reason": e.to_string() }));
-                        }
-                    }
-                }
+                is_openrouter_target(
+                    acct.gateway_preset.as_deref(),
+                    acct.base_url.as_deref(),
+                    &self.upstream,
+                ) && self.refresh_gateway_account(&acct).await.is_ok()
             }
             PoolKind::Anthropic => {
-                let tpl = {
-                    let inner = self.inner.lock().unwrap();
-                    inner
-                        .window_template
-                        .clone()
-                        .or_else(|| inner.plain_template.clone())
-                };
-                let usage_api_enabled = self.anthropic_usage_url.as_deref() != Some("");
-                let has_oauth = targets.iter().any(|a| a.account_type == "oauth");
-                if tpl.is_none() && !(usage_api_enabled && has_oauth) {
-                    return json!({
-                        "unavailable": true,
-                        "targets": targets.len(),
-                        "measured": 0,
-                        "unmeasured": unmeasured,
-                    });
-                }
-                let futs = targets.iter().map(|acct| {
-                    let tpl_ref = tpl.clone();
-                    async move {
-                        let token = self.fresh_credential(acct.id, &acct.credential).await;
-                        let ok = self
-                            .probe_anthropic_account(
-                                acct.id,
-                                &acct.account_type,
-                                &token,
-                                tpl_ref.as_ref(),
-                            )
-                            .await;
-                        (acct.name.clone(), ok)
-                    }
-                });
-                for (name, ok) in join_all(futs).await {
-                    if ok {
-                        measured += 1;
-                    } else {
-                        unmeasured.push(json!({ "name": name, "reason": "probe_no_headers" }));
-                    }
-                }
+                self.active_warmup && self.warmup_account(&acct, true, None, false).await.is_ok()
+            }
+        };
+        if measured {
+            self.save_quota_snapshot_now();
+        }
+        measured
+    }
+
+    /// Force-refresh quota across every eligible account (`POST /teamclaude/reload` /
+    /// `/teamproxy/reload`). Single-flight: a call that arrives while a pass runs joins it and
+    /// gets the same result instead of finding every account busy (`joinQuotaReload`).
+    pub async fn refresh_quota_all(&self) -> Value {
+        let (seq, pass) = {
+            let mut inner = self.inner.lock().unwrap();
+            if let Some((seq, pass)) = inner.quota_reload.as_ref() {
+                (*seq, pass.clone())
+            } else {
+                inner.quota_reload_seq += 1;
+                let seq = inner.quota_reload_seq;
+                let me = self.clone();
+                let pass: QuotaReload = async move { me.run_quota_pass().await }.boxed().shared();
+                inner.quota_reload = Some((seq, pass.clone()));
+                (seq, pass)
+            }
+        };
+        let result = pass.await;
+        let mut inner = self.inner.lock().unwrap();
+        if inner.quota_reload.as_ref().is_some_and(|(s, _)| *s == seq) {
+            inner.quota_reload = None;
+        }
+        result
+    }
+
+    async fn run_quota_pass(&self) -> Value {
+        let (targets, outcomes): (Vec<AcquiredAccount>, Vec<Result<(), String>>) = match self.provider {
+            PoolKind::Anthropic => return self.refresh_anthropic_quota_all().await,
+            PoolKind::Codex => {
+                // Every Codex account with a credential, parked ones included: a valid poll is
+                // how a usage-poll quarantine heals.
+                let targets: Vec<_> = self
+                    .am
+                    .list_all_accounts()
+                    .into_iter()
+                    .filter(|a| !a.credential.is_empty())
+                    .collect();
+                let outcomes = self
+                    .for_each_account(&targets, |acct| async move { self.refresh_codex_account(&acct).await })
+                    .await;
+                (targets, outcomes)
+            }
+            PoolKind::Agy => {
+                let ua = self.latest_agy_user_agent();
+                let targets = self.am.list_poll_targets();
+                let outcomes = self
+                    .for_each_account(&targets, |acct| {
+                        let ua = ua.clone();
+                        async move { self.refresh_agy_account(&acct, ua.as_deref()).await }
+                    })
+                    .await;
+                (targets, outcomes)
+            }
+            PoolKind::Grok => {
+                // Disabled and parked accounts are not measured: their lookup would only fail.
+                let ver = self
+                    .latest_grok_client_version()
+                    .or_else(|| self.grok_fallback_version.clone());
+                let targets = self.am.list_poll_targets();
+                let outcomes = self
+                    .for_each_account(&targets, |acct| {
+                        let ver = ver.clone();
+                        async move { self.refresh_grok_account(&acct, ver.as_deref()).await }
+                    })
+                    .await;
+                (targets, outcomes)
+            }
+            PoolKind::Cursor => {
+                let targets = self.am.list_poll_targets();
+                let outcomes = self
+                    .for_each_account(&targets, |acct| async move { self.refresh_cursor_account(&acct).await })
+                    .await;
+                (targets, outcomes)
+            }
+            PoolKind::Gateway => {
+                // Only OpenRouter keys have a key-quota endpoint; another gateway's key is never
+                // sent to it (the test override only redirects the URL).
+                let targets: Vec<_> = self
+                    .am
+                    .list_poll_targets()
+                    .into_iter()
+                    .filter(|a| {
+                        is_openrouter_target(
+                            a.gateway_preset.as_deref(),
+                            a.base_url.as_deref(),
+                            &self.upstream,
+                        )
+                    })
+                    .collect();
+                let outcomes = self
+                    .for_each_account(&targets, |acct| async move { self.refresh_gateway_account(&acct).await })
+                    .await;
+                (targets, outcomes)
+            }
+        };
+        self.finish_pass(&targets, outcomes)
+    }
+
+    /// Run `work` over `targets`, at most [`POLL_CONCURRENCY`] at once; outcomes keep target order.
+    async fn for_each_account<'a, F, Fut>(
+        &'a self,
+        targets: &[AcquiredAccount],
+        work: F,
+    ) -> Vec<Result<(), String>>
+    where
+        F: Fn(AcquiredAccount) -> Fut,
+        Fut: std::future::Future<Output = Result<(), String>> + 'a,
+    {
+        let mut indexed: Vec<(usize, Result<(), String>)> = stream::iter(targets.iter().cloned().enumerate())
+            .map(|(i, acct)| {
+                let fut = work(acct);
+                async move { (i, fut.await) }
+            })
+            .buffer_unordered(POLL_CONCURRENCY)
+            .collect()
+            .await;
+        indexed.sort_by_key(|(i, _)| *i);
+        indexed.into_iter().map(|(_, r)| r).collect()
+    }
+
+    fn finish_pass(&self, targets: &[AcquiredAccount], outcomes: Vec<Result<(), String>>) -> Value {
+        let mut measured = 0usize;
+        let mut unmeasured = Vec::new();
+        for (acct, outcome) in targets.iter().zip(outcomes) {
+            match outcome {
+                Ok(()) => measured += 1,
+                Err(reason) => unmeasured.push(json!({ "name": acct.name, "reason": reason })),
             }
         }
         if measured > 0 {
@@ -533,201 +918,370 @@ impl WarmupController {
             "targets": targets.len(),
             "measured": measured,
             "unmeasured": unmeasured,
-            "total": targets.len(),
+            "total": self.am.account_count(),
         })
     }
 
-    async fn probe_anthropic_account(
+    fn has_probe_template(&self) -> bool {
+        let inner = self.inner.lock().unwrap();
+        inner.window_template.is_some() || inner.plain_template.is_some()
+    }
+
+    /// The probe shape for one account: the window template unless this account was refused its
+    /// model (the entitlement 404), else the plain one; `None` when it can use neither.
+    fn probe_template_for(&self, account_id: u64) -> Option<ProbeTemplate> {
+        let candidates: Vec<ProbeTemplate> = {
+            let inner = self.inner.lock().unwrap();
+            [inner.window_template.clone(), inner.plain_template.clone()]
+                .into_iter()
+                .flatten()
+                .collect()
+        };
+        candidates
+            .into_iter()
+            .find(|t| !self.am.is_model_unsupported(account_id, &t.model))
+    }
+
+    /// The model a Fable-window (7d_*) probe sends for this OAuth account: `Some(None)` = the
+    /// template as committed (it already elicits the window), `Some(Some(m))` = the template with
+    /// only the model swapped to `modelWeeklyProbeModel`, `None` = no such probe.
+    fn model_weekly_model(&self, account_id: u64) -> Option<Option<String>> {
+        if !self.has_probe_template() {
+            return None;
+        }
+        if self
+            .probe_template_for(account_id)
+            .is_some_and(|t| t.elicits_model_weekly)
+        {
+            return Some(None);
+        }
+        self.model_weekly_probe_model.clone().map(Some)
+    }
+
+    /// Forced Anthropic fleet re-measure (R): revive lapsed tokens first (an explicit user action
+    /// is the moment to pay that refresh), then measure each account by its usage report, else a
+    /// Fable-shaped probe falling back to the committed template, else the template.
+    async fn refresh_anthropic_quota_all(&self) -> Value {
+        if !self.active_warmup || (!self.has_probe_template() && self.anthropic_usage_url.is_none()) {
+            return json!({
+                "unavailable": true,
+                "targets": 0,
+                "measured": 0,
+                "unmeasured": [],
+                "total": self.am.account_count(),
+            });
+        }
+        let views = self.account_views();
+        let eligible = |a: &AcquiredAccount, views: &AccountViews| {
+            let v = views.get(&a.name);
+            !v.is_error() || v.subscription_disabled()
+        };
+        let targets: Vec<AcquiredAccount> = self
+            .am
+            .list_all_accounts()
+            .into_iter()
+            .filter(|a| eligible(a, &views))
+            .collect();
+        stream::iter(targets.iter().map(|a| a.id))
+            .for_each_concurrent(POLL_CONCURRENCY, |id| async move {
+                let _ = self.am.ensure_token_fresh(id, false).await;
+            })
+            .await;
+        // Live credentials after the refresh; an account the refresh parked is reported as such.
+        let views = self.account_views();
+        let live: HashMap<u64, AcquiredAccount> = self
+            .am
+            .list_all_accounts()
+            .into_iter()
+            .map(|a| (a.id, a))
+            .collect();
+        let outcomes = self
+            .for_each_account(&targets, |acct| {
+                let live = live.get(&acct.id).cloned();
+                let view = views.get(&acct.name);
+                async move {
+                    let Some(acct) = live else {
+                        return Err("removed".to_string());
+                    };
+                    if view.is_error() && !view.subscription_disabled() {
+                        return Err(format!(
+                            "error ({})",
+                            view.error_reason.as_deref().unwrap_or("token refresh failed")
+                        ));
+                    }
+                    self.remeasure_anthropic_account(&acct, &view).await
+                }
+            })
+            .await;
+        self.finish_pass(&targets, outcomes)
+    }
+
+    async fn remeasure_anthropic_account(
         &self,
-        account_id: u64,
-        account_type: &str,
-        credential: &str,
-        tpl: Option<&ProbeTemplate>,
-    ) -> bool {
-        // 1. Try OAuth usage endpoint if not backed off / disabled.
-        if account_type == "oauth" {
-            let skip = {
-                let inner = self.inner.lock().unwrap();
-                let backoff = inner
-                    .anthropic_usage_backoff
-                    .get(&account_id)
-                    .is_some_and(|&until| until > now_ms());
-                let disabled = inner.anthropic_usage_disabled_creds.contains(credential);
-                backoff || disabled
-            };
-            if !skip && self.anthropic_usage_url.as_deref() != Some("") {
-                match fetch_anthropic_usage(credential, self.anthropic_usage_url.as_deref()).await {
-                    AnthropicUsageOutcome::Ok(val) => {
-                        let mut headers = http::HeaderMap::new();
-                        if let Some(fh) = val.get("five_hour").and_then(|v| v.as_object()) {
-                            if let Some(u) = fh.get("utilization").and_then(|v| v.as_f64()) {
-                                if let Ok(hv) = (u / 100.0).to_string().parse() {
-                                    headers.insert("anthropic-ratelimit-unified-5h-utilization", hv);
-                                }
-                            }
-                            if let Some(r) = fh.get("resets_at").and_then(|v| v.as_str()).and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()) {
-                                if let Ok(hv) = r.timestamp().to_string().parse() {
-                                    headers.insert("anthropic-ratelimit-unified-5h-reset", hv);
-                                }
-                            }
-                        }
-                        if let Some(sd) = val.get("seven_day").and_then(|v| v.as_object()) {
-                            if let Some(u) = sd.get("utilization").and_then(|v| v.as_f64()) {
-                                if let Ok(hv) = (u / 100.0).to_string().parse() {
-                                    headers.insert("anthropic-ratelimit-unified-7d-utilization", hv);
-                                }
-                            }
-                            if let Some(r) = sd.get("resets_at").and_then(|v| v.as_str()).and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()) {
-                                if let Ok(hv) = r.timestamp().to_string().parse() {
-                                    headers.insert("anthropic-ratelimit-unified-7d-reset", hv);
-                                }
-                            }
-                        }
-                        self.am.update_quota(account_id, &headers, Some(200));
-                        self.inner.lock().unwrap().anthropic_usage_backoff.remove(&account_id);
-                        return true;
+        acct: &AcquiredAccount,
+        view: &AccountView,
+    ) -> Result<(), String> {
+        let fable = (acct.account_type == "oauth")
+            .then(|| self.model_weekly_model(acct.id))
+            .flatten();
+        match fable {
+            None => self.warmup_account(acct, true, None, false).await,
+            Some(swap) => {
+                let first = self.warmup_account(acct, true, swap.as_deref(), false).await;
+                match (first, swap) {
+                    // The swapped probe measured nothing: send the template as committed
+                    // (the report was just asked, so skip it).
+                    (Err(_), Some(_)) if view.inflight == 0 => {
+                        self.warmup_account(acct, true, None, true).await
                     }
-                    AnthropicUsageOutcome::RateLimited { retry_after_ms } => {
-                        self.inner
-                            .lock()
-                            .unwrap()
-                            .anthropic_usage_backoff
-                            .insert(account_id, now_ms() + retry_after_ms as i64);
-                    }
-                    AnthropicUsageOutcome::ScopeInsufficient => {
-                        self.inner
-                            .lock()
-                            .unwrap()
-                            .anthropic_usage_disabled_creds
-                            .insert(credential.to_string());
-                    }
-                    AnthropicUsageOutcome::Forbidden => {
-                        self.inner
-                            .lock()
-                            .unwrap()
-                            .anthropic_usage_backoff
-                            .insert(account_id, now_ms() + 3_600_000);
-                    }
-                    AnthropicUsageOutcome::Error(_) => {}
+                    (res, _) => res,
                 }
             }
         }
+    }
 
-        // 2. Fall back to minimal max_tokens=1 probe using committed template (with optional Fable model swap).
-        let Some(template) = tpl else {
-            return false;
+    /// Read an OAuth account's usage report into its quota. Never refreshes a token (a lapsed one
+    /// is skipped), honours the per-account 429/403 back-off and the scopeless-credential mark,
+    /// and asks at most once a minute unless `force`.
+    async fn refresh_anthropic_usage(&self, acct: &AcquiredAccount, force: bool) -> Result<(), String> {
+        let Some(url) = self.anthropic_usage_url.as_deref() else {
+            return Err("no usage report for this upstream".to_string());
         };
-        let probe_model = if account_type == "oauth" && !template.elicits_model_weekly {
-            self.model_weekly_probe_model
-                .as_deref()
-                .unwrap_or(&template.model)
-        } else {
-            &template.model
-        };
-        let Ok(client) = build_http_client(Some(Duration::from_secs(20)), false) else {
-            return false;
-        };
-        let system_val = if account_type == "oauth" {
-            json!(CLAUDE_CODE_SYSTEM_MARKER)
-        } else {
-            template
-                .system
-                .clone()
-                .unwrap_or_else(|| json!("ok"))
-        };
-        let mut req = client
-            .post(format!("{}/v1/messages", self.upstream.trim_end_matches('/')))
-            .header("content-type", "application/json")
-            .header("anthropic-version", &template.version)
-            .json(&json!({
-                "model": probe_model,
-                "max_tokens": 1,
-                "system": system_val,
-                "messages": [{ "role": "user", "content": "hi" }],
-            }));
-        if let Some(ref beta) = template.beta {
-            req = req.header("anthropic-beta", beta);
+        if acct.account_type != "oauth" {
+            return Err("not an OAuth account".to_string());
         }
-        if account_type == "oauth" {
-            req = req.header("authorization", format!("Bearer {credential}"));
-        } else {
-            req = req.header("x-api-key", credential);
+        let now = now_ms();
+        let fingerprint = credential_fingerprint(&acct.credential);
+        {
+            let inner = self.inner.lock().unwrap();
+            if inner
+                .anthropic_usage_backoff
+                .get(&acct.id)
+                .is_some_and(|&until| until > now)
+            {
+                return Err("usage report backing off".to_string());
+            }
+            if inner.anthropic_usage_scopeless.get(&acct.id) == Some(&fingerprint) {
+                return Err("token lacks the user:profile scope".to_string());
+            }
+            if !force
+                && inner
+                    .anthropic_usage_checked_at
+                    .get(&acct.id)
+                    .is_some_and(|&at| now.saturating_sub(at) < ANTHROPIC_USAGE_MIN_INTERVAL_MS)
+            {
+                return Err("usage report asked less than a minute ago".to_string());
+            }
         }
-        let Ok(resp) = req.send().await else {
-            return false;
+        if token_expiring_soon(acct.expires_at, now) {
+            return Err("token about to expire".to_string());
+        }
+        let Some(_guard) = self.inflight_guard(acct.id, |i| &mut i.anthropic_usage_inflight) else {
+            return Err("a usage refresh was already running".to_string());
         };
-        let status = resp.status().as_u16();
-        let headers = resp.headers().clone();
-        let body_text = resp.text().await.unwrap_or_default();
-        if status == 404 && is_anthropic_model_not_found(&body_text, Some(probe_model)) {
-            self.am.mark_model_unsupported(
-                account_id,
-                probe_model,
-                ANTHROPIC_MODEL_NOT_FOUND_TTL_MS,
+        self.inner
+            .lock()
+            .unwrap()
+            .anthropic_usage_checked_at
+            .insert(acct.id, now);
+        match fetch_anthropic_usage(&acct.credential, url).await {
+            AnthropicUsageOutcome::Ok(val) => {
+                let parsed = parse_anthropic_usage_headers(&val, now_ms()).map_err(|e| e.to_string())?;
+                let mut headers = parsed.headers;
+                // Carry the account's current per-response verdict: a usage report states none.
+                if let Some(status) = self
+                    .am
+                    .account_quota(acct.id)
+                    .and_then(|q| q.unified_status)
+                    .and_then(|s| http::HeaderValue::from_str(&s).ok())
+                {
+                    headers.insert("anthropic-ratelimit-unified-status", status);
+                }
+                // Only an explicit `five_hour: null` states "no 5-hour window" (Ultra); an idle
+                // window without a reset says nothing about it.
+                self.am
+                    .update_quota(acct.id, &headers, parsed.no_five_hour.then_some(200));
+                let mut inner = self.inner.lock().unwrap();
+                inner.anthropic_usage_backoff.remove(&acct.id);
+                inner.anthropic_usage_scopeless.remove(&acct.id);
+                Ok(())
+            }
+            AnthropicUsageOutcome::RateLimited { retry_after_ms } => {
+                let wait = (retry_after_ms.min(i64::MAX as u64) as i64).saturating_add(jitter_ms());
+                self.inner
+                    .lock()
+                    .unwrap()
+                    .anthropic_usage_backoff
+                    .insert(acct.id, now_ms().saturating_add(wait));
+                Err("usage report HTTP 429".to_string())
+            }
+            AnthropicUsageOutcome::ScopeInsufficient => {
+                let mut inner = self.inner.lock().unwrap();
+                inner.anthropic_usage_scopeless.insert(acct.id, fingerprint);
+                inner.anthropic_usage_backoff.remove(&acct.id);
+                Err("token lacks the user:profile scope".to_string())
+            }
+            AnthropicUsageOutcome::Forbidden => {
+                self.inner.lock().unwrap().anthropic_usage_backoff.insert(
+                    acct.id,
+                    now_ms() + ANTHROPIC_USAGE_FORBIDDEN_BACKOFF_MS + jitter_ms(),
+                );
+                Err("usage report HTTP 403".to_string())
+            }
+            AnthropicUsageOutcome::Error(e) => Err(e),
+        }
+    }
+
+    /// Measure one Anthropic account (`warmupAccount`): the usage report first (unless `again`),
+    /// else a `max_tokens: 1` probe with the shape this account can use. `swap_model` swaps only
+    /// the model (the Fable top-up). Learns only from a 2xx or an account-level `rejected` 429.
+    /// A probe refused its model (entitlement 404) marks it and measures again at once with the
+    /// other shape, if any.
+    async fn warmup_account(
+        &self,
+        acct: &AcquiredAccount,
+        force: bool,
+        swap_model: Option<&str>,
+        again: bool,
+    ) -> Result<(), String> {
+        let mut again = again;
+        loop {
+            if !again && self.refresh_anthropic_usage(acct, force).await.is_ok() {
+                return Ok(());
+            }
+            if !self.has_probe_template() {
+                return Err("no probe template yet".to_string());
+            }
+            let view = self.account_views().get(&acct.name);
+            let base = match self.probe_template_for(acct.id) {
+                Some(t) => t,
+                None if swap_model.is_some() => {
+                    let inner = self.inner.lock().unwrap();
+                    match inner.window_template.clone().or_else(|| inner.plain_template.clone()) {
+                        Some(t) => t,
+                        None => return Err("no probe template yet".to_string()),
+                    }
+                }
+                None => return Err("no probe shape it can use".to_string()),
+            };
+            // No real slot is taken: an account already serving is measured by its own traffic.
+            if view.inflight > 0 {
+                return Err("a request is in flight".to_string());
+            }
+            if acct.account_type == "oauth" && token_expiring_soon(acct.expires_at, now_ms()) {
+                return Err("token about to expire".to_string());
+            }
+            let model = swap_model.unwrap_or(&base.model).to_string();
+            let body = build_probe_body(&base, &model, swap_model.is_some() && acct.account_type == "oauth");
+            let client = build_http_client(Some(PROBE_TIMEOUT), false).map_err(|e| e.to_string())?;
+            let mut req = client
+                .post(format!("{}/v1/messages", self.upstream.trim_end_matches('/')))
+                .header("content-type", "application/json")
+                .header("anthropic-version", &base.version)
+                .json(&body);
+            if let Some(ref beta) = base.beta {
+                req = req.header("anthropic-beta", beta);
+            }
+            req = if acct.account_type == "oauth" {
+                req.header("authorization", format!("Bearer {}", acct.credential))
+            } else {
+                req.header("x-api-key", &acct.credential)
+            };
+            let resp = req.send().await.map_err(|e| format!("probe failed: {e}"))?;
+            let status = resp.status().as_u16();
+            let mut rl = http::HeaderMap::new();
+            for (k, v) in resp.headers() {
+                if k.as_str().starts_with("anthropic-ratelimit-") {
+                    rl.append(k.clone(), v.clone());
+                }
+            }
+            let ok = (200..300).contains(&status);
+            let text = if ok {
+                String::new()
+            } else {
+                resp.text().await.unwrap_or_default()
+            };
+            if ok && view.subscription_disabled() {
+                self.am.set_subscription_disabled(acct.id, false);
+            }
+            let exhausted_429 = status == 429
+                && rl
+                    .get("anthropic-ratelimit-unified-status")
+                    .and_then(|v| v.to_str().ok())
+                    == Some("rejected");
+            if (ok || exhausted_429) && !rl.is_empty() {
+                self.am.update_quota(acct.id, &rl, Some(status));
+                // A Fable-shaped probe rejected for that model's window alone (5h/7d under the
+                // threshold) is not the account's exhaustion: don't leave the per-response
+                // `rejected` that parks the whole account until its next response.
+                if exhausted_429
+                    && (swap_model.is_some() || base.elicits_model_weekly)
+                    && self.am.is_model_exhausted(acct.id, Some(&model))
+                    && !self.am.is_near_quota(acct.id)
+                {
+                    self.am.clear_unified_status(acct.id);
+                }
+                return Ok(());
+            }
+            let err_type = serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|v| v.get("error")?.get("type")?.as_str().map(str::to_string))
+                .filter(|t| t.len() <= 64 && t.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'));
+            let why = format!(
+                "HTTP {status}{}",
+                err_type.map(|t| format!(" {t}")).unwrap_or_default()
             );
-            return false;
+            if status == 404 && is_anthropic_model_not_found(&text, Some(&model)) {
+                self.am
+                    .mark_model_unsupported(acct.id, &model, ANTHROPIC_MODEL_NOT_FOUND_TTL_MS);
+                // Bounded: the refused model is now marked, so the next pass picks another
+                // shape (or finds none and stops).
+                if swap_model.is_none() && self.probe_template_for(acct.id).is_some() {
+                    again = true;
+                    continue;
+                }
+            }
+            return Err(why);
         }
-        let has_rl = headers
-            .keys()
-            .any(|k| k.as_str().starts_with("anthropic-ratelimit-"));
-        if has_rl {
-            self.am.update_quota(account_id, &headers, Some(status));
-            return true;
-        }
-        false
     }
 
     /// Background read-only quota refresh executed shortly after server startup and on each
     /// periodic warmup tick so GUI/CLI status shows fresh values even before inference traffic.
     async fn refresh_stale_quotas(&self) {
-        let now = now_ms();
-        let stale_ms = self.warmup_interval_ms.max(60_000) as i64;
         match self.provider {
             PoolKind::Agy | PoolKind::Codex | PoolKind::Cursor | PoolKind::Gateway => {
                 let _ = self.refresh_quota_all().await;
             }
             PoolKind::Anthropic => {
-                if self.anthropic_usage_url.as_deref() == Some("") {
+                if self.anthropic_usage_url.is_none() {
                     return;
                 }
-                let status = self.am.get_status(false);
-                let fresh_names: HashSet<String> = status
-                    .get("accounts")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|a| {
-                                let name = a.get("name")?.as_str()?;
-                                let enabled = a.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
-                                let updated_at = a
-                                    .get("quota")
-                                    .and_then(|q| q.get("updatedAt"))
-                                    .and_then(|v| v.as_i64());
-                                let is_fresh = updated_at
-                                    .is_some_and(|ts| now.saturating_sub(ts) < stale_ms);
-                                (!enabled || is_fresh).then(|| name.to_string())
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let targets: Vec<_> = self
+                let now = now_ms();
+                let stale_ms = self.warmup_interval_ms.max(60_000).min(i64::MAX as u64) as i64;
+                let views = self.account_views();
+                // Background polling reads only the usage report: no inference tokens are spent
+                // and no token is refreshed (a lapsed one is skipped until a real refresh).
+                let targets: Vec<AcquiredAccount> = self
                     .am
-                    .list_all_accounts()
+                    .list_poll_targets()
                     .into_iter()
-                    .filter(|a| a.account_type == "oauth" && !fresh_names.contains(&a.name))
+                    .filter(|a| {
+                        let v = views.get(&a.name);
+                        a.account_type == "oauth"
+                            && !v
+                                .updated_at
+                                .is_some_and(|ts| now.saturating_sub(ts) < stale_ms)
+                    })
                     .collect();
                 if targets.is_empty() {
                     return;
                 }
-                // Background auto-poll uses only the read-only `/api/oauth/usage` endpoint
-                // (passing `tpl = None` so background warmup never spends inference tokens).
-                let futs = targets.iter().map(|acct| async move {
-                    let token = self.fresh_credential(acct.id, &acct.credential).await;
-                    self.probe_anthropic_account(acct.id, &acct.account_type, &token, None)
-                        .await
-                });
-                let results = join_all(futs).await;
-                if results.into_iter().any(|ok| ok) {
+                let outcomes = self
+                    .for_each_account(&targets, |acct| async move {
+                        self.refresh_anthropic_usage(&acct, false).await
+                    })
+                    .await;
+                if outcomes.iter().any(Result::is_ok) {
                     self.save_quota_snapshot_now();
                 }
             }
@@ -736,13 +1290,13 @@ impl WarmupController {
     }
 
     /// Spawn background maintenance loop (startup & periodic quota refresh, expired-window sweep,
-    /// token refresh, and periodic snapshot persistence).
+    /// token refresh, and periodic snapshot persistence). The handle lets the server join it on shutdown.
     pub fn spawn_background(
         self,
         token_refresh_interval_ms: u64,
         auto_poll_quotas: bool,
         mut shut_rx: watch::Receiver<bool>,
-    ) {
+    ) -> tokio::task::JoinHandle<()> {
         let warmup_ms = self.warmup_interval_ms;
         tokio::spawn(async move {
             let mut snap_tick = tokio::time::interval(Duration::from_secs(60));
@@ -762,8 +1316,9 @@ impl WarmupController {
             }
 
             // One-shot startup quota refresh after a brief settle delay so dashboards show live
-            // values right after boot without waiting for the first user request.
-            if auto_poll_quotas && warmup_ms > 0 {
+            // values right after boot without waiting for the first user request — also when the
+            // periodic poll is off (`warmupIntervalMs: 0` turns off only the cadence).
+            if auto_poll_quotas {
                 let startup_self = self.clone();
                 let mut startup_shut = shut_rx.clone();
                 tokio::spawn(async move {
@@ -782,7 +1337,7 @@ impl WarmupController {
             loop {
                 tokio::select! {
                     _ = shut_rx.changed() => {
-                        self.save_quota_snapshot_now();
+                        self.flush_quota_snapshot().await;
                         break;
                     }
                     _ = snap_tick.tick() => {
@@ -806,6 +1361,569 @@ impl WarmupController {
                     }
                 }
             }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use teamproxy_core::config::AccountConfig;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[derive(Debug, Clone)]
+    struct Seen {
+        target: String,
+        headers: Vec<(String, String)>,
+        body: String,
+    }
+
+    impl Seen {
+        fn header(&self, name: &str) -> Option<&str> {
+            self.headers
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.as_str())
+        }
+    }
+
+    struct Reply {
+        status: u16,
+        headers: Vec<(&'static str, String)>,
+        body: String,
+        delay_ms: u64,
+    }
+
+    fn reply(status: u16, body: &str) -> Reply {
+        Reply {
+            status,
+            headers: Vec::new(),
+            body: body.to_string(),
+            delay_ms: 0,
+        }
+    }
+
+    struct Mock {
+        port: u16,
+        seen: Arc<Mutex<Vec<Seen>>>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for Mock {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    impl Mock {
+        fn url(&self, path: &str) -> String {
+            format!("http://127.0.0.1:{}{path}", self.port)
+        }
+        fn hits(&self, prefix: &str) -> usize {
+            self.seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|s| s.target.starts_with(prefix))
+                .count()
+        }
+    }
+
+    /// Loopback HTTP/1.1 upstream (no external traffic; aborted on drop).
+    async fn mock<F>(handler: F) -> Mock
+    where
+        F: Fn(&Seen) -> Reply + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let handler = Arc::new(handler);
+        let seen2 = seen.clone();
+        let task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let handler = handler.clone();
+                let seen = seen2.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let head_end = loop {
+                        let Ok(n) = s.read(&mut chunk).await else { return };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break p + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                    let mut lines = head.split("\r\n");
+                    let target = lines
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("")
+                        .to_string();
+                    let headers: Vec<(String, String)> = lines
+                        .filter_map(|l| l.split_once(':'))
+                        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+                        .collect();
+                    let len = headers
+                        .iter()
+                        .find(|(k, _)| k == "content-length")
+                        .and_then(|(_, v)| v.parse::<usize>().ok())
+                        .unwrap_or(0);
+                    while buf.len() < head_end + len {
+                        let Ok(n) = s.read(&mut chunk).await else { return };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    let end = (head_end + len).min(buf.len());
+                    let req = Seen {
+                        target,
+                        headers,
+                        body: String::from_utf8_lossy(&buf[head_end..end]).to_string(),
+                    };
+                    let r = handler(&req);
+                    seen.lock().unwrap().push(req);
+                    if r.delay_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(r.delay_ms)).await;
+                    }
+                    let mut out = format!("HTTP/1.1 {} X\r\ncontent-type: application/json\r\n", r.status);
+                    for (k, v) in &r.headers {
+                        out.push_str(&format!("{k}: {v}\r\n"));
+                    }
+                    out.push_str(&format!(
+                        "content-length: {}\r\nconnection: close\r\n\r\n{}",
+                        r.body.len(),
+                        r.body
+                    ));
+                    let _ = s.write_all(out.as_bytes()).await;
+                    let _ = s.shutdown().await;
+                });
+            }
         });
+        Mock { port, seen, task }
+    }
+
+    fn oauth(name: &str, pool: PoolKind) -> AccountConfig {
+        AccountConfig {
+            name: name.to_string(),
+            account_type: "oauth".to_string(),
+            provider: Some(pool.as_provider_str().to_string()),
+            access_token: Some(format!("tok-{name}")),
+            refresh_token: Some(format!("rt-{name}")),
+            expires_at: Some(now_ms() + 86_400_000),
+            enabled: Some(true),
+            ..Default::default()
+        }
+    }
+
+    fn config(pool: PoolKind, upstream: &str, accounts: Vec<AccountConfig>) -> TeamProxyConfig {
+        let mut cfg = TeamProxyConfig::create_default(pool);
+        cfg.upstream = Some(upstream.to_string());
+        cfg.accounts = accounts;
+        cfg
+    }
+
+    fn controller(cfg: &TeamProxyConfig) -> WarmupController {
+        WarmupController::new(AccountManager::from_config(cfg), cfg, None)
+    }
+
+    fn id_of(w: &WarmupController, name: &str) -> u64 {
+        w.am.list_all_accounts()
+            .into_iter()
+            .find(|a| a.name == name)
+            .unwrap()
+            .id
+    }
+
+    fn iso_in(ms: i64) -> String {
+        chrono::DateTime::<chrono::Utc>::from_timestamp_millis(now_ms() + ms)
+            .unwrap()
+            .to_rfc3339()
+    }
+
+    fn template(model: &str, elicits: bool) -> ProbeTemplate {
+        ProbeTemplate {
+            model: model.to_string(),
+            version: "2023-06-01".to_string(),
+            beta: None,
+            system: None,
+            elicits_model_weekly: elicits,
+            provisional: false,
+        }
+    }
+
+    #[test]
+    fn usage_report_is_never_derived_for_a_custom_upstream() {
+        let cfg = config(PoolKind::Anthropic, "http://127.0.0.1:9", vec![]);
+        assert_eq!(controller(&cfg).anthropic_usage_url, None);
+        let real = config(PoolKind::Anthropic, "https://api.anthropic.com", vec![]);
+        assert_eq!(
+            controller(&real).anthropic_usage_url.as_deref(),
+            Some("https://api.anthropic.com/api/oauth/usage")
+        );
+        let mut off = real.clone();
+        off.extra.insert("oauthUsageUrl".to_string(), json!(false));
+        assert_eq!(controller(&off).anthropic_usage_url, None);
+        let mut no_warmup = real.clone();
+        no_warmup.active_warmup = Some(false);
+        assert_eq!(controller(&no_warmup).anthropic_usage_url, None);
+    }
+
+    #[tokio::test]
+    async fn background_poll_skips_freshly_measured_accounts() {
+        let body = json!({ "seven_day": { "utilization": 10.0, "resets_at": iso_in(86_400_000) } }).to_string();
+        let up = mock(move |_| reply(200, &body)).await;
+        let mut cfg = config(
+            PoolKind::Anthropic,
+            "http://127.0.0.1:9",
+            vec![oauth("fresh", PoolKind::Anthropic), oauth("stale", PoolKind::Anthropic)],
+        );
+        cfg.anthropic_usage_url = Some(up.url("/api/oauth/usage"));
+        let w = controller(&cfg);
+        let mut h = http::HeaderMap::new();
+        h.insert("anthropic-ratelimit-unified-7d-utilization", "0.1".parse().unwrap());
+        w.am.update_quota(id_of(&w, "fresh"), &h, Some(200));
+
+        w.refresh_stale_quotas().await;
+        let seen = up.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert_eq!(seen[0].header("authorization"), Some("Bearer tok-stale"));
+    }
+
+    #[tokio::test]
+    async fn only_an_explicit_null_five_hour_marks_no_session_window() {
+        let idle = json!({
+            "five_hour": { "utilization": 0.0, "resets_at": null },
+            "seven_day": { "utilization": 10.0, "resets_at": iso_in(86_400_000) },
+        })
+        .to_string();
+        let ultra = json!({
+            "five_hour": null,
+            "seven_day": { "utilization": 10.0, "resets_at": iso_in(86_400_000) },
+        })
+        .to_string();
+        let up = mock(move |req| {
+            if req.header("authorization") == Some("Bearer tok-ultra") {
+                reply(200, &ultra)
+            } else {
+                reply(200, &idle)
+            }
+        })
+        .await;
+        let mut cfg = config(
+            PoolKind::Anthropic,
+            "http://127.0.0.1:9",
+            vec![oauth("idle", PoolKind::Anthropic), oauth("ultra", PoolKind::Anthropic)],
+        );
+        cfg.anthropic_usage_url = Some(up.url("/u"));
+        let w = controller(&cfg);
+        let res = w.refresh_quota_all().await;
+        assert_eq!(res["measured"], 2, "{res}");
+        let views = w.am.get_status(true);
+        let stated = |i: usize| views["accounts"][i]["quota"]["sessionWindowStated"].clone();
+        assert_ne!(stated(0), json!(false), "an idle 5h window was read as Ultra");
+        assert_eq!(stated(1), json!(false));
+    }
+
+    #[tokio::test]
+    async fn usage_report_429_backs_off_even_a_forced_refresh() {
+        let up = mock(|_| Reply {
+            status: 429,
+            headers: vec![("retry-after", "120".to_string())],
+            body: String::new(),
+            delay_ms: 0,
+        })
+        .await;
+        let mut cfg = config(PoolKind::Anthropic, "http://127.0.0.1:9", vec![oauth("a", PoolKind::Anthropic)]);
+        cfg.anthropic_usage_url = Some(up.url("/u"));
+        let w = controller(&cfg);
+        let acct = w.account_by_id(id_of(&w, "a")).unwrap();
+        assert!(w.refresh_anthropic_usage(&acct, true).await.is_err());
+        assert!(w.refresh_anthropic_usage(&acct, true).await.is_err());
+        assert_eq!(up.hits("/u"), 1);
+        let until = w.inner.lock().unwrap().anthropic_usage_backoff[&acct.id];
+        assert!(until >= now_ms() + 110_000, "back-off follows Retry-After");
+    }
+
+    #[tokio::test]
+    async fn overlapping_reloads_join_one_pass() {
+        let up = mock(|_| Reply {
+            status: 200,
+            headers: Vec::new(),
+            body: json!({ "rate_limit": { "primary_window": {
+                "window_minutes": 300, "used_percent": 10.0, "reset_after_seconds": 3600 } } })
+            .to_string(),
+            delay_ms: 300,
+        })
+        .await;
+        let cfg = config(
+            PoolKind::Codex,
+            &up.url("/backend-api/codex"),
+            vec![oauth("c1", PoolKind::Codex), oauth("c2", PoolKind::Codex)],
+        );
+        let w = controller(&cfg);
+        let (a, b) = tokio::join!(w.refresh_quota_all(), w.refresh_quota_all());
+        assert_eq!(a, b);
+        assert_eq!(a["measured"], 2, "{a}");
+        assert_eq!(up.hits("/backend-api/wham/usage"), 2, "each account polled once");
+        // A later call starts a new pass.
+        let _ = w.refresh_quota_all().await;
+        assert_eq!(up.hits("/backend-api/wham/usage"), 4);
+    }
+
+    #[tokio::test]
+    async fn refused_window_model_falls_back_to_the_plain_template() {
+        let up = mock(|req| {
+            if req.body.contains("claude-fable-x") {
+                reply(404, r#"{"type":"error","error":{"type":"not_found_error","message":"model: claude-fable-x"}}"#)
+            } else {
+                Reply {
+                    status: 200,
+                    headers: vec![("anthropic-ratelimit-unified-5h-utilization", "0.2".to_string())],
+                    body: "{}".to_string(),
+                    delay_ms: 0,
+                }
+            }
+        })
+        .await;
+        let mut acct = oauth("k", PoolKind::Anthropic);
+        acct.account_type = "apikey".to_string();
+        acct.access_token = None;
+        acct.refresh_token = None;
+        acct.api_key = Some("sk-k".to_string());
+        let cfg = config(PoolKind::Anthropic, &up.url(""), vec![acct]);
+        let w = controller(&cfg);
+        w.commit_probe_template("claude-fable-x", "2023-06-01", None, None, true);
+        w.commit_probe_template("claude-plain", "2023-06-01", None, None, false);
+        let res = w.refresh_quota_all().await;
+        assert_eq!(res["measured"], 1, "{res}");
+        let seen = up.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0].body.contains("claude-fable-x"));
+        assert!(seen[1].body.contains("claude-plain"));
+        assert_eq!(seen[1].header("x-api-key"), Some("sk-k"));
+        let st = w.am.get_status(true);
+        assert_eq!(st["accounts"][0]["unsupportedModels"], json!(["claude-fable-x"]));
+    }
+
+    #[tokio::test]
+    async fn refused_fable_swap_falls_back_and_a_model_only_429_keeps_the_account() {
+        let up = mock(|req| {
+            if req.header("authorization") == Some("Bearer tok-swapfail") && req.body.contains("claude-fable-5-1") {
+                return reply(400, r#"{"type":"error","error":{"type":"invalid_request_error","message":"no"}}"#);
+            }
+            if req.header("authorization") == Some("Bearer tok-fable429") {
+                return Reply {
+                    status: 429,
+                    headers: vec![
+                        ("anthropic-ratelimit-unified-status", "rejected".to_string()),
+                        ("anthropic-ratelimit-unified-5h-utilization", "0.1".to_string()),
+                        ("anthropic-ratelimit-unified-7d-utilization", "0.2".to_string()),
+                        ("anthropic-ratelimit-unified-7d_oi-utilization", "1.0".to_string()),
+                        (
+                            "anthropic-ratelimit-unified-7d_oi-reset",
+                            ((now_ms() + 86_400_000) / 1000).to_string(),
+                        ),
+                    ],
+                    body: "{}".to_string(),
+                    delay_ms: 0,
+                };
+            }
+            Reply {
+                status: 200,
+                headers: vec![("anthropic-ratelimit-unified-5h-utilization", "0.3".to_string())],
+                body: "{}".to_string(),
+                delay_ms: 0,
+            }
+        })
+        .await;
+        let cfg = config(
+            PoolKind::Anthropic,
+            &up.url(""),
+            vec![oauth("swapfail", PoolKind::Anthropic), oauth("fable429", PoolKind::Anthropic)],
+        );
+        let w = controller(&cfg);
+        w.commit_probe_template("claude-plain", "2023-06-01", None, None, false);
+        let res = w.refresh_quota_all().await;
+        assert_eq!(res["measured"], 2, "{res}");
+        let seen = up.seen.lock().unwrap().clone();
+        let swapfail: Vec<_> = seen
+            .iter()
+            .filter(|s| s.header("authorization") == Some("Bearer tok-swapfail"))
+            .collect();
+        assert_eq!(swapfail.len(), 2, "swap, then the committed template");
+        assert!(swapfail[0].body.contains("claude-fable-5-1"));
+        assert!(swapfail[0].body.contains(CLAUDE_CODE_SYSTEM_MARKER));
+        assert!(swapfail[1].body.contains("claude-plain"));
+        let fable429_id = id_of(&w, "fable429");
+        assert!(!w.am.is_exhausted(fable429_id), "a Fable-window 429 parked the whole account");
+        assert!(w.am.is_model_exhausted(fable429_id, Some("claude-fable-5-1")));
+    }
+
+    #[tokio::test]
+    async fn codex_fast_lane_is_single_flight_and_paced() {
+        let up = mock(|_| Reply {
+            status: 200,
+            headers: Vec::new(),
+            body: json!({ "rate_limit": { "primary_window": {
+                "window_minutes": 300, "used_percent": 10.0, "reset_after_seconds": 3600 } } })
+            .to_string(),
+            delay_ms: 200,
+        })
+        .await;
+        let cfg = config(PoolKind::Codex, &up.url("/backend-api/codex"), vec![oauth("c", PoolKind::Codex)]);
+        let w = controller(&cfg);
+        let id = id_of(&w, "c");
+        w.maybe_refresh_codex_usage(id);
+        w.maybe_refresh_codex_usage(id);
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        w.maybe_refresh_codex_usage(id);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(up.hits("/backend-api/wham/usage"), 1);
+        assert!(w.am.account_quota(id).unwrap().codex_usage_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn codex_watchdog_confirms_then_parks_but_never_re_marks_a_parked_account() {
+        let refreshes = Arc::new(AtomicUsize::new(0));
+        let r2 = refreshes.clone();
+        let up = mock(move |req| {
+            if req.target.starts_with("/oauth/token") {
+                r2.fetch_add(1, Ordering::SeqCst);
+                reply(200, r#"{"access_token":"fresh","expires_in":3600}"#)
+            } else {
+                reply(401, r#"{"error":"revoked"}"#)
+            }
+        })
+        .await;
+        let mut cfg = config(
+            PoolKind::Codex,
+            &up.url("/backend-api/codex"),
+            vec![oauth("bad", PoolKind::Codex), oauth("good", PoolKind::Codex), oauth("parked", PoolKind::Codex)],
+        );
+        cfg.codex_auth_failure_threshold = Some(1);
+        cfg.warmup_interval_ms = Some(0);
+        cfg.codex_token_url = Some(up.url("/oauth/token"));
+        let w = controller(&cfg);
+        let parked = id_of(&w, "parked");
+        w.am.mark_authentication_error(parked, "subscription-ended");
+        let bad = w.account_by_id(id_of(&w, "bad")).unwrap();
+        assert!(w.refresh_codex_account(&bad).await.is_err());
+        let st = w.account_views();
+        assert!(st.get("bad").is_error());
+        assert_eq!(st.get("bad").error_reason.as_deref(), Some("auth-revoked"));
+        assert_eq!(refreshes.load(Ordering::SeqCst), 1, "one forced refresh before the confirm");
+
+        let parked_acct = w.account_by_id(parked).unwrap();
+        let _ = w.refresh_codex_account(&parked_acct).await;
+        assert_eq!(
+            w.account_views().get("parked").error_reason.as_deref(),
+            Some("subscription-ended")
+        );
+    }
+
+    #[tokio::test]
+    async fn grok_reload_uses_the_configured_client_version_fallback() {
+        let up = mock(|_| reply(200, r#"{"userId":"u","subscriptionTier":"SuperGrok"}"#)).await;
+        let mut cfg = config(PoolKind::Grok, &up.url(""), vec![oauth("g", PoolKind::Grok)]);
+        cfg.grok_upstream = Some(up.url(""));
+        cfg.grok_client_version = Some("9.9.9".to_string());
+        let w = controller(&cfg);
+        let res = w.refresh_quota_all().await;
+        assert_eq!(res["measured"], 1, "{res}");
+        let seen = up.seen.lock().unwrap().clone();
+        assert_eq!(seen[0].header("x-grok-client-version"), Some("9.9.9"));
+        w.record_grok_client_version("1.2.3");
+        let _ = w.refresh_quota_all().await;
+        assert_eq!(
+            up.seen.lock().unwrap()[1].header("x-grok-client-version"),
+            Some("1.2.3")
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_writes_coalesce_and_flush_lands_the_latest() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("teamclaude.json");
+        let cfg = config(PoolKind::Anthropic, "http://127.0.0.1:9", vec![oauth("a", PoolKind::Anthropic)]);
+        let w = WarmupController::new(AccountManager::from_config(&cfg), &cfg, Some(cfg_path.clone()));
+        for _ in 0..20 {
+            w.save_quota_snapshot_now();
+        }
+        w.commit_probe_template("claude-latest", "2023-06-01", None, None, false);
+        w.flush_quota_snapshot().await;
+        let text = std::fs::read_to_string(get_quota_cache_path(&cfg_path)).unwrap();
+        assert!(text.contains("claude-latest"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn startup_poll_runs_even_with_the_periodic_poll_off() {
+        let up = mock(|_| Reply {
+            status: 200,
+            headers: Vec::new(),
+            body: json!({ "rate_limit": { "primary_window": {
+                "window_minutes": 300, "used_percent": 10.0, "reset_after_seconds": 3600 } } })
+            .to_string(),
+            delay_ms: 0,
+        })
+        .await;
+        let mut cfg = config(PoolKind::Codex, &up.url("/backend-api/codex"), vec![oauth("c", PoolKind::Codex)]);
+        cfg.warmup_interval_ms = Some(0);
+        let w = controller(&cfg);
+        let (shut_tx, shut_rx) = watch::channel(false);
+        let handle = w.clone().spawn_background(3_600_000, true, shut_rx);
+        tokio::time::sleep(Duration::from_millis(2_500)).await;
+        assert_eq!(up.hits("/backend-api/wham/usage"), 1);
+        let _ = shut_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("background loop stops on shutdown")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn remeasure_account_polls_only_that_account() {
+        let up = mock(|_| {
+            reply(
+                200,
+                &json!({ "rate_limit": { "primary_window": {
+                    "window_minutes": 300, "used_percent": 10.0, "reset_after_seconds": 3600 } } })
+                .to_string(),
+            )
+        })
+        .await;
+        let cfg = config(
+            PoolKind::Codex,
+            &up.url("/backend-api/codex"),
+            vec![oauth("c1", PoolKind::Codex), oauth("c2", PoolKind::Codex)],
+        );
+        let w = controller(&cfg);
+        assert!(w.remeasure_account(id_of(&w, "c2")).await);
+        let seen = up.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].header("authorization"), Some("Bearer tok-c2"));
+        assert!(!w.remeasure_account(9_999).await, "unknown account");
+
+        let grok = config(PoolKind::Grok, &up.url(""), vec![oauth("g", PoolKind::Grok)]);
+        let wg = controller(&grok);
+        assert!(!wg.remeasure_account(id_of(&wg, "g")).await, "grok has no quota to poll");
+    }
+
+    #[test]
+    fn probe_body_carries_the_claude_code_line_only_when_due() {
+        let mut t = template("m", false);
+        assert!(build_probe_body(&t, "m", false).get("system").is_none());
+        assert_eq!(build_probe_body(&t, "m", true)["system"], json!(CLAUDE_CODE_SYSTEM_MARKER));
+        t.system = Some(json!([{ "type": "text", "text": format!("{CLAUDE_CODE_SYSTEM_MARKER} extra") }]));
+        assert_eq!(build_probe_body(&t, "m", false)["system"], json!(CLAUDE_CODE_SYSTEM_MARKER));
+        t.system = Some(json!("custom"));
+        assert_eq!(build_probe_body(&t, "x", false)["system"], json!("custom"));
+        assert_eq!(build_probe_body(&t, "x", false)["model"], json!("x"));
     }
 }

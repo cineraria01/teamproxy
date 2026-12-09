@@ -23,12 +23,32 @@ use teamproxy_core::byok::constant_time_key_matches;
 use teamproxy_core::config::{
     AccountConfig, PoolKind, RemoteClientConfig, RemoteConfig, DEFAULT_SWITCH_THRESHOLD,
 };
-use teamproxy_core::tls::build_http_client;
+use teamproxy_core::config::DEFAULT_MAX_REQUEST_BYTES;
+use teamproxy_core::tls::{build_http_client_with_timeouts, HttpTimeouts};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 use url::Url;
 
-type RelayBoxBody = http_body_util::combinators::BoxBody<Bytes, Infallible>;
+/// Relay response body. Its error type is `io::Error` so an upstream failure mid-stream aborts
+/// the client connection (the client sees a truncated chunked body) instead of a clean EOF.
+type RelayBoxBody = http_body_util::combinators::BoxBody<Bytes, std::io::Error>;
+
+/// TCP/TLS connect bound for the client-mode relay's upstream connection.
+const RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Hop-by-hop headers never relayed in either direction (`HOP_BY_HOP` in `src/remote-client.js`).
+const RELAY_HOP_BY_HOP: &[&str] = &[
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "proxy-connection",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+    "host",
+];
 
 pub const SERVE_HEADERS: &[&str] = &[
     "tailscale-user-login",
@@ -419,6 +439,9 @@ pub fn build_teamproxy_status(
                 "defaultModel": a.get("defaultModel").cloned().unwrap_or(Value::Null),
                 "gatewayCredit": q.get("gatewayCredit").cloned().unwrap_or(Value::Null),
                 "stale": a.get("quotaStale").and_then(|v| v.as_bool()).unwrap_or(false),
+                // Why an `error`-state account is out (`auth-revoked`, `refresh-failed`, …), so a
+                // remote GUI/CLI can show the cause instead of a bare "오류".
+                "errorReason": a.get("errorReason").cloned().unwrap_or(Value::Null),
             })
         })
         .collect();
@@ -445,7 +468,13 @@ pub fn valid_remote_token(token: &str) -> bool {
 }
 
 pub fn normalize_client_url(raw: &str, pool: PoolKind) -> Result<String> {
-    let port = pool.default_remote_port();
+    normalize_remote_origin(raw, &pool.default_remote_port().to_string())
+}
+
+/// Validate a remote pool address as a bare origin: `https://…`, or plain `http://` only on
+/// loopback, with no userinfo, path, query or fragment. `port_hint` only shapes the message.
+fn normalize_remote_origin(raw: &str, port_hint: &str) -> Result<String> {
+    let port = port_hint;
     let url = Url::parse(raw.trim()).map_err(|_| {
         anyhow!("주소가 아닙니다(https://<기계>.<tailnet>.ts.net:{port} 꼴).")
     })?;
@@ -466,16 +495,52 @@ pub fn normalize_client_url(raw: &str, pool: PoolKind) -> Result<String> {
     Ok(url.origin().ascii_serialization())
 }
 
+/// Default `remote_call` deadline (`remoteCall` `timeoutMs = 10_000` in `src/remote-client.js`).
+pub const REMOTE_CALL_TIMEOUT: Duration = Duration::from_secs(10);
+/// `/teamproxy/reload` re-measures every account on the pool, so it gets the longer deadline the
+/// JS client passes for it (`timeoutMs: 120_000`).
+pub const REMOTE_RELOAD_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The deadline `remote_call` uses for `path`.
+pub fn remote_call_timeout_for(path: &str) -> Duration {
+    if path.split('?').next() == Some("/teamproxy/reload") {
+        REMOTE_RELOAD_TIMEOUT
+    } else {
+        REMOTE_CALL_TIMEOUT
+    }
+}
+
+/// One call to the remote pool surface with the per-path default deadline
+/// (see [`remote_call_timeout_for`]).
 pub async fn remote_call(
     client_cfg: &RemoteClientConfig,
     method: Method,
     path: &str,
     body: Option<&Value>,
 ) -> Result<Value> {
+    remote_call_with_timeout(client_cfg, method, path, body, remote_call_timeout_for(path)).await
+}
+
+/// One call to the remote pool surface. Fails with a one-line Korean cause on transport errors,
+/// timeouts, non-2xx answers, and 2xx answers whose body is not a JSON object/array.
+pub async fn remote_call_with_timeout(
+    client_cfg: &RemoteClientConfig,
+    method: Method,
+    path: &str,
+    body: Option<&Value>,
+    timeout: Duration,
+) -> Result<Value> {
     if !valid_remote_token(&client_cfg.token) {
         return Err(anyhow!("설정의 원격 토큰이 올바르지 않습니다."));
     }
-    let http_client = build_http_client(Some(Duration::from_secs(10)), false)?;
+    let http_client = build_http_client_with_timeouts(
+        HttpTimeouts {
+            connect: Some(timeout.min(REMOTE_CALL_TIMEOUT)),
+            read: None,
+            total: Some(timeout),
+        },
+        false,
+    )?;
     let url = format!("{}{}", client_cfg.url.trim_end_matches('/'), path);
     let mut req = http_client
         .request(method, &url)
@@ -483,12 +548,31 @@ pub async fn remote_call(
     if let Some(b) = body {
         req = req.json(b);
     }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| anyhow!("원격 풀에 못 닿습니다({}): {}", client_cfg.url, e))?;
+    let resp = req.send().await.map_err(|e| {
+        // Only the cause, never the full error text (it could quote request details).
+        let cause = if e.is_timeout() {
+            format!("{}초 안에 답이 없음", timeout.as_secs_f64())
+        } else if e.is_connect() {
+            "연결 실패".to_string()
+        } else if e.is_redirect() {
+            "리디렉션 거부".to_string()
+        } else {
+            "요청 실패".to_string()
+        };
+        anyhow!("원격 풀에 못 닿습니다({}): {cause}", client_cfg.url)
+    })?;
     let status = resp.status().as_u16();
-    let data: Value = resp.json().await.unwrap_or(Value::Null);
+    let data: Value = match resp.bytes().await {
+        Ok(raw) => serde_json::from_slice(&raw).unwrap_or(Value::Null),
+        Err(e) if e.is_timeout() => {
+            return Err(anyhow!(
+                "원격 풀에 못 닿습니다({}): {}초 안에 답이 없음",
+                client_cfg.url,
+                timeout.as_secs_f64()
+            ))
+        }
+        Err(_) => Value::Null,
+    };
     if status == 409 && data.get("error").and_then(|v| v.as_str()) == Some("account_changed") {
         return Err(anyhow!(
             "account_changed: {}번은 지금 {}",
@@ -510,6 +594,9 @@ pub async fn remote_call(
             .and_then(|v| v.as_str())
             .unwrap_or("");
         return Err(anyhow!("원격 오류 HTTP {status}: {msg}"));
+    }
+    if !(data.is_object() || data.is_array()) {
+        return Err(anyhow!("원격 응답을 읽을 수 없습니다(HTTP {status})."));
     }
     Ok(data)
 }
@@ -535,12 +622,26 @@ pub async fn start_remote_relay_on_port(
     remote_url: String,
     remote_token: String,
 ) -> Result<(u16, watch::Sender<bool>)> {
+    // The relay injects the token into every request, so both are checked before listening:
+    // a malformed origin or a token with non-printable bytes must not reach the wire.
+    if !valid_remote_token(&remote_token) {
+        return Err(anyhow!("설정의 원격 토큰이 올바르지 않습니다."));
+    }
+    let origin = normalize_remote_origin(&remote_url, "<포트>")?;
     let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], bind_port))).await?;
     let port = listener.local_addr()?.port();
     let (shut_tx, mut shut_rx) = watch::channel(false);
-    let target_base = Arc::new(remote_url.trim_end_matches('/').to_string());
+    let target_base = Arc::new(origin);
     let token = Arc::new(remote_token);
-    let client = Arc::new(build_http_client(None, false)?);
+    // Connect is bounded; the response side has no deadline (SSE streams run for minutes).
+    let client = Arc::new(build_http_client_with_timeouts(
+        HttpTimeouts {
+            connect: Some(RELAY_CONNECT_TIMEOUT),
+            read: None,
+            total: None,
+        },
+        false,
+    )?);
 
     tokio::spawn(async move {
         loop {
@@ -574,7 +675,54 @@ pub async fn start_remote_relay_on_port(
 }
 
 fn relay_full_body(bytes: impl Into<Bytes>) -> RelayBoxBody {
-    BodyExt::boxed(Full::new(bytes.into()).map_err(|never| match never {}))
+    BodyExt::boxed(Full::new(bytes.into()).map_err(|never: Infallible| match never {}))
+}
+
+fn relay_error(status: StatusCode, message: &str) -> Response<RelayBoxBody> {
+    let error_type = if status == StatusCode::BAD_REQUEST || status == StatusCode::PAYLOAD_TOO_LARGE {
+        "invalid_request_error"
+    } else {
+        "remote_error"
+    };
+    Response::builder()
+        .status(status)
+        .header("content-type", "application/json")
+        .body(relay_full_body(Bytes::from(
+            json!({ "type": "error", "error": { "type": error_type, "message": message } }).to_string(),
+        )))
+        .unwrap()
+}
+
+/// A request target the relay may append to the remote origin: origin-form only (`/path`), never
+/// `//host/...` (which would re-point the URL authority), absolute-form, or `*`.
+pub fn is_origin_form_target(target: &str) -> bool {
+    target.starts_with('/') && !target.starts_with("//")
+}
+
+/// Header names listed in `Connection` (dynamic hop-by-hop headers), lowercased.
+fn connection_listed_headers(headers: &HeaderMap) -> Vec<String> {
+    headers
+        .get_all(http::header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(|n| n.trim().to_ascii_lowercase())
+        .filter(|n| !n.is_empty())
+        .collect()
+}
+
+/// Copy `headers` minus hop-by-hop, `Connection`-listed, and the extra `drop` names.
+fn relayable_headers<'a>(
+    headers: &'a HeaderMap,
+    drop: &'a [&'a str],
+) -> impl Iterator<Item = (&'a http::HeaderName, &'a http::HeaderValue)> + 'a {
+    let listed = connection_listed_headers(headers);
+    headers.iter().filter(move |(name, _)| {
+        let lower = name.as_str();
+        !RELAY_HOP_BY_HOP.contains(&lower)
+            && !drop.contains(&lower)
+            && !listed.iter().any(|l| l == lower)
+    })
 }
 
 fn is_local_pool_status_path(path_and_query: &str) -> bool {
@@ -598,6 +746,15 @@ async fn relay_one(
     client: &reqwest::Client,
 ) -> Response<RelayBoxBody> {
     let method = req.method().clone();
+    // Only origin-form targets are appended to the remote origin; absolute-form (`http://x/…`),
+    // `//authority/…` or `*` would let a local caller re-point the request (and the token).
+    let raw_target = req.uri().to_string();
+    if req.uri().scheme().is_some() || req.uri().authority().is_some() || !is_origin_form_target(&raw_target) {
+        return relay_error(
+            StatusCode::BAD_REQUEST,
+            "Request target must be a path beginning with a single /.",
+        );
+    }
     let path_and_query = req
         .uri()
         .path_and_query()
@@ -611,36 +768,31 @@ async fn relay_one(
     };
     let url = format!("{target_base}{effective_path}");
     let mut outbound = client.request(method, &url);
-    for (name, val) in req.headers() {
-        let lower = name.as_str();
-        if matches!(
-            lower,
-            "host"
-                | "connection"
-                | "keep-alive"
-                | "transfer-encoding"
-                | "te"
-                | "trailer"
-                | "upgrade"
-                | "proxy-connection"
-                | "authorization"
-                | "x-api-key"
-                | "content-length"
-        ) {
-            continue;
-        }
+    // The client's own credentials are dropped (the remote pool injects its account's), and
+    // `accept-encoding` is left to reqwest: it then negotiates only codecs it decodes itself, so
+    // the relayed body is always identity (a client-requested `zstd` would otherwise arrive
+    // undecoded with its `content-encoding` stripped below).
+    for (name, val) in relayable_headers(
+        req.headers(),
+        &["authorization", "x-api-key", "content-length", "accept-encoding"],
+    ) {
         outbound = outbound.header(name, val);
     }
-    if !token.is_empty() {
-        outbound = outbound.header("x-api-key", token);
-    }
-    let body_bytes = match req.into_body().collect().await {
+    outbound = outbound.header("x-api-key", token);
+    let body_bytes = match http_body_util::Limited::new(req.into_body(), DEFAULT_MAX_REQUEST_BYTES)
+        .collect()
+        .await
+    {
         Ok(b) => b.to_bytes(),
-        Err(_) => {
-            return Response::builder()
-                .status(StatusCode::BAD_REQUEST)
-                .body(relay_full_body(Bytes::from_static(b"invalid body")))
-                .unwrap();
+        Err(err) => {
+            return if err.is::<http_body_util::LengthLimitError>() {
+                relay_error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    &format!("Request body exceeds {DEFAULT_MAX_REQUEST_BYTES} bytes."),
+                )
+            } else {
+                relay_error(StatusCode::BAD_REQUEST, "Request body could not be read.")
+            };
         }
     };
     if !body_bytes.is_empty() {
@@ -687,28 +839,38 @@ async fn relay_one(
                     .unwrap();
             }
             let mut builder = Response::builder().status(status);
-            for (name, val) in resp.headers() {
-                let lower = name.as_str();
-                if matches!(
-                    lower,
-                    "connection"
-                        | "transfer-encoding"
-                        | "keep-alive"
-                        | "content-length"
-                        | "content-encoding"
-                ) {
-                    continue;
-                }
+            // reqwest already decoded the body, so its length/encoding headers no longer apply.
+            for (name, val) in relayable_headers(resp.headers(), &["content-length", "content-encoding"]) {
                 builder = builder.header(name, val);
             }
-            let (tx, rx) = mpsc::channel::<std::result::Result<Frame<Bytes>, Infallible>>(32);
+            let (tx, rx) = mpsc::channel::<std::result::Result<Frame<Bytes>, std::io::Error>>(32);
             tokio::spawn(async move {
-                while let Ok(Some(chunk)) = resp.chunk().await {
-                    if chunk.is_empty() {
-                        continue;
-                    }
-                    if tx.send(Ok(Frame::data(chunk))).await.is_err() {
-                        break;
+                loop {
+                    let next = tokio::select! {
+                        // The local client went away: stop reading (and drop) the upstream body.
+                        _ = tx.closed() => break,
+                        next = resp.chunk() => next,
+                    };
+                    match next {
+                        Ok(Some(chunk)) => {
+                            if chunk.is_empty() {
+                                continue;
+                            }
+                            if tx.send(Ok(Frame::data(chunk))).await.is_err() {
+                                break;
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(err) => {
+                            // Propagate: hyper aborts the response so the client sees truncation.
+                            let _ = tx
+                                .send(Err(std::io::Error::other(format!(
+                                    "remote relay upstream body failed: {}",
+                                    if err.is_timeout() { "timeout" } else { "stream error" }
+                                ))))
+                                .await;
+                            break;
+                        }
                     }
                 }
             });
@@ -719,14 +881,20 @@ async fn relay_one(
                 .body(BodyExt::boxed(StreamBody::new(stream)))
                 .unwrap()
         }
-        Err(err) => Response::builder()
-            .status(StatusCode::BAD_GATEWAY)
-            .header("content-type", "application/json")
-            .body(relay_full_body(Bytes::from(
-                json!({ "error": { "type": "api_error", "message": format!("Remote relay failed: {err}") } })
-                    .to_string(),
-            )))
-            .unwrap(),
+        Err(err) => {
+            // Only the cause: reqwest's text could quote request details.
+            let cause = if err.is_timeout() {
+                "timeout"
+            } else if err.is_connect() {
+                "connect"
+            } else {
+                "request"
+            };
+            relay_error(
+                StatusCode::BAD_GATEWAY,
+                &format!("원격 풀 연결 오류: {cause}"),
+            )
+        }
     }
 }
 

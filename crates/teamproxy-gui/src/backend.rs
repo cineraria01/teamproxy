@@ -2462,7 +2462,7 @@ pub async fn byok_set_allow_local(pool: PoolKind, allow: bool) -> Result<String,
     })
     .map_err(|e| e.to_string())?;
     let port = pool_effective_port(&cfg_path, &updated);
-    if updated.byok.as_ref().is_some_and(|b| b.enabled) {
+    if updated.byok.as_ref().is_some_and(|b| b.enabled == Some(true)) {
         if let Some(client) = local_http_client(2000) {
             let _ = apply_control_auth(
                 client.post(format!("http://127.0.0.1:{port}/teamproxy/byok/enable")),

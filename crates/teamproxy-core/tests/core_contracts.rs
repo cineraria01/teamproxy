@@ -59,7 +59,7 @@ fn example_configs_deserialize_and_roundtrip_losslessly() {
     let claude_cfg: TeamProxyConfig = parse_json_text(&claude_raw).unwrap();
     assert_eq!(claude_cfg.proxy.port, 3456);
     assert_eq!(claude_cfg.accounts.len(), 3);
-    assert!(!claude_cfg.byok.as_ref().unwrap().enabled);
+    assert_eq!(claude_cfg.byok.as_ref().unwrap().enabled, Some(false));
     assert_eq!(claude_cfg.accounts[2].enabled, Some(false));
     let claude_rt: TeamProxyConfig =
         parse_json_text(&serde_json::to_string_pretty(&claude_cfg).unwrap()).unwrap();

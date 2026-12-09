@@ -367,6 +367,11 @@ pub fn send_sighup(_pid: u32) -> Result<bool> {
     Ok(false)
 }
 
+pub fn create_private_dir_all(path: &Path) -> Result<()> {
+    fs::create_dir_all(path)?;
+    Ok(())
+}
+
 pub fn write_atomic_file(path: &Path, content: &[u8], _secret_mode: bool) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;

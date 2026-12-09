@@ -4,8 +4,9 @@
 //! coalesced OAuth token refresh, and quota snapshot persistence.
 
 use crate::codex_reset_credits::{
-    is_codex_reset_credit_pending, parse_codex_reset_credits_available,
-    within_codex_reset_credit_grace, CodexResetCreditsConfig, ResetCreditOutcome,
+    classify_reset_credit_outcome, is_codex_reset_credit_pending,
+    parse_codex_reset_credits_available, within_codex_reset_credit_grace,
+    CodexResetCreditsConfig, ResetCreditOutcome, ResetCreditOutcomeKind,
 };
 use crate::config::{
     disk_is_staler, is_token_expiring_soon, normalize_expires_at, now_ms, same_account_identity,
@@ -31,8 +32,10 @@ use http::HeaderMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::sync::oneshot;
 use tracing::{error, info};
@@ -93,6 +96,51 @@ pub fn threshold_consistent_pct(util: f64, switch_threshold: f64) -> i64 {
     }
 }
 
+/// `anthropic-ratelimit-unified-<7d_label>-<utilization|reset>` → `(label, field)`, with the
+/// label shape the JS reference accepts (`7d_[a-z0-9_]{1,61}`).
+fn parse_model_weekly_header(key: &str) -> Option<(&str, &str)> {
+    let rest = key.strip_prefix("anthropic-ratelimit-unified-")?;
+    let (label, field) = if let Some(l) = rest.strip_suffix("-utilization") {
+        (l, "utilization")
+    } else {
+        (rest.strip_suffix("-reset")?, "reset")
+    };
+    let tail = label.strip_prefix("7d_")?;
+    let ok = (1..=61).contains(&tail.len())
+        && tail
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    ok.then_some((label, field))
+}
+
+/// Fold a fresh Grok meter into the stored one: fields the response carried win, fields it
+/// lacked keep their previous value, and the headline utilization is the fuller of the merged
+/// requests/tokens meters.
+fn merge_grok_rate_limit(prev: Option<&GrokRateLimit>, next: GrokRateLimit) -> GrokRateLimit {
+    let Some(prev) = prev else {
+        return next;
+    };
+    let mut merged = GrokRateLimit {
+        requests_limit: next.requests_limit.or(prev.requests_limit),
+        requests_remaining: next.requests_remaining.or(prev.requests_remaining),
+        tokens_limit: next.tokens_limit.or(prev.tokens_limit),
+        tokens_remaining: next.tokens_remaining.or(prev.tokens_remaining),
+        utilization: None,
+        at: next.at.or(prev.at),
+    };
+    merged.utilization = [
+        (merged.requests_limit, merged.requests_remaining),
+        (merged.tokens_limit, merged.tokens_remaining),
+    ]
+    .into_iter()
+    .filter_map(|(l, r)| {
+        let (l, r) = (l?, r?);
+        (l > 0).then(|| (1.0 - r as f64 / l as f64).clamp(0.0, 1.0))
+    })
+    .reduce(f64::max);
+    merged
+}
+
 fn parse_iso_ms(raw: &str) -> Option<i64> {
     DateTime::parse_from_rfc3339(raw)
         .ok()
@@ -106,17 +154,37 @@ fn iso_from_ms(ms: i64) -> String {
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
+/// `null` (or a missing field, with `#[serde(default)]`) reads as the type's default, so an older
+/// or hand-edited `.quota.json` never fails the whole snapshot.
+fn null_default<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+}
+
+/// An optional nested section that fails to parse reads as absent instead of failing the
+/// snapshot (the section is re-measured on the next poll).
+fn lenient_option<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let v = Option::<Value>::deserialize(d)?;
+    Ok(v.and_then(|v| serde_json::from_value(v).ok()))
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct ModelWeeklyWindow {
     pub utilization: Option<f64>,
     pub reset: Option<i64>,
-    #[serde(default)]
     pub at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct QuotaState {
     pub tokens_limit: Option<i64>,
     pub tokens_remaining: Option<i64>,
@@ -134,31 +202,46 @@ pub struct QuotaState {
     pub codex_reset_credits_at: Option<i64>,
     pub codex_reset_credit_last_at: Option<i64>,
     pub codex_reset_credit_last_outcome: Option<String>,
-    #[serde(default)]
+    #[serde(deserialize_with = "null_default")]
     pub codex_reset_credits_consumed: i64,
     pub codex_reset_credit_reset_at: Option<i64>,
-    #[serde(default)]
+    #[serde(deserialize_with = "null_default")]
     pub model_weekly: HashMap<String, ModelWeeklyWindow>,
     pub resets_at: Option<String>,
     pub tokens_reset: Option<String>,
     pub requests_reset: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_option"
+    )]
     pub agy_groups: Option<AgyGroups>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub agy_quota_at: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_option"
+    )]
     pub grok_rate_limit: Option<GrokRateLimit>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_option"
+    )]
     pub cursor_usage: Option<CursorUsage>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_option"
+    )]
     pub gateway_credit: Option<GatewayCreditInfo>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct UsageStats {
+    #[serde(deserialize_with = "null_default")]
     pub total_input_tokens: u64,
+    #[serde(deserialize_with = "null_default")]
     pub total_output_tokens: u64,
+    #[serde(deserialize_with = "null_default")]
     pub total_requests: u64,
     pub last_used: Option<String>,
 }
@@ -288,23 +371,28 @@ pub struct SavedManualAccount {
     pub account_uuid: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct SavedAccountQuota {
     pub account_uuid: Option<String>,
+    #[serde(deserialize_with = "null_default")]
     pub name: String,
+    #[serde(deserialize_with = "null_default")]
     pub quota: QuotaState,
     pub rate_limited_until: Option<i64>,
+    #[serde(deserialize_with = "null_default")]
     pub usage: UsageStats,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct QuotaSnapshot {
     pub current_account: Option<String>,
+    #[serde(deserialize_with = "lenient_option")]
     pub manual_account: Option<SavedManualAccount>,
+    #[serde(deserialize_with = "null_default")]
     pub accounts: Vec<SavedAccountQuota>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub probe_template: Option<Value>,
 }
 
@@ -355,6 +443,13 @@ struct ManagerState {
     waiters: VecDeque<Waiter>,
     auth_unjudged_logged: bool,
     endpoints: RefreshEndpoints,
+    /// Codex single-active-account: a serving account removed while it still had requests in
+    /// flight keeps the pool single-active until those drain (`(id, remaining inflight)`).
+    draining_serving: Option<(u64, usize)>,
+    /// Metadata transitions waiting for the `on_account_meta_change` hook (flushed on unlock).
+    meta_events: Vec<AccountMetaEvent>,
+    /// No agy OAuth client recovery before this instant (set after a failed attempt).
+    agy_recover_paused_until: i64,
 }
 
 /// One successful OAuth refresh, handed to the `on_token_refresh` hook so the server can persist
@@ -372,13 +467,148 @@ pub struct TokenRefreshEvent {
 
 pub type TokenRefreshHook = Arc<dyn Fn(TokenRefreshEvent) + Send + Sync>;
 
+/// An agy OAuth client (`client_id` + `client_secret`) re-resolved by the recovery hook.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgyOAuthClientPair {
+    pub client_id: String,
+    pub client_secret: String,
+}
+
+pub type AgyOAuthRecoverFuture =
+    Pin<Box<dyn Future<Output = anyhow::Result<AgyOAuthClientPair>> + Send + 'static>>;
+/// Called with the secret the token endpoint just refused (`invalid_client`), or `None` when no
+/// client was configured at all. Re-resolves the client (disk config first, then binary scan +
+/// probe) and persists it; the manager coalesces callers and pauses 5 minutes after a failure.
+pub type AgyOAuthRecoverHook = Arc<dyn Fn(Option<String>) -> AgyOAuthRecoverFuture + Send + Sync>;
+
+/// Per-account metadata the request/refresh path changed and the server should persist to disk.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AccountMetaChange {
+    /// Codex `subscriptionCancellation` ("scheduled" ⇄ "ended"); `None` clears it.
+    SubscriptionCancellation(Option<SubscriptionCancellation>),
+    /// Anthropic `subscriptionDisabled` (organization access denied).
+    SubscriptionDisabled(bool),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AccountMetaEvent {
+    pub account_id: u64,
+    pub account_uuid: Option<String>,
+    pub name: String,
+    pub change: AccountMetaChange,
+}
+
+pub type AccountMetaHook = Arc<dyn Fn(AccountMetaEvent) + Send + Sync>;
+
+/// Automatic-policy guards for a Codex reset-credit redemption (`None` = operator, no guards).
+#[derive(Debug, Clone, Copy)]
+pub struct ResetCreditEligibility<'a> {
+    pub cfg: &'a CodexResetCreditsConfig,
+    pub model: Option<&'a str>,
+}
+
+/// Result of one (possibly shared) Codex reset-credit redemption.
+#[derive(Debug, Clone)]
+pub struct ResetCreditRedeemResult {
+    /// Windows were reset and the account is routable again.
+    pub reset: bool,
+    pub kind: ResetCreditOutcomeKind,
+    pub outcome: ResetCreditOutcome,
+    /// This caller joined a redemption another caller had in flight on the same account.
+    pub joined: bool,
+}
+
+/// Per-account single-flight slot for reset-credit redemption.
+#[derive(Default)]
+struct ResetCreditFlight {
+    lock: tokio::sync::Mutex<()>,
+    generation: AtomicU64,
+    last: Mutex<Option<ResetCreditRedeemResult>>,
+}
+
+/// Upper bound on remembered connection/session affinity keys.
+pub const AFFINITY_MAX_ENTRIES: usize = 4096;
+/// Upper bound on model-scoped weekly windows kept per account (JS `MODEL_WEEKLY_MAX_ENTRIES`).
+pub const MODEL_WEEKLY_MAX_ENTRIES: usize = 64;
+/// Pause after a failed agy OAuth client recovery before another attempt.
+pub const AGY_RECOVER_PAUSE_MS: i64 = REFRESH_SWEEP_RETRY_MS;
+
 /// Thread-safe, async-capable account manager shared across proxy handlers, warmup loops, and CLI/control APIs.
 #[derive(Clone)]
 pub struct AccountManager {
     state: Arc<Mutex<ManagerState>>,
     refresh_locks: Arc<tokio::sync::Mutex<HashMap<u64, Arc<tokio::sync::Mutex<()>>>>>,
     token_refresh_hook: Arc<Mutex<Option<TokenRefreshHook>>>,
+    account_meta_hook: Arc<Mutex<Option<AccountMetaHook>>>,
+    agy_recover_hook: Arc<Mutex<Option<AgyOAuthRecoverHook>>>,
+    agy_recover_lock: Arc<tokio::sync::Mutex<()>>,
+    reset_credit_flights: Arc<Mutex<HashMap<u64, Arc<ResetCreditFlight>>>>,
     sweep_in_flight: Arc<AtomicBool>,
+}
+
+/// State lock that hands metadata events queued during the critical section to the
+/// `on_account_meta_change` hook after the lock is released.
+struct StateGuard<'a> {
+    guard: Option<MutexGuard<'a, ManagerState>>,
+    hook: &'a Mutex<Option<AccountMetaHook>>,
+}
+
+impl std::ops::Deref for StateGuard<'_> {
+    type Target = ManagerState;
+    fn deref(&self) -> &ManagerState {
+        self.guard.as_ref().expect("state guard alive")
+    }
+}
+
+impl std::ops::DerefMut for StateGuard<'_> {
+    fn deref_mut(&mut self) -> &mut ManagerState {
+        self.guard.as_mut().expect("state guard alive")
+    }
+}
+
+impl Drop for StateGuard<'_> {
+    fn drop(&mut self) {
+        let Some(mut guard) = self.guard.take() else {
+            return;
+        };
+        if guard.meta_events.is_empty() {
+            return;
+        }
+        let events = std::mem::take(&mut guard.meta_events);
+        drop(guard);
+        let hook = self.hook.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            for event in events {
+                hook(event);
+            }
+        }
+    }
+}
+
+/// Owns a queued acquire's receiver. On drop without delivery (timeout, or the acquire future
+/// dropped by a disconnecting client) it closes the channel so `drain_waiters` can no longer
+/// hand it a slot, returns a slot that was already sent but never received, and prunes closed
+/// waiters from the queue.
+struct WaiterGuard<'a> {
+    am: &'a AccountManager,
+    rx: Option<oneshot::Receiver<Option<AcquiredAccount>>>,
+}
+
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        let Some(mut rx) = self.rx.take() else {
+            return;
+        };
+        rx.close();
+        if let Ok(Some(acct)) = rx.try_recv() {
+            self.am.release_account(acct.id);
+        } else {
+            self.am
+                .lock_state()
+                .waiters
+                .retain(|w| !w.tx.is_closed());
+        }
+    }
 }
 
 /// Clears the token-sweep single-flight flag even when the sweep future is dropped mid-await.
@@ -453,10 +683,24 @@ impl AccountManager {
                 waiters: VecDeque::new(),
                 auth_unjudged_logged: false,
                 endpoints,
+                draining_serving: None,
+                meta_events: Vec::new(),
+                agy_recover_paused_until: 0,
             })),
             refresh_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             token_refresh_hook: Arc::new(Mutex::new(None)),
+            account_meta_hook: Arc::new(Mutex::new(None)),
+            agy_recover_hook: Arc::new(Mutex::new(None)),
+            agy_recover_lock: Arc::new(tokio::sync::Mutex::new(())),
+            reset_credit_flights: Arc::new(Mutex::new(HashMap::new())),
             sweep_in_flight: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn lock_state(&self) -> StateGuard<'_> {
+        StateGuard {
+            guard: Some(self.state.lock().unwrap()),
+            hook: &self.account_meta_hook,
         }
     }
 
@@ -469,28 +713,100 @@ impl AccountManager {
         *self.token_refresh_hook.lock().unwrap() = Some(Arc::new(hook));
     }
 
+    /// Register the hook called (outside the state lock) whenever the request/refresh path
+    /// changes per-account metadata the config file stores: Codex `subscriptionCancellation`
+    /// ("scheduled" ⇄ "ended") and Anthropic `subscriptionDisabled`. Replaces any previous hook.
+    pub fn on_account_meta_change<F>(&self, hook: F)
+    where
+        F: Fn(AccountMetaEvent) + Send + Sync + 'static,
+    {
+        *self.account_meta_hook.lock().unwrap() = Some(Arc::new(hook));
+    }
+
+    /// Register the agy OAuth client recovery hook (see [`AgyOAuthRecoverHook`]). An agy refresh
+    /// the token endpoint answers with `invalid_client` calls it once (coalesced across accounts,
+    /// paused [`AGY_RECOVER_PAUSE_MS`] after a failure) and retries with the resolved client.
+    pub fn set_agy_oauth_recover<F, Fut>(&self, hook: F)
+    where
+        F: Fn(Option<String>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = anyhow::Result<AgyOAuthClientPair>> + Send + 'static,
+    {
+        let hook: AgyOAuthRecoverHook = Arc::new(move |rejected| Box::pin(hook(rejected)));
+        *self.agy_recover_hook.lock().unwrap() = Some(hook);
+    }
+
+    /// The agy OAuth client currently used for refreshes `(client_id, client_secret)`.
+    pub fn agy_oauth_client(&self) -> (Option<String>, Option<String>) {
+        let st = self.lock_state();
+        (
+            st.endpoints.agy_client_id.clone(),
+            st.endpoints.agy_client_secret.clone(),
+        )
+    }
+
+    /// Anthropic organization-access flag (`403` "subscription disabled" sets it, a later 2xx
+    /// clears it). Parks / heals the account and queues a metadata event when the value changes.
+    /// Returns true when the stored flag changed.
+    pub fn set_subscription_disabled(&self, account_id: u64, disabled: bool) -> bool {
+        let mut st = self.lock_state();
+        let now = now_ms();
+        let Some(pos) = st.index_of_id(account_id) else {
+            return false;
+        };
+        if st.accounts[pos].provider != PoolKind::Anthropic {
+            return false;
+        }
+        let a = &mut st.accounts[pos];
+        let previous = a.subscription_disabled;
+        let mut healed = false;
+        if disabled {
+            a.subscription_disabled = true;
+            a.status = AccountStatus::Error;
+            a.error_reason = Some("subscription-disabled".to_string());
+            a.error_from_refresh = false;
+        } else {
+            a.subscription_disabled = false;
+            if a.status == AccountStatus::Error
+                && a.error_reason.as_deref() == Some("subscription-disabled")
+            {
+                a.status = AccountStatus::Active;
+                a.error_reason = None;
+                a.error_from_refresh = false;
+                healed = true;
+            }
+        }
+        let changed = previous != disabled;
+        if changed {
+            st.queue_meta(pos, AccountMetaChange::SubscriptionDisabled(disabled));
+        }
+        if healed {
+            st.drain_waiters(now);
+        }
+        changed
+    }
+
     pub fn pool_kind(&self) -> PoolKind {
-        self.state.lock().unwrap().provider
+        self.lock_state().provider
     }
 
     pub fn account_count(&self) -> usize {
-        self.state.lock().unwrap().accounts.len()
+        self.lock_state().accounts.len()
     }
 
     pub fn set_single_active_account(&self, enabled: bool) {
-        self.state.lock().unwrap().single_active_account = enabled;
+        self.lock_state().single_active_account = enabled;
     }
 
     pub fn set_switch_threshold(&self, threshold: f64) {
-        self.state.lock().unwrap().switch_threshold = threshold;
+        self.lock_state().switch_threshold = threshold;
     }
 
     pub fn set_endpoints(&self, endpoints: RefreshEndpoints) {
-        self.state.lock().unwrap().endpoints = endpoints;
+        self.lock_state().endpoints = endpoints;
     }
 
     pub fn total_capacity(&self) -> usize {
-        let st = self.state.lock().unwrap();
+        let st = self.lock_state();
         let caps: usize = st
             .accounts
             .iter()
@@ -500,7 +816,7 @@ impl AccountManager {
     }
 
     pub fn usable_count(&self) -> usize {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.lock_state();
         let now = now_ms();
         let ids: Vec<u64> = st.accounts.iter().map(|a| a.id).collect();
         let mut count = 0;
@@ -513,7 +829,7 @@ impl AccountManager {
     }
 
     pub fn add_account(&self, cfg: &AccountConfig) -> u64 {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.lock_state();
         let id = st.next_id;
         st.next_id += 1;
         let idx = st.accounts.len();
@@ -524,32 +840,31 @@ impl AccountManager {
     }
 
     pub fn remove_account_by_index(&self, index: usize) -> bool {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.lock_state();
         if index >= st.accounts.len() {
             return false;
         }
-        let removed = st.accounts.remove(index);
-        for (i, a) in st.accounts.iter_mut().enumerate() {
-            a.index = i;
+        let was_manual = st
+            .accounts
+            .get(index)
+            .is_some_and(|a| st.manual_account_id == Some(a.id));
+        st.remove_at(index);
+        let now = now_ms();
+        st.drain_waiters(now);
+        // A released manual pick hands the order back to use-or-lose ranking at once.
+        if was_manual {
+            st.reprioritize(now);
         }
-        if st.current_index >= st.accounts.len() {
-            st.current_index = st.accounts.len().saturating_sub(1);
-        } else if st.current_index > index {
-            st.current_index -= 1;
-        }
-        if st.manual_account_id == Some(removed.id) {
-            st.manual_account_id = None;
-            info!(
-                "[TeamClaude] Manual account \"{}\" released: removed — back to the automatic order",
-                removed.name
-            );
-        }
-        st.drain_waiters(now_ms());
         true
     }
 
+    /// Forget a connection/session affinity key (call when the connection closes).
+    pub fn forget_affinity(&self, key: &str) {
+        self.lock_state().affinity.remove(key);
+    }
+
     pub fn set_enabled(&self, name: &str, enabled: bool) -> bool {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.lock_state();
         let Some(pos) = st.accounts.iter().position(|a| a.name == name) else {
             return false;
         };
@@ -561,7 +876,7 @@ impl AccountManager {
     }
 
     pub fn set_priority(&self, name: &str, priority: Option<i64>) -> bool {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.lock_state();
         let Some(pos) = st.accounts.iter().position(|a| a.name == name) else {
             return false;
         };
@@ -571,7 +886,7 @@ impl AccountManager {
     }
 
     pub fn apply_startup_priority(&self) -> bool {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.lock_state();
         let now = now_ms();
         if st.manual_now(now).is_some() {
             return false;
@@ -606,7 +921,7 @@ impl AccountManager {
 
     /// Manually select an account to serve without changing priority numbers or config.
     pub fn use_account(&self, name: &str) -> ManualUseOutcome {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.lock_state();
         let now = now_ms();
         let Some(id) = st.accounts.iter().find(|a| a.name == name).map(|a| a.id) else {
             return ManualUseOutcome {
@@ -641,13 +956,13 @@ impl AccountManager {
 
     /// Return to automatic use-or-lose ordering immediately.
     pub fn release_manual(&self) -> Option<String> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.lock_state();
         st.release_manual_inner("auto requested", true, now_ms())
     }
 
     /// Rotate active account away from the current (or failed UUID) account.
     pub fn rotate_active_account(&self, model: Option<&str>, failed_uuid: Option<&str>) -> Value {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.lock_state();
         let now = now_ms();
         let failed_id = match failed_uuid {
             Some(u) => st
@@ -696,7 +1011,7 @@ impl AccountManager {
         exclude: Option<&HashSet<u64>>,
         model: Option<&str>,
     ) -> Option<AcquiredAccount> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.lock_state();
         let id = st.get_active_account_id(exclude, model, now_ms())?;
         st.account_by_id(id).map(AcquiredAccount::from)
     }
@@ -712,13 +1027,15 @@ impl AccountManager {
         preferred_uuid: Option<&str>,
     ) -> Option<AcquiredAccount> {
         let rx = {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.lock_state();
             let now = now_ms();
             if let Some(acct) =
                 st.try_acquire(exclude, affinity_key, model, preferred_uuid, now)
             {
                 return Some(acct);
             }
+            // Waiters whose acquire future was dropped must not count against the depth cap.
+            st.waiters.retain(|w| !w.tx.is_closed());
             if timeout_ms == 0 || st.waiters.len() >= st.max_queue_depth {
                 return None;
             }
@@ -749,21 +1066,39 @@ impl AccountManager {
             rx
         };
 
-        match tokio::time::timeout(Duration::from_millis(timeout_ms), rx).await {
-            Ok(Ok(acct)) => acct,
+        // The guard owns the receiver: a timeout, or the caller dropping this future (client
+        // disconnect, request timeout), closes it and hands back any slot already sent.
+        let mut waiter = WaiterGuard {
+            am: self,
+            rx: Some(rx),
+        };
+        let rx = waiter.rx.as_mut().expect("receiver present");
+        let res = tokio::time::timeout(Duration::from_millis(timeout_ms), rx).await;
+        match res {
+            Ok(Ok(acct)) => {
+                // Delivered to this caller: the slot is now the caller's to release.
+                waiter.rx = None;
+                acct
+            }
             _ => None,
         }
     }
 
     /// Release a previously acquired concurrency slot and wake eligible queued waiters.
     pub fn release_account(&self, account_id: u64) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.lock_state();
         let became_zero = if let Some(a) = st.account_by_id_mut(account_id) {
             if a.inflight > 0 {
                 a.inflight -= 1;
             }
             a.inflight == 0
         } else {
+            // A slot of a removed account: it may be the serving account still draining.
+            if let Some((id, n)) = st.draining_serving {
+                if id == account_id {
+                    st.draining_serving = (n > 1).then(|| (id, n - 1));
+                }
+            }
             false
         };
         if became_zero && st.serving_account_id == Some(account_id) {
@@ -774,7 +1109,7 @@ impl AccountManager {
 
     /// Compute the sorted selection order of account names.
     pub fn selection_order_names(&self, model: Option<&str>) -> Vec<String> {
-        let st = self.state.lock().unwrap();
+        let st = self.lock_state();
         let now = now_ms();
         st.selection_order_ids(model, now)
             .into_iter()
@@ -784,13 +1119,13 @@ impl AccountManager {
 
     /// Compute dense priority badge rank (1 for smallest set priority, shared for ties, None if unset).
     pub fn order_rank_for(&self, account_id: u64) -> Option<usize> {
-        let st = self.state.lock().unwrap();
+        let st = self.lock_state();
         st.order_rank_by_id(account_id)
     }
 
     /// Sweep expired quota windows across all accounts.
     pub fn sweep_expired(&self) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.lock_state();
         let now = now_ms();
         let ids: Vec<u64> = st.accounts.iter().map(|a| a.id).collect();
         for id in ids {
@@ -800,7 +1135,7 @@ impl AccountManager {
 
     /// Fold upstream response headers into an account's quota state (Anthropic, Codex, Grok, Cursor).
     pub fn update_quota(&self, account_id: u64, headers: &HeaderMap, status: Option<u16>) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.lock_state();
         let now = now_ms();
         let threshold = st.switch_threshold;
         let Some(pos) = st.index_of_id(account_id) else {
@@ -837,10 +1172,12 @@ impl AccountManager {
 
         if provider == PoolKind::Grok {
             if let Some(rl) = parse_grok_rate_limit(headers) {
-                if let Some(u) = rl.utilization {
+                // A response carrying only one meter (requests or tokens) keeps the other one.
+                let merged = merge_grok_rate_limit(st.accounts[pos].quota.grok_rate_limit.as_ref(), rl);
+                if let Some(u) = merged.utilization {
                     st.accounts[pos].quota.unified5h = Some(u);
                 }
-                st.accounts[pos].quota.grok_rate_limit = Some(rl);
+                st.accounts[pos].quota.grok_rate_limit = Some(merged);
             }
             st.accounts[pos].usage.total_requests += 1;
             st.accounts[pos].usage.last_used = Some(iso_from_ms(now));
@@ -908,7 +1245,14 @@ impl AccountManager {
         let codex_reached = hdr("x-codex-rate-limit-reached-type").is_some();
         q.unified_status = u_status.or_else(|| codex_reached.then(|| "rejected".to_string()));
 
-        // Model-scoped weekly windows (`anthropic-ratelimit-unified-7d_<label>-{utilization,reset}`)
+        // Model-scoped weekly windows (`anthropic-ratelimit-unified-7d_<label>-{utilization,reset}`).
+        // Parse every header first, then hold each window against its PRE-response reading with
+        // the (previous, next) reset pair, so the utilization/reset header order never matters.
+        let prev_model_weekly: HashMap<String, (Option<f64>, Option<i64>)> = q
+            .model_weekly
+            .iter()
+            .map(|(label, w)| (label.clone(), (w.utilization, w.reset)))
+            .collect();
         let mut saw_any_anthropic_window = false;
         for (name, val) in headers.iter() {
             let key = name.as_str();
@@ -919,32 +1263,65 @@ impl AccountManager {
             {
                 saw_any_anthropic_window = true;
             }
-            if let Some(rest) = key.strip_prefix("anthropic-ratelimit-unified-") {
-                if rest.starts_with("7d_") {
-                    if let Some(label) = rest.strip_suffix("-utilization") {
-                        if let Ok(v) = val.to_str().unwrap_or("").trim().parse::<f64>() {
-                            if v.is_finite() {
-                                let entry = q.model_weekly.entry(label.to_string()).or_default();
-                                entry.utilization = hold_utilization(
-                                    entry.utilization,
-                                    Some(v),
-                                    entry.reset,
-                                    entry.reset,
-                                    threshold,
-                                    now,
-                                );
-                                entry.at = Some(now);
-                            }
+            let Some((label, field)) = parse_model_weekly_header(key) else {
+                continue;
+            };
+            let raw = val.to_str().unwrap_or("").trim();
+            let parsed: Option<(Option<f64>, Option<i64>)> = if field == "utilization" {
+                raw.parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .map(|u| (Some(u), None))
+            } else {
+                raw.parse::<i64>()
+                    .ok()
+                    .and_then(|s| s.checked_mul(1000))
+                    .map(|r| (None, Some(r)))
+            };
+            let Some((util, reset)) = parsed else {
+                continue;
+            };
+            if !q.model_weekly.contains_key(label) {
+                // New label: drop rolled-over windows, then keep the map bounded.
+                q.model_weekly.retain(|_, w| !w.reset.is_some_and(|r| r <= now));
+                while q.model_weekly.len() >= MODEL_WEEKLY_MAX_ENTRIES {
+                    let oldest = q
+                        .model_weekly
+                        .iter()
+                        .min_by_key(|(k, w)| (w.at.unwrap_or(0), (*k).clone()))
+                        .map(|(k, _)| k.clone());
+                    match oldest {
+                        Some(k) => {
+                            q.model_weekly.remove(&k);
                         }
-                    } else if let Some(label) = rest.strip_suffix("-reset") {
-                        if let Ok(sec) = val.to_str().unwrap_or("").trim().parse::<i64>() {
-                            let entry = q.model_weekly.entry(label.to_string()).or_default();
-                            entry.reset = Some(sec * 1000);
-                            entry.at = Some(now);
-                        }
+                        None => break,
                     }
                 }
             }
+            let entry = q.model_weekly.entry(label.to_string()).or_default();
+            if let Some(u) = util {
+                entry.utilization = Some(u);
+            }
+            if let Some(r) = reset {
+                entry.reset = Some(r);
+            }
+            entry.at = Some(now);
+        }
+        for (label, win) in q.model_weekly.iter_mut() {
+            let Some(&(prev_util, prev_reset)) = prev_model_weekly.get(label) else {
+                continue;
+            };
+            if !win.utilization.is_some_and(|u| u.is_finite()) {
+                continue;
+            }
+            win.utilization = hold_utilization(
+                prev_util,
+                win.utilization,
+                prev_reset,
+                win.reset,
+                threshold,
+                now,
+            );
         }
 
         // Standard API-key rate limits
@@ -980,7 +1357,7 @@ impl AccountManager {
 
     /// Fold authoritative Codex `/wham/usage` payload into quota state.
     pub fn update_codex_usage(&self, account_id: u64, payload: &Value) -> bool {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.lock_state();
         let now = now_ms();
         let Some(pos) = st.index_of_id(account_id) else {
             return false;
@@ -1057,12 +1434,12 @@ impl AccountManager {
     }
 
     pub fn agy_quota_at(&self, account_id: u64) -> Option<i64> {
-        let st = self.state.lock().unwrap();
+        let st = self.lock_state();
         st.account_by_id(account_id).and_then(|a| a.quota.agy_quota_at)
     }
 
     pub fn agy_group_near_limit(&self, account_id: u64, group: &str) -> bool {
-        let st = self.state.lock().unwrap();
+        let st = self.lock_state();
         let now = now_ms();
         let floor = st.switch_threshold - QUOTA_RELEASE_MARGIN;
         let Some(entry) = st
@@ -1082,7 +1459,7 @@ impl AccountManager {
     /// marked `"near"` so a later clear drop below the margin lifts it; an active real
     /// exhaustion block is left alone (matches JS `ae43942`).
     pub fn block_agy_group_until_reset(&self, account_id: u64, group: &str) -> bool {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.lock_state();
         let now = now_ms();
         let floor = st.switch_threshold - QUOTA_RELEASE_MARGIN;
         let Some(pos) = st.index_of_id(account_id) else {
@@ -1127,7 +1504,7 @@ impl AccountManager {
         groups: AgyGroups,
         exhausted_group: Option<&str>,
     ) -> bool {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.lock_state();
         let now = now_ms();
         let threshold = st.switch_threshold;
         let floor = threshold - QUOTA_RELEASE_MARGIN;
@@ -1233,7 +1610,7 @@ impl AccountManager {
     }
 
     pub fn block_agy_group(&self, account_id: u64, group: &str, duration_ms: i64) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.lock_state();
         let now = now_ms();
         let Some(pos) = st.index_of_id(account_id) else {
             return;
@@ -1245,7 +1622,13 @@ impl AccountManager {
         if let Some(entry) = groups.get_mut(group) {
             let prev = entry.blocked_until.unwrap_or(0);
             let until = now + duration_ms;
-            if prev <= now {
+            // A real exhaustion that outlasts an active "near" hold becomes the governing block
+            // (reason cleared), so a later reading below the release margin cannot lift it. A
+            // shorter one under a near hold (the near-limit capacity 429 path blocks until reset,
+            // then here for the retry delay) leaves the near hold governing (JS ae43942).
+            let near_governs =
+                entry.blocked_reason.as_deref() == Some("near") && prev > now && prev >= until;
+            if !near_governs {
                 entry.blocked_reason = None;
             }
             entry.blocked_until = Some(prev.max(until));
@@ -1255,7 +1638,7 @@ impl AccountManager {
 
     pub fn agy_recovery_ms(&self, model: Option<&str>) -> Option<i64> {
         let group = agy_model_group(model)?;
-        let st = self.state.lock().unwrap();
+        let st = self.lock_state();
         let now = now_ms();
         let mut soonest = i64::MAX;
         for a in &st.accounts {
@@ -1280,7 +1663,7 @@ impl AccountManager {
     }
 
     pub fn update_cursor_usage(&self, account_id: u64, usage: CursorUsage) -> bool {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.lock_state();
         let Some(pos) = st.index_of_id(account_id) else {
             return false;
         };
@@ -1294,7 +1677,7 @@ impl AccountManager {
     }
 
     pub fn update_gateway_credit(&self, account_id: u64, credit: GatewayCreditInfo) -> bool {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.lock_state();
         let Some(pos) = st.index_of_id(account_id) else {
             return false;
         };
@@ -1304,16 +1687,16 @@ impl AccountManager {
                 _ => None,
             }
         });
-        if let Some(u) = util {
-            st.accounts[pos].quota.unified7d = Some(u);
-        }
+        // No measurable limit (unlimited key, limit removed): clear the old reading instead of
+        // leaving a stale utilization that may keep the account over the threshold.
+        st.accounts[pos].quota.unified7d = util;
         st.accounts[pos].quota.updated_at = Some(now_ms());
         st.accounts[pos].quota.gateway_credit = Some(credit);
         true
     }
 
     pub fn update_usage(&self, account_id: u64, input_tokens: u64, output_tokens: u64) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.lock_state();
         if let Some(a) = st.account_by_id_mut(account_id) {
             a.usage.total_input_tokens = a.usage.total_input_tokens.saturating_add(input_tokens);
             a.usage.total_output_tokens = a.usage.total_output_tokens.saturating_add(output_tokens);
@@ -1321,7 +1704,7 @@ impl AccountManager {
     }
 
     pub fn is_exhausted(&self, account_id: u64) -> bool {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.lock_state();
         let now = now_ms();
         let Some(a) = st.account_by_id(account_id) else {
             return false;
@@ -1336,14 +1719,87 @@ impl AccountManager {
         let Some(label) = model_quota_label(model) else {
             return false;
         };
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.lock_state();
         let now = now_ms();
         st.is_near_quota_by_id(account_id, None, now);
         st.is_window_near_by_id(account_id, label, now)
     }
 
+    /// Measured near-quota on the pool windows only (5h/7d/token/request; expired windows swept
+    /// first), ignoring a per-response `unified_status == "rejected"` (JS `_isNearQuota`).
+    /// An unknown account reads as near (never routable).
+    pub fn is_near_quota(&self, account_id: u64) -> bool {
+        let mut st = self.lock_state();
+        let now = now_ms();
+        st.is_near_quota_by_id(account_id, None, now)
+    }
+
+    /// A copy of the account's quota state (None for an unknown account).
+    pub fn account_quota(&self, account_id: u64) -> Option<QuotaState> {
+        self.lock_state()
+            .account_by_id(account_id)
+            .map(|a| a.quota.clone())
+    }
+
+    /// True while `model` is quarantined on the account (unsupported, TTL not yet passed).
+    pub fn is_model_unsupported(&self, account_id: u64, model: &str) -> bool {
+        let now = now_ms();
+        self.lock_state()
+            .account_by_id(account_id)
+            .is_some_and(|a| a.unsupported_models.get(model).is_some_and(|&u| u > now))
+    }
+
+    /// Drop a per-response `unified_status` (e.g. a model-window probe 429's `rejected` while the
+    /// pool windows are under the threshold — JS warmupAccount `unifiedStatus = null`).
+    pub fn clear_unified_status(&self, account_id: u64) {
+        let mut st = self.lock_state();
+        if let Some(a) = st.account_by_id_mut(account_id) {
+            a.quota.unified_status = None;
+        }
+    }
+
+    /// Last effective Codex reset-credit reset (`quota.codex_reset_credit_reset_at`). A 429
+    /// whose dispatch-time value differs from the response-time value metered the pre-reset
+    /// window (JS `staleAfterReset`).
+    pub fn codex_reset_credit_reset_at(&self, account_id: u64) -> Option<i64> {
+        self.lock_state()
+            .account_by_id(account_id)
+            .and_then(|a| a.quota.codex_reset_credit_reset_at)
+    }
+
+    /// Outside `exclude`, is any account available for `model` with a free slot (JS `anyUsable`)?
+    pub fn any_usable(&self, exclude: Option<&HashSet<u64>>, model: Option<&str>) -> bool {
+        let mut st = self.lock_state();
+        let now = now_ms();
+        let ids: Vec<u64> = st.accounts.iter().map(|a| a.id).collect();
+        ids.into_iter().any(|id| {
+            !exclude.is_some_and(|e| e.contains(&id))
+                && st.is_available_by_id(id, model, now)
+                && st.has_capacity_by_id(id)
+        })
+    }
+
+    /// Outside `exclude`, is any account available for `model` but at its concurrency cap
+    /// (JS `anyCapped`)?
+    pub fn any_capped(&self, exclude: Option<&HashSet<u64>>, model: Option<&str>) -> bool {
+        let mut st = self.lock_state();
+        let now = now_ms();
+        st.any_capped(exclude, model, now)
+    }
+
+    /// Outside `exclude`, could any account serve `model` now or once a slot frees
+    /// (JS `hasUsable(extra) || hasCapped(extra)`)? False = the request is at a real dead end.
+    pub fn has_candidate(&self, exclude: Option<&HashSet<u64>>, model: Option<&str>) -> bool {
+        let mut st = self.lock_state();
+        let now = now_ms();
+        let ids: Vec<u64> = st.accounts.iter().map(|a| a.id).collect();
+        ids.into_iter().any(|id| {
+            !exclude.is_some_and(|e| e.contains(&id)) && st.is_available_by_id(id, model, now)
+        })
+    }
+
     pub fn mark_rate_limited(&self, account_id: u64, retry_after_seconds: u64) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.lock_state();
         let now = now_ms();
         if let Some(a) = st.account_by_id_mut(account_id) {
             if a.status == AccountStatus::Error {
@@ -1356,7 +1812,7 @@ impl AccountManager {
     }
 
     pub fn mark_model_unsupported(&self, account_id: u64, model: &str, ttl_ms: i64) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.lock_state();
         let now = now_ms();
         if let Some(a) = st.account_by_id_mut(account_id) {
             a.unsupported_models.retain(|_, &mut until| until > now);
@@ -1365,7 +1821,7 @@ impl AccountManager {
     }
 
     pub fn mark_capacity_cooldown(&self, account_id: u64, model: &str, duration_ms: i64) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.lock_state();
         let now = now_ms();
         if let Some(a) = st.account_by_id_mut(account_id) {
             a.capacity_cooldown.insert(model.to_string(), now + duration_ms);
@@ -1373,7 +1829,7 @@ impl AccountManager {
     }
 
     pub fn clear_capacity_cooldown(&self, account_id: u64, model: &str) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.lock_state();
         let now = now_ms();
         if let Some(a) = st.account_by_id_mut(account_id) {
             if a.capacity_cooldown.remove(model).is_some() {
@@ -1384,35 +1840,55 @@ impl AccountManager {
 
     /// True if at least one OTHER account can serve rotation right now (circuit breaker).
     pub fn has_other_available_account(&self, account_id: u64) -> bool {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.lock_state();
         let now = now_ms();
         st.has_other_available_by_id(account_id, now)
     }
 
     pub fn mark_authentication_error(&self, account_id: u64, reason: &str) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.lock_state();
         let now = now_ms();
         st.mark_auth_error_by_id(account_id, reason, now);
     }
 
     pub fn mark_account_success(&self, account_id: u64) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.lock_state();
         let now = now_ms();
         let mut healed = false;
-        if let Some(a) = st.account_by_id_mut(account_id) {
-            if a.provider == PoolKind::Codex {
-                if let Some(ref c) = a.subscription_cancellation {
-                    if c.status == "ended" {
-                        a.subscription_cancellation = Some(SubscriptionCancellation {
-                            status: "scheduled".to_string(),
-                            recorded_at: c.recorded_at.clone(),
-                            ends_at: c.ends_at.clone(),
-                            ended_at: None,
-                            evidence: None,
-                        });
+        let Some(pos) = st.index_of_id(account_id) else {
+            return;
+        };
+        // A verified success on a Codex account recorded as "ended" proves the subscription is
+        // still live: back to "scheduled", out of the subscription-ended park, persisted.
+        let revived = {
+            let a = &mut st.accounts[pos];
+            match normalize_subscription_cancellation(a.subscription_cancellation.as_ref()) {
+                Some(c) if a.provider == PoolKind::Codex && c.status == "ended" => {
+                    let scheduled = SubscriptionCancellation {
+                        status: "scheduled".to_string(),
+                        recorded_at: c.recorded_at,
+                        ends_at: c.ends_at,
+                        ended_at: None,
+                        evidence: None,
+                    };
+                    a.subscription_cancellation = Some(scheduled.clone());
+                    if a.error_reason.as_deref() == Some("subscription-ended") {
+                        a.status = AccountStatus::Active;
+                        a.error_reason = None;
+                        a.error_from_refresh = false;
+                        a.error_from_usage_poll = false;
+                        healed = true;
                     }
+                    Some(scheduled)
                 }
+                _ => None,
             }
+        };
+        if let Some(scheduled) = revived {
+            st.queue_meta(pos, AccountMetaChange::SubscriptionCancellation(Some(scheduled)));
+        }
+        {
+            let a = &mut st.accounts[pos];
             if a.status == AccountStatus::Error && a.error_from_usage_poll {
                 a.status = AccountStatus::Active;
                 a.error_reason = None;
@@ -1435,7 +1911,7 @@ impl AccountManager {
     /// First piece of evidence marks `auth_suspect_at`; a second independent piece dispatched
     /// AFTER `auth_suspect_at` parks as `auth-revoked` unless it is the last available account!
     pub fn note_auth_accepted(&self, accepted_id: u64, refused: &HashMap<u64, i64>) -> Vec<u64> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.lock_state();
         let now = now_ms();
         if let Some(acc) = st.account_by_id_mut(accepted_id) {
             acc.refresh_unhelpful = false;
@@ -1481,7 +1957,7 @@ impl AccountManager {
     }
 
     pub fn end_if_cancellation_passed(&self, account_id: u64) -> bool {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.lock_state();
         let now = now_ms();
         let Some(pos) = st.index_of_id(account_id) else {
             return false;
@@ -1502,14 +1978,14 @@ impl AccountManager {
     }
 
     pub fn mark_refresh_unhelpful(&self, account_id: u64) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.lock_state();
         if let Some(a) = st.account_by_id_mut(account_id) {
             a.refresh_unhelpful = true;
         }
     }
 
     pub fn is_refresh_unhelpful(&self, account_id: u64) -> bool {
-        let st = self.state.lock().unwrap();
+        let st = self.lock_state();
         st.account_by_id(account_id)
             .is_some_and(|a| a.refresh_unhelpful)
     }
@@ -1522,23 +1998,60 @@ impl AccountManager {
         threshold: usize,
         min_interval_ms: i64,
     ) -> bool {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.lock_state();
         let now = now_ms();
         let Some(a) = st.account_by_id_mut(account_id) else {
             return false;
         };
+        // Already parked: polls continue only for recovery, the streak does not grow.
+        if a.status == AccountStatus::Error {
+            return false;
+        }
         if min_interval_ms > 0 && now - a.last_usage_auth_count_at < (min_interval_ms * 9 / 10) {
             return false;
         }
         a.last_usage_auth_count_at = now;
         a.usage_auth_streak += 1;
-        a.usage_auth_streak >= threshold.max(1)
+        if a.usage_auth_streak < threshold.max(1) {
+            return false;
+        }
+        // Escalating consumes the streak: whatever the confirmation decides, the next
+        // escalation needs a fresh streak (JS watchCodexAuthOutcome).
+        a.usage_auth_streak = 0;
+        true
+    }
+
+    /// Codex usage-poll confirmation, step 1 aftermath (JS confirmCodexAuthFailure): when the
+    /// forced refresh itself parked the account (`refresh-failed`, `error_from_refresh`), that
+    /// park belongs to this escalation and becomes poll-healable. A park the request path made
+    /// meanwhile keeps its stricter healing. Returns true when the account is (now) parked, so
+    /// the caller stops the confirmation.
+    pub fn claim_refresh_park_for_usage_poll(&self, account_id: u64) -> bool {
+        let mut st = self.lock_state();
+        let Some(a) = st.account_by_id_mut(account_id) else {
+            return true;
+        };
+        if a.status != AccountStatus::Error {
+            return false;
+        }
+        if a.error_from_refresh {
+            a.error_from_usage_poll = true;
+        }
+        true
     }
 
     /// Park a Codex account via the usage-poll watchdog, respecting the last-account circuit breaker.
+    /// An account another path parked while the confirmation re-poll was in flight is left alone
+    /// (returns false): that park keeps its own healing rules.
     pub fn park_from_codex_usage_watchdog(&self, account_id: u64, reason: &str) -> bool {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.lock_state();
         let now = now_ms();
+        if st
+            .account_by_id(account_id)
+            .is_none_or(|a| a.status == AccountStatus::Error)
+        {
+            return false;
+        }
         if !st.has_other_available_by_id(account_id, now) {
             return false;
         }
@@ -1556,51 +2069,21 @@ impl AccountManager {
         cfg: &CodexResetCreditsConfig,
         model: Option<&str>,
     ) -> Vec<AcquiredAccount> {
-        let mut st = self.state.lock().unwrap();
+        let ids: Vec<u64> = self.lock_state().accounts.iter().map(|a| a.id).collect();
+        let in_flight: HashSet<u64> = ids
+            .iter()
+            .copied()
+            .filter(|&id| self.reset_credit_in_flight(id))
+            .collect();
+        let mut st = self.lock_state();
         let now = now_ms();
-        let ids: Vec<u64> = st.accounts.iter().map(|a| a.id).collect();
+        let elig = ResetCreditEligibility { cfg, model };
         let mut cands: Vec<(i64, i64, usize, AcquiredAccount)> = Vec::new();
         for id in ids {
-            let exhausted = {
-                let Some(a) = st.account_by_id(id) else {
-                    continue;
-                };
-                if a.provider != PoolKind::Codex
-                    || a.account_type != "oauth"
-                    || !a.enabled
-                    || a.status == AccountStatus::Error
-                    || a.credential.is_empty()
-                {
-                    continue;
-                }
-                let Some(credits) = a.quota.codex_reset_credits else {
-                    continue;
-                };
-                if credits <= cfg.reserve as i64 {
-                    continue;
-                }
-                if is_codex_reset_credit_pending(
-                    a.quota.codex_reset_credit_last_outcome.as_deref(),
-                    a.quota.codex_reset_credit_last_at,
-                    a.quota.codex_reset_credits_at,
-                    now,
-                ) {
-                    continue;
-                }
-                let last_at = a.quota.codex_reset_credit_last_at.unwrap_or(0);
-                if cfg.cooldown_ms > 0 && now - last_at < cfg.cooldown_ms as i64 {
-                    continue;
-                }
-                if let Some(m) = model {
-                    if a.unsupported_models.get(m).is_some_and(|&u| u > now) {
-                        continue;
-                    }
-                }
-                a.status == AccountStatus::Throttled
-                    && a.rate_limited_until.is_some_and(|u| u > now)
-            };
-            let is_ex = exhausted || st.is_near_quota_by_id(id, None, now);
-            if !is_ex {
+            if st
+                .reset_credit_eligibility(id, &elig, in_flight.contains(&id), now)
+                .is_err()
+            {
                 continue;
             }
             if let Some(a) = st.account_by_id(id) {
@@ -1613,8 +2096,178 @@ impl AccountManager {
         cands.into_iter().map(|c| c.3).collect()
     }
 
+    /// Why each Codex account is (not) an automatic reset-credit candidate (`name:reason`).
+    pub fn describe_codex_reset_credit_candidates(
+        &self,
+        cfg: &CodexResetCreditsConfig,
+        model: Option<&str>,
+    ) -> Vec<String> {
+        let ids: Vec<u64> = self.lock_state().accounts.iter().map(|a| a.id).collect();
+        let in_flight: HashSet<u64> = ids
+            .iter()
+            .copied()
+            .filter(|&id| self.reset_credit_in_flight(id))
+            .collect();
+        let mut st = self.lock_state();
+        let now = now_ms();
+        let elig = ResetCreditEligibility { cfg, model };
+        let mut out = Vec::new();
+        for id in ids {
+            let Some(name) = st
+                .account_by_id(id)
+                .filter(|a| a.provider == PoolKind::Codex)
+                .map(|a| a.name.clone())
+            else {
+                continue;
+            };
+            let reason = match st.reset_credit_eligibility(id, &elig, in_flight.contains(&id), now) {
+                Ok(true) => "in-flight",
+                Ok(false) => "ok",
+                Err(r) => r,
+            };
+            out.push(format!("{name}:{reason}"));
+        }
+        out
+    }
+
+    fn reset_credit_flight(&self, account_id: u64) -> Arc<ResetCreditFlight> {
+        self.reset_credit_flights
+            .lock()
+            .unwrap()
+            .entry(account_id)
+            .or_default()
+            .clone()
+    }
+
+    fn reset_credit_in_flight(&self, account_id: u64) -> bool {
+        let flight = self
+            .reset_credit_flights
+            .lock()
+            .unwrap()
+            .get(&account_id)
+            .cloned();
+        flight.is_some_and(|f| f.lock.try_lock().is_err())
+    }
+
+    /// One Codex reset-credit redemption on one account, single-flight per account (JS
+    /// `redeemCodexResetCredit`). With `eligibility` the automatic-policy guards apply (a caller
+    /// arriving while another redemption is in flight skips the ledger guards and shares that
+    /// redemption's result); `None` is the operator path (no guards). Order: refresh the token,
+    /// refuse an unusable credential (`token_refresh_failed`), stamp the durable "pending" intent
+    /// and call `on_ledger`, `consume` with the fresh credential, fold the outcome in and call
+    /// `on_ledger` again. Returns `None` when no attempt was made.
+    pub async fn redeem_codex_reset_credit<C, CF, L>(
+        &self,
+        account_id: u64,
+        eligibility: Option<ResetCreditEligibility<'_>>,
+        consume: C,
+        on_ledger: L,
+    ) -> Option<ResetCreditRedeemResult>
+    where
+        C: FnOnce(AcquiredAccount) -> CF,
+        CF: Future<Output = ResetCreditOutcome>,
+        L: Fn(),
+    {
+        if self.pool_kind() != PoolKind::Codex {
+            return None;
+        }
+        let flight = self.reset_credit_flight(account_id);
+        let generation_before = flight.generation.load(Ordering::Acquire);
+        let guard = match flight.lock.try_lock() {
+            Ok(g) => g,
+            Err(_) => {
+                // Joinable in-flight redemption: only the request-side guards apply.
+                if let Some(ref elig) = eligibility {
+                    let mut st = self.lock_state();
+                    let now = now_ms();
+                    st.reset_credit_eligibility(account_id, elig, true, now).ok()?;
+                }
+                let g = flight.lock.lock().await;
+                if flight.generation.load(Ordering::Acquire) != generation_before {
+                    let shared = flight.last.lock().unwrap().clone();
+                    if let Some(mut r) = shared {
+                        r.joined = true;
+                        return Some(r);
+                    }
+                }
+                g
+            }
+        };
+        // Leader: re-judge under the flight lock (another flight may have just finished).
+        {
+            let mut st = self.lock_state();
+            let now = now_ms();
+            let a = st.account_by_id(account_id)?;
+            if a.provider != PoolKind::Codex || a.account_type != "oauth" {
+                return None;
+            }
+            if let Some(ref elig) = eligibility {
+                st.reset_credit_eligibility(account_id, elig, false, now).ok()?;
+            }
+        }
+        let _ = self.ensure_token_fresh(account_id, false).await;
+        let acct = {
+            let mut st = self.lock_state();
+            let now = now_ms();
+            let pos = st.index_of_id(account_id)?;
+            let a = &st.accounts[pos];
+            let usable = !a.credential.is_empty()
+                && a.status != AccountStatus::Error
+                && !is_token_expiring_soon(a.expires_at, 5 * 60 * 1000);
+            if usable {
+                let a = &mut st.accounts[pos];
+                a.quota.codex_reset_credit_last_at = Some(now);
+                a.quota.codex_reset_credit_last_outcome = Some("pending".to_string());
+                Ok(AcquiredAccount::from(&*a))
+            } else {
+                Err(a.status)
+            }
+        };
+        let result = match acct {
+            Err(status) => {
+                let outcome = ResetCreditOutcome {
+                    ok: false,
+                    code: "token_refresh_failed".to_string(),
+                    windows_reset: None,
+                    status: None,
+                    redeem_request_id: String::new(),
+                    error: None,
+                };
+                self.apply_reset_credit_outcome(account_id, &outcome);
+                error!(
+                    "[TeamCodex] Reset credit on account {account_id} skipped — credential unusable (status {})",
+                    status.as_str()
+                );
+                on_ledger();
+                ResetCreditRedeemResult {
+                    reset: false,
+                    kind: ResetCreditOutcomeKind::NoSpend,
+                    outcome,
+                    joined: false,
+                }
+            }
+            Ok(acct) => {
+                on_ledger();
+                let outcome = consume(acct).await;
+                let reset = self.apply_reset_credit_outcome(account_id, &outcome);
+                let kind = classify_reset_credit_outcome(&outcome);
+                on_ledger();
+                ResetCreditRedeemResult {
+                    reset,
+                    kind,
+                    outcome,
+                    joined: false,
+                }
+            }
+        };
+        *flight.last.lock().unwrap() = Some(result.clone());
+        flight.generation.fetch_add(1, Ordering::AcqRel);
+        drop(guard);
+        Some(result)
+    }
+
     pub fn mark_reset_credit_pending(&self, account_id: u64) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.lock_state();
         let now = now_ms();
         if let Some(a) = st.account_by_id_mut(account_id) {
             a.quota.codex_reset_credit_last_at = Some(now);
@@ -1627,7 +2280,7 @@ impl AccountManager {
         account_id: u64,
         outcome: &ResetCreditOutcome,
     ) -> bool {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.lock_state();
         let now = now_ms();
         let Some(a) = st.account_by_id_mut(account_id) else {
             return false;
@@ -1676,8 +2329,8 @@ impl AccountManager {
         };
         let _guard = lock.lock().await;
 
-        let (provider, account_type, refresh_token, expires_at, prev_cred, endpoints) = {
-            let mut st = self.state.lock().unwrap();
+        let (provider, account_type, refresh_token, prev_cred, endpoints) = {
+            let mut st = self.lock_state();
             let now = now_ms();
             let Some(a) = st.account_by_id_mut(account_id) else {
                 return Ok(None);
@@ -1705,7 +2358,6 @@ impl AccountManager {
                 a.provider,
                 a.account_type.clone(),
                 rt,
-                a.expires_at,
                 a.credential.clone(),
                 st.endpoints.clone(),
             )
@@ -1722,15 +2374,7 @@ impl AccountManager {
                 refresh_codex_access_token(&refresh_token, endpoints.codex_token_url.as_deref())
                     .await
             }
-            PoolKind::Agy => {
-                refresh_agy_access_token(
-                    &refresh_token,
-                    endpoints.agy_client_id.as_deref(),
-                    endpoints.agy_client_secret.as_deref(),
-                    endpoints.agy_token_url.as_deref(),
-                )
-                .await
-            }
+            PoolKind::Agy => self.refresh_agy_with_recovery(&refresh_token, &endpoints).await,
             PoolKind::Grok => {
                 refresh_grok_access_token(
                     &refresh_token,
@@ -1742,7 +2386,7 @@ impl AccountManager {
             PoolKind::Cursor | PoolKind::Gateway => return Ok(None),
         };
 
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.lock_state();
         let now = now_ms();
         match res {
             Ok(tokens) => {
@@ -1808,24 +2452,135 @@ impl AccountManager {
                 Ok(Some(tokens))
             }
             Err(err) => {
-                let expired = expires_at
+                error!(
+                    "[TeamClaude] Token refresh failed for account {account_id}: {}",
+                    err.message
+                );
+                let Some(pos) = st.index_of_id(account_id) else {
+                    return Err(err);
+                };
+                // Removed meanwhile is handled above; another path (disk sync, import, a newer
+                // refresh) replaced the credential we refreshed from: the failure of the old
+                // refresh token says nothing about the account now.
+                {
+                    let a = &st.accounts[pos];
+                    if a.credential != prev_cred
+                        || a.refresh_token.as_deref() != Some(refresh_token.as_str())
+                    {
+                        return Err(err);
+                    }
+                }
+                // Judge expiry on the account's current expiry, not the pre-await snapshot.
+                let expired = st.accounts[pos]
+                    .expires_at
                     .and_then(|e| normalize_expires_at(Some(e)))
                     .is_none_or(|e| now >= e);
-                if let Some(a) = st.account_by_id_mut(account_id) {
-                    a.refresh_retry_at = Some(now + REFRESH_SWEEP_RETRY_MS);
-                }
+                st.accounts[pos].refresh_retry_at = Some(now + REFRESH_SWEEP_RETRY_MS);
+                // agy: only invalid_grant is the account's fault. A refused OAuth client
+                // (invalid_client even after the recovery hook) parks only a lapsed token.
                 let terminal = match provider {
                     PoolKind::Codex | PoolKind::Agy | PoolKind::Grok => {
-                        err.terminal_authentication || (provider == PoolKind::Agy && err.invalid_client && expired)
+                        err.terminal_authentication
+                            || (provider == PoolKind::Agy && err.invalid_client && expired)
                     }
                     _ => expired,
                 };
                 if terminal {
-                    st.mark_auth_error_by_id(account_id, "refresh-failed", now);
+                    // Tag the cause only on the transition: an account already parked by the
+                    // request path (401, subscription) keeps its reason. A Codex scheduled
+                    // cancellation that has come due still turns into "ended".
+                    let a = &st.accounts[pos];
+                    let cancellation_due = a.provider == PoolKind::Codex
+                        && normalize_subscription_cancellation(a.subscription_cancellation.as_ref())
+                            .is_some_and(|c| {
+                                c.status == "scheduled" && cancellation_is_due(Some(&c), now)
+                            });
+                    if a.status != AccountStatus::Error || cancellation_due {
+                        st.mark_auth_error_by_id(account_id, "refresh-failed", now);
+                    }
                 }
                 Err(err)
             }
         }
+    }
+
+    /// agy refresh with OAuth client recovery (JS `_refreshAgy`). `invalid_client` means the
+    /// CLIENT is wrong (a bad binary-scan pick, a rotated secret), not the account: re-resolve
+    /// it once through the recovery hook (coalesced across accounts, paused
+    /// [`AGY_RECOVER_PAUSE_MS`] after a failed attempt) and retry once with the new client.
+    /// A still-refused client fails just this refresh (`invalid_client` stays set).
+    async fn refresh_agy_with_recovery(
+        &self,
+        refresh_token: &str,
+        endpoints: &RefreshEndpoints,
+    ) -> Result<RefreshedTokens, RefreshError> {
+        let cached = (
+            endpoints.agy_client_id.clone(),
+            endpoints.agy_client_secret.clone(),
+        );
+        let token_url = endpoints.agy_token_url.clone();
+        let err = match refresh_agy_access_token(
+            refresh_token,
+            cached.0.as_deref(),
+            cached.1.as_deref(),
+            token_url.as_deref(),
+        )
+        .await
+        {
+            Err(e) if e.invalid_client => e,
+            other => return other,
+        };
+        let current = {
+            let _flight = self.agy_recover_lock.lock().await;
+            // Another caller may have re-resolved the client while we waited for the flight.
+            if self.agy_oauth_client() == cached {
+                let hook = self.agy_recover_hook.lock().unwrap().clone();
+                let paused = now_ms() < self.lock_state().agy_recover_paused_until;
+                let Some(hook) = hook.filter(|_| !paused) else {
+                    return Err(err);
+                };
+                if cached.0.is_some() && cached.1.is_some() {
+                    error!("[TeamAgy] The token endpoint refused the cached OAuth client (invalid_client) — re-resolving it");
+                } else {
+                    error!("[TeamAgy] No OAuth client is configured — resolving it");
+                }
+                let resolved = hook(cached.1.clone()).await.and_then(|pair| {
+                    let id = pair.client_id.trim().to_string();
+                    let secret = pair.client_secret.trim().to_string();
+                    if id.is_empty() || secret.is_empty() {
+                        anyhow::bail!("no OAuth client was resolved");
+                    }
+                    Ok((id, secret))
+                });
+                let mut st = self.lock_state();
+                match resolved {
+                    Ok((id, secret)) => {
+                        st.endpoints.agy_client_id = Some(id);
+                        st.endpoints.agy_client_secret = Some(secret);
+                        info!("[TeamAgy] OAuth client re-resolved");
+                    }
+                    Err(e) => {
+                        st.agy_recover_paused_until = now_ms() + AGY_RECOVER_PAUSE_MS;
+                        error!("[TeamAgy] Could not re-resolve the OAuth client: {e}");
+                    }
+                }
+            }
+            self.agy_oauth_client()
+        };
+        if current == cached {
+            return Err(err);
+        }
+        let retried = refresh_agy_access_token(
+            refresh_token,
+            current.0.as_deref(),
+            current.1.as_deref(),
+            token_url.as_deref(),
+        )
+        .await;
+        if retried.as_ref().is_err_and(|e| e.invalid_client) {
+            error!("[TeamAgy] The re-resolved OAuth client was refused as well (invalid_client); set agyOAuthClientSecret in the TeamAgy config");
+        }
+        retried
     }
 
     /// Background token sweep: refresh every OAuth account whose token lapsed or is about to
@@ -1842,7 +2597,7 @@ impl AccountManager {
         }
         let _reset = SweepFlagReset(self.sweep_in_flight.clone());
         let targets: Vec<(u64, bool)> = {
-            let st = self.state.lock().unwrap();
+            let st = self.lock_state();
             let now = now_ms();
             st.accounts
                 .iter()
@@ -1868,7 +2623,7 @@ impl AccountManager {
     /// Adopt the newer credential another process wrote to disk (a refresh-persist CAS conflict).
     /// Kept out when the disk credential is strictly staler than the live one. Returns true when taken.
     pub fn adopt_disk_tokens(&self, account_id: u64, disk: &AccountConfig) -> bool {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.lock_state();
         let Some(a) = st.account_by_id_mut(account_id) else {
             return false;
         };
@@ -1887,7 +2642,7 @@ impl AccountManager {
         access_token: &str,
         refresh_token: Option<&str>,
     ) -> bool {
-        let st = self.state.lock().unwrap();
+        let st = self.lock_state();
         st.accounts.iter().any(|a| {
             a.id == account_id
                 && a.credential == access_token
@@ -1898,7 +2653,7 @@ impl AccountManager {
     /// Apply the xAI `/v1/user` lookup: subscription tier, email, team, and (only when unset) the user id.
     pub fn update_grok_user_meta(&self, account_id: u64, user: &GrokUser) {
         let non_empty = |v: &Option<String>| v.clone().filter(|s| !s.trim().is_empty());
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.lock_state();
         let Some(a) = st.account_by_id_mut(account_id) else {
             return;
         };
@@ -1921,11 +2676,12 @@ impl AccountManager {
     /// Sync accounts from a reloaded `TeamProxyConfig` on disk without losing live quota state
     /// or overwriting newer refreshed credentials with staler disk tokens.
     pub fn sync_accounts_from_disk(&self, disk: &TeamProxyConfig) -> usize {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.lock_state();
         let now = now_ms();
         let mut added = 0usize;
 
-        // 1. Remove accounts no longer on disk.
+        // 1. Remove accounts no longer on disk (remove_at keeps the current/manual/serving
+        //    references and affinity pointing at the same accounts after the re-index).
         for i in (0..st.accounts.len()).rev() {
             let uuid = st.accounts[i].account_uuid.as_deref();
             let name = st.accounts[i].name.as_str();
@@ -1933,17 +2689,9 @@ impl AccountManager {
                 same_account_identity(da.account_uuid.as_deref(), &da.name, uuid, name)
             });
             if !exists {
-                let removed = st.accounts.remove(i);
-                if st.manual_account_id == Some(removed.id) {
-                    st.manual_account_id = None;
-                }
+                let removed = st.remove_at(i);
+                info!("[TeamClaude] Removed account \"{}\" from live config", removed.name);
             }
-        }
-        for (i, a) in st.accounts.iter_mut().enumerate() {
-            a.index = i;
-        }
-        if st.current_index >= st.accounts.len() {
-            st.current_index = st.accounts.len().saturating_sub(1);
         }
 
         // 2. Add new or update existing accounts.
@@ -1966,46 +2714,66 @@ impl AccountManager {
                 continue;
             };
 
+            let max_concurrent_default = st.max_concurrent_default;
             let a = &mut st.accounts[pos];
+            let non_blank = |v: &Option<String>| v.clone().filter(|s| !s.trim().is_empty());
             a.name = da.name.clone();
             a.enabled = da.enabled != Some(false);
             a.priority = da.priority;
-            if let Some(ref pt) = da.plan_type {
-                a.plan_type = Some(pt.clone());
+            a.max_concurrent = da
+                .max_concurrent
+                .filter(|&n| n >= 1)
+                .unwrap_or(max_concurrent_default);
+            // Identity / informational fields learned at runtime may not be on disk yet: a
+            // value on disk wins, an absent one keeps what the live account already knows.
+            if let Some(pt) = non_blank(&da.plan_type).or_else(|| non_blank(&da.tier_id)) {
+                a.plan_type = Some(pt);
             }
-            if let Some(ref pid) = da.project_id {
-                a.project_id = Some(pid.clone());
+            if let Some(uuid) = non_blank(&da.account_uuid) {
+                a.account_uuid = Some(uuid);
             }
-            if let Some(ref em) = da.email {
-                a.email = Some(em.clone());
+            if let Some(aid) = non_blank(&da.account_id) {
+                a.account_id = Some(aid);
             }
-            if let Some(ref tid) = da.team_id {
-                a.team_id = Some(tid.clone());
+            match a.provider {
+                // Disk-authoritative per-provider fields (JS syncAccountsFromDisk): absent clears.
+                PoolKind::Agy => a.project_id = non_blank(&da.project_id),
+                PoolKind::Grok | PoolKind::Cursor => {
+                    a.email = non_blank(&da.email);
+                    a.team_id = non_blank(&da.team_id);
+                }
+                _ => {
+                    if let Some(pid) = non_blank(&da.project_id) {
+                        a.project_id = Some(pid);
+                    }
+                    if let Some(em) = non_blank(&da.email) {
+                        a.email = Some(em);
+                    }
+                    if let Some(tid) = non_blank(&da.team_id) {
+                        a.team_id = Some(tid);
+                    }
+                }
             }
-            if da.gateway_preset.is_some() {
-                a.gateway_preset = da.gateway_preset.clone();
-            }
-            if da.base_url.is_some() {
-                a.base_url = da.base_url.clone();
-            }
-            if da.default_model.is_some() {
-                a.default_model = da.default_model.clone();
-            }
-            if da.http_referer.is_some() {
-                a.http_referer = da.http_referer.clone();
-            }
-            if da.x_title.is_some() {
-                a.x_title = da.x_title.clone();
-            }
+            // Gateway routing settings are user configuration: the disk copy is the truth.
+            a.gateway_preset = da.gateway_preset.clone();
+            a.base_url = da.base_url.clone();
+            a.default_model = da.default_model.clone();
+            a.http_referer = da.http_referer.clone();
+            a.x_title = da.x_title.clone();
+            // Heals below are picked up by the drain_waiters/reprioritize after the loop.
             if a.provider == PoolKind::Codex {
+                // From disk (persist = false): never echoed back as a metadata event.
                 let norm = normalize_subscription_cancellation(da.subscription_cancellation.as_ref());
                 a.subscription_cancellation = norm.clone();
                 if norm.as_ref().is_some_and(|c| c.status == "ended") {
                     a.status = AccountStatus::Error;
                     a.error_reason = Some("subscription-ended".to_string());
+                    a.error_from_refresh = false;
                 } else if a.error_reason.as_deref() == Some("subscription-ended") {
                     a.status = AccountStatus::Active;
                     a.error_reason = None;
+                    a.error_from_refresh = false;
+                    a.error_from_usage_poll = false;
                 }
             }
             if a.provider == PoolKind::Anthropic {
@@ -2014,9 +2782,11 @@ impl AccountManager {
                 if lapsed {
                     a.status = AccountStatus::Error;
                     a.error_reason = Some("subscription-disabled".to_string());
+                    a.error_from_refresh = false;
                 } else if a.error_reason.as_deref() == Some("subscription-disabled") {
                     a.status = AccountStatus::Active;
                     a.error_reason = None;
+                    a.error_from_refresh = false;
                 }
             }
 
@@ -2024,23 +2794,56 @@ impl AccountManager {
             if da.account_type == "oauth" {
                 a.adopt_stored_credential(da);
             } else if da.account_type == "apikey" {
-                if let Some(ref key) = da.api_key {
-                    if a.credential != *key {
-                        a.credential = key.clone();
-                        if a.status == AccountStatus::Error {
+                if let Some(key) = da.api_key.as_deref().filter(|k| !k.is_empty()) {
+                    if a.credential != key {
+                        a.credential = key.to_string();
+                        // A new key is new evidence: clear the auth doubt of the old one and heal
+                        // a park, except a subscription state the disk flags still assert.
+                        if a.status == AccountStatus::Error && !a.subscription_parked() {
                             a.status = AccountStatus::Active;
                             a.error_reason = None;
+                            a.error_from_refresh = false;
+                            a.error_from_usage_poll = false;
                         }
+                        a.auth_suspect_at = None;
+                        a.refresh_unhelpful = false;
+                        a.usage_auth_streak = 0;
+                        a.refresh_retry_at = None;
                     }
                 }
             }
         }
 
-        // Adopt agy OAuth client cached on disk if empty in memory.
-        if let (Some(cid), Some(csec)) = (&disk.agy_oauth_client_id, &disk.agy_oauth_client_secret) {
-            if st.endpoints.agy_client_id.is_none() || st.endpoints.agy_client_secret.is_none() {
-                st.endpoints.agy_client_id = Some(cid.clone());
-                st.endpoints.agy_client_secret = Some(csec.clone());
+        // The agy / grok OAuth clients cached on disk (a login after a client-less start, a
+        // recovery written by another process, a hand-edited secret) replace the live ones.
+        let disk_agy_id = disk
+            .agy_oauth_client_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let disk_agy_secret = disk
+            .agy_oauth_client_secret
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let (Some(cid), Some(csec)) = (disk_agy_id, disk_agy_secret) {
+            if st.endpoints.agy_client_id.as_deref() != Some(cid)
+                || st.endpoints.agy_client_secret.as_deref() != Some(csec)
+            {
+                st.endpoints.agy_client_id = Some(cid.to_string());
+                st.endpoints.agy_client_secret = Some(csec.to_string());
+                // A new client is worth trying at once, even inside a failed-recovery pause.
+                st.agy_recover_paused_until = 0;
+            }
+        }
+        if let Some(gid) = disk
+            .grok_oauth_client_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if st.endpoints.grok_client_id.as_deref() != Some(gid) {
+                st.endpoints.grok_client_id = Some(gid.to_string());
             }
         }
 
@@ -2051,7 +2854,7 @@ impl AccountManager {
 
     /// Export credential-free quota & manual pick snapshot for `<config>.quota.json`.
     pub fn export_quota_snapshot(&self, probe_template: Option<Value>) -> QuotaSnapshot {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.lock_state();
         let now = now_ms();
         let manual = st.manual_now(now).and_then(|id| {
             st.account_by_id(id).map(|a| SavedManualAccount {
@@ -2086,7 +2889,7 @@ impl AccountManager {
 
     /// Restore a saved quota snapshot safely (never restoring error parks, unifiedStatus, or modelWeekly).
     pub fn import_quota_snapshot(&self, snap: &QuotaSnapshot) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.lock_state();
         let now = now_ms();
         for s in &snap.accounts {
             let pos = match s.account_uuid.as_deref().filter(|u| !u.is_empty()) {
@@ -2157,7 +2960,7 @@ impl AccountManager {
 
     /// Return a list of `(id, name, credential, account_id, project_id, expires_at)` for polling/warmup tasks.
     pub fn list_poll_targets(&self) -> Vec<AcquiredAccount> {
-        let st = self.state.lock().unwrap();
+        let st = self.lock_state();
         st.accounts
             .iter()
             .filter(|a| a.enabled && a.status != AccountStatus::Error)
@@ -2167,13 +2970,13 @@ impl AccountManager {
 
     /// Return all accounts (for `R` reload / forced re-measure).
     pub fn list_all_accounts(&self) -> Vec<AcquiredAccount> {
-        let st = self.state.lock().unwrap();
+        let st = self.lock_state();
         st.accounts.iter().map(AcquiredAccount::from).collect()
     }
 
     /// Ids of accounts that are enabled and not parked in the error state.
     pub fn enabled_non_error_account_ids(&self) -> HashSet<u64> {
-        let st = self.state.lock().unwrap();
+        let st = self.lock_state();
         st.accounts
             .iter()
             .filter(|a| a.enabled && a.status != AccountStatus::Error)
@@ -2183,21 +2986,25 @@ impl AccountManager {
 
     /// Return credential-free status JSON (matching `AccountManager.getStatus` contract).
     pub fn get_status(&self, include_identity: bool) -> Value {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.lock_state();
         let now = now_ms();
         let manual_id = st.manual_now(now);
+        // The usability pass sweeps rolled-over windows and lapsed throttles; run it before the
+        // order so `order` ranks on the same (swept) state `usable` and `quota` report.
+        let ids: Vec<u64> = st.accounts.iter().map(|a| a.id).collect();
+        for &id in &ids {
+            st.is_near_quota_by_id(id, None, now);
+        }
+        let mut usable_flags = Vec::with_capacity(ids.len());
+        for &id in &ids {
+            usable_flags.push(st.is_usable_now_by_id(id, now));
+        }
         let order_ids = st.selection_order_ids(None, now);
         let order_map: HashMap<u64, usize> = order_ids
             .iter()
             .enumerate()
             .map(|(i, &id)| (id, i + 1))
             .collect();
-
-        let ids: Vec<u64> = st.accounts.iter().map(|a| a.id).collect();
-        let mut usable_flags = Vec::with_capacity(ids.len());
-        for &id in &ids {
-            usable_flags.push(st.is_usable_now_by_id(id, now));
-        }
 
         let accounts_json: Vec<Value> = st
             .accounts
@@ -2321,8 +3128,12 @@ impl AccountManager {
     }
 
     /// Estimate the soonest recovery time (ms from now) across non-disabled, non-error accounts.
+    /// An account serves again only once EVERY block on it has lifted, so its own recovery is the
+    /// latest of its blocks (rate-limit throttle, over-threshold 5h/7d/token/request windows, the
+    /// model's weekly window, capacity cooldown, model quarantine, agy group block); the pool
+    /// recovers with the soonest account. Accounts with no known block are not counted.
     pub fn soonest_recovery_ms(&self, model: Option<&str>) -> Option<(i64, Option<String>)> {
-        let st = self.state.lock().unwrap();
+        let st = self.lock_state();
         let now = now_ms();
         let mut best_ms = i64::MAX;
         let mut best_plan: Option<String> = None;
@@ -2330,25 +3141,10 @@ impl AccountManager {
             if !a.enabled || a.status == AccountStatus::Error {
                 continue;
             }
-            let mut candidate = i64::MAX;
-            if let Some(u) = a.rate_limited_until.filter(|&t| t > now) {
-                candidate = candidate.min(u - now);
-            }
-            if let Some(r) = a.quota.unified5h_reset.filter(|&t| t > now) {
-                if a.quota.unified5h.is_some_and(|u| u >= st.switch_threshold) {
-                    candidate = candidate.min(r - now);
-                }
-            }
-            if let Some(r) = a.quota.unified7d_reset.filter(|&t| t > now) {
-                if a.quota.unified7d.is_some_and(|u| u >= st.switch_threshold) {
-                    candidate = candidate.min(r - now);
-                }
-            }
-            if let Some(m) = model {
-                if let Some(&u) = a.unsupported_models.get(m).filter(|&&t| t > now) {
-                    candidate = candidate.min(u - now);
-                }
-            }
+            let Some(free_at) = st.account_free_at(a, model, now) else {
+                continue;
+            };
+            let candidate = free_at - now;
             if candidate < best_ms {
                 best_ms = candidate;
                 best_plan = a.plan_type.clone();
@@ -2510,6 +3306,15 @@ fn build_live_account(
 }
 
 impl LiveAccount {
+    /// Parked for a subscription reason (Codex "ended", Anthropic organization access denied),
+    /// which only the subscription flags, never a new credential, can lift.
+    fn subscription_parked(&self) -> bool {
+        matches!(
+            self.error_reason.as_deref(),
+            Some("subscription-ended") | Some("subscription-disabled")
+        ) || self.subscription_disabled
+    }
+
     /// Take a stored (disk) OAuth credential unless it is unchanged or strictly staler than the
     /// live one. A new credential clears auth-failure evidence and the refresh backoff, and heals
     /// an error state other than `subscription-ended`. Returns true when the credential was taken.
@@ -2526,9 +3331,15 @@ impl LiveAccount {
             self.refresh_token = Some(rt.clone());
         }
         self.expires_at = normalize_expires_at(da.expires_at);
-        if self.status == AccountStatus::Error
-            && self.error_reason.as_deref() != Some("subscription-ended")
-        {
+        // The id token and account id belong to the credential they were issued with.
+        if let Some(idt) = da.id_token.as_deref().filter(|s| !s.is_empty()) {
+            self.id_token = Some(idt.to_string());
+        }
+        if let Some(aid) = da.account_id.as_deref().filter(|s| !s.trim().is_empty()) {
+            self.account_id = Some(aid.to_string());
+        }
+        // A new credential heals request/refresh parks, never a subscription state.
+        if self.status == AccountStatus::Error && !self.subscription_parked() {
             self.status = AccountStatus::Active;
             self.error_reason = None;
             self.error_from_refresh = false;
@@ -2560,6 +3371,10 @@ impl ManagerState {
             return false;
         };
         if self.single_active_account {
+            // A removed serving account's requests still run upstream: stay single-active.
+            if self.draining_serving.is_some_and(|(_, n)| n > 0) {
+                return false;
+            }
             if let Some(serving_id) = self.serving_account_id {
                 if serving_id != id {
                     let serving_busy = self
@@ -2575,7 +3390,12 @@ impl ManagerState {
     }
 
     fn is_measured(&self, a: &LiveAccount) -> bool {
-        if matches!(a.provider, PoolKind::Agy | PoolKind::Grok | PoolKind::Cursor) {
+        // These pools have no per-response quota headers to wait for (Gateway is metered by
+        // its credit poll), so an unmeasured account is never a warmup target.
+        if matches!(
+            a.provider,
+            PoolKind::Agy | PoolKind::Grok | PoolKind::Cursor | PoolKind::Gateway
+        ) {
             return true;
         }
         let q = &a.quota;
@@ -3341,6 +4161,9 @@ impl ManagerState {
     ) -> Option<AcquiredAccount> {
         if self.single_active_account {
             self.manual_now(now);
+            if self.draining_serving.is_some_and(|(_, n)| n > 0) {
+                return None;
+            }
             let serving_busy_id = self.serving_account_id.filter(|&sid| {
                 self.account_by_id(sid).is_some_and(|a| a.inflight > 0)
             });
@@ -3397,7 +4220,7 @@ impl ManagerState {
             let idx = self.index_of_id(pid)?;
             self.accounts[idx].inflight += 1;
             if let Some(key) = affinity_key {
-                self.affinity.insert(key.to_string(), pid);
+                self.set_affinity(key, pid);
             }
             return Some(AcquiredAccount::from(&self.accounts[idx]));
         }
@@ -3432,7 +4255,7 @@ impl ManagerState {
                             && self.has_capacity_by_id(primary_id)
                             && !exclude.is_some_and(|e| e.contains(&primary_id))
                         {
-                            self.affinity.insert(key.to_string(), primary_id);
+                            self.set_affinity(key, primary_id);
                             let idx = self.index_of_id(primary_id)?;
                             self.accounts[idx].inflight += 1;
                             return Some(AcquiredAccount::from(&self.accounts[idx]));
@@ -3475,7 +4298,7 @@ impl ManagerState {
                 .copied()
                 .is_some_and(|hid| self.is_available_by_id(hid, model, now));
             if !home_usable {
-                self.affinity.insert(key.to_string(), chosen_id);
+                self.set_affinity(key, chosen_id);
             }
         }
         Some(AcquiredAccount::from(&self.accounts[idx]))
@@ -3497,8 +4320,16 @@ impl ManagerState {
             ) {
                 let id = acct.id;
                 if waiter.tx.send(Some(acct)).is_err() {
-                    if let Some(a) = self.account_by_id_mut(id) {
+                    // The waiter went away between the closed check and the send: undo the slot
+                    // try_acquire reserved, including a serving claim it made for this waiter.
+                    let idle = if let Some(a) = self.account_by_id_mut(id) {
                         a.inflight = a.inflight.saturating_sub(1);
+                        a.inflight == 0
+                    } else {
+                        false
+                    };
+                    if idle && self.serving_account_id == Some(id) {
+                        self.serving_account_id = None;
                     }
                 }
                 continue;
@@ -3584,16 +4415,18 @@ impl ManagerState {
                     return;
                 }
                 if c.status == "scheduled" && cancellation_is_due(Some(&c), now) {
-                    a.subscription_cancellation = Some(SubscriptionCancellation {
+                    let ended = SubscriptionCancellation {
                         status: "ended".to_string(),
                         recorded_at: c.recorded_at,
                         ends_at: c.ends_at,
                         ended_at: Some(iso_from_ms(now)),
                         evidence: Some("auth-failure-after-cancellation".to_string()),
-                    });
+                    };
+                    a.subscription_cancellation = Some(ended.clone());
                     a.status = AccountStatus::Error;
                     a.error_reason = Some("subscription-ended".to_string());
                     a.error_from_refresh = false;
+                    self.queue_meta(pos, AccountMetaChange::SubscriptionCancellation(Some(ended)));
                     return;
                 }
             }
@@ -3602,6 +4435,207 @@ impl ManagerState {
         a.error_reason = Some(reason.to_string());
         a.error_from_refresh = reason == "refresh-failed";
         a.error_from_usage_poll = false;
+    }
+
+    /// Automatic reset-credit eligibility (JS `codexResetCreditEligibility`). `Ok(in_flight)`
+    /// when eligible; `Err(reason)` otherwise. An in-flight redemption is joinable, so its ledger
+    /// guards (credits/reserve/pending/cooldown) are skipped; the request-side guards (can the
+    /// account serve the model, is it actually exhausted) always apply. Exhausted = a live
+    /// exhaustion throttle, an upstream `unified_status == "rejected"`, or measured near-quota.
+    fn reset_credit_eligibility(
+        &mut self,
+        id: u64,
+        elig: &ResetCreditEligibility<'_>,
+        in_flight: bool,
+        now: i64,
+    ) -> Result<bool, &'static str> {
+        let Some(a) = self.account_by_id(id) else {
+            return Err("removed");
+        };
+        if a.provider != PoolKind::Codex || a.account_type != "oauth" {
+            return Err("not-codex-oauth");
+        }
+        if !a.enabled {
+            return Err("disabled");
+        }
+        if a.status == AccountStatus::Error {
+            return Err("error");
+        }
+        if a.credential.is_empty() {
+            return Err("no-credential");
+        }
+        if !in_flight {
+            let Some(credits) = a.quota.codex_reset_credits else {
+                return Err("credits-unknown");
+            };
+            if credits <= elig.cfg.reserve as i64 {
+                return Err(if credits == 0 { "no-credits" } else { "reserved" });
+            }
+            if is_codex_reset_credit_pending(
+                a.quota.codex_reset_credit_last_outcome.as_deref(),
+                a.quota.codex_reset_credit_last_at,
+                a.quota.codex_reset_credits_at,
+                now,
+            ) {
+                return Err("pending");
+            }
+            let last_at = a.quota.codex_reset_credit_last_at.unwrap_or(0);
+            if elig.cfg.cooldown_ms > 0 && now - last_at < elig.cfg.cooldown_ms as i64 {
+                return Err("cooldown");
+            }
+        }
+        if let Some(m) = elig.model {
+            if a.unsupported_models.get(m).is_some_and(|&u| u > now) {
+                return Err("cannot-serve");
+            }
+        }
+        let throttled = a.status == AccountStatus::Throttled
+            && a.rate_limited_until.is_some_and(|u| u > now);
+        let rejected = a.quota.unified_status.as_deref() == Some("rejected");
+        if !(throttled || rejected || self.is_near_quota_by_id(id, None, now)) {
+            return Err("not-exhausted");
+        }
+        Ok(in_flight)
+    }
+
+    /// When every currently active block on `a` (for `model`) has lifted: the latest block end,
+    /// or `None` when no block with a known end is active.
+    fn account_free_at(&self, a: &LiveAccount, model: Option<&str>, now: i64) -> Option<i64> {
+        let thr = self.switch_threshold;
+        let over = |u: Option<f64>| u.is_some_and(|v| v.is_finite() && v >= thr);
+        let mut free_at: Option<i64> = None;
+        let mut block_until = |t: Option<i64>| {
+            if let Some(t) = t.filter(|&t| t > now) {
+                free_at = Some(free_at.map_or(t, |f| f.max(t)));
+            }
+        };
+        block_until(a.rate_limited_until);
+        let q = &a.quota;
+        if a.provider == PoolKind::Agy {
+            let group = agy_model_group(model).unwrap_or("gemini");
+            if let Some(entry) = q.agy_groups.as_ref().and_then(|g| g.get(group)) {
+                block_until(entry.blocked_until);
+                for w in [&entry.five_hour, &entry.weekly] {
+                    if over(w.utilization) {
+                        block_until(w.reset);
+                    }
+                }
+            }
+        } else if !matches!(a.provider, PoolKind::Grok | PoolKind::Cursor) {
+            if over(q.unified5h) && q.session_window_stated != Some(false) {
+                block_until(q.unified5h_reset);
+            }
+            if over(q.unified7d) {
+                block_until(q.unified7d_reset);
+            }
+            let ratio_over = |lim: Option<i64>, rem: Option<i64>| {
+                lim.zip(rem)
+                    .is_some_and(|(l, r)| l > 0 && (1.0 - r as f64 / l as f64) >= thr)
+            };
+            if ratio_over(q.tokens_limit, q.tokens_remaining) {
+                block_until(
+                    q.tokens_reset
+                        .as_deref()
+                        .or(q.resets_at.as_deref())
+                        .and_then(parse_iso_ms),
+                );
+            }
+            if ratio_over(q.requests_limit, q.requests_remaining) {
+                block_until(
+                    q.requests_reset
+                        .as_deref()
+                        .or(q.resets_at.as_deref())
+                        .and_then(parse_iso_ms),
+                );
+            }
+            if let Some(label) = model_quota_label(model) {
+                if let Some(w) = q.model_weekly.get(label) {
+                    if over(w.utilization) {
+                        block_until(w.reset);
+                    }
+                }
+            }
+        }
+        match model {
+            Some(m) => {
+                block_until(a.capacity_cooldown.get(m).copied());
+                block_until(a.unsupported_models.get(m).copied());
+            }
+            None => {
+                block_until(a.capacity_cooldown.values().copied().max());
+            }
+        }
+        free_at
+    }
+
+    /// Queue a metadata transition of the account at `pos` for the `on_account_meta_change` hook.
+    fn queue_meta(&mut self, pos: usize, change: AccountMetaChange) {
+        let Some(a) = self.accounts.get(pos) else {
+            return;
+        };
+        self.meta_events.push(AccountMetaEvent {
+            account_id: a.id,
+            account_uuid: a.account_uuid.clone(),
+            name: a.name.clone(),
+            change,
+        });
+    }
+
+    /// Drop affinity entries pointing at accounts that no longer exist, then keep the map
+    /// within [`AFFINITY_MAX_ENTRIES`] (evicting arbitrary surplus entries; affinity is soft).
+    fn prune_affinity(&mut self) {
+        let live: HashSet<u64> = self.accounts.iter().map(|a| a.id).collect();
+        self.affinity.retain(|_, id| live.contains(id));
+        if self.affinity.len() > AFFINITY_MAX_ENTRIES {
+            let surplus = self.affinity.len() - AFFINITY_MAX_ENTRIES;
+            let drop_keys: Vec<String> = self.affinity.keys().take(surplus).cloned().collect();
+            for k in drop_keys {
+                self.affinity.remove(&k);
+            }
+        }
+    }
+
+    /// Record an affinity home, bounded by [`AFFINITY_MAX_ENTRIES`].
+    fn set_affinity(&mut self, key: &str, id: u64) {
+        if !self.affinity.contains_key(key) && self.affinity.len() >= AFFINITY_MAX_ENTRIES {
+            self.prune_affinity();
+            if self.affinity.len() >= AFFINITY_MAX_ENTRIES {
+                if let Some(k) = self.affinity.keys().next().cloned() {
+                    self.affinity.remove(&k);
+                }
+            }
+        }
+        self.affinity.insert(key.to_string(), id);
+    }
+
+    /// Remove the account at `pos`, re-index the rest, and fix up every index/id reference
+    /// (current pick, manual pick, Codex serving account, affinity).
+    fn remove_at(&mut self, pos: usize) -> LiveAccount {
+        let removed = self.accounts.remove(pos);
+        for (i, a) in self.accounts.iter_mut().enumerate() {
+            a.index = i;
+        }
+        if self.current_index > pos {
+            self.current_index -= 1;
+        }
+        if self.current_index >= self.accounts.len() {
+            self.current_index = self.accounts.len().saturating_sub(1);
+        }
+        if self.manual_account_id == Some(removed.id) {
+            self.manual_account_id = None;
+            info!(
+                "[TeamClaude] Manual account \"{}\" released: removed — back to the automatic order",
+                removed.name
+            );
+        }
+        if self.serving_account_id == Some(removed.id) {
+            self.serving_account_id = None;
+            if removed.inflight > 0 {
+                self.draining_serving = Some((removed.id, removed.inflight));
+            }
+        }
+        self.affinity.retain(|_, id| *id != removed.id);
+        removed
     }
 }
 
@@ -4281,5 +5315,937 @@ mod tests {
         }
         // Unknown id is ignored.
         am.update_grok_user_meta(ids[1] + 999, &user);
+    }
+
+    // ---- audit regressions (account_manager) -------------------------------------------
+
+    fn acct(provider: &str, name: &str) -> AccountConfig {
+        AccountConfig {
+            name: name.to_string(),
+            account_type: "oauth".to_string(),
+            provider: Some(provider.to_string()),
+            account_uuid: Some(format!("uuid-{name}")),
+            access_token: Some(format!("tok-{name}")),
+            refresh_token: Some(format!("rt-{name}")),
+            expires_at: Some(now_ms() + 3_600_000),
+            ..Default::default()
+        }
+    }
+
+    fn manager(pool: PoolKind, accounts: Vec<AccountConfig>) -> AccountManager {
+        let mut cfg = TeamProxyConfig::create_default(pool);
+        cfg.accounts = accounts;
+        AccountManager::from_config(&cfg)
+    }
+
+    fn ids_of(am: &AccountManager) -> Vec<u64> {
+        am.list_all_accounts().iter().map(|a| a.id).collect()
+    }
+
+    fn inflight_of(am: &AccountManager, id: u64) -> usize {
+        am.state
+            .lock()
+            .unwrap()
+            .account_by_id(id)
+            .map(|a| a.inflight)
+            .unwrap_or(0)
+    }
+
+    fn capture_meta(am: &AccountManager) -> Arc<Mutex<Vec<AccountMetaEvent>>> {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        am.on_account_meta_change(move |e| sink.lock().unwrap().push(e));
+        events
+    }
+
+    #[tokio::test]
+    async fn dropped_acquire_waiter_never_leaks_a_slot() {
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+        cfg.max_concurrent_per_account = Some(1);
+        cfg.overflow_queue_max_depth = Some(1);
+        cfg.accounts = vec![acct("anthropic", "a")];
+        let am = AccountManager::from_config(&cfg);
+        let held = am
+            .acquire_account(None, 0, None, None, None)
+            .await
+            .expect("first slot");
+
+        // A caller that gives up (client disconnect / request timeout) drops the acquire
+        // future: its waiter leaves the queue at once, so the depth cap frees.
+        let gave_up = tokio::time::timeout(
+            Duration::from_millis(30),
+            am.acquire_account(None, 60_000, None, None, None),
+        )
+        .await;
+        assert!(gave_up.is_err());
+        assert_eq!(am.state.lock().unwrap().waiters.len(), 0);
+
+        // A slot handed to a waiter whose future is dropped before it received it is returned.
+        let mut fut = Box::pin(am.acquire_account(None, 60_000, None, None, None));
+        assert!(tokio::time::timeout(Duration::from_millis(30), &mut fut)
+            .await
+            .is_err());
+        assert_eq!(am.state.lock().unwrap().waiters.len(), 1);
+        am.release_account(held.id); // drain_waiters sends the freed slot to the waiter
+        assert_eq!(inflight_of(&am, held.id), 1);
+        drop(fut);
+        assert_eq!(inflight_of(&am, held.id), 0);
+        assert_eq!(am.state.lock().unwrap().waiters.len(), 0);
+
+        // The inner acquire timeout path also leaves nothing behind.
+        let held = am.acquire_account(None, 0, None, None, None).await.unwrap();
+        assert!(am
+            .acquire_account(None, 20, None, None, None)
+            .await
+            .is_none());
+        assert_eq!(am.state.lock().unwrap().waiters.len(), 0);
+        am.release_account(held.id);
+        assert_eq!(inflight_of(&am, held.id), 0);
+        assert!(am.acquire_account(None, 0, None, None, None).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn acquire_depth_cap_ignores_dead_waiters() {
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+        cfg.max_concurrent_per_account = Some(1);
+        cfg.overflow_queue_max_depth = Some(1);
+        cfg.accounts = vec![acct("anthropic", "a")];
+        let am = AccountManager::from_config(&cfg);
+        let held = am.acquire_account(None, 0, None, None, None).await.unwrap();
+        // A dead waiter left in the queue (its receiver gone without the guard's cleanup).
+        {
+            let (tx, rx) = oneshot::channel();
+            drop(rx);
+            am.state.lock().unwrap().waiters.push_back(Waiter {
+                exclude: HashSet::new(),
+                affinity_key: None,
+                model: None,
+                preferred_uuid: None,
+                tx,
+            });
+        }
+        let mut fut = Box::pin(am.acquire_account(None, 60_000, None, None, None));
+        assert!(tokio::time::timeout(Duration::from_millis(30), &mut fut)
+            .await
+            .is_err());
+        assert_eq!(am.state.lock().unwrap().waiters.len(), 1, "live waiter queued");
+        am.release_account(held.id);
+        let got = fut.await.expect("queued waiter gets the slot");
+        assert_eq!(got.id, held.id);
+        am.release_account(got.id);
+        assert_eq!(inflight_of(&am, held.id), 0);
+    }
+
+    #[tokio::test]
+    async fn codex_removed_serving_account_keeps_pool_single_active_until_drained() {
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Codex);
+        cfg.accounts = vec![acct("codex", "a"), acct("codex", "b")];
+        let am = AccountManager::from_config(&cfg);
+        let held = am.acquire_account(None, 0, None, None, None).await.unwrap();
+        assert_eq!(held.name, "a");
+        let mut disk = cfg.clone();
+        disk.accounts.retain(|a| a.name == "b");
+        am.sync_accounts_from_disk(&disk);
+        // `a` is gone but its request still runs upstream: no second account serves meanwhile.
+        assert!(am.acquire_account(None, 0, None, None, None).await.is_none());
+        am.release_account(held.id);
+        let next = am.acquire_account(None, 0, None, None, None).await.unwrap();
+        assert_eq!(next.name, "b");
+        assert!(am.state.lock().unwrap().draining_serving.is_none());
+    }
+
+    #[tokio::test]
+    async fn affinity_is_bounded_and_cleaned() {
+        let am = manager(
+            PoolKind::Anthropic,
+            vec![acct("anthropic", "a"), acct("anthropic", "b")],
+        );
+        // Measured accounts so affinity applies (no warmup round).
+        for id in ids_of(&am) {
+            am.state
+                .lock()
+                .unwrap()
+                .account_by_id_mut(id)
+                .unwrap()
+                .quota
+                .unified5h = Some(0.1);
+        }
+        let got = am
+            .acquire_account(None, 0, Some("conn-1"), None, None)
+            .await
+            .unwrap();
+        am.release_account(got.id);
+        assert_eq!(am.state.lock().unwrap().affinity.get("conn-1"), Some(&got.id));
+        am.forget_affinity("conn-1");
+        assert!(am.state.lock().unwrap().affinity.is_empty());
+
+        {
+            let mut st = am.state.lock().unwrap();
+            for i in 0..AFFINITY_MAX_ENTRIES + 50 {
+                st.set_affinity(&format!("k{i}"), got.id);
+            }
+            assert!(st.affinity.len() <= AFFINITY_MAX_ENTRIES);
+        }
+        let pos = am.state.lock().unwrap().index_of_id(got.id).unwrap();
+        am.remove_account_by_index(pos);
+        assert!(am.state.lock().unwrap().affinity.is_empty());
+    }
+
+    #[test]
+    fn removing_the_manual_pick_reprioritizes() {
+        let mut a = acct("anthropic", "a");
+        a.priority = Some(1);
+        let mut b = acct("anthropic", "b");
+        b.priority = Some(5);
+        let mut c = acct("anthropic", "c");
+        c.priority = Some(9);
+        let am = manager(PoolKind::Anthropic, vec![a, b, c]);
+        assert!(am.use_account("c").ok);
+        assert_eq!(am.state.lock().unwrap().current_index, 2);
+        assert!(am.remove_account_by_index(2));
+        let st = am.state.lock().unwrap();
+        assert!(st.manual_account_id.is_none());
+        assert_eq!(st.accounts[st.current_index].name, "a");
+    }
+
+    type FormHandler = Arc<dyn Fn(&HashMap<String, String>) -> (u16, String) + Send + Sync>;
+
+    /// Loopback token endpoint that sees the whole form (agy needs `client_secret`).
+    async fn spawn_form_token_server(
+        handler: FormHandler,
+    ) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        let task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let body = read_request_body(&mut sock).await;
+                counter.fetch_add(1, Ordering::SeqCst);
+                let form: HashMap<String, String> = url::form_urlencoded::parse(body.as_bytes())
+                    .into_owned()
+                    .collect();
+                let (status, json) = handler(&form);
+                let resp = format!(
+                    "HTTP/1.1 {status} Mock\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{json}",
+                    json.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        (format!("http://{addr}/token"), hits, task)
+    }
+
+    fn agy_client_handler() -> FormHandler {
+        Arc::new(|form: &HashMap<String, String>| {
+            if form.get("client_secret").map(String::as_str) == Some("good") {
+                (
+                    200,
+                    r#"{"access_token":"at-new","expires_in":3600,"token_type":"Bearer"}"#.to_string(),
+                )
+            } else {
+                (401, r#"{"error":"invalid_client"}"#.to_string())
+            }
+        })
+    }
+
+    fn agy_manager(url: &str, secret: &str) -> (AccountManager, TeamProxyConfig) {
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Agy);
+        cfg.agy_token_url = Some(url.to_string());
+        cfg.agy_oauth_client_id = Some("cid".to_string());
+        cfg.agy_oauth_client_secret = Some(secret.to_string());
+        let mut a = acct("agy", "a");
+        a.expires_at = Some(now_ms() - 1_000);
+        let mut b = acct("agy", "b");
+        b.expires_at = Some(now_ms() - 1_000);
+        cfg.accounts = vec![a, b];
+        (AccountManager::from_config(&cfg), cfg)
+    }
+
+    #[tokio::test]
+    async fn agy_invalid_client_recovers_once_across_accounts_and_retries() {
+        let (url, _hits, server) = spawn_form_token_server(agy_client_handler()).await;
+        let (am, _cfg) = agy_manager(&url, "bad");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        am.set_agy_oauth_recover(move |rejected| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(rejected.as_deref(), Some("bad"));
+            async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                Ok(AgyOAuthClientPair {
+                    client_id: "cid".to_string(),
+                    client_secret: "good".to_string(),
+                })
+            }
+        });
+        let ids = ids_of(&am);
+        let (r1, r2) = tokio::join!(
+            am.ensure_token_fresh(ids[0], false),
+            am.ensure_token_fresh(ids[1], false)
+        );
+        assert!(matches!(r1, Ok(Some(_))), "{r1:?}");
+        assert!(matches!(r2, Ok(Some(_))), "{r2:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "recovery is single-flight");
+        assert_eq!(
+            am.agy_oauth_client(),
+            (Some("cid".to_string()), Some("good".to_string()))
+        );
+        let st = am.state.lock().unwrap();
+        assert!(st.accounts.iter().all(|a| a.credential == "at-new"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn agy_failed_recovery_pauses_then_disk_client_heals() {
+        let (url, hits, server) = spawn_form_token_server(agy_client_handler()).await;
+        let (am, cfg) = agy_manager(&url, "bad");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        am.set_agy_oauth_recover(move |_rejected| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            async move { Err(anyhow::anyhow!("no agy binary")) }
+        });
+        let id = ids_of(&am)[0];
+        let err = am.ensure_token_fresh(id, false).await.unwrap_err();
+        assert!(err.invalid_client);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        {
+            // The token had lapsed: a refused client parks it as refresh-caused.
+            let st = am.state.lock().unwrap();
+            assert_eq!(st.accounts[0].status, AccountStatus::Error);
+            assert_eq!(st.accounts[0].error_reason.as_deref(), Some("refresh-failed"));
+        }
+        // Inside the pause: no second recovery attempt.
+        assert!(am.ensure_token_fresh(id, true).await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // A client written to disk (login, hand edit) is adopted and lifts the pause.
+        let mut disk = cfg.clone();
+        disk.agy_oauth_client_secret = Some("good".to_string());
+        am.sync_accounts_from_disk(&disk);
+        assert_eq!(am.agy_oauth_client().1.as_deref(), Some("good"));
+        let before = hits.load(Ordering::SeqCst);
+        assert!(matches!(am.ensure_token_fresh(id, true).await, Ok(Some(_))));
+        assert_eq!(hits.load(Ordering::SeqCst), before + 1);
+        let st = am.state.lock().unwrap();
+        assert_eq!(st.accounts[0].status, AccountStatus::Active, "refresh success heals");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn failed_refresh_keeps_park_reason_and_ignores_replaced_credential() {
+        let slot: Arc<Mutex<Option<AccountManager>>> = Arc::new(Mutex::new(None));
+        let swap = slot.clone();
+        // Grok endpoint that, while the refresh is in flight, has another path install a newer
+        // credential, then refuses the old refresh token.
+        let handler: TokenHandler = Arc::new(move |rt: &str| {
+            if rt == "rt-swapped" {
+                if let Some(am) = swap.lock().unwrap().as_ref() {
+                    let mut st = am.state.lock().unwrap();
+                    st.accounts[0].credential = "at-disk".to_string();
+                    st.accounts[0].refresh_token = Some("rt-disk".to_string());
+                }
+            }
+            (400, r#"{"error":"invalid_grant"}"#.to_string())
+        });
+        let (url, _hits, server) = spawn_token_server(handler).await;
+        let am = grok_manager(
+            Some(&url),
+            vec![make_grok_account("g", "at-old", "rt-swapped", now_ms() - 1_000)],
+        );
+        *slot.lock().unwrap() = Some(am.clone());
+        let id = ids_of(&am)[0];
+        assert!(am.ensure_token_fresh(id, false).await.is_err());
+        {
+            let st = am.state.lock().unwrap();
+            assert_eq!(st.accounts[0].status, AccountStatus::Active, "stale failure ignored");
+            assert_eq!(st.accounts[0].credential, "at-disk");
+            assert!(st.accounts[0].refresh_retry_at.is_none());
+        }
+
+        // An account already parked by the request path keeps its cause.
+        let am2 = grok_manager(
+            Some(&url),
+            vec![make_grok_account("h", "at-h", "rt-h", now_ms() - 1_000)],
+        );
+        let id2 = ids_of(&am2)[0];
+        am2.mark_authentication_error(id2, "auth-revoked");
+        assert!(am2.ensure_token_fresh(id2, false).await.is_err());
+        let st = am2.state.lock().unwrap();
+        assert_eq!(st.accounts[0].status, AccountStatus::Error);
+        assert_eq!(st.accounts[0].error_reason.as_deref(), Some("auth-revoked"));
+        drop(st);
+        server.abort();
+    }
+
+    #[test]
+    fn codex_cancellation_transitions_are_persisted_and_success_revives() {
+        let mut a = acct("codex", "a");
+        a.subscription_cancellation = Some(SubscriptionCancellation {
+            status: "scheduled".to_string(),
+            recorded_at: "2026-01-01T00:00:00.000Z".to_string(),
+            ends_at: Some("2026-02-01T00:00:00.000Z".to_string()),
+            ended_at: None,
+            evidence: None,
+        });
+        let am = manager(PoolKind::Codex, vec![a, acct("codex", "b")]);
+        let events = capture_meta(&am);
+        let id = ids_of(&am)[0];
+        am.mark_authentication_error(id, "auth-revoked");
+        {
+            let ev = events.lock().unwrap();
+            assert_eq!(ev.len(), 1);
+            assert_eq!(ev[0].name, "a");
+            assert!(matches!(
+                &ev[0].change,
+                AccountMetaChange::SubscriptionCancellation(Some(c)) if c.status == "ended"
+            ));
+        }
+        assert_eq!(
+            am.state.lock().unwrap().accounts[0].error_reason.as_deref(),
+            Some("subscription-ended")
+        );
+
+        am.mark_account_success(id);
+        let ev = events.lock().unwrap();
+        assert_eq!(ev.len(), 2);
+        assert!(matches!(
+            &ev[1].change,
+            AccountMetaChange::SubscriptionCancellation(Some(c)) if c.status == "scheduled"
+        ));
+        let st = am.state.lock().unwrap();
+        assert_eq!(st.accounts[0].status, AccountStatus::Active);
+        assert!(st.accounts[0].error_reason.is_none());
+    }
+
+    #[test]
+    fn subscription_disabled_flag_parks_heals_and_notifies_once() {
+        let am = manager(PoolKind::Anthropic, vec![acct("anthropic", "a")]);
+        let events = capture_meta(&am);
+        let id = ids_of(&am)[0];
+        assert!(am.set_subscription_disabled(id, true));
+        assert!(!am.set_subscription_disabled(id, true));
+        assert_eq!(
+            am.state.lock().unwrap().accounts[0].error_reason.as_deref(),
+            Some("subscription-disabled")
+        );
+        assert!(am.set_subscription_disabled(id, false));
+        assert_eq!(am.state.lock().unwrap().accounts[0].status, AccountStatus::Active);
+        let ev = events.lock().unwrap();
+        assert_eq!(
+            ev.iter().map(|e| e.change.clone()).collect::<Vec<_>>(),
+            vec![
+                AccountMetaChange::SubscriptionDisabled(true),
+                AccountMetaChange::SubscriptionDisabled(false)
+            ]
+        );
+    }
+
+    fn headers(pairs: &[(&str, String)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (k, v) in pairs {
+            map.append(
+                http::header::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                v.parse().unwrap(),
+            );
+        }
+        map
+    }
+
+    #[test]
+    fn model_weekly_holds_on_the_previous_reset_pair_and_is_bounded() {
+        let am = manager(PoolKind::Anthropic, vec![acct("anthropic", "a")]);
+        let id = ids_of(&am)[0];
+        let r1 = (now_ms() + 5 * 86_400_000) / 1000;
+        let r_later = r1 + 60;
+        let r_earlier = r1 - 86_400;
+        let mw = |am: &AccountManager| {
+            am.state.lock().unwrap().accounts[0]
+                .quota
+                .model_weekly
+                .get("7d_oi")
+                .cloned()
+                .unwrap()
+        };
+        am.update_quota(
+            id,
+            &headers(&[
+                ("anthropic-ratelimit-unified-7d_oi-utilization", "0.995".into()),
+                ("anthropic-ratelimit-unified-7d_oi-reset", r1.to_string()),
+            ]),
+            Some(200),
+        );
+        assert_eq!(mw(&am).utilization, Some(0.995));
+        // Same window, reset slid later: an in-band dip is held.
+        am.update_quota(
+            id,
+            &headers(&[
+                ("anthropic-ratelimit-unified-7d_oi-reset", r_later.to_string()),
+                ("anthropic-ratelimit-unified-7d_oi-utilization", "0.985".into()),
+            ]),
+            Some(200),
+        );
+        assert_eq!(mw(&am).utilization, Some(0.995));
+        // Reset moved earlier: a new window, the reading is taken whatever the header order.
+        am.update_quota(
+            id,
+            &headers(&[
+                ("anthropic-ratelimit-unified-7d_oi-utilization", "0.985".into()),
+                ("anthropic-ratelimit-unified-7d_oi-reset", r_earlier.to_string()),
+            ]),
+            Some(200),
+        );
+        assert_eq!(mw(&am).utilization, Some(0.985));
+        assert_eq!(mw(&am).reset, Some(r_earlier * 1000));
+
+        // Bounded label set; malformed labels ignored.
+        for i in 0..(MODEL_WEEKLY_MAX_ENTRIES + 10) {
+            am.update_quota(
+                id,
+                &headers(&[(
+                    &format!("anthropic-ratelimit-unified-7d_m{i}-utilization"),
+                    "0.1".into(),
+                )]),
+                Some(200),
+            );
+        }
+        am.update_quota(
+            id,
+            &headers(&[("anthropic-ratelimit-unified-7d_-utilization", "0.1".into())]),
+            Some(200),
+        );
+        let st = am.state.lock().unwrap();
+        let map = &st.accounts[0].quota.model_weekly;
+        assert!(map.len() <= MODEL_WEEKLY_MAX_ENTRIES);
+        assert!(!map.contains_key("7d_"));
+    }
+
+    #[test]
+    fn grok_meter_merge_keeps_the_meter_a_response_omitted() {
+        let am = manager(PoolKind::Grok, vec![acct("grok", "g")]);
+        let id = ids_of(&am)[0];
+        am.update_quota(
+            id,
+            &headers(&[
+                ("x-ratelimit-limit-requests", "100".into()),
+                ("x-ratelimit-remaining-requests", "20".into()),
+            ]),
+            Some(200),
+        );
+        am.update_quota(
+            id,
+            &headers(&[
+                ("x-ratelimit-limit-tokens", "1000".into()),
+                ("x-ratelimit-remaining-tokens", "900".into()),
+            ]),
+            Some(200),
+        );
+        let st = am.state.lock().unwrap();
+        let rl = st.accounts[0].quota.grok_rate_limit.clone().unwrap();
+        assert_eq!(rl.requests_limit, Some(100));
+        assert_eq!(rl.requests_remaining, Some(20));
+        assert_eq!(rl.tokens_limit, Some(1000));
+        let u = rl.utilization.unwrap();
+        assert!((u - 0.8).abs() < 1e-9, "fuller meter wins: {u}");
+        assert_eq!(st.accounts[0].quota.unified5h, Some(u));
+    }
+
+    #[test]
+    fn soonest_recovery_waits_for_every_block_on_an_account() {
+        let am = manager(
+            PoolKind::Anthropic,
+            vec![acct("anthropic", "a"), acct("anthropic", "b")],
+        );
+        let now = now_ms();
+        {
+            let mut st = am.state.lock().unwrap();
+            let a = &mut st.accounts[0];
+            a.quota.unified5h = Some(1.0);
+            a.quota.unified5h_reset = Some(now + 3_600_000);
+            a.quota.unified7d = Some(1.0);
+            a.quota.unified7d_reset = Some(now + 5 * 3_600_000);
+            let b = &mut st.accounts[1];
+            b.status = AccountStatus::Throttled;
+            b.rate_limited_until = Some(now + 2 * 3_600_000);
+            b.capacity_cooldown.insert("m".to_string(), now + 60_000);
+        }
+        let (ms, _) = am.soonest_recovery_ms(None).unwrap();
+        assert!(
+            (2 * 3_600_000 - 5_000..=2 * 3_600_000).contains(&ms),
+            "a frees in 5h, b in 2h: {ms}"
+        );
+    }
+
+    #[test]
+    fn sync_from_disk_keeps_references_and_mirrors_disk_fields() {
+        let mut c = acct("anthropic", "c");
+        c.max_concurrent = Some(2);
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+        cfg.accounts = vec![acct("anthropic", "a"), acct("anthropic", "b"), c];
+        let am = AccountManager::from_config(&cfg);
+        am.state.lock().unwrap().current_index = 2;
+
+        let mut disk = cfg.clone();
+        disk.accounts.remove(0);
+        disk.accounts[1].max_concurrent = None;
+        am.sync_accounts_from_disk(&disk);
+        {
+            let st = am.state.lock().unwrap();
+            assert_eq!(st.accounts[st.current_index].name, "c", "current follows the re-index");
+            assert_eq!(st.accounts[1].max_concurrent, st.max_concurrent_default);
+        }
+
+        // A lapsed subscription on disk is not healed by a newer credential in the same file.
+        let mut disk2 = disk.clone();
+        disk2.accounts[0].subscription_disabled = Some(true);
+        disk2.accounts[0].access_token = Some("tok-b-new".to_string());
+        disk2.accounts[0].expires_at = Some(now_ms() + 7_200_000);
+        am.sync_accounts_from_disk(&disk2);
+        {
+            let st = am.state.lock().unwrap();
+            assert_eq!(st.accounts[0].credential, "tok-b-new");
+            assert_eq!(st.accounts[0].status, AccountStatus::Error);
+            assert_eq!(st.accounts[0].error_reason.as_deref(), Some("subscription-disabled"));
+        }
+    }
+
+    #[test]
+    fn sync_from_disk_new_api_key_clears_auth_doubt_and_gateway_fields() {
+        let mut k = acct("gateway", "k");
+        k.account_type = "apikey".to_string();
+        k.access_token = None;
+        k.api_key = Some("key-1".to_string());
+        k.base_url = Some("https://example.invalid/api/v1".to_string());
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Gateway);
+        cfg.accounts = vec![k];
+        let am = AccountManager::from_config(&cfg);
+        let id = ids_of(&am)[0];
+        am.mark_authentication_error(id, "auth-revoked");
+        am.state.lock().unwrap().accounts[0].auth_suspect_at = Some(now_ms());
+        let mut disk = cfg.clone();
+        disk.accounts[0].api_key = Some("key-2".to_string());
+        disk.accounts[0].base_url = None;
+        am.sync_accounts_from_disk(&disk);
+        let st = am.state.lock().unwrap();
+        let a = &st.accounts[0];
+        assert_eq!(a.credential, "key-2");
+        assert_eq!(a.status, AccountStatus::Active);
+        assert!(a.auth_suspect_at.is_none());
+        assert!(a.base_url.is_none(), "gateway routing follows the disk");
+    }
+
+    #[test]
+    fn sync_from_disk_adopts_changed_oauth_clients() {
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Grok);
+        cfg.accounts = vec![acct("grok", "g")];
+        cfg.grok_oauth_client_id = Some("old-client".to_string());
+        let am = AccountManager::from_config(&cfg);
+        let mut disk = cfg.clone();
+        disk.grok_oauth_client_id = Some("new-client".to_string());
+        am.sync_accounts_from_disk(&disk);
+        assert_eq!(
+            am.state.lock().unwrap().endpoints.grok_client_id.as_deref(),
+            Some("new-client")
+        );
+        // A blank value on disk never wipes a working client.
+        disk.grok_oauth_client_id = Some("  ".to_string());
+        am.sync_accounts_from_disk(&disk);
+        assert_eq!(
+            am.state.lock().unwrap().endpoints.grok_client_id.as_deref(),
+            Some("new-client")
+        );
+    }
+
+    #[test]
+    fn quota_snapshot_tolerates_nulls_and_missing_sections() {
+        let snap: QuotaSnapshot = serde_json::from_value(json!({
+            "currentAccount": null,
+            "manualAccount": null,
+            "accounts": [{
+                "name": "a",
+                "accountUuid": null,
+                "quota": {
+                    "modelWeekly": null,
+                    "codexResetCreditsConsumed": null,
+                    "agyGroups": { "gemini": null },
+                    "grokRateLimit": "garbage"
+                },
+                "usage": { "totalRequests": null }
+            }]
+        }))
+        .unwrap();
+        assert_eq!(snap.accounts.len(), 1);
+        assert!(snap.accounts[0].quota.model_weekly.is_empty());
+        assert_eq!(snap.accounts[0].quota.codex_reset_credits_consumed, 0);
+        assert!(snap.accounts[0].quota.grok_rate_limit.is_none());
+        assert_eq!(snap.accounts[0].usage.total_requests, 0);
+        let empty: QuotaSnapshot = serde_json::from_value(json!({ "accounts": null })).unwrap();
+        assert!(empty.accounts.is_empty());
+        let bare: QuotaSnapshot = serde_json::from_str("{}").unwrap();
+        assert!(bare.accounts.is_empty());
+    }
+
+    #[test]
+    fn gateway_credit_without_limit_clears_utilization_and_counts_as_measured() {
+        let am = manager(PoolKind::Gateway, vec![acct("gateway", "g")]);
+        let id = ids_of(&am)[0];
+        {
+            let mut st = am.state.lock().unwrap();
+            assert!(!st.is_warmup_target(id, None, now_ms()), "gateway is never warmed up");
+        }
+        am.update_gateway_credit(
+            id,
+            GatewayCreditInfo {
+                utilization: Some(0.995),
+                ..Default::default()
+            },
+        );
+        assert_eq!(am.state.lock().unwrap().accounts[0].quota.unified7d, Some(0.995));
+        am.update_gateway_credit(id, GatewayCreditInfo::default());
+        assert_eq!(am.state.lock().unwrap().accounts[0].quota.unified7d, None);
+        assert!(am.is_measured_for_test(id));
+    }
+
+    impl AccountManager {
+        fn is_measured_for_test(&self, id: u64) -> bool {
+            let st = self.state.lock().unwrap();
+            st.account_by_id(id).is_some_and(|a| st.is_measured(a))
+        }
+    }
+
+    #[test]
+    fn real_agy_exhaustion_outlasting_a_near_hold_becomes_a_hard_block() {
+        let am = manager(PoolKind::Agy, vec![make_agy_account("x", None, None)]);
+        let id = ids_of(&am)[0];
+        let now = now_ms();
+        let near = |am: &AccountManager, until: i64| {
+            let mut st = am.state.lock().unwrap();
+            let g = st.accounts[0].quota.agy_groups.get_or_insert_with(AgyGroups::default);
+            g.gemini.blocked_until = Some(until);
+            g.gemini.blocked_reason = Some("near".to_string());
+        };
+        let gemini = |am: &AccountManager| {
+            am.state.lock().unwrap().accounts[0]
+                .quota
+                .agy_groups
+                .clone()
+                .unwrap()
+                .gemini
+        };
+        // Retry delay inside the near hold (near-limit capacity path): the near hold governs.
+        near(&am, now + 3_600_000);
+        am.block_agy_group(id, "gemini", 5_000);
+        assert_eq!(gemini(&am).blocked_reason.as_deref(), Some("near"));
+        // A real exhaustion that outlasts it is a hard block.
+        am.block_agy_group(id, "gemini", 2 * 3_600_000);
+        let g = gemini(&am);
+        assert!(g.blocked_reason.is_none());
+        assert!(g.blocked_until.unwrap() >= now + 2 * 3_600_000);
+    }
+
+    fn reset_cfg() -> CodexResetCreditsConfig {
+        CodexResetCreditsConfig {
+            enabled: true,
+            policy: "fleet".to_string(),
+            cooldown_ms: 0,
+            reserve: 0,
+            timeout_ms: 1_000,
+        }
+    }
+
+    fn reset_outcome(code: &str) -> ResetCreditOutcome {
+        ResetCreditOutcome {
+            ok: code == "reset",
+            code: code.to_string(),
+            windows_reset: Some(2),
+            status: Some(200),
+            redeem_request_id: "test".to_string(),
+            error: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn reset_credit_redemption_is_single_flight_and_includes_rejected() {
+        let am = manager(PoolKind::Codex, vec![acct("codex", "a")]);
+        let id = ids_of(&am)[0];
+        {
+            let mut st = am.state.lock().unwrap();
+            let q = &mut st.accounts[0].quota;
+            q.codex_reset_credits = Some(3);
+            q.unified_status = Some("rejected".to_string());
+        }
+        let cfg = reset_cfg();
+        assert_eq!(am.rank_codex_reset_credit_candidates(&cfg, None).len(), 1);
+        let consumed = Arc::new(AtomicUsize::new(0));
+        let ledger = Arc::new(AtomicUsize::new(0));
+        let redeem = || {
+            let consumed = consumed.clone();
+            let ledger = ledger.clone();
+            let am = am.clone();
+            let cfg = cfg.clone();
+            async move {
+                am.redeem_codex_reset_credit(
+                    id,
+                    Some(ResetCreditEligibility {
+                        cfg: &cfg,
+                        model: None,
+                    }),
+                    |acct| {
+                        let consumed = consumed.clone();
+                        async move {
+                            assert_eq!(acct.credential, "tok-a");
+                            consumed.fetch_add(1, Ordering::SeqCst);
+                            tokio::time::sleep(Duration::from_millis(40)).await;
+                            reset_outcome("reset")
+                        }
+                    },
+                    move || {
+                        ledger.fetch_add(1, Ordering::SeqCst);
+                    },
+                )
+                .await
+            }
+        };
+        let (r1, r2) = tokio::join!(redeem(), redeem());
+        let (r1, r2) = (r1.unwrap(), r2.unwrap());
+        assert_eq!(consumed.load(Ordering::SeqCst), 1, "one consume POST");
+        assert!(r1.reset && r2.reset);
+        assert_ne!(r1.joined, r2.joined, "the second caller shares the first redemption");
+        assert_eq!(ledger.load(Ordering::SeqCst), 2, "pending + outcome persisted once");
+        {
+            let st = am.state.lock().unwrap();
+            assert_eq!(st.accounts[0].quota.codex_reset_credits, Some(2));
+            assert_eq!(
+                st.accounts[0].quota.codex_reset_credit_last_outcome.as_deref(),
+                Some("reset")
+            );
+        }
+        // No longer exhausted: an automatic redemption is not attempted.
+        let again = am
+            .redeem_codex_reset_credit(
+                id,
+                Some(ResetCreditEligibility {
+                    cfg: &cfg,
+                    model: None,
+                }),
+                |_| async { panic!("must not consume") },
+                || {},
+            )
+            .await;
+        assert!(again.is_none());
+    }
+
+    #[tokio::test]
+    async fn candidate_queries_split_usable_capped_and_dead_end() {
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+        cfg.max_concurrent_per_account = Some(1);
+        cfg.accounts = vec![acct("anthropic", "a"), acct("anthropic", "b")];
+        let am = AccountManager::from_config(&cfg);
+        let ids = ids_of(&am);
+        let only_a: HashSet<u64> = [ids[1]].into_iter().collect();
+        assert!(am.any_usable(Some(&only_a), None));
+        let held = am.acquire_account(Some(&only_a), 0, None, None, None).await.unwrap();
+        assert_eq!(held.id, ids[0]);
+        assert!(!am.any_usable(Some(&only_a), None));
+        assert!(am.any_capped(Some(&only_a), None));
+        assert!(am.has_candidate(Some(&only_a), None), "a capped account is still a candidate");
+        am.mark_model_unsupported(ids[0], "m", 60_000);
+        assert!(am.is_model_unsupported(ids[0], "m"));
+        assert!(!am.has_candidate(Some(&only_a), Some("m")), "dead end for that model");
+        am.release_account(held.id);
+    }
+
+    #[test]
+    fn warmup_quota_helpers_read_and_clear_without_side_effects() {
+        let am = manager(PoolKind::Anthropic, vec![acct("anthropic", "a")]);
+        let id = ids_of(&am)[0];
+        {
+            let mut st = am.state.lock().unwrap();
+            let q = &mut st.accounts[0].quota;
+            q.unified_status = Some("rejected".to_string());
+            q.unified5h = Some(0.2);
+            q.codex_reset_credit_reset_at = Some(123);
+        }
+        assert!(!am.is_near_quota(id), "rejected alone is not near-quota");
+        assert!(am.is_exhausted(id));
+        am.clear_unified_status(id);
+        assert!(am.account_quota(id).unwrap().unified_status.is_none());
+        assert_eq!(am.codex_reset_credit_reset_at(id), Some(123));
+        assert!(am.account_quota(id + 99).is_none());
+    }
+
+    #[test]
+    fn codex_usage_watchdog_consumes_streak_and_never_overrides_parks() {
+        let am = manager(PoolKind::Codex, vec![acct("codex", "a"), acct("codex", "b")]);
+        let id = ids_of(&am)[0];
+        assert!(!am.record_codex_usage_auth_failure(id, 2, 0));
+        assert!(am.record_codex_usage_auth_failure(id, 2, 0));
+        // Consumed: the next escalation needs a fresh streak.
+        assert!(!am.record_codex_usage_auth_failure(id, 2, 0));
+        assert_eq!(am.state.lock().unwrap().accounts[0].usage_auth_streak, 1);
+
+        // A request-path park while the confirmation ran is never re-marked or re-tagged.
+        am.mark_authentication_error(id, "auth-revoked");
+        assert!(!am.record_codex_usage_auth_failure(id, 1, 0), "parked: not counted");
+        assert!(am.claim_refresh_park_for_usage_poll(id));
+        assert!(!am.park_from_codex_usage_watchdog(id, "usage-auth"));
+        {
+            let st = am.state.lock().unwrap();
+            assert_eq!(st.accounts[0].error_reason.as_deref(), Some("auth-revoked"));
+            assert!(!st.accounts[0].error_from_usage_poll);
+        }
+        // A refresh-caused park is claimed by the escalation (poll success can heal it).
+        am.mark_authentication_error(id, "refresh-failed");
+        assert!(am.claim_refresh_park_for_usage_poll(id));
+        assert!(am.state.lock().unwrap().accounts[0].error_from_usage_poll);
+        am.mark_account_success(id);
+        assert_eq!(am.state.lock().unwrap().accounts[0].status, AccountStatus::Active);
+        // A live account is parked by the confirmation (b is still available).
+        assert!(!am.claim_refresh_park_for_usage_poll(id));
+        assert!(am.park_from_codex_usage_watchdog(id, "usage-auth"));
+    }
+
+    #[test]
+    fn async_entry_points_stay_send_for_tokio_spawn() {
+        fn assert_send<T: Send>(_: &T) {}
+        let am = manager(PoolKind::Codex, vec![acct("codex", "a")]);
+        let cfg = reset_cfg();
+        let acquire = am.acquire_account(None, 0, None, None, None);
+        assert_send(&acquire);
+        let refresh = am.ensure_token_fresh(1, false);
+        assert_send(&refresh);
+        let redeem = am.redeem_codex_reset_credit(
+            1,
+            Some(ResetCreditEligibility {
+                cfg: &cfg,
+                model: None,
+            }),
+            |_| async { reset_outcome("reset") },
+            || {},
+        );
+        assert_send(&redeem);
+    }
+
+    #[tokio::test]
+    async fn reset_credit_operator_path_refuses_an_unusable_credential() {
+        let am = manager(PoolKind::Codex, vec![acct("codex", "a"), acct("codex", "b")]);
+        let id = ids_of(&am)[0];
+        am.mark_authentication_error(id, "auth-revoked");
+        let r = am
+            .redeem_codex_reset_credit(id, None, |_| async { panic!("must not consume") }, || {})
+            .await
+            .unwrap();
+        assert!(!r.reset);
+        assert_eq!(r.outcome.code, "token_refresh_failed");
+        assert_eq!(r.kind, ResetCreditOutcomeKind::NoSpend);
+        assert_eq!(
+            am.state.lock().unwrap().accounts[0]
+                .quota
+                .codex_reset_credit_last_outcome
+                .as_deref(),
+            Some("token_refresh_failed")
+        );
     }
 }

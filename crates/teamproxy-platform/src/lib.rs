@@ -169,6 +169,13 @@ pub fn write_atomic_file(path: &Path, content: &[u8], secret_mode: bool) -> Resu
     imp::write_atomic_file(path, content, secret_mode)
 }
 
+/// Create `path` and its missing parents as private directories (Unix: mode 0700 for the ones
+/// created, and `path` itself is set to 0700 even when it already existed; Windows: plain create —
+/// the profile ACLs already keep it to the user).
+pub fn create_private_dir_all(path: &Path) -> Result<()> {
+    imp::create_private_dir_all(path)
+}
+
 /// Create a multicall link or launcher shim for `alias_name` pointing to `target_bin` inside `bin_dir`.
 pub fn create_multicall_link(target_bin: &Path, bin_dir: &Path, alias_name: &str) -> Result<PathBuf> {
     imp::create_multicall_link(target_bin, bin_dir, alias_name)
@@ -384,6 +391,30 @@ impl Default for SignalWatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn create_private_dir_all_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!(
+            "tp-private-dir-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let leaf = base.join("a").join("b");
+        create_private_dir_all(&leaf).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&leaf), 0o700);
+        assert_eq!(mode(&base.join("a")), 0o700);
+        // An existing, looser folder is tightened.
+        std::fs::set_permissions(&leaf, std::fs::Permissions::from_mode(0o755)).unwrap();
+        create_private_dir_all(&leaf).unwrap();
+        assert_eq!(mode(&leaf), 0o700);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
 
     #[test]
     fn expand_tilde_handles_home() {

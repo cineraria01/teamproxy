@@ -214,8 +214,8 @@ pub fn get_event_log_path(config_path: &Path) -> PathBuf {
 }
 
 /// Dedicated-pool config mismatch rule (identical to `poolConfigMismatch` in `src/index.js`).
-/// Dedicated modes (`agy`, `grok`, `cursor`) accept an existing file only when it names the same
-/// provider; non-dedicated modes (`anthropic`/`codex`) refuse dedicated-pool configs.
+/// Dedicated modes (`agy`, `grok`, `cursor`, `gateway`) accept an existing file only when it names
+/// the same provider; non-dedicated modes (`anthropic`/`codex`) refuse dedicated-pool configs.
 pub fn pool_config_mismatch(
     configured_provider: Option<&str>,
     dedicated_mode: Option<PoolKind>,
@@ -225,14 +225,19 @@ pub fn pool_config_mismatch(
         Some(mode) if mode.is_dedicated() => {
             config_exists && configured_provider != Some(mode.as_provider_str())
         }
-        _ => matches!(configured_provider, Some("agy" | "grok" | "cursor")),
+        _ => PoolKind::ALL
+            .iter()
+            .any(|p| p.is_dedicated() && configured_provider == Some(p.as_provider_str())),
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ProxySection {
-    #[serde(default = "default_port_3456")]
+    /// `0` when omitted: `load_config` resolves it to the pool's default port and
+    /// `TeamProxyConfig::effective_port` treats `0` the same way. An in-memory `0` passed straight
+    /// to `start_proxy_server` still asks the OS for an ephemeral port.
+    #[serde(default)]
     pub port: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
@@ -244,15 +249,13 @@ pub struct ProxySection {
     pub extra: Map<String, Value>,
 }
 
-fn default_port_3456() -> u16 {
-    3456
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ByokConfig {
-    #[serde(default)]
-    pub enabled: bool,
+    /// `None` inherits the shared `teamproxy-byok.json` `enabled` flag; only an explicit
+    /// `Some(false)` turns this pool's BYOK surface off, and `Some(true)` forces it on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefix: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -265,6 +268,14 @@ pub struct ByokConfig {
     pub max_concurrent: Option<usize>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+impl ByokConfig {
+    /// Effective per-pool BYOK switch: an explicit `enabled` wins, otherwise the shared
+    /// `teamproxy-byok.json` `enabled` flag (`shared_enabled`) is inherited.
+    pub fn is_enabled(&self, shared_enabled: bool) -> bool {
+        self.enabled.unwrap_or(shared_enabled)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -644,6 +655,9 @@ pub fn load_config(path: &Path) -> Result<Option<TeamProxyConfig>> {
             adopt(&mut cfg.agy_oauth_client_id, "agyOauthClientId");
             adopt(&mut cfg.agy_oauth_client_secret, "agyOauthClientSecret");
             adopt(&mut cfg.grok_oauth_client_id, "grokOauthClientId");
+            // An omitted `proxy.port` means the pool's own default (3457 for Codex, …), never
+            // Claude's 3456 and never an OS-assigned ephemeral port.
+            cfg.proxy.port = cfg.effective_port();
             Ok(Some(cfg))
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -681,48 +695,169 @@ impl Drop for ConfigLockGuard {
     }
 }
 
+/// A `<config>.lock` whose content is empty or unparsable for this long was abandoned by a writer
+/// that died between creating and filling it (the create-then-write fallback, or an older
+/// release), so it is reclaimed. Locks published by `hard_link` are never partially written.
+const ABANDONED_LOCK_GRACE: Duration = Duration::from_secs(5);
+
+fn lock_side_path(lock_path: &Path, suffix: &str) -> PathBuf {
+    let mut raw = lock_path.as_os_str().to_owned();
+    raw.push(suffix);
+    PathBuf::from(raw)
+}
+
+fn random_hex(bytes: usize) -> String {
+    let mut buf = vec![0u8; bytes];
+    rand::rng().fill_bytes(&mut buf);
+    hex::encode(buf)
+}
+
+/// Publish a fully written owner record as `lock_path` only when no lock exists.
+///
+/// The record goes to a unique candidate file first and is published with `hard_link`, which
+/// fails atomically when `lock_path` exists — so the lock is never visible half-written (the
+/// same candidate + `link()` protocol as `withConfigLock` in `src/config.js`). Filesystems
+/// without hard links fall back to `create_new` + write, removing the file again when the write
+/// fails. Returns `Ok(false)` when another lock already holds the path.
+fn publish_lock_record(lock_path: &Path, record: &[u8]) -> Result<bool> {
+    let candidate = lock_side_path(
+        lock_path,
+        &format!(".candidate-{}-{}", std::process::id(), random_hex(4)),
+    );
+    let written = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&candidate)
+        .and_then(|mut f| f.write_all(record).and_then(|()| f.sync_all()));
+    if let Err(err) = written {
+        let _ = fs::remove_file(&candidate);
+        return Err(anyhow!(err).context(format!(
+            "failed to write config lock candidate {}",
+            candidate.display()
+        )));
+    }
+    let linked = fs::hard_link(&candidate, lock_path);
+    let _ = fs::remove_file(&candidate);
+    match linked {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(_) => publish_lock_record_exclusive(lock_path, record),
+    }
+}
+
+fn publish_lock_record_exclusive(lock_path: &Path, record: &[u8]) -> Result<bool> {
+    match OpenOptions::new().write(true).create_new(true).open(lock_path) {
+        Ok(mut f) => {
+            if let Err(err) = f.write_all(record).and_then(|()| f.sync_all()) {
+                drop(f);
+                let _ = fs::remove_file(lock_path);
+                return Err(anyhow!(err).context(format!(
+                    "failed to write config lock {}",
+                    lock_path.display()
+                )));
+            }
+            Ok(true)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Remove `lock_path` only if it still holds exactly `judged` (the stale content we inspected).
+///
+/// Removal runs under an OS file lock on `<lock>-recover` (released by the OS if this process
+/// dies), so two recoverers cannot interleave "read stale → another recoverer replaces it with a
+/// live lock → unlink the live lock". A live owner only ever removes its own record, and a new
+/// lock can only be linked once the path is free, so the content cannot change between the
+/// re-read and the unlink. Returns `true` when the caller should retry publishing immediately.
+fn reclaim_stale_lock(lock_path: &Path, judged: &[u8]) -> Result<bool> {
+    let recover_path = lock_side_path(lock_path, "-recover");
+    let recover = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&recover_path)?;
+    match recover.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => return Ok(false),
+        // Filesystems without advisory locks: best-effort compare-then-unlink.
+        Err(std::fs::TryLockError::Error(_)) => {}
+    }
+    let outcome = match fs::read(lock_path) {
+        Ok(current) if current == judged => match fs::remove_file(lock_path) {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            Err(err) => Err(err.into()),
+        },
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(err) => Err(err.into()),
+    };
+    drop(recover);
+    outcome
+}
+
+fn lock_mtime_age(lock_path: &Path) -> Option<Duration> {
+    fs::metadata(lock_path).ok()?.modified().ok()?.elapsed().ok()
+}
+
 pub(crate) fn acquire_config_lock(config_path: &Path, timeout: Duration) -> Result<ConfigLockGuard> {
+    acquire_config_lock_with_grace(config_path, timeout, ABANDONED_LOCK_GRACE)
+}
+
+fn acquire_config_lock_with_grace(
+    config_path: &Path,
+    timeout: Duration,
+    abandoned_grace: Duration,
+) -> Result<ConfigLockGuard> {
     if let Some(parent) = config_path.parent() {
         fs::create_dir_all(parent)?;
     }
     let lock_path = PathBuf::from(format!("{}.lock", config_path.to_string_lossy()));
-    let mut nonce_bytes = [0u8; 12];
-    rand::rng().fill_bytes(&mut nonce_bytes);
-    let nonce = hex::encode(nonce_bytes);
+    let nonce = random_hex(12);
+    let my_pid = std::process::id();
     let record = serde_json::to_string(&LockRecord {
-        pid: std::process::id(),
+        pid: my_pid,
         nonce: nonce.clone(),
     })?;
     let deadline = Instant::now() + timeout;
+    // Unparsable lock content we have been watching, and since when (independent of mtime, so a
+    // skewed clock cannot keep an abandoned lock alive forever).
+    let mut unparsable_since: Option<(Vec<u8>, Instant)> = None;
 
     loop {
-        match OpenOptions::new().write(true).create_new(true).open(&lock_path) {
-            Ok(mut f) => {
-                let _ = f.write_all(record.as_bytes());
-                let _ = f.sync_all();
-                return Ok(ConfigLockGuard { lock_path, nonce });
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                if let Ok(raw) = fs::read_to_string(&lock_path) {
-                    if let Ok(owner) = serde_json::from_str::<LockRecord>(&raw) {
-                        if owner.pid != std::process::id()
-                            && !teamproxy_platform::is_process_alive(owner.pid)
-                        {
-                            let _ = fs::remove_file(&lock_path);
-                            continue;
-                        }
-                    }
-                }
-                if Instant::now() >= deadline {
-                    return Err(anyhow!(
-                        "Timed out waiting for config lock at {}",
-                        lock_path.display()
-                    ));
-                }
-                thread::sleep(Duration::from_millis(25));
-            }
-            Err(err) => return Err(err.into()),
+        if publish_lock_record(&lock_path, record.as_bytes())? {
+            return Ok(ConfigLockGuard { lock_path, nonce });
         }
+        let raw = match fs::read(&lock_path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        };
+        let stale = match serde_json::from_slice::<LockRecord>(&raw) {
+            Ok(owner) => owner.pid != my_pid && !teamproxy_platform::is_process_alive(owner.pid),
+            Err(_) => {
+                let watched_long_enough = match &unparsable_since {
+                    Some((seen, since)) if *seen == raw => since.elapsed() >= abandoned_grace,
+                    _ => {
+                        unparsable_since = Some((raw.clone(), Instant::now()));
+                        false
+                    }
+                };
+                watched_long_enough
+                    || lock_mtime_age(&lock_path).is_some_and(|age| age >= abandoned_grace)
+            }
+        };
+        if stale && reclaim_stale_lock(&lock_path, &raw)? {
+            continue;
+        }
+        if Instant::now() >= deadline {
+            return Err(anyhow!(
+                "Timed out waiting for config lock at {}",
+                lock_path.display()
+            ));
+        }
+        thread::sleep(Duration::from_millis(20 + u64::from(rand::random::<u8>() % 30)));
     }
 }
 
@@ -982,6 +1117,10 @@ pub struct PlannedOAuthImport {
     pub previous_refresh_token: Option<String>,
 }
 
+fn non_empty_uuid(account: &AccountConfig) -> Option<&str> {
+    account.account_uuid.as_deref().filter(|s| !s.is_empty())
+}
+
 /// Plan where an imported/logged-in OAuth credential goes (matching `planOAuthImport` in `src/config.js`):
 /// UUID -> same refresh/access token -> name, preserving manual routing settings (`enabled`, `priority`,
 /// `maxConcurrent`, `subscriptionCancellation`).
@@ -1001,12 +1140,15 @@ pub fn plan_oauth_import(
             .position(|a| a.account_uuid.as_deref() == Some(u))
     });
 
+    // Same refresh chain (or access token). Empty tokens never identify an account.
+    let input_refresh = input.refresh_token.as_deref().filter(|s| !s.is_empty());
+    let input_access = Some(input.access_token.as_str()).filter(|s| !s.is_empty());
     if index.is_none() {
         index = existing.iter().position(|a| {
             a.account_type == "oauth"
-                && (uuid.is_none() || a.account_uuid.is_none())
-                && ((input.refresh_token.is_some() && a.refresh_token == input.refresh_token)
-                    || a.access_token.as_deref() == Some(input.access_token.as_str()))
+                && (uuid.is_none() || non_empty_uuid(a).is_none())
+                && ((input_refresh.is_some() && a.refresh_token.as_deref() == input_refresh)
+                    || (input_access.is_some() && a.access_token.as_deref() == input_access))
         });
     }
 
@@ -1035,9 +1177,36 @@ pub fn plan_oauth_import(
             n += 1;
         }
     }
-    let name = name.unwrap();
+    let mut name = name.unwrap();
+    // The entry named `name` is the target only when it cannot be a different account: an entry
+    // whose `accountUuid` differs from the imported one is never overwritten by a name clash.
+    let uuid_conflicts =
+        |a: &AccountConfig| matches!((uuid.as_deref(), non_empty_uuid(a)), (Some(u), Some(o)) if u != o);
     if index.is_none() {
-        index = existing.iter().position(|a| a.name == name);
+        index = existing
+            .iter()
+            .position(|a| a.name == name && !uuid_conflicts(a));
+    }
+    // Names stay unique: a clash with any other entry gets the first free `-2`, `-3`, … suffix.
+    if existing
+        .iter()
+        .enumerate()
+        .any(|(i, a)| Some(i) != index && a.name == name)
+    {
+        let base = name.clone();
+        let mut n = 2usize;
+        loop {
+            let candidate = format!("{base}-{n}");
+            if !existing
+                .iter()
+                .enumerate()
+                .any(|(i, a)| Some(i) != index && a.name == candidate)
+            {
+                name = candidate;
+                break;
+            }
+            n += 1;
+        }
     }
     let previous = index.map(|i| &existing[i]);
     let previous_refresh_token = previous.and_then(|p| p.refresh_token.clone());
@@ -1095,10 +1264,20 @@ pub fn plan_oauth_import(
 /// Redact tokens/keys/JWTs before writing any line to `<config>.events.log`.
 pub fn redact_log_line(text: &str) -> String {
     static PATTERNS: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
+    // Same bar as `SECRET_PATTERNS` in `src/config.js`: the value of a credential field, or a
+    // token-shaped string, never lands in the log. BYOK keys are generated as hex but users may
+    // set any >= 20-char secret, so the `byok-` rule is not hex-only.
     let patterns = PATTERNS.get_or_init(|| {
         vec![
             (
-                Regex::new(r#"(?i)(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}"#).unwrap(),
+                Regex::new(
+                    r#"((?:^|[^\w-])(?i:access_token|refresh_token|id_token|accessToken|refreshToken|idToken|apiKey|api_key|x-api-key|client_secret|clientSecret|password)"?\s*[:=]\s*"?)[^"\s,}&]+"#,
+                )
+                .unwrap(),
+                "${1}[redacted]",
+            ),
+            (
+                Regex::new(r#"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}"#).unwrap(),
                 "$1 [redacted]",
             ),
             (Regex::new(r"\bsk-[A-Za-z0-9_-]{16,}").unwrap(), "[redacted]"),
@@ -1107,9 +1286,10 @@ pub fn redact_log_line(text: &str) -> String {
                 "[redacted]",
             ),
             (Regex::new(r"\bya29\.[A-Za-z0-9._-]+").unwrap(), "[redacted]"),
+            (Regex::new(r"(^|[^\w/])1//[A-Za-z0-9_-]{16,}").unwrap(), "${1}[redacted]"),
             (Regex::new(r"\bGOCSPX-[A-Za-z0-9_-]+").unwrap(), "[redacted]"),
             (Regex::new(r"\btc-[A-Za-z0-9_-]{24,}").unwrap(), "[redacted]"),
-            (Regex::new(r"\bbyok-[0-9a-fA-F]{20,}").unwrap(), "[redacted]"),
+            (Regex::new(r"\bbyok-[A-Za-z0-9._~+/=-]{15,}").unwrap(), "[redacted]"),
         ]
     });
     let mut out = text.to_string();
@@ -1489,5 +1669,259 @@ mod tests {
         assert_eq!(acc["expiresAt"], EXP_NEW);
         assert_eq!(acc["extraFlag"], 7);
         assert_eq!(acc["priority"], 3);
+    }
+
+    use std::sync::Arc;
+
+    fn lock_path_of(cfg: &Path) -> PathBuf {
+        PathBuf::from(format!("{}.lock", cfg.to_string_lossy()))
+    }
+
+    fn age_file(path: &Path, by: Duration) {
+        let f = OpenOptions::new().write(true).open(path).unwrap();
+        f.set_modified(SystemTime::now() - by).unwrap();
+    }
+
+    /// A pid that certainly belonged to a process that has already exited.
+    fn dead_pid() -> u32 {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--list")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        pid
+    }
+
+    #[test]
+    fn config_lock_reclaims_empty_or_corrupt_lock_instead_of_deadlocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("teamclaude.json");
+        let lock = lock_path_of(&cfg);
+
+        // An old 0-byte lock (writer crashed between create and write) is reclaimed at once.
+        fs::write(&lock, b"").unwrap();
+        age_file(&lock, Duration::from_secs(60));
+        let started = Instant::now();
+        let guard = acquire_config_lock(&cfg, Duration::from_secs(10)).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(3));
+        let rec: LockRecord = serde_json::from_str(&fs::read_to_string(&lock).unwrap()).unwrap();
+        assert_eq!(rec.pid, std::process::id());
+        drop(guard);
+        assert!(!lock.exists());
+
+        // A fresh corrupt lock is reclaimed once it stays unchanged for the grace period.
+        fs::write(&lock, b"{\"pid\":").unwrap();
+        let started = Instant::now();
+        let guard =
+            acquire_config_lock_with_grace(&cfg, Duration::from_secs(10), Duration::from_millis(200))
+                .unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(200));
+        drop(guard);
+        assert!(!lock.exists());
+
+        // No candidate / tombstone leftovers next to the config.
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.contains(".candidate-"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[test]
+    fn config_lock_reclaims_dead_owner_but_waits_for_live_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("teamcodex.json");
+        let lock = lock_path_of(&cfg);
+
+        let dead = serde_json::to_string(&LockRecord { pid: dead_pid(), nonce: "dead".into() }).unwrap();
+        fs::write(&lock, &dead).unwrap();
+        let guard = acquire_config_lock(&cfg, Duration::from_secs(5)).unwrap();
+        drop(guard);
+
+        // A live owner (this process, another nonce) is never stolen: the attempt times out and
+        // the owner's record is left untouched.
+        let live = serde_json::to_string(&LockRecord {
+            pid: std::process::id(),
+            nonce: "other-thread".into(),
+        })
+        .unwrap();
+        fs::write(&lock, &live).unwrap();
+        age_file(&lock, Duration::from_secs(600));
+        let err = acquire_config_lock(&cfg, Duration::from_millis(200)).err().unwrap();
+        assert!(err.to_string().contains("Timed out"), "{err:#}");
+        assert_eq!(fs::read_to_string(&lock).unwrap(), live);
+    }
+
+    #[test]
+    fn stale_lock_reclaim_never_removes_a_lock_that_changed_since_inspection() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("c.json.lock");
+        fs::write(&lock, b"{\"pid\":1,\"nonce\":\"new-live-owner\"}").unwrap();
+        // We judged an older (stale) content; the file now holds a different owner.
+        assert!(reclaim_stale_lock(&lock, b"{\"pid\":1,\"nonce\":\"stale\"}").unwrap());
+        assert!(lock.exists());
+        // The judged content is removed.
+        assert!(reclaim_stale_lock(&lock, b"{\"pid\":1,\"nonce\":\"new-live-owner\"}").unwrap());
+        assert!(!lock.exists());
+        // Missing lock: nothing to do, retry immediately.
+        assert!(reclaim_stale_lock(&lock, b"x").unwrap());
+    }
+
+    #[test]
+    fn config_lock_serializes_concurrent_read_modify_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Arc::new(dir.path().join("teamagy.json"));
+        let counter = Arc::new(dir.path().join("counter"));
+        fs::write(&*counter, "0").unwrap();
+        let handles: Vec<_> = (0..6)
+            .map(|_| {
+                let cfg = Arc::clone(&cfg);
+                let counter = Arc::clone(&counter);
+                thread::spawn(move || {
+                    for _ in 0..15 {
+                        let _g = acquire_config_lock(&cfg, Duration::from_secs(30)).unwrap();
+                        let n: u32 = fs::read_to_string(&*counter).unwrap().parse().unwrap();
+                        thread::yield_now();
+                        fs::write(&*counter, (n + 1).to_string()).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(fs::read_to_string(&*counter).unwrap(), "90");
+        assert!(!lock_path_of(&cfg).exists());
+    }
+
+    #[test]
+    fn pool_config_mismatch_covers_gateway() {
+        assert!(pool_config_mismatch(Some("gateway"), None, true));
+        assert!(pool_config_mismatch(Some("gateway"), Some(PoolKind::Codex), true));
+        assert!(!pool_config_mismatch(Some("gateway"), Some(PoolKind::Gateway), true));
+        assert!(pool_config_mismatch(Some("anthropic"), Some(PoolKind::Gateway), true));
+        assert!(!pool_config_mismatch(Some("codex"), None, true));
+        assert!(!pool_config_mismatch(None, None, true));
+    }
+
+    #[test]
+    fn omitted_proxy_port_resolves_to_pool_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let load = |name: &str, body: &str| {
+            let p = dir.path().join(name);
+            fs::write(&p, body).unwrap();
+            load_config(&p).unwrap().unwrap()
+        };
+        assert_eq!(load("a.json", r#"{"provider":"codex","proxy":{}}"#).proxy.port, 3457);
+        assert_eq!(load("b.json", r#"{"provider":"gateway"}"#).proxy.port, 3461);
+        assert_eq!(load("c.json", r#"{"provider":"grok","proxy":{"apiKey":"k"}}"#).proxy.port, 3459);
+        assert_eq!(load("d.json", r#"{}"#).proxy.port, 3456);
+        assert_eq!(load("e.json", r#"{"provider":"codex","proxy":{"port":19000}}"#).proxy.port, 19000);
+        let raw: TeamProxyConfig = parse_json_text(r#"{"provider":"cursor"}"#).unwrap();
+        assert_eq!(raw.proxy.port, 0);
+        assert_eq!(raw.effective_port(), 3460);
+    }
+
+    fn oauth_input(uuid: Option<&str>, email: Option<&str>, at: &str, rt: Option<&str>) -> OAuthImportInput {
+        OAuthImportInput {
+            preferred_name: None,
+            provider: PoolKind::Anthropic,
+            source: "test".into(),
+            account_uuid: uuid.map(str::to_string),
+            account_id: None,
+            email: email.map(str::to_string),
+            team_id: None,
+            plan_type: None,
+            tier_id: None,
+            project_id: None,
+            access_token: at.into(),
+            refresh_token: rt.map(str::to_string),
+            id_token: None,
+            expires_at: None,
+        }
+    }
+
+    fn named(name: &str, uuid: Option<&str>, at: Option<&str>, rt: Option<&str>) -> AccountConfig {
+        AccountConfig {
+            name: name.into(),
+            account_type: "oauth".into(),
+            account_uuid: uuid.map(str::to_string),
+            access_token: at.map(str::to_string),
+            refresh_token: rt.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn plan_oauth_import_ignores_empty_tokens_and_never_overwrites_other_uuid_by_name() {
+        // Empty tokens on both sides are not "the same refresh chain".
+        let existing = vec![named("blank", None, Some(""), Some(""))];
+        let plan = plan_oauth_import(&existing, oauth_input(None, None, "", Some("")));
+        assert_eq!(plan.index, None);
+        assert_eq!(plan.account.name, "account-1");
+
+        // Same name, different account_uuid: appended under a suffixed name, never overwritten.
+        let existing = vec![
+            named("alice@example.com", Some("uuid-1"), Some("at-1"), Some("rt-1")),
+            named("alice@example.com-2", Some("uuid-9"), Some("at-9"), Some("rt-9")),
+        ];
+        let plan = plan_oauth_import(
+            &existing,
+            oauth_input(Some("uuid-2"), Some("alice@example.com"), "at-2", Some("rt-2")),
+        );
+        assert_eq!(plan.index, None);
+        assert_eq!(plan.account.name, "alice@example.com-3");
+        assert_eq!(plan.account.account_uuid.as_deref(), Some("uuid-2"));
+
+        // Same uuid: updates in place, name kept.
+        let plan = plan_oauth_import(
+            &existing,
+            oauth_input(Some("uuid-1"), Some("alice@example.com"), "at-1b", Some("rt-1b")),
+        );
+        assert_eq!(plan.index, Some(0));
+        assert_eq!(plan.account.name, "alice@example.com");
+
+        // Matched by uuid but the chosen name belongs to another entry: suffixed, not duplicated.
+        let mut input = oauth_input(Some("uuid-9"), None, "at-9b", Some("rt-9b"));
+        input.preferred_name = Some("alice@example.com".into());
+        let plan = plan_oauth_import(&existing, input);
+        assert_eq!(plan.index, Some(1));
+        assert_eq!(plan.account.name, "alice@example.com-2");
+
+        // Same refresh chain on an entry without uuid is still found (JS rule kept).
+        let existing = vec![named("legacy", None, Some("at-old"), Some("rt-same"))];
+        let plan = plan_oauth_import(&existing, oauth_input(Some("uuid-3"), None, "at-new", Some("rt-same")));
+        assert_eq!(plan.index, Some(0));
+        assert_eq!(plan.account.name, "legacy");
+    }
+
+    #[test]
+    fn redact_log_line_restores_canonical_credential_patterns() {
+        let cases = [
+            (r#"{"access_token":"abc123secret","x":1}"#, r#"{"access_token":"[redacted]","x":1}"#),
+            ("refresh_token=rt-value&grant_type=refresh", "refresh_token=[redacted]&grant_type=refresh"),
+            (r#""apiKey": "my-plain-key""#, r#""apiKey": "[redacted]""#),
+            ("client_secret: s3cr3t", "client_secret: [redacted]"),
+            ("password=hunter2", "password=[redacted]"),
+            ("x-api-key: abcdef", "x-api-key: [redacted]"),
+            ("X-Api-Key: abcdef", "X-Api-Key: [redacted]"),
+            ("idToken=eyJx", "idToken=[redacted]"),
+            ("token 1//0gAbCdEfGhIjKlMnOpQrSt end", "token [redacted] end"),
+            ("key byok-My_Custom-Secret.Value9 end", "key [redacted] end"),
+            ("key byok-0123456789abcdef0123456789 end", "key [redacted] end"),
+            ("Authorization: Bearer abcdefgh12345", "Authorization: Bearer [redacted]"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(redact_log_line(input), expected, "input: {input}");
+        }
+        // Ordinary text is untouched.
+        for plain in ["byok surface enabled", "a/1//short", "passwords are hashed", "my_access_token_count 3"] {
+            assert_eq!(redact_log_line(plain), plain);
+        }
     }
 }

@@ -76,9 +76,19 @@ pub fn normalize_subscription_cancellation(
     }
 }
 
-/// Convert `YYYY-MM-DD` (with optional local offset in minutes) to the UTC midnight ISO string
-/// immediately following that last usable day.
+/// Convert `YYYY-MM-DD` (the last usable day) to the ISO instant of the following midnight:
+/// with `offset_minutes` (minutes east of UTC) that midnight is in that fixed offset, without it
+/// in the machine's local time zone — matching `cancellationEndsAt` in `src/subscription.js`,
+/// whose no-offset branch is `new Date(year, month - 1, day + 1)` (local midnight).
 pub fn cancellation_ends_at(value: &str, offset_minutes: Option<i64>) -> Result<String> {
+    cancellation_ends_at_in(value, offset_minutes, &chrono::Local)
+}
+
+fn cancellation_ends_at_in<Tz: TimeZone>(
+    value: &str,
+    offset_minutes: Option<i64>,
+    local: &Tz,
+) -> Result<String> {
     let date = NaiveDate::parse_from_str(value.trim(), "%Y-%m-%d")
         .map_err(|_| anyhow!("--ends-on requires a valid YYYY-MM-DD date"))?;
     let next_day = date
@@ -87,13 +97,24 @@ pub fn cancellation_ends_at(value: &str, offset_minutes: Option<i64>) -> Result<
     let naive_midnight = next_day
         .and_hms_opt(0, 0, 0)
         .ok_or_else(|| anyhow!("invalid midnight"))?;
-    let utc_dt = Utc.from_utc_datetime(&naive_midnight);
-    let adjusted_ms = match offset_minutes {
-        Some(off) => utc_dt.timestamp_millis() - off * 60_000,
-        None => utc_dt.timestamp_millis(),
+    let end_ms = match offset_minutes {
+        Some(off) => Utc.from_utc_datetime(&naive_midnight).timestamp_millis() - off * 60_000,
+        None => {
+            // A midnight skipped by a DST jump resolves forward like JS `Date` does.
+            let local_dt = local
+                .from_local_datetime(&naive_midnight)
+                .earliest()
+                .or_else(|| {
+                    local
+                        .from_local_datetime(&(naive_midnight + chrono::Duration::hours(1)))
+                        .earliest()
+                })
+                .ok_or_else(|| anyhow!("--ends-on midnight does not exist in the local time zone"))?;
+            local_dt.timestamp_millis()
+        }
     };
     let dt = Utc
-        .timestamp_millis_opt(adjusted_ms)
+        .timestamp_millis_opt(end_ms)
         .single()
         .ok_or_else(|| anyhow!("invalid timestamp"))?;
     Ok(dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
@@ -181,4 +202,45 @@ pub fn selector_matches(name: &str, email: Option<&str>, selector: &str) -> bool
         lower == needle || lower.split('@').next() == Some(needle.as_str())
     };
     check(name) || email.is_some_and(check)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::FixedOffset;
+
+    #[test]
+    fn ends_on_without_offset_is_next_local_midnight() {
+        let kst = FixedOffset::east_opt(9 * 3600).unwrap();
+        let pst = FixedOffset::west_opt(8 * 3600).unwrap();
+        // Last usable day 2026-12-31 → local midnight of 2027-01-01.
+        assert_eq!(
+            cancellation_ends_at_in("2026-12-31", None, &kst).unwrap(),
+            "2026-12-31T15:00:00.000Z"
+        );
+        assert_eq!(
+            cancellation_ends_at_in("2026-12-31", None, &pst).unwrap(),
+            "2027-01-01T08:00:00.000Z"
+        );
+        // An explicit offset (minutes east of UTC) wins over the local zone.
+        assert_eq!(
+            cancellation_ends_at_in("2026-12-31", Some(540), &pst).unwrap(),
+            "2026-12-31T15:00:00.000Z"
+        );
+        assert_eq!(
+            cancellation_ends_at_in("2026-12-31", Some(0), &kst).unwrap(),
+            "2027-01-01T00:00:00.000Z"
+        );
+        // The public entry uses the machine's local zone.
+        let expected = chrono::Local
+            .from_local_datetime(
+                &NaiveDate::from_ymd_opt(2027, 1, 1).unwrap().and_hms_opt(0, 0, 0).unwrap(),
+            )
+            .earliest()
+            .unwrap()
+            .with_timezone(&Utc)
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        assert_eq!(cancellation_ends_at("2026-12-31", None).unwrap(), expected);
+        assert!(cancellation_ends_at("2026-02-30", None).is_err());
+    }
 }

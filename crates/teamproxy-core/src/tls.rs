@@ -50,3 +50,40 @@ pub fn build_http_client(timeout: Option<Duration>, allow_redirects: bool) -> Re
         .build()
         .context("failed to build pure-Rust TLS reqwest client")
 }
+
+/// Separate timeout knobs for [`build_http_client_with_timeouts`].
+///
+/// `connect` bounds the TCP/TLS handshake, `read` is an idle timeout reset on every
+/// received chunk (safe for long SSE streams), and `total` caps the whole request
+/// including the body. Leave `total` as `None` for streaming upstreams so a healthy
+/// SSE response is never cut at a fixed wall-clock deadline.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HttpTimeouts {
+    pub connect: Option<Duration>,
+    pub read: Option<Duration>,
+    pub total: Option<Duration>,
+}
+
+/// Build a pure-Rust TLS `reqwest::Client` with separate connect / idle-read / total timeouts.
+pub fn build_http_client_with_timeouts(timeouts: HttpTimeouts, allow_redirects: bool) -> Result<reqwest::Client> {
+    let tls = build_rustls_client_config(&[b"http/1.1"]);
+    let mut builder = reqwest::Client::builder()
+        .use_preconfigured_tls(tls)
+        .redirect(if allow_redirects {
+            Policy::limited(5)
+        } else {
+            Policy::none()
+        });
+    if let Some(t) = timeouts.connect {
+        builder = builder.connect_timeout(t);
+    }
+    if let Some(t) = timeouts.read {
+        builder = builder.read_timeout(t);
+    }
+    if let Some(t) = timeouts.total {
+        builder = builder.timeout(t);
+    }
+    builder
+        .build()
+        .context("failed to build pure-Rust TLS reqwest client")
+}
