@@ -1062,7 +1062,10 @@ pub fn classify_agy_429(body: &[u8], headers: &http::HeaderMap) -> Agy429Classif
             reset_stamp_ms = reset_stamp_ms.or_else(|| {
                 meta_str("quotaResetTimeStamp")
                     .and_then(|s| DateTime::parse_from_rfc3339(s.trim()).ok())
-                    .map(|dt| ms_until(dt.timestamp_millis(), now))
+                    .map(|dt| dt.timestamp_millis())
+                    // A reset already in the past says nothing about the wait: next source.
+                    .filter(|&t| t > now)
+                    .map(|t| ms_until(t, now))
             });
         }
         if retry_info_ms.is_none() && kind.ends_with("google.rpc.RetryInfo") {
@@ -1493,12 +1496,16 @@ mod tests {
             { "@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "2.5s" }
         ]));
         assert_eq!(classify_agy_429(&body, &none).retry_delay_ms, Some(2_500));
-        // Negative / garbage delays are skipped, falling through to the next source.
+        // Negative / garbage delays and a reset already in the past are skipped, falling
+        // through to the next source (here the Retry-After header; none at all → None).
         let body = rpc_429(json!([error_info(
             "QUOTA_EXHAUSTED",
             json!({ "quotaResetDelay": "-5s", "quotaResetTimeStamp": PAST_RFC3339 })
         )]));
-        assert_eq!(classify_agy_429(&body, &none).retry_delay_ms, Some(0));
+        assert_eq!(classify_agy_429(&body, &none).retry_delay_ms, None);
+        let mut secs = http::HeaderMap::new();
+        secs.insert(http::header::RETRY_AFTER, http::HeaderValue::from_static("9"));
+        assert_eq!(classify_agy_429(&body, &secs).retry_delay_ms, Some(9_000));
     }
 
     #[test]

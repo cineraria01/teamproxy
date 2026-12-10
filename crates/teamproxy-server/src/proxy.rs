@@ -1303,6 +1303,20 @@ impl Drop for ActiveReqGuard {
     }
 }
 
+/// The 429 a BYOK request gets when the admission gate defers it.
+fn byok_deferred_response(adm: teamproxy_core::byok::ByokAdmission) -> Response<BoxBody> {
+    json_response_with_retry(
+        StatusCode::TOO_MANY_REQUESTS,
+        json!({
+            "error": {
+                "type": "rate_limit_error",
+                "message": format!("BYOK request deferred ({})", adm.reason.unwrap_or("limit")),
+            }
+        }),
+        adm.retry_after,
+    )
+}
+
 /// Holds one reserved BYOK in-flight slot (see [`ByokStats::try_reserve`]).
 struct ByokInflightGuard(Arc<ServerShared>);
 impl Drop for ByokInflightGuard {
@@ -1489,6 +1503,7 @@ async fn handle_http_request(
         None
     };
 
+    let mut byok_guard: Option<ByokInflightGuard> = None;
     if let Some(ref canonical_path) = byok_match {
         // Local OPTIONS preflight answered directly (never relayed upstream).
         if method == Method::OPTIONS {
@@ -1551,8 +1566,14 @@ async fn handle_http_request(
                 );
             }
         }
-        // The BYOK admission gate runs once the body is buffered (below): the pool headroom it
-        // weighs is the requested model's (an Agy `3p` request must not be judged by `gemini`).
+        // BYOK concurrency: the in-flight slot is reserved atomically here (CAS), before the
+        // body is buffered, and held by a guard from now on. The pool-headroom half of the gate
+        // waits for the body (below): it weighs the requested model's headroom.
+        if let Err(adm) = shared.byok_stats.try_reserve(usize::MAX, &byok_cfg) {
+            shared.byok_stats.rejected.fetch_add(1, Ordering::Relaxed);
+            return byok_deferred_response(adm);
+        }
+        byok_guard = Some(ByokInflightGuard(shared.clone()));
     } else {
         if !peer_is_loopback && !is_remote_serve && !proxy_key_ok {
             return json_response(
@@ -1615,9 +1636,9 @@ async fn handle_http_request(
             5,
         );
     }
-    let mut guards = RequestGuards {
+    let guards = RequestGuards {
         _active: active_guard,
-        _byok: None,
+        _byok: byok_guard,
     };
 
     // 6. Buffer request body under maxRequestBytes (413 too large / 408 timed out / 400 broken).
@@ -1633,28 +1654,19 @@ async fn handle_http_request(
         Err(e) => return body_read_error_response(e),
     };
 
-    // BYOK admission gate: yield when the requested model's pool headroom is thin or BYOK
-    // concurrency is full. The in-flight slot is reserved atomically here (CAS) and held by a
-    // guard from now on.
+    // BYOK headroom gate: yield when the requested model's pool headroom is thin (an Agy `3p`
+    // request must not be judged by `gemini`). Its concurrency slot is already held.
     if byok_match.is_some() {
         let model = (pool == PoolKind::Agy)
             .then(|| request_model(&body_bytes, true))
             .flatten();
         let usable = shared.account_manager.usable_count_for_model(model.as_deref());
-        if let Err(adm) = shared.byok_stats.try_reserve(usable, &byok_cfg) {
+        // In-flight 0: the concurrency half was decided when the slot was reserved.
+        let adm = admit_byok(usable, 0, &byok_cfg);
+        if !adm.ok {
             shared.byok_stats.rejected.fetch_add(1, Ordering::Relaxed);
-            return json_response_with_retry(
-                StatusCode::TOO_MANY_REQUESTS,
-                json!({
-                    "error": {
-                        "type": "rate_limit_error",
-                        "message": format!("BYOK request deferred ({})", adm.reason.unwrap_or("limit")),
-                    }
-                }),
-                adm.retry_after,
-            );
+            return byok_deferred_response(adm);
         }
-        guards._byok = Some(ByokInflightGuard(shared.clone()));
         shared.byok_stats.admitted.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -3102,8 +3114,13 @@ async fn forward_request(
                     .acquire_failure_reason(ex_opt, current_model.as_deref())
             });
 
-            // 3. Continuity sleep vs fleet-wide fail-fast.
-            if let Some(deadline) = continuity_deadline {
+            // 3. Continuity sleep vs fleet-wide fail-fast. A pool with no enabled or no
+            //    authenticated account does not heal by waiting: answered at once.
+            let agy_hopeless = matches!(
+                agy_reason,
+                Some(AcquireFailureReason::AllAuthError | AcquireFailureReason::NoEnabledAccounts)
+            );
+            if let Some(deadline) = continuity_deadline.filter(|_| !agy_hopeless) {
                 let remaining_ms = deadline - now_ms();
                 let recovery = match agy_reason {
                     Some(AcquireFailureReason::AllCapped) => None,
@@ -3121,12 +3138,19 @@ async fn forward_request(
                     tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
                     passes_since_wait = 0;
                     reset_exclusions(&mut exclude, &auth401);
+                    tried_capacity.clear();
                     continue;
                 }
             }
 
-            // 4. Dead end: replay saved upstream 429, else format pool-native 429/401.
-            if let Some((st, hdrs, bytes)) = last_429 {
+            // 4. Dead end: replay saved upstream 429, else format pool-native 429/401. An Agy
+            //    pool that is only saturated or briefly cooling answers that live cause: a saved
+            //    429 may carry another account's quota reset days away.
+            let agy_short = matches!(
+                agy_reason,
+                Some(AcquireFailureReason::AllCapped | AcquireFailureReason::ShortCooldown { .. })
+            );
+            if let Some((st, hdrs, bytes)) = last_429.filter(|_| !agy_short) {
                 return build_buffered_response(st, &hdrs, bytes);
             }
             let (rec_ms, plan_type) = shared
@@ -3292,10 +3316,15 @@ async fn forward_request(
 
             match send_res {
                 Err(err) => {
+                    // Only a failed connect proves nothing left: a timeout or a connection
+                    // dropped after the body went out may follow a request the upstream got.
+                    let not_sent = err
+                        .downcast_ref::<reqwest::Error>()
+                        .is_some_and(reqwest::Error::is_connect);
                     break AttemptOutcome::NetworkError {
                         msg: err.to_string(),
-                        before_headers: true,
-                    }
+                        not_sent,
+                    };
                 }
                 Ok(resp) => {
                     let status = resp.status();
@@ -3403,13 +3432,13 @@ async fn forward_request(
                             Err(ResponseReadError::TimedOut) => {
                                 break AttemptOutcome::NetworkError {
                                     msg: "Upstream response timed out".to_string(),
-                                    before_headers: false,
+                                    not_sent: false,
                                 }
                             }
                             Err(ResponseReadError::Io(e)) => {
                                 break AttemptOutcome::NetworkError {
                                     msg: e,
-                                    before_headers: false,
+                                    not_sent: false,
                                 }
                             }
                         };
@@ -3500,11 +3529,17 @@ async fn forward_request(
                                 };
                             }
                         }
-                        // Agy inference `503 UNAVAILABLE`: refused before any generation, so it
-                        // fails over like Codex's capacity 503 (nothing reached the client yet).
+                        // Agy inference `503 UNAVAILABLE` (or a bodiless 503): refused before any
+                        // generation, so it fails over like Codex's capacity 503. Any other 503
+                        // falls to the no-replay rule below.
                         if pool == PoolKind::Agy
                             && status == StatusCode::SERVICE_UNAVAILABLE
                             && is_agy_inference_path(&target)
+                            && (body_bytes.iter().all(u8::is_ascii_whitespace)
+                                || serde_json::from_slice::<Value>(&body_bytes).is_ok_and(|v| {
+                                    v.pointer("/error/status").and_then(Value::as_str)
+                                        == Some("UNAVAILABLE")
+                                }))
                         {
                             break AttemptOutcome::ExplicitCapacity503 {
                                 headers: resp_headers,
@@ -4150,12 +4185,12 @@ async fn forward_request(
                     }),
                 );
             }
-            AttemptOutcome::NetworkError { msg, before_headers } => {
+            AttemptOutcome::NetworkError { msg, not_sent } => {
                 drop(slot);
-                // Agy inference whose connection failed or timed out before any response header:
-                // nothing reached the client, so it fails over like a capacity refusal. Once
-                // headers arrived the upstream may have generated already: never replayed.
-                let agy_failover = pool == PoolKind::Agy && before_headers && is_agy_inference_path(&target);
+                // Agy inference whose connect failed never reached the upstream, so it fails
+                // over like a capacity refusal. Anything else (timeout, a drop after the body
+                // went out, a local error) may follow a generation: never replayed.
+                let agy_failover = pool == PoolKind::Agy && not_sent && is_agy_inference_path(&target);
                 if agy_failover {
                     if let Some(ref m) = current_model {
                         shared
@@ -4175,15 +4210,14 @@ async fn forward_request(
                         continue;
                     }
                 }
+                let message = if replay_safe || agy_failover {
+                    format!("Upstream connection failed; no other account is left to try. ({})", redact_log_line(&msg))
+                } else {
+                    format!("Upstream request failed. Request was not replayed. ({})", redact_log_line(&msg))
+                };
                 return json_response(
                     StatusCode::BAD_GATEWAY,
-                    json!({
-                        "type": "error",
-                        "error": {
-                            "type": "api_error",
-                            "message": format!("Upstream connection failed after dispatch. Request was not replayed. ({})", redact_log_line(&msg))
-                        }
-                    }),
+                    json!({ "type": "error", "error": { "type": "api_error", "message": message } }),
                 );
             }
         }
@@ -4861,8 +4895,9 @@ enum AttemptOutcome {
         headers: HeaderMap,
         body: Bytes,
     },
-    /// The upstream connection failed; `before_headers` = no response header had arrived.
-    NetworkError { msg: String, before_headers: bool },
+    /// The upstream exchange failed; `not_sent` = the connect itself failed, so the request
+    /// provably never reached the upstream.
+    NetworkError { msg: String, not_sent: bool },
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5061,7 +5096,8 @@ async fn send_upstream_request(
     match tokio::time::timeout_at(deadline, req.send()).await {
         // `without_url`: the upstream URL can carry secrets (a Gateway base_url query) and this
         // message reaches the client in the 502 body.
-        Ok(res) => res.map_err(|e| anyhow!(e.without_url())),
+        // `Error::from` keeps the `reqwest::Error` downcastable (the caller reads `is_connect`).
+        Ok(res) => res.map_err(|e| anyhow::Error::from(e.without_url())),
         Err(_) => Err(anyhow!("Upstream response timed out")),
     }
 }
@@ -5983,13 +6019,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn agy_inference_fails_over_on_a_pre_response_503_and_a_dropped_connection() {
+    async fn agy_inference_fails_over_on_a_pre_response_503_unavailable_or_bodiless_503() {
         let up = agy_upstream(|s, _| match s.auth.as_str() {
             "bearer agy-tok-1" => AgyReply(
                 503,
                 json!({ "error": { "code": 503, "message": "busy", "status": "UNAVAILABLE" } }).to_string(),
             ),
-            "bearer agy-tok-2" => AgyReply(0, String::new()),
+            "bearer agy-tok-2" => AgyReply(503, String::new()),
             _ => ok_reply(s),
         })
         .await;
@@ -6004,6 +6040,214 @@ mod tests {
         assert_eq!(up.hits(GEN, "bearer agy-tok-1"), 1);
         assert_eq!(up.hits(GEN, "bearer agy-tok-2"), 1);
 
+        proxy.shutdown(Duration::from_secs(2)).await;
+    }
+
+    #[tokio::test]
+    async fn agy_inference_503_that_is_not_unavailable_is_never_replayed() {
+        let up = agy_upstream(|s, _| match s.auth.as_str() {
+            "bearer agy-tok-1" => AgyReply(
+                503,
+                json!({ "error": { "code": 503, "message": "broke", "status": "INTERNAL" } }).to_string(),
+            ),
+            _ => ok_reply(s),
+        })
+        .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let proxy = start_proxy_server(agy_cfg(up.port, 2, tmp.path()), None, false)
+            .await
+            .unwrap();
+
+        let (status, _, body) = agy_generate(&proxy, GEMINI_BODY).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(up.hits(GEN, "bearer agy-tok-1"), 1);
+        assert_eq!(up.hits(GEN, "bearer agy-tok-2"), 0, "a generic 503 is not replayed");
+
+        proxy.shutdown(Duration::from_secs(2)).await;
+    }
+
+    #[tokio::test]
+    async fn agy_inference_fails_over_when_the_connection_was_never_made() {
+        // A port nobody listens on: every connect is refused, so nothing was ever sent.
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let proxy = start_proxy_server(agy_cfg(port, 2, tmp.path()), None, false)
+            .await
+            .unwrap();
+
+        let (status, _, body) = agy_generate(&proxy, GEMINI_BODY).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+        let msg = body["error"]["message"].as_str().unwrap();
+        assert!(!msg.contains("not replayed"), "both accounts were tried: {msg}");
+        // Both accounts were dialled (each cooled down after its refused connect).
+        assert!(!proxy.account_manager.has_candidate(None, Some("gemini-3-pro")));
+
+        proxy.shutdown(Duration::from_secs(2)).await;
+    }
+
+    #[tokio::test]
+    async fn agy_inference_dropped_after_the_body_was_sent_is_never_replayed() {
+        // The stand-in reads the whole request, then hangs up: the upstream may have generated.
+        let up = agy_upstream(|s, _| match s.auth.as_str() {
+            "bearer agy-tok-1" => AgyReply(0, String::new()),
+            _ => ok_reply(s),
+        })
+        .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let proxy = start_proxy_server(agy_cfg(up.port, 2, tmp.path()), None, false)
+            .await
+            .unwrap();
+
+        let (status, _, body) = agy_generate(&proxy, GEMINI_BODY).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+        assert!(body["error"]["message"].as_str().unwrap().contains("not replayed"), "{body}");
+        assert_eq!(up.hits(GEN, "bearer agy-tok-1"), 1);
+        assert_eq!(up.hits(GEN, "bearer agy-tok-2"), 0, "the second account never saw it");
+        assert!(proxy.account_manager.has_candidate(None, Some("gemini-3-pro")), "no cooldown");
+
+        proxy.shutdown(Duration::from_secs(2)).await;
+    }
+
+    #[tokio::test]
+    async fn agy_inference_config_error_neither_fails_over_nor_cools_the_pool_down() {
+        let up = agy_upstream(|s, _| ok_reply(s)).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = agy_cfg(up.port, 2, tmp.path());
+        cfg.agy_upstream = Some(format!("http://user:pw@127.0.0.1:{}", up.port));
+        let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+
+        let (status, _, body) = agy_generate(&proxy, GEMINI_BODY).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+        assert!(proxy.account_manager.has_candidate(None, Some("gemini-3-pro")), "no cooldown");
+        assert_eq!(up.seen.lock().unwrap().len(), 0);
+
+        proxy.shutdown(Duration::from_secs(2)).await;
+    }
+
+    #[tokio::test]
+    async fn agy_capped_dead_end_after_another_accounts_quota_429_still_answers_a_short_retry() {
+        let up = agy_upstream(|s, _| {
+            if s.path == GEN && s.auth == "bearer agy-tok-2" {
+                return agy_429("QUOTA_EXHAUSTED", "182348s");
+            }
+            ok_reply(s)
+        })
+        .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = agy_cfg(up.port, 2, tmp.path());
+        cfg.overflow_queue_timeout_ms = Some(50);
+        for a in &mut cfg.accounts {
+            a.max_concurrent = Some(1);
+        }
+        let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+        let am = proxy.account_manager.clone();
+        // agy-1 is healthy but its only slot is busy; agy-2's quota state is not known yet.
+        let held = am
+            .acquire_account(None, 1_000, None, Some("gemini-3-pro"), None)
+            .await
+            .expect("agy-1 has a free slot");
+        assert_eq!(held.name, "agy-1");
+
+        let (status, retry, body) = agy_generate(&proxy, GEMINI_BODY).await;
+        assert_eq!(up.hits(GEN, "bearer agy-tok-2"), 1, "agy-2 answered its quota 429");
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+        assert_eq!(retry.as_deref(), Some(AGY_SHORT_RETRY_SECS.to_string().as_str()));
+        assert_eq!(
+            body["error"]["details"][0]["retryDelay"],
+            format!("{AGY_SHORT_RETRY_SECS}s")
+        );
+
+        am.release_account(held.id);
+        proxy.shutdown(Duration::from_secs(2)).await;
+    }
+
+    #[tokio::test]
+    async fn agy_continuity_answers_an_all_auth_error_dead_end_without_waiting() {
+        let up = agy_upstream(|s, _| ok_reply(s)).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = agy_cfg(up.port, 2, tmp.path());
+        cfg.continuity_mode = Some(true);
+        cfg.continuity_max_wait_ms = Some(3_000);
+        let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+        for n in ["agy-1", "agy-2"] {
+            proxy
+                .account_manager
+                .mark_authentication_error(id_named(&proxy, n), "auth-revoked");
+        }
+
+        let started = std::time::Instant::now();
+        let (status, _, body) = agy_generate(&proxy, GEMINI_BODY).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        assert!(started.elapsed() < Duration::from_millis(1_500), "no continuity wait");
+
+        proxy.shutdown(Duration::from_secs(2)).await;
+    }
+
+    #[tokio::test]
+    async fn byok_concurrency_slot_is_reserved_before_the_body_is_buffered() {
+        use tokio::io::AsyncWriteExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let byok_path = tmp.path().join("teamproxy-byok.json");
+        let master = teamproxy_core::byok::ensure_shared_byok_config(&byok_path).unwrap().api_key;
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+        cfg.shared_byok_config = Some(byok_path.to_string_lossy().to_string());
+        cfg.byok = Some(teamproxy_core::config::ByokConfig {
+            max_concurrent: Some(1),
+            ..Default::default()
+        });
+        cfg.proxy.port = 0;
+        cfg.proxy.host = Some("127.0.0.1".to_string());
+        // A closed loopback port: an admitted request fails upstream (502), never leaves the host.
+        cfg.upstream = Some("http://127.0.0.1:9".to_string());
+        cfg.active_warmup = Some(false);
+        cfg.accounts = (0..4)
+            .map(|n| teamproxy_core::config::AccountConfig {
+                name: format!("a{n}"),
+                account_type: "oauth".to_string(),
+                provider: Some("anthropic".to_string()),
+                access_token: Some(format!("tok-{n}")),
+                ..Default::default()
+            })
+            .collect();
+        let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+
+        // The first BYOK request announces a body it never sends: it holds the only slot.
+        let mut slow = tokio::net::TcpStream::connect(proxy.base_url().trim_start_matches("http://"))
+            .await
+            .unwrap();
+        slow.write_all(
+            format!(
+                "POST /byok/v1/messages HTTP/1.1\r\nhost: 127.0.0.1\r\nx-api-key: {master}\r\ncontent-type: application/json\r\ncontent-length: 100\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+
+        let client = teamproxy_core::tls::build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+        let mut deferred = None;
+        for _ in 0..100 {
+            let resp = client
+                .post(format!("{}/byok/v1/messages", proxy.base_url()))
+                .header("x-api-key", master.clone())
+                .header("content-type", "application/json")
+                .body(r#"{"model":"claude-sonnet-4","messages":[]}"#)
+                .send()
+                .await
+                .unwrap();
+            if resp.status() == StatusCode::TOO_MANY_REQUESTS {
+                deferred = Some(resp.text().await.unwrap());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let deferred = deferred.expect("the second BYOK request is deferred while the first buffers");
+        assert!(deferred.contains("concurrency"), "{deferred}");
+
+        drop(slow);
         proxy.shutdown(Duration::from_secs(2)).await;
     }
 

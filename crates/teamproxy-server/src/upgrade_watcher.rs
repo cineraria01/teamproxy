@@ -10,7 +10,10 @@
 //! fingerprint, so nothing can restart in a loop.
 //!
 //! Once detected, `pendingUpgrade` is shown and the server waits for [`UPGRADE_IDLE_STABLE`] of
-//! continuous idleness, then the caller drains and hands over per [`plan_handover`].
+//! continuous idleness, then the caller drains and hands over per [`plan_handover`]. Who would
+//! bring the server back is read from explicit evidence only ([`supervision_from_env`]: never
+//! `HC_TERMINAL_ID`); without it the server holds and shows `pendingUpgrade`. This watcher is
+//! the only hand-over path: the headless auto-update task restarts no server itself.
 
 use std::collections::HashSet;
 use std::io::Read as _;
@@ -51,11 +54,14 @@ pub enum Supervision {
     Unsupervised,
 }
 
-/// [`Supervision`] from the environment. `service_labels` are this pool's OS service labels
-/// (launchd sets `XPC_SERVICE_NAME` to the label; Terminal/iTerm shells carry other values).
-/// `INVOCATION_ID` counts only without a terminal: shells of a terminal app that itself runs as
-/// a systemd user service inherit it. The daemon marker wins over everything inherited, since a
-/// daemon started from any of those environments carries their variables too.
+/// [`Supervision`] from the environment. The only evidence: `TEAMPROXY_SUPERVISED` (set by any
+/// wrapper that restarts the server, e.g. an hc-terminal script — which must pass it through an
+/// `env -i`), the daemon marker, `XPC_SERVICE_NAME` equal to one of `service_labels` (this pool's
+/// OS service labels; Terminal/iTerm shells carry other values) and `INVOCATION_ID` without a
+/// terminal (shells of a terminal app that itself runs as a systemd user service inherit it).
+/// `HC_TERMINAL_ID` is not evidence: every hc terminal has it, and nothing restarts a server
+/// run by hand in one. The daemon marker wins over everything inherited except the explicit
+/// `TEAMPROXY_SUPERVISED`, since a daemon started from any of those environments carries them.
 pub fn supervision_from_env(
     get: impl Fn(&str) -> Option<String>,
     stdin_is_terminal: bool,
@@ -67,9 +73,6 @@ pub fn supervision_from_env(
     }
     if get(DAEMON_CHILD_ENV).as_deref() == Some("1") {
         return Supervision::DaemonChild;
-    }
-    if set("HC_TERMINAL_ID") {
-        return Supervision::Supervisor("HC_TERMINAL_ID");
     }
     if get("XPC_SERVICE_NAME").is_some_and(|v| service_labels.contains(&v)) {
         return Supervision::Supervisor("XPC_SERVICE_NAME");
@@ -513,7 +516,10 @@ mod tests {
             (&[(DAEMON_CHILD_ENV, "1")], false, Supervision::DaemonChild),
             // A daemon started from an hc terminal / under a systemd-run terminal inherits those.
             (&[(DAEMON_CHILD_ENV, "1"), ("HC_TERMINAL_ID", "t1"), ("INVOCATION_ID", "abc")], false, Supervision::DaemonChild),
-            (&[("HC_TERMINAL_ID", "t1")], true, Supervision::Supervisor("HC_TERMINAL_ID")),
+            // Every hc terminal (agent sessions, a hand-run `hc run -- teamagy server`) has it:
+            // nobody restarts those after exit(0).
+            (&[("HC_TERMINAL_ID", "t1")], true, Supervision::Unsupervised),
+            (&[("HC_TERMINAL_ID", "t1")], false, Supervision::Unsupervised),
             (&[("XPC_SERVICE_NAME", "teamproxy.claude")], false, Supervision::Supervisor("XPC_SERVICE_NAME")),
             (&[("XPC_SERVICE_NAME", "com.hyeongsu.teamclaude")], false, Supervision::Supervisor("XPC_SERVICE_NAME")),
             // Terminal.app (`0`), iTerm and the GUI's own launch agent are not this pool's service.
@@ -526,6 +532,30 @@ mod tests {
         for (pairs, tty, want) in cases {
             assert_eq!(&supervision_from_env(env(pairs), *tty, &labels), want, "{pairs:?} tty={tty}");
         }
+    }
+
+    #[test]
+    fn supervision_of_a_server_started_through_env_i_by_an_hc_server_script() {
+        // `/usr/bin/env -i HOME=… PATH=… … teamclaude server` inside an hc terminal (stdin is its
+        // TTY): only the listed variables survive, so the script itself must pass the marker.
+        let base = [
+            ("HOME", "/Users/u"),
+            ("PATH", "/usr/bin:/bin"),
+            ("USER", "u"),
+            ("LOGNAME", "u"),
+            ("SHELL", "/bin/zsh"),
+            ("TMPDIR", "/tmp/"),
+            ("TERM", "xterm-256color"),
+            ("LANG", "en_US.UTF-8"),
+        ];
+        let labels = vec!["com.hyeongsu.teamclaude".to_string(), "teamproxy.claude".to_string()];
+        let lookup = |vars: Vec<(&'static str, &'static str)>| {
+            move |k: &str| vars.iter().find(|(key, _)| *key == k).map(|(_, v)| v.to_string())
+        };
+        assert_eq!(supervision_from_env(lookup(base.to_vec()), true, &labels), Supervision::Unsupervised);
+        let mut marked = base.to_vec();
+        marked.push((SUPERVISED_ENV, "1"));
+        assert_eq!(supervision_from_env(lookup(marked), true, &labels), Supervision::Supervisor(SUPERVISED_ENV));
     }
 
     #[test]

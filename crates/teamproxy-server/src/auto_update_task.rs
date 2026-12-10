@@ -4,25 +4,54 @@
 //! window: the shared state file (`teamproxy-auto-update.json`, under its config lock) is claimed
 //! by writing `lastCheckAtMs` *before* the network call, so the other servers see a fresh check
 //! and stay quiet. Failures back off exponentially (`backoffUntilMs`, at most 6 h).
+//!
+//! After a swap this task stops or restarts no server, not even the other pools: every server
+//! (this one included) notices the swap itself through its `BinaryUpgradeWatcher` (marker +
+//! fingerprint) and hands over the way its own supervision allows, or holds with
+//! `pendingUpgrade`. Restarting other pools from here would turn supervised ones (an hc
+//! terminal, a launch agent) into unsupervised daemons.
 
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
 use teamproxy_core::auto_update::{
-    auto_update_disabled_by_env, auto_update_prefs_path, auto_update_state_path, load_auto_update_enabled_at,
+    applied_marker_path, auto_update_disabled_by_env, auto_update_prefs_path, auto_update_state_path,
+    load_auto_update_enabled_at, read_applied_marker_at,
 };
 use teamproxy_core::config::{acquire_config_lock, redact_log_line, PoolKind};
 use teamproxy_core::updater::{
-    is_newer_version, perform_self_update, ReleaseSourceConfig, SelfUpdateOutcome, UpdateEvent, UpdateResult,
+    is_newer_version, perform_self_update_in, ReleaseSourceConfig, SelfUpdateOutcome, UpdateEvent, UpdateResult,
     CURRENT_VERSION,
 };
 use teamproxy_platform::SelfUpdateTarget;
 
-use crate::lifecycle::{switch_idle_servers_after_update_except, ServerLaunch};
+/// The files one server's auto-update loop reads and writes (temp paths in tests).
+#[derive(Debug, Clone)]
+pub struct AutoUpdatePaths {
+    /// `teamproxy-gui.json` (`autoUpdate`).
+    pub prefs: PathBuf,
+    /// `teamproxy-auto-update.json` (machine-wide single flight).
+    pub state: PathBuf,
+    /// `self-update-applied.json`, written by whichever path (GUI, CLI, headless) swapped binaries.
+    pub marker: PathBuf,
+    /// The canonical binary this process was started from.
+    pub launch_exe: PathBuf,
+}
+
+impl AutoUpdatePaths {
+    pub fn for_this_machine(launch_exe: PathBuf) -> Self {
+        Self {
+            prefs: auto_update_prefs_path(),
+            state: auto_update_state_path(),
+            marker: applied_marker_path(),
+            launch_exe,
+        }
+    }
+}
 
 /// A successful (or up-to-date) check is not repeated on this machine for this long.
 pub const AUTO_UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
@@ -110,16 +139,26 @@ pub fn check_due(state: &AutoUpdateState, now_ms: i64, current_version: &str) ->
     last > now_ms.saturating_add(ms(AUTO_UPDATE_CHECK_INTERVAL)) || now_ms >= last.saturating_add(ms(gap))
 }
 
+/// Some path (GUI, `self-update`, another server) already swapped this process's install to a
+/// newer release: it waits for its own drain instead of installing that release again. A marker
+/// naming only other installs (`replaced`) does not count; an empty list is taken as ours.
+fn installed_newer(paths: &AutoUpdatePaths, current_version: &str) -> bool {
+    read_applied_marker_at(&paths.marker).is_some_and(|m| {
+        is_newer_version(current_version, &m.to)
+            && (m.replaced.is_empty() || m.replaced.iter().any(|r| paths.launch_exe.starts_with(r)))
+    })
+}
+
 /// Under the state lock: when a check is due, record `lastCheckAtMs = now` (so concurrent pool
 /// servers stand down) and return `true`. `Err` = lock held elsewhere or I/O failure → skip.
-fn claim_check(state_path: &Path, now_ms: i64, current_version: &str) -> Result<bool> {
-    let _lock = acquire_config_lock(state_path, STATE_CLAIM_LOCK_TIMEOUT)?;
-    let mut state = read_auto_update_state_at(state_path);
-    if !check_due(&state, now_ms, current_version) {
+fn claim_check(paths: &AutoUpdatePaths, now_ms: i64, current_version: &str) -> Result<bool> {
+    let _lock = acquire_config_lock(&paths.state, STATE_CLAIM_LOCK_TIMEOUT)?;
+    let mut state = read_auto_update_state_at(&paths.state);
+    if installed_newer(paths, current_version) || !check_due(&state, now_ms, current_version) {
         return Ok(false);
     }
     state.last_check_at_ms = now_ms;
-    write_state(state_path, &state)?;
+    write_state(&paths.state, &state)?;
     Ok(true)
 }
 
@@ -162,16 +201,16 @@ fn record_run(state_path: &Path, run: &CheckRun, now_ms: i64) -> Result<()> {
 
 /// One tick: re-read the setting, claim the machine-wide check, run `perform` (the real
 /// [`perform_self_update`] in production, a fake in tests) and record the result.
-pub async fn check_once<F, Fut>(prefs_path: &Path, state_path: &Path, current_version: &str, perform: F) -> CheckRun
+pub async fn check_once<F, Fut>(paths: &AutoUpdatePaths, current_version: &str, perform: F) -> CheckRun
 where
     F: FnOnce() -> Fut,
     Fut: Future<Output = UpdateResult<SelfUpdateOutcome>>,
 {
-    if !load_auto_update_enabled_at(prefs_path) {
+    if !load_auto_update_enabled_at(&paths.prefs) {
         return CheckRun::Disabled;
     }
-    let (path, current) = (state_path.to_path_buf(), current_version.to_string());
-    match tokio::task::spawn_blocking(move || claim_check(&path, now_ms(), &current)).await {
+    let (claim, current) = (paths.clone(), current_version.to_string());
+    match tokio::task::spawn_blocking(move || claim_check(&claim, now_ms(), &current)).await {
         Ok(Ok(true)) => {}
         Ok(Ok(false)) => return CheckRun::NotDue,
         _ => return CheckRun::LockBusy,
@@ -181,7 +220,7 @@ where
         Ok(SelfUpdateOutcome::Applied { from, to, .. }) => CheckRun::Applied { from, to },
         Err(e) => CheckRun::Failed { error: redact_log_line(&e.message) },
     };
-    let (path, recorded) = (state_path.to_path_buf(), run.clone());
+    let (path, recorded) = (paths.state.clone(), run.clone());
     match tokio::task::spawn_blocking(move || record_run(&path, &recorded, now_ms())).await {
         Ok(Ok(())) => {}
         Ok(Err(e)) => tracing::warn!("{}", redact_log_line(&format!("자동 업데이트 상태 기록 실패: {e}"))),
@@ -199,41 +238,74 @@ fn ignore_event(_: UpdateEvent) {}
 /// Start the periodic headless self-update check for this pool server, or `None` when it must
 /// not run (auto-update off, `TEAMPROXY_DISABLE_AUTO_UPDATE`, unsupported/dev install).
 pub fn spawn_headless_auto_update(pool: PoolKind) -> Option<tokio::task::JoinHandle<()>> {
-    let prefs_path = auto_update_prefs_path();
-    let target = teamproxy_platform::inspect_self_update_target();
-    if !should_start(load_auto_update_enabled_at(&prefs_path), auto_update_disabled_by_env(), &target) {
-        return None;
-    }
     // Resolved before any swap: afterwards the running image's path may name the replaced file.
     let launch_exe = std::env::current_exe().ok()?.canonicalize().ok()?;
-    let state_path = auto_update_state_path();
-    Some(tokio::spawn(async move {
-        let mut wait = jitter();
-        loop {
-            tokio::time::sleep(wait).await;
-            wait = AUTO_UPDATE_POLL_INTERVAL + jitter();
-            let config = ReleaseSourceConfig::resolve();
+    spawn_headless_auto_update_with(
+        pool,
+        AutoUpdatePaths::for_this_machine(launch_exe),
+        teamproxy_platform::inspect_self_update_target(),
+    )
+}
+
+/// [`spawn_headless_auto_update`] for the given files and install.
+pub fn spawn_headless_auto_update_with(
+    pool: PoolKind,
+    paths: AutoUpdatePaths,
+    target: SelfUpdateTarget,
+) -> Option<tokio::task::JoinHandle<()>> {
+    if !should_start(load_auto_update_enabled_at(&paths.prefs), auto_update_disabled_by_env(), &target) {
+        return None;
+    }
+    let work_root = teamproxy_platform::private_temp_root();
+    let marker = paths.marker.clone();
+    let perform = move || {
+        let (config, target, work_root, marker) =
+            (ReleaseSourceConfig::resolve(), target.clone(), work_root.clone(), marker.clone());
+        async move {
             let cancel = Arc::new(AtomicBool::new(false));
-            let run = check_once(&prefs_path, &state_path, CURRENT_VERSION, || {
-                perform_self_update(&config, CURRENT_VERSION, &target, false, &ignore_event, cancel)
-            })
-            .await;
-            match run {
-                CheckRun::Applied { from, to } => {
-                    tracing::info!("자동 업데이트: v{from} → v{to} 설치 완료, 유휴 풀 서버를 새 버전으로 전환합니다");
-                    let launch = ServerLaunch::new(launch_exe.clone());
-                    for switch in switch_idle_servers_after_update_except(&launch, pool).await {
-                        tracing::info!("{}", redact_log_line(&format!("자동 업데이트 서버 전환: {switch:?}")));
-                    }
-                    // This process now runs a replaced binary; it switches through its own idle
-                    // drain and the new binary's servers take over the checks.
-                    return;
-                }
-                CheckRun::Failed { error } => tracing::warn!("자동 업데이트 실패(백오프 후 재시도): {error}"),
-                _ => {}
-            }
+            perform_self_update_in(&config, CURRENT_VERSION, &target, false, &ignore_event, cancel, &work_root, &marker)
+                .await
         }
+    };
+    Some(tokio::spawn(async move {
+        let next_wait = || AUTO_UPDATE_POLL_INTERVAL + jitter();
+        run_until_applied(pool, &paths, jitter(), next_wait, perform).await;
     }))
+}
+
+/// The periodic loop: returns the `Applied` run once this process's install was swapped. It does
+/// not touch any server (see the module docs); this process then waits for its own watcher and
+/// the new binary's servers take over the checks.
+async fn run_until_applied<F, Fut>(
+    pool: PoolKind,
+    paths: &AutoUpdatePaths,
+    first_wait: Duration,
+    next_wait: impl Fn() -> Duration,
+    mut perform: F,
+) -> CheckRun
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = UpdateResult<SelfUpdateOutcome>>,
+{
+    let mut wait = first_wait;
+    loop {
+        tokio::time::sleep(wait).await;
+        wait = next_wait();
+        let run = check_once(paths, CURRENT_VERSION, &mut perform).await;
+        match &run {
+            CheckRun::Applied { from, to } => {
+                tracing::info!(
+                    "[{}] 자동 업데이트: v{from} → v{to} 설치 완료 — 각 서버가 유휴일 때 스스로 전환합니다",
+                    pool.pool_key()
+                );
+                return run;
+            }
+            CheckRun::Failed { error } => {
+                tracing::warn!("[{}] 자동 업데이트 실패(백오프 후 재시도): {error}", pool.pool_key())
+            }
+            _ => {}
+        }
+    }
 }
 
 #[cfg(test)]
@@ -254,11 +326,26 @@ mod tests {
         Ok(SelfUpdateOutcome::UpToDate { current: "2.0.21".into(), latest: "2.0.21".into() })
     }
 
-    fn paths() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+    /// Every file under one temp dir; the launch binary is `<dir>/bin/teamproxy`.
+    fn paths() -> (tempfile::TempDir, AutoUpdatePaths) {
         let dir = tempfile::tempdir().unwrap();
-        let prefs = dir.path().join("teamproxy-gui.json");
-        let state = dir.path().join("teamproxy-auto-update.json");
-        (dir, prefs, state)
+        let p = AutoUpdatePaths {
+            prefs: dir.path().join("teamproxy-gui.json"),
+            state: dir.path().join("teamproxy-auto-update.json"),
+            marker: dir.path().join("self-update-applied.json"),
+            launch_exe: dir.path().join("bin").join("teamproxy"),
+        };
+        (dir, p)
+    }
+
+    fn mark_applied(p: &AutoUpdatePaths, to: &str, replaced: Vec<String>) {
+        let m = teamproxy_core::auto_update::SelfUpdateAppliedMarker {
+            from: "2.0.21".into(),
+            to: to.into(),
+            applied_at_ms: 1,
+            replaced,
+        };
+        teamproxy_core::auto_update::write_applied_marker_at(&p.marker, &m).unwrap();
     }
 
     #[test]
@@ -271,16 +358,22 @@ mod tests {
 
     #[tokio::test]
     async fn auto_update_task_never_spawns_from_a_test_binary() {
-        // The test binary is a dev build (Unsupported): no task, no network.
-        assert!(spawn_headless_auto_update(PoolKind::Agy).is_none());
+        // The test binary is a dev build (Unsupported): no task, no network — with the setting
+        // on (a missing prefs file), so the user's own `autoUpdate` cannot make this pass.
+        let (_dir, p) = paths();
+        assert!(load_auto_update_enabled_at(&p.prefs));
+        let target = teamproxy_platform::inspect_self_update_target();
+        assert!(matches!(target, SelfUpdateTarget::Unsupported(_)), "{target:?}");
+        assert!(spawn_headless_auto_update_with(PoolKind::Agy, p, target).is_none());
     }
 
     #[tokio::test]
     async fn auto_update_task_off_setting_skips_without_claiming() {
-        let (_dir, prefs, state) = paths();
-        teamproxy_core::auto_update::set_auto_update_enabled_at(&prefs, false).unwrap();
+        let (_dir, p) = paths();
+        let (prefs, state) = (&p.prefs, &p.state);
+        teamproxy_core::auto_update::set_auto_update_enabled_at(prefs, false).unwrap();
         let calls = AtomicUsize::new(0);
-        let run = check_once(&prefs, &state, "2.0.21", || async {
+        let run = check_once(&p, "2.0.21", || async {
             calls.fetch_add(1, Ordering::SeqCst);
             up_to_date()
         })
@@ -332,16 +425,16 @@ mod tests {
 
     #[test]
     fn auto_update_task_two_pools_at_once_check_exactly_once() {
-        let (_dir, prefs, state) = paths();
+        let (_dir, p) = paths();
         let calls = Arc::new(AtomicUsize::new(0));
         let barrier = Arc::new(std::sync::Barrier::new(5));
         let handles: Vec<_> = (0..5)
             .map(|_| {
-                let (prefs, state, calls, barrier) = (prefs.clone(), state.clone(), calls.clone(), barrier.clone());
+                let (p, calls, barrier) = (p.clone(), calls.clone(), barrier.clone());
                 std::thread::spawn(move || {
                     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
                     barrier.wait();
-                    rt.block_on(check_once(&prefs, &state, "2.0.21", || async {
+                    rt.block_on(check_once(&p, "2.0.21", || async {
                         calls.fetch_add(1, Ordering::SeqCst);
                         tokio::time::sleep(Duration::from_millis(50)).await;
                         up_to_date()
@@ -353,19 +446,20 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1, "{runs:?}");
         assert_eq!(runs.iter().filter(|r| **r == CheckRun::UpToDate).count(), 1, "{runs:?}");
         assert!(runs.iter().all(|r| matches!(r, CheckRun::UpToDate | CheckRun::NotDue | CheckRun::LockBusy)));
-        let saved = read_auto_update_state_at(&state);
+        let saved = read_auto_update_state_at(&p.state);
         assert!(saved.last_check_at_ms > 0 && saved.consecutive_failures == 0 && saved.last_error.is_none());
     }
 
     #[tokio::test]
     async fn auto_update_task_failure_backs_off_redacts_and_keeps_unknown_fields() {
-        let (_dir, prefs, state) = paths();
+        let (_dir, p) = paths();
+        let state = p.state.clone();
         std::fs::write(&state, r#"{"futureField":7}"#).unwrap();
         let fail = || async {
             Err(SelfUpdateError::new(UpdateFailureKind::Network, "HTTP 502 Authorization: Bearer abcdefghijklmnop"))
         };
         let before = now_ms();
-        let run = check_once(&prefs, &state, "2.0.21", fail).await;
+        let run = check_once(&p, "2.0.21",fail).await;
         let CheckRun::Failed { error } = run else { panic!("{run:?}") };
         assert!(!error.contains("abcdefghijklmnop"), "{error}");
         let saved = read_auto_update_state_at(&state);
@@ -375,14 +469,14 @@ mod tests {
         assert_eq!(saved.extra.get("futureField"), Some(&serde_json::json!(7)));
 
         // Right after a failure: backing off, `perform` is not called.
-        let run = check_once(&prefs, &state, "2.0.21", || async { panic!("must not run") }).await;
+        let run = check_once(&p, "2.0.21",|| async { panic!("must not run") }).await;
         assert_eq!(run, CheckRun::NotDue);
 
         // Backoff elapsed: the retry runs and the next failure waits twice as long.
         let past = AutoUpdateState { last_check_at_ms: 1, backoff_until_ms: 1, ..saved };
         write_state(&state, &past).unwrap();
         let before = now_ms();
-        assert!(matches!(check_once(&prefs, &state, "2.0.21", fail).await, CheckRun::Failed { .. }));
+        assert!(matches!(check_once(&p, "2.0.21",fail).await, CheckRun::Failed { .. }));
         let saved = read_auto_update_state_at(&state);
         assert_eq!(saved.consecutive_failures, 2);
         assert!(saved.backoff_until_ms >= before + ms(backoff_after(2)));
@@ -431,7 +525,8 @@ mod tests {
 
     #[tokio::test]
     async fn auto_update_task_up_to_date_against_a_loopback_release_server() {
-        let (_dir, prefs, state) = paths();
+        let (dir, p) = paths();
+        let work_root = dir.path().join("work");
         let (base, hits, server) = release_api(format!("v{CURRENT_VERSION}")).await;
         let config = ReleaseSourceConfig {
             repo: RELEASE_REPO.to_string(),
@@ -442,22 +537,75 @@ mod tests {
         };
         let target = supported();
         let cancel = Arc::new(AtomicBool::new(false));
-        let run = check_once(&prefs, &state, CURRENT_VERSION, || {
-            perform_self_update(&config, CURRENT_VERSION, &target, false, &ignore_event, cancel.clone())
-        })
-        .await;
+        let perform = || {
+            perform_self_update_in(
+                &config,
+                CURRENT_VERSION,
+                &target,
+                false,
+                &ignore_event,
+                cancel.clone(),
+                &work_root,
+                &p.marker,
+            )
+        };
+        let run = check_once(&p, CURRENT_VERSION, perform).await;
         assert_eq!(run, CheckRun::UpToDate);
         assert_eq!(hits.load(Ordering::SeqCst), 1, "one release lookup, nothing downloaded");
-        let saved = read_auto_update_state_at(&state);
+        let saved = read_auto_update_state_at(&p.state);
         assert!(saved.last_check_at_ms > 0 && saved.consecutive_failures == 0);
+        assert!(!p.marker.exists() && !work_root.exists(), "nothing staged or announced");
 
         // Within the interval the next tick (any pool) does not ask again.
-        let run = check_once(&prefs, &state, CURRENT_VERSION, || {
-            perform_self_update(&config, CURRENT_VERSION, &target, false, &ignore_event, cancel.clone())
-        })
-        .await;
+        let run = check_once(&p, CURRENT_VERSION, perform).await;
         assert_eq!(run, CheckRun::NotDue);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn auto_update_task_installed_newer_by_gui_or_cli_is_not_reinstalled() {
+        let (_dir, p) = paths();
+        let calls = AtomicUsize::new(0);
+        let perform = || async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            up_to_date()
+        };
+        // The GUI / `self-update` swapped this very binary (or its `.app` bundle) to 2.0.22: the
+        // old 2.0.21 process waits for its own drain instead of fetching 2.0.22 again.
+        let bin_dir = p.launch_exe.parent().unwrap().to_string_lossy().to_string();
+        for replaced in [vec![p.launch_exe.to_string_lossy().to_string()], vec![bin_dir], vec![]] {
+            mark_applied(&p, "2.0.22", replaced.clone());
+            assert_eq!(check_once(&p, "2.0.21", perform).await, CheckRun::NotDue, "{replaced:?}");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(!p.state.exists(), "nothing claimed");
+
+        // Same or older marker, or a swap of another install: a normal check.
+        mark_applied(&p, "2.0.22", vec!["/elsewhere/teamproxy".into()]);
+        assert_eq!(check_once(&p, "2.0.21", perform).await, CheckRun::UpToDate, "another install");
+        std::fs::remove_file(&p.state).unwrap();
+        mark_applied(&p, "2.0.22", vec![]);
+        assert_eq!(check_once(&p, "2.0.22", perform).await, CheckRun::UpToDate, "the new binary checks normally");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn auto_update_task_applied_ends_the_loop_and_leaves_servers_to_their_watchers() {
+        let (_dir, p) = paths();
+        let calls = AtomicUsize::new(0);
+        let perform = || async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(SelfUpdateOutcome::Applied { from: "2.0.21".into(), to: "2.0.22".into(), replaced: vec![] })
+        };
+        let run = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_until_applied(PoolKind::Agy, &p, Duration::ZERO, || Duration::ZERO, perform),
+        )
+        .await
+        .expect("the loop ends right after the swap");
+        assert_eq!(run, CheckRun::Applied { from: "2.0.21".into(), to: "2.0.22".into() });
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(read_auto_update_state_at(&p.state).last_applied_version.as_deref(), Some("2.0.22"));
     }
 }

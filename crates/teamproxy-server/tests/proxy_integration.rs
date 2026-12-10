@@ -2111,7 +2111,7 @@ fn two_account_agy_config(upstream_port: u16) -> TeamProxyConfig {
 }
 
 #[tokio::test]
-async fn agy_near_limit_capacity_429_blocks_until_reset_fails_over_and_refreshes_proto3_zero() {
+async fn agy_near_limit_capacity_429_cools_down_fails_over_and_measures_proto3_zero() {
     use teamproxy_core::providers::agy::{AgyGroupQuota, AgyGroups, AgyWindow};
 
     let future_reset_dt = chrono::Utc::now() + chrono::Duration::hours(1);

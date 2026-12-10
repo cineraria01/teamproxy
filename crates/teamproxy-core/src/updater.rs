@@ -1389,9 +1389,9 @@ pub async fn perform_self_update(
 }
 
 /// [`perform_self_update`] staging under `work_root` and announcing a swap at `marker_path`
-/// (tests pass temp paths, never the user's config).
+/// (the headless task passes its own marker path; tests pass temp paths, never the user's config).
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn perform_self_update_in(
+pub async fn perform_self_update_in(
     config: &ReleaseSourceConfig,
     current_version: &str,
     target: &SelfUpdateTarget,

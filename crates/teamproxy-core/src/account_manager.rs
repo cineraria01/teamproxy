@@ -95,16 +95,27 @@ fn clear_agy_block(entry: &mut AgyGroupQuota) {
     entry.blocked_set_at = None;
 }
 
+/// Whether a reading of this group carries at least one measured window.
+fn agy_group_measured(g: &AgyGroupQuota) -> bool {
+    g.five_hour.utilization.is_some() || g.weekly.utilization.is_some()
+}
+
 /// The one self-heal rule for an agy group block (fresh reading and restored snapshot alike): the
 /// block lifts, whatever its reason, once a reading taken at or after it was set (`measured_at >=
 /// blocked_set_at`; a block without `blocked_set_at` predates the field and counts as older)
-/// measures some window and shows no live window at or above `floor`.
-fn heal_agy_group_block(entry: &mut AgyGroupQuota, floor: f64, measured_at: i64, now: i64) {
+/// actually measured some window of the group (`measured`, judged on the reading itself, never on
+/// values held over from before the block) and shows no live window at or above `floor`.
+fn heal_agy_group_block(
+    entry: &mut AgyGroupQuota,
+    measured: bool,
+    floor: f64,
+    measured_at: i64,
+    now: i64,
+) {
     if entry.blocked_until.is_none() || entry.blocked_set_at.is_some_and(|s| measured_at < s) {
         return;
     }
     let windows = [&entry.five_hour, &entry.weekly];
-    let measured = windows.iter().any(|w| w.utilization.is_some());
     let live_near = windows.iter().any(|w| {
         w.reset.is_none_or(|r| r > now) && w.utilization.is_some_and(|u| u >= floor)
     });
@@ -1763,7 +1774,8 @@ impl AccountManager {
     /// - A window that comes back without a fraction (missing bucket) keeps its held reading while
     ///   that window is live, so an unmeasured poll never revives a spent account.
     /// - A group block lifts, whatever its reason, when this reading was fetched at or after the
-    ///   block was set and shows headroom in every measured window ([`heal_agy_group_block`]).
+    ///   block was set, measured some window of that group itself, and shows headroom in every
+    ///   measured window ([`heal_agy_group_block`]); never on the `exhausted_group` re-read.
     /// - `exhausted_group` (the post-429 re-read) blocks that group only on measured evidence: until
     ///   the latest reset among the windows at or over the threshold, else a `"near"` hold until the
     ///   fullest in-band window's reset. Unmeasured windows and windows without a reset are no
@@ -1806,7 +1818,7 @@ impl AccountManager {
                 reset: incoming.reset,
             }
         };
-        let merge_group = |incoming: &AgyGroupQuota, old: &AgyGroupQuota| -> AgyGroupQuota {
+        let merge_group = |name: &str, incoming: &AgyGroupQuota, old: &AgyGroupQuota| {
             let kept_block = old.blocked_until.filter(|&b| b > now);
             let mut g = AgyGroupQuota {
                 five_hour: merge_window(&incoming.five_hour, &old.five_hour),
@@ -1815,12 +1827,15 @@ impl AccountManager {
                 blocked_reason: kept_block.and(old.blocked_reason.clone()),
                 blocked_set_at: kept_block.and(old.blocked_set_at),
             };
-            heal_agy_group_block(&mut g, floor, fetched_at, now);
+            // The post-429 re-read confirms the block that 429 set; healing waits for a later poll.
+            if exhausted_group != Some(name) {
+                heal_agy_group_block(&mut g, agy_group_measured(incoming), floor, fetched_at, now);
+            }
             g
         };
         let mut next = AgyGroups {
-            gemini: merge_group(&groups.gemini, &prev.gemini),
-            third_party: merge_group(&groups.third_party, &prev.third_party),
+            gemini: merge_group("gemini", &groups.gemini, &prev.gemini),
+            third_party: merge_group("3p", &groups.third_party, &prev.third_party),
         };
         if let Some(entry) = exhausted_group.and_then(|g| next.get_mut(g)) {
             let live_reset = |w: &AgyWindow| w.reset.filter(|&r| r > now);
@@ -1854,6 +1869,11 @@ impl AccountManager {
                     entry.blocked_set_at = Some(now);
                 }
             }
+            // This reading confirmed the block, so it is no heal evidence after a restart either:
+            // the block counts as set when the reading landed, after it was fetched.
+            if entry.blocked_until.is_some() {
+                entry.blocked_set_at = entry.blocked_set_at.max(Some(now));
+            }
         }
         let q = &mut st.accounts[pos].quota;
         q.unified5h = next.gemini.five_hour.utilization;
@@ -1861,7 +1881,9 @@ impl AccountManager {
         q.unified7d = next.gemini.weekly.utilization;
         q.unified7d_reset = next.gemini.weekly.reset;
         q.agy_groups = Some(next);
-        q.agy_quota_at = Some(now);
+        // When the meter was read, not when it landed: the restore-time heal compares it with
+        // `blocked_set_at` (B-2 race guard across a restart).
+        q.agy_quota_at = Some(fetched_at.min(now));
         q.updated_at = Some(now);
         st.reprioritize_if_current_unusable(now);
         true
@@ -1880,9 +1902,11 @@ impl AccountManager {
             let prev = entry.blocked_until.unwrap_or(0);
             let until = now + duration_ms;
             // A real exhaustion that outlasts an active "near" hold becomes the governing block
-            // (reason cleared), so a later reading below the release margin cannot lift it. A
-            // shorter one under a near hold (the near-limit capacity 429 path blocks until reset,
-            // then here for the retry delay) leaves the near hold governing (JS ae43942).
+            // (reason cleared). Any block lifts only by the B-2 heal rule: a periodic reading
+            // fetched after it was set that measures headroom ([`heal_agy_group_block`]); the
+            // post-429 re-read of this group never lifts it. A shorter one under a near hold (the
+            // near-limit capacity 429 path blocks until reset, then here for the retry delay)
+            // leaves the near hold governing (JS ae43942).
             let near_governs =
                 entry.blocked_reason.as_deref() == Some("near") && prev > now && prev >= until;
             if !near_governs {
@@ -3335,11 +3359,12 @@ impl AccountManager {
             if let Some(u) = q.updated_at {
                 q.updated_at = Some(u.min(now));
             }
-            q.agy_quota_at = q.agy_quota_at.map(|t| t.min(now));
+            // The heal compares the saved stamps as saved (same clock); clamping both to `now`
+            // first could make a reading fetched before its block look as new as the block.
             let agy_measured_at = q.agy_quota_at;
+            q.agy_quota_at = q.agy_quota_at.map(|t| t.min(now));
             if let Some(ref mut agy) = q.agy_groups {
                 for g in [&mut agy.gemini, &mut agy.third_party] {
-                    g.blocked_set_at = g.blocked_set_at.map(|s| s.min(now));
                     if let Some(b) = g.blocked_until {
                         g.blocked_until = Some(b.min(now + RESTORED_WAIT_CAP_MS));
                     }
@@ -3347,8 +3372,9 @@ impl AccountManager {
                         clear_agy_block(g);
                     }
                     if let Some(at) = agy_measured_at {
-                        heal_agy_group_block(g, floor, at, now);
+                        heal_agy_group_block(g, agy_group_measured(g), floor, at, now);
                     }
+                    g.blocked_set_at = g.blocked_set_at.map(|s| s.min(now));
                 }
             }
             a.quota = q;
@@ -4768,11 +4794,14 @@ impl ManagerState {
             if self.is_near_quota_by_id(id, model, now) {
                 continue;
             }
+            // Not quota-held (by the same near rule as above, so a group the request does not
+            // gate on never counts): only short holds can be what keeps it.
             match self
                 .account_by_id(id)
-                .and_then(|a| self.account_free_at(a, model, now))
+                .and_then(|a| Self::short_hold_until(a, model, now))
             {
                 Some(t) => short_ms = Some(short_ms.map_or(t - now, |s| s.min(t - now))),
+                // No active hold: a lapsed capacity cooldown still draining in-flight requests.
                 None => return AcquireFailureReason::AllCapped,
             }
         }
@@ -5150,7 +5179,7 @@ impl ManagerState {
                 free_at = Some(free_at.map_or(t, |f| f.max(t)));
             }
         };
-        block_until(a.rate_limited_until);
+        block_until(Self::short_hold_until(a, model, now));
         let q = &a.quota;
         if a.provider == PoolKind::Agy {
             let group = agy_model_group(model).unwrap_or("gemini");
@@ -5197,16 +5226,24 @@ impl ManagerState {
                 }
             }
         }
-        match model {
-            Some(m) => {
-                block_until(a.capacity_cooldown.get(m).copied());
-                block_until(a.unsupported_models.get(m).copied());
-            }
-            None => {
-                block_until(a.capacity_cooldown.values().copied().max());
-            }
-        }
         free_at
+    }
+
+    /// When the short holds on `a` for `model` lift (`rate_limited_until`, capacity cooldown,
+    /// model quarantine): the latest still-active end, `None` when none is active.
+    fn short_hold_until(a: &LiveAccount, model: Option<&str>, now: i64) -> Option<i64> {
+        let model_holds = match model {
+            Some(m) => [
+                a.capacity_cooldown.get(m).copied(),
+                a.unsupported_models.get(m).copied(),
+            ],
+            None => [a.capacity_cooldown.values().copied().max(), None],
+        };
+        std::iter::once(a.rate_limited_until)
+            .chain(model_holds)
+            .flatten()
+            .filter(|&t| t > now)
+            .max()
     }
 
     /// Queue a metadata transition of the account at `pos` for the `on_account_meta_change` hook.
@@ -7766,6 +7803,89 @@ mod tests {
             let g = &a.quota.agy_groups.as_ref().unwrap().gemini;
             assert!(g.blocked_until.is_none(), "{}: {g:?}", a.name);
             assert!(g.blocked_reason.is_none() && g.blocked_set_at.is_none());
+        }
+    }
+
+    /// Export `am`'s quota snapshot and restore it into a fresh pool of the same accounts.
+    fn agy_restart(am: &AccountManager, n: usize) -> AccountManager {
+        let (fresh, _) = agy_pool(n);
+        fresh.import_quota_snapshot(&am.export_quota_snapshot(None));
+        fresh
+    }
+
+    #[test]
+    fn m3_confirmation_read_after_a_quota_429_keeps_that_groups_block() {
+        let (am, ids) = agy_pool(1);
+        let (r5, r7) = (now_ms() + HOUR, now_ms() + DAY);
+        let headroom =
+            || gemini_groups(agy_window(Some(0.3), Some(r5)), agy_window(Some(0.3), Some(r7)));
+        am.update_agy_quota(ids[0], headroom(), None);
+        am.block_agy_group(ids[0], "gemini", HOUR);
+        let set_at = agy_gemini(&am, 0).blocked_set_at.unwrap();
+        // The re-read the 429 itself triggers (exhausted_group = gemini) goes out at the block and
+        // lands a round trip later, showing the group bucket at 30% (e.g. only a per-model quota
+        // is spent): the block it confirms stays.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        am.update_agy_quota_at(ids[0], headroom(), Some("gemini"), set_at);
+        assert!(agy_gemini(&am, 0).blocked_until.is_some_and(|b| b > now_ms()));
+        assert_eq!(am.usable_count(), 0);
+        // ... across a restart too: the restored reading is that confirmation read.
+        let restored = agy_restart(&am, 1);
+        assert!(agy_gemini(&restored, 0).blocked_until.is_some_and(|b| b > now_ms()));
+        // A later periodic reading measuring headroom lifts it (B-2).
+        am.update_agy_quota_at(ids[0], headroom(), None, now_ms() + 1);
+        assert!(agy_gemini(&am, 0).blocked_until.is_none());
+        assert_eq!(am.usable_count(), 1);
+    }
+
+    #[test]
+    fn m3_reading_without_the_groups_bucket_never_lifts_its_block() {
+        let (am, ids) = agy_pool(1);
+        let (r5, r7) = (now_ms() + HOUR, now_ms() + DAY);
+        am.update_agy_quota(
+            ids[0],
+            gemini_groups(agy_window(Some(0.3), Some(r5)), agy_window(Some(0.3), Some(r7))),
+            None,
+        );
+        am.block_agy_group(ids[0], "gemini", HOUR);
+        // A periodic reading with no gemini bucket: the held pre-block values are no evidence.
+        am.update_agy_quota_at(
+            ids[0],
+            gemini_groups(agy_window(None, None), agy_window(None, None)),
+            None,
+            now_ms() + 1,
+        );
+        assert!(agy_gemini(&am, 0).blocked_until.is_some_and(|b| b > now_ms()));
+    }
+
+    #[test]
+    fn l6_agy_quota_at_is_the_fetch_time_so_a_restart_keeps_a_newer_block() {
+        let (am, ids) = agy_pool(1);
+        let (r5, r7) = (now_ms() + HOUR, now_ms() + DAY);
+        let headroom =
+            || gemini_groups(agy_window(Some(0.2), Some(r5)), agy_window(Some(0.2), Some(r7)));
+        am.update_agy_quota(ids[0], headroom(), None);
+        let before_block = now_ms() - 1;
+        am.block_agy_group(ids[0], "gemini", HOUR);
+        // A reading fetched before the block lands after it: no heal, and it is dated by its fetch.
+        am.update_agy_quota_at(ids[0], headroom(), None, before_block);
+        assert_eq!(am.agy_quota_at(ids[0]), Some(before_block));
+        assert!(agy_gemini(&am, 0).blocked_until.is_some_and(|b| b > now_ms()));
+        let restored = agy_restart(&am, 1);
+        assert!(agy_gemini(&restored, 0).blocked_until.is_some_and(|b| b > now_ms()));
+    }
+
+    #[test]
+    fn l7_agy_request_without_a_model_never_waits_on_a_group_block() {
+        let (am, ids) = agy_pool(1);
+        am.block_agy_group(ids[0], "gemini", 7 * DAY);
+        am.mark_rate_limited(ids[0], 3);
+        // No model → no group gates the request (near check); only the 3s throttle holds it.
+        match am.acquire_failure_reason(None, None) {
+            AcquireFailureReason::ShortCooldown { retry_ms } => {
+                assert!(retry_ms > 0 && retry_ms <= 3_000, "retry_ms={retry_ms}")
+            }
+            other => panic!("expected ShortCooldown, got {other:?}"),
         }
     }
 

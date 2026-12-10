@@ -970,23 +970,6 @@ pub async fn switch_idle_servers_after_update(launch: &ServerLaunch) -> Vec<Upda
         &teamproxy_platform::default_config_dir(),
         launch,
         LifecycleTimeouts::default(),
-        None,
-    )
-    .await
-}
-
-/// [`switch_idle_servers_after_update`] run from inside a pool server: `own_pool` is left alone
-/// (restarting it would kill the caller; it switches itself through its own idle drain).
-pub async fn switch_idle_servers_after_update_except(
-    launch: &ServerLaunch,
-    own_pool: PoolKind,
-) -> Vec<UpdateServerSwitch> {
-    switch_idle_servers_after_update_with(
-        &system_ops(),
-        &teamproxy_platform::default_config_dir(),
-        launch,
-        LifecycleTimeouts::default(),
-        Some(own_pool),
     )
     .await
 }
@@ -996,10 +979,9 @@ pub async fn switch_idle_servers_after_update_with(
     cfg_dir: &Path,
     launch: &ServerLaunch,
     timeouts: LifecycleTimeouts,
-    skip_pool: Option<PoolKind>,
 ) -> Vec<UpdateServerSwitch> {
     let mut out = Vec::new();
-    for pool in PoolKind::ALL.into_iter().filter(|p| Some(*p) != skip_pool) {
+    for pool in PoolKind::ALL {
         let config_path = pool_config_path(cfg_dir, pool);
         let Ok(Some(cfg)) = load_config(&config_path) else {
             continue;
@@ -1942,14 +1924,7 @@ mod tests {
         record_state(&cfg, 81, old_port);
         *fake.start_as.lock().unwrap() = Some((cfg.clone(), 82, new_port));
 
-        // Run from inside the Claude pool server itself: its own pool is never touched.
-        let launch = ServerLaunch::new("/new/teamproxy");
-        let own = switch_idle_servers_after_update_with(&ops, dir.path(), &launch, FAST, Some(PoolKind::Anthropic)).await;
-        assert!(own.is_empty(), "{own:?}");
-        assert!(fake.calls().is_empty(), "the caller's own pool is not stopped: {:?}", fake.calls());
-        assert!(seen.lock().unwrap().is_empty(), "not even asked for its status");
-
-        let out = switch_idle_servers_after_update_with(&ops, dir.path(), &launch, FAST, None).await;
+        let out = switch_idle_servers_after_update_with(&ops, dir.path(), &ServerLaunch::new("/new/teamproxy"), FAST).await;
         assert_eq!(
             out,
             [UpdateServerSwitch {
@@ -1974,7 +1949,7 @@ mod tests {
         let (fake, ops) = fake_ops(Fake { default_config: dir.path().join("default.json"), ..Fake::default() });
         fake.add_server(91, None);
         record_state(&cfg, 91, port);
-        let out = switch_idle_servers_after_update_with(&ops, dir.path(), &ServerLaunch::new("/bin/tp"), FAST, None).await;
+        let out = switch_idle_servers_after_update_with(&ops, dir.path(), &ServerLaunch::new("/bin/tp"), FAST).await;
         assert_eq!(out, [UpdateServerSwitch { pool: PoolKind::Anthropic, outcome: UpdateServerOutcome::Busy { active: 2 } }]);
         assert!(fake.calls().is_empty(), "a busy server is never stopped: {:?}", fake.calls());
         task.abort();
@@ -1986,7 +1961,7 @@ mod tests {
         let (fake, ops) = fake_ops(Fake { default_config: dir.path().join("default.json"), ..Fake::default() });
         fake.add_server(92, None);
         record_state(&cfg, 92, port);
-        let out = switch_idle_servers_after_update_with(&ops, dir.path(), &ServerLaunch::new("/bin/tp"), FAST, None).await;
+        let out = switch_idle_servers_after_update_with(&ops, dir.path(), &ServerLaunch::new("/bin/tp"), FAST).await;
         assert_eq!(out, [UpdateServerSwitch { pool: PoolKind::Anthropic, outcome: UpdateServerOutcome::Unknown }]);
         assert!(fake.calls().is_empty());
         task.abort();
@@ -1996,7 +1971,7 @@ mod tests {
         let (port, seen, task) = status_stub_once(serde_json::json!({"requests": {"active": 0}})).await;
         write_config(dir.path(), port, false);
         let (fake, ops) = fake_ops(Fake { default_config: dir.path().join("default.json"), ..Fake::default() });
-        let out = switch_idle_servers_after_update_with(&ops, dir.path(), &ServerLaunch::new("/bin/tp"), FAST, None).await;
+        let out = switch_idle_servers_after_update_with(&ops, dir.path(), &ServerLaunch::new("/bin/tp"), FAST).await;
         assert!(out.is_empty(), "{out:?}");
         assert!(fake.calls().is_empty());
         assert!(seen.lock().unwrap().is_empty(), "no status request to a foreign holder");
@@ -2005,7 +1980,7 @@ mod tests {
         // No config at all: nothing.
         let empty = tempfile::tempdir().unwrap();
         let (_, ops) = fake_ops(Fake::default());
-        assert!(switch_idle_servers_after_update_with(&ops, empty.path(), &ServerLaunch::new("/bin/tp"), FAST, None)
+        assert!(switch_idle_servers_after_update_with(&ops, empty.path(), &ServerLaunch::new("/bin/tp"), FAST)
             .await
             .is_empty());
     }
@@ -2036,7 +2011,7 @@ mod tests {
         fake.add_server(95, None);
         record_state(&cfg, 95, port);
 
-        let out = switch_idle_servers_after_update_with(&ops, dir.path(), &ServerLaunch::new("/bin/tp"), FAST, None).await;
+        let out = switch_idle_servers_after_update_with(&ops, dir.path(), &ServerLaunch::new("/bin/tp"), FAST).await;
         assert_eq!(
             out,
             [UpdateServerSwitch { pool: PoolKind::Anthropic, outcome: UpdateServerOutcome::Busy { active: 2 } }]
