@@ -1818,11 +1818,18 @@ read -r line || echo "stdin=eof"
             fn getsid(pid: i32) -> i32;
         }
         let parent = fresh_dir("inst-session");
-        let script = "echo \"$$\"\nif ( : </dev/tty ) 2>/dev/null; then echo tty=yes; else echo tty=no; fi\n";
+        let gate = fresh_dir("inst-session-gate");
+        let go = gate.0.join("go");
+        // The interpreter waits for `go` so getsid(2) sees it alive; it used to exit first (sid = -1).
+        let script = format!(
+            "echo \"$$\"\ni=0; while [ ! -e '{}' ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done\n\
+             if ( : </dev/tty ) 2>/dev/null; then echo tty=yes; else echo tty=no; fi\n",
+            go.display()
+        );
         let mut lines = Vec::new();
         let mut session = None;
         let res = run_installer_script_with(
-            script,
+            &script,
             &installer_opts(&parent.0, Duration::from_secs(30)),
             Arc::new(AtomicBool::new(false)),
             |l| {
@@ -1830,6 +1837,7 @@ read -r line || echo "stdin=eof"
                     let pid: i32 = l.parse().unwrap();
                     // SAFETY: getsid(2) only takes and returns integers.
                     session = Some((pid, unsafe { getsid(pid) }));
+                    std::fs::write(&go, b"").unwrap();
                 }
                 lines.push(l.to_string());
             },
