@@ -265,7 +265,13 @@ pub fn remote_verdict(
     let login = headers
         .get("tailscale-user-login")
         .and_then(|v| v.to_str().ok());
-    let login_ok = login.is_some_and(|l| cfg.allow_logins.iter().any(|allowed| allowed == l));
+    // Tailscale login names are email-like: the GUI stores them lowercased, Tailscale may send
+    // another case, so the case of an ASCII letter never decides access.
+    let login_ok = login.is_some_and(|l| {
+        cfg.allow_logins
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(l))
+    });
     if !login_ok {
         return RemoteVerdict::Deny {
             status: 403,
@@ -1246,6 +1252,50 @@ mod tests {
         // Non-ASCII bytes used to make the header "absent" and pass.
         assert!(is_cross_site(&hm(&[("sec-fetch-site", b"cross-site\xff")])));
         assert!(is_cross_site(&hm(&[("host", b"127.0.0.1:3456"), ("origin", b"http://\xc3\xa9vil")])));
+    }
+
+    #[test]
+    fn remote_verdict_matches_allowed_logins_ignoring_ascii_case() {
+        let cfg = RemoteConfig {
+            enabled: true,
+            token: Some(TOKEN.to_string()),
+            port: None,
+            allow_logins: vec!["alice@example.com".to_string()],
+            extra: Default::default(),
+        };
+        let bearer = format!("Bearer {TOKEN}");
+        for login in ["alice@example.com", "Alice@Example.COM", "ALICE@EXAMPLE.COM"] {
+            let h = hm(&[
+                ("tailscale-user-login", login.as_bytes()),
+                ("authorization", bearer.as_bytes()),
+            ]);
+            assert!(
+                matches!(remote_verdict(&h, Some(&cfg), false), RemoteVerdict::Allow),
+                "{login} must be allowed"
+            );
+            assert!(matches!(remote_verdict(&h, Some(&cfg), true), RemoteVerdict::Allow));
+        }
+        // An uppercase stored entry (older config) matches a lowercase login as well.
+        let upper = RemoteConfig {
+            allow_logins: vec!["Alice@Example.com".to_string()],
+            ..cfg.clone()
+        };
+        let h = hm(&[("tailscale-user-login", b"alice@example.com")]);
+        assert!(matches!(remote_verdict(&h, Some(&upper), true), RemoteVerdict::Allow));
+        // Another login is still refused.
+        for login in ["mallory@example.com", "alice@example.com.evil", ""] {
+            let h = hm(&[
+                ("tailscale-user-login", login.as_bytes()),
+                ("authorization", bearer.as_bytes()),
+            ]);
+            assert!(
+                matches!(
+                    remote_verdict(&h, Some(&cfg), false),
+                    RemoteVerdict::Deny { status: 403, .. }
+                ),
+                "{login:?} must be refused"
+            );
+        }
     }
 
     #[test]

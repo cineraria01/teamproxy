@@ -515,10 +515,39 @@ struct TokenPersister {
     /// Serializes this server's saves so an older refresh never lands after a newer one.
     persist_lock: Arc<tokio::sync::Mutex<()>>,
     /// The newest refresh event scheduled per account (see [`TokenPersister::pending_write`]).
-    latest: Arc<Mutex<HashMap<u64, TokenRefreshEvent>>>,
+    /// It holds a live credential, so it is kept only while a save of that account is pending
+    /// and dropped when the last one ends or the account is removed ([`LatestRefresh`]).
+    latest: Arc<Mutex<HashMap<u64, LatestRefresh>>>,
     pending: Arc<AtomicUsize>,
     shut_rx: watch::Receiver<bool>,
     runtime: tokio::runtime::Handle,
+}
+
+/// The newest scheduled refresh of one account and how many of its saves are still running.
+/// Every save of the account may need the newest tokens (an older save writes them on its own
+/// CAS base), so the entry lives exactly until no save of that account is left.
+struct LatestRefresh {
+    event: TokenRefreshEvent,
+    saves: usize,
+}
+
+/// Ends one save's claim on its account's [`LatestRefresh`] (the last one drops the entry),
+/// also when the save task is cancelled.
+struct LatestClaim {
+    latest: Arc<Mutex<HashMap<u64, LatestRefresh>>>,
+    account_id: u64,
+}
+
+impl Drop for LatestClaim {
+    fn drop(&mut self) {
+        let mut latest = self.latest.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = latest.get_mut(&self.account_id) {
+            entry.saves = entry.saves.saturating_sub(1);
+            if entry.saves == 0 {
+                latest.remove(&self.account_id);
+            }
+        }
+    }
 }
 
 struct PendingSave(Arc<AtomicUsize>);
@@ -533,17 +562,36 @@ impl TokenPersister {
     /// Called synchronously from the refresh hook; counts the save as pending before it is spawned
     /// so `ProxyHandle::shutdown` cannot miss it.
     fn schedule(&self, event: TokenRefreshEvent) {
-        self.latest
-            .lock()
-            .unwrap()
-            .insert(event.account_id, event.clone());
+        {
+            let mut latest = self.latest.lock().unwrap();
+            let entry = latest.entry(event.account_id).or_insert_with(|| LatestRefresh {
+                event: event.clone(),
+                saves: 0,
+            });
+            entry.event = event.clone();
+            entry.saves += 1;
+        }
+        let claim = LatestClaim {
+            latest: self.latest.clone(),
+            account_id: event.account_id,
+        };
         self.pending.fetch_add(1, Ordering::AcqRel);
         let pending = PendingSave(self.pending.clone());
         let this = self.clone();
         self.runtime.spawn(async move {
             let _pending = pending;
+            let _claim = claim;
             this.run(event).await;
         });
+    }
+
+    /// Removed accounts (`AccountManager::on_accounts_removed`): their newest credential is
+    /// dropped now; a save still running for them finds nothing left to write.
+    fn forget_accounts(&self, removed: &[u64]) {
+        self.latest
+            .lock()
+            .unwrap()
+            .retain(|id, _| !removed.contains(id));
     }
 
     async fn run(mut self, event: TokenRefreshEvent) {
@@ -592,12 +640,15 @@ impl TokenPersister {
         if holds(&event.new_tokens.access_token, event.new_tokens.refresh_token.as_deref()) {
             return Some(event.clone());
         }
-        let latest = self.latest.lock().unwrap().get(&event.account_id).cloned()?;
-        holds(&latest.new_tokens.access_token, latest.new_tokens.refresh_token.as_deref()).then(|| {
-            TokenRefreshEvent {
-                new_tokens: latest.new_tokens,
-                ..event.clone()
-            }
+        let latest = self
+            .latest
+            .lock()
+            .unwrap()
+            .get(&event.account_id)
+            .map(|l| l.event.new_tokens.clone())?;
+        holds(&latest.access_token, latest.refresh_token.as_deref()).then(|| TokenRefreshEvent {
+            new_tokens: latest,
+            ..event.clone()
         })
     }
 
@@ -1097,6 +1148,8 @@ pub async fn start_proxy_server(
             shut_rx: shut_rx.clone(),
             runtime: tokio::runtime::Handle::current(),
         };
+        let forget = persister.clone();
+        am.on_accounts_removed(move |removed| forget.forget_accounts(removed));
         am.on_token_refresh(move |event| persister.schedule(event));
 
         // Account flags the account manager changes at runtime (Codex subscription
@@ -5224,5 +5277,104 @@ mod tests {
             "/codex2/responses"
         );
         assert_eq!(normalize_codex_upstream_target("/responses"), "/responses");
+    }
+
+    fn refresh_event(account_id: u64, prev: &str, new: &str) -> TokenRefreshEvent {
+        TokenRefreshEvent {
+            account_id,
+            account_uuid: None,
+            name: format!("acct-{account_id}"),
+            previous_access_token: format!("at-{prev}"),
+            previous_refresh_token: Some(format!("rt-{prev}")),
+            new_tokens: teamproxy_core::providers::RefreshedTokens {
+                access_token: format!("at-{new}"),
+                refresh_token: Some(format!("rt-{new}")),
+                id_token: None,
+                account_id: None,
+                email: None,
+                plan_type: None,
+                expires_at: None,
+            },
+        }
+    }
+
+    fn test_persister(dir: &std::path::Path) -> (TokenPersister, watch::Sender<bool>) {
+        let (shut_tx, shut_rx) = watch::channel(false);
+        let persister = TokenPersister {
+            pool: PoolKind::Grok,
+            // No config file: each save finishes at once with nothing to write.
+            config_path: dir.join("teamgrok.json"),
+            shared: std::sync::Weak::new(),
+            persist_lock: Arc::new(tokio::sync::Mutex::new(())),
+            latest: Arc::new(Mutex::new(HashMap::new())),
+            pending: Arc::new(AtomicUsize::new(0)),
+            shut_rx,
+            runtime: tokio::runtime::Handle::current(),
+        };
+        (persister, shut_tx)
+    }
+
+    async fn wait_saves_done(p: &TokenPersister) {
+        for _ in 0..250 {
+            if p.pending.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("token saves never finished");
+    }
+
+    #[tokio::test]
+    async fn token_persister_drops_the_newest_credential_once_no_save_is_left() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (p, _shut_tx) = test_persister(tmp.path());
+
+        // One save: the credential is held while it runs and dropped when it ends.
+        let order = p.persist_lock.clone().lock_owned().await;
+        p.schedule(refresh_event(1, "1", "2"));
+        assert!(p.latest.lock().unwrap().contains_key(&1));
+        drop(order);
+        wait_saves_done(&p).await;
+        assert!(p.latest.lock().unwrap().is_empty(), "no secret left after the save");
+
+        // Two generations: the older save ending keeps the newer one's tokens until it ends too.
+        let order = p.persist_lock.clone().lock_owned().await;
+        p.schedule(refresh_event(1, "2", "3"));
+        p.schedule(refresh_event(1, "3", "4"));
+        {
+            let latest = p.latest.lock().unwrap();
+            let entry = latest.get(&1).unwrap();
+            assert_eq!(entry.saves, 2);
+            assert_eq!(entry.event.new_tokens.access_token, "at-4");
+        }
+        drop(order);
+        wait_saves_done(&p).await;
+        assert!(p.latest.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn token_persister_forgets_removed_accounts_at_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (p, _shut_tx) = test_persister(tmp.path());
+        let am = AccountManager::from_config(&TeamProxyConfig::create_default(PoolKind::Grok));
+        let id = am.add_account(&teamproxy_core::config::AccountConfig {
+            name: "g".to_string(),
+            ..Default::default()
+        });
+        let forget = p.clone();
+        am.on_accounts_removed(move |removed| forget.forget_accounts(removed));
+
+        let order = p.persist_lock.clone().lock_owned().await;
+        p.schedule(refresh_event(id, "1", "2"));
+        p.schedule(refresh_event(id + 1, "1", "2"));
+        assert!(am.remove_account_by_index(0));
+        {
+            let latest = p.latest.lock().unwrap();
+            assert!(!latest.contains_key(&id), "the removed account's credential is dropped");
+            assert!(latest.contains_key(&(id + 1)), "other accounts keep theirs");
+        }
+        drop(order);
+        wait_saves_done(&p).await;
+        assert!(p.latest.lock().unwrap().is_empty());
     }
 }

@@ -518,6 +518,10 @@ pub struct TokenRefreshEvent {
 
 pub type TokenRefreshHook = Arc<dyn Fn(TokenRefreshEvent) + Send + Sync>;
 
+/// Called (outside the state lock) with the ids of accounts just removed, so state kept per
+/// account outside the manager (a pending token save's credential) is dropped with them.
+pub type AccountsRemovedHook = Arc<dyn Fn(&[u64]) + Send + Sync>;
+
 /// An agy OAuth client (`client_id` + `client_secret`) re-resolved by the recovery hook.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgyOAuthClientPair {
@@ -592,6 +596,7 @@ pub struct AccountManager {
     /// await; entries of removed accounts are dropped with the account (ids are never reused).
     refresh_locks: Arc<Mutex<HashMap<u64, Arc<tokio::sync::Mutex<()>>>>>,
     token_refresh_hook: Arc<Mutex<Option<TokenRefreshHook>>>,
+    accounts_removed_hook: Arc<Mutex<Option<AccountsRemovedHook>>>,
     account_meta_hook: Arc<Mutex<Option<AccountMetaHook>>>,
     agy_recover_hook: Arc<Mutex<Option<AgyOAuthRecoverHook>>>,
     agy_recover_lock: Arc<tokio::sync::Mutex<()>>,
@@ -738,6 +743,7 @@ impl AccountManager {
             })),
             refresh_locks: Arc::new(Mutex::new(HashMap::new())),
             token_refresh_hook: Arc::new(Mutex::new(None)),
+            accounts_removed_hook: Arc::new(Mutex::new(None)),
             account_meta_hook: Arc::new(Mutex::new(None)),
             agy_recover_hook: Arc::new(Mutex::new(None)),
             agy_recover_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -760,6 +766,15 @@ impl AccountManager {
         F: Fn(TokenRefreshEvent) + Send + Sync + 'static,
     {
         *self.token_refresh_hook.lock().unwrap() = Some(Arc::new(hook));
+    }
+
+    /// Register the hook called (outside the state lock) with the ids of removed accounts (see
+    /// [`AccountsRemovedHook`]). Replaces any previously registered hook.
+    pub fn on_accounts_removed<F>(&self, hook: F)
+    where
+        F: Fn(&[u64]) + Send + Sync + 'static,
+    {
+        *self.accounts_removed_hook.lock().unwrap() = Some(Arc::new(hook));
     }
 
     /// Register the hook called (outside the state lock) whenever the request/refresh path
@@ -2459,8 +2474,8 @@ impl AccountManager {
     }
 
     /// Drop the per-account single-flight entries (refresh lock, reset-credit flight) of
-    /// removed accounts. Account ids are never reused, so a holder of a dropped entry finishes
-    /// on its own copy and nobody else can contend on it.
+    /// removed accounts and tell the `on_accounts_removed` hook. Account ids are never reused,
+    /// so a holder of a dropped entry finishes on its own copy and nobody else can contend on it.
     fn forget_account_flights(&self, removed: &[u64]) {
         if removed.is_empty() {
             return;
@@ -2473,6 +2488,10 @@ impl AccountManager {
             .lock()
             .unwrap()
             .retain(|id, _| !removed.contains(id));
+        let hook = self.accounts_removed_hook.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook(removed);
+        }
     }
 
     /// Coalesced single-flight OAuth token refresh per account.
@@ -4448,12 +4467,44 @@ impl ManagerState {
             .filter(|&sid| self.account_by_id(sid).is_some_and(|a| a.inflight > 0))
     }
 
-    /// Single-active-account: the pool's current pick moved away from the pick the busy
-    /// serving period started under (manual pick, re-evaluation, unusable current). The busy
-    /// account takes no more requests then — it drains, and the pool continues on the new pick.
-    fn single_active_switching(&self) -> bool {
-        self.serving_busy_id().is_some()
-            && self.accounts.get(self.current_index).map(|a| a.id) != self.serving_home
+    /// Single-active-account: the busy serving account must drain — it takes no more requests,
+    /// so it reaches idle even under steady load and the pool continues where it must go:
+    /// - a manual pick is set and is not the serving account (including a busy one-off retry
+    ///   or model bypass account while the user picks the original or another account);
+    /// - without a manual pick, the current pick moved away from the pick the busy serving
+    ///   period started under (re-evaluation, unusable current);
+    /// - a queued request cannot be taken by the busy account (it excludes it, needs a model
+    ///   it does not serve, or prefers another account): new requests joining it would starve
+    ///   that request.
+    fn single_active_switching(&mut self, now: i64) -> bool {
+        let Some(sid) = self.serving_busy_id() else {
+            return false;
+        };
+        let pick_moved = match self.manual_account_id {
+            Some(mid) => mid != sid,
+            None => self.accounts.get(self.current_index).map(|a| a.id) != self.serving_home,
+        };
+        if pick_moved {
+            return true;
+        }
+        let sid_uuid = self.account_by_id(sid).and_then(|a| a.account_uuid.clone());
+        let mut models: Vec<Option<String>> = Vec::new();
+        for w in self.waiters.iter().filter(|w| !w.tx.is_closed()) {
+            if w.exclude.contains(&sid)
+                || w
+                    .preferred_uuid
+                    .as_ref()
+                    .is_some_and(|u| Some(u) != sid_uuid.as_ref())
+            {
+                return true;
+            }
+            if !models.contains(&w.model) {
+                models.push(w.model.clone());
+            }
+        }
+        models
+            .iter()
+            .any(|m| !self.is_available_by_id(sid, m.as_deref(), now))
     }
 
     /// Single-active-account: a request that found no slot may wait — a removed serving
@@ -4514,8 +4565,9 @@ impl ManagerState {
         if self.single_active_account {
             // One account serves at a time (Codex sequential routing, dd2445e): while an account
             // is busy a request joins it or waits for it to drain — a failover retry or a
-            // model bypass never starts a second account alongside it. A real switch of the
-            // current pick (manual, re-evaluation, unusable) stops new requests from joining
+            // model bypass never starts a second account alongside it. A switch (see
+            // `single_active_switching`: a manual pick elsewhere, a moved current pick, or a
+            // queued request the busy account cannot take) stops new requests from joining
             // the busy account, so it drains even under steady load instead of starving the
             // switch. Queued requests: see `single_active_switch_pending`.
             if self.draining_serving.is_some_and(|(_, n)| n > 0) {
@@ -4528,7 +4580,7 @@ impl ManagerState {
                     .map(|a| a.id)?
             } else if let Some(sid) = self.serving_busy_id() {
                 self.single_active_settle_current(model, now);
-                if self.single_active_switching() {
+                if self.single_active_switching(now) {
                     return None;
                 }
                 sid
@@ -4645,8 +4697,14 @@ impl ManagerState {
     }
 
     fn drain_waiters(&mut self, now: i64) {
-        let mut remaining = VecDeque::new();
-        while let Some(waiter) = self.waiters.pop_front() {
+        // One pass in FIFO order: each waiter is popped, tried, and (if it keeps waiting) put
+        // back at the end, so while one is tried every other queued waiter stays visible to
+        // `single_active_switching` — a waiter the busy account cannot take keeps later ones
+        // from joining it in this same pass.
+        for _ in 0..self.waiters.len() {
+            let Some(waiter) = self.waiters.pop_front() else {
+                break;
+            };
             if waiter.tx.is_closed() {
                 continue;
             }
@@ -4693,10 +4751,9 @@ impl ManagerState {
             if !can_wait {
                 let _ = waiter.tx.send(None);
             } else {
-                remaining.push_back(waiter);
+                self.waiters.push_back(waiter);
             }
         }
-        self.waiters = remaining;
     }
 
     fn reprioritize(&mut self, now: i64) {
@@ -5806,6 +5863,25 @@ mod tests {
         assert!(am.state.lock().unwrap().draining_serving.is_none());
     }
 
+    #[test]
+    fn accounts_removed_hook_sees_every_removal_path() {
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Codex);
+        cfg.accounts = vec![acct("codex", "a"), acct("codex", "b"), acct("codex", "c")];
+        let am = AccountManager::from_config(&cfg);
+        let ids = ids_of(&am);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        am.on_accounts_removed(move |removed| sink.lock().unwrap().push(removed.to_vec()));
+        // Control API / CLI removal.
+        assert!(am.remove_account_by_index(0));
+        // Reload from disk dropping `b`; a reload removing nothing does not call the hook.
+        let mut disk = cfg.clone();
+        disk.accounts.retain(|a| a.name == "c");
+        am.sync_accounts_from_disk(&disk);
+        am.sync_accounts_from_disk(&disk);
+        assert_eq!(*seen.lock().unwrap(), vec![vec![ids[0]], vec![ids[1]]]);
+    }
+
     #[tokio::test]
     async fn affinity_is_bounded_and_cleaned() {
         let am = manager(
@@ -6724,6 +6800,73 @@ mod tests {
         // b serves alone now: more requests join it up to its capacity.
         let more = am.acquire_account(None, 0, None, None, None).await.unwrap();
         assert_eq!(more.name, "b");
+    }
+
+    #[tokio::test]
+    async fn codex_queued_retry_excluding_the_busy_account_is_not_starved() {
+        let am = codex_pool();
+        let held = am.acquire_account(None, 0, None, None, None).await.unwrap();
+        let held2 = am.acquire_account(None, 0, None, None, None).await.unwrap();
+        assert_eq!((held.name.as_str(), held2.id), ("a", held.id));
+        // A failover retry that must not go back to `a` waits for `a` to drain.
+        let exclude_a: HashSet<u64> = [held.id].into_iter().collect();
+        let am2 = am.clone();
+        let retry = tokio::spawn(async move {
+            am2.acquire_account(Some(&exclude_a), 5_000, None, None, None)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(am.state.lock().unwrap().waiters.len(), 1);
+        // Steady load: new requests stop joining `a`, so it can drain.
+        for _ in 0..3 {
+            assert!(am.acquire_account(None, 0, None, None, None).await.is_none());
+        }
+        assert_eq!(inflight_of(&am, held.id), 2);
+        // A request queued behind the retry waits too, and does not refill `a` when one of
+        // its slots frees.
+        let am3 = am.clone();
+        let normal =
+            tokio::spawn(async move { am3.acquire_account(None, 5_000, None, None, None).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(am.state.lock().unwrap().waiters.len(), 2);
+        am.release_account(held2.id);
+        assert_eq!(inflight_of(&am, held.id), 1, "a partial release does not refill a");
+        assert_eq!(am.state.lock().unwrap().waiters.len(), 2);
+        am.release_account(held.id);
+        let got = retry.await.unwrap().expect("retry served once `a` drained");
+        assert_eq!(got.name, "b");
+        let after = normal.await.unwrap().expect("queued request served after the drain");
+        am.release_account(after.id);
+        am.release_account(got.id);
+    }
+
+    #[tokio::test]
+    async fn codex_manual_pick_away_from_a_busy_bypass_account_drains_it() {
+        let am = codex_pool();
+        let ids = ids_of(&am);
+        // A one-off retry excluding the current pick `a` serves on `b`.
+        let exclude_a: HashSet<u64> = [ids[0]].into_iter().collect();
+        let bypass = am
+            .acquire_account(Some(&exclude_a), 0, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(bypass.name, "b");
+        // The user picks `a` by hand while `b` is busy: new requests stop joining `b`.
+        assert!(am.use_account("a").ok);
+        for _ in 0..3 {
+            assert!(am.acquire_account(None, 0, None, None, None).await.is_none());
+        }
+        assert_eq!(inflight_of(&am, bypass.id), 1);
+        let am2 = am.clone();
+        let queued =
+            tokio::spawn(async move { am2.acquire_account(None, 5_000, None, None, None).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        am.release_account(bypass.id);
+        let got = queued.await.unwrap().expect("served after the drain");
+        assert_eq!(got.name, "a");
+        assert_eq!(am.state.lock().unwrap().serving_account_id, Some(got.id));
+        let more = am.acquire_account(None, 0, None, None, None).await.unwrap();
+        assert_eq!(more.name, "a");
     }
 
     #[tokio::test]
