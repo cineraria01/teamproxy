@@ -1,0 +1,9 @@
+Lane: teamproxy-final-v2019-reland
+Coord: t147r
+Worked-on: mini-m6-1 unknown/unknown
+Audit: 2 pass 높음 0 중간 0 낮음 18
+Merged-by: mini-m6-4
+Verified-on: mini-m6-2 (추측)
+Bounced: 0
+PR: #99
+Landed: 2026-12-10T00:56:48Z
