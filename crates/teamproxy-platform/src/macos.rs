@@ -889,15 +889,18 @@ impl Drop for SingleInstanceGuard {
     fn drop(&mut self) {
         self.shutdown
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        let Some(sock_path) = &self.sock_path else {
-            return;
-        };
-        // Wake the listener so it sees `shutdown`.
-        let _ = std::os::unix::net::UnixStream::connect(sock_path);
-        if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
+        if let Some(sock_path) = &self.sock_path {
+            // Wake the listener so it sees `shutdown`.
+            let _ = std::os::unix::net::UnixStream::connect(sock_path);
+            if let Some(handle) = self.thread.take() {
+                let _ = handle.join();
+            }
+            let _ = fs::remove_file(sock_path);
         }
-        let _ = fs::remove_file(sock_path);
+        // Release the flock on the open file description immediately instead of waiting for
+        // close(): a concurrently spawning child (fork/posix_spawn before O_CLOEXEC takes
+        // effect) can momentarily keep the description open and hold the lock past Drop.
+        let _ = self._lock_file.unlock();
     }
 }
 

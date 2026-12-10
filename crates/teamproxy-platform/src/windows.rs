@@ -722,6 +722,7 @@ impl Drop for SingleInstanceGuard {
             let _ = handle.join();
         }
         let _ = fs::remove_file(&self.ipc_path);
+        let _ = self._lock_file.unlock();
     }
 }
 
