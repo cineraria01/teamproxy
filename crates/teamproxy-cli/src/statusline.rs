@@ -531,6 +531,14 @@ pub fn render_pool_table(data: &Value, pool: PoolKind, width: usize, color: bool
                 ));
             }
         }
+        // Every concurrency slot taken (the server's `saturated` verdict): a new request waits or
+        // goes elsewhere even though the quota bars look fine. ASCII like the rest of the row
+        // (status lines measure width in chars).
+        if acct.get("saturated").and_then(|v| v.as_bool()) == Some(true) {
+            let used = acct.get("inflight").and_then(|v| v.as_u64()).unwrap_or(0);
+            let max = acct.get("maxConcurrent").and_then(|v| v.as_u64()).unwrap_or(used);
+            line.push_str(&format!(" full {used}/{max}"));
+        }
         if manual_name.is_some() && manual_name == Some(name_raw) {
             line.push_str(" manual");
         }
@@ -1138,6 +1146,37 @@ mod tests {
         // Local snapshots are passed through untouched.
         let local = json!({ "accounts": [{ "name": "x", "quota": { "unified5h": 0.1 } }] });
         assert!(matches!(normalize_status_for_render(&local), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn saturated_accounts_show_full_slots_in_local_and_remote_rows() {
+        let now = 1_700_000_000_000i64;
+        let local = json!({
+            "accounts": [
+                { "name": "agy-1", "planType": "pro", "enabled": true, "status": "active", "usable": true,
+                  "inflight": 1, "maxConcurrent": 1, "saturated": true, "quota": { "unified5h": 0.04 } },
+                { "name": "agy-2", "planType": "pro", "enabled": true, "status": "active", "usable": true,
+                  "inflight": 1, "maxConcurrent": 3, "saturated": false, "quota": { "unified5h": 0.10 } }
+            ]
+        });
+        let rows = render_pool_table(&local, PoolKind::Agy, 100, false, now);
+        let full = rows.iter().find(|r| r.contains("agy-1")).unwrap();
+        assert!(full.contains(" full 1/1"), "{full}");
+        let free = rows.iter().find(|r| r.contains("agy-2")).unwrap();
+        assert!(!free.contains("full"), "a free slot is not full: {free}");
+
+        // Remote `/teamproxy/status` rows carry the same fields through normalization.
+        let remote = json!({
+            "accounts": [{
+                "n": 1, "name": "agy-1", "tag": "pro", "enabled": true, "active": true,
+                "state": "busy", "usable": true, "session": { "pct": 4, "resetsAt": null },
+                "weekly": { "pct": 82, "resetsAt": null },
+                "inflight": 2, "maxConcurrent": 2, "saturated": true
+            }]
+        });
+        let rows = render_pool_table(&remote, PoolKind::Agy, 100, false, now);
+        assert!(rows[1].contains(" full 2/2"), "{}", rows[1]);
+        assert!(rows[1].is_ascii(), "status rows stay ASCII: {}", rows[1]);
     }
 
     #[test]

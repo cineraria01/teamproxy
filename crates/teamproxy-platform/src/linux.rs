@@ -464,6 +464,11 @@ fn proc_stat_state(stat: &str) -> Option<char> {
     stat.get(close + 1..)?.split_whitespace().next()?.chars().next()
 }
 
+pub fn file_dev_ino(meta: &fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((meta.dev(), meta.ino()))
+}
+
 pub fn process_start_token(pid: u32) -> Option<String> {
     if pid == 0 {
         return None;

@@ -1384,10 +1384,13 @@ pub async fn perform_self_update(
     cancel: Arc<AtomicBool>,
 ) -> UpdateResult<SelfUpdateOutcome> {
     let work_root = teamproxy_platform::private_temp_root();
-    perform_self_update_in(config, current_version, target, force, events, cancel, &work_root).await
+    let marker = crate::auto_update::applied_marker_path();
+    perform_self_update_in(config, current_version, target, force, events, cancel, &work_root, &marker).await
 }
 
-/// [`perform_self_update`] staging under `work_root` (tests pass a temp dir, never the user's config).
+/// [`perform_self_update`] staging under `work_root` and announcing a swap at `marker_path`
+/// (tests pass temp paths, never the user's config).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn perform_self_update_in(
     config: &ReleaseSourceConfig,
     current_version: &str,
@@ -1396,6 +1399,7 @@ pub(crate) async fn perform_self_update_in(
     events: EventFn<'_>,
     cancel: Arc<AtomicBool>,
     work_root: &Path,
+    marker_path: &Path,
 ) -> UpdateResult<SelfUpdateOutcome> {
     // An install that must not be touched is refused before any network request.
     if let SelfUpdateTarget::Unsupported(reason) = target {
@@ -1441,6 +1445,17 @@ pub(crate) async fn perform_self_update_in(
         .await
         .map_err(|e| update_err(UpdateFailureKind::Other, format!("업데이트 적용 작업이 중단되었습니다: {e}")))?
         .map_err(|e| update_err(e.kind, e.message))?;
+    let marker = crate::auto_update::SelfUpdateAppliedMarker {
+        from: current_version.to_string(),
+        to: staged.version.clone(),
+        applied_at_ms: chrono::Utc::now().timestamp_millis(),
+        replaced: applied.replaced.iter().map(|p| p.to_string_lossy().to_string()).collect(),
+    };
+    // The binary is already swapped: a lost marker only delays running servers' self-restart
+    // until their next manual restart, so it never fails the update.
+    if let Err(e) = crate::auto_update::write_applied_marker_at(marker_path, &marker) {
+        tracing::warn!("{}", redact_log_line(&format!("업데이트 적용 표식을 기록하지 못했습니다: {e:#}")));
+    }
     Ok(SelfUpdateOutcome::Applied {
         from: current_version.to_string(),
         to: staged.version,
@@ -2658,9 +2673,11 @@ mod tests {
             let on_event = |e: UpdateEvent| events.lock().unwrap().push(e);
             let target = SelfUpdateTarget::Unsupported(reason);
             let work = tempfile::tempdir().unwrap();
-            let err = perform_self_update_in(&config, "2.0.20", &target, true, &on_event, no_cancel(), work.path())
+            let marker = work.path().join("self-update-applied.json");
+            let err = perform_self_update_in(&config, "2.0.20", &target, true, &on_event, no_cancel(), work.path(), &marker)
                 .await
                 .unwrap_err();
+            assert!(!marker.exists(), "a refused update writes no applied marker");
             assert_eq!(err.kind, UpdateFailureKind::UnsupportedPath, "{reason:?}");
             assert_eq!(err.message, unsupported_reason_message(reason));
             assert!(events.lock().unwrap().is_empty());
@@ -2678,12 +2695,14 @@ mod tests {
         let server = release_server(rel.clone(), Api::Json).await;
         let config = test_config(&server.base());
         let ignore = |_: UpdateEvent| {};
+        let marker = tmp.path().join("self-update-applied.json");
         for (current, force) in [(VERSION, false), ("10.0.0", false), ("10.0.0", true)] {
-            let outcome = perform_self_update_in(&config, current, &target, force, &ignore, no_cancel(), tmp.path())
+            let outcome = perform_self_update_in(&config, current, &target, force, &ignore, no_cancel(), tmp.path(), &marker)
                 .await
                 .unwrap();
             assert_eq!(outcome, SelfUpdateOutcome::UpToDate { current: current.to_string(), latest: VERSION.to_string() });
         }
+        assert!(!marker.exists(), "an up-to-date check writes no applied marker");
         assert!(!archive_requested(&server, &rel.asset));
         assert!(!server.hits().iter().any(|h| h.ends_with(CHECKSUMS_NAME)));
         assert_eq!(std::fs::read(&bin).unwrap(), b"current");
@@ -2705,8 +2724,9 @@ mod tests {
         let events = Mutex::new(Vec::new());
         let on_event = |e: UpdateEvent| events.lock().unwrap().push(e);
         let work_root = tmp.path().join("work");
+        let marker = tmp.path().join("state").join("self-update-applied.json");
         let result =
-            perform_self_update_in(&config, "2.0.20", &target, false, &on_event, no_cancel(), &work_root).await;
+            perform_self_update_in(&config, "2.0.20", &target, false, &on_event, no_cancel(), &work_root, &marker).await;
         assert!(dir_is_empty(&work_root), "the work dir is removed after apply or refusal");
         let events = events.into_inner().unwrap();
         assert!(matches!(events.first(), Some(UpdateEvent::Check { update_available: true, .. })), "{events:?}");
@@ -2716,6 +2736,7 @@ mod tests {
             assert_eq!(err.kind, UpdateFailureKind::UnsupportedPath, "{err}");
             assert!(!archive_requested(&server, &rel.asset));
             assert_eq!(std::fs::read(&bin).unwrap(), b"old build");
+            assert!(!marker.exists(), "a refused update writes no applied marker");
             return;
         }
         let outcome = result.unwrap();
@@ -2724,6 +2745,11 @@ mod tests {
         };
         assert_eq!((from.as_str(), to.as_str()), ("2.0.20", VERSION));
         assert!(replaced.iter().any(|p| p.file_name() == bin.file_name()), "{replaced:?}");
+        // The swap is announced to running servers through the injected (temp) marker path only.
+        let written = crate::auto_update::read_applied_marker_at(&marker).expect("applied marker");
+        assert_eq!((written.from.as_str(), written.to.as_str()), ("2.0.20", VERSION));
+        assert!(written.applied_at_ms > 0);
+        assert_eq!(written.replaced, replaced.iter().map(|p| p.to_string_lossy().to_string()).collect::<Vec<_>>());
         assert_eq!(std::fs::read(&bin).unwrap(), new_bin);
         let kinds: Vec<&str> = events
             .iter()

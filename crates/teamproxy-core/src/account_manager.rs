@@ -79,6 +79,40 @@ fn hold_utilization(
     Some(n)
 }
 
+/// The `auth-revoked` self-heal candidate: an enabled agy account parked by the 401 evidence rule
+/// that still holds a refresh token to prove itself with.
+fn is_auth_revoked_agy(a: &LiveAccount) -> bool {
+    a.provider == PoolKind::Agy
+        && a.enabled
+        && a.status == AccountStatus::Error
+        && a.error_reason.as_deref() == Some("auth-revoked")
+        && a.refresh_token.as_deref().is_some_and(|t| !t.is_empty())
+}
+
+fn clear_agy_block(entry: &mut AgyGroupQuota) {
+    entry.blocked_until = None;
+    entry.blocked_reason = None;
+    entry.blocked_set_at = None;
+}
+
+/// The one self-heal rule for an agy group block (fresh reading and restored snapshot alike): the
+/// block lifts, whatever its reason, once a reading taken at or after it was set (`measured_at >=
+/// blocked_set_at`; a block without `blocked_set_at` predates the field and counts as older)
+/// measures some window and shows no live window at or above `floor`.
+fn heal_agy_group_block(entry: &mut AgyGroupQuota, floor: f64, measured_at: i64, now: i64) {
+    if entry.blocked_until.is_none() || entry.blocked_set_at.is_some_and(|s| measured_at < s) {
+        return;
+    }
+    let windows = [&entry.five_hour, &entry.weekly];
+    let measured = windows.iter().any(|w| w.utilization.is_some());
+    let live_near = windows.iter().any(|w| {
+        w.reset.is_none_or(|r| r > now) && w.utilization.is_some_and(|u| u >= floor)
+    });
+    if measured && !live_near {
+        clear_agy_block(entry);
+    }
+}
+
 /// Round utilization `0.0..=1.0` to an integer percentage `0..=100` consistent with
 /// `switch_threshold`: values strictly below `switch_threshold` never round up to the
 /// threshold percentage, and values at or above never round down below it.
@@ -914,43 +948,87 @@ impl AccountManager {
         count
     }
 
-    // ── v2.0.21 contract (group lead): signatures fixed, bodies owned by the account-manager lane ──
+    // ── Agy hardening: failure causes, per-group headroom, expired credentials, auth self-heal ──
 
     /// [`Self::usable_count`] for the group `model` maps to (Agy: `3p` vs `gemini`); other pools
     /// and `None` behave like `usable_count`.
     pub fn usable_count_for_model(&self, model: Option<&str>) -> usize {
-        let _ = model;
-        self.usable_count()
+        if self.pool_kind() != PoolKind::Agy {
+            return self.usable_count();
+        }
+        let mut st = self.lock_state();
+        let now = now_ms();
+        let ids: Vec<u64> = st.accounts.iter().map(|a| a.id).collect();
+        ids.into_iter()
+            .filter(|&id| st.is_usable_now_for(id, model, now))
+            .count()
     }
 
-    /// Why `acquire_account(exclude, .., model, ..)` just returned `None`.
+    /// Why `acquire_account(exclude, .., model, ..)` just returned `None`, judged on the live
+    /// state in this order:
+    /// - no enabled account → `NoEnabledAccounts`; every enabled one parked `Error` → `AllAuthError`;
+    /// - among the accounts outside `exclude` (all live ones when `exclude` covers them all):
+    ///   one can serve `model` and only lacks a slot (or drains a lapsed cooldown) → `AllCapped`;
+    /// - else one is held only by short blocks (`rate_limited_until`, capacity cooldown, model
+    ///   quarantine) → `ShortCooldown` with the soonest such account's lift time;
+    /// - else (every candidate held by a quota window / group block) → `QuotaExhausted`.
+    ///
+    /// The pool recovers with its soonest account, so one short-held account is enough for
+    /// `ShortCooldown` — never another account's multi-day reset.
     pub fn acquire_failure_reason(
         &self,
         exclude: Option<&HashSet<u64>>,
         model: Option<&str>,
     ) -> AcquireFailureReason {
-        let _ = (exclude, model);
-        AcquireFailureReason::QuotaExhausted
+        let mut st = self.lock_state();
+        let now = now_ms();
+        st.acquire_failure_reason(exclude, model, now)
     }
 
     /// True when the account's OAuth access token has expired (an expired credential must never
-    /// be dispatched after a failed pre-dispatch refresh).
+    /// be dispatched after a failed pre-dispatch refresh). Unknown expiry and API keys: false.
     pub fn credential_expired(&self, account_id: u64) -> bool {
-        let _ = account_id;
-        false
+        let st = self.lock_state();
+        st.account_by_id(account_id).is_some_and(|a| {
+            a.account_type == "oauth"
+                && normalize_expires_at(a.expires_at).is_some_and(|exp| exp <= now_ms())
+        })
     }
 
     /// Agy accounts parked `auth-revoked` that still hold a refresh token (low-frequency
     /// self-heal candidates for the warm-up controller).
     pub fn auth_revoked_agy_accounts(&self) -> Vec<AcquiredAccount> {
-        Vec::new()
+        let st = self.lock_state();
+        st.accounts
+            .iter()
+            .filter(|a| is_auth_revoked_agy(a))
+            .map(AcquiredAccount::from)
+            .collect()
     }
 
     /// Lift an `auth-revoked` park after fresh evidence (refresh + quota call succeeded).
     /// Returns whether the account was healed.
     pub fn heal_auth_revoked(&self, account_id: u64) -> bool {
-        let _ = account_id;
-        false
+        let mut st = self.lock_state();
+        let now = now_ms();
+        let Some(a) = st
+            .account_by_id_mut(account_id)
+            .filter(|a| is_auth_revoked_agy(a))
+        else {
+            return false;
+        };
+        a.status = AccountStatus::Active;
+        a.error_reason = None;
+        a.error_from_refresh = false;
+        a.error_from_usage_poll = false;
+        a.auth_suspect_at = None;
+        info!(
+            "[{}] Account \"{}\" healed from auth-revoked",
+            a.provider.display_title(),
+            a.name
+        );
+        st.drain_waiters(now);
+        true
     }
 
     pub fn add_account(&self, cfg: &AccountConfig) -> u64 {
@@ -1602,6 +1680,12 @@ impl AccountManager {
         st.account_by_id(account_id).and_then(|a| a.quota.agy_quota_at)
     }
 
+    /// True when any live window of `group` is at or above the release floor — a single weekly
+    /// reading in the band is enough. It describes the meter; it is not evidence that a
+    /// `MODEL_CAPACITY` 429 spent the quota. For a capacity / transient 429 use
+    /// [`Self::mark_capacity_cooldown`] and re-read with `exhausted_group: None`: a measured window
+    /// at or over the threshold then keeps the account out until its reset on its own, while an
+    /// in-band reading blocks nothing.
     pub fn agy_group_near_limit(&self, account_id: u64, group: &str) -> bool {
         let st = self.lock_state();
         let now = now_ms();
@@ -1657,16 +1741,39 @@ impl AccountManager {
         }
         entry.blocked_until = Some(windows[0].1);
         entry.blocked_reason = Some("near".to_string());
+        entry.blocked_set_at = Some(now);
         st.reprioritize_if_current_unusable(now);
         true
     }
 
     /// Fold an agy `retrieveUserQuotaSummary` into `quota.agyGroups` and mirror `gemini` into unified5h/7d.
+    /// The reading counts as fetched now; a caller that knows when its request went out uses
+    /// [`Self::update_agy_quota_at`] so a late pre-429 snapshot cannot lift a newer block.
     pub fn update_agy_quota(
         &self,
         account_id: u64,
         groups: AgyGroups,
         exhausted_group: Option<&str>,
+    ) -> bool {
+        self.update_agy_quota_at(account_id, groups, exhausted_group, now_ms())
+    }
+
+    /// [`Self::update_agy_quota`] for a reading whose request went out at `fetched_at` (ms).
+    ///
+    /// - A window that comes back without a fraction (missing bucket) keeps its held reading while
+    ///   that window is live, so an unmeasured poll never revives a spent account.
+    /// - A group block lifts, whatever its reason, when this reading was fetched at or after the
+    ///   block was set and shows headroom in every measured window ([`heal_agy_group_block`]).
+    /// - `exhausted_group` (the post-429 re-read) blocks that group only on measured evidence: until
+    ///   the latest reset among the windows at or over the threshold, else a `"near"` hold until the
+    ///   fullest in-band window's reset. Unmeasured windows and windows without a reset are no
+    ///   block evidence.
+    pub fn update_agy_quota_at(
+        &self,
+        account_id: u64,
+        groups: AgyGroups,
+        exhausted_group: Option<&str>,
+        fetched_at: i64,
     ) -> bool {
         let mut st = self.lock_state();
         let now = now_ms();
@@ -1676,90 +1783,75 @@ impl AccountManager {
             return false;
         };
         let prev = st.accounts[pos].quota.agy_groups.clone().unwrap_or_default();
+        let merge_window = |incoming: &AgyWindow, old: &AgyWindow| -> AgyWindow {
+            // No fraction this time, and the reset (if any) names the same live window: hold.
+            let same_live_window = old.reset.is_some_and(|or| {
+                or > now && incoming.reset.is_none_or(|ir| ir >= or)
+            });
+            if incoming.utilization.is_none() && old.utilization.is_some() && same_live_window {
+                return AgyWindow {
+                    utilization: old.utilization,
+                    reset: incoming.reset.or(old.reset),
+                };
+            }
+            AgyWindow {
+                utilization: hold_utilization(
+                    old.utilization,
+                    incoming.utilization,
+                    old.reset,
+                    incoming.reset,
+                    threshold,
+                    now,
+                ),
+                reset: incoming.reset,
+            }
+        };
         let merge_group = |incoming: &AgyGroupQuota, old: &AgyGroupQuota| -> AgyGroupQuota {
             let kept_block = old.blocked_until.filter(|&b| b > now);
-            AgyGroupQuota {
-                five_hour: AgyWindow {
-                    utilization: hold_utilization(
-                        old.five_hour.utilization,
-                        incoming.five_hour.utilization,
-                        old.five_hour.reset,
-                        incoming.five_hour.reset,
-                        threshold,
-                        now,
-                    ),
-                    reset: incoming.five_hour.reset,
-                },
-                weekly: AgyWindow {
-                    utilization: hold_utilization(
-                        old.weekly.utilization,
-                        incoming.weekly.utilization,
-                        old.weekly.reset,
-                        incoming.weekly.reset,
-                        threshold,
-                        now,
-                    ),
-                    reset: incoming.weekly.reset,
-                },
+            let mut g = AgyGroupQuota {
+                five_hour: merge_window(&incoming.five_hour, &old.five_hour),
+                weekly: merge_window(&incoming.weekly, &old.weekly),
                 blocked_until: kept_block,
-                blocked_reason: if kept_block.is_some()
-                    && old.blocked_reason.as_deref() == Some("near")
-                {
-                    Some("near".to_string())
-                } else {
-                    None
-                },
+                blocked_reason: kept_block.and(old.blocked_reason.clone()),
                 blocked_set_at: kept_block.and(old.blocked_set_at),
-            }
+            };
+            heal_agy_group_block(&mut g, floor, fetched_at, now);
+            g
         };
         let mut next = AgyGroups {
             gemini: merge_group(&groups.gemini, &prev.gemini),
             third_party: merge_group(&groups.third_party, &prev.third_party),
         };
-        if let Some(grp_name) = exhausted_group {
-            if let Some(entry) = next.get_mut(grp_name) {
-                let hard_reset = [&entry.five_hour, &entry.weekly]
+        if let Some(entry) = exhausted_group.and_then(|g| next.get_mut(g)) {
+            let live_reset = |w: &AgyWindow| w.reset.filter(|&r| r > now);
+            // Both windows must clear before the group serves again: the latest spent reset.
+            let hard_reset = [&entry.five_hour, &entry.weekly]
+                .into_iter()
+                .filter(|w| w.utilization.is_some_and(|u| u >= threshold))
+                .filter_map(live_reset)
+                .max();
+            if let Some(r) = hard_reset {
+                let prev = entry.blocked_until.unwrap_or(0);
+                entry.blocked_until = Some(prev.max(r));
+                entry.blocked_reason = None;
+                entry.blocked_set_at = Some(now);
+            } else {
+                let mut near_windows: Vec<(f64, i64)> = [&entry.five_hour, &entry.weekly]
                     .into_iter()
-                    .filter(|w| {
-                        w.reset.is_some_and(|r| r > now)
-                            && (w.utilization.is_none()
-                                || w.utilization.is_some_and(|u| u >= threshold))
+                    .filter_map(|w| {
+                        let u = w.utilization.filter(|v| v.is_finite() && *v >= floor)?;
+                        Some((u, live_reset(w)?))
                     })
-                    .filter_map(|w| w.reset)
-                    .max();
-                if let Some(r) = hard_reset {
+                    .collect();
+                near_windows.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                if let Some(&(_, r)) = near_windows.first() {
                     let prev = entry.blocked_until.unwrap_or(0);
+                    let prev_is_real = entry.blocked_reason.is_none() && prev >= r;
                     entry.blocked_until = Some(prev.max(r));
-                    entry.blocked_reason = None;
-                } else {
-                    let mut near_windows: Vec<(f64, i64)> = [&entry.five_hour, &entry.weekly]
-                        .into_iter()
-                        .filter_map(|w| {
-                            let u = w.utilization.filter(|v| v.is_finite() && *v >= floor)?;
-                            let r = w.reset.filter(|&r| r > now)?;
-                            Some((u, r))
-                        })
-                        .collect();
-                    near_windows.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-                    if let Some(&(_, r)) = near_windows.first() {
-                        let prev = entry.blocked_until.unwrap_or(0);
-                        let prev_is_real = entry.blocked_reason.is_none() && prev >= r;
-                        entry.blocked_until = Some(prev.max(r));
-                        if !prev_is_real {
-                            entry.blocked_reason = Some("near".to_string());
-                        }
+                    if !prev_is_real {
+                        entry.blocked_reason = Some("near".to_string());
                     }
-                }
-            }
-        }
-        for entry in [&mut next.gemini, &mut next.third_party] {
-            if entry.blocked_reason.as_deref() == Some("near") {
-                let still_near = [&entry.five_hour, &entry.weekly].iter().any(|w| {
-                    !w.reset.is_some_and(|r| r <= now) && w.utilization.is_some_and(|u| u >= floor)
-                });
-                if !still_near {
-                    entry.blocked_until = None;
-                    entry.blocked_reason = None;
+                    entry.blocked_set_at = Some(now);
                 }
             }
         }
@@ -1770,10 +1862,10 @@ impl AccountManager {
         q.unified7d_reset = next.gemini.weekly.reset;
         q.agy_groups = Some(next);
         q.agy_quota_at = Some(now);
+        q.updated_at = Some(now);
         st.reprioritize_if_current_unusable(now);
         true
     }
-
     pub fn block_agy_group(&self, account_id: u64, group: &str, duration_ms: i64) {
         let mut st = self.lock_state();
         let now = now_ms();
@@ -1797,34 +1889,39 @@ impl AccountManager {
                 entry.blocked_reason = None;
             }
             entry.blocked_until = Some(prev.max(until));
+            entry.blocked_set_at = Some(now);
         }
         st.reprioritize_if_current_unusable(now);
     }
 
+    /// Ms until some account can serve `model`'s agy group again: `0` while an account is
+    /// already servable (only waiting for a concurrency slot), else the soonest account's
+    /// [`ManagerState::account_free_at`] (every block on it: group block, spent windows,
+    /// `rate_limited_until`, capacity cooldown). `None` for no group or no known end.
     pub fn agy_recovery_ms(&self, model: Option<&str>) -> Option<i64> {
-        let group = agy_model_group(model)?;
-        let st = self.lock_state();
+        agy_model_group(model)?;
+        let mut st = self.lock_state();
         let now = now_ms();
-        let mut soonest = i64::MAX;
-        for a in &st.accounts {
-            if !a.enabled || a.status == AccountStatus::Error {
-                continue;
-            }
-            if let Some(entry) = a.quota.agy_groups.as_ref().and_then(|g| g.get(group)) {
-                let mut free_at = entry.blocked_until.unwrap_or(0);
-                for w in [&entry.five_hour, &entry.weekly] {
-                    if w.utilization.is_some_and(|u| u >= st.switch_threshold) {
-                        if let Some(r) = w.reset {
-                            free_at = free_at.max(r);
-                        }
-                    }
-                }
-                if free_at > now {
-                    soonest = soonest.min(free_at - now);
-                }
+        let ids: Vec<u64> = st
+            .accounts
+            .iter()
+            .filter(|a| a.enabled && a.status != AccountStatus::Error)
+            .map(|a| a.id)
+            .collect();
+        let mut soonest: Option<i64> = None;
+        for id in ids {
+            let ms = if st.is_available_by_id(id, model, now) {
+                Some(0)
+            } else {
+                st.account_by_id(id)
+                    .and_then(|a| st.account_free_at(a, model, now))
+                    .map(|t| t - now)
+            };
+            if let Some(ms) = ms {
+                soonest = Some(soonest.map_or(ms, |s| s.min(ms)));
             }
         }
-        (soonest < i64::MAX).then_some(soonest)
+        soonest
     }
 
     pub fn update_cursor_usage(&self, account_id: u64, usage: CursorUsage) -> bool {
@@ -2706,6 +2803,7 @@ impl AccountManager {
                         healed = true;
                     }
                     a.refresh_retry_at = None;
+                    a.refresh_unhelpful = false;
                     event = Some(TokenRefreshEvent {
                         account_id,
                         // The identity the stored config still has (the refresh may re-key it).
@@ -3202,6 +3300,7 @@ impl AccountManager {
     pub fn import_quota_snapshot(&self, snap: &QuotaSnapshot) {
         let mut st = self.lock_state();
         let now = now_ms();
+        let floor = st.switch_threshold - QUOTA_RELEASE_MARGIN;
         // The same identity rule as every other config ⇄ live match (disk sync, persistence):
         // uuid when both sides know one, otherwise the name. An exact uuid match is looked for
         // first, so a uuid-less account listed earlier under the same name cannot take it.
@@ -3236,10 +3335,19 @@ impl AccountManager {
             if let Some(u) = q.updated_at {
                 q.updated_at = Some(u.min(now));
             }
+            q.agy_quota_at = q.agy_quota_at.map(|t| t.min(now));
+            let agy_measured_at = q.agy_quota_at;
             if let Some(ref mut agy) = q.agy_groups {
                 for g in [&mut agy.gemini, &mut agy.third_party] {
+                    g.blocked_set_at = g.blocked_set_at.map(|s| s.min(now));
                     if let Some(b) = g.blocked_until {
                         g.blocked_until = Some(b.min(now + RESTORED_WAIT_CAP_MS));
+                    }
+                    if g.blocked_until.is_some_and(|b| b <= now) {
+                        clear_agy_block(g);
+                    }
+                    if let Some(at) = agy_measured_at {
+                        heal_agy_group_block(g, floor, at, now);
                     }
                 }
             }
@@ -3361,6 +3469,7 @@ impl AccountManager {
                 obj.insert("usage".to_string(), json!(a.usage));
                 obj.insert("inflight".to_string(), json!(a.inflight));
                 obj.insert("maxConcurrent".to_string(), json!(a.max_concurrent));
+                obj.insert("saturated".to_string(), json!(a.inflight >= a.max_concurrent));
                 obj.insert(
                     "rateLimitedUntil".to_string(),
                     json!(a.rate_limited_until.map(iso_from_ms)),
@@ -3929,6 +4038,9 @@ impl ManagerState {
         }
         if let Some(ref mut agy) = q.agy_groups {
             for grp in [&mut agy.gemini, &mut agy.third_party] {
+                if grp.blocked_until.is_some_and(|b| now >= b) {
+                    clear_agy_block(grp);
+                }
                 for w in [&mut grp.five_hour, &mut grp.weekly] {
                     if w.reset.is_some_and(|r| now >= r) {
                         w.utilization = None;
@@ -4048,6 +4160,12 @@ impl ManagerState {
     }
 
     fn is_usable_now_by_id(&mut self, id: u64, now: i64) -> bool {
+        self.is_usable_now_for(id, None, now)
+    }
+
+    /// [`Self::is_usable_now_by_id`] for `model`: an agy account is judged on that model's group
+    /// (`None` = the pool's `gemini` group) and only that model's capacity cooldown.
+    fn is_usable_now_for(&mut self, id: u64, model: Option<&str>, now: i64) -> bool {
         let Some(pos) = self.index_of_id(id) else {
             return false;
         };
@@ -4069,11 +4187,12 @@ impl ManagerState {
         if !a.enabled
             || a.status != AccountStatus::Active
             || throttled
-            || self.is_capacity_cooling_active(a, None, now)
+            || self.is_capacity_cooling_active(a, model, now)
         {
             return false;
         }
-        let agy_model = (a.provider == PoolKind::Agy).then_some("gemini");
+        let agy_model = (a.provider == PoolKind::Agy)
+            .then_some(model.filter(|m| !m.is_empty()).unwrap_or("gemini"));
         !self.is_near_quota_by_id(id, agy_model, now)
     }
 
@@ -4278,6 +4397,10 @@ impl ManagerState {
                 continue;
             }
             if self.is_capacity_cooling(a, model, now) {
+                continue;
+            }
+            // An agy account is held per group (block, spent window): still held = not revived.
+            if a.provider == PoolKind::Agy && self.account_free_at(a, model, now).is_some() {
                 continue;
             }
             if let Some(m) = model {
@@ -4604,6 +4727,59 @@ impl ManagerState {
         }
         self.accounts[idx].inflight += 1;
         Some(AcquiredAccount::from(&self.accounts[idx]))
+    }
+
+    /// See [`AccountManager::acquire_failure_reason`].
+    fn acquire_failure_reason(
+        &mut self,
+        exclude: Option<&HashSet<u64>>,
+        model: Option<&str>,
+        now: i64,
+    ) -> AcquireFailureReason {
+        let enabled: Vec<(u64, bool)> = self
+            .accounts
+            .iter()
+            .filter(|a| a.enabled)
+            .map(|a| (a.id, a.status == AccountStatus::Error))
+            .collect();
+        if enabled.is_empty() {
+            return AcquireFailureReason::NoEnabledAccounts;
+        }
+        let live: Vec<u64> = enabled.iter().filter(|e| !e.1).map(|e| e.0).collect();
+        if live.is_empty() {
+            return AcquireFailureReason::AllAuthError;
+        }
+        // The accounts this request may still use; when it has excluded every one of them the
+        // answer describes the pool as a whole.
+        let mut candidates: Vec<u64> = live
+            .iter()
+            .copied()
+            .filter(|id| !exclude.is_some_and(|e| e.contains(id)))
+            .collect();
+        if candidates.is_empty() {
+            candidates = live;
+        }
+        let mut short_ms: Option<i64> = None;
+        for &id in &candidates {
+            // Servable but no free slot (or a lapsed cooldown still draining in-flight requests).
+            if self.is_available_by_id(id, model, now) {
+                return AcquireFailureReason::AllCapped;
+            }
+            if self.is_near_quota_by_id(id, model, now) {
+                continue;
+            }
+            match self
+                .account_by_id(id)
+                .and_then(|a| self.account_free_at(a, model, now))
+            {
+                Some(t) => short_ms = Some(short_ms.map_or(t - now, |s| s.min(t - now))),
+                None => return AcquireFailureReason::AllCapped,
+            }
+        }
+        match short_ms {
+            Some(retry_ms) => AcquireFailureReason::ShortCooldown { retry_ms },
+            None => AcquireFailureReason::QuotaExhausted,
+        }
     }
 
     fn any_capped(&mut self, exclude: Option<&HashSet<u64>>, model: Option<&str>, now: i64) -> bool {
@@ -7331,5 +7507,444 @@ mod tests {
         let am = manager(PoolKind::Grok, vec![acct("grok", "a")]);
         let fut = am.ensure_token_fresh_if_matching(1, "tok-a");
         assert_send(&fut);
+    }
+
+    // ---- v2.0.21 agy 429 hardening (B-1 … B-6) ------------------------------------------
+
+    const HOUR: i64 = 3_600_000;
+    const DAY: i64 = 24 * HOUR;
+
+    fn agy_window(u: Option<f64>, r: Option<i64>) -> AgyWindow {
+        AgyWindow {
+            utilization: u,
+            reset: r,
+        }
+    }
+
+    /// `gemini` = (5h, weekly), `3p` all clear.
+    fn gemini_groups(five: AgyWindow, weekly: AgyWindow) -> AgyGroups {
+        AgyGroups {
+            gemini: AgyGroupQuota {
+                five_hour: five,
+                weekly,
+                ..Default::default()
+            },
+            third_party: AgyGroupQuota {
+                five_hour: agy_window(Some(0.1), Some(now_ms() + HOUR)),
+                weekly: agy_window(Some(0.1), Some(now_ms() + DAY)),
+                ..Default::default()
+            },
+        }
+    }
+
+    fn agy_gemini(am: &AccountManager, pos: usize) -> AgyGroupQuota {
+        am.state.lock().unwrap().accounts[pos]
+            .quota
+            .agy_groups
+            .clone()
+            .unwrap_or_default()
+            .gemini
+    }
+
+    fn agy_pool(n: usize) -> (AccountManager, Vec<u64>) {
+        let names: Vec<String> = (0..n).map(|i| format!("agy-{i}")).collect();
+        let am = manager(
+            PoolKind::Agy,
+            names.iter().map(|n| make_agy_account(n, None, None)).collect(),
+        );
+        let ids = ids_of(&am);
+        (am, ids)
+    }
+
+    #[test]
+    fn b1_failure_reason_tells_disabled_auth_capped_short_and_quota_apart() {
+        let model = Some("gemini-3-pro");
+        let (am, ids) = agy_pool(2);
+        let set = |f: &dyn Fn(&mut LiveAccount)| {
+            let mut st = am.state.lock().unwrap();
+            for a in st.accounts.iter_mut() {
+                f(a);
+            }
+        };
+        set(&|a| a.enabled = false);
+        assert_eq!(
+            am.acquire_failure_reason(None, model),
+            AcquireFailureReason::NoEnabledAccounts
+        );
+        set(&|a| {
+            a.enabled = true;
+            a.status = AccountStatus::Error;
+            a.error_reason = Some("auth-revoked".to_string());
+        });
+        assert_eq!(am.acquire_failure_reason(None, model), AcquireFailureReason::AllAuthError);
+        set(&|a| {
+            a.status = AccountStatus::Active;
+            a.error_reason = None;
+        });
+        // One account at its concurrency cap, the other quota-blocked for a week: capped wins.
+        am.block_agy_group(ids[1], "gemini", 7 * DAY);
+        {
+            let mut st = am.state.lock().unwrap();
+            let a = &mut st.accounts[0];
+            a.inflight = a.max_concurrent;
+        }
+        assert_eq!(am.acquire_failure_reason(None, model), AcquireFailureReason::AllCapped);
+        // The capped one now throttled for a few seconds: a short cooldown, not the week.
+        {
+            let mut st = am.state.lock().unwrap();
+            let a = &mut st.accounts[0];
+            a.inflight = 0;
+            a.status = AccountStatus::Throttled;
+            a.rate_limited_until = Some(now_ms() + 5_000);
+        }
+        match am.acquire_failure_reason(None, model) {
+            AcquireFailureReason::ShortCooldown { retry_ms } => {
+                assert!(retry_ms > 0 && retry_ms <= 5_000, "retry_ms={retry_ms}")
+            }
+            other => panic!("expected ShortCooldown, got {other:?}"),
+        }
+        // A capacity cooldown on the model is short too.
+        {
+            let mut st = am.state.lock().unwrap();
+            let a = &mut st.accounts[0];
+            a.status = AccountStatus::Active;
+            a.rate_limited_until = None;
+        }
+        am.mark_capacity_cooldown(ids[0], "gemini-3-pro", 8_000);
+        assert!(matches!(
+            am.acquire_failure_reason(None, model),
+            AcquireFailureReason::ShortCooldown { retry_ms } if retry_ms > 5_000 && retry_ms <= 8_000
+        ));
+        // Both quota-blocked: exhausted.
+        am.clear_capacity_cooldown(ids[0], "gemini-3-pro");
+        am.block_agy_group(ids[0], "gemini", 7 * DAY);
+        assert_eq!(am.acquire_failure_reason(None, model), AcquireFailureReason::QuotaExhausted);
+    }
+
+    #[test]
+    fn b1_agy_recovery_never_answers_another_accounts_week_while_one_is_saturated_or_cooling() {
+        let model = Some("gemini-3-pro");
+        let (am, ids) = agy_pool(2);
+        am.block_agy_group(ids[1], "gemini", 7 * DAY);
+        {
+            let mut st = am.state.lock().unwrap();
+            let a = &mut st.accounts[0];
+            a.inflight = a.max_concurrent;
+        }
+        assert_eq!(am.agy_recovery_ms(model), Some(0));
+        {
+            let mut st = am.state.lock().unwrap();
+            st.accounts[0].inflight = 0;
+        }
+        am.mark_capacity_cooldown(ids[0], "gemini-3-pro", 10_000);
+        let ms = am.agy_recovery_ms(model).unwrap();
+        assert!(ms > 0 && ms <= 10_000, "ms={ms}");
+        // rate_limited_until is honoured the same way (one rule with soonest_recovery_ms).
+        am.clear_capacity_cooldown(ids[0], "gemini-3-pro");
+        am.mark_rate_limited(ids[0], 3);
+        let ms = am.agy_recovery_ms(model).unwrap();
+        assert!(ms > 0 && ms <= 3_000, "ms={ms}");
+    }
+
+    #[test]
+    fn b1_status_reports_saturation_next_to_existing_fields() {
+        let (am, _ids) = agy_pool(1);
+        {
+            let mut st = am.state.lock().unwrap();
+            let a = &mut st.accounts[0];
+            a.inflight = a.max_concurrent;
+        }
+        let s = am.get_status(true);
+        let a = &s["accounts"][0];
+        assert_eq!(a["saturated"], true);
+        assert_eq!(a["inflight"], a["maxConcurrent"]);
+        assert!(a.get("usable").is_some() && a.get("status").is_some());
+        assert!(s.get("usableCount").is_some() && s.get("totalCount").is_some());
+    }
+
+    #[test]
+    fn b2_hard_block_lifts_on_a_later_reading_with_headroom() {
+        let (am, ids) = agy_pool(1);
+        let (r5, r7) = (now_ms() + HOUR, now_ms() + 6 * DAY);
+        am.update_agy_quota(
+            ids[0],
+            gemini_groups(agy_window(Some(0.995), Some(r5)), agy_window(Some(0.5), Some(r7))),
+            Some("gemini"),
+        );
+        let g = agy_gemini(&am, 0);
+        assert_eq!(g.blocked_until, Some(r5));
+        assert!(g.blocked_reason.is_none());
+        let set_at = g.blocked_set_at.expect("hard block records when it was set");
+        assert_eq!(am.usable_count(), 0);
+        // A new 5h window (earlier reset) measured after the block: headroom lifts the block.
+        am.update_agy_quota_at(
+            ids[0],
+            gemini_groups(agy_window(Some(0.2), Some(r5 - 60_000)), agy_window(Some(0.5), Some(r7))),
+            None,
+            set_at,
+        );
+        let g = agy_gemini(&am, 0);
+        assert!(g.blocked_until.is_none() && g.blocked_set_at.is_none());
+        assert_eq!(am.usable_count(), 1);
+    }
+
+    #[test]
+    fn b2_reading_fetched_before_the_block_never_lifts_it() {
+        let (am, ids) = agy_pool(1);
+        let (r5, r7) = (now_ms() + HOUR, now_ms() + DAY);
+        let healthy =
+            || gemini_groups(agy_window(Some(0.2), Some(r5)), agy_window(Some(0.2), Some(r7)));
+        am.update_agy_quota(ids[0], healthy(), None);
+        let before_block = now_ms() - 1;
+        am.block_agy_group(ids[0], "gemini", HOUR);
+        let set_at = agy_gemini(&am, 0).blocked_set_at.expect("block_agy_group records set_at");
+        assert!(set_at > before_block);
+        am.update_agy_quota_at(ids[0], healthy(), None, before_block);
+        assert!(agy_gemini(&am, 0).blocked_until.is_some_and(|b| b > now_ms()));
+        // Measured after the block: lifted.
+        am.update_agy_quota_at(ids[0], healthy(), None, set_at);
+        assert!(agy_gemini(&am, 0).blocked_until.is_none());
+        // block_agy_group_until_reset records it too.
+        am.update_agy_quota(
+            ids[0],
+            gemini_groups(agy_window(Some(0.985), Some(r5)), agy_window(Some(0.2), Some(r7))),
+            None,
+        );
+        assert!(am.block_agy_group_until_reset(ids[0], "gemini"));
+        assert!(agy_gemini(&am, 0).blocked_set_at.is_some());
+    }
+
+    #[test]
+    fn b2_agy_reading_refreshes_updated_at_so_quota_stale_works() {
+        let (am, ids) = agy_pool(1);
+        let (r5, r7) = (now_ms() + HOUR, now_ms() + DAY);
+        am.update_agy_quota(
+            ids[0],
+            gemini_groups(agy_window(Some(0.2), Some(r5)), agy_window(Some(0.2), Some(r7))),
+            None,
+        );
+        assert!(am.state.lock().unwrap().accounts[0].quota.updated_at.is_some());
+        assert_eq!(am.get_status(false)["accounts"][0]["quotaStale"], false);
+        {
+            let mut st = am.state.lock().unwrap();
+            let old = now_ms() - st.quota_stale_ms - 1;
+            st.accounts[0].quota.updated_at = Some(old);
+        }
+        assert_eq!(am.get_status(false)["accounts"][0]["quotaStale"], true);
+    }
+
+    #[test]
+    fn b2_import_clamps_agy_time_and_drops_expired_or_contradicted_blocks() {
+        let (am, _ids) = agy_pool(2);
+        let now = now_ms();
+        let (r5, r7) = (now + HOUR, now + DAY);
+        let mut expired = gemini_groups(agy_window(Some(0.99), Some(r5)), agy_window(None, None));
+        expired.gemini.blocked_until = Some(now - 1_000);
+        expired.gemini.blocked_reason = Some("near".to_string());
+        expired.gemini.blocked_set_at = Some(now - HOUR);
+        let mut contradicted =
+            gemini_groups(agy_window(Some(0.2), Some(r5)), agy_window(Some(0.3), Some(r7)));
+        contradicted.gemini.blocked_until = Some(now + 5 * DAY);
+        contradicted.gemini.blocked_set_at = Some(now - HOUR);
+        let snap = |name: &str, groups: AgyGroups| SavedAccountQuota {
+            account_uuid: Some(format!("uuid-{name}")),
+            name: name.to_string(),
+            quota: QuotaState {
+                agy_groups: Some(groups),
+                agy_quota_at: Some(now + DAY),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        am.import_quota_snapshot(&QuotaSnapshot {
+            accounts: vec![snap("agy-0", expired), snap("agy-1", contradicted)],
+            ..Default::default()
+        });
+        let st = am.state.lock().unwrap();
+        for a in &st.accounts {
+            assert!(a.quota.agy_quota_at.is_some_and(|t| t <= now_ms()));
+            let g = &a.quota.agy_groups.as_ref().unwrap().gemini;
+            assert!(g.blocked_until.is_none(), "{}: {g:?}", a.name);
+            assert!(g.blocked_reason.is_none() && g.blocked_set_at.is_none());
+        }
+    }
+
+    #[test]
+    fn b3_unmeasured_window_is_never_promoted_to_a_week_long_block() {
+        let (am, ids) = agy_pool(1);
+        let (r5, r7) = (now_ms() + HOUR, now_ms() + 6 * DAY);
+        am.update_agy_quota(
+            ids[0],
+            gemini_groups(agy_window(Some(0.3), Some(r5)), agy_window(None, Some(r7))),
+            Some("gemini"),
+        );
+        let g = agy_gemini(&am, 0);
+        assert!(g.blocked_until.is_none(), "{g:?}");
+        assert_eq!(am.usable_count(), 1);
+    }
+
+    #[test]
+    fn b3_hard_block_waits_for_the_latest_over_threshold_window_only() {
+        let (am, ids) = agy_pool(2);
+        let (r5, r7) = (now_ms() + HOUR, now_ms() + 6 * DAY);
+        am.update_agy_quota(
+            ids[0],
+            gemini_groups(agy_window(Some(0.995), Some(r5)), agy_window(Some(1.0), Some(r7))),
+            Some("gemini"),
+        );
+        assert_eq!(agy_gemini(&am, 0).blocked_until, Some(r7));
+        am.update_agy_quota(
+            ids[1],
+            gemini_groups(agy_window(Some(1.0), Some(r5)), agy_window(Some(0.6), Some(r7))),
+            Some("gemini"),
+        );
+        assert_eq!(agy_gemini(&am, 1).blocked_until, Some(r5));
+        // An over-threshold window with no reset is never the block's end (no endless block).
+        let (am, ids) = agy_pool(1);
+        am.update_agy_quota(
+            ids[0],
+            gemini_groups(agy_window(Some(1.0), None), agy_window(Some(0.6), Some(r7))),
+            Some("gemini"),
+        );
+        assert!(agy_gemini(&am, 0).blocked_until.is_none());
+    }
+
+    #[test]
+    fn b3_periodic_poll_without_a_reading_keeps_the_held_utilization() {
+        let (am, ids) = agy_pool(1);
+        let (r5, r7) = (now_ms() + HOUR, now_ms() + DAY);
+        am.update_agy_quota(
+            ids[0],
+            gemini_groups(agy_window(Some(0.995), Some(r5)), agy_window(Some(0.4), Some(r7))),
+            None,
+        );
+        assert_eq!(am.usable_count(), 0);
+        // The 5h bucket comes back without a fraction (same window, or no bucket at all).
+        am.update_agy_quota(
+            ids[0],
+            gemini_groups(agy_window(None, Some(r5)), agy_window(Some(0.4), Some(r7))),
+            None,
+        );
+        assert_eq!(agy_gemini(&am, 0).five_hour.utilization, Some(0.995));
+        am.update_agy_quota(
+            ids[0],
+            gemini_groups(agy_window(None, None), agy_window(Some(0.4), Some(r7))),
+            None,
+        );
+        let g = agy_gemini(&am, 0);
+        assert_eq!((g.five_hour.utilization, g.five_hour.reset), (Some(0.995), Some(r5)));
+        assert_eq!(am.usable_count(), 0);
+    }
+
+    #[test]
+    fn b3_lapsed_block_clears_its_reason_and_set_at_on_sweep() {
+        let (am, ids) = agy_pool(1);
+        am.block_agy_group(ids[0], "gemini", HOUR);
+        {
+            let mut st = am.state.lock().unwrap();
+            let g = &mut st.accounts[0].quota.agy_groups.as_mut().unwrap().gemini;
+            g.blocked_until = Some(now_ms() - 1);
+            g.blocked_reason = Some("near".to_string());
+        }
+        am.sweep_expired();
+        let g = agy_gemini(&am, 0);
+        assert!(g.blocked_until.is_none() && g.blocked_reason.is_none());
+        assert!(g.blocked_set_at.is_none());
+    }
+
+    #[test]
+    fn b5_usable_count_for_model_counts_the_requested_group() {
+        let (am, ids) = agy_pool(2);
+        let (r5, r7) = (now_ms() + HOUR, now_ms() + DAY);
+        for &id in &ids {
+            am.update_agy_quota(
+                id,
+                gemini_groups(agy_window(Some(1.0), Some(r5)), agy_window(Some(0.4), Some(r7))),
+                None,
+            );
+        }
+        assert_eq!(am.usable_count(), 0);
+        assert_eq!(am.usable_count_for_model(Some("claude-sonnet-4-5")), 2);
+        assert_eq!(am.usable_count_for_model(Some("gemini-3-pro")), 0);
+        assert_eq!(am.usable_count_for_model(None), 0);
+        let other = manager(PoolKind::Anthropic, vec![acct("anthropic", "a")]);
+        assert_eq!(other.usable_count_for_model(Some("claude-sonnet-4-5")), other.usable_count());
+    }
+
+    #[test]
+    fn b6_credential_expired_reads_the_oauth_expiry() {
+        let mut live = acct("agy", "live");
+        live.expires_at = Some(now_ms() + HOUR);
+        let mut dead = acct("agy", "dead");
+        dead.expires_at = Some(now_ms() - 1_000);
+        let mut secs = acct("agy", "secs");
+        secs.expires_at = Some(now_ms() / 1000 - 10);
+        let mut unknown = acct("agy", "unknown");
+        unknown.expires_at = None;
+        let am = manager(PoolKind::Agy, vec![live, dead, secs, unknown]);
+        let ids = ids_of(&am);
+        assert!(!am.credential_expired(ids[0]));
+        assert!(am.credential_expired(ids[1]));
+        assert!(am.credential_expired(ids[2]));
+        assert!(!am.credential_expired(ids[3]));
+        assert!(!am.credential_expired(9_999));
+    }
+
+    #[test]
+    fn b6_auth_revoked_agy_accounts_are_listed_and_healed() {
+        let mut no_rt = make_agy_account("no-rt", None, None);
+        no_rt.refresh_token = None;
+        let am = manager(
+            PoolKind::Agy,
+            vec![
+                make_agy_account("revoked", None, None),
+                make_agy_account("refresh-failed", None, None),
+                no_rt,
+                make_agy_account("disabled", Some(false), None),
+            ],
+        );
+        let ids = ids_of(&am);
+        for &id in &ids {
+            am.mark_authentication_error(id, "auth-revoked");
+        }
+        am.mark_authentication_error(ids[1], "refresh-failed");
+        {
+            let mut st = am.state.lock().unwrap();
+            st.accounts[0].auth_suspect_at = Some(now_ms());
+        }
+        let listed: Vec<u64> = am.auth_revoked_agy_accounts().iter().map(|a| a.id).collect();
+        assert_eq!(listed, vec![ids[0]]);
+        assert!(!am.heal_auth_revoked(ids[1]));
+        assert!(am.heal_auth_revoked(ids[0]));
+        assert!(!am.heal_auth_revoked(ids[0]));
+        let st = am.state.lock().unwrap();
+        let a = &st.accounts[0];
+        assert_eq!(a.status, AccountStatus::Active);
+        assert!(a.error_reason.is_none() && a.auth_suspect_at.is_none() && !a.error_from_refresh);
+    }
+
+    #[tokio::test]
+    async fn b6_refresh_success_clears_refresh_unhelpful() {
+        let (url, _hits, server) = spawn_token_server(rotating_handler()).await;
+        let am = grok_manager(
+            Some(&url),
+            vec![make_grok_account("grok-1", "at-1", "rt-1", now_ms() - 1000)],
+        );
+        let id = am.list_all_accounts()[0].id;
+        am.mark_refresh_unhelpful(id);
+        assert!(am.ensure_token_fresh(id, false).await.unwrap().is_some());
+        assert!(!am.is_refresh_unhelpful(id));
+        server.abort();
+    }
+
+    #[test]
+    fn b6_recover_soonest_never_revives_an_agy_account_its_group_block_still_holds() {
+        let (am, ids) = agy_pool(1);
+        am.block_agy_group(ids[0], "gemini", HOUR);
+        {
+            let mut st = am.state.lock().unwrap();
+            st.accounts[0].quota.resets_at = Some(iso_from_ms(now_ms() - 1_000));
+        }
+        assert!(am.get_active_account(None, Some("gemini-3-pro")).is_none());
     }
 }

@@ -319,6 +319,11 @@ pub fn is_process_alive(pid: u32) -> bool {
     }
 }
 
+/// Stable Windows file ids need an unstable std API; length + mtime fingerprint the file instead.
+pub fn file_dev_ino(_meta: &fs::Metadata) -> Option<(u64, u64)> {
+    None
+}
+
 pub fn process_start_token(pid: u32) -> Option<String> {
     if pid == 0 {
         return None;

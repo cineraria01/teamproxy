@@ -16,6 +16,10 @@ use teamproxy_core::app_json::{
     account_views, format_login_auth_url, format_login_done_err, format_login_done_ok,
     format_login_waiting,
 };
+use teamproxy_core::auto_update::{
+    auto_update_disabled_by_env, auto_update_prefs_path, load_auto_update_enabled_at, set_auto_update_enabled_at,
+    DISABLE_AUTO_UPDATE_ENV,
+};
 use teamproxy_core::byok::{
     clear_shared_byok_basic_auth, disable_byok, enable_byok, ensure_shared_byok_config,
     format_byok_base_url, get_shared_byok_path, normalize_byok_config_with_shared,
@@ -83,7 +87,12 @@ use teamproxy_server::lifecycle::{
 };
 use teamproxy_server::remote::{
     apply_account_action_to_config, new_remote_token, normalize_client_url, parse_priority,
-    remote_call, start_remote_relay, start_remote_relay_on_port, tied_with, valid_remote_token,
+    remote_call, start_remote_relay, start_remote_relay_tracked, tied_with, valid_remote_token,
+    RelayTimeouts,
+};
+use teamproxy_server::lifecycle::port_accepts_tcp;
+use teamproxy_server::upgrade_watcher::{
+    watcher_for_this_process, BinaryUpgradeWatcher, HandOver, UpgradeHost, UPGRADE_DRAIN_TIMEOUT,
 };
 use teamproxy_server::{start_proxy_server, TEAMPROXY_VERSION};
 
@@ -489,6 +498,7 @@ BYOK & 원격:
   self-update [--check] [--force] [--json]
       TeamProxy 자체 업데이트: 최신 릴리스 Ed25519 서명·SHA-256 검증 후 원자적 교체
       --check 확인만 · --force 같은 버전 재설치 · 요청 없는 실행 중 서버는 새 버전으로 재시작
+  self-update --auto on|off|status [--json]       자동 업데이트 켜기·끄기·조회 (GUI와 같은 설정)
 
 외부 AI CLI (claude · codex · agy · grok · cursor-agent):
   cli status [--json]                             설치 여부·버전·경로·공식 설치 주소 (풀 별칭이면 그 풀만)
@@ -741,12 +751,18 @@ async fn cmd_server(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
     // In remote client mode, bind a local streaming relay on `127.0.0.1:{port}` that forwards
     // requests (including `/teamproxy/*`, `/v1/*`, `/byok/v1/*`) to the remote pool server so
     // both remote pooling and local port access work seamlessly together.
+    // A binary swapped by a self-update is picked up once this server is idle (graceful
+    // drain-and-restart); headless servers also run the machine-wide update check themselves.
+    let launch_exe = canonical_current_exe().ok();
+    let auto_update = teamproxy_server::auto_update_task::spawn_headless_auto_update(pool);
+
     if let Some(ref remote_client) = cfg.client {
         let port = cfg.effective_port();
-        let (bound_port, shut_tx) = start_remote_relay_on_port(
+        let (bound_port, shut_tx, open_connections) = start_remote_relay_tracked(
             port,
             remote_client.url.clone(),
             remote_client.token.clone(),
+            RelayTimeouts::default(),
         )
         .await?;
         let pid = std::process::id();
@@ -767,17 +783,31 @@ async fn cmd_server(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
             pool.display_title(),
             remote_client.url
         );
-        let mut watcher = teamproxy_platform::SignalWatcher::new();
-        loop {
-            if matches!(watcher.next().await, teamproxy_platform::ProcessSignal::Shutdown) {
-                break;
-            }
-        }
+        let (mut upgrade, plan) = upgrade_watcher_parts(pool, launch_exe.clone());
+        let upgraded = tokio::select! {
+            _ = async {
+                let mut watcher = teamproxy_platform::SignalWatcher::new();
+                while !matches!(watcher.next().await, teamproxy_platform::ProcessSignal::Shutdown) {}
+            } => None,
+            v = wait_upgrade(upgrade.as_mut(), &*open_connections) => Some(v),
+        };
         let _ = shut_tx.send(true);
         clear_server_state(config_path);
-        return Ok(0);
+        if let Some(task) = auto_update {
+            task.abort();
+        }
+        let (Some(version), Some(plan), Some(exe)) = (upgraded, plan, launch_exe) else {
+            return Ok(0);
+        };
+        // The accept loop stops asynchronously; the new server must find the port free.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while port_accepts_tcp(bound_port).await && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        return hand_over_after_upgrade(pool, config_path, &cfg, &overrides, exe, plan, &version).await;
     }
 
+    let daemon_cfg = cfg.clone();
     let handle = start_proxy_server(cfg, Some(config_path.to_path_buf()), true).await?;
     println!(
         "[{}] 프록시 서버가 시작되었습니다: http://{}:{}",
@@ -786,10 +816,74 @@ async fn cmd_server(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
         handle.port
     );
 
-    // Wait for Ctrl-C / SIGTERM; SIGHUP reloads the whole config (accounts, remote, byok, proxy key).
-    wait_for_shutdown_signal(&handle).await;
+    // Wait for Ctrl-C / SIGTERM (SIGHUP reloads the whole config: accounts, remote, byok, proxy
+    // key) or for an installed upgrade with no request in flight.
+    let (mut upgrade, plan) = upgrade_watcher_parts(pool, launch_exe.clone());
+    let upgraded = tokio::select! {
+        _ = wait_for_shutdown_signal(&handle) => None,
+        v = wait_upgrade(upgrade.as_mut(), &handle) => Some(v),
+    };
+    if let Some(task) = auto_update {
+        task.abort();
+    }
     println!("[{}] 요청 드레인 후 서버를 종료합니다...", pool.display_title());
-    handle.shutdown(Duration::from_secs(10)).await;
+    let drain = if upgraded.is_some() { UPGRADE_DRAIN_TIMEOUT } else { Duration::from_secs(10) };
+    handle.shutdown(drain).await;
+    match (upgraded, plan, launch_exe) {
+        (Some(version), Some(plan), Some(exe)) => {
+            hand_over_after_upgrade(pool, config_path, &daemon_cfg, &overrides, exe, plan, &version).await
+        }
+        _ => Ok(0),
+    }
+}
+
+/// The binary upgrade watcher for this server process (none when its binary is unknown) and
+/// the hand-over it may take (`None` = it only shows `pendingUpgrade`).
+fn upgrade_watcher_parts(
+    pool: PoolKind,
+    launch_exe: Option<PathBuf>,
+) -> (Option<BinaryUpgradeWatcher>, Option<HandOver>) {
+    match launch_exe {
+        Some(exe) => {
+            let (watcher, plan) = watcher_for_this_process(pool, exe);
+            (Some(watcher), plan)
+        }
+        None => (None, None),
+    }
+}
+
+/// [`BinaryUpgradeWatcher::wait_until_idle_upgrade`], or never without a watcher.
+async fn wait_upgrade(watcher: Option<&mut BinaryUpgradeWatcher>, host: &dyn UpgradeHost) -> String {
+    match watcher {
+        Some(w) => w.wait_until_idle_upgrade(host).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// After an upgrade drain: exit for the supervisor, or start the same daemon from the new binary.
+async fn hand_over_after_upgrade(
+    pool: PoolKind,
+    config_path: &Path,
+    cfg: &TeamProxyConfig,
+    overrides: &ServerOverrides,
+    launch_exe: PathBuf,
+    plan: HandOver,
+    version: &str,
+) -> Result<i32> {
+    match plan {
+        HandOver::ExitForSupervisor => {
+            println!("[{}] 새 판 {version}으로 전환합니다 — 감독자가 새 실행 파일로 다시 띄웁니다.", pool.display_title());
+        }
+        HandOver::RespawnDaemon => {
+            let out = start_daemon_server_from(pool, config_path, cfg, overrides, launch_exe).await?;
+            println!(
+                "[{}] 새 판 {version} 백그라운드 서버로 전환했습니다 (포트 {}{}).",
+                pool.display_title(),
+                out.port,
+                format_opt_pid(out.pid)
+            );
+        }
+    }
     Ok(0)
 }
 
@@ -834,7 +928,19 @@ async fn start_daemon_server(
     cfg: &TeamProxyConfig,
     overrides: &ServerOverrides,
 ) -> Result<DaemonOutcome> {
-    let launch = overrides.launch(canonical_current_exe()?);
+    start_daemon_server_from(pool, config_path, cfg, overrides, canonical_current_exe()?).await
+}
+
+/// [`start_daemon_server`] running `cli_bin` (an upgrade hand-over passes the swapped binary:
+/// on Linux this process's own exe path no longer resolves once it was replaced).
+async fn start_daemon_server_from(
+    pool: PoolKind,
+    config_path: &Path,
+    cfg: &TeamProxyConfig,
+    overrides: &ServerOverrides,
+    cli_bin: PathBuf,
+) -> Result<DaemonOutcome> {
+    let launch = overrides.launch(cli_bin);
     let has_override = launch.has_override();
     let wanted = cfg.effective_port();
     let port = local_server_port(config_path, cfg).await;
@@ -5220,8 +5326,83 @@ fn print_self_update_help() {
          \n\
            --check   확인만 (current·latest·updateAvailable·asset·supported·reason)\n\
            --force   최신 버전과 같아도 다시 설치 (옛 버전으로는 내리지 않음)\n\
-           --json    --check는 JSON 한 줄, 업데이트는 NDJSON 이벤트(check·download·verify·apply·done)"
+           --json    --check는 JSON 한 줄, 업데이트는 NDJSON 이벤트(check·download·verify·apply·done)\n\
+         \n\
+         사용법: teamproxy self-update --auto on|off|status [--json]\n\
+         \n\
+         자동 업데이트 설정(GUI의 '자동 업데이트'와 같은 값)을 켜거나 끄거나 조회합니다.\n\
+         켜져 있으면 실행 중인 풀 서버가 6시간마다(머신당 한 서버만) 새 릴리스를 확인해\n\
+         설치합니다. 끄기는 실행 중인 서버에도 다음 확인부터, 켜기는 서버를 다시 시작하면\n\
+         적용됩니다. {DISABLE_AUTO_UPDATE_ENV}=1이면 설정과 관계없이 실행하지 않습니다.\n\
+           --json    {{\"autoUpdate\":bool,\"disabledByEnv\":bool,\"path\":\"…\"}}"
     );
+}
+
+/// `self-update --auto on|off|status` against the preferences file at `path`:
+/// `{"autoUpdate","disabledByEnv","path"}` (`mode` was validated by the caller).
+pub fn self_update_auto_at(path: &Path, mode: &str, disabled_by_env: bool) -> Result<Value> {
+    let enabled = match mode {
+        "on" => set_auto_update_enabled_at(path, true)?,
+        "off" => set_auto_update_enabled_at(path, false)?,
+        _ => load_auto_update_enabled_at(path),
+    };
+    Ok(json!({ "autoUpdate": enabled, "disabledByEnv": disabled_by_env, "path": path.display().to_string() }))
+}
+
+/// Korean lines for [`self_update_auto_at`]'s result.
+pub fn self_update_auto_lines(v: &Value, mode: &str) -> Vec<String> {
+    let on = v["autoUpdate"].as_bool().unwrap_or(true);
+    let mut out = vec![format!("자동 업데이트: {}", if on { "켜짐" } else { "꺼짐" })];
+    match mode {
+        "on" => out.push("실행 중인 풀 서버는 다시 시작하면 자동 업데이트 확인을 시작합니다.".to_string()),
+        "off" => out.push("실행 중인 풀 서버도 다음 확인부터 자동 업데이트를 건너뜁니다.".to_string()),
+        _ => {}
+    }
+    if v["disabledByEnv"].as_bool() == Some(true) {
+        out.push(format!(
+            "단, {DISABLE_AUTO_UPDATE_ENV} 환경변수가 설정되어 있어 이 환경에서는 자동 업데이트가 실행되지 않습니다."
+        ));
+    }
+    out.push(format!("설정 파일: {}", v["path"].as_str().unwrap_or_default()));
+    out
+}
+
+/// `teamproxy self-update --auto on|off|status [--json]`.
+fn cmd_self_update_auto(own: &[String], as_json: bool) -> i32 {
+    const USAGE: &str = "사용법: teamproxy self-update --auto on|off|status [--json]";
+    let mode = flag_value(own, "--auto").unwrap_or_default();
+    let mode_ok = matches!(mode.as_str(), "on" | "off" | "status");
+    let stray = own.iter().enumerate().find(|(i, a)| {
+        let is_auto_value = *i > 0 && own[i - 1] == "--auto";
+        !(a.as_str() == "--json" || a.as_str() == "--auto" || a.starts_with("--auto=") || is_auto_value)
+    });
+    if !mode_ok || stray.is_some() {
+        let msg = match stray.map(|(_, a)| a.as_str()) {
+            None if mode.is_empty() => format!("self-update --auto 뒤에 on|off|status가 필요합니다\n{USAGE}"),
+            what => format!("self-update --auto에 알 수 없는 값입니다: {}\n{USAGE}", what.unwrap_or(&mode)),
+        };
+        return usage_failure(as_json, "usage", &msg);
+    }
+    match self_update_auto_at(&auto_update_prefs_path(), &mode, auto_update_disabled_by_env()) {
+        Ok(v) if as_json => {
+            println!("{v}");
+            0
+        }
+        Ok(v) => {
+            for line in self_update_auto_lines(&v, &mode) {
+                println!("{line}");
+            }
+            0
+        }
+        Err(e) => {
+            let msg = format!("자동 업데이트 설정을 저장하지 못했습니다: {e}");
+            if as_json {
+                return emit_json_err("auto_update_write", &msg);
+            }
+            eprint_redacted(&msg);
+            1
+        }
+    }
 }
 
 /// `teamproxy self-update [--check] [--force] [--json]`.
@@ -5232,6 +5413,9 @@ async fn cmd_self_update(args: &[String]) -> i32 {
         return 0;
     }
     let as_json = has_flag_before_double_dash(args, "--json");
+    if own.iter().any(|a| a == "--auto" || a.starts_with("--auto=")) {
+        return cmd_self_update_auto(own, as_json);
+    }
     if let Some(bad) = args.iter().find(|a| !matches!(a.as_str(), "--check" | "--force" | "--json")) {
         return usage_failure(
             as_json,
@@ -5808,6 +5992,25 @@ mod tests {
     }
 
     #[test]
+    fn remote_status_json_keeps_saturation_and_usable_counts() {
+        let mut agy = json!({ "accounts": [
+            { "name": "a", "enabled": true, "active": true, "usable": true, "state": "busy",
+              "inflight": 1, "maxConcurrent": 1, "saturated": true },
+            { "name": "b", "enabled": true, "usable": false, "state": "limit",
+              "inflight": 0, "maxConcurrent": 1, "saturated": false }
+        ] });
+        enrich_remote_status_json(PoolKind::Agy, &mut agy);
+        let a = &agy["accounts"][0];
+        assert_eq!((a["saturated"].clone(), a["inflight"].clone(), a["maxConcurrent"].clone()), (json!(true), json!(1), json!(1)));
+        assert_eq!(a["state"], "busy");
+        assert_eq!(agy["accounts"][1]["saturated"], false);
+        // Saturation never changes the existing counts consumers (probePool) read.
+        assert_eq!(agy["usableCount"], 1);
+        assert_eq!(agy["totalCount"], 2);
+        assert_eq!(agy["currentAccount"], "a");
+    }
+
+    #[test]
     fn codex_login_child_drops_every_teamclaude_variable() {
         use std::ffi::OsString;
         let names = ["TEAMCLAUDE_CONFIG", "PATH", "TEAMCLAUDE_PROVIDER", "TEAMCLAUDE_HUD", "HOME", "XTEAMCLAUDE_X"]
@@ -5993,6 +6196,35 @@ mod tests {
                 via_fallback: false,
             },
         }
+    }
+
+    #[test]
+    fn self_update_auto_on_off_status_share_the_gui_preferences_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("teamproxy-gui.json");
+        std::fs::write(&path, r#"{"alwaysOn":true,"heldUpdateVersion":"2.0.30","futureField":1}"#).unwrap();
+
+        let v = self_update_auto_at(&path, "status", false).unwrap();
+        assert_eq!(v, json!({"autoUpdate": true, "disabledByEnv": false, "path": path.display().to_string()}));
+        let v = self_update_auto_at(&path, "off", true).unwrap();
+        assert_eq!((v["autoUpdate"].as_bool(), v["disabledByEnv"].as_bool()), (Some(false), Some(true)));
+        assert_eq!(self_update_auto_at(&path, "status", false).unwrap()["autoUpdate"], json!(false));
+        let stored: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            stored,
+            json!({"alwaysOn":true,"heldUpdateVersion":"2.0.30","futureField":1,"autoUpdate":false}),
+            "only autoUpdate changes"
+        );
+
+        let lines = self_update_auto_lines(&v, "off");
+        assert_eq!(lines[0], "자동 업데이트: 꺼짐");
+        assert!(lines.iter().any(|l| l.contains("다음 확인부터")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains(DISABLE_AUTO_UPDATE_ENV)), "{lines:?}");
+        assert_eq!(lines.last().unwrap(), &format!("설정 파일: {}", path.display()));
+        let on = self_update_auto_at(&path, "on", false).unwrap();
+        let lines = self_update_auto_lines(&on, "on");
+        assert_eq!(lines[0], "자동 업데이트: 켜짐");
+        assert!(!lines.iter().any(|l| l.contains(DISABLE_AUTO_UPDATE_ENV)), "{lines:?}");
     }
 
     #[test]

@@ -40,7 +40,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use teamproxy_core::account_manager::{
-    AccountManager, AccountMetaChange, AccountMetaEvent, AgyOAuthClientPair,
+    AccountManager, AccountMetaChange, AccountMetaEvent, AcquireFailureReason, AgyOAuthClientPair,
     ResetCreditEligibility, ResetCreditRedeemResult, TokenRefreshEvent,
     ANTHROPIC_MODEL_NOT_FOUND_TTL_MS, CODEX_MODEL_UNSUPPORTED_TTL_MS,
 };
@@ -93,6 +93,18 @@ use teamproxy_core::providers::cursor::{
 
 /// A first Connect envelope larger than this is not inspected (passed on as data).
 const CONNECT_FIRST_FRAME_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+/// Retry hint (s) for a TeamAgy pool answer that clears within seconds on its own — every
+/// account at its concurrency limit, or a token refresh that just failed — so a client never
+/// sleeps through another account's 7-day reset for it.
+const AGY_SHORT_RETRY_SECS: u64 = 5;
+/// Per-account, per-model cooldown after an Agy capacity / transient refusal (`MODEL_CAPACITY*`,
+/// `RATE_LIMIT_EXCEEDED`, pre-response 503 or connect failure) that names no retry delay: long
+/// enough for selection and session affinity to move to a healthy account, short enough never
+/// to look like a quota block.
+const AGY_CAPACITY_COOLDOWN_MS: i64 = 10_000;
+/// Upper bound of any Agy block / cooldown taken from an upstream delay (one weekly window).
+const AGY_BLOCK_MAX_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 use teamproxy_core::providers::grok::{
     grok_affinity_key, grok_exhausted_body, is_grok_inference_path, rewrite_grok_identity_headers,
     GROK_DEFAULT_CLIENT_VERSION, GROK_EXHAUSTED_FALLBACK_MS,
@@ -380,6 +392,8 @@ struct ServerShared {
     /// The listener is bound to a loopback address (`proxy.host` 127.0.0.1 / ::1 / localhost):
     /// every caller is local, so the loopback `Host` fence applies to all of them.
     bind_is_loopback: bool,
+    /// Newer version a swapped binary is waiting with (`BinaryUpgradeWatcher`), for `/teamproxy/status`.
+    pending_upgrade: Mutex<Option<String>>,
 }
 
 struct RemoteCache {
@@ -836,6 +850,11 @@ impl ProxyHandle {
         self.active_requests.load(Ordering::Relaxed)
     }
 
+    /// Show (or clear) the version a swapped binary is waiting with as `pendingUpgrade`.
+    pub fn set_pending_upgrade(&self, version: Option<String>) {
+        *self.shared.pending_upgrade.lock().unwrap() = version;
+    }
+
     pub fn base_url(&self) -> String {
         format!("http://127.0.0.1:{}", self.port)
     }
@@ -1133,6 +1152,7 @@ pub async fn start_proxy_server(
         remote_failures: AtomicU32::new(0),
         cursor_lane,
         bind_is_loopback: bind_ip.is_loopback(),
+        pending_upgrade: Mutex::new(None),
     });
 
     let (shut_tx, shut_rx) = watch::channel(false);
@@ -1469,7 +1489,6 @@ async fn handle_http_request(
         None
     };
 
-    let mut byok_guard: Option<ByokInflightGuard> = None;
     if let Some(ref canonical_path) = byok_match {
         // Local OPTIONS preflight answered directly (never relayed upstream).
         if method == Method::OPTIONS {
@@ -1532,23 +1551,8 @@ async fn handle_http_request(
                 );
             }
         }
-        // BYOK admission gate: yield when pool headroom is thin or BYOK concurrency is full.
-        // The in-flight slot is reserved atomically here (CAS) and held by a guard from now on.
-        let usable = shared.account_manager.usable_count();
-        if let Err(adm) = shared.byok_stats.try_reserve(usable, &byok_cfg) {
-            shared.byok_stats.rejected.fetch_add(1, Ordering::Relaxed);
-            return json_response_with_retry(
-                StatusCode::TOO_MANY_REQUESTS,
-                json!({
-                    "error": {
-                        "type": "rate_limit_error",
-                        "message": format!("BYOK request deferred ({})", adm.reason.unwrap_or("limit")),
-                    }
-                }),
-                adm.retry_after,
-            );
-        }
-        byok_guard = Some(ByokInflightGuard(shared.clone()));
+        // The BYOK admission gate runs once the body is buffered (below): the pool headroom it
+        // weighs is the requested model's (an Agy `3p` request must not be judged by `gemini`).
     } else {
         if !peer_is_loopback && !is_remote_serve && !proxy_key_ok {
             return json_response(
@@ -1611,12 +1615,9 @@ async fn handle_http_request(
             5,
         );
     }
-    if byok_guard.is_some() {
-        shared.byok_stats.admitted.fetch_add(1, Ordering::Relaxed);
-    }
-    let guards = RequestGuards {
+    let mut guards = RequestGuards {
         _active: active_guard,
-        _byok: byok_guard,
+        _byok: None,
     };
 
     // 6. Buffer request body under maxRequestBytes (413 too large / 408 timed out / 400 broken).
@@ -1631,6 +1632,31 @@ async fn handle_http_request(
         Ok(b) => b,
         Err(e) => return body_read_error_response(e),
     };
+
+    // BYOK admission gate: yield when the requested model's pool headroom is thin or BYOK
+    // concurrency is full. The in-flight slot is reserved atomically here (CAS) and held by a
+    // guard from now on.
+    if byok_match.is_some() {
+        let model = (pool == PoolKind::Agy)
+            .then(|| request_model(&body_bytes, true))
+            .flatten();
+        let usable = shared.account_manager.usable_count_for_model(model.as_deref());
+        if let Err(adm) = shared.byok_stats.try_reserve(usable, &byok_cfg) {
+            shared.byok_stats.rejected.fetch_add(1, Ordering::Relaxed);
+            return json_response_with_retry(
+                StatusCode::TOO_MANY_REQUESTS,
+                json!({
+                    "error": {
+                        "type": "rate_limit_error",
+                        "message": format!("BYOK request deferred ({})", adm.reason.unwrap_or("limit")),
+                    }
+                }),
+                adm.retry_after,
+            );
+        }
+        guards._byok = Some(ByokInflightGuard(shared.clone()));
+        shared.byok_stats.admitted.fetch_add(1, Ordering::Relaxed);
+    }
 
     // 7. Compute effective upstream target and apply BYOK header/body policy.
     //    - Anthropic BYOK injects Claude Code `system` marker + scrubs browser headers.
@@ -2183,7 +2209,7 @@ async fn handle_teamproxy_control(
         let port = shared.config.read().unwrap().effective_port();
         let host = serde_json::to_value(shared.host_tracker.sample()).unwrap_or(Value::Null);
         let active_requests = shared.active_requests.load(Ordering::Relaxed) as u64;
-        let body = build_teamproxy_status(
+        let mut body = build_teamproxy_status(
             &snapshot,
             pool,
             TEAMPROXY_VERSION,
@@ -2191,6 +2217,17 @@ async fn handle_teamproxy_control(
             host,
             active_requests,
         );
+        if let Some(obj) = body.as_object_mut() {
+            let pending = shared.pending_upgrade.lock().unwrap().clone();
+            obj.insert("pendingUpgrade".into(), json!(pending));
+            obj.insert(
+                "autoUpdate".into(),
+                json!(
+                    teamproxy_core::auto_update::load_auto_update_enabled()
+                        && !teamproxy_core::auto_update::auto_update_disabled_by_env()
+                ),
+            );
+        }
         return json_response(StatusCode::OK, body);
     }
 
@@ -2865,9 +2902,7 @@ async fn forward_request(
 
     // Extract requested model from JSON body (if any) and plan fallback queue.
     let mut current_body = orig_body;
-    let mut current_model: Option<String> = serde_json::from_slice::<Value>(&current_body)
-        .ok()
-        .and_then(|v| v.get("model").and_then(|m| m.as_str()).map(str::to_string));
+    let mut current_model = request_model(&current_body, pool == PoolKind::Agy);
     let mut fallback_queue: Vec<String> = current_model
         .as_deref()
         .map(|m| AccountManager::resolve_model_fallbacks(cfg.model_fallbacks.as_ref(), m))
@@ -2898,6 +2933,8 @@ async fn forward_request(
     let mut tried_5xx = HashSet::<u64>::new();
     let mut overload_retries = 0u32;
     let mut auth401 = HashMap::<u64, i64>::new();
+    // Agy accounts skipped for THIS request: their token expired and the refresh just failed.
+    let mut stale_credential = HashSet::<u64>::new();
     let mut reset_credit_pass_spent = false;
     // Accounts already redeemed+retried once by the account policy in this request.
     let mut reset_credit_retried = HashSet::<u64>::new();
@@ -3041,8 +3078,11 @@ async fn forward_request(
             if !fallback_queue.is_empty() {
                 let next_model = fallback_queue.remove(0);
                 if let Ok(mut json_body) = serde_json::from_slice::<Value>(&current_body) {
-                    if let Some(obj) = json_body.as_object_mut() {
-                        obj.insert("model".to_string(), Value::String(next_model.clone()));
+                    // The model is rewritten where the request named it (Agy: maybe `request.model`).
+                    let slot = request_model_pointer(&json_body, pool == PoolKind::Agy)
+                        .and_then(|p| json_body.pointer_mut(p));
+                    if let Some(slot) = slot {
+                        *slot = Value::String(next_model.clone());
                         if let Ok(rewritten) = serde_json::to_vec(&json_body) {
                             current_body = rewritten;
                             current_model = Some(next_model);
@@ -3053,12 +3093,25 @@ async fn forward_request(
                 }
             }
 
+            // Agy: why nothing could be acquired, judged from live state. Saturation and short
+            // cooldowns lift within seconds: never fail fast on, or answer with, another
+            // account's weekly reset for them.
+            let agy_reason = (pool == PoolKind::Agy).then(|| {
+                shared
+                    .account_manager
+                    .acquire_failure_reason(ex_opt, current_model.as_deref())
+            });
+
             // 3. Continuity sleep vs fleet-wide fail-fast.
             if let Some(deadline) = continuity_deadline {
                 let remaining_ms = deadline - now_ms();
-                let recovery = shared
-                    .account_manager
-                    .soonest_recovery_ms(current_model.as_deref());
+                let recovery = match agy_reason {
+                    Some(AcquireFailureReason::AllCapped) => None,
+                    Some(AcquireFailureReason::ShortCooldown { retry_ms }) => Some((retry_ms, None)),
+                    _ => shared
+                        .account_manager
+                        .soonest_recovery_ms(current_model.as_deref()),
+                };
                 let fail_fast = recovery.as_ref().is_some_and(|&(rec_ms, _)| rec_ms > remaining_ms);
                 if !fail_fast && remaining_ms > 0 {
                     let sleep_ms = recovery
@@ -3094,18 +3147,60 @@ async fn forward_request(
                         retry_secs,
                     )
                 }
-                PoolKind::Agy => {
-                    let agy_secs = shared
-                        .account_manager
-                        .agy_recovery_ms(current_model.as_deref())
-                        .map(|ms| ((ms + 999) / 1000).max(1) as u64)
-                        .unwrap_or(retry_secs);
-                    json_response_with_retry(
+                PoolKind::Agy => match agy_reason {
+                    // An account skipped only for a failed refresh of its expired token can serve
+                    // again once the refresh goes through: a short retryable answer, not a quota
+                    // one. Checked first: it is this request's own evidence, the reason below is
+                    // the pool's (which reads an all-excluded pool as a whole).
+                    _ if stale_credential.iter().any(|id| exclude.contains(id)) => {
+                        json_response_with_retry(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            agy_unavailable_body(&format!(
+                                "TeamAgy: an account's token expired and could not be refreshed. Retry in {AGY_SHORT_RETRY_SECS}s."
+                            )),
+                            AGY_SHORT_RETRY_SECS,
+                        )
+                    }
+                    Some(AcquireFailureReason::AllCapped) => json_response_with_retry(
                         StatusCode::TOO_MANY_REQUESTS,
-                        agy_exhausted_body(agy_secs),
-                        agy_secs,
-                    )
-                }
+                        agy_retry_body(
+                            "TeamAgy: every account is at its concurrency limit.",
+                            AGY_SHORT_RETRY_SECS,
+                        ),
+                        AGY_SHORT_RETRY_SECS,
+                    ),
+                    Some(AcquireFailureReason::ShortCooldown { retry_ms }) => {
+                        let secs = ((retry_ms + 999) / 1000).max(1) as u64;
+                        json_response_with_retry(
+                            StatusCode::TOO_MANY_REQUESTS,
+                            agy_retry_body(
+                                "TeamAgy: every account is cooling down after a short upstream limit.",
+                                secs,
+                            ),
+                            secs,
+                        )
+                    }
+                    Some(AcquireFailureReason::AllAuthError) => json_response(
+                        StatusCode::UNAUTHORIZED,
+                        agy_auth_error_body("TeamAgy: every enabled account is parked in an authentication error."),
+                    ),
+                    Some(AcquireFailureReason::NoEnabledAccounts) => json_response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        agy_unavailable_body("TeamAgy: no account is enabled."),
+                    ),
+                    Some(AcquireFailureReason::QuotaExhausted) | None => {
+                        let agy_secs = shared
+                            .account_manager
+                            .agy_recovery_ms(current_model.as_deref())
+                            .map(|ms| ((ms + 999) / 1000).max(1) as u64)
+                            .unwrap_or(retry_secs);
+                        json_response_with_retry(
+                            StatusCode::TOO_MANY_REQUESTS,
+                            agy_exhausted_body(agy_secs),
+                            agy_secs,
+                        )
+                    }
+                },
                 PoolKind::Grok => json_response_with_retry(
                     StatusCode::TOO_MANY_REQUESTS,
                     grok_exhausted_body(retry_secs),
@@ -3128,7 +3223,7 @@ async fn forward_request(
         let slot = AccountSlotGuard::new(&shared.account_manager, acct.id);
 
         // Ensure OAuth token is fresh before dispatching.
-        let _ = shared.account_manager.ensure_token_fresh(acct.id, false).await;
+        let refreshed = shared.account_manager.ensure_token_fresh(acct.id, false).await;
         // The refresh may have parked the account (refresh failure / revoked) or the operator
         // may have removed it meanwhile: never dispatch on a retired or errored credential.
         if !shared
@@ -3138,6 +3233,17 @@ async fn forward_request(
         {
             drop(slot);
             exclude.insert(acct.id);
+            continue;
+        }
+        // Agy: a failed refresh of an already-expired token. Sending it would only earn 401s
+        // that count as auth evidence and park a healthy account `auth-revoked`: skip it.
+        if pool == PoolKind::Agy
+            && refreshed.is_err()
+            && shared.account_manager.credential_expired(acct.id)
+        {
+            drop(slot);
+            exclude.insert(acct.id);
+            stale_credential.insert(acct.id);
             continue;
         }
         let mut live_cred = shared
@@ -3185,7 +3291,12 @@ async fn forward_request(
             .await;
 
             match send_res {
-                Err(err) => break AttemptOutcome::NetworkError(err.to_string()),
+                Err(err) => {
+                    break AttemptOutcome::NetworkError {
+                        msg: err.to_string(),
+                        before_headers: true,
+                    }
+                }
                 Ok(resp) => {
                     let status = resp.status();
                     let resp_headers = resp.headers().clone();
@@ -3290,9 +3401,17 @@ async fn forward_request(
                                 break AttemptOutcome::ResponseTooLarge { status }
                             }
                             Err(ResponseReadError::TimedOut) => {
-                                break AttemptOutcome::NetworkError("Upstream response timed out".to_string())
+                                break AttemptOutcome::NetworkError {
+                                    msg: "Upstream response timed out".to_string(),
+                                    before_headers: false,
+                                }
                             }
-                            Err(ResponseReadError::Io(e)) => break AttemptOutcome::NetworkError(e),
+                            Err(ResponseReadError::Io(e)) => {
+                                break AttemptOutcome::NetworkError {
+                                    msg: e,
+                                    before_headers: false,
+                                }
+                            }
                         };
 
                     // 429 handling
@@ -3380,6 +3499,17 @@ async fn forward_request(
                                     body: body_bytes,
                                 };
                             }
+                        }
+                        // Agy inference `503 UNAVAILABLE`: refused before any generation, so it
+                        // fails over like Codex's capacity 503 (nothing reached the client yet).
+                        if pool == PoolKind::Agy
+                            && status == StatusCode::SERVICE_UNAVAILABLE
+                            && is_agy_inference_path(&target)
+                        {
+                            break AttemptOutcome::ExplicitCapacity503 {
+                                headers: resp_headers,
+                                body: body_bytes,
+                            };
                         }
                         break AttemptOutcome::ServerError5xx {
                             status,
@@ -3731,7 +3861,8 @@ async fn forward_request(
                 drop(slot);
                 tried_capacity.insert(acct.id);
                 if let Some(ref m) = current_model {
-                    shared.account_manager.mark_capacity_cooldown(acct.id, m, 30_000);
+                    let cooldown_ms = if pool == PoolKind::Agy { AGY_CAPACITY_COOLDOWN_MS } else { 30_000 };
+                    shared.account_manager.mark_capacity_cooldown(acct.id, m, cooldown_ms);
                 }
                 let mut tried = exclude.clone();
                 tried.extend(&tried_capacity);
@@ -3782,40 +3913,47 @@ async fn forward_request(
                     return build_buffered_response(StatusCode::TOO_MANY_REQUESTS, &headers, body);
                 }
 
+                // Agy's own retry delay (RetryInfo / quotaResetDelay / Retry-After), for the
+                // shared continuity wait below.
+                let mut agy_retry_ms: Option<i64> = None;
                 if pool == PoolKind::Agy {
                     let cls = classify_agy_429(&body, &headers);
                     let grp = agy_model_group(current_model.as_deref());
-                    let near_limit = grp
-                        .is_some_and(|g| shared.account_manager.agy_group_near_limit(acct.id, g));
-                    let exhausted =
-                        grp.is_some() && is_agy_inference_path(&target) && (!cls.capacity || near_limit);
-                    if exhausted {
-                        if let Some(g) = grp {
-                            if cls.capacity && near_limit {
-                                let _ = shared.account_manager.block_agy_group_until_reset(
-                                    acct.id,
-                                    g,
-                                );
-                            }
+                    let inference = is_agy_inference_path(&target);
+                    // Only a quota answer blocks the group: capacity and transient limits are
+                    // short-lived and never turn into a multi-day block.
+                    if let Some(g) = grp.filter(|_| inference && !cls.capacity && !cls.transient) {
+                        let ms = cls
+                            .retry_delay_ms
+                            .unwrap_or(AGY_EXHAUSTED_FALLBACK_MS)
+                            .clamp(1000, AGY_BLOCK_MAX_MS);
+                        shared.account_manager.block_agy_group(acct.id, g, ms);
+                        shared.warmup.save_quota_snapshot_now();
+                        shared
+                            .warmup
+                            .refresh_agy_account_in_background(acct.id, Some(g.to_string()));
+                        exclude.insert(acct.id);
+                        continue;
+                    }
+                    agy_retry_ms = cls.retry_delay_ms;
+                    if inference {
+                        // Steer this request, later ones and session affinity off the account.
+                        if let Some(ref m) = current_model {
                             let ms = cls
                                 .retry_delay_ms
-                                .unwrap_or(AGY_EXHAUSTED_FALLBACK_MS)
-                                .clamp(1000, 7 * 24 * 60 * 60 * 1000);
-                            shared.account_manager.block_agy_group(acct.id, g, ms);
-                            shared.warmup.save_quota_snapshot_now();
-                            shared
-                                .warmup
-                                .refresh_agy_account_in_background(acct.id, Some(g.to_string()));
+                                .unwrap_or(AGY_CAPACITY_COOLDOWN_MS)
+                                .clamp(1000, AGY_BLOCK_MAX_MS);
+                            shared.account_manager.mark_capacity_cooldown(acct.id, m, ms);
                         }
-                        exclude.insert(acct.id);
-                        continue;
+                        tried_capacity.insert(acct.id);
+                        // Near the limit such a 429 may really be the quota running out:
+                        // re-measure (the account manager blocks until reset only on a reading
+                        // at the threshold) instead of guessing a multi-day block from it.
+                        if grp.is_some_and(|g| shared.account_manager.agy_group_near_limit(acct.id, g)) {
+                            shared.warmup.refresh_agy_account_in_background(acct.id, None);
+                        }
                     }
-                    tried_non_exhaustion_429 += 1;
-                    if tried_non_exhaustion_429 <= rate_limit_failovers {
-                        exclude.insert(acct.id);
-                        continue;
-                    }
-                    return build_buffered_response(StatusCode::TOO_MANY_REQUESTS, &headers, body);
+                    // Falls through to the shared non-exhaustion failover / continuity wait.
                 }
 
                 if pool == PoolKind::Grok {
@@ -3865,16 +4003,18 @@ async fn forward_request(
 
                 // A model-scoped exhaustion (`7d_<label>`) only excludes this account for that
                 // model; throttling the whole account would remove its healthy capacity for
-                // every other model.
-                if shared
-                    .account_manager
-                    .is_model_exhausted(acct.id, current_model.as_deref())
+                // every other model. (Agy judged its 429 per model group above: its account-wide
+                // mirror of `gemini` must not throttle a `3p` request's account.)
+                if pool != PoolKind::Agy
+                    && shared
+                        .account_manager
+                        .is_model_exhausted(acct.id, current_model.as_deref())
                 {
                     exclude.insert(acct.id);
                     continue;
                 }
 
-                if shared.account_manager.is_exhausted(acct.id) {
+                if pool != PoolKind::Agy && shared.account_manager.is_exhausted(acct.id) {
                     // Codex account policy: redeem a reset credit on THIS account and retry it,
                     // before throttling/switching (once per account, within the request's pass).
                     if pool == PoolKind::Codex
@@ -3914,6 +4054,7 @@ async fn forward_request(
                 tried_non_exhaustion_429 += 1;
                 let mut tried = exclude.clone();
                 tried.insert(acct.id);
+                tried.extend(&tried_capacity);
                 if tried_non_exhaustion_429 <= rate_limit_failovers
                     && shared
                         .account_manager
@@ -3933,7 +4074,9 @@ async fn forward_request(
                     // but one shared-cooldown sleep never exceeds `continuityMaxSleepMs`: a long
                     // retry-after is re-checked in bounded steps like the exhaustion sleep, never
                     // one wait that stalls every continuity request on this proxy for minutes.
-                    let retry_ms = parse_retry_after_secs(&headers, 60, 300) * 1000;
+                    let retry_ms = agy_retry_ms
+                        .map(|ms| ms.max(0) as u64)
+                        .unwrap_or_else(|| parse_retry_after_secs(&headers, 60, 300) * 1000);
                     let wait_ms = retry_ms
                         .max(policy.backoff_ms(overload_retries))
                         .clamp(CONTINUITY_MIN_SLEEP_MS, continuity_max_sleep_ms.max(CONTINUITY_MIN_SLEEP_MS));
@@ -3944,6 +4087,9 @@ async fn forward_request(
                     }
                     reset_exclusions(&mut exclude, &auth401);
                     tried_5xx.clear();
+                    // Capacity refusals are retried after the wait too; their per-model
+                    // cooldowns in the account manager still govern selection.
+                    tried_capacity.clear();
                     tried_non_exhaustion_429 = 0;
                     continue;
                 }
@@ -4004,13 +4150,27 @@ async fn forward_request(
                     }),
                 );
             }
-            AttemptOutcome::NetworkError(msg) => {
+            AttemptOutcome::NetworkError { msg, before_headers } => {
                 drop(slot);
-                if replay_safe {
+                // Agy inference whose connection failed or timed out before any response header:
+                // nothing reached the client, so it fails over like a capacity refusal. Once
+                // headers arrived the upstream may have generated already: never replayed.
+                let agy_failover = pool == PoolKind::Agy && before_headers && is_agy_inference_path(&target);
+                if agy_failover {
+                    if let Some(ref m) = current_model {
+                        shared
+                            .account_manager
+                            .mark_capacity_cooldown(acct.id, m, AGY_CAPACITY_COOLDOWN_MS);
+                    }
+                    tried_capacity.insert(acct.id);
+                }
+                if replay_safe || agy_failover {
                     exclude.insert(acct.id);
+                    let mut tried = exclude.clone();
+                    tried.extend(&tried_capacity);
                     if shared
                         .account_manager
-                        .has_candidate(Some(&exclude), current_model.as_deref())
+                        .has_candidate(Some(&tried), current_model.as_deref())
                     {
                         continue;
                     }
@@ -4038,6 +4198,36 @@ const CONTINUITY_MIN_SLEEP_MS: u64 = 10;
 fn reset_exclusions(exclude: &mut HashSet<u64>, auth401: &HashMap<u64, i64>) {
     exclude.clear();
     exclude.extend(auth401.keys().copied());
+}
+
+/// JSON pointer to the model a request names: top-level `model`, or with `agy` also the
+/// wrapped `request.model` of Antigravity's `{ project, request: { model, .. } }` shape.
+fn request_model_pointer(body: &Value, agy: bool) -> Option<&'static str> {
+    let candidates: &[&'static str] = if agy { &["/model", "/request/model"] } else { &["/model"] };
+    candidates
+        .iter()
+        .copied()
+        .find(|p| body.pointer(p).is_some_and(Value::is_string))
+}
+
+/// The model a JSON request body names (see [`request_model_pointer`]).
+fn request_model(body: &[u8], agy: bool) -> Option<String> {
+    let v: Value = serde_json::from_slice(body).ok()?;
+    let p = request_model_pointer(&v, agy)?;
+    v.pointer(p).and_then(Value::as_str).map(str::to_string)
+}
+
+/// A TeamAgy `RESOURCE_EXHAUSTED` 429 (the shape Antigravity clients retry on) carrying a
+/// pool answer other than quota exhaustion.
+fn agy_retry_body(message: &str, retry_secs: u64) -> Value {
+    let mut body = agy_exhausted_body(retry_secs);
+    body["error"]["message"] = Value::String(format!("{message} Retry in {retry_secs}s."));
+    body
+}
+
+/// A google.rpc `UNAVAILABLE` 503 from TeamAgy itself.
+fn agy_unavailable_body(message: &str) -> Value {
+    json!({ "error": { "code": 503, "message": message, "status": "UNAVAILABLE" } })
 }
 
 /// Sleep until the shared (global 429) cooldown ends, bounded by the continuity deadline.
@@ -4671,7 +4861,8 @@ enum AttemptOutcome {
         headers: HeaderMap,
         body: Bytes,
     },
-    NetworkError(String),
+    /// The upstream connection failed; `before_headers` = no response header had arrived.
+    NetworkError { msg: String, before_headers: bool },
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5378,5 +5569,472 @@ mod tests {
         drop(order);
         wait_saves_done(&p).await;
         assert!(p.latest.lock().unwrap().is_empty());
+    }
+
+    // ── TeamAgy dead-end causes, short-lived refusals and stale credentials (v2.0.21) ──
+
+    #[derive(Clone)]
+    struct AgySeen {
+        path: String,
+        auth: String,
+    }
+
+    /// `status == 0` drops the connection before any response header.
+    struct AgyReply(u16, String);
+
+    struct AgyUpstream {
+        port: u16,
+        seen: Arc<Mutex<Vec<AgySeen>>>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for AgyUpstream {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    impl AgyUpstream {
+        fn hits(&self, path: &str, auth: &str) -> usize {
+            self.seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|s| s.path == path && s.auth == auth)
+                .count()
+        }
+    }
+
+    /// Loopback HTTP/1.1 stand-in for the Agy upstream + token endpoint (aborted on drop).
+    async fn agy_upstream<F>(handler: F) -> AgyUpstream
+    where
+        F: Fn(&AgySeen, usize) -> AgyReply + Send + Sync + 'static,
+    {
+        use tokio::io::AsyncWriteExt;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::<AgySeen>::new()));
+        let (handler, seen2) = (Arc::new(handler), seen.clone());
+        let task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let (handler, seen) = (handler.clone(), seen2.clone());
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let head_end = loop {
+                        let Ok(n) = s.read(&mut chunk).await else { return };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break p + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..head_end]).to_ascii_lowercase();
+                    let header = |name: &str| {
+                        head.lines()
+                            .find_map(|l| l.strip_prefix(name).map(|v| v.trim().to_string()))
+                            .unwrap_or_default()
+                    };
+                    let len: usize = header("content-length:").parse().unwrap_or(0);
+                    while buf.len() < head_end + len {
+                        match s.read(&mut chunk).await {
+                            Ok(n) if n > 0 => buf.extend_from_slice(&chunk[..n]),
+                            _ => break,
+                        }
+                    }
+                    let req = AgySeen {
+                        path: String::from_utf8_lossy(&buf[..head_end])
+                            .split_whitespace()
+                            .nth(1)
+                            .unwrap_or("")
+                            .to_string(),
+                        auth: header("authorization:"),
+                    };
+                    let nth = {
+                        let mut all = seen.lock().unwrap();
+                        all.push(req.clone());
+                        all.iter().filter(|r| r.path == req.path && r.auth == req.auth).count()
+                    };
+                    let AgyReply(status, body) = handler(&req, nth);
+                    if status == 0 {
+                        return;
+                    }
+                    let out = format!(
+                        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(out.as_bytes()).await;
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+        AgyUpstream { port, seen, task }
+    }
+
+    const GEN: &str = "/v1internal:generateContent";
+
+    fn agy_account(n: u32) -> teamproxy_core::config::AccountConfig {
+        teamproxy_core::config::AccountConfig {
+            name: format!("agy-{n}"),
+            account_type: "oauth".to_string(),
+            provider: Some("agy".to_string()),
+            access_token: Some(format!("agy-tok-{n}")),
+            refresh_token: Some(format!("agy-rt-{n}")),
+            expires_at: Some(9_999_999_999_999),
+            enabled: Some(true),
+            priority: Some(n as i64),
+            ..Default::default()
+        }
+    }
+
+    fn agy_cfg(port: u16, accounts: u32, byok_dir: &std::path::Path) -> TeamProxyConfig {
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Agy);
+        cfg.proxy.port = 0;
+        cfg.proxy.host = Some("127.0.0.1".to_string());
+        cfg.shared_byok_config =
+            Some(byok_dir.join("teamproxy-byok.json").to_string_lossy().to_string());
+        cfg.agy_upstream = Some(format!("http://127.0.0.1:{port}"));
+        cfg.agy_token_url = Some(format!("http://127.0.0.1:{port}/token"));
+        cfg.agy_oauth_client_id = Some("test-agy-client-id".to_string());
+        cfg.agy_oauth_client_secret = Some("test-agy-client-secret".to_string());
+        cfg.active_warmup = Some(false);
+        cfg.switch_threshold = Some(0.99);
+        cfg.accounts = (1..=accounts).map(agy_account).collect();
+        cfg
+    }
+
+    fn agy_429(reason: &str, retry: &str) -> AgyReply {
+        AgyReply(
+            429,
+            json!({ "error": { "code": 429, "message": "limited", "status": "RESOURCE_EXHAUSTED", "details": [
+                { "@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": reason },
+                { "@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": retry }
+            ] } })
+            .to_string(),
+        )
+    }
+
+    fn ok_reply(seen: &AgySeen) -> AgyReply {
+        AgyReply(200, json!({ "ok": true, "auth": seen.auth }).to_string())
+    }
+
+    fn id_named(proxy: &ProxyHandle, name: &str) -> u64 {
+        proxy
+            .account_manager
+            .list_all_accounts()
+            .into_iter()
+            .find(|a| a.name == name)
+            .unwrap()
+            .id
+    }
+
+    async fn agy_generate(proxy: &ProxyHandle, body: &str) -> (StatusCode, Option<String>, Value) {
+        let client = teamproxy_core::tls::build_http_client(Some(Duration::from_secs(20)), false).unwrap();
+        let resp = client
+            .post(format!("{}{GEN}", proxy.base_url()))
+            .header("content-type", "application/json")
+            .body(body.to_string())
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status();
+        let retry = resp
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        (status, retry, resp.json().await.unwrap_or(Value::Null))
+    }
+
+    const GEMINI_BODY: &str = r#"{"model":"gemini-3-pro","request":{}}"#;
+
+    #[test]
+    fn agy_request_model_reads_the_nested_request_model_and_rewrites_it_in_place() {
+        assert_eq!(
+            request_model(br#"{"project":"p","request":{"model":"claude-x"}}"#, true).as_deref(),
+            Some("claude-x")
+        );
+        // Only Agy reads the wrapped shape; the top-level `model` wins when both are present.
+        assert_eq!(request_model(br#"{"request":{"model":"claude-x"}}"#, false), None);
+        assert_eq!(
+            request_model(br#"{"model":"gemini-3-pro","request":{"model":"claude-x"}}"#, true).as_deref(),
+            Some("gemini-3-pro")
+        );
+        assert_eq!(request_model(br#"{"request":{"model":7}}"#, true), None);
+
+        let mut v: Value = serde_json::from_str(r#"{"request":{"model":"a","contents":[]}}"#).unwrap();
+        let p = request_model_pointer(&v, true).unwrap();
+        *v.pointer_mut(p).unwrap() = Value::String("b".to_string());
+        assert_eq!(v, json!({ "request": { "model": "b", "contents": [] } }));
+    }
+
+    #[tokio::test]
+    async fn agy_all_capped_dead_end_answers_a_short_retry_not_another_accounts_weekly_reset() {
+        let up = agy_upstream(|s, _| ok_reply(s)).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = agy_cfg(up.port, 2, tmp.path());
+        cfg.overflow_queue_timeout_ms = Some(50);
+        for a in &mut cfg.accounts {
+            a.max_concurrent = Some(1);
+        }
+        let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+        let am = proxy.account_manager.clone();
+        // agy-2's gemini quota is spent until a reset days away; agy-1 is healthy but busy.
+        let far_reset = now_ms() + 3 * 24 * 3600 * 1000;
+        let spent = teamproxy_core::providers::agy::AgyWindow {
+            utilization: Some(1.0),
+            reset: Some(far_reset),
+        };
+        am.update_agy_quota(
+            id_named(&proxy, "agy-2"),
+            teamproxy_core::providers::agy::AgyGroups {
+                gemini: teamproxy_core::providers::agy::AgyGroupQuota {
+                    five_hour: spent.clone(),
+                    weekly: spent,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            None,
+        );
+        let held = am
+            .acquire_account(None, 1_000, None, Some("gemini-3-pro"), None)
+            .await
+            .expect("agy-1 has a free slot");
+        assert_eq!(held.name, "agy-1");
+
+        let (status, retry, body) = agy_generate(&proxy, GEMINI_BODY).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+        let secs: u64 = retry.unwrap().parse().unwrap();
+        assert_eq!(secs, AGY_SHORT_RETRY_SECS);
+        assert_eq!(
+            body["error"]["details"][0]["retryDelay"],
+            format!("{AGY_SHORT_RETRY_SECS}s")
+        );
+        assert!(body["error"]["message"].as_str().unwrap().contains("concurrency limit"));
+        assert_eq!(up.hits(GEN, "bearer agy-tok-1"), 0);
+
+        am.release_account(held.id);
+        proxy.shutdown(Duration::from_secs(2)).await;
+    }
+
+    #[tokio::test]
+    async fn agy_dead_end_tells_no_enabled_account_and_all_auth_errors_apart() {
+        let up = agy_upstream(|s, _| ok_reply(s)).await;
+        let tmp = tempfile::tempdir().unwrap();
+        let proxy = start_proxy_server(agy_cfg(up.port, 2, tmp.path()), None, false)
+            .await
+            .unwrap();
+        let am = proxy.account_manager.clone();
+
+        for n in ["agy-1", "agy-2"] {
+            am.mark_authentication_error(id_named(&proxy, n), "auth-revoked");
+        }
+        let (status, _, body) = agy_generate(&proxy, GEMINI_BODY).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        assert_eq!(body["error"]["status"], "UNAUTHENTICATED");
+
+        for n in ["agy-1", "agy-2"] {
+            assert!(am.set_enabled(n, false));
+        }
+        let (status, retry, body) = agy_generate(&proxy, GEMINI_BODY).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(body["error"]["status"], "UNAVAILABLE");
+        assert!(retry.is_none());
+        assert_eq!(up.seen.lock().unwrap().len(), 0, "nothing reaches the upstream");
+
+        proxy.shutdown(Duration::from_secs(2)).await;
+    }
+
+    #[tokio::test]
+    async fn agy_transient_429_cools_the_account_down_and_fails_over_without_a_quota_block() {
+        let up = agy_upstream(|s, _| {
+            if s.path == GEN && s.auth == "bearer agy-tok-1" {
+                return agy_429("RATE_LIMIT_EXCEEDED", "3s");
+            }
+            ok_reply(s)
+        })
+        .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let proxy = start_proxy_server(agy_cfg(up.port, 2, tmp.path()), None, false)
+            .await
+            .unwrap();
+
+        let (status, _, body) = agy_generate(&proxy, GEMINI_BODY).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["auth"], "bearer agy-tok-2");
+        // The cooldown steers the next request straight to agy-2 (agy-1 has the better priority).
+        let (status, _, body) = agy_generate(&proxy, GEMINI_BODY).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["auth"], "bearer agy-tok-2");
+        assert_eq!(up.hits(GEN, "bearer agy-tok-1"), 1);
+        let st = proxy.account_manager.get_status(true);
+        let a1 = st["accounts"].as_array().unwrap().iter().find(|a| a["name"] == "agy-1").unwrap();
+        assert!(a1["quota"]["agyGroups"]["gemini"]["blockedUntil"].is_null(), "{a1}");
+
+        proxy.shutdown(Duration::from_secs(2)).await;
+    }
+
+    #[tokio::test]
+    async fn agy_capacity_429_near_the_limit_measures_instead_of_blocking_for_days() {
+        let reset = now_ms() + 4 * 24 * 3600 * 1000;
+        let reset_iso = chrono::DateTime::<Utc>::from_timestamp_millis(reset)
+            .unwrap()
+            .to_rfc3339();
+        let up = agy_upstream(move |s, _| {
+            if s.path == "/v1internal:retrieveUserQuotaSummary" {
+                // The real meter: weekly 98.5 % used — near, but below the 99 % threshold.
+                return agy_quota_reply(&reset_iso, 0.015);
+            }
+            if s.path == GEN && s.auth == "bearer agy-tok-1" {
+                return agy_429("MODEL_CAPACITY_EXHAUSTED", "2s");
+            }
+            ok_reply(s)
+        })
+        .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let proxy = start_proxy_server(agy_cfg(up.port, 2, tmp.path()), None, false)
+            .await
+            .unwrap();
+        let am = proxy.account_manager.clone();
+        let id1 = id_named(&proxy, "agy-1");
+        am.update_agy_quota(
+            id1,
+            teamproxy_core::providers::agy::AgyGroups {
+                gemini: teamproxy_core::providers::agy::AgyGroupQuota {
+                    five_hour: teamproxy_core::providers::agy::AgyWindow {
+                        utilization: Some(0.20),
+                        reset: Some(now_ms() + 3_600_000),
+                    },
+                    weekly: teamproxy_core::providers::agy::AgyWindow {
+                        utilization: Some(0.985),
+                        reset: Some(reset),
+                    },
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            None,
+        );
+
+        let (status, _, body) = agy_generate(&proxy, GEMINI_BODY).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["auth"], "bearer agy-tok-2");
+        let blocked = |am: &AccountManager| {
+            let st = am.get_status(true);
+            st["accounts"].as_array().unwrap().iter().find(|a| a["name"] == "agy-1").unwrap()["quota"]
+                ["agyGroups"]["gemini"]["blockedUntil"]
+                .as_i64()
+        };
+        assert_eq!(blocked(&am), None, "a single capacity 429 is not a weekly block");
+        for _ in 0..200 {
+            if up.hits("/v1internal:retrieveUserQuotaSummary", "bearer agy-tok-1") > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(up.hits("/v1internal:retrieveUserQuotaSummary", "bearer agy-tok-1"), 1);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            blocked(&am).is_none_or(|b| b < reset),
+            "the measured meter below the threshold never blocks until the weekly reset"
+        );
+
+        proxy.shutdown(Duration::from_secs(2)).await;
+    }
+
+    /// A `retrieveUserQuotaSummary` reply: gemini 5h 20 % used, weekly `remaining` left.
+    fn agy_quota_reply(reset_iso: &str, remaining: f64) -> AgyReply {
+        AgyReply(
+            200,
+            json!({ "groups": [{ "displayName": "Gemini", "buckets": [
+                { "bucketId": "gemini-5h", "window": "5h", "remainingFraction": 0.8, "resetTime": reset_iso },
+                { "bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": remaining, "resetTime": reset_iso }
+            ] }] })
+            .to_string(),
+        )
+    }
+
+    #[tokio::test]
+    async fn agy_429_past_the_failover_budget_waits_on_the_continuity_cooldown_then_succeeds() {
+        let up = agy_upstream(|s, nth| {
+            if s.path == GEN && nth == 1 {
+                return agy_429("RATE_LIMIT_EXCEEDED", "1s");
+            }
+            ok_reply(s)
+        })
+        .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = agy_cfg(up.port, 1, tmp.path());
+        cfg.continuity_mode = Some(true);
+        cfg.rate_limit_failovers = Some(0);
+        cfg.continuity_max_sleep_ms = Some(2_000);
+        let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+
+        let started = std::time::Instant::now();
+        let (status, _, body) = agy_generate(&proxy, GEMINI_BODY).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(up.hits(GEN, "bearer agy-tok-1"), 2);
+        assert!(started.elapsed() >= Duration::from_millis(900), "it waited out the cooldown");
+
+        proxy.shutdown(Duration::from_secs(2)).await;
+    }
+
+    #[tokio::test]
+    async fn agy_inference_fails_over_on_a_pre_response_503_and_a_dropped_connection() {
+        let up = agy_upstream(|s, _| match s.auth.as_str() {
+            "bearer agy-tok-1" => AgyReply(
+                503,
+                json!({ "error": { "code": 503, "message": "busy", "status": "UNAVAILABLE" } }).to_string(),
+            ),
+            "bearer agy-tok-2" => AgyReply(0, String::new()),
+            _ => ok_reply(s),
+        })
+        .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let proxy = start_proxy_server(agy_cfg(up.port, 3, tmp.path()), None, false)
+            .await
+            .unwrap();
+
+        let (status, _, body) = agy_generate(&proxy, GEMINI_BODY).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["auth"], "bearer agy-tok-3");
+        assert_eq!(up.hits(GEN, "bearer agy-tok-1"), 1);
+        assert_eq!(up.hits(GEN, "bearer agy-tok-2"), 1);
+
+        proxy.shutdown(Duration::from_secs(2)).await;
+    }
+
+    #[tokio::test]
+    async fn agy_expired_token_whose_refresh_fails_is_never_sent_upstream() {
+        let up = agy_upstream(|s, _| {
+            if s.path == "/token" {
+                return AgyReply(500, r#"{"error":"backend_error"}"#.to_string());
+            }
+            ok_reply(s)
+        })
+        .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = agy_cfg(up.port, 2, tmp.path());
+        cfg.accounts[0].expires_at = Some(now_ms() - 60_000);
+        let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+
+        let (status, _, body) = agy_generate(&proxy, GEMINI_BODY).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["auth"], "bearer agy-tok-2");
+        assert!(up.hits("/token", "") >= 1, "the refresh was tried");
+
+        assert!(proxy.account_manager.set_enabled("agy-2", false));
+        let (status, retry, body) = agy_generate(&proxy, GEMINI_BODY).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(retry.as_deref(), Some(AGY_SHORT_RETRY_SECS.to_string().as_str()));
+        assert_eq!(up.hits(GEN, "bearer agy-tok-1"), 0, "the expired token never left");
+        let st = proxy.account_manager.get_status(true);
+        let a1 = st["accounts"].as_array().unwrap().iter().find(|a| a["name"] == "agy-1").unwrap();
+        assert_ne!(a1["errorReason"], "auth-revoked", "{a1}");
+
+        proxy.shutdown(Duration::from_secs(2)).await;
     }
 }

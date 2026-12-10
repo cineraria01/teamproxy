@@ -73,6 +73,14 @@ pub struct AccountView {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_gpt: Option<ClaudeGptView>,
+    /// Live concurrency slots (`inflight` of `maxConcurrent`; `saturated` is the server's
+    /// `inflight >= maxConcurrent` verdict). Absent without a live server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inflight: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saturated: Option<bool>,
 }
 
 /// Build config-ordered `AccountView` entries enriched with optional live `/teamclaude/status` data.
@@ -183,6 +191,9 @@ pub fn account_views(config_accounts: &[AccountConfig], live_status: Option<&Val
                     .map(str::to_string)
                     .or_else(|| offline_subscription_error_reason(c).map(str::to_string)),
                 claude_gpt,
+                inflight: live.and_then(|l| l.get("inflight")).and_then(|v| v.as_u64()),
+                max_concurrent: live.and_then(|l| l.get("maxConcurrent")).and_then(|v| v.as_u64()),
+                saturated: live.and_then(|l| l.get("saturated")).and_then(|v| v.as_bool()),
             }
         })
         .collect()
@@ -355,6 +366,27 @@ mod tests {
         // A live server's own reason wins over the config flags.
         let live = json!({ "accounts": [{ "name": "c", "errorReason": "auth-revoked" }] });
         assert_eq!(account_views(&[ended], Some(&live))[0].error.as_deref(), Some("auth-revoked"));
+    }
+
+    #[test]
+    fn live_views_carry_concurrency_slots_and_saturation() {
+        let cfg = [
+            AccountConfig { name: "full".into(), ..Default::default() },
+            AccountConfig { name: "free".into(), ..Default::default() },
+        ];
+        let live = json!({ "accounts": [
+            { "name": "full", "inflight": 1, "maxConcurrent": 1, "saturated": true },
+            { "name": "free", "inflight": 0, "maxConcurrent": 2, "saturated": false },
+        ] });
+        let views = account_views(&cfg, Some(&live));
+        assert_eq!((views[0].inflight, views[0].max_concurrent, views[0].saturated), (Some(1), Some(1), Some(true)));
+        assert_eq!(views[1].saturated, Some(false));
+        let out = serde_json::to_value(&views).unwrap();
+        assert_eq!(out[0]["saturated"], true);
+        assert_eq!(out[0]["maxConcurrent"], 1);
+        // Offline (no live server): the slot fields are simply absent.
+        let offline = serde_json::to_value(account_views(&cfg, None)).unwrap();
+        assert!(offline[0].get("saturated").is_none() && offline[0].get("inflight").is_none());
     }
 
     #[test]

@@ -624,21 +624,22 @@ fn agy_block_until_reset_and_exhaustion_pin_fullest_explaining_window_not_weekly
     assert_eq!(st2["accounts"][0]["quota"]["agyGroups"]["gemini"]["blockedUntil"], reset_5h);
     assert!(st2["accounts"][0]["quota"]["agyGroups"]["gemini"]["blockedReason"].is_null());
 
-    // An active real exhaustion block must not be downgraded to "near" or lifted on recovery.
+    // An active real exhaustion block is never downgraded to "near"...
     assert!(!am.block_agy_group_until_reset(id1, "gemini"));
+    // ...but a later real reading with headroom on every window lifts it (B-2 self-heal).
     am.update_agy_quota(
         id1,
         make_agy_groups_opt(Some(0.40), Some(reset_5h), Some(0.40), Some(reset_7d)),
         None,
     );
     let st3 = am.get_status(true);
-    assert_eq!(st3["accounts"][0]["usable"], false);
-    assert_eq!(st3["accounts"][0]["quota"]["agyGroups"]["gemini"]["blockedUntil"], reset_5h);
+    assert_eq!(st3["accounts"][0]["usable"], true);
+    assert!(st3["accounts"][0]["quota"]["agyGroups"]["gemini"]["blockedUntil"].is_null());
     assert!(st3["accounts"][0]["quota"]["agyGroups"]["gemini"]["blockedReason"].is_null());
 }
 
 #[test]
-fn agy_proto3_none_exhaustion_blocks_as_real_and_promotes_existing_near_block() {
+fn agy_unmeasured_window_keeps_the_held_reading_instead_of_a_week_long_block() {
     let mut cfg = TeamProxyConfig::create_default(PoolKind::Agy);
     cfg.accounts = vec![
         make_account("agy-1", "agy", "tok1"),
@@ -668,7 +669,9 @@ fn agy_proto3_none_exhaustion_blocks_as_real_and_promotes_existing_near_block() 
         "near"
     );
 
-    // Exhausted quota poll with proto3 omitted 0% remaining (utilization = None) promotes to real exhaustion.
+    // A post-429 poll whose 5h window is unmeasured (utilization = None; the parser maps a real
+    // proto3-omitted 0% remaining to Some(1.0) before it gets here) is never promoted to a hard
+    // block: the held 0.9882 reading keeps the "near" hold until the 5h reset (B-3).
     am.update_agy_quota(
         id1,
         make_agy_groups_opt(None, Some(reset_5h), Some(0.20), Some(reset_7d)),
@@ -677,18 +680,18 @@ fn agy_proto3_none_exhaustion_blocks_as_real_and_promotes_existing_near_block() 
     let st1 = am.get_status(true);
     assert_eq!(st1["accounts"][0]["usable"], false);
     assert_eq!(st1["accounts"][0]["quota"]["agyGroups"]["gemini"]["blockedUntil"], reset_5h);
-    assert!(st1["accounts"][0]["quota"]["agyGroups"]["gemini"]["blockedReason"].is_null());
+    assert_eq!(st1["accounts"][0]["quota"]["agyGroups"]["gemini"]["blockedReason"], "near");
     assert_eq!(st1["currentAccount"], "agy-2");
 
-    // Must remain blocked even if a later reading drops to 0.975.
+    // A later real reading below the release floor lifts the near hold.
     am.update_agy_quota(
         id1,
         make_agy_groups_opt(Some(0.975), Some(reset_5h), Some(0.20), Some(reset_7d)),
         None,
     );
     let st2 = am.get_status(true);
-    assert_eq!(st2["accounts"][0]["usable"], false);
-    assert_eq!(st2["accounts"][0]["quota"]["agyGroups"]["gemini"]["blockedUntil"], reset_5h);
+    assert_eq!(st2["accounts"][0]["usable"], true);
+    assert!(st2["accounts"][0]["quota"]["agyGroups"]["gemini"]["blockedUntil"].is_null());
 }
 
 #[test]

@@ -2243,7 +2243,8 @@ async fn agy_near_limit_capacity_429_blocks_until_reset_fails_over_and_refreshes
     let body: Value = resp.json().await.unwrap();
     assert_eq!(body["auth"], "Bearer agy-tok-2");
 
-    // Immediately after failover, acct-1 must already be blocked until reset (`usable: false`).
+    // A single MODEL_CAPACITY 429 is not a quota verdict (B-4): acct-1 only cools down for the
+    // model and is measured again — no block until the reset is set on the 429 alone.
     let immediate = proxy.account_manager.get_status(true);
     let imm_a1 = immediate["accounts"]
         .as_array()
@@ -2251,17 +2252,17 @@ async fn agy_near_limit_capacity_429_blocks_until_reset_fails_over_and_refreshes
         .iter()
         .find(|a| a["name"] == "agy-1")
         .unwrap();
-    assert_eq!(imm_a1["usable"], false);
     assert!(
-        imm_a1["quota"]["agyGroups"]["gemini"]["blockedUntil"]
-            .as_i64()
-            .unwrap_or(0)
-            >= future_reset_ms,
-        "expected acct-1 blocked until reset {future_reset_ms}, got {imm_a1}"
+        imm_a1["capacityCooling"].get("gemini-3-pro").is_some(),
+        "expected a capacity cooldown on acct-1, got {imm_a1}"
+    );
+    assert!(
+        imm_a1["quota"]["agyGroups"]["gemini"]["blockedUntil"].is_null(),
+        "a capacity 429 must not block the group until reset, got {imm_a1}"
     );
 
-    // Wait for background post-429 `retrieveUserQuotaSummary` (proto3 omitted remainingFraction)
-    // to confirm real exhaustion and clear `"near"` blockedReason.
+    // The post-429 `retrieveUserQuotaSummary` (proto3 omitted remainingFraction with a future
+    // reset = 0% left, B-3) measures the real exhaustion: the 5h window reads 100% until reset.
     let mut confirmed = false;
     for _ in 0..100 {
         let saw_refresh = captured.lock().unwrap().iter().any(|r| {
@@ -2275,7 +2276,9 @@ async fn agy_near_limit_capacity_429_blocks_until_reset_fails_over_and_refreshes
             .iter()
             .find(|a| a["name"] == "agy-1")
             .unwrap();
-        if saw_refresh && a1["quota"]["agyGroups"]["gemini"]["blockedReason"].is_null() {
+        if saw_refresh
+            && a1["quota"]["agyGroups"]["gemini"]["fiveHour"]["utilization"].as_f64() == Some(1.0)
+        {
             confirmed = true;
             break;
         }
@@ -2283,7 +2286,7 @@ async fn agy_near_limit_capacity_429_blocks_until_reset_fails_over_and_refreshes
     }
     assert!(
         confirmed,
-        "expected post-429 retrieveUserQuotaSummary to confirm real exhaustion (proto3 omitted remainingFraction)"
+        "expected post-429 retrieveUserQuotaSummary to measure real exhaustion (proto3 omitted remainingFraction)"
     );
 
     let st: Value = client
@@ -2303,11 +2306,9 @@ async fn agy_near_limit_capacity_429_blocks_until_reset_fails_over_and_refreshes
         .find(|a| a["name"] == "agy-1")
         .unwrap();
     assert_eq!(a1["usable"], false);
-    assert!(
-        a1["quota"]["agyGroups"]["gemini"]["blockedUntil"]
-            .as_i64()
-            .unwrap_or(0)
-            >= future_reset_ms
+    assert_eq!(
+        a1["quota"]["agyGroups"]["gemini"]["fiveHour"]["reset"].as_i64(),
+        Some(future_reset_ms)
     );
     assert!(a1["quota"]["agyGroups"]["gemini"]["blockedReason"].is_null());
     assert_eq!(st["currentAccount"], "agy-2");
@@ -2334,7 +2335,8 @@ async fn agy_near_limit_capacity_429_blocks_until_reset_fails_over_and_refreshes
         .find(|a| a["name"] == "agy-2")
         .unwrap();
     assert_eq!(tp_a1["usable"], false);
-    assert_eq!(tp_a1["state"], "limit");
+    // The capacity cooldown from the 429 is still running (it outranks the measured 5h limit).
+    assert_eq!(tp_a1["state"], "cool");
     assert_eq!(tp_a2["usable"], true);
     assert_eq!(tp_a2["active"], true);
 

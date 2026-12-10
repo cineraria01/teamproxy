@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use teamproxy_core::account_manager::{
     AccountManager, AcquiredAccount, QuotaSnapshot, QuotaState, ANTHROPIC_MODEL_NOT_FOUND_TTL_MS,
+    REFRESH_SWEEP_RETRY_MS,
 };
 use teamproxy_core::byok::CLAUDE_CODE_SYSTEM_MARKER;
 use teamproxy_core::config::{
@@ -74,6 +75,8 @@ struct WarmupInner {
     latest_grok_ver: Option<String>,
     agy_refreshing: HashSet<u64>,
     agy_pending_exhausted: HashMap<u64, HashSet<String>>,
+    /// Last self-heal attempt per `auth-revoked` Agy account (paces the retries).
+    agy_heal_attempt_at: HashMap<u64, i64>,
     /// Codex/Cursor active fast lane: single-flight set and attempt pacing per account.
     usage_refreshing: HashSet<u64>,
     usage_attempt_at: HashMap<u64, i64>,
@@ -601,6 +604,8 @@ impl WarmupController {
             while let Some(acct) = controller.account_by_id(account_id) {
                 let token = controller.fresh_credential(acct.id, &acct.credential).await;
                 let ua = controller.latest_agy_user_agent();
+                // The reading describes the meter as of the call: a block set after it stays.
+                let fetched_at = now_ms();
                 match fetch_agy_quota_summary(
                     &token,
                     &controller.settings().upstream,
@@ -610,10 +615,11 @@ impl WarmupController {
                 .await
                 {
                     Ok(groups) => {
-                        controller.am.update_agy_quota(
+                        controller.am.update_agy_quota_at(
                             account_id,
                             groups,
                             current_exhausted.as_deref(),
+                            fetched_at,
                         );
                         controller.save_quota_snapshot_now();
                     }
@@ -834,12 +840,68 @@ impl WarmupController {
 
     async fn refresh_agy_account(&self, acct: &AcquiredAccount, ua: Option<&str>) -> Result<(), String> {
         let token = self.fresh_credential(acct.id, &acct.credential).await;
+        let fetched_at = now_ms();
         let groups =
             fetch_agy_quota_summary(&token, &self.settings().upstream, ua, acct.project_id.as_deref())
                 .await
                 .map_err(|e| self.poll_failed(acct, e))?;
-        self.am.update_agy_quota(acct.id, groups, None);
+        self.am.update_agy_quota_at(acct.id, groups, None, fetched_at);
         Ok(())
+    }
+
+    /// Low-frequency self-heal of Agy accounts parked `auth-revoked`: a forced token refresh
+    /// that succeeds and a `retrieveUserQuotaSummary` 200 on the new token are fresh evidence
+    /// the credential works, so the park is lifted. Each account is tried at most once per
+    /// [`REFRESH_SWEEP_RETRY_MS`], never alongside its running quota refresh (same Agy
+    /// single-flight set). A failed step changes nothing. Returns how many accounts healed.
+    pub async fn heal_auth_revoked_agy(&self) -> usize {
+        if self.provider != PoolKind::Agy {
+            return 0;
+        }
+        let mut healed = 0;
+        for acct in self.am.auth_revoked_agy_accounts() {
+            {
+                let now = now_ms();
+                let mut inner = self.inner.lock().unwrap();
+                if inner
+                    .agy_heal_attempt_at
+                    .get(&acct.id)
+                    .is_some_and(|&at| now.saturating_sub(at) < REFRESH_SWEEP_RETRY_MS)
+                {
+                    continue;
+                }
+                inner.agy_heal_attempt_at.insert(acct.id, now);
+            }
+            let Some(_flight) = self.inflight_guard(acct.id, |i| &mut i.agy_refreshing) else {
+                continue;
+            };
+            if self.am.ensure_token_fresh(acct.id, true).await.is_err() {
+                continue;
+            }
+            let Some(live) = self.account_by_id(acct.id) else {
+                continue;
+            };
+            let ua = self.latest_agy_user_agent();
+            let fetched_at = now_ms();
+            let Ok(groups) = fetch_agy_quota_summary(
+                &live.credential,
+                &self.settings().upstream,
+                ua.as_deref(),
+                live.project_id.as_deref(),
+            )
+            .await
+            else {
+                continue;
+            };
+            self.am.update_agy_quota_at(acct.id, groups, None, fetched_at);
+            if self.am.heal_auth_revoked(acct.id) {
+                healed += 1;
+            }
+        }
+        if healed > 0 {
+            self.save_quota_snapshot_now();
+        }
+        healed
     }
 
     async fn refresh_grok_account(&self, acct: &AcquiredAccount, ver: Option<&str>) -> Result<(), String> {
@@ -1517,6 +1579,7 @@ impl WarmupController {
                     }
                     _ = sweep_tick.tick() => {
                         self.am.refresh_lapsed_tokens().await;
+                        self.heal_auth_revoked_agy().await;
                     }
                     _ = async {
                         if let Some(ref mut wt) = warmup_tick {
@@ -2373,5 +2436,68 @@ mod tests {
             .unwrap();
         tokio::time::sleep(STARTUP_SETTLE + Duration::from_millis(300)).await;
         assert_eq!(up.hits("/backend-api/wham/usage"), 0, "no startup poll after shutdown");
+    }
+
+    #[tokio::test]
+    async fn auth_revoked_agy_account_heals_only_on_a_fresh_token_and_a_quota_200_paced_per_account() {
+        let refresh_ok = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ok = refresh_ok.clone();
+        let reset = iso_in(3_600_000);
+        let up = mock(move |s| {
+            if s.target == "/token" {
+                return if ok.load(Ordering::SeqCst) {
+                    reply(200, r#"{"access_token":"agy-new","expires_in":3600}"#)
+                } else {
+                    reply(503, r#"{"error":"backend_error"}"#)
+                };
+            }
+            if s.target == "/v1internal:retrieveUserQuotaSummary" {
+                return reply(
+                    200,
+                    &json!({ "groups": [{ "displayName": "Gemini", "buckets": [
+                        { "bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 0.6, "resetTime": reset }
+                    ] }] })
+                    .to_string(),
+                );
+            }
+            reply(404, "{}")
+        })
+        .await;
+        let mut cfg = config(PoolKind::Agy, &up.url(""), vec![oauth("a", PoolKind::Agy)]);
+        cfg.agy_token_url = Some(up.url("/token"));
+        cfg.agy_oauth_client_id = Some("test-agy-client-id".to_string());
+        cfg.agy_oauth_client_secret = Some("test-agy-client-secret".to_string());
+        let w = controller(&cfg);
+        let id = id_of(&w, "a");
+        w.am.mark_authentication_error(id, "auth-revoked");
+        let reason = |w: &WarmupController| w.am.get_status(true)["accounts"][0]["errorReason"].clone();
+
+        // A failed refresh changes nothing and never reaches the quota call.
+        assert_eq!(w.heal_auth_revoked_agy().await, 0);
+        assert_eq!(reason(&w), "auth-revoked");
+        assert_eq!(up.hits("/token"), 1);
+        assert_eq!(up.hits("/v1internal:retrieveUserQuotaSummary"), 0);
+
+        // Paced: the next sweep inside the retry window does not try again.
+        refresh_ok.store(true, Ordering::SeqCst);
+        assert_eq!(w.heal_auth_revoked_agy().await, 0);
+        assert_eq!(up.hits("/token"), 1);
+
+        // Past the window: fresh token + quota 200 heal the account.
+        w.inner.lock().unwrap().agy_heal_attempt_at.insert(id, now_ms() - REFRESH_SWEEP_RETRY_MS);
+        assert_eq!(w.heal_auth_revoked_agy().await, 1);
+        let st = w.am.get_status(true);
+        assert_eq!(st["accounts"][0]["status"], "active", "{st}");
+        let quota_call = up
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|s| s.target == "/v1internal:retrieveUserQuotaSummary")
+            .cloned()
+            .unwrap();
+        assert_eq!(quota_call.header("authorization"), Some("Bearer agy-new"));
+        assert!(w.am.agy_quota_at(id).is_some(), "the healing reading is kept");
+        assert!(w.am.auth_revoked_agy_accounts().is_empty());
     }
 }

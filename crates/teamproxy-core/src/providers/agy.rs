@@ -19,6 +19,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
 use url::Url;
 
@@ -672,14 +673,80 @@ impl AgyGroups {
     }
 }
 
-pub fn agy_model_group(model: Option<&str>) -> Option<&'static str> {
-    let m = model.filter(|s| !s.is_empty())?;
-    let lower = m.to_ascii_lowercase();
-    if lower.starts_with("claude-") || lower.starts_with("gpt-") {
-        Some("3p")
-    } else {
-        Some("gemini")
+/// Model-name prefixes of the third-party (`3p`) quota group.
+const AGY_3P_MODEL_PREFIXES: &[&str] = &["claude", "gpt", "chatgpt"];
+/// Metadata fields of a `fetchAvailableModels` entry naming what a placeholder key really is.
+const AGY_MODEL_DISPLAY_FIELDS: &[&str] = &["displayName", "label", "model", "modelName"];
+
+/// `claude*`/`gpt*`/`chatgpt*` or an OpenAI `o<digits>` series name (`o3`, `o4-mini`), after
+/// dropping any `vendor/` or `models/` path prefix. Whitespace splits display names into words.
+fn is_agy_3p_model_name(raw: &str) -> bool {
+    raw.split_whitespace().any(|word| {
+        let lower = word.to_ascii_lowercase();
+        let name = lower.rsplit('/').next().unwrap_or(&lower);
+        if AGY_3P_MODEL_PREFIXES.iter().any(|p| name.starts_with(p)) {
+            return true;
+        }
+        name.strip_prefix('o').is_some_and(|rest| {
+            let series = rest.split('-').next().unwrap_or("");
+            !series.is_empty() && series.bytes().all(|b| b.is_ascii_digit())
+        })
+    })
+}
+
+static AGY_GROUP_HINTS: OnceLock<RwLock<HashMap<String, &'static str>>> = OnceLock::new();
+
+fn agy_group_hints() -> &'static RwLock<HashMap<String, &'static str>> {
+    AGY_GROUP_HINTS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Insert `fresh` hints; past the cap keep only this response's keys (it is the live catalog).
+fn merge_group_hints(map: &mut HashMap<String, &'static str>, fresh: Vec<(String, &'static str)>) {
+    let fresh: Vec<_> = fresh.into_iter().take(AGY_MODEL_CATALOG_MAX_ENTRIES).collect();
+    let keep: BTreeSet<String> = fresh.iter().map(|(k, _)| k.clone()).collect();
+    map.extend(fresh);
+    if map.len() > AGY_MODEL_CATALOG_MAX_ENTRIES {
+        map.retain(|k, _| keep.contains(k));
     }
+}
+
+/// Record each `models` key's quota group from its display metadata (`displayName`, `label`,
+/// `model`, ...) so opaque keys like `MODEL_PLACEHOLDER_M532` route to the right group.
+/// Entries without any display metadata are skipped (they stay on the default `gemini`).
+pub fn record_agy_model_group_hints(models: &serde_json::Map<String, Value>) {
+    let fresh: Vec<(String, &'static str)> = models
+        .iter()
+        .filter_map(|(key, entry)| {
+            let names: Vec<&str> = AGY_MODEL_DISPLAY_FIELDS
+                .iter()
+                .filter_map(|f| entry.get(*f).and_then(Value::as_str))
+                .filter(|s| !s.trim().is_empty())
+                .collect();
+            if names.is_empty() {
+                return None;
+            }
+            let group = if names.iter().any(|n| is_agy_3p_model_name(n)) { "3p" } else { "gemini" };
+            Some((key.trim().to_ascii_lowercase(), group))
+        })
+        .collect();
+    if fresh.is_empty() {
+        return;
+    }
+    let mut map = agy_group_hints().write().unwrap_or_else(|e| e.into_inner());
+    merge_group_hints(&mut map, fresh);
+}
+
+pub fn agy_model_group(model: Option<&str>) -> Option<&'static str> {
+    let m = model.map(str::trim).filter(|s| !s.is_empty())?;
+    if is_agy_3p_model_name(m) {
+        return Some("3p");
+    }
+    let hint = agy_group_hints()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&m.to_ascii_lowercase())
+        .copied();
+    Some(hint.unwrap_or("gemini"))
 }
 
 pub fn is_agy_inference_path(url: &str) -> bool {
@@ -714,10 +781,17 @@ impl AgyModelCatalog {
         now: i64,
         ttl_ms: i64,
     ) -> Option<(Vec<u8>, usize)> {
-        if body.is_empty() || ttl_ms <= 0 {
+        if body.is_empty() {
             return None;
         }
         let mut root: Value = serde_json::from_slice(body).ok()?;
+        // Group hints first: they matter even when preservation itself is off or skipped.
+        if let Some(models) = root.get("models").and_then(Value::as_object) {
+            record_agy_model_group_hints(models);
+        }
+        if ttl_ms <= 0 {
+            return None;
+        }
         let obj = root.as_object_mut()?;
         if obj.contains_key("error") {
             return None;
@@ -787,7 +861,23 @@ fn bucket_group(bucket: &Value, group: &Value) -> Option<&'static str> {
     }
 }
 
+/// Window names (`window` field or `bucketId` suffix) for the 5-hour and weekly buckets.
+const AGY_5H_WINDOW_NAMES: &[&str] = &["5h", "5hour"];
+const AGY_WEEKLY_WINDOW_NAMES: &[&str] = &["weekly", "7d"];
+
+/// Conservative merge of duplicate buckets for one group window: the higher utilization wins
+/// (an unmeasured `None` never beats a reading); a tie keeps the later reset.
+fn worse_agy_window(current: AgyWindow, incoming: AgyWindow) -> AgyWindow {
+    let rank = |w: &AgyWindow| w.utilization.unwrap_or(f64::NEG_INFINITY);
+    match rank(&incoming).partial_cmp(&rank(&current)) {
+        Some(std::cmp::Ordering::Greater) => incoming,
+        Some(std::cmp::Ordering::Equal) if incoming.reset > current.reset => incoming,
+        _ => current,
+    }
+}
+
 pub fn parse_agy_quota_summary(payload: &Value) -> AgyGroups {
+    let now = now_ms();
     let mut out = AgyGroups::default();
     let Some(groups) = payload.get("groups").and_then(|v| v.as_array()) else {
         return out;
@@ -812,27 +902,29 @@ pub fn parse_agy_quota_summary(payload: &Value) -> AgyGroups {
                         .and_then(|id| id.rsplit('-').next())
                 })
                 .unwrap_or("");
-            let is_5h = window == "5h";
-            let is_weekly = window == "weekly";
+            let is_5h = AGY_5H_WINDOW_NAMES.contains(&window);
+            let is_weekly = AGY_WEEKLY_WINDOW_NAMES.contains(&window);
             if !is_5h && !is_weekly {
                 continue;
             }
-            let remaining = json_finite_f64(bucket.get("remainingFraction"));
             let reset = bucket
                 .get("resetTime")
                 .and_then(|v| v.as_str())
                 .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
                 .map(|dt| dt.timestamp_millis());
-            let w = AgyWindow {
-                utilization: remaining.map(|r| (1.0 - r).clamp(0.0, 1.0)),
-                reset,
+            let raw_remaining = bucket.get("remainingFraction");
+            // proto3 omits `remainingFraction: 0.0`; a live bucket (future reset) without it is
+            // fully used. No reset (or a past one) means we cannot tell, so it stays unmeasured.
+            let omitted = matches!(raw_remaining, None | Some(Value::Null));
+            let utilization = match json_finite_f64(raw_remaining) {
+                Some(r) => Some((1.0 - r).clamp(0.0, 1.0)),
+                None if omitted && reset.is_some_and(|r| r > now) => Some(1.0),
+                None => None,
             };
+            let w = AgyWindow { utilization, reset };
             if let Some(entry) = out.get_mut(name) {
-                if is_5h {
-                    entry.five_hour = w;
-                } else {
-                    entry.weekly = w;
-                }
+                let slot = if is_5h { &mut entry.five_hour } else { &mut entry.weekly };
+                *slot = worse_agy_window(slot.clone(), w);
             }
         }
     }
@@ -881,7 +973,67 @@ pub struct Agy429Classification {
     pub retry_delay_ms: Option<i64>,
 }
 
-pub fn classify_agy_429(body: &[u8], _headers: &http::HeaderMap) -> Agy429Classification {
+/// `ErrorInfo.reason` prefixes of short-lived limits (not this account's quota).
+const AGY_TRANSIENT_429_REASON_PREFIXES: &[&str] = &[
+    "RATE_LIMIT_EXCEEDED",
+    "USER_RATE_LIMIT_EXCEEDED",
+    "SERVER_OVERLOADED",
+    "CONCURRENT_REQUEST_LIMIT",
+];
+const AGY_CAPACITY_429_REASON_PREFIX: &str = "MODEL_CAPACITY";
+
+/// Go `time.Duration` text (`1h2m3.5s`, `12s`, `500ms`, protobuf `2.5s`) → ms. Negative,
+/// non-finite or malformed text is `None`.
+fn parse_go_duration_ms(text: &str) -> Option<i64> {
+    const UNITS_MS: &[(&str, f64)] = &[
+        ("ns", 1e-6),
+        ("us", 1e-3),
+        ("µs", 1e-3),
+        ("μs", 1e-3),
+        ("ms", 1.0),
+        ("s", 1_000.0),
+        ("m", 60_000.0),
+        ("h", 3_600_000.0),
+    ];
+    let mut rest = text.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    let mut total = 0.0_f64;
+    while !rest.is_empty() {
+        let num_len = rest
+            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .unwrap_or(rest.len());
+        let value: f64 = rest[..num_len].parse().ok()?;
+        rest = &rest[num_len..];
+        let unit_len = rest
+            .find(|c: char| c.is_ascii_digit() || c == '.')
+            .unwrap_or(rest.len());
+        let factor = UNITS_MS.iter().find(|(u, _)| *u == &rest[..unit_len])?.1;
+        rest = &rest[unit_len..];
+        total += value * factor;
+    }
+    total.is_finite().then(|| total.round() as i64)
+}
+
+/// RFC3339 / HTTP-date instant → ms left from `now` (a past instant is `0`).
+fn ms_until(at_ms: i64, now: i64) -> i64 {
+    at_ms.saturating_sub(now).max(0)
+}
+
+/// HTTP `Retry-After`: delta-seconds or an HTTP-date.
+fn retry_after_header_ms(headers: &http::HeaderMap, now: i64) -> Option<i64> {
+    let raw = headers.get(http::header::RETRY_AFTER)?.to_str().ok()?.trim();
+    if let Ok(secs) = raw.parse::<f64>() {
+        return (secs.is_finite() && secs >= 0.0).then(|| (secs * 1000.0).round() as i64);
+    }
+    DateTime::parse_from_rfc2822(raw)
+        .ok()
+        .map(|dt| ms_until(dt.timestamp_millis(), now))
+}
+
+pub fn classify_agy_429(body: &[u8], headers: &http::HeaderMap) -> Agy429Classification {
+    let now = now_ms();
     let mut root: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     if let Value::Array(mut arr) = root {
         root = arr.drain(..).next().unwrap_or(Value::Null);
@@ -891,35 +1043,48 @@ pub fn classify_agy_429(body: &[u8], _headers: &http::HeaderMap) -> Agy429Classi
         .and_then(|e| e.get("details"))
         .and_then(|d| d.as_array());
     let mut reason: Option<String> = None;
-    let mut retry_delay_ms: Option<i64> = None;
-    if let Some(list) = details {
-        for detail in list {
-            let kind = detail.get("@type").and_then(|v| v.as_str()).unwrap_or("");
-            if reason.is_none() && kind.ends_with("google.rpc.ErrorInfo") {
+    let mut retry_info_ms: Option<i64> = None;
+    let mut reset_delay_ms: Option<i64> = None;
+    let mut reset_stamp_ms: Option<i64> = None;
+    for detail in details.into_iter().flatten() {
+        let kind = detail.get("@type").and_then(|v| v.as_str()).unwrap_or("");
+        if kind.ends_with("google.rpc.ErrorInfo") {
+            if reason.is_none() {
                 reason = detail
                     .get("reason")
                     .and_then(|v| v.as_str())
                     .map(str::to_string);
             }
-            if retry_delay_ms.is_none() && kind.ends_with("google.rpc.RetryInfo") {
-                if let Some(delay) = detail.get("retryDelay").and_then(|v| v.as_str()) {
-                    if let Some(secs_str) = delay.trim().strip_suffix('s') {
-                        if let Ok(secs) = secs_str.parse::<f64>() {
-                            if secs.is_finite() && secs >= 0.0 {
-                                retry_delay_ms = Some((secs * 1000.0).round() as i64);
-                            }
-                        }
-                    }
-                }
-            }
+            let meta = detail.get("metadata");
+            let meta_str = |key: &str| meta.and_then(|m| m.get(key)).and_then(Value::as_str);
+            reset_delay_ms = reset_delay_ms
+                .or_else(|| meta_str("quotaResetDelay").and_then(parse_go_duration_ms));
+            reset_stamp_ms = reset_stamp_ms.or_else(|| {
+                meta_str("quotaResetTimeStamp")
+                    .and_then(|s| DateTime::parse_from_rfc3339(s.trim()).ok())
+                    .map(|dt| ms_until(dt.timestamp_millis(), now))
+            });
+        }
+        if retry_info_ms.is_none() && kind.ends_with("google.rpc.RetryInfo") {
+            retry_info_ms = detail
+                .get("retryDelay")
+                .and_then(|v| v.as_str())
+                .and_then(parse_go_duration_ms);
         }
     }
-    let capacity = reason
-        .as_deref()
-        .is_some_and(|r| r.starts_with("MODEL_CAPACITY"));
+    let retry_delay_ms = retry_info_ms
+        .or(reset_delay_ms)
+        .or(reset_stamp_ms)
+        .or_else(|| retry_after_header_ms(headers, now));
+    let r = reason.as_deref().unwrap_or("");
+    let capacity = r.starts_with(AGY_CAPACITY_429_REASON_PREFIX);
+    let transient = !capacity
+        && AGY_TRANSIENT_429_REASON_PREFIXES
+            .iter()
+            .any(|p| r.starts_with(p));
     Agy429Classification {
         capacity,
-        transient: false,
+        transient,
         reason,
         retry_delay_ms,
     }
@@ -1230,5 +1395,228 @@ mod tests {
         assert!(g.third_party.weekly.utilization.is_none());
         let null_group: AgyGroups = serde_json::from_value(json!({ "3p": null })).unwrap();
         assert!(null_group.gemini.blocked_until.is_none());
+    }
+
+    const FUTURE_RFC3339: &str = "2099-01-01T00:00:00Z";
+    const PAST_RFC3339: &str = "2000-01-01T00:00:00Z";
+
+    #[test]
+    fn quota_summary_omitted_remaining_with_future_reset_is_fully_used() {
+        // proto3 drops `remainingFraction: 0.0`; a live bucket with a future reset is exhausted.
+        let payload = json!({ "groups": [{ "buckets": [
+            { "bucketId": "gemini-5h", "resetTime": FUTURE_RFC3339 },
+            { "bucketId": "3p-weekly", "window": "weekly", "remainingFraction": null,
+              "resetTime": FUTURE_RFC3339 }
+        ]}]});
+        let g = parse_agy_quota_summary(&payload);
+        assert_eq!(g.gemini.five_hour.utilization, Some(1.0));
+        assert!(g.gemini.five_hour.reset.is_some());
+        assert_eq!(g.third_party.weekly.utilization, Some(1.0));
+        // Missing bucket stays unmeasured.
+        assert!(g.gemini.weekly.utilization.is_none());
+    }
+
+    #[test]
+    fn quota_summary_omitted_remaining_without_future_reset_stays_unmeasured() {
+        let payload = json!({ "groups": [{ "buckets": [
+            { "bucketId": "gemini-5h" },
+            { "bucketId": "gemini-weekly", "resetTime": "not-a-time" },
+            { "bucketId": "3p-5h", "resetTime": PAST_RFC3339 }
+        ]}]});
+        let g = parse_agy_quota_summary(&payload);
+        assert!(g.gemini.five_hour.utilization.is_none());
+        assert!(g.gemini.weekly.utilization.is_none());
+        assert!(g.third_party.five_hour.utilization.is_none());
+        assert!(g.third_party.five_hour.reset.is_some());
+    }
+
+    #[test]
+    fn quota_summary_keeps_the_worst_bucket_per_group_window() {
+        let payload = json!({ "groups": [
+            { "buckets": [
+                { "bucketId": "3p-5h", "remainingFraction": 0.1, "resetTime": "2099-01-02T00:00:00Z" },
+                { "bucketId": "3p-weekly", "remainingFraction": 0.4 }
+            ]},
+            { "buckets": [
+                { "bucketId": "3p-5h", "remainingFraction": 0.9, "resetTime": "2099-01-01T00:00:00Z" },
+                { "bucketId": "3p-weekly", "resetTime": "not-a-time" }
+            ]}
+        ]});
+        let g = parse_agy_quota_summary(&payload);
+        let worst_5h = g.third_party.five_hour;
+        assert!((worst_5h.utilization.unwrap() - 0.9).abs() < 1e-9);
+        assert_eq!(
+            worst_5h.reset,
+            Some(DateTime::parse_from_rfc3339("2099-01-02T00:00:00Z").unwrap().timestamp_millis())
+        );
+        // An unmeasured (None) duplicate never erases a measured reading.
+        assert!((g.third_party.weekly.utilization.unwrap() - 0.6).abs() < 1e-9);
+    }
+
+    #[test]
+    fn quota_summary_accepts_5hour_and_7d_window_names() {
+        let payload = json!({ "groups": [{ "buckets": [
+            { "bucketId": "gemini-x", "window": "5hour", "remainingFraction": 0.75 },
+            { "bucketId": "gemini-7d", "remainingFraction": 0.5 },
+            { "bucketId": "3p-5hour", "remainingFraction": 0.25 },
+            { "bucketId": "3p-y", "window": "7d", "remainingFraction": 1.0 }
+        ]}]});
+        let g = parse_agy_quota_summary(&payload);
+        assert_eq!(g.gemini.five_hour.utilization, Some(0.25));
+        assert_eq!(g.gemini.weekly.utilization, Some(0.5));
+        assert_eq!(g.third_party.five_hour.utilization, Some(0.75));
+        assert_eq!(g.third_party.weekly.utilization, Some(0.0));
+    }
+
+    fn rpc_429(details: Value) -> Vec<u8> {
+        serde_json::to_vec(&json!({ "error": { "code": 429, "details": details } })).unwrap()
+    }
+
+    fn error_info(reason: &str, metadata: Value) -> Value {
+        json!({ "@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": reason,
+                "metadata": metadata })
+    }
+
+    #[test]
+    fn classify_429_reads_quota_reset_delay_go_durations() {
+        let none = http::HeaderMap::new();
+        for (delay, ms) in [("1h2m3.5s", 3_723_500), ("12s", 12_000), ("500ms", 500)] {
+            let body = rpc_429(json!([error_info(
+                "QUOTA_EXHAUSTED",
+                json!({ "quotaResetDelay": delay })
+            )]));
+            assert_eq!(classify_agy_429(&body, &none).retry_delay_ms, Some(ms), "{delay}");
+        }
+        // RetryInfo wins over ErrorInfo metadata.
+        let body = rpc_429(json!([
+            error_info("QUOTA_EXHAUSTED", json!({ "quotaResetDelay": "1h" })),
+            { "@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "2.5s" }
+        ]));
+        assert_eq!(classify_agy_429(&body, &none).retry_delay_ms, Some(2_500));
+        // Negative / garbage delays are skipped, falling through to the next source.
+        let body = rpc_429(json!([error_info(
+            "QUOTA_EXHAUSTED",
+            json!({ "quotaResetDelay": "-5s", "quotaResetTimeStamp": PAST_RFC3339 })
+        )]));
+        assert_eq!(classify_agy_429(&body, &none).retry_delay_ms, Some(0));
+    }
+
+    #[test]
+    fn classify_429_reads_quota_reset_timestamp_then_retry_after_header() {
+        let none = http::HeaderMap::new();
+        let body = rpc_429(json!([error_info(
+            "QUOTA_EXHAUSTED",
+            json!({ "quotaResetTimeStamp": FUTURE_RFC3339 })
+        )]));
+        assert!(classify_agy_429(&body, &none).retry_delay_ms.unwrap() > 0);
+
+        let mut secs = http::HeaderMap::new();
+        secs.insert(http::header::RETRY_AFTER, http::HeaderValue::from_static("7"));
+        let bare = rpc_429(json!([error_info("QUOTA_EXHAUSTED", json!({}))]));
+        assert_eq!(classify_agy_429(&bare, &secs).retry_delay_ms, Some(7_000));
+        // Body metadata outranks the header.
+        let body = rpc_429(json!([error_info("X", json!({ "quotaResetDelay": "3s" }))]));
+        assert_eq!(classify_agy_429(&body, &secs).retry_delay_ms, Some(3_000));
+
+        let mut date = http::HeaderMap::new();
+        date.insert(
+            http::header::RETRY_AFTER,
+            http::HeaderValue::from_static("Thu, 01 Jan 2099 00:00:00 GMT"),
+        );
+        assert!(classify_agy_429(b"", &date).retry_delay_ms.unwrap() > 0);
+        let mut past = http::HeaderMap::new();
+        past.insert(
+            http::header::RETRY_AFTER,
+            http::HeaderValue::from_static("Sat, 01 Jan 2000 00:00:00 GMT"),
+        );
+        assert_eq!(classify_agy_429(b"", &past).retry_delay_ms, Some(0));
+        let mut bad = http::HeaderMap::new();
+        bad.insert(http::header::RETRY_AFTER, http::HeaderValue::from_static("-3"));
+        assert_eq!(classify_agy_429(b"", &bad).retry_delay_ms, None);
+    }
+
+    #[test]
+    fn classify_429_separates_transient_capacity_and_quota() {
+        let none = http::HeaderMap::new();
+        for reason in [
+            "RATE_LIMIT_EXCEEDED",
+            "USER_RATE_LIMIT_EXCEEDED",
+            "SERVER_OVERLOADED",
+            "CONCURRENT_REQUEST_LIMIT",
+        ] {
+            let c = classify_agy_429(&rpc_429(json!([error_info(reason, json!({}))])), &none);
+            assert!(c.transient && !c.capacity, "{reason}");
+        }
+        let c = classify_agy_429(
+            &rpc_429(json!([error_info("MODEL_CAPACITY_EXHAUSTED", json!({}))])),
+            &none,
+        );
+        assert!(c.capacity && !c.transient);
+        for reason in ["QUOTA_EXHAUSTED", "SOMETHING_NEW"] {
+            let c = classify_agy_429(&rpc_429(json!([error_info(reason, json!({}))])), &none);
+            assert!(!c.capacity && !c.transient, "{reason}");
+        }
+        let c = classify_agy_429(b"not json", &none);
+        assert!(!c.capacity && !c.transient && c.reason.is_none());
+    }
+
+    #[test]
+    fn model_group_normalizes_prefixes_and_o_series() {
+        for m in [
+            "claude-sonnet-4-5",
+            " models/claude-opus-4 ",
+            "anthropic/claude-3",
+            "openai/gpt-oss-120b",
+            "GPT-5",
+            "chatgpt-4o-latest",
+            "o1",
+            "o3",
+            "o4-mini",
+            "openai/o3-pro",
+        ] {
+            assert_eq!(agy_model_group(Some(m)), Some("3p"), "{m}");
+        }
+        for m in ["gemini-3-pro", "models/gemini-2.5-flash", "google/gemini-3", "omni-x", "o3x"] {
+            assert_eq!(agy_model_group(Some(m)), Some("gemini"), "{m}");
+        }
+        assert_eq!(agy_model_group(Some("   ")), None);
+        assert_eq!(agy_model_group(None), None);
+    }
+
+    #[test]
+    fn model_group_uses_catalog_hints_for_placeholders() {
+        let key = "MODEL_PLACEHOLDER_W1TEST_A";
+        assert_eq!(agy_model_group(Some(key)), Some("gemini"));
+        let mut catalog = AgyModelCatalog::default();
+        let body = serde_json::to_vec(&json!({ "models": {
+            key: { "displayName": "Claude Sonnet 4.5" },
+            "MODEL_PLACEHOLDER_W1TEST_B": { "label": "Gemini 3 Pro" },
+            "MODEL_PLACEHOLDER_W1TEST_C": { "quotaInfo": {} }
+        }}))
+        .unwrap();
+        // Hints are recorded even when the catalog TTL is disabled (early return).
+        assert!(catalog.preserve_response(&body, 0, 0).is_none());
+        assert_eq!(agy_model_group(Some(key)), Some("3p"));
+        assert_eq!(agy_model_group(Some(&key.to_ascii_lowercase())), Some("3p"));
+        assert_eq!(agy_model_group(Some("MODEL_PLACEHOLDER_W1TEST_B")), Some("gemini"));
+        assert_eq!(agy_model_group(Some("MODEL_PLACEHOLDER_W1TEST_C")), Some("gemini"));
+
+        // A remap to Gemini overwrites the stale 3P hint.
+        let mut remap = serde_json::Map::new();
+        remap.insert(key.to_string(), json!({ "model": "gemini-3-flash" }));
+        record_agy_model_group_hints(&remap);
+        assert_eq!(agy_model_group(Some(key)), Some("gemini"));
+    }
+
+    #[test]
+    fn group_hint_map_is_bounded_to_the_freshest_response() {
+        let mut map: HashMap<String, &'static str> = HashMap::new();
+        map.insert("stale".into(), "3p");
+        let fresh: Vec<(String, &'static str)> = (0..=AGY_MODEL_CATALOG_MAX_ENTRIES)
+            .map(|i| (format!("k{i}"), "gemini"))
+            .collect();
+        merge_group_hints(&mut map, fresh);
+        assert_eq!(map.len(), AGY_MODEL_CATALOG_MAX_ENTRIES);
+        assert!(!map.contains_key("stale"));
     }
 }

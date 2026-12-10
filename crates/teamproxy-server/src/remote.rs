@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use teamproxy_core::account_manager::threshold_consistent_pct;
@@ -517,6 +518,11 @@ pub fn build_teamproxy_status(
                 "rank": a.get("rank").cloned().unwrap_or(Value::Null),
                 "state": account_state(a, now_ms),
                 "usable": a.get("usable").and_then(|v| v.as_bool()).unwrap_or(true),
+                // Concurrency slots as the account manager reports them (`saturated` is its
+                // `inflight >= maxConcurrent` verdict), so a remote status can show a full account.
+                "inflight": inflight,
+                "maxConcurrent": a.get("maxConcurrent").cloned().unwrap_or(Value::Null),
+                "saturated": a.get("saturated").and_then(|v| v.as_bool()).unwrap_or(false),
                 "session": session,
                 "fiveHourWindow": sws,
                 "weekly": weekly,
@@ -727,6 +733,18 @@ pub async fn start_remote_relay_with_timeouts(
     remote_token: String,
     timeouts: RelayTimeouts,
 ) -> Result<(u16, watch::Sender<bool>)> {
+    let (port, shut_tx, _) = start_remote_relay_tracked(bind_port, remote_url, remote_token, timeouts).await?;
+    Ok((port, shut_tx))
+}
+
+/// [`start_remote_relay_with_timeouts`] that also returns the number of open client
+/// connections (`0` = idle; the binary upgrade watcher drains the relay only then).
+pub async fn start_remote_relay_tracked(
+    bind_port: u16,
+    remote_url: String,
+    remote_token: String,
+    timeouts: RelayTimeouts,
+) -> Result<(u16, watch::Sender<bool>, Arc<AtomicUsize>)> {
     // The relay injects the token into every request, so both are checked before listening:
     // a malformed origin or a token with non-printable bytes must not reach the wire.
     if !valid_remote_token(&remote_token) {
@@ -747,6 +765,8 @@ pub async fn start_remote_relay_with_timeouts(
         },
         false,
     )?);
+    let open_connections = Arc::new(AtomicUsize::new(0));
+    let counter = open_connections.clone();
 
     tokio::spawn(async move {
         loop {
@@ -757,7 +777,10 @@ pub async fn start_remote_relay_with_timeouts(
                     let target_base = target_base.clone();
                     let token = token.clone();
                     let client = client.clone();
+                    counter.fetch_add(1, Ordering::AcqRel);
+                    let open = OpenConnection(counter.clone());
                     tokio::spawn(async move {
+                        let _open = open;
                         let io = TokioIo::new(stream);
                         let svc = service_fn(move |req: Request<Incoming>| {
                             let target_base = target_base.clone();
@@ -778,7 +801,16 @@ pub async fn start_remote_relay_with_timeouts(
         }
     });
 
-    Ok((port, shut_tx))
+    Ok((port, shut_tx, open_connections))
+}
+
+/// One open relay connection; dropping it (connection closed or its task cancelled) releases it.
+struct OpenConnection(Arc<AtomicUsize>);
+
+impl Drop for OpenConnection {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 fn relay_full_body(bytes: impl Into<Bytes>) -> RelayBoxBody {
@@ -1708,5 +1740,27 @@ mod tests {
         });
         let status_max = build_teamproxy_status(&with_inflight, PoolKind::Anthropic, "2.0.20", Value::Null, Value::Null, 1);
         assert_eq!(status_max["requests"]["active"], 3);
+    }
+
+    #[test]
+    fn teamproxy_status_accounts_carry_concurrency_slots_and_saturation() {
+        let snap = json!({
+            "accounts": [
+                { "name": "a", "inflight": 1, "maxConcurrent": 1, "saturated": true, "enabled": true, "usable": true },
+                { "name": "b", "inflight": 0, "maxConcurrent": 2, "saturated": false, "enabled": true, "usable": false },
+                { "name": "c", "enabled": true, "usable": true },
+            ]
+        });
+        let st = build_teamproxy_status(&snap, PoolKind::Agy, "2.0.21", Value::Null, Value::Null, 0);
+        let a = &st["accounts"][0];
+        assert_eq!((a["inflight"].clone(), a["maxConcurrent"].clone(), a["saturated"].clone()), (json!(1), json!(1), json!(true)));
+        // Existing consumer fields stay as they were.
+        assert_eq!(a["state"], "busy");
+        assert_eq!(a["usable"], true);
+        assert_eq!(st["accounts"][1]["saturated"], false);
+        assert_eq!(st["accounts"][1]["state"], "limit");
+        // A snapshot without slot data (older account manager) reads as not saturated.
+        assert_eq!(st["accounts"][2]["saturated"], false);
+        assert!(st["accounts"][2]["maxConcurrent"].is_null());
     }
 }

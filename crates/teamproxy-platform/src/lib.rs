@@ -813,6 +813,29 @@ pub struct ProcessIdentity {
     pub command_contains: Option<String>,
 }
 
+/// What a file on disk is right now: `(dev, ino)` on Unix (a rename-swapped binary gets a new
+/// inode), plus length and modification time everywhere (an in-place copy changes those).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FileFingerprint {
+    pub dev_ino: Option<(u64, u64)>,
+    pub len: u64,
+    pub modified_ns: Option<u128>,
+}
+
+/// [`FileFingerprint`] of `path` (following links), or `None` when it cannot be read.
+pub fn file_fingerprint(path: &Path) -> Option<FileFingerprint> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some(FileFingerprint {
+        dev_ino: imp::file_dev_ino(&meta),
+        len: meta.len(),
+        modified_ns: meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos()),
+    })
+}
+
 /// Name of the current platform (`"macos"`, `"linux"`, `"windows"`).
 pub fn platform_name() -> &'static str {
     imp::PLATFORM_NAME

@@ -3,8 +3,6 @@
 //! One ON/OFF setting (`autoUpdate` in `~/.config/teamproxy-gui.json`) is read by the GUI, the CLI
 //! (`teamproxy self-update --auto on|off|status`) and every headless pool server. Other fields of
 //! that file are preserved verbatim on every write.
-//!
-//! Contract (group lead): signatures are fixed; bodies are owned by the auto-update lane.
 
 use anyhow::Result;
 use std::path::{Path, PathBuf};
@@ -71,5 +69,121 @@ mod marker_tests {
         assert_eq!(read_applied_marker_at(&path), Some(m));
         std::fs::write(&path, "{not json").unwrap();
         assert!(read_applied_marker_at(&path).is_none());
+    }
+}
+
+// ── Shared `autoUpdate` preference (GUI ↔ CLI ↔ headless servers) ─────────
+
+/// `autoUpdate` when the file, the field or a readable value is missing: on.
+pub const AUTO_UPDATE_DEFAULT: bool = true;
+/// The one field of the preferences file this module changes.
+pub const AUTO_UPDATE_KEY: &str = "autoUpdate";
+const PREFS_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// `TEAMPROXY_DISABLE_AUTO_UPDATE` is set to anything but empty / `0` / `false` / `no` / `off`.
+pub fn auto_update_disabled_by_env() -> bool {
+    env_value_disables(std::env::var(DISABLE_AUTO_UPDATE_ENV).ok().as_deref())
+}
+
+fn env_value_disables(value: Option<&str>) -> bool {
+    value.map(str::trim).is_some_and(|v| {
+        !v.is_empty() && !["0", "false", "no", "off"].iter().any(|off| v.eq_ignore_ascii_case(off))
+    })
+}
+
+/// The preferences file as a JSON object (missing, unreadable or non-object → empty), so a writer
+/// can change one field and keep every other one — including fields this build does not know.
+pub fn read_prefs_at(path: &Path) -> serde_json::Map<String, serde_json::Value> {
+    match std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()) {
+        Some(serde_json::Value::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    }
+}
+
+/// The `autoUpdate` rule every reader shares: a boolean value wins, anything else is the default.
+pub fn auto_update_enabled_in(prefs: &serde_json::Map<String, serde_json::Value>) -> bool {
+    prefs.get(AUTO_UPDATE_KEY).and_then(serde_json::Value::as_bool).unwrap_or(AUTO_UPDATE_DEFAULT)
+}
+
+/// Locked read → `change` → atomic save of the preferences file at `path`. Every writer (GUI,
+/// CLI, servers) goes through here, so concurrent writers never drop each other's fields.
+pub fn modify_prefs_at<T>(
+    path: &Path,
+    change: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> Result<T>,
+) -> Result<T> {
+    let _lock = crate::config::acquire_config_lock(path, PREFS_LOCK_TIMEOUT)?;
+    let mut prefs = read_prefs_at(path);
+    let out = change(&mut prefs)?;
+    let text = serde_json::to_string_pretty(&serde_json::Value::Object(prefs))?;
+    teamproxy_platform::write_atomic_file(path, format!("{text}\n").as_bytes(), false)?;
+    Ok(out)
+}
+
+pub fn load_auto_update_enabled_at(path: &Path) -> bool {
+    auto_update_enabled_in(&read_prefs_at(path))
+}
+
+/// Store `autoUpdate = on` at `path` (other fields kept) and return the stored value.
+pub fn set_auto_update_enabled_at(path: &Path, on: bool) -> Result<bool> {
+    modify_prefs_at(path, |prefs| {
+        prefs.insert(AUTO_UPDATE_KEY.to_string(), serde_json::Value::Bool(on));
+        Ok(on)
+    })
+}
+
+pub fn load_auto_update_enabled() -> bool {
+    load_auto_update_enabled_at(&auto_update_prefs_path())
+}
+
+pub fn set_auto_update_enabled(on: bool) -> Result<bool> {
+    set_auto_update_enabled_at(&auto_update_prefs_path(), on)
+}
+
+#[cfg(test)]
+mod prefs_tests {
+    use super::*;
+
+    #[test]
+    fn auto_update_pref_defaults_on_and_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("teamproxy-gui.json");
+        assert!(load_auto_update_enabled_at(&path), "missing file → on");
+        std::fs::write(&path, "not json").unwrap();
+        assert!(load_auto_update_enabled_at(&path), "garbage → on");
+        std::fs::write(&path, r#"{"autoUpdate":"no"}"#).unwrap();
+        assert!(load_auto_update_enabled_at(&path), "non-boolean → on");
+        assert!(!set_auto_update_enabled_at(&path, false).unwrap());
+        assert!(!load_auto_update_enabled_at(&path));
+        assert!(set_auto_update_enabled_at(&path, true).unwrap());
+        assert!(load_auto_update_enabled_at(&path));
+    }
+
+    #[test]
+    fn auto_update_write_keeps_every_other_field_including_unknown_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("teamproxy-gui.json");
+        let before = serde_json::json!({
+            "alwaysOn": true,
+            "autoUpdate": true,
+            "heldUpdateVersion": "2.0.30",
+            "pendingUpdatedFrom": "2.0.19",
+            "pendingUpdatedNote": "재시작 실패: Grok",
+            "futureField": {"nested": [1, 2, 3]},
+        });
+        std::fs::write(&path, before.to_string()).unwrap();
+        set_auto_update_enabled_at(&path, false).unwrap();
+        let mut expected = before.as_object().unwrap().clone();
+        expected.insert("autoUpdate".into(), serde_json::Value::Bool(false));
+        assert_eq!(read_prefs_at(&path), expected);
+    }
+
+    #[test]
+    fn auto_update_env_switch_reads_truthy_values_only() {
+        for off in [None, Some(""), Some(" "), Some("0"), Some("false"), Some("OFF"), Some("no")] {
+            assert!(!env_value_disables(off), "{off:?}");
+        }
+        for on in [Some("1"), Some("true"), Some("yes"), Some("TRUE")] {
+            assert!(env_value_disables(on), "{on:?}");
+        }
     }
 }

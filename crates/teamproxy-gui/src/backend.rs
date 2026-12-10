@@ -57,8 +57,7 @@ use teamproxy_platform::{
     create_unique_private_dir, default_bin_dir, default_config_dir, default_tailscale_bin,
     expand_tilde, is_process_alive, open_browser, plan_self_link, platform_name,
     private_temp_root, remove_multicall_link, resolve_binary_in_path, self_link_removable,
-    service_install, service_status, service_stop, service_uninstall, write_atomic_file,
-    LegacyService, SelfLinkPlan, ServiceConfig, ServiceStatus, TempDirGuard, SELF_LINK_NAME,
+    service_install, service_status, service_stop, service_uninstall, LegacyService, SelfLinkPlan, ServiceConfig, ServiceStatus, TempDirGuard, SELF_LINK_NAME,
 };
 use teamproxy_server::lifecycle::{
     local_server_port, notify_running_server_sync as notify_server_sync,
@@ -455,8 +454,9 @@ pub struct GuiPreferences {
     #[serde(default)]
     pub always_on: bool,
     /// Background self-update (check 5 s after start, then every 6 h). Default on; a file
-    /// written before this field existed also reads as on.
-    #[serde(default = "default_true")]
+    /// written before this field existed also reads as on. Shared with the CLI and headless
+    /// servers through `teamproxy_core::auto_update` (one rule, one file).
+    #[serde(default = "default_auto_update")]
     pub auto_update: bool,
     /// A release whose automatic install failed: not retried automatically until a manual check
     /// or a newer release.
@@ -470,34 +470,45 @@ pub struct GuiPreferences {
     /// the post-update notice on the next start and then cleared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_updated_note: Option<String>,
+    /// Fields this build does not know (written by a newer GUI/CLI), kept verbatim on save.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
-fn default_true() -> bool {
-    true
+fn default_auto_update() -> bool {
+    teamproxy_core::auto_update::AUTO_UPDATE_DEFAULT
 }
 
 impl Default for GuiPreferences {
     fn default() -> Self {
         Self {
             always_on: false,
-            auto_update: true,
+            auto_update: default_auto_update(),
             held_update_version: None,
             pending_updated_from: None,
             pending_updated_note: None,
+            extra: serde_json::Map::new(),
         }
     }
 }
 
 fn gui_prefs_path() -> PathBuf {
-    default_config_dir().join("teamproxy-gui.json")
+    teamproxy_core::auto_update::auto_update_prefs_path()
+}
+
+/// Preferences from the stored JSON object (unreadable → defaults); `autoUpdate` always follows
+/// the shared core rule so the GUI, CLI and headless servers never disagree.
+fn gui_preferences_from(stored: serde_json::Map<String, serde_json::Value>) -> GuiPreferences {
+    let auto_update = teamproxy_core::auto_update::auto_update_enabled_in(&stored);
+    let mut prefs: GuiPreferences =
+        serde_json::from_value(serde_json::Value::Object(stored)).unwrap_or_default();
+    prefs.auto_update = auto_update;
+    prefs
 }
 
 /// The stored preferences as written (missing / unreadable file → defaults).
 fn read_stored_gui_preferences(path: &Path) -> GuiPreferences {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    gui_preferences_from(teamproxy_core::auto_update::read_prefs_at(path))
 }
 
 pub fn load_gui_preferences() -> GuiPreferences {
@@ -514,12 +525,15 @@ fn modify_gui_preferences_at(
     path: &Path,
     change: impl FnOnce(&mut GuiPreferences),
 ) -> Result<GuiPreferences> {
-    let _lock = teamproxy_core::config::acquire_config_lock(path, Duration::from_secs(10))?;
-    let mut prefs = read_stored_gui_preferences(path);
-    change(&mut prefs);
-    let text = serde_json::to_string_pretty(&prefs)?;
-    write_atomic_file(path, format!("{text}\n").as_bytes(), false)?;
-    Ok(prefs)
+    teamproxy_core::auto_update::modify_prefs_at(path, |stored| {
+        let mut prefs = gui_preferences_from(std::mem::take(stored));
+        change(&mut prefs);
+        let serde_json::Value::Object(saved) = serde_json::to_value(&prefs)? else {
+            return Err(anyhow!("GUI 설정을 JSON 객체로 저장하지 못했습니다"));
+        };
+        *stored = saved;
+        Ok(prefs)
+    })
 }
 
 /// The OS login-autostart registration is the source of truth for Always-On: a stale
@@ -6254,6 +6268,7 @@ mod tests {
             held_update_version: Some("2.0.21".to_string()),
             pending_updated_from: Some("2.0.20".to_string()),
             pending_updated_note: Some("재시작 실패: Codex".to_string()),
+            ..GuiPreferences::default()
         };
         let text = serde_json::to_string(&full).unwrap();
         assert!(text.contains("\"autoUpdate\":false"));
@@ -6283,7 +6298,7 @@ mod tests {
                 auto_update: false,
                 held_update_version: Some("2.0.21".to_string()),
                 pending_updated_from: Some("2.0.20".to_string()),
-                pending_updated_note: None,
+                ..GuiPreferences::default()
             }
         );
         modify_gui_preferences_at(&path, |p| p.always_on = false).unwrap();
@@ -6293,6 +6308,29 @@ mod tests {
         // Unknown / unreadable file content falls back to defaults instead of failing.
         std::fs::write(&path, "not json").unwrap();
         assert_eq!(read_stored_gui_preferences(&path), GuiPreferences::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gui_preference_writes_keep_unknown_fields_and_share_the_core_auto_update_rule() {
+        let dir = unique_temp_dir("gui-prefs-extra");
+        let path = dir.join("teamproxy-gui.json");
+        std::fs::write(&path, r#"{"alwaysOn":false,"autoUpdate":true,"futureField":{"x":[1,2]}}"#).unwrap();
+        // The CLI/headless writer and the GUI writer see each other's changes and the unknown field.
+        teamproxy_core::auto_update::set_auto_update_enabled_at(&path, false).unwrap();
+        assert!(!read_stored_gui_preferences(&path).auto_update);
+        modify_gui_preferences_at(&path, |p| p.always_on = true).unwrap();
+        let stored = teamproxy_core::auto_update::read_prefs_at(&path);
+        assert_eq!(stored.get("futureField"), Some(&serde_json::json!({"x":[1,2]})));
+        assert_eq!(stored.get("alwaysOn"), Some(&serde_json::Value::Bool(true)));
+        assert!(!teamproxy_core::auto_update::load_auto_update_enabled_at(&path));
+
+        // A non-boolean `autoUpdate` reads the same (default on) in the GUI and in core.
+        std::fs::write(&path, r#"{"autoUpdate":"no"}"#).unwrap();
+        assert_eq!(
+            read_stored_gui_preferences(&path).auto_update,
+            teamproxy_core::auto_update::load_auto_update_enabled_at(&path)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
