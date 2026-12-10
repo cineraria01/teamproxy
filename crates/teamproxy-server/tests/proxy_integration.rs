@@ -47,11 +47,28 @@ struct CapturedReq {
     body: Vec<u8>,
 }
 
+type FakeReply = std::pin::Pin<Box<dyn std::future::Future<Output = Response<Full<Bytes>>> + Send>>;
+
 async fn spawn_fake_upstream<F>(
     handler: F,
 ) -> (u16, Arc<Mutex<Vec<CapturedReq>>>, tokio::task::JoinHandle<()>)
 where
     F: Fn(&CapturedReq) -> Response<Full<Bytes>> + Send + Sync + 'static,
+{
+    spawn_fake_upstream_async(move |rec: &CapturedReq| -> FakeReply {
+        let reply = handler(rec);
+        Box::pin(async move { reply })
+    })
+    .await
+}
+
+/// [`spawn_fake_upstream`] whose handler may await before answering (a request recorded in
+/// `captured` first, then held — e.g. until a set of requests has arrived).
+async fn spawn_fake_upstream_async<F>(
+    handler: F,
+) -> (u16, Arc<Mutex<Vec<CapturedReq>>>, tokio::task::JoinHandle<()>)
+where
+    F: Fn(&CapturedReq) -> FakeReply + Send + Sync + 'static,
 {
     let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
         .await
@@ -127,7 +144,7 @@ where
                             body,
                         };
                         cap.lock().unwrap().push(rec.clone());
-                        Ok::<_, hyper::Error>(handler(&rec))
+                        Ok::<_, hyper::Error>(handler(&rec).await)
                     }
                 });
                 let _ = hyper::server::conn::http1::Builder::new()
@@ -2911,9 +2928,9 @@ async fn agy_single_flight_refresh_queues_pending_exhausted_group_without_droppi
 
 type RotateHook = Arc<dyn Fn(usize) + Send + Sync>;
 
-/// Loopback stand-in for xAI. `/oauth2/token` rotates `rt-N` into (`at-N+1`, `rt-N+1`, 60 s expiry)
-/// and answers a spent refresh token with `400 {"error":"invalid_grant"}` — exactly what xAI
-/// does. `/v1/user` and inference accept only the current access token.
+/// Loopback stand-in for xAI. `/oauth2/token` rotates `rt-N` into (`at-N+1`, `rt-N+1`) and answers
+/// a spent refresh token with `400 {"error":"invalid_grant"}` — exactly what xAI does. `/v1/user`
+/// and inference accept only the current access token.
 struct GrokMock {
     port: u16,
     captured: Arc<Mutex<Vec<CapturedReq>>>,
@@ -2922,12 +2939,59 @@ struct GrokMock {
     invalid_grants: Arc<AtomicUsize>,
 }
 
+/// How a [`GrokMock`] behaves.
+struct GrokMockOptions {
+    token_failure: Option<StatusCode>,
+    on_rotate: Option<RotateHook>,
+    /// `expires_in` of every issued token. The 60 s default sits inside the proxy's 5-minute
+    /// proactive-refresh window, so the next request refreshes again — the restart/rotation tests
+    /// rely on that; a test counting only 401-driven rotations issues a longer one.
+    token_secs: u64,
+    /// Holds refused (401) inference answers until the gate opens — see [`RefusalGate`].
+    refusal_gate: Option<Arc<RefusalGate>>,
+}
+
+impl Default for GrokMockOptions {
+    fn default() -> Self {
+        Self { token_failure: None, on_rotate: None, token_secs: 60, refusal_gate: None }
+    }
+}
+
+/// Explicit synchronisation for "N requests meet the 401 together": every refused inference
+/// request waits here, and the `expected`-th arrival releases them all at once. No refusal reaches
+/// the proxy (so no refresh starts) before every request has been sent with the stale token —
+/// independent of how the machine schedules the requests.
+struct RefusalGate {
+    expected: usize,
+    arrived: AtomicUsize,
+    open: tokio::sync::watch::Sender<bool>,
+}
+
+impl RefusalGate {
+    fn new(expected: usize) -> Arc<Self> {
+        Arc::new(Self { expected, arrived: AtomicUsize::new(0), open: tokio::sync::watch::channel(false).0 })
+    }
+
+    async fn arrive(&self) {
+        let mut open = self.open.subscribe();
+        if self.arrived.fetch_add(1, Ordering::SeqCst) + 1 >= self.expected {
+            self.open.send_replace(true);
+        }
+        let _ = open.wait_for(|o| *o).await;
+    }
+}
+
 async fn spawn_grok_mock(token_failure: Option<StatusCode>, on_rotate: Option<RotateHook>) -> GrokMock {
+    spawn_grok_mock_with(GrokMockOptions { token_failure, on_rotate, ..GrokMockOptions::default() }).await
+}
+
+async fn spawn_grok_mock_with(opts: GrokMockOptions) -> GrokMock {
+    let GrokMockOptions { token_failure, on_rotate, token_secs, refusal_gate } = opts;
     let generation = Arc::new(AtomicUsize::new(1));
     let token_calls = Arc::new(AtomicUsize::new(0));
     let invalid_grants = Arc::new(AtomicUsize::new(0));
     let (gen, calls, invalid) = (generation.clone(), token_calls.clone(), invalid_grants.clone());
-    let (port, captured, handle) = spawn_fake_upstream(move |req| {
+    let (port, captured, handle) = spawn_fake_upstream_async(move |req| -> FakeReply {
         let reply = |status: StatusCode, body: Value| {
             Response::builder()
                 .status(status)
@@ -2935,11 +2999,12 @@ async fn spawn_grok_mock(token_failure: Option<StatusCode>, on_rotate: Option<Ro
                 .body(Full::new(Bytes::from(body.to_string())))
                 .unwrap()
         };
+        let ready = |r: Response<Full<Bytes>>| -> FakeReply { Box::pin(async move { r }) };
         let current = gen.load(Ordering::SeqCst);
         if req.path == "/oauth2/token" {
             calls.fetch_add(1, Ordering::SeqCst);
             if let Some(status) = token_failure {
-                return reply(status, json!({ "error": "server_error" }));
+                return ready(reply(status, json!({ "error": "server_error" })));
             }
             let form = String::from_utf8_lossy(&req.body).to_string();
             let presented = form
@@ -2949,28 +3014,35 @@ async fn spawn_grok_mock(token_failure: Option<StatusCode>, on_rotate: Option<Ro
                 .to_string();
             if presented != format!("rt-{current}") {
                 invalid.fetch_add(1, Ordering::SeqCst);
-                return reply(StatusCode::BAD_REQUEST, json!({ "error": "invalid_grant" }));
+                return ready(reply(StatusCode::BAD_REQUEST, json!({ "error": "invalid_grant" })));
             }
             let next = current + 1;
             gen.store(next, Ordering::SeqCst);
             if let Some(ref hook) = on_rotate {
                 hook(next);
             }
-            return reply(
+            return ready(reply(
                 StatusCode::OK,
                 json!({
                     "access_token": format!("at-{next}"),
                     "refresh_token": format!("rt-{next}"),
-                    "expires_in": 60,
+                    "expires_in": token_secs,
                     "token_type": "Bearer",
                 }),
-            );
+            ));
         }
         if req.auth.as_deref() != Some(format!("Bearer at-{current}").as_str()) {
-            return reply(StatusCode::UNAUTHORIZED, json!({ "error": "stale token" }));
+            let refused = reply(StatusCode::UNAUTHORIZED, json!({ "error": "stale token" }));
+            return match refusal_gate.clone().filter(|_| !req.path.starts_with("/v1/user")) {
+                Some(gate) => Box::pin(async move {
+                    gate.arrive().await;
+                    refused
+                }),
+                None => ready(refused),
+            };
         }
         if req.path.starts_with("/v1/user") {
-            return reply(
+            return ready(reply(
                 StatusCode::OK,
                 json!({
                     "userId": "user-1",
@@ -2978,9 +3050,9 @@ async fn spawn_grok_mock(token_failure: Option<StatusCode>, on_rotate: Option<Ro
                     "teamId": "team-1",
                     "subscriptionTier": "SuperGrok",
                 }),
-            );
+            ));
         }
-        reply(StatusCode::OK, json!({ "ok": true, "path": req.path }))
+        ready(reply(StatusCode::OK, json!({ "ok": true, "path": req.path })))
     })
     .await;
     GrokMock {
@@ -4868,10 +4940,19 @@ async fn byok_double_encoding_and_matrix_params_are_refused_and_upstream_gets_th
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_401s_on_one_account_rotate_its_oauth_token_once() {
-    // The first refresh holds the token endpoint long enough for every other request's 401 to
-    // queue on the same account's refresh lock.
-    let hook: RotateHook = Arc::new(|_| std::thread::sleep(Duration::from_millis(300)));
-    let mock = spawn_grok_mock(None, Some(hook)).await;
+    const REQUESTS: usize = 5;
+    // Every request is sent with the refused `at-0` before any 401 comes back (the gate releases
+    // the five refusals together), so all five 401 handlers race for the same account's refresh.
+    // The issued token lives an hour — far outside the 5-minute proactive-refresh window — so a
+    // retry's pre-send freshness check never adds a rotation of its own. If fewer than five
+    // requests ever reached the upstream the gate stays shut and the client's 20 s timeout fails
+    // the test instead of hanging it.
+    let mock = spawn_grok_mock_with(GrokMockOptions {
+        token_secs: 3600,
+        refusal_gate: Some(RefusalGate::new(REQUESTS)),
+        ..GrokMockOptions::default()
+    })
+    .await;
     let tmp = tempfile::tempdir().unwrap();
     let (mut cfg, _cfg_path) = grok_persist_config(mock.port, &tmp, now_ms() + 60 * 60 * 1000);
     // A credential the upstream already refuses (generation 1 expects `at-1`).
@@ -4886,7 +4967,7 @@ async fn concurrent_401s_on_one_account_rotate_its_oauth_token_once() {
             .body(r#"{"model":"grok-4","input":"hi"}"#)
             .send()
     };
-    let answers = futures_util::future::join_all((0..5).map(|_| send())).await;
+    let answers = futures_util::future::join_all((0..REQUESTS).map(|_| send())).await;
     for r in answers {
         assert_eq!(r.unwrap().status(), StatusCode::OK);
     }
@@ -4897,7 +4978,7 @@ async fn concurrent_401s_on_one_account_rotate_its_oauth_token_once() {
         .iter()
         .filter(|c| c.auth.as_deref() == Some("Bearer at-0"))
         .count();
-    assert!(refused >= 2, "several requests met the 401 concurrently ({refused})");
+    assert_eq!(refused, REQUESTS, "every request met the 401 before the rotation");
     assert_eq!(mock.token_calls.load(Ordering::SeqCst), 1, "one rotation for all of them");
     assert_eq!(mock.invalid_grants.load(Ordering::SeqCst), 0);
 
