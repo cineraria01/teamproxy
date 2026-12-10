@@ -24,6 +24,19 @@ pub const MIN_API_KEY_LENGTH: usize = 20;
 pub const SHARED_BYOK_FILENAME: &str = "teamproxy-byok.json";
 pub const SHARED_BYOK_ENV_VAR: &str = "TEAMPROXY_BYOK_CONFIG";
 pub const PBKDF2_ITERATIONS: u32 = 100_000;
+/// Shown by the CLI and GUI when a remote `byok/enable`·`byok/rotate` answer leaves the plaintext
+/// key out (a remote host never sends it back).
+pub const REMOTE_BYOK_KEY_HIDDEN_NOTICE: &str =
+    "새 BYOK 키는 보안상 원격으로 표시되지 않습니다. 서버 호스트에서 'byok status'로 확인하세요.";
+
+/// The new key a `byok/enable`·`byok/rotate` answer carries; `None` when it was withheld
+/// (missing or blank) — the one rule the CLI and GUI use to show [`REMOTE_BYOK_KEY_HIDDEN_NOTICE`].
+pub fn remote_byok_new_key(data: &Value) -> Option<&str> {
+    data.get("apiKey")
+        .and_then(Value::as_str)
+        .filter(|k| !k.trim().is_empty())
+}
+
 /// Stored hashes below this work factor are rejected as invalid (never verified).
 pub const PBKDF2_MIN_ITERATIONS: u32 = 100_000;
 /// Upper bound on a stored hash's work factor, so a tampered file cannot make one check unbounded.

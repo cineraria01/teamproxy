@@ -134,16 +134,22 @@ fn serve_one(
 
 /// Wait for `child` at most `limit`; past it the child (exact pid) is killed and the test fails
 /// instead of hanging.
-fn wait_with_deadline(mut child: std::process::Child, limit: Duration) -> std::process::Output {
+fn wait_with_deadline(child: std::process::Child, limit: Duration) -> std::process::Output {
+    wait_or_kill(child, limit).unwrap_or_else(|| panic!("child did not exit within {limit:?}"))
+}
+
+/// [`wait_with_deadline`] without the panic (for `Drop` cleanup): `None` when the child had to
+/// be killed.
+fn wait_or_kill(mut child: std::process::Child, limit: Duration) -> Option<std::process::Output> {
     let start = std::time::Instant::now();
     loop {
-        if child.try_wait().unwrap().is_some() {
-            return child.wait_with_output().unwrap();
+        if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+            return child.wait_with_output().ok();
         }
         if start.elapsed() > limit {
             let _ = child.kill();
             let _ = child.wait();
-            panic!("child did not exit within {limit:?}");
+            return None;
         }
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -421,6 +427,16 @@ fn full_uninstall_removes_the_teamproxy_link_but_never_a_real_binary() {
     std::fs::create_dir_all(&bin_dir).unwrap();
     std::fs::write(&link, b"real binary").unwrap();
     assert_eq!(run(&["install"])["selfLink"]["status"], "kept_existing_binary");
+    // The text output says so too (L16).
+    let text = Command::new(bin_path())
+        .args(["install", "--bin-dir", bin_dir.to_str().unwrap(), "--config-dir", cfg_dir.to_str().unwrap()])
+        .env("HOME", tmp.path())
+        .env("TEAMPROXY_BYOK_CONFIG", tmp.path().join("teamproxy-byok.json"))
+        .output()
+        .unwrap();
+    assert!(text.status.success(), "stderr: {}", String::from_utf8_lossy(&text.stderr));
+    let stdout = String::from_utf8_lossy(&text.stdout);
+    assert!(stdout.contains("기존 실물 바이너리 보존"), "{stdout}");
     assert_eq!(run(&["uninstall"])["selfLink"], "kept_real_binary");
     assert_eq!(std::fs::read(&link).unwrap(), b"real binary");
 }
@@ -1234,6 +1250,56 @@ fn statusline_mcp_answers_even_inside_teamclaude_hud() {
     assert_eq!(reply["result"]["protocolVersion"], "2025-06-18");
 }
 
+/// Deadline for a CLI call that starts or restarts a background server: past the lifecycle's own
+/// ready wait (15 s) with room for a loaded machine, after which the CLI (exact pid) is killed.
+const LIFECYCLE_CALL_LIMIT: Duration = Duration::from_secs(45);
+
+/// [`run_in`] with [`wait_with_deadline`]: a hung lifecycle call fails the test instead of
+/// hanging it.
+fn run_lifecycle(home: &std::path::Path, cfg_path: &std::path::Path, args: &[&str]) -> std::process::Output {
+    wait_with_deadline(spawn_cli(home, cfg_path, args), LIFECYCLE_CALL_LIMIT)
+}
+
+/// The CLI under the same environment as [`run_in`], spawned with piped output.
+fn spawn_cli(home: &std::path::Path, cfg_path: &std::path::Path, args: &[&str]) -> std::process::Child {
+    Command::new(bin_path())
+        .args(args)
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("TEAMCLAUDE_CONFIG", cfg_path)
+        .env("TEAMPROXY_BYOK_CONFIG", home.join("teamproxy-byok.json"))
+        .env_remove("TEAMCLAUDE_PROVIDER")
+        .env_remove("TEAMCLAUDE_HUD")
+        .env_remove("TEAMCLAUDE_STATUSLINE_WRAPPED")
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+/// Stops whatever server a test started for `cfg_path` when dropped — also when an assertion
+/// fails midway — so no daemon outlives the test.
+struct ServerGuard {
+    home: std::path::PathBuf,
+    cfg_path: std::path::PathBuf,
+}
+
+impl ServerGuard {
+    fn new(home: &std::path::Path, cfg_path: &std::path::Path) -> Self {
+        Self { home: home.to_path_buf(), cfg_path: cfg_path.to_path_buf() }
+    }
+}
+
+impl Drop for ServerGuard {
+    fn drop(&mut self) {
+        let cfg = self.cfg_path.to_string_lossy().to_string();
+        let stop = spawn_cli(&self.home, &self.cfg_path, &["stop", "--json", "--config", &cfg]);
+        let _ = wait_or_kill(stop, LIFECYCLE_CALL_LIMIT);
+    }
+}
+
 #[test]
 fn daemon_server_honours_port_override_and_reports_early_exit() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1245,15 +1311,16 @@ fn daemon_server_honours_port_override_and_reports_early_exit() {
     cfg.upstream = Some(format!("http://127.0.0.1:{}", closed_port()));
     save_config_atomic(&cfg_path, &cfg).unwrap();
     let cfg_s = cfg_path.to_str().unwrap();
+    let _guard = ServerGuard::new(tmp.path(), &cfg_path);
 
     // 1. `--port` reaches the daemon child: it binds the override, not the config port.
     let want = closed_port();
     let want_s = want.to_string();
-    let out = run_in(tmp.path(), &cfg_path, &["server", "--daemon", "--port", &want_s, "--config", cfg_s]);
+    let out = run_lifecycle(tmp.path(), &cfg_path, &["server", "--daemon", "--port", &want_s, "--config", cfg_s]);
     let started = out.status.success();
     let state = teamproxy_core::config::read_server_state(&cfg_path);
     // Always stop what was started before asserting.
-    let stop = run_in(tmp.path(), &cfg_path, &["stop", "--json", "--config", cfg_s]);
+    let stop = run_lifecycle(tmp.path(), &cfg_path, &["stop", "--json", "--config", cfg_s]);
     assert!(started, "stdout: {} stderr: {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     let state = state.expect("daemon wrote .server.json");
     assert_eq!(state.port, want, "daemon must bind --port");
@@ -1267,11 +1334,11 @@ fn daemon_server_honours_port_override_and_reports_early_exit() {
     let busy = TcpListener::bind("127.0.0.1:0").unwrap();
     let busy_port = busy.local_addr().unwrap().port().to_string();
     let t0 = std::time::Instant::now();
-    let out = run_in(tmp.path(), &cfg_path, &["server", "--daemon", "--port", &busy_port, "--config", cfg_s]);
+    let out = run_lifecycle(tmp.path(), &cfg_path, &["server", "--daemon", "--port", &busy_port, "--config", cfg_s]);
     drop(busy);
     if out.status.success() {
         // Never leave an unexpected daemon behind: stop it (verified pid) before failing.
-        let _ = run_in(tmp.path(), &cfg_path, &["stop", "--json", "--config", cfg_s]);
+        let _ = run_lifecycle(tmp.path(), &cfg_path, &["stop", "--json", "--config", cfg_s]);
     }
     assert!(!out.status.success(), "daemon must not start on a busy port");
     let err = String::from_utf8_lossy(&out.stderr);
@@ -1280,14 +1347,24 @@ fn daemon_server_honours_port_override_and_reports_early_exit() {
 
     // 3. A second `server --daemon` while one runs reports it instead of starting another;
     //    `restart --json` goes through the shared plan (a daemon for a foreign config).
-    let first = run_in(tmp.path(), &cfg_path, &["server", "--daemon", "--port", &want_s, "--config", cfg_s]);
-    let again = run_in(tmp.path(), &cfg_path, &["server", "--daemon", "--port", &want_s, "--config", cfg_s]);
-    let restart = run_in(tmp.path(), &cfg_path, &["restart", "--json", "--port", &want_s, "--config", cfg_s]);
+    let first = run_lifecycle(tmp.path(), &cfg_path, &["server", "--daemon", "--port", &want_s, "--config", cfg_s]);
+    let again = run_lifecycle(tmp.path(), &cfg_path, &["server", "--daemon", "--port", &want_s, "--config", cfg_s]);
+    // 4. `--port` naming another port while this config's server runs: refused at once, never
+    //    "already running" on the old port nor a second server for the same config.
+    let other = closed_port().to_string();
+    let t1 = std::time::Instant::now();
+    let elsewhere = run_lifecycle(tmp.path(), &cfg_path, &["server", "--daemon", "--port", &other, "--config", cfg_s]);
+    let elsewhere_took = t1.elapsed();
+    let restart = run_lifecycle(tmp.path(), &cfg_path, &["restart", "--json", "--port", &want_s, "--config", cfg_s]);
     let after_restart = teamproxy_core::config::read_server_state(&cfg_path);
-    let stop = run_in(tmp.path(), &cfg_path, &["stop", "--json", "--config", cfg_s]);
+    let stop = run_lifecycle(tmp.path(), &cfg_path, &["stop", "--json", "--config", cfg_s]);
     assert!(first.status.success(), "stderr: {}", String::from_utf8_lossy(&first.stderr));
     assert!(again.status.success(), "stderr: {}", String::from_utf8_lossy(&again.stderr));
     assert!(String::from_utf8_lossy(&again.stdout).contains("이미 실행 중"), "{}", String::from_utf8_lossy(&again.stdout));
+    assert!(!elsewhere.status.success(), "stdout: {}", String::from_utf8_lossy(&elsewhere.stdout));
+    let err = String::from_utf8_lossy(&elsewhere.stderr);
+    assert!(err.contains(&format!("포트 {want}")) && err.contains(&format!("포트 {other}")), "stderr: {err}");
+    assert!(elsewhere_took < Duration::from_secs(6), "took {elsewhere_took:?}");
     assert!(restart.status.success(), "stderr: {}", String::from_utf8_lossy(&restart.stderr));
     let rj: Value = serde_json::from_slice(&restart.stdout).unwrap();
     assert_eq!(rj["plan"], "daemon", "{rj}");
@@ -1302,6 +1379,145 @@ fn daemon_server_honours_port_override_and_reports_early_exit() {
     if let Some(private) = teamproxy_platform::file_is_private(&log) {
         assert!(private, "{} must be 0600", log.display());
     }
+}
+
+/// A Claude config that can run a local server with no accounts and never reaches a real
+/// upstream, optionally in remote-client (relay) mode pointing at `remote`.
+fn local_server_config(dir: &std::path::Path, remote: Option<&str>) -> std::path::PathBuf {
+    let cfg_path = dir.join("teamclaude.json");
+    let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+    cfg.proxy.port = closed_port();
+    cfg.proxy.allow_no_accounts = Some(true);
+    cfg.upstream = Some(format!("http://127.0.0.1:{}", closed_port()));
+    cfg.client = remote.map(|url| RemoteClientConfig {
+        url: url.to_string(),
+        token: "remote-token-abc".to_string(),
+        extra: Default::default(),
+    });
+    save_config_atomic(&cfg_path, &cfg).unwrap();
+    cfg_path
+}
+
+#[test]
+fn use_off_twice_restarts_the_relay_once_then_is_config_only() {
+    let mock = MockServer::start(|_, _| (200, json!({ "pool": "claude", "accounts": [] })));
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = local_server_config(tmp.path(), Some(&mock.url()));
+    let cfg_s = cfg_path.to_str().unwrap();
+    let _guard = ServerGuard::new(tmp.path(), &cfg_path);
+    let pid_now = || teamproxy_core::config::read_server_state(&cfg_path).map(|s| s.pid);
+
+    // A relay daemon runs for the remote-client config.
+    let out = run_lifecycle(tmp.path(), &cfg_path, &["server", "--daemon", "--config", cfg_s]);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let relay_pid = pid_now().expect("relay wrote .server.json");
+
+    // 1st `use --off`: the mode changed, the verified relay is replaced by a local pool server.
+    let first = run_lifecycle(tmp.path(), &cfg_path, &["remote", "use", "--off", "--json", "--config", cfg_s]);
+    assert!(first.status.success(), "stderr: {}", String::from_utf8_lossy(&first.stderr));
+    let j: Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(j["applied"], "restarted", "{j}");
+    let local_pid = pid_now().expect("local server wrote .server.json");
+    assert_ne!(local_pid, relay_pid, "a new process");
+    assert_eq!(j["pid"], local_pid, "{j}");
+
+    // 2nd `use --off`: nothing changed — no restart, the same process keeps running.
+    let second = run_lifecycle(tmp.path(), &cfg_path, &["remote", "use", "--off", "--json", "--config", cfg_s]);
+    assert!(second.status.success(), "stderr: {}", String::from_utf8_lossy(&second.stderr));
+    let j: Value = serde_json::from_slice(&second.stdout).unwrap();
+    assert_eq!(j["applied"], "config_only", "{j}");
+    assert_eq!(j["ok"], true, "{j}");
+    assert_eq!(pid_now(), Some(local_pid), "the running server was not restarted");
+    let text = run_lifecycle(tmp.path(), &cfg_path, &["remote", "use", "--off", "--config", cfg_s]);
+    assert!(String::from_utf8_lossy(&text.stdout).contains("이미 로컬 모드"), "{}", String::from_utf8_lossy(&text.stdout));
+    assert_eq!(pid_now(), Some(local_pid));
+}
+
+#[test]
+fn remote_use_with_an_unverified_port_holder_saves_config_and_asks_for_manual_check() {
+    let mock = MockServer::start(|_, _| (200, json!({ "pool": "claude", "accounts": [] })));
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = local_server_config(tmp.path(), None);
+    let cfg_s = cfg_path.to_str().unwrap();
+    let port = teamproxy_core::config::load_config(&cfg_path).unwrap().unwrap().effective_port();
+    // Some other program holds the local port (no `.server.json`, not a teamproxy server).
+    let holder = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let token_file = tmp.path().join("token.txt");
+    std::fs::write(&token_file, "remote-token-abc").unwrap();
+
+    let out = run_lifecycle(
+        tmp.path(),
+        &cfg_path,
+        &["remote", "use", &mock.url(), "--token-file", token_file.to_str().unwrap(), "--json", "--config", cfg_s],
+    );
+    // Not a failure: the config is saved, the unknown holder is left alone with a notice.
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let j: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(j["ok"], true, "{j}");
+    assert_eq!(j["applied"], "manual_check", "{j}");
+    assert!(j["notice"].as_str().unwrap().contains(&port.to_string()), "{j}");
+    let saved = teamproxy_core::config::load_config(&cfg_path).unwrap().unwrap();
+    assert_eq!(saved.client.map(|c| c.url), Some(mock.url()));
+    // The holder still owns its port: nothing was stopped or signalled.
+    assert!(TcpStream::connect(("127.0.0.1", port)).is_ok());
+    drop(holder);
+}
+
+#[test]
+fn remote_byok_rotate_and_enable_explain_a_withheld_key() {
+    let mock = MockServer::start(|method, path| match (method, path) {
+        // The remote host never sends the new plaintext key back.
+        ("POST", "/teamproxy/byok/rotate") => (200, json!({ "ok": true, "enabled": true })),
+        ("POST", "/teamproxy/byok/enable") => (200, json!({ "ok": true, "enabled": true, "apiKey": "" })),
+        _ => (404, json!({})),
+    });
+    let (home, cfg_path) = remote_client_env(&mock.url());
+    let notice = "새 BYOK 키는 보안상 원격으로 표시되지 않습니다. 서버 호스트에서 'byok status'로 확인하세요.";
+
+    for sub in ["rotate", "on"] {
+        let out = run_in(home.path(), &cfg_path, &["byok", sub]);
+        assert!(out.status.success(), "{sub} stderr: {}", String::from_utf8_lossy(&out.stderr));
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains(notice), "{sub}: {text}");
+        assert!(!text.contains("API Key"), "{sub}: no empty key line: {text}");
+
+        let out = run_in(home.path(), &cfg_path, &["byok", sub, "--json"]);
+        let j: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(j["apiKeyHidden"], true, "{sub}: {j}");
+        assert_eq!(j["notice"], notice, "{sub}: {j}");
+    }
+}
+
+#[test]
+fn uninstall_without_a_service_manager_succeeds_when_no_unit_exists() {
+    // Linux only: with `PATH` emptied, `systemctl` cannot run there, so the machine's real user
+    // services are never touched. Other OS service managers may be found outside `PATH`.
+    if teamproxy_platform::platform_name() != "linux" {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_dir = tmp.path().join(".config");
+    let bin_dir = tmp.path().join("bin");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    // The default pool config, so `uninstall` owns (and removes) the OS service step.
+    let cfg_path = cfg_dir.join("teamclaude.json");
+    save_config_atomic(&cfg_path, &TeamProxyConfig::create_default(PoolKind::Anthropic)).unwrap();
+    let out = Command::new(bin_path())
+        .args(["uninstall", "--pools", "claude", "--json"])
+        .args(["--bin-dir", bin_dir.to_str().unwrap(), "--config-dir", cfg_dir.to_str().unwrap()])
+        .env("HOME", tmp.path())
+        .env("XDG_CONFIG_HOME", &cfg_dir)
+        .env("PATH", "/nonexistent")
+        .env("TEAMPROXY_BYOK_CONFIG", tmp.path().join("teamproxy-byok.json"))
+        .env_remove("TEAMCLAUDE_CONFIG")
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stdout: {} stderr: {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let j: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(j["ok"], true, "{j}");
+    assert_eq!(j["services"]["claude"]["action"], "removed", "{j}");
+    assert_eq!(j["serviceFailures"], json!([]), "{j}");
 }
 
 #[test]

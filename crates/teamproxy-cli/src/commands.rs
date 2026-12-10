@@ -57,14 +57,16 @@ use teamproxy_core::subscription::{
 };
 use teamproxy_core::tls::build_http_client;
 use teamproxy_platform::{
-    create_multicall_link, default_bin_dir, default_config_dir, default_log_dir,
-    default_tailscale_bin, is_process_alive, open_browser, remove_multicall_link,
-    resolve_binary_in_path, service_install, service_stop, service_uninstall, write_atomic_file,
-    ServiceConfig,
+    create_multicall_link, default_bin_dir, default_config_dir, default_tailscale_bin,
+    is_process_alive, open_browser, plan_self_link, remove_multicall_link,
+    resolve_binary_in_path, self_binary_path, self_link_path, self_link_removable,
+    service_install, service_stop, service_uninstall, write_atomic_file, SelfLinkPlan,
+    ServiceConfig, TempDirGuard, SELF_LINK_NAME,
 };
 use teamproxy_server::lifecycle::{
-    local_server_port, probe_local_server, restart_local_server_with, stop_local_server,
-    system_ops, LifecycleError, LifecycleTimeouts, RestartReport, ServerLaunch, StopReport,
+    local_server_owned, local_server_port, probe_local_server, restart_local_server_with,
+    server_log_path, start_local_server_with, stop_local_server, system_ops, LifecycleError,
+    LifecycleTimeouts, RestartReport, ServerLaunch, StopReport,
 };
 use teamproxy_server::remote::{
     apply_account_action_to_config, new_remote_token, normalize_client_url, parse_priority,
@@ -490,6 +492,14 @@ async fn notify_running_server_sync(
     outcome
 }
 
+/// The local proxy key for a call to the server [`probe_running_server`] found — only when it
+/// is the verified `.server.json` process (`verified_pid`); a port holder that could not be
+/// verified never receives the key.
+pub fn local_proxy_key(cfg: &TeamProxyConfig, verified_pid: Option<u32>) -> Option<String> {
+    verified_pid?;
+    cfg.proxy.api_key.clone().filter(|k| !k.is_empty())
+}
+
 /// What a [`SyncOutcome`] means, for human output.
 pub fn sync_outcome_ko(outcome: SyncOutcome) -> &'static str {
     match outcome {
@@ -508,7 +518,17 @@ pub fn sync_outcome_ko(outcome: SyncOutcome) -> &'static str {
 pub enum ModeSwitch {
     ConfigOnly,
     Restarted { port: u16, pid: Option<u32> },
+    /// The config changed, but what holds the local port could not be verified as this
+    /// config's server: it was left alone (no restart, no signal) — check it by hand.
+    ManualCheck { port: u16 },
     RestartFailed(String),
+}
+
+/// Whether `remote use` / `use --off` really changed the client mode (mode, URL or token):
+/// an unchanged config needs no restart.
+pub fn client_mode_changed(before: Option<&RemoteClientConfig>, after: Option<&RemoteClientConfig>) -> bool {
+    let key = |c: Option<&RemoteClientConfig>| c.map(|c| (c.url.clone(), c.token.clone()));
+    key(before) != key(after)
 }
 
 impl ModeSwitch {
@@ -516,6 +536,7 @@ impl ModeSwitch {
         match self {
             ModeSwitch::ConfigOnly => "config_only",
             ModeSwitch::Restarted { .. } => "restarted",
+            ModeSwitch::ManualCheck { .. } => "manual_check",
             ModeSwitch::RestartFailed(_) => "restart_failed",
         }
     }
@@ -527,6 +548,11 @@ impl ModeSwitch {
             ModeSwitch::Restarted { port, pid } => {
                 json!({ "applied": self.applied_label(), "port": port, "pid": pid })
             }
+            ModeSwitch::ManualCheck { port } => json!({
+                "applied": self.applied_label(),
+                "port": port,
+                "notice": manual_check_notice(*port),
+            }),
             ModeSwitch::RestartFailed(msg) => json!({
                 "applied": self.applied_label(),
                 "restartError": redact_log_line(msg),
@@ -539,16 +565,34 @@ impl ModeSwitch {
     }
 }
 
-/// After the remote-client mode of `config_path` changed: a running local server (pool server
-/// or relay) still runs the old mode, so restart it now through the shared lifecycle.
-async fn apply_mode_switch(pool: PoolKind, config_path: &Path) -> ModeSwitch {
+fn manual_check_notice(port: u16) -> String {
+    format!(
+        "설정은 저장했습니다. 포트 {port}를 쓰는 프로세스를 이 설정의 teamproxy 서버로 확인할 수 없어 다시 시작하지 않았습니다 — 직접 확인한 뒤 `restart`로 다시 시작하세요."
+    )
+}
+
+/// After `remote use` / `use --off` saved the config (`changed`: [`client_mode_changed`]): a
+/// running local server (pool server or relay) still runs the old mode, so restart it now
+/// through the shared lifecycle — only when the mode really changed and the server is provably
+/// this config's (verified `.server.json` process or the owning OS service). An unverifiable
+/// holder of the port is left alone ([`ModeSwitch::ManualCheck`]).
+async fn apply_mode_switch(pool: PoolKind, config_path: &Path, changed: bool) -> ModeSwitch {
+    if !changed {
+        return ModeSwitch::ConfigOnly;
+    }
     let cfg = match load_config(config_path) {
         Ok(c) => c.unwrap_or_else(|| TeamProxyConfig::create_default(pool)),
         Err(e) => return ModeSwitch::RestartFailed(e.to_string()),
     };
     let port = local_server_port(config_path, &cfg).await;
-    if !probe_local_server(config_path, port).await.running() {
+    let probe = probe_local_server(config_path, port).await;
+    if !probe.running() {
         return ModeSwitch::ConfigOnly;
+    }
+    match local_server_owned(pool, config_path, &probe).await {
+        Ok(true) => {}
+        Ok(false) => return ModeSwitch::ManualCheck { port },
+        Err(e) => return ModeSwitch::RestartFailed(e.to_string()),
     }
     let launch = match canonical_current_exe() {
         Ok(exe) => ServerOverrides::default().launch(exe),
@@ -575,6 +619,7 @@ fn print_mode_switch(pool: PoolKind, switch: &ModeSwitch) {
             "[{title}] 실행 중이던 로컬 서버를 새 모드로 다시 시작했습니다 (포트 {port}{}).",
             pid.map(|p| format!(", pid {p}")).unwrap_or_default()
         ),
+        ModeSwitch::ManualCheck { port } => println!("[{title}] {}", manual_check_notice(*port)),
         ModeSwitch::RestartFailed(msg) => eprint_redacted(&format!(
             "[{title}] 설정은 저장했지만 로컬 서버를 다시 시작하지 못했습니다: {msg} — `restart`로 다시 시도하세요."
         )),
@@ -748,30 +793,39 @@ async fn spawn_daemon_server(
 }
 
 /// Start the pool server in the background unless one is already up. `cfg` carries the
-/// `--port` / `--host` overrides. A verified `.server.json` server — or a teamproxy server that
-/// answers `/teamclaude/status` on the port (an older build without a state file) — counts as
-/// running; anything else holding the port is not ours to replace. Otherwise the shared
-/// lifecycle starts it through the one [`RestartPlan`] rule (the owning OS service or legacy
-/// service, else a daemon whose log is opened privately).
+/// `--port` / `--host` overrides. A verified `.server.json` server counts as running — with an
+/// override only when it already runs on the override port (one on another port is refused,
+/// never silently reported instead); without an override, so does a teamproxy server that
+/// answers `/teamclaude/status` on the port (an older build without a state file). Anything
+/// else holding the port is not ours to replace. Otherwise the shared lifecycle starts it
+/// through the one [`RestartPlan`] rule (the owning OS service or legacy service, else a daemon
+/// whose log is opened privately) — an override always runs a daemon on the override port.
 async fn start_daemon_server(
     pool: PoolKind,
     config_path: &Path,
     cfg: &TeamProxyConfig,
     overrides: &ServerOverrides,
 ) -> Result<DaemonOutcome> {
+    let launch = overrides.launch(canonical_current_exe()?);
+    let has_override = launch.has_override();
+    let wanted = cfg.effective_port();
     let port = local_server_port(config_path, cfg).await;
     let probe = probe_local_server(config_path, port).await;
     if let Some(pid) = probe.verified_pid() {
+        if has_override && port != wanted {
+            return Err(LifecycleError::AlreadyRunningElsewhere { port, pid, wanted }.into());
+        }
         return Ok(DaemonOutcome { port, pid: Some(pid), already_running: true });
     }
     if probe.port_open {
-        if let Some((port, pid, _)) = probe_running_server(config_path, cfg).await {
-            return Ok(DaemonOutcome { port, pid, already_running: true });
+        if !has_override {
+            if let Some((port, pid, _)) = probe_running_server(config_path, cfg).await {
+                return Ok(DaemonOutcome { port, pid, already_running: true });
+            }
         }
         return Err(LifecycleError::UnownedPortHeld { port }.into());
     }
-    let launch = overrides.launch(canonical_current_exe()?);
-    let report = restart_local_server_with(
+    let report = start_local_server_with(
         &system_ops(),
         pool,
         config_path,
@@ -1622,6 +1676,8 @@ async fn codex_cli_login(device_auth: bool, as_json: bool) -> Result<CodexCreden
         &teamproxy_platform::private_temp_root(),
         "codex-login-",
     )?;
+    // Removed on every way out — an early `?`, a JoinError, or a panic — never left with tokens.
+    let _tmp_guard = TempDirGuard(tmp_dir.clone());
     let mut login_args = vec![
         "login".to_string(),
         "-c".to_string(),
@@ -1650,7 +1706,6 @@ async fn codex_cli_login(device_auth: bool, as_json: bool) -> Result<CodexCreden
         Ok(st) => Err(anyhow!("Codex 로그인이 실패했습니다 (종료 코드 {:?}).", st.code())),
         Err(e) => Err(anyhow!("Codex CLI 실행 실패({}): {e}", codex_bin.display())),
     };
-    let _ = std::fs::remove_dir_all(&tmp_dir);
     creds
 }
 
@@ -2081,11 +2136,11 @@ async fn cmd_api(pool: PoolKind, config_path: &Path, args: &[String]) -> Result<
     let (base_url, api_key) = match cfg.client {
         Some(ref client) => (client.url.trim_end_matches('/').to_string(), Some(client.token.clone())),
         None => {
-            let port = probe_running_server(config_path, &cfg)
+            let (port, pid) = probe_running_server(config_path, &cfg)
                 .await
-                .map(|(p, _, _)| p)
-                .unwrap_or_else(|| cfg.effective_port());
-            (format!("http://127.0.0.1:{port}"), cfg.proxy.api_key.clone())
+                .map(|(p, pid, _)| (p, pid))
+                .unwrap_or_else(|| (cfg.effective_port(), None));
+            (format!("http://127.0.0.1:{port}"), local_proxy_key(&cfg, pid))
         }
     };
     let client = build_http_client(Some(Duration::from_secs(60)), false)?;
@@ -2627,7 +2682,7 @@ async fn cmd_use(pool: PoolKind, config_path: &Path, args: &[String]) -> Result<
     let (base_url, api_key, remote_mode) = if let Some(ref client) = cfg.client {
         (client.url.clone(), client.token.clone(), true)
     } else {
-        let Some((port, _, _)) = probe_running_server(config_path, &cfg).await else {
+        let Some((port, pid, _)) = probe_running_server(config_path, &cfg).await else {
             if as_json {
                 return Ok(emit_json_err("not_running", "Server is not running"));
             }
@@ -2635,7 +2690,7 @@ async fn cmd_use(pool: PoolKind, config_path: &Path, args: &[String]) -> Result<
         };
         (
             format!("http://127.0.0.1:{port}"),
-            cfg.proxy.api_key.clone().unwrap_or_default(),
+            local_proxy_key(&cfg, pid).unwrap_or_default(),
             false,
         )
     };
@@ -2752,7 +2807,7 @@ async fn cmd_reload(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
         }
         return Ok(0);
     }
-    let Some((port, _, _)) = probe_running_server(config_path, &cfg).await else {
+    let Some((port, pid, _)) = probe_running_server(config_path, &cfg).await else {
         if as_json {
             return Ok(emit_json_err("not_running", "Server is not running"));
         }
@@ -2760,7 +2815,7 @@ async fn cmd_reload(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
     };
     let client = build_http_client(Some(Duration::from_secs(30)), false)?;
     let mut req = client.post(format!("http://127.0.0.1:{port}/teamproxy/reload"));
-    if let Some(ref key) = cfg.proxy.api_key {
+    if let Some(key) = local_proxy_key(&cfg, pid) {
         req = req.header("x-api-key", key);
     }
     let resp = req.send().await?;
@@ -2917,6 +2972,28 @@ pub fn posix_single_quote(value: &str) -> String {
 
 // ── BYOK subcommand (shared master key, Basic Auth, and per-pool controls) ─
 
+pub use teamproxy_core::byok::{remote_byok_new_key, REMOTE_BYOK_KEY_HIDDEN_NOTICE};
+
+/// Mark a remote `byok/enable`·`byok/rotate` answer whose key was withheld (`apiKeyHidden` +
+/// `notice`), so `--json` callers see why there is no key, like the text output does.
+pub fn mark_remote_byok_key_hidden(data: &mut Value) {
+    if remote_byok_new_key(data).is_some() {
+        return;
+    }
+    if let Some(obj) = data.as_object_mut() {
+        obj.insert("apiKeyHidden".to_string(), json!(true));
+        obj.insert("notice".to_string(), json!(REMOTE_BYOK_KEY_HIDDEN_NOTICE));
+    }
+}
+
+/// The text line for the new key of a remote `byok/enable`·`byok/rotate` answer.
+pub fn remote_byok_key_line(data: &Value, label: &str) -> String {
+    match remote_byok_new_key(data) {
+        Some(k) => format!("  {label}: {k}"),
+        None => format!("  {REMOTE_BYOK_KEY_HIDDEN_NOTICE}"),
+    }
+}
+
 fn strip_sensitive_byok_fields(val: &mut Value) {
     if let Some(obj) = val.as_object_mut() {
         obj.remove("password");
@@ -2997,6 +3074,7 @@ async fn cmd_byok(pool: PoolKind, config_path: &Path, args: &[String]) -> Result
                     obj.insert("baseUrl".to_string(), json!(local_base));
                     obj.insert("applied".to_string(), json!("remote"));
                 }
+                mark_remote_byok_key_hidden(&mut data);
                 if as_json {
                     println!("{data}");
                 } else {
@@ -3007,9 +3085,7 @@ async fn cmd_byok(pool: PoolKind, config_path: &Path, args: &[String]) -> Result
                     );
                     println!("  로컬 중계 Base URL : {local_base}");
                     println!("  원격 Base URL      : {remote_base}");
-                    if let Some(k) = data.get("apiKey").and_then(|v| v.as_str()) {
-                        println!("  API Key            : {k}");
-                    }
+                    println!("{}", remote_byok_key_line(&data, "API Key            "));
                 }
                 return Ok(0);
             }
@@ -3068,6 +3144,7 @@ async fn cmd_byok(pool: PoolKind, config_path: &Path, args: &[String]) -> Result
                     obj.insert("remote".to_string(), json!(true));
                     obj.insert("applied".to_string(), json!("remote"));
                 }
+                mark_remote_byok_key_hidden(&mut data);
                 if as_json {
                     println!("{data}");
                 } else {
@@ -3076,9 +3153,7 @@ async fn cmd_byok(pool: PoolKind, config_path: &Path, args: &[String]) -> Result
                         pool.display_title(),
                         client.url
                     );
-                    if let Some(k) = data.get("apiKey").and_then(|v| v.as_str()) {
-                        println!("  API Key : {k}");
-                    }
+                    println!("{}", remote_byok_key_line(&data, "API Key "));
                 }
                 return Ok(0);
             }
@@ -3821,17 +3896,23 @@ async fn cmd_remote(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
         }
         "use" => {
             if has_flag_before_double_dash(args, "--off") {
+                let mut before = None;
                 atomic_config_update(config_path, pool, |cfg| {
-                    cfg.client = None;
+                    before = cfg.client.take();
                     Ok(())
                 })?;
-                let switch = apply_mode_switch(pool, config_path).await;
+                let changed = client_mode_changed(before.as_ref(), None);
+                let switch = apply_mode_switch(pool, config_path, changed).await;
                 if as_json {
                     let mut out = json!({ "ok": switch.exit_code() == 0, "client": Value::Null });
                     merge_json(&mut out, switch.json_fields());
                     println!("{out}");
                 } else {
-                    println!("[{}] 원격 클라이언트 모드를 해제했습니다.", pool.display_title());
+                    if changed {
+                        println!("[{}] 원격 클라이언트 모드를 해제했습니다.", pool.display_title());
+                    } else {
+                        println!("[{}] 이미 로컬 모드입니다 (바뀐 설정 없음).", pool.display_title());
+                    }
                     print_mode_switch(pool, &switch);
                 }
                 return Ok(switch.exit_code());
@@ -3868,15 +3949,17 @@ async fn cmd_remote(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
                     pool.pool_key()
                 ));
             }
+            let mut before = None;
             atomic_config_update(config_path, pool, |cfg| {
                 if !cfg.accounts.is_empty() {
                     return Err(anyhow!("로컬 계정이 있는 설정에서는 원격 클라이언트 모드를 켤 수 없습니다."));
                 }
                 cfg.provider = Some(pool.as_provider_str().to_string());
-                cfg.client = Some(client_cfg.clone());
+                before = cfg.client.replace(client_cfg.clone());
                 Ok(())
             })?;
-            let switch = apply_mode_switch(pool, config_path).await;
+            let changed = client_mode_changed(before.as_ref(), Some(&client_cfg));
+            let switch = apply_mode_switch(pool, config_path, changed).await;
             if as_json {
                 let mut out = json!({ "ok": switch.exit_code() == 0, "url": origin });
                 merge_json(&mut out, switch.json_fields());
@@ -4024,54 +4107,51 @@ pub fn config_dir_arg(args: &[String]) -> PathBuf {
         .unwrap_or_else(default_config_dir)
 }
 
-/// The generic multicall name `install` links next to the pool aliases.
-pub const SELF_LINK_NAME: &str = "teamproxy";
-
-/// What `install` does with `<bin_dir>/teamproxy`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SelfLinkPlan {
-    /// Nothing there, or an old link: (re)create the link to the running binary.
-    Create,
-    /// It already is (or resolves to) the running binary — e.g. the binary was installed
-    /// straight into `bin_dir`: leave it.
-    AlreadyTarget,
-    /// A real file that is some other binary (a separately installed copy): never replaced.
-    KeepExistingBinary,
-}
-
-/// Decide [`SelfLinkPlan`] for `link` (the path `<bin_dir>/teamproxy`) and the running `exe`.
-pub fn plan_self_link(exe: &Path, link: &Path) -> SelfLinkPlan {
-    if let (Ok(a), Ok(b)) = (exe.canonicalize(), link.canonicalize()) {
-        if a == b {
-            return SelfLinkPlan::AlreadyTarget;
-        }
-    }
-    match link.symlink_metadata() {
-        Ok(meta) if !meta.file_type().is_symlink() => SelfLinkPlan::KeepExistingBinary,
-        _ => SelfLinkPlan::Create,
-    }
-}
-
-/// `uninstall` removes `<bin_dir>/teamproxy` only when it is a link (or absent, so a
-/// launcher shim with its own extension is still cleaned up) — never a real binary.
-pub fn self_link_removable(link: &Path) -> bool {
-    link.symlink_metadata()
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(true)
-}
-
-/// Create the `teamproxy` link per [`plan_self_link`]; returns the `selfLink` JSON.
+/// Create the `teamproxy` link per the platform [`plan_self_link`] rule (shared with the GUI
+/// installer); returns the `selfLink` JSON. `path` is the real binary's path when one is kept.
 fn install_self_link(exe: &Path, bin_dir: &Path) -> Result<Value> {
-    let link = bin_dir.join(SELF_LINK_NAME);
-    let status = match plan_self_link(exe, &link) {
-        SelfLinkPlan::AlreadyTarget => "already_target",
-        SelfLinkPlan::KeepExistingBinary => "kept_existing_binary",
+    let (status, path) = match plan_self_link(exe, bin_dir) {
+        SelfLinkPlan::AlreadyTarget => ("already_target", self_link_path(bin_dir)),
+        SelfLinkPlan::KeepExistingBinary => ("kept_existing_binary", self_binary_path(bin_dir)),
         SelfLinkPlan::Create => {
-            create_multicall_link(exe, bin_dir, SELF_LINK_NAME)?;
-            "linked"
+            ("linked", create_multicall_link(exe, bin_dir, SELF_LINK_NAME)?)
         }
     };
-    Ok(json!({ "name": SELF_LINK_NAME, "path": link.to_string_lossy(), "status": status }))
+    Ok(json!({ "name": SELF_LINK_NAME, "path": path.to_string_lossy(), "status": status }))
+}
+
+/// The `install` text line for a `selfLink` JSON: a kept real binary is said out loud, so a
+/// user does not wonder why `teamproxy` on PATH is not the copy they just installed.
+pub fn self_link_text(self_link: &Value) -> Option<String> {
+    match self_link["status"].as_str()? {
+        "kept_existing_binary" => Some(format!(
+            "  기존 실물 바이너리 보존: {} 는 다른 teamproxy 실행 파일이라 덮어쓰거나 지우지 않았습니다.",
+            self_link["path"].as_str().unwrap_or(SELF_LINK_NAME)
+        )),
+        _ => None,
+    }
+}
+
+/// What `uninstall` did with the generic `teamproxy` command in `bin_dir` (`selfLink` JSON).
+/// It goes only with the last pool, and only when it is the link/shim an install created — a
+/// real binary is never deleted.
+fn uninstall_self_link(bin_dir: &Path, all_pools: bool) -> &'static str {
+    if !all_pools {
+        return "kept_other_pools";
+    }
+    if self_link_removable(bin_dir) {
+        return match remove_multicall_link(bin_dir, SELF_LINK_NAME) {
+            Ok(true) => "removed",
+            Ok(false) => "absent",
+            Err(_) => "error",
+        };
+    }
+    let present = |p: PathBuf| p.symlink_metadata().is_ok();
+    if present(self_binary_path(bin_dir)) || present(self_link_path(bin_dir)) {
+        "kept_real_binary"
+    } else {
+        "absent"
+    }
 }
 
 async fn cmd_install(args: &[String]) -> i32 {
@@ -4151,7 +4231,7 @@ async fn cmd_install(args: &[String]) -> i32 {
                         pool.as_provider_str().to_string(),
                     ),
                 ],
-                log_path: default_log_dir().join(format!("{}.log", pool.pool_key())),
+                log_path: server_log_path(*pool),
             };
             match service_install(&svc_cfg) {
                 Ok(st) => svc_status = serde_json::to_value(st).unwrap_or(Value::Null),
@@ -4238,6 +4318,9 @@ async fn cmd_install(args: &[String]) -> i32 {
                 "기존 설정 유지"
             }
         );
+        if let Some(line) = self_link_text(&self_link) {
+            println!("{line}");
+        }
         for f in &service_failures {
             eprintln!("  서비스 등록 실패: {f}");
         }
@@ -4299,20 +4382,8 @@ fn cmd_uninstall(args: &[String]) -> i32 {
         removed.push(pool.pool_key());
     }
 
-    // The generic `teamproxy` link serves every pool: it goes only with the last pool, and
-    // only when it is a link (a real binary installed into `bin_dir` is never deleted).
-    let self_link_path = bin_dir.join(SELF_LINK_NAME);
-    let self_link = if pools.len() < PoolKind::ALL.len() {
-        "kept_other_pools"
-    } else if !self_link_removable(&self_link_path) {
-        "kept_real_binary"
-    } else {
-        match remove_multicall_link(&bin_dir, SELF_LINK_NAME) {
-            Ok(true) => "removed",
-            Ok(false) => "absent",
-            Err(_) => "error",
-        }
-    };
+    // The generic `teamproxy` link serves every pool.
+    let self_link = uninstall_self_link(&bin_dir, pools.len() >= PoolKind::ALL.len());
 
     let failures = uninstall_service_failures(&services);
     let ok = failures.is_empty();
@@ -4338,6 +4409,12 @@ fn cmd_uninstall(args: &[String]) -> i32 {
             if r["action"] == "skipped_not_owned" {
                 println!("  {pool}: OS 서비스는 기본 설정용이라 건드리지 않았습니다.");
             }
+        }
+        if self_link == "kept_real_binary" {
+            println!(
+                "  {} 는 실물 실행 파일이라 지우지 않았습니다.",
+                self_binary_path(&bin_dir).display()
+            );
         }
         for f in &failures {
             eprintln!("  서비스 제거 실패: {f}");
@@ -4788,6 +4865,77 @@ mod tests {
         assert_eq!(f["applied"], "restart_failed");
         assert!(!f["restartError"].as_str().unwrap().contains("secretsecretsecret"));
         assert_eq!(sync_outcome_ko(SyncOutcome::LiveReloaded), "실행 중인 서버에 즉시 반영했습니다");
+        // An unverifiable port holder: config saved, no failure, a manual-check notice.
+        let manual = ModeSwitch::ManualCheck { port: 3999 };
+        assert_eq!(manual.exit_code(), 0);
+        let f = manual.json_fields();
+        assert_eq!(f["applied"], "manual_check");
+        assert!(f["notice"].as_str().unwrap().contains("3999"));
+    }
+
+    #[test]
+    fn client_mode_change_compares_mode_url_and_token() {
+        let c = |url: &str, token: &str| RemoteClientConfig {
+            url: url.into(),
+            token: token.into(),
+            extra: Default::default(),
+        };
+        let a = c("https://h:1", "t1");
+        assert!(!client_mode_changed(None, None), "use --off twice");
+        assert!(!client_mode_changed(Some(&a), Some(&a.clone())));
+        assert!(client_mode_changed(Some(&a), None));
+        assert!(client_mode_changed(None, Some(&a)));
+        assert!(client_mode_changed(Some(&a), Some(&c("https://h:2", "t1"))));
+        assert!(client_mode_changed(Some(&a), Some(&c("https://h:1", "t2"))));
+    }
+
+    #[test]
+    fn proxy_key_goes_only_to_a_verified_local_server() {
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+        cfg.proxy.api_key = Some("key-1".into());
+        assert_eq!(local_proxy_key(&cfg, Some(7)).as_deref(), Some("key-1"));
+        assert_eq!(local_proxy_key(&cfg, None), None);
+        cfg.proxy.api_key = Some(String::new());
+        assert_eq!(local_proxy_key(&cfg, Some(7)), None);
+    }
+
+    #[test]
+    fn remote_byok_answer_without_a_key_carries_the_notice() {
+        for withheld in [json!({ "ok": true }), json!({ "apiKey": "" }), json!({ "apiKey": "  " })] {
+            let mut data = withheld.clone();
+            mark_remote_byok_key_hidden(&mut data);
+            assert_eq!(data["apiKeyHidden"], true, "{withheld}");
+            assert_eq!(data["notice"], REMOTE_BYOK_KEY_HIDDEN_NOTICE);
+            assert!(remote_byok_key_line(&data, "API Key ").contains(REMOTE_BYOK_KEY_HIDDEN_NOTICE));
+        }
+        let mut shown = json!({ "apiKey": "byok-abc" });
+        mark_remote_byok_key_hidden(&mut shown);
+        assert!(shown.get("apiKeyHidden").is_none());
+        assert_eq!(remote_byok_key_line(&shown, "API Key "), "  API Key : byok-abc");
+    }
+
+    #[test]
+    fn temp_dir_guard_removes_the_dir_on_every_way_out() {
+        let root = tempfile::tempdir().unwrap();
+        let early_return = |dir: PathBuf| -> Result<()> {
+            let _g = TempDirGuard(dir);
+            Err(anyhow!("login failed early"))
+        };
+        let dir = root.path().join("codex-login-a");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("auth.json"), b"{}").unwrap();
+        assert!(early_return(dir.clone()).is_err());
+        assert!(!dir.exists(), "removed after an early return");
+
+        let dir = root.path().join("codex-login-b");
+        std::fs::create_dir_all(&dir).unwrap();
+        let d2 = dir.clone();
+        let panicked = std::panic::catch_unwind(move || {
+            let _g = TempDirGuard(d2);
+            panic!("join error");
+        });
+        assert!(panicked.is_err());
+        assert!(!dir.exists(), "removed while unwinding");
     }
 
     #[test]
@@ -4797,22 +4945,36 @@ mod tests {
         std::fs::write(&exe, b"bin").unwrap();
         let bin_dir = dir.path().join("bin");
         std::fs::create_dir_all(&bin_dir).unwrap();
-        let link = bin_dir.join(SELF_LINK_NAME);
-        // Nothing there: create, and an absent link is "removable" (shim cleanup).
-        assert_eq!(plan_self_link(&exe, &link), SelfLinkPlan::Create);
-        assert!(self_link_removable(&link));
-        // The running binary itself sits at the link path: leave it, never delete it.
-        assert_eq!(plan_self_link(&exe, &exe), SelfLinkPlan::AlreadyTarget);
-        assert!(!self_link_removable(&exe));
-        // Another real binary there: kept.
-        std::fs::write(&link, b"other").unwrap();
-        assert_eq!(plan_self_link(&exe, &link), SelfLinkPlan::KeepExistingBinary);
-        assert!(!self_link_removable(&link));
-        // A link to the running binary (where the OS has symlinks).
-        std::fs::remove_file(&link).unwrap();
-        if create_multicall_link(&exe, &bin_dir, SELF_LINK_NAME).is_ok() && link.exists() {
-            assert_eq!(plan_self_link(&exe, &link), SelfLinkPlan::AlreadyTarget);
-            assert!(self_link_removable(&link));
+        let all = true;
+        // Nothing there: install links it, uninstall reports it absent.
+        assert_eq!(plan_self_link(&exe, &bin_dir), SelfLinkPlan::Create);
+        assert_eq!(uninstall_self_link(&bin_dir, all), "absent");
+        // Not the last pool: the generic link stays for the others.
+        assert_eq!(uninstall_self_link(&bin_dir, false), "kept_other_pools");
+
+        // Another real binary there: kept on install (and said in the text), never deleted.
+        let binary = self_binary_path(&bin_dir);
+        std::fs::write(&binary, b"other").unwrap();
+        let installed = install_self_link(&exe, &bin_dir).unwrap();
+        assert_eq!(installed["status"], "kept_existing_binary");
+        assert_eq!(installed["path"], binary.to_string_lossy().as_ref());
+        let line = self_link_text(&installed).expect("kept binary is announced");
+        assert!(line.contains("기존 실물 바이너리 보존"), "{line}");
+        assert_eq!(uninstall_self_link(&bin_dir, all), "kept_real_binary");
+        assert_eq!(std::fs::read(&binary).unwrap(), b"other", "real binary untouched");
+
+        // The running binary itself is the bin_dir command: leave it.
+        assert_eq!(plan_self_link(&binary, &bin_dir), SelfLinkPlan::AlreadyTarget);
+        std::fs::remove_file(&binary).unwrap();
+
+        // A link/shim install created: removable, and uninstall removes it.
+        if let Ok(link) = create_multicall_link(&exe, &bin_dir, SELF_LINK_NAME) {
+            assert_eq!(link, self_link_path(&bin_dir));
+            let installed = install_self_link(&exe, &bin_dir).unwrap();
+            assert!(self_link_text(&installed).is_none(), "{installed}");
+            assert!(self_link_removable(&bin_dir));
+            assert_eq!(uninstall_self_link(&bin_dir, all), "removed");
+            assert!(link.symlink_metadata().is_err());
         }
     }
 }

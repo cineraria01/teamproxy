@@ -7,8 +7,8 @@
 
 use crate::commands::{
     canonical_current_exe, config_dir_arg, has_flag_before_double_dash, shared_byok_path_in,
-    SELF_LINK_NAME,
 };
+use teamproxy_platform::SELF_LINK_NAME;
 use crate::statusline::probe_running_server;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -281,6 +281,8 @@ pub fn check_server(pool: PoolKind, s: &ServerFacts) -> Check {
 }
 
 /// (c) The OS service, and a legacy service registered next to it (they fight for the port).
+/// A stopped legacy whose definition is still on disk fights too once the OS loads it again
+/// (next login): reported as a warning next to the new service.
 pub fn check_service(pool: PoolKind, f: &ServiceFacts) -> Check {
     let install = format!("teamproxy install --service --pools {}", pool.pool_key());
     let active_legacy: Vec<&str> = f
@@ -289,8 +291,25 @@ pub fn check_service(pool: PoolKind, f: &ServiceFacts) -> Check {
         .filter(|l| l.loaded || l.running)
         .map(|l| l.label.as_str())
         .collect();
+    let dormant_legacy: Vec<String> = f
+        .legacy
+        .iter()
+        .filter(|l| !(l.loaded || l.running))
+        .filter_map(|l| l.path.as_ref().map(|p| format!("{} ({})", l.label, p.display())))
+        .collect();
     let installed = f.status.as_ref().filter(|s| s.installed);
     match (installed, active_legacy.is_empty()) {
+        (Some(st), true) if f.owns_config && !dormant_legacy.is_empty() => Check::new(
+            "service",
+            Some(pool),
+            Level::Warn,
+            format!(
+                "OS 서비스 {}와 함께 중지된 옛 서비스 정의 {}가 디스크에 남아 있어, 다음 로그인 때 다시 떠 같은 포트를 놓고 다툴 수 있습니다.",
+                st.label,
+                dormant_legacy.join(", ")
+            ),
+        )
+        .fix(format!("{install} (옛 서비스를 정리하고 다시 등록)")),
         (Some(st), false) if f.owns_config => Check::new(
             "service",
             Some(pool),
@@ -797,9 +816,21 @@ mod tests {
         assert_eq!(c.level, Level::Error);
         assert!(c.message.contains("com.hyeongsu.teamclaude"));
         assert!(c.fix.unwrap().contains("install --service --pools claude"));
-        // A legacy definition that is not loaded does not fight for the port.
+        // A legacy that is neither loaded nor defined on disk any more does not fight for the port.
         let idle = ServiceFacts { legacy: vec![legacy(false)], ..dual.clone() };
         assert_eq!(check_service(p, &idle).level, Level::Ok);
+        // Stopped, but its plist is still on disk next to the new service: it comes back at the
+        // next login — a warning naming the file, with the install fix.
+        let mut dormant = legacy(false);
+        dormant.path = Some(std::path::PathBuf::from("/x/com.hyeongsu.teamclaude.plist"));
+        let on_disk = ServiceFacts { legacy: vec![dormant.clone()], ..dual.clone() };
+        let c = check_service(p, &on_disk);
+        assert_eq!(c.level, Level::Warn, "{}", c.message);
+        assert!(c.message.contains("com.hyeongsu.teamclaude.plist"), "{}", c.message);
+        assert!(c.fix.unwrap().contains("install --service --pools claude"));
+        // Only next to the service that runs this config.
+        let foreign_on_disk = ServiceFacts { owns_config: false, legacy: vec![dormant], ..dual.clone() };
+        assert_eq!(check_service(p, &foreign_on_disk).level, Level::Info);
         let only_legacy = ServiceFacts { status: Some(status(false, false, false)), owns_config: true, legacy: vec![legacy(true)] };
         assert_eq!(check_service(p, &only_legacy).level, Level::Info);
         let foreign = ServiceFacts { status: Some(status(true, true, true)), owns_config: false, legacy: Vec::new() };

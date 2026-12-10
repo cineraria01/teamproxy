@@ -18,8 +18,8 @@ use teamproxy_core::config::{
     TeamProxyConfig,
 };
 use teamproxy_core::lifecycle::{
-    plan_restart, plan_stop_legacy, server_process_identity, service_owns_config,
-    service_owns_server, RestartPlan, SyncOutcome,
+    owned_server_running, plan_launch, plan_restart, plan_stop_legacy, server_process_identity,
+    service_owns_config, service_owns_server, LaunchIntent, RestartPlan, SyncOutcome,
 };
 use teamproxy_platform::{LegacyService, ProcessIdentity, ServiceConfig, ServiceStatus};
 
@@ -48,6 +48,12 @@ pub enum LifecycleError {
     Config(String),
     /// An OS service / legacy service / process action failed.
     Os(String),
+    /// `--port` / `--host` was given for a restart, but the OS service or legacy service that owns
+    /// the server ([`plan_launch`]) always comes back on the address in its own definition.
+    OverrideNeedsDaemon { owner: RestartPlan },
+    /// `--port` / `--host` was given to start a server, but this config's verified server
+    /// already runs on another port.
+    AlreadyRunningElsewhere { port: u16, pid: u32, wanted: u16 },
 }
 
 fn log_suffix(log: &Option<PathBuf>) -> String {
@@ -77,6 +83,21 @@ impl fmt::Display for LifecycleError {
             }
             Self::Config(e) => write!(f, "설정을 읽지 못했습니다: {e}"),
             Self::Os(e) => f.write_str(e),
+            Self::OverrideNeedsDaemon { owner } => {
+                let who = match owner {
+                    RestartPlan::Service(label) => format!("OS 서비스 {label}"),
+                    RestartPlan::Legacy => "옛 서비스".to_string(),
+                    RestartPlan::Daemon => "백그라운드 서버".to_string(),
+                };
+                write!(
+                    f,
+                    "이 풀 서버는 {who}가 관리해 설정 파일의 포트·주소로만 다시 뜹니다. --port/--host 덮어쓰기로는 재시작할 수 없습니다 — 덮어쓰기 없이 `restart` 하거나, 설정의 proxy.port/host를 바꾼 뒤 `restart` 하세요."
+                )
+            }
+            Self::AlreadyRunningElsewhere { port, pid, wanted } => write!(
+                f,
+                "이 설정의 서버가 이미 포트 {port}(pid {pid})에서 실행 중이라 포트 {wanted}에 또 띄우지 않습니다. 옮기려면 `stop` 한 뒤 다시 시작하세요."
+            ),
         }
     }
 }
@@ -119,6 +140,11 @@ impl ServerLaunch {
         }
         out
     }
+
+    /// `--port` or `--host` overrides the config ([`plan_launch`] then needs a daemon).
+    pub fn has_override(&self) -> bool {
+        self.port_override.is_some() || self.host_override.is_some()
+    }
 }
 
 /// A server process started by [`LifecycleOps::spawn_server`].
@@ -129,6 +155,9 @@ pub trait SpawnedServer: Send {
     fn log_path(&self) -> Option<PathBuf>;
     /// Let it run on after this call (the exit is still reaped).
     fn detach(self: Box<Self>);
+    /// Kill it if it is still alive, and reap it; `Some(pid)` when it was killed. Only this
+    /// handle's own unreaped child is touched, so the pid can never name a reused process.
+    fn terminate(&mut self) -> Option<u32>;
 }
 
 /// Every OS action the lifecycle takes. [`SystemOps`] forwards to `teamproxy-platform`; tests
@@ -194,6 +223,16 @@ impl SpawnedServer for SystemChild {
             .spawn(move || {
                 let _ = child.wait();
             });
+    }
+
+    fn terminate(&mut self) -> Option<u32> {
+        // `try_wait` = alive check; the unreaped handle = identity (its pid is still ours).
+        if !matches!(self.child.try_wait(), Ok(None)) {
+            return None;
+        }
+        let killed = self.child.kill().is_ok();
+        let _ = self.child.wait();
+        killed.then(|| self.child.id())
     }
 }
 
@@ -331,6 +370,12 @@ async fn verified_server_state(ops: &SharedOps, config_path: &Path) -> Option<Se
         .await
         .unwrap_or(false)
         .then_some(state)
+}
+
+/// The `.server.json` of `config_path` when its process passes the identity check (start token
+/// + multicall command line) — the only local server a request carrying the proxy key may go to.
+pub async fn verified_local_server(config_path: &Path) -> Option<ServerStateFile> {
+    verified_server_state(&system_ops(), config_path).await
 }
 
 /// Is a local server running for `config_path` on `port`? (verified PID + TCP connect)
@@ -502,6 +547,23 @@ async fn ownership(ops: &SharedOps, pool: PoolKind, config_path: &Path) -> Resul
     .await
 }
 
+/// Whether the running local server `probe` saw is provably this config's to restart
+/// ([`owned_server_running`]): the verified `.server.json` process, or the OS service that runs
+/// this config is up. `false` for an unverifiable holder of the port.
+pub async fn local_server_owned(pool: PoolKind, config_path: &Path, probe: &LocalServerProbe) -> Result<bool, LifecycleError> {
+    local_server_owned_with(&system_ops(), pool, config_path, probe).await
+}
+
+pub async fn local_server_owned_with(
+    ops: &SharedOps,
+    pool: PoolKind,
+    config_path: &Path,
+    probe: &LocalServerProbe,
+) -> Result<bool, LifecycleError> {
+    let own = ownership(ops, pool, config_path).await?;
+    Ok(owned_server_running(probe.verified_pid(), own.service.as_ref(), own.owns_config))
+}
+
 /// Stop whatever serves `config_path` locally: the OS service when it owns the server, loaded
 /// legacy services (session only), then the verified `.server.json` process. When none of that
 /// stopped anything but `port` still accepts connections, the holder is not ours to stop:
@@ -577,7 +639,10 @@ pub struct LifecycleTimeouts {
 
 impl Default for LifecycleTimeouts {
     fn default() -> Self {
-        Self { stop: Duration::from_secs(6), ready: Duration::from_secs(6) }
+        // A cold start on a loaded machine (first exec, page cache, TLS roots) can take several
+        // seconds; a start that fails early is reported at once ([`LifecycleError::ExitedEarly`]),
+        // so the ready wait only bounds a server that never answers.
+        Self { stop: Duration::from_secs(6), ready: Duration::from_secs(15) }
     }
 }
 
@@ -613,6 +678,8 @@ pub async fn restart_local_server(
     .await
 }
 
+/// A `--port` / `--host` override with a service/legacy owner is refused at once
+/// ([`LifecycleError::OverrideNeedsDaemon`]) instead of waiting for a port the owner never binds.
 pub async fn restart_local_server_with(
     ops: &SharedOps,
     pool: PoolKind,
@@ -620,6 +687,33 @@ pub async fn restart_local_server_with(
     port: u16,
     launch: &ServerLaunch,
     timeouts: LifecycleTimeouts,
+) -> Result<RestartReport, LifecycleError> {
+    launch_local_server(ops, pool, config_path, port, launch, timeouts, LaunchIntent::Restart).await
+}
+
+/// Bring up the local server of `config_path` when none runs yet (`server --daemon`), through
+/// the same [`plan_restart`] rule as a restart — except that a `--port` / `--host` override
+/// always runs a background daemon on the override ([`plan_launch`]): an OS service would come
+/// up on its configured port instead.
+pub async fn start_local_server_with(
+    ops: &SharedOps,
+    pool: PoolKind,
+    config_path: &Path,
+    port: u16,
+    launch: &ServerLaunch,
+    timeouts: LifecycleTimeouts,
+) -> Result<RestartReport, LifecycleError> {
+    launch_local_server(ops, pool, config_path, port, launch, timeouts, LaunchIntent::Start).await
+}
+
+async fn launch_local_server(
+    ops: &SharedOps,
+    pool: PoolKind,
+    config_path: &Path,
+    port: u16,
+    launch: &ServerLaunch,
+    timeouts: LifecycleTimeouts,
+    intent: LaunchIntent,
 ) -> Result<RestartReport, LifecycleError> {
     let cfg = load_config(config_path)
         .map_err(|e| LifecycleError::Config(e.to_string()))?
@@ -629,7 +723,9 @@ pub async fn restart_local_server_with(
 
     let server_pid = probe_local_server_with(ops, config_path, port).await.verified_pid();
     let own = ownership(ops, pool, config_path).await?;
-    let plan = plan_restart(own.owns_config, own.service.as_ref(), &own.legacy, server_pid);
+    let owner = plan_restart(own.owns_config, own.service.as_ref(), &own.legacy, server_pid);
+    let plan = plan_launch(owner, launch.has_override(), intent)
+        .map_err(|owner| LifecycleError::OverrideNeedsDaemon { owner })?;
     let mut report = RestartReport { plan: plan.clone(), port: new_port, stopped: None, legacy_restarted: Vec::new() };
 
     match plan {
@@ -667,7 +763,17 @@ pub async fn restart_local_server_with(
                 Some(&mut child),
             )
             .await;
-            // The daemon outlives this call either way; its exit is reaped off-thread.
+            if let Err(e @ LifecycleError::NotReady { .. }) = ready {
+                // A daemon that never came up must not linger as an orphan holding the port
+                // (or coming up later behind a reported failure): kill the child we spawned.
+                if let Some(pid) = child.terminate() {
+                    if read_server_state(config_path).is_some_and(|s| s.pid == pid) {
+                        clear_server_state(config_path);
+                    }
+                }
+                return Err(e);
+            }
+            // The daemon outlives this call; its exit is reaped off-thread.
             child.detach();
             ready?;
         }
@@ -836,6 +942,11 @@ mod tests {
         /// What starting a server (service restart, legacy kickstart, spawn) brings up.
         start_as: Mutex<Option<(PathBuf, u32, u16)>>,
         spawn_exits: bool,
+        /// A spawned child that neither comes up nor exits: it only records `.server.json`
+        /// (`start_as`) without passing the identity check or opening its port.
+        spawn_hangs: bool,
+        /// Pids of spawned children the lifecycle killed.
+        killed: Arc<Mutex<Vec<u32>>>,
         calls: Mutex<Vec<String>>,
     }
 
@@ -859,6 +970,8 @@ mod tests {
 
     struct FakeChild {
         exits: bool,
+        pid: u32,
+        killed: Arc<Mutex<Vec<u32>>>,
     }
 
     impl SpawnedServer for FakeChild {
@@ -869,6 +982,14 @@ mod tests {
             Some(PathBuf::from("/tmp/fake-claude.log"))
         }
         fn detach(self: Box<Self>) {}
+        fn terminate(&mut self) -> Option<u32> {
+            if self.exits {
+                return None;
+            }
+            self.exits = true;
+            self.killed.lock().unwrap().push(self.pid);
+            Some(self.pid)
+        }
     }
 
     impl LifecycleOps for Fake {
@@ -941,10 +1062,16 @@ mod tests {
             launch: &ServerLaunch,
         ) -> anyhow::Result<Box<dyn SpawnedServer>> {
             self.log(format!("spawn {}", launch.server_args(pool, config_path).join(" ")));
-            if !self.spawn_exits {
+            let start = self.start_as.lock().unwrap().clone();
+            let pid = start.as_ref().map_or(0, |(_, pid, _)| *pid);
+            if self.spawn_hangs {
+                if let Some((cfg, pid, port)) = start {
+                    record_state(&cfg, pid, port);
+                }
+            } else if !self.spawn_exits {
                 self.start_server();
             }
-            Ok(Box::new(FakeChild { exits: self.spawn_exits }))
+            Ok(Box::new(FakeChild { exits: self.spawn_exits, pid, killed: self.killed.clone() }))
         }
     }
 
@@ -1235,6 +1362,142 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, LifecycleError::ExitedEarly { .. }), "{err:?}");
         assert!(err.to_string().contains("/tmp/fake-claude.log"));
+    }
+
+    #[tokio::test]
+    async fn lifecycle_daemon_not_ready_kills_the_spawned_child_and_its_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let port = free_port();
+        let cfg = write_config(dir.path(), port, false);
+        let (fake, ops) = fake_ops(Fake {
+            default_config: dir.path().join("default.json"),
+            spawn_hangs: true,
+            ..Fake::default()
+        });
+        *fake.start_as.lock().unwrap() = Some((cfg.clone(), 83, port));
+        let err = restart_local_server_with(&ops, PoolKind::Anthropic, &cfg, port, &ServerLaunch::new("/bin/tp"), FAST)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, LifecycleError::NotReady { port: p, .. } if p == port), "{err:?}");
+        // The child that never came up is killed (no orphan daemon), and its record goes with it.
+        assert_eq!(*fake.killed.lock().unwrap(), [83]);
+        assert!(read_server_state(&cfg).is_none());
+
+        // A record some other process wrote meanwhile is left alone.
+        let (fake, ops) = fake_ops(Fake {
+            default_config: dir.path().join("default.json"),
+            spawn_hangs: true,
+            ..Fake::default()
+        });
+        *fake.start_as.lock().unwrap() = Some((cfg.clone(), 84, port));
+        let launch = ServerLaunch::new("/bin/tp");
+        let cfg2 = cfg.clone();
+        let race = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            record_state(&cfg2, 99, port);
+        });
+        let err = restart_local_server_with(&ops, PoolKind::Anthropic, &cfg, port, &launch, FAST).await.unwrap_err();
+        race.await.unwrap();
+        assert!(matches!(err, LifecycleError::NotReady { .. }), "{err:?}");
+        assert_eq!(*fake.killed.lock().unwrap(), [84]);
+        assert_eq!(read_server_state(&cfg).map(|s| s.pid), Some(99));
+    }
+
+    fn override_launch(port: u16) -> ServerLaunch {
+        ServerLaunch { port_override: Some(port), ..ServerLaunch::new("/bin/tp") }
+    }
+
+    #[tokio::test]
+    async fn lifecycle_start_with_port_override_runs_a_daemon_beside_an_installed_service() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_port = free_port();
+        let want = free_port();
+        let cfg = write_config(dir.path(), cfg_port, false);
+        // The installed, enabled (not running) OS service runs this config on `cfg_port`.
+        let (fake, ops) = fake_ops(Fake { default_config: cfg.clone(), ..Fake::default() });
+        *fake.service.lock().unwrap() = Some(service_status(true, true, false, None));
+        *fake.start_as.lock().unwrap() = Some((cfg.clone(), 86, want));
+
+        let t0 = std::time::Instant::now();
+        let r = start_local_server_with(&ops, PoolKind::Anthropic, &cfg, want, &override_launch(want), FAST)
+            .await
+            .unwrap();
+        assert!(t0.elapsed() < FAST.ready, "no wait for a port the service never binds");
+        assert_eq!(r.plan, RestartPlan::Daemon);
+        assert_eq!(r.port, want);
+        let spawn = format!("spawn claude server --config {} --port {want}", cfg.display());
+        // (The daemon's stop step reads ownership again: a second `detect_legacy`.)
+        assert_eq!(fake.calls(), ["detect_legacy", "detect_legacy", spawn.as_str()], "never the service");
+        assert_eq!(read_server_state(&cfg).map(|s| (s.pid, s.port)), Some((86, want)));
+
+        // Without an override, starting goes through the owning service as before.
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = write_config(dir.path(), cfg_port, false);
+        let (fake, ops) = fake_ops(Fake { default_config: cfg.clone(), ..Fake::default() });
+        *fake.service.lock().unwrap() = Some(service_status(true, true, false, None));
+        *fake.start_as.lock().unwrap() = Some((cfg.clone(), 87, cfg_port));
+        let r = start_local_server_with(&ops, PoolKind::Anthropic, &cfg, cfg_port, &ServerLaunch::new("/bin/tp"), FAST)
+            .await
+            .unwrap();
+        assert_eq!(r.plan, RestartPlan::Service("teamproxy.claude".into()));
+        assert_eq!(fake.calls(), ["detect_legacy", "service_restart teamproxy.claude"]);
+    }
+
+    #[tokio::test]
+    async fn lifecycle_restart_with_port_override_refuses_a_service_owner_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_port = free_port();
+        let cfg = write_config(dir.path(), cfg_port, false);
+        let (fake, ops) = fake_ops(Fake { default_config: cfg.clone(), ..Fake::default() });
+        *fake.service.lock().unwrap() = Some(service_status(true, true, true, Some(88)));
+        fake.add_server(88, Some(listen(cfg_port)));
+        record_state(&cfg, 88, cfg_port);
+
+        let t0 = std::time::Instant::now();
+        let err = restart_local_server_with(&ops, PoolKind::Anthropic, &cfg, cfg_port, &override_launch(free_port()), FAST)
+            .await
+            .unwrap_err();
+        assert!(t0.elapsed() < FAST.ready, "refused at once, not after the ready wait");
+        assert_eq!(err, LifecycleError::OverrideNeedsDaemon { owner: RestartPlan::Service("teamproxy.claude".into()) });
+        assert!(err.to_string().contains("teamproxy.claude") && err.to_string().contains("--port"), "{err}");
+        // Nothing was stopped, restarted or spawned: the service keeps serving.
+        assert_eq!(fake.calls(), ["detect_legacy"]);
+        assert!(port_accepts_tcp(cfg_port).await);
+
+        // A legacy owner is refused the same way.
+        let (fake, ops) = ops_with_legacy_only(&cfg);
+        fake.servers.lock().unwrap().clear();
+        let err = restart_local_server_with(&ops, PoolKind::Anthropic, &cfg, cfg_port, &override_launch(free_port()), FAST)
+            .await
+            .unwrap_err();
+        assert_eq!(err, LifecycleError::OverrideNeedsDaemon { owner: RestartPlan::Legacy });
+        assert!(!fake.calls().iter().any(|c| c.starts_with("restart_legacy") || c.starts_with("spawn")));
+    }
+
+    #[tokio::test]
+    async fn lifecycle_local_server_owned_only_for_verified_pid_or_owning_service() {
+        let dir = tempfile::tempdir().unwrap();
+        let port = free_port();
+        let cfg = write_config(dir.path(), port, false);
+        let _held = listen(port);
+
+        // An unverifiable holder of the port: not ours to restart.
+        let (_, ops) = fake_ops(Fake { default_config: dir.path().join("default.json"), ..Fake::default() });
+        let probe = probe_local_server_with(&ops, &cfg, port).await;
+        assert!(probe.running());
+        assert!(!local_server_owned_with(&ops, PoolKind::Anthropic, &cfg, &probe).await.unwrap());
+
+        // The OS service that runs this config is up: ours.
+        let (fake, ops) = fake_ops(Fake { default_config: cfg.clone(), ..Fake::default() });
+        *fake.service.lock().unwrap() = Some(service_status(true, true, true, None));
+        assert!(local_server_owned_with(&ops, PoolKind::Anthropic, &cfg, &probe).await.unwrap());
+
+        // The verified `.server.json` process: ours.
+        let (fake, ops) = fake_ops(Fake { default_config: dir.path().join("default.json"), ..Fake::default() });
+        fake.add_server(89, None);
+        record_state(&cfg, 89, port);
+        let probe = probe_local_server_with(&ops, &cfg, port).await;
+        assert!(local_server_owned_with(&ops, PoolKind::Anthropic, &cfg, &probe).await.unwrap());
     }
 
     /// Loopback HTTP stub answering every request with `status`; records request heads.

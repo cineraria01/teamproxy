@@ -52,7 +52,7 @@ use teamproxy_platform::{
     expand_tilde, is_process_alive, open_browser, plan_self_link, platform_name,
     private_temp_root, remove_multicall_link, resolve_binary_in_path, self_link_removable,
     service_install, service_status, service_stop, service_uninstall, write_atomic_file,
-    LegacyService, SelfLinkPlan, ServiceConfig, ServiceStatus, SELF_LINK_NAME,
+    LegacyService, SelfLinkPlan, ServiceConfig, ServiceStatus, TempDirGuard, SELF_LINK_NAME,
 };
 use teamproxy_server::lifecycle::{
     local_server_port, notify_running_server_sync as notify_server_sync, probe_local_server,
@@ -2644,19 +2644,12 @@ pub async fn shared_byok_clear_auth() -> Result<SharedByokViewState, String> {
 
 // ── BYOK Operations (One-click Auto Fixed Key) ───────────────────────────
 
-/// Shown when a remote `byok/enable`·`byok/rotate` answer leaves the plaintext key out (a remote
-/// host never sends it back).
-pub const REMOTE_BYOK_KEY_HIDDEN_NOTICE: &str =
-    "새 BYOK 키는 보안상 원격으로 표시되지 않습니다. 서버 호스트에서 'byok status'로 확인하세요.";
+pub use teamproxy_core::byok::REMOTE_BYOK_KEY_HIDDEN_NOTICE;
 
 /// `msg`, plus [`REMOTE_BYOK_KEY_HIDDEN_NOTICE`] when the remote answer `data` carries no
 /// (or an empty) `apiKey`.
 fn with_remote_byok_key_notice(msg: &str, is_remote: bool, data: &Value) -> String {
-    let key_shown = data
-        .get("apiKey")
-        .and_then(|v| v.as_str())
-        .is_some_and(|k| !k.trim().is_empty());
-    if is_remote && !key_shown {
+    if is_remote && teamproxy_core::byok::remote_byok_new_key(data).is_none() {
         format!("{msg} {REMOTE_BYOK_KEY_HIDDEN_NOTICE}")
     } else {
         msg.to_string()
@@ -3479,15 +3472,6 @@ struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
 impl<T> Drop for AbortOnDrop<T> {
     fn drop(&mut self) {
         self.0.abort();
-    }
-}
-
-/// Removes a private temp directory on every exit path, including task cancellation.
-struct TempDirGuard(PathBuf);
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 

@@ -205,6 +205,38 @@ pub fn plan_restart(
     }
 }
 
+/// Why a pool server is being brought up — a `--port` / `--host` override is honoured differently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchIntent {
+    /// Nothing runs yet (`server --daemon`).
+    Start,
+    /// A server may run and is replaced (`restart`, a mode switch).
+    Restart,
+}
+
+/// The one `--port` / `--host` override rule. An OS service or legacy service always binds the
+/// address in its own definition, so only a background daemon can honour an override:
+/// - no override: the owner plan as it is;
+/// - starting with an override: a [`RestartPlan::Daemon`] (never a service that would come up on
+///   the configured port while the caller waits for the override port);
+/// - restarting a service/legacy-owned server with an override: refused (`Err(owner plan)`) —
+///   stopping it for a daemon would only get it respawned on the configured port.
+pub fn plan_launch(plan: RestartPlan, has_override: bool, intent: LaunchIntent) -> Result<RestartPlan, RestartPlan> {
+    match (plan, has_override, intent) {
+        (plan, false, _) => Ok(plan),
+        (RestartPlan::Daemon, true, _) | (_, true, LaunchIntent::Start) => Ok(RestartPlan::Daemon),
+        (owner, true, LaunchIntent::Restart) => Err(owner),
+    }
+}
+
+/// Whether the server holding a pool's port is provably this config's, so it may be restarted:
+/// its `.server.json` process passed the identity check (`verified_pid`), or the OS service that
+/// runs this config (`owns_config`) is installed and running. Anything else holding the port is
+/// never restarted (nor signalled) on its behalf.
+pub fn owned_server_running(verified_pid: Option<u32>, service: Option<&ServiceStatus>, owns_config: bool) -> bool {
+    verified_pid.is_some() || service.is_some_and(|s| owns_config && s.installed && s.running)
+}
+
 /// What telling a running server about a config change achieved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncOutcome {
@@ -403,6 +435,35 @@ mod tests {
         assert_eq!(plan_restart(true, None, &[], None), RestartPlan::Daemon);
         // Foreign config: neither the service nor the legacy owns it.
         assert_eq!(plan_restart(false, Some(&svc), &running_legacy, Some(77)), RestartPlan::Daemon);
+    }
+
+    #[test]
+    fn port_override_runs_a_daemon_on_start_and_is_refused_for_a_service_restart() {
+        let svc = RestartPlan::Service("teamproxy.claude".into());
+        // No override: the owner plan, whatever the intent.
+        for intent in [LaunchIntent::Start, LaunchIntent::Restart] {
+            assert_eq!(plan_launch(svc.clone(), false, intent), Ok(svc.clone()));
+            assert_eq!(plan_launch(RestartPlan::Legacy, false, intent), Ok(RestartPlan::Legacy));
+            assert_eq!(plan_launch(RestartPlan::Daemon, true, intent), Ok(RestartPlan::Daemon));
+        }
+        // Start + override: a daemon binds the override instead of the service's configured port.
+        assert_eq!(plan_launch(svc.clone(), true, LaunchIntent::Start), Ok(RestartPlan::Daemon));
+        assert_eq!(plan_launch(RestartPlan::Legacy, true, LaunchIntent::Start), Ok(RestartPlan::Daemon));
+        // Restart + override of a service/legacy-owned server: refused, naming the owner.
+        assert_eq!(plan_launch(svc.clone(), true, LaunchIntent::Restart), Err(svc));
+        assert_eq!(plan_launch(RestartPlan::Legacy, true, LaunchIntent::Restart), Err(RestartPlan::Legacy));
+    }
+
+    #[test]
+    fn only_a_verified_process_or_the_owning_running_service_may_be_restarted() {
+        assert!(owned_server_running(Some(4), None, false));
+        let up = service(true, true, true, None);
+        assert!(owned_server_running(None, Some(&up), true));
+        // The service runs another config, is stopped, or is not installed: not ours.
+        assert!(!owned_server_running(None, Some(&up), false));
+        assert!(!owned_server_running(None, Some(&service(true, true, false, None)), true));
+        assert!(!owned_server_running(None, Some(&service(false, false, true, None)), true));
+        assert!(!owned_server_running(None, None, true));
     }
 
     #[test]

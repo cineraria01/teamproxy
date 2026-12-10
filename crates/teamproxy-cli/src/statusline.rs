@@ -13,6 +13,7 @@ use teamproxy_core::config::{
     load_config, now_ms, read_server_state, PoolKind, TeamProxyConfig, DEFAULT_SWITCH_THRESHOLD,
 };
 use teamproxy_core::tls::build_http_client;
+use teamproxy_server::lifecycle::verified_local_server;
 use teamproxy_server::remote::{account_state, remote_call_with_timeout};
 
 pub const MCP_RESOURCE_URI: &str = "ui://teamproxy/footer";
@@ -818,16 +819,22 @@ pub fn handle_mcp_line(line: &str, width: usize, cached_status: Option<&Value>) 
 
 /// Find the live server for `config_path`: the port it recorded in `.server.json` first (it may
 /// differ from the config after `--port`), then the configured port. Returns
-/// `(port, pid if the state file names this port, local status snapshot)`.
+/// `(port, pid of the verified server on that port, local status snapshot)`.
+///
+/// The proxy key goes only to the port of the `.server.json` process that passed the identity
+/// check ([`verified_local_server`]); any other holder of a port (an unverifiable record, a
+/// foreign program on the configured port) is asked without it, so it never sees the key.
 pub async fn probe_running_server(
     config_path: &Path,
     cfg: &TeamProxyConfig,
 ) -> Option<(u16, Option<u32>, Value)> {
-    let state = read_server_state(config_path);
+    let verified = verified_local_server(config_path).await;
     let mut ports = Vec::new();
-    if let Some(ref st) = state {
-        ports.push(st.port);
-    }
+    let recorded_port = match verified {
+        Some(ref st) => Some(st.port),
+        None => read_server_state(config_path).map(|st| st.port),
+    };
+    ports.extend(recorded_port);
     let cfg_port = cfg.effective_port();
     if !ports.contains(&cfg_port) {
         ports.push(cfg_port);
@@ -835,18 +842,18 @@ pub async fn probe_running_server(
     let client = build_http_client(Some(Duration::from_millis(1500)), false).ok()?;
     let key = cfg.proxy.api_key.as_deref().unwrap_or("");
     for port in ports {
+        let verified_pid = verified.as_ref().and_then(|s| (s.port == port).then_some(s.pid));
         let mut req = client
             .get(format!("http://127.0.0.1:{port}/teamclaude/status"))
             .header("x-teamcodex-status-identity", "1");
-        if !key.is_empty() {
+        if !key.is_empty() && verified_pid.is_some() {
             req = req.header("x-api-key", key);
         }
         if let Ok(resp) = req.send().await {
             if resp.status().is_success() {
                 if let Ok(val) = resp.json::<Value>().await {
                     if val.get("accounts").is_some() {
-                        let pid = state.as_ref().and_then(|s| (s.port == port).then_some(s.pid));
-                        return Some((port, pid, val));
+                        return Some((port, verified_pid, val));
                     }
                 }
             }

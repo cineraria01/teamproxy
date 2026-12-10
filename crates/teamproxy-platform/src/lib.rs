@@ -978,6 +978,17 @@ pub fn create_private_dir_all(path: &Path) -> Result<()> {
     imp::create_private_dir_all(path)
 }
 
+/// Removes a throwaway directory (e.g. a temporary `CODEX_HOME` holding fresh tokens) on every way
+/// out of its scope — an early `?`, a JoinError, task cancellation or a panic. The one guard the
+/// CLI and GUI login flows share for [`create_unique_private_dir`] workspaces.
+pub struct TempDirGuard(pub PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Create one fresh private directory `parent/<prefix><32 hex>` for a short-lived secret
 /// workspace (e.g. a temporary `CODEX_HOME`): `parent` is created privately first, the leaf name
 /// carries 128 random bits, and the leaf is created non-recursively (an existing path is never
