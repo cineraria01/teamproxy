@@ -1,0 +1,9 @@
+Lane: teamproxy-cli-preflight-install
+Coord: t147r
+Worked-on: hyeongsu-wsl claude-opus-5-5/high
+Audit: 2 pass 높음 0 중간 0 낮음 12
+Merged-by: mini-m6-4
+Verified-on: mini-m6-3 (추측)
+Bounced: 0
+PR: #100
+Landed: 2026-12-10T04:21:04Z
