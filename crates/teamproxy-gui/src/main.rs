@@ -15,13 +15,18 @@ use state::{AppState, Message};
 use std::time::Duration;
 use tracing_subscriber::EnvFilter;
 
-fn subscription(_state: &AppState) -> Subscription<Message> {
-    Subscription::batch([
+fn subscription(state: &AppState) -> Subscription<Message> {
+    let mut subs = vec![
         iced::time::every(Duration::from_secs(2)).map(|_| Message::TickRefresh),
         window::open_events().map(Message::WindowOpened),
         window::close_requests().map(Message::WindowCloseRequested),
         keyboard::listen().filter_map(escape_message),
-    ])
+    ];
+    // Live installer output: only while a one-click CLI install runs.
+    if state.any_cli_install_running() {
+        subs.push(iced::time::every(Duration::from_millis(400)).map(|_| Message::CliInstallLogTick));
+    }
+    Subscription::batch(subs)
 }
 
 /// `Esc` (not consumed by a focused widget) closes the topmost modal.

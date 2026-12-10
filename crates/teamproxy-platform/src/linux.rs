@@ -629,12 +629,18 @@ pub fn remove_multicall_link(bin_dir: &Path, alias_name: &str) -> Result<bool> {
 }
 
 pub fn resolve_binary_in_path(name: &str) -> Option<PathBuf> {
+    if name.contains('/') {
+        return resolve_binary_in_path_var(name, std::ffi::OsStr::new(""));
+    }
+    resolve_binary_in_path_var(name, &std::env::var_os("PATH")?)
+}
+
+pub fn resolve_binary_in_path_var(name: &str, path_var: &std::ffi::OsStr) -> Option<PathBuf> {
     let candidate = PathBuf::from(name);
     if name.contains('/') {
         return is_executable_file(&candidate).then_some(candidate);
     }
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
+    for dir in std::env::split_paths(path_var) {
         let p = dir.join(name);
         if is_executable_file(&p) {
             return Some(p);
@@ -687,7 +693,125 @@ pub fn default_codex_bin_candidates() -> Vec<PathBuf> {
         }
     }
     out.push(home_dir().join(".local").join("bin").join("codex"));
+    // The official standalone installer (`chatgpt.com/codex/install.sh`) keeps its build here.
+    out.push(
+        home_dir()
+            .join(".codex")
+            .join("packages")
+            .join("standalone")
+            .join("current")
+            .join("bin")
+            .join("codex"),
+    );
     out
+}
+
+/// `claude.ai/install.sh` links `~/.local/bin/claude`; the older local install lives in
+/// `~/.claude/local`.
+pub fn default_claude_bin_candidates() -> Vec<PathBuf> {
+    let home = home_dir();
+    vec![
+        home.join(".local").join("bin").join("claude"),
+        home.join(".claude").join("local").join("claude"),
+    ]
+}
+
+/// `$GROK_HOME/bin/grok` (default `~/.grok/bin`) first, then `~/.local/bin/grok`.
+pub fn default_grok_bin_candidates() -> Vec<PathBuf> {
+    let home = home_dir();
+    let grok_home = std::env::var_os("GROK_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".grok"));
+    vec![
+        grok_home.join("bin").join("grok"),
+        home.join(".local").join("bin").join("grok"),
+    ]
+}
+
+/// The Cursor installer links both `cursor-agent` and `agent` into `~/.local/bin`.
+pub fn default_cursor_bin_candidates() -> Vec<PathBuf> {
+    let bin = home_dir().join(".local").join("bin");
+    vec![bin.join("cursor-agent"), bin.join("agent")]
+}
+
+pub fn current_os_installer_kind() -> crate::InstallerKind {
+    crate::InstallerKind::PosixShell
+}
+
+// ── External CLI installer runner (Unix half of `crate::run_installer_script_with`) ──
+
+pub(crate) const HOME_ENV_KEY: &str = "HOME";
+pub(crate) const ENV_NAMES_CASE_INSENSITIVE: bool = false;
+
+/// Write `install.sh` (mode 0700, never over an existing file) into the private scratch `dir`.
+pub(crate) fn write_installer_script(dir: &Path, body: &str) -> Result<PathBuf> {
+    let path = dir.join("install.sh");
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o700)
+        .open(&path)
+        .with_context(|| format!("create {}", path.display()))?;
+    file.write_all(body.as_bytes())
+        .with_context(|| format!("write {}", path.display()))?;
+    Ok(path)
+}
+
+/// `bash` (looked up on the child's `PATH`, then `/bin/bash`), else `/bin/sh`, running `script`
+/// as the leader of a new process group so the whole tree can be signalled at once.
+pub(crate) fn installer_command(script: &Path, child_path: Option<&std::ffi::OsStr>) -> Command {
+    use std::os::unix::process::CommandExt;
+    let interpreter = child_path
+        .and_then(|p| resolve_binary_in_path_var("bash", p))
+        .or_else(|| {
+            let bash = PathBuf::from("/bin/bash");
+            is_executable_file(&bash).then_some(bash)
+        })
+        .unwrap_or_else(|| PathBuf::from("/bin/sh"));
+    let mut cmd = Command::new(interpreter);
+    cmd.arg(script).process_group(0);
+    cmd
+}
+
+/// Stop the installer's process group: `SIGTERM`, up to [`crate::INSTALLER_KILL_GRACE`] for it
+/// to empty, then `SIGKILL`. Also sweeps leftovers after the leader already exited (the group
+/// outlives its leader while members remain). The caller reaps the leader.
+pub(crate) fn terminate_installer_tree(child: &mut std::process::Child) {
+    const SIGKILL: i32 = 9;
+    const SIGTERM: i32 = 15;
+    let Ok(pgid) = i32::try_from(child.id()) else {
+        let _ = child.kill();
+        return;
+    };
+    if !signal_process_group(pgid, SIGTERM) {
+        return; // the group is already empty
+    }
+    let deadline = std::time::Instant::now() + crate::INSTALLER_KILL_GRACE;
+    loop {
+        // Reap the leader: its zombie would otherwise keep the group "alive".
+        let _ = child.try_wait();
+        if !signal_process_group(pgid, 0) {
+            return;
+        }
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    signal_process_group(pgid, SIGKILL);
+}
+
+/// `kill(-pgid, signal)`; `true` when at least one member was signalled (signal 0 = probe).
+fn signal_process_group(pgid: i32, signal: i32) -> bool {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    if pgid <= 1 {
+        return false; // never address "every process" (-1) or our own group (0)
+    }
+    // SAFETY: kill(2) only takes integers; a negative pid addresses exactly that process group.
+    unsafe { kill(-pgid, signal) == 0 }
 }
 
 pub fn find_system_cjk_font() -> Option<crate::SystemCjkFont> {

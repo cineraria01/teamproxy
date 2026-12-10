@@ -1008,18 +1008,10 @@ pub fn agy_affinity_key(url: &str, body: &[u8]) -> Option<String> {
         .map(|s| format!("session:{s}"))
 }
 
+/// The `agy` binary: `TEAMAGY_AGY_BIN` → platform default install dirs → `PATH` → bare `agy`
+/// (the shared rule in [`crate::cli_tools::resolve_external_cli_bin`]).
 pub fn resolve_agy_bin() -> PathBuf {
-    if let Ok(explicit) = std::env::var("TEAMAGY_AGY_BIN") {
-        if !explicit.trim().is_empty() {
-            return PathBuf::from(explicit);
-        }
-    }
-    for cand in teamproxy_platform::default_agy_bin_candidates() {
-        if cand.is_file() {
-            return cand;
-        }
-    }
-    teamproxy_platform::resolve_binary_in_path("agy").unwrap_or_else(|| PathBuf::from("agy"))
+    crate::cli_tools::resolve_pool_cli_bin(crate::config::PoolKind::Agy)
 }
 
 /// `agy run` env: the user's own (non-UTF-8 entries kept) with Cloud Code pointed at the proxy and

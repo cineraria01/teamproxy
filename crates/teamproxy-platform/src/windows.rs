@@ -505,15 +505,21 @@ pub fn remove_multicall_link(bin_dir: &Path, alias_name: &str) -> Result<bool> {
 }
 
 pub fn resolve_binary_in_path(name: &str) -> Option<PathBuf> {
+    if name.contains('\\') || name.contains('/') {
+        return resolve_binary_in_path_var(name, OsStr::new(""));
+    }
+    resolve_binary_in_path_var(name, &std::env::var_os("PATH")?)
+}
+
+pub fn resolve_binary_in_path_var(name: &str, path_var: &OsStr) -> Option<PathBuf> {
     let candidate = PathBuf::from(name);
     if name.contains('\\') || name.contains('/') {
         return candidate.is_file().then_some(candidate);
     }
-    let path_var = std::env::var_os("PATH")?;
     // Runnable extensions first: npm installs an extensionless POSIX shell shim next to `name.cmd`,
     // and Windows cannot execute that one.
     let exts = [".exe", ".com", ".cmd", ".bat", ""];
-    for dir in std::env::split_paths(&path_var) {
+    for dir in std::env::split_paths(path_var) {
         for ext in exts {
             let p = dir.join(format!("{name}{ext}"));
             if p.is_file() {
@@ -542,7 +548,10 @@ pub fn default_cursor_auth_file() -> PathBuf {
 }
 
 pub fn default_agy_bin_candidates() -> Vec<PathBuf> {
-    vec![local_app_data().join("agy").join("bin").join("agy.exe")]
+    vec![
+        local_app_data().join("agy").join("bin").join("agy.exe"),
+        default_bin_dir().join("agy.exe"),
+    ]
 }
 
 /// Legacy `com.hyeongsu.team*` services only ever existed as macOS LaunchAgents.
@@ -604,7 +613,121 @@ pub fn default_codex_bin_candidates() -> Vec<PathBuf> {
                 .join("codex.exe"),
         );
     }
+    // The official standalone installer (`chatgpt.com/codex/install.ps1`).
+    out.push(default_bin_dir().join("codex.exe"));
+    out.push(
+        home_dir()
+            .join(".codex")
+            .join("packages")
+            .join("standalone")
+            .join("current")
+            .join("bin")
+            .join("codex.exe"),
+    );
     out
+}
+
+/// `claude.ai/install.ps1` puts `claude.exe` in `%USERPROFILE%\.local\bin`.
+pub fn default_claude_bin_candidates() -> Vec<PathBuf> {
+    vec![default_bin_dir().join("claude.exe")]
+}
+
+/// `$GROK_HOME\bin\grok.exe` (default `%USERPROFILE%\.grok\bin`) first, then the user bin dir.
+pub fn default_grok_bin_candidates() -> Vec<PathBuf> {
+    let grok_home = std::env::var_os("GROK_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_dir().join(".grok"));
+    vec![
+        grok_home.join("bin").join("grok.exe"),
+        default_bin_dir().join("grok.exe"),
+    ]
+}
+
+/// The Cursor installer's `%LOCALAPPDATA%\cursor-agent` dir first, then the user bin dir;
+/// `cursor-agent` before its `agent` alias, a real `.exe` before a `.cmd` launcher.
+pub fn default_cursor_bin_candidates() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for dir in [local_app_data().join("cursor-agent"), default_bin_dir()] {
+        for name in ["cursor-agent", "agent"] {
+            for ext in ["exe", "cmd"] {
+                out.push(dir.join(format!("{name}.{ext}")));
+            }
+        }
+    }
+    out
+}
+
+pub fn current_os_installer_kind() -> crate::InstallerKind {
+    crate::InstallerKind::PowerShell
+}
+
+// ── External CLI installer runner (Windows half of `crate::run_installer_script_with`) ──
+
+pub(crate) const HOME_ENV_KEY: &str = "USERPROFILE";
+pub(crate) const ENV_NAMES_CASE_INSENSITIVE: bool = true;
+
+/// Write `install.ps1` (never over an existing file) into the private scratch `dir`, which lives
+/// under the user profile so its inherited ACL keeps it to the current user. UTF-8 *with* a BOM:
+/// Windows PowerShell 5.1 reads a BOM-less script as the ANSI code page and garbles non-ASCII.
+pub(crate) fn write_installer_script(dir: &Path, body: &str) -> Result<PathBuf> {
+    let path = dir.join("install.ps1");
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .with_context(|| format!("create {}", path.display()))?;
+    let body = body.strip_prefix('\u{feff}').unwrap_or(body);
+    file.write_all(b"\xEF\xBB\xBF")
+        .and_then(|()| file.write_all(body.as_bytes()))
+        .with_context(|| format!("write {}", path.display()))?;
+    Ok(path)
+}
+
+/// `powershell.exe` (child `PATH`, then `%SystemRoot%\System32\WindowsPowerShell\v1.0`), else
+/// `pwsh.exe`, running `script` non-interactively without a console window.
+pub(crate) fn installer_command(script: &Path, child_path: Option<&OsStr>) -> Command {
+    let on_path = |name: &str| child_path.and_then(|p| resolve_binary_in_path_var(name, p));
+    let system_ps = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(|root| {
+            PathBuf::from(root)
+                .join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe")
+        })
+        .filter(|p| p.is_file());
+    let interpreter = on_path("powershell")
+        .or(system_ps)
+        .or_else(|| on_path("pwsh"))
+        .unwrap_or_else(|| PathBuf::from("powershell.exe"));
+    let mut cmd = hidden_command(interpreter);
+    cmd.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(script);
+    cmd
+}
+
+/// Kill the installer's whole process tree (`taskkill /T /F`), then make sure the interpreter
+/// itself is gone within [`crate::INSTALLER_KILL_GRACE`]. A leader that already exited has no
+/// tree left to walk. The caller reaps it.
+pub(crate) fn terminate_installer_tree(child: &mut std::process::Child) {
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
+    let _ = hidden_command("taskkill")
+        .args(["/PID", &child.id().to_string(), "/T", "/F"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let deadline = std::time::Instant::now() + crate::INSTALLER_KILL_GRACE;
+    while std::time::Instant::now() < deadline {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    let _ = child.kill();
 }
 
 pub fn find_system_cjk_font() -> Option<crate::SystemCjkFont> {

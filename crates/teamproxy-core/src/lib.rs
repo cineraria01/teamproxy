@@ -5,6 +5,7 @@
 pub mod account_manager;
 pub mod app_json;
 pub mod byok;
+pub mod cli_tools;
 pub mod codex_reset_credits;
 pub mod codex_session;
 pub mod config;

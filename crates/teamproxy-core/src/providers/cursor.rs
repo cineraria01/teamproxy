@@ -430,21 +430,11 @@ pub fn read_cursor_local_login(file: Option<&Path>) -> Result<CursorCredentials>
     parse_cursor_auth_file(&raw)
 }
 
+/// The Cursor CLI binary: `TEAMBUILD_CURSOR_BIN` / legacy `TEAMCURSOR_CURSOR_BIN` → platform
+/// default install dirs → `PATH` (`cursor-agent`, then `agent`) → bare `cursor-agent` (the shared
+/// rule in [`crate::cli_tools::resolve_external_cli_bin`]).
 pub fn resolve_cursor_bin() -> PathBuf {
-    if let Ok(explicit) = std::env::var("TEAMCURSOR_CURSOR_BIN") {
-        if !explicit.trim().is_empty() {
-            return PathBuf::from(explicit);
-        }
-    }
-    let local = teamproxy_platform::home_dir()
-        .join(".local")
-        .join("bin")
-        .join("cursor-agent");
-    if local.is_file() {
-        return local;
-    }
-    teamproxy_platform::resolve_binary_in_path("cursor-agent")
-        .unwrap_or_else(|| PathBuf::from("cursor-agent"))
+    crate::cli_tools::resolve_pool_cli_bin(crate::config::PoolKind::Cursor)
 }
 
 /// `cursor run` env: the user's own (raw OS strings, so a non-UTF-8 variable never panics),

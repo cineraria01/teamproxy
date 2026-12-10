@@ -1170,6 +1170,420 @@ pub fn default_codex_bin_candidates() -> Vec<PathBuf> {
     imp::default_codex_bin_candidates()
 }
 
+/// Return the platform-specific default Claude Code CLI (`claude`) binary candidates — the
+/// directories the official installer writes to, so a fresh install is found before `PATH` is
+/// refreshed.
+pub fn default_claude_bin_candidates() -> Vec<PathBuf> {
+    imp::default_claude_bin_candidates()
+}
+
+/// Return the platform-specific default xAI Grok CLI (`grok`) binary candidates (`$GROK_HOME/bin`
+/// first, then the user bin dir).
+pub fn default_grok_bin_candidates() -> Vec<PathBuf> {
+    imp::default_grok_bin_candidates()
+}
+
+/// Return the platform-specific default Cursor CLI (`cursor-agent`, then `agent`) binary candidates.
+pub fn default_cursor_bin_candidates() -> Vec<PathBuf> {
+    imp::default_cursor_bin_candidates()
+}
+
+/// [`resolve_binary_in_path`] against an explicit `PATH` value instead of the process one (same
+/// per-OS rules: execute bit on Unix, runnable extensions first on Windows).
+pub fn resolve_binary_in_path_var(name: &str, path_var: &std::ffi::OsStr) -> Option<PathBuf> {
+    imp::resolve_binary_in_path_var(name, path_var)
+}
+
+// ── External CLI installer runner ────────────────────────────────────────
+
+/// Which official installer flavour this OS runs (`install.sh` vs `install.ps1`). Keeps the OS
+/// branch inside the platform crate so `core`/`cli`/`gui` never grow a `#[cfg(windows)]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum InstallerKind {
+    /// macOS / Linux: a POSIX shell script run by `bash` (fallback `/bin/sh`).
+    PosixShell,
+    /// Windows: a PowerShell script run by `powershell.exe` (fallback `pwsh.exe`).
+    PowerShell,
+}
+
+/// The installer flavour of the OS this binary was built for.
+pub fn current_os_installer_kind() -> InstallerKind {
+    imp::current_os_installer_kind()
+}
+
+/// Maximum bytes of one forwarded installer output line (longer lines are cut, never split).
+pub const INSTALLER_MAX_LINE_BYTES: usize = 4 * 1024;
+/// Maximum number of installer output lines forwarded to `on_line` (the rest is drained, counted
+/// in [`InstallerRunResult::truncated`]).
+pub const INSTALLER_MAX_LINES: usize = 5_000;
+/// Maximum total bytes of installer output forwarded to `on_line`.
+pub const INSTALLER_MAX_TOTAL_BYTES: usize = 1024 * 1024;
+
+/// Knobs for [`run_installer_script_with`]. [`InstallerRunOptions::new`] gives the production
+/// defaults (private temp root, no extra env).
+#[derive(Debug, Clone)]
+pub struct InstallerRunOptions {
+    /// Hard wall-clock limit; on expiry the whole process tree is terminated.
+    pub timeout: std::time::Duration,
+    /// Parent of the per-run `0700` scratch dir (production: [`private_temp_root`]).
+    pub temp_parent: PathBuf,
+    /// Extra variables set on the installer child only (tests point `HOME` at a temp dir).
+    pub extra_env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+}
+
+impl InstallerRunOptions {
+    pub fn new(timeout: std::time::Duration) -> Self {
+        Self { timeout, temp_parent: private_temp_root(), extra_env: Vec::new() }
+    }
+}
+
+/// How one installer run ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallerRunResult {
+    /// Exit code of the interpreter (`None` when killed by a signal / terminated).
+    pub exit_code: Option<i32>,
+    /// `true` only for a normal exit with code 0 (not cancelled, not timed out).
+    pub success: bool,
+    pub timed_out: bool,
+    pub cancelled: bool,
+    /// Lines handed to `on_line`.
+    pub lines_emitted: usize,
+    /// Output beyond [`INSTALLER_MAX_LINES`] / [`INSTALLER_MAX_TOTAL_BYTES`] was dropped.
+    pub truncated: bool,
+}
+
+/// Run an official installer script non-interactively: write it into a fresh private scratch dir
+/// (removed on every exit path), run it with the OS interpreter in its own process group/tree
+/// (stdin null, `NO_COLOR=1`, `TERM=dumb`, `TEAMCLAUDE_*` removed, user bin dirs on `PATH`), merge
+/// stdout+stderr into `on_line` line by line, and kill the whole tree on `cancel` or `timeout`.
+/// The caller redacts secrets in `on_line`.
+pub fn run_installer_script(
+    script_body: &str,
+    timeout: std::time::Duration,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    on_line: impl FnMut(&str) + Send,
+) -> Result<InstallerRunResult> {
+    run_installer_script_with(script_body, &InstallerRunOptions::new(timeout), cancel, on_line)
+}
+
+/// [`run_installer_script`] with explicit [`InstallerRunOptions`] (test seam for the scratch dir
+/// and child-only env).
+pub fn run_installer_script_with(
+    script_body: &str,
+    opts: &InstallerRunOptions,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    mut on_line: impl FnMut(&str) + Send,
+) -> Result<InstallerRunResult> {
+    use std::sync::atomic::Ordering;
+    use std::sync::mpsc::{sync_channel, RecvTimeoutError};
+    use std::time::Instant;
+
+    // Declared before the child so it drops last: a running interpreter (its cwd is the scratch
+    // dir) is gone before the dir is removed — on success, error, cancel, timeout and panic alike.
+    let scratch = TempDirGuard(create_unique_private_dir(&opts.temp_parent, "cli-install-")?);
+    let script = imp::write_installer_script(&scratch.0, script_body)?;
+
+    let inherited = std::env::vars_os().collect::<Vec<_>>();
+    let home = extra_env_value(&opts.extra_env, imp::HOME_ENV_KEY)
+        .map(PathBuf::from)
+        .unwrap_or_else(home_dir);
+    let env = installer_child_env(
+        inherited,
+        &opts.extra_env,
+        &[home.join(".local").join("bin")],
+        imp::ENV_NAMES_CASE_INSENSITIVE,
+    );
+    let child_path = extra_env_value(&env, "PATH");
+    let mut cmd = imp::installer_command(&script, child_path.as_deref());
+    cmd.current_dir(&scratch.0)
+        .env_clear()
+        .envs(env)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let child = anyhow::Context::with_context(cmd.spawn(), || {
+        format!("failed to start installer {}", script.display())
+    })?;
+    let mut child = InstallerChild(Some(child));
+
+    // Bounded: a slow `on_line` back-pressures the readers (and so the child's pipes) instead of
+    // buffering unbounded output in memory.
+    let (tx, rx) = sync_channel::<InstallerRawLine>(256);
+    if let Some(out) = child.get().stdout.take() {
+        spawn_installer_line_reader(out, tx.clone());
+    }
+    if let Some(err) = child.get().stderr.take() {
+        spawn_installer_line_reader(err, tx.clone());
+    }
+    drop(tx);
+
+    let mut sink = InstallerLineSink::default();
+    let started = Instant::now();
+    let mut readers_done = false;
+    let mut cancelled = false;
+    let mut timed_out = false;
+    loop {
+        match rx.recv_timeout(INSTALLER_POLL) {
+            Ok(raw) => sink.push(&raw, &mut on_line),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => readers_done = true,
+        }
+        if anyhow::Context::context(child.get().try_wait(), "failed to poll installer")?.is_some() {
+            // The leader is done; any leftover background process is swept with the group below
+            // (it may still hold the pipes open, so do not wait for EOF first).
+            break;
+        }
+        if cancel.load(Ordering::SeqCst) {
+            cancelled = true;
+            break;
+        }
+        if started.elapsed() >= opts.timeout {
+            timed_out = true;
+            break;
+        }
+        if readers_done {
+            // Pipes closed but the interpreter has not exited yet: keep polling without spinning.
+            std::thread::sleep(INSTALLER_POLL);
+        }
+    }
+
+    let status = child.finish();
+    // Output already written to the pipes is still delivered; a process that escaped the tree
+    // (e.g. `setsid`) and keeps a pipe open cannot stall us past the drain deadline.
+    let drain_deadline = Instant::now() + INSTALLER_DRAIN_DEADLINE;
+    while !readers_done {
+        let left = drain_deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match rx.recv_timeout(left) {
+            Ok(raw) => sink.push(&raw, &mut on_line),
+            Err(RecvTimeoutError::Timeout) => break,
+            Err(RecvTimeoutError::Disconnected) => readers_done = true,
+        }
+    }
+    drop(rx);
+    drop(scratch);
+
+    let exit_code = status.and_then(|s| s.code());
+    let clean_exit = !cancelled && !timed_out;
+    Ok(InstallerRunResult {
+        exit_code: if clean_exit { exit_code } else { None },
+        success: clean_exit && exit_code == Some(0),
+        timed_out,
+        cancelled,
+        lines_emitted: sink.lines,
+        truncated: sink.truncated,
+    })
+}
+
+/// How often the installer loop checks cancel / timeout / exit.
+const INSTALLER_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+/// After the installer ends, how long buffered output may still be collected.
+const INSTALLER_DRAIN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
+/// Grace between the polite and the forced stop of the installer tree (Unix `SIGTERM` →
+/// `SIGKILL`; Windows `taskkill /T /F` → `Child::kill`).
+pub(crate) const INSTALLER_KILL_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+/// Marker appended to an installer output line cut at [`INSTALLER_MAX_LINE_BYTES`].
+const INSTALLER_CUT_MARKER: &str = "…";
+
+/// The installer child; dropping it unfinished (an `on_line` panic, an early `?`) tears the whole
+/// process tree down, so no exit path leaves an orphan behind.
+struct InstallerChild(Option<std::process::Child>);
+
+impl InstallerChild {
+    fn get(&mut self) -> &mut std::process::Child {
+        self.0.as_mut().expect("installer child is present until finish")
+    }
+
+    /// Terminate whatever is left of the tree (the leader may already have exited) and reap it.
+    fn finish(&mut self) -> Option<std::process::ExitStatus> {
+        let mut child = self.0.take()?;
+        imp::terminate_installer_tree(&mut child);
+        child.wait().ok()
+    }
+}
+
+impl Drop for InstallerChild {
+    fn drop(&mut self) {
+        let _ = self.finish();
+    }
+}
+
+/// One raw output line from a reader thread: at most [`INSTALLER_MAX_LINE_BYTES`] bytes (without
+/// the newline) plus whether more bytes of that line were dropped.
+struct InstallerRawLine {
+    bytes: Vec<u8>,
+    cut: bool,
+}
+
+/// Read `src` to EOF, sending one [`InstallerRawLine`] per `\n`-terminated line (and the final
+/// unterminated rest). Memory per reader stays bounded by the line cap, however long a line is.
+fn spawn_installer_line_reader(
+    mut src: impl std::io::Read + Send + 'static,
+    tx: std::sync::mpsc::SyncSender<InstallerRawLine>,
+) {
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 8192];
+        let mut line = Vec::new();
+        let mut cut = false;
+        loop {
+            let n = match src.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            };
+            for piece in buf[..n].split_inclusive(|b| *b == b'\n') {
+                let (body, ends) = match piece.split_last() {
+                    Some((b'\n', body)) => (body, true),
+                    _ => (piece, false),
+                };
+                let room = INSTALLER_MAX_LINE_BYTES.saturating_sub(line.len());
+                if body.len() > room {
+                    cut = true;
+                }
+                line.extend_from_slice(&body[..body.len().min(room)]);
+                if ends {
+                    let raw = InstallerRawLine { bytes: std::mem::take(&mut line), cut };
+                    cut = false;
+                    if tx.send(raw).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+        if !line.is_empty() || cut {
+            let _ = tx.send(InstallerRawLine { bytes: line, cut });
+        }
+    });
+}
+
+/// Applies the per-line and total output caps before handing lines to `on_line`.
+#[derive(Default)]
+struct InstallerLineSink {
+    lines: usize,
+    bytes: usize,
+    truncated: bool,
+}
+
+impl InstallerLineSink {
+    fn push(&mut self, raw: &InstallerRawLine, on_line: &mut impl FnMut(&str)) {
+        if self.truncated {
+            return; // keep draining the pipes, but stop forwarding once a total cap is hit
+        }
+        let line = installer_display_line(&raw.bytes, raw.cut);
+        if self.lines >= INSTALLER_MAX_LINES || self.bytes + line.len() > INSTALLER_MAX_TOTAL_BYTES {
+            self.truncated = true;
+            return;
+        }
+        self.lines += 1;
+        self.bytes += line.len();
+        on_line(&line);
+    }
+}
+
+/// Text form of one raw installer line: lossy UTF-8, trailing `\r` dropped, and at most
+/// [`INSTALLER_MAX_LINE_BYTES`] bytes — a cut line ends at a char boundary with
+/// [`INSTALLER_CUT_MARKER`] (never split into several lines, never a dangling half character).
+fn installer_display_line(bytes: &[u8], cut: bool) -> String {
+    let mut bytes = bytes;
+    if cut {
+        // The cap may have landed inside a multi-byte character: drop that incomplete tail.
+        if let Err(e) = std::str::from_utf8(bytes) {
+            if e.error_len().is_none() {
+                bytes = &bytes[..e.valid_up_to()];
+            }
+        }
+    } else if let Some(stripped) = bytes.strip_suffix(b"\r") {
+        bytes = stripped;
+    }
+    let mut text = String::from_utf8_lossy(bytes).into_owned();
+    if cut || text.len() > INSTALLER_MAX_LINE_BYTES {
+        let mut end = INSTALLER_MAX_LINE_BYTES - INSTALLER_CUT_MARKER.len();
+        end = end.min(text.len());
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+        text.push_str(INSTALLER_CUT_MARKER);
+    }
+    text
+}
+
+/// Last value of `key` in `env` (`extra_env` order: later wins), names compared the OS way.
+fn extra_env_value(
+    env: &[(std::ffi::OsString, std::ffi::OsString)],
+    key: &str,
+) -> Option<std::ffi::OsString> {
+    env.iter()
+        .rev()
+        .find(|(k, _)| {
+            k.to_str().is_some_and(|k| {
+                if imp::ENV_NAMES_CASE_INSENSITIVE {
+                    k.eq_ignore_ascii_case(key)
+                } else {
+                    k == key
+                }
+            })
+        })
+        .map(|(_, v)| v.clone())
+}
+
+/// The installer child's complete environment: the inherited one overlaid with `extra`, every
+/// `TEAMCLAUDE_*` variable removed (a pool selector must never steer an installer), `NO_COLOR=1`,
+/// `TERM=dumb`, and `user_bin_dirs` put in front of `PATH` (skipping ones already on it). Names
+/// compare ASCII-case-insensitively where the OS does (Windows).
+fn installer_child_env(
+    inherited: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+    extra: &[(std::ffi::OsString, std::ffi::OsString)],
+    user_bin_dirs: &[PathBuf],
+    case_insensitive: bool,
+) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    use std::ffi::{OsStr, OsString};
+    let same = |a: &OsStr, b: &OsStr| {
+        if case_insensitive {
+            a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+        } else {
+            a == b
+        }
+    };
+    let mut env: Vec<(OsString, OsString)> = Vec::new();
+    let set = |env: &mut Vec<(OsString, OsString)>, k: OsString, v: OsString| {
+        env.retain(|(old, _)| !same(old, &k));
+        env.push((k, v));
+    };
+    for (k, v) in inherited.into_iter().chain(extra.iter().cloned()) {
+        set(&mut env, k, v);
+    }
+    env.retain(|(k, _)| {
+        let name = k.to_string_lossy();
+        !name
+            .get(..INSTALLER_SCRUB_PREFIX.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(INSTALLER_SCRUB_PREFIX))
+    });
+    set(&mut env, "NO_COLOR".into(), "1".into());
+    set(&mut env, "TERM".into(), "dumb".into());
+
+    let current_path = env
+        .iter()
+        .find(|(k, _)| same(k, OsStr::new("PATH")))
+        .map(|(_, v)| v.clone())
+        .unwrap_or_default();
+    let existing: Vec<PathBuf> = std::env::split_paths(&current_path).collect();
+    let mut dirs: Vec<PathBuf> =
+        user_bin_dirs.iter().filter(|d| !existing.contains(d)).cloned().collect();
+    dirs.extend(existing);
+    if let Ok(joined) = std::env::join_paths(dirs.iter().filter(|d| !d.as_os_str().is_empty())) {
+        set(&mut env, "PATH".into(), joined);
+    }
+    env
+}
+
+/// Inherited/extra variables with this prefix never reach an installer child.
+const INSTALLER_SCRUB_PREFIX: &str = "TEAMCLAUDE_";
+
 /// System CJK font discovered on the host OS for crisp Korean/CJK rendering in native GUI.
 #[derive(Debug, Clone)]
 pub struct SystemCjkFont {
@@ -2430,5 +2844,452 @@ mod tests {
         };
         drop(primary);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod installer_tests {
+    use super::*;
+    use std::ffi::OsString;
+    // Only the real POSIX-shell runs below use these.
+    #[cfg(unix)]
+    use std::sync::atomic::{AtomicBool, Ordering};
+    #[cfg(unix)]
+    use std::sync::{Arc, Mutex};
+    #[cfg(unix)]
+    use std::time::{Duration, Instant};
+
+    fn os(pairs: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
+        pairs.iter().map(|(k, v)| (OsString::from(k), OsString::from(v))).collect()
+    }
+
+    fn env_get(env: &[(OsString, OsString)], key: &str) -> Option<String> {
+        env.iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.to_string_lossy().into_owned())
+    }
+
+    // ── candidates (no global env is touched: only the returned tails are checked) ──
+
+    fn has_tail(list: &[PathBuf], tail: &[&str]) -> bool {
+        let mut want = PathBuf::new();
+        for (i, part) in tail.iter().enumerate() {
+            if i + 1 == tail.len() {
+                want.push(format!("{part}{}", std::env::consts::EXE_SUFFIX));
+            } else {
+                want.push(part);
+            }
+        }
+        list.iter().any(|p| p.ends_with(&want))
+    }
+
+    #[test]
+    fn cli_candidates_cover_the_official_installer_dirs() {
+        let claude = default_claude_bin_candidates();
+        assert!(has_tail(&claude, &[".local", "bin", "claude"]), "{claude:?}");
+
+        let grok = default_grok_bin_candidates();
+        assert!(grok[0].ends_with(Path::new("bin").join(format!("grok{}", std::env::consts::EXE_SUFFIX))));
+        assert!(has_tail(&grok, &[".local", "bin", "grok"]), "{grok:?}");
+        if std::env::var_os("GROK_HOME").is_none_or(|v| v.is_empty()) {
+            assert!(has_tail(&grok[..1], &[".grok", "bin", "grok"]), "{grok:?}");
+        }
+
+        let cursor = default_cursor_bin_candidates();
+        assert!(has_tail(&cursor, &["cursor-agent"]), "{cursor:?}");
+        assert!(has_tail(&cursor, &["agent"]), "{cursor:?}");
+        let first_agent = cursor.iter().position(|p| has_tail(std::slice::from_ref(p), &["agent"]));
+        let first_cursor =
+            cursor.iter().position(|p| has_tail(std::slice::from_ref(p), &["cursor-agent"]));
+        assert!(first_cursor < first_agent, "cursor-agent is preferred over agent: {cursor:?}");
+
+        let codex = default_codex_bin_candidates();
+        assert!(has_tail(&codex, &[".local", "bin", "codex"]), "{codex:?}");
+        let agy = default_agy_bin_candidates();
+        assert!(!agy.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_binary_in_path_var_uses_the_given_path_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "tp-resolve-var-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _cleanup = TempDirGuard(dir.clone());
+        let exe = dir.join("tp-fake-cli");
+        std::fs::write(&exe, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let plain = dir.join("tp-not-exec");
+        std::fs::write(&plain, b"x").unwrap();
+        std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let path_var = std::env::join_paths([Path::new("/nonexistent-tp"), dir.as_path()]).unwrap();
+        assert_eq!(resolve_binary_in_path_var("tp-fake-cli", &path_var), Some(exe.clone()));
+        assert_eq!(resolve_binary_in_path_var("tp-not-exec", &path_var), None);
+        assert_eq!(resolve_binary_in_path_var("tp-fake-cli", std::ffi::OsStr::new("")), None);
+        // An explicit path ignores PATH entirely.
+        assert_eq!(
+            resolve_binary_in_path_var(exe.to_str().unwrap(), std::ffi::OsStr::new("")),
+            Some(exe)
+        );
+    }
+
+    // ── pure helpers ──
+
+    #[test]
+    fn installer_display_line_cuts_at_a_char_boundary_with_a_marker() {
+        assert_eq!(installer_display_line(b"hello\r", false), "hello");
+        assert_eq!(installer_display_line(b"", false), "");
+
+        let long = vec![b'a'; INSTALLER_MAX_LINE_BYTES];
+        let cut = installer_display_line(&long, true);
+        assert!(cut.len() <= INSTALLER_MAX_LINE_BYTES);
+        assert!(cut.ends_with(INSTALLER_CUT_MARKER));
+
+        // 3-byte Hangul cut in the middle of a character: no replacement char, still bounded.
+        let hangul = "가".repeat(INSTALLER_MAX_LINE_BYTES); // way over the cap
+        let raw = &hangul.as_bytes()[..INSTALLER_MAX_LINE_BYTES]; // 4096 % 3 != 0 → split char
+        let cut = installer_display_line(raw, true);
+        assert!(cut.len() <= INSTALLER_MAX_LINE_BYTES);
+        assert!(!cut.contains('\u{FFFD}'), "no dangling half character");
+        assert!(cut.trim_end_matches(INSTALLER_CUT_MARKER).chars().all(|c| c == '가'));
+
+        // Invalid bytes expand under lossy decoding but the line stays within the cap.
+        let invalid = vec![0xFFu8; INSTALLER_MAX_LINE_BYTES];
+        let shown = installer_display_line(&invalid, false);
+        assert!(shown.len() <= INSTALLER_MAX_LINE_BYTES);
+        assert!(shown.ends_with(INSTALLER_CUT_MARKER));
+    }
+
+    #[test]
+    fn installer_child_env_scrubs_pool_vars_and_prepends_user_bin() {
+        let path = std::env::join_paths(["/usr/bin", "/bin"]).unwrap();
+        let mut inherited = os(&[
+            ("TEAMCLAUDE_CONFIG", "/secret/pool.json"),
+            ("teamclaude_provider", "codex"),
+            ("KEEP", "inherited"),
+            ("TERM", "xterm-256color"),
+        ]);
+        inherited.push(("PATH".into(), path));
+        let extra = os(&[("TEAMCLAUDE_EXTRA", "x"), ("KEEP", "extra"), ("HOME", "/h")]);
+        let bin = PathBuf::from("/h/.local/bin");
+        let env = installer_child_env(inherited, &extra, std::slice::from_ref(&bin), false);
+
+        assert!(
+            env.iter().all(|(k, _)| !k.to_string_lossy().to_ascii_uppercase().starts_with("TEAMCLAUDE_")),
+            "{env:?}"
+        );
+        assert_eq!(env_get(&env, "KEEP").as_deref(), Some("extra"));
+        assert_eq!(env_get(&env, "HOME").as_deref(), Some("/h"));
+        assert_eq!(env_get(&env, "NO_COLOR").as_deref(), Some("1"));
+        assert_eq!(env_get(&env, "TERM").as_deref(), Some("dumb"));
+        let dirs: Vec<PathBuf> =
+            std::env::split_paths(&OsString::from(env_get(&env, "PATH").unwrap())).collect();
+        assert_eq!(dirs, vec![bin.clone(), PathBuf::from("/usr/bin"), PathBuf::from("/bin")]);
+        assert_eq!(env.iter().filter(|(k, _)| k == "PATH").count(), 1);
+
+        // Already on PATH → not added twice.
+        let again = installer_child_env(env.clone(), &[], std::slice::from_ref(&bin), false);
+        let dirs: Vec<PathBuf> =
+            std::env::split_paths(&OsString::from(env_get(&again, "PATH").unwrap())).collect();
+        assert_eq!(dirs.iter().filter(|d| **d == bin).count(), 1);
+    }
+
+    #[test]
+    fn installer_child_env_folds_name_case_where_the_os_does() {
+        let inherited = os(&[("Path", "/a"), ("Keep", "1")]);
+        let extra = os(&[("KEEP", "2")]);
+        let env = installer_child_env(inherited, &extra, &[], true);
+        let paths: Vec<_> = env.iter().filter(|(k, _)| k.eq_ignore_ascii_case("path")).collect();
+        assert_eq!(paths.len(), 1, "{env:?}");
+        let keeps: Vec<_> = env.iter().filter(|(k, _)| k.eq_ignore_ascii_case("keep")).collect();
+        assert_eq!(keeps.len(), 1, "{env:?}");
+        assert_eq!(keeps[0].1, "2");
+    }
+
+    // ── real runs (POSIX shell) ──
+
+    /// A fresh, empty temp parent for one run, removed when the test ends.
+    #[cfg(unix)]
+    fn scratch_parent(tag: &str) -> TempDirGuard {
+        let dir = std::env::temp_dir().join(format!(
+            "tp-installer-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        TempDirGuard(dir)
+    }
+
+    #[cfg(unix)]
+    fn opts(parent: &Path, timeout: Duration) -> InstallerRunOptions {
+        InstallerRunOptions {
+            timeout,
+            temp_parent: parent.to_path_buf(),
+            extra_env: Vec::new(),
+        }
+    }
+
+    #[cfg(unix)]
+    fn assert_no_scratch_left(parent: &Path) {
+        let left: Vec<_> = std::fs::read_dir(parent).unwrap().flatten().map(|e| e.path()).collect();
+        assert!(left.is_empty(), "scratch dir/script left behind: {left:?}");
+    }
+
+    /// The process is gone (a zombie awaiting its new parent's reap counts as gone).
+    #[cfg(unix)]
+    fn gone_within(pid: u32, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        while Instant::now() < deadline {
+            if !is_process_alive(pid) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        !is_process_alive(pid)
+    }
+
+    #[cfg(unix)]
+    fn run_collect(script: &str, o: &InstallerRunOptions) -> (InstallerRunResult, Vec<String>) {
+        let mut lines = Vec::new();
+        let res = run_installer_script_with(script, o, Arc::new(AtomicBool::new(false)), |l| {
+            lines.push(l.to_string())
+        })
+        .unwrap();
+        (res, lines)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn installer_success_forwards_lines_and_cleans_up() {
+        let parent = scratch_parent("ok");
+        let (res, lines) = run_collect("echo one\necho two\n", &opts(&parent.0, Duration::from_secs(30)));
+        assert_eq!(lines, vec!["one", "two"]);
+        assert_eq!(
+            res,
+            InstallerRunResult {
+                exit_code: Some(0),
+                success: true,
+                timed_out: false,
+                cancelled: false,
+                lines_emitted: 2,
+                truncated: false,
+            }
+        );
+        assert_no_scratch_left(&parent.0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn installer_nonzero_exit_collects_stdout_and_stderr() {
+        let parent = scratch_parent("exit3");
+        let (res, lines) = run_collect(
+            "echo out-line\necho err-line >&2\nexit 3\n",
+            &opts(&parent.0, Duration::from_secs(30)),
+        );
+        assert_eq!(res.exit_code, Some(3));
+        assert!(!res.success && !res.cancelled && !res.timed_out);
+        assert!(lines.contains(&"out-line".to_string()), "{lines:?}");
+        assert!(lines.contains(&"err-line".to_string()), "{lines:?}");
+        assert_no_scratch_left(&parent.0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn installer_child_sees_scrubbed_env_private_script_and_user_bin_on_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let parent = scratch_parent("env");
+        let home = scratch_parent("env-home");
+        let mut o = opts(&parent.0, Duration::from_secs(30));
+        o.extra_env = vec![
+            ("HOME".into(), home.0.clone().into_os_string()),
+            ("TEAMCLAUDE_PROBE".into(), "leak".into()),
+            ("TP_EXTRA".into(), "present".into()),
+        ];
+        let script = r#"echo "$0"
+echo "probe=${TEAMCLAUDE_PROBE-unset}"
+echo "pool-vars=$(env | grep -c '^TEAMCLAUDE_')"
+echo "extra=$TP_EXTRA nocolor=$NO_COLOR term=$TERM"
+echo "path1=${PATH%%:*}"
+read -r line || echo "stdin=eof"
+"#;
+        let modes = Mutex::new(None);
+        let mut lines = Vec::new();
+        let res = run_installer_script_with(script, &o, Arc::new(AtomicBool::new(false)), |l| {
+            if lines.is_empty() {
+                // While the installer runs: the script and its dir are owner-only.
+                let script = PathBuf::from(l);
+                let file = std::fs::metadata(&script).unwrap().permissions().mode() & 0o777;
+                let dir = std::fs::metadata(script.parent().unwrap()).unwrap().permissions().mode()
+                    & 0o777;
+                assert!(script.starts_with(&parent.0));
+                *modes.lock().unwrap() = Some((file, dir));
+            }
+            lines.push(l.to_string());
+        })
+        .unwrap();
+        assert!(res.success, "{res:?} {lines:?}");
+        assert_eq!(*modes.lock().unwrap(), Some((0o700, 0o700)));
+        assert_eq!(lines[1], "probe=unset");
+        assert_eq!(lines[2], "pool-vars=0");
+        assert_eq!(lines[3], "extra=present nocolor=1 term=dumb");
+        assert_eq!(lines[4], format!("path1={}", home.0.join(".local").join("bin").display()));
+        assert_eq!(lines[5], "stdin=eof");
+        assert_no_scratch_left(&parent.0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn installer_long_line_is_cut_not_split() {
+        let parent = scratch_parent("long");
+        let script = "printf '%9000s\\n' '' | tr ' ' b\nprintf '가%.0s' $(seq 1 3000)\necho\necho after\n";
+        let (res, lines) = run_collect(script, &opts(&parent.0, Duration::from_secs(30)));
+        assert!(res.success, "{res:?}");
+        assert_eq!(lines.len(), 3, "a long line stays one line");
+        for line in &lines[..2] {
+            assert!(line.len() <= INSTALLER_MAX_LINE_BYTES, "{}", line.len());
+            assert!(line.ends_with(INSTALLER_CUT_MARKER));
+            assert!(!line.contains('\u{FFFD}'));
+        }
+        assert!(lines[0].starts_with("bbbb"));
+        assert!(lines[1].starts_with("가가"));
+        assert_eq!(lines[2], "after");
+        assert!(!res.truncated);
+        assert_no_scratch_left(&parent.0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn installer_total_line_cap_truncates_but_drains() {
+        let parent = scratch_parent("lines");
+        let extra = INSTALLER_MAX_LINES + 100;
+        let script = format!("i=0\nwhile [ $i -lt {extra} ]; do echo \"l$i\"; i=$((i+1)); done\necho bye >&2\n");
+        let (res, lines) = run_collect(&script, &opts(&parent.0, Duration::from_secs(60)));
+        assert!(res.success && res.truncated, "{res:?}");
+        assert_eq!(res.lines_emitted, INSTALLER_MAX_LINES);
+        assert_eq!(lines.len(), INSTALLER_MAX_LINES);
+        assert_no_scratch_left(&parent.0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn installer_total_byte_cap_truncates() {
+        let parent = scratch_parent("bytes");
+        let script = "line=$(printf '%4000s' '' | tr ' ' a)\ni=0\nwhile [ $i -lt 300 ]; do echo \"$line\"; i=$((i+1)); done\n";
+        let (res, lines) = run_collect(script, &opts(&parent.0, Duration::from_secs(60)));
+        assert!(res.success && res.truncated, "{res:?}");
+        assert_eq!(res.lines_emitted, INSTALLER_MAX_TOTAL_BYTES / 4000);
+        assert!(lines.iter().map(String::len).sum::<usize>() <= INSTALLER_MAX_TOTAL_BYTES);
+        assert_no_scratch_left(&parent.0);
+    }
+
+    /// Run `script` (which prints a grandchild pid, then `started`) and stop it via `cancel` or
+    /// the timeout; returns the result, the grandchild pid and the elapsed time.
+    #[cfg(unix)]
+    fn run_until_stopped(
+        script: &str,
+        timeout: Duration,
+        cancel_on_start: bool,
+    ) -> (InstallerRunResult, u32, Duration) {
+        let parent = scratch_parent("stop");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancel);
+        let mut pid = None;
+        let started = Instant::now();
+        let res = run_installer_script_with(script, &opts(&parent.0, timeout), cancel, |l| {
+            if pid.is_none() {
+                pid = l.trim().parse::<u32>().ok();
+            }
+            if l == "started" && cancel_on_start {
+                flag.store(true, Ordering::SeqCst);
+            }
+        })
+        .unwrap();
+        let elapsed = started.elapsed();
+        assert_no_scratch_left(&parent.0);
+        (res, pid.expect("grandchild pid printed"), elapsed)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn installer_cancel_kills_the_whole_tree() {
+        let script = "sleep 300 &\necho \"$!\"\necho started\nwait\n";
+        let (res, pid, elapsed) = run_until_stopped(script, Duration::from_secs(120), true);
+        assert!(res.cancelled && !res.timed_out && !res.success, "{res:?}");
+        assert_eq!(res.exit_code, None);
+        assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
+        assert!(gone_within(pid, Duration::from_secs(5)), "grandchild {pid} orphaned");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn installer_timeout_kills_the_whole_tree() {
+        let script = "sleep 300 &\necho \"$!\"\necho started\nwait\n";
+        let (res, pid, elapsed) = run_until_stopped(script, Duration::from_millis(1500), false);
+        assert!(res.timed_out && !res.cancelled && !res.success, "{res:?}");
+        assert_eq!(res.exit_code, None);
+        assert!(elapsed >= Duration::from_millis(1500));
+        assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
+        assert!(gone_within(pid, Duration::from_secs(5)), "grandchild {pid} orphaned");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn installer_cancel_escalates_to_sigkill_for_a_term_ignoring_child() {
+        let script = "( trap '' TERM; sleep 300 ) &\necho \"$!\"\necho started\nwait\n";
+        let (res, pid, elapsed) = run_until_stopped(script, Duration::from_secs(120), true);
+        assert!(res.cancelled, "{res:?}");
+        assert!(elapsed < Duration::from_secs(15), "{elapsed:?}");
+        assert!(gone_within(pid, Duration::from_secs(5)), "TERM-ignoring {pid} orphaned");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn installer_background_leftover_is_swept_after_a_normal_exit() {
+        let parent = scratch_parent("leftover");
+        let started = Instant::now();
+        let (res, lines) = run_collect(
+            "sleep 300 &\necho \"$!\"\necho done\n",
+            &opts(&parent.0, Duration::from_secs(120)),
+        );
+        assert!(res.success, "{res:?}");
+        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+        let pid: u32 = lines[0].parse().unwrap();
+        assert!(gone_within(pid, Duration::from_secs(5)), "background {pid} orphaned");
+        assert_no_scratch_left(&parent.0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn installer_on_line_panic_still_kills_the_tree_and_removes_scratch() {
+        let parent = scratch_parent("panic");
+        let pid = Arc::new(Mutex::new(None));
+        let seen = Arc::clone(&pid);
+        let o = opts(&parent.0, Duration::from_secs(120));
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_installer_script_with(
+                "sleep 300 &\necho \"$!\"\nwait\n",
+                &o,
+                Arc::new(AtomicBool::new(false)),
+                |l| {
+                    *seen.lock().unwrap() = l.parse::<u32>().ok();
+                    panic!("on_line failed");
+                },
+            )
+        }));
+        assert!(outcome.is_err());
+        let pid = pid.lock().unwrap().expect("grandchild pid printed");
+        assert!(gone_within(pid, Duration::from_secs(5)), "grandchild {pid} orphaned");
+        assert_no_scratch_left(&parent.0);
     }
 }

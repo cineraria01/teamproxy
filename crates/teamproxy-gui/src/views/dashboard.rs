@@ -1,8 +1,12 @@
 //! Main Dashboard view: server control toolbar, summary cards, and ordered account cards with quota gauges.
 
 use crate::backend::{pool_display_label, subscription_end_badge, AccountCardVm, GaugeVm};
-use crate::state::{shows_inline_reauth, shows_remove_button, AppState, Message};
+use crate::state::{
+    should_show_onboarding_banner, shows_inline_reauth, shows_remove_button, AppState, Message,
+};
 use crate::theme::{self, AppThemeMode};
+use crate::views::install::cli_install_controls;
+use teamproxy_core::cli_tools::external_cli_for_pool;
 use iced::widget::{button, column, container, progress_bar, row, space, text};
 use iced::{Alignment, Color, Element, Length};
 
@@ -355,10 +359,51 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
         list.into()
     };
 
-    column![toolbar, summary_row, section_header, accounts_body]
-        .spacing(18)
-        .width(Length::Fill)
+    let mut page = column![toolbar].spacing(18).width(Length::Fill);
+    if let Some(banner) = cli_onboarding_banner(state) {
+        page = page.push(banner);
+    }
+    page.push(summary_row)
+        .push(section_header)
+        .push(accounts_body)
         .into()
+}
+
+/// "<CLI>가 아직 설치되어 있지 않습니다" card above the summary cards; `None` (nothing rendered)
+/// for Gateway, an installed CLI, or before the first detection.
+fn cli_onboarding_banner(state: &AppState) -> Option<Element<'_, Message>> {
+    let pool = state.selected_pool;
+    let vm = state.external_clis.get(&pool);
+    let progress = state.cli_progress(pool);
+    if !should_show_onboarding_banner(pool, vm, progress) {
+        return None;
+    }
+    let spec = external_cli_for_pool(pool)?;
+    let vm = vm?;
+    let mode = state.theme_mode;
+    let p = theme::palette(mode);
+    let subtitle = if vm.required_for_login {
+        "로그인과 터미널 실행을 위해 먼저 설치가 필요합니다."
+    } else {
+        "로그인 후 터미널에서 바로 실행하려면 설치를 권장합니다."
+    };
+    let card = container(
+        column![
+            text(format!("{}가 아직 설치되어 있지 않습니다", vm.display_name))
+                .size(16)
+                .color(p.text),
+            text(subtitle).size(13).color(p.text_muted),
+            text(format!("공식 출처: {}", vm.installer_url))
+                .size(11)
+                .color(p.text_dim),
+            cli_install_controls(mode, spec, progress, "원클릭 설치"),
+        ]
+        .spacing(8),
+    )
+    .width(Length::Fill)
+    .padding(18)
+    .style(theme::alert_box_style(p.warning_soft, p.warning));
+    Some(card.into())
 }
 
 fn account_card<'a>(

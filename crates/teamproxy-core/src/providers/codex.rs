@@ -345,18 +345,10 @@ pub fn is_codex_overload_code(code: Option<&str>) -> bool {
     matches!(code, Some("server_is_overloaded" | "slow_down"))
 }
 
+/// The `codex` binary: `TEAMCODEX_CODEX_BIN` → platform default install dirs → `PATH` → bare
+/// `codex` (the shared rule in [`crate::cli_tools::resolve_external_cli_bin`]).
 pub fn resolve_codex_cli_bin() -> PathBuf {
-    if let Ok(explicit) = std::env::var("TEAMCODEX_CODEX_BIN") {
-        if !explicit.trim().is_empty() {
-            return PathBuf::from(explicit);
-        }
-    }
-    for cand in teamproxy_platform::default_codex_bin_candidates() {
-        if cand.is_file() {
-            return cand;
-        }
-    }
-    teamproxy_platform::resolve_binary_in_path("codex").unwrap_or_else(|| PathBuf::from("codex"))
+    crate::cli_tools::resolve_pool_cli_bin(crate::config::PoolKind::Codex)
 }
 
 /// Drop request-body fields a Codex runtime keeps after a model upgrade that the upstream

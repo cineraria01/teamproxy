@@ -1,8 +1,9 @@
 //! Elm-architecture application state, messages, pure transitions, and unit tests for TeamProxy GUI.
 
 use crate::backend::{
-    self, AccountCardVm, AlwaysOnOutcome, ByokActionOutcome, DashboardSnapshot, InstallViewState,
-    LoginStreamEvent, PoolDetailSnapshot, PoolOverview, SharedByokViewState,
+    self, AccountCardVm, AlwaysOnOutcome, ByokActionOutcome, CliInstallResultVm,
+    DashboardSnapshot, ExternalCliScan, ExternalCliStatusVm, InstallViewState, LoginStreamEvent,
+    PoolDetailSnapshot, PoolOverview, SharedByokViewState,
 };
 use crate::theme::AppThemeMode;
 use crate::tray::{self, SystemTrayHandle, TrayCommand};
@@ -10,6 +11,7 @@ use iced::task::Handle as TaskHandle;
 use iced::{window, Task};
 use std::collections::HashMap;
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use teamproxy_core::config::{now_ms, redact_log_line, PoolKind};
 use teamproxy_core::providers::gateway::GatewayPreset;
@@ -58,6 +60,8 @@ pub struct AddAccountModalState {
     pub gateway_model: String,
     pub flow: LoginFlowState,
     pub is_reauth: bool,
+    /// "CLI 없이 계정만 먼저 등록하기": the user dismissed the recommended CLI preflight.
+    pub cli_preflight_skipped: bool,
     /// Identity of the current modal attempt (open, login start, submit). Results carrying an
     /// older value belong to a closed/replaced modal and are ignored.
     pub seq: u64,
@@ -85,6 +89,7 @@ impl AddAccountModalState {
             gateway_model: String::new(),
             flow: LoginFlowState::Idle,
             is_reauth: false,
+            cli_preflight_skipped: false,
             seq,
         }
     }
@@ -105,6 +110,7 @@ impl AddAccountModalState {
             gateway_model: String::new(),
             flow: LoginFlowState::Idle,
             is_reauth: true,
+            cli_preflight_skipped: false,
             seq,
         }
     }
@@ -138,6 +144,103 @@ pub enum ConfirmAction {
     UninstallAll {
         purge: bool,
     },
+}
+
+/// One-click install progress of one pool's external CLI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CliInstallProgress {
+    Idle,
+    /// `logs`: redacted lines copied from the install's shared buffer on each tick.
+    Running { logs: Vec<String>, started_at_ms: u64 },
+    Succeeded {
+        bin_path: Option<String>,
+        version: Option<String>,
+        path_hint: Option<String>,
+    },
+    /// `error` and `logs` are redacted.
+    Failed { error: String, logs: Vec<String> },
+}
+
+impl CliInstallProgress {
+    pub fn is_running(&self) -> bool {
+        matches!(self, Self::Running { .. })
+    }
+}
+
+/// Lines of install log a dashboard / modal preview shows.
+pub const CLI_LOG_PREVIEW_LINES: usize = 4;
+/// Lines of install log the Install tab's log viewer shows.
+pub const CLI_LOG_VIEWER_LINES: usize = 25;
+
+/// What the add-account modal shows (and allows) about the pool's external CLI before login.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoginPreflight {
+    /// Gateway, CLI already installed, or not detected yet: no preflight card.
+    NotNeeded,
+    /// Install first is suggested; logging in without the CLI is allowed.
+    Recommended { can_skip: bool },
+    /// The user chose "CLI 없이 계정만 먼저 등록하기" (a recommended CLI only).
+    Skipped,
+    /// Login cannot start without the CLI (Agy without a custom OAuth client).
+    Required,
+    /// The CLI is being installed; `blocks_login` while a required CLI is still missing.
+    Installing { blocks_login: bool },
+    /// Installed from this app just now; login can proceed.
+    JustInstalled { version: Option<String> },
+}
+
+impl LoginPreflight {
+    /// Whether the OAuth / browser login may start.
+    pub fn login_allowed(&self) -> bool {
+        !matches!(self, Self::Required | Self::Installing { blocks_login: true })
+    }
+}
+
+/// The dashboard shows the "CLI not installed" onboarding card for the selected pool only when it
+/// has an external CLI that was detected as missing (never for Gateway, an installed CLI, or
+/// before the first detection finished).
+pub fn should_show_onboarding_banner(
+    pool: PoolKind,
+    vm: Option<&ExternalCliStatusVm>,
+    _progress: &CliInstallProgress,
+) -> bool {
+    pool != PoolKind::Gateway && vm.is_some_and(|v| v.pool == pool && !v.installed)
+}
+
+/// The login modal's preflight state for `pool`.
+/// `agy_custom_oauth`: the Agy config carries its own OAuth client, so its login does not need
+/// the binary (recommended instead of required).
+pub fn login_preflight(
+    pool: PoolKind,
+    vm: Option<&ExternalCliStatusVm>,
+    progress: &CliInstallProgress,
+    skipped: bool,
+    agy_custom_oauth: bool,
+) -> LoginPreflight {
+    let Some(vm) = vm.filter(|v| pool != PoolKind::Gateway && v.pool == pool) else {
+        return LoginPreflight::NotNeeded;
+    };
+    if vm.installed {
+        return match progress {
+            CliInstallProgress::Succeeded { version, .. } => LoginPreflight::JustInstalled {
+                version: version.clone().or_else(|| vm.version.clone()),
+            },
+            _ => LoginPreflight::NotNeeded,
+        };
+    }
+    let required = vm.required_for_login && !(pool == PoolKind::Agy && agy_custom_oauth);
+    if progress.is_running() {
+        return LoginPreflight::Installing {
+            blocks_login: required,
+        };
+    }
+    if required {
+        LoginPreflight::Required
+    } else if skipped {
+        LoginPreflight::Skipped
+    } else {
+        LoginPreflight::Recommended { can_skip: true }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -256,6 +359,21 @@ pub enum Message {
     RunInstall,
     RequestUninstall(bool),
 
+    // External AI CLI (claude · codex · agy · grok · cursor-agent) one-click install
+    /// Re-detect the five CLIs ("상태 새로고침").
+    RefreshExternalClis,
+    /// Detection pass `seq` finished (see [`AppState::external_cli_seq`]).
+    ExternalClisLoaded(u64, Box<ExternalCliScan>),
+    /// One-click install (or reinstall/update) of a pool's CLI; ignored while one runs for it.
+    StartCliInstall(PoolKind),
+    CancelCliInstall(PoolKind),
+    /// Copy every running install's shared log buffer into its progress (short tick, only while
+    /// an install runs).
+    CliInstallLogTick,
+    CliInstallFinished(PoolKind, Result<Box<CliInstallResultVm>, String>),
+    /// Login modal: "CLI 없이 계정만 먼저 등록하기".
+    SetCliPreflightSkipped(bool),
+
     // Modals, clipboard, browser, toasts
     /// `Esc`: close the topmost modal (confirm dialog first, then the add-account modal).
     EscapePressed,
@@ -317,6 +435,22 @@ pub struct AppState {
     pub confirm_modal: Option<ConfirmAction>,
     pub active_login_handle: Option<TaskHandle>,
     pub manual_code_tx: Option<Arc<Mutex<Option<oneshot::Sender<String>>>>>,
+    /// Detected external CLIs per pool (empty until the first detection finishes).
+    pub external_clis: HashMap<PoolKind, ExternalCliStatusVm>,
+    /// A detection pass is running (the refresh button is disabled meanwhile).
+    pub external_cli_scan_in_flight: bool,
+    /// The TeamAgy config carries its own OAuth client (Agy login then only recommends the CLI).
+    pub agy_custom_oauth: bool,
+    /// One-click install progress per pool (absent = idle).
+    pub cli_install: HashMap<PoolKind, CliInstallProgress>,
+    /// Cancel flag of the running install per pool.
+    pub cli_install_cancel: HashMap<PoolKind, Arc<AtomicBool>>,
+    /// Log buffer the running install of a pool appends to (copied into the progress on a tick).
+    pub cli_install_logs: HashMap<PoolKind, Arc<Mutex<Vec<String>>>>,
+    /// Last issued external-CLI status update id (detection pass or install result).
+    pub external_cli_seq: u64,
+    /// Per pool: id of the status update shown; an older detection pass never overwrites it.
+    pub external_cli_pool_seq: HashMap<PoolKind, u64>,
 }
 
 impl AppState {
@@ -373,6 +507,14 @@ impl AppState {
             confirm_modal: None,
             active_login_handle: None,
             manual_code_tx: None,
+            external_clis: HashMap::new(),
+            external_cli_scan_in_flight: false,
+            agy_custom_oauth: false,
+            cli_install: HashMap::new(),
+            cli_install_cancel: HashMap::new(),
+            cli_install_logs: HashMap::new(),
+            external_cli_seq: 0,
+            external_cli_pool_seq: HashMap::new(),
         }
     }
 
@@ -398,7 +540,9 @@ impl AppState {
         let install_task = Task::perform(backend::fetch_install_status(), |inst| {
             Message::InstallStatusLoaded(Box::new(inst))
         });
-        let mut tasks = vec![fast_task, fetch_task, install_task];
+        // External CLIs are detected once here (then after an install / a manual refresh only).
+        let cli_task = state.external_cli_scan_task();
+        let mut tasks = vec![fast_task, fetch_task, install_task, cli_task];
         if let Some(bytes) = cjk_font_bytes {
             tasks.push(iced::font::load(bytes).map(Message::FontLoaded));
         }
@@ -535,6 +679,176 @@ impl AppState {
         self.add_modal = None;
         self.bump_modal_seq();
         self.release_modal_busy();
+    }
+
+    fn next_external_cli_seq(&mut self) -> u64 {
+        self.external_cli_seq = self.external_cli_seq.saturating_add(1);
+        self.external_cli_seq
+    }
+
+    /// Detect the five CLIs (at most one pass in flight).
+    fn external_cli_scan_task(&mut self) -> Task<Message> {
+        if self.external_cli_scan_in_flight {
+            return Task::none();
+        }
+        self.external_cli_scan_in_flight = true;
+        let seq = self.next_external_cli_seq();
+        Task::perform(backend::detect_external_clis(), move |scan| {
+            Message::ExternalClisLoaded(seq, Box::new(scan))
+        })
+    }
+
+    /// Apply detection pass `seq`. A pool whose status was set by a later update (an install
+    /// that finished while this pass ran) keeps that newer status.
+    pub fn apply_external_cli_scan(&mut self, seq: u64, scan: ExternalCliScan) {
+        self.external_cli_scan_in_flight = false;
+        self.agy_custom_oauth = scan.agy_custom_oauth;
+        for vm in scan.clis {
+            let shown = self.external_cli_pool_seq.get(&vm.pool).copied().unwrap_or(0);
+            if seq > shown {
+                self.external_cli_pool_seq.insert(vm.pool, seq);
+                self.external_clis.insert(vm.pool, vm);
+            }
+        }
+    }
+
+    /// Install progress of a pool (`Idle` when none ran).
+    pub fn cli_progress(&self, pool: PoolKind) -> &CliInstallProgress {
+        static IDLE: CliInstallProgress = CliInstallProgress::Idle;
+        self.cli_install.get(&pool).unwrap_or(&IDLE)
+    }
+
+    pub fn any_cli_install_running(&self) -> bool {
+        self.cli_install.values().any(CliInstallProgress::is_running)
+    }
+
+    /// Preflight of the open add-account modal (`None` when no modal is open).
+    pub fn modal_login_preflight(&self) -> Option<LoginPreflight> {
+        let modal = self.add_modal.as_ref()?;
+        Some(login_preflight(
+            modal.pool,
+            self.external_clis.get(&modal.pool),
+            self.cli_progress(modal.pool),
+            modal.cli_preflight_skipped,
+            self.agy_custom_oauth,
+        ))
+    }
+
+    /// Start a one-click install of `pool`'s CLI. Gateway (no CLI) and a pool whose install is
+    /// already running are ignored, so a double click never starts two installers.
+    fn start_cli_install(&mut self, pool: PoolKind) -> Task<Message> {
+        if teamproxy_core::cli_tools::external_cli_for_pool(pool).is_none()
+            || self.cli_progress(pool).is_running()
+        {
+            return Task::none();
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        self.cli_install_cancel.insert(pool, cancel.clone());
+        self.cli_install_logs.insert(pool, logs.clone());
+        self.cli_install.insert(
+            pool,
+            CliInstallProgress::Running {
+                logs: Vec::new(),
+                started_at_ms: u64::try_from(now_ms()).unwrap_or(0),
+            },
+        );
+        Task::perform(backend::install_external_cli(pool, cancel, logs), move |res| {
+            Message::CliInstallFinished(pool, res.map(Box::new))
+        })
+    }
+
+    /// Copy each running install's shared log buffer into its progress.
+    pub fn copy_cli_install_logs(&mut self) {
+        for (pool, progress) in self.cli_install.iter_mut() {
+            if let CliInstallProgress::Running { logs, .. } = progress {
+                if let Some(buf) = self.cli_install_logs.get(pool) {
+                    if let Ok(buf) = buf.lock() {
+                        if *logs != *buf {
+                            logs.clone_from(&buf);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Apply an install result: the post-install detection becomes the pool's status (so the
+    /// dashboard card disappears and an open login modal's preflight passes at once), and the
+    /// progress becomes `Succeeded` / `Failed` (redacted error and logs).
+    pub fn apply_cli_install_finished(
+        &mut self,
+        pool: PoolKind,
+        res: Result<Box<CliInstallResultVm>, String>,
+    ) {
+        self.cli_install_cancel.remove(&pool);
+        let buffered = self
+            .cli_install_logs
+            .remove(&pool)
+            .and_then(|buf| buf.lock().ok().map(|b| b.clone()))
+            .unwrap_or_default();
+        let name = teamproxy_core::cli_tools::external_cli_for_pool(pool)
+            .map(|s| s.display_name)
+            .unwrap_or("CLI");
+        match res {
+            Ok(r) => {
+                let r = *r;
+                let seq = self.next_external_cli_seq();
+                self.external_cli_pool_seq.insert(pool, seq);
+                let status = r.status;
+                let logs: Vec<String> = r.logs.iter().map(|l| redact_log_line(l)).collect();
+                if r.ok {
+                    let version = status.version.clone();
+                    let mut msg = match version {
+                        Some(ref v) => format!("{name} 설치 완료 ({v})"),
+                        None => format!("{name} 설치 완료"),
+                    };
+                    if let Some(ref hint) = r.path_hint {
+                        msg.push_str(&format!(" · {hint}"));
+                    }
+                    self.cli_install.insert(
+                        pool,
+                        CliInstallProgress::Succeeded {
+                            bin_path: status.bin_path.clone(),
+                            version,
+                            path_hint: r.path_hint.clone(),
+                        },
+                    );
+                    self.push_toast(msg, false);
+                } else {
+                    let error = if r.cancelled {
+                        "설치를 취소했습니다.".to_string()
+                    } else if r.timed_out {
+                        "설치 시간이 초과되어 중단했습니다.".to_string()
+                    } else {
+                        r.error
+                            .as_deref()
+                            .map(redact_log_line)
+                            .unwrap_or_else(|| "설치가 끝났지만 CLI를 찾지 못했습니다.".to_string())
+                    };
+                    self.push_toast(format!("{name} 설치 실패: {error}"), !r.cancelled);
+                    self.cli_install.insert(
+                        pool,
+                        CliInstallProgress::Failed {
+                            error,
+                            logs: if logs.is_empty() { buffered } else { logs },
+                        },
+                    );
+                }
+                self.external_clis.insert(pool, status);
+            }
+            Err(err) => {
+                let error = redact_log_line(&err);
+                self.push_toast(format!("{name} 설치 실패: {error}"), true);
+                self.cli_install.insert(
+                    pool,
+                    CliInstallProgress::Failed {
+                        error,
+                        logs: buffered,
+                    },
+                );
+            }
+        }
     }
 
     pub fn apply_snapshot(&mut self, seq: u64, snap: DashboardSnapshot) {
@@ -1086,6 +1400,14 @@ impl AppState {
                 Task::none()
             }
             Message::StartBrowserLogin => {
+                // A login that needs the CLI (Agy without a custom OAuth client) cannot start
+                // until it is installed; the modal's button is disabled, Enter lands here.
+                if self
+                    .modal_login_preflight()
+                    .is_some_and(|pf| !pf.login_allowed())
+                {
+                    return Task::none();
+                }
                 self.cancel_active_login();
                 let seq = self.bump_modal_seq();
                 let Some(ref mut modal) = self.add_modal else {
@@ -1408,6 +1730,32 @@ impl AppState {
             }
             Message::RequestUninstall(purge) => {
                 self.confirm_modal = Some(ConfirmAction::UninstallAll { purge });
+                Task::none()
+            }
+            Message::RefreshExternalClis => self.external_cli_scan_task(),
+            Message::ExternalClisLoaded(seq, scan) => {
+                self.apply_external_cli_scan(seq, *scan);
+                Task::none()
+            }
+            Message::StartCliInstall(pool) => self.start_cli_install(pool),
+            Message::CancelCliInstall(pool) => {
+                if let Some(flag) = self.cli_install_cancel.get(&pool) {
+                    flag.store(true, Ordering::SeqCst);
+                }
+                Task::none()
+            }
+            Message::CliInstallLogTick => {
+                self.copy_cli_install_logs();
+                Task::none()
+            }
+            Message::CliInstallFinished(pool, res) => {
+                self.apply_cli_install_finished(pool, res);
+                Task::none()
+            }
+            Message::SetCliPreflightSkipped(skipped) => {
+                if let Some(ref mut modal) = self.add_modal {
+                    modal.cli_preflight_skipped = skipped;
+                }
                 Task::none()
             }
             Message::ConfirmModalCancel => {
@@ -2511,5 +2859,306 @@ mod tests {
         let _ = st.update(Message::SharedByokActionFinished("껐습니다".to_string(), Ok(off)));
         assert!(!st.shared_byok.enabled);
         assert_eq!(st.shared_auth_user_input, "typing");
+    }
+
+    // ── External CLI one-click install ──────────────────────────────────────────────────────
+
+    fn cli_vm(pool: PoolKind, installed: bool) -> ExternalCliStatusVm {
+        let spec = teamproxy_core::cli_tools::external_cli_for_pool(pool).expect("pool has a CLI");
+        let kind = teamproxy_platform::InstallerKind::PosixShell;
+        ExternalCliStatusVm {
+            pool,
+            id: spec.id,
+            display_name: spec.display_name,
+            installed,
+            bin_path: installed.then(|| format!("/home/u/.local/bin/{}", spec.binary_names[0])),
+            version: installed.then(|| "1.2.3".to_string()),
+            installer_url: spec.installer_url_for(kind),
+            manual_fallback_hint: spec.manual_fallback_for(kind),
+            manual_install_command: spec.manual_install_command_for(kind),
+            required_for_login: spec.required_for_login(),
+            path_in_env: true,
+        }
+    }
+
+    fn cli_result(pool: PoolKind, ok: bool, error: Option<&str>) -> Box<CliInstallResultVm> {
+        Box::new(CliInstallResultVm {
+            ok,
+            status: cli_vm(pool, ok),
+            cancelled: false,
+            timed_out: false,
+            logs: vec!["downloading".to_string(), "done".to_string()],
+            path_hint: None,
+            error: error.map(str::to_string),
+        })
+    }
+
+    /// State with the five CLIs detected (`installed` decides each one) and an add-account modal
+    /// open on `pool`.
+    fn state_with_modal(pool: PoolKind, installed: bool) -> AppState {
+        let mut st = AppState::initial();
+        let clis = teamproxy_core::cli_tools::ALL_EXTERNAL_CLIS
+            .iter()
+            .map(|s| cli_vm(s.pool, installed))
+            .collect();
+        st.apply_external_cli_scan(
+            1,
+            ExternalCliScan {
+                clis,
+                agy_custom_oauth: false,
+            },
+        );
+        st.selected_pool = pool;
+        st.detail = PoolDetailSnapshot::empty(pool);
+        let _ = st.update(Message::OpenAddAccountModal);
+        assert!(st.add_modal.is_some());
+        st
+    }
+
+    #[test]
+    fn onboarding_banner_only_for_a_detected_missing_cli_of_the_selected_pool() {
+        let idle = CliInstallProgress::Idle;
+        let missing = cli_vm(PoolKind::Anthropic, false);
+        let installed = cli_vm(PoolKind::Anthropic, true);
+        assert!(should_show_onboarding_banner(PoolKind::Anthropic, Some(&missing), &idle));
+        assert!(!should_show_onboarding_banner(PoolKind::Anthropic, Some(&installed), &idle));
+        // Before the first detection nothing is known: no card.
+        assert!(!should_show_onboarding_banner(PoolKind::Anthropic, None, &idle));
+        // Gateway has no external CLI, whatever is passed.
+        assert!(!should_show_onboarding_banner(PoolKind::Gateway, Some(&missing), &idle));
+        assert!(!should_show_onboarding_banner(PoolKind::Gateway, None, &idle));
+        // A row for another pool never drives this pool's card.
+        assert!(!should_show_onboarding_banner(PoolKind::Grok, Some(&missing), &idle));
+        // While installing the card stays (it shows the progress).
+        let running = CliInstallProgress::Running {
+            logs: Vec::new(),
+            started_at_ms: 1,
+        };
+        assert!(should_show_onboarding_banner(PoolKind::Anthropic, Some(&missing), &running));
+
+        // Through the app state: a finished install hides the card at once.
+        let mut st = AppState::initial();
+        st.apply_external_cli_scan(
+            1,
+            ExternalCliScan {
+                clis: vec![cli_vm(PoolKind::Agy, false), cli_vm(PoolKind::Codex, true)],
+                agy_custom_oauth: false,
+            },
+        );
+        let shown = |st: &AppState, pool| {
+            should_show_onboarding_banner(pool, st.external_clis.get(&pool), st.cli_progress(pool))
+        };
+        assert!(shown(&st, PoolKind::Agy));
+        assert!(!shown(&st, PoolKind::Codex));
+        assert!(!shown(&st, PoolKind::Gateway));
+        let _ = st.update(Message::StartCliInstall(PoolKind::Agy));
+        let _ = st.update(Message::CliInstallFinished(PoolKind::Agy, Ok(cli_result(PoolKind::Agy, true, None))));
+        assert!(!shown(&st, PoolKind::Agy));
+    }
+
+    #[test]
+    fn agy_login_is_blocked_until_its_cli_installs_then_enabled_in_place() {
+        let mut st = state_with_modal(PoolKind::Agy, false);
+        assert_eq!(st.modal_login_preflight(), Some(LoginPreflight::Required));
+        assert!(!st.modal_login_preflight().unwrap().login_allowed());
+        // Enter / a stray click cannot start the OAuth flow.
+        let _ = st.update(Message::StartBrowserLogin);
+        assert_eq!(st.add_modal.as_ref().unwrap().flow, LoginFlowState::Idle);
+        // A required CLI cannot be skipped.
+        let _ = st.update(Message::SetCliPreflightSkipped(true));
+        assert_eq!(st.modal_login_preflight(), Some(LoginPreflight::Required));
+
+        let _ = st.update(Message::StartCliInstall(PoolKind::Agy));
+        assert_eq!(
+            st.modal_login_preflight(),
+            Some(LoginPreflight::Installing { blocks_login: true })
+        );
+        assert!(!st.modal_login_preflight().unwrap().login_allowed());
+
+        let _ = st.update(Message::CliInstallFinished(PoolKind::Agy, Ok(cli_result(PoolKind::Agy, true, None))));
+        // The modal stays open and the login is enabled immediately.
+        assert!(st.add_modal.is_some());
+        assert_eq!(
+            st.modal_login_preflight(),
+            Some(LoginPreflight::JustInstalled {
+                version: Some("1.2.3".to_string())
+            })
+        );
+        assert!(st.modal_login_preflight().unwrap().login_allowed());
+        let toast = st.toast.as_ref().unwrap();
+        assert!(!toast.is_error);
+        assert!(toast.message.contains("설치 완료 (1.2.3)"));
+
+        // A custom OAuth client in the TeamAgy config makes the CLI only recommended.
+        let missing = cli_vm(PoolKind::Agy, false);
+        assert_eq!(
+            login_preflight(PoolKind::Agy, Some(&missing), &CliInstallProgress::Idle, false, true),
+            LoginPreflight::Recommended { can_skip: true }
+        );
+    }
+
+    #[test]
+    fn recommended_cli_preflight_allows_login_and_can_be_skipped() {
+        for pool in [PoolKind::Anthropic, PoolKind::Codex, PoolKind::Grok, PoolKind::Cursor] {
+            let mut st = state_with_modal(pool, false);
+            let pf = st.modal_login_preflight().unwrap();
+            assert_eq!(pf, LoginPreflight::Recommended { can_skip: true }, "{pool:?}");
+            assert!(pf.login_allowed());
+            let _ = st.update(Message::SetCliPreflightSkipped(true));
+            assert_eq!(st.modal_login_preflight(), Some(LoginPreflight::Skipped));
+            assert!(st.modal_login_preflight().unwrap().login_allowed());
+            let _ = st.update(Message::SetCliPreflightSkipped(false));
+            let _ = st.update(Message::StartCliInstall(pool));
+            assert_eq!(
+                st.modal_login_preflight(),
+                Some(LoginPreflight::Installing { blocks_login: false })
+            );
+            assert!(st.modal_login_preflight().unwrap().login_allowed());
+            // Reopening the modal forgets the skip.
+            let _ = st.update(Message::SetCliPreflightSkipped(true));
+            let _ = st.update(Message::CloseAddAccountModal);
+            let _ = st.update(Message::OpenAddAccountModal);
+            assert!(!st.add_modal.as_ref().unwrap().cli_preflight_skipped);
+        }
+        // Installed CLI or Gateway: no preflight card at all.
+        let st = state_with_modal(PoolKind::Grok, true);
+        assert_eq!(st.modal_login_preflight(), Some(LoginPreflight::NotNeeded));
+        assert_eq!(
+            login_preflight(PoolKind::Gateway, None, &CliInstallProgress::Idle, false, false),
+            LoginPreflight::NotNeeded
+        );
+    }
+
+    #[test]
+    fn a_running_install_is_never_started_twice_and_cancel_sets_its_flag() {
+        let mut st = AppState::initial();
+        let _ = st.update(Message::StartCliInstall(PoolKind::Grok));
+        let flag = st.cli_install_cancel.get(&PoolKind::Grok).cloned().unwrap();
+        let started = st.cli_progress(PoolKind::Grok).clone();
+        assert!(started.is_running());
+        assert!(st.any_cli_install_running());
+
+        let _ = st.update(Message::StartCliInstall(PoolKind::Grok));
+        assert!(Arc::ptr_eq(&flag, st.cli_install_cancel.get(&PoolKind::Grok).unwrap()));
+        assert_eq!(st.cli_progress(PoolKind::Grok), &started);
+
+        // Gateway has nothing to install.
+        let _ = st.update(Message::StartCliInstall(PoolKind::Gateway));
+        assert!(!st.cli_install.contains_key(&PoolKind::Gateway));
+
+        let _ = st.update(Message::CancelCliInstall(PoolKind::Grok));
+        assert!(flag.load(Ordering::SeqCst));
+        let mut cancelled = cli_result(PoolKind::Grok, false, None);
+        cancelled.cancelled = true;
+        let _ = st.update(Message::CliInstallFinished(PoolKind::Grok, Ok(cancelled)));
+        assert!(!st.any_cli_install_running());
+        assert!(st.cli_install_cancel.is_empty() && st.cli_install_logs.is_empty());
+        assert!(matches!(
+            st.cli_progress(PoolKind::Grok),
+            CliInstallProgress::Failed { error, .. } if error.contains("취소")
+        ));
+        assert!(!st.toast.as_ref().unwrap().is_error, "a user cancel is not an error");
+        // After it ended, a retry starts a fresh install.
+        let _ = st.update(Message::StartCliInstall(PoolKind::Grok));
+        assert!(!Arc::ptr_eq(&flag, st.cli_install_cancel.get(&PoolKind::Grok).unwrap()));
+    }
+
+    #[test]
+    fn install_log_buffer_is_capped_and_ticks_copy_it_into_the_progress() {
+        let mut buf = Vec::new();
+        for i in 0..250 {
+            backend::push_install_log_line(&mut buf, &format!("line {i}"), backend::CLI_INSTALL_LOG_CAP);
+        }
+        assert_eq!(buf.len(), backend::CLI_INSTALL_LOG_CAP);
+        assert_eq!(buf.first().map(String::as_str), Some("line 50"));
+        assert_eq!(buf.last().map(String::as_str), Some("line 249"));
+        let tail = backend::log_tail(&buf, CLI_LOG_VIEWER_LINES);
+        assert_eq!(tail.len(), CLI_LOG_VIEWER_LINES);
+        assert_eq!(tail.last().map(String::as_str), Some("line 249"));
+        assert_eq!(backend::log_tail(&buf[..2], CLI_LOG_VIEWER_LINES).len(), 2);
+
+        let mut st = AppState::initial();
+        let _ = st.update(Message::StartCliInstall(PoolKind::Cursor));
+        let shared = st.cli_install_logs.get(&PoolKind::Cursor).cloned().unwrap();
+        backend::push_install_log_line(&mut shared.lock().unwrap(), "Installing cursor-agent", 3);
+        let _ = st.update(Message::CliInstallLogTick);
+        assert!(matches!(
+            st.cli_progress(PoolKind::Cursor),
+            CliInstallProgress::Running { logs, .. } if logs == &vec!["Installing cursor-agent".to_string()]
+        ));
+        // A failure keeps the lines gathered so far when the installer could not report its own.
+        let _ = st.update(Message::CliInstallFinished(PoolKind::Cursor, Err("spawn failed".to_string())));
+        assert!(matches!(
+            st.cli_progress(PoolKind::Cursor),
+            CliInstallProgress::Failed { logs, .. } if logs.len() == 1
+        ));
+        // Ticks after the end change nothing.
+        let before = st.cli_progress(PoolKind::Cursor).clone();
+        let _ = st.update(Message::CliInstallLogTick);
+        assert_eq!(st.cli_progress(PoolKind::Cursor), &before);
+    }
+
+    #[test]
+    fn install_failures_keep_secrets_masked_in_state_logs_and_toasts() {
+        let token = "sk-ant-oat01-AAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let mut buf = Vec::new();
+        backend::push_install_log_line(&mut buf, &format!("Authorization: Bearer {token}"), 10);
+        assert!(!buf[0].contains(token));
+
+        let mut st = AppState::initial();
+        let _ = st.update(Message::StartCliInstall(PoolKind::Anthropic));
+        let _ = st.update(Message::CliInstallFinished(
+            PoolKind::Anthropic,
+            Err(format!("download failed: access_token={token}")),
+        ));
+        match st.cli_progress(PoolKind::Anthropic) {
+            CliInstallProgress::Failed { error, .. } => {
+                assert!(!error.contains(token));
+                assert!(error.contains("[redacted]"));
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+        let toast = st.toast.as_ref().unwrap();
+        assert!(toast.is_error && !toast.message.contains(token));
+
+        // A script that ran and failed: its error and log lines are masked too.
+        let _ = st.update(Message::StartCliInstall(PoolKind::Codex));
+        let mut failed = cli_result(PoolKind::Codex, false, Some(&format!("exit 1: token={token}")));
+        failed.logs = vec![format!("echo {token}")];
+        let _ = st.update(Message::CliInstallFinished(PoolKind::Codex, Ok(failed)));
+        match st.cli_progress(PoolKind::Codex) {
+            CliInstallProgress::Failed { error, logs } => {
+                assert!(!error.contains(token));
+                assert!(logs.iter().all(|l| !l.contains(token)));
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+        assert!(!st.external_clis[&PoolKind::Codex].installed);
+    }
+
+    #[test]
+    fn an_older_detection_pass_never_hides_a_finished_install() {
+        let mut st = AppState::initial();
+        let _ = st.update(Message::RefreshExternalClis);
+        assert!(st.external_cli_scan_in_flight);
+        let scan_seq = st.external_cli_seq;
+        // A second refresh while one runs is ignored.
+        let _ = st.update(Message::RefreshExternalClis);
+        assert_eq!(st.external_cli_seq, scan_seq);
+
+        let _ = st.update(Message::StartCliInstall(PoolKind::Grok));
+        let _ = st.update(Message::CliInstallFinished(PoolKind::Grok, Ok(cli_result(PoolKind::Grok, true, None))));
+        // The pass started before the install finished still says "missing" for Grok.
+        let _ = st.update(Message::ExternalClisLoaded(
+            scan_seq,
+            Box::new(ExternalCliScan {
+                clis: vec![cli_vm(PoolKind::Grok, false), cli_vm(PoolKind::Anthropic, false)],
+                agy_custom_oauth: true,
+            }),
+        ));
+        assert!(!st.external_cli_scan_in_flight);
+        assert!(st.external_clis[&PoolKind::Grok].installed);
+        assert!(!st.external_clis[&PoolKind::Anthropic].installed);
+        assert!(st.agy_custom_oauth);
     }
 }

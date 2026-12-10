@@ -1,8 +1,11 @@
 //! CLI multicall links, OS auto-start service installer, and quick command helper view.
 
-use crate::backend::pool_display_label;
-use crate::state::{AppState, Message};
-use crate::theme;
+use crate::backend::{log_tail, pool_display_label, ExternalCliStatusVm};
+use crate::state::{
+    AppState, CliInstallProgress, Message, CLI_LOG_PREVIEW_LINES, CLI_LOG_VIEWER_LINES,
+};
+use crate::theme::{self, AppThemeMode};
+use teamproxy_core::cli_tools::{ExternalCliSpec, ALL_EXTERNAL_CLIS};
 use iced::widget::{button, checkbox, column, container, row, rule, space, text};
 use iced::{Alignment, Element, Length};
 
@@ -191,8 +194,234 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
     .padding(20)
     .style(theme::card_style(mode));
 
-    column![header, action_card, status_card, cmds_card]
+    column![header, action_card, external_cli_card(state), status_card, cmds_card]
         .spacing(18)
         .width(Length::Fill)
         .into()
+}
+
+/// "외부 AI CLI 도구" card: the five pool CLIs with their detected state and one-click install.
+fn external_cli_card(state: &AppState) -> Element<'_, Message> {
+    let mode = state.theme_mode;
+    let p = theme::palette(mode);
+
+    let header = row![
+        column![
+            text("외부 AI CLI 도구 (필요한 프로그램만 원클릭 설치)").size(16).color(p.text),
+            text("각 풀이 실행하는 공식 CLI를 공식 설치 스크립트로 설치합니다. 쓰는 풀의 CLI만 설치하면 됩니다.")
+                .size(12)
+                .color(p.text_muted),
+        ]
+        .spacing(3),
+        space::horizontal(),
+        button(text(if state.external_cli_scan_in_flight { "확인 중..." } else { "상태 새로고침" }).size(12))
+            .padding([6, 12])
+            .style(theme::btn_secondary(mode))
+            .on_press_maybe((!state.external_cli_scan_in_flight).then_some(Message::RefreshExternalClis)),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center);
+
+    let mut col = column![header].spacing(8);
+    for spec in &ALL_EXTERNAL_CLIS {
+        let progress = state.cli_progress(spec.pool);
+        col = col.push(external_cli_row(mode, spec, state.external_clis.get(&spec.pool), progress));
+    }
+    if state.external_clis.is_empty() && state.external_cli_scan_in_flight {
+        col = col.push(text("CLI 설치 상태를 확인하는 중...").size(12).color(p.text_dim));
+    }
+
+    container(col)
+        .width(Length::Fill)
+        .padding(20)
+        .style(theme::card_style(mode))
+        .into()
+}
+
+fn external_cli_row<'a>(
+    mode: AppThemeMode,
+    spec: &'static ExternalCliSpec,
+    vm: Option<&'a ExternalCliStatusVm>,
+    progress: &'a CliInstallProgress,
+) -> Element<'a, Message> {
+    let p = theme::palette(mode);
+    let installed = vm.is_some_and(|v| v.installed);
+
+    let badge = if progress.is_running() {
+        container(text("설치 중...").size(11).color(p.accent))
+            .padding([3, 8])
+            .style(theme::badge_style(p.accent_soft, p.accent))
+    } else if installed {
+        let label = match vm.and_then(|v| v.version.as_deref()) {
+            Some(v) => format!("설치됨 · {v}"),
+            None => "설치됨".to_string(),
+        };
+        container(text(label).size(11).color(p.success))
+            .padding([3, 8])
+            .style(theme::badge_style(p.success_soft, p.success))
+    } else if vm.is_some() {
+        container(text("미설치").size(11).color(p.warning))
+            .padding([3, 8])
+            .style(theme::badge_style(p.warning_soft, p.warning))
+    } else {
+        container(text("확인 전").size(11).color(p.text_dim))
+            .padding([3, 8])
+            .style(theme::badge_style(p.card_elevated, p.text_dim))
+    };
+
+    let detail_line = match vm.and_then(|v| v.bin_path.as_deref()).filter(|_| installed) {
+        Some(path) => format!("감지 경로: {path}"),
+        None => format!("공식 출처: {}", spec.installer_url()),
+    };
+    let mut name_col = column![
+        text(spec.display_name).size(13).color(p.text),
+        text(detail_line).size(11).color(p.text_dim),
+    ]
+    .spacing(2);
+    if spec.required_for_login() {
+        name_col = name_col.push(
+            text("이 풀의 로그인에 필요합니다").size(11).color(p.text_muted),
+        );
+    }
+    if let CliInstallProgress::Succeeded {
+        path_hint: Some(hint),
+        ..
+    } = progress
+    {
+        name_col = name_col.push(text(hint.as_str()).size(11).color(p.warning));
+    }
+
+    let action: Element<'a, Message> = if progress.is_running() {
+        button(text("취소").size(12))
+            .padding([6, 12])
+            .style(theme::btn_danger(mode))
+            .on_press(Message::CancelCliInstall(spec.pool))
+            .into()
+    } else if installed {
+        button(text("재설치/업데이트").size(12))
+            .padding([6, 12])
+            .style(theme::btn_secondary(mode))
+            .on_press(Message::StartCliInstall(spec.pool))
+            .into()
+    } else {
+        button(text("원클릭 설치").size(12))
+            .padding([6, 12])
+            .style(theme::btn_primary(mode))
+            .on_press(Message::StartCliInstall(spec.pool))
+            .into()
+    };
+
+    let mut body = column![
+        row![name_col, space::horizontal(), badge, action]
+            .spacing(8)
+            .align_y(Alignment::Center),
+    ]
+    .spacing(8);
+
+    match progress {
+        CliInstallProgress::Running { logs, .. } => {
+            body = body.push(log_viewer(mode, logs, CLI_LOG_VIEWER_LINES));
+        }
+        CliInstallProgress::Failed { error, logs } => {
+            body = body.push(failure_actions(mode, spec, error));
+            if !logs.is_empty() {
+                body = body.push(log_viewer(mode, logs, CLI_LOG_VIEWER_LINES));
+            }
+        }
+        CliInstallProgress::Idle | CliInstallProgress::Succeeded { .. } => {}
+    }
+
+    container(body)
+        .width(Length::Fill)
+        .padding([10, 14])
+        .style(theme::subtle_box_style(mode))
+        .into()
+}
+
+/// The last `max_lines` (already redacted) install output lines.
+pub fn log_viewer<'a>(mode: AppThemeMode, logs: &'a [String], max_lines: usize) -> Element<'a, Message> {
+    let p = theme::palette(mode);
+    let tail = log_tail(logs, max_lines);
+    let mut col = column![].spacing(1);
+    if tail.is_empty() {
+        col = col.push(text("설치 프로그램 출력을 기다리는 중...").size(11).color(p.text_dim));
+    }
+    for line in tail {
+        col = col.push(text(line.as_str()).size(11).color(p.text_muted));
+    }
+    container(col)
+        .width(Length::Fill)
+        .padding([8, 12])
+        .style(theme::code_box_style(mode))
+        .into()
+}
+
+/// Error summary + "다시 시도" + "수동 명령 복사" after a failed install.
+pub fn failure_actions<'a>(
+    mode: AppThemeMode,
+    spec: &'static ExternalCliSpec,
+    error: &'a str,
+) -> Element<'a, Message> {
+    let p = theme::palette(mode);
+    let cmd = spec.manual_install_command();
+    column![
+        container(text(format!("설치 오류: {error}")).size(12).color(p.danger))
+            .width(Length::Fill)
+            .padding([8, 12])
+            .style(theme::alert_box_style(p.danger_soft, p.danger)),
+        row![
+            button(text("다시 시도").size(12))
+                .padding([6, 12])
+                .style(theme::btn_primary(mode))
+                .on_press(Message::StartCliInstall(spec.pool)),
+            button(text("수동 명령 복사").size(12))
+                .padding([6, 12])
+                .style(theme::btn_secondary(mode))
+                .on_press(Message::CopyText(cmd, format!("{} 설치 명령을", spec.display_name))),
+            text(format!("다른 방법: {}", spec.manual_fallback_hint()))
+                .size(11)
+                .color(p.text_dim),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    ]
+    .spacing(8)
+    .into()
+}
+
+/// One-click install controls shared by the dashboard card and the login modal: the primary
+/// install button, or progress + log preview + cancel while running, or the failure actions.
+pub fn cli_install_controls<'a>(
+    mode: AppThemeMode,
+    spec: &'static ExternalCliSpec,
+    progress: &'a CliInstallProgress,
+    install_label: &'a str,
+) -> Element<'a, Message> {
+    let p = theme::palette(mode);
+    match progress {
+        CliInstallProgress::Running { logs, .. } => column![
+            row![
+                container(text("설치 중...").size(12).color(p.accent))
+                    .padding([4, 10])
+                    .style(theme::badge_style(p.accent_soft, p.accent)),
+                space::horizontal(),
+                button(text("취소").size(12))
+                    .padding([6, 12])
+                    .style(theme::btn_danger(mode))
+                    .on_press(Message::CancelCliInstall(spec.pool)),
+            ]
+            .align_y(Alignment::Center),
+            log_viewer(mode, logs, CLI_LOG_PREVIEW_LINES),
+        ]
+        .spacing(8)
+        .into(),
+        CliInstallProgress::Failed { error, .. } => failure_actions(mode, spec, error),
+        CliInstallProgress::Idle | CliInstallProgress::Succeeded { .. } => row![
+            button(text(install_label).size(13))
+                .padding([9, 18])
+                .style(theme::btn_primary(mode))
+                .on_press(Message::StartCliInstall(spec.pool)),
+        ]
+        .into(),
+    }
 }

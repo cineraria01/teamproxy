@@ -1561,6 +1561,204 @@ fn codex_import_never_revokes_the_replaced_refresh_token() {
     assert!(mock.seen().is_empty(), "import must not revoke: {:?}", mock.seen());
 }
 
+// ── External AI CLIs (`cli status` / `cli install`, doctor, login preflight) ─────────────
+
+/// A `teamproxy` child with every place a pool CLI could be found pointed into `home`: HOME /
+/// USERPROFILE / XDG / LOCALAPPDATA / GROK_HOME under it, an empty `PATH`, and no catalog env
+/// override inherited from the test runner (the caller sets the ones it wants).
+fn isolated_cli_command(home: &std::path::Path, args: &[&str]) -> Command {
+    let empty_path = home.join("empty-path");
+    std::fs::create_dir_all(&empty_path).unwrap();
+    let mut cmd = Command::new(bin_path());
+    cmd.args(args)
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("XDG_CONFIG_HOME", home.join("xdg-config"))
+        .env("XDG_DATA_HOME", home.join("xdg-data"))
+        .env("LOCALAPPDATA", home.join("localappdata"))
+        .env("APPDATA", home.join("appdata"))
+        .env("GROK_HOME", home.join("grok-home"))
+        .env("PATH", &empty_path)
+        .env("TEAMPROXY_BYOK_CONFIG", home.join("teamproxy-byok.json"))
+        .env("NO_COLOR", "1")
+        .env_remove("TEAMCLAUDE_CONFIG")
+        .env_remove("TEAMCLAUDE_PROVIDER")
+        .env_remove("TEAMCLAUDE_HUD")
+        .env_remove("TEAMCLAUDE_STATUSLINE_WRAPPED")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for spec in &teamproxy_core::cli_tools::ALL_EXTERNAL_CLIS {
+        cmd.env_remove(spec.env_override);
+        for legacy in spec.legacy_env_overrides {
+            cmd.env_remove(legacy);
+        }
+    }
+    cmd
+}
+
+fn run_isolated(cmd: &mut Command) -> std::process::Output {
+    wait_with_deadline(cmd.spawn().unwrap(), Duration::from_secs(60))
+}
+
+/// A fake CLI that prints `version` for `--version` (a POSIX script, so only where `/bin/sh`
+/// runs scripts — `None` on Windows).
+fn fake_cli(dir: &std::path::Path, name: &str, version: &str) -> Option<std::path::PathBuf> {
+    if teamproxy_platform::platform_name() == "windows" {
+        return None;
+    }
+    std::fs::create_dir_all(dir).unwrap();
+    let path = dir.join(name);
+    std::fs::write(&path, format!("#!/bin/sh\necho '{version}'\n")).unwrap();
+    let chmod = Command::new("/bin/chmod").arg("755").arg(&path).status().unwrap();
+    assert!(chmod.success());
+    Some(path)
+}
+
+#[test]
+fn cli_status_json_reports_installed_and_missing_external_clis() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let claude = fake_cli(&home.join("fake-bin"), "claude", "2.1.0 (Claude Code)");
+    let grok = fake_cli(&home.join("fake-bin"), "grok", "grok 0.9.1");
+
+    let with_fakes = |args: &[&str]| {
+        let mut cmd = isolated_cli_command(home, args);
+        if let (Some(c), Some(g)) = (&claude, &grok) {
+            cmd.env("TEAMCLAUDE_CLAUDE_BIN", c).env("TEAMGROK_GROK_BIN", g);
+        }
+        cmd
+    };
+
+    let out = run_isolated(&mut with_fakes(&["cli", "status", "--json"]));
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let j: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(j["ok"], true, "{j}");
+    let rows = j["clis"].as_array().unwrap();
+    let ids: Vec<&str> = rows.iter().map(|r| r["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["claude", "codex", "agy", "grok", "cursor-agent"], "{j}");
+    let row = |id: &str| rows.iter().find(|r| r["id"] == id).unwrap();
+    for id in ["codex", "agy", "cursor-agent"] {
+        assert_eq!(row(id)["installed"], false, "{id}: {j}");
+        assert_eq!(row(id)["binPath"], Value::Null, "{id}: {j}");
+        assert!(row(id)["installerUrl"].as_str().unwrap().starts_with("https://"), "{id}: {j}");
+    }
+    assert_eq!(row("agy")["requiredForLogin"], true);
+    assert_eq!(row("codex")["requiredForLogin"], false);
+    if let (Some(c), Some(g)) = (&claude, &grok) {
+        assert_eq!(row("claude")["installed"], true, "{j}");
+        assert_eq!(row("claude")["binPath"], c.display().to_string());
+        assert_eq!(row("claude")["version"], "2.1.0 (Claude Code)");
+        assert_eq!(row("claude")["source"], "envOverride");
+        assert_eq!(row("grok")["installed"], true, "{j}");
+        assert_eq!(row("grok")["binPath"], g.display().to_string());
+        assert_eq!(row("grok")["version"], "grok 0.9.1");
+
+        // Text mode, and a pool-scoped status (prefix form) lists that pool only.
+        let out = run_isolated(&mut with_fakes(&["cli", "status"]));
+        let t = String::from_utf8_lossy(&out.stdout);
+        assert!(t.contains("[설치됨] Claude Code CLI (claude) 2.1.0 (Claude Code)"), "{t}");
+        assert!(t.contains("[미설치] OpenAI Codex CLI (codex)") && t.contains("teamproxy cli install codex"), "{t}");
+        let out = run_isolated(&mut with_fakes(&["grok", "cli", "status", "--json"]));
+        let j: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(j["clis"].as_array().unwrap().len(), 1, "{j}");
+        assert_eq!(j["clis"][0]["id"], "grok");
+
+        // Already installed: no download, "이미 설치됨" and exit 0 (text and JSON).
+        let out = run_isolated(&mut with_fakes(&["cli", "install", "claude"]));
+        assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        let t = String::from_utf8_lossy(&out.stdout);
+        assert!(t.contains("이미 설치됨") && t.contains(&c.display().to_string()) && t.contains("2.1.0"), "{t}");
+        let out = run_isolated(&mut with_fakes(&["cli", "install", "claude", "--json"]));
+        assert_eq!(out.status.code(), Some(0));
+        let lines: Vec<Value> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let done = &lines[0];
+        assert_eq!((done["event"].as_str(), done["done"].as_bool(), done["ok"].as_bool()), (Some("done"), Some(true), Some(true)), "{done}");
+        assert_eq!(done["alreadyInstalled"], true);
+        assert_eq!(done["installed"], true);
+        assert_eq!(done["version"], "2.1.0 (Claude Code)");
+    }
+
+    // A name that is no pool is a usage error, never "all".
+    let out = run_isolated(&mut isolated_cli_command(home, &["cli", "install", "cdex", "--json"]));
+    assert_eq!(out.status.code(), Some(1));
+    let j: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!((j["done"].as_bool(), j["ok"].as_bool()), (Some(true), Some(false)), "{j}");
+    assert!(j["message"].as_str().unwrap_or_default().contains("cdex") || j.to_string().contains("cdex"), "{j}");
+    // `cli install` with neither a name nor a pool alias asks for one.
+    let out = run_isolated(&mut isolated_cli_command(home, &["cli", "install"]));
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("설치할 풀을 지정하세요"));
+}
+
+#[test]
+fn gateway_cli_install_needs_no_external_cli_and_exits_zero() {
+    let tmp = tempfile::tempdir().unwrap();
+    let out = run_isolated(&mut isolated_cli_command(tmp.path(), &["gateway", "cli", "install"]));
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("별도 외부 CLI가 필요 없는 풀입니다"));
+    let out = run_isolated(&mut isolated_cli_command(tmp.path(), &["cli", "install", "gateway", "--json"]));
+    assert_eq!(out.status.code(), Some(0));
+    let j: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(j["event"], "done", "{j}");
+    assert_eq!((j["done"].as_bool(), j["ok"].as_bool()), (Some(true), Some(true)), "{j}");
+    assert_eq!(j["notRequired"], true);
+    let out = run_isolated(&mut isolated_cli_command(tmp.path(), &["gateway", "cli", "status"]));
+    assert_eq!(out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("별도 외부 CLI가 필요 없는 풀입니다"));
+}
+
+#[test]
+fn doctor_suggests_cli_install_for_missing_external_clis() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_dir = tmp.path().join("cfg");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    let dir = cfg_dir.to_str().unwrap();
+
+    let out = run_isolated(&mut isolated_cli_command(tmp.path(), &["doctor", "--json", "--config-dir", dir]));
+    let j: Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stdout)));
+    let checks = j["checks"].as_array().unwrap();
+    for pool in ["claude", "codex", "agy", "grok", "cursor"] {
+        let fix = format!("teamproxy cli install {pool}");
+        assert!(
+            checks.iter().any(|c| c["area"] == "cli" && c["fix"] == fix.as_str()),
+            "no `{fix}` fix: {j}"
+        );
+    }
+    let out = run_isolated(&mut isolated_cli_command(tmp.path(), &["doctor", "--config-dir", dir]));
+    let t = String::from_utf8_lossy(&out.stdout);
+    assert!(t.contains("teamproxy cli install agy") && t.contains("로그인에 필수"), "{t}");
+}
+
+#[test]
+fn agy_login_without_the_binary_or_a_configured_client_stops_with_the_install_command() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("teamagy.json");
+    let mut cfg = TeamProxyConfig::create_default(PoolKind::Agy);
+    // Any OAuth traffic would hit a closed loopback port, never the network.
+    cfg.agy_token_url = Some(format!("http://127.0.0.1:{}/token", closed_port()));
+    cfg.agy_auth_url = Some(format!("http://127.0.0.1:{}/auth", closed_port()));
+    save_config_atomic(&cfg_path, &cfg).unwrap();
+    let cfg_arg = cfg_path.to_str().unwrap();
+
+    let out = run_isolated(&mut isolated_cli_command(tmp.path(), &["agy", "login", "--json", "--config", cfg_arg]));
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    // stdout stays one terminal JSON line.
+    let j: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!((j["done"].as_bool(), j["ok"].as_bool()), (Some(true), Some(false)), "{j}");
+    assert!(j.to_string().contains("teamproxy cli install agy"), "{j}");
+
+    let out = run_isolated(&mut isolated_cli_command(tmp.path(), &["agy", "login", "--config", cfg_arg]));
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("Antigravity (agy) CLI가 아직 설치되지 않았습니다") && err.contains("teamproxy cli install agy"), "{err}");
+    assert!(out.stdout.is_empty(), "no login URL was printed: {}", String::from_utf8_lossy(&out.stdout));
+}
+
 #[test]
 fn run_passthrough_never_leaks_teamproxy_flags_into_pool_cli() {
     use teamproxy_cli::commands::build_pool_cli_args;

@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 use teamproxy_core::account_manager::AccountManager;
+use teamproxy_core::cli_tools::{active_env_override, external_cli_for_pool};
 use teamproxy_core::config::{now_ms, redact_log_line, PoolKind, TeamProxyConfig};
 use teamproxy_core::providers::cursor::{
     cursor_lane_env, cursor_openai_pathname, enforce_cursor_lane_config, lane_session_token, prepare_cursor_lane_home,
@@ -1016,7 +1017,8 @@ pub async fn run_cursor_agent(
 pub enum CursorBinSource {
     /// `cursorOpenAI.bin` in the pool config.
     Config,
-    /// `TEAMCURSOR_CURSOR_BIN`, `~/.local/bin/cursor-agent`, or `PATH`.
+    /// `TEAMBUILD_CURSOR_BIN` / `TEAMCURSOR_CURSOR_BIN`, a default install dir, or `PATH`
+    /// (`teamproxy_core::cli_tools::resolve_external_cli_bin`).
     Resolved,
 }
 
@@ -1038,8 +1040,8 @@ pub struct CursorLaneOptions {
 
 impl CursorLaneOptions {
     /// The lane for a Cursor pool config; `None` for other pools or `cursorOpenAI.enabled: false`.
-    /// `cursorOpenAI` keys: `enabled`, `dir`, `bin` (cursor-agent path; else TEAMCURSOR_CURSOR_BIN →
-    /// `~/.local/bin/cursor-agent` → PATH), `timeoutMs`, `maxConcurrent`.
+    /// `cursorOpenAI` keys: `enabled`, `dir`, `bin` (cursor-agent path; else TEAMBUILD_CURSOR_BIN /
+    /// TEAMCURSOR_CURSOR_BIN → default install dirs → PATH), `timeoutMs`, `maxConcurrent`.
     pub fn from_config(config: &TeamProxyConfig, config_path: Option<&Path>, port: u16) -> Option<Self> {
         if config.pool_kind() != PoolKind::Cursor {
             return None;
@@ -1133,17 +1135,17 @@ pub fn cursor_cli_not_found_message(bin: &Path, source: CursorBinSource) -> Stri
     if bin == Path::new("cursor-agent") {
         return "Cursor CLI (cursor-agent) not found in PATH. Install it first.".to_string();
     }
-    let explicit_env = std::env::var_os("TEAMCURSOR_CURSOR_BIN").is_some_and(|v| !v.is_empty());
-    match source {
-        CursorBinSource::Config => format!(
+    let explicit_env = external_cli_for_pool(PoolKind::Cursor).and_then(active_env_override);
+    match (source, explicit_env) {
+        (CursorBinSource::Config, _) => format!(
             "Cursor CLI not found at {} — check cursorOpenAI.bin.",
             bin.display()
         ),
-        CursorBinSource::Resolved if explicit_env => format!(
-            "Cursor CLI not found at {} — check TEAMCURSOR_CURSOR_BIN.",
+        (CursorBinSource::Resolved, Some(var)) => format!(
+            "Cursor CLI not found at {} — check {var}.",
             bin.display()
         ),
-        CursorBinSource::Resolved => {
+        (CursorBinSource::Resolved, None) => {
             format!("Cursor CLI not found at {}. Install it first.", bin.display())
         }
     }

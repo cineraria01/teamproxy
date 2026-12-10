@@ -10,9 +10,11 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use teamproxy_core::app_json::{describe_error_reason_ko, mask_email};
+use teamproxy_core::cli_tools::{self, ExternalCliStatus, ALL_EXTERNAL_CLIS};
 use teamproxy_core::byok::{
     clear_shared_byok_basic_auth, disable_byok, enable_byok, ensure_shared_byok_config,
     format_byok_base_url, get_shared_byok_path, normalize_byok_config_with_shared,
@@ -1721,6 +1723,154 @@ pub async fn fetch_install_status() -> InstallViewState {
     tokio::task::spawn_blocking(collect_install_status)
         .await
         .unwrap_or_default()
+}
+
+// ── External AI CLI (claude · codex · agy · grok · cursor-agent) ────────────────────────────
+
+/// One external CLI's detected state, as the screens show it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalCliStatusVm {
+    pub pool: PoolKind,
+    pub id: &'static str,
+    pub display_name: &'static str,
+    pub installed: bool,
+    pub bin_path: Option<String>,
+    pub version: Option<String>,
+    pub installer_url: &'static str,
+    pub manual_fallback_hint: &'static str,
+    /// One-line terminal equivalent of the one-click install ("수동 명령 복사").
+    pub manual_install_command: String,
+    pub required_for_login: bool,
+    pub path_in_env: bool,
+}
+
+impl ExternalCliStatusVm {
+    /// The VM for a status row; `None` when the row names no catalog CLI (cannot happen for
+    /// rows `cli_tools` produced).
+    pub fn from_status(st: &ExternalCliStatus) -> Option<Self> {
+        let spec = ALL_EXTERNAL_CLIS.iter().find(|s| s.id == st.id)?;
+        Some(Self {
+            pool: spec.pool,
+            id: st.id,
+            display_name: st.display_name,
+            installed: st.installed,
+            bin_path: st.bin_path.as_ref().map(|p| p.to_string_lossy().to_string()),
+            version: st.version.clone(),
+            installer_url: st.installer_url,
+            manual_fallback_hint: st.manual_fallback_hint,
+            manual_install_command: st.manual_install_command.clone(),
+            required_for_login: st.required_for_login,
+            path_in_env: st.path_in_env,
+        })
+    }
+}
+
+impl From<&ExternalCliStatus> for ExternalCliStatusVm {
+    fn from(st: &ExternalCliStatus) -> Self {
+        Self::from_status(st).expect("cli_tools status rows always name a catalog CLI")
+    }
+}
+
+/// Result of one detection pass over the five CLIs.
+#[derive(Debug, Clone, Default)]
+pub struct ExternalCliScan {
+    pub clis: Vec<ExternalCliStatusVm>,
+    /// The TeamAgy config names its own OAuth client (`agyOAuthClientId` + secret), so an Agy
+    /// login does not need the `agy` binary to read the client out of.
+    pub agy_custom_oauth: bool,
+}
+
+/// Whether a config carries a complete custom Agy OAuth client (both values non-blank) — the
+/// same rule [`resolve_agy_oauth_client`] uses before falling back to the binary scan.
+pub fn agy_config_has_custom_oauth(cfg: &TeamProxyConfig) -> bool {
+    let set = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.trim().is_empty());
+    set(&cfg.agy_oauth_client_id) && set(&cfg.agy_oauth_client_secret)
+}
+
+fn collect_external_clis() -> ExternalCliScan {
+    let clis = cli_tools::detect_all_external_clis(true)
+        .iter()
+        .filter_map(ExternalCliStatusVm::from_status)
+        .collect();
+    let agy_custom_oauth = load_config(&get_config_path(Some(PoolKind::Agy)))
+        .ok()
+        .flatten()
+        .is_some_and(|cfg| agy_config_has_custom_oauth(&cfg));
+    ExternalCliScan {
+        clis,
+        agy_custom_oauth,
+    }
+}
+
+/// Detect all five CLIs off the async runtime (runs `--version` once per installed binary).
+/// Called on boot, after an install, and on a manual refresh — never from the 2-second poll.
+pub async fn detect_external_clis() -> ExternalCliScan {
+    tokio::task::spawn_blocking(collect_external_clis)
+        .await
+        .unwrap_or_default()
+}
+
+/// Redacted install log lines kept in memory per CLI (the screens show the last few of them).
+pub const CLI_INSTALL_LOG_CAP: usize = 200;
+
+/// Append one install output line (redacted again, defensively) and drop the oldest lines past
+/// `cap`.
+pub fn push_install_log_line(buf: &mut Vec<String>, line: &str, cap: usize) {
+    buf.push(redact_log_line(line));
+    if buf.len() > cap {
+        let excess = buf.len() - cap;
+        buf.drain(..excess);
+    }
+}
+
+/// The last `n` lines of a log (what a log preview / viewer shows).
+pub fn log_tail(logs: &[String], n: usize) -> &[String] {
+    &logs[logs.len().saturating_sub(n)..]
+}
+
+/// Result of one one-click CLI install, as the screens use it.
+#[derive(Debug, Clone)]
+pub struct CliInstallResultVm {
+    /// The script exited 0 and the binary is now detected.
+    pub ok: bool,
+    /// Detection right after the run (with `--version`).
+    pub status: ExternalCliStatusVm,
+    pub cancelled: bool,
+    pub timed_out: bool,
+    /// Redacted output lines.
+    pub logs: Vec<String>,
+    pub path_hint: Option<String>,
+    /// Redacted Korean failure summary when `!ok`.
+    pub error: Option<String>,
+}
+
+/// Install a pool's CLI from its official installer. Every output line is appended (redacted,
+/// capped) to `logs`, which the UI copies on a short tick while the install runs. `Err` = nothing
+/// ran (download/validation/spawn failure), already redacted.
+pub async fn install_external_cli(
+    pool: PoolKind,
+    cancel: Arc<AtomicBool>,
+    logs: Arc<Mutex<Vec<String>>>,
+) -> Result<CliInstallResultVm, String> {
+    let sink = logs.clone();
+    let outcome = cli_tools::install_external_cli(pool, cancel, move |line| {
+        if let Ok(mut buf) = sink.lock() {
+            push_install_log_line(&mut buf, line, CLI_INSTALL_LOG_CAP);
+        }
+    })
+    .await
+    .map_err(|e| redact_log_line(&format!("{e:#}")))?;
+    let status = ExternalCliStatusVm::from_status(&outcome.status)
+        .ok_or_else(|| "설치 결과의 CLI를 알 수 없습니다.".to_string())?;
+    Ok(CliInstallResultVm {
+        ok: outcome.ok,
+        status,
+        cancelled: outcome.cancelled,
+        timed_out: outcome.timed_out,
+        logs: outcome.logs.iter().map(|l| redact_log_line(l)).collect(),
+        path_hint: outcome.path_hint,
+        error: outcome.error.map(|e| redact_log_line(&e)),
+    })
 }
 
 /// Build an instant (<1ms) offline preview from local config + cached `.quota.json` so switching
@@ -5901,5 +6051,38 @@ mod tests {
         assert_eq!(suggest_account_name_with_prefix("openrouter", &existing), "openrouter-2");
         assert_eq!(suggest_account_name_with_prefix("custom", &existing), "custom-1");
         assert_eq!(suggest_next_account_name(PoolKind::Anthropic, &[]), "claude-1");
+    }
+
+    #[test]
+    fn external_cli_status_rows_map_to_their_pool_and_agy_custom_oauth_needs_both_values() {
+        let row = ExternalCliStatus {
+            pool: "cursor",
+            id: "cursor-agent",
+            display_name: "Cursor CLI",
+            installed: true,
+            bin_path: Some(PathBuf::from("/home/u/.local/bin/cursor-agent")),
+            source: cli_tools::CliDetectSource::DefaultLocation,
+            version: Some("2026.12.01".to_string()),
+            installer_url: "https://cursor.com/install",
+            manual_fallback_hint: "공식 페이지 https://cursor.com 에서 설치",
+            manual_install_command: "curl -fsSL https://cursor.com/install | bash".to_string(),
+            required_for_login: false,
+            path_in_env: false,
+        };
+        let vm = ExternalCliStatusVm::from(&row);
+        assert_eq!(vm.pool, PoolKind::Cursor);
+        assert_eq!(vm.bin_path.as_deref(), Some("/home/u/.local/bin/cursor-agent"));
+        assert_eq!(vm.version.as_deref(), Some("2026.12.01"));
+        assert!(!vm.path_in_env);
+        let unknown = ExternalCliStatus { id: "nope", ..row };
+        assert!(ExternalCliStatusVm::from_status(&unknown).is_none());
+
+        let mut cfg = TeamProxyConfig::default();
+        assert!(!agy_config_has_custom_oauth(&cfg));
+        cfg.agy_oauth_client_id = Some("id.apps.googleusercontent.com".to_string());
+        cfg.agy_oauth_client_secret = Some("  ".to_string());
+        assert!(!agy_config_has_custom_oauth(&cfg), "a blank secret falls back to the binary scan");
+        cfg.agy_oauth_client_secret = Some("secret".to_string());
+        assert!(agy_config_has_custom_oauth(&cfg));
     }
 }

@@ -543,26 +543,10 @@ pub fn grok_exhausted_body(retry_after_seconds: u64) -> Value {
     })
 }
 
+/// The `grok` binary: `TEAMGROK_GROK_BIN` → `$GROK_HOME/bin` (default `~/.grok/bin`) → user bin
+/// dir → `PATH` → bare `grok` (the shared rule in [`crate::cli_tools::resolve_external_cli_bin`]).
 pub fn resolve_grok_bin() -> PathBuf {
-    if let Ok(explicit) = std::env::var("TEAMGROK_GROK_BIN") {
-        if !explicit.trim().is_empty() {
-            return PathBuf::from(explicit);
-        }
-    }
-    let home = teamproxy_platform::home_dir();
-    let grok_home = std::env::var_os("GROK_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".grok"));
-    let p1 = grok_home.join("bin").join("grok");
-    if p1.is_file() {
-        return p1;
-    }
-    let p2 = home.join(".local").join("bin").join("grok");
-    if p2.is_file() {
-        return p2;
-    }
-    teamproxy_platform::resolve_binary_in_path("grok").unwrap_or_else(|| PathBuf::from("grok"))
+    crate::cli_tools::resolve_pool_cli_bin(crate::config::PoolKind::Grok)
 }
 
 /// `grok run` env: the user's own (non-UTF-8 entries kept), backend pointed at the proxy, and the

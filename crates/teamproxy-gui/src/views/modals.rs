@@ -2,9 +2,12 @@
 
 use crate::backend::{default_import_hint, pool_display_label};
 use crate::state::{
-    AddAccountModalState, AddAccountTab, AppState, ConfirmAction, LoginFlowState, Message, Toast,
+    AddAccountModalState, AddAccountTab, AppState, ConfirmAction, LoginFlowState, LoginPreflight,
+    Message, Toast,
 };
 use crate::theme::{self, AppThemeMode};
+use crate::views::install::cli_install_controls;
+use teamproxy_core::cli_tools::external_cli_for_pool;
 use iced::widget::{button, checkbox, column, container, opaque, row, rule, space, text, text_input};
 use iced::{Alignment, Element, Length};
 use teamproxy_core::config::PoolKind;
@@ -95,24 +98,25 @@ pub fn add_account_modal<'a>(
             );
         }
 
+        let preflight = state
+            .modal_login_preflight()
+            .unwrap_or(LoginPreflight::NotNeeded);
+        let login_allowed = preflight.login_allowed();
         let body: Element<'a, Message> = match modal.tab {
-            AddAccountTab::Browser => browser_login_tab(mode, modal),
+            AddAccountTab::Browser => browser_login_tab(mode, modal, login_allowed),
             AddAccountTab::Import => import_tab(mode, modal, busy),
             AddAccountTab::ApiKey if modal.api_key_tab_available() => {
                 api_key_tab(mode, modal, busy)
             }
-            AddAccountTab::ApiKey => browser_login_tab(mode, modal),
+            AddAccountTab::ApiKey => browser_login_tab(mode, modal, login_allowed),
         };
 
-        container(
-            column![
-                header,
-                rule::horizontal(1).style(theme::divider_style(mode)),
-                tabs,
-                body,
-            ]
-            .spacing(14),
-        )
+        let mut col = column![header, rule::horizontal(1).style(theme::divider_style(mode))]
+            .spacing(14);
+        if let Some(card) = cli_preflight_card(state, modal, preflight) {
+            col = col.push(card);
+        }
+        container(col.push(tabs).push(body))
         .width(560)
         .padding(22)
         .style(theme::modal_card_style(mode))
@@ -224,9 +228,96 @@ fn browser_login_submit(modal: &AddAccountModalState) -> Option<Message> {
     (!matches!(modal.flow, LoginFlowState::Waiting { .. })).then_some(Message::StartBrowserLogin)
 }
 
+/// Preflight card at the top of the add-account modal when the pool's CLI is missing (or was
+/// just installed from here). `None` when nothing needs saying.
+fn cli_preflight_card<'a>(
+    state: &'a AppState,
+    modal: &'a AddAccountModalState,
+    preflight: LoginPreflight,
+) -> Option<Element<'a, Message>> {
+    let mode = state.theme_mode;
+    let p = theme::palette(mode);
+    let spec = external_cli_for_pool(modal.pool)?;
+    let progress = state.cli_progress(modal.pool);
+    let required = matches!(
+        preflight,
+        LoginPreflight::Required | LoginPreflight::Installing { blocks_login: true }
+    );
+    let card: Element<'a, Message> = match preflight {
+        LoginPreflight::NotNeeded => return None,
+        LoginPreflight::JustInstalled { version } => {
+            let label = match version {
+                Some(v) => format!("설치 완료 ({v})"),
+                None => "설치 완료".to_string(),
+            };
+            row![
+                container(text(label).size(12).color(p.success))
+                    .padding([4, 10])
+                    .style(theme::badge_style(p.success_soft, p.success)),
+                text(format!("{} 준비됨 · 바로 로그인할 수 있습니다.", spec.display_name))
+                    .size(12)
+                    .color(p.text_muted),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .into()
+        }
+        LoginPreflight::Skipped => checkbox(true)
+            .label("CLI 없이 계정만 먼저 등록하기 (설치 안내 숨김)")
+            .on_toggle(Message::SetCliPreflightSkipped)
+            .text_size(12)
+            .into(),
+        LoginPreflight::Recommended { .. }
+        | LoginPreflight::Required
+        | LoginPreflight::Installing { .. } => {
+            let (title, body) = if required {
+                (
+                    format!("{}가 먼저 필요합니다", spec.display_name),
+                    "이 풀의 로그인은 CLI에서 OAuth 클라이언트를 읽어 오므로 설치 전에는 로그인을 시작할 수 없습니다. 설치가 끝나면 로그인 버튼이 바로 켜집니다.",
+                )
+            } else {
+                (
+                    format!("{}가 아직 설치되어 있지 않습니다", spec.display_name),
+                    "로그인 후 터미널에서 바로 실행하려면 CLI를 먼저 설치하는 것을 권장합니다.",
+                )
+            };
+            let mut col = column![
+                text(title).size(14).color(p.text),
+                text(body).size(12).color(p.text_muted),
+            ]
+            .spacing(8);
+            if modal.pool == PoolKind::Codex {
+                col = col.push(
+                    text("① 브라우저 로그인은 Codex CLI(codex login)로 진행되므로 설치 전에는 실패합니다. CLI 없이 등록하려면 ② 기존 CLI 가져오기를 쓰세요.")
+                        .size(12)
+                        .color(p.warning),
+                );
+            }
+            col = col.push(cli_install_controls(mode, spec, progress, "CLI 먼저 원클릭 설치"));
+            if !required {
+                col = col.push(
+                    checkbox(false)
+                        .label("CLI 없이 계정만 먼저 등록하기")
+                        .on_toggle(Message::SetCliPreflightSkipped)
+                        .text_size(12),
+                );
+            }
+            col.into()
+        }
+    };
+    Some(
+        container(card)
+            .width(Length::Fill)
+            .padding([10, 14])
+            .style(theme::subtle_box_style(mode))
+            .into(),
+    )
+}
+
 fn browser_login_tab<'a>(
     mode: AppThemeMode,
     modal: &'a AddAccountModalState,
+    login_allowed: bool,
 ) -> Element<'a, Message> {
     let p = theme::palette(mode);
     let mut col = column![
@@ -257,7 +348,7 @@ fn browser_login_tab<'a>(
                     button(text("브라우저로 로그인 시작").size(14))
                         .padding([10, 20])
                         .style(theme::btn_primary(mode))
-                        .on_press(Message::StartBrowserLogin),
+                        .on_press_maybe(login_allowed.then_some(Message::StartBrowserLogin)),
                 ]
                 .align_y(Alignment::Center),
             );
@@ -354,7 +445,7 @@ fn browser_login_tab<'a>(
                     button(text("다시 시도").size(13))
                         .padding([9, 18])
                         .style(theme::btn_primary(mode))
-                        .on_press(Message::StartBrowserLogin),
+                        .on_press_maybe(login_allowed.then_some(Message::StartBrowserLogin)),
                 ],
             );
         }

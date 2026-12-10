@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use teamproxy_core::app_json::{account_views, describe_error_reason_ko, AccountView};
 use teamproxy_core::byok::load_shared_byok_config;
+use teamproxy_core::cli_tools::{detect_external_cli_fast, external_cli_for_pool, ALL_EXTERNAL_CLIS};
 use teamproxy_core::config::{
     load_config, pool_config_path, read_server_state, PoolKind, ServerStateFile, TeamProxyConfig,
 };
@@ -21,7 +22,9 @@ use teamproxy_core::lifecycle::{service_owns_config, MULTICALL_BIN_NAMES};
 use teamproxy_platform::{LegacyService, ServiceConfig, ServiceStatus};
 use teamproxy_server::lifecycle::{local_server_port, probe_local_server};
 
-/// External CLIs the pools launch (and `tailscale` for remote sharing).
+/// External CLIs the pools launch (and `tailscale` for remote sharing). The five pool CLIs are
+/// the ids of [`ALL_EXTERNAL_CLIS`], found by the shared catalog rule (env override → default
+/// install dirs → `PATH`); `tailscale` is looked up on `PATH` and its default location.
 pub const EXTERNAL_CLIS: &[&str] = &["claude", "codex", "agy", "grok", "cursor-agent", "tailscale"];
 
 /// How serious a check result is.
@@ -156,6 +159,9 @@ pub struct PathEntry {
     pub found: Option<PathBuf>,
     /// For multicall names: the found file is this teamproxy binary.
     pub is_this_binary: bool,
+    /// For external CLIs: the pool that launches it (`None` for `tailscale` / multicall names) —
+    /// a missing one gets its `teamproxy cli install <pool>` fix.
+    pub pool: Option<PoolKind>,
 }
 
 #[derive(Debug, Clone)]
@@ -520,6 +526,24 @@ pub fn check_paths(multicall: &[PathEntry], externals: &[PathEntry]) -> Vec<Chec
             if absent.is_empty() { "-".to_string() } else { path_list(&absent) }
         ),
     ));
+    // A missing pool CLI is normal for a pool nobody uses (info), but say how to get it.
+    for spec in absent.iter().filter_map(|e| e.pool.and_then(external_cli_for_pool)) {
+        let need = if spec.required_for_login() { "로그인에 필수" } else { "터미널 실행에 필요" };
+        let install = spec.install_cli_command();
+        out.push(
+            Check::new(
+                "cli",
+                None,
+                Level::Info,
+                format!(
+                    "{}가 설치되어 있지 않습니다 ({} {need}) — 설치: {install}",
+                    spec.display_name,
+                    spec.pool.cli_name()
+                ),
+            )
+            .fix(install),
+        );
+    }
     out
 }
 
@@ -694,18 +718,29 @@ fn gather_paths() -> (Vec<PathEntry>, Vec<PathEntry>) {
                 (Some(f), Some(e)) => same_file(f, e) || shim_targets(f, e),
                 _ => false,
             };
-            PathEntry { name: name.to_string(), found, is_this_binary }
+            PathEntry { name: name.to_string(), found, is_this_binary, pool: None }
         })
         .collect();
     let externals = EXTERNAL_CLIS
         .iter()
-        .map(|&name| {
-            let found = teamproxy_platform::resolve_binary_in_path(name).or_else(|| {
-                (name == "tailscale")
-                    .then(teamproxy_platform::default_tailscale_bin)
-                    .filter(|p| p.is_absolute() && p.is_file())
-            });
-            PathEntry { name: name.to_string(), found, is_this_binary: false }
+        .map(|&name| match ALL_EXTERNAL_CLIS.iter().find(|s| s.id == name) {
+            // Pool CLIs: the shared catalog rule, so `~/.grok/bin` etc. count even off PATH.
+            Some(spec) => PathEntry {
+                name: name.to_string(),
+                found: detect_external_cli_fast(spec.pool)
+                    .filter(|s| s.installed)
+                    .and_then(|s| s.bin_path),
+                is_this_binary: false,
+                pool: Some(spec.pool),
+            },
+            None => {
+                let found = teamproxy_platform::resolve_binary_in_path(name).or_else(|| {
+                    (name == "tailscale")
+                        .then(teamproxy_platform::default_tailscale_bin)
+                        .filter(|p| p.is_absolute() && p.is_file())
+                });
+                PathEntry { name: name.to_string(), found, is_this_binary: false, pool: None }
+            }
         })
         .collect();
     (multicall, externals)
@@ -931,6 +966,7 @@ mod tests {
             name: name.into(),
             found: found.map(PathBuf::from),
             is_this_binary: this,
+            pool: None,
         };
         let good = [e("teamproxy", Some("/b/teamproxy"), true), e("teamclaude", Some("/b/teamclaude"), true)];
         let ext = [e("claude", Some("/u/claude"), false), e("tailscale", None, false)];
@@ -945,6 +981,41 @@ mod tests {
         let names = expected_multicall_names();
         assert_eq!(names.len(), PoolKind::ALL.len() + 1);
         assert!(names.contains(&"teamproxy") && names.contains(&"teambuild") && !names.contains(&"teamcursor"));
+    }
+
+    #[test]
+    fn missing_pool_clis_get_their_cli_install_fix_and_tailscale_does_not() {
+        let e = |name: &str, found: Option<&str>, pool: Option<PoolKind>| PathEntry {
+            name: name.into(),
+            found: found.map(PathBuf::from),
+            is_this_binary: false,
+            pool,
+        };
+        let ext = [
+            e("claude", Some("/h/.local/bin/claude"), Some(PoolKind::Anthropic)),
+            e("agy", None, Some(PoolKind::Agy)),
+            e("grok", None, Some(PoolKind::Grok)),
+            e("tailscale", None, None),
+        ];
+        let checks = check_paths(&[], &ext);
+        let cli: Vec<&Check> = checks.iter().filter(|c| c.area == "cli").collect();
+        // The summary line first (unchanged), then one info line per missing pool CLI.
+        assert!(cli[0].message.contains("claude (/h/.local/bin/claude)"), "{}", cli[0].message);
+        assert!(cli[0].message.contains("없음: agy, grok, tailscale"), "{}", cli[0].message);
+        assert_eq!(cli.len(), 3, "{cli:?}");
+        assert_eq!(cli[1].fix.as_deref(), Some("teamproxy cli install agy"));
+        assert!(cli[1].message.contains("로그인에 필수") && cli[1].message.contains("teamproxy cli install agy"));
+        assert_eq!(cli[2].fix.as_deref(), Some("teamproxy cli install grok"));
+        assert!(cli.iter().all(|c| c.level == Level::Info));
+        // Text mode carries the command in the message itself (info fixes are not printed).
+        assert!(report_lines(&checks).iter().any(|l| l.contains("teamproxy cli install grok")));
+    }
+
+    #[test]
+    fn external_cli_names_are_the_catalog_ids_plus_tailscale() {
+        let ids: Vec<&str> = ALL_EXTERNAL_CLIS.iter().map(|s| s.id).collect();
+        assert_eq!(&EXTERNAL_CLIS[..ids.len()], ids.as_slice());
+        assert_eq!(&EXTERNAL_CLIS[ids.len()..], &["tailscale"]);
     }
 
     #[test]

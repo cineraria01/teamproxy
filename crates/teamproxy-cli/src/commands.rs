@@ -9,6 +9,8 @@ use http::Method;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use teamproxy_core::app_json::{
     account_views, format_login_auth_url, format_login_done_err, format_login_done_ok,
@@ -19,6 +21,11 @@ use teamproxy_core::byok::{
     format_byok_base_url, get_shared_byok_path, normalize_byok_config_with_shared,
     rotate_byok_key, rotate_shared_byok_key, set_shared_byok_basic_auth, SHARED_BYOK_ENV_VAR,
     SHARED_BYOK_FILENAME,
+};
+use teamproxy_core::cli_tools::{
+    detect_all_external_clis, detect_external_cli, detect_external_cli_fast,
+    external_cli_for_pool, install_external_cli, CliInstallOutcome, ExternalCliSpec,
+    ExternalCliStatus, ALL_EXTERNAL_CLIS,
 };
 use teamproxy_core::codex_session::is_codex_session_id;
 use teamproxy_core::config::{
@@ -59,7 +66,7 @@ use teamproxy_core::tls::build_http_client;
 use teamproxy_platform::{
     create_multicall_link, default_bin_dir, default_config_dir, default_tailscale_bin,
     is_process_alive, open_browser, plan_self_link, remove_multicall_link,
-    resolve_binary_in_path, self_binary_path, self_link_path, self_link_removable,
+    self_binary_path, self_link_path, self_link_removable,
     service_install, service_stop, service_uninstall, write_atomic_file, SelfLinkPlan,
     ServiceConfig, TempDirGuard, SELF_LINK_NAME,
 };
@@ -338,6 +345,9 @@ pub async fn dispatch(argv: &[String]) -> i32 {
     if cmd == "doctor" {
         return crate::doctor::cmd_doctor(sub_args).await;
     }
+    if cmd == "cli" {
+        return cmd_cli(&inv, sub_args).await;
+    }
 
     let config_path = flag_value_before_sep(sub_args, "--config")
         .map(|p| teamproxy_platform::expand_tilde(&p))
@@ -466,7 +476,13 @@ BYOK & 원격:
   install [--pools claude,codex,agy,grok,cursor,gateway] [--service] [--json]
   uninstall [--pools <풀,...>] [--purge] [--json]   (풀 이름이 틀리면 아무것도 지우지 않음)
   doctor [--json]                                 읽기 전용 자가진단 (설정·서버·서비스·계정·PATH)
-  gui                                             데스크톱 GUI 실행"#,
+  gui                                             데스크톱 GUI 실행
+
+외부 AI CLI (claude · codex · agy · grok · cursor-agent):
+  cli status [--json]                             설치 여부·버전·경로·공식 설치 주소 (풀 별칭이면 그 풀만)
+  cli install <claude|codex|agy|grok|cursor|all> [--force] [--json]
+      공식 설치기로 필요한 CLI만 설치 (이미 있으면 건너뜀, --force는 재설치·업데이트)
+      풀 별칭에서는 이름 생략 가능: {cli} cli install"#,
         title = pool.display_title()
     );
 }
@@ -1336,10 +1352,49 @@ pub fn build_pool_cli_args(pool: PoolKind, args: &[String], is_resume: bool) -> 
     Ok(inject_default_yolo(pool, run))
 }
 
-/// `claude` resolved on `PATH` (also finds `claude.cmd` / `claude.exe` on Windows).
+/// `claude` by the shared rule (`TEAMCLAUDE_CLAUDE_BIN` → default install dirs such as
+/// `~/.local/bin` → `PATH`, which also finds `claude.cmd` / `claude.exe` on Windows); an error
+/// with the install command when no such file exists.
 fn resolve_claude_bin() -> Result<PathBuf> {
-    resolve_binary_in_path("claude")
-        .ok_or_else(|| anyhow!("claude CLI를 PATH에서 찾지 못했습니다. Claude Code를 먼저 설치하세요."))
+    let bin = teamproxy_core::providers::anthropic::resolve_claude_bin();
+    if bin.is_file() {
+        Ok(bin)
+    } else {
+        Err(missing_pool_cli_error(PoolKind::Anthropic))
+    }
+}
+
+/// "<CLI>가 아직 설치되지 않았습니다. 'teamproxy cli install <pool>'로 설치할 수 있습니다." —
+/// the one sentence every missing-CLI path (login preflight, `run`, `codex login`) prints.
+pub fn cli_not_installed_notice(spec: &ExternalCliSpec) -> String {
+    format!(
+        "{}가 아직 설치되지 않았습니다. '{}'로 설치할 수 있습니다.",
+        spec.display_name,
+        spec.install_cli_command()
+    )
+}
+
+/// The error a pool command returns when its external CLI is not on disk.
+fn missing_pool_cli_error(pool: PoolKind) -> anyhow::Error {
+    match external_cli_for_pool(pool) {
+        Some(spec) => anyhow!("{}", cli_not_installed_notice(spec)),
+        None => anyhow!("{} 풀은 외부 CLI를 쓰지 않습니다.", pool.display_title()),
+    }
+}
+
+/// [`run_child`] for a pool CLI: a binary that cannot be found turns into the install hint
+/// instead of a bare "No such file or directory".
+async fn run_pool_child(pool: PoolKind, cmd: Command) -> Result<i32> {
+    match run_child(cmd).await {
+        Err(e)
+            if e
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Err(missing_pool_cli_error(pool))
+        }
+        other => other,
+    }
 }
 
 /// teamproxy's own routing variables must never leak into a pool CLI (a nested teamproxy
@@ -1420,22 +1475,22 @@ async fn spawn_pool_cli(
             );
             let mut cmd = Command::new(&bin);
             cmd.args(&final_args);
-            run_child(cmd).await
+            run_pool_child(pool, cmd).await
         }
         PoolKind::Agy => {
             let mut cmd = Command::new(resolve_agy_bin());
             cmd.args(user_args).env_clear().envs(build_agy_run_env(port));
-            run_child(cmd).await
+            run_pool_child(pool, cmd).await
         }
         PoolKind::Grok => {
             let mut cmd = Command::new(resolve_grok_bin());
             cmd.args(user_args).env_clear().envs(build_grok_run_env(port));
-            run_child(cmd).await
+            run_pool_child(pool, cmd).await
         }
         PoolKind::Cursor => {
             let mut cmd = Command::new(resolve_cursor_bin());
             cmd.args(user_args).env_clear().envs(build_cursor_run_env(port));
-            run_child(cmd).await
+            run_pool_child(pool, cmd).await
         }
         PoolKind::Gateway => {
             let default_model = cfg
@@ -1497,6 +1552,54 @@ async fn cmd_login(pool: PoolKind, config_path: &Path, args: &[String]) -> Resul
     Ok(0)
 }
 
+/// What `login` / `reauth` does about the pool's external CLI before starting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoginPreflight {
+    /// The CLI is installed, or the pool has none (`Gateway`): nothing to say.
+    Ready,
+    /// Missing, but this login works without it: one notice line, then the login goes on.
+    Notice(String),
+    /// Missing, and this login cannot work without it: stop with this message.
+    Blocked(String),
+}
+
+/// Whether this CLI's own login flow for `pool` cannot run without the binary, and why:
+/// Antigravity reads its OAuth client out of the `agy` binary unless the config names one,
+/// and the Codex login here is `codex login` itself.
+fn login_needs_binary(pool: PoolKind, spec: &ExternalCliSpec, cfg: &TeamProxyConfig) -> Option<String> {
+    if spec.required_for_login() {
+        let configured = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.trim().is_empty());
+        let own_client = pool == PoolKind::Agy
+            && configured(&cfg.agy_oauth_client_id)
+            && configured(&cfg.agy_oauth_client_secret);
+        if !own_client {
+            return Some(format!(
+                "{} 로그인은 이 CLI에서 OAuth 클라이언트를 읽어 오므로 먼저 설치해야 합니다 (직접 지정하려면 설정에 agyOAuthClientId·agyOAuthClientSecret).",
+                pool.display_title()
+            ));
+        }
+    }
+    if pool == PoolKind::Codex {
+        return Some(format!("{} 로그인은 'codex login'으로 진행하므로 먼저 설치해야 합니다.", pool.display_title()));
+    }
+    None
+}
+
+/// The [`LoginPreflight`] for `pool` given whether its CLI was found (pure; the caller detects).
+pub fn login_preflight(pool: PoolKind, cli_installed: bool, cfg: &TeamProxyConfig) -> LoginPreflight {
+    let Some(spec) = external_cli_for_pool(pool) else {
+        return LoginPreflight::Ready;
+    };
+    if cli_installed {
+        return LoginPreflight::Ready;
+    }
+    let notice = cli_not_installed_notice(spec);
+    match login_needs_binary(pool, spec, cfg) {
+        Some(why) => LoginPreflight::Blocked(format!("{notice} {why}")),
+        None => LoginPreflight::Notice(notice),
+    }
+}
+
 /// Run the pool's interactive OAuth login and return the identity + tokens to save, with the
 /// same metadata enrichment `import` uses. In `--json` mode stdout carries only JSON events
 /// (`auth_url`, `waiting`); anything a child CLI prints goes to stderr.
@@ -1508,6 +1611,14 @@ async fn oauth_login_input(
     device_auth: bool,
     as_json: bool,
 ) -> Result<OAuthImportInput> {
+    // Before any browser opens: say when the pool CLI is missing (stderr, so a `--json` stdout
+    // stays an event stream), and stop when this login cannot work without it.
+    let cli_installed = detect_external_cli_fast(pool).is_some_and(|s| s.installed);
+    match login_preflight(pool, cli_installed, cfg) {
+        LoginPreflight::Ready => {}
+        LoginPreflight::Notice(line) => eprintln!("{line}"),
+        LoginPreflight::Blocked(msg) => return Err(anyhow!(msg)),
+    }
     let mut input: OAuthImportInput = match pool {
         PoolKind::Anthropic => {
             let tokens = login_anthropic_oauth(cfg.anthropic_token_url.as_deref(), |url| {
@@ -1704,6 +1815,7 @@ async fn codex_cli_login(device_auth: bool, as_json: bool) -> Result<CodexCreden
     let creds = match status {
         Ok(st) if st.success() => import_codex_credentials(&auth_path.to_string_lossy()),
         Ok(st) => Err(anyhow!("Codex 로그인이 실패했습니다 (종료 코드 {:?}).", st.code())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(missing_pool_cli_error(PoolKind::Codex)),
         Err(e) => Err(anyhow!("Codex CLI 실행 실패({}): {e}", codex_bin.display())),
     };
     creds
@@ -4469,6 +4581,368 @@ fn gui_bin_name() -> &'static str {
     }
 }
 
+// ── External AI CLIs: `cli status` / `cli install` ───────────────────────
+
+/// What a `cli` subcommand acts on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CliTarget {
+    /// The five external CLIs.
+    All,
+    /// One pool (`Gateway` has no CLI: the command says so and succeeds).
+    Pool(PoolKind),
+}
+
+/// "<풀>은 별도 외부 CLI가 필요 없는 풀입니다." (`Gateway`).
+pub fn cli_not_required_message(pool: PoolKind) -> String {
+    format!("{}는 별도 외부 CLI가 필요 없는 풀입니다.", pool.display_title())
+}
+
+const CLI_USAGE: &str = "사용법: teamproxy cli status [--json] | teamproxy cli install <claude|codex|agy|grok|cursor|all> [--force] [--json]";
+
+/// The target of a `cli` subcommand: the name argument (`all`, a pool name or alias, or a CLI
+/// id such as `cursor-agent`), else the pool of the alias / prefix it was invoked through
+/// (`teamclaude cli …`, `teamproxy grok cli …`), else `None` (the caller's default).
+pub fn parse_cli_target(name: Option<&str>, inv: &ResolvedInvocation) -> Result<Option<CliTarget>> {
+    match name {
+        Some(raw) if raw.trim().eq_ignore_ascii_case("all") => Ok(Some(CliTarget::All)),
+        Some(raw) => PoolKind::from_str_loose(raw)
+            .or_else(|| {
+                ALL_EXTERNAL_CLIS
+                    .iter()
+                    .find(|s| s.id.eq_ignore_ascii_case(raw.trim()))
+                    .map(|s| s.pool)
+            })
+            .map(|p| Some(CliTarget::Pool(p)))
+            .ok_or_else(|| {
+                anyhow!("알 수 없는 풀 이름: {raw} (가능: claude, codex, agy, grok, cursor, all)")
+            }),
+        None if inv.invoked_as_pool_alias => Ok(Some(CliTarget::Pool(inv.pool))),
+        None => Ok(None),
+    }
+}
+
+/// `cli status` / `cli install`.
+async fn cmd_cli(inv: &ResolvedInvocation, args: &[String]) -> i32 {
+    let as_json = has_flag_before_double_dash(args, "--json");
+    if has_flag_before_double_dash(args, "--help") || has_flag_before_double_dash(args, "-h") {
+        println!("{CLI_USAGE}");
+        return 0;
+    }
+    let pos = positional_args(args, &[]);
+    if pos.len() > 2 {
+        return usage_failure(as_json, "usage", CLI_USAGE);
+    }
+    let target = match parse_cli_target(pos.get(1).map(String::as_str), inv) {
+        Ok(t) => t,
+        Err(e) => return usage_failure(as_json, "usage", &e.to_string()),
+    };
+    match pos.first().map(String::as_str) {
+        Some("status") => cmd_cli_status(target.unwrap_or(CliTarget::All), as_json).await,
+        Some("install") => match target {
+            Some(t) => cmd_cli_install(t, has_flag_before_double_dash(args, "--force"), as_json).await,
+            None => usage_failure(
+                as_json,
+                "usage",
+                &format!("설치할 풀을 지정하세요.\n{CLI_USAGE}"),
+            ),
+        },
+        _ => usage_failure(as_json, "usage", CLI_USAGE),
+    }
+}
+
+/// `cli status --json`: `{"ok":true,"clis":[<ExternalCliStatus>…]}` (one row per CLI, camelCase:
+/// `pool`, `id`, `displayName`, `installed`, `binPath`, `source`, `version`, `installerUrl`,
+/// `manualFallbackHint`, `manualInstallCommand`, `requiredForLogin`, `pathInEnv`).
+pub fn cli_status_json(rows: &[ExternalCliStatus]) -> Value {
+    json!({ "ok": true, "clis": rows })
+}
+
+/// `cli status` text: one line per CLI, with the install command for a missing one.
+pub fn cli_status_lines(rows: &[ExternalCliStatus]) -> Vec<String> {
+    let mut out = vec!["외부 AI CLI 상태:".to_string()];
+    for row in rows {
+        let need = if row.required_for_login { "로그인에 필수" } else { "로그인 전 설치 권장" };
+        if row.installed {
+            let path = row.bin_path.as_deref().map(|p| p.display().to_string()).unwrap_or_default();
+            let mut line = format!(
+                "  [설치됨] {} ({}) {} — {path}",
+                row.display_name,
+                row.id,
+                row.version.as_deref().unwrap_or("버전 확인 불가")
+            );
+            if !row.path_in_env {
+                line.push_str(" (새 터미널의 PATH에는 없음)");
+            }
+            out.push(line);
+        } else {
+            let install = ALL_EXTERNAL_CLIS
+                .iter()
+                .find(|s| s.id == row.id)
+                .map(ExternalCliSpec::install_cli_command)
+                .unwrap_or_else(|| format!("teamproxy cli install {}", row.pool));
+            out.push(format!("  [미설치] {} ({}) — {need} · 설치: {install}", row.display_name, row.id));
+            out.push(format!("           공식 설치기: {}", row.installer_url));
+        }
+    }
+    out
+}
+
+async fn cmd_cli_status(target: CliTarget, as_json: bool) -> i32 {
+    if target == CliTarget::Pool(PoolKind::Gateway) {
+        let msg = cli_not_required_message(PoolKind::Gateway);
+        if as_json {
+            println!("{}", json!({ "ok": true, "clis": [], "notRequired": true, "message": msg }));
+        } else {
+            println!("{msg}");
+        }
+        return 0;
+    }
+    // `--version` probes spawn processes (≤ 2 s each): off the async workers.
+    let rows = tokio::task::spawn_blocking(move || match target {
+        CliTarget::All => detect_all_external_clis(true),
+        CliTarget::Pool(p) => detect_external_cli(p, true).into_iter().collect(),
+    })
+    .await
+    .unwrap_or_default();
+    if as_json {
+        println!("{}", cli_status_json(&rows));
+    } else {
+        for line in cli_status_lines(&rows) {
+            println!("{line}");
+        }
+    }
+    0
+}
+
+/// The outcome of one CLI in `cli install`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliInstallReport {
+    pub spec: &'static ExternalCliSpec,
+    /// The CLI is usable now (installed by this run, or already there).
+    pub ok: bool,
+    pub installed: bool,
+    /// Skipped: it was already installed and `--force` was not given.
+    pub already_installed: bool,
+    pub path: Option<PathBuf>,
+    pub version: Option<String>,
+    /// Redacted Korean failure summary.
+    pub error: Option<String>,
+    pub path_hint: Option<String>,
+}
+
+impl CliInstallReport {
+    fn from_status(spec: &'static ExternalCliSpec, status: &ExternalCliStatus, already_installed: bool) -> Self {
+        Self {
+            spec,
+            ok: status.installed,
+            installed: status.installed,
+            already_installed,
+            path: status.bin_path.clone(),
+            version: status.version.clone(),
+            error: None,
+            path_hint: None,
+        }
+    }
+
+    fn from_outcome(outcome: &CliInstallOutcome) -> Self {
+        Self {
+            path_hint: outcome.path_hint.clone(),
+            error: outcome.error.clone().or_else(|| {
+                (!outcome.ok).then(|| "설치 후에도 CLI를 찾지 못했습니다.".to_string())
+            }),
+            ok: outcome.ok,
+            ..Self::from_status(outcome.spec, &outcome.status, false)
+        }
+    }
+
+    fn failed(spec: &'static ExternalCliSpec, error: &str) -> Self {
+        Self {
+            spec,
+            ok: false,
+            installed: false,
+            already_installed: false,
+            path: None,
+            version: None,
+            error: Some(redact_log_line(error)),
+            path_hint: None,
+        }
+    }
+
+    /// The fields of a `done` (single CLI) / `result` (`all`) event.
+    pub fn to_json(&self) -> Value {
+        json!({
+            "pool": self.spec.pool.pool_key(),
+            "id": self.spec.id,
+            "ok": self.ok,
+            "installed": self.installed,
+            "alreadyInstalled": self.already_installed,
+            "path": self.path.as_deref().map(|p| p.display().to_string()),
+            "version": self.version,
+            "error": self.error.as_deref().map(redact_log_line),
+            "pathHint": self.path_hint,
+        })
+    }
+}
+
+/// One `--json` event line of `cli install` (`start` / `log` / `result` / `done`).
+fn print_install_event(event: &str, fields: Value) {
+    let mut out = json!({ "event": event });
+    merge_json(&mut out, fields);
+    println!("{out}");
+}
+
+/// Set `cancel` on Ctrl-C (SIGINT/SIGTERM) while an installer runs; the platform runner then
+/// terminates the installer's whole process tree.
+fn cancel_on_shutdown_signal(cancel: Arc<AtomicBool>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut watcher = teamproxy_platform::SignalWatcher::new();
+        loop {
+            if watcher.next().await == teamproxy_platform::ProcessSignal::Shutdown
+                && !cancel.swap(true, Ordering::SeqCst)
+            {
+                eprintln!("설치를 취소합니다…");
+            }
+        }
+    })
+}
+
+/// Install (or skip) one CLI, streaming its progress in the requested output mode.
+async fn install_one_cli(
+    spec: &'static ExternalCliSpec,
+    force: bool,
+    as_json: bool,
+    cancel: Arc<AtomicBool>,
+) -> CliInstallReport {
+    let pool = spec.pool;
+    if !force && detect_external_cli_fast(pool).is_some_and(|s| s.installed) {
+        let status = tokio::task::spawn_blocking(move || detect_external_cli(pool, true))
+            .await
+            .ok()
+            .flatten();
+        if let Some(status) = status.filter(|s| s.installed) {
+            let report = CliInstallReport::from_status(spec, &status, true);
+            if !as_json {
+                println!(
+                    "[{}] 이미 설치됨 ({}, {}) — 다시 설치하려면 --force",
+                    spec.display_name,
+                    report.path.as_deref().map(|p| p.display().to_string()).unwrap_or_default(),
+                    report.version.as_deref().unwrap_or("버전 확인 불가")
+                );
+            }
+            return report;
+        }
+    }
+
+    let url = spec.installer_url();
+    if as_json {
+        print_install_event("start", json!({ "pool": pool.pool_key(), "id": spec.id, "url": url }));
+    } else {
+        println!("[{}] 공식 설치기에서 설치합니다: {url}", spec.display_name);
+    }
+    let pool_key = pool.pool_key();
+    let on_line = move |line: &str| {
+        if as_json {
+            print_install_event("log", json!({ "pool": pool_key, "line": line }));
+        } else {
+            println!("  {line}");
+        }
+    };
+    let report = match install_external_cli(pool, cancel, on_line).await {
+        Ok(outcome) => CliInstallReport::from_outcome(&outcome),
+        Err(e) => CliInstallReport::failed(spec, &e.to_string()),
+    };
+    if !as_json {
+        if report.ok {
+            println!(
+                "[{}] 설치 완료: {} ({})",
+                spec.display_name,
+                report.path.as_deref().map(|p| p.display().to_string()).unwrap_or_default(),
+                report.version.as_deref().unwrap_or("버전 확인 불가")
+            );
+            if let Some(ref hint) = report.path_hint {
+                println!("  {hint}");
+            }
+        } else {
+            eprint_redacted(&format!(
+                "[{}] 설치 실패: {}",
+                spec.display_name,
+                report.error.as_deref().unwrap_or("알 수 없는 오류")
+            ));
+            eprintln!(
+                "  수동 설치: {} (또는 {})",
+                spec.manual_install_command(),
+                spec.manual_fallback_hint()
+            );
+        }
+    }
+    report
+}
+
+/// `cli install <pool|all> [--force] [--json]`. `--json` streams one JSON object per line:
+/// `{"event":"start","pool","id","url"}` → `{"event":"log","pool","line"}`… → for one CLI
+/// `{"event":"done",<CliInstallReport::to_json>,"done":true}`; for `all`, one
+/// `{"event":"result",…}` per CLI then `{"event":"done","ok","results":[…],"done":true}`.
+async fn cmd_cli_install(target: CliTarget, force: bool, as_json: bool) -> i32 {
+    let specs: Vec<&'static ExternalCliSpec> = match target {
+        CliTarget::All => ALL_EXTERNAL_CLIS.iter().collect(),
+        CliTarget::Pool(pool) => match external_cli_for_pool(pool) {
+            Some(spec) => vec![spec],
+            None => {
+                let msg = cli_not_required_message(pool);
+                if as_json {
+                    print_install_event(
+                        "done",
+                        json!({
+                            "pool": pool.pool_key(), "ok": true, "installed": false,
+                            "notRequired": true, "message": msg, "done": true,
+                        }),
+                    );
+                } else {
+                    println!("{msg}");
+                }
+                return 0;
+            }
+        },
+    };
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let signal_task = cancel_on_shutdown_signal(cancel.clone());
+    let mut reports = Vec::new();
+    for spec in &specs {
+        if cancel.load(Ordering::SeqCst) {
+            reports.push(CliInstallReport::failed(spec, "사용자가 설치를 취소했습니다."));
+            continue;
+        }
+        let report = install_one_cli(spec, force, as_json, cancel.clone()).await;
+        if as_json && specs.len() > 1 {
+            print_install_event("result", report.to_json());
+        }
+        reports.push(report);
+    }
+    signal_task.abort();
+
+    let ok = reports.iter().all(|r| r.ok);
+    if as_json {
+        let mut done = match reports.as_slice() {
+            [one] => one.to_json(),
+            many => json!({
+                "ok": ok,
+                "results": many.iter().map(CliInstallReport::to_json).collect::<Vec<_>>(),
+            }),
+        };
+        merge_json(&mut done, json!({ "done": true }));
+        print_install_event("done", done);
+    } else if specs.len() > 1 {
+        let failed: Vec<&str> = reports.iter().filter(|r| !r.ok).map(|r| r.spec.id).collect();
+        if failed.is_empty() {
+            println!("외부 AI CLI {}개 모두 사용할 수 있습니다.", reports.len());
+        } else {
+            eprintln!("설치하지 못한 CLI: {}", failed.join(", "));
+        }
+    }
+    i32::from(!ok)
+}
+
 /// Ensure `is_process_alive` and `AccountConfig` stay linked cleanly.
 pub fn check_pid_alive(pid: u32) -> bool {
     let _unused: Option<AccountConfig> = None;
@@ -4481,6 +4955,105 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn cli_target_is_the_name_argument_else_the_alias_pool_else_none() {
+        let generic = resolve_multicall(&s(&["teamproxy", "cli", "status"]));
+        let alias = resolve_multicall(&s(&["teamgrok", "cli", "status"]));
+        let prefixed = resolve_multicall(&s(&["teamproxy", "build", "cli", "install"]));
+        assert_eq!(parse_cli_target(None, &generic).unwrap(), None);
+        assert_eq!(parse_cli_target(None, &alias).unwrap(), Some(CliTarget::Pool(PoolKind::Grok)));
+        assert_eq!(parse_cli_target(None, &prefixed).unwrap(), Some(CliTarget::Pool(PoolKind::Cursor)));
+        assert_eq!(parse_cli_target(Some("ALL"), &generic).unwrap(), Some(CliTarget::All));
+        // An explicit name wins over the alias pool.
+        assert_eq!(parse_cli_target(Some("codex"), &alias).unwrap(), Some(CliTarget::Pool(PoolKind::Codex)));
+        for (name, pool) in [
+            ("claude", PoolKind::Anthropic),
+            ("agy", PoolKind::Agy),
+            ("build", PoolKind::Cursor),
+            ("cursor", PoolKind::Cursor),
+            ("cursor-agent", PoolKind::Cursor),
+            ("gateway", PoolKind::Gateway),
+        ] {
+            assert_eq!(parse_cli_target(Some(name), &generic).unwrap(), Some(CliTarget::Pool(pool)), "{name}");
+        }
+        assert!(parse_cli_target(Some("cdex"), &generic).unwrap_err().to_string().contains("cdex"));
+    }
+
+    #[test]
+    fn login_preflight_notices_a_missing_cli_and_blocks_only_logins_that_need_it() {
+        let cfg = |pool| TeamProxyConfig::create_default(pool);
+        for pool in PoolKind::ALL {
+            assert_eq!(login_preflight(pool, true, &cfg(pool)), LoginPreflight::Ready, "{pool:?}");
+        }
+        assert_eq!(login_preflight(PoolKind::Gateway, false, &cfg(PoolKind::Gateway)), LoginPreflight::Ready);
+        for pool in [PoolKind::Anthropic, PoolKind::Grok, PoolKind::Cursor] {
+            let LoginPreflight::Notice(line) = login_preflight(pool, false, &cfg(pool)) else {
+                panic!("{pool:?} login works without its CLI");
+            };
+            let spec = external_cli_for_pool(pool).unwrap();
+            assert_eq!(
+                line,
+                format!(
+                    "{}가 아직 설치되지 않았습니다. 'teamproxy cli install {}'로 설치할 수 있습니다.",
+                    spec.display_name,
+                    pool.pool_key()
+                )
+            );
+        }
+        // agy: the OAuth client comes out of the binary — blocked with the install command…
+        let LoginPreflight::Blocked(msg) = login_preflight(PoolKind::Agy, false, &cfg(PoolKind::Agy)) else {
+            panic!("agy login needs the binary");
+        };
+        assert!(msg.contains("teamproxy cli install agy") && msg.contains("agyOAuthClientId"), "{msg}");
+        // …unless the config names the client (both halves; one alone is not enough).
+        let mut own = cfg(PoolKind::Agy);
+        own.agy_oauth_client_id = Some("id.apps.googleusercontent.com".into());
+        assert!(matches!(login_preflight(PoolKind::Agy, false, &own), LoginPreflight::Blocked(_)));
+        own.agy_oauth_client_secret = Some("  ".into());
+        assert!(matches!(login_preflight(PoolKind::Agy, false, &own), LoginPreflight::Blocked(_)));
+        own.agy_oauth_client_secret = Some("secret".into());
+        assert!(matches!(login_preflight(PoolKind::Agy, false, &own), LoginPreflight::Notice(_)));
+        // Codex: this CLI logs in through `codex login` itself.
+        let LoginPreflight::Blocked(msg) = login_preflight(PoolKind::Codex, false, &cfg(PoolKind::Codex)) else {
+            panic!("codex login runs the binary");
+        };
+        assert!(msg.contains("teamproxy cli install codex") && msg.contains("codex login"), "{msg}");
+    }
+
+    #[test]
+    fn cli_status_lines_show_version_path_and_the_install_command() {
+        use teamproxy_core::cli_tools::CliDetectSource;
+        let row = |spec: &ExternalCliSpec, bin: Option<&str>, version: Option<&str>, in_env: bool| ExternalCliStatus {
+            pool: spec.pool.pool_key(),
+            id: spec.id,
+            display_name: spec.display_name,
+            installed: bin.is_some(),
+            bin_path: bin.map(PathBuf::from),
+            source: if bin.is_some() { CliDetectSource::DefaultLocation } else { CliDetectSource::NotFound },
+            version: version.map(str::to_string),
+            installer_url: spec.unix_installer_url,
+            manual_fallback_hint: spec.manual_fallback_unix,
+            manual_install_command: String::new(),
+            required_for_login: spec.required_for_login(),
+            path_in_env: in_env,
+        };
+        let [claude, _, agy, grok, _] = &ALL_EXTERNAL_CLIS;
+        let rows = vec![
+            row(claude, Some("/h/.local/bin/claude"), Some("2.1.0 (Claude Code)"), true),
+            row(agy, None, None, false),
+            row(grok, Some("/h/.grok/bin/grok"), None, false),
+        ];
+        let lines = cli_status_lines(&rows).join("\n");
+        assert!(lines.contains("[설치됨] Claude Code CLI (claude) 2.1.0 (Claude Code) — /h/.local/bin/claude"), "{lines}");
+        assert!(lines.contains("[미설치] Antigravity (agy) CLI (agy) — 로그인에 필수 · 설치: teamproxy cli install agy"), "{lines}");
+        assert!(lines.contains("https://antigravity.google/cli/install.sh"), "{lines}");
+        assert!(lines.contains("버전 확인 불가 — /h/.grok/bin/grok (새 터미널의 PATH에는 없음)"), "{lines}");
+        let j = cli_status_json(&rows);
+        assert_eq!(j["clis"][0]["binPath"], "/h/.local/bin/claude");
+        assert_eq!(j["clis"][1]["installed"], false);
+        assert_eq!(j["clis"][1]["requiredForLogin"], true);
     }
 
     #[test]
