@@ -15,6 +15,7 @@ hex.workspace = true
 png = "0.18"
 serde_json.workspace = true
 sha2.workspace = true
-tar = { version = "0.4", default-features = false }
+tar.workspace = true
+teamproxy-core = { path = "../teamproxy-core" }
 teamproxy-platform = { path = "../teamproxy-platform" }
-zip = { version = "9.9", default-features = false, features = ["deflate-flate2"] }
+zip.workspace = true

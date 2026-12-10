@@ -1796,6 +1796,150 @@ impl Default for SignalWatcher {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Self-update (TeamProxy's own updater): install-shape detection, 3-OS atomic swap, relaunch.
+// The release fetch / signature / checksum / extraction engine lives in `teamproxy_core::updater`;
+// everything that touches OS paths, rename semantics, codesign or process spawning lives here.
+// ---------------------------------------------------------------------------------------------
+
+/// Why a self-update failed — drives the user-facing guidance in the CLI and GUI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UpdateFailureKind {
+    /// Signature / checksum / codesign / URL allow-list / archive-safety failure. Never retried silently.
+    Security,
+    Network,
+    /// The install location cannot be written by this user.
+    Unwritable,
+    DiskFull,
+    /// The running copy lives somewhere an in-place update must not touch (temp, translocation, dev build).
+    UnsupportedPath,
+    Other,
+}
+
+/// Why the running install cannot be updated in place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UnsupportedInstallReason {
+    /// Running from a temp folder (e.g. double-clicked inside a ZIP, `/tmp`, `$TMPDIR`).
+    TempFolder,
+    /// macOS Gatekeeper App Translocation (`/AppTranslocation/`).
+    MacAppTranslocation,
+    /// Mounted DMG (`/Volumes/...`) or a read-only file system.
+    ReadOnlyVolume,
+    /// `cargo` build output (`target/debug`, `target/release`).
+    DevBuild,
+    Unknown,
+}
+
+/// A self-update failure: a classified kind plus a Korean, secret-free message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelfUpdateError {
+    pub kind: UpdateFailureKind,
+    pub message: String,
+}
+
+impl SelfUpdateError {
+    pub fn new(kind: UpdateFailureKind, message: impl Into<String>) -> Self {
+        Self { kind, message: message.into() }
+    }
+}
+
+impl std::fmt::Display for SelfUpdateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for SelfUpdateError {}
+
+/// The shape of the running install, as seen from `current_exe()`.
+/// `arch` is the release archive label (`x64` / `arm64`, same as `xtask`'s `arch_label`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SelfUpdateTarget {
+    /// macOS `TeamProxy.app` (the exe is inside `<app>/Contents/MacOS/`).
+    MacosAppBundle { app_bundle: PathBuf, arch: String },
+    /// macOS standalone CLI binary outside any `.app` (no release asset — guidance only, but the
+    /// atomic Unix replace still works when given a staged binary).
+    UnixCliBinary { bin_path: PathBuf, arch: String },
+    /// Windows unpacked ZIP folder holding `teamproxy-gui.exe` and/or `teamproxy.exe`.
+    WindowsDesktop { install_dir: PathBuf, has_gui: bool, has_cli: bool, arch: String },
+    /// Linux desktop tarball folder (`teamproxy` + `teamproxy-gui`).
+    LinuxDesktop { install_dir: PathBuf, arch: String },
+    /// Linux static (musl) CLI tarball: a lone `teamproxy`.
+    LinuxStaticCli { bin_path: PathBuf, arch: String },
+    Unsupported(UnsupportedInstallReason),
+}
+
+/// What [`apply_staged_self_update`] replaced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppliedSelfUpdate {
+    /// Final paths now holding the new version (the `.app` bundle, or each replaced binary).
+    pub replaced: Vec<PathBuf>,
+}
+
+/// Release archive architecture label of this build (`x64` / `arm64` / raw arch otherwise).
+pub fn current_release_arch() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        other => other,
+    }
+}
+
+/// The standalone-CLI target for this OS (`LinuxStaticCli` on Linux, `UnixCliBinary` on macOS,
+/// `WindowsDesktop { has_cli }` on Windows) — lets tests and callers build a CLI target without a `#[cfg]`.
+pub fn standalone_cli_target(bin_path: &Path, arch: &str) -> SelfUpdateTarget {
+    let _ = (bin_path, arch);
+    todo!("platform lane")
+}
+
+/// Classify the running executable ([`std::env::current_exe`]).
+pub fn inspect_self_update_target() -> SelfUpdateTarget {
+    todo!("platform lane")
+}
+
+/// Classify an arbitrary executable path (testable seam behind [`inspect_self_update_target`]).
+pub fn inspect_self_update_target_for(exe: &Path) -> SelfUpdateTarget {
+    let _ = exe;
+    todo!("platform lane")
+}
+
+/// Probe that every file the update replaces can be written (`Unwritable` otherwise).
+pub fn check_self_update_writable(target: &SelfUpdateTarget) -> std::result::Result<(), SelfUpdateError> {
+    let _ = target;
+    todo!("platform lane")
+}
+
+/// Atomically swap the running install for the extracted release in `staged_dir`
+/// (archive root: `TeamProxy.app/` for macOS, flat `teamproxy[-gui][.exe]` otherwise).
+/// On failure the original install is left byte-for-byte intact.
+pub fn apply_staged_self_update(
+    target: &SelfUpdateTarget,
+    staged_dir: &Path,
+) -> std::result::Result<AppliedSelfUpdate, SelfUpdateError> {
+    let _ = (target, staged_dir);
+    todo!("platform lane")
+}
+
+/// Start the (new) GUI as a detached process: `open -n <app>` on macOS, the new exe elsewhere.
+pub fn relaunch_self_app(target: &SelfUpdateTarget) -> Result<()> {
+    let _ = target;
+    todo!("platform lane")
+}
+
+/// Remove leftovers of earlier swaps next to the running exe (Windows `*.exe.old`); errors ignored.
+pub fn cleanup_old_update_files() {
+    todo!("platform lane")
+}
+
+/// macOS: extract a `.app.zip` with `ditto -x -k` (keeps code signature, symlinks, xattrs).
+/// The caller (core) has already validated every entry against zip-slip. Other OSes: error.
+pub fn extract_macos_app_zip(zip_path: &Path, dest_dir: &Path) -> std::result::Result<(), SelfUpdateError> {
+    let _ = (zip_path, dest_dir);
+    todo!("platform lane")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

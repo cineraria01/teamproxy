@@ -15,3 +15,4 @@ pub mod providers;
 pub mod sse;
 pub mod subscription;
 pub mod tls;
+pub mod updater;

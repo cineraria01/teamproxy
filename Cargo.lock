@@ -4276,6 +4276,7 @@ dependencies = [
  "brotli",
  "bytes",
  "chrono",
+ "ed25519-dalek",
  "flate2",
  "hex",
  "http",
@@ -4289,6 +4290,7 @@ dependencies = [
  "sha2",
  "subtle",
  "sysinfo",
+ "tar",
  "teamproxy-platform",
  "tempfile",
  "thiserror 2.0.21",
@@ -4297,6 +4299,7 @@ dependencies = [
  "url",
  "uuid",
  "webpki-roots",
+ "zip",
 ]
 
 [[package]]
@@ -5757,6 +5760,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tar",
+ "teamproxy-core",
  "teamproxy-platform",
  "zip",
 ]
