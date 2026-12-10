@@ -96,6 +96,23 @@ pub fn threshold_consistent_pct(util: f64, switch_threshold: f64) -> i64 {
     }
 }
 
+/// Why no account could be acquired, judged from the live state (not guessed from the answer):
+/// the proxy's dead end answers each cause differently instead of one `pool exhausted` 429.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcquireFailureReason {
+    /// Some account could serve the model but every such account is at `maxConcurrent`.
+    AllCapped,
+    /// Every servable account is held only by a short-lived block (`rate_limited_until`,
+    /// `capacity_cooldown`): the soonest one lifts in `retry_ms`.
+    ShortCooldown { retry_ms: i64 },
+    /// Every servable account is blocked by a quota window / quota block.
+    QuotaExhausted,
+    /// Every enabled account is parked in an auth error (`auth-revoked`, `refresh-failed`, ...).
+    AllAuthError,
+    /// No account is enabled.
+    NoEnabledAccounts,
+}
+
 /// How old (ms) a quota reading may get before it counts as stale, from the config's
 /// `quotaMaxAgeMs` (default 15 min): twice the max age, or 30 min when the max age is 0.
 /// The one rule the account manager and the GUI's offline cards both use.
@@ -897,6 +914,45 @@ impl AccountManager {
         count
     }
 
+    // ── v2.0.21 contract (group lead): signatures fixed, bodies owned by the account-manager lane ──
+
+    /// [`Self::usable_count`] for the group `model` maps to (Agy: `3p` vs `gemini`); other pools
+    /// and `None` behave like `usable_count`.
+    pub fn usable_count_for_model(&self, model: Option<&str>) -> usize {
+        let _ = model;
+        self.usable_count()
+    }
+
+    /// Why `acquire_account(exclude, .., model, ..)` just returned `None`.
+    pub fn acquire_failure_reason(
+        &self,
+        exclude: Option<&HashSet<u64>>,
+        model: Option<&str>,
+    ) -> AcquireFailureReason {
+        let _ = (exclude, model);
+        AcquireFailureReason::QuotaExhausted
+    }
+
+    /// True when the account's OAuth access token has expired (an expired credential must never
+    /// be dispatched after a failed pre-dispatch refresh).
+    pub fn credential_expired(&self, account_id: u64) -> bool {
+        let _ = account_id;
+        false
+    }
+
+    /// Agy accounts parked `auth-revoked` that still hold a refresh token (low-frequency
+    /// self-heal candidates for the warm-up controller).
+    pub fn auth_revoked_agy_accounts(&self) -> Vec<AcquiredAccount> {
+        Vec::new()
+    }
+
+    /// Lift an `auth-revoked` park after fresh evidence (refresh + quota call succeeded).
+    /// Returns whether the account was healed.
+    pub fn heal_auth_revoked(&self, account_id: u64) -> bool {
+        let _ = account_id;
+        false
+    }
+
     pub fn add_account(&self, cfg: &AccountConfig) -> u64 {
         let mut st = self.lock_state();
         let id = st.next_id;
@@ -1653,6 +1709,7 @@ impl AccountManager {
                 } else {
                     None
                 },
+                blocked_set_at: kept_block.and(old.blocked_set_at),
             }
         };
         let mut next = AgyGroups {
@@ -5087,6 +5144,7 @@ mod tests {
                 },
                 blocked_until: None,
                 blocked_reason: None,
+                blocked_set_at: None,
             },
             third_party: AgyGroupQuota {
                 five_hour: AgyWindow {
@@ -5099,6 +5157,7 @@ mod tests {
                 },
                 blocked_until: None,
                 blocked_reason: None,
+                blocked_set_at: None,
             },
         }
     }

@@ -3783,7 +3783,7 @@ async fn forward_request(
                 }
 
                 if pool == PoolKind::Agy {
-                    let cls = classify_agy_429(&body);
+                    let cls = classify_agy_429(&body, &headers);
                     let grp = agy_model_group(current_model.as_deref());
                     let near_limit = grp
                         .is_some_and(|g| shared.account_manager.agy_group_near_limit(acct.id, g));

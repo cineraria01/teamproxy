@@ -639,6 +639,10 @@ pub struct AgyGroupQuota {
     pub blocked_until: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blocked_reason: Option<String>,
+    /// When the current block was set (ms): a quota reading fetched at or after this instant
+    /// that shows real headroom lifts the block whatever its reason (B-2 self-heal).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocked_set_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -868,12 +872,16 @@ pub async fn fetch_agy_quota_summary(
 
 #[derive(Debug, Clone)]
 pub struct Agy429Classification {
+    /// `MODEL_CAPACITY*`: upstream model capacity, not this account's quota.
     pub capacity: bool,
+    /// A short-lived limit (`RATE_LIMIT_EXCEEDED`, `USER_RATE_LIMIT_EXCEEDED`,
+    /// `SERVER_OVERLOADED`, `CONCURRENT_REQUEST_LIMIT`, ...): short cooldown, never a quota block.
+    pub transient: bool,
     pub reason: Option<String>,
     pub retry_delay_ms: Option<i64>,
 }
 
-pub fn classify_agy_429(body: &[u8]) -> Agy429Classification {
+pub fn classify_agy_429(body: &[u8], _headers: &http::HeaderMap) -> Agy429Classification {
     let mut root: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     if let Value::Array(mut arr) = root {
         root = arr.drain(..).next().unwrap_or(Value::Null);
@@ -911,6 +919,7 @@ pub fn classify_agy_429(body: &[u8]) -> Agy429Classification {
         .is_some_and(|r| r.starts_with("MODEL_CAPACITY"));
     Agy429Classification {
         capacity,
+        transient: false,
         reason,
         retry_delay_ms,
     }
