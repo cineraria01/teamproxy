@@ -1214,11 +1214,15 @@ pub fn current_os_installer_kind() -> InstallerKind {
 
 /// Maximum bytes of one forwarded installer output line (longer lines are cut, never split).
 pub const INSTALLER_MAX_LINE_BYTES: usize = 4 * 1024;
-/// Maximum number of installer output lines forwarded to `on_line` (the rest is drained, counted
-/// in [`InstallerRunResult::truncated`]).
+/// Maximum number of installer output lines forwarded live to `on_line` (the rest is drained,
+/// flagged by [`InstallerRunResult::truncated`]; only its last [`INSTALLER_TAIL_LINES`] follow at
+/// the end).
 pub const INSTALLER_MAX_LINES: usize = 5_000;
-/// Maximum total bytes of installer output forwarded to `on_line`.
+/// Maximum total bytes of installer output forwarded live to `on_line`.
 pub const INSTALLER_MAX_TOTAL_BYTES: usize = 1024 * 1024;
+/// Once a total cap is hit, the last this-many dropped lines are still handed to `on_line` when
+/// the run ends (after one omission line) — the final lines usually carry the failure reason.
+pub const INSTALLER_TAIL_LINES: usize = 20;
 
 /// Knobs for [`run_installer_script_with`]. [`InstallerRunOptions::new`] gives the production
 /// defaults (private temp root, no extra env).
@@ -1247,16 +1251,20 @@ pub struct InstallerRunResult {
     pub success: bool,
     pub timed_out: bool,
     pub cancelled: bool,
-    /// Lines handed to `on_line`.
+    /// Lines handed to `on_line` (live lines, plus the omission line and tail when truncated).
     pub lines_emitted: usize,
-    /// Output beyond [`INSTALLER_MAX_LINES`] / [`INSTALLER_MAX_TOTAL_BYTES`] was dropped.
+    /// Output beyond [`INSTALLER_MAX_LINES`] / [`INSTALLER_MAX_TOTAL_BYTES`] was dropped (except
+    /// its last [`INSTALLER_TAIL_LINES`]).
     pub truncated: bool,
 }
 
 /// Run an official installer script non-interactively: write it into a fresh private scratch dir
-/// (removed on every exit path), run it with the OS interpreter in its own process group/tree
+/// (removed on every exit path), run it with the OS interpreter detached from any terminal
 /// (stdin null, `NO_COLOR=1`, `TERM=dumb`, `TEAMCLAUDE_*` removed, user bin dirs on `PATH`), merge
 /// stdout+stderr into `on_line` line by line, and kill the whole tree on `cancel` or `timeout`.
+/// Unix runs it as a new session (no controlling terminal, so a `/dev/tty` prompt fails at once
+/// instead of stopping the installer) and also sweeps the session's leftovers after a normal
+/// exit; Windows kills the tree (`taskkill /T`) on cancel/timeout only.
 /// The caller redacts secrets in `on_line`.
 pub fn run_installer_script(
     script_body: &str,
@@ -1330,8 +1338,8 @@ pub fn run_installer_script_with(
             Err(RecvTimeoutError::Disconnected) => readers_done = true,
         }
         if anyhow::Context::context(child.get().try_wait(), "failed to poll installer")?.is_some() {
-            // The leader is done; any leftover background process is swept with the group below
-            // (it may still hold the pipes open, so do not wait for EOF first).
+            // The leader is done. On Unix a leftover background process is swept with the
+            // group below; it may still hold the pipes open, so do not wait for EOF first.
             break;
         }
         if cancel.load(Ordering::SeqCst) {
@@ -1350,7 +1358,8 @@ pub fn run_installer_script_with(
 
     let status = child.finish();
     // Output already written to the pipes is still delivered; a process that escaped the tree
-    // (e.g. `setsid`) and keeps a pipe open cannot stall us past the drain deadline.
+    // (its own `setsid`/`setpgid`, or any Windows leftover) and keeps a pipe open cannot stall us
+    // past the drain deadline.
     let drain_deadline = Instant::now() + INSTALLER_DRAIN_DEADLINE;
     while !readers_done {
         let left = drain_deadline.saturating_duration_since(Instant::now());
@@ -1365,6 +1374,7 @@ pub fn run_installer_script_with(
     }
     drop(rx);
     drop(scratch);
+    sink.finish(&mut on_line);
 
     let exit_code = status.and_then(|s| s.code());
     let clean_exit = !cancelled && !timed_out;
@@ -1460,27 +1470,52 @@ fn spawn_installer_line_reader(
     });
 }
 
-/// Applies the per-line and total output caps before handing lines to `on_line`.
+/// Applies the per-line and total output caps before handing lines to `on_line`; past a total
+/// cap it only keeps the last [`INSTALLER_TAIL_LINES`] lines for [`InstallerLineSink::finish`].
 #[derive(Default)]
 struct InstallerLineSink {
     lines: usize,
     bytes: usize,
     truncated: bool,
+    /// Lines dropped after a total cap was hit (including those still in `tail`).
+    dropped: usize,
+    tail: std::collections::VecDeque<String>,
 }
 
 impl InstallerLineSink {
     fn push(&mut self, raw: &InstallerRawLine, on_line: &mut impl FnMut(&str)) {
-        if self.truncated {
-            return; // keep draining the pipes, but stop forwarding once a total cap is hit
-        }
         let line = installer_display_line(&raw.bytes, raw.cut);
-        if self.lines >= INSTALLER_MAX_LINES || self.bytes + line.len() > INSTALLER_MAX_TOTAL_BYTES {
+        if !self.truncated
+            && (self.lines >= INSTALLER_MAX_LINES
+                || self.bytes + line.len() > INSTALLER_MAX_TOTAL_BYTES)
+        {
             self.truncated = true;
+        }
+        if self.truncated {
+            // Keep draining the pipes; remember only the most recent lines.
+            self.dropped += 1;
+            if self.tail.len() == INSTALLER_TAIL_LINES {
+                self.tail.pop_front();
+            }
+            self.tail.push_back(line);
             return;
         }
         self.lines += 1;
         self.bytes += line.len();
         on_line(&line);
+    }
+
+    /// After the run: one omission line and the kept tail (the failure reason is usually last).
+    fn finish(&mut self, on_line: &mut impl FnMut(&str)) {
+        let omitted = self.dropped - self.tail.len();
+        if omitted > 0 {
+            self.lines += 1;
+            on_line(&format!("… 설치 로그 {omitted}줄 생략 …"));
+        }
+        for line in self.tail.drain(..) {
+            self.lines += 1;
+            on_line(&line);
+        }
     }
 }
 
@@ -3148,6 +3183,40 @@ read -r line || echo "stdin=eof"
         assert_no_scratch_left(&parent.0);
     }
 
+    /// A `/dev/tty` prompt (the real Codex installer asks one at the end) must not stop the run:
+    /// the interpreter leads its own session, so it has no controlling terminal at all — checked
+    /// by the session id, which holds even where the test runner itself has no terminal.
+    #[cfg(unix)]
+    #[test]
+    fn installer_runs_in_its_own_session_without_a_terminal() {
+        extern "C" {
+            fn getsid(pid: i32) -> i32;
+        }
+        let parent = scratch_parent("session");
+        let script = "echo \"$$\"\nif ( : </dev/tty ) 2>/dev/null; then echo tty=yes; else echo tty=no; fi\n";
+        let mut lines = Vec::new();
+        let mut session = None;
+        let res = run_installer_script_with(
+            script,
+            &opts(&parent.0, Duration::from_secs(30)),
+            Arc::new(AtomicBool::new(false)),
+            |l| {
+                if lines.is_empty() {
+                    let pid: i32 = l.parse().unwrap();
+                    // SAFETY: getsid(2) only takes and returns integers.
+                    session = Some((pid, unsafe { getsid(pid) }));
+                }
+                lines.push(l.to_string());
+            },
+        )
+        .unwrap();
+        assert!(res.success, "{res:?} {lines:?}");
+        let (pid, sid) = session.expect("interpreter pid printed");
+        assert_eq!(sid, pid, "the interpreter must lead a new session");
+        assert_eq!(lines[1], "tty=no");
+        assert_no_scratch_left(&parent.0);
+    }
+
     #[cfg(unix)]
     #[test]
     fn installer_long_line_is_cut_not_split() {
@@ -3172,13 +3241,39 @@ read -r line || echo "stdin=eof"
     #[test]
     fn installer_total_line_cap_truncates_but_drains() {
         let parent = scratch_parent("lines");
-        let extra = INSTALLER_MAX_LINES + 100;
-        let script = format!("i=0\nwhile [ $i -lt {extra} ]; do echo \"l$i\"; i=$((i+1)); done\necho bye >&2\n");
+        let total = INSTALLER_MAX_LINES + 100;
+        let script = format!(
+            "i=0\nwhile [ $i -lt {total} ]; do echo \"l$i\"; i=$((i+1)); done\necho 'fatal: reason'\n"
+        );
         let (res, lines) = run_collect(&script, &opts(&parent.0, Duration::from_secs(60)));
         assert!(res.success && res.truncated, "{res:?}");
-        assert_eq!(res.lines_emitted, INSTALLER_MAX_LINES);
-        assert_eq!(lines.len(), INSTALLER_MAX_LINES);
+        // Live lines, then one omission line, then the last INSTALLER_TAIL_LINES lines.
+        let dropped = total + 1 - INSTALLER_MAX_LINES;
+        let omitted = dropped - INSTALLER_TAIL_LINES;
+        assert_eq!(res.lines_emitted, INSTALLER_MAX_LINES + 1 + INSTALLER_TAIL_LINES);
+        assert_eq!(lines.len(), res.lines_emitted);
+        assert_eq!(lines[INSTALLER_MAX_LINES - 1], format!("l{}", INSTALLER_MAX_LINES - 1));
+        assert_eq!(lines[INSTALLER_MAX_LINES], format!("… 설치 로그 {omitted}줄 생략 …"));
+        assert_eq!(lines[INSTALLER_MAX_LINES + 1], format!("l{}", total - INSTALLER_TAIL_LINES + 1));
+        assert_eq!(lines.last().unwrap(), "fatal: reason", "the failure reason survives the cap");
         assert_no_scratch_left(&parent.0);
+    }
+
+    #[test]
+    fn installer_tail_without_omission_when_few_lines_were_dropped() {
+        let mut sink = InstallerLineSink {
+            lines: INSTALLER_MAX_LINES,
+            ..InstallerLineSink::default()
+        };
+        let mut out = Vec::new();
+        let mut on_line = |l: &str| out.push(l.to_string());
+        for text in ["a", "b"] {
+            sink.push(&InstallerRawLine { bytes: text.as_bytes().to_vec(), cut: false }, &mut on_line);
+        }
+        sink.finish(&mut on_line);
+        assert!(sink.truncated);
+        assert_eq!(out, vec!["a", "b"], "nothing omitted → no omission line");
+        assert_eq!(sink.lines, INSTALLER_MAX_LINES + 2);
     }
 
     #[cfg(unix)]
@@ -3188,8 +3283,10 @@ read -r line || echo "stdin=eof"
         let script = "line=$(printf '%4000s' '' | tr ' ' a)\ni=0\nwhile [ $i -lt 300 ]; do echo \"$line\"; i=$((i+1)); done\n";
         let (res, lines) = run_collect(script, &opts(&parent.0, Duration::from_secs(60)));
         assert!(res.success && res.truncated, "{res:?}");
-        assert_eq!(res.lines_emitted, INSTALLER_MAX_TOTAL_BYTES / 4000);
-        assert!(lines.iter().map(String::len).sum::<usize>() <= INSTALLER_MAX_TOTAL_BYTES);
+        let live = INSTALLER_MAX_TOTAL_BYTES / 4000;
+        assert_eq!(res.lines_emitted, live + 1 + INSTALLER_TAIL_LINES);
+        assert!(lines[..live].iter().map(String::len).sum::<usize>() <= INSTALLER_MAX_TOTAL_BYTES);
+        assert_eq!(lines[live], format!("… 설치 로그 {}줄 생략 …", 300 - live - INSTALLER_TAIL_LINES));
         assert_no_scratch_left(&parent.0);
     }
 

@@ -167,6 +167,10 @@ impl CliInstallProgress {
     }
 }
 
+/// How long an exit waits for cancelled installs to stop and clean up (the runner's SIGTERM →
+/// 2 s → SIGKILL, plus scratch-dir removal).
+pub const QUIT_INSTALL_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// Lines of install log a dashboard / modal preview shows.
 pub const CLI_LOG_PREVIEW_LINES: usize = 4;
 /// Lines of install log the Install tab's log viewer shows.
@@ -181,7 +185,8 @@ pub enum LoginPreflight {
     Recommended { can_skip: bool },
     /// The user chose "CLI 없이 계정만 먼저 등록하기" (a recommended CLI only).
     Skipped,
-    /// Login cannot start without the CLI (Agy without a custom OAuth client).
+    /// The browser / CLI login cannot start without the CLI (Agy without a custom OAuth client,
+    /// Codex); importing an existing login still works.
     Required,
     /// The CLI is being installed; `blocks_login` while a required CLI is still missing.
     Installing { blocks_login: bool },
@@ -228,7 +233,10 @@ pub fn login_preflight(
             _ => LoginPreflight::NotNeeded,
         };
     }
-    let required = vm.required_for_login && !(pool == PoolKind::Agy && agy_custom_oauth);
+    // The same rule the CLI `login` preflight uses (Agy without a custom OAuth client, Codex whose
+    // login is `codex login` itself); credential import never needs the binary.
+    let required =
+        teamproxy_core::cli_tools::oauth_login_blocked_without_cli(pool, agy_custom_oauth).is_some();
     if progress.is_running() {
         return LoginPreflight::Installing {
             blocks_login: required,
@@ -271,6 +279,8 @@ pub enum Message {
     WindowCloseRequested(window::Id),
     TrayEvent(TrayCommand),
     QuitApp,
+    /// Quit was requested while installs ran: their cancel grace is over, exit now.
+    ExitAfterInstallCancel,
     ToggleAlwaysOn(bool),
     AlwaysOnFinished(bool, Result<AlwaysOnOutcome, String>),
 
@@ -451,6 +461,8 @@ pub struct AppState {
     pub external_cli_seq: u64,
     /// Per pool: id of the status update shown; an older detection pass never overwrites it.
     pub external_cli_pool_seq: HashMap<PoolKind, u64>,
+    /// The app is exiting and waits for cancelled installs to clean up (no new install starts).
+    pub quitting: bool,
 }
 
 impl AppState {
@@ -515,6 +527,7 @@ impl AppState {
             cli_install_logs: HashMap::new(),
             external_cli_seq: 0,
             external_cli_pool_seq: HashMap::new(),
+            quitting: false,
         }
     }
 
@@ -681,6 +694,33 @@ impl AppState {
         self.release_modal_busy();
     }
 
+    /// Every way the app exits goes through here: cancel all running CLI installs first (the
+    /// installer runner stops the script — SIGTERM, then SIGKILL after 2 s — and removes its
+    /// scratch dir), so no installer is orphaned. With installs running the exit waits until they
+    /// all report back, at most [`QUIT_INSTALL_GRACE`]; otherwise it exits at once.
+    pub fn quit_app(&mut self) -> Task<Message> {
+        self.quitting = true;
+        for flag in self.cli_install_cancel.values() {
+            flag.store(true, Ordering::SeqCst);
+        }
+        if !self.any_cli_install_running() {
+            return iced::exit();
+        }
+        let hide = match self.window_id {
+            Some(id) => window::set_mode(id, window::Mode::Hidden),
+            None => Task::none(),
+        };
+        self.window_hidden = true;
+        Task::batch([
+            hide,
+            // The timer is created inside the future, on the runtime that polls it.
+            Task::perform(
+                async { tokio::time::sleep(QUIT_INSTALL_GRACE).await },
+                |_| Message::ExitAfterInstallCancel,
+            ),
+        ])
+    }
+
     fn next_external_cli_seq(&mut self) -> u64 {
         self.external_cli_seq = self.external_cli_seq.saturating_add(1);
         self.external_cli_seq
@@ -707,6 +747,11 @@ impl AppState {
             let shown = self.external_cli_pool_seq.get(&vm.pool).copied().unwrap_or(0);
             if seq > shown {
                 self.external_cli_pool_seq.insert(vm.pool, seq);
+                // Installed now (e.g. by hand after a failed one-click install): an old failure or
+                // "설치 완료" badge no longer describes it.
+                if vm.installed && !self.cli_progress(vm.pool).is_running() {
+                    self.cli_install.remove(&vm.pool);
+                }
                 self.external_clis.insert(vm.pool, vm);
             }
         }
@@ -737,7 +782,8 @@ impl AppState {
     /// Start a one-click install of `pool`'s CLI. Gateway (no CLI) and a pool whose install is
     /// already running are ignored, so a double click never starts two installers.
     fn start_cli_install(&mut self, pool: PoolKind) -> Task<Message> {
-        if teamproxy_core::cli_tools::external_cli_for_pool(pool).is_none()
+        if self.quitting
+            || teamproxy_core::cli_tools::external_cli_for_pool(pool).is_none()
             || self.cli_progress(pool).is_running()
         {
             return Task::none();
@@ -796,7 +842,11 @@ impl AppState {
                 let seq = self.next_external_cli_seq();
                 self.external_cli_pool_seq.insert(pool, seq);
                 let status = r.status;
-                let logs: Vec<String> = r.logs.iter().map(|l| redact_log_line(l)).collect();
+                // Same cap as the live buffer (the core keeps more lines than the GUI shows).
+                let logs: Vec<String> = backend::log_tail(&r.logs, backend::CLI_INSTALL_LOG_CAP)
+                    .iter()
+                    .map(|l| redact_log_line(l))
+                    .collect();
                 if r.ok {
                     let version = status.version.clone();
                     let mut msg = match version {
@@ -1053,7 +1103,7 @@ impl AppState {
                     self.window_hidden = true;
                     window::set_mode(id, window::Mode::Hidden)
                 } else {
-                    iced::exit()
+                    self.quit_app()
                 }
             }
             Message::TrayEvent(cmd) => match cmd {
@@ -1081,9 +1131,10 @@ impl AppState {
                     };
                     Task::batch([win_task, fast_task, full_task])
                 }
-                TrayCommand::QuitApp => iced::exit(),
+                TrayCommand::QuitApp => self.quit_app(),
             },
-            Message::QuitApp => iced::exit(),
+            Message::QuitApp => self.quit_app(),
+            Message::ExitAfterInstallCancel => iced::exit(),
             Message::ToggleAlwaysOn(enable) => {
                 self.busy_action = Some(if enable {
                     "항상 켜두기 설정 및 활성 풀 시작 중...".to_string()
@@ -1750,7 +1801,12 @@ impl AppState {
             }
             Message::CliInstallFinished(pool, res) => {
                 self.apply_cli_install_finished(pool, res);
-                Task::none()
+                // An exit waiting for cancelled installs goes as soon as the last one is done.
+                if self.quitting && !self.any_cli_install_running() {
+                    iced::exit()
+                } else {
+                    Task::none()
+                }
             }
             Message::SetCliPreflightSkipped(skipped) => {
                 if let Some(ref mut modal) = self.add_modal {
@@ -2999,7 +3055,7 @@ mod tests {
 
     #[test]
     fn recommended_cli_preflight_allows_login_and_can_be_skipped() {
-        for pool in [PoolKind::Anthropic, PoolKind::Codex, PoolKind::Grok, PoolKind::Cursor] {
+        for pool in [PoolKind::Anthropic, PoolKind::Grok, PoolKind::Cursor] {
             let mut st = state_with_modal(pool, false);
             let pf = st.modal_login_preflight().unwrap();
             assert_eq!(pf, LoginPreflight::Recommended { can_skip: true }, "{pool:?}");
@@ -3027,6 +3083,96 @@ mod tests {
             login_preflight(PoolKind::Gateway, None, &CliInstallProgress::Idle, false, false),
             LoginPreflight::NotNeeded
         );
+    }
+
+    #[test]
+    fn codex_browser_login_stays_blocked_without_its_cli_even_when_skipped() {
+        let mut st = state_with_modal(PoolKind::Codex, false);
+        assert_eq!(st.modal_login_preflight(), Some(LoginPreflight::Required));
+        // "건너뛰기" cannot turn the `codex login` browser flow on.
+        let _ = st.update(Message::SetCliPreflightSkipped(true));
+        assert_eq!(st.modal_login_preflight(), Some(LoginPreflight::Required));
+        assert!(!st.modal_login_preflight().unwrap().login_allowed());
+        let _ = st.update(Message::StartBrowserLogin);
+        assert_eq!(st.add_modal.as_ref().unwrap().flow, LoginFlowState::Idle);
+        // Importing an existing login does not need the binary: that tab stays usable.
+        let _ = st.update(Message::SetAddAccountTab(AddAccountTab::Import));
+        assert_eq!(st.add_modal.as_ref().unwrap().tab, AddAccountTab::Import);
+
+        let _ = st.update(Message::StartCliInstall(PoolKind::Codex));
+        assert_eq!(
+            st.modal_login_preflight(),
+            Some(LoginPreflight::Installing { blocks_login: true })
+        );
+        let _ = st.update(Message::CliInstallFinished(PoolKind::Codex, Ok(cli_result(PoolKind::Codex, true, None))));
+        assert!(st.modal_login_preflight().unwrap().login_allowed());
+        assert!(matches!(
+            st.modal_login_preflight(),
+            Some(LoginPreflight::JustInstalled { .. })
+        ));
+    }
+
+    #[test]
+    fn every_exit_path_cancels_running_installs_first() {
+        // Menu / tray quit with two installs running.
+        let mut st = AppState::initial();
+        let _ = st.update(Message::StartCliInstall(PoolKind::Grok));
+        let _ = st.update(Message::StartCliInstall(PoolKind::Cursor));
+        let flags: Vec<_> = st.cli_install_cancel.values().cloned().collect();
+        assert_eq!(flags.len(), 2);
+        let _ = st.update(Message::QuitApp);
+        assert!(st.quitting);
+        assert!(flags.iter().all(|f| f.load(Ordering::SeqCst)));
+        // No new installer starts while the app is going away.
+        let _ = st.update(Message::StartCliInstall(PoolKind::Anthropic));
+        assert!(!st.cli_install.contains_key(&PoolKind::Anthropic));
+
+        let mut st = AppState::initial();
+        let _ = st.update(Message::StartCliInstall(PoolKind::Agy));
+        let flag = st.cli_install_cancel[&PoolKind::Agy].clone();
+        let _ = st.update(Message::TrayEvent(TrayCommand::QuitApp));
+        assert!(st.quitting && flag.load(Ordering::SeqCst));
+
+        // Closing the window without a tray icon exits too.
+        let mut st = AppState::initial();
+        assert!(st.tray.is_none());
+        let _ = st.update(Message::StartCliInstall(PoolKind::Codex));
+        let flag = st.cli_install_cancel[&PoolKind::Codex].clone();
+        let _ = st.update(Message::WindowCloseRequested(window::Id::unique()));
+        assert!(st.quitting && flag.load(Ordering::SeqCst));
+        // The cancelled install reports back; nothing is left running.
+        let mut cancelled = cli_result(PoolKind::Codex, false, None);
+        cancelled.cancelled = true;
+        let _ = st.update(Message::CliInstallFinished(PoolKind::Codex, Ok(cancelled)));
+        assert!(!st.any_cli_install_running());
+    }
+
+    #[test]
+    fn a_refresh_that_finds_the_cli_clears_old_results_and_failure_logs_are_capped() {
+        let mut st = AppState::initial();
+        let _ = st.update(Message::StartCliInstall(PoolKind::Grok));
+        let mut failed = cli_result(PoolKind::Grok, false, Some("exit 1"));
+        failed.logs = (0..400).map(|i| format!("line {i}")).collect();
+        let _ = st.update(Message::CliInstallFinished(PoolKind::Grok, Ok(failed)));
+        match st.cli_progress(PoolKind::Grok) {
+            CliInstallProgress::Failed { logs, .. } => {
+                assert_eq!(logs.len(), backend::CLI_INSTALL_LOG_CAP);
+                assert_eq!(logs.last().map(String::as_str), Some("line 399"));
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+        // Installed by hand, then "상태 새로고침".
+        let _ = st.update(Message::RefreshExternalClis);
+        let seq = st.external_cli_seq;
+        let _ = st.update(Message::ExternalClisLoaded(
+            seq,
+            Box::new(ExternalCliScan {
+                clis: vec![cli_vm(PoolKind::Grok, true), cli_vm(PoolKind::Cursor, false)],
+                agy_custom_oauth: false,
+            }),
+        ));
+        assert_eq!(st.cli_progress(PoolKind::Grok), &CliInstallProgress::Idle);
+        assert!(st.external_clis[&PoolKind::Grok].installed);
     }
 
     #[test]

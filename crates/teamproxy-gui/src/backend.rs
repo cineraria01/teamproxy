@@ -1780,13 +1780,6 @@ pub struct ExternalCliScan {
     pub agy_custom_oauth: bool,
 }
 
-/// Whether a config carries a complete custom Agy OAuth client (both values non-blank) — the
-/// same rule [`resolve_agy_oauth_client`] uses before falling back to the binary scan.
-pub fn agy_config_has_custom_oauth(cfg: &TeamProxyConfig) -> bool {
-    let set = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.trim().is_empty());
-    set(&cfg.agy_oauth_client_id) && set(&cfg.agy_oauth_client_secret)
-}
-
 fn collect_external_clis() -> ExternalCliScan {
     let clis = cli_tools::detect_all_external_clis(true)
         .iter()
@@ -1795,7 +1788,7 @@ fn collect_external_clis() -> ExternalCliScan {
     let agy_custom_oauth = load_config(&get_config_path(Some(PoolKind::Agy)))
         .ok()
         .flatten()
-        .is_some_and(|cfg| agy_config_has_custom_oauth(&cfg));
+        .is_some_and(|cfg| cli_tools::agy_config_has_custom_oauth(&cfg));
     ExternalCliScan {
         clis,
         agy_custom_oauth,
@@ -6054,7 +6047,7 @@ mod tests {
     }
 
     #[test]
-    fn external_cli_status_rows_map_to_their_pool_and_agy_custom_oauth_needs_both_values() {
+    fn external_cli_status_rows_map_to_their_pool() {
         let row = ExternalCliStatus {
             pool: "cursor",
             id: "cursor-agent",
@@ -6076,13 +6069,5 @@ mod tests {
         assert!(!vm.path_in_env);
         let unknown = ExternalCliStatus { id: "nope", ..row };
         assert!(ExternalCliStatusVm::from_status(&unknown).is_none());
-
-        let mut cfg = TeamProxyConfig::default();
-        assert!(!agy_config_has_custom_oauth(&cfg));
-        cfg.agy_oauth_client_id = Some("id.apps.googleusercontent.com".to_string());
-        cfg.agy_oauth_client_secret = Some("  ".to_string());
-        assert!(!agy_config_has_custom_oauth(&cfg), "a blank secret falls back to the binary scan");
-        cfg.agy_oauth_client_secret = Some("secret".to_string());
-        assert!(agy_config_has_custom_oauth(&cfg));
     }
 }

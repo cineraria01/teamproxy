@@ -304,10 +304,11 @@ fn external_cli_row<'a>(
             .on_press(Message::StartCliInstall(spec.pool))
             .into()
     } else {
+        // Not detected yet: an install might clobber a CLI that is already there.
         button(text("원클릭 설치").size(12))
             .padding([6, 12])
             .style(theme::btn_primary(mode))
-            .on_press(Message::StartCliInstall(spec.pool))
+            .on_press_maybe(vm.is_some().then_some(Message::StartCliInstall(spec.pool)))
             .into()
     };
 

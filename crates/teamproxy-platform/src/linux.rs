@@ -759,9 +759,14 @@ pub(crate) fn write_installer_script(dir: &Path, body: &str) -> Result<PathBuf> 
 }
 
 /// `bash` (looked up on the child's `PATH`, then `/bin/bash`), else `/bin/sh`, running `script`
-/// as the leader of a new process group so the whole tree can be signalled at once.
+/// as the leader of a new session: no controlling terminal, so an installer prompt that opens
+/// `/dev/tty` fails at once (ENXIO) instead of stopping the run with `SIGTTIN`; and its process
+/// group id equals its pid, so the whole tree can be signalled at once.
 pub(crate) fn installer_command(script: &Path, child_path: Option<&std::ffi::OsStr>) -> Command {
     use std::os::unix::process::CommandExt;
+    extern "C" {
+        fn setsid() -> i32;
+    }
     let interpreter = child_path
         .and_then(|p| resolve_binary_in_path_var("bash", p))
         .or_else(|| {
@@ -770,7 +775,17 @@ pub(crate) fn installer_command(script: &Path, child_path: Option<&std::ffi::OsS
         })
         .unwrap_or_else(|| PathBuf::from("/bin/sh"));
     let mut cmd = Command::new(interpreter);
-    cmd.arg(script).process_group(0);
+    cmd.arg(script);
+    // SAFETY: the hook runs in the forked child before exec and only calls setsid(2), which is
+    // async-signal-safe, then reads errno on failure.
+    unsafe {
+        cmd.pre_exec(|| {
+            if setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
     cmd
 }
 

@@ -29,7 +29,6 @@ pub const DEFAULT_MODEL_WEEKLY_PROBE_MODEL: &str = "claude-fable-5-1";
 
 const TOKEN_REFRESH_TIMEOUT_MS: u64 = 30_000;
 
-/// Model-scoped weekly window label (`7d_oi` for Fable/Mythos tier models).
 /// The Claude Code `claude` binary: `TEAMCLAUDE_CLAUDE_BIN` → platform default install dirs
 /// (`~/.local/bin`, …) → `PATH` → bare `claude` (the shared rule in
 /// [`crate::cli_tools::resolve_external_cli_bin`]).
@@ -37,6 +36,7 @@ pub fn resolve_claude_bin() -> std::path::PathBuf {
     crate::cli_tools::resolve_pool_cli_bin(crate::config::PoolKind::Anthropic)
 }
 
+/// Model-scoped weekly window label (`7d_oi` for Fable/Mythos tier models).
 pub fn model_quota_label(model: Option<&str>) -> Option<&'static str> {
     let m = model?;
     static RE: OnceLock<Regex> = OnceLock::new();

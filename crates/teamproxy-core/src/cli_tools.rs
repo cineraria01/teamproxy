@@ -186,6 +186,32 @@ pub fn external_cli_for_pool(pool: PoolKind) -> Option<&'static ExternalCliSpec>
     ALL_EXTERNAL_CLIS.iter().find(|s| s.pool == pool)
 }
 
+/// The config names its own Antigravity OAuth client (`agyOAuthClientId` + `agyOAuthClientSecret`,
+/// both non-blank), so an `agy` login does not need the binary to read one out of.
+pub fn agy_config_has_custom_oauth(cfg: &crate::config::TeamProxyConfig) -> bool {
+    let set = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.trim().is_empty());
+    set(&cfg.agy_oauth_client_id) && set(&cfg.agy_oauth_client_secret)
+}
+
+/// Why a pool's interactive login (browser OAuth / device code / delegated CLI login) cannot start
+/// while its external CLI is missing — `None` when it can. The one rule the CLI `login` preflight
+/// and the GUI login modal share; credential import never needs the binary.
+/// - Agy: the OAuth client is read out of the `agy` binary unless the config names one.
+/// - Codex: teamproxy's Codex login is `codex login` itself.
+pub fn oauth_login_blocked_without_cli(pool: PoolKind, agy_custom_oauth: bool) -> Option<String> {
+    match pool {
+        PoolKind::Agy if !agy_custom_oauth => Some(format!(
+            "{} 로그인은 이 CLI에서 OAuth 클라이언트를 읽어 오므로 먼저 설치해야 합니다 (직접 지정하려면 설정에 agyOAuthClientId·agyOAuthClientSecret).",
+            pool.display_title()
+        )),
+        PoolKind::Codex => Some(format!(
+            "{} 로그인은 'codex login'으로 진행하므로 먼저 설치해야 합니다 (기존 로그인 가져오기는 설치 없이 됩니다).",
+            pool.display_title()
+        )),
+        _ => None,
+    }
+}
+
 /// Where a detected binary came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -306,9 +332,9 @@ pub fn active_env_override(spec: &ExternalCliSpec) -> Option<&'static str> {
 /// [`detect_external_cli_in`] (what to show) use:
 /// 1. `env_override`, then each legacy override — a non-blank value wins even when the file is
 ///    missing (the launch then fails loudly on the path the user set, as before);
-/// 2. the first existing platform default install candidate (found before `PATH` is refreshed);
-/// 3. `PATH`, each of `binary_names` in order;
-/// 4. the bare canonical name (`binary_names[0]`).
+/// 2. for each of `binary_names` in order: the first existing platform default install candidate
+///    of that name (found before `PATH` is refreshed), then that name on `PATH`;
+/// 3. the bare canonical name (`binary_names[0]`).
 fn locate_external_cli(spec: &ExternalCliSpec, ctx: &DetectContext) -> LocatedCli {
     if let Some((_, value)) = env_override_in(spec, ctx) {
         let path = PathBuf::from(value);
@@ -323,10 +349,22 @@ fn locate_external_cli(spec: &ExternalCliSpec, ctx: &DetectContext) -> LocatedCl
             &defaults
         }
     };
-    if let Some(found) = candidates.iter().find(|c| c.is_file()) {
-        return LocatedCli { path: found.clone(), source: CliDetectSource::DefaultLocation, exists: true };
-    }
-    for name in spec.binary_names {
+    // Each binary name is looked up everywhere (its default candidates, then `PATH`) before the
+    // next one, so a generic later name (Cursor's `agent`) never beats a real `cursor-agent` on
+    // `PATH`. A candidate belongs to the name its file stem matches (case-insensitive, `.exe`/
+    // `.cmd` ignored); one matching no name belongs to the canonical first name, so single-name
+    // pools keep "all candidates → PATH".
+    let name_index = |cand: &Path| -> usize {
+        let stem = cand.file_stem().map(|s| s.to_string_lossy());
+        spec.binary_names
+            .iter()
+            .position(|n| stem.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(n)))
+            .unwrap_or(0)
+    };
+    for (index, name) in spec.binary_names.iter().enumerate() {
+        if let Some(found) = candidates.iter().find(|c| name_index(c) == index && c.is_file()) {
+            return LocatedCli { path: found.clone(), source: CliDetectSource::DefaultLocation, exists: true };
+        }
         let found = match &ctx.path_var {
             Some(path_var) => teamproxy_platform::resolve_binary_in_path_var(name, path_var),
             None => teamproxy_platform::resolve_binary_in_path(name),
@@ -831,27 +869,43 @@ pub async fn install_external_cli_with(
             (url.clone(), allowed_hosts.clone(), *allow_loopback_http)
         }
     };
-    let script = download_installer_script_inner(&url, &hosts, allow_loopback).await?;
+    // A cancel during the download (up to connect + total timeout) ends the install at once, and
+    // one that lands after the download but before the spawn never starts the installer: both
+    // give the same `cancelled` outcome as a cancel while the script runs.
+    let script = tokio::select! {
+        biased;
+        _ = wait_for_cancel(&cancel) => None,
+        downloaded = download_installer_script_inner(&url, &hosts, allow_loopback) => Some(downloaded?),
+    };
 
-    let mut run_opts = opts.run.clone();
-    run_opts.timeout = opts.timeout;
-    let mut on_line = on_line;
-    let (run, logs) = tokio::task::spawn_blocking(move || {
-        // Keep the most recent lines: the tail is what explains a failure.
-        let mut logs: std::collections::VecDeque<String> = std::collections::VecDeque::new();
-        let run = teamproxy_platform::run_installer_script_with(&script, &run_opts, cancel, |line| {
-            let redacted = crate::config::redact_log_line(line);
-            if logs.len() == MAX_OUTCOME_LOG_LINES {
-                logs.pop_front();
-            }
-            logs.push_back(redacted.clone());
-            on_line(&redacted);
-        });
-        (run, Vec::from(logs))
-    })
-    .await
-    .map_err(|e| redacted_err(format!("설치 작업이 비정상 종료되었습니다: {e}")))?;
-    let run = run.map_err(|e| redacted_err(format!("설치 스크립트를 실행하지 못했습니다: {e:#}")))?;
+    let (run, logs) = match script {
+        None => (cancelled_before_spawn(), Vec::new()),
+        Some(script) => {
+            let mut run_opts = opts.run.clone();
+            run_opts.timeout = opts.timeout;
+            let mut on_line = on_line;
+            let (run, logs) = tokio::task::spawn_blocking(move || {
+                if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                    return (Ok(cancelled_before_spawn()), Vec::new());
+                }
+                // Keep the most recent lines: the tail is what explains a failure.
+                let mut logs: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+                let run = teamproxy_platform::run_installer_script_with(&script, &run_opts, cancel, |line| {
+                    let redacted = crate::config::redact_log_line(line);
+                    if logs.len() == MAX_OUTCOME_LOG_LINES {
+                        logs.pop_front();
+                    }
+                    logs.push_back(redacted.clone());
+                    on_line(&redacted);
+                });
+                (run, Vec::from(logs))
+            })
+            .await
+            .map_err(|e| redacted_err(format!("설치 작업이 비정상 종료되었습니다: {e}")))?;
+            let run = run.map_err(|e| redacted_err(format!("설치 스크립트를 실행하지 못했습니다: {e:#}")))?;
+            (run, logs)
+        }
+    };
 
     let detect_ctx = opts.detect.clone();
     let status = tokio::task::spawn_blocking(move || detect_external_cli_in(spec, &detect_ctx, true))
@@ -895,6 +949,29 @@ pub async fn install_external_cli_with(
         path_hint,
         error,
     })
+}
+
+/// How often a pending download checks the cancel flag.
+const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Resolves once `cancel` is set (polled every [`CANCEL_POLL_INTERVAL`]).
+async fn wait_for_cancel(cancel: &AtomicBool) {
+    while !cancel.load(std::sync::atomic::Ordering::SeqCst) {
+        tokio::time::sleep(CANCEL_POLL_INTERVAL).await;
+    }
+}
+
+/// The run result of an install cancelled before the installer was spawned (same shape as a
+/// cancel while it runs: no exit code, not successful).
+fn cancelled_before_spawn() -> teamproxy_platform::InstallerRunResult {
+    teamproxy_platform::InstallerRunResult {
+        exit_code: None,
+        success: false,
+        timed_out: false,
+        cancelled: true,
+        lines_emitted: 0,
+        truncated: false,
+    }
 }
 
 /// "새 터미널에서 바로 쓰려면 <dir>가 PATH에 포함되어야 합니다" when `bin`'s dir is not on `path_var`.
@@ -1701,5 +1778,117 @@ exit 0
             assert!(std::time::Instant::now() < deadline, "orphan sleep {pid} still alive");
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    /// An installer that only leaves a marker file — its presence means the installer ran.
+    const MARKER_INSTALLER: &str = "#!/bin/sh\ntouch \"$HOME/installer-ran\"\necho ran\n";
+
+    fn assert_cancelled_before_spawn(outcome: &CliInstallOutcome, tmp: &Path) {
+        assert!(outcome.cancelled);
+        assert!(!outcome.ok);
+        assert!(!outcome.timed_out);
+        assert_eq!(outcome.exit_code, None);
+        assert!(outcome.logs.is_empty(), "{:?}", outcome.logs);
+        assert_eq!(outcome.error.as_deref(), Some("설치가 취소되었습니다"));
+        assert!(!outcome.status.installed);
+        assert!(!tmp.join("home").join("installer-ran").exists(), "the installer must never run");
+        assert!(scratch_is_empty(tmp), "no scratch dir is created");
+    }
+
+    #[tokio::test]
+    async fn an_install_cancelled_up_front_never_downloads_or_spawns() {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = mock_server(|_, _| http_ok(MARKER_INSTALLER.as_bytes())).await;
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = lines.clone();
+        let outcome = install_external_cli_with(
+            PoolKind::Anthropic,
+            e2e_options(&server.url("/install.sh"), tmp.path()),
+            Arc::new(AtomicBool::new(true)),
+            move |line| sink.lock().unwrap().push(line.to_string()),
+        )
+        .await
+        .unwrap();
+        assert_cancelled_before_spawn(&outcome, tmp.path());
+        assert!(lines.lock().unwrap().is_empty());
+        assert!(server.hits.lock().unwrap().is_empty(), "no download request is sent");
+    }
+
+    #[tokio::test]
+    async fn cancelling_during_a_stalled_download_returns_promptly_without_spawning() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Accepts the request, then holds the response far beyond the test's patience.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requested = Arc::new(AtomicBool::new(false));
+        let seen = requested.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    seen.store(true, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    let _ = sock.write_all(&http_ok(MARKER_INSTALLER.as_bytes())).await;
+                });
+            }
+        });
+        let cancel = Arc::new(AtomicBool::new(false));
+        let trigger = cancel.clone();
+        let trigger_seen = requested.clone();
+        tokio::spawn(async move {
+            while !trigger_seen.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            trigger.store(true, Ordering::SeqCst);
+        });
+        let started = std::time::Instant::now();
+        let outcome = install_external_cli_with(
+            PoolKind::Anthropic,
+            e2e_options(&format!("http://{addr}/install.sh"), tmp.path()),
+            cancel,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        server.abort();
+        assert!(requested.load(Ordering::SeqCst), "the download had started");
+        assert!(started.elapsed() < Duration::from_secs(5), "cancel returns promptly: {:?}", started.elapsed());
+        assert_cancelled_before_spawn(&outcome, tmp.path());
+    }
+
+    #[test]
+    fn cursor_agent_on_path_beats_a_generic_agent_candidate() {
+        if !posix() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let s = spec(PoolKind::Cursor);
+        let local_bin = dir.path().join("home").join(".local").join("bin");
+        let generic = local_bin.join("agent");
+        write_exec(&generic, "#!/bin/sh\necho generic\n");
+        let path_dir = dir.path().join("usr-local-bin");
+        write_exec(&path_dir.join("cursor-agent"), "#!/bin/sh\necho real\n");
+        let c = ctx(&[], vec![local_bin.join("cursor-agent"), generic.clone()], Some(&path_dir));
+        let st = detect_external_cli_in(s, &c, false);
+        assert_eq!(st.source, CliDetectSource::Path);
+        assert_eq!(st.bin_path, Some(path_dir.join("cursor-agent")));
+        assert_eq!(locate_external_cli(s, &c).path, path_dir.join("cursor-agent"));
+        // With no `cursor-agent` anywhere, the generic `agent` candidate still counts.
+        let only_generic = ctx(&[], vec![local_bin.join("cursor-agent"), generic.clone()], None);
+        let st = detect_external_cli_in(s, &only_generic, false);
+        assert_eq!((st.source, st.bin_path), (CliDetectSource::DefaultLocation, Some(generic)));
+    }
+
+    #[test]
+    fn a_candidate_matching_no_binary_name_belongs_to_the_canonical_name() {
+        let dir = tempfile::tempdir().unwrap();
+        // e.g. a vendored `codex-x86_64-pc-windows-msvc.exe`: still checked before `PATH`.
+        let odd = dir.path().join("vendor").join("codex-x86_64.exe");
+        touch(&odd);
+        let st = detect_external_cli_in(spec(PoolKind::Codex), &ctx(&[], vec![odd.clone()], None), false);
+        assert_eq!((st.source, st.bin_path), (CliDetectSource::DefaultLocation, Some(odd)));
     }
 }

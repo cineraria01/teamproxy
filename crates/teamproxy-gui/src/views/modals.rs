@@ -7,7 +7,7 @@ use crate::state::{
 };
 use crate::theme::{self, AppThemeMode};
 use crate::views::install::cli_install_controls;
-use teamproxy_core::cli_tools::external_cli_for_pool;
+use teamproxy_core::cli_tools::{external_cli_for_pool, oauth_login_blocked_without_cli};
 use iced::widget::{button, checkbox, column, container, opaque, row, rule, space, text, text_input};
 use iced::{Alignment, Element, Length};
 use teamproxy_core::config::PoolKind;
@@ -270,29 +270,27 @@ fn cli_preflight_card<'a>(
         LoginPreflight::Recommended { .. }
         | LoginPreflight::Required
         | LoginPreflight::Installing { .. } => {
-            let (title, body) = if required {
-                (
+            // The reason comes from the one rule the CLI `login` preflight shares.
+            let blocked_reason =
+                oauth_login_blocked_without_cli(modal.pool, state.agy_custom_oauth);
+            let (title, body) = match blocked_reason.filter(|_| required) {
+                Some(reason) => (
                     format!("{}가 먼저 필요합니다", spec.display_name),
-                    "이 풀의 로그인은 CLI에서 OAuth 클라이언트를 읽어 오므로 설치 전에는 로그인을 시작할 수 없습니다. 설치가 끝나면 로그인 버튼이 바로 켜집니다.",
-                )
-            } else {
-                (
+                    format!(
+                        "{reason} 설치가 끝나면 로그인 버튼이 바로 켜집니다. ② 기존 CLI 가져오기는 지금도 쓸 수 있습니다."
+                    ),
+                ),
+                None => (
                     format!("{}가 아직 설치되어 있지 않습니다", spec.display_name),
-                    "로그인 후 터미널에서 바로 실행하려면 CLI를 먼저 설치하는 것을 권장합니다.",
-                )
+                    "로그인 후 터미널에서 바로 실행하려면 CLI를 먼저 설치하는 것을 권장합니다."
+                        .to_string(),
+                ),
             };
             let mut col = column![
                 text(title).size(14).color(p.text),
                 text(body).size(12).color(p.text_muted),
             ]
             .spacing(8);
-            if modal.pool == PoolKind::Codex {
-                col = col.push(
-                    text("① 브라우저 로그인은 Codex CLI(codex login)로 진행되므로 설치 전에는 실패합니다. CLI 없이 등록하려면 ② 기존 CLI 가져오기를 쓰세요.")
-                        .size(12)
-                        .color(p.warning),
-                );
-            }
             col = col.push(cli_install_controls(mode, spec, progress, "CLI 먼저 원클릭 설치"));
             if !required {
                 col = col.push(
@@ -338,9 +336,13 @@ fn browser_login_tab<'a>(
     match &modal.flow {
         LoginFlowState::Idle => {
             col = col.push(
-                text("버튼을 누르면 기본 브라우저가 자동으로 열리고, 로그인 완료 시 설정 저장 및 실행 중 서버에 즉시 반영됩니다.")
-                    .size(12)
-                    .color(p.text_muted),
+                text(if login_allowed {
+                    "버튼을 누르면 기본 브라우저가 자동으로 열리고, 로그인 완료 시 설정 저장 및 실행 중 서버에 즉시 반영됩니다."
+                } else {
+                    "이 로그인은 CLI가 필요합니다. 위에서 CLI를 먼저 설치하면 버튼이 켜집니다 (② 기존 CLI 가져오기는 지금도 됩니다)."
+                })
+                .size(12)
+                .color(if login_allowed { p.text_muted } else { p.warning }),
             );
             col = col.push(
                 row![

@@ -1566,23 +1566,11 @@ pub enum LoginPreflight {
 /// Whether this CLI's own login flow for `pool` cannot run without the binary, and why:
 /// Antigravity reads its OAuth client out of the `agy` binary unless the config names one,
 /// and the Codex login here is `codex login` itself.
-fn login_needs_binary(pool: PoolKind, spec: &ExternalCliSpec, cfg: &TeamProxyConfig) -> Option<String> {
-    if spec.required_for_login() {
-        let configured = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.trim().is_empty());
-        let own_client = pool == PoolKind::Agy
-            && configured(&cfg.agy_oauth_client_id)
-            && configured(&cfg.agy_oauth_client_secret);
-        if !own_client {
-            return Some(format!(
-                "{} 로그인은 이 CLI에서 OAuth 클라이언트를 읽어 오므로 먼저 설치해야 합니다 (직접 지정하려면 설정에 agyOAuthClientId·agyOAuthClientSecret).",
-                pool.display_title()
-            ));
-        }
-    }
-    if pool == PoolKind::Codex {
-        return Some(format!("{} 로그인은 'codex login'으로 진행하므로 먼저 설치해야 합니다.", pool.display_title()));
-    }
-    None
+fn login_needs_binary(pool: PoolKind, cfg: &TeamProxyConfig) -> Option<String> {
+    teamproxy_core::cli_tools::oauth_login_blocked_without_cli(
+        pool,
+        teamproxy_core::cli_tools::agy_config_has_custom_oauth(cfg),
+    )
 }
 
 /// The [`LoginPreflight`] for `pool` given whether its CLI was found (pure; the caller detects).
@@ -1594,7 +1582,7 @@ pub fn login_preflight(pool: PoolKind, cli_installed: bool, cfg: &TeamProxyConfi
         return LoginPreflight::Ready;
     }
     let notice = cli_not_installed_notice(spec);
-    match login_needs_binary(pool, spec, cfg) {
+    match login_needs_binary(pool, cfg) {
         Some(why) => LoginPreflight::Blocked(format!("{notice} {why}")),
         None => LoginPreflight::Notice(notice),
     }
