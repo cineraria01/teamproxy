@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use teamproxy_core::app_json::{describe_error_reason_ko, mask_email};
@@ -48,6 +48,10 @@ use teamproxy_core::providers::gateway::{
 };
 use teamproxy_core::providers::grok::{login_grok_device, read_grok_auth_file};
 use teamproxy_core::tls::build_http_client;
+use teamproxy_core::updater::{
+    check_for_update, perform_self_update, ReleaseSourceConfig, SelfUpdateError,
+    SelfUpdateOutcome, SelfUpdateTarget, UpdateEvent, UpdateInfo,
+};
 use teamproxy_platform::{
     autostart_disable, autostart_enable, autostart_status, create_multicall_link,
     create_unique_private_dir, default_bin_dir, default_config_dir, default_tailscale_bin,
@@ -57,8 +61,10 @@ use teamproxy_platform::{
     LegacyService, SelfLinkPlan, ServiceConfig, ServiceStatus, TempDirGuard, SELF_LINK_NAME,
 };
 use teamproxy_server::lifecycle::{
-    local_server_port, notify_running_server_sync as notify_server_sync, probe_local_server,
-    restart_local_server, server_log_path, stop_local_server, RestartReport, StopReport,
+    local_server_port, notify_running_server_sync as notify_server_sync,
+    probe_local_server, restart_local_server, server_log_path, stop_local_server,
+    switch_idle_servers_after_update, RestartReport, ServerLaunch, StopReport, UpdateServerOutcome,
+    UpdateServerSwitch,
 };
 use teamproxy_server::remote::{
     new_remote_token, normalize_client_url, remote_call, valid_remote_token,
@@ -440,23 +446,74 @@ pub fn subscription_end_badge(end: &str, now: i64) -> String {
 }
 
 /// Persisted GUI preferences (`~/.config/teamproxy-gui.json`).
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+///
+/// Always change it through [`modify_gui_preferences`] (read → change one field → save) so a
+/// write for one setting never resets the others.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GuiPreferences {
     #[serde(default)]
     pub always_on: bool,
+    /// Background self-update (check 5 s after start, then every 6 h). Default on; a file
+    /// written before this field existed also reads as on.
+    #[serde(default = "default_true")]
+    pub auto_update: bool,
+    /// A release whose automatic install failed: not retried automatically until a manual check
+    /// or a newer release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_update_version: Option<String>,
+    /// Version that ran before "지금 재시작하여 적용": the next start shows the one-time
+    /// "업데이트되었습니다" notice and clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_updated_from: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for GuiPreferences {
+    fn default() -> Self {
+        Self {
+            always_on: false,
+            auto_update: true,
+            held_update_version: None,
+            pending_updated_from: None,
+        }
+    }
 }
 
 fn gui_prefs_path() -> PathBuf {
     default_config_dir().join("teamproxy-gui.json")
 }
 
-pub fn load_gui_preferences() -> GuiPreferences {
-    let stored: GuiPreferences = std::fs::read_to_string(gui_prefs_path())
+/// The stored preferences as written (missing / unreadable file → defaults).
+fn read_stored_gui_preferences(path: &Path) -> GuiPreferences {
+    std::fs::read_to_string(path)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
-    sync_preferences_with_os(stored, autostart_status())
+        .unwrap_or_default()
+}
+
+pub fn load_gui_preferences() -> GuiPreferences {
+    sync_preferences_with_os(read_stored_gui_preferences(&gui_prefs_path()), autostart_status())
+}
+
+/// Read the stored preferences, apply `change`, save atomically and return the saved value.
+/// Every preference write goes through here, so changing one setting keeps all the others.
+pub fn modify_gui_preferences(change: impl FnOnce(&mut GuiPreferences)) -> Result<GuiPreferences> {
+    modify_gui_preferences_at(&gui_prefs_path(), change)
+}
+
+fn modify_gui_preferences_at(
+    path: &Path,
+    change: impl FnOnce(&mut GuiPreferences),
+) -> Result<GuiPreferences> {
+    let mut prefs = read_stored_gui_preferences(path);
+    change(&mut prefs);
+    let text = serde_json::to_string_pretty(&prefs)?;
+    write_atomic_file(path, format!("{text}\n").as_bytes(), false)?;
+    Ok(prefs)
 }
 
 /// The OS login-autostart registration is the source of truth for Always-On: a stale
@@ -465,11 +522,6 @@ pub fn load_gui_preferences() -> GuiPreferences {
 fn sync_preferences_with_os(mut prefs: GuiPreferences, os_autostart_active: bool) -> GuiPreferences {
     prefs.always_on = os_autostart_active;
     prefs
-}
-
-pub fn save_gui_preferences(prefs: &GuiPreferences) -> Result<()> {
-    let text = serde_json::to_string_pretty(prefs)?;
-    write_atomic_file(&gui_prefs_path(), format!("{text}\n").as_bytes(), false)
 }
 
 /// One-click Always-On activation:
@@ -492,7 +544,8 @@ pub async fn enable_always_on_mode() -> Result<AlwaysOnOutcome, String> {
         .map_err(|e| format!("CLI 명령 설치 실패: {e} — 설치 탭에서 다시 시도하세요"));
     let started = autostart_active_pool_servers().await;
     run_blocking("GUI 설정 저장", || {
-        save_gui_preferences(&GuiPreferences { always_on: true })
+        modify_gui_preferences(|p| p.always_on = true)
+            .map(|_| ())
             .map_err(|e| format!("GUI 설정 저장 실패: {e}"))
     })
     .await?;
@@ -529,7 +582,8 @@ fn always_on_enabled_outcome(
 pub async fn disable_always_on_mode() -> Result<String, String> {
     run_blocking("항상 켜두기 해제", || {
         autostart_disable().map_err(|e| format!("OS 자동 실행 해제 실패: {e}"))?;
-        save_gui_preferences(&GuiPreferences { always_on: false })
+        modify_gui_preferences(|p| p.always_on = false)
+            .map(|_| ())
             .map_err(|e| format!("GUI 설정 저장 실패: {e}"))
     })
     .await?;
@@ -2455,6 +2509,158 @@ pub async fn server_restart(pool: PoolKind) -> Result<String, String> {
         .await
         .map_err(|e| e.to_string())?;
     Ok(describe_restart(pool, &report, "재시작"))
+}
+
+// ── TeamProxy self-update (engine: `teamproxy_core::updater` + `teamproxy_platform`) ──
+
+/// Phase of a running self-update install, as reported by the engine's events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelfUpdatePhase {
+    Downloading,
+    Verifying,
+    Applying,
+}
+
+/// Progress of a running self-update, shared between the engine's event callback (writer, on the
+/// async runtime) and the UI (reader, polled on a short tick).
+#[derive(Debug)]
+pub struct SelfUpdateProgress {
+    phase: AtomicU8,
+    received: AtomicU64,
+    /// `u64::MAX` = total size unknown.
+    total: AtomicU64,
+}
+
+impl Default for SelfUpdateProgress {
+    fn default() -> Self {
+        Self {
+            phase: AtomicU8::new(0),
+            received: AtomicU64::new(0),
+            total: AtomicU64::new(u64::MAX),
+        }
+    }
+}
+
+impl SelfUpdateProgress {
+    pub fn record(&self, event: &UpdateEvent) {
+        match event {
+            UpdateEvent::Check { .. } => {}
+            UpdateEvent::Download { received, total } => {
+                self.received.store(*received, AtomicOrdering::Relaxed);
+                self.total.store(total.unwrap_or(u64::MAX), AtomicOrdering::Relaxed);
+                self.phase.store(0, AtomicOrdering::Relaxed);
+            }
+            UpdateEvent::Verify { .. } => self.phase.store(1, AtomicOrdering::Relaxed),
+            UpdateEvent::Apply { .. } => self.phase.store(2, AtomicOrdering::Relaxed),
+        }
+    }
+
+    /// `(phase, received, total)`.
+    pub fn snapshot(&self) -> (SelfUpdatePhase, u64, Option<u64>) {
+        let phase = match self.phase.load(AtomicOrdering::Relaxed) {
+            0 => SelfUpdatePhase::Downloading,
+            1 => SelfUpdatePhase::Verifying,
+            _ => SelfUpdatePhase::Applying,
+        };
+        let total = self.total.load(AtomicOrdering::Relaxed);
+        (
+            phase,
+            self.received.load(AtomicOrdering::Relaxed),
+            (total != u64::MAX).then_some(total),
+        )
+    }
+}
+
+/// Engine messages can quote URLs or server text: never show anything secret-shaped.
+fn redact_update_error(err: SelfUpdateError) -> SelfUpdateError {
+    SelfUpdateError::new(err.kind, redact_log_line(&err.message))
+}
+
+/// Ask the release source whether a newer TeamProxy exists for this install.
+pub async fn check_self_update(target: SelfUpdateTarget) -> Result<UpdateInfo, SelfUpdateError> {
+    let config = ReleaseSourceConfig::resolve();
+    check_for_update(&config, APP_VERSION, &target)
+        .await
+        .map_err(redact_update_error)
+}
+
+/// The engine's full pipeline (check → signed checksums → download → SHA-256 → staging → atomic
+/// swap). The swapped install takes effect on the next start ("지금 재시작하여 적용").
+pub async fn install_self_update(
+    target: SelfUpdateTarget,
+    progress: Arc<SelfUpdateProgress>,
+    cancel: Arc<AtomicBool>,
+) -> Result<SelfUpdateOutcome, SelfUpdateError> {
+    let config = ReleaseSourceConfig::resolve();
+    let events = move |event: UpdateEvent| progress.record(&event);
+    perform_self_update(&config, APP_VERSION, &target, false, &events, cancel)
+        .await
+        .map_err(redact_update_error)
+}
+
+/// Remove leftovers of an earlier swap (Windows `*.exe.old`) off the UI thread.
+pub async fn cleanup_self_update_leftovers() {
+    let _ = tokio::task::spawn_blocking(teamproxy_platform::cleanup_old_update_files).await;
+}
+
+/// Persist one preference change (read → change → save, other fields kept).
+pub async fn persist_gui_preferences(
+    change: impl FnOnce(&mut GuiPreferences) + Send + 'static,
+) -> Result<(), String> {
+    run_blocking("GUI 설정 저장", move || {
+        modify_gui_preferences(change)
+            .map(|_| ())
+            .map_err(|e| format!("GUI 설정 저장 실패: {e}"))
+    })
+    .await
+}
+
+/// After the update swapped the binaries: the shared lifecycle rule
+/// ([`switch_idle_servers_after_update`]) restarts every idle local proxy server we own on the
+/// CLI binary next to this GUI (the same binary [`server_restart`] uses); busy pools keep
+/// running. Returns a one-line Korean summary ("" when no server of ours runs).
+pub async fn restart_idle_servers_for_update() -> String {
+    let Some(bin) = find_teamproxy_cli_bin() else {
+        return format!("실행 중인 서버를 새 버전으로 옮기지 못했습니다: {}", missing_cli_bin_error());
+    };
+    update_switch_summary(&switch_idle_servers_after_update(&ServerLaunch::new(bin)).await)
+}
+
+/// One-line Korean summary of [`switch_idle_servers_after_update`]'s result.
+pub fn update_switch_summary(switches: &[UpdateServerSwitch]) -> String {
+    let mut restarted = Vec::new();
+    let mut kept = Vec::new();
+    let mut unknown = Vec::new();
+    let mut failed = Vec::new();
+    for s in switches {
+        let label = pool_display_label(s.pool);
+        match s.outcome {
+            UpdateServerOutcome::Restarted { .. } => restarted.push(label.to_string()),
+            UpdateServerOutcome::Busy { .. } => kept.push(label.to_string()),
+            UpdateServerOutcome::Unknown => unknown.push(label.to_string()),
+            UpdateServerOutcome::Failed { ref error } => failed.push(format!("{label} ({error})")),
+        }
+    }
+    let mut parts = Vec::new();
+    if !restarted.is_empty() {
+        parts.push(format!("새 버전으로 재시작한 서버: {}", restarted.join(", ")));
+    }
+    if !kept.is_empty() {
+        parts.push(format!(
+            "진행 중인 요청이 있어 유지한 서버: {} (완료 후 재시작하세요)",
+            kept.join(", ")
+        ));
+    }
+    if !unknown.is_empty() {
+        parts.push(format!(
+            "상태를 확인하지 못해 유지한 서버: {} (직접 재시작하세요)",
+            unknown.join(", ")
+        ));
+    }
+    if !failed.is_empty() {
+        parts.push(format!("재시작 실패: {}", failed.join(", ")));
+    }
+    redact_log_line(&parts.join(" · "))
 }
 
 // ── Helper: notify running server to sync from disk ──────────────────────
@@ -5988,10 +6194,112 @@ mod tests {
     }
 
     #[test]
+    fn gui_preferences_default_to_auto_update_on_even_for_old_files() {
+        let fresh = GuiPreferences::default();
+        assert!(fresh.auto_update && !fresh.always_on);
+        assert!(fresh.held_update_version.is_none() && fresh.pending_updated_from.is_none());
+
+        // A file written before the self-updater existed.
+        let old: GuiPreferences = serde_json::from_str(r#"{"alwaysOn":true}"#).unwrap();
+        assert!(old.always_on && old.auto_update);
+        let empty: GuiPreferences = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty, GuiPreferences::default());
+
+        let full = GuiPreferences {
+            always_on: true,
+            auto_update: false,
+            held_update_version: Some("2.0.21".to_string()),
+            pending_updated_from: Some("2.0.20".to_string()),
+        };
+        let text = serde_json::to_string(&full).unwrap();
+        assert!(text.contains("\"autoUpdate\":false"));
+        assert!(text.contains("\"heldUpdateVersion\":\"2.0.21\""));
+        assert!(text.contains("\"pendingUpdatedFrom\":\"2.0.20\""));
+        assert_eq!(serde_json::from_str::<GuiPreferences>(&text).unwrap(), full);
+    }
+
+    #[test]
+    fn always_on_toggle_keeps_the_update_preferences() {
+        let dir = unique_temp_dir("gui-prefs");
+        let path = dir.join("teamproxy-gui.json");
+        // Missing file: defaults + the one change.
+        let saved = modify_gui_preferences_at(&path, |p| p.auto_update = false).unwrap();
+        assert!(!saved.auto_update && !saved.always_on);
+        modify_gui_preferences_at(&path, |p| p.held_update_version = Some("2.0.21".to_string())).unwrap();
+        modify_gui_preferences_at(&path, |p| p.pending_updated_from = Some("2.0.20".to_string())).unwrap();
+
+        // The Always-On switch (both directions) changes only `alwaysOn`.
+        modify_gui_preferences_at(&path, |p| p.always_on = true).unwrap();
+        let on = read_stored_gui_preferences(&path);
+        assert_eq!(
+            on,
+            GuiPreferences {
+                always_on: true,
+                auto_update: false,
+                held_update_version: Some("2.0.21".to_string()),
+                pending_updated_from: Some("2.0.20".to_string()),
+            }
+        );
+        modify_gui_preferences_at(&path, |p| p.always_on = false).unwrap();
+        let off = read_stored_gui_preferences(&path);
+        assert_eq!(off, GuiPreferences { always_on: false, ..on });
+
+        // Unknown / unreadable file content falls back to defaults instead of failing.
+        std::fs::write(&path, "not json").unwrap();
+        assert_eq!(read_stored_gui_preferences(&path), GuiPreferences::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_switch_summary_names_restarted_kept_unknown_and_failed_pools() {
+        // The restart/keep decision is the lifecycle's (tested there); the GUI only summarises it.
+        assert_eq!(update_switch_summary(&[]), "", "no server of ours: nothing to say");
+        let sw = |pool, outcome| UpdateServerSwitch { pool, outcome };
+        let summary = update_switch_summary(&[
+            sw(PoolKind::Anthropic, UpdateServerOutcome::Restarted { port: 3456, pid: Some(7) }),
+            sw(PoolKind::Codex, UpdateServerOutcome::Busy { active: 2 }),
+            sw(PoolKind::Grok, UpdateServerOutcome::Unknown),
+            sw(PoolKind::Agy, UpdateServerOutcome::Failed { error: "boom access_token=abcdef0123456789xyz".into() }),
+        ]);
+        assert!(summary.contains("새 버전으로 재시작한 서버: Claude"), "{summary}");
+        assert!(summary.contains("진행 중인 요청이 있어 유지한 서버: Codex"), "{summary}");
+        assert!(summary.contains("상태를 확인하지 못해 유지한 서버: Grok"), "{summary}");
+        assert!(summary.contains("재시작 실패: Antigravity ("), "{summary}");
+        assert!(!summary.contains("abcdef0123456789xyz"), "redacted: {summary}");
+    }
+
+    #[test]
+    fn self_update_progress_follows_engine_events() {
+        let progress = SelfUpdateProgress::default();
+        assert_eq!(progress.snapshot(), (SelfUpdatePhase::Downloading, 0, None));
+        progress.record(&UpdateEvent::Check {
+            current: "2.0.20".to_string(),
+            latest: "2.0.21".to_string(),
+            update_available: true,
+            asset: None,
+        });
+        assert_eq!(progress.snapshot(), (SelfUpdatePhase::Downloading, 0, None));
+        progress.record(&UpdateEvent::Download { received: 10, total: Some(40) });
+        assert_eq!(progress.snapshot(), (SelfUpdatePhase::Downloading, 10, Some(40)));
+        progress.record(&UpdateEvent::Download { received: 20, total: None });
+        assert_eq!(progress.snapshot(), (SelfUpdatePhase::Downloading, 20, None));
+        progress.record(&UpdateEvent::Verify { asset: "a".to_string() });
+        assert_eq!(progress.snapshot().0, SelfUpdatePhase::Verifying);
+        progress.record(&UpdateEvent::Apply { version: "2.0.21".to_string() });
+        assert_eq!(progress.snapshot().0, SelfUpdatePhase::Applying);
+
+        let err = redact_update_error(SelfUpdateError::new(
+            teamproxy_core::updater::UpdateFailureKind::Network,
+            "요청 실패 access_token=sk-ant-oat01-SECRETSECRETSECRET",
+        ));
+        assert!(!err.message.contains("SECRETSECRETSECRET"), "{}", err.message);
+    }
+
+    #[test]
     fn always_on_follows_os_autostart_and_allow_no_accounts_skips_remote_clients() {
-        let stored_on = GuiPreferences { always_on: true };
+        let stored_on = GuiPreferences { always_on: true, ..GuiPreferences::default() };
         assert!(!sync_preferences_with_os(stored_on, false).always_on);
-        let stored_off = GuiPreferences { always_on: false };
+        let stored_off = GuiPreferences::default();
         assert!(sync_preferences_with_os(stored_off, true).always_on);
 
         let mut cfg = TeamProxyConfig::create_default(PoolKind::Codex);

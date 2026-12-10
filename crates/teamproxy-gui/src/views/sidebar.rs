@@ -5,6 +5,7 @@ use crate::state::{AppState, Message, NavTab};
 use crate::theme;
 use iced::widget::{button, column, container, row, rule, scrollable, space, text};
 use iced::{Alignment, Element, Length};
+use teamproxy_core::updater::UpdateStage;
 
 pub fn view(state: &AppState) -> Element<'_, Message> {
     let mode = state.theme_mode;
@@ -54,6 +55,54 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
             text("창을 닫아도 트레이에 상주합니다")
                 .size(10)
                 .color(p.text_dim),
+        ]
+        .spacing(4),
+    )
+    .width(Length::Fill)
+    .padding([7, 10])
+    .style(theme::subtle_box_style(mode));
+
+    // Compact self-update card: auto-update switch, manual check, one status line.
+    let su = &state.self_update;
+    let auto_update_btn = if su.auto_update {
+        button(text("켜짐").size(10))
+            .padding([3, 9])
+            .style(theme::btn_success(mode))
+            .on_press(Message::ToggleAutoUpdate(false))
+    } else {
+        button(text("꺼짐").size(10))
+            .padding([3, 9])
+            .style(theme::btn_secondary(mode))
+            .on_press(Message::ToggleAutoUpdate(true))
+    };
+    let check_btn = button(text("확인").size(10))
+        .padding([3, 9])
+        .style(theme::btn_secondary(mode))
+        .on_press_maybe((!su.is_busy() && !su.restarting).then_some(Message::CheckForUpdate));
+    let update_status_color = match su.stage {
+        UpdateStage::Failed { .. } => p.danger,
+        UpdateStage::Ready { .. } => p.success,
+        _ => p.text_dim,
+    };
+    let update_status: String = {
+        let line = su.status_line();
+        if line.chars().count() > 26 {
+            format!("{}…", line.chars().take(25).collect::<String>())
+        } else {
+            line
+        }
+    };
+    let auto_update_card = container(
+        column![
+            row![
+                text("자동 업데이트").size(11).color(p.text),
+                space::horizontal(),
+                check_btn,
+                auto_update_btn,
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center),
+            text(update_status).size(10).color(update_status_color),
         ]
         .spacing(4),
     )
@@ -172,6 +221,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
     let scroll_body = scrollable(
         column![
             always_on_card,
+            auto_update_card,
             rule::horizontal(1).style(theme::divider_style(mode)),
             pool_list,
             rule::horizontal(1).style(theme::divider_style(mode)),

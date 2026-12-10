@@ -26,6 +26,13 @@ fn subscription(state: &AppState) -> Subscription<Message> {
     if state.any_cli_install_running() {
         subs.push(iced::time::every(Duration::from_millis(400)).map(|_| Message::CliInstallLogTick));
     }
+    // Self-update schedule: only with auto-update on (off = zero automatic network requests).
+    if state.self_update.auto_update {
+        subs.push(iced::time::every(state::UPDATE_SCHEDULE_TICK).map(|_| Message::UpdateScheduleTick));
+    }
+    if state.self_update.is_installing() {
+        subs.push(iced::time::every(state::UPDATE_PROGRESS_TICK).map(|_| Message::UpdateProgressTick));
+    }
     Subscription::batch(subs)
 }
 
@@ -60,6 +67,11 @@ fn app_theme(state: &AppState) -> Theme {
     state.theme_mode.to_iced_theme()
 }
 
+/// Hand the single-instance guard to the booting state, keeping no copy behind.
+fn take_boot_guard<T>(slot: &std::sync::Mutex<Option<T>>) -> Option<T> {
+    slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
 fn main_window_settings() -> window::Settings {
     window::Settings {
         size: Size::new(1180.0, 780.0),
@@ -82,7 +94,7 @@ pub fn main() -> iced::Result {
     // A duplicate launch sends a local IPC activation signal to restore the existing window
     // (unless `--minimized` autostart) and exits cleanly.
     let instance_guard = match teamproxy_platform::acquire_gui_single_instance(
-        "teamproxy-gui",
+        state::GUI_INSTANCE_NAME,
         !start_minimized,
     ) {
         Ok(teamproxy_platform::SingleInstanceAcquisition::Primary(guard)) => {
@@ -102,8 +114,11 @@ pub fn main() -> iced::Result {
         .unwrap_or(Font::DEFAULT);
     let font_bytes = cjk_font.map(|f| f.bytes);
 
+    // The guard moves into the state (boot runs once): the state must be its only owner, so the
+    // update relaunch can really release the lock before starting the new GUI.
+    let instance_guard = std::sync::Mutex::new(instance_guard);
     let mut app = iced::application(
-        move || AppState::boot(None, start_minimized, instance_guard.clone()),
+        move || AppState::boot(None, start_minimized, take_boot_guard(&instance_guard)),
         AppState::update,
         views::view,
     )
@@ -123,6 +138,19 @@ pub fn main() -> iced::Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn boot_takes_the_instance_guard_without_keeping_a_copy() {
+        let guard = std::sync::Arc::new(7u8);
+        let slot = std::sync::Mutex::new(Some(guard.clone()));
+        let taken = take_boot_guard(&slot);
+        assert!(taken.is_some());
+        assert!(slot.lock().unwrap().is_none());
+        drop(taken);
+        // Only the test's own handle is left: the state would be the sole owner.
+        assert_eq!(std::sync::Arc::strong_count(&guard), 1);
+        assert!(take_boot_guard(&slot).is_none());
+    }
 
     #[test]
     fn main_window_settings_keeps_app_resident_in_tray_on_close() {

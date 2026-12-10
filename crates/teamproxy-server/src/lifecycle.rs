@@ -893,6 +893,122 @@ pub async fn notify_running_server_sync_with(
     }
 }
 
+// ── After a self-update ──────────────────────────────────────────────────
+
+/// The `GET /teamproxy/status` call that reads a server's in-flight request count.
+const UPDATE_STATUS_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// What a finished TeamProxy self-update does with one running local pool server of ours.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateServerPlan {
+    /// No request in flight: restart it so it runs the new binary.
+    Restart,
+    /// Requests in flight: never interrupt them — the user switches once they finish.
+    Busy { active: u64 },
+    /// The in-flight count could not be read: leave it running (no request may be lost).
+    Unknown,
+}
+
+/// Pool-wide in-flight requests from `/teamproxy/status` (`requests.active`, counted by the
+/// server for every request — BYOK and other traffic outside account slots included).
+pub fn status_active_requests(status: &serde_json::Value) -> Option<u64> {
+    status.get("requests")?.get("active")?.as_u64()
+}
+
+/// Restart only a server whose status proves nothing is in flight.
+pub fn plan_update_server_switch(status: Option<&serde_json::Value>) -> UpdateServerPlan {
+    match status.and_then(status_active_requests) {
+        Some(0) => UpdateServerPlan::Restart,
+        Some(active) => UpdateServerPlan::Busy { active },
+        None => UpdateServerPlan::Unknown,
+    }
+}
+
+/// What happened to one running pool server after an update.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateServerOutcome {
+    /// Restarted on the new binary; `pid`: the verified server process afterwards.
+    Restarted { port: u16, pid: Option<u32> },
+    Busy { active: u64 },
+    Unknown,
+    /// The restart failed (Korean [`LifecycleError`] text).
+    Failed { error: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateServerSwitch {
+    pub pool: PoolKind,
+    pub outcome: UpdateServerOutcome,
+}
+
+/// `GET /teamproxy/status` on the local port. The proxy key goes only with `api_key` (the caller
+/// passes it for the verified `.server.json` process alone). A remote-client relay forwards the
+/// call: the remote's count then includes every request through this relay, so it stays a safe
+/// upper bound.
+async fn local_status(port: u16, api_key: Option<&str>) -> Option<serde_json::Value> {
+    let client = loopback_client(UPDATE_STATUS_TIMEOUT)?;
+    let mut req = client.get(format!("http://127.0.0.1:{port}/teamproxy/status"));
+    if let Some(k) = api_key.filter(|k| !k.is_empty()) {
+        req = req.header("x-api-key", k);
+    }
+    let resp = req.send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    resp.json().await.ok()
+}
+
+/// After the update swapped the binaries: every pool (default configs) whose local server is ours
+/// and running — the verified `.server.json` process or the owning OS service — is restarted on
+/// `launch` through the one restart rule when it reports zero in-flight requests; busy or
+/// unreadable ones keep running. Pools with no config or no server of ours are left out.
+pub async fn switch_idle_servers_after_update(launch: &ServerLaunch) -> Vec<UpdateServerSwitch> {
+    switch_idle_servers_after_update_with(
+        &system_ops(),
+        &teamproxy_platform::default_config_dir(),
+        launch,
+        LifecycleTimeouts::default(),
+    )
+    .await
+}
+
+pub async fn switch_idle_servers_after_update_with(
+    ops: &SharedOps,
+    cfg_dir: &Path,
+    launch: &ServerLaunch,
+    timeouts: LifecycleTimeouts,
+) -> Vec<UpdateServerSwitch> {
+    let mut out = Vec::new();
+    for pool in PoolKind::ALL {
+        let config_path = pool_config_path(cfg_dir, pool);
+        let Ok(Some(cfg)) = load_config(&config_path) else {
+            continue;
+        };
+        let port = local_server_port_with(ops, &config_path, &cfg).await;
+        let probe = probe_local_server_with(ops, &config_path, port).await;
+        if !probe.running() || !matches!(local_server_owned_with(ops, pool, &config_path, &probe).await, Ok(true)) {
+            continue;
+        }
+        let key = probe.sighup_target().and(cfg.proxy.api_key.as_deref());
+        let status = local_status(port, key).await;
+        let outcome = match plan_update_server_switch(status.as_ref()) {
+            UpdateServerPlan::Restart => {
+                match restart_local_server_with(ops, pool, &config_path, port, launch, timeouts).await {
+                    Ok(report) => UpdateServerOutcome::Restarted {
+                        port: report.port,
+                        pid: probe_local_server_with(ops, &config_path, report.port).await.verified_pid(),
+                    },
+                    Err(e) => UpdateServerOutcome::Failed { error: e.to_string() },
+                }
+            }
+            UpdateServerPlan::Busy { active } => UpdateServerOutcome::Busy { active },
+            UpdateServerPlan::Unknown => UpdateServerOutcome::Unknown,
+        };
+        out.push(UpdateServerSwitch { pool, outcome });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     //! Loopback TCP and temp dirs only: the fake [`LifecycleOps`] never touches a real service
@@ -1741,5 +1857,129 @@ mod tests {
             notify_running_server_sync_with(&ops, PoolKind::Anthropic, &idle_cfg, down).await,
             SyncOutcome::NotRunning
         );
+    }
+
+    #[test]
+    fn lifecycle_update_plan_restarts_only_a_server_proven_idle() {
+        use serde_json::json;
+        assert_eq!(status_active_requests(&json!({"requests": {"active": 2}})), Some(2));
+        assert_eq!(status_active_requests(&json!({"requests": {"active": 0}})), Some(0));
+        assert_eq!(status_active_requests(&json!({"accounts": [{"inflight": 0}]})), None);
+        assert_eq!(plan_update_server_switch(Some(&json!({"requests": {"active": 0}}))), UpdateServerPlan::Restart);
+        assert_eq!(
+            plan_update_server_switch(Some(&json!({"requests": {"active": 3}}))),
+            UpdateServerPlan::Busy { active: 3 }
+        );
+        // No count (or no status at all): never restart blindly.
+        assert_eq!(plan_update_server_switch(Some(&json!({"requests": {}}))), UpdateServerPlan::Unknown);
+        assert_eq!(plan_update_server_switch(Some(&json!({"requests": {"active": -1}}))), UpdateServerPlan::Unknown);
+        assert_eq!(plan_update_server_switch(None), UpdateServerPlan::Unknown);
+    }
+
+    /// Loopback `/teamproxy/status` stub: answers `body` to the first real request, then closes
+    /// its port (as a terminated server would). Records request heads.
+    async fn status_stub_once(body: serde_json::Value) -> (u16, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        let task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                if buf.is_empty() {
+                    continue; // a liveness probe: connect + close
+                }
+                seen2.lock().unwrap().push(String::from_utf8_lossy(&buf).to_string());
+                let text = body.to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
+                    text.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+                break;
+            }
+        });
+        (port, seen, task)
+    }
+
+    #[tokio::test]
+    async fn lifecycle_update_switch_restarts_an_idle_server_on_the_given_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let (old_port, seen, task) = status_stub_once(serde_json::json!({"requests": {"active": 0}})).await;
+        let new_port = free_port();
+        let cfg = write_config(dir.path(), new_port, false);
+        assert_eq!(cfg, pool_config_path(dir.path(), PoolKind::Anthropic));
+        let (fake, ops) = fake_ops(Fake { default_config: dir.path().join("default.json"), ..Fake::default() });
+        fake.add_server(81, None);
+        record_state(&cfg, 81, old_port);
+        *fake.start_as.lock().unwrap() = Some((cfg.clone(), 82, new_port));
+
+        let out = switch_idle_servers_after_update_with(&ops, dir.path(), &ServerLaunch::new("/new/teamproxy"), FAST).await;
+        assert_eq!(
+            out,
+            [UpdateServerSwitch {
+                pool: PoolKind::Anthropic,
+                outcome: UpdateServerOutcome::Restarted { port: new_port, pid: Some(82) },
+            }]
+        );
+        let req = seen.lock().unwrap()[0].to_ascii_lowercase();
+        assert!(req.starts_with("get /teamproxy/status "), "{req}");
+        assert!(req.contains("x-api-key: key-123"), "the verified server gets the key: {req}");
+        let spawn = format!("spawn claude server --config {}", cfg.display());
+        assert_eq!(fake.calls(), ["terminate 81", spawn.as_str()]);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn lifecycle_update_switch_keeps_busy_and_unreadable_servers_and_skips_foreign_ones() {
+        // Busy: requests in flight → kept, nothing stopped.
+        let dir = tempfile::tempdir().unwrap();
+        let (port, _seen, task) = status_stub_once(serde_json::json!({"requests": {"active": 2}})).await;
+        let cfg = write_config(dir.path(), port, false);
+        let (fake, ops) = fake_ops(Fake { default_config: dir.path().join("default.json"), ..Fake::default() });
+        fake.add_server(91, None);
+        record_state(&cfg, 91, port);
+        let out = switch_idle_servers_after_update_with(&ops, dir.path(), &ServerLaunch::new("/bin/tp"), FAST).await;
+        assert_eq!(out, [UpdateServerSwitch { pool: PoolKind::Anthropic, outcome: UpdateServerOutcome::Busy { active: 2 } }]);
+        assert!(fake.calls().is_empty(), "a busy server is never stopped: {:?}", fake.calls());
+        task.abort();
+
+        // Unreadable count (an older server without `requests`) → kept.
+        let dir = tempfile::tempdir().unwrap();
+        let (port, _seen, task) = status_stub_once(serde_json::json!({"accounts": []})).await;
+        let cfg = write_config(dir.path(), port, false);
+        let (fake, ops) = fake_ops(Fake { default_config: dir.path().join("default.json"), ..Fake::default() });
+        fake.add_server(92, None);
+        record_state(&cfg, 92, port);
+        let out = switch_idle_servers_after_update_with(&ops, dir.path(), &ServerLaunch::new("/bin/tp"), FAST).await;
+        assert_eq!(out, [UpdateServerSwitch { pool: PoolKind::Anthropic, outcome: UpdateServerOutcome::Unknown }]);
+        assert!(fake.calls().is_empty());
+        task.abort();
+
+        // A port holder that is not ours: not touched, not even asked (it would see no key).
+        let dir = tempfile::tempdir().unwrap();
+        let (port, seen, task) = status_stub_once(serde_json::json!({"requests": {"active": 0}})).await;
+        write_config(dir.path(), port, false);
+        let (fake, ops) = fake_ops(Fake { default_config: dir.path().join("default.json"), ..Fake::default() });
+        let out = switch_idle_servers_after_update_with(&ops, dir.path(), &ServerLaunch::new("/bin/tp"), FAST).await;
+        assert!(out.is_empty(), "{out:?}");
+        assert!(fake.calls().is_empty());
+        assert!(seen.lock().unwrap().is_empty(), "no status request to a foreign holder");
+        task.abort();
+
+        // No config at all: nothing.
+        let empty = tempfile::tempdir().unwrap();
+        let (_, ops) = fake_ops(Fake::default());
+        assert!(switch_idle_servers_after_update_with(&ops, empty.path(), &ServerLaunch::new("/bin/tp"), FAST)
+            .await
+            .is_empty());
     }
 }

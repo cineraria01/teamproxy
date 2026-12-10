@@ -1219,6 +1219,199 @@ fn acquire_single_instance_with(
     }
 }
 
+// --- Self-update -------------------------------------------------------------------------------
+
+pub(crate) const INSTALL_OS: crate::InstallOs = crate::InstallOs::Macos;
+
+pub(crate) fn self_update_facts(exe: &Path) -> crate::InstallFacts {
+    crate::InstallFacts {
+        os: INSTALL_OS,
+        temp_dirs: crate::temp_dir_candidates(&["TMPDIR"], &["/tmp", "/private/tmp"], true),
+        read_only_volume: volume_is_read_only(exe),
+        // Same facts as Linux; the macOS rules decide by the `.app` layout, not by siblings.
+        siblings: crate::existing_siblings(exe, &[crate::UNIX_GUI_NAME, crate::UNIX_CLI_NAME]),
+    }
+}
+
+/// `statfs(2)` says the file system holding `path` is mounted read-only (`MNT_RDONLY`).
+/// A path statfs cannot read counts as writable (the write probe decides later).
+fn volume_is_read_only(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut buf = std::mem::MaybeUninit::<libc::statfs>::zeroed();
+    // SAFETY: `c_path` is a valid NUL-terminated string and `buf` is a writable `statfs`.
+    if unsafe { libc::statfs(c_path.as_ptr(), buf.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    // SAFETY: statfs returned 0, so it filled `buf`.
+    let stat = unsafe { buf.assume_init() };
+    stat.f_flags & (libc::MNT_RDONLY as u32) != 0
+}
+
+/// `MacosAppBundle`: verify the staged `TeamProxy.app` (codesign + SuyaLabs team), copy it next
+/// to the running bundle and swap the two directory entries in one `renamex_np(RENAME_SWAP)`.
+/// `UnixCliBinary`: the shared Unix copy-then-`rename(2)` replace.
+pub(crate) fn apply_staged_self_update(
+    target: &crate::SelfUpdateTarget,
+    staged_dir: &Path,
+) -> std::result::Result<crate::AppliedSelfUpdate, crate::SelfUpdateError> {
+    match target {
+        crate::SelfUpdateTarget::MacosAppBundle { app_bundle, .. } => {
+            swap_app_bundle(app_bundle, &staged_dir.join(crate::MACOS_APP_NAME))
+        }
+        other => crate::apply_unix_binaries(other, staged_dir),
+    }
+}
+
+fn swap_app_bundle(
+    current: &Path,
+    staged_app: &Path,
+) -> std::result::Result<crate::AppliedSelfUpdate, crate::SelfUpdateError> {
+    use crate::{SelfUpdateError, UpdateFailureKind};
+    if !staged_app.is_dir() {
+        return Err(SelfUpdateError::new(
+            UpdateFailureKind::Other,
+            format!("업데이트 파일에 TeamProxy.app이 없습니다 ({}). 기존 앱은 그대로입니다.", staged_app.display()),
+        ));
+    }
+    verify_release_codesign(staged_app)?;
+    // Same folder as the running bundle: renamex_np only swaps entries on one volume.
+    let stage = crate::sibling_update_path(current, "stage");
+    let copied = Command::new("/usr/bin/ditto")
+        .arg(staged_app)
+        .arg(&stage)
+        .stdin(Stdio::null())
+        .output();
+    let copy_error = match copied {
+        Ok(out) if out.status.success() => None,
+        Ok(out) => Some(SelfUpdateError::new(
+            UpdateFailureKind::Other,
+            format!(
+                "새 앱을 설치 폴더에 복사하지 못했습니다 (ditto, exit {:?}): {}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+        )),
+        Err(err) => Some(crate::self_update_io_error("ditto 실행", &stage, &err)),
+    };
+    if let Some(err) = copy_error {
+        let _ = fs::remove_dir_all(&stage);
+        return Err(err);
+    }
+    if let Err(err) = rename_swap(&stage, current) {
+        let _ = fs::remove_dir_all(&stage);
+        return Err(crate::self_update_io_error("앱 번들 원자 교체(renamex_np)", current, &err));
+    }
+    // `stage` now holds the previous bundle (a running process keeps its open files).
+    let _ = fs::remove_dir_all(&stage);
+    Ok(crate::AppliedSelfUpdate { replaced: vec![current.to_path_buf()] })
+}
+
+/// Atomically exchange two directory entries (`renamex_np(a, b, RENAME_SWAP)`).
+fn rename_swap(a: &Path, b: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = |p: &Path| {
+        std::ffi::CString::new(p.as_os_str().as_bytes())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains NUL"))
+    };
+    let (a, b) = (c(a)?, c(b)?);
+    // SAFETY: both are valid NUL-terminated strings that outlive the call.
+    if unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_SWAP) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// `codesign --verify --deep --strict` must pass and `codesign -dv --verbose=4` must name only
+/// SuyaLabs' team (`crate::verify_suyalabs_team_identifier`). Any failure is `Security`.
+fn verify_release_codesign(app: &Path) -> std::result::Result<(), crate::SelfUpdateError> {
+    use crate::{SelfUpdateError, UpdateFailureKind};
+    let run = |args: &[&str]| {
+        Command::new("/usr/bin/codesign")
+            .args(args)
+            .arg(app)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|err| {
+                SelfUpdateError::new(UpdateFailureKind::Security, format!("codesign 실행 실패: {err}"))
+            })
+    };
+    let verify = run(&["--verify", "--deep", "--strict"])?;
+    if !verify.status.success() {
+        return Err(SelfUpdateError::new(
+            UpdateFailureKind::Security,
+            format!(
+                "보안 차단: 새 버전의 코드 서명 검증에 실패했습니다 (codesign --verify): {}",
+                String::from_utf8_lossy(&verify.stderr).trim()
+            ),
+        ));
+    }
+    let details = run(&["-dv", "--verbose=4"])?;
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&details.stdout),
+        String::from_utf8_lossy(&details.stderr)
+    );
+    if !details.status.success() {
+        return Err(SelfUpdateError::new(
+            UpdateFailureKind::Security,
+            format!("보안 차단: 새 버전의 서명 정보를 읽지 못했습니다 (codesign -dv): {}", text.trim()),
+        ));
+    }
+    crate::verify_suyalabs_team_identifier(&text)
+}
+
+/// `open -n <app>`: a fresh instance of the (new) bundle through LaunchServices.
+pub(crate) fn relaunch_self_app(target: &crate::SelfUpdateTarget) -> Result<()> {
+    let crate::SelfUpdateTarget::MacosAppBundle { app_bundle, .. } = target else {
+        return Err(crate::foreign_target_error(target).into());
+    };
+    let out = Command::new("/usr/bin/open")
+        .arg("-n")
+        .arg(app_bundle)
+        .stdin(Stdio::null())
+        .output()
+        .context("open -n 실행 실패")?;
+    if !out.status.success() {
+        return Err(anyhow!(
+            "새 TeamProxy 앱 실행 실패 (open -n {}, exit {:?}): {}",
+            app_bundle.display(),
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+/// `ditto -x -k <zip> <dest>`: keeps the code signature, symlinks and xattrs of the bundle.
+pub(crate) fn extract_macos_app_zip(
+    zip_path: &Path,
+    dest_dir: &Path,
+) -> std::result::Result<(), crate::SelfUpdateError> {
+    use crate::{SelfUpdateError, UpdateFailureKind};
+    let out = Command::new("/usr/bin/ditto")
+        .args(["-x", "-k"])
+        .arg(zip_path)
+        .arg(dest_dir)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|err| crate::self_update_io_error("ditto 실행", zip_path, &err))?;
+    if !out.status.success() {
+        return Err(SelfUpdateError::new(
+            UpdateFailureKind::Other,
+            format!(
+                "앱 압축을 풀지 못했습니다 (ditto -x -k, exit {:?}): {}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

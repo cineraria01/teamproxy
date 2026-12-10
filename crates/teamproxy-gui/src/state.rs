@@ -3,7 +3,8 @@
 use crate::backend::{
     self, AccountCardVm, AlwaysOnOutcome, ByokActionOutcome, CliInstallResultVm,
     DashboardSnapshot, ExternalCliScan, ExternalCliStatusVm, InstallViewState, LoginStreamEvent,
-    PoolDetailSnapshot, PoolOverview, SharedByokViewState,
+    PoolDetailSnapshot, PoolOverview, SelfUpdatePhase, SelfUpdateProgress, SharedByokViewState,
+    APP_VERSION,
 };
 use crate::theme::AppThemeMode;
 use crate::tray::{self, SystemTrayHandle, TrayCommand};
@@ -13,8 +14,13 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use teamproxy_core::config::{now_ms, redact_log_line, PoolKind};
 use teamproxy_core::providers::gateway::GatewayPreset;
+use teamproxy_core::updater::{
+    unsupported_reason_message, SelfUpdateError, SelfUpdateOutcome, SelfUpdateTarget,
+    UnsupportedInstallReason, UpdateInfo, UpdateStage,
+};
 use teamproxy_platform::open_browser;
 use tokio::sync::oneshot;
 
@@ -175,6 +181,230 @@ pub const QUIT_INSTALL_GRACE: std::time::Duration = std::time::Duration::from_se
 pub const CLI_LOG_PREVIEW_LINES: usize = 4;
 /// Lines of install log the Install tab's log viewer shows.
 pub const CLI_LOG_VIEWER_LINES: usize = 25;
+
+/// Name of the per-user GUI single-instance lock (shared by `main` and the update relaunch).
+pub const GUI_INSTANCE_NAME: &str = "teamproxy-gui";
+/// First automatic update check after start.
+pub const UPDATE_FIRST_CHECK_DELAY: Duration = Duration::from_secs(5);
+/// Automatic update checks repeat this long after the previous check.
+pub const UPDATE_CHECK_INTERVAL_MS: i64 = 6 * 60 * 60 * 1000;
+/// How often the schedule asks "is a check due?" while auto-update is on (no network unless due;
+/// wall-clock based, so a check missed during sleep runs soon after wake-up).
+pub const UPDATE_SCHEDULE_TICK: Duration = Duration::from_secs(10 * 60);
+/// Progress poll while an update downloads / verifies / applies.
+pub const UPDATE_PROGRESS_TICK: Duration = Duration::from_millis(250);
+
+/// What a finished update check leads to (pure decision, see [`SelfUpdateUi::decide_after_check`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateCheckDecision {
+    UpToDate,
+    /// A newer release exists but this install cannot take it in place.
+    Unsupported,
+    /// The newer release is the one whose automatic install failed before: wait for a manual
+    /// check or a newer release.
+    Held,
+    /// Download and apply it; `release_hold` clears a stored held version.
+    Install { release_hold: bool },
+}
+
+/// The GUI side of TeamProxy's own updater (the engine lives in `teamproxy_core::updater`).
+#[derive(Debug)]
+pub struct SelfUpdateUi {
+    /// `GuiPreferences::auto_update`.
+    pub auto_update: bool,
+    /// `GuiPreferences::held_update_version`.
+    pub held_version: Option<String>,
+    pub stage: UpdateStage,
+    /// "나중에": hide the ready banner for this session.
+    pub deferred: bool,
+    /// Install shape of the running copy (`None` until inspected at boot: no checks then).
+    pub target: Option<SelfUpdateTarget>,
+    /// Wall-clock start of the last check (automatic or manual).
+    pub last_check_ms: Option<i64>,
+    /// Id of the check / install whose result is awaited (older results are ignored).
+    pub seq: u64,
+    /// The running install was started by the automatic schedule (turning auto-update off
+    /// cancels it; a manual one keeps going).
+    pub install_is_auto: bool,
+    pub progress: Arc<SelfUpdateProgress>,
+    pub cancel: Option<Arc<AtomicBool>>,
+    /// "지금 재시작하여 적용" is running (no second restart, no new checks).
+    pub restarting: bool,
+}
+
+impl Default for SelfUpdateUi {
+    fn default() -> Self {
+        Self {
+            auto_update: true,
+            held_version: None,
+            stage: UpdateStage::Idle,
+            deferred: false,
+            target: None,
+            last_check_ms: None,
+            seq: 0,
+            install_is_auto: false,
+            progress: Arc::new(SelfUpdateProgress::default()),
+            cancel: None,
+            restarting: false,
+        }
+    }
+}
+
+impl SelfUpdateUi {
+    /// Downloading, verifying or applying.
+    pub fn is_installing(&self) -> bool {
+        matches!(
+            self.stage,
+            UpdateStage::Downloading { .. } | UpdateStage::Verifying { .. } | UpdateStage::Applying { .. }
+        )
+    }
+
+    /// A check or an install is in flight.
+    pub fn is_busy(&self) -> bool {
+        matches!(self.stage, UpdateStage::Checking) || self.is_installing()
+    }
+
+    pub fn ready_version(&self) -> Option<&str> {
+        match &self.stage {
+            UpdateStage::Ready { version } => Some(version),
+            _ => None,
+        }
+    }
+
+    /// Version for the top "새 버전이 준비되었습니다" banner (hidden after "나중에").
+    pub fn banner_version(&self) -> Option<&str> {
+        if self.deferred {
+            None
+        } else {
+            self.ready_version()
+        }
+    }
+
+    fn target_supported(&self) -> bool {
+        self.target
+            .as_ref()
+            .is_some_and(|t| !matches!(t, SelfUpdateTarget::Unsupported(_)))
+    }
+
+    /// Is an automatic check due at `now_ms`? Never with auto-update off (zero automatic network
+    /// requests), for an install that cannot update in place, while busy / restarting, or once
+    /// an update is ready; otherwise the first check, then one every 6 hours.
+    pub fn auto_check_due(&self, now_ms: i64) -> bool {
+        self.auto_update
+            && self.target_supported()
+            && !self.is_busy()
+            && !self.restarting
+            && self.ready_version().is_none()
+            && self
+                .last_check_ms
+                .is_none_or(|last| now_ms.saturating_sub(last) >= UPDATE_CHECK_INTERVAL_MS)
+    }
+
+    /// Hold rule: a failed version is not retried automatically; a manual check or a newer
+    /// release releases the hold.
+    pub fn decide_after_check(&self, info: &UpdateInfo, manual: bool) -> UpdateCheckDecision {
+        if !info.update_available {
+            return UpdateCheckDecision::UpToDate;
+        }
+        if !info.supported {
+            return UpdateCheckDecision::Unsupported;
+        }
+        let held = self.held_version.as_deref();
+        if !manual && held.is_some_and(|h| same_version(h, &info.latest)) {
+            return UpdateCheckDecision::Held;
+        }
+        UpdateCheckDecision::Install { release_hold: held.is_some() }
+    }
+
+    /// Copy the engine's shared progress into the stage.
+    pub fn poll_progress(&mut self) {
+        let version = match &self.stage {
+            UpdateStage::Downloading { version, .. }
+            | UpdateStage::Verifying { version }
+            | UpdateStage::Applying { version } => version.clone(),
+            _ => return,
+        };
+        let (phase, received, total) = self.progress.snapshot();
+        self.stage = match phase {
+            SelfUpdatePhase::Downloading => UpdateStage::Downloading { version, received, total },
+            SelfUpdatePhase::Verifying => UpdateStage::Verifying { version },
+            SelfUpdatePhase::Applying => UpdateStage::Applying { version },
+        };
+    }
+
+    /// One-line status for the sidebar / install-tab cards.
+    pub fn status_line(&self) -> String {
+        match &self.stage {
+            UpdateStage::Idle => "확인 전".to_string(),
+            UpdateStage::Checking => "확인 중...".to_string(),
+            UpdateStage::UpToDate { .. } => "최신 버전".to_string(),
+            UpdateStage::Available { version } => {
+                if self.held_version.as_deref().is_some_and(|h| same_version(h, version)) {
+                    format!("v{} 자동 설치 보류 · [확인]으로 다시 시도", plain_version(version))
+                } else {
+                    format!("v{} 사용 가능", plain_version(version))
+                }
+            }
+            UpdateStage::Downloading { version, received, total } => {
+                let v = plain_version(version);
+                match total {
+                    Some(t) if *t > 0 => {
+                        format!("v{v} 다운로드 {}%", received.saturating_mul(100) / t)
+                    }
+                    _ => format!("v{v} 다운로드 {:.1} MB", *received as f64 / 1_048_576.0),
+                }
+            }
+            UpdateStage::Verifying { version } => format!("v{} 검증 중...", plain_version(version)),
+            UpdateStage::Applying { version } => format!("v{} 적용 중...", plain_version(version)),
+            UpdateStage::Ready { version } => format!("v{} 준비됨", plain_version(version)),
+            UpdateStage::Failed { message, .. } => format!("실패: {message}"),
+            UpdateStage::Unsupported { message, .. } => message.clone(),
+        }
+    }
+}
+
+/// Save one preference change in the background (read → change → save); a failure is a toast.
+fn persist_prefs(change: impl FnOnce(&mut backend::GuiPreferences) + Send + 'static) -> Task<Message> {
+    Task::perform(backend::persist_gui_preferences(change), Message::UpdatePrefsSaved)
+}
+
+/// `2.0.20` from `v2.0.20` / `2.0.20`.
+pub fn plain_version(version: &str) -> &str {
+    let v = version.trim();
+    v.strip_prefix('v').unwrap_or(v)
+}
+
+fn same_version(a: &str, b: &str) -> bool {
+    plain_version(a) == plain_version(b)
+}
+
+/// The one-time notice after "지금 재시작하여 적용": shown when the stored previous version
+/// differs from the running one.
+pub fn update_completed_notice(previous: Option<&str>, current: &str) -> Option<String> {
+    let previous = previous.map(plain_version).filter(|p| !p.is_empty())?;
+    let current = plain_version(current);
+    (previous != current)
+        .then(|| format!("TeamProxy가 v{current}로 업데이트되었습니다 (이전 v{previous})"))
+}
+
+/// Release the single-instance lock so the relaunched GUI becomes the primary instance. Only the
+/// last `Arc` really drops the guard; if another holder exists the slot is restored and `false`
+/// returned (relaunching then would only re-activate this process).
+pub fn release_instance_guard<T>(slot: &mut Option<Arc<T>>) -> bool {
+    match slot.take() {
+        None => true,
+        Some(guard) => match Arc::try_unwrap(guard) {
+            Ok(guard) => {
+                drop(guard);
+                true
+            }
+            Err(shared) => {
+                *slot = Some(shared);
+                false
+            }
+        },
+    }
+}
 
 /// What the add-account modal shows (and allows) about the pool's external CLI before login.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -384,6 +614,36 @@ pub enum Message {
     /// Login modal: "CLI 없이 계정만 먼저 등록하기".
     SetCliPreflightSkipped(bool),
 
+    // TeamProxy self-update
+    /// Automatic schedule: run a check when one is due (see [`SelfUpdateUi::auto_check_due`]).
+    UpdateScheduleTick,
+    /// "[확인]" / "[업데이트 확인]": check now (also releases a held version).
+    CheckForUpdate,
+    UpdateCheckFinished {
+        seq: u64,
+        manual: bool,
+        result: Result<Box<UpdateInfo>, SelfUpdateError>,
+    },
+    UpdateProgressTick,
+    CancelUpdate,
+    UpdateInstallFinished {
+        seq: u64,
+        version: String,
+        result: Result<Box<SelfUpdateOutcome>, SelfUpdateError>,
+    },
+    ToggleAutoUpdate(bool),
+    /// "[나중에]": hide the ready banner for this session.
+    DeferUpdate,
+    /// "[지금 재시작하여 적용]".
+    RestartForUpdate,
+    /// The restart's "previous version" was saved and idle servers were moved to the new binary
+    /// (`summary` describes kept / failed ones).
+    UpdateRestartPrepared {
+        saved: Result<(), String>,
+        summary: String,
+    },
+    UpdatePrefsSaved(Result<(), String>),
+
     // Modals, clipboard, browser, toasts
     /// `Esc`: close the topmost modal (confirm dialog first, then the add-account modal).
     EscapePressed,
@@ -463,6 +723,8 @@ pub struct AppState {
     pub external_cli_pool_seq: HashMap<PoolKind, u64>,
     /// The app is exiting and waits for cancelled installs to clean up (no new install starts).
     pub quitting: bool,
+    /// TeamProxy's own updater (banner, sidebar card, install-tab card).
+    pub self_update: SelfUpdateUi,
 }
 
 impl AppState {
@@ -528,6 +790,7 @@ impl AppState {
             external_cli_seq: 0,
             external_cli_pool_seq: HashMap::new(),
             quitting: false,
+            self_update: SelfUpdateUi::default(),
         }
     }
 
@@ -565,7 +828,278 @@ impl AppState {
                 Message::ActionFinished,
             ));
         }
+        tasks.push(state.boot_self_update(&prefs, teamproxy_platform::inspect_self_update_target()));
         (state, Task::batch(tasks))
+    }
+
+    /// Self-update part of the start: clean leftovers of the last swap, show the one-time
+    /// "업데이트되었습니다" notice, and (auto-update on only) schedule the first check.
+    fn boot_self_update(&mut self, prefs: &backend::GuiPreferences, target: SelfUpdateTarget) -> Task<Message> {
+        self.self_update.auto_update = prefs.auto_update;
+        self.self_update.held_version = prefs.held_update_version.clone();
+        if let SelfUpdateTarget::Unsupported(reason) = &target {
+            self.self_update.stage = UpdateStage::Unsupported {
+                reason: *reason,
+                message: unsupported_reason_message(*reason).to_string(),
+            };
+        }
+        self.self_update.target = Some(target);
+        let mut tasks = vec![Task::future(backend::cleanup_self_update_leftovers()).discard()];
+        if prefs.pending_updated_from.is_some() {
+            if let Some(notice) = update_completed_notice(prefs.pending_updated_from.as_deref(), APP_VERSION) {
+                self.push_toast(notice, false);
+            }
+            tasks.push(persist_prefs(|p| p.pending_updated_from = None));
+        }
+        if self.self_update.auto_update {
+            tasks.push(Task::perform(
+                async { tokio::time::sleep(UPDATE_FIRST_CHECK_DELAY).await },
+                |_| Message::UpdateScheduleTick,
+            ));
+        }
+        Task::batch(tasks)
+    }
+
+    /// Start an update check (`manual`: the user pressed a check button).
+    fn start_update_check(&mut self, manual: bool) -> Task<Message> {
+        let su = &mut self.self_update;
+        if su.restarting || su.is_busy() {
+            return Task::none();
+        }
+        if su.ready_version().is_some() {
+            if manual {
+                su.deferred = false;
+            }
+            return Task::none();
+        }
+        let Some(target) = su.target.clone() else {
+            return Task::none();
+        };
+        su.seq = su.seq.saturating_add(1);
+        su.last_check_ms = Some(now_ms());
+        su.stage = UpdateStage::Checking;
+        let seq = su.seq;
+        Task::perform(backend::check_self_update(target), move |res| Message::UpdateCheckFinished {
+            seq,
+            manual,
+            result: res.map(Box::new),
+        })
+    }
+
+    /// Apply a check result: up to date, unsupported, held, or start the install.
+    pub fn apply_update_check(
+        &mut self,
+        seq: u64,
+        manual: bool,
+        result: Result<Box<UpdateInfo>, SelfUpdateError>,
+    ) -> Task<Message> {
+        if seq != self.self_update.seq || !matches!(self.self_update.stage, UpdateStage::Checking) {
+            return Task::none();
+        }
+        let info = match result {
+            Ok(info) => info,
+            Err(err) => {
+                if manual {
+                    self.push_toast(format!("업데이트 확인 실패: {}", err.message), true);
+                }
+                self.self_update.stage = UpdateStage::Failed {
+                    version: None,
+                    kind: err.kind,
+                    message: redact_log_line(&err.message),
+                };
+                return Task::none();
+            }
+        };
+        let decision = self.self_update.decide_after_check(&info, manual);
+        let su = &mut self.self_update;
+        match decision {
+            UpdateCheckDecision::UpToDate => {
+                su.stage = UpdateStage::UpToDate { latest: info.latest.clone() };
+                if manual {
+                    self.push_toast(format!("최신 버전입니다 (v{}).", plain_version(APP_VERSION)), false);
+                }
+                Task::none()
+            }
+            UpdateCheckDecision::Unsupported => {
+                let message = info
+                    .reason
+                    .clone()
+                    .unwrap_or_else(|| "이 설치 위치는 자동 업데이트를 지원하지 않습니다.".to_string());
+                let reason = match su.target {
+                    Some(SelfUpdateTarget::Unsupported(reason)) => reason,
+                    _ => UnsupportedInstallReason::Unknown,
+                };
+                su.stage = UpdateStage::Unsupported { reason, message: message.clone() };
+                if manual {
+                    self.push_toast(
+                        format!("새 버전 v{}이 있지만 {message}", plain_version(&info.latest)),
+                        true,
+                    );
+                }
+                Task::none()
+            }
+            UpdateCheckDecision::Held => {
+                su.stage = UpdateStage::Available { version: info.latest.clone() };
+                Task::none()
+            }
+            UpdateCheckDecision::Install { release_hold } => {
+                let persist = if release_hold {
+                    su.held_version = None;
+                    persist_prefs(|p| p.held_update_version = None)
+                } else {
+                    Task::none()
+                };
+                let Some(target) = su.target.clone() else {
+                    return persist;
+                };
+                let version = info.latest.clone();
+                su.seq = su.seq.saturating_add(1);
+                su.install_is_auto = !manual;
+                su.progress = Arc::new(SelfUpdateProgress::default());
+                let cancel = Arc::new(AtomicBool::new(false));
+                su.cancel = Some(cancel.clone());
+                su.stage = UpdateStage::Downloading { version: version.clone(), received: 0, total: None };
+                let seq = su.seq;
+                let install = Task::perform(
+                    backend::install_self_update(target, su.progress.clone(), cancel),
+                    move |res| Message::UpdateInstallFinished {
+                        seq,
+                        version: version.clone(),
+                        result: res.map(Box::new),
+                    },
+                );
+                Task::batch([persist, install])
+            }
+        }
+    }
+
+    /// Apply an install result: `Ready` on success, the version held on failure (a cancel is not
+    /// a failure: the version stays available and is not held).
+    pub fn apply_update_install(
+        &mut self,
+        seq: u64,
+        version: String,
+        result: Result<Box<SelfUpdateOutcome>, SelfUpdateError>,
+    ) -> Task<Message> {
+        if seq != self.self_update.seq || !self.self_update.is_installing() {
+            return Task::none();
+        }
+        let su = &mut self.self_update;
+        let cancelled = su.cancel.take().is_some_and(|c| c.load(Ordering::SeqCst));
+        match result {
+            Ok(outcome) => match *outcome {
+                SelfUpdateOutcome::Applied { to, .. } => {
+                    su.stage = UpdateStage::Ready { version: to };
+                    su.deferred = false;
+                    if su.held_version.take().is_some() {
+                        return persist_prefs(|p| p.held_update_version = None);
+                    }
+                    Task::none()
+                }
+                SelfUpdateOutcome::UpToDate { latest, .. } => {
+                    su.stage = UpdateStage::UpToDate { latest };
+                    Task::none()
+                }
+            },
+            Err(_) if cancelled => {
+                su.stage = UpdateStage::Available { version };
+                self.push_toast("업데이트 다운로드를 취소했습니다.", false);
+                Task::none()
+            }
+            Err(err) => {
+                let message = redact_log_line(&err.message);
+                su.stage = UpdateStage::Failed {
+                    version: Some(version.clone()),
+                    kind: err.kind,
+                    message: message.clone(),
+                };
+                su.held_version = Some(version.clone());
+                self.push_toast(
+                    format!("v{} 업데이트 실패: {message}", plain_version(&version)),
+                    true,
+                );
+                persist_prefs(move |p| p.held_update_version = Some(version))
+            }
+        }
+    }
+
+    /// "지금 재시작하여 적용" step 1–3: save the previous version for the one-time notice, move
+    /// idle proxy servers onto the new binary (busy ones keep running), cancel CLI installs.
+    /// Steps 4–6 run in [`Self::finish_restart_for_update`] once the first two are done.
+    fn start_restart_for_update(&mut self) -> Task<Message> {
+        if self.self_update.restarting || self.self_update.ready_version().is_none() {
+            return Task::none();
+        }
+        self.self_update.restarting = true;
+        self.busy_action = Some("업데이트 적용을 위해 재시작하는 중...".to_string());
+        // No new install starts and every running one is cancelled before the exit.
+        self.quitting = true;
+        for flag in self.cli_install_cancel.values() {
+            flag.store(true, Ordering::SeqCst);
+        }
+        Task::perform(
+            async {
+                let saved = backend::persist_gui_preferences(|p| {
+                    p.pending_updated_from = Some(APP_VERSION.to_string());
+                })
+                .await;
+                let summary = backend::restart_idle_servers_for_update().await;
+                (saved, summary)
+            },
+            |(saved, summary)| Message::UpdateRestartPrepared { saved, summary },
+        )
+    }
+
+    /// Release the single-instance lock, start the new GUI, then exit. A failed relaunch keeps
+    /// this GUI running (lock re-acquired) and shows why.
+    fn finish_restart_for_update(&mut self, saved: Result<(), String>, summary: String) -> Task<Message> {
+        if let Err(e) = saved {
+            tracing::warn!("업데이트 전 버전 기록 실패: {e}");
+        }
+        let target = self.self_update.target.clone();
+        let failure = if !release_instance_guard(&mut self.instance_guard) {
+            Some("단일 실행 잠금을 해제하지 못했습니다".to_string())
+        } else {
+            match target.as_ref().map(teamproxy_platform::relaunch_self_app) {
+                Some(Ok(())) => None,
+                Some(Err(e)) => Some(format!("새 버전을 실행하지 못했습니다: {e}")),
+                None => Some("설치 위치를 확인하지 못했습니다".to_string()),
+            }
+        };
+        let Some(reason) = failure else {
+            return self.quit_app();
+        };
+        self.self_update.restarting = false;
+        self.quitting = false;
+        self.busy_action = None;
+        let detail = if summary.is_empty() { String::new() } else { format!(" ({summary})") };
+        self.push_toast(
+            format!("{reason} — 앱을 직접 다시 실행하면 새 버전이 적용됩니다{detail}"),
+            true,
+        );
+        if self.instance_guard.is_some() {
+            return Task::none();
+        }
+        self.reacquire_instance_guard()
+    }
+
+    /// After a failed relaunch: take the single-instance lock back (so a later launch still
+    /// activates this window instead of starting a second GUI) with its own activation channel.
+    fn reacquire_instance_guard(&mut self) -> Task<Message> {
+        let Ok(teamproxy_platform::SingleInstanceAcquisition::Primary(guard)) =
+            teamproxy_platform::acquire_gui_single_instance(GUI_INSTANCE_NAME, false)
+        else {
+            return Task::none();
+        };
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<TrayCommand>();
+        guard.set_activation_handler(Arc::new(move || {
+            let _ = tx.send(TrayCommand::OpenDashboard);
+        }));
+        self.instance_guard = Some(Arc::new(guard));
+        let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|cmd| (cmd, rx))
+        });
+        Task::run(stream, Message::TrayEvent)
     }
 
     /// Show a toast. Error text often embeds provider/CLI output, so it is passed through the
@@ -1792,6 +2326,62 @@ impl AppState {
             Message::CancelCliInstall(pool) => {
                 if let Some(flag) = self.cli_install_cancel.get(&pool) {
                     flag.store(true, Ordering::SeqCst);
+                }
+                Task::none()
+            }
+            Message::UpdateScheduleTick => {
+                if self.self_update.auto_check_due(now_ms()) {
+                    self.start_update_check(false)
+                } else {
+                    Task::none()
+                }
+            }
+            Message::CheckForUpdate => self.start_update_check(true),
+            Message::UpdateCheckFinished { seq, manual, result } => {
+                self.apply_update_check(seq, manual, result)
+            }
+            Message::UpdateProgressTick => {
+                self.self_update.poll_progress();
+                Task::none()
+            }
+            Message::CancelUpdate => {
+                if let Some(flag) = &self.self_update.cancel {
+                    flag.store(true, Ordering::SeqCst);
+                }
+                Task::none()
+            }
+            Message::UpdateInstallFinished { seq, version, result } => {
+                self.apply_update_install(seq, version, result)
+            }
+            Message::ToggleAutoUpdate(enable) => {
+                let su = &mut self.self_update;
+                su.auto_update = enable;
+                if !enable && su.install_is_auto {
+                    // Off means no automatic update work at all: stop the automatic download.
+                    if let Some(flag) = &su.cancel {
+                        flag.store(true, Ordering::SeqCst);
+                    }
+                }
+                let save = persist_prefs(move |p| p.auto_update = enable);
+                // Turning it on checks right away when a check is due (never checked / 6 h).
+                let check = if self.self_update.auto_check_due(now_ms()) {
+                    self.start_update_check(false)
+                } else {
+                    Task::none()
+                };
+                Task::batch([save, check])
+            }
+            Message::DeferUpdate => {
+                self.self_update.deferred = true;
+                Task::none()
+            }
+            Message::RestartForUpdate => self.start_restart_for_update(),
+            Message::UpdateRestartPrepared { saved, summary } => {
+                self.finish_restart_for_update(saved, summary)
+            }
+            Message::UpdatePrefsSaved(res) => {
+                if let Err(e) = res {
+                    self.push_toast(e, true);
                 }
                 Task::none()
             }
@@ -3306,5 +3896,387 @@ mod tests {
         assert!(st.external_clis[&PoolKind::Grok].installed);
         assert!(!st.external_clis[&PoolKind::Anthropic].installed);
         assert!(st.agy_custom_oauth);
+    }
+
+    // ── TeamProxy self-update (pure state transitions; no engine call, no network) ──
+
+    fn supported_target() -> SelfUpdateTarget {
+        SelfUpdateTarget::LinuxStaticCli {
+            bin_path: std::path::PathBuf::from("/opt/teamproxy/teamproxy"),
+            arch: "x64".to_string(),
+        }
+    }
+
+    fn update_info(latest: &str, available: bool, supported: bool) -> Box<UpdateInfo> {
+        Box::new(UpdateInfo {
+            current: APP_VERSION.to_string(),
+            latest: latest.to_string(),
+            update_available: available,
+            asset: supported.then(|| format!("TeamProxy-{latest}-linux-x64-musl-cli.tar.gz")),
+            supported,
+            reason: (!supported).then(|| "이 설치 위치는 자동 업데이트를 지원하지 않습니다.".to_string()),
+            release: teamproxy_core::updater::ReleaseInfo {
+                tag: format!("v{latest}"),
+                version: latest.to_string(),
+                assets: Vec::new(),
+                notes: String::new(),
+                via_fallback: false,
+            },
+        })
+    }
+
+    fn update_state(auto_update: bool) -> AppState {
+        let mut st = AppState::initial();
+        st.self_update.auto_update = auto_update;
+        st.self_update.target = Some(supported_target());
+        st
+    }
+
+    fn finish_check(st: &mut AppState, manual: bool, result: Result<Box<UpdateInfo>, SelfUpdateError>) {
+        let seq = st.self_update.seq;
+        let _ = st.update(Message::UpdateCheckFinished { seq, manual, result });
+    }
+
+    fn finish_install(st: &mut AppState, result: Result<SelfUpdateOutcome, SelfUpdateError>) {
+        let seq = st.self_update.seq;
+        let version = match &st.self_update.stage {
+            UpdateStage::Downloading { version, .. }
+            | UpdateStage::Verifying { version }
+            | UpdateStage::Applying { version } => version.clone(),
+            other => panic!("no install running: {other:?}"),
+        };
+        let _ = st.update(Message::UpdateInstallFinished { seq, version, result: result.map(Box::new) });
+    }
+
+    fn applied(to: &str) -> SelfUpdateOutcome {
+        SelfUpdateOutcome::Applied { from: APP_VERSION.to_string(), to: to.to_string(), replaced: Vec::new() }
+    }
+
+    fn failure(kind: teamproxy_core::updater::UpdateFailureKind, message: &str) -> SelfUpdateError {
+        SelfUpdateError::new(kind, message)
+    }
+
+    #[test]
+    fn auto_update_off_never_schedules_a_check_but_manual_check_works() {
+        let mut st = update_state(false);
+        let _ = st.update(Message::UpdateScheduleTick);
+        assert_eq!(st.self_update.stage, UpdateStage::Idle);
+        assert_eq!(st.self_update.seq, 0);
+        assert!(st.self_update.last_check_ms.is_none());
+        assert!(!st.self_update.auto_check_due(now_ms()));
+
+        let _ = st.update(Message::CheckForUpdate);
+        assert_eq!(st.self_update.stage, UpdateStage::Checking);
+        assert_eq!(st.self_update.seq, 1);
+
+        // Auto on, but no inspected target / an install that cannot update in place: no request.
+        let mut st = AppState::initial();
+        assert!(st.self_update.auto_update, "auto-update defaults to on");
+        let _ = st.update(Message::UpdateScheduleTick);
+        assert_eq!(st.self_update.stage, UpdateStage::Idle);
+        st.self_update.target = Some(SelfUpdateTarget::Unsupported(
+            teamproxy_core::updater::UnsupportedInstallReason::DevBuild,
+        ));
+        let _ = st.update(Message::UpdateScheduleTick);
+        assert_eq!(st.self_update.seq, 0);
+    }
+
+    #[test]
+    fn automatic_checks_run_first_and_then_every_six_hours() {
+        let mut st = update_state(true);
+        let now = now_ms();
+        assert!(st.self_update.auto_check_due(now));
+        let _ = st.update(Message::UpdateScheduleTick);
+        assert_eq!(st.self_update.stage, UpdateStage::Checking);
+        // A second tick while a check runs starts nothing.
+        let _ = st.update(Message::UpdateScheduleTick);
+        assert_eq!(st.self_update.seq, 1);
+
+        finish_check(&mut st, false, Ok(update_info(APP_VERSION, false, true)));
+        assert!(matches!(st.self_update.stage, UpdateStage::UpToDate { .. }));
+        assert_eq!(st.self_update.status_line(), "최신 버전");
+        assert!(st.toast.is_none(), "an automatic up-to-date check is silent");
+
+        let last = st.self_update.last_check_ms.unwrap();
+        assert!(!st.self_update.auto_check_due(last + UPDATE_CHECK_INTERVAL_MS - 1));
+        assert!(st.self_update.auto_check_due(last + UPDATE_CHECK_INTERVAL_MS));
+        st.self_update.last_check_ms = Some(now_ms() - UPDATE_CHECK_INTERVAL_MS);
+        let _ = st.update(Message::UpdateScheduleTick);
+        assert_eq!(st.self_update.stage, UpdateStage::Checking);
+        assert_eq!(st.self_update.seq, 2);
+    }
+
+    #[test]
+    fn update_banner_transitions_checking_downloading_ready_and_later_hides_it() {
+        use teamproxy_core::updater::UpdateEvent;
+        let mut st = update_state(true);
+        let _ = st.update(Message::UpdateScheduleTick);
+        finish_check(&mut st, false, Ok(update_info("2.0.21", true, true)));
+        assert_eq!(
+            st.self_update.stage,
+            UpdateStage::Downloading { version: "2.0.21".to_string(), received: 0, total: None }
+        );
+        assert!(st.self_update.install_is_auto && st.self_update.cancel.is_some());
+        assert_eq!(st.self_update.seq, 2, "the install gets its own id");
+        assert!(st.self_update.banner_version().is_none());
+
+        st.self_update.progress.record(&UpdateEvent::Download { received: 50, total: Some(200) });
+        let _ = st.update(Message::UpdateProgressTick);
+        assert_eq!(
+            st.self_update.stage,
+            UpdateStage::Downloading { version: "2.0.21".to_string(), received: 50, total: Some(200) }
+        );
+        assert_eq!(st.self_update.status_line(), "v2.0.21 다운로드 25%");
+        st.self_update.progress.record(&UpdateEvent::Verify { asset: "a.tar.gz".to_string() });
+        let _ = st.update(Message::UpdateProgressTick);
+        assert_eq!(st.self_update.stage, UpdateStage::Verifying { version: "2.0.21".to_string() });
+        st.self_update.progress.record(&UpdateEvent::Apply { version: "2.0.21".to_string() });
+        let _ = st.update(Message::UpdateProgressTick);
+        assert_eq!(st.self_update.stage, UpdateStage::Applying { version: "2.0.21".to_string() });
+
+        finish_install(&mut st, Ok(applied("2.0.21")));
+        assert_eq!(st.self_update.stage, UpdateStage::Ready { version: "2.0.21".to_string() });
+        assert_eq!(st.self_update.banner_version(), Some("2.0.21"));
+        assert_eq!(st.self_update.status_line(), "v2.0.21 준비됨");
+        assert!(st.self_update.cancel.is_none());
+
+        // Ready: no further automatic check.
+        st.self_update.last_check_ms = None;
+        let _ = st.update(Message::UpdateScheduleTick);
+        assert_eq!(st.self_update.stage, UpdateStage::Ready { version: "2.0.21".to_string() });
+
+        // "나중에" hides the banner for this session only; a manual check shows it again.
+        let _ = st.update(Message::DeferUpdate);
+        assert!(st.self_update.banner_version().is_none());
+        assert_eq!(st.self_update.ready_version(), Some("2.0.21"));
+        let _ = st.update(Message::CheckForUpdate);
+        assert_eq!(st.self_update.banner_version(), Some("2.0.21"));
+    }
+
+    #[test]
+    fn a_failed_version_is_held_until_a_manual_check_or_a_newer_release() {
+        use teamproxy_core::updater::UpdateFailureKind;
+        let mut st = update_state(true);
+        let _ = st.update(Message::UpdateScheduleTick);
+        finish_check(&mut st, false, Ok(update_info("2.0.21", true, true)));
+        finish_install(&mut st, Err(failure(UpdateFailureKind::Security, "서명 검증 실패")));
+        assert_eq!(
+            st.self_update.stage,
+            UpdateStage::Failed {
+                version: Some("2.0.21".to_string()),
+                kind: UpdateFailureKind::Security,
+                message: "서명 검증 실패".to_string(),
+            }
+        );
+        assert_eq!(st.self_update.held_version.as_deref(), Some("2.0.21"));
+        assert!(st.toast.as_ref().is_some_and(|t| t.is_error && t.message.contains("2.0.21")));
+
+        // Automatic check: same version → held, nothing downloads.
+        st.self_update.last_check_ms = None;
+        let _ = st.update(Message::UpdateScheduleTick);
+        finish_check(&mut st, false, Ok(update_info("v2.0.21", true, true)));
+        assert_eq!(st.self_update.stage, UpdateStage::Available { version: "v2.0.21".to_string() });
+        assert!(st.self_update.status_line().contains("보류"));
+        assert!(!st.self_update.is_installing());
+
+        // A newer release releases the hold and installs automatically.
+        let mut newer = update_state(true);
+        newer.self_update.held_version = Some("2.0.21".to_string());
+        let _ = newer.update(Message::UpdateScheduleTick);
+        finish_check(&mut newer, false, Ok(update_info("2.0.22", true, true)));
+        assert!(newer.self_update.is_installing());
+        assert!(newer.self_update.held_version.is_none());
+
+        // A manual check retries the held version.
+        let _ = st.update(Message::CheckForUpdate);
+        finish_check(&mut st, true, Ok(update_info("2.0.21", true, true)));
+        assert!(st.self_update.is_installing());
+        assert!(!st.self_update.install_is_auto);
+        assert!(st.self_update.held_version.is_none());
+        finish_install(&mut st, Ok(applied("2.0.21")));
+        assert_eq!(st.self_update.ready_version(), Some("2.0.21"));
+    }
+
+    #[test]
+    fn cancel_and_auto_off_stop_an_install_without_holding_the_version() {
+        use teamproxy_core::updater::UpdateFailureKind;
+        let mut st = update_state(true);
+        let _ = st.update(Message::UpdateScheduleTick);
+        finish_check(&mut st, false, Ok(update_info("2.0.21", true, true)));
+        let flag = st.self_update.cancel.clone().unwrap();
+        let _ = st.update(Message::CancelUpdate);
+        assert!(flag.load(Ordering::SeqCst));
+        finish_install(&mut st, Err(failure(UpdateFailureKind::Other, "다운로드가 취소되었습니다")));
+        assert_eq!(st.self_update.stage, UpdateStage::Available { version: "2.0.21".to_string() });
+        assert!(st.self_update.held_version.is_none());
+        assert!(st.toast.as_ref().is_some_and(|t| !t.is_error));
+
+        // Turning auto-update off cancels an automatic install...
+        st.self_update.last_check_ms = None;
+        let _ = st.update(Message::UpdateScheduleTick);
+        finish_check(&mut st, false, Ok(update_info("2.0.21", true, true)));
+        let flag = st.self_update.cancel.clone().unwrap();
+        let _ = st.update(Message::ToggleAutoUpdate(false));
+        assert!(!st.self_update.auto_update);
+        assert!(flag.load(Ordering::SeqCst));
+
+        // ...but never a manual one.
+        let mut manual = update_state(false);
+        let _ = manual.update(Message::CheckForUpdate);
+        finish_check(&mut manual, true, Ok(update_info("2.0.21", true, true)));
+        let flag = manual.self_update.cancel.clone().unwrap();
+        let _ = manual.update(Message::ToggleAutoUpdate(false));
+        assert!(!flag.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn check_errors_unsupported_installs_and_stale_results() {
+        use teamproxy_core::updater::UpdateFailureKind;
+        let mut st = update_state(true);
+        let _ = st.update(Message::UpdateScheduleTick);
+        finish_check(&mut st, false, Err(failure(UpdateFailureKind::Network, "연결 실패")));
+        assert!(matches!(
+            st.self_update.stage,
+            UpdateStage::Failed { version: None, kind: UpdateFailureKind::Network, .. }
+        ));
+        assert!(st.self_update.held_version.is_none(), "a failed check holds nothing");
+        assert!(st.toast.is_none(), "an automatic check fails quietly");
+
+        let _ = st.update(Message::CheckForUpdate);
+        // A result for an older id is ignored.
+        let _ = st.update(Message::UpdateCheckFinished {
+            seq: st.self_update.seq - 1,
+            manual: true,
+            result: Ok(update_info("2.0.21", true, true)),
+        });
+        assert_eq!(st.self_update.stage, UpdateStage::Checking);
+        finish_check(&mut st, true, Err(failure(UpdateFailureKind::Network, "연결 실패")));
+        assert!(st.toast.as_ref().is_some_and(|t| t.is_error && t.message.contains("연결 실패")));
+
+        let _ = st.update(Message::CheckForUpdate);
+        finish_check(&mut st, true, Ok(update_info("2.0.21", true, false)));
+        assert_eq!(
+            st.self_update.stage,
+            UpdateStage::Unsupported {
+                reason: UnsupportedInstallReason::Unknown,
+                message: "이 설치 위치는 자동 업데이트를 지원하지 않습니다.".to_string(),
+            }
+        );
+        assert!(st.toast.as_ref().is_some_and(|t| t.is_error && t.message.contains("v2.0.21")));
+        assert!(!st.self_update.is_installing());
+
+        let _ = st.update(Message::CheckForUpdate);
+        finish_check(&mut st, true, Ok(update_info(APP_VERSION, false, true)));
+        assert!(st.toast.as_ref().is_some_and(|t| !t.is_error && t.message.contains("최신 버전")));
+
+        // An install result with a stale id changes nothing.
+        let _ = st.update(Message::CheckForUpdate);
+        finish_check(&mut st, true, Ok(update_info("2.0.21", true, true)));
+        let _ = st.update(Message::UpdateInstallFinished {
+            seq: st.self_update.seq - 1,
+            version: "2.0.21".to_string(),
+            result: Ok(Box::new(applied("2.0.21"))),
+        });
+        assert!(st.self_update.is_installing());
+    }
+
+    #[test]
+    fn restart_for_update_runs_once_and_cancels_cli_installs_first() {
+        let mut st = update_state(true);
+        let _ = st.update(Message::RestartForUpdate);
+        assert!(!st.self_update.restarting, "nothing to apply yet");
+
+        st.self_update.stage = UpdateStage::Ready { version: "2.0.21".to_string() };
+        let _ = st.update(Message::StartCliInstall(PoolKind::Grok));
+        let flag = st.cli_install_cancel[&PoolKind::Grok].clone();
+        let _ = st.update(Message::RestartForUpdate);
+        assert!(st.self_update.restarting && st.quitting);
+        assert!(st.busy_action.is_some());
+        assert!(flag.load(Ordering::SeqCst));
+        // No new install and no update check while restarting.
+        let _ = st.update(Message::StartCliInstall(PoolKind::Codex));
+        assert!(!st.cli_progress(PoolKind::Codex).is_running());
+        st.self_update.last_check_ms = None;
+        let _ = st.update(Message::UpdateScheduleTick);
+        assert_eq!(st.self_update.stage, UpdateStage::Ready { version: "2.0.21".to_string() });
+    }
+
+    #[test]
+    fn restart_never_relaunches_while_another_owner_keeps_the_instance_lock() {
+        let dir = std::env::temp_dir().join(format!(
+            "teamproxy-gui-update-lock-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let guard = match teamproxy_platform::acquire_single_instance_in(&dir, "update-test", false).unwrap() {
+            teamproxy_platform::SingleInstanceAcquisition::Primary(g) => Arc::new(g),
+            teamproxy_platform::SingleInstanceAcquisition::Secondary { .. } => panic!("fresh dir is free"),
+        };
+        let extra_owner = guard.clone();
+        let mut st = update_state(true);
+        st.instance_guard = Some(guard);
+        st.self_update.stage = UpdateStage::Ready { version: "2.0.21".to_string() };
+        let _ = st.update(Message::RestartForUpdate);
+        let _ = st.update(Message::UpdateRestartPrepared { saved: Ok(()), summary: String::new() });
+        // The lock could not really be released: the GUI stays, keeps the lock and says why.
+        assert!(!st.self_update.restarting && !st.quitting && st.busy_action.is_none());
+        assert!(st.instance_guard.is_some());
+        assert!(st.toast.as_ref().is_some_and(|t| t.is_error && t.message.contains("잠금")));
+        assert_eq!(st.self_update.ready_version(), Some("2.0.21"));
+        drop(st);
+        drop(extra_owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn instance_guard_is_released_only_by_its_last_owner() {
+        struct Probe(Arc<std::sync::atomic::AtomicUsize>);
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut slot = Some(Arc::new(Probe(drops.clone())));
+        let other = slot.clone();
+        assert!(!release_instance_guard(&mut slot));
+        assert!(slot.is_some(), "a shared guard stays in place");
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        drop(other);
+        assert!(release_instance_guard(&mut slot));
+        assert!(slot.is_none());
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert!(release_instance_guard::<Probe>(&mut None));
+    }
+
+    #[test]
+    fn updated_notice_is_shown_once_after_a_restart() {
+        assert_eq!(
+            update_completed_notice(Some("2.0.19"), "2.0.20").as_deref(),
+            Some("TeamProxy가 v2.0.20로 업데이트되었습니다 (이전 v2.0.19)")
+        );
+        assert_eq!(update_completed_notice(Some("v2.0.20"), "2.0.20"), None);
+        assert_eq!(update_completed_notice(None, "2.0.20"), None);
+        assert_eq!(update_completed_notice(Some(" "), "2.0.20"), None);
+
+        let mut st = AppState::initial();
+        let prefs = backend::GuiPreferences {
+            auto_update: false,
+            held_update_version: Some("2.0.30".to_string()),
+            pending_updated_from: Some("2.0.0".to_string()),
+            ..backend::GuiPreferences::default()
+        };
+        let _ = st.boot_self_update(&prefs, supported_target());
+        assert!(!st.self_update.auto_update);
+        assert_eq!(st.self_update.held_version.as_deref(), Some("2.0.30"));
+        assert_eq!(st.self_update.target, Some(supported_target()));
+        assert_eq!(st.self_update.stage, UpdateStage::Idle);
+        let toast = st.toast.as_ref().expect("one-time notice");
+        assert!(!toast.is_error);
+        assert_eq!(
+            toast.message,
+            format!("TeamProxy가 v{APP_VERSION}로 업데이트되었습니다 (이전 v2.0.0)")
+        );
     }
 }

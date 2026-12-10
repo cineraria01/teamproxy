@@ -447,23 +447,27 @@ pub fn write_atomic_file(path: &Path, content: &[u8], secret_mode: bool) -> Resu
             return Err(err.into());
         }
     }
-    // Windows AV / search indexer retry loop (~1.4s total across 8 attempts).
-    let mut last_err = None;
-    for attempt in 1..=8u64 {
-        match fs::rename(&tmp, path) {
+    if let Err(err) = rename_with_retry(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+/// `fs::rename` with the Windows AV / search indexer retry loop (~1.4s total across 8 attempts):
+/// a scanner briefly holding a freshly written file makes the first rename fail.
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut attempt = 1u64;
+    loop {
+        match fs::rename(from, to) {
             Ok(()) => return Ok(()),
-            Err(err) => {
-                last_err = Some(err);
-                if attempt < 8 {
-                    thread::sleep(Duration::from_millis(50 * attempt));
-                }
+            Err(err) if attempt >= 8 => return Err(err),
+            Err(_) => {
+                thread::sleep(Duration::from_millis(50 * attempt));
+                attempt += 1;
             }
         }
     }
-    let _ = fs::remove_file(&tmp);
-    Err(last_err
-        .map(anyhow::Error::from)
-        .unwrap_or_else(|| anyhow!("atomic rename failed")))
 }
 
 /// Where `create_multicall_link` puts `alias_name` in `bin_dir`: a `<alias>.cmd` launcher shim.
@@ -963,4 +967,60 @@ pub(crate) fn acquire_single_instance(
         }
         Err(fs::TryLockError::Error(err)) => Err(err.into()),
     }
+}
+
+// --- Self-update -------------------------------------------------------------------------------
+
+pub(crate) const INSTALL_OS: crate::InstallOs = crate::InstallOs::Windows;
+
+/// Win32 `DETACHED_PROCESS` / `CREATE_NEW_PROCESS_GROUP`: the relaunched GUI gets no console and
+/// is not in this process's Ctrl-C group, so it outlives the GUI that is about to exit.
+const DETACHED_PROCESS: u32 = 0x0000_0008;
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+pub(crate) fn self_update_facts(exe: &Path) -> crate::InstallFacts {
+    crate::InstallFacts {
+        os: INSTALL_OS,
+        temp_dirs: crate::temp_dir_candidates(&["TEMP", "TMP"], &[], false),
+        read_only_volume: false,
+        siblings: crate::existing_siblings(exe, &[crate::WINDOWS_GUI_NAME, crate::WINDOWS_CLI_NAME]),
+    }
+}
+
+/// `WindowsDesktop`: rename the running `.exe`s aside (`.exe.old`) and move the new copies in,
+/// with the AV-retrying rename; see `crate::swap_windows_binaries_with`.
+pub(crate) fn apply_staged_self_update(
+    target: &crate::SelfUpdateTarget,
+    staged_dir: &Path,
+) -> std::result::Result<crate::AppliedSelfUpdate, crate::SelfUpdateError> {
+    let crate::SelfUpdateTarget::WindowsDesktop { install_dir, has_gui, has_cli, .. } = target else {
+        return Err(crate::foreign_target_error(target));
+    };
+    let names = crate::windows_desktop_file_names(*has_gui, *has_cli);
+    crate::swap_windows_binaries_with(install_dir, staged_dir, &names, &rename_with_retry)
+        .map(|replaced| crate::AppliedSelfUpdate { replaced })
+}
+
+/// Start the new `teamproxy-gui.exe` detached (no console, own process group, null stdio).
+pub(crate) fn relaunch_self_app(target: &crate::SelfUpdateTarget) -> Result<()> {
+    let crate::SelfUpdateTarget::WindowsDesktop { install_dir, has_gui: true, .. } = target else {
+        return Err(crate::foreign_target_error(target).into());
+    };
+    let gui = install_dir.join(crate::WINDOWS_GUI_NAME);
+    Command::new(&gui)
+        .current_dir(install_dir)
+        .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("새 TeamProxy GUI 실행 실패: {}", gui.display()))?;
+    Ok(())
+}
+
+pub(crate) fn extract_macos_app_zip(
+    _zip_path: &Path,
+    _dest_dir: &Path,
+) -> std::result::Result<(), crate::SelfUpdateError> {
+    Err(crate::macos_only_error())
 }

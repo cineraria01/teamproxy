@@ -9,7 +9,7 @@ pub mod sidebar;
 
 use crate::state::{AppState, Message, NavTab};
 use crate::theme;
-use iced::widget::{container, row, scrollable, stack};
+use iced::widget::{column, container, row, scrollable, stack};
 use iced::{Alignment, Element, Length};
 
 pub fn view(state: &AppState) -> Element<'_, Message> {
@@ -22,18 +22,22 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
         NavTab::Install => install::view(state),
     };
 
-    let main_pane = container(
-        scrollable(container(main_content).padding(24).width(Length::Fill))
-            .direction(scrollable::Direction::Vertical(
-                scrollable::Scrollbar::new()
-                    .width(5)
-                    .scroller_width(5)
-                    .margin(2),
-            ))
-            .style(theme::scrollable_style(mode))
-            .width(Length::Fill)
-            .height(Length::Fill),
-    )
+    let main_scroll = scrollable(container(main_content).padding(24).width(Length::Fill))
+        .direction(scrollable::Direction::Vertical(
+            scrollable::Scrollbar::new()
+                .width(5)
+                .scroller_width(5)
+                .margin(2),
+        ))
+        .style(theme::scrollable_style(mode))
+        .width(Length::Fill)
+        .height(Length::Fill);
+    // "새 버전이 준비되었습니다" banner pinned at the top of the main area (does not scroll).
+    let main_column = match install::update_banner(state) {
+        Some(banner) => column![banner, main_scroll],
+        None => column![main_scroll],
+    };
+    let main_pane = container(main_column.width(Length::Fill).height(Length::Fill))
     .width(Length::Fill)
     .height(Length::Fill)
     .style(theme::app_bg_style(mode));

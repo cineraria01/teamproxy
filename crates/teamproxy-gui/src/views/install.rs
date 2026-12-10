@@ -1,11 +1,13 @@
 //! CLI multicall links, OS auto-start service installer, and quick command helper view.
 
-use crate::backend::{log_tail, pool_display_label, ExternalCliStatusVm};
+use crate::backend::{log_tail, pool_display_label, ExternalCliStatusVm, APP_VERSION};
 use crate::state::{
-    AppState, CliInstallProgress, Message, CLI_LOG_PREVIEW_LINES, CLI_LOG_VIEWER_LINES,
+    plain_version, AppState, CliInstallProgress, Message, CLI_LOG_PREVIEW_LINES,
+    CLI_LOG_VIEWER_LINES,
 };
 use crate::theme::{self, AppThemeMode};
 use teamproxy_core::cli_tools::{ExternalCliSpec, ALL_EXTERNAL_CLIS};
+use teamproxy_core::updater::{UpdateFailureKind, UpdateStage};
 use iced::widget::{button, checkbox, column, container, row, rule, space, text};
 use iced::{Alignment, Element, Length};
 
@@ -194,10 +196,153 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
     .padding(20)
     .style(theme::card_style(mode));
 
-    column![header, action_card, external_cli_card(state), status_card, cmds_card]
+    column![header, self_update_card(state), action_card, external_cli_card(state), status_card, cmds_card]
         .spacing(18)
         .width(Length::Fill)
         .into()
+}
+
+/// Top-pinned "새 버전이 준비되었습니다" banner (`None` unless an update is ready and not deferred).
+pub fn update_banner(state: &AppState) -> Option<Element<'_, Message>> {
+    let version = state.self_update.banner_version()?;
+    let mode = state.theme_mode;
+    let p = theme::palette(mode);
+    let restarting = state.self_update.restarting;
+    let banner = container(
+        row![
+            column![
+                text(format!("새 버전 v{}가 준비되었습니다", plain_version(version)))
+                    .size(14)
+                    .color(p.text),
+                text(format!(
+                    "현재 v{} · 재시작하면 새 버전이 적용됩니다 (진행 중인 요청이 있는 풀 서버는 유지됩니다)",
+                    plain_version(APP_VERSION)
+                ))
+                .size(11)
+                .color(p.text_muted),
+            ]
+            .spacing(2),
+            space::horizontal(),
+            button(text(if restarting { "재시작하는 중..." } else { "지금 재시작하여 적용" }).size(13))
+                .padding([7, 16])
+                .style(theme::btn_primary(mode))
+                .on_press_maybe((!restarting).then_some(Message::RestartForUpdate)),
+            button(text("나중에").size(13))
+                .padding([7, 14])
+                .style(theme::btn_secondary(mode))
+                .on_press_maybe((!restarting).then_some(Message::DeferUpdate)),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .padding([10, 18])
+    .style(theme::alert_box_style(p.accent_soft, p.accent));
+    Some(banner.into())
+}
+
+/// "TeamProxy 업데이트" card: version, auto-update switch, manual check, progress and errors.
+fn self_update_card(state: &AppState) -> Element<'_, Message> {
+    let mode = state.theme_mode;
+    let p = theme::palette(mode);
+    let su = &state.self_update;
+
+    let auto_btn = if su.auto_update {
+        button(text("자동 업데이트 켜짐").size(12))
+            .padding([6, 12])
+            .style(theme::btn_success(mode))
+            .on_press(Message::ToggleAutoUpdate(false))
+    } else {
+        button(text("자동 업데이트 꺼짐").size(12))
+            .padding([6, 12])
+            .style(theme::btn_secondary(mode))
+            .on_press(Message::ToggleAutoUpdate(true))
+    };
+    let action: Element<'_, Message> = if su.is_installing() {
+        button(text("취소").size(12))
+            .padding([6, 12])
+            .style(theme::btn_danger(mode))
+            .on_press(Message::CancelUpdate)
+            .into()
+    } else {
+        button(text(if su.is_busy() { "확인 중..." } else { "업데이트 확인" }).size(12))
+            .padding([6, 12])
+            .style(theme::btn_primary(mode))
+            .on_press_maybe((!su.is_busy() && !su.restarting).then_some(Message::CheckForUpdate))
+            .into()
+    };
+
+    let header = row![
+        column![
+            text("TeamProxy 업데이트").size(16).color(p.text),
+            text(format!(
+                "현재 버전 v{} · 서명(Ed25519)과 체크섬을 검증한 뒤 안전하게 교체합니다",
+                plain_version(APP_VERSION)
+            ))
+            .size(12)
+            .color(p.text_muted),
+        ]
+        .spacing(3),
+        space::horizontal(),
+        auto_btn,
+        action,
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    let status_color = match su.stage {
+        UpdateStage::Failed { .. } | UpdateStage::Unsupported { .. } => p.danger,
+        UpdateStage::Ready { .. } => p.success,
+        _ => p.text_muted,
+    };
+    let mut col = column![
+        header,
+        text(format!("상태: {}", su.status_line())).size(12).color(status_color),
+    ]
+    .spacing(8);
+    if let UpdateStage::Failed { kind, .. } = &su.stage {
+        col = col.push(
+            container(text(update_failure_hint(*kind)).size(12).color(p.danger))
+                .width(Length::Fill)
+                .padding([8, 12])
+                .style(theme::alert_box_style(p.danger_soft, p.danger)),
+        );
+    }
+    col = col.push(
+        text(if su.auto_update {
+            "자동 업데이트: 시작 5초 뒤와 6시간마다 새 버전을 확인해 내려받아 둡니다. 적용은 재시작할 때만 합니다."
+        } else {
+            "자동 업데이트가 꺼져 있어 [업데이트 확인]을 누를 때만 확인합니다."
+        })
+        .size(11)
+        .color(p.text_dim),
+    );
+
+    container(col)
+        .width(Length::Fill)
+        .padding(20)
+        .style(theme::card_style(mode))
+        .into()
+}
+
+/// What the user can do about a failed update.
+fn update_failure_hint(kind: UpdateFailureKind) -> &'static str {
+    match kind {
+        UpdateFailureKind::Security => {
+            "보안 검증(서명·체크섬)에 실패해 설치하지 않았습니다. 이 버전은 자동으로 다시 시도하지 않습니다 — 공식 릴리스 페이지에서 직접 받으세요."
+        }
+        UpdateFailureKind::Network => {
+            "네트워크 오류입니다. 연결을 확인한 뒤 [업데이트 확인]으로 다시 시도하세요."
+        }
+        UpdateFailureKind::Unwritable => {
+            "설치 폴더에 쓸 권한이 없습니다. 쓰기 가능한 폴더(예: 사용자 폴더)로 옮기거나 관리자 권한으로 업데이트하세요."
+        }
+        UpdateFailureKind::DiskFull => "디스크 공간이 부족합니다. 공간을 확보한 뒤 다시 시도하세요.",
+        UpdateFailureKind::UnsupportedPath => {
+            "이 위치에서 실행 중인 앱은 자체 업데이트할 수 없습니다. 앱을 설치 폴더로 옮긴 뒤 실행하세요."
+        }
+        UpdateFailureKind::Other => "업데이트에 실패했습니다. [업데이트 확인]으로 다시 시도하세요.",
+    }
 }
 
 /// "외부 AI CLI 도구" card: the five pool CLIs with their detected state and one-click install.

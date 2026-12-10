@@ -1887,28 +1887,460 @@ pub fn current_release_arch() -> &'static str {
     }
 }
 
+/// Why the running install cannot be updated in place, as a Korean one-line guidance.
+impl UnsupportedInstallReason {
+    pub fn guidance(self) -> &'static str {
+        match self {
+            Self::TempFolder => {
+                "임시 폴더(압축 파일 안 등)에서 실행 중이라 자동 업데이트를 할 수 없습니다. 압축을 푼 뒤 고정된 폴더로 옮겨 실행하세요."
+            }
+            Self::MacAppTranslocation => {
+                "macOS 격리 실행(App Translocation) 상태라 업데이트할 수 없습니다. TeamProxy.app을 응용 프로그램 폴더로 옮긴 뒤 다시 실행하세요."
+            }
+            Self::ReadOnlyVolume => {
+                "읽기 전용 볼륨(디스크 이미지 등)에서 실행 중이라 업데이트할 수 없습니다. 응용 프로그램 폴더로 복사한 뒤 실행하세요."
+            }
+            Self::DevBuild => "개발 빌드(target/debug·target/release)는 자동 업데이트하지 않습니다.",
+            Self::Unknown => "실행 파일 위치를 확인할 수 없어 자동 업데이트를 할 수 없습니다.",
+        }
+    }
+}
+
+/// Binary / bundle names inside the release archives and installs.
+pub(crate) const UNIX_CLI_NAME: &str = "teamproxy";
+pub(crate) const UNIX_GUI_NAME: &str = "teamproxy-gui";
+pub(crate) const WINDOWS_CLI_NAME: &str = "teamproxy.exe";
+pub(crate) const WINDOWS_GUI_NAME: &str = "teamproxy-gui.exe";
+pub(crate) const MACOS_APP_NAME: &str = "TeamProxy.app";
+/// Every name a swap ever creates a leftover next to (see [`is_self_update_leftover`]).
+const SELF_UPDATE_FILE_NAMES: [&str; 5] =
+    [UNIX_CLI_NAME, UNIX_GUI_NAME, WINDOWS_CLI_NAME, WINDOWS_GUI_NAME, MACOS_APP_NAME];
+/// Leftovers younger than this may belong to an update still running in another process.
+const SELF_UPDATE_LEFTOVER_MIN_AGE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// The only Apple team a downloaded `TeamProxy.app` may be signed by (SuyaLabs, Hyeongsu Kim).
+pub const SELF_UPDATE_REQUIRED_TEAM: &str = "9LNWS9X5P2";
+/// Selvi's team: must never sign a SuyaLabs program.
+const SELF_UPDATE_FORBIDDEN_TEAM: &str = "22SPZTUMWM";
+
+/// Which OS's install-shape rules apply. Each `imp` names its own (`imp::INSTALL_OS`); the pure
+/// classifier takes it as a value so every OS's rules are tested on any host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// A build constructs only its own OS's variant (`imp::INSTALL_OS`); the tests construct all three.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) enum InstallOs {
+    Macos,
+    Linux,
+    Windows,
+}
+
+/// OS facts about where an executable lives, gathered by `imp::self_update_facts`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InstallFacts {
+    pub(crate) os: InstallOs,
+    /// Temp folders (raw and canonical spellings); an exe under any of them is `TempFolder`.
+    pub(crate) temp_dirs: Vec<PathBuf>,
+    /// macOS: the exe's file system is mounted read-only (`statfs` `MNT_RDONLY`).
+    pub(crate) read_only_volume: bool,
+    /// TeamProxy binary names present in the exe's folder (the exe itself included).
+    pub(crate) siblings: Vec<String>,
+}
+
 /// The standalone-CLI target for this OS (`LinuxStaticCli` on Linux, `UnixCliBinary` on macOS,
 /// `WindowsDesktop { has_cli }` on Windows) — lets tests and callers build a CLI target without a `#[cfg]`.
 pub fn standalone_cli_target(bin_path: &Path, arch: &str) -> SelfUpdateTarget {
-    let _ = (bin_path, arch);
-    todo!("platform lane")
+    standalone_cli_target_for(imp::INSTALL_OS, bin_path, arch)
+}
+
+pub(crate) fn standalone_cli_target_for(os: InstallOs, bin_path: &Path, arch: &str) -> SelfUpdateTarget {
+    let arch = arch.to_string();
+    match os {
+        InstallOs::Linux => SelfUpdateTarget::LinuxStaticCli { bin_path: bin_path.to_path_buf(), arch },
+        InstallOs::Macos => SelfUpdateTarget::UnixCliBinary { bin_path: bin_path.to_path_buf(), arch },
+        InstallOs::Windows => SelfUpdateTarget::WindowsDesktop {
+            install_dir: parent_dir(bin_path),
+            has_gui: false,
+            has_cli: true,
+            arch,
+        },
+    }
 }
 
 /// Classify the running executable ([`std::env::current_exe`]).
 pub fn inspect_self_update_target() -> SelfUpdateTarget {
-    todo!("platform lane")
+    match std::env::current_exe() {
+        Ok(exe) => inspect_self_update_target_for(&resolve_self_exe(exe)),
+        Err(_) => SelfUpdateTarget::Unsupported(UnsupportedInstallReason::Unknown),
+    }
 }
 
 /// Classify an arbitrary executable path (testable seam behind [`inspect_self_update_target`]).
 pub fn inspect_self_update_target_for(exe: &Path) -> SelfUpdateTarget {
-    let _ = exe;
-    todo!("platform lane")
+    let facts = imp::self_update_facts(exe);
+    classify_self_update_target(exe, current_release_arch(), &facts)
+}
+
+/// `current_exe()` with multicall symlinks (`~/.local/bin/teamclaude` → the real binary) resolved.
+/// Windows keeps the plain path: its aliases are `.cmd` shims, and a canonical `\\?\C:\…` path
+/// would never compare equal to `%TEMP%`.
+fn resolve_self_exe(exe: PathBuf) -> PathBuf {
+    if imp::INSTALL_OS == InstallOs::Windows {
+        return exe;
+    }
+    std::fs::canonicalize(&exe).unwrap_or(exe)
+}
+
+/// The pure install-shape rules (see [`SelfUpdateTarget`]); every OS fact comes from `facts`.
+pub(crate) fn classify_self_update_target(exe: &Path, arch: &str, facts: &InstallFacts) -> SelfUpdateTarget {
+    use UnsupportedInstallReason as R;
+    let ignore_case = facts.os == InstallOs::Windows;
+    if is_dev_build_path(exe, ignore_case) {
+        return SelfUpdateTarget::Unsupported(R::DevBuild);
+    }
+    if exe.file_name().is_none() {
+        return SelfUpdateTarget::Unsupported(R::Unknown);
+    }
+    let in_temp = facts.temp_dirs.iter().any(|dir| path_is_under(exe, dir, ignore_case));
+    let has_sibling = |name: &str| {
+        facts
+            .siblings
+            .iter()
+            .any(|s| if ignore_case { s.eq_ignore_ascii_case(name) } else { s == name })
+    };
+    let arch = arch.to_string();
+    match facts.os {
+        InstallOs::Macos => {
+            if normal_components(exe).any(|c| c == "AppTranslocation") {
+                SelfUpdateTarget::Unsupported(R::MacAppTranslocation)
+            } else if exe.starts_with("/Volumes") || facts.read_only_volume {
+                SelfUpdateTarget::Unsupported(R::ReadOnlyVolume)
+            } else if in_temp || is_macos_var_folders_temp(exe) {
+                SelfUpdateTarget::Unsupported(R::TempFolder)
+            } else if let Some(app_bundle) = macos_app_bundle_of(exe) {
+                SelfUpdateTarget::MacosAppBundle { app_bundle, arch }
+            } else {
+                SelfUpdateTarget::UnixCliBinary { bin_path: exe.to_path_buf(), arch }
+            }
+        }
+        InstallOs::Linux => {
+            if in_temp {
+                SelfUpdateTarget::Unsupported(R::TempFolder)
+            } else if has_sibling(UNIX_GUI_NAME) {
+                SelfUpdateTarget::LinuxDesktop { install_dir: parent_dir(exe), arch }
+            } else {
+                SelfUpdateTarget::LinuxStaticCli { bin_path: exe.to_path_buf(), arch }
+            }
+        }
+        InstallOs::Windows => {
+            if in_temp {
+                SelfUpdateTarget::Unsupported(R::TempFolder)
+            } else {
+                SelfUpdateTarget::WindowsDesktop {
+                    install_dir: parent_dir(exe),
+                    has_gui: has_sibling(WINDOWS_GUI_NAME),
+                    has_cli: has_sibling(WINDOWS_CLI_NAME),
+                    arch,
+                }
+            }
+        }
+    }
+}
+
+fn normal_components(path: &Path) -> impl Iterator<Item = std::borrow::Cow<'_, str>> {
+    path.components().filter_map(|c| match c {
+        std::path::Component::Normal(s) => Some(s.to_string_lossy()),
+        _ => None,
+    })
+}
+
+/// `cargo` output: a `target` folder followed by `debug`/`release`, directly or after a target
+/// triple (`target/x86_64-pc-windows-msvc/release/…`).
+fn is_dev_build_path(exe: &Path, ignore_case: bool) -> bool {
+    let eq = |a: &str, b: &str| if ignore_case { a.eq_ignore_ascii_case(b) } else { a == b };
+    let dirs: Vec<_> = normal_components(exe.parent().unwrap_or(Path::new(""))).collect();
+    let is_profile = |i: usize| dirs.get(i).is_some_and(|c| eq(c, "debug") || eq(c, "release"));
+    (0..dirs.len()).any(|i| eq(&dirs[i], "target") && (is_profile(i + 1) || is_profile(i + 2)))
+}
+
+/// `path` lies inside `dir` (component-wise; case-insensitive on Windows). A `dir` without any
+/// named component (empty, `/`, `C:\`) never matches, so a bad `TMPDIR` cannot mark everything.
+fn path_is_under(path: &Path, dir: &Path, ignore_case: bool) -> bool {
+    if normal_components(dir).next().is_none() {
+        return false;
+    }
+    let mut inner = path.components();
+    dir.components().all(|d| {
+        inner.next().is_some_and(|p| {
+            let (p, d) = (p.as_os_str().to_string_lossy(), d.as_os_str().to_string_lossy());
+            if ignore_case { p.eq_ignore_ascii_case(&d) } else { p == d }
+        })
+    })
+}
+
+/// macOS per-user temp: `/var/folders/<a>/<b>/T/…` (or its `/private` spelling).
+fn is_macos_var_folders_temp(path: &Path) -> bool {
+    let parts: Vec<_> = normal_components(path).collect();
+    let rest = match parts.first().map(|c| c.as_ref()) {
+        Some("private") => &parts[1..],
+        _ => &parts[..],
+    };
+    rest.len() > 5 && rest[0] == "var" && rest[1] == "folders" && rest[4] == "T"
+}
+
+/// `<x>.app` when `exe` is `<x>.app/Contents/MacOS/<exe>`.
+fn macos_app_bundle_of(exe: &Path) -> Option<PathBuf> {
+    let macos_dir = exe.parent()?;
+    let contents = macos_dir.parent()?;
+    let app = contents.parent()?;
+    (macos_dir.file_name()? == "MacOS" && contents.file_name()? == "Contents" && app.extension()? == "app")
+        .then(|| app.to_path_buf())
+}
+
+/// The folder holding `path` (`.` for a bare file name).
+fn parent_dir(path: &Path) -> PathBuf {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    }
+}
+
+/// Temp-folder candidates: the given env vars, [`std::env::temp_dir`], fixed paths, and (Unix)
+/// their canonical spellings (`/var/folders/…` → `/private/var/folders/…`).
+pub(crate) fn temp_dir_candidates(env_keys: &[&str], fixed: &[&str], canonicalize: bool) -> Vec<PathBuf> {
+    fn push(out: &mut Vec<PathBuf>, p: PathBuf) {
+        if !p.as_os_str().is_empty() && !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    let mut out = Vec::new();
+    for key in env_keys {
+        if let Some(v) = std::env::var_os(key) {
+            push(&mut out, PathBuf::from(v));
+        }
+    }
+    push(&mut out, std::env::temp_dir());
+    for f in fixed {
+        push(&mut out, PathBuf::from(f));
+    }
+    if canonicalize {
+        for p in out.clone() {
+            if let Ok(c) = std::fs::canonicalize(&p) {
+                push(&mut out, c);
+            }
+        }
+    }
+    out
+}
+
+/// Which of `names` exist as files in `exe`'s folder.
+pub(crate) fn existing_siblings(exe: &Path, names: &[&str]) -> Vec<String> {
+    let dir = parent_dir(exe);
+    names.iter().filter(|n| dir.join(n).is_file()).map(|n| n.to_string()).collect()
+}
+
+/// Files a Windows desktop swap replaces, GUI first.
+pub(crate) fn windows_desktop_file_names(has_gui: bool, has_cli: bool) -> Vec<&'static str> {
+    [(has_gui, WINDOWS_GUI_NAME), (has_cli, WINDOWS_CLI_NAME)]
+        .into_iter()
+        .filter_map(|(has, name)| has.then_some(name))
+        .collect()
+}
+
+/// Every path an update of `target` replaces (the `.app` bundle, or each binary).
+fn self_update_replace_paths(target: &SelfUpdateTarget) -> Vec<PathBuf> {
+    match target {
+        SelfUpdateTarget::MacosAppBundle { app_bundle, .. } => vec![app_bundle.clone()],
+        SelfUpdateTarget::UnixCliBinary { bin_path, .. } | SelfUpdateTarget::LinuxStaticCli { bin_path, .. } => {
+            vec![bin_path.clone()]
+        }
+        SelfUpdateTarget::LinuxDesktop { install_dir, .. } => {
+            vec![install_dir.join(UNIX_CLI_NAME), install_dir.join(UNIX_GUI_NAME)]
+        }
+        SelfUpdateTarget::WindowsDesktop { install_dir, has_gui, has_cli, .. } => {
+            windows_desktop_file_names(*has_gui, *has_cli)
+                .into_iter()
+                .map(|n| install_dir.join(n))
+                .collect()
+        }
+        SelfUpdateTarget::Unsupported(_) => Vec::new(),
+    }
+}
+
+pub(crate) fn unsupported_install_error(reason: UnsupportedInstallReason) -> SelfUpdateError {
+    SelfUpdateError::new(UpdateFailureKind::UnsupportedPath, reason.guidance())
+}
+
+/// A target shape this OS cannot apply (e.g. a `MacosAppBundle` handed to the Linux updater).
+pub(crate) fn foreign_target_error(target: &SelfUpdateTarget) -> SelfUpdateError {
+    match target {
+        SelfUpdateTarget::Unsupported(reason) => unsupported_install_error(*reason),
+        other => SelfUpdateError::new(
+            UpdateFailureKind::UnsupportedPath,
+            format!("이 운영체제({})에서는 이 설치 형태를 업데이트할 수 없습니다: {other:?}", platform_name()),
+        ),
+    }
+}
+
+/// Classify an I/O failure for the user-facing guidance.
+fn io_failure_kind(err: &std::io::Error) -> UpdateFailureKind {
+    use std::io::ErrorKind as K;
+    match err.kind() {
+        K::PermissionDenied | K::ReadOnlyFilesystem => UpdateFailureKind::Unwritable,
+        K::StorageFull | K::QuotaExceeded => UpdateFailureKind::DiskFull,
+        _ => UpdateFailureKind::Other,
+    }
+}
+
+pub(crate) fn self_update_io_error(what: &str, path: &Path, err: &std::io::Error) -> SelfUpdateError {
+    let kind = io_failure_kind(err);
+    let hint = match kind {
+        UpdateFailureKind::Unwritable => {
+            " 관리자 권한으로 실행하거나, 내 계정이 쓸 수 있는 폴더에 TeamProxy를 다시 설치하세요."
+        }
+        UpdateFailureKind::DiskFull => " 디스크 공간을 확보한 뒤 다시 시도하세요.",
+        _ => "",
+    };
+    SelfUpdateError::new(kind, format!("{what} 실패 ({}): {err}.{hint}", path.display()))
+}
+
+fn random_hex_suffix() -> String {
+    use rand::RngCore;
+    let mut bytes = [0u8; 8];
+    rand::rng().fill_bytes(&mut bytes);
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// `<dir>/.<name>.<tag>-<16 hex>` next to `path` (tags: `new`, `old`, `stage`, `probe`).
+pub(crate) fn sibling_update_path(path: &Path, tag: &str) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| UNIX_CLI_NAME.to_string());
+    parent_dir(path).join(format!(".{name}.{tag}-{}", random_hex_suffix()))
+}
+
+/// `true` only for names a swap creates: `.<n>.{new,old,stage,probe}-<hex>` and, for the Windows
+/// `.exe` names, `<n>.old` / `<n>.old-<hex>` — never a user's own `teamproxy.old` backup.
+pub(crate) fn is_self_update_leftover(name: &str) -> bool {
+    let hex_tail = |rest: &str| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_hexdigit());
+    SELF_UPDATE_FILE_NAMES.iter().any(|n| {
+        ["new", "old", "stage", "probe"]
+            .iter()
+            .any(|tag| name.strip_prefix(&format!(".{n}.{tag}-")).is_some_and(hex_tail))
+            || (n.ends_with(".exe")
+                && (name == format!("{n}.old")
+                    || name.strip_prefix(&format!("{n}.old-")).is_some_and(hex_tail)))
+    })
+}
+
+/// Remove swap leftovers in `dir` at least `min_age` old (younger ones may belong to an update
+/// running right now in another process). Errors are ignored (a running Windows `.exe.old` stays
+/// locked until its process exits).
+fn cleanup_self_update_leftovers_in(dir: &Path, min_age: std::time::Duration) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_str().is_some_and(is_self_update_leftover) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+        let age = meta
+            .modified()
+            .map(|m| now.duration_since(m).unwrap_or_default())
+            .unwrap_or_default();
+        if age < min_age {
+            continue;
+        }
+        let _ = if meta.is_dir() { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
+    }
+}
+
+/// Check `codesign -dv --verbose=4` output: every `TeamIdentifier=` line must be SuyaLabs'
+/// ([`SELF_UPDATE_REQUIRED_TEAM`]) and Selvi's team must not appear anywhere. Ad-hoc / unsigned
+/// (`TeamIdentifier=not set`, or no line at all) fails. Failures are `Security`.
+pub fn verify_suyalabs_team_identifier(details: &str) -> std::result::Result<(), SelfUpdateError> {
+    let deny = |msg: String| Err(SelfUpdateError::new(UpdateFailureKind::Security, msg));
+    if details.contains(SELF_UPDATE_FORBIDDEN_TEAM) {
+        return deny(format!(
+            "보안 차단: 서명에 셀비 팀 ID({SELF_UPDATE_FORBIDDEN_TEAM})가 있습니다. 수야랩스 서명본만 설치합니다."
+        ));
+    }
+    let teams: Vec<&str> = details
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("TeamIdentifier="))
+        .map(str::trim)
+        .collect();
+    if teams.is_empty() {
+        return deny("보안 차단: 새 버전에 코드 서명 팀 정보(TeamIdentifier)가 없습니다.".to_string());
+    }
+    if let Some(other) = teams.iter().find(|t| **t != SELF_UPDATE_REQUIRED_TEAM) {
+        return deny(format!(
+            "보안 차단: 서명 TeamIdentifier={other} — 수야랩스 팀 ID({SELF_UPDATE_REQUIRED_TEAM})여야 합니다."
+        ));
+    }
+    Ok(())
 }
 
 /// Probe that every file the update replaces can be written (`Unwritable` otherwise).
 pub fn check_self_update_writable(target: &SelfUpdateTarget) -> std::result::Result<(), SelfUpdateError> {
-    let _ = target;
-    todo!("platform lane")
+    if let SelfUpdateTarget::Unsupported(reason) = target {
+        return Err(unsupported_install_error(*reason));
+    }
+    let paths = self_update_replace_paths(target);
+    if paths.is_empty() {
+        return Err(SelfUpdateError::new(
+            UpdateFailureKind::Other,
+            "설치 폴더에 교체할 TeamProxy 실행 파일이 없습니다.",
+        ));
+    }
+    // A swap creates a temp next to each file and renames it over: the folder must be writable.
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for dir in paths.iter().map(|p| parent_dir(p)) {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    for dir in &dirs {
+        let probe = sibling_update_path(&dir.join(UNIX_CLI_NAME), "probe");
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&probe) {
+            Ok(file) => {
+                drop(file);
+                let _ = std::fs::remove_file(&probe);
+            }
+            Err(err) if io_failure_kind(&err) == UpdateFailureKind::DiskFull => {
+                return Err(self_update_io_error("설치 폴더 쓰기 확인", dir, &err));
+            }
+            Err(err) => {
+                return Err(SelfUpdateError::new(
+                    UpdateFailureKind::Unwritable,
+                    format!(
+                        "설치 폴더({})에 쓸 수 없어 업데이트할 수 없습니다: {err}. 관리자 권한으로 실행하거나, 내 계정이 쓸 수 있는 폴더에 TeamProxy를 다시 설치하세요.",
+                        dir.display()
+                    ),
+                ));
+            }
+        }
+    }
+    // The current files must at least be readable (a missing one is created by the swap).
+    for path in &paths {
+        let readable = match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => Err(e),
+            Ok(m) if m.is_dir() => std::fs::read_dir(path).map(drop),
+            Ok(_) => std::fs::File::open(path).map(drop),
+        };
+        if let Err(err) = readable {
+            return Err(SelfUpdateError::new(
+                UpdateFailureKind::Unwritable,
+                format!(
+                    "현재 설치 파일({})을 열 수 없어 업데이트할 수 없습니다: {err}. 관리자 권한으로 실행하거나 다시 설치하세요.",
+                    path.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Atomically swap the running install for the extracted release in `staged_dir`
@@ -1918,26 +2350,271 @@ pub fn apply_staged_self_update(
     target: &SelfUpdateTarget,
     staged_dir: &Path,
 ) -> std::result::Result<AppliedSelfUpdate, SelfUpdateError> {
-    let _ = (target, staged_dir);
-    todo!("platform lane")
+    if let SelfUpdateTarget::Unsupported(reason) = target {
+        return Err(unsupported_install_error(*reason));
+    }
+    imp::apply_staged_self_update(target, staged_dir)
+}
+
+/// Every staged source must be a regular file before any original is touched.
+fn require_staged_files<'a>(
+    sources: impl IntoIterator<Item = &'a PathBuf>,
+) -> std::result::Result<(), SelfUpdateError> {
+    for src in sources {
+        if !src.is_file() {
+            let name = src.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            return Err(SelfUpdateError::new(
+                UpdateFailureKind::Other,
+                format!("업데이트 파일에 {name}이(가) 없습니다 ({}). 기존 설치는 그대로입니다.", src.display()),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn remove_paths<'a>(paths: impl IntoIterator<Item = &'a PathBuf>) {
+    for p in paths {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+/// Copy `src` to a fresh hidden temp next to `dest` (`.<name>.new-<hex>`, 0755 on Unix), fsynced.
+/// On failure nothing is left behind.
+fn copy_to_sibling_temp(src: &Path, dest: &Path) -> std::result::Result<PathBuf, SelfUpdateError> {
+    let tmp = sibling_update_path(dest, "new");
+    let mut out = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(|e| self_update_io_error("새 실행 파일 임시 복사", &tmp, &e))?;
+    let copied = (|| -> std::io::Result<()> {
+        let mut input = std::fs::File::open(src)?;
+        std::io::copy(&mut input, &mut out)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            out.set_permissions(std::fs::Permissions::from_mode(0o755))?;
+        }
+        out.sync_all()
+    })();
+    drop(out);
+    match copied {
+        Ok(()) => Ok(tmp),
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(self_update_io_error("새 실행 파일 임시 복사", &tmp, &err))
+        }
+    }
+}
+
+/// Unix binary replace shared by macOS (`UnixCliBinary`) and Linux (`LinuxStaticCli`,
+/// `LinuxDesktop`): see [`replace_unix_binaries_with`].
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn apply_unix_binaries(
+    target: &SelfUpdateTarget,
+    staged_dir: &Path,
+) -> std::result::Result<AppliedSelfUpdate, SelfUpdateError> {
+    let pairs = match target {
+        SelfUpdateTarget::UnixCliBinary { bin_path, .. } | SelfUpdateTarget::LinuxStaticCli { bin_path, .. } => {
+            vec![(staged_dir.join(UNIX_CLI_NAME), bin_path.clone())]
+        }
+        SelfUpdateTarget::LinuxDesktop { install_dir, .. } => [UNIX_CLI_NAME, UNIX_GUI_NAME]
+            .iter()
+            .map(|n| (staged_dir.join(n), install_dir.join(n)))
+            .collect(),
+        other => return Err(foreign_target_error(other)),
+    };
+    replace_unix_binaries_with(&pairs, &|from, to| std::fs::rename(from, to))
+        .map(|replaced| AppliedSelfUpdate { replaced })
+}
+
+/// Replace each `(staged, dest)` binary: (1) copy every new binary next to its destination
+/// (0755) before touching any original, (2) hard-link a backup of each existing original,
+/// (3) `rename(2)` each copy over its original — atomic per file, so a running process keeps its
+/// old inode and a new start sees either the old or the new file, never a partial one. A failure
+/// at any step removes every temp, and in step 3 puts the already-replaced originals back, so the
+/// install stays byte-for-byte as it was. `rename` is the step-3 seam (tests inject failures).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn replace_unix_binaries_with(
+    pairs: &[(PathBuf, PathBuf)],
+    rename: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
+) -> std::result::Result<Vec<PathBuf>, SelfUpdateError> {
+    require_staged_files(pairs.iter().map(|(src, _)| src))?;
+    let mut temps = Vec::with_capacity(pairs.len());
+    for (src, dest) in pairs {
+        match copy_to_sibling_temp(src, dest) {
+            Ok(tmp) => temps.push(tmp),
+            Err(err) => {
+                remove_paths(&temps);
+                return Err(err);
+            }
+        }
+    }
+    let mut backups: Vec<Option<PathBuf>> = Vec::with_capacity(pairs.len());
+    for (_, dest) in pairs {
+        if std::fs::symlink_metadata(dest).is_err() {
+            backups.push(None);
+            continue;
+        }
+        let backup = sibling_update_path(dest, "old");
+        match std::fs::hard_link(dest, &backup).or_else(|_| std::fs::copy(dest, &backup).map(drop)) {
+            Ok(()) => backups.push(Some(backup)),
+            Err(err) => {
+                let _ = std::fs::remove_file(&backup);
+                remove_paths(&temps);
+                remove_paths(backups.iter().flatten());
+                return Err(self_update_io_error("기존 실행 파일 백업", dest, &err));
+            }
+        }
+    }
+    for (i, ((_, dest), tmp)) in pairs.iter().zip(&temps).enumerate() {
+        if let Err(err) = rename(tmp, dest) {
+            for ((_, done), backup) in pairs[..i].iter().zip(&backups) {
+                match backup {
+                    Some(b) => {
+                        let _ = std::fs::rename(b, done);
+                    }
+                    None => {
+                        let _ = std::fs::remove_file(done);
+                    }
+                }
+            }
+            remove_paths(&temps[i..]);
+            remove_paths(backups[i..].iter().flatten());
+            return Err(self_update_io_error("새 실행 파일로 교체", dest, &err));
+        }
+    }
+    remove_paths(backups.iter().flatten());
+    Ok(pairs.iter().map(|(_, dest)| dest.clone()).collect())
+}
+
+/// Windows swap of `names` in `install_dir` from `staged_dir`. A running `.exe` cannot be
+/// overwritten or deleted but can be renamed, so per file: copy the new one to `.<name>.new-<hex>`
+/// (all copies first), move the original to `<name>.old` (`<name>.old-<hex>` when an older,
+/// still-locked `.old` is in the way), then move the copy into place. Any failure moves every
+/// original back and removes the temps. `rename` is the retrying rename of the OS layer (tests
+/// inject failures); built under `test` everywhere so the rollback is checked on every host.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn swap_windows_binaries_with(
+    install_dir: &Path,
+    staged_dir: &Path,
+    names: &[&str],
+    rename: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
+) -> std::result::Result<Vec<PathBuf>, SelfUpdateError> {
+    if names.is_empty() {
+        return Err(SelfUpdateError::new(
+            UpdateFailureKind::Other,
+            "설치 폴더에 교체할 TeamProxy 실행 파일(teamproxy-gui.exe·teamproxy.exe)이 없습니다.",
+        ));
+    }
+    let pairs: Vec<(PathBuf, PathBuf)> =
+        names.iter().map(|n| (staged_dir.join(n), install_dir.join(n))).collect();
+    require_staged_files(pairs.iter().map(|(src, _)| src))?;
+    let mut temps = Vec::with_capacity(pairs.len());
+    for (src, dest) in &pairs {
+        match copy_to_sibling_temp(src, dest) {
+            Ok(tmp) => temps.push(tmp),
+            Err(err) => {
+                remove_paths(&temps);
+                return Err(err);
+            }
+        }
+    }
+    // (dest, where its original went — `None` when there was no original)
+    let mut done: Vec<(PathBuf, Option<PathBuf>)> = Vec::with_capacity(pairs.len());
+    let roll_back = |done: &[(PathBuf, Option<PathBuf>)]| {
+        for (dest, old) in done.iter().rev() {
+            match old {
+                Some(old) => {
+                    let _ = rename(old, dest);
+                }
+                None => {
+                    let _ = std::fs::remove_file(dest);
+                }
+            }
+        }
+    };
+    for (i, ((_, dest), tmp)) in pairs.iter().zip(&temps).enumerate() {
+        let old = if std::fs::symlink_metadata(dest).is_ok() {
+            let old = windows_old_path(dest);
+            if let Err(err) = rename(dest, &old) {
+                roll_back(&done);
+                remove_paths(&temps[i..]);
+                return Err(self_update_io_error("기존 실행 파일 이동", dest, &err));
+            }
+            Some(old)
+        } else {
+            None
+        };
+        done.push((dest.clone(), old));
+        if let Err(err) = rename(tmp, dest) {
+            roll_back(&done);
+            remove_paths(&temps[i..]);
+            return Err(self_update_io_error("새 실행 파일로 교체", dest, &err));
+        }
+    }
+    // A running exe's `.old` stays locked until it exits; `cleanup_old_update_files` retries later.
+    for old in done.iter().filter_map(|(_, old)| old.as_ref()) {
+        let _ = std::fs::remove_file(old);
+    }
+    Ok(pairs.into_iter().map(|(_, dest)| dest).collect())
+}
+
+/// `<name>.old` next to `dest`, cleared first; `<name>.old-<hex>` when an earlier `.old` cannot be
+/// removed (still running from a previous swap).
+#[cfg(any(target_os = "windows", test))]
+fn windows_old_path(dest: &Path) -> PathBuf {
+    let name = dest.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let plain = parent_dir(dest).join(format!("{name}.old"));
+    if std::fs::symlink_metadata(&plain).is_err() || std::fs::remove_file(&plain).is_ok() {
+        plain
+    } else {
+        parent_dir(dest).join(format!("{name}.old-{}", random_hex_suffix()))
+    }
 }
 
 /// Start the (new) GUI as a detached process: `open -n <app>` on macOS, the new exe elsewhere.
 pub fn relaunch_self_app(target: &SelfUpdateTarget) -> Result<()> {
-    let _ = target;
-    todo!("platform lane")
+    match target {
+        SelfUpdateTarget::Unsupported(reason) => anyhow::bail!(reason.guidance()),
+        SelfUpdateTarget::UnixCliBinary { .. }
+        | SelfUpdateTarget::LinuxStaticCli { .. }
+        | SelfUpdateTarget::WindowsDesktop { has_gui: false, .. } => {
+            anyhow::bail!("CLI 설치에는 다시 실행할 TeamProxy GUI가 없습니다.")
+        }
+        _ => imp::relaunch_self_app(target),
+    }
 }
 
-/// Remove leftovers of earlier swaps next to the running exe (Windows `*.exe.old`); errors ignored.
+/// Remove leftovers of earlier swaps next to the running exe (Windows `*.exe.old`, stale
+/// `.<name>.new-*` temps, macOS `.TeamProxy.app.stage-*`); errors ignored.
 pub fn cleanup_old_update_files() {
-    todo!("platform lane")
+    let Ok(exe) = std::env::current_exe() else { return };
+    let exe = resolve_self_exe(exe);
+    let mut dirs = vec![parent_dir(&exe)];
+    for dir in self_update_replace_paths(&inspect_self_update_target_for(&exe)).iter().map(|p| parent_dir(p)) {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    for dir in &dirs {
+        cleanup_self_update_leftovers_in(dir, SELF_UPDATE_LEFTOVER_MIN_AGE);
+    }
 }
 
 /// macOS: extract a `.app.zip` with `ditto -x -k` (keeps code signature, symlinks, xattrs).
 /// The caller (core) has already validated every entry against zip-slip. Other OSes: error.
 pub fn extract_macos_app_zip(zip_path: &Path, dest_dir: &Path) -> std::result::Result<(), SelfUpdateError> {
-    let _ = (zip_path, dest_dir);
-    todo!("platform lane")
+    imp::extract_macos_app_zip(zip_path, dest_dir)
+}
+
+/// The non-macOS answer for [`extract_macos_app_zip`].
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub(crate) fn macos_only_error() -> SelfUpdateError {
+    SelfUpdateError::new(
+        UpdateFailureKind::UnsupportedPath,
+        format!("macOS 앱 압축(.app.zip) 풀기는 macOS에서만 합니다 (현재 {}).", platform_name()),
+    )
 }
 
 #[cfg(test)]
@@ -3532,5 +4209,556 @@ read -r line || echo "stdin=eof"
         let pid = pid.lock().unwrap().expect("grandchild pid printed");
         assert!(gone_within(pid, Duration::from_secs(5)), "grandchild {pid} orphaned");
         assert_no_scratch_left(&parent.0);
+    }
+}
+
+#[cfg(test)]
+mod self_update_tests {
+    use super::*;
+    use std::time::Duration;
+    use UnsupportedInstallReason as R;
+
+    /// A fresh, empty directory per test (removed by the guard).
+    fn fresh_dir(tag: &str) -> TempDirGuard {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "tp-selfupd-{tag}-{}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed),
+            random_hex_suffix()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        TempDirGuard(dir)
+    }
+
+    fn listing(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn write(path: &Path, bytes: &[u8]) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    fn facts(os: InstallOs, temp_dirs: &[&str], read_only_volume: bool, siblings: &[&str]) -> InstallFacts {
+        InstallFacts {
+            os,
+            temp_dirs: temp_dirs.iter().map(PathBuf::from).collect(),
+            read_only_volume,
+            siblings: siblings.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    fn classify(exe: &str, f: &InstallFacts) -> SelfUpdateTarget {
+        classify_self_update_target(Path::new(exe), "arm64", f)
+    }
+
+    #[test]
+    fn classifier_marks_dev_builds_on_every_os() {
+        let unsupported = SelfUpdateTarget::Unsupported(R::DevBuild);
+        let mac = facts(InstallOs::Macos, &[], false, &[]);
+        let linux = facts(InstallOs::Linux, &[], false, &[UNIX_CLI_NAME]);
+        let win = facts(InstallOs::Windows, &[], false, &[WINDOWS_GUI_NAME]);
+        assert_eq!(classify("/home/u/src/teamproxy/target/release/teamproxy", &linux), unsupported);
+        assert_eq!(classify("/home/u/src/teamproxy/target/debug/deps/teamproxy-0a1b", &linux), unsupported);
+        assert_eq!(classify("/Users/u/src/tp/target/debug/teamproxy-gui", &mac), unsupported);
+        assert_eq!(
+            classify("/Users/u/src/tp/target/aarch64-apple-darwin/release/TeamProxy.app/Contents/MacOS/teamproxy-gui", &mac),
+            unsupported
+        );
+        assert_eq!(
+            classify("C:/src/tp/target/x86_64-pc-windows-msvc/release/teamproxy-gui.exe", &win),
+            unsupported
+        );
+        assert_eq!(classify("C:/src/tp/Target/Release/teamproxy-gui.exe", &win), unsupported, "Windows ignores case");
+        // A folder merely named like cargo output is not a dev build.
+        assert!(matches!(
+            classify("/opt/target-app/release-notes/teamproxy", &linux),
+            SelfUpdateTarget::LinuxStaticCli { .. }
+        ));
+        // The exe's own name never counts as a folder.
+        assert!(matches!(classify("/opt/target/release", &linux), SelfUpdateTarget::LinuxStaticCli { .. }));
+    }
+
+    #[test]
+    fn classifier_macos_rules() {
+        let mac = facts(InstallOs::Macos, &["/private/var/folders/ab/cd/T", "/tmp"], false, &[]);
+        assert_eq!(
+            classify(
+                "/private/var/folders/ab/cd/T/AppTranslocation/1F2E/d/TeamProxy.app/Contents/MacOS/teamproxy-gui",
+                &mac
+            ),
+            SelfUpdateTarget::Unsupported(R::MacAppTranslocation),
+            "translocation wins over the temp folder it lives in"
+        );
+        assert_eq!(
+            classify("/Volumes/TeamProxy 2.0.20/TeamProxy.app/Contents/MacOS/teamproxy-gui", &mac),
+            SelfUpdateTarget::Unsupported(R::ReadOnlyVolume)
+        );
+        let read_only = facts(InstallOs::Macos, &[], true, &[]);
+        assert_eq!(
+            classify("/Applications/TeamProxy.app/Contents/MacOS/teamproxy-gui", &read_only),
+            SelfUpdateTarget::Unsupported(R::ReadOnlyVolume)
+        );
+        assert_eq!(classify("/tmp/x/teamproxy", &mac), SelfUpdateTarget::Unsupported(R::TempFolder));
+        // `/var/folders/<a>/<b>/T` is temp even when `$TMPDIR` names another user's folder.
+        let no_temp = facts(InstallOs::Macos, &[], false, &[]);
+        for exe in ["/var/folders/zz/yy/T/dl/teamproxy", "/private/var/folders/zz/yy/T/TeamProxy.app/Contents/MacOS/teamproxy-gui"] {
+            assert_eq!(classify(exe, &no_temp), SelfUpdateTarget::Unsupported(R::TempFolder), "{exe}");
+        }
+        // `/var/folders/<a>/<b>/C` (caches) is not the temp folder.
+        assert!(matches!(classify("/var/folders/zz/yy/C/x/teamproxy", &no_temp), SelfUpdateTarget::UnixCliBinary { .. }));
+        assert_eq!(
+            classify("/Applications/TeamProxy.app/Contents/MacOS/teamproxy-gui", &mac),
+            SelfUpdateTarget::MacosAppBundle { app_bundle: PathBuf::from("/Applications/TeamProxy.app"), arch: "arm64".into() }
+        );
+        assert_eq!(
+            classify("/Users/u/Applications/TeamProxy.app/Contents/MacOS/teamproxy", &mac),
+            SelfUpdateTarget::MacosAppBundle {
+                app_bundle: PathBuf::from("/Users/u/Applications/TeamProxy.app"),
+                arch: "arm64".into()
+            }
+        );
+        assert_eq!(
+            classify("/usr/local/bin/teamproxy", &mac),
+            SelfUpdateTarget::UnixCliBinary { bin_path: PathBuf::from("/usr/local/bin/teamproxy"), arch: "arm64".into() }
+        );
+        // Not a bundle layout (`MacOS` not under `Contents`).
+        assert!(matches!(
+            classify("/Applications/TeamProxy.app/MacOS/teamproxy-gui", &mac),
+            SelfUpdateTarget::UnixCliBinary { .. }
+        ));
+    }
+
+    #[test]
+    fn classifier_linux_rules() {
+        let temp = facts(InstallOs::Linux, &["/tmp", "/run/user/1000/tmp"], false, &[UNIX_GUI_NAME, UNIX_CLI_NAME]);
+        assert_eq!(classify("/tmp/TeamProxy-2.0.20-linux-x64/teamproxy-gui", &temp), SelfUpdateTarget::Unsupported(R::TempFolder));
+        assert_eq!(classify("/run/user/1000/tmp/teamproxy", &temp), SelfUpdateTarget::Unsupported(R::TempFolder));
+        // `/tmpfoo` is not under `/tmp`.
+        assert!(matches!(classify("/tmpfoo/teamproxy", &temp), SelfUpdateTarget::LinuxDesktop { .. }));
+        let desktop = facts(InstallOs::Linux, &["/tmp"], false, &[UNIX_GUI_NAME, UNIX_CLI_NAME]);
+        let expected = SelfUpdateTarget::LinuxDesktop { install_dir: PathBuf::from("/opt/teamproxy"), arch: "arm64".into() };
+        assert_eq!(classify("/opt/teamproxy/teamproxy", &desktop), expected);
+        assert_eq!(classify("/opt/teamproxy/teamproxy-gui", &desktop), expected);
+        let cli = facts(InstallOs::Linux, &["/tmp"], false, &[UNIX_CLI_NAME]);
+        assert_eq!(
+            classify("/home/u/.local/bin/teamproxy", &cli),
+            SelfUpdateTarget::LinuxStaticCli { bin_path: PathBuf::from("/home/u/.local/bin/teamproxy"), arch: "arm64".into() }
+        );
+        // A temp dir without any named component (bad `TMPDIR=/`) never marks everything as temp.
+        let bad = facts(InstallOs::Linux, &["/", ""], false, &[UNIX_CLI_NAME]);
+        assert!(matches!(classify("/usr/bin/teamproxy", &bad), SelfUpdateTarget::LinuxStaticCli { .. }));
+        assert_eq!(classify("", &cli), SelfUpdateTarget::Unsupported(R::Unknown));
+    }
+
+    #[test]
+    fn classifier_windows_rules() {
+        let temp = facts(InstallOs::Windows, &["c:/users/u/appdata/local/temp"], false, &[WINDOWS_GUI_NAME, WINDOWS_CLI_NAME]);
+        assert_eq!(
+            classify("C:/Users/u/AppData/Local/Temp/Temp1_TeamProxy-2.0.20-windows-x64.zip/teamproxy-gui.exe", &temp),
+            SelfUpdateTarget::Unsupported(R::TempFolder),
+            "a double-clicked ZIP runs from %TEMP% (compared case-insensitively)"
+        );
+        assert_eq!(
+            classify("C:/Apps/TeamProxy/teamproxy-gui.exe", &temp),
+            SelfUpdateTarget::WindowsDesktop {
+                install_dir: PathBuf::from("C:/Apps/TeamProxy"),
+                has_gui: true,
+                has_cli: true,
+                arch: "arm64".into()
+            }
+        );
+        let gui_only = facts(InstallOs::Windows, &[], false, &["TEAMPROXY-GUI.EXE"]);
+        assert_eq!(
+            classify("D:/TeamProxy/TeamProxy-GUI.exe", &gui_only),
+            SelfUpdateTarget::WindowsDesktop {
+                install_dir: PathBuf::from("D:/TeamProxy"),
+                has_gui: true,
+                has_cli: false,
+                arch: "arm64".into()
+            }
+        );
+    }
+
+    #[test]
+    fn standalone_cli_target_per_os() {
+        let bin = Path::new("/home/u/.local/bin/teamproxy");
+        assert_eq!(
+            standalone_cli_target_for(InstallOs::Linux, bin, "x64"),
+            SelfUpdateTarget::LinuxStaticCli { bin_path: bin.to_path_buf(), arch: "x64".into() }
+        );
+        assert_eq!(
+            standalone_cli_target_for(InstallOs::Macos, bin, "arm64"),
+            SelfUpdateTarget::UnixCliBinary { bin_path: bin.to_path_buf(), arch: "arm64".into() }
+        );
+        assert_eq!(
+            standalone_cli_target_for(InstallOs::Windows, Path::new("C:/tp/teamproxy.exe"), "x64"),
+            SelfUpdateTarget::WindowsDesktop {
+                install_dir: PathBuf::from("C:/tp"),
+                has_gui: false,
+                has_cli: true,
+                arch: "x64".into()
+            }
+        );
+        assert_eq!(standalone_cli_target(bin, "x64"), standalone_cli_target_for(imp::INSTALL_OS, bin, "x64"));
+    }
+
+    #[test]
+    fn inspect_real_exe_in_temp_is_refused() {
+        let dir = fresh_dir("inspect");
+        let exe = dir.0.join(if imp::INSTALL_OS == InstallOs::Windows { WINDOWS_GUI_NAME } else { UNIX_CLI_NAME });
+        write(&exe, b"bin");
+        assert_eq!(inspect_self_update_target_for(&exe), SelfUpdateTarget::Unsupported(R::TempFolder));
+        let target = inspect_self_update_target_for(&exe);
+        assert_eq!(check_self_update_writable(&target).unwrap_err().kind, UpdateFailureKind::UnsupportedPath);
+        assert_eq!(apply_staged_self_update(&target, &dir.0).unwrap_err().kind, UpdateFailureKind::UnsupportedPath);
+        assert_eq!(listing(&dir.0).len(), 1, "nothing touched");
+    }
+
+    #[test]
+    fn unsupported_targets_are_refused_with_guidance() {
+        let staged = fresh_dir("unsupported");
+        for reason in [R::TempFolder, R::MacAppTranslocation, R::ReadOnlyVolume, R::DevBuild, R::Unknown] {
+            let target = SelfUpdateTarget::Unsupported(reason);
+            let err = apply_staged_self_update(&target, &staged.0).unwrap_err();
+            assert_eq!(err.kind, UpdateFailureKind::UnsupportedPath);
+            assert_eq!(err.message, reason.guidance());
+            assert_eq!(check_self_update_writable(&target).unwrap_err().kind, UpdateFailureKind::UnsupportedPath);
+            assert!(relaunch_self_app(&target).is_err());
+        }
+        let cli = standalone_cli_target(&staged.0.join("teamproxy"), current_release_arch());
+        assert!(relaunch_self_app(&cli).unwrap_err().to_string().contains("CLI"));
+    }
+
+    #[test]
+    fn writable_probe_accepts_a_writable_folder_and_leaves_nothing() {
+        let dir = fresh_dir("probe-ok");
+        let bin = dir.0.join("teamproxy");
+        write(&bin, b"old");
+        check_self_update_writable(&standalone_cli_target(&bin, current_release_arch())).unwrap();
+        assert_eq!(listing(&dir.0), vec!["teamproxy".to_string()]);
+        // A missing desktop file is created by the swap, so it is not an error.
+        check_self_update_writable(&SelfUpdateTarget::LinuxDesktop { install_dir: dir.0.clone(), arch: "x64".into() })
+            .unwrap();
+        assert_eq!(listing(&dir.0), vec!["teamproxy".to_string()]);
+    }
+
+    #[test]
+    fn writable_probe_rejects_a_folder_it_cannot_create_files_in() {
+        // The "folder" is a regular file: creating anything inside fails for every user, root too.
+        let dir = fresh_dir("probe-bad");
+        let not_a_dir = dir.0.join("blocker");
+        write(&not_a_dir, b"x");
+        let target = standalone_cli_target(&not_a_dir.join("teamproxy"), current_release_arch());
+        let err = check_self_update_writable(&target).unwrap_err();
+        assert_eq!(err.kind, UpdateFailureKind::Unwritable);
+        assert!(err.message.contains("관리자 권한"), "{}", err.message);
+        // Nothing to replace at all.
+        let empty = SelfUpdateTarget::WindowsDesktop { install_dir: dir.0.clone(), has_gui: false, has_cli: false, arch: "x64".into() };
+        assert_eq!(check_self_update_writable(&empty).unwrap_err().kind, UpdateFailureKind::Other);
+    }
+
+    #[test]
+    fn leftover_names_match_only_what_a_swap_creates() {
+        for name in [
+            ".teamproxy.new-0123456789abcdef",
+            ".teamproxy-gui.old-00ff",
+            ".TeamProxy.app.stage-deadbeef",
+            ".teamproxy.probe-aa",
+            ".teamproxy.exe.new-1f",
+            "teamproxy.exe.old",
+            "teamproxy-gui.exe.old",
+            "teamproxy-gui.exe.old-abcdef01",
+        ] {
+            assert!(is_self_update_leftover(name), "{name}");
+        }
+        for name in [
+            "teamproxy",
+            "teamproxy.old",
+            "teamproxy-gui.old",
+            ".teamproxy.new-",
+            ".teamproxy.new-xyz",
+            ".teamproxy.backup-00",
+            ".other.new-00",
+            "teamproxy.exe",
+            "teamproxy.exe.old.bak",
+            "TeamProxy.app",
+            "notes.txt",
+        ] {
+            assert!(!is_self_update_leftover(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn leftover_cleanup_removes_only_old_enough_leftovers() {
+        let dir = fresh_dir("cleanup");
+        let keep = ["teamproxy", "teamproxy.old", "notes.txt"];
+        for name in keep {
+            write(&dir.0.join(name), b"keep");
+        }
+        write(&dir.0.join(".teamproxy.new-00aa"), b"tmp");
+        write(&dir.0.join("teamproxy.exe.old"), b"old exe");
+        write(&dir.0.join(".TeamProxy.app.stage-beef").join("Contents").join("Info.plist"), b"plist");
+        // Young leftovers may belong to an update running right now: kept.
+        cleanup_self_update_leftovers_in(&dir.0, Duration::from_secs(3600));
+        assert_eq!(listing(&dir.0).len(), 6);
+        cleanup_self_update_leftovers_in(&dir.0, Duration::ZERO);
+        let mut expected: Vec<String> = keep.iter().map(|s| s.to_string()).collect();
+        expected.sort();
+        assert_eq!(listing(&dir.0), expected);
+        // A missing folder is ignored.
+        cleanup_self_update_leftovers_in(&dir.0.join("missing"), Duration::ZERO);
+        // The public entry point never panics (it scans the test binary's own folder).
+        cleanup_old_update_files();
+    }
+
+    #[test]
+    fn codesign_team_must_be_suyalabs_only() {
+        let ok = "Executable=/x/TeamProxy.app/Contents/MacOS/teamproxy-gui\n\
+                  Authority=Developer ID Application: Hyeongsu Kim (9LNWS9X5P2)\n\
+                  TeamIdentifier=9LNWS9X5P2\n";
+        assert!(verify_suyalabs_team_identifier(ok).is_ok());
+        for bad in [
+            "TeamIdentifier=22SPZTUMWM\n",
+            "TeamIdentifier=9LNWS9X5P2\nAuthority=Developer ID Application: X (22SPZTUMWM)\n",
+            "TeamIdentifier=not set\n",
+            "Signature=adhoc\n",
+            "",
+            "TeamIdentifier=9LNWS9X5P2\nTeamIdentifier=ABCDE12345\n",
+        ] {
+            let err = verify_suyalabs_team_identifier(bad).unwrap_err();
+            assert_eq!(err.kind, UpdateFailureKind::Security, "{bad:?}");
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn macos_zip_extraction_is_macos_only() {
+        let dir = fresh_dir("ditto");
+        let err = extract_macos_app_zip(&dir.0.join("a.app.zip"), &dir.0).unwrap_err();
+        assert_eq!(err.kind, UpdateFailureKind::UnsupportedPath);
+    }
+
+    // --- Unix atomic replace -------------------------------------------------------------------
+
+    #[cfg(unix)]
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_cli_replace_swaps_bytes_sets_0755_and_leaves_no_temp() {
+        use std::os::unix::fs::PermissionsExt;
+        let install = fresh_dir("unix-ok");
+        let staged = fresh_dir("unix-ok-staged");
+        let bin = install.0.join("teamproxy");
+        write(&bin, b"old binary v2.0.19");
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // A process holding the old file keeps reading the old inode after the swap.
+        let held = std::fs::File::open(&bin).unwrap();
+        write(&staged.0.join("teamproxy"), b"new binary v2.0.20");
+        let target = standalone_cli_target(&bin, current_release_arch());
+        check_self_update_writable(&target).unwrap();
+        let applied = apply_staged_self_update(&target, &staged.0).unwrap();
+        assert_eq!(applied.replaced, vec![bin.clone()]);
+        assert_eq!(std::fs::read(&bin).unwrap(), b"new binary v2.0.20");
+        assert_eq!(mode(&bin), 0o755);
+        assert_eq!(listing(&install.0), vec!["teamproxy".to_string()], "no temp or backup left");
+        let mut old = String::new();
+        std::io::Read::read_to_string(&mut &held, &mut old).unwrap();
+        assert_eq!(old, "old binary v2.0.19");
+        // The staged copy is left for the caller to discard.
+        assert!(staged.0.join("teamproxy").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_desktop_replace_swaps_both_binaries() {
+        let install = fresh_dir("unix-desktop");
+        let staged = fresh_dir("unix-desktop-staged");
+        write(&install.0.join("teamproxy"), b"old cli");
+        write(&install.0.join("teamproxy-gui"), b"old gui");
+        write(&install.0.join("README.txt"), b"readme");
+        write(&staged.0.join("teamproxy"), b"new cli");
+        write(&staged.0.join("teamproxy-gui"), b"new gui");
+        let target = SelfUpdateTarget::LinuxDesktop { install_dir: install.0.clone(), arch: "x64".into() };
+        let applied = apply_staged_self_update(&target, &staged.0).unwrap();
+        assert_eq!(applied.replaced, vec![install.0.join("teamproxy"), install.0.join("teamproxy-gui")]);
+        assert_eq!(std::fs::read(install.0.join("teamproxy")).unwrap(), b"new cli");
+        assert_eq!(std::fs::read(install.0.join("teamproxy-gui")).unwrap(), b"new gui");
+        assert_eq!(mode(&install.0.join("teamproxy-gui")), 0o755);
+        assert_eq!(listing(&install.0), vec!["README.txt", "teamproxy", "teamproxy-gui"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_replace_with_a_missing_staged_file_touches_nothing() {
+        let install = fresh_dir("unix-missing");
+        let staged = fresh_dir("unix-missing-staged");
+        write(&install.0.join("teamproxy"), b"old cli");
+        write(&install.0.join("teamproxy-gui"), b"old gui");
+        write(&staged.0.join("teamproxy"), b"new cli"); // teamproxy-gui missing
+        let target = SelfUpdateTarget::LinuxDesktop { install_dir: install.0.clone(), arch: "x64".into() };
+        let err = apply_staged_self_update(&target, &staged.0).unwrap_err();
+        assert_eq!(err.kind, UpdateFailureKind::Other);
+        assert!(err.message.contains("teamproxy-gui"), "{}", err.message);
+        assert_eq!(std::fs::read(install.0.join("teamproxy")).unwrap(), b"old cli");
+        assert_eq!(std::fs::read(install.0.join("teamproxy-gui")).unwrap(), b"old gui");
+        assert_eq!(listing(&install.0), vec!["teamproxy", "teamproxy-gui"]);
+        // A staged directory where a binary should be is refused the same way.
+        let cli_target = standalone_cli_target(&install.0.join("teamproxy"), current_release_arch());
+        let dir_staged = fresh_dir("unix-missing-dir");
+        std::fs::create_dir_all(dir_staged.0.join("teamproxy")).unwrap();
+        assert_eq!(apply_staged_self_update(&cli_target, &dir_staged.0).unwrap_err().kind, UpdateFailureKind::Other);
+        assert_eq!(std::fs::read(install.0.join("teamproxy")).unwrap(), b"old cli");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_replace_failing_to_stage_the_second_copy_removes_the_first() {
+        // The second destination's folder is a regular file: its temp cannot be created (root too).
+        let install = fresh_dir("unix-stage-fail");
+        let staged = fresh_dir("unix-stage-fail-staged");
+        write(&install.0.join("teamproxy"), b"old cli");
+        write(&install.0.join("blocker"), b"not a dir");
+        write(&staged.0.join("teamproxy"), b"new cli");
+        write(&staged.0.join("teamproxy-gui"), b"new gui");
+        let pairs = vec![
+            (staged.0.join("teamproxy"), install.0.join("teamproxy")),
+            (staged.0.join("teamproxy-gui"), install.0.join("blocker").join("teamproxy-gui")),
+        ];
+        let err = replace_unix_binaries_with(&pairs, &|a, b| std::fs::rename(a, b)).unwrap_err();
+        assert_ne!(err.kind, UpdateFailureKind::Security);
+        assert_eq!(std::fs::read(install.0.join("teamproxy")).unwrap(), b"old cli");
+        assert_eq!(listing(&install.0), vec!["blocker", "teamproxy"], "first temp cleaned up");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_replace_failing_midway_restores_every_original() {
+        let install = fresh_dir("unix-rollback");
+        let staged = fresh_dir("unix-rollback-staged");
+        write(&install.0.join("teamproxy"), b"old cli");
+        write(&install.0.join("teamproxy-gui"), b"old gui");
+        write(&staged.0.join("teamproxy"), b"new cli");
+        write(&staged.0.join("teamproxy-gui"), b"new gui");
+        write(&staged.0.join("teamproxy-extra"), b"new extra");
+        let pairs = vec![
+            (staged.0.join("teamproxy"), install.0.join("teamproxy")),
+            // No original: rolled back by removing the new file again.
+            (staged.0.join("teamproxy-extra"), install.0.join("teamproxy-extra")),
+            (staged.0.join("teamproxy-gui"), install.0.join("teamproxy-gui")),
+        ];
+        let gui = install.0.join("teamproxy-gui");
+        let fail_gui = |from: &Path, to: &Path| {
+            if to == gui.as_path() {
+                Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "injected"))
+            } else {
+                std::fs::rename(from, to)
+            }
+        };
+        let err = replace_unix_binaries_with(&pairs, &fail_gui).unwrap_err();
+        assert_eq!(err.kind, UpdateFailureKind::Unwritable);
+        assert_eq!(std::fs::read(install.0.join("teamproxy")).unwrap(), b"old cli");
+        assert_eq!(std::fs::read(&gui).unwrap(), b"old gui");
+        assert_eq!(listing(&install.0), vec!["teamproxy", "teamproxy-gui"], "no temp, backup or new file left");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_refuses_a_foreign_target_shape() {
+        let dir = fresh_dir("foreign");
+        let app = SelfUpdateTarget::MacosAppBundle { app_bundle: dir.0.join("TeamProxy.app"), arch: "x64".into() };
+        assert_eq!(apply_staged_self_update(&app, &dir.0).unwrap_err().kind, UpdateFailureKind::UnsupportedPath);
+        assert!(relaunch_self_app(&app).is_err());
+        assert!(listing(&dir.0).is_empty());
+    }
+
+    // --- Windows swap (pure std; checked on every host) ------------------------------------------
+
+    fn windows_install(tag: &str) -> (TempDirGuard, TempDirGuard) {
+        let install = fresh_dir(tag);
+        let staged = fresh_dir(&format!("{tag}-staged"));
+        write(&install.0.join(WINDOWS_GUI_NAME), b"old gui");
+        write(&install.0.join(WINDOWS_CLI_NAME), b"old cli");
+        write(&install.0.join("README.txt"), b"readme");
+        write(&staged.0.join(WINDOWS_GUI_NAME), b"new gui");
+        write(&staged.0.join(WINDOWS_CLI_NAME), b"new cli");
+        (install, staged)
+    }
+
+    #[test]
+    fn windows_swap_moves_originals_aside_and_new_copies_in() {
+        let (install, staged) = windows_install("win-ok");
+        let names = windows_desktop_file_names(true, true);
+        assert_eq!(names, vec![WINDOWS_GUI_NAME, WINDOWS_CLI_NAME]);
+        let replaced =
+            swap_windows_binaries_with(&install.0, &staged.0, &names, &|a, b| std::fs::rename(a, b)).unwrap();
+        assert_eq!(replaced, vec![install.0.join(WINDOWS_GUI_NAME), install.0.join(WINDOWS_CLI_NAME)]);
+        assert_eq!(std::fs::read(install.0.join(WINDOWS_GUI_NAME)).unwrap(), b"new gui");
+        assert_eq!(std::fs::read(install.0.join(WINDOWS_CLI_NAME)).unwrap(), b"new cli");
+        // Not running here, so the `.old` copies could be removed right away.
+        assert_eq!(listing(&install.0), vec!["README.txt", WINDOWS_GUI_NAME, WINDOWS_CLI_NAME]);
+    }
+
+    #[test]
+    fn windows_swap_failing_on_the_second_file_rolls_both_back() {
+        let (install, staged) = windows_install("win-rollback");
+        let cli = install.0.join(WINDOWS_CLI_NAME);
+        let calls = std::sync::Mutex::new(Vec::new());
+        let fail_new_cli = |from: &Path, to: &Path| {
+            calls.lock().unwrap().push((from.to_path_buf(), to.to_path_buf()));
+            let from_temp = from.file_name().unwrap().to_string_lossy().contains(".new-");
+            if to == cli.as_path() && from_temp {
+                Err(std::io::Error::other("sharing violation (injected)"))
+            } else {
+                std::fs::rename(from, to)
+            }
+        };
+        let names = windows_desktop_file_names(true, true);
+        let err = swap_windows_binaries_with(&install.0, &staged.0, &names, &fail_new_cli).unwrap_err();
+        assert_eq!(err.kind, UpdateFailureKind::Other);
+        assert_eq!(std::fs::read(install.0.join(WINDOWS_GUI_NAME)).unwrap(), b"old gui");
+        assert_eq!(std::fs::read(&cli).unwrap(), b"old cli");
+        assert_eq!(listing(&install.0), vec!["README.txt", WINDOWS_GUI_NAME, WINDOWS_CLI_NAME]);
+        // gui→old, new→gui, cli→old, new→cli (fails), then old→cli and old→gui put back.
+        assert_eq!(calls.lock().unwrap().len(), 6);
+    }
+
+    #[test]
+    fn windows_swap_steps_around_a_still_locked_old_file() {
+        let (install, staged) = windows_install("win-locked-old");
+        // An earlier `.old` that cannot be removed (stand-in for a still-running old exe).
+        let stuck = install.0.join(format!("{WINDOWS_CLI_NAME}.old"));
+        write(&stuck.join("busy"), b"x");
+        let names = windows_desktop_file_names(false, true);
+        swap_windows_binaries_with(&install.0, &staged.0, &names, &|a, b| std::fs::rename(a, b)).unwrap();
+        assert_eq!(std::fs::read(install.0.join(WINDOWS_CLI_NAME)).unwrap(), b"new cli");
+        assert_eq!(std::fs::read(install.0.join(WINDOWS_GUI_NAME)).unwrap(), b"old gui", "not selected");
+        assert!(stuck.join("busy").is_file(), "the locked .old is left alone");
+        assert_eq!(listing(&install.0).len(), 4);
+    }
+
+    #[test]
+    fn windows_swap_refuses_missing_staged_files_and_empty_selection() {
+        let (install, staged) = windows_install("win-missing");
+        std::fs::remove_file(staged.0.join(WINDOWS_CLI_NAME)).unwrap();
+        let names = windows_desktop_file_names(true, true);
+        let rename = |a: &Path, b: &Path| std::fs::rename(a, b);
+        let err = swap_windows_binaries_with(&install.0, &staged.0, &names, &rename).unwrap_err();
+        assert_eq!(err.kind, UpdateFailureKind::Other);
+        assert_eq!(std::fs::read(install.0.join(WINDOWS_GUI_NAME)).unwrap(), b"old gui");
+        assert_eq!(listing(&install.0), vec!["README.txt", WINDOWS_GUI_NAME, WINDOWS_CLI_NAME]);
+        let err = swap_windows_binaries_with(&install.0, &staged.0, &[], &rename).unwrap_err();
+        assert_eq!(err.kind, UpdateFailureKind::Other);
     }
 }

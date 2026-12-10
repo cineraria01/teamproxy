@@ -1775,3 +1775,119 @@ fn run_passthrough_never_leaks_teamproxy_flags_into_pool_cli() {
     let inv = resolve_multicall(&["teamclaude".to_string(), "--".to_string(), "--config".to_string(), "x".to_string()]);
     assert_eq!(inv.args, vec!["--", "--config", "x"]);
 }
+
+/// A GitHub `releases/latest` API answer for a version far ahead of this build.
+fn mock_latest_release_body() -> Value {
+    let tag = "v99.0.0";
+    let asset = |name: &str| {
+        json!({
+            "name": name,
+            "size": 1024,
+            "browser_download_url":
+                format!("https://github.com/cineraria01/teamproxy/releases/download/{tag}/{name}"),
+        })
+    };
+    json!({
+        "tag_name": tag,
+        "name": "TeamProxy 99.0.0",
+        "body": "테스트 릴리스",
+        "assets": [
+            asset("SHA256SUMS.txt"),
+            asset("SHA256SUMS.txt.sig"),
+            asset("TeamProxy-99.0.0-linux-x64.tar.gz"),
+            asset("TeamProxy-99.0.0-linux-x64-musl-cli.tar.gz"),
+            asset("TeamProxy-99.0.0-windows-x64.zip"),
+            asset("TeamProxy-99.0.0-macos-arm64.app.zip"),
+        ],
+    })
+}
+
+/// The last non-empty stdout line as JSON (NDJSON streams end on `done`).
+fn last_json_line(out: &std::process::Output) -> Value {
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or_else(|| {
+        panic!("no stdout; stderr: {}", String::from_utf8_lossy(&out.stderr))
+    });
+    serde_json::from_str(line).unwrap_or_else(|e| panic!("not JSON ({e}): {line}"))
+}
+
+#[test]
+fn self_update_check_reads_a_loopback_release_and_a_dev_build_never_downloads() {
+    const API_PATH: &str = "/repos/cineraria01/teamproxy/releases/latest";
+    let server = MockServer::start(|method, path| {
+        if method == "GET" && path == API_PATH {
+            (200, mock_latest_release_body())
+        } else {
+            (404, json!({ "message": "Not Found" }))
+        }
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let self_update = |args: &[&str]| {
+        let mut full = vec!["self-update"];
+        full.extend_from_slice(args);
+        run_isolated(isolated_cli_command(home, &full).env(teamproxy_core::updater::UPDATE_SOURCE_ENV, server.url()))
+    };
+    // A `cargo` build output: the platform classifies it as a dev build.
+    let dev_build = std::path::Path::new(bin_path())
+        .components()
+        .any(|c| c.as_os_str() == "target");
+
+    // --check --json: one JSON object from the mock API, this build marked unsupported.
+    let out = self_update(&["--check", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let v = last_json_line(&out);
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["current"].as_str(), Some(env!("CARGO_PKG_VERSION")), "{v}");
+    assert_eq!(v["latest"].as_str().map(|l| l.trim_start_matches('v')), Some("99.0.0"), "{v}");
+    assert_eq!(v["updateAvailable"], true, "{v}");
+    assert_eq!(v["supported"], false, "{v}");
+    assert!(v["reason"].as_str().is_some_and(|r| !r.is_empty()), "{v}");
+    assert!(v.get("asset").is_some(), "{v}");
+    if dev_build {
+        assert_eq!(v["reasonCode"], "devBuild", "{v}");
+    }
+    let seen = server.seen();
+    assert!(seen.iter().any(|r| r.method == "GET" && r.path == API_PATH), "{seen:?}");
+
+    // --check for humans.
+    let out = self_update(&["--check"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("새 버전 v99.0.0"), "{text}");
+    assert!(text.contains("자동 업데이트를 할 수 없습니다"), "{text}");
+
+    // Applying from a dev build is refused before any request reaches the release source.
+    let before = server.seen().len();
+    let out = self_update(&["--json"]);
+    assert_eq!(out.status.code(), Some(1), "stdout: {}", String::from_utf8_lossy(&out.stdout));
+    let done = last_json_line(&out);
+    assert_eq!(done["event"], "done", "{done}");
+    assert_eq!((done["done"].as_bool(), done["ok"].as_bool()), (Some(true), Some(false)), "{done}");
+    assert_eq!(done["kind"], "unsupportedPath", "{done}");
+    assert!(done["error"].as_str().is_some_and(|e| !e.is_empty()), "{done}");
+    if dev_build {
+        assert_eq!(done["reasonCode"], "devBuild", "{done}");
+    }
+    let out = self_update(&["--force"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("자체 업데이트 실패"), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(server.seen().len(), before, "a refused update makes no request: {:?}", server.seen());
+
+    // Unknown arguments are a usage error, also before any request.
+    let out = self_update(&["--chek", "--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(last_json_line(&out)["error"], "usage");
+    assert_eq!(server.seen().len(), before);
+
+    // Help: the top-level one lists the command, `self-update --help` explains it.
+    let out = run_isolated(&mut isolated_cli_command(home, &["--help"]));
+    assert_eq!(out.status.code(), Some(0));
+    let help = String::from_utf8_lossy(&out.stdout);
+    assert!(help.contains("self-update [--check] [--force] [--json]"), "{help}");
+    let out = self_update(&["--help"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("사용법: teamproxy self-update"));
+    assert_eq!(server.seen().len(), before);
+    drop(server);
+}

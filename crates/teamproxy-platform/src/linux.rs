@@ -1184,6 +1184,52 @@ fn acquire_single_instance_with(
     }
 }
 
+// --- Self-update -------------------------------------------------------------------------------
+
+pub(crate) const INSTALL_OS: crate::InstallOs = crate::InstallOs::Linux;
+
+pub(crate) fn self_update_facts(exe: &Path) -> crate::InstallFacts {
+    crate::InstallFacts {
+        os: INSTALL_OS,
+        temp_dirs: crate::temp_dir_candidates(&["TMPDIR"], &["/tmp"], true),
+        read_only_volume: false,
+        siblings: crate::existing_siblings(exe, &[crate::UNIX_GUI_NAME, crate::UNIX_CLI_NAME]),
+    }
+}
+
+/// `LinuxStaticCli` / `LinuxDesktop`: the shared Unix copy-then-`rename(2)` replace.
+pub(crate) fn apply_staged_self_update(
+    target: &crate::SelfUpdateTarget,
+    staged_dir: &Path,
+) -> std::result::Result<crate::AppliedSelfUpdate, crate::SelfUpdateError> {
+    crate::apply_unix_binaries(target, staged_dir)
+}
+
+/// Start the new `teamproxy-gui` of a desktop install, detached from this process (own process
+/// group, no inherited stdio) so it outlives the GUI that is about to exit.
+pub(crate) fn relaunch_self_app(target: &crate::SelfUpdateTarget) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    let crate::SelfUpdateTarget::LinuxDesktop { install_dir, .. } = target else {
+        return Err(crate::foreign_target_error(target).into());
+    };
+    let gui = install_dir.join(crate::UNIX_GUI_NAME);
+    Command::new(&gui)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .with_context(|| format!("새 TeamProxy GUI 실행 실패: {}", gui.display()))?;
+    Ok(())
+}
+
+pub(crate) fn extract_macos_app_zip(
+    _zip_path: &Path,
+    _dest_dir: &Path,
+) -> std::result::Result<(), crate::SelfUpdateError> {
+    Err(crate::macos_only_error())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

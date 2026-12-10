@@ -63,6 +63,11 @@ use teamproxy_core::subscription::{
     apply_subscription_cancellation, cancellation_ends_at, selector_matches,
 };
 use teamproxy_core::tls::build_http_client;
+use teamproxy_core::updater::{
+    check_for_update, perform_self_update, unsupported_reason_message, ReleaseSourceConfig,
+    SelfUpdateOutcome, SelfUpdateTarget, UnsupportedInstallReason, UpdateError, UpdateEvent,
+    UpdateFailureKind, UpdateInfo, CURRENT_VERSION, RELEASE_REPO,
+};
 use teamproxy_platform::{
     create_multicall_link, default_bin_dir, default_config_dir, default_tailscale_bin,
     is_process_alive, open_browser, plan_self_link, remove_multicall_link,
@@ -72,8 +77,9 @@ use teamproxy_platform::{
 };
 use teamproxy_server::lifecycle::{
     local_server_owned, local_server_port, probe_local_server, restart_local_server_with,
-    server_log_path, start_local_server_with, stop_local_server, system_ops, LifecycleError,
-    LifecycleTimeouts, RestartReport, ServerLaunch, StopReport,
+    server_log_path, start_local_server_with, stop_local_server, switch_idle_servers_after_update,
+    system_ops, LifecycleError, LifecycleTimeouts, RestartReport, ServerLaunch, StopReport,
+    UpdateServerOutcome, UpdateServerSwitch,
 };
 use teamproxy_server::remote::{
     apply_account_action_to_config, new_remote_token, normalize_client_url, parse_priority,
@@ -348,6 +354,9 @@ pub async fn dispatch(argv: &[String]) -> i32 {
     if cmd == "cli" {
         return cmd_cli(&inv, sub_args).await;
     }
+    if cmd == "self-update" {
+        return cmd_self_update(sub_args).await;
+    }
 
     let config_path = flag_value_before_sep(sub_args, "--config")
         .map(|p| teamproxy_platform::expand_tilde(&p))
@@ -477,6 +486,9 @@ BYOK & 원격:
   uninstall [--pools <풀,...>] [--purge] [--json]   (풀 이름이 틀리면 아무것도 지우지 않음)
   doctor [--json]                                 읽기 전용 자가진단 (설정·서버·서비스·계정·PATH)
   gui                                             데스크톱 GUI 실행
+  self-update [--check] [--force] [--json]
+      TeamProxy 자체 업데이트: 최신 릴리스 Ed25519 서명·SHA-256 검증 후 원자적 교체
+      --check 확인만 · --force 같은 버전 재설치 · 요청 없는 실행 중 서버는 새 버전으로 재시작
 
 외부 AI CLI (claude · codex · agy · grok · cursor-agent):
   cli status [--json]                             설치 여부·버전·경로·공식 설치 주소 (풀 별칭이면 그 풀만)
@@ -4779,16 +4791,16 @@ fn print_install_event(event: &str, fields: Value) {
     println!("{out}");
 }
 
-/// Set `cancel` on Ctrl-C (SIGINT/SIGTERM) while an installer runs; the platform runner then
-/// terminates the installer's whole process tree.
-fn cancel_on_shutdown_signal(cancel: Arc<AtomicBool>) -> tokio::task::JoinHandle<()> {
+/// Set `cancel` on Ctrl-C (SIGINT/SIGTERM) while a long job runs (`notice` is printed once);
+/// e.g. the platform installer runner then terminates the installer's whole process tree.
+fn cancel_on_shutdown_signal(cancel: Arc<AtomicBool>, notice: &'static str) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut watcher = teamproxy_platform::SignalWatcher::new();
         loop {
             if watcher.next().await == teamproxy_platform::ProcessSignal::Shutdown
                 && !cancel.swap(true, Ordering::SeqCst)
             {
-                eprintln!("설치를 취소합니다…");
+                eprintln!("{notice}");
             }
         }
     })
@@ -4894,7 +4906,7 @@ async fn cmd_cli_install(target: CliTarget, force: bool, as_json: bool) -> i32 {
     };
 
     let cancel = Arc::new(AtomicBool::new(false));
-    let signal_task = cancel_on_shutdown_signal(cancel.clone());
+    let signal_task = cancel_on_shutdown_signal(cancel.clone(), "설치를 취소합니다…");
     let mut reports = Vec::new();
     for spec in &specs {
         if cancel.load(Ordering::SeqCst) {
@@ -4929,6 +4941,432 @@ async fn cmd_cli_install(target: CliTarget, force: bool, as_json: bool) -> i32 {
         }
     }
     i32::from(!ok)
+}
+
+// ── `self-update` ────────────────────────────────────────────────────────
+//
+// TeamProxy's own update. Every step (release lookup, Ed25519 + SHA-256 verification, staging,
+// atomic swap) is `teamproxy_core::updater`'s; this layer only renders it and, afterwards,
+// moves idle local pool servers onto the new binary.
+
+/// The least time between two download events when the archive size is unknown.
+const DOWNLOAD_EVENT_INTERVAL: Duration = Duration::from_millis(250);
+
+/// `2.0.20` / `v2.0.20` → `v2.0.20` (human output).
+fn version_label(version: &str) -> String {
+    let v = version.trim();
+    if v.is_empty() {
+        "알 수 없음".to_string()
+    } else if v.starts_with('v') {
+        v.to_string()
+    } else {
+        format!("v{v}")
+    }
+}
+
+/// The camelCase wire name of an updater enum (`UpdateFailureKind`, `UnsupportedInstallReason`).
+fn wire_name<T: serde::Serialize>(value: &T) -> Value {
+    serde_json::to_value(value).unwrap_or(Value::Null)
+}
+
+fn unsupported_reason_of(target: &SelfUpdateTarget) -> Option<UnsupportedInstallReason> {
+    match target {
+        SelfUpdateTarget::Unsupported(reason) => Some(*reason),
+        _ => None,
+    }
+}
+
+/// `self-update --check --json`: `{"ok","current","latest","updateAvailable","asset","supported",
+/// "reason","reasonCode"}` (`reasonCode`: the [`UnsupportedInstallReason`] of this install, if any).
+pub fn self_update_check_json(info: &UpdateInfo, unsupported: Option<UnsupportedInstallReason>) -> Value {
+    json!({
+        "ok": true,
+        "current": info.current,
+        "latest": info.latest,
+        "updateAvailable": info.update_available,
+        "asset": info.asset,
+        "supported": info.supported,
+        "reason": info.reason,
+        "reasonCode": unsupported.as_ref().map(wire_name),
+    })
+}
+
+/// `self-update --check` for humans: one or two Korean lines.
+pub fn self_update_check_lines(info: &UpdateInfo) -> Vec<String> {
+    let (current, latest) = (version_label(&info.current), version_label(&info.latest));
+    let mut out = Vec::new();
+    if info.update_available {
+        out.push(format!("새 버전 {latest}이(가) 있습니다 (현재 {current})."));
+        if info.supported {
+            out.push("설치하려면: teamproxy self-update".to_string());
+        }
+    } else {
+        out.push(format!("최신 버전입니다 (현재 {current}, 최신 {latest})."));
+    }
+    if !info.supported {
+        out.push(format!(
+            "이 설치 위치에서는 자동 업데이트를 할 수 없습니다: {}",
+            info.reason.as_deref().unwrap_or("이유를 확인하지 못했습니다.")
+        ));
+    }
+    out
+}
+
+/// One NDJSON line of `self-update --json` for a pipeline event.
+pub fn self_update_event_json(event: &UpdateEvent) -> Value {
+    match event {
+        UpdateEvent::Check { current, latest, update_available, asset } => json!({
+            "event": "check",
+            "current": current,
+            "latest": latest,
+            "updateAvailable": update_available,
+            "asset": asset,
+        }),
+        UpdateEvent::Download { received, total } => {
+            json!({ "event": "download", "received": received, "total": total })
+        }
+        UpdateEvent::Verify { asset } => json!({ "event": "verify", "asset": asset }),
+        UpdateEvent::Apply { version } => json!({ "event": "apply", "version": version }),
+    }
+}
+
+/// A failed check/update as JSON: `{"done":true,"ok":false,"error":<redacted>,"kind",…}`.
+pub fn self_update_error_json(err: &UpdateError, unsupported: Option<UnsupportedInstallReason>) -> Value {
+    let mut v = json!({
+        "done": true,
+        "ok": false,
+        "error": redact_log_line(&err.message),
+        "kind": wire_name(&err.kind),
+    });
+    if let Some(reason) = unsupported {
+        v["reasonCode"] = wire_name(&reason);
+    }
+    v
+}
+
+/// Thins the download progress stream: the first event, every whole percent when the size is
+/// known (else one per [`DOWNLOAD_EVENT_INTERVAL`]) and the completing one.
+#[derive(Debug, Default)]
+pub struct DownloadThrottle {
+    last_at: Option<std::time::Instant>,
+    last_pct: Option<u64>,
+    finished: bool,
+}
+
+impl DownloadThrottle {
+    pub fn should_emit(&mut self, received: u64, total: Option<u64>, now: std::time::Instant) -> bool {
+        let total = total.filter(|t| *t > 0);
+        let done = total.is_some_and(|t| received >= t);
+        let pct = total.map(|t| received.min(t).saturating_mul(100) / t);
+        let emit = match (self.last_at, pct) {
+            (None, _) => true,
+            _ if done => !self.finished,
+            (Some(_), Some(pct)) => self.last_pct != Some(pct),
+            (Some(at), None) => now.saturating_duration_since(at) >= DOWNLOAD_EVENT_INTERVAL,
+        };
+        if emit {
+            self.last_at = Some(now);
+            self.last_pct = pct;
+            self.finished |= done;
+        }
+        emit
+    }
+}
+
+fn format_mib(bytes: u64) -> String {
+    format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+}
+
+/// The (overwritten) human progress line: `다운로드 중… 42% (12.3 MiB / 29.0 MiB)`.
+pub fn download_progress_text(received: u64, total: Option<u64>) -> String {
+    match total.filter(|t| *t > 0) {
+        Some(t) => format!(
+            "다운로드 중… {}% ({} / {})",
+            received.min(t).saturating_mul(100) / t,
+            format_mib(received),
+            format_mib(t)
+        ),
+        None => format!("다운로드 중… {}", format_mib(received)),
+    }
+}
+
+/// A human line for a non-download pipeline event.
+pub fn self_update_event_line(event: &UpdateEvent) -> Option<String> {
+    match event {
+        UpdateEvent::Check { current, latest, update_available, asset } => Some(format!(
+            "현재 {}, 최신 {}{}",
+            version_label(current),
+            version_label(latest),
+            match (update_available, asset) {
+                (true, Some(a)) => format!(" — 새 버전을 내려받습니다: {a}"),
+                (true, None) => " — 새 버전이 있습니다.".to_string(),
+                (false, _) => String::new(),
+            }
+        )),
+        UpdateEvent::Download { .. } => None,
+        UpdateEvent::Verify { asset } => Some(format!("서명·SHA-256 검증: {asset}")),
+        UpdateEvent::Apply { version } => Some(format!("{}로 설치 파일을 교체합니다…", version_label(version))),
+    }
+}
+
+/// Streams [`perform_self_update`] events as NDJSON (`--json`) or Korean lines, with the
+/// download progress overwriting one stderr line.
+struct SelfUpdatePrinter {
+    as_json: bool,
+    throttle: std::sync::Mutex<DownloadThrottle>,
+    progress_open: AtomicBool,
+}
+
+impl SelfUpdatePrinter {
+    fn new(as_json: bool) -> Self {
+        Self { as_json, throttle: std::sync::Mutex::new(DownloadThrottle::default()), progress_open: AtomicBool::new(false) }
+    }
+
+    fn on_event(&self, event: UpdateEvent) {
+        if let UpdateEvent::Download { received, total } = event {
+            let emit = self
+                .throttle
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .should_emit(received, total, std::time::Instant::now());
+            if !emit {
+                return;
+            }
+            if self.as_json {
+                println!("{}", self_update_event_json(&event));
+            } else {
+                use std::io::Write as _;
+                let mut err = std::io::stderr().lock();
+                let _ = write!(err, "\r{}   ", download_progress_text(received, total));
+                let _ = err.flush();
+                self.progress_open.store(true, Ordering::SeqCst);
+            }
+            return;
+        }
+        if self.as_json {
+            println!("{}", self_update_event_json(&event));
+            return;
+        }
+        self.close_progress_line();
+        if let Some(line) = self_update_event_line(&event) {
+            println!("{line}");
+        }
+    }
+
+    /// End an open progress line so the next output starts on its own line.
+    fn close_progress_line(&self) {
+        if self.progress_open.swap(false, Ordering::SeqCst) {
+            eprintln!();
+        }
+    }
+}
+
+/// The notice for a pool kept on the old binary because requests are in flight.
+pub fn busy_pool_notice(pool: PoolKind) -> String {
+    format!(
+        "진행 중인 요청이 있는 풀({})은 완료 후 '{} restart'로 전환하세요",
+        pool.display_title(),
+        pool.cli_name()
+    )
+}
+
+/// A human line for one server the update moved (or kept) — the decision is
+/// [`switch_idle_servers_after_update`]'s.
+pub fn update_server_switch_line(switch: &UpdateServerSwitch) -> String {
+    let (title, cli) = (switch.pool.display_title(), switch.pool.cli_name());
+    match switch.outcome {
+        UpdateServerOutcome::Restarted { port, pid } => format!(
+            "[{title}] 서버를 새 버전으로 재시작했습니다 (포트 {port}{}).",
+            pid.map(|p| format!(", pid {p}")).unwrap_or_default()
+        ),
+        UpdateServerOutcome::Busy { active } => {
+            format!("{} (진행 중 요청 {active}건).", busy_pool_notice(switch.pool))
+        }
+        UpdateServerOutcome::Unknown => format!(
+            "[{title}] 서버 상태를 확인하지 못해 재시작하지 않았습니다 — '{cli} restart'로 새 버전으로 전환하세요."
+        ),
+        UpdateServerOutcome::Failed { ref error } => format!(
+            "[{title}] 서버 재시작 실패: {} — '{cli} restart'로 다시 시도하세요.",
+            redact_log_line(error)
+        ),
+    }
+}
+
+/// `self-update --json`'s `servers[]` entry: `{"pool","action","message",…}`.
+pub fn update_server_switch_json(switch: &UpdateServerSwitch) -> Value {
+    let mut v = json!({ "pool": switch.pool.pool_key(), "message": update_server_switch_line(switch) });
+    match switch.outcome {
+        UpdateServerOutcome::Restarted { port, pid } => {
+            merge_json(&mut v, json!({ "action": "restarted", "port": port, "pid": pid }))
+        }
+        UpdateServerOutcome::Busy { active } => {
+            merge_json(&mut v, json!({ "action": "busy", "active": active }))
+        }
+        UpdateServerOutcome::Unknown => merge_json(&mut v, json!({ "action": "unknown" })),
+        UpdateServerOutcome::Failed { ref error } => {
+            merge_json(&mut v, json!({ "action": "failed", "error": redact_log_line(error) }))
+        }
+    }
+    v
+}
+
+fn print_self_update_help() {
+    println!(
+        "사용법: teamproxy self-update [--check] [--force] [--json]\n\
+         \n\
+         최신 GitHub 릴리스({RELEASE_REPO})를 확인해 Ed25519 서명과 SHA-256을 검증한 뒤\n\
+         설치 파일을 원자적으로 교체합니다. 진행 중 요청이 없는 실행 중 서버는 새 버전으로\n\
+         재시작하고, 요청이 있는 풀은 끝난 뒤 '<풀> restart'로 전환하도록 안내합니다.\n\
+         \n\
+           --check   확인만 (current·latest·updateAvailable·asset·supported·reason)\n\
+           --force   최신 버전과 같아도 다시 설치 (옛 버전으로는 내리지 않음)\n\
+           --json    --check는 JSON 한 줄, 업데이트는 NDJSON 이벤트(check·download·verify·apply·done)"
+    );
+}
+
+/// `teamproxy self-update [--check] [--force] [--json]`.
+async fn cmd_self_update(args: &[String]) -> i32 {
+    let own = before_double_dash(args);
+    if own.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
+        print_self_update_help();
+        return 0;
+    }
+    let as_json = has_flag_before_double_dash(args, "--json");
+    if let Some(bad) = args.iter().find(|a| !matches!(a.as_str(), "--check" | "--force" | "--json")) {
+        return usage_failure(
+            as_json,
+            "usage",
+            &format!("self-update에 알 수 없는 인자입니다: {bad}\n사용법: teamproxy self-update [--check] [--force] [--json]"),
+        );
+    }
+    let config = ReleaseSourceConfig::resolve();
+    let target = teamproxy_platform::inspect_self_update_target();
+    if has_flag_before_double_dash(args, "--check") {
+        return self_update_check(&config, &target, as_json).await;
+    }
+    let force = has_flag_before_double_dash(args, "--force");
+    self_update_apply(&config, &target, force, as_json).await
+}
+
+async fn self_update_check(config: &ReleaseSourceConfig, target: &SelfUpdateTarget, as_json: bool) -> i32 {
+    let unsupported = unsupported_reason_of(target);
+    match check_for_update(config, CURRENT_VERSION, target).await {
+        Ok(info) => {
+            if as_json {
+                println!("{}", self_update_check_json(&info, unsupported));
+            } else {
+                for line in self_update_check_lines(&info) {
+                    println!("{line}");
+                }
+            }
+            0
+        }
+        Err(e) => self_update_failed(&e, unsupported, as_json, false),
+    }
+}
+
+/// Report a failed check/update (`event: done` when it ends the `--json` NDJSON stream).
+fn self_update_failed(
+    err: &UpdateError,
+    unsupported: Option<UnsupportedInstallReason>,
+    as_json: bool,
+    ndjson: bool,
+) -> i32 {
+    if as_json {
+        let mut v = self_update_error_json(err, unsupported);
+        if ndjson {
+            let mut line = json!({ "event": "done" });
+            merge_json(&mut line, v);
+            v = line;
+        }
+        println!("{v}");
+    } else {
+        eprint_redacted(&format!("TeamProxy 자체 업데이트 실패: {}", err.message));
+        if matches!(err.kind, UpdateFailureKind::UnsupportedPath | UpdateFailureKind::Unwritable) {
+            eprintln!("새 버전을 직접 내려받기: https://github.com/{RELEASE_REPO}/releases/latest");
+        }
+    }
+    1
+}
+
+async fn self_update_apply(
+    config: &ReleaseSourceConfig,
+    target: &SelfUpdateTarget,
+    force: bool,
+    as_json: bool,
+) -> i32 {
+    // Refuse before any network request: nothing could be installed here anyway.
+    if let Some(reason) = unsupported_reason_of(target) {
+        let err = UpdateError::new(UpdateFailureKind::UnsupportedPath, unsupported_reason_message(reason));
+        return self_update_failed(&err, Some(reason), as_json, true);
+    }
+    // Resolved before the swap: afterwards the running image's path may name the replaced file
+    // (Linux `… (deleted)`, Windows `*.exe.old`), while this path holds the new binary.
+    let cli_bin = canonical_current_exe().ok();
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let signal_task = cancel_on_shutdown_signal(cancel.clone(), "업데이트를 취소합니다…");
+    let printer = SelfUpdatePrinter::new(as_json);
+    let on_event = |event: UpdateEvent| printer.on_event(event);
+    let result = perform_self_update(config, CURRENT_VERSION, target, force, &on_event, cancel).await;
+    signal_task.abort();
+    printer.close_progress_line();
+
+    let outcome = match result {
+        Ok(outcome) => outcome,
+        Err(e) => return self_update_failed(&e, None, as_json, true),
+    };
+    match outcome {
+        SelfUpdateOutcome::UpToDate { current, latest } => {
+            if as_json {
+                println!(
+                    "{}",
+                    json!({
+                        "event": "done", "done": true, "ok": true, "updated": false,
+                        "current": current, "latest": latest,
+                    })
+                );
+            } else {
+                println!(
+                    "이미 최신 버전입니다 (현재 {}, 최신 {}). 다시 설치하려면 --force",
+                    version_label(&current),
+                    version_label(&latest)
+                );
+            }
+        }
+        SelfUpdateOutcome::Applied { from, to, replaced } => {
+            if !as_json {
+                println!("TeamProxy를 {} → {}로 업데이트했습니다.", version_label(&from), version_label(&to));
+                for path in &replaced {
+                    println!("  교체됨: {}", path.display());
+                }
+            }
+            let switches = match cli_bin {
+                Some(ref bin) => switch_idle_servers_after_update(&ServerLaunch::new(bin.clone())).await,
+                None => Vec::new(),
+            };
+            if as_json {
+                println!(
+                    "{}",
+                    json!({
+                        "event": "done", "done": true, "ok": true, "updated": true,
+                        "from": from, "to": to,
+                        "replaced": replaced.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+                        "servers": switches.iter().map(update_server_switch_json).collect::<Vec<_>>(),
+                        "serversChecked": cli_bin.is_some(),
+                    })
+                );
+            } else {
+                for s in &switches {
+                    println!("{}", update_server_switch_line(s));
+                }
+                if cli_bin.is_none() {
+                    println!("실행 중인 서버는 각 풀의 '<풀> restart'로 새 버전으로 전환하세요.");
+                }
+            }
+        }
+    }
+    0
 }
 
 /// Ensure `is_process_alive` and `AccountConfig` stay linked cleanly.
@@ -5537,5 +5975,159 @@ mod tests {
             assert_eq!(uninstall_self_link(&bin_dir, all), "removed");
             assert!(link.symlink_metadata().is_err());
         }
+    }
+
+    fn update_info(update_available: bool, supported: bool) -> UpdateInfo {
+        UpdateInfo {
+            current: "2.0.20".to_string(),
+            latest: "2.0.21".to_string(),
+            update_available,
+            asset: supported.then(|| "TeamProxy-2.0.21-linux-x64.tar.gz".to_string()),
+            supported,
+            reason: (!supported).then(|| "개발 빌드에서는 자동 업데이트를 하지 않습니다.".to_string()),
+            release: teamproxy_core::updater::ReleaseInfo {
+                tag: "v2.0.21".to_string(),
+                version: "2.0.21".to_string(),
+                assets: Vec::new(),
+                notes: String::new(),
+                via_fallback: false,
+            },
+        }
+    }
+
+    #[test]
+    fn self_update_check_renders_json_fields_and_korean_lines() {
+        let v = self_update_check_json(&update_info(true, true), None);
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["current"], "2.0.20");
+        assert_eq!(v["latest"], "2.0.21");
+        assert_eq!(v["updateAvailable"], true);
+        assert_eq!(v["asset"], "TeamProxy-2.0.21-linux-x64.tar.gz");
+        assert_eq!(v["supported"], true);
+        assert_eq!(v["reason"], Value::Null);
+        assert_eq!(v["reasonCode"], Value::Null);
+
+        let dev = self_update_check_json(&update_info(true, false), Some(UnsupportedInstallReason::DevBuild));
+        assert_eq!(dev["supported"], false);
+        assert_eq!(dev["asset"], Value::Null);
+        assert_eq!(dev["reasonCode"], "devBuild");
+        assert!(dev["reason"].as_str().unwrap().contains("개발 빌드"));
+
+        let lines = self_update_check_lines(&update_info(true, true));
+        assert_eq!(lines, vec!["새 버전 v2.0.21이(가) 있습니다 (현재 v2.0.20).", "설치하려면: teamproxy self-update"]);
+        let lines = self_update_check_lines(&update_info(false, true));
+        assert_eq!(lines, vec!["최신 버전입니다 (현재 v2.0.20, 최신 v2.0.21)."]);
+        let lines = self_update_check_lines(&update_info(true, false));
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[1].starts_with("이 설치 위치에서는 자동 업데이트를 할 수 없습니다: 개발 빌드"), "{lines:?}");
+        assert_eq!(version_label("v2.0.21"), "v2.0.21");
+        assert_eq!(version_label(" "), "알 수 없음");
+    }
+
+    #[test]
+    fn self_update_ndjson_events_and_errors_serialize_with_camel_case_and_redaction() {
+        let check = self_update_event_json(&UpdateEvent::Check {
+            current: "2.0.20".into(),
+            latest: "2.0.21".into(),
+            update_available: true,
+            asset: Some("a.zip".into()),
+        });
+        assert_eq!(
+            check,
+            json!({"event":"check","current":"2.0.20","latest":"2.0.21","updateAvailable":true,"asset":"a.zip"})
+        );
+        assert_eq!(
+            self_update_event_json(&UpdateEvent::Download { received: 5, total: None }),
+            json!({"event":"download","received":5,"total":null})
+        );
+        assert_eq!(
+            self_update_event_json(&UpdateEvent::Verify { asset: "a.zip".into() }),
+            json!({"event":"verify","asset":"a.zip"})
+        );
+        assert_eq!(
+            self_update_event_json(&UpdateEvent::Apply { version: "2.0.21".into() }),
+            json!({"event":"apply","version":"2.0.21"})
+        );
+
+        let err = UpdateError::new(UpdateFailureKind::DiskFull, "upstream said access_token=abcdef0123456789xyz");
+        let v = self_update_error_json(&err, None);
+        assert_eq!(v["done"], true);
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["kind"], "diskFull");
+        let msg = v["error"].as_str().unwrap();
+        assert!(!msg.contains("abcdef0123456789xyz") && msg.contains("[redacted]"), "{msg}");
+        assert!(v.get("reasonCode").is_none());
+        let v = self_update_error_json(
+            &UpdateError::new(UpdateFailureKind::UnsupportedPath, "x"),
+            Some(UnsupportedInstallReason::MacAppTranslocation),
+        );
+        assert_eq!(v["kind"], "unsupportedPath");
+        assert_eq!(v["reasonCode"], "macAppTranslocation");
+
+        assert_eq!(self_update_event_line(&UpdateEvent::Download { received: 1, total: None }), None);
+        assert_eq!(
+            self_update_event_line(&UpdateEvent::Apply { version: "2.0.21".into() }).as_deref(),
+            Some("v2.0.21로 설치 파일을 교체합니다…")
+        );
+    }
+
+    #[test]
+    fn download_throttle_keeps_first_whole_percents_and_the_final_event() {
+        let t0 = std::time::Instant::now();
+        let mut th = DownloadThrottle::default();
+        let total = Some(1000);
+        let emitted: Vec<u64> = (0..=1000u64)
+            .step_by(2)
+            .filter(|&r| th.should_emit(r, total, t0))
+            .collect();
+        // 0 % first, then one per whole percent up to 100 % — never 500 events.
+        assert_eq!(emitted.len(), 101, "{emitted:?}");
+        assert_eq!(emitted.first(), Some(&0));
+        assert_eq!(emitted.last(), Some(&1000));
+        assert!(!th.should_emit(1000, total, t0), "the final event is sent once");
+
+        // Unknown size: time-based.
+        let mut th = DownloadThrottle::default();
+        assert!(th.should_emit(10, None, t0));
+        assert!(!th.should_emit(20, None, t0 + Duration::from_millis(100)));
+        assert!(th.should_emit(30, None, t0 + DOWNLOAD_EVENT_INTERVAL));
+        assert!(th.should_emit(0, Some(0), t0 + DOWNLOAD_EVENT_INTERVAL * 2), "zero total = unknown");
+
+        assert_eq!(download_progress_text(512 * 1024, Some(1024 * 1024)), "다운로드 중… 50% (0.5 MiB / 1.0 MiB)");
+        assert_eq!(download_progress_text(3 * 1024 * 1024, None), "다운로드 중… 3.0 MiB");
+    }
+
+    #[test]
+    fn update_server_switches_render_restart_busy_notice_and_redacted_failures() {
+        let sw = |pool, outcome| UpdateServerSwitch { pool, outcome };
+        assert_eq!(
+            busy_pool_notice(PoolKind::Codex),
+            "진행 중인 요청이 있는 풀(TeamCodex)은 완료 후 'teamcodex restart'로 전환하세요"
+        );
+        let busy = sw(PoolKind::Codex, UpdateServerOutcome::Busy { active: 3 });
+        let line = update_server_switch_line(&busy);
+        assert!(line.starts_with(&busy_pool_notice(PoolKind::Codex)), "{line}");
+        assert!(line.ends_with("(진행 중 요청 3건)."), "{line}");
+        let j = update_server_switch_json(&busy);
+        assert_eq!((j["pool"].as_str(), j["action"].as_str(), j["active"].as_u64()), (Some("codex"), Some("busy"), Some(3)));
+        assert_eq!(j["message"], line);
+
+        let restarted = sw(PoolKind::Anthropic, UpdateServerOutcome::Restarted { port: 3456, pid: Some(42) });
+        assert_eq!(update_server_switch_line(&restarted), "[TeamClaude] 서버를 새 버전으로 재시작했습니다 (포트 3456, pid 42).");
+        let j = update_server_switch_json(&restarted);
+        assert_eq!((j["action"].as_str(), j["port"].as_u64(), j["pid"].as_u64()), (Some("restarted"), Some(3456), Some(42)));
+        let no_pid = sw(PoolKind::Anthropic, UpdateServerOutcome::Restarted { port: 3456, pid: None });
+        assert_eq!(update_server_switch_line(&no_pid), "[TeamClaude] 서버를 새 버전으로 재시작했습니다 (포트 3456).");
+
+        let failed = sw(PoolKind::Grok, UpdateServerOutcome::Failed { error: "boom access_token=abcdef0123456789xyz".into() });
+        let line = update_server_switch_line(&failed);
+        assert!(!line.contains("abcdef0123456789xyz") && line.contains("'teamgrok restart'"), "{line}");
+        let j = update_server_switch_json(&failed);
+        assert_eq!(j["action"], "failed");
+        assert!(!j.to_string().contains("abcdef0123456789xyz"), "{j}");
+
+        let unknown = sw(PoolKind::Gateway, UpdateServerOutcome::Unknown);
+        assert_eq!(update_server_switch_json(&unknown)["action"], "unknown");
+        assert!(update_server_switch_line(&unknown).contains("'teamgateway restart'"));
     }
 }

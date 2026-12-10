@@ -62,7 +62,7 @@ fn parse_args(cmd: &str, args: &[String], spec: &CommandSpec) -> Result<ParsedAr
                 Some(v) => {
                     parsed.values.insert(flag, v);
                 }
-                None => bail!("{cmd}: {flag}에 값이 없습니다 (예: {flag} <triple>)"),
+                None => bail!("{cmd}: {flag}에 값이 없습니다 (사용법: xtask help)"),
             }
         } else if let Some(&switch) = spec.switches.iter().find(|f| f[2..] == *name) {
             if inline.is_some() {
@@ -85,10 +85,11 @@ fn command_spec(cmd: &str) -> Option<CommandSpec> {
     };
     Some(match cmd {
         "generate-icons" | "-h" | "--help" | "help" => spec(&[], &[], 0),
-        "package-macos" => spec(&["--target"], &["--sign", "--notarize"], 0),
-        "staple-macos" | "checksums" => spec(&[], &[], 1),
-        "package-windows" => spec(&["--target"], &[], 0),
-        "package-linux" => spec(&["--target", "--cli-target"], &["--cli-only"], 0),
+        "package-macos" => spec(&["--target", "--sign-key"], &["--sign", "--notarize"], 0),
+        "staple-macos" | "checksums" => spec(&["--sign-key"], &[], 1),
+        "package-windows" => spec(&["--target", "--sign-key"], &[], 0),
+        "package-linux" => spec(&["--target", "--cli-target", "--sign-key"], &["--cli-only"], 0),
+        "sign-checksums" => spec(&["--key", "--tag"], &[], 1),
         _ => return None,
     })
 }
@@ -104,27 +105,34 @@ fn main() -> Result<()> {
     };
     let opts = parse_args(cmd, &args[1..], &spec)?;
     let target = opts.value("--target");
+    let sign_key = opts.value("--sign-key");
 
     match cmd {
         "generate-icons" => {
             let root = package::workspace_root();
             icons::generate_all_icons(&package::assets_dir(&root))
         }
-        "package-macos" => package::package_macos(opts.has("--sign"), opts.has("--notarize"), target),
-        "staple-macos" => package::staple_macos(opts.positional()),
-        "package-windows" => package::package_windows(target),
+        "package-macos" => {
+            package::package_macos(opts.has("--sign"), opts.has("--notarize"), target, sign_key)
+        }
+        "staple-macos" => package::staple_macos(opts.positional(), sign_key),
+        "package-windows" => package::package_windows(target, sign_key),
         "package-linux" => package::package_linux(
             target,
             opts.has("--cli-only"),
             opts.value("--cli-target"),
             std::env::consts::OS,
+            sign_key,
         ),
         "checksums" => {
             let dir = match opts.positional() {
                 Some(p) => std::path::PathBuf::from(p),
                 None => package::workspace_root().join("dist"),
             };
-            package::generate_checksums(&dir).map(|_| ())
+            package::finalize_checksums(&dir, sign_key)
+        }
+        "sign-checksums" => {
+            package::sign_checksums(opts.value("--key"), opts.value("--tag"), opts.positional())
         }
         _ => {
             print_usage();
@@ -139,13 +147,27 @@ fn print_usage() {
 
 사용법:
   cargo run -p xtask -- generate-icons
-  cargo run -p xtask -- package-macos [--sign] [--notarize] [--target <triple>]
-  cargo run -p xtask -- staple-macos [dmg_path]
-  cargo run -p xtask -- package-windows [--target <triple>]
-  cargo run -p xtask -- package-linux [--target <triple>] [--cli-target <triple>] [--cli-only]
-  cargo run -p xtask -- checksums [dir]
+  cargo run -p xtask -- package-macos [--sign] [--notarize] [--target <triple>] [--sign-key <path>]
+  cargo run -p xtask -- staple-macos [dmg_path] [--sign-key <path>]
+  cargo run -p xtask -- package-windows [--target <triple>] [--sign-key <path>]
+  cargo run -p xtask -- package-linux [--target <triple>] [--cli-target <triple>] [--cli-only] [--sign-key <path>]
+  cargo run -p xtask -- checksums [dir] [--sign-key <path>]
+  cargo run -p xtask -- sign-checksums [--key <path>] [--tag <vX.Y.Z>] [dist_dir]
 
-알 수 없는 옵션, 값 없는 --target/--cli-target, 남는 인자는 사용법 오류로 거부합니다.
+알 수 없는 옵션, 값 없는 --target/--cli-target/--sign-key/--key/--tag, 남는 인자는 사용법 오류로 거부합니다.
+
+릴리스 서명 (자동 업데이트용 SHA256SUMS.txt.sig, Ed25519):
+  sign-checksums         dist/SHA256SUMS.txt를 서명해 dist/SHA256SUMS.txt.sig를 원자적으로 저장하고,
+                         업데이터와 같은 검증 함수로 바로 자가 검증합니다.
+    --key <path>         서명 키 (기본 ~/.config/suyalabs/teamproxy-release.key — 32바이트 seed 또는
+                         64바이트 keypair의 Base64). 공개키가 업데이터 내장 공개키와 다르면 거부합니다.
+    --tag <vX.Y.Z>       서명에 묶을 릴리스 태그 (기본 v<현재 버전>). 목록의 아카이브 버전과 같아야 합니다.
+  --sign-key <path>      package-*/staple-macos/checksums: 체크섬을 만든 뒤 이 키로 반드시 서명 (실패 시 오류).
+                         없으면 기본 키 파일이 있을 때만 서명하고, 없으면 서명 없이 끝냅니다.
+                         체크섬 목록이 바뀌면 이전 SHA256SUMS.txt.sig는 지웁니다.
+package-macos:
+  DMG와 함께 자동 업데이트용 TeamProxy-<버전>-macos-<arch>.app.zip(루트 TeamProxy.app/)을 만듭니다.
+  서명·공증을 모두 통과해야 최종 이름이 됩니다.
 
 package-linux:
   --cli-only             teamproxy CLI만 묶음: TeamProxy-<버전>-linux-<arch>[-musl]-cli.tar.gz
@@ -221,5 +243,30 @@ mod tests {
         assert!(parse("package-linux", &["x86_64-unknown-linux-gnu"]).is_err());
         assert!(parse("checksums", &["a", "b"]).is_err());
         assert!(command_spec("package-everything").is_none());
+    }
+
+    #[test]
+    fn release_signing_flags_are_parsed_and_typos_refused() {
+        let p = parse("sign-checksums", &["--key", "/k/release.key", "--tag=v2.1.0", "dist"]).unwrap();
+        assert_eq!(p.value("--key"), Some("/k/release.key"));
+        assert_eq!(p.value("--tag"), Some("v2.1.0"));
+        assert_eq!(p.positional(), Some("dist"));
+        assert_eq!(parse("sign-checksums", &[]).unwrap(), ParsedArgs::default());
+        for cmd in ["package-macos", "package-windows", "package-linux", "staple-macos", "checksums"] {
+            let p = parse(cmd, &["--sign-key", "~/k.key"]).unwrap();
+            assert_eq!(p.value("--sign-key"), Some("~/k.key"), "{cmd}");
+            let err = parse(cmd, &["--sign-key"]).unwrap_err().to_string();
+            assert!(err.contains("값이 없습니다"), "{cmd}: {err}");
+            let err = parse(cmd, &["--signkey", "k"]).unwrap_err().to_string();
+            assert!(err.contains("알 수 없는 옵션"), "{cmd}: {err}");
+        }
+        for args in [&["--keys", "k"][..], &["--sign-key", "k"][..], &["--target", "t"][..]] {
+            let err = parse("sign-checksums", args).unwrap_err().to_string();
+            assert!(err.contains("알 수 없는 옵션"), "{args:?}: {err}");
+        }
+        for args in [&["--key"][..], &["--tag="][..], &["--tag", "--key", "k"][..]] {
+            assert!(parse("sign-checksums", args).is_err(), "{args:?}");
+        }
+        assert!(parse("sign-checksums", &["a", "b"]).is_err());
     }
 }

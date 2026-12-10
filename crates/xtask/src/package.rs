@@ -13,6 +13,11 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use teamproxy_core::updater::{
+    parse_ed25519_signing_key, parse_sha256sums, public_key_b64_from_seed, release_asset_name,
+    sign_checksums_ed25519, verify_checksums_ed25519, ReleaseAssetKind, CHECKSUMS_NAME,
+    CHECKSUMS_SIG_NAME, RELEASE_NEXT_PUBLIC_KEYS_B64, RELEASE_PUBLIC_KEY_B64,
+};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
@@ -22,7 +27,8 @@ fn release_prefix() -> String {
 }
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const SUYALABS_REQUIRED_TEAM: &str = "9LNWS9X5P2";
+/// The one SuyaLabs team ID, shared with the self-updater's install-time check.
+const SUYALABS_REQUIRED_TEAM: &str = teamproxy_platform::SELF_UPDATE_REQUIRED_TEAM;
 const FORBIDDEN_SELVI_TEAM: &str = "22SPZTUMWM";
 
 pub fn workspace_root() -> PathBuf {
@@ -296,27 +302,11 @@ impl SigningConfig {
     }
 }
 
-/// Check `codesign -dv --verbose=4` output of a signed item: it must name SuyaLabs' team
-/// (`TeamIdentifier=9LNWS9X5P2`, on every such line) and must not mention Selvi's team anywhere.
-/// An ad-hoc signature has `TeamIdentifier=not set` and fails too.
+/// Check `codesign -dv --verbose=4` output of a signed item with the same rule the self-updater
+/// applies before installing (one definition: `teamproxy_platform::verify_suyalabs_team_identifier`):
+/// every `TeamIdentifier=` line is SuyaLabs' team, Selvi's team appears nowhere, ad-hoc fails.
 fn verify_team_identifier(details: &str) -> Result<()> {
-    if details.contains(FORBIDDEN_SELVI_TEAM) {
-        bail!("보안 차단: 서명 결과에 셀비 팀 ID({FORBIDDEN_SELVI_TEAM})가 있습니다.");
-    }
-    let teams: Vec<&str> = details
-        .lines()
-        .filter_map(|l| l.trim().strip_prefix("TeamIdentifier="))
-        .map(str::trim)
-        .collect();
-    if teams.is_empty() {
-        bail!("서명 결과에 TeamIdentifier가 없습니다.");
-    }
-    if let Some(other) = teams.iter().find(|t| **t != SUYALABS_REQUIRED_TEAM) {
-        bail!(
-            "보안 차단: 서명 TeamIdentifier={other} — 수야랩스 팀 ID({SUYALABS_REQUIRED_TEAM})여야 합니다."
-        );
-    }
-    Ok(())
+    Ok(teamproxy_platform::verify_suyalabs_team_identifier(details)?)
 }
 
 /// Read back the signature of `item` and run [`verify_team_identifier`] on it (codesign prints
@@ -470,7 +460,13 @@ impl Drop for LocalAppBundleGuard {
     }
 }
 
-pub fn package_macos(sign: bool, notarize: bool, target: Option<&str>) -> Result<()> {
+/// `TeamProxy-<ver>-macos-<arch>.app.zip` — named by the updater's own asset naming, so the
+/// archive `package-macos` publishes is exactly the one a macOS install looks for.
+fn macos_app_zip_name(arch: &str) -> String {
+    release_asset_name(VERSION, ReleaseAssetKind::MacosAppZip { arch: arch.to_string() })
+}
+
+pub fn package_macos(sign: bool, notarize: bool, target: Option<&str>, sign_key: Option<&str>) -> Result<()> {
     if teamproxy_platform::platform_name() != "macos" {
         bail!("package-macos는 macOS 호스트에서만 실행할 수 있습니다.");
     }
@@ -489,6 +485,7 @@ pub fn package_macos(sign: bool, notarize: bool, target: Option<&str>) -> Result
     } else {
         None
     };
+    preflight_sign_key(sign_key)?;
 
     let gui_bin = build_release_bin(&root, "teamproxy-gui", target)?;
     let cli_bin = build_release_bin(&root, "teamproxy", target)?;
@@ -584,8 +581,20 @@ pub fn package_macos(sign: bool, notarize: bool, target: Option<&str>) -> Result
         println!("[xtask] codesign 검증 통과:\n{}", verify_out.trim());
     }
 
-    // Build DMG staging folder with TeamProxy.app + /Applications symlink
+    // Self-update archive: the verified bundle as `TeamProxy.app/` at the zip root, made while
+    // `dist/TeamProxy.app` still exists. It stays a `.tmp` file (removed on any error) and takes its
+    // final name only after the DMG is signed and — with `--notarize` — notarized below.
     let arch = arch_label(target);
+    let app_zip = PendingArchive::new(&dist.join(macos_app_zip_name(&arch)))?;
+    run_checked(
+        Command::new("ditto")
+            .args(["-c", "-k", "--keepParent"])
+            .arg(&app_dir)
+            .arg(app_zip.tmp()),
+        "ditto -c -k --keepParent TeamProxy.app",
+    )?;
+
+    // Build DMG staging folder with TeamProxy.app + /Applications symlink
     let dmg_path = dist.join(format!("TeamProxy-{VERSION}-macos-{arch}.dmg"));
     if dmg_path.exists() {
         fs::remove_file(&dmg_path)?;
@@ -686,12 +695,14 @@ pub fn package_macos(sign: bool, notarize: bool, target: Option<&str>) -> Result
         }
     }
 
-    generate_checksums(&dist)?;
-    Ok(())
+    let app_zip_path = app_zip.dest.clone();
+    app_zip.commit()?;
+    println!("[xtask] 자동 업데이트용 앱 ZIP 생성 완료: {}", app_zip_path.display());
+    finalize_checksums(&dist, sign_key)
 }
 
 /// Staple & Gatekeeper-validate an already notarized macOS DMG (`dist/TeamProxy-<ver>-macos-<arch>.dmg`).
-pub fn staple_macos(dmg_override: Option<&str>) -> Result<()> {
+pub fn staple_macos(dmg_override: Option<&str>, sign_key: Option<&str>) -> Result<()> {
     if teamproxy_platform::platform_name() != "macos" {
         bail!("staple-macos는 macOS 호스트에서만 실행할 수 있습니다.");
     }
@@ -730,10 +741,11 @@ pub fn staple_macos(dmg_override: Option<&str>) -> Result<()> {
         "spctl --assess DMG",
     )?;
     println!("[xtask] spctl Gatekeeper 검증 통과:\n{}", spctl_out.trim());
-    if let Some(parent) = dmg_path.parent() {
-        generate_checksums(parent)?;
+    // Stapling rewrote the DMG: refresh the checksums and their signature.
+    match dmg_path.parent() {
+        Some(parent) => finalize_checksums(parent, sign_key),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 fn readme_release_txt() -> String {
@@ -758,12 +770,13 @@ fn readme_cli_txt() -> String {
     )
 }
 
-pub fn package_windows(target: Option<&str>) -> Result<()> {
+pub fn package_windows(target: Option<&str>, sign_key: Option<&str>) -> Result<()> {
     let root = workspace_root();
     ensure_icons_exist(&root)?;
     if let Some(t) = target.filter(|t| !t.contains("-windows")) {
         bail!("package-windows에는 Windows 타깃만 쓸 수 있습니다: {t}");
     }
+    preflight_sign_key(sign_key)?;
     let gui_bin = build_release_bin(&root, "teamproxy-gui", target)?;
     let cli_bin = build_release_bin(&root, "teamproxy", target)?;
 
@@ -786,8 +799,7 @@ pub fn package_windows(target: Option<&str>) -> Result<()> {
     })?;
 
     println!("[xtask] Windows ZIP 패키징 완료: {}", zip_path.display());
-    generate_checksums(&dist)?;
-    Ok(())
+    finalize_checksums(&dist, sign_key)
 }
 
 /// What `package-linux` builds: the GUI (unless `--cli-only`) for `--target` (host when absent),
@@ -859,8 +871,10 @@ pub fn package_linux(
     cli_only: bool,
     cli_target: Option<&str>,
     host_os: &str,
+    sign_key: Option<&str>,
 ) -> Result<()> {
     let plan = plan_linux_package(target, cli_only, cli_target, host_os)?;
+    preflight_sign_key(sign_key)?;
     let root = workspace_root();
     let gui_bin = match &plan.gui {
         Some(gui_target) => {
@@ -893,8 +907,7 @@ pub fn package_linux(
     })?;
 
     println!("[xtask] Linux tar.gz 패키징 완료: {}", tgz_path.display());
-    generate_checksums(&dist)?;
-    Ok(())
+    finalize_checksums(&dist, sign_key)
 }
 
 /// Where [`write_archive_atomically`] builds `archive` before it is complete: the same name plus
@@ -906,21 +919,67 @@ fn archive_temp_path(archive: &Path) -> PathBuf {
     archive.with_file_name(name)
 }
 
+/// A release archive being built in its `.tmp` file ([`archive_temp_path`]). [`commit`] flushes it
+/// and moves it to the final name; dropping it uncommitted (any error on the way) removes the temp
+/// file, so an existing archive from an earlier run is never replaced by a truncated or unverified one.
+///
+/// [`commit`]: PendingArchive::commit
+struct PendingArchive {
+    tmp: PathBuf,
+    dest: PathBuf,
+    committed: bool,
+}
+
+impl PendingArchive {
+    fn new(dest: &Path) -> Result<Self> {
+        let tmp = archive_temp_path(dest);
+        if tmp.exists() {
+            fs::remove_file(&tmp).with_context(|| format!("이전 임시 아카이브 삭제 실패: {}", tmp.display()))?;
+        }
+        Ok(Self {
+            tmp,
+            dest: dest.to_path_buf(),
+            committed: false,
+        })
+    }
+
+    fn tmp(&self) -> &Path {
+        &self.tmp
+    }
+
+    fn commit(mut self) -> Result<()> {
+        // Write access: Windows refuses to flush a read-only handle (opening does not truncate).
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&self.tmp)
+            .and_then(|f| f.sync_all())
+            .with_context(|| format!("임시 아카이브 디스크 기록 실패: {}", self.tmp.display()))?;
+        fs::rename(&self.tmp, &self.dest).with_context(|| {
+            format!("아카이브 이름 바꾸기 실패: {} → {}", self.tmp.display(), self.dest.display())
+        })?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for PendingArchive {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = fs::remove_file(&self.tmp);
+        }
+    }
+}
+
 /// Build a release archive in its `.tmp` file and move it to `archive` only after `write` finished
 /// it (and it is flushed to disk). On any failure the temp file is removed and an existing
 /// `archive` from an earlier run is left as it was — never replaced by a truncated one.
 fn write_archive_atomically(archive: &Path, write: impl FnOnce(File) -> Result<File>) -> Result<()> {
-    let tmp = archive_temp_path(archive);
-    let result = (|| {
-        let file = File::create(&tmp).with_context(|| format!("임시 아카이브 만들기 실패: {}", tmp.display()))?;
-        write(file)?.sync_all()?;
-        fs::rename(&tmp, archive)
-            .with_context(|| format!("아카이브 이름 바꾸기 실패: {} → {}", tmp.display(), archive.display()))
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result
+    let pending = PendingArchive::new(archive)?;
+    let file = File::create(pending.tmp())
+        .with_context(|| format!("임시 아카이브 만들기 실패: {}", pending.tmp().display()))?;
+    // Close the handle before `commit` flushes and renames it (Windows cannot rename an open file).
+    drop(write(file)?);
+    pending.commit()
 }
 
 /// A release archive of the current version (`TeamProxy-<ver>-….{dmg,zip,tar.gz}`); archives
@@ -971,7 +1030,17 @@ pub fn generate_checksums(dir: &Path) -> Result<PathBuf> {
         content.push_str(&format!("{digest}  {name}\n"));
     }
 
-    let out_path = dir.join("SHA256SUMS.txt");
+    let out_path = dir.join(CHECKSUMS_NAME);
+    // A signature only covers the list it was made for: when the list changes, drop the old
+    // `SHA256SUMS.txt.sig` first so a stale signature is never published next to a new list.
+    if fs::read(&out_path).ok().as_deref() != Some(content.as_bytes()) {
+        let sig_path = dir.join(CHECKSUMS_SIG_NAME);
+        if sig_path.exists() {
+            fs::remove_file(&sig_path)
+                .with_context(|| format!("낡은 서명 파일 삭제 실패: {}", sig_path.display()))?;
+            println!("[xtask] 체크섬 목록이 바뀌어 이전 서명을 지웠습니다: {}", sig_path.display());
+        }
+    }
     teamproxy_platform::write_atomic_file(&out_path, content.as_bytes(), false)
         .with_context(|| format!("SHA256SUMS.txt 쓰기 실패: {}", out_path.display()))?;
     println!(
@@ -980,6 +1049,159 @@ pub fn generate_checksums(dir: &Path) -> Result<PathBuf> {
         out_path.display()
     );
     Ok(out_path)
+}
+
+/// Where the TeamProxy release Ed25519 signing key lives (Base64 32-byte seed or 64-byte keypair).
+const DEFAULT_RELEASE_KEY_PATH: &str = "~/.config/suyalabs/teamproxy-release.key";
+
+fn default_release_key_path() -> PathBuf {
+    teamproxy_platform::expand_tilde(DEFAULT_RELEASE_KEY_PATH)
+}
+
+/// The tag a release of this version is published (and signed) under.
+fn default_release_tag() -> String {
+    format!("v{VERSION}")
+}
+
+/// Public keys the updater trusts: the current release key and the standby rotation keys.
+fn trusted_release_keys() -> Vec<&'static str> {
+    std::iter::once(RELEASE_PUBLIC_KEY_B64)
+        .chain(RELEASE_NEXT_PUBLIC_KEYS_B64.iter().copied())
+        .collect()
+}
+
+/// `v<ver>` with a non-empty version of `[0-9A-Za-z.+-]` only — the tag is part of the signed
+/// message, so a stray space or newline would silently sign something the updater never checks.
+fn validate_release_tag(tag: &str) -> Result<&str> {
+    let ver = tag
+        .strip_prefix('v')
+        .filter(|v| !v.is_empty() && v.chars().all(|c| c.is_ascii_alphanumeric() || ".+-".contains(c)))
+        .ok_or_else(|| anyhow!("릴리스 태그 형식이 잘못되었습니다: {tag:?} (예: v{VERSION})"))?;
+    Ok(ver)
+}
+
+/// Read the signing key at `key_path`. Errors name the file, never its contents.
+fn load_release_signing_key(key_path: &Path) -> Result<[u8; 32]> {
+    let text = fs::read_to_string(key_path)
+        .map_err(|e| anyhow!("릴리스 서명 키 파일을 읽을 수 없습니다 ({}): {}", key_path.display(), e.kind()))?;
+    // The parser's own message is not chained: it could echo part of the key text.
+    parse_ed25519_signing_key(&text).map_err(|_| {
+        anyhow!(
+            "릴리스 서명 키 형식 오류 ({}): 32바이트 seed 또는 64바이트 keypair의 Base64여야 합니다",
+            key_path.display()
+        )
+    })
+}
+
+/// [`load_release_signing_key`] + its Base64 public key, which must be one of `trusted_keys`.
+fn load_trusted_signing_key(key_path: &Path, trusted_keys: &[&str]) -> Result<([u8; 32], String)> {
+    let seed = load_release_signing_key(key_path)?;
+    let public_key = public_key_b64_from_seed(&seed);
+    if !trusted_keys.contains(&public_key.as_str()) {
+        bail!(
+            "보안 차단: 서명 키({})의 공개키 {public_key}가 업데이터에 내장된 릴리스 공개키와 다릅니다",
+            key_path.display()
+        );
+    }
+    Ok((seed, public_key))
+}
+
+/// The key [`finalize_checksums_in`] will sign with: `sign_key` when given, else `default_key`
+/// when that file exists, else none.
+fn release_signing_key_choice<'a>(sign_key: Option<&'a Path>, default_key: &'a Path) -> Option<&'a Path> {
+    sign_key.or_else(|| default_key.is_file().then_some(default_key))
+}
+
+/// Fail fast, before a long release build: the key the package will be signed with must load and
+/// match the updater's embedded public key.
+pub fn preflight_sign_key(sign_key: Option<&str>) -> Result<()> {
+    let sign_key = sign_key.map(teamproxy_platform::expand_tilde);
+    let default_key = default_release_key_path();
+    match release_signing_key_choice(sign_key.as_deref(), &default_key) {
+        Some(key) => load_trusted_signing_key(key, &trusted_release_keys()).map(|_| ()),
+        None => Ok(()),
+    }
+}
+
+/// Sign `dist/SHA256SUMS.txt` for `tag` with the key at `key_path` into `dist/SHA256SUMS.txt.sig`.
+///
+/// The key must belong to one of `trusted_keys` (the keys the updater embeds) — otherwise nothing
+/// is written. The signature is checked with the updater's own verifier before it is written and
+/// again on the bytes read back from disk, so a `.sig` that the updater would reject never stays.
+fn sign_checksums_in(dist: &Path, key_path: &Path, tag: &str, trusted_keys: &[&str]) -> Result<PathBuf> {
+    let ver = validate_release_tag(tag)?;
+    let sums_path = dist.join(CHECKSUMS_NAME);
+    let sums = fs::read(&sums_path).with_context(|| {
+        format!("{} 를 읽을 수 없습니다 — 먼저 패키징하거나 `xtask checksums`를 실행하세요", sums_path.display())
+    })?;
+    let names: Vec<String> = parse_sha256sums(&String::from_utf8_lossy(&sums)).into_keys().collect();
+    if names.is_empty() {
+        bail!("{}에 서명할 아카이브가 없습니다", sums_path.display());
+    }
+    // The updater checks the signature against the release tag: every listed archive must be of it.
+    let prefix = format!("TeamProxy-{ver}-");
+    if let Some(other) = names.iter().find(|n| !n.starts_with(&prefix)) {
+        bail!("태그 {tag}와 버전이 다른 아카이브가 체크섬 목록에 있습니다: {other}");
+    }
+
+    let (seed, public_key) = load_trusted_signing_key(key_path, trusted_keys)?;
+    let signature = sign_checksums_ed25519(tag, &sums, &seed);
+    verify_checksums_ed25519(tag, &sums, &signature, trusted_keys).context("서명 자가 검증 실패")?;
+
+    let sig_path = dist.join(CHECKSUMS_SIG_NAME);
+    teamproxy_platform::write_atomic_file(&sig_path, format!("{signature}\n").as_bytes(), false)
+        .with_context(|| format!("{} 쓰기 실패", sig_path.display()))?;
+    let written = fs::read_to_string(&sig_path).with_context(|| format!("{} 읽기 실패", sig_path.display()));
+    if let Err(e) = written.and_then(|text| {
+        verify_checksums_ed25519(tag, &sums, &text, trusted_keys).context("기록된 서명 자가 검증 실패")
+    }) {
+        let _ = fs::remove_file(&sig_path);
+        return Err(e);
+    }
+    println!(
+        "[xtask] {CHECKSUMS_SIG_NAME} 서명·자가 검증 완료 (태그 {tag}, 공개키 {public_key}, {}개 아카이브): {}",
+        names.len(),
+        sig_path.display()
+    );
+    Ok(sig_path)
+}
+
+/// `xtask sign-checksums [--key <path>] [--tag <vX.Y.Z>] [<dist dir>]`.
+pub fn sign_checksums(key: Option<&str>, tag: Option<&str>, dist: Option<&str>) -> Result<()> {
+    let key_path = key.map_or_else(default_release_key_path, teamproxy_platform::expand_tilde);
+    let tag = tag.map_or_else(default_release_tag, str::to_string);
+    let dist = dist.map_or_else(|| workspace_root().join("dist"), PathBuf::from);
+    sign_checksums_in(&dist, &key_path, &tag, &trusted_release_keys()).map(|_| ())
+}
+
+/// Regenerate `SHA256SUMS.txt` and keep its signature in step: sign with `sign_key` when given
+/// (failing if it cannot), else with `default_key` when that file exists, else leave it unsigned
+/// (machines without the release key — workers, CI — skip signing silently).
+fn finalize_checksums_in(
+    dist: &Path,
+    sign_key: Option<&Path>,
+    default_key: &Path,
+    tag: &str,
+    trusted_keys: &[&str],
+) -> Result<()> {
+    generate_checksums(dist)?;
+    match release_signing_key_choice(sign_key, default_key) {
+        Some(key) => sign_checksums_in(dist, key, tag, trusted_keys).map(|_| ()),
+        None => Ok(()),
+    }
+}
+
+/// The one way every command that rewrites `SHA256SUMS.txt` finishes (`package-*`, `staple-macos`,
+/// `checksums`): checksums, then the release signature per [`finalize_checksums_in`].
+pub fn finalize_checksums(dist: &Path, sign_key: Option<&str>) -> Result<()> {
+    let sign_key = sign_key.map(teamproxy_platform::expand_tilde);
+    finalize_checksums_in(
+        dist,
+        sign_key.as_deref(),
+        &default_release_key_path(),
+        &default_release_tag(),
+        &trusted_release_keys(),
+    )
 }
 
 #[cfg(test)]
@@ -1367,6 +1589,212 @@ mod tests {
         let cfg = SigningConfig::from_env(&env(&both), true, |_| false).unwrap();
         assert_eq!(cfg.notary, Some(NotaryAuth::KeychainProfile("suyalabs-notary".into())));
         assert_eq!(cfg.notary.unwrap().args(), vec!["--keychain-profile", "suyalabs-notary"]);
+    }
+
+    /// Test-only release key: the 32-byte seed `[7; 32]`, Base64 (never a real key).
+    const TEST_SEED_B64: &str = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=";
+
+    fn test_public_key() -> String {
+        public_key_b64_from_seed(&[7u8; 32])
+    }
+
+    /// A dist folder with two current-version archives, their `SHA256SUMS.txt`, and the test key.
+    fn signed_dist_fixture(tag: &str) -> (PathBuf, PathBuf) {
+        let dist = fresh_tmp(tag);
+        fs::write(dist.join(format!("TeamProxy-{VERSION}-linux-x64.tar.gz")), b"tgz").unwrap();
+        fs::write(dist.join(macos_app_zip_name("arm64")), b"app-zip").unwrap();
+        generate_checksums(&dist).unwrap();
+        let key = dist.join("keys").join("release.key");
+        fs::create_dir_all(key.parent().unwrap()).unwrap();
+        fs::write(&key, format!("{TEST_SEED_B64}\n")).unwrap();
+        (dist, key)
+    }
+
+    #[test]
+    fn sign_checksums_writes_a_signature_the_updater_accepts() {
+        let (dist, key) = signed_dist_fixture("sign-ok");
+        let tag = default_release_tag();
+        let public_key = test_public_key();
+        let sig_path = sign_checksums_in(&dist, &key, &tag, &[public_key.as_str()]).unwrap();
+        assert_eq!(sig_path, dist.join("SHA256SUMS.txt.sig"));
+
+        let sums = fs::read(dist.join("SHA256SUMS.txt")).unwrap();
+        let sig = fs::read_to_string(&sig_path).unwrap();
+        // The updater's verifier accepts it (also among standby keys) …
+        verify_checksums_ed25519(&tag, &sums, &sig, &[public_key.as_str()]).unwrap();
+        verify_checksums_ed25519(&tag, &sums, &sig, &[RELEASE_PUBLIC_KEY_B64, public_key.as_str()]).unwrap();
+        // … but not for another tag (no replay) or another list.
+        assert!(verify_checksums_ed25519("v0.0.1", &sums, &sig, &[public_key.as_str()]).is_err());
+        let mut tampered = sums.clone();
+        tampered[0] ^= 1;
+        assert!(verify_checksums_ed25519(&tag, &tampered, &sig, &[public_key.as_str()]).is_err());
+        // Atomic write: nothing but the signature next to the list.
+        let leftovers: Vec<String> = fs::read_dir(&dist)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.contains(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        let _ = fs::remove_dir_all(&dist);
+    }
+
+    #[test]
+    fn sign_checksums_refuses_a_key_the_updater_does_not_embed() {
+        let (dist, key) = signed_dist_fixture("sign-mismatch");
+        let err = sign_checksums_in(&dist, &key, &default_release_tag(), &trusted_release_keys())
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("보안 차단") && msg.contains(&test_public_key()), "{msg}");
+        assert!(!msg.contains(TEST_SEED_B64), "the key text never appears in errors: {msg}");
+        assert!(!dist.join("SHA256SUMS.txt.sig").exists(), "no signature is written");
+        // The fail-fast check before a release build refuses it the same way.
+        assert!(load_trusted_signing_key(&key, &trusted_release_keys()).is_err());
+        assert!(load_trusted_signing_key(&key, &[test_public_key().as_str()]).is_ok());
+        let _ = fs::remove_dir_all(&dist);
+    }
+
+    #[test]
+    fn sign_checksums_reports_missing_or_malformed_keys_without_echoing_them() {
+        let (dist, key) = signed_dist_fixture("sign-badkey");
+        let public_key = test_public_key();
+        let trusted = [public_key.as_str()];
+        let tag = default_release_tag();
+
+        let missing = dist.join("keys").join("absent.key");
+        let msg = format!("{:#}", sign_checksums_in(&dist, &missing, &tag, &trusted).unwrap_err());
+        assert!(msg.contains("absent.key"), "{msg}");
+
+        let secretish = "c2VjcmV0LWtleS1tYXRlcmlhbA-not-a-key!!";
+        fs::write(&key, secretish).unwrap();
+        let msg = format!("{:#}", sign_checksums_in(&dist, &key, &tag, &trusted).unwrap_err());
+        assert!(msg.contains("형식 오류") && msg.contains("release.key"), "{msg}");
+        assert!(!msg.contains(secretish) && !msg.contains("c2VjcmV0"), "{msg}");
+        assert!(!dist.join("SHA256SUMS.txt.sig").exists());
+        let _ = fs::remove_dir_all(&dist);
+    }
+
+    #[test]
+    fn sign_checksums_requires_a_list_of_the_tagged_version() {
+        let (dist, key) = signed_dist_fixture("sign-tag");
+        let public_key = test_public_key();
+        let trusted = [public_key.as_str()];
+        // Archives are of VERSION: another tag would ship a signature the updater rejects.
+        let msg = sign_checksums_in(&dist, &key, "v0.0.1", &trusted).unwrap_err().to_string();
+        assert!(msg.contains("v0.0.1"), "{msg}");
+        for bad in ["", "v", "2.0.0", "v2.0.0\n", "v2.0 .0"] {
+            assert!(sign_checksums_in(&dist, &key, bad, &trusted).is_err(), "{bad:?}");
+        }
+        assert!(!dist.join("SHA256SUMS.txt.sig").exists());
+
+        // No list, or an empty one, is never signed.
+        fs::remove_file(dist.join("SHA256SUMS.txt")).unwrap();
+        assert!(sign_checksums_in(&dist, &key, &default_release_tag(), &trusted).is_err());
+        fs::write(dist.join("SHA256SUMS.txt"), b"").unwrap();
+        assert!(sign_checksums_in(&dist, &key, &default_release_tag(), &trusted).is_err());
+        assert!(!dist.join("SHA256SUMS.txt.sig").exists());
+        let _ = fs::remove_dir_all(&dist);
+    }
+
+    #[test]
+    fn finalize_signs_with_the_given_or_default_key_and_otherwise_skips() {
+        let (dist, key) = signed_dist_fixture("finalize");
+        let public_key = test_public_key();
+        let trusted = [public_key.as_str()];
+        let tag = default_release_tag();
+        let sig = dist.join("SHA256SUMS.txt.sig");
+        let absent = dist.join("keys").join("absent.key");
+
+        // No key given and no default key file: checksums only, silently.
+        finalize_checksums_in(&dist, None, &absent, &tag, &trusted).unwrap();
+        assert!(dist.join("SHA256SUMS.txt").is_file() && !sig.exists());
+        // The default key file exists: signed automatically.
+        finalize_checksums_in(&dist, None, &key, &tag, &trusted).unwrap();
+        let sums = fs::read(dist.join("SHA256SUMS.txt")).unwrap();
+        verify_checksums_ed25519(&tag, &sums, &fs::read_to_string(&sig).unwrap(), &trusted).unwrap();
+        // An explicit key must work: a missing one fails (the default is not used instead).
+        fs::remove_file(&sig).unwrap();
+        assert!(finalize_checksums_in(&dist, Some(&absent), &key, &tag, &trusted).is_err());
+        assert!(!sig.exists());
+        finalize_checksums_in(&dist, Some(&key), &absent, &tag, &trusted).unwrap();
+        assert!(sig.is_file());
+        // A default key that does not match the embedded public key fails loudly, not silently.
+        fs::remove_file(&sig).unwrap();
+        assert!(finalize_checksums_in(&dist, None, &key, &tag, &trusted_release_keys()).is_err());
+        assert!(!sig.exists());
+        let _ = fs::remove_dir_all(&dist);
+    }
+
+    #[test]
+    fn regenerating_checksums_drops_a_stale_signature_only_when_the_list_changes() {
+        let (dist, key) = signed_dist_fixture("stale-sig");
+        let public_key = test_public_key();
+        let sig = sign_checksums_in(&dist, &key, &default_release_tag(), &[public_key.as_str()]).unwrap();
+        // Same archives, same list: the signature stays valid and is kept.
+        generate_checksums(&dist).unwrap();
+        assert!(sig.is_file());
+        // A rebuilt archive changes the list: the old signature no longer covers it.
+        fs::write(dist.join(format!("TeamProxy-{VERSION}-linux-x64.tar.gz")), b"rebuilt").unwrap();
+        generate_checksums(&dist).unwrap();
+        assert!(!sig.exists(), "stale signature must be removed");
+        let _ = fs::remove_dir_all(&dist);
+    }
+
+    #[test]
+    fn macos_app_zip_is_named_like_the_updater_asset_and_checksummed() {
+        let name = macos_app_zip_name("arm64");
+        assert_eq!(name, format!("TeamProxy-{VERSION}-macos-arm64.app.zip"));
+        assert_eq!(macos_app_zip_name("x64"), format!("TeamProxy-{VERSION}-macos-x64.app.zip"));
+        assert!(is_current_release_archive(&name));
+        assert!(!is_current_release_archive(&format!("{name}.tmp")));
+
+        let dist = fresh_tmp("app-zip-sums");
+        fs::write(dist.join(&name), b"app-zip-bytes").unwrap();
+        fs::write(dist.join(format!("TeamProxy-{VERSION}-macos-arm64.dmg")), b"dmg-bytes").unwrap();
+        fs::write(dist.join(format!("{name}.tmp")), b"half").unwrap();
+        let sums = fs::read_to_string(generate_checksums(&dist).unwrap()).unwrap();
+        let expected = format!("{}  {name}", hex::encode(Sha256::digest(b"app-zip-bytes")));
+        assert!(sums.lines().any(|l| l == expected), "{sums}");
+        assert_eq!(sums.lines().count(), 2, "dmg + app.zip, never the .tmp: {sums}");
+        let _ = fs::remove_dir_all(&dist);
+    }
+
+    #[test]
+    fn linux_archive_names_match_the_updater_assets() {
+        let v = VERSION;
+        let arch = |a: &str| a.to_string();
+        let p = plan_linux_package(Some("x86_64-unknown-linux-gnu"), false, None, "linux").unwrap();
+        assert_eq!(p.archive, release_asset_name(v, ReleaseAssetKind::LinuxDesktopTarGz { arch: arch("x64") }));
+        let p = plan_linux_package(None, true, Some("aarch64-unknown-linux-musl"), "linux").unwrap();
+        assert_eq!(p.archive, release_asset_name(v, ReleaseAssetKind::LinuxMuslCliTarGz { arch: arch("arm64") }));
+        assert_eq!(
+            format!("TeamProxy-{v}-windows-x64.zip"),
+            release_asset_name(v, ReleaseAssetKind::WindowsZip { arch: arch("x64") })
+        );
+    }
+
+    #[test]
+    fn pending_archive_is_renamed_on_commit_and_removed_when_dropped() {
+        let dir = fresh_tmp("pending-archive");
+        let dest = dir.join(macos_app_zip_name("arm64"));
+        fs::write(&dest, b"previous release").unwrap();
+        {
+            let pending = PendingArchive::new(&dest).unwrap();
+            fs::write(pending.tmp(), b"unverified").unwrap();
+            // Dropped without commit (e.g. notarization failed).
+        }
+        assert!(!archive_temp_path(&dest).exists());
+        assert_eq!(fs::read(&dest).unwrap(), b"previous release");
+
+        // A stale temp file from a crashed run is cleared, then the commit replaces the archive.
+        fs::write(archive_temp_path(&dest), b"stale").unwrap();
+        let pending = PendingArchive::new(&dest).unwrap();
+        assert!(!pending.tmp().exists());
+        fs::write(pending.tmp(), b"notarized").unwrap();
+        pending.commit().unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"notarized");
+        assert!(!archive_temp_path(&dest).exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
