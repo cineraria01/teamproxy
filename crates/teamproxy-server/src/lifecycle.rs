@@ -1982,4 +1982,39 @@ mod tests {
             .await
             .is_empty());
     }
+
+    #[tokio::test]
+    async fn lifecycle_update_switch_treats_queued_or_byok_active_requests_as_busy_even_when_account_inflight_is_zero() {
+        let snapshot = serde_json::json!({
+            "accounts": [
+                { "name": "a1", "inflight": 0, "enabled": true, "usable": true }
+            ]
+        });
+        // Account inflight is 0, but the server itself holds 2 active requests (e.g. overflow queue / BYOK).
+        let status_body = crate::remote::build_teamproxy_status(
+            &snapshot,
+            PoolKind::Anthropic,
+            "2.0.20",
+            serde_json::Value::Null,
+            serde_json::Value::Null,
+            2,
+        );
+        assert_eq!(status_active_requests(&status_body), Some(2));
+        assert_eq!(plan_update_server_switch(Some(&status_body)), UpdateServerPlan::Busy { active: 2 });
+
+        let dir = tempfile::tempdir().unwrap();
+        let (port, _seen, task) = status_stub_once(status_body).await;
+        let cfg = write_config(dir.path(), port, false);
+        let (fake, ops) = fake_ops(Fake { default_config: dir.path().join("default.json"), ..Fake::default() });
+        fake.add_server(95, None);
+        record_state(&cfg, 95, port);
+
+        let out = switch_idle_servers_after_update_with(&ops, dir.path(), &ServerLaunch::new("/bin/tp"), FAST).await;
+        assert_eq!(
+            out,
+            [UpdateServerSwitch { pool: PoolKind::Anthropic, outcome: UpdateServerOutcome::Busy { active: 2 } }]
+        );
+        assert!(fake.calls().is_empty(), "queued/BYOK active server must not be restarted: {:?}", fake.calls());
+        task.abort();
+    }
 }

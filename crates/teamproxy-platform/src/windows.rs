@@ -987,6 +987,27 @@ pub(crate) fn self_update_facts(exe: &Path) -> crate::InstallFacts {
     }
 }
 
+pub(crate) fn set_update_exec_mode(_file: &fs::File) -> std::io::Result<()> {
+    Ok(())
+}
+
+pub(crate) fn open_private_lock_file(path: &Path) -> std::io::Result<fs::File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+}
+
+#[cfg(test)]
+pub(crate) fn file_mode_bits(_path: &Path) -> Option<u32> {
+    None
+}
+
+#[cfg(test)]
+pub(crate) fn set_file_mode_bits(_path: &Path, _mode: u32) {}
+
 /// `WindowsDesktop`: rename the running `.exe`s aside (`.exe.old`) and move the new copies in,
 /// with the AV-retrying rename; see `crate::swap_windows_binaries_with`.
 pub(crate) fn apply_staged_self_update(
@@ -1023,4 +1044,22 @@ pub(crate) fn extract_macos_app_zip(
     _dest_dir: &Path,
 ) -> std::result::Result<(), crate::SelfUpdateError> {
     Err(crate::macos_only_error())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macos_zip_extraction_is_macos_only() {
+        let dir = std::env::temp_dir().join(format!(
+            "tp-win-ditto-{}-{}",
+            std::process::id(),
+            crate::random_hex_suffix()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let _guard = crate::TempDirGuard(dir.clone());
+        let err = crate::extract_macos_app_zip(&dir.join("a.app.zip"), &dir).unwrap_err();
+        assert_eq!(err.kind, crate::UpdateFailureKind::UnsupportedPath);
+    }
 }

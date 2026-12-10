@@ -466,6 +466,10 @@ pub struct GuiPreferences {
     /// "업데이트되었습니다" notice and clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_updated_from: Option<String>,
+    /// Busy/unknown/failed pool server summary from "지금 재시작하여 적용", shown once alongside
+    /// the post-update notice on the next start and then cleared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_updated_note: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -479,6 +483,7 @@ impl Default for GuiPreferences {
             auto_update: true,
             held_update_version: None,
             pending_updated_from: None,
+            pending_updated_note: None,
         }
     }
 }
@@ -509,6 +514,7 @@ fn modify_gui_preferences_at(
     path: &Path,
     change: impl FnOnce(&mut GuiPreferences),
 ) -> Result<GuiPreferences> {
+    let _lock = teamproxy_core::config::acquire_config_lock(path, Duration::from_secs(10))?;
     let mut prefs = read_stored_gui_preferences(path);
     change(&mut prefs);
     let text = serde_json::to_string_pretty(&prefs)?;
@@ -2618,12 +2624,49 @@ pub async fn persist_gui_preferences(
 /// After the update swapped the binaries: the shared lifecycle rule
 /// ([`switch_idle_servers_after_update`]) restarts every idle local proxy server we own on the
 /// CLI binary next to this GUI (the same binary [`server_restart`] uses); busy pools keep
-/// running. Returns a one-line Korean summary ("" when no server of ours runs).
-pub async fn restart_idle_servers_for_update() -> String {
+/// running. Returns `(full_summary, attention_note)` where `attention_note` holds only pools
+/// that stayed on the old binary or failed to restart (to surface on the next start).
+pub async fn restart_idle_servers_for_update() -> (String, Option<String>) {
     let Some(bin) = find_teamproxy_cli_bin() else {
-        return format!("실행 중인 서버를 새 버전으로 옮기지 못했습니다: {}", missing_cli_bin_error());
+        let msg = format!("실행 중인 서버를 새 버전으로 옮기지 못했습니다: {}", missing_cli_bin_error());
+        return (msg.clone(), Some(msg));
     };
-    update_switch_summary(&switch_idle_servers_after_update(&ServerLaunch::new(bin)).await)
+    let switches = switch_idle_servers_after_update(&ServerLaunch::new(bin)).await;
+    (update_switch_summary(&switches), update_switch_attention_note(&switches))
+}
+
+/// Summary of only the pools needing operator follow-up after an update restart (busy, unknown,
+/// or failed to restart). `None` when every owned running server switched cleanly (or none ran).
+pub fn update_switch_attention_note(switches: &[UpdateServerSwitch]) -> Option<String> {
+    let mut kept = Vec::new();
+    let mut unknown = Vec::new();
+    let mut failed = Vec::new();
+    for s in switches {
+        let label = pool_display_label(s.pool);
+        match s.outcome {
+            UpdateServerOutcome::Restarted { .. } => {}
+            UpdateServerOutcome::Busy { .. } => kept.push(label.to_string()),
+            UpdateServerOutcome::Unknown => unknown.push(label.to_string()),
+            UpdateServerOutcome::Failed { ref error } => failed.push(format!("{label} ({error})")),
+        }
+    }
+    let mut parts = Vec::new();
+    if !kept.is_empty() {
+        parts.push(format!(
+            "진행 중인 요청이 있어 유지한 서버: {} (완료 후 재시작하세요)",
+            kept.join(", ")
+        ));
+    }
+    if !unknown.is_empty() {
+        parts.push(format!(
+            "상태를 확인하지 못해 유지한 서버: {} (직접 재시작하세요)",
+            unknown.join(", ")
+        ));
+    }
+    if !failed.is_empty() {
+        parts.push(format!("재시작 실패: {}", failed.join(", ")));
+    }
+    (!parts.is_empty()).then(|| redact_log_line(&parts.join(" · ")))
 }
 
 /// One-line Korean summary of [`switch_idle_servers_after_update`]'s result.
@@ -6210,11 +6253,13 @@ mod tests {
             auto_update: false,
             held_update_version: Some("2.0.21".to_string()),
             pending_updated_from: Some("2.0.20".to_string()),
+            pending_updated_note: Some("재시작 실패: Codex".to_string()),
         };
         let text = serde_json::to_string(&full).unwrap();
         assert!(text.contains("\"autoUpdate\":false"));
         assert!(text.contains("\"heldUpdateVersion\":\"2.0.21\""));
         assert!(text.contains("\"pendingUpdatedFrom\":\"2.0.20\""));
+        assert!(text.contains("\"pendingUpdatedNote\":\"재시작 실패: Codex\""));
         assert_eq!(serde_json::from_str::<GuiPreferences>(&text).unwrap(), full);
     }
 
@@ -6238,6 +6283,7 @@ mod tests {
                 auto_update: false,
                 held_update_version: Some("2.0.21".to_string()),
                 pending_updated_from: Some("2.0.20".to_string()),
+                pending_updated_note: None,
             }
         );
         modify_gui_preferences_at(&path, |p| p.always_on = false).unwrap();
@@ -6251,21 +6297,61 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_gui_preference_updates_do_not_lose_either_toggle() {
+        let dir = unique_temp_dir("gui-prefs-lock");
+        let path = dir.join("teamproxy-gui.json");
+        let p1 = path.clone();
+        let p2 = path.clone();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let b1 = barrier.clone();
+        let b2 = barrier.clone();
+        let t1 = std::thread::spawn(move || {
+            b1.wait();
+            modify_gui_preferences_at(&p1, |p| p.always_on = true).unwrap();
+        });
+        let t2 = std::thread::spawn(move || {
+            b2.wait();
+            modify_gui_preferences_at(&p2, |p| p.auto_update = false).unwrap();
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+        let final_prefs = read_stored_gui_preferences(&path);
+        assert!(final_prefs.always_on, "always_on toggle must survive concurrent save");
+        assert!(!final_prefs.auto_update, "auto_update toggle must survive concurrent save");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn update_switch_summary_names_restarted_kept_unknown_and_failed_pools() {
         // The restart/keep decision is the lifecycle's (tested there); the GUI only summarises it.
         assert_eq!(update_switch_summary(&[]), "", "no server of ours: nothing to say");
+        assert_eq!(update_switch_attention_note(&[]), None);
         let sw = |pool, outcome| UpdateServerSwitch { pool, outcome };
-        let summary = update_switch_summary(&[
+        assert_eq!(
+            update_switch_attention_note(&[sw(
+                PoolKind::Anthropic,
+                UpdateServerOutcome::Restarted { port: 3456, pid: Some(7) }
+            )]),
+            None,
+            "cleanly restarted pools need no follow-up note"
+        );
+        let all = [
             sw(PoolKind::Anthropic, UpdateServerOutcome::Restarted { port: 3456, pid: Some(7) }),
             sw(PoolKind::Codex, UpdateServerOutcome::Busy { active: 2 }),
             sw(PoolKind::Grok, UpdateServerOutcome::Unknown),
             sw(PoolKind::Agy, UpdateServerOutcome::Failed { error: "boom access_token=abcdef0123456789xyz".into() }),
-        ]);
+        ];
+        let summary = update_switch_summary(&all);
         assert!(summary.contains("새 버전으로 재시작한 서버: Claude"), "{summary}");
         assert!(summary.contains("진행 중인 요청이 있어 유지한 서버: Codex"), "{summary}");
         assert!(summary.contains("상태를 확인하지 못해 유지한 서버: Grok"), "{summary}");
         assert!(summary.contains("재시작 실패: Antigravity ("), "{summary}");
         assert!(!summary.contains("abcdef0123456789xyz"), "redacted: {summary}");
+
+        let note = update_switch_attention_note(&all).expect("busy/unknown/failed note");
+        assert!(!note.contains("Claude"), "restarted pool omitted from attention note: {note}");
+        assert!(note.contains("Codex") && note.contains("Grok") && note.contains("Antigravity"), "{note}");
+        assert!(!note.contains("abcdef0123456789xyz"), "redacted: {note}");
     }
 
     #[test]

@@ -1197,6 +1197,32 @@ pub(crate) fn self_update_facts(exe: &Path) -> crate::InstallFacts {
     }
 }
 
+pub(crate) fn set_update_exec_mode(file: &fs::File) -> std::io::Result<()> {
+    file.set_permissions(fs::Permissions::from_mode(0o755))
+}
+
+pub(crate) fn open_private_lock_file(path: &Path) -> std::io::Result<fs::File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)?;
+    let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    Ok(file)
+}
+
+#[cfg(test)]
+pub(crate) fn file_mode_bits(path: &Path) -> Option<u32> {
+    fs::metadata(path).ok().map(|m| m.permissions().mode() & 0o777)
+}
+
+#[cfg(test)]
+pub(crate) fn set_file_mode_bits(path: &Path, mode: u32) {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
 /// `LinuxStaticCli` / `LinuxDesktop`: the shared Unix copy-then-`rename(2)` replace.
 pub(crate) fn apply_staged_self_update(
     target: &crate::SelfUpdateTarget,
@@ -1598,5 +1624,519 @@ mod tests {
         assert!(Path::new(&format!("/proc/{pid}")).exists());
         assert!(!is_process_alive(pid));
         child.wait().unwrap();
+    }
+
+    fn fresh_dir(tag: &str) -> crate::TempDirGuard {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "tp-linux-{tag}-{}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed),
+            crate::random_hex_suffix()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        crate::TempDirGuard(dir)
+    }
+
+    fn listing(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn write_file(path: &Path, bytes: &[u8]) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+
+    fn mode(path: &Path) -> u32 {
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn create_private_dir_all_is_owner_only() {
+        let base = fresh_dir("private-dir");
+        let leaf = base.0.join("a").join("b");
+        crate::create_private_dir_all(&leaf).unwrap();
+        assert_eq!(mode(&leaf), 0o700);
+        assert_eq!(mode(&base.0.join("a")), 0o700);
+        fs::set_permissions(&leaf, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::create_private_dir_all(&leaf).unwrap();
+        assert_eq!(mode(&leaf), 0o700);
+    }
+
+    #[test]
+    fn file_is_private_reports_group_or_world_access() {
+        let dir = fresh_dir("file-private");
+        let f = dir.0.join("secret.json");
+        fs::write(&f, b"{}").unwrap();
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(crate::file_is_private(&f), Some(true));
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(crate::file_is_private(&f), Some(false));
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o640)).unwrap();
+        assert_eq!(crate::file_is_private(&f), Some(false));
+        assert_eq!(crate::file_is_private(&dir.0.join("missing.json")), None);
+    }
+
+    #[test]
+    fn multicall_link_never_deletes_target_or_creates_a_cycle() {
+        let dir = fresh_dir("link-unix");
+        let bin = dir.0.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let target = bin.join("teamproxy");
+        fs::write(&target, b"real-binary").unwrap();
+
+        assert_eq!(crate::create_multicall_link(&target, &bin, "teamproxy").unwrap(), target);
+        assert!(!fs::symlink_metadata(&target).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read(&target).unwrap(), b"real-binary");
+
+        let link = crate::create_multicall_link(&target, &bin, "teamclaude").unwrap();
+        assert_eq!(fs::read_link(&link).unwrap(), target);
+        assert_eq!(crate::create_multicall_link(&target, &bin, "teamclaude").unwrap(), link);
+
+        crate::create_multicall_link(&link, &bin, "teamclaude").unwrap();
+        assert_eq!(fs::read_link(&link).unwrap(), target);
+        assert_eq!(fs::read(&link).unwrap(), b"real-binary");
+
+        let via = dir.0.join("via");
+        symlink(&link, &via).unwrap();
+        crate::create_multicall_link(&via, &bin, "teamclaude").unwrap();
+        assert_eq!(fs::read(&via).unwrap(), b"real-binary");
+
+        let other = dir.0.join("old-teamproxy");
+        fs::write(&other, b"old").unwrap();
+        fs::remove_file(&link).unwrap();
+        symlink(&other, &link).unwrap();
+        crate::create_multicall_link(&target, &bin, "teamclaude").unwrap();
+        assert_eq!(fs::read_link(&link).unwrap(), target);
+    }
+
+    #[test]
+    fn resolve_binary_requires_execute_bit() {
+        let dir = fresh_dir("exec-bit");
+        let plain = dir.0.join("tool-plain");
+        let exe = dir.0.join("tool-exe");
+        fs::write(&plain, b"#!/bin/sh\n").unwrap();
+        fs::write(&exe, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&plain, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(crate::resolve_binary_in_path(&plain.to_string_lossy()), None);
+        assert_eq!(crate::resolve_binary_in_path(&exe.to_string_lossy()), Some(exe));
+    }
+
+    #[test]
+    fn resolve_binary_in_path_var_uses_the_given_path_only() {
+        let dir = fresh_dir("resolve-var");
+        let exe = dir.0.join("tp-fake-cli");
+        fs::write(&exe, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        let plain = dir.0.join("tp-not-exec");
+        fs::write(&plain, b"x").unwrap();
+        fs::set_permissions(&plain, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let path_var = std::env::join_paths([Path::new("/nonexistent-tp"), dir.0.as_path()]).unwrap();
+        assert_eq!(crate::resolve_binary_in_path_var("tp-fake-cli", &path_var), Some(exe.clone()));
+        assert_eq!(crate::resolve_binary_in_path_var("tp-not-exec", &path_var), None);
+        assert_eq!(crate::resolve_binary_in_path_var("tp-fake-cli", std::ffi::OsStr::new("")), None);
+        assert_eq!(
+            crate::resolve_binary_in_path_var(exe.to_str().unwrap(), std::ffi::OsStr::new("")),
+            Some(exe)
+        );
+    }
+
+    fn installer_opts(parent: &Path, timeout: Duration) -> crate::InstallerRunOptions {
+        crate::InstallerRunOptions {
+            timeout,
+            temp_parent: parent.to_path_buf(),
+            extra_env: Vec::new(),
+        }
+    }
+
+    fn assert_no_scratch_left(parent: &Path) {
+        let left: Vec<_> = fs::read_dir(parent).unwrap().flatten().map(|e| e.path()).collect();
+        assert!(left.is_empty(), "scratch dir/script left behind: {left:?}");
+    }
+
+    fn gone_within(pid: u32, limit: Duration) -> bool {
+        let deadline = std::time::Instant::now() + limit;
+        while std::time::Instant::now() < deadline {
+            if !is_process_alive(pid) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        !is_process_alive(pid)
+    }
+
+    fn run_collect(
+        script: &str,
+        o: &crate::InstallerRunOptions,
+    ) -> (crate::InstallerRunResult, Vec<String>) {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+        let mut lines = Vec::new();
+        let res = crate::run_installer_script_with(script, o, Arc::new(AtomicBool::new(false)), |l| {
+            lines.push(l.to_string())
+        })
+        .unwrap();
+        (res, lines)
+    }
+
+    fn run_until_stopped(
+        script: &str,
+        timeout: Duration,
+        cancel_on_start: bool,
+    ) -> (crate::InstallerRunResult, u32, Duration) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let parent = fresh_dir("inst-stop");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancel);
+        let mut pid = None;
+        let started = std::time::Instant::now();
+        let res = crate::run_installer_script_with(
+            script,
+            &installer_opts(&parent.0, timeout),
+            cancel,
+            |l| {
+                if pid.is_none() {
+                    pid = l.trim().parse::<u32>().ok();
+                }
+                if l == "started" && cancel_on_start {
+                    flag.store(true, Ordering::SeqCst);
+                }
+            },
+        )
+        .unwrap();
+        let elapsed = started.elapsed();
+        assert_no_scratch_left(&parent.0);
+        (res, pid.expect("grandchild pid printed"), elapsed)
+    }
+
+    #[test]
+    fn installer_success_forwards_lines_and_cleans_up() {
+        let parent = fresh_dir("inst-ok");
+        let (res, lines) = run_collect("echo one\necho two\n", &installer_opts(&parent.0, Duration::from_secs(30)));
+        assert_eq!(lines, vec!["one", "two"]);
+        assert_eq!(
+            res,
+            crate::InstallerRunResult {
+                exit_code: Some(0),
+                success: true,
+                timed_out: false,
+                cancelled: false,
+                lines_emitted: 2,
+                truncated: false,
+            }
+        );
+        assert_no_scratch_left(&parent.0);
+    }
+
+    #[test]
+    fn installer_nonzero_exit_collects_stdout_and_stderr() {
+        let parent = fresh_dir("inst-exit3");
+        let (res, lines) = run_collect(
+            "echo out-line\necho err-line >&2\nexit 3\n",
+            &installer_opts(&parent.0, Duration::from_secs(30)),
+        );
+        assert_eq!(res.exit_code, Some(3));
+        assert!(!res.success && !res.cancelled && !res.timed_out);
+        assert!(lines.contains(&"out-line".to_string()), "{lines:?}");
+        assert!(lines.contains(&"err-line".to_string()), "{lines:?}");
+        assert_no_scratch_left(&parent.0);
+    }
+
+    #[test]
+    fn installer_child_sees_scrubbed_env_private_script_and_user_bin_on_path() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{Arc, Mutex};
+        let parent = fresh_dir("inst-env");
+        let home = fresh_dir("inst-env-home");
+        let mut o = installer_opts(&parent.0, Duration::from_secs(30));
+        o.extra_env = vec![
+            ("HOME".into(), home.0.clone().into_os_string()),
+            ("TEAMCLAUDE_PROBE".into(), "leak".into()),
+            ("TP_EXTRA".into(), "present".into()),
+        ];
+        let script = r#"echo "$0"
+echo "probe=${TEAMCLAUDE_PROBE-unset}"
+echo "pool-vars=$(env | grep -c '^TEAMCLAUDE_')"
+echo "extra=$TP_EXTRA nocolor=$NO_COLOR term=$TERM"
+echo "path1=${PATH%%:*}"
+read -r line || echo "stdin=eof"
+"#;
+        let modes = Mutex::new(None);
+        let mut lines = Vec::new();
+        let res = crate::run_installer_script_with(script, &o, Arc::new(AtomicBool::new(false)), |l| {
+            if lines.is_empty() {
+                let script = PathBuf::from(l);
+                let file = mode(&script);
+                let dir = mode(script.parent().unwrap());
+                assert!(script.starts_with(&parent.0));
+                *modes.lock().unwrap() = Some((file, dir));
+            }
+            lines.push(l.to_string());
+        })
+        .unwrap();
+        assert!(res.success, "{res:?} {lines:?}");
+        assert_eq!(*modes.lock().unwrap(), Some((0o700, 0o700)));
+        assert_eq!(lines[1], "probe=unset");
+        assert_eq!(lines[2], "pool-vars=0");
+        assert_eq!(lines[3], "extra=present nocolor=1 term=dumb");
+        assert_eq!(lines[4], format!("path1={}", home.0.join(".local").join("bin").display()));
+        assert_eq!(lines[5], "stdin=eof");
+        assert_no_scratch_left(&parent.0);
+    }
+
+    #[test]
+    fn installer_runs_in_its_own_session_without_a_terminal() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+        extern "C" {
+            fn getsid(pid: i32) -> i32;
+        }
+        let parent = fresh_dir("inst-session");
+        let script = "echo \"$$\"\nif ( : </dev/tty ) 2>/dev/null; then echo tty=yes; else echo tty=no; fi\n";
+        let mut lines = Vec::new();
+        let mut session = None;
+        let res = crate::run_installer_script_with(
+            script,
+            &installer_opts(&parent.0, Duration::from_secs(30)),
+            Arc::new(AtomicBool::new(false)),
+            |l| {
+                if lines.is_empty() {
+                    let pid: i32 = l.parse().unwrap();
+                    // SAFETY: getsid(2) only takes and returns integers.
+                    session = Some((pid, unsafe { getsid(pid) }));
+                }
+                lines.push(l.to_string());
+            },
+        )
+        .unwrap();
+        assert!(res.success, "{res:?} {lines:?}");
+        let (pid, sid) = session.expect("interpreter pid printed");
+        assert_eq!(sid, pid, "the interpreter must lead a new session");
+        assert_eq!(lines[1], "tty=no");
+        assert_no_scratch_left(&parent.0);
+    }
+
+    #[test]
+    fn installer_long_line_is_cut_not_split() {
+        let parent = fresh_dir("inst-long");
+        let script = "printf '%9000s\\n' '' | tr ' ' b\nprintf '가%.0s' $(seq 1 3000)\necho\necho after\n";
+        let (res, lines) = run_collect(script, &installer_opts(&parent.0, Duration::from_secs(30)));
+        assert!(res.success, "{res:?}");
+        assert_eq!(lines.len(), 3, "a long line stays one line");
+        for line in &lines[..2] {
+            assert!(line.len() <= crate::INSTALLER_MAX_LINE_BYTES, "{}", line.len());
+            assert!(line.ends_with(crate::INSTALLER_CUT_MARKER));
+            assert!(!line.contains('\u{FFFD}'));
+        }
+        assert!(lines[0].starts_with("bbbb"));
+        assert!(lines[1].starts_with("가가"));
+        assert_eq!(lines[2], "after");
+        assert!(!res.truncated);
+        assert_no_scratch_left(&parent.0);
+    }
+
+    #[test]
+    fn installer_total_line_cap_truncates_but_drains() {
+        let parent = fresh_dir("inst-lines");
+        let total = crate::INSTALLER_MAX_LINES + 100;
+        let script = format!(
+            "i=0\nwhile [ $i -lt {total} ]; do echo \"l$i\"; i=$((i+1)); done\necho 'fatal: reason'\n"
+        );
+        let (res, lines) = run_collect(&script, &installer_opts(&parent.0, Duration::from_secs(60)));
+        assert!(res.success && res.truncated, "{res:?}");
+        let dropped = total + 1 - crate::INSTALLER_MAX_LINES;
+        let omitted = dropped - crate::INSTALLER_TAIL_LINES;
+        assert_eq!(res.lines_emitted, crate::INSTALLER_MAX_LINES + 1 + crate::INSTALLER_TAIL_LINES);
+        assert_eq!(lines.len(), res.lines_emitted);
+        assert_eq!(lines[crate::INSTALLER_MAX_LINES - 1], format!("l{}", crate::INSTALLER_MAX_LINES - 1));
+        assert_eq!(lines[crate::INSTALLER_MAX_LINES], format!("… 설치 로그 {omitted}줄 생략 …"));
+        assert_eq!(lines[crate::INSTALLER_MAX_LINES + 1], format!("l{}", total - crate::INSTALLER_TAIL_LINES + 1));
+        assert_eq!(lines.last().unwrap(), "fatal: reason", "the failure reason survives the cap");
+        assert_no_scratch_left(&parent.0);
+    }
+
+    #[test]
+    fn installer_total_byte_cap_truncates() {
+        let parent = fresh_dir("inst-bytes");
+        let script = "line=$(printf '%4000s' '' | tr ' ' a)\ni=0\nwhile [ $i -lt 300 ]; do echo \"$line\"; i=$((i+1)); done\n";
+        let (res, lines) = run_collect(script, &installer_opts(&parent.0, Duration::from_secs(60)));
+        assert!(res.success && res.truncated, "{res:?}");
+        let live = crate::INSTALLER_MAX_TOTAL_BYTES / 4000;
+        assert_eq!(res.lines_emitted, live + 1 + crate::INSTALLER_TAIL_LINES);
+        assert!(lines[..live].iter().map(String::len).sum::<usize>() <= crate::INSTALLER_MAX_TOTAL_BYTES);
+        assert_eq!(lines[live], format!("… 설치 로그 {}줄 생략 …", 300 - live - crate::INSTALLER_TAIL_LINES));
+        assert_no_scratch_left(&parent.0);
+    }
+
+    #[test]
+    fn installer_cancel_kills_the_whole_tree() {
+        let script = "sleep 300 &\necho \"$!\"\necho started\nwait\n";
+        let (res, pid, elapsed) = run_until_stopped(script, Duration::from_secs(120), true);
+        assert!(res.cancelled && !res.timed_out && !res.success, "{res:?}");
+        assert_eq!(res.exit_code, None);
+        assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
+        assert!(gone_within(pid, Duration::from_secs(5)), "grandchild {pid} orphaned");
+    }
+
+    #[test]
+    fn installer_timeout_kills_the_whole_tree() {
+        let script = "sleep 300 &\necho \"$!\"\necho started\nwait\n";
+        let (res, pid, elapsed) = run_until_stopped(script, Duration::from_millis(1500), false);
+        assert!(res.timed_out && !res.cancelled && !res.success, "{res:?}");
+        assert_eq!(res.exit_code, None);
+        assert!(elapsed >= Duration::from_millis(1500));
+        assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
+        assert!(gone_within(pid, Duration::from_secs(5)), "grandchild {pid} orphaned");
+    }
+
+    #[test]
+    fn installer_cancel_escalates_to_sigkill_for_a_term_ignoring_child() {
+        let script = "( trap '' TERM; sleep 300 ) &\necho \"$!\"\necho started\nwait\n";
+        let (res, pid, elapsed) = run_until_stopped(script, Duration::from_secs(120), true);
+        assert!(res.cancelled, "{res:?}");
+        assert!(elapsed < Duration::from_secs(15), "{elapsed:?}");
+        assert!(gone_within(pid, Duration::from_secs(5)), "TERM-ignoring {pid} orphaned");
+    }
+
+    #[test]
+    fn installer_background_leftover_is_swept_after_a_normal_exit() {
+        let parent = fresh_dir("inst-leftover");
+        let started = std::time::Instant::now();
+        let (res, lines) = run_collect(
+            "sleep 300 &\necho \"$!\"\necho done\n",
+            &installer_opts(&parent.0, Duration::from_secs(120)),
+        );
+        assert!(res.success, "{res:?}");
+        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+        let pid: u32 = lines[0].parse().unwrap();
+        assert!(gone_within(pid, Duration::from_secs(5)), "background {pid} orphaned");
+        assert_no_scratch_left(&parent.0);
+    }
+
+    #[test]
+    fn installer_on_line_panic_still_kills_the_tree_and_removes_scratch() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{Arc, Mutex};
+        let parent = fresh_dir("inst-panic");
+        let pid = Arc::new(Mutex::new(None));
+        let seen = Arc::clone(&pid);
+        let o = installer_opts(&parent.0, Duration::from_secs(120));
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::run_installer_script_with(
+                "sleep 300 &\necho \"$!\"\nwait\n",
+                &o,
+                Arc::new(AtomicBool::new(false)),
+                |l| {
+                    *seen.lock().unwrap() = l.parse::<u32>().ok();
+                    panic!("on_line failed");
+                },
+            )
+        }));
+        assert!(outcome.is_err());
+        let pid = pid.lock().unwrap().expect("grandchild pid printed");
+        assert!(gone_within(pid, Duration::from_secs(5)), "grandchild {pid} orphaned");
+        assert_no_scratch_left(&parent.0);
+    }
+
+    #[test]
+    fn macos_zip_extraction_is_macos_only() {
+        let dir = fresh_dir("ditto");
+        let err = crate::extract_macos_app_zip(&dir.0.join("a.app.zip"), &dir.0).unwrap_err();
+        assert_eq!(err.kind, crate::UpdateFailureKind::UnsupportedPath);
+    }
+
+    #[test]
+    fn linux_refuses_a_foreign_target_shape() {
+        let dir = fresh_dir("foreign");
+        let app = crate::SelfUpdateTarget::MacosAppBundle {
+            app_bundle: dir.0.join("TeamProxy.app"),
+            arch: "x64".into(),
+        };
+        assert_eq!(
+            crate::apply_staged_self_update(&app, &dir.0).unwrap_err().kind,
+            crate::UpdateFailureKind::UnsupportedPath
+        );
+        assert!(crate::relaunch_self_app(&app).is_err());
+        assert!(listing(&dir.0).is_empty());
+    }
+
+    #[test]
+    fn unix_cli_replace_swaps_bytes_sets_0755_and_leaves_no_temp() {
+        let install = fresh_dir("unix-ok");
+        let staged = fresh_dir("unix-ok-staged");
+        let bin = install.0.join("teamproxy");
+        write_file(&bin, b"old binary v2.0.19");
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+        let held = fs::File::open(&bin).unwrap();
+        write_file(&staged.0.join("teamproxy"), b"new binary v2.0.20");
+        let target = crate::standalone_cli_target(&bin, crate::current_release_arch());
+        crate::check_self_update_writable(&target).unwrap();
+        let applied = crate::apply_staged_self_update(&target, &staged.0).unwrap();
+        assert_eq!(applied.replaced, vec![bin.clone()]);
+        assert_eq!(fs::read(&bin).unwrap(), b"new binary v2.0.20");
+        assert_eq!(mode(&bin), 0o755);
+        assert_eq!(listing(&install.0), vec!["teamproxy".to_string()], "no temp or backup left");
+        let mut old = String::new();
+        std::io::Read::read_to_string(&mut &held, &mut old).unwrap();
+        assert_eq!(old, "old binary v2.0.19");
+        assert!(staged.0.join("teamproxy").is_file());
+    }
+
+    #[test]
+    fn unix_desktop_replace_swaps_both_binaries() {
+        let install = fresh_dir("unix-desktop");
+        let staged = fresh_dir("unix-desktop-staged");
+        write_file(&install.0.join("teamproxy"), b"old cli");
+        write_file(&install.0.join("teamproxy-gui"), b"old gui");
+        write_file(&install.0.join("README.txt"), b"readme");
+        write_file(&staged.0.join("teamproxy"), b"new cli");
+        write_file(&staged.0.join("teamproxy-gui"), b"new gui");
+        let target = crate::SelfUpdateTarget::LinuxDesktop {
+            install_dir: install.0.clone(),
+            arch: "x64".into(),
+        };
+        let applied = crate::apply_staged_self_update(&target, &staged.0).unwrap();
+        assert_eq!(applied.replaced, vec![install.0.join("teamproxy"), install.0.join("teamproxy-gui")]);
+        assert_eq!(fs::read(install.0.join("teamproxy")).unwrap(), b"new cli");
+        assert_eq!(fs::read(install.0.join("teamproxy-gui")).unwrap(), b"new gui");
+        assert_eq!(mode(&install.0.join("teamproxy-gui")), 0o755);
+        assert_eq!(listing(&install.0), vec!["README.txt", "teamproxy", "teamproxy-gui"]);
+    }
+
+    #[test]
+    fn unix_replace_with_a_missing_staged_file_touches_nothing() {
+        let install = fresh_dir("unix-missing");
+        let staged = fresh_dir("unix-missing-staged");
+        write_file(&install.0.join("teamproxy"), b"old cli");
+        write_file(&install.0.join("teamproxy-gui"), b"old gui");
+        write_file(&staged.0.join("teamproxy"), b"new cli");
+        let target = crate::SelfUpdateTarget::LinuxDesktop {
+            install_dir: install.0.clone(),
+            arch: "x64".into(),
+        };
+        let err = crate::apply_staged_self_update(&target, &staged.0).unwrap_err();
+        assert_eq!(err.kind, crate::UpdateFailureKind::Other);
+        assert!(err.message.contains("teamproxy-gui"), "{}", err.message);
+        assert_eq!(fs::read(install.0.join("teamproxy")).unwrap(), b"old cli");
+        assert_eq!(fs::read(install.0.join("teamproxy-gui")).unwrap(), b"old gui");
+        assert_eq!(listing(&install.0), vec!["teamproxy", "teamproxy-gui"]);
+        let cli_target =
+            crate::standalone_cli_target(&install.0.join("teamproxy"), crate::current_release_arch());
+        let dir_staged = fresh_dir("unix-missing-dir");
+        fs::create_dir_all(dir_staged.0.join("teamproxy")).unwrap();
+        assert_eq!(
+            crate::apply_staged_self_update(&cli_target, &dir_staged.0).unwrap_err().kind,
+            crate::UpdateFailureKind::Other
+        );
+        assert_eq!(fs::read(install.0.join("teamproxy")).unwrap(), b"old cli");
     }
 }

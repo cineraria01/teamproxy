@@ -9,21 +9,17 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "macos")]
-mod macos;
+#[path = "macos.rs"]
+mod imp;
 #[cfg(target_os = "linux")]
-mod linux;
+#[path = "linux.rs"]
+mod imp;
 #[cfg(target_os = "windows")]
-mod windows;
-// Pure Windows script/XML renderers: also built under `test` on every OS so they are checked everywhere.
-#[cfg(any(target_os = "windows", test))]
+#[path = "windows.rs"]
+mod imp;
+// Pure Windows script/XML renderers: built on every OS so the renderers are checked everywhere.
+#[allow(dead_code)]
 mod windows_render;
-
-#[cfg(target_os = "macos")]
-use macos as imp;
-#[cfg(target_os = "linux")]
-use linux as imp;
-#[cfg(target_os = "windows")]
-use windows as imp;
 
 /// Configuration for installing or managing a pool background service.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -121,9 +117,9 @@ pub fn restart_legacy_services(pool: &str) -> Result<Vec<LegacyService>> {
     imp::restart_legacy_services(pool)
 }
 
-/// Pure `launchctl list` / legacy-LaunchAgent logic. Built for macOS and for tests on every OS,
-/// so the parsing is checked by the Linux/Windows verification too.
-#[cfg(any(target_os = "macos", test))]
+/// Pure `launchctl list` / legacy-LaunchAgent logic. Built on every OS so the parsing is checked
+/// by the Linux/Windows verification too.
+#[allow(dead_code)]
 pub(crate) mod launchd {
     use super::{legacy_service_labels, LegacyService, ServiceConfig};
     use std::path::{Path, PathBuf};
@@ -670,7 +666,7 @@ pub(crate) mod launchd {
 }
 
 /// Where the Unix single-instance activation socket lives, and what its parent directory is.
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SocketParent {
     /// `$XDG_RUNTIME_DIR`: already private to the user (checked by the caller before planning).
@@ -682,14 +678,13 @@ pub(crate) enum SocketParent {
     SharedTemp(PathBuf),
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SocketPlacement {
     pub(crate) socket: PathBuf,
     pub(crate) parent: SocketParent,
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn fnv1a_64(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf29ce484222325;
     for &b in bytes {
@@ -706,7 +701,7 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
 /// per-user 0700 directory `tp-<hash>` under `temp_dir`. Socket names in shared parents carry a
 /// hash of `dir`, so two lock directories never share a socket. `None` when even the short
 /// path is too long.
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[allow(dead_code)]
 pub(crate) fn plan_single_instance_socket(
     dir: &Path,
     app_name: &str,
@@ -1025,7 +1020,7 @@ pub fn private_temp_root() -> PathBuf {
 
 /// Value from `cache`, else from `lookup` — cached only when the lookup succeeded, so a
 /// transient failure is retried next time instead of being remembered for the whole process.
-#[cfg(any(target_os = "windows", test))]
+#[allow(dead_code)]
 pub(crate) fn cached_on_success<T: Clone>(
     cache: &std::sync::Mutex<Option<T>>,
     lookup: impl FnOnce() -> Option<T>,
@@ -1044,7 +1039,7 @@ pub(crate) fn cached_on_success<T: Clone>(
 /// umask (0644) and the directory 0755, while daemon logs may carry account e-mails. Uses the
 /// single rule of [`open_private_log_file`] (directory 0700, file 0600, an old 0644 file
 /// corrected in place, contents kept).
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[allow(dead_code)]
 pub(crate) fn prepare_service_log(config: &ServiceConfig) -> Result<()> {
     open_private_log_file(&config.log_path).map(drop)
 }
@@ -1396,7 +1391,7 @@ const INSTALLER_DRAIN_DEADLINE: std::time::Duration = std::time::Duration::from_
 /// `SIGKILL`; Windows `taskkill /T /F` → `Child::kill`).
 pub(crate) const INSTALLER_KILL_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 /// Marker appended to an installer output line cut at [`INSTALLER_MAX_LINE_BYTES`].
-const INSTALLER_CUT_MARKER: &str = "…";
+pub(crate) const INSTALLER_CUT_MARKER: &str = "…";
 
 /// The installer child; dropping it unfinished (an `on_line` panic, an early `?`) tears the whole
 /// process tree down, so no exit path leaves an orphan behind.
@@ -2202,57 +2197,216 @@ pub(crate) fn self_update_io_error(what: &str, path: &Path, err: &std::io::Error
     SelfUpdateError::new(kind, format!("{what} 실패 ({}): {err}.{hint}", path.display()))
 }
 
-fn random_hex_suffix() -> String {
+pub(crate) fn random_hex_suffix() -> String {
     use rand::RngCore;
     let mut bytes = [0u8; 8];
     rand::rng().fill_bytes(&mut bytes);
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// `<dir>/.<name>.<tag>-<16 hex>` next to `path` (tags: `new`, `old`, `stage`, `probe`).
+fn current_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// `<dir>/.<name>.<tag>-<unix_secs>-<16 hex>` next to `path` (tags: `new`, `old`, `stage`, `probe`).
 pub(crate) fn sibling_update_path(path: &Path, tag: &str) -> PathBuf {
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| UNIX_CLI_NAME.to_string());
-    parent_dir(path).join(format!(".{name}.{tag}-{}", random_hex_suffix()))
+    parent_dir(path).join(format!(
+        ".{name}.{tag}-{}-{}",
+        current_unix_secs(),
+        random_hex_suffix()
+    ))
 }
 
-/// `true` only for names a swap creates: `.<n>.{new,old,stage,probe}-<hex>` and, for the Windows
-/// `.exe` names, `<n>.old` / `<n>.old-<hex>` — never a user's own `teamproxy.old` backup.
+/// Parse `<secs>-<hex>` (returns `Some(Some(secs))`) or legacy `<hex>` (returns `Some(None)`).
+fn parse_leftover_suffix(rest: &str) -> Option<Option<u64>> {
+    let is_hex = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit());
+    if let Some((secs_str, hex_str)) = rest.split_once('-') {
+        if !secs_str.is_empty() && secs_str.bytes().all(|b| b.is_ascii_digit()) && is_hex(hex_str) {
+            return secs_str.parse::<u64>().ok().map(Some);
+        }
+        return None;
+    }
+    is_hex(rest).then_some(None)
+}
+
+/// Classify a swap leftover filename, returning `Some(created_unix_secs)` when matched:
+/// `.<n>.{new,old,stage,probe}-{<secs>-}<hex>` and, for Windows `.exe` names, `<n>.old` or
+/// `<n>.old-{<secs>-}<hex>`. Never matches lock files or a user's own `teamproxy.old` backup.
+fn parse_self_update_leftover(name: &str) -> Option<Option<u64>> {
+    for n in SELF_UPDATE_FILE_NAMES {
+        for tag in ["new", "old", "stage", "probe"] {
+            if let Some(ts) = name
+                .strip_prefix(&format!(".{n}.{tag}-"))
+                .and_then(parse_leftover_suffix)
+            {
+                return Some(ts);
+            }
+        }
+        if n.ends_with(".exe") {
+            if name == format!("{n}.old") {
+                return Some(None);
+            }
+            if let Some(ts) = name
+                .strip_prefix(&format!("{n}.old-"))
+                .and_then(parse_leftover_suffix)
+            {
+                return Some(ts);
+            }
+        }
+    }
+    None
+}
+
+/// `true` only for names a swap creates: `.<n>.{new,old,stage,probe}-{<secs>-}<hex>` and, for the
+/// Windows `.exe` names, `<n>.old` / `<n>.old-{<secs>-}<hex>` — never lock files or user backups.
+#[allow(dead_code)]
 pub(crate) fn is_self_update_leftover(name: &str) -> bool {
-    let hex_tail = |rest: &str| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_hexdigit());
-    SELF_UPDATE_FILE_NAMES.iter().any(|n| {
-        ["new", "old", "stage", "probe"]
-            .iter()
-            .any(|tag| name.strip_prefix(&format!(".{n}.{tag}-")).is_some_and(hex_tail))
-            || (n.ends_with(".exe")
-                && (name == format!("{n}.old")
-                    || name.strip_prefix(&format!("{n}.old-")).is_some_and(hex_tail)))
-    })
+    parse_self_update_leftover(name).is_some()
+}
+
+/// Exclusive inter-process lock guard for self-update operations on one install directory.
+/// Explicitly unlocks the file description on drop before closing the handle.
+pub(crate) struct SelfUpdateLockGuard {
+    file: std::fs::File,
+}
+
+impl Drop for SelfUpdateLockGuard {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+pub(crate) enum LockAcquireOutcome {
+    Acquired(SelfUpdateLockGuard),
+    AlreadyLocked,
+}
+
+fn self_update_lock_dir() -> PathBuf {
+    #[cfg(test)]
+    {
+        std::env::temp_dir().join(format!("tp-selfupd-locks-{}", std::process::id()))
+    }
+    #[cfg(not(test))]
+    {
+        default_config_dir().join("teamproxy").join("locks")
+    }
+}
+
+fn self_update_lock_key(dir: &Path) -> u64 {
+    let resolved = std::fs::canonicalize(dir)
+        .or_else(|_| std::path::absolute(dir))
+        .unwrap_or_else(|_| dir.to_path_buf());
+    let raw = resolved.to_string_lossy();
+    if imp::INSTALL_OS == InstallOs::Windows {
+        fnv1a_64(raw.to_ascii_lowercase().as_bytes())
+    } else {
+        fnv1a_64(raw.as_bytes())
+    }
+}
+
+fn self_update_lock_path(dir: &Path) -> PathBuf {
+    self_update_lock_dir().join(format!("self-update-{:016x}.lock", self_update_lock_key(dir)))
+}
+
+/// Try to acquire the exclusive inter-process self-update lock for `dir` without blocking.
+pub(crate) fn try_acquire_self_update_lock(dir: &Path) -> std::io::Result<LockAcquireOutcome> {
+    let lock_dir = self_update_lock_dir();
+    create_private_dir_all(&lock_dir).map_err(std::io::Error::other)?;
+    let lock_path = self_update_lock_path(dir);
+    let file = imp::open_private_lock_file(&lock_path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(LockAcquireOutcome::Acquired(SelfUpdateLockGuard { file })),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(LockAcquireOutcome::AlreadyLocked),
+        Err(std::fs::TryLockError::Error(err)) => Err(err),
+    }
+}
+
+fn self_update_target_dirs(target: &SelfUpdateTarget) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = self_update_replace_paths(target)
+        .into_iter()
+        .map(|p| parent_dir(&p))
+        .collect();
+    dirs.sort();
+    dirs.dedup();
+    dirs
+}
+
+fn acquire_self_update_locks(
+    target: &SelfUpdateTarget,
+) -> std::result::Result<Vec<SelfUpdateLockGuard>, SelfUpdateError> {
+    let dirs = self_update_target_dirs(target);
+    let mut guards = Vec::with_capacity(dirs.len());
+    for dir in dirs {
+        match try_acquire_self_update_lock(&dir) {
+            Ok(LockAcquireOutcome::Acquired(guard)) => guards.push(guard),
+            Ok(LockAcquireOutcome::AlreadyLocked) => {
+                return Err(SelfUpdateError::new(
+                    UpdateFailureKind::Other,
+                    format!(
+                        "다른 프로세스에서 이미 업데이트를 진행 중입니다 ({}). 잠시 후 다시 시도하세요.",
+                        dir.display()
+                    ),
+                ));
+            }
+            Err(err) => {
+                return Err(self_update_io_error(
+                    "업데이트 잠금 획득",
+                    &self_update_lock_path(&dir),
+                    &err,
+                ));
+            }
+        }
+    }
+    Ok(guards)
 }
 
 /// Remove swap leftovers in `dir` at least `min_age` old (younger ones may belong to an update
-/// running right now in another process). Errors are ignored (a running Windows `.exe.old` stays
-/// locked until its process exits).
+/// running right now in another process). Acquires the directory's exclusive self-update lock
+/// first; if another process holds the lock, returns quietly without touching anything.
+/// Creation timestamp embedded in the leftover filename takes precedence over `mtime` so
+/// hard-linked/copied backups of old binaries stay protected for the full `min_age`.
 fn cleanup_self_update_leftovers_in(dir: &Path, min_age: std::time::Duration) {
+    if !dir.is_dir() {
+        return;
+    }
+    let Ok(LockAcquireOutcome::Acquired(_lock)) = try_acquire_self_update_lock(dir) else {
+        return;
+    };
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     let now = std::time::SystemTime::now();
+    let now_secs = now
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
     for entry in entries.flatten() {
         let name = entry.file_name();
-        if !name.to_str().is_some_and(is_self_update_leftover) {
+        let Some(created_secs) = name.to_str().and_then(parse_self_update_leftover) else {
             continue;
-        }
+        };
         let path = entry.path();
         let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
-        let age = meta
-            .modified()
-            .map(|m| now.duration_since(m).unwrap_or_default())
-            .unwrap_or_default();
+        let age = match created_secs {
+            Some(ts) => std::time::Duration::from_secs(now_secs.saturating_sub(ts)),
+            None => meta
+                .modified()
+                .map(|m| now.duration_since(m).unwrap_or_default())
+                .unwrap_or_default(),
+        };
         if age < min_age {
             continue;
         }
-        let _ = if meta.is_dir() { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
+        let _ = if meta.is_dir() {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
     }
 }
 
@@ -2345,7 +2499,8 @@ pub fn check_self_update_writable(target: &SelfUpdateTarget) -> std::result::Res
 
 /// Atomically swap the running install for the extracted release in `staged_dir`
 /// (archive root: `TeamProxy.app/` for macOS, flat `teamproxy[-gui][.exe]` otherwise).
-/// On failure the original install is left byte-for-byte intact.
+/// Acquires an exclusive inter-process lock per target folder so concurrent updates or leftover
+/// cleanup cannot race. On failure the original install is left byte-for-byte intact.
 pub fn apply_staged_self_update(
     target: &SelfUpdateTarget,
     staged_dir: &Path,
@@ -2353,6 +2508,7 @@ pub fn apply_staged_self_update(
     if let SelfUpdateTarget::Unsupported(reason) = target {
         return Err(unsupported_install_error(*reason));
     }
+    let _locks = acquire_self_update_locks(target)?;
     imp::apply_staged_self_update(target, staged_dir)
 }
 
@@ -2390,11 +2546,7 @@ fn copy_to_sibling_temp(src: &Path, dest: &Path) -> std::result::Result<PathBuf,
     let copied = (|| -> std::io::Result<()> {
         let mut input = std::fs::File::open(src)?;
         std::io::copy(&mut input, &mut out)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            out.set_permissions(std::fs::Permissions::from_mode(0o755))?;
-        }
+        imp::set_update_exec_mode(&out)?;
         out.sync_all()
     })();
     drop(out);
@@ -2409,7 +2561,7 @@ fn copy_to_sibling_temp(src: &Path, dest: &Path) -> std::result::Result<PathBuf,
 
 /// Unix binary replace shared by macOS (`UnixCliBinary`) and Linux (`LinuxStaticCli`,
 /// `LinuxDesktop`): see [`replace_unix_binaries_with`].
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[allow(dead_code)]
 pub(crate) fn apply_unix_binaries(
     target: &SelfUpdateTarget,
     staged_dir: &Path,
@@ -2434,7 +2586,7 @@ pub(crate) fn apply_unix_binaries(
 /// old inode and a new start sees either the old or the new file, never a partial one. A failure
 /// at any step removes every temp, and in step 3 puts the already-replaced originals back, so the
 /// install stays byte-for-byte as it was. `rename` is the step-3 seam (tests inject failures).
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[allow(dead_code)]
 fn replace_unix_binaries_with(
     pairs: &[(PathBuf, PathBuf)],
     rename: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
@@ -2493,8 +2645,8 @@ fn replace_unix_binaries_with(
 /// (all copies first), move the original to `<name>.old` (`<name>.old-<hex>` when an older,
 /// still-locked `.old` is in the way), then move the copy into place. Any failure moves every
 /// original back and removes the temps. `rename` is the retrying rename of the OS layer (tests
-/// inject failures); built under `test` everywhere so the rollback is checked on every host.
-#[cfg(any(target_os = "windows", test))]
+/// inject failures); compiled on every host so the rollback is checked everywhere.
+#[allow(dead_code)]
 pub(crate) fn swap_windows_binaries_with(
     install_dir: &Path,
     staged_dir: &Path,
@@ -2560,16 +2712,20 @@ pub(crate) fn swap_windows_binaries_with(
     Ok(pairs.into_iter().map(|(_, dest)| dest).collect())
 }
 
-/// `<name>.old` next to `dest`, cleared first; `<name>.old-<hex>` when an earlier `.old` cannot be
-/// removed (still running from a previous swap).
-#[cfg(any(target_os = "windows", test))]
+/// `<name>.old` next to `dest`, cleared first; `<name>.old-<unix_secs>-<hex>` when an earlier
+/// `.old` cannot be removed (still running from a previous swap).
+#[allow(dead_code)]
 fn windows_old_path(dest: &Path) -> PathBuf {
     let name = dest.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let plain = parent_dir(dest).join(format!("{name}.old"));
     if std::fs::symlink_metadata(&plain).is_err() || std::fs::remove_file(&plain).is_ok() {
         plain
     } else {
-        parent_dir(dest).join(format!("{name}.old-{}", random_hex_suffix()))
+        parent_dir(dest).join(format!(
+            "{name}.old-{}-{}",
+            current_unix_secs(),
+            random_hex_suffix()
+        ))
     }
 }
 
@@ -2609,7 +2765,7 @@ pub fn extract_macos_app_zip(zip_path: &Path, dest_dir: &Path) -> std::result::R
 }
 
 /// The non-macOS answer for [`extract_macos_app_zip`].
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[allow(dead_code)]
 pub(crate) fn macos_only_error() -> SelfUpdateError {
     SelfUpdateError::new(
         UpdateFailureKind::UnsupportedPath,
@@ -2621,30 +2777,6 @@ pub(crate) fn macos_only_error() -> SelfUpdateError {
 mod tests {
     use super::*;
     use std::time::Duration;
-
-    #[cfg(unix)]
-    #[test]
-    fn create_private_dir_all_is_owner_only() {
-        use std::os::unix::fs::PermissionsExt;
-        let base = std::env::temp_dir().join(format!(
-            "tp-private-dir-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        let leaf = base.join("a").join("b");
-        create_private_dir_all(&leaf).unwrap();
-        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(&leaf), 0o700);
-        assert_eq!(mode(&base.join("a")), 0o700);
-        // An existing, looser folder is tightened.
-        std::fs::set_permissions(&leaf, std::fs::Permissions::from_mode(0o755)).unwrap();
-        create_private_dir_all(&leaf).unwrap();
-        assert_eq!(mode(&leaf), 0o700);
-        std::fs::remove_dir_all(&base).unwrap();
-    }
 
     #[test]
     fn unique_private_dirs_are_fresh_private_and_never_reused() {
@@ -2660,12 +2792,9 @@ mod tests {
             assert_eq!(hex.len(), 32, "128 random bits as hex: {name}");
             assert!(hex.chars().all(|c| c.is_ascii_hexdigit()));
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode(&a), 0o700);
-            assert_eq!(mode(&parent), 0o700);
+        if let Some(m) = imp::file_mode_bits(&a) {
+            assert_eq!(m, 0o700);
+            assert_eq!(imp::file_mode_bits(&parent), Some(0o700));
         }
         assert_eq!(private_temp_root(), default_config_dir().join("teamproxy").join("tmp"));
         let _ = std::fs::remove_dir_all(parent.parent().unwrap());
@@ -2677,20 +2806,17 @@ mod tests {
         let dir = unique_test_dir("private-log").join("logs");
         let log = dir.join("claude.log");
         open_private_log_file(&log).unwrap().write_all(b"one\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode(&log), 0o600);
+        if let Some(m) = imp::file_mode_bits(&log) {
+            assert_eq!(m, 0o600);
             assert_eq!(file_is_private(&log), Some(true));
-            assert_eq!(mode(&dir), 0o700);
+            assert_eq!(imp::file_mode_bits(&dir), Some(0o700));
             // An older 0644 log is corrected and appended to, never truncated.
-            std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o644)).unwrap();
+            imp::set_file_mode_bits(&log, 0o644);
             open_private_log_file(&log).unwrap().write_all(b"two\n").unwrap();
-            assert_eq!(mode(&log), 0o600);
+            assert_eq!(imp::file_mode_bits(&log), Some(0o600));
+        } else {
+            open_private_log_file(&log).unwrap().write_all(b"two\n").unwrap();
         }
-        #[cfg(not(unix))]
-        open_private_log_file(&log).unwrap().write_all(b"two\n").unwrap();
         assert_eq!(std::fs::read_to_string(&log).unwrap(), "one\ntwo\n");
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
@@ -2710,21 +2836,17 @@ mod tests {
         // Fresh: directory and file are created before the service manager ever sees them.
         prepare_service_log(&config).unwrap();
         assert!(config.log_path.is_file());
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode(&dir), 0o700);
-            assert_eq!(mode(&config.log_path), 0o600);
+        if let Some(m) = imp::file_mode_bits(&dir) {
+            assert_eq!(m, 0o700);
+            assert_eq!(imp::file_mode_bits(&config.log_path), Some(0o600));
             // A log an older install (or the service manager) left 0644/0755 is corrected,
             // its contents kept.
             std::fs::write(&config.log_path, b"old line\n").unwrap();
-            std::fs::set_permissions(&config.log_path, std::fs::Permissions::from_mode(0o644))
-                .unwrap();
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            imp::set_file_mode_bits(&config.log_path, 0o644);
+            imp::set_file_mode_bits(&dir, 0o755);
             prepare_service_log(&config).unwrap();
-            assert_eq!(mode(&config.log_path), 0o600);
-            assert_eq!(mode(&dir), 0o700);
+            assert_eq!(imp::file_mode_bits(&config.log_path), Some(0o600));
+            assert_eq!(imp::file_mode_bits(&dir), Some(0o700));
             assert_eq!(std::fs::read_to_string(&config.log_path).unwrap(), "old line\n");
         }
         let _ = std::fs::remove_dir_all(&base);
@@ -2746,23 +2868,6 @@ mod tests {
             Some("S-1-5-21-1".to_string())
         );
         assert_eq!(calls, 2);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn file_is_private_reports_group_or_world_access() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = unique_test_dir("file-private");
-        let f = dir.join("secret.json");
-        std::fs::write(&f, b"{}").unwrap();
-        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
-        assert_eq!(file_is_private(&f), Some(true));
-        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert_eq!(file_is_private(&f), Some(false));
-        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o640)).unwrap();
-        assert_eq!(file_is_private(&f), Some(false));
-        assert_eq!(file_is_private(&dir.join("missing.json")), None);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3523,62 +3628,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn multicall_link_never_deletes_target_or_creates_a_cycle() {
-        let dir = unique_test_dir("link-unix");
-        let bin = dir.join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        let target = bin.join("teamproxy");
-        std::fs::write(&target, b"real-binary").unwrap();
-
-        // alias == target file name in the same dir: the binary is left untouched (not deleted/relinked).
-        assert_eq!(create_multicall_link(&target, &bin, "teamproxy").unwrap(), target);
-        assert!(!std::fs::symlink_metadata(&target).unwrap().file_type().is_symlink());
-        assert_eq!(std::fs::read(&target).unwrap(), b"real-binary");
-
-        // Normal link, then an idempotent re-run.
-        let link = create_multicall_link(&target, &bin, "teamclaude").unwrap();
-        assert_eq!(std::fs::read_link(&link).unwrap(), target);
-        assert_eq!(create_multicall_link(&target, &bin, "teamclaude").unwrap(), link);
-
-        // Target given through the alias link itself (`teamclaude install` run via the link): no self-loop.
-        create_multicall_link(&link, &bin, "teamclaude").unwrap();
-        assert_eq!(std::fs::read_link(&link).unwrap(), target);
-        assert_eq!(std::fs::read(&link).unwrap(), b"real-binary");
-
-        // Target reached through another link that points at the alias: still resolves, no cycle.
-        let via = dir.join("via");
-        std::os::unix::fs::symlink(&link, &via).unwrap();
-        create_multicall_link(&via, &bin, "teamclaude").unwrap();
-        assert_eq!(std::fs::read(&via).unwrap(), b"real-binary");
-
-        // A stale link to some other file is replaced.
-        let other = dir.join("old-teamproxy");
-        std::fs::write(&other, b"old").unwrap();
-        std::fs::remove_file(&link).unwrap();
-        std::os::unix::fs::symlink(&other, &link).unwrap();
-        create_multicall_link(&target, &bin, "teamclaude").unwrap();
-        assert_eq!(std::fs::read_link(&link).unwrap(), target);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn resolve_binary_requires_execute_bit() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = unique_test_dir("exec-bit");
-        let plain = dir.join("tool-plain");
-        let exe = dir.join("tool-exe");
-        std::fs::write(&plain, b"#!/bin/sh\n").unwrap();
-        std::fs::write(&exe, b"#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o644)).unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(resolve_binary_in_path(&plain.to_string_lossy()), None);
-        assert_eq!(resolve_binary_in_path(&exe.to_string_lossy()), Some(exe.clone()));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     #[test]
     fn system_cjk_font_lookup_succeeds_without_panicking() {
         let font = find_system_cjk_font();
@@ -3707,13 +3756,6 @@ mod tests {
 mod installer_tests {
     use super::*;
     use std::ffi::OsString;
-    // Only the real POSIX-shell runs below use these.
-    #[cfg(unix)]
-    use std::sync::atomic::{AtomicBool, Ordering};
-    #[cfg(unix)]
-    use std::sync::{Arc, Mutex};
-    #[cfg(unix)]
-    use std::time::{Duration, Instant};
 
     fn os(pairs: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
         pairs.iter().map(|(k, v)| (OsString::from(k), OsString::from(v))).collect()
@@ -3763,38 +3805,6 @@ mod installer_tests {
         assert!(has_tail(&codex, &[".local", "bin", "codex"]), "{codex:?}");
         let agy = default_agy_bin_candidates();
         assert!(!agy.is_empty());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn resolve_binary_in_path_var_uses_the_given_path_only() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!(
-            "tp-resolve-var-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let _cleanup = TempDirGuard(dir.clone());
-        let exe = dir.join("tp-fake-cli");
-        std::fs::write(&exe, b"#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let plain = dir.join("tp-not-exec");
-        std::fs::write(&plain, b"x").unwrap();
-        std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o644)).unwrap();
-
-        let path_var = std::env::join_paths([Path::new("/nonexistent-tp"), dir.as_path()]).unwrap();
-        assert_eq!(resolve_binary_in_path_var("tp-fake-cli", &path_var), Some(exe.clone()));
-        assert_eq!(resolve_binary_in_path_var("tp-not-exec", &path_var), None);
-        assert_eq!(resolve_binary_in_path_var("tp-fake-cli", std::ffi::OsStr::new("")), None);
-        // An explicit path ignores PATH entirely.
-        assert_eq!(
-            resolve_binary_in_path_var(exe.to_str().unwrap(), std::ffi::OsStr::new("")),
-            Some(exe)
-        );
     }
 
     // ── pure helpers ──
@@ -3870,216 +3880,6 @@ mod installer_tests {
         assert_eq!(keeps[0].1, "2");
     }
 
-    // ── real runs (POSIX shell) ──
-
-    /// A fresh, empty temp parent for one run, removed when the test ends.
-    #[cfg(unix)]
-    fn scratch_parent(tag: &str) -> TempDirGuard {
-        let dir = std::env::temp_dir().join(format!(
-            "tp-installer-{tag}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        TempDirGuard(dir)
-    }
-
-    #[cfg(unix)]
-    fn opts(parent: &Path, timeout: Duration) -> InstallerRunOptions {
-        InstallerRunOptions {
-            timeout,
-            temp_parent: parent.to_path_buf(),
-            extra_env: Vec::new(),
-        }
-    }
-
-    #[cfg(unix)]
-    fn assert_no_scratch_left(parent: &Path) {
-        let left: Vec<_> = std::fs::read_dir(parent).unwrap().flatten().map(|e| e.path()).collect();
-        assert!(left.is_empty(), "scratch dir/script left behind: {left:?}");
-    }
-
-    /// The process is gone (a zombie awaiting its new parent's reap counts as gone).
-    #[cfg(unix)]
-    fn gone_within(pid: u32, limit: Duration) -> bool {
-        let deadline = Instant::now() + limit;
-        while Instant::now() < deadline {
-            if !is_process_alive(pid) {
-                return true;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        !is_process_alive(pid)
-    }
-
-    #[cfg(unix)]
-    fn run_collect(script: &str, o: &InstallerRunOptions) -> (InstallerRunResult, Vec<String>) {
-        let mut lines = Vec::new();
-        let res = run_installer_script_with(script, o, Arc::new(AtomicBool::new(false)), |l| {
-            lines.push(l.to_string())
-        })
-        .unwrap();
-        (res, lines)
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn installer_success_forwards_lines_and_cleans_up() {
-        let parent = scratch_parent("ok");
-        let (res, lines) = run_collect("echo one\necho two\n", &opts(&parent.0, Duration::from_secs(30)));
-        assert_eq!(lines, vec!["one", "two"]);
-        assert_eq!(
-            res,
-            InstallerRunResult {
-                exit_code: Some(0),
-                success: true,
-                timed_out: false,
-                cancelled: false,
-                lines_emitted: 2,
-                truncated: false,
-            }
-        );
-        assert_no_scratch_left(&parent.0);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn installer_nonzero_exit_collects_stdout_and_stderr() {
-        let parent = scratch_parent("exit3");
-        let (res, lines) = run_collect(
-            "echo out-line\necho err-line >&2\nexit 3\n",
-            &opts(&parent.0, Duration::from_secs(30)),
-        );
-        assert_eq!(res.exit_code, Some(3));
-        assert!(!res.success && !res.cancelled && !res.timed_out);
-        assert!(lines.contains(&"out-line".to_string()), "{lines:?}");
-        assert!(lines.contains(&"err-line".to_string()), "{lines:?}");
-        assert_no_scratch_left(&parent.0);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn installer_child_sees_scrubbed_env_private_script_and_user_bin_on_path() {
-        use std::os::unix::fs::PermissionsExt;
-        let parent = scratch_parent("env");
-        let home = scratch_parent("env-home");
-        let mut o = opts(&parent.0, Duration::from_secs(30));
-        o.extra_env = vec![
-            ("HOME".into(), home.0.clone().into_os_string()),
-            ("TEAMCLAUDE_PROBE".into(), "leak".into()),
-            ("TP_EXTRA".into(), "present".into()),
-        ];
-        let script = r#"echo "$0"
-echo "probe=${TEAMCLAUDE_PROBE-unset}"
-echo "pool-vars=$(env | grep -c '^TEAMCLAUDE_')"
-echo "extra=$TP_EXTRA nocolor=$NO_COLOR term=$TERM"
-echo "path1=${PATH%%:*}"
-read -r line || echo "stdin=eof"
-"#;
-        let modes = Mutex::new(None);
-        let mut lines = Vec::new();
-        let res = run_installer_script_with(script, &o, Arc::new(AtomicBool::new(false)), |l| {
-            if lines.is_empty() {
-                // While the installer runs: the script and its dir are owner-only.
-                let script = PathBuf::from(l);
-                let file = std::fs::metadata(&script).unwrap().permissions().mode() & 0o777;
-                let dir = std::fs::metadata(script.parent().unwrap()).unwrap().permissions().mode()
-                    & 0o777;
-                assert!(script.starts_with(&parent.0));
-                *modes.lock().unwrap() = Some((file, dir));
-            }
-            lines.push(l.to_string());
-        })
-        .unwrap();
-        assert!(res.success, "{res:?} {lines:?}");
-        assert_eq!(*modes.lock().unwrap(), Some((0o700, 0o700)));
-        assert_eq!(lines[1], "probe=unset");
-        assert_eq!(lines[2], "pool-vars=0");
-        assert_eq!(lines[3], "extra=present nocolor=1 term=dumb");
-        assert_eq!(lines[4], format!("path1={}", home.0.join(".local").join("bin").display()));
-        assert_eq!(lines[5], "stdin=eof");
-        assert_no_scratch_left(&parent.0);
-    }
-
-    /// A `/dev/tty` prompt (the real Codex installer asks one at the end) must not stop the run:
-    /// the interpreter leads its own session, so it has no controlling terminal at all — checked
-    /// by the session id, which holds even where the test runner itself has no terminal.
-    #[cfg(unix)]
-    #[test]
-    fn installer_runs_in_its_own_session_without_a_terminal() {
-        extern "C" {
-            fn getsid(pid: i32) -> i32;
-        }
-        let parent = scratch_parent("session");
-        let script = "echo \"$$\"\nif ( : </dev/tty ) 2>/dev/null; then echo tty=yes; else echo tty=no; fi\n";
-        let mut lines = Vec::new();
-        let mut session = None;
-        let res = run_installer_script_with(
-            script,
-            &opts(&parent.0, Duration::from_secs(30)),
-            Arc::new(AtomicBool::new(false)),
-            |l| {
-                if lines.is_empty() {
-                    let pid: i32 = l.parse().unwrap();
-                    // SAFETY: getsid(2) only takes and returns integers.
-                    session = Some((pid, unsafe { getsid(pid) }));
-                }
-                lines.push(l.to_string());
-            },
-        )
-        .unwrap();
-        assert!(res.success, "{res:?} {lines:?}");
-        let (pid, sid) = session.expect("interpreter pid printed");
-        assert_eq!(sid, pid, "the interpreter must lead a new session");
-        assert_eq!(lines[1], "tty=no");
-        assert_no_scratch_left(&parent.0);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn installer_long_line_is_cut_not_split() {
-        let parent = scratch_parent("long");
-        let script = "printf '%9000s\\n' '' | tr ' ' b\nprintf '가%.0s' $(seq 1 3000)\necho\necho after\n";
-        let (res, lines) = run_collect(script, &opts(&parent.0, Duration::from_secs(30)));
-        assert!(res.success, "{res:?}");
-        assert_eq!(lines.len(), 3, "a long line stays one line");
-        for line in &lines[..2] {
-            assert!(line.len() <= INSTALLER_MAX_LINE_BYTES, "{}", line.len());
-            assert!(line.ends_with(INSTALLER_CUT_MARKER));
-            assert!(!line.contains('\u{FFFD}'));
-        }
-        assert!(lines[0].starts_with("bbbb"));
-        assert!(lines[1].starts_with("가가"));
-        assert_eq!(lines[2], "after");
-        assert!(!res.truncated);
-        assert_no_scratch_left(&parent.0);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn installer_total_line_cap_truncates_but_drains() {
-        let parent = scratch_parent("lines");
-        let total = INSTALLER_MAX_LINES + 100;
-        let script = format!(
-            "i=0\nwhile [ $i -lt {total} ]; do echo \"l$i\"; i=$((i+1)); done\necho 'fatal: reason'\n"
-        );
-        let (res, lines) = run_collect(&script, &opts(&parent.0, Duration::from_secs(60)));
-        assert!(res.success && res.truncated, "{res:?}");
-        // Live lines, then one omission line, then the last INSTALLER_TAIL_LINES lines.
-        let dropped = total + 1 - INSTALLER_MAX_LINES;
-        let omitted = dropped - INSTALLER_TAIL_LINES;
-        assert_eq!(res.lines_emitted, INSTALLER_MAX_LINES + 1 + INSTALLER_TAIL_LINES);
-        assert_eq!(lines.len(), res.lines_emitted);
-        assert_eq!(lines[INSTALLER_MAX_LINES - 1], format!("l{}", INSTALLER_MAX_LINES - 1));
-        assert_eq!(lines[INSTALLER_MAX_LINES], format!("… 설치 로그 {omitted}줄 생략 …"));
-        assert_eq!(lines[INSTALLER_MAX_LINES + 1], format!("l{}", total - INSTALLER_TAIL_LINES + 1));
-        assert_eq!(lines.last().unwrap(), "fatal: reason", "the failure reason survives the cap");
-        assert_no_scratch_left(&parent.0);
-    }
-
     #[test]
     fn installer_tail_without_omission_when_few_lines_were_dropped() {
         let mut sink = InstallerLineSink {
@@ -4095,120 +3895,6 @@ read -r line || echo "stdin=eof"
         assert!(sink.truncated);
         assert_eq!(out, vec!["a", "b"], "nothing omitted → no omission line");
         assert_eq!(sink.lines, INSTALLER_MAX_LINES + 2);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn installer_total_byte_cap_truncates() {
-        let parent = scratch_parent("bytes");
-        let script = "line=$(printf '%4000s' '' | tr ' ' a)\ni=0\nwhile [ $i -lt 300 ]; do echo \"$line\"; i=$((i+1)); done\n";
-        let (res, lines) = run_collect(script, &opts(&parent.0, Duration::from_secs(60)));
-        assert!(res.success && res.truncated, "{res:?}");
-        let live = INSTALLER_MAX_TOTAL_BYTES / 4000;
-        assert_eq!(res.lines_emitted, live + 1 + INSTALLER_TAIL_LINES);
-        assert!(lines[..live].iter().map(String::len).sum::<usize>() <= INSTALLER_MAX_TOTAL_BYTES);
-        assert_eq!(lines[live], format!("… 설치 로그 {}줄 생략 …", 300 - live - INSTALLER_TAIL_LINES));
-        assert_no_scratch_left(&parent.0);
-    }
-
-    /// Run `script` (which prints a grandchild pid, then `started`) and stop it via `cancel` or
-    /// the timeout; returns the result, the grandchild pid and the elapsed time.
-    #[cfg(unix)]
-    fn run_until_stopped(
-        script: &str,
-        timeout: Duration,
-        cancel_on_start: bool,
-    ) -> (InstallerRunResult, u32, Duration) {
-        let parent = scratch_parent("stop");
-        let cancel = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&cancel);
-        let mut pid = None;
-        let started = Instant::now();
-        let res = run_installer_script_with(script, &opts(&parent.0, timeout), cancel, |l| {
-            if pid.is_none() {
-                pid = l.trim().parse::<u32>().ok();
-            }
-            if l == "started" && cancel_on_start {
-                flag.store(true, Ordering::SeqCst);
-            }
-        })
-        .unwrap();
-        let elapsed = started.elapsed();
-        assert_no_scratch_left(&parent.0);
-        (res, pid.expect("grandchild pid printed"), elapsed)
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn installer_cancel_kills_the_whole_tree() {
-        let script = "sleep 300 &\necho \"$!\"\necho started\nwait\n";
-        let (res, pid, elapsed) = run_until_stopped(script, Duration::from_secs(120), true);
-        assert!(res.cancelled && !res.timed_out && !res.success, "{res:?}");
-        assert_eq!(res.exit_code, None);
-        assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
-        assert!(gone_within(pid, Duration::from_secs(5)), "grandchild {pid} orphaned");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn installer_timeout_kills_the_whole_tree() {
-        let script = "sleep 300 &\necho \"$!\"\necho started\nwait\n";
-        let (res, pid, elapsed) = run_until_stopped(script, Duration::from_millis(1500), false);
-        assert!(res.timed_out && !res.cancelled && !res.success, "{res:?}");
-        assert_eq!(res.exit_code, None);
-        assert!(elapsed >= Duration::from_millis(1500));
-        assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
-        assert!(gone_within(pid, Duration::from_secs(5)), "grandchild {pid} orphaned");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn installer_cancel_escalates_to_sigkill_for_a_term_ignoring_child() {
-        let script = "( trap '' TERM; sleep 300 ) &\necho \"$!\"\necho started\nwait\n";
-        let (res, pid, elapsed) = run_until_stopped(script, Duration::from_secs(120), true);
-        assert!(res.cancelled, "{res:?}");
-        assert!(elapsed < Duration::from_secs(15), "{elapsed:?}");
-        assert!(gone_within(pid, Duration::from_secs(5)), "TERM-ignoring {pid} orphaned");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn installer_background_leftover_is_swept_after_a_normal_exit() {
-        let parent = scratch_parent("leftover");
-        let started = Instant::now();
-        let (res, lines) = run_collect(
-            "sleep 300 &\necho \"$!\"\necho done\n",
-            &opts(&parent.0, Duration::from_secs(120)),
-        );
-        assert!(res.success, "{res:?}");
-        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
-        let pid: u32 = lines[0].parse().unwrap();
-        assert!(gone_within(pid, Duration::from_secs(5)), "background {pid} orphaned");
-        assert_no_scratch_left(&parent.0);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn installer_on_line_panic_still_kills_the_tree_and_removes_scratch() {
-        let parent = scratch_parent("panic");
-        let pid = Arc::new(Mutex::new(None));
-        let seen = Arc::clone(&pid);
-        let o = opts(&parent.0, Duration::from_secs(120));
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            run_installer_script_with(
-                "sleep 300 &\necho \"$!\"\nwait\n",
-                &o,
-                Arc::new(AtomicBool::new(false)),
-                |l| {
-                    *seen.lock().unwrap() = l.parse::<u32>().ok();
-                    panic!("on_line failed");
-                },
-            )
-        }));
-        assert!(outcome.is_err());
-        let pid = pid.lock().unwrap().expect("grandchild pid printed");
-        assert!(gone_within(pid, Duration::from_secs(5)), "grandchild {pid} orphaned");
-        assert_no_scratch_left(&parent.0);
     }
 }
 
@@ -4469,24 +4155,46 @@ mod self_update_tests {
     fn leftover_names_match_only_what_a_swap_creates() {
         for name in [
             ".teamproxy.new-0123456789abcdef",
+            ".teamproxy.new-1700000000-0123456789abcdef",
             ".teamproxy-gui.old-00ff",
+            ".teamproxy-gui.old-1700000000-00ff",
             ".TeamProxy.app.stage-deadbeef",
+            ".TeamProxy.app.stage-1700000000-deadbeef",
             ".teamproxy.probe-aa",
+            ".teamproxy.probe-1700000000-aa",
             ".teamproxy.exe.new-1f",
+            ".teamproxy.exe.new-1700000000-1f",
             "teamproxy.exe.old",
             "teamproxy-gui.exe.old",
             "teamproxy-gui.exe.old-abcdef01",
+            "teamproxy-gui.exe.old-1700000000-abcdef01",
         ] {
             assert!(is_self_update_leftover(name), "{name}");
         }
+        assert_eq!(
+            parse_self_update_leftover(".teamproxy.old-1700000000-0123456789abcdef"),
+            Some(Some(1_700_000_000))
+        );
+        assert_eq!(
+            parse_self_update_leftover("teamproxy.exe.old-1700000000-deadbeef"),
+            Some(Some(1_700_000_000))
+        );
+        assert_eq!(parse_self_update_leftover(".teamproxy.new-0123456789abcdef"), Some(None));
+        assert_eq!(parse_self_update_leftover("teamproxy.exe.old"), Some(None));
         for name in [
             "teamproxy",
             "teamproxy.old",
             "teamproxy-gui.old",
             ".teamproxy.new-",
             ".teamproxy.new-xyz",
+            ".teamproxy.new-1700000000-",
+            ".teamproxy.new--0123",
+            ".teamproxy.new-abc-0123",
+            ".teamproxy.new-1700000000-0123-4567",
             ".teamproxy.backup-00",
             ".other.new-00",
+            ".teamproxy-self-update.lock",
+            "self-update-0123456789abcdef.lock",
             "teamproxy.exe",
             "teamproxy.exe.old.bak",
             "TeamProxy.app",
@@ -4520,6 +4228,85 @@ mod self_update_tests {
     }
 
     #[test]
+    fn leftover_cleanup_skips_directory_while_update_lock_is_held() {
+        let dir = fresh_dir("cleanup-lock");
+        let staged = fresh_dir("cleanup-lock-staged");
+        let keep = dir.0.join("teamproxy");
+        let legacy_leftover = dir.0.join(".teamproxy.new-00aa");
+        let stamped_leftover = sibling_update_path(&keep, "old");
+        write(&keep, b"keep");
+        write(&legacy_leftover, b"tmp");
+        write(&stamped_leftover, b"bak");
+        write(&staged.0.join("teamproxy"), b"new");
+        write(&staged.0.join("teamproxy.exe"), b"new");
+
+        let guard = match try_acquire_self_update_lock(&dir.0).unwrap() {
+            LockAcquireOutcome::Acquired(g) => g,
+            LockAcquireOutcome::AlreadyLocked => panic!("first lock acquisition must succeed"),
+        };
+        assert!(matches!(
+            try_acquire_self_update_lock(&dir.0).unwrap(),
+            LockAcquireOutcome::AlreadyLocked
+        ));
+
+        // Concurrent self-update on the same folder is refused immediately while locked.
+        let target = standalone_cli_target(&keep, current_release_arch());
+        let err = apply_staged_self_update(&target, &staged.0).unwrap_err();
+        assert_eq!(err.kind, UpdateFailureKind::Other);
+        assert!(err.message.contains("다른 프로세스에서 이미 업데이트를 진행 중입니다"), "{}", err.message);
+
+        // Even with min_age == ZERO, cleanup must not remove anything while the lock is held.
+        cleanup_self_update_leftovers_in(&dir.0, Duration::ZERO);
+        assert!(legacy_leftover.is_file());
+        assert!(stamped_leftover.is_file());
+        assert!(keep.is_file());
+
+        // Once the lock is dropped, cleanup removes the leftovers and keeps the real binary.
+        drop(guard);
+        cleanup_self_update_leftovers_in(&dir.0, Duration::ZERO);
+        assert!(!legacy_leftover.exists());
+        assert!(!stamped_leftover.exists());
+        assert_eq!(listing(&dir.0), vec!["teamproxy".to_string()]);
+    }
+
+    #[test]
+    fn leftover_cleanup_protects_fresh_hard_link_backup_despite_old_mtime() {
+        let dir = fresh_dir("cleanup-hardlink-age");
+        let orig = dir.0.join("teamproxy");
+        write(&orig, b"old binary bytes");
+        let two_hours_ago = std::time::SystemTime::now() - Duration::from_secs(7200);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&orig)
+            .unwrap()
+            .set_modified(two_hours_ago)
+            .unwrap();
+
+        // Hard-link backup inherits the 2-hour-old mtime from `orig`, but its name embeds now.
+        let fresh_backup = sibling_update_path(&orig, "old");
+        std::fs::hard_link(&orig, &fresh_backup).unwrap();
+        let backup_mtime = std::fs::symlink_metadata(&fresh_backup).unwrap().modified().unwrap();
+        assert!(
+            std::time::SystemTime::now().duration_since(backup_mtime).unwrap_or_default()
+                >= Duration::from_secs(3600),
+            "hard_link must keep the old mtime so this test actually exercises filename timestamp protection"
+        );
+
+        // An actually-old timestamped leftover (even with a brand-new mtime) IS cleaned up.
+        let stale_ts = current_unix_secs().saturating_sub(7200);
+        let stale_backup = dir.0.join(format!(".teamproxy.old-{stale_ts}-deadbeef01234567"));
+        write(&stale_backup, b"stale");
+
+        cleanup_self_update_leftovers_in(&dir.0, Duration::from_secs(3600));
+        assert!(fresh_backup.is_file(), "fresh hard_link backup must be protected by its creation timestamp");
+        assert!(!stale_backup.exists(), "genuinely old timestamped leftover must be removed");
+
+        cleanup_self_update_leftovers_in(&dir.0, Duration::ZERO);
+        assert!(!fresh_backup.exists());
+        assert_eq!(listing(&dir.0), vec!["teamproxy".to_string()]);
+    }
+
+    #[test]
     fn codesign_team_must_be_suyalabs_only() {
         let ok = "Executable=/x/TeamProxy.app/Contents/MacOS/teamproxy-gui\n\
                   Authority=Developer ID Application: Hyeongsu Kim (9LNWS9X5P2)\n\
@@ -4538,91 +4325,8 @@ mod self_update_tests {
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
-    #[test]
-    fn macos_zip_extraction_is_macos_only() {
-        let dir = fresh_dir("ditto");
-        let err = extract_macos_app_zip(&dir.0.join("a.app.zip"), &dir.0).unwrap_err();
-        assert_eq!(err.kind, UpdateFailureKind::UnsupportedPath);
-    }
+    // --- Unix replace rollback (pure std; checked on every host) -------------------------------
 
-    // --- Unix atomic replace -------------------------------------------------------------------
-
-    #[cfg(unix)]
-    fn mode(path: &Path) -> u32 {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn unix_cli_replace_swaps_bytes_sets_0755_and_leaves_no_temp() {
-        use std::os::unix::fs::PermissionsExt;
-        let install = fresh_dir("unix-ok");
-        let staged = fresh_dir("unix-ok-staged");
-        let bin = install.0.join("teamproxy");
-        write(&bin, b"old binary v2.0.19");
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
-        // A process holding the old file keeps reading the old inode after the swap.
-        let held = std::fs::File::open(&bin).unwrap();
-        write(&staged.0.join("teamproxy"), b"new binary v2.0.20");
-        let target = standalone_cli_target(&bin, current_release_arch());
-        check_self_update_writable(&target).unwrap();
-        let applied = apply_staged_self_update(&target, &staged.0).unwrap();
-        assert_eq!(applied.replaced, vec![bin.clone()]);
-        assert_eq!(std::fs::read(&bin).unwrap(), b"new binary v2.0.20");
-        assert_eq!(mode(&bin), 0o755);
-        assert_eq!(listing(&install.0), vec!["teamproxy".to_string()], "no temp or backup left");
-        let mut old = String::new();
-        std::io::Read::read_to_string(&mut &held, &mut old).unwrap();
-        assert_eq!(old, "old binary v2.0.19");
-        // The staged copy is left for the caller to discard.
-        assert!(staged.0.join("teamproxy").is_file());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn unix_desktop_replace_swaps_both_binaries() {
-        let install = fresh_dir("unix-desktop");
-        let staged = fresh_dir("unix-desktop-staged");
-        write(&install.0.join("teamproxy"), b"old cli");
-        write(&install.0.join("teamproxy-gui"), b"old gui");
-        write(&install.0.join("README.txt"), b"readme");
-        write(&staged.0.join("teamproxy"), b"new cli");
-        write(&staged.0.join("teamproxy-gui"), b"new gui");
-        let target = SelfUpdateTarget::LinuxDesktop { install_dir: install.0.clone(), arch: "x64".into() };
-        let applied = apply_staged_self_update(&target, &staged.0).unwrap();
-        assert_eq!(applied.replaced, vec![install.0.join("teamproxy"), install.0.join("teamproxy-gui")]);
-        assert_eq!(std::fs::read(install.0.join("teamproxy")).unwrap(), b"new cli");
-        assert_eq!(std::fs::read(install.0.join("teamproxy-gui")).unwrap(), b"new gui");
-        assert_eq!(mode(&install.0.join("teamproxy-gui")), 0o755);
-        assert_eq!(listing(&install.0), vec!["README.txt", "teamproxy", "teamproxy-gui"]);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn unix_replace_with_a_missing_staged_file_touches_nothing() {
-        let install = fresh_dir("unix-missing");
-        let staged = fresh_dir("unix-missing-staged");
-        write(&install.0.join("teamproxy"), b"old cli");
-        write(&install.0.join("teamproxy-gui"), b"old gui");
-        write(&staged.0.join("teamproxy"), b"new cli"); // teamproxy-gui missing
-        let target = SelfUpdateTarget::LinuxDesktop { install_dir: install.0.clone(), arch: "x64".into() };
-        let err = apply_staged_self_update(&target, &staged.0).unwrap_err();
-        assert_eq!(err.kind, UpdateFailureKind::Other);
-        assert!(err.message.contains("teamproxy-gui"), "{}", err.message);
-        assert_eq!(std::fs::read(install.0.join("teamproxy")).unwrap(), b"old cli");
-        assert_eq!(std::fs::read(install.0.join("teamproxy-gui")).unwrap(), b"old gui");
-        assert_eq!(listing(&install.0), vec!["teamproxy", "teamproxy-gui"]);
-        // A staged directory where a binary should be is refused the same way.
-        let cli_target = standalone_cli_target(&install.0.join("teamproxy"), current_release_arch());
-        let dir_staged = fresh_dir("unix-missing-dir");
-        std::fs::create_dir_all(dir_staged.0.join("teamproxy")).unwrap();
-        assert_eq!(apply_staged_self_update(&cli_target, &dir_staged.0).unwrap_err().kind, UpdateFailureKind::Other);
-        assert_eq!(std::fs::read(install.0.join("teamproxy")).unwrap(), b"old cli");
-    }
-
-    #[cfg(unix)]
     #[test]
     fn unix_replace_failing_to_stage_the_second_copy_removes_the_first() {
         // The second destination's folder is a regular file: its temp cannot be created (root too).
@@ -4642,7 +4346,6 @@ mod self_update_tests {
         assert_eq!(listing(&install.0), vec!["blocker", "teamproxy"], "first temp cleaned up");
     }
 
-    #[cfg(unix)]
     #[test]
     fn unix_replace_failing_midway_restores_every_original() {
         let install = fresh_dir("unix-rollback");
@@ -4671,16 +4374,6 @@ mod self_update_tests {
         assert_eq!(std::fs::read(install.0.join("teamproxy")).unwrap(), b"old cli");
         assert_eq!(std::fs::read(&gui).unwrap(), b"old gui");
         assert_eq!(listing(&install.0), vec!["teamproxy", "teamproxy-gui"], "no temp, backup or new file left");
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn linux_refuses_a_foreign_target_shape() {
-        let dir = fresh_dir("foreign");
-        let app = SelfUpdateTarget::MacosAppBundle { app_bundle: dir.0.join("TeamProxy.app"), arch: "x64".into() };
-        assert_eq!(apply_staged_self_update(&app, &dir.0).unwrap_err().kind, UpdateFailureKind::UnsupportedPath);
-        assert!(relaunch_self_app(&app).is_err());
-        assert!(listing(&dir.0).is_empty());
     }
 
     // --- Windows swap (pure std; checked on every host) ------------------------------------------

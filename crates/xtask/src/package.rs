@@ -460,6 +460,30 @@ impl Drop for LocalAppBundleGuard {
     }
 }
 
+/// Finalize `dist/TeamProxy.app` into the self-update `.app.zip` and then discard the local bundle:
+/// when notarization succeeded, `staple_app` staples the ticket onto `TeamProxy.app` first so the
+/// zipped bundle passes offline Gatekeeper verification; `zip_app` packs the bundle into the `.tmp`
+/// archive while `dist/TeamProxy.app` still exists; `app_guard` then unregisters and deletes
+/// `dist/TeamProxy.app` before committing the final archive path.
+fn build_and_commit_macos_app_zip(
+    app_guard: LocalAppBundleGuard,
+    zip_dest: &Path,
+    notarized: bool,
+    staple_app: impl FnOnce(&Path) -> Result<()>,
+    zip_app: impl FnOnce(&Path, &Path) -> Result<()>,
+) -> Result<PathBuf> {
+    if notarized {
+        staple_app(&app_guard.dir)?;
+    }
+    let app_zip = PendingArchive::new(zip_dest)?;
+    zip_app(&app_guard.dir, app_zip.tmp())?;
+    // Both the DMG and `.app.zip` now carry the app: unregister and delete `dist/TeamProxy.app`.
+    drop(app_guard);
+    let app_zip_path = app_zip.dest.clone();
+    app_zip.commit()?;
+    Ok(app_zip_path)
+}
+
 /// `TeamProxy-<ver>-macos-<arch>.app.zip` — named by the updater's own asset naming, so the
 /// archive `package-macos` publishes is exactly the one a macOS install looks for.
 fn macos_app_zip_name(arch: &str) -> String {
@@ -581,18 +605,7 @@ pub fn package_macos(sign: bool, notarize: bool, target: Option<&str>, sign_key:
         println!("[xtask] codesign 검증 통과:\n{}", verify_out.trim());
     }
 
-    // Self-update archive: the verified bundle as `TeamProxy.app/` at the zip root, made while
-    // `dist/TeamProxy.app` still exists. It stays a `.tmp` file (removed on any error) and takes its
-    // final name only after the DMG is signed and — with `--notarize` — notarized below.
     let arch = arch_label(target);
-    let app_zip = PendingArchive::new(&dist.join(macos_app_zip_name(&arch)))?;
-    run_checked(
-        Command::new("ditto")
-            .args(["-c", "-k", "--keepParent"])
-            .arg(&app_dir)
-            .arg(app_zip.tmp()),
-        "ditto -c -k --keepParent TeamProxy.app",
-    )?;
 
     // Build DMG staging folder with TeamProxy.app + /Applications symlink
     let dmg_path = dist.join(format!("TeamProxy-{VERSION}-macos-{arch}.dmg"));
@@ -635,8 +648,6 @@ pub fn package_macos(sign: bool, notarize: bool, target: Option<&str>, sign_key:
         )?;
     }
     println!("[xtask] DMG 생성 완료: {}", dmg_path.display());
-    // The DMG now carries the app: unregister and delete `dist/TeamProxy.app` right away.
-    drop(app_guard);
 
     if let Some(ref signing) = signing {
         run_checked(
@@ -695,8 +706,41 @@ pub fn package_macos(sign: bool, notarize: bool, target: Option<&str>, sign_key:
         }
     }
 
-    let app_zip_path = app_zip.dest.clone();
-    app_zip.commit()?;
+    // Self-update archive: built after DMG notarization so `--notarize` staples `TeamProxy.app`
+    // before zipping (offline Gatekeeper pass) and before `app_guard` removes `dist/TeamProxy.app`.
+    let notarized = signing.as_ref().is_some_and(|s| s.notary.is_some());
+    let app_zip_dest = dist.join(macos_app_zip_name(&arch));
+    let app_zip_path = build_and_commit_macos_app_zip(
+        app_guard,
+        &app_zip_dest,
+        notarized,
+        |app| {
+            let staple_out = run_checked(
+                Command::new("xcrun").args(["stapler", "staple"]).arg(app),
+                "xcrun stapler staple TeamProxy.app",
+            )?;
+            println!("[xtask] TeamProxy.app stapler staple 결과:\n{}", staple_out.trim());
+            let validate_out = run_checked(
+                Command::new("xcrun").args(["stapler", "validate"]).arg(app),
+                "xcrun stapler validate TeamProxy.app",
+            )?;
+            println!(
+                "[xtask] TeamProxy.app stapler validate 결과:\n{}",
+                validate_out.trim()
+            );
+            Ok(())
+        },
+        |app, tmp_zip| {
+            run_checked(
+                Command::new("ditto")
+                    .args(["-c", "-k", "--keepParent"])
+                    .arg(app)
+                    .arg(tmp_zip),
+                "ditto -c -k --keepParent TeamProxy.app",
+            )?;
+            Ok(())
+        },
+    )?;
     println!("[xtask] 자동 업데이트용 앱 ZIP 생성 완료: {}", app_zip_path.display());
     finalize_checksums(&dist, sign_key)
 }
@@ -1134,7 +1178,7 @@ fn sign_checksums_in(dist: &Path, key_path: &Path, tag: &str, trusted_keys: &[&s
     let sums = fs::read(&sums_path).with_context(|| {
         format!("{} 를 읽을 수 없습니다 — 먼저 패키징하거나 `xtask checksums`를 실행하세요", sums_path.display())
     })?;
-    let names: Vec<String> = parse_sha256sums(&String::from_utf8_lossy(&sums)).into_keys().collect();
+    let names: Vec<String> = parse_sha256sums(&String::from_utf8_lossy(&sums))?.into_keys().collect();
     if names.is_empty() {
         bail!("{}에 서명할 아카이브가 없습니다", sums_path.display());
     }
@@ -1795,6 +1839,83 @@ mod tests {
         assert_eq!(fs::read(&dest).unwrap(), b"notarized");
         assert!(!archive_temp_path(&dest).exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn macos_app_zip_staples_bundle_before_zipping_when_notarized_and_discards_local_app() {
+        // 1. Notarized: staple runs first (while dist/TeamProxy.app exists), zip packs the stapled
+        //    bundle, then dist/TeamProxy.app is unregistered and deleted before commit.
+        let dist = fresh_tmp("app-zip-notarized");
+        let app = dist.join(APP_BUNDLE_NAME);
+        let dest = dist.join(macos_app_zip_name("arm64"));
+        fake_app_bundle(&app);
+        take_unregistered();
+
+        let steps: std::cell::RefCell<Vec<&'static str>> = std::cell::RefCell::new(Vec::new());
+        let out = build_and_commit_macos_app_zip(
+            LocalAppBundleGuard { dir: app.clone() },
+            &dest,
+            true,
+            |bundle| {
+                assert!(bundle.is_dir());
+                steps.borrow_mut().push("staple");
+                fs::write(bundle.join("Contents").join("CodeResources.ticket"), b"stapled")?;
+                Ok(())
+            },
+            |bundle, tmp_zip| {
+                assert!(
+                    bundle.join("Contents").join("CodeResources.ticket").is_file(),
+                    "zip must see the stapled ticket"
+                );
+                steps.borrow_mut().push("zip");
+                fs::write(tmp_zip, b"stapled-app-zip")?;
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(*steps.borrow(), vec!["staple", "zip"]);
+        assert_eq!(out, dest);
+        assert_eq!(fs::read(&dest).unwrap(), b"stapled-app-zip");
+        assert!(!app.exists(), "dist/TeamProxy.app must be removed after zipping");
+        assert_eq!(take_unregistered(), vec![app.clone()]);
+
+        // 2. Non-notarized (--sign only or unsigned): staple is skipped, app is zipped and removed.
+        fake_app_bundle(&app);
+        take_unregistered();
+        let out = build_and_commit_macos_app_zip(
+            LocalAppBundleGuard { dir: app.clone() },
+            &dest,
+            false,
+            |_| bail!("비공증 경로에서는 stapler를 호출하면 안 됩니다"),
+            |bundle, tmp_zip| {
+                assert!(bundle.is_dir());
+                fs::write(tmp_zip, b"signed-only-app-zip")?;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(out, dest);
+        assert_eq!(fs::read(&dest).unwrap(), b"signed-only-app-zip");
+        assert!(!app.exists());
+        assert_eq!(take_unregistered(), vec![app.clone()]);
+
+        // 3. Staple failure leaves previous .app.zip untouched and still cleans up dist/TeamProxy.app.
+        fake_app_bundle(&app);
+        take_unregistered();
+        let err = build_and_commit_macos_app_zip(
+            LocalAppBundleGuard { dir: app.clone() },
+            &dest,
+            true,
+            |_| bail!("stapler 실패 (모의)"),
+            |_, _| bail!("stapler 실패 후 zip이 실행되면 안 됩니다"),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("stapler 실패"));
+        assert!(!app.exists(), "실패 시에도 dist/TeamProxy.app이 삭제되어야 함");
+        assert_eq!(fs::read(&dest).unwrap(), b"signed-only-app-zip");
+        assert!(!archive_temp_path(&dest).exists());
+        let _ = fs::remove_dir_all(&dist);
     }
 
     #[test]

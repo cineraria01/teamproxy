@@ -213,7 +213,7 @@ fn teamproxy_status_carries_error_reason() {
             { "name": "a2", "status": "active", "errorReason": null, "enabled": true },
         ]
     });
-    let out = build_teamproxy_status(&snapshot, PoolKind::Codex, "test", Value::Null, Value::Null);
+    let out = build_teamproxy_status(&snapshot, PoolKind::Codex, "test", Value::Null, Value::Null, 0);
     assert_eq!(out["accounts"][0]["errorReason"], "auth-revoked");
     assert_eq!(out["accounts"][0]["state"], "error");
     assert_eq!(out["accounts"][1]["errorReason"], Value::Null);

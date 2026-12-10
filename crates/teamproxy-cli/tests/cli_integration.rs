@@ -1567,9 +1567,17 @@ fn codex_import_never_revokes_the_replaced_refresh_token() {
 /// USERPROFILE / XDG / LOCALAPPDATA / GROK_HOME under it, an empty `PATH`, and no catalog env
 /// override inherited from the test runner (the caller sets the ones it wants).
 fn isolated_cli_command(home: &std::path::Path, args: &[&str]) -> Command {
+    isolated_cli_command_with_bin(std::path::Path::new(bin_path()), home, args)
+}
+
+fn isolated_cli_command_with_bin(
+    bin: &std::path::Path,
+    home: &std::path::Path,
+    args: &[&str],
+) -> Command {
     let empty_path = home.join("empty-path");
     std::fs::create_dir_all(&empty_path).unwrap();
-    let mut cmd = Command::new(bin_path());
+    let mut cmd = Command::new(bin);
     cmd.args(args)
         .env("HOME", home)
         .env("USERPROFILE", home)
@@ -1776,15 +1784,17 @@ fn run_passthrough_never_leaks_teamproxy_flags_into_pool_cli() {
     assert_eq!(inv.args, vec!["--", "--config", "x"]);
 }
 
-/// A GitHub `releases/latest` API answer for a version far ahead of this build.
-fn mock_latest_release_body() -> Value {
+/// A GitHub `releases/latest` API answer for a version far ahead of this build, with all asset
+/// download URLs pointing back at the loopback test server.
+fn mock_latest_release_body(base_url: &str) -> Value {
     let tag = "v99.0.0";
+    let base = base_url.trim_end_matches('/');
     let asset = |name: &str| {
         json!({
             "name": name,
             "size": 1024,
             "browser_download_url":
-                format!("https://github.com/cineraria01/teamproxy/releases/download/{tag}/{name}"),
+                format!("{base}/cineraria01/teamproxy/releases/download/{tag}/{name}"),
         })
     };
     json!({
@@ -1813,30 +1823,60 @@ fn last_json_line(out: &std::process::Output) -> Value {
 
 #[test]
 fn self_update_check_reads_a_loopback_release_and_a_dev_build_never_downloads() {
+    use teamproxy_cli::commands::{self_update_check_json, self_update_check_lines};
+    use teamproxy_core::updater::{
+        check_for_update, ReleaseSourceConfig, SelfUpdateTarget, UnsupportedInstallReason,
+        CURRENT_VERSION, RELEASE_PUBLIC_KEY_B64, RELEASE_REPO,
+    };
+
     const API_PATH: &str = "/repos/cineraria01/teamproxy/releases/latest";
-    let server = MockServer::start(|method, path| {
+    let base_url_slot: Arc<std::sync::OnceLock<String>> = Arc::new(std::sync::OnceLock::new());
+    let base_for_route = base_url_slot.clone();
+    let server = MockServer::start(move |method, path| {
         if method == "GET" && path == API_PATH {
-            (200, mock_latest_release_body())
+            let base = base_for_route.get().map(String::as_str).unwrap_or("http://127.0.0.1");
+            (200, mock_latest_release_body(base))
         } else {
             (404, json!({ "message": "Not Found" }))
         }
     });
+    let _ = base_url_slot.set(server.url());
+
+    // Place a copy/hard-link of the compiled CLI under `<tmp>/target/debug/<exe>` so this test
+    // always classifies as `DevBuild` regardless of what `CARGO_TARGET_DIR` is named, guaranteeing
+    // zero external network requests.
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path();
-    let self_update = |args: &[&str]| {
-        let mut full = vec!["self-update"];
-        full.extend_from_slice(args);
-        run_isolated(isolated_cli_command(home, &full).env(teamproxy_core::updater::UPDATE_SOURCE_ENV, server.url()))
-    };
-    // A `cargo` build output: the platform classifies it as a dev build.
-    let dev_build = std::path::Path::new(bin_path())
-        .components()
-        .any(|c| c.as_os_str() == "target");
+    let real_bin = std::path::Path::new(bin_path());
+    let bin_name = real_bin.file_name().unwrap();
+    let dev_dir = home.join("target").join("debug");
+    std::fs::create_dir_all(&dev_dir).unwrap();
+    let dev_bin = dev_dir.join(bin_name);
+    if std::fs::hard_link(real_bin, &dev_bin).is_err() {
+        std::fs::copy(real_bin, &dev_bin).unwrap();
+    }
+    let dev_target = teamproxy_platform::inspect_self_update_target_for(&dev_bin);
+    assert_eq!(dev_target, SelfUpdateTarget::Unsupported(UnsupportedInstallReason::DevBuild));
 
-    // --check --json: one JSON object from the mock API, this build marked unsupported.
-    let out = self_update(&["--check", "--json"]);
-    assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let v = last_json_line(&out);
+    // Direct test seam (`ReleaseSourceConfig`) against the loopback mock server: production
+    // binaries never honor an env var for loopback HTTP release sources.
+    let cfg = ReleaseSourceConfig {
+        repo: RELEASE_REPO.to_string(),
+        api_base: server.url(),
+        web_base: server.url(),
+        public_keys: vec![RELEASE_PUBLIC_KEY_B64.to_string()],
+        allow_loopback_for_test: true,
+    };
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let info = rt.block_on(check_for_update(&cfg, CURRENT_VERSION, &dev_target)).unwrap();
+    assert!(
+        info.release.assets.iter().all(|a| a.url.starts_with(&server.url())),
+        "all mock asset URLs stay on loopback: {:?}",
+        info.release.assets
+    );
+
+    // --check --json contract: one JSON object from the mock API, dev build marked unsupported.
+    let v = self_update_check_json(&info, Some(UnsupportedInstallReason::DevBuild));
     assert_eq!(v["ok"], true, "{v}");
     assert_eq!(v["current"].as_str(), Some(env!("CARGO_PKG_VERSION")), "{v}");
     assert_eq!(v["latest"].as_str().map(|l| l.trim_start_matches('v')), Some("99.0.0"), "{v}");
@@ -1844,18 +1884,20 @@ fn self_update_check_reads_a_loopback_release_and_a_dev_build_never_downloads() 
     assert_eq!(v["supported"], false, "{v}");
     assert!(v["reason"].as_str().is_some_and(|r| !r.is_empty()), "{v}");
     assert!(v.get("asset").is_some(), "{v}");
-    if dev_build {
-        assert_eq!(v["reasonCode"], "devBuild", "{v}");
-    }
+    assert_eq!(v["reasonCode"], "devBuild", "{v}");
     let seen = server.seen();
     assert!(seen.iter().any(|r| r.method == "GET" && r.path == API_PATH), "{seen:?}");
 
     // --check for humans.
-    let out = self_update(&["--check"]);
-    assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let text = String::from_utf8_lossy(&out.stdout);
+    let text = self_update_check_lines(&info).join("\n");
     assert!(text.contains("새 버전 v99.0.0"), "{text}");
     assert!(text.contains("자동 업데이트를 할 수 없습니다"), "{text}");
+
+    let self_update = |args: &[&str]| {
+        let mut full = vec!["self-update"];
+        full.extend_from_slice(args);
+        run_isolated(&mut isolated_cli_command_with_bin(&dev_bin, home, &full))
+    };
 
     // Applying from a dev build is refused before any request reaches the release source.
     let before = server.seen().len();
@@ -1866,9 +1908,8 @@ fn self_update_check_reads_a_loopback_release_and_a_dev_build_never_downloads() 
     assert_eq!((done["done"].as_bool(), done["ok"].as_bool()), (Some(true), Some(false)), "{done}");
     assert_eq!(done["kind"], "unsupportedPath", "{done}");
     assert!(done["error"].as_str().is_some_and(|e| !e.is_empty()), "{done}");
-    if dev_build {
-        assert_eq!(done["reasonCode"], "devBuild", "{done}");
-    }
+    assert_eq!(done["reasonCode"], "devBuild", "{done}");
+
     let out = self_update(&["--force"]);
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("자체 업데이트 실패"), "{}", String::from_utf8_lossy(&out.stderr));
@@ -1881,7 +1922,7 @@ fn self_update_check_reads_a_loopback_release_and_a_dev_build_never_downloads() 
     assert_eq!(server.seen().len(), before);
 
     // Help: the top-level one lists the command, `self-update --help` explains it.
-    let out = run_isolated(&mut isolated_cli_command(home, &["--help"]));
+    let out = run_isolated(&mut isolated_cli_command_with_bin(&dev_bin, home, &["--help"]));
     assert_eq!(out.status.code(), Some(0));
     let help = String::from_utf8_lossy(&out.stdout);
     assert!(help.contains("self-update [--check] [--force] [--json]"), "{help}");

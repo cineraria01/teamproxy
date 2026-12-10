@@ -2182,12 +2182,14 @@ async fn handle_teamproxy_control(
         let (byok_cfg, _) = shared.resolve_byok_config();
         let port = shared.config.read().unwrap().effective_port();
         let host = serde_json::to_value(shared.host_tracker.sample()).unwrap_or(Value::Null);
+        let active_requests = shared.active_requests.load(Ordering::Relaxed) as u64;
         let body = build_teamproxy_status(
             &snapshot,
             pool,
             TEAMPROXY_VERSION,
             shared.byok_stats.snapshot(&byok_cfg, port),
             host,
+            active_requests,
         );
         return json_response(StatusCode::OK, body);
     }

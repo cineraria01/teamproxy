@@ -203,6 +203,9 @@ pub enum UpdateCheckDecision {
     /// The newer release is the one whose automatic install failed before: wait for a manual
     /// check or a newer release.
     Held,
+    /// An automatic check finished after auto-update was turned off: show availability only,
+    /// never start an automatic download or install.
+    AutoDisabled,
     /// Download and apply it; `release_hold` clears a stored held version.
     Install { release_hold: bool },
 }
@@ -223,6 +226,9 @@ pub struct SelfUpdateUi {
     pub last_check_ms: Option<i64>,
     /// Id of the check / install whose result is awaited (older results are ignored).
     pub seq: u64,
+    /// The running check was started by the automatic schedule (turning auto-update off
+    /// invalidates its `seq` so a late check result can never trigger an automatic install).
+    pub check_is_auto: bool,
     /// The running install was started by the automatic schedule (turning auto-update off
     /// cancels it; a manual one keeps going).
     pub install_is_auto: bool,
@@ -242,6 +248,7 @@ impl Default for SelfUpdateUi {
             target: None,
             last_check_ms: None,
             seq: 0,
+            check_is_auto: false,
             install_is_auto: false,
             progress: Arc::new(SelfUpdateProgress::default()),
             cancel: None,
@@ -301,13 +308,16 @@ impl SelfUpdateUi {
     }
 
     /// Hold rule: a failed version is not retried automatically; a manual check or a newer
-    /// release releases the hold.
+    /// release releases the hold. Automatic checks never install when auto-update is off.
     pub fn decide_after_check(&self, info: &UpdateInfo, manual: bool) -> UpdateCheckDecision {
         if !info.update_available {
             return UpdateCheckDecision::UpToDate;
         }
         if !info.supported {
             return UpdateCheckDecision::Unsupported;
+        }
+        if !manual && !self.auto_update {
+            return UpdateCheckDecision::AutoDisabled;
         }
         let held = self.held_version.as_deref();
         if !manual && held.is_some_and(|h| same_version(h, &info.latest)) {
@@ -379,12 +389,23 @@ fn same_version(a: &str, b: &str) -> bool {
 }
 
 /// The one-time notice after "지금 재시작하여 적용": shown when the stored previous version
-/// differs from the running one.
-pub fn update_completed_notice(previous: Option<&str>, current: &str) -> Option<String> {
+/// differs from the running one, appending any busy/unknown/failed pool server follow-up note
+/// saved during the pre-restart server switch.
+pub fn update_completed_notice(
+    previous: Option<&str>,
+    note: Option<&str>,
+    current: &str,
+) -> Option<String> {
     let previous = previous.map(plain_version).filter(|p| !p.is_empty())?;
     let current = plain_version(current);
-    (previous != current)
-        .then(|| format!("TeamProxy가 v{current}로 업데이트되었습니다 (이전 v{previous})"))
+    if previous == current {
+        return None;
+    }
+    let base = format!("TeamProxy가 v{current}로 업데이트되었습니다 (이전 v{previous})");
+    match note.map(str::trim).filter(|n| !n.is_empty()) {
+        Some(extra) => Some(format!("{base} — {extra}")),
+        None => Some(base),
+    }
 }
 
 /// Release the single-instance lock so the relaunched GUI becomes the primary instance. Only the
@@ -845,11 +866,18 @@ impl AppState {
         }
         self.self_update.target = Some(target);
         let mut tasks = vec![Task::future(backend::cleanup_self_update_leftovers()).discard()];
-        if prefs.pending_updated_from.is_some() {
-            if let Some(notice) = update_completed_notice(prefs.pending_updated_from.as_deref(), APP_VERSION) {
+        if prefs.pending_updated_from.is_some() || prefs.pending_updated_note.is_some() {
+            if let Some(notice) = update_completed_notice(
+                prefs.pending_updated_from.as_deref(),
+                prefs.pending_updated_note.as_deref(),
+                APP_VERSION,
+            ) {
                 self.push_toast(notice, false);
             }
-            tasks.push(persist_prefs(|p| p.pending_updated_from = None));
+            tasks.push(persist_prefs(|p| {
+                p.pending_updated_from = None;
+                p.pending_updated_note = None;
+            }));
         }
         if self.self_update.auto_update {
             tasks.push(Task::perform(
@@ -876,6 +904,7 @@ impl AppState {
             return Task::none();
         };
         su.seq = su.seq.saturating_add(1);
+        su.check_is_auto = !manual;
         su.last_check_ms = Some(now_ms());
         su.stage = UpdateStage::Checking;
         let seq = su.seq;
@@ -896,6 +925,7 @@ impl AppState {
         if seq != self.self_update.seq || !matches!(self.self_update.stage, UpdateStage::Checking) {
             return Task::none();
         }
+        self.self_update.check_is_auto = false;
         let info = match result {
             Ok(info) => info,
             Err(err) => {
@@ -938,7 +968,7 @@ impl AppState {
                 }
                 Task::none()
             }
-            UpdateCheckDecision::Held => {
+            UpdateCheckDecision::Held | UpdateCheckDecision::AutoDisabled => {
                 su.stage = UpdateStage::Available { version: info.latest.clone() };
                 Task::none()
             }
@@ -1039,11 +1069,12 @@ impl AppState {
         }
         Task::perform(
             async {
-                let saved = backend::persist_gui_preferences(|p| {
+                let (summary, attention_note) = backend::restart_idle_servers_for_update().await;
+                let saved = backend::persist_gui_preferences(move |p| {
                     p.pending_updated_from = Some(APP_VERSION.to_string());
+                    p.pending_updated_note = attention_note;
                 })
                 .await;
-                let summary = backend::restart_idle_servers_for_update().await;
                 (saved, summary)
             },
             |(saved, summary)| Message::UpdateRestartPrepared { saved, summary },
@@ -2356,10 +2387,19 @@ impl AppState {
             Message::ToggleAutoUpdate(enable) => {
                 let su = &mut self.self_update;
                 su.auto_update = enable;
-                if !enable && su.install_is_auto {
-                    // Off means no automatic update work at all: stop the automatic download.
-                    if let Some(flag) = &su.cancel {
-                        flag.store(true, Ordering::SeqCst);
+                if !enable {
+                    if matches!(su.stage, UpdateStage::Checking) && su.check_is_auto {
+                        // Invalidate an in-flight automatic check so its late result can never
+                        // trigger an automatic download or install.
+                        su.seq = su.seq.saturating_add(1);
+                        su.check_is_auto = false;
+                        su.stage = UpdateStage::Idle;
+                    }
+                    if su.install_is_auto {
+                        // Off means no automatic update work at all: stop the automatic download.
+                        if let Some(flag) = &su.cancel {
+                            flag.store(true, Ordering::SeqCst);
+                        }
                     }
                 }
                 let save = persist_prefs(move |p| p.auto_update = enable);
@@ -4253,12 +4293,12 @@ mod tests {
     #[test]
     fn updated_notice_is_shown_once_after_a_restart() {
         assert_eq!(
-            update_completed_notice(Some("2.0.19"), "2.0.20").as_deref(),
+            update_completed_notice(Some("2.0.19"), None, "2.0.20").as_deref(),
             Some("TeamProxy가 v2.0.20로 업데이트되었습니다 (이전 v2.0.19)")
         );
-        assert_eq!(update_completed_notice(Some("v2.0.20"), "2.0.20"), None);
-        assert_eq!(update_completed_notice(None, "2.0.20"), None);
-        assert_eq!(update_completed_notice(Some(" "), "2.0.20"), None);
+        assert_eq!(update_completed_notice(Some("v2.0.20"), None, "2.0.20"), None);
+        assert_eq!(update_completed_notice(None, None, "2.0.20"), None);
+        assert_eq!(update_completed_notice(Some(" "), None, "2.0.20"), None);
 
         let mut st = AppState::initial();
         let prefs = backend::GuiPreferences {
@@ -4278,5 +4318,67 @@ mod tests {
             toast.message,
             format!("TeamProxy가 v{APP_VERSION}로 업데이트되었습니다 (이전 v2.0.0)")
         );
+
+        // A saved busy/failed server follow-up note appears alongside the post-update notice.
+        let mut st_note = AppState::initial();
+        let prefs_note = backend::GuiPreferences {
+            auto_update: false,
+            pending_updated_from: Some("2.0.0".to_string()),
+            pending_updated_note: Some("진행 중인 요청이 있어 유지한 서버: Codex (완료 후 재시작하세요) · 재시작 실패: Grok (boom)".to_string()),
+            ..backend::GuiPreferences::default()
+        };
+        let _ = st_note.boot_self_update(&prefs_note, supported_target());
+        let toast_note = st_note.toast.as_ref().expect("one-time notice with server note");
+        assert!(!toast_note.is_error);
+        assert!(toast_note.message.contains("v2.0.0"), "{}", toast_note.message);
+        assert!(toast_note.message.contains("Codex"), "{}", toast_note.message);
+        assert!(toast_note.message.contains("재시작 실패: Grok"), "{}", toast_note.message);
+    }
+
+    #[test]
+    fn toggling_auto_update_off_during_automatic_check_blocks_late_download_and_install() {
+        let mut st = update_state(true);
+        let _ = st.update(Message::UpdateScheduleTick);
+        assert_eq!(st.self_update.stage, UpdateStage::Checking);
+        assert!(st.self_update.check_is_auto);
+        let in_flight_seq = st.self_update.seq;
+
+        // Turning auto-update off invalidates the in-flight automatic check and returns to Idle.
+        let _ = st.update(Message::ToggleAutoUpdate(false));
+        assert!(!st.self_update.auto_update);
+        assert!(st.self_update.seq > in_flight_seq);
+        assert_eq!(st.self_update.stage, UpdateStage::Idle);
+
+        // Late arrival of the automatic check result does not download or install.
+        let _ = st.update(Message::UpdateCheckFinished {
+            seq: in_flight_seq,
+            manual: false,
+            result: Ok(update_info("2.0.21", true, true)),
+        });
+        assert_eq!(st.self_update.stage, UpdateStage::Idle);
+        assert!(!st.self_update.is_installing());
+
+        // Defence in depth: even if decide_after_check is called directly for an automatic check
+        // while auto_update is off, it never schedules Install.
+        let info = update_info("2.0.21", true, true);
+        assert_eq!(
+            st.self_update.decide_after_check(&info, false),
+            UpdateCheckDecision::AutoDisabled
+        );
+        // A manual check with auto-update off still proceeds to Install.
+        assert_eq!(
+            st.self_update.decide_after_check(&info, true),
+            UpdateCheckDecision::Install { release_hold: false }
+        );
+
+        // Turning auto-update off during a *manual* check must not cancel the manual check.
+        let mut manual = update_state(true);
+        let _ = manual.update(Message::CheckForUpdate);
+        assert_eq!(manual.self_update.stage, UpdateStage::Checking);
+        assert!(!manual.self_update.check_is_auto);
+        let manual_seq = manual.self_update.seq;
+        let _ = manual.update(Message::ToggleAutoUpdate(false));
+        assert_eq!(manual.self_update.seq, manual_seq);
+        assert_eq!(manual.self_update.stage, UpdateStage::Checking);
     }
 }

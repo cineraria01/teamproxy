@@ -4,7 +4,7 @@
 //! `SHA256SUMS.txt` → bounded streaming download → SHA-256 → zip-slip-safe staging extraction.
 //! OS paths, atomic swap and relaunch live in `teamproxy_platform` (re-exported below).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -40,8 +40,6 @@ pub const ALLOWED_RELEASE_HOSTS: &[&str] =
     &["api.github.com", "github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"];
 pub const CHECKSUMS_NAME: &str = "SHA256SUMS.txt";
 pub const CHECKSUMS_SIG_NAME: &str = "SHA256SUMS.txt.sig";
-/// Test hook read by [`ReleaseSourceConfig::resolve`] (loopback base URL only).
-pub const UPDATE_SOURCE_ENV: &str = "TEAMPROXY_UPDATE_SOURCE";
 /// Redirect hops followed per request (every hop is re-validated against the allow-list).
 pub const MAX_RELEASE_REDIRECTS: usize = 8;
 
@@ -184,30 +182,11 @@ impl ReleaseSourceConfig {
         }
     }
 
-    /// What the CLI/GUI use: [`Self::production`], except that the test hook env var
-    /// `TEAMPROXY_UPDATE_SOURCE=<http://127.0.0.1:port>` (loopback base only — anything else is
-    /// ignored) points both API and web bases at a local mock server. Public keys stay the embedded
-    /// ones, so the hook can never make an unsigned/foreign release installable.
+    /// What the CLI/GUI use: always [`Self::production`]. Production binaries never allow an
+    /// environment variable to redirect updates or enable loopback HTTP; tests inject a custom
+    /// [`ReleaseSourceConfig`] directly.
     pub fn resolve() -> Self {
-        Self::resolve_from(std::env::var(UPDATE_SOURCE_ENV).ok().as_deref())
-    }
-
-    /// [`Self::resolve`] with the env value passed in (tests never touch the process env).
-    fn resolve_from(source: Option<&str>) -> Self {
-        let mut config = Self::production();
-        let Some(raw) = source.map(str::trim).filter(|s| !s.is_empty()) else {
-            return config;
-        };
-        // An empty allow-list + the loopback seam accepts loopback http(s) bases and nothing else.
-        if crate::cli_tools::validate_installer_url(raw, &[], true).is_ok() {
-            let base = raw.trim_end_matches('/').to_string();
-            config.api_base = base.clone();
-            config.web_base = base;
-            config.allow_loopback_for_test = true;
-        } else {
-            tracing::warn!("{UPDATE_SOURCE_ENV}는 루프백 주소(127.0.0.1·localhost·[::1])만 허용되어 무시합니다");
-        }
-        config
+        Self::production()
     }
 
     fn public_key_refs(&self) -> Vec<&str> {
@@ -346,8 +325,9 @@ pub fn public_key_b64_from_seed(seed_32: &[u8; 32]) -> String {
 }
 
 /// `<64-hex>  <name>` / `<64-hex> *<name>` lines → `name → lowercase hex`; bad lines are skipped.
-pub fn parse_sha256sums(text: &str) -> HashMap<String, String> {
-    let mut out = HashMap::new();
+/// Fails if the same filename appears more than once with conflicting hashes.
+pub fn parse_sha256sums(text: &str) -> anyhow::Result<HashMap<String, String>> {
+    let mut out: HashMap<String, String> = HashMap::new();
     for line in text.lines() {
         let line = line.trim_end_matches('\r');
         let (Some(hash), Some(rest)) = (line.get(..64), line.get(64..)) else {
@@ -363,9 +343,16 @@ pub fn parse_sha256sums(text: &str) -> HashMap<String, String> {
         if name.is_empty() {
             continue;
         }
-        out.insert(name.to_string(), hash.to_ascii_lowercase());
+        let lower = hash.to_ascii_lowercase();
+        if let Some(prev) = out.get(name) {
+            if prev != &lower {
+                bail!("{CHECKSUMS_NAME}에 {name}의 서로 다른 SHA-256 값이 중복되어 거부했습니다");
+            }
+            continue;
+        }
+        out.insert(name.to_string(), lower);
     }
-    out
+    Ok(out)
 }
 
 /// Streaming SHA-256 of `path` compared (case-insensitive, constant time) with `expected_hex`.
@@ -551,12 +538,17 @@ fn release_client(allow_loopback: bool, total_timeout: Option<Duration>) -> Upda
     }
     builder
         .build()
-        .map_err(|e| update_err(UpdateFailureKind::Other, format!("업데이트 HTTP 클라이언트를 준비하지 못했습니다: {e}")))
+        .map_err(|e| {
+            let e = e.without_url();
+            update_err(UpdateFailureKind::Other, format!("업데이트 HTTP 클라이언트를 준비하지 못했습니다: {e}"))
+        })
 }
 
 /// Classify a failed request: a refused redirect is `Security`, everything else `Network`.
-fn request_failure(what: &str, err: &reqwest::Error) -> UpdateError {
-    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(err);
+/// Strips request URLs via `without_url()` so signed download query parameters (e.g. `X-Amz-Signature`)
+/// never leak into errors or logs.
+fn request_failure(what: &str, err: reqwest::Error) -> UpdateError {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(&err);
     while let Some(e) = source {
         if let Some(refused) = e.downcast_ref::<RedirectRefused>() {
             return update_err(UpdateFailureKind::Security, format!("{what}을(를) 중단했습니다: {refused}"));
@@ -566,8 +558,9 @@ fn request_failure(what: &str, err: &reqwest::Error) -> UpdateError {
     if err.is_timeout() {
         return update_err(UpdateFailureKind::Network, format!("{what} 시간이 초과되었습니다"));
     }
+    let err = err.without_url();
     let mut detail = err.to_string();
-    let mut source = std::error::Error::source(err);
+    let mut source = std::error::Error::source(&err);
     while let Some(e) = source {
         detail.push_str(": ");
         detail.push_str(&e.to_string());
@@ -589,7 +582,7 @@ async fn release_get(
     if let Some(accept) = accept {
         request = request.header(reqwest::header::ACCEPT, accept);
     }
-    let resp = request.send().await.map_err(|e| request_failure(what, &e))?;
+    let resp = request.send().await.map_err(|e| request_failure(what, e))?;
     validate_release_url(resp.url().as_str(), allow_loopback)?;
     Ok(resp)
 }
@@ -611,7 +604,7 @@ async fn read_body_capped(mut resp: reqwest::Response, max: usize, what: &str) -
         return Err(too_big(what, max as u64));
     }
     let mut body = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(|e| request_failure(what, &e))? {
+    while let Some(chunk) = resp.chunk().await.map_err(|e| request_failure(what, e))? {
         if body.len() + chunk.len() > max {
             return Err(too_big(what, max as u64));
         }
@@ -620,18 +613,85 @@ async fn read_body_capped(mut resp: reqwest::Response, max: usize, what: &str) -
     Ok(body)
 }
 
+/// Wait on `fut` while polling `cancel` every `CANCEL_POLL` and enforcing a whole-operation `deadline`.
+async fn await_with_cancel_and_deadline<T>(
+    fut: impl std::future::Future<Output = T>,
+    cancel: &AtomicBool,
+    deadline: tokio::time::Instant,
+    what: &str,
+) -> UpdateResult<T> {
+    check_cancel(cancel)?;
+    tokio::pin!(fut);
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(update_err(UpdateFailureKind::Network, format!("{what} 시간이 초과되었습니다")));
+        }
+        tokio::select! {
+            res = &mut fut => return Ok(res),
+            _ = tokio::time::sleep_until(deadline) => {
+                return Err(update_err(UpdateFailureKind::Network, format!("{what} 시간이 초과되었습니다")));
+            }
+            _ = tokio::time::sleep(CANCEL_POLL) => check_cancel(cancel)?,
+        }
+    }
+}
+
+struct SmallDownload<'a> {
+    max: usize,
+    allow_loopback: bool,
+    what: &'a str,
+    missing_is_security: bool,
+    timeout: Duration,
+}
+
 async fn download_small(
     client: &reqwest::Client,
     url: &str,
-    max: usize,
-    allow_loopback: bool,
-    what: &str,
+    opts: SmallDownload<'_>,
+    cancel: &AtomicBool,
 ) -> UpdateResult<Vec<u8>> {
-    let resp = release_get(client, url, None, allow_loopback, what).await?;
+    let SmallDownload { max, allow_loopback, what, missing_is_security, timeout } = opts;
+    check_cancel(cancel)?;
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut resp = await_with_cancel_and_deadline(
+        release_get(client, url, None, allow_loopback, what),
+        cancel,
+        deadline,
+        what,
+    )
+    .await??;
     if !resp.status().is_success() {
+        if missing_is_security && matches!(resp.status(), reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::GONE) {
+            return Err(update_err(
+                UpdateFailureKind::Security,
+                format!("{what}이(가) 릴리스에 없어 서명을 검증할 수 없습니다 (HTTP {})", resp.status().as_u16()),
+            ));
+        }
         return Err(http_status_failure(what, resp.status()));
     }
-    read_body_capped(resp, max, what).await
+    if resp.content_length().is_some_and(|len| len > max as u64) {
+        return Err(too_big(what, max as u64));
+    }
+    let mut body = Vec::new();
+    loop {
+        let next = await_with_cancel_and_deadline(resp.chunk(), cancel, deadline, what)
+            .await?
+            .map_err(|e| request_failure(what, e))?;
+        let Some(chunk) = next else {
+            break;
+        };
+        if body.len() + chunk.len() > max {
+            return Err(too_big(what, max as u64));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    if missing_is_security && body.iter().all(|b| b.is_ascii_whitespace()) {
+        return Err(update_err(
+            UpdateFailureKind::Security,
+            format!("{what}이(가) 비어 있어 서명을 검증할 수 없습니다"),
+        ));
+    }
+    Ok(body)
 }
 
 /// Stream `url` into a new file at `dest`: `Content-Length` and actual bytes both capped at `max`,
@@ -675,7 +735,7 @@ async fn download_to_file(
                 }
             }
         };
-        let Some(bytes) = next.map_err(|e| request_failure(what, &e))? else {
+        let Some(bytes) = next.map_err(|e| request_failure(what, e))? else {
             break;
         };
         received += bytes.len() as u64;
@@ -814,21 +874,45 @@ pub async fn fetch_latest_release() -> UpdateResult<ReleaseInfo> {
     fetch_latest_release_with(&ReleaseSourceConfig::production()).await
 }
 
+/// Verify that `release.tag` is valid and `release.version` matches `version_from_tag(&release.tag)`.
+fn trusted_release_version(release: &ReleaseInfo) -> UpdateResult<String> {
+    if !is_valid_release_tag(&release.tag) {
+        return Err(update_err(
+            UpdateFailureKind::Security,
+            format!("릴리스 태그 형식이 올바르지 않습니다: {}", release.tag),
+        ));
+    }
+    let expected = version_from_tag(&release.tag);
+    if release.version.trim() != expected {
+        return Err(update_err(
+            UpdateFailureKind::Security,
+            format!(
+                "릴리스 버전({})이 서명 태그({})와 일치하지 않아 거부했습니다",
+                release.version, release.tag
+            ),
+        ));
+    }
+    Ok(expected)
+}
+
 /// Compare a fetched release with the running install.
 pub fn evaluate_update(current_version: &str, release: &ReleaseInfo, target: &SelfUpdateTarget) -> UpdateInfo {
     let (asset, reason) = match (target, asset_kind_for_target(target)) {
         (SelfUpdateTarget::Unsupported(reason), _) => (None, Some(unsupported_reason_message(*reason).to_string())),
         (_, None) => (None, Some(UNIX_CLI_UNSUPPORTED_MESSAGE.to_string())),
-        (_, Some(kind)) => {
-            let name = release_asset_name(&release.version, kind);
-            // The API lists the release's files; the HTML fallback cannot, so it trusts the
-            // canonical name (a missing file then fails at download, before anything is replaced).
-            if release.via_fallback || release.assets.iter().any(|a| a.name == name) {
-                (Some(name), None)
-            } else {
-                (None, Some(format!("최신 릴리스 {}에 이 설치 형태용 파일({name})이 없습니다", release.tag)))
+        (_, Some(kind)) => match trusted_release_version(release) {
+            Err(err) => (None, Some(err.message)),
+            Ok(trusted_ver) => {
+                let name = release_asset_name(&trusted_ver, kind);
+                // The API lists the release's files; the HTML fallback cannot, so it trusts the
+                // canonical name (a missing file then fails at download, before anything is replaced).
+                if release.via_fallback || release.assets.iter().any(|a| a.name == name) {
+                    (Some(name), None)
+                } else {
+                    (None, Some(format!("최신 릴리스 {}에 이 설치 형태용 파일({name})이 없습니다", release.tag)))
+                }
             }
-        }
+        },
     };
     UpdateInfo {
         current: current_version.to_string(),
@@ -891,21 +975,35 @@ async fn stage_into(
     cancel: &AtomicBool,
 ) -> UpdateResult<StagedUpdate> {
     let allow = config.allow_loopback_for_test;
-    if !is_valid_release_tag(&release.tag) {
-        return Err(update_err(UpdateFailureKind::Security, format!("릴리스 태그 형식이 올바르지 않습니다: {}", release.tag)));
-    }
-    let asset_name = release_asset_name(&release.version, kind.clone());
+    let trusted_version = trusted_release_version(release)?;
+    let asset_name = release_asset_name(&trusted_version, kind.clone());
     let client = release_client(allow, None)?;
 
     // ① + ② The signed checksum list comes first; nothing else is requested unless it verifies.
-    let sums = download_small(&client, &release.asset_url(config, CHECKSUMS_NAME), MAX_CHECKSUM_BYTES, allow, CHECKSUMS_NAME)
-        .await?;
+    let sums = download_small(
+        &client,
+        &release.asset_url(config, CHECKSUMS_NAME),
+        SmallDownload {
+            max: MAX_CHECKSUM_BYTES,
+            allow_loopback: allow,
+            what: CHECKSUMS_NAME,
+            missing_is_security: false,
+            timeout: LOOKUP_TIMEOUT,
+        },
+        cancel,
+    )
+    .await?;
     let sig = download_small(
         &client,
         &release.asset_url(config, CHECKSUMS_SIG_NAME),
-        MAX_SIGNATURE_BYTES,
-        allow,
-        CHECKSUMS_SIG_NAME,
+        SmallDownload {
+            max: MAX_SIGNATURE_BYTES,
+            allow_loopback: allow,
+            what: CHECKSUMS_SIG_NAME,
+            missing_is_security: true,
+            timeout: LOOKUP_TIMEOUT,
+        },
+        cancel,
     )
     .await?;
     let security = |message: String| update_err(UpdateFailureKind::Security, message);
@@ -914,6 +1012,7 @@ async fn stage_into(
         .map_err(|e| security(format!("릴리스 서명 검증에 실패해 업데이트를 중단했습니다: {e:#}")))?;
     let sums_text = std::str::from_utf8(&sums).map_err(|_| security(format!("{CHECKSUMS_NAME}이(가) 텍스트가 아닙니다")))?;
     let expected = parse_sha256sums(sums_text)
+        .map_err(|e| security(format!("{CHECKSUMS_NAME} 해석 실패: {e:#}")))?
         .remove(&asset_name)
         .ok_or_else(|| security(format!("서명된 {CHECKSUMS_NAME}에 {asset_name}이(가) 없습니다")))?;
     check_cancel(cancel)?;
@@ -1154,12 +1253,21 @@ fn scan_zip(archive: &Path, mode: ZipScan<'_>, max_bytes: u64) -> UpdateResult<(
         return Err(unsafe_archive("…", "항목 수가 너무 많음"));
     }
     let mut total = 0u64;
+    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+    let mut symlink_paths: HashSet<PathBuf> = HashSet::new();
+    let mut all_paths: Vec<(String, PathBuf)> = Vec::new();
     for index in 0..zip.len() {
         let mut entry = zip.by_index(index).map_err(|e| zip_failure(&e))?;
         let name = entry.name().map_err(|e| zip_failure(&e))?.to_string();
         let rel = safe_entry_path(&name).map_err(|why| unsafe_archive(&name, why))?;
         if entry.encrypted() {
             return Err(unsafe_archive(&name, "암호화된 항목"));
+        }
+        if !rel.as_os_str().is_empty() && !seen_paths.insert(rel.clone()) {
+            return Err(unsafe_archive(&name, "중복 항목"));
+        }
+        if !rel.as_os_str().is_empty() {
+            all_paths.push((name.clone(), rel.clone()));
         }
         if entry.is_symlink() {
             let ZipScan::ValidateOnly = mode else {
@@ -1174,6 +1282,7 @@ fn scan_zip(archive: &Path, mode: ZipScan<'_>, max_bytes: u64) -> UpdateResult<(
                 return Err(unsafe_archive(&name, "링크 대상 형식 오류"));
             }
             check_link_target(&rel, &target).map_err(|why| unsafe_archive(&name, why))?;
+            symlink_paths.insert(rel);
             continue;
         }
         if entry.is_dir() {
@@ -1189,29 +1298,75 @@ fn scan_zip(archive: &Path, mode: ZipScan<'_>, max_bytes: u64) -> UpdateResult<(
             return Err(unsafe_archive(&name, "빈 경로"));
         }
         let declared = entry.size();
-        total = total.saturating_add(declared);
-        if total > max_bytes {
+        if total.saturating_add(declared) > max_bytes {
             return Err(unsafe_archive(&name, "압축 해제 크기 상한 초과"));
         }
-        let ZipScan::Extract(dest) = mode else { continue };
-        check_no_symlink_parents(dest, &rel).map_err(|why| unsafe_archive(&name, why))?;
-        let dst = dest.join(&rel);
-        if let Some(parent) = dst.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| io_failure("압축 해제 폴더를 만들지 못했습니다", &e))?;
+        match mode {
+            ZipScan::ValidateOnly => {
+                // Defend against deflate bombs even in validate-only mode: never trust the
+                // header's declared size alone; decode up to remaining + 1 bytes into a sink.
+                let remaining = max_bytes.saturating_sub(total);
+                let actual = std::io::copy(&mut (&mut entry).take(remaining.saturating_add(1)), &mut std::io::sink())
+                    .map_err(|e| {
+                        if e.kind() == std::io::ErrorKind::InvalidData {
+                            unsafe_archive(&name, &format!("압축 해제 데이터 이상: {e}"))
+                        } else {
+                            io_failure("업데이트 압축 파일(zip)을 검증하지 못했습니다", &e)
+                        }
+                    })?;
+                if actual > remaining {
+                    return Err(unsafe_archive(&name, "압축 해제 크기 상한 초과"));
+                }
+                if actual != declared {
+                    return Err(unsafe_archive(&name, "선언 크기와 실제 크기가 다름"));
+                }
+                total = total.saturating_add(actual);
+            }
+            ZipScan::Extract(dest) => {
+                check_no_symlink_parents(dest, &rel).map_err(|why| unsafe_archive(&name, why))?;
+                let dst = dest.join(&rel);
+                if let Some(parent) = dst.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| io_failure("압축 해제 폴더를 만들지 못했습니다", &e))?;
+                }
+                let mut out = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&dst)
+                    .map_err(|e| match e.kind() {
+                        std::io::ErrorKind::AlreadyExists => unsafe_archive(&name, "중복 항목"),
+                        _ => io_failure("업데이트 파일을 풀지 못했습니다", &e),
+                    })?;
+                // Never trust the declared size alone: copy at most one byte more and compare.
+                let remaining = max_bytes.saturating_sub(total);
+                let limit = declared.min(remaining);
+                let copied = std::io::copy(&mut (&mut entry).take(limit.saturating_add(1)), &mut out)
+                    .map_err(|e| {
+                        if e.kind() == std::io::ErrorKind::InvalidData {
+                            unsafe_archive(&name, &format!("압축 해제 데이터 이상: {e}"))
+                        } else {
+                            io_failure("업데이트 파일을 풀지 못했습니다", &e)
+                        }
+                    })?;
+                if copied > remaining {
+                    return Err(unsafe_archive(&name, "압축 해제 크기 상한 초과"));
+                }
+                if copied != declared {
+                    return Err(unsafe_archive(&name, "선언 크기와 실제 크기가 다름"));
+                }
+                total = total.saturating_add(copied);
+            }
         }
-        let mut out = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&dst)
-            .map_err(|e| match e.kind() {
-                std::io::ErrorKind::AlreadyExists => unsafe_archive(&name, "중복 항목"),
-                _ => io_failure("업데이트 파일을 풀지 못했습니다", &e),
-            })?;
-        // Never trust the declared size alone: copy at most one byte more and compare.
-        let copied = std::io::copy(&mut (&mut entry).take(declared + 1), &mut out)
-            .map_err(|e| io_failure("업데이트 파일을 풀지 못했습니다", &e))?;
-        if copied != declared {
-            return Err(unsafe_archive(&name, "선언 크기와 실제 크기가 다름"));
+    }
+    // Order-independent symlink traversal guard: refuse any archive where an entry's ancestor path
+    // collides with any symlink entry path (regardless of entry order inside the zip).
+    if !symlink_paths.is_empty() {
+        for (name, rel) in &all_paths {
+            for ancestor in rel.ancestors().skip(1) {
+                if !ancestor.as_os_str().is_empty() && symlink_paths.contains(ancestor) {
+                    return Err(unsafe_archive(name, "링크를 거치는 경로"));
+                }
+            }
         }
     }
     Ok(())
@@ -1628,7 +1783,7 @@ mod tests {
     }
 
     #[test]
-    fn production_config_embeds_the_release_keys_and_resolve_only_honours_loopback() {
+    fn production_config_embeds_the_release_keys_and_resolve_never_enables_loopback() {
         let prod = ReleaseSourceConfig::production();
         assert_eq!(prod.repo, "cineraria01/teamproxy");
         assert_eq!(prod.api_base, "https://api.github.com");
@@ -1640,18 +1795,12 @@ mod tests {
             decode_public_key(i, key).expect("embedded key is a valid Ed25519 point");
         }
 
-        assert_eq!(ReleaseSourceConfig::resolve_from(None).api_base, prod.api_base);
-        let local = ReleaseSourceConfig::resolve_from(Some(" http://127.0.0.1:4567/ "));
-        assert_eq!((local.api_base.as_str(), local.web_base.as_str()), ("http://127.0.0.1:4567", "http://127.0.0.1:4567"));
-        assert!(local.allow_loopback_for_test);
-        assert_eq!(local.public_keys, prod.public_keys, "the hook never swaps the keys");
-        assert!(ReleaseSourceConfig::resolve_from(Some("http://localhost:9")).allow_loopback_for_test);
-        assert!(ReleaseSourceConfig::resolve_from(Some("http://[::1]:9")).allow_loopback_for_test);
-        for ignored in ["https://evil.example.com", "http://10.0.0.1:80", "https://github.com", "file:///tmp/x", ""] {
-            let c = ReleaseSourceConfig::resolve_from(Some(ignored));
-            assert!(!c.allow_loopback_for_test, "{ignored}");
-            assert_eq!(c.api_base, "https://api.github.com", "{ignored}");
-        }
+        let resolved = ReleaseSourceConfig::resolve();
+        assert_eq!(resolved.repo, prod.repo);
+        assert_eq!(resolved.api_base, prod.api_base);
+        assert_eq!(resolved.web_base, prod.web_base);
+        assert_eq!(resolved.public_keys, prod.public_keys);
+        assert!(!resolved.allow_loopback_for_test);
     }
 
     // ── checksums ────────────────────────────────────────────────────────
@@ -1665,10 +1814,17 @@ mod tests {
             short = "a".repeat(63),
             nonhex = "g".repeat(64),
         );
-        let map = parse_sha256sums(&text);
+        let map = parse_sha256sums(&text).unwrap();
         assert_eq!(map.len(), 2, "{map:?}");
         assert_eq!(map["TeamProxy-2.0.20-linux-x64.tar.gz"], a);
         assert_eq!(map["TeamProxy-2.0.20-windows-x64.zip"], "b".repeat(64));
+
+        // Identical duplicate line is harmless; conflicting duplicate hash for the same file is rejected.
+        let same_dup = format!("{a}  dup.zip\n{a} *dup.zip\n");
+        assert_eq!(parse_sha256sums(&same_dup).unwrap()["dup.zip"], a);
+        let conflict = format!("{a}  dup.zip\n{b}  dup.zip\n");
+        let err = parse_sha256sums(&conflict).unwrap_err();
+        assert!(err.to_string().contains("중복"), "{err}");
     }
 
     #[test]
@@ -2015,6 +2171,77 @@ mod tests {
         }
     }
 
+    #[test]
+    fn zip_validate_only_blocks_symlink_overlap_duplicates_and_deflate_bombs() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // Chained symlink traversal: Symlink("a", ".") -> Symlink("a/b", "..") -> File("b/evil")
+        let chained = write_file(
+            tmp.path(),
+            "chained.zip",
+            &zip_bytes(&[
+                Item::Symlink("a", "."),
+                Item::Symlink("a/b", ".."),
+                Item::File("b/evil", b"pwn"),
+            ]),
+        );
+        let err = scan_zip(&chained, ZipScan::ValidateOnly, MAX_EXTRACTED_BYTES).unwrap_err();
+        assert_eq!(err.kind, UpdateFailureKind::Security, "{err}");
+        assert!(err.message.contains("링크를 거치는 경로"), "{err}");
+
+        // Order-independent: file comes BEFORE the symlink occupying its parent path.
+        let reversed = write_file(
+            tmp.path(),
+            "reversed.zip",
+            &zip_bytes(&[Item::File("a/child.txt", b"hi"), Item::Symlink("a", ".")]),
+        );
+        let err = scan_zip(&reversed, ZipScan::ValidateOnly, MAX_EXTRACTED_BYTES).unwrap_err();
+        assert_eq!(err.kind, UpdateFailureKind::Security, "{err}");
+        assert!(err.message.contains("링크를 거치는 경로"), "{err}");
+
+        // Duplicate normalized paths are refused in ValidateOnly as well as Extract.
+        let dup = write_file(
+            tmp.path(),
+            "dup.zip",
+            &zip_bytes(&[Item::File("dir/file.txt", b"one"), Item::File("dir/./file.txt", b"two")]),
+        );
+        let err = scan_zip(&dup, ZipScan::ValidateOnly, MAX_EXTRACTED_BYTES).unwrap_err();
+        assert_eq!(err.kind, UpdateFailureKind::Security, "{err}");
+        assert!(err.message.contains("중복"), "{err}");
+
+        // Deflate bomb: build a real Deflated entry of 4096 zero bytes, then forge the ZIP local
+        // and central-directory uncompressed_size headers down to 10 bytes. Header-only validation
+        // would accept it under a 512-byte cap; real decoding catches and rejects it immediately.
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        writer.start_file("bomb.bin", opts).unwrap();
+        writer.write_all(&vec![0u8; 4096]).unwrap();
+        let mut raw_zip = writer.finish().unwrap().into_inner();
+        let forged_size: [u8; 4] = 10u32.to_le_bytes();
+        // Patch Local File Header (PK\x03\x04, uncompressed_size at offset 22..26).
+        let lfh = raw_zip.windows(4).position(|w| w == b"PK\x03\x04").unwrap();
+        assert_eq!(u32::from_le_bytes(raw_zip[lfh + 22..lfh + 26].try_into().unwrap()), 4096);
+        raw_zip[lfh + 22..lfh + 26].copy_from_slice(&forged_size);
+        // Patch Central Directory Header (PK\x01\x02, uncompressed_size at offset 24..28).
+        let cdh = raw_zip.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+        assert_eq!(u32::from_le_bytes(raw_zip[cdh + 24..cdh + 28].try_into().unwrap()), 4096);
+        raw_zip[cdh + 24..cdh + 28].copy_from_slice(&forged_size);
+        let bomb = write_file(tmp.path(), "bomb.zip", &raw_zip);
+        let err = scan_zip(&bomb, ZipScan::ValidateOnly, 512).unwrap_err();
+        assert_eq!(err.kind, UpdateFailureKind::Security, "{err}");
+
+        // Cumulative extracted size across multiple deflated entries exceeding the cap is refused.
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        writer.start_file("part1.bin", opts).unwrap();
+        writer.write_all(&vec![b'A'; 300]).unwrap();
+        writer.start_file("part2.bin", opts).unwrap();
+        writer.write_all(&vec![b'B'; 300]).unwrap();
+        let multi = write_file(tmp.path(), "multi.zip", &writer.finish().unwrap().into_inner());
+        let err = scan_zip(&multi, ZipScan::ValidateOnly, 512).unwrap_err();
+        assert_eq!(err.kind, UpdateFailureKind::Security, "{err}");
+        assert!(err.message.contains("상한"), "{err}");
+    }
+
     // ── network (loopback only) ──────────────────────────────────────────
 
     #[tokio::test]
@@ -2025,7 +2252,20 @@ mod tests {
         })
         .await;
         let client = release_client(true, Some(LOOKUP_TIMEOUT)).unwrap();
-        let err = download_small(&client, &server.url("/redir"), 1024, true, "테스트").await.unwrap_err();
+        let err = download_small(
+            &client,
+            &server.url("/redir"),
+            SmallDownload {
+                max: 1024,
+                allow_loopback: true,
+                what: "테스트",
+                missing_is_security: false,
+                timeout: LOOKUP_TIMEOUT,
+            },
+            &no_cancel(),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(err.kind, UpdateFailureKind::Security, "{err}");
         assert!(err.message.contains("리다이렉트"), "{err}");
         assert_eq!(server.hits(), vec!["/redir".to_string()]);
@@ -2044,7 +2284,20 @@ mod tests {
         })
         .await;
         let client = release_client(true, Some(LOOKUP_TIMEOUT)).unwrap();
-        let err = download_small(&client, &server.url("/hop/0"), 1024, true, "테스트").await.unwrap_err();
+        let err = download_small(
+            &client,
+            &server.url("/hop/0"),
+            SmallDownload {
+                max: 1024,
+                allow_loopback: true,
+                what: "테스트",
+                missing_is_security: false,
+                timeout: LOOKUP_TIMEOUT,
+            },
+            &no_cancel(),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(err.kind, UpdateFailureKind::Security, "{err}");
         assert_eq!(server.hits().len(), MAX_RELEASE_REDIRECTS + 1);
     }
@@ -2074,8 +2327,171 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind, UpdateFailureKind::Security, "{err}");
         // Small bodies have their own cap too.
-        let err = download_small(&client, &server.url("/unsized"), 100, true, "테스트").await.unwrap_err();
+        let err = download_small(
+            &client,
+            &server.url("/unsized"),
+            SmallDownload {
+                max: 100,
+                allow_loopback: true,
+                what: "테스트",
+                missing_is_security: false,
+                timeout: LOOKUP_TIMEOUT,
+            },
+            &cancel,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(err.kind, UpdateFailureKind::Security, "{err}");
+    }
+
+    #[tokio::test]
+    async fn request_failure_strips_signed_download_url_query_params() {
+        // Connect to a closed loopback port with a signed-style query string.
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let url = format!("http://127.0.0.1:{port}/asset.zip?X-Amz-Signature=TOPSECRET999&X-Amz-Credential=LEAKME");
+        let client = release_client(true, Some(Duration::from_secs(5))).unwrap();
+        let err = download_small(
+            &client,
+            &url,
+            SmallDownload {
+                max: 1024,
+                allow_loopback: true,
+                what: "다운로드",
+                missing_is_security: false,
+                timeout: LOOKUP_TIMEOUT,
+            },
+            &no_cancel(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind, UpdateFailureKind::Network, "{err}");
+        assert!(!err.message.contains("TOPSECRET999"), "signed query leaked: {err}");
+        assert!(!err.message.contains("X-Amz-Signature"), "signed query key leaked: {err}");
+        assert!(!err.message.contains("LEAKME"), "credential query leaked: {err}");
+    }
+
+    #[tokio::test]
+    async fn stage_rejects_mismatched_release_version_and_tag() {
+        let kind = ReleaseAssetKind::LinuxMuslCliTarGz { arch: "x64".into() };
+        let mut release = api_release(&["TeamProxy-8.8.8-linux-x64-musl-cli.tar.gz"]);
+        release.tag = "v9.9.9".to_string();
+        release.version = "8.8.8".to_string();
+
+        let target = SelfUpdateTarget::LinuxStaticCli { bin_path: PathBuf::from("/opt/tp/teamproxy"), arch: "x64".into() };
+        let info = evaluate_update("2.0.20", &release, &target);
+        assert!(!info.supported && info.asset.is_none());
+        assert!(info.reason.as_deref().is_some_and(|r| r.contains("일치하지 않아")), "{:?}", info.reason);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = test_config("http://127.0.0.1:1");
+        let err = download_and_stage_release(&cfg, &release, kind, tmp.path(), &ignore_progress, no_cancel())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, UpdateFailureKind::Security, "{err}");
+        assert!(err.message.contains("일치하지 않아"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn download_small_classifies_missing_sig_as_security_and_honours_cancel_and_timeout() {
+        let kind = ReleaseAssetKind::LinuxMuslCliTarGz { arch: "x64".into() };
+        let rel = Arc::new(release_fixture(&kind, &[("teamproxy", b"x")]));
+        // 404 on SHA256SUMS.txt.sig -> Security (not Network) and archive is never requested.
+        let rel_404 = rel.clone();
+        let server_404 = mock_server(move |path, _| {
+            if path.ends_with(CHECKSUMS_NAME) {
+                http_ok(&rel_404.sums)
+            } else {
+                http_status(404)
+            }
+        })
+        .await;
+        let cfg = test_config(&server_404.base());
+        let release = ReleaseInfo {
+            tag: TAG.to_string(),
+            version: VERSION.to_string(),
+            assets: Vec::new(),
+            notes: String::new(),
+            via_fallback: true,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let err = download_and_stage_release(&cfg, &release, kind.clone(), tmp.path(), &ignore_progress, no_cancel())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, UpdateFailureKind::Security, "{err}");
+        assert!(!archive_requested(&server_404, &rel.asset));
+
+        // Empty .sig -> Security too.
+        let client = release_client(true, None).unwrap();
+        let server_empty = mock_server(|_, _| http_ok(b"   \n")).await;
+        let err = download_small(
+            &client,
+            &server_empty.url("/SHA256SUMS.txt.sig"),
+            SmallDownload {
+                max: MAX_SIGNATURE_BYTES,
+                allow_loopback: true,
+                what: CHECKSUMS_SIG_NAME,
+                missing_is_security: true,
+                timeout: LOOKUP_TIMEOUT,
+            },
+            &no_cancel(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind, UpdateFailureKind::Security, "{err}");
+
+        // Stalled server: cancel flag interrupts promptly, and whole timeout aborts when not cancelled.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stall_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                held.push(sock);
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        });
+        let stall_url = format!("http://127.0.0.1:{port}/stall");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            cancel_trigger.store(true, Ordering::SeqCst);
+        });
+        let err = download_small(
+            &client,
+            &stall_url,
+            SmallDownload {
+                max: 1024,
+                allow_loopback: true,
+                what: CHECKSUMS_NAME,
+                missing_is_security: false,
+                timeout: Duration::from_secs(5),
+            },
+            &cancel,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.message.contains("취소"), "{err}");
+
+        let err = download_small(
+            &client,
+            &stall_url,
+            SmallDownload {
+                max: 1024,
+                allow_loopback: true,
+                what: CHECKSUMS_NAME,
+                missing_is_security: false,
+                timeout: Duration::from_millis(120),
+            },
+            &no_cancel(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind, UpdateFailureKind::Network, "{err}");
+        assert!(err.message.contains("시간이 초과"), "{err}");
+        stall_task.abort();
     }
 
     #[tokio::test]

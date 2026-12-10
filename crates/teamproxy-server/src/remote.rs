@@ -436,6 +436,7 @@ pub fn build_teamproxy_status(
     version: &str,
     byok_summary: Value,
     host_metrics: Value,
+    server_active_requests: u64,
 ) -> Value {
     let now_ms = teamproxy_core::config::now_ms();
     let switch_threshold = snapshot
@@ -453,13 +454,13 @@ pub fn build_teamproxy_status(
         .and_then(|v| v.as_array())
         .unwrap_or(&empty_vec);
 
-    let mut active_requests: u64 = 0;
+    let mut account_inflight_sum: u64 = 0;
     let accounts: Vec<Value> = raw_accounts
         .iter()
         .enumerate()
         .map(|(idx, a)| {
             let inflight = a.get("inflight").and_then(|v| v.as_u64()).unwrap_or(0);
-            active_requests += inflight;
+            account_inflight_sum = account_inflight_sum.saturating_add(inflight);
             let q = a.get("quota").unwrap_or(&Value::Null);
             let name = a.get("name").and_then(|v| v.as_str());
             let fable = if pool == PoolKind::Anthropic {
@@ -538,6 +539,7 @@ pub fn build_teamproxy_status(
         })
         .collect();
 
+    let active_requests = account_inflight_sum.max(server_active_requests);
     json!({
         "pool": pool_key,
         "version": version,
@@ -1685,5 +1687,26 @@ mod tests {
         assert!(resp.starts_with("HTTP/1.1 502"), "{}", &resp[..resp.len().min(200)]);
         assert!(resp.contains("too large"), "{}", &resp[..resp.len().min(300)]);
         let _ = shut.send(true);
+    }
+
+    #[test]
+    fn teamproxy_status_active_requests_reflects_server_active_count_above_account_inflight() {
+        let zero_inflight = json!({
+            "accounts": [
+                { "name": "a", "inflight": 0, "enabled": true, "usable": true },
+                { "name": "b", "inflight": 0, "enabled": true, "usable": true },
+            ]
+        });
+        let status = build_teamproxy_status(&zero_inflight, PoolKind::Anthropic, "2.0.20", Value::Null, Value::Null, 3);
+        assert_eq!(status["requests"]["active"], 3);
+
+        let with_inflight = json!({
+            "accounts": [
+                { "name": "a", "inflight": 2, "enabled": true, "usable": true },
+                { "name": "b", "inflight": 1, "enabled": true, "usable": true },
+            ]
+        });
+        let status_max = build_teamproxy_status(&with_inflight, PoolKind::Anthropic, "2.0.20", Value::Null, Value::Null, 1);
+        assert_eq!(status_max["requests"]["active"], 3);
     }
 }

@@ -1250,8 +1250,35 @@ fn volume_is_read_only(path: &Path) -> bool {
     stat.f_flags & (libc::MNT_RDONLY as u32) != 0
 }
 
-/// `MacosAppBundle`: verify the staged `TeamProxy.app` (codesign + SuyaLabs team), copy it next
-/// to the running bundle and swap the two directory entries in one `renamex_np(RENAME_SWAP)`.
+pub(crate) fn set_update_exec_mode(file: &fs::File) -> std::io::Result<()> {
+    file.set_permissions(fs::Permissions::from_mode(0o755))
+}
+
+pub(crate) fn open_private_lock_file(path: &Path) -> std::io::Result<fs::File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)?;
+    let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    Ok(file)
+}
+
+#[cfg(test)]
+pub(crate) fn file_mode_bits(path: &Path) -> Option<u32> {
+    fs::metadata(path).ok().map(|m| m.permissions().mode() & 0o777)
+}
+
+#[cfg(test)]
+pub(crate) fn set_file_mode_bits(path: &Path, mode: u32) {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// `MacosAppBundle`: copy the staged `TeamProxy.app` onto the target volume, verify that staged
+/// copy right before swap (codesign + SuyaLabs designated requirement & team), and swap the two
+/// directory entries in one `renamex_np(RENAME_SWAP)`.
 /// `UnixCliBinary`: the shared Unix copy-then-`rename(2)` replace.
 pub(crate) fn apply_staged_self_update(
     target: &crate::SelfUpdateTarget,
@@ -1269,14 +1296,30 @@ fn swap_app_bundle(
     current: &Path,
     staged_app: &Path,
 ) -> std::result::Result<crate::AppliedSelfUpdate, crate::SelfUpdateError> {
+    swap_app_bundle_with(current, staged_app, verify_release_codesign)
+}
+
+/// Internal test seam behind [`swap_app_bundle`]: copies `staged_app` onto the same volume as
+/// `current`, runs `verify_bundle` on that on-volume stage copy right before `renamex_np`
+/// (closing the TOCTOU window), and cleans up the stage directory on every exit path.
+fn swap_app_bundle_with<F>(
+    current: &Path,
+    staged_app: &Path,
+    verify_bundle: F,
+) -> std::result::Result<crate::AppliedSelfUpdate, crate::SelfUpdateError>
+where
+    F: FnOnce(&Path) -> std::result::Result<(), crate::SelfUpdateError>,
+{
     use crate::{SelfUpdateError, UpdateFailureKind};
     if !staged_app.is_dir() {
         return Err(SelfUpdateError::new(
             UpdateFailureKind::Other,
-            format!("업데이트 파일에 TeamProxy.app이 없습니다 ({}). 기존 앱은 그대로입니다.", staged_app.display()),
+            format!(
+                "업데이트 파일에 TeamProxy.app이 없습니다 ({}). 기존 앱은 그대로입니다.",
+                staged_app.display()
+            ),
         ));
     }
-    verify_release_codesign(staged_app)?;
     // Same folder as the running bundle: renamex_np only swaps entries on one volume.
     let stage = crate::sibling_update_path(current, "stage");
     let copied = Command::new("/usr/bin/ditto")
@@ -1297,6 +1340,11 @@ fn swap_app_bundle(
         Err(err) => Some(crate::self_update_io_error("ditto 실행", &stage, &err)),
     };
     if let Some(err) = copy_error {
+        let _ = fs::remove_dir_all(&stage);
+        return Err(err);
+    }
+    // Verify the on-volume copy right before swap so the verified tree is the exact one swapped in.
+    if let Err(err) = verify_bundle(&stage) {
         let _ = fs::remove_dir_all(&stage);
         return Err(err);
     }
@@ -1325,8 +1373,18 @@ fn rename_swap(a: &Path, b: &Path) -> std::io::Result<()> {
     }
 }
 
-/// `codesign --verify --deep --strict` must pass and `codesign -dv --verbose=4` must name only
-/// SuyaLabs' team (`crate::verify_suyalabs_team_identifier`). Any failure is `Security`.
+/// Inline `codesign -R` requirement string (`=` prefix tells codesign to compile literal requirement
+/// text rather than treat the argument as a file path).
+fn codesign_designated_requirement() -> String {
+    format!(
+        "=anchor apple generic and certificate leaf[subject.OU] = \"{}\"",
+        crate::SELF_UPDATE_REQUIRED_TEAM
+    )
+}
+
+/// `codesign --verify --deep --strict -R <SuyaLabs requirement>` must pass and
+/// `codesign -dv --verbose=4` must name only SuyaLabs' team
+/// (`crate::verify_suyalabs_team_identifier`). Any failure is `Security`.
 fn verify_release_codesign(app: &Path) -> std::result::Result<(), crate::SelfUpdateError> {
     use crate::{SelfUpdateError, UpdateFailureKind};
     let run = |args: &[&str]| {
@@ -1339,7 +1397,8 @@ fn verify_release_codesign(app: &Path) -> std::result::Result<(), crate::SelfUpd
                 SelfUpdateError::new(UpdateFailureKind::Security, format!("codesign 실행 실패: {err}"))
             })
     };
-    let verify = run(&["--verify", "--deep", "--strict"])?;
+    let requirement = codesign_designated_requirement();
+    let verify = run(&["--verify", "--deep", "--strict", "-R", &requirement])?;
     if !verify.status.success() {
         return Err(SelfUpdateError::new(
             UpdateFailureKind::Security,
@@ -1415,6 +1474,63 @@ pub(crate) fn extract_macos_app_zip(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        apply_staged_self_update, check_self_update_writable, create_multicall_link,
+        create_private_dir_all, current_release_arch, file_is_private, resolve_binary_in_path,
+        resolve_binary_in_path_var, run_installer_script_with, standalone_cli_target,
+        InstallerRunOptions, InstallerRunResult, SelfUpdateError, SelfUpdateTarget, TempDirGuard,
+        UpdateFailureKind, INSTALLER_CUT_MARKER, INSTALLER_MAX_LINES, INSTALLER_MAX_LINE_BYTES,
+        INSTALLER_MAX_TOTAL_BYTES, INSTALLER_TAIL_LINES,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    fn fresh_dir(tag: &str) -> TempDirGuard {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "tp-macos-{tag}-{}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed),
+            crate::random_hex_suffix()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        TempDirGuard(dir)
+    }
+
+    fn listing(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn write_file(path: &Path, bytes: &[u8]) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+
+    fn mode(path: &Path) -> u32 {
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    fn write_fake_bundle(app_dir: &Path, version_tag: &str) {
+        write_file(
+            &app_dir.join("Contents").join("Info.plist"),
+            format!("<plist>{version_tag}</plist>").as_bytes(),
+        );
+        let gui = app_dir.join("Contents").join("MacOS").join("teamproxy-gui");
+        let cli = app_dir.join("Contents").join("MacOS").join("teamproxy");
+        write_file(&gui, format!("{version_tag}-gui").as_bytes());
+        write_file(&cli, format!("{version_tag}-cli").as_bytes());
+        fs::set_permissions(&gui, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
+        write_file(
+            &app_dir.join("Contents").join("Resources").join(format!("{version_tag}-marker.txt")),
+            version_tag.as_bytes(),
+        );
+    }
 
     #[test]
     fn single_instance_protection_survives_a_socket_path_failure() {
@@ -1463,5 +1579,584 @@ mod tests {
         );
         drop(_dup);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_private_dir_all_is_owner_only() {
+        let base = fresh_dir("private-dir");
+        let leaf = base.0.join("a").join("b");
+        create_private_dir_all(&leaf).unwrap();
+        assert_eq!(mode(&leaf), 0o700);
+        assert_eq!(mode(&base.0.join("a")), 0o700);
+        // An existing, looser folder is tightened.
+        fs::set_permissions(&leaf, fs::Permissions::from_mode(0o755)).unwrap();
+        create_private_dir_all(&leaf).unwrap();
+        assert_eq!(mode(&leaf), 0o700);
+    }
+
+    #[test]
+    fn file_is_private_reports_group_or_world_access() {
+        let dir = fresh_dir("file-private");
+        let f = dir.0.join("secret.json");
+        fs::write(&f, b"{}").unwrap();
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(file_is_private(&f), Some(true));
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(file_is_private(&f), Some(false));
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o640)).unwrap();
+        assert_eq!(file_is_private(&f), Some(false));
+        assert_eq!(file_is_private(&dir.0.join("missing.json")), None);
+    }
+
+    #[test]
+    fn multicall_link_never_deletes_target_or_creates_a_cycle() {
+        let dir = fresh_dir("link-unix");
+        let bin = dir.0.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let target = bin.join("teamproxy");
+        fs::write(&target, b"real-binary").unwrap();
+
+        // alias == target file name in the same dir: the binary is left untouched (not deleted/relinked).
+        assert_eq!(create_multicall_link(&target, &bin, "teamproxy").unwrap(), target);
+        assert!(!fs::symlink_metadata(&target).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read(&target).unwrap(), b"real-binary");
+
+        // Normal link, then an idempotent re-run.
+        let link = create_multicall_link(&target, &bin, "teamclaude").unwrap();
+        assert_eq!(fs::read_link(&link).unwrap(), target);
+        assert_eq!(create_multicall_link(&target, &bin, "teamclaude").unwrap(), link);
+
+        // Target given through the alias link itself (`teamclaude install` run via the link): no self-loop.
+        create_multicall_link(&link, &bin, "teamclaude").unwrap();
+        assert_eq!(fs::read_link(&link).unwrap(), target);
+        assert_eq!(fs::read(&link).unwrap(), b"real-binary");
+
+        // Target reached through another link that points at the alias: still resolves, no cycle.
+        let via = dir.0.join("via");
+        symlink(&link, &via).unwrap();
+        create_multicall_link(&via, &bin, "teamclaude").unwrap();
+        assert_eq!(fs::read(&via).unwrap(), b"real-binary");
+
+        // A stale link to some other file is replaced.
+        let other = dir.0.join("old-teamproxy");
+        fs::write(&other, b"old").unwrap();
+        fs::remove_file(&link).unwrap();
+        symlink(&other, &link).unwrap();
+        create_multicall_link(&target, &bin, "teamclaude").unwrap();
+        assert_eq!(fs::read_link(&link).unwrap(), target);
+    }
+
+    #[test]
+    fn resolve_binary_requires_execute_bit() {
+        let dir = fresh_dir("exec-bit");
+        let plain = dir.0.join("tool-plain");
+        let exe = dir.0.join("tool-exe");
+        fs::write(&plain, b"#!/bin/sh\n").unwrap();
+        fs::write(&exe, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&plain, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(resolve_binary_in_path(&plain.to_string_lossy()), None);
+        assert_eq!(resolve_binary_in_path(&exe.to_string_lossy()), Some(exe));
+    }
+
+    #[test]
+    fn resolve_binary_in_path_var_uses_the_given_path_only() {
+        let dir = fresh_dir("resolve-var");
+        let exe = dir.0.join("tp-fake-cli");
+        fs::write(&exe, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        let plain = dir.0.join("tp-not-exec");
+        fs::write(&plain, b"x").unwrap();
+        fs::set_permissions(&plain, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let path_var = std::env::join_paths([Path::new("/nonexistent-tp"), dir.0.as_path()]).unwrap();
+        assert_eq!(resolve_binary_in_path_var("tp-fake-cli", &path_var), Some(exe.clone()));
+        assert_eq!(resolve_binary_in_path_var("tp-not-exec", &path_var), None);
+        assert_eq!(resolve_binary_in_path_var("tp-fake-cli", std::ffi::OsStr::new("")), None);
+        // An explicit path ignores PATH entirely.
+        assert_eq!(
+            resolve_binary_in_path_var(exe.to_str().unwrap(), std::ffi::OsStr::new("")),
+            Some(exe)
+        );
+    }
+
+    // ── POSIX shell installer runs ──
+
+    fn installer_opts(parent: &Path, timeout: Duration) -> InstallerRunOptions {
+        InstallerRunOptions {
+            timeout,
+            temp_parent: parent.to_path_buf(),
+            extra_env: Vec::new(),
+        }
+    }
+
+    fn assert_no_scratch_left(parent: &Path) {
+        let left: Vec<_> = fs::read_dir(parent).unwrap().flatten().map(|e| e.path()).collect();
+        assert!(left.is_empty(), "scratch dir/script left behind: {left:?}");
+    }
+
+    fn gone_within(pid: u32, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        while Instant::now() < deadline {
+            if !is_process_alive(pid) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        !is_process_alive(pid)
+    }
+
+    fn run_collect(script: &str, o: &InstallerRunOptions) -> (InstallerRunResult, Vec<String>) {
+        let mut lines = Vec::new();
+        let res = run_installer_script_with(script, o, Arc::new(AtomicBool::new(false)), |l| {
+            lines.push(l.to_string())
+        })
+        .unwrap();
+        (res, lines)
+    }
+
+    fn run_until_stopped(
+        script: &str,
+        timeout: Duration,
+        cancel_on_start: bool,
+    ) -> (InstallerRunResult, u32, Duration) {
+        let parent = fresh_dir("inst-stop");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancel);
+        let mut pid = None;
+        let started = Instant::now();
+        let res = run_installer_script_with(script, &installer_opts(&parent.0, timeout), cancel, |l| {
+            if pid.is_none() {
+                pid = l.trim().parse::<u32>().ok();
+            }
+            if l == "started" && cancel_on_start {
+                flag.store(true, Ordering::SeqCst);
+            }
+        })
+        .unwrap();
+        let elapsed = started.elapsed();
+        assert_no_scratch_left(&parent.0);
+        (res, pid.expect("grandchild pid printed"), elapsed)
+    }
+
+    #[test]
+    fn installer_success_forwards_lines_and_cleans_up() {
+        let parent = fresh_dir("inst-ok");
+        let (res, lines) = run_collect("echo one\necho two\n", &installer_opts(&parent.0, Duration::from_secs(30)));
+        assert_eq!(lines, vec!["one", "two"]);
+        assert_eq!(
+            res,
+            InstallerRunResult {
+                exit_code: Some(0),
+                success: true,
+                timed_out: false,
+                cancelled: false,
+                lines_emitted: 2,
+                truncated: false,
+            }
+        );
+        assert_no_scratch_left(&parent.0);
+    }
+
+    #[test]
+    fn installer_nonzero_exit_collects_stdout_and_stderr() {
+        let parent = fresh_dir("inst-exit3");
+        let (res, lines) = run_collect(
+            "echo out-line\necho err-line >&2\nexit 3\n",
+            &installer_opts(&parent.0, Duration::from_secs(30)),
+        );
+        assert_eq!(res.exit_code, Some(3));
+        assert!(!res.success && !res.cancelled && !res.timed_out);
+        assert!(lines.contains(&"out-line".to_string()), "{lines:?}");
+        assert!(lines.contains(&"err-line".to_string()), "{lines:?}");
+        assert_no_scratch_left(&parent.0);
+    }
+
+    #[test]
+    fn installer_child_sees_scrubbed_env_private_script_and_user_bin_on_path() {
+        let parent = fresh_dir("inst-env");
+        let home = fresh_dir("inst-env-home");
+        let mut o = installer_opts(&parent.0, Duration::from_secs(30));
+        o.extra_env = vec![
+            ("HOME".into(), home.0.clone().into_os_string()),
+            ("TEAMCLAUDE_PROBE".into(), "leak".into()),
+            ("TP_EXTRA".into(), "present".into()),
+        ];
+        let script = r#"echo "$0"
+echo "probe=${TEAMCLAUDE_PROBE-unset}"
+echo "pool-vars=$(env | grep -c '^TEAMCLAUDE_')"
+echo "extra=$TP_EXTRA nocolor=$NO_COLOR term=$TERM"
+echo "path1=${PATH%%:*}"
+read -r line || echo "stdin=eof"
+"#;
+        let modes = Mutex::new(None);
+        let mut lines = Vec::new();
+        let res = run_installer_script_with(script, &o, Arc::new(AtomicBool::new(false)), |l| {
+            if lines.is_empty() {
+                let script = PathBuf::from(l);
+                let file = mode(&script);
+                let dir = mode(script.parent().unwrap());
+                assert!(script.starts_with(&parent.0));
+                *modes.lock().unwrap() = Some((file, dir));
+            }
+            lines.push(l.to_string());
+        })
+        .unwrap();
+        assert!(res.success, "{res:?} {lines:?}");
+        assert_eq!(*modes.lock().unwrap(), Some((0o700, 0o700)));
+        assert_eq!(lines[1], "probe=unset");
+        assert_eq!(lines[2], "pool-vars=0");
+        assert_eq!(lines[3], "extra=present nocolor=1 term=dumb");
+        assert_eq!(lines[4], format!("path1={}", home.0.join(".local").join("bin").display()));
+        assert_eq!(lines[5], "stdin=eof");
+        assert_no_scratch_left(&parent.0);
+    }
+
+    #[test]
+    fn installer_runs_in_its_own_session_without_a_terminal() {
+        extern "C" {
+            fn getsid(pid: i32) -> i32;
+        }
+        let parent = fresh_dir("inst-session");
+        let script = "echo \"$$\"\nif ( : </dev/tty ) 2>/dev/null; then echo tty=yes; else echo tty=no; fi\n";
+        let mut lines = Vec::new();
+        let mut session = None;
+        let res = run_installer_script_with(
+            script,
+            &installer_opts(&parent.0, Duration::from_secs(30)),
+            Arc::new(AtomicBool::new(false)),
+            |l| {
+                if lines.is_empty() {
+                    let pid: i32 = l.parse().unwrap();
+                    // SAFETY: getsid(2) only takes and returns integers.
+                    session = Some((pid, unsafe { getsid(pid) }));
+                }
+                lines.push(l.to_string());
+            },
+        )
+        .unwrap();
+        assert!(res.success, "{res:?} {lines:?}");
+        let (pid, sid) = session.expect("interpreter pid printed");
+        assert_eq!(sid, pid, "the interpreter must lead a new session");
+        assert_eq!(lines[1], "tty=no");
+        assert_no_scratch_left(&parent.0);
+    }
+
+    #[test]
+    fn installer_long_line_is_cut_not_split() {
+        let parent = fresh_dir("inst-long");
+        let script = "printf '%9000s\\n' '' | tr ' ' b\nprintf '가%.0s' $(seq 1 3000)\necho\necho after\n";
+        let (res, lines) = run_collect(script, &installer_opts(&parent.0, Duration::from_secs(30)));
+        assert!(res.success, "{res:?}");
+        assert_eq!(lines.len(), 3, "a long line stays one line");
+        for line in &lines[..2] {
+            assert!(line.len() <= INSTALLER_MAX_LINE_BYTES, "{}", line.len());
+            assert!(line.ends_with(INSTALLER_CUT_MARKER));
+            assert!(!line.contains('\u{FFFD}'));
+        }
+        assert!(lines[0].starts_with("bbbb"));
+        assert!(lines[1].starts_with("가가"));
+        assert_eq!(lines[2], "after");
+        assert!(!res.truncated);
+        assert_no_scratch_left(&parent.0);
+    }
+
+    #[test]
+    fn installer_total_line_cap_truncates_but_drains() {
+        let parent = fresh_dir("inst-lines");
+        let total = INSTALLER_MAX_LINES + 100;
+        let script = format!(
+            "i=0\nwhile [ $i -lt {total} ]; do echo \"l$i\"; i=$((i+1)); done\necho 'fatal: reason'\n"
+        );
+        let (res, lines) = run_collect(&script, &installer_opts(&parent.0, Duration::from_secs(60)));
+        assert!(res.success && res.truncated, "{res:?}");
+        let dropped = total + 1 - INSTALLER_MAX_LINES;
+        let omitted = dropped - INSTALLER_TAIL_LINES;
+        assert_eq!(res.lines_emitted, INSTALLER_MAX_LINES + 1 + INSTALLER_TAIL_LINES);
+        assert_eq!(lines.len(), res.lines_emitted);
+        assert_eq!(lines[INSTALLER_MAX_LINES - 1], format!("l{}", INSTALLER_MAX_LINES - 1));
+        assert_eq!(lines[INSTALLER_MAX_LINES], format!("… 설치 로그 {omitted}줄 생략 …"));
+        assert_eq!(lines[INSTALLER_MAX_LINES + 1], format!("l{}", total - INSTALLER_TAIL_LINES + 1));
+        assert_eq!(lines.last().unwrap(), "fatal: reason", "the failure reason survives the cap");
+        assert_no_scratch_left(&parent.0);
+    }
+
+    #[test]
+    fn installer_total_byte_cap_truncates() {
+        let parent = fresh_dir("inst-bytes");
+        let script = "line=$(printf '%4000s' '' | tr ' ' a)\ni=0\nwhile [ $i -lt 300 ]; do echo \"$line\"; i=$((i+1)); done\n";
+        let (res, lines) = run_collect(script, &installer_opts(&parent.0, Duration::from_secs(60)));
+        assert!(res.success && res.truncated, "{res:?}");
+        let live = INSTALLER_MAX_TOTAL_BYTES / 4000;
+        assert_eq!(res.lines_emitted, live + 1 + INSTALLER_TAIL_LINES);
+        assert!(lines[..live].iter().map(String::len).sum::<usize>() <= INSTALLER_MAX_TOTAL_BYTES);
+        assert_eq!(lines[live], format!("… 설치 로그 {}줄 생략 …", 300 - live - INSTALLER_TAIL_LINES));
+        assert_no_scratch_left(&parent.0);
+    }
+
+    #[test]
+    fn installer_cancel_kills_the_whole_tree() {
+        let script = "sleep 300 &\necho \"$!\"\necho started\nwait\n";
+        let (res, pid, elapsed) = run_until_stopped(script, Duration::from_secs(120), true);
+        assert!(res.cancelled && !res.timed_out && !res.success, "{res:?}");
+        assert_eq!(res.exit_code, None);
+        assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
+        assert!(gone_within(pid, Duration::from_secs(5)), "grandchild {pid} orphaned");
+    }
+
+    #[test]
+    fn installer_timeout_kills_the_whole_tree() {
+        let script = "sleep 300 &\necho \"$!\"\necho started\nwait\n";
+        let (res, pid, elapsed) = run_until_stopped(script, Duration::from_millis(1500), false);
+        assert!(res.timed_out && !res.cancelled && !res.success, "{res:?}");
+        assert_eq!(res.exit_code, None);
+        assert!(elapsed >= Duration::from_millis(1500));
+        assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
+        assert!(gone_within(pid, Duration::from_secs(5)), "grandchild {pid} orphaned");
+    }
+
+    #[test]
+    fn installer_cancel_escalates_to_sigkill_for_a_term_ignoring_child() {
+        let script = "( trap '' TERM; sleep 300 ) &\necho \"$!\"\necho started\nwait\n";
+        let (res, pid, elapsed) = run_until_stopped(script, Duration::from_secs(120), true);
+        assert!(res.cancelled, "{res:?}");
+        assert!(elapsed < Duration::from_secs(15), "{elapsed:?}");
+        assert!(gone_within(pid, Duration::from_secs(5)), "TERM-ignoring {pid} orphaned");
+    }
+
+    #[test]
+    fn installer_background_leftover_is_swept_after_a_normal_exit() {
+        let parent = fresh_dir("inst-leftover");
+        let started = Instant::now();
+        let (res, lines) = run_collect(
+            "sleep 300 &\necho \"$!\"\necho done\n",
+            &installer_opts(&parent.0, Duration::from_secs(120)),
+        );
+        assert!(res.success, "{res:?}");
+        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+        let pid: u32 = lines[0].parse().unwrap();
+        assert!(gone_within(pid, Duration::from_secs(5)), "background {pid} orphaned");
+        assert_no_scratch_left(&parent.0);
+    }
+
+    #[test]
+    fn installer_on_line_panic_still_kills_the_tree_and_removes_scratch() {
+        let parent = fresh_dir("inst-panic");
+        let pid = Arc::new(Mutex::new(None));
+        let seen = Arc::clone(&pid);
+        let o = installer_opts(&parent.0, Duration::from_secs(120));
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_installer_script_with(
+                "sleep 300 &\necho \"$!\"\nwait\n",
+                &o,
+                Arc::new(AtomicBool::new(false)),
+                |l| {
+                    *seen.lock().unwrap() = l.parse::<u32>().ok();
+                    panic!("on_line failed");
+                },
+            )
+        }));
+        assert!(outcome.is_err());
+        let pid = pid.lock().unwrap().expect("grandchild pid printed");
+        assert!(gone_within(pid, Duration::from_secs(5)), "grandchild {pid} orphaned");
+        assert_no_scratch_left(&parent.0);
+    }
+
+    // ── Unix & macOS self-update ──
+
+    #[test]
+    fn unix_cli_replace_swaps_bytes_sets_0755_and_leaves_no_temp() {
+        let install = fresh_dir("unix-ok");
+        let staged = fresh_dir("unix-ok-staged");
+        let bin = install.0.join("teamproxy");
+        write_file(&bin, b"old binary v2.0.19");
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+        let held = fs::File::open(&bin).unwrap();
+        write_file(&staged.0.join("teamproxy"), b"new binary v2.0.20");
+        let target = standalone_cli_target(&bin, current_release_arch());
+        check_self_update_writable(&target).unwrap();
+        let applied = apply_staged_self_update(&target, &staged.0).unwrap();
+        assert_eq!(applied.replaced, vec![bin.clone()]);
+        assert_eq!(fs::read(&bin).unwrap(), b"new binary v2.0.20");
+        assert_eq!(mode(&bin), 0o755);
+        assert_eq!(listing(&install.0), vec!["teamproxy".to_string()], "no temp or backup left");
+        let mut old = String::new();
+        std::io::Read::read_to_string(&mut &held, &mut old).unwrap();
+        assert_eq!(old, "old binary v2.0.19");
+        assert!(staged.0.join("teamproxy").is_file());
+    }
+
+    #[test]
+    fn unix_desktop_replace_swaps_both_binaries() {
+        let install = fresh_dir("unix-desktop");
+        let staged = fresh_dir("unix-desktop-staged");
+        write_file(&install.0.join("teamproxy"), b"old cli");
+        write_file(&install.0.join("teamproxy-gui"), b"old gui");
+        write_file(&install.0.join("README.txt"), b"readme");
+        write_file(&staged.0.join("teamproxy"), b"new cli");
+        write_file(&staged.0.join("teamproxy-gui"), b"new gui");
+        let target = SelfUpdateTarget::LinuxDesktop { install_dir: install.0.clone(), arch: "x64".into() };
+        let applied = apply_staged_self_update(&target, &staged.0).unwrap();
+        assert_eq!(applied.replaced, vec![install.0.join("teamproxy"), install.0.join("teamproxy-gui")]);
+        assert_eq!(fs::read(install.0.join("teamproxy")).unwrap(), b"new cli");
+        assert_eq!(fs::read(install.0.join("teamproxy-gui")).unwrap(), b"new gui");
+        assert_eq!(mode(&install.0.join("teamproxy-gui")), 0o755);
+        assert_eq!(listing(&install.0), vec!["README.txt", "teamproxy", "teamproxy-gui"]);
+    }
+
+    #[test]
+    fn unix_replace_with_a_missing_staged_file_touches_nothing() {
+        let install = fresh_dir("unix-missing");
+        let staged = fresh_dir("unix-missing-staged");
+        write_file(&install.0.join("teamproxy"), b"old cli");
+        write_file(&install.0.join("teamproxy-gui"), b"old gui");
+        write_file(&staged.0.join("teamproxy"), b"new cli");
+        let target = SelfUpdateTarget::LinuxDesktop { install_dir: install.0.clone(), arch: "x64".into() };
+        let err = apply_staged_self_update(&target, &staged.0).unwrap_err();
+        assert_eq!(err.kind, UpdateFailureKind::Other);
+        assert!(err.message.contains("teamproxy-gui"), "{}", err.message);
+        assert_eq!(fs::read(install.0.join("teamproxy")).unwrap(), b"old cli");
+        assert_eq!(fs::read(install.0.join("teamproxy-gui")).unwrap(), b"old gui");
+        assert_eq!(listing(&install.0), vec!["teamproxy", "teamproxy-gui"]);
+        let cli_target = standalone_cli_target(&install.0.join("teamproxy"), current_release_arch());
+        let dir_staged = fresh_dir("unix-missing-dir");
+        fs::create_dir_all(dir_staged.0.join("teamproxy")).unwrap();
+        assert_eq!(apply_staged_self_update(&cli_target, &dir_staged.0).unwrap_err().kind, UpdateFailureKind::Other);
+        assert_eq!(fs::read(install.0.join("teamproxy")).unwrap(), b"old cli");
+    }
+
+    #[test]
+    fn swap_app_bundle_replaces_bundle_atomically_and_cleans_up_stage() {
+        let install = fresh_dir("bundle-swap-ok");
+        let staged = fresh_dir("bundle-swap-staged");
+        let app_bundle = install.0.join(crate::MACOS_APP_NAME);
+        let staged_bundle = staged.0.join(crate::MACOS_APP_NAME);
+        write_fake_bundle(&app_bundle, "v1");
+        write_fake_bundle(&staged_bundle, "v2");
+
+        let mut verified_path = None;
+        let applied = swap_app_bundle_with(&app_bundle, &staged_bundle, |stage| {
+            // Verification must run on the on-volume stage copy, closing the TOCTOU window.
+            assert_ne!(stage, staged_bundle.as_path());
+            assert_eq!(stage.parent(), app_bundle.parent());
+            assert_eq!(
+                fs::read(stage.join("Contents").join("MacOS").join("teamproxy-gui")).unwrap(),
+                b"v2-gui"
+            );
+            verified_path = Some(stage.to_path_buf());
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(applied.replaced, vec![app_bundle.clone()]);
+        assert!(verified_path.is_some());
+        assert_eq!(
+            fs::read(app_bundle.join("Contents").join("MacOS").join("teamproxy-gui")).unwrap(),
+            b"v2-gui"
+        );
+        assert_eq!(
+            fs::read(app_bundle.join("Contents").join("MacOS").join("teamproxy")).unwrap(),
+            b"v2-cli"
+        );
+        assert!(app_bundle.join("Contents").join("Resources").join("v2-marker.txt").is_file());
+        assert!(!app_bundle.join("Contents").join("Resources").join("v1-marker.txt").exists());
+        assert_eq!(
+            listing(&install.0),
+            vec![crate::MACOS_APP_NAME.to_string()],
+            "no stage or previous bundle leftovers"
+        );
+    }
+
+    #[test]
+    fn swap_app_bundle_preserves_original_and_cleans_stage_on_verification_or_swap_failure() {
+        let install = fresh_dir("bundle-swap-fail");
+        let staged = fresh_dir("bundle-swap-fail-staged");
+        let app_bundle = install.0.join(crate::MACOS_APP_NAME);
+        let staged_bundle = staged.0.join(crate::MACOS_APP_NAME);
+        write_fake_bundle(&app_bundle, "v1");
+        write_fake_bundle(&staged_bundle, "v2");
+
+        // 1. Injected codesign verification failure: original v1 stays intact, stage is removed.
+        let err = swap_app_bundle_with(&app_bundle, &staged_bundle, |_| {
+            Err(SelfUpdateError::new(UpdateFailureKind::Security, "모의 codesign 검증 실패"))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind, UpdateFailureKind::Security);
+        assert_eq!(
+            fs::read(app_bundle.join("Contents").join("MacOS").join("teamproxy-gui")).unwrap(),
+            b"v1-gui"
+        );
+        assert!(app_bundle.join("Contents").join("Resources").join("v1-marker.txt").is_file());
+        assert!(!app_bundle.join("Contents").join("Resources").join("v2-marker.txt").exists());
+        assert_eq!(
+            listing(&install.0),
+            vec![crate::MACOS_APP_NAME.to_string()],
+            "stage copy must be removed when verification fails"
+        );
+
+        // 2. Swap target does not exist (`renamex_np(RENAME_SWAP)` fails): stage is removed.
+        let missing_dir = fresh_dir("bundle-swap-missing");
+        let missing_app = missing_dir.0.join(crate::MACOS_APP_NAME);
+        let err = swap_app_bundle_with(&missing_app, &staged_bundle, |_| Ok(())).unwrap_err();
+        assert_eq!(err.kind, UpdateFailureKind::Other);
+        assert!(listing(&missing_dir.0).is_empty(), "stage copy must be removed when renamex_np fails");
+
+        // 3. Staged bundle missing: original v1 untouched, no stage created.
+        let err = swap_app_bundle_with(&app_bundle, &staged.0.join("absent.app"), |_| Ok(())).unwrap_err();
+        assert_eq!(err.kind, UpdateFailureKind::Other);
+        assert_eq!(
+            fs::read(app_bundle.join("Contents").join("MacOS").join("teamproxy-gui")).unwrap(),
+            b"v1-gui"
+        );
+        assert_eq!(listing(&install.0), vec![crate::MACOS_APP_NAME.to_string()]);
+    }
+
+    #[test]
+    fn extract_macos_app_zip_unpacks_bundle_intact() {
+        let src = fresh_dir("app-zip-src");
+        let out = fresh_dir("app-zip-out");
+        let src_app = src.0.join(crate::MACOS_APP_NAME);
+        write_fake_bundle(&src_app, "v2");
+        let link = src_app.join("Contents").join("Resources").join("info-link");
+        symlink("../Info.plist", &link).unwrap();
+
+        let zip_path = src.0.join("TeamProxy-test.app.zip");
+        let status = Command::new("/usr/bin/ditto")
+            .args(["-c", "-k", "--keepParent"])
+            .arg(&src_app)
+            .arg(&zip_path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "ditto -c -k failed");
+
+        crate::extract_macos_app_zip(&zip_path, &out.0).unwrap();
+        let unpacked = out.0.join(crate::MACOS_APP_NAME);
+        assert_eq!(
+            fs::read(unpacked.join("Contents").join("MacOS").join("teamproxy-gui")).unwrap(),
+            b"v2-gui"
+        );
+        assert_eq!(
+            fs::read(unpacked.join("Contents").join("Info.plist")).unwrap(),
+            b"<plist>v2</plist>"
+        );
+        let unpacked_link = unpacked.join("Contents").join("Resources").join("info-link");
+        assert!(fs::symlink_metadata(&unpacked_link).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_link(&unpacked_link).unwrap(), PathBuf::from("../Info.plist"));
+    }
+
+    #[test]
+    fn verify_release_codesign_requirement_syntax_compiles_on_macos() {
+        let req = codesign_designated_requirement();
+        assert!(req.starts_with("=anchor apple generic"));
+        assert!(req.contains(crate::SELF_UPDATE_REQUIRED_TEAM));
+        // `/usr/bin/true` is Apple-signed (not SuyaLabs), so `-R` must reject it as a requirement
+        // mismatch rather than a syntax/file-not-found error.
+        let err = verify_release_codesign(Path::new("/usr/bin/true")).unwrap_err();
+        assert_eq!(err.kind, UpdateFailureKind::Security);
+        assert!(
+            !err.message.contains("invalid requirement specification"),
+            "codesign -R requirement syntax must be valid: {}",
+            err.message
+        );
     }
 }

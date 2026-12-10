@@ -723,7 +723,7 @@ struct LockRecord {
     nonce: String,
 }
 
-pub(crate) struct ConfigLockGuard {
+pub struct ConfigLockGuard {
     lock_path: PathBuf,
     nonce: String,
 }
@@ -846,7 +846,7 @@ fn lock_mtime_age(lock_path: &Path) -> Option<Duration> {
     fs::metadata(lock_path).ok()?.modified().ok()?.elapsed().ok()
 }
 
-pub(crate) fn acquire_config_lock(config_path: &Path, timeout: Duration) -> Result<ConfigLockGuard> {
+pub fn acquire_config_lock(config_path: &Path, timeout: Duration) -> Result<ConfigLockGuard> {
     acquire_config_lock_with_grace(config_path, timeout, ABANDONED_LOCK_GRACE)
 }
 
