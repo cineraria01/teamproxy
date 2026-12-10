@@ -2922,19 +2922,7 @@ struct GrokMock {
     invalid_grants: Arc<AtomicUsize>,
 }
 
-/// Lifetime of a token the mock issues. 60 s sits inside the proxy's 5-minute proactive-refresh
-/// window, so every later request refreshes again — the restart/rotation tests rely on that.
-const GROK_MOCK_TOKEN_SECS: u64 = 60;
-
 async fn spawn_grok_mock(token_failure: Option<StatusCode>, on_rotate: Option<RotateHook>) -> GrokMock {
-    spawn_grok_mock_with(token_failure, on_rotate, GROK_MOCK_TOKEN_SECS).await
-}
-
-async fn spawn_grok_mock_with(
-    token_failure: Option<StatusCode>,
-    on_rotate: Option<RotateHook>,
-    token_secs: u64,
-) -> GrokMock {
     let generation = Arc::new(AtomicUsize::new(1));
     let token_calls = Arc::new(AtomicUsize::new(0));
     let invalid_grants = Arc::new(AtomicUsize::new(0));
@@ -2973,7 +2961,7 @@ async fn spawn_grok_mock_with(
                 json!({
                     "access_token": format!("at-{next}"),
                     "refresh_token": format!("rt-{next}"),
-                    "expires_in": token_secs,
+                    "expires_in": 60,
                     "token_type": "Bearer",
                 }),
             );
@@ -4883,10 +4871,7 @@ async fn concurrent_401s_on_one_account_rotate_its_oauth_token_once() {
     // The first refresh holds the token endpoint long enough for every other request's 401 to
     // queue on the same account's refresh lock.
     let hook: RotateHook = Arc::new(|_| std::thread::sleep(Duration::from_millis(300)));
-    // An hour-long token: a request that only reaches its pre-send freshness check after the
-    // rotation (a loaded machine) must find the new token fresh, not proactively refresh it
-    // again — this test counts the rotations the 401s cause, nothing else.
-    let mock = spawn_grok_mock_with(None, Some(hook), 3600).await;
+    let mock = spawn_grok_mock(None, Some(hook)).await;
     let tmp = tempfile::tempdir().unwrap();
     let (mut cfg, _cfg_path) = grok_persist_config(mock.port, &tmp, now_ms() + 60 * 60 * 1000);
     // A credential the upstream already refuses (generation 1 expects `at-1`).
