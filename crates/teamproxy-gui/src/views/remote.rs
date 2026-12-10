@@ -7,9 +7,25 @@ use iced::widget::{button, column, container, row, rule, space, text, text_input
 use iced::{Alignment, Element, Length};
 use teamproxy_core::config::PoolKind;
 
-/// Shown while `allowLogins` is empty: the server then refuses every remote request (403).
+/// Shown while sharing is on and `allowLogins` is empty: the server then refuses every remote
+/// request (403).
 pub const ALLOW_LOGINS_EMPTY_TEXT: &str =
     "허용 Tailscale 로그인: 미설정 (모든 원격 요청이 403 차단됨 — 허용 로그인을 추가하세요)";
+
+/// Shown while sharing is off and `allowLogins` is empty: nothing is served remotely, so there is
+/// nothing being blocked; turning sharing on registers this machine's login.
+pub const ALLOW_LOGINS_EMPTY_OFF_TEXT: &str =
+    "허용 Tailscale 로그인: 미설정 (공유를 켜면 이 컴퓨터의 Tailscale 로그인이 자동 등록됩니다)";
+
+/// The allow-list header text and whether it is a warning: the 403 warning only applies while
+/// sharing is on (`enabled`) with an empty list.
+fn allow_logins_header(enabled: bool, count: usize) -> (String, bool) {
+    match (count, enabled) {
+        (0, true) => (ALLOW_LOGINS_EMPTY_TEXT.to_string(), true),
+        (0, false) => (ALLOW_LOGINS_EMPTY_OFF_TEXT.to_string(), false),
+        (n, _) => (format!("허용 Tailscale 로그인 ({n}개)"), false),
+    }
+}
 
 pub fn view(state: &AppState) -> Element<'_, Message> {
     let mode = state.theme_mode;
@@ -47,22 +63,17 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
     } else {
         mask_secret(&rem.token)
     };
-    // The server answers only the Tailscale logins listed here; an empty list blocks everyone.
-    let logins_header: Element<'_, Message> = if rem.allow_logins.is_empty() {
-        container(
-            text(ALLOW_LOGINS_EMPTY_TEXT)
-                .size(12)
-                .color(p.warning),
-        )
-        .width(Length::Fill)
-        .padding([8, 12])
-        .style(theme::alert_box_style(p.warning_soft, p.warning))
-        .into()
-    } else {
-        text(format!("허용 Tailscale 로그인 ({}개)", rem.allow_logins.len()))
-            .size(12)
-            .color(p.text_muted)
+    // The server answers only the Tailscale logins listed here; an empty list blocks everyone
+    // while sharing is on.
+    let (header_text, header_warn) = allow_logins_header(rem.enabled, rem.allow_logins.len());
+    let logins_header: Element<'_, Message> = if header_warn {
+        container(text(header_text).size(12).color(p.warning))
+            .width(Length::Fill)
+            .padding([8, 12])
+            .style(theme::alert_box_style(p.warning_soft, p.warning))
             .into()
+    } else {
+        text(header_text).size(12).color(p.text_muted).into()
     };
     let mut logins_col = column![logins_header].spacing(6);
     for login in &rem.allow_logins {
@@ -263,5 +274,19 @@ mod tests {
         assert!(ALLOW_LOGINS_EMPTY_TEXT.contains("미설정"));
         assert!(ALLOW_LOGINS_EMPTY_TEXT.contains("403"));
         assert!(!ALLOW_LOGINS_EMPTY_TEXT.contains("제한 없음"));
+    }
+
+    #[test]
+    fn the_403_warning_shows_only_while_sharing_is_on() {
+        // On + empty: every remote request is refused — a warning.
+        assert_eq!(allow_logins_header(true, 0), (ALLOW_LOGINS_EMPTY_TEXT.to_string(), true));
+        // Off + empty: nothing is served, nothing is blocked — no 403 warning.
+        let (off_text, off_warn) = allow_logins_header(false, 0);
+        assert!(!off_warn);
+        assert!(!off_text.contains("403"), "{off_text}");
+        assert!(off_text.contains("미설정"));
+        // A listed login: a plain count either way.
+        assert_eq!(allow_logins_header(true, 2), ("허용 Tailscale 로그인 (2개)".to_string(), false));
+        assert_eq!(allow_logins_header(false, 1), ("허용 Tailscale 로그인 (1개)".to_string(), false));
     }
 }

@@ -22,8 +22,8 @@ use teamproxy_core::byok::{
 use teamproxy_core::config::{
     atomic_config_update, get_config_path, get_quota_cache_path, get_server_state_path,
     load_config, load_or_create_config, now_ms, plan_oauth_import, pool_config_path,
-    read_server_state, AccountConfig, OAuthImportInput, PoolKind, RemoteClientConfig,
-    RemoteConfig, TeamProxyConfig,
+    read_server_state, redact_log_line, AccountConfig, OAuthImportInput, PoolKind,
+    RemoteClientConfig, RemoteConfig, TeamProxyConfig,
 };
 use teamproxy_core::lifecycle::{RestartPlan, SyncOutcome};
 use teamproxy_core::subscription::normalize_subscription_cancellation;
@@ -48,15 +48,15 @@ use teamproxy_core::providers::grok::{login_grok_device, read_grok_auth_file};
 use teamproxy_core::tls::build_http_client;
 use teamproxy_platform::{
     autostart_disable, autostart_enable, autostart_status, create_multicall_link,
-    create_unique_private_dir, default_bin_dir, default_config_dir, default_log_dir,
-    default_tailscale_bin, expand_tilde, is_process_alive, open_browser, platform_name,
-    private_temp_root, remove_multicall_link, resolve_binary_in_path, service_install,
-    service_status, service_stop, service_uninstall, write_atomic_file, LegacyService,
-    ServiceConfig,
+    create_unique_private_dir, default_bin_dir, default_config_dir, default_tailscale_bin,
+    expand_tilde, is_process_alive, open_browser, plan_self_link, platform_name,
+    private_temp_root, remove_multicall_link, resolve_binary_in_path, self_link_removable,
+    service_install, service_status, service_stop, service_uninstall, write_atomic_file,
+    LegacyService, SelfLinkPlan, ServiceConfig, ServiceStatus, SELF_LINK_NAME,
 };
 use teamproxy_server::lifecycle::{
     local_server_port, notify_running_server_sync as notify_server_sync, probe_local_server,
-    restart_local_server, stop_local_server, RestartReport, StopReport,
+    restart_local_server, server_log_path, stop_local_server, RestartReport, StopReport,
 };
 use teamproxy_server::remote::{
     new_remote_token, normalize_client_url, remote_call, valid_remote_token,
@@ -385,12 +385,6 @@ pub fn pool_display_label(pool: PoolKind) -> &'static str {
     }
 }
 
-/// The log file a pool's local server writes to — the same path the OS service definition and
-/// the shared lifecycle's background daemon use (`<log dir>/<pool>.log`).
-pub fn server_log_path(pool: PoolKind) -> PathBuf {
-    default_log_dir().join(format!("{}.log", pool.pool_key()))
-}
-
 /// Label of a pool's primary quota gauge (the `session` window of `/teamproxy/status`, i.e.
 /// `unified5h`): what that window measures differs per provider.
 pub fn primary_gauge_label(pool: PoolKind) -> &'static str {
@@ -481,27 +475,53 @@ pub fn save_gui_preferences(prefs: &GuiPreferences) -> Result<()> {
 /// 2) install all 6 CLI multicall links
 /// 3) start proxy servers for every pool that has >= 1 configured account
 /// 4) persist `alwaysOn: true` in `~/.config/teamproxy-gui.json`
-pub async fn enable_always_on_mode() -> Result<String, String> {
+pub async fn enable_always_on_mode() -> Result<AlwaysOnOutcome, String> {
     let gui_exe = std::env::current_exe()
         .map_err(|e| format!("GUI 실행 경로를 확인하지 못했습니다: {e}"))?;
     run_blocking("OS 자동 실행 등록", move || {
         autostart_enable(&gui_exe).map_err(|e| format!("OS 자동 실행 등록 실패: {e}"))
     })
     .await?;
-    // Autostart is registered at this point, so a failed CLI install is reported, not fatal.
-    let cli_note = match install_cli_and_services(false).await {
-        Ok(_) => "CLI 명령 설치".to_string(),
-        Err(e) => format!("CLI 명령 설치 실패: {e} — 설치 탭에서 다시 시도하세요"),
-    };
-    let started = autostart_active_pool_servers().await?;
+    // Autostart is registered at this point, so a failed CLI install or pool start does not undo
+    // it — but it is reported as a failure, never inside a success message.
+    let cli = install_cli_and_services(false)
+        .await
+        .map(|_| "CLI 명령 설치".to_string())
+        .map_err(|e| format!("CLI 명령 설치 실패: {e} — 설치 탭에서 다시 시도하세요"));
+    let started = autostart_active_pool_servers().await;
     run_blocking("GUI 설정 저장", || {
         save_gui_preferences(&GuiPreferences { always_on: true })
             .map_err(|e| format!("GUI 설정 저장 실패: {e}"))
     })
     .await?;
-    Ok(format!(
-        "항상 켜두기를 활성화했습니다 (로그인 자동 실행 등록 · {cli_note} · {started})."
-    ))
+    Ok(always_on_enabled_outcome(cli, started))
+}
+
+/// Result of turning Always-On on: it is on (autostart registered, preference saved), and
+/// `partial_failure` says a follow-up step (CLI install, a pool server start) failed — the UI
+/// keeps Always-On on but shows `message` as an error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlwaysOnOutcome {
+    pub message: String,
+    pub partial_failure: bool,
+}
+
+fn always_on_enabled_outcome(
+    cli: Result<String, String>,
+    started: Result<String, String>,
+) -> AlwaysOnOutcome {
+    let partial_failure = cli.is_err() || started.is_err();
+    let part = |r: Result<String, String>| r.unwrap_or_else(|e| e);
+    let detail = format!("로그인 자동 실행 등록 · {} · {}", part(cli), part(started));
+    let message = if partial_failure {
+        redact_log_line(&format!("항상 켜두기를 활성화했지만 일부 단계가 실패했습니다 ({detail})."))
+    } else {
+        format!("항상 켜두기를 활성화했습니다 ({detail}).")
+    };
+    AlwaysOnOutcome {
+        message,
+        partial_failure,
+    }
 }
 
 pub async fn disable_always_on_mode() -> Result<String, String> {
@@ -532,7 +552,8 @@ fn pool_wants_server(cfg: &TeamProxyConfig) -> bool {
 }
 
 /// Start the proxy server of every pool that has an account or a remote-client connection.
-/// Pools that fail to start are named in the result instead of being skipped silently.
+/// Pools that fail to start make the result an error (see [`autostart_summary`]) instead of
+/// being skipped silently or reported inside a success message.
 pub async fn autostart_active_pool_servers() -> Result<String, String> {
     let mut started_pools = Vec::new();
     let mut failed_pools = Vec::new();
@@ -547,21 +568,27 @@ pub async fn autostart_active_pool_servers() -> Result<String, String> {
             }
         }
     }
-    let mut parts = Vec::new();
-    if started_pools.is_empty() && failed_pools.is_empty() {
-        parts.push("활성 풀 대기 중".to_string());
-    }
-    if !started_pools.is_empty() {
-        parts.push(format!(
+    autostart_summary(&started_pools, &failed_pools)
+}
+
+/// `Ok` names the pools started; any failed pool makes it an `Err` that still lists what did
+/// start. Start errors can embed server/CLI output, so the error text is secret-redacted.
+fn autostart_summary(started_pools: &[String], failed_pools: &[String]) -> Result<String, String> {
+    let started = (!started_pools.is_empty()).then(|| {
+        format!(
             "활성 풀 {}개 자동 실행 ({})",
             started_pools.len(),
             started_pools.join(", ")
-        ));
+        )
+    });
+    if failed_pools.is_empty() {
+        return Ok(started.unwrap_or_else(|| "활성 풀 대기 중".to_string()));
     }
-    if !failed_pools.is_empty() {
-        parts.push(format!("시작 실패 — {}", failed_pools.join(" / ")));
+    let mut msg = format!("활성 풀 시작 실패 — {}", failed_pools.join(" / "));
+    if let Some(started) = started {
+        msg.push_str(&format!(" · {started}"));
     }
-    Ok(parts.join(" · "))
+    Err(redact_log_line(&msg))
 }
 
 pub async fn add_gateway_account(
@@ -2617,6 +2644,25 @@ pub async fn shared_byok_clear_auth() -> Result<SharedByokViewState, String> {
 
 // ── BYOK Operations (One-click Auto Fixed Key) ───────────────────────────
 
+/// Shown when a remote `byok/enable`·`byok/rotate` answer leaves the plaintext key out (a remote
+/// host never sends it back).
+pub const REMOTE_BYOK_KEY_HIDDEN_NOTICE: &str =
+    "새 BYOK 키는 보안상 원격으로 표시되지 않습니다. 서버 호스트에서 'byok status'로 확인하세요.";
+
+/// `msg`, plus [`REMOTE_BYOK_KEY_HIDDEN_NOTICE`] when the remote answer `data` carries no
+/// (or an empty) `apiKey`.
+fn with_remote_byok_key_notice(msg: &str, is_remote: bool, data: &Value) -> String {
+    let key_shown = data
+        .get("apiKey")
+        .and_then(|v| v.as_str())
+        .is_some_and(|k| !k.trim().is_empty());
+    if is_remote && !key_shown {
+        format!("{msg} {REMOTE_BYOK_KEY_HIDDEN_NOTICE}")
+    } else {
+        msg.to_string()
+    }
+}
+
 pub async fn byok_enable_auto(pool: PoolKind) -> Result<ByokActionOutcome, String> {
     let cfg_path = get_config_path(Some(pool));
     let cfg = load_or_create_config(&cfg_path, pool).map_err(|e| e.to_string())?;
@@ -2664,7 +2710,7 @@ pub async fn byok_enable_auto(pool: PoolKind) -> Result<ByokActionOutcome, Strin
                     generated,
                     api_key,
                     base_url,
-                    message: msg.to_string(),
+                    message: with_remote_byok_key_notice(msg, endpoint.is_remote, &data),
                 });
             }
         }
@@ -2750,11 +2796,15 @@ pub async fn byok_rotate(pool: PoolKind) -> Result<String, String> {
         .await
         {
             if resp.status().is_success() {
-                return Ok(if endpoint.is_remote {
-                    "원격 서버의 BYOK 고정 API 키를 재발급했습니다.".to_string()
-                } else {
-                    "새 고정 API 키로 재발급하고 실행 중 서버에 즉시 반영했습니다.".to_string()
-                });
+                if !endpoint.is_remote {
+                    return Ok("새 고정 API 키로 재발급하고 실행 중 서버에 즉시 반영했습니다.".to_string());
+                }
+                let data: Value = resp.json().await.unwrap_or(Value::Null);
+                return Ok(with_remote_byok_key_notice(
+                    "원격 서버의 BYOK 고정 API 키를 재발급했습니다.",
+                    true,
+                    &data,
+                ));
             }
         }
     }
@@ -2855,9 +2905,38 @@ pub async fn byok_set_allow_local(pool: PoolKind, allow: bool) -> Result<String,
 
 // ── Remote Tailscale Operations ──────────────────────────────────────────
 
+/// The Tailscale CLI calls remote sharing makes. A seam: tests pass a fake so no real
+/// `tailscale` runs.
+trait TailscaleOps {
+    /// `tailscale status --json` stdout.
+    async fn status_json(&self) -> Result<String, String>;
+    /// `tailscale <args>` (`serve …`).
+    async fn run(&self, args: &[String]) -> Result<(), String>;
+}
+
+/// [`TailscaleOps`] through this machine's Tailscale CLI.
+struct SystemTailscale;
+
+impl TailscaleOps for SystemTailscale {
+    async fn status_json(&self) -> Result<String, String> {
+        run_tailscale_capture(&["status".to_string(), "--json".to_string()]).await
+    }
+    async fn run(&self, args: &[String]) -> Result<(), String> {
+        run_tailscale(args).await
+    }
+}
+
 pub async fn remote_set_enabled(pool: PoolKind, enable: bool) -> Result<String, String> {
-    let cfg_path = get_config_path(Some(pool));
-    let current = load_or_create_config(&cfg_path, pool).map_err(|e| e.to_string())?;
+    remote_set_enabled_with(&SystemTailscale, &get_config_path(Some(pool)), pool, enable).await
+}
+
+async fn remote_set_enabled_with(
+    tailscale: &impl TailscaleOps,
+    cfg_path: &Path,
+    pool: PoolKind,
+    enable: bool,
+) -> Result<String, String> {
+    let current = load_or_create_config(cfg_path, pool).map_err(|e| e.to_string())?;
     let remote_port = current
         .remote
         .as_ref()
@@ -2879,17 +2958,17 @@ pub async fn remote_set_enabled(pool: PoolKind, enable: bool) -> Result<String, 
     // every one of them (403). Turning sharing on with none would look on but serve nobody, so
     // this machine's own Tailscale login is registered — detected before anything changes.
     let self_login = if enable && current.remote.as_ref().is_none_or(|r| r.allow_logins.is_empty()) {
-        Some(detect_tailscale_self_login().await?)
+        Some(detect_tailscale_self_login(tailscale).await?)
     } else {
         None
     };
 
     // Turning on: Tailscale must accept the route before the config claims remote access is on.
     if enable {
-        run_tailscale(&serve_args).await?;
+        tailscale.run(&serve_args).await?;
     }
     let mut registered_login: Option<String> = None;
-    let updated = atomic_config_update(&cfg_path, pool, |cfg| {
+    let updated = atomic_config_update(cfg_path, pool, |cfg| {
         let rem = cfg.remote.get_or_insert_with(RemoteConfig::default);
         rem.enabled = enable;
         if enable && rem.token.as_deref().unwrap_or("").is_empty() {
@@ -2904,11 +2983,11 @@ pub async fn remote_set_enabled(pool: PoolKind, enable: bool) -> Result<String, 
         Ok(())
     })
     .map_err(|e| e.to_string())?;
-    let synced = sync_running_server(pool, &cfg_path, &updated).await;
+    let synced = sync_running_server(pool, cfg_path, &updated).await;
     // Turning off: the config is off first (the server stops accepting remote calls), then the
     // Tailscale route is removed; a failure there is reported rather than hidden.
     if !enable {
-        run_tailscale(&serve_args).await.map_err(|e| {
+        tailscale.run(&serve_args).await.map_err(|e| {
             format!("원격 접속 설정은 껐지만 Tailscale 경로 해제에 실패했습니다: {e}")
         })?;
     }
@@ -2967,21 +3046,21 @@ async fn run_tailscale(args: &[String]) -> Result<(), String> {
     run_tailscale_capture(args).await.map(|_| ())
 }
 
-/// This machine's Tailscale login (`tailscale status --json`), for the default `allowLogins`.
-async fn detect_tailscale_self_login() -> Result<String, String> {
+/// This machine's Tailscale login (`tailscale status --json`), for the default `allowLogins`,
+/// in the same normalized form a typed login is stored in.
+async fn detect_tailscale_self_login(tailscale: &impl TailscaleOps) -> Result<String, String> {
     let fail = |why: String| {
         format!(
             "이 컴퓨터의 Tailscale 로그인을 확인하지 못해 원격 공유를 켜지 않았습니다 ({why}). \
              허용 로그인을 직접 추가한 뒤 다시 켜세요."
         )
     };
-    let raw = run_tailscale_capture(&["status".to_string(), "--json".to_string()])
-        .await
-        .map_err(fail)?;
+    let raw = tailscale.status_json().await.map_err(fail)?;
     let status: Value = serde_json::from_str(&raw)
         .map_err(|e| fail(format!("tailscale status 출력을 읽지 못함: {e}")))?;
-    parse_tailscale_self_login(&status)
-        .ok_or_else(|| fail("로그인 정보가 없거나 태그 기기로 로그인됨".to_string()))
+    let login = parse_tailscale_self_login(&status)
+        .ok_or_else(|| fail("로그인 정보가 없거나 태그 기기로 로그인됨".to_string()))?;
+    normalize_allow_login(&login).map_err(fail)
 }
 
 /// The login of the user this node belongs to, from `tailscale status --json`:
@@ -2996,8 +3075,9 @@ pub fn parse_tailscale_self_login(status: &Value) -> Option<String> {
     (!login.is_empty() && login != "tagged-devices").then(|| login.to_string())
 }
 
-/// A Tailscale login as typed into the allow list: trimmed, one token (the server compares the
-/// `Tailscale-User-Login` header exactly).
+/// A Tailscale login as typed into the allow list: trimmed, one token, ASCII-lowercased
+/// (Tailscale login names are email-like; the server compares the `Tailscale-User-Login` header
+/// ignoring ASCII case, so `Me@Example.com` and `me@example.com` are one login).
 pub fn normalize_allow_login(raw: &str) -> Result<String, String> {
     let login = raw.trim();
     if login.is_empty() {
@@ -3006,12 +3086,13 @@ pub fn normalize_allow_login(raw: &str) -> Result<String, String> {
     if login.chars().any(|c| c.is_whitespace() || c == ',') || login.len() > 256 {
         return Err("Tailscale 로그인은 공백·쉼표 없이 하나씩 입력하세요.".to_string());
     }
-    Ok(login.to_string())
+    Ok(login.to_ascii_lowercase())
 }
 
-/// Add `login` unless it is already listed. Returns whether the list changed.
+/// Add `login` unless it is already listed (ignoring ASCII case, like the server's check).
+/// Returns whether the list changed.
 fn add_allow_login(list: &mut Vec<String>, login: &str) -> bool {
-    if list.iter().any(|l| l == login) {
+    if list.iter().any(|l| l.eq_ignore_ascii_case(login)) {
         return false;
     }
     list.push(login.to_string());
@@ -3168,54 +3249,80 @@ async fn restart_local_server_for_mode_change(
 pub async fn install_cli_and_services(register_service: bool) -> Result<String, String> {
     let cli_bin = find_teamproxy_cli_bin()
         .ok_or_else(|| "teamproxy CLI 바이너리를 찾을 수 없습니다.".to_string())?;
-    tokio::task::spawn_blocking(move || install_cli_and_services_blocking(&cli_bin, register_service))
-        .await
-        .map_err(|e| format!("설치 작업 오류: {e}"))?
+    tokio::task::spawn_blocking(move || {
+        install_cli_and_services_at(
+            &cli_bin,
+            &default_bin_dir(),
+            &default_config_dir(),
+            register_service,
+            &OsServices,
+        )
+    })
+    .await
+    .map_err(|e| format!("설치 작업 오류: {e}"))?
 }
 
-/// The `teamproxy` command itself gets a link in `bin_dir` unless the binary already lives
-/// there under that name (a link would then replace — or point at — itself).
-fn self_link_needed(cli_bin: &Path, bin_dir: &Path) -> bool {
-    let same_dir = match (cli_bin.parent(), std::fs::canonicalize(bin_dir).ok()) {
-        (Some(dir), Some(canon_bin_dir)) => std::fs::canonicalize(dir)
-            .map(|d| d == canon_bin_dir)
-            .unwrap_or(dir == bin_dir),
-        (Some(dir), None) => dir == bin_dir,
-        (None, _) => false,
-    };
-    let named_teamproxy = cli_bin
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .is_some_and(|s| s.eq_ignore_ascii_case("teamproxy"));
-    !(same_dir && named_teamproxy)
+/// The OS service calls install/uninstall make. A seam: tests pass a fake so no real
+/// `systemctl`/`launchctl`/`schtasks` runs.
+trait ServiceOps {
+    fn status(&self, label: &str) -> Result<ServiceStatus, String>;
+    fn install(&self, cfg: &ServiceConfig) -> Result<(), String>;
+    fn stop(&self, label: &str) -> Result<(), String>;
+    fn uninstall(&self, label: &str) -> Result<(), String>;
 }
 
-/// `bin_dir/teamproxy` is a link/shim install created (never a real binary placed there): only
-/// then may uninstall remove it.
-fn self_link_removable(bin_dir: &Path) -> bool {
-    bin_dir
-        .join("teamproxy")
-        .symlink_metadata()
-        .is_ok_and(|m| m.file_type().is_symlink())
-        || bin_dir.join("teamproxy.cmd").is_file()
+/// [`ServiceOps`] of this OS (`teamproxy-platform`).
+struct OsServices;
+
+impl ServiceOps for OsServices {
+    fn status(&self, label: &str) -> Result<ServiceStatus, String> {
+        service_status(label).map_err(|e| e.to_string())
+    }
+    fn install(&self, cfg: &ServiceConfig) -> Result<(), String> {
+        service_install(cfg).map(|_| ()).map_err(|e| e.to_string())
+    }
+    fn stop(&self, label: &str) -> Result<(), String> {
+        service_stop(label).map_err(|e| e.to_string())
+    }
+    fn uninstall(&self, label: &str) -> Result<(), String> {
+        service_uninstall(label).map_err(|e| e.to_string())
+    }
 }
 
-fn install_cli_and_services_blocking(cli_bin: &Path, register_service: bool) -> Result<String, String> {
-    let bin_dir = default_bin_dir();
-    let cfg_dir = default_config_dir();
+/// Install the `teamproxy` command per the shared [`plan_self_link`] rule. Returns the note for
+/// the result message: a real `teamproxy` binary already in `bin_dir` is kept, never replaced.
+fn install_self_link(cli_bin: &Path, bin_dir: &Path) -> Result<String, String> {
+    match plan_self_link(cli_bin, bin_dir) {
+        SelfLinkPlan::Create => {
+            create_multicall_link(cli_bin, bin_dir, SELF_LINK_NAME)
+                .map_err(|e| format!("심볼릭 링크 생성 실패({SELF_LINK_NAME}): {e}"))?;
+            Ok(String::new())
+        }
+        SelfLinkPlan::AlreadyTarget => Ok(String::new()),
+        SelfLinkPlan::KeepExistingBinary => Ok(format!(
+            " · 기존 {} 실행 파일은 지우거나 덮어쓰지 않고 그대로 보존했습니다",
+            teamproxy_platform::self_binary_path(bin_dir).display()
+        )),
+    }
+}
+
+fn install_cli_and_services_at(
+    cli_bin: &Path,
+    bin_dir: &Path,
+    cfg_dir: &Path,
+    register_service: bool,
+    services: &dyn ServiceOps,
+) -> Result<String, String> {
     let mut retired_labels: Vec<String> = Vec::new();
 
-    if self_link_needed(cli_bin, &bin_dir) {
-        create_multicall_link(cli_bin, &bin_dir, "teamproxy")
-            .map_err(|e| format!("심볼릭 링크 생성 실패(teamproxy): {e}"))?;
-    }
+    let self_link_note = install_self_link(cli_bin, bin_dir)?;
     for pool in PoolKind::ALL {
-        create_multicall_link(cli_bin, &bin_dir, pool.cli_name())
+        create_multicall_link(cli_bin, bin_dir, pool.cli_name())
             .map_err(|e| format!("심볼릭 링크 생성 실패({}): {e}", pool.cli_name()))?;
         if pool == PoolKind::Cursor {
-            let _ = create_multicall_link(cli_bin, &bin_dir, "teamcursor");
+            let _ = create_multicall_link(cli_bin, bin_dir, "teamcursor");
         }
-        let cfg_path = pool_config_path(&cfg_dir, pool);
+        let cfg_path = pool_config_path(cfg_dir, pool);
         // Same rule as `teamproxy install`: only a registered server needs a config before login.
         // Locked read-modify-write, and a remote-client config never gets `allowNoAccounts`.
         if register_service && !cfg_path.exists() {
@@ -3232,7 +3339,8 @@ fn install_cli_and_services_blocking(cli_bin: &Path, register_service: bool) -> 
             // `service_install` itself retires (and backs up) legacy `com.hyeongsu.team*`
             // services of the pool, restoring them if the install fails; they are only listed
             // here for the result message.
-            let legacy_before: Vec<String> = service_status(&label)
+            let legacy_before: Vec<String> = services
+                .status(&label)
                 .map(|s| s.legacy.into_iter().map(|l| l.label).collect())
                 .unwrap_or_default();
             let svc_cfg = ServiceConfig {
@@ -3257,7 +3365,8 @@ fn install_cli_and_services_blocking(cli_bin: &Path, register_service: bool) -> 
                 ],
                 log_path: server_log_path(pool),
             };
-            service_install(&svc_cfg)
+            services
+                .install(&svc_cfg)
                 .map_err(|e| format!("{} 자동 시작 서비스 등록 실패: {e}", pool_display_label(pool)))?;
             retired_labels.extend(legacy_before);
         }
@@ -3270,26 +3379,33 @@ fn install_cli_and_services_blocking(cli_bin: &Path, register_service: bool) -> 
     };
     Ok(if register_service {
         format!(
-            "{pool_count}개 풀 CLI 명령({}) 및 OS 자동 시작 서비스 설치를 완료했습니다{retired_note}.",
+            "{pool_count}개 풀 CLI 명령({}) 및 OS 자동 시작 서비스 설치를 완료했습니다{retired_note}{self_link_note}.",
             bin_dir.display()
         )
     } else {
         format!(
-            "{pool_count}개 풀 CLI 명령 링크를 {}에 설치했습니다.",
+            "{pool_count}개 풀 CLI 명령 링크를 {}에 설치했습니다{self_link_note}.",
             bin_dir.display()
         )
     })
 }
 
 pub async fn uninstall_cli_and_services(purge: bool) -> Result<String, String> {
-    run_blocking("제거", move || uninstall_cli_and_services_blocking(purge)).await
+    run_blocking("제거", move || {
+        uninstall_cli_and_services_at(&default_bin_dir(), &default_config_dir(), purge, &OsServices)
+    })
+    .await
 }
 
 /// Remove every service, link and (with `purge`) pool file; every step is attempted and each
-/// failure is reported instead of being swallowed.
-fn uninstall_cli_and_services_blocking(purge: bool) -> Result<String, String> {
-    let bin_dir = default_bin_dir();
-    let cfg_dir = default_config_dir();
+/// failure — including a service whose state could not be read — is reported instead of being
+/// swallowed.
+fn uninstall_cli_and_services_at(
+    bin_dir: &Path,
+    cfg_dir: &Path,
+    purge: bool,
+    services: &dyn ServiceOps,
+) -> Result<String, String> {
     let mut failures: Vec<String> = Vec::new();
     let mut note = |what: String, res: Result<(), String>| {
         if let Err(e) = res {
@@ -3298,11 +3414,15 @@ fn uninstall_cli_and_services_blocking(purge: bool) -> Result<String, String> {
     };
     for pool in PoolKind::ALL {
         let label = ServiceConfig::default_label(pool.pool_key());
-        if let Some(st) = service_status(&label).ok().filter(|s| s.installed) {
-            if st.running {
-                note(format!("{label} 중지"), service_stop(&label).map_err(|e| e.to_string()));
+        match services.status(&label) {
+            Ok(st) if st.installed => {
+                if st.running {
+                    note(format!("{label} 중지"), services.stop(&label));
+                }
+                note(format!("{label} 제거"), services.uninstall(&label));
             }
-            note(format!("{label} 제거"), service_uninstall(&label).map_err(|e| e.to_string()));
+            Ok(_) => {}
+            Err(e) => note(format!("{label} 상태 조회"), Err(e)),
         }
         let mut aliases = vec![pool.cli_name()];
         if pool == PoolKind::Cursor {
@@ -3311,11 +3431,11 @@ fn uninstall_cli_and_services_blocking(purge: bool) -> Result<String, String> {
         for alias in aliases {
             note(
                 format!("{alias} 링크 제거"),
-                remove_multicall_link(&bin_dir, alias).map(|_| ()).map_err(|e| e.to_string()),
+                remove_multicall_link(bin_dir, alias).map(|_| ()).map_err(|e| e.to_string()),
             );
         }
         if purge {
-            let cfg_path = pool_config_path(&cfg_dir, pool);
+            let cfg_path = pool_config_path(cfg_dir, pool);
             for path in [
                 get_server_state_path(&cfg_path),
                 get_quota_cache_path(&cfg_path),
@@ -3325,10 +3445,10 @@ fn uninstall_cli_and_services_blocking(purge: bool) -> Result<String, String> {
             }
         }
     }
-    if self_link_removable(&bin_dir) {
+    if self_link_removable(bin_dir) {
         note(
-            "teamproxy 링크 제거".to_string(),
-            remove_multicall_link(&bin_dir, "teamproxy").map(|_| ()).map_err(|e| e.to_string()),
+            format!("{SELF_LINK_NAME} 링크 제거"),
+            remove_multicall_link(bin_dir, SELF_LINK_NAME).map(|_| ()).map_err(|e| e.to_string()),
         );
     }
     if !failures.is_empty() {
@@ -5198,6 +5318,194 @@ mod tests {
         assert_eq!(list, vec!["b@x.com".to_string()]);
     }
 
+    /// PR #98 L26: a login typed with capitals is stored ASCII-lowercased, and an entry that
+    /// differs only in case is the same login (the server compares ignoring ASCII case).
+    #[test]
+    fn allow_login_is_ascii_lowercased_and_deduplicated_ignoring_case() {
+        assert_eq!(normalize_allow_login(" Me@Example.COM ").as_deref(), Ok("me@example.com"));
+        let mut list = vec!["Owner@Example.com".to_string()];
+        assert!(!add_allow_login(&mut list, "owner@example.com"));
+        assert_eq!(list.len(), 1);
+    }
+
+    /// [`TailscaleOps`] that never runs `tailscale`: `status --json` answers from `status`,
+    /// every call is recorded.
+    struct FakeTailscale {
+        status: Result<String, String>,
+        calls: Mutex<Vec<Vec<String>>>,
+    }
+
+    impl FakeTailscale {
+        fn new(status: Result<String, String>) -> Self {
+            Self {
+                status,
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+        fn calls(&self) -> Vec<Vec<String>> {
+            self.calls.lock().unwrap().clone()
+        }
+        fn served(&self) -> bool {
+            self.calls().iter().any(|c| c.first().map(String::as_str) == Some("serve"))
+        }
+    }
+
+    impl TailscaleOps for FakeTailscale {
+        async fn status_json(&self) -> Result<String, String> {
+            self.calls.lock().unwrap().push(vec!["status".to_string(), "--json".to_string()]);
+            self.status.clone()
+        }
+        async fn run(&self, args: &[String]) -> Result<(), String> {
+            self.calls.lock().unwrap().push(args.to_vec());
+            Ok(())
+        }
+    }
+
+    /// A pool config in a temp dir whose local port has nothing listening (so the config-sync
+    /// step reaches no server — never a real one on the default port).
+    async fn remote_test_config(tag: &str, allow_logins: Vec<String>) -> PathBuf {
+        let path = unique_temp_dir(tag).join("teamclaude.json");
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+        cfg.proxy.port = port;
+        cfg.remote = Some(RemoteConfig {
+            allow_logins,
+            ..Default::default()
+        });
+        teamproxy_core::config::save_config_atomic(&path, &cfg).unwrap();
+        path
+    }
+
+    const TS_STATUS_OWNER: &str =
+        r#"{"Self":{"UserID":7},"User":{"7":{"LoginName":"Owner@Example.com"}}}"#;
+
+    /// PR #98 M4 ①: empty `allowLogins` + a detected login → registered (normalized) inside the
+    /// locked update, then `serve` is on.
+    #[tokio::test]
+    async fn remote_enable_registers_the_detected_login_when_the_list_is_empty() {
+        let path = remote_test_config("remote-on-detect", Vec::new()).await;
+        let ts = FakeTailscale::new(Ok(TS_STATUS_OWNER.to_string()));
+        let msg = remote_set_enabled_with(&ts, &path, PoolKind::Anthropic, true)
+            .await
+            .expect("enabled");
+        assert!(msg.contains("owner@example.com 자동 등록"), "{msg}");
+        let calls = ts.calls();
+        assert_eq!(calls[0], vec!["status", "--json"]);
+        assert_eq!(calls[1][0], "serve");
+        assert!(calls[1].iter().any(|a| a == "--bg"), "{calls:?}");
+        let cfg = load_config(&path).unwrap().unwrap();
+        let rem = cfg.remote.unwrap();
+        assert!(rem.enabled);
+        assert_eq!(rem.allow_logins, vec!["owner@example.com".to_string()]);
+        assert!(rem.token.as_deref().is_some_and(|t| !t.is_empty()), "a token is issued");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// PR #98 M4 ②: empty `allowLogins` + no detectable login → no `serve`, config untouched, a
+    /// clear Korean error.
+    #[tokio::test]
+    async fn remote_enable_without_a_detectable_login_changes_nothing() {
+        for status in [
+            Err("tailscale 실행 실패(/usr/bin/tailscale): No such file or directory".to_string()),
+            Ok(r#"{"BackendState":"NeedsLogin"}"#.to_string()),
+            Ok("not json".to_string()),
+        ] {
+            let path = remote_test_config("remote-on-nologin", Vec::new()).await;
+            let before = std::fs::read(&path).unwrap();
+            let ts = FakeTailscale::new(status);
+            let err = remote_set_enabled_with(&ts, &path, PoolKind::Anthropic, true)
+                .await
+                .unwrap_err();
+            assert!(err.contains("Tailscale 로그인을 확인하지 못해 원격 공유를 켜지 않았습니다"), "{err}");
+            assert!(err.contains("허용 로그인을 직접 추가"), "{err}");
+            assert!(!ts.served(), "serve must not run: {:?}", ts.calls());
+            assert_eq!(std::fs::read(&path).unwrap(), before, "config untouched");
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        }
+    }
+
+    /// PR #98 M4 ③: a non-empty `allowLogins` is kept as is — no login detection at all.
+    #[tokio::test]
+    async fn remote_enable_with_listed_logins_skips_detection_and_keeps_the_list() {
+        let listed = vec!["friend@example.com".to_string()];
+        let path = remote_test_config("remote-on-listed", listed.clone()).await;
+        // `status --json` would fail: it must not be asked.
+        let ts = FakeTailscale::new(Err("must not be called".to_string()));
+        let msg = remote_set_enabled_with(&ts, &path, PoolKind::Anthropic, true)
+            .await
+            .expect("enabled");
+        assert!(!msg.contains("자동 등록"), "{msg}");
+        let calls = ts.calls();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0][0], "serve");
+        let rem = load_config(&path).unwrap().unwrap().remote.unwrap();
+        assert!(rem.enabled);
+        assert_eq!(rem.allow_logins, listed);
+
+        // Turning off: the config goes off first, then the route is removed — no detection.
+        let ts_off = FakeTailscale::new(Err("must not be called".to_string()));
+        remote_set_enabled_with(&ts_off, &path, PoolKind::Anthropic, false)
+            .await
+            .expect("disabled");
+        let calls = ts_off.calls();
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0].last().map(String::as_str), Some("off"));
+        let rem = load_config(&path).unwrap().unwrap().remote.unwrap();
+        assert!(!rem.enabled);
+        assert_eq!(rem.allow_logins, listed);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// PR #97 L3: a remote `byok/enable`·`byok/rotate` answer without the plaintext key says
+    /// where to read it; a local answer (or one that carries the key) does not.
+    #[test]
+    fn remote_byok_answers_without_a_key_carry_the_hidden_key_notice() {
+        let expected = "새 BYOK 키는 보안상 원격으로 표시되지 않습니다. 서버 호스트에서 'byok status'로 확인하세요.";
+        assert_eq!(REMOTE_BYOK_KEY_HIDDEN_NOTICE, expected);
+        for data in [json!({"ok": true}), json!({"apiKey": ""}), json!({"apiKey": null}), Value::Null] {
+            let msg = with_remote_byok_key_notice("원격 서버의 BYOK 고정 API 키를 재발급했습니다.", true, &data);
+            assert!(msg.ends_with(expected), "{msg}");
+        }
+        let shown = with_remote_byok_key_notice("켰습니다.", true, &json!({"apiKey": "byok-abc"}));
+        assert_eq!(shown, "켰습니다.");
+        let local = with_remote_byok_key_notice("켰습니다.", false, &json!({}));
+        assert_eq!(local, "켰습니다.");
+    }
+
+    /// PR #98 L28: a pool that failed to start makes the autostart result an error (redacted),
+    /// never part of a success message; Always-On stays on but reports a partial failure.
+    #[test]
+    fn autostart_failures_are_errors_and_redacted() {
+        assert_eq!(autostart_summary(&[], &[]).as_deref(), Ok("활성 풀 대기 중"));
+        assert_eq!(
+            autostart_summary(&["Claude".to_string()], &[]).as_deref(),
+            Ok("활성 풀 1개 자동 실행 (Claude)")
+        );
+        let err = autostart_summary(
+            &["Claude".to_string()],
+            &["Codex: 401 access_token=sk-SECRETSECRETSECRET1234".to_string()],
+        )
+        .unwrap_err();
+        assert!(err.starts_with("활성 풀 시작 실패 — Codex"), "{err}");
+        assert!(err.contains("활성 풀 1개 자동 실행 (Claude)"), "{err}");
+        assert!(!err.contains("SECRETSECRET"), "{err}");
+
+        let ok = always_on_enabled_outcome(Ok("CLI 명령 설치".to_string()), Ok("활성 풀 대기 중".to_string()));
+        assert!(!ok.partial_failure);
+        assert!(ok.message.starts_with("항상 켜두기를 활성화했습니다"), "{}", ok.message);
+        let partial = always_on_enabled_outcome(Ok("CLI 명령 설치".to_string()), Err(err));
+        assert!(partial.partial_failure);
+        assert!(partial.message.contains("일부 단계가 실패"), "{}", partial.message);
+        assert!(!partial.message.contains("SECRETSECRET"), "{}", partial.message);
+        let cli_failed = always_on_enabled_outcome(
+            Err("CLI 명령 설치 실패: x".to_string()),
+            Ok("활성 풀 대기 중".to_string()),
+        );
+        assert!(cli_failed.partial_failure);
+    }
+
     #[test]
     fn primary_gauge_label_matches_what_each_pool_measures() {
         assert_eq!(primary_gauge_label(PoolKind::Cursor), "포함 사용량");
@@ -5336,24 +5644,171 @@ mod tests {
         assert_eq!(subscription_end_badge("soon", now), "구독 종료 soon");
     }
 
-    #[test]
-    fn install_rules_for_the_self_link_and_service_liveness() {
-        let dir = unique_temp_dir("self-link");
+    /// [`ServiceOps`] that never touches the OS: `status` answers from `status`, every call is
+    /// recorded.
+    struct FakeServices {
+        status: Result<ServiceStatus, String>,
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl FakeServices {
+        fn new(status: Result<ServiceStatus, String>) -> Self {
+            Self {
+                status,
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl ServiceOps for FakeServices {
+        fn status(&self, label: &str) -> Result<ServiceStatus, String> {
+            self.calls.lock().unwrap().push(format!("status {label}"));
+            self.status.clone().map(|mut s| {
+                s.label = label.to_string();
+                s
+            })
+        }
+        fn install(&self, cfg: &ServiceConfig) -> Result<(), String> {
+            self.calls.lock().unwrap().push(format!("install {}", cfg.label));
+            Ok(())
+        }
+        fn stop(&self, label: &str) -> Result<(), String> {
+            self.calls.lock().unwrap().push(format!("stop {label}"));
+            Ok(())
+        }
+        fn uninstall(&self, label: &str) -> Result<(), String> {
+            self.calls.lock().unwrap().push(format!("uninstall {label}"));
+            Ok(())
+        }
+    }
+
+    fn service_state(installed: bool, running: bool) -> ServiceStatus {
+        ServiceStatus {
+            label: String::new(),
+            installed,
+            enabled: installed,
+            running,
+            pid: None,
+            detail: None,
+            legacy: Vec::new(),
+        }
+    }
+
+    /// `bin_dir` holds the `name` command in this OS's form (`name` link, `name.cmd` shim).
+    fn alias_installed(bin_dir: &Path, name: &str) -> bool {
+        std::fs::read_dir(bin_dir).unwrap().flatten().any(|e| {
+            let file = e.file_name().to_string_lossy().into_owned();
+            file == name || file.strip_prefix(name).is_some_and(|rest| rest.starts_with('.'))
+        })
+    }
+
+    /// A temp install layout: the running CLI binary in `app/`, the link folder `bin/`, the
+    /// config folder `cfg/` — never the real home.
+    fn install_layout(tag: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+        let dir = unique_temp_dir(tag);
+        let cli_bin = dir
+            .join("app")
+            .join(format!("teamproxy{}", std::env::consts::EXE_SUFFIX));
+        std::fs::create_dir_all(cli_bin.parent().unwrap()).unwrap();
+        std::fs::write(&cli_bin, b"running teamproxy").unwrap();
         let bin_dir = dir.join("bin");
+        let cfg_dir = dir.join("cfg");
         std::fs::create_dir_all(&bin_dir).unwrap();
-        // The binary already lives in the link folder as `teamproxy` -> no self link.
-        assert!(!self_link_needed(&bin_dir.join("teamproxy"), &bin_dir));
-        assert!(!self_link_needed(&bin_dir.join("teamproxy.exe"), &bin_dir));
-        // Elsewhere, or under another name -> a `teamproxy` link is installed.
-        assert!(self_link_needed(&dir.join("app").join("teamproxy"), &bin_dir));
-        assert!(self_link_needed(&bin_dir.join("teamproxy-real"), &bin_dir));
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        (dir, cli_bin, bin_dir, cfg_dir)
+    }
 
-        // Uninstall only removes a link, never a real binary placed there.
-        assert!(!self_link_removable(&bin_dir));
-        std::fs::write(bin_dir.join("teamproxy"), b"real binary").unwrap();
-        assert!(!self_link_removable(&bin_dir));
+    /// PR #98 M3: a real `teamproxy` binary already in the link folder survives the GUI install
+    /// (and uninstall) untouched, and the result message says it was kept.
+    #[test]
+    fn gui_install_keeps_a_real_teamproxy_binary_in_the_bin_dir() {
+        let (dir, cli_bin, bin_dir, cfg_dir) = install_layout("keep-real-bin");
+        let real = teamproxy_platform::self_binary_path(&bin_dir);
+        std::fs::write(&real, b"another real teamproxy").unwrap();
+        let services = FakeServices::new(Ok(service_state(false, false)));
+
+        let msg = install_cli_and_services_at(&cli_bin, &bin_dir, &cfg_dir, false, &services)
+            .expect("install");
+        assert!(msg.contains("보존"), "{msg}");
+        assert!(msg.contains(&real.display().to_string()), "{msg}");
+        let meta = real.symlink_metadata().unwrap();
+        assert!(meta.file_type().is_file(), "still a real file, not a link");
+        assert_eq!(std::fs::read(&real).unwrap(), b"another real teamproxy");
+        // The pool commands were installed; no service was touched (registration off).
+        for pool in PoolKind::ALL {
+            assert!(alias_installed(&bin_dir, pool.cli_name()), "{} installed", pool.cli_name());
+        }
+        assert!(services.calls().is_empty(), "{:?}", services.calls());
+
+        // Uninstall removes the pool links but never the real binary.
+        let msg = uninstall_cli_and_services_at(&bin_dir, &cfg_dir, false, &services)
+            .expect("uninstall");
+        assert!(msg.contains("제거"), "{msg}");
+        assert_eq!(std::fs::read(&real).unwrap(), b"another real teamproxy");
+        for pool in PoolKind::ALL {
+            assert!(!alias_installed(&bin_dir, pool.cli_name()), "{} removed", pool.cli_name());
+        }
         let _ = std::fs::remove_dir_all(&dir);
+    }
 
+    #[test]
+    fn gui_install_creates_the_self_link_when_none_exists_and_uninstall_removes_it() {
+        let (dir, cli_bin, bin_dir, cfg_dir) = install_layout("self-link-create");
+        let services = FakeServices::new(Ok(service_state(false, false)));
+        let msg = install_cli_and_services_at(&cli_bin, &bin_dir, &cfg_dir, false, &services)
+            .expect("install");
+        assert!(!msg.contains("보존"), "{msg}");
+        let link = teamproxy_platform::self_link_path(&bin_dir);
+        assert!(link.symlink_metadata().is_ok(), "teamproxy command installed");
+        assert!(self_link_removable(&bin_dir));
+        // Installing again over its own link is a no-op success, never "kept another binary".
+        assert_ne!(plan_self_link(&cli_bin, &bin_dir), SelfLinkPlan::KeepExistingBinary);
+        let again = install_cli_and_services_at(&cli_bin, &bin_dir, &cfg_dir, false, &services)
+            .expect("reinstall");
+        assert!(!again.contains("보존"), "{again}");
+        assert!(link.symlink_metadata().is_ok());
+
+        uninstall_cli_and_services_at(&bin_dir, &cfg_dir, false, &services).expect("uninstall");
+        assert!(link.symlink_metadata().is_err(), "link removed");
+        assert!(cli_bin.is_file(), "the running binary is never touched");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// PR #98 L32: a service whose state cannot be read is a reported failure, not "absent";
+    /// every other step still runs.
+    #[test]
+    fn gui_uninstall_reports_a_failed_service_status_instead_of_swallowing_it() {
+        let (dir, cli_bin, bin_dir, cfg_dir) = install_layout("uninstall-status-err");
+        let ok = FakeServices::new(Ok(service_state(false, false)));
+        install_cli_and_services_at(&cli_bin, &bin_dir, &cfg_dir, false, &ok).expect("install");
+
+        let failing = FakeServices::new(Err("Failed to connect to bus".to_string()));
+        let err = uninstall_cli_and_services_at(&bin_dir, &cfg_dir, false, &failing).unwrap_err();
+        assert!(err.contains("상태 조회"), "{err}");
+        assert!(err.contains("Failed to connect to bus"), "{err}");
+        // No stop/uninstall was attempted on an unknown state, but the links were still removed.
+        assert!(failing.calls().iter().all(|c| c.starts_with("status ")), "{:?}", failing.calls());
+        assert_eq!(failing.calls().len(), PoolKind::ALL.len());
+        for pool in PoolKind::ALL {
+            assert!(!alias_installed(&bin_dir, pool.cli_name()), "{} removed", pool.cli_name());
+        }
+
+        // An installed, running service is stopped then removed.
+        let installed = FakeServices::new(Ok(service_state(true, true)));
+        uninstall_cli_and_services_at(&bin_dir, &cfg_dir, false, &installed).expect("uninstall");
+        let label = ServiceConfig::default_label(PoolKind::Anthropic.pool_key());
+        let calls = installed.calls();
+        let stop = calls.iter().position(|c| *c == format!("stop {label}")).expect("stopped");
+        let rm = calls.iter().position(|c| *c == format!("uninstall {label}")).expect("removed");
+        assert!(stop < rm, "{calls:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn service_liveness_needs_a_live_pid() {
         // A service reported running with a dead PID is not "실행 중".
         assert!(service_running_verified(true, None, |_| false));
         assert!(service_running_verified(true, Some(5), |_| true));

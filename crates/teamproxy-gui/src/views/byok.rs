@@ -1,6 +1,6 @@
 //! Unified BYOK view: shared 6-pool master key & HTTP Basic Auth card + per-pool BYOK controls.
 
-use crate::backend::pool_display_label;
+use crate::backend::{pool_display_label, REMOTE_BYOK_KEY_HIDDEN_NOTICE};
 use crate::state::{mask_secret, AppState, Message};
 use crate::theme;
 use iced::widget::{button, column, container, row, rule, space, text, text_input, toggler};
@@ -189,14 +189,19 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
                 .size(12)
                 .color(p.text_muted),
             key_box,
-            rule::horizontal(1).style(theme::divider_style(mode)),
-            local_toggle,
-            text(pool_note).size(11).color(p.text_dim),
-            rule::horizontal(1).style(theme::divider_style(mode)),
-            text("실시간 BYOK 요청 통계").size(13).color(p.text_muted),
-            stats_row,
         ]
         .spacing(12);
+        let card_col = if remote_byok_key_hidden(d.remote.client_url.is_some(), &byok.api_key) {
+            card_col.push(text(REMOTE_BYOK_KEY_HIDDEN_NOTICE).size(12).color(p.warning))
+        } else {
+            card_col
+        }
+        .push(rule::horizontal(1).style(theme::divider_style(mode)))
+        .push(local_toggle)
+        .push(text(pool_note).size(11).color(p.text_dim))
+        .push(rule::horizontal(1).style(theme::divider_style(mode)))
+        .push(text("실시간 BYOK 요청 통계").size(13).color(p.text_muted))
+        .push(stats_row);
 
         container(card_col)
             .width(Length::Fill)
@@ -447,6 +452,12 @@ fn shared_byok_card<'a>(
     .into()
 }
 
+/// A pool relaying to a remote host never receives that host's plaintext BYOK key: say where to
+/// read it instead of showing an empty key.
+fn remote_byok_key_hidden(remote_client: bool, api_key: &str) -> bool {
+    remote_client && api_key.trim().is_empty()
+}
+
 fn stat_tile<'a>(
     mode: theme::AppThemeMode,
     label: &'a str,
@@ -465,4 +476,29 @@ fn stat_tile<'a>(
     .padding(14)
     .style(theme::subtle_box_style(mode))
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hidden_remote_key_notice_only_for_a_relay_without_the_key() {
+        assert!(remote_byok_key_hidden(true, ""));
+        assert!(remote_byok_key_hidden(true, "  "));
+        assert!(!remote_byok_key_hidden(true, "byok-abc"));
+        assert!(!remote_byok_key_hidden(false, ""));
+        // The notice is the exact text the CLI shows for the same answer.
+        assert!(REMOTE_BYOK_KEY_HIDDEN_NOTICE.contains("'byok status'"));
+    }
+
+    #[test]
+    fn byok_view_renders_for_a_relay_pool_with_a_hidden_key() {
+        let mut st = AppState::initial();
+        st.detail.byok.enabled = true;
+        st.detail.byok.has_key = true;
+        st.detail.byok.api_key = String::new();
+        st.detail.remote.client_url = Some("https://host.ts.net:8444".to_string());
+        let _ = view(&st);
+    }
 }

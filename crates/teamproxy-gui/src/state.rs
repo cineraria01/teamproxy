@@ -1,8 +1,8 @@
 //! Elm-architecture application state, messages, pure transitions, and unit tests for TeamProxy GUI.
 
 use crate::backend::{
-    self, AccountCardVm, ByokActionOutcome, DashboardSnapshot, InstallViewState, LoginStreamEvent,
-    PoolDetailSnapshot, PoolOverview, SharedByokViewState,
+    self, AccountCardVm, AlwaysOnOutcome, ByokActionOutcome, DashboardSnapshot, InstallViewState,
+    LoginStreamEvent, PoolDetailSnapshot, PoolOverview, SharedByokViewState,
 };
 use crate::theme::AppThemeMode;
 use crate::tray::{self, SystemTrayHandle, TrayCommand};
@@ -169,7 +169,7 @@ pub enum Message {
     TrayEvent(TrayCommand),
     QuitApp,
     ToggleAlwaysOn(bool),
-    AlwaysOnFinished(bool, Result<String, String>),
+    AlwaysOnFinished(bool, Result<AlwaysOnOutcome, String>),
 
     // Gateway add modal controls
     SelectGatewayPreset(GatewayPreset),
@@ -239,13 +239,16 @@ pub enum Message {
     ToggleShowRemoteToken,
     RemoteAllowLoginChanged(String),
     SubmitRemoteAllowLogin,
+    /// Result of [`Message::SubmitRemoteAllowLogin`] for `pool`: only a saved login clears the
+    /// field, and only while that pool is still selected.
+    RemoteAllowLoginFinished(PoolKind, Result<String, String>),
     RemoveRemoteAllowLogin(String),
     RemoteClientUrlChanged(String),
     RemoteClientTokenChanged(String),
     SubmitRemoteClientConnect,
-    /// Result of [`Message::SubmitRemoteClientConnect`]: only a successful connect clears the
-    /// typed token.
-    RemoteClientConnectFinished(Result<String, String>),
+    /// Result of [`Message::SubmitRemoteClientConnect`] for `pool`: only a successful connect
+    /// clears the typed token, and only while that pool is still selected.
+    RemoteClientConnectFinished(PoolKind, Result<String, String>),
     DisconnectRemoteClient,
 
     // Install / CLI controls
@@ -691,7 +694,9 @@ impl AppState {
                 self.manual_code_tx = None;
                 self.release_modal_busy();
                 if let Some(ref mut modal) = self.add_modal {
-                    modal.flow = LoginFlowState::Error(err_msg.clone());
+                    // Provider/CLI output can carry tokens: the modal shows the redacted text,
+                    // the same as the toast.
+                    modal.flow = LoginFlowState::Error(redact_log_line(&err_msg));
                 }
                 self.push_toast(err_msg, true);
             }
@@ -777,19 +782,27 @@ impl AppState {
                     })
                 } else {
                     Task::perform(backend::disable_always_on_mode(), move |res| {
-                        Message::AlwaysOnFinished(false, res)
+                        Message::AlwaysOnFinished(
+                            false,
+                            res.map(|message| AlwaysOnOutcome {
+                                message,
+                                partial_failure: false,
+                            }),
+                        )
                     })
                 }
             }
             Message::AlwaysOnFinished(target_enabled, res) => {
                 self.busy_action = None;
                 match res {
-                    Ok(msg) => {
+                    Ok(out) => {
+                        // The mode itself changed; a failed follow-up step (CLI install, a pool
+                        // start) is still shown as an error, never as a success toast.
                         self.always_on = target_enabled;
                         if let Some(ref t) = self.tray {
                             t.set_always_on_status(target_enabled);
                         }
-                        self.push_toast(msg, false);
+                        self.push_toast(out.message, out.partial_failure);
                     }
                     Err(err) => {
                         self.push_toast(err, true);
@@ -1166,8 +1179,12 @@ impl AppState {
                         };
                         if let Some(detail) = target {
                             detail.byok.enabled = out.enabled;
-                            detail.byok.has_key = !out.api_key.is_empty();
-                            detail.byok.api_key = out.api_key;
+                            // A remote host leaves its key out of the answer: keep the known
+                            // key state rather than showing "no key".
+                            if !out.api_key.is_empty() {
+                                detail.byok.has_key = true;
+                                detail.byok.api_key = out.api_key;
+                            }
                             detail.byok.base_url = out.base_url;
                         }
                         if self.detail.pool == pool {
@@ -1322,12 +1339,18 @@ impl AppState {
                     }
                 };
                 let pool = self.selected_pool;
-                self.remote_allow_login_input.clear();
                 self.busy_action = Some(format!("허용 로그인 {login} 추가 중..."));
-                Task::perform(
-                    backend::remote_add_allow_login(pool, login),
-                    Message::ActionFinished,
-                )
+                Task::perform(backend::remote_add_allow_login(pool, login), move |res| {
+                    Message::RemoteAllowLoginFinished(pool, res)
+                })
+            }
+            Message::RemoteAllowLoginFinished(pool, res) => {
+                // Only a saved login clears the field, and only on the pool it was typed for: a
+                // failure keeps the text to fix, and another pool's typing is never wiped.
+                if res.is_ok() && self.selected_pool == pool {
+                    self.remote_allow_login_input.clear();
+                }
+                self.update(Message::ActionFinished(res))
             }
             Message::RemoveRemoteAllowLogin(login) => {
                 let pool = self.selected_pool;
@@ -1350,14 +1373,15 @@ impl AppState {
                 let url = self.remote_client_url_input.clone();
                 let token = self.remote_client_token_input.clone();
                 self.busy_action = Some("원격 풀 연결 확인 중...".to_string());
-                Task::perform(
-                    backend::remote_connect_client(pool, url, token),
-                    Message::RemoteClientConnectFinished,
-                )
+                Task::perform(backend::remote_connect_client(pool, url, token), move |res| {
+                    Message::RemoteClientConnectFinished(pool, res)
+                })
             }
-            Message::RemoteClientConnectFinished(res) => {
-                // A failed connect keeps the typed token so the user can fix the URL and retry.
-                if res.is_ok() {
+            Message::RemoteClientConnectFinished(pool, res) => {
+                // A failed connect keeps the typed token so the user can fix the URL and retry;
+                // a late result for a pool no longer selected never clears the token being typed
+                // for the current one.
+                if res.is_ok() && self.selected_pool == pool {
                     self.remote_client_token_input.clear();
                 }
                 self.update(Message::ActionFinished(res))
@@ -1827,6 +1851,17 @@ mod tests {
             st.add_modal.as_ref().unwrap().flow,
             LoginFlowState::Error("토큰 교환 실패".to_string())
         );
+        // A secret in the provider's error text never reaches the modal.
+        let _ = st.update(Message::LoginEvent(seq, LoginStreamEvent::Finished(Err(
+            "토큰 교환 실패: refresh_token=sk-ant-ort01-SECRETSECRETSECRET1234".to_string(),
+        ))));
+        match &st.add_modal.as_ref().unwrap().flow {
+            LoginFlowState::Error(err) => {
+                assert!(!err.contains("SECRETSECRET"), "{err}");
+                assert!(err.contains("[redacted]"), "{err}");
+            }
+            other => panic!("expected Error, got {other:?}"),
+        }
 
         // Login success closes modal and emits success toast.
         let _ = st.update(Message::LoginEvent(seq, LoginStreamEvent::Finished(Ok(
@@ -1913,9 +1948,13 @@ mod tests {
         // Always-On activation sets login autostart flag, still never hides without a tray
         let _ = st.update(Message::AlwaysOnFinished(
             true,
-            Ok("항상 켜두기 활성화".to_string()),
+            Ok(AlwaysOnOutcome {
+                message: "항상 켜두기 활성화".to_string(),
+                partial_failure: false,
+            }),
         ));
         assert!(st.always_on);
+        assert!(st.toast.as_ref().is_some_and(|t| !t.is_error));
         let _ = st.update(Message::WindowCloseRequested(fake_id));
         assert!(!st.window_hidden);
 
@@ -2302,10 +2341,11 @@ mod tests {
         let _ = st.update(Message::ActionFinished(Ok("다른 작업 완료".to_string())));
         assert_eq!(st.remote_client_token_input, "tok-typed");
         // A failed connect keeps it for a retry; a successful one clears it.
-        let _ = st.update(Message::RemoteClientConnectFinished(Err("연결 실패".to_string())));
+        let pool = st.selected_pool;
+        let _ = st.update(Message::RemoteClientConnectFinished(pool, Err("연결 실패".to_string())));
         assert_eq!(st.remote_client_token_input, "tok-typed");
         assert!(st.busy_action.is_none());
-        let _ = st.update(Message::RemoteClientConnectFinished(Ok("연결됨".to_string())));
+        let _ = st.update(Message::RemoteClientConnectFinished(pool, Ok("연결됨".to_string())));
         assert!(st.remote_client_token_input.is_empty());
 
         // ActionFinished clears the busy indicator and with it any modal ownership.
@@ -2359,15 +2399,103 @@ mod tests {
         assert!(st.toast.as_ref().is_some_and(|t| t.is_error));
         assert_eq!(st.remote_allow_login_input, "a@x.com, b@x.com");
 
-        let _ = st.update(Message::RemoteAllowLoginChanged(" me@example.com ".to_string()));
+        let _ = st.update(Message::RemoteAllowLoginChanged(" Me@Example.com ".to_string()));
         let _ = st.update(Message::SubmitRemoteAllowLogin);
+        // Sent normalized (trimmed, ASCII-lowercased); the field keeps the text until the result.
         assert!(st.busy_action.as_deref().is_some_and(|b| b.contains("me@example.com")));
-        assert!(st.remote_allow_login_input.is_empty());
+        assert_eq!(st.remote_allow_login_input, " Me@Example.com ");
 
         st.busy_action = None;
         let _ = st.update(Message::RemoteAllowLoginChanged("typed@x.com".to_string()));
         let _ = st.update(Message::SelectPool(PoolKind::Codex));
         assert!(st.remote_allow_login_input.is_empty());
+    }
+
+    #[test]
+    fn allow_login_field_is_cleared_only_by_a_saved_login_on_the_same_pool() {
+        let mut st = AppState::initial();
+        let pool = st.selected_pool;
+        let _ = st.update(Message::RemoteAllowLoginChanged("me@example.com".to_string()));
+        let _ = st.update(Message::SubmitRemoteAllowLogin);
+        // A failed save keeps the text to fix and retry.
+        let _ = st.update(Message::RemoteAllowLoginFinished(
+            pool,
+            Err("설정 저장 실패".to_string()),
+        ));
+        assert_eq!(st.remote_allow_login_input, "me@example.com");
+        assert!(st.busy_action.is_none());
+        assert!(st.toast.as_ref().is_some_and(|t| t.is_error));
+        // A saved one clears it.
+        let _ = st.update(Message::RemoteAllowLoginFinished(pool, Ok("추가했습니다".to_string())));
+        assert!(st.remote_allow_login_input.is_empty());
+        assert!(st.toast.as_ref().is_some_and(|t| !t.is_error));
+        // A late success for a pool no longer selected leaves the new pool's typing alone.
+        let _ = st.update(Message::SelectPool(PoolKind::Codex));
+        let _ = st.update(Message::RemoteAllowLoginChanged("other@example.com".to_string()));
+        let _ = st.update(Message::RemoteAllowLoginFinished(pool, Ok("추가했습니다".to_string())));
+        assert_eq!(st.remote_allow_login_input, "other@example.com");
+    }
+
+    #[test]
+    fn late_remote_connect_result_never_clears_another_pools_token() {
+        let mut st = AppState::initial();
+        let first = st.selected_pool;
+        let _ = st.update(Message::RemoteClientTokenChanged("tok-first".to_string()));
+        let _ = st.update(Message::SubmitRemoteClientConnect);
+        // The user switches pools and starts typing a token there before the result arrives.
+        let _ = st.update(Message::SelectPool(PoolKind::Codex));
+        let _ = st.update(Message::RemoteClientTokenChanged("tok-codex".to_string()));
+        let _ = st.update(Message::RemoteClientConnectFinished(first, Ok("연결됨".to_string())));
+        assert_eq!(st.remote_client_token_input, "tok-codex");
+        assert!(st.busy_action.is_none());
+        // The current pool's own success clears it.
+        let _ = st.update(Message::RemoteClientConnectFinished(
+            PoolKind::Codex,
+            Ok("연결됨".to_string()),
+        ));
+        assert!(st.remote_client_token_input.is_empty());
+    }
+
+    #[test]
+    fn always_on_partial_failure_keeps_the_mode_but_shows_an_error() {
+        let mut st = AppState::initial();
+        let _ = st.update(Message::AlwaysOnFinished(
+            true,
+            Ok(AlwaysOnOutcome {
+                message: "항상 켜두기를 활성화했지만 일부 단계가 실패했습니다 (활성 풀 시작 실패 — Codex: x)."
+                    .to_string(),
+                partial_failure: true,
+            }),
+        ));
+        assert!(st.always_on, "autostart is registered: the mode is on");
+        assert!(st.toast.as_ref().is_some_and(|t| t.is_error), "never a success toast");
+        // A failed toggle leaves the mode as it was.
+        let _ = st.update(Message::AlwaysOnFinished(false, Err("해제 실패".to_string())));
+        assert!(st.always_on);
+        assert!(st.toast.as_ref().is_some_and(|t| t.is_error));
+    }
+
+    #[test]
+    fn remote_byok_enable_without_a_key_keeps_the_known_key_state() {
+        let mut st = AppState::initial();
+        let pool = st.selected_pool;
+        st.detail.byok.has_key = true;
+        st.detail.byok.api_key = String::new();
+        let _ = st.update(Message::ByokEnableFinished(
+            pool,
+            Ok(ByokActionOutcome {
+                enabled: true,
+                generated: true,
+                api_key: String::new(),
+                base_url: "http://127.0.0.1:3456/byok".to_string(),
+                message: format!("원격 서버에 BYOK를 켰습니다. {}", backend::REMOTE_BYOK_KEY_HIDDEN_NOTICE),
+            }),
+        ));
+        assert!(st.detail.byok.enabled);
+        assert!(st.detail.byok.has_key, "an omitted remote key is not \"no key\"");
+        let toast = st.toast.as_ref().unwrap();
+        assert!(!toast.is_error);
+        assert!(toast.message.contains(backend::REMOTE_BYOK_KEY_HIDDEN_NOTICE));
     }
 
     #[test]
