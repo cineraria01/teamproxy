@@ -754,11 +754,14 @@ async fn launch_local_server(
             let mut child = blocking(ops, move |o| o.spawn_server(pool, &cfg_path, &launch))
                 .await?
                 .map_err(|e| os_err(&context, e))?;
+            // The daemon is this very binary, which records `.server.json` as a pool server and as
+            // a relay alike: ready only once that record names the verified child — an open port
+            // alone (a relay binds before it writes the record) would hand back an unrecorded pid.
             let ready = wait_ready(
                 ops,
                 config_path,
                 new_port,
-                Readiness::of(is_remote_client),
+                Readiness::VerifiedServer,
                 timeouts.ready,
                 Some(&mut child),
             )
@@ -945,6 +948,9 @@ mod tests {
         /// A spawned child that neither comes up nor exits: it only records `.server.json`
         /// (`start_as`) without passing the identity check or opening its port.
         spawn_hangs: bool,
+        /// A spawned child that opens its port at once but records `.server.json` only a moment
+        /// later — what a relay does (bind, then write the record).
+        spawn_records_late: bool,
         /// Pids of spawned children the lifecycle killed.
         killed: Arc<Mutex<Vec<u32>>>,
         calls: Mutex<Vec<String>>,
@@ -1067,6 +1073,14 @@ mod tests {
             if self.spawn_hangs {
                 if let Some((cfg, pid, port)) = start {
                     record_state(&cfg, pid, port);
+                }
+            } else if self.spawn_records_late {
+                if let Some((cfg, pid, port)) = start {
+                    self.add_server(pid, Some(listen(port)));
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(300));
+                        record_state(&cfg, pid, port);
+                    });
                 }
             } else if !self.spawn_exits {
                 self.start_server();
@@ -1401,6 +1415,27 @@ mod tests {
         assert!(matches!(err, LifecycleError::NotReady { .. }), "{err:?}");
         assert_eq!(*fake.killed.lock().unwrap(), [84]);
         assert_eq!(read_server_state(&cfg).map(|s| s.pid), Some(99));
+    }
+
+    #[tokio::test]
+    async fn lifecycle_relay_daemon_is_ready_only_once_its_record_names_the_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let port = free_port();
+        let cfg = write_config(dir.path(), port, true);
+        let (fake, ops) = fake_ops(Fake {
+            default_config: dir.path().join("default.json"),
+            spawn_records_late: true,
+            ..Fake::default()
+        });
+        *fake.start_as.lock().unwrap() = Some((cfg.clone(), 85, port));
+        let report = restart_local_server_with(&ops, PoolKind::Anthropic, &cfg, port, &ServerLaunch::new("/bin/tp"), FAST)
+            .await
+            .unwrap();
+        assert_eq!(report.plan, RestartPlan::Daemon);
+        // The relay's port opened before its `.server.json`: the start is reported only once the
+        // record names the child, so the caller (and a later `stop`) can always find its pid.
+        assert_eq!(read_server_state(&cfg).map(|s| s.pid), Some(85));
+        assert!(fake.killed.lock().unwrap().is_empty());
     }
 
     fn override_launch(port: u16) -> ServerLaunch {
