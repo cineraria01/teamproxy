@@ -4,7 +4,8 @@ use crate::launchd::{
     exit_wait, find_entry, legacy_running_detail, legacy_services_from, parse_launchctl_list,
     plan_install_rollback, plan_restart_legacy, plan_retire_legacy, plan_service_install,
     plan_service_start, plan_service_stop, plan_stop_legacy, plist_env_value,
-    pool_for_service_label, render_plist, step_labels, xml_escape, LaunchctlEntry, LaunchctlStep,
+    pool_for_service_label, render_plist, restarted_labels, step_labels, xml_escape,
+    LaunchctlEntry, LaunchctlStep,
     RetirePlan, RunningJob,
 };
 use crate::{ProcessIdentity, ServiceConfig, ServiceStatus};
@@ -277,7 +278,9 @@ pub fn restart_legacy_services(pool: &str) -> Result<Vec<crate::LegacyService>> 
     let legacy = legacy_services_from(pool, None, &launchctl_entries()?, existing_plist);
     let steps = plan_restart_legacy(&legacy, legacy_exit_wait);
     run_steps(&steps).context("failed to restart legacy LaunchAgent")?;
-    Ok(legacy_state_of(pool, &step_labels(&steps)))
+    // Only the agent that was kickstarted/bootstrapped: duplicates that were just booted out
+    // were not restarted.
+    Ok(legacy_state_of(pool, &restarted_labels(&steps)))
 }
 
 /// Backups of retired legacy plists (outside `LaunchAgents`, which launchd loads wholesale at login).
@@ -305,9 +308,8 @@ pub fn retire_legacy_services(pool: &str) -> Result<Vec<crate::LegacyService>> {
 }
 
 pub fn service_install(config: &ServiceConfig) -> Result<ServiceStatus> {
-    if let Some(parent) = config.log_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    // Before launchd opens `StandardOutPath` with its own umask (0644): directory 0700, log 0600.
+    crate::prepare_service_log(config)?;
     // A legacy agent on the same port would make the new KeepAlive service crash-loop on EADDRINUSE.
     let retire = plan_retire_for(&config.pool, Some(&config.label))?;
     run_retire(&retire)?;
@@ -870,7 +872,8 @@ pub(crate) enum SingleInstanceOutcome {
 
 pub(crate) struct SingleInstanceGuard {
     _lock_file: fs::File,
-    sock_path: PathBuf,
+    /// The activation socket, when one could be set up (the lock protects either way).
+    sock_path: Option<PathBuf>,
     shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
     slot: std::sync::Arc<crate::ActivationSlot>,
     thread: Option<thread::JoinHandle<()>>,
@@ -886,11 +889,15 @@ impl Drop for SingleInstanceGuard {
     fn drop(&mut self) {
         self.shutdown
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        let _ = std::os::unix::net::UnixStream::connect(&self.sock_path);
+        let Some(sock_path) = &self.sock_path else {
+            return;
+        };
+        // Wake the listener so it sees `shutdown`.
+        let _ = std::os::unix::net::UnixStream::connect(sock_path);
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
-        let _ = fs::remove_file(&self.sock_path);
+        let _ = fs::remove_file(sock_path);
     }
 }
 
@@ -945,6 +952,23 @@ pub(crate) fn acquire_single_instance(
     app_name: &str,
     notify_existing: bool,
 ) -> Result<SingleInstanceOutcome> {
+    acquire_single_instance_with(dir, app_name, notify_existing, |uid| {
+        single_instance_socket_path(dir, app_name, uid)
+    })
+}
+
+/// [`acquire_single_instance`] with the socket path lookup injected (the test seam).
+///
+/// The lock alone is the single-instance protection; the socket only carries "show the window"
+/// requests. So the lock is taken first, and a socket that cannot be set up (no usable path or
+/// directory, bind failure) never costs the protection: the primary keeps the lock without an
+/// activation listener, a secondary simply cannot notify.
+fn acquire_single_instance_with(
+    dir: &Path,
+    app_name: &str,
+    notify_existing: bool,
+    socket_path: impl FnOnce(u32) -> Result<PathBuf>,
+) -> Result<SingleInstanceOutcome> {
     use std::io::Read;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::sync::{
@@ -968,43 +992,56 @@ pub(crate) fn acquire_single_instance(
         use std::os::unix::fs::MetadataExt;
         lock_file.metadata()?.uid()
     };
-    let sock_path = single_instance_socket_path(dir, app_name, uid)?;
     match lock_file.try_lock() {
         Ok(()) => {
-            if sock_path.exists() {
-                let _ = fs::remove_file(&sock_path);
-            }
-            let listener = UnixListener::bind(&sock_path).with_context(|| {
-                format!(
-                    "failed to bind single-instance socket {}",
-                    sock_path.display()
-                )
-            })?;
-            let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
-
+            let bound = socket_path(uid).and_then(|sock_path| {
+                if sock_path.exists() {
+                    let _ = fs::remove_file(&sock_path);
+                }
+                let listener = UnixListener::bind(&sock_path).with_context(|| {
+                    format!(
+                        "failed to bind single-instance socket {}",
+                        sock_path.display()
+                    )
+                })?;
+                let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
+                Ok((sock_path, listener))
+            });
             let shutdown = Arc::new(AtomicBool::new(false));
             let slot = Arc::new(crate::ActivationSlot::new());
-            let shutdown_bg = Arc::clone(&shutdown);
-            let slot_bg = Arc::clone(&slot);
-            let handle = thread::Builder::new()
-                .name(format!("{app_name}-single-instance"))
-                .spawn(move || {
-                    for conn in listener.incoming() {
-                        if shutdown_bg.load(Ordering::SeqCst) {
-                            break;
-                        }
-                        if let Ok(mut stream) = conn {
-                            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-                            let mut buf = [0u8; 32];
-                            if let Ok(n) = stream.read(&mut buf) {
-                                if buf[..n].starts_with(b"SHOW") {
-                                    slot_bg.trigger();
+            let (sock_path, handle) = match bound {
+                Ok((sock_path, listener)) => {
+                    let shutdown_bg = Arc::clone(&shutdown);
+                    let slot_bg = Arc::clone(&slot);
+                    let handle = thread::Builder::new()
+                        .name(format!("{app_name}-single-instance"))
+                        .spawn(move || {
+                            for conn in listener.incoming() {
+                                if shutdown_bg.load(Ordering::SeqCst) {
+                                    break;
+                                }
+                                if let Ok(mut stream) = conn {
+                                    let _ = stream
+                                        .set_read_timeout(Some(Duration::from_millis(500)));
+                                    let mut buf = [0u8; 32];
+                                    if let Ok(n) = stream.read(&mut buf) {
+                                        if buf[..n].starts_with(b"SHOW") {
+                                            slot_bg.trigger();
+                                        }
+                                    }
                                 }
                             }
-                        }
-                    }
-                })
-                .ok();
+                        })
+                        .ok();
+                    (Some(sock_path), handle)
+                }
+                Err(err) => {
+                    eprintln!(
+                        "single-instance activation listener unavailable (duplicate launches are still blocked): {err:#}"
+                    );
+                    (None, None)
+                }
+            };
 
             Ok(SingleInstanceOutcome::Primary(SingleInstanceGuard {
                 _lock_file: lock_file,
@@ -1018,6 +1055,9 @@ pub(crate) fn acquire_single_instance(
             if !notify_existing {
                 return Ok(SingleInstanceOutcome::Secondary { notified: false });
             }
+            let Ok(sock_path) = socket_path(uid) else {
+                return Ok(SingleInstanceOutcome::Secondary { notified: false });
+            };
             let mut notified = false;
             for _ in 0..10 {
                 if let Ok(mut stream) = UnixStream::connect(&sock_path) {
@@ -1033,5 +1073,35 @@ pub(crate) fn acquire_single_instance(
             Ok(SingleInstanceOutcome::Secondary { notified })
         }
         Err(fs::TryLockError::Error(err)) => Err(err.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_instance_protection_survives_a_socket_path_failure() {
+        let dir = std::env::temp_dir().join(format!("tp-sock-fail-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let no_socket = |_uid: u32| -> Result<PathBuf> { Err(anyhow!("no socket path short enough")) };
+        let primary = match acquire_single_instance_with(&dir, "tp-test-nosock", true, no_socket).unwrap() {
+            SingleInstanceOutcome::Primary(guard) => guard,
+            SingleInstanceOutcome::Secondary { .. } => panic!("first launch must be primary"),
+        };
+        assert!(primary.sock_path.is_none() && primary.thread.is_none());
+        // A second launch is still blocked by the lock, it just cannot ask for the window.
+        for notify in [true, false] {
+            match acquire_single_instance_with(&dir, "tp-test-nosock", notify, no_socket).unwrap() {
+                SingleInstanceOutcome::Secondary { notified } => assert!(!notified),
+                SingleInstanceOutcome::Primary(_) => panic!("duplicate launch must be refused"),
+            }
+        }
+        drop(primary);
+        assert!(matches!(
+            acquire_single_instance_with(&dir, "tp-test-nosock", true, no_socket).unwrap(),
+            SingleInstanceOutcome::Primary(_)
+        ));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -770,19 +770,20 @@ pub fn package_windows(target: Option<&str>) -> Result<()> {
     let dist = root.join("dist");
     fs::create_dir_all(&dist)?;
     let zip_path = dist.join(format!("TeamProxy-{VERSION}-windows-{}.zip", arch_label(target)));
-    let file = File::create(&zip_path)?;
-    let mut zip = ZipWriter::new(file);
-    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    write_archive_atomically(&zip_path, |file| {
+        let mut zip = ZipWriter::new(file);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
 
-    for (name, path) in [("teamproxy-gui.exe", &gui_bin), ("teamproxy.exe", &cli_bin)] {
-        zip.start_file(name, opts)?;
-        // Stream the binary instead of loading it whole into memory.
-        let mut f = File::open(path).with_context(|| format!("파일 열기 실패: {}", path.display()))?;
-        std::io::copy(&mut f, &mut zip)?;
-    }
-    zip.start_file("README.txt", opts)?;
-    zip.write_all(readme_release_txt().as_bytes())?;
-    zip.finish()?;
+        for (name, path) in [("teamproxy-gui.exe", &gui_bin), ("teamproxy.exe", &cli_bin)] {
+            zip.start_file(name, opts)?;
+            // Stream the binary instead of loading it whole into memory.
+            let mut f = File::open(path).with_context(|| format!("파일 열기 실패: {}", path.display()))?;
+            std::io::copy(&mut f, &mut zip)?;
+        }
+        zip.start_file("README.txt", opts)?;
+        zip.write_all(readme_release_txt().as_bytes())?;
+        Ok(zip.finish()?)
+    })?;
 
     println!("[xtask] Windows ZIP 패키징 완료: {}", zip_path.display());
     generate_checksums(&dist)?;
@@ -799,10 +800,15 @@ struct LinuxPackagePlan {
     archive: String,
 }
 
+///
+/// `host_os` is the building host (`std::env::consts::OS`): a binary built without a target is a
+/// host binary, so on a non-Linux host every packaged binary needs an explicit Linux target —
+/// otherwise a Mach-O/PE file would ship under a `linux` archive name.
 fn plan_linux_package(
     target: Option<&str>,
     cli_only: bool,
     cli_target: Option<&str>,
+    host_os: &str,
 ) -> Result<LinuxPackagePlan> {
     for t in [target, cli_target].into_iter().flatten() {
         if !t.contains("-linux") {
@@ -810,6 +816,21 @@ fn plan_linux_package(
         }
     }
     let cli = cli_target.or(target);
+    if host_os != "linux" {
+        if cli.is_none() {
+            bail!(
+                "package-linux: 이 호스트({host_os})에서는 CLI가 호스트용으로 빌드됩니다 — \
+                 --cli-target 또는 --target으로 Linux 타깃을 지정하세요 \
+                 (예: --cli-target x86_64-unknown-linux-musl)"
+            );
+        }
+        if !cli_only && target.is_none() {
+            bail!(
+                "package-linux: 이 호스트({host_os})에서는 GUI가 호스트용으로 빌드됩니다 — \
+                 --target으로 Linux 타깃을 지정하거나 --cli-only를 쓰세요"
+            );
+        }
+    }
     let archive = if cli_only {
         // `-musl`: a static CLI that runs on any glibc (e.g. Ubuntu 22.04 / GLIBC 2.35).
         let libc = if cli.is_some_and(|t| t.contains("musl")) { "-musl" } else { "" };
@@ -833,8 +854,13 @@ fn append_text(tar_builder: &mut tar::Builder<GzEncoder<File>>, name: &str, text
     Ok(())
 }
 
-pub fn package_linux(target: Option<&str>, cli_only: bool, cli_target: Option<&str>) -> Result<()> {
-    let plan = plan_linux_package(target, cli_only, cli_target)?;
+pub fn package_linux(
+    target: Option<&str>,
+    cli_only: bool,
+    cli_target: Option<&str>,
+    host_os: &str,
+) -> Result<()> {
+    let plan = plan_linux_package(target, cli_only, cli_target, host_os)?;
     let root = workspace_root();
     let gui_bin = match &plan.gui {
         Some(gui_target) => {
@@ -848,27 +874,53 @@ pub fn package_linux(target: Option<&str>, cli_only: bool, cli_target: Option<&s
     let dist = root.join("dist");
     fs::create_dir_all(&dist)?;
     let tgz_path = dist.join(&plan.archive);
-    let file = File::create(&tgz_path)?;
-    let enc = GzEncoder::new(file, Compression::default());
-    let mut tar_builder = tar::Builder::new(enc);
+    write_archive_atomically(&tgz_path, |file| {
+        let enc = GzEncoder::new(file, Compression::default());
+        let mut tar_builder = tar::Builder::new(enc);
 
-    if let Some(gui_bin) = &gui_bin {
-        tar_builder.append_path_with_name(gui_bin, "teamproxy-gui")?;
-    }
-    tar_builder.append_path_with_name(&cli_bin, "teamproxy")?;
-    let readme = if gui_bin.is_some() {
-        readme_release_txt().replace("\r\n", "\n")
-    } else {
-        readme_cli_txt()
-    };
-    append_text(&mut tar_builder, "README.txt", &readme)?;
+        if let Some(gui_bin) = &gui_bin {
+            tar_builder.append_path_with_name(gui_bin, "teamproxy-gui")?;
+        }
+        tar_builder.append_path_with_name(&cli_bin, "teamproxy")?;
+        let readme = if gui_bin.is_some() {
+            readme_release_txt().replace("\r\n", "\n")
+        } else {
+            readme_cli_txt()
+        };
+        append_text(&mut tar_builder, "README.txt", &readme)?;
 
-    let enc = tar_builder.into_inner()?;
-    enc.finish()?;
+        Ok(tar_builder.into_inner()?.finish()?)
+    })?;
 
     println!("[xtask] Linux tar.gz 패키징 완료: {}", tgz_path.display());
     generate_checksums(&dist)?;
     Ok(())
+}
+
+/// Where [`write_archive_atomically`] builds `archive` before it is complete: the same name plus
+/// `.tmp`, which [`is_current_release_archive`] never matches, so a half-written archive is never
+/// checksummed.
+fn archive_temp_path(archive: &Path) -> PathBuf {
+    let mut name = archive.file_name().unwrap_or_default().to_os_string();
+    name.push(".tmp");
+    archive.with_file_name(name)
+}
+
+/// Build a release archive in its `.tmp` file and move it to `archive` only after `write` finished
+/// it (and it is flushed to disk). On any failure the temp file is removed and an existing
+/// `archive` from an earlier run is left as it was — never replaced by a truncated one.
+fn write_archive_atomically(archive: &Path, write: impl FnOnce(File) -> Result<File>) -> Result<()> {
+    let tmp = archive_temp_path(archive);
+    let result = (|| {
+        let file = File::create(&tmp).with_context(|| format!("임시 아카이브 만들기 실패: {}", tmp.display()))?;
+        write(file)?.sync_all()?;
+        fs::rename(&tmp, archive)
+            .with_context(|| format!("아카이브 이름 바꾸기 실패: {} → {}", tmp.display(), archive.display()))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
 }
 
 /// A release archive of the current version (`TeamProxy-<ver>-….{dmg,zip,tar.gz}`); archives
@@ -1155,29 +1207,91 @@ mod tests {
     #[test]
     fn linux_package_names_cli_only_and_musl_archives() {
         let v = VERSION;
+        let linux = "linux";
         // --cli-only with a musl CLI target: static CLI archive, marked `-musl`.
-        let p = plan_linux_package(None, true, Some("x86_64-unknown-linux-musl")).unwrap();
+        let p = plan_linux_package(None, true, Some("x86_64-unknown-linux-musl"), linux).unwrap();
         assert_eq!(p.archive, format!("TeamProxy-{v}-linux-x64-musl-cli.tar.gz"));
         assert_eq!(p.gui, None, "--cli-only never builds the GUI");
         assert_eq!(p.cli_target.as_deref(), Some("x86_64-unknown-linux-musl"));
         // --cli-only falls back to --target for the CLI.
-        let p = plan_linux_package(Some("aarch64-unknown-linux-musl"), true, None).unwrap();
+        let p = plan_linux_package(Some("aarch64-unknown-linux-musl"), true, None, linux).unwrap();
         assert_eq!(p.archive, format!("TeamProxy-{v}-linux-arm64-musl-cli.tar.gz"));
         assert_eq!(p.cli_target.as_deref(), Some("aarch64-unknown-linux-musl"));
         // --cli-only for a glibc target: no `-musl` mark.
-        let p = plan_linux_package(Some("x86_64-unknown-linux-gnu"), true, None).unwrap();
+        let p = plan_linux_package(Some("x86_64-unknown-linux-gnu"), true, None, linux).unwrap();
         assert_eq!(p.archive, format!("TeamProxy-{v}-linux-x64-cli.tar.gz"));
         // Full desktop package: GUI for the host, CLI for --cli-target, regular archive name.
-        let p = plan_linux_package(None, false, Some("x86_64-unknown-linux-musl")).unwrap();
+        let p = plan_linux_package(None, false, Some("x86_64-unknown-linux-musl"), linux).unwrap();
         assert_eq!(p.gui, Some(None));
         assert_eq!(p.cli_target.as_deref(), Some("x86_64-unknown-linux-musl"));
         assert_eq!(p.archive, format!("TeamProxy-{v}-linux-{}.tar.gz", arch_label(None)));
-        // Defaults: host GUI + host CLI.
-        let p = plan_linux_package(None, false, None).unwrap();
+        // Defaults on a Linux host: host GUI + host CLI.
+        let p = plan_linux_package(None, false, None, linux).unwrap();
         assert_eq!((p.gui, p.cli_target), (Some(None), None));
         // Non-Linux triples are refused.
-        assert!(plan_linux_package(None, true, Some("x86_64-pc-windows-msvc")).is_err());
-        assert!(plan_linux_package(Some("aarch64-apple-darwin"), false, None).is_err());
+        assert!(plan_linux_package(None, true, Some("x86_64-pc-windows-msvc"), linux).is_err());
+        assert!(plan_linux_package(Some("aarch64-apple-darwin"), false, None, linux).is_err());
+    }
+
+    #[test]
+    fn linux_package_on_a_non_linux_host_requires_linux_targets_for_host_builds() {
+        for host in ["macos", "windows"] {
+            // --cli-only without any target would ship a host (Mach-O/PE) CLI as `linux`.
+            let err = plan_linux_package(None, true, None, host).unwrap_err().to_string();
+            assert!(err.contains(host) && err.contains("--cli-target"), "{err}");
+            // The full package would do the same with the GUI, even with --cli-target.
+            let err = plan_linux_package(None, false, Some("x86_64-unknown-linux-musl"), host)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("GUI") && err.contains("--target"), "{err}");
+            assert!(plan_linux_package(None, false, None, host).is_err());
+            // Explicit Linux targets are cross builds: fine on any host.
+            let p = plan_linux_package(None, true, Some("x86_64-unknown-linux-musl"), host).unwrap();
+            assert_eq!(p.cli_target.as_deref(), Some("x86_64-unknown-linux-musl"));
+            let p = plan_linux_package(Some("aarch64-unknown-linux-gnu"), true, None, host).unwrap();
+            assert_eq!(p.cli_target.as_deref(), Some("aarch64-unknown-linux-gnu"));
+            let p = plan_linux_package(Some("x86_64-unknown-linux-gnu"), false, None, host).unwrap();
+            assert_eq!(p.gui, Some(Some("x86_64-unknown-linux-gnu".to_string())));
+        }
+    }
+
+    #[test]
+    fn archives_are_written_to_a_temp_file_and_renamed_only_when_complete() {
+        let tmp = fresh_tmp("archive-atomic");
+        let archive = tmp.join(format!("TeamProxy-{VERSION}-linux-x64.tar.gz"));
+        let temp = archive_temp_path(&archive);
+        assert_eq!(
+            temp.file_name().unwrap().to_string_lossy(),
+            format!("TeamProxy-{VERSION}-linux-x64.tar.gz.tmp")
+        );
+        assert!(!is_current_release_archive(&temp.file_name().unwrap().to_string_lossy()));
+
+        // A failure midway: no final archive, no temp file, and the checksum list stays empty.
+        let err = write_archive_atomically(&archive, |mut f| {
+            f.write_all(b"half an archive")?;
+            assert!(temp.exists(), "written to the temp file, not the final name");
+            bail!("tar append failed")
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("tar append failed"));
+        assert!(!archive.exists() && !temp.exists());
+        let sums = fs::read_to_string(generate_checksums(&tmp).unwrap()).unwrap();
+        assert!(sums.is_empty(), "{sums}");
+
+        // Success: the complete archive appears under its final name, the temp file is gone.
+        write_archive_atomically(&archive, |mut f| {
+            f.write_all(b"complete archive")?;
+            Ok(f)
+        })
+        .unwrap();
+        assert_eq!(fs::read(&archive).unwrap(), b"complete archive");
+        assert!(!temp.exists());
+
+        // A later failed run never replaces (or truncates) the earlier complete archive.
+        assert!(write_archive_atomically(&archive, |_| bail!("zip finish failed")).is_err());
+        assert_eq!(fs::read(&archive).unwrap(), b"complete archive");
+        assert!(!temp.exists());
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]

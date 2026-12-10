@@ -172,7 +172,8 @@ After=network-online.target
 [Service]
 Type=simple
 ExecStart={exec_start}
-{env_lines}Restart=always
+{env_lines}UMask=0077
+Restart=always
 RestartSec=3
 StandardOutput=append:{log}
 StandardError=append:{log}
@@ -184,9 +185,8 @@ WantedBy=default.target
 }
 
 pub fn service_install(config: &ServiceConfig) -> Result<ServiceStatus> {
-    if let Some(parent) = config.log_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    // Before systemd opens `append:` with its own umask (0644): directory 0700, log 0600.
+    crate::prepare_service_log(config)?;
     fs::create_dir_all(systemd_user_dir())?;
     let path = unit_path(&config.label);
     write_atomic_file(&path, render_unit(config)?.as_bytes(), false)?;
@@ -210,20 +210,57 @@ pub fn service_install(config: &ServiceConfig) -> Result<ServiceStatus> {
     service_status(&config.label)
 }
 
-/// `LoadState` of a user unit (`loaded`, `not-found`, `masked`, …): locale-independent, unlike
-/// the error text of a failed `systemctl` call.
-fn unit_load_state(label: &str) -> Result<String> {
-    let out = Command::new("systemctl")
-        .args(["--user", "show", "-p", "LoadState", "--value", label])
+/// What one `systemctl` call returned (the process ran; it may still have failed).
+#[derive(Debug, Clone, Default)]
+struct SystemctlRun {
+    success: bool,
+    stdout: String,
+    stderr: String,
+}
+
+/// `Err` only when `systemctl` could not be started at all (not installed, not on `PATH`).
+type SystemctlResult = std::io::Result<SystemctlRun>;
+
+/// `systemctl <args>` with stdin closed and both outputs captured.
+fn run_systemctl(args: &[&str]) -> SystemctlResult {
+    Command::new("systemctl")
+        .args(args)
+        .stdin(Stdio::null())
         .output()
-        .context("failed to run systemctl --user show")?;
-    if !out.status.success() {
-        return Err(anyhow!(
-            "systemctl show {label} failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+        .map(|out| SystemctlRun {
+            success: out.status.success(),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        })
+}
+
+/// How systemctl says it cannot reach a user manager at all (no D-Bus session, no
+/// `XDG_RUNTIME_DIR` — containers, WSL without systemd, SSH without lingering). These come from
+/// `log_error` in systemd's bus helpers and are not translated.
+const NO_USER_MANAGER_MARKERS: [&str; 3] = [
+    "Failed to connect to bus",
+    "Failed to connect to user scope bus",
+    "$DBUS_SESSION_BUS_ADDRESS and $XDG_RUNTIME_DIR not defined",
+];
+
+/// Whether a call failed because there is no systemd user manager to ask: `systemctl` could not
+/// be started, or it could not connect to the user bus. Such a failure says nothing about the
+/// unit, unlike every other failure.
+fn systemctl_unavailable(result: &SystemctlResult) -> bool {
+    match result {
+        Err(_) => true,
+        Ok(run) => {
+            !run.success && NO_USER_MANAGER_MARKERS.iter().any(|m| run.stderr.contains(m))
+        }
     }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Error text of a call that did not succeed.
+fn systemctl_failure(what: &str, result: &SystemctlResult) -> anyhow::Error {
+    match result {
+        Err(e) => anyhow!("failed to run systemctl {what}: {e}"),
+        Ok(run) => anyhow!("systemctl {what} failed: {}", run.stderr.trim()),
+    }
 }
 
 /// A failed `disable --now` is fine only when systemd does not know the unit at all.
@@ -232,44 +269,63 @@ fn disable_failure_is_absent_unit(load_state: &str) -> bool {
 }
 
 pub fn service_uninstall(label: &str) -> Result<()> {
-    let out = Command::new("systemctl")
-        .args(["--user", "disable", "--now", label])
-        .output()
-        .context("failed to run systemctl --user disable --now")?;
-    if !out.status.success() && !disable_failure_is_absent_unit(&unit_load_state(label)?) {
-        return Err(anyhow!(
-            "systemctl disable --now {label} failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+    uninstall_unit(label, &unit_path(label), &run_systemctl)
+}
+
+/// `service_uninstall` over an explicit unit file and `systemctl` runner (the test seam).
+///
+/// One rule decides whether a failed `systemctl` call is fatal: with no unit file on disk, a
+/// failure that only shows there is no systemd user manager here (`systemctl` missing, no user
+/// bus) means there is nothing to uninstall — never a failed uninstall. With the unit file on
+/// disk, every failure is reported (the service may still be registered and running).
+fn uninstall_unit(
+    label: &str,
+    unit: &Path,
+    systemctl: &dyn Fn(&[&str]) -> SystemctlResult,
+) -> Result<()> {
+    let unit_on_disk = fs::symlink_metadata(unit).is_ok();
+    let absent_without_manager = |result: &SystemctlResult| !unit_on_disk && systemctl_unavailable(result);
+
+    let disable = systemctl(&["--user", "disable", "--now", label]);
+    if !matches!(&disable, Ok(run) if run.success) {
+        if absent_without_manager(&disable) {
+            return Ok(());
+        }
+        // `LoadState` (`loaded`, `not-found`, `masked`, …) is locale-independent, unlike the
+        // error text of the failed `disable`.
+        let load = systemctl(&["--user", "show", "-p", "LoadState", "--value", label]);
+        if absent_without_manager(&load) {
+            return Ok(());
+        }
+        let load_state = match &load {
+            Ok(run) if run.success => run.stdout.trim().to_string(),
+            _ => return Err(systemctl_failure(&format!("show {label}"), &load)),
+        };
+        if !disable_failure_is_absent_unit(&load_state) {
+            return Err(systemctl_failure(&format!("disable --now {label}"), &disable));
+        }
     }
     // Never delete the unit file of a server that is still running: it would keep the port with
     // no unit left to stop it.
-    let still_active = Command::new("systemctl")
-        .args(["--user", "is-active", "--quiet", label])
-        .status()
-        .context("failed to run systemctl --user is-active")?
-        .success();
-    if still_active {
-        return Err(anyhow!(
-            "{label} is still running after systemctl disable --now; unit file kept"
-        ));
+    let active = systemctl(&["--user", "is-active", "--quiet", label]);
+    match &active {
+        Ok(run) if run.success => {
+            return Err(anyhow!(
+                "{label} is still running after systemctl disable --now; unit file kept"
+            ));
+        }
+        Ok(_) => {}
+        Err(_) => return Err(systemctl_failure("--user is-active", &active)),
     }
-    let path = unit_path(label);
-    match fs::remove_file(&path) {
+    match fs::remove_file(unit) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            return Err(anyhow!(e).context(format!("failed to remove {}", path.display())));
+            return Err(anyhow!(e).context(format!("failed to remove {}", unit.display())));
         }
         _ => {}
     }
-    let out = Command::new("systemctl")
-        .args(["--user", "daemon-reload"])
-        .output()
-        .context("failed to run systemctl --user daemon-reload")?;
-    if !out.status.success() {
-        return Err(anyhow!(
-            "systemctl daemon-reload failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+    let reload = systemctl(&["--user", "daemon-reload"]);
+    if !matches!(&reload, Ok(run) if run.success) {
+        return Err(systemctl_failure("daemon-reload", &reload));
     }
     Ok(())
 }
@@ -781,7 +837,8 @@ pub(crate) enum SingleInstanceOutcome {
 
 pub(crate) struct SingleInstanceGuard {
     _lock_file: fs::File,
-    sock_path: PathBuf,
+    /// The activation socket, when one could be set up (the lock protects either way).
+    sock_path: Option<PathBuf>,
     shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
     slot: std::sync::Arc<crate::ActivationSlot>,
     thread: Option<thread::JoinHandle<()>>,
@@ -797,11 +854,15 @@ impl Drop for SingleInstanceGuard {
     fn drop(&mut self) {
         self.shutdown
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        let _ = std::os::unix::net::UnixStream::connect(&self.sock_path);
+        let Some(sock_path) = &self.sock_path else {
+            return;
+        };
+        // Wake the listener so it sees `shutdown`.
+        let _ = std::os::unix::net::UnixStream::connect(sock_path);
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
-        let _ = fs::remove_file(&self.sock_path);
+        let _ = fs::remove_file(sock_path);
     }
 }
 
@@ -856,6 +917,23 @@ pub(crate) fn acquire_single_instance(
     app_name: &str,
     notify_existing: bool,
 ) -> Result<SingleInstanceOutcome> {
+    acquire_single_instance_with(dir, app_name, notify_existing, |uid| {
+        single_instance_socket_path(dir, app_name, uid)
+    })
+}
+
+/// [`acquire_single_instance`] with the socket path lookup injected (the test seam).
+///
+/// The lock alone is the single-instance protection; the socket only carries "show the window"
+/// requests. So the lock is taken first, and a socket that cannot be set up (no usable path or
+/// directory, bind failure) never costs the protection: the primary keeps the lock without an
+/// activation listener, a secondary simply cannot notify.
+fn acquire_single_instance_with(
+    dir: &Path,
+    app_name: &str,
+    notify_existing: bool,
+    socket_path: impl FnOnce(u32) -> Result<PathBuf>,
+) -> Result<SingleInstanceOutcome> {
     use std::io::Read;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::sync::{
@@ -879,43 +957,56 @@ pub(crate) fn acquire_single_instance(
         use std::os::unix::fs::MetadataExt;
         lock_file.metadata()?.uid()
     };
-    let sock_path = single_instance_socket_path(dir, app_name, uid)?;
     match lock_file.try_lock() {
         Ok(()) => {
-            if sock_path.exists() {
-                let _ = fs::remove_file(&sock_path);
-            }
-            let listener = UnixListener::bind(&sock_path).with_context(|| {
-                format!(
-                    "failed to bind single-instance socket {}",
-                    sock_path.display()
-                )
-            })?;
-            let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
-
+            let bound = socket_path(uid).and_then(|sock_path| {
+                if sock_path.exists() {
+                    let _ = fs::remove_file(&sock_path);
+                }
+                let listener = UnixListener::bind(&sock_path).with_context(|| {
+                    format!(
+                        "failed to bind single-instance socket {}",
+                        sock_path.display()
+                    )
+                })?;
+                let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
+                Ok((sock_path, listener))
+            });
             let shutdown = Arc::new(AtomicBool::new(false));
             let slot = Arc::new(crate::ActivationSlot::new());
-            let shutdown_bg = Arc::clone(&shutdown);
-            let slot_bg = Arc::clone(&slot);
-            let handle = thread::Builder::new()
-                .name(format!("{app_name}-single-instance"))
-                .spawn(move || {
-                    for conn in listener.incoming() {
-                        if shutdown_bg.load(Ordering::SeqCst) {
-                            break;
-                        }
-                        if let Ok(mut stream) = conn {
-                            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-                            let mut buf = [0u8; 32];
-                            if let Ok(n) = stream.read(&mut buf) {
-                                if buf[..n].starts_with(b"SHOW") {
-                                    slot_bg.trigger();
+            let (sock_path, handle) = match bound {
+                Ok((sock_path, listener)) => {
+                    let shutdown_bg = Arc::clone(&shutdown);
+                    let slot_bg = Arc::clone(&slot);
+                    let handle = thread::Builder::new()
+                        .name(format!("{app_name}-single-instance"))
+                        .spawn(move || {
+                            for conn in listener.incoming() {
+                                if shutdown_bg.load(Ordering::SeqCst) {
+                                    break;
+                                }
+                                if let Ok(mut stream) = conn {
+                                    let _ = stream
+                                        .set_read_timeout(Some(Duration::from_millis(500)));
+                                    let mut buf = [0u8; 32];
+                                    if let Ok(n) = stream.read(&mut buf) {
+                                        if buf[..n].starts_with(b"SHOW") {
+                                            slot_bg.trigger();
+                                        }
+                                    }
                                 }
                             }
-                        }
-                    }
-                })
-                .ok();
+                        })
+                        .ok();
+                    (Some(sock_path), handle)
+                }
+                Err(err) => {
+                    eprintln!(
+                        "single-instance activation listener unavailable (duplicate launches are still blocked): {err:#}"
+                    );
+                    (None, None)
+                }
+            };
 
             Ok(SingleInstanceOutcome::Primary(SingleInstanceGuard {
                 _lock_file: lock_file,
@@ -929,6 +1020,9 @@ pub(crate) fn acquire_single_instance(
             if !notify_existing {
                 return Ok(SingleInstanceOutcome::Secondary { notified: false });
             }
+            let Ok(sock_path) = socket_path(uid) else {
+                return Ok(SingleInstanceOutcome::Secondary { notified: false });
+            };
             let mut notified = false;
             for _ in 0..10 {
                 if let Ok(mut stream) = UnixStream::connect(&sock_path) {
@@ -1053,6 +1147,175 @@ mod tests {
         for state in ["loaded", "masked", "error", "bad-setting", ""] {
             assert!(!disable_failure_is_absent_unit(state), "{state:?}");
         }
+    }
+
+    #[test]
+    fn unit_sets_a_private_umask_for_the_service() {
+        let unit = render_unit(&unit_config("/c.json")).unwrap();
+        let service = unit.split("[Service]").nth(1).unwrap().split("[Install]").next().unwrap();
+        assert!(service.contains("\nUMask=0077\n"), "{unit}");
+        assert_eq!(unit.matches("UMask=").count(), 1);
+    }
+
+    /// A scripted `systemctl`: answers each call by its verb, records every call.
+    struct FakeSystemctl {
+        calls: std::cell::RefCell<Vec<String>>,
+        answer: Box<dyn Fn(&str) -> SystemctlResult>,
+    }
+
+    impl FakeSystemctl {
+        fn new(answer: impl Fn(&str) -> SystemctlResult + 'static) -> Self {
+            Self { calls: Default::default(), answer: Box::new(answer) }
+        }
+        fn run(&self, args: &[&str]) -> SystemctlResult {
+            // `--user <verb> …`: answer by the verb.
+            let verb = args.get(1).copied().unwrap_or_default().to_string();
+            self.calls.borrow_mut().push(args.join(" "));
+            (self.answer)(&verb)
+        }
+        fn verbs(&self) -> Vec<String> {
+            self.calls
+                .borrow()
+                .iter()
+                .map(|c| c.split(' ').nth(1).unwrap_or_default().to_string())
+                .collect()
+        }
+    }
+
+    fn ok(stdout: &str) -> SystemctlResult {
+        Ok(SystemctlRun { success: true, stdout: stdout.to_string(), stderr: String::new() })
+    }
+
+    fn failed(stderr: &str) -> SystemctlResult {
+        Ok(SystemctlRun { success: false, stdout: String::new(), stderr: stderr.to_string() })
+    }
+
+    fn not_installed() -> SystemctlResult {
+        Err(std::io::Error::new(std::io::ErrorKind::NotFound, "No such file or directory"))
+    }
+
+    const NO_BUS: &str = "Failed to connect to bus: No medium found";
+    const NO_BUS_ENV: &str =
+        "Failed to connect to user scope bus via local transport: $DBUS_SESSION_BUS_ADDRESS and $XDG_RUNTIME_DIR not defined (consider using --machine=<user>@.host --user to connect to bus of other user)";
+
+    /// A unit path inside a fresh test directory; `present` writes a unit file there.
+    fn test_unit(tag: &str, present: bool) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("tp-uninstall-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let unit = dir.join("teamclaude.service");
+        if present {
+            fs::write(&unit, render_unit(&unit_config("/c.json")).unwrap()).unwrap();
+        }
+        (dir, unit)
+    }
+
+    #[test]
+    fn uninstall_without_systemctl_or_user_bus_succeeds_when_no_unit_file_exists() {
+        // systemctl not installed / not on PATH: the very first call cannot start.
+        let (dir, unit) = test_unit("no-systemctl", false);
+        let fake = FakeSystemctl::new(|_| not_installed());
+        uninstall_unit("teamclaude", &unit, &|a| fake.run(a)).unwrap();
+        assert_eq!(fake.verbs(), vec!["disable"], "nothing else is attempted");
+
+        // systemctl present, but no user manager to talk to (no D-Bus / XDG_RUNTIME_DIR).
+        for stderr in [NO_BUS, NO_BUS_ENV] {
+            let fake = FakeSystemctl::new(move |_| failed(stderr));
+            uninstall_unit("teamclaude", &unit, &|a| fake.run(a)).unwrap();
+            assert_eq!(fake.verbs(), vec!["disable"]);
+        }
+
+        // `disable` fails for another reason, then the `LoadState` lookup finds no user bus
+        // (the `unit_load_state` path): the same rule.
+        let show_answers: [fn() -> SystemctlResult; 2] = [|| failed(NO_BUS), not_installed];
+        for show in show_answers {
+            let fake = FakeSystemctl::new(move |verb| match verb {
+                "disable" => failed("Unit file teamclaude.service does not exist."),
+                _ => show(),
+            });
+            uninstall_unit("teamclaude", &unit, &|a| fake.run(a)).unwrap();
+            assert_eq!(fake.verbs(), vec!["disable", "show"]);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uninstall_of_an_unknown_unit_with_a_working_systemd_still_cleans_up() {
+        let (dir, unit) = test_unit("not-found", false);
+        let fake = FakeSystemctl::new(|verb| match verb {
+            "disable" => failed("Failed to disable unit: Unit file teamclaude.service does not exist."),
+            "show" => ok("not-found\n"),
+            "is-active" => failed(""),
+            _ => ok(""),
+        });
+        uninstall_unit("teamclaude", &unit, &|a| fake.run(a)).unwrap();
+        assert_eq!(fake.verbs(), vec!["disable", "show", "is-active", "daemon-reload"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uninstall_with_a_unit_file_on_disk_reports_every_systemctl_failure() {
+        // systemctl cannot run: the registered unit cannot be stopped → error, file kept.
+        let (dir, unit) = test_unit("present", true);
+        let fake = FakeSystemctl::new(|_| not_installed());
+        let err = uninstall_unit("teamclaude", &unit, &|a| fake.run(a)).unwrap_err();
+        assert!(format!("{err:#}").contains("failed to run systemctl"), "{err:#}");
+        assert!(unit.exists(), "unit file kept");
+
+        // No user bus: likewise an error, not "absent".
+        let fake = FakeSystemctl::new(|_| failed(NO_BUS));
+        let err = uninstall_unit("teamclaude", &unit, &|a| fake.run(a)).unwrap_err();
+        assert!(format!("{err:#}").contains("No medium found"), "{err:#}");
+        assert!(unit.exists());
+
+        // `disable` fails for a known unit: the disable error is propagated.
+        let fake = FakeSystemctl::new(|verb| match verb {
+            "disable" => failed("Access denied"),
+            "show" => ok("loaded\n"),
+            _ => ok(""),
+        });
+        let err = uninstall_unit("teamclaude", &unit, &|a| fake.run(a)).unwrap_err();
+        assert!(format!("{err:#}").contains("disable --now teamclaude failed: Access denied"), "{err:#}");
+        assert_eq!(fake.verbs(), vec!["disable", "show"]);
+        assert!(unit.exists());
+
+        // Still running after a successful disable: refused, file kept.
+        let fake = FakeSystemctl::new(|_| ok(""));
+        let err = uninstall_unit("teamclaude", &unit, &|a| fake.run(a)).unwrap_err();
+        assert!(format!("{err:#}").contains("still running"), "{err:#}");
+        assert!(unit.exists());
+
+        // The normal path: disabled, inactive → file removed, daemon reloaded.
+        let fake = FakeSystemctl::new(|verb| if verb == "is-active" { failed("") } else { ok("") });
+        uninstall_unit("teamclaude", &unit, &|a| fake.run(a)).unwrap();
+        assert!(!unit.exists());
+        assert_eq!(fake.verbs(), vec!["disable", "is-active", "daemon-reload"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_instance_protection_survives_a_socket_path_failure() {
+        let dir = std::env::temp_dir().join(format!("tp-sock-fail-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let no_socket = |_uid: u32| -> Result<PathBuf> { Err(anyhow!("no socket path short enough")) };
+        let primary = match acquire_single_instance_with(&dir, "tp-test-nosock", true, no_socket).unwrap() {
+            SingleInstanceOutcome::Primary(guard) => guard,
+            SingleInstanceOutcome::Secondary { .. } => panic!("first launch must be primary"),
+        };
+        assert!(primary.sock_path.is_none() && primary.thread.is_none());
+        // A second launch is still blocked by the lock, it just cannot ask for the window.
+        for notify in [true, false] {
+            match acquire_single_instance_with(&dir, "tp-test-nosock", notify, no_socket).unwrap() {
+                SingleInstanceOutcome::Secondary { notified } => assert!(!notified),
+                SingleInstanceOutcome::Primary(_) => panic!("duplicate launch must be refused"),
+            }
+        }
+        drop(primary);
+        assert!(matches!(
+            acquire_single_instance_with(&dir, "tp-test-nosock", true, no_socket).unwrap(),
+            SingleInstanceOutcome::Primary(_)
+        ));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

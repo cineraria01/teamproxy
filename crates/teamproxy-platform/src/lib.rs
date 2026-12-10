@@ -190,6 +190,8 @@ pub(crate) mod launchd {
     <true/>
     <key>ThrottleInterval</key>
     <integer>10</integer>
+    <key>Umask</key>
+    <integer>63</integer>
     <key>StandardOutPath</key>
     <string>{log}</string>
     <key>StandardErrorPath</key>
@@ -633,6 +635,20 @@ pub(crate) mod launchd {
         steps
     }
 
+    /// Labels a plan really (re)starts — `kickstart`ed, after a `bootstrap` when unloaded — in
+    /// order and without repeats. Agents the plan only boots out (and waits for) are not in it.
+    pub(crate) fn restarted_labels(steps: &[LaunchctlStep]) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for step in steps {
+            if let S::Kickstart { label, .. } = step {
+                if !out.contains(label) {
+                    out.push(label.clone());
+                }
+            }
+        }
+        out
+    }
+
     /// Labels a plan acts on, in order and without repeats.
     pub(crate) fn step_labels(steps: &[LaunchctlStep]) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
@@ -988,10 +1004,38 @@ pub fn create_unique_private_dir(parent: &Path, prefix: &str) -> Result<PathBuf>
     ))
 }
 
-/// The private scratch root for short-lived secret workspaces: `default_config_dir()/tmp`
-/// (never the shared system temp dir). Callers pass it to [`create_unique_private_dir`].
+/// The private scratch root for short-lived secret workspaces: `default_config_dir()/teamproxy/tmp`
+/// — teamproxy's own directory, never the shared system temp dir nor a generic `~/.config/tmp`
+/// another app may own (its permissions are tightened to 0700). Callers pass it to
+/// [`create_unique_private_dir`].
 pub fn private_temp_root() -> PathBuf {
-    default_config_dir().join("tmp")
+    default_config_dir().join("teamproxy").join("tmp")
+}
+
+/// Value from `cache`, else from `lookup` — cached only when the lookup succeeded, so a
+/// transient failure is retried next time instead of being remembered for the whole process.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn cached_on_success<T: Clone>(
+    cache: &std::sync::Mutex<Option<T>>,
+    lookup: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    let mut slot = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(value) = slot.as_ref() {
+        return Some(value.clone());
+    }
+    let value = lookup()?;
+    *slot = Some(value.clone());
+    Some(value)
+}
+
+/// Prepare an OS service's log file before the service is registered: the service manager
+/// (systemd `append:`, launchd `StandardOutPath`) would otherwise create it with its default
+/// umask (0644) and the directory 0755, while daemon logs may carry account e-mails. Uses the
+/// single rule of [`open_private_log_file`] (directory 0700, file 0600, an old 0644 file
+/// corrected in place, contents kept).
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+pub(crate) fn prepare_service_log(config: &ServiceConfig) -> Result<()> {
+    open_private_log_file(&config.log_path).map(drop)
 }
 
 /// Whether `path` is readable/writable by its owner only. Unix: `Some(mode & 0o077 == 0)`;
@@ -1342,7 +1386,7 @@ mod tests {
             assert_eq!(mode(&a), 0o700);
             assert_eq!(mode(&parent), 0o700);
         }
-        assert_eq!(private_temp_root(), default_config_dir().join("tmp"));
+        assert_eq!(private_temp_root(), default_config_dir().join("teamproxy").join("tmp"));
         let _ = std::fs::remove_dir_all(parent.parent().unwrap());
     }
 
@@ -1368,6 +1412,59 @@ mod tests {
         open_private_log_file(&log).unwrap().write_all(b"two\n").unwrap();
         assert_eq!(std::fs::read_to_string(&log).unwrap(), "one\ntwo\n");
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn service_install_prepares_a_private_log_and_tightens_an_old_0644_one() {
+        let base = unique_test_dir("service-log");
+        let dir = base.join("logs");
+        let config = ServiceConfig {
+            pool: "claude".to_string(),
+            label: "teamclaude".to_string(),
+            program: PathBuf::from("/bin/teamproxy"),
+            args: Vec::new(),
+            env: Vec::new(),
+            log_path: dir.join("claude.log"),
+        };
+        // Fresh: directory and file are created before the service manager ever sees them.
+        prepare_service_log(&config).unwrap();
+        assert!(config.log_path.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&dir), 0o700);
+            assert_eq!(mode(&config.log_path), 0o600);
+            // A log an older install (or the service manager) left 0644/0755 is corrected,
+            // its contents kept.
+            std::fs::write(&config.log_path, b"old line\n").unwrap();
+            std::fs::set_permissions(&config.log_path, std::fs::Permissions::from_mode(0o644))
+                .unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            prepare_service_log(&config).unwrap();
+            assert_eq!(mode(&config.log_path), 0o600);
+            assert_eq!(mode(&dir), 0o700);
+            assert_eq!(std::fs::read_to_string(&config.log_path).unwrap(), "old line\n");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cached_on_success_retries_failures_and_keeps_the_first_success() {
+        let cache = std::sync::Mutex::new(None::<String>);
+        let mut calls = 0;
+        assert_eq!(cached_on_success(&cache, || { calls += 1; None }), None);
+        // A failure is not remembered: the next call looks up again.
+        assert_eq!(
+            cached_on_success(&cache, || { calls += 1; Some("S-1-5-21-1".to_string()) }),
+            Some("S-1-5-21-1".to_string())
+        );
+        // A success is: no further lookups, even one that would fail.
+        assert_eq!(
+            cached_on_success(&cache, || { calls += 1; None }),
+            Some("S-1-5-21-1".to_string())
+        );
+        assert_eq!(calls, 2);
     }
 
     #[cfg(unix)]
@@ -1611,6 +1708,57 @@ mod tests {
             log_path: PathBuf::from("/tmp/l.log"),
         });
         assert_eq!(launchd::plist_env_value(&no_env, SERVICE_CONFIG_ENV), None);
+    }
+
+    #[test]
+    fn plist_sets_a_private_umask_for_the_daemon() {
+        let plist = launchd::render_plist(&ServiceConfig {
+            pool: "claude".to_string(),
+            label: "com.teamproxy.claude".to_string(),
+            program: PathBuf::from("/bin/teamproxy"),
+            args: vec!["server".to_string()],
+            env: Vec::new(),
+            log_path: PathBuf::from("/Users/u/Library/Logs/teamproxy/claude.log"),
+        });
+        // 63 = 0o077: everything the job creates (incl. a recreated log) is owner-only.
+        assert!(plist.contains("    <key>Umask</key>\n    <integer>63</integer>\n"), "{plist}");
+        // Inside the top-level dict, not the environment dict.
+        let umask = plist.find("<key>Umask</key>").unwrap();
+        assert!(umask > plist.find("<key>KeepAlive</key>").unwrap());
+        assert!(umask < plist.rfind("</dict>").unwrap());
+    }
+
+    #[test]
+    fn restart_legacy_reports_only_the_agent_it_restarted() {
+        use launchd::LaunchctlStep as S;
+        let wait = |_: &LegacyService| Duration::from_secs(20);
+        let build_plist = "/a/com.hyeongsu.teambuild.plist";
+        let cursor_plist = "/a/com.hyeongsu.teamcursor.plist";
+        // One running, one only loaded: the loaded one is booted out, the running one kickstarted.
+        let olds = vec![
+            legacy("com.hyeongsu.teambuild", Some(build_plist), true, None),
+            legacy("com.hyeongsu.teamcursor", Some(cursor_plist), true, Some(5)),
+        ];
+        let steps = launchd::plan_restart_legacy(&olds, wait);
+        assert_eq!(
+            launchd::restarted_labels(&steps),
+            vec!["com.hyeongsu.teamcursor".to_string()]
+        );
+        // Every label the plan touches, by contrast, includes the booted-out duplicate.
+        assert_eq!(launchd::step_labels(&steps).len(), 2);
+        // Bootstrapped from a plist: the kickstart after it counts.
+        let stopped = vec![legacy("com.hyeongsu.teambuild", Some(build_plist), false, None)];
+        assert_eq!(
+            launchd::restarted_labels(&launchd::plan_restart_legacy(&stopped, wait)),
+            vec!["com.hyeongsu.teambuild".to_string()]
+        );
+        // Only boot-outs: nothing restarted.
+        let only_bootout = vec![
+            S::Bootout { label: "x".into() },
+            S::WaitExit { label: "x".into(), pid: 1, timeout: Duration::from_secs(1) },
+        ];
+        assert!(launchd::restarted_labels(&only_bootout).is_empty());
+        assert!(launchd::restarted_labels(&[]).is_empty());
     }
 
     fn legacy(label: &str, plist: Option<&str>, loaded: bool, pid: Option<u32>) -> LegacyService {

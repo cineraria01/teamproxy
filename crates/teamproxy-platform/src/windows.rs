@@ -390,10 +390,12 @@ pub(crate) fn file_is_private(_path: &Path) -> Option<bool> {
     None
 }
 
-/// SID of the current user (`whoami /user`), looked up once per process.
-fn current_user_sid() -> Option<&'static str> {
-    static SID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    SID.get_or_init(|| {
+/// SID of the current user (`whoami /user`). Only a successful lookup is cached: a transient
+/// `whoami` failure (e.g. antivirus, a busy system at login) is retried by the next secret write
+/// instead of disabling the ACL restriction for the rest of the process.
+fn current_user_sid() -> Option<String> {
+    static SID: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    crate::cached_on_success(&SID, || {
         let out = hidden_command("whoami")
             .args(["/user", "/fo", "csv", "/nh"])
             .output()
@@ -403,7 +405,6 @@ fn current_user_sid() -> Option<&'static str> {
         }
         parse_whoami_sid(&String::from_utf8_lossy(&out.stdout))
     })
-    .as_deref()
 }
 
 /// Replace inherited ACEs with a single full-control entry for the current user (by SID, so a
