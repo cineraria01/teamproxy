@@ -897,9 +897,10 @@ impl Drop for SingleInstanceGuard {
             }
             let _ = fs::remove_file(sock_path);
         }
-        // Release the flock on the open file description immediately instead of waiting for
-        // close(): a concurrently spawning child (fork/posix_spawn before O_CLOEXEC takes
-        // effect) can momentarily keep the description open and hold the lock past Drop.
+        // Explicitly unlock the open file description before closing our fd: Rust opens the
+        // lock file with O_CLOEXEC so a child closes it on exec, but during the fork-to-exec
+        // window a concurrently spawning child still references the same open file description
+        // and close() alone would leave the flock held past Drop.
         let _ = self._lock_file.unlock();
     }
 }
@@ -1105,6 +1106,30 @@ mod tests {
             acquire_single_instance_with(&dir, "tp-test-nosock", true, no_socket).unwrap(),
             SingleInstanceOutcome::Primary(_)
         ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_instance_drop_unlocks_even_with_cloned_lock_fd() {
+        let dir = std::env::temp_dir().join(format!("tp-unlock-dup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let no_socket = |_uid: u32| -> Result<PathBuf> { Err(anyhow!("no socket")) };
+        let primary = match acquire_single_instance_with(&dir, "tp-test-dup", true, no_socket).unwrap() {
+            SingleInstanceOutcome::Primary(guard) => guard,
+            SingleInstanceOutcome::Secondary { .. } => panic!("first launch must be primary"),
+        };
+        // Hold a cloned fd to the same open file description (simulating a child in the
+        // fork-to-exec window) across Drop: without explicit unlock(), flock stays held.
+        let _dup = primary._lock_file.try_clone().unwrap();
+        drop(primary);
+        assert!(
+            matches!(
+                acquire_single_instance_with(&dir, "tp-test-dup", true, no_socket).unwrap(),
+                SingleInstanceOutcome::Primary(_)
+            ),
+            "Drop must unlock the open file description even while a cloned fd stays open"
+        );
+        drop(_dup);
         let _ = fs::remove_dir_all(&dir);
     }
 }

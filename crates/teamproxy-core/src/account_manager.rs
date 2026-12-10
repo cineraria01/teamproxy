@@ -480,6 +480,10 @@ struct ManagerState {
     /// account may differ from it (a one-off retry or model bypass); the current pick moving
     /// away from it is a switch that drains the serving account.
     serving_home: Option<u64>,
+    /// Single-active-account: the `manual_account_id` in effect when the busy serving period
+    /// began. A manual pick that was already active before a one-off model bypass or retry
+    /// started must not drain that bypass; only a manual pick changed *after* it started does.
+    serving_manual: Option<u64>,
     single_active_account: bool,
     manual_account_id: Option<u64>,
     switch_threshold: f64,
@@ -723,6 +727,7 @@ impl AccountManager {
                 current_index: 0,
                 serving_account_id: None,
                 serving_home: None,
+                serving_manual: None,
                 single_active_account: provider == PoolKind::Codex,
                 manual_account_id: None,
                 switch_threshold,
@@ -4469,8 +4474,9 @@ impl ManagerState {
 
     /// Single-active-account: the busy serving account must drain — it takes no more requests,
     /// so it reaches idle even under steady load and the pool continues where it must go:
-    /// - a manual pick is set and is not the serving account (including a busy one-off retry
-    ///   or model bypass account while the user picks the original or another account);
+    /// - a manual pick changed *after* this serving period started and is not the serving
+    ///   account (a manual pick that was already set before a one-off model bypass or retry
+    ///   started still lets concurrent bypass traffic join the busy account);
     /// - without a manual pick, the current pick moved away from the pick the busy serving
     ///   period started under (re-evaluation, unusable current);
     /// - a queued request cannot be taken by the busy account (it excludes it, needs a model
@@ -4480,11 +4486,12 @@ impl ManagerState {
         let Some(sid) = self.serving_busy_id() else {
             return false;
         };
-        let pick_moved = match self.manual_account_id {
-            Some(mid) => mid != sid,
-            None => self.accounts.get(self.current_index).map(|a| a.id) != self.serving_home,
-        };
-        if pick_moved {
+        let current_id = self.accounts.get(self.current_index).map(|a| a.id);
+        let manual_moved = self
+            .manual_account_id
+            .is_some_and(|mid| self.manual_account_id != self.serving_manual && mid != sid);
+        let home_moved = self.manual_account_id.is_none() && current_id != self.serving_home;
+        if manual_moved || home_moved {
             return true;
         }
         let sid_uuid = self.account_by_id(sid).and_then(|a| a.account_uuid.clone());
@@ -4536,6 +4543,7 @@ impl ManagerState {
         if self.serving_busy_id().is_none() {
             self.serving_account_id = Some(id);
             self.serving_home = self.accounts.get(self.current_index).map(|a| a.id);
+            self.serving_manual = self.manual_account_id;
         }
         self.accounts[idx].inflight += 1;
         Some(AcquiredAccount::from(&self.accounts[idx]))
@@ -6867,6 +6875,46 @@ mod tests {
         assert_eq!(am.state.lock().unwrap().serving_account_id, Some(got.id));
         let more = am.acquire_account(None, 0, None, None, None).await.unwrap();
         assert_eq!(more.name, "a");
+    }
+
+    #[tokio::test]
+    async fn codex_manual_pick_model_bypass_is_still_joined() {
+        let am = manager(
+            PoolKind::Codex,
+            vec![acct("codex", "a"), acct("codex", "b"), acct("codex", "c")],
+        );
+        let ids = ids_of(&am);
+        // User already manually pinned `a`, which does not support `gpt-x`.
+        assert!(am.use_account("a").ok);
+        am.mark_model_unsupported(ids[0], "gpt-x", 60_000);
+
+        let first = am
+            .acquire_account(None, 0, None, Some("gpt-x"), None)
+            .await
+            .unwrap();
+        assert_eq!(first.name, "b");
+        // Concurrent `gpt-x` (and any other request `b` can serve) must join `b` instead of
+        // serializing to concurrency 1 behind the pre-existing manual pick on `a`.
+        let second = am
+            .acquire_account(None, 0, None, Some("gpt-x"), None)
+            .await
+            .expect("second bypass request joins busy bypass account");
+        assert_eq!(second.name, "b");
+        assert_eq!(inflight_of(&am, first.id), 2);
+
+        // Changing the manual pick *after* the bypass started (to `c`) drains `b` immediately.
+        assert!(am.use_account("c").ok);
+        assert!(am
+            .acquire_account(None, 0, None, Some("gpt-x"), None)
+            .await
+            .is_none());
+        am.release_account(first.id);
+        am.release_account(second.id);
+        let after = am
+            .acquire_account(None, 0, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(after.name, "c");
     }
 
     #[tokio::test]

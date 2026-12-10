@@ -217,15 +217,23 @@ pub enum LaunchIntent {
 /// The one `--port` / `--host` override rule. An OS service or legacy service always binds the
 /// address in its own definition, so only a background daemon can honour an override:
 /// - no override: the owner plan as it is;
-/// - starting with an override: a [`RestartPlan::Daemon`] (never a service that would come up on
-///   the configured port while the caller waits for the override port);
-/// - restarting a service/legacy-owned server with an override: refused (`Err(owner plan)`) —
-///   stopping it for a daemon would only get it respawned on the configured port.
-pub fn plan_launch(plan: RestartPlan, has_override: bool, intent: LaunchIntent) -> Result<RestartPlan, RestartPlan> {
-    match (plan, has_override, intent) {
-        (plan, false, _) => Ok(plan),
-        (RestartPlan::Daemon, true, _) | (_, true, LaunchIntent::Start) => Ok(RestartPlan::Daemon),
-        (owner, true, LaunchIntent::Restart) => Err(owner),
+/// - starting with an override while no owning service/legacy is running: a [`RestartPlan::Daemon`]
+///   (never a service that would come up on the configured port while the caller waits for the
+///   override port, and never stopping an already-running service);
+/// - starting with an override while an owning service/legacy IS already running, or restarting
+///   a service/legacy-owned server with an override: refused (`Err(owner plan)`) — never stop a
+///   running service or spawn a conflicting daemon on the same config.
+pub fn plan_launch(
+    plan: RestartPlan,
+    has_override: bool,
+    intent: LaunchIntent,
+    owner_running: bool,
+) -> Result<RestartPlan, RestartPlan> {
+    match (plan, has_override, intent, owner_running) {
+        (plan, false, _, _) => Ok(plan),
+        (RestartPlan::Daemon, true, _, _) => Ok(RestartPlan::Daemon),
+        (_, true, LaunchIntent::Start, false) => Ok(RestartPlan::Daemon),
+        (owner, true, _, _) => Err(owner),
     }
 }
 
@@ -440,18 +448,25 @@ mod tests {
     #[test]
     fn port_override_runs_a_daemon_on_start_and_is_refused_for_a_service_restart() {
         let svc = RestartPlan::Service("teamproxy.claude".into());
-        // No override: the owner plan, whatever the intent.
+        // No override: the owner plan, whatever the intent or running state.
         for intent in [LaunchIntent::Start, LaunchIntent::Restart] {
-            assert_eq!(plan_launch(svc.clone(), false, intent), Ok(svc.clone()));
-            assert_eq!(plan_launch(RestartPlan::Legacy, false, intent), Ok(RestartPlan::Legacy));
-            assert_eq!(plan_launch(RestartPlan::Daemon, true, intent), Ok(RestartPlan::Daemon));
+            for running in [false, true] {
+                assert_eq!(plan_launch(svc.clone(), false, intent, running), Ok(svc.clone()));
+                assert_eq!(plan_launch(RestartPlan::Legacy, false, intent, running), Ok(RestartPlan::Legacy));
+                assert_eq!(plan_launch(RestartPlan::Daemon, true, intent, running), Ok(RestartPlan::Daemon));
+            }
         }
-        // Start + override: a daemon binds the override instead of the service's configured port.
-        assert_eq!(plan_launch(svc.clone(), true, LaunchIntent::Start), Ok(RestartPlan::Daemon));
-        assert_eq!(plan_launch(RestartPlan::Legacy, true, LaunchIntent::Start), Ok(RestartPlan::Daemon));
+        // Start + override while the owning service/legacy is stopped: run a daemon beside it.
+        assert_eq!(plan_launch(svc.clone(), true, LaunchIntent::Start, false), Ok(RestartPlan::Daemon));
+        assert_eq!(plan_launch(RestartPlan::Legacy, true, LaunchIntent::Start, false), Ok(RestartPlan::Daemon));
+        // Start + override while the owning service/legacy is already running: refused (never stop it).
+        assert_eq!(plan_launch(svc.clone(), true, LaunchIntent::Start, true), Err(svc.clone()));
+        assert_eq!(plan_launch(RestartPlan::Legacy, true, LaunchIntent::Start, true), Err(RestartPlan::Legacy));
         // Restart + override of a service/legacy-owned server: refused, naming the owner.
-        assert_eq!(plan_launch(svc.clone(), true, LaunchIntent::Restart), Err(svc));
-        assert_eq!(plan_launch(RestartPlan::Legacy, true, LaunchIntent::Restart), Err(RestartPlan::Legacy));
+        for running in [false, true] {
+            assert_eq!(plan_launch(svc.clone(), true, LaunchIntent::Restart, running), Err(svc.clone()));
+            assert_eq!(plan_launch(RestartPlan::Legacy, true, LaunchIntent::Restart, running), Err(RestartPlan::Legacy));
+        }
     }
 
     #[test]

@@ -153,6 +153,8 @@ pub trait SpawnedServer: Send {
     fn exit_status(&mut self) -> Option<String>;
     /// Where its output goes, for error messages.
     fn log_path(&self) -> Option<PathBuf>;
+    /// PID of the spawned child process, when known.
+    fn pid(&self) -> Option<u32>;
     /// Let it run on after this call (the exit is still reaped).
     fn detach(self: Box<Self>);
     /// Kill it if it is still alive, and reap it; `Some(pid)` when it was killed. Only this
@@ -214,6 +216,10 @@ impl SpawnedServer for SystemChild {
 
     fn log_path(&self) -> Option<PathBuf> {
         Some(self.log.clone())
+    }
+
+    fn pid(&self) -> Option<u32> {
+        Some(self.child.id())
     }
 
     fn detach(self: Box<Self>) {
@@ -483,7 +489,12 @@ async fn wait_ready(
             Readiness::PortOpen => port_accepts_tcp(port).await,
             Readiness::VerifiedServer => {
                 let probe = probe_local_server_with(ops, config_path, port).await;
-                probe.port_open && probe.verified_state.is_some()
+                let expected_pid = child.as_deref().and_then(|c| c.pid());
+                probe.port_open
+                    && probe
+                        .verified_state
+                        .as_ref()
+                        .is_some_and(|s| expected_pid.is_none_or(|p| s.pid == p))
             }
         };
         if up {
@@ -724,7 +735,10 @@ async fn launch_local_server(
     let server_pid = probe_local_server_with(ops, config_path, port).await.verified_pid();
     let own = ownership(ops, pool, config_path).await?;
     let owner = plan_restart(own.owns_config, own.service.as_ref(), &own.legacy, server_pid);
-    let plan = plan_launch(owner, launch.has_override(), intent)
+    let owner_running = own.owns_config
+        && (own.service.as_ref().is_some_and(|s| s.installed && s.running)
+            || own.legacy.iter().any(|l| l.running));
+    let plan = plan_launch(owner, launch.has_override(), intent, owner_running)
         .map_err(|owner| LifecycleError::OverrideNeedsDaemon { owner })?;
     let mut report = RestartReport { plan: plan.clone(), port: new_port, stopped: None, legacy_restarted: Vec::new() };
 
@@ -747,8 +761,10 @@ async fn launch_local_server(
             wait_ready(ops, config_path, new_port, Readiness::PortOpen, timeouts.ready, None).await?;
         }
         RestartPlan::Daemon => {
-            report.stopped = Some(stop_local_server_with(ops, pool, config_path, port).await?);
-            wait_until_server_down_with(ops, config_path, port, timeouts.stop).await?;
+            if intent == LaunchIntent::Restart {
+                report.stopped = Some(stop_local_server_with(ops, pool, config_path, port).await?);
+                wait_until_server_down_with(ops, config_path, port, timeouts.stop).await?;
+            }
             let context = format!("프록시 서버 실행 실패({})", launch.cli_bin.display());
             let (cfg_path, launch) = (config_path.to_path_buf(), launch.clone());
             let mut child = blocking(ops, move |o| o.spawn_server(pool, &cfg_path, &launch))
@@ -986,6 +1002,9 @@ mod tests {
         }
         fn log_path(&self) -> Option<PathBuf> {
             Some(PathBuf::from("/tmp/fake-claude.log"))
+        }
+        fn pid(&self) -> Option<u32> {
+            (self.pid != 0).then_some(self.pid)
         }
         fn detach(self: Box<Self>) {}
         fn terminate(&mut self) -> Option<u32> {
@@ -1461,9 +1480,27 @@ mod tests {
         assert_eq!(r.plan, RestartPlan::Daemon);
         assert_eq!(r.port, want);
         let spawn = format!("spawn claude server --config {} --port {want}", cfg.display());
-        // (The daemon's stop step reads ownership again: a second `detect_legacy`.)
-        assert_eq!(fake.calls(), ["detect_legacy", "detect_legacy", spawn.as_str()], "never the service");
+        // Start never invokes the stop path: it leaves the stopped service untouched and spawns.
+        assert_eq!(fake.calls(), ["detect_legacy", spawn.as_str()], "never stops or restarts the service");
+        assert_eq!(report_stopped(&r), None);
         assert_eq!(read_server_state(&cfg).map(|s| (s.pid, s.port)), Some((86, want)));
+
+        // A loaded-but-stopped legacy LaunchAgent is likewise never booted out on Start + override.
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = write_config(dir.path(), cfg_port, false);
+        let want2 = free_port();
+        let (fake, ops) = fake_ops(Fake {
+            default_config: cfg.clone(),
+            legacy: vec![legacy(true, false, None)],
+            ..Fake::default()
+        });
+        *fake.start_as.lock().unwrap() = Some((cfg.clone(), 88, want2));
+        let r = start_local_server_with(&ops, PoolKind::Anthropic, &cfg, want2, &override_launch(want2), FAST)
+            .await
+            .unwrap();
+        assert_eq!(r.plan, RestartPlan::Daemon);
+        assert_eq!(r.port, want2);
+        assert!(!fake.calls().iter().any(|c| c == "stop_legacy"), "loaded legacy must not be stopped");
 
         // Without an override, starting goes through the owning service as before.
         let dir = tempfile::tempdir().unwrap();
@@ -1476,6 +1513,62 @@ mod tests {
             .unwrap();
         assert_eq!(r.plan, RestartPlan::Service("teamproxy.claude".into()));
         assert_eq!(fake.calls(), ["detect_legacy", "service_restart teamproxy.claude"]);
+    }
+
+    fn report_stopped(r: &RestartReport) -> Option<&StopReport> {
+        r.stopped.as_ref()
+    }
+
+    #[tokio::test]
+    async fn lifecycle_start_with_port_override_never_stops_a_running_service_or_legacy() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_port = free_port();
+        let cfg = write_config(dir.path(), cfg_port, false);
+
+        // Running OS service with NO `.server.json` (unverified): refused, never stopped.
+        let (fake, ops) = fake_ops(Fake { default_config: cfg.clone(), ..Fake::default() });
+        *fake.service.lock().unwrap() = Some(service_status(true, true, true, Some(91)));
+        let err = start_local_server_with(&ops, PoolKind::Anthropic, &cfg, free_port(), &override_launch(free_port()), FAST)
+            .await
+            .unwrap_err();
+        assert_eq!(err, LifecycleError::OverrideNeedsDaemon { owner: RestartPlan::Service("teamproxy.claude".into()) });
+        assert_eq!(fake.calls(), ["detect_legacy"], "must not stop or spawn");
+
+        // Running legacy service with NO `.server.json` (old build): refused, never stopped.
+        let (fake, ops) = fake_ops(Fake {
+            default_config: cfg.clone(),
+            legacy: vec![legacy(true, true, Some(92))],
+            ..Fake::default()
+        });
+        let err = start_local_server_with(&ops, PoolKind::Anthropic, &cfg, free_port(), &override_launch(free_port()), FAST)
+            .await
+            .unwrap_err();
+        assert_eq!(err, LifecycleError::OverrideNeedsDaemon { owner: RestartPlan::Legacy });
+        assert_eq!(fake.calls(), ["detect_legacy"], "must not stop_legacy or spawn");
+    }
+
+    #[tokio::test]
+    async fn lifecycle_daemon_ready_requires_record_to_name_the_spawned_child_pid() {
+        let dir = tempfile::tempdir().unwrap();
+        let port = free_port();
+        let cfg = write_config(dir.path(), port, false);
+        let (fake, ops) = fake_ops(Fake {
+            default_config: dir.path().join("default.json"),
+            spawn_hangs: true,
+            ..Fake::default()
+        });
+        // Another verified process (pid 99) already holds the port and `.server.json`;
+        // our spawned child (pid 98) never writes its own record, so wait_ready must not
+        // mistake pid 99's record for child 98's readiness.
+        fake.add_server(99, Some(listen(port)));
+        record_state(&cfg, 99, port);
+        *fake.start_as.lock().unwrap() = Some((dir.path().join("ignored.json"), 98, port));
+        let err = start_local_server_with(&ops, PoolKind::Anthropic, &cfg, port, &ServerLaunch::new("/bin/tp"), FAST)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, LifecycleError::NotReady { .. }), "{err:?}");
+        assert_eq!(*fake.killed.lock().unwrap(), [98]);
+        assert_eq!(read_server_state(&cfg).map(|s| s.pid), Some(99), "other daemon's record preserved");
     }
 
     #[tokio::test]
