@@ -6,6 +6,7 @@ members = [
     "crates/teamproxy-server",
     "crates/teamproxy-cli",
     "crates/teamproxy-gui",
+    "crates/teamproxy-testkit",
     "crates/xtask",
 ]
 

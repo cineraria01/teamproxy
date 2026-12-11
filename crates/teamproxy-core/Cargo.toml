@@ -36,3 +36,7 @@ zip.workspace = true
 
 [dev-dependencies]
 tempfile = "3.20"
+teamproxy-testkit = { path = "../teamproxy-testkit" }
+# `test-util`: paused-clock tests (`#[tokio::test(start_paused = true)]`) stand in a slow peer
+# without spending real time.
+tokio = { workspace = true, features = ["test-util"] }
