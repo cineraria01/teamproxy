@@ -6109,15 +6109,7 @@ mod tests {
         // An unreadable config file: the first round fails.
         std::fs::write(&cfg_path, "{ not json").unwrap();
         p.schedule(live_event(am, id, "1", "2"));
-        let mut planned = false;
-        for _ in 0..1000 {
-            if p.chains.lock().unwrap().get(&id).is_some_and(|c| !c.dirty) {
-                planned = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(planned, "the writer never took its first plan");
+        wait_until("the writer's first plan", || p.chains.lock().unwrap().get(&id).is_some_and(|c| !c.dirty)).await;
         let order = p.persist_lock.lock().await;
         assert!(p.chains.lock().unwrap().contains_key(&id), "a failed save keeps its chain");
         assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), "{ not json");
