@@ -5635,6 +5635,133 @@ mod tests {
         assert!(p.latest.lock().unwrap().is_empty());
     }
 
+    /// A server's shared state over `config` (no listener, no background tasks), for driving a
+    /// [`TokenPersister`] against a real account manager and config file.
+    fn test_shared(config: TeamProxyConfig, config_path: PathBuf, dir: &std::path::Path) -> Arc<ServerShared> {
+        let am = AccountManager::from_config(&config);
+        let warmup = WarmupController::new(am.clone(), &config, Some(config_path.clone()));
+        Arc::new(ServerShared {
+            byok_cfg: RwLock::new(normalize_byok_config_with_shared(config.byok.as_ref(), None)),
+            config: RwLock::new(config),
+            shared_byok_path: dir.join("teamproxy-byok.json"),
+            shared_byok_cache: Mutex::new(SharedByokCache {
+                last_bytes: None,
+                parsed: None,
+            }),
+            byok_stats: ByokStats::default(),
+            config_path: Some(config_path),
+            account_manager: am,
+            warmup,
+            host_tracker: HostTracker::new(),
+            http_client: build_http_client_with_timeouts(
+                HttpTimeouts {
+                    connect: None,
+                    read: None,
+                    total: None,
+                },
+                false,
+            )
+            .unwrap(),
+            active_requests: Arc::new(AtomicUsize::new(0)),
+            draining: Arc::new(AtomicBool::new(false)),
+            lifecycle_id: "test".to_string(),
+            shared_cooldown_until: Mutex::new(0),
+            agy_model_catalog: Mutex::new(AgyModelCatalog::default()),
+            remote_cache: Mutex::new(RemoteCache {
+                mtime: None,
+                remote: None,
+            }),
+            remote_failures: AtomicU32::new(0),
+            cursor_lane: None,
+            bind_is_loopback: true,
+            pending_upgrade: Mutex::new(None),
+        })
+    }
+
+    /// Audit atpw8lp-9g8gy4 (low 1): a refresh lands after an earlier save already carried the
+    /// newest-at-the-time token (at-4) to disk on its own CAS base, but before the next save
+    /// decides what to write. That save (event at-3→at-4) must not take the disk's at-4 — a link
+    /// of our own rotation chain whose refresh token is already spent — as "a newer disk
+    /// credential": the account has to stay on at-5 and at-5 has to reach the disk.
+    ///
+    /// The saves run one after another (as the save lock orders them) and the refresh is applied
+    /// between them, so the interleaving is fixed without sleeps or load. Expiries are unset, as
+    /// with same-second refreshes: `disk_is_staler` cannot tell the tokens apart.
+    #[tokio::test]
+    async fn a_refresh_between_saves_never_rolls_the_account_back_to_a_spent_chain_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join("teamgrok.json");
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Grok);
+        cfg.accounts = vec![teamproxy_core::config::AccountConfig {
+            id: "cfg-grok".to_string(),
+            name: "grok-1".to_string(),
+            account_type: "oauth".to_string(),
+            provider: Some("grok".to_string()),
+            access_token: Some("at-2".to_string()),
+            refresh_token: Some("rt-2".to_string()),
+            enabled: Some(true),
+            ..Default::default()
+        }];
+        teamproxy_core::config::save_config_atomic(&cfg_path, &cfg).unwrap();
+        let shared = test_shared(cfg, cfg_path.clone(), tmp.path());
+        let am = &shared.account_manager;
+        let id = am.list_all_accounts()[0].id;
+        let event = |prev: &str, new: &str| TokenRefreshEvent {
+            config_id: "cfg-grok".to_string(),
+            name: "grok-1".to_string(),
+            ..refresh_event(id, prev, new)
+        };
+        // A refresh as the account manager makes it: the live credential moves on and the
+        // newest event is recorded for the pending saves.
+        let refresh = |p: &TokenPersister, ev: &TokenRefreshEvent| {
+            let live = teamproxy_core::config::AccountConfig {
+                access_token: Some(ev.new_tokens.access_token.clone()),
+                refresh_token: ev.new_tokens.refresh_token.clone(),
+                ..Default::default()
+            };
+            assert!(am.adopt_disk_tokens(id, &live));
+            let mut latest = p.latest.lock().unwrap();
+            let entry = latest.entry(id).or_insert_with(|| LatestRefresh {
+                event: ev.clone(),
+                saves: 0,
+            });
+            entry.event = ev.clone();
+            entry.saves += 1;
+        };
+        let (shut_tx, shut_rx) = watch::channel(false);
+        let p = TokenPersister {
+            pool: PoolKind::Grok,
+            config_path: cfg_path.clone(),
+            shared: Arc::downgrade(&shared),
+            persist_lock: Arc::new(tokio::sync::Mutex::new(())),
+            latest: Arc::new(Mutex::new(HashMap::new())),
+            pending: Arc::new(AtomicUsize::new(0)),
+            shut_rx,
+            runtime: tokio::runtime::Handle::current(),
+        };
+        let (e3, e4, e5) = (event("2", "3"), event("3", "4"), event("4", "5"));
+
+        // at-2 → at-3 → at-4 before any save runs.
+        refresh(&p, &e3);
+        refresh(&p, &e4);
+        // save(e3): the account moved on to at-4, so at-4 is written on e3's base at-2.
+        p.save_once(&e3).await.unwrap();
+        let disk = load_config(&cfg_path).unwrap().unwrap().accounts[0].clone();
+        assert_eq!(disk.access_token.as_deref(), Some("at-4"));
+        // at-4 → at-5 lands before the next save decides what to write.
+        refresh(&p, &e5);
+        p.save_once(&e4).await.unwrap();
+        p.save_once(&e5).await.unwrap();
+
+        let live = am.list_all_accounts()[0].clone();
+        assert_eq!(live.credential, "at-5", "the account rolled back to a spent chain link");
+        assert_eq!(live.refresh_token.as_deref(), Some("rt-5"));
+        let disk = load_config(&cfg_path).unwrap().unwrap().accounts[0].clone();
+        assert_eq!(disk.access_token.as_deref(), Some("at-5"), "the newest token is on disk");
+        assert_eq!(disk.refresh_token.as_deref(), Some("rt-5"));
+        drop(shut_tx);
+    }
+
     #[tokio::test]
     async fn token_persister_forgets_removed_accounts_at_once() {
         let tmp = tempfile::tempdir().unwrap();
