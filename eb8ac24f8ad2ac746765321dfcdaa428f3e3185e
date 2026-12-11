@@ -1,0 +1,9 @@
+Lane: teamproxy-token-persist-race
+Coord: t147r
+Worked-on: hyeongsu-wsl claude-opus-5-5/high
+Audit: 1 pass 높음 0 중간 0 낮음 3
+Merged-by: mini-m6-4
+Verified-on: mini-m6-4 (직접)
+Bounced: 1 착지 실패(종료 1), 직접 검증(추측 실패)
+PR: #109
+Landed: 2026-12-11T19:21:51Z
