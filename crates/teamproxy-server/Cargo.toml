@@ -30,6 +30,9 @@ uuid.workspace = true
 
 [dev-dependencies]
 tempfile = "3.20"
+# `test-util`: paused-clock tests (`#[tokio::test(start_paused = true)]`) stand in a slow peer
+# without spending real time.
+tokio = { workspace = true, features = ["test-util"] }
 
 # Own `main`: the test binary doubles as the fake `cursor-agent` the OpenAI lane spawns
 # (re-executed with the lane's flags), so no script or extra shipped binary is needed.

@@ -1027,6 +1027,10 @@ mod tests {
         ready: Duration::from_millis(900),
     };
 
+    /// How many times the lifecycle finds a late-recording child's port open before the child
+    /// records `.server.json`: more ready polls than a sub-second ready wait allows.
+    const LATE_RECORD_PROBES: usize = 8;
+
     fn free_port() -> u16 {
         TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
     }
@@ -1082,8 +1086,9 @@ mod tests {
         /// A spawned child that neither comes up nor exits: it only records `.server.json`
         /// (`start_as`) without passing the identity check or opening its port.
         spawn_hangs: bool,
-        /// A spawned child that opens its port at once but records `.server.json` only a moment
-        /// later — what a relay does (bind, then write the record).
+        /// A spawned child that opens its port at once but records `.server.json` only after the
+        /// lifecycle has found the port open [`LATE_RECORD_PROBES`] times — what a relay does
+        /// (bind, then write the record), here slower than any short ready wait.
         spawn_records_late: bool,
         /// Pids of spawned children the lifecycle killed.
         killed: Arc<Mutex<Vec<u32>>>,
@@ -1213,9 +1218,15 @@ mod tests {
                 }
             } else if self.spawn_records_late {
                 if let Some((cfg, pid, port)) = start {
-                    self.add_server(pid, Some(listen(port)));
+                    let listener = listen(port);
+                    let prober = listener.try_clone().unwrap();
+                    self.add_server(pid, Some(listener));
+                    // The record follows the lifecycle's own probes, not a clock: every probe
+                    // connects, and only after the last one does the child write `.server.json`.
                     std::thread::spawn(move || {
-                        std::thread::sleep(Duration::from_millis(300));
+                        for _ in 0..LATE_RECORD_PROBES {
+                            let _ = prober.accept();
+                        }
                         record_state(&cfg, pid, port);
                     });
                 }
