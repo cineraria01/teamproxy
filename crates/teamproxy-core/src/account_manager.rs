@@ -3707,31 +3707,13 @@ fn find_live_account_by_identity(
     uuid: Option<&str>,
     name: &str,
 ) -> Option<usize> {
-    let clean_id = id.map(str::trim).filter(|s| !s.is_empty());
-    let clean_uuid = uuid.map(str::trim).filter(|s| !s.is_empty());
-    if let Some(target_id) = clean_id {
-        if let Some(pos) = accounts.iter().position(|a| a.config_id.trim() == target_id) {
-            return Some(pos);
-        }
-    }
-    if let Some(target_uuid) = clean_uuid {
-        if let Some(pos) = accounts
-            .iter()
-            .position(|a| a.account_uuid.as_deref().map(str::trim) == Some(target_uuid))
-        {
-            return Some(pos);
-        }
-    }
-    accounts.iter().position(|a| {
-        same_account_identity(
-            Some(a.config_id.as_str()),
-            a.account_uuid.as_deref(),
-            &a.name,
-            clean_id,
-            clean_uuid,
-            name,
-        )
-    })
+    crate::config::find_index_by_identity(
+        accounts,
+        |a| (Some(a.config_id.as_str()), a.account_uuid.as_deref(), &a.name),
+        id,
+        uuid,
+        name,
+    )
 }
 
 fn find_live_account_by_id_or_name(accounts: &[LiveAccount], target: &str) -> Option<usize> {
@@ -8252,5 +8234,33 @@ mod tests {
         assert_eq!(st.accounts[1].quota.unified7d, Some(0.31));
         assert_eq!(st.accounts[1].usage.total_requests, 29);
         assert_eq!(st.accounts[1].usage.total_output_tokens, 4567);
+    }
+
+    #[test]
+    fn sync_from_disk_identity_step1_and_step2_agree_when_ids_differ() {
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+        let mut a = acct("anthropic", "main [cine]");
+        a.id = "acc_old".to_string();
+        a.account_uuid = Some("uuid-shared-1".to_string());
+        cfg.accounts = vec![a];
+        let am = AccountManager::from_config(&cfg);
+        let orig_live_id = am.list_all_accounts()[0].id;
+
+        // Same id with a renamed display name updates in place.
+        let mut renamed = cfg.clone();
+        renamed.accounts[0].name = "main-renamed".to_string();
+        assert_eq!(am.sync_accounts_from_disk(&renamed), 0);
+        assert_eq!(am.list_all_accounts()[0].id, orig_live_id);
+
+        // Both sides carrying different non-empty ids are treated consistently as distinct
+        // accounts by both removal (step 1) and lookup (step 2) under `id -> uuid -> name`.
+        let mut replaced = renamed.clone();
+        replaced.accounts[0].id = "acc_different".to_string();
+        let added = am.sync_accounts_from_disk(&replaced);
+        assert_eq!(added, 1);
+        let st = am.state.lock().unwrap();
+        assert_eq!(st.accounts.len(), 1);
+        assert_ne!(st.accounts[0].id, orig_live_id);
+        assert_eq!(st.accounts[0].config_id, "acc_different");
     }
 }

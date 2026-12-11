@@ -764,8 +764,8 @@ pub fn validate_account_name(
     )
 }
 
-/// Internal unlocked loader returning `(config, account_ids_changed)`.
-fn load_config_unlocked(path: &Path) -> Result<Option<(TeamProxyConfig, bool)>> {
+/// Parse and adopt legacy top-level keys without mutating account ids or writing to disk.
+fn parse_config_file(path: &Path) -> Result<Option<TeamProxyConfig>> {
     match fs::read_to_string(path) {
         Ok(text) => {
             let mut cfg: TeamProxyConfig = parse_json_text(&text)?;
@@ -785,12 +785,20 @@ fn load_config_unlocked(path: &Path) -> Result<Option<(TeamProxyConfig, bool)>> 
             // An omitted `proxy.port` means the pool's own default (3457 for Codex, …), never
             // Claude's 3456 and never an OS-assigned ephemeral port.
             cfg.proxy.port = cfg.effective_port();
-            let ids_changed = normalize_account_ids(&mut cfg.accounts);
-            Ok(Some((cfg, ids_changed)))
+            Ok(Some(cfg))
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err.into()),
     }
+}
+
+/// Internal unlocked loader returning `(config, account_ids_changed)`.
+fn load_config_unlocked(path: &Path) -> Result<Option<(TeamProxyConfig, bool)>> {
+    let Some(mut cfg) = parse_config_file(path)? else {
+        return Ok(None);
+    };
+    let ids_changed = normalize_account_ids(&mut cfg.accounts);
+    Ok(Some((cfg, ids_changed)))
 }
 
 /// Load a config file without writing back to disk (for strictly read-only inspection such as
@@ -799,25 +807,55 @@ pub fn load_config_readonly(path: &Path) -> Result<Option<TeamProxyConfig>> {
     Ok(load_config_unlocked(path)?.map(|(cfg, _)| cfg))
 }
 
+fn load_config_with_ops<S>(
+    path: &Path,
+    lock_timeout: Duration,
+    save_fn: S,
+) -> Result<Option<TeamProxyConfig>>
+where
+    S: FnOnce(&Path, &TeamProxyConfig) -> Result<()>,
+{
+    let Some(raw_cfg) = parse_config_file(path)? else {
+        return Ok(None);
+    };
+    let mut probe = raw_cfg.clone();
+    if !normalize_account_ids(&mut probe.accounts) {
+        return Ok(Some(probe));
+    }
+    match acquire_config_lock(path, lock_timeout) {
+        Ok(_guard) => {
+            let Some(fresh_raw) = parse_config_file(path)? else {
+                return Ok(None);
+            };
+            let mut fresh = fresh_raw.clone();
+            if normalize_account_ids(&mut fresh.accounts) {
+                save_fn(path, &fresh).with_context(|| {
+                    format!(
+                        "failed to persist normalized account ids to {}",
+                        path.display()
+                    )
+                })?;
+            }
+            Ok(Some(fresh))
+        }
+        Err(err) => {
+            // Never write without holding the config lock (would clobber concurrent writers such
+            // as token rotation), and never return unpersisted random ids that would differ on
+            // the next load and trigger delete+re-add in `sync_accounts_from_disk`.
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "config lock busy while persisting account ids; skipping write"
+            );
+            Ok(Some(raw_cfg))
+        }
+    }
+}
+
 /// Load a config file if present, returning `Ok(None)` on ENOENT.
 /// If any account lacks a valid unique `id`, assigns one under the config lock and persists it.
 pub fn load_config(path: &Path) -> Result<Option<TeamProxyConfig>> {
-    let Some((cfg, ids_changed)) = load_config_unlocked(path)? else {
-        return Ok(None);
-    };
-    if ids_changed {
-        if let Ok(_guard) = acquire_config_lock(path, Duration::from_secs(5)) {
-            if let Some((fresh, fresh_changed)) = load_config_unlocked(path)? {
-                if fresh_changed {
-                    let _ = save_config_atomic(path, &fresh);
-                }
-                return Ok(Some(fresh));
-            }
-        } else {
-            let _ = save_config_atomic(path, &cfg);
-        }
-    }
-    Ok(Some(cfg))
+    load_config_with_ops(path, Duration::from_secs(5), save_config_atomic)
 }
 
 /// Save config atomically with `0600` secret permissions.
@@ -1116,8 +1154,10 @@ pub fn is_token_expiring_soon(expires_at: Option<i64>, threshold_ms: i64) -> boo
     now_ms() + threshold_ms >= exp
 }
 
-/// Two accounts share identity if both have stable `id` and they match; else if both have
-/// `account_uuid` and they match; else by `name`.
+/// Two accounts share identity under one strict priority rule (`id -> account_uuid -> name`):
+/// - If both have a non-empty `id`, they match iff their `id`s match.
+/// - Else if both have a non-empty `account_uuid`, they match iff their `account_uuid`s match.
+/// - Else they match iff their `name`s match.
 pub fn same_account_identity(
     id_a: Option<&str>,
     uuid_a: Option<&str>,
@@ -1138,37 +1178,60 @@ pub fn same_account_identity(
     name_a == name_b
 }
 
+/// Single shared lookup across any account collection (`AccountConfig`, `LiveAccount`, status JSON)
+/// enforcing the exact `id -> account_uuid -> name` priority rule of [`same_account_identity`].
+/// Every index returned here satisfies [`same_account_identity`], and whenever any item satisfies
+/// [`same_account_identity`] this function returns `Some`.
+pub fn find_index_by_identity<'a, T, F>(
+    items: &'a [T],
+    key_of: F,
+    id: Option<&str>,
+    uuid: Option<&str>,
+    name: &str,
+) -> Option<usize>
+where
+    F: Fn(&'a T) -> (Option<&'a str>, Option<&'a str>, &'a str),
+{
+    fn clean(v: Option<&str>) -> Option<&str> {
+        v.map(str::trim).filter(|s| !s.is_empty())
+    }
+    let target_id = clean(id);
+    let target_uuid = clean(uuid);
+    if let Some(tid) = target_id {
+        if let Some(pos) = items
+            .iter()
+            .position(|item| clean(key_of(item).0) == Some(tid))
+        {
+            return Some(pos);
+        }
+    }
+    if let Some(tuuid) = target_uuid {
+        if let Some(pos) = items.iter().position(|item| {
+            let (iid, iuuid, _) = key_of(item);
+            clean(iuuid) == Some(tuuid) && (target_id.is_none() || clean(iid).is_none())
+        }) {
+            return Some(pos);
+        }
+    }
+    items.iter().position(|item| {
+        let (iid, iuuid, iname) = key_of(item);
+        same_account_identity(iid, iuuid, iname, target_id, target_uuid, name)
+    })
+}
+
 pub fn find_account_index_by_identity(
     accounts: &[AccountConfig],
     id: Option<&str>,
     uuid: Option<&str>,
     name: &str,
 ) -> Option<usize> {
-    let clean_id = id.map(str::trim).filter(|s| !s.is_empty());
-    let clean_uuid = uuid.map(str::trim).filter(|s| !s.is_empty());
-    if let Some(target_id) = clean_id {
-        if let Some(pos) = accounts.iter().position(|a| a.id.trim() == target_id) {
-            return Some(pos);
-        }
-    }
-    if let Some(target_uuid) = clean_uuid {
-        if let Some(pos) = accounts
-            .iter()
-            .position(|a| a.account_uuid.as_deref().map(str::trim) == Some(target_uuid))
-        {
-            return Some(pos);
-        }
-    }
-    accounts.iter().position(|a| {
-        same_account_identity(
-            Some(a.id.as_str()),
-            a.account_uuid.as_deref(),
-            &a.name,
-            clean_id,
-            clean_uuid,
-            name,
-        )
-    })
+    find_index_by_identity(
+        accounts,
+        |a| (Some(a.id.as_str()), a.account_uuid.as_deref(), &a.name),
+        id,
+        uuid,
+        name,
+    )
 }
 
 /// True when both expiries are known and the disk credential is strictly older than live.
@@ -1351,8 +1414,12 @@ pub fn plan_oauth_import(
     let mut name = input
         .preferred_name
         .filter(|s| !s.trim().is_empty())
-        .or_else(|| input.email.clone().filter(|s| !s.trim().is_empty()))
-        .or_else(|| index.map(|i| existing[i].name.clone()));
+        .or_else(|| {
+            index
+                .map(|i| existing[i].name.clone())
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| input.email.clone().filter(|s| !s.trim().is_empty()));
 
     if name.is_none() {
         let prefix = match input.provider {
@@ -2348,5 +2415,167 @@ mod tests {
         let too_long65 = "가".repeat(65);
         assert_eq!(validate_account_name(&ok64, &accounts, Some(0)).unwrap(), ok64);
         assert!(validate_account_name(&too_long65, &accounts, Some(0)).is_err());
+    }
+
+    #[test]
+    fn load_config_never_clobbers_locked_writer_when_lock_times_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("teamclaude.json");
+        let initial = r#"{
+            "provider": "anthropic",
+            "proxy": { "port": 3456, "apiKey": "tc-lock-test-0123456789abcdef" },
+            "accounts": [
+                { "name": "opengateway-1", "type": "apikey", "apiKey": "sk-OLD" }
+            ]
+        }"#;
+        fs::write(&path, initial).unwrap();
+
+        // Hold the config lock while updating the file on disk (simulating token rotation or
+        // `atomic_config_update` in another process).
+        let guard = acquire_config_lock(&path, Duration::from_secs(5)).unwrap();
+        let updated = r#"{
+            "provider": "anthropic",
+            "proxy": { "port": 3456, "apiKey": "tc-lock-test-0123456789abcdef" },
+            "accounts": [
+                { "name": "opengateway-1", "type": "apikey", "apiKey": "sk-NEW" }
+            ]
+        }"#;
+        fs::write(&path, updated).unwrap();
+
+        // A concurrent reader that cannot acquire the lock must never write without the lock
+        // and must return the unpersisted config (empty id) rather than a random ephemeral id.
+        let loaded =
+            load_config_with_ops(&path, Duration::from_millis(80), save_config_atomic)
+                .unwrap()
+                .unwrap();
+        assert!(
+            loaded.accounts[0].id.is_empty(),
+            "unpersisted load must not invent ephemeral ids: {:?}",
+            loaded.accounts[0].id
+        );
+        drop(guard);
+
+        let disk_after: Value = parse_json_text(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            disk_after["accounts"][0]["apiKey"], "sk-NEW",
+            "locked writer's update must not be clobbered"
+        );
+        // Once the lock is free, the next `load_config` persists a stable id while keeping sk-NEW.
+        let migrated = load_config(&path).unwrap().unwrap();
+        assert!(!migrated.accounts[0].id.is_empty());
+        assert_eq!(migrated.accounts[0].api_key.as_deref(), Some("sk-NEW"));
+    }
+
+    #[test]
+    fn plan_oauth_import_keeps_custom_renamed_name_on_relogin() {
+        let existing = vec![AccountConfig {
+            id: "acc_custom_1".to_string(),
+            name: "main [cine]".to_string(),
+            account_type: "oauth".to_string(),
+            account_uuid: Some("uuid-1".to_string()),
+            email: Some("alice@example.com".to_string()),
+            access_token: Some("at-old".to_string()),
+            refresh_token: Some("rt-old".to_string()),
+            ..Default::default()
+        }];
+        let plan = plan_oauth_import(
+            &existing,
+            oauth_input(Some("uuid-1"), Some("alice@example.com"), "at-new", Some("rt-new")),
+        );
+        assert_eq!(plan.index, Some(0));
+        assert_eq!(plan.account.id, "acc_custom_1");
+        assert_eq!(
+            plan.account.name, "main [cine]",
+            "re-logging in without --name must preserve the user's custom account name"
+        );
+
+        // Explicit --name still overrides when the caller asks for a new name.
+        let mut with_pref =
+            oauth_input(Some("uuid-1"), Some("alice@example.com"), "at-new2", Some("rt-new2"));
+        with_pref.preferred_name = Some("work-explicit".to_string());
+        let plan2 = plan_oauth_import(&existing, with_pref);
+        assert_eq!(plan2.index, Some(0));
+        assert_eq!(plan2.account.id, "acc_custom_1");
+        assert_eq!(plan2.account.name, "work-explicit");
+    }
+
+    #[test]
+    fn load_config_propagates_error_when_persisting_account_ids_fails_and_readonly_still_works() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("teamclaude.json");
+        let raw = r#"{
+            "provider": "anthropic",
+            "proxy": { "port": 3456, "apiKey": "tc-ro-test-0123456789abcdef" },
+            "accounts": [
+                { "name": "opengateway-1", "type": "apikey", "apiKey": "sk-1" }
+            ]
+        }"#;
+        fs::write(&path, raw).unwrap();
+
+        let err = load_config_with_ops(&path, Duration::from_secs(5), |_, _| {
+            Err(anyhow!("simulated read-only filesystem"))
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("failed to persist normalized account ids"),
+            "unexpected error: {err:#}"
+        );
+        // Disk remained untouched on failure.
+        assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+        // Strictly read-only inspection (`doctor`) still succeeds without writing to disk.
+        let ro = load_config_readonly(&path).unwrap().unwrap();
+        assert_eq!(ro.accounts[0].name, "opengateway-1");
+        assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+    }
+
+    #[test]
+    fn identity_rule_and_find_index_agree_on_strict_id_then_uuid_then_name_priority() {
+        let accounts = vec![
+            AccountConfig {
+                id: "acc_1".to_string(),
+                name: "same-name".to_string(),
+                account_uuid: Some("uuid-1".to_string()),
+                ..Default::default()
+            },
+            AccountConfig {
+                id: String::new(),
+                name: "legacy-no-id".to_string(),
+                account_uuid: Some("uuid-2".to_string()),
+                ..Default::default()
+            },
+        ];
+        // When both sides carry an id, id takes strict precedence over uuid and name in both
+        // `same_account_identity` and `find_account_index_by_identity`.
+        assert!(!same_account_identity(
+            Some("acc_1"),
+            Some("uuid-1"),
+            "same-name",
+            Some("acc_other"),
+            Some("uuid-1"),
+            "same-name",
+        ));
+        assert_eq!(
+            find_account_index_by_identity(
+                &accounts,
+                Some("acc_other"),
+                Some("uuid-1"),
+                "same-name"
+            ),
+            None
+        );
+        // Same id matches even if name changed and uuid is absent.
+        assert_eq!(
+            find_account_index_by_identity(&accounts, Some("acc_1"), None, "renamed"),
+            Some(0)
+        );
+        // Missing id on either side falls back to uuid.
+        assert_eq!(
+            find_account_index_by_identity(&accounts, Some("acc_new"), Some("uuid-2"), "other"),
+            Some(1)
+        );
+        assert_eq!(
+            find_account_index_by_identity(&accounts, None, Some("uuid-1"), "other"),
+            Some(0)
+        );
     }
 }

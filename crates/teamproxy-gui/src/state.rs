@@ -696,8 +696,9 @@ pub enum Message {
     UpdatePrefsSaved(Result<(), String>),
 
     // Modals, keyboard navigation, clipboard, browser, toasts
-    /// `Esc`: close the topmost modal (confirm dialog, add-account modal, or inline rename).
-    EscapePressed,
+    /// `Esc`: when `captured` (from a focused `text_input`), only cancels inline rename; when
+    /// uncaptured, closes the topmost modal, cancels inline rename, or clears keyboard focus.
+    EscapePressed { captured: bool },
     FocusNextWidget,
     FocusPrevWidget,
     /// `F2` (`require_focus: false`) or `Enter`/`Space` (`require_focus: true`) to open inline
@@ -2679,8 +2680,15 @@ impl AppState {
                 self.confirm_modal = None;
                 Task::none()
             }
-            Message::EscapePressed => {
-                if self.confirm_modal.is_some() {
+            Message::EscapePressed { captured } => {
+                if captured {
+                    if self.confirm_modal.is_none()
+                        && self.add_modal.is_none()
+                        && self.rename_edit.is_some()
+                    {
+                        self.rename_edit = None;
+                    }
+                } else if self.confirm_modal.is_some() {
                     self.confirm_modal = None;
                 } else if self.add_modal.is_some() {
                     self.close_add_modal();
@@ -3657,17 +3665,21 @@ mod tests {
         let _ = st.update(Message::SubmitApiKeyAccount);
         assert!(st.active_login_handle.is_some(), "API-key submission must be abortable");
 
+        // Captured Esc while typing in a modal input must not close the add-account modal.
+        let _ = st.update(Message::EscapePressed { captured: true });
+        assert!(st.add_modal.is_some());
+
         // Esc closes the confirm dialog first, the add-account modal next (aborting its task).
         st.confirm_modal = Some(ConfirmAction::RotateSharedByokKey);
-        let _ = st.update(Message::EscapePressed);
+        let _ = st.update(Message::EscapePressed { captured: false });
         assert!(st.confirm_modal.is_none());
         assert!(st.add_modal.is_some());
-        let _ = st.update(Message::EscapePressed);
+        let _ = st.update(Message::EscapePressed { captured: false });
         assert!(st.add_modal.is_none());
         assert!(st.active_login_handle.is_none());
         assert!(st.busy_action.is_none() && !st.modal_busy_owned);
         // Nothing open: a no-op.
-        let _ = st.update(Message::EscapePressed);
+        let _ = st.update(Message::EscapePressed { captured: false });
 
         // Gateway submission too.
         st.selected_pool = PoolKind::Gateway;
@@ -4713,12 +4725,12 @@ mod tests {
         st.confirm_modal = Some(ConfirmAction::RotateSharedByokKey);
 
         // Confirm modal closes first while rename stays open.
-        let _ = st.update(Message::EscapePressed);
+        let _ = st.update(Message::EscapePressed { captured: false });
         assert!(st.confirm_modal.is_none());
         assert!(st.rename_edit.is_some());
 
-        // Next Esc cancels inline rename.
-        let _ = st.update(Message::EscapePressed);
+        // Next Esc (even captured by the focused inline rename text_input) cancels inline rename.
+        let _ = st.update(Message::EscapePressed { captured: true });
         assert!(st.rename_edit.is_none());
 
         // Switching pool clears inline rename.
@@ -4780,10 +4792,10 @@ mod tests {
         assert_eq!(edit.draft, "claude-1");
 
         // Esc cancels inline rename, second Esc clears keyboard focus, F2 opens active/first card.
-        let _ = st.update(Message::EscapePressed);
+        let _ = st.update(Message::EscapePressed { captured: true });
         assert!(st.rename_edit.is_none());
         assert_eq!(st.rename_focus_key.as_deref(), Some("acc_1"));
-        let _ = st.update(Message::EscapePressed);
+        let _ = st.update(Message::EscapePressed { captured: false });
         assert!(st.rename_focus_key.is_none());
 
         let _ = st.update(Message::ActivateRenameShortcut { require_focus: false });

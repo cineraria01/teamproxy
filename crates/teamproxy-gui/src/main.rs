@@ -59,7 +59,9 @@ fn keyboard_message(ev: keyboard::Event, status: event::Status) -> Option<Messag
         keyboard::Event::KeyPressed {
             key: keyboard::Key::Named(keyboard::key::Named::Escape),
             ..
-        } => Some(Message::EscapePressed),
+        } => Some(Message::EscapePressed {
+            captured: status == event::Status::Captured,
+        }),
         keyboard::Event::KeyPressed {
             key: keyboard::Key::Named(keyboard::key::Named::Tab),
             modifiers,
@@ -217,14 +219,14 @@ mod tests {
                 press(keyboard::Key::Named(keyboard::key::Named::Escape), none),
                 event::Status::Ignored,
             ),
-            Some(Message::EscapePressed)
+            Some(Message::EscapePressed { captured: false })
         ));
         assert!(matches!(
             keyboard_message(
                 press(keyboard::Key::Named(keyboard::key::Named::Escape), none),
                 event::Status::Captured,
             ),
-            Some(Message::EscapePressed)
+            Some(Message::EscapePressed { captured: true })
         ));
         assert!(matches!(
             keyboard_message(

@@ -93,37 +93,20 @@ pub fn account_views(config_accounts: &[AccountConfig], live_status: Option<&Val
         .unwrap_or(&[]);
 
     let find_live = |c: &AccountConfig| -> Option<&Value> {
-        let clean_id = (!c.id.trim().is_empty()).then_some(c.id.trim());
-        let clean_uuid = c
-            .account_uuid
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        if let Some(cid) = clean_id {
-            if let Some(item) = live_items
-                .iter()
-                .find(|l| l.get("id").and_then(|v| v.as_str()).map(str::trim) == Some(cid))
-            {
-                return Some(item);
-            }
-        }
-        if let Some(cuuid) = clean_uuid {
-            if let Some(item) = live_items.iter().find(|l| {
-                l.get("accountUuid").and_then(|v| v.as_str()).map(str::trim) == Some(cuuid)
-            }) {
-                return Some(item);
-            }
-        }
-        live_items.iter().find(|l| {
-            crate::config::same_account_identity(
-                clean_id,
-                clean_uuid,
-                &c.name,
-                l.get("id").and_then(|v| v.as_str()),
-                l.get("accountUuid").and_then(|v| v.as_str()),
-                l.get("name").and_then(|v| v.as_str()).unwrap_or(""),
-            )
-        })
+        crate::config::find_index_by_identity(
+            live_items,
+            |l| {
+                (
+                    l.get("id").and_then(|v| v.as_str()),
+                    l.get("accountUuid").and_then(|v| v.as_str()),
+                    l.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                )
+            },
+            Some(c.id.as_str()),
+            c.account_uuid.as_deref(),
+            &c.name,
+        )
+        .map(|idx| &live_items[idx])
     };
 
     config_accounts
