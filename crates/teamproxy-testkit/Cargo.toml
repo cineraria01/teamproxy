@@ -1,0 +1,16 @@
+[package]
+name = "teamproxy-testkit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Dev-only test helpers shared by every teamproxy crate: ports bound at 0 or reserved, completion waits under one hang guard."
+
+# Dev-only: crates list it under [dev-dependencies] only, so it never reaches a shipped binary. It
+# depends on no workspace crate, so any crate's unit tests (platform included) can use it.
+[dependencies]
+socket2 = "0.6"
+tokio.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

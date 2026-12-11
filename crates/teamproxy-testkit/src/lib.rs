@@ -1,0 +1,269 @@
+//! Test helpers shared by every teamproxy crate (dev-dependency only).
+//!
+//! Two habits replace the ones that made tests fail on a busy machine:
+//!
+//! - **Ports**: an in-process server binds `127.0.0.1:0` itself and the test reads the port it
+//!   got (`local_addr`, `ProxyHandle`, `.server.json`). A port that must be known *before* the
+//!   server listens is a [`ReservedPort`]: bound (not listening) for the whole test, then turned
+//!   into the listener with [`ReservedPort::listen`] — nobody can take it in between. A port nothing
+//!   answers on is [`closed_port`]. Only a *separate process* that must bind a given port (the
+//!   product contract under test is "bind the configured port") gets [`daemon_port`].
+//! - **Waits**: wait for the signal that the awaited thing is done ([`wait_until`], a channel, a
+//!   `Notify`), never a fixed sleep. Every wait has one generous hang guard, [`HANG_GUARD`], that only
+//!   stops a test that would otherwise hang. [`NEVER_HAPPENS`] is the one short limit, only for
+//!   waits whose event can never happen (the test asserts the deadline fires).
+//!
+//! `tests/timing_lint.rs` fails when test code takes the old habits up again.
+
+use std::future::Future;
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::process::{Child, Output};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// The one hang guard every test wait uses: generous, so a slow machine never trips it; a wait
+/// that succeeds returns as soon as its signal arrives, so it costs nothing.
+pub const HANG_GUARD: Duration = Duration::from_secs(60);
+
+/// The one short limit: only for a wait whose event can never happen in that test (a peer that
+/// never answers, a lock nobody releases), where the test asserts the deadline fires. Never for a
+/// wait that is expected to succeed.
+pub const NEVER_HAPPENS: Duration = Duration::from_millis(300);
+
+/// How often a condition is re-checked while waiting.
+const POLL: Duration = Duration::from_millis(10);
+
+/// Wait until `done()` holds, re-checking it; panics naming `what` after [`HANG_GUARD`].
+pub async fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        assert!(start.elapsed() < HANG_GUARD, "timed out after {HANG_GUARD:?} waiting for {what}");
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+/// [`wait_until`] for a condition that needs an `.await` (a status read over HTTP).
+pub async fn wait_until_async<F, Fut>(what: &str, mut done: F)
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = bool>,
+{
+    let start = Instant::now();
+    while !done().await {
+        assert!(start.elapsed() < HANG_GUARD, "timed out after {HANG_GUARD:?} waiting for {what}");
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+/// [`wait_until`] for synchronous tests (threads, child processes).
+pub fn wait_until_blocking(what: &str, mut done: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        assert!(start.elapsed() < HANG_GUARD, "timed out after {HANG_GUARD:?} waiting for {what}");
+        std::thread::sleep(POLL);
+    }
+}
+
+/// Await `fut` under [`HANG_GUARD`]; panics naming `what` if it hangs.
+pub async fn within<F: Future>(what: &str, fut: F) -> F::Output {
+    tokio::time::timeout(HANG_GUARD, fut)
+        .await
+        .unwrap_or_else(|_| panic!("{what} did not finish within {HANG_GUARD:?}"))
+}
+
+/// Await `fut` that must never finish; the [`NEVER_HAPPENS`] deadline firing is the expected
+/// outcome. Panics naming `what` if it finished.
+pub async fn never_finishes<F: Future>(what: &str, fut: F) {
+    assert!(tokio::time::timeout(NEVER_HAPPENS, fut).await.is_err(), "{what} finished but never should");
+}
+
+/// Wait for `child` under [`HANG_GUARD`]; past it the child (exact pid) is killed and the test
+/// fails instead of hanging.
+pub fn wait_child(child: Child) -> Output {
+    wait_child_or_kill(child).unwrap_or_else(|| panic!("child did not exit within {HANG_GUARD:?}"))
+}
+
+/// [`wait_child`] without the panic (for `Drop` cleanup): `None` when the child had to be killed.
+pub fn wait_child_or_kill(mut child: Child) -> Option<Output> {
+    let start = Instant::now();
+    loop {
+        if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+            return child.wait_with_output().ok();
+        }
+        if start.elapsed() > HANG_GUARD {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+/// A loopback port bound (but not listening) for as long as this value lives: no other socket —
+/// another test's `bind(…:0)` or any program — can take it. [`ReservedPort::listen`] turns the
+/// very same socket into the server's listener, so a port the test had to know in advance is never
+/// released before the server owns it. Until then a connect is refused (Linux, Windows) or left
+/// unanswered (macOS) — probe it with a connect timeout, or use [`closed_port`] for a port that
+/// must stay closed.
+pub struct ReservedPort {
+    socket: socket2::Socket,
+    port: u16,
+}
+
+impl ReservedPort {
+    /// Reserve a fresh `127.0.0.1` port.
+    pub fn new() -> Self {
+        let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        socket.bind(&SocketAddr::from(([127, 0, 0, 1], 0)).into()).unwrap();
+        let port = socket.local_addr().unwrap().as_socket().unwrap().port();
+        Self { socket, port }
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Start listening on the reserved port (the server now owns it).
+    pub fn listen(self) -> TcpListener {
+        self.socket.listen(128).unwrap();
+        self.socket.into()
+    }
+
+    /// [`ReservedPort::listen`] as a tokio listener (call inside a runtime).
+    pub fn listen_tokio(self) -> tokio::net::TcpListener {
+        let std = self.listen();
+        std.set_nonblocking(true).unwrap();
+        tokio::net::TcpListener::from_std(std).unwrap()
+    }
+}
+
+impl Default for ReservedPort {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A port nothing listens on for the whole test run: connections to it are refused at once and
+/// `bind(…:0)` never hands it out. It is the local port of a loopback connection held open until
+/// the process exits — not a bound-but-not-listening socket, to which macOS answers a connect with
+/// silence (a ~8 s timeout) instead of a refusal. Never hand it to a server that must bind it.
+pub fn closed_port() -> u16 {
+    // shortcut: on macOS an explicit SO_REUSEADDR bind of this exact port would still succeed; no
+    // test binds an ephemeral port by number (servers bind 0 or a ReservedPort, daemons a
+    // `daemon_port` below the range), so upgrade only if one ever must.
+    static HELD: Mutex<Vec<(TcpListener, TcpStream, TcpStream)>> = Mutex::new(Vec::new());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (server, _) = listener.accept().unwrap();
+    let port = client.local_addr().unwrap().port();
+    HELD.lock().unwrap_or_else(|e| e.into_inner()).push((listener, client, server));
+    port
+}
+
+/// The low end of the OS ephemeral port range `bind(…:0)` draws from (Linux reads it from
+/// `/proc`; elsewhere the IANA dynamic range macOS and Windows use).
+pub fn ephemeral_port_low() -> u32 {
+    std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+        .ok()
+        .and_then(|s| s.split_whitespace().next()?.parse().ok())
+        .unwrap_or(49_152)
+}
+
+/// A free port for a **separate process** that must bind exactly that port (a daemon started with
+/// `--port`, whose contract under test is "bind the configured port"). In-process servers never
+/// use this — they bind 0 or a [`ReservedPort`]. It lies below the ephemeral range, which
+/// `bind(…:0)` — every in-process test server — never hands out, so no parallel test takes it
+/// before the daemon binds; each call gives a different port, free on both loopbacks.
+pub fn daemon_port() -> u16 {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let low = ephemeral_port_low();
+    let floor = low / 3;
+    let span = low - floor;
+    let base = std::process::id().wrapping_mul(7919);
+    for _ in 0..span {
+        let port = (floor + base.wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed)) % span) as u16;
+        let v4_free = TcpListener::bind(("127.0.0.1", port)).is_ok();
+        let v6_taken =
+            matches!(TcpListener::bind(("::1", port)), Err(e) if e.kind() == std::io::ErrorKind::AddrInUse);
+        if v4_free && !v6_taken {
+            return port;
+        }
+    }
+    panic!("no free port below the ephemeral range (starts at {low})");
+}
+
+/// Send `request` to `127.0.0.1:port` and read the whole answer until the peer closes, under
+/// [`HANG_GUARD`].
+pub async fn raw_http(port: u16, request: &[u8]) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    stream.write_all(request).await.unwrap();
+    let mut out = Vec::new();
+    let _ = within("reading the whole answer", stream.read_to_end(&mut out)).await;
+    String::from_utf8_lossy(&out).to_string()
+}
+
+/// True when something accepts connections on `127.0.0.1:port`.
+pub fn port_open(port: u16) -> bool {
+    TcpStream::connect(("127.0.0.1", port)).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Another listener (a parallel test, any program) binding the reserved port is refused until
+    /// `listen` hands the very socket to the server.
+    #[test]
+    fn a_reserved_port_cannot_be_taken_and_becomes_the_listener() {
+        let reserved = ReservedPort::new();
+        let port = reserved.port();
+        assert!(TcpListener::bind(("127.0.0.1", port)).is_err(), "reserved port {port} was taken");
+        let listener = reserved.listen();
+        assert_eq!(listener.local_addr().unwrap().port(), port);
+        assert!(port_open(port));
+    }
+
+    /// The closed port is refused at once (no connect timeout) and neither a plain bind of the
+    /// port nor any `bind(…:0)` (every in-process test server) can take it.
+    #[test]
+    fn a_closed_port_is_refused_at_once_and_never_taken() {
+        let ports: Vec<u16> = (0..8).map(|_| closed_port()).collect();
+        for &port in &ports {
+            let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+            let addr: socket2::SockAddr = SocketAddr::from(([127, 0, 0, 1], port)).into();
+            assert!(socket.bind(&addr).is_err(), "closed port {port} was taken");
+            let started = Instant::now();
+            assert!(!port_open(port), "something answered on closed port {port}");
+            assert!(started.elapsed() < Duration::from_secs(5), "connect to {port} was not refused at once");
+        }
+        let fresh: Vec<TcpListener> = (0..256).map(|_| TcpListener::bind("127.0.0.1:0").unwrap()).collect();
+        for l in &fresh {
+            assert!(!ports.contains(&l.local_addr().unwrap().port()), "bind(:0) handed out a closed port");
+        }
+    }
+
+    #[test]
+    fn a_daemon_port_is_below_the_ephemeral_range_distinct_and_bindable() {
+        let low = ephemeral_port_low();
+        let (a, b) = (daemon_port(), daemon_port());
+        assert_ne!(a, b);
+        for port in [a, b] {
+            assert!(u32::from(port) < low, "daemon port {port} is inside the ephemeral range (starts at {low})");
+            TcpListener::bind(("127.0.0.1", port)).unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_until_returns_on_the_signal_and_never_finishes_fires_on_silence() {
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let f = flag.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            f.store(true, Ordering::SeqCst);
+        });
+        wait_until("the flag", || flag.load(Ordering::SeqCst)).await;
+        never_finishes("a pending future", std::future::pending::<()>()).await;
+    }
+}
