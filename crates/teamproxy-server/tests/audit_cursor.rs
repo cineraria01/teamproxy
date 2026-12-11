@@ -33,6 +33,7 @@ use teamproxy_server::cursor_lane::{
     cursor_lane_local_answer, parse_cursor_models, parse_cursor_reply, CursorBinSource, CursorLane,
     CursorLaneOptions,
 };
+use teamproxy_testkit::{closed_port, wait_until, within, HANG_GUARD, NEVER_HAPPENS};
 use tokio::net::{TcpListener, TcpStream};
 
 // ── Fake cursor-agent (this same binary, re-executed by the lane) ─────────────────────────────
@@ -185,7 +186,7 @@ fn main() {
             .build()
             .unwrap();
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rt.block_on(test())));
-        rt.shutdown_timeout(Duration::from_secs(2));
+        rt.shutdown_timeout(HANG_GUARD);
         match outcome {
             Ok(()) => println!("test {name} ... ok"),
             Err(_) => {
@@ -481,9 +482,10 @@ async fn spawn_relay_with(
         draining: draining.clone(),
         max_request_bytes: 1024 * 1024,
         queue_timeout_ms: 200,
-        connect_timeout: Duration::from_secs(10),
-        response_timeout: Duration::from_secs(10),
-        stream_idle_timeout: Duration::from_secs(10),
+        // Deadlines a passing stream must never hit; a test that wants one to fire sets it short.
+        connect_timeout: HANG_GUARD,
+        response_timeout: HANG_GUARD,
+        stream_idle_timeout: HANG_GUARD,
         warmup: None,
     };
     tweak(&mut ctx);
@@ -563,25 +565,19 @@ async fn h2_agent_run_streams_both_ways_before_request_end() {
         .unwrap();
     send.send_data(data_frame(b"ping1"), false).unwrap();
     // With END_STREAM pre-buffering this would wait forever: the request is still open.
-    let resp = tokio::time::timeout(Duration::from_secs(5), resp_fut).await.expect("no deadlock").unwrap();
+    let resp = within("the response head (no END_STREAM deadlock)", resp_fut).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let mut body = resp.into_body();
-    let first = tokio::time::timeout(Duration::from_secs(5), body.data()).await.unwrap().unwrap().unwrap();
+    let first = within("the first echo", body.data()).await.unwrap().unwrap();
     let _ = body.flow_control().release_capacity(first.len());
     assert!(String::from_utf8_lossy(&first).contains("echo:ping1"));
     assert_eq!(inflight_of(&relay.am, 0), 1, "slot held while the stream is live");
     send.send_data(data_frame(b"ping2"), true).unwrap();
-    let rest = tokio::time::timeout(Duration::from_secs(5), read_all(&mut body)).await.unwrap();
+    let rest = within("the rest of the body", read_all(&mut body)).await;
     assert!(String::from_utf8_lossy(&rest).contains("echo:ping2"));
     let trailers = body.trailers().await.unwrap().expect("trailers passed through");
     assert_eq!(trailers.get("x-test-trailer").unwrap(), "yes");
-    for _ in 0..50 {
-        if inflight_of(&relay.am, 0) == 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert_eq!(inflight_of(&relay.am, 0), 0, "slot released after the response ended");
+    wait_inflight_zero(&relay.am, 1).await;
     let seen = seen.0.lock().unwrap().clone();
     assert_eq!(seen[0].1, "Bearer tok-a");
     conn.abort();
@@ -620,7 +616,7 @@ async fn h2_failover_replays_request_to_next_account() {
         .send_request(rpc(relay.port, "/agent.v1.AgentService/Run", "application/connect+proto"), false)
         .unwrap();
     send.send_data(data_frame(b"hello"), true).unwrap();
-    let resp = tokio::time::timeout(Duration::from_secs(5), resp_fut).await.unwrap().unwrap();
+    let resp = within("the replayed response", resp_fut).await.unwrap();
     let mut body = resp.into_body();
     let all = read_all(&mut body).await;
     assert!(String::from_utf8_lossy(&all).contains("hello"), "replayed body reached account b");
@@ -672,7 +668,7 @@ async fn h2_request_hitting_replay_cap_exactly_does_not_stall() {
             sent2.fetch_add(FRAME, Ordering::SeqCst);
         }
     });
-    let resp = tokio::time::timeout(Duration::from_secs(15), resp_fut).await;
+    let resp = tokio::time::timeout(HANG_GUARD, resp_fut).await;
     let n = sent.load(Ordering::SeqCst);
     assert!(resp.is_ok(), "stalled after {n} request bytes (cap 1048576)");
     let all = read_all(&mut resp.unwrap().unwrap().into_body()).await;
@@ -802,13 +798,7 @@ fn connect_ok() -> Response<()> {
 }
 
 async fn wait_inflight_zero(am: &AccountManager, n: usize) {
-    for _ in 0..100 {
-        if (0..n).all(|i| inflight_of(am, i) == 0) {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    panic!("an account slot was never released");
+    wait_until("every account slot to be released", || (0..n).all(|i| inflight_of(am, i) == 0)).await;
 }
 
 /// Audit 13: an out-of-usage answer moves on to every account still usable (`tried` +
@@ -839,7 +829,7 @@ async fn h2_exhausted_failover_walks_every_account() {
         .send_request(rpc(relay.port, "/agent.v1.AgentService/Run", "application/connect+proto"), false)
         .unwrap();
     send.send_data(data_frame(b"hello"), true).unwrap();
-    let resp = tokio::time::timeout(Duration::from_secs(5), resp_fut).await.unwrap().unwrap();
+    let resp = within("the third account's response", resp_fut).await.unwrap();
     let all = read_all(&mut resp.into_body()).await;
     assert!(String::from_utf8_lossy(&all).contains("third answers"), "the third account answered");
     let seen = seen.0.lock().unwrap().clone();
@@ -874,9 +864,9 @@ async fn h2_all_accounts_exhausted_tries_each_once() {
         .send_request(rpc(relay.port, "/agent.v1.AgentService/Run", "application/connect+proto"), false)
         .unwrap();
     send.send_data(data_frame(b"hello"), true).unwrap();
-    let resp = tokio::time::timeout(Duration::from_secs(5), resp_fut).await.unwrap().unwrap();
+    let resp = within("the exhausted answer", resp_fut).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    let body = tokio::time::timeout(Duration::from_secs(5), read_all(&mut resp.into_body())).await.unwrap();
+    let body = within("the exhausted end frame", read_all(&mut resp.into_body())).await;
     assert_eq!(
         peek_connect_frame(&body, "gzip"),
         Some(ConnectFramePeek::EndStream { error_code: Some("resource_exhausted".into()) })
@@ -906,18 +896,18 @@ async fn h2_connect_timeout_fails_over_then_unavailable() {
             held.lock().unwrap().push(tcp); // open, silent: the TLS handshake never completes
         }
     });
+    // The handshake never completes, so the short deadline is no race. Unapplied, the relay's
+    // default (HANG_GUARD per account) would trip `within` first.
     let relay = spawn_relay_with(&["tok-a", "tok-b"], &format!("https://127.0.0.1:{port}"), |c| {
-        c.connect_timeout = Duration::from_millis(300);
+        c.connect_timeout = NEVER_HAPPENS;
     })
     .await;
     let (mut client, conn) = h2_client(relay.port).await;
-    let started = std::time::Instant::now();
     let (resp_fut, _send) = client
         .send_request(rpc(relay.port, "/agent.v1.AgentService/Run", "application/connect+proto"), true)
         .unwrap();
-    let resp = tokio::time::timeout(Duration::from_secs(5), resp_fut).await.expect("connect timeout applied").unwrap();
+    let resp = within("the connect timeout", resp_fut).await.unwrap();
     let body = read_all(&mut resp.into_body()).await;
-    assert!(started.elapsed() < Duration::from_secs(4), "took {:?}", started.elapsed());
     assert_eq!(
         peek_connect_frame(&body, "gzip"),
         Some(ConnectFramePeek::EndStream { error_code: Some("unavailable".into()) })
@@ -935,23 +925,22 @@ async fn h2_response_timeout_fails_over_then_unavailable() {
     let handler: UpstreamHandler = Arc::new(|req, respond, seen| {
         Box::pin(async move {
             seen.0.lock().unwrap().push(("run".into(), auth_of(&req), Vec::new()));
-            tokio::time::sleep(Duration::from_secs(30)).await; // headers never come
+            std::future::pending::<()>().await; // headers never come
             drop(respond);
         })
     });
     let (up, seen, up_task) = spawn_h2_upstream(handler).await;
+    // Headers never come, so the short deadline is no race; unapplied, `within` trips first.
     let relay = spawn_relay_with(&["tok-a", "tok-b"], &up, |c| {
-        c.response_timeout = Duration::from_millis(300);
+        c.response_timeout = NEVER_HAPPENS;
     })
     .await;
     let (mut client, conn) = h2_client(relay.port).await;
-    let started = std::time::Instant::now();
     let (resp_fut, _send) = client
         .send_request(rpc(relay.port, "/agent.v1.AgentService/Run", "application/connect+proto"), true)
         .unwrap();
-    let resp = tokio::time::timeout(Duration::from_secs(5), resp_fut).await.expect("response timeout applied").unwrap();
+    let resp = within("the response timeout", resp_fut).await.unwrap();
     let body = read_all(&mut resp.into_body()).await;
-    assert!(started.elapsed() < Duration::from_secs(4), "took {:?}", started.elapsed());
     assert_eq!(
         peek_connect_frame(&body, "gzip"),
         Some(ConnectFramePeek::EndStream { error_code: Some("unavailable".into()) })
@@ -980,26 +969,27 @@ async fn h2_stream_idle_fails_over_then_resets() {
             if attempt > 1 {
                 let _ = send.send_data(data_frame(b"first"), false);
             }
-            tokio::time::sleep(Duration::from_secs(30)).await; // then silence
+            std::future::pending::<()>().await; // then silence
             drop(send);
         })
     });
     let (up, seen, up_task) = spawn_h2_upstream(handler).await;
+    // The silence never ends, so the short idle deadline is no race; unapplied, `within` trips.
     let relay = spawn_relay_with(&["tok-a", "tok-b"], &up, |c| {
-        c.stream_idle_timeout = Duration::from_millis(300);
+        c.stream_idle_timeout = NEVER_HAPPENS;
     })
     .await;
     let (mut client, conn) = h2_client(relay.port).await;
     let (resp_fut, _send) = client
         .send_request(rpc(relay.port, "/agent.v1.AgentService/Run", "application/connect+proto"), true)
         .unwrap();
-    let resp = tokio::time::timeout(Duration::from_secs(5), resp_fut).await.unwrap().unwrap();
+    let resp = within("the second attempt's response", resp_fut).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let mut body = resp.into_body();
-    let first = tokio::time::timeout(Duration::from_secs(5), body.data()).await.unwrap().unwrap().unwrap();
+    let first = within("the second attempt's first frame", body.data()).await.unwrap().unwrap();
     let _ = body.flow_control().release_capacity(first.len());
     assert!(String::from_utf8_lossy(&first).contains("first"));
-    let next = tokio::time::timeout(Duration::from_secs(5), body.data()).await.expect("idle timeout applied");
+    let next = within("the idle reset", body.data()).await;
     assert!(matches!(next, Some(Err(_))), "quiet stream reset, got {next:?}");
     assert_eq!(seen.0.lock().unwrap().len(), 2, "quiet before the first frame failed over");
     wait_inflight_zero(&relay.am, 2).await;
@@ -1011,13 +1001,22 @@ async fn h2_stream_idle_fails_over_then_resets() {
 /// The idle clock counts both directions: an upstream quiet for longer than the idle timeout while
 /// the client keeps sending (a bidirectional run waiting on the client) is not cut off.
 async fn h2_client_activity_keeps_idle_stream_alive() {
-    let handler: UpstreamHandler = Arc::new(|req, mut respond, _seen| {
+    const IDLE: Duration = Duration::from_millis(400);
+    let (got_tx, mut got_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let handler: UpstreamHandler = Arc::new(move |req, mut respond, _seen| {
+        let got_tx = got_tx.clone();
         Box::pin(async move {
             let mut body = req.into_body();
             let mut send = respond.send_response(connect_ok(), false).unwrap();
             let _ = send.send_data(data_frame(b"first"), false);
-            let got = read_all(&mut body).await; // quiet upstream while the client streams
-            let _ = send.send_data(data_frame(format!("done:{}", got.len()).as_bytes()), false);
+            // Quiet upstream while the client streams; every chunk it gets is reported to the test.
+            let mut got = 0;
+            while let Some(Ok(chunk)) = body.data().await {
+                let _ = body.flow_control().release_capacity(chunk.len());
+                got += chunk.len();
+                let _ = got_tx.send(());
+            }
+            let _ = send.send_data(data_frame(format!("done:{got}").as_bytes()), false);
             let mut trailers = HeaderMap::new();
             trailers.insert("x-test-trailer", HeaderValue::from_static("yes"));
             let _ = send.send_trailers(trailers);
@@ -1025,7 +1024,7 @@ async fn h2_client_activity_keeps_idle_stream_alive() {
     });
     let (up, _seen, up_task) = spawn_h2_upstream(handler).await;
     let relay = spawn_relay_with(&["tok-a"], &up, |c| {
-        c.stream_idle_timeout = Duration::from_millis(400);
+        c.stream_idle_timeout = IDLE;
     })
     .await;
     let (mut client, conn) = h2_client(relay.port).await;
@@ -1033,16 +1032,21 @@ async fn h2_client_activity_keeps_idle_stream_alive() {
         .send_request(rpc(relay.port, "/agent.v1.AgentService/Run", "application/connect+proto"), false)
         .unwrap();
     send.send_data(data_frame(b"start"), false).unwrap();
-    let resp = tokio::time::timeout(Duration::from_secs(5), resp_fut).await.unwrap().unwrap();
+    let resp = within("the response head", resp_fut).await.unwrap();
     let mut body = resp.into_body();
-    let first = tokio::time::timeout(Duration::from_secs(5), body.data()).await.unwrap().unwrap().unwrap();
+    let first = within("the first frame", body.data()).await.unwrap().unwrap();
     let _ = body.flow_control().release_capacity(first.len());
-    // ~1.2 s of upstream silence (3× the idle timeout), with a client chunk every 150 ms.
-    for i in 0..8 {
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        send.send_data(data_frame(format!("tick{i}").as_bytes()), i == 7).unwrap();
+    // Upstream silence for 3× the idle timeout while the client keeps streaming: each chunk goes
+    // out as soon as the upstream got the previous one (no timer between chunks to fall behind).
+    let silence = std::time::Instant::now();
+    let mut i = 0;
+    while silence.elapsed() < 3 * IDLE {
+        within("the upstream to get the previous chunk", got_rx.recv()).await.unwrap();
+        send.send_data(data_frame(format!("tick{i}").as_bytes()), false).unwrap();
+        i += 1;
     }
-    let rest = tokio::time::timeout(Duration::from_secs(5), read_all(&mut body)).await.unwrap();
+    send.send_data(data_frame(b"last"), true).unwrap();
+    let rest = within("the end of the stream", read_all(&mut body)).await;
     assert!(String::from_utf8_lossy(&rest).contains("done:"), "stream survived: {rest:?}");
     let trailers = body.trailers().await.unwrap().expect("trailers passed through");
     assert_eq!(trailers.get("x-test-trailer").unwrap(), "yes");
@@ -1128,23 +1132,17 @@ async fn h2_success_refreshes_cursor_usage() {
     let (resp_fut, _send) = client
         .send_request(rpc(relay.port, "/agent.v1.AgentService/Run", "application/connect+proto"), true)
         .unwrap();
-    let resp = tokio::time::timeout(Duration::from_secs(5), resp_fut).await.unwrap().unwrap();
+    let resp = within("the stream's response", resp_fut).await.unwrap();
     let all = read_all(&mut resp.into_body()).await;
     assert!(String::from_utf8_lossy(&all).contains("ok"));
-    let mut hit = false;
-    for _ in 0..250 {
-        if usage_paths
+    wait_until("the usage refresh after the stream", || {
+        usage_paths
             .lock()
             .unwrap()
             .iter()
             .any(|p| p == "/aiserver.v1.DashboardService/GetCurrentPeriodUsage")
-        {
-            hit = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(hit, "usage refreshed after the stream: {:?}", usage_paths.lock().unwrap());
+    })
+    .await;
     conn.abort();
     relay.handle.abort();
     up_task.abort();
@@ -1168,7 +1166,8 @@ fn lane_fixture(tweak: impl FnOnce(&mut CursorLaneOptions), tokens: &[&str]) -> 
         bin: std::env::current_exe().unwrap(),
         bin_source: CursorBinSource::Config,
         port: 3460,
-        timeout: Duration::from_secs(20),
+        timeout: HANG_GUARD, // a run that answers never hits it; the timeout test sets it short
+
         max_concurrent: 4,
         max_output_bytes: 16 * 1024 * 1024,
         parent_env: Some(vec![
@@ -1235,14 +1234,9 @@ fn records(dir: &Path) -> Vec<Value> {
 }
 
 async fn wait_records(dir: &Path, n: usize) -> Vec<Value> {
-    for _ in 0..250 {
-        let r = records(dir);
-        if r.len() >= n && r.iter().all(|v| !v.is_null()) {
-            return r;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    panic!("fake cursor-agent did not start");
+    let started = |r: &[Value]| r.len() >= n && r.iter().all(|v| !v.is_null());
+    wait_until("the fake cursor-agent to start", || started(&records(dir))).await;
+    records(dir)
 }
 
 /// Gone, or a zombie waiting to be reaped.
@@ -1254,13 +1248,7 @@ fn process_gone(pid: u32) -> bool {
 }
 
 async fn assert_process_gone(pid: u32) {
-    for _ in 0..250 {
-        if process_gone(pid) {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    panic!("cursor-agent {pid} still running");
+    wait_until(&format!("cursor-agent {pid} to be gone"), || process_gone(pid)).await;
 }
 
 async fn openai_completion_runs_isolated_lane() {
@@ -1531,18 +1519,19 @@ async fn proxy_http1_openai_completion_reaches_fake_agent() {
     cfg.active_warmup = Some(false);
     cfg.shared_byok_config = Some(tmp.path().join("teamproxy-byok.json").to_string_lossy().into_owned());
     // Unreachable upstreams: this path must not leave the machine.
-    cfg.upstream = Some("http://127.0.0.1:9".to_string());
-    cfg.cursor_agent_upstream = Some("http://127.0.0.1:9".to_string());
+    let nowhere = format!("http://127.0.0.1:{}", closed_port());
+    cfg.upstream = Some(nowhere.clone());
+    cfg.cursor_agent_upstream = Some(nowhere);
     cfg.extra.insert(
         "cursorOpenAI".to_string(),
         json!({
             "bin": std::env::current_exe().unwrap().to_string_lossy(),
             "dir": lane_dir.to_string_lossy(),
-            "timeoutMs": 20000,
+            "timeoutMs": HANG_GUARD.as_millis() as u64,
         }),
     );
     let proxy = teamproxy_server::start_proxy_server(cfg, None, false).await.unwrap();
-    let client = teamproxy_core::tls::build_http_client(Some(Duration::from_secs(30)), false).unwrap();
+    let client = teamproxy_core::tls::build_http_client(Some(HANG_GUARD), false).unwrap();
     let resp = client
         .post(format!("{}/v1/chat/completions", proxy.base_url()))
         .header("content-type", "application/json")

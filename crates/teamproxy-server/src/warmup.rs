@@ -1638,6 +1638,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
     use teamproxy_core::config::AccountConfig;
+    use teamproxy_testkit::{never_finishes, wait_until, within};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -1661,7 +1662,8 @@ mod tests {
         status: u16,
         headers: Vec<(&'static str, String)>,
         body: String,
-        delay_ms: u64,
+        /// Answer only once the test closes this semaphore (a reply held in flight).
+        gate: Option<Arc<tokio::sync::Semaphore>>,
     }
 
     fn reply(status: u16, body: &str) -> Reply {
@@ -1669,7 +1671,7 @@ mod tests {
             status,
             headers: Vec::new(),
             body: body.to_string(),
-            delay_ms: 0,
+            gate: None,
         }
     }
 
@@ -1757,8 +1759,8 @@ mod tests {
                     };
                     let r = handler(&req);
                     seen.lock().unwrap().push(req);
-                    if r.delay_ms > 0 {
-                        tokio::time::sleep(Duration::from_millis(r.delay_ms)).await;
+                    if let Some(gate) = &r.gate {
+                        let _ = gate.acquire().await;
                     }
                     let mut out = format!("HTTP/1.1 {} X\r\ncontent-type: application/json\r\n", r.status);
                     for (k, v) in &r.headers {
@@ -1905,7 +1907,7 @@ mod tests {
             status: 429,
             headers: vec![("retry-after", "120".to_string())],
             body: String::new(),
-            delay_ms: 0,
+            gate: None,
         })
         .await;
         let mut cfg = config(PoolKind::Anthropic, "http://127.0.0.1:9", vec![oauth("a", PoolKind::Anthropic)]);
@@ -1927,7 +1929,7 @@ mod tests {
             body: json!({ "rate_limit": { "primary_window": {
                 "window_minutes": 300, "used_percent": 10.0, "reset_after_seconds": 3600 } } })
             .to_string(),
-            delay_ms: 300,
+            gate: None,
         })
         .await;
         let cfg = config(
@@ -1936,6 +1938,8 @@ mod tests {
             vec![oauth("c1", PoolKind::Codex), oauth("c2", PoolKind::Codex)],
         );
         let w = controller(&cfg);
+        // Both calls are polled before the pass task first runs (one current-thread runtime): the
+        // second finds the first's pass in flight, however fast the upstream answers.
         let (a, b) = tokio::join!(w.refresh_quota_all(), w.refresh_quota_all());
         assert_eq!(a, b);
         assert_eq!(a["measured"], 2, "{a}");
@@ -1955,7 +1959,7 @@ mod tests {
                     status: 200,
                     headers: vec![("anthropic-ratelimit-unified-5h-utilization", "0.2".to_string())],
                     body: "{}".to_string(),
-                    delay_ms: 0,
+                    gate: None,
                 }
             }
         })
@@ -2000,14 +2004,14 @@ mod tests {
                         ),
                     ],
                     body: "{}".to_string(),
-                    delay_ms: 0,
+                    gate: None,
                 };
             }
             Reply {
                 status: 200,
                 headers: vec![("anthropic-ratelimit-unified-5h-utilization", "0.3".to_string())],
                 body: "{}".to_string(),
-                delay_ms: 0,
+                gate: None,
             }
         })
         .await;
@@ -2042,19 +2046,23 @@ mod tests {
             body: json!({ "rate_limit": { "primary_window": {
                 "window_minutes": 300, "used_percent": 10.0, "reset_after_seconds": 3600 } } })
             .to_string(),
-            delay_ms: 200,
+            gate: None,
         })
         .await;
         let cfg = config(PoolKind::Codex, &up.url("/backend-api/codex"), vec![oauth("c", PoolKind::Codex)]);
         let w = controller(&cfg);
         let id = id_of(&w, "c");
+        let refreshing = || !w.inner.lock().unwrap().usage_refreshing.is_empty();
         w.maybe_refresh_codex_usage(id);
+        assert!(refreshing(), "the first call starts a refresh");
+        // In flight: a second call starts nothing.
         w.maybe_refresh_codex_usage(id);
-        tokio::time::sleep(Duration::from_millis(600)).await;
-        w.maybe_refresh_codex_usage(id);
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(up.hits("/backend-api/wham/usage"), 1);
+        wait_until("the refresh to finish", || !refreshing()).await;
         assert!(w.am.account_quota(id).unwrap().codex_usage_at.is_some());
+        // Just measured: paced, nothing starts.
+        w.maybe_refresh_codex_usage(id);
+        assert!(!refreshing(), "a paced call starts no refresh");
+        assert_eq!(up.hits("/backend-api/wham/usage"), 1);
     }
 
     #[tokio::test]
@@ -2138,7 +2146,7 @@ mod tests {
             body: json!({ "rate_limit": { "primary_window": {
                 "window_minutes": 300, "used_percent": 10.0, "reset_after_seconds": 3600 } } })
             .to_string(),
-            delay_ms: 0,
+            gate: None,
         })
         .await;
         let mut cfg = config(PoolKind::Codex, &up.url("/backend-api/codex"), vec![oauth("c", PoolKind::Codex)]);
@@ -2146,25 +2154,25 @@ mod tests {
         let w = controller(&cfg);
         let (shut_tx, shut_rx) = watch::channel(false);
         let handle = w.clone().spawn_background(3_600_000, true, shut_rx);
-        tokio::time::sleep(Duration::from_millis(2_500)).await;
-        assert_eq!(up.hits("/backend-api/wham/usage"), 1);
+        wait_until("the startup poll", || up.hits("/backend-api/wham/usage") > 0).await;
         let _ = shut_tx.send(true);
-        tokio::time::timeout(Duration::from_secs(5), handle)
-            .await
-            .expect("background loop stops on shutdown")
-            .unwrap();
+        within("the background loop stopping on shutdown", handle).await.unwrap();
+        assert_eq!(up.hits("/backend-api/wham/usage"), 1, "one startup poll, no periodic one");
     }
 
     #[tokio::test]
     async fn a_reload_caller_hanging_up_never_strands_the_pass_holding_a_refresh_lock() {
-        let up = mock(|req| {
+        // The token answer is held until the caller has hung up.
+        let token_gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let gate = token_gate.clone();
+        let up = mock(move |req| {
             if req.target.contains("token") {
                 Reply {
                     status: 200,
                     headers: Vec::new(),
                     body: json!({ "access_token": "new", "refresh_token": "rt2", "expires_in": 3600 })
                         .to_string(),
-                    delay_ms: 1500,
+                    gate: Some(gate.clone()),
                 }
             } else {
                 reply(
@@ -2182,18 +2190,15 @@ mod tests {
         cfg.codex_token_url = Some(up.url("/oauth/token"));
         let w = controller(&cfg);
         let id = id_of(&w, "c1");
-        let hung_up = tokio::time::timeout(Duration::from_millis(300), w.refresh_quota_all()).await;
-        assert!(hung_up.is_err(), "the caller must hang up mid-pass");
-        let r = tokio::time::timeout(Duration::from_secs(5), w.am.ensure_token_fresh(id, true)).await;
-        assert!(r.is_ok(), "refresh lock stranded by a dropped reload caller");
+        // The caller hangs up mid-pass: the held token answer can never come before.
+        never_finishes("the reload pass behind a held token answer", w.refresh_quota_all()).await;
+        token_gate.close();
+        let _ = within("a refresh after the dropped reload caller (lock not stranded)", w.am.ensure_token_fresh(id, true)).await;
         // The orphaned pass still finished and freed the single-flight slot.
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while w.inner.lock().unwrap().quota_reload.is_some() {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
+        wait_until("the pass itself clearing the single-flight slot", || {
+            w.inner.lock().unwrap().quota_reload.is_none()
         })
-        .await
-        .expect("single-flight slot cleared by the pass itself");
+        .await;
         assert!(up.hits("/backend-api/wham/usage") >= 1);
     }
 
@@ -2389,7 +2394,7 @@ mod tests {
                     status: 200,
                     headers: vec![("anthropic-ratelimit-unified-5h-utilization", "0.2".to_string())],
                     body: "{}".to_string(),
-                    delay_ms: 0,
+                    gate: None,
                 }
             }
         })
@@ -2418,11 +2423,13 @@ mod tests {
 
     #[tokio::test]
     async fn startup_refresh_is_joined_on_shutdown_not_left_running() {
-        let up = mock(|_| Reply {
+        let usage_gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let gate = usage_gate.clone();
+        let up = mock(move |_| Reply {
             status: 200,
             headers: Vec::new(),
             body: codex_usage_body(),
-            delay_ms: 1_000,
+            gate: Some(gate.clone()),
         })
         .await;
         let mut cfg = config(PoolKind::Codex, &up.url("/backend-api/codex"), vec![oauth("c", PoolKind::Codex)]);
@@ -2430,15 +2437,14 @@ mod tests {
         let w = controller(&cfg);
         let id = id_of(&w, "c");
         let (shut_tx, shut_rx) = watch::channel(false);
-        let handle = w.clone().spawn_background(3_600_000, true, shut_rx);
-        // Past the settle delay: the startup poll is in flight (the mock answers after 1 s).
-        tokio::time::sleep(STARTUP_SETTLE + Duration::from_millis(300)).await;
-        assert_eq!(up.hits("/backend-api/wham/usage"), 1);
+        let mut handle = w.clone().spawn_background(3_600_000, true, shut_rx);
+        // Past the settle delay the startup poll is in flight: the mock holds its answer.
+        wait_until("the startup poll", || up.hits("/backend-api/wham/usage") > 0).await;
         let _ = shut_tx.send(true);
-        tokio::time::timeout(Duration::from_secs(5), handle)
-            .await
-            .expect("background loop stops on shutdown")
-            .unwrap();
+        never_finishes("the background loop while the startup poll is in flight", &mut handle).await;
+        usage_gate.close();
+        within("the background loop stopping on shutdown", handle).await.unwrap();
+        assert_eq!(up.hits("/backend-api/wham/usage"), 1);
         // The loop ended only after the startup work did: its measurement is already in.
         assert!(
             w.am.account_quota(id).and_then(|q| q.codex_usage_at).is_some(),
@@ -2453,14 +2459,13 @@ mod tests {
         cfg.warmup_interval_ms = Some(0);
         let w = controller(&cfg);
         let (shut_tx, shut_rx) = watch::channel(false);
+        let started = std::time::Instant::now();
         let handle = w.clone().spawn_background(3_600_000, true, shut_rx);
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Sent before the loop first runs, so it lands inside the settle delay.
         let _ = shut_tx.send(true);
-        tokio::time::timeout(Duration::from_secs(1), handle)
-            .await
-            .expect("shutdown is not held up by the settle delay")
-            .unwrap();
-        tokio::time::sleep(STARTUP_SETTLE + Duration::from_millis(300)).await;
+        within("the background loop stopping on shutdown", handle).await.unwrap();
+        assert!(started.elapsed() < STARTUP_SETTLE, "shutdown is not held up by the settle delay");
+        // The loop joins the startup task before it ends: no poll can still come.
         assert_eq!(up.hits("/backend-api/wham/usage"), 0, "no startup poll after shutdown");
     }
 

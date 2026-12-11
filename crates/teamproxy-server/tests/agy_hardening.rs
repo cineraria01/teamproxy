@@ -25,6 +25,7 @@ use teamproxy_core::config::{now_ms, AccountConfig, PoolKind, TeamProxyConfig};
 use teamproxy_core::providers::agy::{AgyGroupQuota, AgyGroups, AgyWindow};
 use teamproxy_core::tls::build_http_client;
 use teamproxy_server::{start_proxy_server, ProxyHandle};
+use teamproxy_testkit::{wait_until, HANG_GUARD};
 use tokio::net::TcpListener;
 
 const PROXY_KEY: &str = "tc-agy-hardening-key-1234567890";
@@ -190,7 +191,7 @@ fn agy_config(up: &Upstream, dir: &tempfile::TempDir, accounts: Vec<AccountConfi
 }
 
 fn client() -> reqwest::Client {
-    build_http_client(Some(Duration::from_secs(20)), false).unwrap()
+    build_http_client(Some(HANG_GUARD), false).unwrap()
 }
 
 async fn generate(proxy: &ProxyHandle, body: &str) -> (StatusCode, http::HeaderMap, Value) {
@@ -276,16 +277,6 @@ fn advertised_waits(headers: &http::HeaderMap, body: &Value) -> Vec<f64> {
     waits
 }
 
-async fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
-    for _ in 0..250 {
-        if done() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    panic!("timed out waiting for {what}");
-}
-
 async fn finish(proxy: ProxyHandle, up: Upstream) {
     proxy.shutdown(Duration::from_secs(2)).await;
     up.handle.abort();
@@ -300,10 +291,9 @@ async fn finish(proxy: ProxyHandle, up: Upstream) {
 async fn b1_all_capped_answers_short_retry_not_another_accounts_weekly_reset() {
     let far_reset = reset_in(5 * DAY_MS);
     let near_reset = reset_in(4 * HOUR_MS);
-    let release = Arc::new(AtomicBool::new(false));
-    let hold = release.clone();
+    let (release, hold) = tokio::sync::watch::channel(false);
     let up = spawn_upstream(move |seen| {
-        let hold = hold.clone();
+        let mut hold = hold.clone();
         Box::pin(async move {
             if seen.path == QUOTA_PATH {
                 let body = if seen.auth.as_deref() == Some("Bearer tok-free") {
@@ -321,9 +311,7 @@ async fn b1_all_capped_answers_short_retry_not_another_accounts_weekly_reset() {
             }
             if seen.path == GENERATE_PATH {
                 // Hold every inference until the test lets go (the in-flight request owns the slot).
-                while !hold.load(Ordering::Acquire) {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
+                let _ = hold.wait_for(|go| *go).await;
             }
             ok_echo(&seen)
         })
@@ -394,7 +382,7 @@ async fn b1_all_capped_answers_short_retry_not_another_accounts_weekly_reset() {
     );
     assert_eq!(up.count(GENERATE_PATH, "tok-spent"), 0, "the spent account is never dispatched");
 
-    release.store(true, Ordering::Release);
+    release.send(true).unwrap();
     assert_eq!(first.await.unwrap(), StatusCode::OK);
     finish(proxy, up).await;
 }
@@ -486,7 +474,9 @@ async fn b2_hard_block_lifts_when_a_later_quota_reading_shows_headroom() {
     let (status, _, _) = generate(&proxy, r#"{"model":"gemini-3-pro","request":{}}"#).await;
     assert_ne!(status, StatusCode::OK, "precondition: the block holds before any new reading");
 
-    tokio::time::sleep(Duration::from_millis(5)).await;
+    // The healing reading must be stamped after the block (millisecond clock), not in its millisecond.
+    let blocked_at = now_ms();
+    wait_until("the clock to pass the block's millisecond", || now_ms() > blocked_at).await;
     healed.store(true, Ordering::Release);
     let reload = control(&proxy, reqwest::Method::POST, "/teamproxy/reload").await;
     assert_eq!(reload["measured"], 1, "reload: {reload}");
@@ -654,11 +644,15 @@ async fn b4_single_model_capacity_429_near_weekly_floor_is_not_a_weekly_block() 
     )
     .await
     .unwrap();
-    // agy-1: 5h 20%, weekly 98.5% (inside the near band below the 99% threshold).
-    proxy.account_manager.update_agy_quota(
-        account_id(&proxy, "agy-1"),
+    // agy-1: 5h 20%, weekly 98.5% (inside the near band below the 99% threshold), read a minute
+    // ago so the background reading's stamp is told apart from this one.
+    let a1_id = account_id(&proxy, "agy-1");
+    let seeded_at = now_ms() - 60_000;
+    proxy.account_manager.update_agy_quota_at(
+        a1_id,
         groups(window(0.2, reset_5h), window(0.985, weekly_reset), AgyGroupQuota::default()),
         None,
+        seeded_at,
     );
     proxy.account_manager.update_agy_quota(
         account_id(&proxy, "agy-2"),
@@ -680,7 +674,10 @@ async fn b4_single_model_capacity_429_near_weekly_floor_is_not_a_weekly_block() 
 
     // The background reading confirms the real usage (98.5% < 99%): still no weekly block.
     wait_until("the post-429 quota reading for agy-1", || up.count(QUOTA_PATH, "tok-1") > readings_before).await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    wait_until("the post-429 reading to land in agy-1's quota", || {
+        proxy.account_manager.agy_quota_at(a1_id).is_some_and(|t| t > seeded_at)
+    })
+    .await;
     let a1 = live(&proxy, "agy-1");
     assert!(
         gemini_blocked_until(&a1).is_none_or(|b| b < now_ms() + DAY_MS),

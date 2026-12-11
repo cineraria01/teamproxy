@@ -1236,6 +1236,7 @@ document.addEventListener('visibilitychange',function(){if(!document.hidden)load
 mod tests {
     use super::*;
     use std::sync::Mutex;
+    use teamproxy_testkit::{raw_http, within};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
 
@@ -1453,9 +1454,10 @@ mod tests {
         }
     }
 
-    /// Loopback upstream that records each request head and answers with `response` after
-    /// `delay`, then holds the connection open briefly. No external traffic; aborted on drop.
-    async fn upstream(response: Vec<u8>, delay: Duration) -> Upstream {
+    /// Loopback upstream that records each request head and answers with `response` (or, when
+    /// `answers` is false, never answers), then holds the connection open until the relay closes
+    /// it. No external traffic; aborted on drop.
+    async fn upstream(response: Vec<u8>, answers: bool) -> Upstream {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
         let heads = Arc::new(Mutex::new(Vec::new()));
@@ -1475,11 +1477,13 @@ mod tests {
                         }
                     }
                     seen.lock().unwrap().push(String::from_utf8_lossy(&buf).to_string());
-                    tokio::time::sleep(delay).await;
+                    if !answers {
+                        return std::future::pending().await;
+                    }
                     let _ = stream.write_all(&response).await;
                     let _ = stream.flush().await;
                     // A stalled chunked body stays stalled while the connection is held.
-                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    while matches!(stream.read(&mut chunk).await, Ok(n) if n > 0) {}
                 });
             }
         });
@@ -1492,20 +1496,12 @@ mod tests {
             .unwrap()
     }
 
-    async fn raw(port: u16, request: &str) -> String {
-        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        stream.write_all(request.as_bytes()).await.unwrap();
-        let mut out = Vec::new();
-        let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut out)).await;
-        String::from_utf8_lossy(&out).to_string()
-    }
-
     const OK_JSON: &[u8] =
         b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
 
     #[tokio::test]
     async fn relay_refuses_foreign_host_cross_site_and_control_paths_before_upstream() {
-        let up = upstream(OK_JSON.to_vec(), Duration::ZERO).await;
+        let up = upstream(OK_JSON.to_vec(), true).await;
         let (port, shut) = relay(&up.base, RelayTimeouts::default()).await;
         for request in [
             // DNS rebinding: a page on evil.example resolved to 127.0.0.1.
@@ -1523,7 +1519,7 @@ mod tests {
             format!("GET /%74eamproxy/byok/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
             format!("GET /v1/../teamproxy/reload HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
         ] {
-            let resp = raw(port, &request).await;
+            let resp = raw_http(port, request.as_bytes()).await;
             assert!(resp.starts_with("HTTP/1.1 403") || resp.starts_with("HTTP/1.0 403"), "{request:?} -> {resp}");
             assert!(resp.contains("permission_error"), "{resp}");
         }
@@ -1536,11 +1532,12 @@ mod tests {
             ("/teamcodex/status", format!("[::1]:{port}")),
             ("/v1/models", format!("127.0.0.1:{port}")),
         ] {
-            let resp = raw(
+            let resp = raw_http(
                 port,
-                &format!(
+                format!(
                     "GET {path} HTTP/1.1\r\nHost: {host}\r\nSec-Fetch-Site: same-origin\r\nConnection: close\r\n\r\n"
-                ),
+                )
+                .as_bytes(),
             )
             .await;
             assert!(resp.starts_with("HTTP/1.1 200"), "{path}: {resp}");
@@ -1553,14 +1550,15 @@ mod tests {
 
     #[tokio::test]
     async fn relay_refuses_encoded_slash_dot_dot_control_bypasses_before_upstream() {
-        let up = upstream(OK_JSON.to_vec(), Duration::ZERO).await;
+        let up = upstream(OK_JSON.to_vec(), true).await;
         let (port, shut) = relay(&up.base, RelayTimeouts::default()).await;
         for (method, path) in ENCODED_SLASH_DOT_DOT_BYPASSES {
-            let resp = raw(
+            let resp = raw_http(
                 port,
-                &format!(
+                format!(
                     "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                ),
+                )
+                .as_bytes(),
             )
             .await;
             assert!(resp.starts_with("HTTP/1.1 403"), "{method} {path} -> {resp}");
@@ -1604,26 +1602,25 @@ mod tests {
 
     #[tokio::test]
     async fn relay_times_out_waiting_for_the_response_head() {
-        let up = upstream(OK_JSON.to_vec(), Duration::from_secs(3)).await;
+        // The upstream never answers: only the relay's own head deadline can end the request.
+        let up = upstream(OK_JSON.to_vec(), false).await;
         let timeouts = RelayTimeouts {
             response_headers: Duration::from_millis(200),
             ..RelayTimeouts::default()
         };
         let (port, shut) = relay(&up.base, timeouts).await;
-        let started = std::time::Instant::now();
-        let resp = raw(
+        let resp = raw_http(
             port,
-            &format!("GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
+            format!("GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").as_bytes(),
         )
         .await;
         assert!(resp.starts_with("HTTP/1.1 504"), "{resp}");
-        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
         let _ = shut.send(true);
     }
 
     #[tokio::test]
     async fn relay_times_out_a_silent_request_body() {
-        let up = upstream(OK_JSON.to_vec(), Duration::ZERO).await;
+        let up = upstream(OK_JSON.to_vec(), true).await;
         let timeouts = RelayTimeouts {
             request_body: Duration::from_millis(200),
             ..RelayTimeouts::default()
@@ -1639,10 +1636,7 @@ mod tests {
             .await
             .unwrap();
         let mut out = vec![0u8; 1024];
-        let n = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut out))
-            .await
-            .expect("relay answered")
-            .unwrap();
+        let n = within("the relay's answer", stream.read(&mut out)).await.unwrap();
         let resp = String::from_utf8_lossy(&out[..n]).to_string();
         assert!(resp.starts_with("HTTP/1.1 408"), "{resp}");
         assert!(up.heads.lock().unwrap().is_empty());
@@ -1651,11 +1645,12 @@ mod tests {
 
     #[tokio::test]
     async fn relay_truncates_a_stream_that_goes_idle() {
-        // One chunk, then silence (the mock holds the connection open).
+        // One chunk, then silence: the mock holds the connection open until the relay closes it,
+        // so only the relay's idle deadline can end the stream.
         let up = upstream(
             b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nhello\n\r\n"
                 .to_vec(),
-            Duration::ZERO,
+            true,
         )
         .await;
         let timeouts = RelayTimeouts {
@@ -1663,17 +1658,15 @@ mod tests {
             ..RelayTimeouts::default()
         };
         let (port, shut) = relay(&up.base, timeouts).await;
-        let started = std::time::Instant::now();
-        let resp = raw(
+        let resp = raw_http(
             port,
-            &format!("GET /v1/stream HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
+            format!("GET /v1/stream HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").as_bytes(),
         )
         .await;
         assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
         assert!(resp.contains("hello"), "{resp}");
-        // No terminating chunk: the client sees truncation, well before the mock lets go.
+        // No terminating chunk: the client sees truncation.
         assert!(!resp.contains("\r\n0\r\n\r\n"), "{resp}");
-        assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
         let _ = shut.send(true);
     }
 
@@ -1686,11 +1679,11 @@ mod tests {
         )
         .into_bytes();
         ok.extend_from_slice(body);
-        let up = upstream(ok, Duration::ZERO).await;
+        let up = upstream(ok, true).await;
         let (port, shut) = relay(&up.base, RelayTimeouts::default()).await;
-        let resp = raw(
+        let resp = raw_http(
             port,
-            &format!("GET /teamclaude/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
+            format!("GET /teamclaude/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").as_bytes(),
         )
         .await;
         assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
@@ -1710,11 +1703,11 @@ mod tests {
         )
         .into_bytes();
         big.extend_from_slice(&huge);
-        let up = upstream(big, Duration::ZERO).await;
+        let up = upstream(big, true).await;
         let (port, shut) = relay(&up.base, RelayTimeouts::default()).await;
-        let resp = raw(
+        let resp = raw_http(
             port,
-            &format!("GET /teamgrok/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
+            format!("GET /teamgrok/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").as_bytes(),
         )
         .await;
         assert!(resp.starts_with("HTTP/1.1 502"), "{}", &resp[..resp.len().min(200)]);
