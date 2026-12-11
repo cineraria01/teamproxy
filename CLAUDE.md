@@ -15,7 +15,7 @@ This file is the single source of truth for agents working on **`teamproxy`** (`
 | Cursor / Build | `Cursor` | `teambuild` (`teamcursor`) | 3460 | `~/.config/teambuild.json` (`teamcursor.json` legacy fallback) | `https://api2.cursor.sh` + `https://agentn.global.api5.cursor.sh` (`h2c`) |
 | Gateway | `Gateway` | `teamgateway` | 3461 | `~/.config/teamgateway.json` | OpenRouter · OpenGateway.ai · Custom Base URL |
 
-## Workspace architecture (6 crates)
+## Workspace architecture (6 crates + the dev-only `teamproxy-testkit`)
 
 1. **`crates/teamproxy-platform`** — **The ONLY crate allowed to contain OS-specific `#[cfg(target_os|unix|windows)]` branches.**
    - `src/macos.rs`: `launchd` user agents, macOS Keychain (`/usr/bin/security`), `open`, `ps lstart` process verification, `0600` atomic writes, `Apple SD Gothic Neo` / `AppleGothic` CJK font discovery, Unix `SignalWatcher` (`SIGINT`/`SIGTERM`/`SIGHUP`).
@@ -51,7 +51,7 @@ This file is the single source of truth for agents working on **`teamproxy`** (`
 2. **Zero OpenSSL / `native-tls` / C-crypto dependencies.** Always use `rustls` + `rustls-rustcrypto` + `webpki-roots` (`default-features = false`). `cargo tree | grep -iE "openssl|native-tls|aws-lc|ring"` must remain empty so cross-OS checks work with zero C toolchains.
 3. **Strict OS isolation.** All `#[cfg(target_os|unix|windows)]` code belongs exclusively in `crates/teamproxy-platform/src/{macos,linux,windows}.rs`.
 4. **Never hardcode `agy` OAuth secrets.** Always resolve via config override or binary scan + side-effect-free token probe.
-5. **No external network traffic in tests.** Use config test hooks (`anthropicTokenUrl`, `codexTokenUrl`, `agyTokenUrl`, `grokTokenUrl`, `grokDeviceUrl`, `upstream`, `cursorUpstream`, `cursorAgentUpstream`) pointing at local loopback test servers, and terminate every spawned server/task immediately after each test.
+5. **No external network traffic in tests.** Use config test hooks (`anthropicTokenUrl`, `codexTokenUrl`, `agyTokenUrl`, `grokTokenUrl`, `grokDeviceUrl`, `upstream`, `cursorUpstream`, `cursorAgentUpstream`) pointing at local loopback test servers, and terminate every spawned server/task immediately after each test. Test servers bind `127.0.0.1:0` and the test reads the port they got; tests wait for completion signals, never fixed sleeps, under the one shared hang guard — helpers live in the dev-only `crates/teamproxy-testkit` (`wait_until`, `within`, `HANG_GUARD`, `closed_port`, `ReservedPort`, `daemon_port`), and its `timing_lint` test fails on a new fixed sleep, ad-hoc `timeout(Duration…)` or port-releasing helper.
 6. **Fork boundary.** This is `cineraria01/teamproxy`. Never push, open PRs, or file issues against upstream repositories.
 
 ## Verification commands

@@ -4258,10 +4258,10 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
- "socket2",
  "teamproxy-core",
  "teamproxy-platform",
  "teamproxy-server",
+ "teamproxy-testkit",
  "tempfile",
  "tokio",
  "tracing",
@@ -4293,6 +4293,7 @@ dependencies = [
  "sysinfo",
  "tar",
  "teamproxy-platform",
+ "teamproxy-testkit",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -4319,6 +4320,7 @@ dependencies = [
  "teamproxy-core",
  "teamproxy-platform",
  "teamproxy-server",
+ "teamproxy-testkit",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -4335,6 +4337,7 @@ dependencies = [
  "rand 0.9.5",
  "serde",
  "subtle",
+ "teamproxy-testkit",
  "tokio",
 ]
 
@@ -4359,12 +4362,21 @@ dependencies = [
  "serde_json",
  "teamproxy-core",
  "teamproxy-platform",
+ "teamproxy-testkit",
  "tempfile",
  "tokio",
  "tokio-rustls",
  "tracing",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "teamproxy-testkit"
+version = "2.0.23"
+dependencies = [
+ "socket2",
+ "tokio",
 ]
 
 [[package]]
