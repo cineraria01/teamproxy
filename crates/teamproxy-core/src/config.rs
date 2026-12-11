@@ -1302,20 +1302,24 @@ pub struct PersistedTokens {
     pub conflict: bool,
 }
 
+/// One stored OAuth credential: `(access token, refresh token)`.
+pub type CredentialPair = (String, Option<String>);
+
 /// Persist a refreshed OAuth credential to the config file under the cross-process config lock.
 ///
-/// The disk account is overwritten only when it still holds the credential the refresh started
-/// from, or when its expiry is older than the new one (an earlier failed save of ours). Otherwise
-/// another process already rotated it: nothing is written and `conflict` is reported so the caller
-/// can adopt the newer disk credential. Returns `Ok(None)` when the file or account is missing —
-/// a missing config file is never created here.
+/// `ours` is the caller's rotation chain: the credential the disk was last known to hold (or the
+/// first refresh started from) and every credential refreshed from it since. The disk account is
+/// overwritten only when it holds one of them — any link of our own chain, spent or not, is ours
+/// to replace — or when its expiry is older than the new one. Otherwise another process (a CLI
+/// re-login, another server) wrote it: nothing is written and `conflict` is reported so the caller
+/// can adopt that disk credential. Returns `Ok(None)` when the file or account is missing — a
+/// missing config file is never created here.
 pub fn persist_refreshed_tokens(
     path: &Path,
     account_config_id: Option<&str>,
     account_uuid: Option<&str>,
     name: &str,
-    previous_access_token: &str,
-    previous_refresh_token: Option<&str>,
+    ours: &[CredentialPair],
     new_tokens: &RefreshedTokens,
 ) -> Result<Option<PersistedTokens>> {
     if !path.exists() {
@@ -1334,7 +1338,9 @@ pub fn persist_refreshed_tokens(
         return Ok(None);
     };
     let disk = &mut config.accounts[idx];
-    let writable = stored_credential_matches(disk, previous_access_token, previous_refresh_token)
+    let writable = ours
+        .iter()
+        .any(|(access, refresh)| stored_credential_matches(disk, access, refresh.as_deref()))
         || disk_is_staler(disk.expires_at, new_tokens.expires_at);
     if !writable {
         return Ok(Some(PersistedTokens {
@@ -1725,6 +1731,14 @@ mod tests {
         }
     }
 
+    /// A rotation chain of `(access, refresh)` links, oldest first.
+    fn ours(links: &[(&str, &str)]) -> Vec<CredentialPair> {
+        links
+            .iter()
+            .map(|(at, rt)| (at.to_string(), Some(rt.to_string())))
+            .collect()
+    }
+
     /// A grok pool config file whose single account holds `at`/`rt`, plus unknown fields that a
     /// persist must carry through untouched.
     fn write_grok_config(path: &Path, at: &str, rt: &str, expires_at: i64) {
@@ -1840,8 +1854,7 @@ mod tests {
             None,
             Some("uuid-grok-1"),
             "grok-1",
-            "at-1",
-            Some("rt-1"),
+            &ours(&[("at-1", "rt-1")]),
             &refreshed("at-2", Some("rt-2"), Some(EXP_NEW)),
         )
         .unwrap();
@@ -1861,8 +1874,7 @@ mod tests {
             None,
             Some("uuid-grok-1"),
             "grok-1",
-            "at-1",
-            Some("rt-1"),
+            &ours(&[("at-1", "rt-1")]),
             &refreshed("at-2", Some("rt-2"), Some(EXP_NEW)),
         )
         .unwrap()
@@ -1892,8 +1904,7 @@ mod tests {
             None,
             Some("uuid-other"),
             "other",
-            "at-2",
-            Some("rt-2"),
+            &ours(&[("at-2", "rt-2")]),
             &refreshed("at-3", Some("rt-3"), Some(EXP_EXTERNAL)),
         )
         .unwrap();
@@ -1913,8 +1924,7 @@ mod tests {
             None,
             Some("uuid-grok-1"),
             "grok-1",
-            "at-1",
-            Some("rt-1"),
+            &ours(&[("at-1", "rt-1")]),
             &refreshed("at-2", Some("rt-2"), Some(EXP_NEW)),
         )
         .unwrap()
@@ -1928,6 +1938,44 @@ mod tests {
     }
 
     #[test]
+    fn persist_refreshed_tokens_overwrites_any_link_of_our_own_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("teamgrok.json");
+        // An earlier save of ours carried the middle link there; the expiries are equal, so only
+        // chain membership tells our spent link from another process's credential.
+        write_grok_config(&path, "at-4", "rt-4", EXP_NEW);
+        let out = persist_refreshed_tokens(
+            &path,
+            None,
+            Some("uuid-grok-1"),
+            "grok-1",
+            &ours(&[("at-3", "rt-3"), ("at-4", "rt-4"), ("at-5", "rt-5")]),
+            &refreshed("at-5", Some("rt-5"), Some(EXP_NEW)),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!out.conflict);
+        let acc = disk_account(&path);
+        assert_eq!(acc["accessToken"], "at-5");
+        assert_eq!(acc["refreshToken"], "rt-5");
+
+        // The same expiry from outside the chain is another writer's credential: kept.
+        write_grok_config(&path, "at-other", "rt-other", EXP_NEW);
+        let out = persist_refreshed_tokens(
+            &path,
+            None,
+            Some("uuid-grok-1"),
+            "grok-1",
+            &ours(&[("at-4", "rt-4"), ("at-5", "rt-5")]),
+            &refreshed("at-6", Some("rt-6"), Some(EXP_NEW)),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(out.conflict);
+        assert_eq!(disk_account(&path)["accessToken"], "at-other");
+    }
+
+    #[test]
     fn persist_refreshed_tokens_overwrites_staler_disk_credential() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("teamgrok.json");
@@ -1938,8 +1986,7 @@ mod tests {
             None,
             Some("uuid-grok-1"),
             "grok-1",
-            "at-1",
-            Some("rt-1"),
+            &ours(&[("at-1", "rt-1")]),
             &refreshed("at-2", Some("rt-2"), Some(EXP_NEW)),
         )
         .unwrap()
