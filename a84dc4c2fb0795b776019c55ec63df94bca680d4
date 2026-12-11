@@ -1,0 +1,9 @@
+Lane: teamproxy-account-rename
+Coord: t15yg
+Worked-on: mini-m6-1 unknown/unknown
+Audit: 2 pass 높음 0 중간 0 낮음 2
+Merged-by: mini-m6-4
+Verified-on: mini-m6-3 (추측)
+Bounced: 0
+PR: #104
+Landed: 2026-12-11T16:17:10Z
