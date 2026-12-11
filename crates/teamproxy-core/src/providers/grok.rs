@@ -671,7 +671,9 @@ mod tests {
             .unwrap();
         let waited = started.elapsed();
         assert_eq!(creds.refresh_token, "r");
-        assert!(waited >= Duration::from_millis(900) && waited < Duration::from_secs(4), "{waited:?}");
+        // At least the 1 s floor (no busy poll), and short of the 5 s default (or the 7 s magnitude)
+        // an unclamped interval would have waited.
+        assert!(waited >= Duration::from_millis(900) && waited < Duration::from_secs(5), "{waited:?}");
     }
 
     #[test]

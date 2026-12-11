@@ -326,6 +326,7 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
     use teamproxy_core::auto_update::{write_applied_marker_at, SelfUpdateAppliedMarker};
+    use teamproxy_testkit::{never_finishes, wait_until, within};
 
     const CURRENT: &str = "2.0.21";
 
@@ -399,7 +400,10 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    /// Paused clock (no socket here): the waits below are virtual time the watcher's own idle
+    /// sampling runs through tick by tick, so a 20 ms idle blip stays shorter than the 60 ms
+    /// stable window however busy the machine is.
+    #[tokio::test(start_paused = true)]
     async fn busy_then_idle_drains_exactly_once_and_shows_pending_upgrade() {
         let fx = Fixture::new();
         let mut w = fx.watcher(fx.cfg(Duration::ZERO), Some("2.0.22"));
@@ -413,9 +417,10 @@ mod tests {
             d.fetch_add(1, Ordering::SeqCst);
             v
         });
+        wait_until("the pending upgrade", || host.pending.lock().unwrap().is_some()).await;
+        assert_eq!(host.pending.lock().unwrap().as_deref(), Some("2.0.22"));
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(drains.load(Ordering::SeqCst), 0, "no drain while requests are in flight");
-        assert_eq!(host.pending.lock().unwrap().as_deref(), Some("2.0.22"));
         // A brief idle blip shorter than the stable window does not drain either.
         host.active.store(0, Ordering::Release);
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -423,7 +428,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert_eq!(drains.load(Ordering::SeqCst), 0);
         host.active.store(0, Ordering::Release);
-        let v = tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap();
+        let v = within("the drain once idle", task).await.unwrap();
         assert_eq!(v, "2.0.22");
         assert_eq!(drains.load(Ordering::SeqCst), 1);
         assert_eq!(fx.probes.load(Ordering::SeqCst), 1, "the new binary is probed once, then cached");
@@ -496,9 +501,14 @@ mod tests {
         fx.mark("2.0.22");
         fx.swap_binary(b"new");
         let host = FakeHost::new(0);
-        let waited = tokio::time::timeout(Duration::from_millis(300), w.wait_until_idle_upgrade(host.as_ref())).await;
-        assert!(waited.is_err(), "a held restart never resolves");
+        let watch = w.wait_until_idle_upgrade(host.as_ref());
+        tokio::pin!(watch);
+        tokio::select! {
+            v = &mut watch => panic!("a held restart resolved: {v}"),
+            _ = wait_until("the pending upgrade", || host.pending.lock().unwrap().is_some()) => {}
+        }
         assert_eq!(host.pending.lock().unwrap().as_deref(), Some("2.0.22"));
+        never_finishes("a held restart", watch).await;
     }
 
     #[test]
@@ -592,21 +602,9 @@ mod tests {
         .unwrap();
         assert_eq!(UpgradeHost::active(&*open), 0);
         let conn = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        let wait_for = |want: usize| {
-            let open = open.clone();
-            async move {
-                for _ in 0..200 {
-                    if open.active() == want {
-                        return;
-                    }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-                panic!("open connections never reached {want}");
-            }
-        };
-        wait_for(1).await;
+        wait_until("one open connection", || open.active() == 1).await;
         drop(conn);
-        wait_for(0).await;
+        wait_until("no open connection", || open.active() == 0).await;
         let _ = shut.send(true);
     }
 
@@ -623,7 +621,7 @@ mod tests {
         let key = cfg.proxy.api_key.clone().unwrap_or_default();
         let handle = crate::start_proxy_server(cfg, None, false).await.unwrap();
         let url = format!("{}/teamproxy/status", handle.base_url());
-        let client = teamproxy_core::tls::build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+        let client = teamproxy_core::tls::build_http_client(Some(teamproxy_testkit::HANG_GUARD), false).unwrap();
         let status = || async { client.get(&url).header("x-api-key", &key).send().await.unwrap().json::<serde_json::Value>().await.unwrap() };
         let before = status().await;
         assert!(before["pendingUpgrade"].is_null(), "{before}");

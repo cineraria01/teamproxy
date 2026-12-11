@@ -19,6 +19,7 @@ use teamproxy_core::config::{
 use teamproxy_core::providers::agy::{
     resolve_agy_oauth_client, AgyGroupQuota, AgyGroups, AgyWindow,
 };
+use teamproxy_testkit::{never_finishes, within, HANG_GUARD};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -159,15 +160,14 @@ async fn concurrency_overflow_queue_wakes_on_release_and_skips_wait_when_exhaust
     cfg.accounts = vec![make_account("only", "anthropic", "tok1")];
     let am = Arc::new(AccountManager::from_config(&cfg));
 
-    let first = am.acquire_account(None, 500, None, None, None).await.unwrap();
-    let am_clone = am.clone();
-    let waiter_task = tokio::spawn(async move {
-        am_clone.acquire_account(None, 2000, None, None, None).await
-    });
-    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    let first = am.acquire_account(None, 0, None, None, None).await.unwrap();
+    // Polled until it can only be waiting in the queue (the one slot is held), then woken by
+    // the release.
+    let mut waiter = Box::pin(am.acquire_account(None, HANG_GUARD.as_millis() as u64, None, None, None));
+    never_finishes("an acquire while the only slot is held", &mut waiter).await;
     am.release_account(first.id);
 
-    let second = waiter_task.await.unwrap().expect("waiter should wake on release");
+    let second = within("the queued acquire", waiter).await.expect("waiter should wake on release");
     assert_eq!(second.name, "only");
     am.release_account(second.id);
 
@@ -176,7 +176,7 @@ async fn concurrency_overflow_queue_wakes_on_release_and_skips_wait_when_exhaust
     let t0 = std::time::Instant::now();
     let res = am.acquire_account(None, 5000, None, None, None).await;
     assert!(res.is_none());
-    assert!(t0.elapsed().as_millis() < 500);
+    assert!(t0.elapsed().as_millis() < 5000, "waited out the acquire timeout");
 }
 
 #[tokio::test]

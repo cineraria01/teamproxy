@@ -5409,6 +5409,10 @@ impl ManagerState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use teamproxy_testkit::{never_finishes, wait_until, wait_until_blocking, HANG_GUARD};
+
+    /// Queue wait for an acquire the test releases a slot for: generous, so it never times out.
+    const QUEUED_MS: u64 = HANG_GUARD.as_millis() as u64;
 
     fn make_agy_account(name: &str, enabled: Option<bool>, priority: Option<i64>) -> AccountConfig {
         AccountConfig {
@@ -6141,19 +6145,16 @@ mod tests {
 
         // A caller that gives up (client disconnect / request timeout) drops the acquire
         // future: its waiter leaves the queue at once, so the depth cap frees.
-        let gave_up = tokio::time::timeout(
-            Duration::from_millis(30),
+        never_finishes(
+            "an acquire while the only slot is held",
             am.acquire_account(None, 60_000, None, None, None),
         )
         .await;
-        assert!(gave_up.is_err());
         assert_eq!(am.state.lock().unwrap().waiters.len(), 0);
 
         // A slot handed to a waiter whose future is dropped before it received it is returned.
         let mut fut = Box::pin(am.acquire_account(None, 60_000, None, None, None));
-        assert!(tokio::time::timeout(Duration::from_millis(30), &mut fut)
-            .await
-            .is_err());
+        never_finishes("an acquire while the only slot is held", &mut fut).await;
         assert_eq!(am.state.lock().unwrap().waiters.len(), 1);
         am.release_account(held.id); // drain_waiters sends the freed slot to the waiter
         assert_eq!(inflight_of(&am, held.id), 1);
@@ -6194,9 +6195,7 @@ mod tests {
             });
         }
         let mut fut = Box::pin(am.acquire_account(None, 60_000, None, None, None));
-        assert!(tokio::time::timeout(Duration::from_millis(30), &mut fut)
-            .await
-            .is_err());
+        never_finishes("an acquire while the only slot is held", &mut fut).await;
         assert_eq!(am.state.lock().unwrap().waiters.len(), 1, "live waiter queued");
         am.release_account(held.id);
         let got = fut.await.expect("queued waiter gets the slot");
@@ -6353,15 +6352,21 @@ mod tests {
 
     #[tokio::test]
     async fn agy_invalid_client_recovers_once_across_accounts_and_retries() {
-        let (url, _hits, server) = spawn_form_token_server(agy_client_handler()).await;
+        let (url, hits, server) = spawn_form_token_server(agy_client_handler()).await;
         let (am, _cfg) = agy_manager(&url, "bad");
         let calls = Arc::new(AtomicUsize::new(0));
         let seen = calls.clone();
         am.set_agy_oauth_recover(move |rejected| {
             seen.fetch_add(1, Ordering::SeqCst);
             assert_eq!(rejected.as_deref(), Some("bad"));
+            let hits = hits.clone();
             async move {
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                // Hold the recovery until both callers' refresh reached the token endpoint with
+                // the bad secret, so the second one is rejected while (or after) this one recovers.
+                wait_until("both refreshes reached the token server", || {
+                    hits.load(Ordering::SeqCst) >= 2
+                })
+                .await;
                 Ok(AgyOAuthClientPair {
                     client_id: "cid".to_string(),
                     client_secret: "good".to_string(),
@@ -6885,7 +6890,9 @@ mod tests {
                         async move {
                             assert_eq!(acct.credential, "tok-a");
                             consumed.fetch_add(1, Ordering::SeqCst);
-                            tokio::time::sleep(Duration::from_millis(40)).await;
+                            // Yield mid-consume: `join!` polls the other caller now, and it
+                            // joins this flight instead of starting its own.
+                            tokio::task::yield_now().await;
                             reset_outcome("reset")
                         }
                     },
@@ -7041,10 +7048,10 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_401s_rotate_the_refresh_token_once() {
-        // Slow rotating endpoint so all callers pile up on the account's refresh lock.
+        // Rotating endpoint. On this single-threaded runtime the first caller holds the account's
+        // refresh lock across its network round trip, so the other callers pile up on it.
         let used = Arc::new(Mutex::new(HashSet::<String>::new()));
         let handler: TokenHandler = Arc::new(move |rt: &str| {
-            std::thread::sleep(Duration::from_millis(30));
             if !used.lock().unwrap().insert(rt.to_string()) || rt != "rt-1" {
                 return (400, r#"{"error":"invalid_grant"}"#.to_string());
             }
@@ -7150,9 +7157,8 @@ mod tests {
         // A request that may wait is queued and served by the new pick once `a` drains.
         let am2 = am.clone();
         let queued =
-            tokio::spawn(async move { am2.acquire_account(None, 5_000, None, None, None).await });
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert_eq!(am.state.lock().unwrap().waiters.len(), 1);
+            tokio::spawn(async move { am2.acquire_account(None, QUEUED_MS, None, None, None).await });
+        wait_until("the request is queued", || am.state.lock().unwrap().waiters.len() == 1).await;
         am.release_account(held.id);
         let got = queued.await.unwrap().expect("served after the drain");
         assert_eq!(got.name, "b");
@@ -7172,11 +7178,10 @@ mod tests {
         let exclude_a: HashSet<u64> = [held.id].into_iter().collect();
         let am2 = am.clone();
         let retry = tokio::spawn(async move {
-            am2.acquire_account(Some(&exclude_a), 5_000, None, None, None)
+            am2.acquire_account(Some(&exclude_a), QUEUED_MS, None, None, None)
                 .await
         });
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert_eq!(am.state.lock().unwrap().waiters.len(), 1);
+        wait_until("the request is queued", || am.state.lock().unwrap().waiters.len() == 1).await;
         // Steady load: new requests stop joining `a`, so it can drain.
         for _ in 0..3 {
             assert!(am.acquire_account(None, 0, None, None, None).await.is_none());
@@ -7186,9 +7191,8 @@ mod tests {
         // its slots frees.
         let am3 = am.clone();
         let normal =
-            tokio::spawn(async move { am3.acquire_account(None, 5_000, None, None, None).await });
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert_eq!(am.state.lock().unwrap().waiters.len(), 2);
+            tokio::spawn(async move { am3.acquire_account(None, QUEUED_MS, None, None, None).await });
+        wait_until("both requests are queued", || am.state.lock().unwrap().waiters.len() == 2).await;
         am.release_account(held2.id);
         assert_eq!(inflight_of(&am, held.id), 1, "a partial release does not refill a");
         assert_eq!(am.state.lock().unwrap().waiters.len(), 2);
@@ -7219,8 +7223,8 @@ mod tests {
         assert_eq!(inflight_of(&am, bypass.id), 1);
         let am2 = am.clone();
         let queued =
-            tokio::spawn(async move { am2.acquire_account(None, 5_000, None, None, None).await });
-        tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::spawn(async move { am2.acquire_account(None, QUEUED_MS, None, None, None).await });
+        wait_until("the request is queued", || am.state.lock().unwrap().waiters.len() == 1).await;
         am.release_account(bypass.id);
         let got = queued.await.unwrap().expect("served after the drain");
         assert_eq!(got.name, "a");
@@ -7335,8 +7339,8 @@ mod tests {
         assert_eq!(am.state.lock().unwrap().current_index, 1, "moved off the spent account");
         let am2 = am.clone();
         let queued =
-            tokio::spawn(async move { am2.acquire_account(None, 5_000, None, None, None).await });
-        tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::spawn(async move { am2.acquire_account(None, QUEUED_MS, None, None, None).await });
+        wait_until("the request is queued", || am.state.lock().unwrap().waiters.len() == 1).await;
         am.release_account(held.id);
         assert_eq!(queued.await.unwrap().expect("served").name, "b");
     }
@@ -7504,8 +7508,8 @@ mod tests {
         let am2 = am.clone();
         let ex2 = ex.clone();
         let retry =
-            tokio::spawn(async move { am2.acquire_account(Some(&ex2), 5_000, None, None, None).await });
-        tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::spawn(async move { am2.acquire_account(Some(&ex2), QUEUED_MS, None, None, None).await });
+        wait_until("the request is queued", || am.state.lock().unwrap().waiters.len() == 1).await;
         am.release_account(held.id);
         am.release_account(joined.id);
         let served = retry.await.unwrap().expect("served after the drain");
@@ -7558,9 +7562,9 @@ mod tests {
             .is_none());
         let am2 = am.clone();
         let queued = tokio::spawn(async move {
-            am2.acquire_account(None, 5_000, None, Some("gpt-x"), None).await
+            am2.acquire_account(None, QUEUED_MS, None, Some("gpt-x"), None).await
         });
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        wait_until("the request is queued", || am.state.lock().unwrap().waiters.len() == 1).await;
         am.release_account(held.id);
         assert_eq!(queued.await.unwrap().expect("served").name, "b");
         assert_eq!(am.state.lock().unwrap().current_index, 0);
@@ -7909,7 +7913,7 @@ mod tests {
         // The re-read the 429 itself triggers (exhausted_group = gemini) goes out at the block and
         // lands a round trip later, showing the group bucket at 30% (e.g. only a per-model quota
         // is spent): the block it confirms stays.
-        std::thread::sleep(std::time::Duration::from_millis(2));
+        wait_until_blocking("the clock to move past the block", || now_ms() >= set_at + 2);
         am.update_agy_quota_at(ids[0], headroom(), Some("gemini"), set_at);
         assert!(agy_gemini(&am, 0).blocked_until.is_some_and(|b| b > now_ms()));
         assert_eq!(am.usable_count(), 0);
