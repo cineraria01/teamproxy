@@ -590,12 +590,17 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
-    #[tokio::test]
+    /// How long the fake swap below takes (download + verify + replace on a busy machine): longer
+    /// than any short guard. The clock is paused, so this costs no real time.
+    const SLOW_SWAP: Duration = Duration::from_secs(6);
+
+    #[tokio::test(start_paused = true)]
     async fn auto_update_task_applied_ends_the_loop_and_leaves_servers_to_their_watchers() {
         let (_dir, p) = paths();
         let calls = AtomicUsize::new(0);
         let perform = || async {
             calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(SLOW_SWAP).await;
             Ok(SelfUpdateOutcome::Applied { from: "2.0.21".into(), to: "2.0.22".into(), replaced: vec![] })
         };
         let run = tokio::time::timeout(
