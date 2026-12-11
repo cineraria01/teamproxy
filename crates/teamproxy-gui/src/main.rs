@@ -10,7 +10,7 @@ mod theme;
 mod tray;
 mod views;
 
-use iced::{keyboard, window, Font, Size, Subscription, Theme};
+use iced::{event, keyboard, window, Font, Size, Subscription, Theme};
 use state::{AppState, Message};
 use std::time::Duration;
 use tracing_subscriber::EnvFilter;
@@ -20,7 +20,7 @@ fn subscription(state: &AppState) -> Subscription<Message> {
         iced::time::every(Duration::from_secs(2)).map(|_| Message::TickRefresh),
         window::open_events().map(Message::WindowOpened),
         window::close_requests().map(Message::WindowCloseRequested),
-        keyboard::listen().filter_map(escape_message),
+        event::listen_with(keyboard_event_message),
     ];
     // Live installer output: only while a one-click CLI install runs.
     if state.any_cli_install_running() {
@@ -36,13 +36,53 @@ fn subscription(state: &AppState) -> Subscription<Message> {
     Subscription::batch(subs)
 }
 
-/// `Esc` (not consumed by a focused widget) closes the topmost modal.
-fn escape_message(event: keyboard::Event) -> Option<Message> {
-    match event {
+/// Global keyboard shortcuts:
+/// - `Esc` closes the topmost modal, cancels inline account rename (even while a `text_input` is
+///   focused), or clears the dashboard keyboard card focus.
+/// - `Tab` / `Shift+Tab` (when not captured by a widget) cycles keyboard focus across dashboard
+///   account rename triggers (or focusable inputs in modals/other tabs).
+/// - `F2` (and `Enter` / `Space` while a card's rename trigger is keyboard-focused) starts inline
+///   account rename without requiring a pointer.
+fn keyboard_event_message(
+    ev: event::Event,
+    status: event::Status,
+    _window: window::Id,
+) -> Option<Message> {
+    let event::Event::Keyboard(kb) = ev else {
+        return None;
+    };
+    keyboard_message(kb, status)
+}
+
+fn keyboard_message(ev: keyboard::Event, status: event::Status) -> Option<Message> {
+    match ev {
         keyboard::Event::KeyPressed {
             key: keyboard::Key::Named(keyboard::key::Named::Escape),
             ..
         } => Some(Message::EscapePressed),
+        keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Tab),
+            modifiers,
+            ..
+        } if status == event::Status::Ignored => {
+            if modifiers.shift() {
+                Some(Message::FocusPrevWidget)
+            } else {
+                Some(Message::FocusNextWidget)
+            }
+        }
+        keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::F2),
+            ..
+        } if status == event::Status::Ignored => {
+            Some(Message::ActivateRenameShortcut { require_focus: false })
+        }
+        keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Enter | keyboard::key::Named::Space),
+            ..
+        } if status == event::Status::Ignored => {
+            Some(Message::ActivateRenameShortcut { require_focus: true })
+        }
         _ => None,
     }
 }
@@ -159,23 +199,78 @@ mod tests {
     }
 
     #[test]
-    fn only_a_plain_escape_press_closes_modals() {
-        let press = |key: keyboard::Key| keyboard::Event::KeyPressed {
+    fn keyboard_shortcuts_handle_escape_and_tab_focus_navigation() {
+        let press = |key: keyboard::Key, modifiers: keyboard::Modifiers| keyboard::Event::KeyPressed {
             modified_key: key.clone(),
             key,
             physical_key: keyboard::key::Physical::Unidentified(
                 keyboard::key::NativeCode::Unidentified,
             ),
             location: keyboard::Location::Standard,
-            modifiers: keyboard::Modifiers::default(),
+            modifiers,
             text: None,
             repeat: false,
         };
+        let none = keyboard::Modifiers::default();
         assert!(matches!(
-            escape_message(press(keyboard::Key::Named(keyboard::key::Named::Escape))),
+            keyboard_message(
+                press(keyboard::Key::Named(keyboard::key::Named::Escape), none),
+                event::Status::Ignored,
+            ),
             Some(Message::EscapePressed)
         ));
-        assert!(escape_message(press(keyboard::Key::Named(keyboard::key::Named::Enter))).is_none());
-        assert!(escape_message(press(keyboard::Key::Character("a".into()))).is_none());
+        assert!(matches!(
+            keyboard_message(
+                press(keyboard::Key::Named(keyboard::key::Named::Escape), none),
+                event::Status::Captured,
+            ),
+            Some(Message::EscapePressed)
+        ));
+        assert!(matches!(
+            keyboard_message(
+                press(keyboard::Key::Named(keyboard::key::Named::Tab), none),
+                event::Status::Ignored,
+            ),
+            Some(Message::FocusNextWidget)
+        ));
+        assert!(matches!(
+            keyboard_message(
+                press(
+                    keyboard::Key::Named(keyboard::key::Named::Tab),
+                    keyboard::Modifiers::SHIFT,
+                ),
+                event::Status::Ignored,
+            ),
+            Some(Message::FocusPrevWidget)
+        ));
+        assert!(keyboard_message(
+            press(keyboard::Key::Named(keyboard::key::Named::Tab), none),
+            event::Status::Captured,
+        )
+        .is_none());
+        assert!(matches!(
+            keyboard_message(
+                press(keyboard::Key::Named(keyboard::key::Named::Enter), none),
+                event::Status::Ignored,
+            ),
+            Some(Message::ActivateRenameShortcut { require_focus: true })
+        ));
+        assert!(keyboard_message(
+            press(keyboard::Key::Named(keyboard::key::Named::Enter), none),
+            event::Status::Captured,
+        )
+        .is_none());
+        assert!(matches!(
+            keyboard_message(
+                press(keyboard::Key::Named(keyboard::key::Named::F2), none),
+                event::Status::Ignored,
+            ),
+            Some(Message::ActivateRenameShortcut { require_focus: false })
+        ));
+        assert!(keyboard_message(
+            press(keyboard::Key::Character("a".into()), none),
+            event::Status::Ignored,
+        )
+        .is_none());
     }
 }

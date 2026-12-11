@@ -35,8 +35,8 @@ use teamproxy_core::codex_session::is_codex_session_id;
 use teamproxy_core::config::{
     atomic_config_update, clear_server_state, get_config_path, get_quota_cache_path,
     get_server_state_path, load_config, load_or_create_config, now_ms, plan_oauth_import,
-    pool_config_mismatch, pool_config_path, redact_log_line, AccountConfig, OAuthImportInput,
-    PoolKind, RemoteClientConfig, RemoteConfig, TeamProxyConfig,
+    pool_config_mismatch, pool_config_path, redact_log_line, validate_account_name, AccountConfig,
+    OAuthImportInput, PoolKind, RemoteClientConfig, RemoteConfig, TeamProxyConfig,
 };
 pub use teamproxy_core::lifecycle::MULTICALL_BIN_NAMES;
 use teamproxy_core::lifecycle::{
@@ -417,6 +417,7 @@ pub async fn dispatch(argv: &[String]) -> i32 {
         "enable" => cmd_toggle_enabled(inv.pool, &config_path, sub_args, true).await,
         "disable" => cmd_toggle_enabled(inv.pool, &config_path, sub_args, false).await,
         "priority" => cmd_priority(inv.pool, &config_path, sub_args).await,
+        "rename" => cmd_rename(inv.pool, &config_path, sub_args).await,
         "use" => cmd_use(inv.pool, &config_path, sub_args).await,
         "reload" => cmd_reload(inv.pool, &config_path, sub_args).await,
         "subscription" => cmd_subscription(inv.pool, &config_path, sub_args).await,
@@ -469,6 +470,7 @@ fn print_help(pool: PoolKind) {
   accounts [--json]                               계정 목록 확인
   enable|disable <이름> [--json]                  계정 활성/비활성
   priority <이름> <숫자|top|auto> [--json]        우선순위 설정
+  rename <번호|이름> <새 이름> [--json]           계정 이름 변경
   use <번호|이름|auto> [--json]                   수동 계정 전환 / 자동 복귀
   remove <이름> [--json]                          계정 삭제
   reload [--json]                                 전 계정 쿼터 강제 재측정
@@ -2866,6 +2868,118 @@ async fn cmd_priority(pool: PoolKind, config_path: &Path, args: &[String]) -> Re
         if !tied.is_empty() {
             println!("  참고: {}과 같은 순번입니다.", tied.join(", "));
         }
+    }
+    Ok(0)
+}
+
+async fn cmd_rename(pool: PoolKind, config_path: &Path, args: &[String]) -> Result<i32> {
+    #[derive(Debug)]
+    enum RenameAbort {
+        NotFound,
+        InvalidName(String),
+    }
+
+    impl std::fmt::Display for RenameAbort {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                Self::NotFound => write!(f, "account_not_found"),
+                Self::InvalidName(msg) => write!(f, "{msg}"),
+            }
+        }
+    }
+
+    impl std::error::Error for RenameAbort {}
+
+    let as_json = has_flag_before_double_dash(args, "--json");
+    let pos = positional_args(args, &["--config"]);
+    if pos.len() != 2 {
+        return Err(anyhow!(
+            "사용법: {} rename <번호|이름> <새 이름> [--json]",
+            pool.cli_name()
+        ));
+    }
+    let target = &pos[0];
+    let new_name = &pos[1];
+
+    if load_config(config_path)?.is_some_and(|c| c.client.is_some()) {
+        return Err(anyhow!(
+            "원격 모드에서는 계정 이름 변경을 지원하지 않습니다. 서버 머신에서 직접 실행하세요."
+        ));
+    }
+
+    let mut renamed: Option<(usize, String, String)> = None;
+    let updated = match atomic_config_update(config_path, pool, |c| {
+        let Some(idx) = c
+            .accounts
+            .iter()
+            .position(|a| a.name == *target)
+            .or_else(|| {
+                target
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&num| (1..=c.accounts.len()).contains(&num))
+                    .map(|num| num - 1)
+            })
+        else {
+            return Err(anyhow::Error::new(RenameAbort::NotFound));
+        };
+        let validated = validate_account_name(new_name, &c.accounts, Some(idx))
+            .map_err(|msg| anyhow::Error::new(RenameAbort::InvalidName(msg)))?;
+        let old_name = c.accounts[idx].name.clone();
+        c.accounts[idx].name = validated.clone();
+        renamed = Some((idx, old_name, validated));
+        Ok(())
+    }) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            if let Some(abort) = err.downcast_ref::<RenameAbort>() {
+                return match abort {
+                    RenameAbort::NotFound => {
+                        let msg = format!("계정 \"{target}\"을 찾을 수 없습니다.");
+                        if as_json {
+                            Ok(emit_json_err("account_not_found", &msg))
+                        } else {
+                            Err(anyhow!("{msg}"))
+                        }
+                    }
+                    RenameAbort::InvalidName(msg) => {
+                        if as_json {
+                            Ok(emit_json_err("invalid_name", msg))
+                        } else {
+                            Err(anyhow!("{msg}"))
+                        }
+                    }
+                };
+            }
+            return Err(err);
+        }
+    };
+
+    let Some((idx, old_name, validated)) = renamed else {
+        return Err(anyhow!("계정 이름 변경 결과를 확인하지 못했습니다."));
+    };
+    let account_id = updated.accounts[idx].id.clone();
+    let sync = notify_running_server_sync(pool, config_path, &updated).await;
+    if as_json {
+        println!(
+            "{}",
+            json!({
+                "ok": true,
+                "n": idx + 1,
+                "id": account_id,
+                "oldName": old_name,
+                "newName": validated,
+                "applied": sync.applied_label(),
+            })
+        );
+    } else {
+        println!(
+            "[{}] 계정 이름 변경: \"{}\" → \"{}\" ({})",
+            pool.cli_name(),
+            old_name,
+            validated,
+            sync.applied_label()
+        );
     }
     Ok(0)
 }

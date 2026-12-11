@@ -376,6 +376,7 @@ impl AccountStatus {
 #[derive(Debug, Clone)]
 pub struct LiveAccount {
     pub id: u64,
+    pub config_id: String,
     pub index: usize,
     pub name: String,
     pub account_type: String, // "oauth" | "apikey"
@@ -429,6 +430,7 @@ pub struct LiveAccount {
 #[derive(Debug, Clone)]
 pub struct AcquiredAccount {
     pub id: u64,
+    pub config_id: String,
     pub index: usize,
     pub name: String,
     pub account_type: String,
@@ -452,6 +454,7 @@ impl From<&LiveAccount> for AcquiredAccount {
     fn from(a: &LiveAccount) -> Self {
         Self {
             id: a.id,
+            config_id: a.config_id.clone(),
             index: a.index,
             name: a.name.clone(),
             account_type: a.account_type.clone(),
@@ -473,9 +476,11 @@ impl From<&LiveAccount> for AcquiredAccount {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct SavedManualAccount {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub name: String,
     pub account_uuid: Option<String>,
 }
@@ -483,6 +488,8 @@ pub struct SavedManualAccount {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SavedAccountQuota {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub account_uuid: Option<String>,
     #[serde(deserialize_with = "null_default")]
     pub name: String,
@@ -496,6 +503,10 @@ pub struct SavedAccountQuota {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct QuotaSnapshot {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_account_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_account_uuid: Option<String>,
     pub current_account: Option<String>,
     #[serde(deserialize_with = "lenient_option")]
     pub manual_account: Option<SavedManualAccount>,
@@ -575,6 +586,7 @@ struct ManagerState {
 #[derive(Debug, Clone)]
 pub struct TokenRefreshEvent {
     pub account_id: u64,
+    pub config_id: String,
     pub account_uuid: Option<String>,
     pub name: String,
     pub previous_access_token: String,
@@ -614,6 +626,7 @@ pub enum AccountMetaChange {
 #[derive(Debug, Clone, PartialEq)]
 pub struct AccountMetaEvent {
     pub account_id: u64,
+    pub config_id: String,
     pub account_uuid: Option<String>,
     pub name: String,
     pub change: AccountMetaChange,
@@ -1079,9 +1092,9 @@ impl AccountManager {
         self.lock_state().affinity.remove(key);
     }
 
-    pub fn set_enabled(&self, name: &str, enabled: bool) -> bool {
+    pub fn set_enabled(&self, target: &str, enabled: bool) -> bool {
         let mut st = self.lock_state();
-        let Some(pos) = st.accounts.iter().position(|a| a.name == name) else {
+        let Some(pos) = find_live_account_by_id_or_name(&st.accounts, target) else {
             return false;
         };
         st.accounts[pos].enabled = enabled;
@@ -1091,9 +1104,9 @@ impl AccountManager {
         true
     }
 
-    pub fn set_priority(&self, name: &str, priority: Option<i64>) -> bool {
+    pub fn set_priority(&self, target: &str, priority: Option<i64>) -> bool {
         let mut st = self.lock_state();
-        let Some(pos) = st.accounts.iter().position(|a| a.name == name) else {
+        let Some(pos) = find_live_account_by_id_or_name(&st.accounts, target) else {
             return false;
         };
         st.accounts[pos].priority = priority;
@@ -1135,22 +1148,25 @@ impl AccountManager {
         true
     }
 
-    /// Manually select an account to serve without changing priority numbers or config.
-    pub fn use_account(&self, name: &str) -> ManualUseOutcome {
+    /// Manually select an account (by stable `config_id` or `name`) to serve without changing
+    /// priority numbers or config.
+    pub fn use_account(&self, target: &str) -> ManualUseOutcome {
         let mut st = self.lock_state();
         let now = now_ms();
-        let Some(id) = st.accounts.iter().find(|a| a.name == name).map(|a| a.id) else {
+        let Some(pos) = find_live_account_by_id_or_name(&st.accounts, target) else {
             return ManualUseOutcome {
                 ok: false,
                 reason: Some("removed"),
                 account_name: None,
             };
         };
+        let id = st.accounts[pos].id;
+        let acct_name = st.accounts[pos].name.clone();
         if let Some(reason) = st.manual_block(id, false, now) {
             return ManualUseOutcome {
                 ok: false,
                 reason: Some(reason),
-                account_name: Some(name.to_string()),
+                account_name: Some(acct_name),
             };
         }
         let prev = st.manual_account_id;
@@ -1160,14 +1176,14 @@ impl AccountManager {
         st.last_eval_at = now;
         if prev != Some(id) {
             info!(
-                "[{}] Manual account \"{name}\" selected — used until it cannot serve or auto is chosen",
+                "[{}] Manual account \"{acct_name}\" selected — used until it cannot serve or auto is chosen",
                 st.provider.display_title()
             );
         }
         ManualUseOutcome {
             ok: true,
             reason: None,
-            account_name: Some(name.to_string()),
+            account_name: Some(acct_name),
         }
     }
 
@@ -2830,6 +2846,7 @@ impl AccountManager {
                     a.refresh_unhelpful = false;
                     event = Some(TokenRefreshEvent {
                         account_id,
+                        config_id: a.config_id.clone(),
                         // The identity the stored config still has (the refresh may re-key it).
                         account_uuid: previous_uuid,
                         name: a.name.clone(),
@@ -3109,10 +3126,18 @@ impl AccountManager {
         // 1. Remove accounts no longer on disk (remove_at keeps the current/manual/serving
         //    references and affinity pointing at the same accounts after the re-index).
         for i in (0..st.accounts.len()).rev() {
+            let cid = st.accounts[i].config_id.as_str();
             let uuid = st.accounts[i].account_uuid.as_deref();
             let name = st.accounts[i].name.as_str();
             let exists = disk.accounts.iter().any(|da| {
-                same_account_identity(da.account_uuid.as_deref(), &da.name, uuid, name)
+                same_account_identity(
+                    Some(da.id.as_str()),
+                    da.account_uuid.as_deref(),
+                    &da.name,
+                    Some(cid),
+                    uuid,
+                    name,
+                )
             });
             if !exists {
                 let removed = st.remove_at(i);
@@ -3123,14 +3148,12 @@ impl AccountManager {
 
         // 2. Add new or update existing accounts.
         for da in &disk.accounts {
-            let pos = st.accounts.iter().position(|a| {
-                same_account_identity(
-                    a.account_uuid.as_deref(),
-                    &a.name,
-                    da.account_uuid.as_deref(),
-                    &da.name,
-                )
-            });
+            let pos = find_live_account_by_identity(
+                &st.accounts,
+                Some(da.id.as_str()),
+                da.account_uuid.as_deref(),
+                &da.name,
+            );
             let Some(pos) = pos else {
                 let id = st.next_id;
                 st.next_id += 1;
@@ -3144,6 +3167,9 @@ impl AccountManager {
             let max_concurrent_default = st.max_concurrent_default;
             let a = &mut st.accounts[pos];
             let non_blank = |v: &Option<String>| v.clone().filter(|s| !s.trim().is_empty());
+            if !da.id.trim().is_empty() {
+                a.config_id = da.id.trim().to_string();
+            }
             a.name = da.name.clone();
             a.enabled = da.enabled != Some(false);
             a.priority = da.priority;
@@ -3289,13 +3315,21 @@ impl AccountManager {
     pub fn export_quota_snapshot(&self, probe_template: Option<Value>) -> QuotaSnapshot {
         let mut st = self.lock_state();
         let now = now_ms();
+        let non_empty_id = |s: &str| {
+            let t = s.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        };
         let manual = st.manual_now(now).and_then(|id| {
             st.account_by_id(id).map(|a| SavedManualAccount {
+                id: non_empty_id(&a.config_id),
                 name: a.name.clone(),
                 account_uuid: a.account_uuid.clone(),
             })
         });
-        let current_account = st.accounts.get(st.current_index).map(|a| a.name.clone());
+        let cur = st.accounts.get(st.current_index);
+        let current_account_id = cur.and_then(|a| non_empty_id(&a.config_id));
+        let current_account_uuid = cur.and_then(|a| a.account_uuid.clone());
+        let current_account = cur.map(|a| a.name.clone());
         let accounts = st
             .accounts
             .iter()
@@ -3304,6 +3338,7 @@ impl AccountManager {
                 q.model_weekly.clear();
                 q.unified_status = None;
                 SavedAccountQuota {
+                    id: non_empty_id(&a.config_id),
                     account_uuid: a.account_uuid.clone(),
                     name: a.name.clone(),
                     quota: q,
@@ -3313,6 +3348,8 @@ impl AccountManager {
             })
             .collect();
         QuotaSnapshot {
+            current_account_id,
+            current_account_uuid,
             current_account,
             manual_account: manual,
             accounts,
@@ -3326,23 +3363,14 @@ impl AccountManager {
         let now = now_ms();
         let floor = st.switch_threshold - QUOTA_RELEASE_MARGIN;
         // The same identity rule as every other config ⇄ live match (disk sync, persistence):
-        // uuid when both sides know one, otherwise the name. An exact uuid match is looked for
-        // first, so a uuid-less account listed earlier under the same name cannot take it.
-        let find = |accounts: &[LiveAccount], uuid: Option<&str>, name: &str| {
-            uuid.filter(|u| !u.is_empty())
-                .and_then(|u| {
-                    accounts
-                        .iter()
-                        .position(|a| a.account_uuid.as_deref() == Some(u))
-                })
-                .or_else(|| {
-                    accounts.iter().position(|a| {
-                        same_account_identity(a.account_uuid.as_deref(), &a.name, uuid, name)
-                    })
-                })
-        };
+        // stable config id first, then uuid when both sides know one, otherwise the name.
         for s in &snap.accounts {
-            let Some(pos) = find(&st.accounts, s.account_uuid.as_deref(), &s.name) else {
+            let Some(pos) = find_live_account_by_identity(
+                &st.accounts,
+                s.id.as_deref(),
+                s.account_uuid.as_deref(),
+                &s.name,
+            ) else {
                 continue;
             };
             let a = &mut st.accounts[pos];
@@ -3386,14 +3414,23 @@ impl AccountManager {
                 }
             }
         }
-        if let Some(ref cur_name) = snap.current_account {
-            if let Some(pos) = st.accounts.iter().position(|a| a.name == *cur_name) {
+        if snap.current_account_id.is_some()
+            || snap.current_account_uuid.is_some()
+            || snap.current_account.is_some()
+        {
+            if let Some(pos) = find_live_account_by_identity(
+                &st.accounts,
+                snap.current_account_id.as_deref(),
+                snap.current_account_uuid.as_deref(),
+                snap.current_account.as_deref().unwrap_or(""),
+            ) {
                 st.current_index = pos;
             }
         }
         if let Some(ref saved_manual) = snap.manual_account {
-            let id = find(
+            let id = find_live_account_by_identity(
                 &st.accounts,
+                saved_manual.id.as_deref(),
                 saved_manual.account_uuid.as_deref(),
                 &saved_manual.name,
             )
@@ -3466,6 +3503,7 @@ impl AccountManager {
                 let rank = st.order_rank_by_id(a.id);
                 let mut obj = serde_json::Map::new();
                 if include_identity {
+                    obj.insert("id".to_string(), json!(a.config_id));
                     obj.insert("name".to_string(), json!(a.name));
                     obj.insert("accountUuid".to_string(), json!(a.account_uuid));
                 }
@@ -3564,7 +3602,7 @@ impl AccountManager {
             root.insert("modelRoutes".to_string(), json!(st.model_routes(now)));
             let manual_val = manual_id.and_then(|mid| {
                 st.account_by_id(mid)
-                    .map(|a| json!({ "name": a.name, "n": a.index + 1 }))
+                    .map(|a| json!({ "id": a.config_id, "name": a.name, "n": a.index + 1 }))
             });
             root.insert(
                 "manualAccount".to_string(),
@@ -3663,6 +3701,49 @@ fn apply_codex_window(
     applied
 }
 
+fn find_live_account_by_identity(
+    accounts: &[LiveAccount],
+    id: Option<&str>,
+    uuid: Option<&str>,
+    name: &str,
+) -> Option<usize> {
+    let clean_id = id.map(str::trim).filter(|s| !s.is_empty());
+    let clean_uuid = uuid.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(target_id) = clean_id {
+        if let Some(pos) = accounts.iter().position(|a| a.config_id.trim() == target_id) {
+            return Some(pos);
+        }
+    }
+    if let Some(target_uuid) = clean_uuid {
+        if let Some(pos) = accounts
+            .iter()
+            .position(|a| a.account_uuid.as_deref().map(str::trim) == Some(target_uuid))
+        {
+            return Some(pos);
+        }
+    }
+    accounts.iter().position(|a| {
+        same_account_identity(
+            Some(a.config_id.as_str()),
+            a.account_uuid.as_deref(),
+            &a.name,
+            clean_id,
+            clean_uuid,
+            name,
+        )
+    })
+}
+
+fn find_live_account_by_id_or_name(accounts: &[LiveAccount], target: &str) -> Option<usize> {
+    let clean = target.trim();
+    if !clean.is_empty() {
+        if let Some(pos) = accounts.iter().position(|a| a.config_id.trim() == clean) {
+            return Some(pos);
+        }
+    }
+    accounts.iter().position(|a| a.name == target)
+}
+
 fn build_live_account(
     id: u64,
     index: usize,
@@ -3703,6 +3784,7 @@ fn build_live_account(
 
     LiveAccount {
         id,
+        config_id: acct.id.trim().to_string(),
         index,
         name: acct.name.clone(),
         account_type: acct.account_type.clone(),
@@ -5253,6 +5335,7 @@ impl ManagerState {
         };
         self.meta_events.push(AccountMetaEvent {
             account_id: a.id,
+            config_id: a.config_id.clone(),
             account_uuid: a.account_uuid.clone(),
             name: a.name.clone(),
             change,
@@ -7351,6 +7434,7 @@ mod tests {
         a.account_uuid = None; // live account that never learned its uuid
         let am = manager(PoolKind::Anthropic, vec![a, acct("anthropic", "b")]);
         let saved = |uuid: &str, name: &str, util: f64| SavedAccountQuota {
+            id: None,
             account_uuid: Some(uuid.to_string()),
             name: name.to_string(),
             quota: QuotaState {
@@ -7363,6 +7447,7 @@ mod tests {
         let snap = QuotaSnapshot {
             current_account: None,
             manual_account: Some(SavedManualAccount {
+                id: None,
                 name: "a".to_string(),
                 account_uuid: Some("uuid-from-elsewhere".to_string()),
             }),
@@ -7373,6 +7458,7 @@ mod tests {
                 saved("uuid-other", "b", 0.9),
             ],
             probe_template: None,
+            ..Default::default()
         };
         am.import_quota_snapshot(&snap);
         let st = am.state.lock().unwrap();
@@ -7784,6 +7870,7 @@ mod tests {
         contradicted.gemini.blocked_until = Some(now + 5 * DAY);
         contradicted.gemini.blocked_set_at = Some(now - HOUR);
         let snap = |name: &str, groups: AgyGroups| SavedAccountQuota {
+            id: None,
             account_uuid: Some(format!("uuid-{name}")),
             name: name.to_string(),
             quota: QuotaState {
@@ -8066,5 +8153,104 @@ mod tests {
             st.accounts[0].quota.resets_at = Some(iso_from_ms(now_ms() - 1_000));
         }
         assert!(am.get_active_account(None, Some("gemini-3-pro")).is_none());
+    }
+
+    #[test]
+    fn sync_from_disk_renaming_uuidless_account_preserves_live_id_quota_usage_manual_and_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("teamgateway.json");
+        let raw = r#"{
+            "provider": "gateway",
+            "proxy": { "port": 3461, "apiKey": "tc-test-key-0123456789abcdef" },
+            "accounts": [
+                { "name": "opengateway-1", "type": "apikey", "apiKey": "sk-gw-1", "priority": 2, "enabled": true },
+                { "name": "opengateway-2", "type": "apikey", "apiKey": "sk-gw-2", "enabled": true }
+            ]
+        }"#;
+        std::fs::write(&path, raw).unwrap();
+
+        let cfg = crate::config::load_config(&path).unwrap().unwrap();
+        let am = AccountManager::from_config(&cfg);
+        let orig_live_id = am.list_all_accounts()[0].id;
+        {
+            let mut st = am.state.lock().unwrap();
+            st.accounts[0].quota.unified5h = Some(0.42);
+            st.accounts[0].quota.unified7d = Some(0.19);
+            st.accounts[0].usage.total_requests = 17;
+            st.accounts[0].usage.total_input_tokens = 1234;
+        }
+        assert!(am.use_account("opengateway-1").ok);
+
+        // Rename only the display name on disk, keeping the persisted account id intact.
+        let mut disk_val: serde_json::Value =
+            crate::config::parse_json_text(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        disk_val["accounts"][0]["name"] = serde_json::json!("gw-prod");
+        std::fs::write(&path, serde_json::to_string_pretty(&disk_val).unwrap()).unwrap();
+
+        let renamed_cfg = crate::config::load_config(&path).unwrap().unwrap();
+        let added = am.sync_accounts_from_disk(&renamed_cfg);
+        assert_eq!(added, 0, "renaming an existing account must not add a new account");
+
+        let st = am.state.lock().unwrap();
+        assert_eq!(st.accounts.len(), 2);
+        assert_eq!(st.accounts[0].id, orig_live_id, "LiveAccount.id must stay identical");
+        assert_eq!(st.accounts[0].name, "gw-prod");
+        assert_eq!(st.accounts[0].quota.unified5h, Some(0.42));
+        assert_eq!(st.accounts[0].quota.unified7d, Some(0.19));
+        assert_eq!(st.accounts[0].usage.total_requests, 17);
+        assert_eq!(st.accounts[0].usage.total_input_tokens, 1234);
+        assert_eq!(st.accounts[0].priority, Some(2));
+        assert!(st.accounts[0].enabled);
+        assert_eq!(st.manual_account_id, Some(orig_live_id), "manual lock must survive rename");
+    }
+
+    #[test]
+    fn quota_snapshot_restores_usage_current_and_manual_after_rename_and_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("teamgateway-restart.json");
+        let raw = r#"{
+            "provider": "gateway",
+            "proxy": { "port": 3461, "apiKey": "tc-test-key-0123456789abcdef" },
+            "accounts": [
+                { "name": "api-a", "type": "apikey", "apiKey": "sk-a" },
+                { "name": "api-b", "type": "apikey", "apiKey": "sk-b" }
+            ]
+        }"#;
+        std::fs::write(&path, raw).unwrap();
+
+        let cfg = crate::config::load_config(&path).unwrap().unwrap();
+        let am1 = AccountManager::from_config(&cfg);
+        {
+            let mut st = am1.state.lock().unwrap();
+            st.accounts[1].quota.unified5h = Some(0.55);
+            st.accounts[1].quota.unified7d = Some(0.31);
+            st.accounts[1].usage.total_requests = 29;
+            st.accounts[1].usage.total_output_tokens = 4567;
+            st.current_index = 1;
+        }
+        assert!(am1.use_account("api-b").ok);
+        let snap_json = serde_json::to_string(&am1.export_quota_snapshot(None)).unwrap();
+
+        // Rename `api-b` on disk before restarting.
+        let mut disk_val: serde_json::Value =
+            crate::config::parse_json_text(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        disk_val["accounts"][1]["name"] = serde_json::json!("api-b-renamed");
+        std::fs::write(&path, serde_json::to_string_pretty(&disk_val).unwrap()).unwrap();
+
+        let cfg2 = crate::config::load_config(&path).unwrap().unwrap();
+        let am2 = AccountManager::from_config(&cfg2);
+        let snap: QuotaSnapshot = serde_json::from_str(&snap_json).unwrap();
+        am2.import_quota_snapshot(&snap);
+
+        let status = am2.get_status(true);
+        assert_eq!(status["currentAccount"], "api-b-renamed");
+        assert_eq!(status["manualAccount"]["name"], "api-b-renamed");
+        let st = am2.state.lock().unwrap();
+        assert_eq!(st.current_index, 1);
+        assert_eq!(st.manual_account_id, Some(st.accounts[1].id));
+        assert_eq!(st.accounts[1].quota.unified5h, Some(0.55));
+        assert_eq!(st.accounts[1].quota.unified7d, Some(0.31));
+        assert_eq!(st.accounts[1].usage.total_requests, 29);
+        assert_eq!(st.accounts[1].usage.total_output_tokens, 4567);
     }
 }

@@ -207,12 +207,26 @@ impl AccountView {
 }
 
 struct AccountViews {
+    by_id: HashMap<String, AccountView>,
     by_name: HashMap<String, AccountView>,
 }
 
 impl AccountViews {
-    fn get(&self, name: &str) -> AccountView {
-        self.by_name.get(name).cloned().unwrap_or_default()
+    fn get_for(&self, acct: &AcquiredAccount) -> AccountView {
+        if !acct.config_id.is_empty() {
+            if let Some(view) = self.by_id.get(&acct.config_id) {
+                return view.clone();
+            }
+        }
+        self.get(&acct.name)
+    }
+
+    fn get(&self, key: &str) -> AccountView {
+        self.by_id
+            .get(key)
+            .or_else(|| self.by_name.get(key))
+            .cloned()
+            .unwrap_or_default()
     }
 }
 
@@ -505,6 +519,7 @@ impl WarmupController {
 
     fn account_views(&self) -> AccountViews {
         let status = self.am.get_status(true);
+        let mut by_id = HashMap::new();
         let mut by_name = HashMap::new();
         for a in status
             .get("accounts")
@@ -512,30 +527,39 @@ impl WarmupController {
             .into_iter()
             .flatten()
         {
-            let Some(name) = a.get("name").and_then(Value::as_str) else {
+            let name = a.get("name").and_then(Value::as_str);
+            let id = a
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if name.is_none() && id.is_none() {
                 continue;
+            }
+            let view = AccountView {
+                status: a
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                error_reason: a
+                    .get("errorReason")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                inflight: a.get("inflight").and_then(Value::as_u64).unwrap_or(0),
+                updated_at: a
+                    .get("quota")
+                    .and_then(|q| q.get("updatedAt"))
+                    .and_then(Value::as_i64),
             };
-            by_name.insert(
-                name.to_string(),
-                AccountView {
-                    status: a
-                        .get("status")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                    error_reason: a
-                        .get("errorReason")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                    inflight: a.get("inflight").and_then(Value::as_u64).unwrap_or(0),
-                    updated_at: a
-                        .get("quota")
-                        .and_then(|q| q.get("updatedAt"))
-                        .and_then(Value::as_i64),
-                },
-            );
+            if let Some(id) = id {
+                by_id.insert(id.to_string(), view.clone());
+            }
+            if let Some(name) = name {
+                by_name.insert(name.to_string(), view);
+            }
         }
-        AccountViews { by_name }
+        AccountViews { by_id, by_name }
     }
 
     fn account_by_id(&self, account_id: u64) -> Option<AcquiredAccount> {
@@ -1183,7 +1207,7 @@ impl WarmupController {
         }
         let views = self.account_views();
         let eligible = |a: &AcquiredAccount, views: &AccountViews| {
-            let v = views.get(&a.name);
+            let v = views.get_for(a);
             !v.is_error() || v.subscription_disabled()
         };
         let targets: Vec<AcquiredAccount> = self
@@ -1208,7 +1232,9 @@ impl WarmupController {
         let outcomes = self
             .for_each_account(&targets, |acct| {
                 let live = live.get(&acct.id).cloned();
-                let view = views.get(&acct.name);
+                let view = live
+                    .as_ref()
+                    .map_or_else(|| views.get_for(&acct), |l| views.get_for(l));
                 async move {
                     let Some(acct) = live else {
                         return Err("removed".to_string());
@@ -1365,7 +1391,7 @@ impl WarmupController {
             if !self.has_probe_template() {
                 return Err("no probe template yet".to_string());
             }
-            let view = self.account_views().get(&acct.name);
+            let view = self.account_views().get_for(acct);
             let base = match self.probe_template_for(acct.id) {
                 Some(t) => t,
                 None if swap_model.is_some() => {
@@ -1486,7 +1512,7 @@ impl WarmupController {
                     .list_poll_targets()
                     .into_iter()
                     .filter(|a| {
-                        let v = views.get(&a.name);
+                        let v = views.get_for(a);
                         a.account_type == "oauth"
                             && !v
                                 .updated_at

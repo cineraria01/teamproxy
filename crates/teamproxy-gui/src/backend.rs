@@ -120,6 +120,8 @@ pub struct GaugeVm {
 pub struct AccountCardVm {
     /// 1-based index in config (`n`), used by `/teamproxy/accounts/<n>/*`.
     pub n: usize,
+    /// Stable per-account identifier (`acc_...`) persisted in config, survives renames.
+    pub id: String,
     pub name: String,
     pub plan: String,
     pub email_masked: String,
@@ -856,6 +858,14 @@ fn extract_manual_account_name(v: Option<&Value>) -> Option<String> {
         .map(str::to_string)
 }
 
+fn extract_manual_account_id(v: Option<&Value>) -> Option<String> {
+    v?.get("id")
+        .and_then(|id| id.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 fn extract_reset_val(obj: &Value) -> Option<&Value> {
     obj.get("resetsAt").or_else(|| obj.get("reset"))
 }
@@ -1017,23 +1027,43 @@ fn build_accounts_from_live(
 ) -> (Vec<AccountCardVm>, Option<String>, Option<String>, usize, u64) {
     let manual = extract_manual_account_name(tp_json.get("manualAccount"))
         .or_else(|| extract_manual_account_name(tc_json.and_then(|v| v.get("manualAccount"))));
+    let manual_id = extract_manual_account_id(tp_json.get("manualAccount"))
+        .or_else(|| extract_manual_account_id(tc_json.and_then(|v| v.get("manualAccount"))));
     let mut active_name: Option<String> = tc_json
         .and_then(|v| v.get("currentAccount"))
         .and_then(|v| v.as_str())
         .map(str::to_string);
 
-    // Build lookup map from `/teamclaude/status` accounts for inflight/error/resetCredits.
+    // Build lookup maps from `/teamclaude/status` and local config, prioritizing stable `id`
+    // over `name` so renames never drop metadata during transient sync windows.
+    let mut tc_by_id: HashMap<String, &Value> = HashMap::new();
     let mut tc_by_name: HashMap<String, &Value> = HashMap::new();
     if let Some(arr) = tc_json
         .and_then(|v| v.get("accounts"))
         .and_then(|v| v.as_array())
     {
         for a in arr {
+            if let Some(id) = a
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                tc_by_id.insert(id.to_string(), a);
+            }
             if let Some(name) = a.get("name").and_then(|v| v.as_str()) {
                 tc_by_name.insert(name.to_string(), a);
             }
         }
     }
+    let cfg_by_id: HashMap<&str, &AccountConfig> = cfg
+        .accounts
+        .iter()
+        .filter_map(|a| {
+            let id = a.id.trim();
+            (!id.is_empty()).then_some((id, a))
+        })
+        .collect();
     let cfg_by_name: HashMap<String, &AccountConfig> =
         cfg.accounts.iter().map(|a| (a.name.clone(), a)).collect();
 
@@ -1054,11 +1084,50 @@ fn build_accounts_from_live(
             .and_then(|v| v.as_str())
             .unwrap_or("unknown")
             .to_string();
+        let tp_id = a
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let tc_acct = tp_id
+            .and_then(|id| tc_by_id.get(id).copied())
+            .or_else(|| tc_by_name.get(&name).copied());
+        let cfg_acct = tp_id
+            .and_then(|id| cfg_by_id.get(id).copied())
+            .or_else(|| {
+                tc_acct
+                    .and_then(|v| v.get("id").and_then(|i| i.as_str()))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .and_then(|id| cfg_by_id.get(id).copied())
+            })
+            .or_else(|| cfg_by_name.get(&name).copied());
+        let id = tp_id
+            .map(str::to_string)
+            .or_else(|| {
+                tc_acct
+                    .and_then(|v| v.get("id").and_then(|i| i.as_str()))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .or_else(|| {
+                cfg_acct
+                    .map(|c| c.id.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .unwrap_or_default();
+
         let is_active = a.get("active").and_then(|v| v.as_bool()).unwrap_or(false);
         if is_active && active_name.is_none() {
             active_name = Some(name.clone());
         }
-        let is_manual = manual.as_deref() == Some(name.as_str());
+        let is_manual = match (manual_id.as_deref(), id.as_str()) {
+            (Some(mid), acct_id) if !acct_id.is_empty() => acct_id == mid,
+            _ => manual.as_deref() == Some(name.as_str()),
+        };
         let enabled = a.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
         let usable = a.get("usable").and_then(|v| v.as_bool()).unwrap_or(false);
         if usable {
@@ -1071,9 +1140,6 @@ fn build_accounts_from_live(
             .to_string();
         let order = a.get("order").and_then(|v| v.as_u64()).map(|v| v as usize);
         let priority = a.get("priority").and_then(|v| v.as_i64());
-
-        let tc_acct = tc_by_name.get(&name).copied();
-        let cfg_acct = cfg_by_name.get(&name).copied();
 
         let inflight = tc_acct
             .and_then(|v| v.get("inflight"))
@@ -1260,6 +1326,7 @@ fn build_accounts_from_live(
 
         cards.push(AccountCardVm {
             n,
+            id,
             name,
             plan,
             email_masked,
@@ -1674,6 +1741,7 @@ fn build_accounts_from_offline_config(
                 );
             AccountCardVm {
                 n: idx + 1,
+                id: acct.id.clone(),
                 name: acct.name.clone(),
                 plan,
                 email_masked,
@@ -2935,6 +3003,40 @@ pub async fn account_set_priority(
         Some(v) => format!("계정 \"{name}\" 우선순위를 #{v}로 바꿨습니다 ({}).", saved_suffix(synced)),
         None => format!("계정 \"{name}\" 우선순위를 해제했습니다 ({}).", saved_suffix(synced)),
     })
+}
+
+pub async fn account_rename(
+    pool: PoolKind,
+    account_id: String,
+    fallback_name: String,
+    new_name: String,
+) -> Result<String, String> {
+    let cfg_path = get_config_path(Some(pool));
+    let mut validated_name = String::new();
+    let updated = atomic_config_update(&cfg_path, pool, |c| {
+        let trimmed_id = account_id.trim();
+        let idx = if !trimmed_id.is_empty() {
+            c.accounts
+                .iter()
+                .position(|a| a.id.trim() == trimmed_id)
+                .or_else(|| c.accounts.iter().position(|a| a.name == fallback_name))
+        } else {
+            c.accounts.iter().position(|a| a.name == fallback_name)
+        }
+        .ok_or_else(|| anyhow!("계정 \"{fallback_name}\"을 찾을 수 없습니다."))?;
+        let validated =
+            teamproxy_core::config::validate_account_name(&new_name, &c.accounts, Some(idx))
+                .map_err(|e| anyhow!(e))?;
+        c.accounts[idx].name = validated.clone();
+        validated_name = validated;
+        Ok(())
+    })
+    .map_err(|e| e.to_string())?;
+    let synced = sync_running_server(pool, &cfg_path, &updated).await;
+    Ok(format!(
+        "계정 이름을 \"{validated_name}\"으로 바꿨습니다 ({}).",
+        saved_suffix(synced)
+    ))
 }
 
 pub async fn account_remove(pool: PoolKind, n: usize, name: String) -> Result<String, String> {
@@ -6447,6 +6549,7 @@ mod tests {
     fn gateway_name_suggestion_skips_used_numbers() {
         let card = |name: &str| AccountCardVm {
             n: 1,
+            id: format!("acc_{name}"),
             name: name.to_string(),
             plan: String::new(),
             email_masked: String::new(),
@@ -6501,5 +6604,52 @@ mod tests {
         assert!(!vm.path_in_env);
         let unknown = ExternalCliStatus { id: "nope", ..row };
         assert!(ExternalCliStatusVm::from_status(&unknown).is_none());
+    }
+
+    #[test]
+    fn build_accounts_from_live_matches_by_id_across_rename_and_manual_pin() {
+        let now = 1_700_000_000_000i64;
+        let tp = json!({
+            "pool": "claude",
+            "manualAccount": { "id": "acc_alpha", "name": "old-alpha" },
+            "accounts": [
+                {
+                    "n": 1,
+                    "id": "acc_alpha",
+                    "name": "renamed-alpha",
+                    "enabled": true,
+                    "active": true,
+                    "order": 1,
+                    "state": "active",
+                    "usable": true
+                }
+            ]
+        });
+        let tc = json!({
+            "accounts": [
+                {
+                    "id": "acc_alpha",
+                    "name": "old-alpha",
+                    "inflight": 3,
+                    "email": "alpha@example.com"
+                }
+            ]
+        });
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+        let mut acct = test_oauth_account("old-alpha", true);
+        acct.id = "acc_alpha".to_string();
+        acct.plan_type = Some("max".to_string());
+        cfg.accounts.push(acct);
+
+        let (cards, _, _, _, total_reqs) =
+            build_accounts_from_live(PoolKind::Anthropic, &tp, Some(&tc), &cfg, now);
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].id, "acc_alpha");
+        assert_eq!(cards[0].name, "renamed-alpha");
+        assert!(cards[0].is_manual, "manualAccount.id must match even after rename");
+        assert_eq!(cards[0].active_requests, 3);
+        assert_eq!(total_reqs, 3);
+        assert_eq!(cards[0].plan, "max");
+        assert!(!cards[0].email_masked.is_empty());
     }
 }

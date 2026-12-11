@@ -1932,3 +1932,168 @@ fn self_update_check_reads_a_loopback_release_and_a_dev_build_never_downloads() 
     assert_eq!(server.seen().len(), before);
     drop(server);
 }
+
+#[test]
+fn cli_rename_by_index_and_name_and_validation_errors() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("teamgateway.json");
+    let raw = r#"{
+        "provider": "gateway",
+        "proxy": { "port": 3461, "apiKey": "tc-test-key-0123456789abcdef" },
+        "accounts": [
+            { "name": "opengateway-1", "type": "apikey", "apiKey": "sk-gw-1" },
+            { "name": "alpha-2", "type": "apikey", "apiKey": "sk-gw-2" }
+        ]
+    }"#;
+    std::fs::write(&cfg_path, raw).unwrap();
+
+    // 1. Rename by 1-based index
+    let out = run_in(tmp.path(), &cfg_path, &["gateway", "rename", "1", "gw-main", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "rename by index failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["ok"], true, "{body}");
+    assert_eq!(body["oldName"], "opengateway-1", "{body}");
+    assert_eq!(body["newName"], "gw-main", "{body}");
+    let disk1: Value = serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    let persisted_id = disk1["accounts"][0]["id"].as_str().unwrap_or("").to_string();
+    assert!(!persisted_id.is_empty(), "id must be persisted on disk: {disk1}");
+    assert_eq!(disk1["accounts"][0]["name"], "gw-main");
+
+    // 2. Rename by current name (and allow bracketed HUD alias `lt-1 [cine]` style)
+    let out = run_in(tmp.path(), &cfg_path, &["gateway", "rename", "gw-main", "gw [cine]", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let disk2: Value = serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert_eq!(disk2["accounts"][0]["name"], "gw [cine]");
+    assert_eq!(disk2["accounts"][0]["id"].as_str(), Some(persisted_id.as_str()));
+
+    // 3. Empty / whitespace-only new name must fail
+    let out = run_in(tmp.path(), &cfg_path, &["gateway", "rename", "1", "   ", "--json"]);
+    assert_eq!(out.status.code(), Some(1), "empty name must be rejected");
+    let err_empty: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(err_empty["error"], "invalid_name", "{err_empty}");
+
+    // 4. Duplicate name within pool must fail
+    let out = run_in(tmp.path(), &cfg_path, &["gateway", "rename", "1", "alpha-2", "--json"]);
+    assert_eq!(out.status.code(), Some(1), "duplicate name must be rejected");
+    let err_dup: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(err_dup["error"], "invalid_name", "{err_dup}");
+
+    // 5. Missing target (name or out-of-range index) must fail
+    let out = run_in(tmp.path(), &cfg_path, &["gateway", "rename", "ghost", "new-name", "--json"]);
+    assert_eq!(out.status.code(), Some(1), "missing name target must fail");
+    let err_ghost: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(err_ghost["error"], "account_not_found", "{err_ghost}");
+    let out = run_in(tmp.path(), &cfg_path, &["gateway", "rename", "99", "new-name", "--json"]);
+    assert_eq!(out.status.code(), Some(1), "out-of-range index target must fail");
+    let err_oob: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(err_oob["error"], "account_not_found", "{err_oob}");
+
+    // 6. Control characters / newlines and >64 chars must fail without modifying disk
+    let before_invalid = std::fs::read_to_string(&cfg_path).unwrap();
+    for bad in ["line1\nline2", "has\ttab", "has\rreturn"] {
+        let out = run_in(tmp.path(), &cfg_path, &["gateway", "rename", "1", bad, "--json"]);
+        assert_eq!(out.status.code(), Some(1), "control char name {bad:?} must be rejected");
+        let err_ctrl: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(err_ctrl["error"], "invalid_name", "{err_ctrl}");
+    }
+    let too_long_ascii = "a".repeat(65);
+    let out = run_in(tmp.path(), &cfg_path, &["gateway", "rename", "1", &too_long_ascii, "--json"]);
+    assert_eq!(out.status.code(), Some(1), "65-char ASCII name must be rejected");
+    let err_len: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(err_len["error"], "invalid_name", "{err_len}");
+    let too_long_korean = "가".repeat(65);
+    let out = run_in(tmp.path(), &cfg_path, &["gateway", "rename", "1", &too_long_korean, "--json"]);
+    assert_eq!(out.status.code(), Some(1), "65-char Korean name must be rejected");
+    let err_klen: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(err_klen["error"], "invalid_name", "{err_klen}");
+    assert_eq!(
+        std::fs::read_to_string(&cfg_path).unwrap(),
+        before_invalid,
+        "rejected renames must not rewrite config on disk"
+    );
+}
+
+#[test]
+fn cli_rename_across_pools_remote_guard_and_help_listing() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. `--help` lists `rename` in account management section for generic & pool-prefixed CLI
+    for args in [&["--help"][..], &["codex", "--help"][..], &["agy", "--help"][..]] {
+        let out = Command::new(bin_path()).args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        let help = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            help.contains("rename <번호|이름> <새 이름> [--json]"),
+            "help for {args:?} missing rename line:\n{help}"
+        );
+    }
+
+    // 2. Rename works across claude, codex, and agy pools (JSON and text output)
+    let pools = [
+        ("claude", PoolKind::Anthropic, "teamclaude.json", "teamclaude"),
+        ("codex", PoolKind::Codex, "teamcodex.json", "teamcodex"),
+        ("agy", PoolKind::Agy, "teamagy.json", "teamagy"),
+    ];
+    for (prefix, pool, filename, cli_name) in pools {
+        let cfg_path = tmp.path().join(filename);
+        let mut cfg = TeamProxyConfig::create_default(pool);
+        cfg.proxy.port = closed_port();
+        cfg.accounts = vec![AccountConfig {
+            name: "acct-old".to_string(),
+            account_type: "oauth".to_string(),
+            provider: Some(pool.as_provider_str().to_string()),
+            access_token: Some("tok-1".to_string()),
+            ..Default::default()
+        }];
+        save_config_atomic(&cfg_path, &cfg).unwrap();
+
+        let out = run_in(tmp.path(), &cfg_path, &[prefix, "rename", "1", "acct-mid", "--json"]);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{prefix} json rename failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(body["ok"], true, "{body}");
+        assert_eq!(body["n"], 1, "{body}");
+        assert_eq!(body["oldName"], "acct-old", "{body}");
+        assert_eq!(body["newName"], "acct-mid", "{body}");
+        assert_eq!(body["applied"], "config_only", "{body}");
+        let id = body["id"].as_str().unwrap().to_string();
+        assert!(!id.is_empty(), "{body}");
+
+        let out_txt = run_in(tmp.path(), &cfg_path, &[prefix, "rename", "acct-mid", "lt-1 [cine]"]);
+        assert_eq!(
+            out_txt.status.code(),
+            Some(0),
+            "{prefix} text rename failed: {}",
+            String::from_utf8_lossy(&out_txt.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out_txt.stdout);
+        assert!(
+            stdout.contains(&format!("[{cli_name}] 계정 이름 변경: \"acct-mid\" → \"lt-1 [cine]\" (config_only)")),
+            "unexpected text output: {stdout}"
+        );
+        let disk: Value = serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(disk["accounts"][0]["name"], "lt-1 [cine]");
+        assert_eq!(disk["accounts"][0]["id"].as_str(), Some(id.as_str()));
+    }
+
+    // 3. Remote client mode refuses rename without overwriting local config
+    let (remote_tmp, remote_cfg) = remote_client_env("https://example.ts.net:8456");
+    let before_remote = std::fs::read_to_string(&remote_cfg).unwrap();
+    let out_remote = run_in(remote_tmp.path(), &remote_cfg, &["claude", "rename", "1", "new-name", "--json"]);
+    assert_eq!(out_remote.status.code(), Some(1), "remote mode must refuse rename");
+    assert_eq!(
+        std::fs::read_to_string(&remote_cfg).unwrap(),
+        before_remote,
+        "remote config must remain untouched"
+    );
+}

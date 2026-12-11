@@ -509,6 +509,7 @@ pub fn build_teamproxy_status(
             };
             json!({
                 "n": idx + 1,
+                "id": a.get("id").and_then(|v| v.as_str()).unwrap_or(""),
                 "name": name,
                 "tag": a.get("planType").and_then(|v| v.as_str()),
                 "enabled": a.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true),

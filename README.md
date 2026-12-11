@@ -93,6 +93,7 @@ teamclaude api                # API 키 계정 추가
 teamclaude status --json      # JSON 상태 조회
 teamclaude use <계정|auto>    # 수동 전환 / 자동 복귀
 teamclaude priority <계정> <번호|auto>
+teamclaude rename <번호|이름> <새 이름>
 teamclaude enable <계정> / disable <계정> / remove <계정>
 
 # 전 풀 통합 BYOK (기본 ON · ~/.config/teamproxy-byok.json · 재시작 없이 핫리로드)

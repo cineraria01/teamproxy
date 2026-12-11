@@ -16,7 +16,8 @@ use teamproxy_core::app_json::{account_views, describe_error_reason_ko, AccountV
 use teamproxy_core::byok::load_shared_byok_config;
 use teamproxy_core::cli_tools::{detect_external_cli_fast, external_cli_for_pool, ALL_EXTERNAL_CLIS};
 use teamproxy_core::config::{
-    load_config, pool_config_path, read_server_state, PoolKind, ServerStateFile, TeamProxyConfig,
+    load_config_readonly, pool_config_path, read_server_state, PoolKind, ServerStateFile,
+    TeamProxyConfig,
 };
 use teamproxy_core::lifecycle::{service_owns_config, MULTICALL_BIN_NAMES};
 use teamproxy_platform::{LegacyService, ServiceConfig, ServiceStatus};
@@ -621,7 +622,7 @@ pub fn report_lines(checks: &[Check]) -> Vec<String> {
 
 async fn gather_pool(pool: PoolKind, cfg_dir: &Path) -> PoolFacts {
     let config_path = pool_config_path(cfg_dir, pool);
-    let config = match load_config(&config_path) {
+    let config = match load_config_readonly(&config_path) {
         Ok(Some(cfg)) => ConfigState::Loaded(Box::new(cfg)),
         Ok(None) => ConfigState::Missing,
         Err(e) => ConfigState::Unreadable(e.to_string()),

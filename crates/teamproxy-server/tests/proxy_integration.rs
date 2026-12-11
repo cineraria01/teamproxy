@@ -5268,3 +5268,138 @@ async fn refreshes_that_outrun_their_saves_keep_the_disk_rotation_chain_intact()
     proxy.shutdown(Duration::from_secs(2)).await;
     handle.abort();
 }
+
+#[tokio::test]
+async fn uuidless_apikey_account_rename_preserves_id_and_manual_selection_across_sync() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("teamclaude.json");
+    let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+    isolate_shared_byok(&mut cfg, &tmp);
+    cfg.proxy.port = 0;
+    cfg.proxy.host = Some("127.0.0.1".to_string());
+    cfg.upstream = Some("http://127.0.0.1:1".to_string());
+    cfg.active_warmup = Some(false);
+    cfg.accounts = vec![
+        AccountConfig {
+            id: "apikey-stable-id-1".to_string(),
+            name: "api-old".to_string(),
+            account_type: "apikey".to_string(),
+            provider: Some("anthropic".to_string()),
+            api_key: Some("sk-ant-test-1".to_string()),
+            account_uuid: None,
+            enabled: Some(true),
+            ..Default::default()
+        },
+        AccountConfig {
+            id: "apikey-stable-id-2".to_string(),
+            name: "api-second".to_string(),
+            account_type: "apikey".to_string(),
+            provider: Some("anthropic".to_string()),
+            api_key: Some("sk-ant-test-2".to_string()),
+            account_uuid: None,
+            enabled: Some(true),
+            ..Default::default()
+        },
+    ];
+    save_config_atomic(&cfg_path, &cfg).unwrap();
+
+    let ctl = control_client(&cfg);
+    let proxy = start_proxy_server(cfg, Some(cfg_path.clone()), false).await.unwrap();
+
+    // Before rename: both /teamclaude/status (identity) and /teamproxy/status expose the stable `id`.
+    let claude_before: Value = ctl
+        .get(format!("{}/teamclaude/status", proxy.base_url()))
+        .header("x-teamcodex-status-identity", "1")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tp_before: Value = ctl
+        .get(format!("{}/teamproxy/status", proxy.base_url()))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(claude_before["accounts"].as_array().unwrap().len(), 2);
+    assert_eq!(claude_before["accounts"][0]["id"], "apikey-stable-id-1");
+    assert_eq!(claude_before["accounts"][0]["name"], "api-old");
+    assert_eq!(tp_before["accounts"].as_array().unwrap().len(), 2);
+    assert_eq!(tp_before["accounts"][0]["id"], "apikey-stable-id-1");
+    assert_eq!(tp_before["accounts"][0]["name"], "api-old");
+
+    // Stale `id` guard returns 409 account_changed.
+    let stale_id_resp = ctl
+        .post(format!("{}/teamproxy/accounts/1/use", proxy.base_url()))
+        .json(&json!({ "id": "wrong-id", "name": "api-old" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale_id_resp.status(), StatusCode::CONFLICT);
+    let stale_id_json: Value = stale_id_resp.json().await.unwrap();
+    assert_eq!(stale_id_json["error"], "account_changed");
+
+    // Manually pin account 1 via /teamproxy/accounts/1/use.
+    let use_resp = ctl
+        .post(format!("{}/teamproxy/accounts/1/use", proxy.base_url()))
+        .json(&json!({ "id": "apikey-stable-id-1", "name": "api-old" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(use_resp.status(), StatusCode::OK);
+
+    // Rename only `name` on disk while keeping `id` unchanged, then trigger /teamclaude/accounts/sync.
+    atomic_config_update(&cfg_path, PoolKind::Anthropic, |disk_cfg| {
+        disk_cfg.accounts[0].name = "api-renamed".to_string();
+        Ok(())
+    })
+    .unwrap();
+    let sync_resp = ctl
+        .post(format!("{}/teamclaude/accounts/sync", proxy.base_url()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sync_resp.status(), StatusCode::OK);
+    let sync_json: Value = sync_resp.json().await.unwrap();
+    assert_eq!(sync_json["ok"], true);
+    assert_eq!(sync_json["total"], 2);
+
+    // After sync: account count, stable `id`, renamed `name`, and manual pin all stay consistent.
+    let claude_after: Value = ctl
+        .get(format!("{}/teamclaude/status", proxy.base_url()))
+        .header("x-teamcodex-status-identity", "1")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tp_after: Value = ctl
+        .get(format!("{}/teamproxy/status", proxy.base_url()))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    for (label, status) in [("teamclaude", &claude_after), ("teamproxy", &tp_after)] {
+        let accounts = status["accounts"].as_array().unwrap();
+        assert_eq!(accounts.len(), 2, "{label}: account count changed after rename sync");
+        assert_eq!(accounts[0]["id"], "apikey-stable-id-1", "{label}: account id changed");
+        assert_eq!(accounts[0]["name"], "api-renamed", "{label}: account name was not updated");
+        assert_eq!(
+            status["manualAccount"]["id"], "apikey-stable-id-1",
+            "{label}: manualAccount id mismatch"
+        );
+        assert_eq!(
+            status["manualAccount"]["name"], "api-renamed",
+            "{label}: manualAccount name was not updated"
+        );
+    }
+
+    proxy.shutdown(Duration::from_secs(2)).await;
+}

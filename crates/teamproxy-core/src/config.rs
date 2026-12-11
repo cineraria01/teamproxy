@@ -10,7 +10,7 @@ use rand::RngCore;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -32,6 +32,7 @@ pub const DEFAULT_QUOTA_MAX_AGE_MS: u64 = 900_000;
 pub const DEFAULT_UPSTREAM_RESPONSE_TIMEOUT_MS: u64 = 300_000;
 pub const DEFAULT_STREAM_IDLE_TIMEOUT_MS: u64 = 300_000;
 pub const DEFAULT_STREAM_TOTAL_TIMEOUT_MS: u64 = 900_000;
+pub const MAX_ACCOUNT_NAME_CHARS: usize = 64;
 
 /// The six isolated account pools supported by teamproxy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -305,6 +306,8 @@ pub struct RemoteClientConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountConfig {
+    #[serde(default)]
+    pub id: String,
     pub name: String,
     #[serde(rename = "type", default = "default_oauth_type")]
     pub account_type: String, // "oauth" | "apikey"
@@ -682,8 +685,87 @@ pub fn parse_json_text<T: for<'de> Deserialize<'de>>(text: &str) -> Result<T> {
     serde_json::from_str(clean).context("invalid JSON")
 }
 
-/// Load a config file if present, returning `Ok(None)` on ENOENT.
-pub fn load_config(path: &Path) -> Result<Option<TeamProxyConfig>> {
+/// Generate a short random stable account identifier (`acc_<16 hex chars>`).
+pub fn generate_account_id() -> String {
+    let mut bytes = [0u8; 8];
+    rand::rng().fill_bytes(&mut bytes);
+    format!("acc_{}", hex::encode(bytes))
+}
+
+/// Ensure every account in `accounts` has a trimmed, non-empty, unique stable `id`.
+/// Returns `true` if any account's `id` was missing, blank, whitespace-padded, or duplicated.
+pub fn normalize_account_ids(accounts: &mut [AccountConfig]) -> bool {
+    let mut seen = HashSet::with_capacity(accounts.len());
+    let mut changed = false;
+    for acct in accounts.iter_mut() {
+        let trimmed = acct.id.trim();
+        let needs_new = trimmed.is_empty() || seen.contains(trimmed);
+        if needs_new {
+            let mut cand = generate_account_id();
+            while seen.contains(&cand) {
+                cand = generate_account_id();
+            }
+            acct.id = cand;
+            changed = true;
+        } else if trimmed.len() != acct.id.len() {
+            acct.id = trimmed.to_string();
+            changed = true;
+        }
+        seen.insert(acct.id.clone());
+    }
+    changed
+}
+
+/// Validate and normalize an account display name against a set of peer names in the same pool.
+/// Rules:
+/// - No newlines or control characters
+/// - Trim leading/trailing whitespace
+/// - Non-empty after trimming
+/// - At most `MAX_ACCOUNT_NAME_CHARS` (64) Unicode scalar characters
+/// - Unique within the pool (excluding self)
+///
+/// Existing HUD bracketed aliases such as `lt-1 [cine]` are allowed.
+pub fn validate_account_name_against<'a>(
+    raw: &str,
+    existing_names: impl IntoIterator<Item = &'a str>,
+) -> std::result::Result<String, String> {
+    if raw.chars().any(|c| c.is_control()) {
+        return Err("계정 이름에는 줄바꿈이나 제어 문자를 넣을 수 없습니다.".to_string());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("계정 이름을 입력하세요.".to_string());
+    }
+    if trimmed.chars().count() > MAX_ACCOUNT_NAME_CHARS {
+        return Err(format!(
+            "계정 이름은 최대 {MAX_ACCOUNT_NAME_CHARS}자까지 입력할 수 있습니다."
+        ));
+    }
+    if existing_names.into_iter().any(|other| other.trim() == trimmed) {
+        return Err(format!("이미 같은 이름의 계정이 있습니다: {trimmed}"));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validate and normalize an account display name against `accounts`, optionally excluding
+/// the account being renamed (`exclude_index`).
+pub fn validate_account_name(
+    raw: &str,
+    accounts: &[AccountConfig],
+    exclude_index: Option<usize>,
+) -> std::result::Result<String, String> {
+    validate_account_name_against(
+        raw,
+        accounts
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| Some(*i) != exclude_index)
+            .map(|(_, a)| a.name.as_str()),
+    )
+}
+
+/// Internal unlocked loader returning `(config, account_ids_changed)`.
+fn load_config_unlocked(path: &Path) -> Result<Option<(TeamProxyConfig, bool)>> {
     match fs::read_to_string(path) {
         Ok(text) => {
             let mut cfg: TeamProxyConfig = parse_json_text(&text)?;
@@ -703,11 +785,39 @@ pub fn load_config(path: &Path) -> Result<Option<TeamProxyConfig>> {
             // An omitted `proxy.port` means the pool's own default (3457 for Codex, …), never
             // Claude's 3456 and never an OS-assigned ephemeral port.
             cfg.proxy.port = cfg.effective_port();
-            Ok(Some(cfg))
+            let ids_changed = normalize_account_ids(&mut cfg.accounts);
+            Ok(Some((cfg, ids_changed)))
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err.into()),
     }
+}
+
+/// Load a config file without writing back to disk (for strictly read-only inspection such as
+/// `doctor`). Missing or duplicate account ids are still normalized in memory.
+pub fn load_config_readonly(path: &Path) -> Result<Option<TeamProxyConfig>> {
+    Ok(load_config_unlocked(path)?.map(|(cfg, _)| cfg))
+}
+
+/// Load a config file if present, returning `Ok(None)` on ENOENT.
+/// If any account lacks a valid unique `id`, assigns one under the config lock and persists it.
+pub fn load_config(path: &Path) -> Result<Option<TeamProxyConfig>> {
+    let Some((cfg, ids_changed)) = load_config_unlocked(path)? else {
+        return Ok(None);
+    };
+    if ids_changed {
+        if let Ok(_guard) = acquire_config_lock(path, Duration::from_secs(5)) {
+            if let Some((fresh, fresh_changed)) = load_config_unlocked(path)? {
+                if fresh_changed {
+                    let _ = save_config_atomic(path, &fresh);
+                }
+                return Ok(Some(fresh));
+            }
+        } else {
+            let _ = save_config_atomic(path, &cfg);
+        }
+    }
+    Ok(Some(cfg))
 }
 
 /// Save config atomically with `0600` secret permissions.
@@ -916,8 +1026,11 @@ where
     F: FnOnce(&mut TeamProxyConfig) -> Result<()>,
 {
     let _guard = acquire_config_lock(path, Duration::from_secs(30))?;
-    let mut config = load_config(path)?.unwrap_or_else(|| TeamProxyConfig::create_default(default_pool));
+    let mut config = load_config_unlocked(path)?
+        .map(|(c, _)| c)
+        .unwrap_or_else(|| TeamProxyConfig::create_default(default_pool));
     updater(&mut config)?;
+    normalize_account_ids(&mut config.accounts);
     save_config_atomic(path, &config)?;
     Ok(config)
 }
@@ -928,7 +1041,10 @@ pub fn load_or_create_config(path: &Path, pool: PoolKind) -> Result<TeamProxyCon
         return Ok(cfg);
     }
     let _guard = acquire_config_lock(path, Duration::from_secs(30))?;
-    if let Some(cfg) = load_config(path)? {
+    if let Some((cfg, ids_changed)) = load_config_unlocked(path)? {
+        if ids_changed {
+            save_config_atomic(path, &cfg)?;
+        }
         return Ok(cfg);
     }
     let created = TeamProxyConfig::create_default(pool);
@@ -1000,30 +1116,59 @@ pub fn is_token_expiring_soon(expires_at: Option<i64>, threshold_ms: i64) -> boo
     now_ms() + threshold_ms >= exp
 }
 
-/// Two accounts share identity if both have `account_uuid` and they match, else by `name`.
+/// Two accounts share identity if both have stable `id` and they match; else if both have
+/// `account_uuid` and they match; else by `name`.
 pub fn same_account_identity(
+    id_a: Option<&str>,
     uuid_a: Option<&str>,
     name_a: &str,
+    id_b: Option<&str>,
     uuid_b: Option<&str>,
     name_b: &str,
 ) -> bool {
-    match (
-        uuid_a.filter(|s| !s.is_empty()),
-        uuid_b.filter(|s| !s.is_empty()),
-    ) {
-        (Some(ua), Some(ub)) => ua == ub,
-        _ => name_a == name_b,
+    fn clean(v: Option<&str>) -> Option<&str> {
+        v.map(str::trim).filter(|s| !s.is_empty())
     }
+    if let (Some(ia), Some(ib)) = (clean(id_a), clean(id_b)) {
+        return ia == ib;
+    }
+    if let (Some(ua), Some(ub)) = (clean(uuid_a), clean(uuid_b)) {
+        return ua == ub;
+    }
+    name_a == name_b
 }
 
 pub fn find_account_index_by_identity(
     accounts: &[AccountConfig],
+    id: Option<&str>,
     uuid: Option<&str>,
     name: &str,
 ) -> Option<usize> {
-    accounts
-        .iter()
-        .position(|a| same_account_identity(a.account_uuid.as_deref(), &a.name, uuid, name))
+    let clean_id = id.map(str::trim).filter(|s| !s.is_empty());
+    let clean_uuid = uuid.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(target_id) = clean_id {
+        if let Some(pos) = accounts.iter().position(|a| a.id.trim() == target_id) {
+            return Some(pos);
+        }
+    }
+    if let Some(target_uuid) = clean_uuid {
+        if let Some(pos) = accounts
+            .iter()
+            .position(|a| a.account_uuid.as_deref().map(str::trim) == Some(target_uuid))
+        {
+            return Some(pos);
+        }
+    }
+    accounts.iter().position(|a| {
+        same_account_identity(
+            Some(a.id.as_str()),
+            a.account_uuid.as_deref(),
+            &a.name,
+            clean_id,
+            clean_uuid,
+            name,
+        )
+    })
 }
 
 /// True when both expiries are known and the disk credential is strictly older than live.
@@ -1103,6 +1248,7 @@ pub struct PersistedTokens {
 /// a missing config file is never created here.
 pub fn persist_refreshed_tokens(
     path: &Path,
+    account_config_id: Option<&str>,
     account_uuid: Option<&str>,
     name: &str,
     previous_access_token: &str,
@@ -1113,10 +1259,15 @@ pub fn persist_refreshed_tokens(
         return Ok(None);
     }
     let _guard = acquire_config_lock(path, Duration::from_secs(30))?;
-    let Some(mut config) = load_config(path)? else {
+    let Some((mut config, _)) = load_config_unlocked(path)? else {
         return Ok(None);
     };
-    let Some(idx) = find_account_index_by_identity(&config.accounts, account_uuid, name) else {
+    let Some(idx) = find_account_index_by_identity(
+        &config.accounts,
+        account_config_id,
+        account_uuid,
+        name,
+    ) else {
         return Ok(None);
     };
     let disk = &mut config.accounts[idx];
@@ -1257,6 +1408,10 @@ pub fn plan_oauth_import(
     let previous_refresh_token = previous.and_then(|p| p.refresh_token.clone());
 
     let account = AccountConfig {
+        id: previous
+            .map(|p| p.id.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(generate_account_id),
         name,
         account_type: "oauth".to_string(),
         provider: Some(input.provider.as_provider_str().to_string()),
@@ -1615,6 +1770,7 @@ mod tests {
         let path = sub.join("teamgrok.json");
         let out = persist_refreshed_tokens(
             &path,
+            None,
             Some("uuid-grok-1"),
             "grok-1",
             "at-1",
@@ -1635,6 +1791,7 @@ mod tests {
         write_grok_config(&path, "at-1", "rt-1", EXP_OLD);
         let out = persist_refreshed_tokens(
             &path,
+            None,
             Some("uuid-grok-1"),
             "grok-1",
             "at-1",
@@ -1665,6 +1822,7 @@ mod tests {
         // Unknown identity: nothing to persist into.
         let none = persist_refreshed_tokens(
             &path,
+            None,
             Some("uuid-other"),
             "other",
             "at-2",
@@ -1685,6 +1843,7 @@ mod tests {
         let before = fs::read(&path).unwrap();
         let out = persist_refreshed_tokens(
             &path,
+            None,
             Some("uuid-grok-1"),
             "grok-1",
             "at-1",
@@ -1709,6 +1868,7 @@ mod tests {
         write_grok_config(&path, "at-0", "rt-0", EXP_OLD);
         let out = persist_refreshed_tokens(
             &path,
+            None,
             Some("uuid-grok-1"),
             "grok-1",
             "at-1",
@@ -2095,5 +2255,98 @@ mod tests {
         let unset = serde_json::to_value(TeamProxyConfig::create_default(PoolKind::Anthropic)).unwrap();
         assert!(unset.get("overloadBackoffBaseMs").is_none());
         assert!(unset.get("overloadBackoffCapMs").is_none());
+    }
+
+    #[test]
+    fn load_config_assigns_unique_persistent_ids_and_fixes_duplicates_or_blanks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("teamgateway.json");
+        let raw = r#"{
+            "provider": "gateway",
+            "proxy": { "port": 3461, "apiKey": "tc-test-key-0123456789abcdef" },
+            "accounts": [
+                { "name": "opengateway-1", "type": "apikey", "apiKey": "sk-key-1" },
+                { "name": "opengateway-2", "type": "apikey", "apiKey": "sk-key-2" }
+            ]
+        }"#;
+        fs::write(&path, raw).unwrap();
+
+        let _cfg1 = load_config(&path).unwrap().unwrap();
+        let disk1: Value = parse_json_text(&fs::read_to_string(&path).unwrap()).unwrap();
+        let id0 = disk1["accounts"][0]["id"].as_str().unwrap_or("").to_string();
+        let id1 = disk1["accounts"][1]["id"].as_str().unwrap_or("").to_string();
+        assert!(!id0.is_empty(), "first account must receive a non-empty persisted id");
+        assert!(!id1.is_empty(), "second account must receive a non-empty persisted id");
+        assert_ne!(id0, id1, "assigned account ids must be unique");
+
+        // Reloading must keep the exact same ids.
+        let _cfg2 = load_config(&path).unwrap().unwrap();
+        let disk2: Value = parse_json_text(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(disk2["accounts"][0]["id"].as_str(), Some(id0.as_str()));
+        assert_eq!(disk2["accounts"][1]["id"].as_str(), Some(id1.as_str()));
+
+        // Duplicate or blank ids must be healed and saved uniquely.
+        let dup_path = dir.path().join("teamgateway-dup.json");
+        let dup_raw = r#"{
+            "provider": "gateway",
+            "proxy": { "port": 3461, "apiKey": "tc-test-key-0123456789abcdef" },
+            "accounts": [
+                { "id": "dup-id", "name": "a1", "type": "apikey", "apiKey": "sk-1" },
+                { "id": "dup-id", "name": "a2", "type": "apikey", "apiKey": "sk-2" },
+                { "id": "   ", "name": "a3", "type": "apikey", "apiKey": "sk-3" }
+            ]
+        }"#;
+        fs::write(&dup_path, dup_raw).unwrap();
+        let _cfg_dup = load_config(&dup_path).unwrap().unwrap();
+        let disk_dup: Value = parse_json_text(&fs::read_to_string(&dup_path).unwrap()).unwrap();
+        let ids: Vec<String> = (0..3)
+            .map(|i| disk_dup["accounts"][i]["id"].as_str().unwrap_or("").trim().to_string())
+            .collect();
+        assert_eq!(ids[0], "dup-id", "first occurrence of valid id should be preserved");
+        assert!(ids.iter().all(|s| !s.is_empty()), "all ids must be non-empty: {ids:?}");
+        let uniq: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
+        assert_eq!(uniq.len(), 3, "healed ids must all be unique: {ids:?}");
+    }
+
+    #[test]
+    fn validate_account_name_enforces_rules_and_allows_bracket_alias() {
+        let accounts = vec![
+            AccountConfig {
+                id: "acc_1".to_string(),
+                name: "opengateway-1".to_string(),
+                ..Default::default()
+            },
+            AccountConfig {
+                id: "acc_2".to_string(),
+                name: "alpha-2".to_string(),
+                ..Default::default()
+            },
+        ];
+        // Trims surrounding whitespace & allows bracketed HUD alias.
+        assert_eq!(
+            validate_account_name("  lt-1 [cine]  ", &accounts, Some(0)).unwrap(),
+            "lt-1 [cine]"
+        );
+        // Keeping own name is allowed when exclude_index is self.
+        assert_eq!(
+            validate_account_name("opengateway-1", &accounts, Some(0)).unwrap(),
+            "opengateway-1"
+        );
+        // Empty / whitespace rejected.
+        assert!(validate_account_name("", &accounts, Some(0)).is_err());
+        assert!(validate_account_name("   ", &accounts, Some(0)).is_err());
+        // Duplicate within pool rejected.
+        assert!(validate_account_name("alpha-2", &accounts, Some(0)).is_err());
+        assert!(validate_account_name("  alpha-2  ", &accounts, Some(0)).is_err());
+        // Control chars / newlines rejected.
+        assert!(validate_account_name("bad\nname", &accounts, Some(0)).is_err());
+        assert!(validate_account_name("bad\rname", &accounts, Some(0)).is_err());
+        assert!(validate_account_name("bad\tname", &accounts, Some(0)).is_err());
+        assert!(validate_account_name("bad\0name", &accounts, Some(0)).is_err());
+        // 64 Unicode chars allowed, 65 rejected (test with multibyte Korean chars).
+        let ok64 = "가".repeat(64);
+        let too_long65 = "가".repeat(65);
+        assert_eq!(validate_account_name(&ok64, &accounts, Some(0)).unwrap(), ok64);
+        assert!(validate_account_name(&too_long65, &accounts, Some(0)).is_err());
     }
 }

@@ -6,7 +6,6 @@ use crate::subscription::normalize_subscription_cancellation;
 use chrono::{TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
 
 /// `a***@gmail.com` — never expose raw email addresses in app JSON output.
 pub fn mask_email(email: Option<&str>) -> Option<String> {
@@ -53,6 +52,8 @@ pub struct ClaudeGptView {
 #[serde(rename_all = "camelCase")]
 pub struct AccountView {
     pub n: usize,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
     pub name: String,
     #[serde(rename = "type")]
     pub account_type: String, // "oauth" | "api"
@@ -85,24 +86,52 @@ pub struct AccountView {
 
 /// Build config-ordered `AccountView` entries enriched with optional live `/teamclaude/status` data.
 pub fn account_views(config_accounts: &[AccountConfig], live_status: Option<&Value>) -> Vec<AccountView> {
-    let mut live_by_name: HashMap<&str, &Value> = HashMap::new();
-    if let Some(arr) = live_status
+    let live_items: &[Value] = live_status
         .and_then(|s| s.get("accounts"))
         .and_then(|v| v.as_array())
-    {
-        for item in arr {
-            if let Some(name) = item.get("name").and_then(|v| v.as_str()) {
-                live_by_name.insert(name, item);
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    let find_live = |c: &AccountConfig| -> Option<&Value> {
+        let clean_id = (!c.id.trim().is_empty()).then_some(c.id.trim());
+        let clean_uuid = c
+            .account_uuid
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(cid) = clean_id {
+            if let Some(item) = live_items
+                .iter()
+                .find(|l| l.get("id").and_then(|v| v.as_str()).map(str::trim) == Some(cid))
+            {
+                return Some(item);
             }
         }
-    }
+        if let Some(cuuid) = clean_uuid {
+            if let Some(item) = live_items.iter().find(|l| {
+                l.get("accountUuid").and_then(|v| v.as_str()).map(str::trim) == Some(cuuid)
+            }) {
+                return Some(item);
+            }
+        }
+        live_items.iter().find(|l| {
+            crate::config::same_account_identity(
+                clean_id,
+                clean_uuid,
+                &c.name,
+                l.get("id").and_then(|v| v.as_str()),
+                l.get("accountUuid").and_then(|v| v.as_str()),
+                l.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+            )
+        })
+    };
 
     config_accounts
         .iter()
         .enumerate()
         .map(|(i, c)| {
             let n = i + 1;
-            let live = live_by_name.get(c.name.as_str()).copied();
+            let live = find_live(c);
             let q = live.and_then(|l| l.get("quota"));
 
             let five_hour = q.map(|qv| WindowView {
@@ -143,6 +172,7 @@ pub fn account_views(config_accounts: &[AccountConfig], live_status: Option<&Val
 
             AccountView {
                 n,
+                id: c.id.clone(),
                 name: c.name.clone(),
                 account_type: if c.account_type == "apikey" {
                     "api".to_string()
@@ -394,5 +424,32 @@ mod tests {
         assert_eq!(mask_email(Some("alice@gmail.com")).as_deref(), Some("a***@gmail.com"));
         assert_eq!(mask_email(Some("invalid")), None);
         assert_eq!(mask_email(None), None);
+    }
+
+    #[test]
+    fn live_views_match_renamed_account_by_stable_id() {
+        let cfg = [AccountConfig {
+            id: "acc_stable_1".into(),
+            name: "gw-renamed".into(),
+            account_type: "apikey".into(),
+            ..Default::default()
+        }];
+        let live = json!({
+            "accounts": [{
+                "id": "acc_stable_1",
+                "name": "opengateway-1",
+                "usable": true,
+                "order": 1,
+                "inflight": 2,
+                "maxConcurrent": 5,
+                "saturated": false
+            }]
+        });
+        let views = account_views(&cfg, Some(&live));
+        assert_eq!(views[0].id, "acc_stable_1");
+        assert_eq!(views[0].name, "gw-renamed");
+        assert_eq!(views[0].usable, Some(true));
+        assert_eq!(views[0].order, Some(1));
+        assert_eq!(views[0].inflight, Some(2));
     }
 }

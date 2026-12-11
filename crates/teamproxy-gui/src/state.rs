@@ -134,6 +134,29 @@ impl AddAccountModalState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenameAccountState {
+    pub pool: PoolKind,
+    pub account_id: String,
+    pub original_name: String,
+    pub draft: String,
+    pub error: Option<String>,
+    pub input_id: iced::widget::Id,
+}
+
+impl RenameAccountState {
+    pub fn matches_card(&self, pool: PoolKind, acct: &AccountCardVm) -> bool {
+        if self.pool != pool {
+            return false;
+        }
+        if !self.account_id.is_empty() && !acct.id.is_empty() {
+            self.account_id == acct.id
+        } else {
+            self.original_name == acct.name
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfirmAction {
     RemoveAccount {
         pool: PoolKind,
@@ -561,6 +584,13 @@ pub enum Message {
     ClearPriority(usize, String),
     RequestRemoveAccount(usize, String),
     OpenReauthModal(String),
+    StartRenameAccount {
+        account_id: String,
+        current_name: String,
+    },
+    RenameAccountDraftChanged(String),
+    CommitRenameAccount,
+    CancelRenameAccount,
 
     // Add account / login modal
     OpenAddAccountModal,
@@ -665,9 +695,14 @@ pub enum Message {
     },
     UpdatePrefsSaved(Result<(), String>),
 
-    // Modals, clipboard, browser, toasts
-    /// `Esc`: close the topmost modal (confirm dialog first, then the add-account modal).
+    // Modals, keyboard navigation, clipboard, browser, toasts
+    /// `Esc`: close the topmost modal (confirm dialog, add-account modal, or inline rename).
     EscapePressed,
+    FocusNextWidget,
+    FocusPrevWidget,
+    /// `F2` (`require_focus: false`) or `Enter`/`Space` (`require_focus: true`) to open inline
+    /// rename using only the keyboard.
+    ActivateRenameShortcut { require_focus: bool },
     ConfirmModalProceed,
     ConfirmModalCancel,
     CopyText(String, String),
@@ -724,6 +759,10 @@ pub struct AppState {
     /// result may clear it, never another running action's indicator).
     pub modal_busy_owned: bool,
     pub confirm_modal: Option<ConfirmAction>,
+    /// Inline account-rename editor (`Option` structurally limits editing to one card at a time).
+    pub rename_edit: Option<RenameAccountState>,
+    /// Keyboard-focused account key (`id` if non-empty, else `name`) for `Tab` + `Enter`/`F2` rename.
+    pub rename_focus_key: Option<String>,
     pub active_login_handle: Option<TaskHandle>,
     pub manual_code_tx: Option<Arc<Mutex<Option<oneshot::Sender<String>>>>>,
     /// Detected external CLIs per pool (empty until the first detection finishes).
@@ -800,6 +839,8 @@ impl AppState {
             modal_seq: 0,
             modal_busy_owned: false,
             confirm_modal: None,
+            rename_edit: None,
+            rename_focus_key: None,
             active_login_handle: None,
             manual_code_tx: None,
             external_clis: HashMap::new(),
@@ -1466,6 +1507,109 @@ impl AppState {
         }
     }
 
+    fn prune_stale_rename_edit(&mut self) {
+        let keep = !self.is_remote_client()
+            && self.rename_edit.as_ref().is_some_and(|edit| {
+                edit.pool == self.detail.pool
+                    && self
+                        .detail
+                        .accounts
+                        .iter()
+                        .any(|a| edit.matches_card(self.detail.pool, a))
+            });
+        if !keep {
+            self.rename_edit = None;
+        }
+        let keep_focus = !self.is_remote_client()
+            && self.rename_focus_key.as_deref().is_some_and(|key| {
+                self.detail
+                    .accounts
+                    .iter()
+                    .any(|a| Self::card_focus_key(a) == key)
+            });
+        if !keep_focus {
+            self.rename_focus_key = None;
+        }
+    }
+
+    fn card_focus_key(acct: &AccountCardVm) -> &str {
+        if !acct.id.is_empty() {
+            acct.id.as_str()
+        } else {
+            acct.name.as_str()
+        }
+    }
+
+    fn dashboard_ordered_accounts(&self) -> Vec<&AccountCardVm> {
+        self.detail
+            .accounts
+            .iter()
+            .filter(|a| a.usable)
+            .chain(self.detail.accounts.iter().filter(|a| !a.usable))
+            .collect()
+    }
+
+    fn can_keyboard_navigate_cards(&self) -> bool {
+        self.nav_tab == NavTab::Dashboard
+            && self.confirm_modal.is_none()
+            && self.add_modal.is_none()
+            && self.rename_edit.is_none()
+            && self.busy_action.is_none()
+            && !self.is_remote_client()
+            && !self.detail.accounts.is_empty()
+    }
+
+    fn cycle_dashboard_rename_focus(&mut self, forward: bool) -> bool {
+        if !self.can_keyboard_navigate_cards() {
+            return false;
+        }
+        let ordered = self.dashboard_ordered_accounts();
+        let keys: Vec<String> = ordered
+            .iter()
+            .map(|a| Self::card_focus_key(a).to_string())
+            .collect();
+        let next_idx = match self
+            .rename_focus_key
+            .as_deref()
+            .and_then(|k| keys.iter().position(|x| x == k))
+        {
+            Some(cur) if forward => (cur + 1) % keys.len(),
+            Some(cur) => (cur + keys.len() - 1) % keys.len(),
+            None if forward => 0,
+            None => keys.len() - 1,
+        };
+        self.rename_focus_key = Some(keys[next_idx].clone());
+        true
+    }
+
+    fn activate_keyboard_rename(&mut self, require_focus: bool) -> Task<Message> {
+        if !self.can_keyboard_navigate_cards() {
+            return Task::none();
+        }
+        let ordered = self.dashboard_ordered_accounts();
+        let target = if let Some(ref key) = self.rename_focus_key {
+            ordered.iter().copied().find(|a| Self::card_focus_key(a) == key)
+        } else if require_focus {
+            None
+        } else {
+            ordered
+                .iter()
+                .copied()
+                .find(|a| a.is_active || a.is_manual)
+                .or_else(|| ordered.first().copied())
+        };
+        let Some(acct) = target else {
+            return Task::none();
+        };
+        let account_id = acct.id.clone();
+        let current_name = acct.name.clone();
+        self.rename_focus_key = Some(Self::card_focus_key(acct).to_string());
+        self.update(Message::StartRenameAccount {
+            account_id,
+            current_name,
+        })
+    }
+
     pub fn apply_snapshot(&mut self, seq: u64, snap: DashboardSnapshot) {
         if self.refresh_in_flight && seq == self.refresh_seq {
             self.refresh_in_flight = false;
@@ -1484,6 +1628,7 @@ impl AppState {
             let detail = snap.detail;
             if detail.pool == self.selected_pool {
                 self.detail = detail.clone();
+                self.prune_stale_rename_edit();
             }
             fresh_pools.push(detail.pool);
             self.detail_cache.insert(detail.pool, detail);
@@ -1522,6 +1667,7 @@ impl AppState {
         }
         if pool == self.selected_pool {
             self.detail = detail.clone();
+            self.prune_stale_rename_edit();
         }
         self.detail_cache.insert(pool, detail);
     }
@@ -1806,6 +1952,8 @@ impl AppState {
                 Task::none()
             }
             Message::SelectPool(pool) => {
+                self.rename_edit = None;
+                self.rename_focus_key = None;
                 if self.selected_pool != pool {
                     self.selected_pool = pool;
                     self.show_byok_key = false;
@@ -1825,6 +1973,9 @@ impl AppState {
             }
             Message::SelectNav(tab) => {
                 self.nav_tab = tab;
+                if tab != NavTab::Dashboard {
+                    self.rename_focus_key = None;
+                }
                 if tab == NavTab::Install {
                     Task::perform(backend::fetch_install_status(), |inst| {
                         Message::InstallStatusLoaded(Box::new(inst))
@@ -1937,6 +2088,86 @@ impl AppState {
                 self.close_add_modal();
                 let seq = self.bump_modal_seq();
                 self.add_modal = Some(AddAccountModalState::for_reauth(self.selected_pool, name, seq));
+                Task::none()
+            }
+            Message::StartRenameAccount {
+                account_id,
+                current_name,
+            } => {
+                if self.busy_action.is_some() || self.is_remote_client() {
+                    return Task::none();
+                }
+                let input_id = iced::widget::Id::new("account-rename-input");
+                self.rename_edit = Some(RenameAccountState {
+                    pool: self.selected_pool,
+                    account_id,
+                    original_name: current_name.clone(),
+                    draft: current_name,
+                    error: None,
+                    input_id: input_id.clone(),
+                });
+                Task::batch([
+                    iced::widget::operation::focus(input_id.clone()),
+                    iced::widget::operation::select_all(input_id),
+                ])
+            }
+            Message::RenameAccountDraftChanged(val) => {
+                if let Some(ref mut edit) = self.rename_edit {
+                    edit.draft = val;
+                    edit.error = None;
+                }
+                Task::none()
+            }
+            Message::CommitRenameAccount => {
+                if self.busy_action.is_some() {
+                    return Task::none();
+                }
+                let (pool, account_id, original_name, validated) = {
+                    let Some(edit) = self.rename_edit.as_ref() else {
+                        return Task::none();
+                    };
+                    let peers = self
+                        .detail
+                        .accounts
+                        .iter()
+                        .filter(|a| !edit.matches_card(self.detail.pool, a))
+                        .map(|a| a.name.as_str());
+                    let validated =
+                        teamproxy_core::config::validate_account_name_against(&edit.draft, peers);
+                    (
+                        edit.pool,
+                        edit.account_id.clone(),
+                        edit.original_name.clone(),
+                        validated,
+                    )
+                };
+                match validated {
+                    Err(msg) => {
+                        let focus_id = if let Some(ref mut edit) = self.rename_edit {
+                            edit.error = Some(msg);
+                            Some(edit.input_id.clone())
+                        } else {
+                            None
+                        };
+                        focus_id
+                            .map(iced::widget::operation::focus)
+                            .unwrap_or_else(Task::none)
+                    }
+                    Ok(validated) => {
+                        self.rename_edit = None;
+                        if validated == original_name {
+                            return Task::none();
+                        }
+                        self.busy_action = Some("계정 이름을 변경하는 중...".to_string());
+                        Task::perform(
+                            backend::account_rename(pool, account_id, original_name, validated),
+                            Message::ActionFinished,
+                        )
+                    }
+                }
+            }
+            Message::CancelRenameAccount => {
+                self.rename_edit = None;
                 Task::none()
             }
             Message::OpenAddAccountModal => {
@@ -2453,8 +2684,29 @@ impl AppState {
                     self.confirm_modal = None;
                 } else if self.add_modal.is_some() {
                     self.close_add_modal();
+                } else if self.rename_edit.is_some() {
+                    self.rename_edit = None;
+                } else if self.rename_focus_key.is_some() {
+                    self.rename_focus_key = None;
                 }
                 Task::none()
+            }
+            Message::FocusNextWidget => {
+                if self.cycle_dashboard_rename_focus(true) {
+                    Task::none()
+                } else {
+                    iced::widget::operation::focus_next()
+                }
+            }
+            Message::FocusPrevWidget => {
+                if self.cycle_dashboard_rename_focus(false) {
+                    Task::none()
+                } else {
+                    iced::widget::operation::focus_previous()
+                }
+            }
+            Message::ActivateRenameShortcut { require_focus } => {
+                self.activate_keyboard_rename(require_focus)
             }
             Message::ConfirmModalProceed => {
                 let Some(action) = self.confirm_modal.take() else {
@@ -2607,6 +2859,7 @@ mod tests {
     fn sample_account(n: usize, name: &str, priority: Option<i64>, order: Option<usize>) -> AccountCardVm {
         AccountCardVm {
             n,
+            id: format!("acc_{n}"),
             name: name.to_string(),
             plan: "max".to_string(),
             email_masked: "u***@example.com".to_string(),
@@ -4380,5 +4633,160 @@ mod tests {
         let _ = manual.update(Message::ToggleAutoUpdate(false));
         assert_eq!(manual.self_update.seq, manual_seq);
         assert_eq!(manual.self_update.stage, UpdateStage::Checking);
+    }
+
+    #[test]
+    fn inline_rename_allows_only_one_card_at_a_time() {
+        let mut st = AppState::initial();
+        st.apply_snapshot(1, sample_snapshot(PoolKind::Anthropic));
+
+        let _ = st.update(Message::StartRenameAccount {
+            account_id: "acc_1".to_string(),
+            current_name: "claude-1".to_string(),
+        });
+        let first = st.rename_edit.as_ref().expect("first rename active");
+        assert_eq!(first.account_id, "acc_1");
+        assert_eq!(first.draft, "claude-1");
+
+        let _ = st.update(Message::StartRenameAccount {
+            account_id: "acc_2".to_string(),
+            current_name: "claude-2".to_string(),
+        });
+        let second = st.rename_edit.as_ref().expect("second rename replaces first");
+        assert_eq!(second.account_id, "acc_2");
+        assert_eq!(second.original_name, "claude-2");
+        assert_eq!(second.draft, "claude-2");
+    }
+
+    #[test]
+    fn inline_rename_validates_empty_duplicate_length_and_control_chars_without_saving() {
+        let mut st = AppState::initial();
+        st.apply_snapshot(1, sample_snapshot(PoolKind::Anthropic));
+        let _ = st.update(Message::StartRenameAccount {
+            account_id: "acc_1".to_string(),
+            current_name: "claude-1".to_string(),
+        });
+
+        let too_long = "a".repeat(65);
+        for invalid in ["", "   ", "claude-2", "  claude-2  ", &too_long, "bad\nname", "bad\tname"] {
+            let _ = st.update(Message::RenameAccountDraftChanged(invalid.to_string()));
+            assert!(
+                st.rename_edit.as_ref().unwrap().error.is_none(),
+                "typing clears previous error"
+            );
+            let _ = st.update(Message::CommitRenameAccount);
+            assert!(
+                st.rename_edit.as_ref().and_then(|e| e.error.as_ref()).is_some(),
+                "expected validation error for {invalid:?}"
+            );
+            assert!(
+                st.busy_action.is_none(),
+                "invalid rename {invalid:?} must not trigger save"
+            );
+        }
+
+        // Unchanged name (even with surrounding spaces) closes editor without saving.
+        let _ = st.update(Message::RenameAccountDraftChanged("  claude-1  ".to_string()));
+        let _ = st.update(Message::CommitRenameAccount);
+        assert!(st.rename_edit.is_none());
+        assert!(st.busy_action.is_none());
+
+        // Valid new name starts the save action and closes editor.
+        let _ = st.update(Message::StartRenameAccount {
+            account_id: "acc_1".to_string(),
+            current_name: "claude-1".to_string(),
+        });
+        let _ = st.update(Message::RenameAccountDraftChanged("lt-1 [cine]".to_string()));
+        let _ = st.update(Message::CommitRenameAccount);
+        assert!(st.rename_edit.is_none());
+        assert!(st.busy_action.is_some());
+    }
+
+    #[test]
+    fn escape_cancels_inline_rename_after_modals_and_pool_switch_clears_it() {
+        let mut st = AppState::initial();
+        st.apply_snapshot(1, sample_snapshot(PoolKind::Anthropic));
+        let _ = st.update(Message::StartRenameAccount {
+            account_id: "acc_1".to_string(),
+            current_name: "claude-1".to_string(),
+        });
+        st.confirm_modal = Some(ConfirmAction::RotateSharedByokKey);
+
+        // Confirm modal closes first while rename stays open.
+        let _ = st.update(Message::EscapePressed);
+        assert!(st.confirm_modal.is_none());
+        assert!(st.rename_edit.is_some());
+
+        // Next Esc cancels inline rename.
+        let _ = st.update(Message::EscapePressed);
+        assert!(st.rename_edit.is_none());
+
+        // Switching pool clears inline rename.
+        let _ = st.update(Message::StartRenameAccount {
+            account_id: "acc_1".to_string(),
+            current_name: "claude-1".to_string(),
+        });
+        let _ = st.update(Message::SelectPool(PoolKind::Codex));
+        assert!(st.rename_edit.is_none());
+    }
+
+    #[test]
+    fn periodic_snapshot_preserves_active_rename_draft_and_error_until_card_removed() {
+        let mut st = AppState::initial();
+        st.apply_snapshot(1, sample_snapshot(PoolKind::Anthropic));
+        let _ = st.update(Message::StartRenameAccount {
+            account_id: "acc_1".to_string(),
+            current_name: "claude-1".to_string(),
+        });
+        let _ = st.update(Message::RenameAccountDraftChanged("claude-2".to_string()));
+        let _ = st.update(Message::CommitRenameAccount);
+        let expected_err = st.rename_edit.as_ref().unwrap().error.clone();
+        assert!(expected_err.is_some());
+
+        // 2-second snapshot refresh arrives while editing: draft and error survive.
+        st.apply_snapshot(2, sample_snapshot(PoolKind::Anthropic));
+        let kept = st.rename_edit.as_ref().expect("rename_edit must survive snapshot");
+        assert_eq!(kept.draft, "claude-2");
+        assert_eq!(kept.error, expected_err);
+
+        // Snapshot where the edited account was removed clears rename_edit.
+        let mut removed = sample_snapshot(PoolKind::Anthropic);
+        removed.detail.accounts.retain(|a| a.id != "acc_1");
+        st.apply_snapshot(3, removed);
+        assert!(st.rename_edit.is_none());
+    }
+
+    #[test]
+    fn keyboard_only_tab_and_enter_or_f2_can_rename_account_cards() {
+        let mut st = AppState::initial();
+        st.apply_snapshot(1, sample_snapshot(PoolKind::Anthropic));
+        assert!(st.rename_focus_key.is_none());
+
+        // Enter before focusing a card does nothing, while Tab selects the first card.
+        let _ = st.update(Message::ActivateRenameShortcut { require_focus: true });
+        assert!(st.rename_edit.is_none());
+
+        let _ = st.update(Message::FocusNextWidget);
+        assert_eq!(st.rename_focus_key.as_deref(), Some("acc_1"));
+        let _ = st.update(Message::FocusNextWidget);
+        assert_eq!(st.rename_focus_key.as_deref(), Some("acc_2"));
+        let _ = st.update(Message::FocusPrevWidget);
+        assert_eq!(st.rename_focus_key.as_deref(), Some("acc_1"));
+
+        // Enter opens inline rename on the focused card.
+        let _ = st.update(Message::ActivateRenameShortcut { require_focus: true });
+        let edit = st.rename_edit.as_ref().expect("Enter should open inline rename");
+        assert_eq!(edit.account_id, "acc_1");
+        assert_eq!(edit.draft, "claude-1");
+
+        // Esc cancels inline rename, second Esc clears keyboard focus, F2 opens active/first card.
+        let _ = st.update(Message::EscapePressed);
+        assert!(st.rename_edit.is_none());
+        assert_eq!(st.rename_focus_key.as_deref(), Some("acc_1"));
+        let _ = st.update(Message::EscapePressed);
+        assert!(st.rename_focus_key.is_none());
+
+        let _ = st.update(Message::ActivateRenameShortcut { require_focus: false });
+        assert_eq!(st.rename_edit.as_ref().unwrap().account_id, "acc_1");
     }
 }

@@ -659,9 +659,20 @@ impl TokenPersister {
             .lock()
             .unwrap()
             .get(&event.account_id)
-            .map(|l| l.event.new_tokens.clone())?;
-        holds(&latest.access_token, latest.refresh_token.as_deref()).then(|| TokenRefreshEvent {
-            new_tokens: latest,
+            .map(|l| l.event.clone())?;
+        holds(
+            &latest.new_tokens.access_token,
+            latest.new_tokens.refresh_token.as_deref(),
+        )
+        .then(|| TokenRefreshEvent {
+            config_id: if latest.config_id.is_empty() {
+                event.config_id.clone()
+            } else {
+                latest.config_id
+            },
+            account_uuid: latest.account_uuid.or_else(|| event.account_uuid.clone()),
+            name: latest.name,
+            new_tokens: latest.new_tokens,
             ..event.clone()
         })
     }
@@ -672,10 +683,12 @@ impl TokenPersister {
             return Ok(());
         };
         let path = self.config_path.clone();
+        let ev_config_id = ev.config_id.clone();
         let written_access = ev.new_tokens.access_token.clone();
         let outcome = tokio::task::spawn_blocking(move || {
             persist_refreshed_tokens(
                 &path,
+                Some(ev.config_id.as_str()),
                 ev.account_uuid.as_deref(),
                 &ev.name,
                 &ev.previous_access_token,
@@ -710,6 +723,7 @@ impl TokenPersister {
             let mut cfg = shared.config.write().unwrap();
             if let Some(i) = find_account_index_by_identity(
                 &cfg.accounts,
+                Some(ev_config_id.as_str()),
                 event.account_uuid.as_deref(),
                 &event.name,
             ) {
@@ -753,9 +767,12 @@ impl MetaPersister {
                     return Err(anyhow!("config file {} no longer exists", path.display()));
                 }
                 atomic_config_update(&path, pool, |cfg| {
-                    let Some(i) =
-                        find_account_index_by_identity(&cfg.accounts, ev.account_uuid.as_deref(), &ev.name)
-                    else {
+                    let Some(i) = find_account_index_by_identity(
+                        &cfg.accounts,
+                        Some(ev.config_id.as_str()),
+                        ev.account_uuid.as_deref(),
+                        &ev.name,
+                    ) else {
                         return Ok(());
                     };
                     apply_account_meta(&mut cfg.accounts[i], &ev.change);
@@ -769,6 +786,7 @@ impl MetaPersister {
                         let mut cfg = shared.config.write().unwrap();
                         if let Some(i) = find_account_index_by_identity(
                             &cfg.accounts,
+                            Some(event.config_id.as_str()),
                             event.account_uuid.as_deref(),
                             &event.name,
                         ) {
@@ -2630,12 +2648,35 @@ async fn handle_teamproxy_control(
         Err(resp) => return resp,
     };
 
-    // Guard stale UI selections via `name` -> 409 account_changed.
+    // Guard stale UI selections via `id` / `name` -> 409 account_changed.
+    if let Some(expected_id) = body_json
+        .get("id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if expected_id != acct.config_id {
+            return json_response(
+                StatusCode::CONFLICT,
+                json!({
+                    "error": "account_changed",
+                    "n": n,
+                    "id": acct.config_id,
+                    "name": acct.name,
+                }),
+            );
+        }
+    }
     if let Some(expected_name) = body_json.get("name").and_then(|v| v.as_str()) {
         if expected_name != acct.name {
             return json_response(
                 StatusCode::CONFLICT,
-                json!({ "error": "account_changed", "n": n, "name": acct.name }),
+                json!({
+                    "error": "account_changed",
+                    "n": n,
+                    "id": acct.config_id,
+                    "name": acct.name,
+                }),
             );
         }
     }
@@ -2643,10 +2684,15 @@ async fn handle_teamproxy_control(
     if action == "use" {
         // Manual switchover (useAccountNow): an account blocked only by its limit is measured once
         // first — the operator may just have reset it upstream, which local numbers cannot know.
-        let mut verdict = shared.account_manager.use_account(&acct.name);
+        let use_target = if acct.config_id.is_empty() {
+            acct.name.as_str()
+        } else {
+            acct.config_id.as_str()
+        };
+        let mut verdict = shared.account_manager.use_account(use_target);
         if !verdict.ok && verdict.reason == Some("limit") {
             shared.warmup.remeasure_account(acct.id).await;
-            verdict = shared.account_manager.use_account(&acct.name);
+            verdict = shared.account_manager.use_account(use_target);
         }
         if !verdict.ok {
             return json_response(
@@ -2683,10 +2729,17 @@ async fn handle_teamproxy_control(
         None
     };
 
+    let acct_config_id = acct.config_id.clone();
+    let acct_uuid = acct.account_uuid.clone();
     let acct_name = acct.name.clone();
     let action_owned = action.to_string();
     let update_res = update_config(&shared, move |cfg| {
-        let Some(idx) = cfg.accounts.iter().position(|a| a.name == acct_name) else {
+        let Some(idx) = find_account_index_by_identity(
+            &cfg.accounts,
+            Some(acct_config_id.as_str()),
+            acct_uuid.as_deref(),
+            &acct_name,
+        ) else {
             return Err(anyhow!("Account \"{}\" is not in the config.", acct_name));
         };
         if action_owned == "remove" {
@@ -5511,6 +5564,7 @@ mod tests {
     fn refresh_event(account_id: u64, prev: &str, new: &str) -> TokenRefreshEvent {
         TokenRefreshEvent {
             account_id,
+            config_id: format!("cfg-{account_id}"),
             account_uuid: None,
             name: format!("acct-{account_id}"),
             previous_access_token: format!("at-{prev}"),

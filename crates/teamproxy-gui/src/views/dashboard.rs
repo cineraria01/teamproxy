@@ -1,13 +1,16 @@
 //! Main Dashboard view: server control toolbar, summary cards, and ordered account cards with quota gauges.
 
-use crate::backend::{pool_display_label, subscription_end_badge, AccountCardVm, GaugeVm};
+use crate::backend::{
+    pool_display_label, subscription_end_badge, AccountCardVm, GaugeVm, PoolDetailSnapshot,
+};
 use crate::state::{
     should_show_onboarding_banner, shows_inline_reauth, shows_remove_button, AppState, Message,
+    RenameAccountState,
 };
 use crate::theme::{self, AppThemeMode};
 use crate::views::install::cli_install_controls;
 use teamproxy_core::cli_tools::external_cli_for_pool;
-use iced::widget::{button, column, container, progress_bar, row, space, text};
+use iced::widget::{button, column, container, progress_bar, row, space, text, text_input};
 use iced::{Alignment, Color, Element, Length};
 
 pub fn view(state: &AppState) -> Element<'_, Message> {
@@ -331,7 +334,15 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
             );
         } else {
             for acct in &usable_accounts {
-                list = list.push(account_card(mode, acct, d.running, busy, is_remote_client, d.last_updated_ms));
+                list = list.push(account_card(
+                    mode,
+                    d,
+                    acct,
+                    state.rename_edit.as_ref(),
+                    state.rename_focus_key.as_deref(),
+                    busy,
+                    is_remote_client,
+                ));
             }
         }
         if !unusable_accounts.is_empty() {
@@ -353,7 +364,15 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
             .padding([10, 0]);
             list = list.push(unavail_header);
             for acct in &unusable_accounts {
-                list = list.push(account_card(mode, acct, d.running, busy, is_remote_client, d.last_updated_ms));
+                list = list.push(account_card(
+                    mode,
+                    d,
+                    acct,
+                    state.rename_edit.as_ref(),
+                    state.rename_focus_key.as_deref(),
+                    busy,
+                    is_remote_client,
+                ));
             }
         }
         list.into()
@@ -408,13 +427,17 @@ fn cli_onboarding_banner(state: &AppState) -> Option<Element<'_, Message>> {
 
 fn account_card<'a>(
     mode: AppThemeMode,
+    d: &'a PoolDetailSnapshot,
     acct: &'a AccountCardVm,
-    server_running: bool,
+    rename_edit: Option<&'a RenameAccountState>,
+    rename_focus_key: Option<&'a str>,
     busy: bool,
     is_remote_client: bool,
-    now: i64,
 ) -> Element<'a, Message> {
     let p = theme::palette(mode);
+    let server_running = d.running;
+    let now = d.last_updated_ms;
+    let active_rename = rename_edit.filter(|e| !is_remote_client && e.matches_card(d.pool, acct));
 
     let rank_badge = match acct.priority {
         Some(pr) => container(text(format!("#{pr} 고정")).size(11).color(p.accent))
@@ -438,9 +461,55 @@ fn account_card<'a>(
         .padding([3, 9])
         .style(theme::badge_style(st_bg, st_fg));
 
-    let mut meta_row = row![rank_badge, text(&acct.name).size(16).color(p.text)]
-        .spacing(8)
+    let mut meta_row = row![rank_badge].spacing(8).align_y(Alignment::Center);
+    if let Some(edit) = active_rename {
+        let edit_controls = row![
+            text_input("계정 이름", &edit.draft)
+                .id(edit.input_id.clone())
+                .size(14)
+                .padding([4, 8])
+                .width(Length::Fixed(220.0))
+                .style(theme::input_style(mode))
+                .on_input(Message::RenameAccountDraftChanged)
+                .on_submit(Message::CommitRenameAccount),
+            button(text("저장").size(12))
+                .padding([5, 10])
+                .style(theme::btn_primary(mode))
+                .on_press_maybe((!busy).then_some(Message::CommitRenameAccount)),
+            button(text("취소").size(12))
+                .padding([5, 10])
+                .style(theme::btn_secondary(mode))
+                .on_press_maybe((!busy).then_some(Message::CancelRenameAccount)),
+        ]
+        .spacing(6)
         .align_y(Alignment::Center);
+        meta_row = meta_row.push(edit_controls);
+    } else {
+        meta_row = meta_row.push(text(&acct.name).size(16).color(p.text));
+        if !is_remote_client {
+            let card_key = if !acct.id.is_empty() {
+                acct.id.as_str()
+            } else {
+                acct.name.as_str()
+            };
+            let is_kb_focused = rename_focus_key == Some(card_key);
+            meta_row = meta_row.push(
+                button(text("✎").size(13))
+                    .padding([2, 6])
+                    .style(move |t, s| {
+                        if is_kb_focused {
+                            theme::btn_primary(mode)(t, s)
+                        } else {
+                            theme::btn_secondary(mode)(t, s)
+                        }
+                    })
+                    .on_press_maybe((!busy).then(|| Message::StartRenameAccount {
+                        account_id: acct.id.clone(),
+                        current_name: acct.name.clone(),
+                    })),
+            );
+        }
+    }
 
     if let Some(ref gp) = acct.gateway_preset {
         let label = match gp.as_str() {
@@ -587,7 +656,13 @@ fn account_card<'a>(
         );
     }
 
-    let mut body = column![meta_row].spacing(12);
+    // Keep `header` as a stable `Column` whether or not a validation error is shown so toggling
+    // the error line never changes the widget tree shape and never drops `text_input` focus.
+    let mut header = column![meta_row].spacing(4);
+    if let Some(err) = active_rename.and_then(|e| e.error.as_deref()) {
+        header = header.push(text(err).size(12).color(p.danger));
+    }
+    let mut body = column![header].spacing(12);
     if !acct.gauges.is_empty() {
         body = body.push(gauges_row);
     }
