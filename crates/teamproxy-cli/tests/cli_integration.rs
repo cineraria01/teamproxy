@@ -2180,6 +2180,38 @@ fn run_without_the_pool_cli_prints_the_install_hint() {
     assert!(err.contains("아직 설치되지 않았습니다") && err.contains("cli install"), "stderr: {err}");
 }
 
+/// Local mode, a pool whose CLI path is not pre-checked (Codex): the hand-over itself finds no
+/// such file, and that `NotFound` still becomes the install hint — not a bare "No such file or
+/// directory". The daemon `run` started is stopped by the guard.
+#[test]
+fn run_in_local_mode_turns_a_missing_pool_cli_at_hand_over_into_the_install_hint() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let cfg_path = home.join("teamcodex.json");
+    let mut cfg = TeamProxyConfig::create_default(PoolKind::Codex);
+    cfg.proxy.port = closed_port();
+    cfg.proxy.allow_no_accounts = Some(true);
+    cfg.upstream = Some(format!("http://127.0.0.1:{}", closed_port()));
+    save_config_atomic(&cfg_path, &cfg).unwrap();
+    let _guard = ServerGuard::new(home, &cfg_path);
+
+    let child = isolated_cli_command(home, &["codex", "run"])
+        .env("TEAMCLAUDE_CONFIG", &cfg_path)
+        .env("TEAMCODEX_CODEX_BIN", home.join("no-such-codex"))
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    let out = wait_with_deadline(child, LIFECYCLE_CALL_LIMIT);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        teamproxy_core::config::read_server_state(&cfg_path).is_some(),
+        "run reached the local hand-over (daemon started): {err}"
+    );
+    assert_eq!(out.status.code(), Some(1), "stderr: {err}");
+    assert!(err.contains("아직 설치되지 않았습니다") && err.contains("cli install"), "stderr: {err}");
+    assert!(err.contains("teamproxy cli install codex"), "the Codex hint: {err}");
+}
+
 /// Local mode: the background server `run` starts is its own process and outlives the pool CLI
 /// it handed over to (the CLI exiting never takes the daemon down).
 #[test]
