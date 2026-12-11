@@ -3117,6 +3117,19 @@ impl AccountManager {
     /// Sync accounts from a reloaded `TeamProxyConfig` on disk without losing live quota state
     /// or overwriting newer refreshed credentials with staler disk tokens.
     pub fn sync_accounts_from_disk(&self, disk: &TeamProxyConfig) -> usize {
+        self.sync_accounts_from_disk_keeping(disk, |_, _| false)
+    }
+
+    /// [`Self::sync_accounts_from_disk`] for a caller that saves refreshed tokens itself:
+    /// `own_link(account id, disk account)` tells whether the disk credential is a link of the
+    /// caller's own unsaved rotation chain. Such a credential was written or refreshed past by
+    /// the caller (the account holds a newer one) and is never adopted; any other disk credential
+    /// is adopted as usual. Called under the state lock.
+    pub fn sync_accounts_from_disk_keeping(
+        &self,
+        disk: &TeamProxyConfig,
+        own_link: impl Fn(u64, &AccountConfig) -> bool,
+    ) -> usize {
         let mut st = self.lock_state();
         let now = now_ms();
         let mut added = 0usize;
@@ -3243,9 +3256,11 @@ impl AccountManager {
                 }
             }
 
-            // Update credentials unless disk is strictly staler.
+            // Update credentials unless disk is strictly staler or a link of the caller's chain.
             if da.account_type == "oauth" {
-                a.adopt_stored_credential(da);
+                if !own_link(a.id, da) {
+                    a.adopt_stored_credential(da);
+                }
             } else if da.account_type == "apikey" {
                 if let Some(key) = da.api_key.as_deref().filter(|k| !k.is_empty()) {
                     if a.credential != key {

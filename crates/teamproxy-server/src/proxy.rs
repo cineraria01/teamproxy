@@ -60,7 +60,7 @@ use teamproxy_core::codex_reset_credits::{
 };
 use teamproxy_core::config::{
     apply_oauth_tokens, atomic_config_update, clear_server_state, find_account_index_by_identity,
-    get_quota_cache_path, load_config, now_ms, parse_json_text, persist_refreshed_tokens,
+    get_quota_cache_path, holds_chain_link, load_config, now_ms, parse_json_text, persist_refreshed_tokens,
     read_server_state, redact_log_line, stored_oauth_tokens, write_server_state, CredentialPair,
     PersistedTokens, PoolKind, RemoteConfig, ServerStateFile, TeamProxyConfig,
 };
@@ -394,7 +394,14 @@ struct ServerShared {
     bind_is_loopback: bool,
     /// Newer version a swapped binary is waiting with (`BinaryUpgradeWatcher`), for `/teamproxy/status`.
     pending_upgrade: Mutex<Option<String>>,
+    /// The [`TokenPersister`]'s save lock and unsaved chains, which every disk read into the
+    /// accounts is judged against ([`ServerShared::sync_accounts_from`]).
+    token_persist_lock: Arc<tokio::sync::Mutex<()>>,
+    token_chains: TokenChains,
 }
+
+/// Each account's unsaved rotation chain ([`PersistChain`]), by account id.
+type TokenChains = Arc<Mutex<HashMap<u64, PersistChain>>>;
 
 struct RemoteCache {
     mtime: Option<std::time::SystemTime>,
@@ -483,6 +490,21 @@ impl ServerShared {
         (norm, shared_cfg)
     }
 
+    /// Takes a config read from disk into the live accounts. A disk credential that is a link of
+    /// this server's own unsaved rotation chain ([`PersistChain::holds`]) was written or refreshed
+    /// past by us and is never adopted; any other one (a re-login, another server) is. Hold
+    /// `token_persist_lock` from the disk read on, so no writer round settles — and drops the
+    /// chain the read value belongs to — between the read and this sync.
+    fn sync_accounts_from(&self, disk: &TeamProxyConfig) -> usize {
+        self.account_manager.sync_accounts_from_disk_keeping(disk, |id, stored| {
+            self.token_chains
+                .lock()
+                .unwrap()
+                .get(&id)
+                .is_some_and(|chain| chain.holds(stored))
+        })
+    }
+
     fn refresh_shared_byok_cache(&self, updated: &SharedByokConfig) -> NormalizedByokConfig {
         let disk_bytes = std::fs::read(&self.shared_byok_path).ok();
         {
@@ -531,7 +553,7 @@ struct TokenPersister {
     /// Each account's unsaved rotation chain ([`PersistChain`]). It holds live credentials, so it
     /// exists only while that account's writer runs and is dropped when the writer ends or the
     /// account is removed.
-    chains: Arc<Mutex<HashMap<u64, PersistChain>>>,
+    chains: TokenChains,
     /// Hands out [`PersistChain::writer`] ids.
     next_writer: Arc<AtomicU64>,
     pending: Arc<AtomicUsize>,
@@ -541,9 +563,10 @@ struct TokenPersister {
 
 /// One account's refreshes not yet confirmed on disk, saved by a single writer task.
 ///
-/// Refreshes join the running writer instead of starting saves of their own, and every write is
-/// judged by one rule: the disk holding any link of this chain is ours to overwrite
-/// ([`persist_refreshed_tokens`]); anything else was written by another process and is adopted.
+/// Refreshes join the running writer instead of starting saves of their own, and every write and
+/// disk sync is judged by one rule ([`PersistChain::holds`]): the disk holding any link of this
+/// chain is ours to overwrite and never adopted; anything else was written by another process and
+/// is adopted.
 struct PersistChain {
     /// The writer task that owns this chain (a writer never touches a later writer's chain).
     writer: u64,
@@ -554,6 +577,15 @@ struct PersistChain {
     newest: TokenRefreshEvent,
     /// A refresh arrived after the writer took its [`SavePlan`]: it goes round once more.
     dirty: bool,
+    /// Signalled when a refresh joins, so a writer waiting to retry a failed save tries at once.
+    joined: Arc<tokio::sync::Notify>,
+}
+
+impl PersistChain {
+    /// The stored account holds a link of this chain ([`holds_chain_link`]).
+    fn holds(&self, stored: &teamproxy_core::config::AccountConfig) -> bool {
+        holds_chain_link(stored, &self.links)
+    }
 }
 
 /// What one writer round writes, taken under the save lock.
@@ -580,7 +612,7 @@ enum SaveRound {
 /// Drops the writer's chain when its task ends without settling (cancelled at shutdown, or out
 /// of retries), so no live credential outlives the writer.
 struct ChainRelease {
-    chains: Arc<Mutex<HashMap<u64, PersistChain>>>,
+    chains: TokenChains,
     account_id: u64,
     writer: u64,
 }
@@ -662,6 +694,7 @@ impl TokenPersister {
                 ..event
             };
             chain.dirty = true;
+            chain.joined.notify_one();
             return None;
         }
         let writer = self.next_writer.fetch_add(1, Ordering::Relaxed);
@@ -676,6 +709,7 @@ impl TokenPersister {
                 links,
                 newest: event,
                 dirty: true,
+                joined: Arc::new(tokio::sync::Notify::new()),
             },
         );
         Some(writer)
@@ -691,6 +725,9 @@ impl TokenPersister {
     }
 
     async fn run(mut self, account_id: u64, writer: u64) {
+        let Some(joined) = self.with_chain(account_id, writer, |c| c.joined.clone()) else {
+            return;
+        };
         let mut last_attempt = false;
         loop {
             match self.save_round(account_id, writer).await {
@@ -701,12 +738,31 @@ impl TokenPersister {
             if last_attempt || *self.shut_rx.borrow() {
                 return;
             }
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_millis(TOKEN_SAVE_RETRY_MS)) => {}
-                // Shutting down: make one last attempt now instead of losing a rotated token.
-                _ = self.shut_rx.changed() => last_attempt = true,
+            // Wait out the retry delay — unless a refresh joins (or joined during the failed
+            // round): its new token is tried at once, not left only in memory for a minute.
+            let retry = tokio::time::sleep(Duration::from_millis(TOKEN_SAVE_RETRY_MS));
+            tokio::pin!(retry);
+            while !self.with_chain(account_id, writer, |c| c.dirty).unwrap_or(true) {
+                tokio::select! {
+                    _ = &mut retry => break,
+                    _ = joined.notified() => {}
+                    // Shutting down: make one last attempt now instead of losing a rotated token.
+                    _ = self.shut_rx.changed() => {
+                        last_attempt = true;
+                        break;
+                    }
+                }
             }
         }
+    }
+
+    /// Reads this writer's chain (`None` once it is gone: the account was removed).
+    fn with_chain<T>(&self, account_id: u64, writer: u64, read: impl FnOnce(&PersistChain) -> T) -> Option<T> {
+        let chains = self.chains.lock().unwrap();
+        chains
+            .get(&account_id)
+            .filter(|c| c.writer == writer)
+            .map(read)
     }
 
     /// One writer round under the save lock: take what to write, write it, settle the outcome.
@@ -1043,14 +1099,30 @@ async fn reload_shared_from_disk(shared: &Arc<ServerShared>) -> Result<usize> {
     let Some(path) = shared.config_path.clone() else {
         return Ok(shared.account_manager.account_count());
     };
+    let _order = shared.token_persist_lock.lock().await;
     let disk = tokio::task::spawn_blocking(move || load_config(&path))
         .await
         .map_err(|e| anyhow!("config load task failed: {e}"))??
         .ok_or_else(|| anyhow!("Config file missing."))?;
     disk.assert_safe_for_server()?;
-    shared.account_manager.sync_accounts_from_disk(&disk);
+    shared.sync_accounts_from(&disk);
     shared.install_config(disk);
     Ok(shared.account_manager.account_count())
+}
+
+/// Apply an account change to the config file ([`update_config`]) and install the result live,
+/// accounts included (the account control API), judged like a reload
+/// ([`ServerShared::sync_accounts_from`]).
+async fn update_accounts_config<T, F>(shared: &ServerShared, mutate: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut TeamProxyConfig) -> Result<T> + Send + 'static,
+{
+    let _order = shared.token_persist_lock.lock().await;
+    let (updated, out) = update_config(shared, mutate).await?;
+    shared.sync_accounts_from(&updated);
+    shared.install_config(updated);
+    Ok(out)
 }
 
 /// Run blocking file/lock/CPU work (config lock, atomic write, PBKDF2) on the blocking pool.
@@ -1279,6 +1351,8 @@ pub async fn start_proxy_server(
         cursor_lane,
         bind_is_loopback: bind_ip.is_loopback(),
         pending_upgrade: Mutex::new(None),
+        token_persist_lock: Arc::new(tokio::sync::Mutex::new(())),
+        token_chains: TokenChains::default(),
     });
 
     let (shut_tx, shut_rx) = watch::channel(false);
@@ -1288,8 +1362,8 @@ pub async fn start_proxy_server(
             pool,
             config_path: cfg_path.clone(),
             shared: Arc::downgrade(&shared),
-            persist_lock: Arc::new(tokio::sync::Mutex::new(())),
-            chains: Arc::new(Mutex::new(HashMap::new())),
+            persist_lock: shared.token_persist_lock.clone(),
+            chains: shared.token_chains.clone(),
             next_writer: Arc::new(AtomicU64::new(0)),
             pending: token_saves_pending.clone(),
             shut_rx: shut_rx.clone(),
@@ -2842,7 +2916,7 @@ async fn handle_teamproxy_control(
     let acct_uuid = acct.account_uuid.clone();
     let acct_name = acct.name.clone();
     let action_owned = action.to_string();
-    let update_res = update_config(&shared, move |cfg| {
+    let update_res = update_accounts_config(&shared, move |cfg| {
         let Some(idx) = find_account_index_by_identity(
             &cfg.accounts,
             Some(acct_config_id.as_str()),
@@ -2865,9 +2939,7 @@ async fn handle_teamproxy_control(
     .await;
 
     match update_res {
-        Ok((updated_cfg, (tied_names, after_enabled, after_priority))) => {
-            shared.account_manager.sync_accounts_from_disk(&updated_cfg);
-            shared.install_config(updated_cfg);
+        Ok((tied_names, after_enabled, after_priority)) => {
             json_response(
                 StatusCode::OK,
                 json!({
@@ -5700,12 +5772,18 @@ mod tests {
         shared: std::sync::Weak<ServerShared>,
     ) -> (TokenPersister, watch::Sender<bool>) {
         let (shut_tx, shut_rx) = watch::channel(false);
+        // A server's persister shares its save lock and chains with the server (as
+        // `start_proxy_server` wires them).
+        let (persist_lock, chains) = shared.upgrade().map_or_else(
+            || (Arc::default(), TokenChains::default()),
+            |s| (s.token_persist_lock.clone(), s.token_chains.clone()),
+        );
         let persister = TokenPersister {
             pool: PoolKind::Grok,
             config_path,
             shared,
-            persist_lock: Arc::new(tokio::sync::Mutex::new(())),
-            chains: Arc::new(Mutex::new(HashMap::new())),
+            persist_lock,
+            chains,
             next_writer: Arc::new(AtomicU64::new(0)),
             pending: Arc::new(AtomicUsize::new(0)),
             shut_rx,
@@ -5718,8 +5796,10 @@ mod tests {
         (format!("at-{n}"), Some(format!("rt-{n}")))
     }
 
+    /// Waits up to 10s — far below `TOKEN_SAVE_RETRY_MS`, so a save left to the retry delay
+    /// never passes, while a cold first run of a fresh test binary still does.
     async fn wait_saves_done(p: &TokenPersister) {
-        for _ in 0..250 {
+        for _ in 0..1000 {
             if p.pending.load(Ordering::Acquire) == 0 {
                 return;
             }
@@ -5798,6 +5878,8 @@ mod tests {
             cursor_lane: None,
             bind_is_loopback: true,
             pending_upgrade: Mutex::new(None),
+            token_persist_lock: Arc::new(tokio::sync::Mutex::new(())),
+            token_chains: TokenChains::default(),
         })
     }
 
@@ -5849,6 +5931,12 @@ mod tests {
     /// A refresh as the account manager makes it: the live credential moves on, then the refresh
     /// hook hands the event to the persister (returns the new writer's id, if one starts).
     fn live_refresh(p: &TokenPersister, am: &AccountManager, id: u64, prev: &str, new: &str) -> Option<u64> {
+        p.enqueue(live_event(am, id, prev, new))
+    }
+
+    /// The live half of [`live_refresh`]: the account moves on to `at-<new>`; returns the event
+    /// the refresh hook would hand over.
+    fn live_event(am: &AccountManager, id: u64, prev: &str, new: &str) -> TokenRefreshEvent {
         let event = TokenRefreshEvent {
             config_id: "cfg-grok".to_string(),
             name: "grok-1".to_string(),
@@ -5860,7 +5948,7 @@ mod tests {
             ..Default::default()
         };
         assert!(am.adopt_disk_tokens(id, &live));
-        p.enqueue(event)
+        event
     }
 
     fn disk_access(cfg_path: &std::path::Path) -> String {
@@ -5917,6 +6005,129 @@ mod tests {
         assert_eq!(p.settle(id, &plan, outcome), SaveRound::Done);
         assert_eq!(disk_access(&cfg_path), "at-relogin", "the other writer's credential is kept");
         assert_eq!(am.list_all_accounts()[0].refresh_token.as_deref(), Some("rt-relogin"));
+        assert!(p.chains.lock().unwrap().is_empty());
+    }
+
+    /// Brings the account to at-5 with our writer's chain at [at-4, at-5] and at-4 on disk: the
+    /// writer's round wrote at-4 and the refresh at-4 → at-5 joined before it settled.
+    async fn chain_in_flight(dir: &std::path::Path) -> (Arc<ServerShared>, TokenPersister, watch::Sender<bool>, u64, u64) {
+        let (cfg, cfg_path) = grok_disk_config(dir, "at-2", "rt-2");
+        let shared = test_shared(cfg, cfg_path.clone(), dir);
+        let id = shared.account_manager.list_all_accounts()[0].id;
+        let (p, shut_tx) = persister_for(cfg_path.clone(), Arc::downgrade(&shared));
+        let am = &shared.account_manager;
+        let writer = live_refresh(&p, am, id, "2", "3").unwrap();
+        assert!(live_refresh(&p, am, id, "3", "4").is_none());
+        let plan = p.take_plan(id, writer).unwrap();
+        let outcome = p.write_plan(&plan).await.unwrap();
+        assert!(live_refresh(&p, am, id, "4", "5").is_none());
+        assert_eq!(p.settle(id, &plan, outcome), SaveRound::Again);
+        assert_eq!(disk_access(&cfg_path), "at-4");
+        assert_eq!(p.chains.lock().unwrap()[&id].links, vec![pair("4"), pair("5")]);
+        (shared, p, shut_tx, id, writer)
+    }
+
+    fn disable_first_account(cfg: &mut TeamProxyConfig) -> Result<()> {
+        apply_account_action_to_config(&mut cfg.accounts, 0, "disable", None);
+        Ok(())
+    }
+
+    /// Audit atpwa8g-p8s86k (low 2): a disk reload (`reload_from_disk`) or an account control
+    /// action (enable/disable/priority) re-reads the disk while our writer has written at-4 and
+    /// the account already holds at-5, not yet saved. The disk's at-4 is a link of our own chain
+    /// (its refresh token spent), never "a newer disk credential": the account stays on at-5 and
+    /// the writer still carries at-5 to disk. Expiries are unset, as with same-second refreshes.
+    #[tokio::test]
+    async fn a_reload_never_rolls_the_account_back_to_our_own_chain_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (shared, p, _shut_tx, id, writer) = chain_in_flight(tmp.path()).await;
+        reload_shared_from_disk(&shared).await.unwrap();
+        stays_on_at5_and_saves_it(&shared, &p, id, writer).await;
+    }
+
+    #[tokio::test]
+    async fn an_account_action_never_rolls_the_account_back_to_our_own_chain_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (shared, p, _shut_tx, id, writer) = chain_in_flight(tmp.path()).await;
+        update_accounts_config(&shared, disable_first_account).await.unwrap();
+        let cfg_path = shared.config_path.clone().unwrap();
+        assert_eq!(load_config(&cfg_path).unwrap().unwrap().accounts[0].enabled, Some(false));
+        stays_on_at5_and_saves_it(&shared, &p, id, writer).await;
+    }
+
+    async fn stays_on_at5_and_saves_it(shared: &Arc<ServerShared>, p: &TokenPersister, id: u64, writer: u64) {
+        let cfg_path = shared.config_path.clone().unwrap();
+        let live = shared.account_manager.list_all_accounts()[0].clone();
+        assert_eq!(live.credential, "at-5", "the account rolled back to our own chain link");
+        assert_eq!(live.refresh_token.as_deref(), Some("rt-5"));
+
+        let plan = p.take_plan(id, writer).unwrap();
+        assert!(plan.ours, "at-5 is still ours to write");
+        let outcome = p.write_plan(&plan).await.unwrap();
+        assert_eq!(p.settle(id, &plan, outcome), SaveRound::Done);
+        assert_eq!(disk_access(&cfg_path), "at-5", "the newest token is on disk");
+    }
+
+    /// The other side of the same rule: a credential outside our chain (a CLI re-login, another
+    /// server) is taken by a reload while our chain is in flight, and by an account action.
+    #[tokio::test]
+    async fn a_reload_or_account_action_adopts_a_credential_from_outside_our_chain() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (shared, _p, _shut_tx, _id, _writer) = chain_in_flight(tmp.path()).await;
+        let am = &shared.account_manager;
+
+        grok_disk_config(tmp.path(), "at-relogin", "rt-relogin");
+        reload_shared_from_disk(&shared).await.unwrap();
+        let live = am.list_all_accounts()[0].clone();
+        assert_eq!(live.credential, "at-relogin");
+        assert_eq!(live.refresh_token.as_deref(), Some("rt-relogin"));
+
+        grok_disk_config(tmp.path(), "at-other", "rt-other");
+        update_accounts_config(&shared, disable_first_account).await.unwrap();
+        let live = am.list_all_accounts()[0].clone();
+        assert_eq!(live.credential, "at-other");
+        assert_eq!(live.refresh_token.as_deref(), Some("rt-other"));
+    }
+
+    /// Audit atpwa8g-p8s86k (low 1): a save failed and its writer waits to retry
+    /// (`TOKEN_SAVE_RETRY_MS`, a minute). A refresh that joins meanwhile is saved at once — a
+    /// crash inside that wait would otherwise lose the new token while the disk keeps one whose
+    /// refresh token is spent (`invalid_grant` after the restart).
+    ///
+    /// The order is fixed by the save lock: the writer's failed round took its plan (the chain is
+    /// no longer dirty) under the lock, so once the test holds the lock that round has ended.
+    #[tokio::test]
+    async fn a_refresh_joining_a_failed_save_is_saved_at_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (cfg, cfg_path) = grok_disk_config(tmp.path(), "at-1", "rt-1");
+        let shared = test_shared(cfg, cfg_path.clone(), tmp.path());
+        let am = &shared.account_manager;
+        let id = am.list_all_accounts()[0].id;
+        let (p, _shut_tx) = persister_for(cfg_path.clone(), Arc::downgrade(&shared));
+
+        // An unreadable config file: the first round fails.
+        std::fs::write(&cfg_path, "{ not json").unwrap();
+        p.schedule(live_event(am, id, "1", "2"));
+        let mut planned = false;
+        for _ in 0..1000 {
+            if p.chains.lock().unwrap().get(&id).is_some_and(|c| !c.dirty) {
+                planned = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(planned, "the writer never took its first plan");
+        let order = p.persist_lock.lock().await;
+        assert!(p.chains.lock().unwrap().contains_key(&id), "a failed save keeps its chain");
+        assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), "{ not json");
+
+        // The file is readable again and a refresh joins the waiting writer.
+        grok_disk_config(tmp.path(), "at-1", "rt-1");
+        p.schedule(live_event(am, id, "2", "3"));
+        assert_eq!(p.pending.load(Ordering::Acquire), 1, "the refresh joined the waiting writer");
+        drop(order);
+        wait_saves_done(&p).await;
+        assert_eq!(disk_access(&cfg_path), "at-3", "the joined refresh reached disk at once");
         assert!(p.chains.lock().unwrap().is_empty());
     }
 

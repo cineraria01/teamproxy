@@ -1305,6 +1305,15 @@ pub struct PersistedTokens {
 /// One stored OAuth credential: `(access token, refresh token)`.
 pub type CredentialPair = (String, Option<String>);
 
+/// True when the stored account holds one of `chain`'s credentials — a link of the caller's own
+/// rotation chain (spent or not), which the caller has written or refreshed past. The one rule
+/// for "ours or another writer's" that every save and disk sync is judged by.
+pub fn holds_chain_link(stored: &AccountConfig, chain: &[CredentialPair]) -> bool {
+    chain
+        .iter()
+        .any(|(access, refresh)| stored_credential_matches(stored, access, refresh.as_deref()))
+}
+
 /// Persist a refreshed OAuth credential to the config file under the cross-process config lock.
 ///
 /// `ours` is the caller's rotation chain: the credential the disk was last known to hold (or the
@@ -1338,10 +1347,8 @@ pub fn persist_refreshed_tokens(
         return Ok(None);
     };
     let disk = &mut config.accounts[idx];
-    let writable = ours
-        .iter()
-        .any(|(access, refresh)| stored_credential_matches(disk, access, refresh.as_deref()))
-        || disk_is_staler(disk.expires_at, new_tokens.expires_at);
+    let writable =
+        holds_chain_link(disk, ours) || disk_is_staler(disk.expires_at, new_tokens.expires_at);
     if !writable {
         return Ok(Some(PersistedTokens {
             account: disk.clone(),
