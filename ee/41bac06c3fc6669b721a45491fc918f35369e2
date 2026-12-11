@@ -1,0 +1,9 @@
+Lane: teamproxy-test-harness
+Coord: t147r
+Worked-on: hyeongsu-wsl claude-opus-5-5/high
+Audit: 4 pass 높음 0 중간 0 낮음 4
+Merged-by: mini-m6-4
+Verified-on: mini-m6-3 (추측)
+Bounced: 1 착지 실패(종료 1), 직접 검증(추측 준비 실패)
+PR: #110
+Landed: 2026-12-11T20:43:17Z
