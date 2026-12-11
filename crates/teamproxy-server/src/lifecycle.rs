@@ -446,7 +446,7 @@ pub async fn wait_until_server_ready(
     is_remote_client: bool,
     timeout: Duration,
 ) -> Result<(), LifecycleError> {
-    wait_ready(&system_ops(), config_path, port, Readiness::of(is_remote_client), timeout, None).await
+    wait_ready(&system_ops(), config_path, port, Readiness::of(is_remote_client), timeout, None).await.map(drop)
 }
 
 pub async fn wait_until_server_ready_with(
@@ -456,7 +456,7 @@ pub async fn wait_until_server_ready_with(
     is_remote_client: bool,
     timeout: Duration,
 ) -> Result<(), LifecycleError> {
-    wait_ready(ops, config_path, port, Readiness::of(is_remote_client), timeout, None).await
+    wait_ready(ops, config_path, port, Readiness::of(is_remote_client), timeout, None).await.map(drop)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -484,23 +484,25 @@ async fn wait_ready(
     readiness: Readiness,
     timeout: Duration,
     mut child: Option<&mut Box<dyn SpawnedServer>>,
-) -> Result<(), LifecycleError> {
+) -> Result<u16, LifecycleError> {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
         let up = match readiness {
-            Readiness::PortOpen => port_accepts_tcp(port).await,
+            Readiness::PortOpen => port_accepts_tcp(port).await.then_some(port),
             Readiness::VerifiedServer => {
-                let probe = probe_local_server_with(ops, config_path, port).await;
                 let expected_pid = child.as_deref().and_then(|c| c.pid());
-                probe.port_open
-                    && probe
-                        .verified_state
-                        .as_ref()
-                        .is_some_and(|s| expected_pid.is_none_or(|p| s.pid == p))
+                let named = verified_server_state(ops, config_path)
+                    .await
+                    .filter(|s| expected_pid.is_none_or(|p| s.pid == p));
+                // `--port 0`: the OS picked the port; the child's own verified record names the
+                // one it got. Any other port is the one the server must bind (probed every time).
+                let at = if port == 0 { named.as_ref().map_or(0, |s| s.port) } else { port };
+                let open = at > 0 && port_accepts_tcp(at).await;
+                (open && named.is_some()).then_some(at)
             }
         };
-        if up {
-            return Ok(());
+        if let Some(at) = up {
+            return Ok(at);
         }
         if let Some(ch) = child.as_deref_mut() {
             if let Some(status) = ch.exit_status() {
@@ -796,7 +798,7 @@ async fn launch_local_server(
             }
             // The daemon outlives this call; its exit is reaped off-thread.
             child.detach();
-            ready?;
+            report.port = ready?;
         }
     }
     Ok(report)
@@ -1617,6 +1619,37 @@ mod tests {
 
     fn override_launch(port: u16) -> ServerLaunch {
         ServerLaunch { port_override: Some(port), ..ServerLaunch::new("/bin/tp") }
+    }
+
+    /// `--port 0`: the child binds a port the OS picks (played by `got`) and records it; the
+    /// lifecycle is ready once that record names the child, and reports the port it got — on a
+    /// start and on a restart. A named port is still waited on as before (the tests above).
+    #[tokio::test]
+    async fn lifecycle_port_zero_reports_the_port_the_child_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_port = closed_port();
+        let cfg = write_config(dir.path(), cfg_port, false);
+        let got = reserved_port();
+        let (fake, ops) = fake_ops(Fake { default_config: cfg.clone(), ..Fake::default() });
+        *fake.start_as.lock().unwrap() = Some((cfg.clone(), 91, got));
+
+        let r = start_local_server_with(&ops, PoolKind::Anthropic, &cfg, 0, &override_launch(0), PATIENT)
+            .await
+            .unwrap();
+        assert_eq!(r.plan, RestartPlan::Daemon);
+        assert_eq!(r.port, got, "the port the child recorded, not 0 nor the config port");
+        let spawn = format!("spawn claude server --config {} --port 0", cfg.display());
+        assert!(fake.calls().contains(&spawn), "{:?}", fake.calls());
+
+        // Restart with `--port 0`: the running child (on `got`) is stopped, a new one records its
+        // own port.
+        let again = reserved_port();
+        *fake.start_as.lock().unwrap() = Some((cfg.clone(), 92, again));
+        let r = restart_local_server_with(&ops, PoolKind::Anthropic, &cfg, got, &override_launch(0), PATIENT)
+            .await
+            .unwrap();
+        assert_eq!(r.port, again);
+        assert_eq!(read_server_state(&cfg).map(|s| (s.pid, s.port)), Some((92, again)));
     }
 
     #[tokio::test]
