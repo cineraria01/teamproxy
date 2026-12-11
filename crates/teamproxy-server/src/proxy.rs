@@ -36,7 +36,7 @@ use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use teamproxy_core::account_manager::{
@@ -61,8 +61,8 @@ use teamproxy_core::codex_reset_credits::{
 use teamproxy_core::config::{
     apply_oauth_tokens, atomic_config_update, clear_server_state, find_account_index_by_identity,
     get_quota_cache_path, load_config, now_ms, parse_json_text, persist_refreshed_tokens,
-    read_server_state, redact_log_line, stored_oauth_tokens, write_server_state, PersistedTokens,
-    PoolKind, RemoteConfig, ServerStateFile, TeamProxyConfig,
+    read_server_state, redact_log_line, stored_oauth_tokens, write_server_state, CredentialPair,
+    PersistedTokens, PoolKind, RemoteConfig, ServerStateFile, TeamProxyConfig,
 };
 use teamproxy_core::metrics::HostTracker;
 use teamproxy_core::providers::agy::{
@@ -526,42 +526,79 @@ struct TokenPersister {
     pool: PoolKind,
     config_path: PathBuf,
     shared: std::sync::Weak<ServerShared>,
-    /// Serializes this server's saves so an older refresh never lands after a newer one.
+    /// Serializes this server's file writes (one writer round at a time).
     persist_lock: Arc<tokio::sync::Mutex<()>>,
-    /// The newest refresh event scheduled per account (see [`TokenPersister::pending_write`]).
-    /// It holds a live credential, so it is kept only while a save of that account is pending
-    /// and dropped when the last one ends or the account is removed ([`LatestRefresh`]).
-    latest: Arc<Mutex<HashMap<u64, LatestRefresh>>>,
+    /// Each account's unsaved rotation chain ([`PersistChain`]). It holds live credentials, so it
+    /// exists only while that account's writer runs and is dropped when the writer ends or the
+    /// account is removed.
+    chains: Arc<Mutex<HashMap<u64, PersistChain>>>,
+    /// Hands out [`PersistChain::writer`] ids.
+    next_writer: Arc<AtomicU64>,
     pending: Arc<AtomicUsize>,
     shut_rx: watch::Receiver<bool>,
     runtime: tokio::runtime::Handle,
 }
 
-/// The newest scheduled refresh of one account and how many of its saves are still running.
-/// Every save of the account may need the newest tokens (an older save writes them on its own
-/// CAS base), so the entry lives exactly until no save of that account is left.
-struct LatestRefresh {
+/// One account's refreshes not yet confirmed on disk, saved by a single writer task.
+///
+/// Refreshes join the running writer instead of starting saves of their own, and every write is
+/// judged by one rule: the disk holding any link of this chain is ours to overwrite
+/// ([`persist_refreshed_tokens`]); anything else was written by another process and is adopted.
+struct PersistChain {
+    /// The writer task that owns this chain (a writer never touches a later writer's chain).
+    writer: u64,
+    /// Our credentials, oldest first: the one the disk was last seen holding (or the first
+    /// refresh started from) and every credential refreshed since.
+    links: Vec<CredentialPair>,
+    /// The newest refresh: the tokens to write and the identity to write them under.
+    newest: TokenRefreshEvent,
+    /// A refresh arrived after the writer took its [`SavePlan`]: it goes round once more.
+    dirty: bool,
+}
+
+/// What one writer round writes, taken under the save lock.
+struct SavePlan {
+    writer: u64,
+    links: Vec<CredentialPair>,
     event: TokenRefreshEvent,
-    saves: usize,
+    /// The account still holds `event`'s tokens (else an import or adoption replaced them and
+    /// nothing of ours is left to write).
+    ours: bool,
 }
 
-/// Ends one save's claim on its account's [`LatestRefresh`] (the last one drops the entry),
-/// also when the save task is cancelled.
-struct LatestClaim {
-    latest: Arc<Mutex<HashMap<u64, LatestRefresh>>>,
+/// What a writer does after a round.
+#[derive(Debug, PartialEq, Eq)]
+enum SaveRound {
+    /// A refresh joined during the round: write again.
+    Again,
+    /// Nothing left to save: the chain is dropped.
+    Done,
+    /// The write failed: retry later (the chain is kept).
+    Retry,
+}
+
+/// Drops the writer's chain when its task ends without settling (cancelled at shutdown, or out
+/// of retries), so no live credential outlives the writer.
+struct ChainRelease {
+    chains: Arc<Mutex<HashMap<u64, PersistChain>>>,
     account_id: u64,
+    writer: u64,
 }
 
-impl Drop for LatestClaim {
+impl Drop for ChainRelease {
     fn drop(&mut self) {
-        let mut latest = self.latest.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = latest.get_mut(&self.account_id) {
-            entry.saves = entry.saves.saturating_sub(1);
-            if entry.saves == 0 {
-                latest.remove(&self.account_id);
-            }
+        let mut chains = self.chains.lock().unwrap_or_else(|e| e.into_inner());
+        if chains
+            .get(&self.account_id)
+            .is_some_and(|c| c.writer == self.writer)
+        {
+            chains.remove(&self.account_id);
         }
     }
+}
+
+fn credential_pair(access: &str, refresh: Option<&str>) -> CredentialPair {
+    (access.to_string(), refresh.map(str::to_string))
 }
 
 struct PendingSave(Arc<AtomicUsize>);
@@ -573,52 +610,93 @@ impl Drop for PendingSave {
 }
 
 impl TokenPersister {
-    /// Called synchronously from the refresh hook; counts the save as pending before it is spawned
-    /// so `ProxyHandle::shutdown` cannot miss it.
+    /// Called synchronously from the refresh hook. The refresh joins its account's chain; only
+    /// when no writer runs for that account is one spawned — counted as pending before it is
+    /// spawned so `ProxyHandle::shutdown` cannot miss it.
     fn schedule(&self, event: TokenRefreshEvent) {
-        {
-            let mut latest = self.latest.lock().unwrap();
-            let entry = latest.entry(event.account_id).or_insert_with(|| LatestRefresh {
-                event: event.clone(),
-                saves: 0,
-            });
-            entry.event = event.clone();
-            entry.saves += 1;
-        }
-        let claim = LatestClaim {
-            latest: self.latest.clone(),
-            account_id: event.account_id,
+        let account_id = event.account_id;
+        let Some(writer) = self.enqueue(event) else {
+            return;
         };
         self.pending.fetch_add(1, Ordering::AcqRel);
         let pending = PendingSave(self.pending.clone());
+        let release = ChainRelease {
+            chains: self.chains.clone(),
+            account_id,
+            writer,
+        };
         let this = self.clone();
         self.runtime.spawn(async move {
             let _pending = pending;
-            let _claim = claim;
-            this.run(event).await;
+            let _release = release;
+            this.run(account_id, writer).await;
         });
     }
 
-    /// Removed accounts (`AccountManager::on_accounts_removed`): their newest credential is
-    /// dropped now; a save still running for them finds nothing left to write.
+    /// Adds a refresh to its account's chain and marks it for the writer. Returns the new
+    /// writer's id when no writer runs for the account (the caller spawns it).
+    fn enqueue(&self, event: TokenRefreshEvent) -> Option<u64> {
+        let previous = credential_pair(
+            &event.previous_access_token,
+            event.previous_refresh_token.as_deref(),
+        );
+        let refreshed = credential_pair(
+            &event.new_tokens.access_token,
+            event.new_tokens.refresh_token.as_deref(),
+        );
+        let mut chains = self.chains.lock().unwrap();
+        if let Some(chain) = chains.get_mut(&event.account_id) {
+            for link in [previous, refreshed] {
+                if !chain.links.contains(&link) {
+                    chain.links.push(link);
+                }
+            }
+            let older = &chain.newest;
+            chain.newest = TokenRefreshEvent {
+                config_id: if event.config_id.is_empty() {
+                    older.config_id.clone()
+                } else {
+                    event.config_id
+                },
+                account_uuid: event.account_uuid.or_else(|| older.account_uuid.clone()),
+                ..event
+            };
+            chain.dirty = true;
+            return None;
+        }
+        let writer = self.next_writer.fetch_add(1, Ordering::Relaxed);
+        let mut links = vec![previous];
+        if !links.contains(&refreshed) {
+            links.push(refreshed);
+        }
+        chains.insert(
+            event.account_id,
+            PersistChain {
+                writer,
+                links,
+                newest: event,
+                dirty: true,
+            },
+        );
+        Some(writer)
+    }
+
+    /// Removed accounts (`AccountManager::on_accounts_removed`): their chain is dropped now; a
+    /// writer still running for them finds nothing left to write.
     fn forget_accounts(&self, removed: &[u64]) {
-        self.latest
+        self.chains
             .lock()
             .unwrap()
             .retain(|id, _| !removed.contains(id));
     }
 
-    async fn run(mut self, event: TokenRefreshEvent) {
+    async fn run(mut self, account_id: u64, writer: u64) {
         let mut last_attempt = false;
         loop {
-            match self.save_once(&event).await {
-                Ok(()) => return,
-                Err(err) => warn!(
-                    "[{}] Failed to save refreshed token for account \"{}\": {}",
-                    self.pool.display_title(),
-                    event.name,
-                    redact_log_line(&format!("{err:#}"))
-                ),
+            match self.save_round(account_id, writer).await {
+                SaveRound::Done => return,
+                SaveRound::Again => continue,
+                SaveRound::Retry => {}
             }
             if last_attempt || *self.shut_rx.borrow() {
                 return;
@@ -628,112 +706,142 @@ impl TokenPersister {
                 // Shutting down: make one last attempt now instead of losing a rotated token.
                 _ = self.shut_rx.changed() => last_attempt = true,
             }
-            // The retry re-checks (under the save lock) that the credential is still ours.
         }
     }
 
-    /// What this event's save still has to write, decided under the save lock.
-    ///
-    /// - The account still holds the event's tokens: write them.
-    /// - A newer refresh of ours replaced them while this save waited: never write the superseded
-    ///   tokens — write the tokens the account holds now (the newest scheduled event's), on this
-    ///   event's CAS base. The disk still holds this event's previous credential, which the newer
-    ///   event's own base (our now-superseded tokens) would never match: skipping here would
-    ///   break the rotation chain and leave the newer save conflicting with a spent credential.
-    /// - Anything else replaced them (an import, a disk adoption) or the account is gone:
-    ///   nothing of ours is left to save.
-    fn pending_write(&self, event: &TokenRefreshEvent) -> Option<TokenRefreshEvent> {
-        let Some(shared) = self.shared.upgrade() else {
-            return Some(event.clone());
+    /// One writer round under the save lock: take what to write, write it, settle the outcome.
+    async fn save_round(&self, account_id: u64, writer: u64) -> SaveRound {
+        let _order = self.persist_lock.lock().await;
+        let Some(plan) = self.take_plan(account_id, writer) else {
+            return SaveRound::Done;
         };
-        let holds = |access: &str, refresh: Option<&str>| {
-            shared
-                .account_manager
-                .still_holds_tokens(event.account_id, access, refresh)
-        };
-        if holds(&event.new_tokens.access_token, event.new_tokens.refresh_token.as_deref()) {
-            return Some(event.clone());
+        match self.write_plan(&plan).await {
+            Ok(outcome) => self.settle(account_id, &plan, outcome),
+            Err(err) => {
+                warn!(
+                    "[{}] Failed to save refreshed token for account \"{}\": {}",
+                    self.pool.display_title(),
+                    plan.event.name,
+                    redact_log_line(&format!("{err:#}"))
+                );
+                SaveRound::Retry
+            }
         }
-        let latest = self
-            .latest
-            .lock()
-            .unwrap()
-            .get(&event.account_id)
-            .map(|l| l.event.clone())?;
-        holds(
-            &latest.new_tokens.access_token,
-            latest.new_tokens.refresh_token.as_deref(),
-        )
-        .then(|| TokenRefreshEvent {
-            config_id: if latest.config_id.is_empty() {
-                event.config_id.clone()
-            } else {
-                latest.config_id
-            },
-            account_uuid: latest.account_uuid.or_else(|| event.account_uuid.clone()),
-            name: latest.name,
-            new_tokens: latest.new_tokens,
-            ..event.clone()
+    }
+
+    /// The writer's next round: the chain so far and its newest tokens, which are still ours to
+    /// write only while the account holds them. `None` when the chain is gone (account removed).
+    fn take_plan(&self, account_id: u64, writer: u64) -> Option<SavePlan> {
+        let (links, event) = {
+            let mut chains = self.chains.lock().unwrap();
+            let chain = chains
+                .get_mut(&account_id)
+                .filter(|c| c.writer == writer)?;
+            chain.dirty = false;
+            (chain.links.clone(), chain.newest.clone())
+        };
+        let ours = self.shared.upgrade().is_none_or(|s| {
+            s.account_manager.still_holds_tokens(
+                account_id,
+                &event.new_tokens.access_token,
+                event.new_tokens.refresh_token.as_deref(),
+            )
+        });
+        Some(SavePlan {
+            writer,
+            links,
+            event,
+            ours,
         })
     }
 
-    async fn save_once(&self, event: &TokenRefreshEvent) -> Result<()> {
-        let _order = self.persist_lock.lock().await;
-        let Some(ev) = self.pending_write(event) else {
-            return Ok(());
-        };
+    /// Writes the plan's tokens over any link of its chain (`None` when nothing of ours is left
+    /// to write, or the file or account is missing).
+    async fn write_plan(&self, plan: &SavePlan) -> Result<Option<PersistedTokens>> {
+        if !plan.ours {
+            return Ok(None);
+        }
         let path = self.config_path.clone();
-        let ev_config_id = ev.config_id.clone();
-        let written_access = ev.new_tokens.access_token.clone();
-        let outcome = tokio::task::spawn_blocking(move || {
+        let links = plan.links.clone();
+        let ev = plan.event.clone();
+        tokio::task::spawn_blocking(move || {
             persist_refreshed_tokens(
                 &path,
                 Some(ev.config_id.as_str()),
                 ev.account_uuid.as_deref(),
                 &ev.name,
-                &ev.previous_access_token,
-                ev.previous_refresh_token.as_deref(),
+                &links,
                 &ev.new_tokens,
             )
         })
         .await
-        .map_err(|e| anyhow!("token save task failed: {e}"))??;
-        let Some(PersistedTokens { account: disk, conflict }) = outcome else {
-            return Ok(());
+        .map_err(|e| anyhow!("token save task failed: {e}"))?
+    }
+
+    /// Applies a round's outcome. Written: the chain restarts at the written credential (the disk
+    /// value now). Conflict: the disk holds another process's credential, which the account
+    /// adopts and the chain restarts at. Then the writer goes round again when a refresh joined
+    /// meanwhile, else its chain is dropped.
+    fn settle(&self, account_id: u64, plan: &SavePlan, outcome: Option<PersistedTokens>) -> SaveRound {
+        let on_disk = outcome.and_then(|PersistedTokens { account: disk, conflict }| {
+            info!(
+                "[{}] {} for account \"{}\"",
+                self.pool.display_title(),
+                if conflict {
+                    "Kept another writer's disk credential instead of the refreshed token"
+                } else {
+                    "Saved the refreshed token to disk"
+                },
+                plan.event.name
+            );
+            let access = disk.access_token.clone().filter(|s| !s.is_empty())?;
+            if let Some(shared) = self.shared.upgrade() {
+                // The disk value is authoritative for the long-lived config copy.
+                if let Some(tokens) = stored_oauth_tokens(&disk) {
+                    let mut cfg = shared.config.write().unwrap();
+                    if let Some(i) = find_account_index_by_identity(
+                        &cfg.accounts,
+                        Some(plan.event.config_id.as_str()),
+                        plan.event.account_uuid.as_deref(),
+                        &plan.event.name,
+                    ) {
+                        apply_oauth_tokens(&mut cfg.accounts[i], &tokens);
+                    }
+                }
+                if conflict {
+                    shared.account_manager.adopt_disk_tokens(account_id, &disk);
+                }
+            }
+            Some(credential_pair(&access, disk.refresh_token.as_deref()))
+        });
+        let mut chains = self.chains.lock().unwrap();
+        let Some(chain) = chains
+            .get_mut(&account_id)
+            .filter(|c| c.writer == plan.writer)
+        else {
+            return SaveRound::Done;
         };
-        // A conflict whose disk value already is our token: an earlier save carried it there.
-        let already_on_disk = conflict && disk.access_token.as_deref() == Some(written_access.as_str());
-        info!(
-            "[{}] {} for account \"{}\"",
-            self.pool.display_title(),
-            if already_on_disk {
-                "Refreshed token already on disk"
-            } else if conflict {
-                "Kept the newer disk credential instead of the refreshed token"
-            } else {
-                "Saved the refreshed token to disk"
-            },
-            event.name
-        );
-        let Some(shared) = self.shared.upgrade() else {
-            return Ok(());
-        };
-        // The just-written (or newer, kept) disk value is authoritative for the long-lived config copy.
-        if let Some(tokens) = stored_oauth_tokens(&disk) {
-            let mut cfg = shared.config.write().unwrap();
-            if let Some(i) = find_account_index_by_identity(
-                &cfg.accounts,
-                Some(ev_config_id.as_str()),
-                event.account_uuid.as_deref(),
-                &event.name,
-            ) {
-                apply_oauth_tokens(&mut cfg.accounts[i], &tokens);
+        if let Some(disk) = on_disk {
+            // Links before the disk value can no longer be on disk; refreshes that joined during
+            // the round (after the plan's links) stay.
+            let joined = chain.links.split_off(plan.links.len().min(chain.links.len()));
+            let from_disk = chain.links.iter().position(|l| *l == disk);
+            chain.links = match from_disk {
+                Some(i) => chain.links.split_off(i),
+                None => vec![disk],
+            };
+            for link in joined {
+                if !chain.links.contains(&link) {
+                    chain.links.push(link);
+                }
             }
         }
-        if conflict && disk.access_token.as_deref().is_some_and(|s| !s.is_empty()) {
-            shared.account_manager.adopt_disk_tokens(event.account_id, &disk);
+        if chain.dirty {
+            SaveRound::Again
+        } else {
+            chains.remove(&account_id);
+            SaveRound::Done
         }
-        Ok(())
     }
 }
 
@@ -1181,7 +1289,8 @@ pub async fn start_proxy_server(
             config_path: cfg_path.clone(),
             shared: Arc::downgrade(&shared),
             persist_lock: Arc::new(tokio::sync::Mutex::new(())),
-            latest: Arc::new(Mutex::new(HashMap::new())),
+            chains: Arc::new(Mutex::new(HashMap::new())),
+            next_writer: Arc::new(AtomicU64::new(0)),
             pending: token_saves_pending.clone(),
             shut_rx: shut_rx.clone(),
             runtime: tokio::runtime::Handle::current(),
@@ -5582,19 +5691,31 @@ mod tests {
     }
 
     fn test_persister(dir: &std::path::Path) -> (TokenPersister, watch::Sender<bool>) {
+        // No config file: each save finishes at once with nothing to write.
+        persister_for(dir.join("teamgrok.json"), std::sync::Weak::new())
+    }
+
+    fn persister_for(
+        config_path: PathBuf,
+        shared: std::sync::Weak<ServerShared>,
+    ) -> (TokenPersister, watch::Sender<bool>) {
         let (shut_tx, shut_rx) = watch::channel(false);
         let persister = TokenPersister {
             pool: PoolKind::Grok,
-            // No config file: each save finishes at once with nothing to write.
-            config_path: dir.join("teamgrok.json"),
-            shared: std::sync::Weak::new(),
+            config_path,
+            shared,
             persist_lock: Arc::new(tokio::sync::Mutex::new(())),
-            latest: Arc::new(Mutex::new(HashMap::new())),
+            chains: Arc::new(Mutex::new(HashMap::new())),
+            next_writer: Arc::new(AtomicU64::new(0)),
             pending: Arc::new(AtomicUsize::new(0)),
             shut_rx,
             runtime: tokio::runtime::Handle::current(),
         };
         (persister, shut_tx)
+    }
+
+    fn pair(n: &str) -> CredentialPair {
+        (format!("at-{n}"), Some(format!("rt-{n}")))
     }
 
     async fn wait_saves_done(p: &TokenPersister) {
@@ -5615,24 +5736,26 @@ mod tests {
         // One save: the credential is held while it runs and dropped when it ends.
         let order = p.persist_lock.clone().lock_owned().await;
         p.schedule(refresh_event(1, "1", "2"));
-        assert!(p.latest.lock().unwrap().contains_key(&1));
+        assert!(p.chains.lock().unwrap().contains_key(&1));
         drop(order);
         wait_saves_done(&p).await;
-        assert!(p.latest.lock().unwrap().is_empty(), "no secret left after the save");
+        assert!(p.chains.lock().unwrap().is_empty(), "no secret left after the save");
 
-        // Two generations: the older save ending keeps the newer one's tokens until it ends too.
+        // Two refreshes while the writer waits: the second joins the first one's writer and chain.
         let order = p.persist_lock.clone().lock_owned().await;
         p.schedule(refresh_event(1, "2", "3"));
         p.schedule(refresh_event(1, "3", "4"));
+        assert_eq!(p.pending.load(Ordering::Acquire), 1, "one writer per account");
         {
-            let latest = p.latest.lock().unwrap();
-            let entry = latest.get(&1).unwrap();
-            assert_eq!(entry.saves, 2);
-            assert_eq!(entry.event.new_tokens.access_token, "at-4");
+            let chains = p.chains.lock().unwrap();
+            let chain = chains.get(&1).unwrap();
+            assert_eq!(chain.links, vec![pair("2"), pair("3"), pair("4")]);
+            assert_eq!(chain.newest.new_tokens.access_token, "at-4");
+            assert!(chain.dirty);
         }
         drop(order);
         wait_saves_done(&p).await;
-        assert!(p.latest.lock().unwrap().is_empty());
+        assert!(p.chains.lock().unwrap().is_empty());
     }
 
     /// A server's shared state over `config` (no listener, no background tasks), for driving a
@@ -5684,74 +5807,35 @@ mod tests {
     /// of our own rotation chain whose refresh token is already spent — as "a newer disk
     /// credential": the account has to stay on at-5 and at-5 has to reach the disk.
     ///
-    /// The saves run one after another (as the save lock orders them) and the refresh is applied
-    /// between them, so the interleaving is fixed without sleeps or load. Expiries are unset, as
-    /// with same-second refreshes: `disk_is_staler` cannot tell the tokens apart.
+    /// The writer's rounds are driven step by step (plan → write → settle, as one save-locked
+    /// round runs them) and the refresh is applied between the write and the settle, so the
+    /// interleaving is fixed without sleeps or load. Expiries are unset, as with same-second
+    /// refreshes: `disk_is_staler` cannot tell the tokens apart.
     #[tokio::test]
     async fn a_refresh_between_saves_never_rolls_the_account_back_to_a_spent_chain_link() {
         let tmp = tempfile::tempdir().unwrap();
-        let cfg_path = tmp.path().join("teamgrok.json");
-        let mut cfg = TeamProxyConfig::create_default(PoolKind::Grok);
-        cfg.accounts = vec![teamproxy_core::config::AccountConfig {
-            id: "cfg-grok".to_string(),
-            name: "grok-1".to_string(),
-            account_type: "oauth".to_string(),
-            provider: Some("grok".to_string()),
-            access_token: Some("at-2".to_string()),
-            refresh_token: Some("rt-2".to_string()),
-            enabled: Some(true),
-            ..Default::default()
-        }];
-        teamproxy_core::config::save_config_atomic(&cfg_path, &cfg).unwrap();
+        let (cfg, cfg_path) = grok_disk_config(tmp.path(), "at-2", "rt-2");
         let shared = test_shared(cfg, cfg_path.clone(), tmp.path());
         let am = &shared.account_manager;
         let id = am.list_all_accounts()[0].id;
-        let event = |prev: &str, new: &str| TokenRefreshEvent {
-            config_id: "cfg-grok".to_string(),
-            name: "grok-1".to_string(),
-            ..refresh_event(id, prev, new)
-        };
-        // A refresh as the account manager makes it: the live credential moves on and the
-        // newest event is recorded for the pending saves.
-        let refresh = |p: &TokenPersister, ev: &TokenRefreshEvent| {
-            let live = teamproxy_core::config::AccountConfig {
-                access_token: Some(ev.new_tokens.access_token.clone()),
-                refresh_token: ev.new_tokens.refresh_token.clone(),
-                ..Default::default()
-            };
-            assert!(am.adopt_disk_tokens(id, &live));
-            let mut latest = p.latest.lock().unwrap();
-            let entry = latest.entry(id).or_insert_with(|| LatestRefresh {
-                event: ev.clone(),
-                saves: 0,
-            });
-            entry.event = ev.clone();
-            entry.saves += 1;
-        };
-        let (shut_tx, shut_rx) = watch::channel(false);
-        let p = TokenPersister {
-            pool: PoolKind::Grok,
-            config_path: cfg_path.clone(),
-            shared: Arc::downgrade(&shared),
-            persist_lock: Arc::new(tokio::sync::Mutex::new(())),
-            latest: Arc::new(Mutex::new(HashMap::new())),
-            pending: Arc::new(AtomicUsize::new(0)),
-            shut_rx,
-            runtime: tokio::runtime::Handle::current(),
-        };
-        let (e3, e4, e5) = (event("2", "3"), event("3", "4"), event("4", "5"));
+        let (p, _shut_tx) = persister_for(cfg_path.clone(), Arc::downgrade(&shared));
+        let refresh = |prev: &str, new: &str| live_refresh(&p, am, id, prev, new);
 
-        // at-2 → at-3 → at-4 before any save runs.
-        refresh(&p, &e3);
-        refresh(&p, &e4);
-        // save(e3): the account moved on to at-4, so at-4 is written on e3's base at-2.
-        p.save_once(&e3).await.unwrap();
-        let disk = load_config(&cfg_path).unwrap().unwrap().accounts[0].clone();
-        assert_eq!(disk.access_token.as_deref(), Some("at-4"));
-        // at-4 → at-5 lands before the next save decides what to write.
-        refresh(&p, &e5);
-        p.save_once(&e4).await.unwrap();
-        p.save_once(&e5).await.unwrap();
+        // at-2 → at-3 → at-4 before the writer's first round: one writer, one chain.
+        let writer = refresh("2", "3").expect("the first refresh starts the writer");
+        assert!(refresh("3", "4").is_none(), "a later refresh joins the running writer");
+        // Round 1 writes at-4 over the disk's at-2 (a link of the chain).
+        let plan = p.take_plan(id, writer).unwrap();
+        let outcome = p.write_plan(&plan).await.unwrap();
+        assert_eq!(disk_access(&cfg_path), "at-4");
+        // at-4 → at-5 lands before the round settles.
+        assert!(refresh("4", "5").is_none());
+        assert_eq!(p.settle(id, &plan, outcome), SaveRound::Again);
+        // Round 2: the disk's at-4 is a spent link of our own chain — overwritten, never adopted.
+        let plan = p.take_plan(id, writer).unwrap();
+        assert_eq!(plan.links, vec![pair("4"), pair("5")]);
+        let outcome = p.write_plan(&plan).await.unwrap();
+        assert_eq!(p.settle(id, &plan, outcome), SaveRound::Done);
 
         let live = am.list_all_accounts()[0].clone();
         assert_eq!(live.credential, "at-5", "the account rolled back to a spent chain link");
@@ -5759,7 +5843,81 @@ mod tests {
         let disk = load_config(&cfg_path).unwrap().unwrap().accounts[0].clone();
         assert_eq!(disk.access_token.as_deref(), Some("at-5"), "the newest token is on disk");
         assert_eq!(disk.refresh_token.as_deref(), Some("rt-5"));
-        drop(shut_tx);
+        assert!(p.chains.lock().unwrap().is_empty(), "no secret left after the writer");
+    }
+
+    /// A refresh as the account manager makes it: the live credential moves on, then the refresh
+    /// hook hands the event to the persister (returns the new writer's id, if one starts).
+    fn live_refresh(p: &TokenPersister, am: &AccountManager, id: u64, prev: &str, new: &str) -> Option<u64> {
+        let event = TokenRefreshEvent {
+            config_id: "cfg-grok".to_string(),
+            name: "grok-1".to_string(),
+            ..refresh_event(id, prev, new)
+        };
+        let live = teamproxy_core::config::AccountConfig {
+            access_token: Some(event.new_tokens.access_token.clone()),
+            refresh_token: event.new_tokens.refresh_token.clone(),
+            ..Default::default()
+        };
+        assert!(am.adopt_disk_tokens(id, &live));
+        p.enqueue(event)
+    }
+
+    fn disk_access(cfg_path: &std::path::Path) -> String {
+        load_config(cfg_path).unwrap().unwrap().accounts[0]
+            .access_token
+            .clone()
+            .unwrap_or_default()
+    }
+
+    fn grok_disk_config(dir: &std::path::Path, at: &str, rt: &str) -> (TeamProxyConfig, PathBuf) {
+        let cfg_path = dir.join("teamgrok.json");
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Grok);
+        cfg.accounts = vec![teamproxy_core::config::AccountConfig {
+            id: "cfg-grok".to_string(),
+            name: "grok-1".to_string(),
+            account_type: "oauth".to_string(),
+            provider: Some("grok".to_string()),
+            access_token: Some(at.to_string()),
+            refresh_token: Some(rt.to_string()),
+            enabled: Some(true),
+            ..Default::default()
+        }];
+        teamproxy_core::config::save_config_atomic(&cfg_path, &cfg).unwrap();
+        (cfg, cfg_path)
+    }
+
+    /// Another writer (a CLI re-login, another server) replaced the disk credential with one
+    /// outside our chain, at the same (unknown) expiry: the writer keeps it, the account adopts it
+    /// and the chain restarts there. The refresh that joined meanwhile is ours no more.
+    #[tokio::test]
+    async fn a_credential_from_another_writer_is_adopted_and_ends_our_chain() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (cfg, cfg_path) = grok_disk_config(tmp.path(), "at-1", "rt-1");
+        let shared = test_shared(cfg, cfg_path.clone(), tmp.path());
+        let am = &shared.account_manager;
+        let id = am.list_all_accounts()[0].id;
+        let (p, _shut_tx) = persister_for(cfg_path.clone(), Arc::downgrade(&shared));
+
+        let writer = live_refresh(&p, am, id, "1", "2").unwrap();
+        let plan = p.take_plan(id, writer).unwrap();
+        // The other writer lands before our write.
+        let (other, _) = grok_disk_config(tmp.path(), "at-relogin", "rt-relogin");
+        drop(other);
+        let outcome = p.write_plan(&plan).await.unwrap();
+        assert!(outcome.as_ref().is_some_and(|o| o.conflict));
+        assert!(live_refresh(&p, am, id, "2", "3").is_none());
+        assert_eq!(p.settle(id, &plan, outcome), SaveRound::Again);
+        assert_eq!(am.list_all_accounts()[0].credential, "at-relogin", "adopted");
+        // The joined refresh (at-3) is no longer what the account holds: nothing to write.
+        let plan = p.take_plan(id, writer).unwrap();
+        assert!(!plan.ours);
+        let outcome = p.write_plan(&plan).await.unwrap();
+        assert!(outcome.is_none());
+        assert_eq!(p.settle(id, &plan, outcome), SaveRound::Done);
+        assert_eq!(disk_access(&cfg_path), "at-relogin", "the other writer's credential is kept");
+        assert_eq!(am.list_all_accounts()[0].refresh_token.as_deref(), Some("rt-relogin"));
+        assert!(p.chains.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -5779,13 +5937,13 @@ mod tests {
         p.schedule(refresh_event(id + 1, "1", "2"));
         assert!(am.remove_account_by_index(0));
         {
-            let latest = p.latest.lock().unwrap();
-            assert!(!latest.contains_key(&id), "the removed account's credential is dropped");
-            assert!(latest.contains_key(&(id + 1)), "other accounts keep theirs");
+            let chains = p.chains.lock().unwrap();
+            assert!(!chains.contains_key(&id), "the removed account's credential is dropped");
+            assert!(chains.contains_key(&(id + 1)), "other accounts keep theirs");
         }
         drop(order);
         wait_saves_done(&p).await;
-        assert!(p.latest.lock().unwrap().is_empty());
+        assert!(p.chains.lock().unwrap().is_empty());
     }
 
     // ── TeamAgy dead-end causes, short-lived refusals and stale credentials (v2.0.21) ──
