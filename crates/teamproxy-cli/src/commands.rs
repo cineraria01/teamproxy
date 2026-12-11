@@ -995,7 +995,7 @@ async fn start_daemon_server_from(
         config_path,
         port,
         &launch,
-        LifecycleTimeouts::default(),
+        LifecycleTimeouts::for_config(cfg),
     )
     .await?;
     let pid = probe_local_server(config_path, report.port).await.verified_pid();
@@ -1148,7 +1148,7 @@ async fn restart_server(
         config_path,
         port,
         launch,
-        LifecycleTimeouts::default(),
+        LifecycleTimeouts::for_config(&cfg),
     )
     .await?;
     let pid = probe_local_server(config_path, report.port).await.verified_pid();

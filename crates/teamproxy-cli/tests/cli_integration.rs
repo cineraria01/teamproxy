@@ -16,7 +16,9 @@ use teamproxy_core::config::{
     save_config_atomic, write_server_state, AccountConfig, PoolKind, RemoteClientConfig,
     ServerStateFile, TeamProxyConfig,
 };
-use teamproxy_testkit::{closed_port, daemon_port, wait_child, wait_child_or_kill, ReservedPort, HANG_GUARD};
+use teamproxy_testkit::{
+    closed_port, daemon_port, wait_child, wait_child_or_kill, ReservedPort, HANG_GUARD, NEVER_HAPPENS,
+};
 
 fn bin_path() -> &'static str {
     env!("CARGO_BIN_EXE_teamproxy")
@@ -1221,6 +1223,40 @@ fn statusline_mcp_answers_even_inside_teamclaude_hud() {
     assert_eq!(reply["result"]["protocolVersion"], "2025-06-18");
 }
 
+/// A `pool` config a daemon test starts, stops and restarts through the CLI: it runs with no
+/// accounts, never reaches a real upstream, and the CLI's start/restart waits are the one
+/// [`HANG_GUARD`] (`lifecycleWaitMs`) — a success never bets on the product's 15 s / 6 s default
+/// holding on a loaded machine.
+fn lifecycle_config(pool: PoolKind) -> TeamProxyConfig {
+    let mut cfg = TeamProxyConfig::create_default(pool);
+    cfg.proxy.allow_no_accounts = Some(true);
+    cfg.upstream = Some(format!("http://127.0.0.1:{}", closed_port()));
+    cfg.lifecycle_wait_ms = Some(HANG_GUARD.as_millis() as u64);
+    cfg
+}
+
+/// The CLI's start wait is the config's `lifecycleWaitMs`, not the product default — which is
+/// what lets [`lifecycle_config`] put every daemon test here under [`HANG_GUARD`]. The child can
+/// never be ready (its `.server.json` path is a directory, so it serves but never records
+/// itself): the CLI gives up after exactly the configured wait and kills it.
+#[test]
+fn cli_lifecycle_waits_follow_the_config_wait_limit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("teamclaude.json");
+    let mut cfg = lifecycle_config(PoolKind::Anthropic);
+    cfg.proxy.port = closed_port();
+    cfg.lifecycle_wait_ms = Some(NEVER_HAPPENS.as_millis() as u64);
+    save_config_atomic(&cfg_path, &cfg).unwrap();
+    std::fs::create_dir(teamproxy_core::config::get_server_state_path(&cfg_path)).unwrap();
+    let cfg_s = cfg_path.to_str().unwrap();
+
+    let out = run_lifecycle(tmp.path(), &cfg_path, &["server", "--daemon", "--port", "0", "--config", cfg_s]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "a child that never records itself is never ready: {err}");
+    let waited = format!("{}초 안에 응답하지 않았습니다", NEVER_HAPPENS.as_secs_f32());
+    assert!(err.contains(&waited), "the configured wait, not the product default: {err}");
+}
+
 /// [`run_in`] with [`wait_child`]: a hung lifecycle call fails the test instead of hanging it.
 fn run_lifecycle(home: &std::path::Path, cfg_path: &std::path::Path, args: &[&str]) -> std::process::Output {
     wait_child(spawn_cli(home, cfg_path, args))
@@ -1270,11 +1306,8 @@ impl Drop for ServerGuard {
 fn daemon_server_honours_port_override_and_reports_early_exit() {
     let tmp = tempfile::tempdir().unwrap();
     let cfg_path = tmp.path().join("teamclaude.json");
-    let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+    let mut cfg = lifecycle_config(PoolKind::Anthropic);
     cfg.proxy.port = closed_port();
-    cfg.proxy.allow_no_accounts = Some(true);
-    // Never reach a real upstream.
-    cfg.upstream = Some(format!("http://127.0.0.1:{}", closed_port()));
     save_config_atomic(&cfg_path, &cfg).unwrap();
     let cfg_s = cfg_path.to_str().unwrap();
     let _guard = ServerGuard::new(tmp.path(), &cfg_path);
@@ -1356,10 +1389,8 @@ fn daemon_server_honours_port_override_and_reports_early_exit() {
 /// upstream, optionally in remote-client (relay) mode pointing at `remote`.
 fn local_server_config(dir: &std::path::Path, remote: Option<&str>, port: u16) -> std::path::PathBuf {
     let cfg_path = dir.join("teamclaude.json");
-    let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+    let mut cfg = lifecycle_config(PoolKind::Anthropic);
     cfg.proxy.port = port;
-    cfg.proxy.allow_no_accounts = Some(true);
-    cfg.upstream = Some(format!("http://127.0.0.1:{}", closed_port()));
     cfg.client = remote.map(|url| RemoteClientConfig {
         url: url.to_string(),
         token: "remote-token-abc".to_string(),
@@ -2166,10 +2197,8 @@ fn run_in_local_mode_turns_a_missing_pool_cli_at_hand_over_into_the_install_hint
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path();
     let cfg_path = home.join("teamcodex.json");
-    let mut cfg = TeamProxyConfig::create_default(PoolKind::Codex);
+    let mut cfg = lifecycle_config(PoolKind::Codex);
     cfg.proxy.port = closed_port();
-    cfg.proxy.allow_no_accounts = Some(true);
-    cfg.upstream = Some(format!("http://127.0.0.1:{}", closed_port()));
     save_config_atomic(&cfg_path, &cfg).unwrap();
     let _guard = ServerGuard::new(home, &cfg_path);
     // The local daemon is up on a port the OS picked (`--port 0`); `run` uses it as it is.
