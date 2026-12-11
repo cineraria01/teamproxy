@@ -78,7 +78,8 @@ mod marker_tests {
 pub const AUTO_UPDATE_DEFAULT: bool = true;
 /// The one field of the preferences file this module changes.
 pub const AUTO_UPDATE_KEY: &str = "autoUpdate";
-const PREFS_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long a preferences writer waits for another writer's lock.
+pub const PREFS_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// `TEAMPROXY_DISABLE_AUTO_UPDATE` is set to anything but empty / `0` / `false` / `no` / `off`.
 pub fn auto_update_disabled_by_env() -> bool {
@@ -111,7 +112,16 @@ pub fn modify_prefs_at<T>(
     path: &Path,
     change: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> Result<T>,
 ) -> Result<T> {
-    let _lock = crate::config::acquire_config_lock(path, PREFS_LOCK_TIMEOUT)?;
+    modify_prefs_within(path, PREFS_LOCK_TIMEOUT, change)
+}
+
+/// [`modify_prefs_at`] waiting at most `lock_timeout` for another writer's lock.
+pub fn modify_prefs_within<T>(
+    path: &Path,
+    lock_timeout: std::time::Duration,
+    change: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> Result<T>,
+) -> Result<T> {
+    let _lock = crate::config::acquire_config_lock(path, lock_timeout)?;
     let mut prefs = read_prefs_at(path);
     let out = change(&mut prefs)?;
     let text = serde_json::to_string_pretty(&serde_json::Value::Object(prefs))?;

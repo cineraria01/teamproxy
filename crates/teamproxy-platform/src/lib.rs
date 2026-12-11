@@ -3689,20 +3689,16 @@ mod tests {
 
     #[test]
     fn single_instance_blocks_second_and_notifies_primary() {
-        use std::sync::{
-            atomic::{AtomicUsize, Ordering},
-            Arc,
-        };
+        use std::sync::Arc;
         let dir = unique_test_dir("notify");
         let primary = match acquire_single_instance_in(&dir, "tp-test-gui", true).unwrap() {
             SingleInstanceAcquisition::Primary(g) => g,
             SingleInstanceAcquisition::Secondary { .. } => panic!("expected primary"),
         };
 
-        let hits = Arc::new(AtomicUsize::new(0));
-        let hits_cb = Arc::clone(&hits);
+        let (hit_tx, hits) = std::sync::mpsc::channel::<()>();
         primary.set_activation_handler(Arc::new(move || {
-            hits_cb.fetch_add(1, Ordering::SeqCst);
+            let _ = hit_tx.send(());
         }));
 
         // Secondary launch with notify_existing=true must fail to become primary and notify primary.
@@ -3711,22 +3707,16 @@ mod tests {
             SingleInstanceAcquisition::Secondary { notified } => assert!(notified),
         }
 
-        // Wait briefly for the listener thread to dispatch callback.
-        for _ in 0..40 {
-            if hits.load(Ordering::SeqCst) >= 1 {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(25));
-        }
-        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        // The listener thread dispatches the callback.
+        hits.recv_timeout(teamproxy_testkit::HANG_GUARD).expect("the primary was activated");
 
         // Secondary launch with notify_existing=false (--minimized) must NOT trigger activation.
         match acquire_single_instance_in(&dir, "tp-test-gui", false).unwrap() {
             SingleInstanceAcquisition::Primary(_) => panic!("minimized duplicate must be blocked"),
             SingleInstanceAcquisition::Secondary { notified } => assert!(!notified),
         }
-        std::thread::sleep(std::time::Duration::from_millis(80));
-        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        // No second activation can come (neither a repeat nor the minimized launch).
+        assert!(hits.recv_timeout(teamproxy_testkit::NEVER_HAPPENS).is_err(), "activated more than once");
 
         // Dropping primary releases kernel lock so a fresh launch becomes primary again.
         drop(primary);
@@ -3756,17 +3746,29 @@ mod tests {
             SingleInstanceAcquisition::Secondary { notified } => assert!(notified),
             SingleInstanceAcquisition::Primary(_) => panic!("duplicate must be blocked"),
         }
-        std::thread::sleep(std::time::Duration::from_millis(80));
 
-        let hits = Arc::new(AtomicUsize::new(0));
-        let hits_cb = Arc::clone(&hits);
+        // Delivered exactly once, whether the listener got to it before the handler (replayed on
+        // registration) or after (dispatched live).
+        let (hit_tx, hits) = std::sync::mpsc::channel::<()>();
         primary.set_activation_handler(Arc::new(move || {
-            hits_cb.fetch_add(1, Ordering::SeqCst);
+            let _ = hit_tx.send(());
         }));
-        assert_eq!(hits.load(Ordering::SeqCst), 1);
-
+        hits.recv_timeout(teamproxy_testkit::HANG_GUARD).expect("the early activation was delivered");
+        assert!(hits.recv_timeout(teamproxy_testkit::NEVER_HAPPENS).is_err(), "delivered twice");
         drop(primary);
         let _ = std::fs::remove_dir_all(&dir);
+
+        // The replay itself: an activation the slot got before any handler runs inside
+        // `set_handler`, once.
+        let slot = ActivationSlot::new();
+        slot.trigger();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_cb = Arc::clone(&calls);
+        slot.set_handler(Arc::new(move || {
+            calls_cb.fetch_add(1, Ordering::SeqCst);
+        }));
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "replayed on registration");
+        slot.set_handler(Arc::new(|| panic!("a delivered activation replayed again")));
     }
 
     #[test]

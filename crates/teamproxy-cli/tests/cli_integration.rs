@@ -8,15 +8,15 @@ use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 use teamproxy_cli::commands::resolve_multicall;
 use teamproxy_cli::statusline::{codex_model_line, fit_pool, handle_mcp_line, render_pool_table};
 use teamproxy_core::config::{
     save_config_atomic, write_server_state, AccountConfig, PoolKind, RemoteClientConfig,
     ServerStateFile, TeamProxyConfig,
 };
+use teamproxy_testkit::{closed_port, daemon_port, wait_child, wait_child_or_kill, HANG_GUARD};
 
 fn bin_path() -> &'static str {
     env!("CARGO_BIN_EXE_teamproxy")
@@ -46,19 +46,19 @@ impl MockServer {
         F: Fn(&str, &str) -> (u16, Value) + Send + Sync + 'static,
     {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let (seen2, stop2) = (seen.clone(), stop.clone());
         let route = Arc::new(route);
         let handle = std::thread::spawn(move || {
-            while !stop2.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        let _ = serve_one(stream, &*route, &seen2);
-                    }
-                    Err(_) => std::thread::sleep(Duration::from_millis(10)),
+            for stream in listener.incoming() {
+                // `Drop` sets `stop`, then connects once to wake this blocking accept.
+                if stop2.load(Ordering::SeqCst) {
+                    break;
+                }
+                if let Ok(stream) = stream {
+                    let _ = serve_one(stream, &*route, &seen2);
                 }
             }
         });
@@ -76,7 +76,8 @@ impl MockServer {
 
 impl Drop for MockServer {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(("127.0.0.1", self.port));
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -88,8 +89,7 @@ fn serve_one(
     route: &(dyn Fn(&str, &str) -> (u16, Value) + Send + Sync),
     seen: &Mutex<Vec<SeenRequest>>,
 ) -> std::io::Result<()> {
-    stream.set_nonblocking(false)?;
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_read_timeout(Some(HANG_GUARD))?;
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut request_line = String::new();
     reader.read_line(&mut request_line)?;
@@ -132,83 +132,6 @@ fn serve_one(
     out.flush()
 }
 
-/// Wait for `child` at most `limit`; past it the child (exact pid) is killed and the test fails
-/// instead of hanging.
-fn wait_with_deadline(child: std::process::Child, limit: Duration) -> std::process::Output {
-    wait_or_kill(child, limit).unwrap_or_else(|| panic!("child did not exit within {limit:?}"))
-}
-
-/// [`wait_with_deadline`] without the panic (for `Drop` cleanup): `None` when the child had to
-/// be killed.
-fn wait_or_kill(mut child: std::process::Child, limit: Duration) -> Option<std::process::Output> {
-    let start = std::time::Instant::now();
-    loop {
-        if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
-            return child.wait_with_output().ok();
-        }
-        if start.elapsed() > limit {
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-/// A TCP port nothing listens on for the whole test run. A socket bound to it that never listens
-/// (connections are refused) stays open until the process exits, so neither another test's
-/// `bind(127.0.0.1:0)` nor any other program can take the port meanwhile. Never hand it to a
-/// server that must bind it — that is [`free_port`].
-fn closed_port() -> u16 {
-    static HELD: Mutex<Vec<socket2::Socket>> = Mutex::new(Vec::new());
-    let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
-    socket.bind(&std::net::SocketAddr::from(([127, 0, 0, 1], 0)).into()).unwrap();
-    let port = socket.local_addr().unwrap().as_socket().unwrap().port();
-    HELD.lock().unwrap_or_else(|e| e.into_inner()).push(socket);
-    port
-}
-
-/// The low end of the OS ephemeral port range `bind(…:0)` draws from (Linux reads it from
-/// `/proc`; elsewhere the IANA dynamic range macOS and Windows use).
-fn ephemeral_port_low() -> u32 {
-    std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
-        .ok()
-        .and_then(|s| s.split_whitespace().next()?.parse().ok())
-        .unwrap_or(49_152)
-}
-
-/// A free port a spawned server binds itself. It lies below the ephemeral range, which
-/// `bind(…:0)` — every in-process test server — never hands out, so no parallel test can take it
-/// before the server binds; each call gives a different port, never one in use on either loopback.
-fn free_port() -> u16 {
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    let low = ephemeral_port_low();
-    let floor = low / 3;
-    let span = low - floor;
-    let base = std::process::id().wrapping_mul(7919);
-    for _ in 0..span {
-        let port = (floor + base.wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed)) % span) as u16;
-        let v4_free = TcpListener::bind(("127.0.0.1", port)).is_ok();
-        let v6_taken = matches!(TcpListener::bind(("::1", port)), Err(e) if e.kind() == std::io::ErrorKind::AddrInUse);
-        if v4_free && !v6_taken {
-            return port;
-        }
-    }
-    panic!("no free port below the ephemeral range (starts at {low})");
-}
-
-#[test]
-fn a_free_port_is_below_the_ephemeral_range_distinct_and_bindable() {
-    let low = ephemeral_port_low();
-    let a = free_port();
-    let b = free_port();
-    assert_ne!(a, b);
-    for port in [a, b] {
-        assert!(u32::from(port) < low, "free port {port} is inside the ephemeral range (starts at {low})");
-        TcpListener::bind(("127.0.0.1", port)).unwrap();
-    }
-}
-
 /// The remote `/teamproxy/status` schema (as built by `teamproxy_server::remote::build_teamproxy_status`).
 fn remote_status_body() -> Value {
     json!({
@@ -246,18 +169,6 @@ fn remote_client_env(url: &str) -> (tempfile::TempDir, std::path::PathBuf) {
     });
     save_config_atomic(&cfg_path, &cfg).unwrap();
     (tmp, cfg_path)
-}
-
-/// Deterministic repro of the merger flake (`rename` reported `restart_required`): another
-/// test's server or any other program takes the port `closed_port()` gave out. That program is
-/// played here by binding the very port; it must be refused, and nothing may answer on it.
-#[test]
-fn a_closed_port_can_never_be_taken_by_another_listener() {
-    for _ in 0..8 {
-        let port = closed_port();
-        assert!(TcpListener::bind(("127.0.0.1", port)).is_err(), "closed port {port} was taken by another listener");
-        assert!(TcpStream::connect(("127.0.0.1", port)).is_err(), "something answered on closed port {port}");
-    }
 }
 
 fn run_in(home: &std::path::Path, cfg_path: &std::path::Path, args: &[&str]) -> std::process::Output {
@@ -556,7 +467,7 @@ fn doctor_runs_read_only_without_a_server_and_reports_json() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let out = wait_with_deadline(child, Duration::from_secs(60));
+    let out = wait_child(child);
     // Errors found → exit 1, but the report is complete JSON.
     assert_eq!(out.status.code(), Some(1), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     let j: Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -1302,7 +1213,7 @@ fn statusline_mcp_answers_even_inside_teamclaude_hud() {
         let mut stdin = child.stdin.take().unwrap();
         writeln!(stdin, r#"{{"jsonrpc":"2.0","id":1,"method":"initialize"}}"#).unwrap();
     } // stdin closed → server loop ends
-    let out = wait_with_deadline(child, Duration::from_secs(20));
+    let out = wait_child(child);
     let text = String::from_utf8_lossy(&out.stdout);
     let first = text.lines().next().unwrap_or("");
     let reply: Value = serde_json::from_str(first).unwrap_or(Value::Null);
@@ -1310,14 +1221,9 @@ fn statusline_mcp_answers_even_inside_teamclaude_hud() {
     assert_eq!(reply["result"]["protocolVersion"], "2025-06-18");
 }
 
-/// Deadline for a CLI call that starts or restarts a background server: past the lifecycle's own
-/// ready wait (15 s) with room for a loaded machine, after which the CLI (exact pid) is killed.
-const LIFECYCLE_CALL_LIMIT: Duration = Duration::from_secs(45);
-
-/// [`run_in`] with [`wait_with_deadline`]: a hung lifecycle call fails the test instead of
-/// hanging it.
+/// [`run_in`] with [`wait_child`]: a hung lifecycle call fails the test instead of hanging it.
 fn run_lifecycle(home: &std::path::Path, cfg_path: &std::path::Path, args: &[&str]) -> std::process::Output {
-    wait_with_deadline(spawn_cli(home, cfg_path, args), LIFECYCLE_CALL_LIMIT)
+    wait_child(spawn_cli(home, cfg_path, args))
 }
 
 /// The CLI under the same environment as [`run_in`], spawned with piped output.
@@ -1356,7 +1262,7 @@ impl Drop for ServerGuard {
     fn drop(&mut self) {
         let cfg = self.cfg_path.to_string_lossy().to_string();
         let stop = spawn_cli(&self.home, &self.cfg_path, &["stop", "--json", "--config", &cfg]);
-        let _ = wait_or_kill(stop, LIFECYCLE_CALL_LIMIT);
+        let _ = wait_child_or_kill(stop);
     }
 }
 
@@ -1374,7 +1280,7 @@ fn daemon_server_honours_port_override_and_reports_early_exit() {
     let _guard = ServerGuard::new(tmp.path(), &cfg_path);
 
     // 1. `--port` reaches the daemon child: it binds the override, not the config port.
-    let want = free_port();
+    let want = daemon_port();
     let want_s = want.to_string();
     let out = run_lifecycle(tmp.path(), &cfg_path, &["server", "--daemon", "--port", &want_s, "--config", cfg_s]);
     let started = out.status.success();
@@ -1391,9 +1297,9 @@ fn daemon_server_honours_port_override_and_reports_early_exit() {
 
     // 2. A port another program holds (no `.server.json`, no teamproxy status answer) is never
     //    reported as "already running" nor fought over: refused at once, not a 6-second timeout.
+    //    The listener plays that program and stays held until the CLI is done.
     let busy = TcpListener::bind("127.0.0.1:0").unwrap();
     let busy_port = busy.local_addr().unwrap().port().to_string();
-    let t0 = std::time::Instant::now();
     let out = run_lifecycle(tmp.path(), &cfg_path, &["server", "--daemon", "--port", &busy_port, "--config", cfg_s]);
     drop(busy);
     if out.status.success() {
@@ -1402,8 +1308,9 @@ fn daemon_server_honours_port_override_and_reports_early_exit() {
     }
     assert!(!out.status.success(), "daemon must not start on a busy port");
     let err = String::from_utf8_lossy(&out.stderr);
+    // This message is the early `UnownedPortHeld` refusal, returned before any stop/ready wait
+    // (a wait that ran out would report `StillRunning` / `NotReady` instead).
     assert!(err.contains(&format!("포트 {busy_port}")) && err.contains("상태 파일"), "stderr: {err}");
-    assert!(t0.elapsed() < Duration::from_secs(6), "took {:?}", t0.elapsed());
 
     // 3. A second `server --daemon` while one runs reports it instead of starting another;
     //    `restart --json` goes through the shared plan (a daemon for a foreign config).
@@ -1412,9 +1319,7 @@ fn daemon_server_honours_port_override_and_reports_early_exit() {
     // 4. `--port` naming another port while this config's server runs: refused at once, never
     //    "already running" on the old port nor a second server for the same config.
     let other = closed_port().to_string();
-    let t1 = std::time::Instant::now();
     let elsewhere = run_lifecycle(tmp.path(), &cfg_path, &["server", "--daemon", "--port", &other, "--config", cfg_s]);
-    let elsewhere_took = t1.elapsed();
     let restart = run_lifecycle(tmp.path(), &cfg_path, &["restart", "--json", "--port", &want_s, "--config", cfg_s]);
     let after_restart = teamproxy_core::config::read_server_state(&cfg_path);
     let stop = run_lifecycle(tmp.path(), &cfg_path, &["stop", "--json", "--config", cfg_s]);
@@ -1423,8 +1328,8 @@ fn daemon_server_honours_port_override_and_reports_early_exit() {
     assert!(String::from_utf8_lossy(&again.stdout).contains("이미 실행 중"), "{}", String::from_utf8_lossy(&again.stdout));
     assert!(!elsewhere.status.success(), "stdout: {}", String::from_utf8_lossy(&elsewhere.stdout));
     let err = String::from_utf8_lossy(&elsewhere.stderr);
+    // The early `AlreadyRunningElsewhere` refusal (both ports named), before any wait.
     assert!(err.contains(&format!("포트 {want}")) && err.contains(&format!("포트 {other}")), "stderr: {err}");
-    assert!(elsewhere_took < Duration::from_secs(6), "took {elsewhere_took:?}");
     assert!(restart.status.success(), "stderr: {}", String::from_utf8_lossy(&restart.stderr));
     let rj: Value = serde_json::from_slice(&restart.stdout).unwrap();
     assert_eq!(rj["plan"], "daemon", "{rj}");
@@ -1446,7 +1351,7 @@ fn daemon_server_honours_port_override_and_reports_early_exit() {
 fn local_server_config(dir: &std::path::Path, remote: Option<&str>) -> std::path::PathBuf {
     let cfg_path = dir.join("teamclaude.json");
     let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
-    cfg.proxy.port = free_port();
+    cfg.proxy.port = daemon_port();
     cfg.proxy.allow_no_accounts = Some(true);
     cfg.upstream = Some(format!("http://127.0.0.1:{}", closed_port()));
     cfg.client = remote.map(|url| RemoteClientConfig {
@@ -1665,7 +1570,7 @@ fn isolated_cli_command_with_bin(
 }
 
 fn run_isolated(cmd: &mut Command) -> std::process::Output {
-    wait_with_deadline(cmd.spawn().unwrap(), Duration::from_secs(60))
+    wait_child(cmd.spawn().unwrap())
 }
 
 /// A fake CLI that prints `version` for `--version` (a POSIX script, so only where `/bin/sh`
@@ -2195,7 +2100,7 @@ fn run_with_fake_claude(
         .spawn()
         .unwrap();
     let pid = child.id();
-    (pid, wait_with_deadline(child, LIFECYCLE_CALL_LIMIT))
+    (pid, wait_child(child))
 }
 
 fn read_handover(dir: &std::path::Path) -> (u32, Vec<String>) {
@@ -2249,7 +2154,7 @@ fn run_in_local_mode_turns_a_missing_pool_cli_at_hand_over_into_the_install_hint
     let home = tmp.path();
     let cfg_path = home.join("teamcodex.json");
     let mut cfg = TeamProxyConfig::create_default(PoolKind::Codex);
-    cfg.proxy.port = free_port();
+    cfg.proxy.port = daemon_port();
     cfg.proxy.allow_no_accounts = Some(true);
     cfg.upstream = Some(format!("http://127.0.0.1:{}", closed_port()));
     save_config_atomic(&cfg_path, &cfg).unwrap();
@@ -2261,7 +2166,7 @@ fn run_in_local_mode_turns_a_missing_pool_cli_at_hand_over_into_the_install_hint
         .stdin(Stdio::null())
         .spawn()
         .unwrap();
-    let out = wait_with_deadline(child, LIFECYCLE_CALL_LIMIT);
+    let out = wait_child(child);
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
         teamproxy_core::config::read_server_state(&cfg_path).is_some(),

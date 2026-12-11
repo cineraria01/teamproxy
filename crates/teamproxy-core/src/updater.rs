@@ -1468,6 +1468,7 @@ mod tests {
     use super::*;
     use std::io::Write as _;
     use std::sync::Mutex;
+    use teamproxy_testkit::{closed_port, wait_until, HANG_GUARD};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     /// Fixed test keypairs (never the release key).
@@ -2362,12 +2363,9 @@ mod tests {
     #[tokio::test]
     async fn request_failure_strips_signed_download_url_query_params() {
         // Connect to a closed loopback port with a signed-style query string.
-        let port = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap().port()
-        };
+        let port = closed_port();
         let url = format!("http://127.0.0.1:{port}/asset.zip?X-Amz-Signature=TOPSECRET999&X-Amz-Credential=LEAKME");
-        let client = release_client(true, Some(Duration::from_secs(5))).unwrap();
+        let client = release_client(true, Some(HANG_GUARD)).unwrap();
         let err = download_small(
             &client,
             &url,
@@ -2458,20 +2456,23 @@ mod tests {
         assert_eq!(err.kind, UpdateFailureKind::Security, "{err}");
 
         // Stalled server: cancel flag interrupts promptly, and whole timeout aborts when not cancelled.
+        // Holds every connection and never answers.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(AtomicBool::new(false));
+        let seen = accepted.clone();
         let stall_task = tokio::spawn(async move {
             let mut held = Vec::new();
             while let Ok((sock, _)) = listener.accept().await {
                 held.push(sock);
-                tokio::time::sleep(Duration::from_secs(30)).await;
+                seen.store(true, Ordering::SeqCst);
             }
         });
         let stall_url = format!("http://127.0.0.1:{port}/stall");
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_trigger = cancel.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(60)).await;
+            wait_until("the download to reach the stalled server", || accepted.load(Ordering::SeqCst)).await;
             cancel_trigger.store(true, Ordering::SeqCst);
         });
         let err = download_small(
@@ -2482,7 +2483,7 @@ mod tests {
                 allow_loopback: true,
                 what: CHECKSUMS_NAME,
                 missing_is_security: false,
-                timeout: Duration::from_secs(5),
+                timeout: HANG_GUARD,
             },
             &cancel,
         )
@@ -2531,10 +2532,7 @@ mod tests {
         assert_eq!(server.hits().len(), 1, "a 5xx is not a rate limit: no fallback");
 
         // Nothing listening: a network failure.
-        let port = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap().port()
-        };
+        let port = closed_port();
         let err = fetch_latest_release_with(&test_config(&format!("http://127.0.0.1:{port}"))).await.unwrap_err();
         assert_eq!(err.kind, UpdateFailureKind::Network, "{err}");
     }

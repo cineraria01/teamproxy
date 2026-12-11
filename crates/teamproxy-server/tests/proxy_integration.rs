@@ -32,6 +32,7 @@ use teamproxy_core::providers::cursor::{connect_error_frame, peek_connect_frame,
 use teamproxy_core::tls::build_http_client;
 use teamproxy_server::remote::start_remote_relay;
 use teamproxy_server::start_proxy_server;
+use teamproxy_testkit::{closed_port, raw_http, wait_until, wait_until_async, within, HANG_GUARD};
 use tokio::net::{TcpListener, TcpStream};
 
 #[derive(Clone)]
@@ -174,7 +175,7 @@ fn control_client(cfg: &TeamProxyConfig) -> reqwest::Client {
     reqwest::Client::builder()
         .use_preconfigured_tls(teamproxy_core::tls::build_rustls_client_config(&[b"http/1.1"]))
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(10))
+        .timeout(HANG_GUARD)
         .default_headers(headers)
         .build()
         .unwrap()
@@ -264,7 +265,7 @@ async fn exhaustion_429_fails_over_and_post_5xx_never_replays() {
     let mut cfg = two_account_anthropic_config(up_port);
     isolate_shared_byok(&mut cfg, &tmp_dir);
     let proxy = start_proxy_server(cfg, None, false).await.unwrap();
-    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+    let client = build_http_client(Some(HANG_GUARD), false).unwrap();
 
     // 1. 429 exhaustion on acct-1 fails over cleanly to acct-2 -> 200!
     let resp = client
@@ -345,7 +346,7 @@ async fn midstream_korean_sse_truncation_injects_synthetic_overloaded_error() {
     let mut cfg = two_account_anthropic_config(up_port);
     isolate_shared_byok(&mut cfg, &tmp_dir);
     let proxy = start_proxy_server(cfg, None, false).await.unwrap();
-    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+    let client = build_http_client(Some(HANG_GUARD), false).unwrap();
 
     let resp = client
         .post(format!("{}/v1/messages", proxy.base_url()))
@@ -394,7 +395,7 @@ async fn byok_auto_key_control_api_isolation_and_direct_claude_byte_identity() {
     let proxy = start_proxy_server(cfg, Some(cfg_path.clone()), false)
         .await
         .unwrap();
-    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+    let client = build_http_client(Some(HANG_GUARD), false).unwrap();
 
     // The local control surface refuses a caller without the configured proxy key.
     let keyless = client
@@ -577,7 +578,7 @@ async fn remote_tailscale_auth_stripping_byok_off_and_local_relay() {
         extra: Default::default(),
     });
     let proxy = start_proxy_server(cfg, None, false).await.unwrap();
-    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+    let client = build_http_client(Some(HANG_GUARD), false).unwrap();
 
     // Disallowed Tailscale login -> 403
     let r_403 = client
@@ -849,7 +850,7 @@ async fn gateway_pool_presets_url_join_openrouter_quota_and_429_failover() {
 
     let ctl = control_client(&cfg);
     let proxy = start_proxy_server(cfg, None, false).await.unwrap();
-    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+    let client = build_http_client(Some(HANG_GUARD), false).unwrap();
 
     // 1. POST /v1/chat/completions hits or-1 (429) -> immediately fails over to og-2 (200).
     let resp = client
@@ -939,7 +940,7 @@ async fn non_anthropic_byok_preserves_body_bytes_without_claude_marker() {
     let proxy = start_proxy_server(gw_cfg, Some(cfg_path), false)
         .await
         .unwrap();
-    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+    let client = build_http_client(Some(HANG_GUARD), false).unwrap();
 
     // 1. Enable BYOK -> auto-generates 69-char CSPRNG fixed key.
     let enable_json: Value = ctl
@@ -1114,7 +1115,7 @@ async fn pool_status_aliases_and_remote_byok_all_paths_and_relay_status_interop(
         extra: Default::default(),
     });
     let proxy = start_proxy_server(cfg, None, false).await.unwrap();
-    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+    let client = build_http_client(Some(HANG_GUARD), false).unwrap();
 
     // 1. All pool-specific local control status aliases resolve locally without hitting upstream.
     for path in [
@@ -1234,7 +1235,7 @@ async fn agy_injects_antigravity_user_agent_for_third_party_clients() {
     }];
 
     let proxy = start_proxy_server(cfg, None, false).await.unwrap();
-    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+    let client = build_http_client(Some(HANG_GUARD), false).unwrap();
 
     // Third-party client (like Suya AI Studio) sends a non-antigravity User-Agent.
     let resp = client
@@ -1366,7 +1367,7 @@ async fn agy_metadata_prefers_usable_gemini_account_and_preserves_dropped_models
         None,
     );
 
-    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+    let client = build_http_client(Some(HANG_GUARD), false).unwrap();
 
     // 1. First fetchAvailableModels must route to agy-healthy (Bearer agy-tok-2), NOT exhausted acct1.
     let r1 = client
@@ -1458,7 +1459,7 @@ async fn all_six_pools_unified_byok_single_account_master_key_and_basic_auth() {
     let basic_auth = basic_auth_header("byok-user", "byok-pass-2026");
     let shared_path_str = shared_path.to_string_lossy().to_string();
 
-    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+    let client = build_http_client(Some(HANG_GUARD), false).unwrap();
 
     // 1. Claude (Anthropic) — 1 account, marker injection + Origin strip + master key & Basic Auth
     {
@@ -1877,7 +1878,7 @@ async fn shared_byok_control_api_and_cross_pool_zero_restart_hot_reload() {
     let ctl_b = control_client(&cfg_b);
     let proxy_a = start_proxy_server(cfg_a, None, false).await.unwrap();
     let proxy_b = start_proxy_server(cfg_b, None, false).await.unwrap();
-    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+    let client = build_http_client(Some(HANG_GUARD), false).unwrap();
 
     // 1. Both pools expose identical initial shared master key via `/teamproxy/byok/shared/status`.
     // Without the proxy key the shared master key is not readable locally either.
@@ -2230,7 +2231,7 @@ async fn agy_near_limit_capacity_429_cools_down_fails_over_and_measures_proto3_z
         None,
     );
 
-    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+    let client = build_http_client(Some(HANG_GUARD), false).unwrap();
     let resp = client
         .post(format!("{}/v1internal:generateContent", proxy.base_url()))
         .header("content-type", "application/json")
@@ -2263,31 +2264,25 @@ async fn agy_near_limit_capacity_429_cools_down_fails_over_and_measures_proto3_z
 
     // The post-429 `retrieveUserQuotaSummary` (proto3 omitted remainingFraction with a future
     // reset = 0% left, B-3) measures the real exhaustion: the 5h window reads 100% until reset.
-    let mut confirmed = false;
-    for _ in 0..100 {
-        let saw_refresh = captured.lock().unwrap().iter().any(|r| {
-            r.path == "/v1internal:retrieveUserQuotaSummary"
-                && r.auth.as_deref() == Some("Bearer agy-tok-1")
-        });
-        let st = proxy.account_manager.get_status(true);
-        let a1 = st["accounts"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|a| a["name"] == "agy-1")
-            .unwrap();
-        if saw_refresh
-            && a1["quota"]["agyGroups"]["gemini"]["fiveHour"]["utilization"].as_f64() == Some(1.0)
-        {
-            confirmed = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(
-        confirmed,
-        "expected post-429 retrieveUserQuotaSummary to measure real exhaustion (proto3 omitted remainingFraction)"
-    );
+    wait_until(
+        "the post-429 retrieveUserQuotaSummary to measure real exhaustion (proto3 omitted remainingFraction)",
+        || {
+            let saw_refresh = captured.lock().unwrap().iter().any(|r| {
+                r.path == "/v1internal:retrieveUserQuotaSummary"
+                    && r.auth.as_deref() == Some("Bearer agy-tok-1")
+            });
+            let st = proxy.account_manager.get_status(true);
+            let a1 = st["accounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|a| a["name"] == "agy-1")
+                .unwrap()
+                .clone();
+            saw_refresh && a1["quota"]["agyGroups"]["gemini"]["fiveHour"]["utilization"].as_f64() == Some(1.0)
+        },
+    )
+    .await;
 
     let st: Value = client
         .get(format!("{}/teamclaude/status", proxy.base_url()))
@@ -2455,7 +2450,7 @@ async fn agy_near_limit_exhaustion_429_blocks_until_reset_fails_over_and_refresh
         None,
     );
 
-    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+    let client = build_http_client(Some(HANG_GUARD), false).unwrap();
     let resp = client
         .post(format!("{}/v1internal:generateContent", proxy.base_url()))
         .header("content-type", "application/json")
@@ -2488,8 +2483,7 @@ async fn agy_near_limit_exhaustion_429_blocks_until_reset_fails_over_and_refresh
 
     // Wait for background post-429 `retrieveUserQuotaSummary` call and check that `update_agy_quota`
     // confirms real exhaustion until `future_reset_ms`.
-    let mut confirmed = false;
-    for _ in 0..100 {
+    wait_until("the post-429 retrieveUserQuotaSummary to confirm exhaustion until future_reset_ms", || {
         let saw_req = captured.lock().unwrap().iter().any(|r| {
             r.path == "/v1internal:retrieveUserQuotaSummary"
                 && r.auth.as_deref() == Some("Bearer agy-tok-1")
@@ -2500,20 +2494,14 @@ async fn agy_near_limit_exhaustion_429_blocks_until_reset_fails_over_and_refresh
             .unwrap()
             .iter()
             .find(|a| a["name"] == "agy-1")
-            .unwrap();
+            .unwrap()
+            .clone();
         let blocked_until = a1_check["quota"]["agyGroups"]["gemini"]["blockedUntil"]
             .as_i64()
             .unwrap_or(0);
-        if saw_req && blocked_until >= future_reset_ms {
-            confirmed = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(
-        confirmed,
-        "expected post-429 retrieveUserQuotaSummary to confirm exhaustion until future_reset_ms"
-    );
+        saw_req && blocked_until >= future_reset_ms
+    })
+    .await;
 
     let st = proxy.account_manager.get_status(true);
     let a1 = st["accounts"]
@@ -2616,7 +2604,7 @@ async fn teamproxy_status_pct_matches_switch_threshold_boundary() {
         None,
     );
 
-    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+    let client = build_http_client(Some(HANG_GUARD), false).unwrap();
     let tp: Value = client
         .get(format!("{}/teamproxy/status", proxy.base_url()))
         .header("x-api-key", AGY_TEST_PROXY_KEY)
@@ -2855,7 +2843,7 @@ async fn agy_single_flight_refresh_queues_pending_exhausted_group_without_droppi
     proxy.account_manager.update_agy_quota(id1, init_groups_1, None);
     proxy.account_manager.update_agy_quota(id2, init_groups_2, None);
 
-    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+    let client = build_http_client(Some(HANG_GUARD), false).unwrap();
 
     // 1. Gemini exhaustion 429 on agy-1 starts the first background refresh and pauses at the upstream barrier.
     let resp1 = client
@@ -2867,9 +2855,7 @@ async fn agy_single_flight_refresh_queues_pending_exhausted_group_without_droppi
         .await
         .unwrap();
     assert_eq!(resp1.status(), StatusCode::OK);
-    tokio::time::timeout(Duration::from_secs(5), first_started.notified())
-        .await
-        .expect("first background retrieveUserQuotaSummary should start");
+    within("the first background retrieveUserQuotaSummary to start", first_started.notified()).await;
 
     // 2. While the first refresh is still in-flight, a 3p exhaustion 429 arrives on agy-1.
     //    `3p` is still routable on agy-1 (and exhausted on agy-2), so agy-1 is selected,
@@ -2890,8 +2876,7 @@ async fn agy_single_flight_refresh_queues_pending_exhausted_group_without_droppi
 
     // 3. Release the first refresh; the queued `"3p"` exhausted group must run sequentially next.
     release_first.notify_one();
-    let mut both_confirmed = false;
-    for _ in 0..100 {
+    wait_until("the queued 3p exhaustion refresh to run sequentially after the gemini refresh", || {
         let calls = quota_calls.load(Ordering::SeqCst);
         let st = proxy.account_manager.get_status(true);
         let a1 = st["accounts"]
@@ -2899,7 +2884,8 @@ async fn agy_single_flight_refresh_queues_pending_exhausted_group_without_droppi
             .unwrap()
             .iter()
             .find(|a| a["name"] == "agy-1")
-            .unwrap();
+            .unwrap()
+            .clone();
         let g_until = a1["quota"]["agyGroups"]["gemini"]["blockedUntil"]
             .as_i64()
             .unwrap_or(0);
@@ -2908,17 +2894,9 @@ async fn agy_single_flight_refresh_queues_pending_exhausted_group_without_droppi
             .unwrap_or(0);
         let g_real = a1["quota"]["agyGroups"]["gemini"]["blockedReason"].is_null();
         let p_real = a1["quota"]["agyGroups"]["3p"]["blockedReason"].is_null();
-        if calls >= 2 && g_until >= future_reset_ms && p_until >= future_reset_ms && g_real && p_real {
-            both_confirmed = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(
-        both_confirmed,
-        "queued 3p exhaustion refresh must run sequentially after gemini refresh (calls={})",
-        quota_calls.load(Ordering::SeqCst)
-    );
+        calls >= 2 && g_until >= future_reset_ms && p_until >= future_reset_ms && g_real && p_real
+    })
+    .await;
     assert_eq!(quota_calls.load(Ordering::SeqCst), 2);
     assert_eq!(quota_max_inflight.load(Ordering::SeqCst), 1);
 
@@ -3101,7 +3079,7 @@ fn disk_account(cfg_path: &std::path::Path) -> AccountConfig {
 /// `POST /teamgrok/reload` authenticated with the proxy key stored in the pool's config file.
 async fn post_grok_reload(port: u16, cfg_path: &std::path::Path) -> Value {
     let key = load_config(cfg_path).unwrap().unwrap().proxy.api_key.unwrap();
-    build_http_client(Some(Duration::from_secs(10)), false)
+    build_http_client(Some(HANG_GUARD), false)
         .unwrap()
         .post(format!("http://127.0.0.1:{port}/teamgrok/reload"))
         .header("x-api-key", key)
@@ -3113,15 +3091,6 @@ async fn post_grok_reload(port: u16, cfg_path: &std::path::Path) -> Value {
         .unwrap()
 }
 
-async fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
-    for _ in 0..250 {
-        if done() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    panic!("timed out waiting for {what}");
-}
 
 #[tokio::test]
 async fn grok_rotated_refresh_token_is_persisted_and_survives_restart() {
@@ -3248,7 +3217,7 @@ async fn grok_records_x_grok_client_version_header_over_user_agent_build() {
         .api_key;
 
     let proxy = start_proxy_server(cfg, None, false).await.unwrap();
-    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+    let client = build_http_client(Some(HANG_GUARD), false).unwrap();
     let r_cli = client
         .post(format!("{}/v1/responses", proxy.base_url()))
         .header("user-agent", "grok-shell/2.0.13 (linux)")
@@ -3356,6 +3325,8 @@ async fn grok_reload_refreshes_token_first_and_records_subscription_tier() {
 enum Step {
     Send(Vec<u8>),
     Sleep(u64),
+    /// Write nothing until the test signals.
+    WaitFor(Arc<tokio::sync::Notify>),
     /// Keep the connection open until the proxy closes it (counted in `peer_closed`).
     HoldUntilPeerClose,
 }
@@ -3417,6 +3388,7 @@ where
                             let _ = sock.flush().await;
                         }
                         Step::Sleep(ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
+                        Step::WaitFor(signal) => signal.notified().await,
                         Step::HoldUntilPeerClose => {
                             let mut sink = [0u8; 256];
                             while let Ok(n) = sock.read(&mut sink).await {
@@ -3454,15 +3426,6 @@ fn json_reply(status_line: &str, extra_headers: &str, body: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-/// Send a raw request to the proxy and read the whole answer (the proxy closes the connection).
-async fn raw_http(port: u16, request: &[u8]) -> String {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-    stream.write_all(request).await.unwrap();
-    let mut out = Vec::new();
-    let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut out)).await;
-    String::from_utf8_lossy(&out).to_string()
-}
 
 /// A pool config with oauth accounts named `names` (credential `tok-<name>`, no refresh token),
 /// continuity off, shared BYOK isolated in `dir`.
@@ -3524,7 +3487,7 @@ async fn local_teamproxy_surface_needs_key_same_site_loopback_host_and_remote_ca
     });
     let key = cfg.proxy.api_key.clone().unwrap();
     let proxy = start_proxy_server(cfg, None, false).await.unwrap();
-    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+    let client = build_http_client(Some(HANG_GUARD), false).unwrap();
     let url = |p: &str| format!("{}{p}", proxy.base_url());
 
     // No key: refused (the shared BYOK master key and account removal included).
@@ -3608,7 +3571,7 @@ async fn stream_keeps_slot_and_counters_until_it_ends_and_client_disconnect_stop
     let master = shared.api_key.clone();
     let ctl = control_client(&cfg);
     let proxy = start_proxy_server(cfg, None, false).await.unwrap();
-    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+    let client = build_http_client(Some(HANG_GUARD), false).unwrap();
     let body = r#"{"model":"claude-sonnet-4","stream":true,"messages":[]}"#;
 
     // 1. Plain stream: the account slot and the active-request count are held while it runs.
@@ -3664,8 +3627,7 @@ async fn stream_keeps_slot_and_counters_until_it_ends_and_client_disconnect_stop
 
     drop(s1);
     wait_until("second upstream closed", || up.peer_closed.load(Ordering::SeqCst) == 2).await;
-    let mut released = false;
-    for _ in 0..100 {
+    wait_until_async("the BYOK in-flight slot to be released after the stream ended", || async {
         let st: Value = ctl
             .get(format!("{}/teamclaude/status", proxy.base_url()))
             .send()
@@ -3674,13 +3636,9 @@ async fn stream_keeps_slot_and_counters_until_it_ends_and_client_disconnect_stop
             .json()
             .await
             .unwrap();
-        if st["byok"]["inflight"] == 0 {
-            released = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(released, "BYOK in-flight slot was not released after the stream ended");
+        st["byok"]["inflight"] == 0
+    })
+    .await;
     let r3 = byok(&client).send().await.unwrap();
     assert_eq!(r3.status(), StatusCode::OK);
     drop(r3);
@@ -3694,9 +3652,11 @@ async fn sse_outlives_the_header_timeout_while_idle_stalls_and_silent_upstreams_
     let script = |_: &str, body: &[u8]| -> Vec<Step> {
         let text = String::from_utf8_lossy(body);
         if text.contains("\"long\"") {
+            // 8 × 150ms: the body lasts at least 1.2s, past the 1s header timeout (a lower bound
+            // only — that proxy's idle timeout is HANG_GUARD, so no pause races a deadline).
             let mut steps = vec![Step::Send(sse_head())];
             for i in 0..8 {
-                steps.push(Step::Sleep(100));
+                steps.push(Step::Sleep(150));
                 steps.push(Step::Send(format!("data: {{\"i\":{i}}}\n\n").into_bytes()));
             }
             steps
@@ -3718,25 +3678,25 @@ async fn sse_outlives_the_header_timeout_while_idle_stalls_and_silent_upstreams_
     };
     let up = raw_upstream(script).await;
     let tmp = tempfile::tempdir().unwrap();
-    let mut codex_cfg = pool_config(
-        PoolKind::Codex,
-        format!("http://127.0.0.1:{}/backend-api/codex", up.port),
-        &["c1"],
-        &tmp,
-    );
-    codex_cfg.upstream_response_timeout_ms = Some(300);
-    codex_cfg.stream_idle_timeout_ms = Some(400);
-    let mut claude_cfg = pool_config(
-        PoolKind::Anthropic,
-        format!("http://127.0.0.1:{}", up.port),
-        &["a1"],
-        &tmp,
-    );
-    claude_cfg.upstream_response_timeout_ms = Some(300);
-    claude_cfg.stream_idle_timeout_ms = Some(400);
-    let codex = start_proxy_server(codex_cfg, None, false).await.unwrap();
-    let claude = start_proxy_server(claude_cfg, None, false).await.unwrap();
-    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+    let guard_ms = HANG_GUARD.as_millis() as u64;
+    // Each proxy keeps short only the deadline its cases expect to fire (on an event that never
+    // comes); a deadline a passing case must not hit is HANG_GUARD.
+    let pool = |kind: PoolKind, response_ms: u64, idle_ms: u64| {
+        let upstream = match kind {
+            PoolKind::Codex => format!("http://127.0.0.1:{}/backend-api/codex", up.port),
+            _ => format!("http://127.0.0.1:{}", up.port),
+        };
+        let mut cfg = pool_config(kind, upstream, &["p1"], &tmp);
+        cfg.upstream_response_timeout_ms = Some(response_ms);
+        cfg.stream_idle_timeout_ms = Some(idle_ms);
+        cfg
+    };
+    let codex = start_proxy_server(pool(PoolKind::Codex, 1000, guard_ms), None, false).await.unwrap();
+    let codex_idle = start_proxy_server(pool(PoolKind::Codex, guard_ms, 400), None, false).await.unwrap();
+    let claude = start_proxy_server(pool(PoolKind::Anthropic, guard_ms, 400), None, false).await.unwrap();
+    // No client deadline: `within` (HANG_GUARD) is the only guard, so a deadline the product
+    // fails to apply ends the test instead of a client timeout passing for it.
+    let client = build_http_client(None, false).unwrap();
     let post = |base: String, path: &str, input: &str| {
         client
             .post(format!("{base}{path}"))
@@ -3745,35 +3705,34 @@ async fn sse_outlives_the_header_timeout_while_idle_stalls_and_silent_upstreams_
     };
 
     // 1. A healthy stream running far longer than upstreamResponseTimeoutMs is relayed in full.
-    let long = post(codex.base_url(), "/responses", "long").send().await.unwrap();
+    let long = within("the long stream", post(codex.base_url(), "/responses", "long").send()).await.unwrap();
     assert_eq!(long.status(), StatusCode::OK);
-    let text = String::from_utf8(long.bytes().await.unwrap().to_vec()).unwrap();
+    let text = String::from_utf8(within("the long body", long.bytes()).await.unwrap().to_vec()).unwrap();
     for i in 0..8 {
         assert!(text.contains(&format!("{{\"i\":{i}}}")), "missing chunk {i}: {text}");
     }
 
     // 2. A raw (non-recovery) stream that stalls past streamIdleTimeoutMs is cut visibly.
-    let started = std::time::Instant::now();
-    let stall = post(codex.base_url(), "/responses", "stall").send().await.unwrap();
+    let stall = within("the stall head", post(codex_idle.base_url(), "/responses", "stall").send()).await.unwrap();
     assert_eq!(stall.status(), StatusCode::OK);
-    assert!(stall.bytes().await.is_err(), "a stalled stream must not end cleanly");
-    assert!(started.elapsed() < Duration::from_secs(3));
+    assert!(within("the idle cut", stall.bytes()).await.is_err(), "a stalled stream must not end cleanly");
 
     // 3. An upstream that never answers is bounded by upstreamResponseTimeoutMs.
-    let started = std::time::Instant::now();
-    let silent = post(codex.base_url(), "/responses", "silent").send().await.unwrap();
+    let silent = within("the header timeout", post(codex.base_url(), "/responses", "silent").send()).await.unwrap();
     assert_eq!(silent.status(), StatusCode::BAD_GATEWAY);
-    assert!(started.elapsed() < Duration::from_secs(3));
 
     // 4. Anthropic streamRecovery: a stall after the first frame ends with a retryable error event.
-    let stall = post(claude.base_url(), "/v1/messages", "anthropic-stall").send().await.unwrap();
+    let stall = within("the anthropic head", post(claude.base_url(), "/v1/messages", "anthropic-stall").send())
+        .await
+        .unwrap();
     assert_eq!(stall.status(), StatusCode::OK);
-    let text = String::from_utf8(stall.bytes().await.unwrap().to_vec()).unwrap();
+    let text = String::from_utf8(within("the recovery event", stall.bytes()).await.unwrap().to_vec()).unwrap();
     assert!(text.contains("message_start"), "{text}");
     assert!(text.contains("overloaded_error"), "{text}");
 
     wait_until("stalled upstreams released", || up.peer_closed.load(Ordering::SeqCst) >= 3).await;
     codex.shutdown(Duration::from_secs(2)).await;
+    codex_idle.shutdown(Duration::from_secs(2)).await;
     claude.shutdown(Duration::from_secs(2)).await;
     up.handle.abort();
 }
@@ -3793,7 +3752,7 @@ async fn response_size_request_size_and_slow_request_body_get_explicit_errors() 
     cfg.max_request_bytes = Some(1024);
     cfg.request_body_timeout_ms = Some(300);
     let proxy = start_proxy_server(cfg, None, false).await.unwrap();
-    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+    let client = build_http_client(Some(HANG_GUARD), false).unwrap();
 
     let resp = client
         .post(format!("{}/v1/messages", proxy.base_url()))
@@ -3813,14 +3772,14 @@ async fn response_size_request_size_and_slow_request_body_get_explicit_errors() 
     let answer = raw_http(proxy.port, oversized.as_bytes()).await;
     assert!(answer.starts_with("HTTP/1.1 413"), "{answer}");
 
-    let started = std::time::Instant::now();
+    // The rest of the body never comes: only requestBodyTimeoutMs can answer before raw_http's
+    // HANG_GUARD fails the test.
     let slow = raw_http(
         proxy.port,
         b"POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{",
     )
     .await;
     assert!(slow.starts_with("HTTP/1.1 408"), "{slow}");
-    assert!(started.elapsed() < Duration::from_secs(3));
 
     proxy.shutdown(Duration::from_secs(2)).await;
     up.handle.abort();
@@ -3837,7 +3796,7 @@ async fn codex_drops_local_invocation_headers_and_prompt_cache_retention() {
         &tmp,
     );
     let proxy = start_proxy_server(cfg, None, false).await.unwrap();
-    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+    let client = build_http_client(Some(HANG_GUARD), false).unwrap();
     let resp = client
         .post(format!("{}/responses", proxy.base_url()))
         .header("content-type", "application/json")
@@ -3881,8 +3840,7 @@ async fn a_request_every_account_refused_is_a_prompt_401_even_in_continuity_mode
     cfg.continuity_mode = Some(true);
     cfg.continuity_max_wait_ms = Some(900_000);
     let proxy = start_proxy_server(cfg, None, false).await.unwrap();
-    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
-    let started = std::time::Instant::now();
+    let client = build_http_client(Some(HANG_GUARD), false).unwrap();
     let resp = client
         .post(format!("{}/responses", proxy.base_url()))
         .header("content-type", "application/json")
@@ -3891,7 +3849,8 @@ async fn a_request_every_account_refused_is_a_prompt_401_even_in_continuity_mode
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-    assert!(started.elapsed() < Duration::from_secs(3));
+    // Prompt, structurally: a continuity wait re-tries the fleet afterwards, so it would show as
+    // more than one request per account (and a 900s wait would trip the client's HANG_GUARD).
     assert_eq!(up.heads.lock().unwrap().len(), 2);
 
     proxy.shutdown(Duration::from_secs(2)).await;
@@ -3937,7 +3896,7 @@ async fn cursor_http1_429_passes_through_and_model_window_429_never_throttles_th
     );
     let cursor = start_proxy_server(cursor_cfg, None, false).await.unwrap();
     let claude = start_proxy_server(claude_cfg, None, false).await.unwrap();
-    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+    let client = build_http_client(Some(HANG_GUARD), false).unwrap();
 
     // Cursor over HTTP/1.1: the upstream 429 reaches the client untouched, no failover.
     let r = client
@@ -3998,7 +3957,7 @@ async fn anthropic_subscription_403_parks_persists_and_fails_over_and_lone_404_s
     );
     save_config_atomic(&cfg_path, &cfg).unwrap();
     let proxy = start_proxy_server(cfg, Some(cfg_path.clone()), false).await.unwrap();
-    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+    let client = build_http_client(Some(HANG_GUARD), false).unwrap();
 
     let r = client
         .post(format!("{}/v1/messages", proxy.base_url()))
@@ -4109,7 +4068,7 @@ async fn serve_strips_only_the_matching_remote_token_so_byok_basic_auth_is_judge
     ensure_shared_byok_config(&byok_path).unwrap();
     set_shared_byok_basic_auth(&byok_path, "teamuser", "Right-Pass-1").unwrap();
     let proxy = start_proxy_server(cfg, None, false).await.unwrap();
-    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+    let client = build_http_client(Some(HANG_GUARD), false).unwrap();
     let call = |basic: String| {
         client
             .post(format!("{}/byok/v1/messages", proxy.base_url()))
@@ -4131,12 +4090,15 @@ async fn serve_strips_only_the_matching_remote_token_so_byok_basic_auth_is_judge
 
 #[tokio::test]
 async fn draining_answers_new_requests_503_with_connection_close_while_streams_finish() {
-    use futures_util::StreamExt;
-    let up = raw_upstream(|_, _| {
+    use futures_util::{FutureExt, StreamExt};
+    // The stream stays in flight until the test has seen the drain refuse a new request.
+    let finish_stream = Arc::new(tokio::sync::Notify::new());
+    let gate = finish_stream.clone();
+    let up = raw_upstream(move |_, _| {
         vec![
             Step::Send(sse_head()),
             Step::Send(SSE_MESSAGE_START.to_vec()),
-            Step::Sleep(600),
+            Step::WaitFor(gate.clone()),
             Step::Send(SSE_MESSAGE_STOP.to_vec()),
         ]
     })
@@ -4150,7 +4112,7 @@ async fn draining_answers_new_requests_503_with_connection_close_while_streams_f
     );
     let proxy = start_proxy_server(cfg, None, false).await.unwrap();
     let port = proxy.port;
-    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+    let client = build_http_client(Some(HANG_GUARD), false).unwrap();
     let resp = client
         .post(format!("{}/v1/messages", proxy.base_url()))
         .header("content-type", "application/json")
@@ -4162,8 +4124,10 @@ async fn draining_answers_new_requests_503_with_connection_close_while_streams_f
     let first = stream.next().await.unwrap().unwrap();
     assert!(String::from_utf8_lossy(&first).contains("message_start"));
 
-    let shutdown = tokio::spawn(async move { proxy.shutdown(Duration::from_secs(5)).await });
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // The first poll of `shutdown` marks the proxy draining before it waits on the open stream
+    // (whose end the drain deadline must not cut: HANG_GUARD).
+    let mut shutdown = Box::pin(proxy.shutdown(HANG_GUARD));
+    assert!((&mut shutdown).now_or_never().is_none(), "the drain waits for the open stream");
     let refused = raw_http(port, b"GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
         .await
         .to_ascii_lowercase();
@@ -4171,12 +4135,13 @@ async fn draining_answers_new_requests_503_with_connection_close_while_streams_f
     assert!(refused.contains("connection: close"), "{refused}");
 
     // The in-flight stream still completes.
+    finish_stream.notify_one();
     let mut rest = Vec::new();
     while let Some(chunk) = stream.next().await {
         rest.extend_from_slice(&chunk.unwrap());
     }
     assert!(String::from_utf8_lossy(&rest).contains("message_stop"));
-    shutdown.await.unwrap();
+    within("the drain to finish", shutdown).await;
     up.handle.abort();
 }
 
@@ -4229,7 +4194,7 @@ async fn remote_settings_follow_the_config_file_and_reload_keeps_the_bound_port(
     save_config_atomic(&cfg_path, &cfg).unwrap();
     let ctl = control_client(&cfg);
     let proxy = start_proxy_server(cfg.clone(), Some(cfg_path.clone()), false).await.unwrap();
-    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+    let client = build_http_client(Some(HANG_GUARD), false).unwrap();
     let remote_token = "remote-token-mtime-reload-1234567890";
     let serve_status = |token: &str| {
         client
@@ -4243,7 +4208,7 @@ async fn remote_settings_follow_the_config_file_and_reload_keeps_the_bound_port(
     assert_eq!(off.status(), StatusCode::FORBIDDEN);
 
     // `remote on` writes the config file: the running proxy follows it without a restart.
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    let first_write = std::fs::metadata(&cfg_path).unwrap().modified().unwrap();
     cfg.remote = Some(RemoteConfig {
         enabled: true,
         token: Some(remote_token.to_string()),
@@ -4252,6 +4217,14 @@ async fn remote_settings_follow_the_config_file_and_reload_keeps_the_bound_port(
         extra: Default::default(),
     });
     save_config_atomic(&cfg_path, &cfg).unwrap();
+    // A later save carries a later mtime; set it outright so a coarse filesystem clock (both
+    // saves in one tick) cannot hide the change the proxy watches for.
+    std::fs::File::options()
+        .write(true)
+        .open(&cfg_path)
+        .unwrap()
+        .set_modified(first_write + Duration::from_secs(1))
+        .unwrap();
     let on = serve_status(remote_token).await.unwrap();
     assert_eq!(on.status(), StatusCode::OK);
 
@@ -4408,7 +4381,7 @@ async fn manual_use_of_an_account_at_its_limit_remeasures_it_once_first() {
     );
     let ctl = control_client(&cfg);
     let proxy = start_proxy_server(cfg, None, false).await.unwrap();
-    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+    let client = build_http_client(Some(HANG_GUARD), false).unwrap();
 
     // The response meter puts c1 at 100% of its 5h window.
     let r = client
@@ -4467,7 +4440,7 @@ async fn cursor_http1_agent_stream_first_frame_exhaustion_fails_over() {
     hermetic_cursor_lane(&mut cfg, &tmp);
     cfg.cursor_agent_upstream = Some(format!("http://127.0.0.1:{}", up.port));
     let proxy = start_proxy_server(cfg, None, false).await.unwrap();
-    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+    let client = build_http_client(Some(HANG_GUARD), false).unwrap();
     let resp = client
         .post(format!("{}/agent.v1.AgentService/Run", proxy.base_url()))
         .header("content-type", "application/connect+proto")
@@ -4505,7 +4478,7 @@ async fn replay_safe_5xx_on_a_large_pool_spends_its_backoff_budget_and_stays_5xx
     );
     fast_overload_backoff(&mut cfg);
     let proxy = start_proxy_server(cfg, None, false).await.unwrap();
-    let client = build_http_client(Some(Duration::from_secs(30)), false).unwrap();
+    let client = build_http_client(Some(HANG_GUARD), false).unwrap();
     let r = client
         .get(format!("{}/v1/models", proxy.base_url()))
         .send()
@@ -4546,7 +4519,7 @@ async fn continuity_global_429_waits_out_its_deadline_and_replays_the_upstream_4
     // after ~5 one-second cooldowns, well inside this 7 s budget.
     cfg.rate_limit_failovers = Some(names.len() - 1);
     let proxy = start_proxy_server(cfg, None, false).await.unwrap();
-    let client = build_http_client(Some(Duration::from_secs(30)), false).unwrap();
+    let client = build_http_client(Some(HANG_GUARD), false).unwrap();
     let started = std::time::Instant::now();
     let r = client
         .post(format!("{}/responses", proxy.base_url()))
@@ -4582,7 +4555,7 @@ async fn cursor_lane_over_http1_is_local_only_answers_the_key_exchange_and_strip
         extra: Default::default(),
     });
     let proxy = start_proxy_server(cfg, None, false).await.unwrap();
-    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+    let client = build_http_client(Some(HANG_GUARD), false).unwrap();
     let lane = |p: &str| format!("{}/teamcursor-lane{p}", proxy.base_url());
 
     // ① Through tailscale serve (not a local caller) the lane is refused, never relayed.
@@ -4654,7 +4627,8 @@ async fn cursor_pool_on_all_ipv4_interfaces_also_listens_on_ipv6_loopback() {
         return;
     }
     let tmp = tempfile::tempdir().unwrap();
-    let mut cfg = pool_config(PoolKind::Cursor, "http://127.0.0.1:9".to_string(), &["u1"], &tmp);
+    let nowhere = format!("http://127.0.0.1:{}", closed_port());
+    let mut cfg = pool_config(PoolKind::Cursor, nowhere, &["u1"], &tmp);
     hermetic_cursor_lane(&mut cfg, &tmp);
     cfg.proxy.host = Some("0.0.0.0".to_string());
     let proxy = start_proxy_server(cfg, None, false).await.unwrap();
@@ -4748,7 +4722,7 @@ async fn remote_serve_cannot_read_or_change_shared_byok_or_read_plaintext_keys()
     let shared_before = ensure_shared_byok_config(&byok_path).unwrap();
     let local = control_client(&cfg);
     let proxy = start_proxy_server(cfg, None, false).await.unwrap();
-    let remote = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+    let remote = build_http_client(Some(HANG_GUARD), false).unwrap();
     let url = |p: &str| format!("{}{p}", proxy.base_url());
 
     // The local operator enables the pool key and sees both keys in plaintext.
@@ -4864,7 +4838,7 @@ async fn loopback_requests_with_a_rebound_host_or_cross_site_markers_are_refused
     assert!(up.heads.lock().unwrap().is_empty(), "nothing reached the upstream");
 
     // Browser cross-site markers on a loopback Host.
-    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+    let client = build_http_client(Some(HANG_GUARD), false).unwrap();
     for (name, value) in [("origin", "https://evil.example"), ("sec-fetch-site", "cross-site")] {
         let r = client
             .post(format!("http://127.0.0.1:{port}/v1/messages"))
@@ -4907,7 +4881,7 @@ async fn byok_double_encoding_and_matrix_params_are_refused_and_upstream_gets_th
     let byok_path = PathBuf::from(cfg.shared_byok_config.clone().unwrap());
     let master = ensure_shared_byok_config(&byok_path).unwrap().api_key;
     let proxy = start_proxy_server(cfg, None, false).await.unwrap();
-    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+    let client = build_http_client(Some(HANG_GUARD), false).unwrap();
     let call = |path: &str| {
         client
             .post(format!("{}{path}", proxy.base_url()))
@@ -4947,7 +4921,7 @@ async fn concurrent_401s_on_one_account_rotate_its_oauth_token_once() {
     // the five refusals together), so all five 401 handlers race for the same account's refresh.
     // The issued token lives an hour — far outside the 5-minute proactive-refresh window — so a
     // retry's pre-send freshness check never adds a rotation of its own. If fewer than five
-    // requests ever reached the upstream the gate stays shut and the client's 20 s timeout fails
+    // requests ever reached the upstream the gate stays shut and the client's HANG_GUARD fails
     // the test instead of hanging it.
     let mock = spawn_grok_mock_with(GrokMockOptions {
         token_secs: 3600,
@@ -4961,7 +4935,7 @@ async fn concurrent_401s_on_one_account_rotate_its_oauth_token_once() {
     cfg.accounts[0].access_token = Some("at-0".to_string());
     cfg.max_concurrent_per_account = Some(8);
     let proxy = start_proxy_server(cfg, None, false).await.unwrap();
-    let client = build_http_client(Some(Duration::from_secs(20)), false).unwrap();
+    let client = build_http_client(Some(HANG_GUARD), false).unwrap();
     let send = || {
         client
             .post(format!("{}/v1/responses", proxy.base_url()))
@@ -5008,7 +4982,7 @@ async fn openai_chat_completion_usage_is_counted_buffered_and_streamed() {
     let tmp = tempfile::tempdir().unwrap();
     let cfg = pool_config(PoolKind::Gateway, format!("http://127.0.0.1:{}", up.port), &["g"], &tmp);
     let proxy = start_proxy_server(cfg, None, false).await.unwrap();
-    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+    let client = build_http_client(Some(HANG_GUARD), false).unwrap();
 
     let r = client
         .post(format!("{}/v1/chat/completions", proxy.base_url()))
@@ -5047,7 +5021,7 @@ async fn gateway_escaping_paths_are_a_client_error_and_never_reach_upstream() {
     let tmp = tempfile::tempdir().unwrap();
     let cfg = pool_config(PoolKind::Gateway, format!("http://127.0.0.1:{}", up.port), &["g"], &tmp);
     let proxy = start_proxy_server(cfg, None, false).await.unwrap();
-    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+    let client = build_http_client(Some(HANG_GUARD), false).unwrap();
 
     for path in ["/v1/chat%2fcompletions", "/v1/%5cadmin", "/v1/chat%2Fcompletions"] {
         let r = client
@@ -5093,7 +5067,7 @@ async fn continuity_global_cooldown_sleeps_at_most_continuity_max_sleep() {
     cfg.continuity_max_wait_ms = Some(20_000);
     cfg.continuity_max_sleep_ms = Some(100);
     let proxy = start_proxy_server(cfg, None, false).await.unwrap();
-    let client = build_http_client(Some(Duration::from_secs(30)), false).unwrap();
+    let client = build_http_client(Some(HANG_GUARD), false).unwrap();
     let started = std::time::Instant::now();
     let r = client
         .post(format!("{}/responses", proxy.base_url()))
@@ -5103,8 +5077,9 @@ async fn continuity_global_cooldown_sleeps_at_most_continuity_max_sleep() {
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::OK);
-    // One bounded cooldown step (100 ms), not the upstream's 300 s nor the 20 s budget.
-    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    // One bounded cooldown step (100 ms), not the upstream's 300 s nor the 20 s budget (the
+    // shorter of the two waits it must not take).
+    assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
     assert_eq!(calls.load(Ordering::SeqCst), 3);
 
     proxy.shutdown(Duration::from_secs(2)).await;
@@ -5125,7 +5100,7 @@ async fn remote_byok_enable_and_rotate_manage_the_pool_key_without_ever_returnin
     remote_on(&mut cfg, token);
     let local = control_client(&cfg);
     let proxy = start_proxy_server(cfg, None, false).await.unwrap();
-    let remote = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+    let remote = build_http_client(Some(HANG_GUARD), false).unwrap();
     let url = |p: &str| format!("{}{p}", proxy.base_url());
     let local_key = || async {
         let v: Value = local.get(url("/teamproxy/byok/status")).send().await.unwrap().json().await.unwrap();
@@ -5282,7 +5257,7 @@ async fn uuidless_apikey_account_rename_preserves_id_and_manual_selection_across
     isolate_shared_byok(&mut cfg, &tmp);
     cfg.proxy.port = 0;
     cfg.proxy.host = Some("127.0.0.1".to_string());
-    cfg.upstream = Some("http://127.0.0.1:1".to_string());
+    cfg.upstream = Some(format!("http://127.0.0.1:{}", closed_port()));
     cfg.active_warmup = Some(false);
     cfg.accounts = vec![
         AccountConfig {

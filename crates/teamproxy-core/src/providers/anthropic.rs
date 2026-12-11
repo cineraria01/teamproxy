@@ -690,6 +690,7 @@ pub async fn fetch_anthropic_usage(access_token: &str, usage_url: &str) -> Anthr
 mod tests {
     use super::*;
     use crate::providers::test_support::{spawn_mock, MockResponse};
+    use teamproxy_testkit::{closed_port, never_finishes, raw_http, within};
 
     const NOW: i64 = 1_800_000_000_000;
 
@@ -911,16 +912,20 @@ mod tests {
     #[tokio::test]
     async fn closing_the_manual_channel_cancels_the_login_at_once() {
         let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+        let (url_tx, url_rx) = std::sync::mpsc::channel::<String>();
+        let token_url = format!("http://127.0.0.1:{}/token", closed_port());
         let login = tokio::spawn(async move {
-            login_anthropic_oauth_with_manual(Some("http://127.0.0.1:9/token"), rx, |_| {}).await
-        });
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        drop(tx);
-        let err = tokio::time::timeout(Duration::from_secs(2), login)
+            login_anthropic_oauth_with_manual(Some(&token_url), rx, move |u| {
+                let _ = url_tx.send(u.to_string());
+            })
             .await
-            .expect("a cancelled login must end at once")
-            .unwrap()
-            .unwrap_err();
+        });
+        // The login is waiting once it has shown its authorization URL.
+        within("the authorization URL", tokio::task::spawn_blocking(move || url_rx.recv().unwrap()))
+            .await
+            .unwrap();
+        drop(tx);
+        let err = within("the cancelled login to end", login).await.unwrap().unwrap_err();
         assert!(err.to_string().contains("취소"), "{err}");
     }
 
@@ -932,7 +937,7 @@ mod tests {
         .await;
         let (tx, rx) = tokio::sync::oneshot::channel::<String>();
         let (url_tx, url_rx) = std::sync::mpsc::channel::<String>();
-        let login = tokio::spawn({
+        let mut login = tokio::spawn({
             let token_url = token.url("/token");
             async move {
                 login_anthropic_oauth_with_manual(Some(&token_url), rx, move |u| {
@@ -950,20 +955,15 @@ mod tests {
         let state = q["state"].clone();
 
         tx.send("   ".to_string()).unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(!login.is_finished(), "an empty paste cancelled the login");
+        never_finishes("the login after an empty paste", &mut login).await;
 
-        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", redirect.port().unwrap()))
-            .await
-            .unwrap();
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        s.write_all(format!("GET /callback?code=cb&state={state} HTTP/1.1\r\n\r\n").as_bytes())
-            .await
-            .unwrap();
-        let mut sink = Vec::new();
-        let _ = s.read_to_end(&mut sink).await;
+        raw_http(
+            redirect.port().unwrap(),
+            format!("GET /callback?code=cb&state={state} HTTP/1.1\r\n\r\n").as_bytes(),
+        )
+        .await;
 
-        let tokens = login.await.unwrap().unwrap();
+        let tokens = within("the login", login).await.unwrap().unwrap();
         assert_eq!(tokens.access_token, "at");
         // An empty refresh token is no refresh token; a negative lifetime falls back to 1 h.
         assert_eq!(tokens.refresh_token, None);

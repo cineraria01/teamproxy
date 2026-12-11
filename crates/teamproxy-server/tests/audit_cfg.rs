@@ -11,6 +11,7 @@ use teamproxy_server::remote::{
     build_teamproxy_status, is_origin_form_target, remote_call, remote_call_timeout_for,
     remote_call_with_timeout, start_remote_relay, REMOTE_CALL_TIMEOUT, REMOTE_RELOAD_TIMEOUT,
 };
+use teamproxy_testkit::{raw_http, within, HANG_GUARD, NEVER_HAPPENS};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
@@ -52,23 +53,15 @@ async fn mock_upstream(response: &'static [u8]) -> (String, Arc<Mutex<Vec<String
     (base, heads, task)
 }
 
-async fn raw_request(port: u16, request: &str) -> String {
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-    stream.write_all(request.as_bytes()).await.unwrap();
-    let mut out = Vec::new();
-    let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut out)).await;
-    String::from_utf8_lossy(&out).to_string()
-}
-
 #[tokio::test]
 async fn relay_drops_dynamic_hop_by_hop_accept_encoding_and_local_credentials() {
     let (base, heads, upstream) =
         mock_upstream(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\nX-Up-Hop: 1\r\n\r\nok").await;
     let (relay_port, shut) = start_remote_relay(base, TOKEN.to_string()).await.unwrap();
 
-    let resp = raw_request(
+    let resp = raw_http(
         relay_port,
-        "GET /v1/models?x=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close, x-secret-hop\r\n\
+        b"GET /v1/models?x=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close, x-secret-hop\r\n\
          X-Secret-Hop: must-not-leave\r\nAccept-Encoding: zstd\r\nAuthorization: Bearer local-login\r\n\
          X-Api-Key: local-key\r\nX-Keep: kept\r\n\r\n",
     )
@@ -96,11 +89,8 @@ async fn relay_rejects_non_origin_form_targets_without_contacting_upstream() {
     let (relay_port, shut) = start_remote_relay(base, TOKEN.to_string()).await.unwrap();
 
     for target in ["http://evil.example/v1/models", "//evil.example/v1/models"] {
-        let resp = raw_request(
-            relay_port,
-            &format!("GET {target} HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n"),
-        )
-        .await;
+        let request = format!("GET {target} HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n");
+        let resp = raw_http(relay_port, request.as_bytes()).await;
         assert!(resp.starts_with("HTTP/1.1 400"), "{target}: {resp}");
         assert!(resp.contains("invalid_request_error"), "{resp}");
     }
@@ -123,7 +113,7 @@ async fn relay_propagates_upstream_stream_failure_as_truncation() {
     )
     .await;
     let (relay_port, shut) = start_remote_relay(base, TOKEN.to_string()).await.unwrap();
-    let client = build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+    let client = build_http_client(Some(HANG_GUARD), false).unwrap();
     let resp = client
         .get(format!("http://127.0.0.1:{relay_port}/v1/stream"))
         .send()
@@ -185,18 +175,12 @@ async fn remote_call_rejects_non_json_success_and_reports_timeouts() {
             held.push(stream);
         }
     });
-    let started = std::time::Instant::now();
-    let err = remote_call_with_timeout(
-        &client_cfg(base),
-        http::Method::POST,
-        "/teamproxy/reload",
-        None,
-        Duration::from_millis(300),
-    )
-    .await
-    .unwrap_err();
+    // The answer never comes, so the short deadline is no race; `within` (shorter than the
+    // reload default of 120s) shows the given deadline, not the default, ended the call.
+    let cfg = client_cfg(base);
+    let call = remote_call_with_timeout(&cfg, http::Method::POST, "/teamproxy/reload", None, NEVER_HAPPENS);
+    let err = within("the per-call deadline", call).await.unwrap_err();
     assert!(err.to_string().contains("초 안에 답이 없음"), "{err}");
-    assert!(started.elapsed() < Duration::from_secs(5));
     hold.abort();
 
     assert_eq!(remote_call_timeout_for("/teamproxy/reload"), REMOTE_RELOAD_TIMEOUT);

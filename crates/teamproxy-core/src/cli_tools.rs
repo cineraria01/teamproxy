@@ -992,6 +992,7 @@ mod tests {
     use std::net::SocketAddr;
     use std::sync::atomic::Ordering;
     use std::sync::Mutex;
+    use teamproxy_testkit::{wait_until, wait_until_blocking, HANG_GUARD, NEVER_HAPPENS};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     // ── helpers ──────────────────────────────────────────────────────────
@@ -1018,24 +1019,15 @@ mod tests {
         std::fs::write(path, b"bin").unwrap();
     }
 
-    /// Write an executable POSIX script (only called when [`posix`]).
+    /// Write an executable POSIX script (only called when [`posix`]). `install` writes the file in
+    /// its own process, so this process never holds a write fd to it: a child another test thread
+    /// forks meanwhile cannot inherit one and make running the script fail with `ETXTBSY`.
     fn write_exec(path: &Path, body: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, body).unwrap();
-        let st = std::process::Command::new("chmod").arg("755").arg(path).status().unwrap();
+        let src = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(src.path(), body).unwrap();
+        let st = std::process::Command::new("install").arg("-m").arg("755").arg(src.path()).arg(path).status().unwrap();
         assert!(st.success());
-    }
-
-    /// `probe_cli_version`, retried a few times: a just-written script can briefly hit `ETXTBSY`
-    /// when another test thread forks while the write fd is still open.
-    fn probe_retry(bin: &Path, timeout: Duration) -> Option<String> {
-        for _ in 0..3 {
-            if let Some(v) = probe_cli_version(bin, timeout) {
-                return Some(v);
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        None
     }
 
     struct MockServer {
@@ -1510,7 +1502,7 @@ mod tests {
         assert_eq!(st.source, CliDetectSource::Path);
         assert!(st.path_in_env);
         assert_eq!(st.version, None, "fast detection never spawns");
-        assert_eq!(probe_retry(&path_dir.join("grok"), Duration::from_secs(5)).as_deref(), Some("grok 1.2.3"));
+        assert_eq!(probe_cli_version(&path_dir.join("grok"), HANG_GUARD).as_deref(), Some("grok 1.2.3"));
         assert_eq!(locate_external_cli(s, &c).path, path_dir.join("grok"));
     }
 
@@ -1545,15 +1537,17 @@ mod tests {
         write_exec(&fail, "#!/bin/sh\necho 'unknown flag' ; exit 2\n");
         write_exec(&slow, "#!/bin/sh\nexec sleep 30\n");
         write_exec(&secret, "#!/bin/sh\necho 'v1 token=sk-ant-oat01-SECRETSECRETSECRET'\n");
-        assert_eq!(probe_retry(&out, Duration::from_secs(5)).as_deref(), Some("0.42.0"));
-        assert_eq!(probe_retry(&err, Duration::from_secs(5)).as_deref(), Some("agy 3.0"));
-        assert_eq!(probe_cli_version(&fail, Duration::from_secs(5)), None);
+        assert_eq!(probe_cli_version(&out, HANG_GUARD).as_deref(), Some("0.42.0"));
+        assert_eq!(probe_cli_version(&err, HANG_GUARD).as_deref(), Some("agy 3.0"));
+        assert_eq!(probe_cli_version(&fail, HANG_GUARD), None);
+        // `slow` never exits on its own: the probe's deadline fires, and killing the child (not
+        // waiting out its 30 s sleep) is what lets it return.
         let started = std::time::Instant::now();
-        assert_eq!(probe_cli_version(&slow, Duration::from_millis(300)), None);
-        assert!(started.elapsed() < Duration::from_secs(5), "timeout kills the probe");
-        let v = probe_retry(&secret, Duration::from_secs(5)).unwrap();
+        assert_eq!(probe_cli_version(&slow, NEVER_HAPPENS), None);
+        assert!(started.elapsed() < Duration::from_secs(30), "timeout kills the probe");
+        let v = probe_cli_version(&secret, HANG_GUARD).unwrap();
         assert!(!v.contains("SECRET"), "{v}");
-        assert_eq!(probe_cli_version(&dir.path().join("missing"), Duration::from_secs(1)), None);
+        assert_eq!(probe_cli_version(&dir.path().join("missing"), HANG_GUARD), None);
     }
 
     // ── PATH hint ────────────────────────────────────────────────────────
@@ -1594,7 +1588,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let server = mock_server(|_, _| http_redirect("https://evil.example/install.sh")).await;
         let mut opts = e2e_options(&server.url("/install.sh"), tmp.path());
-        opts.timeout = Duration::from_secs(5);
+        opts.timeout = HANG_GUARD;
         let err = install_external_cli_with(PoolKind::Anthropic, opts, Arc::new(AtomicBool::new(false)), |_| {})
             .await
             .unwrap_err()
@@ -1753,7 +1747,8 @@ exit 0
         )
         .await
         .unwrap();
-        assert!(started.elapsed() < Duration::from_secs(20), "cancel returns promptly: {:?}", started.elapsed());
+        // Bounded by the script's own `sleep 30`, which an uncancelled install would wait out.
+        assert!(started.elapsed() < Duration::from_secs(30), "cancel returns promptly: {:?}", started.elapsed());
         assert!(outcome.cancelled);
         assert!(!outcome.ok);
         assert_eq!(outcome.error.as_deref(), Some("설치가 취소되었습니다"));
@@ -1763,21 +1758,15 @@ exit 0
         // The backgrounded `sleep` was in the installer's process group and must be gone.
         let pid = std::fs::read_to_string(tmp.path().join("home").join("sleep.pid")).unwrap();
         let pid = pid.trim().to_string();
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            let alive = std::process::Command::new("kill")
+        wait_until_blocking(&format!("orphan sleep {pid} to be gone"), || {
+            !std::process::Command::new("kill")
                 .arg("-0")
                 .arg(&pid)
                 .stderr(std::process::Stdio::null())
                 .status()
                 .map(|s| s.success())
-                .unwrap_or(false);
-            if !alive {
-                break;
-            }
-            assert!(std::time::Instant::now() < deadline, "orphan sleep {pid} still alive");
-            std::thread::sleep(Duration::from_millis(50));
-        }
+                .unwrap_or(false)
+        });
     }
 
     /// An installer that only leaves a marker file — its presence means the installer ran.
@@ -1817,7 +1806,7 @@ exit 0
     #[tokio::test]
     async fn cancelling_during_a_stalled_download_returns_promptly_without_spawning() {
         let tmp = tempfile::tempdir().unwrap();
-        // Accepts the request, then holds the response far beyond the test's patience.
+        // Accepts the request, then never answers.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let requested = Arc::new(AtomicBool::new(false));
@@ -1829,8 +1818,7 @@ exit 0
                     let mut buf = [0u8; 4096];
                     let _ = sock.read(&mut buf).await;
                     seen.store(true, Ordering::SeqCst);
-                    tokio::time::sleep(Duration::from_secs(60)).await;
-                    let _ = sock.write_all(&http_ok(MARKER_INSTALLER.as_bytes())).await;
+                    std::future::pending::<()>().await;
                 });
             }
         });
@@ -1838,13 +1826,9 @@ exit 0
         let trigger = cancel.clone();
         let trigger_seen = requested.clone();
         tokio::spawn(async move {
-            while !trigger_seen.load(Ordering::SeqCst) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            wait_until("the download request reached the server", || trigger_seen.load(Ordering::SeqCst)).await;
             trigger.store(true, Ordering::SeqCst);
         });
-        let started = std::time::Instant::now();
         let outcome = install_external_cli_with(
             PoolKind::Anthropic,
             e2e_options(&format!("http://{addr}/install.sh"), tmp.path()),
@@ -1855,7 +1839,8 @@ exit 0
         .unwrap();
         server.abort();
         assert!(requested.load(Ordering::SeqCst), "the download had started");
-        assert!(started.elapsed() < Duration::from_secs(5), "cancel returns promptly: {:?}", started.elapsed());
+        // The server never answers, so only the cancel can end the download: `cancelled` and not
+        // `timed_out` (checked below) is the proof it returned without waiting out the timeout.
         assert_cancelled_before_spawn(&outcome, tmp.path());
     }
 

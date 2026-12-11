@@ -1585,6 +1585,7 @@ pub fn redact_log_line(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use teamproxy_testkit::{HANG_GUARD, NEVER_HAPPENS};
 
     #[test]
     fn pool_config_mismatch_protects_dedicated_pools() {
@@ -2081,7 +2082,7 @@ mod tests {
 
         let dead = serde_json::to_string(&LockRecord { pid: dead_pid(), nonce: "dead".into() }).unwrap();
         fs::write(&lock, &dead).unwrap();
-        let guard = acquire_config_lock(&cfg, Duration::from_secs(5)).unwrap();
+        let guard = acquire_config_lock(&cfg, HANG_GUARD).unwrap();
         drop(guard);
 
         // A live owner (this process, another nonce) is never stolen: the attempt times out and
@@ -2093,7 +2094,7 @@ mod tests {
         .unwrap();
         fs::write(&lock, &live).unwrap();
         age_file(&lock, Duration::from_secs(600));
-        let err = acquire_config_lock(&cfg, Duration::from_millis(200)).err().unwrap();
+        let err = acquire_config_lock(&cfg, NEVER_HAPPENS).err().unwrap();
         assert!(err.to_string().contains("Timed out"), "{err:#}");
         assert_eq!(fs::read_to_string(&lock).unwrap(), live);
     }
@@ -2479,7 +2480,7 @@ mod tests {
 
         // Hold the config lock while updating the file on disk (simulating token rotation or
         // `atomic_config_update` in another process).
-        let guard = acquire_config_lock(&path, Duration::from_secs(5)).unwrap();
+        let guard = acquire_config_lock(&path, HANG_GUARD).unwrap();
         let updated = r#"{
             "provider": "anthropic",
             "proxy": { "port": 3456, "apiKey": "tc-lock-test-0123456789abcdef" },
@@ -2492,7 +2493,7 @@ mod tests {
         // A concurrent reader that cannot acquire the lock must never write without the lock
         // and must return the unpersisted config (empty id) rather than a random ephemeral id.
         let loaded =
-            load_config_with_ops(&path, Duration::from_millis(80), save_config_atomic)
+            load_config_with_ops(&path, NEVER_HAPPENS, save_config_atomic)
                 .unwrap()
                 .unwrap();
         assert!(
@@ -2559,7 +2560,7 @@ mod tests {
         }"#;
         fs::write(&path, raw).unwrap();
 
-        let err = load_config_with_ops(&path, Duration::from_secs(5), |_, _| {
+        let err = load_config_with_ops(&path, HANG_GUARD, |_, _| {
             Err(anyhow!("simulated read-only filesystem"))
         })
         .unwrap_err();

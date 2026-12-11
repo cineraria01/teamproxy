@@ -527,7 +527,16 @@ fn modify_gui_preferences_at(
     path: &Path,
     change: impl FnOnce(&mut GuiPreferences),
 ) -> Result<GuiPreferences> {
-    teamproxy_core::auto_update::modify_prefs_at(path, |stored| {
+    modify_gui_preferences_within(path, teamproxy_core::auto_update::PREFS_LOCK_TIMEOUT, change)
+}
+
+/// [`modify_gui_preferences_at`] waiting at most `lock_timeout` for another writer's lock.
+fn modify_gui_preferences_within(
+    path: &Path,
+    lock_timeout: Duration,
+    change: impl FnOnce(&mut GuiPreferences),
+) -> Result<GuiPreferences> {
+    teamproxy_core::auto_update::modify_prefs_within(path, lock_timeout, |stored| {
         let mut prefs = gui_preferences_from(std::mem::take(stored));
         change(&mut prefs);
         let serde_json::Value::Object(saved) = serde_json::to_value(&prefs)? else {
@@ -5595,9 +5604,7 @@ mod tests {
         h200.abort();
 
         // Nothing listening locally -> config fallback.
-        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let closed_port = closed.local_addr().unwrap().port();
-        drop(closed);
+        let closed_port = teamproxy_testkit::closed_port();
         assert_eq!(
             post_account_action(&local(closed_port), "/teamproxy/accounts/1/enable", json!({}), "x").await,
             Ok(false)
@@ -5684,10 +5691,8 @@ mod tests {
         assert_eq!(futures_util::StreamExt::next(&mut stream).await, Some("auth-url"));
         // Modal closed: iced drops the stream -> the login task is aborted, its temp dir removed.
         drop(stream);
-        assert!(
-            tokio::time::timeout(Duration::from_secs(2), alive_rx).await.is_ok(),
-            "login task still alive after the stream was dropped"
-        );
+        // Aborting the task drops its state, closing `alive_tx` (never sent).
+        let _ = teamproxy_testkit::within("the login task to be aborted with the stream", alive_rx).await;
         assert!(!dir.exists(), "temp dir left behind: {}", dir.display());
 
         // TempDirGuard also cleans up on a normal exit path.
@@ -5857,11 +5862,8 @@ mod tests {
     /// step reaches no server — never a real one on the default port).
     async fn remote_test_config(tag: &str, allow_logins: Vec<String>) -> PathBuf {
         let path = unique_temp_dir(tag).join("teamclaude.json");
-        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = closed.local_addr().unwrap().port();
-        drop(closed);
         let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
-        cfg.proxy.port = port;
+        cfg.proxy.port = teamproxy_testkit::closed_port();
         cfg.remote = Some(RemoteConfig {
             allow_logins,
             ..Default::default()
@@ -6445,13 +6447,16 @@ mod tests {
         let barrier = Arc::new(std::sync::Barrier::new(2));
         let b1 = barrier.clone();
         let b2 = barrier.clone();
+        // The waiter waits for the other writer's lock release: under the hang guard, not the
+        // product's 10 s, which a loaded machine's slow fsync can outlast.
+        let guard = teamproxy_testkit::HANG_GUARD;
         let t1 = std::thread::spawn(move || {
             b1.wait();
-            modify_gui_preferences_at(&p1, |p| p.always_on = true).unwrap();
+            modify_gui_preferences_within(&p1, guard, |p| p.always_on = true).unwrap();
         });
         let t2 = std::thread::spawn(move || {
             b2.wait();
-            modify_gui_preferences_at(&p2, |p| p.auto_update = false).unwrap();
+            modify_gui_preferences_within(&p2, guard, |p| p.auto_update = false).unwrap();
         });
         t1.join().unwrap();
         t2.join().unwrap();

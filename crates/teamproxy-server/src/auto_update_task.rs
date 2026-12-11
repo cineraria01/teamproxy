@@ -316,6 +316,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use teamproxy_core::updater::RELEASE_REPO;
     use teamproxy_platform::{SelfUpdateError, UnsupportedInstallReason, UpdateFailureKind};
+    use teamproxy_testkit::{wait_until, within};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn supported() -> SelfUpdateTarget {
@@ -427,18 +428,22 @@ mod tests {
     fn auto_update_task_two_pools_at_once_check_exactly_once() {
         let (_dir, p) = paths();
         let calls = Arc::new(AtomicUsize::new(0));
+        let finished = Arc::new(AtomicUsize::new(0));
         let barrier = Arc::new(std::sync::Barrier::new(5));
         let handles: Vec<_> = (0..5)
             .map(|_| {
-                let (p, calls, barrier) = (p.clone(), calls.clone(), barrier.clone());
+                let (p, calls, finished, barrier) = (p.clone(), calls.clone(), finished.clone(), barrier.clone());
                 std::thread::spawn(move || {
                     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
                     barrier.wait();
-                    rt.block_on(check_once(&p, "2.0.21", || async {
+                    let run = rt.block_on(check_once(&p, "2.0.21", || async {
                         calls.fetch_add(1, Ordering::SeqCst);
-                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        // The one check that runs stays in flight until the other four are done.
+                        wait_until("the other four checks", || finished.load(Ordering::SeqCst) == 4).await;
                         up_to_date()
-                    }))
+                    }));
+                    finished.fetch_add(1, Ordering::SeqCst);
+                    run
                 })
             })
             .collect();
@@ -603,12 +608,11 @@ mod tests {
             tokio::time::sleep(SLOW_SWAP).await;
             Ok(SelfUpdateOutcome::Applied { from: "2.0.21".into(), to: "2.0.22".into(), replaced: vec![] })
         };
-        let run = tokio::time::timeout(
-            Duration::from_secs(5),
+        let run = within(
+            "the loop ending right after the swap",
             run_until_applied(PoolKind::Agy, &p, Duration::ZERO, || Duration::ZERO, perform),
         )
-        .await
-        .expect("the loop ends right after the swap");
+        .await;
         assert_eq!(run, CheckRun::Applied { from: "2.0.21".into(), to: "2.0.22".into() });
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(read_auto_update_state_at(&p.state).last_applied_version.as_deref(), Some("2.0.22"));

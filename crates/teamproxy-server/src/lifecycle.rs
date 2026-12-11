@@ -1020,23 +1020,40 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::Mutex;
     use teamproxy_core::config::write_server_state;
+    use teamproxy_testkit::{closed_port, ReservedPort, HANG_GUARD, NEVER_HAPPENS};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    const FAST: LifecycleTimeouts = LifecycleTimeouts {
-        stop: Duration::from_millis(900),
-        ready: Duration::from_millis(900),
-    };
+    /// A launch that comes up: it ends on the ready signal; the deadlines only stop a hang.
+    const PATIENT: LifecycleTimeouts = LifecycleTimeouts { stop: HANG_GUARD, ready: HANG_GUARD };
+
+    /// A launch whose new server never comes up: the ready deadline firing is the outcome.
+    const NEVER_READY: LifecycleTimeouts = LifecycleTimeouts { stop: HANG_GUARD, ready: NEVER_HAPPENS };
 
     /// How many times the lifecycle finds a late-recording child's port open before the child
     /// records `.server.json`: more ready polls than a sub-second ready wait allows.
     const LATE_RECORD_PROBES: usize = 8;
 
-    fn free_port() -> u16 {
-        TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    /// Ports held for [`listen`]: nobody else can take one between the test learning its number
+    /// and the fake OS's server listening on it.
+    static RESERVED: Mutex<Vec<ReservedPort>> = Mutex::new(Vec::new());
+
+    /// A fresh port only [`listen`] opens (a probe sees it closed until then).
+    fn reserved_port() -> u16 {
+        let reserved = ReservedPort::new();
+        let port = reserved.port();
+        RESERVED.lock().unwrap_or_else(|e| e.into_inner()).push(reserved);
+        port
     }
 
+    /// Listen on a [`reserved_port`] with the very socket that held it. Each port opens once: a
+    /// closed listener's port is free again, so a server that must come up again takes a new one.
     fn listen(port: u16) -> TcpListener {
-        TcpListener::bind(("127.0.0.1", port)).unwrap()
+        let mut reserved = RESERVED.lock().unwrap_or_else(|e| e.into_inner());
+        let at = reserved
+            .iter()
+            .position(|r| r.port() == port)
+            .unwrap_or_else(|| panic!("port {port} is not reserved, or was listened on already"));
+        reserved.swap_remove(at).listen()
     }
 
     /// A temp config for `pool` on `port`, optionally a remote client.
@@ -1086,6 +1103,9 @@ mod tests {
         /// A spawned child that neither comes up nor exits: it only records `.server.json`
         /// (`start_as`) without passing the identity check or opening its port.
         spawn_hangs: bool,
+        /// With `spawn_hangs`: right after the child's record, another process with this pid
+        /// records itself for the same config — a record written while the lifecycle waits.
+        record_overwritten_by: Option<u32>,
         /// A spawned child that opens its port at once but records `.server.json` only after the
         /// lifecycle has found the port open [`LATE_RECORD_PROBES`] times — what a relay does
         /// (bind, then write the record), here slower than any short ready wait.
@@ -1215,6 +1235,9 @@ mod tests {
             if self.spawn_hangs {
                 if let Some((cfg, pid, port)) = start {
                     record_state(&cfg, pid, port);
+                    if let Some(other) = self.record_overwritten_by {
+                        record_state(&cfg, other, port);
+                    }
                 }
             } else if self.spawn_records_late {
                 if let Some((cfg, pid, port)) = start {
@@ -1294,7 +1317,7 @@ mod tests {
     #[tokio::test]
     async fn lifecycle_probe_separates_verified_process_from_open_port() {
         let dir = tempfile::tempdir().unwrap();
-        let port = free_port();
+        let port = reserved_port();
         let cfg = write_config(dir.path(), port, false);
         let (fake, ops) = fake_ops(Fake::default());
 
@@ -1314,10 +1337,10 @@ mod tests {
         let p = probe_local_server_with(&ops, &cfg, port).await;
         assert_eq!(p.verified_pid(), Some(4242));
         assert_eq!(p.sighup_target(), Some(4242));
-        drop(l);
         // Verified but its port is down (starting / draining): never signalled.
-        let p = probe_local_server_with(&ops, &cfg, port).await;
+        let p = probe_local_server_with(&ops, &cfg, closed_port()).await;
         assert!(p.running() && p.sighup_target().is_none());
+        drop(l);
 
         let mut c = TeamProxyConfig::create_default(PoolKind::Anthropic);
         c.proxy.port = 1;
@@ -1329,35 +1352,44 @@ mod tests {
     #[tokio::test]
     async fn lifecycle_wait_down_and_ready() {
         let dir = tempfile::tempdir().unwrap();
-        let port = free_port();
+        let port = reserved_port();
         let cfg = write_config(dir.path(), port, false);
         let (fake, ops) = fake_ops(Fake::default());
 
+        // The holder never lets go here: the deadline firing is the outcome.
         let held = listen(port);
-        let err = wait_until_server_down_with(&ops, &cfg, port, Duration::from_millis(300)).await;
+        let err = wait_until_server_down_with(&ops, &cfg, port, NEVER_HAPPENS).await;
         assert!(matches!(err, Err(LifecycleError::StillRunning { port: p, .. }) if p == port));
-        let release = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(200)).await;
+        // Then it lets go once the next wait has found it running (that wait's probe connects),
+        // not after a clock: the probes of the wait above are drained first.
+        held.set_nonblocking(true).unwrap();
+        while held.accept().is_ok() {}
+        held.set_nonblocking(false).unwrap();
+        let release = std::thread::spawn(move || {
+            let _ = held.accept();
             drop(held);
         });
-        wait_until_server_down_with(&ops, &cfg, port, Duration::from_secs(3)).await.unwrap();
-        release.await.unwrap();
+        wait_until_server_down_with(&ops, &cfg, port, HANG_GUARD).await.unwrap();
+        release.join().unwrap();
 
         // Relay: an open port is enough. Local pool: the port plus a verified `.server.json`.
+        // (A port that went down is free again: the server coming up takes a fresh one.)
+        let port = reserved_port();
         let l = listen(port);
-        wait_until_server_ready_with(&ops, &cfg, port, true, Duration::from_millis(300)).await.unwrap();
-        let err = wait_until_server_ready_with(&ops, &cfg, port, false, Duration::from_millis(300)).await;
+        wait_until_server_ready_with(&ops, &cfg, port, true, HANG_GUARD).await.unwrap();
+        // No `.server.json` yet: the deadline firing is the outcome.
+        let err = wait_until_server_ready_with(&ops, &cfg, port, false, NEVER_HAPPENS).await;
         assert!(matches!(err, Err(LifecycleError::NotReady { .. })), "{err:?}");
         record_state(&cfg, 7, port);
         fake.add_server(7, None);
-        wait_until_server_ready_with(&ops, &cfg, port, false, Duration::from_millis(300)).await.unwrap();
+        wait_until_server_ready_with(&ops, &cfg, port, false, HANG_GUARD).await.unwrap();
         drop(l);
     }
 
     #[tokio::test]
     async fn lifecycle_stop_nothing_running_and_unowned_port() {
         let dir = tempfile::tempdir().unwrap();
-        let port = free_port();
+        let port = reserved_port();
         let cfg = write_config(dir.path(), port, false);
         let (fake, ops) = fake_ops(Fake { default_config: cfg.clone(), ..Fake::default() });
 
@@ -1379,7 +1411,7 @@ mod tests {
     #[tokio::test]
     async fn lifecycle_stop_terminates_only_the_verified_pid() {
         let dir = tempfile::tempdir().unwrap();
-        let port = free_port();
+        let port = reserved_port();
         let cfg = write_config(dir.path(), port, false);
         let (fake, ops) = fake_ops(Fake { default_config: cfg.clone(), ..Fake::default() });
         fake.add_server(31, Some(listen(port)));
@@ -1390,13 +1422,14 @@ mod tests {
         assert_eq!(r.pid, Some(31));
         assert_eq!(fake.calls(), ["detect_legacy", "terminate 31"]);
         assert!(read_server_state(&cfg).is_none());
-        assert!(!port_accepts_tcp(port).await);
+        // Its listener is closed (a probe of the freed port could meet another test's server).
+        assert!(!fake.servers.lock().unwrap().contains_key(&31));
     }
 
     #[tokio::test]
     async fn lifecycle_stop_goes_through_owning_service_and_legacy() {
         let dir = tempfile::tempdir().unwrap();
-        let port = free_port();
+        let port = reserved_port();
         let cfg = write_config(dir.path(), port, false);
         let (fake, ops) = fake_ops(Fake {
             default_config: cfg.clone(),
@@ -1420,7 +1453,7 @@ mod tests {
     #[tokio::test]
     async fn lifecycle_stop_leaves_services_alone_for_a_foreign_config() {
         let dir = tempfile::tempdir().unwrap();
-        let port = free_port();
+        let port = closed_port();
         let cfg = write_config(dir.path(), port, false);
         let (fake, ops) = fake_ops(Fake {
             default_config: dir.path().join("default.json"),
@@ -1437,13 +1470,13 @@ mod tests {
     #[tokio::test]
     async fn lifecycle_restart_service_plan() {
         let dir = tempfile::tempdir().unwrap();
-        let port = free_port();
+        let port = reserved_port();
         let cfg = write_config(dir.path(), port, false);
         let (fake, ops) = fake_ops(Fake { default_config: cfg.clone(), ..Fake::default() });
         *fake.service.lock().unwrap() = Some(service_status(true, true, false, None));
         *fake.start_as.lock().unwrap() = Some((cfg.clone(), 61, port));
 
-        let r = restart_local_server_with(&ops, PoolKind::Anthropic, &cfg, port, &ServerLaunch::new("/bin/tp"), FAST)
+        let r = restart_local_server_with(&ops, PoolKind::Anthropic, &cfg, port, &ServerLaunch::new("/bin/tp"), PATIENT)
             .await
             .unwrap();
         assert_eq!(r.plan, RestartPlan::Service("teamproxy.claude".into()));
@@ -1454,7 +1487,7 @@ mod tests {
     #[tokio::test]
     async fn lifecycle_restart_legacy_plan() {
         let dir = tempfile::tempdir().unwrap();
-        let port = free_port();
+        let port = reserved_port();
         let cfg = write_config(dir.path(), port, false);
         let (fake, ops) = fake_ops(Fake {
             default_config: cfg.clone(),
@@ -1463,7 +1496,7 @@ mod tests {
             ..Fake::default()
         });
         *fake.start_as.lock().unwrap() = Some((cfg.clone(), 71, port));
-        let r = restart_local_server_with(&ops, PoolKind::Anthropic, &cfg, port, &ServerLaunch::new("/bin/tp"), FAST)
+        let r = restart_local_server_with(&ops, PoolKind::Anthropic, &cfg, port, &ServerLaunch::new("/bin/tp"), PATIENT)
             .await
             .unwrap();
         assert_eq!(r.plan, RestartPlan::Legacy);
@@ -1472,7 +1505,7 @@ mod tests {
 
         // Nothing came back: an error, never a silent success.
         let (_, ops) = ops_with_legacy_only(&cfg);
-        let err = restart_local_server_with(&ops, PoolKind::Anthropic, &cfg, port, &ServerLaunch::new("/bin/tp"), FAST)
+        let err = restart_local_server_with(&ops, PoolKind::Anthropic, &cfg, port, &ServerLaunch::new("/bin/tp"), PATIENT)
             .await
             .unwrap_err();
         assert!(matches!(err, LifecycleError::Os(_)), "{err:?}");
@@ -1489,15 +1522,15 @@ mod tests {
     #[tokio::test]
     async fn lifecycle_restart_daemon_plan_stops_then_spawns() {
         let dir = tempfile::tempdir().unwrap();
-        let old_port = free_port();
-        let new_port = free_port();
+        let old_port = reserved_port();
+        let new_port = reserved_port();
         let cfg = write_config(dir.path(), new_port, false);
         let (fake, ops) = fake_ops(Fake { default_config: dir.path().join("default.json"), ..Fake::default() });
         fake.add_server(81, Some(listen(old_port)));
         record_state(&cfg, 81, old_port);
         *fake.start_as.lock().unwrap() = Some((cfg.clone(), 82, new_port));
 
-        let r = restart_local_server_with(&ops, PoolKind::Anthropic, &cfg, old_port, &ServerLaunch::new("/bin/tp"), FAST)
+        let r = restart_local_server_with(&ops, PoolKind::Anthropic, &cfg, old_port, &ServerLaunch::new("/bin/tp"), PATIENT)
             .await
             .unwrap();
         assert_eq!(r.plan, RestartPlan::Daemon);
@@ -1505,21 +1538,22 @@ mod tests {
         assert!(r.stopped.as_ref().is_some_and(|s| s.pid_terminated));
         let spawn = format!("spawn claude server --config {}", cfg.display());
         assert_eq!(fake.calls(), ["terminate 81", spawn.as_str()]);
-        assert!(!port_accepts_tcp(old_port).await);
+        // The old listener is closed (the restart waited for its port to go down).
+        assert!(!fake.servers.lock().unwrap().contains_key(&81));
         assert_eq!(read_server_state(&cfg).map(|s| s.pid), Some(82));
     }
 
     #[tokio::test]
     async fn lifecycle_restart_daemon_reports_early_exit() {
         let dir = tempfile::tempdir().unwrap();
-        let port = free_port();
+        let port = closed_port();
         let cfg = write_config(dir.path(), port, false);
         let (_, ops) = fake_ops(Fake {
             default_config: dir.path().join("default.json"),
             spawn_exits: true,
             ..Fake::default()
         });
-        let err = restart_local_server_with(&ops, PoolKind::Anthropic, &cfg, port, &ServerLaunch::new("/bin/tp"), FAST)
+        let err = restart_local_server_with(&ops, PoolKind::Anthropic, &cfg, port, &ServerLaunch::new("/bin/tp"), PATIENT)
             .await
             .unwrap_err();
         assert!(matches!(err, LifecycleError::ExitedEarly { .. }), "{err:?}");
@@ -1529,7 +1563,7 @@ mod tests {
     #[tokio::test]
     async fn lifecycle_daemon_not_ready_kills_the_spawned_child_and_its_record() {
         let dir = tempfile::tempdir().unwrap();
-        let port = free_port();
+        let port = closed_port();
         let cfg = write_config(dir.path(), port, false);
         let (fake, ops) = fake_ops(Fake {
             default_config: dir.path().join("default.json"),
@@ -1537,7 +1571,7 @@ mod tests {
             ..Fake::default()
         });
         *fake.start_as.lock().unwrap() = Some((cfg.clone(), 83, port));
-        let err = restart_local_server_with(&ops, PoolKind::Anthropic, &cfg, port, &ServerLaunch::new("/bin/tp"), FAST)
+        let err = restart_local_server_with(&ops, PoolKind::Anthropic, &cfg, port, &ServerLaunch::new("/bin/tp"), NEVER_READY)
             .await
             .unwrap_err();
         assert!(matches!(err, LifecycleError::NotReady { port: p, .. } if p == port), "{err:?}");
@@ -1549,17 +1583,12 @@ mod tests {
         let (fake, ops) = fake_ops(Fake {
             default_config: dir.path().join("default.json"),
             spawn_hangs: true,
+            record_overwritten_by: Some(99),
             ..Fake::default()
         });
         *fake.start_as.lock().unwrap() = Some((cfg.clone(), 84, port));
         let launch = ServerLaunch::new("/bin/tp");
-        let cfg2 = cfg.clone();
-        let race = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            record_state(&cfg2, 99, port);
-        });
-        let err = restart_local_server_with(&ops, PoolKind::Anthropic, &cfg, port, &launch, FAST).await.unwrap_err();
-        race.await.unwrap();
+        let err = restart_local_server_with(&ops, PoolKind::Anthropic, &cfg, port, &launch, NEVER_READY).await.unwrap_err();
         assert!(matches!(err, LifecycleError::NotReady { .. }), "{err:?}");
         assert_eq!(*fake.killed.lock().unwrap(), [84]);
         assert_eq!(read_server_state(&cfg).map(|s| s.pid), Some(99));
@@ -1568,7 +1597,7 @@ mod tests {
     #[tokio::test]
     async fn lifecycle_relay_daemon_is_ready_only_once_its_record_names_the_child() {
         let dir = tempfile::tempdir().unwrap();
-        let port = free_port();
+        let port = reserved_port();
         let cfg = write_config(dir.path(), port, true);
         let (fake, ops) = fake_ops(Fake {
             default_config: dir.path().join("default.json"),
@@ -1576,7 +1605,7 @@ mod tests {
             ..Fake::default()
         });
         *fake.start_as.lock().unwrap() = Some((cfg.clone(), 85, port));
-        let report = restart_local_server_with(&ops, PoolKind::Anthropic, &cfg, port, &ServerLaunch::new("/bin/tp"), FAST)
+        let report = restart_local_server_with(&ops, PoolKind::Anthropic, &cfg, port, &ServerLaunch::new("/bin/tp"), PATIENT)
             .await
             .unwrap();
         assert_eq!(report.plan, RestartPlan::Daemon);
@@ -1593,8 +1622,8 @@ mod tests {
     #[tokio::test]
     async fn lifecycle_start_with_port_override_runs_a_daemon_beside_an_installed_service() {
         let dir = tempfile::tempdir().unwrap();
-        let cfg_port = free_port();
-        let want = free_port();
+        let cfg_port = reserved_port();
+        let want = reserved_port();
         let cfg = write_config(dir.path(), cfg_port, false);
         // The installed, enabled (not running) OS service runs this config on `cfg_port`.
         let (fake, ops) = fake_ops(Fake { default_config: cfg.clone(), ..Fake::default() });
@@ -1602,10 +1631,10 @@ mod tests {
         *fake.start_as.lock().unwrap() = Some((cfg.clone(), 86, want));
 
         let t0 = std::time::Instant::now();
-        let r = start_local_server_with(&ops, PoolKind::Anthropic, &cfg, want, &override_launch(want), FAST)
+        let r = start_local_server_with(&ops, PoolKind::Anthropic, &cfg, want, &override_launch(want), PATIENT)
             .await
             .unwrap();
-        assert!(t0.elapsed() < FAST.ready, "no wait for a port the service never binds");
+        assert!(t0.elapsed() < PATIENT.ready, "no wait for a port the service never binds");
         assert_eq!(r.plan, RestartPlan::Daemon);
         assert_eq!(r.port, want);
         let spawn = format!("spawn claude server --config {} --port {want}", cfg.display());
@@ -1617,14 +1646,14 @@ mod tests {
         // A loaded-but-stopped legacy LaunchAgent is likewise never booted out on Start + override.
         let dir = tempfile::tempdir().unwrap();
         let cfg = write_config(dir.path(), cfg_port, false);
-        let want2 = free_port();
+        let want2 = reserved_port();
         let (fake, ops) = fake_ops(Fake {
             default_config: cfg.clone(),
             legacy: vec![legacy(true, false, None)],
             ..Fake::default()
         });
         *fake.start_as.lock().unwrap() = Some((cfg.clone(), 88, want2));
-        let r = start_local_server_with(&ops, PoolKind::Anthropic, &cfg, want2, &override_launch(want2), FAST)
+        let r = start_local_server_with(&ops, PoolKind::Anthropic, &cfg, want2, &override_launch(want2), PATIENT)
             .await
             .unwrap();
         assert_eq!(r.plan, RestartPlan::Daemon);
@@ -1637,7 +1666,7 @@ mod tests {
         let (fake, ops) = fake_ops(Fake { default_config: cfg.clone(), ..Fake::default() });
         *fake.service.lock().unwrap() = Some(service_status(true, true, false, None));
         *fake.start_as.lock().unwrap() = Some((cfg.clone(), 87, cfg_port));
-        let r = start_local_server_with(&ops, PoolKind::Anthropic, &cfg, cfg_port, &ServerLaunch::new("/bin/tp"), FAST)
+        let r = start_local_server_with(&ops, PoolKind::Anthropic, &cfg, cfg_port, &ServerLaunch::new("/bin/tp"), PATIENT)
             .await
             .unwrap();
         assert_eq!(r.plan, RestartPlan::Service("teamproxy.claude".into()));
@@ -1651,13 +1680,13 @@ mod tests {
     #[tokio::test]
     async fn lifecycle_start_with_port_override_never_stops_a_running_service_or_legacy() {
         let dir = tempfile::tempdir().unwrap();
-        let cfg_port = free_port();
+        let cfg_port = closed_port();
         let cfg = write_config(dir.path(), cfg_port, false);
 
         // Running OS service with NO `.server.json` (unverified): refused, never stopped.
         let (fake, ops) = fake_ops(Fake { default_config: cfg.clone(), ..Fake::default() });
         *fake.service.lock().unwrap() = Some(service_status(true, true, true, Some(91)));
-        let err = start_local_server_with(&ops, PoolKind::Anthropic, &cfg, free_port(), &override_launch(free_port()), FAST)
+        let err = start_local_server_with(&ops, PoolKind::Anthropic, &cfg, closed_port(), &override_launch(closed_port()), PATIENT)
             .await
             .unwrap_err();
         assert_eq!(err, LifecycleError::OverrideNeedsDaemon { owner: RestartPlan::Service("teamproxy.claude".into()) });
@@ -1669,7 +1698,7 @@ mod tests {
             legacy: vec![legacy(true, true, Some(92))],
             ..Fake::default()
         });
-        let err = start_local_server_with(&ops, PoolKind::Anthropic, &cfg, free_port(), &override_launch(free_port()), FAST)
+        let err = start_local_server_with(&ops, PoolKind::Anthropic, &cfg, closed_port(), &override_launch(closed_port()), PATIENT)
             .await
             .unwrap_err();
         assert_eq!(err, LifecycleError::OverrideNeedsDaemon { owner: RestartPlan::Legacy });
@@ -1679,7 +1708,7 @@ mod tests {
     #[tokio::test]
     async fn lifecycle_daemon_ready_requires_record_to_name_the_spawned_child_pid() {
         let dir = tempfile::tempdir().unwrap();
-        let port = free_port();
+        let port = reserved_port();
         let cfg = write_config(dir.path(), port, false);
         let (fake, ops) = fake_ops(Fake {
             default_config: dir.path().join("default.json"),
@@ -1692,7 +1721,7 @@ mod tests {
         fake.add_server(99, Some(listen(port)));
         record_state(&cfg, 99, port);
         *fake.start_as.lock().unwrap() = Some((dir.path().join("ignored.json"), 98, port));
-        let err = start_local_server_with(&ops, PoolKind::Anthropic, &cfg, port, &ServerLaunch::new("/bin/tp"), FAST)
+        let err = start_local_server_with(&ops, PoolKind::Anthropic, &cfg, port, &ServerLaunch::new("/bin/tp"), NEVER_READY)
             .await
             .unwrap_err();
         assert!(matches!(err, LifecycleError::NotReady { .. }), "{err:?}");
@@ -1703,7 +1732,7 @@ mod tests {
     #[tokio::test]
     async fn lifecycle_restart_with_port_override_refuses_a_service_owner_at_once() {
         let dir = tempfile::tempdir().unwrap();
-        let cfg_port = free_port();
+        let cfg_port = reserved_port();
         let cfg = write_config(dir.path(), cfg_port, false);
         let (fake, ops) = fake_ops(Fake { default_config: cfg.clone(), ..Fake::default() });
         *fake.service.lock().unwrap() = Some(service_status(true, true, true, Some(88)));
@@ -1711,10 +1740,10 @@ mod tests {
         record_state(&cfg, 88, cfg_port);
 
         let t0 = std::time::Instant::now();
-        let err = restart_local_server_with(&ops, PoolKind::Anthropic, &cfg, cfg_port, &override_launch(free_port()), FAST)
+        let err = restart_local_server_with(&ops, PoolKind::Anthropic, &cfg, cfg_port, &override_launch(closed_port()), PATIENT)
             .await
             .unwrap_err();
-        assert!(t0.elapsed() < FAST.ready, "refused at once, not after the ready wait");
+        assert!(t0.elapsed() < PATIENT.ready, "refused at once, not after the ready wait");
         assert_eq!(err, LifecycleError::OverrideNeedsDaemon { owner: RestartPlan::Service("teamproxy.claude".into()) });
         assert!(err.to_string().contains("teamproxy.claude") && err.to_string().contains("--port"), "{err}");
         // Nothing was stopped, restarted or spawned: the service keeps serving.
@@ -1724,7 +1753,7 @@ mod tests {
         // A legacy owner is refused the same way.
         let (fake, ops) = ops_with_legacy_only(&cfg);
         fake.servers.lock().unwrap().clear();
-        let err = restart_local_server_with(&ops, PoolKind::Anthropic, &cfg, cfg_port, &override_launch(free_port()), FAST)
+        let err = restart_local_server_with(&ops, PoolKind::Anthropic, &cfg, cfg_port, &override_launch(closed_port()), PATIENT)
             .await
             .unwrap_err();
         assert_eq!(err, LifecycleError::OverrideNeedsDaemon { owner: RestartPlan::Legacy });
@@ -1734,7 +1763,7 @@ mod tests {
     #[tokio::test]
     async fn lifecycle_local_server_owned_only_for_verified_pid_or_owning_service() {
         let dir = tempfile::tempdir().unwrap();
-        let port = free_port();
+        let port = reserved_port();
         let cfg = write_config(dir.path(), port, false);
         let _held = listen(port);
 
@@ -1863,7 +1892,7 @@ mod tests {
         assert_eq!(seen.lock().unwrap().len(), before);
         task.abort();
 
-        let down = free_port();
+        let down = closed_port();
         let idle_dir = tempfile::tempdir().unwrap();
         let idle_cfg = write_config(idle_dir.path(), down, false);
         assert_eq!(
@@ -1927,7 +1956,7 @@ mod tests {
     async fn lifecycle_update_switch_restarts_an_idle_server_on_the_given_binary() {
         let dir = tempfile::tempdir().unwrap();
         let (old_port, seen, task) = status_stub_once(serde_json::json!({"requests": {"active": 0}})).await;
-        let new_port = free_port();
+        let new_port = reserved_port();
         let cfg = write_config(dir.path(), new_port, false);
         assert_eq!(cfg, pool_config_path(dir.path(), PoolKind::Anthropic));
         let (fake, ops) = fake_ops(Fake { default_config: dir.path().join("default.json"), ..Fake::default() });
@@ -1935,7 +1964,7 @@ mod tests {
         record_state(&cfg, 81, old_port);
         *fake.start_as.lock().unwrap() = Some((cfg.clone(), 82, new_port));
 
-        let out = switch_idle_servers_after_update_with(&ops, dir.path(), &ServerLaunch::new("/new/teamproxy"), FAST).await;
+        let out = switch_idle_servers_after_update_with(&ops, dir.path(), &ServerLaunch::new("/new/teamproxy"), PATIENT).await;
         assert_eq!(
             out,
             [UpdateServerSwitch {
@@ -1960,7 +1989,7 @@ mod tests {
         let (fake, ops) = fake_ops(Fake { default_config: dir.path().join("default.json"), ..Fake::default() });
         fake.add_server(91, None);
         record_state(&cfg, 91, port);
-        let out = switch_idle_servers_after_update_with(&ops, dir.path(), &ServerLaunch::new("/bin/tp"), FAST).await;
+        let out = switch_idle_servers_after_update_with(&ops, dir.path(), &ServerLaunch::new("/bin/tp"), PATIENT).await;
         assert_eq!(out, [UpdateServerSwitch { pool: PoolKind::Anthropic, outcome: UpdateServerOutcome::Busy { active: 2 } }]);
         assert!(fake.calls().is_empty(), "a busy server is never stopped: {:?}", fake.calls());
         task.abort();
@@ -1972,7 +2001,7 @@ mod tests {
         let (fake, ops) = fake_ops(Fake { default_config: dir.path().join("default.json"), ..Fake::default() });
         fake.add_server(92, None);
         record_state(&cfg, 92, port);
-        let out = switch_idle_servers_after_update_with(&ops, dir.path(), &ServerLaunch::new("/bin/tp"), FAST).await;
+        let out = switch_idle_servers_after_update_with(&ops, dir.path(), &ServerLaunch::new("/bin/tp"), PATIENT).await;
         assert_eq!(out, [UpdateServerSwitch { pool: PoolKind::Anthropic, outcome: UpdateServerOutcome::Unknown }]);
         assert!(fake.calls().is_empty());
         task.abort();
@@ -1982,7 +2011,7 @@ mod tests {
         let (port, seen, task) = status_stub_once(serde_json::json!({"requests": {"active": 0}})).await;
         write_config(dir.path(), port, false);
         let (fake, ops) = fake_ops(Fake { default_config: dir.path().join("default.json"), ..Fake::default() });
-        let out = switch_idle_servers_after_update_with(&ops, dir.path(), &ServerLaunch::new("/bin/tp"), FAST).await;
+        let out = switch_idle_servers_after_update_with(&ops, dir.path(), &ServerLaunch::new("/bin/tp"), PATIENT).await;
         assert!(out.is_empty(), "{out:?}");
         assert!(fake.calls().is_empty());
         assert!(seen.lock().unwrap().is_empty(), "no status request to a foreign holder");
@@ -1991,7 +2020,7 @@ mod tests {
         // No config at all: nothing.
         let empty = tempfile::tempdir().unwrap();
         let (_, ops) = fake_ops(Fake::default());
-        assert!(switch_idle_servers_after_update_with(&ops, empty.path(), &ServerLaunch::new("/bin/tp"), FAST)
+        assert!(switch_idle_servers_after_update_with(&ops, empty.path(), &ServerLaunch::new("/bin/tp"), PATIENT)
             .await
             .is_empty());
     }
@@ -2022,7 +2051,7 @@ mod tests {
         fake.add_server(95, None);
         record_state(&cfg, 95, port);
 
-        let out = switch_idle_servers_after_update_with(&ops, dir.path(), &ServerLaunch::new("/bin/tp"), FAST).await;
+        let out = switch_idle_servers_after_update_with(&ops, dir.path(), &ServerLaunch::new("/bin/tp"), PATIENT).await;
         assert_eq!(
             out,
             [UpdateServerSwitch { pool: PoolKind::Anthropic, outcome: UpdateServerOutcome::Busy { active: 2 } }]

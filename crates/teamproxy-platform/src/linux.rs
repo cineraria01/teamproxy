@@ -1270,6 +1270,7 @@ pub(crate) fn extract_macos_app_zip(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use teamproxy_testkit::HANG_GUARD;
 
     fn unit_config(env_value: &str) -> ServiceConfig {
         ServiceConfig {
@@ -1622,16 +1623,10 @@ mod tests {
         let mut child = Command::new("true").spawn().unwrap();
         let pid = child.id();
         // Not reaped yet: once it exits it stays a zombie (`Z`) with `/proc/<pid>` still present.
-        let mut zombie = false;
-        for _ in 0..200 {
+        teamproxy_testkit::wait_until_blocking("the exited child to become a zombie", || {
             let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
-            if proc_stat_state(&stat) == Some('Z') {
-                zombie = true;
-                break;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-        assert!(zombie, "child should become a zombie before being reaped");
+            proc_stat_state(&stat) == Some('Z')
+        });
         assert!(Path::new(&format!("/proc/{pid}")).exists());
         assert!(!is_process_alive(pid));
         child.wait().unwrap();
@@ -1773,15 +1768,9 @@ mod tests {
         assert!(left.is_empty(), "scratch dir/script left behind: {left:?}");
     }
 
-    fn gone_within(pid: u32, limit: Duration) -> bool {
-        let deadline = std::time::Instant::now() + limit;
-        while std::time::Instant::now() < deadline {
-            if !is_process_alive(pid) {
-                return true;
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
-        !is_process_alive(pid)
+    /// Wait until the killed `pid` is gone (a process the tree kill missed fails the hang guard).
+    fn wait_gone(pid: u32, what: &str) {
+        teamproxy_testkit::wait_until_blocking(&format!("{what} {pid} to be gone"), || !is_process_alive(pid));
     }
 
     fn run_collect(
@@ -1802,7 +1791,7 @@ mod tests {
         script: &str,
         timeout: Duration,
         cancel_on_start: bool,
-    ) -> (crate::InstallerRunResult, u32, Duration) {
+    ) -> (crate::InstallerRunResult, Option<u32>, Duration) {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::Arc;
         let parent = fresh_dir("inst-stop");
@@ -1826,13 +1815,13 @@ mod tests {
         .unwrap();
         let elapsed = started.elapsed();
         assert_no_scratch_left(&parent.0);
-        (res, pid.expect("grandchild pid printed"), elapsed)
+        (res, pid, elapsed)
     }
 
     #[test]
     fn installer_success_forwards_lines_and_cleans_up() {
         let parent = fresh_dir("inst-ok");
-        let (res, lines) = run_collect("echo one\necho two\n", &installer_opts(&parent.0, Duration::from_secs(30)));
+        let (res, lines) = run_collect("echo one\necho two\n", &installer_opts(&parent.0, HANG_GUARD));
         assert_eq!(lines, vec!["one", "two"]);
         assert_eq!(
             res,
@@ -1853,7 +1842,7 @@ mod tests {
         let parent = fresh_dir("inst-exit3");
         let (res, lines) = run_collect(
             "echo out-line\necho err-line >&2\nexit 3\n",
-            &installer_opts(&parent.0, Duration::from_secs(30)),
+            &installer_opts(&parent.0, HANG_GUARD),
         );
         assert_eq!(res.exit_code, Some(3));
         assert!(!res.success && !res.cancelled && !res.timed_out);
@@ -1868,7 +1857,7 @@ mod tests {
         use std::sync::{Arc, Mutex};
         let parent = fresh_dir("inst-env");
         let home = fresh_dir("inst-env-home");
-        let mut o = installer_opts(&parent.0, Duration::from_secs(30));
+        let mut o = installer_opts(&parent.0, HANG_GUARD);
         o.extra_env = vec![
             ("HOME".into(), home.0.clone().into_os_string()),
             ("TEAMCLAUDE_PROBE".into(), "leak".into()),
@@ -1924,7 +1913,7 @@ read -r line || echo "stdin=eof"
         let mut session = None;
         let res = crate::run_installer_script_with(
             &script,
-            &installer_opts(&parent.0, Duration::from_secs(30)),
+            &installer_opts(&parent.0, HANG_GUARD),
             Arc::new(AtomicBool::new(false)),
             |l| {
                 if lines.is_empty() {
@@ -1948,7 +1937,7 @@ read -r line || echo "stdin=eof"
     fn installer_long_line_is_cut_not_split() {
         let parent = fresh_dir("inst-long");
         let script = "printf '%9000s\\n' '' | tr ' ' b\nprintf '가%.0s' $(seq 1 3000)\necho\necho after\n";
-        let (res, lines) = run_collect(script, &installer_opts(&parent.0, Duration::from_secs(30)));
+        let (res, lines) = run_collect(script, &installer_opts(&parent.0, HANG_GUARD));
         assert!(res.success, "{res:?}");
         assert_eq!(lines.len(), 3, "a long line stays one line");
         for line in &lines[..2] {
@@ -1970,7 +1959,7 @@ read -r line || echo "stdin=eof"
         let script = format!(
             "i=0\nwhile [ $i -lt {total} ]; do echo \"l$i\"; i=$((i+1)); done\necho 'fatal: reason'\n"
         );
-        let (res, lines) = run_collect(&script, &installer_opts(&parent.0, Duration::from_secs(60)));
+        let (res, lines) = run_collect(&script, &installer_opts(&parent.0, HANG_GUARD));
         assert!(res.success && res.truncated, "{res:?}");
         let dropped = total + 1 - crate::INSTALLER_MAX_LINES;
         let omitted = dropped - crate::INSTALLER_TAIL_LINES;
@@ -1987,7 +1976,7 @@ read -r line || echo "stdin=eof"
     fn installer_total_byte_cap_truncates() {
         let parent = fresh_dir("inst-bytes");
         let script = "line=$(printf '%4000s' '' | tr ' ' a)\ni=0\nwhile [ $i -lt 300 ]; do echo \"$line\"; i=$((i+1)); done\n";
-        let (res, lines) = run_collect(script, &installer_opts(&parent.0, Duration::from_secs(60)));
+        let (res, lines) = run_collect(script, &installer_opts(&parent.0, HANG_GUARD));
         assert!(res.success && res.truncated, "{res:?}");
         let live = crate::INSTALLER_MAX_TOTAL_BYTES / 4000;
         assert_eq!(res.lines_emitted, live + 1 + crate::INSTALLER_TAIL_LINES);
@@ -1999,45 +1988,49 @@ read -r line || echo "stdin=eof"
     #[test]
     fn installer_cancel_kills_the_whole_tree() {
         let script = "sleep 300 &\necho \"$!\"\necho started\nwait\n";
-        let (res, pid, elapsed) = run_until_stopped(script, Duration::from_secs(120), true);
+        let (res, pid, elapsed) = run_until_stopped(script, HANG_GUARD, true);
         assert!(res.cancelled && !res.timed_out && !res.success, "{res:?}");
         assert_eq!(res.exit_code, None);
-        assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
-        assert!(gone_within(pid, Duration::from_secs(5)), "grandchild {pid} orphaned");
+        // Never waited out the run's deadline (nor the 300 s grandchild).
+        assert!(elapsed < HANG_GUARD, "{elapsed:?}");
+        wait_gone(pid.expect("grandchild pid printed"), "grandchild");
     }
 
     #[test]
     fn installer_timeout_kills_the_whole_tree() {
+        // The script never ends on its own, so the deadline firing is the only outcome.
         let script = "sleep 300 &\necho \"$!\"\necho started\nwait\n";
         let (res, pid, elapsed) = run_until_stopped(script, Duration::from_millis(1500), false);
         assert!(res.timed_out && !res.cancelled && !res.success, "{res:?}");
         assert_eq!(res.exit_code, None);
         assert!(elapsed >= Duration::from_millis(1500));
-        assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
-        assert!(gone_within(pid, Duration::from_secs(5)), "grandchild {pid} orphaned");
+        // The deadline counts from the spawn: a machine too loaded to start the shell before it
+        // has no grandchild to check, and the run still had to end as timed out.
+        if let Some(pid) = pid {
+            wait_gone(pid, "grandchild");
+        }
     }
 
     #[test]
     fn installer_cancel_escalates_to_sigkill_for_a_term_ignoring_child() {
         let script = "( trap '' TERM; sleep 300 ) &\necho \"$!\"\necho started\nwait\n";
-        let (res, pid, elapsed) = run_until_stopped(script, Duration::from_secs(120), true);
-        assert!(res.cancelled, "{res:?}");
-        assert!(elapsed < Duration::from_secs(15), "{elapsed:?}");
-        assert!(gone_within(pid, Duration::from_secs(5)), "TERM-ignoring {pid} orphaned");
+        let (res, pid, elapsed) = run_until_stopped(script, HANG_GUARD, true);
+        assert!(res.cancelled && !res.timed_out, "{res:?}");
+        assert!(elapsed < HANG_GUARD, "{elapsed:?}");
+        wait_gone(pid.expect("grandchild pid printed"), "TERM-ignoring");
     }
 
     #[test]
     fn installer_background_leftover_is_swept_after_a_normal_exit() {
         let parent = fresh_dir("inst-leftover");
-        let started = std::time::Instant::now();
         let (res, lines) = run_collect(
             "sleep 300 &\necho \"$!\"\necho done\n",
-            &installer_opts(&parent.0, Duration::from_secs(120)),
+            &installer_opts(&parent.0, HANG_GUARD),
         );
+        // Success (not timed out): the normal exit never waited for the 300 s leftover.
         assert!(res.success, "{res:?}");
-        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
         let pid: u32 = lines[0].parse().unwrap();
-        assert!(gone_within(pid, Duration::from_secs(5)), "background {pid} orphaned");
+        wait_gone(pid, "background");
         assert_no_scratch_left(&parent.0);
     }
 
@@ -2048,7 +2041,7 @@ read -r line || echo "stdin=eof"
         let parent = fresh_dir("inst-panic");
         let pid = Arc::new(Mutex::new(None));
         let seen = Arc::clone(&pid);
-        let o = installer_opts(&parent.0, Duration::from_secs(120));
+        let o = installer_opts(&parent.0, HANG_GUARD);
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             crate::run_installer_script_with(
                 "sleep 300 &\necho \"$!\"\nwait\n",
@@ -2062,7 +2055,7 @@ read -r line || echo "stdin=eof"
         }));
         assert!(outcome.is_err());
         let pid = pid.lock().unwrap().expect("grandchild pid printed");
-        assert!(gone_within(pid, Duration::from_secs(5)), "grandchild {pid} orphaned");
+        wait_gone(pid, "grandchild");
         assert_no_scratch_left(&parent.0);
     }
 

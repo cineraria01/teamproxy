@@ -510,7 +510,7 @@ pub(crate) mod test_support {
 mod tests {
     use super::*;
     use serde_json::json;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use teamproxy_testkit::{raw_http, HANG_GUARD};
     use tokio::net::TcpStream;
 
     #[test]
@@ -589,49 +589,42 @@ mod tests {
         assert!(callback_target_url("localhost:80").is_none());
     }
 
-    async fn send_raw(port: u16, request: &str) -> String {
-        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        s.write_all(request.as_bytes()).await.unwrap();
-        let mut out = String::new();
-        let _ = s.read_to_string(&mut out).await;
-        out
-    }
-
     #[tokio::test]
     async fn callback_server_is_not_blocked_by_an_idle_preconnect() {
         let server = OAuthCallbackServer::start("st".to_string(), None).await.unwrap();
         let port = server.port;
-        // A browser preconnect: open, send nothing, keep it open.
+        // A browser preconnect: open, send nothing, keep it open. Its handshake is done, so it is
+        // ahead of the real request in the accept queue.
         let _idle = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
         let started = std::time::Instant::now();
-        let resp = send_raw(port, "GET /callback?code=abc&state=st HTTP/1.1\r\nHost: x\r\n\r\n").await;
+        let resp = raw_http(port, b"GET /callback?code=abc&state=st HTTP/1.1\r\nHost: x\r\n\r\n").await;
         assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
-        let code = server.wait_for_code(Duration::from_secs(5)).await.unwrap();
+        let code = server.wait_for_code(HANG_GUARD).await.unwrap();
         assert_eq!(code, "abc");
-        assert!(started.elapsed() < Duration::from_secs(3), "preconnect stalled the accept loop");
+        // An accept loop the preconnect blocked would sit out its whole read timeout first.
+        assert!(started.elapsed() < CALLBACK_READ_TIMEOUT, "preconnect stalled the accept loop");
     }
 
     #[tokio::test]
     async fn callback_server_accepts_absolute_form_target_and_checks_state() {
         let server = OAuthCallbackServer::start("st".to_string(), None).await.unwrap();
         let port = server.port;
-        let resp = send_raw(
+        let resp = raw_http(
             port,
-            &format!("GET http://localhost:{port}/callback?code=xyz&state=st HTTP/1.1\r\n\r\n"),
+            format!("GET http://localhost:{port}/callback?code=xyz&state=st HTTP/1.1\r\n\r\n").as_bytes(),
         )
         .await;
         assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
-        assert_eq!(server.wait_for_code(Duration::from_secs(5)).await.unwrap(), "xyz");
+        assert_eq!(server.wait_for_code(HANG_GUARD).await.unwrap(), "xyz");
 
         // A wrong state is answered 400 and does not end the login: the real callback still wins.
         let server = OAuthCallbackServer::start("st".to_string(), None).await.unwrap();
         let port = server.port;
-        let resp = send_raw(port, "GET /callback?code=xyz&state=other HTTP/1.1\r\n\r\n").await;
+        let resp = raw_http(port, b"GET /callback?code=xyz&state=other HTTP/1.1\r\n\r\n").await;
         assert!(resp.starts_with("HTTP/1.1 400"), "{resp}");
-        let resp = send_raw(port, "GET /callback?code=good&state=st HTTP/1.1\r\n\r\n").await;
+        let resp = raw_http(port, b"GET /callback?code=good&state=st HTTP/1.1\r\n\r\n").await;
         assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
-        assert_eq!(server.wait_for_code(Duration::from_secs(5)).await.unwrap(), "good");
+        assert_eq!(server.wait_for_code(HANG_GUARD).await.unwrap(), "good");
     }
 
     #[tokio::test]
@@ -646,7 +639,7 @@ mod tests {
             "GET /callback?code=evil HTTP/1.1\r\n\r\n",
             "GET /callback?code=evil&state=ST HTTP/1.1\r\n\r\n",
         ] {
-            let resp = send_raw(port, forged).await;
+            let resp = raw_http(port, forged.as_bytes()).await;
             assert!(resp.starts_with("HTTP/1.1 400"), "{forged}: {resp}");
             let content_length: usize = resp
                 .lines()
@@ -657,13 +650,13 @@ mod tests {
             assert_eq!(resp.split("\r\n\r\n").nth(1).unwrap().len(), content_length);
         }
         // The provider's own error with the right state still settles the login, redacted.
-        let resp = send_raw(
+        let resp = raw_http(
             port,
-            "GET /callback?error=denied&error_description=refresh_token%3Drt-leak&state=st HTTP/1.1\r\n\r\n",
+            b"GET /callback?error=denied&error_description=refresh_token%3Drt-leak&state=st HTTP/1.1\r\n\r\n",
         )
         .await;
         assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
-        let err = server.wait_for_code(Duration::from_secs(5)).await.unwrap_err().to_string();
+        let err = server.wait_for_code(HANG_GUARD).await.unwrap_err().to_string();
         assert!(err.starts_with("OAuth error: denied"), "{err}");
         assert!(!err.contains("rt-leak"), "{err}");
     }

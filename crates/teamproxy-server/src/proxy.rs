@@ -5335,6 +5335,7 @@ fn normalize_codex_upstream_target(target: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use teamproxy_testkit::{closed_port, wait_until, HANG_GUARD};
 
     fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
         let mut h = HeaderMap::new();
@@ -5590,7 +5591,7 @@ mod tests {
             ..Default::default()
         }];
         let proxy = start_proxy_server(cfg, None, false).await.unwrap();
-        let client = teamproxy_core::tls::build_http_client(Some(Duration::from_secs(10)), false).unwrap();
+        let client = teamproxy_core::tls::build_http_client(Some(HANG_GUARD), false).unwrap();
         let basic = |pass: &str| {
             use base64::Engine;
             format!(
@@ -5719,13 +5720,7 @@ mod tests {
     }
 
     async fn wait_saves_done(p: &TokenPersister) {
-        for _ in 0..250 {
-            if p.pending.load(Ordering::Acquire) == 0 {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        panic!("token saves never finished");
+        wait_until("the token saves", || p.pending.load(Ordering::Acquire) == 0).await;
     }
 
     #[tokio::test]
@@ -6106,7 +6101,7 @@ mod tests {
     }
 
     async fn agy_generate(proxy: &ProxyHandle, body: &str) -> (StatusCode, Option<String>, Value) {
-        let client = teamproxy_core::tls::build_http_client(Some(Duration::from_secs(20)), false).unwrap();
+        let client = teamproxy_core::tls::build_http_client(Some(HANG_GUARD), false).unwrap();
         let resp = client
             .post(format!("{}{GEN}", proxy.base_url()))
             .header("content-type", "application/json")
@@ -6175,7 +6170,7 @@ mod tests {
             None,
         );
         let held = am
-            .acquire_account(None, 1_000, None, Some("gemini-3-pro"), None)
+            .acquire_account(None, HANG_GUARD.as_millis() as u64, None, Some("gemini-3-pro"), None)
             .await
             .expect("agy-1 has a free slot");
         assert_eq!(held.name, "agy-1");
@@ -6275,13 +6270,14 @@ mod tests {
             .unwrap();
         let am = proxy.account_manager.clone();
         let id1 = id_named(&proxy, "agy-1");
+        let held_5h_reset = now_ms() + 3_600_000;
         am.update_agy_quota(
             id1,
             teamproxy_core::providers::agy::AgyGroups {
                 gemini: teamproxy_core::providers::agy::AgyGroupQuota {
                     five_hour: teamproxy_core::providers::agy::AgyWindow {
                         utilization: Some(0.20),
-                        reset: Some(now_ms() + 3_600_000),
+                        reset: Some(held_5h_reset),
                     },
                     weekly: teamproxy_core::providers::agy::AgyWindow {
                         utilization: Some(0.985),
@@ -6297,21 +6293,20 @@ mod tests {
         let (status, _, body) = agy_generate(&proxy, GEMINI_BODY).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["auth"], "bearer agy-tok-2");
-        let blocked = |am: &AccountManager| {
+        let gemini = |am: &AccountManager| {
             let st = am.get_status(true);
             st["accounts"].as_array().unwrap().iter().find(|a| a["name"] == "agy-1").unwrap()["quota"]
-                ["agyGroups"]["gemini"]["blockedUntil"]
-                .as_i64()
+                ["agyGroups"]["gemini"]
+                .clone()
         };
+        let blocked = |am: &AccountManager| gemini(am)["blockedUntil"].as_i64();
         assert_eq!(blocked(&am), None, "a single capacity 429 is not a weekly block");
-        for _ in 0..200 {
-            if up.hits("/v1internal:retrieveUserQuotaSummary", "bearer agy-tok-1") > 0 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        // The re-read has landed once its 5 h window (reset days away) replaced the held one.
+        wait_until("the post-429 quota re-read to land", || {
+            gemini(&am)["fiveHour"]["reset"].as_i64() != Some(held_5h_reset)
+        })
+        .await;
         assert_eq!(up.hits("/v1internal:retrieveUserQuotaSummary", "bearer agy-tok-1"), 1);
-        tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(
             blocked(&am).is_none_or(|b| b < reset),
             "the measured meter below the threshold never blocks until the weekly reset"
@@ -6408,10 +6403,7 @@ mod tests {
     #[tokio::test]
     async fn agy_inference_fails_over_when_the_connection_was_never_made() {
         // A port nobody listens on: every connect is refused, so nothing was ever sent.
-        let port = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap().port()
-        };
+        let port = closed_port();
         let tmp = tempfile::tempdir().unwrap();
         let proxy = start_proxy_server(agy_cfg(port, 2, tmp.path()), None, false)
             .await
@@ -6485,7 +6477,7 @@ mod tests {
         let am = proxy.account_manager.clone();
         // agy-1 is healthy but its only slot is busy; agy-2's quota state is not known yet.
         let held = am
-            .acquire_account(None, 1_000, None, Some("gemini-3-pro"), None)
+            .acquire_account(None, HANG_GUARD.as_millis() as u64, None, Some("gemini-3-pro"), None)
             .await
             .expect("agy-1 has a free slot");
         assert_eq!(held.name, "agy-1");
@@ -6509,7 +6501,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let mut cfg = agy_cfg(up.port, 2, tmp.path());
         cfg.continuity_mode = Some(true);
-        cfg.continuity_max_wait_ms = Some(3_000);
+        // Long enough that a request which did wait could never pass the bound below.
+        let max_wait = Duration::from_secs(30);
+        cfg.continuity_max_wait_ms = Some(max_wait.as_millis() as u64);
         let proxy = start_proxy_server(cfg, None, false).await.unwrap();
         for n in ["agy-1", "agy-2"] {
             proxy
@@ -6520,7 +6514,7 @@ mod tests {
         let started = std::time::Instant::now();
         let (status, _, body) = agy_generate(&proxy, GEMINI_BODY).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
-        assert!(started.elapsed() < Duration::from_millis(1_500), "no continuity wait");
+        assert!(started.elapsed() < max_wait, "no continuity wait");
 
         proxy.shutdown(Duration::from_secs(2)).await;
     }
@@ -6566,24 +6560,22 @@ mod tests {
         .await
         .unwrap();
 
-        let client = teamproxy_core::tls::build_http_client(Some(Duration::from_secs(10)), false).unwrap();
-        let mut deferred = None;
-        for _ in 0..100 {
-            let resp = client
-                .post(format!("{}/byok/v1/messages", proxy.base_url()))
-                .header("x-api-key", master.clone())
-                .header("content-type", "application/json")
-                .body(r#"{"model":"claude-sonnet-4","messages":[]}"#)
-                .send()
-                .await
-                .unwrap();
-            if resp.status() == StatusCode::TOO_MANY_REQUESTS {
-                deferred = Some(resp.text().await.unwrap());
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        let deferred = deferred.expect("the second BYOK request is deferred while the first buffers");
+        wait_until("the first BYOK request to hold the slot", || {
+            proxy.shared.byok_stats.inflight.load(Ordering::Acquire) == 1
+        })
+        .await;
+
+        let client = teamproxy_core::tls::build_http_client(Some(HANG_GUARD), false).unwrap();
+        let resp = client
+            .post(format!("{}/byok/v1/messages", proxy.base_url()))
+            .header("x-api-key", master.clone())
+            .header("content-type", "application/json")
+            .body(r#"{"model":"claude-sonnet-4","messages":[]}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS, "deferred while the first buffers");
+        let deferred = resp.text().await.unwrap();
         assert!(deferred.contains("concurrency"), "{deferred}");
 
         drop(slow);
