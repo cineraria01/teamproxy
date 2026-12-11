@@ -181,7 +181,7 @@ pub fn ephemeral_port_low() -> u32 {
 pub fn daemon_port() -> u16 {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     static CLAIMS: Mutex<Vec<std::fs::File>> = Mutex::new(Vec::new());
-    let claims_dir = std::env::temp_dir().join("teamproxy-testkit-daemon-ports");
+    let claims_dir = daemon_port_claims_dir();
     let _ = std::fs::create_dir_all(&claims_dir);
     let low = ephemeral_port_low();
     let floor = low / 3;
@@ -204,6 +204,15 @@ pub fn daemon_port() -> u16 {
         }
     }
     panic!("no free port below the ephemeral range (starts at {low})");
+}
+
+/// Where [`daemon_port`] keeps its claim files (empty, one per port it ever looked at — bounded by
+/// the range below the ephemeral one). One folder per account: on a shared temp dir another
+/// account's folder is not writable here, which would make every port look claimed.
+fn daemon_port_claims_dir() -> std::path::PathBuf {
+    let account = std::env::var("USER").or_else(|_| std::env::var("USERNAME")).unwrap_or_default();
+    let account: String = account.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')).collect();
+    std::env::temp_dir().join(format!("teamproxy-testkit-daemon-ports-{account}"))
 }
 
 /// Send `request` to `127.0.0.1:port` and read the whole answer until the peer closes, under
@@ -262,9 +271,20 @@ mod tests {
     #[test]
     fn a_daemon_port_is_claimed_machine_wide() {
         let port = daemon_port();
-        let claim = std::env::temp_dir().join("teamproxy-testkit-daemon-ports").join(port.to_string());
+        let claim = daemon_port_claims_dir().join(port.to_string());
         let other = std::fs::OpenOptions::new().write(true).open(claim).unwrap();
         assert!(other.try_lock().is_err(), "daemon port {port} is not claimed");
+    }
+
+    /// On a shared temp dir (`/tmp` with no `TMPDIR`) another account's claims folder, which this
+    /// account cannot write, never makes every port look claimed: each account has its own.
+    #[test]
+    fn daemon_port_claims_are_kept_per_account() {
+        let dir = daemon_port_claims_dir();
+        let name = dir.file_name().unwrap().to_string_lossy().to_string();
+        let account = std::env::var("USER").or_else(|_| std::env::var("USERNAME")).unwrap_or_default();
+        assert!(name.starts_with("teamproxy-testkit-daemon-ports-"), "{name}");
+        assert!(account.is_empty() || name.ends_with(&account), "{name} must name the account {account}");
     }
 
     #[test]

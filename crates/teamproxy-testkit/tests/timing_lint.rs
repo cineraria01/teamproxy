@@ -65,6 +65,23 @@ fn releases_port_inline(line: &str) -> bool {
     rest.contains(":0") && rest.contains(".local_addr()") && rest.contains(".port()") && !rest.contains("= ")
 }
 
+/// [`releases_port_inline`] on the statement that starts at `lines[i]`: a `bind(` line is joined
+/// with the lines after it up to the one that ends the statement (`;`), so a chain `cargo fmt`
+/// split over lines reads as one.
+fn releases_port_in_statement(lines: &[&str], i: usize) -> bool {
+    if !lines[i].contains("bind(") {
+        return false;
+    }
+    let mut statement = lines[i].trim_end().to_string();
+    for next in lines.iter().skip(i + 1).take(8) {
+        if statement.contains(';') {
+            break;
+        }
+        statement.push_str(next.trim());
+    }
+    releases_port_inline(&statement)
+}
+
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap().to_path_buf()
 }
@@ -139,7 +156,7 @@ fn violations() -> Vec<(String, usize, String, &'static str)> {
                     found.push((rel.clone(), n, line.trim().to_string(), *rule));
                 }
             }
-            if releases_port_inline(line) {
+            if releases_port_in_statement(&lines, n - 1) {
                 found.push((rel.clone(), n, line.trim().to_string(), INLINE_RELEASE));
             }
         }
@@ -174,6 +191,22 @@ fn an_inline_port_release_is_caught_whatever_the_helper_is_called() {
     assert!(releases_port_inline(r#"let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();"#));
     assert!(!releases_port_inline(r#"let listener = TcpListener::bind("127.0.0.1:0").unwrap();"#));
     assert!(!releases_port_inline(r#"let port = listener.local_addr().unwrap().port();"#));
+}
+
+/// The same grab-and-release split over lines (as `cargo fmt` lays out a long chain) is caught
+/// at the `bind(` line; a kept listener split the same way is not.
+#[test]
+fn a_port_release_chain_split_over_lines_is_caught() {
+    let split = [
+        "        let port = std::net::TcpListener::bind(\"127.0.0.1:0\")",
+        "            .unwrap()",
+        "            .local_addr()",
+        "            .unwrap()",
+        "            .port();",
+    ];
+    assert!(releases_port_in_statement(&split, 0));
+    let kept = ["        let listener = std::net::TcpListener::bind(\"127.0.0.1:0\")", "            .unwrap();", "        let port = listener.local_addr().unwrap().port();"];
+    assert!(!releases_port_in_statement(&kept, 0));
 }
 
 /// The lint really sees test code — a `#[cfg(test)] mod` body and nothing outside it.
