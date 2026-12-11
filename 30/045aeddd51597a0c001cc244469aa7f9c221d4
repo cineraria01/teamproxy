@@ -1,0 +1,9 @@
+Lane: teamproxy-release-2-0-25
+Coord: t147r
+Worked-on: hyeongsu-wsl claude-opus-5-5/high
+Audit: 1 pass 높음 0 중간 0 낮음 0
+Merged-by: mini-m6-4
+Verified-on: mini-m6-3 (추측)
+Bounced: 0
+PR: #113
+Landed: 2026-12-11T20:55:47Z
