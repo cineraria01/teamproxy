@@ -16,7 +16,7 @@ use teamproxy_core::config::{
     save_config_atomic, write_server_state, AccountConfig, PoolKind, RemoteClientConfig,
     ServerStateFile, TeamProxyConfig,
 };
-use teamproxy_testkit::{closed_port, daemon_port, wait_child, wait_child_or_kill, HANG_GUARD};
+use teamproxy_testkit::{closed_port, daemon_port, wait_child, wait_child_or_kill, ReservedPort, HANG_GUARD};
 
 fn bin_path() -> &'static str {
     env!("CARGO_BIN_EXE_teamproxy")
@@ -1279,17 +1279,19 @@ fn daemon_server_honours_port_override_and_reports_early_exit() {
     let cfg_s = cfg_path.to_str().unwrap();
     let _guard = ServerGuard::new(tmp.path(), &cfg_path);
 
-    // 1. `--port` reaches the daemon child: it binds the override, not the config port.
-    let want = daemon_port();
-    let want_s = want.to_string();
-    let out = run_lifecycle(tmp.path(), &cfg_path, &["server", "--daemon", "--port", &want_s, "--config", cfg_s]);
+    // 1. `--port` reaches the daemon child: it binds the override, not the config port (held
+    //    closed). `--port 0` lets the OS pick the port; the child records the one it got and the
+    //    parent reports exactly that — no number is chosen in advance and handed to the child.
+    let out = run_lifecycle(tmp.path(), &cfg_path, &["server", "--daemon", "--port", "0", "--config", cfg_s]);
     let started = out.status.success();
     let state = teamproxy_core::config::read_server_state(&cfg_path);
     // Always stop what was started before asserting.
     let stop = run_lifecycle(tmp.path(), &cfg_path, &["stop", "--json", "--config", cfg_s]);
     assert!(started, "stdout: {} stderr: {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     let state = state.expect("daemon wrote .server.json");
-    assert_eq!(state.port, want, "daemon must bind --port");
+    assert!(state.port > 0 && state.port != cfg.proxy.port, "daemon must bind the override: {}", state.port);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains(&format!("포트 {}", state.port)), "the parent reports the port the child got: {stdout}");
     assert!(stop.status.success(), "stop stderr: {}", String::from_utf8_lossy(&stop.stderr));
     let sj: Value = serde_json::from_slice(&stop.stdout).unwrap();
     assert_eq!(sj["stopped"], true, "{sj}");
@@ -1314,27 +1316,31 @@ fn daemon_server_honours_port_override_and_reports_early_exit() {
 
     // 3. A second `server --daemon` while one runs reports it instead of starting another;
     //    `restart --json` goes through the shared plan (a daemon for a foreign config).
-    let first = run_lifecycle(tmp.path(), &cfg_path, &["server", "--daemon", "--port", &want_s, "--config", cfg_s]);
-    let again = run_lifecycle(tmp.path(), &cfg_path, &["server", "--daemon", "--port", &want_s, "--config", cfg_s]);
+    //    `--port 0` again: any port will do, so the running one counts.
+    let first = run_lifecycle(tmp.path(), &cfg_path, &["server", "--daemon", "--port", "0", "--config", cfg_s]);
+    let running = teamproxy_core::config::read_server_state(&cfg_path).map(|s| s.port);
+    let again = run_lifecycle(tmp.path(), &cfg_path, &["server", "--daemon", "--port", "0", "--config", cfg_s]);
     // 4. `--port` naming another port while this config's server runs: refused at once, never
     //    "already running" on the old port nor a second server for the same config.
     let other = closed_port().to_string();
     let elsewhere = run_lifecycle(tmp.path(), &cfg_path, &["server", "--daemon", "--port", &other, "--config", cfg_s]);
-    let restart = run_lifecycle(tmp.path(), &cfg_path, &["restart", "--json", "--port", &want_s, "--config", cfg_s]);
+    let restart = run_lifecycle(tmp.path(), &cfg_path, &["restart", "--json", "--port", "0", "--config", cfg_s]);
     let after_restart = teamproxy_core::config::read_server_state(&cfg_path);
     let stop = run_lifecycle(tmp.path(), &cfg_path, &["stop", "--json", "--config", cfg_s]);
     assert!(first.status.success(), "stderr: {}", String::from_utf8_lossy(&first.stderr));
+    let running = running.expect("the first daemon wrote .server.json");
     assert!(again.status.success(), "stderr: {}", String::from_utf8_lossy(&again.stderr));
-    assert!(String::from_utf8_lossy(&again.stdout).contains("이미 실행 중"), "{}", String::from_utf8_lossy(&again.stdout));
+    let again_out = String::from_utf8_lossy(&again.stdout);
+    assert!(again_out.contains("이미 실행 중") && again_out.contains(&format!("포트 {running}")), "{again_out}");
     assert!(!elsewhere.status.success(), "stdout: {}", String::from_utf8_lossy(&elsewhere.stdout));
     let err = String::from_utf8_lossy(&elsewhere.stderr);
     // The early `AlreadyRunningElsewhere` refusal (both ports named), before any wait.
-    assert!(err.contains(&format!("포트 {want}")) && err.contains(&format!("포트 {other}")), "stderr: {err}");
+    assert!(err.contains(&format!("포트 {running}")) && err.contains(&format!("포트 {other}")), "stderr: {err}");
     assert!(restart.status.success(), "stderr: {}", String::from_utf8_lossy(&restart.stderr));
     let rj: Value = serde_json::from_slice(&restart.stdout).unwrap();
     assert_eq!(rj["plan"], "daemon", "{rj}");
-    assert_eq!(rj["port"], want, "{rj}");
     let new_state = after_restart.expect("restarted daemon wrote .server.json");
+    assert_eq!(rj["port"], new_state.port, "the port the restarted child got: {rj}");
     assert_eq!(rj["pid"], new_state.pid, "{rj}");
     assert_ne!(rj["stoppedPid"], rj["pid"], "a new process: {rj}");
     let sj: Value = serde_json::from_slice(&stop.stdout).unwrap();
@@ -1348,10 +1354,10 @@ fn daemon_server_honours_port_override_and_reports_early_exit() {
 
 /// A Claude config that can run a local server with no accounts and never reaches a real
 /// upstream, optionally in remote-client (relay) mode pointing at `remote`.
-fn local_server_config(dir: &std::path::Path, remote: Option<&str>) -> std::path::PathBuf {
+fn local_server_config(dir: &std::path::Path, remote: Option<&str>, port: u16) -> std::path::PathBuf {
     let cfg_path = dir.join("teamclaude.json");
     let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
-    cfg.proxy.port = daemon_port();
+    cfg.proxy.port = port;
     cfg.proxy.allow_no_accounts = Some(true);
     cfg.upstream = Some(format!("http://127.0.0.1:{}", closed_port()));
     cfg.client = remote.map(|url| RemoteClientConfig {
@@ -1367,15 +1373,19 @@ fn local_server_config(dir: &std::path::Path, remote: Option<&str>) -> std::path
 fn use_off_twice_restarts_the_relay_once_then_is_config_only() {
     let mock = MockServer::start(|_, _| (200, json!({ "pool": "claude", "accounts": [] })));
     let tmp = tempfile::tempdir().unwrap();
-    let cfg_path = local_server_config(tmp.path(), Some(&mock.url()));
+    // The config port is the contract here (the relay and the pool server replacing it bind it).
+    let port = daemon_port();
+    let cfg_path = local_server_config(tmp.path(), Some(&mock.url()), port);
     let cfg_s = cfg_path.to_str().unwrap();
     let _guard = ServerGuard::new(tmp.path(), &cfg_path);
     let pid_now = || teamproxy_core::config::read_server_state(&cfg_path).map(|s| s.pid);
+    let port_now = || teamproxy_core::config::read_server_state(&cfg_path).map(|s| s.port);
 
     // A relay daemon runs for the remote-client config.
     let out = run_lifecycle(tmp.path(), &cfg_path, &["server", "--daemon", "--config", cfg_s]);
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     let relay_pid = pid_now().expect("relay wrote .server.json");
+    assert_eq!(port_now(), Some(port), "the relay binds the configured port");
 
     // 1st `use --off`: the mode changed, the verified relay is replaced by a local pool server.
     let first = run_lifecycle(tmp.path(), &cfg_path, &["remote", "use", "--off", "--json", "--config", cfg_s]);
@@ -1385,6 +1395,7 @@ fn use_off_twice_restarts_the_relay_once_then_is_config_only() {
     let local_pid = pid_now().expect("local server wrote .server.json");
     assert_ne!(local_pid, relay_pid, "a new process");
     assert_eq!(j["pid"], local_pid, "{j}");
+    assert_eq!(port_now(), Some(port), "the pool server binds the configured port");
 
     // 2nd `use --off`: nothing changed — no restart, the same process keeps running.
     let second = run_lifecycle(tmp.path(), &cfg_path, &["remote", "use", "--off", "--json", "--config", cfg_s]);
@@ -1402,11 +1413,13 @@ fn use_off_twice_restarts_the_relay_once_then_is_config_only() {
 fn remote_use_with_an_unverified_port_holder_saves_config_and_asks_for_manual_check() {
     let mock = MockServer::start(|_, _| (200, json!({ "pool": "claude", "accounts": [] })));
     let tmp = tempfile::tempdir().unwrap();
-    let cfg_path = local_server_config(tmp.path(), None);
+    // Some other program holds the local port (no `.server.json`, not a teamproxy server): this
+    // process, on a port it reserved before writing it into the config.
+    let reserved = ReservedPort::new();
+    let port = reserved.port();
+    let cfg_path = local_server_config(tmp.path(), None, port);
     let cfg_s = cfg_path.to_str().unwrap();
-    let port = teamproxy_core::config::load_config(&cfg_path).unwrap().unwrap().effective_port();
-    // Some other program holds the local port (no `.server.json`, not a teamproxy server).
-    let holder = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let holder = reserved.listen();
     let token_file = tmp.path().join("token.txt");
     std::fs::write(&token_file, "remote-token-abc").unwrap();
 
@@ -2147,18 +2160,23 @@ fn run_without_the_pool_cli_prints_the_install_hint() {
 
 /// Local mode, a pool whose CLI path is not pre-checked (Codex): the hand-over itself finds no
 /// such file, and that `NotFound` still becomes the install hint — not a bare "No such file or
-/// directory". The daemon `run` started is stopped by the guard.
+/// directory". The daemon `run` hands over to is stopped by the guard.
 #[test]
 fn run_in_local_mode_turns_a_missing_pool_cli_at_hand_over_into_the_install_hint() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path();
     let cfg_path = home.join("teamcodex.json");
     let mut cfg = TeamProxyConfig::create_default(PoolKind::Codex);
-    cfg.proxy.port = daemon_port();
+    cfg.proxy.port = closed_port();
     cfg.proxy.allow_no_accounts = Some(true);
     cfg.upstream = Some(format!("http://127.0.0.1:{}", closed_port()));
     save_config_atomic(&cfg_path, &cfg).unwrap();
     let _guard = ServerGuard::new(home, &cfg_path);
+    // The local daemon is up on a port the OS picked (`--port 0`); `run` uses it as it is.
+    let cfg_s = cfg_path.to_str().unwrap();
+    let up = run_lifecycle(home, &cfg_path, &["codex", "server", "--daemon", "--port", "0", "--config", cfg_s]);
+    assert!(up.status.success(), "stderr: {}", String::from_utf8_lossy(&up.stderr));
+    let daemon = teamproxy_core::config::read_server_state(&cfg_path).expect("daemon wrote .server.json");
 
     let child = isolated_cli_command(home, &["codex", "run"])
         .env("TEAMCLAUDE_CONFIG", &cfg_path)
@@ -2168,9 +2186,10 @@ fn run_in_local_mode_turns_a_missing_pool_cli_at_hand_over_into_the_install_hint
         .unwrap();
     let out = wait_child(child);
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        teamproxy_core::config::read_server_state(&cfg_path).is_some(),
-        "run reached the local hand-over (daemon started): {err}"
+    assert_eq!(
+        teamproxy_core::config::read_server_state(&cfg_path).map(|s| s.pid),
+        Some(daemon.pid),
+        "run reached the local hand-over with the running daemon (no second one): {err}"
     );
     assert_eq!(out.status.code(), Some(1), "stderr: {err}");
     assert!(err.contains("아직 설치되지 않았습니다") && err.contains("cli install"), "stderr: {err}");
@@ -2185,7 +2204,9 @@ fn run_in_local_mode_hands_over_and_the_started_daemon_outlives_the_cli() {
     let home = tmp.path();
     let bin_dir = home.join("fake-bin");
     let Some(fake) = fake_handover_cli(&bin_dir) else { return };
-    let cfg_path = local_server_config(home, None);
+    // The daemon `run` starts binds the configured port (the contract checked below).
+    let port = daemon_port();
+    let cfg_path = local_server_config(home, None, port);
     let _guard = ServerGuard::new(home, &cfg_path);
 
     let (launched, out) = run_with_fake_claude(home, &cfg_path, &fake);
@@ -2195,6 +2216,7 @@ fn run_in_local_mode_hands_over_and_the_started_daemon_outlives_the_cli() {
     assert_eq!(cli_pid, launched, "the pool CLI must run as the launched teamproxy process (exec)");
     let state = state.expect("run started a daemon (.server.json)");
     assert_ne!(state.pid, launched, "the server is a separate process");
+    assert_eq!(state.port, port, "run's daemon binds the configured port");
     assert_eq!(env[0], "1", "{env:?}");
     assert_eq!(env[1], format!("http://127.0.0.1:{}", state.port), "{env:?}");
     assert_eq!(env[2], "unset", "local mode removes ANTHROPIC_API_KEY: {env:?}");
