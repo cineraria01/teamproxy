@@ -2097,3 +2097,116 @@ fn cli_rename_across_pools_remote_guard_and_help_listing() {
         "remote config must remain untouched"
     );
 }
+
+/// A fake `claude` for `run`: `auth status` answers "logged in" (the local-mode OAuth fallback
+/// probe); otherwise it writes its own pid and the variables `run` hands over next to itself and
+/// exits 7. A POSIX script written at test time — `None` on Windows (no exec hand-over there).
+fn fake_handover_cli(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    if teamproxy_platform::platform_name() == "windows" {
+        return None;
+    }
+    std::fs::create_dir_all(dir).unwrap();
+    let path = dir.join("claude");
+    // Builtins only: the isolated child runs with an empty PATH.
+    let script = r#"#!/bin/sh
+if [ "$1" = auth ]; then echo '{"loggedIn":true}'; exit 0; fi
+here="${0%/*}"
+echo $$ > "$here/pid"
+printf '%s\n' "${TEAMCLAUDE_SESSION_SUPERVISED-unset}" "${ANTHROPIC_BASE_URL-unset}" "${ANTHROPIC_API_KEY-unset}" "${TEAMCLAUDE_CONFIG-unset}" "$*" > "$here/env"
+exit 7
+"#;
+    std::fs::write(&path, script).unwrap();
+    let chmod = Command::new("/bin/chmod").arg("755").arg(&path).status().unwrap();
+    assert!(chmod.success());
+    Some(path)
+}
+
+/// Run `teamproxy claude run` against `cfg_path` with `claude` = `fake`; returns the launched
+/// `teamproxy` pid and its output.
+fn run_with_fake_claude(
+    home: &std::path::Path,
+    cfg_path: &std::path::Path,
+    fake: &std::path::Path,
+) -> (u32, std::process::Output) {
+    let child = isolated_cli_command(home, &["claude", "run", "--", "--fake-flag"])
+        .env("TEAMCLAUDE_CONFIG", cfg_path)
+        .env("TEAMCLAUDE_CLAUDE_BIN", fake)
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    (pid, wait_with_deadline(child, LIFECYCLE_CALL_LIMIT))
+}
+
+fn read_handover(dir: &std::path::Path) -> (u32, Vec<String>) {
+    let pid = std::fs::read_to_string(dir.join("pid")).expect("fake CLI ran");
+    let env = std::fs::read_to_string(dir.join("env")).unwrap();
+    (pid.trim().parse().unwrap(), env.lines().map(str::to_string).collect())
+}
+
+/// `run` hands its own process over to the pool CLI (Unix exec): the CLI runs under the pid
+/// that was launched, its exit code comes back unchanged and it gets the variables `run` sets —
+/// so no `teamproxy` process stays behind under a user's session for an updater to stop.
+#[test]
+fn run_hands_its_process_over_to_the_pool_cli() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let bin_dir = home.join("fake-bin");
+    let Some(fake) = fake_handover_cli(&bin_dir) else { return };
+    // Remote client mode for Claude starts no relay and no server: nothing to reach.
+    let url = format!("http://127.0.0.1:{}", closed_port());
+    let (_cfg_tmp, cfg_path) = remote_client_env(&url);
+
+    let (launched, out) = run_with_fake_claude(home, &cfg_path, &fake);
+    assert_eq!(out.status.code(), Some(7), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let (cli_pid, env) = read_handover(&bin_dir);
+    assert_eq!(cli_pid, launched, "the pool CLI must run as the launched teamproxy process (exec)");
+    assert_eq!(env[0], "1", "TEAMCLAUDE_SESSION_SUPERVISED: {env:?}");
+    assert_eq!(env[1], url, "ANTHROPIC_BASE_URL: {env:?}");
+    assert_eq!(env[2], "remote-token-abc", "ANTHROPIC_API_KEY: {env:?}");
+    assert_eq!(env[3], "unset", "teamproxy routing variables never reach the CLI: {env:?}");
+    assert!(env[4].contains("--fake-flag"), "argv after -- is passed: {env:?}");
+}
+
+/// A missing pool CLI still stops with the install hint (nothing to hand over to).
+#[test]
+fn run_without_the_pool_cli_prints_the_install_hint() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let (_cfg_tmp, cfg_path) = remote_client_env(&format!("http://127.0.0.1:{}", closed_port()));
+    let (_, out) = run_with_fake_claude(home, &cfg_path, &home.join("no-such-claude"));
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("아직 설치되지 않았습니다") && err.contains("cli install"), "stderr: {err}");
+}
+
+/// Local mode: the background server `run` starts is its own process and outlives the pool CLI
+/// it handed over to (the CLI exiting never takes the daemon down).
+#[test]
+fn run_in_local_mode_hands_over_and_the_started_daemon_outlives_the_cli() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let bin_dir = home.join("fake-bin");
+    let Some(fake) = fake_handover_cli(&bin_dir) else { return };
+    let cfg_path = local_server_config(home, None);
+    let _guard = ServerGuard::new(home, &cfg_path);
+
+    let (launched, out) = run_with_fake_claude(home, &cfg_path, &fake);
+    let state = teamproxy_core::config::read_server_state(&cfg_path);
+    assert_eq!(out.status.code(), Some(7), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let (cli_pid, env) = read_handover(&bin_dir);
+    assert_eq!(cli_pid, launched, "the pool CLI must run as the launched teamproxy process (exec)");
+    let state = state.expect("run started a daemon (.server.json)");
+    assert_ne!(state.pid, launched, "the server is a separate process");
+    assert_eq!(env[0], "1", "{env:?}");
+    assert_eq!(env[1], format!("http://127.0.0.1:{}", state.port), "{env:?}");
+    assert_eq!(env[2], "unset", "local mode removes ANTHROPIC_API_KEY: {env:?}");
+
+    // The CLI is gone; the daemon still answers and is stopped by its verified pid.
+    let cfg_s = cfg_path.to_str().unwrap();
+    let stop = run_lifecycle(home, &cfg_path, &["stop", "--json", "--config", cfg_s]);
+    assert!(stop.status.success(), "stop stderr: {}", String::from_utf8_lossy(&stop.stderr));
+    let sj: Value = serde_json::from_slice(&stop.stdout).unwrap();
+    assert_eq!(sj["stopped"], true, "daemon must outlive the CLI: {sj}");
+    assert_eq!(sj["pid"], state.pid, "{sj}");
+}

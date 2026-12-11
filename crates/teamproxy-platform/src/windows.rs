@@ -39,6 +39,11 @@ pub(crate) fn configure_hidden_tokio_command(cmd: &mut tokio::process::Command) 
     cmd.creation_flags(CREATE_NO_WINDOW);
 }
 
+pub(crate) fn hand_over_process(cmd: &mut Command) -> std::io::Result<i32> {
+    // No exec on Windows: run the program to completion and pass its exit code on.
+    cmd.status().map(|s| s.code().unwrap_or(1))
+}
+
 pub fn default_service_label(pool: &str) -> String {
     match pool {
         "cursor" => "teambuild".to_string(),

@@ -940,6 +940,12 @@ pub(crate) fn configure_hidden_command(_cmd: &mut Command) {}
 
 pub(crate) fn configure_hidden_tokio_command(_cmd: &mut tokio::process::Command) {}
 
+pub(crate) fn hand_over_process(cmd: &mut Command) -> std::io::Result<i32> {
+    use std::os::unix::process::CommandExt;
+    // `exec` returns only on failure.
+    Err(cmd.exec())
+}
+
 pub(crate) fn activate_current_app() {
     // On macOS, winit's `focus_window()` natively invokes
     // `NSApplication::sharedApplication().activateIgnoringOtherApps(true)` and

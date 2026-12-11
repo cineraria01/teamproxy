@@ -1674,6 +1674,19 @@ pub fn configure_hidden_command(cmd: &mut std::process::Command) {
     imp::configure_hidden_command(cmd);
 }
 
+/// Run `cmd` as this process's final act, handing the process over to it. On Unix the process
+/// becomes `cmd` (`execvp`: same pid, terminal, signals and exit code; this binary no longer
+/// runs, so replacing or stopping it never touches the program) and the call returns only when
+/// the hand-over failed. Windows has no exec: `cmd` runs to completion and its exit code is
+/// returned. Standard output and error are flushed first. Never call it while work in this
+/// process (a relay, a server task) must keep running beside `cmd`.
+pub fn hand_over_process(cmd: &mut std::process::Command) -> std::io::Result<i32> {
+    use std::io::Write as _;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    imp::hand_over_process(cmd)
+}
+
 /// Configure a `tokio::process::Command` so background child processes never flash a
 /// visible console/CMD window on Windows (`CREATE_NO_WINDOW`). No-op on Unix.
 pub fn configure_hidden_tokio_command(cmd: &mut tokio::process::Command) {

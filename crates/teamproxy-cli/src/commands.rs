@@ -1439,12 +1439,13 @@ async fn cmd_run(
                 .env("ANTHROPIC_API_KEY", &client.token)
                 .env("ENABLE_TOOL_SEARCH", "true")
                 .env("TEAMCLAUDE_SESSION_SUPERVISED", "1");
-            return run_child(cmd).await;
+            return launch_pool_cli(pool, cmd, PoolCliLaunch::HandOver).await;
         }
 
-        // Codex / Agy / Grok client mode: spin up ephemeral local streaming relay.
+        // Codex / Agy / Grok client mode: spin up ephemeral local streaming relay. The relay is
+        // a task in this process, so the CLI runs beside it instead of taking the process over.
         let (relay_port, shut_tx) = start_remote_relay(client.url.clone(), client.token.clone()).await?;
-        let exit = spawn_pool_cli(pool, relay_port, &cfg, &user_args).await;
+        let exit = run_pool_cli(pool, relay_port, &cfg, &user_args, PoolCliLaunch::WaitBesideRelay).await;
         let _ = shut_tx.send(true);
         return exit;
     }
@@ -1459,7 +1460,8 @@ async fn cmd_run(
         }
     };
 
-    spawn_pool_cli(pool, port, &cfg, &user_args).await
+    // The server is its own daemon process: nothing here needs to outlive the hand-over.
+    run_pool_cli(pool, port, &cfg, &user_args, PoolCliLaunch::HandOver).await
 }
 
 /// Final pool CLI argv for `run` / `resume`: teamproxy's own flags removed, the resume
@@ -1502,21 +1504,6 @@ fn missing_pool_cli_error(pool: PoolKind) -> anyhow::Error {
     }
 }
 
-/// [`run_child`] for a pool CLI: a binary that cannot be found turns into the install hint
-/// instead of a bare "No such file or directory".
-async fn run_pool_child(pool: PoolKind, cmd: Command) -> Result<i32> {
-    match run_child(cmd).await {
-        Err(e)
-            if e
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
-        {
-            Err(missing_pool_cli_error(pool))
-        }
-        other => other,
-    }
-}
-
 /// teamproxy's own routing variables must never leak into a pool CLI (a nested teamproxy
 /// call inside it would otherwise be pinned to this pool/config).
 fn scrub_teamproxy_env(cmd: &mut Command) -> &mut Command {
@@ -1544,23 +1531,62 @@ where
     }
 }
 
-/// Run an interactive child to completion off the async workers (the relay / server tasks
-/// keep running meanwhile) and return its exit code.
-async fn run_child(mut cmd: Command) -> Result<i32> {
-    scrub_teamproxy_env(&mut cmd);
-    let status = tokio::task::spawn_blocking(move || cmd.status())
-        .await
-        .map_err(|e| anyhow!("CLI 실행 작업 실패: {e}"))??;
-    Ok(status.code().unwrap_or(1))
+/// How `run` / `resume` keeps the pool CLI going.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PoolCliLaunch {
+    /// The CLI takes this process over ([`teamproxy_platform::hand_over_process`]: Unix exec,
+    /// Windows waits), so no teamproxy process stays behind under the user's session — an
+    /// update or a replaced app binary never takes the session down. Only for paths where
+    /// nothing in this process must keep running (the local server is its own daemon).
+    HandOver,
+    /// The CLI runs as a child while this process keeps serving it: the remote-client relay
+    /// ([`start_remote_relay`]) is a task in this process and must live until the CLI exits.
+    WaitBesideRelay,
 }
 
-async fn spawn_pool_cli(
+/// Start the pool CLI `cmd` the `launch` way and return its exit code (off the async workers,
+/// so a relay keeps running meanwhile). A pool CLI that cannot be found turns into the install
+/// hint instead of a bare "No such file or directory"; a `teamgateway run -- <program>` keeps
+/// the plain error, its program being the user's own.
+async fn launch_pool_cli(pool: PoolKind, mut cmd: Command, launch: PoolCliLaunch) -> Result<i32> {
+    scrub_teamproxy_env(&mut cmd);
+    let ran = tokio::task::spawn_blocking(move || match launch {
+        PoolCliLaunch::HandOver => teamproxy_platform::hand_over_process(&mut cmd),
+        PoolCliLaunch::WaitBesideRelay => cmd.status().map(|s| s.code().unwrap_or(1)),
+    })
+    .await
+    .map_err(|e| anyhow!("CLI 실행 작업 실패: {e}"))?;
+    match ran {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && pool != PoolKind::Gateway => {
+            Err(missing_pool_cli_error(pool))
+        }
+        other => Ok(other?),
+    }
+}
+
+/// Build the pool CLI command for a server/relay on `port` and launch it the `launch` way.
+async fn run_pool_cli(
     pool: PoolKind,
     port: u16,
     cfg: &TeamProxyConfig,
     user_args: &[String],
+    launch: PoolCliLaunch,
 ) -> Result<i32> {
-    match pool {
+    match pool_cli_command(pool, port, cfg, user_args).await? {
+        Some(cmd) => launch_pool_cli(pool, cmd, launch).await,
+        None => Ok(0),
+    }
+}
+
+/// The pool CLI command pointed at the server/relay on `port`; `None` when there is nothing to
+/// run (`teamgateway run` without a program prints its usage and the variables instead).
+async fn pool_cli_command(
+    pool: PoolKind,
+    port: u16,
+    cfg: &TeamProxyConfig,
+    user_args: &[String],
+) -> Result<Option<Command>> {
+    let cmd = match pool {
         PoolKind::Anthropic => {
             let bin = resolve_claude_bin()?;
             let mut cmd = Command::new(&bin);
@@ -1581,7 +1607,7 @@ async fn spawn_pool_cli(
             if let Some(tok) = fallback {
                 cmd.env("CLAUDE_CODE_OAUTH_TOKEN", tok);
             }
-            run_child(cmd).await
+            cmd
         }
         PoolKind::Codex => {
             assert_safe_codex_args(user_args)?;
@@ -1595,22 +1621,22 @@ async fn spawn_pool_cli(
             );
             let mut cmd = Command::new(&bin);
             cmd.args(&final_args);
-            run_pool_child(pool, cmd).await
+            cmd
         }
         PoolKind::Agy => {
             let mut cmd = Command::new(resolve_agy_bin());
             cmd.args(user_args).env_clear().envs(build_agy_run_env(port));
-            run_pool_child(pool, cmd).await
+            cmd
         }
         PoolKind::Grok => {
             let mut cmd = Command::new(resolve_grok_bin());
             cmd.args(user_args).env_clear().envs(build_grok_run_env(port));
-            run_pool_child(pool, cmd).await
+            cmd
         }
         PoolKind::Cursor => {
             let mut cmd = Command::new(resolve_cursor_bin());
             cmd.args(user_args).env_clear().envs(build_cursor_run_env(port));
-            run_pool_child(pool, cmd).await
+            cmd
         }
         PoolKind::Gateway => {
             let default_model = cfg
@@ -1626,13 +1652,14 @@ async fn spawn_pool_cli(
                 for (k, v) in &env_map {
                     println!("  {k}={v}");
                 }
-                return Ok(0);
+                return Ok(None);
             };
             let mut cmd = Command::new(prog);
             cmd.args(prog_args).envs(env_map);
-            run_child(cmd).await
+            cmd
         }
-    }
+    };
+    Ok(Some(cmd))
 }
 
 // ── Account login / import / reauth ──────────────────────────────────────
