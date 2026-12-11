@@ -4258,6 +4258,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "socket2",
  "teamproxy-core",
  "teamproxy-platform",
  "teamproxy-server",
