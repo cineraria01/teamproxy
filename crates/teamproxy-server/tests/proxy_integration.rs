@@ -5253,8 +5253,13 @@ async fn refreshes_that_outrun_their_saves_keep_the_disk_rotation_chain_intact()
     release_tx.send(()).unwrap();
     holder.join().unwrap();
 
-    // Let every queued save finish, then check nothing walked the chain back.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Wait for the queued saves instead of a fixed sleep (under a loaded `cargo test --workspace`
+    // they can take longer than 500ms). Both queued saves write the newest token (at-4), so once it
+    // is on disk nothing left can walk the chain back; a broken chain never gets there and times out.
+    wait_until("the newest token to reach the disk", || {
+        disk_account(&cfg_path).access_token.as_deref() == Some(jwt(4).as_str())
+    })
+    .await;
     let disk = disk_account(&cfg_path);
     assert_eq!(disk.access_token.as_deref(), Some(jwt(4).as_str()), "the newest token is on disk");
     assert_eq!(disk.refresh_token.as_deref(), Some("rt-4"));
