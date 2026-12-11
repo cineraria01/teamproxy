@@ -82,8 +82,8 @@ use teamproxy_platform::{
 use teamproxy_server::lifecycle::{
     local_server_owned, local_server_port, probe_local_server, restart_local_server_with,
     server_log_path, start_local_server_with, stop_local_server, switch_idle_servers_after_update,
-    system_ops, LifecycleError, LifecycleTimeouts, RestartReport, ServerLaunch, StopReport,
-    UpdateServerOutcome, UpdateServerSwitch,
+    system_ops, verified_local_server, LifecycleError, LifecycleTimeouts, RestartReport, ServerLaunch,
+    StopReport, UpdateServerOutcome, UpdateServerSwitch,
 };
 use teamproxy_server::remote::{
     apply_account_action_to_config, new_remote_token, normalize_client_url, parse_priority,
@@ -696,6 +696,22 @@ impl ServerOverrides {
         Ok(Self { port, host })
     }
 
+    /// `--port 0`: the OS picks the port and the server's `.server.json` names the one it got.
+    /// (A config `proxy.port` of 0 still means the pool's default port.)
+    pub fn any_port(&self) -> bool {
+        self.port == Some(0)
+    }
+
+    /// The port this server binds or is probed on: the override, else the config's effective port
+    /// — `0` (the OS picks) for `--port 0`.
+    pub fn listen_port(&self, cfg: &TeamProxyConfig) -> u16 {
+        if self.any_port() {
+            0
+        } else {
+            cfg.effective_port()
+        }
+    }
+
     pub fn apply(&self, cfg: &mut TeamProxyConfig) {
         if let Some(p) = self.port {
             cfg.proxy.port = p;
@@ -742,7 +758,13 @@ async fn cmd_server(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
         return spawn_daemon_server(pool, config_path, &cfg, &overrides).await;
     }
 
-    if let Some((port, pid, _)) = probe_running_server(config_path, &cfg).await {
+    // `--port 0` names no port to probe: only this config's own verified server counts.
+    let running = if overrides.any_port() {
+        verified_local_server(config_path).await.map(|s| (s.port, Some(s.pid), Value::Null))
+    } else {
+        probe_running_server(config_path, &cfg).await
+    };
+    if let Some((port, pid, _)) = running {
         return Err(anyhow!(
             "포트 {port}에서 이미 {} 서버가 실행 중입니다{}.",
             pool.display_title(),
@@ -759,7 +781,7 @@ async fn cmd_server(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
     let auto_update = teamproxy_server::auto_update_task::spawn_headless_auto_update(pool);
 
     if let Some(ref remote_client) = cfg.client {
-        let port = cfg.effective_port();
+        let port = overrides.listen_port(&cfg);
         let (bound_port, shut_tx, open_connections) = start_remote_relay_tracked(
             port,
             remote_client.url.clone(),
@@ -945,10 +967,16 @@ async fn start_daemon_server_from(
     let launch = overrides.launch(cli_bin);
     let has_override = launch.has_override();
     let wanted = cfg.effective_port();
-    let port = local_server_port(config_path, cfg).await;
+    // `--port 0`: any port will do — only this config's verified server is looked at (its
+    // recorded port; 0, never probed, when there is none).
+    let port = if overrides.any_port() {
+        verified_local_server(config_path).await.map_or(0, |s| s.port)
+    } else {
+        local_server_port(config_path, cfg).await
+    };
     let probe = probe_local_server(config_path, port).await;
     if let Some(pid) = probe.verified_pid() {
-        if has_override && port != wanted {
+        if has_override && !overrides.any_port() && port != wanted {
             return Err(LifecycleError::AlreadyRunningElsewhere { port, pid, wanted }.into());
         }
         return Ok(DaemonOutcome { port, pid: Some(pid), already_running: true });
@@ -6066,6 +6094,32 @@ mod tests {
         assert_eq!(plain.len(), 4);
         // `--port` after `--` is not teamproxy's.
         assert_eq!(ServerOverrides::from_args(&s(&["--", "--port", "1"])).unwrap(), ServerOverrides::default());
+    }
+
+    /// Only `--port 0` lets the OS pick: a named `--port` and the config port (0 = the pool's
+    /// default) are bound exactly as before, and `--port 0` still reaches the daemon child.
+    #[test]
+    fn only_port_zero_lets_the_os_pick_named_and_config_ports_are_kept() {
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Codex);
+        cfg.proxy.port = 4242;
+        let named = ServerOverrides::from_args(&s(&["--port", "19999"])).unwrap();
+        let mut c = cfg.clone();
+        named.apply(&mut c);
+        assert!(!named.any_port());
+        assert_eq!(named.listen_port(&c), 19999);
+        assert_eq!(ServerOverrides::default().listen_port(&cfg), 4242);
+        cfg.proxy.port = 0;
+        assert_eq!(ServerOverrides::default().listen_port(&cfg), PoolKind::Codex.default_port());
+
+        let any = ServerOverrides::from_args(&s(&["--port", "0"])).unwrap();
+        let mut c = cfg.clone();
+        any.apply(&mut c);
+        assert!(any.any_port());
+        assert_eq!(any.listen_port(&c), 0);
+        assert_eq!(
+            any.launch(PathBuf::from("/x/teamproxy")).server_args(PoolKind::Codex, Path::new("/tmp/c.json")),
+            s(&["codex", "server", "--config", "/tmp/c.json", "--port", "0"])
+        );
     }
 
     #[test]

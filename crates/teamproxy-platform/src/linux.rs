@@ -512,12 +512,19 @@ pub(crate) fn verify_process_identity(expected: &ProcessIdentity) -> Result<()> 
     )
 }
 
+/// `kill` by absolute path: a server started with an empty `PATH` (as a daemon child can be)
+/// must still signal. Its location differs between distributions (`/usr/bin` with procps on a
+/// merged /usr, `/bin` elsewhere); `PATH` is only the last resort.
+fn kill_bin() -> &'static str {
+    ["/usr/bin/kill", "/bin/kill"].into_iter().find(|p| Path::new(p).exists()).unwrap_or("kill")
+}
+
 pub fn terminate_verified_process(expected: &ProcessIdentity) -> Result<bool> {
     if !is_process_alive(expected.pid) {
         return Ok(false);
     }
     verify_process_identity(expected)?;
-    let _ = Command::new("kill")
+    let _ = Command::new(kill_bin())
         .args(["-TERM", &expected.pid.to_string()])
         .status();
     for _ in 0..40 {
@@ -526,7 +533,7 @@ pub fn terminate_verified_process(expected: &ProcessIdentity) -> Result<bool> {
         }
         thread::sleep(Duration::from_millis(50));
     }
-    let _ = Command::new("kill")
+    let _ = Command::new(kill_bin())
         .args(["-KILL", &expected.pid.to_string()])
         .status();
     Ok(true)
@@ -536,7 +543,7 @@ pub fn send_sighup(pid: u32) -> Result<bool> {
     if !is_process_alive(pid) {
         return Ok(false);
     }
-    let status = Command::new("kill")
+    let status = Command::new(kill_bin())
         .args(["-HUP", &pid.to_string()])
         .status()
         .context("failed to send SIGHUP")?;
@@ -1271,6 +1278,14 @@ pub(crate) fn extract_macos_app_zip(
 mod tests {
     use super::*;
     use teamproxy_testkit::HANG_GUARD;
+
+    /// Signals reach a server even when it runs with an empty `PATH`: `kill` is an absolute path
+    /// that exists on this host.
+    #[test]
+    fn kill_is_found_without_path() {
+        let bin = kill_bin();
+        assert!(bin.starts_with('/') && Path::new(bin).exists(), "{bin}");
+    }
 
     fn unit_config(env_value: &str) -> ServiceConfig {
         ServiceConfig {

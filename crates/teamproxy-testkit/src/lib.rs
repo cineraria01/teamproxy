@@ -6,8 +6,9 @@
 //!   got (`local_addr`, `ProxyHandle`, `.server.json`). A port that must be known *before* the
 //!   server listens is a [`ReservedPort`]: bound (not listening) for the whole test, then turned
 //!   into the listener with [`ReservedPort::listen`] — nobody can take it in between. A port nothing
-//!   answers on is [`closed_port`]. Only a *separate process* that must bind a given port (the
-//!   product contract under test is "bind the configured port") gets [`daemon_port`].
+//!   answers on is [`closed_port`]. A spawned daemon is started with `--port 0` and its
+//!   `.server.json` names the port it got; only one whose contract under test is "bind the
+//!   configured port" gets a [`daemon_port`] (claimed machine-wide).
 //! - **Waits**: wait for the signal that the awaited thing is done ([`wait_until`], a channel, a
 //!   `Notify`), never a fixed sleep. Every wait has one generous hang guard, [`HANG_GUARD`], that only
 //!   stops a test that would otherwise hang. [`NEVER_HAPPENS`] is the one short limit, only for
@@ -170,23 +171,35 @@ pub fn ephemeral_port_low() -> u32 {
         .unwrap_or(49_152)
 }
 
-/// A free port for a **separate process** that must bind exactly that port (a daemon started with
-/// `--port`, whose contract under test is "bind the configured port"). In-process servers never
-/// use this — they bind 0 or a [`ReservedPort`]. It lies below the ephemeral range, which
-/// `bind(…:0)` — every in-process test server — never hands out, so no parallel test takes it
-/// before the daemon binds; each call gives a different port, free on both loopbacks.
+/// A free port for a **separate process** whose contract under test is "bind the configured
+/// port" (a daemon started from the config's `proxy.port`). A daemon whose port is not the point
+/// is started with `--port 0` and its `.server.json` read instead; in-process servers bind 0 or a
+/// [`ReservedPort`]. The port lies below the ephemeral range, which `bind(…:0)` never hands out,
+/// and is claimed machine-wide with an OS file lock held until this test process exits, so no
+/// other test process (another lane running this suite) picks it meanwhile; each call gives a
+/// different port, free on both loopbacks.
 pub fn daemon_port() -> u16 {
     static NEXT: AtomicU32 = AtomicU32::new(0);
+    static CLAIMS: Mutex<Vec<std::fs::File>> = Mutex::new(Vec::new());
+    let claims_dir = std::env::temp_dir().join("teamproxy-testkit-daemon-ports");
+    let _ = std::fs::create_dir_all(&claims_dir);
     let low = ephemeral_port_low();
     let floor = low / 3;
     let span = low - floor;
     let base = std::process::id().wrapping_mul(7919);
     for _ in 0..span {
         let port = (floor + base.wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed)) % span) as u16;
+        // The lock dies with its holder, so a crashed run never keeps a port claimed.
+        let claim = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(claims_dir.join(port.to_string()));
+        let Ok(claim) = claim else { continue };
+        if claim.try_lock().is_err() {
+            continue;
+        }
         let v4_free = TcpListener::bind(("127.0.0.1", port)).is_ok();
         let v6_taken =
             matches!(TcpListener::bind(("::1", port)), Err(e) if e.kind() == std::io::ErrorKind::AddrInUse);
         if v4_free && !v6_taken {
+            CLAIMS.lock().unwrap_or_else(|e| e.into_inner()).push(claim);
             return port;
         }
     }
@@ -242,6 +255,16 @@ mod tests {
         for l in &fresh {
             assert!(!ports.contains(&l.local_addr().unwrap().port()), "bind(:0) handed out a closed port");
         }
+    }
+
+    /// Another test process (played by a second lock on the same claim file) can never take a
+    /// daemon port this process handed out.
+    #[test]
+    fn a_daemon_port_is_claimed_machine_wide() {
+        let port = daemon_port();
+        let claim = std::env::temp_dir().join("teamproxy-testkit-daemon-ports").join(port.to_string());
+        let other = std::fs::OpenOptions::new().write(true).open(claim).unwrap();
+        assert!(other.try_lock().is_err(), "daemon port {port} is not claimed");
     }
 
     #[test]

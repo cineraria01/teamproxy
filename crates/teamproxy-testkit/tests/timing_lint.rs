@@ -54,6 +54,17 @@ const RULES: &[(&str, &[&str])] = &[
     ),
 ];
 
+const INLINE_RELEASE: &str =
+    "port read off a listener dropped on the same line (keep the listener, or use testkit::ReservedPort / closed_port)";
+
+/// `bind(…:0)…port()` chained on one line: the listener is a temporary, so only the number
+/// survives — whatever the helper around it is called.
+fn releases_port_inline(line: &str) -> bool {
+    let Some(at) = line.find("bind(") else { return false };
+    let rest = &line[at..];
+    rest.contains(":0") && rest.contains(".local_addr()") && rest.contains(".port()") && !rest.contains("= ")
+}
+
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap().to_path_buf()
 }
@@ -128,6 +139,9 @@ fn violations() -> Vec<(String, usize, String, &'static str)> {
                     found.push((rel.clone(), n, line.trim().to_string(), *rule));
                 }
             }
+            if releases_port_inline(line) {
+                found.push((rel.clone(), n, line.trim().to_string(), INLINE_RELEASE));
+            }
         }
     }
     found
@@ -149,6 +163,17 @@ fn test_code_waits_for_signals_and_never_releases_a_port_it_hands_on() {
         }
     }
     assert!(problems.is_empty(), "{} timing-lint problem(s):\n{}", problems.len(), problems.join("\n"));
+}
+
+/// An inline grab-and-release is caught under any helper name; a kept listener is not.
+#[test]
+fn an_inline_port_release_is_caught_whatever_the_helper_is_called() {
+    assert!(releases_port_inline(
+        r#"fn pick_port() -> u16 { TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port() }"#
+    ));
+    assert!(releases_port_inline(r#"let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();"#));
+    assert!(!releases_port_inline(r#"let listener = TcpListener::bind("127.0.0.1:0").unwrap();"#));
+    assert!(!releases_port_inline(r#"let port = listener.local_addr().unwrap().port();"#));
 }
 
 /// The lint really sees test code — a `#[cfg(test)] mod` body and nothing outside it.
