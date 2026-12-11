@@ -661,6 +661,17 @@ impl Default for LifecycleTimeouts {
     }
 }
 
+impl LifecycleTimeouts {
+    /// The wait limits `cfg` asks for: its `lifecycleWaitMs` test hook bounds both waits, and a
+    /// config without it (every real one) gets [`LifecycleTimeouts::default`].
+    pub fn for_config(cfg: &TeamProxyConfig) -> Self {
+        match cfg.lifecycle_wait_ms {
+            Some(ms) => Self { stop: Duration::from_millis(ms), ready: Duration::from_millis(ms) },
+            None => Self::default(),
+        }
+    }
+}
+
 /// What restart did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestartReport {
@@ -1736,6 +1747,24 @@ mod tests {
             .unwrap_err();
         assert_eq!(err, LifecycleError::OverrideNeedsDaemon { owner: RestartPlan::Legacy });
         assert_eq!(fake.calls(), ["detect_legacy"], "must not stop_legacy or spawn");
+    }
+
+    #[test]
+    fn lifecycle_timeouts_for_config_keep_the_default_unless_the_test_hook_is_set() {
+        // A real config (no hook) keeps the product waits, and writing it adds no key.
+        let cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+        assert_eq!(LifecycleTimeouts::for_config(&cfg), LifecycleTimeouts::default());
+        assert_eq!(
+            LifecycleTimeouts::default(),
+            LifecycleTimeouts { stop: Duration::from_secs(6), ready: Duration::from_secs(15) }
+        );
+        assert!(serde_json::to_value(&cfg).unwrap().get("lifecycleWaitMs").is_none());
+        // `lifecycleWaitMs` bounds both waits.
+        let mut hooked = cfg;
+        hooked.lifecycle_wait_ms = Some(60_000);
+        let waits = LifecycleTimeouts::for_config(&hooked);
+        assert_eq!(waits, LifecycleTimeouts { stop: Duration::from_secs(60), ready: Duration::from_secs(60) });
+        assert_eq!(serde_json::to_value(&hooked).unwrap()["lifecycleWaitMs"], 60_000);
     }
 
     #[tokio::test]

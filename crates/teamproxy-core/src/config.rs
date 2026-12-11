@@ -506,6 +506,11 @@ pub struct TeamProxyConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub openrouter_key_url: Option<String>,
 
+    // Lifecycle test hook: the CLI's server start/restart wait limit (ready and stop), in ms.
+    // Unset = the product default (`LifecycleTimeouts::default()`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifecycle_wait_ms: Option<u64>,
+
     #[serde(default)]
     pub accounts: Vec<AccountConfig>,
 
