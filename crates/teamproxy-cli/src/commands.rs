@@ -28,8 +28,8 @@ use teamproxy_core::byok::{
 };
 use teamproxy_core::cli_tools::{
     detect_all_external_clis, detect_external_cli, detect_external_cli_fast,
-    external_cli_for_pool, install_external_cli, CliInstallOutcome, ExternalCliSpec,
-    ExternalCliStatus, ALL_EXTERNAL_CLIS,
+    external_cli_for_pool, install_external_cli, wants_auto_install, CliInstallOutcome,
+    ExternalCliSpec, ExternalCliStatus, ALL_EXTERNAL_CLIS, AUTO_INSTALL_POOLS,
 };
 use teamproxy_core::codex_session::is_codex_session_id;
 use teamproxy_core::config::{
@@ -493,7 +493,8 @@ BYOK & 원격:
 
 설치 & 도구:
   statusline [--mcp] [--pool <풀>] [--width N]    터미널/Codex MCP 상태줄
-  install [--pools claude,codex,agy,grok,cursor,gateway] [--service] [--json]
+  install [--pools claude,codex,agy,grok,cursor,gateway] [--service] [--no-clis] [--json]
+                                                  (없는 Claude Code·Codex·agy CLI는 공식 설치기로 자동 설치, --no-clis로 생략)
   uninstall [--pools <풀,...>] [--purge] [--json]   (풀 이름이 틀리면 아무것도 지우지 않음)
   doctor [--json]                                 읽기 전용 자가진단 (설정·서버·서비스·계정·PATH)
   gui                                             데스크톱 GUI 실행
@@ -4669,6 +4670,12 @@ async fn cmd_install(args: &[String]) -> i32 {
         }
     };
     let shared_byok_created = !shared_byok_existed;
+    let clis = if has_flag_before_double_dash(args, "--no-clis") {
+        Vec::new()
+    } else {
+        auto_install_missing_clis(&pools, as_json).await
+    };
+    // A missing CLI is reported with its retry command; links and services are what `ok` covers.
     let ok = service_failures.is_empty();
 
     if as_json {
@@ -4682,6 +4689,7 @@ async fn cmd_install(args: &[String]) -> i32 {
                 "binDir": bin_dir.to_string_lossy(),
                 "selfLink": self_link,
                 "pools": installed_pools,
+                "clis": clis.iter().map(CliInstallReport::to_json).collect::<Vec<_>>(),
                 "sharedByok": {
                     "path": shared_byok_path.to_string_lossy(),
                     "created": shared_byok_created,
@@ -4711,12 +4719,78 @@ async fn cmd_install(args: &[String]) -> i32 {
         for f in &service_failures {
             eprintln!("  서비스 등록 실패: {f}");
         }
+        for line in auto_install_summary_lines(&clis) {
+            println!("{line}");
+        }
     }
     if ok {
         0
     } else {
         1
     }
+}
+
+/// `install`'s automatic CLI step: each of Claude Code · Codex · agy (only pools in `pools`) that
+/// is missing — no binary and no env override naming one — is installed from its official
+/// installer, one after another; a failure does not stop the next. An installed CLI (and its
+/// login) is left alone, and no login is started. With `--json` the installer output goes to
+/// stderr so stdout stays the one result object.
+async fn auto_install_missing_clis(pools: &[PoolKind], as_json: bool) -> Vec<CliInstallReport> {
+    let specs: Vec<&'static ExternalCliSpec> = AUTO_INSTALL_POOLS
+        .iter()
+        .filter(|p| pools.contains(p))
+        .filter_map(|p| external_cli_for_pool(*p))
+        .filter(|spec| {
+            let known = detect_external_cli_fast(spec.pool).is_some_and(|s| s.bin_path.is_some());
+            wants_auto_install(spec.pool, known)
+        })
+        .collect();
+    if specs.is_empty() {
+        return Vec::new();
+    }
+    let cancel = Arc::new(AtomicBool::new(false));
+    let signal_task = cancel_on_shutdown_signal(cancel.clone(), "CLI 자동 설치를 취소합니다…");
+    let mut reports = Vec::new();
+    for spec in specs {
+        if cancel.load(Ordering::SeqCst) {
+            reports.push(CliInstallReport::failed(spec, "사용자가 설치를 취소했습니다."));
+            continue;
+        }
+        let report = if as_json {
+            eprintln!("[{}] 공식 설치기에서 자동 설치합니다: {}", spec.display_name, spec.installer_url());
+            match install_external_cli(spec.pool, cancel.clone(), |line| eprintln!("  {line}")).await {
+                Ok(outcome) => CliInstallReport::from_outcome(&outcome),
+                Err(e) => CliInstallReport::failed(spec, &e.to_string()),
+            }
+        } else {
+            install_one_cli(spec, false, false, cancel.clone()).await
+        };
+        reports.push(report);
+    }
+    signal_task.abort();
+    reports
+}
+
+/// The closing lines of `install`'s automatic CLI step: how to log in with what was installed, and
+/// the retry command for each CLI that could not be installed.
+pub fn auto_install_summary_lines(reports: &[CliInstallReport]) -> Vec<String> {
+    let mut out = Vec::new();
+    let logins: Vec<String> = reports
+        .iter()
+        .filter(|r| r.ok)
+        .map(|r| format!("{} login", r.spec.pool.cli_name()))
+        .collect();
+    if !logins.is_empty() {
+        out.push(format!("  CLI 자동 설치 완료 — 바로 로그인할 수 있습니다: {}", logins.join(" · ")));
+    }
+    for r in reports.iter().filter(|r| !r.ok) {
+        out.push(format!(
+            "  {} 자동 설치 실패 — 다시 시도: {}",
+            r.spec.display_name,
+            r.spec.install_cli_command()
+        ));
+    }
+    out
 }
 
 /// Per-pool service removals that failed (`uninstall` then reports `ok:false`, exit 1).
@@ -5833,6 +5907,32 @@ mod tests {
         assert_eq!(j["clis"][0]["binPath"], "/h/.local/bin/claude");
         assert_eq!(j["clis"][1]["installed"], false);
         assert_eq!(j["clis"][1]["requiredForLogin"], true);
+    }
+
+    #[test]
+    fn install_cli_summary_names_the_login_command_and_each_failures_retry() {
+        let [claude, codex, agy, _, _] = &ALL_EXTERNAL_CLIS;
+        let ok = |spec: &'static ExternalCliSpec| CliInstallReport {
+            spec,
+            ok: true,
+            installed: true,
+            already_installed: false,
+            path: Some(PathBuf::from("/h/.local/bin/x")),
+            version: None,
+            error: None,
+            path_hint: None,
+        };
+        let reports = vec![ok(claude), CliInstallReport::failed(codex, "종료 코드 3"), ok(agy)];
+        let lines = auto_install_summary_lines(&reports);
+        assert_eq!(
+            lines,
+            [
+                "  CLI 자동 설치 완료 — 바로 로그인할 수 있습니다: teamclaude login · teamagy login",
+                "  OpenAI Codex CLI 자동 설치 실패 — 다시 시도: teamproxy cli install codex",
+            ]
+        );
+        // Nothing attempted: nothing printed.
+        assert!(auto_install_summary_lines(&[]).is_empty());
     }
 
     #[test]

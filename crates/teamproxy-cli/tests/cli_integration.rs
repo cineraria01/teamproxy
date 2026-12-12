@@ -310,6 +310,7 @@ fn cli_binary_json_commands_byok_auto_key_and_mismatch_guard() {
     let inst = Command::new(bin_path())
         .args([
             "install",
+            "--no-clis",
             "--pools",
             "claude,codex,cursor",
             "--bin-dir",
@@ -384,10 +385,10 @@ fn full_uninstall_removes_the_teamproxy_link_but_never_a_real_binary() {
         assert!(out.status.success(), "{args:?} stderr: {}", String::from_utf8_lossy(&out.stderr));
         serde_json::from_slice::<Value>(&out.stdout).unwrap()
     };
-    let inst = run(&["install"]);
+    let inst = run(&["install", "--no-clis"]);
     assert_eq!(inst["selfLink"]["status"], "linked", "{inst}");
     // Re-running install finds the link already pointing at this binary.
-    assert_eq!(run(&["install"])["selfLink"]["status"], "already_target");
+    assert_eq!(run(&["install", "--no-clis"])["selfLink"]["status"], "already_target");
     let link = bin_dir.join("teamproxy");
     let link_is_symlink = link.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink());
     let un = run(&["uninstall"]);
@@ -399,10 +400,10 @@ fn full_uninstall_removes_the_teamproxy_link_but_never_a_real_binary() {
     // A real binary named `teamproxy` in the link folder is never replaced nor deleted.
     std::fs::create_dir_all(&bin_dir).unwrap();
     std::fs::write(&link, b"real binary").unwrap();
-    assert_eq!(run(&["install"])["selfLink"]["status"], "kept_existing_binary");
+    assert_eq!(run(&["install", "--no-clis"])["selfLink"]["status"], "kept_existing_binary");
     // The text output says so too (L16).
     let text = Command::new(bin_path())
-        .args(["install", "--bin-dir", bin_dir.to_str().unwrap(), "--config-dir", cfg_dir.to_str().unwrap()])
+        .args(["install", "--no-clis", "--bin-dir", bin_dir.to_str().unwrap(), "--config-dir", cfg_dir.to_str().unwrap()])
         .env("HOME", tmp.path())
         .env("TEAMPROXY_BYOK_CONFIG", tmp.path().join("teamproxy-byok.json"))
         .output()
@@ -982,6 +983,7 @@ fn cli_unified_shared_byok_status_rotate_auth_and_install() {
     let inst1 = Command::new(bin_path())
         .args([
             "install",
+            "--no-clis",
             "--pools",
             "claude",
             "--bin-dir",
@@ -1013,6 +1015,7 @@ fn cli_unified_shared_byok_status_rotate_auth_and_install() {
     let inst2 = Command::new(bin_path())
         .args([
             "install",
+            "--no-clis",
             "--pools",
             "claude",
             "--bin-dir",
@@ -1629,6 +1632,42 @@ fn fake_cli(dir: &std::path::Path, name: &str, version: &str) -> Option<std::pat
     let chmod = Command::new("/bin/chmod").arg("755").arg(&path).status().unwrap();
     assert!(chmod.success());
     Some(path)
+}
+
+/// `install`'s automatic CLI step never touches an installed CLI nor one an env override names,
+/// and covers only Claude Code · Codex · agy — all checked without any download.
+#[test]
+fn install_auto_cli_step_keeps_present_clis_and_skips_overrides_and_other_pools() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let (bin_dir, cfg_dir) = (home.join("bin"), home.join("cfg"));
+    let missing = home.join("no-such-cli");
+    let claude = fake_cli(&home.join("fake-bin"), "claude", "2.1.0 (Claude Code)").unwrap_or_else(|| missing.clone());
+    let run = |pools: &str, env: &[(&str, &std::path::Path)]| {
+        let args = ["install", "--pools", pools, "--bin-dir", bin_dir.to_str().unwrap(), "--config-dir", cfg_dir.to_str().unwrap(), "--json"];
+        let mut cmd = isolated_cli_command(home, &args);
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let out = run_isolated(&mut cmd);
+        assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        // No installer started: stderr carries no "자동 설치합니다" line.
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("자동 설치합니다"), "{}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    // Claude present, Codex/agy overridden to missing files (the user's choice): nothing installed;
+    // Grok and Cursor are missing too but stay opt-in.
+    let env = [
+        ("TEAMCLAUDE_CLAUDE_BIN", claude.as_path()),
+        ("TEAMCODEX_CODEX_BIN", missing.as_path()),
+        ("TEAMAGY_AGY_BIN", missing.as_path()),
+    ];
+    let j = run("claude,codex,agy,grok,cursor,gateway", &env);
+    assert_eq!(j["ok"], true, "{j}");
+    assert_eq!(j["clis"], serde_json::json!([]), "{j}");
+    // Pools outside the three never get a CLI step, even with nothing installed.
+    let j = run("grok,cursor,gateway", &[]);
+    assert_eq!(j["clis"], serde_json::json!([]), "{j}");
 }
 
 #[test]

@@ -74,6 +74,14 @@ cargo build --release --workspace
 ./target/release/teamproxy install --service
 ```
 
+### 4. 로그인에 쓰는 CLI 자동 설치 (Claude Code · Codex · agy)
+
+- `teamproxy install`은 Claude Code(`claude`)·Codex(`codex`)·Antigravity(`agy`) CLI 중 **없는 것만** 공식 설치기로 바로 설치합니다. 이미 설치된 CLI와 그 로그인은 건드리지 않고, 환경 변수(`TEAMCLAUDE_CLAUDE_BIN` 등)로 경로를 지정한 CLI도 그대로 둡니다. 하나가 실패해도 나머지는 계속 설치하고, 실패한 것은 `teamproxy cli install <풀>`로 다시 시도하라고 알려 줍니다. 건너뛰려면 `--no-clis`.
+- 앱(DMG·zip·tar.gz를 복사해 쓰는 GUI)은 **이 기계에서 처음 정상 실행할 때 한 번만**(GUI 설정 파일 `~/.config/teamproxy-gui.json`도 풀 설정 파일도 없을 때) 같은 설치를 진행합니다. 업데이트 뒤 실행, 로그인 자동 시작(`--minimized`), 그 뒤의 실행에서는 설치하지 않습니다. 진행·실패·다시 설치는 대시보드와 설치 탭에 보입니다.
+- 설치가 끝나면 재시작 없이 바로 로그인할 수 있습니다(`teamclaude login` 등). 로그인 자체는 자동으로 하지 않습니다.
+- Grok·Cursor CLI는 지금처럼 원하는 때 설치 탭이나 `teamproxy cli install grok|cursor`로 설치합니다. 게이트웨이는 CLI가 필요 없습니다.
+- 같은 CLI를 두 곳(앱과 터미널 등)에서 동시에 설치하지 않도록 CLI마다 잠금을 잡습니다. 이미 진행 중이면 기다리지 않고 바로 알려 줍니다.
+
 ---
 
 ## 주요 CLI 명령

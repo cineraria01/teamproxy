@@ -181,6 +181,19 @@ pub static ALL_EXTERNAL_CLIS: [ExternalCliSpec; 5] = [
     },
 ];
 
+/// Pools whose CLI a fresh install sets up without a click (`teamproxy install`, the GUI's first
+/// normal start): Claude Code, Codex and Antigravity. Grok and Cursor stay a one-click choice;
+/// Gateway has no CLI.
+pub const AUTO_INSTALL_POOLS: [PoolKind; 3] = [PoolKind::Anthropic, PoolKind::Codex, PoolKind::Agy];
+
+/// Whether an automatic install should set up `pool`'s CLI: one of [`AUTO_INSTALL_POOLS`] and no
+/// binary path is known at all (`bin_path_known` = [`ExternalCliStatus::bin_path`] is `Some`). An
+/// installed CLI is kept, and an env override naming a missing file is the user's choice — the
+/// launch uses that path, so installing another copy would not help.
+pub fn wants_auto_install(pool: PoolKind, bin_path_known: bool) -> bool {
+    AUTO_INSTALL_POOLS.contains(&pool) && !bin_path_known
+}
+
 /// The external CLI a pool launches; `None` for `Gateway` (no CLI needed).
 pub fn external_cli_for_pool(pool: PoolKind) -> Option<&'static ExternalCliSpec> {
     ALL_EXTERNAL_CLIS.iter().find(|s| s.pool == pool)
@@ -869,6 +882,7 @@ pub async fn install_external_cli_with(
             (url.clone(), allowed_hosts.clone(), *allow_loopback_http)
         }
     };
+    let _install_lock = lock_cli_install(&opts.run.temp_parent, spec)?;
     // A cancel during the download (up to connect + total timeout) ends the install at once, and
     // one that lands after the download but before the spawn never starts the installer: both
     // give the same `cancelled` outcome as a cancel while the script runs.
@@ -948,6 +962,22 @@ pub async fn install_external_cli_with(
         logs,
         path_hint,
         error,
+    })
+}
+
+/// One installer per CLI per user at a time (a GUI click or first start, `teamproxy install`,
+/// `cli install`): the config lock protocol on `<temp_parent>/../external-cli-<id>.lock` (pid +
+/// nonce record, a dead owner's lock is reclaimed — an fd lock would leak into children forked
+/// meanwhile). Refuses at once, without waiting, while another install of that CLI holds it.
+fn lock_cli_install(temp_parent: &Path, spec: &ExternalCliSpec) -> Result<crate::config::ConfigLockGuard> {
+    teamproxy_platform::create_private_dir_all(temp_parent)
+        .map_err(|e| redacted_err(format!("설치 작업 폴더를 만들지 못했습니다: {e:#}")))?;
+    let base = temp_parent.parent().unwrap_or(temp_parent).join(format!("external-cli-{}", spec.id));
+    crate::config::acquire_config_lock(&base, Duration::ZERO).map_err(|e| {
+        redacted_err(format!(
+            "{} 설치가 이미 다른 창이나 터미널에서 진행 중입니다 — 끝난 뒤 다시 시도하세요 ({e:#})",
+            spec.display_name
+        ))
     })
 }
 
@@ -1595,6 +1625,39 @@ mod tests {
             .to_string();
         assert!(err.contains("리다이렉트 주소가 거부되었습니다"), "{err}");
         assert!(!tmp.path().join("home").join(".local").join("bin").join("claude").exists());
+    }
+
+    #[test]
+    fn auto_install_covers_only_missing_claude_codex_and_agy() {
+        assert_eq!(AUTO_INSTALL_POOLS, [PoolKind::Anthropic, PoolKind::Codex, PoolKind::Agy]);
+        for pool in AUTO_INSTALL_POOLS {
+            assert!(wants_auto_install(pool, false), "{pool:?}");
+            // Installed, or an env override names a path: keep it.
+            assert!(!wants_auto_install(pool, true), "{pool:?}");
+        }
+        for pool in [PoolKind::Grok, PoolKind::Cursor, PoolKind::Gateway] {
+            assert!(!wants_auto_install(pool, false), "{pool:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_second_install_of_the_same_cli_is_refused_while_the_first_holds_the_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Nothing listens on a closed port: the refusal must come before any download.
+        let url = format!("http://127.0.0.1:{}/install.sh", teamproxy_testkit::closed_port());
+        let opts = e2e_options(&url, tmp.path());
+        let held = lock_cli_install(&opts.run.temp_parent, external_cli_for_pool(PoolKind::Anthropic).unwrap()).unwrap();
+        let err = install_external_cli_with(PoolKind::Anthropic, opts.clone(), Arc::new(AtomicBool::new(false)), |_| {})
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("이미 다른 창이나 터미널에서 진행 중"), "{err}");
+        // Another CLI is not blocked by it.
+        let other = lock_cli_install(&opts.run.temp_parent, external_cli_for_pool(PoolKind::Codex).unwrap());
+        assert!(other.is_ok());
+        drop(held);
+        assert!(lock_cli_install(&opts.run.temp_parent, external_cli_for_pool(PoolKind::Anthropic).unwrap()).is_ok());
+        assert!(scratch_is_empty(tmp.path()), "the lock lives beside the scratch dir, not in it");
     }
 
     /// Options pointing the install at a loopback script, a temp `HOME`, a temp scratch parent and a

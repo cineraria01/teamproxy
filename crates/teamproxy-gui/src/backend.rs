@@ -498,6 +498,16 @@ fn gui_prefs_path() -> PathBuf {
     teamproxy_core::auto_update::auto_update_prefs_path()
 }
 
+/// The GUI starts for the first time on this machine: no GUI preferences file and no pool config
+/// in the default config dir. Updated or existing users always have one of them.
+pub fn is_first_gui_launch() -> bool {
+    first_gui_launch_at(&gui_prefs_path(), &default_config_dir())
+}
+
+fn first_gui_launch_at(prefs_path: &Path, cfg_dir: &Path) -> bool {
+    !prefs_path.exists() && !PoolKind::ALL.iter().any(|&pool| pool_config_path(cfg_dir, pool).exists())
+}
+
 /// Preferences from the stored JSON object (unreadable → defaults); `autoUpdate` always follows
 /// the shared core rule so the GUI, CLI and headless servers never disagree.
 fn gui_preferences_from(stored: serde_json::Map<String, serde_json::Value>) -> GuiPreferences {
@@ -6380,6 +6390,22 @@ mod tests {
         assert!(text.contains("\"pendingUpdatedFrom\":\"2.0.20\""));
         assert!(text.contains("\"pendingUpdatedNote\":\"재시작 실패: Codex\""));
         assert_eq!(serde_json::from_str::<GuiPreferences>(&text).unwrap(), full);
+    }
+
+    #[test]
+    fn first_gui_launch_only_without_gui_prefs_and_pool_configs() {
+        let empty = unique_temp_dir("first-launch-empty");
+        assert!(first_gui_launch_at(&empty.join("teamproxy-gui.json"), &empty));
+
+        let with_prefs = unique_temp_dir("first-launch-prefs");
+        std::fs::write(with_prefs.join("teamproxy-gui.json"), "{}").unwrap();
+        assert!(!first_gui_launch_at(&with_prefs.join("teamproxy-gui.json"), &with_prefs));
+
+        for (tag, file) in [("claude", "teamclaude.json"), ("legacy-cursor", "teamcursor.json"), ("gateway", "teamgateway.json")] {
+            let dir = unique_temp_dir(&format!("first-launch-{tag}"));
+            std::fs::write(dir.join(file), "{}").unwrap();
+            assert!(!first_gui_launch_at(&dir.join("teamproxy-gui.json"), &dir), "{file}");
+        }
     }
 
     #[test]

@@ -782,6 +782,9 @@ pub struct AppState {
     pub external_cli_seq: u64,
     /// Per pool: id of the status update shown; an older detection pass never overwrites it.
     pub external_cli_pool_seq: HashMap<PoolKind, u64>,
+    /// First normal start on this machine: the next CLI detection installs the missing
+    /// Claude Code / Codex / agy CLIs once.
+    pub cli_auto_install_pending: bool,
     /// The app is exiting and waits for cancelled installs to clean up (no new install starts).
     pub quitting: bool,
     /// TeamProxy's own updater (banner, sidebar card, install-tab card).
@@ -852,6 +855,7 @@ impl AppState {
             cli_install_logs: HashMap::new(),
             external_cli_seq: 0,
             external_cli_pool_seq: HashMap::new(),
+            cli_auto_install_pending: false,
             quitting: false,
             self_update: SelfUpdateUi::default(),
         }
@@ -863,6 +867,8 @@ impl AppState {
         instance_guard: Option<Arc<teamproxy_platform::SingleInstanceGuard>>,
     ) -> (Self, Task<Message>) {
         let mut state = Self::initial();
+        // Checked before anything below can write the prefs file or a pool config.
+        let first_launch = backend::is_first_gui_launch();
         let prefs = backend::load_gui_preferences();
         // The OS autostart registration (synced into `prefs`) is the truth for Always-On.
         state.always_on = prefs.always_on;
@@ -892,7 +898,43 @@ impl AppState {
             ));
         }
         tasks.push(state.boot_self_update(&prefs, teamproxy_platform::inspect_self_update_target()));
+        tasks.push(state.arm_cli_auto_install(first_launch));
         (state, Task::batch(tasks))
+    }
+
+    /// First normal (not `--minimized` autostart) start: install the missing CLIs once the
+    /// detection at start reports them.
+    fn arm_cli_auto_install(&mut self, first_launch: bool) -> Task<Message> {
+        if self.start_minimized || !first_launch {
+            return Task::none();
+        }
+        self.cli_auto_install_pending = true;
+        // Creating the prefs file makes every later start (even after a crash) not "first".
+        persist_prefs(|_| {})
+    }
+
+    /// After a detection: if armed, start the one-time install of each missing Claude Code /
+    /// Codex / agy CLI in parallel (one failing never stops the others). Never logs in.
+    fn start_pending_cli_auto_install(&mut self) -> Task<Message> {
+        if !std::mem::take(&mut self.cli_auto_install_pending) {
+            return Task::none();
+        }
+        let pools: Vec<PoolKind> = teamproxy_core::cli_tools::AUTO_INSTALL_POOLS
+            .into_iter()
+            .filter(|pool| {
+                self.external_clis.get(pool).is_some_and(|vm| {
+                    teamproxy_core::cli_tools::wants_auto_install(*pool, vm.bin_path.is_some())
+                })
+            })
+            .collect();
+        if pools.is_empty() {
+            return Task::none();
+        }
+        self.push_toast(
+            "Claude Code·Codex·agy 중 없는 CLI를 공식 설치기로 설치합니다. 로그인은 설치 뒤 직접 해 주세요.",
+            false,
+        );
+        Task::batch(pools.into_iter().map(|pool| self.start_cli_install(pool)).collect::<Vec<_>>())
     }
 
     /// Self-update part of the start: clean leftovers of the last swap, show the one-time
@@ -2583,7 +2625,7 @@ impl AppState {
             Message::RefreshExternalClis => self.external_cli_scan_task(),
             Message::ExternalClisLoaded(seq, scan) => {
                 self.apply_external_cli_scan(seq, *scan);
-                Task::none()
+                self.start_pending_cli_auto_install()
             }
             Message::StartCliInstall(pool) => self.start_cli_install(pool),
             Message::CancelCliInstall(pool) => {
@@ -4068,6 +4110,68 @@ mod tests {
         ));
         assert_eq!(st.cli_progress(PoolKind::Grok), &CliInstallProgress::Idle);
         assert!(st.external_clis[&PoolKind::Grok].installed);
+    }
+
+    /// Detection at start: claude missing, codex installed, agy only named by an env override
+    /// (path known, file missing), grok and cursor missing.
+    fn first_start_scan(seq: u64) -> Message {
+        let mut agy = cli_vm(PoolKind::Agy, false);
+        agy.bin_path = Some("/custom/agy".to_string());
+        Message::ExternalClisLoaded(
+            seq,
+            Box::new(ExternalCliScan {
+                clis: vec![
+                    cli_vm(PoolKind::Anthropic, false),
+                    cli_vm(PoolKind::Codex, true),
+                    agy,
+                    cli_vm(PoolKind::Grok, false),
+                    cli_vm(PoolKind::Cursor, false),
+                ],
+                agy_custom_oauth: false,
+            }),
+        )
+    }
+
+    #[test]
+    fn first_start_installs_only_the_missing_auto_install_clis_once() {
+        let mut st = AppState::initial();
+        let _ = st.arm_cli_auto_install(true);
+        assert!(st.cli_auto_install_pending);
+
+        let _ = st.update(first_start_scan(1));
+        assert!(!st.cli_auto_install_pending);
+        assert!(st.cli_progress(PoolKind::Anthropic).is_running());
+        for pool in [PoolKind::Codex, PoolKind::Agy, PoolKind::Grok, PoolKind::Cursor, PoolKind::Gateway] {
+            assert_eq!(st.cli_progress(pool), &CliInstallProgress::Idle, "{pool:?}");
+        }
+        assert!(st.toast.as_ref().is_some_and(|t| !t.is_error));
+
+        // The claude install failed; a later detection (e.g. "상태 새로고침") never restarts it.
+        let _ = st.update(Message::CliInstallFinished(
+            PoolKind::Anthropic,
+            Ok(cli_result(PoolKind::Anthropic, false, Some("exit 1"))),
+        ));
+        let _ = st.update(first_start_scan(2));
+        assert!(matches!(st.cli_progress(PoolKind::Anthropic), CliInstallProgress::Failed { .. }));
+        assert!(!st.any_cli_install_running());
+    }
+
+    #[test]
+    fn no_auto_install_unless_first_normal_start() {
+        // Not the first start.
+        let mut st = AppState::initial();
+        let _ = st.arm_cli_auto_install(false);
+        let _ = st.update(first_start_scan(1));
+        assert!(!st.any_cli_install_running());
+        assert!(st.toast.is_none());
+
+        // First start, but the `--minimized` autostart.
+        let mut st = AppState::initial();
+        st.start_minimized = true;
+        let _ = st.arm_cli_auto_install(true);
+        assert!(!st.cli_auto_install_pending);
+        let _ = st.update(first_start_scan(1));
+        assert!(!st.any_cli_install_running());
     }
 
     #[test]
