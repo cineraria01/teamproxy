@@ -1602,9 +1602,22 @@ fn summarize_usage<'a>(
         out.requests = out.requests.saturating_add(u.requests);
         out.input_tokens = out.input_tokens.saturating_add(u.input_tokens);
         out.output_tokens = out.output_tokens.saturating_add(u.output_tokens);
-        out.last_used = out.last_used.take().max(u.last_used.clone());
+        out.last_used = later_iso(out.last_used.take(), u.last_used.clone());
     }
     out
+}
+
+/// The later of two ISO-8601 instants (mixed precision / offsets compare as time); text order
+/// only when one does not parse.
+fn later_iso(a: Option<String>, b: Option<String>) -> Option<String> {
+    let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).ok();
+    match (a, b) {
+        (Some(x), Some(y)) => Some(match (at(&x), at(&y)) {
+            (Some(tx), Some(ty)) => if ty > tx { y } else { x },
+            _ => x.max(y),
+        }),
+        (x, y) => x.or(y),
+    }
 }
 
 fn live_usage_summary(tp_json: &Value, tc_json: Option<&Value>) -> PoolUsageSummary {
@@ -7105,6 +7118,25 @@ mod tests {
         assert_eq!(s.accounts_tokens_unreported, 1);
         assert_eq!((s.requests, s.input_tokens, s.output_tokens), (u64::MAX, u64::MAX, u64::MAX));
         assert_eq!(s.total_tokens(), u64::MAX);
+    }
+
+    #[test]
+    fn usage_summary_latest_last_used_compares_instants_not_text() {
+        let at = |iso: &str| UsageVm {
+            requests: 1,
+            last_used: Some(iso.to_string()),
+            ..Default::default()
+        };
+        // Text order would pick ".000Z"/"Z" wrongly: '.' < 'Z' and "+09:00" sorts after "Z".
+        let (a, b, c) = (
+            at("2026-12-13T10:00:00Z"),
+            at("2026-12-13T10:00:00.500Z"),
+            at("2026-12-13T18:00:01+09:00"),
+        );
+        let s = summarize_usage(UsageSource::Live, [("a", Some(&a)), ("b", Some(&b))]);
+        assert_eq!(s.last_used.as_deref(), Some("2026-12-13T10:00:00.500Z"));
+        let s = summarize_usage(UsageSource::Live, [("c", Some(&c)), ("b", Some(&b))]);
+        assert_eq!(s.last_used.as_deref(), Some("2026-12-13T10:00:00.500Z"), "18:00:01+09 is 09:00:01Z");
     }
 
     #[test]

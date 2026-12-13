@@ -143,16 +143,7 @@ fn pool_row<'a>(
                 } else {
                     share_line(p, "토큰", u.total_tokens(), all_tokens, p.accent, 8.0)
                 };
-            let mut detail = format!(
-                "요청 {}건 · 입력 {} · 출력 {} · 최근 {}",
-                fmt_count(u.requests),
-                fmt_compact(u.input_tokens),
-                fmt_compact(u.output_tokens),
-                fmt_last_used(u.last_used.as_deref()),
-            );
-            if u.accounts_tokens_unreported > 0 {
-                detail.push_str(&format!(" · 토큰 미보고 계정 {}개", u.accounts_tokens_unreported));
-            }
+            let detail = pool_row_detail(u);
             column![
                 token_line,
                 share_line(p, "요청", u.requests, all_requests, p.text_muted, 4.0),
@@ -172,6 +163,24 @@ fn pool_row<'a>(
         .style(theme::btn_sidebar_item(mode, selected))
         .on_press(Message::SelectPool(ov.pool))
         .into()
+}
+
+/// The small summary line under a pool's bars; unreported tokens never print as `0`.
+fn pool_row_detail(u: &PoolUsageSummary) -> String {
+    let tokens = if tokens_unreported_total(u.requests, u.total_tokens()) {
+        "토큰 미보고".to_string()
+    } else {
+        format!("입력 {} · 출력 {}", fmt_compact(u.input_tokens), fmt_compact(u.output_tokens))
+    };
+    let mut detail = format!(
+        "요청 {}건 · {tokens} · 최근 {}",
+        fmt_count(u.requests),
+        fmt_last_used(u.last_used.as_deref()),
+    );
+    if u.accounts_tokens_unreported > 0 {
+        detail.push_str(&format!(" · 토큰 미보고 계정 {}개", u.accounts_tokens_unreported));
+    }
+    detail
 }
 
 fn muted_line<'a>(p: PaletteColors, s: &'a str) -> Element<'a, Message> {
@@ -575,6 +584,8 @@ pub fn source_label(u: &PoolUsageSummary) -> &'static str {
         {
             "계정 없음"
         }
+        // Accounts exist but none carried valid usage (null / `{}` / invalid counters).
+        UsageSource::Live | UsageSource::Saved if !u.has_data() => "미확인 · 사용량 값 없음",
         UsageSource::Live if u.is_partial() => "실시간 · 일부 계정만",
         UsageSource::Live => "실시간",
         UsageSource::Saved if u.is_partial() => "저장본(서버 꺼짐) · 일부 계정만",
@@ -605,6 +616,32 @@ mod tests {
         assert_eq!(source_label(&s(UsageSource::NoSaved, 2)), "미확인 · 저장본 없음");
         assert_eq!(source_label(&s(UsageSource::RemoteOffline, 0)), "미확인 · 원격 연결 안 됨");
         assert_eq!(source_label(&s(UsageSource::Pending, 0)), "불러오는 중");
+        // Accounts exist but none carried valid usage: never "실시간"/"저장본".
+        assert_eq!(source_label(&s(UsageSource::Live, 2)), "미확인 · 사용량 값 없음");
+        assert_eq!(source_label(&s(UsageSource::Saved, 2)), "미확인 · 사용량 값 없음");
+    }
+
+    #[test]
+    fn pool_row_detail_never_prints_zero_tokens_for_unreported_pools() {
+        let u = PoolUsageSummary {
+            source: UsageSource::Saved,
+            accounts_total: 1,
+            accounts_reported: 1,
+            accounts_tokens_unreported: 1,
+            requests: 30,
+            ..Default::default()
+        };
+        let d = pool_row_detail(&u);
+        assert!(d.contains("요청 30건") && d.contains("토큰 미보고"), "{d}");
+        assert!(!d.contains("입력 0") && !d.contains("출력 0"), "{d}");
+        let known = PoolUsageSummary {
+            requests: 2,
+            input_tokens: 12_345,
+            output_tokens: 7,
+            ..u.clone()
+        };
+        let d = pool_row_detail(&known);
+        assert!(d.contains("입력 1.2만 · 출력 7"), "{d}");
     }
 
     fn usage(requests: u64, input: u64, output: u64, origin: UsageOrigin) -> UsageVm {

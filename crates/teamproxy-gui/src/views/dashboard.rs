@@ -278,7 +278,19 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
     let unusable_accounts: Vec<&AccountCardVm> =
         d.accounts.iter().filter(|a| !a.usable).collect();
 
-    let accounts_body: Element<'_, Message> = if d.accounts.is_empty() {
+    let accounts_body: Element<'_, Message> = if d.accounts.is_empty() && is_remote_client && !d.running {
+        // The remote's account list is unknown while it is unreachable — not "no accounts".
+        container(
+            text(crate::views::usage::empty_accounts_message(Some(UsageSource::RemoteOffline)))
+                .size(15)
+                .color(p.text_muted),
+        )
+        .width(Length::Fill)
+        .padding(36)
+        .align_x(Alignment::Center)
+        .style(theme::card_style(mode))
+        .into()
+    } else if d.accounts.is_empty() {
         container(
             column![
                 text("아직 등록된 계정이 없습니다.").size(17).color(p.text),
@@ -513,6 +525,8 @@ fn cumulative_figures(u: &PoolUsageSummary) -> CumulativeFigures {
 fn usage_source_colors(mode: AppThemeMode, u: &PoolUsageSummary) -> (Color, Color) {
     let p = theme::palette(mode);
     match u.source {
+        // No counted account (empty pool or all usage missing): neutral, never "live" green.
+        _ if !u.has_data() => (p.card_elevated, p.text_muted),
         UsageSource::Live if !u.is_partial() => (p.success_soft, p.success),
         UsageSource::Live | UsageSource::Saved => (p.warning_soft, p.warning),
         _ => (p.card_elevated, p.text_muted),
@@ -1154,6 +1168,14 @@ mod tests {
             usage_source_colors(mode, &summary(UsageSource::OldServer, 2, 0)),
             (p.card_elevated, p.text_muted)
         );
+        // Live/saved with no counted account (all usage null/invalid, or no accounts) is not green.
+        for s in [
+            summary(UsageSource::Live, 2, 0),
+            summary(UsageSource::Live, 0, 0),
+            summary(UsageSource::Saved, 1, 0),
+        ] {
+            assert_eq!(usage_source_colors(mode, &s), (p.card_elevated, p.text_muted));
+        }
     }
 
     #[test]
