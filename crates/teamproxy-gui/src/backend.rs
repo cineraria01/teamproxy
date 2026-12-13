@@ -141,10 +141,9 @@ pub enum UsageOrigin {
     /// `/teamproxy/status` of the running (local or remote) server.
     #[default]
     Live,
-    /// An older local server whose `/teamproxy/status` lacks `usage`: filled from the selected
-    /// pool's `/teamclaude/status` (matched by stable id). Shown in the account rows only and
-    /// never counted in pool/all-pool totals.
-    LiveDetailFallback,
+    /// An older LOCAL server whose `/teamproxy/status` lacks `usage`: read from the same
+    /// server's `/teamclaude/status` (matched by stable id), for summary and rows alike.
+    LegacyStatus,
     /// The stopped local pool's `.quota.json` snapshot.
     Saved,
 }
@@ -1089,6 +1088,23 @@ fn pool_endpoint_for_port(cfg: &TeamProxyConfig, port: u16) -> PoolControlEndpoi
     }
 }
 
+/// The local server's `/teamclaude/status` with account identity (id/name).
+async fn fetch_teamclaude_status(
+    client: &reqwest::Client,
+    endpoint: &PoolControlEndpoint,
+) -> Option<Value> {
+    let tc_url = format!("{}/teamclaude/status", endpoint.base_url);
+    let resp = apply_control_auth(client.get(&tc_url), endpoint.api_key.as_deref())
+        .header("x-teamcodex-status-identity", "1")
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    resp.json::<Value>().await.ok()
+}
+
 async fn probe_pool_live(
     client: &reqwest::Client,
     endpoint: &PoolControlEndpoint,
@@ -1096,21 +1112,13 @@ async fn probe_pool_live(
 ) -> Option<(Value, Option<Value>)> {
     let tp_url = format!("{}/teamproxy/status", endpoint.base_url);
     if detailed && !endpoint.is_remote {
-        let tc_url = format!("{}/teamclaude/status", endpoint.base_url);
         let tp_fut = apply_control_auth(client.get(&tp_url), endpoint.api_key.as_deref()).send();
-        let tc_fut = apply_control_auth(client.get(&tc_url), endpoint.api_key.as_deref())
-            .header("x-teamcodex-status-identity", "1")
-            .send();
-        let (tp_res, tc_res) = tokio::join!(tp_fut, tc_fut);
+        let (tp_res, tc_json) = tokio::join!(tp_fut, fetch_teamclaude_status(client, endpoint));
         let tp_resp = tp_res.ok()?;
         if !tp_resp.status().is_success() {
             return None;
         }
         let tp_json: Value = tp_resp.json().await.ok()?;
-        let tc_json = match tc_res {
-            Ok(r) if r.status().is_success() => r.json::<Value>().await.ok(),
-            _ => None,
-        };
         return Some((tp_json, tc_json));
     }
 
@@ -1179,6 +1187,8 @@ fn build_accounts_from_live(
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
+
+    let (_, mut usages) = live_account_usages(tp_json, tc_json);
 
     let mut usable_count = 0usize;
     let mut total_reqs = 0u64;
@@ -1458,7 +1468,7 @@ fn build_accounts_from_live(
             base_url,
             default_model,
             can_reauth,
-            usage: None,
+            usage: usages.get_mut(idx).and_then(Option::take),
         });
     }
 
@@ -1476,6 +1486,155 @@ fn build_accounts_from_live(
 
     sort_account_cards(&mut cards, now);
     (cards, active_name, manual, usable_count, total_reqs)
+}
+
+/// One `accounts[].usage` object → `UsageVm`. Not an object, or an object without a single
+/// valid (u64) counter, is `None` (미확인 — never "0 사용"). Beside a valid counter an invalid
+/// one (missing, `null`, negative, fractional, text) reads 0, like core's `null_default`.
+fn parse_usage_vm(v: Option<&Value>, origin: UsageOrigin) -> Option<UsageVm> {
+    let u = v?.as_object()?;
+    let [requests, input, output] =
+        ["totalRequests", "totalInputTokens", "totalOutputTokens"].map(|k| u.get(k).and_then(Value::as_u64));
+    if requests.is_none() && input.is_none() && output.is_none() {
+        return None;
+    }
+    Some(UsageVm {
+        requests: requests.unwrap_or(0),
+        input_tokens: input.unwrap_or(0),
+        output_tokens: output.unwrap_or(0),
+        last_used: u
+            .get("lastUsed")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        origin,
+    })
+}
+
+/// The entry of `accounts` that is the same account as (`id`, `name`). The stable id wins, and
+/// two different ids never match by name — a removed account's name can be reused by a new one.
+fn find_same_account<'a>(accounts: &'a [Value], id: &str, name: &str) -> Option<&'a Value> {
+    fn id_of(a: &Value) -> Option<&str> {
+        a.get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+    let id = id.trim();
+    if !id.is_empty() {
+        if let Some(a) = accounts.iter().find(|a| id_of(a) == Some(id)) {
+            return Some(a);
+        }
+    }
+    accounts.iter().find(|a| {
+        !name.is_empty()
+            && a.get("name").and_then(Value::as_str) == Some(name)
+            && (id.is_empty() || id_of(a).is_none())
+    })
+}
+
+/// A `/teamproxy/status` answer from a server that reports usage (every account carries the
+/// `usage` key; with no accounts there is nothing to fill in either).
+fn status_carries_usage(tp_json: &Value) -> bool {
+    let accounts = tp_json.get("accounts").and_then(Value::as_array);
+    accounts.is_none_or(|a| a.is_empty() || a.iter().any(|x| x.get("usage").is_some()))
+}
+
+/// Per-account usage of one live answer, index-aligned with `tp_json.accounts`. The pool
+/// summary and the account rows are both built from this, so selecting a pool never changes
+/// its numbers. An older local server (no `usage` in `/teamproxy/status`) is filled from the
+/// same server's `/teamclaude/status` when the caller fetched it.
+fn live_account_usages(tp_json: &Value, tc_json: Option<&Value>) -> (UsageSource, Vec<Option<UsageVm>>) {
+    let accounts = tp_json
+        .get("accounts")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    if status_carries_usage(tp_json) {
+        let usages = accounts
+            .iter()
+            .map(|a| parse_usage_vm(a.get("usage"), UsageOrigin::Live))
+            .collect();
+        return (UsageSource::Live, usages);
+    }
+    let tc_accounts = tc_json
+        .and_then(|v| v.get("accounts"))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let usages: Vec<Option<UsageVm>> = accounts
+        .iter()
+        .map(|a| {
+            let s = |k: &str| a.get(k).and_then(Value::as_str).unwrap_or("");
+            find_same_account(tc_accounts, s("id"), s("name"))
+                .and_then(|t| parse_usage_vm(t.get("usage"), UsageOrigin::LegacyStatus))
+        })
+        .collect();
+    let source = if usages.iter().any(Option::is_some) {
+        UsageSource::Live
+    } else {
+        UsageSource::OldServer
+    };
+    (source, usages)
+}
+
+/// Pool totals from `(account id, usage)` pairs: an id seen twice counts once, sums saturate,
+/// and live and saved numbers are never mixed (each call gets one source).
+fn summarize_usage<'a>(
+    source: UsageSource,
+    accounts: impl IntoIterator<Item = (&'a str, Option<&'a UsageVm>)>,
+) -> PoolUsageSummary {
+    let mut out = PoolUsageSummary {
+        source,
+        ..Default::default()
+    };
+    let mut seen = std::collections::HashSet::new();
+    for (id, usage) in accounts {
+        let id = id.trim();
+        if !id.is_empty() && !seen.insert(id) {
+            continue;
+        }
+        out.accounts_total += 1;
+        let Some(u) = usage else { continue };
+        out.accounts_reported += 1;
+        out.accounts_tokens_unreported += usize::from(u.tokens_unreported());
+        out.requests = out.requests.saturating_add(u.requests);
+        out.input_tokens = out.input_tokens.saturating_add(u.input_tokens);
+        out.output_tokens = out.output_tokens.saturating_add(u.output_tokens);
+        out.last_used = out.last_used.take().max(u.last_used.clone());
+    }
+    out
+}
+
+fn live_usage_summary(tp_json: &Value, tc_json: Option<&Value>) -> PoolUsageSummary {
+    let (source, usages) = live_account_usages(tp_json, tc_json);
+    let empty = Vec::new();
+    let accounts = tp_json.get("accounts").and_then(Value::as_array).unwrap_or(&empty);
+    summarize_usage(
+        source,
+        accounts.iter().zip(&usages).map(|(a, u)| {
+            (a.get("id").and_then(Value::as_str).unwrap_or(""), u.as_ref())
+        }),
+    )
+}
+
+/// A stopped pool's totals from the rows `build_accounts_from_offline_config` built. An
+/// unreachable remote client pool reports nothing — not even an account count, since the local
+/// config's accounts are not the remote's.
+fn offline_usage_summary(cfg: &TeamProxyConfig, cards: &[AccountCardVm]) -> PoolUsageSummary {
+    if pool_endpoint_for_port(cfg, 0).is_remote {
+        return PoolUsageSummary {
+            source: UsageSource::RemoteOffline,
+            ..Default::default()
+        };
+    }
+    let source = if cards.iter().any(|c| c.usage.is_some()) {
+        UsageSource::Saved
+    } else {
+        UsageSource::NoSaved
+    };
+    summarize_usage(source, cards.iter().map(|c| (c.id.as_str(), c.usage.as_ref())))
 }
 
 fn live_error_reason(account: &Value) -> Option<&str> {
@@ -1673,12 +1832,23 @@ fn build_accounts_from_offline_config(
     cfg: &TeamProxyConfig,
     now: i64,
 ) -> (Vec<AccountCardVm>, usize) {
+    let quota_raw: Option<Value> = std::fs::read_to_string(get_quota_cache_path(config_path))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok());
     let quota_cache: HashMap<String, CachedQuotaEntry> =
-        std::fs::read_to_string(get_quota_cache_path(config_path))
-            .ok()
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            .map(|v| parse_quota_cache_map(&v))
-            .unwrap_or_default();
+        quota_raw.as_ref().map(parse_quota_cache_map).unwrap_or_default();
+    // Saved usage is matched by stable id (the quota lookup above stays name-keyed). A remote
+    // client pool's local snapshot is not the remote's usage, so it gets none.
+    let saved_usage_accounts: &[Value] = if pool_endpoint_for_port(cfg, 0).is_remote {
+        &[]
+    } else {
+        quota_raw
+            .as_ref()
+            .and_then(|v| v.get("accounts"))
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    };
 
     let threshold = cfg.effective_switch_threshold();
     let mut usable_count = 0usize;
@@ -1877,7 +2047,8 @@ fn build_accounts_from_offline_config(
                 base_url: acct.base_url.clone(),
                 default_model: acct.default_model.clone(),
                 can_reauth: acct.account_type != "apikey" && acct.account_type != "api_key",
-                usage: None,
+                usage: find_same_account(saved_usage_accounts, &acct.id, &acct.name)
+                    .and_then(|e| parse_usage_vm(e.get("usage"), UsageOrigin::Saved)),
             }
         })
         .collect();
@@ -2223,6 +2394,19 @@ async fn probe_single_pool(
         (live, false, None)
     };
 
+    // An older local server reports usage only in `/teamclaude/status`; the selected pool already
+    // fetched it, any other local pool fetches it once here — and only from such a server, so a
+    // current server costs no extra request per poll. Remote pools stay on `/teamproxy/status`.
+    let live = match (live, http) {
+        (Some((tp, None)), Some(c))
+            if !detailed && !endpoint.is_remote && !status_carries_usage(&tp) =>
+        {
+            let tc = fetch_teamclaude_status(c, &endpoint).await;
+            Some((tp, tc))
+        }
+        (live, _) => live,
+    };
+
     let local_running = if endpoint.is_remote {
         local_running_remote
     } else {
@@ -2255,7 +2439,7 @@ async fn probe_single_pool(
             total,
             active_account: active,
             manual_account: manual,
-            usage: PoolUsageSummary::default(),
+            usage: live_usage_summary(&tp_json, tc_json.as_ref()),
         };
 
         let detail = if detailed {
@@ -2388,7 +2572,7 @@ async fn probe_single_pool(
             total,
             active_account: None,
             manual_account: None,
-            usage: PoolUsageSummary::default(),
+            usage: offline_usage_summary(&cfg, &accounts),
         };
         let detail = if detailed {
             let byok_norm = normalize_byok_config_with_shared(cfg.byok.as_ref(), shared);
@@ -6775,5 +6959,264 @@ mod tests {
         assert_eq!(total_reqs, 3);
         assert_eq!(cards[0].plan, "max");
         assert!(!cards[0].email_masked.is_empty());
+    }
+
+    // ── Usage (AI 사용량) ────────────────────────────────────────────────
+
+    fn usage_json(req: u64, input: u64, output: u64, last: Option<&str>) -> Value {
+        json!({ "totalRequests": req, "totalInputTokens": input, "totalOutputTokens": output, "lastUsed": last })
+    }
+
+    fn uvm(req: u64, input: u64, output: u64, last: Option<&str>, origin: UsageOrigin) -> UsageVm {
+        UsageVm {
+            requests: req,
+            input_tokens: input,
+            output_tokens: output,
+            last_used: last.map(str::to_string),
+            origin,
+        }
+    }
+
+    fn card_usage<'a>(cards: &'a [AccountCardVm], name: &str) -> Option<&'a UsageVm> {
+        cards.iter().find(|c| c.name == name).unwrap().usage.as_ref()
+    }
+
+    fn summary_of_cards(source: UsageSource, cards: &[AccountCardVm]) -> PoolUsageSummary {
+        summarize_usage(source, cards.iter().map(|c| (c.id.as_str(), c.usage.as_ref())))
+    }
+
+    #[test]
+    fn usage_live_new_server_fills_rows_and_summary_from_status_partially() {
+        let now = now_ms();
+        let tp = json!({ "accounts": [
+            { "n": 1, "id": "acc_a", "name": "a", "usable": true,
+              "usage": usage_json(3, 100, 20, Some("2026-12-13T01:00:00.000Z")) },
+            { "n": 2, "id": "acc_b", "name": "b", "usable": true,
+              "usage": usage_json(1, 5, 5, Some("2026-12-13T09:00:00.000Z")) },
+            { "n": 3, "id": "acc_c", "name": "c", "usable": true, "usage": null },
+        ]});
+        // A `/teamclaude/status` that disagrees must not be used once the server reports usage.
+        let tc = json!({ "accounts": [{ "id": "acc_a", "name": "a", "usage": usage_json(999, 9, 9, None) }] });
+        let cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+        let (cards, ..) = build_accounts_from_live(PoolKind::Anthropic, &tp, Some(&tc), &cfg, now);
+        assert_eq!(
+            card_usage(&cards, "a"),
+            Some(&uvm(3, 100, 20, Some("2026-12-13T01:00:00.000Z"), UsageOrigin::Live))
+        );
+        assert_eq!(card_usage(&cards, "c"), None, "null usage = 미확인");
+
+        let s = live_usage_summary(&tp, Some(&tc));
+        assert_eq!(s, live_usage_summary(&tp, None), "selected (tc fetched) == unselected");
+        assert_eq!(s, summary_of_cards(UsageSource::Live, &cards), "summary == rows");
+        assert_eq!(
+            s,
+            PoolUsageSummary {
+                source: UsageSource::Live,
+                accounts_total: 3,
+                accounts_reported: 2,
+                accounts_tokens_unreported: 0,
+                requests: 4,
+                input_tokens: 105,
+                output_tokens: 25,
+                last_used: Some("2026-12-13T09:00:00.000Z".to_string()),
+            }
+        );
+        assert!(s.is_partial());
+    }
+
+    #[test]
+    fn usage_old_local_server_is_filled_from_teamclaude_status_by_stable_id() {
+        let now = now_ms();
+        // 2.0.2x: no `usage` in `/teamproxy/status`.
+        let tp = json!({ "accounts": [
+            { "n": 1, "id": "acc_a", "name": "a", "usable": true },
+            { "n": 2, "id": "acc_new", "name": "reused", "usable": true },
+            { "n": 3, "name": "legacy", "usable": true },
+        ]});
+        let tc = json!({ "accounts": [
+            { "id": "acc_a", "name": "a-renamed-on-tc", "usage": usage_json(7, 70, 7, Some("2026-12-12T00:00:00.000Z")) },
+            // Same name, different id: a removed account whose name was reused — never matched.
+            { "id": "acc_old", "name": "reused", "usage": usage_json(500, 5000, 500, None) },
+            // No ids on either side (the real 2.0.21 shape): matched by name.
+            { "name": "legacy", "usage": usage_json(2, 0, 0, None) },
+        ]});
+        let cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+        let (cards, ..) = build_accounts_from_live(PoolKind::Anthropic, &tp, Some(&tc), &cfg, now);
+        assert_eq!(
+            card_usage(&cards, "a"),
+            Some(&uvm(7, 70, 7, Some("2026-12-12T00:00:00.000Z"), UsageOrigin::LegacyStatus))
+        );
+        assert_eq!(card_usage(&cards, "reused"), None);
+        assert_eq!(card_usage(&cards, "legacy"), Some(&uvm(2, 0, 0, None, UsageOrigin::LegacyStatus)));
+
+        let s = live_usage_summary(&tp, Some(&tc));
+        assert_eq!(s, summary_of_cards(UsageSource::Live, &cards), "overview == detail rows");
+        assert_eq!((s.source, s.accounts_total, s.accounts_reported), (UsageSource::Live, 3, 2));
+        assert_eq!((s.requests, s.input_tokens, s.output_tokens), (9, 70, 7));
+        assert_eq!(s.accounts_tokens_unreported, 1);
+
+        // Remote (or `/teamclaude/status` unavailable): no usage anywhere → old server, rows 미확인.
+        let remote = live_usage_summary(&tp, None);
+        assert_eq!((remote.source, remote.accounts_total, remote.accounts_reported), (UsageSource::OldServer, 3, 0));
+        let (cards, ..) = build_accounts_from_live(PoolKind::Anthropic, &tp, None, &cfg, now);
+        assert!(cards.iter().all(|c| c.usage.is_none()));
+    }
+
+    #[test]
+    fn usage_parse_zero_unreported_tokens_bad_numbers_and_overflow() {
+        let o = UsageOrigin::Live;
+        assert_eq!(parse_usage_vm(Some(&usage_json(0, 0, 0, None)), o), Some(UsageVm::default()), "0 사용 = recorded");
+        assert!(!UsageVm::default().tokens_unreported());
+        assert_eq!(parse_usage_vm(Some(&Value::Null), o), None);
+        assert_eq!(parse_usage_vm(Some(&json!("garbage")), o), None);
+        assert_eq!(parse_usage_vm(None, o), None);
+        // No valid counter at all is 미확인, never "0 사용".
+        for bad in [
+            json!({}),
+            json!({ "totalRequests": null, "totalInputTokens": null, "totalOutputTokens": null }),
+            json!({ "totalRequests": "x", "totalInputTokens": -1, "totalOutputTokens": 1.5, "lastUsed": "2026-12-13T00:00:00Z" }),
+        ] {
+            assert_eq!(parse_usage_vm(Some(&bad), o), None, "{bad}");
+        }
+        // One valid counter makes it a reading; the invalid ones beside it read 0 (core `null_default`).
+        let one = json!({ "totalRequests": null, "totalInputTokens": -5, "totalOutputTokens": 1.5, "lastUsed": "" });
+        assert_eq!(parse_usage_vm(Some(&one), o), None, "still no valid counter");
+        let one = json!({ "totalRequests": 4, "totalInputTokens": -5, "totalOutputTokens": "x" });
+        assert_eq!(parse_usage_vm(Some(&one), o), Some(uvm(4, 0, 0, None, o)));
+        let all_bad = live_usage_summary(
+            &json!({ "accounts": [{ "id": "acc_a", "usage": {} }, { "id": "acc_b", "usage": { "totalRequests": -1 } }] }),
+            None,
+        );
+        assert_eq!((all_bad.source, all_bad.accounts_total, all_bad.accounts_reported), (UsageSource::Live, 2, 0));
+        assert!(!all_bad.has_data());
+        let big = json!({ "totalRequests": u64::MAX, "totalInputTokens": u64::MAX, "totalOutputTokens": u64::MAX });
+        assert_eq!(parse_usage_vm(Some(&big), o).unwrap().total_tokens(), u64::MAX);
+
+        // Build/Cursor: requests served, no tokens reported.
+        let build = parse_usage_vm(Some(&usage_json(12, 0, 0, None)), o).unwrap();
+        assert!(build.tokens_unreported());
+        let max = parse_usage_vm(Some(&big), o).unwrap();
+        let s = summarize_usage(
+            UsageSource::Live,
+            [("acc_1", Some(&max)), ("acc_2", Some(&max)), ("acc_1", Some(&max)), ("", Some(&build)), ("", None)],
+        );
+        assert_eq!(s.accounts_total, 4, "the repeated id acc_1 counts once");
+        assert_eq!(s.accounts_reported, 3);
+        assert_eq!(s.accounts_tokens_unreported, 1);
+        assert_eq!((s.requests, s.input_tokens, s.output_tokens), (u64::MAX, u64::MAX, u64::MAX));
+        assert_eq!(s.total_tokens(), u64::MAX);
+    }
+
+    #[test]
+    fn usage_status_carries_usage_only_when_accounts_have_the_key() {
+        assert!(status_carries_usage(&json!({ "accounts": [{ "name": "a", "usage": null }] })));
+        assert!(status_carries_usage(&json!({ "accounts": [] })), "nothing to fill in");
+        assert!(!status_carries_usage(&json!({ "accounts": [{ "name": "a" }] })));
+    }
+
+    #[test]
+    fn usage_offline_saved_snapshot_matches_by_id_and_skips_reused_names() {
+        let now = now_ms();
+        let (path, qpath) = temp_config_path_with_quota(
+            "usage-saved",
+            &json!({ "accounts": [
+                { "id": "acc_a", "name": "a-old-name", "usage": usage_json(4, 40, 4, Some("2026-12-01T00:00:00.000Z")),
+                  "quota": { "unified5h": 0.5 } },
+                { "id": "acc_old", "name": "b", "usage": usage_json(900, 9, 9, None) },
+                { "name": "c", "usage": usage_json(1, 1, 1, None) },
+                { "id": "acc_gone", "name": "gone", "usage": usage_json(50, 50, 50, None) },
+            ]}),
+        );
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+        let mut a = test_oauth_account("a", true);
+        a.id = "acc_a".to_string();
+        let mut b = test_oauth_account("b", true);
+        b.id = "acc_new".to_string();
+        let mut c = test_oauth_account("c", true);
+        c.id = "acc_c".to_string();
+        cfg.accounts = vec![a, b, c];
+        let (cards, _) = build_accounts_from_offline_config(PoolKind::Anthropic, &path, &cfg, now);
+        let _ = std::fs::remove_file(&qpath);
+        assert_eq!(
+            card_usage(&cards, "a"),
+            Some(&uvm(4, 40, 4, Some("2026-12-01T00:00:00.000Z"), UsageOrigin::Saved))
+        );
+        assert_eq!(card_usage(&cards, "b"), None, "same name, different id");
+        assert_eq!(card_usage(&cards, "c"), Some(&uvm(1, 1, 1, None, UsageOrigin::Saved)), "id-less entry by name");
+
+        let s = offline_usage_summary(&cfg, &cards);
+        assert_eq!((s.source, s.accounts_total, s.accounts_reported), (UsageSource::Saved, 3, 2));
+        assert_eq!((s.requests, s.input_tokens, s.output_tokens), (5, 41, 5), "unregistered `gone` excluded");
+        assert_eq!(s, summary_of_cards(UsageSource::Saved, &cards), "summary == rows");
+    }
+
+    #[test]
+    fn usage_offline_without_snapshot_is_no_saved() {
+        let now = now_ms();
+        let (path, qpath) = temp_config_path_with_quota("usage-none", &json!({}));
+        let _ = std::fs::remove_file(&qpath);
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Codex);
+        cfg.accounts = vec![test_oauth_account("a", true)];
+        let (cards, _) = build_accounts_from_offline_config(PoolKind::Codex, &path, &cfg, now);
+        assert!(cards[0].usage.is_none());
+        let s = offline_usage_summary(&cfg, &cards);
+        assert_eq!((s.source, s.accounts_total, s.accounts_reported), (UsageSource::NoSaved, 1, 0));
+    }
+
+    #[test]
+    fn usage_unreachable_remote_client_never_shows_the_local_snapshot() {
+        let now = now_ms();
+        let (path, qpath) = temp_config_path_with_quota(
+            "usage-remote",
+            &json!({ "accounts": [{ "name": "a", "usage": usage_json(3, 3, 3, None) }] }),
+        );
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+        cfg.accounts = vec![test_oauth_account("a", true)];
+        cfg.client = Some(RemoteClientConfig {
+            url: "https://remote.example.ts.net".to_string(),
+            token: "t".to_string(),
+            extra: Default::default(),
+        });
+        let (cards, _) = build_accounts_from_offline_config(PoolKind::Anthropic, &path, &cfg, now);
+        let _ = std::fs::remove_file(&qpath);
+        assert!(cards[0].usage.is_none());
+        let s = offline_usage_summary(&cfg, &cards);
+        // The remote's accounts are unknown: the local config's count is not reported as theirs.
+        assert_eq!(
+            s,
+            PoolUsageSummary {
+                source: UsageSource::RemoteOffline,
+                ..Default::default()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn usage_fetch_teamclaude_status_sends_key_and_identity_header() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_lowercase();
+            assert!(req.starts_with("get /teamclaude/status "), "{req}");
+            assert!(req.contains("x-api-key: k-123") && req.contains("x-teamcodex-status-identity: 1"), "{req}");
+            let body = r#"{"accounts":[{"name":"a","usage":{"totalRequests":2}}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+        let client = local_http_client(1500).unwrap();
+        let ep = PoolControlEndpoint {
+            base_url: format!("http://127.0.0.1:{port}"),
+            api_key: Some("k-123".to_string()),
+            is_remote: false,
+        };
+        let tc = fetch_teamclaude_status(&client, &ep).await.unwrap();
+        assert_eq!(tc["accounts"][0]["usage"]["totalRequests"], 2);
+        srv.await.unwrap();
     }
 }

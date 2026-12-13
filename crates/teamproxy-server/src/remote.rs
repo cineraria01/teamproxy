@@ -431,6 +431,23 @@ pub fn account_state(account: &Value, now_ms: i64) -> &'static str {
     "ready"
 }
 
+/// The cumulative usage counters only (allow-list), so nothing else an account manager may add
+/// to `usage` reaches a remote status; no `usage` in the snapshot reads as `null`.
+fn usage_counters(usage: Option<&Value>) -> Value {
+    match usage.and_then(|u| u.as_object()) {
+        Some(u) => {
+            let field = |k: &str| u.get(k).cloned().unwrap_or(Value::Null);
+            json!({
+                "totalRequests": field("totalRequests"),
+                "totalInputTokens": field("totalInputTokens"),
+                "totalOutputTokens": field("totalOutputTokens"),
+                "lastUsed": field("lastUsed"),
+            })
+        }
+        None => Value::Null,
+    }
+}
+
 pub fn build_teamproxy_status(
     snapshot: &Value,
     pool: PoolKind,
@@ -542,6 +559,7 @@ pub fn build_teamproxy_status(
                 // Why an `error`-state account is out (`auth-revoked`, `refresh-failed`, …), so a
                 // remote GUI/CLI can show the cause instead of a bare "오류".
                 "errorReason": a.get("errorReason").cloned().unwrap_or(Value::Null),
+                "usage": usage_counters(a.get("usage")),
             })
         })
         .collect();
@@ -1756,5 +1774,35 @@ mod tests {
         // A snapshot without slot data (older account manager) reads as not saturated.
         assert_eq!(st["accounts"][2]["saturated"], false);
         assert!(st["accounts"][2]["maxConcurrent"].is_null());
+    }
+
+    #[test]
+    fn teamproxy_status_accounts_carry_only_the_four_usage_counters() {
+        let big = u64::MAX - 1;
+        let snap = json!({
+            "accounts": [
+                { "id": "acc_a", "name": "a", "enabled": true, "email": "a@x.com",
+                  "subscription": { "endsAt": "2026-12-31T00:00:00Z" },
+                  "usage": { "totalRequests": 12, "totalInputTokens": big, "totalOutputTokens": 34,
+                             "lastUsed": "2026-12-13T10:00:00.000Z", "secretish": "x" } },
+                { "id": "acc_b", "name": "b", "enabled": true },
+                { "id": "acc_c", "name": "c", "enabled": true, "usage": null },
+            ]
+        });
+        let st = build_teamproxy_status(&snap, PoolKind::Cursor, "2.0.27", Value::Null, Value::Null, 0);
+        let u = &st["accounts"][0]["usage"];
+        assert_eq!(
+            *u,
+            json!({ "totalRequests": 12, "totalInputTokens": big, "totalOutputTokens": 34,
+                    "lastUsed": "2026-12-13T10:00:00.000Z" })
+        );
+        assert_eq!(u["totalInputTokens"].as_u64(), Some(big), "u64 survives unchanged");
+        assert!(st["accounts"][1]["usage"].is_null(), "no usage → null");
+        assert!(st["accounts"][2]["usage"].is_null(), "null usage → null");
+        // Identity/subscription fields never ride along with usage.
+        let text = st.to_string();
+        assert!(!text.contains("a@x.com") && !text.contains("secretish"), "{text}");
+        assert_eq!(st["accounts"][0]["id"], "acc_a");
+        assert_eq!(st["accounts"][2]["n"], 3, "account order unchanged");
     }
 }
