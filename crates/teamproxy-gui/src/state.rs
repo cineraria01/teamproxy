@@ -3489,6 +3489,105 @@ mod tests {
             .is_some_and(|t| !t.is_error && t.message.contains("해제")));
     }
 
+    // ── AI usage totals ──────────────────────────────────────────────────
+
+    fn usage_summary(
+        source: backend::UsageSource,
+        total: usize,
+        reported: usize,
+        requests: u64,
+        input: u64,
+        output: u64,
+    ) -> backend::PoolUsageSummary {
+        backend::PoolUsageSummary {
+            source,
+            accounts_total: total,
+            accounts_reported: reported,
+            requests,
+            input_tokens: input,
+            output_tokens: output,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn all_pool_usage_sums_each_pool_once_and_names_unknown_partial_saved() {
+        use backend::UsageSource::*;
+        let mut snap = sample_snapshot(PoolKind::Anthropic);
+        snap.overviews[0].usage = usage_summary(Live, 3, 3, 10, 1_000, 200);
+        snap.overviews[1].total = 2;
+        snap.overviews[1].usage = usage_summary(OldServer, 2, 0, 0, 0, 0);
+        snap.overviews[2].usage = usage_summary(Saved, 2, 1, 5, 50, 5);
+        snap.overviews[4].usage = usage_summary(Live, 1, 1, 7, 0, 0);
+        snap.overviews[4].usage.accounts_tokens_unreported = 1;
+        // A duplicated pool entry must not be counted twice.
+        let mut ovs = snap.overviews.clone();
+        ovs.push(snap.overviews[0].clone());
+        let t = all_pool_usage(&ovs);
+        assert_eq!(t.requests, 22);
+        assert_eq!(t.input_tokens, 1_050);
+        assert_eq!(t.output_tokens, 205);
+        assert_eq!(t.total_tokens(), 1_255);
+        assert_eq!(t.pools_reported, 3);
+        assert_eq!(t.pools_partial, 1);
+        assert_eq!(t.pools_saved, 1);
+        assert_eq!(t.pools_unknown, 1, "registered accounts without numbers are 미확인");
+        assert_eq!(t.accounts_tokens_unreported, 1);
+        // Empty pools (no accounts) are neither reported nor unknown.
+        assert_eq!(all_pool_usage(&[]), AllPoolUsage::default());
+    }
+
+    #[test]
+    fn all_pool_usage_saturates_instead_of_overflowing() {
+        let mut snap = sample_snapshot(PoolKind::Anthropic);
+        for ov in snap.overviews.iter_mut().take(2) {
+            ov.usage =
+                usage_summary(backend::UsageSource::Live, 1, 1, u64::MAX, u64::MAX, u64::MAX);
+        }
+        let t = all_pool_usage(&snap.overviews);
+        assert_eq!(t.requests, u64::MAX);
+        assert_eq!(t.total_tokens(), u64::MAX);
+    }
+
+    #[test]
+    fn repeated_refreshes_and_pool_switches_never_inflate_totals() {
+        let mut st = AppState::initial();
+        let mut snap = sample_snapshot(PoolKind::Anthropic);
+        for (i, ov) in snap.overviews.iter_mut().enumerate() {
+            ov.usage = usage_summary(backend::UsageSource::Live, 1, 1, i as u64 + 1, 100, 10);
+        }
+        let expected = all_pool_usage(&snap.overviews);
+        for seq in 1..=5 {
+            let _ = st.update(Message::SnapshotLoaded {
+                seq,
+                snap: Box::new(snap.clone()),
+            });
+        }
+        for &pool in PoolKind::ALL.iter() {
+            let _ = st.update(Message::SelectPool(pool));
+            let mut sel = sample_snapshot(pool);
+            sel.detail.pool = pool;
+            let ov = snap.overviews.iter().find(|o| o.pool == pool).unwrap().clone();
+            st.selected_seq += 1;
+            let seq = 10 + st.selected_seq;
+            let _ = st.update(Message::SelectedPoolLoaded {
+                seq,
+                overview: Box::new(ov),
+                detail: Box::new(sel.detail),
+            });
+        }
+        assert_eq!(all_pool_usage(&st.overviews), expected);
+        assert_eq!(expected.requests, 21);
+        // A late snapshot issued before the newest data does not roll a pool's numbers back.
+        let mut stale = snap.clone();
+        stale.overviews[0].usage.requests = 0;
+        let _ = st.update(Message::SnapshotLoaded {
+            seq: 2,
+            snap: Box::new(stale),
+        });
+        assert_eq!(all_pool_usage(&st.overviews), expected);
+    }
+
     // ── Batch 4 regression tests ─────────────────────────────────────────
 
     #[test]
