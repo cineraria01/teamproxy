@@ -345,6 +345,7 @@ fn shared_byok_card<'a>(
             .color(p.text),
         space::horizontal(),
     ]
+    .spacing(10)
     .align_y(Alignment::Center);
 
     if shared.basic_auth_enabled {
@@ -356,7 +357,8 @@ fn shared_byok_card<'a>(
                     .wrapping(text::Wrapping::WordOrGlyph),
             )
             .padding([4, 10])
-            .style(theme::badge_style(p.success_soft, p.success)),
+            // A long id wraps to several lines; a pill radius would clip its corners.
+            .style(theme::alert_box_style(p.success_soft, p.success)),
         );
     }
 
