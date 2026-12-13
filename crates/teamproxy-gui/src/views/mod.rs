@@ -6,6 +6,7 @@ pub mod install;
 pub mod modals;
 pub mod remote;
 pub mod sidebar;
+pub mod usage;
 
 use crate::state::{AppState, Message, NavTab};
 use crate::theme;
@@ -17,6 +18,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
 
     let main_content: Element<'_, Message> = match state.nav_tab {
         NavTab::Dashboard => dashboard::view(state),
+        NavTab::Usage => usage::view(state),
         NavTab::Byok => byok::view(state),
         NavTab::Remote => remote::view(state),
         NavTab::Install => install::view(state),

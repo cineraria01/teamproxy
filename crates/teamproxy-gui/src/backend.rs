@@ -106,6 +106,92 @@ pub struct PoolOverview {
     pub total: usize,
     pub active_account: Option<String>,
     pub manual_account: Option<String>,
+    /// Cumulative proxy usage of this pool's registered accounts, always from the same source
+    /// as the overview itself (`/teamproxy/status` when live, `.quota.json` when stopped), so
+    /// changing the selected pool never changes the totals.
+    pub usage: PoolUsageSummary,
+}
+
+/// Cumulative per-account counters the proxy records (`accounts[].usage`). Tokens are what the
+/// provider reported; requests are counted by the proxy.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UsageVm {
+    pub requests: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    /// ISO-8601 as the server wrote it.
+    pub last_used: Option<String>,
+    pub origin: UsageOrigin,
+}
+
+impl UsageVm {
+    /// Requests were served but the provider reported no tokens at all — "토큰 미보고", never
+    /// "사용 없음" (e.g. Build/Cursor streams that carry no token counts).
+    pub fn tokens_unreported(&self) -> bool {
+        self.requests > 0 && self.input_tokens == 0 && self.output_tokens == 0
+    }
+    pub fn total_tokens(&self) -> u64 {
+        self.input_tokens.saturating_add(self.output_tokens)
+    }
+}
+
+/// Where one account's usage numbers came from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum UsageOrigin {
+    /// `/teamproxy/status` of the running (local or remote) server.
+    #[default]
+    Live,
+    /// An older local server whose `/teamproxy/status` lacks `usage`: filled from the selected
+    /// pool's `/teamclaude/status` (matched by stable id). Shown in the account rows only and
+    /// never counted in pool/all-pool totals.
+    LiveDetailFallback,
+    /// The stopped local pool's `.quota.json` snapshot.
+    Saved,
+}
+
+/// Why a pool's totals are what they are.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum UsageSource {
+    /// Live server status carried usage.
+    Live,
+    /// Stopped local pool, read from `.quota.json`.
+    Saved,
+    /// Live server answered without any `usage` field (older server).
+    OldServer,
+    /// Stopped local pool with no readable `.quota.json` usage.
+    NoSaved,
+    /// Remote-client pool whose remote is unreachable — local files are NOT the remote's data.
+    RemoteOffline,
+    /// Not fetched yet (app start).
+    #[default]
+    Pending,
+}
+
+/// Pool totals; sums saturate. `accounts_reported < accounts_total` means partial.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PoolUsageSummary {
+    pub source: UsageSource,
+    pub accounts_total: usize,
+    pub accounts_reported: usize,
+    /// Accounts with requests but zero reported tokens.
+    pub accounts_tokens_unreported: usize,
+    pub requests: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    /// Latest `last_used` (ISO-8601 strings of one format compare correctly as text).
+    pub last_used: Option<String>,
+}
+
+impl PoolUsageSummary {
+    pub fn total_tokens(&self) -> u64 {
+        self.input_tokens.saturating_add(self.output_tokens)
+    }
+    pub fn is_partial(&self) -> bool {
+        self.accounts_reported > 0 && self.accounts_reported < self.accounts_total
+    }
+    pub fn has_data(&self) -> bool {
+        self.accounts_reported > 0
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -151,6 +237,8 @@ pub struct AccountCardVm {
     pub base_url: Option<String>,
     pub default_model: Option<String>,
     pub can_reauth: bool,
+    /// `None` = 미확인 (no usage in the source); `Some` with zeros = recorded, unused.
+    pub usage: Option<UsageVm>,
 }
 
 #[derive(Debug, Clone)]
@@ -1370,6 +1458,7 @@ fn build_accounts_from_live(
             base_url,
             default_model,
             can_reauth,
+            usage: None,
         });
     }
 
@@ -1788,6 +1877,7 @@ fn build_accounts_from_offline_config(
                 base_url: acct.base_url.clone(),
                 default_model: acct.default_model.clone(),
                 can_reauth: acct.account_type != "apikey" && acct.account_type != "api_key",
+                usage: None,
             }
         })
         .collect();
@@ -2165,6 +2255,7 @@ async fn probe_single_pool(
             total,
             active_account: active,
             manual_account: manual,
+            usage: PoolUsageSummary::default(),
         };
 
         let detail = if detailed {
@@ -2297,6 +2388,7 @@ async fn probe_single_pool(
             total,
             active_account: None,
             manual_account: None,
+            usage: PoolUsageSummary::default(),
         };
         let detail = if detailed {
             let byok_norm = normalize_byok_config_with_shared(cfg.byok.as_ref(), shared);
@@ -6605,6 +6697,7 @@ mod tests {
             base_url: None,
             default_model: None,
             can_reauth: false,
+            usage: None,
         };
         let existing = vec![card("openrouter-1"), card("openrouter-3")];
         assert_eq!(suggest_account_name_with_prefix("openrouter", &existing), "openrouter-2");

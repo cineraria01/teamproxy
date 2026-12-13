@@ -27,6 +27,7 @@ use tokio::sync::oneshot;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavTab {
     Dashboard,
+    Usage,
     Byok,
     Remote,
     Install,
@@ -804,6 +805,7 @@ impl AppState {
                 total: 0,
                 active_account: None,
                 manual_account: None,
+                usage: Default::default(),
             })
             .collect();
         Self {
@@ -2861,6 +2863,54 @@ pub fn window_can_hide(tray_available: bool) -> bool {
     tray_available
 }
 
+/// Six-pool usage totals, summed only from each pool's own overview summary (one entry per
+/// pool, never the detail caches), so refreshes and pool selection cannot inflate them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AllPoolUsage {
+    pub requests: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    /// Pools whose summary carries numbers (live or saved).
+    pub pools_reported: usize,
+    /// Pools with numbers for only some of their accounts.
+    pub pools_partial: usize,
+    /// Pools with registered accounts but no usable numbers (old server, offline, no snapshot).
+    pub pools_unknown: usize,
+    /// Pools whose numbers come from a stopped pool's saved snapshot.
+    pub pools_saved: usize,
+    pub accounts_tokens_unreported: usize,
+}
+
+impl AllPoolUsage {
+    pub fn total_tokens(&self) -> u64 {
+        self.input_tokens.saturating_add(self.output_tokens)
+    }
+}
+
+pub fn all_pool_usage(overviews: &[PoolOverview]) -> AllPoolUsage {
+    let mut out = AllPoolUsage::default();
+    let mut seen = Vec::with_capacity(overviews.len());
+    for ov in overviews {
+        if seen.contains(&ov.pool) {
+            continue;
+        }
+        seen.push(ov.pool);
+        let u = &ov.usage;
+        if u.has_data() {
+            out.pools_reported += 1;
+            out.pools_partial += usize::from(u.is_partial());
+            out.pools_saved += usize::from(u.source == backend::UsageSource::Saved);
+            out.requests = out.requests.saturating_add(u.requests);
+            out.input_tokens = out.input_tokens.saturating_add(u.input_tokens);
+            out.output_tokens = out.output_tokens.saturating_add(u.output_tokens);
+            out.accounts_tokens_unreported += u.accounts_tokens_unreported;
+        } else if ov.total > 0 || u.accounts_total > 0 {
+            out.pools_unknown += 1;
+        }
+    }
+    out
+}
+
 /// The error banner offers one-click "지금 재인증" when a re-login fixes the account's error and
 /// the credential lives on this computer (a remote-client pool's accounts are on the remote).
 pub fn shows_inline_reauth(is_remote_client: bool, acct: &AccountCardVm) -> bool {
@@ -2939,6 +2989,7 @@ mod tests {
             base_url: None,
             default_model: None,
             can_reauth: true,
+            usage: None,
         }
     }
 
@@ -2959,6 +3010,7 @@ mod tests {
                     total: if p == pool { 3 } else { 0 },
                     active_account: if p == pool { Some("claude-1".to_string()) } else { None },
                     manual_account: None,
+                    usage: Default::default(),
                 })
                 .collect(),
             detail: PoolDetailSnapshot {
