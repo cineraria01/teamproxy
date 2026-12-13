@@ -120,17 +120,23 @@ where
             // reach the 저장 button beside it. Only the messages and redraw/layout requests move on.
             let mut messages = Vec::new();
             let mut local = Shell::new(&mut messages);
-            let commit = Event::InputMethod(input_method::Event::Commit(content.clone()));
-            self.input.as_widget_mut().update(
-                &mut tree.children[0],
-                &commit,
-                layout,
-                cursor,
-                renderer,
-                clipboard,
-                &mut local,
-                viewport,
-            );
+            // The empty preedit first, as an IME commit does: the input keeps showing its preedit
+            // until told otherwise, so a field left open (a rejected name) would draw it twice.
+            for ime in [
+                input_method::Event::Preedit(String::new(), None),
+                input_method::Event::Commit(content.clone()),
+            ] {
+                self.input.as_widget_mut().update(
+                    &mut tree.children[0],
+                    &Event::InputMethod(ime),
+                    layout,
+                    cursor,
+                    renderer,
+                    clipboard,
+                    &mut local,
+                    viewport,
+                );
+            }
             shell.request_redraw_at(local.redraw_request());
             if local.is_layout_invalid() {
                 shell.invalidate_layout();
@@ -296,6 +302,32 @@ pub(crate) mod headless {
                 &Rectangle::with_size(WINDOW),
             );
             messages
+        }
+
+        /// The composing text the window would draw over the field at the next frame: what the
+        /// widgets request from the shell on `RedrawRequested` (iced_winit 0.14.1 `request_input_method`
+        /// draws it as an overlay unless it is empty).
+        pub(crate) fn shown_preedit<M>(&mut self, mut root: Element<'_, M, Theme, ()>) -> Option<String> {
+            let (tree, node) = self.prepare(&mut root);
+            let mut messages = Vec::new();
+            let mut shell = Shell::new(&mut messages);
+            let redraw = Event::Window(iced::window::Event::RedrawRequested(iced::time::Instant::now()));
+            root.as_widget_mut().update(
+                tree,
+                &redraw,
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &(),
+                &mut clipboard::Null,
+                &mut shell,
+                &Rectangle::with_size(WINDOW),
+            );
+            match shell.input_method() {
+                iced::advanced::InputMethod::Enabled { preedit, .. } => {
+                    preedit.as_ref().map(|p| p.content.clone()).filter(|c| !c.is_empty())
+                }
+                iced::advanced::InputMethod::Disabled => None,
+            }
         }
     }
 }
@@ -463,6 +495,11 @@ mod tests {
         });
         type_events(&mut ui, &mut form, vec![commit("신디홀"), preedit("릭"), enter]);
         assert_eq!(form.saved.as_deref(), Some("신디홀릭"));
+        assert_eq!(
+            ui.shown_preedit(form.view()),
+            None,
+            "the committed syllable is not drawn again over the still-open field"
+        );
         type_events(&mut ui, &mut form, vec![preedit(""), commit("릭")]);
         assert_eq!(form.draft, "신디홀릭");
         type_events(&mut ui, &mut form, vec![preedit("릭"), preedit(""), commit("릭")]);
