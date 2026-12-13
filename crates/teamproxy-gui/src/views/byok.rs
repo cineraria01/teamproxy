@@ -18,28 +18,30 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
 
     let shared_card = shared_byok_card(state, mode, busy);
 
-    let header = row![
-        column![
+    // The long description gets its own full-width line: in one row with the badge it took the
+    // width first and squeezed the badge into one glyph per line.
+    let header = column![
+        row![
             text(format!("{} · 개별 풀 BYOK 설정", pool_display_label(d.pool)))
                 .size(19)
                 .color(p.text),
-            text("기본 켜짐 · 풀별 개별 ON/OFF 가능하며, 이 풀 전용 고정키·로컬 무키 접속·실시간 통계를 관리합니다.")
-                .size(12)
-                .color(p.text_muted),
+            if byok.enabled {
+                container(text("BYOK 켜짐").size(12).color(p.success))
+                    .padding([5, 12])
+                    .style(theme::badge_style(p.success_soft, p.success))
+            } else {
+                container(text("이 풀 개별 꺼짐").size(12).color(p.text_muted))
+                    .padding([5, 12])
+                    .style(theme::badge_style(p.card_elevated, p.text_muted))
+            },
         ]
-        .spacing(4),
-        space::horizontal(),
-        if byok.enabled {
-            container(text("BYOK 켜짐").size(12).color(p.success))
-                .padding([5, 12])
-                .style(theme::badge_style(p.success_soft, p.success))
-        } else {
-            container(text("이 풀 개별 꺼짐").size(12).color(p.text_muted))
-                .padding([5, 12])
-                .style(theme::badge_style(p.card_elevated, p.text_muted))
-        },
+        .spacing(10)
+        .align_y(Alignment::Center),
+        text("기본 켜짐 · 풀별 개별 ON/OFF 가능하며, 이 풀 전용 고정키·로컬 무키 접속·실시간 통계를 관리합니다.")
+            .size(12)
+            .color(p.text_muted),
     ]
-    .align_y(Alignment::Center);
+    .spacing(4);
 
     let main_card: Element<'_, Message> = if !byok.enabled {
         let mut col = column![
@@ -99,8 +101,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
 
         let base_url_box = container(
             row![
-                text(unified_base_url.clone()).size(14).color(p.text),
-                space::horizontal(),
+                long_value(unified_base_url.clone(), 14, p.text),
                 button(text("주소 복사").size(12))
                     .padding([6, 12])
                     .style(theme::btn_secondary(mode))
@@ -109,6 +110,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
                         "BYOK 주소를".to_string(),
                     )),
             ]
+            .spacing(8)
             .align_y(Alignment::Center),
         )
         .width(Length::Fill)
@@ -117,8 +119,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
 
         let key_box = container(
             row![
-                text(displayed_key).size(13).color(p.text),
-                space::horizontal(),
+                long_value(displayed_key, 13, p.text),
                 button(
                     text(if state.show_byok_key {
                         "숨기기"
@@ -261,9 +262,8 @@ fn shared_byok_card<'a>(
 
     let basic_badge = if shared.basic_auth_enabled {
         container(
-            text(format!("Basic Auth 활성 (아이디: {})", shared.username))
-                .size(12)
-                .color(p.accent),
+            // The id itself is shown in the Basic Auth section below.
+            text("Basic Auth 활성").size(12).color(p.accent),
         )
         .padding([5, 11])
         .style(theme::badge_style(p.accent_soft, p.accent))
@@ -273,28 +273,25 @@ fn shared_byok_card<'a>(
             .style(theme::badge_style(p.card_elevated, p.text_muted))
     };
 
-    let card_header = row![
-        column![
-            row![
-                text("전 풀 공통 BYOK 인증 (6개 풀 통합)").size(20).color(p.text),
-                container(text("이 컴퓨터 공용 설정").size(11).color(p.accent))
-                    .padding([3, 9])
-                    .style(theme::badge_style(p.accent_soft, p.accent)),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center),
-            text("이 컴퓨터의 6개 풀이 함께 쓰는 설정입니다 (~/.config/teamproxy-byok.json). 마스터 키 또는 Basic Auth를 한 번 설정하면 재시작 없이 즉시 반영됩니다.")
-                .size(12)
-                .color(p.text_muted),
+    // The state badges get their own row: beside the long description they only got the width it
+    // left and wrapped one glyph per line.
+    let card_header = column![
+        row![
+            text("전 풀 공통 BYOK 인증 (6개 풀 통합)").size(20).color(p.text),
+            container(text("이 컴퓨터 공용 설정").size(11).color(p.accent))
+                .padding([3, 9])
+                .style(theme::badge_style(p.accent_soft, p.accent)),
         ]
-        .spacing(4),
-        space::horizontal(),
+        .spacing(10)
+        .align_y(Alignment::Center),
         row![status_badge, basic_badge]
             .spacing(8)
             .align_y(Alignment::Center),
+        text("이 컴퓨터의 6개 풀이 함께 쓰는 설정입니다 (~/.config/teamproxy-byok.json). 마스터 키 또는 Basic Auth를 한 번 설정하면 재시작 없이 즉시 반영됩니다.")
+            .size(12)
+            .color(p.text_muted),
     ]
-    .spacing(12)
-    .align_y(Alignment::Center);
+    .spacing(8);
 
     let enabled_toggle = toggler(shared.enabled)
         .label("공용 BYOK 켜기 (풀별로 따로 켜거나 끈 풀은 그 설정을 따릅니다)")
@@ -309,8 +306,7 @@ fn shared_byok_card<'a>(
 
     let master_key_box = container(
         row![
-            text(displayed_master).size(13).color(p.text),
-            space::horizontal(),
+            long_value(displayed_master, 13, p.text),
             button(
                 text(if state.show_shared_byok_key {
                     "숨기기"
@@ -356,7 +352,8 @@ fn shared_byok_card<'a>(
             container(
                 text(format!("아이디: {}", shared.username))
                     .size(11)
-                    .color(p.success),
+                    .color(p.success)
+                    .wrapping(text::Wrapping::WordOrGlyph),
             )
             .padding([4, 10])
             .style(theme::badge_style(p.success_soft, p.success)),
@@ -407,8 +404,7 @@ fn shared_byok_card<'a>(
                         .width(148)
                         .padding([3, 8])
                         .style(theme::badge_style(p.accent_soft, p.accent)),
-                    text(url.clone()).size(13).color(p.text),
-                    space::horizontal(),
+                    long_value(url.clone(), 13, p.text),
                     button(text("복사").size(12))
                         .padding([5, 12])
                         .style(theme::btn_secondary(mode))
@@ -450,6 +446,17 @@ fn shared_byok_card<'a>(
     .padding(22)
     .style(theme::card_style(mode))
     .into()
+}
+
+/// A key or URL beside buttons: fills only the width the buttons leave and wraps there (mid-token
+/// too, keys have no spaces) instead of pushing the buttons out.
+fn long_value<'a>(value: String, size: u32, color: iced::Color) -> Element<'a, Message> {
+    text(value)
+        .size(size)
+        .color(color)
+        .width(Length::Fill)
+        .wrapping(text::Wrapping::WordOrGlyph)
+        .into()
 }
 
 /// A pool relaying to a remote host never receives that host's plaintext BYOK key: say where to
