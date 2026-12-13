@@ -214,8 +214,8 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
         .into()
     };
 
-    // Hide scrollbar track completely in sidebar (all items fit cleanly at 780px;
-    // wheel/trackpad still scrolls smoothly if window is resized down to 620px).
+    // Everything fits at 780px; at the 620px minimum the settings cards scroll, so a thin
+    // scrollbar shows there is more below.
     let scroll_body = scrollable(
         // Navigation first (always in reach), then pools, then the two app settings cards.
         column![
@@ -229,8 +229,9 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
         .width(Length::Fill),
     )
     .direction(scrollable::Direction::Vertical(
-        scrollable::Scrollbar::hidden(),
+        scrollable::Scrollbar::new().width(4).scroller_width(4).margin(1),
     ))
+    .style(theme::scrollable_style(mode))
     .width(Length::Fill)
     .height(Length::Fill);
 

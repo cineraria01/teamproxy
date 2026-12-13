@@ -569,6 +569,12 @@ pub fn fmt_last_used(iso: Option<&str>) -> String {
 /// One-line Korean label of where a pool's numbers came from (or why there are none).
 pub fn source_label(u: &PoolUsageSummary) -> &'static str {
     match u.source {
+        // The account list is known and empty (Pending / RemoteOffline do not know it).
+        UsageSource::Live | UsageSource::Saved | UsageSource::NoSaved | UsageSource::OldServer
+            if u.accounts_total == 0 =>
+        {
+            "계정 없음"
+        }
         UsageSource::Live if u.is_partial() => "실시간 · 일부 계정만",
         UsageSource::Live => "실시간",
         UsageSource::Saved if u.is_partial() => "저장본(서버 꺼짐) · 일부 계정만",
@@ -586,6 +592,20 @@ mod tests {
     use crate::state::NavTab;
     use crate::theme::AppThemeMode;
     use teamproxy_core::config::PoolKind;
+
+    #[test]
+    fn source_label_says_no_accounts_only_when_the_account_list_is_known() {
+        let s = |source, accounts_total| PoolUsageSummary {
+            source,
+            accounts_total,
+            ..Default::default()
+        };
+        assert_eq!(source_label(&s(UsageSource::NoSaved, 0)), "계정 없음");
+        assert_eq!(source_label(&s(UsageSource::Live, 0)), "계정 없음");
+        assert_eq!(source_label(&s(UsageSource::NoSaved, 2)), "미확인 · 저장본 없음");
+        assert_eq!(source_label(&s(UsageSource::RemoteOffline, 0)), "미확인 · 원격 연결 안 됨");
+        assert_eq!(source_label(&s(UsageSource::Pending, 0)), "불러오는 중");
+    }
 
     fn usage(requests: u64, input: u64, output: u64, origin: UsageOrigin) -> UsageVm {
         UsageVm {
