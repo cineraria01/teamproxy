@@ -5068,4 +5068,181 @@ mod tests {
         let _ = st.update(Message::ActivateRenameShortcut { require_focus: false });
         assert_eq!(st.rename_edit.as_ref().unwrap().account_id, "acc_1");
     }
+
+    // ── Inline rename through the real dashboard row with IME (Hangul) composition ──────────
+
+    // The headless `()` renderer exists only with debug assertions (see `ime_input::headless`).
+    #[cfg(debug_assertions)]
+    mod ime_rename {
+        use super::*;
+        use crate::views::ime_input::headless::Ui;
+        use iced::advanced::input_method;
+        use iced::advanced::widget::operation::{focusable, text_input as ti};
+        use iced::widget::{button, row, text};
+        use iced::{keyboard, mouse, Element, Event};
+
+        /// The dashboard's rename row (`[input, 저장, 취소]`) beside a pool button, as in the window.
+        fn view(st: &AppState) -> Element<'_, Message, iced::Theme, ()> {
+            let pool = button(text("Codex"))
+                .padding([5, 10])
+                .on_press(Message::SelectPool(PoolKind::Codex));
+            match st.rename_edit.as_ref() {
+                Some(edit) => row![
+                    crate::views::dashboard::rename_editor(st.theme_mode, edit, st.busy_action.is_some()),
+                    pool
+                ]
+                .into(),
+                None => row![pool].into(),
+            }
+        }
+
+        /// What the app did, in order; for `CommitRenameAccount` the draft it saved from.
+        #[derive(Debug, PartialEq)]
+        enum Seen {
+            Draft(String),
+            Commit { draft: Option<String> },
+            SelectPool,
+            Other,
+        }
+
+        struct Harness {
+            st: AppState,
+            ui: Ui,
+        }
+
+        impl Harness {
+            fn open() -> Self {
+                let mut st = AppState::initial();
+                st.apply_snapshot(1, sample_snapshot(PoolKind::Anthropic));
+                let _ = st.update(Message::StartRenameAccount {
+                    account_id: "acc_1".to_string(),
+                    current_name: "claude-1".to_string(),
+                });
+                let id = st.rename_edit.as_ref().unwrap().input_id.clone();
+                let mut ui = Ui::default();
+                // The two operations `StartRenameAccount` returns as its task.
+                ui.operate(view(&st), &mut focusable::focus::<()>(id.clone()));
+                ui.operate(view(&st), &mut ti::select_all::<()>(id));
+                Self { st, ui }
+            }
+
+            fn send(&mut self, event: Event, at: Option<iced::Point>) -> Vec<Seen> {
+                let messages = self.ui.send(view(&self.st), event, at);
+                messages
+                    .into_iter()
+                    .map(|m| {
+                        let seen = match &m {
+                            Message::RenameAccountDraftChanged(d) => Seen::Draft(d.clone()),
+                            Message::CommitRenameAccount => Seen::Commit {
+                                draft: self.st.rename_edit.as_ref().map(|e| e.draft.clone()),
+                            },
+                            Message::SelectPool(_) => Seen::SelectPool,
+                            _ => Seen::Other,
+                        };
+                        let _ = self.st.update(m);
+                        seen
+                    })
+                    .collect()
+            }
+
+            fn type_events(&mut self, events: Vec<Event>) {
+                for e in events {
+                    self.send(e, None);
+                }
+            }
+
+            /// One click (press, then release in the next frame) on the widget at `path`.
+            fn click(&mut self, path: &[usize]) -> Vec<Seen> {
+                let at = self.ui.bounds(view(&self.st), path).center();
+                let mut seen = self.send(Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)), Some(at));
+                seen.extend(self.send(Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)), Some(at)));
+                seen
+            }
+
+            fn draft(&self) -> Option<&str> {
+                self.st.rename_edit.as_ref().map(|e| e.draft.as_str())
+            }
+        }
+
+        const SAVE: &[usize] = &[0, 1];
+        const POOL: &[usize] = &[1];
+
+        fn preedit(s: &str) -> Event {
+            Event::InputMethod(input_method::Event::Preedit(s.to_string(), Some(s.len()..s.len())))
+        }
+
+        fn commit(s: &str) -> Event {
+            Event::InputMethod(input_method::Event::Commit(s.to_string()))
+        }
+
+        fn key(named: keyboard::key::Named, code: keyboard::key::Code) -> Event {
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(named),
+                modified_key: keyboard::Key::Named(named),
+                physical_key: keyboard::key::Physical::Code(code),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::empty(),
+                text: None,
+                repeat: false,
+            })
+        }
+
+        #[test]
+        fn save_click_while_the_last_hangul_syllable_is_composing_saves_the_whole_name() {
+            let mut h = Harness::open();
+            h.type_events(vec![commit("신디홀"), preedit("릭")]);
+            assert_eq!(h.draft(), Some("신디홀"), "the composing 릭 is not in the draft yet");
+
+            let seen = h.click(SAVE);
+            assert_eq!(
+                seen,
+                vec![
+                    Seen::Draft("신디홀릭".to_string()),
+                    Seen::Commit { draft: Some("신디홀릭".to_string()) },
+                ]
+            );
+            assert!(h.st.rename_edit.is_none(), "editor closed");
+            assert!(h.st.busy_action.is_some(), "the rename was sent to be saved");
+
+            // The IME's own late commit after the click changes nothing.
+            assert!(h.send(preedit(""), None).is_empty());
+            assert!(h.send(commit("릭"), None).is_empty());
+        }
+
+        #[test]
+        fn enter_while_composing_saves_the_whole_name() {
+            let mut h = Harness::open();
+            h.type_events(vec![commit("신디홀"), preedit("릭")]);
+            let seen = h.send(key(keyboard::key::Named::Enter, keyboard::key::Code::Enter), None);
+            assert_eq!(
+                seen,
+                vec![
+                    Seen::Draft("신디홀릭".to_string()),
+                    Seen::Commit { draft: Some("신디홀릭".to_string()) },
+                ]
+            );
+        }
+
+        #[test]
+        fn escape_while_composing_cancels_without_saving() {
+            let mut h = Harness::open();
+            h.type_events(vec![commit("신디홀"), preedit("릭")]);
+            assert!(h.send(key(keyboard::key::Named::Escape, keyboard::key::Code::Escape), None).is_empty());
+            // The window-level Escape handler sees the event captured by the input.
+            let _ = h.st.update(Message::EscapePressed { captured: true });
+            assert!(h.st.rename_edit.is_none());
+            assert!(h.send(commit("릭"), None).is_empty());
+            assert!(h.st.busy_action.is_none(), "cancel never saves");
+        }
+
+        #[test]
+        fn switching_pool_while_composing_closes_the_editor_without_saving() {
+            let mut h = Harness::open();
+            h.type_events(vec![commit("신디홀"), preedit("릭")]);
+            let seen = h.click(POOL);
+            assert_eq!(seen, vec![Seen::Draft("신디홀릭".to_string()), Seen::SelectPool]);
+            assert!(h.st.rename_edit.is_none());
+            assert!(h.st.busy_action.is_none(), "a pool switch never saves the rename");
+        }
+    }
 }

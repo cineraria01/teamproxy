@@ -12,6 +12,7 @@ use crate::state::{
     NavTab, RenameAccountState,
 };
 use crate::theme::{self, AppThemeMode};
+use crate::views::ime_input::ime_input;
 use crate::views::install::cli_install_controls;
 use crate::views::usage::{
     empty_accounts_message, fmt_compact, fmt_last_used, source_label, tokens_unreported_total,
@@ -657,6 +658,43 @@ fn cli_onboarding_banner(state: &AppState) -> Option<Element<'_, Message>> {
     Some(card.into())
 }
 
+/// Inline rename editor of an account card: name input · 저장 · 취소. Generic over the renderer
+/// so tests can drive the real row headlessly.
+pub(crate) fn rename_editor<'a, R>(
+    mode: AppThemeMode,
+    edit: &'a RenameAccountState,
+    busy: bool,
+) -> Element<'a, Message, iced::Theme, R>
+where
+    R: iced::advanced::text::Renderer + 'a,
+{
+    row![
+        // Keeps a Hangul syllable still composing when 저장 is clicked or Enter pressed.
+        ime_input(
+            text_input("계정 이름", &edit.draft)
+                .id(edit.input_id.clone())
+                .size(14)
+                .padding([4, 8])
+                .width(Length::Fixed(220.0))
+                .style(theme::input_style(mode))
+                .on_input(Message::RenameAccountDraftChanged)
+                .on_submit(Message::CommitRenameAccount)
+        ),
+        button(text("저장").size(12))
+            .padding([5, 10])
+            .style(theme::btn_primary(mode))
+            .on_press_maybe((!busy).then_some(Message::CommitRenameAccount)),
+        button(text("취소").size(12))
+            .padding([5, 10])
+            .style(theme::btn_secondary(mode))
+            .on_press_maybe((!busy).then_some(Message::CancelRenameAccount)),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center)
+    .width(Length::Fill)
+    .into()
+}
+
 fn account_card<'a>(
     mode: AppThemeMode,
     d: &'a PoolDetailSnapshot,
@@ -674,29 +712,7 @@ fn account_card<'a>(
     // ── Line 1: name (or inline rename editor) · in-flight · status ──────
     let mut title_row = row![].spacing(8).align_y(Alignment::Center);
     if let Some(edit) = active_rename {
-        title_row = title_row.push(
-            row![
-                text_input("계정 이름", &edit.draft)
-                    .id(edit.input_id.clone())
-                    .size(14)
-                    .padding([4, 8])
-                    .width(Length::Fixed(220.0))
-                    .style(theme::input_style(mode))
-                    .on_input(Message::RenameAccountDraftChanged)
-                    .on_submit(Message::CommitRenameAccount),
-                button(text("저장").size(12))
-                    .padding([5, 10])
-                    .style(theme::btn_primary(mode))
-                    .on_press_maybe((!busy).then_some(Message::CommitRenameAccount)),
-                button(text("취소").size(12))
-                    .padding([5, 10])
-                    .style(theme::btn_secondary(mode))
-                    .on_press_maybe((!busy).then_some(Message::CancelRenameAccount)),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center)
-            .width(Length::Fill),
-        );
+        title_row = title_row.push(rename_editor(mode, edit, busy));
     } else {
         // `Fill` so a long name wraps inside the card instead of pushing the badges out.
         title_row = title_row.push(

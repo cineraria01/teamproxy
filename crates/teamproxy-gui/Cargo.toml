@@ -13,7 +13,7 @@ anyhow.workspace = true
 chrono.workspace = true
 futures-util.workspace = true
 http.workspace = true
-iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "tokio", "crisp", "web-colors", "x11", "wayland"] }
+iced = { version = "0.14", default-features = false, features = ["advanced", "wgpu", "tiny-skia", "tokio", "crisp", "web-colors", "x11", "wayland"] }
 png = "0.18"
 reqwest.workspace = true
 serde.workspace = true

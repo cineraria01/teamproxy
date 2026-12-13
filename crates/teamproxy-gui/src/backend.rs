@@ -3313,15 +3313,17 @@ pub async fn account_set_priority(
     })
 }
 
-pub async fn account_rename(
+/// Renames the account (by id, else by `fallback_name`) in the config file at `cfg_path`;
+/// returns the saved config and the validated name.
+fn rename_account_in_config(
+    cfg_path: &Path,
     pool: PoolKind,
-    account_id: String,
-    fallback_name: String,
-    new_name: String,
-) -> Result<String, String> {
-    let cfg_path = get_config_path(Some(pool));
+    account_id: &str,
+    fallback_name: &str,
+    new_name: &str,
+) -> Result<(TeamProxyConfig, String), String> {
     let mut validated_name = String::new();
-    let updated = atomic_config_update(&cfg_path, pool, |c| {
+    let updated = atomic_config_update(cfg_path, pool, |c| {
         let trimmed_id = account_id.trim();
         let idx = if !trimmed_id.is_empty() {
             c.accounts
@@ -3333,13 +3335,25 @@ pub async fn account_rename(
         }
         .ok_or_else(|| anyhow!("계정 \"{fallback_name}\"을 찾을 수 없습니다."))?;
         let validated =
-            teamproxy_core::config::validate_account_name(&new_name, &c.accounts, Some(idx))
+            teamproxy_core::config::validate_account_name(new_name, &c.accounts, Some(idx))
                 .map_err(|e| anyhow!(e))?;
         c.accounts[idx].name = validated.clone();
         validated_name = validated;
         Ok(())
     })
     .map_err(|e| e.to_string())?;
+    Ok((updated, validated_name))
+}
+
+pub async fn account_rename(
+    pool: PoolKind,
+    account_id: String,
+    fallback_name: String,
+    new_name: String,
+) -> Result<String, String> {
+    let cfg_path = get_config_path(Some(pool));
+    let (updated, validated_name) =
+        rename_account_in_config(&cfg_path, pool, &account_id, &fallback_name, &new_name)?;
     let synced = sync_running_server(pool, &cfg_path, &updated).await;
     Ok(format!(
         "계정 이름을 \"{validated_name}\"으로 바꿨습니다 ({}).",
@@ -5651,6 +5665,31 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn rename_saves_a_hangul_name_to_the_config_file_and_reads_it_back() {
+        // A temp config with fake secret-free accounts; `account_rename` itself resolves the
+        // user's real config from the environment, so the path-taking half is tested here.
+        let dir = unique_temp_dir("rename-hangul");
+        let _guard = TempDirGuard(dir.clone());
+        let cfg_path = dir.join("teamclaude.json");
+        let seeded = atomic_config_update(&cfg_path, PoolKind::Anthropic, |c| {
+            c.accounts = vec![test_oauth_account("claude-1", true), test_oauth_account("claude-2", true)];
+            Ok(())
+        })
+        .unwrap();
+        let id = seeded.accounts[0].id.clone();
+        assert!(!id.is_empty());
+
+        let (_, saved) =
+            rename_account_in_config(&cfg_path, PoolKind::Anthropic, &id, "claude-1", "신디홀릭").unwrap();
+        assert_eq!(saved, "신디홀릭");
+
+        let reread = load_config(&cfg_path).unwrap().expect("config file exists");
+        let names: Vec<&str> = reread.accounts.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["신디홀릭", "claude-2"]);
+        assert_eq!(reread.accounts[0].id, id, "the rename keeps the account id");
     }
 
     #[test]

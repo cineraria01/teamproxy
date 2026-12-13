@@ -2,6 +2,7 @@
 
 pub mod byok;
 pub mod dashboard;
+pub mod ime_input;
 pub mod install;
 pub mod modals;
 pub mod remote;
