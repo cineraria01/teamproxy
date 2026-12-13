@@ -1,8 +1,10 @@
-//! Left sidebar (236px): branding, theme toggle, 5 live pool cards, and navigation menu.
+//! Left sidebar (244px): branding, theme toggle, navigation menu, six live pool cards, and the
+//! always-on / self-update cards.
 
 use crate::backend::{pool_display_label, APP_VERSION};
 use crate::state::{AppState, Message, NavTab};
 use crate::theme;
+use crate::views::usage::{pool_row_state, truncate_chars, PoolRowState};
 use iced::widget::{button, column, container, row, rule, scrollable, space, text};
 use iced::{Alignment, Element, Length};
 use teamproxy_core::updater::UpdateStage;
@@ -84,14 +86,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
         UpdateStage::Ready { .. } => p.success,
         _ => p.text_dim,
     };
-    let update_status: String = {
-        let line = su.status_line();
-        if line.chars().count() > 26 {
-            format!("{}…", line.chars().take(25).collect::<String>())
-        } else {
-            line
-        }
-    };
+    let update_status = truncate_chars(&su.status_line(), 26);
     let auto_update_card = container(
         column![
             row![
@@ -110,55 +105,57 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
     .padding([7, 10])
     .style(theme::subtle_box_style(mode));
 
-    let mut pool_list = column![text("AI 풀 선택").size(11).color(p.text_dim)].spacing(4);
+    // Pool list: service name + running dot + usable/total on one line, status and the account
+    // in use (or the port when stopped) on a quieter second line.
+    let mut pool_list = column![section_label(p, "AI 풀", "사용 가능/전체")].spacing(2);
     for ov in &state.overviews {
         let selected = ov.pool == state.selected_pool;
         let dot_color = if ov.running { p.success } else { p.text_dim };
-        let status_dot = container(space().width(8).height(8))
-            .width(8)
-            .height(8)
+        let status_dot = container(space().width(7).height(7))
+            .width(7)
+            .height(7)
             .style(theme::dot_style(dot_color));
 
-        let count_text = format!("{}/{}", ov.usable, ov.total);
-        let raw_subtitle = if ov.running {
-            ov.manual_account
-                .as_deref()
-                .map(|m| format!("수동: {m}"))
-                .or_else(|| ov.active_account.clone())
-                .unwrap_or_else(|| "실행 중".to_string())
+        let (count_text, count_color) = if ov.total == 0 {
+            // A pool still loading or whose remote is offline has an unknown account list.
+            let label = match pool_row_state(ov) {
+                PoolRowState::Loading => "확인 중",
+                PoolRowState::Unknown => "미확인",
+                _ => "계정 없음",
+            };
+            (label.to_string(), p.text_dim)
         } else {
-            "중지됨".to_string()
+            (
+                format!("{}/{}", ov.usable, ov.total),
+                if ov.usable > 0 { p.success } else { p.warning },
+            )
         };
-        let subtitle: String = if raw_subtitle.chars().count() > 16 {
-            let prefix: String = raw_subtitle.chars().take(15).collect();
-            format!("{prefix}…")
+        let subtitle = if ov.running {
+            let account = ov
+                .manual_account
+                .as_deref()
+                .map(|m| format!("수동 · {m}"))
+                .or_else(|| ov.active_account.clone());
+            match account {
+                Some(a) => format!("실행 중 · {}", truncate_chars(&a, 12)),
+                None => "실행 중".to_string(),
+            }
         } else {
-            raw_subtitle
+            format!("중지됨 · 포트 {}", ov.port)
         };
 
         let card_body = column![
             row![
                 status_dot,
-                text(pool_display_label(ov.pool)).size(12).color(p.text),
+                text(pool_display_label(ov.pool)).size(13).color(p.text),
                 space::horizontal(),
-                text(count_text).size(11).color(if ov.usable > 0 {
-                    p.success
-                } else {
-                    p.text_dim
-                }),
+                text(count_text).size(11).color(count_color),
             ]
-            .spacing(7)
+            .spacing(8)
             .align_y(Alignment::Center),
-            row![
-                text(format!("포트 {}", ov.port)).size(10).color(p.text_dim),
-                space::horizontal(),
-                text(subtitle).size(10).color(if ov.running {
-                    p.text_muted
-                } else {
-                    p.text_dim
-                }),
-            ]
-            .align_y(Alignment::Center),
+            text(subtitle)
+                .size(10)
+                .color(if ov.running { p.text_muted } else { p.text_dim }),
         ]
         .spacing(2);
 
@@ -173,16 +170,17 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
 
     let nav_items = [
         (NavTab::Dashboard, "대시보드"),
+        (NavTab::Usage, "AI 사용량"),
         (NavTab::Byok, "BYOK 설정"),
         (NavTab::Remote, "원격 연결 (Tailscale)"),
         (NavTab::Install, "설치 · CLI 도구"),
     ];
 
-    let mut nav_col = column![text("메뉴").size(11).color(p.text_dim)].spacing(3);
+    let mut nav_col = column![section_label(p, "메뉴", "")].spacing(2);
     for (tab, label) in nav_items {
         let selected = state.nav_tab == tab;
         nav_col = nav_col.push(
-            button(text(label).size(12))
+            button(text(label).size(13))
                 .width(Length::Fill)
                 .padding([6, 10])
                 .style(theme::btn_sidebar_item(mode, selected))
@@ -219,15 +217,15 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
     // Hide scrollbar track completely in sidebar (all items fit cleanly at 780px;
     // wheel/trackpad still scrolls smoothly if window is resized down to 620px).
     let scroll_body = scrollable(
+        // Navigation first (always in reach), then pools, then the two app settings cards.
         column![
-            always_on_card,
-            auto_update_card,
+            nav_col,
             rule::horizontal(1).style(theme::divider_style(mode)),
             pool_list,
             rule::horizontal(1).style(theme::divider_style(mode)),
-            nav_col,
+            column![always_on_card, auto_update_card].spacing(6),
         ]
-        .spacing(7)
+        .spacing(10)
         .width(Length::Fill),
     )
     .direction(scrollable::Direction::Vertical(
@@ -246,4 +244,16 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
         .height(Length::Fill)
         .style(theme::sidebar_style(mode))
         .into()
+}
+
+/// Small dim section heading with an optional right-side hint.
+fn section_label<'a>(p: theme::PaletteColors, title: &'a str, hint: &'a str) -> Element<'a, Message> {
+    row![
+        text(title).size(11).color(p.text_dim),
+        space::horizontal(),
+        text(hint).size(10).color(p.text_dim),
+    ]
+    .padding([0, 4])
+    .align_y(Alignment::Center)
+    .into()
 }

@@ -2904,7 +2904,11 @@ pub fn all_pool_usage(overviews: &[PoolOverview]) -> AllPoolUsage {
             out.input_tokens = out.input_tokens.saturating_add(u.input_tokens);
             out.output_tokens = out.output_tokens.saturating_add(u.output_tokens);
             out.accounts_tokens_unreported += u.accounts_tokens_unreported;
-        } else if ov.total > 0 || u.accounts_total > 0 {
+        } else if ov.total > 0
+            || u.accounts_total > 0
+            // A remote-client pool that cannot be reached has accounts we cannot see.
+            || u.source == backend::UsageSource::RemoteOffline
+        {
             out.pools_unknown += 1;
         }
     }
@@ -3533,6 +3537,14 @@ mod tests {
         assert_eq!(t.pools_saved, 1);
         assert_eq!(t.pools_unknown, 1, "registered accounts without numbers are 미확인");
         assert_eq!(t.accounts_tokens_unreported, 1);
+        // An unreachable remote-client pool is 미확인 even with zero locally known accounts;
+        // a pool still loading is not counted either way.
+        let mut ovs2 = snap.overviews.clone();
+        ovs2[3].total = 0;
+        ovs2[3].usage = usage_summary(RemoteOffline, 0, 0, 0, 0, 0);
+        ovs2[5].total = 0;
+        ovs2[5].usage = usage_summary(Pending, 0, 0, 0, 0, 0);
+        assert_eq!(all_pool_usage(&ovs2).pools_unknown, 2);
         // Empty pools (no accounts) are neither reported nor unknown.
         assert_eq!(all_pool_usage(&[]), AllPoolUsage::default());
     }
