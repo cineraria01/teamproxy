@@ -13,12 +13,19 @@ use super::accounts::{
     self, space_name_for_profile, AccountHealth, AccountMode, AccountModelSummary, AccountRef,
     AccountsRegistry, GeminiWebAccount,
 };
-use super::ego::{EgoTransport, RunGate, WebMethod, WebRequest, WebResponse, SPACE_NAME, TURN_TIMEOUT};
-use super::error::GeminiError;
-use super::protocol::{
-    models_request, parse_models_response, parse_page_context, turn_body, turn_ext_header, Effort,
-    PageContext, PageError, TurnSpec, WebModel, AGENT_PATH, CHAT_PATH, QUERY_SIGNATURE,
+use super::ego::{
+    EgoTransport, RunGate, UploadRequest, WebMethod, WebRequest, WebResponse, SPACE_NAME,
+    TURN_TIMEOUT, UPLOAD_TIMEOUT,
 };
+use super::error::GeminiError;
+use super::images::{validate_and_read_images, ValidatedImage};
+use super::protocol::{
+    build_multipart_upload, models_request, parse_models_response, parse_page_context,
+    parse_upload_blob_id, turn_body, turn_ext_header, Effort, PageContext, PageError,
+    ThreadContinuation, TurnSpec, UploadedAttachment, WebModel, AGENT_PATH, CHAT_PATH,
+    QUERY_SIGNATURE,
+};
+use super::relay::{self, RelayThreadState};
 use super::stream::{frame_snapshot, DeltaTracker, FrameParser};
 
 /// Bound on each control request (page, model list, XSRF token).
@@ -35,6 +42,35 @@ const SESSION_EXPIRED_CODE: i64 = 1061;
 const DEFAULT_LOCALE: &str = "en";
 const DEFAULT_TIMEZONE: &str = "UTC";
 
+/// Whether a Gemini web turn started a new thread or continued an existing one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadKind {
+    New,
+    Continued,
+}
+
+impl ThreadKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::New => "new",
+            Self::Continued => "continued",
+        }
+    }
+}
+
+/// Parameters for one Gemini web turn, including optional conversation continuation and local
+/// image attachments.
+#[derive(Debug, Clone)]
+pub struct TurnRequest<'a> {
+    pub account: Option<&'a str>,
+    pub model: Option<&'a str>,
+    pub prompt: &'a str,
+    pub effort: Effort,
+    pub conversation_key: Option<&'a str>,
+    pub images: &'a [PathBuf],
+}
+
 /// A whole answer from Gemini web (agent or plain chat).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnAnswer {
@@ -48,6 +84,8 @@ pub struct TurnAnswer {
     /// as is, never filled in from the request.
     pub answered_by: Option<String>,
     pub text: String,
+    pub thread: ThreadKind,
+    pub thread_reason: Option<String>,
 }
 
 /// Live model list returned for one account (or the legacy default space).
@@ -104,6 +142,8 @@ pub struct ScanResult {
 pub struct GeminiWeb {
     transport: EgoTransport,
     accounts_path: Option<PathBuf>,
+    relay_state_dir: Option<PathBuf>,
+    relay_default_path: Option<PathBuf>,
 }
 
 /// The page context and operating mode of one operation.
@@ -119,6 +159,7 @@ struct PreparedTurn {
     chosen: Option<WebModel>,
     account: Option<AccountRef>,
     xsrf_token: String,
+    attachments: Vec<UploadedAttachment>,
 }
 
 fn judge_status(status: u16) -> GeminiError {
@@ -377,29 +418,112 @@ fn summarize_pre_send_failures(mut failures: Vec<(String, GeminiError)>) -> Gemi
     ))
 }
 
+fn continuation_from_saved(saved: &RelayThreadState) -> Option<ThreadContinuation> {
+    let cont = ThreadContinuation {
+        conversation_id: saved.conversation_id.trim().to_string(),
+        parent_request_id: saved.parent_request_id.trim().to_string(),
+        parent_response_id: saved.parent_response_id.trim().to_string(),
+    };
+    cont.is_valid().then_some(cont)
+}
+
+fn emails_conflict(saved_sha: Option<&str>, current_sha: &str) -> bool {
+    let saved = saved_sha.map(str::trim).filter(|s| !s.is_empty());
+    let current = (!current_sha.trim().is_empty()).then_some(current_sha.trim());
+    matches!((saved, current), (Some(a), Some(b)) if a != b)
+}
+
+fn thread_matches_explicit_account(saved: &RelayThreadState, acc: &GeminiWebAccount) -> bool {
+    let profile_match = saved
+        .account_profile_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        == Some(acc.profile_id.as_str());
+    profile_match && !emails_conflict(saved.account_email_sha256.as_deref(), &acc.email_sha256)
+}
+
+fn find_pinned_account<'a>(
+    registry: &'a AccountsRegistry,
+    saved: &RelayThreadState,
+) -> Option<&'a GeminiWebAccount> {
+    if let Some(pid) = saved
+        .account_profile_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return registry.accounts.iter().find(|a| a.profile_id == pid);
+    }
+    if let Some(sha) = saved
+        .account_email_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return registry
+            .accounts
+            .iter()
+            .find(|a| !a.email_sha256.trim().is_empty() && a.email_sha256.trim() == sha);
+    }
+    None
+}
+
+fn is_thread_not_found_codes(codes: &[i64], had_conversation_id: bool) -> bool {
+    codes.contains(&5) || codes.contains(&10) || (codes.contains(&13) && !had_conversation_id)
+}
+
+fn is_thread_not_found_failure(failure: &DecodeFailure) -> bool {
+    matches!(failure.error, GeminiError::Upstream { .. })
+        && !failure.had_text
+        && is_thread_not_found_codes(&failure.error_codes, failure.had_conversation_id)
+}
+
 impl GeminiWeb {
     /// The Gemini web over the installed `ego-browser` (found without any network or browser
     /// action; [`GeminiError::EgoUnavailable`] when missing), bound to the process accounts
-    /// registry path ([`accounts::accounts_path`]).
+    /// registry path ([`accounts::accounts_path`]) and default relay state paths.
     pub fn discover() -> Result<Self, GeminiError> {
         EgoTransport::discover().map(|transport| Self {
             transport,
             accounts_path: Some(accounts::accounts_path()),
+            relay_state_dir: Some(relay::default_relay_state_dir()),
+            relay_default_path: Some(relay::default_relay_default_path()),
         })
     }
 
-    /// A client over an explicit transport, isolated from the user's real accounts registry
-    /// (`accounts_path: None`, legacy single-agent mode unless [`Self::with_accounts_path`] is set).
+    /// A client over an explicit transport, isolated from the user's real accounts registry and
+    /// relay state (`accounts_path: None`, `relay_state_dir: None`).
     pub fn with_transport(transport: EgoTransport) -> Self {
         Self {
             transport,
             accounts_path: None,
+            relay_state_dir: None,
+            relay_default_path: None,
         }
     }
 
     /// Use an explicit multi-account registry path.
     pub fn with_accounts_path(mut self, path: PathBuf) -> Self {
         self.accounts_path = Some(path);
+        self
+    }
+
+    /// Use relay state and global-default paths derived from `config_dir`.
+    pub fn with_relay_config_dir(mut self, config_dir: PathBuf) -> Self {
+        self.relay_state_dir = Some(relay::relay_state_dir(&config_dir));
+        self.relay_default_path = Some(relay::relay_default_path(&config_dir));
+        self
+    }
+
+    /// Use an explicit per-conversation relay state folder and optional global-default path.
+    pub fn with_relay_state_dir(
+        mut self,
+        state_dir: PathBuf,
+        default_path: Option<PathBuf>,
+    ) -> Self {
+        self.relay_state_dir = Some(state_dir);
+        self.relay_default_path = default_path;
         self
     }
 
@@ -678,10 +802,49 @@ impl GeminiWeb {
         Err(summarize_pre_send_failures(failures))
     }
 
+    async fn upload_images(
+        &self,
+        t: &EgoTransport,
+        visit: &Visit,
+        images: &[ValidatedImage],
+    ) -> Result<Vec<UploadedAttachment>, GeminiError> {
+        if images.is_empty() {
+            return Ok(Vec::new());
+        }
+        if visit.page.push_id.trim().is_empty() {
+            return Err(GeminiError::UnknownFormat("업로드 Push-ID"));
+        }
+        let mut attachments = Vec::with_capacity(images.len());
+        for img in images {
+            let boundary = format!("tp-upload-{}", uuid::Uuid::new_v4().simple());
+            let body = build_multipart_upload(&img.file_name, img.mime_type, &img.bytes, &boundary);
+            let resp = t
+                .upload_image(&UploadRequest {
+                    url: visit.page.upload_url.clone(),
+                    push_id: visit.page.push_id.clone(),
+                    client_pctx: visit.page.client_pctx.clone(),
+                    content_type: format!("multipart/related; boundary={boundary}"),
+                    body,
+                    timeout: Some(UPLOAD_TIMEOUT),
+                })
+                .await?;
+            let text = ok_body(resp)?;
+            let blob_id = parse_upload_blob_id(&text)
+                .ok_or(GeminiError::UnknownFormat("업로드 파일 참조"))?;
+            attachments.push(UploadedAttachment {
+                file_name: img.file_name.clone(),
+                mime_type: img.mime_type.to_string(),
+                blob_id,
+            });
+        }
+        Ok(attachments)
+    }
+
     async fn prepare_turn_for_account(
         &self,
         acc: &GeminiWebAccount,
         requested_model: Option<&str>,
+        images: &[ValidatedImage],
     ) -> Result<PreparedTurn, GeminiError> {
         if acc.email_sha256.trim().is_empty() {
             return Err(unverified_account_err());
@@ -695,6 +858,7 @@ impl GeminiWeb {
             }
             None => None,
         };
+        let attachments = self.upload_images(&t, &visit, images).await?;
         let xsrf_token = self.xsrf_token(&t, &visit).await?;
         Ok(PreparedTurn {
             transport: t,
@@ -702,27 +866,39 @@ impl GeminiWeb {
             chosen,
             account: Some(acc.account_ref()),
             xsrf_token,
+            attachments,
         })
     }
 
-    /// Sends `executeSubscription` exactly once. No retry or failover is ever performed once this
-    /// function starts.
-    async fn send_turn(
+    fn clear_stale_thread_best_effort(&self, safe_conversation_key: Option<&str>) {
+        if let (Some(state_dir), Some(safe_key)) = (&self.relay_state_dir, safe_conversation_key) {
+            let _ = relay::save_session_thread_with(
+                state_dir,
+                self.relay_default_path.as_deref(),
+                safe_key,
+                None,
+                crate::config::now_ms(),
+            );
+        }
+    }
+
+    async fn send_turn_once(
         &self,
-        prepared: PreparedTurn,
+        prepared: &PreparedTurn,
         prompt: &str,
         effort: Effort,
-    ) -> Result<TurnAnswer, Box<TurnError>> {
-        let mode = prepared.visit.mode;
-        let account = prepared.account;
+        continuation: Option<&ThreadContinuation>,
+    ) -> Result<WebResponse, GeminiError> {
         let locale = Self::locale(&prepared.visit.page).to_string();
         let tz = timezone();
         let spec = TurnSpec {
-            mode,
+            mode: prepared.visit.mode,
             model: prepared.chosen.as_ref(),
             effort,
             locale: &locale,
             timezone: &tz,
+            continuation,
+            attachments: &prepared.attachments,
         };
         let turn_id = uuid::Uuid::new_v4().to_string();
         let signature = prepared
@@ -733,7 +909,7 @@ impl GeminiWeb {
             .unwrap_or(QUERY_SIGNATURE);
         let body = turn_body(signature, prompt, &spec, &turn_id).to_string();
         let ext = turn_ext_header(&prepared.visit.page, &spec, &uuid::Uuid::new_v4().to_string());
-        let resp = match prepared
+        prepared
             .transport
             .send(&WebRequest {
                 method: WebMethod::Post,
@@ -744,60 +920,156 @@ impl GeminiWeb {
                 headers: vec![
                     ("content-type", "application/json".to_string()),
                     ("accept", "application/json".to_string()),
-                    ("x-framework-xsrf-token", prepared.xsrf_token),
+                    ("x-framework-xsrf-token", prepared.xsrf_token.clone()),
                     ("x-goog-ext-525001261-bin", ext),
                 ],
                 body: Some(body),
                 timeout: None,
             })
             .await
-        {
-            Ok(resp) => resp,
-            Err(error) => return Err(TurnError::with_context(error, mode, account)),
+    }
+
+    /// Sends `executeSubscription`. Never retries or fails over a fresh turn, and never retries
+    /// post-send errors except a single fresh-thread fallback on the same account/prepared turn
+    /// when Gemini explicitly reports that a continued conversation no longer exists.
+    async fn send_turn_with_continuation(
+        &self,
+        prepared: PreparedTurn,
+        prompt: &str,
+        effort: Effort,
+        continuation: Option<ThreadContinuation>,
+        initial_reason: Option<String>,
+        safe_conversation_key: Option<&str>,
+    ) -> Result<TurnAnswer, Box<TurnError>> {
+        let mode = prepared.visit.mode;
+        let account = prepared.account.clone();
+        let mut active_continuation = continuation;
+        let mut thread_reason = initial_reason;
+        let mut retried_fresh = false;
+
+        let (decoded, used_continuation) = loop {
+            let was_continued = active_continuation.is_some();
+            let resp = match self
+                .send_turn_once(&prepared, prompt, effort, active_continuation.as_ref())
+                .await
+            {
+                Ok(resp) => resp,
+                Err(error) => return Err(TurnError::with_context(error, mode, account)),
+            };
+
+            if was_continued && !retried_fresh && resp.status == 404 {
+                self.clear_stale_thread_best_effort(safe_conversation_key);
+                active_continuation = None;
+                retried_fresh = true;
+                thread_reason = Some(
+                    "앞 대화를 이어 가지 못했습니다(이전 Gemini 대화가 삭제됐거나 만료됨) — 새 대화로 시작했습니다"
+                        .to_string(),
+                );
+                continue;
+            }
+
+            let raw_body = match ok_body(resp) {
+                Ok(b) => b,
+                Err(error) => return Err(TurnError::with_context(error, mode, account)),
+            };
+
+            match decode_turn_with_meta(raw_body.as_bytes()) {
+                Ok(decoded) => break (decoded, was_continued),
+                Err(failure)
+                    if was_continued
+                        && !retried_fresh
+                        && is_thread_not_found_failure(&failure) =>
+                {
+                    self.clear_stale_thread_best_effort(safe_conversation_key);
+                    active_continuation = None;
+                    retried_fresh = true;
+                    thread_reason = Some(
+                        "앞 대화를 이어 가지 못했습니다(이전 Gemini 대화가 삭제됐거나 만료됨) — 새 대화로 시작했습니다"
+                            .to_string(),
+                    );
+                    continue;
+                }
+                Err(failure) => return Err(TurnError::with_context(failure.error, mode, account)),
+            }
         };
-        let raw_body = match ok_body(resp) {
-            Ok(b) => b,
-            Err(error) => return Err(TurnError::with_context(error, mode, account)),
-        };
-        let decoded = match decode_turn(raw_body.as_bytes()) {
-            Ok(d) => d,
-            Err(error) => return Err(TurnError::with_context(error, mode, account)),
-        };
+
+        if let (Some(state_dir), Some(safe_key), Some(cont)) = (
+            &self.relay_state_dir,
+            safe_conversation_key,
+            decoded.continuation,
+        ) {
+            let now = crate::config::now_ms();
+            let page_sha = prepared.visit.page.email_sha256.trim();
+            let next_thread = RelayThreadState {
+                account_profile_id: account.as_ref().map(|a| a.profile_id.clone()),
+                account_email_sha256: (!page_sha.is_empty()).then(|| page_sha.to_string()),
+                conversation_id: cont.conversation_id,
+                parent_request_id: cont.parent_request_id,
+                parent_response_id: cont.parent_response_id,
+                updated_at_ms: now,
+            };
+            if let Err(err) = relay::save_session_thread_with(
+                state_dir,
+                self.relay_default_path.as_deref(),
+                safe_key,
+                Some(next_thread),
+                now,
+            ) {
+                return Err(TurnError::with_context(
+                    GeminiError::NeedsUser(err.to_string()),
+                    mode,
+                    account,
+                ));
+            }
+        }
+
         Ok(TurnAnswer {
             mode,
             account,
             model: prepared.chosen,
             answered_by: decoded.attribution,
             text: decoded.text,
+            thread: if used_continuation {
+                ThreadKind::Continued
+            } else {
+                ThreadKind::New
+            },
+            thread_reason: if used_continuation { None } else { thread_reason },
         })
     }
 
-    /// One turn with auto account selection (or legacy single agent space when no registry exists).
-    pub async fn ask(&self, model: Option<&str>, prompt: &str, effort: Effort) -> Result<TurnAnswer, GeminiError> {
-        self.ask_with_account(None, model, prompt, effort).await
-    }
-
-    /// One turn returning a [`TurnError`] that retains the resolved `mode` and public
-    /// [`AccountRef`] whenever a failure occurs after an account (or legacy mode) has been chosen.
-    pub async fn ask_with_account_detailed(
+    /// One turn with optional conversation continuation, account pinning, pre-send image upload,
+    /// and detailed error context.
+    pub async fn ask_turn_detailed(
         &self,
-        account: Option<&str>,
-        model: Option<&str>,
-        prompt: &str,
-        effort: Effort,
+        req: &TurnRequest<'_>,
     ) -> Result<TurnAnswer, Box<TurnError>> {
-        if prompt.trim().is_empty() {
+        if req.prompt.trim().is_empty() {
             return Err(TurnError::plain(GeminiError::InvalidRequest(
                 "작업 내용(prompt)이 비어 있습니다.".into(),
             )));
         }
-        if prompt.chars().count() > MAX_PROMPT_CHARS {
+        if req.prompt.chars().count() > MAX_PROMPT_CHARS {
             return Err(TurnError::plain(GeminiError::InvalidRequest(format!(
                 "작업 내용이 너무 깁니다(최대 {MAX_PROMPT_CHARS}자)."
             ))));
         }
-        let selector = account.map(str::trim).filter(|s| !s.is_empty());
-        let requested_model = model.map(str::trim).filter(|m| !m.is_empty());
+        let validated_images = validate_and_read_images(req.images).map_err(TurnError::plain)?;
+
+        let safe_conversation_key = req
+            .conversation_key
+            .and_then(relay::normalize_conversation_key);
+        let saved_thread = match (&safe_conversation_key, &self.relay_state_dir) {
+            (Some(safe_key), Some(state_dir)) => {
+                let state = relay::read_session_state(state_dir, safe_key)
+                    .map_err(|e| TurnError::plain(GeminiError::NeedsUser(e.to_string())))?;
+                state.and_then(|s| s.thread).filter(RelayThreadState::is_valid)
+            }
+            _ => None,
+        };
+
+        let selector = req.account.map(str::trim).filter(|s| !s.is_empty());
+        let requested_model = req.model.map(str::trim).filter(|m| !m.is_empty());
 
         let Some(registry) = self.load_registry().map_err(TurnError::plain)? else {
             if selector.is_some() {
@@ -820,18 +1092,45 @@ impl GeminiWeb {
                 }
                 None => None,
             };
+            let attachments = self
+                .upload_images(&t, &visit, &validated_images)
+                .await
+                .map_err(legacy_err)?;
             let xsrf_token = self.xsrf_token(&t, &visit).await.map_err(legacy_err)?;
+            let (continuation, fallback_reason) = match saved_thread.as_ref() {
+                Some(saved) => {
+                    if emails_conflict(
+                        saved.account_email_sha256.as_deref(),
+                        &visit.page.email_sha256,
+                    ) {
+                        (
+                            None,
+                            Some(
+                                "앞 대화를 이어 가지 못했습니다(로그인 계정이 바뀜) — 새 대화로 시작했습니다"
+                                    .to_string(),
+                            ),
+                        )
+                    } else {
+                        (continuation_from_saved(saved), None)
+                    }
+                }
+                None => (None, None),
+            };
             return self
-                .send_turn(
+                .send_turn_with_continuation(
                     PreparedTurn {
                         transport: t,
                         visit,
                         chosen,
                         account: None,
                         xsrf_token,
+                        attachments,
                     },
-                    prompt,
-                    effort,
+                    req.prompt,
+                    req.effort,
+                    continuation,
+                    fallback_reason,
+                    safe_conversation_key.as_deref(),
                 )
                 .await;
         };
@@ -843,7 +1142,10 @@ impl GeminiWeb {
             if !acc.enabled {
                 return Err(TurnError::plain(account_disabled_err(acc)));
             }
-            let prepared = match self.prepare_turn_for_account(acc, requested_model).await {
+            let prepared = match self
+                .prepare_turn_for_account(acc, requested_model, &validated_images)
+                .await
+            {
                 Ok(p) => p,
                 Err(err) => {
                     self.maybe_record_pre_send_health(acc, &err);
@@ -854,17 +1156,112 @@ impl GeminiWeb {
                     ));
                 }
             };
-            return self.send_turn(prepared, prompt, effort).await;
+            let (continuation, fallback_reason) = match saved_thread.as_ref() {
+                Some(saved) if thread_matches_explicit_account(saved, acc) => {
+                    (continuation_from_saved(saved), None)
+                }
+                Some(_) => (
+                    None,
+                    Some(
+                        "앞 대화를 이어 가지 못했습니다(지정한 계정이 이전 대화 계정과 다름) — 새 대화로 시작했습니다"
+                            .to_string(),
+                    ),
+                ),
+                None => (None, None),
+            };
+            return self
+                .send_turn_with_continuation(
+                    prepared,
+                    req.prompt,
+                    req.effort,
+                    continuation,
+                    fallback_reason,
+                    safe_conversation_key.as_deref(),
+                )
+                .await;
         }
 
         let enabled = registry.enabled_in_order();
         if enabled.is_empty() {
             return Err(TurnError::plain(no_enabled_account_err()));
         }
+
         let mut failures: Vec<(String, GeminiError)> = Vec::new();
+        let mut fallback_reason: Option<String> = None;
+        let mut skip_profile_id: Option<&str> = None;
+
+        if let Some(saved) = saved_thread.as_ref() {
+            match find_pinned_account(&registry, saved) {
+                Some(pinned) if pinned.enabled => {
+                    match self
+                        .prepare_turn_for_account(pinned, requested_model, &validated_images)
+                        .await
+                    {
+                        Ok(prepared) => {
+                            let (continuation, reason) = if emails_conflict(
+                                saved.account_email_sha256.as_deref(),
+                                &pinned.email_sha256,
+                            ) {
+                                (
+                                    None,
+                                    Some(
+                                        "앞 대화를 이어 가지 못했습니다(로그인 계정이 바뀜) — 새 대화로 시작했습니다"
+                                            .to_string(),
+                                    ),
+                                )
+                            } else {
+                                (continuation_from_saved(saved), None)
+                            };
+                            return self
+                                .send_turn_with_continuation(
+                                    prepared,
+                                    req.prompt,
+                                    req.effort,
+                                    continuation,
+                                    reason,
+                                    safe_conversation_key.as_deref(),
+                                )
+                                .await;
+                        }
+                        Err(err) if is_pre_send_failover_error(&err, true) => {
+                            self.maybe_record_pre_send_health(pinned, &err);
+                            let pin_reason = format!(
+                                "이전 계정 {}: {}",
+                                account_label(pinned),
+                                short_failure_reason(&err)
+                            );
+                            fallback_reason = Some(format!(
+                                "앞 대화를 이어 가지 못했습니다({pin_reason}) — 다음 계정의 새 대화로 시작했습니다"
+                            ));
+                            failures.push((account_label(pinned), err));
+                            skip_profile_id = Some(pinned.profile_id.as_str());
+                        }
+                        Err(err) => return Err(TurnError::plain(err)),
+                    }
+                }
+                pinned_opt => {
+                    let exists_disabled = pinned_opt.is_some_and(|a| !a.enabled);
+                    let pin_reason = if exists_disabled {
+                        "이전 대화 계정이 꺼져 있음"
+                    } else {
+                        "이전 대화 계정이 등록 목록에 없음"
+                    };
+                    fallback_reason = Some(format!(
+                        "앞 대화를 이어 가지 못했습니다({pin_reason}) — 새 대화로 시작했습니다"
+                    ));
+                }
+            }
+        }
+
         let mut ready_turn: Option<PreparedTurn> = None;
         for acc in enabled {
-            match self.prepare_turn_for_account(acc, requested_model).await {
+            if skip_profile_id == Some(acc.profile_id.as_str()) {
+                continue;
+            }
+            match self
+                .prepare_turn_for_account(acc, requested_model, &validated_images)
+                .await
+            {
                 Ok(prepared) => {
                     ready_turn = Some(prepared);
                     break;
@@ -879,8 +1276,41 @@ impl GeminiWeb {
         let Some(prepared) = ready_turn else {
             return Err(TurnError::plain(summarize_pre_send_failures(failures)));
         };
-        // Once past preparation, the turn is sent exactly once with zero failover or retry.
-        self.send_turn(prepared, prompt, effort).await
+        // Once past preparation, the fresh turn is sent exactly once with zero failover or retry.
+        self.send_turn_with_continuation(
+            prepared,
+            req.prompt,
+            req.effort,
+            None,
+            fallback_reason,
+            safe_conversation_key.as_deref(),
+        )
+        .await
+    }
+
+    /// One turn with auto account selection (or legacy single agent space when no registry exists).
+    pub async fn ask(&self, model: Option<&str>, prompt: &str, effort: Effort) -> Result<TurnAnswer, GeminiError> {
+        self.ask_with_account(None, model, prompt, effort).await
+    }
+
+    /// One turn returning a [`TurnError`] that retains the resolved `mode` and public
+    /// [`AccountRef`] whenever a failure occurs after an account (or legacy mode) has been chosen.
+    pub async fn ask_with_account_detailed(
+        &self,
+        account: Option<&str>,
+        model: Option<&str>,
+        prompt: &str,
+        effort: Effort,
+    ) -> Result<TurnAnswer, Box<TurnError>> {
+        self.ask_turn_detailed(&TurnRequest {
+            account,
+            model,
+            prompt,
+            effort,
+            conversation_key: None,
+            images: &[],
+        })
+        .await
     }
 
     /// One turn on either an explicit account (`account: Some(sel)`, never fails over) or the
@@ -1114,53 +1544,116 @@ impl GeminiWeb {
     }
 }
 
-/// What a whole turn body said: the answer text and the model name the web itself reported
-/// for it (`modelAttributionName`, last one given), if any.
+/// What a whole turn body said: the answer text, the model name the web itself reported
+/// for it (`modelAttributionName`, last one given), and the continuation identifiers, if any.
 #[derive(Debug, PartialEq, Eq)]
 struct Decoded {
     text: String,
     attribution: Option<String>,
+    continuation: Option<ThreadContinuation>,
+}
+
+/// Metadata accompanying a turn decode failure so callers can distinguish a deleted/expired
+/// continued conversation (no text emitted yet) from mid-stream or general failures.
+#[derive(Debug, PartialEq, Eq)]
+struct DecodeFailure {
+    error: GeminiError,
+    had_text: bool,
+    had_conversation_id: bool,
+    error_codes: Vec<i64>,
 }
 
 /// The answer of a whole turn body, stopping at the first frame that needs the user
 /// (checked before that frame's text is used) or carries an error.
-fn decode_turn(body: &[u8]) -> Result<Decoded, GeminiError> {
+fn decode_turn_with_meta(body: &[u8]) -> Result<Decoded, DecodeFailure> {
     let mut parser = FrameParser::default();
     let mut deltas = DeltaTracker::default();
     let mut attribution = None;
+    let mut conversation_id: Option<String> = None;
+    let mut request_id: Option<String> = None;
+    let mut response_id: Option<String> = None;
     for frame in parser.push(body) {
         let snap = frame_snapshot(&frame);
+        if !snap.conversation_id.is_empty() {
+            conversation_id = Some(snap.conversation_id.clone());
+        }
+        if !snap.request_id.is_empty() {
+            request_id = Some(snap.request_id.clone());
+        }
+        if !snap.response_id.is_empty() {
+            response_id = Some(snap.response_id.clone());
+        }
         if snap.needs_user_action() {
-            return Err(GeminiError::ActionRequired);
+            return Err(DecodeFailure {
+                error: GeminiError::ActionRequired,
+                had_text: !deltas.sent().is_empty(),
+                had_conversation_id: conversation_id.is_some(),
+                error_codes: snap.error_codes,
+            });
         }
         if snap.has_error || snap.phase == "FAILED" || snap.phase == "STOPPED" {
-            if snap.error_codes.contains(&SESSION_EXPIRED_CODE) {
-                return Err(GeminiError::SessionExpired);
-            }
-            return Err(GeminiError::Upstream {
-                status: None,
-                codes: snap.error_codes,
+            let error = if snap.error_codes.contains(&SESSION_EXPIRED_CODE) {
+                GeminiError::SessionExpired
+            } else {
+                GeminiError::Upstream {
+                    status: None,
+                    codes: snap.error_codes.clone(),
+                }
+            };
+            return Err(DecodeFailure {
+                error,
+                had_text: !deltas.sent().is_empty(),
+                had_conversation_id: conversation_id.is_some(),
+                error_codes: snap.error_codes,
             });
         }
         deltas.next(&snap.text);
         if deltas.diverged() {
-            return Err(GeminiError::UnknownFormat("누적 응답 본문"));
+            return Err(DecodeFailure {
+                error: GeminiError::UnknownFormat("누적 응답 본문"),
+                had_text: !deltas.sent().is_empty(),
+                had_conversation_id: conversation_id.is_some(),
+                error_codes: Vec::new(),
+            });
         }
         if !snap.model_attribution.is_empty() {
             attribution = Some(snap.model_attribution.chars().take(200).collect());
         }
         if snap.phase == "COMPLETED" {
+            let continuation = match (conversation_id, request_id, response_id) {
+                (Some(cid), Some(rid), Some(rcid)) => {
+                    let cont = ThreadContinuation {
+                        conversation_id: cid,
+                        parent_request_id: rid,
+                        parent_response_id: rcid,
+                    };
+                    cont.is_valid().then_some(cont)
+                }
+                _ => None,
+            };
             return Ok(Decoded {
                 text: deltas.sent().to_string(),
                 attribution,
+                continuation,
             });
         }
     }
-    if parser.failed() {
-        Err(GeminiError::UnknownFormat("응답 스트림"))
+    let error = if parser.failed() {
+        GeminiError::UnknownFormat("응답 스트림")
     } else {
-        Err(GeminiError::UnknownFormat("완료 없이 끝난 응답"))
-    }
+        GeminiError::UnknownFormat("완료 없이 끝난 응답")
+    };
+    Err(DecodeFailure {
+        error,
+        had_text: !deltas.sent().is_empty(),
+        had_conversation_id: conversation_id.is_some(),
+        error_codes: Vec::new(),
+    })
+}
+
+#[cfg(test)]
+fn decode_turn(body: &[u8]) -> Result<Decoded, GeminiError> {
+    decode_turn_with_meta(body).map_err(|f| f.error)
 }
 
 /// 「EGO 연결 확인」 (the user's button only): open (or keep) the Gemini page in the
@@ -1264,7 +1757,8 @@ mod tests {
             decode_turn(body.as_bytes()).unwrap(),
             Decoded {
                 text: "Hello!".into(),
-                attribution: None
+                attribution: None,
+                continuation: None,
             },
             "no reported model stays unknown"
         );
@@ -2096,5 +2590,873 @@ mod tests {
         assert_eq!(pa2.models.len(), 4);
         assert!(pa2.models.iter().all(|m| m.english_title.is_none()));
         assert_eq!(pa2.models[3].title, "카본");
+    }
+
+    fn subscription_requests(records: &[serde_json::Value]) -> Vec<serde_json::Value> {
+        records
+            .iter()
+            .filter(|r| {
+                r["input"]["path"]
+                    .as_str()
+                    .is_some_and(|p| p.ends_with("/executeSubscription"))
+            })
+            .map(|r| {
+                let body: serde_json::Value =
+                    serde_json::from_str(r["input"]["body"].as_str().unwrap()).unwrap();
+                body["variables"]["input"]["request"].clone()
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn conversation_key_continues_thread_across_turns_and_persists_safe_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg_path = seed_multi_registry(dir.path());
+        let state_dir = relay::relay_state_dir(dir.path());
+
+        // Seed an old-schema session state file (no `thread` field) to verify lossless preservation.
+        let safe_key = relay::normalize_conversation_key("Conv-Alpha-01").unwrap();
+        let state_path = relay::session_state_path(&state_dir, &safe_key);
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::write(
+            &state_path,
+            r#"{"enabled":true,"account":"Profile A","model":"m-agent","effort":"high","updatedAtMs":100}"#,
+        )
+        .unwrap();
+
+        let fake = Fake::new("multiWeb");
+        let web = GeminiWeb::with_transport(fake.transport.clone())
+            .with_accounts_path(reg_path.clone())
+            .with_relay_config_dir(dir.path().to_path_buf());
+
+        // Turn 1: starts a new thread and persists the continuation tuple while keeping relay fields.
+        let ans1 = within(
+            "turn 1",
+            web.ask_turn_detailed(&TurnRequest {
+                account: None,
+                model: Some("m-agent"),
+                prompt: "첫 질문",
+                effort: Effort::Extended,
+                conversation_key: Some("Conv-Alpha-01"),
+                images: &[],
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ans1.thread, ThreadKind::New);
+        assert_eq!(ans1.thread_reason, None);
+        assert_eq!(ans1.account.as_ref().unwrap().profile_id, "Profile A");
+
+        let persisted1 = relay::read_session_state(&state_dir, "Conv-Alpha-01")
+            .unwrap()
+            .expect("session state written");
+        assert!(persisted1.enabled);
+        assert_eq!(persisted1.account.as_deref(), Some("Profile A"));
+        assert_eq!(persisted1.model.as_deref(), Some("m-agent"));
+        assert_eq!(persisted1.effort.as_deref(), Some("high"));
+        let thread1 = persisted1.thread.clone().expect("thread saved after turn 1");
+        assert_eq!(thread1.account_profile_id.as_deref(), Some("Profile A"));
+        assert_eq!(
+            thread1.account_email_sha256.as_deref(),
+            Some(hash_email("alpha.one@example.com").as_str())
+        );
+
+        let disk = std::fs::read_to_string(&state_path).unwrap();
+        assert!(disk.contains("accountEmailSha256"), "{disk}");
+        for forbidden in ["alpha.one@example.com", "첫 질문", "답(Profile A)"] {
+            assert!(!disk.contains(forbidden), "leaked `{forbidden}` into state file: {disk}");
+        }
+
+        // Turn 2: continues the exact same thread using Turn 1's identifiers.
+        let ans2 = within(
+            "turn 2",
+            web.ask_turn_detailed(&TurnRequest {
+                account: None,
+                model: Some("m-agent"),
+                prompt: "이어서 질문",
+                effort: Effort::Extended,
+                conversation_key: Some("Conv-Alpha-01"),
+                images: &[],
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ans2.thread, ThreadKind::Continued);
+        assert_eq!(ans2.thread_reason, None);
+        assert_eq!(ans2.account.as_ref().unwrap().profile_id, "Profile A");
+
+        let subs = subscription_requests(&fake.records());
+        assert_eq!(subs.len(), 2);
+        assert_eq!(subs[0]["identifiers"], json!({}));
+        assert_eq!(
+            subs[1]["identifiers"],
+            json!({
+                "conversationId": thread1.conversation_id,
+                "parentRequestId": thread1.parent_request_id,
+                "parentResponseId": thread1.parent_response_id,
+            })
+        );
+
+        let persisted2 = relay::read_session_state(&state_dir, "Conv-Alpha-01")
+            .unwrap()
+            .unwrap();
+        let thread2 = persisted2.thread.expect("thread updated after turn 2");
+        assert_eq!(thread2.conversation_id, thread1.conversation_id);
+        assert_ne!(thread2.parent_request_id, thread1.parent_request_id);
+        assert_ne!(thread2.parent_response_id, thread1.parent_response_id);
+
+        // Corrupt state JSON must fail closed before launching EGO and never be overwritten.
+        let bad_dir = tempfile::tempdir().unwrap();
+        let bad_state_dir = relay::relay_state_dir(bad_dir.path());
+        std::fs::create_dir_all(&bad_state_dir).unwrap();
+        let bad_path = relay::session_state_path(&bad_state_dir, "broken-key");
+        std::fs::write(&bad_path, "{broken json").unwrap();
+        let fake_bad = Fake::new("multiWeb");
+        let web_bad = GeminiWeb::with_transport(fake_bad.transport.clone())
+            .with_accounts_path(reg_path)
+            .with_relay_config_dir(bad_dir.path().to_path_buf());
+        let err = web_bad
+            .ask_turn_detailed(&TurnRequest {
+                account: None,
+                model: None,
+                prompt: "질문",
+                effort: Effort::Auto,
+                conversation_key: Some("broken-key"),
+                images: &[],
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.error.kind(), "needs_user");
+        assert!(fake_bad.records().is_empty(), "never starts EGO on broken state JSON");
+        assert_eq!(std::fs::read_to_string(&bad_path).unwrap(), "{broken json");
+    }
+
+    #[tokio::test]
+    async fn without_conversation_key_always_starts_new_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg_path = seed_multi_registry(dir.path());
+        let state_dir = relay::relay_state_dir(dir.path());
+        let fake = Fake::new("multiWeb");
+        let web = GeminiWeb::with_transport(fake.transport.clone())
+            .with_accounts_path(reg_path)
+            .with_relay_config_dir(dir.path().to_path_buf());
+
+        for (label, key) in [("none-1", None), ("none-2", None), ("blank", Some("   "))] {
+            let ans = within(
+                label,
+                web.ask_turn_detailed(&TurnRequest {
+                    account: None,
+                    model: None,
+                    prompt: "독립 질문",
+                    effort: Effort::Auto,
+                    conversation_key: key,
+                    images: &[],
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(ans.thread, ThreadKind::New, "{label}");
+            assert_eq!(ans.thread_reason, None, "{label}");
+        }
+
+        let subs = subscription_requests(&fake.records());
+        assert_eq!(subs.len(), 3);
+        for req in subs {
+            assert_eq!(req["identifiers"], json!({}));
+        }
+        assert!(
+            !state_dir.exists(),
+            "missing/blank conversation_key must never create any relay state files"
+        );
+    }
+
+    #[tokio::test]
+    async fn relay_new_resets_thread_while_keeping_relay_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg_path = seed_multi_registry(dir.path());
+        let state_dir = relay::relay_state_dir(dir.path());
+        let default_path = relay::relay_default_path(dir.path());
+
+        relay::set_session_on_with(
+            &state_dir,
+            "conv-reset",
+            Some("Profile A".to_string()),
+            Some("m-agent".to_string()),
+            Some("high".to_string()),
+            100,
+        )
+        .unwrap();
+
+        let fake = Fake::new("multiWeb");
+        let web = GeminiWeb::with_transport(fake.transport.clone())
+            .with_accounts_path(reg_path)
+            .with_relay_config_dir(dir.path().to_path_buf());
+
+        let ans1 = within(
+            "before reset",
+            web.ask_turn_detailed(&TurnRequest {
+                account: None,
+                model: Some("m-agent"),
+                prompt: "첫 턴",
+                effort: Effort::Extended,
+                conversation_key: Some("conv-reset"),
+                images: &[],
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ans1.thread, ThreadKind::New);
+        let thread1 = relay::read_session_state(&state_dir, "conv-reset")
+            .unwrap()
+            .unwrap()
+            .thread
+            .expect("thread saved");
+
+        let (_, cleared, after_clear) = relay::clear_session_thread_with(
+            &state_dir,
+            Some(&default_path),
+            "conv-reset",
+            200,
+        )
+        .unwrap();
+        assert!(cleared);
+        assert!(after_clear.enabled);
+        assert_eq!(after_clear.account.as_deref(), Some("Profile A"));
+        assert_eq!(after_clear.model.as_deref(), Some("m-agent"));
+        assert_eq!(after_clear.effort.as_deref(), Some("high"));
+        assert_eq!(after_clear.thread, None);
+
+        let ans2 = within(
+            "after reset",
+            web.ask_turn_detailed(&TurnRequest {
+                account: None,
+                model: Some("m-agent"),
+                prompt: "새 대화 턴",
+                effort: Effort::Extended,
+                conversation_key: Some("conv-reset"),
+                images: &[],
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ans2.thread, ThreadKind::New);
+        assert_eq!(ans2.thread_reason, None);
+
+        let subs = subscription_requests(&fake.records());
+        assert_eq!(subs.len(), 2);
+        assert_eq!(subs[0]["identifiers"], json!({}));
+        assert_eq!(subs[1]["identifiers"], json!({}));
+
+        let after_turn2 = relay::read_session_state(&state_dir, "conv-reset")
+            .unwrap()
+            .unwrap();
+        assert!(after_turn2.enabled);
+        assert_eq!(after_turn2.account.as_deref(), Some("Profile A"));
+        assert_eq!(after_turn2.model.as_deref(), Some("m-agent"));
+        assert_eq!(after_turn2.effort.as_deref(), Some("high"));
+        let thread2 = after_turn2.thread.expect("new thread saved");
+        assert_ne!(thread2.conversation_id, thread1.conversation_id);
+    }
+
+    #[tokio::test]
+    async fn changing_model_and_effort_continues_same_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg_path = seed_multi_registry(dir.path());
+        let fake = Fake::new("multiWeb");
+        let web = GeminiWeb::with_transport(fake.transport.clone())
+            .with_accounts_path(reg_path)
+            .with_relay_config_dir(dir.path().to_path_buf());
+
+        let ans1 = within(
+            "turn 1 model A auto",
+            web.ask_turn_detailed(&TurnRequest {
+                account: None,
+                model: Some("m-agent"),
+                prompt: "모델 A로 시작",
+                effort: Effort::Auto,
+                conversation_key: Some("conv-switch-model"),
+                images: &[],
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ans1.thread, ThreadKind::New);
+        assert_eq!(ans1.account.as_ref().unwrap().profile_id, "Profile A");
+        let saved1 = relay::read_session_state(&relay::relay_state_dir(dir.path()), "conv-switch-model")
+            .unwrap()
+            .unwrap()
+            .thread
+            .unwrap();
+
+        let ans2 = within(
+            "turn 2 model B deep",
+            web.ask_turn_detailed(&TurnRequest {
+                account: None,
+                model: Some("m-shared"),
+                prompt: "모델 B + DeepThink로 이어서",
+                effort: Effort::DeepThink,
+                conversation_key: Some("conv-switch-model"),
+                images: &[],
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ans2.thread, ThreadKind::Continued);
+        assert_eq!(ans2.thread_reason, None);
+        assert_eq!(ans2.account.as_ref().unwrap().profile_id, "Profile A");
+        assert_eq!(ans2.model.as_ref().map(|m| m.id.as_str()), Some("m-shared"));
+
+        let subs = subscription_requests(&fake.records());
+        assert_eq!(subs.len(), 2);
+        assert_eq!(subs[1]["requestedModeId"], "m-shared");
+        assert_eq!(subs[1]["requestedThinkingLevel"], "THINKING_LEVEL_DEEP_THINK");
+        assert_eq!(
+            subs[1]["identifiers"],
+            json!({
+                "conversationId": saved1.conversation_id,
+                "parentRequestId": saved1.parent_request_id,
+                "parentResponseId": saved1.parent_response_id,
+            })
+        );
+
+        // Explicit request targeting a different account starts a new thread with a clear reason.
+        let ans3 = within(
+            "explicit different account",
+            web.ask_turn_detailed(&TurnRequest {
+                account: Some("Profile B"),
+                model: Some("m-shared"),
+                prompt: "다른 계정으로",
+                effort: Effort::Auto,
+                conversation_key: Some("conv-switch-model"),
+                images: &[],
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ans3.thread, ThreadKind::New);
+        assert_eq!(ans3.account.as_ref().unwrap().profile_id, "Profile B");
+        let reason3 = ans3.thread_reason.as_deref().unwrap_or("");
+        assert!(reason3.contains("앞 대화를 이어 가지 못"), "{reason3}");
+        assert!(reason3.contains("지정한 계정이 이전 대화 계정과 다름"), "{reason3}");
+        let subs_after = subscription_requests(&fake.records());
+        assert_eq!(subs_after[2]["identifiers"], json!({}));
+    }
+
+    #[tokio::test]
+    async fn pinned_account_pre_send_failure_fails_over_to_next_account_new_thread_with_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg_path = seed_multi_registry(dir.path());
+        let state_dir = relay::relay_state_dir(dir.path());
+
+        // Turn 1 pins the conversation to Profile A.
+        let fake1 = Fake::new("multiWeb");
+        let web1 = GeminiWeb::with_transport(fake1.transport.clone())
+            .with_accounts_path(reg_path.clone())
+            .with_relay_config_dir(dir.path().to_path_buf());
+        let ans1 = within(
+            "pin Profile A",
+            web1.ask_turn_detailed(&TurnRequest {
+                account: None,
+                model: None,
+                prompt: "첫 질문",
+                effort: Effort::Auto,
+                conversation_key: Some("conv-pin-failover"),
+                images: &[],
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ans1.account.as_ref().unwrap().profile_id, "Profile A");
+        assert_eq!(ans1.thread, ThreadKind::New);
+
+        // Turn 2: Profile A fails pre-send with 429 -> fails over to Profile B with a fresh thread.
+        let fake2 = Fake::new("multiPreSend429");
+        let web2 = GeminiWeb::with_transport(fake2.transport.clone())
+            .with_accounts_path(reg_path.clone())
+            .with_relay_config_dir(dir.path().to_path_buf());
+        let ans2 = within(
+            "pinned pre-send 429 failover",
+            web2.ask_turn_detailed(&TurnRequest {
+                account: None,
+                model: None,
+                prompt: "둘째 질문",
+                effort: Effort::Auto,
+                conversation_key: Some("conv-pin-failover"),
+                images: &[],
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ans2.account.as_ref().unwrap().profile_id, "Profile B");
+        assert_eq!(ans2.thread, ThreadKind::New);
+        let reason2 = ans2.thread_reason.as_deref().unwrap_or("");
+        assert!(reason2.contains("앞 대화를 이어 가지 못"), "{reason2}");
+        assert!(reason2.contains("요청 한도(429)"), "{reason2}");
+        assert!(reason2.contains("다음 계정의 새 대화로 시작"), "{reason2}");
+
+        let subs2 = subscription_requests(&fake2.records());
+        assert_eq!(subs2.len(), 1);
+        assert_eq!(subs2[0]["identifiers"], json!({}));
+
+        let state2 = relay::read_session_state(&state_dir, "conv-pin-failover")
+            .unwrap()
+            .unwrap();
+        let thread2 = state2.thread.expect("thread rebound to Profile B");
+        assert_eq!(thread2.account_profile_id.as_deref(), Some("Profile B"));
+        assert_eq!(
+            thread2.account_email_sha256.as_deref(),
+            Some(hash_email("beta.two@example.com").as_str())
+        );
+
+        // Turn 3: Pinned Profile B is disabled -> falls over to Profile A (or enabled next) as a new thread.
+        AccountsRegistry::set_enabled_at(&reg_path, "Profile B", false).unwrap();
+        let fake3 = Fake::new("multiWeb");
+        let web3 = GeminiWeb::with_transport(fake3.transport.clone())
+            .with_accounts_path(reg_path.clone())
+            .with_relay_config_dir(dir.path().to_path_buf());
+        let ans3 = within(
+            "pinned account disabled",
+            web3.ask_turn_detailed(&TurnRequest {
+                account: None,
+                model: None,
+                prompt: "셋째 질문",
+                effort: Effort::Auto,
+                conversation_key: Some("conv-pin-failover"),
+                images: &[],
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ans3.account.as_ref().unwrap().profile_id, "Profile A");
+        assert_eq!(ans3.thread, ThreadKind::New);
+        let reason3 = ans3.thread_reason.as_deref().unwrap_or("");
+        assert!(reason3.contains("앞 대화를 이어 가지 못"), "{reason3}");
+        assert!(reason3.contains("이전 대화 계정이 꺼져 있음"), "{reason3}");
+        assert!(
+            !fake3
+                .records()
+                .iter()
+                .any(|r| r["input"]["profileId"] == "Profile B"),
+            "disabled pinned account must never be contacted"
+        );
+        let subs3 = subscription_requests(&fake3.records());
+        assert_eq!(subs3.len(), 1);
+        assert_eq!(subs3[0]["identifiers"], json!({}));
+
+        // Turn 4: Pinned account removed from registry -> new thread with missing-account reason.
+        relay::save_session_thread_with(
+            &state_dir,
+            None,
+            "conv-pin-failover",
+            Some(RelayThreadState {
+                account_profile_id: Some("Profile Gone".to_string()),
+                account_email_sha256: None,
+                conversation_id: "c_gone".to_string(),
+                parent_request_id: "r_gone".to_string(),
+                parent_response_id: "rc_gone".to_string(),
+                updated_at_ms: 500,
+            }),
+            500,
+        )
+        .unwrap();
+        let fake4 = Fake::new("multiWeb");
+        let web4 = GeminiWeb::with_transport(fake4.transport.clone())
+            .with_accounts_path(reg_path)
+            .with_relay_config_dir(dir.path().to_path_buf());
+        let ans4 = within(
+            "pinned account removed",
+            web4.ask_turn_detailed(&TurnRequest {
+                account: None,
+                model: None,
+                prompt: "넷째 질문",
+                effort: Effort::Auto,
+                conversation_key: Some("conv-pin-failover"),
+                images: &[],
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ans4.thread, ThreadKind::New);
+        let reason4 = ans4.thread_reason.as_deref().unwrap_or("");
+        assert!(reason4.contains("이전 대화 계정이 등록 목록에 없음"), "{reason4}");
+    }
+
+    #[tokio::test]
+    async fn thread_not_found_starts_new_thread_once_and_fresh_turn_never_retries() {
+        for scenario in ["threadNotFound", "threadNotFoundCode5", "threadNotFound404"] {
+            let dir = tempfile::tempdir().unwrap();
+            let state_dir = relay::relay_state_dir(dir.path());
+            relay::save_session_thread_with(
+                &state_dir,
+                None,
+                "conv-stale",
+                Some(RelayThreadState {
+                    account_profile_id: None,
+                    account_email_sha256: None,
+                    conversation_id: "c_old".to_string(),
+                    parent_request_id: "r_old".to_string(),
+                    parent_response_id: "rc_old".to_string(),
+                    updated_at_ms: 100,
+                }),
+                100,
+            )
+            .unwrap();
+
+            let fake = Fake::new(scenario);
+            let web = GeminiWeb::with_transport(fake.transport.clone())
+                .with_relay_config_dir(dir.path().to_path_buf());
+            let ans = within(
+                scenario,
+                web.ask_turn_detailed(&TurnRequest {
+                    account: None,
+                    model: None,
+                    prompt: "이어서 답해 줘",
+                    effort: Effort::Auto,
+                    conversation_key: Some("conv-stale"),
+                    images: &[],
+                }),
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(ans.thread, ThreadKind::New, "{scenario}");
+            let reason = ans.thread_reason.as_deref().unwrap_or("");
+            assert!(reason.contains("앞 대화를 이어 가지 못"), "{scenario}: {reason}");
+            assert!(reason.contains("삭제됐거나 만료됨"), "{scenario}: {reason}");
+
+            let subs = subscription_requests(&fake.records());
+            assert_eq!(subs.len(), 2, "{scenario}: continued attempt + single fresh fallback");
+            assert_eq!(subs[0]["identifiers"]["conversationId"], "c_old", "{scenario}");
+            assert_eq!(subs[1]["identifiers"], json!({}), "{scenario}");
+
+            let saved = relay::read_session_state(&state_dir, "conv-stale")
+                .unwrap()
+                .unwrap()
+                .thread
+                .expect("fresh thread persisted");
+            assert_ne!(saved.conversation_id, "c_old", "{scenario}");
+        }
+
+        // Multi-account thread-not-found stays on the same pinned account and retries fresh once.
+        let multi_dir = tempfile::tempdir().unwrap();
+        let reg_path = seed_multi_registry(multi_dir.path());
+        let multi_state_dir = relay::relay_state_dir(multi_dir.path());
+        relay::save_session_thread_with(
+            &multi_state_dir,
+            None,
+            "conv-multi-stale",
+            Some(RelayThreadState {
+                account_profile_id: Some("Profile A".to_string()),
+                account_email_sha256: Some(hash_email("alpha.one@example.com")),
+                conversation_id: "c_deleted".to_string(),
+                parent_request_id: "r_deleted".to_string(),
+                parent_response_id: "rc_deleted".to_string(),
+                updated_at_ms: 100,
+            }),
+            100,
+        )
+        .unwrap();
+        let fake_multi = Fake::new("multiThreadNotFound");
+        let web_multi = GeminiWeb::with_transport(fake_multi.transport.clone())
+            .with_accounts_path(reg_path)
+            .with_relay_config_dir(multi_dir.path().to_path_buf());
+        let ans_multi = within(
+            "multi thread not found",
+            web_multi.ask_turn_detailed(&TurnRequest {
+                account: None,
+                model: None,
+                prompt: "계속",
+                effort: Effort::Auto,
+                conversation_key: Some("conv-multi-stale"),
+                images: &[],
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ans_multi.thread, ThreadKind::New);
+        assert_eq!(ans_multi.account.as_ref().unwrap().profile_id, "Profile A");
+        assert!(ans_multi.thread_reason.as_deref().unwrap_or("").contains("삭제됐거나 만료됨"));
+        assert_eq!(subscription_requests(&fake_multi.records()).len(), 2);
+
+        // Fresh turn with code 13 + empty conversationId must NEVER retry (executeSubscription called once).
+        let fresh_dir = tempfile::tempdir().unwrap();
+        let fake_fresh = Fake::new("freshCode13Fail");
+        let web_fresh = GeminiWeb::with_transport(fake_fresh.transport.clone())
+            .with_relay_config_dir(fresh_dir.path().to_path_buf());
+        let err = within(
+            "fresh code 13 never retries",
+            web_fresh.ask_turn_detailed(&TurnRequest {
+                account: None,
+                model: None,
+                prompt: "새 대화인데 13 오류",
+                effort: Effort::Auto,
+                conversation_key: Some("conv-fresh-13"),
+                images: &[],
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.error.kind(), "upstream");
+        assert_eq!(
+            subscription_requests(&fake_fresh.records()).len(),
+            1,
+            "fresh turn must never retry"
+        );
+
+        // Partial text emitted before a code-5/13 error is never classified as thread-not-found.
+        let partial_body = format!(
+            "[{},{}]",
+            frame("STREAMING", "이미 일부 출력됨"),
+            json!({"data":{"generate":{"phase":"FAILED","conversationId":"","error":{"code":13}}}})
+        );
+        let partial_err = decode_turn_with_meta(partial_body.as_bytes()).unwrap_err();
+        assert!(partial_err.had_text);
+        assert!(!is_thread_not_found_failure(&partial_err));
+    }
+
+    #[tokio::test]
+    async fn images_validation_upload_attachment_failover_and_continuation() {
+        let dir = tempfile::tempdir().unwrap();
+        let img1 = dir.path().join("first.png");
+        let img2 = dir.path().join("second.png");
+        let bad_ext = dir.path().join("note.txt");
+        let missing = dir.path().join("missing.png");
+        std::fs::write(&img1, b"\x89PNG\r\n\x1a\nfirst-bytes").unwrap();
+        std::fs::write(&img2, b"\x89PNG\r\n\x1a\nsecond-bytes").unwrap();
+        std::fs::write(&bad_ext, b"not an image").unwrap();
+
+        // 1) Pre-EGO validation rejects bad extension, missing file, too many files, and symlinks with 0 EGO runs.
+        let fake_invalid = Fake::new("web");
+        let web_invalid = GeminiWeb::with_transport(fake_invalid.transport.clone());
+        let too_many = vec![img1.clone(); super::super::images::MAX_IMAGES + 1];
+        let mut invalid_cases: Vec<(&str, Vec<PathBuf>)> = vec![
+            ("bad ext", vec![bad_ext]),
+            ("missing", vec![missing]),
+            ("too many", too_many),
+        ];
+        let link = teamproxy_platform::create_multicall_link(&img1, dir.path(), "linked.png").unwrap();
+        if link.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
+            invalid_cases.push(("symlink", vec![link]));
+        }
+        for (label, imgs) in invalid_cases {
+            let err = web_invalid
+                .ask_turn_detailed(&TurnRequest {
+                    account: None,
+                    model: None,
+                    prompt: "이미지 확인",
+                    effort: Effort::Auto,
+                    conversation_key: None,
+                    images: &imgs,
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(err.error.kind(), "invalid_request", "{label}");
+        }
+        assert!(
+            fake_invalid.records().is_empty(),
+            "invalid images must never launch EGO"
+        );
+
+        // 2) Two valid PNGs -> 2 upload ops -> both attachments sent in executeSubscription,
+        //    followed by a continued turn in the same conversation (with and without new images).
+        let state_cfg = tempfile::tempdir().unwrap();
+        let fake_ok = Fake::new("web");
+        let web_ok = GeminiWeb::with_transport(fake_ok.transport.clone())
+            .with_relay_config_dir(state_cfg.path().to_path_buf());
+        let ans1 = within(
+            "two images turn 1",
+            web_ok.ask_turn_detailed(&TurnRequest {
+                account: None,
+                model: None,
+                prompt: "두 이미지 설명해 줘",
+                effort: Effort::Auto,
+                conversation_key: Some("conv-img"),
+                images: &[img1.clone(), img2.clone()],
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ans1.thread, ThreadKind::New);
+
+        let records1 = fake_ok.records();
+        let uploads1: Vec<&serde_json::Value> = records1
+            .iter()
+            .filter(|r| r["input"]["op"] == "upload")
+            .collect();
+        assert_eq!(uploads1.len(), 2);
+        assert!(uploads1[0]["input"]["body"]
+            .as_str()
+            .unwrap()
+            .contains("File name: first.png"));
+        assert!(uploads1[1]["input"]["body"]
+            .as_str()
+            .unwrap()
+            .contains("File name: second.png"));
+        let subs1 = subscription_requests(&records1);
+        assert_eq!(subs1.len(), 1);
+        assert_eq!(
+            subs1[0]["query"]["attachments"],
+            json!([
+                {
+                    "name": "first.png",
+                    "blob": {
+                        "fileType": "FILE_TYPE_IMAGE",
+                        "mimeType": "image/png",
+                        "blobId": "/contrib_service/ttl_1d/fake_blob_001"
+                    }
+                },
+                {
+                    "name": "second.png",
+                    "blob": {
+                        "fileType": "FILE_TYPE_IMAGE",
+                        "mimeType": "image/png",
+                        "blobId": "/contrib_service/ttl_1d/fake_blob_001"
+                    }
+                }
+            ])
+        );
+
+        // Turn 2 on same conversation_key without images continues the thread.
+        let ans2 = within(
+            "image thread turn 2 text only",
+            web_ok.ask_turn_detailed(&TurnRequest {
+                account: None,
+                model: None,
+                prompt: "방금 첫 이미지에서 뭐가 보였어?",
+                effort: Effort::Auto,
+                conversation_key: Some("conv-img"),
+                images: &[],
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ans2.thread, ThreadKind::Continued);
+        assert_eq!(ans2.thread_reason, None);
+
+        // Turn 3 on same conversation_key with a new image continues the thread and attaches it.
+        let ans3 = within(
+            "image thread turn 3 new image",
+            web_ok.ask_turn_detailed(&TurnRequest {
+                account: None,
+                model: None,
+                prompt: "이것도 같이 봐 줘",
+                effort: Effort::Auto,
+                conversation_key: Some("conv-img"),
+                images: std::slice::from_ref(&img2),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ans3.thread, ThreadKind::Continued);
+        let subs_all = subscription_requests(&fake_ok.records());
+        assert_eq!(subs_all.len(), 3);
+        assert!(subs_all[1]["query"].get("attachments").is_none());
+        assert_eq!(subs_all[2]["query"]["attachments"].as_array().unwrap().len(), 1);
+        assert_eq!(subs_all[2]["query"]["attachments"][0]["name"], "second.png");
+        assert!(subs_all[2]["identifiers"]["conversationId"].as_str().is_some());
+
+        // 3) Upload failures (500 / malformed blob) stop pre-send with 0 executeSubscription calls.
+        for (scenario, expected_kind) in [
+            ("uploadFail500", "upstream"),
+            ("uploadBadBlob", "unknown_format"),
+        ] {
+            let fake_fail = Fake::new(scenario);
+            let web_fail = GeminiWeb::with_transport(fake_fail.transport.clone());
+            let err = within(
+                scenario,
+                web_fail.ask_turn_detailed(&TurnRequest {
+                    account: None,
+                    model: None,
+                    prompt: "실패 테스트",
+                    effort: Effort::Auto,
+                    conversation_key: None,
+                    images: std::slice::from_ref(&img1),
+                }),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.error.kind(), expected_kind, "{scenario}");
+            assert!(
+                subscription_requests(&fake_fail.records()).is_empty(),
+                "{scenario}: upload failure must never send executeSubscription"
+            );
+        }
+
+        // 4) Pre-send upload 429 on Profile A fails over cleanly to Profile B, re-uploads, and sends.
+        let multi_dir = tempfile::tempdir().unwrap();
+        let reg_path = seed_multi_registry(multi_dir.path());
+        let fake_fo = Fake::new("multiUploadFail429A");
+        let web_fo = GeminiWeb::with_transport(fake_fo.transport.clone())
+            .with_accounts_path(reg_path.clone());
+        let ans_fo = within(
+            "upload 429 failover",
+            web_fo.ask_turn_detailed(&TurnRequest {
+                account: None,
+                model: None,
+                prompt: "페일오버 이미지",
+                effort: Effort::Auto,
+                conversation_key: None,
+                images: std::slice::from_ref(&img1),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ans_fo.account.as_ref().unwrap().profile_id, "Profile B");
+        let fo_records = fake_fo.records();
+        let upload_profiles: Vec<&str> = fo_records
+            .iter()
+            .filter(|r| r["input"]["op"] == "upload")
+            .map(|r| r["input"]["profileId"].as_str().unwrap_or(""))
+            .collect();
+        assert_eq!(upload_profiles, ["Profile A", "Profile B"]);
+        let fo_subs = subscription_requests(&fo_records);
+        assert_eq!(fo_subs.len(), 1);
+        assert_eq!(fo_subs[0]["query"]["attachments"].as_array().unwrap().len(), 1);
+        let reloaded = AccountsRegistry::read(&reg_path).unwrap().unwrap();
+        assert_eq!(reloaded.resolve("Profile A").unwrap().status, AccountHealth::RateLimited);
+
+        // 5) Thread-not-found fresh fallback reuses already-uploaded attachments without re-uploading.
+        let reuse_dir = tempfile::tempdir().unwrap();
+        relay::save_session_thread_with(
+            &relay::relay_state_dir(reuse_dir.path()),
+            None,
+            "conv-img-stale",
+            Some(RelayThreadState {
+                account_profile_id: None,
+                account_email_sha256: None,
+                conversation_id: "c_old".to_string(),
+                parent_request_id: "r_old".to_string(),
+                parent_response_id: "rc_old".to_string(),
+                updated_at_ms: 100,
+            }),
+            100,
+        )
+        .unwrap();
+        let fake_reuse = Fake::new("threadNotFound");
+        let web_reuse = GeminiWeb::with_transport(fake_reuse.transport.clone())
+            .with_relay_config_dir(reuse_dir.path().to_path_buf());
+        let ans_reuse = within(
+            "thread not found reuses upload",
+            web_reuse.ask_turn_detailed(&TurnRequest {
+                account: None,
+                model: None,
+                prompt: "첨부 재사용",
+                effort: Effort::Auto,
+                conversation_key: Some("conv-img-stale"),
+                images: std::slice::from_ref(&img1),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ans_reuse.thread, ThreadKind::New);
+        let reuse_records = fake_reuse.records();
+        let upload_count = reuse_records
+            .iter()
+            .filter(|r| r["input"]["op"] == "upload")
+            .count();
+        assert_eq!(upload_count, 1, "fresh fallback must reuse uploaded attachments");
+        let reuse_subs = subscription_requests(&reuse_records);
+        assert_eq!(reuse_subs.len(), 2);
+        assert_eq!(reuse_subs[1]["query"]["attachments"].as_array().unwrap().len(), 1);
     }
 }

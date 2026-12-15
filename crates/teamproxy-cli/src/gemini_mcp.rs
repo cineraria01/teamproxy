@@ -12,7 +12,7 @@
 //!   tokens, cookies, or registry file paths.
 //! - `relay` / `relay-hook`: Antigravity Gemini web relay plugin management (`install`,
 //!   `uninstall`, `status`), global always-relay default (`default on|off|status`),
-//!   per-conversation toggles (`on`, `off`, `effort`), and the fail-open `PreInvocation` hook entry point.
+//!   per-conversation toggles (`on`, `off`, `effort`, `new`), and the fail-open `PreInvocation` hook entry point.
 //!
 //! Separate from the Codex statusline MCP (`statusline --mcp`). Nothing is approved on the
 //! user's behalf: a web confirmation stops the job as `needs_approval`.
@@ -22,7 +22,8 @@ pub mod jobs;
 pub mod rpc;
 
 pub use backend::{
-    BoxFuture, Gate, ModelsReply, SendCheck, WebBackend, WebFailure, WebReply, GATE_CLOSED,
+    AskRequest, BoxFuture, Gate, ModelsReply, SendCheck, WebBackend, WebFailure, WebReply,
+    GATE_CLOSED,
 };
 pub use jobs::{JobStatus, Limits, StartJob};
 pub use rpc::{
@@ -44,7 +45,7 @@ use teamproxy_core::gemini_mcp::registration::{self, Change, Registration, SERVE
 use teamproxy_core::gemini_mcp::relay;
 use teamproxy_core::gemini_mcp::{
     scan_ego_accounts, AccountPublicView, AccountsRegistry, Effort, GeminiError, GeminiWeb,
-    GeminiWebAccount, RelaySessionState, RunGate, WebModel,
+    GeminiWebAccount, RelaySessionState, RunGate, TurnRequest, WebModel,
 };
 
 // ── The real web ─────────────────────────────────────────────────────────
@@ -103,25 +104,33 @@ impl WebBackend for LiveWeb {
     fn ask(
         &self,
         check: SendCheck,
-        account: Option<String>,
-        model: Option<String>,
-        prompt: String,
-        effort: Option<String>,
+        req: AskRequest,
     ) -> BoxFuture<'_, Result<WebReply, WebFailure>> {
         Box::pin(async move {
-            let effort = match effort.as_deref() {
+            let effort = match req.effort.as_deref() {
                 Some(e) => Effort::parse(e).map_err(|e| failure(&e))?,
                 None => Effort::default(),
             };
             let web = gated_web(check)?;
+            let image_paths: Vec<PathBuf> = req.images.iter().map(PathBuf::from).collect();
+            let turn_req = TurnRequest {
+                account: req.account.as_deref(),
+                model: req.model.as_deref(),
+                prompt: &req.prompt,
+                effort,
+                conversation_key: req.conversation_key.as_deref(),
+                images: &image_paths,
+            };
             let answer = web
-                .ask_with_account_detailed(account.as_deref(), model.as_deref(), &prompt, effort)
+                .ask_turn_detailed(&turn_req)
                 .await
                 .map_err(|te| failure(&te.error).with_context(te.mode, te.account))?;
             Ok(WebReply {
                 mode: answer.mode,
                 account: answer.account,
                 answered_by: answer.answered_by,
+                thread: answer.thread,
+                thread_reason: answer.thread_reason,
                 text: answer.text,
             })
         })
@@ -132,7 +141,7 @@ impl WebBackend for LiveWeb {
 
 const USAGE: &str = "사용법: teamagy gemini-mcp install|status|uninstall|accounts|relay [--json] | teamagy gemini-mcp serve";
 const ACCOUNTS_USAGE: &str = "사용법: teamagy gemini-mcp accounts [scan|list|enable <계정>|disable <계정>|priority <계정> <n>] [--json]";
-const RELAY_USAGE: &str = "사용법: teamagy gemini-mcp relay install|uninstall|status [--json] | teamagy gemini-mcp relay default on|off|status [--account <계정>] [--model <모델>] [--effort <강도>] [--json] | teamagy gemini-mcp relay on <대화키> [--account <계정>] [--model <모델>] [--effort <강도>] [--json] | teamagy gemini-mcp relay off <대화키> [--json] | teamagy gemini-mcp relay effort <대화키> <강도> [--json]";
+const RELAY_USAGE: &str = "사용법: teamagy gemini-mcp relay install|uninstall|status [--json] | teamagy gemini-mcp relay default on|off|status [--account <계정>] [--model <모델>] [--effort <강도>] [--json] | teamagy gemini-mcp relay on <대화키> [--account <계정>] [--model <모델>] [--effort <강도>] [--json] | teamagy gemini-mcp relay off <대화키> [--json] | teamagy gemini-mcp relay effort <대화키> <강도> [--json] | teamagy gemini-mcp relay new <대화키> [--json]";
 const RELAY_DEFAULT_USAGE: &str = "사용법: teamagy gemini-mcp relay default on [--account <계정>] [--model <모델>] [--effort <강도>] [--json] | teamagy gemini-mcp relay default off|status [--json]";
 const RELAY_INSTALL_NOTICE: &str =
     "중계 플러그인이 설치되지 않아 아직 동작하지 않습니다 — `teamagy gemini-mcp relay install`을 실행하세요";
@@ -480,16 +489,16 @@ fn cmd_relay_on(conv_key: &str, args: &[String], as_json: bool) -> i32 {
         Ok(v) => v,
         Err(msg) => return fail(as_json, "usage", &msg),
     };
-    let state = RelaySessionState {
-        enabled: true,
-        account: opts.account,
-        model: opts.model,
-        effort: opts.effort,
-        updated_at_ms: now_ms(),
-    };
     let state_dir = relay::default_relay_state_dir();
-    match relay::write_session_state(&state_dir, conv_key, &state) {
-        Ok(safe_key) => {
+    match relay::set_session_on_with(
+        &state_dir,
+        conv_key,
+        opts.account,
+        opts.model,
+        opts.effort,
+        now_ms(),
+    ) {
+        Ok((safe_key, state)) => {
             if as_json {
                 println!("{}", json!({ "ok": true, "conversation_key": safe_key, "state": state }));
             } else {
@@ -506,22 +515,46 @@ fn cmd_relay_on(conv_key: &str, args: &[String], as_json: bool) -> i32 {
 
 fn cmd_relay_off(conv_key: &str, as_json: bool) -> i32 {
     let state_dir = relay::default_relay_state_dir();
-    let prev = relay::read_session_state(&state_dir, conv_key).ok().flatten();
-    let state = RelaySessionState {
-        enabled: false,
-        account: prev.as_ref().and_then(|s| s.account.clone()),
-        model: prev.as_ref().and_then(|s| s.model.clone()),
-        effort: prev.as_ref().and_then(|s| s.effort.clone()),
-        updated_at_ms: now_ms(),
-    };
-    match relay::write_session_state(&state_dir, conv_key, &state) {
-        Ok(safe_key) => {
+    match relay::set_session_off_with(&state_dir, conv_key, now_ms()) {
+        Ok((safe_key, state)) => {
             if as_json {
                 println!("{}", json!({ "ok": true, "conversation_key": safe_key, "state": state }));
             } else {
                 println!(
                     "대화({safe_key})의 Gemini 웹 중계 모드를 껐습니다 — 다음 턴부터 Antigravity가 직접 답변합니다"
                 );
+            }
+            0
+        }
+        Err(e) => fail(as_json, "error", &e.to_string()),
+    }
+}
+
+fn cmd_relay_new(conv_key: &str, as_json: bool) -> i32 {
+    let config_dir = teamproxy_platform::default_config_dir();
+    match relay::clear_session_thread(&config_dir, conv_key, now_ms()) {
+        Ok((safe_key, cleared, state)) => {
+            if as_json {
+                println!(
+                    "{}",
+                    json!({
+                        "ok": true,
+                        "conversation_key": safe_key,
+                        "cleared": cleared,
+                        "state": state,
+                    })
+                );
+            } else {
+                let opts = format_relay_state_options(&state);
+                if cleared {
+                    println!(
+                        "대화({safe_key})의 Gemini 웹 대화 연결을 초기화했습니다 — 다음 턴부터 새 Gemini 대화로 시작합니다 {opts}"
+                    );
+                } else {
+                    println!(
+                        "대화({safe_key})에 이어 쓸 Gemini 웹 대화가 없습니다 — 다음 턴부터 새 Gemini 대화로 시작합니다 {opts}"
+                    );
+                }
             }
             0
         }
@@ -567,6 +600,7 @@ fn cmd_relay_default_on(args: &[String], as_json: bool) -> i32 {
         account: opts.account,
         model: opts.model,
         effort: opts.effort,
+        thread: None,
         updated_at_ms: now_ms(),
     };
     let config_dir = teamproxy_platform::default_config_dir();
@@ -657,7 +691,7 @@ fn cmd_relay_default(positional: &[String], args: &[String], as_json: bool) -> i
     }
 }
 
-/// `gemini-mcp relay install|uninstall|status|default|on|off|effort [--json]`
+/// `gemini-mcp relay install|uninstall|status|default|on|off|effort|new [--json]`
 fn cmd_relay(args: &[String], as_json: bool) -> i32 {
     let positional = positional_args(args, RELAY_VALUE_FLAGS);
     let Some(action) = positional.get(1).map(String::as_str) else {
@@ -757,6 +791,15 @@ fn cmd_relay(args: &[String], as_json: bool) -> i32 {
             } else {
                 println!("Gemini 웹 중계 플러그인({})", st.plugin_name);
                 println!("상태: {}", st.detail);
+                if st.installed {
+                    println!(
+                        "기본 명령: /{}, /{}, /{}, /{}",
+                        relay::BASE_SKILL_ON,
+                        relay::BASE_SKILL_NEW,
+                        relay::BASE_SKILL_EFFORT,
+                        relay::BASE_SKILL_OFF
+                    );
+                }
                 if !st.model_commands.is_empty() {
                     println!("모델 바로가기: {}", st.model_commands.join(", "));
                 } else if st.installed {
@@ -790,6 +833,12 @@ fn cmd_relay(args: &[String], as_json: bool) -> i32 {
                 return fail(as_json, "usage", RELAY_USAGE);
             }
             cmd_relay_off(positional[2].trim(), as_json)
+        }
+        "new" => {
+            if positional.len() != 3 || positional[2].trim().is_empty() {
+                return fail(as_json, "usage", RELAY_USAGE);
+            }
+            cmd_relay_new(positional[2].trim(), as_json)
         }
         "effort" => {
             let conv_key = positional.get(2).map(String::as_str).unwrap_or("").trim();

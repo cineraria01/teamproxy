@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
-use super::backend::{SendCheck, WebBackend, WebFailure, WebReply};
-use teamproxy_core::gemini_mcp::{AccountMode, AccountRef, TASK_TIMEOUT};
+use super::backend::{AskRequest, SendCheck, WebBackend, WebFailure, WebReply};
+use teamproxy_core::gemini_mcp::{AccountMode, AccountRef, ThreadKind, TASK_TIMEOUT};
 
 /// Bounds of the job map.
 #[derive(Debug, Clone, Copy)]
@@ -71,6 +71,8 @@ pub struct StartJob {
     pub account: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
+    pub conversation_key: Option<String>,
+    pub images: Vec<String>,
 }
 
 struct Job {
@@ -85,6 +87,10 @@ struct Job {
     account: Option<AccountRef>,
     /// The model name the web reported for the answer, kept apart from the request.
     answered_by: Option<String>,
+    /// Whether the turn continued a Gemini web thread (`"continued"`) or started a new one (`"new"`).
+    thread: Option<ThreadKind>,
+    /// Optional Korean explanation when a thread was reset or failed over to another account.
+    thread_reason: Option<String>,
     effort: Option<String>,
     text: String,
     error: Option<WebFailure>,
@@ -186,6 +192,8 @@ impl Jobs {
                 mode: None,
                 account: None,
                 answered_by: None,
+                thread: None,
+                thread_reason: None,
                 effort: job.effort,
                 text: String::new(),
                 error: None,
@@ -210,6 +218,8 @@ impl Jobs {
             j.mode = Some(reply.mode);
             j.account = reply.account;
             j.answered_by = reply.answered_by;
+            j.thread = Some(reply.thread);
+            j.thread_reason = reply.thread_reason;
             j.text = reply.text;
         } else if let Some(err) = &error {
             if j.mode.is_none() {
@@ -244,6 +254,12 @@ impl Jobs {
         }
         if let Some(e) = &j.effort {
             v["effort"] = json!(e);
+        }
+        if let Some(t) = j.thread {
+            v["thread"] = json!(t.as_str());
+        }
+        if let Some(r) = &j.thread_reason {
+            v["thread_reason"] = json!(r);
         }
         if j.status == JobStatus::Completed {
             v["text"] = json!(j.text);
@@ -329,7 +345,17 @@ async fn run_job(jobs: Jobs, backend: Arc<dyn WebBackend>, check: SendCheck, id:
     let timeout = jobs.limits.task_timeout;
     let asked = tokio::time::timeout(
         timeout,
-        backend.ask(check, job.account, job.model, job.prompt, job.effort),
+        backend.ask(
+            check,
+            AskRequest {
+                account: job.account,
+                model: job.model,
+                prompt: job.prompt,
+                effort: job.effort,
+                conversation_key: job.conversation_key,
+                images: job.images,
+            },
+        ),
     )
     .await;
     match asked {

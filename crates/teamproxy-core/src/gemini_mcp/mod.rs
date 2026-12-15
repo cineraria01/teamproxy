@@ -21,6 +21,7 @@ pub mod accounts;
 pub mod ego;
 mod ego_script;
 pub mod error;
+pub mod images;
 pub mod protocol;
 pub mod registration;
 pub mod relay;
@@ -33,13 +34,15 @@ pub use accounts::{
 };
 pub use ego::{EgoProfile, RunGate};
 pub use error::GeminiError;
-pub use protocol::{Effort, WebModel};
+pub use images::{ValidatedImage, MAX_IMAGES, MAX_IMAGE_BYTES};
+pub use protocol::{Effort, ThreadContinuation, UploadedAttachment, WebModel};
 pub use relay::{
-    EffortCommandArgs, ModelShortcut, RelaySessionState, RelayStatus, ShortcutCommandArgs,
+    EffortCommandArgs, ModelShortcut, RelaySessionState, RelayStatus, RelayThreadState,
+    ShortcutCommandArgs,
 };
 pub use web::{
-    connect_check, scan_ego_accounts, GeminiWeb, ModelsResult, ScanResult, TurnAnswer, TurnError,
-    TASK_TIMEOUT,
+    connect_check, scan_ego_accounts, GeminiWeb, ModelsResult, ScanResult, ThreadKind, TurnAnswer,
+    TurnError, TurnRequest, TASK_TIMEOUT,
 };
 
 /// Where the EGO browser is installed from (shown when `ego-browser` is not found).

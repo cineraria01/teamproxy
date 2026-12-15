@@ -1,9 +1,10 @@
 //! Antigravity Gemini Web relay mode: stages and manages the `teamproxy-gemini-relay` plugin
 //! (subagent `gemini-web`, slash skills `/gemini-web`, `/gemini-web-off`, `/gemini-web-effort`,
-//! and dynamically generated `/gemini-web-<model>` shortcuts, plus a `PreInvocation` hook),
-//! stores per-conversation relay state safely under `<config dir>/teamproxy/gemini-relay/`
-//! and the global always-relay default at `<config dir>/teamproxy/gemini-relay-default.json`,
-//! and implements the `PreInvocation` hook payload handler.
+//! `/gemini-web-new`, and dynamically generated `/gemini-web-<model>` shortcuts, plus a
+//! `PreInvocation` hook), stores per-conversation relay state safely under
+//! `<config dir>/teamproxy/gemini-relay/` and the global always-relay default at
+//! `<config dir>/teamproxy/gemini-relay-default.json`, and implements the `PreInvocation` hook
+//! payload handler.
 //!
 //! All plugin files are materialized at runtime by pure Rust code outside the repository. The
 //! plugin intentionally ships **no** `mcp_config.json` and reuses the global `teamproxy-gemini`
@@ -35,6 +36,8 @@ pub const BASE_SKILL_ON: &str = "gemini-web";
 pub const BASE_SKILL_OFF: &str = "gemini-web-off";
 /// Base slash skill: change reasoning effort only (`/gemini-web-effort`).
 pub const BASE_SKILL_EFFORT: &str = "gemini-web-effort";
+/// Base slash skill: reset only the Gemini web conversation thread (`/gemini-web-new`).
+pub const BASE_SKILL_NEW: &str = "gemini-web-new";
 /// Filename of the global always-relay default under `<config_dir>/teamproxy/`.
 pub const RELAY_DEFAULT_FILENAME: &str = "gemini-relay-default.json";
 /// Environment variable that disables the `PreInvocation` relay hook for a single process when
@@ -46,7 +49,7 @@ pub const DEFAULT_AGY_TIMEOUT: Duration = Duration::from_secs(15);
 pub const STATUS_AGY_TIMEOUT: Duration = Duration::from_secs(5);
 
 const MODEL_SKILL_PREFIX: &str = "gemini-web-";
-const RESERVED_MODEL_SLUGS: &[&str] = &["off", "effort"];
+const RESERVED_MODEL_SLUGS: &[&str] = &["off", "effort", "new"];
 const MAX_MODEL_SLUG_LEN: usize = 48;
 const DEFAULT_AGENT_MODEL: &str = "flash_lite";
 const FALLBACK_AGENT_MODEL: &str = "flash";
@@ -119,6 +122,44 @@ pub fn normalize_conversation_key(raw: &str) -> Option<String> {
     Some(format!("k_{}", &hex_digest[..32]))
 }
 
+/// Persisted Gemini web conversation continuation tuple bound to one Antigravity conversation.
+/// Stores only account profile id / email SHA-256 hash and Gemini thread ids — never raw emails
+/// or conversation text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayThreadState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_email_sha256: Option<String>,
+    pub conversation_id: String,
+    pub parent_request_id: String,
+    pub parent_response_id: String,
+    #[serde(default)]
+    pub updated_at_ms: i64,
+}
+
+const MAX_THREAD_ID_CHARS: usize = 200;
+
+impl RelayThreadState {
+    /// Return `true` when all three continuation identifiers are non-empty after trimming,
+    /// at most 200 characters long, and contain no control characters or whitespace.
+    pub fn is_valid(&self) -> bool {
+        [
+            self.conversation_id.as_str(),
+            self.parent_request_id.as_str(),
+            self.parent_response_id.as_str(),
+        ]
+        .into_iter()
+        .all(|raw| {
+            let s = raw.trim();
+            !s.is_empty()
+                && s.chars().count() <= MAX_THREAD_ID_CHARS
+                && !s.chars().any(|c| c.is_control() || c.is_whitespace())
+        })
+    }
+}
+
 /// Per-conversation Gemini Web relay preference persisted at `<state_dir>/<safe_key>.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -130,6 +171,8 @@ pub struct RelaySessionState {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<RelayThreadState>,
     #[serde(default)]
     pub updated_at_ms: i64,
 }
@@ -266,15 +309,179 @@ pub fn set_default_enabled_with(
         account: prev.account,
         model: prev.model,
         effort: prev.effort,
+        thread: None,
         updated_at_ms,
     };
     write_state_file_unlocked(&path, &next)?;
     Ok(next)
 }
 
+fn lock_session_state_file(
+    state_dir: &Path,
+    raw_key: &str,
+) -> Result<(String, PathBuf, crate::config::ConfigLockGuard)> {
+    let Some(safe_key) = normalize_conversation_key(raw_key) else {
+        bail!("대화 키(conversation_key)가 비어 있어 중계 상태를 저장할 수 없습니다.");
+    };
+    let path = session_state_path(state_dir, &safe_key);
+    refuse_symlinks(&path)?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow!("중계 상태 폴더를 찾을 수 없습니다"))?;
+    teamproxy_platform::create_private_dir_all(parent)
+        .map_err(|_| anyhow!("중계 상태 폴더를 만들지 못했습니다"))?;
+    let lock = crate::config::acquire_config_lock(&path, LOCK_TIMEOUT)
+        .map_err(|_| anyhow!("중계 상태 파일 잠금을 열지 못해 저장하지 않았습니다"))?;
+    Ok((safe_key, path, lock))
+}
+
+fn read_default_seed_without_thread(default_path: Option<&Path>) -> RelaySessionState {
+    let mut base = default_path
+        .and_then(|p| read_state_file(p).ok().flatten())
+        .unwrap_or_default();
+    base.thread = None;
+    base
+}
+
+/// Atomically enable relay mode for one conversation with the supplied `account`, `model`, and
+/// `effort` under the shared file lock, preserving any existing Gemini web thread tuple.
+///
+/// Refuses blank keys, symlinks, and malformed existing JSON without overwriting.
+pub fn set_session_on_with(
+    state_dir: &Path,
+    raw_key: &str,
+    account: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
+    updated_at_ms: i64,
+) -> Result<(String, RelaySessionState)> {
+    let (safe_key, path, _lock) = lock_session_state_file(state_dir, raw_key)?;
+    let prev = read_state_file(&path)?;
+    let next = RelaySessionState {
+        enabled: true,
+        account,
+        model,
+        effort,
+        thread: prev.and_then(|p| p.thread),
+        updated_at_ms,
+    };
+    write_state_file_unlocked(&path, &next)?;
+    Ok((safe_key, next))
+}
+
+/// Atomically disable relay mode for one conversation under the shared file lock, preserving its
+/// existing `account`, `model`, `effort`, and Gemini web thread tuple.
+///
+/// Refuses blank keys, symlinks, and malformed existing JSON without overwriting.
+pub fn set_session_off_with(
+    state_dir: &Path,
+    raw_key: &str,
+    updated_at_ms: i64,
+) -> Result<(String, RelaySessionState)> {
+    let (safe_key, path, _lock) = lock_session_state_file(state_dir, raw_key)?;
+    let prev = read_state_file(&path)?.unwrap_or_default();
+    let next = RelaySessionState {
+        enabled: false,
+        account: prev.account,
+        model: prev.model,
+        effort: prev.effort,
+        thread: prev.thread,
+        updated_at_ms,
+    };
+    write_state_file_unlocked(&path, &next)?;
+    Ok((safe_key, next))
+}
+
+/// Atomically update only the persisted Gemini web thread tuple for one conversation under the
+/// shared file lock, preserving its existing `enabled`, `account`, `model`, and `effort` (or
+/// seeding them from `default_path` when no session file exists yet).
+///
+/// Refuses blank keys, symlinks, and malformed existing JSON without overwriting.
+pub fn save_session_thread_with(
+    state_dir: &Path,
+    default_path: Option<&Path>,
+    raw_key: &str,
+    thread: Option<RelayThreadState>,
+    updated_at_ms: i64,
+) -> Result<(String, RelaySessionState)> {
+    let (safe_key, path, _lock) = lock_session_state_file(state_dir, raw_key)?;
+    let existing = read_state_file(&path)?;
+    let base = match existing {
+        Some(prev) => prev,
+        None => read_default_seed_without_thread(default_path),
+    };
+    let next = RelaySessionState {
+        enabled: base.enabled,
+        account: base.account,
+        model: base.model,
+        effort: base.effort,
+        thread,
+        updated_at_ms,
+    };
+    write_state_file_unlocked(&path, &next)?;
+    Ok((safe_key, next))
+}
+
+/// Clear only the persisted Gemini web thread tuple for one conversation while keeping `enabled`,
+/// `account`, `model`, and `effort` intact.
+///
+/// Returns `(safe_key, cleared, state)`. When no per-conversation state file exists yet, does
+/// **not** create one (so the global always-relay default keeps taking effect) and returns
+/// `(safe_key, false, default_or_off)`. Refuses blank keys, symlinks, and malformed JSON.
+pub fn clear_session_thread_with(
+    state_dir: &Path,
+    default_path: Option<&Path>,
+    raw_key: &str,
+    updated_at_ms: i64,
+) -> Result<(String, bool, RelaySessionState)> {
+    let Some(safe_key) = normalize_conversation_key(raw_key) else {
+        bail!("대화 키(conversation_key)가 비어 있어 중계 상태를 저장할 수 없습니다.");
+    };
+    let path = session_state_path(state_dir, &safe_key);
+    if read_state_file(&path)?.is_none() {
+        return Ok((safe_key, false, read_default_seed_without_thread(default_path)));
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow!("중계 상태 폴더를 찾을 수 없습니다"))?;
+    teamproxy_platform::create_private_dir_all(parent)
+        .map_err(|_| anyhow!("중계 상태 폴더를 만들지 못했습니다"))?;
+    let _lock = crate::config::acquire_config_lock(&path, LOCK_TIMEOUT)
+        .map_err(|_| anyhow!("중계 상태 파일 잠금을 열지 못해 저장하지 않았습니다"))?;
+    let Some(prev) = read_state_file(&path)? else {
+        return Ok((safe_key, false, read_default_seed_without_thread(default_path)));
+    };
+    let had_thread = prev.thread.is_some();
+    let next = RelaySessionState {
+        enabled: prev.enabled,
+        account: prev.account,
+        model: prev.model,
+        effort: prev.effort,
+        thread: None,
+        updated_at_ms,
+    };
+    write_state_file_unlocked(&path, &next)?;
+    Ok((safe_key, had_thread, next))
+}
+
+/// Clear only the persisted Gemini web thread tuple for one conversation under `config_dir`.
+pub fn clear_session_thread(
+    config_dir: &Path,
+    raw_key: &str,
+    updated_at_ms: i64,
+) -> Result<(String, bool, RelaySessionState)> {
+    clear_session_thread_with(
+        &relay_state_dir(config_dir),
+        Some(&relay_default_path(config_dir)),
+        raw_key,
+        updated_at_ms,
+    )
+}
+
 /// Update only the reasoning `effort` of one conversation, preserving its existing `enabled`,
-/// `account`, and `model` (or seeding them from `default_path` when the conversation has no state
-/// file yet — never silently enabling a conversation whose state or global default is OFF).
+/// `account`, `model`, and Gemini web thread tuple (or seeding `enabled`, `account`, and `model`
+/// from `default_path` when the conversation has no state file yet — never silently enabling a
+/// conversation whose state or global default is OFF).
 ///
 /// Rejects empty or unrecognized effort values, empty conversation keys, symlinks, and malformed
 /// state files.
@@ -289,30 +496,18 @@ pub fn update_session_effort_with(
         .map_err(|e| anyhow!("{e}"))?
         .as_str()
         .to_string();
-    let Some(safe_key) = normalize_conversation_key(raw_key) else {
-        bail!("대화 키(conversation_key)가 비어 있어 중계 상태를 저장할 수 없습니다.");
-    };
-    let path = session_state_path(state_dir, &safe_key);
-    refuse_symlinks(&path)?;
-    let parent = path
-        .parent()
-        .ok_or_else(|| anyhow!("중계 상태 폴더를 찾을 수 없습니다"))?;
-    teamproxy_platform::create_private_dir_all(parent)
-        .map_err(|_| anyhow!("중계 상태 폴더를 만들지 못했습니다"))?;
-    let _lock = crate::config::acquire_config_lock(&path, LOCK_TIMEOUT)
-        .map_err(|_| anyhow!("중계 상태 파일 잠금을 열지 못해 저장하지 않았습니다"))?;
+    let (safe_key, path, _lock) = lock_session_state_file(state_dir, raw_key)?;
     let existing = read_state_file(&path)?;
     let base = match existing {
         Some(prev) => prev,
-        None => default_path
-            .and_then(|p| read_state_file(p).ok().flatten())
-            .unwrap_or_default(),
+        None => read_default_seed_without_thread(default_path),
     };
     let next = RelaySessionState {
         enabled: base.enabled,
         account: base.account,
         model: base.model,
         effort: Some(canonical),
+        thread: base.thread,
         updated_at_ms,
     };
     write_state_file_unlocked(&path, &next)?;
@@ -630,7 +825,7 @@ fn short_id_suffix(id: &str) -> String {
 /// 2. If no usable English name is available, fall back to its tier slug ([`mode_category_slug`],
 ///    e.g. `MODE_CATEGORY_FAST` -> `fast`, `PRO` -> `pro`, `ULTRA` -> `ultra`, `FLASH_LITE` -> `auto`),
 ///    or a short id fallback when no tier is present.
-/// 3. Avoid reserved base command names (`off`, `effort`).
+/// 3. Avoid reserved base command names (`off`, `effort`, `new`).
 /// 4. When two or more models share the same base slug, append each model's tier slug to
 ///    disambiguate; if a collision still remains, append a short id suffix (and numeric counter if
 ///    needed) so every model gets a unique skill folder.
@@ -851,7 +1046,7 @@ fn render_plugin_manifest() -> Result<String> {
         "name": PLUGIN_NAME,
         "displayName": "TeamProxy Gemini Web Relay",
         "version": env!("CARGO_PKG_VERSION"),
-        "description": "Switch an Antigravity chat to Gemini Web via the global teamproxy-gemini MCP server (/gemini-web, /gemini-web-off, /gemini-web-effort, and model shortcuts).",
+        "description": "Switch an Antigravity chat to Gemini Web via the global teamproxy-gemini MCP server (/gemini-web, /gemini-web-off, /gemini-web-effort, /gemini-web-new, and model shortcuts).",
         "author": { "name": "TeamProxy" },
         "suggestedPrompts": ["/gemini-web", "/gemini-web-off", "/gemini-web-effort"],
     });
@@ -889,6 +1084,7 @@ Antigravity 대화에서 전역 `teamproxy-gemini` MCP 서버를 통해 Gemini �
 - `/gemini-web` — 현재 대화의 Gemini 웹 중계 모드를 켭니다. 인자를 생략하면 등록된 계정과 모델을 선택해 저장하며, 뒤에 질문을 붙이면 즉시 `gemini-web` 서브에이전트로 전달합니다.
 - `/gemini-web-off` — 현재 대화의 Gemini 웹 중계 모드를 끄고 Antigravity가 직접 답변하도록 되돌립니다.
 - `/gemini-web-effort <값>` — 현재 대화의 계정·모델은 유지한 채 추론 강도(`auto|low|medium|high|deep`)만 바꿉니다. 대화 상태가 없으면 항상 중계 기본값을 바탕으로 만듭니다.
+- `/gemini-web-new [질문]` — 현재 대화의 중계 설정(켜짐/꺼짐·계정·모델·추론 강도)은 유지한 채 연결된 Gemini 웹 대화만 새로 시작합니다. 뒤에 질문을 붙이면 새 Gemini 대화로 바로 전송합니다.
 "#,
     );
     if !shortcuts.is_empty() {
@@ -910,6 +1106,8 @@ Antigravity 대화에서 전역 `teamproxy-gemini` MCP 서버를 통해 Gemini �
 
 - 이 플러그인은 별도의 `mcp_config.json`을 생성하지 않고 전역 `teamproxy-gemini` MCP 서버를 그대로 사용합니다.
 - 대화별 상태는 TeamProxy 설정 폴더(`teamproxy/gemini-relay/`)에, 항상 중계 전역 기본값은 `teamproxy/gemini-relay-default.json`에 저장됩니다.
+- 같은 Antigravity 대화에서는 `conversation_key`에 연결된 Gemini 웹 대화를 자동으로 이어서 진행하며(모델·추론 강도를 바꿔도 유지), 새 Gemini 대화로 시작하려면 `/gemini-web-new`를 사용합니다.
+- 사용자가 첨부한 로컬 이미지 경로는 `gemini-web` 서브에이전트가 `images` 인자로 Gemini 웹에 함께 전달합니다.
 "#,
     );
     out
@@ -936,10 +1134,13 @@ inheritMcp: true
 
 1. **도구 제한**: 오직 전역 `teamproxy-gemini` MCP 도구 5개(`gemini_status`, `gemini_models`, `gemini_task_start`, `gemini_task_status`, `gemini_task_cancel`)만 사용한다.
 2. **직접 답변 금지**: 질문에 스스로 대신 답하거나 내용을 임의로 축약하지 않는다.
-3. **작업 전송**: `gemini_task_start(prompt=..., account=..., model=..., effort=..., wait_seconds=25)`로 요청을 보낸다(`auto`이거나 비어 있는 옵션은 생략한다).
+3. **작업 전송**: `gemini_task_start(prompt=..., conversation_key=..., images=..., account=..., model=..., effort=..., wait_seconds=25)`로 요청을 보낸다.
+   - `conversation_key`가 주어지면 반드시 넘겨 같은 Gemini 웹 대화를 이어 간다.
+   - 사용자가 붙인 로컬 이미지 경로가 있으면 `images` 배열로 넘긴다.
+   - `auto`이거나 비어 있는 옵션은 생략한다.
 4. **완료 대기**: 응답의 `status == "running"`이면 이 서브에이전트 안에서 작업이 끝날 때까지 `gemini_task_status(task_id=..., wait_seconds=25)`로 확인한다.
 5. **승인 대기 처리**: `status == "needs_approval"`이면 절대 대신 승인하거나 재전송하지 말고, 사용자에게 Gemini 웹에서 직접 확인하도록 안내한다.
-6. **원본 결과 반환**: 완료되면 Gemini 웹의 답변(`text`)과 `mode`, `answered_by`, 가린 계정 표시(있다면 그대로)를 빠짐없이 그대로 반환한다.
+6. **원본 결과 반환**: 완료되면 Gemini 웹의 답변(`text`)과 `mode`, `answered_by`, 가린 계정 표시(있다면 그대로), 그리고 `thread`(`continued`/`new`)와 `thread_reason`(앞 대화를 이어 가지 못하고 새 대화로 시작한 까닭이 있으면 반드시 그대로 안내)을 빠짐없이 반환한다.
 "#
     )
 }
@@ -966,8 +1167,8 @@ description: >-
    - `ask_question`으로 사용할 계정(자동 선택 또는 특정 계정)과 모델(웹 기본 또는 모델 ID)을 사용자에게 선택받는다.
 3. 선택한 설정을 아래 명령으로 저장해 이 대화의 중계 모드를 켠다(`auto` 옵션은 플래그 생략):
    `"{exe_cmd}" agy gemini-mcp relay on <conversation_key> [--account <계정>] [--model <모델>] [--effort <강도>]`
-4. 사용자가 `/gemini-web` 뒤에 바로 질문·작업을 함께 적었으면 `invoke_subagent(TypeName="{RELAY_AGENT_NAME}", ...)`로 즉시 넘겨 Gemini 웹의 답변을 그대로 보여 준다.
-5. 질문 없이 켜기만 요청했으면 이 대화의 중계 모드가 켜졌음을 설정과 함께 한 줄로 알린다(끌 때는 `/gemini-web-off`).
+4. 사용자가 `/gemini-web` 뒤에 바로 질문·작업을 함께 적었으면 `conversation_key`와 사용자 첨부 이미지 경로(있다면 `<ADDITIONAL_METADATA>`의 `The user has uploaded ...` 아래 절대 경로 또는 메시지에 적힌 로컬 이미지 경로)를 함께 넘겨 `invoke_subagent(TypeName="{RELAY_AGENT_NAME}", ...)`로 즉시 전달하고 Gemini 웹의 답변을 그대로 보여 준다.
+5. 질문 없이 켜기만 요청했으면 이 대화의 중계 모드가 켜졌음을 설정과 함께 한 줄로 알린다(새 Gemini 대화는 `/{BASE_SKILL_NEW}`, 끌 때는 `/{BASE_SKILL_OFF}`).
 "#
     )
 }
@@ -1006,7 +1207,7 @@ description: >-
 
 # /{BASE_SKILL_EFFORT}
 
-현재 Antigravity 대화의 Gemini 웹 중계 추론 강도만 변경한다(지금 대화의 중계 켜짐/꺼짐·계정·모델은 그대로 유지하며, 대화 상태가 없으면 「항상 중계」 기본값을 바탕으로 이 대화 상태를 만든다).
+현재 Antigravity 대화의 Gemini 웹 중계 추론 강도만 변경한다(지금 대화의 중계 켜짐/꺼짐·계정·모델과 이어 쓰던 같은 Gemini 웹 대화는 그대로 유지하며, 대화 상태가 없으면 「항상 중계」 기본값을 바탕으로 이 대화 상태를 만든다. 새 Gemini 대화로 시작하려면 `/{BASE_SKILL_NEW}`).
 
 ## 지원 강도
 
@@ -1022,8 +1223,33 @@ description: >-
 2. 문맥에 `parsed_effort`가 있으면 그 값을 강도로 사용하고, 없으면 `/{BASE_SKILL_EFFORT}` 뒤의 첫 토큰(또는 `deep think` 두 단어)을 추론 강도로 읽는다. 강도 뒤에 질문이 있으면 분리하고, 강도가 비어 있으면 위 지원 강도 목록을 안내하고 멈춘다.
 3. 아래 명령으로 추론 강도를 저장한다(지원하지 않는 강도 값이면 명령이 오류로 거절하므로 그 오류를 그대로 안내하고 중단):
    `"{exe_cmd}" agy gemini-mcp relay effort <conversation_key> "<강도>"`
-4. 저장 결과의 `enabled`가 `true`이고 강도 뒤에 바로 질문·작업을 함께 적었으면 저장된 계정·모델과 새 강도로 `invoke_subagent(TypeName="{RELAY_AGENT_NAME}", ...)`에 즉시 넘겨 Gemini 웹의 답변을 그대로 보여 준다.
+4. 저장 결과의 `enabled`가 `true`이고 강도 뒤에 바로 질문·작업을 함께 적었으면 저장된 계정·모델·새 강도와 `conversation_key`, 사용자 첨부 이미지 경로(있다면)를 함께 넘겨 `invoke_subagent(TypeName="{RELAY_AGENT_NAME}", ...)`로 즉시 전달하고 Gemini 웹의 답변을 그대로 보여 준다.
 5. `enabled`가 `false`이면 추론 강도만 저장되었고 중계는 꺼져 있음(`/gemini-web`으로 켜기)을 알린다. 질문 없이 강도만 바꿨으면 변경된 추론 강도와 유지된 모델·계정을 한 줄로 알린다.
+"#
+    )
+}
+
+fn render_skill_new_md(exe_cmd: &str) -> String {
+    format!(
+        r#"---
+name: {BASE_SKILL_NEW}
+description: >-
+  현재 대화의 Gemini 웹 대화 연결만 새로 시작합니다(중계·모델·강도·계정 유지).
+  뒤에 질문을 함께 적으면 새 Gemini 대화로 바로 전송합니다.
+---
+
+# /{BASE_SKILL_NEW}
+
+현재 Antigravity 대화의 Gemini 웹 대화 연결만 초기화해 새 Gemini 대화로 시작한다.
+이 대화의 중계 켜짐/꺼짐·계정·모델·추론 강도 설정은 그대로 유지한다.
+
+## 절차
+
+1. `[TeamProxy Gemini 중계 문맥]`의 `conversation_key` 또는 `<user_information>`의 `Conversation ID`를 읽는다.
+2. 아래 명령을 실행해 이 대화에 저장된 Gemini 대화 짝만 지운다(중계·계정·모델·강도 유지):
+   `"{exe_cmd}" agy gemini-mcp relay new <conversation_key>`
+3. `/{BASE_SKILL_NEW}` 뒤에 질문이 함께 적혀 있으면(첨부 이미지가 있으면 `<ADDITIONAL_METADATA>`의 `The user has uploaded ...` 아래 절대 경로 목록 또는 메시지에 적힌 로컬 이미지 경로도 함께) 저장된 계정·모델·강도와 `conversation_key`를 넘겨 `invoke_subagent(TypeName="{RELAY_AGENT_NAME}", ...)`로 새 Gemini 대화를 바로 전송하고 답변을 그대로 보여 준다.
+4. 질문이 없으면 새 Gemini 대화로 초기화되었으며 다음 턴부터 새 대화로 시작됨을 한 줄로 안내한다.
 "#
     )
 }
@@ -1046,6 +1272,7 @@ description: >-
 # {command}
 
 현재 Antigravity 대화의 Gemini 웹 중계를 **{label}** 모델(ID: `{model_id}`)로 켠다.
+모델을 바꿔도 같은 Gemini 웹 대화를 이어 가며, 새 Gemini 대화로 시작하려면 `/{BASE_SKILL_NEW}`를 사용한다.
 
 ## 인자 형식
 
@@ -1059,8 +1286,8 @@ description: >-
 2. 문맥에 `parsed_effort`가 있으면 그 값을 `--effort <값>`으로 사용한다. 없으면 명령 뒤 첫 토큰(또는 `deep think` 두 단어)이 위 지원 강도·별칭일 때 `--effort <강도>`로 읽고, 나머지 글자를 질문으로 본다(명시적 `--effort <값>`에 잘못된 값이 들어오면 오류를 안내하고 멈춘다; 첫 토큰이 강도가 아니면 전체를 질문으로 본다).
 3. 아래 명령으로 이 대화의 중계 설정을 저장한다(모델은 반드시 ID `{model_id}`로 저장, 문맥의 `account`가 `auto`가 아니면 `--account <계정>` 유지, 강도를 지정하지 않았으면 `--effort` 생략):
    `"{exe_cmd}" agy gemini-mcp relay on <conversation_key> --model "{model_id}" [--account <계정>] [--effort <강도>]`
-4. 질문이 함께 있으면 `invoke_subagent(TypeName="{RELAY_AGENT_NAME}", ...)`로 즉시 넘겨 Gemini 웹의 답변을 그대로 보여 준다.
-5. 질문 없이 켜기만 했으면 **{label}** 모델로 중계가 켜졌음을 추론 강도와 함께 한 줄로 알린다(강도만 바꾸려면 `/{BASE_SKILL_EFFORT} <값>`, 끄려면 `/{BASE_SKILL_OFF}`).
+4. 질문이 함께 있으면 `conversation_key`와 사용자 첨부 이미지 경로(있다면)를 함께 넘겨 `invoke_subagent(TypeName="{RELAY_AGENT_NAME}", ...)`로 즉시 전달하고 Gemini 웹의 답변을 그대로 보여 준다.
+5. 질문 없이 켜기만 했으면 **{label}** 모델로 중계가 켜졌음을 추론 강도와 함께 한 줄로 알린다(강도만 바꾸려면 `/{BASE_SKILL_EFFORT} <값>`, 새 Gemini 대화는 `/{BASE_SKILL_NEW}`, 끄려면 `/{BASE_SKILL_OFF}`).
 "#,
         skill_name = sc.skill_name,
         command = sc.command,
@@ -1119,6 +1346,7 @@ fn materialize_plugin_with_models_and_agent(
     let skill_on_md = render_skill_on_md(&exe_cmd);
     let skill_off_md = render_skill_off_md(&exe_cmd);
     let skill_effort_md = render_skill_effort_md(&exe_cmd);
+    let skill_new_md = render_skill_new_md(&exe_cmd);
 
     write_plugin_file(&plugin_dir.join("plugin.json"), &manifest)?;
     write_plugin_file(&plugin_dir.join("hooks.json"), &hooks)?;
@@ -1141,11 +1369,16 @@ fn materialize_plugin_with_models_and_agent(
         &skills_dir.join(BASE_SKILL_EFFORT).join("SKILL.md"),
         &skill_effort_md,
     )?;
+    write_plugin_file(
+        &skills_dir.join(BASE_SKILL_NEW).join("SKILL.md"),
+        &skill_new_md,
+    )?;
 
     let mut expected_dirs: HashSet<String> = [
         BASE_SKILL_ON.to_string(),
         BASE_SKILL_OFF.to_string(),
         BASE_SKILL_EFFORT.to_string(),
+        BASE_SKILL_NEW.to_string(),
     ]
     .into_iter()
     .collect();
@@ -1385,7 +1618,10 @@ fn is_not_installed_output(out: &AgyCmdOutput) -> bool {
 
 fn is_model_skill_name(name: &str) -> bool {
     name.starts_with(MODEL_SKILL_PREFIX)
-        && !matches!(name, BASE_SKILL_ON | BASE_SKILL_OFF | BASE_SKILL_EFFORT)
+        && !matches!(
+            name,
+            BASE_SKILL_ON | BASE_SKILL_OFF | BASE_SKILL_EFFORT | BASE_SKILL_NEW
+        )
         && name.len() > MODEL_SKILL_PREFIX.len()
 }
 
@@ -1840,6 +2076,7 @@ pub fn status() -> RelayStatus {
 
 enum SlashCmdKind<'a> {
     OnOrOff,
+    New,
     Effort(&'a str),
     ModelShortcut(&'a str),
 }
@@ -1863,6 +2100,7 @@ fn classify_gemini_web_slash_cmd(input: &str) -> Option<SlashCmdKind<'_>> {
     }
     Some(match suffix {
         "off" => SlashCmdKind::OnOrOff,
+        "new" => SlashCmdKind::New,
         "effort" => SlashCmdKind::Effort(tail),
         _ => SlashCmdKind::ModelShortcut(tail),
     })
@@ -1876,7 +2114,7 @@ fn format_slash_context(
 ) -> String {
     let base = format_relay_context(safe_key, state, from_default);
     let extra = match kind {
-        SlashCmdKind::OnOrOff => None,
+        SlashCmdKind::OnOrOff | SlashCmdKind::New => None,
         SlashCmdKind::Effort(tail) => match parse_effort_command_args(tail) {
             Ok(parsed) => Some(format!("parsed_effort={}", parsed.effort.as_str())),
             Err(err) => Some(format!("effort_error={}", sanitize_single_line(&err.to_string()))),
@@ -1960,9 +2198,11 @@ fn format_relay_instruction(
     format!(
         "[TeamProxy Gemini 중계 켜짐 | conversation_key={safe_key} | account={account} | model={model} | effort={effort}{source_tag}]\n\
 이 대화는 Gemini 웹 중계 모드가 켜져 있습니다. Antigravity가 직접 답변하지 말고, 이번 사용자 요청을 `{RELAY_AGENT_NAME}` 서브에이전트(`invoke_subagent`, `TypeName=\"{RELAY_AGENT_NAME}\"`)에 맡겨 전역 `teamproxy-gemini` MCP로 처리한 뒤 Gemini 웹의 답변을 그대로 보여 주세요.\n\
+- `{RELAY_AGENT_NAME}` 서브에이전트를 호출할 때 반드시 `conversation_key={safe_key}`를 넘겨 같은 Gemini 웹 대화를 이어 가세요.\n\
+- 사용자가 이미지를 첨부했으면(`<ADDITIONAL_METADATA>`의 `The user has uploaded N image(s):` 아래 절대 경로 목록 또는 메시지에 적힌 로컬 이미지 경로) 그 파일 경로들을 함께 넘겨 `images` 인자로 전달하게 하세요.\n\
 - 메인 에이전트에서 직접 폴링하지 말고 `{RELAY_AGENT_NAME}` 서브에이전트가 끝날 때까지 기다립니다.\n\
 - `needs_approval` 응답이 오면 절대 대신 승인하거나 재전송하지 말고 사용자에게 Gemini 웹에서 직접 확인하도록 안내하세요.\n\
-- 중계 모드를 끄려면 사용자가 `/gemini-web-off`를 입력하면 됩니다."
+- 같은 대화에서 Gemini 웹 대화만 새로 시작하려면 `/{BASE_SKILL_NEW}`, 중계 모드를 끄려면 `/{BASE_SKILL_OFF}`를 입력하면 됩니다."
     )
 }
 
@@ -2272,6 +2512,7 @@ mod tests {
             account: Some("work".to_string()),
             model: Some("gemini-3-pro".to_string()),
             effort: Some("high".to_string()),
+            thread: None,
             updated_at_ms: 1_700_000_000_000,
         };
         let key = write_session_state(&state_dir, "Conv_ABC-1", &state).unwrap();
@@ -2349,6 +2590,7 @@ mod tests {
             pdir.join("skills").join("gemini-web").join("SKILL.md"),
             pdir.join("skills").join("gemini-web-off").join("SKILL.md"),
             pdir.join("skills").join("gemini-web-effort").join("SKILL.md"),
+            pdir.join("skills").join("gemini-web-new").join("SKILL.md"),
         ];
         for file in &expected_files {
             assert!(file.is_file(), "missing {}", file.display());
@@ -2370,6 +2612,14 @@ mod tests {
         assert_eq!(
             manifest["suggestedPrompts"],
             json!(["/gemini-web", "/gemini-web-off", "/gemini-web-effort"])
+        );
+        assert!(
+            manifest["description"]
+                .as_str()
+                .unwrap()
+                .contains("/gemini-web-new"),
+            "{}",
+            manifest["description"]
         );
 
         let hooks: Value =
@@ -2395,6 +2645,9 @@ mod tests {
         assert!(agent.contains("gemini_task_start"));
         assert!(agent.contains("gemini_task_status"));
         assert!(agent.contains("needs_approval"));
+        assert!(agent.contains("conversation_key"));
+        assert!(agent.contains("images"));
+        assert!(agent.contains("thread_reason"));
 
         let skill_on =
             std::fs::read_to_string(pdir.join("skills").join("gemini-web").join("SKILL.md"))
@@ -2422,6 +2675,14 @@ mod tests {
         assert!(skill_effort.starts_with("---\n"));
         assert!(skill_effort.contains("name: gemini-web-effort\n"));
         assert!(skill_effort.contains("agy gemini-mcp relay effort"));
+
+        let skill_new = std::fs::read_to_string(
+            pdir.join("skills").join("gemini-web-new").join("SKILL.md"),
+        )
+        .unwrap();
+        assert!(skill_new.starts_with("---\n"));
+        assert!(skill_new.contains("name: gemini-web-new\n"));
+        assert!(skill_new.contains("agy gemini-mcp relay new"));
     }
 
     #[test]
@@ -2450,6 +2711,7 @@ mod tests {
             "skills/gemini-web/SKILL.md",
             "skills/gemini-web-off/SKILL.md",
             "skills/gemini-web-effort/SKILL.md",
+            "skills/gemini-web-new/SKILL.md",
             "skills/gemini-web-auto/SKILL.md",
             "skills/gemini-web-carbon/SKILL.md",
         ] {
@@ -2690,6 +2952,7 @@ mod tests {
                 account: Some("main".to_string()),
                 model: Some("gemini-3-pro".to_string()),
                 effort: Some("high".to_string()),
+                thread: None,
                 updated_at_ms: 100,
             },
         )
@@ -2915,6 +3178,7 @@ mod tests {
             account: Some("Profile A".to_string()),
             model: Some("gemini-3-pro".to_string()),
             effort: Some("high".to_string()),
+            thread: None,
             updated_at_ms: 1_700_000_000_123,
         };
         write_default_state(cfg, &def_state).unwrap();
@@ -3047,6 +3311,7 @@ mod tests {
             account: Some("sess-acc".to_string()),
             model: Some("sess-model".to_string()),
             effort: Some("high".to_string()),
+            thread: None,
             updated_at_ms: 200,
         };
         let default_on = RelaySessionState {
@@ -3054,6 +3319,7 @@ mod tests {
             account: Some("def-acc".to_string()),
             model: Some("def-model".to_string()),
             effort: Some("deep".to_string()),
+            thread: None,
             updated_at_ms: 100,
         };
 
@@ -3220,6 +3486,7 @@ mod tests {
                 account: Some("def-acc".to_string()),
                 model: Some("def-model".to_string()),
                 effort: Some("high".to_string()),
+                thread: None,
                 updated_at_ms: 100,
             },
         )
@@ -3232,6 +3499,7 @@ mod tests {
                 account: Some("sess-acc".to_string()),
                 model: Some("sess-model".to_string()),
                 effort: Some("deep".to_string()),
+                thread: None,
                 updated_at_ms: 200,
             },
         )
@@ -3557,6 +3825,7 @@ mod tests {
                 account: Some("Profile A".to_string()),
                 model: Some("95a4c0abcba24364".to_string()),
                 effort: Some("low".to_string()),
+                thread: None,
                 updated_at_ms: 100,
             },
         )
@@ -3578,6 +3847,7 @@ mod tests {
                 account: Some("Profile A".to_string()),
                 model: Some("95a4c0abcba24364".to_string()),
                 effort: Some("low".to_string()),
+                thread: None,
                 updated_at_ms: 110,
             },
         )
@@ -3614,6 +3884,7 @@ mod tests {
                 account: Some("Profile B".to_string()),
                 model: Some("797f3d0293f288ad".to_string()),
                 effort: Some("low".to_string()),
+                thread: None,
                 updated_at_ms: 140,
             },
         )
@@ -3632,6 +3903,7 @@ mod tests {
                 account: Some("Profile B".to_string()),
                 model: Some("797f3d0293f288ad".to_string()),
                 effort: Some("medium".to_string()),
+                thread: None,
                 updated_at_ms: 150,
             },
         )
@@ -3670,6 +3942,7 @@ mod tests {
                 account: Some("Profile A".to_string()),
                 model: Some("id-carbon".to_string()),
                 effort: Some("deep".to_string()),
+                thread: None,
                 updated_at_ms: 150,
             },
         )
@@ -3718,13 +3991,14 @@ mod tests {
         assert!(!pdir.exists(), "not-installed refresh must not stage files");
         assert!(outside_file.is_file());
 
-        // Install with no accounts yet -> base 3 skills only, empty model_commands.
+        // Install with no accounts yet -> base 4 skills only, empty model_commands.
         let st_empty = install_with(cfg, &exe, &runner).unwrap();
         assert!(st_empty.installed && st_empty.enabled);
         assert!(st_empty.model_commands.is_empty());
         assert!(pdir.join("skills").join("gemini-web").join("SKILL.md").is_file());
         assert!(pdir.join("skills").join("gemini-web-off").join("SKILL.md").is_file());
         assert!(pdir.join("skills").join("gemini-web-effort").join("SKILL.md").is_file());
+        assert!(pdir.join("skills").join("gemini-web-new").join("SKILL.md").is_file());
 
         // Refresh after first scan -> model skills generated and visible in status.
         let st_v1 = refresh_if_installed_with(cfg, &exe, &runner, &models_v1)
@@ -3775,6 +4049,7 @@ mod tests {
         assert!(!pdir.join("skills").join("gemini-web-legacy").exists());
         assert!(pdir.join("skills").join("gemini-web-neon").join("SKILL.md").is_file());
         assert!(pdir.join("skills").join("gemini-web-effort").join("SKILL.md").is_file());
+        assert!(pdir.join("skills").join("gemini-web-new").join("SKILL.md").is_file());
         assert_eq!(std::fs::read_to_string(&outside_file).unwrap(), "untouched");
 
         // When `agy plugin list --json` returns explicit `skills`, status prefers them.
@@ -3783,7 +4058,7 @@ mod tests {
             stdout: json!([{
                 "name": PLUGIN_NAME,
                 "enabled": true,
-                "skills": ["gemini-web", "gemini-web-off", "gemini-web-effort", "gemini-web-carbon", "gemini-web-hydrogen"]
+                "skills": ["gemini-web", "gemini-web-off", "gemini-web-effort", "gemini-web-new", "gemini-web-carbon", "gemini-web-hydrogen"]
             }])
             .to_string(),
             stderr: String::new(),
@@ -4027,6 +4302,7 @@ mod tests {
                 account: Some("Profile A".to_string()),
                 model: Some("id-neon".to_string()),
                 effort: Some("medium".to_string()),
+                thread: None,
                 updated_at_ms: 100,
             },
         )
@@ -4084,5 +4360,521 @@ mod tests {
                 .unwrap();
             assert!(msg.contains("[TeamProxy Gemini 중계 켜짐"), "{non_slash}: {msg}");
         }
+    }
+
+    fn sample_thread(cid: &str, rid: &str, rcid: &str) -> RelayThreadState {
+        RelayThreadState {
+            account_profile_id: Some("Profile 1".to_string()),
+            account_email_sha256: Some(
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
+            ),
+            conversation_id: cid.to_string(),
+            parent_request_id: rid.to_string(),
+            parent_response_id: rcid.to_string(),
+            updated_at_ms: 1_700_000_000_500,
+        }
+    }
+
+    #[test]
+    fn relay_thread_state_validation_and_legacy_json_compat_without_leaking_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = relay_state_dir(dir.path());
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        // 1) RelayThreadState::is_valid boundaries.
+        assert!(sample_thread("c_abc123", "r_def456", "rc_ghi789").is_valid());
+        assert!(sample_thread("  c_abc123  ", "r_def456", &"a".repeat(200)).is_valid());
+        for bad in [
+            sample_thread("", "r_1", "rc_1"),
+            sample_thread("   ", "r_1", "rc_1"),
+            sample_thread("c_1", "", "rc_1"),
+            sample_thread("c_1", "r_1", "\t\n"),
+            sample_thread(&"c".repeat(201), "r_1", "rc_1"),
+            sample_thread("c_1", &"r".repeat(201), "rc_1"),
+            sample_thread("c_1", "r_1", &"x".repeat(201)),
+            sample_thread("c 1", "r_1", "rc_1"),
+            sample_thread("c_1", "r\n1", "rc_1"),
+            sample_thread("c_1", "r_1", "rc\x00a"),
+        ] {
+            assert!(!bad.is_valid(), "expected invalid thread: {bad:?}");
+        }
+
+        // 2) Legacy JSON without `thread` field reads losslessly with `thread == None`.
+        let legacy_path = session_state_path(&state_dir, "legacy-conv");
+        std::fs::write(
+            &legacy_path,
+            r#"{"enabled":true,"account":"work","model":"id-pro","effort":"high","updatedAtMs":100}"#,
+        )
+        .unwrap();
+        let legacy = read_session_state(&state_dir, "legacy-conv")
+            .unwrap()
+            .expect("legacy state");
+        assert!(legacy.enabled);
+        assert_eq!(legacy.account.as_deref(), Some("work"));
+        assert_eq!(legacy.model.as_deref(), Some("id-pro"));
+        assert_eq!(legacy.effort.as_deref(), Some("high"));
+        assert_eq!(legacy.thread, None);
+        assert_eq!(legacy.updated_at_ms, 100);
+
+        // 3) Serializing `thread: None` omits the `thread` key.
+        let serialized_none = serde_json::to_string(&legacy).unwrap();
+        assert!(!serialized_none.contains("thread"), "{serialized_none}");
+
+        // 4) Persisting `thread` uses 0600 atomic write and stores only hashes/ids — never raw email or prompt text.
+        let thread = sample_thread("c_999", "r_888", "rc_777");
+        let with_thread = RelaySessionState {
+            enabled: true,
+            account: Some("Profile 1".to_string()),
+            model: Some("id-carbon".to_string()),
+            effort: Some("deep".to_string()),
+            thread: Some(thread.clone()),
+            updated_at_ms: 1_700_000_000_600,
+        };
+        let key = write_session_state(&state_dir, "Thread_Conv", &with_thread).unwrap();
+        let saved_path = session_state_path(&state_dir, &key);
+        assert_ne!(teamproxy_platform::file_is_private(&saved_path), Some(false));
+        let raw_json = std::fs::read_to_string(&saved_path).unwrap();
+        assert!(raw_json.contains("\"accountProfileId\": \"Profile 1\""), "{raw_json}");
+        assert!(raw_json.contains("\"accountEmailSha256\""), "{raw_json}");
+        assert!(raw_json.contains("\"conversationId\": \"c_999\""), "{raw_json}");
+        assert!(raw_json.contains("\"parentRequestId\": \"r_888\""), "{raw_json}");
+        assert!(raw_json.contains("\"parentResponseId\": \"rc_777\""), "{raw_json}");
+        assert!(!raw_json.contains('@'), "raw email must never be persisted: {raw_json}");
+        assert_eq!(
+            read_session_state(&state_dir, "Thread_Conv").unwrap(),
+            Some(with_thread)
+        );
+    }
+
+    #[test]
+    fn save_session_thread_preserves_fields_inherits_default_and_refuses_broken_or_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path();
+        let dir_str = cfg.to_string_lossy().to_string();
+        let state_dir = relay_state_dir(cfg);
+        let default_path = relay_default_path(cfg);
+
+        // 1) Existing session file preserves enabled/account/model/effort while updating thread.
+        write_session_state(
+            &state_dir,
+            "conv-keep",
+            &RelaySessionState {
+                enabled: true,
+                account: Some("Profile A".to_string()),
+                model: Some("id-neon".to_string()),
+                effort: Some("high".to_string()),
+                thread: None,
+                updated_at_ms: 100,
+            },
+        )
+        .unwrap();
+        let t1 = sample_thread("c_1", "r_1", "rc_1");
+        let (k1, saved1) = save_session_thread_with(
+            &state_dir,
+            Some(&default_path),
+            "conv-keep",
+            Some(t1.clone()),
+            200,
+        )
+        .unwrap();
+        assert_eq!(k1, "conv-keep");
+        assert!(saved1.enabled);
+        assert_eq!(saved1.account.as_deref(), Some("Profile A"));
+        assert_eq!(saved1.model.as_deref(), Some("id-neon"));
+        assert_eq!(saved1.effort.as_deref(), Some("high"));
+        assert_eq!(saved1.thread.as_ref(), Some(&t1));
+        assert_eq!(saved1.updated_at_ms, 200);
+        let p1 = session_state_path(&state_dir, &k1);
+        assert_ne!(teamproxy_platform::file_is_private(&p1), Some(false));
+        assert!(!PathBuf::from(format!("{}.lock", p1.display())).exists());
+
+        // 2) Missing session file + global default ON -> inherits enabled=true & default options.
+        write_default_state(
+            cfg,
+            &RelaySessionState {
+                enabled: true,
+                account: Some("Def Account".to_string()),
+                model: Some("id-carbon".to_string()),
+                effort: Some("deep".to_string()),
+                thread: None,
+                updated_at_ms: 150,
+            },
+        )
+        .unwrap();
+        let t2 = sample_thread("c_2", "r_2", "rc_2");
+        let (_, saved_on) = save_session_thread_with(
+            &state_dir,
+            Some(&default_path),
+            "conv-from-def-on",
+            Some(t2.clone()),
+            300,
+        )
+        .unwrap();
+        assert!(saved_on.enabled);
+        assert_eq!(saved_on.account.as_deref(), Some("Def Account"));
+        assert_eq!(saved_on.model.as_deref(), Some("id-carbon"));
+        assert_eq!(saved_on.effort.as_deref(), Some("deep"));
+        assert_eq!(saved_on.thread.as_ref(), Some(&t2));
+
+        // 3) Missing session file + global default OFF -> inherits enabled=false.
+        write_default_state(
+            cfg,
+            &RelaySessionState {
+                enabled: false,
+                account: Some("Def Off Acc".to_string()),
+                model: Some("id-auto".to_string()),
+                effort: Some("low".to_string()),
+                thread: None,
+                updated_at_ms: 160,
+            },
+        )
+        .unwrap();
+        let t3 = sample_thread("c_3", "r_3", "rc_3");
+        let (_, saved_off) = save_session_thread_with(
+            &state_dir,
+            Some(&default_path),
+            "conv-from-def-off",
+            Some(t3.clone()),
+            400,
+        )
+        .unwrap();
+        assert!(!saved_off.enabled);
+        assert_eq!(saved_off.account.as_deref(), Some("Def Off Acc"));
+        assert_eq!(saved_off.model.as_deref(), Some("id-auto"));
+        assert_eq!(saved_off.effort.as_deref(), Some("low"));
+        assert_eq!(saved_off.thread.as_ref(), Some(&t3));
+
+        // 4) Missing session file + no default path -> enabled=false.
+        let (_, saved_nodef) = save_session_thread_with(
+            &state_dir,
+            None,
+            "conv-no-def",
+            Some(t3.clone()),
+            450,
+        )
+        .unwrap();
+        assert!(!saved_nodef.enabled);
+        assert_eq!(saved_nodef.thread.as_ref(), Some(&t3));
+
+        // 5) Broken JSON is never overwritten and returns an error without leaking paths.
+        let broken_path = session_state_path(&state_dir, "conv-broken");
+        std::fs::write(&broken_path, "{broken").unwrap();
+        let err = save_session_thread_with(
+            &state_dir,
+            Some(&default_path),
+            "conv-broken",
+            Some(t1.clone()),
+            500,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("JSON"), "{err}");
+        assert!(!err.contains(&dir_str), "{err}");
+        assert_eq!(std::fs::read_to_string(&broken_path).unwrap(), "{broken");
+
+        // 6) Symlinked session file is refused without touching target.
+        let real_target = cfg.join("real-thread-target.json");
+        std::fs::write(&real_target, r#"{"enabled":false}"#).unwrap();
+        let linked = teamproxy_platform::create_multicall_link(
+            &real_target,
+            &state_dir,
+            "sym-thread.json",
+        )
+        .unwrap();
+        if std::fs::symlink_metadata(&linked).is_ok_and(|m| m.file_type().is_symlink()) {
+            let err = save_session_thread_with(
+                &state_dir,
+                Some(&default_path),
+                "sym-thread",
+                Some(t1),
+                600,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("심볼릭 링크"), "{err}");
+            assert!(!err.contains(&dir_str), "{err}");
+            assert_eq!(
+                std::fs::read_to_string(&real_target).unwrap(),
+                r#"{"enabled":false}"#
+            );
+        }
+    }
+
+    #[test]
+    fn session_on_off_and_effort_updates_preserve_existing_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path();
+        let state_dir = relay_state_dir(cfg);
+        let default_path = relay_default_path(cfg);
+
+        let thread = sample_thread("c_keep", "r_keep", "rc_keep");
+        save_session_thread_with(
+            &state_dir,
+            Some(&default_path),
+            "conv-preserve",
+            Some(thread.clone()),
+            100,
+        )
+        .unwrap();
+
+        // 1) set_session_on_with switches model/account/effort while preserving existing thread.
+        let (key_on, after_on) = set_session_on_with(
+            &state_dir,
+            "conv-preserve",
+            Some("Profile B".to_string()),
+            Some("id-carbon".to_string()),
+            Some("high".to_string()),
+            200,
+        )
+        .unwrap();
+        assert_eq!(key_on, "conv-preserve");
+        assert!(after_on.enabled);
+        assert_eq!(after_on.account.as_deref(), Some("Profile B"));
+        assert_eq!(after_on.model.as_deref(), Some("id-carbon"));
+        assert_eq!(after_on.effort.as_deref(), Some("high"));
+        assert_eq!(after_on.thread.as_ref(), Some(&thread));
+
+        // 2) update_session_effort_with preserves existing thread.
+        let (_, after_effort) =
+            update_session_effort(cfg, "conv-preserve", "deep", 300).unwrap();
+        assert!(after_effort.enabled);
+        assert_eq!(after_effort.account.as_deref(), Some("Profile B"));
+        assert_eq!(after_effort.model.as_deref(), Some("id-carbon"));
+        assert_eq!(after_effort.effort.as_deref(), Some("deep"));
+        assert_eq!(after_effort.thread.as_ref(), Some(&thread));
+
+        // 3) set_session_off_with preserves account/model/effort and existing thread.
+        let (_, after_off) = set_session_off_with(&state_dir, "conv-preserve", 400).unwrap();
+        assert!(!after_off.enabled);
+        assert_eq!(after_off.account.as_deref(), Some("Profile B"));
+        assert_eq!(after_off.model.as_deref(), Some("id-carbon"));
+        assert_eq!(after_off.effort.as_deref(), Some("deep"));
+        assert_eq!(after_off.thread.as_ref(), Some(&thread));
+        assert_eq!(
+            read_session_state(&state_dir, "conv-preserve").unwrap(),
+            Some(after_off)
+        );
+
+        // 4) Broken JSON is rejected by set_session_on_with and set_session_off_with without overwrite.
+        let broken = session_state_path(&state_dir, "conv-bad");
+        std::fs::write(&broken, "{bad json").unwrap();
+        assert!(set_session_on_with(&state_dir, "conv-bad", None, None, None, 500).is_err());
+        assert!(set_session_off_with(&state_dir, "conv-bad", 500).is_err());
+        assert_eq!(std::fs::read_to_string(&broken).unwrap(), "{bad json");
+
+        // 5) set_default_enabled_with never stores a thread in the global default file.
+        write_default_state(
+            cfg,
+            &RelaySessionState {
+                enabled: false,
+                account: Some("Def".to_string()),
+                model: None,
+                effort: None,
+                thread: Some(thread),
+                updated_at_ms: 550,
+            },
+        )
+        .unwrap();
+        let def_on = set_default_enabled_with(cfg, Some(true), 600).unwrap();
+        assert!(def_on.enabled);
+        assert_eq!(def_on.thread, None);
+    }
+
+    #[test]
+    fn clear_session_thread_clears_only_thread_and_never_creates_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path();
+        let state_dir = relay_state_dir(cfg);
+        let default_path = relay_default_path(cfg);
+
+        // 1) Missing session file + global default ON -> does NOT create a session file,
+        //    returns cleared=false with default state, and keeps global default relay working.
+        write_default_state(
+            cfg,
+            &RelaySessionState {
+                enabled: true,
+                account: Some("Global Acc".to_string()),
+                model: Some("id-neon".to_string()),
+                effort: Some("medium".to_string()),
+                thread: None,
+                updated_at_ms: 100,
+            },
+        )
+        .unwrap();
+        let (missing_key, cleared_missing, state_missing) =
+            clear_session_thread(cfg, "Fresh_Chat", 200).unwrap();
+        assert_eq!(missing_key, "fresh_chat");
+        assert!(!cleared_missing);
+        assert!(state_missing.enabled);
+        assert_eq!(state_missing.account.as_deref(), Some("Global Acc"));
+        assert_eq!(state_missing.thread, None);
+        assert!(
+            !session_state_path(&state_dir, &missing_key).exists(),
+            "clear must not create a missing session file"
+        );
+        assert!(!state_dir.exists(), "clear must not create state_dir when absent");
+
+        let default_turn = json!({
+            "conversationId": "Fresh_Chat",
+            "invocationNum": 0,
+            "lastUserInput": "안녕"
+        })
+        .to_string();
+        let out = handle_pre_invocation(&state_dir, &default_turn, None);
+        let msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .expect("global default relay must stay active");
+        assert!(msg.contains("source=default"), "{msg}");
+
+        // 2) Existing session with thread -> clears only thread, keeps enabled/account/model/effort.
+        let thread = sample_thread("c_old", "r_old", "rc_old");
+        write_session_state(
+            &state_dir,
+            "conv-active",
+            &RelaySessionState {
+                enabled: true,
+                account: Some("Profile A".to_string()),
+                model: Some("id-carbon".to_string()),
+                effort: Some("deep".to_string()),
+                thread: Some(thread),
+                updated_at_ms: 250,
+            },
+        )
+        .unwrap();
+        let (k_active, cleared_active, next_active) =
+            clear_session_thread(cfg, "conv-active", 300).unwrap();
+        assert_eq!(k_active, "conv-active");
+        assert!(cleared_active);
+        assert!(next_active.enabled);
+        assert_eq!(next_active.account.as_deref(), Some("Profile A"));
+        assert_eq!(next_active.model.as_deref(), Some("id-carbon"));
+        assert_eq!(next_active.effort.as_deref(), Some("deep"));
+        assert_eq!(next_active.thread, None);
+        assert_eq!(next_active.updated_at_ms, 300);
+        let active_path = session_state_path(&state_dir, &k_active);
+        assert_ne!(teamproxy_platform::file_is_private(&active_path), Some(false));
+        assert!(!PathBuf::from(format!("{}.lock", active_path.display())).exists());
+        assert_eq!(
+            read_session_state(&state_dir, "conv-active").unwrap(),
+            Some(next_active)
+        );
+
+        // 3) Calling clear again when thread is already None returns cleared=false and keeps fields.
+        let (_, cleared_again, next_again) =
+            clear_session_thread_with(&state_dir, Some(&default_path), "conv-active", 400)
+                .unwrap();
+        assert!(!cleared_again);
+        assert!(next_again.enabled);
+        assert_eq!(next_again.model.as_deref(), Some("id-carbon"));
+        assert_eq!(next_again.thread, None);
+
+        // 4) Broken JSON is rejected without overwriting.
+        let broken = session_state_path(&state_dir, "conv-broken");
+        std::fs::write(&broken, "{not json").unwrap();
+        assert!(clear_session_thread(cfg, "conv-broken", 500).is_err());
+        assert_eq!(std::fs::read_to_string(&broken).unwrap(), "{not json");
+    }
+
+    #[test]
+    fn gemini_web_new_skill_reserved_slug_and_pre_invocation_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path();
+        let exe = fake_exe(cfg);
+        let pdir = plugin_dir(cfg);
+        let state_dir = relay_state_dir(cfg);
+
+        // Model literally named "New" must avoid colliding with reserved base skill `/gemini-web-new`.
+        let models = vec![
+            model_summary("id-new", "New", Some("New"), Some("MODE_CATEGORY_PRO")),
+            model_summary("id-carbon", "카본", Some("Carbon"), Some("MODE_CATEGORY_ULTRA")),
+        ];
+        let shortcuts = materialize_plugin_with_models(&pdir, &exe, &models).unwrap();
+        let shortcut_cmds: Vec<&str> = shortcuts.iter().map(|s| s.command.as_str()).collect();
+        assert_eq!(shortcut_cmds, ["/gemini-web-new-pro", "/gemini-web-carbon"]);
+        assert!(!shortcut_cmds.contains(&"/gemini-web-new"));
+
+        // Staged plugin contains gemini-web-new, keeps 3 suggestedPrompts, and documents thread + images.
+        assert!(pdir.join("skills").join("gemini-web-new").join("SKILL.md").is_file());
+        let manifest: Value =
+            serde_json::from_str(&std::fs::read_to_string(pdir.join("plugin.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            manifest["suggestedPrompts"],
+            json!(["/gemini-web", "/gemini-web-off", "/gemini-web-effort"])
+        );
+        assert!(manifest["description"]
+            .as_str()
+            .unwrap()
+            .contains("/gemini-web-new"));
+
+        let agent = std::fs::read_to_string(pdir.join("agents").join("gemini-web.md")).unwrap();
+        assert!(agent.contains("conversation_key"), "{agent}");
+        assert!(agent.contains("images"), "{agent}");
+        assert!(agent.contains("thread_reason"), "{agent}");
+
+        let new_skill =
+            std::fs::read_to_string(pdir.join("skills").join("gemini-web-new").join("SKILL.md"))
+                .unwrap();
+        assert!(new_skill.contains("name: gemini-web-new\n"), "{new_skill}");
+        assert!(new_skill.contains("agy gemini-mcp relay new"), "{new_skill}");
+        assert!(new_skill.contains("conversation_key"), "{new_skill}");
+
+        let readme = std::fs::read_to_string(pdir.join("README.md")).unwrap();
+        assert!(readme.contains("/gemini-web-new"), "{readme}");
+        assert!(readme.contains("images"), "{readme}");
+
+        // Staged model_commands excludes base `/gemini-web-new`.
+        let st = status_with(cfg, false, None);
+        assert_eq!(st.model_commands, ["/gemini-web-carbon", "/gemini-web-new-pro"]);
+
+        // PreInvocation hook treats `/gemini-web-new [prompt]` as context (never model shortcut/effort).
+        write_session_state(
+            &state_dir,
+            "conv-new",
+            &RelaySessionState {
+                enabled: true,
+                account: Some("Profile A".to_string()),
+                model: Some("id-carbon".to_string()),
+                effort: Some("high".to_string()),
+                thread: Some(sample_thread("c_1", "r_1", "rc_1")),
+                updated_at_ms: 100,
+            },
+        )
+        .unwrap();
+
+        let expected_ctx = "[TeamProxy Gemini 중계 문맥 | conversation_key=conv-new | enabled=true | account=Profile A | model=id-carbon | effort=high]";
+        for input in [
+            "/gemini-web-new",
+            "/gemini-web-new 새 주제로 이야기하자",
+            "/gemini-web-new --effort=ultra 질문",
+        ] {
+            let payload = json!({
+                "conversationId": "conv-new",
+                "invocationNum": 0,
+                "lastUserInput": input
+            })
+            .to_string();
+            let out = handle_pre_invocation(&state_dir, &payload, None);
+            let msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{input}: missing context"));
+            assert_eq!(msg, expected_ctx, "{input}");
+            assert!(!msg.contains("직접 답변하지 말고"), "{input}: {msg}");
+        }
+
+        // Normal relayed turn instruction includes conversation_key, images, and `/gemini-web-new`.
+        let turn_payload = json!({
+            "conversationId": "conv-new",
+            "invocationNum": 0,
+            "lastUserInput": "이 사진 분석해 줘"
+        })
+        .to_string();
+        let turn_out = handle_pre_invocation(&state_dir, &turn_payload, None);
+        let turn_msg = turn_out["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .expect("relay instruction");
+        assert!(turn_msg.contains("conversation_key=conv-new"), "{turn_msg}");
+        assert!(turn_msg.contains("images"), "{turn_msg}");
+        assert!(turn_msg.contains("/gemini-web-new"), "{turn_msg}");
     }
 }

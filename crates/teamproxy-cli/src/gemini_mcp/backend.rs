@@ -9,7 +9,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use teamproxy_core::gemini_mcp::registration::{self, Registration};
-use teamproxy_core::gemini_mcp::{AccountMode, AccountPublicView, AccountRef};
+use teamproxy_core::gemini_mcp::{AccountMode, AccountPublicView, AccountRef, ThreadKind};
 
 /// A boxed `Send` future (the backend trait stays object safe without extra crates).
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -58,14 +58,27 @@ pub struct ModelsReply {
     pub models: Vec<Value>,
 }
 
+/// One ask request passed from the MCP job layer to [`WebBackend::ask`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AskRequest {
+    pub account: Option<String>,
+    pub model: Option<String>,
+    pub prompt: String,
+    pub effort: Option<String>,
+    pub conversation_key: Option<String>,
+    pub images: Vec<String>,
+}
+
 /// One finished answer: the operating mode, optional public account reference, the model name the
 /// web itself reported (`modelAttributionName`, may differ from the one asked for; `None` when it
-/// gave none), and the text.
+/// gave none), thread continuation status + optional reset/failover reason, and the text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebReply {
     pub mode: AccountMode,
     pub account: Option<AccountRef>,
     pub answered_by: Option<String>,
+    pub thread: ThreadKind,
+    pub thread_reason: Option<String>,
     pub text: String,
 }
 
@@ -88,14 +101,11 @@ pub trait WebBackend: Send + Sync + 'static {
         check: SendCheck,
         account: Option<String>,
     ) -> BoxFuture<'_, Result<ModelsReply, WebFailure>>;
-    /// Ask once. `effort` was validated by the tool layer.
+    /// Ask once. `effort`, `conversation_key`, and `images` were validated by the tool layer.
     fn ask(
         &self,
         check: SendCheck,
-        account: Option<String>,
-        model: Option<String>,
-        prompt: String,
-        effort: Option<String>,
+        req: AskRequest,
     ) -> BoxFuture<'_, Result<WebReply, WebFailure>>;
 }
 
