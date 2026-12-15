@@ -725,14 +725,20 @@ fn cmd_relay(args: &[String], as_json: bool) -> i32 {
 }
 
 /// `gemini-mcp relay-hook`: Antigravity `PreInvocation` hook entry point (always fails open with
-/// single-line JSON on stdout and exit code 0).
+/// single-line JSON on stdout and exit code 0). Reads `TEAMPROXY_GEMINI_RELAY` once here and
+/// passes it to core so tests never depend on process environment state.
 fn cmd_relay_hook() -> i32 {
+    let relay_env = std::env::var_os(relay::RELAY_ENV);
     let mut buf = Vec::new();
     let _ = std::io::stdin()
         .take(RELAY_HOOK_MAX_STDIN)
         .read_to_end(&mut buf);
     let raw = String::from_utf8_lossy(&buf);
-    let out = relay::handle_pre_invocation(&relay::default_relay_state_dir(), &raw);
+    let out = relay::handle_pre_invocation(
+        &relay::default_relay_state_dir(),
+        &raw,
+        relay_env.as_deref(),
+    );
     println!("{out}");
     0
 }

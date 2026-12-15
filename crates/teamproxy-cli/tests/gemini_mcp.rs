@@ -802,6 +802,7 @@ fn cli(home: &Path, config: &Path, args: &[&str]) -> Command {
         .env("TEAMAGY_AGY_BIN", home.join("no-agy"))
         .env_remove("TEAMCLAUDE_PROVIDER")
         .env_remove("TEAMCLAUDE_CONFIG")
+        .env_remove(relay::RELAY_ENV)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -824,11 +825,17 @@ fn run_text(home: &Path, config: &Path, args: &[&str]) -> (i32, String, String) 
     )
 }
 
-fn run_relay_hook(home: &Path, config: &Path, stdin_payload: &str) -> Value {
-    let mut child = cli(home, config, &["agy", "gemini-mcp", "relay-hook"])
-        .stdin(Stdio::piped())
-        .spawn()
-        .unwrap();
+fn run_relay_hook_with_env(
+    home: &Path,
+    config: &Path,
+    stdin_payload: &str,
+    relay_env: Option<&str>,
+) -> Value {
+    let mut cmd = cli(home, config, &["agy", "gemini-mcp", "relay-hook"]);
+    if let Some(val) = relay_env {
+        cmd.env(relay::RELAY_ENV, val);
+    }
+    let mut child = cmd.stdin(Stdio::piped()).spawn().unwrap();
     {
         let mut stdin = child.stdin.take().unwrap();
         stdin.write_all(stdin_payload.as_bytes()).unwrap();
@@ -844,6 +851,10 @@ fn run_relay_hook(home: &Path, config: &Path, stdin_payload: &str) -> Value {
     let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(lines.len(), 1, "relay-hook must emit one JSON line: {stdout:?}");
     serde_json::from_str(lines[0]).unwrap_or_else(|e| panic!("{e}: {stdout}"))
+}
+
+fn run_relay_hook(home: &Path, config: &Path, stdin_payload: &str) -> Value {
+    run_relay_hook_with_env(home, config, stdin_payload, None)
 }
 
 #[test]
@@ -1581,6 +1592,85 @@ fn cli_relay_default_on_off_status_and_hook_priority() {
         assert_eq!(code, 1, "{args:?}: {err}");
         assert_eq!(err["ok"], false, "{args:?}: {err}");
         assert_eq!(err["error"], "usage", "{args:?}: {err}");
+    }
+}
+
+#[test]
+fn cli_relay_hook_env_opt_out_overrides_default_and_session() {
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join("mcp_config.json");
+
+    // Enable both global always-relay default AND per-conversation relay.
+    let (code, def_on) = run_json(
+        home.path(),
+        &config,
+        &[
+            "agy",
+            "gemini-mcp",
+            "relay",
+            "default",
+            "on",
+            "--account",
+            "Profile B",
+            "--model",
+            "m-chat",
+            "--effort",
+            "high",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "{def_on}");
+
+    let (code, sess_on) = run_json(
+        home.path(),
+        &config,
+        &[
+            "agy",
+            "gemini-mcp",
+            "relay",
+            "on",
+            "conv-both",
+            "--account",
+            "Profile A",
+            "--model",
+            "m-pro",
+            "--effort",
+            "deep",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "{sess_on}");
+
+    let both_turn = r#"{"conversationId":"conv-both","rootConversationId":"conv-both","invocationNum":0,"lastUserInput":"요약해 줘"}"#;
+    let default_only_turn = r#"{"conversationId":"conv-def","rootConversationId":"conv-def","invocationNum":0,"lastUserInput":"요약해 줘"}"#;
+    let slash_on = r#"{"conversationId":"conv-both","invocationNum":0,"lastUserInput":"/gemini-web"}"#;
+    let slash_off = r#"{"conversationId":"conv-both","invocationNum":0,"lastUserInput":"/gemini-web-off"}"#;
+
+    // `TEAMPROXY_GEMINI_RELAY` set to off / OFF / 0 / false -> always `{}` via real CLI binary.
+    for off in ["off", "OFF", "0", "false", "FALSE", " off "] {
+        for payload in [both_turn, default_only_turn, slash_on, slash_off] {
+            let out = run_relay_hook_with_env(home.path(), &config, payload, Some(off));
+            assert_eq!(out, json!({}), "env={off:?} payload={payload}");
+        }
+    }
+
+    // `on`, blank, or unset -> normal relay injection via real CLI binary.
+    for keep in [None, Some(""), Some("   "), Some("on")] {
+        let out_both = run_relay_hook_with_env(home.path(), &config, both_turn, keep);
+        let msg_both = out_both["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap_or_else(|| panic!("env={keep:?} must inject session ON: {out_both}"));
+        assert!(msg_both.contains("conversation_key=conv-both"), "{keep:?}: {msg_both}");
+        assert!(msg_both.contains("account=Profile A | model=m-pro | effort=deep"), "{keep:?}: {msg_both}");
+        assert!(!msg_both.contains("source=default"), "{keep:?}: {msg_both}");
+
+        let out_def = run_relay_hook_with_env(home.path(), &config, default_only_turn, keep);
+        let msg_def = out_def["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap_or_else(|| panic!("env={keep:?} must inject default ON: {out_def}"));
+        assert!(msg_def.contains("conversation_key=conv-def"), "{keep:?}: {msg_def}");
+        assert!(msg_def.contains("account=Profile B | model=m-chat | effort=high"), "{keep:?}: {msg_def}");
+        assert!(msg_def.contains("source=default"), "{keep:?}: {msg_def}");
     }
 }
 

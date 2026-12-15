@@ -12,6 +12,7 @@ use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::ffi::OsStr;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -24,6 +25,9 @@ pub const RELAY_AGENT_NAME: &str = "gemini-web";
 pub const RELAY_HOOK_NAME: &str = "teamproxy-gemini-relay";
 /// Filename of the global always-relay default under `<config_dir>/teamproxy/`.
 pub const RELAY_DEFAULT_FILENAME: &str = "gemini-relay-default.json";
+/// Environment variable that disables the `PreInvocation` relay hook for a single process when
+/// set to `off`, `0`, or `false` (ASCII case-insensitive after trimming).
+pub const RELAY_ENV: &str = "TEAMPROXY_GEMINI_RELAY";
 /// Default timeout for `agy plugin` install/uninstall/validate commands.
 pub const DEFAULT_AGY_TIMEOUT: Duration = Duration::from_secs(15);
 /// Shorter timeout for read-only `agy plugin list --json` status checks.
@@ -947,10 +951,25 @@ fn format_relay_instruction(
     )
 }
 
+/// Return `true` when the `TEAMPROXY_GEMINI_RELAY` value disables the relay hook for this run
+/// (`off`, `0`, or `false`, ASCII case-insensitive after trimming). Any other value, empty string,
+/// non-UTF-8 value, or `None` leaves relay behavior unchanged.
+pub fn relay_disabled_by_env(value: Option<&OsStr>) -> bool {
+    let Some(raw) = value.and_then(OsStr::to_str) else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    trimmed.eq_ignore_ascii_case("off")
+        || trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("false")
+}
+
 /// Process an Antigravity `PreInvocation` hook stdin JSON payload using an explicit global
-/// always-relay default file path.
+/// always-relay default file path and optional `TEAMPROXY_GEMINI_RELAY` environment value.
 ///
 /// Priority:
+/// 0. Process opt-out: when `relay_env` is `off`, `0`, or `false` (ASCII case-insensitive),
+///    always return `{}` immediately regardless of input, session state, or global default.
 /// 1. Non-initial invocations (`invocationNum != 0`), subagent conversations
 ///    (`parentConversationId` present or `rootConversationId != conversationId`), and invalid or
 ///    blank payloads always fail open (`{}`).
@@ -963,7 +982,11 @@ pub fn handle_pre_invocation_with_default(
     state_dir: &Path,
     default_path: Option<&Path>,
     stdin_json: &str,
+    relay_env: Option<&OsStr>,
 ) -> Value {
+    if relay_disabled_by_env(relay_env) {
+        return json!({});
+    }
     let trimmed = stdin_json.trim();
     if trimmed.is_empty() {
         return json!({});
@@ -1054,15 +1077,20 @@ pub fn handle_pre_invocation_with_default(
 
 /// Process an Antigravity `PreInvocation` hook stdin JSON payload and return the stdout JSON.
 ///
-/// Looks for the sibling global default file (`<state_dir>/../gemini-relay-default.json`) when a
-/// conversation has no per-conversation state file. Fails open (`{}`) on malformed input,
-/// non-initial invocations (`invocationNum != 0`), subagent conversations, missing/blank inputs,
-/// or when relay mode is off.
-pub fn handle_pre_invocation(state_dir: &Path, stdin_json: &str) -> Value {
+/// Always returns `{}` when `relay_env` (`TEAMPROXY_GEMINI_RELAY`) opts out (`off`, `0`, or
+/// `false`, ASCII case-insensitive). Otherwise looks for the sibling global default file
+/// (`<state_dir>/../gemini-relay-default.json`) when a conversation has no per-conversation state
+/// file, failing open (`{}`) on malformed input, non-initial invocations (`invocationNum != 0`),
+/// subagent conversations, missing/blank inputs, or when relay mode is off.
+pub fn handle_pre_invocation(
+    state_dir: &Path,
+    stdin_json: &str,
+    relay_env: Option<&OsStr>,
+) -> Value {
     let default_path = state_dir
         .parent()
         .map(|parent| parent.join(RELAY_DEFAULT_FILENAME));
-    handle_pre_invocation_with_default(state_dir, default_path.as_deref(), stdin_json)
+    handle_pre_invocation_with_default(state_dir, default_path.as_deref(), stdin_json, relay_env)
 }
 
 #[cfg(test)]
@@ -1589,7 +1617,7 @@ mod tests {
 
         // Broken / empty / non-object JSON -> fail-open {}.
         for bad in ["", "   ", "{bad", "[1,2]", "42"] {
-            assert_eq!(handle_pre_invocation(&state_dir, bad), json!({}), "{bad}");
+            assert_eq!(handle_pre_invocation(&state_dir, bad, None), json!({}), "{bad}");
         }
 
         // No state file -> {}.
@@ -1599,7 +1627,7 @@ mod tests {
             "lastUserInput": "안녕"
         })
         .to_string();
-        assert_eq!(handle_pre_invocation(&state_dir, &base_payload), json!({}));
+        assert_eq!(handle_pre_invocation(&state_dir, &base_payload, None), json!({}));
 
         // Disabled state -> {}.
         write_session_state(
@@ -1611,7 +1639,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(handle_pre_invocation(&state_dir, &base_payload), json!({}));
+        assert_eq!(handle_pre_invocation(&state_dir, &base_payload, None), json!({}));
 
         // Enable state with explicit options.
         write_session_state(
@@ -1635,7 +1663,7 @@ mod tests {
                 "lastUserInput": "안녕"
             })
             .to_string();
-            assert_eq!(handle_pre_invocation(&state_dir, &p), json!({}), "{bad_inv}");
+            assert_eq!(handle_pre_invocation(&state_dir, &p, None), json!({}), "{bad_inv}");
         }
 
         // Subagent payloads (parentConversationId present or rootConversationId != conversationId) -> {}.
@@ -1646,7 +1674,7 @@ mod tests {
             "lastUserInput": "안녕"
         })
         .to_string();
-        assert_eq!(handle_pre_invocation(&state_dir, &with_parent), json!({}));
+        assert_eq!(handle_pre_invocation(&state_dir, &with_parent, None), json!({}));
 
         let mismatched_root = json!({
             "conversationId": "conv-1",
@@ -1656,12 +1684,12 @@ mod tests {
         })
         .to_string();
         assert_eq!(
-            handle_pre_invocation(&state_dir, &mismatched_root),
+            handle_pre_invocation(&state_dir, &mismatched_root, None),
             json!({})
         );
 
         // Normal user turn when enabled -> relay instruction injected.
-        let out = handle_pre_invocation(&state_dir, &base_payload);
+        let out = handle_pre_invocation(&state_dir, &base_payload, None);
         let msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
             .as_str()
             .expect("injected systemMessage");
@@ -1680,7 +1708,7 @@ mod tests {
             "lastUserInput": "/gemini-web-off"
         })
         .to_string();
-        let off_out = handle_pre_invocation(&state_dir, &off_payload);
+        let off_out = handle_pre_invocation(&state_dir, &off_payload, None);
         let off_msg = off_out["injectSteps"][0]["systemMessage"]["systemMessage"]
             .as_str()
             .expect("context systemMessage");
@@ -1697,7 +1725,7 @@ mod tests {
             "lastUserInput": "/gemini-web 오늘 날씨 알려줘"
         })
         .to_string();
-        let on_out = handle_pre_invocation(&state_dir, &on_payload);
+        let on_out = handle_pre_invocation(&state_dir, &on_payload, None);
         let on_msg = on_out["injectSteps"][0]["systemMessage"]["systemMessage"]
             .as_str()
             .expect("context systemMessage");
@@ -1883,7 +1911,7 @@ mod tests {
             "lastUserInput": "안녕"
         })
         .to_string();
-        assert_eq!(handle_pre_invocation(&state_dir, &tricky_payload), json!({}));
+        assert_eq!(handle_pre_invocation(&state_dir, &tricky_payload, None), json!({}));
 
         let fresh_payload = json!({
             "conversationId": "other-chat",
@@ -1891,7 +1919,7 @@ mod tests {
             "lastUserInput": "안녕"
         })
         .to_string();
-        let fresh_out = handle_pre_invocation(&state_dir, &fresh_payload);
+        let fresh_out = handle_pre_invocation(&state_dir, &fresh_payload, None);
         let fresh_msg = fresh_out["injectSteps"][0]["systemMessage"]["systemMessage"]
             .as_str()
             .expect("default relay injection");
@@ -2044,7 +2072,7 @@ mod tests {
                     "lastUserInput": "질문"
                 })
                 .to_string();
-                let out = handle_pre_invocation(&state_dir, &turn);
+                let out = handle_pre_invocation(&state_dir, &turn, None);
 
                 match (sess, def) {
                     (SessionCase::On, _) => {
@@ -2092,7 +2120,7 @@ mod tests {
             json!({"conversationId": "conv-g", "rootConversationId": "other-root", "invocationNum": 0, "lastUserInput": "질문"}),
         ] {
             assert_eq!(
-                handle_pre_invocation(&state_dir, &guarded.to_string()),
+                handle_pre_invocation(&state_dir, &guarded.to_string(), None),
                 json!({}),
                 "{guarded}"
             );
@@ -2107,7 +2135,7 @@ mod tests {
                 "lastUserInput": slash
             })
             .to_string();
-            let out = handle_pre_invocation(&state_dir, &p);
+            let out = handle_pre_invocation(&state_dir, &p, None);
             let msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
                 .as_str()
                 .expect("slash context");
@@ -2127,6 +2155,113 @@ mod tests {
             "lastUserInput": "질문"
         })
         .to_string();
-        assert_eq!(handle_pre_invocation(&state_dir, &broken_turn), json!({}));
+        assert_eq!(handle_pre_invocation(&state_dir, &broken_turn, None), json!({}));
+    }
+
+    #[test]
+    fn handle_pre_invocation_respects_relay_env_opt_out() {
+        for off in ["off", "OFF", "Off", " off ", "0", " 0 ", "false", "FALSE", "False", " false "] {
+            assert!(relay_disabled_by_env(Some(OsStr::new(off))), "{off:?}");
+        }
+        assert!(!relay_disabled_by_env(None));
+        for active in ["", "   ", "on", "ON", "1", "true", "no", "00", "off1"] {
+            assert!(!relay_disabled_by_env(Some(OsStr::new(active))), "{active:?}");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path();
+        let state_dir = relay_state_dir(cfg);
+
+        // Both global always-relay default ON and per-conversation state ON.
+        write_default_state(
+            cfg,
+            &RelaySessionState {
+                enabled: true,
+                account: Some("def-acc".to_string()),
+                model: Some("def-model".to_string()),
+                effort: Some("high".to_string()),
+                updated_at_ms: 100,
+            },
+        )
+        .unwrap();
+        write_session_state(
+            &state_dir,
+            "conv-both",
+            &RelaySessionState {
+                enabled: true,
+                account: Some("sess-acc".to_string()),
+                model: Some("sess-model".to_string()),
+                effort: Some("deep".to_string()),
+                updated_at_ms: 200,
+            },
+        )
+        .unwrap();
+
+        let both_turn = json!({
+            "conversationId": "conv-both",
+            "rootConversationId": "conv-both",
+            "invocationNum": 0,
+            "lastUserInput": "질문"
+        })
+        .to_string();
+        let default_only_turn = json!({
+            "conversationId": "conv-default",
+            "rootConversationId": "conv-default",
+            "invocationNum": 0,
+            "lastUserInput": "질문"
+        })
+        .to_string();
+        let slash_on = json!({
+            "conversationId": "conv-both",
+            "invocationNum": 0,
+            "lastUserInput": "/gemini-web"
+        })
+        .to_string();
+        let slash_off = json!({
+            "conversationId": "conv-both",
+            "invocationNum": 0,
+            "lastUserInput": "/gemini-web-off"
+        })
+        .to_string();
+
+        // Any opt-out value returns `{}` regardless of session ON, default ON, or slash commands.
+        for off in ["off", "OFF", "0", "false", "FALSE", " off "] {
+            let env_val = Some(OsStr::new(off));
+            for payload in [&both_turn, &default_only_turn, &slash_on, &slash_off] {
+                assert_eq!(
+                    handle_pre_invocation(&state_dir, payload, env_val),
+                    json!({}),
+                    "env={off:?} payload={payload}"
+                );
+            }
+        }
+
+        // `on`, blank, unset, or other values keep normal relay behavior unchanged.
+        for keep in [None, Some(""), Some("   "), Some("on"), Some("1"), Some("true")] {
+            let env_val = keep.map(OsStr::new);
+
+            let out_both = handle_pre_invocation(&state_dir, &both_turn, env_val);
+            let msg_both = out_both["injectSteps"][0]["systemMessage"]["systemMessage"]
+                .as_str()
+                .unwrap_or_else(|| panic!("env={keep:?} must inject for session ON: {out_both}"));
+            assert!(msg_both.contains("account=sess-acc"), "{keep:?}: {msg_both}");
+            assert!(!msg_both.contains("source=default"), "{keep:?}: {msg_both}");
+
+            let out_def = handle_pre_invocation(&state_dir, &default_only_turn, env_val);
+            let msg_def = out_def["injectSteps"][0]["systemMessage"]["systemMessage"]
+                .as_str()
+                .unwrap_or_else(|| panic!("env={keep:?} must inject for default ON: {out_def}"));
+            assert!(msg_def.contains("account=def-acc"), "{keep:?}: {msg_def}");
+            assert!(msg_def.contains("source=default"), "{keep:?}: {msg_def}");
+
+            let out_slash = handle_pre_invocation(&state_dir, &slash_off, env_val);
+            let msg_slash = out_slash["injectSteps"][0]["systemMessage"]["systemMessage"]
+                .as_str()
+                .unwrap_or_else(|| panic!("env={keep:?} must inject slash context: {out_slash}"));
+            assert!(
+                msg_slash.contains("[TeamProxy Gemini 중계 문맥 | conversation_key=conv-both"),
+                "{keep:?}: {msg_slash}"
+            );
+        }
     }
 }

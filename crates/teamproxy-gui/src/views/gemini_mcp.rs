@@ -25,7 +25,7 @@ const ACCOUNTS_EMPTY_NOTE: &str =
     "등록된 계정 없음 · 「EGO에서 계정 찾기」로 EGO의 모든 프로필을 등록할 수 있습니다.";
 const RELAY_HINT: &str =
     "Antigravity 대화에서 /gemini-web 으로 켜고 /gemini-web-off 로 끌 수 있습니다.";
-const RELAY_DEFAULT_ON_HINT: &str = "항상 중계가 켜져 있어 모든 새 Antigravity 대화가 Gemini 웹으로 중계됩니다. 특정 대화만 끄려면 /gemini-web-off를 입력하세요.";
+const RELAY_DEFAULT_ON_HINT: &str = "항상 중계가 켜져 있어 모든 새 Antigravity 대화(자동 실행 포함)가 Gemini 웹으로 중계되며 동시 실행은 한 번에 하나씩 처리됩니다. 특정 대화만 끄려면 /gemini-web-off를 입력하고, 자동 실행(레인·스크립트)에서 끄려면 TEAMPROXY_GEMINI_RELAY=off로 실행하세요.";
 const RELAY_DEFAULT_NEEDS_INSTALL_HINT: &str = "항상 중계가 켜져 있지만 중계 플러그인이 설치되지 않아 아직 동작하지 않습니다 — 「중계 설치」를 누르세요.";
 
 /// How a status line is colored.
@@ -971,6 +971,9 @@ mod tests {
         assert_eq!(on_active.relay_default_label, "항상 중계: 켜짐");
         assert!(on_active.relay_default_enabled);
         assert_eq!(on_active.relay_hint, Some(RELAY_DEFAULT_ON_HINT));
+        assert!(RELAY_DEFAULT_ON_HINT.contains("자동 실행 포함"));
+        assert!(RELAY_DEFAULT_ON_HINT.contains("하나씩 처리"));
+        assert!(RELAY_DEFAULT_ON_HINT.contains("TEAMPROXY_GEMINI_RELAY=off"));
 
         // Active plugin + always-relay OFF -> standard per-conversation relay hint.
         ui.apply_relay_default_edit(&Ok(RelaySessionState::default()));
