@@ -2118,7 +2118,7 @@ fn install_pool_status(
     };
     let link_installed = link_path.is_file();
     let label = ServiceConfig::default_label(pool.pool_key());
-    let (svc, service_error) = match services.status(&label) {
+    let (svc, service_error) = match services.status_for_display(&label) {
         Ok(status) => (Some(status), None),
         Err(err) => (None, Some(redact_log_line(&err))),
     };
@@ -4114,6 +4114,7 @@ pub async fn install_cli_and_services(register_service: bool) -> Result<String, 
 /// `systemctl`/`launchctl`/`schtasks` runs.
 trait ServiceOps {
     fn status(&self, label: &str) -> Result<ServiceStatus, String>;
+    fn status_for_display(&self, label: &str) -> Result<ServiceStatus, String>;
     fn install(&self, cfg: &ServiceConfig) -> Result<(), String>;
     fn stop(&self, label: &str) -> Result<(), String>;
     fn uninstall(&self, label: &str) -> Result<(), String>;
@@ -4125,6 +4126,9 @@ struct OsServices;
 impl ServiceOps for OsServices {
     fn status(&self, label: &str) -> Result<ServiceStatus, String> {
         service_status(label).map_err(|e| e.to_string())
+    }
+    fn status_for_display(&self, label: &str) -> Result<ServiceStatus, String> {
+        teamproxy_platform::service_status_for_display(label).map_err(|e| e.to_string())
     }
     fn install(&self, cfg: &ServiceConfig) -> Result<(), String> {
         service_install(cfg).map(|_| ()).map_err(|e| e.to_string())
@@ -7304,6 +7308,7 @@ mod tests {
     /// recorded.
     struct FakeServices {
         status: Result<ServiceStatus, String>,
+        display_error: Option<&'static str>,
         calls: Mutex<Vec<String>>,
     }
 
@@ -7311,6 +7316,7 @@ mod tests {
         fn new(status: Result<ServiceStatus, String>) -> Self {
             Self {
                 status,
+                display_error: None,
                 calls: Mutex::new(Vec::new()),
             }
         }
@@ -7320,6 +7326,12 @@ mod tests {
     }
 
     impl ServiceOps for FakeServices {
+        fn status_for_display(&self, label: &str) -> Result<ServiceStatus, String> {
+            match self.display_error {
+                Some(error) => Err(error.to_string()),
+                None => self.status(label),
+            }
+        }
         fn status(&self, label: &str) -> Result<ServiceStatus, String> {
             self.calls.lock().unwrap().push(format!("status {label}"));
             self.status.clone().map(|mut s| {
@@ -7372,6 +7384,21 @@ mod tests {
             assert_eq!(std::fs::read(file).unwrap(), b"keep");
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    #[test]
+    fn install_status_query_error_does_not_hide_a_running_service_from_uninstall() {
+        let (dir, _, bin, cfg) = install_layout("install-display-error");
+        let mut services = FakeServices::new(Ok(service_state(true, true)));
+        services.display_error = Some("systemctl is-enabled failed");
+        let view = install_pool_status(PoolKind::Codex, &bin, &cfg, &services);
+        assert_eq!(view.service_error.as_deref(), services.display_error);
+
+        uninstall_cli_and_services_at(&bin, &cfg, false, &services).unwrap();
+        let calls = services.calls();
+        assert!(calls.contains(&format!("stop {}", view.service_label)));
+        assert!(calls.contains(&format!("uninstall {}", view.service_label)));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

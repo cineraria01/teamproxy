@@ -899,6 +899,12 @@ pub fn service_status(label: &str) -> Result<ServiceStatus> {
     imp::service_status(label)
 }
 
+/// The install view can report a failed query. Control paths need every known ownership flag.
+#[cfg(target_os = "linux")]
+pub use imp::service_status_for_display;
+#[cfg(not(target_os = "linux"))]
+pub use service_status as service_status_for_display;
+
 /// Start an installed OS-managed user service.
 pub fn service_start(label: &str) -> Result<()> {
     imp::service_start(label)

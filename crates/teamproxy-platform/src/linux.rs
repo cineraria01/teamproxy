@@ -342,18 +342,49 @@ pub fn service_status(label: &str) -> Result<ServiceStatus> {
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
+    Ok(unit_status(label, installed, active, enabled, &run_systemctl))
+}
+
+pub fn service_status_for_display(label: &str) -> Result<ServiceStatus> {
+    display_unit_status(label, unit_path(label).try_exists()?, &run_systemctl)
+}
+
+fn display_unit_status(
+    label: &str,
+    installed: bool,
+    systemctl: &dyn Fn(&[&str]) -> SystemctlResult,
+) -> Result<ServiceStatus> {
+    let query = |verb: &str| {
+        // Without --quiet, normal negative answers (inactive, disabled, …) print a state.
+        let result = systemctl(&["--user", verb, label]);
+        match &result {
+            Ok(run) if run.success || !run.stdout.trim().is_empty() => Ok(run.success),
+            // No local unit is still unregistered on hosts without a user manager.
+            _ if !installed => Ok(false),
+            _ => Err(systemctl_failure(&format!("--user {verb} {label}"), &result)),
+        }
+    };
+    let active = query("is-active")?;
+    let enabled = query("is-enabled")?;
+    Ok(unit_status(label, installed, active, enabled, systemctl))
+}
+
+fn unit_status(
+    label: &str,
+    installed: bool,
+    active: bool,
+    enabled: bool,
+    systemctl: &dyn Fn(&[&str]) -> SystemctlResult,
+) -> ServiceStatus {
     let pid = if active {
-        Command::new("systemctl")
-            .args(["--user", "show", "-p", "MainPID", "--value", label])
-            .output()
+        systemctl(&["--user", "show", "-p", "MainPID", "--value", label])
             .ok()
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .and_then(|s| s.trim().parse::<u32>().ok())
+            .and_then(|run| run.stdout.trim().parse::<u32>().ok())
             .filter(|&p| p > 1)
     } else {
         None
     };
-    Ok(ServiceStatus {
+    ServiceStatus {
         label: label.to_string(),
         installed,
         enabled,
@@ -361,7 +392,7 @@ pub fn service_status(label: &str) -> Result<ServiceStatus> {
         pid,
         detail: Some(if active { "systemd active" } else { "systemd inactive" }.to_string()),
         legacy: Vec::new(),
-    })
+    }
 }
 
 pub fn service_start(label: &str) -> Result<()> {
@@ -1448,6 +1479,57 @@ mod tests {
     const NO_BUS: &str = "Failed to connect to bus: No medium found";
     const NO_BUS_ENV: &str =
         "Failed to connect to user scope bus via local transport: $DBUS_SESSION_BUS_ADDRESS and $XDG_RUNTIME_DIR not defined (consider using --machine=<user>@.host --user to connect to bus of other user)";
+
+    #[test]
+    fn display_unit_status_reports_failed_queries_for_a_registered_service() {
+        for verb in ["is-active", "is-enabled"] {
+            let failures: [fn() -> SystemctlResult; 3] =
+                [not_installed, || failed(NO_BUS), || failed("Access denied")];
+            for failure in failures {
+                let fake = FakeSystemctl::new(move |v| if v == verb { failure() } else { ok("active") });
+                let err = display_unit_status("teamclaude", true, &|a| fake.run(a)).unwrap_err();
+                assert!(err.to_string().contains(verb), "{err:#}");
+            }
+        }
+    }
+
+    #[test]
+    fn display_unit_status_without_a_unit_or_user_manager_is_unregistered() {
+        let failures: [fn() -> SystemctlResult; 3] = [not_installed, || failed(NO_BUS), || failed(NO_BUS_ENV)];
+        for failure in failures {
+            let fake = FakeSystemctl::new(move |_| failure());
+            let status = display_unit_status("teamclaude", false, &|a| fake.run(a)).unwrap();
+            assert!(!status.installed && !status.running && !status.enabled);
+        }
+    }
+
+    #[test]
+    fn display_unit_status_distinguishes_negative_states_from_query_failures() {
+        let fake = FakeSystemctl::new(|verb| {
+            let state = match verb {
+                "is-active" => "inactive\n",
+                "is-enabled" => "disabled\n",
+                _ => panic!("unexpected {verb}"),
+            };
+            Ok(SystemctlRun { stdout: state.into(), ..Default::default() })
+        });
+        let status = display_unit_status("teamclaude", true, &|a| fake.run(a)).unwrap();
+        assert!(status.installed && !status.running && !status.enabled);
+        assert!(fake.calls.borrow().iter().all(|c| !c.contains("--quiet")));
+    }
+
+    #[test]
+    fn display_unit_status_keeps_the_running_service_pid() {
+        let fake = FakeSystemctl::new(|verb| match verb {
+            "is-active" => ok("active"),
+            "is-enabled" => ok("enabled"),
+            "show" => ok("42\n"),
+            _ => panic!("unexpected {verb}"),
+        });
+        let status = display_unit_status("teamclaude", true, &|a| fake.run(a)).unwrap();
+        assert!(status.installed && status.running && status.enabled);
+        assert_eq!(status.pid, Some(42));
+    }
 
     /// A unit path inside a fresh test directory; `present` writes a unit file there.
     fn test_unit(tag: &str, present: bool) -> (PathBuf, PathBuf) {
