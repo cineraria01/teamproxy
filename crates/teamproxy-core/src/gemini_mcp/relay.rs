@@ -164,6 +164,16 @@ fn read_state_file(path: &Path) -> Result<Option<RelaySessionState>> {
     Ok(Some(state))
 }
 
+fn write_state_file_unlocked(path: &Path, state: &RelaySessionState) -> Result<()> {
+    refuse_symlinks(path)?;
+    let mut text = serde_json::to_string_pretty(state)
+        .map_err(|_| anyhow!("중계 상태를 JSON으로 직렬화하지 못했습니다"))?;
+    text.push('\n');
+    teamproxy_platform::write_atomic_file(path, text.as_bytes(), true)
+        .map_err(|_| anyhow!("중계 상태 파일을 저장하지 못했습니다"))?;
+    Ok(())
+}
+
 fn write_state_file(path: &Path, state: &RelaySessionState) -> Result<()> {
     refuse_symlinks(path)?;
     let parent = path
@@ -173,13 +183,7 @@ fn write_state_file(path: &Path, state: &RelaySessionState) -> Result<()> {
         .map_err(|_| anyhow!("중계 상태 폴더를 만들지 못했습니다"))?;
     let _lock = crate::config::acquire_config_lock(path, LOCK_TIMEOUT)
         .map_err(|_| anyhow!("중계 상태 파일 잠금을 열지 못해 저장하지 않았습니다"))?;
-    refuse_symlinks(path)?;
-    let mut text = serde_json::to_string_pretty(state)
-        .map_err(|_| anyhow!("중계 상태를 JSON으로 직렬화하지 못했습니다"))?;
-    text.push('\n');
-    teamproxy_platform::write_atomic_file(path, text.as_bytes(), true)
-        .map_err(|_| anyhow!("중계 상태 파일을 저장하지 못했습니다"))?;
-    Ok(())
+    write_state_file_unlocked(path, state)
 }
 
 /// Read the saved relay state for `raw_key`. Returns `Ok(None)` when `raw_key` is blank or no
@@ -231,8 +235,42 @@ pub fn write_default_state(config_dir: &Path, state: &RelaySessionState) -> Resu
     write_state_file(&relay_default_path(config_dir), state)
 }
 
-/// Update only the reasoning `effort` of one conversation, preserving its existing `account` and
-/// `model` (or seeding them from `default_path` when the conversation has no state file yet).
+/// Atomically update only the `enabled` flag of the global always-relay default under `config_dir`
+/// inside a single file lock, preserving existing `account`, `model`, and `effort`.
+///
+/// When `target` is `None`, flips the current on-disk `enabled` value (treating a missing file as
+/// `false`). Unlike fail-open reads, malformed JSON, symlinks, or I/O errors are returned as `Err`
+/// without overwriting or wiping the file.
+pub fn set_default_enabled_with(
+    config_dir: &Path,
+    target: Option<bool>,
+    updated_at_ms: i64,
+) -> Result<RelaySessionState> {
+    let path = relay_default_path(config_dir);
+    refuse_symlinks(&path)?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow!("중계 상태 폴더를 찾을 수 없습니다"))?;
+    teamproxy_platform::create_private_dir_all(parent)
+        .map_err(|_| anyhow!("중계 상태 폴더를 만들지 못했습니다"))?;
+    let _lock = crate::config::acquire_config_lock(&path, LOCK_TIMEOUT)
+        .map_err(|_| anyhow!("중계 상태 파일 잠금을 열지 못해 저장하지 않았습니다"))?;
+    let prev = read_state_file(&path)?.unwrap_or_default();
+    let enabled = target.unwrap_or(!prev.enabled);
+    let next = RelaySessionState {
+        enabled,
+        account: prev.account,
+        model: prev.model,
+        effort: prev.effort,
+        updated_at_ms,
+    };
+    write_state_file_unlocked(&path, &next)?;
+    Ok(next)
+}
+
+/// Update only the reasoning `effort` of one conversation, preserving its existing `enabled`,
+/// `account`, and `model` (or seeding them from `default_path` when the conversation has no state
+/// file yet — never silently enabling a conversation whose state or global default is OFF).
 ///
 /// Rejects empty or unrecognized effort values, empty conversation keys, symlinks, and malformed
 /// state files.
@@ -250,7 +288,16 @@ pub fn update_session_effort_with(
     let Some(safe_key) = normalize_conversation_key(raw_key) else {
         bail!("대화 키(conversation_key)가 비어 있어 중계 상태를 저장할 수 없습니다.");
     };
-    let existing = read_session_state(state_dir, &safe_key)?;
+    let path = session_state_path(state_dir, &safe_key);
+    refuse_symlinks(&path)?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow!("중계 상태 폴더를 찾을 수 없습니다"))?;
+    teamproxy_platform::create_private_dir_all(parent)
+        .map_err(|_| anyhow!("중계 상태 폴더를 만들지 못했습니다"))?;
+    let _lock = crate::config::acquire_config_lock(&path, LOCK_TIMEOUT)
+        .map_err(|_| anyhow!("중계 상태 파일 잠금을 열지 못해 저장하지 않았습니다"))?;
+    let existing = read_state_file(&path)?;
     let base = match existing {
         Some(prev) => prev,
         None => default_path
@@ -258,13 +305,13 @@ pub fn update_session_effort_with(
             .unwrap_or_default(),
     };
     let next = RelaySessionState {
-        enabled: true,
+        enabled: base.enabled,
         account: base.account,
         model: base.model,
         effort: Some(canonical),
         updated_at_ms,
     };
-    write_session_state(state_dir, &safe_key, &next)?;
+    write_state_file_unlocked(&path, &next)?;
     Ok((safe_key, next))
 }
 
@@ -583,12 +630,36 @@ fn short_id_suffix(id: &str) -> String {
 /// 4. When two or more models share the same base slug, append each model's tier slug to
 ///    disambiguate; if a collision still remains, append a short id suffix (and numeric counter if
 ///    needed) so every model gets a unique skill folder.
-pub fn build_model_shortcuts(models: &[AccountModelSummary]) -> Vec<ModelShortcut> {
+const MAX_MODEL_ID_LEN: usize = 128;
+const MAX_DISPLAY_TITLE_CHARS: usize = 80;
+
+/// Strict character allowlist for web model ids interpolated into generated skill commands:
+/// ASCII alphanumeric plus `-` and `_` (no shell metacharacters, spaces, quotes, or `$()`).
+pub fn is_safe_model_id(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= MAX_MODEL_ID_LEN
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn sanitize_display_title(raw: &str) -> String {
+    sanitize_single_line(raw)
+        .chars()
+        .filter(|c| !matches!(c, '`' | '"' | '\'' | '$'))
+        .take(MAX_DISPLAY_TITLE_CHARS)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn dedup_safe_models(models: &[AccountModelSummary]) -> Vec<AccountModelSummary> {
     let mut deduped: Vec<AccountModelSummary> = Vec::new();
     let mut idx_by_id: HashMap<String, usize> = HashMap::new();
     for m in models {
         let id = m.id.trim();
-        if id.is_empty() {
+        if !is_safe_model_id(id) {
             continue;
         }
         if let Some(&idx) = idx_by_id.get(id) {
@@ -616,6 +687,24 @@ pub fn build_model_shortcuts(models: &[AccountModelSummary]) -> Vec<ModelShortcu
             deduped.push(item);
         }
     }
+    deduped
+}
+
+/// Returns `true` when at least one deduplicated valid model in `models` lacks a usable English
+/// title and therefore falls back to its tier slug (e.g. legacy accounts registries written before
+/// `hl=en` lookup was introduced).
+pub fn has_models_missing_english_title(models: &[AccountModelSummary]) -> bool {
+    dedup_safe_models(models).iter().any(|m| {
+        m.english_title
+            .as_deref()
+            .and_then(english_name_to_slug)
+            .or_else(|| english_name_to_slug(&m.title))
+            .is_none()
+    })
+}
+
+pub fn build_model_shortcuts(models: &[AccountModelSummary]) -> Vec<ModelShortcut> {
+    let deduped = dedup_safe_models(models);
 
     struct Draft {
         model: AccountModelSummary,
@@ -699,12 +788,12 @@ pub fn build_model_shortcuts(models: &[AccountModelSummary]) -> Vec<ModelShortcu
             let skill_name = format!("{MODEL_SKILL_PREFIX}{}", d.slug);
             let command = format!("/{skill_name}");
             let display_title = {
-                let cleaned = sanitize_single_line(&d.model.title);
+                let cleaned = sanitize_display_title(&d.model.title);
                 if cleaned.is_empty() {
                     d.model
                         .english_title
                         .as_deref()
-                        .map(sanitize_single_line)
+                        .map(sanitize_display_title)
                         .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| d.slug.clone())
                 } else {
@@ -721,7 +810,7 @@ pub fn build_model_shortcuts(models: &[AccountModelSummary]) -> Vec<ModelShortcu
                     .model
                     .english_title
                     .as_deref()
-                    .map(sanitize_single_line)
+                    .map(sanitize_display_title)
                     .filter(|s| !s.is_empty()),
                 mode_category: d.model.mode_category,
                 tier_label: d.tier_label,
@@ -913,7 +1002,7 @@ description: >-
 
 # /{BASE_SKILL_EFFORT}
 
-현재 Antigravity 대화의 Gemini 웹 중계 추론 강도만 변경한다(지금 대화의 계정·모델은 유지, 대화 상태가 없으면 「항상 중계」 기본값을 바탕으로 이 대화 상태를 만든다).
+현재 Antigravity 대화의 Gemini 웹 중계 추론 강도만 변경한다(지금 대화의 중계 켜짐/꺼짐·계정·모델은 그대로 유지하며, 대화 상태가 없으면 「항상 중계」 기본값을 바탕으로 이 대화 상태를 만든다).
 
 ## 지원 강도
 
@@ -925,31 +1014,23 @@ description: >-
 
 ## 절차
 
-1. `[TeamProxy Gemini 중계 문맥]`의 `conversation_key` 또는 `<user_information>`의 `Conversation ID`를 읽는다.
+1. `[TeamProxy Gemini 중계 문맥]`의 `conversation_key` 또는 `<user_information>`의 `Conversation ID`를 읽는다(`effort_error`가 문맥에 있으면 해당 오류를 안내하고 멈춘다).
 2. `/{BASE_SKILL_EFFORT}` 뒤의 첫 토큰(또는 `deep think` 두 단어)을 추론 강도로 읽고, 그 뒤에 질문이 있으면 분리한다. 강도가 비어 있으면 위 지원 강도 목록을 안내하고 멈춘다.
 3. 아래 명령으로 추론 강도를 저장한다(지원하지 않는 강도 값이면 명령이 오류로 거절하므로 그 오류를 그대로 안내하고 중단):
    `"{exe_cmd}" agy gemini-mcp relay effort <conversation_key> "<강도>"`
-4. 강도 뒤에 바로 질문·작업을 함께 적었으면 저장된 계정·모델과 새 강도로 `invoke_subagent(TypeName="{RELAY_AGENT_NAME}", ...)`에 즉시 넘겨 Gemini 웹의 답변을 그대로 보여 준다.
-5. 질문 없이 강도만 바꿨으면 변경된 추론 강도와 유지된 모델·계정을 한 줄로 알린다.
+4. 저장 결과의 `enabled`가 `true`이고 강도 뒤에 바로 질문·작업을 함께 적었으면 저장된 계정·모델과 새 강도로 `invoke_subagent(TypeName="{RELAY_AGENT_NAME}", ...)`에 즉시 넘겨 Gemini 웹의 답변을 그대로 보여 준다.
+5. `enabled`가 `false`이면 추론 강도만 저장되었고 중계는 꺼져 있음(`/gemini-web`으로 켜기)을 알린다. 질문 없이 강도만 바꿨으면 변경된 추론 강도와 유지된 모델·계정을 한 줄로 알린다.
 "#
     )
 }
 
-fn sanitize_model_id_arg(raw: &str) -> String {
-    raw.chars()
-        .filter(|c| !c.is_control() && !matches!(c, '"' | '\'' | '`'))
-        .collect::<String>()
-        .trim()
-        .to_string()
-}
-
 fn render_skill_model_md(exe_cmd: &str, sc: &ModelShortcut) -> String {
-    let display = sanitize_single_line(&sc.display_title);
+    let display = sanitize_display_title(&sc.display_title);
     let label = match &sc.tier_label {
         Some(tier) => format!("{display} ({tier})"),
         None => display.clone(),
     };
-    let model_id = sanitize_model_id_arg(&sc.model_id);
+    let model_id = sc.model_id.trim();
     format!(
         r#"---
 name: {skill_name}
@@ -1488,6 +1569,32 @@ fn stage_validate_and_install(
     Ok(())
 }
 
+fn plugin_op_lock_path(config_dir: &Path) -> PathBuf {
+    config_dir
+        .join("teamproxy")
+        .join("locks")
+        .join("gemini-relay-plugin.lock")
+}
+
+/// Serialize plugin install / refresh / uninstall across processes and GUI tasks so a scan-end
+/// refresh can never reinstall a plugin that a concurrent uninstall just removed.
+fn acquire_plugin_op_lock(config_dir: &Path) -> Result<crate::config::ConfigLockGuard> {
+    let tp_dir = config_dir.join("teamproxy");
+    if std::fs::symlink_metadata(&tp_dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        bail!(
+            "중계 설정·플러그인 경로가 심볼릭 링크라 따라가지 않고 멈췄습니다 — 실제 파일·폴더로 바꾼 뒤 다시 하세요"
+        );
+    }
+    let lock_path = plugin_op_lock_path(config_dir);
+    refuse_symlinks(&lock_path)?;
+    if let Some(parent) = lock_path.parent() {
+        teamproxy_platform::create_private_dir_all(parent)
+            .map_err(|_| anyhow!("중계 플러그인 잠금 폴더를 만들지 못했습니다"))?;
+    }
+    crate::config::acquire_config_lock(&lock_path, LOCK_TIMEOUT)
+        .map_err(|_| anyhow!("중계 플러그인 작업 잠금을 열지 못해 중단했습니다"))
+}
+
 /// Stage (with the supplied model shortcuts), validate, install, and enable the relay plugin
 /// using `runner`.
 ///
@@ -1499,6 +1606,7 @@ pub fn install_with_models(
     runner: &dyn AgyPluginRunner,
     models: &[AccountModelSummary],
 ) -> Result<RelayStatus> {
+    let _lock = acquire_plugin_op_lock(config_dir)?;
     let dir = plugin_dir(config_dir);
     stage_validate_and_install(&dir, exe, runner, models)?;
 
@@ -1534,8 +1642,13 @@ pub fn refresh_if_installed_with(
     runner: &dyn AgyPluginRunner,
     models: &[AccountModelSummary],
 ) -> Result<Option<RelayStatus>> {
-    let current = status_with(config_dir, true, Some(runner));
-    if !current.installed {
+    // Fast read-only check before creating any lock directory when not installed.
+    if !status_with(config_dir, true, Some(runner)).installed {
+        return Ok(None);
+    }
+    let _lock = acquire_plugin_op_lock(config_dir)?;
+    // Re-check under the shared plugin op lock so a concurrent uninstall is never undone.
+    if !status_with(config_dir, true, Some(runner)).installed {
         return Ok(None);
     }
     let dir = plugin_dir(config_dir);
@@ -1546,6 +1659,7 @@ pub fn refresh_if_installed_with(
 /// Uninstall only our plugin (`teamproxy-gemini-relay`) from Antigravity and remove our staging
 /// folder (never following symlinks).
 pub fn uninstall_with(config_dir: &Path, runner: &dyn AgyPluginRunner) -> Result<RelayStatus> {
+    let _lock = acquire_plugin_op_lock(config_dir)?;
     let removed = runner.run(&["plugin", "uninstall", PLUGIN_NAME])?;
     if !removed.success && !is_not_installed_output(&removed) {
         bail!(
@@ -1719,26 +1833,64 @@ pub fn status() -> RelayStatus {
     }
 }
 
-fn is_gemini_web_slash_cmd(lower: &str) -> bool {
-    let Some(rest) = lower.strip_prefix("/gemini-web") else {
-        return false;
-    };
-    if rest.is_empty() || rest.starts_with(char::is_whitespace) {
-        return true;
+enum SlashCmdKind<'a> {
+    OnOrOff,
+    Effort(&'a str),
+    ModelShortcut(&'a str),
+}
+
+fn classify_gemini_web_slash_cmd(input: &str) -> Option<SlashCmdKind<'_>> {
+    let (head, tail) = split_first_token(input);
+    let head_lower = head.to_ascii_lowercase();
+    let rest = head_lower.strip_prefix("/gemini-web")?;
+    if rest.is_empty() {
+        return Some(SlashCmdKind::OnOrOff);
     }
-    let Some(after_dash) = rest.strip_prefix('-') else {
-        return false;
-    };
-    let suffix = after_dash
-        .split(char::is_whitespace)
-        .next()
-        .unwrap_or("");
-    !suffix.is_empty()
-        && !suffix.starts_with('-')
-        && !suffix.ends_with('-')
-        && suffix
+    let suffix = rest.strip_prefix('-')?;
+    if suffix.is_empty()
+        || suffix.starts_with('-')
+        || suffix.ends_with('-')
+        || !suffix
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return None;
+    }
+    Some(match suffix {
+        "off" => SlashCmdKind::OnOrOff,
+        "effort" => SlashCmdKind::Effort(tail),
+        _ => SlashCmdKind::ModelShortcut(tail),
+    })
+}
+
+fn format_slash_context(
+    safe_key: &str,
+    state: Option<&RelaySessionState>,
+    from_default: bool,
+    kind: SlashCmdKind<'_>,
+) -> String {
+    let base = format_relay_context(safe_key, state, from_default);
+    let extra = match kind {
+        SlashCmdKind::OnOrOff => None,
+        SlashCmdKind::Effort(tail) => match parse_effort_command_args(tail) {
+            Ok(parsed) => Some(format!("parsed_effort={}", parsed.effort.as_str())),
+            Err(err) => Some(format!("effort_error={}", sanitize_single_line(&err.to_string()))),
+        },
+        SlashCmdKind::ModelShortcut(tail) => match parse_shortcut_command_args(tail) {
+            Ok(ShortcutCommandArgs {
+                effort: Some(e), ..
+            }) => Some(format!("parsed_effort={}", e.as_str())),
+            Ok(ShortcutCommandArgs { effort: None, .. }) => None,
+            Err(err) => Some(format!("effort_error={}", sanitize_single_line(&err.to_string()))),
+        },
+    };
+    match extra {
+        Some(tag) => {
+            let trimmed = base.strip_suffix(']').unwrap_or(&base);
+            format!("{trimmed} | {tag}]")
+        }
+        None => base,
+    }
 }
 
 fn format_opt_field(value: Option<&str>) -> String {
@@ -1911,13 +2063,12 @@ pub fn handle_pre_invocation_with_default(
         }
         Err(_) => (None, false),
     };
-    let lower = last_input.to_ascii_lowercase();
-
-    if is_gemini_web_slash_cmd(&lower) {
-        return inject_system_message(format_relay_context(
+    if let Some(kind) = classify_gemini_web_slash_cmd(last_input) {
+        return inject_system_message(format_slash_context(
             &safe_key,
             effective.as_ref(),
             from_default,
+            kind,
         ));
     }
 
@@ -3231,6 +3382,34 @@ mod tests {
         assert_eq!(disamb_cmds[4], "/gemini-web-effort-pro");
         let unique: HashSet<&str> = disamb_cmds.iter().copied().collect();
         assert_eq!(unique.len(), disamb_cmds.len());
+
+        // 4) Unsafe model ids outside `[A-Za-z0-9_-]` are dropped, and overly long / hostile
+        //    display titles are sanitized and capped.
+        let hostile = vec![
+            model_summary("$(whoami)", "Evil", Some("Evil"), Some("MODE_CATEGORY_PRO")),
+            model_summary("a`id`", "Tick", Some("Tick"), Some("MODE_CATEGORY_FAST")),
+            model_summary("id;echo", "Semi", Some("Semi"), Some("MODE_CATEGORY_ULTRA")),
+            model_summary("has space", "Space", Some("Space"), Some("MODE_CATEGORY_PRO")),
+            model_summary("bad.dot:colon", "Punct", Some("Punct"), Some("MODE_CATEGORY_PRO")),
+            model_summary(
+                "safe-id_12",
+                &format!("`\"$title {}", "가".repeat(120)),
+                Some("Safe"),
+                Some("MODE_CATEGORY_PRO"),
+            ),
+        ];
+        let safe_only = build_model_shortcuts(&hostile);
+        assert_eq!(safe_only.len(), 1);
+        assert_eq!(safe_only[0].model_id, "safe-id_12");
+        assert_eq!(safe_only[0].command, "/gemini-web-safe");
+        assert!(safe_only[0].display_title.chars().count() <= 80);
+        assert!(!safe_only[0].display_title.contains('$'));
+        assert!(!safe_only[0].display_title.contains('`'));
+        assert!(!safe_only[0].display_title.contains('"'));
+
+        // 5) Missing English title detection for legacy registries.
+        assert!(!has_models_missing_english_title(&observed));
+        assert!(has_models_missing_english_title(&no_english));
     }
 
     #[test]
@@ -3364,7 +3543,7 @@ mod tests {
         let cfg = dir.path();
         let state_dir = relay_state_dir(cfg);
 
-        // 1) Existing session preserves account & model while changing only effort.
+        // 1) Existing ON session preserves enabled=true, account & model while changing only effort.
         write_session_state(
             &state_dir,
             "conv-existing",
@@ -3385,7 +3564,62 @@ mod tests {
         assert_eq!(updated.model.as_deref(), Some("95a4c0abcba24364"));
         assert_eq!(updated.effort.as_deref(), Some("deep"));
 
-        // 2) Conversation without a session file seeds account & model from global default.
+        // 2) Existing OFF session preserves enabled=false (never silently re-enables relay!).
+        write_session_state(
+            &state_dir,
+            "conv-off",
+            &RelaySessionState {
+                enabled: false,
+                account: Some("Profile A".to_string()),
+                model: Some("95a4c0abcba24364".to_string()),
+                effort: Some("low".to_string()),
+                updated_at_ms: 110,
+            },
+        )
+        .unwrap();
+        let (_, kept_off) = update_session_effort(cfg, "conv-off", "high", 210).unwrap();
+        assert!(!kept_off.enabled, "effort update must never re-enable an OFF conversation");
+        assert_eq!(kept_off.account.as_deref(), Some("Profile A"));
+        assert_eq!(kept_off.model.as_deref(), Some("95a4c0abcba24364"));
+        assert_eq!(kept_off.effort.as_deref(), Some("high"));
+        let off_turn = json!({
+            "conversationId": "conv-off",
+            "invocationNum": 0,
+            "lastUserInput": "안녕"
+        })
+        .to_string();
+        assert_eq!(handle_pre_invocation(&state_dir, &off_turn, None), json!({}));
+
+        // 3) Conversation with no session file and no/OFF global default stays enabled=false.
+        let (_, no_def) = update_session_effort(cfg, "conv-no-default", "deep", 220).unwrap();
+        assert!(!no_def.enabled, "missing global default must not turn relay ON");
+        assert_eq!(no_def.effort.as_deref(), Some("deep"));
+        let no_def_turn = json!({
+            "conversationId": "conv-no-default",
+            "invocationNum": 0,
+            "lastUserInput": "안녕"
+        })
+        .to_string();
+        assert_eq!(handle_pre_invocation(&state_dir, &no_def_turn, None), json!({}));
+
+        write_default_state(
+            cfg,
+            &RelaySessionState {
+                enabled: false,
+                account: Some("Profile B".to_string()),
+                model: Some("797f3d0293f288ad".to_string()),
+                effort: Some("low".to_string()),
+                updated_at_ms: 140,
+            },
+        )
+        .unwrap();
+        let (_, seeded_off) = update_session_effort(cfg, "conv-def-off", "medium", 230).unwrap();
+        assert!(!seeded_off.enabled, "OFF global default must keep enabled=false");
+        assert_eq!(seeded_off.account.as_deref(), Some("Profile B"));
+        assert_eq!(seeded_off.model.as_deref(), Some("797f3d0293f288ad"));
+        assert_eq!(seeded_off.effort.as_deref(), Some("medium"));
+
+        // 4) Conversation without a session file inherits enabled=true, account & model from ON default.
         write_default_state(
             cfg,
             &RelaySessionState {
@@ -3404,7 +3638,7 @@ mod tests {
         assert_eq!(seeded.model.as_deref(), Some("797f3d0293f288ad"));
         assert_eq!(seeded.effort.as_deref(), Some("high"));
 
-        // 3) Invalid or blank effort values are rejected without modifying the saved state.
+        // 5) Invalid or blank effort values are rejected without modifying the saved state.
         for bad in ["", "   ", "turbo", "ultra"] {
             assert!(update_session_effort(cfg, "conv-existing", bad, 400).is_err(), "{bad:?}");
         }
@@ -3412,6 +3646,45 @@ mod tests {
             read_session_state(&state_dir, "conv-existing").unwrap().unwrap().effort.as_deref(),
             Some("deep")
         );
+    }
+
+    #[test]
+    fn set_default_enabled_preserves_fields_and_refuses_malformed_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path();
+
+        // Missing file + target None -> flips false -> true cleanly.
+        let first = set_default_enabled_with(cfg, None, 100).unwrap();
+        assert!(first.enabled);
+
+        // Preserve account/model/effort across explicit and toggle updates.
+        write_default_state(
+            cfg,
+            &RelaySessionState {
+                enabled: true,
+                account: Some("Profile A".to_string()),
+                model: Some("id-carbon".to_string()),
+                effort: Some("deep".to_string()),
+                updated_at_ms: 150,
+            },
+        )
+        .unwrap();
+        let off = set_default_enabled_with(cfg, Some(false), 200).unwrap();
+        assert!(!off.enabled);
+        assert_eq!(off.account.as_deref(), Some("Profile A"));
+        assert_eq!(off.model.as_deref(), Some("id-carbon"));
+        assert_eq!(off.effort.as_deref(), Some("deep"));
+
+        let flipped = set_default_enabled_with(cfg, None, 300).unwrap();
+        assert!(flipped.enabled);
+        assert_eq!(flipped.model.as_deref(), Some("id-carbon"));
+
+        // Broken JSON must return Err and never overwrite/wipe the file.
+        let def_path = relay_default_path(cfg);
+        std::fs::write(&def_path, "{broken json").unwrap();
+        let err = set_default_enabled_with(cfg, Some(false), 400).unwrap_err();
+        assert!(err.to_string().contains("JSON"), "{err}");
+        assert_eq!(std::fs::read_to_string(&def_path).unwrap(), "{broken json");
     }
 
     #[test]
@@ -3502,6 +3775,21 @@ mod tests {
             st_live.model_commands,
             ["/gemini-web-carbon", "/gemini-web-hydrogen"]
         );
+
+        // After uninstall, refresh must observe not-installed under the shared plugin op lock
+        // and never reinstall the plugin; the lock file is also released cleanly.
+        *runner.list_override.lock().unwrap() = None;
+        let after_un = uninstall_with(cfg, &runner).unwrap();
+        assert!(!after_un.installed && !pdir.exists());
+        assert_eq!(
+            refresh_if_installed_with(cfg, &exe, &runner, &models_v2).unwrap(),
+            None
+        );
+        assert!(!pdir.exists(), "refresh after uninstall must never restage or reinstall");
+        assert!(
+            !PathBuf::from(format!("{}.lock", plugin_op_lock_path(cfg).display())).exists(),
+            "plugin op lock must be released"
+        );
     }
 
     #[test]
@@ -3521,11 +3809,13 @@ mod tests {
         )
         .unwrap();
 
-        for slash in [
-            "/gemini-web-effort deep",
-            "/gemini-web-carbon deep 이 코드 분석해 줘",
-            "/gemini-web-hydrogen",
-            "/gemini-web-auto low",
+        let base = "[TeamProxy Gemini 중계 문맥 | conversation_key=conv-sc | enabled=true | account=Profile A | model=id-neon | effort=medium";
+        for (slash, expected_suffix) in [
+            ("/gemini-web-effort deep", " | parsed_effort=deep]"),
+            ("/gemini-web-effort xhigh 질문", " | parsed_effort=deep]"),
+            ("/gemini-web-carbon deep 이 코드 분석해 줘", " | parsed_effort=deep]"),
+            ("/gemini-web-hydrogen", "]"),
+            ("/gemini-web-auto low", " | parsed_effort=low]"),
         ] {
             let p = json!({
                 "conversationId": "conv-sc",
@@ -3537,12 +3827,24 @@ mod tests {
             let msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
                 .as_str()
                 .unwrap_or_else(|| panic!("{slash}: missing context"));
-            assert_eq!(
-                msg,
-                "[TeamProxy Gemini 중계 문맥 | conversation_key=conv-sc | enabled=true | account=Profile A | model=id-neon | effort=medium]",
-                "{slash}"
-            );
+            assert_eq!(msg, format!("{base}{expected_suffix}"), "{slash}");
             assert!(!msg.contains("직접 답변하지 말고"), "{slash}: {msg}");
+        }
+
+        // Invalid effort arguments surface `effort_error=` directly from the hook parser.
+        for bad_slash in ["/gemini-web-effort turbo", "/gemini-web-effort", "/gemini-web-carbon --effort=ultra"] {
+            let p = json!({
+                "conversationId": "conv-sc",
+                "invocationNum": 0,
+                "lastUserInput": bad_slash
+            })
+            .to_string();
+            let out = handle_pre_invocation(&state_dir, &p, None);
+            let msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+                .as_str()
+                .unwrap();
+            assert!(msg.contains("effort_error="), "{bad_slash}: {msg}");
+            assert!(!msg.contains("직접 답변하지 말고"), "{bad_slash}: {msg}");
         }
 
         // Malformed prefix is NOT treated as a slash command, so active relay still injects.

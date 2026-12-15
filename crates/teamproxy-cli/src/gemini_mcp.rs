@@ -541,8 +541,13 @@ fn cmd_relay_effort(conv_key: &str, raw_effort: &str, as_json: bool) -> i32 {
                 println!("{}", json!({ "ok": true, "conversation_key": safe_key, "state": state }));
             } else {
                 let effort = state.effort.as_deref().unwrap_or_else(|| parsed.as_str());
+                let off_note = if state.enabled {
+                    ""
+                } else {
+                    " (중계는 꺼져 있음 — /gemini-web으로 켜기)"
+                };
                 println!(
-                    "대화({safe_key})의 Gemini 웹 중계 추론 강도를 {effort}로 바꿨습니다 {}",
+                    "대화({safe_key})의 Gemini 웹 중계 추론 강도를 {effort}로 바꿨습니다 {}{off_note}",
                     format_relay_state_options(&state)
                 );
             }
@@ -596,16 +601,8 @@ fn cmd_relay_default_on(args: &[String], as_json: bool) -> i32 {
 
 fn cmd_relay_default_off(as_json: bool) -> i32 {
     let config_dir = teamproxy_platform::default_config_dir();
-    let prev = relay::read_default_state(&config_dir).ok().flatten();
-    let state = RelaySessionState {
-        enabled: false,
-        account: prev.as_ref().and_then(|s| s.account.clone()),
-        model: prev.as_ref().and_then(|s| s.model.clone()),
-        effort: prev.as_ref().and_then(|s| s.effort.clone()),
-        updated_at_ms: now_ms(),
-    };
-    match relay::write_default_state(&config_dir, &state) {
-        Ok(()) => {
+    match relay::set_default_enabled_with(&config_dir, Some(false), now_ms()) {
+        Ok(state) => {
             if as_json {
                 println!("{}", json!({ "ok": true, "scope": "default", "state": state }));
             } else {
@@ -680,15 +677,26 @@ fn cmd_relay(args: &[String], as_json: bool) -> i32 {
             match relay::install(&exe) {
                 Ok(st) => {
                     let notice = "전역 teamproxy-gemini MCP가 아직 활성화되어 있지 않습니다 — `teamagy gemini-mcp install`도 함께 실행하세요";
+                    let missing_english_titles = AccountsRegistry::read(&accounts::accounts_path())
+                        .ok()
+                        .flatten()
+                        .is_some_and(|reg| {
+                            relay::has_models_missing_english_title(&reg.enabled_models_union())
+                        });
+                    let english_notice = "일부 모델의 영어 이름이 없어 등급 이름으로 바로가기가 생성되었습니다 — `teamagy gemini-mcp accounts scan`으로 영어 이름 바로가기로 갱신할 수 있습니다";
                     if as_json {
                         let mut v = json!({
                             "ok": true,
                             "relay": st,
                             "mcp_registration": registration_result_json(&mcp_reg),
                             "needs_mcp_install": needs_mcp_install,
+                            "needs_rescan_for_english_names": missing_english_titles,
                         });
                         if needs_mcp_install {
                             v["notice"] = json!(notice);
+                        }
+                        if missing_english_titles {
+                            v["english_names_notice"] = json!(english_notice);
                         }
                         println!("{v}");
                     } else {
@@ -696,6 +704,9 @@ fn cmd_relay(args: &[String], as_json: bool) -> i32 {
                         println!("중계 상태: {}", st.detail);
                         if !st.model_commands.is_empty() {
                             println!("모델 바로가기: {}", st.model_commands.join(", "));
+                        }
+                        if missing_english_titles {
+                            println!("안내: {english_notice}");
                         }
                         if needs_mcp_install {
                             println!("안내: {notice}");

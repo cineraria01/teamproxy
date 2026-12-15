@@ -274,6 +274,7 @@ pub(crate) fn card_model(ui: &GeminiMcpUi) -> CardModel {
         None if ui.reading => (Vec::new(), None, None),
         None => (Vec::new(), None, Some(ACCOUNTS_EMPTY_NOTE)),
     };
+    let scanning = matches!(ui.accounts_scan, GeminiAccountsScanState::Scanning);
     let relay_idle = ui.relay_action.is_none();
     let relay_agy = ui.relay.as_ref().is_some_and(|r| r.agy_available);
     let relay_active = ui
@@ -293,10 +294,30 @@ pub(crate) fn card_model(ui: &GeminiMcpUi) -> CardModel {
         "항상 중계: 꺼짐"
     };
     let relay_default_enabled = ui.relay_default.is_some() && !ui.relay_default_busy;
+    let missing_english_titles = ui
+        .accounts
+        .as_ref()
+        .and_then(|res| res.as_ref().ok())
+        .is_some_and(|list| {
+            let enabled_models: Vec<_> = list
+                .iter()
+                .filter(|a| a.enabled)
+                .flat_map(|a| a.models.iter().cloned())
+                .collect();
+            teamproxy_core::gemini_mcp::relay::has_models_missing_english_title(&enabled_models)
+        });
     let relay_model_commands = if relay_idle {
         ui.relay.as_ref().and_then(|r| {
             if !r.model_commands.is_empty() {
-                Some(format!("모델 바로가기: {}", r.model_commands.join(" · ")))
+                let suffix = if missing_english_titles {
+                    " (일부 등급 이름 · 「EGO에서 계정 찾기」로 갱신)"
+                } else {
+                    ""
+                };
+                Some(format!(
+                    "모델 바로가기: {}{suffix}",
+                    r.model_commands.join(" · ")
+                ))
             } else if r.installed && r.enabled {
                 Some("모델 바로가기: 없음 · 「EGO에서 계정 찾기」 후 자동 생성됩니다".to_string())
             } else {
@@ -326,13 +347,13 @@ pub(crate) fn card_model(ui: &GeminiMcpUi) -> CardModel {
             None
         },
         relay_model_commands,
-        relay_install_enabled: relay_idle && relay_agy && !relay_active,
-        relay_uninstall_enabled: relay_idle && relay_removable,
+        relay_install_enabled: relay_idle && !scanning && relay_agy && !relay_active,
+        relay_uninstall_enabled: relay_idle && !scanning && relay_removable,
         relay_default_on,
         relay_default_label,
         relay_default_enabled,
         check_enabled: !ego_busy,
-        scan_enabled: !ego_busy && !ui.account_busy,
+        scan_enabled: !ego_busy && !ui.account_busy && relay_idle,
         recheck_enabled: idle && !ui.reading,
         register_label: if ours && !current { "다시 등록" } else { "등록" },
         register_enabled: idle
@@ -809,6 +830,7 @@ mod tests {
             needs_login: 1,
             failed: 1,
             relay: None,
+            relay_warning: None,
         });
         let m = card_model(&ui);
         assert_eq!(m.accounts_empty_note, None);
@@ -968,8 +990,40 @@ mod tests {
             installing.relay,
             ("중계 모드(Antigravity): 설치하는 중…".to_string(), Tone::Neutral)
         );
-        assert!(!installing.relay_install_enabled && !installing.relay_uninstall_enabled);
+        assert!(
+            !installing.relay_install_enabled
+                && !installing.relay_uninstall_enabled
+                && !installing.scan_enabled
+        );
         assert_eq!(installing.relay_model_commands, None);
+
+        // Scanning accounts disables relay install/uninstall buttons to prevent races.
+        let mut scanning_ui = with_relay(sample_relay(true, true, true));
+        assert!(scanning_ui.begin_scan());
+        let scanning_model = card_model(&scanning_ui);
+        assert!(!scanning_model.relay_install_enabled && !scanning_model.relay_uninstall_enabled);
+
+        // Legacy accounts lacking englishTitle surface a rescan hint alongside model commands.
+        let mut legacy_ui = with_relay(sample_relay_with_models(
+            true,
+            true,
+            true,
+            &["/gemini-web-ultra"],
+        ));
+        let mut legacy_acc = sample_account("P", "알파", "al…@example.com", AccountMode::Agent, 1);
+        legacy_acc.models = vec![teamproxy_core::gemini_mcp::AccountModelSummary {
+            id: "95a4c0abcba24364".to_string(),
+            title: "카본".to_string(),
+            english_title: None,
+            mode_category: Some("MODE_CATEGORY_ULTRA".to_string()),
+        }];
+        legacy_ui.accounts = Some(Ok(vec![legacy_acc]));
+        assert!(
+            card_model(&legacy_ui)
+                .relay_model_commands
+                .unwrap()
+                .contains("EGO에서 계정 찾기")
+        );
     }
 
     #[test]
@@ -1108,6 +1162,7 @@ mod tests {
                 needs_login: 1,
                 failed: 1,
                 relay: None,
+                relay_warning: None,
             },
             GeminiAccountsScanOutcome::Unavailable("없음".into()),
             GeminiAccountsScanOutcome::Failed("실패".into()),
@@ -1284,6 +1339,7 @@ mod tests {
                     needs_login: 1,
                     failed: 1,
                     relay: None,
+                    relay_warning: None,
                 });
                 ui.apply_check(EgoCheckOutcome::Unavailable("없음".to_string()));
                 let model = card_model(&ui);
