@@ -155,6 +155,52 @@ mod tests {
 
     const WINDOW: Size = Size::new(1180.0, 640.0);
 
+    #[tokio::test]
+    async fn a_long_gateway_error_can_scroll_to_the_submit_button_at_minimum_size() {
+        use iced::advanced::renderer::Headless;
+        let renderer = iced::Renderer::new(iced::Font::DEFAULT, iced::Pixels(16.0), Some("tiny-skia"))
+            .await.unwrap();
+        let mut st = AppState::initial();
+        st.selected_pool = PoolKind::Gateway;
+        let _ = st.update(Message::OpenAddAccountModal);
+        let seq = st.add_modal.as_ref().unwrap().seq;
+        let on_error = st.update(Message::LoginEvent(seq,
+            crate::backend::LoginStreamEvent::Finished(Err("설정 파일 저장 실패 ".repeat(80)))));
+        assert_eq!(on_error.units(), 1, "bring the error and retry button into view");
+        let mut ui = modals::add_account_modal(&st, st.add_modal.as_ref().unwrap());
+        let mut tree = Tree::new(ui.as_widget());
+        let size = Size::new(920.0 / 1.25, 620.0 / 1.25);
+        let node = ui.as_widget_mut().layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, size));
+        let mut probe = ScrollProbe::default();
+        ui.as_widget_mut().operate(&mut tree, Layout::new(&node), &renderer, &mut probe);
+        assert!(probe.found.iter().any(|s| s.id.as_ref() == Some(&crate::state::ACCOUNT_FORM_SCROLL)
+            && s.content_bounds.height > s.bounds.height && s.bounds.height > 0.0
+            && s.bounds.y + s.bounds.height <= size.height));
+    }
+
+    #[tokio::test]
+    async fn install_actions_and_query_errors_are_readable_at_minimum_size() {
+        use iced::advanced::renderer::Headless;
+        let renderer = iced::Renderer::new(iced::Font::DEFAULT, iced::Pixels(16.0), Some("tiny-skia"))
+            .await.unwrap();
+        let mut st = AppState::initial();
+        st.nav_tab = NavTab::Install;
+        st.install_error = Some("조회 거부".to_string());
+        st.install.bin_dir = "한글이포함된긴폴더".repeat(10);
+        let mut ui = view(&st);
+        let mut tree = Tree::new(ui.as_widget());
+        let size = Size::new(920.0 / 1.25, 620.0 / 1.25);
+        let node = ui.as_widget_mut().layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, size));
+        let mut probe = TextProbe::default();
+        ui.as_widget_mut().operate(&mut tree, Layout::new(&node), &renderer, &mut probe);
+        assert!(probe.found.iter().any(|(text, _)| text.contains("조회 거부")));
+        for label in ["설치 / 갱신", "다시 확인", "자동 업데이트 켜짐", "업데이트 확인"] {
+            let (_, bounds) = probe.found.iter().find(|(t, _)| t == label).unwrap();
+            assert!(bounds.width > 0.0 && bounds.x + bounds.width <= size.width
+                && bounds.height <= 2.0 * 16.0, "{label}: {bounds:?}");
+        }
+    }
+
     #[derive(Default)]
     struct RootUi {
         tree: Option<Tree>,
@@ -514,7 +560,6 @@ mod tests {
                 overviews: st.overviews.clone(),
                 detail: st.detail.clone(),
                 shared_byok: st.shared_byok.clone(),
-                install: None,
             },
         );
         assert_kept(&mut ui, &st, "snapshot loaded during scan");
@@ -560,7 +605,6 @@ mod tests {
                 overviews: st.overviews.clone(),
                 detail: st.detail.clone(),
                 shared_byok: st.shared_byok.clone(),
-                install: None,
             },
         );
         assert!(st.toast.is_none());

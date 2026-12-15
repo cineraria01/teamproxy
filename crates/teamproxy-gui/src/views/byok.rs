@@ -317,7 +317,7 @@ fn shared_byok_card<'a>(
             )
             .padding([6, 10])
             .style(theme::btn_secondary(mode))
-            .on_press(Message::ToggleShowSharedByokKey),
+            .on_press_maybe(shared.has_key.then_some(Message::ToggleShowSharedByokKey)),
             button(text("키 복사").size(12))
                 .padding([6, 12])
                 .style(theme::btn_primary(mode))
@@ -362,31 +362,33 @@ fn shared_byok_card<'a>(
         );
     }
 
-    let auth_controls = row![
-        text_input("아이디 입력 (예: teamproxy)", &state.shared_auth_user_input)
-            .padding(9)
-            .style(theme::input_style(mode))
-            .on_input(Message::SharedByokUserChanged)
-            .on_submit_maybe((!busy).then_some(Message::SubmitSharedByokAuth)),
-        text_input("비밀번호 입력", &state.shared_auth_pass_input)
-            .secure(true)
-            .padding(9)
-            .style(theme::input_style(mode))
-            .on_input(Message::SharedByokPasswordChanged)
-            .on_submit_maybe((!busy).then_some(Message::SubmitSharedByokAuth)),
-        button(text("저장").size(12))
-            .padding([9, 16])
-            .style(theme::btn_primary(mode))
-            .on_press_maybe((!busy).then_some(Message::SubmitSharedByokAuth)),
-        button(text("해제").size(12))
-            .padding([9, 14])
-            .style(theme::btn_danger(mode))
-            .on_press_maybe(
-                (!busy && shared.basic_auth_enabled).then_some(Message::ClearSharedByokAuth),
-            ),
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center);
+    let auth_controls = column![
+        row![
+            text_input("아이디", &state.shared_auth_user_input)
+                .padding(9)
+                .style(theme::input_style(mode))
+                .on_input(Message::SharedByokUserChanged)
+                .on_submit_maybe((!busy).then_some(Message::SubmitSharedByokAuth)),
+            text_input("비밀번호 입력", &state.shared_auth_pass_input)
+                .secure(true)
+                .padding(9)
+                .style(theme::input_style(mode))
+                .on_input(Message::SharedByokPasswordChanged)
+                .on_submit_maybe((!busy).then_some(Message::SubmitSharedByokAuth)),
+        ].spacing(8),
+        row![
+            button(text("인증 저장").size(12))
+                .padding([9, 16])
+                .style(theme::btn_primary(mode))
+                .on_press_maybe((!busy).then_some(Message::SubmitSharedByokAuth)),
+            button(text("인증 해제").size(12))
+                .padding([9, 14])
+                .style(theme::btn_danger(mode))
+                .on_press_maybe(
+                    (!busy && shared.basic_auth_enabled).then_some(Message::ClearSharedByokAuth),
+                ),
+        ].spacing(8),
+    ].spacing(8);
 
     let mut urls_col = column![].spacing(6);
     for pool in PoolKind::ALL {
@@ -432,7 +434,7 @@ fn shared_byok_card<'a>(
             master_key_box,
             rule::horizontal(1).style(theme::divider_style(mode)),
             auth_header,
-            text("순수 Rust PBKDF2-HMAC-SHA256 해시로 안전하게 저장되며, 저장 직후 비밀번호 입력란은 자동으로 비워집니다.")
+            text("비밀번호는 해시로 저장합니다. 저장에 실패하면 입력한 내용을 유지합니다.")
                 .size(11)
                 .color(p.text_dim),
             auth_controls,

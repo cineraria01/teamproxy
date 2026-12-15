@@ -366,6 +366,7 @@ pub struct InstallPoolStatus {
     pub cli_name: String,
     pub link_installed: bool,
     pub service_label: String,
+    pub service_error: Option<String>,
     pub service_installed: bool,
     pub service_running: bool,
     pub config_exists: bool,
@@ -451,7 +452,6 @@ pub struct DashboardSnapshot {
     pub overviews: Vec<PoolOverview>,
     pub detail: PoolDetailSnapshot,
     pub shared_byok: SharedByokViewState,
-    pub install: Option<InstallViewState>,
 }
 
 #[derive(Debug, Clone)]
@@ -677,18 +677,11 @@ pub async fn enable_always_on_mode() -> Result<AlwaysOnOutcome, String> {
         .map(|_| "CLI 명령 설치".to_string())
         .map_err(|e| format!("CLI 명령 설치 실패: {e} — 설치 탭에서 다시 시도하세요"));
     let started = autostart_active_pool_servers().await;
-    run_blocking("GUI 설정 저장", || {
-        modify_gui_preferences(|p| p.always_on = true)
-            .map(|_| ())
-            .map_err(|e| format!("GUI 설정 저장 실패: {e}"))
-    })
-    .await?;
-    Ok(always_on_enabled_outcome(cli, started))
+    let saved = persist_gui_preferences(|p| p.always_on = true).await;
+    Ok(finish_always_on(always_on_enabled_outcome(cli, started), saved))
 }
 
-/// Result of turning Always-On on: it is on (autostart registered, preference saved), and
-/// `partial_failure` says a follow-up step (CLI install, a pool server start) failed — the UI
-/// keeps Always-On on but shows `message` as an error.
+/// Once OS registration has changed, follow-up failures are partial outcomes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AlwaysOnOutcome {
     pub message: String,
@@ -713,15 +706,27 @@ fn always_on_enabled_outcome(
     }
 }
 
-pub async fn disable_always_on_mode() -> Result<String, String> {
+fn finish_always_on(
+    mut outcome: AlwaysOnOutcome,
+    saved: Result<(), String>,
+) -> AlwaysOnOutcome {
+    if let Err(err) = saved {
+        outcome.partial_failure = true;
+        outcome.message.push_str(&format!(" {}. 로그인 자동 시작 변경은 적용됐습니다.", redact_log_line(&err)));
+    }
+    outcome
+}
+
+pub async fn disable_always_on_mode() -> Result<AlwaysOnOutcome, String> {
     run_blocking("항상 켜두기 해제", || {
-        autostart_disable().map_err(|e| format!("OS 자동 실행 해제 실패: {e}"))?;
-        modify_gui_preferences(|p| p.always_on = false)
-            .map(|_| ())
-            .map_err(|e| format!("GUI 설정 저장 실패: {e}"))
+        autostart_disable().map_err(|e| format!("OS 자동 실행 해제 실패: {e}"))
     })
     .await?;
-    Ok("항상 켜두기를 껐습니다 (로그인 시 자동 실행 해제 · 창을 닫으면 트레이에 남고, 트레이 메뉴 「종료」로 완전히 끝낼 수 있습니다).".to_string())
+    let saved = persist_gui_preferences(|p| p.always_on = false).await;
+    Ok(finish_always_on(AlwaysOnOutcome {
+        message: "로그인 자동 시작을 껐습니다. 실행 중인 앱은 트레이 메뉴에서 종료할 수 있습니다.".into(),
+        partial_failure: false,
+    }, saved))
 }
 
 /// Run blocking OS / file work off the async runtime; a panicked or cancelled job is reported
@@ -2098,11 +2103,47 @@ fn offline_subscription_error_reason(pool: PoolKind, acct: &AccountConfig) -> Op
     }
 }
 
-fn collect_install_status() -> InstallViewState {
+fn install_pool_status(
+    pool: PoolKind,
+    bin_dir: &Path,
+    cfg_dir: &Path,
+    services: &impl ServiceOps,
+) -> InstallPoolStatus {
+    let is_win = platform_name() == "windows";
+    let cli_name = pool.cli_name().to_string();
+    let link_path = if is_win {
+        bin_dir.join(format!("{cli_name}.cmd"))
+    } else {
+        bin_dir.join(&cli_name)
+    };
+    let link_installed = link_path.is_file();
+    let label = ServiceConfig::default_label(pool.pool_key());
+    let (svc, service_error) = match services.status(&label) {
+        Ok(status) => (Some(status), None),
+        Err(err) => (None, Some(redact_log_line(&err))),
+    };
+    let cfg_exists = pool_config_path(cfg_dir, pool).is_file();
+    InstallPoolStatus {
+        pool,
+        cli_name,
+        link_installed,
+        service_label: label,
+        service_error,
+        service_installed: svc.as_ref().is_some_and(|s| s.installed),
+        service_running: svc.as_ref().is_some_and(|s| {
+            service_running_verified(s.running, s.pid, is_process_alive)
+        }),
+        config_exists: cfg_exists,
+        log_path: server_log_path(pool).to_string_lossy().to_string(),
+        // `service_status` already detected them; no second OS query.
+        legacy_services: svc.map(|s| s.legacy).unwrap_or_default(),
+    }
+}
+
+fn collect_install_status() -> Result<InstallViewState, String> {
     let bin_dir = default_bin_dir();
     let cfg_dir = default_config_dir();
     let teamproxy_bin = find_teamproxy_cli_bin().map(|p| p.to_string_lossy().to_string());
-    let is_win = platform_name() == "windows";
 
     // Probe all 6 OS services concurrently so Windows `schtasks` calls don't serialize 6x.
     let pools = std::thread::scope(|s| {
@@ -2111,46 +2152,21 @@ fn collect_install_status() -> InstallViewState {
             .map(|&pool| {
                 let bin_dir = &bin_dir;
                 let cfg_dir = &cfg_dir;
-                s.spawn(move || {
-                    let cli_name = pool.cli_name().to_string();
-                    let link_path = if is_win {
-                        bin_dir.join(format!("{cli_name}.cmd"))
-                    } else {
-                        bin_dir.join(&cli_name)
-                    };
-                    let link_installed = link_path.symlink_metadata().is_ok() || link_path.exists();
-                    let label = ServiceConfig::default_label(pool.pool_key());
-                    let svc = service_status(&label).ok();
-                    let cfg_exists = pool_config_path(cfg_dir, pool).exists();
-                    InstallPoolStatus {
-                        pool,
-                        cli_name,
-                        link_installed,
-                        service_label: label,
-                        service_installed: svc.as_ref().is_some_and(|s| s.installed),
-                        service_running: svc.as_ref().is_some_and(|s| {
-                            service_running_verified(s.running, s.pid, is_process_alive)
-                        }),
-                        config_exists: cfg_exists,
-                        log_path: server_log_path(pool).to_string_lossy().to_string(),
-                        // `service_status` already detected them; no second OS query.
-                        legacy_services: svc.map(|s| s.legacy).unwrap_or_default(),
-                    }
-                })
+                s.spawn(move || install_pool_status(pool, bin_dir, cfg_dir, &OsServices))
             })
             .collect();
         handles
             .into_iter()
-            .filter_map(|h| h.join().ok())
-            .collect()
-    });
+            .map(|h| h.join().map_err(|_| "서비스 조회 작업이 중단됐습니다".to_string()))
+            .collect::<Result<Vec<_>, _>>()
+    })?;
 
-    InstallViewState {
+    Ok(InstallViewState {
         bin_dir: bin_dir.to_string_lossy().to_string(),
         config_dir: cfg_dir.to_string_lossy().to_string(),
         teamproxy_bin,
         pools,
-    }
+    })
 }
 
 /// A service counts as running only when its reported PID (if any) is still alive: a stale PID
@@ -2160,10 +2176,8 @@ fn service_running_verified(running: bool, pid: Option<u32>, alive: impl Fn(u32)
 }
 
 /// Async off-thread wrapper for install/service status (invoked only on boot and Install tab).
-pub async fn fetch_install_status() -> InstallViewState {
-    tokio::task::spawn_blocking(collect_install_status)
-        .await
-        .unwrap_or_default()
+pub async fn fetch_install_status() -> Result<InstallViewState, String> {
+    run_blocking("설치 상태 확인", collect_install_status).await
 }
 
 // ── External AI CLI (claude · codex · agy · grok · cursor-agent) ────────────────────────────
@@ -2683,7 +2697,6 @@ pub async fn fetch_dashboard_snapshot(selected_pool: PoolKind) -> DashboardSnaps
         overviews,
         detail: selected_detail,
         shared_byok,
-        install: None,
     }
 }
 
@@ -7341,6 +7354,47 @@ mod tests {
     }
 
     /// `bin_dir` holds the `name` command in this OS's form (`name` link, `name.cmd` shim).
+    #[test]
+    fn changed_os_registration_survives_a_failed_preference_write() {
+        for enabled in [true, false] {
+            let dir = unique_temp_dir(if enabled { "on-write" } else { "off-write" });
+            let file = dir.join("not-a-directory");
+            std::fs::write(&file, b"keep").unwrap();
+            let saved = modify_gui_preferences_at(&file.join("prefs.json"), |p| p.always_on = enabled)
+                .map(|_| ()).map_err(|e| format!("GUI 설정 저장 실패: {e}"));
+            assert!(saved.is_err());
+            let result = finish_always_on(AlwaysOnOutcome {
+                message: "OS 변경 완료".into(),
+                partial_failure: false,
+            }, saved);
+            assert!(result.partial_failure && result.message.contains("OS 변경 완료"));
+            assert!(result.message.contains("저장 실패"));
+            assert_eq!(std::fs::read(file).unwrap(), b"keep");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn install_status_follows_file_links_and_distinguishes_a_failed_query() {
+        let (dir, target, bin, cfg) = install_layout("install-status");
+        let pool = PoolKind::Codex;
+        let absent = FakeServices::new(Ok(service_state(false, false)));
+        let failed = FakeServices::new(Err("서비스 조회 거부".into()));
+        let link = create_multicall_link(&target, &bin, pool.cli_name()).unwrap();
+        let installed = install_pool_status(pool, &bin, &cfg, &absent);
+        assert!(installed.link_installed && !installed.service_installed && installed.service_error.is_none());
+        if link.is_symlink() {
+            std::fs::remove_file(&target).unwrap();
+            assert!(!install_pool_status(pool, &bin, &cfg, &absent).link_installed);
+        }
+        std::fs::remove_file(&link).unwrap();
+        std::fs::create_dir(&link).unwrap();
+        assert!(!install_pool_status(pool, &bin, &cfg, &absent).link_installed);
+        let unknown = install_pool_status(pool, &bin, &cfg, &failed);
+        assert_eq!(unknown.service_error.as_deref(), Some("서비스 조회 거부"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     fn alias_installed(bin_dir: &Path, name: &str) -> bool {
         std::fs::read_dir(bin_dir).unwrap().flatten().any(|e| {
             let file = e.file_name().to_string_lossy().into_owned();

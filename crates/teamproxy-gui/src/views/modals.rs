@@ -3,13 +3,13 @@
 use crate::backend::{default_import_hint, pool_display_label};
 use crate::state::{
     AddAccountModalState, AddAccountTab, AppState, ConfirmAction, LoginFlowState, LoginPreflight,
-    Message, Toast,
+    Message, Toast, ACCOUNT_FIRST_FIELD, ACCOUNT_FORM_SCROLL,
 };
 use crate::theme::{self, AppThemeMode};
 use crate::views::busy;
 use crate::views::install::cli_install_controls;
 use teamproxy_core::cli_tools::{external_cli_for_pool, oauth_login_blocked_without_cli};
-use iced::widget::{button, checkbox, column, container, opaque, row, rule, space, text, text_input};
+use iced::widget::{button, checkbox, column, container, opaque, row, rule, scrollable, space, text, text_input};
 use iced::{Alignment, Element, Length};
 use teamproxy_core::config::PoolKind;
 use teamproxy_core::providers::gateway::GatewayPreset;
@@ -25,7 +25,7 @@ where
     let fg = if toast.is_error { p.danger } else { p.success };
     container(
         row![
-            text(&toast.message).size(13).color(fg),
+            text(&toast.message).size(13).color(fg).wrapping(text::Wrapping::WordOrGlyph).width(Length::Fill),
             button(text("닫기").size(11))
                 .padding([3, 8])
                 .style(theme::btn_secondary(mode))
@@ -35,6 +35,7 @@ where
         .align_y(Alignment::Center),
     )
     .padding([10, 14])
+    .max_width(550)
     .style(theme::toast_style(mode, toast.is_error))
     .into()
 }
@@ -64,20 +65,9 @@ pub fn add_account_modal<'a>(
     ]
     .align_y(Alignment::Center);
 
-    let card = if modal.pool == PoolKind::Gateway {
-        container(
-            column![
-                header,
-                rule::horizontal(1).style(theme::divider_style(mode)),
-                gateway_add_body(mode, modal, busy),
-            ]
-            .spacing(14),
-        )
-        .width(560)
-        .padding(22)
-        .style(theme::modal_card_style(mode))
+    let body = if modal.pool == PoolKind::Gateway {
+        gateway_add_body(mode, modal, busy)
     } else {
-        // Tabs: Browser Login, Import CLI, and API Key only when adding a new Claude account.
         let mut tabs = row![
             button(text("① 브라우저 로그인").size(12))
                 .padding([7, 12])
@@ -118,19 +108,27 @@ pub fn add_account_modal<'a>(
             AddAccountTab::ApiKey => browser_login_tab(mode, modal, login_allowed),
         };
 
-        let mut col = column![header, rule::horizontal(1).style(theme::divider_style(mode))]
-            .spacing(14);
+        let mut col = column![].spacing(14);
         if let Some(card) = cli_preflight_card(state, modal, preflight) {
             col = col.push(card);
         }
-        container(col.push(tabs).push(body))
-        .width(560)
-        .padding(22)
-        .style(theme::modal_card_style(mode))
+        col.push(tabs).push(body).into()
     };
+
+    let card = container(column![
+        header,
+        rule::horizontal(1).style(theme::divider_style(mode)),
+        scrollable(container(body).padding(iced::Padding::new(0.0).right(12)).width(Length::Fill))
+            .id(ACCOUNT_FORM_SCROLL)
+            .style(theme::scrollable_style(mode)),
+    ].spacing(14))
+    .width(560)
+    .padding(22)
+    .style(theme::modal_card_style(mode));
 
     opaque(
         container(card)
+            .padding(12)
             .width(Length::Fill)
             .height(Length::Fill)
             .align_x(Alignment::Center)
@@ -190,6 +188,7 @@ fn gateway_add_body<'a>(
         preset_row,
         text("Base URL").size(12).color(p.text_muted),
         text_input(url_placeholder, &modal.gateway_url)
+            .id(ACCOUNT_FIRST_FIELD)
             .padding(10)
             .style(theme::input_style(mode))
             .on_input(Message::GatewayUrlChanged)
@@ -242,7 +241,7 @@ fn gateway_add_body<'a>(
 /// Squared error notice inside a modal (multi-line messages must not be clipped by a pill).
 fn error_box<'a>(mode: AppThemeMode, message: String) -> Element<'a, Message> {
     let p = theme::palette(mode);
-    container(text(message).size(12).color(p.danger))
+    container(text(message).size(12).color(p.danger).wrapping(text::Wrapping::WordOrGlyph))
         .width(Length::Fill)
         .padding([8, 12])
         .style(theme::alert_box_style(p.danger_soft, p.danger))
@@ -507,7 +506,7 @@ fn account_name_input<'a>(
     if modal.is_reauth {
         input.into()
     } else {
-        input.on_input(Message::AddModalNameChanged).into()
+        input.id(ACCOUNT_FIRST_FIELD).on_input(Message::AddModalNameChanged).into()
     }
 }
 
@@ -520,7 +519,8 @@ fn import_tab<'a>(
     let hint = default_import_hint(modal.pool);
     let submit = busy.is_none().then_some(Message::SubmitImportAccount);
     let mut col = column![
-        text(format!("기본 가져오기 경로: {hint}"))
+        text(format!("기본 가져오기 경로  {hint}"))
+            .wrapping(text::Wrapping::WordOrGlyph)
             .size(12)
             .color(p.accent),
         account_name_label(modal, "계정 이름 (비워 두면 자동 부여)", p.text_muted),
@@ -642,7 +642,8 @@ pub fn confirm_modal<'a>(
     let card = container(
         column![
             text(title).size(17).color(p.text),
-            text(body).size(13).color(p.text_muted),
+            scrollable(text(body).size(13).color(p.text_muted).wrapping(text::Wrapping::WordOrGlyph))
+                .style(theme::scrollable_style(mode)),
             row![
                 space::horizontal(),
                 button(text("취소").size(13))
@@ -664,6 +665,7 @@ pub fn confirm_modal<'a>(
 
     opaque(
         container(card)
+            .padding(12)
             .width(Length::Fill)
             .height(Length::Fill)
             .align_x(Alignment::Center)
