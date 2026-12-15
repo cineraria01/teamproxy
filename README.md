@@ -131,12 +131,12 @@ teamagy gemini-mcp uninstall   # 등록 해제
 **Gemini 웹 MCP 쓰는 법**
 
 1. [EGO 브라우저](https://lite.ego.app/)를 설치하고, EGO에서 Gemini(gemini.google.com)에 직접 로그인합니다.
-2. TeamProxy 앱 Google 화면의 「Gemini 웹 MCP」 카드에서 「EGO 연결 확인」 → 「등록」을 누릅니다(또는 `teamagy gemini-mcp install`). TeamProxy 서버는 켜지 않아도 됩니다.
-3. Antigravity를 다시 열고 이렇게 맡깁니다:
+2. TeamProxy 앱 사이드바 「Antigravity」 화면의 「Gemini 웹 MCP」 카드에서 「EGO 연결 확인」 → 「등록」을 누릅니다(또는 `teamagy gemini-mcp install`). TeamProxy 서버는 켜지 않아도 됩니다.
+3. Antigravity를 다시 열고 `/mcp`에서 `teamproxy-gemini` 도구 5개가 보이면 이렇게 맡깁니다(도구 사용은 Antigravity가 물을 때 직접 허용):
 
    > Gemini 웹 에이전트에게 이 저장소의 README를 요약해 달라고 맡기고 결과를 가져와 줘.
 
-Antigravity가 직접 맡긴 작업만 보냅니다. 등록을 해제하거나 Antigravity에서 끄면 다음 요청부터 보내지 않습니다. 로그인은 EGO에서 본인이 하며, TeamProxy는 쿠키나 세션을 읽거나 저장하지 않습니다. 출처 고지는 `THIRD_PARTY_NOTICES.txt`에 있습니다.
+Antigravity가 직접 맡긴 작업만 보내고, 한 번에 한 작업만 처리합니다(진행 중이면 바쁘다고 알려 줍니다). 등록을 해제하거나 Antigravity에서 끄면 진행 중인 작업도 다음 요청부터 보내지 않습니다. 로그인은 EGO에서 본인이 하며, TeamProxy는 쿠키나 세션을 읽거나 저장하지 않습니다. 출처 고지는 `THIRD_PARTY_NOTICES.txt`에 있습니다.
 
 ---
 

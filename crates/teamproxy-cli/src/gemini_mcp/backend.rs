@@ -1,10 +1,12 @@
 //! What the MCP tools talk to: a [`WebBackend`] (the Gemini web, or a fake in tests) and the
-//! registration [`Gate`] checked before every web request.
+//! registration [`Gate`] — checked when a tool is called and again, through [`SendCheck`],
+//! right before every request a backend sends.
 
 use serde_json::Value;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use teamproxy_core::gemini_mcp::registration::{self, Registration};
 
@@ -26,23 +28,28 @@ impl WebFailure {
     }
 }
 
-/// One finished answer: the model that answered (as JSON, when known) and the text.
-#[derive(Debug, Clone, PartialEq)]
+/// One finished answer: the model name the web itself reported (`modelAttributionName`, may
+/// differ from the one asked for; `None` when it gave none) and the text.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebReply {
-    pub model: Option<Value>,
+    pub answered_by: Option<String>,
     pub text: String,
 }
 
-/// The Gemini web agent as the tools see it. Dropping an [`WebBackend::ask`] future cancels
-/// the turn.
+/// The ON/OFF check a backend calls right before every request it sends (after any wait for
+/// the browser). `Err` = do not send; the backend fails with kind `disabled` and this message.
+pub type SendCheck = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
+
+/// The Gemini web agent as the tools see it. Dropping a returned future cancels the call.
 pub trait WebBackend: Send + Sync + 'static {
     /// Whether the web can be reached at all (EGO installed); no network.
     fn availability(&self) -> Result<(), WebFailure>;
     /// The models the signed-in account offers right now (each a JSON object with an `id`).
-    fn list_models(&self) -> BoxFuture<'_, Result<Vec<Value>, WebFailure>>;
+    fn list_models(&self, check: SendCheck) -> BoxFuture<'_, Result<Vec<Value>, WebFailure>>;
     /// Ask once. `effort` was validated by the tool layer.
     fn ask(
         &self,
+        check: SendCheck,
         model: Option<String>,
         prompt: String,
         effort: Option<String>,
@@ -83,5 +90,11 @@ impl Gate {
             Ok(r) => Err(format!("{GATE_CLOSED} (현재 상태: {})", r.label_ko())),
             Err(e) => Err(format!("{GATE_CLOSED} (등록 상태를 읽지 못함: {e})")),
         }
+    }
+
+    /// [`Gate::check`] as the backend's [`SendCheck`].
+    pub fn send_check(&self) -> SendCheck {
+        let gate = self.clone();
+        Arc::new(move || gate.check())
     }
 }

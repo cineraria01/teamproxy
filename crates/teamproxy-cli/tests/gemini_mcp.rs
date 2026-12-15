@@ -14,9 +14,10 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Semaphore;
 
 use teamproxy_cli::gemini_mcp::{
-    handle_line, serve, BoxFuture, Gate, GeminiService, Limits, WebBackend, WebFailure, WebReply,
-    GATE_CLOSED, PROTOCOL_VERSIONS, TOOL_NAMES,
+    handle_line, serve, BoxFuture, Gate, GeminiService, Limits, SendCheck, WebBackend, WebFailure,
+    WebReply, GATE_CLOSED, PROTOCOL_VERSIONS, TOOL_NAMES,
 };
+use std::sync::atomic::AtomicBool;
 use teamproxy_core::gemini_mcp::registration::{self, SERVE_ARGS, SERVER_NAME};
 use teamproxy_testkit::{wait_child, wait_until, within};
 
@@ -26,8 +27,18 @@ use teamproxy_testkit::{wait_child, wait_until, within};
 struct Calls {
     asks: AtomicUsize,
     models: AtomicUsize,
-    /// `ask` futures dropped before they finished (cancelled).
+    /// Requests that passed the send check and went out (what the web saw).
+    sends: AtomicUsize,
+    /// `ask` / `list_models` futures dropped before they finished (cancelled).
     dropped: AtomicUsize,
+}
+
+/// The fake's one "send": the registration check right before it, exactly where the live web
+/// checks it (after any wait), then the count.
+fn send(calls: &Calls, check: &SendCheck) -> Result<(), WebFailure> {
+    check().map_err(|m| WebFailure::new("disabled", m))?;
+    calls.sends.fetch_add(1, Ordering::SeqCst);
+    Ok(())
 }
 
 /// Counts a drop unless disarmed (the future finished on its own).
@@ -44,17 +55,24 @@ impl Drop for DropProbe {
     }
 }
 
-/// Prompt `hold` waits for a `release` permit, `approve` asks the user, `fail` is rate limited,
-/// anything else answers at once.
+/// Prompt `hold` waits for a `release` permit (like a turn waiting for the browser), `approve`
+/// asks the user, `fail` is rate limited, anything else answers at once. With `hold_models`
+/// the model list waits for a permit too.
 struct FakeWeb {
     calls: Arc<Calls>,
     release: Arc<Semaphore>,
     installed: bool,
+    hold_models: Arc<AtomicBool>,
 }
 
 impl FakeWeb {
     fn new() -> Self {
-        Self { calls: Arc::default(), release: Arc::new(Semaphore::new(0)), installed: true }
+        Self {
+            calls: Arc::default(),
+            release: Arc::new(Semaphore::new(0)),
+            installed: true,
+            hold_models: Arc::default(),
+        }
     }
 }
 
@@ -67,29 +85,42 @@ impl WebBackend for FakeWeb {
         }
     }
 
-    fn list_models(&self) -> BoxFuture<'_, Result<Vec<Value>, WebFailure>> {
+    fn list_models(&self, check: SendCheck) -> BoxFuture<'_, Result<Vec<Value>, WebFailure>> {
         self.calls.models.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async { Ok(vec![json!({"id": "m-fast", "title": "Fast"}), json!({"id": "m-pro", "title": "Pro"})]) })
+        let calls = self.calls.clone();
+        let release = self.release.clone();
+        let hold = self.hold_models.load(Ordering::SeqCst);
+        Box::pin(async move {
+            let mut probe = DropProbe { calls: calls.clone(), armed: true };
+            if hold {
+                release.acquire().await.unwrap().forget();
+            }
+            let out = send(&calls, &check)
+                .map(|()| vec![json!({"id": "m-fast", "title": "Fast"}), json!({"id": "m-pro", "title": "Pro"})]);
+            probe.armed = false;
+            out
+        })
     }
 
-    fn ask(&self, model: Option<String>, prompt: String, effort: Option<String>) -> BoxFuture<'_, Result<WebReply, WebFailure>> {
+    fn ask(&self, check: SendCheck, model: Option<String>, prompt: String, effort: Option<String>) -> BoxFuture<'_, Result<WebReply, WebFailure>> {
         self.calls.asks.fetch_add(1, Ordering::SeqCst);
         let calls = self.calls.clone();
         let release = self.release.clone();
         Box::pin(async move {
-            let mut probe = DropProbe { calls, armed: true };
-            let out = match prompt.as_str() {
-                "hold" => {
-                    release.acquire().await.unwrap().forget();
-                    Ok(WebReply { model: None, text: "released".to_string() })
-                }
+            let mut probe = DropProbe { calls: calls.clone(), armed: true };
+            if prompt == "hold" {
+                release.acquire().await.unwrap().forget();
+            }
+            let out = send(&calls, &check).and_then(|()| match prompt.as_str() {
+                "hold" => Ok(WebReply { answered_by: None, text: "released".to_string() }),
                 "approve" => Err(WebFailure::new("action_required", "Gemini 웹이 사용자 확인을 기다립니다")),
                 "fail" => Err(WebFailure::new("rate_limited", "요청이 너무 많습니다")),
                 _ => Ok(WebReply {
-                    model: Some(json!({"id": model.unwrap_or_else(|| "m-fast".to_string())})),
+                    // The web may answer with another model than the one asked for.
+                    answered_by: model.as_ref().map(|_| "Web Flash".to_string()),
                     text: format!("echo:{prompt}:{}", effort.unwrap_or_else(|| "none".to_string())),
                 }),
-            };
+            });
             probe.armed = false;
             out
         })
@@ -104,6 +135,7 @@ struct Setup {
     exe: PathBuf,
     calls: Arc<Calls>,
     release: Arc<Semaphore>,
+    hold_models: Arc<AtomicBool>,
     service: Arc<GeminiService>,
 }
 
@@ -116,9 +148,9 @@ fn setup_with(registered: bool, installed: bool, limits: Limits) -> Setup {
     }
     let mut web = FakeWeb::new();
     web.installed = installed;
-    let (calls, release) = (web.calls.clone(), web.release.clone());
+    let (calls, release, hold_models) = (web.calls.clone(), web.release.clone(), web.hold_models.clone());
     let service = Arc::new(GeminiService::new(Arc::new(web), Gate::new(config.clone(), exe.clone()), limits));
-    Setup { _dir: dir, config, exe, calls, release, service }
+    Setup { _dir: dir, config, exe, calls, release, hold_models, service }
 }
 
 fn setup() -> Setup {
@@ -172,6 +204,39 @@ async fn json_rpc_framing_errors_follow_the_spec() {
     assert_eq!(rpc(svc, json!({"jsonrpc": "2.0", "id": 4, "result": {}})).await, None);
     assert_eq!(rpc(svc, json!({"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "gemini_models"}})).await, None);
     assert_eq!(s.calls.models.load(Ordering::SeqCst), 0, "a notification never runs a tool");
+}
+
+#[tokio::test]
+async fn a_request_with_a_null_id_is_invalid_and_never_runs() {
+    let s = setup();
+    let r = rpc(&s.service, json!({"jsonrpc": "2.0", "id": null, "method": "tools/call", "params": {"name": "gemini_models"}}))
+        .await
+        .unwrap();
+    assert_eq!((r["error"]["code"].clone(), r["id"].clone()), (json!(-32600), Value::Null));
+    let ping = rpc(&s.service, json!({"jsonrpc": "2.0", "id": null, "method": "ping"})).await.unwrap();
+    assert_eq!(ping["error"]["code"], -32600);
+    // A client's error response may carry a null id: still no answer.
+    assert_eq!(rpc(&s.service, json!({"jsonrpc": "2.0", "id": null, "error": {"code": 1, "message": "x"}})).await, None);
+    assert_eq!(s.calls.models.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_line_that_is_not_utf8_gets_a_parse_error_and_the_server_keeps_going() {
+    let s = setup();
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let (server_read, server_write) = tokio::io::split(server);
+    let served = tokio::spawn(serve(BufReader::new(server_read), server_write, s.service.clone()));
+    let (client_read, mut client_write) = tokio::io::split(client);
+    let mut replies = BufReader::new(client_read).lines();
+    client_write.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"p\xff\xfeing\"}\n").await.unwrap();
+    let line = within("parse error answer", replies.next_line()).await.unwrap().unwrap();
+    let reply: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!((reply["error"]["code"].clone(), reply["id"].clone()), (json!(-32700), Value::Null));
+    client_write.write_all(format!("{}\r\n", json!({"jsonrpc": "2.0", "id": 2, "method": "ping"})).as_bytes()).await.unwrap();
+    let line = within("ping answer", replies.next_line()).await.unwrap().unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["id"], 2, "still serving after the bad line");
+    client_write.shutdown().await.unwrap();
+    within("serve ends", served).await.unwrap();
 }
 
 #[tokio::test]
@@ -346,11 +411,49 @@ async fn a_task_completes_with_its_model_effort_and_text() {
     let t = structured(&r);
     assert_eq!(t["status"], "completed");
     assert_eq!(t["text"], "echo:sum:deep", "effort is passed on in its canonical form");
-    assert_eq!(t["model"]["id"], "m-pro");
+    assert_eq!(t["model"], "m-pro", "the requested model, as asked");
+    assert_eq!(t["answered_by"], "Web Flash", "what the web reported, kept apart");
     assert_eq!(t["effort"], "deep");
     assert!(t.get("hint").is_none());
     let again = call(&s.service, "gemini_task_status", json!({"task_id": t["task_id"]})).await;
     assert_eq!(structured(&again)["text"], "echo:sum:deep");
+
+    // No model asked and none reported: both stay null, never filled in from each other.
+    let r = call(&s.service, "gemini_task_start", json!({"prompt": "plain", "wait_seconds": 25})).await;
+    let t = structured(&r);
+    assert_eq!((t["model"].clone(), t["answered_by"].clone()), (Value::Null, Value::Null), "{t}");
+}
+
+#[tokio::test]
+async fn unregistering_while_a_task_waits_stops_it_before_anything_is_sent() {
+    let s = setup();
+    let t = call(&s.service, "gemini_task_start", json!({"prompt": "hold"})).await;
+    let id = structured(&t)["task_id"].clone();
+    wait_until("the task waits for the browser", || s.calls.asks.load(Ordering::SeqCst) == 1).await;
+    registration::unregister(&s.config).unwrap();
+    s.release.add_permits(1);
+    let done = call(&s.service, "gemini_task_status", json!({"task_id": id, "wait_seconds": 25})).await;
+    let done = structured(&done);
+    assert_eq!(done["status"], "failed");
+    assert_eq!(done["error"]["type"], "disabled");
+    assert!(done["error"]["message"].as_str().unwrap().contains(GATE_CLOSED), "{done}");
+    assert_eq!(s.calls.sends.load(Ordering::SeqCst), 0, "nothing reached the web");
+}
+
+#[tokio::test]
+async fn a_model_list_waiting_for_the_browser_stops_when_turned_off() {
+    let s = setup();
+    s.hold_models.store(true, Ordering::SeqCst);
+    let svc = s.service.clone();
+    let pending = tokio::spawn(async move { call(&svc, "gemini_models", json!({})).await });
+    wait_until("the model list waits", || s.calls.models.load(Ordering::SeqCst) == 1).await;
+    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&s.config).unwrap()).unwrap();
+    v["mcpServers"][SERVER_NAME]["disabled"] = json!(true);
+    std::fs::write(&s.config, v.to_string()).unwrap();
+    s.release.add_permits(1);
+    let text = error_text(&within("model list ends", pending).await.unwrap());
+    assert!(text.contains(GATE_CLOSED), "{text}");
+    assert_eq!(s.calls.sends.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -415,20 +518,25 @@ async fn cancel_drops_the_web_call() {
 }
 
 #[tokio::test]
-async fn running_tasks_are_capped() {
+async fn one_task_runs_at_a_time_and_a_second_is_refused_as_busy() {
+    let defaults = Limits::default();
+    assert_eq!(defaults.max_running, 1, "one browser, one task");
+    assert_eq!(defaults.task_timeout, teamproxy_core::gemini_mcp::TASK_TIMEOUT, "the core's one bound");
+
     let s = setup();
-    for _ in 0..2 {
-        let t = call(&s.service, "gemini_task_start", json!({"prompt": "hold"})).await;
-        assert_eq!(structured(&t)["status"], "running");
-    }
-    let third = error_text(&call(&s.service, "gemini_task_start", json!({"prompt": "hold"})).await);
-    assert!(third.contains("최대 2"), "{third}");
+    let first = call(&s.service, "gemini_task_start", json!({"prompt": "hold"})).await;
+    let first_id = structured(&first)["task_id"].as_str().unwrap().to_string();
+    wait_until("the first task asks the web", || s.calls.asks.load(Ordering::SeqCst) == 1).await;
+    let busy = error_text(&call(&s.service, "gemini_task_start", json!({"prompt": "second"})).await);
+    assert!(busy.contains("다른 작업") && busy.contains(&first_id) && busy.contains("gemini_task_status"), "{busy}");
+    assert_eq!(s.calls.asks.load(Ordering::SeqCst), 1, "the refused task never asked the web");
+    assert_eq!(s.service.job_counts().0, 1, "and is not kept as a task");
+
     s.release.add_permits(1);
     let svc = s.service.clone();
-    wait_until("one task frees a slot", move || svc.job_counts().1 == 1).await;
-    let fourth = call(&s.service, "gemini_task_start", json!({"prompt": "quick", "wait_seconds": 25})).await;
-    assert_eq!(structured(&fourth)["status"], "completed");
-    s.release.add_permits(1);
+    wait_until("the first task ends", move || svc.job_counts().1 == 0).await;
+    let next = call(&s.service, "gemini_task_start", json!({"prompt": "quick", "wait_seconds": 25})).await;
+    assert_eq!(structured(&next)["status"], "completed");
 }
 
 #[tokio::test]
@@ -497,6 +605,24 @@ async fn closing_stdin_cancels_running_tasks_and_ends_the_server() {
     assert!(late.contains("끝나는 중"), "{late}");
 }
 
+#[tokio::test]
+async fn closing_stdin_also_cancels_a_model_list_in_flight() {
+    let s = setup();
+    s.hold_models.store(true, Ordering::SeqCst);
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let (server_read, server_write) = tokio::io::split(server);
+    let served = tokio::spawn(serve(BufReader::new(server_read), server_write, s.service.clone()));
+    let (_client_read, mut client_write) = tokio::io::split(client);
+    let models = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "gemini_models"}});
+    client_write.write_all(format!("{models}\n").as_bytes()).await.unwrap();
+    wait_until("the model list waits", || s.calls.models.load(Ordering::SeqCst) == 1).await;
+    client_write.shutdown().await.unwrap();
+    // Never released: the server ends only because EOF cancels the call.
+    within("serve ends", served).await.unwrap();
+    assert_eq!(s.calls.dropped.load(Ordering::SeqCst), 1, "the model list call was dropped");
+    assert_eq!(s.calls.sends.load(Ordering::SeqCst), 0);
+}
+
 // ── The real binary ──────────────────────────────────────────────────────
 
 fn bin() -> &'static str {
@@ -548,6 +674,7 @@ fn cli_install_status_uninstall_round_trip_keeps_other_servers() {
     let v: Value = serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
     let entry = &v["mcpServers"][SERVER_NAME];
     assert_eq!(Path::new(entry["command"].as_str().unwrap()), real_bin.as_path());
+    assert_eq!(inst["command"], entry["command"], "--json shows exactly what the file holds");
     assert_eq!(entry["args"], json!(SERVE_ARGS));
     assert_eq!(entry.as_object().unwrap().len(), 2, "command and args only: {entry}");
     assert_eq!(v["mcpServers"]["other"], json!({"command": "/bin/o", "env": {"K": "v"}}));

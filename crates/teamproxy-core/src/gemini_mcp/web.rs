@@ -7,7 +7,7 @@
 
 use std::time::Duration;
 
-use super::ego::{EgoTransport, WebMethod, WebRequest, WebResponse};
+use super::ego::{EgoTransport, RunGate, WebMethod, WebRequest, WebResponse, TURN_TIMEOUT};
 use super::error::GeminiError;
 use super::protocol::{
     models_request, parse_models_response, parse_page_context, turn_body, turn_ext_header, Effort, PageContext,
@@ -19,6 +19,9 @@ use super::stream::{frame_snapshot, DeltaTracker, FrameParser};
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a model-list or connect check waits for a running job before saying "busy".
 const QUICK_BUSY_WAIT: Duration = Duration::from_secs(20);
+/// Bound on one whole task ([`GeminiWeb::ask`]): the one place callers take it from. Equal
+/// to the turn bound, so a task bound never cuts a turn the turn bound still allows.
+pub const TASK_TIMEOUT: Duration = TURN_TIMEOUT;
 /// Largest prompt accepted (characters).
 pub const MAX_PROMPT_CHARS: usize = 100_000;
 /// Web error code treated as a rotated/expired sign-in (645ddce2 `_has_auth_expiry_error`).
@@ -29,8 +32,13 @@ const DEFAULT_TIMEZONE: &str = "UTC";
 /// A whole agent answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnAnswer {
-    /// The model that was asked for (`None` = the web's default).
+    /// The model that was asked for (`None` = the web's default). Not a claim about who
+    /// answered — see `answered_by`.
     pub model: Option<WebModel>,
+    /// The model name the web itself reported for the answer (`modelAttributionName`), when it
+    /// gave one. May differ from the requested model (the web can switch on its own); reported
+    /// as is, never filled in from the request.
+    pub answered_by: Option<String>,
     pub text: String,
 }
 
@@ -105,6 +113,15 @@ impl GeminiWeb {
 
     pub fn with_transport(transport: EgoTransport) -> Self {
         Self { transport }
+    }
+
+    /// Ask `gate` (the ON/OFF switch) right before every browser run of every call — after any
+    /// wait for another run — so turning the switch off stops even a call already under way
+    /// before its next request is sent ([`GeminiError::Disabled`]).
+    pub fn with_gate(self, gate: RunGate) -> Self {
+        Self {
+            transport: self.transport.gate(Some(gate)),
+        }
     }
 
     async fn visit(&self, t: &EgoTransport) -> Result<Visit, GeminiError> {
@@ -225,16 +242,29 @@ impl GeminiWeb {
                 timeout: None,
             })
             .await?;
-        let text = decode_turn(ok_body(resp)?.as_bytes())?;
-        Ok(TurnAnswer { model: chosen, text })
+        let decoded = decode_turn(ok_body(resp)?.as_bytes())?;
+        Ok(TurnAnswer {
+            model: chosen,
+            answered_by: decoded.attribution,
+            text: decoded.text,
+        })
     }
 }
 
-/// The answer text of a whole turn body, stopping at the first frame that needs the user
+/// What a whole turn body said: the answer text and the model name the web itself reported
+/// for it (`modelAttributionName`, last one given), if any.
+#[derive(Debug, PartialEq, Eq)]
+struct Decoded {
+    text: String,
+    attribution: Option<String>,
+}
+
+/// The answer of a whole turn body, stopping at the first frame that needs the user
 /// (checked before that frame's text is used) or carries an error.
-fn decode_turn(body: &[u8]) -> Result<String, GeminiError> {
+fn decode_turn(body: &[u8]) -> Result<Decoded, GeminiError> {
     let mut parser = FrameParser::default();
     let mut deltas = DeltaTracker::default();
+    let mut attribution = None;
     for frame in parser.push(body) {
         let snap = frame_snapshot(&frame);
         if snap.needs_user_action() {
@@ -253,8 +283,14 @@ fn decode_turn(body: &[u8]) -> Result<String, GeminiError> {
         if deltas.diverged() {
             return Err(GeminiError::UnknownFormat("누적 응답 본문"));
         }
+        if !snap.model_attribution.is_empty() {
+            attribution = Some(snap.model_attribution.chars().take(200).collect());
+        }
         if snap.phase == "COMPLETED" {
-            return Ok(deltas.sent().to_string());
+            return Ok(Decoded {
+                text: deltas.sent().to_string(),
+                attribution,
+            });
         }
     }
     if parser.failed() {
@@ -292,7 +328,21 @@ mod tests {
     #[test]
     fn decode_completes_or_fails_explicitly() {
         let body = format!("[{},{},{}]", frame("STREAMING", "He"), frame("STREAMING", "Hello"), frame("COMPLETED", "Hello!"));
-        assert_eq!(decode_turn(body.as_bytes()).unwrap(), "Hello!");
+        assert_eq!(
+            decode_turn(body.as_bytes()).unwrap(),
+            Decoded {
+                text: "Hello!".into(),
+                attribution: None
+            },
+            "no reported model stays unknown"
+        );
+        // The model the web reported is kept as reported (last one given).
+        let named = |phase: &str, text: &str, by: &str| {
+            json!({"data":{"generate":{"phase":phase,"turn":{"response":{"modelAttributionName":by,"modelResponses":[{"markdownResponse":text}]}}}}})
+                .to_string()
+        };
+        let body = format!("[{},{}]", named("STREAMING", "a", "3 Flash"), named("COMPLETED", "ab", "3 Pro"));
+        assert_eq!(decode_turn(body.as_bytes()).unwrap().attribution.as_deref(), Some("3 Pro"));
         let action = format!("[{},{}]", frame("STREAMING", "ok"), frame("REQUIRES_CLIENT_ACTION", "please approve"));
         assert_eq!(decode_turn(action.as_bytes()).unwrap_err(), GeminiError::ActionRequired);
         let expired = format!("[{}]", json!({"errors":[{"code":1061,"message":"x"}]}));
@@ -343,6 +393,11 @@ mod tests {
         let web = GeminiWeb::with_transport(fake.transport.clone());
         let answer = within("ask", web.ask(Some("Pro"), "보고서 써 줘", Effort::DeepThink)).await.unwrap();
         assert_eq!(answer.model.as_ref().map(|m| m.id.as_str()), Some("m-pro"));
+        assert_eq!(
+            answer.answered_by.as_deref(),
+            Some(super::super::ego::fake::FAKE_ATTRIBUTION),
+            "who answered is what the web reported, not the requested model"
+        );
         assert_eq!(answer.text, "답: 보고서 써 줘 / 모델 m-pro / 생각 THINKING_LEVEL_DEEP_THINK");
         let paths: Vec<String> = fake.records().iter().map(|r| r["input"]["path"].as_str().unwrap().to_string()).collect();
         assert_eq!(paths.len(), 4, "page, models, xsrf, turn: {paths:?}");

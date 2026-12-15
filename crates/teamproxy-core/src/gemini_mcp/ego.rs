@@ -31,7 +31,8 @@ pub use script::SPACE_NAME;
 
 /// Bound on opening/navigating the managed Gemini page inside one run.
 const NAV_TIMEOUT: Duration = Duration::from_secs(30);
-/// Bound on a request that names none (the agent turn).
+/// Bound on a request that names none (the agent turn). Callers that bound a whole task use
+/// [`super::web::TASK_TIMEOUT`], which is this same value.
 pub const TURN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// Room for starting `ego-browser` and attaching to the browser, on top of the page bounds.
 const START_SLACK: Duration = Duration::from_secs(20);
@@ -109,10 +110,34 @@ pub struct WebResponse {
     pub body: String,
 }
 
+/// The caller's ON/OFF check, asked right before every browser run (after this process's
+/// one-at-a-time turn is held), so a switch turned off while a call waited stops it before
+/// anything is sent. `Err` carries the Korean reason ([`GeminiError::Disabled`]).
+#[derive(Clone)]
+pub struct RunGate(std::sync::Arc<dyn Fn() -> Result<(), String> + Send + Sync>);
+
+impl RunGate {
+    pub fn new(check: impl Fn() -> Result<(), String> + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(check))
+    }
+
+    fn check(&self) -> Result<(), GeminiError> {
+        (self.0)().map_err(GeminiError::Disabled)
+    }
+}
+
+impl std::fmt::Debug for RunGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RunGate")
+    }
+}
+
 /// Runs the fixed requests through the installed `ego-browser`.
 #[derive(Debug, Clone)]
 pub struct EgoTransport {
     bin: PathBuf,
+    /// Asked before every run ([`RunGate`]); `None` = no switch (the GUI's own button).
+    gate: Option<RunGate>,
     /// The user pressed 「EGO 연결 확인」: a space whose control is with the user may be taken
     /// back, and a signed-out Gemini is handed to the user to sign in.
     interactive: bool,
@@ -171,6 +196,7 @@ impl EgoTransport {
     pub fn with_binary(bin: PathBuf) -> Self {
         Self {
             bin,
+            gate: None,
             interactive: false,
             busy_wait: None,
             nav_timeout: NAV_TIMEOUT,
@@ -183,6 +209,12 @@ impl EgoTransport {
     /// Marks calls made because the user pressed the connect-check button.
     pub fn interactive(mut self, yes: bool) -> Self {
         self.interactive = yes;
+        self
+    }
+
+    /// Ask `gate` right before every run; when it says OFF the run is not started.
+    pub fn gate(mut self, gate: Option<RunGate>) -> Self {
+        self.gate = gate;
         self
     }
 
@@ -266,6 +298,10 @@ impl EgoTransport {
                 .await
                 .map_err(|_| GeminiError::Busy)?,
         };
+        // The switch is read after the wait for the turn, right before anything is sent.
+        if let Some(gate) = &self.gate {
+            gate.check()?;
+        }
         let mut cmd = tokio::process::Command::new(&self.bin);
         cmd.arg("nodejs")
             .stdin(std::process::Stdio::piped())
@@ -448,9 +484,15 @@ pub(crate) mod fake {
         format!(")]}}'\n\n{}\n{line}\n", line.len())
     }
 
+    /// The model name the fake web reports on its final frame (never the requested id).
+    pub(crate) const FAKE_ATTRIBUTION: &str = "웹이 고른 모델";
+
     fn turn_frame(phase: &str, text: &str) -> String {
-        json!({"data":{"generate":{"phase":phase,"turn":{"response":{"modelResponses":[{"markdownResponse":text}]}}}}})
-            .to_string()
+        let mut response = json!({"modelResponses":[{"markdownResponse":text}]});
+        if phase == "COMPLETED" {
+            response["modelAttributionName"] = json!(FAKE_ATTRIBUTION);
+        }
+        json!({"data":{"generate":{"phase":phase,"turn":{"response":response}}}}).to_string()
     }
 
     /// Splits a received script around the slot: `Some(input)` when it is the fixed script with
@@ -852,20 +894,27 @@ mod tests {
 
     #[tokio::test]
     async fn a_hung_run_times_out_and_is_killed() {
-        let mut fake = Fake::new("hang");
-        fake.transport.nav_timeout = Duration::ZERO;
-        fake.transport.start_slack = Duration::ZERO;
-        let mut req = page_request();
-        req.timeout = Some(NEVER_HAPPENS);
-        let err = err_of(within("ego timeout", fake.transport.send(&req)).await);
-        assert_eq!(err, GeminiError::TimedOut);
-        // A slow start may be killed before it wrote its pid; one that wrote it must be gone.
-        let pid = std::fs::read_to_string(fake.dir.path().join("pid"))
-            .ok()
-            .and_then(|s| s.parse::<u32>().ok());
-        if let Some(pid) = pid {
-            wait_until("hung ego-browser killed", || !teamproxy_platform::is_process_alive(pid)).await;
+        // A slow start may be killed before it wrote its pid: then the run is repeated with a
+        // longer bound, so the kill is always checked on a child that really started.
+        let mut checked = false;
+        for bound in [NEVER_HAPPENS, NEVER_HAPPENS * 4, NEVER_HAPPENS * 16] {
+            let mut fake = Fake::new("hang");
+            fake.transport.nav_timeout = Duration::ZERO;
+            fake.transport.start_slack = Duration::ZERO;
+            let mut req = page_request();
+            req.timeout = Some(bound);
+            let err = err_of(within("ego timeout", fake.transport.send(&req)).await);
+            assert_eq!(err, GeminiError::TimedOut);
+            let pid = std::fs::read_to_string(fake.dir.path().join("pid"))
+                .ok()
+                .and_then(|s| s.parse::<u32>().ok());
+            if let Some(pid) = pid {
+                wait_until("hung ego-browser killed", || !teamproxy_platform::is_process_alive(pid)).await;
+                checked = true;
+                break;
+            }
         }
+        assert!(checked, "the hung child never started within the longest bound");
     }
 
     #[tokio::test]
@@ -887,5 +936,45 @@ mod tests {
         // The one-at-a-time turn was released: the next run goes through.
         let resp = within("next ego run", quick.transport.send(&page_request())).await.unwrap();
         assert_eq!(resp.status, 201);
+    }
+
+    #[tokio::test]
+    async fn a_switch_turned_off_while_waiting_stops_the_run_before_anything_is_sent() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let first = Fake::new("hang");
+        let pid_file = first.dir.path().join("pid");
+        let holder = first.transport.clone();
+        let running = tokio::spawn(async move { holder.send(&page_request()).await });
+        wait_until("first run holds the turn", || std::fs::read_to_string(&pid_file).is_ok_and(|s| !s.is_empty())).await;
+
+        // A second call waits for the turn with the switch ON ...
+        let on = Arc::new(AtomicBool::new(true));
+        let flag = on.clone();
+        let second = Fake::new("echo");
+        let gated = second.transport.clone().gate(Some(RunGate::new(move || {
+            if flag.load(Ordering::SeqCst) {
+                Ok(())
+            } else {
+                Err("등록이 해제돼 요청하지 않았습니다".to_string())
+            }
+        })));
+        let waiting = tokio::spawn(async move { gated.send(&page_request()).await });
+        // ... the user turns it OFF while it waits, then the first run ends.
+        on.store(false, Ordering::SeqCst);
+        running.abort();
+        let _ = running.await;
+        let err = err_of(within("gated run", waiting).await.unwrap());
+        assert_eq!(err, GeminiError::Disabled("등록이 해제돼 요청하지 않았습니다".into()));
+        assert_eq!(err.kind(), "disabled");
+        assert!(second.records().is_empty(), "no ego-browser run, nothing sent");
+
+        // Switch ON again: the same transport runs normally.
+        on.store(true, Ordering::SeqCst);
+        let flag = on.clone();
+        let gated = second.transport.clone().gate(Some(RunGate::new(move || {
+            flag.load(Ordering::SeqCst).then_some(()).ok_or_else(|| "꺼짐".to_string())
+        })));
+        assert_eq!(within("gated on", gated.send(&page_request())).await.unwrap().status, 201);
     }
 }

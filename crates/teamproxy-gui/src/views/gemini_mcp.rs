@@ -13,7 +13,7 @@ use teamproxy_core::gemini_mcp::registration::Registration;
 
 const INTRO: &str = "Antigravity가 Gemini 웹 에이전트에 일을 맡길 수 있게 MCP로 연결합니다. 로그인은 EGO 브라우저에서 직접 합니다(TeamProxy는 로그인 정보를 보지 않습니다).";
 const NO_SERVER_NOTE: &str = "TeamProxy 서버를 켜지 않아도 동작합니다.";
-const AFTER_REGISTER: &str = "Antigravity를 다시 열면 gemini_task_start 도구로 위임할 수 있습니다.";
+const AFTER_REGISTER: &str = "Antigravity를 다시 열고 /mcp에서 도구 5개가 보이면 위임할 수 있습니다.";
 
 /// How a status line is colored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +32,8 @@ pub(crate) struct CardModel {
     /// Extra line under the status lines (after a current registration).
     pub hint: Option<&'static str>,
     pub check_enabled: bool,
+    /// "등록 새로고침" (read the registration again; read only).
+    pub recheck_enabled: bool,
     /// "등록" or "다시 등록" (an entry of ours pointing at another binary).
     pub register_label: &'static str,
     pub register_enabled: bool,
@@ -78,7 +80,7 @@ fn login_line(ui: &GeminiMcpUi) -> (String, Tone) {
         // Core's message says what to do in the EGO window (sign in, an extra Google check, …).
         EgoCheckState::Done(EgoCheckOutcome::NeedsUser(m)) => (m.clone(), Tone::Attention),
         EgoCheckState::Done(EgoCheckOutcome::Unavailable(_)) => (
-            "EGO 브라우저가 필요합니다 · 설치한 뒤 다시 확인하세요".to_string(),
+            "EGO 브라우저가 필요합니다 · 설치한 뒤 「EGO 연결 확인」을 누르세요".to_string(),
             Tone::Attention,
         ),
         EgoCheckState::Done(EgoCheckOutcome::Failed(e)) => (format!("확인 실패 — {e}"), Tone::Bad),
@@ -104,6 +106,7 @@ pub(crate) fn card_model(ui: &GeminiMcpUi) -> CardModel {
         login: login_line(ui),
         hint: reg.is_some_and(Registration::is_active).then_some(AFTER_REGISTER),
         check_enabled: ui.ego != EgoCheckState::Checking,
+        recheck_enabled: idle && !ui.reading,
         register_label: if ours && !current { "다시 등록" } else { "등록" },
         register_enabled: idle
             && matches!(reg, Some(Registration::Missing | Registration::Registered { current: false, .. })),
@@ -149,6 +152,10 @@ where
             .padding([5, 10])
             .style(theme::btn_danger(mode))
             .on_press_maybe(m.unregister_enabled.then_some(Message::GeminiMcpUnregister)),
+        button(text("등록 새로고침").size(12))
+            .padding([5, 10])
+            .style(theme::btn_secondary(mode))
+            .on_press_maybe(m.recheck_enabled.then_some(Message::GeminiMcpRecheck)),
     ]
     .spacing(8)
     .align_y(Alignment::Center);
@@ -303,10 +310,17 @@ mod tests {
     #[test]
     fn running_actions_disable_their_buttons() {
         let mut ui = with_registration(Ok(Some(Registration::Missing)));
+        assert!(card_model(&ui).recheck_enabled);
         ui.begin_action(GeminiRegAction::Register).unwrap();
         let m = card_model(&ui);
         assert_eq!(m.registration.0, "등록 상태: 등록하는 중…");
-        assert!(!m.register_enabled && !m.unregister_enabled && m.check_enabled);
+        assert!(!m.register_enabled && !m.unregister_enabled && !m.recheck_enabled && m.check_enabled);
+
+        // A running read disables "등록 새로고침" (no stacked reads); a read error leaves it on.
+        let mut ui = GeminiMcpUi::default();
+        ui.begin_read().unwrap();
+        assert!(!card_model(&ui).recheck_enabled);
+        assert!(card_model(&with_registration(Err("오류".into()))).recheck_enabled);
 
         let mut ui = with_registration(registered(true, false));
         ui.begin_action(GeminiRegAction::Unregister).unwrap();

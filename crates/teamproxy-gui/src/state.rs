@@ -743,6 +743,8 @@ pub enum Message {
     // Google screen "Gemini 웹 MCP" card
     /// Read `seq` of the registration + EGO install lookup finished.
     GeminiMcpStatusLoaded(u64, Box<GeminiMcpStatusVm>),
+    /// "등록 새로고침": read the registration again (read only).
+    GeminiMcpRecheck,
     GeminiMcpRegister,
     GeminiMcpUnregister,
     GeminiMcpActionFinished(u64, GeminiMcpRegistration),
@@ -1377,7 +1379,6 @@ impl AppState {
         self.pool_data_seq.get(&pool).copied().unwrap_or(0)
     }
 
-    /// Fast path: only the selected pool (2–45ms).
     /// Read-only registration read for the Gemini web MCP card while the Google pool is
     /// selected (never writes, never starts EGO).
     fn gemini_mcp_read_task(&mut self) -> Task<Message> {
@@ -1392,6 +1393,7 @@ impl AppState {
         })
     }
 
+    /// Fast path: only the selected pool (2–45ms).
     fn fast_snapshot_task(&mut self) -> Task<Message> {
         let pool = self.selected_pool;
         let seq = self.next_fetch_seq();
@@ -2142,6 +2144,7 @@ impl AppState {
                 self.gemini_mcp.apply_status(seq, *status);
                 Task::none()
             }
+            Message::GeminiMcpRecheck => self.gemini_mcp_read_task(),
             Message::GeminiMcpRegister | Message::GeminiMcpUnregister => {
                 let register = matches!(message, Message::GeminiMcpRegister);
                 let action = if register {
@@ -2195,6 +2198,7 @@ impl AppState {
                 Task::none()
             }
             Message::SelectNav(tab) => {
+                let returning = tab == NavTab::Dashboard && self.nav_tab != NavTab::Dashboard;
                 self.nav_tab = tab;
                 if tab != NavTab::Dashboard {
                     self.rename_focus_key = None;
@@ -2203,6 +2207,9 @@ impl AppState {
                     Task::perform(backend::fetch_install_status(), |inst| {
                         Message::InstallStatusLoaded(Box::new(inst))
                     })
+                } else if returning {
+                    // The CLI may have been installed or the MCP config changed meanwhile.
+                    self.gemini_mcp_read_task()
                 } else {
                     Task::none()
                 }
@@ -5515,6 +5522,53 @@ mod tests {
         // The login result never touches the registration state.
         assert_eq!(st.gemini_mcp.registration, None);
         assert_eq!(st.gemini_mcp.action, None);
+    }
+
+    #[test]
+    fn returning_to_the_dashboard_on_google_rereads_the_registration_once() {
+        let mut st = AppState::initial();
+        let _ = st.update(Message::SelectPool(PoolKind::Agy));
+        let _ = st.update(Message::GeminiMcpStatusLoaded(1, gemini_status(Registration::Missing)));
+
+        let _ = st.update(Message::SelectNav(NavTab::Install));
+        assert!(!st.gemini_mcp.reading && st.gemini_mcp.seq == 1, "leaving the dashboard reads nothing");
+        let _ = st.update(Message::SelectNav(NavTab::Dashboard));
+        assert!(st.gemini_mcp.reading && st.gemini_mcp.seq == 2, "back on the dashboard: one read");
+        // Clicking the dashboard tab again while already there does not read again.
+        let _ = st.update(Message::GeminiMcpStatusLoaded(2, gemini_status(Registration::Missing)));
+        let _ = st.update(Message::SelectNav(NavTab::Dashboard));
+        assert!(!st.gemini_mcp.reading && st.gemini_mcp.seq == 2);
+        // Periodic sync never reads it.
+        let _ = st.update(Message::TickRefresh);
+        assert_eq!(st.gemini_mcp.seq, 2);
+
+        // Other pools read nothing on the way back.
+        let _ = st.update(Message::SelectPool(PoolKind::Codex));
+        let _ = st.update(Message::SelectNav(NavTab::Install));
+        let _ = st.update(Message::SelectNav(NavTab::Dashboard));
+        assert!(!st.gemini_mcp.reading && st.gemini_mcp.seq == 2);
+    }
+
+    #[test]
+    fn recheck_only_reads_and_recovers_after_a_read_error() {
+        let mut st = AppState::initial();
+        let _ = st.update(Message::SelectPool(PoolKind::Agy));
+        let failed = Box::new(GeminiMcpStatusVm { registration: Err("읽지 못했습니다".into()), ego_installed: true });
+        let _ = st.update(Message::GeminiMcpStatusLoaded(1, failed));
+        assert_eq!(st.gemini_mcp.registration, Some(Err("읽지 못했습니다".to_string())));
+
+        let _ = st.update(Message::GeminiMcpRecheck);
+        assert!(st.gemini_mcp.reading && st.gemini_mcp.seq == 2);
+        assert_eq!(st.gemini_mcp.action, None, "re-check never writes");
+        assert_eq!(st.gemini_mcp.ego, EgoCheckState::NotChecked, "re-check never starts EGO");
+        let _ = st.update(Message::GeminiMcpStatusLoaded(2, gemini_status(Registration::Missing)));
+        assert_eq!(st.gemini_mcp.registration, Some(Ok(Some(Registration::Missing))));
+
+        // While a write runs, re-check waits for it.
+        let _ = st.update(Message::GeminiMcpRegister);
+        let seq = st.gemini_mcp.seq;
+        let _ = st.update(Message::GeminiMcpRecheck);
+        assert_eq!((st.gemini_mcp.seq, st.gemini_mcp.reading), (seq, false));
     }
 
     #[test]

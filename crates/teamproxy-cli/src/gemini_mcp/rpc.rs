@@ -211,11 +211,13 @@ pub struct GeminiService {
     backend: Arc<dyn WebBackend>,
     gate: Gate,
     jobs: Jobs,
+    /// `true` once the input closed: calls still in flight (the model list) stop.
+    closing: tokio::sync::watch::Sender<bool>,
 }
 
 impl GeminiService {
     pub fn new(backend: Arc<dyn WebBackend>, gate: Gate, limits: Limits) -> Self {
-        Self { backend, gate, jobs: Jobs::new(limits) }
+        Self { backend, gate, jobs: Jobs::new(limits), closing: tokio::sync::watch::Sender::new(false) }
     }
 
     /// `(jobs kept, tasks still holding a handle)`.
@@ -223,9 +225,21 @@ impl GeminiService {
         self.jobs.counts()
     }
 
-    /// Cancel every running job and wait for their tasks.
+    /// Cancel every running job and call in flight, and wait for the jobs' tasks.
     pub async fn shutdown(&self) {
+        self.closing.send_replace(true);
         self.jobs.shutdown().await;
+    }
+
+    /// The model list, dropped (cancelling the web call) when the input closes.
+    async fn models(&self) -> Result<Value, String> {
+        let mut closing = self.closing.subscribe();
+        tokio::select! {
+            listed = self.backend.list_models(self.gate.send_check()) => {
+                listed.map(|models| json!({ "models": models })).map_err(|f| f.message)
+            }
+            _ = closing.wait_for(|closed| *closed) => Err("MCP 연결이 끝나 취소했습니다".to_string()),
+        }
     }
 
     fn status(&self) -> Value {
@@ -251,14 +265,15 @@ impl GeminiService {
         self.jobs.prune();
         match req {
             ToolRequest::Status => Ok(self.status()),
+            // The gate is checked here and again by the backend right before each request.
             ToolRequest::Models => {
                 self.gate.check()?;
-                let models = self.backend.list_models().await.map_err(|f| f.message)?;
-                Ok(json!({ "models": models }))
+                self.models().await
             }
             ToolRequest::Start { prompt, model, effort, wait_seconds } => {
                 self.gate.check()?;
-                let id = self.jobs.start(self.backend.clone(), StartJob { prompt, model, effort })?;
+                let job = StartJob { prompt, model, effort };
+                let id = self.jobs.start(self.backend.clone(), self.gate.send_check(), job)?;
                 let task = self.jobs.wait(&id, wait_seconds).await.ok_or(NOT_FOUND)?;
                 Ok(with_hint(task))
             }
@@ -315,6 +330,10 @@ pub fn plan_message(msg: &Value) -> Plan {
     let Some(id) = id else {
         return Plan::Reply(None); // notification (initialized, cancelled, …)
     };
+    if id.is_null() {
+        // MCP: a request id must be a string or a number.
+        return Plan::Reply(Some(rpc_error(&Value::Null, -32600, "Invalid Request")));
+    }
     let params = obj.get("params").cloned().unwrap_or(Value::Null);
     match method {
         "initialize" => {
@@ -408,16 +427,26 @@ where
             }
         }
     });
-    let mut lines = reader.lines();
+    let mut reader = reader;
+    // Kept across loop turns: a partly read line survives another branch winning the select.
+    let mut buf = Vec::new();
     let mut calls = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
-            line = lines.next_line() => {
-                let Ok(Some(line)) = line else { break };
+            read = reader.read_until(b'\n', &mut buf) => {
+                if !matches!(read, Ok(n) if n > 0) {
+                    break; // EOF or a read error: the client is gone
+                }
+                let raw = std::mem::take(&mut buf);
                 let service = service.clone();
                 let tx = tx.clone();
                 calls.spawn(async move {
-                    if let Some(reply) = handle_line(&line, &service).await {
+                    // A line that is not UTF-8 is a parse error for that line only.
+                    let reply = match std::str::from_utf8(&raw) {
+                        Ok(line) => handle_line(line.trim_end_matches(['\n', '\r']), &service).await,
+                        Err(_) => Some(rpc_error(&Value::Null, -32700, "Parse error")),
+                    };
+                    if let Some(reply) = reply {
                         let _ = tx.send(reply.to_string());
                     }
                 });

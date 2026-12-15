@@ -19,9 +19,10 @@ pub mod registration;
 pub mod stream;
 pub mod web;
 
+pub use ego::RunGate;
 pub use error::GeminiError;
 pub use protocol::{Effort, WebModel};
-pub use web::{connect_check, GeminiWeb, TurnAnswer};
+pub use web::{connect_check, GeminiWeb, TurnAnswer, TASK_TIMEOUT};
 
 /// Where the EGO browser is installed from (shown when `ego-browser` is not found).
 pub const EGO_INSTALL_URL: &str = "https://lite.ego.app/";

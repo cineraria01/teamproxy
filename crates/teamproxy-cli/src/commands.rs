@@ -512,6 +512,8 @@ Gemini 웹 MCP (Antigravity · teamagy 전용):
       Antigravity MCP 설정(~/.gemini/config/mcp_config.json)에 teamproxy-gemini 등록·확인·해제
       (등록이 켜짐/꺼짐 스위치 — 해제하면 Gemini 웹에 요청하지 않음)
   gemini-mcp serve                                Antigravity가 띄우는 stdio MCP 서버 (직접 실행할 일 없음)
+  사용 흐름: install(또는 GUI 「Antigravity」 화면에서 등록) → Antigravity에서 /mcp로 teamproxy-gemini
+      도구 5개가 보이면 「Gemini 웹에 맡겨」처럼 명시적으로 위임 (작업은 한 번에 하나)
 
 외부 AI CLI (claude · codex · agy · grok · cursor-agent):
   cli status [--json]                             설치 여부·버전·경로·공식 설치 주소 (풀 별칭이면 그 풀만)

@@ -1285,6 +1285,37 @@ mod tests {
     }
 
     #[test]
+    fn third_party_notices_ship_in_all_three_packages_with_the_real_source() {
+        // The notice names the real source, carries the full MIT text and only lists files
+        // that exist in this workspace.
+        for must in [
+            "https://github.com/xsser/agx",
+            "645ddce2e779b35cbb9891b8cc3527e7ec3777bc",
+            "MIT License",
+            "Copyright (c) 2026 Contributors",
+            "THE SOFTWARE IS PROVIDED \"AS IS\"",
+        ] {
+            assert!(THIRD_PARTY_NOTICES.contains(must), "{must}");
+        }
+        let root = workspace_root();
+        for path in THIRD_PARTY_NOTICES.split_whitespace().filter(|w| w.starts_with("crates/")) {
+            let path = path.trim_end_matches(',');
+            assert!(root.join(path).is_file(), "listed ported file exists: {path}");
+        }
+        // Each packager writes it (the packagers build release binaries, so their bodies are
+        // checked here instead of being run).
+        let src = include_str!("package.rs");
+        let body = |name: &str| {
+            let start = src.find(&format!("pub fn {name}(")).unwrap_or_else(|| panic!("{name}"));
+            let rest = &src[start + 1..];
+            &src[start..start + 1 + rest.find("\npub fn ").unwrap_or(rest.len())]
+        };
+        for packager in ["package_macos", "package_windows", "package_linux"] {
+            assert!(body(packager).contains("NOTICES_NAME"), "{packager} ships the notices");
+        }
+    }
+
+    #[test]
     fn dmg_stage_dir_is_excluded_from_spotlight() {
         let dist = Path::new("/tmp/dist");
         let stage = dmg_stage_dir(dist);

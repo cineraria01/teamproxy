@@ -1,8 +1,10 @@
 //! The MCP process's job map: each task is one tokio task asking the Gemini web once.
 //! Cancelling aborts the task, which drops the web call (the EGO child dies with it).
 //!
-//! Limits: at most `max_running` tasks at once (more are refused), each ends after
-//! `task_timeout`, finished tasks are dropped after `keep_finished` and beyond `max_kept`. Every
+//! Limits: one task at a time by default — the user's EGO browser runs one turn at a time, so a
+//! second task is refused at once as busy (naming the running one) instead of queueing behind
+//! it, and a task's time bound never includes waiting for another. Each ends after
+//! `task_timeout` (the core's [`TASK_TIMEOUT`]), finished tasks are dropped after `keep_finished` and beyond `max_kept`. Every
 //! task keeps its `JoinHandle` only while it runs: a finished task lets go of it in
 //! [`Jobs`]'s own finish step, so tokio frees it at once (nothing waits for the next message or
 //! for EOF to be reaped). [`Jobs::shutdown`] (stdin closed) cancels everything still running
@@ -15,12 +17,13 @@ use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
-use super::backend::{WebBackend, WebFailure};
+use super::backend::{SendCheck, WebBackend, WebFailure, WebReply};
+use teamproxy_core::gemini_mcp::TASK_TIMEOUT;
 
 /// Bounds of the job map.
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
-    /// Tasks running at once (the web agent works one turn at a time, so keep it small).
+    /// Tasks running at once (1: the browser runs one turn at a time).
     pub max_running: usize,
     /// Finished tasks kept for `gemini_task_status`.
     pub max_kept: usize,
@@ -32,10 +35,10 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            max_running: 2,
+            max_running: 1,
             max_kept: 50,
             keep_finished: Duration::from_secs(3600),
-            task_timeout: Duration::from_secs(600),
+            task_timeout: TASK_TIMEOUT,
         }
     }
 }
@@ -71,8 +74,10 @@ pub struct StartJob {
 
 struct Job {
     status: JobStatus,
+    /// The model asked for, as given (`None` = the web's default).
     requested_model: Option<String>,
-    model: Option<Value>,
+    /// The model name the web reported for the answer, kept apart from the request.
+    answered_by: Option<String>,
     effort: Option<String>,
     text: String,
     error: Option<WebFailure>,
@@ -142,17 +147,21 @@ impl Jobs {
         (st.jobs.len(), st.jobs.values().filter(|j| j.handle.is_some()).count())
     }
 
-    /// Start a task (refused past `max_running` or after shutdown).
-    pub fn start(&self, backend: Arc<dyn WebBackend>, job: StartJob) -> Result<String, String> {
+    /// Start a task. Refused at once — before anything reaches the web — after shutdown or
+    /// while `max_running` tasks run (busy: the message names the running task).
+    pub fn start(&self, backend: Arc<dyn WebBackend>, check: SendCheck, job: StartJob) -> Result<String, String> {
         let mut st = self.lock();
         if st.closed {
             return Err("MCP 서버가 끝나는 중입니다".to_string());
         }
-        let running = st.jobs.values().filter(|j| j.status == JobStatus::Running).count();
-        if running >= self.limits.max_running {
+        let mut running: Vec<(u64, &String)> =
+            st.jobs.iter().filter(|(_, j)| j.status == JobStatus::Running).map(|(id, j)| (j.seq, id)).collect();
+        if running.len() >= self.limits.max_running {
+            running.sort();
+            let ids: Vec<&str> = running.iter().map(|(_, id)| id.as_str()).collect();
             return Err(format!(
-                "이미 {running}개 작업이 실행 중입니다(최대 {}) — 끝나거나 gemini_task_cancel로 취소한 뒤 다시 하세요",
-                self.limits.max_running
+                "Gemini 웹이 다른 작업({})을 처리 중입니다. 끝난 뒤(gemini_task_status로 확인) 다시 맡기세요",
+                ids.join(", ")
             ));
         }
         st.seq += 1;
@@ -160,13 +169,13 @@ impl Jobs {
         let id = format!("{}-{seq}", self.id_prefix);
         let now = now_ms();
         // Spawned while the map is locked: the task's own finish step waits until the job is in.
-        let handle = tokio::spawn(run_job(self.clone(), backend, id.clone(), job.clone()));
+        let handle = tokio::spawn(run_job(self.clone(), backend, check, id.clone(), job.clone()));
         st.jobs.insert(
             id.clone(),
             Job {
                 status: JobStatus::Running,
                 requested_model: job.model,
-                model: None,
+                answered_by: None,
                 effort: job.effort,
                 text: String::new(),
                 error: None,
@@ -181,15 +190,15 @@ impl Jobs {
     }
 
     /// End a running job (a job already ended — cancelled — stays as it is).
-    fn finish(&self, id: &str, status: JobStatus, reply: Option<(Option<Value>, String)>, error: Option<WebFailure>) {
+    fn finish(&self, id: &str, status: JobStatus, reply: Option<WebReply>, error: Option<WebFailure>) {
         let mut st = self.lock();
         let Some(j) = st.jobs.get_mut(id).filter(|j| j.status == JobStatus::Running) else {
             return;
         };
         j.status = status;
-        if let Some((model, text)) = reply {
-            j.model = model;
-            j.text = text;
+        if let Some(reply) = reply {
+            j.answered_by = reply.answered_by;
+            j.text = reply.text;
         }
         j.error = error;
         j.updated_ms = now_ms();
@@ -206,12 +215,9 @@ impl Jobs {
             "status": j.status.wire(),
             "created_at": j.created_ms,
             "updated_at": j.updated_ms,
+            "model": j.requested_model,
+            "answered_by": j.answered_by,
         });
-        match (&j.model, &j.requested_model) {
-            (Some(m), _) => v["model"] = m.clone(),
-            (None, Some(m)) => v["model"] = json!({ "id": m }),
-            (None, None) => {}
-        }
         if let Some(e) = &j.effort {
             v["effort"] = json!(e);
         }
@@ -295,11 +301,11 @@ impl Jobs {
     }
 }
 
-async fn run_job(jobs: Jobs, backend: Arc<dyn WebBackend>, id: String, job: StartJob) {
+async fn run_job(jobs: Jobs, backend: Arc<dyn WebBackend>, check: SendCheck, id: String, job: StartJob) {
     let timeout = jobs.limits.task_timeout;
-    let asked = tokio::time::timeout(timeout, backend.ask(job.model, job.prompt, job.effort)).await;
+    let asked = tokio::time::timeout(timeout, backend.ask(check, job.model, job.prompt, job.effort)).await;
     match asked {
-        Ok(Ok(reply)) => jobs.finish(&id, JobStatus::Completed, Some((reply.model, reply.text)), None),
+        Ok(Ok(reply)) => jobs.finish(&id, JobStatus::Completed, Some(reply), None),
         Ok(Err(f)) if f.kind == "action_required" => jobs.finish(&id, JobStatus::NeedsApproval, None, Some(f)),
         Ok(Err(f)) => jobs.finish(&id, JobStatus::Failed, None, Some(f)),
         Err(_) => jobs.finish(

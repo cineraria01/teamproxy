@@ -26,6 +26,9 @@ pub enum GeminiError {
     InvalidRequest(String),
     /// Another Gemini web job holds the EGO browser right now.
     Busy,
+    /// The caller's ON/OFF check (the Antigravity MCP registration) said OFF right before a
+    /// browser run; nothing was sent. The message says why.
+    Disabled(String),
     RateLimited,
     Unreachable,
     TimedOut,
@@ -45,6 +48,7 @@ impl GeminiError {
             Self::ModelNotFound { .. } => "model_not_found",
             Self::InvalidRequest(_) => "invalid_request",
             Self::Busy => "busy",
+            Self::Disabled(_) => "disabled",
             Self::RateLimited => "rate_limited",
             Self::Unreachable => "unreachable",
             Self::TimedOut => "timed_out",
@@ -86,6 +90,7 @@ impl fmt::Display for GeminiError {
                 if available.is_empty() { "(없음)".to_string() } else { available.join(", ") }
             ),
             Self::InvalidRequest(m) => write!(f, "잘못된 요청: {m}"),
+            Self::Disabled(m) => write!(f, "{m}"),
             Self::Busy => write!(
                 f,
                 "EGO 브라우저가 다른 Gemini 작업을 처리하는 중입니다. 그 작업이 끝난 뒤 다시 시도하세요."
@@ -136,6 +141,7 @@ mod tests {
             ),
             (GeminiError::InvalidRequest("x".into()), "invalid_request"),
             (GeminiError::Busy, "busy"),
+            (GeminiError::Disabled("꺼짐".into()), "disabled"),
             (GeminiError::RateLimited, "rate_limited"),
             (GeminiError::Unreachable, "unreachable"),
             (GeminiError::TimedOut, "timed_out"),

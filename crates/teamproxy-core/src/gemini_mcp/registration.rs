@@ -82,7 +82,9 @@ pub fn is_own_command(command: &str) -> bool {
 }
 
 /// The `command` written for `exe` (refused unless it is an absolute TeamProxy binary path).
-fn command_for(exe: &Path) -> Result<String> {
+/// Also what a caller shows as "the registered command", so display and file always agree
+/// (`\\?\` dropped on Windows).
+pub fn command_for(exe: &Path) -> Result<String> {
     let raw = exe
         .to_str()
         .ok_or_else(|| anyhow!("실행 파일 경로를 UTF-8로 읽을 수 없습니다: {}", exe.display()))?;
@@ -412,6 +414,59 @@ mod tests {
         assert!(st.is_active());
         assert_eq!(st.key(), "registered");
         assert!(!PathBuf::from(format!("{}.lock", path.display())).exists(), "the lock is released");
+    }
+
+    #[test]
+    fn the_written_file_is_private_to_its_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = cfg_path(dir.path());
+        put(&path, r#"{"mcpServers":{"other":{"command":"/bin/o","env":{"TOKEN":"t"}}}}"#);
+        register(&path, &exe(dir.path())).unwrap();
+        // Unix: mode 0600 (other servers' env may carry tokens). Windows reports `None`
+        // (ACLs, not mode bits).
+        assert_ne!(teamproxy_platform::file_is_private(&path), Some(false));
+        unregister(&path).unwrap();
+        assert_ne!(teamproxy_platform::file_is_private(&path), Some(false));
+    }
+
+    #[test]
+    fn other_servers_env_and_unknown_fields_keep_their_exact_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = cfg_path(dir.path());
+        let exe = exe(dir.path());
+        let other = r#"{"args":["-y","@x/srv@1.2.3"],"command":"/usr/bin/npx","disabled":true,"env":{"API_KEY":"sk-é😀\"q\\","N":"0012"},"timeout":18446744073709551615,"ratio":0.125,"note":"한글 메모\n둘째 줄","nested":{"a":[null,true,{"b":-7}]}}"#;
+        let top = r#"{"futureField":{"x":[1,2.5,"c"]},"emptyObj":{},"emptyArr":[]}"#;
+        put(&path, &format!(r#"{{"mcpServers":{{"other":{other}}},"top":{top}}}"#));
+        let canon = |s: &str| serde_json::to_string(&serde_json::from_str::<Value>(s).unwrap()).unwrap();
+        for step in ["register", "unregister"] {
+            if step == "register" {
+                register(&path, &exe).unwrap();
+            } else {
+                unregister(&path).unwrap();
+            }
+            let v = read(&path);
+            assert_eq!(serde_json::to_string(&v["mcpServers"]["other"]).unwrap(), canon(other), "{step}");
+            assert_eq!(serde_json::to_string(&v["top"]).unwrap(), canon(top), "{step}");
+        }
+    }
+
+    #[test]
+    fn a_symlinked_gemini_folder_is_refused_and_left_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = exe(dir.path());
+        let real_gemini = dir.path().join("elsewhere");
+        let real_file = real_gemini.join("config").join("mcp_config.json");
+        put(&real_file, r#"{"mcpServers":{}}"#);
+        let home = dir.path().join("home");
+        let link = teamproxy_platform::create_multicall_link(&real_gemini, &home, ".gemini").unwrap();
+        let path = default_config_path(&home);
+        if std::fs::symlink_metadata(&link).is_ok_and(|m| m.file_type().is_symlink()) {
+            for err in [register(&path, &exe).unwrap_err(), unregister(&path).unwrap_err(), status(&path, &exe).unwrap_err()] {
+                assert!(err.to_string().contains("심볼릭 링크"), "{err}");
+            }
+        }
+        assert_eq!(std::fs::read_to_string(&real_file).unwrap(), r#"{"mcpServers":{}}"#);
+        assert_eq!(std::fs::read_dir(real_gemini.join("config")).unwrap().count(), 1, "no lock or temp file left there");
     }
 
     #[test]

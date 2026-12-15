@@ -15,7 +15,7 @@ pub mod backend;
 pub mod jobs;
 pub mod rpc;
 
-pub use backend::{BoxFuture, Gate, WebBackend, WebFailure, WebReply, GATE_CLOSED};
+pub use backend::{BoxFuture, Gate, SendCheck, WebBackend, WebFailure, WebReply, GATE_CLOSED};
 pub use jobs::{JobStatus, Limits, StartJob};
 pub use rpc::{
     handle_line, parse_tool_request, plan_message, serve, tool_definitions, GeminiService, Plan,
@@ -29,7 +29,7 @@ use std::sync::Arc;
 use crate::commands::{has_flag_before_double_dash, json_error_line, positional_args};
 use teamproxy_core::config::PoolKind;
 use teamproxy_core::gemini_mcp::registration::{self, Change, Registration, SERVER_NAME};
-use teamproxy_core::gemini_mcp::{Effort, GeminiError, GeminiWeb, WebModel};
+use teamproxy_core::gemini_mcp::{Effort, GeminiError, GeminiWeb, RunGate, WebModel};
 
 // ── The real web ─────────────────────────────────────────────────────────
 
@@ -41,6 +41,13 @@ fn failure(e: &GeminiError) -> WebFailure {
     WebFailure::new(e.kind(), e.to_string())
 }
 
+/// The web with `check` asked right before every browser run (after any wait for another
+/// run), so turning the switch off stops a call already under way before it sends.
+fn gated_web(check: SendCheck) -> Result<GeminiWeb, WebFailure> {
+    let web = GeminiWeb::discover().map_err(|e| failure(&e))?;
+    Ok(web.with_gate(RunGate::new(move || check())))
+}
+
 fn model_json(m: &WebModel) -> Value {
     json!({ "id": m.id, "title": m.title, "description": m.description, "category": m.mode_category })
 }
@@ -50,9 +57,9 @@ impl WebBackend for LiveWeb {
         GeminiWeb::discover().map(|_| ()).map_err(|e| failure(&e))
     }
 
-    fn list_models(&self) -> BoxFuture<'_, Result<Vec<Value>, WebFailure>> {
+    fn list_models(&self, check: SendCheck) -> BoxFuture<'_, Result<Vec<Value>, WebFailure>> {
         Box::pin(async move {
-            let web = GeminiWeb::discover().map_err(|e| failure(&e))?;
+            let web = gated_web(check)?;
             let models = web.list_models().await.map_err(|e| failure(&e))?;
             Ok(models.iter().map(model_json).collect())
         })
@@ -60,6 +67,7 @@ impl WebBackend for LiveWeb {
 
     fn ask(
         &self,
+        check: SendCheck,
         model: Option<String>,
         prompt: String,
         effort: Option<String>,
@@ -69,9 +77,9 @@ impl WebBackend for LiveWeb {
                 Some(e) => Effort::parse(e).map_err(|e| failure(&e))?,
                 None => Effort::default(),
             };
-            let web = GeminiWeb::discover().map_err(|e| failure(&e))?;
+            let web = gated_web(check)?;
             let answer = web.ask(model.as_deref(), &prompt, effort).await.map_err(|e| failure(&e))?;
-            Ok(WebReply { model: answer.model.as_ref().map(model_json), text: answer.text })
+            Ok(WebReply { answered_by: answer.answered_by, text: answer.text })
         })
     }
 }
@@ -105,7 +113,8 @@ fn print_result(as_json: bool, changed: Option<Change>, reg: &Registration, path
             "server": SERVER_NAME,
             "registration": registration_json(reg),
             "config_path": path.display().to_string(),
-            "command": exe.display().to_string(),
+            // The value the file holds (`\\?\` dropped on Windows), not the raw canonical path.
+            "command": registration::command_for(exe).unwrap_or_else(|_| exe.display().to_string()),
         });
         if let Some(c) = changed {
             v["changed"] = json!(c == Change::Written);
