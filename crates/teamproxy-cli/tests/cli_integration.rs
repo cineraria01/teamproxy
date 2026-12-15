@@ -17,7 +17,8 @@ use teamproxy_core::config::{
     ServerStateFile, TeamProxyConfig,
 };
 use teamproxy_testkit::{
-    closed_port, daemon_port, wait_child, wait_child_or_kill, ReservedPort, HANG_GUARD, NEVER_HAPPENS,
+    closed_port, daemon_port, wait_child, wait_child_or_kill, wait_until_blocking, ReservedPort, HANG_GUARD,
+    NEVER_HAPPENS,
 };
 
 fn bin_path() -> &'static str {
@@ -2296,6 +2297,48 @@ fn run_in_local_mode_hands_over_and_the_started_daemon_outlives_the_cli() {
     let sj: Value = serde_json::from_slice(&stop.stdout).unwrap();
     assert_eq!(sj["stopped"], true, "daemon must outlive the CLI: {sj}");
     assert_eq!(sj["pid"], state.pid, "{sj}");
+}
+
+/// 2026-12-16: 2.0.34 refused `teamclaude server --headless` (exit 2) — the argument the old
+/// `systemd --user` units of the Linux machines still start the server with — and systemd
+/// restarted it in a loop. The argument is taken and does nothing: the foreground server comes
+/// up on a temp config (`--port 0`), and `restart --headless` replaces it.
+#[test]
+fn server_and_restart_take_the_old_systemd_headless_argument() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("teamclaude.json");
+    let mut cfg = lifecycle_config(PoolKind::Anthropic);
+    cfg.proxy.port = closed_port();
+    save_config_atomic(&cfg_path, &cfg).unwrap();
+    let cfg_s = cfg_path.to_str().unwrap();
+    let _guard = ServerGuard::new(tmp.path(), &cfg_path);
+    let state = || teamproxy_core::config::read_server_state(&cfg_path).map(|s| (s.pid, s.port));
+
+    let mut server = spawn_cli(tmp.path(), &cfg_path, &["server", "--headless", "--port", "0", "--config", cfg_s]);
+    wait_until_blocking("server --headless records itself or exits", || {
+        state().is_some() || matches!(server.try_wait(), Ok(Some(_)) | Err(_))
+    });
+    let Some(before) = state() else {
+        let out = wait_child(server);
+        panic!(
+            "server --headless exited {:?} without serving — stdout: {} stderr: {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    assert_eq!(before.0, server.id(), "the foreground process itself serves");
+
+    let restart = run_lifecycle(tmp.path(), &cfg_path, &["restart", "--json", "--headless", "--port", "0", "--config", cfg_s]);
+    assert!(
+        restart.status.success(),
+        "stdout: {} stderr: {}",
+        String::from_utf8_lossy(&restart.stdout),
+        String::from_utf8_lossy(&restart.stderr)
+    );
+    assert_ne!(state().map(|s| s.0), Some(before.0), "restart --headless starts a new process");
+    // The replaced foreground server exits on its own.
+    let _ = wait_child(server);
 }
 
 /// 2026-12-16: `teamclaude restart --help` restarted the real server — the lifecycle commands

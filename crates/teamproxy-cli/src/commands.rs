@@ -517,12 +517,15 @@ fn help_entries<'a>(help: &'a str, cmd: &str) -> Vec<&'a str> {
 }
 
 /// The arguments a server lifecycle command takes: switches, then flags with a value
-/// (`--port N` or `--port=N`). `None`: the command is not checked here.
+/// (`--port N` or `--port=N`). `None`: the command is not checked here. The callers that must
+/// keep working are listed in the `real_lifecycle_invocations_are_never_refused` test.
 fn lifecycle_args(cmd: &str) -> Option<(&'static [&'static str], &'static [&'static str])> {
     match cmd {
-        "server" => Some((&["--daemon", "--json"], &["--port", "--host", "--config"])),
+        // `--headless` does nothing: the old Node server's flag, still in the Linux machines'
+        // `systemd --user` units (`teamclaude server --headless`), which cannot be changed.
+        "server" => Some((&["--daemon", "--json", "--headless"], &["--port", "--host", "--config"])),
         "stop" => Some((&["--json"], &["--config"])),
-        "restart" => Some((&["--json"], &["--port", "--host", "--config"])),
+        "restart" => Some((&["--json", "--headless"], &["--port", "--host", "--config"])),
         _ => None,
     }
 }
@@ -5996,12 +5999,9 @@ mod tests {
         assert_eq!(check("restart", &["--json", "--port", "0", "--config", "/c.json"]), Ok(()));
         assert_eq!(check("stop", &["--json", "--config", "/c.json"]), Ok(()));
         assert_eq!(check("stop", &[]), Ok(()));
-        // What a daemon child and an OS service are started with (`<pool> server …`).
-        let launch = ServerLaunch { cli_bin: PathBuf::from("/x"), port_override: Some(0), host_override: Some("::1".into()) };
-        let child = launch.server_args(PoolKind::Codex, Path::new("/c.json"));
-        assert_eq!(check("server", &child[2..].iter().map(String::as_str).collect::<Vec<_>>()), Ok(()));
-        let svc = service_program_args(PoolKind::Codex, Path::new("/c.json"));
-        assert_eq!(check("server", &svc[2..].iter().map(String::as_str).collect::<Vec<_>>()), Ok(()));
+        // The old systemd units' `--headless` is taken (and does nothing) by server and restart.
+        assert_eq!(check("server", &["--headless"]), Ok(()));
+        assert_eq!(check("restart", &["--headless", "--json"]), Ok(()));
         for (cmd, args, bad) in [
             ("restart", &["--bogus"][..], "--bogus"),
             ("restart", &["now"], "now"),
@@ -6018,6 +6018,64 @@ mod tests {
         // Other commands are not checked here.
         assert_eq!(check("status", &["--whatever"]), Ok(()));
         assert_eq!(check("run", &["--model", "x"]), Ok(()));
+    }
+
+    /// Every command line a real caller starts a lifecycle command with: the ones teamproxy
+    /// builds itself and the ones measured on the machines (2026-12-16). 2.0.34 refused the old
+    /// systemd units' `teamclaude server --headless` (exit 2) and systemd restarted it in a loop;
+    /// the refusal rule must keep every line here working.
+    #[test]
+    fn real_lifecycle_invocations_are_never_refused() {
+        let cfg = Path::new("/home/u/.config/teamclaude.json");
+        let cfg_s = cfg.to_str().unwrap();
+        let line = |argv0: &str, rest: &[String]| {
+            let mut argv = vec![argv0.to_string()];
+            argv.extend(rest.iter().cloned());
+            argv
+        };
+        let mut calls: Vec<(Vec<String>, &str)> = Vec::new();
+        for pool in PoolKind::ALL {
+            // A daemon child: CLI `server --daemon` / `restart` / upgrade respawn, GUI start,
+            // restart and post-update switch (all `ServerLaunch::server_args`).
+            for launch in [
+                ServerLaunch::new("/x/teamproxy"),
+                ServerLaunch { cli_bin: PathBuf::from("/x/teamproxy"), port_override: Some(0), host_override: Some("::1".into()) },
+            ] {
+                calls.push((line("/x/teamproxy", &launch.server_args(pool, cfg)), "server"));
+            }
+            // An OS service `install` registers: launchd plist, systemd unit, schtasks cmd.
+            calls.push((line("/x/teamproxy", &service_program_args(pool, cfg)), "server"));
+            // What `doctor` tells the user to run.
+            calls.push((s(&[pool.cli_name(), "server", "--daemon"]), "server"));
+            calls.push((s(&[pool.cli_name(), "stop"]), "stop"));
+        }
+        // Measured outside teamproxy. macOS supervisor script: `<pool alias> server`.
+        for &(alias, alias_pool) in MULTICALL_BIN_NAMES {
+            if alias_pool.is_some() {
+                calls.push((s(&[alias, "server"]), "server"));
+            }
+        }
+        // Linux `systemd --user` units: `teamclaude server --headless`, the other pools `server`.
+        calls.push((s(&["/home/u/.local/bin/teamclaude", "server", "--headless"]), "server"));
+        for alias in ["teamcodex", "teamagy", "teamgrok", "teambuild"] {
+            calls.push((s(&[&format!("/home/u/.local/bin/{alias}"), "server"]), "server"));
+        }
+        // Windows Task Scheduler cmd: `teamproxy.exe claude|codex|agy server`.
+        for pool in ["claude", "codex", "agy"] {
+            calls.push((s(&["teamproxy.exe", pool, "server"]), "server"));
+        }
+        // MacBook Air GUI daemon: `teamproxy claude|cursor server --config <path>`.
+        for pool in ["claude", "cursor"] {
+            calls.push((s(&["/x/teamproxy", pool, "server", "--config", cfg_s]), "server"));
+        }
+
+        for (argv, want) in &calls {
+            let inv = resolve_multicall(argv);
+            let (cmd, args) = select_command(&inv);
+            assert_eq!(cmd, *want, "{argv:?}");
+            assert_eq!(command_help(inv.pool, cmd, args), None, "{argv:?} is no help request");
+            assert_eq!(check_command_args(cmd, args), Ok(()), "{argv:?}");
+        }
     }
 
     #[test]
