@@ -434,8 +434,8 @@ fn classify_scan_error(err: &GeminiError) -> (AccountHealth, String) {
     }
 }
 
-fn map_usage_script_error(code: &str) -> String {
-    let reason = match code {
+fn map_usage_script_reason(code: &str) -> &'static str {
+    match code {
         "signature_missing" => "시그니처를 찾지 못함",
         "islands_url_missing" => "웹 번들 주소를 찾지 못함",
         "bundle_fetch_failed" => "웹 번들을 읽지 못함",
@@ -443,48 +443,83 @@ fn map_usage_script_error(code: &str) -> String {
         "timeout" => "응답 시간 초과",
         "rejected" => "허용되지 않은 요청",
         _ => "웹 조회 실패",
-    };
-    format!("사용량을 읽지 못함({reason})")
+    }
 }
 
-/// Convert raw in-page usage responses (`UsagePageQuery` + `VxUbXb`) into an [`AccountUsage`].
-/// Returns `(usage, query_ok)`.
-fn interpret_raw_usage(raw: &RawUsageResult, now_ms: i64) -> (AccountUsage, bool) {
-    let mut usage = AccountUsage::default();
-    if raw.vx_status == Some(200) {
-        if let Some(body) = raw.vx_body.as_deref() {
-            if let Ok(parsed_vx) = parse_vxubxb_response(body) {
-                usage.apply_mode_quota(parsed_vx);
-            }
-        }
-    }
-    let query_ok = if let Some(err_code) = raw.query_error.as_deref().filter(|s| !s.is_empty()) {
-        usage.apply_query_err(map_usage_script_error(err_code));
-        false
+fn strip_usage_err_wrapper(msg: &str) -> &str {
+    msg.strip_prefix("사용량을 읽지 못함(")
+        .and_then(|s| s.strip_suffix(')'))
+        .unwrap_or(msg)
+}
+
+/// Result of interpreting raw in-page usage responses (`UsagePageQuery` + `VxUbXb`).
+struct InterpretedUsage {
+    usage: AccountUsage,
+    query_ok: bool,
+    mode_quota_ok: bool,
+}
+
+/// Convert raw in-page usage responses (`UsagePageQuery` + `VxUbXb`) into an [`InterpretedUsage`],
+/// explicitly surfacing failures from either source without silently ignoring `VxUbXb` errors.
+fn interpret_raw_usage(raw: &RawUsageResult, now_ms: i64) -> InterpretedUsage {
+    let query_res = if let Some(err_code) = raw.query_error.as_deref().filter(|s| !s.is_empty()) {
+        Err(map_usage_script_reason(err_code).to_string())
     } else if raw.query_status == Some(200) {
         if let Some(body) = raw.query_body.as_deref() {
-            match parse_usage_query_response(body) {
-                Ok(parsed) => {
-                    usage.apply_query_ok(parsed, now_ms);
-                    true
-                }
-                Err(msg) => {
-                    usage.apply_query_err(msg);
-                    false
-                }
-            }
+            parse_usage_query_response(body)
+                .map_err(|msg| strip_usage_err_wrapper(&msg).to_string())
         } else {
-            usage.apply_query_err("사용량을 읽지 못함(응답 본문 없음)".to_string());
-            false
+            Err("응답 본문 없음".to_string())
         }
     } else if let Some(status) = raw.query_status {
-        usage.apply_query_err(format!("사용량을 읽지 못함(HTTP {status})"));
-        false
+        Err(format!("HTTP {status}"))
     } else {
-        usage.apply_query_err("사용량을 읽지 못함(응답 없음)".to_string());
-        false
+        Err("응답 없음".to_string())
     };
-    (usage, query_ok)
+
+    let vx_res = if let Some(err_code) = raw.vx_error.as_deref().filter(|s| !s.is_empty()) {
+        Err(format!("모드 한도 {}", map_usage_script_reason(err_code)))
+    } else if raw.vx_status == Some(200) {
+        if let Some(body) = raw.vx_body.as_deref() {
+            parse_vxubxb_response(body)
+        } else {
+            Err("모드 한도 응답 본문 없음".to_string())
+        }
+    } else if let Some(status) = raw.vx_status {
+        Err(format!("모드 한도 HTTP {status}"))
+    } else {
+        Err("모드 한도 응답 없음".to_string())
+    };
+
+    let mut usage = AccountUsage::default();
+    let (query_ok, query_err) = match query_res {
+        Ok(parsed) => {
+            usage.apply_query_ok(parsed, now_ms);
+            (true, None)
+        }
+        Err(reason) => (false, Some(reason)),
+    };
+    let (mode_quota_ok, vx_err) = match vx_res {
+        Ok(parsed_vx) => {
+            usage.apply_mode_quota(parsed_vx);
+            (true, None)
+        }
+        Err(reason) => (false, Some(reason)),
+    };
+    if query_ok && mode_quota_ok {
+        usage.clear_quota_hit_if_healthy(true);
+    }
+    usage.last_error = match (query_err, vx_err) {
+        (None, None) => None,
+        (Some(q), None) => Some(format!("사용량을 읽지 못함({q})")),
+        (None, Some(v)) => Some(format!("사용량을 읽지 못함({v})")),
+        (Some(q), Some(v)) => Some(format!("사용량을 읽지 못함({q}; {v})")),
+    };
+    InterpretedUsage {
+        usage,
+        query_ok,
+        mode_quota_ok,
+    }
 }
 
 fn account_requested_mode_category<'a>(
@@ -567,6 +602,47 @@ fn summarize_pre_send_failures(mut failures: Vec<(String, GeminiError)>) -> Gemi
         return GeminiError::ModelNotFound {
             requested,
             available,
+        };
+    }
+    if failures
+        .iter()
+        .all(|(_, e)| matches!(e, GeminiError::QuotaExhausted { .. }))
+    {
+        let mut all_agent = true;
+        let mut earliest_reset: Option<i64> = None;
+        let mut seen_codes = HashSet::new();
+        let mut codes = Vec::new();
+        for (_, err) in failures {
+            if let GeminiError::QuotaExhausted {
+                scope,
+                reset_at_ms,
+                codes: err_codes,
+            } = err
+            {
+                if scope != QuotaScope::Agent {
+                    all_agent = false;
+                }
+                if let Some(ts) = reset_at_ms {
+                    earliest_reset = Some(match earliest_reset {
+                        Some(cur) => cur.min(ts),
+                        None => ts,
+                    });
+                }
+                for code in err_codes {
+                    if seen_codes.insert(code) {
+                        codes.push(code);
+                    }
+                }
+            }
+        }
+        return GeminiError::QuotaExhausted {
+            scope: if all_agent {
+                QuotaScope::Agent
+            } else {
+                QuotaScope::Query
+            },
+            reset_at_ms: earliest_reset,
+            codes,
         };
     }
     let parts: Vec<String> = failures
@@ -1028,7 +1104,7 @@ impl GeminiWeb {
         &self,
         t: &EgoTransport,
         visit: &Visit,
-    ) -> Result<(AccountUsage, bool), GeminiError> {
+    ) -> Result<InterpretedUsage, GeminiError> {
         let spec = Self::build_usage_spec(visit, None);
         let raw = t.read_usage(&spec).await?;
         Ok(interpret_raw_usage(&raw, crate::config::now_ms()))
@@ -1138,32 +1214,42 @@ impl GeminiWeb {
         account: &mut Option<AccountRef>,
         prev_usage: Option<&AccountUsage>,
         raw_usage: Option<&RawUsageResult>,
+        turn_started_ms: i64,
     ) {
         let Some(raw) = raw_usage else {
             return;
         };
         let now = crate::config::now_ms();
-        let (mut usage, query_ok) = interpret_raw_usage(raw, now);
+        let interp = interpret_raw_usage(raw, now);
+        let mut usage = interp.usage;
         if let Some(prev) = prev_usage {
-            usage.merge_from_previous(prev);
+            usage.merge_from_previous_parts(prev, interp.query_ok, interp.mode_quota_ok);
         }
         if let Some(acc) = account.as_mut() {
-            let health = if query_ok {
-                if let Some((scope, reset)) =
-                    usage.active_pre_send_limit(acc.mode, None, Effort::Auto, now)
-                {
-                    Some((
-                        AccountHealth::RateLimited,
-                        format_quota_reached_ko(scope, reset, now),
-                    ))
-                } else {
-                    Some((AccountHealth::Ready, String::new()))
-                }
+            let health = if let Some((scope, reset)) =
+                usage.active_pre_send_limit(acc.mode, None, Effort::Auto, now)
+            {
+                Some((
+                    AccountHealth::RateLimited,
+                    format_quota_reached_ko(scope, reset, now),
+                ))
+            } else if interp.query_ok && interp.mode_quota_ok {
+                Some((AccountHealth::Ready, String::new()))
             } else {
                 None
             };
             if let Some(path) = &self.accounts_path {
-                AccountsRegistry::record_usage_at(path, &acc.profile_id, usage.clone(), health);
+                AccountsRegistry::record_usage_update_at(
+                    path,
+                    accounts::AccountUsageUpdate {
+                        profile_id: acc.profile_id.clone(),
+                        usage: usage.clone(),
+                        health,
+                        started_at_ms: turn_started_ms,
+                        query_ok: interp.query_ok,
+                        mode_quota_ok: interp.mode_quota_ok,
+                    },
+                );
             }
             acc.usage = Some(usage);
         }
@@ -1176,6 +1262,7 @@ impl GeminiWeb {
         mut account: Option<AccountRef>,
         prev_usage: Option<&AccountUsage>,
         raw_usage: Option<&RawUsageResult>,
+        turn_started_ms: i64,
     ) -> Box<TurnError> {
         let now = crate::config::now_ms();
         match error {
@@ -1184,26 +1271,42 @@ impl GeminiWeb {
                 reset_at_ms,
                 codes,
             } => {
-                let mut usage = match raw_usage {
+                let (mut usage, query_ok, mode_quota_ok) = match raw_usage {
                     Some(raw) => {
-                        let (mut fresh, _) = interpret_raw_usage(raw, now);
+                        let interp = interpret_raw_usage(raw, now);
+                        let mut fresh = interp.usage;
                         if let Some(prev) = prev_usage {
-                            fresh.merge_from_previous(prev);
+                            fresh.merge_from_previous_parts(
+                                prev,
+                                interp.query_ok,
+                                interp.mode_quota_ok,
+                            );
                         }
-                        fresh
+                        (fresh, interp.query_ok, interp.mode_quota_ok)
                     }
-                    None => prev_usage.cloned().unwrap_or_default(),
+                    None => (prev_usage.cloned().unwrap_or_default(), false, false),
                 };
-                let resolved_reset = reset_at_ms.or_else(|| usage.resolve_reset_at_ms(scope, now));
-                usage.record_quota_hit(scope, resolved_reset);
+                let resolved_reset = reset_at_ms
+                    .filter(|&t| t > now)
+                    .or_else(|| usage.resolve_reset_at_ms(scope, now));
+                if let Some(ts) = resolved_reset {
+                    usage.record_quota_hit_at(scope, Some(ts), now);
+                } else {
+                    usage.clear_quota_hit();
+                }
                 let reason = format_quota_reached_ko(scope, resolved_reset, now);
                 if let Some(acc) = account.as_mut() {
                     if let Some(path) = &self.accounts_path {
-                        AccountsRegistry::record_usage_at(
+                        AccountsRegistry::record_usage_update_at(
                             path,
-                            &acc.profile_id,
-                            usage.clone(),
-                            Some((AccountHealth::RateLimited, reason)),
+                            accounts::AccountUsageUpdate {
+                                profile_id: acc.profile_id.clone(),
+                                usage: usage.clone(),
+                                health: Some((AccountHealth::RateLimited, reason)),
+                                started_at_ms: now,
+                                query_ok,
+                                mode_quota_ok,
+                            },
                         );
                     }
                     acc.usage = Some(usage);
@@ -1220,32 +1323,40 @@ impl GeminiWeb {
             }
             GeminiError::RateLimited => {
                 if let Some(acc) = account.as_mut() {
-                    let mut usage = match raw_usage {
+                    let (usage, query_ok, mode_quota_ok) = match raw_usage {
                         Some(raw) => {
-                            let (mut fresh, _) = interpret_raw_usage(raw, now);
+                            let interp = interpret_raw_usage(raw, now);
+                            let mut fresh = interp.usage;
                             if let Some(prev) = prev_usage {
-                                fresh.merge_from_previous(prev);
+                                fresh.merge_from_previous_parts(
+                                    prev,
+                                    interp.query_ok,
+                                    interp.mode_quota_ok,
+                                );
                             }
-                            fresh
+                            (fresh, interp.query_ok, interp.mode_quota_ok)
                         }
-                        None => prev_usage.cloned().unwrap_or_default(),
+                        None => (prev_usage.cloned().unwrap_or_default(), false, false),
                     };
-                    let resolved_reset = usage.resolve_reset_at_ms(QuotaScope::Query, now);
-                    if resolved_reset.is_some() {
-                        usage.record_quota_hit(QuotaScope::Query, resolved_reset);
-                    }
-                    let reason = if resolved_reset.is_some() {
-                        format_quota_reached_ko(QuotaScope::Query, resolved_reset, now)
-                    } else {
-                        "요청 한도(429)".to_string()
+                    // HTTP 429 is a transient rate limit: never record a synthetic pre-send
+                    // `quota_limited_until_ms` block; only real exhaustion signals in `usage`
+                    // carry a reset timestamp.
+                    let reason = match usage.resolve_reset_at_ms(QuotaScope::Query, now) {
+                        Some(ts) => format_quota_reached_ko(QuotaScope::Query, Some(ts), now),
+                        None => "요청 한도(429)".to_string(),
                     };
                     if let Some(path) = &self.accounts_path {
-                        if raw_usage.is_some() || prev_usage.is_some() {
-                            AccountsRegistry::record_usage_at(
+                        if raw_usage.is_some() {
+                            AccountsRegistry::record_usage_update_at(
                                 path,
-                                &acc.profile_id,
-                                usage.clone(),
-                                Some((AccountHealth::RateLimited, reason)),
+                                accounts::AccountUsageUpdate {
+                                    profile_id: acc.profile_id.clone(),
+                                    usage: usage.clone(),
+                                    health: Some((AccountHealth::RateLimited, reason)),
+                                    started_at_ms: turn_started_ms,
+                                    query_ok,
+                                    mode_quota_ok,
+                                },
                             );
                         } else {
                             AccountsRegistry::record_health_at(
@@ -1256,13 +1367,41 @@ impl GeminiWeb {
                             );
                         }
                     }
-                    if usage.has_measurements() || usage.quota_limited_until_ms.is_some() {
+                    if raw_usage.is_some()
+                        || usage.has_measurements()
+                        || usage.quota_limited_until_ms.is_some()
+                    {
                         acc.usage = Some(usage);
                     }
                 }
                 TurnError::with_context(GeminiError::RateLimited, mode, account)
             }
-            other => TurnError::with_context(other, mode, account),
+            other => {
+                if let Some(raw) = raw_usage {
+                    let interp = interpret_raw_usage(raw, now);
+                    let mut usage = interp.usage;
+                    if let Some(prev) = prev_usage {
+                        usage.merge_from_previous_parts(prev, interp.query_ok, interp.mode_quota_ok);
+                    }
+                    if let Some(acc) = account.as_mut() {
+                        if let Some(path) = &self.accounts_path {
+                            AccountsRegistry::record_usage_update_at(
+                                path,
+                                accounts::AccountUsageUpdate {
+                                    profile_id: acc.profile_id.clone(),
+                                    usage: usage.clone(),
+                                    health: None,
+                                    started_at_ms: turn_started_ms,
+                                    query_ok: interp.query_ok,
+                                    mode_quota_ok: interp.mode_quota_ok,
+                                },
+                            );
+                        }
+                        acc.usage = Some(usage);
+                    }
+                }
+                TurnError::with_context(other, mode, account)
+            }
         }
     }
 
@@ -1276,6 +1415,7 @@ impl GeminiWeb {
         effort: Effort,
         ctx: TurnThreadCtx<'_>,
     ) -> Result<TurnAnswer, Box<TurnError>> {
+        let turn_started_ms = crate::config::now_ms();
         let mode = prepared.visit.mode;
         let mut account = prepared.account.clone();
         let prev_usage = prepared.prev_usage.clone();
@@ -1321,6 +1461,7 @@ impl GeminiWeb {
                         account,
                         prev_usage.as_ref(),
                         raw_usage.as_ref(),
+                        turn_started_ms,
                     ));
                 }
             };
@@ -1362,6 +1503,7 @@ impl GeminiWeb {
                                 account,
                                 prev_usage.as_ref(),
                                 raw_usage.as_ref(),
+                                turn_started_ms,
                             ));
                         }
                     }
@@ -1373,6 +1515,7 @@ impl GeminiWeb {
                         account,
                         prev_usage.as_ref(),
                         raw_usage.as_ref(),
+                        turn_started_ms,
                     ));
                 }
             }
@@ -1383,6 +1526,7 @@ impl GeminiWeb {
             &mut account,
             prev_usage.as_ref(),
             post_turn_usage.as_ref(),
+            turn_started_ms,
         );
 
         let mut persist_note: Option<String> = None;
@@ -1556,7 +1700,6 @@ impl GeminiWeb {
             }
             if let Err(err) = check_account_pre_send_quota(acc, requested_model, req.effort, now_ms)
             {
-                self.maybe_record_pre_send_health(acc, &err);
                 return Err(TurnError::with_context(
                     err,
                     acc.mode,
@@ -1617,17 +1760,18 @@ impl GeminiWeb {
         if let Some(saved) = saved_thread.as_ref() {
             match find_pinned_account(&registry, saved) {
                 Some(pinned) if pinned.enabled => {
-                    let pre_result = match check_account_pre_send_quota(
+                    let (pre_result, from_cached_quota) = match check_account_pre_send_quota(
                         pinned,
                         requested_model,
                         req.effort,
                         now_ms,
                     ) {
-                        Ok(()) => {
+                        Ok(()) => (
                             self.prepare_turn_for_account(pinned, requested_model, &validated_images)
-                                .await
-                        }
-                        Err(err) => Err(err),
+                                .await,
+                            false,
+                        ),
+                        Err(err) => (Err(err), true),
                     };
                     match pre_result {
                         Ok(prepared) => {
@@ -1660,7 +1804,9 @@ impl GeminiWeb {
                                 .await;
                         }
                         Err(err) if is_pre_send_failover_error(&err, true) => {
-                            self.maybe_record_pre_send_health(pinned, &err);
+                            if !from_cached_quota {
+                                self.maybe_record_pre_send_health(pinned, &err);
+                            }
                             let pin_reason = format!(
                                 "이전 계정 {}: {}",
                                 account_label(pinned),
@@ -1694,13 +1840,14 @@ impl GeminiWeb {
             if skip_profile_id == Some(acc.profile_id.as_str()) {
                 continue;
             }
-            let pre_result =
+            let (pre_result, from_cached_quota) =
                 match check_account_pre_send_quota(acc, requested_model, req.effort, now_ms) {
-                    Ok(()) => {
+                    Ok(()) => (
                         self.prepare_turn_for_account(acc, requested_model, &validated_images)
-                            .await
-                    }
-                    Err(err) => Err(err),
+                            .await,
+                        false,
+                    ),
+                    Err(err) => (Err(err), true),
                 };
             match pre_result {
                 Ok(prepared) => {
@@ -1708,7 +1855,9 @@ impl GeminiWeb {
                     break;
                 }
                 Err(err) if is_pre_send_failover_error(&err, true) => {
-                    self.maybe_record_pre_send_health(acc, &err);
+                    if !from_cached_quota {
+                        self.maybe_record_pre_send_health(acc, &err);
+                    }
                     failures.push((account_label(acc), err));
                 }
                 Err(err) => return Err(TurnError::plain(err)),
@@ -1790,10 +1939,10 @@ impl GeminiWeb {
             ));
         }
 
-        let mut scanned = Vec::with_capacity(profiles.len());
+        let mut scanned: Vec<accounts::ScannedAccount> = Vec::with_capacity(profiles.len());
         let mut known_english: HashMap<String, String> = HashMap::new();
         for (idx, p) in profiles.iter().enumerate() {
-            let checked_ms = crate::config::now_ms();
+            let profile_started_ms = crate::config::now_ms();
             let space_name = space_name_for_profile(&p.id, p.is_default);
 
             let make_failed = |mode: AccountMode,
@@ -1801,20 +1950,25 @@ impl GeminiWeb {
                                email_sha256: String,
                                status: AccountHealth,
                                reason: String| {
-                GeminiWebAccount {
-                    profile_id: p.id.clone(),
-                    profile_name: p.name.clone(),
-                    is_default_profile: p.is_default,
-                    masked_email,
-                    email_sha256,
-                    mode,
-                    enabled: true,
-                    priority: idx + 1,
-                    status,
-                    status_reason: reason,
-                    last_checked_ms: checked_ms,
-                    models: Vec::new(),
-                    usage: None,
+                accounts::ScannedAccount {
+                    account: GeminiWebAccount {
+                        profile_id: p.id.clone(),
+                        profile_name: p.name.clone(),
+                        is_default_profile: p.is_default,
+                        masked_email,
+                        email_sha256,
+                        mode,
+                        enabled: true,
+                        priority: idx + 1,
+                        status,
+                        status_reason: reason,
+                        last_checked_ms: profile_started_ms,
+                        models: Vec::new(),
+                        usage: None,
+                    },
+                    started_at_ms: Some(profile_started_ms),
+                    query_ok: false,
+                    mode_quota_ok: false,
                 }
             };
 
@@ -1930,18 +2084,19 @@ impl GeminiWeb {
                 .await
             {
                 Ok(models) => {
-                    let usage = match self.read_usage_for_visit(&account_t, &visit).await {
-                        Ok((u, _)) => Some(u),
-                        Err(e) if is_scan_abort_error(&e) => return Err(e),
-                        Err(e) => {
-                            let mut u = AccountUsage::default();
-                            u.apply_query_err(format!(
-                                "사용량을 읽지 못함({})",
-                                short_failure_reason(&e)
-                            ));
-                            Some(u)
-                        }
-                    };
+                    let (usage, query_ok, mode_quota_ok) =
+                        match self.read_usage_for_visit(&account_t, &visit).await {
+                            Ok(interp) => (Some(interp.usage), interp.query_ok, interp.mode_quota_ok),
+                            Err(e) if is_scan_abort_error(&e) => return Err(e),
+                            Err(e) => {
+                                let mut u = AccountUsage::default();
+                                u.apply_query_err(format!(
+                                    "사용량을 읽지 못함({})",
+                                    short_failure_reason(&e)
+                                ));
+                                (Some(u), false, false)
+                            }
+                        };
                     let now = crate::config::now_ms();
                     let (status, status_reason) = usage
                         .as_ref()
@@ -1953,20 +2108,25 @@ impl GeminiWeb {
                             )
                         })
                         .unwrap_or((AccountHealth::Ready, String::new()));
-                    scanned.push(GeminiWebAccount {
-                        profile_id: p.id.clone(),
-                        profile_name: p.name.clone(),
-                        is_default_profile: p.is_default,
-                        masked_email: visit.page.masked_email,
-                        email_sha256: visit.page.email_sha256,
-                        mode,
-                        enabled: true,
-                        priority: idx + 1,
-                        status,
-                        status_reason,
-                        last_checked_ms: checked_ms,
-                        models,
-                        usage,
+                    scanned.push(accounts::ScannedAccount {
+                        account: GeminiWebAccount {
+                            profile_id: p.id.clone(),
+                            profile_name: p.name.clone(),
+                            is_default_profile: p.is_default,
+                            masked_email: visit.page.masked_email,
+                            email_sha256: visit.page.email_sha256,
+                            mode,
+                            enabled: true,
+                            priority: idx + 1,
+                            status,
+                            status_reason,
+                            last_checked_ms: now,
+                            models,
+                            usage,
+                        },
+                        started_at_ms: Some(profile_started_ms),
+                        query_ok,
+                        mode_quota_ok,
                     });
                 }
                 Err(e) if is_scan_abort_error(&e) => return Err(e),
@@ -1984,10 +2144,10 @@ impl GeminiWeb {
         }
 
         let registry = match &self.accounts_path {
-            Some(path) => AccountsRegistry::merge_scan_at(path, scanned)?,
+            Some(path) => AccountsRegistry::merge_scan_at_with_meta(path, scanned)?,
             None => {
                 let mut reg = AccountsRegistry::default();
-                reg.merge_scan(scanned);
+                reg.merge_scan_with_meta(scanned);
                 reg
             }
         };
@@ -2019,6 +2179,9 @@ impl GeminiWeb {
 
     /// Read live Gemini web usage (`UsagePageQuery` + `VxUbXb`) for one explicit account or all
     /// registered accounts, persisting the updated snapshots atomically into the registry.
+    ///
+    /// Intentionally includes disabled accounts (`enabled == false`) so users can check whether a
+    /// previously exhausted or paused account's quota has reset before re-enabling it.
     pub async fn refresh_usage(
         &self,
         account: Option<&str>,
@@ -2046,11 +2209,19 @@ impl GeminiWeb {
             Vec::with_capacity(targets.len());
 
         for acc in &targets {
+            let started_at_ms = crate::config::now_ms();
             if acc.email_sha256.trim().is_empty() {
                 let msg = "사용량을 읽지 못함(로그인 이메일 미확인)".to_string();
                 let mut u = AccountUsage::default();
                 u.apply_query_err(msg.clone());
-                updates.push((acc.profile_id.clone(), u, None));
+                updates.push(accounts::AccountUsageUpdate {
+                    profile_id: acc.profile_id.clone(),
+                    usage: u,
+                    health: None,
+                    started_at_ms,
+                    query_ok: false,
+                    mode_quota_ok: false,
+                });
                 raw_results.push((acc.profile_id.clone(), false, Some(msg)));
                 continue;
             }
@@ -2068,45 +2239,65 @@ impl GeminiWeb {
                     let msg = format!("사용량을 읽지 못함({})", short_failure_reason(&e));
                     let mut u = AccountUsage::default();
                     u.apply_query_err(msg.clone());
-                    updates.push((
-                        acc.profile_id.clone(),
-                        u,
-                        Some((health_status, health_reason)),
-                    ));
+                    updates.push(accounts::AccountUsageUpdate {
+                        profile_id: acc.profile_id.clone(),
+                        usage: u,
+                        health: Some((health_status, health_reason)),
+                        started_at_ms,
+                        query_ok: false,
+                        mode_quota_ok: false,
+                    });
                     raw_results.push((acc.profile_id.clone(), false, Some(msg)));
                     continue;
                 }
             };
 
             match self.read_usage_for_visit(&t, &visit).await {
-                Ok((usage, query_ok)) => {
+                Ok(interp) => {
                     let now = crate::config::now_ms();
+                    let all_ok = interp.query_ok && interp.mode_quota_ok;
                     let health = if let Some((scope, reset)) =
-                        usage.active_pre_send_limit(acc.mode, None, Effort::Auto, now)
+                        interp
+                            .usage
+                            .active_pre_send_limit(acc.mode, None, Effort::Auto, now)
                     {
                         Some((
                             AccountHealth::RateLimited,
                             format_quota_reached_ko(scope, reset, now),
                         ))
-                    } else if query_ok {
+                    } else if all_ok {
                         Some((AccountHealth::Ready, String::new()))
                     } else {
                         None
                     };
-                    let err_msg = if query_ok {
+                    let err_msg = if all_ok {
                         None
                     } else {
-                        usage.last_error.clone()
+                        interp.usage.last_error.clone()
                     };
-                    updates.push((acc.profile_id.clone(), usage, health));
-                    raw_results.push((acc.profile_id.clone(), query_ok, err_msg));
+                    updates.push(accounts::AccountUsageUpdate {
+                        profile_id: acc.profile_id.clone(),
+                        usage: interp.usage,
+                        health,
+                        started_at_ms,
+                        query_ok: interp.query_ok,
+                        mode_quota_ok: interp.mode_quota_ok,
+                    });
+                    raw_results.push((acc.profile_id.clone(), all_ok, err_msg));
                 }
                 Err(e) if is_scan_abort_error(&e) => return Err(e),
                 Err(e) => {
                     let msg = format!("사용량을 읽지 못함({})", short_failure_reason(&e));
                     let mut u = AccountUsage::default();
                     u.apply_query_err(msg.clone());
-                    updates.push((acc.profile_id.clone(), u, None));
+                    updates.push(accounts::AccountUsageUpdate {
+                        profile_id: acc.profile_id.clone(),
+                        usage: u,
+                        health: None,
+                        started_at_ms,
+                        query_ok: false,
+                        mode_quota_ok: false,
+                    });
                     raw_results.push((acc.profile_id.clone(), false, Some(msg)));
                 }
             }
@@ -2116,8 +2307,8 @@ impl GeminiWeb {
             Some(path) => AccountsRegistry::update_usages_at(path, &updates)?,
             None => {
                 let now = crate::config::now_ms();
-                for (pid, usage, health) in &updates {
-                    registry.update_usage(pid, usage.clone(), health.clone(), now);
+                for update in &updates {
+                    registry.apply_usage_update(update.clone(), now);
                 }
                 registry
             }
@@ -2127,12 +2318,12 @@ impl GeminiWeb {
         let mut updated = 0usize;
         let mut failed = 0usize;
         for (pid, ok, err) in raw_results {
-            if ok {
-                updated += 1;
-            } else {
-                failed += 1;
-            }
             if let Some(acc) = updated_registry.resolve(&pid) {
+                if ok {
+                    updated += 1;
+                } else {
+                    failed += 1;
+                }
                 results.push(AccountUsageOutcome {
                     account: acc.account_ref(),
                     ok,
@@ -4593,6 +4784,502 @@ mod tests {
         assert_eq!(
             acc_a.usage.as_ref().unwrap().budget_warning,
             super::super::usage::BudgetWarningLevel::Exhausted
+        );
+    }
+
+    #[tokio::test]
+    async fn post_send_429_and_1037_without_exhaustion_never_block_next_turn_with_non_exhausted_window()
+    {
+        use super::super::usage::{ParsedUsagePage, UsagePct, UsageWindow};
+
+        for (scenario, want_kind, want_reason) in [
+            ("multiPostSendFail429", "rate_limited", "요청 한도(429)"),
+            ("multiPostSend429WithNormalUsage", "rate_limited", "요청 한도(429)"),
+            ("multiPostSendQuota1037NoExhaustion", "quota_exhausted", "한도 도달"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let reg_path = seed_multi_registry(dir.path());
+            let now = crate::config::now_ms();
+            let five_reset = now + 4 * 3_600_000;
+            let weekly_reset = now + 5 * 86_400_000;
+
+            // Seed Profile A with non-exhausted 5h (5%) and weekly (10%) windows.
+            let mut reg = AccountsRegistry::read(&reg_path).unwrap().unwrap();
+            let mut seeded = AccountUsage::default();
+            seeded.apply_query_ok(
+                ParsedUsagePage {
+                    five_hour: Some(UsageWindow {
+                        percent_used: UsagePct::from_bps(500),
+                        remaining_credits: Some(950),
+                        reset_at_ms: Some(five_reset),
+                    }),
+                    weekly: Some(UsageWindow {
+                        percent_used: UsagePct::from_bps(1_000),
+                        remaining_credits: Some(9_000),
+                        reset_at_ms: Some(weekly_reset),
+                    }),
+                    daily_remaining: Some(10),
+                    subscription_tier: Some("GOOGLE_AI_ULTRA".into()),
+                },
+                now - 1_000,
+            );
+            reg.update_usage("Profile A", seeded, None, now - 1_000);
+            AccountsRegistry::write(&reg_path, &reg).unwrap();
+
+            let fake_err = Fake::new(scenario);
+            let web_err = GeminiWeb::with_transport(fake_err.transport.clone())
+                .with_accounts_path(reg_path.clone());
+            let te = within(
+                scenario,
+                web_err.ask_with_account_detailed(None, None, "질문", Effort::Auto),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(te.error.kind(), want_kind, "{scenario}");
+            let msg = te.error.to_string();
+            assert!(
+                !msg.contains(" · ") && !msg.contains("뒤)"),
+                "{scenario}: non-exhausted window reset must not leak into error: {msg}"
+            );
+            if let GeminiError::QuotaExhausted { reset_at_ms, .. } = te.error {
+                assert_eq!(reset_at_ms, None, "{scenario}: reset_at_ms must be None");
+            }
+
+            let reloaded = AccountsRegistry::read(&reg_path).unwrap().unwrap();
+            let acc_a = reloaded.resolve("Profile A").unwrap();
+            assert_eq!(acc_a.status, AccountHealth::RateLimited, "{scenario}");
+            assert_eq!(acc_a.status_reason, want_reason, "{scenario}");
+            let u_a = acc_a.usage.as_ref().unwrap();
+            assert_eq!(u_a.quota_limited_until_ms, None, "{scenario}");
+            assert_eq!(u_a.quota_recorded_at_ms, None, "{scenario}");
+
+            // Next turn must NOT skip Profile A: it still runs normally on Profile A.
+            let fake_next = Fake::new("multiOk");
+            let web_next = GeminiWeb::with_transport(fake_next.transport.clone())
+                .with_accounts_path(reg_path);
+            let ans = within(
+                "next turn uses Profile A",
+                web_next.ask(None, "다음 질문", Effort::Auto),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                ans.account.as_ref().unwrap().profile_id,
+                "Profile A",
+                "{scenario}: Profile A must not be skipped on the next turn"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn vxubxb_failure_surfaces_explicit_error_and_query_failure_never_revives_cleared_locks()
+    {
+        use super::super::usage::{
+            BudgetWarningLevel, DisabledModeInfo, ParsedModeQuota, ParsedUsagePage, UsagePct,
+            UsageWindow,
+        };
+
+        // 1) VxUbXb-only failures (malformed body / HTTP 500 / vxError) must mark ok=false with
+        //    an explicit "사용량을 읽지 못함(…)" error while persisting the fresh query measurements.
+        for (scenario, want_detail) in [
+            ("multiUsageVxBadFormat", "VxUbXb"),
+            ("multiUsageVxHttp500", "HTTP 500"),
+            ("multiUsageVxError", "응답 시간 초과"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let reg_path = seed_multi_registry(dir.path());
+            let fake = Fake::new(scenario);
+            let web = GeminiWeb::with_transport(fake.transport.clone())
+                .with_accounts_path(reg_path.clone());
+            let res = within(scenario, web.refresh_usage(Some("Profile A"), false))
+                .await
+                .unwrap();
+            assert_eq!(res.total, 1, "{scenario}");
+            assert_eq!(res.updated, 0, "{scenario}");
+            assert_eq!(res.failed, 1, "{scenario}");
+            assert!(!res.results[0].ok, "{scenario}");
+            let err = res.results[0].error.as_deref().unwrap_or("");
+            assert!(
+                err.starts_with("사용량을 읽지 못함(") && err.contains(want_detail),
+                "{scenario}: {err}"
+            );
+            let stored = res.registry.resolve("Profile A").unwrap().usage.as_ref().unwrap();
+            assert_eq!(stored.five_hour.as_ref().unwrap().percent_used.bps(), 800, "{scenario}");
+            assert_eq!(stored.daily_remaining, Some(9), "{scenario}");
+            assert!(stored.fetched_at_ms > 0, "{scenario}");
+            assert_eq!(stored.last_error.as_deref(), Some(err), "{scenario}");
+        }
+
+        // 2) Query failure + VxUbXb success (empty/normal) must NOT revive prior disabled_modes,
+        //    refill_at_ms, or budget_warning=Exhausted, while preserving prior query windows.
+        let dir = tempfile::tempdir().unwrap();
+        let reg_path = seed_multi_registry(dir.path());
+        let now = crate::config::now_ms();
+        let future = now + 3_600_000;
+        let mut reg = AccountsRegistry::read(&reg_path).unwrap().unwrap();
+        let mut locked = AccountUsage::default();
+        locked.apply_query_ok(
+            ParsedUsagePage {
+                five_hour: Some(UsageWindow {
+                    percent_used: UsagePct::from_bps(1_500),
+                    remaining_credits: Some(850),
+                    reset_at_ms: Some(future),
+                }),
+                weekly: None,
+                daily_remaining: Some(11),
+                subscription_tier: Some("GOOGLE_AI_ULTRA".into()),
+            },
+            now - 5_000,
+        );
+        locked.apply_mode_quota(ParsedModeQuota {
+            disabled_modes: vec![DisabledModeInfo {
+                mode_category: "MODE_CATEGORY_ULTRA".into(),
+                disabled_thinking_levels: vec![],
+                hosts: vec!["agent".into()],
+                refill_at_ms: Some(future),
+            }],
+            refill_at_ms: Some(future),
+            budget_warning: BudgetWarningLevel::Exhausted,
+        });
+        reg.update_usage("Profile A", locked, None, now - 5_000);
+        AccountsRegistry::write(&reg_path, &reg).unwrap();
+
+        let fake_sig = Fake::new("multiUsageSigMissing");
+        let web_sig = GeminiWeb::with_transport(fake_sig.transport.clone())
+            .with_accounts_path(reg_path);
+        let res = within("query fail vx ok", web_sig.refresh_usage(Some("Profile A"), false))
+            .await
+            .unwrap();
+        assert_eq!(res.failed, 1);
+        let after = res.registry.resolve("Profile A").unwrap().usage.as_ref().unwrap();
+        assert_eq!(after.five_hour.as_ref().unwrap().percent_used.bps(), 1_500);
+        assert_eq!(after.daily_remaining, Some(11));
+        assert!(after.disabled_modes.is_empty(), "cleared disabled_modes must not be revived");
+        assert_eq!(after.refill_at_ms, None, "cleared refill_at_ms must not be revived");
+        assert_eq!(
+            after.budget_warning,
+            BudgetWarningLevel::Unspecified,
+            "cleared budget_warning must not be revived"
+        );
+    }
+
+    #[tokio::test]
+    async fn out_of_order_refresh_and_scan_never_overwrite_fresher_turn_quota_hit() {
+        // 1) refresh_usage reads Profile A at T0, then while reading Profile B a fresher turn at
+        //    T1 records a 1037 quota hit + 77% measurement on Profile A. When refresh_usage
+        //    finishes, Profile A's T1 hit/status/measurement must survive and the next turn skips A.
+        let dir1 = tempfile::tempdir().unwrap();
+        let reg_path1 = seed_multi_registry(dir1.path());
+        let t1 = crate::config::now_ms() + 10_000;
+        let reset_ms = t1 + 3_600_000;
+
+        let mut fake_ref = Fake::new("multiOk");
+        fake_ref.mutate_accounts_on_profile("Profile B", &reg_path1, "Profile A", t1, reset_ms);
+        let web_ref = GeminiWeb::with_transport(fake_ref.transport.clone())
+            .with_accounts_path(reg_path1.clone());
+        let ref_res = within("refresh with mid-flight turn hit", web_ref.refresh_usage(None, false))
+            .await
+            .unwrap();
+        let acc_a = ref_res.registry.resolve("Profile A").unwrap();
+        assert_eq!(acc_a.status, AccountHealth::RateLimited);
+        let u_a = acc_a.usage.as_ref().unwrap();
+        assert_eq!(u_a.fetched_at_ms, t1);
+        assert_eq!(u_a.five_hour.as_ref().unwrap().percent_used.bps(), 7_700);
+        assert_eq!(u_a.five_hour.as_ref().unwrap().remaining_credits, Some(1_234));
+        assert_eq!(u_a.quota_limited_until_ms, Some(reset_ms));
+        assert_eq!(u_a.quota_recorded_at_ms, Some(t1));
+
+        // Next turn skips Profile A (zero EGO calls for A) and routes directly to Profile B.
+        let fake_next = Fake::new("multiOk");
+        let web_next = GeminiWeb::with_transport(fake_next.transport.clone())
+            .with_accounts_path(reg_path1);
+        let ans = within("next turn skips Profile A", web_next.ask(None, "안녕", Effort::Auto))
+            .await
+            .unwrap();
+        assert_eq!(ans.account.as_ref().unwrap().profile_id, "Profile B");
+        assert!(
+            fake_next
+                .records()
+                .iter()
+                .all(|r| r["input"]["profileId"].as_str() != Some("Profile A")),
+            "Profile A must be skipped pre-send using the preserved T1 quota hit"
+        );
+
+        // 2) scan_accounts with the same mid-flight T1 turn mutation on Profile A while probing
+        //    Profile B must also preserve Profile A's T1 hit, RateLimited health, and measurement.
+        let dir2 = tempfile::tempdir().unwrap();
+        let reg_path2 = seed_multi_registry(dir2.path());
+        let t1_scan = crate::config::now_ms() + 10_000;
+        let reset_scan = t1_scan + 3_600_000;
+
+        let mut fake_scan = Fake::new("multiOk");
+        fake_scan.mutate_accounts_on_profile(
+            "Profile B",
+            &reg_path2,
+            "Profile A",
+            t1_scan,
+            reset_scan,
+        );
+        let web_scan = GeminiWeb::with_transport(fake_scan.transport.clone())
+            .with_accounts_path(reg_path2);
+        let scan_res = within("scan with mid-flight turn hit", web_scan.scan_accounts(false))
+            .await
+            .unwrap();
+        let scan_a = scan_res.registry.resolve("Profile A").unwrap();
+        assert_eq!(scan_a.status, AccountHealth::RateLimited);
+        let u_scan_a = scan_a.usage.as_ref().unwrap();
+        assert_eq!(u_scan_a.fetched_at_ms, t1_scan);
+        assert_eq!(u_scan_a.five_hour.as_ref().unwrap().percent_used.bps(), 7_700);
+        assert_eq!(u_scan_a.quota_limited_until_ms, Some(reset_scan));
+        assert_eq!(u_scan_a.quota_recorded_at_ms, Some(t1_scan));
+    }
+
+    #[tokio::test]
+    async fn all_accounts_quota_limited_and_explicit_account_quota_limited_return_quota_exhausted_without_ego()
+    {
+        use super::super::usage::{UsagePct, UsageWindow};
+
+        let dir = tempfile::tempdir().unwrap();
+        let reg_path = seed_multi_registry(dir.path());
+        let now = crate::config::now_ms();
+        let reset_a = now + 2 * 3_600_000;
+        let reset_b = now + 3_600_000; // earliest
+        let reset_c = now + 3 * 3_600_000;
+
+        // 1) All enabled accounts quota-limited -> zero EGO calls + QuotaExhausted with earliest reset.
+        let mut reg = AccountsRegistry::read(&reg_path).unwrap().unwrap();
+        for (pid, reset) in [
+            ("Profile A", reset_a),
+            ("Profile B", reset_b),
+            ("Profile C", reset_c),
+        ] {
+            let exhausted = AccountUsage {
+                five_hour: Some(UsageWindow {
+                    percent_used: UsagePct::FULL,
+                    remaining_credits: Some(0),
+                    reset_at_ms: Some(reset),
+                }),
+                ..AccountUsage::default()
+            };
+            reg.update_usage(pid, exhausted, None, now);
+        }
+        AccountsRegistry::write(&reg_path, &reg).unwrap();
+
+        let fake_all = Fake::new("multiOk");
+        let web_all = GeminiWeb::with_transport(fake_all.transport.clone())
+            .with_accounts_path(reg_path.clone());
+        let err_all = within("all accounts exhausted", web_all.ask(None, "질문", Effort::Auto))
+            .await
+            .unwrap_err();
+        assert!(fake_all.records().is_empty(), "zero EGO calls when all accounts are limited");
+        assert_eq!(
+            err_all,
+            GeminiError::QuotaExhausted {
+                scope: QuotaScope::Query,
+                reset_at_ms: Some(reset_b),
+                codes: Vec::new(),
+            }
+        );
+
+        // summarize_pre_send_failures: all Agent -> Agent scope + deduplicated codes + earliest reset.
+        let summarized_agent = summarize_pre_send_failures(vec![
+            (
+                "#1 A".into(),
+                GeminiError::QuotaExhausted {
+                    scope: QuotaScope::Agent,
+                    reset_at_ms: Some(reset_a),
+                    codes: vec![1173, 1023],
+                },
+            ),
+            (
+                "#2 B".into(),
+                GeminiError::QuotaExhausted {
+                    scope: QuotaScope::Agent,
+                    reset_at_ms: Some(reset_b),
+                    codes: vec![1023],
+                },
+            ),
+        ]);
+        assert_eq!(
+            summarized_agent,
+            GeminiError::QuotaExhausted {
+                scope: QuotaScope::Agent,
+                reset_at_ms: Some(reset_b),
+                codes: vec![1173, 1023],
+            }
+        );
+
+        // 2) Explicit account ("1" = Profile A) limited while Profile B is usable -> never fails
+        //    over, zero EGO calls, returns QuotaExhausted for Profile A.
+        let mut reg2 = AccountsRegistry::read(&reg_path).unwrap().unwrap();
+        reg2.accounts[1].usage = None;
+        reg2.accounts[2].usage = None;
+        AccountsRegistry::write(&reg_path, &reg2).unwrap();
+
+        let fake_exp = Fake::new("multiOk");
+        let web_exp = GeminiWeb::with_transport(fake_exp.transport.clone())
+            .with_accounts_path(reg_path);
+        let err_exp = within(
+            "explicit account limited",
+            web_exp.ask_with_account_detailed(Some("1"), None, "질문", Effort::Auto),
+        )
+        .await
+        .unwrap_err();
+        assert!(fake_exp.records().is_empty(), "zero EGO calls for explicit limited account");
+        assert_eq!(err_exp.account.as_ref().unwrap().profile_id, "Profile A");
+        assert_eq!(
+            err_exp.error,
+            GeminiError::QuotaExhausted {
+                scope: QuotaScope::Query,
+                reset_at_ms: Some(reset_a),
+                codes: Vec::new(),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn post_send_overload_persists_raw_usage_and_cached_pre_send_quota_preserves_last_checked_ms()
+    {
+        use super::super::usage::{UsagePct, UsageWindow};
+
+        // 1) Post-send overload (1088) persists raw_usage from the same run while keeping Ready health.
+        let dir1 = tempfile::tempdir().unwrap();
+        let reg_path1 = seed_multi_registry(dir1.path());
+        let fake_ov = Fake::new("multiPostSendOverload1088");
+        let web_ov = GeminiWeb::with_transport(fake_ov.transport.clone())
+            .with_accounts_path(reg_path1.clone());
+        let te = within(
+            "post-send overload saves usage",
+            web_ov.ask_with_account_detailed(None, None, "과부하", Effort::Auto),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(te.error.kind(), "overloaded");
+        let err_u = te
+            .account
+            .as_ref()
+            .and_then(|a| a.usage.as_ref())
+            .expect("raw_usage attached on TurnError account");
+        assert_eq!(err_u.five_hour.as_ref().unwrap().percent_used.bps(), 500);
+        let persisted_ov = AccountsRegistry::read(&reg_path1).unwrap().unwrap();
+        let acc_ov = persisted_ov.resolve("Profile A").unwrap();
+        assert_eq!(acc_ov.status, AccountHealth::Ready);
+        let disk_u = acc_ov.usage.as_ref().expect("raw_usage persisted on overload");
+        assert_eq!(disk_u.five_hour.as_ref().unwrap().percent_used.bps(), 500);
+        assert_eq!(disk_u.five_hour.as_ref().unwrap().remaining_credits, Some(45_600));
+
+        // 2) Cached pre-send quota filtering must NOT overwrite last_checked_ms across all three
+        //    paths (explicit selector, pinned thread, auto-select).
+        let dir2 = tempfile::tempdir().unwrap();
+        let reg_path2 = seed_multi_registry(dir2.path());
+        let original_checked_ms = 1_700_000_000_000i64;
+        let future_reset = crate::config::now_ms() + 3_600_000;
+        let mut reg = AccountsRegistry::read(&reg_path2).unwrap().unwrap();
+        reg.accounts[0].usage = Some(AccountUsage {
+            five_hour: Some(UsageWindow {
+                percent_used: UsagePct::FULL,
+                remaining_credits: Some(0),
+                reset_at_ms: Some(future_reset),
+            }),
+            ..AccountUsage::default()
+        });
+        reg.accounts[0].last_checked_ms = original_checked_ms;
+        AccountsRegistry::write(&reg_path2, &reg).unwrap();
+
+        // (a) Explicit selector
+        let fake_exp = Fake::new("multiOk");
+        let web_exp = GeminiWeb::with_transport(fake_exp.transport.clone())
+            .with_accounts_path(reg_path2.clone());
+        let _ = within("explicit cached quota", web_exp.ask_with_account(Some("1"), None, "q", Effort::Auto))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            AccountsRegistry::read(&reg_path2)
+                .unwrap()
+                .unwrap()
+                .resolve("Profile A")
+                .unwrap()
+                .last_checked_ms,
+            original_checked_ms
+        );
+
+        // (b) Auto-select failover
+        let fake_auto = Fake::new("multiOk");
+        let web_auto = GeminiWeb::with_transport(fake_auto.transport.clone())
+            .with_accounts_path(reg_path2.clone());
+        let ans_auto = within("auto cached quota", web_auto.ask(None, "q", Effort::Auto))
+            .await
+            .unwrap();
+        assert_eq!(ans_auto.account.as_ref().unwrap().profile_id, "Profile B");
+        assert_eq!(
+            AccountsRegistry::read(&reg_path2)
+                .unwrap()
+                .unwrap()
+                .resolve("Profile A")
+                .unwrap()
+                .last_checked_ms,
+            original_checked_ms
+        );
+
+        // (c) Pinned thread failover
+        let relay_dir = tempfile::tempdir().unwrap();
+        let state_dir = relay::relay_state_dir(relay_dir.path());
+        relay::save_session_thread_with(
+            &state_dir,
+            "conv-cache-check",
+            Some(RelayThreadState {
+                account_profile_id: Some("Profile A".into()),
+                account_email_sha256: Some(hash_email("alpha.one@example.com")),
+                conversation_id: "c_1".into(),
+                parent_request_id: "r_1".into(),
+                parent_response_id: "rc_1".into(),
+                updated_at_ms: crate::config::now_ms(),
+            }),
+            crate::config::now_ms(),
+        )
+        .unwrap();
+        let fake_pin = Fake::new("multiOk");
+        let web_pin = GeminiWeb::with_transport(fake_pin.transport.clone())
+            .with_accounts_path(reg_path2.clone())
+            .with_relay_config_dir(relay_dir.path().to_path_buf());
+        let ans_pin = within(
+            "pinned cached quota",
+            web_pin.ask_turn_detailed(&TurnRequest {
+                account: None,
+                model: None,
+                prompt: "q",
+                effort: Effort::Auto,
+                conversation_key: Some("conv-cache-check"),
+                images: &[],
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ans_pin.account.as_ref().unwrap().profile_id, "Profile B");
+        assert_eq!(
+            AccountsRegistry::read(&reg_path2)
+                .unwrap()
+                .unwrap()
+                .resolve("Profile A")
+                .unwrap()
+                .last_checked_ms,
+            original_checked_ms
+        );
+
+        // 3) refresh_usage includes disabled accounts and maintains total == updated + failed == results.len().
+        AccountsRegistry::set_enabled_at(&reg_path2, "Profile C", false).unwrap();
+        let fake_dis = Fake::new("multiOk");
+        let web_dis = GeminiWeb::with_transport(fake_dis.transport.clone())
+            .with_accounts_path(reg_path2);
+        let dis_res = within("refresh includes disabled", web_dis.refresh_usage(None, false))
+            .await
+            .unwrap();
+        assert_eq!(dis_res.total, 3);
+        assert_eq!(dis_res.updated + dis_res.failed, dis_res.total);
+        assert_eq!(dis_res.results.len(), dis_res.total);
+        assert!(
+            dis_res.registry.resolve("Profile C").unwrap().usage.is_some(),
+            "disabled account usage must also be refreshed"
         );
     }
 }

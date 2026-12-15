@@ -216,7 +216,7 @@ async function fetchPublicAsset(page, fileName, timeoutMs) {
   }
 }
 
-async function resolveUsageSignature(page, spec, timeoutMs) {
+async function resolveUsageSignature(page, spec, remainingMs) {
   if (isValidSig(spec.querySignature)) {
     return { sig: spec.querySignature };
   }
@@ -224,7 +224,11 @@ async function resolveUsageSignature(page, spec, timeoutMs) {
     return { err: "islands_url_missing" };
   }
   const islandsFile = spec.islandsUrl.slice(ISLANDS_ASSET_PREFIX.length);
-  const islandsBody = await fetchPublicAsset(page, islandsFile, timeoutMs);
+  const remIslands = remainingMs();
+  if (remIslands <= 200) {
+    return { err: "timeout" };
+  }
+  const islandsBody = await fetchPublicAsset(page, islandsFile, remIslands);
   if (!islandsBody) {
     return { err: "bundle_fetch_failed" };
   }
@@ -232,7 +236,11 @@ async function resolveUsageSignature(page, spec, timeoutMs) {
   if (!usageMatch || !isSafeJsAsset(usageMatch[1])) {
     return { err: "signature_missing" };
   }
-  const usageBody = await fetchPublicAsset(page, usageMatch[1], timeoutMs);
+  const remUsage = remainingMs();
+  if (remUsage <= 200) {
+    return { err: "timeout" };
+  }
+  const usageBody = await fetchPublicAsset(page, usageMatch[1], remUsage);
   if (!usageBody) {
     return { err: "bundle_fetch_failed" };
   }
@@ -260,7 +268,11 @@ async function resolveUsageSignature(page, spec, timeoutMs) {
     }
   }
   for (const file of candidates) {
-    const body = await fetchPublicAsset(page, file, timeoutMs);
+    const remCand = remainingMs();
+    if (remCand <= 200) {
+      return { err: "timeout" };
+    }
+    const body = await fetchPublicAsset(page, file, remCand);
     if (!body) continue;
     const sig = extractUsageSig(body);
     if (sig) return { sig };
@@ -290,9 +302,11 @@ async function fetchUsageInPage(page, spec) {
     out.vxError = "rejected";
     return out;
   }
-  const t = Math.max(1000, Number(spec.timeoutMs) || 20000);
+  const totalBudgetMs = Math.max(1000, Number(spec.timeoutMs) || 20000);
+  const deadline = Date.now() + totalBudgetMs;
+  const remainingMs = () => deadline - Date.now();
   try {
-    const resolved = await resolveUsageSignature(page, spec, t);
+    const resolved = await resolveUsageSignature(page, spec, remainingMs);
     if (resolved.err) {
       out.queryError = resolved.err;
     } else {
@@ -304,68 +318,83 @@ async function fetchUsageInPage(page, spec) {
           ? spec.xsrfToken.trim()
           : "";
       if (!xsrf) {
-        const xr = await page.fetch(spec.xsrfPath, {
-          method: "GET",
-          headers: { accept: "text/plain" },
-          cache: "no-store",
-          mode: "same-origin",
-          credentials: "same-origin",
-          redirect: "error",
-          timeout: t,
-        });
-        const xStatus = Number(xr && xr.status) || 0;
-        const xBody = xr && typeof xr.body === "string" ? xr.body.trim() : "";
-        if (xStatus !== 200 || !xBody || xBody.length > 512 || xBody.startsWith("<") || /[\x00-\x1f\x7f]/.test(xBody)) {
-          out.queryError = "xsrf_failed";
+        const remX = remainingMs();
+        if (remX <= 200) {
+          out.queryError = "timeout";
         } else {
-          xsrf = xBody;
+          const xr = await page.fetch(spec.xsrfPath, {
+            method: "GET",
+            headers: { accept: "text/plain" },
+            cache: "no-store",
+            mode: "same-origin",
+            credentials: "same-origin",
+            redirect: "error",
+            timeout: remX,
+          });
+          const xStatus = Number(xr && xr.status) || 0;
+          const xBody = xr && typeof xr.body === "string" ? xr.body.trim() : "";
+          if (xStatus !== 200 || !xBody || xBody.length > 512 || xBody.startsWith("<") || /[\x00-\x1f\x7f]/.test(xBody)) {
+            out.queryError = "xsrf_failed";
+          } else {
+            xsrf = xBody;
+          }
         }
       }
       if (!out.queryError) {
-        const qr = await page.fetch(spec.executeQueryPath, {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            accept: "application/json",
-            "x-framework-xsrf-token": xsrf,
-          },
-          body: JSON.stringify({
-            querySignature: resolved.sig,
-            variables: {
-              includeUsageLimits: true,
-              g1Request: { entrypoints: [] },
-              workspaceRequest: { recommendationsForSurfaceRequests: [] },
+        const remQ = remainingMs();
+        if (remQ <= 200) {
+          out.queryError = "timeout";
+        } else {
+          const qr = await page.fetch(spec.executeQueryPath, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              accept: "application/json",
+              "x-framework-xsrf-token": xsrf,
             },
-          }),
-          cache: "no-store",
-          mode: "same-origin",
-          credentials: "same-origin",
-          redirect: "error",
-          timeout: t,
-        });
-        out.queryStatus = Number(qr && qr.status) || 0;
-        out.queryBody = qr && typeof qr.body === "string" ? qr.body : "";
+            body: JSON.stringify({
+              querySignature: resolved.sig,
+              variables: {
+                includeUsageLimits: true,
+                g1Request: { entrypoints: [] },
+                workspaceRequest: { recommendationsForSurfaceRequests: [] },
+              },
+            }),
+            cache: "no-store",
+            mode: "same-origin",
+            credentials: "same-origin",
+            redirect: "error",
+            timeout: remQ,
+          });
+          out.queryStatus = Number(qr && qr.status) || 0;
+          out.queryBody = qr && typeof qr.body === "string" ? qr.body : "";
+        }
       }
     }
   } catch (e) {
     out.queryError = failure(e).kind === "timeout" ? "timeout" : "query_fetch_failed";
   }
   try {
-    const vr = await page.fetch(spec.vxPath, {
-      method: "POST",
-      headers: {
-        "x-same-domain": "1",
-        "content-type": "application/x-www-form-urlencoded;charset=UTF-8",
-      },
-      body: spec.vxBody,
-      cache: "no-store",
-      mode: "same-origin",
-      credentials: "same-origin",
-      redirect: "error",
-      timeout: t,
-    });
-    out.vxStatus = Number(vr && vr.status) || 0;
-    out.vxBody = vr && typeof vr.body === "string" ? vr.body : "";
+    const remV = remainingMs();
+    if (remV <= 200) {
+      out.vxError = "timeout";
+    } else {
+      const vr = await page.fetch(spec.vxPath, {
+        method: "POST",
+        headers: {
+          "x-same-domain": "1",
+          "content-type": "application/x-www-form-urlencoded;charset=UTF-8",
+        },
+        body: spec.vxBody,
+        cache: "no-store",
+        mode: "same-origin",
+        credentials: "same-origin",
+        redirect: "error",
+        timeout: remV,
+      });
+      out.vxStatus = Number(vr && vr.status) || 0;
+      out.vxBody = vr && typeof vr.body === "string" ? vr.body : "";
+    }
   } catch (e) {
     out.vxError = failure(e).kind === "timeout" ? "timeout" : "vx_fetch_failed";
   }

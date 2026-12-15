@@ -398,8 +398,28 @@ fn write_unlocked(path: &Path, registry: &AccountsRegistry) -> Result<()> {
         .map_err(|_| anyhow!("Gemini 웹 계정 등록부를 저장하지 못했습니다"))
 }
 
-/// One batched usage/health update passed to [`AccountsRegistry::update_usages_at`].
-pub type AccountUsageUpdate = (String, AccountUsage, Option<(AccountHealth, String)>);
+/// One usage/health update applied with optimistic timestamp ordering against fresher
+/// measurements and quota-hit records.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountUsageUpdate {
+    pub profile_id: String,
+    pub usage: AccountUsage,
+    pub health: Option<(AccountHealth, String)>,
+    pub started_at_ms: i64,
+    pub query_ok: bool,
+    pub mode_quota_ok: bool,
+}
+
+/// One scanned profile accompanied by its scan start time and per-source usage status so
+/// [`AccountsRegistry::merge_scan_with_meta`] can protect fresher concurrent updates and avoid
+/// reviving cleared `VxUbXb` lock fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScannedAccount {
+    pub account: GeminiWebAccount,
+    pub started_at_ms: Option<i64>,
+    pub query_ok: bool,
+    pub mode_quota_ok: bool,
+}
 
 impl AccountsRegistry {
     /// Read the registry at `path`. `Ok(None)` = no file; an empty file reads as an empty
@@ -573,6 +593,28 @@ impl AccountsRegistry {
     /// - drops stale profiles missing from a non-empty scan,
     /// - normalizes priorities to `1..=n`.
     pub fn merge_scan(&mut self, scanned: Vec<GeminiWebAccount>) {
+        let with_meta = scanned
+            .into_iter()
+            .map(|account| {
+                let (query_ok, mode_quota_ok) = match account.usage.as_ref() {
+                    Some(u) => (u.has_measurements() || u.last_error.is_none(), u.last_error.is_none()),
+                    None => (false, false),
+                };
+                ScannedAccount {
+                    account,
+                    started_at_ms: None,
+                    query_ok,
+                    mode_quota_ok,
+                }
+            })
+            .collect();
+        self.merge_scan_with_meta(with_meta);
+    }
+
+    /// Like [`Self::merge_scan`], but preserves per-profile scan start timestamps and
+    /// `UsagePageQuery`/`VxUbXb` success flags so fresher concurrent turn updates and cleared
+    /// mode locks are never overwritten.
+    pub fn merge_scan_with_meta(&mut self, scanned: Vec<ScannedAccount>) {
         if scanned.is_empty() {
             self.normalize_priorities();
             return;
@@ -586,36 +628,86 @@ impl AccountsRegistry {
         let mut seen = HashSet::new();
         let mut kept: Vec<(usize, GeminiWebAccount)> = Vec::new();
         let mut added: Vec<(usize, GeminiWebAccount)> = Vec::new();
-        for (scan_idx, mut acc) in scanned.into_iter().enumerate() {
-            let id = acc.profile_id.trim().to_string();
+        for (scan_idx, item) in scanned.into_iter().enumerate() {
+            let ScannedAccount {
+                mut account,
+                started_at_ms,
+                query_ok,
+                mode_quota_ok,
+            } = item;
+            let id = account.profile_id.trim().to_string();
             if id.is_empty() || !seen.insert(id.clone()) {
                 continue;
             }
-            acc.profile_id = id;
-            if let Some(old) = existing.get(&acc.profile_id) {
-                acc.enabled = old.enabled;
-                if acc.status != AccountHealth::Ready {
-                    let was_unverified = acc.email_sha256.trim().is_empty();
-                    if acc.masked_email.trim().is_empty() {
-                        acc.masked_email = old.masked_email.clone();
+            account.profile_id = id;
+            if let Some(old) = existing.get(&account.profile_id) {
+                account.enabled = old.enabled;
+                if account.status != AccountHealth::Ready {
+                    let was_unverified = account.email_sha256.trim().is_empty();
+                    if account.masked_email.trim().is_empty() {
+                        account.masked_email = old.masked_email.clone();
                     }
                     if was_unverified {
-                        acc.email_sha256 = old.email_sha256.clone();
-                        acc.mode = old.mode;
+                        account.email_sha256 = old.email_sha256.clone();
+                        account.mode = old.mode;
                     }
-                    if acc.models.is_empty() {
-                        acc.models = old.models.clone();
+                    if account.models.is_empty() {
+                        account.models = old.models.clone();
                     }
                 }
-                match (&mut acc.usage, &old.usage) {
-                    (None, Some(prev)) => acc.usage = Some(prev.clone()),
-                    (Some(current), Some(prev)) => current.merge_from_previous(prev),
-                    _ => {}
+                if let Some(prev) = old.usage.as_ref() {
+                    let prev_fetched = prev.fetched_at_ms;
+                    let prev_quota_ts = prev.quota_recorded_at_ms.unwrap_or(old.last_checked_ms);
+                    let check_now = crate::config::now_ms().max(account.last_checked_ms);
+                    let incoming_is_older = match account.usage.as_ref() {
+                        Some(u) if query_ok && u.fetched_at_ms > 0 => u.fetched_at_ms < prev_fetched,
+                        _ => started_at_ms.is_some_and(|start| start < prev_fetched),
+                    };
+                    if prev_fetched > 0 && incoming_is_older {
+                        account.usage = Some(prev.clone());
+                        if old.status == AccountHealth::RateLimited
+                            && account.status == AccountHealth::Ready
+                        {
+                            account.status = old.status;
+                            account.status_reason = old.status_reason.clone();
+                        }
+                        account.last_checked_ms = account.last_checked_ms.max(old.last_checked_ms);
+                    } else {
+                        let protect_prev_quota = started_at_ms.is_some_and(|start| {
+                            prev.quota_limited_until_ms
+                                .is_some_and(|until| until > check_now)
+                                && prev_quota_ts > start
+                                && !account
+                                    .usage
+                                    .as_ref()
+                                    .and_then(|u| u.quota_recorded_at_ms)
+                                    .is_some_and(|t| t > prev_quota_ts)
+                        });
+                        match account.usage.as_mut() {
+                            None => account.usage = Some(prev.clone()),
+                            Some(current) => {
+                                current.merge_from_previous_parts(prev, query_ok, mode_quota_ok);
+                            }
+                        }
+                        if protect_prev_quota {
+                            if let Some(u) = account.usage.as_mut() {
+                                u.quota_limited_until_ms = prev.quota_limited_until_ms;
+                                u.quota_limited_scope = prev.quota_limited_scope;
+                                u.quota_recorded_at_ms = prev.quota_recorded_at_ms;
+                            }
+                            if old.status == AccountHealth::RateLimited
+                                && account.status == AccountHealth::Ready
+                            {
+                                account.status = old.status;
+                                account.status_reason = old.status_reason.clone();
+                            }
+                        }
+                    }
                 }
-                kept.push((old.priority, acc));
+                kept.push((old.priority, account));
             } else {
-                acc.enabled = true;
-                added.push((scan_idx, acc));
+                account.enabled = true;
+                added.push((scan_idx, account));
             }
         }
         kept.sort_by(|(pa, a), (pb, b)| pa.cmp(pb).then_with(|| a.profile_id.cmp(&b.profile_id)));
@@ -651,6 +743,22 @@ impl AccountsRegistry {
         Ok(reg)
     }
 
+    /// Like [`Self::merge_scan_at`], preserving per-profile scan start times and usage source
+    /// flags under the config lock.
+    pub fn merge_scan_at_with_meta(
+        path: &Path,
+        scanned: Vec<ScannedAccount>,
+    ) -> Result<AccountsRegistry, GeminiError> {
+        refuse_symlinks(path).map_err(|e| GeminiError::NeedsUser(e.to_string()))?;
+        let _lock = acquire_lock(path).map_err(|e| GeminiError::NeedsUser(e.to_string()))?;
+        let mut reg = Self::read(path)
+            .map_err(|e| GeminiError::NeedsUser(e.to_string()))?
+            .unwrap_or_default();
+        reg.merge_scan_with_meta(scanned);
+        write_unlocked(path, &reg).map_err(|e| GeminiError::NeedsUser(e.to_string()))?;
+        Ok(reg)
+    }
+
     /// Update the health status of one profile in memory.
     pub fn update_health(
         &mut self,
@@ -662,7 +770,76 @@ impl AccountsRegistry {
         if let Some(acc) = self.accounts.iter_mut().find(|a| a.profile_id == profile_id) {
             acc.status = status;
             acc.status_reason = reason;
-            acc.last_checked_ms = checked_ms;
+            acc.last_checked_ms = acc.last_checked_ms.max(checked_ms);
+        }
+    }
+
+    /// Apply one [`AccountUsageUpdate`] in memory while guarding against out-of-order writes that
+    /// would overwrite fresher measurements or quota-hit records captured after `started_at_ms`.
+    pub fn apply_usage_update(&mut self, mut update: AccountUsageUpdate, checked_ms: i64) {
+        let Some(acc) = self
+            .accounts
+            .iter_mut()
+            .find(|a| a.profile_id == update.profile_id)
+        else {
+            return;
+        };
+        if let Some(prev) = acc.usage.as_ref() {
+            let prev_fetched = prev.fetched_at_ms;
+            let prev_quota_ts = prev.quota_recorded_at_ms.unwrap_or(acc.last_checked_ms);
+            let is_fresh_quota_hit = update
+                .usage
+                .quota_recorded_at_ms
+                .is_some_and(|t| t >= prev_fetched);
+            let incoming_is_older = if update.query_ok && update.usage.fetched_at_ms > 0 {
+                update.usage.fetched_at_ms < prev_fetched
+            } else {
+                update.started_at_ms < prev_fetched
+            };
+            if !is_fresh_quota_hit && prev_fetched > 0 && incoming_is_older {
+                return;
+            }
+            let protect_prev_quota = prev
+                .quota_limited_until_ms
+                .is_some_and(|until| until > checked_ms)
+                && prev_quota_ts > update.started_at_ms
+                && !update
+                    .usage
+                    .quota_recorded_at_ms
+                    .is_some_and(|t| t > prev_quota_ts);
+            let prev_quota = (
+                prev.quota_limited_until_ms,
+                prev.quota_limited_scope,
+                prev.quota_recorded_at_ms,
+            );
+            update.usage.merge_from_previous_parts(
+                prev,
+                update.query_ok,
+                update.mode_quota_ok,
+            );
+            if protect_prev_quota {
+                update.usage.quota_limited_until_ms = prev_quota.0;
+                update.usage.quota_limited_scope = prev_quota.1;
+                update.usage.quota_recorded_at_ms = prev_quota.2;
+            }
+            acc.usage = Some(update.usage);
+            if let Some((status, reason)) = update.health {
+                if !(protect_prev_quota
+                    && acc.status == AccountHealth::RateLimited
+                    && status == AccountHealth::Ready)
+                {
+                    acc.status = status;
+                    acc.status_reason = reason;
+                }
+            }
+            acc.last_checked_ms = acc.last_checked_ms.max(checked_ms);
+        } else {
+            acc.usage = Some(update.usage);
+            if let Some((status, reason)) = update.health {
+                acc.status = status;
+                acc.status_reason = reason;
+            }
+            acc.last_checked_ms = acc.last_checked_ms.max(checked_ms);
         }
     }
 
@@ -671,21 +848,23 @@ impl AccountsRegistry {
     pub fn update_usage(
         &mut self,
         profile_id: &str,
-        mut usage: AccountUsage,
+        usage: AccountUsage,
         health: Option<(AccountHealth, String)>,
         checked_ms: i64,
     ) {
-        if let Some(acc) = self.accounts.iter_mut().find(|a| a.profile_id == profile_id) {
-            if let Some(prev) = acc.usage.as_ref() {
-                usage.merge_from_previous(prev);
-            }
-            acc.usage = Some(usage);
-            if let Some((status, reason)) = health {
-                acc.status = status;
-                acc.status_reason = reason;
-            }
-            acc.last_checked_ms = checked_ms;
-        }
+        let query_ok = usage.has_measurements() || usage.last_error.is_none();
+        let mode_quota_ok = usage.last_error.is_none();
+        self.apply_usage_update(
+            AccountUsageUpdate {
+                profile_id: profile_id.to_string(),
+                usage,
+                health,
+                started_at_ms: checked_ms,
+                query_ok,
+                mode_quota_ok,
+            },
+            checked_ms,
+        );
     }
 
     /// Public views of all registered accounts (never exposes `email_sha256` or raw emails).
@@ -766,14 +945,9 @@ impl AccountsRegistry {
         let _ = write_unlocked(path, &reg);
     }
 
-    /// Best-effort usage (and optional health) update for `profile_id` when the registry file at
-    /// `path` already exists. Never creates the file (or its parent/lock) when absent.
-    pub fn record_usage_at(
-        path: &Path,
-        profile_id: &str,
-        usage: AccountUsage,
-        health: Option<(AccountHealth, String)>,
-    ) {
+    /// Best-effort usage (and optional health) update with explicit start timestamp and source
+    /// status when the registry file at `path` already exists. Never creates the file when absent.
+    pub fn record_usage_update_at(path: &Path, update: AccountUsageUpdate) {
         if std::fs::symlink_metadata(path).is_err() || refuse_symlinks(path).is_err() {
             return;
         }
@@ -783,11 +957,35 @@ impl AccountsRegistry {
         let Ok(Some(mut reg)) = Self::read(path) else {
             return;
         };
-        if !reg.accounts.iter().any(|a| a.profile_id == profile_id) {
+        if !reg.accounts.iter().any(|a| a.profile_id == update.profile_id) {
             return;
         }
-        reg.update_usage(profile_id, usage, health, crate::config::now_ms());
+        reg.apply_usage_update(update, crate::config::now_ms());
         let _ = write_unlocked(path, &reg);
+    }
+
+    /// Best-effort usage (and optional health) update for `profile_id` when the registry file at
+    /// `path` already exists. Never creates the file (or its parent/lock) when absent.
+    pub fn record_usage_at(
+        path: &Path,
+        profile_id: &str,
+        usage: AccountUsage,
+        health: Option<(AccountHealth, String)>,
+    ) {
+        let now = crate::config::now_ms();
+        let query_ok = usage.has_measurements() || usage.last_error.is_none();
+        let mode_quota_ok = usage.last_error.is_none();
+        Self::record_usage_update_at(
+            path,
+            AccountUsageUpdate {
+                profile_id: profile_id.to_string(),
+                usage,
+                health,
+                started_at_ms: now,
+                query_ok,
+                mode_quota_ok,
+            },
+        );
     }
 
     /// Lock, read, apply usage updates for multiple accounts, and atomically write the registry
@@ -813,8 +1011,8 @@ impl AccountsRegistry {
             ));
         };
         let now = crate::config::now_ms();
-        for (profile_id, usage, health) in updates {
-            reg.update_usage(profile_id, usage.clone(), health.clone(), now);
+        for update in updates {
+            reg.apply_usage_update(update.clone(), now);
         }
         write_unlocked(path, &reg).map_err(|e| GeminiError::NeedsUser(e.to_string()))?;
         Ok(reg)
@@ -1647,14 +1845,205 @@ mod tests {
 
         let updated = AccountsRegistry::update_usages_at(
             &path,
-            &[(
-                "Profile B".to_string(),
-                prev_usage.clone(),
-                Some((AccountHealth::Ready, "정상".into())),
-            )],
+            &[AccountUsageUpdate {
+                profile_id: "Profile B".to_string(),
+                usage: prev_usage.clone(),
+                health: Some((AccountHealth::Ready, "정상".into())),
+                started_at_ms: crate::config::now_ms(),
+                query_ok: true,
+                mode_quota_ok: true,
+            }],
         )
         .unwrap();
         assert_eq!(updated.resolve("Profile B").unwrap().usage.as_ref(), Some(&prev_usage));
         assert_eq!(updated.resolve("Profile B").unwrap().status_reason, "정상");
+    }
+
+    #[test]
+    fn apply_usage_update_protects_fresher_measurements_and_quota_hits_until_newer_refresh() {
+        use super::super::usage::{ParsedModeQuota, ParsedUsagePage, QuotaScope, UsagePct, UsageWindow};
+
+        let t0 = 1_766_000_000_000i64;
+        let t1 = t0 + 10_000;
+        let t2 = t0 + 20_000;
+        let reset_future = t0 + 3_600_000;
+
+        let mut reg = AccountsRegistry {
+            version: 1,
+            accounts: vec![account("Profile A", "알파", AccountMode::Agent, 1, true)],
+        };
+
+        // T1: live turn records fresher measurement (80%) + quota hit + RateLimited.
+        let mut t1_usage = AccountUsage::default();
+        t1_usage.apply_query_ok(
+            ParsedUsagePage {
+                five_hour: Some(UsageWindow {
+                    percent_used: UsagePct::from_bps(8_000),
+                    remaining_credits: Some(200),
+                    reset_at_ms: Some(reset_future),
+                }),
+                weekly: None,
+                daily_remaining: Some(2),
+                subscription_tier: Some("AI_ULTRA".into()),
+            },
+            t1,
+        );
+        t1_usage.record_quota_hit_at(QuotaScope::Query, Some(reset_future), t1);
+        reg.apply_usage_update(
+            AccountUsageUpdate {
+                profile_id: "Profile A".into(),
+                usage: t1_usage.clone(),
+                health: Some((AccountHealth::RateLimited, "한도 도달".into())),
+                started_at_ms: t1,
+                query_ok: true,
+                mode_quota_ok: true,
+            },
+            t1,
+        );
+
+        // Late-arriving T0 refresh (started before T1) with older healthy snapshot must NOT
+        // overwrite T1 measurement, quota hit, RateLimited health, or last_checked_ms.
+        let mut stale_t0 = AccountUsage::default();
+        stale_t0.apply_query_ok(
+            ParsedUsagePage {
+                five_hour: Some(UsageWindow {
+                    percent_used: UsagePct::from_bps(200),
+                    remaining_credits: Some(980),
+                    reset_at_ms: Some(reset_future),
+                }),
+                weekly: None,
+                daily_remaining: Some(10),
+                subscription_tier: Some("AI_ULTRA".into()),
+            },
+            t0 + 500,
+        );
+        stale_t0.apply_mode_quota(ParsedModeQuota::default());
+        reg.apply_usage_update(
+            AccountUsageUpdate {
+                profile_id: "Profile A".into(),
+                usage: stale_t0.clone(),
+                health: Some((AccountHealth::Ready, String::new())),
+                started_at_ms: t0,
+                query_ok: true,
+                mode_quota_ok: true,
+            },
+            t1 + 5_000,
+        );
+        let acc = reg.resolve("Profile A").unwrap();
+        assert_eq!(acc.status, AccountHealth::RateLimited);
+        assert_eq!(acc.status_reason, "한도 도달");
+        assert_eq!(acc.last_checked_ms, t1);
+        let u = acc.usage.as_ref().unwrap();
+        assert_eq!(u.fetched_at_ms, t1);
+        assert_eq!(u.five_hour.as_ref().unwrap().percent_used.bps(), 8_000);
+        assert_eq!(u.quota_limited_until_ms, Some(reset_future));
+        assert_eq!(u.quota_recorded_at_ms, Some(t1));
+
+        // Even if T1 had no fresher fetched_at_ms (fetched_at_ms == 0, quota-hit only), a late T0
+        // refresh still cannot clear the T1 quota hit or downgrade RateLimited to Ready.
+        let mut reg_quota_only = AccountsRegistry {
+            version: 1,
+            accounts: vec![account("Profile A", "알파", AccountMode::Agent, 1, true)],
+        };
+        let mut quota_only = AccountUsage::default();
+        quota_only.record_quota_hit_at(QuotaScope::Agent, Some(reset_future), t1);
+        reg_quota_only.apply_usage_update(
+            AccountUsageUpdate {
+                profile_id: "Profile A".into(),
+                usage: quota_only,
+                health: Some((AccountHealth::RateLimited, "에이전트(Remy) 한도 도달".into())),
+                started_at_ms: t1,
+                query_ok: false,
+                mode_quota_ok: false,
+            },
+            t1,
+        );
+        reg_quota_only.apply_usage_update(
+            AccountUsageUpdate {
+                profile_id: "Profile A".into(),
+                usage: stale_t0,
+                health: Some((AccountHealth::Ready, String::new())),
+                started_at_ms: t0,
+                query_ok: true,
+                mode_quota_ok: true,
+            },
+            t1 + 5_000,
+        );
+        let acc_q = reg_quota_only.resolve("Profile A").unwrap();
+        assert_eq!(acc_q.status, AccountHealth::RateLimited);
+        let u_q = acc_q.usage.as_ref().unwrap();
+        assert_eq!(u_q.quota_limited_until_ms, Some(reset_future));
+        assert_eq!(u_q.quota_limited_scope, Some(QuotaScope::Agent));
+        assert_eq!(u_q.quota_recorded_at_ms, Some(t1));
+
+        // T2 (>= T1) fresh healthy refresh cleanly clears the quota hit and restores Ready.
+        let mut fresh_t2 = AccountUsage::default();
+        fresh_t2.apply_query_ok(
+            ParsedUsagePage {
+                five_hour: Some(UsageWindow {
+                    percent_used: UsagePct::from_bps(100),
+                    remaining_credits: Some(990),
+                    reset_at_ms: Some(reset_future),
+                }),
+                weekly: None,
+                daily_remaining: Some(15),
+                subscription_tier: Some("AI_ULTRA".into()),
+            },
+            t2,
+        );
+        fresh_t2.apply_mode_quota(ParsedModeQuota::default());
+        reg.apply_usage_update(
+            AccountUsageUpdate {
+                profile_id: "Profile A".into(),
+                usage: fresh_t2,
+                health: Some((AccountHealth::Ready, String::new())),
+                started_at_ms: t2,
+                query_ok: true,
+                mode_quota_ok: true,
+            },
+            t2 + 100,
+        );
+        let recovered = reg.resolve("Profile A").unwrap();
+        assert_eq!(recovered.status, AccountHealth::Ready);
+        assert_eq!(recovered.status_reason, "");
+        let u_rec = recovered.usage.as_ref().unwrap();
+        assert_eq!(u_rec.fetched_at_ms, t2);
+        assert_eq!(u_rec.five_hour.as_ref().unwrap().percent_used.bps(), 100);
+        assert_eq!(u_rec.quota_limited_until_ms, None);
+        assert_eq!(u_rec.quota_recorded_at_ms, None);
+
+        // A long turn started before T2 (started_at_ms = t1) whose post-turn read finished after
+        // T2 (fetched_at_ms = t2 + 5_000) still updates the measurement because its fetched_at_ms
+        // is strictly newer than the stored snapshot.
+        let t3 = t2 + 5_000;
+        let mut fresher_long_turn = AccountUsage::default();
+        fresher_long_turn.apply_query_ok(
+            ParsedUsagePage {
+                five_hour: Some(UsageWindow {
+                    percent_used: UsagePct::from_bps(250),
+                    remaining_credits: Some(975),
+                    reset_at_ms: Some(reset_future),
+                }),
+                weekly: None,
+                daily_remaining: Some(14),
+                subscription_tier: Some("AI_ULTRA".into()),
+            },
+            t3,
+        );
+        fresher_long_turn.apply_mode_quota(ParsedModeQuota::default());
+        reg.apply_usage_update(
+            AccountUsageUpdate {
+                profile_id: "Profile A".into(),
+                usage: fresher_long_turn,
+                health: Some((AccountHealth::Ready, String::new())),
+                started_at_ms: t1,
+                query_ok: true,
+                mode_quota_ok: true,
+            },
+            t3 + 50,
+        );
+        let after_long = reg.resolve("Profile A").unwrap().usage.as_ref().unwrap();
+        assert_eq!(after_long.fetched_at_ms, t3);
+        assert_eq!(after_long.five_hour.as_ref().unwrap().percent_used.bps(), 250);
     }
 }

@@ -663,6 +663,20 @@ impl GeminiMcpUi {
         matches!(self.usage_refresh, GeminiUsageRefreshState::Refreshing)
     }
 
+    /// Clears stale "EGO unavailable" states once any status lookup, check, scan, or usage
+    /// refresh confirms that EGO is installed.
+    fn clear_ego_unavailable(&mut self) {
+        if matches!(self.ego, EgoCheckState::Done(EgoCheckOutcome::Unavailable(_))) {
+            self.ego = EgoCheckState::NotChecked;
+        }
+        if matches!(self.accounts_scan, GeminiAccountsScanState::Unavailable(_)) {
+            self.accounts_scan = GeminiAccountsScanState::Idle;
+        }
+        if matches!(self.usage_refresh, GeminiUsageRefreshState::Unavailable(_)) {
+            self.usage_refresh = GeminiUsageRefreshState::Idle;
+        }
+    }
+
     pub fn apply_status(&mut self, seq: u64, status: GeminiMcpStatusVm) {
         if seq != self.seq {
             return;
@@ -673,9 +687,13 @@ impl GeminiMcpUi {
         if !scanning {
             self.registration = Some(status.registration);
         }
-        // A finished check, scan, or usage refresh knows better than the path lookup until the
-        // next check/scan/refresh.
-        if !matches!(self.ego, EgoCheckState::Done(_))
+        // A positive path lookup confirms EGO is installed and clears stale unavailable states;
+        // otherwise a finished check, scan, or usage refresh knows better than a negative lookup
+        // until the next check/scan/refresh.
+        if status.ego_installed {
+            self.ego_installed = Some(true);
+            self.clear_ego_unavailable();
+        } else if !matches!(self.ego, EgoCheckState::Done(_))
             && !matches!(
                 self.accounts_scan,
                 GeminiAccountsScanState::Done { .. } | GeminiAccountsScanState::Unavailable(_)
@@ -685,7 +703,7 @@ impl GeminiMcpUi {
                 GeminiUsageRefreshState::Done { .. } | GeminiUsageRefreshState::Unavailable(_)
             )
         {
-            self.ego_installed = Some(status.ego_installed);
+            self.ego_installed = Some(false);
         }
         if !self.account_busy && !scanning && !refreshing {
             self.accounts = Some(status.accounts);
@@ -739,7 +757,11 @@ impl GeminiMcpUi {
     }
 
     pub fn apply_check(&mut self, outcome: EgoCheckOutcome) {
-        self.ego_installed = Some(!matches!(outcome, EgoCheckOutcome::Unavailable(_)));
+        let installed = !matches!(outcome, EgoCheckOutcome::Unavailable(_));
+        self.ego_installed = Some(installed);
+        if installed {
+            self.clear_ego_unavailable();
+        }
         self.ego = EgoCheckState::Done(outcome);
     }
 
@@ -785,6 +807,7 @@ impl GeminiMcpUi {
                 setup,
             } => {
                 self.ego_installed = Some(true);
+                self.clear_ego_unavailable();
                 self.accounts = Some(Ok(accounts));
                 self.accounts_scan = GeminiAccountsScanState::Done {
                     ready,
@@ -840,6 +863,7 @@ impl GeminiMcpUi {
                 failed,
             } => {
                 self.ego_installed = Some(true);
+                self.clear_ego_unavailable();
                 self.accounts = Some(Ok(accounts));
                 self.usage_refresh = GeminiUsageRefreshState::Done {
                     total,
@@ -6571,12 +6595,17 @@ mod tests {
         let _ = st.update(Message::GeminiEgoCheck);
         assert!(!st.gemini_mcp.begin_scan(), "scan while checking EGO is ignored");
         let _ = st.update(Message::GeminiEgoCheckFinished(EgoCheckOutcome::Ready { models: 2 }));
+        assert_eq!(
+            st.gemini_mcp.accounts_scan,
+            GeminiAccountsScanState::Idle,
+            "confirming EGO clears stale scan Unavailable state"
+        );
 
         let _ = st.update(Message::GeminiMcpRegister);
         let reg_seq = st.gemini_mcp.seq;
         assert!(!st.gemini_mcp.begin_scan(), "scan while registering MCP is ignored");
         let _ = st.update(Message::GeminiAccountsScan);
-        assert_eq!(st.gemini_mcp.accounts_scan, GeminiAccountsScanState::Unavailable("EGO 없음".into()));
+        assert_eq!(st.gemini_mcp.accounts_scan, GeminiAccountsScanState::Idle);
         let _ = st.update(Message::GeminiMcpActionFinished(
             reg_seq,
             Ok(Some(Registration::Registered {

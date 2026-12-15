@@ -244,6 +244,8 @@ pub struct AccountUsage {
     pub quota_limited_until_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_limited_scope: Option<QuotaScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_recorded_at_ms: Option<i64>,
 }
 
 /// Parsed output of `UsagePageQuery`.
@@ -647,9 +649,8 @@ pub fn parse_vxubxb_response(body: &str) -> Result<ParsedModeQuota, String> {
 }
 
 impl AccountUsage {
-    /// Apply a freshly parsed `UsagePageQuery` result. Clears stale quota-hit markers once the
-    /// live snapshot shows no exhausted windows, no exhausted budget warning, and no disabled
-    /// modes.
+    /// Apply a freshly parsed `UsagePageQuery` result. Call [`Self::clear_quota_hit_if_healthy`]
+    /// once `VxUbXb` (`mode_quota_ok`) has also been checked.
     pub fn apply_query_ok(&mut self, parsed: ParsedUsagePage, now_ms: i64) {
         self.five_hour = parsed.five_hour;
         self.weekly = parsed.weekly;
@@ -657,6 +658,15 @@ impl AccountUsage {
         self.subscription_tier = parsed.subscription_tier;
         self.fetched_at_ms = now_ms;
         self.last_error = None;
+    }
+
+    /// Clear recorded quota-hit markers only when both `UsagePageQuery` and `VxUbXb`
+    /// (`mode_quota_ok`) succeeded and the snapshot shows no exhausted windows, no exhausted
+    /// budget warning, and no disabled modes.
+    pub fn clear_quota_hit_if_healthy(&mut self, mode_quota_ok: bool) {
+        if !mode_quota_ok {
+            return;
+        }
         let five_exhausted = self
             .five_hour
             .as_ref()
@@ -670,8 +680,7 @@ impl AccountUsage {
             && self.budget_warning != BudgetWarningLevel::Exhausted
             && self.disabled_modes.is_empty()
         {
-            self.quota_limited_until_ms = None;
-            self.quota_limited_scope = None;
+            self.clear_quota_hit();
         }
     }
 
@@ -688,18 +697,42 @@ impl AccountUsage {
     }
 
     /// Record a live quota-limit hit observed during a turn or control call.
+    /// Only blocks pre-send when a concrete reset timestamp (`Some(ts)`) is known.
     pub fn record_quota_hit(&mut self, scope: QuotaScope, reset_at_ms: Option<i64>) {
-        self.quota_limited_until_ms = reset_at_ms;
-        self.quota_limited_scope = Some(scope);
+        self.record_quota_hit_at(scope, reset_at_ms, crate::config::now_ms());
+    }
+
+    /// Record a live quota-limit hit with an explicit observation timestamp (`recorded_at_ms`).
+    /// Passing `None` clears the pre-send block so an unknown reset never stalls the account.
+    pub fn record_quota_hit_at(
+        &mut self,
+        scope: QuotaScope,
+        reset_at_ms: Option<i64>,
+        recorded_at_ms: i64,
+    ) {
+        if let Some(ts) = reset_at_ms {
+            self.quota_limited_until_ms = Some(ts);
+            self.quota_limited_scope = Some(scope);
+            self.quota_recorded_at_ms = Some(recorded_at_ms);
+        } else {
+            self.clear_quota_hit();
+        }
     }
 
     /// Clear a previously recorded quota-limit hit.
     pub fn clear_quota_hit(&mut self) {
         self.quota_limited_until_ms = None;
         self.quota_limited_scope = None;
+        self.quota_recorded_at_ms = None;
     }
 
-    /// Best known future reset timestamp for `scope` at `now_ms`.
+    /// Best known future reset timestamp derived strictly from observed exhaustion signals for
+    /// `scope` at `now_ms`:
+    /// 1. host-matching `disabled_modes` with future `refill_at_ms` (earliest),
+    /// 2. top-level future `refill_at_ms`,
+    /// 3. 100%-exhausted `five_hour` / `weekly` windows with future `reset_at_ms` (`.max()` if both).
+    ///
+    /// Never guesses a reset timestamp from non-exhausted windows or prior `quota_limited_until_ms`.
     pub fn resolve_reset_at_ms(&self, scope: QuotaScope, now_ms: i64) -> Option<i64> {
         let mode_min = self
             .disabled_modes
@@ -716,30 +749,21 @@ impl AccountUsage {
         if let Some(t) = self.refill_at_ms.filter(|&t| t > now_ms) {
             return Some(t);
         }
-        if let Some(t) = self.quota_limited_until_ms.filter(|&t| t > now_ms) {
-            return Some(t);
-        }
-        if let Some(t) = self
-            .weekly
-            .as_ref()
-            .filter(|w| w.percent_used.bps() >= 9_900)
-            .and_then(|w| w.reset_at_ms)
-            .filter(|&t| t > now_ms)
-        {
-            return Some(t);
-        }
-        if let Some(t) = self
+        let five_exhausted_reset = self
             .five_hour
             .as_ref()
-            .and_then(|w| w.reset_at_ms)
-            .filter(|&t| t > now_ms)
-        {
-            return Some(t);
-        }
-        self.weekly
+            .filter(|w| w.percent_used.is_exhausted())
+            .and_then(|w| w.reset_at_ms.filter(|&t| t > now_ms));
+        let weekly_exhausted_reset = self
+            .weekly
             .as_ref()
-            .and_then(|w| w.reset_at_ms)
-            .filter(|&t| t > now_ms)
+            .filter(|w| w.percent_used.is_exhausted())
+            .and_then(|w| w.reset_at_ms.filter(|&t| t > now_ms));
+        match (five_exhausted_reset, weekly_exhausted_reset) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(t), None) | (None, Some(t)) => Some(t),
+            (None, None) => None,
+        }
     }
 
     /// Check whether this account is currently known to be quota-limited before sending a turn.
@@ -767,23 +791,8 @@ impl AccountUsage {
         }
 
         if self.budget_warning == BudgetWarningLevel::Exhausted {
-            let reset = self
-                .refill_at_ms
-                .filter(|&t| t > now_ms)
-                .or_else(|| {
-                    self.five_hour
-                        .as_ref()
-                        .and_then(|w| w.reset_at_ms)
-                        .filter(|&t| t > now_ms)
-                })
-                .or_else(|| {
-                    self.weekly
-                        .as_ref()
-                        .and_then(|w| w.reset_at_ms)
-                        .filter(|&t| t > now_ms)
-                });
-            if reset.is_some() {
-                return Some((QuotaScope::Query, reset));
+            if let Some(reset) = self.refill_at_ms.filter(|&t| t > now_ms) {
+                return Some((QuotaScope::Query, Some(reset)));
             }
         }
 
@@ -847,10 +856,16 @@ impl AccountUsage {
         self.five_hour.is_some() || self.weekly.is_some() || self.daily_remaining.is_some()
     }
 
-    /// When this refresh carries an error and no measurements, restore prior measurements and
-    /// their `fetched_at_ms` timestamp from `prev`.
-    pub fn merge_from_previous(&mut self, prev: &AccountUsage) {
-        if !self.has_measurements() && self.last_error.is_some() {
+    /// Restore only the portions of [`AccountUsage`] that failed to refresh (`!query_ok` and/or
+    /// `!mode_quota_ok`). When `mode_quota_ok` is `true`, `prev`'s `disabled_modes`, `refill_at_ms`,
+    /// and `budget_warning` are never revived.
+    pub fn merge_from_previous_parts(
+        &mut self,
+        prev: &AccountUsage,
+        query_ok: bool,
+        mode_quota_ok: bool,
+    ) {
+        if !query_ok {
             self.five_hour = prev.five_hour.clone();
             self.weekly = prev.weekly.clone();
             self.daily_remaining = prev.daily_remaining;
@@ -860,19 +875,24 @@ impl AccountUsage {
             if prev.fetched_at_ms > 0 {
                 self.fetched_at_ms = prev.fetched_at_ms;
             }
-            if self.disabled_modes.is_empty() && !prev.disabled_modes.is_empty() {
-                self.disabled_modes = prev.disabled_modes.clone();
-            }
-            if self.refill_at_ms.is_none() {
-                self.refill_at_ms = prev.refill_at_ms;
-            }
-            if self.budget_warning == BudgetWarningLevel::Unspecified {
-                self.budget_warning = prev.budget_warning;
-            }
-            if self.quota_limited_until_ms.is_none() {
-                self.quota_limited_until_ms = prev.quota_limited_until_ms;
-                self.quota_limited_scope = prev.quota_limited_scope;
-            }
+        }
+        if !mode_quota_ok {
+            self.disabled_modes = prev.disabled_modes.clone();
+            self.refill_at_ms = prev.refill_at_ms;
+            self.budget_warning = prev.budget_warning;
+        }
+        if !(query_ok && mode_quota_ok) && self.quota_limited_until_ms.is_none() {
+            self.quota_limited_until_ms = prev.quota_limited_until_ms;
+            self.quota_limited_scope = prev.quota_limited_scope;
+            self.quota_recorded_at_ms = prev.quota_recorded_at_ms;
+        }
+    }
+
+    /// When this refresh carries an error and no measurements, restore prior measurements and
+    /// their `fetched_at_ms` timestamp from `prev`.
+    pub fn merge_from_previous(&mut self, prev: &AccountUsage) {
+        if !self.has_measurements() && self.last_error.is_some() {
+            self.merge_from_previous_parts(prev, false, false);
         }
     }
 }
@@ -960,7 +980,8 @@ pub fn format_quota_reached_ko(scope: QuotaScope, reset_at_ms: Option<i64>, now_
     }
 }
 
-/// Summarize currently disabled modes (tier label, thinking levels, and refill time) on one line.
+/// Summarize currently disabled modes (tier label, thinking levels, and refill time) on one line,
+/// filtering out entries whose effective refill timestamp has already expired (`<= now_ms`).
 pub fn format_disabled_modes_ko(
     modes: &[DisabledModeInfo],
     fallback_refill_ms: Option<i64>,
@@ -971,6 +992,10 @@ pub fn format_disabled_modes_ko(
     }
     let mut parts = Vec::with_capacity(modes.len());
     for m in modes {
+        let effective_refill = m.refill_at_ms.or(fallback_refill_ms);
+        if effective_refill.is_some_and(|ts| ts <= now_ms) {
+            continue;
+        }
         let mut item = mode_category_label(&m.mode_category)
             .unwrap_or_else(|| m.mode_category.clone());
         if !m.disabled_thinking_levels.is_empty() {
@@ -989,12 +1014,25 @@ pub fn format_disabled_modes_ko(
         } else if has_chat && !has_agent {
             item.push_str("[채팅]");
         }
-        if let Some(ts) = m.refill_at_ms.or(fallback_refill_ms) {
+        if let Some(ts) = effective_refill {
             let _ = write!(item, " {}", format_reset_time_ko(ts, now_ms));
         }
         parts.push(item);
     }
+    if parts.is_empty() {
+        return None;
+    }
     Some(format!("잠긴 모드: {}", parts.join(", ")))
+}
+
+/// Format a concise Korean notice when `VxUbXb` reports [`BudgetWarningLevel::Exhausted`] with
+/// a future `refill_at_ms`. Returns `None` once expired or not exhausted.
+pub fn format_budget_exhausted_ko(usage: &AccountUsage, now_ms: i64) -> Option<String> {
+    if usage.budget_warning != BudgetWarningLevel::Exhausted {
+        return None;
+    }
+    let ts = usage.refill_at_ms.filter(|&t| t > now_ms)?;
+    Some(format!("전체 한도 도달 · {}", format_reset_time_ko(ts, now_ms)))
 }
 
 /// Concise one-line Korean usage summary for CLI `accounts list` / `accounts usage`.
@@ -1020,6 +1058,8 @@ pub fn format_usage_summary_ko(usage: &AccountUsage, now_ms: i64) -> String {
     if let Some(disabled) = format_disabled_modes_ko(&usage.disabled_modes, usage.refill_at_ms, now_ms)
     {
         parts.push(disabled);
+    } else if let Some(exhausted) = format_budget_exhausted_ko(usage, now_ms) {
+        parts.push(exhausted);
     }
     if let Some(until) = usage.quota_limited_until_ms.filter(|&t| t > now_ms) {
         let scope = usage.quota_limited_scope.unwrap_or(QuotaScope::Query);
@@ -1420,23 +1460,40 @@ mod tests {
         assert_eq!(failed.fetched_at_ms, now);
         assert!(failed.last_error.is_some());
 
-        // resolve_reset_at_ms respects priority: disabled mode -> refill -> quota_limited -> weekly>=99% -> 5h -> weekly.
+        // resolve_reset_at_ms only uses actual exhaustion signals (disabled_modes -> refill_at_ms
+        // -> 100%-exhausted windows), never guessing from non-exhausted windows or prior hits.
         let mut u = AccountUsage {
             five_hour: Some(UsageWindow {
-                percent_used: UsagePct::from_bps(5_000),
+                percent_used: UsagePct::from_bps(500),
                 remaining_credits: None,
                 reset_at_ms: Some(now + 10_000),
             }),
             weekly: Some(UsageWindow {
-                percent_used: UsagePct::from_bps(9_950),
+                percent_used: UsagePct::from_bps(1_000),
                 remaining_credits: None,
                 reset_at_ms: Some(now + 90_000),
             }),
             ..AccountUsage::default()
         };
+        assert_eq!(u.resolve_reset_at_ms(QuotaScope::Query, now), None);
+        assert_eq!(u.resolve_reset_at_ms(QuotaScope::Agent, now), None);
+        // Prior recorded quota hit must not be guessed back by resolve_reset_at_ms.
+        u.record_quota_hit_at(QuotaScope::Query, Some(now + 30_000), now);
+        assert_eq!(u.quota_recorded_at_ms, Some(now));
+        assert_eq!(u.resolve_reset_at_ms(QuotaScope::Query, now), None);
+        // Passing None clears all three quota-hit fields.
+        u.record_quota_hit_at(QuotaScope::Query, None, now + 1);
+        assert_eq!(u.quota_limited_until_ms, None);
+        assert_eq!(u.quota_limited_scope, None);
+        assert_eq!(u.quota_recorded_at_ms, None);
+
+        // 100% exhausted 5h / weekly windows return their reset (and max when both exhausted).
+        u.five_hour.as_mut().unwrap().percent_used = UsagePct::FULL;
+        assert_eq!(u.resolve_reset_at_ms(QuotaScope::Query, now), Some(now + 10_000));
+        u.weekly.as_mut().unwrap().percent_used = UsagePct::FULL;
         assert_eq!(u.resolve_reset_at_ms(QuotaScope::Query, now), Some(now + 90_000));
-        u.record_quota_hit(QuotaScope::Query, Some(now + 30_000));
-        assert_eq!(u.resolve_reset_at_ms(QuotaScope::Query, now), Some(now + 30_000));
+
+        // disabled_modes (host-matched) > top-level refill_at_ms > exhausted windows.
         u.apply_mode_quota(ParsedModeQuota {
             disabled_modes: vec![DisabledModeInfo {
                 mode_category: "MODE_CATEGORY_PRO".into(),
@@ -1449,8 +1506,208 @@ mod tests {
         });
         assert_eq!(u.resolve_reset_at_ms(QuotaScope::Agent, now), Some(now + 5_000));
         assert_eq!(u.resolve_reset_at_ms(QuotaScope::Query, now), Some(now + 20_000));
+        u.record_quota_hit_at(QuotaScope::Query, Some(now + 30_000), now);
         u.clear_quota_hit();
         assert_eq!(u.quota_limited_until_ms, None);
         assert_eq!(u.quota_limited_scope, None);
+        assert_eq!(u.quota_recorded_at_ms, None);
+    }
+
+    #[test]
+    fn exhausted_budget_warning_only_blocks_while_refill_is_in_future() {
+        let now = 1_766_000_000_000i64;
+        let past = now - 60_000;
+        let future_5h = now + 3_600_000;
+        let future_wk = now + 86_400_000;
+
+        // BudgetWarningLevel::Exhausted whose refill_at_ms already passed must NOT fall back to
+        // non-exhausted five_hour / weekly reset timestamps.
+        let expired_budget = AccountUsage {
+            five_hour: Some(UsageWindow {
+                percent_used: UsagePct::from_bps(500),
+                remaining_credits: Some(950),
+                reset_at_ms: Some(future_5h),
+            }),
+            weekly: Some(UsageWindow {
+                percent_used: UsagePct::from_bps(1_000),
+                remaining_credits: Some(9_000),
+                reset_at_ms: Some(future_wk),
+            }),
+            budget_warning: BudgetWarningLevel::Exhausted,
+            refill_at_ms: Some(past),
+            ..AccountUsage::default()
+        };
+        assert_eq!(
+            expired_budget.active_pre_send_limit(AccountMode::Agent, None, Effort::Auto, now),
+            None
+        );
+        assert_eq!(
+            expired_budget.active_pre_send_limit(AccountMode::Chat, None, Effort::Auto, now),
+            None
+        );
+
+        // Same when refill_at_ms is None.
+        let mut no_refill = expired_budget.clone();
+        no_refill.refill_at_ms = None;
+        assert_eq!(
+            no_refill.active_pre_send_limit(AccountMode::Agent, None, Effort::Auto, now),
+            None
+        );
+    }
+
+    #[test]
+    fn merge_from_previous_parts_never_revives_fresh_vxubxb_locks() {
+        let now = 1_766_000_000_000i64;
+        let future = now + 3_600_000;
+        let mut prev = AccountUsage {
+            five_hour: Some(UsageWindow {
+                percent_used: UsagePct::from_bps(2_000),
+                remaining_credits: Some(800),
+                reset_at_ms: Some(future),
+            }),
+            disabled_modes: vec![DisabledModeInfo {
+                mode_category: "MODE_CATEGORY_PRO".into(),
+                disabled_thinking_levels: vec![],
+                hosts: vec!["agent".into()],
+                refill_at_ms: Some(future),
+            }],
+            refill_at_ms: Some(future),
+            budget_warning: BudgetWarningLevel::Exhausted,
+            fetched_at_ms: now - 10_000,
+            ..AccountUsage::default()
+        };
+        prev.record_quota_hit_at(QuotaScope::Agent, Some(future), now - 5_000);
+
+        // Query failed, VxUbXb succeeded (empty/normal) -> keep old five_hour/fetched_at_ms,
+        // NEVER revive disabled_modes/refill_at_ms/budget_warning!
+        let mut fresh_vx_only = AccountUsage::default();
+        fresh_vx_only.apply_mode_quota(ParsedModeQuota::default());
+        fresh_vx_only.apply_query_err("사용량을 읽지 못함(시그니처를 찾지 못함)".into());
+        fresh_vx_only.merge_from_previous_parts(&prev, false, true);
+        assert_eq!(fresh_vx_only.five_hour, prev.five_hour);
+        assert_eq!(fresh_vx_only.fetched_at_ms, prev.fetched_at_ms);
+        assert!(fresh_vx_only.disabled_modes.is_empty());
+        assert_eq!(fresh_vx_only.refill_at_ms, None);
+        assert_eq!(fresh_vx_only.budget_warning, BudgetWarningLevel::Unspecified);
+        assert_eq!(fresh_vx_only.quota_limited_until_ms, Some(future));
+
+        // Query succeeded, VxUbXb failed -> keep new five_hour/fetched_at_ms, preserve prior
+        // disabled_modes/refill_at_ms/budget_warning and quota hit (not cleared).
+        let mut fresh_query_only = AccountUsage::default();
+        fresh_query_only.apply_query_ok(
+            ParsedUsagePage {
+                five_hour: Some(UsageWindow {
+                    percent_used: UsagePct::from_bps(3_000),
+                    remaining_credits: Some(700),
+                    reset_at_ms: Some(future),
+                }),
+                weekly: None,
+                daily_remaining: Some(12),
+                subscription_tier: None,
+            },
+            now,
+        );
+        fresh_query_only.apply_query_err("사용량을 읽지 못함(모드 한도 HTTP 500)".into());
+        fresh_query_only.merge_from_previous_parts(&prev, true, false);
+        assert_eq!(fresh_query_only.five_hour.as_ref().unwrap().percent_used.bps(), 3_000);
+        assert_eq!(fresh_query_only.fetched_at_ms, now);
+        assert_eq!(fresh_query_only.disabled_modes, prev.disabled_modes);
+        assert_eq!(fresh_query_only.refill_at_ms, Some(future));
+        assert_eq!(fresh_query_only.budget_warning, BudgetWarningLevel::Exhausted);
+        assert_eq!(fresh_query_only.quota_limited_until_ms, Some(future));
+        fresh_query_only.clear_quota_hit_if_healthy(false);
+        assert_eq!(fresh_query_only.quota_limited_until_ms, Some(future));
+
+        // Both succeeded and healthy -> clears prior locks and quota hit.
+        let mut both_ok = AccountUsage::default();
+        both_ok.apply_query_ok(
+            ParsedUsagePage {
+                five_hour: Some(UsageWindow {
+                    percent_used: UsagePct::from_bps(500),
+                    remaining_credits: Some(950),
+                    reset_at_ms: Some(future),
+                }),
+                weekly: None,
+                daily_remaining: Some(15),
+                subscription_tier: None,
+            },
+            now,
+        );
+        both_ok.apply_mode_quota(ParsedModeQuota::default());
+        both_ok.merge_from_previous_parts(&prev, true, true);
+        both_ok.clear_quota_hit_if_healthy(true);
+        assert!(both_ok.disabled_modes.is_empty());
+        assert_eq!(both_ok.budget_warning, BudgetWarningLevel::Unspecified);
+        assert_eq!(both_ok.quota_limited_until_ms, None);
+    }
+
+    #[test]
+    fn formatters_hide_expired_disabled_modes_and_budget_exhausted_and_show_active_exhausted() {
+        let now = 1_766_000_000_000i64;
+        let past = now - 60_000;
+        let future = now + 3_600_000;
+
+        // Expired disabled modes are filtered out -> None when all expired.
+        let expired_modes = vec![
+            DisabledModeInfo {
+                mode_category: "MODE_CATEGORY_PRO".into(),
+                disabled_thinking_levels: vec![],
+                hosts: vec!["agent".into()],
+                refill_at_ms: Some(past),
+            },
+            DisabledModeInfo {
+                mode_category: "MODE_CATEGORY_ULTRA".into(),
+                disabled_thinking_levels: vec![],
+                hosts: vec!["chat".into()],
+                refill_at_ms: None,
+            },
+        ];
+        assert_eq!(format_disabled_modes_ko(&expired_modes, Some(past), now), None);
+
+        // Mixed expired + active: only active mode remains.
+        let mixed_modes = vec![
+            DisabledModeInfo {
+                mode_category: "MODE_CATEGORY_PRO".into(),
+                disabled_thinking_levels: vec![],
+                hosts: vec!["agent".into()],
+                refill_at_ms: Some(past),
+            },
+            DisabledModeInfo {
+                mode_category: "MODE_CATEGORY_ULTRA".into(),
+                disabled_thinking_levels: vec![],
+                hosts: vec!["agent".into()],
+                refill_at_ms: Some(future),
+            },
+        ];
+        let active_disabled = format_disabled_modes_ko(&mixed_modes, None, now).unwrap();
+        assert!(active_disabled.contains("Ultra"), "{active_disabled}");
+        assert!(!active_disabled.contains("Pro"), "{active_disabled}");
+
+        // Expired Exhausted budget warning -> hidden in both format_budget_exhausted_ko and summary.
+        let mut usage = AccountUsage {
+            budget_warning: BudgetWarningLevel::Exhausted,
+            refill_at_ms: Some(past),
+            disabled_modes: expired_modes,
+            fetched_at_ms: now,
+            ..AccountUsage::default()
+        };
+        assert_eq!(format_budget_exhausted_ko(&usage, now), None);
+        let expired_summary = format_usage_summary_ko(&usage, now);
+        assert!(!expired_summary.contains("잠긴 모드"), "{expired_summary}");
+        assert!(!expired_summary.contains("전체 한도 도달"), "{expired_summary}");
+
+        // Active Exhausted with no active disabled_modes -> shown as "전체 한도 도달 · …".
+        usage.refill_at_ms = Some(future);
+        usage.disabled_modes.clear();
+        let badge = format_budget_exhausted_ko(&usage, now).unwrap();
+        assert!(badge.starts_with("전체 한도 도달 · "), "{badge}");
+        let active_summary = format_usage_summary_ko(&usage, now);
+        assert!(active_summary.contains("전체 한도 도달 · "), "{active_summary}");
+
+        // When active disabled_modes exists, format_usage_summary_ko shows disabled modes instead of duplicating.
+        usage.disabled_modes = mixed_modes;
+        let with_disabled_summary = format_usage_summary_ko(&usage, now);
+        assert!(with_disabled_summary.contains("잠긴 모드:"), "{with_disabled_summary}");
+        assert!(!with_disabled_summary.contains("전체 한도 도달"), "{with_disabled_summary}");
     }
 }

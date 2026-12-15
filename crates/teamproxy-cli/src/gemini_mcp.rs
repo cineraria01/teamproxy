@@ -276,20 +276,22 @@ fn format_usage_outcome_detail(item: &AccountUsageOutcome, now: i64) -> String {
     }
 }
 
-fn print_usage_results(res: &UsageRefreshResult) {
-    println!(
+fn format_usage_results_text(res: &UsageRefreshResult, now: i64) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = format!(
         "사용량 조회 완료: 전체 {}개 (갱신 {}, 실패 {})",
         res.total, res.updated, res.failed
     );
-    let now = now_ms();
     for item in &res.results {
         let email = if item.account.masked_email.is_empty() {
             "-"
         } else {
             item.account.masked_email.as_str()
         };
-        println!(
-            "#{} {} ({}) | {} | {} | {}",
+        let _ = write!(
+            out,
+            "\n#{} {} ({}) | {} | {} | {}",
             item.account.n,
             item.account.profile_name,
             item.account.profile_id,
@@ -297,6 +299,57 @@ fn print_usage_results(res: &UsageRefreshResult) {
             item.account.mode.label_ko(),
             format_usage_outcome_detail(item, now),
         );
+    }
+    out
+}
+
+fn render_accounts_usage_outcome_at(
+    res: &UsageRefreshResult,
+    as_json: bool,
+    now: i64,
+) -> (String, i32) {
+    let all_failed = res.total > 0 && res.updated == 0 && res.failed > 0;
+    let code = if all_failed { 1 } else { 0 };
+    let text = if as_json {
+        let views = res.registry.public_views();
+        json!({
+            "ok": !all_failed,
+            "total": res.total,
+            "updated": res.updated,
+            "failed": res.failed,
+            "accounts": views,
+            "results": res.results,
+        })
+        .to_string()
+    } else {
+        format_usage_results_text(res, now)
+    };
+    (text, code)
+}
+
+fn render_accounts_usage_outcome(res: &UsageRefreshResult, as_json: bool) -> (String, i32) {
+    render_accounts_usage_outcome_at(res, as_json, now_ms())
+}
+
+/// Renders `accounts usage` output as `(text, to_stderr, exit_code)`.
+fn render_accounts_usage_result(
+    res: Result<UsageRefreshResult, GeminiError>,
+    as_json: bool,
+    path: &Path,
+) -> (String, bool, i32) {
+    match res {
+        Ok(outcome) => {
+            let (text, code) = render_accounts_usage_outcome(&outcome, as_json);
+            (text, false, code)
+        }
+        Err(e) => {
+            let message = redact_accounts_path(&e.to_string(), path);
+            if as_json {
+                (json_error_line(e.kind(), &message), false, 1)
+            } else {
+                (message, true, 1)
+            }
+        }
     }
 }
 
@@ -406,28 +459,14 @@ async fn cmd_accounts(args: &[String], as_json: bool) -> i32 {
                 .map(String::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            match refresh_ego_usage(selector, true).await {
-                Ok(res) => {
-                    if as_json {
-                        let views = res.registry.public_views();
-                        println!(
-                            "{}",
-                            json!({
-                                "ok": true,
-                                "total": res.total,
-                                "updated": res.updated,
-                                "failed": res.failed,
-                                "accounts": views,
-                                "results": res.results,
-                            })
-                        );
-                    } else {
-                        print_usage_results(&res);
-                    }
-                    0
-                }
-                Err(e) => fail(as_json, e.kind(), &redact_accounts_path(&e.to_string(), &path)),
+            let (out, to_stderr, code) =
+                render_accounts_usage_result(refresh_ego_usage(selector, true).await, as_json, &path);
+            if to_stderr {
+                eprintln!("{out}");
+            } else {
+                println!("{out}");
             }
+            code
         }
         "enable" | "disable" => {
             if positional.len() != 3 {
@@ -1053,7 +1092,12 @@ async fn cmd_serve() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use teamproxy_core::gemini_mcp::{AccountMode, AccountRef, AccountUsage, UsagePct, UsageWindow};
+    use teamproxy_core::gemini_mcp::{
+        AccountHealth, AccountMode, AccountRef, AccountUsage, UsagePct, UsageWindow,
+    };
+
+    const HASH_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const HASH_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
     fn sample_ref() -> AccountRef {
         AccountRef {
@@ -1063,6 +1107,42 @@ mod tests {
             masked_email: "al…@example.com".to_string(),
             mode: AccountMode::Agent,
             usage: None,
+        }
+    }
+
+    fn sample_web_account(
+        priority: usize,
+        profile_id: &str,
+        profile_name: &str,
+        masked_email: &str,
+        email_sha256: &str,
+    ) -> GeminiWebAccount {
+        GeminiWebAccount {
+            profile_id: profile_id.to_string(),
+            profile_name: profile_name.to_string(),
+            is_default_profile: priority == 1,
+            masked_email: masked_email.to_string(),
+            email_sha256: email_sha256.to_string(),
+            mode: AccountMode::Agent,
+            enabled: true,
+            priority,
+            status: AccountHealth::Ready,
+            status_reason: String::new(),
+            last_checked_ms: 1_766_000_000_000,
+            models: Vec::new(),
+            usage: None,
+        }
+    }
+
+    fn sample_measured_usage(now: i64, five_hour_bps: u32) -> AccountUsage {
+        AccountUsage {
+            five_hour: Some(UsageWindow {
+                percent_used: UsagePct::from_bps(five_hour_bps),
+                remaining_credits: Some(850),
+                reset_at_ms: Some(now + 3_600_000),
+            }),
+            fetched_at_ms: now,
+            ..AccountUsage::default()
         }
     }
 
@@ -1129,5 +1209,239 @@ mod tests {
             format_usage_outcome_detail(&fail_only_item, now),
             "실패: 사용량을 읽지 못함(요청 시간 초과)"
         );
+    }
+
+    #[test]
+    fn accounts_usage_all_succeeded_contract() {
+        let now = 1_766_000_000_000i64;
+        let path = PathBuf::from("secret-home")
+            .join(".config")
+            .join("teamproxy")
+            .join("gemini-web-accounts.json");
+
+        let mut acc1 = sample_web_account(1, "Profile A", "알파", "al…@example.com", HASH_A);
+        acc1.usage = Some(sample_measured_usage(now, 1_500));
+        let mut acc2 = sample_web_account(2, "Profile B", "베타", "bo…@example.com", HASH_B);
+        acc2.mode = AccountMode::Chat;
+        acc2.usage = Some(sample_measured_usage(now, 4_000));
+
+        let res = UsageRefreshResult {
+            registry: AccountsRegistry {
+                accounts: vec![acc1.clone(), acc2.clone()],
+                ..AccountsRegistry::default()
+            },
+            total: 2,
+            updated: 2,
+            failed: 0,
+            results: vec![
+                AccountUsageOutcome {
+                    account: acc1.account_ref(),
+                    ok: true,
+                    usage: acc1.usage.clone(),
+                    error: None,
+                },
+                AccountUsageOutcome {
+                    account: acc2.account_ref(),
+                    ok: true,
+                    usage: acc2.usage.clone(),
+                    error: None,
+                },
+            ],
+        };
+
+        let (json_out, to_stderr, code) =
+            render_accounts_usage_result(Ok(res.clone()), true, &path);
+        assert!(!to_stderr);
+        assert_eq!(code, 0);
+        let v: Value = serde_json::from_str(&json_out).expect("valid JSON");
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["total"], 2);
+        assert_eq!(v["updated"], 2);
+        assert_eq!(v["failed"], 0);
+        assert_eq!(v["accounts"].as_array().unwrap().len(), 2);
+        assert_eq!(v["results"].as_array().unwrap().len(), 2);
+        assert_eq!(v["results"][0]["ok"], true);
+        assert_eq!(v["results"][1]["ok"], true);
+        for secret in ["alice@example.com", "bob@example.com", HASH_A, HASH_B, "email_sha256"] {
+            assert!(!json_out.contains(secret), "secret {secret} leaked in JSON: {json_out}");
+        }
+
+        let (text_out, text_code) = render_accounts_usage_outcome_at(&res, false, now);
+        assert_eq!(text_code, 0);
+        assert!(text_out.contains("사용량 조회 완료: 전체 2개 (갱신 2, 실패 0)"), "{text_out}");
+        assert!(text_out.contains("#1 알파 (Profile A) | al…@example.com"), "{text_out}");
+        assert!(text_out.contains("#2 베타 (Profile B) | bo…@example.com"), "{text_out}");
+        for secret in ["alice@example.com", "bob@example.com", HASH_A, HASH_B] {
+            assert!(!text_out.contains(secret), "secret {secret} leaked in text: {text_out}");
+        }
+
+        // Empty result (total == 0) is also ok and exits 0.
+        let empty = UsageRefreshResult {
+            registry: AccountsRegistry::default(),
+            total: 0,
+            updated: 0,
+            failed: 0,
+            results: Vec::new(),
+        };
+        let (empty_json, empty_stderr, empty_code) =
+            render_accounts_usage_result(Ok(empty), true, &path);
+        assert!(!empty_stderr);
+        assert_eq!(empty_code, 0);
+        let ev: Value = serde_json::from_str(&empty_json).unwrap();
+        assert_eq!(ev["ok"], true);
+        assert_eq!(ev["total"], 0);
+    }
+
+    #[test]
+    fn accounts_usage_partial_failure_contract() {
+        let now = 1_766_000_000_000i64;
+        let path = PathBuf::from("secret-home")
+            .join(".config")
+            .join("teamproxy")
+            .join("gemini-web-accounts.json");
+
+        let mut acc1 = sample_web_account(1, "Profile A", "알파", "al…@example.com", HASH_A);
+        acc1.usage = Some(sample_measured_usage(now, 2_500));
+        let mut acc2 = sample_web_account(2, "Profile B", "베타", "bo…@example.com", HASH_B);
+        acc2.usage = Some(AccountUsage {
+            last_error: Some("사용량을 읽지 못함(로그인 필요)".to_string()),
+            ..AccountUsage::default()
+        });
+
+        let res = UsageRefreshResult {
+            registry: AccountsRegistry {
+                accounts: vec![acc1.clone(), acc2.clone()],
+                ..AccountsRegistry::default()
+            },
+            total: 2,
+            updated: 1,
+            failed: 1,
+            results: vec![
+                AccountUsageOutcome {
+                    account: acc1.account_ref(),
+                    ok: true,
+                    usage: acc1.usage.clone(),
+                    error: None,
+                },
+                AccountUsageOutcome {
+                    account: acc2.account_ref(),
+                    ok: false,
+                    usage: acc2.usage.clone(),
+                    error: Some("사용량을 읽지 못함(로그인 필요)".to_string()),
+                },
+            ],
+        };
+
+        let (json_out, to_stderr, code) =
+            render_accounts_usage_result(Ok(res.clone()), true, &path);
+        assert!(!to_stderr);
+        assert_eq!(code, 0);
+        let v: Value = serde_json::from_str(&json_out).expect("valid JSON");
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["total"], 2);
+        assert_eq!(v["updated"], 1);
+        assert_eq!(v["failed"], 1);
+        assert_eq!(v["results"].as_array().unwrap().len(), 2);
+        assert_eq!(v["results"][0]["ok"], true);
+        assert!(v["results"][0].get("error").is_none());
+        assert_eq!(v["results"][1]["ok"], false);
+        assert_eq!(v["results"][1]["error"], "사용량을 읽지 못함(로그인 필요)");
+
+        let (text_out, text_code) = render_accounts_usage_outcome_at(&res, false, now);
+        assert_eq!(text_code, 0);
+        assert!(text_out.contains("사용량 조회 완료: 전체 2개 (갱신 1, 실패 1)"), "{text_out}");
+        assert!(text_out.contains("실패: 사용량을 읽지 못함(로그인 필요)"), "{text_out}");
+    }
+
+    #[test]
+    fn accounts_usage_all_failed_contract() {
+        let now = 1_766_000_000_000i64;
+        let path = PathBuf::from("secret-home")
+            .join(".config")
+            .join("teamproxy")
+            .join("gemini-web-accounts.json");
+
+        let acc1 = sample_web_account(1, "Profile A", "알파", "al…@example.com", HASH_A);
+        let acc2 = sample_web_account(2, "Profile B", "베타", "bo…@example.com", HASH_B);
+
+        let res = UsageRefreshResult {
+            registry: AccountsRegistry {
+                accounts: vec![acc1.clone(), acc2.clone()],
+                ..AccountsRegistry::default()
+            },
+            total: 2,
+            updated: 0,
+            failed: 2,
+            results: vec![
+                AccountUsageOutcome {
+                    account: acc1.account_ref(),
+                    ok: false,
+                    usage: None,
+                    error: Some("사용량을 읽지 못함(요청 시간 초과)".to_string()),
+                },
+                AccountUsageOutcome {
+                    account: acc2.account_ref(),
+                    ok: false,
+                    usage: None,
+                    error: Some("사용량을 읽지 못함(로그인 필요)".to_string()),
+                },
+            ],
+        };
+
+        let (json_out, to_stderr, code) =
+            render_accounts_usage_result(Ok(res.clone()), true, &path);
+        assert!(!to_stderr);
+        assert_eq!(code, 1);
+        let v: Value = serde_json::from_str(&json_out).expect("valid JSON");
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["total"], 2);
+        assert_eq!(v["updated"], 0);
+        assert_eq!(v["failed"], 2);
+        assert_eq!(v["accounts"].as_array().unwrap().len(), 2);
+        assert_eq!(v["results"].as_array().unwrap().len(), 2);
+        assert_eq!(v["results"][0]["ok"], false);
+        assert_eq!(v["results"][1]["ok"], false);
+
+        let (text_out, text_code) = render_accounts_usage_outcome_at(&res, false, now);
+        assert_eq!(text_code, 1);
+        assert!(text_out.contains("사용량 조회 완료: 전체 2개 (갱신 0, 실패 2)"), "{text_out}");
+    }
+
+    #[test]
+    fn accounts_usage_error_contract_redacts_path_and_exits_one() {
+        let path = PathBuf::from("secret-home")
+            .join(".config")
+            .join("teamproxy")
+            .join("gemini-web-accounts.json");
+        let raw_err = format!("레지스트리 읽기 실패: {}", path.display());
+
+        let (json_out, to_stderr, code) = render_accounts_usage_result(
+            Err(GeminiError::NeedsUser(raw_err.clone())),
+            true,
+            &path,
+        );
+        assert!(!to_stderr);
+        assert_eq!(code, 1);
+        let v: Value = serde_json::from_str(&json_out).expect("valid JSON error");
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["error"], "needs_user");
+        let msg = v["message"].as_str().unwrap();
+        assert!(!msg.contains("secret-home"), "path leaked in JSON message: {msg}");
+        assert!(msg.contains("gemini-web-accounts.json"), "{msg}");
+
+        let (text_out, text_stderr, text_code) =
+            render_accounts_usage_result(Err(GeminiError::NeedsUser(raw_err)), false, &path);
+        assert!(text_stderr);
+        assert_eq!(text_code, 1);
+        assert!(!text_out.contains("secret-home"), "path leaked in stderr: {text_out}");
+        assert!(text_out.contains("gemini-web-accounts.json"), "{text_out}");
+
+        let (ego_out, ego_stderr, ego_code) =
+            render_accounts_usage_result(Err(GeminiError::EgoUnavailable), true, &path);
+        assert!(!ego_stderr);
+        assert_eq!(ego_code, 1);
+        let ev: Value = serde_json::from_str(&ego_out).expect("valid JSON error");
+        assert_eq!(ev["ok"], false);
+        assert_eq!(ev["error"], "ego_unavailable");
     }
 }

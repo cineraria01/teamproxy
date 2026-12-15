@@ -39,6 +39,9 @@ pub const TURN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 pub const UPLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 /// Bound on a read-only usage query (`UsagePageQuery` + `VxUbXb`).
 pub const USAGE_TIMEOUT: Duration = Duration::from_secs(20);
+/// Extra Rust kill-timeout slack above the JS post-turn usage deadline so the script always has
+/// room to emit the completed turn answer even when post-turn usage hits its deadline.
+const USAGE_KILL_SLACK: Duration = Duration::from_secs(5);
 /// Allowed static asset prefix for Gemini islands JS bundles (`credentials: "omit"`).
 pub const ISLANDS_ASSET_PREFIX: &str = "https://www.gstatic.com/bg3/boq-bard-web/islands/assets/";
 /// Room for starting `ego-browser` and attaching to the browser, on top of the page bounds.
@@ -568,6 +571,17 @@ impl EgoTransport {
         self.send_inner(req, Some(after_usage)).await
     }
 
+    fn send_run_limit(
+        &self,
+        req_timeout: Duration,
+        after_usage: Option<&UsageFetchSpec>,
+    ) -> Duration {
+        let usage_budget = after_usage.map_or(Duration::ZERO, |s| {
+            s.timeout.unwrap_or(USAGE_TIMEOUT) + USAGE_KILL_SLACK
+        });
+        self.nav_timeout + req_timeout + usage_budget + self.start_slack
+    }
+
     async fn send_inner(
         &self,
         req: &WebRequest,
@@ -581,7 +595,7 @@ impl EgoTransport {
             return Err(GeminiError::InvalidRequest(NOT_ALLOWED.into()));
         }
         let timeout = req.timeout.unwrap_or(TURN_TIMEOUT);
-        let usage_budget = after_usage.map_or(Duration::ZERO, |s| s.timeout.unwrap_or(USAGE_TIMEOUT));
+        let run_limit = self.send_run_limit(timeout, after_usage);
         let headers = req.headers.iter().map(|(n, v)| (*n, v.as_str())).collect();
         let input = EgoInput {
             op: "fetch",
@@ -598,10 +612,7 @@ impl EgoTransport {
             nav_timeout_ms: millis(self.nav_timeout),
             after_usage: after_usage.map(EgoUsageSpec::from_spec),
         };
-        match self
-            .run(&input, self.nav_timeout + timeout + usage_budget + self.start_slack)
-            .await?
-        {
+        match self.run(&input, run_limit).await? {
             // The user pressed the button and the page shows Gemini signed out: the user signs
             // in themselves in the EGO window.
             EgoResult::Ok { status, body, .. }
@@ -1056,6 +1067,14 @@ pub(crate) mod fake {
     const TURN_MUTATE_ACTION_ENV: &str = "TEAMPROXY_EGO_FAKE_TURN_MUTATE_ACTION";
     const TURN_MUTATE_CFG_ENV: &str = "TEAMPROXY_EGO_FAKE_TURN_MUTATE_CFG";
     const TURN_MUTATE_KEY_ENV: &str = "TEAMPROXY_EGO_FAKE_TURN_MUTATE_KEY";
+    /// When set, handling any `fetch`/`readUsage` for `ACC_MUTATE_ON_PROFILE_ENV` writes a fresher
+    /// measurement + `RateLimited` + `quota_limited_until_ms` + `quota_recorded_at_ms` onto
+    /// `ACC_MUTATE_TARGET_ENV` in `ACC_MUTATE_PATH_ENV` (deterministic zero-sleep ordering test).
+    const ACC_MUTATE_ON_PROFILE_ENV: &str = "TEAMPROXY_EGO_FAKE_ACC_MUTATE_ON_PROFILE";
+    const ACC_MUTATE_PATH_ENV: &str = "TEAMPROXY_EGO_FAKE_ACC_MUTATE_PATH";
+    const ACC_MUTATE_TARGET_ENV: &str = "TEAMPROXY_EGO_FAKE_ACC_MUTATE_TARGET";
+    const ACC_MUTATE_RECORDED_MS_ENV: &str = "TEAMPROXY_EGO_FAKE_ACC_MUTATE_RECORDED_MS";
+    const ACC_MUTATE_RESET_MS_ENV: &str = "TEAMPROXY_EGO_FAKE_ACC_MUTATE_RESET_MS";
     pub(crate) const NOISE: &str = "ego-browser debug SECRET-NOISE cookie=abc prompt-echo";
     pub(crate) const NOISE_BYTES: usize = 1024 * 1024;
 
@@ -1289,6 +1308,23 @@ pub(crate) mod fake {
                     "vxStatus": 200,
                     "vxBody": vxubxb_normal_body(),
                 }),
+                ("multiUsageVxBadFormat", _) => json!({
+                    "queryStatus": 200,
+                    "queryBody": usage_query_body(0.08, "42000", 0.11, "9"),
+                    "vxStatus": 200,
+                    "vxBody": ")]}'\n[[\"er\",null]]",
+                }),
+                ("multiUsageVxHttp500", _) => json!({
+                    "queryStatus": 200,
+                    "queryBody": usage_query_body(0.08, "42000", 0.11, "9"),
+                    "vxStatus": 500,
+                    "vxBody": "",
+                }),
+                ("multiUsageVxError", _) => json!({
+                    "queryStatus": 200,
+                    "queryBody": usage_query_body(0.08, "42000", 0.11, "9"),
+                    "vxError": "timeout",
+                }),
                 ("multiUsageExhaustedA", "Profile A") => usage_exhausted_json(),
                 ("multiUsageLockedAgentA", "Profile A") => usage_locked_agent_json(),
                 _ => usage_normal_json(),
@@ -1380,6 +1416,13 @@ pub(crate) mod fake {
             if pid == "Profile A" {
                 match scenario {
                     "multiPostSendFail429" => return Some(ok(429, String::new(), page_path)),
+                    "multiPostSend429WithNormalUsage" => {
+                        return Some(ok_turn(
+                            429,
+                            String::new(),
+                            has_after_usage.then(usage_after_turn_json),
+                        ));
+                    }
                     "multiPostSendFail500" => return Some(ok(500, String::new(), page_path)),
                     "multiPostSendAction" => {
                         return Some(ok(
@@ -1397,6 +1440,13 @@ pub(crate) mod fake {
                             200,
                             format!("[{}]", json!({"errors":[{"code":1037}]})),
                             has_after_usage.then(usage_exhausted_json),
+                        ));
+                    }
+                    "multiPostSendQuota1037NoExhaustion" => {
+                        return Some(ok_turn(
+                            200,
+                            format!("[{}]", json!({"errors":[{"code":1037}]})),
+                            has_after_usage.then(usage_after_turn_json),
                         ));
                     }
                     "multiPostSendQuota1173" => {
@@ -1781,6 +1831,66 @@ pub(crate) mod fake {
                 }
             }
         }
+        if let (Some(trigger), Some(acc_path), Some(target), Some(inp)) = (
+            std::env::var_os(ACC_MUTATE_ON_PROFILE_ENV),
+            std::env::var_os(ACC_MUTATE_PATH_ENV),
+            std::env::var_os(ACC_MUTATE_TARGET_ENV),
+            input.as_ref(),
+        ) {
+            if matches!(inp["op"].as_str(), Some("fetch" | "readUsage"))
+                && inp["profileId"].as_str() == trigger.to_str()
+            {
+                let path = PathBuf::from(acc_path);
+                let target_id = target.to_string_lossy().to_string();
+                let now = crate::config::now_ms();
+                let recorded_ms = std::env::var(ACC_MUTATE_RECORDED_MS_ENV)
+                    .ok()
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .unwrap_or(now + 1_000);
+                let reset_ms = std::env::var(ACC_MUTATE_RESET_MS_ENV)
+                    .ok()
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .unwrap_or(now + 3_600_000);
+                let mut u = super::super::usage::AccountUsage::default();
+                u.apply_query_ok(
+                    super::super::usage::ParsedUsagePage {
+                        five_hour: Some(super::super::usage::UsageWindow {
+                            percent_used: super::super::usage::UsagePct::from_bps(7_700),
+                            remaining_credits: Some(1_234),
+                            reset_at_ms: Some(reset_ms),
+                        }),
+                        weekly: None,
+                        daily_remaining: Some(3),
+                        subscription_tier: Some("GOOGLE_AI_ULTRA".into()),
+                    },
+                    recorded_ms,
+                );
+                u.record_quota_hit_at(
+                    super::super::usage::QuotaScope::Query,
+                    Some(reset_ms),
+                    recorded_ms,
+                );
+                let reason = super::super::usage::format_quota_reached_ko(
+                    super::super::usage::QuotaScope::Query,
+                    Some(reset_ms),
+                    recorded_ms,
+                );
+                super::super::accounts::AccountsRegistry::record_usage_update_at(
+                    &path,
+                    super::super::accounts::AccountUsageUpdate {
+                        profile_id: target_id,
+                        usage: u,
+                        health: Some((
+                            super::super::accounts::AccountHealth::RateLimited,
+                            reason,
+                        )),
+                        started_at_ms: recorded_ms,
+                        query_ok: true,
+                        mode_quota_ok: true,
+                    },
+                );
+            }
+        }
         if scenario == "hang" {
             std::fs::write(std::env::var_os(PID_ENV).unwrap(), std::process::id().to_string()).unwrap();
             loop {
@@ -1897,6 +2007,37 @@ pub(crate) mod fake {
                 .extra_env
                 .push((TURN_MUTATE_KEY_ENV.into(), conv_key.into()));
         }
+
+        /// When handling a request for `trigger_profile`, mutate `mutated_profile` in
+        /// `accounts_path` with a fresher measurement + `RateLimited` + `quota_limited_until_ms`
+        /// + `quota_recorded_at_ms` (deterministic zero-sleep ordering test).
+        pub(crate) fn mutate_accounts_on_profile(
+            &mut self,
+            trigger_profile: &str,
+            accounts_path: &std::path::Path,
+            mutated_profile: &str,
+            recorded_at_ms: i64,
+            reset_at_ms: i64,
+        ) {
+            self.transport
+                .extra_env
+                .push((ACC_MUTATE_ON_PROFILE_ENV.into(), trigger_profile.into()));
+            self.transport.extra_env.push((
+                ACC_MUTATE_PATH_ENV.into(),
+                accounts_path.to_string_lossy().into_owned(),
+            ));
+            self.transport
+                .extra_env
+                .push((ACC_MUTATE_TARGET_ENV.into(), mutated_profile.into()));
+            self.transport.extra_env.push((
+                ACC_MUTATE_RECORDED_MS_ENV.into(),
+                recorded_at_ms.to_string(),
+            ));
+            self.transport.extra_env.push((
+                ACC_MUTATE_RESET_MS_ENV.into(),
+                reset_at_ms.to_string(),
+            ));
+        }
     }
 }
 
@@ -1987,6 +2128,9 @@ mod tests {
             "EXECUTE_QUERY_SUFFIX",
             "readUsage",
             "afterUsage",
+            "const deadline = Date.now() + totalBudgetMs;",
+            "const remainingMs = () => deadline - Date.now();",
+            "<= 200",
             "validSpace",
             "profileMismatch",
             "agentUnavailable",
@@ -2811,5 +2955,32 @@ mod tests {
             assert!(r.usage.is_some(), "{scenario}: usage attached");
             assert_eq!(f.records().len(), 1, "{scenario}: single EGO run");
         }
+    }
+
+    #[test]
+    fn send_with_after_usage_adds_kill_slack_above_js_deadline() {
+        let fake = Fake::new("web");
+        let t = &fake.transport;
+        let req_timeout = Duration::from_secs(60);
+
+        let plain = t.send_run_limit(req_timeout, None);
+        assert_eq!(plain, t.nav_timeout + req_timeout + t.start_slack);
+
+        let mut spec = sample_usage_spec();
+        spec.timeout = Some(Duration::from_secs(15));
+        let with_custom = t.send_run_limit(req_timeout, Some(&spec));
+        assert_eq!(
+            with_custom,
+            t.nav_timeout + req_timeout + Duration::from_secs(15) + USAGE_KILL_SLACK + t.start_slack
+        );
+        assert_eq!(with_custom - plain, Duration::from_secs(20));
+
+        spec.timeout = None;
+        let with_default = t.send_run_limit(req_timeout, Some(&spec));
+        assert_eq!(
+            with_default,
+            t.nav_timeout + req_timeout + USAGE_TIMEOUT + USAGE_KILL_SLACK + t.start_slack
+        );
+        assert_eq!(with_default - plain, USAGE_TIMEOUT + Duration::from_secs(5));
     }
 }

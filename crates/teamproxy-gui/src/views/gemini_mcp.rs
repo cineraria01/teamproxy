@@ -22,9 +22,8 @@ use iced::widget::{button, column, container, row, text};
 use iced::{Alignment, Color, Element, Length};
 use teamproxy_core::gemini_mcp::registration::Registration;
 use teamproxy_core::gemini_mcp::{
-    format_disabled_modes_ko, format_quota_reached_ko, format_reset_remaining_ko,
-    format_reset_time_ko, AccountHealth, AccountPublicView, BudgetWarningLevel, QuotaScope,
-    UsageWindow,
+    format_budget_exhausted_ko, format_disabled_modes_ko, format_quota_reached_ko,
+    format_reset_remaining_ko, AccountHealth, AccountPublicView, QuotaScope, UsageWindow,
 };
 
 const INTRO: &str = "Antigravity가 Gemini 웹 에이전트에 일을 맡길 수 있게 MCP로 연결합니다. 로그인은 EGO 브라우저에서 직접 합니다(TeamProxy는 로그인 정보를 보지 않습니다).";
@@ -348,12 +347,7 @@ fn account_row_model(
         .map(|rem| format!("일일 남음 {rem}회"));
     let locked_modes_label = usage.and_then(|u| {
         format_disabled_modes_ko(&u.disabled_modes, u.refill_at_ms, now_ms)
-            .or_else(|| {
-                (u.budget_warning == BudgetWarningLevel::Exhausted).then(|| match u.refill_at_ms {
-                    Some(ts) => format!("전체 한도 도달 · {}", format_reset_time_ko(ts, now_ms)),
-                    None => "전체 한도 도달".to_string(),
-                })
-            })
+            .or_else(|| format_budget_exhausted_ko(u, now_ms))
             .or_else(|| {
                 u.quota_limited_until_ms.filter(|&t| t > now_ms).map(|ts| {
                     format_quota_reached_ko(
@@ -415,11 +409,11 @@ pub(crate) fn card_model_at(ui: &GeminiMcpUi, now_ms: i64) -> CardModel {
     let ours = matches!(reg, Some(Registration::Registered { .. }));
     let scanning = matches!(ui.accounts_scan, GeminiAccountsScanState::Scanning);
     let refreshing = matches!(ui.usage_refresh, GeminiUsageRefreshState::Refreshing);
-    let ego_missing = match &ui.ego {
-        EgoCheckState::Done(EgoCheckOutcome::Unavailable(_)) => true,
-        EgoCheckState::Done(_) => ui.ego_installed == Some(false),
-        _ => {
-            ui.ego_installed == Some(false)
+    let ego_missing = match ui.ego_installed {
+        Some(false) => true,
+        Some(true) => false,
+        None => {
+            matches!(ui.ego, EgoCheckState::Done(EgoCheckOutcome::Unavailable(_)))
                 || matches!(ui.accounts_scan, GeminiAccountsScanState::Unavailable(_))
                 || matches!(ui.usage_refresh, GeminiUsageRefreshState::Unavailable(_))
         }
@@ -851,7 +845,9 @@ where
 mod tests {
     use super::*;
     use crate::backend::{GeminiAccountsScanOutcome, GeminiMcpRegistration, GeminiMcpStatusVm};
-    use teamproxy_core::gemini_mcp::{AccountMode, RelaySessionState, RelayStatus};
+    use teamproxy_core::gemini_mcp::{
+        AccountMode, BudgetWarningLevel, RelaySessionState, RelayStatus,
+    };
 
     fn sample_relay(agy_available: bool, installed: bool, enabled: bool) -> RelayStatus {
         sample_relay_with_models(agy_available, installed, enabled, &[])
@@ -2203,6 +2199,168 @@ mod tests {
         assert!(!card_model(&ui).usage_refresh_enabled);
         let _ = ui.apply_action(reg_seq, &registered(true, false));
         assert!(card_model(&ui).usage_refresh_enabled);
+    }
+
+    #[test]
+    fn ego_unavailable_clears_when_another_action_or_status_confirms_ego() {
+        use crate::backend::GeminiUsageRefreshOutcome;
+
+        // 1) usage_refresh Unavailable -> scan Done clears usage_refresh and show_install.
+        let mut ui = with_registration(registered(true, false));
+        ui.apply_usage_refresh(GeminiUsageRefreshOutcome::Unavailable("EGO 없음".into()));
+        assert!(card_model(&ui).show_install);
+        assert!(card_model(&ui).usage_refresh.is_some());
+        ui.apply_scan(GeminiAccountsScanOutcome::Done {
+            accounts: sample_three_accounts(),
+            ready: 1,
+            needs_login: 1,
+            failed: 1,
+            registration: None,
+            relay: None,
+            setup: None,
+        });
+        let m = card_model(&ui);
+        assert!(!m.show_install);
+        assert_eq!(m.usage_refresh, None);
+
+        // 2) scan Unavailable -> usage_refresh Done clears scan and show_install.
+        let mut ui = with_registration(registered(true, false));
+        ui.apply_scan(GeminiAccountsScanOutcome::Unavailable("EGO 없음".into()));
+        assert!(card_model(&ui).show_install);
+        assert!(card_model(&ui).scan.is_some());
+        ui.apply_usage_refresh(GeminiUsageRefreshOutcome::Done {
+            accounts: sample_three_accounts(),
+            total: 3,
+            updated: 3,
+            failed: 0,
+        });
+        let m = card_model(&ui);
+        assert!(!m.show_install);
+        assert_eq!(m.scan, None);
+
+        // 3) usage_refresh Unavailable -> apply_check(Ready) clears usage_refresh and show_install.
+        let mut ui = with_registration(registered(true, false));
+        ui.apply_usage_refresh(GeminiUsageRefreshOutcome::Unavailable("EGO 없음".into()));
+        assert!(card_model(&ui).show_install);
+        assert!(card_model(&ui).usage_refresh.is_some());
+        ui.apply_check(EgoCheckOutcome::Ready { models: 3 });
+        let m = card_model(&ui);
+        assert!(!m.show_install);
+        assert_eq!(m.usage_refresh, None);
+
+        // 4) ego Unavailable -> scan Done / usage_refresh Done resets ego to NotChecked.
+        let mut ui = with_registration(registered(true, false));
+        ui.apply_check(EgoCheckOutcome::Unavailable("EGO 없음".into()));
+        assert!(card_model(&ui).show_install);
+        ui.apply_scan(GeminiAccountsScanOutcome::Done {
+            accounts: sample_three_accounts(),
+            ready: 1,
+            needs_login: 0,
+            failed: 0,
+            registration: None,
+            relay: None,
+            setup: None,
+        });
+        assert!(!card_model(&ui).show_install);
+        assert_eq!(ui.ego, EgoCheckState::NotChecked);
+
+        ui.apply_check(EgoCheckOutcome::Unavailable("EGO 없음".into()));
+        assert!(card_model(&ui).show_install);
+        ui.apply_usage_refresh(GeminiUsageRefreshOutcome::Done {
+            accounts: sample_three_accounts(),
+            total: 3,
+            updated: 3,
+            failed: 0,
+        });
+        assert!(!card_model(&ui).show_install);
+        assert_eq!(ui.ego, EgoCheckState::NotChecked);
+
+        // 5) apply_status(ego_installed: true) clears stale Unavailable across all three fields.
+        let mut ui = with_registration(registered(true, false));
+        ui.apply_check(EgoCheckOutcome::Unavailable("EGO 없음".into()));
+        ui.apply_scan(GeminiAccountsScanOutcome::Unavailable("EGO 없음".into()));
+        ui.apply_usage_refresh(GeminiUsageRefreshOutcome::Unavailable("EGO 없음".into()));
+        assert!(card_model(&ui).show_install);
+        let seq = ui.begin_read().unwrap();
+        ui.apply_status(
+            seq,
+            GeminiMcpStatusVm {
+                registration: registered(true, false),
+                ego_installed: true,
+                accounts: Ok(sample_three_accounts()),
+                relay: sample_relay(true, false, false),
+                relay_default: RelaySessionState::default(),
+            },
+        );
+        let m = card_model(&ui);
+        assert!(!m.show_install);
+        assert_eq!(ui.ego, EgoCheckState::NotChecked);
+        assert_eq!(m.scan, None);
+        assert_eq!(m.usage_refresh, None);
+
+        // 6) Defensive card_model check: ego_installed == Some(true) never lights show_install.
+        let mut stale_ui = with_registration(registered(true, false));
+        stale_ui.ego_installed = Some(true);
+        stale_ui.usage_refresh = GeminiUsageRefreshState::Unavailable("잔재".into());
+        assert!(!card_model(&stale_ui).show_install);
+    }
+
+    #[test]
+    fn locked_modes_and_budget_exhausted_hide_after_refill_time() {
+        use teamproxy_core::gemini_mcp::{AccountUsage, DisabledModeInfo};
+
+        let now_ms = 1_765_862_400_000i64;
+
+        // 1) disabled_modes whose refill_at_ms <= now_ms are hidden.
+        for expired_ts in [now_ms, now_ms - 1, now_ms - 60_000] {
+            let mut acc = sample_account("P1", "만료모드", "u1…@example.com", AccountMode::Agent, 1);
+            acc.usage = Some(AccountUsage {
+                disabled_modes: vec![DisabledModeInfo {
+                    mode_category: "MODE_CATEGORY_ULTRA".to_string(),
+                    disabled_thinking_levels: vec!["THINKING_LEVEL_DEEP_THINK".to_string()],
+                    hosts: vec!["agent".to_string()],
+                    refill_at_ms: Some(expired_ts),
+                }],
+                fetched_at_ms: now_ms - 120_000,
+                ..Default::default()
+            });
+            let row = account_row_model(&acc, 1, true, now_ms);
+            assert_eq!(
+                row.locked_modes_label, None,
+                "refill_at_ms={expired_ts} <= now_ms={now_ms} must hide disabled_modes"
+            );
+        }
+
+        // 2) budget_warning == Exhausted with refill_at_ms <= now_ms or None is hidden.
+        for expired_refill in [Some(now_ms), Some(now_ms - 1), None] {
+            let mut acc = sample_account("P2", "만료한도", "u2…@example.com", AccountMode::Chat, 1);
+            acc.usage = Some(AccountUsage {
+                budget_warning: BudgetWarningLevel::Exhausted,
+                refill_at_ms: expired_refill,
+                fetched_at_ms: now_ms - 120_000,
+                ..Default::default()
+            });
+            let row = account_row_model(&acc, 1, true, now_ms);
+            assert_eq!(
+                row.locked_modes_label, None,
+                "refill_at_ms={expired_refill:?} must hide exhausted label"
+            );
+        }
+
+        // 3) budget_warning == Exhausted with future refill_at_ms shows "전체 한도 도달 · …".
+        let mut active_acc = sample_account("P3", "진행중한도", "u3…@example.com", AccountMode::Chat, 1);
+        active_acc.usage = Some(AccountUsage {
+            budget_warning: BudgetWarningLevel::Exhausted,
+            refill_at_ms: Some(now_ms + 90 * 60_000),
+            fetched_at_ms: now_ms - 60_000,
+            ..Default::default()
+        });
+        let row = account_row_model(&active_acc, 1, true, now_ms);
+        let label = row
+            .locked_modes_label
+            .as_deref()
+            .expect("future refill_at_ms must show exhausted label");
+        assert!(label.starts_with("전체 한도 도달 · "), "{label}");
     }
 
     #[test]
