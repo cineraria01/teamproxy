@@ -2,4 +2,5 @@
 
 pub mod commands;
 pub mod doctor;
+pub mod gemini_mcp;
 pub mod statusline;

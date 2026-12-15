@@ -360,6 +360,10 @@ pub async fn dispatch(argv: &[String]) -> i32 {
     if cmd == "doctor" {
         return crate::doctor::cmd_doctor(sub_args).await;
     }
+    // Reads Antigravity's MCP config, not the pool config: works with the server off.
+    if cmd == "gemini-mcp" {
+        return crate::gemini_mcp::cmd_gemini_mcp(inv.pool, sub_args).await;
+    }
     if cmd == "cli" {
         return cmd_cli(&inv, sub_args).await;
     }
@@ -502,6 +506,12 @@ BYOK & 원격:
       TeamProxy 자체 업데이트: 최신 릴리스 Ed25519 서명·SHA-256 검증 후 원자적 교체
       --check 확인만 · --force 같은 버전 재설치 · 요청 없는 실행 중 서버는 새 버전으로 재시작
   self-update --auto on|off|status [--json]       자동 업데이트 켜기·끄기·조회 (GUI와 같은 설정)
+
+Gemini 웹 MCP (Antigravity · teamagy 전용):
+  gemini-mcp install|status|uninstall [--json]
+      Antigravity MCP 설정(~/.gemini/config/mcp_config.json)에 teamproxy-gemini 등록·확인·해제
+      (등록이 켜짐/꺼짐 스위치 — 해제하면 Gemini 웹에 요청하지 않음)
+  gemini-mcp serve                                Antigravity가 띄우는 stdio MCP 서버 (직접 실행할 일 없음)
 
 외부 AI CLI (claude · codex · agy · grok · cursor-agent):
   cli status [--json]                             설치 여부·버전·경로·공식 설치 주소 (풀 별칭이면 그 풀만)

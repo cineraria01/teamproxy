@@ -395,11 +395,11 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
     if let Some(banner) = cli_onboarding_banner(state) {
         page = page.push(banner);
     }
-    page.push(now_row)
-        .push(cumulative)
-        .push(accounts_body)
-        .push(paths)
-        .into()
+    page = page.push(now_row).push(cumulative).push(accounts_body);
+    if state.selected_pool == PoolKind::Agy {
+        page = page.push(crate::views::gemini_mcp::card(mode, &state.gemini_mcp));
+    }
+    page.push(paths).into()
 }
 
 /// Korean service line under the pool title (which provider/CLI this pool serves).

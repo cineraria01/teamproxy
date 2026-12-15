@@ -2,6 +2,7 @@
 
 pub mod byok;
 pub mod dashboard;
+pub mod gemini_mcp;
 pub mod ime_input;
 pub mod install;
 pub mod modals;

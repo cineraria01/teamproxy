@@ -2,7 +2,8 @@
 
 use crate::backend::{
     self, AccountCardVm, AlwaysOnOutcome, ByokActionOutcome, CliInstallResultVm,
-    DashboardSnapshot, ExternalCliScan, ExternalCliStatusVm, InstallViewState, LoginStreamEvent,
+    DashboardSnapshot, EgoCheckOutcome, ExternalCliScan, ExternalCliStatusVm,
+    GeminiMcpRegistration, GeminiMcpStatusVm, InstallViewState, LoginStreamEvent,
     PoolDetailSnapshot, PoolOverview, SelfUpdatePhase, SelfUpdateProgress, SharedByokViewState,
     APP_VERSION,
 };
@@ -533,6 +534,99 @@ pub struct Toast {
     pub created_at_ms: i64,
 }
 
+/// "EGO 연결 확인" on the Google screen's Gemini web MCP card (separate from registration).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum EgoCheckState {
+    #[default]
+    NotChecked,
+    Checking,
+    Done(EgoCheckOutcome),
+}
+
+/// The card's running 등록 / 해제.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GeminiRegAction {
+    Register,
+    Unregister,
+}
+
+/// Google screen "Gemini 웹 MCP" card. Selecting the Google pool only reads the registration
+/// (and looks up whether EGO is installed); writing and the EGO check run only from buttons.
+#[derive(Debug, Clone, Default)]
+pub struct GeminiMcpUi {
+    /// `None` until the first read finishes.
+    pub registration: Option<GeminiMcpRegistration>,
+    /// `None` until a read or check said whether EGO is installed.
+    pub ego_installed: Option<bool>,
+    pub ego: EgoCheckState,
+    pub reading: bool,
+    pub action: Option<GeminiRegAction>,
+    /// Id of the latest registration read/write issued; an older result is dropped.
+    pub seq: u64,
+}
+
+impl GeminiMcpUi {
+    /// Starts a read unless one or a write is running; returns its id.
+    pub fn begin_read(&mut self) -> Option<u64> {
+        if self.reading || self.action.is_some() {
+            return None;
+        }
+        self.reading = true;
+        self.seq += 1;
+        Some(self.seq)
+    }
+
+    pub fn apply_status(&mut self, seq: u64, status: GeminiMcpStatusVm) {
+        if seq != self.seq {
+            return;
+        }
+        self.reading = false;
+        self.registration = Some(status.registration);
+        // A finished check knows better than the path lookup until the next check.
+        if !matches!(self.ego, EgoCheckState::Done(_)) {
+            self.ego_installed = Some(status.ego_installed);
+        }
+    }
+
+    /// Starts 등록/해제 unless one runs (a running read is superseded); returns its id.
+    pub fn begin_action(&mut self, action: GeminiRegAction) -> Option<u64> {
+        if self.action.is_some() {
+            return None;
+        }
+        self.reading = false;
+        self.action = Some(action);
+        self.seq += 1;
+        Some(self.seq)
+    }
+
+    /// Applies a write's result: `Ok` = the state read back after the write, `Err` = nothing
+    /// changed (shown as a toast, the last read stays). Returns the action it finished.
+    pub fn apply_action(&mut self, seq: u64, result: &GeminiMcpRegistration) -> Option<GeminiRegAction> {
+        if seq != self.seq {
+            return None;
+        }
+        let action = self.action.take();
+        if result.is_ok() {
+            self.registration = Some(result.clone());
+        }
+        action
+    }
+
+    /// Starts the EGO check unless it runs (only the button calls this).
+    pub fn begin_check(&mut self) -> bool {
+        if self.ego == EgoCheckState::Checking {
+            return false;
+        }
+        self.ego = EgoCheckState::Checking;
+        true
+    }
+
+    pub fn apply_check(&mut self, outcome: EgoCheckOutcome) {
+        self.ego_installed = Some(!matches!(outcome, EgoCheckOutcome::Unavailable(_)));
+        self.ego = EgoCheckState::Done(outcome);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Message {
     // Lifecycle & polling & tray
@@ -645,6 +739,16 @@ pub enum Message {
     /// clears the typed token, and only while that pool is still selected.
     RemoteClientConnectFinished(PoolKind, Result<String, String>),
     DisconnectRemoteClient,
+
+    // Google screen "Gemini 웹 MCP" card
+    /// Read `seq` of the registration + EGO install lookup finished.
+    GeminiMcpStatusLoaded(u64, Box<GeminiMcpStatusVm>),
+    GeminiMcpRegister,
+    GeminiMcpUnregister,
+    GeminiMcpActionFinished(u64, GeminiMcpRegistration),
+    GeminiEgoCheck,
+    GeminiEgoCheckFinished(EgoCheckOutcome),
+    GeminiOpenEgoInstall,
 
     // Install / CLI controls
     ToggleInstallWithService(bool),
@@ -790,6 +894,8 @@ pub struct AppState {
     pub quitting: bool,
     /// TeamProxy's own updater (banner, sidebar card, install-tab card).
     pub self_update: SelfUpdateUi,
+    /// Google screen "Gemini 웹 MCP" card.
+    pub gemini_mcp: GeminiMcpUi,
 }
 
 impl AppState {
@@ -860,6 +966,7 @@ impl AppState {
             cli_auto_install_pending: false,
             quitting: false,
             self_update: SelfUpdateUi::default(),
+            gemini_mcp: GeminiMcpUi::default(),
         }
     }
 
@@ -1271,6 +1378,20 @@ impl AppState {
     }
 
     /// Fast path: only the selected pool (2–45ms).
+    /// Read-only registration read for the Gemini web MCP card while the Google pool is
+    /// selected (never writes, never starts EGO).
+    fn gemini_mcp_read_task(&mut self) -> Task<Message> {
+        if self.selected_pool != PoolKind::Agy {
+            return Task::none();
+        }
+        let Some(seq) = self.gemini_mcp.begin_read() else {
+            return Task::none();
+        };
+        Task::perform(backend::gemini_mcp_status(), move |status| {
+            Message::GeminiMcpStatusLoaded(seq, Box::new(status))
+        })
+    }
+
     fn fast_snapshot_task(&mut self) -> Task<Message> {
         let pool = self.selected_pool;
         let seq = self.next_fetch_seq();
@@ -2014,7 +2135,64 @@ impl AppState {
                         .cloned()
                         .unwrap_or_else(|| backend::build_instant_offline_detail(pool));
                 }
-                self.fast_snapshot_task()
+                let snapshot = self.fast_snapshot_task();
+                Task::batch([snapshot, self.gemini_mcp_read_task()])
+            }
+            Message::GeminiMcpStatusLoaded(seq, status) => {
+                self.gemini_mcp.apply_status(seq, *status);
+                Task::none()
+            }
+            Message::GeminiMcpRegister | Message::GeminiMcpUnregister => {
+                let register = matches!(message, Message::GeminiMcpRegister);
+                let action = if register {
+                    GeminiRegAction::Register
+                } else {
+                    GeminiRegAction::Unregister
+                };
+                let Some(seq) = self.gemini_mcp.begin_action(action) else {
+                    return Task::none();
+                };
+                Task::perform(backend::gemini_mcp_set_registered(register), move |res| {
+                    Message::GeminiMcpActionFinished(seq, res)
+                })
+            }
+            Message::GeminiMcpActionFinished(seq, result) => {
+                let Some(action) = self.gemini_mcp.apply_action(seq, &result) else {
+                    return Task::none();
+                };
+                match result {
+                    Ok(_) => {
+                        let done = match action {
+                            GeminiRegAction::Register => "Gemini 웹 MCP를 Antigravity에 등록했습니다.",
+                            GeminiRegAction::Unregister => "Gemini 웹 MCP 등록을 해제했습니다.",
+                        };
+                        self.push_toast(done, false);
+                        Task::none()
+                    }
+                    Err(e) => {
+                        self.push_toast(e, true);
+                        // Show what the file holds now (read only).
+                        self.gemini_mcp_read_task()
+                    }
+                }
+            }
+            Message::GeminiEgoCheck => {
+                if !self.gemini_mcp.begin_check() {
+                    return Task::none();
+                }
+                Task::perform(backend::gemini_ego_check(), Message::GeminiEgoCheckFinished)
+            }
+            Message::GeminiEgoCheckFinished(outcome) => {
+                self.gemini_mcp.apply_check(outcome);
+                Task::none()
+            }
+            Message::GeminiOpenEgoInstall => {
+                if let Err(e) = open_browser(teamproxy_core::gemini_mcp::EGO_INSTALL_URL) {
+                    self.push_toast(format!("브라우저 열기 실패: {e}"), true);
+                } else {
+                    self.push_toast("브라우저에서 EGO 설치 페이지를 열었습니다.", false);
+                }
+                Task::none()
             }
             Message::SelectNav(tab) => {
                 self.nav_tab = tab;
@@ -5243,6 +5421,112 @@ mod tests {
             assert_eq!(seen, vec![Seen::Draft("신디홀릭".to_string()), Seen::SelectPool]);
             assert!(h.st.rename_edit.is_none());
             assert!(h.st.busy_action.is_none(), "a pool switch never saves the rename");
+        }
+    }
+
+    // ── Google screen "Gemini 웹 MCP" card ───────────────────────────────────
+
+    use crate::backend::{EgoCheckOutcome, GeminiMcpStatusVm};
+    use teamproxy_core::gemini_mcp::registration::Registration;
+
+    fn gemini_status(reg: Registration) -> Box<GeminiMcpStatusVm> {
+        Box::new(GeminiMcpStatusVm { registration: Ok(Some(reg)), ego_installed: true })
+    }
+
+    #[test]
+    fn selecting_google_only_reads_the_registration_and_never_writes_or_checks() {
+        let mut st = AppState::initial();
+        let _ = st.update(Message::SelectPool(PoolKind::Codex));
+        assert!(!st.gemini_mcp.reading && st.gemini_mcp.seq == 0, "other pools read nothing");
+
+        let _ = st.update(Message::SelectPool(PoolKind::Agy));
+        assert!(st.gemini_mcp.reading);
+        assert_eq!(st.gemini_mcp.seq, 1);
+        assert_eq!(st.gemini_mcp.action, None, "no 등록/해제 without a button");
+        assert_eq!(st.gemini_mcp.ego, EgoCheckState::NotChecked, "no EGO check without a button");
+        // A second click while the read runs does not stack another read.
+        let _ = st.update(Message::SelectPool(PoolKind::Agy));
+        assert_eq!(st.gemini_mcp.seq, 1);
+
+        let _ = st.update(Message::GeminiMcpStatusLoaded(1, gemini_status(Registration::Missing)));
+        assert!(!st.gemini_mcp.reading);
+        assert_eq!(st.gemini_mcp.registration, Some(Ok(Some(Registration::Missing))));
+        assert_eq!(st.gemini_mcp.ego_installed, Some(true));
+        assert_eq!(st.gemini_mcp.ego, EgoCheckState::NotChecked);
+    }
+
+    #[test]
+    fn register_runs_only_from_its_button_and_a_stale_read_never_overwrites_it() {
+        let mut st = AppState::initial();
+        let _ = st.update(Message::SelectPool(PoolKind::Agy));
+        let read_seq = st.gemini_mcp.seq;
+
+        let _ = st.update(Message::GeminiMcpRegister);
+        assert_eq!(st.gemini_mcp.action, Some(GeminiRegAction::Register));
+        assert!(!st.gemini_mcp.reading, "the write supersedes the running read");
+        let write_seq = st.gemini_mcp.seq;
+        // Pressing again while it runs does nothing.
+        let _ = st.update(Message::GeminiMcpUnregister);
+        assert_eq!((st.gemini_mcp.seq, st.gemini_mcp.action), (write_seq, Some(GeminiRegAction::Register)));
+
+        // The older read lands late: dropped.
+        let _ = st.update(Message::GeminiMcpStatusLoaded(read_seq, gemini_status(Registration::Missing)));
+        assert_eq!(st.gemini_mcp.registration, None);
+
+        let done = Registration::Registered { current: true, disabled: false };
+        let _ = st.update(Message::GeminiMcpActionFinished(write_seq, Ok(Some(done.clone()))));
+        assert_eq!(st.gemini_mcp.action, None);
+        assert_eq!(st.gemini_mcp.registration, Some(Ok(Some(done))));
+        let toast = st.toast.as_ref().unwrap();
+        assert!(!toast.is_error && toast.message.contains("등록했습니다"));
+    }
+
+    #[test]
+    fn a_failed_write_keeps_the_last_state_shows_the_reason_and_rereads() {
+        let mut st = AppState::initial();
+        let _ = st.update(Message::SelectPool(PoolKind::Agy));
+        let conflict = Registration::Conflict { reason: "다른 항목".to_string() };
+        let _ = st.update(Message::GeminiMcpStatusLoaded(1, gemini_status(conflict.clone())));
+
+        let _ = st.update(Message::GeminiMcpUnregister);
+        let seq = st.gemini_mcp.seq;
+        let _ = st.update(Message::GeminiMcpActionFinished(seq, Err("바꾸거나 지우지 않았습니다".to_string())));
+        assert_eq!(st.gemini_mcp.registration, Some(Ok(Some(conflict))));
+        let toast = st.toast.as_ref().unwrap();
+        assert!(toast.is_error && toast.message.contains("지우지 않았습니다"));
+        assert!(st.gemini_mcp.reading && st.gemini_mcp.seq == seq + 1, "read-only refresh after a failure");
+    }
+
+    #[test]
+    fn ego_check_runs_only_from_its_button_once_at_a_time() {
+        let mut st = AppState::initial();
+        let _ = st.update(Message::SelectPool(PoolKind::Agy));
+        assert_eq!(st.gemini_mcp.ego, EgoCheckState::NotChecked);
+        let _ = st.update(Message::GeminiEgoCheck);
+        assert_eq!(st.gemini_mcp.ego, EgoCheckState::Checking);
+        assert!(!st.gemini_mcp.begin_check(), "a second press while checking is ignored");
+
+        let _ = st.update(Message::GeminiEgoCheckFinished(EgoCheckOutcome::Unavailable("없음".into())));
+        assert_eq!(st.gemini_mcp.ego_installed, Some(false));
+        let _ = st.update(Message::GeminiEgoCheck);
+        let _ = st.update(Message::GeminiEgoCheckFinished(EgoCheckOutcome::Ready { models: 4 }));
+        assert_eq!(st.gemini_mcp.ego, EgoCheckState::Done(EgoCheckOutcome::Ready { models: 4 }));
+        assert_eq!(st.gemini_mcp.ego_installed, Some(true));
+        // The login result never touches the registration state.
+        assert_eq!(st.gemini_mcp.registration, None);
+        assert_eq!(st.gemini_mcp.action, None);
+    }
+
+    #[test]
+    fn every_pool_dashboard_renders_in_both_themes() {
+        for pool in PoolKind::ALL {
+            let mut st = AppState::initial();
+            st.apply_snapshot(1, sample_snapshot(pool));
+            st.selected_pool = pool;
+            for mode in [AppThemeMode::Dark, AppThemeMode::Light] {
+                st.theme_mode = mode;
+                let _ = crate::views::view(&st);
+            }
         }
     }
 }

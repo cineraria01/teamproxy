@@ -747,6 +747,15 @@ pub fn default_cursor_bin_candidates() -> Vec<PathBuf> {
     vec![bin.join("cursor-agent"), bin.join("agent")]
 }
 
+/// `ego-browser` install locations outside a shell `PATH` (a desktop launcher's `PATH` may lack
+/// the user bin dir).
+pub fn default_ego_browser_candidates() -> Vec<PathBuf> {
+    vec![
+        home_dir().join(".local").join("bin").join("ego-browser"),
+        PathBuf::from("/usr/local/bin/ego-browser"),
+    ]
+}
+
 pub fn current_os_installer_kind() -> crate::InstallerKind {
     crate::InstallerKind::PosixShell
 }

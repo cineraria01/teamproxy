@@ -536,6 +536,7 @@ pub fn package_macos(sign: bool, notarize: bool, target: Option<&str>, sign_key:
         assets_dir(&root).join("AppIcon.icns"),
         res_dir.join("AppIcon.icns"),
     )?;
+    fs::write(res_dir.join(NOTICES_NAME), THIRD_PARTY_NOTICES)?;
 
     let info_plist = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -839,6 +840,8 @@ pub fn package_windows(target: Option<&str>, sign_key: Option<&str>) -> Result<(
         }
         zip.start_file("README.txt", opts)?;
         zip.write_all(readme_release_txt().as_bytes())?;
+        zip.start_file(NOTICES_NAME, opts)?;
+        zip.write_all(THIRD_PARTY_NOTICES.replace('\n', "\r\n").as_bytes())?;
         Ok(zip.finish()?)
     })?;
 
@@ -901,6 +904,10 @@ fn plan_linux_package(
     })
 }
 
+/// Third-party notices shipped in every package (macOS `Resources`, Windows ZIP, Linux tar.gz).
+const NOTICES_NAME: &str = "THIRD_PARTY_NOTICES.txt";
+const THIRD_PARTY_NOTICES: &str = include_str!("../../../THIRD_PARTY_NOTICES.txt");
+
 fn append_text(tar_builder: &mut tar::Builder<GzEncoder<File>>, name: &str, text: &str) -> Result<()> {
     let mut header = tar::Header::new_gnu();
     header.set_size(text.len() as u64);
@@ -946,6 +953,7 @@ pub fn package_linux(
             readme_cli_txt()
         };
         append_text(&mut tar_builder, "README.txt", &readme)?;
+        append_text(&mut tar_builder, NOTICES_NAME, THIRD_PARTY_NOTICES)?;
 
         Ok(tar_builder.into_inner()?.finish()?)
     })?;

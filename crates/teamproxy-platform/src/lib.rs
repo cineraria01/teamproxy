@@ -1206,6 +1206,39 @@ pub fn default_cursor_bin_candidates() -> Vec<PathBuf> {
     imp::default_cursor_bin_candidates()
 }
 
+/// Environment override for the `ego-browser` executable (an absolute path; tests and unusual
+/// installs). When set, it alone decides.
+pub const EGO_BROWSER_ENV: &str = "TEAMPROXY_EGO_BROWSER";
+
+/// The installed EGO browser CLI (`ego-browser`): [`EGO_BROWSER_ENV`] when set, else `PATH`,
+/// else the per-OS install locations — so an app started without a shell `PATH` (macOS Finder)
+/// still finds it.
+pub fn find_ego_browser() -> Option<PathBuf> {
+    find_ego_browser_from(
+        std::env::var_os(EGO_BROWSER_ENV),
+        std::env::var_os("PATH"),
+        &imp::default_ego_browser_candidates(),
+    )
+}
+
+/// [`find_ego_browser`] over explicit inputs.
+pub fn find_ego_browser_from(
+    override_path: Option<std::ffi::OsString>,
+    path_var: Option<std::ffi::OsString>,
+    candidates: &[PathBuf],
+) -> Option<PathBuf> {
+    let runnable = |p: &Path| {
+        p.is_absolute() && p.to_str().is_some_and(|s| imp::resolve_binary_in_path_var(s, std::ffi::OsStr::new("")).is_some())
+    };
+    if let Some(raw) = override_path.filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(raw);
+        return runnable(&p).then_some(p);
+    }
+    path_var
+        .and_then(|pv| imp::resolve_binary_in_path_var("ego-browser", &pv))
+        .or_else(|| candidates.iter().find(|c| runnable(c)).cloned())
+}
+
 /// [`resolve_binary_in_path`] against an explicit `PATH` value instead of the process one (same
 /// per-OS rules: execute bit on Unix, runnable extensions first on Windows).
 pub fn resolve_binary_in_path_var(name: &str, path_var: &std::ffi::OsStr) -> Option<PathBuf> {
@@ -2813,6 +2846,37 @@ pub(crate) fn macos_only_error() -> SelfUpdateError {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn ego_browser_is_found_by_override_then_path_then_install_locations() {
+        let base = unique_test_dir("ego-browser");
+        let on_path = base.join("path");
+        let installed = base.join("installed");
+        std::fs::create_dir_all(&on_path).unwrap();
+        std::fs::create_dir_all(&installed).unwrap();
+        let name = format!("ego-browser{}", std::env::consts::EXE_SUFFIX);
+        // A real runnable file (this test binary) under the CLI's name.
+        let exe = std::env::current_exe().unwrap();
+        std::fs::copy(&exe, on_path.join(&name)).unwrap();
+        std::fs::copy(&exe, installed.join(&name)).unwrap();
+        let missing = base.join("missing").join(&name);
+        let path_var = Some(std::env::join_paths([&on_path]).unwrap());
+        let empty_path = Some(std::env::join_paths([base.join("empty")]).unwrap());
+        let candidates = [missing.clone(), installed.join(&name)];
+
+        // The override alone decides: absolute and runnable, else nothing.
+        assert_eq!(find_ego_browser_from(Some(exe.clone().into()), None, &[]), Some(exe.clone()));
+        assert_eq!(find_ego_browser_from(Some(missing.clone().into()), path_var.clone(), &candidates), None);
+        assert_eq!(find_ego_browser_from(Some(name.clone().into()), path_var.clone(), &candidates), None);
+        // Then PATH, then the install locations (an app without a shell PATH).
+        let found = find_ego_browser_from(None, path_var, &candidates).unwrap();
+        assert_eq!(found.parent(), Some(on_path.as_path()));
+        assert_eq!(find_ego_browser_from(None, empty_path.clone(), &candidates), Some(installed.join(&name)));
+        assert_eq!(find_ego_browser_from(None, None, &candidates), Some(installed.join(&name)));
+        assert_eq!(find_ego_browser_from(None, empty_path, &[missing]), None);
+        assert!(imp::default_ego_browser_candidates().iter().all(|c| c.is_absolute()));
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn unique_private_dirs_are_fresh_private_and_never_reused() {

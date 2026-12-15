@@ -1,0 +1,891 @@
+//! EGO browser transport: the fixed Gemini web requests run as same-origin `page.fetch` inside
+//! the user's own signed-in EGO browser, in an Agent-owned TaskSpace. TeamProxy never sees,
+//! reads or stores a cookie; only the status and body come back, kept in memory for the request
+//! (never logged, written or printed).
+//!
+//! - The installed `ego-browser` is run directly (`<bin> nodejs`, no shell, `kill_on_drop`) with
+//!   the fixed script of [`script::EGO_SCRIPT`] on stdin; the request is base64 JSON in one fixed
+//!   slot, so request data never becomes code.
+//! - Only the fixed requests pass ([`check_request`]): the agent page, the model-list
+//!   batchexecute, the XSRF token and the turn subscription under the page's RPC prefix, with
+//!   the application headers of [`ALLOWED_REQUEST_HEADERS`] only.
+//! - One `ego-browser` run at a time per process, each bounded; dropping the call kills exactly
+//!   that child.
+//! - The result line is read from stdout or stderr (macOS `ego-browser` 2.2.1 prints
+//!   `console.log` to stderr); both streams are drained at once and capped.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use super::ego_script as script;
+use super::error::GeminiError;
+use super::protocol::{parse_page_context, PageError, AGENT_PATH, RPC_PREFIX};
+
+pub use script::SPACE_NAME;
+
+/// Bound on opening/navigating the managed Gemini page inside one run.
+const NAV_TIMEOUT: Duration = Duration::from_secs(30);
+/// Bound on a request that names none (the agent turn).
+pub const TURN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// Room for starting `ego-browser` and attaching to the browser, on top of the page bounds.
+const START_SLACK: Duration = Duration::from_secs(20);
+/// Largest output accepted on each of stdout and stderr (the result line carries a page or an
+/// answer, JSON-escaped).
+const MAX_OUTPUT: u64 = 48 * 1024 * 1024;
+const MAX_HEADER_VALUE: usize = 8 * 1024;
+
+/// One `ego-browser` run at a time in this process (the browser serves one script at a time).
+static EGO_RUN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+const LOGIN_NEEDED: &str =
+    "EGO 브라우저에서 Gemini 로그인이 필요합니다. EGO에서 Gemini에 로그인한 뒤 TeamProxy 앱의 「EGO 연결 확인」을 누르세요.";
+const LOGIN_HANDED: &str =
+    "EGO 브라우저에서 Gemini 로그인이 필요합니다. 「TeamProxy Gemini」 작업 공간을 사용자에게 넘겼습니다 — EGO 창에서 Gemini에 직접 로그인한 뒤 다시 확인하세요.";
+const FETCH_BLOCKED: &str =
+    "Gemini 요청이 막혔습니다(로그인 페이지나 다른 페이지로 이동했거나 연결이 끊겼을 수 있습니다). TeamProxy 앱의 「EGO 연결 확인」으로 로그인 상태를 확인하세요.";
+const USER_HOLDS_SPACE: &str =
+    "EGO의 「TeamProxy Gemini」 작업 공간 제어권이 사용자에게 있습니다. 자동으로 가져오지 않았습니다 — TeamProxy 앱에서 「EGO 연결 확인」을 누르면 이어서 씁니다.";
+const SPACE_IN_USE: &str =
+    "EGO에 사용자가 만든 「TeamProxy Gemini」 작업 공간이 있어 건드리지 않았습니다. 그 공간을 닫거나 이름을 바꾸세요.";
+const NO_RESULT: &str = "EGO 브라우저에서 결과를 받지 못했습니다. EGO 앱이 실행 중인지 확인하세요.";
+const NOT_ALLOWED: &str = "EGO 연결이 허용하지 않는 요청입니다.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebMethod {
+    Get,
+    Post,
+}
+
+impl WebMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Get => "GET",
+            Self::Post => "POST",
+        }
+    }
+}
+
+/// Application headers a request may carry (everything else is the browser's).
+pub const ALLOWED_REQUEST_HEADERS: &[&str] = &[
+    "accept",
+    "content-type",
+    "x-same-domain",
+    "x-framework-xsrf-token",
+    "x-goog-ext-525001261-bin",
+];
+
+/// One fixed Gemini web request (origin-relative, on the agent page).
+#[derive(Clone)]
+pub struct WebRequest {
+    pub method: WebMethod,
+    /// Path (and query) on the Gemini web origin, e.g. `/agent`.
+    pub path: String,
+    /// Application headers only (names from [`ALLOWED_REQUEST_HEADERS`]).
+    pub headers: Vec<(&'static str, String)>,
+    pub body: Option<String>,
+    /// Bound on this request (control requests); `None` for the turn ([`TURN_TIMEOUT`]).
+    pub timeout: Option<Duration>,
+}
+
+impl std::fmt::Debug for WebRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Header values (XSRF token) and bodies (prompts, tokens) are never printed.
+        f.debug_struct("WebRequest")
+            .field("method", &self.method)
+            .field("path", &self.path.split('?').next().unwrap_or(""))
+            .finish_non_exhaustive()
+    }
+}
+
+/// Status and whole body of one `page.fetch`.
+pub struct WebResponse {
+    pub status: u16,
+    pub body: String,
+}
+
+/// Runs the fixed requests through the installed `ego-browser`.
+#[derive(Debug, Clone)]
+pub struct EgoTransport {
+    bin: PathBuf,
+    /// The user pressed 「EGO 연결 확인」: a space whose control is with the user may be taken
+    /// back, and a signed-out Gemini is handed to the user to sign in.
+    interactive: bool,
+    /// How long a call waits for another run to finish (`None` = until it does).
+    busy_wait: Option<Duration>,
+    nav_timeout: Duration,
+    start_slack: Duration,
+    /// Per-stream output cap ([`MAX_OUTPUT`]).
+    max_output: u64,
+    /// Extra environment for the child (tests drive the fake `ego-browser` with it).
+    extra_env: Vec<(String, String)>,
+}
+
+/// The request as the script reads it (base64 JSON).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EgoInput<'a> {
+    op: &'static str,
+    interactive: bool,
+    page_path: &'a str,
+    method: &'a str,
+    path: &'a str,
+    headers: BTreeMap<&'a str, &'a str>,
+    body: Option<&'a str>,
+    timeout_ms: u64,
+    nav_timeout_ms: u64,
+}
+
+/// The script's one result line.
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum EgoResult {
+    Ok { status: u16, body: String },
+    Released,
+    NeedsLogin,
+    FetchFailed,
+    HandedOff,
+    SpaceInUse,
+    Timeout,
+    Rejected,
+    Error {
+        #[serde(default)]
+        code: String,
+    },
+}
+
+impl EgoTransport {
+    /// The transport for this machine (the installed `ego-browser`, no network to find it).
+    pub fn discover() -> Result<Self, GeminiError> {
+        teamproxy_platform::find_ego_browser()
+            .map(Self::with_binary)
+            .ok_or(GeminiError::EgoUnavailable)
+    }
+
+    /// A transport over an explicit `ego-browser` executable.
+    pub fn with_binary(bin: PathBuf) -> Self {
+        Self {
+            bin,
+            interactive: false,
+            busy_wait: None,
+            nav_timeout: NAV_TIMEOUT,
+            start_slack: START_SLACK,
+            max_output: MAX_OUTPUT,
+            extra_env: Vec::new(),
+        }
+    }
+
+    /// Marks calls made because the user pressed the connect-check button.
+    pub fn interactive(mut self, yes: bool) -> Self {
+        self.interactive = yes;
+        self
+    }
+
+    /// Fail with [`GeminiError::Busy`] instead of waiting longer than `wait` for another run.
+    pub fn busy_wait(mut self, wait: Option<Duration>) -> Self {
+        self.busy_wait = wait;
+        self
+    }
+
+    pub async fn send(&self, req: &WebRequest) -> Result<WebResponse, GeminiError> {
+        check_request(req)?;
+        let timeout = req.timeout.unwrap_or(TURN_TIMEOUT);
+        let headers = req.headers.iter().map(|(n, v)| (*n, v.as_str())).collect();
+        let input = EgoInput {
+            op: "fetch",
+            interactive: self.interactive,
+            page_path: AGENT_PATH,
+            method: req.method.as_str(),
+            path: &req.path,
+            headers,
+            body: req.body.as_deref(),
+            timeout_ms: millis(timeout),
+            nav_timeout_ms: millis(self.nav_timeout),
+        };
+        match self.run(&input, self.nav_timeout + timeout + self.start_slack).await? {
+            // The user pressed the button and the page shows Gemini signed out: the user signs
+            // in themselves in the EGO window.
+            EgoResult::Ok { status, body } if self.interactive && req.path == AGENT_PATH && signed_out(status, &body) => {
+                self.hand_off().await?;
+                Err(GeminiError::NeedsUser(LOGIN_HANDED.into()))
+            }
+            EgoResult::Ok { status, body } => Ok(WebResponse { status, body }),
+            other => Err(self.judge(other)),
+        }
+    }
+
+    /// Give the space to the user (they sign in in the EGO window themselves).
+    async fn hand_off(&self) -> Result<(), GeminiError> {
+        let input = EgoInput {
+            op: "handOff",
+            interactive: self.interactive,
+            page_path: AGENT_PATH,
+            method: "",
+            path: "",
+            headers: BTreeMap::new(),
+            body: None,
+            timeout_ms: 0,
+            nav_timeout_ms: millis(self.nav_timeout),
+        };
+        match self.run(&input, self.nav_timeout + self.start_slack).await? {
+            EgoResult::Released => Ok(()),
+            other => Err(self.judge(other)),
+        }
+    }
+
+    fn judge(&self, result: EgoResult) -> GeminiError {
+        let needs = |m: &str| GeminiError::NeedsUser(m.to_string());
+        match result {
+            EgoResult::NeedsLogin if self.interactive => needs(LOGIN_HANDED),
+            EgoResult::NeedsLogin => needs(LOGIN_NEEDED),
+            EgoResult::FetchFailed if self.interactive => needs(LOGIN_HANDED),
+            EgoResult::FetchFailed => needs(FETCH_BLOCKED),
+            EgoResult::HandedOff => needs(USER_HOLDS_SPACE),
+            EgoResult::SpaceInUse => needs(SPACE_IN_USE),
+            EgoResult::Timeout => GeminiError::TimedOut,
+            EgoResult::Rejected => GeminiError::InvalidRequest(NOT_ALLOWED.into()),
+            EgoResult::Error { code } => {
+                let code = if is_ego_code(&code) { code } else { "알 수 없음".to_string() };
+                GeminiError::NeedsUser(format!("EGO 브라우저 작업이 실패했습니다({code})."))
+            }
+            EgoResult::Ok { .. } | EgoResult::Released => needs(NO_RESULT),
+        }
+    }
+
+    /// One bounded `ego-browser nodejs` run of the fixed script; the result line only.
+    async fn run(&self, input: &EgoInput<'_>, limit: Duration) -> Result<EgoResult, GeminiError> {
+        let script = build_script(input)?;
+        let _one_at_a_time = match self.busy_wait {
+            None => EGO_RUN.lock().await,
+            Some(wait) => tokio::time::timeout(wait, EGO_RUN.lock())
+                .await
+                .map_err(|_| GeminiError::Busy)?,
+        };
+        let mut cmd = tokio::process::Command::new(&self.bin);
+        cmd.arg("nodejs")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        for (k, v) in &self.extra_env {
+            cmd.env(k, v);
+        }
+        teamproxy_platform::configure_hidden_tokio_command(&mut cmd);
+        let mut child = cmd.spawn().map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => GeminiError::EgoUnavailable,
+            _ => GeminiError::NeedsUser(NO_RESULT.into()),
+        })?;
+        let stdin = child.stdin.take();
+        let write = async {
+            if let Some(mut stdin) = stdin {
+                let _ = stdin.write_all(script.as_bytes()).await;
+                let _ = stdin.shutdown().await;
+            }
+            Ok::<(), GeminiError>(())
+        };
+        // Both streams are drained at once, each capped; an overflow on either ends the run.
+        let io = async {
+            tokio::try_join!(
+                write,
+                read_capped(child.stdout.take(), self.max_output),
+                read_capped(child.stderr.take(), self.max_output),
+            )
+        };
+        let (out, err) = match tokio::time::timeout(limit, io).await {
+            Ok(Ok(((), out, err))) => (out, err),
+            Ok(Err(e)) => {
+                let _ = child.start_kill();
+                return Err(e);
+            }
+            Err(_) => {
+                let _ = child.start_kill();
+                return Err(GeminiError::TimedOut);
+            }
+        };
+        // The output is complete; reap the child within the same bound (dropping kills it).
+        let _ = tokio::time::timeout(self.start_slack, child.wait()).await;
+        // Only the result line is used; everything else on either stream is dropped unread.
+        parse_result(&out)
+            .or_else(|| parse_result(&err))
+            .ok_or_else(|| GeminiError::NeedsUser(NO_RESULT.into()))
+    }
+}
+
+/// Reads one output stream of the run to its end, up to `cap` bytes (more is an explicit error).
+async fn read_capped<R: tokio::io::AsyncRead + Unpin>(stream: Option<R>, cap: u64) -> Result<Vec<u8>, GeminiError> {
+    let mut out = Vec::new();
+    if let Some(stream) = stream {
+        let _ = stream.take(cap.saturating_add(1)).read_to_end(&mut out).await;
+    }
+    if out.len() as u64 > cap {
+        return Err(GeminiError::UnknownFormat("EGO 응답 크기"));
+    }
+    Ok(out)
+}
+
+/// The Gemini page answered without a signed-in context.
+fn signed_out(status: u16, page: &str) -> bool {
+    status == 401 || (status == 200 && parse_page_context(page) == Err(PageError::NotSignedIn))
+}
+
+fn millis(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// `EGO_` + upper-case code word, as the script extracts it (nothing else is shown).
+fn is_ego_code(code: &str) -> bool {
+    code.strip_prefix("EGO_")
+        .is_some_and(|rest| !rest.is_empty() && rest.len() <= 64 && rest.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'))
+}
+
+/// The fixed script with the request in its one slot (base64 JSON).
+fn build_script(input: &EgoInput<'_>) -> Result<String, GeminiError> {
+    let json = serde_json::to_vec(input).map_err(|_| GeminiError::InvalidRequest(NOT_ALLOWED.into()))?;
+    Ok(script::EGO_SCRIPT.replacen(script::INPUT_SLOT, &STANDARD.encode(json), 1))
+}
+
+/// The first result line of the run.
+fn parse_result(out: &[u8]) -> Option<EgoResult> {
+    let text = String::from_utf8_lossy(out);
+    let line = text.lines().find_map(|l| l.strip_prefix(script::RESULT_MARK))?;
+    serde_json::from_str(line).ok()
+}
+
+/// Valid RPC path prefix: `[/<segments>]/_/BardChatUi` (what the page parser produces).
+fn valid_rpc_prefix(rpc: &str) -> bool {
+    rpc.starts_with('/')
+        && rpc.ends_with(RPC_PREFIX)
+        && !rpc.contains("//")
+        && rpc
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-'))
+}
+
+/// Form-urlencoded query only (no `?`, `#`, `/`, spaces or quotes).
+fn valid_query(q: &str) -> bool {
+    !q.is_empty()
+        && q
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'%' | b'&' | b'=' | b'.' | b'-' | b'_' | b'*' | b'+'))
+}
+
+/// Only the fixed Gemini requests travel over EGO.
+fn check_request(req: &WebRequest) -> Result<(), GeminiError> {
+    let reject = || GeminiError::InvalidRequest(NOT_ALLOWED.into());
+    let (path, query) = match req.path.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (req.path.as_str(), None),
+    };
+    const ENDPOINTS: &[(&str, WebMethod, bool)] = &[
+        ("/data/batchexecute", WebMethod::Post, true),
+        ("/graphql/xsrfToken", WebMethod::Get, false),
+        ("/graphql/schemas/GEMINI_WEB_GRAPHQL/executeSubscription", WebMethod::Post, false),
+    ];
+    let allowed = if path == AGENT_PATH {
+        req.method == WebMethod::Get && query.is_none()
+    } else {
+        ENDPOINTS.iter().any(|(suffix, method, with_query)| {
+            path.strip_suffix(suffix).is_some_and(valid_rpc_prefix)
+                && req.method == *method
+                && match query {
+                    Some(q) => *with_query && valid_query(q),
+                    None => !*with_query,
+                }
+        })
+    };
+    if !allowed || (req.method == WebMethod::Get && req.body.is_some()) {
+        return Err(reject());
+    }
+    let headers_ok = req.headers.iter().all(|(name, value)| {
+        ALLOWED_REQUEST_HEADERS.contains(name) && value.len() <= MAX_HEADER_VALUE && !value.chars().any(char::is_control)
+    });
+    let mut names: Vec<&str> = req.headers.iter().map(|(n, _)| *n).collect();
+    names.sort_unstable();
+    names.dedup();
+    if !headers_ok || names.len() != req.headers.len() {
+        return Err(reject());
+    }
+    Ok(())
+}
+
+/// The fake `ego-browser` the tests of this crate run: this test binary, re-run as
+/// `<test binary> nodejs` (libtest reads `nodejs` as a name filter, which selects only
+/// [`tests::fake_ego_browser_nodejs_entry`]); the scenario comes from the environment.
+#[cfg(test)]
+pub(crate) mod fake {
+    use super::*;
+    use serde_json::{json, Value};
+    use std::io::{Read as _, Write as _};
+
+    /// Scenario the fake plays.
+    pub(crate) const FAKE_ENV: &str = "TEAMPROXY_EGO_FAKE";
+    /// File the fake appends one JSON line per run to (`intact` + the decoded input).
+    const RECORD_ENV: &str = "TEAMPROXY_EGO_FAKE_RECORD";
+    /// File the fake writes its pid to (hang scenario).
+    const PID_ENV: &str = "TEAMPROXY_EGO_FAKE_PID";
+    /// Where the fake prints: `stdout` (default), `stderr` (macOS ego-browser 2.2.1), or `noisy`
+    /// (large noise on both streams, then the result on stderr).
+    const STREAM_ENV: &str = "TEAMPROXY_EGO_FAKE_STREAM";
+    pub(crate) const NOISE: &str = "ego-browser debug SECRET-NOISE cookie=abc prompt-echo";
+    pub(crate) const NOISE_BYTES: usize = 1024 * 1024;
+
+    pub(crate) const SIGNED_IN: &str = r#"<html lang="ko"><script>window.WIZ_global_data = {"cfb2h":"boq_test_1","FdrFJe":"-123","SNlM0e":"AT:tok"};</script>"#;
+    const AGENT_OFF: &str = r#"<script>window.WIZ_global_data = {"cfb2h":"b","SNlM0e":"a","TSDtV":"{\"flags\":{\"45829880\":false}}"};</script>"#;
+
+    pub(crate) fn models_body() -> String {
+        let mut data = vec![Value::Null; 15];
+        let mut fast = vec![json!("m-fast"), json!("Fast"), json!("Quick")];
+        fast.resize(17, Value::Null);
+        fast.push(json!(1));
+        data.push(json!([fast, ["m-pro", "Pro", "Best"]]));
+        let inner = Value::Array(data).to_string();
+        let line = json!([["wrb.fr", super::super::protocol::MODELS_RPC_ID, inner, null, null, null, "generic"]]).to_string();
+        format!(")]}}'\n\n{}\n{line}\n", line.len())
+    }
+
+    fn turn_frame(phase: &str, text: &str) -> String {
+        json!({"data":{"generate":{"phase":phase,"turn":{"response":{"modelResponses":[{"markdownResponse":text}]}}}}})
+            .to_string()
+    }
+
+    /// Splits a received script around the slot: `Some(input)` when it is the fixed script with
+    /// only base64 in the slot.
+    pub(crate) fn received_input(received: &str) -> Option<Value> {
+        let (pre, post) = script::EGO_SCRIPT.split_once(script::INPUT_SLOT)?;
+        let middle = received.strip_prefix(pre)?.strip_suffix(post)?;
+        if !middle.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')) {
+            return None;
+        }
+        serde_json::from_slice(&STANDARD.decode(middle).ok()?).ok()
+    }
+
+    fn fake_answer(scenario: &str, input: &Value) -> Option<Value> {
+        let path = input["path"].as_str().unwrap_or("");
+        let ok = |body: String| json!({"kind": "ok", "status": 200, "body": body});
+        let web = matches!(scenario, "web" | "signedOut" | "agentOff" | "action" | "turnError" | "expired");
+        Some(match scenario {
+            _ if web && input["op"] == "handOff" => json!({"kind": "released"}),
+            _ if web && path == AGENT_PATH => ok(match scenario {
+                "signedOut" => "<html>Sign in</html>".to_string(),
+                "agentOff" => AGENT_OFF.to_string(),
+                _ => SIGNED_IN.to_string(),
+            }),
+            _ if web && path.contains("/data/batchexecute?") => ok(models_body()),
+            _ if web && path.ends_with("/graphql/xsrfToken") => ok("xsrf-tok".to_string()),
+            _ if web && path.ends_with("/executeSubscription") => {
+                // The answer echoes what the request asked for (so tests can check it).
+                let req: Value = serde_json::from_str(input["body"].as_str().unwrap_or("{}")).unwrap_or(Value::Null);
+                let r = &req["variables"]["input"]["request"];
+                let echo = format!(
+                    "답: {} / 모델 {} / 생각 {}",
+                    r["query"]["text"].as_str().unwrap_or(""),
+                    r["requestedModeId"].as_str().unwrap_or("-"),
+                    r["requestedThinkingLevel"].as_str().unwrap_or("-")
+                );
+                ok(match scenario {
+                    "action" => format!("[{},{}]", turn_frame("STREAMING", "중간"), turn_frame("REQUIRES_CLIENT_ACTION", "승인해 주세요")),
+                    "turnError" => format!("[{}]", json!({"errors":[{"code":7,"message":"SECRET upstream text"}]})),
+                    "expired" => format!("[{}]", json!({"errors":[{"code":1061}]})),
+                    _ => format!(")]}}'\n[{},{}]", turn_frame("STREAMING", "답:"), turn_frame("COMPLETED", &echo)),
+                })
+            }
+            "echo" => json!({"kind": "ok", "status": 201, "body": input.to_string()}),
+            "redirect" => json!({"kind": "fetchFailed"}),
+            "login" => json!({"kind": "needsLogin"}),
+            "handedOff" => json!({"kind": "handedOff"}),
+            "spaceInUse" => json!({"kind": "spaceInUse"}),
+            "timeout" => json!({"kind": "timeout"}),
+            "error" => json!({"kind": "error", "code": "EGO_PAGE_UNRESPONSIVE"}),
+            "leaky" => json!({"kind": "error", "code": "cookie=SECRET; prompt text"}),
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn run_fake(scenario: &str) -> i32 {
+        let mut received = String::new();
+        let _ = std::io::stdin().read_to_string(&mut received);
+        let input = received_input(&received);
+        if let Some(record) = std::env::var_os(RECORD_ENV) {
+            let line = json!({"intact": input.is_some(), "input": input.clone().unwrap_or(Value::Null)});
+            let mut f = std::fs::OpenOptions::new().create(true).append(true).open(record).unwrap();
+            writeln!(f, "{line}").unwrap();
+        }
+        if scenario == "hang" {
+            std::fs::write(std::env::var_os(PID_ENV).unwrap(), std::process::id().to_string()).unwrap();
+            loop {
+                std::thread::park();
+            }
+        }
+        let answer = input.as_ref().and_then(|i| fake_answer(scenario, i));
+        let stream = std::env::var(STREAM_ENV).unwrap_or_default();
+        let mut stdout = std::io::stdout();
+        let mut stderr = std::io::stderr();
+        if stream == "noisy" {
+            // Large noise on both streams (more than a pipe buffer each) before the result: a
+            // reader that drains one stream after the other would stall here.
+            let noise = format!("{NOISE}\n").repeat(NOISE_BYTES / (NOISE.len() + 1));
+            stderr.write_all(noise.as_bytes()).unwrap();
+            stdout.write_all(noise.as_bytes()).unwrap();
+        }
+        let out: &mut dyn std::io::Write = if stream == "stdout" || stream.is_empty() { &mut stdout } else { &mut stderr };
+        match answer {
+            // The harness may have printed `test … ` without a newline: start a fresh line.
+            Some(ref a) => writeln!(out, "\nego-browser log line\n{}{a}", script::RESULT_MARK).unwrap(),
+            None => writeln!(out, "\nno result here").unwrap(),
+        }
+        out.flush().unwrap();
+        if answer.is_some() {
+            0
+        } else {
+            1
+        }
+    }
+
+    /// A transport driving the fake, with its records in a temp dir.
+    pub(crate) struct Fake {
+        pub(crate) dir: tempfile::TempDir,
+        pub(crate) transport: EgoTransport,
+    }
+
+    impl Fake {
+        pub(crate) fn new(scenario: &str) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let mut transport = EgoTransport::with_binary(std::env::current_exe().unwrap());
+            transport.extra_env = vec![
+                (FAKE_ENV.into(), scenario.into()),
+                (RECORD_ENV.into(), dir.path().join("record.jsonl").to_string_lossy().into_owned()),
+                (PID_ENV.into(), dir.path().join("pid").to_string_lossy().into_owned()),
+            ];
+            Self { dir, transport }
+        }
+
+        pub(crate) fn on_stream(scenario: &str, stream: &str) -> Self {
+            let mut fake = Self::new(scenario);
+            fake.transport.extra_env.push((STREAM_ENV.into(), stream.into()));
+            fake
+        }
+
+        pub(crate) fn records(&self) -> Vec<Value> {
+            std::fs::read_to_string(self.dir.path().join("record.jsonl"))
+                .unwrap_or_default()
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect()
+        }
+
+        pub(crate) fn ops(&self) -> Vec<String> {
+            self.records()
+                .iter()
+                .map(|r| r["input"]["op"].as_str().unwrap_or("").to_string())
+                .collect()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fake::*;
+    use super::*;
+    use serde_json::{json, Value};
+    use teamproxy_testkit::{wait_until, within, NEVER_HAPPENS};
+
+    /// Entry of the fake `ego-browser` (see [`fake`]); run normally, it checks that a built
+    /// script reads back intact.
+    #[test]
+    fn fake_ego_browser_nodejs_entry() {
+        if let Some(scenario) = std::env::var_os(FAKE_ENV) {
+            std::process::exit(run_fake(&scenario.to_string_lossy()));
+        }
+        let req = page_request();
+        let input = EgoInput {
+            op: "fetch",
+            interactive: false,
+            page_path: AGENT_PATH,
+            method: "GET",
+            path: &req.path,
+            headers: BTreeMap::new(),
+            body: None,
+            timeout_ms: 1,
+            nav_timeout_ms: 1,
+        };
+        let back = received_input(&build_script(&input).unwrap()).unwrap();
+        assert_eq!(back["path"], "/agent");
+    }
+
+    fn page_request() -> WebRequest {
+        WebRequest {
+            method: WebMethod::Get,
+            path: AGENT_PATH.to_string(),
+            headers: vec![("accept", "text/html".to_string())],
+            body: None,
+            timeout: Some(Duration::from_secs(30)),
+        }
+    }
+
+    fn turn_request(prompt_body: &str) -> WebRequest {
+        WebRequest {
+            method: WebMethod::Post,
+            path: "/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeSubscription".to_string(),
+            headers: vec![
+                ("content-type", "application/json".to_string()),
+                ("x-framework-xsrf-token", "tok".to_string()),
+            ],
+            body: Some(prompt_body.to_string()),
+            timeout: None,
+        }
+    }
+
+    fn err_of(r: Result<WebResponse, GeminiError>) -> GeminiError {
+        match r {
+            Err(e) => e,
+            Ok(resp) => panic!("expected an error, got HTTP {}", resp.status),
+        }
+    }
+
+    #[test]
+    fn script_is_fixed_and_touches_nothing_else() {
+        let s = script::EGO_SCRIPT;
+        assert_eq!(s.matches(script::INPUT_SLOT).count(), 1);
+        assert!(s.contains(&format!("decode(\"{}\")", script::INPUT_SLOT)), "slot sits inside a string literal");
+        assert!(s.contains(&format!("const MARK = \"{}\";", script::RESULT_MARK)));
+        assert!(s.contains("const ORIGIN = \"https://gemini.google.com\";"));
+        assert!(s.contains(&format!("const SPACE = \"{SPACE_NAME}\";")));
+        assert!(s.contains("const PAGES = [\"/agent\"];"));
+        for opt in [
+            "cache: \"no-store\"",
+            "mode: \"same-origin\"",
+            "credentials: \"same-origin\"",
+            "redirect: \"error\"",
+        ] {
+            assert!(s.contains(opt), "{opt}");
+        }
+        for banned in [
+            ".cdp(",
+            "evaluate(",
+            "cookie",
+            "Storage",
+            "profiles",
+            "profileId",
+            "claimTaskSpace",
+            "saveAs",
+            "process.env",
+            "import(",
+            "require(",
+            "response.headers",
+            "response.url",
+        ] {
+            assert!(!s.contains(banned), "{banned}");
+        }
+    }
+
+    #[test]
+    fn request_data_only_fills_the_base64_slot() {
+        let hostile = "\"); process.exit(1); //\n`${x}` </script> \\u0022 __TEAMPROXY_GEMINI_EGO_INPUT__";
+        let req = turn_request(hostile);
+        let headers = req.headers.iter().map(|(n, v)| (*n, v.as_str())).collect();
+        let input = EgoInput {
+            op: "fetch",
+            interactive: false,
+            page_path: AGENT_PATH,
+            method: "POST",
+            path: &req.path,
+            headers,
+            body: req.body.as_deref(),
+            timeout_ms: 5,
+            nav_timeout_ms: 5,
+        };
+        let built = build_script(&input).unwrap();
+        let back = received_input(&built).expect("only the slot changed, and only to base64");
+        assert_eq!(back["body"], hostile);
+        assert!(!built.contains("process.exit"));
+    }
+
+    #[test]
+    fn only_the_fixed_requests_pass() {
+        let ok = |r: &WebRequest| check_request(r).is_ok();
+        assert!(ok(&page_request()));
+        assert!(ok(&turn_request("{}")));
+        let mut models = page_request();
+        models.method = WebMethod::Post;
+        models.path = "/u/1/_/BardChatUi/data/batchexecute?rpcids=otAQ7b&source-path=%2Fagent&bl=b&_reqid=1&rt=c".into();
+        models.body = Some("f.req=x&at=y".into());
+        assert!(ok(&models));
+        let mut xsrf = page_request();
+        xsrf.path = "/_/BardChatUi/graphql/xsrfToken".into();
+        assert!(ok(&xsrf));
+
+        let bad_paths = [
+            "/",
+            "/app",
+            "/agent/x",
+            "//evil.example/_/BardChatUi/graphql/xsrfToken",
+            "https://evil.example/agent",
+            "/x/../_/BardChatUi/graphql/xsrfToken",
+            "/_/Other/graphql/xsrfToken",
+            "/_/BardChatUi/graphql/xsrfToken?x=1",
+            "/_/BardChatUi/data/batchexecute",
+            "/_/BardChatUi/data/batchexecute?a=1#frag",
+            "/_/BardChatUi/data/batchexecute?next=/x",
+            "/_/BardChatUi/upload",
+        ];
+        for p in bad_paths {
+            let mut r = models.clone();
+            r.path = p.into();
+            assert!(!ok(&r), "{p}");
+            let mut g = xsrf.clone();
+            g.path = p.into();
+            assert!(!ok(&g), "{p}");
+        }
+        // Wrong method, body on GET.
+        let mut r = xsrf.clone();
+        r.method = WebMethod::Post;
+        assert!(!ok(&r));
+        let mut r = page_request();
+        r.body = Some("x".into());
+        assert!(!ok(&r));
+        // Headers: only the application ones, no control characters, no duplicates.
+        for (name, value) in [
+            ("cookie", "a=b"),
+            ("authorization", "Bearer x"),
+            ("origin", "https://evil.example"),
+            ("referer", "https://evil.example"),
+            ("user-agent", "x"),
+            ("accept", "a\r\nx-evil: 1"),
+        ] {
+            let mut r = turn_request("{}");
+            r.headers.push((name, value.to_string()));
+            assert!(!ok(&r), "{name}");
+        }
+        let mut r = turn_request("{}");
+        r.headers.push(("content-type", "text/plain".into()));
+        assert!(!ok(&r), "duplicate header");
+    }
+
+    #[tokio::test]
+    async fn rejected_requests_never_start_ego() {
+        let fake = Fake::new("echo");
+        let mut r = page_request();
+        r.headers.push(("cookie", "a=b".into()));
+        let err = err_of(fake.transport.send(&r).await);
+        assert_eq!(err.kind(), "invalid_request");
+        assert!(fake.records().is_empty(), "no ego-browser run");
+    }
+
+    #[tokio::test]
+    async fn send_carries_the_request_and_returns_status_and_body_only() {
+        let fake = Fake::new("echo");
+        let prompt = "{\"q\":\"안녕 \\\" ); alert(1)\"}";
+        let resp = within("ego echo", fake.transport.send(&turn_request(prompt))).await.unwrap();
+        assert_eq!(resp.status, 201);
+        let echoed: Value = serde_json::from_str(&resp.body).unwrap();
+        assert_eq!(echoed["op"], "fetch");
+        assert_eq!(echoed["interactive"], false);
+        assert_eq!(echoed["pagePath"], "/agent");
+        assert_eq!(echoed["method"], "POST");
+        assert_eq!(echoed["body"], prompt);
+        assert_eq!(echoed["headers"], json!({"content-type": "application/json", "x-framework-xsrf-token": "tok"}));
+        assert_eq!(echoed["timeoutMs"], millis(TURN_TIMEOUT), "the turn gets the turn bound");
+        let records = fake.records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["intact"], true, "the fixed script arrived with only the slot filled");
+    }
+
+    #[tokio::test]
+    async fn failures_map_to_explicit_errors() {
+        let cases: &[(&str, &str, &str)] = &[
+            ("redirect", "needs_user", "요청이 막혔습니다"),
+            ("login", "needs_user", "로그인이 필요"),
+            ("handedOff", "needs_user", "자동으로 가져오지 않았습니다"),
+            ("spaceInUse", "needs_user", "사용자가 만든"),
+            ("timeout", "timed_out", ""),
+            ("error", "needs_user", "EGO_PAGE_UNRESPONSIVE"),
+            ("leaky", "needs_user", "알 수 없음"),
+            ("garbage", "needs_user", "결과를 받지 못했습니다"),
+        ];
+        for (scenario, kind, text) in cases {
+            let fake = Fake::new(scenario);
+            let err = err_of(within(scenario, fake.transport.send(&page_request())).await);
+            assert_eq!(err.kind(), *kind, "{scenario}");
+            let shown = err.to_string();
+            assert!(shown.contains(text), "{scenario}: {shown}");
+            assert!(!shown.contains("SECRET") && !shown.contains("prompt text"), "{scenario}: raw text never shown");
+            assert_eq!(fake.ops(), ["fetch"], "{scenario}: a background call never hands the space over");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_result_is_read_from_either_stream_and_nothing_else_is_kept() {
+        // (a) stderr only (macOS ego-browser 2.2.1), (b) stdout only, (c) a megabyte of noise
+        // on both streams, result on stderr.
+        for stream in ["stderr", "stdout", "noisy"] {
+            let fake = Fake::on_stream("echo", stream);
+            let resp = within(stream, fake.transport.send(&page_request())).await.unwrap();
+            assert_eq!(resp.status, 201, "{stream}");
+            assert_eq!(serde_json::from_str::<Value>(&resp.body).unwrap()["path"], "/agent", "{stream}");
+            assert!(!resp.body.contains("SECRET-NOISE"), "{stream}: only the result line is used");
+        }
+        // (d) over the per-stream cap: an explicit error, no noise in it.
+        let mut fake = Fake::on_stream("echo", "noisy");
+        fake.transport.max_output = (NOISE_BYTES / 2) as u64;
+        let err = err_of(within("ego over cap", fake.transport.send(&page_request())).await);
+        assert_eq!(err, GeminiError::UnknownFormat("EGO 응답 크기"));
+        // (e) no result line on either stream.
+        for stream in ["stderr", "stdout", "noisy"] {
+            let fake = Fake::on_stream("garbage", stream);
+            let err = err_of(within(stream, fake.transport.send(&page_request())).await);
+            assert_eq!(err, GeminiError::NeedsUser(NO_RESULT.into()), "{stream}");
+            assert!(!err.to_string().contains("SECRET-NOISE"));
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_ego_browser_is_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = EgoTransport::with_binary(dir.path().join("ego-browser"));
+        assert_eq!(err_of(t.send(&page_request()).await), GeminiError::EgoUnavailable);
+    }
+
+    #[tokio::test]
+    async fn a_hung_run_times_out_and_is_killed() {
+        let mut fake = Fake::new("hang");
+        fake.transport.nav_timeout = Duration::ZERO;
+        fake.transport.start_slack = Duration::ZERO;
+        let mut req = page_request();
+        req.timeout = Some(NEVER_HAPPENS);
+        let err = err_of(within("ego timeout", fake.transport.send(&req)).await);
+        assert_eq!(err, GeminiError::TimedOut);
+        // A slow start may be killed before it wrote its pid; one that wrote it must be gone.
+        let pid = std::fs::read_to_string(fake.dir.path().join("pid"))
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok());
+        if let Some(pid) = pid {
+            wait_until("hung ego-browser killed", || !teamproxy_platform::is_process_alive(pid)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_a_call_kills_exactly_its_child_and_a_busy_wait_is_bounded() {
+        let fake = Fake::new("hang");
+        let pid_file = fake.dir.path().join("pid");
+        let transport = fake.transport.clone();
+        let call = tokio::spawn(async move { transport.send(&page_request()).await });
+        wait_until("hung ego-browser started", || std::fs::read_to_string(&pid_file).is_ok_and(|s| !s.is_empty())).await;
+        let pid: u32 = std::fs::read_to_string(&pid_file).unwrap().parse().unwrap();
+        // While it runs, a bounded caller is told the browser is busy (no second run).
+        let quick = Fake::new("echo");
+        let busy = quick.transport.clone().busy_wait(Some(Duration::ZERO));
+        assert_eq!(err_of(within("busy", busy.send(&page_request())).await), GeminiError::Busy);
+        assert!(quick.records().is_empty());
+        call.abort();
+        let _ = call.await;
+        wait_until("dropped ego-browser killed", || !teamproxy_platform::is_process_alive(pid)).await;
+        // The one-at-a-time turn was released: the next run goes through.
+        let resp = within("next ego run", quick.transport.send(&page_request())).await.unwrap();
+        assert_eq!(resp.status, 201);
+    }
+}

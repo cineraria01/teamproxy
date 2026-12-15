@@ -672,6 +672,18 @@ pub fn default_cursor_bin_candidates() -> Vec<PathBuf> {
     out
 }
 
+/// `ego-browser` outside `PATH` (assumed locations — the official install path is unconfirmed):
+/// the user bin dir, then a per-user `%LOCALAPPDATA%\Programs` install; a real `.exe` before a
+/// `.cmd` launcher.
+pub fn default_ego_browser_candidates() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for dir in [default_bin_dir(), local_app_data().join("Programs").join("ego-browser")] {
+        out.push(dir.join("ego-browser.exe"));
+        out.push(dir.join("ego-browser.cmd"));
+    }
+    out
+}
+
 pub fn current_os_installer_kind() -> crate::InstallerKind {
     crate::InstallerKind::PowerShell
 }

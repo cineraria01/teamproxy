@@ -27,6 +27,7 @@ use teamproxy_core::config::{
     read_server_state, redact_log_line, AccountConfig, OAuthImportInput, PoolKind,
     RemoteClientConfig, RemoteConfig, TeamProxyConfig,
 };
+use teamproxy_core::gemini_mcp::registration::{self as gemini_registration, Registration};
 use teamproxy_core::lifecycle::{RestartPlan, SyncOutcome};
 use teamproxy_core::subscription::normalize_subscription_cancellation;
 use teamproxy_core::metrics::HostTracker;
@@ -5040,6 +5041,105 @@ pub fn default_import_hint(pool: PoolKind) -> &'static str {
     }
 }
 
+// ── Gemini web MCP (Google screen card) ──────────────────────────────────
+
+/// Our entry in Antigravity's MCP config, as the card shows it: `Ok(None)` = no TeamProxy CLI
+/// was found (nothing to register or compare with), `Err` = the config could not be read.
+pub type GeminiMcpRegistration = Result<Option<Registration>, String>;
+
+/// One read of the card's state: registration (read only) and whether EGO is installed (a path
+/// lookup, no browser started).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeminiMcpStatusVm {
+    pub registration: GeminiMcpRegistration,
+    pub ego_installed: bool,
+}
+
+/// Result of the "EGO 연결 확인" button.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EgoCheckOutcome {
+    Ready { models: usize },
+    /// EGO Browser is not installed.
+    Unavailable(String),
+    /// The user has to log in in the EGO window first.
+    NeedsUser(String),
+    Failed(String),
+}
+
+/// Maps a core `GeminiError` (its `kind()` and Korean `Display`) to the card's outcome.
+pub fn ego_outcome_from_error(kind: &str, message: String) -> EgoCheckOutcome {
+    match kind {
+        "ego_unavailable" => EgoCheckOutcome::Unavailable(message),
+        "needs_user" => EgoCheckOutcome::NeedsUser(message),
+        _ => EgoCheckOutcome::Failed(message),
+    }
+}
+
+/// Reads our entry at `path` for the CLI `exe` (never writes; no CLI = `Ok(None)`).
+pub(crate) fn read_gemini_registration(path: &Path, exe: Option<&Path>) -> GeminiMcpRegistration {
+    let Some(exe) = exe else {
+        return Ok(None);
+    };
+    gemini_registration::status(path, exe)
+        .map(Some)
+        .map_err(|e| format!("{e:#}"))
+}
+
+/// "등록" (`register = true`) / "해제" on the config at `path`, then reads it back. `Err` = the
+/// file was not changed (conflict, broken JSON, no CLI, …).
+pub(crate) fn write_gemini_registration(
+    path: &Path,
+    exe: Option<&Path>,
+    register: bool,
+) -> GeminiMcpRegistration {
+    if register {
+        let Some(exe) = exe else {
+            return Err("TeamProxy CLI를 찾지 못했습니다. 설치 탭에서 CLI를 먼저 설치하세요.".to_string());
+        };
+        gemini_registration::register(path, exe).map_err(|e| format!("{e:#}"))?;
+    } else {
+        gemini_registration::unregister(path).map_err(|e| format!("{e:#}"))?;
+    }
+    read_gemini_registration(path, exe)
+}
+
+/// Card status for the Google screen: registration read + EGO installed (no writes, no network).
+pub async fn gemini_mcp_status() -> GeminiMcpStatusVm {
+    tokio::task::spawn_blocking(|| GeminiMcpStatusVm {
+        registration: read_gemini_registration(
+            &gemini_registration::config_path(),
+            find_teamproxy_cli_bin().as_deref(),
+        ),
+        ego_installed: teamproxy_platform::find_ego_browser().is_some(),
+    })
+    .await
+    .unwrap_or_else(|e| GeminiMcpStatusVm {
+        registration: Err(format!("상태 확인 작업 실패: {e}")),
+        ego_installed: false,
+    })
+}
+
+/// "등록" (`register = true`) / "해제": writes the Antigravity MCP config, then reads it back.
+pub async fn gemini_mcp_set_registered(register: bool) -> GeminiMcpRegistration {
+    tokio::task::spawn_blocking(move || {
+        write_gemini_registration(
+            &gemini_registration::config_path(),
+            find_teamproxy_cli_bin().as_deref(),
+            register,
+        )
+    })
+    .await
+    .map_err(|e| format!("등록 작업 실패: {e}"))?
+}
+
+/// "EGO 연결 확인": only ever runs from the button.
+pub async fn gemini_ego_check() -> EgoCheckOutcome {
+    match teamproxy_core::gemini_mcp::connect_check().await {
+        Ok(models) => EgoCheckOutcome::Ready { models: models.len() },
+        Err(e) => ego_outcome_from_error(e.kind(), e.to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7289,5 +7389,79 @@ mod tests {
         let tc = fetch_teamclaude_status(&client, &ep).await.unwrap();
         assert_eq!(tc["accounts"][0]["usage"]["totalRequests"], 2);
         srv.await.unwrap();
+    }
+
+    // ── Gemini web MCP card (temp MCP config; never ~/.gemini) ──────────────
+
+    #[test]
+    fn gemini_registration_read_never_creates_the_config() {
+        let dir = unique_temp_dir("gemini-read");
+        let _guard = TempDirGuard(dir.clone());
+        let path = dir.join(".gemini").join("config").join("mcp_config.json");
+        let exe = dir.join("bin").join("teamproxy");
+        assert_eq!(read_gemini_registration(&path, Some(&exe)), Ok(Some(Registration::Missing)));
+        // No CLI: nothing to compare with, still no write.
+        assert_eq!(read_gemini_registration(&path, None), Ok(None));
+        assert!(!path.exists() && !dir.join(".gemini").exists());
+    }
+
+    #[test]
+    fn gemini_register_and_unregister_round_trip_and_leave_other_servers() {
+        let dir = unique_temp_dir("gemini-write");
+        let _guard = TempDirGuard(dir.clone());
+        let path = dir.join("mcp_config.json");
+        std::fs::write(&path, r#"{"mcpServers":{"other":{"command":"/usr/bin/other"}}}"#).unwrap();
+        let exe = dir.join("bin").join("teamproxy");
+
+        let registered = write_gemini_registration(&path, Some(&exe), true);
+        assert_eq!(registered, Ok(Some(Registration::Registered { current: true, disabled: false })));
+        // Another binary sees our entry as outdated, and no CLI cannot register.
+        let other_exe = dir.join("other-bin").join("teamproxy");
+        assert_eq!(
+            read_gemini_registration(&path, Some(&other_exe)),
+            Ok(Some(Registration::Registered { current: false, disabled: false }))
+        );
+        assert!(write_gemini_registration(&path, None, true)
+            .unwrap_err()
+            .contains("TeamProxy CLI를 찾지 못했습니다"));
+
+        assert_eq!(write_gemini_registration(&path, Some(&exe), false), Ok(Some(Registration::Missing)));
+        let root: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(root["mcpServers"]["other"]["command"], "/usr/bin/other");
+        assert!(root["mcpServers"].get(gemini_registration::SERVER_NAME).is_none());
+    }
+
+    #[test]
+    fn gemini_conflicting_entry_is_shown_and_never_touched() {
+        let dir = unique_temp_dir("gemini-conflict");
+        let _guard = TempDirGuard(dir.clone());
+        let path = dir.join("mcp_config.json");
+        let foreign = format!(
+            r#"{{"mcpServers":{{"{}":{{"command":"/usr/bin/somebody-else","args":[]}}}}}}"#,
+            gemini_registration::SERVER_NAME
+        );
+        std::fs::write(&path, &foreign).unwrap();
+        let exe = dir.join("bin").join("teamproxy");
+
+        assert!(matches!(
+            read_gemini_registration(&path, Some(&exe)),
+            Ok(Some(Registration::Conflict { .. }))
+        ));
+        assert!(write_gemini_registration(&path, Some(&exe), true).is_err());
+        assert!(write_gemini_registration(&path, Some(&exe), false).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), foreign);
+    }
+
+    #[test]
+    fn ego_error_kinds_map_to_the_card_outcomes() {
+        assert_eq!(
+            ego_outcome_from_error("ego_unavailable", "없음".into()),
+            EgoCheckOutcome::Unavailable("없음".into())
+        );
+        assert_eq!(
+            ego_outcome_from_error("needs_user", "로그인".into()),
+            EgoCheckOutcome::NeedsUser("로그인".into())
+        );
+        assert_eq!(ego_outcome_from_error("timeout", "늦음".into()), EgoCheckOutcome::Failed("늦음".into()));
     }
 }

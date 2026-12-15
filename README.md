@@ -121,7 +121,22 @@ teamclaude remote use <https://host.ts.net:8443> --token-file <경로>
 # 상태바 & Codex MCP 서버
 teamclaude statusline
 teamcodex statusline --mcp
+
+# Gemini 웹 MCP (기본 미등록)
+teamagy gemini-mcp install     # Antigravity에 등록
+teamagy gemini-mcp status      # 등록 상태 보기
+teamagy gemini-mcp uninstall   # 등록 해제
 ```
+
+**Gemini 웹 MCP 쓰는 법**
+
+1. [EGO 브라우저](https://lite.ego.app/)를 설치하고, EGO에서 Gemini(gemini.google.com)에 직접 로그인합니다.
+2. TeamProxy 앱 Google 화면의 「Gemini 웹 MCP」 카드에서 「EGO 연결 확인」 → 「등록」을 누릅니다(또는 `teamagy gemini-mcp install`). TeamProxy 서버는 켜지 않아도 됩니다.
+3. Antigravity를 다시 열고 이렇게 맡깁니다:
+
+   > Gemini 웹 에이전트에게 이 저장소의 README를 요약해 달라고 맡기고 결과를 가져와 줘.
+
+Antigravity가 직접 맡긴 작업만 보냅니다. 등록을 해제하거나 Antigravity에서 끄면 다음 요청부터 보내지 않습니다. 로그인은 EGO에서 본인이 하며, TeamProxy는 쿠키나 세션을 읽거나 저장하지 않습니다. 출처 고지는 `THIRD_PARTY_NOTICES.txt`에 있습니다.
 
 ---
 

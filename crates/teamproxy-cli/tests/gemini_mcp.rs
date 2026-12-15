@@ -1,0 +1,616 @@
+//! `gemini-mcp`: the Gemini web stdio MCP server (JSON-RPC rules, tools, job map, the
+//! registration ON/OFF gate) with a fake web backend, and the `teamagy gemini-mcp …` commands
+//! on the real binary. Offline: no EGO, no network, no TeamProxy server; every config path is a
+//! temp path.
+
+use serde_json::{json, Value};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::Semaphore;
+
+use teamproxy_cli::gemini_mcp::{
+    handle_line, serve, BoxFuture, Gate, GeminiService, Limits, WebBackend, WebFailure, WebReply,
+    GATE_CLOSED, PROTOCOL_VERSIONS, TOOL_NAMES,
+};
+use teamproxy_core::gemini_mcp::registration::{self, SERVE_ARGS, SERVER_NAME};
+use teamproxy_testkit::{wait_child, wait_until, within};
+
+// ── Fake web ─────────────────────────────────────────────────────────────
+
+#[derive(Default)]
+struct Calls {
+    asks: AtomicUsize,
+    models: AtomicUsize,
+    /// `ask` futures dropped before they finished (cancelled).
+    dropped: AtomicUsize,
+}
+
+/// Counts a drop unless disarmed (the future finished on its own).
+struct DropProbe {
+    calls: Arc<Calls>,
+    armed: bool,
+}
+
+impl Drop for DropProbe {
+    fn drop(&mut self) {
+        if self.armed {
+            self.calls.dropped.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Prompt `hold` waits for a `release` permit, `approve` asks the user, `fail` is rate limited,
+/// anything else answers at once.
+struct FakeWeb {
+    calls: Arc<Calls>,
+    release: Arc<Semaphore>,
+    installed: bool,
+}
+
+impl FakeWeb {
+    fn new() -> Self {
+        Self { calls: Arc::default(), release: Arc::new(Semaphore::new(0)), installed: true }
+    }
+}
+
+impl WebBackend for FakeWeb {
+    fn availability(&self) -> Result<(), WebFailure> {
+        if self.installed {
+            Ok(())
+        } else {
+            Err(WebFailure::new("ego_unavailable", "EGO 브라우저가 없습니다"))
+        }
+    }
+
+    fn list_models(&self) -> BoxFuture<'_, Result<Vec<Value>, WebFailure>> {
+        self.calls.models.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(vec![json!({"id": "m-fast", "title": "Fast"}), json!({"id": "m-pro", "title": "Pro"})]) })
+    }
+
+    fn ask(&self, model: Option<String>, prompt: String, effort: Option<String>) -> BoxFuture<'_, Result<WebReply, WebFailure>> {
+        self.calls.asks.fetch_add(1, Ordering::SeqCst);
+        let calls = self.calls.clone();
+        let release = self.release.clone();
+        Box::pin(async move {
+            let mut probe = DropProbe { calls, armed: true };
+            let out = match prompt.as_str() {
+                "hold" => {
+                    release.acquire().await.unwrap().forget();
+                    Ok(WebReply { model: None, text: "released".to_string() })
+                }
+                "approve" => Err(WebFailure::new("action_required", "Gemini 웹이 사용자 확인을 기다립니다")),
+                "fail" => Err(WebFailure::new("rate_limited", "요청이 너무 많습니다")),
+                _ => Ok(WebReply {
+                    model: Some(json!({"id": model.unwrap_or_else(|| "m-fast".to_string())})),
+                    text: format!("echo:{prompt}:{}", effort.unwrap_or_else(|| "none".to_string())),
+                }),
+            };
+            probe.armed = false;
+            out
+        })
+    }
+}
+
+// ── Helpers ──────────────────────────────────────────────────────────────
+
+struct Setup {
+    _dir: tempfile::TempDir,
+    config: PathBuf,
+    exe: PathBuf,
+    calls: Arc<Calls>,
+    release: Arc<Semaphore>,
+    service: Arc<GeminiService>,
+}
+
+fn setup_with(registered: bool, installed: bool, limits: Limits) -> Setup {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("gemini").join("config").join("mcp_config.json");
+    let exe = dir.path().join("bin").join("teamproxy");
+    if registered {
+        registration::register(&config, &exe).unwrap();
+    }
+    let mut web = FakeWeb::new();
+    web.installed = installed;
+    let (calls, release) = (web.calls.clone(), web.release.clone());
+    let service = Arc::new(GeminiService::new(Arc::new(web), Gate::new(config.clone(), exe.clone()), limits));
+    Setup { _dir: dir, config, exe, calls, release, service }
+}
+
+fn setup() -> Setup {
+    setup_with(true, true, Limits::default())
+}
+
+async fn rpc(service: &GeminiService, msg: Value) -> Option<Value> {
+    handle_line(&msg.to_string(), service).await
+}
+
+/// `tools/call name(args)` → the `result` object.
+async fn call(service: &GeminiService, name: &str, args: Value) -> Value {
+    let reply = rpc(service, json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": name, "arguments": args}}))
+        .await
+        .expect("a request is answered");
+    assert_eq!(reply["id"], 7);
+    reply["result"].clone()
+}
+
+fn structured(result: &Value) -> &Value {
+    assert_eq!(result["isError"], false, "{result}");
+    let text: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(text, result["structuredContent"], "text and structuredContent agree");
+    &result["structuredContent"]
+}
+
+fn error_text(result: &Value) -> String {
+    assert_eq!(result["isError"], true, "{result}");
+    result["content"][0]["text"].as_str().unwrap().to_string()
+}
+
+// ── JSON-RPC ─────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn json_rpc_framing_errors_follow_the_spec() {
+    let s = setup();
+    let svc = &s.service;
+    assert_eq!(handle_line("{not json", svc).await.unwrap()["error"]["code"], -32700);
+    assert_eq!(handle_line("[]", svc).await.unwrap()["error"]["code"], -32600);
+    assert_eq!(handle_line("   ", svc).await, None, "a blank line is skipped");
+    assert_eq!(rpc(svc, json!(5)).await.unwrap()["error"]["code"], -32600);
+    let wrong_version = rpc(svc, json!({"jsonrpc": "1.0", "id": 1, "method": "ping"})).await.unwrap();
+    assert_eq!((wrong_version["error"]["code"].clone(), wrong_version["id"].clone()), (json!(-32600), json!(1)));
+    let object_id = rpc(svc, json!({"jsonrpc": "2.0", "id": {"x": 1}, "method": "ping"})).await.unwrap();
+    assert_eq!((object_id["error"]["code"].clone(), object_id["id"].clone()), (json!(-32600), Value::Null));
+    assert_eq!(rpc(svc, json!({"jsonrpc": "2.0", "id": 2, "method": "nope"})).await.unwrap()["error"]["code"], -32601);
+    assert_eq!(rpc(svc, json!({"jsonrpc": "2.0", "id": 3})).await.unwrap()["error"]["code"], -32600);
+    // Notifications and responses to requests we never sent get no answer.
+    assert_eq!(rpc(svc, json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).await, None);
+    assert_eq!(rpc(svc, json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}})).await, None);
+    assert_eq!(rpc(svc, json!({"jsonrpc": "2.0", "id": 4, "result": {}})).await, None);
+    assert_eq!(rpc(svc, json!({"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "gemini_models"}})).await, None);
+    assert_eq!(s.calls.models.load(Ordering::SeqCst), 0, "a notification never runs a tool");
+}
+
+#[tokio::test]
+async fn initialize_negotiates_the_version_and_names_the_server() {
+    let s = setup();
+    for (asked, want) in [
+        (json!("2025-03-26"), "2025-03-26"),
+        (json!("2024-11-05"), "2024-11-05"),
+        (json!("2025-06-18"), "2025-06-18"),
+        (json!("1999-01-01"), PROTOCOL_VERSIONS[0]),
+        (Value::Null, PROTOCOL_VERSIONS[0]),
+    ] {
+        let r = rpc(&s.service, json!({"jsonrpc": "2.0", "id": "a", "method": "initialize", "params": {"protocolVersion": asked}}))
+            .await
+            .unwrap();
+        assert_eq!(r["result"]["protocolVersion"], want);
+        assert_eq!(r["result"]["serverInfo"]["name"], SERVER_NAME);
+        assert!(r["result"]["capabilities"]["tools"].is_object());
+        let instructions = r["result"]["instructions"].as_str().unwrap();
+        assert!(instructions.contains("gemini_task_start") && instructions.contains("gemini_task_status"));
+        assert!(instructions.contains("대신 승인") && instructions.contains("never approve"));
+    }
+    let ping = rpc(&s.service, json!({"jsonrpc": "2.0", "id": 9, "method": "ping"})).await.unwrap();
+    assert_eq!(ping["result"], json!({}));
+}
+
+#[tokio::test]
+async fn tools_list_has_exactly_the_five_tools() {
+    let s = setup();
+    let r = rpc(&s.service, json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).await.unwrap();
+    let names: Vec<&str> = r["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(names, TOOL_NAMES);
+    for t in r["result"]["tools"].as_array().unwrap() {
+        assert_eq!(t["inputSchema"]["type"], "object", "{}", t["name"]);
+        assert_eq!(t["inputSchema"]["additionalProperties"], false);
+    }
+}
+
+#[tokio::test]
+async fn bad_calls_are_protocol_or_tool_errors_and_never_reach_the_web() {
+    let s = setup();
+    let svc = &s.service;
+    let unknown = rpc(svc, json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "gemini_unknown"}})).await.unwrap();
+    assert_eq!(unknown["error"]["code"], -32602);
+    let no_name = rpc(svc, json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {}})).await.unwrap();
+    assert_eq!(no_name["error"]["code"], -32602);
+    let bad_args = rpc(svc, json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "gemini_models", "arguments": [1]}})).await.unwrap();
+    assert_eq!(bad_args["error"]["code"], -32602);
+
+    for (name, args, needle) in [
+        ("gemini_task_start", json!({}), "prompt"),
+        ("gemini_task_start", json!({"prompt": "  "}), "prompt"),
+        ("gemini_task_start", json!({"prompt": "x", "effort": "ultra"}), "effort"),
+        ("gemini_task_start", json!({"prompt": "x", "wait_seconds": 26}), "wait_seconds"),
+        ("gemini_task_start", json!({"prompt": "x", "approve": true}), "approve"),
+        ("gemini_task_cancel", json!({}), "task_id"),
+        ("gemini_task_status", json!({"task_id": "a\u{0007}b"}), "task_id"),
+        ("gemini_models", json!({"x": 1}), "x"),
+    ] {
+        let text = error_text(&call(svc, name, args.clone()).await);
+        assert!(text.contains(needle), "{name} {args}: {text}");
+    }
+    assert_eq!(s.calls.asks.load(Ordering::SeqCst), 0);
+    assert_eq!(s.calls.models.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_batch_answers_each_request_and_skips_notifications() {
+    let s = setup();
+    let batch = json!([
+        {"jsonrpc": "2.0", "id": 1, "method": "ping"},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "gemini_status"}},
+        7
+    ]);
+    let out = handle_line(&batch.to_string(), &s.service).await.unwrap();
+    let out = out.as_array().unwrap();
+    assert_eq!(out.len(), 3);
+    assert_eq!(out[0]["id"], 1);
+    assert_eq!(out[1]["id"], 2);
+    assert_eq!(out[2]["error"]["code"], -32600);
+    let only_notes = json!([{"jsonrpc": "2.0", "method": "notifications/initialized"}]);
+    assert_eq!(handle_line(&only_notes.to_string(), &s.service).await, None);
+}
+
+// ── Status and the ON/OFF gate ───────────────────────────────────────────
+
+#[tokio::test]
+async fn status_reads_registration_and_ego_without_calling_the_web() {
+    let s = setup_with(false, false, Limits::default());
+    let st = call(&s.service, "gemini_status", json!({})).await;
+    let st = structured(&st);
+    assert_eq!(st["server"], SERVER_NAME);
+    assert_eq!(st["registration"]["state"], "missing");
+    assert_eq!(st["registration"]["active"], false);
+    assert_eq!(st["ego"]["installed"], false);
+    assert_eq!(st["ego"]["type"], "ego_unavailable");
+    assert_eq!(st["config_path"], s.config.display().to_string());
+
+    registration::register(&s.config, &s.exe).unwrap();
+    let st = call(&s.service, "gemini_status", json!({})).await;
+    assert_eq!(structured(&st)["registration"]["state"], "registered");
+    assert_eq!(s.calls.asks.load(Ordering::SeqCst) + s.calls.models.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn the_registration_is_the_switch_even_for_a_running_server() {
+    let s = setup_with(false, true, Limits::default());
+    let svc = &s.service;
+    let blocked = error_text(&call(svc, "gemini_models", json!({})).await);
+    assert!(blocked.contains(GATE_CLOSED), "{blocked}");
+    let blocked = error_text(&call(svc, "gemini_task_start", json!({"prompt": "hi"})).await);
+    assert!(blocked.contains(GATE_CLOSED), "{blocked}");
+    assert!(!s.config.exists(), "the gate only reads");
+
+    registration::register(&s.config, &s.exe).unwrap();
+    let models = call(svc, "gemini_models", json!({})).await;
+    assert_eq!(structured(&models)["models"][1]["id"], "m-pro");
+    let done = call(svc, "gemini_task_start", json!({"prompt": "hi", "wait_seconds": 25})).await;
+    assert_eq!(structured(&done)["status"], "completed");
+
+    // Antigravity's own off switch closes the gate too.
+    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&s.config).unwrap()).unwrap();
+    v["mcpServers"][SERVER_NAME]["disabled"] = json!(true);
+    std::fs::write(&s.config, v.to_string()).unwrap();
+    let off = error_text(&call(svc, "gemini_task_start", json!({"prompt": "hi"})).await);
+    assert!(off.contains(GATE_CLOSED) && off.contains("Antigravity에서 꺼 둠"), "{off}");
+
+    // Removed: the same process stops at the next call.
+    v["mcpServers"][SERVER_NAME].as_object_mut().unwrap().remove("disabled");
+    std::fs::write(&s.config, v.to_string()).unwrap();
+    registration::unregister(&s.config).unwrap();
+    assert!(error_text(&call(svc, "gemini_models", json!({})).await).contains(GATE_CLOSED));
+    assert_eq!(s.calls.asks.load(Ordering::SeqCst), 1, "only the call made while registered reached the web");
+    assert_eq!(s.calls.models.load(Ordering::SeqCst), 1);
+
+    // Reading old tasks needs no web and stays open.
+    let list = call(svc, "gemini_task_status", json!({})).await;
+    assert_eq!(structured(&list)["tasks"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_server_started_from_an_old_path_is_blocked_after_reregistration() {
+    let s = setup();
+    // The entry now names another binary (re-registered from a new install).
+    let newer = s.exe.parent().unwrap().join("new").join("teamproxy");
+    registration::register(&s.config, &newer).unwrap();
+    let text = error_text(&call(&s.service, "gemini_task_start", json!({"prompt": "hi"})).await);
+    assert!(text.contains(GATE_CLOSED), "{text}");
+    assert!(error_text(&call(&s.service, "gemini_models", json!({})).await).contains(GATE_CLOSED));
+    assert_eq!(s.calls.asks.load(Ordering::SeqCst) + s.calls.models.load(Ordering::SeqCst), 0);
+    let st = call(&s.service, "gemini_status", json!({})).await;
+    assert_eq!(structured(&st)["registration"]["state"], "outdated");
+    assert_eq!(structured(&st)["registration"]["active"], false);
+}
+
+#[tokio::test]
+async fn broken_mcp_config_closes_the_gate() {
+    let s = setup();
+    std::fs::write(&s.config, "{oops").unwrap();
+    let text = error_text(&call(&s.service, "gemini_task_start", json!({"prompt": "hi"})).await);
+    assert!(text.contains(GATE_CLOSED), "{text}");
+    assert_eq!(std::fs::read_to_string(&s.config).unwrap(), "{oops");
+}
+
+// ── Tasks ────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_task_completes_with_its_model_effort_and_text() {
+    let s = setup();
+    let r = call(&s.service, "gemini_task_start", json!({"prompt": "sum", "model": "m-pro", "effort": "Deep-Think", "wait_seconds": 25})).await;
+    let t = structured(&r);
+    assert_eq!(t["status"], "completed");
+    assert_eq!(t["text"], "echo:sum:deep", "effort is passed on in its canonical form");
+    assert_eq!(t["model"]["id"], "m-pro");
+    assert_eq!(t["effort"], "deep");
+    assert!(t.get("hint").is_none());
+    let again = call(&s.service, "gemini_task_status", json!({"task_id": t["task_id"]})).await;
+    assert_eq!(structured(&again)["text"], "echo:sum:deep");
+}
+
+#[tokio::test]
+async fn needs_approval_is_reported_once_and_never_retried() {
+    let s = setup();
+    let r = call(&s.service, "gemini_task_start", json!({"prompt": "approve", "wait_seconds": 25})).await;
+    let t = structured(&r);
+    assert_eq!(t["status"], "needs_approval");
+    assert_eq!(t["error"]["type"], "action_required");
+    assert!(t["hint"].as_str().unwrap().contains("Gemini 웹에서 직접 확인"));
+    assert!(t.get("text").is_none());
+    let again = call(&s.service, "gemini_task_status", json!({"task_id": t["task_id"], "wait_seconds": 1})).await;
+    assert_eq!(structured(&again)["status"], "needs_approval");
+    assert_eq!(s.calls.asks.load(Ordering::SeqCst), 1, "no automatic resend");
+}
+
+#[tokio::test]
+async fn a_failed_task_keeps_its_kind() {
+    let s = setup();
+    let t = call(&s.service, "gemini_task_start", json!({"prompt": "fail", "wait_seconds": 25})).await;
+    let t = structured(&t);
+    assert_eq!(t["status"], "failed");
+    assert_eq!(t["error"]["type"], "rate_limited");
+}
+
+#[tokio::test]
+async fn a_running_task_is_collected_later() {
+    let s = setup();
+    let started = call(&s.service, "gemini_task_start", json!({"prompt": "hold"})).await;
+    let started = structured(&started).clone();
+    assert_eq!(started["status"], "running");
+    assert!(started["hint"].as_str().unwrap().contains("gemini_task_status"));
+    let id = started["task_id"].clone();
+
+    let svc = s.service.clone();
+    let id2 = id.clone();
+    let waiter = tokio::spawn(async move { call(&svc, "gemini_task_status", json!({"task_id": id2, "wait_seconds": 25})).await });
+    s.release.add_permits(1);
+    let done = within("task finishes", waiter).await.unwrap();
+    assert_eq!(structured(&done)["status"], "completed");
+    assert_eq!(structured(&done)["text"], "released");
+    assert_eq!(s.service.job_counts(), (1, 0), "the finished task holds no handle");
+    let list = call(&s.service, "gemini_task_status", json!({})).await;
+    assert_eq!(structured(&list)["tasks"][0]["task_id"], id);
+}
+
+#[tokio::test]
+async fn cancel_drops_the_web_call() {
+    let s = setup();
+    let t = call(&s.service, "gemini_task_start", json!({"prompt": "hold"})).await;
+    let id = structured(&t)["task_id"].clone();
+    wait_until("the fake web is asked", || s.calls.asks.load(Ordering::SeqCst) == 1).await;
+    let c = call(&s.service, "gemini_task_cancel", json!({"task_id": id})).await;
+    assert_eq!(structured(&c)["status"], "cancelled");
+    wait_until("the ask future is dropped", || s.calls.dropped.load(Ordering::SeqCst) == 1).await;
+    assert_eq!(s.service.job_counts(), (1, 0));
+    // Cancelling again, or a finished task, keeps it as it is.
+    let c2 = call(&s.service, "gemini_task_cancel", json!({"task_id": id})).await;
+    assert_eq!(structured(&c2)["status"], "cancelled");
+    let missing = error_text(&call(&s.service, "gemini_task_cancel", json!({"task_id": "gem-0-99"})).await);
+    assert!(missing.contains("작업이 없습니다"));
+}
+
+#[tokio::test]
+async fn running_tasks_are_capped() {
+    let s = setup();
+    for _ in 0..2 {
+        let t = call(&s.service, "gemini_task_start", json!({"prompt": "hold"})).await;
+        assert_eq!(structured(&t)["status"], "running");
+    }
+    let third = error_text(&call(&s.service, "gemini_task_start", json!({"prompt": "hold"})).await);
+    assert!(third.contains("최대 2"), "{third}");
+    s.release.add_permits(1);
+    let svc = s.service.clone();
+    wait_until("one task frees a slot", move || svc.job_counts().1 == 1).await;
+    let fourth = call(&s.service, "gemini_task_start", json!({"prompt": "quick", "wait_seconds": 25})).await;
+    assert_eq!(structured(&fourth)["status"], "completed");
+    s.release.add_permits(1);
+}
+
+#[tokio::test]
+async fn a_task_past_its_time_limit_fails_as_timed_out() {
+    let limits = Limits { task_timeout: Duration::from_millis(1), ..Limits::default() };
+    let s = setup_with(true, true, limits);
+    let t = call(&s.service, "gemini_task_start", json!({"prompt": "hold", "wait_seconds": 25})).await;
+    let t = structured(&t);
+    assert_eq!(t["status"], "failed");
+    assert_eq!(t["error"]["type"], "timed_out");
+    wait_until("the timed-out ask is dropped", || s.calls.dropped.load(Ordering::SeqCst) == 1).await;
+}
+
+#[tokio::test]
+async fn finished_tasks_are_released_at_once_and_the_map_stays_bounded() {
+    let limits = Limits { max_kept: 5, ..Limits::default() };
+    let s = setup_with(true, true, limits);
+    for i in 0..12 {
+        let t = call(&s.service, "gemini_task_start", json!({"prompt": format!("p{i}"), "wait_seconds": 25})).await;
+        assert_eq!(structured(&t)["status"], "completed");
+        assert_eq!(s.service.job_counts().1, 0, "no finished task keeps a handle (#{i})");
+    }
+    let list = call(&s.service, "gemini_task_status", json!({})).await;
+    let tasks = structured(&list)["tasks"].as_array().unwrap().len();
+    assert!(tasks <= 5, "{tasks} kept");
+    assert!(s.service.job_counts().0 <= 5);
+}
+
+// ── stdio serve ──────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn closing_stdin_cancels_running_tasks_and_ends_the_server() {
+    let s = setup();
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let (server_read, server_write) = tokio::io::split(server);
+    let svc = s.service.clone();
+    let served = tokio::spawn(serve(BufReader::new(server_read), server_write, svc));
+    let (client_read, mut client_write) = tokio::io::split(client);
+    let mut replies = BufReader::new(client_read).lines();
+
+    let start = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "gemini_task_start", "arguments": {"prompt": "hold"}}});
+    client_write.write_all(format!("{start}\n").as_bytes()).await.unwrap();
+    let line = within("start answer", replies.next_line()).await.unwrap().unwrap();
+    let reply: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(reply["result"]["structuredContent"]["status"], "running");
+
+    // A long wait does not block a ping.
+    let wait = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "gemini_task_status", "arguments": {"task_id": reply["result"]["structuredContent"]["task_id"], "wait_seconds": 25}}});
+    client_write.write_all(format!("{wait}\n{}\n", json!({"jsonrpc": "2.0", "id": 3, "method": "ping"})).as_bytes()).await.unwrap();
+    let line = within("ping answer", replies.next_line()).await.unwrap().unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["id"], 3);
+
+    client_write.shutdown().await.unwrap();
+    drop(client_write);
+    // The waiting status call answers with the cancelled task, then the server ends.
+    let line = within("wait answer", replies.next_line()).await.unwrap().unwrap();
+    let waited: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(waited["id"], 2);
+    assert_eq!(waited["result"]["structuredContent"]["status"], "cancelled");
+    within("serve ends", served).await.unwrap();
+    assert_eq!(s.calls.dropped.load(Ordering::SeqCst), 1, "the web call was dropped");
+    assert_eq!(s.service.job_counts(), (1, 0));
+    // After shutdown no new task starts.
+    registration::register(&s.config, &s.exe).unwrap();
+    let late = error_text(&call(&s.service, "gemini_task_start", json!({"prompt": "x"})).await);
+    assert!(late.contains("끝나는 중"), "{late}");
+}
+
+// ── The real binary ──────────────────────────────────────────────────────
+
+fn bin() -> &'static str {
+    env!("CARGO_BIN_EXE_teamproxy")
+}
+
+fn cli(home: &Path, config: &Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new(bin());
+    cmd.args(args)
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("XDG_CONFIG_HOME", home.join("xdg-config"))
+        .env("APPDATA", home.join("appdata"))
+        .env("LOCALAPPDATA", home.join("localappdata"))
+        .env("PATH", home.join("empty-path"))
+        .env(registration::CONFIG_ENV, config)
+        // A path that does not exist: never the real EGO browser, never PATH.
+        .env(teamproxy_platform::EGO_BROWSER_ENV, home.join("no-ego-browser"))
+        .env_remove("TEAMCLAUDE_PROVIDER")
+        .env_remove("TEAMCLAUDE_CONFIG")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    cmd
+}
+
+fn run_json(home: &Path, config: &Path, args: &[&str]) -> (i32, Value) {
+    let out = wait_child(cli(home, config, args).spawn().unwrap());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let v = serde_json::from_str(stdout.trim()).unwrap_or_else(|e| panic!("{args:?}: {e}: {stdout}"));
+    (out.status.code().unwrap_or(-1), v)
+}
+
+#[test]
+fn cli_install_status_uninstall_round_trip_keeps_other_servers() {
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join("gem").join("mcp_config.json");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(&config, r#"{"mcpServers":{"other":{"command":"/bin/o","env":{"K":"v"}}},"theme":"dark"}"#).unwrap();
+    let real_bin = std::fs::canonicalize(bin()).unwrap();
+
+    let (code, st) = run_json(home.path(), &config, &["agy", "gemini-mcp", "status", "--json"]);
+    assert_eq!((code, st["registration"]["state"].clone()), (0, json!("missing")));
+
+    let (code, inst) = run_json(home.path(), &config, &["agy", "gemini-mcp", "install", "--json"]);
+    assert_eq!(code, 0, "{inst}");
+    assert_eq!(inst["changed"], true);
+    assert_eq!(inst["registration"]["state"], "registered");
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+    let entry = &v["mcpServers"][SERVER_NAME];
+    assert_eq!(Path::new(entry["command"].as_str().unwrap()), real_bin.as_path());
+    assert_eq!(entry["args"], json!(SERVE_ARGS));
+    assert_eq!(entry.as_object().unwrap().len(), 2, "command and args only: {entry}");
+    assert_eq!(v["mcpServers"]["other"], json!({"command": "/bin/o", "env": {"K": "v"}}));
+    assert_eq!(v["theme"], "dark");
+
+    let before = std::fs::read(&config).unwrap();
+    let (code, again) = run_json(home.path(), &config, &["agy", "gemini-mcp", "install", "--json"]);
+    assert_eq!((code, again["changed"].clone()), (0, json!(false)));
+    assert_eq!(std::fs::read(&config).unwrap(), before, "a repeat install writes nothing");
+
+    let (code, un) = run_json(home.path(), &config, &["agy", "gemini-mcp", "uninstall", "--json"]);
+    assert_eq!((code, un["changed"].clone(), un["registration"]["state"].clone()), (0, json!(true), json!("missing")));
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+    assert_eq!(v, json!({"mcpServers": {"other": {"command": "/bin/o", "env": {"K": "v"}}}, "theme": "dark"}));
+    assert!(!home.path().join(".gemini").exists(), "the real default path is never touched");
+}
+
+#[test]
+fn cli_refuses_other_pools_and_foreign_entries() {
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join("mcp_config.json");
+    let out = wait_child(cli(home.path(), &config, &["gemini-mcp", "install"]).spawn().unwrap());
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Agy"), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(!config.exists());
+
+    let foreign = format!(r#"{{"mcpServers":{{"{SERVER_NAME}":{{"command":"/opt/teamproxy.py","args":["agy","gemini-mcp","serve"]}}}}}}"#);
+    std::fs::write(&config, &foreign).unwrap();
+    for sub in ["install", "uninstall"] {
+        let (code, v) = run_json(home.path(), &config, &["agy", "gemini-mcp", sub, "--json"]);
+        assert_eq!((code, v["ok"].clone()), (1, json!(false)), "{sub}: {v}");
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), foreign, "{sub} leaves it as it was");
+    }
+    let (code, st) = run_json(home.path(), &config, &["agy", "gemini-mcp", "status", "--json"]);
+    assert_eq!((code, st["registration"]["state"].clone()), (0, json!("conflict")));
+    assert!(!st.to_string().contains("teamproxy.py"), "the foreign command is not echoed: {st}");
+}
+
+#[test]
+fn serve_speaks_mcp_on_stdout_with_no_server_and_stops_at_eof() {
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join("mcp_config.json");
+    let mut child = cli(home.path(), &config, &["agy", "gemini-mcp", "serve"]).stdin(Stdio::piped()).spawn().unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        for msg in [
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}),
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "gemini_task_start", "arguments": {"prompt": "hi"}}}),
+        ] {
+            writeln!(stdin, "{msg}").unwrap();
+        }
+    } // stdin closed: the server ends
+    let out = wait_child(child);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut replies: Vec<Value> = stdout.lines().map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {l}"))).collect();
+    replies.sort_by_key(|r| r["id"].as_i64());
+    assert_eq!(replies.len(), 3, "{stdout}");
+    assert_eq!(replies[0]["result"]["protocolVersion"], "2025-03-26");
+    assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 5);
+    assert_eq!(replies[2]["result"]["isError"], true);
+    assert!(replies[2]["result"]["content"][0]["text"].as_str().unwrap().contains(GATE_CLOSED));
+    assert!(!config.exists(), "serve never writes the MCP config");
+}
