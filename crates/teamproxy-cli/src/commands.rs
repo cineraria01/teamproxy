@@ -343,6 +343,22 @@ pub async fn dispatch(argv: &[String]) -> i32 {
         println!("teamproxy {TEAMPROXY_VERSION}");
         return 0;
     }
+    // Before any command runs: `-h`/`--help` only prints that command's usage (2026-12-16
+    // `restart --help` restarted the server), and a lifecycle command refuses an argument it
+    // does not take instead of skipping it.
+    if let Some(help) = command_help(inv.pool, cmd, sub_args) {
+        println!("{help}");
+        return 0;
+    }
+    if let Err(msg) = check_command_args(cmd, sub_args) {
+        let msg = format!("[{cmd}] {msg} — 도움말: {} {cmd} --help", inv.pool.cli_name());
+        if as_json {
+            println!("{}", json_error_line("usage", &msg));
+        } else {
+            eprint_redacted(&msg);
+        }
+        return 2;
+    }
 
     // Subcommands that do not bind to a single pool config file.
     if cmd == "install" {
@@ -451,9 +467,102 @@ pub async fn dispatch(argv: &[String]) -> i32 {
     }
 }
 
+/// Commands whose arguments belong to the pool CLI: their `-h`/`--help` is the CLI's own.
+const PASSTHROUGH_COMMANDS: &[&str] = &["run", "resume"];
+
+/// `cmd`'s usage when `args` ask for it with `-h`/`--help` before `--`: that command's entries
+/// of the top-level help (`self-update` and `cli` keep their own fuller text). `None` — the
+/// command runs as before — for `run`/`resume` (the pool CLI's help), without a help request,
+/// and for an unknown command (refused as unknown).
+pub fn command_help(pool: PoolKind, cmd: &str, args: &[String]) -> Option<String> {
+    if PASSTHROUGH_COMMANDS.contains(&cmd)
+        || !before_double_dash(args).iter().any(|a| matches!(a.as_str(), "-h" | "--help"))
+    {
+        return None;
+    }
+    match cmd {
+        "self-update" => Some(self_update_help()),
+        "cli" => Some(CLI_USAGE.to_string()),
+        _ => {
+            let text = help_text(pool);
+            let entries = help_entries(&text, cmd);
+            (!entries.is_empty()).then(|| {
+                format!("사용법:\n{}\n도움말: {} --help", entries.join("\n"), pool.cli_name())
+            })
+        }
+    }
+}
+
+/// The entries of `help` (a line indented two spaces plus its deeper-indented continuation
+/// lines) whose first word names `cmd` — `enable|disable <이름>` names both.
+fn help_entries<'a>(help: &'a str, cmd: &str) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut in_entry = false;
+    for line in help.lines() {
+        let body = line.trim_start();
+        let indent = line.len() - body.len();
+        if indent == 2 {
+            in_entry = body
+                .split_whitespace()
+                .next()
+                .is_some_and(|word| word.split('|').any(|name| name == cmd));
+        } else if indent < 2 {
+            in_entry = false;
+        }
+        if in_entry {
+            out.push(line);
+        }
+    }
+    out
+}
+
+/// The arguments a server lifecycle command takes: switches, then flags with a value
+/// (`--port N` or `--port=N`). `None`: the command is not checked here.
+fn lifecycle_args(cmd: &str) -> Option<(&'static [&'static str], &'static [&'static str])> {
+    match cmd {
+        "server" => Some((&["--daemon", "--json"], &["--port", "--host", "--config"])),
+        "stop" => Some((&["--json"], &["--config"])),
+        "restart" => Some((&["--json"], &["--port", "--host", "--config"])),
+        _ => None,
+    }
+}
+
+/// `Err` naming the first argument a server lifecycle command does not take (they used to skip
+/// it, so a mistyped flag still started, stopped or restarted the server). Other commands pass.
+pub fn check_command_args(cmd: &str, args: &[String]) -> std::result::Result<(), String> {
+    let Some((switches, value_flags)) = lifecycle_args(cmd) else {
+        return Ok(());
+    };
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        let a = arg.as_str();
+        if switches.contains(&a) {
+            continue;
+        }
+        if value_flags.contains(&a) {
+            if it.next().is_none() {
+                return Err(format!("{a} 값이 없습니다"));
+            }
+            continue;
+        }
+        if value_flags
+            .iter()
+            .any(|f| a.strip_prefix(f).is_some_and(|rest| rest.starts_with('=')))
+        {
+            continue;
+        }
+        return Err(format!("알 수 없는 인자입니다: {a}"));
+    }
+    Ok(())
+}
+
 fn print_help(pool: PoolKind) {
+    println!("{}", help_text(pool));
+}
+
+fn help_text(pool: PoolKind) -> String {
     let cli = pool.cli_name();
-    println!(
+    format!(
         r#"{title} (teamproxy {TEAMPROXY_VERSION}) — 순수 Rust 멀티풀 프록시 CLI
 
 사용법:
@@ -461,14 +570,16 @@ fn print_help(pool: PoolKind) {
 
 서버 & 실행:
   server [--daemon] [--port N] [--host ADDR]   프록시 서버 시작
-  stop                                         실행 중 서버 중지
-  restart                                      서버 재시작
+  stop [--json]                                실행 중 서버 중지
+  restart [--port N] [--host ADDR] [--json]    서버 재시작
   run [-- <CLI 인자...>]                       풀 프록시를 통해 CLI 실행 (서버 자동 기동)
   resume <SESSION_ID> [-- <CLI 인자...>]       세션 재개
 
 계정 관리:
   login [--name <이름>] [--device-auth] [--json]  계정 로그인
   import [--file <경로>] [--name <이름>] [--json] 기존 로컬 로그인 가져오기
+  add --preset <openrouter|opengateway|custom> --name <이름> --api-key <키> [--url <URL>] [--json]
+      게이트웨이 풀(teamgateway) 전용: API 키 계정 추가
   reauth <이름> [--json]                          동일 계정 신원 검증 재로그인
   status [--json]                                 풀 상태 확인
   accounts [--json]                               계정 목록 확인
@@ -527,7 +638,7 @@ Gemini 웹 MCP (Antigravity · teamagy 전용):
       공식 설치기로 필요한 CLI만 설치 (이미 있으면 건너뜀, --force는 재설치·업데이트)
       풀 별칭에서는 이름 생략 가능: {cli} cli install"#,
         title = pool.display_title()
-    );
+    )
 }
 
 // ── Live server discovery & reload helper ────────────────────────────────
@@ -4991,10 +5102,6 @@ pub fn parse_cli_target(name: Option<&str>, inv: &ResolvedInvocation) -> Result<
 /// `cli status` / `cli install`.
 async fn cmd_cli(inv: &ResolvedInvocation, args: &[String]) -> i32 {
     let as_json = has_flag_before_double_dash(args, "--json");
-    if has_flag_before_double_dash(args, "--help") || has_flag_before_double_dash(args, "-h") {
-        println!("{CLI_USAGE}");
-        return 0;
-    }
     let pos = positional_args(args, &[]);
     if pos.len() > 2 {
         return usage_failure(as_json, "usage", CLI_USAGE);
@@ -5577,8 +5684,8 @@ pub fn update_server_switch_json(switch: &UpdateServerSwitch) -> Value {
     v
 }
 
-fn print_self_update_help() {
-    println!(
+fn self_update_help() -> String {
+    format!(
         "사용법: teamproxy self-update [--check] [--force] [--json]\n\
          \n\
          최신 GitHub 릴리스({RELEASE_REPO})를 확인해 Ed25519 서명과 SHA-256을 검증한 뒤\n\
@@ -5596,7 +5703,7 @@ fn print_self_update_help() {
          설치합니다. 끄기는 실행 중인 서버에도 다음 확인부터, 켜기는 서버를 다시 시작하면\n\
          적용됩니다. {DISABLE_AUTO_UPDATE_ENV}=1이면 설정과 관계없이 실행하지 않습니다.\n\
            --json    {{\"autoUpdate\":bool,\"disabledByEnv\":bool,\"path\":\"…\"}}"
-    );
+    )
 }
 
 /// `self-update --auto on|off|status` against the preferences file at `path`:
@@ -5669,10 +5776,6 @@ fn cmd_self_update_auto(own: &[String], as_json: bool) -> i32 {
 /// `teamproxy self-update [--check] [--force] [--json]`.
 async fn cmd_self_update(args: &[String]) -> i32 {
     let own = before_double_dash(args);
-    if own.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
-        print_self_update_help();
-        return 0;
-    }
     let as_json = has_flag_before_double_dash(args, "--json");
     if own.iter().any(|a| a == "--auto" || a.starts_with("--auto=")) {
         return cmd_self_update_auto(own, as_json);
@@ -5826,6 +5929,95 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
+    }
+
+    /// Every dispatched command with `--help`: state-changing and read-only ones print their own
+    /// entries of the top-level help and run nothing; `run`/`resume` hand it to the pool CLI;
+    /// after `--` it is not teamproxy's; an unknown command stays unknown.
+    #[test]
+    fn command_help_covers_every_command_but_the_pool_cli_passthrough() {
+        let help = |cmd: &str, args: &[&str]| command_help(PoolKind::Anthropic, cmd, &s(args));
+        for (cmd, entry) in [
+            ("server", "server [--daemon]"),
+            ("stop", "stop [--json]"),
+            ("restart", "restart [--port N]"),
+            ("login", "login [--name"),
+            ("add", "add --preset <openrouter|opengateway|custom>"),
+            ("import", "import [--file"),
+            ("reauth", "reauth <이름>"),
+            ("api", "api <METHOD>"),
+            ("status", "status [--json]"),
+            ("accounts", "accounts [--json]"),
+            ("remove", "remove <이름>"),
+            ("enable", "enable|disable <이름>"),
+            ("disable", "enable|disable <이름>"),
+            ("priority", "priority <이름>"),
+            ("rename", "rename <번호|이름>"),
+            ("use", "use <번호|이름|auto>"),
+            ("reload", "reload [--json]"),
+            ("subscription", "subscription <이름>"),
+            ("env", "env "),
+            ("byok", "byok auth clear"),
+            ("remote", "remote on"),
+            ("statusline", "statusline [--mcp]"),
+            ("install", "install [--pools"),
+            ("uninstall", "uninstall [--pools"),
+            ("doctor", "doctor [--json]"),
+            ("gui", "gui "),
+            ("gemini-mcp", "gemini-mcp relay install"),
+            ("self-update", "self-update --auto on|off|status"),
+            ("cli", "cli install <claude"),
+        ] {
+            for flag in ["--help", "-h"] {
+                let out = help(cmd, &["--json", flag]).unwrap_or_else(|| panic!("{cmd} {flag}: no help"));
+                assert!(out.contains(entry), "{cmd} {flag}: {out}");
+            }
+        }
+        // Only the asked command's entries (the top-level `server` line is not in `restart`'s).
+        let restart = help("restart", &["--help"]).unwrap();
+        assert!(!restart.contains("server [--daemon]") && !restart.contains("stop [--json]"), "{restart}");
+        assert!(restart.contains("도움말: teamclaude --help"), "{restart}");
+        // A subcommand word before the flag still asks for help (`gemini-mcp install --help`).
+        assert!(help("gemini-mcp", &["install", "--help"]).is_some());
+        assert!(help("byok", &["rotate", "--shared", "-h"]).is_some());
+        // The pool CLI's own help, a help flag after `--`, no flag, an unknown command: no help.
+        assert_eq!(help("run", &["--help"]), None);
+        assert_eq!(help("resume", &["abc", "-h"]), None);
+        assert_eq!(help("restart", &["--", "--help"]), None);
+        assert_eq!(help("restart", &["--json"]), None);
+        assert_eq!(help("start", &["--help"]), None);
+    }
+
+    #[test]
+    fn lifecycle_commands_refuse_arguments_they_do_not_take() {
+        let check = |cmd: &str, args: &[&str]| check_command_args(cmd, &s(args));
+        assert_eq!(check("server", &["--daemon", "--port", "0", "--host", "127.0.0.1", "--config", "/c.json", "--json"]), Ok(()));
+        assert_eq!(check("server", &["--port=0", "--host=::1", "--config=/c.json"]), Ok(()));
+        assert_eq!(check("restart", &["--json", "--port", "0", "--config", "/c.json"]), Ok(()));
+        assert_eq!(check("stop", &["--json", "--config", "/c.json"]), Ok(()));
+        assert_eq!(check("stop", &[]), Ok(()));
+        // What a daemon child and an OS service are started with (`<pool> server …`).
+        let launch = ServerLaunch { cli_bin: PathBuf::from("/x"), port_override: Some(0), host_override: Some("::1".into()) };
+        let child = launch.server_args(PoolKind::Codex, Path::new("/c.json"));
+        assert_eq!(check("server", &child[2..].iter().map(String::as_str).collect::<Vec<_>>()), Ok(()));
+        let svc = service_program_args(PoolKind::Codex, Path::new("/c.json"));
+        assert_eq!(check("server", &svc[2..].iter().map(String::as_str).collect::<Vec<_>>()), Ok(()));
+        for (cmd, args, bad) in [
+            ("restart", &["--bogus"][..], "--bogus"),
+            ("restart", &["now"], "now"),
+            ("restart", &["--daemon"], "--daemon"),
+            ("stop", &["--port", "1"], "--port"),
+            ("stop", &["--force"], "--force"),
+            ("server", &["--prot", "1"], "--prot"),
+            ("server", &["--", "--port", "1"], "--"),
+            ("restart", &["--port"], "--port 값이 없습니다"),
+        ] {
+            let err = check(cmd, args).expect_err(&format!("{cmd} {args:?}"));
+            assert!(err.contains(bad), "{cmd} {args:?}: {err}");
+        }
+        // Other commands are not checked here.
+        assert_eq!(check("status", &["--whatever"]), Ok(()));
+        assert_eq!(check("run", &["--model", "x"]), Ok(()));
     }
 
     #[test]

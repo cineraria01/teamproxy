@@ -2297,3 +2297,98 @@ fn run_in_local_mode_hands_over_and_the_started_daemon_outlives_the_cli() {
     assert_eq!(sj["stopped"], true, "daemon must outlive the CLI: {sj}");
     assert_eq!(sj["pid"], state.pid, "{sj}");
 }
+
+/// 2026-12-16: `teamclaude restart --help` restarted the real server — the lifecycle commands
+/// read their flags with a lookup that skipped anything else. `-h`/`--help` before `--` now
+/// prints that command's usage and touches nothing, and an argument a lifecycle command does
+/// not take stops it with exit 2 naming the argument. A daemon on a temp config (`--port 0`)
+/// plays the running server; its `.server.json` (pid, port) must be unchanged after each call.
+#[test]
+fn lifecycle_help_and_unknown_arguments_never_touch_the_server() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("teamclaude.json");
+    let mut cfg = lifecycle_config(PoolKind::Anthropic);
+    cfg.proxy.port = closed_port();
+    save_config_atomic(&cfg_path, &cfg).unwrap();
+    let cfg_s = cfg_path.to_str().unwrap();
+    let _guard = ServerGuard::new(tmp.path(), &cfg_path);
+    let state = || teamproxy_core::config::read_server_state(&cfg_path).map(|s| (s.pid, s.port));
+    let call = |args: &[&str]| {
+        let mut all: Vec<&str> = args.to_vec();
+        all.extend(["--config", cfg_s]);
+        let out = wait_child_or_kill(spawn_cli(tmp.path(), &cfg_path, &all));
+        out.unwrap_or_else(|| panic!("{args:?} kept running (it started a server instead of printing help)"))
+    };
+    let text = |out: &std::process::Output| {
+        (String::from_utf8_lossy(&out.stdout).to_string(), String::from_utf8_lossy(&out.stderr).to_string())
+    };
+
+    // No server yet: `server --help` (which used to run a foreground server) starts nothing.
+    for args in [&["server", "--help"][..], &["server", "-h"], &["server", "--daemon", "--port", "0", "--help"]] {
+        let out = call(args);
+        let (so, se) = text(&out);
+        assert_eq!(out.status.code(), Some(0), "{args:?} stdout: {so} stderr: {se}");
+        assert!(so.contains("server [--daemon]"), "{args:?} prints the server usage line: {so}");
+        assert!(!so.contains("restart"), "{args:?} only the server line: {so}");
+        assert_eq!(state(), None, "{args:?} started a server");
+    }
+    // An argument `server` does not take: exit 2 naming it, nothing started.
+    let out = call(&["server", "--bogus"]);
+    let (so, se) = text(&out);
+    assert_eq!(out.status.code(), Some(2), "stdout: {so} stderr: {se}");
+    assert!(se.contains("--bogus"), "names the unknown argument: {se}");
+    assert_eq!(state(), None, "server --bogus started a server");
+
+    // The running server every following call must leave alone.
+    let up = call(&["server", "--daemon", "--port", "0"]);
+    assert!(up.status.success(), "stderr: {}", String::from_utf8_lossy(&up.stderr));
+    let before = state().expect("daemon wrote .server.json");
+
+    for (args, line) in [
+        (&["restart", "--help"][..], "restart"),
+        (&["restart", "-h"], "restart"),
+        (&["restart", "--json", "--help"], "restart"),
+        (&["restart", "--port", "0", "-h"], "restart"),
+        (&["stop", "--help"], "stop"),
+        (&["stop", "-h"], "stop"),
+    ] {
+        let out = call(args);
+        let (so, se) = text(&out);
+        assert_eq!(out.status.code(), Some(0), "{args:?} stdout: {so} stderr: {se}");
+        assert!(so.lines().any(|l| l.trim_start().starts_with(line)), "{args:?} prints the {line} usage line: {so}");
+        assert!(!so.contains("server [--daemon]"), "{args:?} only its own line: {so}");
+        assert_eq!(state(), Some(before), "{args:?} touched the running server");
+    }
+
+    // Unknown arguments of the lifecycle commands: exit 2, one line naming it, server untouched.
+    for (args, bad) in [
+        (&["restart", "--bogus"][..], "--bogus"),
+        (&["restart", "now"], "now"),
+        (&["stop", "--force"], "--force"),
+        (&["stop", "--port", "1"], "--port"),
+    ] {
+        let out = call(args);
+        let (so, se) = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{args:?} stdout: {so} stderr: {se}");
+        assert!(se.contains(bad), "{args:?} names {bad}: {se}");
+        assert_eq!(state(), Some(before), "{args:?} touched the running server");
+    }
+    // `--json` callers get the one JSON error line (`usage`), still exit 2.
+    let out = call(&["restart", "--json", "--bogus"]);
+    assert_eq!(out.status.code(), Some(2));
+    let j: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(j["ok"], false, "{j}");
+    assert_eq!(j["error"], "usage", "{j}");
+    assert!(j["message"].as_str().unwrap_or_default().contains("--bogus"), "{j}");
+    assert_eq!(state(), Some(before), "restart --json --bogus touched the running server");
+
+    // `start` is no command: refused as before (exit 1), server untouched.
+    let out = call(&["start", "--help"]);
+    assert_eq!(out.status.code(), Some(1), "stdout: {}", String::from_utf8_lossy(&out.stdout));
+    assert_eq!(state(), Some(before), "start --help touched the running server");
+
+    // The help request is for teamproxy only before `--`: known flags still restart for real.
+    let restart = call(&["restart", "--json", "--port", "0"]);
+    assert!(restart.status.success(), "stderr: {}", String::from_utf8_lossy(&restart.stderr));
+    assert_ne!(state().map(|s| s.0), Some(before.0), "a real restart starts a new process");
+}
