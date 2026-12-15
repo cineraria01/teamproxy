@@ -9,7 +9,16 @@ use iced::widget::{button, column, container, row, rule, scrollable, space, text
 use iced::{Alignment, Element, Length};
 use teamproxy_core::updater::UpdateStage;
 
+pub const SIDEBAR_SCROLL_ID: iced::widget::Id = iced::widget::Id::new("teamproxy-sidebar-scroll");
+
 pub fn view(state: &AppState) -> Element<'_, Message> {
+    view_with_renderer(state)
+}
+
+pub(crate) fn view_with_renderer<'a, R>(state: &'a AppState) -> Element<'a, Message, iced::Theme, R>
+where
+    R: iced::advanced::text::Renderer + 'a,
+{
     let mode = state.theme_mode;
     let p = theme::palette(mode);
 
@@ -192,7 +201,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
         .map(|dt| dt.with_timezone(&chrono::Local).format("%H:%M:%S").to_string())
         .unwrap_or_else(|| "-".to_string());
 
-    let footer_row: Element<'_, Message> = if let Some(ref busy) = state.busy_action {
+    let footer_row: Element<'a, Message, iced::Theme, R> = if let Some(ref busy) = state.busy_action {
         container(text(busy).size(10).color(p.accent))
             .width(Length::Fill)
             .padding([5, 8])
@@ -228,6 +237,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
         .spacing(10)
         .width(Length::Fill),
     )
+    .id(SIDEBAR_SCROLL_ID)
     .direction(scrollable::Direction::Vertical(
         scrollable::Scrollbar::new().width(4).scroller_width(4).margin(1),
     ))
@@ -248,7 +258,14 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
 }
 
 /// Small dim section heading with an optional right-side hint.
-fn section_label<'a>(p: theme::PaletteColors, title: &'a str, hint: &'a str) -> Element<'a, Message> {
+fn section_label<'a, R>(
+    p: theme::PaletteColors,
+    title: &'a str,
+    hint: &'a str,
+) -> Element<'a, Message, iced::Theme, R>
+where
+    R: iced::advanced::text::Renderer + 'a,
+{
     row![
         text(title).size(11).color(p.text_dim),
         space::horizontal(),

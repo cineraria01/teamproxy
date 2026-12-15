@@ -11,13 +11,13 @@ pub mod sidebar;
 pub mod usage;
 
 use crate::state::{AppState, Message, NavTab};
-use crate::theme;
+use crate::theme::{self, AppThemeMode};
 use iced::widget::{column, container, row, scrollable, stack};
 use iced::{Alignment, Element, Length};
 
-pub fn view(state: &AppState) -> Element<'_, Message> {
-    let mode = state.theme_mode;
+pub const MAIN_SCROLL_ID: iced::widget::Id = iced::widget::Id::new("teamproxy-main-scroll");
 
+pub fn view(state: &AppState) -> Element<'_, Message> {
     let main_content: Element<'_, Message> = match state.nav_tab {
         NavTab::Dashboard => dashboard::view(state),
         NavTab::Usage => usage::view(state),
@@ -26,7 +26,42 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
         NavTab::Install => install::view(state),
     };
 
+    compose_root(
+        state,
+        sidebar::view(state),
+        install::update_banner(state),
+        main_content,
+        state.add_modal.as_ref().map(|m| modals::add_account_modal(state, m)),
+        state.confirm_modal.as_ref().map(|c| modals::confirm_modal(state.theme_mode, c)),
+    )
+}
+
+/// Zero-sized placeholder whose `size_hint` is `(Shrink, Shrink)` — never `is_void()` — so
+/// `Column::push` and `Stack::push` always keep a fixed child slot. Keeps iced 0.14's positional
+/// `Tree::diff` from shifting sibling indices (which resets `Scrollable` offsets and modal inputs)
+/// while taking 0px of layout space and intercepting no pointer events.
+fn empty_slot<'a, R>() -> Element<'a, Message, iced::Theme, R>
+where
+    R: iced::advanced::text::Renderer + 'a,
+{
+    column![].into()
+}
+
+fn compose_root<'a, R>(
+    state: &'a AppState,
+    sidebar_view: Element<'a, Message, iced::Theme, R>,
+    update_banner: Option<Element<'a, Message, iced::Theme, R>>,
+    main_content: Element<'a, Message, iced::Theme, R>,
+    add_modal: Option<Element<'a, Message, iced::Theme, R>>,
+    confirm_modal: Option<Element<'a, Message, iced::Theme, R>>,
+) -> Element<'a, Message, iced::Theme, R>
+where
+    R: iced::advanced::text::Renderer + 'a,
+{
+    let mode: AppThemeMode = state.theme_mode;
+
     let main_scroll = scrollable(container(main_content).padding(24).width(Length::Fill))
+        .id(MAIN_SCROLL_ID)
         .direction(scrollable::Direction::Vertical(
             scrollable::Scrollbar::new()
                 .width(5)
@@ -37,42 +72,636 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
         .width(Length::Fill)
         .height(Length::Fill);
     // "새 버전이 준비되었습니다" banner pinned at the top of the main area (does not scroll).
-    let main_column = match install::update_banner(state) {
-        Some(banner) => column![banner, main_scroll],
-        None => column![main_scroll],
-    };
-    let main_pane = container(main_column.width(Length::Fill).height(Length::Fill))
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .style(theme::app_bg_style(mode));
+    // Always keep `[banner_slot, main_scroll]` in fixed slots so showing/hiding the banner never
+    // shifts `main_scroll` between index 0 and index 1 in iced's positional `Tree::diff`.
+    let banner_slot = update_banner.unwrap_or_else(empty_slot);
+    let main_column = column![banner_slot, main_scroll]
+        .width(Length::Fill)
+        .height(Length::Fill);
+    let main_pane = container(main_column)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(theme::app_bg_style(mode));
 
-    let base_layout: Element<'_, Message> = row![sidebar::view(state), main_pane]
+    let base_layout: Element<'a, Message, iced::Theme, R> = row![sidebar_view, main_pane]
         .width(Length::Fill)
         .height(Length::Fill)
         .into();
 
-    let mut layers: Vec<Element<'_, Message>> = vec![base_layout];
-
-    if let Some(ref toast) = state.toast {
-        let toast_overlay = container(modals::toast_banner(mode, toast))
+    let toast_slot: Element<'a, Message, iced::Theme, R> = match state.toast {
+        Some(ref toast) => container(modals::toast_banner(mode, toast))
             .width(Length::Fill)
             .height(Length::Fill)
             .padding(20)
             .align_x(Alignment::End)
-            .align_y(Alignment::End);
-        layers.push(toast_overlay.into());
-    }
+            .align_y(Alignment::End)
+            .into(),
+        None => empty_slot(),
+    };
+    let add_modal_slot = add_modal.unwrap_or_else(empty_slot);
+    let confirm_modal_slot = confirm_modal.unwrap_or_else(empty_slot);
 
-    if let Some(ref modal) = state.add_modal {
-        layers.push(modals::add_account_modal(state, modal));
-    }
-
-    if let Some(ref confirm) = state.confirm_modal {
-        layers.push(modals::confirm_modal(mode, confirm));
-    }
-
-    stack(layers)
+    // Fixed 4-layer stack keeps base layout at index 0 and each overlay at a stable index so a
+    // toast appearing or expiring never resets an open modal's widget state.
+    stack([base_layout, toast_slot, add_modal_slot, confirm_modal_slot])
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
+}
+
+#[cfg(all(test, debug_assertions))]
+mod tests {
+    use super::*;
+    use crate::backend::{
+        DashboardSnapshot, GeminiAccountsScanOutcome, GeminiMcpRegistration, GeminiMcpStatusVm,
+        GeminiScanSetupOutcome, ScanMcpSetup, ScanRelaySetup,
+    };
+    use iced::advanced::clipboard;
+    use iced::advanced::layout::{self, Layout};
+    use iced::advanced::widget::operation::{self, Operation};
+    use iced::advanced::widget::{Id, Tree};
+    use iced::advanced::Shell;
+    use iced::widget::{column, space, text_input};
+    use iced::{mouse, Event, Point, Rectangle, Size, Theme, Vector};
+    use teamproxy_core::config::PoolKind;
+    use teamproxy_core::gemini_mcp::registration::Registration;
+    use teamproxy_core::gemini_mcp::{
+        AccountHealth, AccountMode, AccountPublicView, RelaySessionState, RelayStatus,
+    };
+    use teamproxy_core::updater::UpdateStage;
+
+    const WINDOW: Size = Size::new(1180.0, 640.0);
+
+    #[derive(Default)]
+    struct RootUi {
+        tree: Option<Tree>,
+    }
+
+    #[derive(Debug, Clone)]
+    struct ScrollInfo {
+        id: Option<Id>,
+        bounds: Rectangle,
+        content_bounds: Rectangle,
+        translation: Vector,
+    }
+
+    #[derive(Default)]
+    struct ScrollProbe {
+        found: Vec<ScrollInfo>,
+    }
+
+    impl Operation for ScrollProbe {
+        fn container(&mut self, _id: Option<&Id>, _bounds: Rectangle) {}
+
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            operate(self);
+        }
+
+        fn scrollable(
+            &mut self,
+            id: Option<&Id>,
+            bounds: Rectangle,
+            content_bounds: Rectangle,
+            translation: Vector,
+            _state: &mut dyn operation::Scrollable,
+        ) {
+            self.found.push(ScrollInfo {
+                id: id.cloned(),
+                bounds,
+                content_bounds,
+                translation,
+            });
+        }
+    }
+
+    impl RootUi {
+        fn prepare_sized<M>(
+            &mut self,
+            root: &mut Element<'_, M, Theme, ()>,
+            size: Size,
+        ) -> (&mut Tree, layout::Node) {
+            let tree = self.tree.get_or_insert_with(|| Tree::new(root.as_widget()));
+            tree.diff(root.as_widget());
+            let node = root
+                .as_widget_mut()
+                .layout(tree, &(), &layout::Limits::new(Size::ZERO, size));
+            (tree, node)
+        }
+
+        fn prepare<M>(&mut self, root: &mut Element<'_, M, Theme, ()>) -> (&mut Tree, layout::Node) {
+            self.prepare_sized(root, WINDOW)
+        }
+
+        fn probe_scrollables_sized<M>(
+            &mut self,
+            mut root: Element<'_, M, Theme, ()>,
+            size: Size,
+        ) -> Vec<ScrollInfo> {
+            let (tree, node) = self.prepare_sized(&mut root, size);
+            let mut probe = ScrollProbe::default();
+            root.as_widget_mut()
+                .operate(tree, Layout::new(&node), &(), &mut probe);
+            probe.found
+        }
+
+        fn probe_scrollables<M>(&mut self, root: Element<'_, M, Theme, ()>) -> Vec<ScrollInfo> {
+            self.probe_scrollables_sized(root, WINDOW)
+        }
+
+        fn send_event_sized<M>(
+            &mut self,
+            mut root: Element<'_, M, Theme, ()>,
+            size: Size,
+            event: Event,
+            at: Point,
+        ) -> Vec<M> {
+            let (tree, node) = self.prepare_sized(&mut root, size);
+            let mut messages = Vec::new();
+            let mut shell = Shell::new(&mut messages);
+            root.as_widget_mut().update(
+                tree,
+                &event,
+                Layout::new(&node),
+                mouse::Cursor::Available(at),
+                &(),
+                &mut clipboard::Null,
+                &mut shell,
+                &Rectangle::with_size(size),
+            );
+            messages
+        }
+
+        fn wheel_scroll_sized<M>(
+            &mut self,
+            root: Element<'_, M, Theme, ()>,
+            size: Size,
+            at: Point,
+            delta_y: f32,
+        ) {
+            let event = Event::Mouse(mouse::Event::WheelScrolled {
+                delta: mouse::ScrollDelta::Pixels { x: 0.0, y: delta_y },
+            });
+            let _ = self.send_event_sized(root, size, event, at);
+        }
+
+        fn wheel_scroll<M>(
+            &mut self,
+            root: Element<'_, M, Theme, ()>,
+            at: Point,
+            delta_y: f32,
+        ) {
+            self.wheel_scroll_sized(root, WINDOW, at, delta_y);
+        }
+
+        fn operate<M, T>(
+            &mut self,
+            mut root: Element<'_, M, Theme, ()>,
+            operation: &mut dyn Operation<T>,
+        ) {
+            let (tree, node) = self.prepare(&mut root);
+            let mut boxed = operation::black_box(operation);
+            root.as_widget_mut()
+                .operate(tree, Layout::new(&node), &(), &mut boxed);
+        }
+    }
+
+    fn agy_state() -> AppState {
+        let mut st = AppState::initial();
+        st.selected_pool = PoolKind::Agy;
+        st.nav_tab = NavTab::Dashboard;
+        let seq = st.gemini_mcp.begin_read().unwrap();
+        st.gemini_mcp.apply_status(
+            seq,
+            GeminiMcpStatusVm {
+                registration: Ok(Some(Registration::Missing)),
+                ego_installed: true,
+                accounts: Ok(Vec::new()),
+                relay: RelayStatus {
+                    plugin_name: teamproxy_core::gemini_mcp::relay::PLUGIN_NAME.to_string(),
+                    agy_available: true,
+                    staged: false,
+                    installed: false,
+                    enabled: false,
+                    detail: String::new(),
+                    model_commands: Vec::new(),
+                },
+                relay_default: RelaySessionState::default(),
+            },
+        );
+        st
+    }
+
+    fn sample_accounts() -> Vec<AccountPublicView> {
+        vec![
+            AccountPublicView {
+                n: 1,
+                profile_id: "Profile 1".to_string(),
+                profile_name: "메인".to_string(),
+                masked_email: "al…@example.com".to_string(),
+                mode: AccountMode::Agent,
+                enabled: true,
+                priority: 1,
+                status: AccountHealth::Ready,
+                status_reason: String::new(),
+                model_count: 4,
+                models: Vec::new(),
+                last_checked_ms: 1_700_000_000_000,
+            },
+            AccountPublicView {
+                n: 2,
+                profile_id: "Profile 2".to_string(),
+                profile_name: "보조".to_string(),
+                masked_email: "be…@example.com".to_string(),
+                mode: AccountMode::Chat,
+                enabled: true,
+                priority: 2,
+                status: AccountHealth::Ready,
+                status_reason: String::new(),
+                model_count: 2,
+                models: Vec::new(),
+                last_checked_ms: 1_700_000_000_000,
+            },
+        ]
+    }
+
+    fn agy_root<'a>(
+        st: &'a AppState,
+        add_modal: Option<Element<'a, Message, Theme, ()>>,
+    ) -> Element<'a, Message, Theme, ()> {
+        // Tall dashboard content above the bottom Gemini 웹 MCP card so the main pane must scroll.
+        let main_content: Element<'a, Message, Theme, ()> = column![
+            space().height(900),
+            crate::views::gemini_mcp::card(st.theme_mode, &st.gemini_mcp),
+            space().height(120),
+        ]
+        .spacing(16)
+        .width(Length::Fill)
+        .into();
+        compose_root(
+            st,
+            sidebar::view_with_renderer(st),
+            install::update_banner_with_renderer(st),
+            main_content,
+            add_modal,
+            None,
+        )
+    }
+
+    fn find_main_scroll(scrolls: &[ScrollInfo]) -> &ScrollInfo {
+        scrolls
+            .iter()
+            .find(|s| s.id.as_ref() == Some(&MAIN_SCROLL_ID))
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected main scrollable with fixed Id {MAIN_SCROLL_ID:?}, found: {scrolls:?}"
+                )
+            })
+    }
+
+    #[test]
+    fn main_scroll_has_fixed_id_and_survives_update_banner_toggle() {
+        let mut st = agy_state();
+        let mut ui = RootUi::default();
+
+        let initial = ui.probe_scrollables(agy_root(&st, None));
+        let main = find_main_scroll(&initial);
+        assert!(
+            main.bounds.y.abs() <= 0.5 && (main.bounds.height - WINDOW.height).abs() <= 0.5,
+            "empty banner slot must take 0px height, got bounds={:?}",
+            main.bounds
+        );
+        assert!(
+            main.content_bounds.height > main.bounds.height,
+            "content must overflow viewport to test scrolling"
+        );
+        let scroll_pt = Point::new(main.bounds.x + 120.0, main.bounds.y + 120.0);
+
+        ui.wheel_scroll(agy_root(&st, None), scroll_pt, -420.0);
+        let after_scroll = ui.probe_scrollables(agy_root(&st, None));
+        let y_before = find_main_scroll(&after_scroll).translation.y;
+        assert!(
+            (y_before - 420.0).abs() <= 1.0,
+            "expected scrolled offset ~420, got {y_before}"
+        );
+
+        // Update banner appears (None -> Some) while the user is scrolled down.
+        st.self_update.stage = UpdateStage::Ready {
+            version: "2.0.36".to_string(),
+        };
+        let with_banner = ui.probe_scrollables(agy_root(&st, None));
+        let main_with_banner = find_main_scroll(&with_banner);
+        assert!(
+            main_with_banner.bounds.y > 0.0,
+            "visible update banner must sit above the main scrollable"
+        );
+        let y_with_banner = main_with_banner.translation.y;
+        assert!(
+            (y_with_banner - y_before).abs() <= 1.0,
+            "main scroll jumped when update banner appeared: before={y_before}, after={y_with_banner}"
+        );
+
+        // Deferring the update hides the banner (Some -> None); scroll must still hold.
+        let _ = st.update(Message::DeferUpdate);
+        let without_banner = ui.probe_scrollables(agy_root(&st, None));
+        let main_after_hide = find_main_scroll(&without_banner);
+        assert!(
+            main_after_hide.bounds.y.abs() <= 0.5,
+            "hidden banner slot must collapse back to 0px"
+        );
+        let y_after_hide = main_after_hide.translation.y;
+        assert!(
+            (y_after_hide - y_before).abs() <= 1.0,
+            "main scroll jumped when update banner disappeared: before={y_before}, after={y_after_hide}"
+        );
+    }
+
+    #[test]
+    fn main_scroll_survives_gemini_card_actions_and_periodic_refresh() {
+        let mut st = agy_state();
+        let mut ui = RootUi::default();
+
+        let initial = ui.probe_scrollables(agy_root(&st, None));
+        let main = find_main_scroll(&initial);
+        let scroll_pt = Point::new(main.bounds.x + 120.0, main.bounds.y + 120.0);
+        ui.wheel_scroll(agy_root(&st, None), scroll_pt, -450.0);
+        let y_target = find_main_scroll(&ui.probe_scrollables(agy_root(&st, None)))
+            .translation
+            .y;
+        assert!((y_target - 450.0).abs() <= 1.0);
+
+        let assert_kept = |ui: &mut RootUi, st: &AppState, step: &str| {
+            let scrolls = ui.probe_scrollables(agy_root(st, None));
+            let y = find_main_scroll(&scrolls).translation.y;
+            assert!(
+                (y - y_target).abs() <= 1.0,
+                "main scroll jumped at `{step}`: expected {y_target}, got {y}"
+            );
+        };
+
+        // 1. Scan start ("EGO에서 계정 찾기" -> Scanning line added, buttons disabled).
+        assert!(st.gemini_mcp.begin_scan());
+        assert_kept(&mut ui, &st, "scan start");
+
+        // 2. Periodic 2s refresh tick + snapshot arrival while scan is running.
+        let _ = st.update(Message::TickRefresh);
+        assert_kept(&mut ui, &st, "tick refresh during scan");
+        st.apply_snapshot(
+            st.selected_seq + 1,
+            DashboardSnapshot {
+                overviews: st.overviews.clone(),
+                detail: st.detail.clone(),
+                shared_byok: st.shared_byok.clone(),
+                install: None,
+            },
+        );
+        assert_kept(&mut ui, &st, "snapshot loaded during scan");
+
+        // 3. Scan finished (accounts populated, registration + relay installed, toast shown).
+        let registered: GeminiMcpRegistration = Ok(Some(Registration::Registered {
+            current: true,
+            disabled: false,
+        }));
+        let installed_relay = RelayStatus {
+            plugin_name: teamproxy_core::gemini_mcp::relay::PLUGIN_NAME.to_string(),
+            agy_available: true,
+            staged: true,
+            installed: true,
+            enabled: true,
+            detail: String::new(),
+            model_commands: vec!["/gemini-web-auto".to_string(), "/gemini-web-neon".to_string()],
+        };
+        let _ = st.update(Message::GeminiAccountsScanFinished(
+            GeminiAccountsScanOutcome::Done {
+                accounts: sample_accounts(),
+                ready: 2,
+                needs_login: 0,
+                failed: 0,
+                registration: Some(registered.clone()),
+                relay: Some(installed_relay.clone()),
+                setup: Some(GeminiScanSetupOutcome {
+                    mcp: ScanMcpSetup::Registered,
+                    relay: Some(ScanRelaySetup::Installed { model_commands: 2 }),
+                }),
+            },
+        ));
+        assert!(st.toast.is_some());
+        assert_kept(&mut ui, &st, "scan finished with toast");
+
+        // 4. Toast auto-expires on a later periodic snapshot.
+        if let Some(ref mut t) = st.toast {
+            t.created_at_ms = 0;
+        }
+        st.apply_snapshot(
+            st.selected_seq + 2,
+            DashboardSnapshot {
+                overviews: st.overviews.clone(),
+                detail: st.detail.clone(),
+                shared_byok: st.shared_byok.clone(),
+                install: None,
+            },
+        );
+        assert!(st.toast.is_none());
+        assert_kept(&mut ui, &st, "toast expired on periodic refresh");
+
+        // 5. MCP unregister -> register.
+        let seq = st
+            .gemini_mcp
+            .begin_action(crate::state::GeminiRegAction::Unregister)
+            .unwrap();
+        assert_kept(&mut ui, &st, "mcp unregister start");
+        let _ = st.update(Message::GeminiMcpActionFinished(
+            seq,
+            Ok(Some(Registration::Missing)),
+        ));
+        assert_kept(&mut ui, &st, "mcp unregister finished");
+        let seq = st
+            .gemini_mcp
+            .begin_action(crate::state::GeminiRegAction::Register)
+            .unwrap();
+        assert_kept(&mut ui, &st, "mcp register start");
+        let _ = st.update(Message::GeminiMcpActionFinished(seq, registered));
+        assert_kept(&mut ui, &st, "mcp register finished");
+
+        // 6. Relay uninstall -> install.
+        assert!(st
+            .gemini_mcp
+            .begin_relay_action(crate::state::GeminiRelayAction::Uninstall));
+        assert_kept(&mut ui, &st, "relay uninstall start");
+        let _ = st.update(Message::GeminiRelayActionFinished(Ok(RelayStatus {
+            installed: false,
+            enabled: false,
+            staged: false,
+            model_commands: Vec::new(),
+            ..installed_relay.clone()
+        })));
+        assert_kept(&mut ui, &st, "relay uninstall finished");
+        assert!(st
+            .gemini_mcp
+            .begin_relay_action(crate::state::GeminiRelayAction::Install));
+        assert_kept(&mut ui, &st, "relay install start");
+        let _ = st.update(Message::GeminiRelayActionFinished(Ok(installed_relay)));
+        assert_kept(&mut ui, &st, "relay install finished");
+
+        // 7. Always-relay default toggle on -> off.
+        assert!(st.gemini_mcp.begin_relay_default_edit());
+        assert_kept(&mut ui, &st, "always-relay toggle start");
+        let _ = st.update(Message::GeminiRelayDefaultFinished(Ok(RelaySessionState {
+            enabled: true,
+            ..Default::default()
+        })));
+        assert_kept(&mut ui, &st, "always-relay toggle on finished");
+        assert!(st.gemini_mcp.begin_relay_default_edit());
+        let _ = st.update(Message::GeminiRelayDefaultFinished(Ok(RelaySessionState {
+            enabled: false,
+            ..Default::default()
+        })));
+        assert_kept(&mut ui, &st, "always-relay toggle off finished");
+
+        // 8. Sidebar busy_action badge and update banner toggle on/off while scrolled down.
+        st.busy_action = Some("작업 처리 중...".to_string());
+        assert_kept(&mut ui, &st, "busy_action shown");
+        st.self_update.stage = UpdateStage::Ready {
+            version: "2.0.36".to_string(),
+        };
+        assert_kept(&mut ui, &st, "update banner shown while busy");
+        let _ = st.update(Message::DeferUpdate);
+        st.busy_action = None;
+        assert_kept(&mut ui, &st, "busy_action and banner cleared");
+    }
+
+    #[test]
+    fn sidebar_scroll_has_fixed_id_and_survives_busy_action_and_refresh() {
+        let mut st = agy_state();
+        let mut ui = RootUi::default();
+        // Compact window height so the sidebar scrollable overflows even under the `()` null
+        // text renderer (which measures text height as 0, leaving only padding/spacing/rules).
+        let compact = Size::new(960.0, 200.0);
+
+        let initial = ui.probe_scrollables_sized(agy_root(&st, None), compact);
+        let sidebar = initial
+            .iter()
+            .find(|s| s.id.as_ref() == Some(&sidebar::SIDEBAR_SCROLL_ID))
+            .expect("sidebar scrollable must have fixed SIDEBAR_SCROLL_ID");
+        assert!(
+            sidebar.content_bounds.height > sidebar.bounds.height,
+            "sidebar content must overflow compact viewport"
+        );
+        let pt = Point::new(sidebar.bounds.x + 40.0, sidebar.bounds.y + 60.0);
+        ui.wheel_scroll_sized(agy_root(&st, None), compact, pt, -100.0);
+
+        let read_sidebar_y = |ui: &mut RootUi, st: &AppState| -> f32 {
+            ui.probe_scrollables_sized(agy_root(st, None), compact)
+                .into_iter()
+                .find(|s| s.id.as_ref() == Some(&sidebar::SIDEBAR_SCROLL_ID))
+                .expect("sidebar scrollable missing")
+                .translation
+                .y
+        };
+        let y_before = read_sidebar_y(&mut ui, &st);
+        assert!(y_before >= 40.0, "sidebar should have scrolled, got {y_before}");
+
+        st.busy_action = Some("서버 재시작 중...".to_string());
+        st.push_toast("완료", false);
+        st.self_update.stage = UpdateStage::Ready {
+            version: "2.0.36".to_string(),
+        };
+        assert!((read_sidebar_y(&mut ui, &st) - y_before).abs() <= 1.0);
+
+        st.busy_action = None;
+        st.toast = None;
+        let _ = st.update(Message::DeferUpdate);
+        assert!((read_sidebar_y(&mut ui, &st) - y_before).abs() <= 1.0);
+    }
+
+    #[test]
+    fn empty_overlay_slots_do_not_intercept_base_clicks() {
+        let st = agy_state();
+        let mut ui = RootUi::default();
+        let make_root = || {
+            compose_root(
+                &st,
+                sidebar::view_with_renderer(&st),
+                None,
+                btn_content_tree(&st),
+                None,
+                None,
+            )
+        };
+        // Sidebar width is 244px, main_content has 24px padding -> button sits at (268..448, 24..64).
+        let click_at = Point::new(320.0, 44.0);
+        let pressed = ui.send_event_sized(
+            make_root(),
+            WINDOW,
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            click_at,
+        );
+        assert!(pressed.is_empty());
+        let released = ui.send_event_sized(
+            make_root(),
+            WINDOW,
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            click_at,
+        );
+        assert!(
+            matches!(released.as_slice(), [Message::GeminiAccountsScan]),
+            "empty overlay slots must let clicks reach base layout, got {released:?}"
+        );
+    }
+
+    fn btn_content_tree<'a>(st: &'a AppState) -> Element<'a, Message, Theme, ()> {
+        let _ = st;
+        iced::widget::button("테스트 버튼")
+            .width(Length::Fixed(180.0))
+            .height(Length::Fixed(40.0))
+            .on_press(Message::GeminiAccountsScan)
+            .into()
+    }
+
+    #[test]
+    fn toast_appearance_and_expiry_preserve_modal_widget_state() {
+        let mut st = agy_state();
+        let mut ui = RootUi::default();
+        let input_id = Id::new("modal-test-input");
+
+        let make_modal = || -> Option<Element<'_, Message, Theme, ()>> {
+            Some(
+                container(
+                    text_input("placeholder", "hello")
+                        .id(input_id.clone())
+                        .on_input(Message::AddModalNameChanged),
+                )
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into(),
+            )
+        };
+
+        // Focus the text input inside the open modal (no toast yet).
+        let mut focus_op = operation::focusable::focus::<()>(input_id.clone());
+        ui.operate(agy_root(&st, make_modal()), &mut focus_op);
+
+        let is_focused = |ui: &mut RootUi, st: &AppState| -> bool {
+            let mut probe = operation::focusable::is_focused(input_id.clone());
+            ui.operate(agy_root(st, make_modal()), &mut probe);
+            match probe.finish() {
+                operation::Outcome::Some(v) => v,
+                _ => false,
+            }
+        };
+        assert!(is_focused(&mut ui, &st), "modal input should start focused");
+
+        // A toast appears behind the modal -> modal index must not shift.
+        st.push_toast("저장 완료", false);
+        assert!(
+            is_focused(&mut ui, &st),
+            "modal input lost focus when toast appeared"
+        );
+
+        // Toast disappears -> modal index must still not shift.
+        st.toast = None;
+        assert!(
+            is_focused(&mut ui, &st),
+            "modal input lost focus when toast disappeared"
+        );
+    }
 }

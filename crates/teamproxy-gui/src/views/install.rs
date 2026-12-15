@@ -204,6 +204,15 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
 
 /// Top-pinned "새 버전이 준비되었습니다" banner (`None` unless an update is ready and not deferred).
 pub fn update_banner(state: &AppState) -> Option<Element<'_, Message>> {
+    update_banner_with_renderer(state)
+}
+
+pub(crate) fn update_banner_with_renderer<'a, R>(
+    state: &'a AppState,
+) -> Option<Element<'a, Message, iced::Theme, R>>
+where
+    R: iced::advanced::text::Renderer + 'a,
+{
     let version = state.self_update.banner_version()?;
     let mode = state.theme_mode;
     let p = theme::palette(mode);

@@ -13,7 +13,13 @@ use iced::{Alignment, Element, Length};
 use teamproxy_core::config::PoolKind;
 use teamproxy_core::providers::gateway::GatewayPreset;
 
-pub fn toast_banner<'a>(mode: AppThemeMode, toast: &'a Toast) -> Element<'a, Message> {
+pub fn toast_banner<'a, R>(
+    mode: AppThemeMode,
+    toast: &'a Toast,
+) -> Element<'a, Message, iced::Theme, R>
+where
+    R: iced::advanced::text::Renderer + 'a,
+{
     let p = theme::palette(mode);
     let fg = if toast.is_error { p.danger } else { p.success };
     container(
