@@ -1,0 +1,9 @@
+Lane: tp-gui-scroll-jump
+Coord: t1cd4
+Worked-on: mini-m4 unknown/unknown
+Audit: 2 pass 높음 0 중간 0 낮음 1
+Merged-by: mini-m6-4
+Verified-on: mini-m6-3 (추측)
+Bounced: 0
+PR: #138
+Landed: 2026-12-15T19:19:13Z
