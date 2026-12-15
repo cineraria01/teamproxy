@@ -1,6 +1,7 @@
 //! Antigravity Gemini Web relay mode: stages and manages the `teamproxy-gemini-relay` plugin
-//! (subagent `gemini-web`, slash skills `/gemini-web` & `/gemini-web-off`, and a `PreInvocation`
-//! hook), stores per-conversation relay state safely under `<config dir>/teamproxy/gemini-relay/`
+//! (subagent `gemini-web`, slash skills `/gemini-web`, `/gemini-web-off`, `/gemini-web-effort`,
+//! and dynamically generated `/gemini-web-<model>` shortcuts, plus a `PreInvocation` hook),
+//! stores per-conversation relay state safely under `<config dir>/teamproxy/gemini-relay/`
 //! and the global always-relay default at `<config dir>/teamproxy/gemini-relay-default.json`,
 //! and implements the `PreInvocation` hook payload handler.
 //!
@@ -12,10 +13,15 @@ use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+use super::accounts::{self, AccountModelSummary, AccountsRegistry};
+use super::error::GeminiError;
+use super::protocol::{mode_category_label, mode_category_slug, Effort};
 
 /// Plugin directory and manifest name registered with `agy plugin`.
 pub const PLUGIN_NAME: &str = "teamproxy-gemini-relay";
@@ -23,6 +29,12 @@ pub const PLUGIN_NAME: &str = "teamproxy-gemini-relay";
 pub const RELAY_AGENT_NAME: &str = "gemini-web";
 /// Top-level hook key inside `hooks.json`.
 pub const RELAY_HOOK_NAME: &str = "teamproxy-gemini-relay";
+/// Base slash skill: enable relay mode (`/gemini-web`).
+pub const BASE_SKILL_ON: &str = "gemini-web";
+/// Base slash skill: disable relay mode (`/gemini-web-off`).
+pub const BASE_SKILL_OFF: &str = "gemini-web-off";
+/// Base slash skill: change reasoning effort only (`/gemini-web-effort`).
+pub const BASE_SKILL_EFFORT: &str = "gemini-web-effort";
 /// Filename of the global always-relay default under `<config_dir>/teamproxy/`.
 pub const RELAY_DEFAULT_FILENAME: &str = "gemini-relay-default.json";
 /// Environment variable that disables the `PreInvocation` relay hook for a single process when
@@ -33,6 +45,9 @@ pub const DEFAULT_AGY_TIMEOUT: Duration = Duration::from_secs(15);
 /// Shorter timeout for read-only `agy plugin list --json` status checks.
 pub const STATUS_AGY_TIMEOUT: Duration = Duration::from_secs(5);
 
+const MODEL_SKILL_PREFIX: &str = "gemini-web-";
+const RESERVED_MODEL_SLUGS: &[&str] = &["off", "effort"];
+const MAX_MODEL_SLUG_LEN: usize = 48;
 const DEFAULT_AGENT_MODEL: &str = "flash_lite";
 const FALLBACK_AGENT_MODEL: &str = "flash";
 const LOCK_TIMEOUT: Duration = Duration::from_secs(10);
@@ -216,6 +231,505 @@ pub fn write_default_state(config_dir: &Path, state: &RelaySessionState) -> Resu
     write_state_file(&relay_default_path(config_dir), state)
 }
 
+/// Update only the reasoning `effort` of one conversation, preserving its existing `account` and
+/// `model` (or seeding them from `default_path` when the conversation has no state file yet).
+///
+/// Rejects empty or unrecognized effort values, empty conversation keys, symlinks, and malformed
+/// state files.
+pub fn update_session_effort_with(
+    state_dir: &Path,
+    default_path: Option<&Path>,
+    raw_key: &str,
+    raw_effort: &str,
+    updated_at_ms: i64,
+) -> Result<(String, RelaySessionState)> {
+    let canonical = Effort::parse_strict(raw_effort)
+        .map_err(|e| anyhow!("{e}"))?
+        .as_str()
+        .to_string();
+    let Some(safe_key) = normalize_conversation_key(raw_key) else {
+        bail!("대화 키(conversation_key)가 비어 있어 중계 상태를 저장할 수 없습니다.");
+    };
+    let existing = read_session_state(state_dir, &safe_key)?;
+    let base = match existing {
+        Some(prev) => prev,
+        None => default_path
+            .and_then(|p| read_state_file(p).ok().flatten())
+            .unwrap_or_default(),
+    };
+    let next = RelaySessionState {
+        enabled: true,
+        account: base.account,
+        model: base.model,
+        effort: Some(canonical),
+        updated_at_ms,
+    };
+    write_session_state(state_dir, &safe_key, &next)?;
+    Ok((safe_key, next))
+}
+
+/// Update only the reasoning `effort` of one conversation under `config_dir`.
+pub fn update_session_effort(
+    config_dir: &Path,
+    raw_key: &str,
+    raw_effort: &str,
+    updated_at_ms: i64,
+) -> Result<(String, RelaySessionState)> {
+    update_session_effort_with(
+        &relay_state_dir(config_dir),
+        Some(&relay_default_path(config_dir)),
+        raw_key,
+        raw_effort,
+        updated_at_ms,
+    )
+}
+
+/// Parsed trailing arguments after a model shortcut command (`/gemini-web-<model> ...`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShortcutCommandArgs {
+    pub effort: Option<Effort>,
+    pub prompt: Option<String>,
+}
+
+/// Parsed trailing arguments after `/gemini-web-effort ...`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffortCommandArgs {
+    pub effort: Effort,
+    pub prompt: Option<String>,
+}
+
+fn split_first_token(s: &str) -> (&str, &str) {
+    let trimmed = s.trim();
+    match trimmed.find(char::is_whitespace) {
+        Some(idx) => (&trimmed[..idx], trimmed[idx..].trim_start()),
+        None => (trimmed, ""),
+    }
+}
+
+fn non_empty_string(s: &str) -> Option<String> {
+    let trimmed = s.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn parse_explicit_effort_flag(trimmed: &str) -> Option<Result<(Effort, Option<String>), GeminiError>> {
+    let (first, rest) = split_first_token(trimmed);
+    let first_lower = first.to_ascii_lowercase();
+    if first_lower == "--effort" {
+        let (val, after) = split_first_token(rest);
+        if val.is_empty() {
+            return Some(Err(GeminiError::InvalidRequest(
+                "--effort 옵션에 추론 강도 값이 필요합니다 (auto, low, medium, high, deep)."
+                    .to_string(),
+            )));
+        }
+        let (second, after_second) = split_first_token(after);
+        if val.eq_ignore_ascii_case("deep") && second.eq_ignore_ascii_case("think") {
+            return Some(Ok((Effort::DeepThink, non_empty_string(after_second))));
+        }
+        return Some(Effort::parse_strict(val).map(|e| (e, non_empty_string(after))));
+    }
+    if let Some(eq_pos) = first.find('=') {
+        if first[..eq_pos].eq_ignore_ascii_case("--effort") {
+            let val = &first[eq_pos + 1..];
+            return Some(Effort::parse_strict(val).map(|e| (e, non_empty_string(rest))));
+        }
+    }
+    None
+}
+
+/// Parse the trailing text after `/gemini-web-<model>`.
+///
+/// Accepts an optional leading effort token (`auto|low|medium|high|deep` and all [`Effort::parse`]
+/// aliases such as `max`, `xhigh`, `deep-think`, `deep think`) or `--effort <val>` / `--effort=<val>`
+/// followed by an optional prompt. An explicit `--effort` with an invalid value is rejected;
+/// otherwise a non-effort leading token is treated as the start of the prompt.
+pub fn parse_shortcut_command_args(tail: &str) -> Result<ShortcutCommandArgs, GeminiError> {
+    let trimmed = tail.trim();
+    if trimmed.is_empty() {
+        return Ok(ShortcutCommandArgs {
+            effort: None,
+            prompt: None,
+        });
+    }
+    if let Some(flagged) = parse_explicit_effort_flag(trimmed) {
+        let (effort, prompt) = flagged?;
+        return Ok(ShortcutCommandArgs {
+            effort: Some(effort),
+            prompt,
+        });
+    }
+    let (first, rest) = split_first_token(trimmed);
+    let (second, after_second) = split_first_token(rest);
+    if first.eq_ignore_ascii_case("deep") && second.eq_ignore_ascii_case("think") {
+        return Ok(ShortcutCommandArgs {
+            effort: Some(Effort::DeepThink),
+            prompt: non_empty_string(after_second),
+        });
+    }
+    if let Ok(effort) = Effort::parse_strict(first) {
+        return Ok(ShortcutCommandArgs {
+            effort: Some(effort),
+            prompt: non_empty_string(rest),
+        });
+    }
+    Ok(ShortcutCommandArgs {
+        effort: None,
+        prompt: Some(trimmed.to_string()),
+    })
+}
+
+/// Parse the trailing text after `/gemini-web-effort`.
+///
+/// Requires a valid effort value (including all [`Effort::parse`] aliases and `deep think`)
+/// optionally followed by a prompt; empty or unrecognized effort values are rejected.
+pub fn parse_effort_command_args(tail: &str) -> Result<EffortCommandArgs, GeminiError> {
+    let trimmed = tail.trim();
+    if trimmed.is_empty() {
+        return Err(GeminiError::InvalidRequest(
+            "추론 강도(effort)를 입력하세요: auto, low, medium, high, deep(=Deep Think).".to_string(),
+        ));
+    }
+    if let Some(flagged) = parse_explicit_effort_flag(trimmed) {
+        let (effort, prompt) = flagged?;
+        return Ok(EffortCommandArgs { effort, prompt });
+    }
+    let (first, rest) = split_first_token(trimmed);
+    let (second, after_second) = split_first_token(rest);
+    if first.eq_ignore_ascii_case("deep") && second.eq_ignore_ascii_case("think") {
+        return Ok(EffortCommandArgs {
+            effort: Effort::DeepThink,
+            prompt: non_empty_string(after_second),
+        });
+    }
+    let effort = Effort::parse_strict(first)?;
+    Ok(EffortCommandArgs {
+        effort,
+        prompt: non_empty_string(rest),
+    })
+}
+
+/// One dynamically generated model shortcut slash command (`/gemini-web-<slug>`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct ModelShortcut {
+    /// Skill folder and frontmatter name (e.g. `gemini-web-carbon`).
+    pub skill_name: String,
+    /// Slash command name (e.g. `/gemini-web-carbon`).
+    pub command: String,
+    /// Normalized slug after `gemini-web-` (e.g. `carbon`).
+    pub slug: String,
+    /// Exact web model id persisted via `relay on --model <id>`.
+    pub model_id: String,
+    /// Localized display title from the account's model list.
+    pub display_title: String,
+    /// English model title when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub english_title: Option<String>,
+    /// Raw `MODE_CATEGORY_*` enum name when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_category: Option<String>,
+    /// Human-readable tier label for the skill description (e.g. `Ultra`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier_label: Option<String>,
+}
+
+fn sanitize_single_line(raw: &str) -> String {
+    raw.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn sanitize_slug(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = true;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.len() > MAX_MODEL_SLUG_LEN {
+        out.truncate(MAX_MODEL_SLUG_LEN);
+        while out.ends_with('-') {
+            out.pop();
+        }
+    }
+    out
+}
+
+fn combine_slug(base: &str, suffix: &str) -> String {
+    let suffix = sanitize_slug(suffix);
+    if suffix.is_empty() {
+        return sanitize_slug(base);
+    }
+    let max_base = MAX_MODEL_SLUG_LEN.saturating_sub(suffix.len() + 1);
+    let mut trimmed_base = sanitize_slug(base);
+    if trimmed_base.len() > max_base {
+        trimmed_base.truncate(max_base);
+        while trimmed_base.ends_with('-') {
+            trimmed_base.pop();
+        }
+    }
+    if trimmed_base.is_empty() {
+        suffix
+    } else {
+        format!("{trimmed_base}-{suffix}")
+    }
+}
+
+fn tokenize_english_model_name(raw: &str) -> Vec<String> {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    for (i, &ch) in chars.iter().enumerate() {
+        let is_decimal_dot = ch == '.'
+            && i > 0
+            && i + 1 < chars.len()
+            && chars[i - 1].is_ascii_digit()
+            && chars[i + 1].is_ascii_digit();
+        if ch.is_ascii_alphanumeric() || is_decimal_dot {
+            cur.push(ch.to_ascii_lowercase());
+        } else if !cur.is_empty() {
+            tokens.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+fn has_alpha_token(tokens: &[String]) -> bool {
+    tokens
+        .iter()
+        .any(|t| t.chars().any(|c| c.is_ascii_alphabetic()))
+}
+
+fn is_generation_number_token(token: &str) -> bool {
+    token.chars().any(|c| c.is_ascii_digit())
+        && token.chars().all(|c| c.is_ascii_digit() || c == '.')
+}
+
+/// Derive a lowercase hyphenated shortcut slug from an English model display name using
+/// structural rules only (no hardcoded model name list):
+/// - requires pure ASCII text containing at least one ASCII letter;
+/// - strips a leading `gemini` brand word and leading generation number tokens (e.g. `4`, `2.5`)
+///   when at least one alphabetic token follows;
+/// - strips a trailing `mode` word when an alphabetic token precedes it (e.g. `Auto mode` -> `auto`).
+pub fn english_name_to_slug(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || !trimmed.is_ascii()
+        || !trimmed.chars().any(|c| c.is_ascii_alphabetic())
+    {
+        return None;
+    }
+    let mut tokens = tokenize_english_model_name(trimmed);
+    while tokens.first().is_some_and(|t| t == "gemini") && has_alpha_token(&tokens[1..]) {
+        tokens.remove(0);
+    }
+    while tokens.first().is_some_and(|t| is_generation_number_token(t))
+        && has_alpha_token(&tokens[1..])
+    {
+        tokens.remove(0);
+    }
+    while tokens.last().is_some_and(|t| t == "mode")
+        && tokens.len() > 1
+        && has_alpha_token(&tokens[..tokens.len() - 1])
+    {
+        tokens.pop();
+    }
+    let joined = tokens.join("-");
+    let slug = sanitize_slug(&joined);
+    if slug.chars().any(|c| c.is_ascii_alphabetic()) {
+        Some(slug)
+    } else {
+        None
+    }
+}
+
+fn short_id_suffix(id: &str) -> String {
+    let mut clean: String = id
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(6)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if clean.len() < 4 {
+        let digest = hex::encode(Sha256::digest(id.as_bytes()));
+        clean = digest[..6].to_string();
+    }
+    clean
+}
+
+/// Build deduplicated, collision-free model shortcut definitions from an account model union.
+///
+/// Naming rules (zero hardcoded model names):
+/// 1. Prefer the model's English title (`english_title`, or pure-ASCII `title`), normalized via
+///    [`english_name_to_slug`].
+/// 2. If no usable English name is available, fall back to its tier slug ([`mode_category_slug`],
+///    e.g. `MODE_CATEGORY_FAST` -> `fast`, `PRO` -> `pro`, `ULTRA` -> `ultra`, `FLASH_LITE` -> `auto`),
+///    or a short id fallback when no tier is present.
+/// 3. Avoid reserved base command names (`off`, `effort`).
+/// 4. When two or more models share the same base slug, append each model's tier slug to
+///    disambiguate; if a collision still remains, append a short id suffix (and numeric counter if
+///    needed) so every model gets a unique skill folder.
+pub fn build_model_shortcuts(models: &[AccountModelSummary]) -> Vec<ModelShortcut> {
+    let mut deduped: Vec<AccountModelSummary> = Vec::new();
+    let mut idx_by_id: HashMap<String, usize> = HashMap::new();
+    for m in models {
+        let id = m.id.trim();
+        if id.is_empty() {
+            continue;
+        }
+        if let Some(&idx) = idx_by_id.get(id) {
+            let slot = &mut deduped[idx];
+            if slot.title.trim().is_empty() && !m.title.trim().is_empty() {
+                slot.title = m.title.clone();
+            }
+            if slot
+                .english_title
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+                && m.english_title
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+            {
+                slot.english_title = m.english_title.clone();
+            }
+            if slot.mode_category.is_none() && m.mode_category.is_some() {
+                slot.mode_category = m.mode_category.clone();
+            }
+        } else {
+            idx_by_id.insert(id.to_string(), deduped.len());
+            let mut item = m.clone();
+            item.id = id.to_string();
+            deduped.push(item);
+        }
+    }
+
+    struct Draft {
+        model: AccountModelSummary,
+        tier_slug: Option<String>,
+        tier_label: Option<String>,
+        slug: String,
+    }
+
+    let mut drafts: Vec<Draft> = deduped
+        .into_iter()
+        .map(|model| {
+            let tier_slug = model.mode_category.as_deref().and_then(mode_category_slug);
+            let tier_label = model.mode_category.as_deref().and_then(mode_category_label);
+            let english_slug = model
+                .english_title
+                .as_deref()
+                .and_then(english_name_to_slug)
+                .or_else(|| english_name_to_slug(&model.title));
+            let mut slug = english_slug
+                .or_else(|| tier_slug.clone())
+                .unwrap_or_else(|| format!("m-{}", short_id_suffix(&model.id)));
+            if RESERVED_MODEL_SLUGS.contains(&slug.as_str()) {
+                slug = match &tier_slug {
+                    Some(tier) if !RESERVED_MODEL_SLUGS.contains(&tier.as_str()) => {
+                        combine_slug(&slug, tier)
+                    }
+                    _ => combine_slug(&slug, "model"),
+                };
+            }
+            Draft {
+                model,
+                tier_slug,
+                tier_label,
+                slug,
+            }
+        })
+        .collect();
+
+    // Pass 1: if multiple models share a base slug, append each model's tier slug.
+    let mut base_counts: HashMap<String, usize> = HashMap::new();
+    for d in &drafts {
+        *base_counts.entry(d.slug.clone()).or_insert(0) += 1;
+    }
+    for d in &mut drafts {
+        if base_counts.get(&d.slug).copied().unwrap_or(0) > 1 {
+            if let Some(tier) = &d.tier_slug {
+                let already_has_tier = d.slug == *tier || d.slug.ends_with(&format!("-{tier}"));
+                if !already_has_tier {
+                    d.slug = combine_slug(&d.slug, tier);
+                }
+            }
+        }
+    }
+
+    // Pass 2: resolve any remaining duplicates (e.g. same base + same tier) using short id suffix.
+    let mut pass2_counts: HashMap<String, usize> = HashMap::new();
+    for d in &drafts {
+        *pass2_counts.entry(d.slug.clone()).or_insert(0) += 1;
+    }
+    let mut used: HashSet<String> = HashSet::new();
+    for d in &mut drafts {
+        let needs_id = pass2_counts.get(&d.slug).copied().unwrap_or(0) > 1
+            || RESERVED_MODEL_SLUGS.contains(&d.slug.as_str())
+            || used.contains(&d.slug);
+        if needs_id {
+            let id_suf = short_id_suffix(&d.model.id);
+            let mut candidate = combine_slug(&d.slug, &id_suf);
+            let mut n = 2usize;
+            while RESERVED_MODEL_SLUGS.contains(&candidate.as_str()) || used.contains(&candidate) {
+                candidate = combine_slug(&d.slug, &format!("{id_suf}-{n}"));
+                n += 1;
+            }
+            d.slug = candidate;
+        }
+        used.insert(d.slug.clone());
+    }
+
+    drafts
+        .into_iter()
+        .map(|d| {
+            let skill_name = format!("{MODEL_SKILL_PREFIX}{}", d.slug);
+            let command = format!("/{skill_name}");
+            let display_title = {
+                let cleaned = sanitize_single_line(&d.model.title);
+                if cleaned.is_empty() {
+                    d.model
+                        .english_title
+                        .as_deref()
+                        .map(sanitize_single_line)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| d.slug.clone())
+                } else {
+                    cleaned
+                }
+            };
+            ModelShortcut {
+                skill_name,
+                command,
+                slug: d.slug,
+                model_id: d.model.id,
+                display_title,
+                english_title: d
+                    .model
+                    .english_title
+                    .as_deref()
+                    .map(sanitize_single_line)
+                    .filter(|s| !s.is_empty()),
+                mode_category: d.model.mode_category,
+                tier_label: d.tier_label,
+            }
+        })
+        .collect()
+}
+
 /// Validate `exe` as a safe absolute TeamProxy binary path with no quotes or control characters.
 fn validated_exe_command(exe: &Path) -> Result<String> {
     let cmd = super::registration::command_for(exe)?;
@@ -244,9 +758,9 @@ fn render_plugin_manifest() -> Result<String> {
         "name": PLUGIN_NAME,
         "displayName": "TeamProxy Gemini Web Relay",
         "version": env!("CARGO_PKG_VERSION"),
-        "description": "Switch an Antigravity chat to Gemini Web via the global teamproxy-gemini MCP server (/gemini-web and /gemini-web-off).",
+        "description": "Switch an Antigravity chat to Gemini Web via the global teamproxy-gemini MCP server (/gemini-web, /gemini-web-off, /gemini-web-effort, and model shortcuts).",
         "author": { "name": "TeamProxy" },
-        "suggestedPrompts": ["/gemini-web", "/gemini-web-off"],
+        "suggestedPrompts": ["/gemini-web", "/gemini-web-off", "/gemini-web-effort"],
     });
     let mut text = serde_json::to_string_pretty(&manifest)?;
     text.push('\n');
@@ -271,8 +785,9 @@ fn render_hooks_json(hook_cmd: &str) -> Result<String> {
     Ok(text)
 }
 
-fn render_readme() -> &'static str {
-    r#"# TeamProxy Gemini Web Relay
+fn render_readme(shortcuts: &[ModelShortcut]) -> String {
+    let mut out = String::from(
+        r#"# TeamProxy Gemini Web Relay
 
 Antigravity 대화에서 전역 `teamproxy-gemini` MCP 서버를 통해 Gemini 웹으로 턴을 중계하는 플러그인입니다.
 
@@ -280,12 +795,31 @@ Antigravity 대화에서 전역 `teamproxy-gemini` MCP 서버를 통해 Gemini �
 
 - `/gemini-web` — 현재 대화의 Gemini 웹 중계 모드를 켭니다. 인자를 생략하면 등록된 계정과 모델을 선택해 저장하며, 뒤에 질문을 붙이면 즉시 `gemini-web` 서브에이전트로 전달합니다.
 - `/gemini-web-off` — 현재 대화의 Gemini 웹 중계 모드를 끄고 Antigravity가 직접 답변하도록 되돌립니다.
-
+- `/gemini-web-effort <값>` — 현재 대화의 계정·모델은 유지한 채 추론 강도(`auto|low|medium|high|deep`)만 바꿉니다. 대화 상태가 없으면 항상 중계 기본값을 바탕으로 만듭니다.
+"#,
+    );
+    if !shortcuts.is_empty() {
+        out.push_str("\n## Model Shortcuts\n\n");
+        for sc in shortcuts {
+            let label = match &sc.tier_label {
+                Some(tier) => format!("{} ({tier})", sc.display_title),
+                None => sc.display_title.clone(),
+            };
+            out.push_str(&format!(
+                "- `{}` — {} 모델로 중계를 켭니다. 뒤에 강도(`auto|low|medium|high|deep`)와 질문을 붙일 수 있습니다.\n",
+                sc.command, label
+            ));
+        }
+    }
+    out.push_str(
+        r#"
 ## Notes
 
 - 이 플러그인은 별도의 `mcp_config.json`을 생성하지 않고 전역 `teamproxy-gemini` MCP 서버를 그대로 사용합니다.
 - 대화별 상태는 TeamProxy 설정 폴더(`teamproxy/gemini-relay/`)에, 항상 중계 전역 기본값은 `teamproxy/gemini-relay-default.json`에 저장됩니다.
-"#
+"#,
+    );
+    out
 }
 
 fn render_agent_md(agent_model: &str) -> String {
@@ -368,22 +902,142 @@ description: >-
     )
 }
 
-fn materialize_plugin_with_model(plugin_dir: &Path, exe: &Path, agent_model: &str) -> Result<()> {
+fn render_skill_effort_md(exe_cmd: &str) -> String {
+    format!(
+        r#"---
+name: {BASE_SKILL_EFFORT}
+description: >-
+  현재 대화의 Gemini 웹 중계 추론 강도(auto|low|medium|high|deep)만 바꿉니다.
+  기존 계정·모델 설정은 유지하며, 대화 상태가 없으면 항상 중계 기본값을 바탕으로 만듭니다.
+---
+
+# /{BASE_SKILL_EFFORT}
+
+현재 Antigravity 대화의 Gemini 웹 중계 추론 강도만 변경한다(지금 대화의 계정·모델은 유지, 대화 상태가 없으면 「항상 중계」 기본값을 바탕으로 이 대화 상태를 만든다).
+
+## 지원 강도
+
+- `auto` (별칭: `default`, `unspecified`)
+- `low` (별칭: `minimal`, `standard`)
+- `medium`
+- `high` (별칭: `extended`)
+- `deep` (Deep Think, 별칭: `max`, `xhigh`, `deep-think`, `deepthink`, `deep think`)
+
+## 절차
+
+1. `[TeamProxy Gemini 중계 문맥]`의 `conversation_key` 또는 `<user_information>`의 `Conversation ID`를 읽는다.
+2. `/{BASE_SKILL_EFFORT}` 뒤의 첫 토큰(또는 `deep think` 두 단어)을 추론 강도로 읽고, 그 뒤에 질문이 있으면 분리한다. 강도가 비어 있으면 위 지원 강도 목록을 안내하고 멈춘다.
+3. 아래 명령으로 추론 강도를 저장한다(지원하지 않는 강도 값이면 명령이 오류로 거절하므로 그 오류를 그대로 안내하고 중단):
+   `"{exe_cmd}" agy gemini-mcp relay effort <conversation_key> "<강도>"`
+4. 강도 뒤에 바로 질문·작업을 함께 적었으면 저장된 계정·모델과 새 강도로 `invoke_subagent(TypeName="{RELAY_AGENT_NAME}", ...)`에 즉시 넘겨 Gemini 웹의 답변을 그대로 보여 준다.
+5. 질문 없이 강도만 바꿨으면 변경된 추론 강도와 유지된 모델·계정을 한 줄로 알린다.
+"#
+    )
+}
+
+fn sanitize_model_id_arg(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control() && !matches!(c, '"' | '\'' | '`'))
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn render_skill_model_md(exe_cmd: &str, sc: &ModelShortcut) -> String {
+    let display = sanitize_single_line(&sc.display_title);
+    let label = match &sc.tier_label {
+        Some(tier) => format!("{display} ({tier})"),
+        None => display.clone(),
+    };
+    let model_id = sanitize_model_id_arg(&sc.model_id);
+    format!(
+        r#"---
+name: {skill_name}
+description: >-
+  Gemini 웹 중계를 {label} 모델로 켭니다.
+  뒤에 추론 강도(auto|low|medium|high|deep)와 질문을 함께 적을 수 있습니다.
+---
+
+# {command}
+
+현재 Antigravity 대화의 Gemini 웹 중계를 **{label}** 모델(ID: `{model_id}`)로 켠다.
+
+## 인자 형식
+
+- `{command}` — 이 모델로 중계 켜기(추론 강도 기본 `auto`)
+- `{command} <강도>` — 이 모델 + 추론 강도 지정 (`auto|low|medium|high|deep`, 별칭: `default|minimal|standard|extended|max|xhigh|deep-think|deep think`)
+- `{command} [강도] <질문>` — 설정을 저장한 뒤 곧바로 질문을 Gemini 웹으로 전송
+
+## 절차
+
+1. `[TeamProxy Gemini 중계 문맥]`의 `conversation_key`와 기존 `account`(있다면)를 읽는다(없으면 `<user_information>`의 `Conversation ID` 사용).
+2. 명령 뒤 글자에서 첫 토큰(또는 `deep think` 두 단어)이 위 지원 강도·별칭이면 `--effort <강도>`로 읽고 나머지 글자를 질문으로 본다. 명시적 `--effort <값>`에 잘못된 값이 들어오면 오류를 안내하고 멈춘다. 첫 토큰이 강도가 아니면 전체를 질문으로 본다.
+3. 아래 명령으로 이 대화의 중계 설정을 저장한다(모델은 반드시 ID `{model_id}`로 저장, 문맥의 `account`가 `auto`가 아니면 `--account <계정>` 유지, 강도를 지정하지 않았으면 `--effort` 생략):
+   `"{exe_cmd}" agy gemini-mcp relay on <conversation_key> --model "{model_id}" [--account <계정>] [--effort <강도>]`
+4. 질문이 함께 있으면 `invoke_subagent(TypeName="{RELAY_AGENT_NAME}", ...)`로 즉시 넘겨 Gemini 웹의 답변을 그대로 보여 준다.
+5. 질문 없이 켜기만 했으면 **{label}** 모델로 중계가 켜졌음을 추론 강도와 함께 한 줄로 알린다(강도만 바꾸려면 `/{BASE_SKILL_EFFORT} <값>`, 끄려면 `/{BASE_SKILL_OFF}`).
+"#,
+        skill_name = sc.skill_name,
+        command = sc.command,
+    )
+}
+
+fn prune_stale_model_skills(skills_dir: &Path, expected_dirs: &HashSet<String>) -> Result<()> {
+    let Ok(meta) = std::fs::symlink_metadata(skills_dir) else {
+        return Ok(());
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Ok(());
+    }
+    let entries = std::fs::read_dir(skills_dir)
+        .map_err(|_| anyhow!("플러그인 skills 폴더를 읽지 못했습니다"))?;
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if !name.starts_with(MODEL_SKILL_PREFIX) || expected_dirs.contains(name) {
+            continue;
+        }
+        let target = skills_dir.join(name);
+        let Ok(tmeta) = std::fs::symlink_metadata(&target) else {
+            continue;
+        };
+        if tmeta.file_type().is_symlink() {
+            continue;
+        }
+        if tmeta.is_dir() {
+            std::fs::remove_dir_all(&target)
+                .map_err(|_| anyhow!("사라진 모델 명령 폴더를 정리하지 못했습니다"))?;
+        }
+    }
+    Ok(())
+}
+
+fn materialize_plugin_with_models_and_agent(
+    plugin_dir: &Path,
+    exe: &Path,
+    agent_model: &str,
+    models: &[AccountModelSummary],
+) -> Result<Vec<ModelShortcut>> {
     let exe_cmd = validated_exe_command(exe)?;
     let hook_cmd = format!("\"{exe_cmd}\" agy gemini-mcp relay-hook");
+    let skills_dir = plugin_dir.join("skills");
     refuse_symlinks(plugin_dir)?;
-    refuse_symlinks(&plugin_dir.join("skills"))?;
+    refuse_symlinks(&skills_dir)?;
 
+    let shortcuts = build_model_shortcuts(models);
     let manifest = render_plugin_manifest()?;
     let hooks = render_hooks_json(&hook_cmd)?;
-    let readme = render_readme();
+    let readme = render_readme(&shortcuts);
     let agent_md = render_agent_md(agent_model);
     let skill_on_md = render_skill_on_md(&exe_cmd);
     let skill_off_md = render_skill_off_md(&exe_cmd);
+    let skill_effort_md = render_skill_effort_md(&exe_cmd);
 
     write_plugin_file(&plugin_dir.join("plugin.json"), &manifest)?;
     write_plugin_file(&plugin_dir.join("hooks.json"), &hooks)?;
-    write_plugin_file(&plugin_dir.join("README.md"), readme)?;
+    write_plugin_file(&plugin_dir.join("README.md"), &readme)?;
     write_plugin_file(
         &plugin_dir
             .join("agents")
@@ -391,25 +1045,50 @@ fn materialize_plugin_with_model(plugin_dir: &Path, exe: &Path, agent_model: &st
         &agent_md,
     )?;
     write_plugin_file(
-        &plugin_dir
-            .join("skills")
-            .join("gemini-web")
-            .join("SKILL.md"),
+        &skills_dir.join(BASE_SKILL_ON).join("SKILL.md"),
         &skill_on_md,
     )?;
     write_plugin_file(
-        &plugin_dir
-            .join("skills")
-            .join("gemini-web-off")
-            .join("SKILL.md"),
+        &skills_dir.join(BASE_SKILL_OFF).join("SKILL.md"),
         &skill_off_md,
     )?;
-    Ok(())
+    write_plugin_file(
+        &skills_dir.join(BASE_SKILL_EFFORT).join("SKILL.md"),
+        &skill_effort_md,
+    )?;
+
+    let mut expected_dirs: HashSet<String> = [
+        BASE_SKILL_ON.to_string(),
+        BASE_SKILL_OFF.to_string(),
+        BASE_SKILL_EFFORT.to_string(),
+    ]
+    .into_iter()
+    .collect();
+    for sc in &shortcuts {
+        let md = render_skill_model_md(&exe_cmd, sc);
+        write_plugin_file(&skills_dir.join(&sc.skill_name).join("SKILL.md"), &md)?;
+        expected_dirs.insert(sc.skill_name.clone());
+    }
+    prune_stale_model_skills(&skills_dir, &expected_dirs)?;
+    Ok(shortcuts)
 }
 
-/// Generate all 6 plugin files inside `plugin_dir` using atomic writes. Never writes `mcp_config.json`.
+/// Generate all base plugin files (plus any model shortcut skills from `models`) inside
+/// `plugin_dir` using atomic writes, pruning stale model skills inside `plugin_dir/skills/` only.
+/// Never writes `mcp_config.json`.
+pub fn materialize_plugin_with_models(
+    plugin_dir: &Path,
+    exe: &Path,
+    models: &[AccountModelSummary],
+) -> Result<Vec<ModelShortcut>> {
+    materialize_plugin_with_models_and_agent(plugin_dir, exe, DEFAULT_AGENT_MODEL, models)
+}
+
+/// Generate the base plugin files inside `plugin_dir` (no model shortcuts) using atomic writes.
+/// Never writes `mcp_config.json`.
 pub fn materialize_plugin(plugin_dir: &Path, exe: &Path) -> Result<()> {
-    materialize_plugin_with_model(plugin_dir, exe, DEFAULT_AGENT_MODEL)
+    materialize_plugin_with_models_and_agent(plugin_dir, exe, DEFAULT_AGENT_MODEL, &[])?;
+    Ok(())
 }
 
 /// Output captured from running an `agy` CLI subcommand.
@@ -576,6 +1255,8 @@ pub struct RelayStatus {
     pub installed: bool,
     pub enabled: bool,
     pub detail: String,
+    #[serde(default)]
+    pub model_commands: Vec<String>,
 }
 
 fn summarize_cmd_output(out: &AgyCmdOutput) -> String {
@@ -617,9 +1298,69 @@ fn is_not_installed_output(out: &AgyCmdOutput) -> bool {
     .any(|needle| combined.contains(needle))
 }
 
-fn parse_plugin_entry(entry: &Value) -> Option<bool> {
+fn is_model_skill_name(name: &str) -> bool {
+    name.starts_with(MODEL_SKILL_PREFIX)
+        && !matches!(name, BASE_SKILL_ON | BASE_SKILL_OFF | BASE_SKILL_EFFORT)
+        && name.len() > MODEL_SKILL_PREFIX.len()
+}
+
+fn extract_model_commands_from_skills(skills: &[String]) -> Vec<String> {
+    let mut cmds: Vec<String> = skills
+        .iter()
+        .map(|s| s.trim().trim_start_matches('/'))
+        .filter(|s| is_model_skill_name(s))
+        .map(|s| format!("/{s}"))
+        .collect();
+    cmds.sort();
+    cmds.dedup();
+    cmds
+}
+
+fn read_staged_model_commands(plugin_dir: &Path) -> Vec<String> {
+    if refuse_symlinks(plugin_dir).is_err() {
+        return Vec::new();
+    }
+    let skills_dir = plugin_dir.join("skills");
+    if refuse_symlinks(&skills_dir).is_err() {
+        return Vec::new();
+    }
+    let Ok(entries) = std::fs::read_dir(&skills_dir) else {
+        return Vec::new();
+    };
+    let mut cmds = Vec::new();
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if !is_model_skill_name(name) {
+            continue;
+        }
+        let dir_path = skills_dir.join(name);
+        if std::fs::symlink_metadata(&dir_path)
+            .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+            && std::fs::symlink_metadata(dir_path.join("SKILL.md"))
+                .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+        {
+            cmds.push(format!("/{name}"));
+        }
+    }
+    cmds.sort();
+    cmds.dedup();
+    cmds
+}
+
+fn parse_skills_field(obj: &serde_json::Map<String, Value>) -> Option<Vec<String>> {
+    obj.get("skills").and_then(Value::as_array).map(|arr| {
+        arr.iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect()
+    })
+}
+
+fn parse_plugin_entry(entry: &Value) -> Option<(bool, Option<Vec<String>>)> {
     match entry {
-        Value::String(name) if name == PLUGIN_NAME => Some(true),
+        Value::String(name) if name == PLUGIN_NAME => Some((true, None)),
         Value::Object(obj) => {
             let matched = obj.get("name").and_then(Value::as_str) == Some(PLUGIN_NAME)
                 || obj.get("id").and_then(Value::as_str) == Some(PLUGIN_NAME);
@@ -630,51 +1371,54 @@ fn parse_plugin_entry(entry: &Value) -> Option<bool> {
                 .get("enabled")
                 .and_then(Value::as_bool)
                 .unwrap_or_else(|| !obj.get("disabled").and_then(Value::as_bool).unwrap_or(false));
-            Some(enabled)
+            Some((enabled, parse_skills_field(obj)))
         }
         _ => None,
     }
 }
 
-fn parse_plugin_list_json(stdout: &str) -> Result<(bool, bool)> {
+fn parse_plugin_list_json(stdout: &str) -> Result<(bool, bool, Option<Vec<String>>)> {
     let trimmed = stdout.trim();
     if trimmed.is_empty() {
-        return Ok((false, false));
+        return Ok((false, false, None));
     }
     let val: Value = serde_json::from_str(trimmed)
         .map_err(|e| anyhow!("플러그인 목록 JSON 형식이 올바르지 않습니다: {e}"))?;
     match &val {
         Value::Array(items) => {
             for item in items {
-                if let Some(enabled) = parse_plugin_entry(item) {
-                    return Ok((true, enabled));
+                if let Some((enabled, skills)) = parse_plugin_entry(item) {
+                    return Ok((true, enabled, skills));
                 }
             }
-            Ok((false, false))
+            Ok((false, false, None))
         }
         Value::Object(map) => {
             if let Some(items) = map.get("plugins").and_then(Value::as_array) {
                 for item in items {
-                    if let Some(enabled) = parse_plugin_entry(item) {
-                        return Ok((true, enabled));
+                    if let Some((enabled, skills)) = parse_plugin_entry(item) {
+                        return Ok((true, enabled, skills));
                     }
                 }
-                return Ok((false, false));
+                return Ok((false, false, None));
             }
             if let Some(entry) = map.get(PLUGIN_NAME) {
-                let enabled = match entry {
-                    Value::Bool(b) => *b,
-                    Value::Object(obj) => obj
-                        .get("enabled")
-                        .and_then(Value::as_bool)
-                        .unwrap_or_else(|| {
-                            !obj.get("disabled").and_then(Value::as_bool).unwrap_or(false)
-                        }),
-                    _ => true,
+                let (enabled, skills) = match entry {
+                    Value::Bool(b) => (*b, None),
+                    Value::Object(obj) => {
+                        let en = obj
+                            .get("enabled")
+                            .and_then(Value::as_bool)
+                            .unwrap_or_else(|| {
+                                !obj.get("disabled").and_then(Value::as_bool).unwrap_or(false)
+                            });
+                        (en, parse_skills_field(obj))
+                    }
+                    _ => (true, None),
                 };
-                return Ok((true, enabled));
+                return Ok((true, enabled, skills));
             }
-            Ok((false, false))
+            Ok((false, false, None))
         }
         _ => bail!("플러그인 목록 JSON의 최상위가 배열 또는 객체가 아닙니다."),
     }
@@ -702,25 +1446,29 @@ fn remove_staging_dir_if_real(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Stage, validate, install, and enable the relay plugin using `runner`.
-///
-/// If strict validation fails with a `flash_lite` / `model` complaint, re-renders the subagent
-/// with `model: flash` and validates once more before failing or installing.
-pub fn install_with(
-    config_dir: &Path,
+fn read_enabled_models_at(path: &Path) -> Vec<AccountModelSummary> {
+    AccountsRegistry::read(path)
+        .ok()
+        .flatten()
+        .map(|reg| reg.enabled_models_union())
+        .unwrap_or_default()
+}
+
+fn stage_validate_and_install(
+    dir: &Path,
     exe: &Path,
     runner: &dyn AgyPluginRunner,
-) -> Result<RelayStatus> {
-    let dir = plugin_dir(config_dir);
+    models: &[AccountModelSummary],
+) -> Result<()> {
     let dir_str = dir
         .to_str()
         .ok_or_else(|| anyhow!("플러그인 스테이징 경로를 UTF-8로 읽을 수 없습니다"))?;
 
-    materialize_plugin_with_model(&dir, exe, DEFAULT_AGENT_MODEL)?;
+    materialize_plugin_with_models_and_agent(dir, exe, DEFAULT_AGENT_MODEL, models)?;
 
     let mut validation = runner.run(&["plugin", "validate", "--strict", "--json", dir_str])?;
     if !validation.success && should_fallback_agent_model(&validation) {
-        materialize_plugin_with_model(&dir, exe, FALLBACK_AGENT_MODEL)?;
+        materialize_plugin_with_models_and_agent(dir, exe, FALLBACK_AGENT_MODEL, models)?;
         validation = runner.run(&["plugin", "validate", "--strict", "--json", dir_str])?;
     }
     if !validation.success {
@@ -737,6 +1485,22 @@ pub fn install_with(
             summarize_cmd_output(&installed)
         );
     }
+    Ok(())
+}
+
+/// Stage (with the supplied model shortcuts), validate, install, and enable the relay plugin
+/// using `runner`.
+///
+/// If strict validation fails with a `flash_lite` / `model` complaint, re-renders the subagent
+/// with `model: flash` and validates once more before failing or installing.
+pub fn install_with_models(
+    config_dir: &Path,
+    exe: &Path,
+    runner: &dyn AgyPluginRunner,
+    models: &[AccountModelSummary],
+) -> Result<RelayStatus> {
+    let dir = plugin_dir(config_dir);
+    stage_validate_and_install(&dir, exe, runner, models)?;
 
     let enabled = runner.run(&["plugin", "enable", PLUGIN_NAME])?;
     if !enabled.success {
@@ -747,6 +1511,36 @@ pub fn install_with(
     }
 
     Ok(status_with(config_dir, true, Some(runner)))
+}
+
+/// Stage, validate, install, and enable the relay plugin using `runner`, automatically loading
+/// enabled account models from `<config_dir>/teamproxy/gemini-web-accounts.json` when present.
+pub fn install_with(
+    config_dir: &Path,
+    exe: &Path,
+    runner: &dyn AgyPluginRunner,
+) -> Result<RelayStatus> {
+    let models = read_enabled_models_at(&accounts::default_accounts_path(config_dir));
+    install_with_models(config_dir, exe, runner, &models)
+}
+
+/// When the relay plugin is already installed in Antigravity, regenerate its staged skills from
+/// `models` (pruning removed model shortcuts inside our plugin folder only), validate strictly,
+/// and reinstall in place (preserving the plugin's enabled/disabled state). Returns `Ok(None)`
+/// without writing any files when the plugin is not installed.
+pub fn refresh_if_installed_with(
+    config_dir: &Path,
+    exe: &Path,
+    runner: &dyn AgyPluginRunner,
+    models: &[AccountModelSummary],
+) -> Result<Option<RelayStatus>> {
+    let current = status_with(config_dir, true, Some(runner));
+    if !current.installed {
+        return Ok(None);
+    }
+    let dir = plugin_dir(config_dir);
+    stage_validate_and_install(&dir, exe, runner, models)?;
+    Ok(Some(status_with(config_dir, true, Some(runner))))
 }
 
 /// Uninstall only our plugin (`teamproxy-gemini-relay`) from Antigravity and remove our staging
@@ -769,6 +1563,7 @@ fn relay_status(
     installed: bool,
     enabled: bool,
     detail: impl Into<String>,
+    model_commands: Vec<String>,
 ) -> RelayStatus {
     RelayStatus {
         plugin_name: PLUGIN_NAME.to_string(),
@@ -777,6 +1572,7 @@ fn relay_status(
         installed,
         enabled,
         detail: detail.into(),
+        model_commands,
     }
 }
 
@@ -791,13 +1587,32 @@ pub fn status_with(
     let manifest = dir.join("plugin.json");
     let staged = refuse_symlinks(&dir).is_ok()
         && std::fs::symlink_metadata(&manifest).is_ok_and(|m| m.is_file());
+    let staged_cmds = if staged {
+        read_staged_model_commands(&dir)
+    } else {
+        Vec::new()
+    };
 
     if !agy_available {
-        return relay_status(false, staged, false, false, "Antigravity CLI(agy)를 찾지 못했습니다");
+        return relay_status(
+            false,
+            staged,
+            false,
+            false,
+            "Antigravity CLI(agy)를 찾지 못했습니다",
+            staged_cmds,
+        );
     }
 
     let Some(runner) = runner else {
-        return relay_status(true, staged, false, false, "Antigravity CLI 실행기를 사용할 수 없습니다");
+        return relay_status(
+            true,
+            staged,
+            false,
+            false,
+            "Antigravity CLI 실행기를 사용할 수 없습니다",
+            staged_cmds,
+        );
     };
 
     let output = match runner.run(&["plugin", "list", "--json"]) {
@@ -809,6 +1624,7 @@ pub fn status_with(
                 false,
                 false,
                 format!("Antigravity 플러그인 목록을 확인하지 못했습니다: {err}"),
+                staged_cmds,
             );
         }
     };
@@ -823,18 +1639,27 @@ pub fn status_with(
                 "Antigravity 플러그인 목록 조회 실패: {}",
                 summarize_cmd_output(&output)
             ),
+            staged_cmds,
         );
     }
 
     match parse_plugin_list_json(&output.stdout) {
-        Ok((installed, enabled)) => {
+        Ok((installed, enabled, skills)) => {
             let detail = match (installed, enabled, staged) {
                 (true, true, _) => "설치됨 (활성화됨)",
                 (true, false, _) => "설치됨 (비활성화됨)",
                 (false, _, true) => "플러그인 파일은 준비되었으나 Antigravity에 설치되지 않았습니다",
                 (false, _, false) => "설치되지 않음",
             };
-            relay_status(true, staged, installed, enabled, detail)
+            let model_commands = if installed {
+                match skills {
+                    Some(list) => extract_model_commands_from_skills(&list),
+                    None => staged_cmds,
+                }
+            } else {
+                staged_cmds
+            };
+            relay_status(true, staged, installed, enabled, detail, model_commands)
         }
         Err(err) => relay_status(
             true,
@@ -842,17 +1667,35 @@ pub fn status_with(
             false,
             false,
             format!("Antigravity 플러그인 목록을 해석하지 못했습니다: {err}"),
+            staged_cmds,
         ),
     }
 }
 
-/// Install and enable the relay plugin using the default config dir and detected `agy` binary.
+/// Install and enable the relay plugin using the default config dir, active accounts registry,
+/// and detected `agy` binary.
 pub fn install(exe: &Path) -> Result<RelayStatus> {
     let Some(bin) = find_agy_bin() else {
         bail!("Antigravity CLI(agy)를 찾지 못했습니다. 먼저 Antigravity CLI를 설치하세요.");
     };
     let runner = SystemAgyRunner::new(bin);
-    install_with(&teamproxy_platform::default_config_dir(), exe, &runner)
+    let models = read_enabled_models_at(&accounts::accounts_path());
+    install_with_models(&teamproxy_platform::default_config_dir(), exe, &runner, &models)
+}
+
+/// Refresh model shortcut skills when the relay plugin is already installed, using `registry`'s
+/// enabled accounts model union. No-op (`Ok(None)`) when `agy` is missing or the plugin is not
+/// installed.
+pub fn refresh_if_installed(
+    exe: &Path,
+    registry: &AccountsRegistry,
+) -> Result<Option<RelayStatus>> {
+    let Some(bin) = find_agy_bin() else {
+        return Ok(None);
+    };
+    let runner = SystemAgyRunner::new(bin);
+    let models = registry.enabled_models_union();
+    refresh_if_installed_with(&teamproxy_platform::default_config_dir(), exe, &runner, &models)
 }
 
 /// Uninstall the relay plugin and remove its staging folder using the default config dir and `agy`.
@@ -876,11 +1719,26 @@ pub fn status() -> RelayStatus {
     }
 }
 
-fn is_slash_cmd(lower: &str, cmd: &str) -> bool {
-    lower == cmd
-        || lower
-            .strip_prefix(cmd)
-            .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+fn is_gemini_web_slash_cmd(lower: &str) -> bool {
+    let Some(rest) = lower.strip_prefix("/gemini-web") else {
+        return false;
+    };
+    if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+        return true;
+    }
+    let Some(after_dash) = rest.strip_prefix('-') else {
+        return false;
+    };
+    let suffix = after_dash
+        .split(char::is_whitespace)
+        .next()
+        .unwrap_or("");
+    !suffix.is_empty()
+        && !suffix.starts_with('-')
+        && !suffix.ends_with('-')
+        && suffix
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 fn format_opt_field(value: Option<&str>) -> String {
@@ -1055,7 +1913,7 @@ pub fn handle_pre_invocation_with_default(
     };
     let lower = last_input.to_ascii_lowercase();
 
-    if is_slash_cmd(&lower, "/gemini-web") || is_slash_cmd(&lower, "/gemini-web-off") {
+    if is_gemini_web_slash_cmd(&lower) {
         return inject_system_message(format_relay_context(
             &safe_key,
             effective.as_ref(),
@@ -1334,6 +2192,7 @@ mod tests {
             pdir.join("agents").join("gemini-web.md"),
             pdir.join("skills").join("gemini-web").join("SKILL.md"),
             pdir.join("skills").join("gemini-web-off").join("SKILL.md"),
+            pdir.join("skills").join("gemini-web-effort").join("SKILL.md"),
         ];
         for file in &expected_files {
             assert!(file.is_file(), "missing {}", file.display());
@@ -1354,7 +2213,7 @@ mod tests {
         assert_eq!(manifest["author"]["name"], "TeamProxy");
         assert_eq!(
             manifest["suggestedPrompts"],
-            json!(["/gemini-web", "/gemini-web-off"])
+            json!(["/gemini-web", "/gemini-web-off", "/gemini-web-effort"])
         );
 
         let hooks: Value =
@@ -1399,6 +2258,14 @@ mod tests {
         assert!(skill_off.contains("description:"));
         assert!(skill_off.contains("agy gemini-mcp relay off"));
         assert!(skill_off.contains("이 대화만 끈다(항상 중계가 켜져 있어도 이 대화는 Antigravity가 직접 답함)"));
+
+        let skill_effort = std::fs::read_to_string(
+            pdir.join("skills").join("gemini-web-effort").join("SKILL.md"),
+        )
+        .unwrap();
+        assert!(skill_effort.starts_with("---\n"));
+        assert!(skill_effort.contains("name: gemini-web-effort\n"));
+        assert!(skill_effort.contains("agy gemini-mcp relay effort"));
     }
 
     #[test]
@@ -1406,12 +2273,29 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let exe = fake_exe(dir.path());
         let pdir = plugin_dir(dir.path());
-        materialize_plugin(&pdir, &exe).unwrap();
+        let sample_models = vec![
+            AccountModelSummary {
+                id: "1d44b34bcaa1c04d".into(),
+                title: "자동 모드".into(),
+                english_title: Some("Auto".into()),
+                mode_category: Some("MODE_CATEGORY_FLASH_LITE".into()),
+            },
+            AccountModelSummary {
+                id: "95a4c0abcba24364".into(),
+                title: "카본".into(),
+                english_title: Some("Carbon".into()),
+                mode_category: Some("MODE_CATEGORY_ULTRA".into()),
+            },
+        ];
+        materialize_plugin_with_models(&pdir, &exe, &sample_models).unwrap();
 
         for rel in [
             "agents/gemini-web.md",
             "skills/gemini-web/SKILL.md",
             "skills/gemini-web-off/SKILL.md",
+            "skills/gemini-web-effort/SKILL.md",
+            "skills/gemini-web-auto/SKILL.md",
+            "skills/gemini-web-carbon/SKILL.md",
         ] {
             let text = std::fs::read_to_string(pdir.join(rel)).unwrap();
             let rest = text
@@ -2262,6 +3146,418 @@ mod tests {
                 msg_slash.contains("[TeamProxy Gemini 중계 문맥 | conversation_key=conv-both"),
                 "{keep:?}: {msg_slash}"
             );
+        }
+    }
+
+    fn model_summary(
+        id: &str,
+        title: &str,
+        english_title: Option<&str>,
+        mode_category: Option<&str>,
+    ) -> AccountModelSummary {
+        AccountModelSummary {
+            id: id.to_string(),
+            title: title.to_string(),
+            english_title: english_title.map(str::to_string),
+            mode_category: mode_category.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn model_shortcuts_derive_names_from_english_tier_fallback_and_disambiguate_collisions() {
+        // 1) Real-world observed shape: localized Korean titles + English titles + generation numbers.
+        let observed = vec![
+            model_summary("1d44b34bcaa1c04d", "자동 모드", Some("Auto"), Some("MODE_CATEGORY_FLASH_LITE")),
+            model_summary("56fdd199312815e2", "4 Hydrogen", Some("4 Hydrogen"), Some("MODE_CATEGORY_FAST")),
+            model_summary("797f3d0293f288ad", "Neon", Some("Neon"), Some("MODE_CATEGORY_PRO")),
+            model_summary("95a4c0abcba24364", "카본", Some("Carbon"), Some("MODE_CATEGORY_ULTRA")),
+        ];
+        let shortcuts = build_model_shortcuts(&observed);
+        let cmds: Vec<&str> = shortcuts.iter().map(|s| s.command.as_str()).collect();
+        assert_eq!(
+            cmds,
+            [
+                "/gemini-web-auto",
+                "/gemini-web-hydrogen",
+                "/gemini-web-neon",
+                "/gemini-web-carbon",
+            ]
+        );
+        assert_eq!(shortcuts[3].model_id, "95a4c0abcba24364");
+        assert_eq!(shortcuts[3].display_title, "카본");
+        assert_eq!(shortcuts[3].tier_label.as_deref(), Some("Ultra"));
+
+        // Leading brand + generation number and trailing `mode` are stripped mechanically.
+        assert_eq!(english_name_to_slug("Gemini 4 Hydrogen").as_deref(), Some("hydrogen"));
+        assert_eq!(english_name_to_slug("2.5 Pro").as_deref(), Some("pro"));
+        assert_eq!(english_name_to_slug("Auto mode").as_deref(), Some("auto"));
+        assert_eq!(english_name_to_slug("카본"), None);
+
+        // 2) Missing English titles fall back to tier slugs (FAST->fast, PRO->pro, ULTRA->ultra, FLASH_LITE->auto).
+        let no_english = vec![
+            model_summary("id-1", "빠른 모델", None, Some("MODE_CATEGORY_FAST")),
+            model_summary("id-2", "프로 모델", None, Some("MODE_CATEGORY_PRO")),
+            model_summary("id-3", "울트라 모델", None, Some("MODE_CATEGORY_ULTRA")),
+            model_summary("id-4", "자동 모드", None, Some("MODE_CATEGORY_FLASH_LITE")),
+        ];
+        let fallback = build_model_shortcuts(&no_english);
+        let fallback_cmds: Vec<&str> = fallback.iter().map(|s| s.command.as_str()).collect();
+        assert_eq!(
+            fallback_cmds,
+            [
+                "/gemini-web-fast",
+                "/gemini-web-pro",
+                "/gemini-web-ultra",
+                "/gemini-web-auto",
+            ]
+        );
+
+        // 3) Colliding base names append their tier slug to disambiguate; identical base + tier falls back to id.
+        let colliding = vec![
+            model_summary("id-aaa111", "Spark", Some("3 Spark"), Some("MODE_CATEGORY_FAST")),
+            model_summary("id-bbb222", "Spark", Some("4 Spark"), Some("MODE_CATEGORY_PRO")),
+            model_summary("id-ccc333", "Nebula", Some("Nebula"), Some("MODE_CATEGORY_ULTRA")),
+            model_summary("id-ddd444", "Nebula", Some("Nebula"), Some("MODE_CATEGORY_ULTRA")),
+            // Reserved base names (`off`, `effort`) never collide with base commands.
+            model_summary("id-eee555", "Effort", Some("Effort"), Some("MODE_CATEGORY_PRO")),
+        ];
+        let disamb = build_model_shortcuts(&colliding);
+        let disamb_cmds: Vec<&str> = disamb.iter().map(|s| s.command.as_str()).collect();
+        assert_eq!(disamb_cmds[0], "/gemini-web-spark-fast");
+        assert_eq!(disamb_cmds[1], "/gemini-web-spark-pro");
+        assert_ne!(disamb_cmds[2], disamb_cmds[3]);
+        assert!(disamb_cmds[2].starts_with("/gemini-web-nebula-ultra-"));
+        assert!(disamb_cmds[3].starts_with("/gemini-web-nebula-ultra-"));
+        assert_eq!(disamb_cmds[4], "/gemini-web-effort-pro");
+        let unique: HashSet<&str> = disamb_cmds.iter().copied().collect();
+        assert_eq!(unique.len(), disamb_cmds.len());
+    }
+
+    #[test]
+    fn shortcut_and_effort_arg_parsing_handles_aliases_and_rejects_invalid_values() {
+        // Model shortcut args: optional effort (with aliases + `deep think`) + optional prompt.
+        assert_eq!(
+            parse_shortcut_command_args("").unwrap(),
+            ShortcutCommandArgs {
+                effort: None,
+                prompt: None
+            }
+        );
+        assert_eq!(
+            parse_shortcut_command_args("deep").unwrap(),
+            ShortcutCommandArgs {
+                effort: Some(Effort::DeepThink),
+                prompt: None
+            }
+        );
+        assert_eq!(
+            parse_shortcut_command_args("xhigh 이 코드 리뷰해 줘").unwrap(),
+            ShortcutCommandArgs {
+                effort: Some(Effort::DeepThink),
+                prompt: Some("이 코드 리뷰해 줘".to_string())
+            }
+        );
+        assert_eq!(
+            parse_shortcut_command_args("max").unwrap().effort,
+            Some(Effort::DeepThink)
+        );
+        assert_eq!(
+            parse_shortcut_command_args("deep-think 질문").unwrap(),
+            ShortcutCommandArgs {
+                effort: Some(Effort::DeepThink),
+                prompt: Some("질문".to_string())
+            }
+        );
+        assert_eq!(
+            parse_shortcut_command_args("Deep Think 질문").unwrap(),
+            ShortcutCommandArgs {
+                effort: Some(Effort::DeepThink),
+                prompt: Some("질문".to_string())
+            }
+        );
+        assert_eq!(
+            parse_shortcut_command_args("extended 요약해 줘").unwrap(),
+            ShortcutCommandArgs {
+                effort: Some(Effort::Extended),
+                prompt: Some("요약해 줘".to_string())
+            }
+        );
+        assert_eq!(
+            parse_shortcut_command_args("standard").unwrap().effort,
+            Some(Effort::Standard)
+        );
+        assert_eq!(
+            parse_shortcut_command_args("오늘 날씨 알려줘").unwrap(),
+            ShortcutCommandArgs {
+                effort: None,
+                prompt: Some("오늘 날씨 알려줘".to_string())
+            }
+        );
+        assert_eq!(
+            parse_shortcut_command_args("--effort=high 분석해 줘").unwrap(),
+            ShortcutCommandArgs {
+                effort: Some(Effort::Extended),
+                prompt: Some("분석해 줘".to_string())
+            }
+        );
+        assert_eq!(
+            parse_shortcut_command_args("--effort turbo").unwrap_err().kind(),
+            "invalid_request"
+        );
+        assert_eq!(
+            parse_shortcut_command_args("--effort=ultra").unwrap_err().kind(),
+            "invalid_request"
+        );
+        assert_eq!(
+            parse_shortcut_command_args("--effort").unwrap_err().kind(),
+            "invalid_request"
+        );
+
+        // `/gemini-web-effort` requires a valid effort value and rejects blank/unknown values.
+        assert_eq!(
+            parse_effort_command_args("").unwrap_err().kind(),
+            "invalid_request"
+        );
+        assert_eq!(
+            parse_effort_command_args("   ").unwrap_err().kind(),
+            "invalid_request"
+        );
+        assert_eq!(
+            parse_effort_command_args("turbo").unwrap_err().kind(),
+            "invalid_request"
+        );
+        assert_eq!(
+            parse_effort_command_args("ultra 질문").unwrap_err().kind(),
+            "invalid_request"
+        );
+        assert_eq!(
+            parse_effort_command_args("deep-think").unwrap(),
+            EffortCommandArgs {
+                effort: Effort::DeepThink,
+                prompt: None
+            }
+        );
+        assert_eq!(
+            parse_effort_command_args("Deep Think 이어서 답해 줘").unwrap(),
+            EffortCommandArgs {
+                effort: Effort::DeepThink,
+                prompt: Some("이어서 답해 줘".to_string())
+            }
+        );
+        assert_eq!(
+            parse_effort_command_args("xhigh").unwrap().effort,
+            Effort::DeepThink
+        );
+        assert_eq!(
+            parse_effort_command_args("minimal").unwrap().effort,
+            Effort::Standard
+        );
+        assert_eq!(
+            parse_effort_command_args("default").unwrap().effort,
+            Effort::Auto
+        );
+    }
+
+    #[test]
+    fn update_session_effort_preserves_model_and_account_or_seeds_from_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path();
+        let state_dir = relay_state_dir(cfg);
+
+        // 1) Existing session preserves account & model while changing only effort.
+        write_session_state(
+            &state_dir,
+            "conv-existing",
+            &RelaySessionState {
+                enabled: true,
+                account: Some("Profile A".to_string()),
+                model: Some("95a4c0abcba24364".to_string()),
+                effort: Some("low".to_string()),
+                updated_at_ms: 100,
+            },
+        )
+        .unwrap();
+        let (key, updated) =
+            update_session_effort(cfg, "conv-existing", "xhigh", 200).unwrap();
+        assert_eq!(key, "conv-existing");
+        assert!(updated.enabled);
+        assert_eq!(updated.account.as_deref(), Some("Profile A"));
+        assert_eq!(updated.model.as_deref(), Some("95a4c0abcba24364"));
+        assert_eq!(updated.effort.as_deref(), Some("deep"));
+
+        // 2) Conversation without a session file seeds account & model from global default.
+        write_default_state(
+            cfg,
+            &RelaySessionState {
+                enabled: true,
+                account: Some("Profile B".to_string()),
+                model: Some("797f3d0293f288ad".to_string()),
+                effort: Some("medium".to_string()),
+                updated_at_ms: 150,
+            },
+        )
+        .unwrap();
+        let (key2, seeded) = update_session_effort(cfg, "conv-fresh", "high", 300).unwrap();
+        assert_eq!(key2, "conv-fresh");
+        assert!(seeded.enabled);
+        assert_eq!(seeded.account.as_deref(), Some("Profile B"));
+        assert_eq!(seeded.model.as_deref(), Some("797f3d0293f288ad"));
+        assert_eq!(seeded.effort.as_deref(), Some("high"));
+
+        // 3) Invalid or blank effort values are rejected without modifying the saved state.
+        for bad in ["", "   ", "turbo", "ultra"] {
+            assert!(update_session_effort(cfg, "conv-existing", bad, 400).is_err(), "{bad:?}");
+        }
+        assert_eq!(
+            read_session_state(&state_dir, "conv-existing").unwrap().unwrap().effort.as_deref(),
+            Some("deep")
+        );
+    }
+
+    #[test]
+    fn refresh_if_installed_updates_model_skills_prunes_stale_and_leaves_outside_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path();
+        let exe = fake_exe(cfg);
+        let pdir = plugin_dir(cfg);
+        let outside = pdir.parent().unwrap().join("other-plugin");
+        std::fs::create_dir_all(&outside).unwrap();
+        let outside_file = outside.join("keep.txt");
+        std::fs::write(&outside_file, "untouched").unwrap();
+
+        let models_v1 = vec![
+            model_summary("id-auto", "자동 모드", Some("Auto"), Some("MODE_CATEGORY_FLASH_LITE")),
+            model_summary("id-carbon", "카본", Some("Carbon"), Some("MODE_CATEGORY_ULTRA")),
+            model_summary("id-old", "옛 모델", Some("Legacy"), Some("MODE_CATEGORY_PRO")),
+        ];
+
+        // When NOT installed, refresh_if_installed_with is a read-only no-op.
+        let runner = FakeAgyRunner::new();
+        assert_eq!(
+            refresh_if_installed_with(cfg, &exe, &runner, &models_v1).unwrap(),
+            None
+        );
+        assert!(!pdir.exists(), "not-installed refresh must not stage files");
+        assert!(outside_file.is_file());
+
+        // Install with no accounts yet -> base 3 skills only, empty model_commands.
+        let st_empty = install_with(cfg, &exe, &runner).unwrap();
+        assert!(st_empty.installed && st_empty.enabled);
+        assert!(st_empty.model_commands.is_empty());
+        assert!(pdir.join("skills").join("gemini-web").join("SKILL.md").is_file());
+        assert!(pdir.join("skills").join("gemini-web-off").join("SKILL.md").is_file());
+        assert!(pdir.join("skills").join("gemini-web-effort").join("SKILL.md").is_file());
+
+        // Refresh after first scan -> model skills generated and visible in status.
+        let st_v1 = refresh_if_installed_with(cfg, &exe, &runner, &models_v1)
+            .unwrap()
+            .expect("installed plugin should refresh");
+        assert_eq!(
+            st_v1.model_commands,
+            ["/gemini-web-auto", "/gemini-web-carbon", "/gemini-web-legacy"]
+        );
+        let carbon_skill = std::fs::read_to_string(
+            pdir.join("skills").join("gemini-web-carbon").join("SKILL.md"),
+        )
+        .unwrap();
+        assert!(carbon_skill.contains("카본 (Ultra)"), "{carbon_skill}");
+        assert!(carbon_skill.contains("--model \"id-carbon\""), "{carbon_skill}");
+        assert!(!carbon_skill.to_ascii_lowercase().contains("agx"));
+
+        // Refresh after second scan where `Legacy` disappeared and `Neon` appeared:
+        // stale `gemini-web-legacy` is deleted, base skills and sibling plugin stay intact.
+        let models_v2 = vec![
+            model_summary("id-auto", "자동 모드", Some("Auto"), Some("MODE_CATEGORY_FLASH_LITE")),
+            model_summary("id-neon", "Neon", Some("Neon"), Some("MODE_CATEGORY_PRO")),
+            model_summary("id-carbon", "카본", Some("Carbon"), Some("MODE_CATEGORY_ULTRA")),
+        ];
+        // Also simulate a disabled plugin: refresh must not re-enable it.
+        *runner.enabled.lock().unwrap() = false;
+        let st_v2 = refresh_if_installed_with(cfg, &exe, &runner, &models_v2)
+            .unwrap()
+            .expect("installed plugin should refresh even when disabled");
+        assert!(!st_v2.enabled, "refresh must preserve disabled state");
+        assert_eq!(
+            st_v2.model_commands,
+            ["/gemini-web-auto", "/gemini-web-carbon", "/gemini-web-neon"]
+        );
+        assert!(!pdir.join("skills").join("gemini-web-legacy").exists());
+        assert!(pdir.join("skills").join("gemini-web-neon").join("SKILL.md").is_file());
+        assert!(pdir.join("skills").join("gemini-web-effort").join("SKILL.md").is_file());
+        assert_eq!(std::fs::read_to_string(&outside_file).unwrap(), "untouched");
+
+        // When `agy plugin list --json` returns explicit `skills`, status prefers them.
+        *runner.list_override.lock().unwrap() = Some(AgyCmdOutput {
+            success: true,
+            stdout: json!([{
+                "name": PLUGIN_NAME,
+                "enabled": true,
+                "skills": ["gemini-web", "gemini-web-off", "gemini-web-effort", "gemini-web-carbon", "gemini-web-hydrogen"]
+            }])
+            .to_string(),
+            stderr: String::new(),
+        });
+        let st_live = status_with(cfg, true, Some(&runner));
+        assert_eq!(
+            st_live.model_commands,
+            ["/gemini-web-carbon", "/gemini-web-hydrogen"]
+        );
+    }
+
+    #[test]
+    fn handle_pre_invocation_recognizes_model_shortcut_and_effort_slash_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = relay_state_dir(dir.path());
+        write_session_state(
+            &state_dir,
+            "conv-sc",
+            &RelaySessionState {
+                enabled: true,
+                account: Some("Profile A".to_string()),
+                model: Some("id-neon".to_string()),
+                effort: Some("medium".to_string()),
+                updated_at_ms: 100,
+            },
+        )
+        .unwrap();
+
+        for slash in [
+            "/gemini-web-effort deep",
+            "/gemini-web-carbon deep 이 코드 분석해 줘",
+            "/gemini-web-hydrogen",
+            "/gemini-web-auto low",
+        ] {
+            let p = json!({
+                "conversationId": "conv-sc",
+                "invocationNum": 0,
+                "lastUserInput": slash
+            })
+            .to_string();
+            let out = handle_pre_invocation(&state_dir, &p, None);
+            let msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{slash}: missing context"));
+            assert_eq!(
+                msg,
+                "[TeamProxy Gemini 중계 문맥 | conversation_key=conv-sc | enabled=true | account=Profile A | model=id-neon | effort=medium]",
+                "{slash}"
+            );
+            assert!(!msg.contains("직접 답변하지 말고"), "{slash}: {msg}");
+        }
+
+        // Malformed prefix is NOT treated as a slash command, so active relay still injects.
+        for non_slash in ["/gemini-web- foo", "/gemini-web2", "/gemini-web-"] {
+            let p = json!({
+                "conversationId": "conv-sc",
+                "invocationNum": 0,
+                "lastUserInput": non_slash
+            })
+            .to_string();
+            let out = handle_pre_invocation(&state_dir, &p, None);
+            let msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+                .as_str()
+                .unwrap();
+            assert!(msg.contains("[TeamProxy Gemini 중계 켜짐"), "{non_slash}: {msg}");
         }
     }
 }

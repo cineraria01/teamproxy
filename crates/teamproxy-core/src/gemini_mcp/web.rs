@@ -5,7 +5,7 @@
 //! silently switches an agent account to plain chat and never goes around a Google check: each
 //! ends in an explicit [`GeminiError`].
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -163,6 +163,33 @@ pub fn resolve_model<'a>(models: &'a [WebModel], requested: &str) -> Result<&'a 
     })
 }
 
+fn is_english_locale(locale: &str) -> bool {
+    let lower = locale.trim().to_ascii_lowercase();
+    lower == "en" || lower.starts_with("en-") || lower.starts_with("en_")
+}
+
+/// Pair a locale-specific model list with English titles fetched via the same model-list RPC
+/// using `hl=en`.
+pub fn merge_english_titles(
+    models: &[WebModel],
+    english_models: &[WebModel],
+) -> Vec<AccountModelSummary> {
+    let en_by_id: HashMap<&str, &str> = english_models
+        .iter()
+        .filter_map(|m| {
+            let id = m.id.trim();
+            let title = m.title.trim();
+            (!id.is_empty() && !title.is_empty()).then_some((id, title))
+        })
+        .collect();
+    models
+        .iter()
+        .map(|m| {
+            let en = en_by_id.get(m.id.trim()).map(|s| (*s).to_string());
+            AccountModelSummary::from_web_model(m, en)
+        })
+        .collect()
+}
 /// IANA time zone from `TZ` when it looks like one, else UTC (sent as the web client does).
 fn timezone() -> String {
     std::env::var("TZ")
@@ -459,14 +486,16 @@ impl GeminiWeb {
             .unwrap_or(DEFAULT_LOCALE)
     }
 
-    async fn fetch_models(&self, t: &EgoTransport, visit: &Visit) -> Result<Vec<WebModel>, GeminiError> {
-        let reqid = 100_000 + (crate::config::now_ms().rem_euclid(900_000)) as u32;
-        let (query, body) = models_request(
-            &visit.page,
-            visit.mode.page_path(),
-            Self::locale(&visit.page),
-            reqid,
-        );
+    async fn fetch_models_with_locale(
+        &self,
+        t: &EgoTransport,
+        visit: &Visit,
+        locale: &str,
+        reqid_offset: u32,
+    ) -> Result<Vec<WebModel>, GeminiError> {
+        let base = (crate::config::now_ms().rem_euclid(800_000)) as u32;
+        let reqid = 100_000 + base + reqid_offset;
+        let (query, body) = models_request(&visit.page, visit.mode.page_path(), locale, reqid);
         let resp = t
             .send(&WebRequest {
                 method: WebMethod::Post,
@@ -485,6 +514,59 @@ impl GeminiWeb {
             return Err(GeminiError::UnknownFormat("빈 모델 목록"));
         }
         Ok(models)
+    }
+
+    async fn fetch_models(&self, t: &EgoTransport, visit: &Visit) -> Result<Vec<WebModel>, GeminiError> {
+        self.fetch_models_with_locale(t, visit, Self::locale(&visit.page), 0)
+            .await
+    }
+
+    async fn fetch_models_for_scan(
+        &self,
+        t: &EgoTransport,
+        visit: &Visit,
+        known_english: &mut HashMap<String, String>,
+    ) -> Result<Vec<AccountModelSummary>, GeminiError> {
+        let page_locale = Self::locale(&visit.page);
+        let models = self.fetch_models_with_locale(t, visit, page_locale, 0).await?;
+        if is_english_locale(page_locale) {
+            for m in &models {
+                let title = m.title.trim();
+                if !title.is_empty() {
+                    known_english.insert(m.id.clone(), title.to_string());
+                }
+            }
+            return Ok(models
+                .iter()
+                .map(|m| {
+                    let en = (!m.title.trim().is_empty()).then(|| m.title.trim().to_string());
+                    AccountModelSummary::from_web_model(m, en)
+                })
+                .collect());
+        }
+
+        if models.iter().any(|m| !known_english.contains_key(&m.id)) {
+            match self
+                .fetch_models_with_locale(t, visit, DEFAULT_LOCALE, 100_000)
+                .await
+            {
+                Ok(en_models) => {
+                    for m in en_models {
+                        let title = m.title.trim();
+                        if !m.id.trim().is_empty() && !title.is_empty() {
+                            known_english.insert(m.id, title.to_string());
+                        }
+                    }
+                }
+                Err(e) if is_scan_abort_error(&e) => return Err(e),
+                Err(_) => {}
+            }
+        }
+
+        Ok(models
+            .iter()
+            .map(|m| AccountModelSummary::from_web_model(m, known_english.get(&m.id).cloned()))
+            .collect())
     }
 
     async fn xsrf_token(&self, t: &EgoTransport, visit: &Visit) -> Result<String, GeminiError> {
@@ -835,6 +917,7 @@ impl GeminiWeb {
         }
 
         let mut scanned = Vec::with_capacity(profiles.len());
+        let mut known_english: HashMap<String, String> = HashMap::new();
         for (idx, p) in profiles.iter().enumerate() {
             let checked_ms = crate::config::now_ms();
             let space_name = space_name_for_profile(&p.id, p.is_default);
@@ -967,7 +1050,10 @@ impl GeminiWeb {
                 Visit { page, mode }
             };
 
-            match self.fetch_models(&account_t, &visit).await {
+            match self
+                .fetch_models_for_scan(&account_t, &visit, &mut known_english)
+                .await
+            {
                 Ok(models) => {
                     scanned.push(GeminiWebAccount {
                         profile_id: p.id.clone(),
@@ -981,7 +1067,7 @@ impl GeminiWeb {
                         status: AccountHealth::Ready,
                         status_reason: String::new(),
                         last_checked_ms: checked_ms,
-                        models: models.iter().map(AccountModelSummary::from).collect(),
+                        models,
                     });
                 }
                 Err(e) if is_scan_abort_error(&e) => return Err(e),
@@ -1632,11 +1718,13 @@ mod tests {
                 AccountModelSummary {
                     id: "m-agent".into(),
                     title: "Agent Pro".into(),
+                    english_title: Some("Agent Pro".into()),
                     mode_category: Some("MODE_CATEGORY_PRO".into()),
                 },
                 AccountModelSummary {
                     id: "m-shared".into(),
                     title: "Shared Fast".into(),
+                    english_title: Some("Shared Fast".into()),
                     mode_category: Some("MODE_CATEGORY_FAST".into()),
                 },
             ];
@@ -1812,11 +1900,13 @@ mod tests {
                 AccountModelSummary {
                     id: "m-agent".into(),
                     title: "Agent Pro".into(),
+                    english_title: Some("Agent Pro".into()),
                     mode_category: Some("MODE_CATEGORY_PRO".into()),
                 },
                 AccountModelSummary {
                     id: "m-shared".into(),
                     title: "Shared Fast".into(),
+                    english_title: Some("Shared Fast".into()),
                     mode_category: Some("MODE_CATEGORY_FAST".into()),
                 },
             ];
@@ -1951,5 +2041,60 @@ mod tests {
             .map(|a| (a.profile_id.as_str(), a.priority))
             .collect();
         assert_eq!(after_ids, [("Profile B", 1), ("Profile A", 2), ("Profile C", 3)]);
+    }
+
+    #[tokio::test]
+    async fn scan_reads_english_model_titles_via_en_locale_and_falls_back_when_en_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg_path = default_accounts_path(dir.path());
+
+        let fake = Fake::new("multiLocalizedModels");
+        let web = GeminiWeb::with_transport(fake.transport.clone()).with_accounts_path(reg_path.clone());
+        let res = within("localized scan", web.scan_accounts(false)).await.unwrap();
+        let pa = res.registry.resolve("Profile A").unwrap();
+        let summary: Vec<(&str, &str, Option<&str>)> = pa
+            .models
+            .iter()
+            .map(|m| (m.id.as_str(), m.title.as_str(), m.english_title.as_deref()))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("m-auto", "자동 모드", Some("Auto")),
+                ("m-hydro", "4 Hydrogen", Some("4 Hydrogen")),
+                ("m-neon", "Neon", Some("Neon")),
+                ("m-carbon", "카본", Some("Carbon")),
+            ]
+        );
+        let records = fake.records();
+        let en_fetches: Vec<&serde_json::Value> = records
+            .iter()
+            .filter(|r| {
+                r["input"]["path"]
+                    .as_str()
+                    .is_some_and(|p| p.contains("/data/batchexecute?") && p.contains("hl=en"))
+            })
+            .collect();
+        assert_eq!(
+            en_fetches.len(),
+            1,
+            "same model ids across profiles only need one hl=en RPC call"
+        );
+        assert!(records.iter().all(|r| r["intact"] == true));
+
+        // If the extra hl=en call fails, scan still succeeds with localized titles and english_title=None.
+        let dir2 = tempfile::tempdir().unwrap();
+        let reg_path2 = default_accounts_path(dir2.path());
+        let fake_fail = Fake::new("multiLocalizedEnFail");
+        let web_fail = GeminiWeb::with_transport(fake_fail.transport.clone())
+            .with_accounts_path(reg_path2);
+        let res2 = within("localized en-fail scan", web_fail.scan_accounts(false))
+            .await
+            .unwrap();
+        let pa2 = res2.registry.resolve("Profile A").unwrap();
+        assert_eq!(pa2.status, AccountHealth::Ready);
+        assert_eq!(pa2.models.len(), 4);
+        assert!(pa2.models.iter().all(|m| m.english_title.is_none()));
+        assert_eq!(pa2.models[3].title, "카본");
     }
 }

@@ -266,11 +266,13 @@ fn seed_test_accounts(path: &Path) -> (String, String, AccountsRegistry) {
                     AccountModelSummary {
                         id: "m-fast".to_string(),
                         title: "Fast".to_string(),
+                        english_title: Some("Fast".to_string()),
                         mode_category: Some("MODE_CATEGORY_FAST".to_string()),
                     },
                     AccountModelSummary {
                         id: "m-pro".to_string(),
                         title: "Pro".to_string(),
+                        english_title: Some("Pro".to_string()),
                         mode_category: None,
                     },
                 ],
@@ -290,6 +292,7 @@ fn seed_test_accounts(path: &Path) -> (String, String, AccountsRegistry) {
                 models: vec![AccountModelSummary {
                     id: "m-chat".to_string(),
                     title: "Chat Fast".to_string(),
+                    english_title: Some("Chat Fast".to_string()),
                     mode_category: None,
                 }],
             },
@@ -1795,4 +1798,238 @@ fn serve_errors_with_broken_or_symlinked_accounts_registry_never_leak_path() {
         );
     }
     let _ = dummy_ego;
+}
+
+#[test]
+fn cli_relay_effort_preserves_model_and_account_seeds_default_and_rejects_invalid() {
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join("mcp_config.json");
+    let run_hook = |stdin_payload: &str| run_relay_hook(home.path(), &config, stdin_payload);
+
+    // 1. Existing conversation state: `relay effort` updates only effort while keeping account & model.
+    let (code, on) = run_json(
+        home.path(),
+        &config,
+        &[
+            "agy",
+            "gemini-mcp",
+            "relay",
+            "on",
+            "conv-42",
+            "--account",
+            "Profile A",
+            "--model",
+            "m-pro",
+            "--effort",
+            "low",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "{on}");
+
+    let (code, xhigh) = run_json(
+        home.path(),
+        &config,
+        &["agy", "gemini-mcp", "relay", "effort", "conv-42", "xhigh", "--json"],
+    );
+    assert_eq!(code, 0, "{xhigh}");
+    assert_eq!(xhigh["ok"], true);
+    assert_eq!(xhigh["conversation_key"], "conv-42");
+    assert_eq!(xhigh["state"]["enabled"], true);
+    assert_eq!(xhigh["state"]["account"], "Profile A");
+    assert_eq!(xhigh["state"]["model"], "m-pro");
+    assert_eq!(xhigh["state"]["effort"], "deep");
+
+    // Text mode round-trip (`medium`) before testing two-word `deep think` so effort visibly changes.
+    let (code, med_txt, _) = run_text(
+        home.path(),
+        &config,
+        &["agy", "gemini-mcp", "relay", "effort", "conv-42", "medium"],
+    );
+    assert_eq!(code, 0, "{med_txt}");
+    assert!(
+        med_txt.contains("대화(conv-42)의 Gemini 웹 중계 추론 강도를 medium로 바꿨습니다")
+            && med_txt.contains("계정: Profile A")
+            && med_txt.contains("모델: m-pro")
+            && med_txt.contains("추론 강도: medium"),
+        "{med_txt}"
+    );
+
+    // Two-word `deep think` maps to canonical `deep`.
+    let (code, dt) = run_json(
+        home.path(),
+        &config,
+        &[
+            "agy",
+            "gemini-mcp",
+            "relay",
+            "effort",
+            "conv-42",
+            "deep",
+            "think",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "{dt}");
+    assert_eq!(dt["ok"], true);
+    assert_eq!(dt["conversation_key"], "conv-42");
+    assert_eq!(dt["state"]["enabled"], true);
+    assert_eq!(dt["state"]["account"], "Profile A");
+    assert_eq!(dt["state"]["model"], "m-pro");
+    assert_eq!(dt["state"]["effort"], "deep");
+
+    // 2. New conversation with no state file seeds account & model from global default.
+    let (code, def_on) = run_json(
+        home.path(),
+        &config,
+        &[
+            "agy",
+            "gemini-mcp",
+            "relay",
+            "default",
+            "on",
+            "--account",
+            "Profile B",
+            "--model",
+            "m-chat",
+            "--effort",
+            "low",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "{def_on}");
+
+    let (code, seeded) = run_json(
+        home.path(),
+        &config,
+        &["agy", "gemini-mcp", "relay", "effort", "conv-new", "high", "--json"],
+    );
+    assert_eq!(code, 0, "{seeded}");
+    assert_eq!(seeded["ok"], true);
+    assert_eq!(seeded["conversation_key"], "conv-new");
+    assert_eq!(seeded["state"]["enabled"], true);
+    assert_eq!(seeded["state"]["account"], "Profile B");
+    assert_eq!(seeded["state"]["model"], "m-chat");
+    assert_eq!(seeded["state"]["effort"], "high");
+
+    // 3. Reject invalid effort values, blank arguments, missing arguments, and invalid two-word values.
+    for args in [
+        &["agy", "gemini-mcp", "relay", "effort", "conv-42", "turbo", "--json"][..],
+        &["agy", "gemini-mcp", "relay", "effort", "conv-42", "ultra", "--json"][..],
+        &["agy", "gemini-mcp", "relay", "effort", "conv-42", "", "--json"][..],
+        &["agy", "gemini-mcp", "relay", "effort", "conv-42", "   ", "--json"][..],
+        &["agy", "gemini-mcp", "relay", "effort", "conv-42", "--json"][..],
+        &["agy", "gemini-mcp", "relay", "effort", "--json"][..],
+        &["agy", "gemini-mcp", "relay", "effort", "", "high", "--json"][..],
+        &["agy", "gemini-mcp", "relay", "effort", "conv-42", "deep", "extra", "--json"][..],
+        &["agy", "gemini-mcp", "relay", "effort", "conv-42", "deep", "think", "extra", "--json"][..],
+    ] {
+        let (code, err) = run_json(home.path(), &config, args);
+        assert_eq!(code, 1, "{args:?}: {err}");
+        assert_eq!(err["ok"], false, "{args:?}: {err}");
+        assert_eq!(err["error"], "usage", "{args:?}: {err}");
+    }
+
+    // 4. `relay-hook` recognizes model shortcut & effort slash commands and injects context only.
+    for input in ["/gemini-web-carbon deep 질문", "/gemini-web-effort high"] {
+        let payload = json!({
+            "conversationId": "conv-42",
+            "invocationNum": 0,
+            "lastUserInput": input,
+        })
+        .to_string();
+        let out = run_hook(&payload);
+        let msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{input}: expected slash context: {out}"));
+        assert!(
+            msg.contains(
+                "[TeamProxy Gemini 중계 문맥 | conversation_key=conv-42 | enabled=true | account=Profile A | model=m-pro | effort=deep]"
+            ),
+            "{input}: {msg}"
+        );
+        assert!(
+            !msg.contains("이 대화는 Gemini 웹 중계 모드가 켜져 있습니다"),
+            "{input}: slash command must not inject forced relay instruction: {msg}"
+        );
+    }
+
+    // Verify seeded conversation state is reflected in normal turn hook injection.
+    let seeded_turn = run_hook(
+        r#"{"conversationId":"conv-new","rootConversationId":"conv-new","invocationNum":0,"lastUserInput":"확인"}"#,
+    );
+    let seeded_msg = seeded_turn["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .expect("seeded conv-new relay instruction");
+    assert!(
+        seeded_msg.contains("conversation_key=conv-new")
+            && seeded_msg.contains("account=Profile B | model=m-chat | effort=high")
+            && !seeded_msg.contains("source=default"),
+        "{seeded_msg}"
+    );
+}
+
+#[test]
+fn cli_relay_status_surfaces_staged_model_commands() {
+    let home = tempfile::tempdir().unwrap();
+    let xdg = home.path().join("xdg-config");
+    let config = home.path().join("mcp_config.json");
+    let real_bin = std::fs::canonicalize(bin()).unwrap();
+
+    let models = [
+        AccountModelSummary {
+            id: "1d44b34bcaa1c04d".to_string(),
+            title: "자동 모드".to_string(),
+            english_title: Some("Auto".to_string()),
+            mode_category: Some("MODE_CATEGORY_FLASH_LITE".to_string()),
+        },
+        AccountModelSummary {
+            id: "m-hydrogen".to_string(),
+            title: "4 Hydrogen".to_string(),
+            english_title: Some("4 Hydrogen".to_string()),
+            mode_category: Some("MODE_CATEGORY_FAST".to_string()),
+        },
+        AccountModelSummary {
+            id: "m-neon".to_string(),
+            title: "Neon".to_string(),
+            english_title: Some("Neon".to_string()),
+            mode_category: Some("MODE_CATEGORY_PRO".to_string()),
+        },
+        AccountModelSummary {
+            id: "95a4c0abcba24364".to_string(),
+            title: "카본".to_string(),
+            english_title: Some("Carbon".to_string()),
+            mode_category: Some("MODE_CATEGORY_ULTRA".to_string()),
+        },
+    ];
+    let shortcuts =
+        relay::materialize_plugin_with_models(&relay::plugin_dir(&xdg), &real_bin, &models)
+            .unwrap();
+    assert_eq!(shortcuts.len(), 4);
+
+    let expected_cmds = [
+        "/gemini-web-auto",
+        "/gemini-web-carbon",
+        "/gemini-web-hydrogen",
+        "/gemini-web-neon",
+    ];
+
+    let (code, st) = run_json(
+        home.path(),
+        &config,
+        &["agy", "gemini-mcp", "relay", "status", "--json"],
+    );
+    assert_eq!(code, 0, "{st}");
+    assert_eq!(st["ok"], true);
+    assert_eq!(st["relay"]["staged"], true);
+    assert_eq!(st["relay"]["model_commands"], json!(expected_cmds));
+
+    let (code, txt, _) = run_text(home.path(), &config, &["agy", "gemini-mcp", "relay", "status"]);
+    assert_eq!(code, 0, "{txt}");
+    assert!(
+        txt.contains(
+            "모델 바로가기: /gemini-web-auto, /gemini-web-carbon, /gemini-web-hydrogen, /gemini-web-neon"
+        ),
+        "{txt}"
+    );
 }

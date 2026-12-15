@@ -6,16 +6,20 @@
 //! - Linux: Pure-Rust D-Bus StatusNotifierItem (`ksni`, zero GTK/libappindicator C headers)
 
 use tokio::sync::mpsc;
-use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon as TrayIconImage, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 const WINDOW_ICON_ICO: &[u8] = include_bytes!("../assets/icon.ico");
 const WINDOW_ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 const TRAY_ICON_PNG: &[u8] = include_bytes!("../assets/tray-icon.png");
 
+/// Menu label for the always-relay toggle item in the system tray / menu bar.
+pub const GEMINI_RELAY_MENU_LABEL: &str = "Gemini 웹 중계";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayCommand {
     OpenDashboard,
+    ToggleGeminiRelay,
     QuitApp,
 }
 
@@ -71,11 +75,18 @@ pub fn decode_window_icon() -> Option<iced::window::Icon> {
 pub struct SystemTrayHandle {
     _tray: TrayIcon,
     status_item: MenuItem,
+    gemini_relay_item: CheckMenuItem,
 }
 
 impl SystemTrayHandle {
     pub fn set_always_on_status(&self, always_on: bool) {
         self.status_item.set_text(always_on_menu_label(always_on));
+    }
+
+    pub fn set_gemini_relay_checked(&self, enabled: bool) {
+        if self.gemini_relay_item.is_checked() != enabled {
+            self.gemini_relay_item.set_checked(enabled);
+        }
     }
 }
 
@@ -92,6 +103,7 @@ fn always_on_menu_label(always_on: bool) -> &'static str {
 /// the command channel so Dock/IPC reopen events work even if no tray exists.
 pub fn init_system_tray(
     always_on: bool,
+    gemini_relay_enabled: bool,
     instance_guard: Option<&teamproxy_platform::SingleInstanceGuard>,
 ) -> (Option<SystemTrayHandle>, mpsc::UnboundedReceiver<TrayCommand>) {
     let (tx, rx) = mpsc::unbounded_channel::<TrayCommand>();
@@ -117,12 +129,16 @@ pub fn init_system_tray(
 
     let menu = Menu::new();
     let open_item = MenuItem::new("대시보드 열기", true, None);
+    let gemini_relay_item =
+        CheckMenuItem::new(GEMINI_RELAY_MENU_LABEL, true, gemini_relay_enabled, None);
     let status_item = MenuItem::new(always_on_menu_label(always_on), false, None);
     let quit_item = MenuItem::new("완전 종료", true, None);
     let open_id = open_item.id().clone();
+    let gemini_relay_id = gemini_relay_item.id().clone();
     let quit_id = quit_item.id().clone();
 
     let _ = menu.append(&open_item);
+    let _ = menu.append(&gemini_relay_item);
     let _ = menu.append(&status_item);
     let _ = menu.append(&PredefinedMenuItem::separator());
     let _ = menu.append(&quit_item);
@@ -131,6 +147,8 @@ pub fn init_system_tray(
     MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |ev: MenuEvent| {
         if ev.id == open_id {
             let _ = tx_menu.send(TrayCommand::OpenDashboard);
+        } else if ev.id == gemini_relay_id {
+            let _ = tx_menu.send(TrayCommand::ToggleGeminiRelay);
         } else if ev.id == quit_id {
             let _ = tx_menu.send(TrayCommand::QuitApp);
         }
@@ -168,7 +186,22 @@ pub fn init_system_tray(
         Some(SystemTrayHandle {
             _tray: tray,
             status_item,
+            gemini_relay_item,
         }),
         rx,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_menu_labels_and_commands_cover_gemini_relay() {
+        assert_eq!(GEMINI_RELAY_MENU_LABEL, "Gemini 웹 중계");
+        assert!(always_on_menu_label(true).contains("켜짐"));
+        assert!(always_on_menu_label(false).contains("꺼짐"));
+        assert_ne!(TrayCommand::OpenDashboard, TrayCommand::ToggleGeminiRelay);
+        assert_ne!(TrayCommand::ToggleGeminiRelay, TrayCommand::QuitApp);
+    }
 }

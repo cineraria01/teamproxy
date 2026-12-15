@@ -34,7 +34,9 @@ pub use accounts::{
 pub use ego::{EgoProfile, RunGate};
 pub use error::GeminiError;
 pub use protocol::{Effort, WebModel};
-pub use relay::{RelaySessionState, RelayStatus};
+pub use relay::{
+    EffortCommandArgs, ModelShortcut, RelaySessionState, RelayStatus, ShortcutCommandArgs,
+};
 pub use web::{
     connect_check, scan_ego_accounts, GeminiWeb, ModelsResult, ScanResult, TurnAnswer, TurnError,
     TASK_TIMEOUT,

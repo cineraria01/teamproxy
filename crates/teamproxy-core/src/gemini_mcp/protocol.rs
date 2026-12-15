@@ -281,6 +281,82 @@ fn mode_category_number(name: &str) -> u64 {
         .map_or(0, |n| n as u64)
 }
 
+/// Short lowercase hyphenated tier slug for a `MODE_CATEGORY_*` enum name.
+/// Known categories map directly (`FAST` -> `fast`, `PRO` -> `pro`, `ULTRA` -> `ultra`,
+/// `FLASH_LITE` / `AUTO` -> `auto`, ...); unknown `MODE_CATEGORY_*` names are normalized
+/// mechanically from their suffix without hardcoding model names.
+pub fn mode_category_slug(cat: &str) -> Option<String> {
+    let trimmed = cat.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed {
+        "MODE_CATEGORY_FAST" => Some("fast".to_string()),
+        "MODE_CATEGORY_THINKING" => Some("thinking".to_string()),
+        "MODE_CATEGORY_PRO" => Some("pro".to_string()),
+        "MODE_CATEGORY_AUTO" | "MODE_CATEGORY_FLASH_LITE" => Some("auto".to_string()),
+        "MODE_CATEGORY_FAST_DYNAMIC_THINKING" => Some("fast-thinking".to_string()),
+        "MODE_CATEGORY_FLASH_PLUS" => Some("flash-plus".to_string()),
+        "MODE_CATEGORY_ULTRA" => Some("ultra".to_string()),
+        other => {
+            let rest = other.strip_prefix("MODE_CATEGORY_").unwrap_or(other);
+            let mut slug = String::new();
+            let mut prev_dash = true;
+            for ch in rest.chars() {
+                if ch.is_ascii_alphanumeric() {
+                    slug.push(ch.to_ascii_lowercase());
+                    prev_dash = false;
+                } else if !prev_dash {
+                    slug.push('-');
+                    prev_dash = true;
+                }
+            }
+            while slug.ends_with('-') {
+                slug.pop();
+            }
+            (!slug.is_empty()).then_some(slug)
+        }
+    }
+}
+
+/// Human-readable tier label for a `MODE_CATEGORY_*` enum name, shown in skill descriptions.
+pub fn mode_category_label(cat: &str) -> Option<String> {
+    let trimmed = cat.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed {
+        "MODE_CATEGORY_FAST" => Some("Fast".to_string()),
+        "MODE_CATEGORY_THINKING" => Some("Thinking".to_string()),
+        "MODE_CATEGORY_PRO" => Some("Pro".to_string()),
+        "MODE_CATEGORY_AUTO" => Some("Auto".to_string()),
+        "MODE_CATEGORY_FAST_DYNAMIC_THINKING" => Some("Fast Thinking".to_string()),
+        "MODE_CATEGORY_FLASH_LITE" => Some("Flash Lite".to_string()),
+        "MODE_CATEGORY_FLASH_PLUS" => Some("Flash Plus".to_string()),
+        "MODE_CATEGORY_ULTRA" => Some("Ultra".to_string()),
+        other => {
+            let rest = other.strip_prefix("MODE_CATEGORY_").unwrap_or(other);
+            let words: Vec<String> = rest
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|w| !w.is_empty())
+                .map(|w| {
+                    let mut chars = w.chars();
+                    match chars.next() {
+                        Some(first) => {
+                            let mut out = String::new();
+                            out.push(first.to_ascii_uppercase());
+                            out.push_str(&chars.as_str().to_ascii_lowercase());
+                            out
+                        }
+                        None => String::new(),
+                    }
+                })
+                .collect();
+            (!words.is_empty()).then(|| words.join(" "))
+        }
+    }
+}
+
 fn parse_model_items(items: &[Value]) -> Vec<WebModel> {
     items
         .iter()
@@ -358,6 +434,18 @@ impl Effort {
                 )))
             }
         })
+    }
+
+    /// Parse an explicit effort argument. Accepts the same canonical values and aliases as
+    /// [`Effort::parse`], but rejects empty or whitespace-only input.
+    pub fn parse_strict(raw: &str) -> Result<Self, GeminiError> {
+        if raw.trim().is_empty() {
+            return Err(GeminiError::InvalidRequest(
+                "추론 강도(effort) 값이 비어 있습니다: 쓸 수 있는 값은 auto, low, medium, high, deep(=Deep Think)입니다."
+                    .to_string(),
+            ));
+        }
+        Self::parse(raw)
     }
 
     /// Web enum name and protobuf number (`None` for [`Effort::Auto`]).
@@ -590,9 +678,24 @@ mod tests {
         assert_eq!(Effort::parse("xhigh").unwrap(), Effort::DeepThink);
         assert_eq!(Effort::parse("high").unwrap(), Effort::Extended);
         assert_eq!(Effort::parse("turbo").unwrap_err().kind(), "invalid_request");
+        assert_eq!(Effort::parse_strict("").unwrap_err().kind(), "invalid_request");
+        assert_eq!(Effort::parse_strict("   ").unwrap_err().kind(), "invalid_request");
+        assert_eq!(Effort::parse_strict("max").unwrap(), Effort::DeepThink);
+        assert_eq!(Effort::parse_strict("deep-think").unwrap(), Effort::DeepThink);
+        assert_eq!(Effort::parse_strict("turbo").unwrap_err().kind(), "invalid_request");
         for e in [Effort::Auto, Effort::Standard, Effort::Medium, Effort::Extended, Effort::DeepThink] {
             assert_eq!(Effort::parse(e.as_str()).unwrap(), e);
+            assert_eq!(Effort::parse_strict(e.as_str()).unwrap(), e);
         }
+        assert_eq!(mode_category_slug("MODE_CATEGORY_FAST").as_deref(), Some("fast"));
+        assert_eq!(mode_category_slug("MODE_CATEGORY_PRO").as_deref(), Some("pro"));
+        assert_eq!(mode_category_slug("MODE_CATEGORY_ULTRA").as_deref(), Some("ultra"));
+        assert_eq!(mode_category_slug("MODE_CATEGORY_FLASH_LITE").as_deref(), Some("auto"));
+        assert_eq!(mode_category_slug("MODE_CATEGORY_AUTO").as_deref(), Some("auto"));
+        assert_eq!(mode_category_slug("MODE_CATEGORY_NEW_TIER").as_deref(), Some("new-tier"));
+        assert_eq!(mode_category_label("MODE_CATEGORY_ULTRA").as_deref(), Some("Ultra"));
+        assert_eq!(mode_category_label("MODE_CATEGORY_FLASH_LITE").as_deref(), Some("Flash Lite"));
+        assert_eq!(mode_category_label("MODE_CATEGORY_NEW_TIER").as_deref(), Some("New Tier"));
     }
 
     #[test]

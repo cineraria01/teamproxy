@@ -5072,6 +5072,7 @@ pub enum GeminiAccountsScanOutcome {
         ready: usize,
         needs_login: usize,
         failed: usize,
+        relay: Option<RelayStatus>,
     },
     Unavailable(String),
     Failed(String),
@@ -5156,9 +5157,11 @@ pub(crate) fn read_gemini_accounts(path: &Path) -> Result<Vec<AccountPublicView>
     }
 }
 
-/// Maps the core multi-profile scan result into the card outcome.
-pub(crate) fn scan_outcome_from_result(
+/// Maps the core multi-profile scan result and optional refreshed relay status into the card
+/// outcome.
+pub(crate) fn scan_outcome_from_result_with_relay(
     result: Result<ScanResult, GeminiError>,
+    relay: Option<RelayStatus>,
 ) -> GeminiAccountsScanOutcome {
     match result {
         Ok(res) => GeminiAccountsScanOutcome::Done {
@@ -5166,6 +5169,7 @@ pub(crate) fn scan_outcome_from_result(
             ready: res.ready,
             needs_login: res.needs_login,
             failed: res.failed,
+            relay,
         },
         Err(e @ GeminiError::EgoUnavailable) => {
             GeminiAccountsScanOutcome::Unavailable(e.to_string())
@@ -5179,6 +5183,13 @@ pub(crate) fn scan_outcome_from_result(
             ))
         }
     }
+}
+
+/// Maps the core multi-profile scan result into the card outcome.
+pub(crate) fn scan_outcome_from_result(
+    result: Result<ScanResult, GeminiError>,
+) -> GeminiAccountsScanOutcome {
+    scan_outcome_from_result_with_relay(result, None)
 }
 
 pub(crate) fn set_gemini_account_enabled_at(
@@ -5230,6 +5241,17 @@ pub(crate) fn set_gemini_relay_default_enabled_at(
     Ok(state)
 }
 
+/// Toggles the global always-relay default under `config_dir` using the same persistence path as
+/// the card switch. When `target` is `None` (state not yet synced into UI), flips the current
+/// on-disk value.
+pub(crate) fn toggle_gemini_relay_default_at(
+    config_dir: &Path,
+    target: Option<bool>,
+) -> Result<RelaySessionState, String> {
+    let enabled = target.unwrap_or_else(|| !read_gemini_relay_default_at(config_dir).enabled);
+    set_gemini_relay_default_enabled_at(config_dir, enabled)
+}
+
 /// Card status for the Google screen: registration read + EGO installed + saved accounts + relay
 /// status + global always-relay default (no browser launch, no file writes).
 pub async fn gemini_mcp_status() -> GeminiMcpStatusVm {
@@ -5255,6 +5277,7 @@ pub async fn gemini_mcp_status() -> GeminiMcpStatusVm {
             installed: false,
             enabled: false,
             detail: "중계 상태 확인 작업 실패".to_string(),
+            model_commands: Vec::new(),
         },
         relay_default: RelaySessionState::default(),
     })
@@ -5282,8 +5305,27 @@ pub async fn gemini_ego_check() -> EgoCheckOutcome {
 }
 
 /// "EGO에서 계정 찾기": only ever runs from the button.
+///
+/// When the Antigravity relay plugin is already installed, refreshes its dynamic
+/// `/gemini-web-<model>` shortcuts against the newly scanned enabled accounts.
 pub async fn gemini_accounts_scan() -> GeminiAccountsScanOutcome {
-    scan_outcome_from_result(teamproxy_core::gemini_mcp::scan_ego_accounts(true).await)
+    match teamproxy_core::gemini_mcp::scan_ego_accounts(true).await {
+        Ok(scan) => {
+            let registry = scan.registry.clone();
+            let relay = tokio::task::spawn_blocking(move || {
+                find_teamproxy_cli_bin().and_then(|exe| {
+                    gemini_relay::refresh_if_installed(&exe, &registry)
+                        .ok()
+                        .flatten()
+                })
+            })
+            .await
+            .ok()
+            .flatten();
+            scan_outcome_from_result_with_relay(Ok(scan), relay)
+        }
+        Err(err) => scan_outcome_from_result(Err(err)),
+    }
 }
 
 /// Enables or disables one registered Gemini web account and returns updated public views.
@@ -5351,6 +5393,45 @@ pub async fn gemini_relay_set_default_enabled(enabled: bool) -> Result<RelaySess
     })
     .await
     .map_err(|e| format!("항상 중계 설정 저장 작업 실패: {e}"))?
+}
+
+/// Lightweight read-only poll of `gemini-relay-default.json` used by the 2-second GUI tick so
+/// external CLI changes stay reflected in both the system tray checkmark and the card switch
+/// without launching EGO or `agy`.
+pub async fn gemini_relay_read_default() -> RelaySessionState {
+    tokio::task::spawn_blocking(|| {
+        read_gemini_relay_default_at(&teamproxy_platform::default_config_dir())
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// Handles a click on the tray menu's "Gemini 웹 중계" check item: writes `gemini-relay-default.json`
+/// through the exact same helper as the card switch and reads the relay plugin status so missing
+/// plugin / missing `agy` guidance matches the card.
+pub async fn gemini_relay_toggle_default_from_tray(
+    target: Option<bool>,
+) -> (Result<RelaySessionState, String>, RelayStatus) {
+    tokio::task::spawn_blocking(move || {
+        let saved = toggle_gemini_relay_default_at(&teamproxy_platform::default_config_dir(), target);
+        let relay = gemini_relay::status();
+        (saved, relay)
+    })
+    .await
+    .unwrap_or_else(|e| {
+        (
+            Err(format!("항상 중계 설정 저장 작업 실패: {e}")),
+            RelayStatus {
+                plugin_name: gemini_relay::PLUGIN_NAME.to_string(),
+                agy_available: false,
+                staged: false,
+                installed: false,
+                enabled: false,
+                detail: "중계 상태 확인 작업 실패".to_string(),
+                model_commands: Vec::new(),
+            },
+        )
+    })
 }
 
 #[cfg(test)]
@@ -7764,6 +7845,39 @@ mod tests {
                 ready: 0,
                 needs_login: 0,
                 failed: 0,
+                relay: None,
+            }
+        );
+        let refreshed_relay = RelayStatus {
+            plugin_name: gemini_relay::PLUGIN_NAME.to_string(),
+            agy_available: true,
+            staged: true,
+            installed: true,
+            enabled: true,
+            detail: "설치됨 (활성화됨)".to_string(),
+            model_commands: vec![
+                "/gemini-web-auto".to_string(),
+                "/gemini-web-carbon".to_string(),
+            ],
+        };
+        let done_with_relay = scan_outcome_from_result_with_relay(
+            Ok(ScanResult {
+                registry: AccountsRegistry::default(),
+                total: 0,
+                ready: 0,
+                needs_login: 0,
+                failed: 0,
+            }),
+            Some(refreshed_relay.clone()),
+        );
+        assert_eq!(
+            done_with_relay,
+            GeminiAccountsScanOutcome::Done {
+                accounts: Vec::new(),
+                ready: 0,
+                needs_login: 0,
+                failed: 0,
+                relay: Some(refreshed_relay),
             }
         );
         assert!(matches!(
@@ -7855,5 +7969,14 @@ mod tests {
                 r#"{"enabled":true}"#
             );
         }
+
+        // Tray toggle helper flips on-disk value when `target` is None and preserves options.
+        let flipped_off = toggle_gemini_relay_default_at(&cfg, None).unwrap();
+        assert!(!flipped_off.enabled);
+        assert_eq!(flipped_off.account.as_deref(), Some("Profile A"));
+        assert_eq!(flipped_off.model.as_deref(), Some("gemini-3-pro"));
+        let flipped_on = toggle_gemini_relay_default_at(&cfg, None).unwrap();
+        assert!(flipped_on.enabled);
+        assert_eq!(flipped_on.effort.as_deref(), Some("high"));
     }
 }

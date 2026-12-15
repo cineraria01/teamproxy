@@ -12,7 +12,7 @@
 //!   tokens, cookies, or registry file paths.
 //! - `relay` / `relay-hook`: Antigravity Gemini web relay plugin management (`install`,
 //!   `uninstall`, `status`), global always-relay default (`default on|off|status`),
-//!   per-conversation toggles (`on`, `off`), and the fail-open `PreInvocation` hook entry point.
+//!   per-conversation toggles (`on`, `off`, `effort`), and the fail-open `PreInvocation` hook entry point.
 //!
 //! Separate from the Codex statusline MCP (`statusline --mcp`). Nothing is approved on the
 //! user's behalf: a web confirmation stops the job as `needs_approval`.
@@ -132,7 +132,7 @@ impl WebBackend for LiveWeb {
 
 const USAGE: &str = "사용법: teamagy gemini-mcp install|status|uninstall|accounts|relay [--json] | teamagy gemini-mcp serve";
 const ACCOUNTS_USAGE: &str = "사용법: teamagy gemini-mcp accounts [scan|list|enable <계정>|disable <계정>|priority <계정> <n>] [--json]";
-const RELAY_USAGE: &str = "사용법: teamagy gemini-mcp relay install|uninstall|status [--json] | teamagy gemini-mcp relay default on|off|status [--account <계정>] [--model <모델>] [--effort <강도>] [--json] | teamagy gemini-mcp relay on <대화키> [--account <계정>] [--model <모델>] [--effort <강도>] [--json] | teamagy gemini-mcp relay off <대화키> [--json]";
+const RELAY_USAGE: &str = "사용법: teamagy gemini-mcp relay install|uninstall|status [--json] | teamagy gemini-mcp relay default on|off|status [--account <계정>] [--model <모델>] [--effort <강도>] [--json] | teamagy gemini-mcp relay on <대화키> [--account <계정>] [--model <모델>] [--effort <강도>] [--json] | teamagy gemini-mcp relay off <대화키> [--json] | teamagy gemini-mcp relay effort <대화키> <강도> [--json]";
 const RELAY_DEFAULT_USAGE: &str = "사용법: teamagy gemini-mcp relay default on [--account <계정>] [--model <모델>] [--effort <강도>] [--json] | teamagy gemini-mcp relay default off|status [--json]";
 const RELAY_INSTALL_NOTICE: &str =
     "중계 플러그인이 설치되지 않아 아직 동작하지 않습니다 — `teamagy gemini-mcp relay install`을 실행하세요";
@@ -249,24 +249,57 @@ async fn cmd_accounts(args: &[String], as_json: bool) -> i32 {
             match scan_ego_accounts(true).await {
                 Ok(scan) => {
                     let views = scan.registry.public_views();
+                    let relay_refresh = match this_exe().ok() {
+                        Some(exe) => relay::refresh_if_installed(&exe, &scan.registry),
+                        None => Ok(None),
+                    };
                     if as_json {
-                        println!(
-                            "{}",
-                            json!({
-                                "ok": true,
-                                "total": scan.total,
-                                "ready": scan.ready,
-                                "needs_login": scan.needs_login,
-                                "failed": scan.failed,
-                                "accounts": views,
-                            })
-                        );
+                        let mut v = json!({
+                            "ok": true,
+                            "total": scan.total,
+                            "ready": scan.ready,
+                            "needs_login": scan.needs_login,
+                            "failed": scan.failed,
+                            "accounts": views,
+                        });
+                        match relay_refresh {
+                            Ok(Some(st)) => {
+                                v["relay_refreshed"] = json!(true);
+                                v["relay"] = json!(st);
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                v["relay_refreshed"] = json!(false);
+                                v["relay_refresh_error"] = json!(e.to_string());
+                            }
+                        }
+                        println!("{v}");
                     } else {
                         println!(
                             "EGO 계정 스캔 완료: 전체 {}개 (정상 {}, 로그인 필요 {}, 실패 {})",
                             scan.total, scan.ready, scan.needs_login, scan.failed
                         );
                         print_accounts_table(&views);
+                        match relay_refresh {
+                            Ok(Some(st)) => {
+                                if !st.model_commands.is_empty() {
+                                    println!(
+                                        "중계 모델 바로가기 갱신됨: {}",
+                                        st.model_commands.join(", ")
+                                    );
+                                } else {
+                                    println!(
+                                        "중계 플러그인 명령 목록을 갱신했습니다(모델 바로가기 없음)"
+                                    );
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                eprintln!(
+                                    "안내: 중계 플러그인 모델 목록 갱신에 실패했습니다: {e}"
+                                );
+                            }
+                        }
                     }
                     0
                 }
@@ -496,6 +529,29 @@ fn cmd_relay_off(conv_key: &str, as_json: bool) -> i32 {
     }
 }
 
+fn cmd_relay_effort(conv_key: &str, raw_effort: &str, as_json: bool) -> i32 {
+    let parsed = match Effort::parse_strict(raw_effort) {
+        Ok(effort) => effort,
+        Err(e) => return fail(as_json, "usage", &e.to_string()),
+    };
+    let config_dir = teamproxy_platform::default_config_dir();
+    match relay::update_session_effort(&config_dir, conv_key, raw_effort, now_ms()) {
+        Ok((safe_key, state)) => {
+            if as_json {
+                println!("{}", json!({ "ok": true, "conversation_key": safe_key, "state": state }));
+            } else {
+                let effort = state.effort.as_deref().unwrap_or_else(|| parsed.as_str());
+                println!(
+                    "대화({safe_key})의 Gemini 웹 중계 추론 강도를 {effort}로 바꿨습니다 {}",
+                    format_relay_state_options(&state)
+                );
+            }
+            0
+        }
+        Err(e) => fail(as_json, "error", &e.to_string()),
+    }
+}
+
 fn cmd_relay_default_on(args: &[String], as_json: bool) -> i32 {
     let opts = match parse_relay_options(args) {
         Ok(v) => v,
@@ -604,7 +660,7 @@ fn cmd_relay_default(positional: &[String], args: &[String], as_json: bool) -> i
     }
 }
 
-/// `gemini-mcp relay install|uninstall|status|default|on|off [--json]`
+/// `gemini-mcp relay install|uninstall|status|default|on|off|effort [--json]`
 fn cmd_relay(args: &[String], as_json: bool) -> i32 {
     let positional = positional_args(args, RELAY_VALUE_FLAGS);
     let Some(action) = positional.get(1).map(String::as_str) else {
@@ -638,6 +694,9 @@ fn cmd_relay(args: &[String], as_json: bool) -> i32 {
                     } else {
                         println!("Antigravity 중계 플러그인({})을 설치·활성화했습니다", st.plugin_name);
                         println!("중계 상태: {}", st.detail);
+                        if !st.model_commands.is_empty() {
+                            println!("모델 바로가기: {}", st.model_commands.join(", "));
+                        }
                         if needs_mcp_install {
                             println!("안내: {notice}");
                         }
@@ -687,6 +746,11 @@ fn cmd_relay(args: &[String], as_json: bool) -> i32 {
             } else {
                 println!("Gemini 웹 중계 플러그인({})", st.plugin_name);
                 println!("상태: {}", st.detail);
+                if !st.model_commands.is_empty() {
+                    println!("모델 바로가기: {}", st.model_commands.join(", "));
+                } else if st.installed {
+                    println!("모델 바로가기: 없음 (계정 스캔 후 자동 생성)");
+                }
                 println!("{}", format_relay_default_summary(&def_state));
                 println!(
                     "Antigravity CLI(agy): {}",
@@ -715,6 +779,28 @@ fn cmd_relay(args: &[String], as_json: bool) -> i32 {
                 return fail(as_json, "usage", RELAY_USAGE);
             }
             cmd_relay_off(positional[2].trim(), as_json)
+        }
+        "effort" => {
+            let conv_key = positional.get(2).map(String::as_str).unwrap_or("").trim();
+            if conv_key.is_empty() {
+                return fail(as_json, "usage", RELAY_USAGE);
+            }
+            let raw_effort = match positional.len() {
+                4 => positional[3].trim().to_string(),
+                5 => {
+                    let first = positional[3].trim();
+                    let second = positional[4].trim();
+                    if first.is_empty() || second.is_empty() {
+                        return fail(as_json, "usage", RELAY_USAGE);
+                    }
+                    format!("{first} {second}")
+                }
+                _ => return fail(as_json, "usage", RELAY_USAGE),
+            };
+            if raw_effort.is_empty() {
+                return fail(as_json, "usage", RELAY_USAGE);
+            }
+            cmd_relay_effort(conv_key, &raw_effort, as_json)
         }
         other => fail(
             as_json,

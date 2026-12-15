@@ -712,6 +712,7 @@ impl GeminiMcpUi {
                 ready,
                 needs_login,
                 failed,
+                relay,
             } => {
                 self.ego_installed = Some(true);
                 self.accounts = Some(Ok(accounts));
@@ -720,6 +721,9 @@ impl GeminiMcpUi {
                     needs_login,
                     failed,
                 };
+                if let Some(st) = relay {
+                    self.relay = Some(st);
+                }
             }
             GeminiAccountsScanOutcome::Unavailable(msg) => {
                 self.ego_installed = Some(false);
@@ -934,6 +938,10 @@ pub enum Message {
     GeminiRelayActionFinished(Result<RelayStatus, String>),
     GeminiRelayDefaultToggle(bool),
     GeminiRelayDefaultFinished(Result<RelaySessionState, String>),
+    /// Lightweight periodic sync of `gemini-relay-default.json` into both card & tray checkmark.
+    GeminiRelayDefaultSynced(RelaySessionState),
+    /// Tray menu "Gemini 웹 중계" toggle finished with saved default state and latest plugin status.
+    TrayGeminiRelayToggleFinished(Result<RelaySessionState, String>, RelayStatus),
 
     // Install / CLI controls
     ToggleInstallWithService(bool),
@@ -2130,6 +2138,76 @@ impl AppState {
         need_refresh
     }
 
+    pub fn gemini_relay_default_on(&self) -> bool {
+        self.gemini_mcp
+            .relay_default
+            .as_ref()
+            .is_some_and(|s| s.enabled)
+    }
+
+    fn sync_tray_gemini_relay(&self) {
+        if let Some(tray) = &self.tray {
+            tray.set_gemini_relay_checked(self.gemini_relay_default_on());
+        }
+    }
+
+    fn restore_dashboard_window_task(&mut self) -> Task<Message> {
+        self.window_hidden = false;
+        teamproxy_platform::activate_current_app();
+        let restore = |id: window::Id| {
+            window::set_mode(id, window::Mode::Windowed)
+                .chain(window::minimize(id, false))
+                .chain(window::gain_focus(id))
+        };
+        let win_task = if let Some(id) = self.window_id {
+            restore(id)
+        } else {
+            window::oldest().then(move |opt| match opt {
+                Some(id) => restore(id),
+                None => Task::none(),
+            })
+        };
+        let fast_task = self.fast_snapshot_task();
+        let full_task = if !self.refresh_in_flight {
+            self.periodic_snapshot_task()
+        } else {
+            Task::none()
+        };
+        Task::batch([win_task, fast_task, full_task])
+    }
+
+    /// Shows the same always-relay toast guidance for both the card switch and the system tray
+    /// check item. Returns `true` when always-relay was turned ON while the relay plugin is
+    /// missing, disabled, or `agy` is unavailable.
+    fn apply_relay_default_result_toast(
+        &mut self,
+        result: Result<RelaySessionState, String>,
+    ) -> bool {
+        match result {
+            Ok(state) => {
+                let relay_ready = self
+                    .gemini_mcp
+                    .relay
+                    .as_ref()
+                    .is_some_and(|r| r.agy_available && r.installed && r.enabled);
+                let needs_install = state.enabled && !relay_ready;
+                let msg = if state.enabled && relay_ready {
+                    "항상 중계를 켰습니다. 이제 모든 새 Antigravity 대화가 Gemini 웹으로 중계됩니다 (/gemini-web-off로 그 대화만 끄기)."
+                } else if needs_install {
+                    "항상 중계를 저장했습니다. 중계 플러그인이 설치되지 않아 아직 동작하지 않습니다 — 먼저 「중계 설치」를 누르세요."
+                } else {
+                    "항상 중계를 껐습니다. 이제 /gemini-web으로 켠 대화만 중계됩니다."
+                };
+                self.push_toast(msg, false);
+                needs_install
+            }
+            Err(e) => {
+                self.push_toast(e, true);
+                false
+            }
+        }
+    }
+
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::FontLoaded(_) => Task::none(),
@@ -2138,13 +2216,20 @@ impl AppState {
                 let mut tasks = Vec::new();
                 if !self.tray_initialized {
                     self.tray_initialized = true;
-                    let (handle, rx) =
-                        tray::init_system_tray(self.always_on, self.instance_guard.as_deref());
+                    let (handle, rx) = tray::init_system_tray(
+                        self.always_on,
+                        self.gemini_relay_default_on(),
+                        self.instance_guard.as_deref(),
+                    );
                     self.tray = handle;
                     let stream = futures_util::stream::unfold(rx, |mut rx| async move {
                         rx.recv().await.map(|cmd| (cmd, rx))
                     });
                     tasks.push(Task::run(stream, Message::TrayEvent));
+                    tasks.push(Task::perform(
+                        backend::gemini_relay_read_default(),
+                        Message::GeminiRelayDefaultSynced,
+                    ));
                 }
                 if self.start_minimized {
                     self.start_minimized = false;
@@ -2169,29 +2254,17 @@ impl AppState {
                 }
             }
             Message::TrayEvent(cmd) => match cmd {
-                TrayCommand::OpenDashboard => {
-                    self.window_hidden = false;
-                    teamproxy_platform::activate_current_app();
-                    let restore = |id: window::Id| {
-                        window::set_mode(id, window::Mode::Windowed)
-                            .chain(window::minimize(id, false))
-                            .chain(window::gain_focus(id))
-                    };
-                    let win_task = if let Some(id) = self.window_id {
-                        restore(id)
-                    } else {
-                        window::oldest().then(move |opt| match opt {
-                            Some(id) => restore(id),
-                            None => Task::none(),
-                        })
-                    };
-                    let fast_task = self.fast_snapshot_task();
-                    let full_task = if !self.refresh_in_flight {
-                        self.periodic_snapshot_task()
-                    } else {
-                        Task::none()
-                    };
-                    Task::batch([win_task, fast_task, full_task])
+                TrayCommand::OpenDashboard => self.restore_dashboard_window_task(),
+                TrayCommand::ToggleGeminiRelay => {
+                    let target = self.gemini_mcp.relay_default.as_ref().map(|s| !s.enabled);
+                    if !self.gemini_mcp.begin_relay_default_edit() {
+                        self.sync_tray_gemini_relay();
+                        return Task::none();
+                    }
+                    Task::perform(
+                        backend::gemini_relay_toggle_default_from_tray(target),
+                        |(res, relay)| Message::TrayGeminiRelayToggleFinished(res, relay),
+                    )
                 }
                 TrayCommand::QuitApp => self.quit_app(),
             },
@@ -2281,10 +2354,17 @@ impl AppState {
                 )
             }
             Message::TickRefresh => {
-                if self.window_hidden || self.refresh_in_flight {
-                    return Task::none();
+                let mut tasks = Vec::new();
+                if !self.gemini_mcp.relay_default_busy {
+                    tasks.push(Task::perform(
+                        backend::gemini_relay_read_default(),
+                        Message::GeminiRelayDefaultSynced,
+                    ));
                 }
-                self.periodic_snapshot_task()
+                if !self.window_hidden && !self.refresh_in_flight {
+                    tasks.push(self.periodic_snapshot_task());
+                }
+                Task::batch(tasks)
             }
             Message::SnapshotLoaded { seq, snap } => {
                 self.apply_snapshot(seq, *snap);
@@ -2325,6 +2405,7 @@ impl AppState {
             }
             Message::GeminiMcpStatusLoaded(seq, status) => {
                 self.gemini_mcp.apply_status(seq, *status);
+                self.sync_tray_gemini_relay();
                 Task::none()
             }
             Message::GeminiMcpRecheck => self.gemini_mcp_read_task(),
@@ -2396,6 +2477,7 @@ impl AppState {
                         ready,
                         needs_login,
                         failed,
+                        relay,
                     } => {
                         let mut parts = vec![
                             format!("EGO 프로필 {}개 확인됨", accounts.len()),
@@ -2406,6 +2488,14 @@ impl AppState {
                         }
                         if *failed > 0 {
                             parts.push(format!("오류 {failed}"));
+                        }
+                        if let Some(st) = relay {
+                            if !st.model_commands.is_empty() {
+                                parts.push(format!(
+                                    "모델 바로가기 {}개 갱신",
+                                    st.model_commands.len()
+                                ));
+                            }
                         }
                         (parts.join(" · "), false)
                     }
@@ -2462,13 +2552,20 @@ impl AppState {
                     return Task::none();
                 };
                 match result {
-                    Ok(_) => {
+                    Ok(st) => {
                         let done = match action {
                             GeminiRelayAction::Install => {
-                                "Antigravity 중계 모드 플러그인을 설치했습니다 (/gemini-web · /gemini-web-off)."
+                                if st.model_commands.is_empty() {
+                                    "Antigravity 중계 모드 플러그인을 설치했습니다 (/gemini-web · /gemini-web-off · /gemini-web-effort).".to_string()
+                                } else {
+                                    format!(
+                                        "Antigravity 중계 모드 플러그인을 설치했습니다 (/gemini-web · /gemini-web-off · /gemini-web-effort · 모델 바로가기 {}개).",
+                                        st.model_commands.len()
+                                    )
+                                }
                             }
                             GeminiRelayAction::Uninstall => {
-                                "Antigravity 중계 모드 플러그인을 해제했습니다."
+                                "Antigravity 중계 모드 플러그인을 해제했습니다.".to_string()
                             }
                         };
                         self.push_toast(done, false);
@@ -2491,23 +2588,28 @@ impl AppState {
             }
             Message::GeminiRelayDefaultFinished(result) => {
                 self.gemini_mcp.apply_relay_default_edit(&result);
-                match result {
-                    Ok(state) => {
-                        let relay_ready = self
-                            .gemini_mcp
-                            .relay
-                            .as_ref()
-                            .is_some_and(|r| r.agy_available && r.installed && r.enabled);
-                        let msg = if state.enabled && relay_ready {
-                            "항상 중계를 켰습니다. 이제 모든 새 Antigravity 대화가 Gemini 웹으로 중계됩니다 (/gemini-web-off로 그 대화만 끄기)."
-                        } else if state.enabled {
-                            "항상 중계를 저장했습니다. 중계 플러그인이 설치되지 않아 아직 동작하지 않습니다 — 먼저 「중계 설치」를 누르세요."
-                        } else {
-                            "항상 중계를 껐습니다. 이제 /gemini-web으로 켠 대화만 중계됩니다."
-                        };
-                        self.push_toast(msg, false);
-                    }
-                    Err(e) => self.push_toast(e, true),
+                self.sync_tray_gemini_relay();
+                let _ = self.apply_relay_default_result_toast(result);
+                Task::none()
+            }
+            Message::GeminiRelayDefaultSynced(state) => {
+                if !self.gemini_mcp.relay_default_busy {
+                    self.gemini_mcp.relay_default = Some(state);
+                    self.sync_tray_gemini_relay();
+                }
+                Task::none()
+            }
+            Message::TrayGeminiRelayToggleFinished(result, relay) => {
+                if self.gemini_mcp.relay_action.is_none() {
+                    self.gemini_mcp.relay = Some(relay);
+                }
+                self.gemini_mcp.apply_relay_default_edit(&result);
+                self.sync_tray_gemini_relay();
+                let needs_install = self.apply_relay_default_result_toast(result);
+                if needs_install && self.window_hidden {
+                    self.selected_pool = PoolKind::Agy;
+                    self.nav_tab = NavTab::Dashboard;
+                    return self.restore_dashboard_window_task();
                 }
                 Task::none()
             }
@@ -5758,6 +5860,7 @@ mod tests {
             installed,
             enabled,
             detail: String::new(),
+            model_commands: Vec::new(),
         }
     }
 
@@ -5982,6 +6085,7 @@ mod tests {
                 ready: 1,
                 needs_login: 0,
                 failed: 0,
+                relay: None,
             },
         ));
         assert_eq!(st.gemini_mcp.ego_installed, Some(true));
@@ -5996,6 +6100,80 @@ mod tests {
         );
         let toast = st.toast.as_ref().unwrap();
         assert!(!toast.is_error && toast.message.contains("1개"));
+    }
+
+    #[test]
+    fn accounts_scan_refreshes_relay_model_commands_and_toast() {
+        let mut st = AppState::initial();
+        let _ = st.update(Message::SelectPool(PoolKind::Agy));
+        let initial_relay = sample_relay(true, true, true);
+        let _ = st.update(Message::GeminiMcpStatusLoaded(
+            1,
+            Box::new(GeminiMcpStatusVm {
+                registration: Ok(Some(Registration::Missing)),
+                ego_installed: true,
+                accounts: Ok(Vec::new()),
+                relay: initial_relay.clone(),
+                relay_default: RelaySessionState::default(),
+            }),
+        ));
+        assert_eq!(st.gemini_mcp.relay, Some(initial_relay));
+
+        let acc = sample_gemini_account("Profile A", "알파", 1, true);
+        let mut refreshed_relay = sample_relay(true, true, true);
+        refreshed_relay.model_commands = vec![
+            "/gemini-web-auto".to_string(),
+            "/gemini-web-carbon".to_string(),
+            "/gemini-web-neon".to_string(),
+        ];
+
+        let _ = st.update(Message::GeminiAccountsScan);
+        let _ = st.update(Message::GeminiAccountsScanFinished(
+            GeminiAccountsScanOutcome::Done {
+                accounts: vec![acc.clone()],
+                ready: 1,
+                needs_login: 0,
+                failed: 0,
+                relay: Some(refreshed_relay.clone()),
+            },
+        ));
+        assert_eq!(st.gemini_mcp.accounts, Some(Ok(vec![acc.clone()])));
+        assert_eq!(st.gemini_mcp.relay, Some(refreshed_relay.clone()));
+        let toast = st.toast.as_ref().unwrap();
+        assert!(!toast.is_error);
+        assert!(
+            toast.message.contains("모델 바로가기 3개 갱신"),
+            "{}",
+            toast.message
+        );
+
+        // Scan finishing with relay: None keeps existing relay state and omits shortcut count.
+        let _ = st.update(Message::GeminiAccountsScan);
+        let _ = st.update(Message::GeminiAccountsScanFinished(
+            GeminiAccountsScanOutcome::Done {
+                accounts: vec![acc],
+                ready: 1,
+                needs_login: 0,
+                failed: 0,
+                relay: None,
+            },
+        ));
+        assert_eq!(st.gemini_mcp.relay, Some(refreshed_relay.clone()));
+        let toast = st.toast.as_ref().unwrap();
+        assert!(!toast.is_error);
+        assert!(
+            !toast.message.contains("모델 바로가기"),
+            "{}",
+            toast.message
+        );
+
+        // Installing the relay plugin with model shortcuts reports their count in the toast.
+        let _ = st.update(Message::GeminiRelayInstall);
+        let _ = st.update(Message::GeminiRelayActionFinished(Ok(refreshed_relay)));
+        let toast = st.toast.as_ref().unwrap();
+        assert!(!toast.is_error);
+        assert!(toast.message.contains("/gemini-web-effort"), "{}", toast.message);
+        assert!(toast.message.contains("모델 바로가기 3개"), "{}", toast.message);
     }
 
     #[test]
@@ -6057,6 +6235,8 @@ mod tests {
         assert_eq!(st.gemini_mcp.relay, Some(installed.clone()));
         let toast = st.toast.as_ref().unwrap();
         assert!(!toast.is_error && toast.message.contains("/gemini-web"));
+        assert!(toast.message.contains("/gemini-web-effort"));
+        assert!(!toast.message.contains("모델 바로가기"));
 
         // Failed uninstall keeps previous relay state, shows error toast, and triggers read-only refresh.
         let seq_before = st.gemini_mcp.seq;
@@ -6225,6 +6405,7 @@ mod tests {
                 ready: 2,
                 needs_login: 0,
                 failed: 0,
+                relay: None,
             },
         ));
         assert!(!st.gemini_mcp.reading);
@@ -6323,6 +6504,107 @@ mod tests {
         assert_eq!(st.gemini_mcp.action, None);
         assert_eq!(st.gemini_mcp.registration, Some(Ok(Some(done))));
         assert_eq!(st.gemini_mcp.relay_default, Some(default_off));
+    }
+
+    #[test]
+    fn tray_gemini_relay_toggle_syncs_card_external_updates_and_shows_missing_plugin_notice() {
+        let mut st = AppState::initial();
+        assert!(!st.gemini_relay_default_on());
+
+        // 1) Tray click toggles ON when plugin is installed & enabled -> card state synced + ON toast.
+        let _ = st.update(Message::TrayEvent(TrayCommand::ToggleGeminiRelay));
+        assert!(st.gemini_mcp.relay_default_busy);
+        // Duplicate click while in flight is ignored.
+        let _ = st.update(Message::TrayEvent(TrayCommand::ToggleGeminiRelay));
+        assert!(st.gemini_mcp.relay_default_busy);
+
+        let on_state = RelaySessionState {
+            enabled: true,
+            account: Some("Profile A".to_string()),
+            model: Some("id-carbon".to_string()),
+            effort: Some("deep".to_string()),
+            updated_at_ms: 1_700_000_000_100,
+        };
+        let active_relay = sample_relay(true, true, true);
+        let _ = st.update(Message::TrayGeminiRelayToggleFinished(
+            Ok(on_state.clone()),
+            active_relay.clone(),
+        ));
+        assert!(!st.gemini_mcp.relay_default_busy);
+        assert!(st.gemini_relay_default_on());
+        assert_eq!(st.gemini_mcp.relay_default, Some(on_state.clone()));
+        assert_eq!(st.gemini_mcp.relay, Some(active_relay.clone()));
+        let toast = st.toast.as_ref().unwrap();
+        assert!(!toast.is_error && toast.message.contains("항상 중계를 켰습니다"), "{}", toast.message);
+
+        // 2) Tray click toggles OFF -> card state synced + OFF toast.
+        let off_state = RelaySessionState {
+            enabled: false,
+            ..on_state.clone()
+        };
+        let _ = st.update(Message::TrayEvent(TrayCommand::ToggleGeminiRelay));
+        assert!(st.gemini_mcp.relay_default_busy);
+        let _ = st.update(Message::TrayGeminiRelayToggleFinished(
+            Ok(off_state.clone()),
+            active_relay,
+        ));
+        assert!(!st.gemini_mcp.relay_default_busy);
+        assert!(!st.gemini_relay_default_on());
+        assert_eq!(st.gemini_mcp.relay_default, Some(off_state.clone()));
+        let toast = st.toast.as_ref().unwrap();
+        assert!(!toast.is_error && toast.message.contains("항상 중계를 껐습니다"), "{}", toast.message);
+
+        // 3) External CLI change synced on 2-second TickRefresh even when window is hidden,
+        //    without bumping gemini_mcp.seq or setting refresh_in_flight.
+        st.window_hidden = true;
+        let seq_before = st.gemini_mcp.seq;
+        let _ = st.update(Message::TickRefresh);
+        assert!(!st.refresh_in_flight, "hidden window still skips full pool snapshot tick");
+        assert_eq!(st.gemini_mcp.seq, seq_before);
+        let _ = st.update(Message::GeminiRelayDefaultSynced(on_state.clone()));
+        assert!(st.gemini_relay_default_on());
+        assert_eq!(st.gemini_mcp.relay_default, Some(on_state.clone()));
+
+        // While a write is in flight, a stale periodic sync must not clobber it.
+        let _ = st.update(Message::TrayEvent(TrayCommand::ToggleGeminiRelay));
+        assert!(st.gemini_mcp.relay_default_busy);
+        let _ = st.update(Message::GeminiRelayDefaultSynced(off_state.clone()));
+        assert_eq!(st.gemini_mcp.relay_default, Some(on_state.clone()));
+        let _ = st.update(Message::TrayGeminiRelayToggleFinished(
+            Ok(off_state.clone()),
+            sample_relay(true, false, false),
+        ));
+        assert!(!st.gemini_relay_default_on());
+
+        // 4) Plugin not installed or agy missing -> same guidance as card ("중계 플러그인이 설치되지 않아 …"),
+        //    and when hidden, reveals the Antigravity dashboard so the user sees the notice.
+        for missing_relay in [
+            sample_relay(true, false, false),
+            sample_relay(false, false, false),
+        ] {
+            st.window_hidden = true;
+            st.selected_pool = PoolKind::Anthropic;
+            st.nav_tab = NavTab::Install;
+            let _ = st.update(Message::TrayEvent(TrayCommand::ToggleGeminiRelay));
+            let _ = st.update(Message::TrayGeminiRelayToggleFinished(
+                Ok(on_state.clone()),
+                missing_relay,
+            ));
+            assert!(st.gemini_relay_default_on());
+            let toast = st.toast.as_ref().unwrap();
+            assert!(
+                !toast.is_error
+                    && toast.message.contains("중계 플러그인이 설치되지 않아")
+                    && toast.message.contains("중계 설치"),
+                "{}",
+                toast.message
+            );
+            assert!(!st.window_hidden);
+            assert_eq!(st.selected_pool, PoolKind::Agy);
+            assert_eq!(st.nav_tab, NavTab::Dashboard);
+            // Reset back to OFF for next loop iteration.
+            let _ = st.update(Message::GeminiRelayDefaultSynced(off_state.clone()));
+        }
     }
 
     #[test]
