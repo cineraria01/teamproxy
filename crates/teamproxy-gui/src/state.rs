@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use teamproxy_core::config::{now_ms, redact_log_line, PoolKind};
-use teamproxy_core::gemini_mcp::{AccountPublicView, RelayStatus};
+use teamproxy_core::gemini_mcp::{AccountPublicView, RelaySessionState, RelayStatus};
 use teamproxy_core::providers::gateway::GatewayPreset;
 use teamproxy_core::updater::{
     unsupported_reason_message, SelfUpdateError, SelfUpdateOutcome, SelfUpdateTarget,
@@ -596,6 +596,10 @@ pub struct GeminiMcpUi {
     /// `None` until the first read or relay action finishes.
     pub relay: Option<RelayStatus>,
     pub relay_action: Option<GeminiRelayAction>,
+    /// `None` until the first read or always-relay toggle finishes.
+    pub relay_default: Option<RelaySessionState>,
+    /// Global always-relay toggle write in flight (prevents stacked clicks).
+    pub relay_default_busy: bool,
 }
 
 impl GeminiMcpUi {
@@ -629,6 +633,9 @@ impl GeminiMcpUi {
         }
         if self.relay_action.is_none() {
             self.relay = Some(status.relay);
+        }
+        if !self.relay_default_busy {
+            self.relay_default = Some(status.relay_default);
         }
     }
 
@@ -769,6 +776,28 @@ impl GeminiMcpUi {
         }
         Some(action)
     }
+
+    /// Starts a global always-relay toggle unless one is already running.
+    /// Supersedes any in-flight status read.
+    pub fn begin_relay_default_edit(&mut self) -> bool {
+        if self.relay_default_busy {
+            return false;
+        }
+        self.invalidate_pending_read();
+        self.relay_default_busy = true;
+        true
+    }
+
+    /// Applies a global always-relay toggle result: `Ok` updates `relay_default`, `Err` keeps the
+    /// last known state. Supersedes any in-flight status read so an older snapshot cannot
+    /// overwrite the result.
+    pub fn apply_relay_default_edit(&mut self, result: &Result<RelaySessionState, String>) {
+        self.relay_default_busy = false;
+        self.invalidate_pending_read();
+        if let Ok(state) = result {
+            self.relay_default = Some(state.clone());
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -903,6 +932,8 @@ pub enum Message {
     GeminiRelayInstall,
     GeminiRelayUninstall,
     GeminiRelayActionFinished(Result<RelayStatus, String>),
+    GeminiRelayDefaultToggle(bool),
+    GeminiRelayDefaultFinished(Result<RelaySessionState, String>),
 
     // Install / CLI controls
     ToggleInstallWithService(bool),
@@ -2448,6 +2479,37 @@ impl AppState {
                         self.gemini_mcp_read_task()
                     }
                 }
+            }
+            Message::GeminiRelayDefaultToggle(enabled) => {
+                if !self.gemini_mcp.begin_relay_default_edit() {
+                    return Task::none();
+                }
+                Task::perform(
+                    backend::gemini_relay_set_default_enabled(enabled),
+                    Message::GeminiRelayDefaultFinished,
+                )
+            }
+            Message::GeminiRelayDefaultFinished(result) => {
+                self.gemini_mcp.apply_relay_default_edit(&result);
+                match result {
+                    Ok(state) => {
+                        let relay_ready = self
+                            .gemini_mcp
+                            .relay
+                            .as_ref()
+                            .is_some_and(|r| r.agy_available && r.installed && r.enabled);
+                        let msg = if state.enabled && relay_ready {
+                            "항상 중계를 켰습니다. 이제 모든 새 Antigravity 대화가 Gemini 웹으로 중계됩니다 (/gemini-web-off로 그 대화만 끄기)."
+                        } else if state.enabled {
+                            "항상 중계를 저장했습니다. 중계 플러그인이 설치되지 않아 아직 동작하지 않습니다 — 먼저 「중계 설치」를 누르세요."
+                        } else {
+                            "항상 중계를 껐습니다. 이제 /gemini-web으로 켠 대화만 중계됩니다."
+                        };
+                        self.push_toast(msg, false);
+                    }
+                    Err(e) => self.push_toast(e, true),
+                }
+                Task::none()
             }
             Message::SelectNav(tab) => {
                 let returning = tab == NavTab::Dashboard && self.nav_tab != NavTab::Dashboard;
@@ -5727,6 +5789,7 @@ mod tests {
             ego_installed: true,
             accounts: Ok(Vec::new()),
             relay: sample_relay(true, false, false),
+            relay_default: RelaySessionState::default(),
         })
     }
 
@@ -5747,6 +5810,7 @@ mod tests {
             "no EGO scan without a button"
         );
         assert_eq!(st.gemini_mcp.relay_action, None, "no relay action without a button");
+        assert!(!st.gemini_mcp.relay_default_busy, "no relay default write without a button");
         // A second click while the read runs does not stack another read.
         let _ = st.update(Message::SelectPool(PoolKind::Agy));
         assert_eq!(st.gemini_mcp.seq, 1);
@@ -5759,6 +5823,7 @@ mod tests {
         assert_eq!(st.gemini_mcp.accounts_scan, GeminiAccountsScanState::Idle);
         assert_eq!(st.gemini_mcp.accounts, Some(Ok(Vec::new())));
         assert_eq!(st.gemini_mcp.relay, Some(sample_relay(true, false, false)));
+        assert_eq!(st.gemini_mcp.relay_default, Some(RelaySessionState::default()));
     }
 
     #[test]
@@ -5857,6 +5922,7 @@ mod tests {
             ego_installed: true,
             accounts: Ok(Vec::new()),
             relay: sample_relay(true, false, false),
+            relay_default: RelaySessionState::default(),
         });
         let _ = st.update(Message::GeminiMcpStatusLoaded(1, failed));
         assert_eq!(st.gemini_mcp.registration, Some(Err("읽지 못했습니다".to_string())));
@@ -5945,6 +6011,7 @@ mod tests {
                 ego_installed: true,
                 accounts: Ok(vec![a.clone(), b.clone()]),
                 relay: sample_relay(true, false, false),
+                relay_default: RelaySessionState::default(),
             }),
         ));
 
@@ -6015,6 +6082,7 @@ mod tests {
                 ego_installed: true,
                 accounts: Ok(vec![a.clone()]),
                 relay: sample_relay(true, false, false),
+                relay_default: RelaySessionState::default(),
             }),
         ));
 
@@ -6036,6 +6104,82 @@ mod tests {
     }
 
     #[test]
+    fn relay_default_toggle_transitions_toasts_and_error_handling() {
+        let mut st = AppState::initial();
+        let _ = st.update(Message::SelectPool(PoolKind::Agy));
+        assert_eq!(st.gemini_mcp.relay_default, None);
+        assert!(!st.gemini_mcp.relay_default_busy);
+
+        // Initial read loads relay_default = OFF and relay = not installed.
+        let _ = st.update(Message::GeminiMcpStatusLoaded(
+            1,
+            gemini_status(Registration::Missing),
+        ));
+        assert_eq!(st.gemini_mcp.relay_default, Some(RelaySessionState::default()));
+
+        // Toggle ON while plugin is not installed: busy guards against duplicate clicks.
+        let _ = st.update(Message::GeminiRelayDefaultToggle(true));
+        assert!(st.gemini_mcp.relay_default_busy);
+        assert!(
+            !st.gemini_mcp.begin_relay_default_edit(),
+            "duplicate click ignored while busy"
+        );
+        let _ = st.update(Message::GeminiRelayDefaultToggle(false));
+        assert!(st.gemini_mcp.relay_default_busy);
+
+        let on_state = RelaySessionState {
+            enabled: true,
+            account: Some("Profile A".to_string()),
+            model: Some("gemini-3-pro".to_string()),
+            effort: None,
+            updated_at_ms: 1_700_000_000_100,
+        };
+        let _ = st.update(Message::GeminiRelayDefaultFinished(Ok(on_state.clone())));
+        assert!(!st.gemini_mcp.relay_default_busy);
+        assert_eq!(st.gemini_mcp.relay_default, Some(on_state.clone()));
+        let toast = st.toast.as_ref().unwrap();
+        assert!(!toast.is_error);
+        assert!(toast.message.contains("중계 설치"), "{}", toast.message);
+
+        // Install and enable the relay plugin, then turn always-relay ON again -> active toast.
+        let _ = st.update(Message::GeminiRelayInstall);
+        let _ = st.update(Message::GeminiRelayActionFinished(Ok(sample_relay(
+            true, true, true,
+        ))));
+        let _ = st.update(Message::GeminiRelayDefaultToggle(true));
+        let _ = st.update(Message::GeminiRelayDefaultFinished(Ok(on_state)));
+        let toast = st.toast.as_ref().unwrap();
+        assert!(!toast.is_error);
+        assert!(toast.message.contains("/gemini-web-off"), "{}", toast.message);
+
+        // Turn always-relay OFF -> off toast.
+        let off_state = RelaySessionState {
+            enabled: false,
+            account: Some("Profile A".to_string()),
+            model: Some("gemini-3-pro".to_string()),
+            effort: None,
+            updated_at_ms: 1_700_000_000_200,
+        };
+        let _ = st.update(Message::GeminiRelayDefaultToggle(false));
+        assert!(st.gemini_mcp.relay_default_busy);
+        let _ = st.update(Message::GeminiRelayDefaultFinished(Ok(off_state.clone())));
+        assert!(!st.gemini_mcp.relay_default_busy);
+        assert_eq!(st.gemini_mcp.relay_default, Some(off_state.clone()));
+        let toast = st.toast.as_ref().unwrap();
+        assert!(!toast.is_error);
+        assert!(toast.message.contains("/gemini-web으로 켠 대화만"), "{}", toast.message);
+
+        // Error preserves previous relay_default state and shows error toast.
+        let _ = st.update(Message::GeminiRelayDefaultToggle(true));
+        assert!(st.gemini_mcp.relay_default_busy);
+        let _ = st.update(Message::GeminiRelayDefaultFinished(Err("저장 오류".into())));
+        assert!(!st.gemini_mcp.relay_default_busy);
+        assert_eq!(st.gemini_mcp.relay_default, Some(off_state));
+        let toast = st.toast.as_ref().unwrap();
+        assert!(toast.is_error && toast.message.contains("저장 오류"));
+    }
+
+    #[test]
     fn stale_status_read_never_overwrites_newer_scan_edit_or_relay_result() {
         let mut st = AppState::initial();
         let a_on = sample_gemini_account("Profile A", "알파", 1, true);
@@ -6044,12 +6188,23 @@ mod tests {
         let b = sample_gemini_account("Profile B", "베타", 2, true);
         let relay_off = sample_relay(true, false, false);
         let relay_on = sample_relay(true, true, true);
-        let status_with = |accounts: Vec<AccountPublicView>, relay: RelayStatus| {
+        let default_off = RelaySessionState::default();
+        let default_on = RelaySessionState {
+            enabled: true,
+            account: Some("Profile A".to_string()),
+            model: None,
+            effort: None,
+            updated_at_ms: 1_700_000_000_999,
+        };
+        let status_with = |accounts: Vec<AccountPublicView>,
+                           relay: RelayStatus,
+                           relay_default: RelaySessionState| {
             Box::new(GeminiMcpStatusVm {
                 registration: Ok(Some(Registration::Missing)),
                 ego_installed: true,
                 accounts: Ok(accounts),
                 relay,
+                relay_default,
             })
         };
 
@@ -6075,11 +6230,11 @@ mod tests {
         assert!(!st.gemini_mcp.reading);
         let _ = st.update(Message::GeminiMcpStatusLoaded(
             pre_scan_seq,
-            status_with(Vec::new(), relay_off.clone()),
+            status_with(Vec::new(), relay_off.clone(), default_off.clone()),
         ));
         let _ = st.update(Message::GeminiMcpStatusLoaded(
             mid_scan_seq,
-            status_with(Vec::new(), relay_off.clone()),
+            status_with(Vec::new(), relay_off.clone(), default_off.clone()),
         ));
         assert_eq!(st.gemini_mcp.accounts, Some(Ok(vec![a_on.clone(), b.clone()])));
 
@@ -6099,11 +6254,11 @@ mod tests {
         assert!(!st.gemini_mcp.reading);
         let _ = st.update(Message::GeminiMcpStatusLoaded(
             pre_edit_seq,
-            status_with(vec![a_on.clone(), b.clone()], relay_off.clone()),
+            status_with(vec![a_on.clone(), b.clone()], relay_off.clone(), default_off.clone()),
         ));
         let _ = st.update(Message::GeminiMcpStatusLoaded(
             mid_edit_seq,
-            status_with(vec![a_on.clone(), b.clone()], relay_off.clone()),
+            status_with(vec![a_on.clone(), b.clone()], relay_off.clone(), default_off.clone()),
         ));
         assert_eq!(st.gemini_mcp.accounts, Some(Ok(vec![a_off.clone(), b.clone()])));
 
@@ -6120,24 +6275,54 @@ mod tests {
         assert!(!st.gemini_mcp.reading);
         let _ = st.update(Message::GeminiMcpStatusLoaded(
             pre_relay_seq,
-            status_with(vec![a_on.clone(), b.clone()], relay_off.clone()),
+            status_with(vec![a_on.clone(), b.clone()], relay_off.clone(), default_off.clone()),
         ));
         let _ = st.update(Message::GeminiMcpStatusLoaded(
             mid_relay_seq,
-            status_with(vec![a_on, b.clone()], relay_off),
+            status_with(vec![a_on.clone(), b.clone()], relay_off.clone(), default_off.clone()),
         ));
+        assert_eq!(st.gemini_mcp.relay, Some(relay_on.clone()));
+        assert_eq!(st.gemini_mcp.accounts, Some(Ok(vec![a_off.clone(), b.clone()])));
+
+        // 4) Reads started before or during an always-relay default toggle never overwrite it.
+        let _ = st.update(Message::GeminiMcpRecheck);
+        let pre_default_seq = st.gemini_mcp.seq;
+        let _ = st.update(Message::GeminiRelayDefaultToggle(true));
+        assert!(!st.gemini_mcp.reading);
+        assert!(st.gemini_mcp.relay_default_busy);
+        let _ = st.update(Message::GeminiMcpRecheck);
+        let mid_default_seq = st.gemini_mcp.seq;
+        assert!(st.gemini_mcp.reading);
+
+        let _ = st.update(Message::GeminiRelayDefaultFinished(Ok(default_on.clone())));
+        assert!(!st.gemini_mcp.reading);
+        assert!(!st.gemini_mcp.relay_default_busy);
+        let _ = st.update(Message::GeminiMcpStatusLoaded(
+            pre_default_seq,
+            status_with(vec![a_on.clone(), b.clone()], relay_off.clone(), default_off.clone()),
+        ));
+        let _ = st.update(Message::GeminiMcpStatusLoaded(
+            mid_default_seq,
+            status_with(vec![a_on, b.clone()], relay_off, default_off.clone()),
+        ));
+        assert_eq!(st.gemini_mcp.relay_default, Some(default_on));
         assert_eq!(st.gemini_mcp.relay, Some(relay_on));
         assert_eq!(st.gemini_mcp.accounts, Some(Ok(vec![a_off, b])));
 
-        // 4) Running a relay action while a registration write is in flight keeps the write's `seq`.
+        // 5) Running a relay action or always-relay toggle while a registration write is in
+        //    flight keeps the write's `seq`.
         let _ = st.update(Message::GeminiMcpRegister);
         let reg_seq = st.gemini_mcp.seq;
         let _ = st.update(Message::GeminiRelayUninstall);
         let _ = st.update(Message::GeminiRelayActionFinished(Ok(sample_relay(true, false, false))));
+        let _ = st.update(Message::GeminiRelayDefaultToggle(false));
+        let _ = st.update(Message::GeminiRelayDefaultFinished(Ok(default_off.clone())));
+        assert_eq!(st.gemini_mcp.seq, reg_seq);
         let done = Registration::Registered { current: true, disabled: false };
         let _ = st.update(Message::GeminiMcpActionFinished(reg_seq, Ok(Some(done.clone()))));
         assert_eq!(st.gemini_mcp.action, None);
         assert_eq!(st.gemini_mcp.registration, Some(Ok(Some(done))));
+        assert_eq!(st.gemini_mcp.relay_default, Some(default_off));
     }
 
     #[test]

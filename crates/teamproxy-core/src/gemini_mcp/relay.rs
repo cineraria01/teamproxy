@@ -1,6 +1,7 @@
 //! Antigravity Gemini Web relay mode: stages and manages the `teamproxy-gemini-relay` plugin
 //! (subagent `gemini-web`, slash skills `/gemini-web` & `/gemini-web-off`, and a `PreInvocation`
-//! hook), stores per-conversation relay state safely under `<config dir>/teamproxy/gemini-relay/`,
+//! hook), stores per-conversation relay state safely under `<config dir>/teamproxy/gemini-relay/`
+//! and the global always-relay default at `<config dir>/teamproxy/gemini-relay-default.json`,
 //! and implements the `PreInvocation` hook payload handler.
 //!
 //! All plugin files are materialized at runtime by pure Rust code outside the repository. The
@@ -21,6 +22,8 @@ pub const PLUGIN_NAME: &str = "teamproxy-gemini-relay";
 pub const RELAY_AGENT_NAME: &str = "gemini-web";
 /// Top-level hook key inside `hooks.json`.
 pub const RELAY_HOOK_NAME: &str = "teamproxy-gemini-relay";
+/// Filename of the global always-relay default under `<config_dir>/teamproxy/`.
+pub const RELAY_DEFAULT_FILENAME: &str = "gemini-relay-default.json";
 /// Default timeout for `agy plugin` install/uninstall/validate commands.
 pub const DEFAULT_AGY_TIMEOUT: Duration = Duration::from_secs(15);
 /// Shorter timeout for read-only `agy plugin list --json` status checks.
@@ -49,6 +52,13 @@ pub fn relay_state_dir(config_dir: &Path) -> PathBuf {
     config_dir.join("teamproxy").join("gemini-relay")
 }
 
+/// Path of the global always-relay default file:
+/// `<config_dir>/teamproxy/gemini-relay-default.json` (kept outside `gemini-relay/` so no
+/// conversation key can ever collide with it).
+pub fn relay_default_path(config_dir: &Path) -> PathBuf {
+    config_dir.join("teamproxy").join(RELAY_DEFAULT_FILENAME)
+}
+
 /// Default plugin staging folder under [`teamproxy_platform::default_config_dir`].
 pub fn default_plugin_dir() -> PathBuf {
     plugin_dir(&teamproxy_platform::default_config_dir())
@@ -57,6 +67,11 @@ pub fn default_plugin_dir() -> PathBuf {
 /// Default per-conversation relay state folder under [`teamproxy_platform::default_config_dir`].
 pub fn default_relay_state_dir() -> PathBuf {
     relay_state_dir(&teamproxy_platform::default_config_dir())
+}
+
+/// Default global always-relay file under [`teamproxy_platform::default_config_dir`].
+pub fn default_relay_default_path() -> PathBuf {
+    relay_default_path(&teamproxy_platform::default_config_dir())
 }
 
 /// Convert an arbitrary conversation identifier into a filename-safe key.
@@ -113,15 +128,9 @@ fn refuse_symlinks(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Read the saved relay state for `raw_key`. Returns `Ok(None)` when `raw_key` is blank or no
-/// state file exists; refuses symlinks and malformed JSON.
-pub fn read_session_state(state_dir: &Path, raw_key: &str) -> Result<Option<RelaySessionState>> {
-    let Some(safe_key) = normalize_conversation_key(raw_key) else {
-        return Ok(None);
-    };
-    let path = session_state_path(state_dir, &safe_key);
-    refuse_symlinks(&path)?;
-    let text = match std::fs::read_to_string(&path) {
+fn read_state_file(path: &Path) -> Result<Option<RelaySessionState>> {
+    refuse_symlinks(path)?;
+    let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => bail!("중계 상태 파일을 읽지 못했습니다"),
@@ -136,6 +145,33 @@ pub fn read_session_state(state_dir: &Path, raw_key: &str) -> Result<Option<Rela
     Ok(Some(state))
 }
 
+fn write_state_file(path: &Path, state: &RelaySessionState) -> Result<()> {
+    refuse_symlinks(path)?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow!("중계 상태 폴더를 찾을 수 없습니다"))?;
+    teamproxy_platform::create_private_dir_all(parent)
+        .map_err(|_| anyhow!("중계 상태 폴더를 만들지 못했습니다"))?;
+    let _lock = crate::config::acquire_config_lock(path, LOCK_TIMEOUT)
+        .map_err(|_| anyhow!("중계 상태 파일 잠금을 열지 못해 저장하지 않았습니다"))?;
+    refuse_symlinks(path)?;
+    let mut text = serde_json::to_string_pretty(state)
+        .map_err(|_| anyhow!("중계 상태를 JSON으로 직렬화하지 못했습니다"))?;
+    text.push('\n');
+    teamproxy_platform::write_atomic_file(path, text.as_bytes(), true)
+        .map_err(|_| anyhow!("중계 상태 파일을 저장하지 못했습니다"))?;
+    Ok(())
+}
+
+/// Read the saved relay state for `raw_key`. Returns `Ok(None)` when `raw_key` is blank or no
+/// state file exists; refuses symlinks and malformed JSON.
+pub fn read_session_state(state_dir: &Path, raw_key: &str) -> Result<Option<RelaySessionState>> {
+    let Some(safe_key) = normalize_conversation_key(raw_key) else {
+        return Ok(None);
+    };
+    read_state_file(&session_state_path(state_dir, &safe_key))
+}
+
 /// Persist `state` for `raw_key` atomically with `0600` permissions under the shared file lock.
 /// Returns the normalized safe conversation key on success.
 pub fn write_session_state(
@@ -146,19 +182,34 @@ pub fn write_session_state(
     let Some(safe_key) = normalize_conversation_key(raw_key) else {
         bail!("대화 키(conversation_key)가 비어 있어 중계 상태를 저장할 수 없습니다.");
     };
-    let path = session_state_path(state_dir, &safe_key);
-    refuse_symlinks(&path)?;
-    teamproxy_platform::create_private_dir_all(state_dir)
-        .map_err(|_| anyhow!("중계 상태 폴더를 만들지 못했습니다"))?;
-    let _lock = crate::config::acquire_config_lock(&path, LOCK_TIMEOUT)
-        .map_err(|_| anyhow!("중계 상태 파일 잠금을 열지 못해 저장하지 않았습니다"))?;
-    refuse_symlinks(&path)?;
-    let mut text = serde_json::to_string_pretty(state)
-        .map_err(|_| anyhow!("중계 상태를 JSON으로 직렬화하지 못했습니다"))?;
-    text.push('\n');
-    teamproxy_platform::write_atomic_file(&path, text.as_bytes(), true)
-        .map_err(|_| anyhow!("중계 상태 파일을 저장하지 못했습니다"))?;
+    write_state_file(&session_state_path(state_dir, &safe_key), state)?;
     Ok(safe_key)
+}
+
+/// Read the global always-relay default under `config_dir`. Returns `Ok(None)` when absent;
+/// refuses symlinks and malformed JSON. Performs zero writes.
+pub fn read_default_state(config_dir: &Path) -> Result<Option<RelaySessionState>> {
+    read_state_file(&relay_default_path(config_dir))
+}
+
+/// Fail-open read of the global always-relay default under `config_dir`: missing, malformed, or
+/// symlinked files resolve to disabled (`RelaySessionState::default()`). Performs zero writes.
+pub fn read_default_state_or_off(config_dir: &Path) -> RelaySessionState {
+    read_default_state(config_dir)
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+/// Fail-open read of the global always-relay default under [`teamproxy_platform::default_config_dir`].
+pub fn default_state_or_off() -> RelaySessionState {
+    read_default_state_or_off(&teamproxy_platform::default_config_dir())
+}
+
+/// Persist the global always-relay default under `config_dir` atomically with `0600` permissions
+/// under the shared file lock, refusing symlinks.
+pub fn write_default_state(config_dir: &Path, state: &RelaySessionState) -> Result<()> {
+    write_state_file(&relay_default_path(config_dir), state)
 }
 
 /// Validate `exe` as a safe absolute TeamProxy binary path with no quotes or control characters.
@@ -229,7 +280,7 @@ Antigravity 대화에서 전역 `teamproxy-gemini` MCP 서버를 통해 Gemini �
 ## Notes
 
 - 이 플러그인은 별도의 `mcp_config.json`을 생성하지 않고 전역 `teamproxy-gemini` MCP 서버를 그대로 사용합니다.
-- 대화별 상태는 TeamProxy 설정 폴더(`teamproxy/gemini-relay/`)에 저장됩니다.
+- 대화별 상태는 TeamProxy 설정 폴더(`teamproxy/gemini-relay/`)에, 항상 중계 전역 기본값은 `teamproxy/gemini-relay-default.json`에 저장됩니다.
 "#
 }
 
@@ -274,6 +325,7 @@ description: >-
 # /gemini-web
 
 현재 Antigravity 대화의 Gemini 웹 중계 모드를 켠다.
+항상 중계가 켜져 있으면 이미 중계 중이며(`source=default`), 이 명령으로 이 대화의 계정·모델·추론 강도를 따로 지정하거나 다시 켤 수 있다.
 
 ## 절차
 
@@ -300,6 +352,7 @@ description: >-
 # /gemini-web-off
 
 현재 Antigravity 대화의 Gemini 웹 중계 모드를 끈다.
+이 대화만 끈다(항상 중계가 켜져 있어도 이 대화는 Antigravity가 직접 답함).
 
 ## 절차
 
@@ -848,12 +901,69 @@ fn inject_system_message(msg: String) -> Value {
     })
 }
 
-/// Process an Antigravity `PreInvocation` hook stdin JSON payload and return the stdout JSON.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RelaySource {
+    Session,
+    Default,
+}
+
+fn format_relay_context(
+    safe_key: &str,
+    state: Option<&RelaySessionState>,
+    from_default: bool,
+) -> String {
+    let enabled = state.is_some_and(|s| s.enabled);
+    let account = format_opt_field(state.and_then(|s| s.account.as_deref()));
+    let model = format_opt_field(state.and_then(|s| s.model.as_deref()));
+    let effort = format_opt_field(state.and_then(|s| s.effort.as_deref()));
+    let source = if from_default {
+        " | source=default"
+    } else {
+        ""
+    };
+    format!(
+        "[TeamProxy Gemini 중계 문맥 | conversation_key={safe_key} | enabled={enabled} | account={account} | model={model} | effort={effort}{source}]"
+    )
+}
+
+fn format_relay_instruction(
+    safe_key: &str,
+    active: &RelaySessionState,
+    source: RelaySource,
+) -> String {
+    let account = format_opt_field(active.account.as_deref());
+    let model = format_opt_field(active.model.as_deref());
+    let effort = format_opt_field(active.effort.as_deref());
+    let source_tag = match source {
+        RelaySource::Session => "",
+        RelaySource::Default => " | source=default",
+    };
+    format!(
+        "[TeamProxy Gemini 중계 켜짐 | conversation_key={safe_key} | account={account} | model={model} | effort={effort}{source_tag}]\n\
+이 대화는 Gemini 웹 중계 모드가 켜져 있습니다. Antigravity가 직접 답변하지 말고, 이번 사용자 요청을 `{RELAY_AGENT_NAME}` 서브에이전트(`invoke_subagent`, `TypeName=\"{RELAY_AGENT_NAME}\"`)에 맡겨 전역 `teamproxy-gemini` MCP로 처리한 뒤 Gemini 웹의 답변을 그대로 보여 주세요.\n\
+- 메인 에이전트에서 직접 폴링하지 말고 `{RELAY_AGENT_NAME}` 서브에이전트가 끝날 때까지 기다립니다.\n\
+- `needs_approval` 응답이 오면 절대 대신 승인하거나 재전송하지 말고 사용자에게 Gemini 웹에서 직접 확인하도록 안내하세요.\n\
+- 중계 모드를 끄려면 사용자가 `/gemini-web-off`를 입력하면 됩니다."
+    )
+}
+
+/// Process an Antigravity `PreInvocation` hook stdin JSON payload using an explicit global
+/// always-relay default file path.
 ///
-/// Fails open (`{}`) on malformed input, non-initial invocations (`invocationNum != 0`),
-/// subagent conversations (`parentConversationId` present or `rootConversationId != conversationId`),
-/// missing/blank conversation or input, or when relay mode is off.
-pub fn handle_pre_invocation(state_dir: &Path, stdin_json: &str) -> Value {
+/// Priority:
+/// 1. Non-initial invocations (`invocationNum != 0`), subagent conversations
+///    (`parentConversationId` present or `rootConversationId != conversationId`), and invalid or
+///    blank payloads always fail open (`{}`).
+/// 2. An explicit per-conversation state file (`<state_dir>/<safe_key>.json`) wins — both ON and
+///    OFF (so `/gemini-web-off` stays off even when the global default is ON).
+/// 3. When no per-conversation file exists, falls back to `default_path` (missing, malformed, or
+///    symlinked default files are treated as OFF).
+/// 4. Otherwise returns `{}`.
+pub fn handle_pre_invocation_with_default(
+    state_dir: &Path,
+    default_path: Option<&Path>,
+    stdin_json: &str,
+) -> Value {
     let trimmed = stdin_json.trim();
     if trimmed.is_empty() {
         return json!({});
@@ -909,35 +1019,50 @@ pub fn handle_pre_invocation(state_dir: &Path, stdin_json: &str) -> Value {
         return json!({});
     };
 
-    let state = read_session_state(state_dir, &safe_key).ok().flatten();
+    let (effective, from_default) = match read_session_state(state_dir, &safe_key) {
+        Ok(Some(session)) => (Some(session), false),
+        Ok(None) => {
+            let def = default_path
+                .and_then(|p| read_state_file(p).ok().flatten())
+                .filter(|s| s.enabled);
+            let is_def = def.is_some();
+            (def, is_def)
+        }
+        Err(_) => (None, false),
+    };
     let lower = last_input.to_ascii_lowercase();
 
     if is_slash_cmd(&lower, "/gemini-web") || is_slash_cmd(&lower, "/gemini-web-off") {
-        let enabled = state.as_ref().is_some_and(|s| s.enabled);
-        let account = format_opt_field(state.as_ref().and_then(|s| s.account.as_deref()));
-        let model = format_opt_field(state.as_ref().and_then(|s| s.model.as_deref()));
-        let effort = format_opt_field(state.as_ref().and_then(|s| s.effort.as_deref()));
-        let msg = format!(
-            "[TeamProxy Gemini 중계 문맥 | conversation_key={safe_key} | enabled={enabled} | account={account} | model={model} | effort={effort}]"
-        );
-        return inject_system_message(msg);
+        return inject_system_message(format_relay_context(
+            &safe_key,
+            effective.as_ref(),
+            from_default,
+        ));
     }
 
-    let Some(active) = state.filter(|s| s.enabled) else {
+    let Some(active) = effective.filter(|s| s.enabled) else {
         return json!({});
     };
 
-    let account = format_opt_field(active.account.as_deref());
-    let model = format_opt_field(active.model.as_deref());
-    let effort = format_opt_field(active.effort.as_deref());
-    let msg = format!(
-        "[TeamProxy Gemini 중계 켜짐 | conversation_key={safe_key} | account={account} | model={model} | effort={effort}]\n\
-이 대화는 Gemini 웹 중계 모드가 켜져 있습니다. Antigravity가 직접 답변하지 말고, 이번 사용자 요청을 `{RELAY_AGENT_NAME}` 서브에이전트(`invoke_subagent`, `TypeName=\"{RELAY_AGENT_NAME}\"`)에 맡겨 전역 `teamproxy-gemini` MCP로 처리한 뒤 Gemini 웹의 답변을 그대로 보여 주세요.\n\
-- 메인 에이전트에서 직접 폴링하지 말고 `{RELAY_AGENT_NAME}` 서브에이전트가 끝날 때까지 기다립니다.\n\
-- `needs_approval` 응답이 오면 절대 대신 승인하거나 재전송하지 말고 사용자에게 Gemini 웹에서 직접 확인하도록 안내하세요.\n\
-- 중계 모드를 끄려면 사용자가 `/gemini-web-off`를 입력하면 됩니다."
-    );
-    inject_system_message(msg)
+    let source = if from_default {
+        RelaySource::Default
+    } else {
+        RelaySource::Session
+    };
+    inject_system_message(format_relay_instruction(&safe_key, &active, source))
+}
+
+/// Process an Antigravity `PreInvocation` hook stdin JSON payload and return the stdout JSON.
+///
+/// Looks for the sibling global default file (`<state_dir>/../gemini-relay-default.json`) when a
+/// conversation has no per-conversation state file. Fails open (`{}`) on malformed input,
+/// non-initial invocations (`invocationNum != 0`), subagent conversations, missing/blank inputs,
+/// or when relay mode is off.
+pub fn handle_pre_invocation(state_dir: &Path, stdin_json: &str) -> Value {
+    let default_path = state_dir
+        .parent()
+        .map(|parent| parent.join(RELAY_DEFAULT_FILENAME));
+    handle_pre_invocation_with_default(state_dir, default_path.as_deref(), stdin_json)
 }
 
 #[cfg(test)]
@@ -1235,6 +1360,7 @@ mod tests {
         assert!(skill_on.contains("name: gemini-web\n"));
         assert!(skill_on.contains("description:"));
         assert!(skill_on.contains("agy gemini-mcp relay on"));
+        assert!(skill_on.contains("항상 중계가 켜져 있으면 이미 중계 중"));
 
         let skill_off = std::fs::read_to_string(
             pdir.join("skills").join("gemini-web-off").join("SKILL.md"),
@@ -1244,6 +1370,7 @@ mod tests {
         assert!(skill_off.contains("name: gemini-web-off\n"));
         assert!(skill_off.contains("description:"));
         assert!(skill_off.contains("agy gemini-mcp relay off"));
+        assert!(skill_off.contains("이 대화만 끈다(항상 중계가 켜져 있어도 이 대화는 Antigravity가 직접 답함)"));
     }
 
     #[test]
@@ -1695,5 +1822,311 @@ mod tests {
                 assert!(!serr.contains(&dir_str), "symlink error leaked path: {serr}");
             }
         }
+    }
+
+    #[test]
+    fn default_state_is_private_outside_session_dir_refuses_symlinks_and_never_collides() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path();
+        let dir_str = cfg.to_string_lossy().to_string();
+        let state_dir = relay_state_dir(cfg);
+        let default_path = relay_default_path(cfg);
+
+        // Missing file reads as None / disabled and creates nothing.
+        assert_eq!(read_default_state(cfg).unwrap(), None);
+        assert!(!read_default_state_or_off(cfg).enabled);
+        assert!(!default_path.exists());
+        assert!(!cfg.join("teamproxy").exists());
+
+        // Path lives under <config>/teamproxy/gemini-relay-default.json, outside gemini-relay/.
+        assert_eq!(default_path.parent().unwrap(), cfg.join("teamproxy"));
+        assert_ne!(default_path.parent().unwrap(), state_dir.as_path());
+
+        let def_state = RelaySessionState {
+            enabled: true,
+            account: Some("Profile A".to_string()),
+            model: Some("gemini-3-pro".to_string()),
+            effort: Some("high".to_string()),
+            updated_at_ms: 1_700_000_000_123,
+        };
+        write_default_state(cfg, &def_state).unwrap();
+        assert_ne!(teamproxy_platform::file_is_private(&default_path), Some(false));
+        assert!(
+            !PathBuf::from(format!("{}.lock", default_path.display())).exists(),
+            "lock must be released"
+        );
+        assert_eq!(read_default_state(cfg).unwrap(), Some(def_state.clone()));
+        assert_eq!(read_default_state_or_off(cfg), def_state);
+
+        // Conversation keys named `gemini-relay-default` live under `gemini-relay/` and never
+        // collide with the global default file.
+        for tricky_key in ["gemini-relay-default", "GEMINI-RELAY-DEFAULT", "../gemini-relay-default"] {
+            let safe = write_session_state(
+                &state_dir,
+                tricky_key,
+                &RelaySessionState {
+                    enabled: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let sess_path = session_state_path(&state_dir, &safe);
+            assert_ne!(sess_path, default_path);
+            assert_eq!(read_default_state(cfg).unwrap(), Some(def_state.clone()));
+            assert!(!read_session_state(&state_dir, tricky_key).unwrap().unwrap().enabled);
+        }
+
+        // Conversation `gemini-relay-default` stays OFF while an unrelated conversation uses default ON.
+        let tricky_payload = json!({
+            "conversationId": "gemini-relay-default",
+            "invocationNum": 0,
+            "lastUserInput": "안녕"
+        })
+        .to_string();
+        assert_eq!(handle_pre_invocation(&state_dir, &tricky_payload), json!({}));
+
+        let fresh_payload = json!({
+            "conversationId": "other-chat",
+            "invocationNum": 0,
+            "lastUserInput": "안녕"
+        })
+        .to_string();
+        let fresh_out = handle_pre_invocation(&state_dir, &fresh_payload);
+        let fresh_msg = fresh_out["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .expect("default relay injection");
+        assert!(fresh_msg.contains("source=default"), "{fresh_msg}");
+        assert!(fresh_msg.contains("account=Profile A"), "{fresh_msg}");
+
+        // Malformed JSON -> read_default_state errors without leaking paths; fail-open helper is OFF.
+        std::fs::write(&default_path, "{broken json").unwrap();
+        let berr = read_default_state(cfg).unwrap_err().to_string();
+        assert!(berr.contains("JSON"), "{berr}");
+        assert!(!berr.contains(&dir_str), "broken default JSON leaked path: {berr}");
+        assert!(!read_default_state_or_off(cfg).enabled);
+
+        // Symlinked default file and symlinked `teamproxy` folder are refused without leaking paths,
+        // while a symlinked top-level config dir (~/.config) is still allowed.
+        let real_target = cfg.join("outside-default.json");
+        std::fs::write(&real_target, r#"{"enabled":true}"#).unwrap();
+        let sym_cfg_root = cfg.join("sym-file-test");
+        std::fs::create_dir_all(sym_cfg_root.join("teamproxy")).unwrap();
+        let linked_default = teamproxy_platform::create_multicall_link(
+            &real_target,
+            &sym_cfg_root.join("teamproxy"),
+            RELAY_DEFAULT_FILENAME,
+        )
+        .unwrap();
+        let is_link =
+            |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
+        if is_link(&linked_default) {
+            let err = read_default_state(&sym_cfg_root).unwrap_err().to_string();
+            assert!(err.contains("심볼릭 링크"), "{err}");
+            assert!(!err.contains(&dir_str), "{err}");
+            let err = write_default_state(&sym_cfg_root, &RelaySessionState::default())
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("심볼릭 링크"), "{err}");
+            assert!(!err.contains(&dir_str), "{err}");
+            assert!(!read_default_state_or_off(&sym_cfg_root).enabled);
+            assert_eq!(std::fs::read_to_string(&real_target).unwrap(), r#"{"enabled":true}"#);
+        }
+
+        let real_tp = cfg.join("real-tp-dir");
+        std::fs::create_dir_all(&real_tp).unwrap();
+        let sym_parent_cfg = cfg.join("sym-parent-test");
+        std::fs::create_dir_all(&sym_parent_cfg).unwrap();
+        let linked_tp =
+            teamproxy_platform::create_multicall_link(&real_tp, &sym_parent_cfg, "teamproxy")
+                .unwrap();
+        if is_link(&linked_tp) {
+            let err = read_default_state(&sym_parent_cfg).unwrap_err().to_string();
+            assert!(err.contains("심볼릭 링크"), "{err}");
+            let err = write_default_state(&sym_parent_cfg, &RelaySessionState::default())
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("심볼릭 링크"), "{err}");
+        }
+
+        let real_top = cfg.join("real-top-cfg");
+        std::fs::create_dir_all(&real_top).unwrap();
+        let sym_top =
+            teamproxy_platform::create_multicall_link(&real_top, cfg, "sym-top-cfg").unwrap();
+        if is_link(&sym_top) {
+            write_default_state(&sym_top, &def_state).unwrap();
+            assert_eq!(read_default_state(&sym_top).unwrap(), Some(def_state));
+        }
+    }
+
+    #[test]
+    fn handle_pre_invocation_full_priority_matrix_with_global_default() {
+        #[derive(Clone, Copy)]
+        enum SessionCase {
+            On,
+            Off,
+            Missing,
+        }
+        #[derive(Clone, Copy)]
+        enum DefaultCase {
+            On,
+            Off,
+            Missing,
+            Broken,
+        }
+
+        let session_on = RelaySessionState {
+            enabled: true,
+            account: Some("sess-acc".to_string()),
+            model: Some("sess-model".to_string()),
+            effort: Some("high".to_string()),
+            updated_at_ms: 200,
+        };
+        let default_on = RelaySessionState {
+            enabled: true,
+            account: Some("def-acc".to_string()),
+            model: Some("def-model".to_string()),
+            effort: Some("deep".to_string()),
+            updated_at_ms: 100,
+        };
+
+        for sess in [SessionCase::On, SessionCase::Off, SessionCase::Missing] {
+            for def in [
+                DefaultCase::On,
+                DefaultCase::Off,
+                DefaultCase::Missing,
+                DefaultCase::Broken,
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let cfg = dir.path();
+                let state_dir = relay_state_dir(cfg);
+                let default_path = relay_default_path(cfg);
+
+                match sess {
+                    SessionCase::On => {
+                        write_session_state(&state_dir, "conv-m", &session_on).unwrap();
+                    }
+                    SessionCase::Off => {
+                        write_session_state(
+                            &state_dir,
+                            "conv-m",
+                            &RelaySessionState {
+                                enabled: false,
+                                ..Default::default()
+                            },
+                        )
+                        .unwrap();
+                    }
+                    SessionCase::Missing => {}
+                }
+
+                match def {
+                    DefaultCase::On => write_default_state(cfg, &default_on).unwrap(),
+                    DefaultCase::Off => write_default_state(
+                        cfg,
+                        &RelaySessionState {
+                            enabled: false,
+                            account: Some("def-acc".to_string()),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap(),
+                    DefaultCase::Missing => {}
+                    DefaultCase::Broken => {
+                        std::fs::create_dir_all(default_path.parent().unwrap()).unwrap();
+                        std::fs::write(&default_path, "{not json").unwrap();
+                    }
+                }
+
+                let turn = json!({
+                    "conversationId": "conv-m",
+                    "rootConversationId": "conv-m",
+                    "invocationNum": 0,
+                    "lastUserInput": "질문"
+                })
+                .to_string();
+                let out = handle_pre_invocation(&state_dir, &turn);
+
+                match (sess, def) {
+                    (SessionCase::On, _) => {
+                        let msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+                            .as_str()
+                            .expect("session ON must inject");
+                        assert!(
+                            msg.contains("[TeamProxy Gemini 중계 켜짐 | conversation_key=conv-m | account=sess-acc | model=sess-model | effort=high]"),
+                            "{msg}"
+                        );
+                        assert!(!msg.contains("source=default"), "{msg}");
+                    }
+                    (SessionCase::Off, _) => {
+                        assert_eq!(out, json!({}), "explicit session OFF must win over default");
+                    }
+                    (SessionCase::Missing, DefaultCase::On) => {
+                        let msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+                            .as_str()
+                            .expect("global default ON must inject");
+                        assert!(
+                            msg.contains("[TeamProxy Gemini 중계 켜짐 | conversation_key=conv-m | account=def-acc | model=def-model | effort=deep | source=default]"),
+                            "{msg}"
+                        );
+                        assert!(msg.contains("invoke_subagent"), "{msg}");
+                        assert!(msg.contains(RELAY_AGENT_NAME), "{msg}");
+                    }
+                    (SessionCase::Missing, DefaultCase::Off | DefaultCase::Missing | DefaultCase::Broken) => {
+                        assert_eq!(out, json!({}));
+                    }
+                }
+            }
+        }
+
+        // Guards (invocationNum != 0, parentConversationId, mismatched rootConversationId)
+        // must still return `{}` even when the global default is ON.
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path();
+        let state_dir = relay_state_dir(cfg);
+        write_default_state(cfg, &default_on).unwrap();
+
+        for guarded in [
+            json!({"conversationId": "conv-g", "invocationNum": 1, "lastUserInput": "질문"}),
+            json!({"conversationId": "conv-g", "invocationNum": -1, "lastUserInput": "질문"}),
+            json!({"conversationId": "conv-g", "parentConversationId": "parent-1", "invocationNum": 0, "lastUserInput": "질문"}),
+            json!({"conversationId": "conv-g", "rootConversationId": "other-root", "invocationNum": 0, "lastUserInput": "질문"}),
+        ] {
+            assert_eq!(
+                handle_pre_invocation(&state_dir, &guarded.to_string()),
+                json!({}),
+                "{guarded}"
+            );
+        }
+
+        // Slash commands while default is ON and conversation has no file -> context with
+        // source=default (no forced relay instruction, so `/gemini-web-off` can run).
+        for slash in ["/gemini-web", "/gemini-web-off"] {
+            let p = json!({
+                "conversationId": "conv-slash",
+                "invocationNum": 0,
+                "lastUserInput": slash
+            })
+            .to_string();
+            let out = handle_pre_invocation(&state_dir, &p);
+            let msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+                .as_str()
+                .expect("slash context");
+            assert_eq!(
+                msg,
+                "[TeamProxy Gemini 중계 문맥 | conversation_key=conv-slash | enabled=true | account=def-acc | model=def-model | effort=deep | source=default]"
+            );
+            assert!(!msg.contains("직접 답변하지 말고"), "{msg}");
+        }
+
+        // Broken per-conversation file fails open even when global default is ON.
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::write(session_state_path(&state_dir, "conv-broken"), "{bad").unwrap();
+        let broken_turn = json!({
+            "conversationId": "conv-broken",
+            "invocationNum": 0,
+            "lastUserInput": "질문"
+        })
+        .to_string();
+        assert_eq!(handle_pre_invocation(&state_dir, &broken_turn), json!({}));
     }
 }

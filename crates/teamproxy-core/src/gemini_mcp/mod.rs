@@ -10,8 +10,9 @@
 //!   multi-account scan and pre-send failover), carried by [`ego`] — same-origin `page.fetch`
 //!   inside profile-isolated Agent TaskSpaces. TeamProxy never sees, reads or stores a cookie or
 //!   a session; it does not need the TeamProxy server.
-//! - [`relay`]: Antigravity relay plugin generation (`teamproxy-gemini-relay`) and `PreInvocation`
-//!   hook state (`<config dir>/teamproxy/gemini-relay/<key>.json`).
+//! - [`relay`]: Antigravity relay plugin generation (`teamproxy-gemini-relay`), `PreInvocation`
+//!   hook state (`<config dir>/teamproxy/gemini-relay/<key>.json`), and the global always-relay
+//!   default (`<config dir>/teamproxy/gemini-relay-default.json`).
 //!
 //! Nothing here runs on its own: every web request follows an explicit MCP tool call or the
 //! user pressing 「EGO 연결 확인」 / 「EGO에서 계정 찾기」.

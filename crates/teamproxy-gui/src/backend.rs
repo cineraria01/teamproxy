@@ -32,7 +32,7 @@ use teamproxy_core::gemini_mcp::accounts::{
 };
 use teamproxy_core::gemini_mcp::registration::{self as gemini_registration, Registration};
 use teamproxy_core::gemini_mcp::relay::{self as gemini_relay, RelayStatus};
-use teamproxy_core::gemini_mcp::{GeminiError, ScanResult};
+use teamproxy_core::gemini_mcp::{GeminiError, RelaySessionState, ScanResult};
 use teamproxy_core::lifecycle::{RestartPlan, SyncOutcome};
 use teamproxy_core::subscription::normalize_subscription_cancellation;
 use teamproxy_core::metrics::HostTracker;
@@ -5053,13 +5053,15 @@ pub fn default_import_hint(pool: PoolKind) -> &'static str {
 pub type GeminiMcpRegistration = Result<Option<Registration>, String>;
 
 /// One read of the card's state: registration (read only), whether EGO is installed (a path
-/// lookup, no browser started), registered accounts (read only), and Antigravity relay status.
+/// lookup, no browser started), registered accounts (read only), Antigravity relay status, and
+/// the global always-relay default.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GeminiMcpStatusVm {
     pub registration: GeminiMcpRegistration,
     pub ego_installed: bool,
     pub accounts: Result<Vec<AccountPublicView>, String>,
     pub relay: RelayStatus,
+    pub relay_default: RelaySessionState,
 }
 
 /// Result of the "EGO에서 계정 찾기" button.
@@ -5199,8 +5201,37 @@ pub(crate) fn set_gemini_account_priority_at(
         .map_err(|e| scrub_gemini_error(e.to_string(), &[path], "계정 등록부"))
 }
 
+/// Reads the global always-relay default under `config_dir` (read only, fail-open to OFF;
+/// never writes files and never starts EGO or `agy`).
+pub(crate) fn read_gemini_relay_default_at(config_dir: &Path) -> RelaySessionState {
+    gemini_relay::read_default_state_or_off(config_dir)
+}
+
+/// Persists the global always-relay `enabled` flag under `config_dir`, preserving any existing
+/// `account`, `model`, and `effort` preferences.
+pub(crate) fn set_gemini_relay_default_enabled_at(
+    config_dir: &Path,
+    enabled: bool,
+) -> Result<RelaySessionState, String> {
+    let prev = gemini_relay::read_default_state(config_dir)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let state = RelaySessionState {
+        enabled,
+        account: prev.account,
+        model: prev.model,
+        effort: prev.effort,
+        updated_at_ms: teamproxy_core::config::now_ms(),
+    };
+    let path = gemini_relay::relay_default_path(config_dir);
+    gemini_relay::write_default_state(config_dir, &state)
+        .map_err(|e| scrub_gemini_error(format!("{e:#}"), &[path.as_path()], "항상 중계 설정"))?;
+    Ok(state)
+}
+
 /// Card status for the Google screen: registration read + EGO installed + saved accounts + relay
-/// status (no browser launch, no file writes).
+/// status + global always-relay default (no browser launch, no file writes).
 pub async fn gemini_mcp_status() -> GeminiMcpStatusVm {
     tokio::task::spawn_blocking(|| GeminiMcpStatusVm {
         registration: read_gemini_registration(
@@ -5210,6 +5241,7 @@ pub async fn gemini_mcp_status() -> GeminiMcpStatusVm {
         ego_installed: teamproxy_platform::find_ego_browser().is_some(),
         accounts: read_gemini_accounts(&gemini_accounts::accounts_path()),
         relay: gemini_relay::status(),
+        relay_default: read_gemini_relay_default_at(&teamproxy_platform::default_config_dir()),
     })
     .await
     .unwrap_or_else(|e| GeminiMcpStatusVm {
@@ -5224,6 +5256,7 @@ pub async fn gemini_mcp_status() -> GeminiMcpStatusVm {
             enabled: false,
             detail: "중계 상태 확인 작업 실패".to_string(),
         },
+        relay_default: RelaySessionState::default(),
     })
 }
 
@@ -5308,6 +5341,16 @@ pub async fn gemini_relay_set_installed(install: bool) -> Result<RelayStatus, St
     })
     .await
     .map_err(|e| format!("중계 모드 변경 작업 실패: {e}"))?
+}
+
+/// Enables (`enabled = true`) or disables the global always-relay default (never starts EGO or
+/// `agy`).
+pub async fn gemini_relay_set_default_enabled(enabled: bool) -> Result<RelaySessionState, String> {
+    tokio::task::spawn_blocking(move || {
+        set_gemini_relay_default_enabled_at(&teamproxy_platform::default_config_dir(), enabled)
+    })
+    .await
+    .map_err(|e| format!("항상 중계 설정 저장 작업 실패: {e}"))?
 }
 
 #[cfg(test)]
@@ -7731,5 +7774,86 @@ mod tests {
             scan_outcome_from_result(Err(GeminiError::TimedOut)),
             GeminiAccountsScanOutcome::Failed(_)
         ));
+    }
+
+    #[test]
+    fn gemini_relay_default_read_is_read_only_and_fail_open() {
+        let dir = unique_temp_dir("gemini-relay-default-read");
+        let _guard = TempDirGuard(dir.clone());
+        let cfg = dir.join("missing-config");
+        let path = gemini_relay::relay_default_path(&cfg);
+
+        // Missing path reads as OFF without creating any file or folder.
+        let missing = read_gemini_relay_default_at(&cfg);
+        assert_eq!(missing, RelaySessionState::default());
+        assert!(!missing.enabled);
+        assert!(!path.exists() && !cfg.exists());
+
+        // Broken JSON reads as OFF (fail-open).
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "{broken json").unwrap();
+        let broken = read_gemini_relay_default_at(&cfg);
+        assert_eq!(broken, RelaySessionState::default());
+        assert!(!broken.enabled);
+    }
+
+    #[test]
+    fn gemini_relay_default_toggle_preserves_options_and_refuses_symlinks_without_path_leak() {
+        let dir = unique_temp_dir("gemini-relay-default-write");
+        let _guard = TempDirGuard(dir.clone());
+        let cfg = dir.join("cfg");
+        let seed = RelaySessionState {
+            enabled: true,
+            account: Some("Profile A".to_string()),
+            model: Some("gemini-3-pro".to_string()),
+            effort: Some("high".to_string()),
+            updated_at_ms: 1_700_000_000_000,
+        };
+        gemini_relay::write_default_state(&cfg, &seed).unwrap();
+
+        let off = set_gemini_relay_default_enabled_at(&cfg, false).unwrap();
+        assert!(!off.enabled);
+        assert_eq!(off.account.as_deref(), Some("Profile A"));
+        assert_eq!(off.model.as_deref(), Some("gemini-3-pro"));
+        assert_eq!(off.effort.as_deref(), Some("high"));
+        assert!(off.updated_at_ms > 0);
+        assert_eq!(read_gemini_relay_default_at(&cfg), off);
+
+        let on = set_gemini_relay_default_enabled_at(&cfg, true).unwrap();
+        assert!(on.enabled);
+        assert_eq!(on.account.as_deref(), Some("Profile A"));
+        assert_eq!(on.model.as_deref(), Some("gemini-3-pro"));
+        assert_eq!(on.effort.as_deref(), Some("high"));
+        assert!(on.updated_at_ms > 0);
+        assert_eq!(read_gemini_relay_default_at(&cfg), on);
+
+        // Symlinked default file is refused and the error never leaks local paths.
+        let real_target = dir.join("outside-default.json");
+        std::fs::write(&real_target, r#"{"enabled":true}"#).unwrap();
+        let sym_cfg = dir.join("sym-cfg");
+        let sym_tp = sym_cfg.join("teamproxy");
+        std::fs::create_dir_all(&sym_tp).unwrap();
+        let linked = create_multicall_link(
+            &real_target,
+            &sym_tp,
+            gemini_relay::RELAY_DEFAULT_FILENAME,
+        )
+        .unwrap();
+        if std::fs::symlink_metadata(&linked).is_ok_and(|m| m.file_type().is_symlink()) {
+            let err = set_gemini_relay_default_enabled_at(&sym_cfg, false).unwrap_err();
+            assert!(err.contains("심볼릭 링크"), "{err}");
+            assert!(
+                !err.contains(&dir.display().to_string()),
+                "symlink error leaked local path: {err}"
+            );
+            assert!(
+                !err.contains(&linked.display().to_string()),
+                "symlink error leaked default path: {err}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&real_target).unwrap(),
+                r#"{"enabled":true}"#
+            );
+        }
     }
 }

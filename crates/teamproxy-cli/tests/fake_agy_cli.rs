@@ -1,4 +1,4 @@
-//! Offline end-to-end tests for `teamagy gemini-mcp relay install|status|uninstall` (`harness = false`).
+//! Offline end-to-end tests for `teamagy gemini-mcp relay install|status|uninstall|default` (`harness = false`).
 //!
 //! This test binary doubles as the fake `agy` CLI when `TEAMPROXY_FAKE_AGY_STATE` is set, so the
 //! real `teamproxy` binary executes `plugin validate --strict --json`, `plugin install`,
@@ -454,6 +454,115 @@ fn cli_relay_install_falls_back_from_flash_lite_to_flash() {
     assert_eq!(validate_count, 2, "expected flash_lite -> flash retry:\n{log}");
 }
 
+fn cli_relay_default_with_installed_plugin_and_reinstall_refresh() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let xdg = home.join("xdg-config");
+    let mcp_config = home.join("gem").join("mcp_config.json");
+    let state_path = home.join("fake-agy-state.json");
+    let log_path = home.join("fake-agy.log");
+
+    // 1. Install and activate the relay plugin.
+    let (code, inst) = run_teamproxy_json(
+        home,
+        &mcp_config,
+        &state_path,
+        &log_path,
+        false,
+        &["agy", "gemini-mcp", "relay", "install", "--json"],
+    );
+    assert_eq!(code, 0, "{inst}");
+    assert_eq!(inst["ok"], true);
+    assert_eq!(inst["relay"]["installed"], true);
+    assert_eq!(inst["relay"]["enabled"], true);
+
+    // 2. Turn global always-relay default ON while plugin is installed & enabled -> no install notice.
+    let (code, def_on) = run_teamproxy_json(
+        home,
+        &mcp_config,
+        &state_path,
+        &log_path,
+        false,
+        &[
+            "agy",
+            "gemini-mcp",
+            "relay",
+            "default",
+            "on",
+            "--account",
+            "Profile A",
+            "--model",
+            "m-pro",
+            "--effort",
+            "high",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "{def_on}");
+    assert_eq!(def_on["ok"], true);
+    assert_eq!(def_on["scope"], "default");
+    assert_eq!(def_on["state"]["enabled"], true);
+    assert_eq!(def_on["state"]["account"], "Profile A");
+    assert_eq!(def_on["state"]["model"], "m-pro");
+    assert_eq!(def_on["state"]["effort"], "high");
+    assert_eq!(def_on["relay"]["installed"], true);
+    assert_eq!(def_on["relay"]["enabled"], true);
+    assert_eq!(def_on["needs_relay_install"], false);
+    assert!(
+        def_on.get("notice").is_none(),
+        "must not emit install notice when plugin is installed and enabled: {def_on}"
+    );
+
+    // 3. `relay status --json` includes `default.enabled == true` alongside plugin status.
+    let (code, st) = run_teamproxy_json(
+        home,
+        &mcp_config,
+        &state_path,
+        &log_path,
+        false,
+        &["agy", "gemini-mcp", "relay", "status", "--json"],
+    );
+    assert_eq!(code, 0, "{st}");
+    assert_eq!(st["ok"], true);
+    assert_eq!(st["relay"]["installed"], true);
+    assert_eq!(st["relay"]["enabled"], true);
+    assert_eq!(st["default"]["enabled"], true);
+    assert_eq!(st["default"]["account"], "Profile A");
+    assert_eq!(st["default"]["model"], "m-pro");
+    assert_eq!(st["default"]["effort"], "high");
+
+    // 4. Re-running `relay install --json` on an already-installed plugin refreshes staged skills cleanly.
+    let plugin_dir = relay::plugin_dir(&xdg);
+    let skill_on_path = plugin_dir.join("skills").join("gemini-web").join("SKILL.md");
+    let skill_off_path = plugin_dir.join("skills").join("gemini-web-off").join("SKILL.md");
+    std::fs::write(&skill_on_path, "stale skill on").unwrap();
+    std::fs::write(&skill_off_path, "stale skill off").unwrap();
+
+    let (code, reinst) = run_teamproxy_json(
+        home,
+        &mcp_config,
+        &state_path,
+        &log_path,
+        false,
+        &["agy", "gemini-mcp", "relay", "install", "--json"],
+    );
+    assert_eq!(code, 0, "{reinst}");
+    assert_eq!(reinst["ok"], true);
+    assert_eq!(reinst["relay"]["installed"], true);
+    assert_eq!(reinst["relay"]["enabled"], true);
+
+    let skill_on = std::fs::read_to_string(&skill_on_path).unwrap();
+    assert!(
+        skill_on.contains("항상 중계가 켜져 있으면 이미 중계 중"),
+        "refreshed gemini-web skill missing always-relay wording:\n{skill_on}"
+    );
+    let skill_off = std::fs::read_to_string(&skill_off_path).unwrap();
+    assert!(
+        skill_off.contains("이 대화만 끈다(항상 중계가 켜져 있어도 이 대화는 Antigravity가 직접 답함)"),
+        "refreshed gemini-web-off skill missing always-relay wording:\n{skill_off}"
+    );
+}
+
 // ── Minimal harness=false runner ─────────────────────────────────────────
 
 fn filter_args(args: &[String]) -> Vec<&str> {
@@ -537,6 +646,10 @@ fn main() {
         (
             "cli_relay_install_falls_back_from_flash_lite_to_flash",
             cli_relay_install_falls_back_from_flash_lite_to_flash,
+        ),
+        (
+            "cli_relay_default_with_installed_plugin_and_reinstall_refresh",
+            cli_relay_default_with_installed_plugin_and_reinstall_refresh,
         ),
         (
             "hung_agy_times_out_and_kills_exact_child_pid",

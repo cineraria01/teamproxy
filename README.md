@@ -130,6 +130,7 @@ teamagy gemini-mcp accounts scan|list|enable <계정>|disable <계정>|priority 
 teamagy gemini-mcp relay install|status|uninstall [--json]
 teamagy gemini-mcp relay on <대화키> [--account <계정>] [--model <모델>] [--effort <강도>]
 teamagy gemini-mcp relay off <대화키>
+teamagy gemini-mcp relay default on|off|status [--account <계정>] [--model <모델>] [--effort <강도>] [--json]
 ```
 
 **Gemini 웹 MCP 쓰는 법**
@@ -141,6 +142,7 @@ teamagy gemini-mcp relay off <대화키>
    > Gemini 웹 에이전트에게 이 저장소의 README를 요약해 달라고 맡기고 결과를 가져와 줘.
 
 4. **중계 모드(선택)**: 카드의 「중계 설치」(또는 `teamagy gemini-mcp relay install`)를 누르면 Antigravity 대화에서 `/gemini-web`으로 중계 모드를 켜고 `/gemini-web-off`로 끌 수 있습니다(`teamagy gemini-mcp relay status|uninstall|on|off`).
+   카드의 「항상 중계」 스위치(또는 `teamagy gemini-mcp relay default on|off|status`)를 켜면 전역 기본값 파일(`gemini-relay-default.json`)에 저장되어 모든 새 Antigravity 대화가 자동으로 중계되며, 특정 대화만 끄려면 그 대화에서 `/gemini-web-off`를 입력합니다.
    TeamProxy 앱을 삭제하거나 실행 파일 경로를 바꾸기 전에는 `teamagy gemini-mcp relay uninstall`(또는 카드의 「중계 해제」)을 먼저 실행하는 것을 권장합니다.
 
 - **다계정 프로필 격리 및 페일오버**: EGO 프로필마다 독립 작업 공간을 쓰며 스캔 시 웹 에이전트(`/agent`)·일반 채팅(`/app`) 지원 여부를 자동 구분합니다. 계정을 지정하지 않으면 우선순위 순으로 **전송 전** 오류(로그인 만료·요청 한도 등)에 대해서만 다음 활성 계정으로 전환하며, 요청을 **전송한 뒤에는 절대 재시도하지 않습니다**.

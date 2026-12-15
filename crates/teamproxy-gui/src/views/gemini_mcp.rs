@@ -25,6 +25,8 @@ const ACCOUNTS_EMPTY_NOTE: &str =
     "등록된 계정 없음 · 「EGO에서 계정 찾기」로 EGO의 모든 프로필을 등록할 수 있습니다.";
 const RELAY_HINT: &str =
     "Antigravity 대화에서 /gemini-web 으로 켜고 /gemini-web-off 로 끌 수 있습니다.";
+const RELAY_DEFAULT_ON_HINT: &str = "항상 중계가 켜져 있어 모든 새 Antigravity 대화가 Gemini 웹으로 중계됩니다. 특정 대화만 끄려면 /gemini-web-off를 입력하세요.";
+const RELAY_DEFAULT_NEEDS_INSTALL_HINT: &str = "항상 중계가 켜져 있지만 중계 플러그인이 설치되지 않아 아직 동작하지 않습니다 — 「중계 설치」를 누르세요.";
 
 /// How a status line is colored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,10 +70,13 @@ pub(crate) struct CardModel {
     pub accounts_empty_note: Option<&'static str>,
     /// Antigravity relay mode status line.
     pub relay: (String, Tone),
-    /// Extra line under the relay line when installed and enabled.
+    /// Extra line under the relay line when installed and enabled or always-relay is on.
     pub relay_hint: Option<&'static str>,
     pub relay_install_enabled: bool,
     pub relay_uninstall_enabled: bool,
+    pub relay_default_on: bool,
+    pub relay_default_label: &'static str,
+    pub relay_default_enabled: bool,
     pub check_enabled: bool,
     pub scan_enabled: bool,
     /// "등록 새로고침" (read the registration/accounts/relay again; read only).
@@ -276,6 +281,15 @@ pub(crate) fn card_model(ui: &GeminiMcpUi) -> CardModel {
         .relay
         .as_ref()
         .is_some_and(|r| r.agy_available && (r.installed || r.staged));
+    let relay_default_on = ui.relay_default.as_ref().is_some_and(|s| s.enabled);
+    let relay_default_label = if ui.relay_default_busy {
+        "항상 중계 저장 중…"
+    } else if relay_default_on {
+        "항상 중계: 켜짐"
+    } else {
+        "항상 중계: 꺼짐"
+    };
+    let relay_default_enabled = ui.relay_default.is_some() && !ui.relay_default_busy;
     CardModel {
         registration: registration_line(ui),
         login: login_line(ui),
@@ -285,9 +299,21 @@ pub(crate) fn card_model(ui: &GeminiMcpUi) -> CardModel {
         accounts,
         accounts_empty_note,
         relay: relay_line(ui),
-        relay_hint: (relay_idle && relay_active).then_some(RELAY_HINT),
+        relay_hint: if relay_idle {
+            match (relay_active, relay_default_on) {
+                (true, true) => Some(RELAY_DEFAULT_ON_HINT),
+                (true, false) => Some(RELAY_HINT),
+                (false, true) => Some(RELAY_DEFAULT_NEEDS_INSTALL_HINT),
+                (false, false) => None,
+            }
+        } else {
+            None
+        },
         relay_install_enabled: relay_idle && relay_agy && !relay_active,
         relay_uninstall_enabled: relay_idle && relay_removable,
+        relay_default_on,
+        relay_default_label,
+        relay_default_enabled,
         check_enabled: !ego_busy,
         scan_enabled: !ego_busy && !ui.account_busy,
         recheck_enabled: idle && !ui.reading,
@@ -454,6 +480,23 @@ where
         body = body.push(accounts_col);
     }
 
+    let relay_default_btn = if m.relay_default_on {
+        button(text(m.relay_default_label).size(12))
+            .padding([4, 10])
+            .style(theme::btn_success(mode))
+            .on_press_maybe(
+                m.relay_default_enabled
+                    .then_some(Message::GeminiRelayDefaultToggle(false)),
+            )
+    } else {
+        button(text(m.relay_default_label).size(12))
+            .padding([4, 10])
+            .style(theme::btn_secondary(mode))
+            .on_press_maybe(
+                m.relay_default_enabled
+                    .then_some(Message::GeminiRelayDefaultToggle(true)),
+            )
+    };
     let relay_row = row![
         status(m.relay),
         button(text("중계 설치").size(12))
@@ -467,6 +510,7 @@ where
                 m.relay_uninstall_enabled
                     .then_some(Message::GeminiRelayUninstall)
             ),
+        relay_default_btn,
     ]
     .spacing(8)
     .align_y(Alignment::Center)
@@ -493,7 +537,7 @@ where
 mod tests {
     use super::*;
     use crate::backend::{GeminiAccountsScanOutcome, GeminiMcpRegistration, GeminiMcpStatusVm};
-    use teamproxy_core::gemini_mcp::{AccountMode, RelayStatus};
+    use teamproxy_core::gemini_mcp::{AccountMode, RelaySessionState, RelayStatus};
 
     fn sample_relay(agy_available: bool, installed: bool, enabled: bool) -> RelayStatus {
         RelayStatus {
@@ -551,6 +595,7 @@ mod tests {
                 ego_installed: true,
                 accounts: Ok(Vec::new()),
                 relay: sample_relay(true, false, false),
+                relay_default: RelaySessionState::default(),
             },
         );
         ui
@@ -659,6 +704,7 @@ mod tests {
                 ego_installed: false,
                 accounts: Ok(Vec::new()),
                 relay: sample_relay(true, false, false),
+                relay_default: RelaySessionState::default(),
             },
         );
         let m = card_model(&ui);
@@ -810,6 +856,7 @@ mod tests {
                     ego_installed: true,
                     accounts: Ok(Vec::new()),
                     relay,
+                    relay_default: RelaySessionState::default(),
                 },
             );
             ui
@@ -864,6 +911,81 @@ mod tests {
         assert!(!installing.relay_install_enabled && !installing.relay_uninstall_enabled);
     }
 
+    #[test]
+    fn relay_default_button_states_and_hint_branches() {
+        // Unread state: disabled button, OFF label, no hint.
+        let unread = card_model(&GeminiMcpUi::default());
+        assert!(!unread.relay_default_on);
+        assert_eq!(unread.relay_default_label, "항상 중계: 꺼짐");
+        assert!(!unread.relay_default_enabled);
+        assert_eq!(unread.relay_hint, None);
+
+        // Loaded with relay not installed and always-relay OFF.
+        let mut ui = GeminiMcpUi::default();
+        let seq = ui.begin_read().unwrap();
+        ui.apply_status(
+            seq,
+            GeminiMcpStatusVm {
+                registration: Ok(Some(Registration::Missing)),
+                ego_installed: true,
+                accounts: Ok(Vec::new()),
+                relay: sample_relay(true, false, false),
+                relay_default: RelaySessionState::default(),
+            },
+        );
+        let off = card_model(&ui);
+        assert!(!off.relay_default_on);
+        assert_eq!(off.relay_default_label, "항상 중계: 꺼짐");
+        assert!(off.relay_default_enabled);
+        assert_eq!(off.relay_hint, None);
+
+        // Saving in flight disables the button and shows the saving label.
+        assert!(ui.begin_relay_default_edit());
+        let saving = card_model(&ui);
+        assert_eq!(saving.relay_default_label, "항상 중계 저장 중…");
+        assert!(!saving.relay_default_enabled);
+
+        // Saved ON while plugin is not installed -> needs-install hint.
+        let on_state = RelaySessionState {
+            enabled: true,
+            ..Default::default()
+        };
+        ui.apply_relay_default_edit(&Ok(on_state.clone()));
+        let on_uninstalled = card_model(&ui);
+        assert!(on_uninstalled.relay_default_on);
+        assert_eq!(on_uninstalled.relay_default_label, "항상 중계: 켜짐");
+        assert!(on_uninstalled.relay_default_enabled);
+        assert_eq!(on_uninstalled.relay_hint, Some(RELAY_DEFAULT_NEEDS_INSTALL_HINT));
+
+        // Installed but disabled plugin + always-relay ON -> still needs-install hint.
+        ui.relay = Some(sample_relay(true, true, false));
+        assert_eq!(
+            card_model(&ui).relay_hint,
+            Some(RELAY_DEFAULT_NEEDS_INSTALL_HINT)
+        );
+
+        // Active plugin + always-relay ON -> always-relay active hint.
+        ui.relay = Some(sample_relay(true, true, true));
+        let on_active = card_model(&ui);
+        assert!(on_active.relay_default_on);
+        assert_eq!(on_active.relay_default_label, "항상 중계: 켜짐");
+        assert!(on_active.relay_default_enabled);
+        assert_eq!(on_active.relay_hint, Some(RELAY_DEFAULT_ON_HINT));
+
+        // Active plugin + always-relay OFF -> standard per-conversation relay hint.
+        ui.apply_relay_default_edit(&Ok(RelaySessionState::default()));
+        let off_active = card_model(&ui);
+        assert!(!off_active.relay_default_on);
+        assert_eq!(off_active.relay_default_label, "항상 중계: 꺼짐");
+        assert!(off_active.relay_default_enabled);
+        assert_eq!(off_active.relay_hint, Some(RELAY_HINT));
+
+        // Relay install/uninstall in flight hides relay_hint even when always-relay is ON.
+        ui.apply_relay_default_edit(&Ok(on_state));
+        assert!(ui.begin_relay_action(GeminiRelayAction::Uninstall));
+        assert_eq!(card_model(&ui).relay_hint, None);
+    }
+
     /// Every string the card can show, over all states.
     fn all_card_texts() -> Vec<String> {
         let regs = [
@@ -887,6 +1009,8 @@ mod tests {
             AFTER_REGISTER.to_string(),
             ACCOUNTS_EMPTY_NOTE.to_string(),
             RELAY_HINT.to_string(),
+            RELAY_DEFAULT_ON_HINT.to_string(),
+            RELAY_DEFAULT_NEEDS_INSTALL_HINT.to_string(),
             "EGO에서 계정 찾기".to_string(),
             "EGO 연결 확인".to_string(),
             "등록".to_string(),
@@ -900,6 +1024,9 @@ mod tests {
             "↓".to_string(),
             "중계 설치".to_string(),
             "중계 해제".to_string(),
+            "항상 중계: 켜짐".to_string(),
+            "항상 중계: 꺼짐".to_string(),
+            "항상 중계 저장 중…".to_string(),
         ];
         for reg in regs {
             for check in checks.clone() {
@@ -945,6 +1072,7 @@ mod tests {
                 ego_installed: true,
                 accounts: Err("읽기 오류".into()),
                 relay: sample_relay(false, false, false),
+                relay_default: RelaySessionState::default(),
             },
         );
         if let Some(err) = card_model(&err_ui).accounts_error {
@@ -956,26 +1084,35 @@ mod tests {
             sample_relay(true, true, false),
             sample_relay(true, true, true),
         ] {
-            let mut ui = GeminiMcpUi::default();
-            let seq = ui.begin_read().unwrap();
-            ui.apply_status(
-                seq,
-                GeminiMcpStatusVm {
-                    registration: Ok(Some(Registration::Missing)),
-                    ego_installed: true,
-                    accounts: Ok(Vec::new()),
-                    relay,
-                },
-            );
-            let m = card_model(&ui);
-            out.push(m.relay.0);
-            if let Some(h) = m.relay_hint {
-                out.push(h.to_string());
+            for default_on in [false, true] {
+                let mut ui = GeminiMcpUi::default();
+                let seq = ui.begin_read().unwrap();
+                ui.apply_status(
+                    seq,
+                    GeminiMcpStatusVm {
+                        registration: Ok(Some(Registration::Missing)),
+                        ego_installed: true,
+                        accounts: Ok(Vec::new()),
+                        relay: relay.clone(),
+                        relay_default: RelaySessionState {
+                            enabled: default_on,
+                            ..Default::default()
+                        },
+                    },
+                );
+                let m = card_model(&ui);
+                out.push(m.relay.0);
+                out.push(m.relay_default_label.to_string());
+                if let Some(h) = m.relay_hint {
+                    out.push(h.to_string());
+                }
+                assert!(ui.begin_relay_default_edit());
+                out.push(card_model(&ui).relay_default_label.to_string());
+                assert!(ui.begin_relay_action(GeminiRelayAction::Install));
+                out.push(card_model(&ui).relay.0);
+                ui.relay_action = Some(GeminiRelayAction::Uninstall);
+                out.push(card_model(&ui).relay.0);
             }
-            assert!(ui.begin_relay_action(GeminiRelayAction::Install));
-            out.push(card_model(&ui).relay.0);
-            ui.relay_action = Some(GeminiRelayAction::Uninstall);
-            out.push(card_model(&ui).relay.0);
         }
         out
     }
@@ -1036,35 +1173,45 @@ mod tests {
         fn card_fits_a_narrow_main_area_in_both_themes() {
             // The window's minimum width (920) minus the sidebar and the page padding.
             let narrow = 560.0;
-            let mut ui = GeminiMcpUi::default();
-            let seq = ui.begin_read().unwrap();
-            ui.apply_status(
-                seq,
-                GeminiMcpStatusVm {
-                    registration: registered(false, false),
-                    ego_installed: true,
-                    accounts: Ok(sample_three_accounts()),
-                    relay: sample_relay(true, true, true),
-                },
-            );
-            ui.apply_scan(GeminiAccountsScanOutcome::Done {
-                accounts: sample_three_accounts(),
-                ready: 1,
-                needs_login: 1,
-                failed: 1,
-            });
-            ui.apply_check(EgoCheckOutcome::Unavailable("없음".to_string()));
-            let model = card_model(&ui);
-            assert!(model.show_install, "all top action buttons are shown");
-            assert_eq!(model.accounts.len(), 3, "three account rows are shown");
-            assert!(model.scan.is_some(), "scan summary line is shown");
-            assert!(model.relay_hint.is_some(), "relay status and hint are shown");
-            for mode in [AppThemeMode::Dark, AppThemeMode::Light] {
-                for width in [narrow, 300.0] {
-                    let all = lay_out(mode, &ui, width);
-                    assert!(all.len() > 20);
-                    for b in &all {
-                        assert!(b.x + b.width <= width + 0.5, "{mode:?} {width}: {b:?} overflows");
+            for default_on in [false, true] {
+                let mut ui = GeminiMcpUi::default();
+                let seq = ui.begin_read().unwrap();
+                ui.apply_status(
+                    seq,
+                    GeminiMcpStatusVm {
+                        registration: registered(false, false),
+                        ego_installed: true,
+                        accounts: Ok(sample_three_accounts()),
+                        relay: sample_relay(true, true, true),
+                        relay_default: RelaySessionState {
+                            enabled: default_on,
+                            ..Default::default()
+                        },
+                    },
+                );
+                ui.apply_scan(GeminiAccountsScanOutcome::Done {
+                    accounts: sample_three_accounts(),
+                    ready: 1,
+                    needs_login: 1,
+                    failed: 1,
+                });
+                ui.apply_check(EgoCheckOutcome::Unavailable("없음".to_string()));
+                let model = card_model(&ui);
+                assert!(model.show_install, "all top action buttons are shown");
+                assert_eq!(model.accounts.len(), 3, "three account rows are shown");
+                assert!(model.scan.is_some(), "scan summary line is shown");
+                assert!(model.relay_hint.is_some(), "relay status and hint are shown");
+                assert_eq!(model.relay_default_on, default_on);
+                for mode in [AppThemeMode::Dark, AppThemeMode::Light] {
+                    for width in [narrow, 300.0] {
+                        let all = lay_out(mode, &ui, width);
+                        assert!(all.len() > 20);
+                        for b in &all {
+                            assert!(
+                                b.x + b.width <= width + 0.5,
+                                "{mode:?} default_on={default_on} {width}: {b:?} overflows"
+                            );
+                        }
                     }
                 }
             }

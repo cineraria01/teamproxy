@@ -22,7 +22,7 @@ use teamproxy_core::gemini_mcp::accounts::{
     AccountPublicView, AccountRef, AccountsRegistry, GeminiWebAccount,
 };
 use teamproxy_core::gemini_mcp::registration::{self, SERVE_ARGS, SERVER_NAME};
-use teamproxy_core::gemini_mcp::relay::RELAY_AGENT_NAME;
+use teamproxy_core::gemini_mcp::relay::{self, RELAY_AGENT_NAME};
 use teamproxy_testkit::{wait_child, wait_until, within};
 
 // ── Fake web ─────────────────────────────────────────────────────────────
@@ -815,6 +815,37 @@ fn run_json(home: &Path, config: &Path, args: &[&str]) -> (i32, Value) {
     (out.status.code().unwrap_or(-1), v)
 }
 
+fn run_text(home: &Path, config: &Path, args: &[&str]) -> (i32, String, String) {
+    let out = wait_child(cli(home, config, args).spawn().unwrap());
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+fn run_relay_hook(home: &Path, config: &Path, stdin_payload: &str) -> Value {
+    let mut child = cli(home, config, &["agy", "gemini-mcp", "relay-hook"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(stdin_payload.as_bytes()).unwrap();
+    }
+    let out = wait_child(child);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "relay-hook must always exit 0: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 1, "relay-hook must emit one JSON line: {stdout:?}");
+    serde_json::from_str(lines[0]).unwrap_or_else(|e| panic!("{e}: {stdout}"))
+}
+
 #[test]
 fn cli_install_status_uninstall_round_trip_keeps_other_servers() {
     let home = tempfile::tempdir().unwrap();
@@ -1169,27 +1200,7 @@ fn cli_relay_on_off_and_hook_stdin_stdout_pipe() {
     assert_eq!(st["relay"]["installed"], false);
     assert_eq!(st["needs_mcp_install"], true);
 
-    let run_hook = |stdin_payload: &str| -> Value {
-        let mut child = cli(home.path(), &config, &["agy", "gemini-mcp", "relay-hook"])
-            .stdin(Stdio::piped())
-            .spawn()
-            .unwrap();
-        {
-            let mut stdin = child.stdin.take().unwrap();
-            stdin.write_all(stdin_payload.as_bytes()).unwrap();
-        }
-        let out = wait_child(child);
-        assert_eq!(
-            out.status.code(),
-            Some(0),
-            "relay-hook must always exit 0: stderr={}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let lines: Vec<&str> = stdout.lines().collect();
-        assert_eq!(lines.len(), 1, "relay-hook must emit one JSON line: {stdout:?}");
-        serde_json::from_str(lines[0]).unwrap_or_else(|e| panic!("{e}: {stdout}"))
-    };
+    let run_hook = |stdin_payload: &str| run_relay_hook(home.path(), &config, stdin_payload);
 
     // Relay off by default -> empty object.
     assert_eq!(
@@ -1302,6 +1313,275 @@ fn cli_relay_on_off_and_hook_stdin_stdout_pipe() {
 
     // Malformed JSON -> fail-open {} with exit 0.
     assert_eq!(run_hook("{not valid json"), json!({}));
+}
+
+#[test]
+fn cli_relay_default_on_off_status_and_hook_priority() {
+    let home = tempfile::tempdir().unwrap();
+    let xdg = home.path().join("xdg-config");
+    let config = home.path().join("mcp_config.json");
+    let default_file = relay::relay_default_path(&xdg);
+    let run_hook = |stdin_payload: &str| run_relay_hook(home.path(), &config, stdin_payload);
+
+    // 1. Initial read-only status (default status + relay status, JSON & text): OFF and zero files created.
+    let (code, init_st) = run_json(
+        home.path(),
+        &config,
+        &["agy", "gemini-mcp", "relay", "default", "status", "--json"],
+    );
+    assert_eq!(code, 0, "{init_st}");
+    assert_eq!(init_st["ok"], true);
+    assert_eq!(init_st["scope"], "default");
+    assert_eq!(init_st["state"]["enabled"], false);
+    assert!(!default_file.exists(), "relay default status must stay read-only");
+
+    let (code, init_txt, _) = run_text(
+        home.path(),
+        &config,
+        &["agy", "gemini-mcp", "relay", "default", "status"],
+    );
+    assert_eq!(code, 0, "{init_txt}");
+    assert!(init_txt.contains("항상 중계(기본값): 꺼짐"), "{init_txt}");
+    assert!(!default_file.exists(), "text default status must stay read-only");
+
+    let (code, rs_init_json) =
+        run_json(home.path(), &config, &["agy", "gemini-mcp", "relay", "status", "--json"]);
+    assert_eq!(code, 0, "{rs_init_json}");
+    assert_eq!(rs_init_json["default"]["enabled"], false);
+
+    let (code, rs_init_txt, _) =
+        run_text(home.path(), &config, &["agy", "gemini-mcp", "relay", "status"]);
+    assert_eq!(code, 0, "{rs_init_txt}");
+    assert!(rs_init_txt.contains("항상 중계(기본값): 꺼짐"), "{rs_init_txt}");
+    assert!(!default_file.exists(), "relay status must stay read-only");
+
+    // 2. `relay default on --json` without plugin installed: saves default & warns without auto-installing.
+    let (code, on_json) = run_json(
+        home.path(),
+        &config,
+        &[
+            "agy",
+            "gemini-mcp",
+            "relay",
+            "default",
+            "on",
+            "--account",
+            "Profile B",
+            "--model",
+            "m-chat",
+            "--effort",
+            "Deep-Think",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "{on_json}");
+    assert_eq!(on_json["ok"], true);
+    assert_eq!(on_json["scope"], "default");
+    assert_eq!(on_json["state"]["enabled"], true);
+    assert_eq!(on_json["state"]["account"], "Profile B");
+    assert_eq!(on_json["state"]["model"], "m-chat");
+    assert_eq!(on_json["state"]["effort"], "deep");
+    assert_eq!(on_json["relay"]["installed"], false);
+    assert_eq!(on_json["relay"]["enabled"], false);
+    assert_eq!(on_json["needs_relay_install"], true);
+    let notice = on_json["notice"].as_str().expect("missing install notice");
+    assert!(
+        notice.contains("중계 플러그인이 설치되지 않아 아직 동작하지 않습니다")
+            && notice.contains("relay install"),
+        "{notice}"
+    );
+    assert!(default_file.is_file(), "default state file must be written");
+    assert!(
+        !relay::plugin_dir(&xdg).exists(),
+        "relay default on must never auto-install or stage the plugin"
+    );
+
+    // 3. Text mode `relay default on`, `relay default status`, and `relay status` (JSON & text).
+    let (code, on_txt, _) = run_text(
+        home.path(),
+        &config,
+        &[
+            "agy",
+            "gemini-mcp",
+            "relay",
+            "default",
+            "on",
+            "--account",
+            "Profile B",
+            "--model",
+            "m-chat",
+            "--effort",
+            "Deep-Think",
+        ],
+    );
+    assert_eq!(code, 0, "{on_txt}");
+    assert!(on_txt.contains("항상 중계(기본값)를 켰습니다"), "{on_txt}");
+    assert!(
+        on_txt.contains("계정: Profile B")
+            && on_txt.contains("모델: m-chat")
+            && on_txt.contains("추론 강도: deep"),
+        "{on_txt}"
+    );
+    assert!(
+        on_txt.contains("중계 플러그인이 설치되지 않아 아직 동작하지 않습니다")
+            && on_txt.contains("relay install"),
+        "{on_txt}"
+    );
+
+    let (code, def_st_txt, _) = run_text(
+        home.path(),
+        &config,
+        &["agy", "gemini-mcp", "relay", "default", "status"],
+    );
+    assert_eq!(code, 0, "{def_st_txt}");
+    assert!(
+        def_st_txt.contains("항상 중계(기본값): 켜짐")
+            && def_st_txt.contains("계정: Profile B")
+            && def_st_txt.contains("모델: m-chat")
+            && def_st_txt.contains("추론 강도: deep"),
+        "{def_st_txt}"
+    );
+
+    let (code, rs_on_json) =
+        run_json(home.path(), &config, &["agy", "gemini-mcp", "relay", "status", "--json"]);
+    assert_eq!(code, 0, "{rs_on_json}");
+    assert_eq!(rs_on_json["default"]["enabled"], true);
+    assert_eq!(rs_on_json["default"]["account"], "Profile B");
+    assert_eq!(rs_on_json["default"]["model"], "m-chat");
+    assert_eq!(rs_on_json["default"]["effort"], "deep");
+
+    let (code, rs_on_txt, _) =
+        run_text(home.path(), &config, &["agy", "gemini-mcp", "relay", "status"]);
+    assert_eq!(code, 0, "{rs_on_txt}");
+    assert!(
+        rs_on_txt.contains("항상 중계(기본값): 켜짐")
+            && rs_on_txt.contains("계정: Profile B")
+            && rs_on_txt.contains("모델: m-chat")
+            && rs_on_txt.contains("추론 강도: deep"),
+        "{rs_on_txt}"
+    );
+
+    // 4. `relay-hook` priority & safety gates via real stdin/stdout pipe.
+    // Default ON + no per-conversation file -> injects `source=default` with saved options.
+    let injected = run_hook(
+        r#"{"conversationId":"conv-d1","rootConversationId":"conv-d1","invocationNum":0,"lastUserInput":"요약해 줘"}"#,
+    );
+    let msg = injected["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .expect("injectSteps systemMessage");
+    assert!(msg.contains("conversation_key=conv-d1"), "{msg}");
+    assert!(msg.contains("account=Profile B | model=m-chat | effort=deep"), "{msg}");
+    assert!(msg.contains("source=default"), "{msg}");
+    assert!(msg.contains(RELAY_AGENT_NAME), "{msg}");
+
+    // Default ON + invocationNum != 0 -> {}.
+    assert_eq!(
+        run_hook(r#"{"conversationId":"conv-d1","invocationNum":1,"lastUserInput":"요약해 줘"}"#),
+        json!({})
+    );
+
+    // Default ON + subagent (`parentConversationId` present) -> {}.
+    assert_eq!(
+        run_hook(
+            r#"{"conversationId":"conv-d1","parentConversationId":"conv-parent","invocationNum":0,"lastUserInput":"요약해 줘"}"#
+        ),
+        json!({})
+    );
+
+    // Default ON + `/gemini-web-off` -> injects context (`enabled=true`, `source=default`) without forced relay instruction.
+    let off_ctx = run_hook(
+        r#"{"conversationId":"conv-d1","invocationNum":0,"lastUserInput":"/gemini-web-off"}"#,
+    );
+    let off_msg = off_ctx["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .expect("slash context");
+    assert!(
+        off_msg.contains(
+            "[TeamProxy Gemini 중계 문맥 | conversation_key=conv-d1 | enabled=true | account=Profile B | model=m-chat | effort=deep | source=default]"
+        ),
+        "{off_msg}"
+    );
+    assert!(
+        !off_msg.contains("이 대화는 Gemini 웹 중계 모드가 켜져 있습니다"),
+        "slash command must not inject forced relay instruction: {off_msg}"
+    );
+
+    // Per-conversation `relay off conv-d1` overrides default ON for conv-d1, while conv-d2 still inherits default.
+    let (code, conv_off) = run_json(
+        home.path(),
+        &config,
+        &["agy", "gemini-mcp", "relay", "off", "conv-d1", "--json"],
+    );
+    assert_eq!(code, 0, "{conv_off}");
+    assert_eq!(conv_off["state"]["enabled"], false);
+    assert_eq!(
+        run_hook(r#"{"conversationId":"conv-d1","invocationNum":0,"lastUserInput":"일반 질문"}"#),
+        json!({})
+    );
+
+    let d2_injected = run_hook(
+        r#"{"conversationId":"conv-d2","invocationNum":0,"lastUserInput":"새 대화 질문"}"#,
+    );
+    let d2_msg = d2_injected["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .expect("conv-d2 default injection");
+    assert!(d2_msg.contains("conversation_key=conv-d2"), "{d2_msg}");
+    assert!(d2_msg.contains("account=Profile B | model=m-chat | effort=deep"), "{d2_msg}");
+    assert!(d2_msg.contains("source=default"), "{d2_msg}");
+
+    // 5. `relay default off --json` disables default while preserving account/model/effort; conv-d2 stops relaying.
+    let (code, off_def) = run_json(
+        home.path(),
+        &config,
+        &["agy", "gemini-mcp", "relay", "default", "off", "--json"],
+    );
+    assert_eq!(code, 0, "{off_def}");
+    assert_eq!(off_def["ok"], true);
+    assert_eq!(off_def["scope"], "default");
+    assert_eq!(off_def["state"]["enabled"], false);
+    assert_eq!(off_def["state"]["account"], "Profile B");
+    assert_eq!(off_def["state"]["model"], "m-chat");
+    assert_eq!(off_def["state"]["effort"], "deep");
+    assert_eq!(
+        run_hook(r#"{"conversationId":"conv-d2","invocationNum":0,"lastUserInput":"꺼진 뒤 질문"}"#),
+        json!({})
+    );
+
+    let (code, off_def_txt, _) = run_text(
+        home.path(),
+        &config,
+        &["agy", "gemini-mcp", "relay", "default", "off"],
+    );
+    assert_eq!(code, 0, "{off_def_txt}");
+    assert!(
+        off_def_txt.contains("항상 중계(기본값)를 껐습니다 — 이제 /gemini-web으로 켠 대화만 중계됩니다"),
+        "{off_def_txt}"
+    );
+
+    let (code, rs_off_txt, _) =
+        run_text(home.path(), &config, &["agy", "gemini-mcp", "relay", "status"]);
+    assert_eq!(code, 0, "{rs_off_txt}");
+    assert!(
+        rs_off_txt.contains("항상 중계(기본값): 꺼짐")
+            && rs_off_txt.contains("계정: Profile B")
+            && rs_off_txt.contains("모델: m-chat"),
+        "{rs_off_txt}"
+    );
+
+    // 6. Invalid effort, unknown default action, missing action, and extra positionals fail with usage.
+    for args in [
+        &["agy", "gemini-mcp", "relay", "default", "on", "--effort", "ultra", "--json"][..],
+        &["agy", "gemini-mcp", "relay", "default", "nope", "--json"][..],
+        &["agy", "gemini-mcp", "relay", "default", "--json"][..],
+        &["agy", "gemini-mcp", "relay", "default", "on", "extra", "--json"][..],
+        &["agy", "gemini-mcp", "relay", "default", "off", "extra", "--json"][..],
+        &["agy", "gemini-mcp", "relay", "default", "status", "extra", "--json"][..],
+    ] {
+        let (code, err) = run_json(home.path(), &config, args);
+        assert_eq!(code, 1, "{args:?}: {err}");
+        assert_eq!(err["ok"], false, "{args:?}: {err}");
+        assert_eq!(err["error"], "usage", "{args:?}: {err}");
+    }
 }
 
 #[tokio::test]
