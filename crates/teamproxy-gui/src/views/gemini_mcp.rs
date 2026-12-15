@@ -13,6 +13,7 @@ use crate::state::{
     Message,
 };
 use crate::theme::{self, AppThemeMode};
+use crate::views::busy;
 use iced::widget::text::Wrapping;
 use iced::widget::{button, column, container, row, text};
 use iced::{Alignment, Color, Element, Length};
@@ -30,6 +31,7 @@ const RELAY_HINT: &str =
     "Antigravity 대화에서 /gemini-web 으로 켜고 /gemini-web-off 로 끌 수 있습니다. 추론 강도는 /gemini-web-effort <값> 으로 바꿉니다.";
 const RELAY_DEFAULT_ON_HINT: &str = "항상 중계가 켜져 있어 모든 새 Antigravity 대화(자동 실행 포함)가 Gemini 웹으로 중계되며 동시 실행은 한 번에 하나씩 처리됩니다. 특정 대화만 끄려면 /gemini-web-off를 입력하고, 자동 실행(레인·스크립트)에서 끄려면 TEAMPROXY_GEMINI_RELAY=off로 실행하세요.";
 const RELAY_DEFAULT_NEEDS_INSTALL_HINT: &str = "항상 중계가 켜져 있지만 중계 플러그인이 설치되지 않아 아직 동작하지 않습니다 — 「중계 설치」를 누르세요.";
+const ACCOUNTS_SAVING: &str = "계정 설정 저장 중…";
 
 /// How a status line is colored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +40,9 @@ pub(crate) enum Tone {
     Good,
     Attention,
     Bad,
+    /// A job started by a button is still running: drawn with the rotating ring
+    /// ([`busy::inline`]) and the line says which job.
+    Busy,
 }
 
 /// One registered EGO account row inside the card (public fields only — never raw emails,
@@ -71,6 +76,8 @@ pub(crate) struct CardModel {
     pub accounts: Vec<AccountRowModel>,
     /// Muted empty-state note when no accounts are registered.
     pub accounts_empty_note: Option<&'static str>,
+    /// Busy line right above the account list while an enable/priority edit is saved.
+    pub accounts_busy: Option<&'static str>,
     /// Antigravity relay mode status line.
     pub relay: (String, Tone),
     /// Extra line under the relay line when installed and enabled or always-relay is on.
@@ -82,6 +89,8 @@ pub(crate) struct CardModel {
     pub relay_default_on: bool,
     pub relay_default_label: &'static str,
     pub relay_default_enabled: bool,
+    /// The always-relay write is in flight: the button carries the rotating ring.
+    pub relay_default_busy: bool,
     pub check_enabled: bool,
     pub scan_enabled: bool,
     /// "등록 새로고침" (read the registration/accounts/relay again; read only).
@@ -95,9 +104,12 @@ pub(crate) struct CardModel {
 
 fn registration_line(ui: &GeminiMcpUi) -> (String, Tone) {
     let (body, tone) = match (ui.action, &ui.registration) {
-        (Some(GeminiRegAction::Register), _) => ("등록하는 중…".to_string(), Tone::Neutral),
-        (Some(GeminiRegAction::Unregister), _) => ("해제하는 중…".to_string(), Tone::Neutral),
-        (None, None) if ui.reading => ("확인 중…".to_string(), Tone::Neutral),
+        (Some(GeminiRegAction::Register), _) => ("등록하는 중…".to_string(), Tone::Busy),
+        (Some(GeminiRegAction::Unregister), _) => ("해제하는 중…".to_string(), Tone::Busy),
+        // Reads also run on every pool select / return to the dashboard (a quick local read):
+        // a known state stays on screen instead of flashing 「확인 중」 each time; only the
+        // first, still unknown read spins.
+        (None, None) if ui.reading => ("확인 중…".to_string(), Tone::Busy),
         (None, None) => ("아직 확인하지 않음".to_string(), Tone::Neutral),
         (None, Some(Err(e))) => (format!("읽지 못함 — {e}"), Tone::Bad),
         (None, Some(Ok(None))) => (
@@ -120,7 +132,7 @@ fn registration_line(ui: &GeminiMcpUi) -> (String, Tone) {
 
 fn login_line(ui: &GeminiMcpUi) -> (String, Tone) {
     let (body, tone) = match &ui.ego {
-        EgoCheckState::Checking => ("확인 중… (EGO 창이 열릴 수 있습니다)".to_string(), Tone::Neutral),
+        EgoCheckState::Checking => ("확인 중… (EGO 창이 열릴 수 있습니다)".to_string(), Tone::Busy),
         EgoCheckState::NotChecked if ui.ego_installed == Some(false) => (
             "EGO 브라우저가 설치되어 있지 않습니다".to_string(),
             Tone::Attention,
@@ -145,7 +157,7 @@ fn scan_line(ui: &GeminiMcpUi) -> Option<(String, Tone)> {
         GeminiAccountsScanState::Idle => None,
         GeminiAccountsScanState::Scanning => Some((
             "EGO 프로필 찾는 중… (EGO 창이 열릴 수 있습니다)".to_string(),
-            Tone::Neutral,
+            Tone::Busy,
         )),
         GeminiAccountsScanState::Done {
             ready,
@@ -227,9 +239,9 @@ fn account_row_model(acc: &AccountPublicView, total: usize, can_edit: bool) -> A
 
 fn relay_line(ui: &GeminiMcpUi) -> (String, Tone) {
     let (body, tone) = match (ui.relay_action, &ui.relay) {
-        (Some(GeminiRelayAction::Install), _) => ("설치하는 중…", Tone::Neutral),
-        (Some(GeminiRelayAction::Uninstall), _) => ("해제하는 중…", Tone::Neutral),
-        (None, None) if ui.reading => ("확인 중…", Tone::Neutral),
+        (Some(GeminiRelayAction::Install), _) => ("설치하는 중…", Tone::Busy),
+        (Some(GeminiRelayAction::Uninstall), _) => ("해제하는 중…", Tone::Busy),
+        (None, None) if ui.reading => ("확인 중…", Tone::Busy),
         (None, None) => ("아직 확인하지 않음", Tone::Neutral),
         (None, Some(r)) if !r.agy_available => ("agy CLI를 찾지 못했습니다", Tone::Attention),
         (None, Some(r)) if r.installed && r.enabled => ("설치됨(켜짐)", Tone::Good),
@@ -338,6 +350,7 @@ pub(crate) fn card_model(ui: &GeminiMcpUi) -> CardModel {
         accounts_error,
         accounts,
         accounts_empty_note,
+        accounts_busy: ui.account_busy.then_some(ACCOUNTS_SAVING),
         relay: relay_line(ui),
         relay_hint: if relay_idle {
             match (relay_active, relay_default_on) {
@@ -355,6 +368,7 @@ pub(crate) fn card_model(ui: &GeminiMcpUi) -> CardModel {
         relay_default_on,
         relay_default_label,
         relay_default_enabled,
+        relay_default_busy: ui.relay_default_busy,
         check_enabled: !ego_busy,
         scan_enabled: !ego_busy && !ui.account_busy && idle && relay_idle,
         recheck_enabled: idle && !ui.reading,
@@ -374,6 +388,24 @@ fn tone_color(mode: AppThemeMode, tone: Tone) -> Color {
         Tone::Good => p.success,
         Tone::Attention => p.warning,
         Tone::Bad => p.danger,
+        Tone::Busy => p.accent,
+    }
+}
+
+/// One status line: a busy line gets the rotating ring next to its label, any other line is
+/// plain colored text.
+fn status_line<'a, R>(mode: AppThemeMode, line: String, tone: Tone, size: u32) -> Element<'a, Message, iced::Theme, R>
+where
+    R: iced::advanced::text::Renderer + 'a,
+{
+    if tone == Tone::Busy {
+        busy::inline(mode, line, size)
+    } else {
+        text(line)
+            .size(size)
+            .color(tone_color(mode, tone))
+            .wrapping(Wrapping::WordOrGlyph)
+            .into()
     }
 }
 
@@ -384,12 +416,7 @@ where
 {
     let p = theme::palette(mode);
     let m = card_model(ui);
-    let status = |(line, tone): (String, Tone)| {
-        text(line)
-            .size(13)
-            .color(tone_color(mode, tone))
-            .wrapping(Wrapping::WordOrGlyph)
-    };
+    let status = |(line, tone): (String, Tone)| status_line::<R>(mode, line, tone, 13);
 
     let mut buttons = row![
         button(text("EGO에서 계정 찾기").size(12))
@@ -453,14 +480,12 @@ where
     body = body.push(buttons.wrap().vertical_spacing(6));
 
     if let Some((scan_text, scan_tone)) = m.scan {
-        body = body.push(
-            text(scan_text)
-                .size(12)
-                .color(tone_color(mode, scan_tone))
-                .wrapping(Wrapping::WordOrGlyph),
-        );
+        body = body.push(status_line(mode, scan_text, scan_tone, 12));
     }
 
+    if let Some(saving) = m.accounts_busy {
+        body = body.push(busy::inline(mode, saving, 12));
+    }
     if let Some(err) = m.accounts_error {
         body = body.push(
             text(err)
@@ -526,8 +551,20 @@ where
         body = body.push(accounts_col);
     }
 
+    // While saving, the ring sits inside the button, right before "항상 중계 저장 중…".
+    let relay_default_content: Element<'a, Message, iced::Theme, R> = if m.relay_default_busy {
+        row![
+            busy::spinner(12.0, p.accent),
+            text(m.relay_default_label).size(12)
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .into()
+    } else {
+        text(m.relay_default_label).size(12).into()
+    };
     let relay_default_btn = if m.relay_default_on {
-        button(text(m.relay_default_label).size(12))
+        button(relay_default_content)
             .padding([4, 10])
             .style(theme::btn_success(mode))
             .on_press_maybe(
@@ -535,7 +572,7 @@ where
                     .then_some(Message::GeminiRelayDefaultToggle(false)),
             )
     } else {
-        button(text(m.relay_default_label).size(12))
+        button(relay_default_content)
             .padding([4, 10])
             .style(theme::btn_secondary(mode))
             .on_press_maybe(
@@ -1025,7 +1062,7 @@ mod tests {
         reading.begin_read().unwrap();
         assert_eq!(
             card_model(&reading).relay,
-            ("중계 모드(Antigravity): 확인 중…".to_string(), Tone::Neutral)
+            ("중계 모드(Antigravity): 확인 중…".to_string(), Tone::Busy)
         );
 
         let with_relay = |relay: RelayStatus| {
@@ -1101,7 +1138,7 @@ mod tests {
         let uninstalling = card_model(&active_ui);
         assert_eq!(
             uninstalling.relay,
-            ("중계 모드(Antigravity): 해제하는 중…".to_string(), Tone::Neutral)
+            ("중계 모드(Antigravity): 해제하는 중…".to_string(), Tone::Busy)
         );
         assert!(!uninstalling.relay_install_enabled && !uninstalling.relay_uninstall_enabled);
         assert_eq!(uninstalling.relay_model_commands, None);
@@ -1111,7 +1148,7 @@ mod tests {
         let installing = card_model(&installing_ui);
         assert_eq!(
             installing.relay,
-            ("중계 모드(Antigravity): 설치하는 중…".to_string(), Tone::Neutral)
+            ("중계 모드(Antigravity): 설치하는 중…".to_string(), Tone::Busy)
         );
         assert!(
             !installing.relay_install_enabled
@@ -1253,6 +1290,7 @@ mod tests {
             RELAY_HINT.to_string(),
             RELAY_DEFAULT_ON_HINT.to_string(),
             RELAY_DEFAULT_NEEDS_INSTALL_HINT.to_string(),
+            ACCOUNTS_SAVING.to_string(),
             "EGO에서 계정 찾기".to_string(),
             "EGO 연결 확인".to_string(),
             "등록".to_string(),
@@ -1412,6 +1450,238 @@ mod tests {
         out
     }
 
+    /// Names of the lines/buttons that carry the rotating ring.
+    fn busy_parts(m: &CardModel) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if m.registration.1 == Tone::Busy {
+            out.push("registration");
+        }
+        if m.login.1 == Tone::Busy {
+            out.push("login");
+        }
+        if m.scan.as_ref().is_some_and(|(_, t)| *t == Tone::Busy) {
+            out.push("scan");
+        }
+        if m.accounts_busy.is_some() {
+            out.push("accounts");
+        }
+        if m.relay.1 == Tone::Busy {
+            out.push("relay");
+        }
+        if m.relay_default_busy {
+            out.push("relay_default");
+        }
+        out
+    }
+
+    fn loaded(reg: GeminiMcpRegistration, relay: RelayStatus) -> GeminiMcpUi {
+        let mut ui = GeminiMcpUi::default();
+        let seq = ui.begin_read().unwrap();
+        ui.apply_status(
+            seq,
+            GeminiMcpStatusVm {
+                registration: reg,
+                ego_installed: true,
+                accounts: Ok(sample_three_accounts()),
+                relay,
+                relay_default: RelaySessionState::default(),
+            },
+        );
+        assert!(busy_parts(&card_model(&ui)).is_empty(), "a finished read leaves no ring");
+        ui
+    }
+
+    #[test]
+    fn registration_write_and_read_show_the_ring_until_they_end() {
+        // 등록: busy line while running; success and failure both clear it.
+        for result in [registered(true, false), Err("쓰기 실패".to_string())] {
+            let mut ui = loaded(Ok(Some(Registration::Missing)), sample_relay(true, false, false));
+            let seq = ui.begin_action(GeminiRegAction::Register).unwrap();
+            let m = card_model(&ui);
+            assert_eq!(m.registration, ("등록 상태: 등록하는 중…".to_string(), Tone::Busy));
+            assert_eq!(busy_parts(&m), vec!["registration"]);
+            assert!(ui.apply_action(seq, &result).is_some());
+            let done = card_model(&ui);
+            assert_ne!(done.registration.1, Tone::Busy);
+            assert!(busy_parts(&done).is_empty());
+        }
+
+        // 해제.
+        let mut ui = loaded(registered(true, false), sample_relay(true, false, false));
+        let seq = ui.begin_action(GeminiRegAction::Unregister).unwrap();
+        assert_eq!(
+            card_model(&ui).registration,
+            ("등록 상태: 해제하는 중…".to_string(), Tone::Busy)
+        );
+        ui.apply_action(seq, &Ok(Some(Registration::Missing)));
+        assert_eq!(
+            card_model(&ui).registration,
+            ("등록 상태: 등록 안 됨".to_string(), Tone::Neutral)
+        );
+
+        // A re-read of a known state (pool select, back to the dashboard, 「등록 새로고침」) keeps
+        // the known lines on screen: no 「확인 중」 flash, no ring.
+        let mut ui = loaded(registered(true, false), sample_relay(true, true, true));
+        let seq = ui.begin_read().unwrap();
+        let m = card_model(&ui);
+        assert_eq!(m.registration, ("등록 상태: 등록됨".to_string(), Tone::Good));
+        assert!(busy_parts(&m).is_empty());
+        ui.apply_status(
+            seq,
+            GeminiMcpStatusVm {
+                registration: registered(true, false),
+                ego_installed: true,
+                accounts: Ok(sample_three_accounts()),
+                relay: sample_relay(true, true, true),
+                relay_default: RelaySessionState::default(),
+            },
+        );
+        let m = card_model(&ui);
+        assert_eq!(m.registration, ("등록 상태: 등록됨".to_string(), Tone::Good));
+        assert!(busy_parts(&m).is_empty());
+
+        // First read: both unknown lines say 확인 중 with the ring.
+        let mut ui = GeminiMcpUi::default();
+        ui.begin_read().unwrap();
+        assert_eq!(busy_parts(&card_model(&ui)), vec!["registration", "relay"]);
+
+        // A stale read is dropped: the write that superseded it keeps its ring until it ends.
+        let mut ui = loaded(Ok(Some(Registration::Missing)), sample_relay(true, false, false));
+        let stale = ui.begin_read().unwrap();
+        let seq = ui.begin_action(GeminiRegAction::Register).unwrap();
+        ui.apply_status(
+            stale,
+            GeminiMcpStatusVm {
+                registration: Ok(Some(Registration::Missing)),
+                ego_installed: true,
+                accounts: Ok(Vec::new()),
+                relay: sample_relay(true, false, false),
+                relay_default: RelaySessionState::default(),
+            },
+        );
+        assert_eq!(busy_parts(&card_model(&ui)), vec!["registration"]);
+        assert_eq!(ui.apply_action(stale, &registered(true, false)), None, "old write id ignored");
+        assert_eq!(busy_parts(&card_model(&ui)), vec!["registration"]);
+        ui.apply_action(seq, &registered(true, false));
+        assert!(busy_parts(&card_model(&ui)).is_empty());
+
+        // A read superseded by a scan stops showing 확인 중 (the scan line has the ring).
+        let mut ui = loaded(registered(true, false), sample_relay(true, true, true));
+        ui.begin_read().unwrap();
+        assert!(ui.begin_scan());
+        let m = card_model(&ui);
+        assert_eq!(m.registration, ("등록 상태: 등록됨".to_string(), Tone::Good));
+        assert_eq!(busy_parts(&m), vec!["scan"]);
+    }
+
+    #[test]
+    fn ego_check_and_scan_show_the_ring_until_any_outcome() {
+        for outcome in [
+            EgoCheckOutcome::Ready { models: 2 },
+            EgoCheckOutcome::NeedsUser("로그인".to_string()),
+            EgoCheckOutcome::Unavailable("없음".to_string()),
+            EgoCheckOutcome::Failed("시간 초과".to_string()),
+        ] {
+            let mut ui = loaded(registered(true, false), sample_relay(true, false, false));
+            assert!(ui.begin_check());
+            let m = card_model(&ui);
+            assert_eq!(
+                m.login,
+                ("로그인(EGO): 확인 중… (EGO 창이 열릴 수 있습니다)".to_string(), Tone::Busy)
+            );
+            assert_eq!(busy_parts(&m), vec!["login"]);
+            ui.apply_check(outcome);
+            assert!(busy_parts(&card_model(&ui)).is_empty());
+        }
+
+        for outcome in [
+            GeminiAccountsScanOutcome::Done {
+                accounts: sample_three_accounts(),
+                ready: 3,
+                needs_login: 0,
+                failed: 0,
+                registration: None,
+                relay: None,
+                setup: None,
+            },
+            GeminiAccountsScanOutcome::Unavailable("없음".to_string()),
+            GeminiAccountsScanOutcome::Failed("실패".to_string()),
+        ] {
+            let mut ui = loaded(registered(true, false), sample_relay(true, false, false));
+            assert!(ui.begin_scan());
+            let m = card_model(&ui);
+            assert_eq!(
+                m.scan,
+                Some((
+                    "EGO 프로필 찾는 중… (EGO 창이 열릴 수 있습니다)".to_string(),
+                    Tone::Busy
+                ))
+            );
+            assert_eq!(busy_parts(&m), vec!["scan"]);
+            ui.apply_scan(outcome);
+            let done = card_model(&ui);
+            assert!(done.scan.as_ref().is_some_and(|(_, t)| *t != Tone::Busy));
+            assert!(busy_parts(&done).is_empty());
+        }
+    }
+
+    #[test]
+    fn account_edit_shows_a_saving_line_above_the_list_until_it_ends() {
+        for result in [Ok(sample_three_accounts()), Err("저장 실패".to_string())] {
+            let mut ui = loaded(registered(true, false), sample_relay(true, false, false));
+            assert_eq!(card_model(&ui).accounts_busy, None);
+            assert!(ui.begin_account_edit());
+            let m = card_model(&ui);
+            assert_eq!(m.accounts_busy, Some(ACCOUNTS_SAVING));
+            assert_eq!(m.accounts.len(), 3, "the list stays under the saving line");
+            assert_eq!(busy_parts(&m), vec!["accounts"]);
+            ui.apply_account_edit(&result);
+            let done = card_model(&ui);
+            assert_eq!(done.accounts_busy, None);
+            assert!(busy_parts(&done).is_empty());
+        }
+    }
+
+    #[test]
+    fn relay_install_and_always_relay_show_the_ring_until_they_end() {
+        for (action, result) in [
+            (GeminiRelayAction::Install, Ok(sample_relay(true, true, true))),
+            (GeminiRelayAction::Install, Err("설치 실패".to_string())),
+            (GeminiRelayAction::Uninstall, Ok(sample_relay(true, false, false))),
+            (GeminiRelayAction::Uninstall, Err("해제 실패".to_string())),
+        ] {
+            let mut ui = loaded(registered(true, false), sample_relay(true, true, false));
+            assert!(ui.begin_relay_action(action));
+            let m = card_model(&ui);
+            assert_eq!(m.relay.1, Tone::Busy);
+            assert_eq!(busy_parts(&m), vec!["relay"]);
+            assert_eq!(ui.apply_relay_action(&result), Some(action));
+            assert!(busy_parts(&card_model(&ui)).is_empty(), "{action:?} {result:?}");
+            // A second (late) result for the same job changes nothing.
+            assert_eq!(ui.apply_relay_action(&result), None);
+            assert!(busy_parts(&card_model(&ui)).is_empty());
+        }
+
+        for result in [
+            Ok(RelaySessionState {
+                enabled: true,
+                ..Default::default()
+            }),
+            Err("저장 실패".to_string()),
+        ] {
+            let mut ui = loaded(registered(true, false), sample_relay(true, true, true));
+            assert!(ui.begin_relay_default_edit());
+            let m = card_model(&ui);
+            assert!(m.relay_default_busy && !m.relay_default_enabled);
+            assert_eq!(m.relay_default_label, "항상 중계 저장 중…");
+            assert_eq!(busy_parts(&m), vec!["relay_default"]);
+            ui.apply_relay_default_edit(&result);
+            let done = card_model(&ui);
+            assert!(!done.relay_default_busy && done.relay_default_enabled);
+            assert!(busy_parts(&done).is_empty());
+        }
+    }
+
     #[test]
     fn card_texts_never_name_the_internal_project() {
         // Spelled backwards so the source itself never contains the names.
@@ -1427,7 +1697,8 @@ mod tests {
     #[test]
     fn status_tones_differ_between_themes_and_from_each_other() {
         for mode in [AppThemeMode::Dark, AppThemeMode::Light] {
-            let colors = [Tone::Neutral, Tone::Good, Tone::Attention, Tone::Bad].map(|t| tone_color(mode, t));
+            let colors = [Tone::Neutral, Tone::Good, Tone::Attention, Tone::Bad, Tone::Busy]
+                .map(|t| tone_color(mode, t));
             for (i, a) in colors.iter().enumerate() {
                 for b in &colors[i + 1..] {
                     assert_ne!(a, b, "{mode:?}");
@@ -1462,6 +1733,73 @@ mod tests {
             let mut out = Vec::new();
             bounds_all(Layout::new(&node), &mut out);
             out
+        }
+
+        /// Rings in the laid-out card: the only square widgets of a ring's size (12 or 13 px).
+        fn rings(all: &[Rectangle]) -> usize {
+            all.iter()
+                .filter(|b| b.width == b.height && (b.width == 12.0 || b.width == 13.0))
+                .count()
+        }
+
+        #[test]
+        fn every_busy_state_lays_out_with_its_ring_and_the_ring_goes_away() {
+            let base = || {
+                let mut ui = GeminiMcpUi::default();
+                let seq = ui.begin_read().unwrap();
+                ui.apply_status(
+                    seq,
+                    GeminiMcpStatusVm {
+                        registration: registered(true, false),
+                        ego_installed: true,
+                        accounts: Ok(sample_three_accounts()),
+                        relay: sample_relay(true, true, true),
+                        relay_default: RelaySessionState::default(),
+                    },
+                );
+                ui
+            };
+            let idle = base();
+            type Start = fn(&mut GeminiMcpUi);
+            let starts: [(&str, Start); 8] = [
+                ("register", |ui| assert!(ui.begin_action(GeminiRegAction::Register).is_some())),
+                ("unregister", |ui| assert!(ui.begin_action(GeminiRegAction::Unregister).is_some())),
+                ("ego check", |ui| assert!(ui.begin_check())),
+                ("scan", |ui| assert!(ui.begin_scan())),
+                ("account edit", |ui| assert!(ui.begin_account_edit())),
+                ("relay install", |ui| assert!(ui.begin_relay_action(GeminiRelayAction::Install))),
+                ("relay uninstall", |ui| assert!(ui.begin_relay_action(GeminiRelayAction::Uninstall))),
+                ("always-relay", |ui| assert!(ui.begin_relay_default_edit())),
+            ];
+            for mode in [AppThemeMode::Dark, AppThemeMode::Light] {
+                for width in [560.0, 300.0] {
+                    assert_eq!(rings(&lay_out(mode, &idle, width)), 0, "idle card has no ring");
+                    for (name, start) in starts {
+                        let mut ui = base();
+                        start(&mut ui);
+                        assert_eq!(busy_parts(&card_model(&ui)).len(), 1, "{name}");
+                        let all = lay_out(mode, &ui, width);
+                        assert_eq!(rings(&all), 1, "{name}: one ring next to its line");
+                        for b in &all {
+                            assert!(b.x + b.width <= width + 0.5, "{name} {width}: {b:?} overflows");
+                        }
+                    }
+                }
+            }
+            // A re-read of a known state (every pool select) adds no ring; the first, still
+            // unknown read spins on its two 「확인 중」 lines.
+            let mut ui = base();
+            assert!(ui.begin_read().is_some());
+            assert_eq!(rings(&lay_out(AppThemeMode::Dark, &ui, 560.0)), 0);
+            let mut ui = GeminiMcpUi::default();
+            assert!(ui.begin_read().is_some());
+            assert_eq!(rings(&lay_out(AppThemeMode::Dark, &ui, 560.0)), 2);
+            // After the job ends the ring is gone from the laid-out card.
+            let mut ui = base();
+            assert!(ui.begin_account_edit());
+            assert_eq!(rings(&lay_out(AppThemeMode::Dark, &ui, 560.0)), 1);
+            ui.apply_account_edit(&Err("실패".to_string()));
+            assert_eq!(rings(&lay_out(AppThemeMode::Dark, &ui, 560.0)), 0);
         }
 
         #[test]

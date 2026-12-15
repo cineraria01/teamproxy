@@ -1,5 +1,6 @@
 //! Root view composition for TeamProxy GUI.
 
+pub mod busy;
 pub mod byok;
 pub mod dashboard;
 pub mod gemini_mcp;
@@ -50,6 +51,23 @@ where
     column![].into()
 }
 
+/// The running user action (`busy_action`: server start/stop, account switch, BYOK, remote,
+/// CLI install, …) as a spinning strip pinned above the main scroll area, so it stays in view
+/// on every tab, however far the page is scrolled, and after a confirm dialog closes. Every
+/// button it blocks is disabled while it shows; it disappears when the action finishes.
+fn busy_strip_slot<'a, R>(state: &'a AppState) -> Element<'a, Message, iced::Theme, R>
+where
+    R: iced::advanced::text::Renderer + 'a,
+{
+    match state.busy_action.as_deref() {
+        Some(label) => container(busy::strip(state.theme_mode, label, 13))
+            .padding(iced::Padding { top: 12.0, right: 24.0, bottom: 0.0, left: 24.0 })
+            .width(Length::Fill)
+            .into(),
+        None => empty_slot(),
+    }
+}
+
 fn compose_root<'a, R>(
     state: &'a AppState,
     sidebar_view: Element<'a, Message, iced::Theme, R>,
@@ -75,10 +93,11 @@ where
         .width(Length::Fill)
         .height(Length::Fill);
     // "새 버전이 준비되었습니다" banner pinned at the top of the main area (does not scroll).
-    // Always keep `[banner_slot, main_scroll]` in fixed slots so showing/hiding the banner never
-    // shifts `main_scroll` between index 0 and index 1 in iced's positional `Tree::diff`.
+    // Always keep `[banner_slot, busy_slot, main_scroll]` in fixed slots so showing/hiding the
+    // banner or the busy strip never shifts `main_scroll` in iced's positional `Tree::diff`.
     let banner_slot = update_banner.unwrap_or_else(empty_slot);
-    let main_column = column![banner_slot, main_scroll]
+    let busy_slot = busy_strip_slot(state);
+    let main_column = column![banner_slot, busy_slot, main_scroll]
         .width(Length::Fill)
         .height(Length::Fill);
     let main_pane = container(main_column)
@@ -758,5 +777,134 @@ mod tests {
             is_focused(&mut ui, &st),
             "modal input lost focus when pre-existing toast disappeared"
         );
+    }
+
+    /// Every text widget the root lays out, with its bounds.
+    #[derive(Default)]
+    struct TextProbe {
+        found: Vec<(String, Rectangle)>,
+    }
+
+    impl Operation for TextProbe {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            operate(self);
+        }
+
+        fn text(&mut self, _id: Option<&Id>, bounds: Rectangle, text: &str) {
+            self.found.push((text.to_string(), bounds));
+        }
+    }
+
+    fn texts(ui: &mut RootUi, st: &AppState) -> Vec<(String, Rectangle)> {
+        let mut probe = TextProbe::default();
+        ui.operate(agy_root(st, None), &mut probe);
+        probe.found
+    }
+
+    /// What one `RedrawRequested` frame asks of the window for the whole root.
+    fn frame_request(ui: &mut RootUi, st: &AppState, now: std::time::Instant) -> iced::window::RedrawRequest {
+        let mut root = agy_root(st, None);
+        let (tree, node) = ui.prepare(&mut root);
+        let mut messages = Vec::new();
+        let mut shell = Shell::new(&mut messages);
+        root.as_widget_mut().update(
+            tree,
+            &Event::Window(iced::window::Event::RedrawRequested(now)),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &(),
+            &mut clipboard::Null,
+            &mut shell,
+            &Rectangle::with_size(WINDOW),
+        );
+        shell.redraw_request()
+    }
+
+    /// Pressing a button that waits (here 「서버 시작」 through the real `update`) shows a spinning
+    /// strip naming the job right away, pinned above the main scroll area (so it is in view however
+    /// far the page is scrolled) and mirrored in the sidebar; it keeps itself animating, and goes
+    /// away on success and on failure alike.
+    #[test]
+    fn busy_strip_shows_the_running_action_above_the_page_and_clears_when_it_ends() {
+        let mut st = agy_state();
+        st.detail.running = false;
+        let mut ui = RootUi::default();
+        let label = "서버 시작 중...";
+        assert!(texts(&mut ui, &st).iter().all(|(t, _)| t != label));
+
+        for outcome in [Ok("서버를 시작했습니다".to_string()), Err("시작 실패".to_string())] {
+            let _ = st.update(Message::StartServer);
+            let shown: Vec<Rectangle> = texts(&mut ui, &st)
+                .into_iter()
+                .filter(|(t, _)| t == label)
+                .map(|(_, b)| b)
+                .collect();
+            assert_eq!(shown.len(), 2, "strip on the page + sidebar badge, got {shown:?}");
+            let main = find_main_scroll(&ui.probe_scrollables(agy_root(&st, None))).bounds;
+            let strip = shown
+                .iter()
+                .find(|b| b.x >= main.x)
+                .expect("a strip over the main area");
+            assert!(
+                strip.y < main.y,
+                "strip must sit above (outside) the main scroll area: strip {strip:?}, main {main:?}"
+            );
+            let t0 = std::time::Instant::now();
+            match frame_request(&mut ui, &st, t0) {
+                iced::window::RedrawRequest::At(at) => assert!(at <= t0 + busy::STEP),
+                other => panic!("the spinner must keep asking for frames, got {other:?}"),
+            }
+
+            let _ = st.update(Message::ActionFinished(outcome));
+            assert!(st.busy_action.is_none());
+            assert!(
+                texts(&mut ui, &st).iter().all(|(t, _)| t != label),
+                "strip must disappear once the action ends"
+            );
+        }
+    }
+
+    /// The sidebar's update line spins only while a check the user started runs; the scheduled
+    /// background check changes the line without animating anything, and an idle window asks
+    /// for no frames at all.
+    #[test]
+    fn update_line_spins_only_for_a_user_started_check() {
+        let mut st = agy_state();
+        let mut ui = RootUi::default();
+        let t0 = std::time::Instant::now();
+        assert_eq!(frame_request(&mut ui, &st, t0), iced::window::RedrawRequest::Wait);
+
+        st.self_update.stage = UpdateStage::Checking;
+        st.self_update.check_is_auto = true;
+        assert_eq!(frame_request(&mut ui, &st, t0), iced::window::RedrawRequest::Wait);
+
+        st.self_update.check_is_auto = false;
+        assert!(matches!(
+            frame_request(&mut ui, &st, t0),
+            iced::window::RedrawRequest::At(at) if at <= t0 + busy::STEP
+        ));
+        assert!(texts(&mut ui, &st).iter().any(|(t, _)| t == "확인 중..."));
+
+        st.self_update.stage = UpdateStage::UpToDate { latest: "2.0.35".to_string() };
+        assert_eq!(frame_request(&mut ui, &st, t0), iced::window::RedrawRequest::Wait);
+    }
+
+    /// A confirmed action keeps showing after its confirm dialog closes.
+    #[test]
+    fn busy_strip_stays_after_the_confirm_dialog_closes() {
+        let mut st = agy_state();
+        let mut ui = RootUi::default();
+        let _ = st.update(Message::RequestRemoveAccount(2, "계정 2".to_string()));
+        assert!(st.confirm_modal.is_some());
+        let _ = st.update(Message::ConfirmModalProceed);
+        assert!(st.confirm_modal.is_none(), "the dialog closes on proceed");
+        let label = "계정 \"계정 2\" 제거 중...";
+        assert_eq!(st.busy_action.as_deref(), Some(label));
+        let main = find_main_scroll(&ui.probe_scrollables(agy_root(&st, None))).bounds;
+        assert!(texts(&mut ui, &st)
+            .iter()
+            .any(|(t, b)| t == label && b.x >= main.x && b.y < main.y));
+        let _ = st.update(Message::ActionFinished(Ok("제거했습니다".to_string())));
+        assert!(texts(&mut ui, &st).iter().all(|(t, _)| t != label));
     }
 }
