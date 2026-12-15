@@ -38,7 +38,7 @@ where
     let d = &state.detail;
     let busy = state.busy_action.is_some();
 
-    let is_remote_client = d.remote.client_url.as_deref().is_some_and(|u| !u.is_empty());
+    let is_remote_client = state.is_remote_client();
 
     // ── Header: pool name, server state, controls ────────────────────────
     let (status_text, status_fg, status_bg) = if d.running {
@@ -112,13 +112,13 @@ where
     }
 
     let server_btns: Element<'a, Message, iced::Theme, R> = if is_remote_client {
-        let mut r = row![
-            button(text("원격 설정").size(13))
+        let mut r = row![].spacing(8);
+        if !d.accounts.is_empty() {
+            r = r.push(button(text("원격 설정").size(13))
                 .padding([7, 12])
                 .style(theme::btn_secondary(mode))
-                .on_press(Message::SelectNav(NavTab::Remote)),
-        ]
-        .spacing(8);
+                .on_press(Message::SelectNav(NavTab::Remote)));
+        }
         if d.local_running {
             r = r
                 .push(
@@ -170,18 +170,17 @@ where
             .padding([7, 12])
             .style(theme::btn_secondary(mode))
             .on_press_maybe((!busy).then_some(Message::ReloadPool)),
-        // Remote-client pools hold no local accounts: adding one here would write a local
-        // config entry the remote pool never sees.
-        button(text("+ 계정 추가").size(13))
-            .padding([7, 14])
-            .style(theme::btn_primary(mode))
-            .on_press_maybe((!is_remote_client).then_some(Message::OpenAddAccountModal)),
     ]
     .spacing(8)
     .align_y(Alignment::Center)
-    .width(Length::Fill);
+    .width(Length::Fill)
+    .extend((!is_remote_client && !d.accounts.is_empty()).then(|| {
+        button(text("+ 계정 추가").size(13))
+            .padding([7, 14])
+            .style(theme::btn_primary(mode))
+            .on_press(Message::OpenAddAccountModal).into()
+    }));
 
-    // ── "지금" key numbers ────────────────────────────────────────────────
     let active_title = d
         .manual_account
         .as_deref()
@@ -286,36 +285,27 @@ where
     let unusable_accounts: Vec<&AccountCardVm> =
         d.accounts.iter().filter(|a| !a.usable).collect();
 
-    let accounts_body: Element<'a, Message, iced::Theme, R> = if d.accounts.is_empty() && is_remote_client && !d.running {
-        // The remote's account list is unknown while it is unreachable — not "no accounts".
-        container(
-            text(crate::views::usage::empty_accounts_message(Some(UsageSource::RemoteOffline)))
-                .size(15)
-                .color(p.text_muted),
-        )
-        .width(Length::Fill)
-        .padding(36)
-        .align_x(Alignment::Center)
-        .style(theme::card_style(mode))
-        .into()
-    } else if d.accounts.is_empty() {
+    let accounts_body: Element<'a, Message, iced::Theme, R> = if d.accounts.is_empty() {
+        let (hint, label, action) = empty_pool_action(d.pool, is_remote_client);
+        let title = if is_remote_client && !d.running {
+            empty_accounts_message(Some(UsageSource::RemoteOffline))
+        } else if is_remote_client {
+            "원격 풀에 등록된 계정이 없습니다."
+        } else {
+            "첫 계정을 연결하세요"
+        };
         container(
             column![
-                text("아직 등록된 계정이 없습니다.").size(17).color(p.text),
-                text("브라우저 로그인이나 기존 CLI 계정 가져오기로 바로 시작하세요.")
-                    .size(13)
-                    .color(p.text_muted),
-                button(text("+ 첫 계정 추가 / 로그인").size(14))
-                    .padding([10, 18])
+                text(title).size(17).color(p.text),
+                text(hint).size(13).color(p.text_muted),
+                button(text(label).size(14))
+                    .padding([9, 16])
                     .style(theme::btn_primary(mode))
-                    .on_press_maybe((!is_remote_client).then_some(Message::OpenAddAccountModal)),
-            ]
-            .spacing(12)
-            .align_x(Alignment::Center),
+                    .on_press(action),
+            ].spacing(10),
         )
         .width(Length::Fill)
-        .padding(36)
-        .align_x(Alignment::Center)
+        .padding(20)
         .style(theme::card_style(mode))
         .into()
     } else {
@@ -396,17 +386,27 @@ where
     .padding([10, 12])
     .style(theme::subtle_box_style(mode));
 
-    let mut page = column![column![header, toolbar].spacing(12)]
-        .spacing(16)
-        .width(Length::Fill);
-    if let Some(banner) = cli_onboarding_banner(state) {
-        page = page.push(banner);
+    let mut page = column![header].spacing(16).width(Length::Fill);
+    let onboarding = cli_onboarding_banner(state);
+    if d.accounts.is_empty() {
+        page = page.push(accounts_body).extend(onboarding).push(toolbar).push(now_row).push(cumulative);
+    } else {
+        page = page.push(toolbar).extend(onboarding).push(now_row).push(cumulative).push(accounts_body);
     }
-    page = page.push(now_row).push(cumulative).push(accounts_body);
     if state.selected_pool == PoolKind::Agy {
         page = page.push(crate::views::gemini_mcp::card(mode, &state.gemini_mcp));
     }
     page.push(paths).into()
+}
+
+pub(super) fn empty_pool_action(pool: PoolKind, remote: bool) -> (&'static str, &'static str, Message) {
+    if remote {
+        ("연결 상태를 확인하고 계정은 호스트에서 관리하세요.", "원격 설정 열기", Message::SelectNav(NavTab::Remote))
+    } else if pool == PoolKind::Gateway {
+        ("게이트웨이를 선택하고 API 키를 입력하세요.", "게이트웨이 키 추가", Message::OpenAddAccountModal)
+    } else {
+        ("브라우저로 로그인하거나 기존 CLI 계정을 가져오세요.", "계정 추가 / 로그인", Message::OpenAddAccountModal)
+    }
 }
 
 /// Korean service line under the pool title (which provider/CLI this pool serves).
@@ -1076,6 +1076,14 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_pools_offer_only_supported_actions() {
+        let (hint, _, action) = empty_pool_action(PoolKind::Gateway, false);
+        assert!(hint.contains("API 키") && matches!(action, Message::OpenAddAccountModal));
+        assert!(matches!(empty_pool_action(PoolKind::Codex, true).2, Message::SelectNav(NavTab::Remote)));
+        assert!(matches!(empty_pool_action(PoolKind::Codex, false).2, Message::OpenAddAccountModal));
+    }
 
     #[test]
     fn format_gauge_pct_preserves_boundary_tenths_with_floor() {

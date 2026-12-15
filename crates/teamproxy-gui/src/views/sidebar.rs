@@ -77,17 +77,7 @@ where
 
     // Compact self-update card: auto-update switch, manual check, one status line.
     let su = &state.self_update;
-    let auto_update_btn = if su.auto_update {
-        button(text("켜짐").size(10))
-            .padding([3, 9])
-            .style(theme::btn_success(mode))
-            .on_press(Message::ToggleAutoUpdate(false))
-    } else {
-        button(text("꺼짐").size(10))
-            .padding([3, 9])
-            .style(theme::btn_secondary(mode))
-            .on_press(Message::ToggleAutoUpdate(true))
-    };
+    let auto_update_btn = super::install::auto_update_toggle(state, true);
     let check_btn = button(text("확인").size(10))
         .padding([3, 9])
         .style(theme::btn_secondary(mode))
@@ -103,6 +93,9 @@ where
     let update_status_line: Element<'a, Message, iced::Theme, R> =
         if crate::views::busy::user_update_running(su) {
             crate::views::busy::inline(mode, update_status, 10)
+        } else if su.auto_update_error.is_some() {
+            let msg = if su.auto_update { "저장 실패 · 현재 켜짐" } else { "저장 실패 · 현재 꺼짐" };
+            text(msg).size(11).color(p.danger).into()
         } else {
             text(update_status).size(10).color(update_status_color).into()
         };

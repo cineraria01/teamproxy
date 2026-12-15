@@ -43,8 +43,8 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
                 .size(13)
                 .color(p.text_muted),
         ]
-        .spacing(4),
-        space::horizontal(),
+        .spacing(4)
+        .width(Length::Fill),
         if rem.enabled {
             container(text(format!("공유 켜짐 (HTTPS :{})", rem.port)).size(12).color(p.success))
                 .padding([5, 12])
@@ -55,6 +55,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
                 .style(theme::badge_style(p.card_elevated, p.text_muted))
         },
     ]
+    .spacing(10)
     .align_y(Alignment::Center);
 
     // ── Host sharing card ────────────────────────────────────────────────
@@ -98,7 +99,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
     }
     logins_col = logins_col.push(
         row![
-            text_input("허용할 Tailscale 로그인 (예: user@example.com)", &state.remote_allow_login_input)
+            text_input("예: user@example.com", &state.remote_allow_login_input)
                 .padding(9)
                 .style(theme::input_style(mode))
                 .on_input(Message::RemoteAllowLoginChanged)
@@ -145,8 +146,8 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
             text("원격 접속 토큰").size(12).color(p.text_muted),
             container(
                 row![
-                    text(displayed_token).size(13).color(p.text),
-                    space::horizontal(),
+                    text(displayed_token).size(13).color(p.text)
+                        .width(Length::Fill).wrapping(text::Wrapping::WordOrGlyph),
                     button(
                         text(if state.show_remote_token {
                             "숨기기"
@@ -157,7 +158,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
                     )
                     .padding([6, 10])
                     .style(theme::btn_secondary(mode))
-                    .on_press(Message::ToggleShowRemoteToken),
+                    .on_press_maybe(rem.has_token.then_some(Message::ToggleShowRemoteToken)),
                     button(text("복사").size(12))
                         .padding([6, 12])
                         .style(theme::btn_secondary(mode))

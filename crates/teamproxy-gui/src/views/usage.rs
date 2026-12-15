@@ -254,7 +254,18 @@ fn accounts_card(state: &AppState) -> Element<'_, Message> {
             .iter()
             .find(|ov| ov.pool == state.selected_pool)
             .map(|ov| ov.usage.source);
-        muted_line(p, empty_accounts_message(source))
+        let empty = muted_line(p, empty_accounts_message(source));
+        if matches!(source, None | Some(UsageSource::Pending)) {
+            empty
+        } else {
+            let remote = state.is_remote_client() || source == Some(UsageSource::RemoteOffline);
+            let (_, label, action) = super::dashboard::empty_pool_action(d.pool, remote);
+            column![empty, button(text(label).size(13))
+                .padding([7, 12])
+                .style(theme::btn_secondary(mode))
+                .on_press(action)]
+                .spacing(8).into()
+        }
     } else {
         let mut table = column![table_row(
             p.text_dim,

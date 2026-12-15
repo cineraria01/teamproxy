@@ -26,6 +26,9 @@ use teamproxy_core::updater::{
 use teamproxy_platform::open_browser;
 use tokio::sync::oneshot;
 
+pub const ACCOUNT_FORM_SCROLL: iced::widget::Id = iced::widget::Id::new("account-form-scroll");
+pub const ACCOUNT_FIRST_FIELD: iced::widget::Id = iced::widget::Id::new("add-account-first-field");
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavTab {
     Dashboard,
@@ -241,6 +244,9 @@ pub enum UpdateCheckDecision {
 pub struct SelfUpdateUi {
     /// `GuiPreferences::auto_update`.
     pub auto_update: bool,
+    /// Only one writer at a time. OFF takes effect immediately, ON only after the write.
+    pub pending_auto_update: Option<bool>,
+    pub auto_update_error: Option<String>,
     /// `GuiPreferences::held_update_version`.
     pub held_version: Option<String>,
     /// Version already staged/applied on disk, preserved across later checks/downloads/errors
@@ -271,6 +277,8 @@ impl Default for SelfUpdateUi {
     fn default() -> Self {
         Self {
             auto_update: true,
+            pending_auto_update: None,
+            auto_update_error: None,
             held_version: None,
             ready_version: None,
             stage: UpdateStage::Idle,
@@ -994,7 +1002,8 @@ pub enum Message {
         overview: Box<PoolOverview>,
         detail: Box<PoolDetailSnapshot>,
     },
-    InstallStatusLoaded(Box<InstallViewState>),
+    RefreshInstallStatus,
+    InstallStatusLoaded(u64, Result<Box<InstallViewState>, String>),
     FontLoaded(Result<(), iced::font::Error>),
     WindowOpened(window::Id),
     WindowCloseRequested(window::Id),
@@ -1072,7 +1081,8 @@ pub enum Message {
     ClearSharedByokAuth,
     /// This computer's shared BYOK switch (`teamproxy-byok.json` `enabled`).
     ToggleSharedByokEnabled(bool),
-    SharedByokActionFinished(String, Result<SharedByokViewState, String>),
+    /// Only an auth save/clear owns the draft, at the revision it submitted.
+    SharedByokActionFinished(Option<u64>, String, Result<SharedByokViewState, String>),
 
     // Remote controls
     ToggleRemoteEnabled(bool),
@@ -1082,14 +1092,14 @@ pub enum Message {
     SubmitRemoteAllowLogin,
     /// Result of [`Message::SubmitRemoteAllowLogin`] for `pool`: only a saved login clears the
     /// field, and only while that pool is still selected.
-    RemoteAllowLoginFinished(PoolKind, Result<String, String>),
+    RemoteAllowLoginFinished(PoolKind, u64, Result<String, String>),
     RemoveRemoteAllowLogin(String),
     RemoteClientUrlChanged(String),
     RemoteClientTokenChanged(String),
     SubmitRemoteClientConnect,
     /// Result of [`Message::SubmitRemoteClientConnect`] for `pool`: only a successful connect
     /// clears the typed token, and only while that pool is still selected.
-    RemoteClientConnectFinished(PoolKind, Result<String, String>),
+    RemoteClientConnectFinished(PoolKind, u64, Result<String, String>),
     DisconnectRemoteClient,
 
     // Google screen "Gemini 웹 MCP" card
@@ -1159,6 +1169,7 @@ pub enum Message {
         result: Result<Box<SelfUpdateOutcome>, SelfUpdateError>,
     },
     ToggleAutoUpdate(bool),
+    AutoUpdateSaved(Result<(), String>),
     /// "[나중에]": hide the ready banner for this session.
     DeferUpdate,
     /// "[지금 재시작하여 적용]".
@@ -1206,6 +1217,9 @@ pub struct AppState {
     /// Fetch id of the periodic refresh currently in flight.
     pub refresh_seq: u64,
     pub install: InstallViewState,
+    install_seq: u64,
+    pub install_loading: bool,
+    pub install_error: Option<String>,
     pub busy_action: Option<String>,
     pub toast: Option<Toast>,
     pub show_byok_key: bool,
@@ -1216,11 +1230,14 @@ pub struct AppState {
     /// (not even when the field was cleared to retype it).
     pub shared_auth_user_dirty: bool,
     pub shared_auth_pass_input: String,
+    shared_auth_revision: u64,
     pub show_remote_token: bool,
     /// Tailscale login being typed for the remote-sharing allow list.
     pub remote_allow_login_input: String,
+    remote_login_revision: u64,
     pub remote_client_url_input: String,
     pub remote_client_token_input: String,
+    remote_token_revision: u64,
     pub install_with_service: bool,
     pub always_on: bool,
     pub start_minimized: bool,
@@ -1298,6 +1315,9 @@ impl AppState {
             refresh_in_flight: false,
             refresh_seq: 0,
             install: InstallViewState::default(),
+            install_seq: 0,
+            install_loading: false,
+            install_error: None,
             busy_action: None,
             toast: None,
             show_byok_key: false,
@@ -1306,10 +1326,13 @@ impl AppState {
             shared_auth_user_input: String::new(),
             shared_auth_user_dirty: false,
             shared_auth_pass_input: String::new(),
+            shared_auth_revision: 0,
             show_remote_token: false,
             remote_allow_login_input: String::new(),
+            remote_login_revision: 0,
             remote_client_url_input: String::new(),
             remote_client_token_input: String::new(),
+            remote_token_revision: 0,
             install_with_service: true,
             always_on: false,
             start_minimized: false,
@@ -1362,9 +1385,7 @@ impl AppState {
         // run independently in parallel without blocking the active dashboard view.
         let fast_task = state.fast_snapshot_task();
         let fetch_task = state.periodic_snapshot_task();
-        let install_task = Task::perform(backend::fetch_install_status(), |inst| {
-            Message::InstallStatusLoaded(Box::new(inst))
-        });
+        let install_task = state.install_status_task();
         // External CLIs are detected once here (then after an install / a manual refresh only).
         let cli_task = state.external_cli_scan_task();
         let mut tasks = vec![fast_task, fetch_task, install_task, cli_task];
@@ -1455,7 +1476,7 @@ impl AppState {
     /// Start an update check (`manual`: the user pressed a check button).
     fn start_update_check(&mut self, manual: bool) -> Task<Message> {
         let su = &mut self.self_update;
-        if su.restarting || su.is_busy() {
+        if self.quitting || su.restarting || su.is_busy() {
             return Task::none();
         }
         if let UpdateStage::Ready { version } = &su.stage {
@@ -1489,7 +1510,7 @@ impl AppState {
         manual: bool,
         result: Result<Box<UpdateInfo>, SelfUpdateError>,
     ) -> Task<Message> {
-        if self.self_update.restarting
+        if self.quitting || self.self_update.restarting
             || seq != self.self_update.seq
             || !matches!(self.self_update.stage, UpdateStage::Checking)
         {
@@ -1654,7 +1675,9 @@ impl AppState {
     /// idle proxy servers onto the new binary (busy ones keep running), cancel CLI installs.
     /// Steps 4–6 run in [`Self::finish_restart_for_update`] once the first two are done.
     fn start_restart_for_update(&mut self) -> Task<Message> {
-        if self.self_update.restarting
+        if self.quitting
+            || self.self_update.restarting
+            || self.self_update.pending_auto_update.is_some()
             || self.self_update.is_installing()
             || self.self_update.ready_version().is_none()
         {
@@ -1704,10 +1727,10 @@ impl AppState {
                 None => Some("설치 위치를 확인하지 못했습니다".to_string()),
             }
         };
+        self.self_update.restarting = false;
         let Some(reason) = failure else {
             return self.quit_app();
         };
-        self.self_update.restarting = false;
         self.quitting = false;
         self.busy_action = None;
         let detail = if summary.is_empty() { String::new() } else { format!(" ({summary})") };
@@ -1766,15 +1789,24 @@ impl AppState {
         task
     }
 
+    /// A post-install read supersedes any slower boot or tab-open read.
+    fn install_status_task(&mut self) -> Task<Message> {
+        self.install_seq = self.install_seq.saturating_add(1);
+        self.install_loading = true;
+        self.install_error = None;
+        let seq = self.install_seq;
+        Task::perform(backend::fetch_install_status(), move |result| {
+            Message::InstallStatusLoaded(seq, result.map(Box::new))
+        })
+    }
+
     /// Refresh everything an action may have changed (selected pool fast, all pools, and the
     /// install status when that tab is shown).
     fn refresh_after_action(&mut self) -> Task<Message> {
         let fast_task = self.fast_snapshot_task();
         let full_task = self.full_snapshot_task();
         if self.nav_tab == NavTab::Install {
-            let install_task = Task::perform(backend::fetch_install_status(), |inst| {
-                Message::InstallStatusLoaded(Box::new(inst))
-            });
+            let install_task = self.install_status_task();
             Task::batch([fast_task, full_task, install_task])
         } else {
             Task::batch([fast_task, full_task])
@@ -1885,6 +1917,10 @@ impl AppState {
     /// scratch dir), so no installer is orphaned. With installs running the exit waits until they
     /// all report back, at most [`QUIT_INSTALL_GRACE`]; otherwise it exits at once.
     pub fn quit_app(&mut self) -> Task<Message> {
+        // The prepared handler must release the lock and relaunch before any exit path runs.
+        if self.self_update.restarting {
+            return Task::none();
+        }
         self.quitting = true;
         for flag in self.cli_install_cancel.values() {
             flag.store(true, Ordering::SeqCst);
@@ -2221,9 +2257,6 @@ impl AppState {
             self.shared_byok = snap.shared_byok;
             self.sync_shared_auth_user_input();
         }
-        if let Some(install) = snap.install {
-            self.install = install;
-        }
         if let Some(ref t) = self.toast {
             if now_ms() - t.created_at_ms > 7_000 {
                 self.toast = None;
@@ -2273,14 +2306,19 @@ impl AppState {
             .as_ref()
             .and_then(|arc| arc.lock().ok().and_then(|mut g| g.take()));
         if let Some(tx) = sender {
-            let _ = tx.send(raw);
+            // A browser callback can win the race and drop this receiver while login proceeds.
+            tx.send(raw).map_err(|_| {
+                "수동 코드를 전달하지 못했습니다. 로그인 결과를 기다리는 중입니다.".to_string()
+            })?;
             if let Some(ref mut modal) = self.add_modal {
                 modal.manual_code_input.clear();
                 if let LoginFlowState::Waiting {
                     ref mut status_text,
+                    ref mut supports_manual_code,
                     ..
                 } = modal.flow
                 {
+                    *supports_manual_code = false;
                     *status_text = "입력한 인증 코드로 토큰을 교환하는 중...".to_string();
                 }
             }
@@ -2351,6 +2389,7 @@ impl AppState {
                 if let Some(ref mut modal) = self.add_modal {
                     // Provider/CLI output can carry tokens: the modal shows the redacted text,
                     // the same as the toast.
+                    modal.manual_code_input.clear();
                     modal.flow = LoginFlowState::Error(redact_log_line(&err_msg));
                 }
                 self.push_toast(err_msg, true);
@@ -2513,13 +2552,7 @@ impl AppState {
                     })
                 } else {
                     Task::perform(backend::disable_always_on_mode(), move |res| {
-                        Message::AlwaysOnFinished(
-                            false,
-                            res.map(|message| AlwaysOnOutcome {
-                                message,
-                                partial_failure: false,
-                            }),
-                        )
+                        Message::AlwaysOnFinished(false, res)
                     })
                 }
             }
@@ -2539,7 +2572,7 @@ impl AppState {
                         self.push_toast(err, true);
                     }
                 }
-                self.full_snapshot_task()
+                self.refresh_after_action()
             }
             Message::SelectGatewayPreset(preset) => {
                 let accounts = &self.detail.accounts;
@@ -2603,8 +2636,15 @@ impl AppState {
                 self.apply_selected_pool_update(seq, *overview, *detail);
                 Task::none()
             }
-            Message::InstallStatusLoaded(install) => {
-                self.install = *install;
+            Message::RefreshInstallStatus => self.install_status_task(),
+            Message::InstallStatusLoaded(seq, result) => {
+                if seq == self.install_seq && self.install_loading {
+                    self.install_loading = false;
+                    match result {
+                        Ok(install) => self.install = *install,
+                        Err(err) => self.install_error = Some(redact_log_line(&err)),
+                    }
+                }
                 Task::none()
             }
             Message::SelectPool(pool) => {
@@ -2879,9 +2919,7 @@ impl AppState {
                     self.rename_focus_key = None;
                 }
                 if tab == NavTab::Install {
-                    Task::perform(backend::fetch_install_status(), |inst| {
-                        Message::InstallStatusLoaded(Box::new(inst))
-                    })
+                    self.install_status_task()
                 } else if returning {
                     // The CLI may have been installed or the MCP config changed meanwhile.
                     self.gemini_mcp_read_task()
@@ -3094,7 +3132,7 @@ impl AppState {
                 };
                 let seq = self.bump_modal_seq();
                 self.add_modal = Some(AddAccountModalState::new(self.selected_pool, suggested, seq));
-                Task::none()
+                iced::widget::operation::focus(ACCOUNT_FIRST_FIELD)
             }
             Message::CloseAddAccountModal => {
                 self.close_add_modal();
@@ -3152,6 +3190,9 @@ impl AppState {
                 Task::none()
             }
             Message::StartBrowserLogin => {
+                if self.add_modal.as_ref().is_none_or(|m| matches!(m.flow, LoginFlowState::Waiting { .. })) {
+                    return Task::none();
+                }
                 // A login that needs the CLI (Agy without a custom OAuth client) cannot start
                 // until it is installed; the modal's button is disabled, Enter lands here.
                 if self
@@ -3170,6 +3211,7 @@ impl AppState {
                 let preferred_name = Some(modal.account_name.clone());
                 let reauth_target = modal.reauth_target();
                 let device_auth = modal.device_auth;
+                modal.manual_code_input.clear();
                 modal.flow = LoginFlowState::Waiting {
                     auth_url: None,
                     user_code: None,
@@ -3191,14 +3233,30 @@ impl AppState {
                 task
             }
             Message::SubmitManualAuthCode => {
+                if !matches!(
+                    self.add_modal.as_ref().map(|m| &m.flow),
+                    Some(LoginFlowState::Waiting { supports_manual_code: true, .. })
+                ) {
+                    return Task::none();
+                }
                 if let Err(err) = self.submit_manual_code_now() {
-                    self.push_toast(err, true);
+                    if let Some(AddAccountModalState {
+                        flow: LoginFlowState::Waiting { status_text, supports_manual_code, .. },
+                        manual_code_input, ..
+                    }) = &mut self.add_modal {
+                        *supports_manual_code = manual_code_input.trim().is_empty();
+                        *status_text = err;
+                    }
                 }
                 Task::none()
             }
             Message::LoginEvent(seq, ev) => {
+                let show_error = matches!(ev, LoginStreamEvent::Finished(Err(_)))
+                    && self.add_modal.as_ref().is_some_and(|m| m.seq == seq);
                 if self.apply_login_event(seq, ev) {
                     self.full_snapshot_task()
+                } else if show_error {
+                    iced::widget::operation::snap_to_end(ACCOUNT_FORM_SCROLL)
                 } else {
                     Task::none()
                 }
@@ -3309,11 +3367,13 @@ impl AppState {
                 Task::none()
             }
             Message::SharedByokUserChanged(val) => {
+                self.shared_auth_revision = self.shared_auth_revision.saturating_add(1);
                 self.shared_auth_user_input = val;
                 self.shared_auth_user_dirty = true;
                 Task::none()
             }
             Message::SharedByokPasswordChanged(val) => {
+                self.shared_auth_revision = self.shared_auth_revision.saturating_add(1);
                 self.shared_auth_pass_input = val;
                 Task::none()
             }
@@ -3321,8 +3381,10 @@ impl AppState {
                 let user = self.shared_auth_user_input.clone();
                 let pass = self.shared_auth_pass_input.clone();
                 self.busy_action = Some("전 풀 공통 Basic Auth 저장 중...".to_string());
-                Task::perform(backend::shared_byok_set_auth(user, pass), |res| {
+                let revision = self.shared_auth_revision;
+                Task::perform(backend::shared_byok_set_auth(user, pass), move |res| {
                     Message::SharedByokActionFinished(
+                        Some(revision),
                         "전 풀 공통 Basic Auth 인증을 저장했습니다 (6개 풀 즉시 반영).".to_string(),
                         res,
                     )
@@ -3330,8 +3392,10 @@ impl AppState {
             }
             Message::ClearSharedByokAuth => {
                 self.busy_action = Some("전 풀 공통 Basic Auth 해제 중...".to_string());
-                Task::perform(backend::shared_byok_clear_auth(), |res| {
+                let revision = self.shared_auth_revision;
+                Task::perform(backend::shared_byok_clear_auth(), move |res| {
                     Message::SharedByokActionFinished(
+                        Some(revision),
                         "전 풀 공통 Basic Auth 인증을 해제했습니다 (6개 풀 즉시 반영).".to_string(),
                         res,
                     )
@@ -3349,27 +3413,21 @@ impl AppState {
                     "이 컴퓨터 공용 BYOK를 껐습니다 (개별로 켠 풀은 그대로 유지)."
                 };
                 Task::perform(backend::shared_byok_set_enabled(enabled), move |res| {
-                    Message::SharedByokActionFinished(ok_msg.to_string(), res)
+                    Message::SharedByokActionFinished(None, ok_msg.to_string(), res)
                 })
             }
-            Message::SharedByokActionFinished(ok_msg, res) => {
+            Message::SharedByokActionFinished(auth_revision, ok_msg, res) => {
                 self.busy_action = None;
                 match res {
                     Ok(shared) => {
-                        let auth_was_set = self.shared_byok.basic_auth_enabled;
                         self.shared_byok = shared;
                         // Snapshots issued before this action carry the old shared config.
                         self.shared_byok_seq = self.selected_seq;
-                        self.shared_auth_pass_input.clear();
-                        if self.shared_byok.basic_auth_enabled {
-                            self.shared_auth_user_input = self.shared_byok.username.clone();
-                            self.shared_auth_user_dirty = false;
-                        } else if auth_was_set {
-                            // Basic Auth was just cleared; a key rotation or the ON/OFF switch
-                            // leaves a username being typed alone.
-                            self.shared_auth_user_input.clear();
+                        if auth_revision == Some(self.shared_auth_revision) {
+                            self.shared_auth_pass_input.clear();
                             self.shared_auth_user_dirty = false;
                         }
+                        self.sync_shared_auth_user_input();
                         self.push_toast(ok_msg, false);
                     }
                     Err(err) => {
@@ -3401,6 +3459,7 @@ impl AppState {
                 Task::none()
             }
             Message::RemoteAllowLoginChanged(val) => {
+                self.remote_login_revision = self.remote_login_revision.saturating_add(1);
                 self.remote_allow_login_input = val;
                 Task::none()
             }
@@ -3414,14 +3473,15 @@ impl AppState {
                 };
                 let pool = self.selected_pool;
                 self.busy_action = Some(format!("허용 로그인 {login} 추가 중..."));
+                let revision = self.remote_login_revision;
                 Task::perform(backend::remote_add_allow_login(pool, login), move |res| {
-                    Message::RemoteAllowLoginFinished(pool, res)
+                    Message::RemoteAllowLoginFinished(pool, revision, res)
                 })
             }
-            Message::RemoteAllowLoginFinished(pool, res) => {
+            Message::RemoteAllowLoginFinished(pool, revision, res) => {
                 // Only a saved login clears the field, and only on the pool it was typed for: a
                 // failure keeps the text to fix, and another pool's typing is never wiped.
-                if res.is_ok() && self.selected_pool == pool {
+                if res.is_ok() && self.selected_pool == pool && revision == self.remote_login_revision {
                     self.remote_allow_login_input.clear();
                 }
                 self.update(Message::ActionFinished(res))
@@ -3439,6 +3499,7 @@ impl AppState {
                 Task::none()
             }
             Message::RemoteClientTokenChanged(val) => {
+                self.remote_token_revision = self.remote_token_revision.saturating_add(1);
                 self.remote_client_token_input = val;
                 Task::none()
             }
@@ -3447,15 +3508,16 @@ impl AppState {
                 let url = self.remote_client_url_input.clone();
                 let token = self.remote_client_token_input.clone();
                 self.busy_action = Some("원격 풀 연결 확인 중...".to_string());
+                let revision = self.remote_token_revision;
                 Task::perform(backend::remote_connect_client(pool, url, token), move |res| {
-                    Message::RemoteClientConnectFinished(pool, res)
+                    Message::RemoteClientConnectFinished(pool, revision, res)
                 })
             }
-            Message::RemoteClientConnectFinished(pool, res) => {
+            Message::RemoteClientConnectFinished(pool, revision, res) => {
                 // A failed connect keeps the typed token so the user can fix the URL and retry;
                 // a late result for a pool no longer selected never clears the token being typed
                 // for the current one.
-                if res.is_ok() && self.selected_pool == pool {
+                if res.is_ok() && self.selected_pool == pool && revision == self.remote_token_revision {
                     self.remote_client_token_input.clear();
                 }
                 self.update(Message::ActionFinished(res))
@@ -3522,8 +3584,13 @@ impl AppState {
             }
             Message::ToggleAutoUpdate(enable) => {
                 let su = &mut self.self_update;
-                su.auto_update = enable;
+                if self.quitting || su.pending_auto_update.is_some() || su.auto_update == enable {
+                    return Task::none();
+                }
+                su.pending_auto_update = Some(enable);
+                su.auto_update_error = None;
                 if !enable {
+                    su.auto_update = false;
                     if matches!(su.stage, UpdateStage::Checking) && su.check_is_auto {
                         // Invalidate an in-flight automatic check so its late result can never
                         // trigger an automatic download or install.
@@ -3541,14 +3608,29 @@ impl AppState {
                         }
                     }
                 }
-                let save = persist_prefs(move |p| p.auto_update = enable);
-                // Turning it on checks right away when a check is due (never checked / 6 h).
-                let check = if self.self_update.auto_check_due(now_ms()) {
+                Task::perform(
+                    backend::persist_gui_preferences(move |p| p.auto_update = enable),
+                    Message::AutoUpdateSaved,
+                )
+            }
+            Message::AutoUpdateSaved(result) => {
+                let su = &mut self.self_update;
+                let Some(enable) = su.pending_auto_update.take() else {
+                    return Task::none();
+                };
+                if let Err(err) = result {
+                    su.auto_update = !enable;
+                    let error = format!("자동 업데이트 설정을 저장하지 못했습니다. {}", redact_log_line(&err));
+                    su.auto_update_error = Some(error.clone());
+                    self.push_toast(error, true);
+                    return Task::none();
+                }
+                su.auto_update = enable;
+                if su.auto_check_due(now_ms()) {
                     self.start_update_check(false)
                 } else {
                     Task::none()
-                };
-                Task::batch([save, check])
+                }
             }
             Message::DeferUpdate => {
                 self.self_update.deferred = true;
@@ -3556,6 +3638,9 @@ impl AppState {
             }
             Message::RestartForUpdate => self.start_restart_for_update(),
             Message::UpdateRestartPrepared { saved, summary } => {
+                if !self.self_update.restarting {
+                    return Task::none();
+                }
                 self.finish_restart_for_update(saved, summary)
             }
             Message::UpdatePrefsSaved(res) => {
@@ -3571,7 +3656,7 @@ impl AppState {
             Message::CliInstallFinished(pool, res) => {
                 self.apply_cli_install_finished(pool, res);
                 // An exit waiting for cancelled installs goes as soon as the last one is done.
-                if self.quitting && !self.any_cli_install_running() {
+                if self.quitting && !self.self_update.restarting && !self.any_cli_install_running() {
                     iced::exit()
                 } else {
                     Task::none()
@@ -3642,6 +3727,7 @@ impl AppState {
                         self.busy_action = Some("전 풀 공통 BYOK 마스터 키 재발급 중...".to_string());
                         Task::perform(backend::shared_byok_rotate(), |res| {
                             Message::SharedByokActionFinished(
+                                None,
                                 "전 풀 공통 BYOK 마스터 키를 재발급했습니다 (6개 풀 즉시 반영)."
                                     .to_string(),
                                 res,
@@ -3904,7 +3990,6 @@ mod tests {
                 last_updated_ms: now_ms(),
             },
             shared_byok: SharedByokViewState::default(),
-            install: Some(InstallViewState::default()),
         }
     }
 
@@ -4058,6 +4143,30 @@ mod tests {
     }
 
     #[test]
+    fn closed_manual_login_receiver_does_not_acknowledge_or_discard_the_code() {
+        let mut st = AppState::initial();
+        let _ = st.update(Message::OpenAddAccountModal);
+        let seq = st.add_modal.as_ref().unwrap().seq;
+        let _ = st.update(Message::LoginEvent(seq, LoginStreamEvent::AuthUrl {
+            url: "https://example.invalid".into(),
+            user_code: None,
+            supports_manual_code: true,
+        }));
+        let (tx, rx) = oneshot::channel();
+        drop(rx);
+        st.manual_code_tx = Some(Arc::new(Mutex::new(Some(tx))));
+        let _ = st.update(Message::AddModalManualCodeChanged("sample-code".into()));
+        let _ = st.update(Message::SubmitManualAuthCode);
+        let modal = st.add_modal.as_ref().unwrap();
+        assert_eq!(modal.manual_code_input, "sample-code");
+        assert!(matches!(&modal.flow,
+            LoginFlowState::Waiting { supports_manual_code: false, status_text, .. }
+                if status_text.contains("결과") && !status_text.contains("sample-code")));
+        let _ = st.update(Message::LoginEvent(seq, LoginStreamEvent::Finished(Ok("저장됨".into()))));
+        assert!(st.add_modal.is_none() && !st.toast.unwrap().is_error);
+    }
+
+    #[test]
     fn login_modal_device_code_manual_submit_and_completion_flow() {
         let mut st = AppState::initial();
         st.apply_snapshot(1, sample_snapshot(PoolKind::Anthropic));
@@ -4097,12 +4206,17 @@ mod tests {
         let _ = st.update(Message::AddModalManualCodeChanged("code-xyz#abc".to_string()));
         let _ = st.update(Message::SubmitManualAuthCode);
         assert_eq!(rx.try_recv().ok().as_deref(), Some("code-xyz#abc"));
+        let exchanging = st.add_modal.as_ref().unwrap().flow.clone();
+        let _ = st.update(Message::SubmitManualAuthCode);
+        assert_eq!(st.add_modal.as_ref().unwrap().flow, exchanging, "ignore a queued second Enter");
 
         // Login error keeps modal open for retry.
+        let _ = st.update(Message::AddModalManualCodeChanged("expired-code".into()));
         let _ = st.update(Message::LoginEvent(seq, LoginStreamEvent::Finished(Err(
             "토큰 교환 실패".to_string(),
         ))));
         assert!(st.add_modal.is_some());
+        assert!(st.add_modal.as_ref().unwrap().manual_code_input.is_empty());
         assert_eq!(
             st.add_modal.as_ref().unwrap().flow,
             LoginFlowState::Error("토큰 교환 실패".to_string())
@@ -4318,6 +4432,7 @@ mod tests {
             max_concurrent: 2,
         };
         let _ = st.update(Message::SharedByokActionFinished(
+            Some(st.shared_auth_revision),
             "전 풀 공통 Basic Auth 인증을 저장했습니다 (6개 풀 즉시 반영).".to_string(),
             Ok(saved_view),
         ));
@@ -4343,6 +4458,7 @@ mod tests {
             max_concurrent: 2,
         };
         let _ = st.update(Message::SharedByokActionFinished(
+            Some(st.shared_auth_revision),
             "전 풀 공통 Basic Auth 인증을 해제했습니다 (6개 풀 즉시 반영).".to_string(),
             Ok(cleared_view),
         ));
@@ -4503,6 +4619,7 @@ mod tests {
         let mut action_view = st.shared_byok.clone();
         action_view.api_key = "byok-new".to_string();
         let _ = st.update(Message::SharedByokActionFinished(
+            None,
             "전 풀 공통 BYOK 마스터 키를 재발급했습니다 (6개 풀 즉시 반영).".to_string(),
             Ok(action_view),
         ));
@@ -4705,10 +4822,10 @@ mod tests {
         assert_eq!(st.remote_client_token_input, "tok-typed");
         // A failed connect keeps it for a retry; a successful one clears it.
         let pool = st.selected_pool;
-        let _ = st.update(Message::RemoteClientConnectFinished(pool, Err("연결 실패".to_string())));
+        let _ = st.update(Message::RemoteClientConnectFinished(pool, st.remote_token_revision, Err("연결 실패".to_string())));
         assert_eq!(st.remote_client_token_input, "tok-typed");
         assert!(st.busy_action.is_none());
-        let _ = st.update(Message::RemoteClientConnectFinished(pool, Ok("연결됨".to_string())));
+        let _ = st.update(Message::RemoteClientConnectFinished(pool, st.remote_token_revision, Ok("연결됨".to_string())));
         assert!(st.remote_client_token_input.is_empty());
 
         // ActionFinished clears the busy indicator and with it any modal ownership.
@@ -4787,19 +4904,20 @@ mod tests {
         // A failed save keeps the text to fix and retry.
         let _ = st.update(Message::RemoteAllowLoginFinished(
             pool,
+            st.remote_login_revision,
             Err("설정 저장 실패".to_string()),
         ));
         assert_eq!(st.remote_allow_login_input, "me@example.com");
         assert!(st.busy_action.is_none());
         assert!(st.toast.as_ref().is_some_and(|t| t.is_error));
         // A saved one clears it.
-        let _ = st.update(Message::RemoteAllowLoginFinished(pool, Ok("추가했습니다".to_string())));
+        let _ = st.update(Message::RemoteAllowLoginFinished(pool, st.remote_login_revision, Ok("추가했습니다".to_string())));
         assert!(st.remote_allow_login_input.is_empty());
         assert!(st.toast.as_ref().is_some_and(|t| !t.is_error));
         // A late success for a pool no longer selected leaves the new pool's typing alone.
         let _ = st.update(Message::SelectPool(PoolKind::Codex));
         let _ = st.update(Message::RemoteAllowLoginChanged("other@example.com".to_string()));
-        let _ = st.update(Message::RemoteAllowLoginFinished(pool, Ok("추가했습니다".to_string())));
+        let _ = st.update(Message::RemoteAllowLoginFinished(pool, st.remote_login_revision, Ok("추가했습니다".to_string())));
         assert_eq!(st.remote_allow_login_input, "other@example.com");
     }
 
@@ -4812,12 +4930,13 @@ mod tests {
         // The user switches pools and starts typing a token there before the result arrives.
         let _ = st.update(Message::SelectPool(PoolKind::Codex));
         let _ = st.update(Message::RemoteClientTokenChanged("tok-codex".to_string()));
-        let _ = st.update(Message::RemoteClientConnectFinished(first, Ok("연결됨".to_string())));
+        let _ = st.update(Message::RemoteClientConnectFinished(first, st.remote_token_revision, Ok("연결됨".to_string())));
         assert_eq!(st.remote_client_token_input, "tok-codex");
         assert!(st.busy_action.is_none());
         // The current pool's own success clears it.
         let _ = st.update(Message::RemoteClientConnectFinished(
             PoolKind::Codex,
+            st.remote_token_revision,
             Ok("연결됨".to_string()),
         ));
         assert!(st.remote_client_token_input.is_empty());
@@ -4875,7 +4994,7 @@ mod tests {
             enabled: false,
             ..SharedByokViewState::default()
         };
-        let _ = st.update(Message::SharedByokActionFinished("껐습니다".to_string(), Ok(off)));
+        let _ = st.update(Message::SharedByokActionFinished(None, "껐습니다".to_string(), Ok(off)));
         assert!(!st.shared_byok.enabled);
         assert_eq!(st.shared_auth_user_input, "typing");
     }
@@ -5836,6 +5955,94 @@ mod tests {
     }
 
     #[test]
+    fn restart_does_not_race_a_quit_timer_or_a_preference_write() {
+        let mut st = update_state(true);
+        st.self_update.stage = UpdateStage::Ready { version: "2.0.21".into() };
+        let _ = st.update(Message::StartCliInstall(PoolKind::Grok));
+        let _ = st.update(Message::QuitApp);
+        assert_eq!(st.update(Message::RestartForUpdate).units(), 0);
+        assert!(!st.self_update.restarting);
+
+        let mut st = update_state(true);
+        st.self_update.stage = UpdateStage::Ready { version: "2.0.21".into() };
+        let _ = st.update(Message::ToggleAutoUpdate(false));
+        assert_eq!(st.update(Message::RestartForUpdate).units(), 0);
+        let _ = st.update(Message::AutoUpdateSaved(Ok(())));
+        assert!(st.update(Message::RestartForUpdate).units() > 0);
+    }
+
+    #[test]
+    fn cancelled_cli_waits_for_update_restart_but_not_for_normal_exit() {
+        for restart in [true, false] {
+            let mut st = update_state(true);
+            st.self_update.stage = UpdateStage::Ready { version: "2.0.21".to_string() };
+            let pool = PoolKind::Grok;
+            let _ = st.update(Message::StartCliInstall(pool));
+            let _ = st.update(if restart { Message::RestartForUpdate } else { Message::QuitApp });
+            if restart {
+                assert_eq!(st.update(Message::QuitApp).units(), 0);
+            }
+            let mut cancelled = cli_result(pool, false, None);
+            cancelled.cancelled = true;
+            let task = st.update(Message::CliInstallFinished(pool, Ok(cancelled)));
+            assert_eq!(task.units() > 0, !restart, "early exit during restart preparation");
+        }
+    }
+
+    #[test]
+    fn automatic_checks_wait_for_the_toggle_write_and_ignore_repeated_clicks() {
+        let mut st = update_state(false);
+        let save = st.update(Message::ToggleAutoUpdate(true));
+        assert_eq!(save.units(), 1, "only the preference write may start");
+        assert_eq!(st.update(Message::ToggleAutoUpdate(true)).units(), 0);
+        assert_eq!(st.update(Message::ToggleAutoUpdate(false)).units(), 0);
+        let _ = st.update(Message::UpdateScheduleTick);
+        assert!(!st.self_update.auto_update && !st.self_update.is_busy());
+        let _ = st.update(Message::AutoUpdateSaved(Err("읽기 전용".into())));
+        assert!(!st.self_update.auto_update && st.self_update.pending_auto_update.is_none());
+        assert!(st.self_update.auto_update_error.is_some());
+        assert_eq!(st.update(Message::ToggleAutoUpdate(true)).units(), 1);
+        let _ = st.update(Message::AutoUpdateSaved(Ok(())));
+        assert!(st.self_update.auto_update && st.self_update.check_is_auto);
+        assert!(st.self_update.auto_update_error.is_none());
+        let _ = st.update(Message::ToggleAutoUpdate(false));
+        assert!(!st.self_update.is_busy() && !st.self_update.auto_update);
+        let _ = st.update(Message::AutoUpdateSaved(Err("잠금 실패".into())));
+        assert!(st.self_update.auto_update && !st.self_update.is_busy());
+        let _ = st.update(Message::ToggleAutoUpdate(false));
+        let _ = st.update(Message::AutoUpdateSaved(Ok(())));
+        assert!(!st.self_update.auto_update && st.self_update.auto_update_error.is_none());
+    }
+
+    #[test]
+    fn always_on_refreshes_an_open_install_tab_even_on_partial_success() {
+        let mut st = AppState::initial();
+        let _ = st.update(Message::SelectNav(NavTab::Install));
+        let old = st.install_seq;
+        let _ = st.update(Message::AlwaysOnFinished(true, Ok(AlwaysOnOutcome {
+            message: "자동 시작 등록, 저장 실패".into(),
+            partial_failure: true,
+        })));
+        assert!(st.always_on && st.toast.as_ref().is_some_and(|toast| toast.is_error));
+        let latest = st.install_seq;
+        assert!(latest > old && st.install_loading);
+        let _ = st.update(Message::InstallStatusLoaded(old, Err("오래된 오류".into())));
+        assert!(st.install_loading && st.install_error.is_none());
+        let _ = st.update(Message::InstallStatusLoaded(latest, Ok(Box::new(InstallViewState {
+            bin_dir: "new".into(),
+            ..Default::default()
+        }))));
+        let _ = st.update(Message::InstallStatusLoaded(old, Ok(Box::default())));
+        assert!(!st.install_loading && st.install.bin_dir == "new");
+        let _ = st.update(Message::RefreshInstallStatus);
+        let _ = st.update(Message::InstallStatusLoaded(st.install_seq, Err("조회 거부".into())));
+        assert_eq!(st.install_error.as_deref(), Some("조회 거부"));
+        assert_eq!(st.install.bin_dir, "new", "keep the last successful read");
+        let _ = st.update(Message::RefreshInstallStatus);
+        assert!(st.install_loading && st.install_error.is_none());
+    }
+
+    #[test]
     fn restart_for_update_runs_once_and_cancels_cli_installs_first() {
         let mut st = update_state(true);
         let _ = st.update(Message::RestartForUpdate);
@@ -5854,6 +6061,46 @@ mod tests {
         st.self_update.last_check_ms = None;
         let _ = st.update(Message::UpdateScheduleTick);
         assert_eq!(st.self_update.stage, UpdateStage::Ready { version: "2.0.21".to_string() });
+    }
+
+    #[test]
+    fn a_shared_switch_does_not_discard_an_auth_draft() {
+        let mut st = AppState::initial();
+        let _ = st.update(Message::SharedByokUserChanged("next-user".into()));
+        let _ = st.update(Message::SharedByokPasswordChanged("draft".into()));
+        let _ = st.update(Message::ToggleSharedByokEnabled(false));
+        let _ = st.update(Message::SharedByokActionFinished(None, "꺼짐".into(), Ok(SharedByokViewState {
+            username: "saved".into(),
+            basic_auth_enabled: true,
+            ..Default::default()
+        })));
+        assert_eq!(st.shared_auth_user_input, "next-user");
+        assert_eq!(st.shared_auth_pass_input, "draft");
+        let _ = st.update(Message::SubmitSharedByokAuth);
+        let submitted = st.shared_auth_revision;
+        let _ = st.update(Message::SharedByokPasswordChanged("new draft".into()));
+        let _ = st.update(Message::SharedByokActionFinished(
+            Some(submitted), "저장됨".into(), Ok(SharedByokViewState::default()),
+        ));
+        assert_eq!(st.shared_auth_pass_input, "new draft");
+    }
+
+    #[test]
+    fn late_remote_success_keeps_edits_made_after_submit() {
+        let mut st = AppState::initial();
+        let pool = st.selected_pool;
+        let _ = st.update(Message::RemoteAllowLoginChanged("first@example.com".into()));
+        let _ = st.update(Message::SubmitRemoteAllowLogin);
+        let login_revision = st.remote_login_revision;
+        let _ = st.update(Message::RemoteAllowLoginChanged("next@example.com".into()));
+        let _ = st.update(Message::RemoteAllowLoginFinished(pool, login_revision, Ok("추가됨".into())));
+        assert_eq!(st.remote_allow_login_input, "next@example.com");
+        let _ = st.update(Message::RemoteClientTokenChanged("first".into()));
+        let _ = st.update(Message::SubmitRemoteClientConnect);
+        let token_revision = st.remote_token_revision;
+        let _ = st.update(Message::RemoteClientTokenChanged("next".into()));
+        let _ = st.update(Message::RemoteClientConnectFinished(pool, token_revision, Ok("연결됨".into())));
+        assert_eq!(st.remote_client_token_input, "next");
     }
 
     #[test]
