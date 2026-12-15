@@ -2384,16 +2384,34 @@ fn self_update_lock_path(dir: &Path) -> PathBuf {
     self_update_lock_dir().join(format!("self-update-{:016x}.lock", self_update_lock_key(dir)))
 }
 
+/// Try to take the exclusive OS lock on the private lock file `path` (created owner-only when
+/// missing; its parent must exist) without blocking. `Ok(None)` while another open handle —
+/// in this process or any other — holds it. The lock goes with the returned file: closing it,
+/// or the process ending, releases it (the handle is not inherited by child processes).
+/// A symlink at `path` is refused (`InvalidInput`), never followed: opening makes the file
+/// owner-only, which must not change whatever the link points to.
+pub fn try_lock_private_file(path: &Path) -> std::io::Result<Option<std::fs::File>> {
+    if path.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("lock file is a symlink: {}", path.display()),
+        ));
+    }
+    let file = imp::open_private_lock_file(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(err)) => Err(err),
+    }
+}
+
 /// Try to acquire the exclusive inter-process self-update lock for `dir` without blocking.
 pub(crate) fn try_acquire_self_update_lock(dir: &Path) -> std::io::Result<LockAcquireOutcome> {
     let lock_dir = self_update_lock_dir();
     create_private_dir_all(&lock_dir).map_err(std::io::Error::other)?;
-    let lock_path = self_update_lock_path(dir);
-    let file = imp::open_private_lock_file(&lock_path)?;
-    match file.try_lock() {
-        Ok(()) => Ok(LockAcquireOutcome::Acquired(SelfUpdateLockGuard { file })),
-        Err(std::fs::TryLockError::WouldBlock) => Ok(LockAcquireOutcome::AlreadyLocked),
-        Err(std::fs::TryLockError::Error(err)) => Err(err),
+    match try_lock_private_file(&self_update_lock_path(dir))? {
+        Some(file) => Ok(LockAcquireOutcome::Acquired(SelfUpdateLockGuard { file })),
+        None => Ok(LockAcquireOutcome::AlreadyLocked),
     }
 }
 
@@ -4369,6 +4387,28 @@ mod self_update_tests {
         assert!(!legacy_leftover.exists());
         assert!(!stamped_leftover.exists());
         assert_eq!(listing(&dir.0), vec!["teamproxy".to_string()]);
+    }
+
+    #[test]
+    fn private_lock_file_is_exclusive_per_handle_and_never_followed_through_a_symlink() {
+        let dir = fresh_dir("private-lock");
+        let lock = dir.0.join("run.lock");
+        let held = try_lock_private_file(&lock).unwrap().expect("first handle takes the lock");
+        assert!(try_lock_private_file(&lock).unwrap().is_none(), "a second handle is refused while held");
+        drop(held);
+        assert!(try_lock_private_file(&lock).unwrap().is_some(), "closing the handle releases it");
+
+        // A symlink at the lock path is refused; the file it points to keeps its mode and bytes.
+        let target = dir.0.join("user-file");
+        write(&target, b"user bytes");
+        let before = std::fs::metadata(&target).unwrap().permissions();
+        let link = create_multicall_link(&target, &dir.0, "linked.lock").unwrap();
+        if link.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
+            let err = try_lock_private_file(&link).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        }
+        assert_eq!(std::fs::metadata(&target).unwrap().permissions(), before);
+        assert_eq!(std::fs::read(&target).unwrap(), b"user bytes");
     }
 
     #[test]

@@ -9,8 +9,9 @@
 //! - Only the fixed requests pass ([`check_request`]): the agent page, the model-list
 //!   batchexecute, the XSRF token and the turn subscription under the page's RPC prefix, with
 //!   the application headers of [`ALLOWED_REQUEST_HEADERS`] only.
-//! - One `ego-browser` run at a time per process, each bounded; dropping the call kills exactly
-//!   that child.
+//! - One `ego-browser` run at a time on the machine (a process mutex, then an OS file lock
+//!   shared by every TeamProxy process), each bounded; dropping the call kills exactly that
+//!   child.
 //! - The result line is read from stdout or stderr (macOS `ego-browser` 2.2.1 prints
 //!   `console.log` to stderr); both streams are drained at once and capped.
 
@@ -41,8 +42,11 @@ const START_SLACK: Duration = Duration::from_secs(20);
 const MAX_OUTPUT: u64 = 48 * 1024 * 1024;
 const MAX_HEADER_VALUE: usize = 8 * 1024;
 
-/// One `ego-browser` run at a time in this process (the browser serves one script at a time).
+/// One `ego-browser` run at a time in this process (the browser serves one script at a time);
+/// across processes the machine run lock ([`run_lock_path`]) does the same.
 static EGO_RUN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// How often a run waiting for another process's run tries the machine run lock again.
+const RUN_LOCK_POLL: Duration = Duration::from_millis(100);
 
 const LOGIN_NEEDED: &str =
     "EGO 브라우저에서 Gemini 로그인이 필요합니다. EGO에서 Gemini에 로그인한 뒤 TeamProxy 앱의 「EGO 연결 확인」을 누르세요.";
@@ -56,6 +60,7 @@ const SPACE_IN_USE: &str =
     "EGO에 사용자가 만든 「TeamProxy Gemini」 작업 공간이 있어 건드리지 않았습니다. 그 공간을 닫거나 이름을 바꾸세요.";
 const NO_RESULT: &str = "EGO 브라우저에서 결과를 받지 못했습니다. EGO 앱이 실행 중인지 확인하세요.";
 const NOT_ALLOWED: &str = "EGO 연결이 허용하지 않는 요청입니다.";
+const RUN_LOCK_FAILED: &str = "EGO 실행 순서 잠금(설정 폴더의 teamproxy/locks/gemini-ego.lock)을 열지 못해 요청하지 않았습니다. 그 폴더와 파일이 심볼릭 링크가 아닌지, 쓸 수 있는지 확인하세요.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WebMethod {
@@ -149,6 +154,23 @@ pub struct EgoTransport {
     max_output: u64,
     /// Extra environment for the child (tests drive the fake `ego-browser` with it).
     extra_env: Vec<(String, String)>,
+    /// This machine's run lock ([`run_lock_path`]; tests use a temp path).
+    run_lock: PathBuf,
+}
+
+/// The machine-wide EGO run lock: every TeamProxy process on this machine (each Antigravity
+/// MCP server, the GUI) drives the one 「TeamProxy Gemini」 space and its single managed page,
+/// so only one may run the script at a time — two at once navigate the same page and one of
+/// them fails. Kept beside the self-update locks, never in a config or user file. The path
+/// is per user profile (the config directory: `XDG_CONFIG_HOME` or `~/.config`), like the EGO
+/// app it guards; processes of another profile do not share it. Unit tests of this crate use
+/// a per-run temp folder instead, so they never leave a lock in the real profile.
+fn run_lock_path() -> PathBuf {
+    #[cfg(test)]
+    let config_dir = std::env::temp_dir().join(format!("tp-gemini-ego-{}", std::process::id()));
+    #[cfg(not(test))]
+    let config_dir = teamproxy_platform::default_config_dir();
+    config_dir.join("teamproxy").join("locks").join("gemini-ego.lock")
 }
 
 /// The request as the script reads it (base64 JSON).
@@ -203,6 +225,7 @@ impl EgoTransport {
             start_slack: START_SLACK,
             max_output: MAX_OUTPUT,
             extra_env: Vec::new(),
+            run_lock: run_lock_path(),
         }
     }
 
@@ -292,12 +315,20 @@ impl EgoTransport {
     /// One bounded `ego-browser nodejs` run of the fixed script; the result line only.
     async fn run(&self, input: &EgoInput<'_>, limit: Duration) -> Result<EgoResult, GeminiError> {
         let script = build_script(input)?;
+        let asked = tokio::time::Instant::now();
         let _one_at_a_time = match self.busy_wait {
             None => EGO_RUN.lock().await,
             Some(wait) => tokio::time::timeout(wait, EGO_RUN.lock())
                 .await
                 .map_err(|_| GeminiError::Busy)?,
         };
+        // Then this machine's turn (other TeamProxy processes), within what is left of the
+        // caller's wait, or this run's own bound when it waits until the turn comes.
+        let machine_wait = match self.busy_wait {
+            Some(wait) => wait.saturating_sub(asked.elapsed()),
+            None => limit,
+        };
+        let _machine_turn = self.machine_turn(machine_wait).await?;
         // The switch is read after the wait for the turn, right before anything is sent.
         if let Some(gate) = &self.gate {
             gate.check()?;
@@ -349,6 +380,37 @@ impl EgoTransport {
         parse_result(&out)
             .or_else(|| parse_result(&err))
             .ok_or_else(|| GeminiError::NeedsUser(NO_RESULT.into()))
+    }
+
+    /// Holds this machine's run lock ([`run_lock_path`]) for the caller's run, waiting at most
+    /// `wait` for another process to finish its run ([`GeminiError::Busy`] after that). The OS
+    /// lock gives no wake-up, so it is tried every [`RUN_LOCK_POLL`]; dropping the call stops
+    /// the wait at once. A lock that cannot be made or taken (a symlinked folder or file, no
+    /// write access, a filesystem without locks) stops the run before anything is sent — a run
+    /// without it could race another process on the shared page.
+    async fn machine_turn(&self, wait: Duration) -> Result<std::fs::File, GeminiError> {
+        let deadline = tokio::time::Instant::now() + wait;
+        let refused = || GeminiError::NeedsUser(RUN_LOCK_FAILED.into());
+        if let Some(dir) = self.run_lock.parent() {
+            // `create_private_dir_all` makes the folder itself owner-only: never through a link.
+            if dir.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink())
+                || teamproxy_platform::create_private_dir_all(dir).is_err()
+            {
+                return Err(refused());
+            }
+        }
+        loop {
+            match teamproxy_platform::try_lock_private_file(&self.run_lock) {
+                Ok(Some(held)) => return Ok(held),
+                Ok(None) => {}
+                Err(_) => return Err(refused()),
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Err(GeminiError::Busy);
+            }
+            tokio::time::sleep(RUN_LOCK_POLL.min(deadline - now)).await;
+        }
     }
 }
 
@@ -603,6 +665,7 @@ pub(crate) mod fake {
                 (RECORD_ENV.into(), dir.path().join("record.jsonl").to_string_lossy().into_owned()),
                 (PID_ENV.into(), dir.path().join("pid").to_string_lossy().into_owned()),
             ];
+            transport.run_lock = dir.path().join("locks").join("gemini-ego.lock");
             Self { dir, transport }
         }
 
@@ -976,5 +1039,113 @@ mod tests {
             flag.load(Ordering::SeqCst).then_some(()).ok_or_else(|| "꺼짐".to_string())
         })));
         assert_eq!(within("gated on", gated.send(&page_request())).await.unwrap().status, 201);
+    }
+
+    /// Takes `fake`'s machine run lock through a handle of its own: what another TeamProxy
+    /// process (a second MCP server, the GUI) in the middle of its run looks like to this one.
+    fn hold_machine_turn(fake: &Fake) -> std::fs::File {
+        let path = &fake.transport.run_lock;
+        teamproxy_platform::create_private_dir_all(path.parent().unwrap()).unwrap();
+        teamproxy_platform::try_lock_private_file(path).unwrap().expect("the run lock is free")
+    }
+
+    /// Polls `call` once (no delay): `true` while it is still waiting.
+    async fn first_poll_pending<F: std::future::Future>(call: std::pin::Pin<&mut F>) -> bool {
+        let mut call = call;
+        std::future::poll_fn(|cx| std::task::Poll::Ready(call.as_mut().poll(cx).is_pending())).await
+    }
+
+    #[tokio::test]
+    async fn another_process_holding_the_machine_turn_keeps_this_run_from_starting() {
+        let fake = Fake::new("echo");
+        let other = hold_machine_turn(&fake);
+        // A bounded caller is told the browser is busy; no ego-browser run, nothing sent.
+        let bounded = fake.transport.clone().busy_wait(Some(NEVER_HAPPENS));
+        assert_eq!(err_of(within("busy across processes", bounded.send(&page_request())).await), GeminiError::Busy);
+        assert!(fake.records().is_empty(), "no run while another process runs");
+        // A waiting call that is dropped leaves nothing behind (no run, no lock).
+        {
+            let req = page_request();
+            let dropped = std::pin::pin!(fake.transport.send(&req));
+            assert!(first_poll_pending(dropped).await, "the call waits for the other process");
+        }
+        assert!(fake.records().is_empty(), "a dropped waiting call never ran");
+        // An unbounded caller is seen waiting, then runs once after the other process lets go.
+        let req = page_request();
+        let mut waiting = std::pin::pin!(fake.transport.send(&req));
+        assert!(first_poll_pending(waiting.as_mut()).await, "the call waits for the other process");
+        assert!(fake.records().is_empty(), "nothing sent while waiting");
+        drop(other);
+        let resp = within("turn after the other process", waiting).await.unwrap();
+        assert_eq!(resp.status, 201);
+        assert_eq!(fake.ops(), ["fetch"], "one run, the request sent once");
+        // The finished run let go of the lock too.
+        assert!(teamproxy_platform::try_lock_private_file(&fake.transport.run_lock).unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_switch_turned_off_while_another_process_runs_stops_the_run_before_anything_is_sent() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let fake = Fake::new("echo");
+        let other = hold_machine_turn(&fake);
+        let on = Arc::new(AtomicBool::new(true));
+        let flag = on.clone();
+        let gated = fake.transport.clone().gate(Some(RunGate::new(move || {
+            flag.load(Ordering::SeqCst).then_some(()).ok_or_else(|| "꺼짐".to_string())
+        })));
+        let req = page_request();
+        let mut waiting = std::pin::pin!(gated.send(&req));
+        // The call is seen waiting with the switch ON; the user turns it OFF, the other ends.
+        assert!(first_poll_pending(waiting.as_mut()).await, "the call waits for the other process");
+        on.store(false, Ordering::SeqCst);
+        drop(other);
+        let err = err_of(within("gated after the other process", waiting).await);
+        assert_eq!(err, GeminiError::Disabled("꺼짐".into()));
+        assert!(fake.records().is_empty(), "no ego-browser run, nothing sent");
+    }
+
+    #[tokio::test]
+    async fn a_run_lock_that_cannot_be_taken_stops_the_run_and_follows_no_link() {
+        let refused = GeminiError::NeedsUser(RUN_LOCK_FAILED.into());
+        // (a) The lock folder cannot be made (a file is in its place).
+        let mut fake = Fake::new("echo");
+        let blocker = fake.dir.path().join("not-a-folder");
+        std::fs::write(&blocker, b"x").unwrap();
+        fake.transport.run_lock = blocker.join("gemini-ego.lock");
+        assert_eq!(err_of(within("lock folder blocked", fake.transport.send(&page_request())).await), refused);
+        assert!(fake.records().is_empty(), "no run without the lock");
+
+        // (b) The lock file is a symlink to a user file; (c) the lock folder is a symlink to a
+        // user folder. Both refused; the targets keep their mode and contents.
+        let user = fake.dir.path().join("user");
+        std::fs::create_dir_all(&user).unwrap();
+        let user_file = user.join("notes.txt");
+        std::fs::write(&user_file, b"user bytes").unwrap();
+        let file_before = std::fs::metadata(&user_file).unwrap().permissions();
+        let dir_before = std::fs::metadata(&user).unwrap().permissions();
+        let locks = fake.dir.path().join("locks");
+        std::fs::create_dir_all(&locks).unwrap();
+        let file_link = teamproxy_platform::create_multicall_link(&user_file, &locks, "gemini-ego.lock").unwrap();
+        let dir_link = teamproxy_platform::create_multicall_link(&user, fake.dir.path(), "linked-locks").unwrap();
+        let is_link = |p: &std::path::Path| p.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink());
+        for lock in [file_link.clone(), dir_link.join("gemini-ego.lock")] {
+            // Windows makes `.cmd` shims instead of symlinks: nothing to refuse there.
+            if is_link(&file_link) && is_link(&dir_link) {
+                fake.transport.run_lock = lock;
+                assert_eq!(err_of(within("symlinked lock", fake.transport.send(&page_request())).await), refused);
+            }
+        }
+        assert!(fake.records().is_empty(), "no run without the lock");
+        assert_eq!(std::fs::metadata(&user_file).unwrap().permissions(), file_before);
+        assert_eq!(std::fs::metadata(&user).unwrap().permissions(), dir_before);
+        assert_eq!(std::fs::read(&user_file).unwrap(), b"user bytes");
+        assert_eq!(std::fs::read_dir(&user).unwrap().count(), 1, "no lock file left in the user folder");
+    }
+
+    #[test]
+    fn unit_tests_never_lock_in_the_real_profile() {
+        let path = run_lock_path();
+        assert!(path.starts_with(std::env::temp_dir()), "{}", path.display());
     }
 }
