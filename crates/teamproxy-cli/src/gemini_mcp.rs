@@ -777,6 +777,8 @@ fn cmd_relay(args: &[String], as_json: bool) -> i32 {
             let reg_path = registration::config_path();
             let mcp_reg = this_exe().and_then(|exe| registration::status(&reg_path, &exe));
             let needs_mcp_install = !mcp_reg.as_ref().is_ok_and(Registration::is_active);
+            let needs_plugin_refresh = st.installed
+                && relay::staged_plugin_needs_refresh(&teamproxy_platform::default_config_dir());
             if as_json {
                 println!(
                     "{}",
@@ -786,6 +788,7 @@ fn cmd_relay(args: &[String], as_json: bool) -> i32 {
                         "default": def_state,
                         "mcp_registration": registration_result_json(&mcp_reg),
                         "needs_mcp_install": needs_mcp_install,
+                        "needs_plugin_refresh": needs_plugin_refresh,
                     })
                 );
             } else {
@@ -815,6 +818,12 @@ fn cmd_relay(args: &[String], as_json: bool) -> i32 {
                     Err(e) => e.to_string(),
                 };
                 println!("전역 MCP({SERVER_NAME}): {mcp_label}");
+                if needs_plugin_refresh {
+                    println!(
+                        "안내: 설치된 중계 플러그인이 이전 판입니다 — `teamagy gemini-mcp accounts scan` 또는 `teamagy gemini-mcp relay install`로 새 명령(/{})과 대화 이어 쓰기 안내를 반영하세요",
+                        relay::BASE_SKILL_NEW
+                    );
+                }
                 if needs_mcp_install {
                     println!("안내: `teamagy gemini-mcp install`로 전역 MCP를 함께 등록해야 중계가 동작합니다");
                 }
