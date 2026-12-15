@@ -98,6 +98,14 @@ where
         _ => p.text_dim,
     };
     let update_status = truncate_chars(&su.status_line(), 26);
+    // A check or install the user started spins next to its (real) status line; the scheduled
+    // background one only updates the line.
+    let update_status_line: Element<'a, Message, iced::Theme, R> =
+        if crate::views::busy::user_update_running(su) {
+            crate::views::busy::inline(mode, update_status, 10)
+        } else {
+            text(update_status).size(10).color(update_status_color).into()
+        };
     let auto_update_card = container(
         column![
             row![
@@ -108,7 +116,7 @@ where
             ]
             .spacing(4)
             .align_y(Alignment::Center),
-            text(update_status).size(10).color(update_status_color),
+            update_status_line,
         ]
         .spacing(4),
     )
@@ -204,7 +212,7 @@ where
         .unwrap_or_else(|| "-".to_string());
 
     let footer_row: Element<'a, Message, iced::Theme, R> = if let Some(ref busy) = state.busy_action {
-        container(text(busy).size(10).color(p.accent))
+        container(crate::views::busy::inline(mode, busy.as_str(), 10))
             .width(Length::Fill)
             .padding([5, 8])
             .style(theme::badge_style(p.accent_soft, p.accent))

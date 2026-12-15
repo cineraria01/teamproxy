@@ -6,6 +6,7 @@ use crate::state::{
     CLI_LOG_VIEWER_LINES,
 };
 use crate::theme::{self, AppThemeMode};
+use crate::views::busy;
 use teamproxy_core::cli_tools::{ExternalCliSpec, ALL_EXTERNAL_CLIS};
 use teamproxy_core::updater::{UpdateFailureKind, UpdateStage};
 use iced::widget::{button, checkbox, column, container, row, rule, space, text};
@@ -217,6 +218,23 @@ where
     let mode = state.theme_mode;
     let p = theme::palette(mode);
     let restarting = state.self_update.restarting;
+    // While restarting, the busy strip right under this banner spins with the same job
+    // ("업데이트 적용을 위해 재시작하는 중..."), so the button only changes its label.
+    let actions = row![]
+        .spacing(10)
+        .align_y(Alignment::Center)
+        .push(
+            button(text(if restarting { "재시작하는 중..." } else { "지금 재시작하여 적용" }).size(13))
+                .padding([7, 16])
+                .style(theme::btn_primary(mode))
+                .on_press_maybe((!restarting).then_some(Message::RestartForUpdate)),
+        )
+        .push(
+            button(text("나중에").size(13))
+                .padding([7, 14])
+                .style(theme::btn_secondary(mode))
+                .on_press_maybe((!restarting).then_some(Message::DeferUpdate)),
+        );
     let banner = container(
         row![
             column![
@@ -232,14 +250,7 @@ where
             ]
             .spacing(2),
             space::horizontal(),
-            button(text(if restarting { "재시작하는 중..." } else { "지금 재시작하여 적용" }).size(13))
-                .padding([7, 16])
-                .style(theme::btn_primary(mode))
-                .on_press_maybe((!restarting).then_some(Message::RestartForUpdate)),
-            button(text("나중에").size(13))
-                .padding([7, 14])
-                .style(theme::btn_secondary(mode))
-                .on_press_maybe((!restarting).then_some(Message::DeferUpdate)),
+            actions,
         ]
         .spacing(10)
         .align_y(Alignment::Center),
@@ -304,11 +315,19 @@ fn self_update_card(state: &AppState) -> Element<'_, Message> {
         UpdateStage::Ready { .. } => p.success,
         _ => p.text_muted,
     };
-    let mut col = column![
-        header,
-        text(format!("상태: {}", su.status_line())).size(12).color(status_color),
-    ]
-    .spacing(8);
+    let status = text(format!("상태: {}", su.status_line())).size(12).color(status_color);
+    // The status line already names the step (확인 중 / 다운로드 n% / 검증 중 / 적용 중): a ring
+    // in front of it while a step the user started runs (the 6-hourly background check/install
+    // only updates the line), nothing new invented.
+    let status: Element<'_, Message> = if busy::user_update_running(su) {
+        row![busy::spinner(12.0, p.accent), status]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .into()
+    } else {
+        status.into()
+    };
+    let mut col = column![header, status].spacing(8);
     if let UpdateStage::Failed { kind, .. } = &su.stage {
         col = col.push(
             container(text(update_failure_hint(*kind)).size(12).color(p.danger))
@@ -359,7 +378,8 @@ fn external_cli_card(state: &AppState) -> Element<'_, Message> {
     let mode = state.theme_mode;
     let p = theme::palette(mode);
 
-    let header = row![
+    let scanning = state.external_cli_scan_in_flight;
+    let mut header = row![
         column![
             text("외부 AI CLI 도구 (필요한 프로그램만 원클릭 설치)").size(16).color(p.text),
             text("각 풀이 실행하는 공식 CLI를 공식 설치 스크립트로 설치합니다. 쓰는 풀의 CLI만 설치하면 됩니다.")
@@ -368,21 +388,26 @@ fn external_cli_card(state: &AppState) -> Element<'_, Message> {
         ]
         .spacing(3),
         space::horizontal(),
-        button(text(if state.external_cli_scan_in_flight { "확인 중..." } else { "상태 새로고침" }).size(12))
-            .padding([6, 12])
-            .style(theme::btn_secondary(mode))
-            .on_press_maybe((!state.external_cli_scan_in_flight).then_some(Message::RefreshExternalClis)),
     ]
     .spacing(10)
     .align_y(Alignment::Center);
+    if scanning {
+        header = header.push(busy::spinner(12.0, p.accent));
+    }
+    header = header.push(
+        button(text(if scanning { "확인 중..." } else { "상태 새로고침" }).size(12))
+            .padding([6, 12])
+            .style(theme::btn_secondary(mode))
+            .on_press_maybe((!scanning).then_some(Message::RefreshExternalClis)),
+    );
 
     let mut col = column![header].spacing(8);
     for spec in &ALL_EXTERNAL_CLIS {
         let progress = state.cli_progress(spec.pool);
         col = col.push(external_cli_row(mode, spec, state.external_clis.get(&spec.pool), progress));
     }
-    if state.external_clis.is_empty() && state.external_cli_scan_in_flight {
-        col = col.push(text("CLI 설치 상태를 확인하는 중...").size(12).color(p.text_dim));
+    if state.external_clis.is_empty() && scanning {
+        col = col.push(busy::inline(mode, "CLI 설치 상태를 확인하는 중...", 12));
     }
 
     container(col)
@@ -402,7 +427,7 @@ fn external_cli_row<'a>(
     let installed = vm.is_some_and(|v| v.installed);
 
     let badge = if progress.is_running() {
-        container(text("설치 중...").size(11).color(p.accent))
+        container(busy::inline(mode, "설치 중...", 11))
             .padding([3, 8])
             .style(theme::badge_style(p.accent_soft, p.accent))
     } else if installed {
@@ -506,7 +531,16 @@ where
     let tail = log_tail(logs, max_lines);
     let mut col = column![].spacing(1);
     if tail.is_empty() {
-        col = col.push(text("설치 프로그램 출력을 기다리는 중...").size(11).color(p.text_dim));
+        // Only a running install has no output yet (a failed one shows its log only when it
+        // has lines), so the ring here is "the installer is still starting".
+        col = col.push(
+            row![
+                busy::spinner(11.0, p.text_dim),
+                text("설치 프로그램 출력을 기다리는 중...").size(11).color(p.text_dim),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        );
     }
     for line in tail {
         col = col.push(text(line.as_str()).size(11).color(p.text_muted));
@@ -569,7 +603,7 @@ where
     match progress {
         CliInstallProgress::Running { logs, .. } => column![
             row![
-                container(text("설치 중...").size(12).color(p.accent))
+                container(busy::inline(mode, "설치 중...", 12))
                     .padding([4, 10])
                     .style(theme::badge_style(p.accent_soft, p.accent)),
                 space::horizontal(),
@@ -591,5 +625,166 @@ where
                 .on_press(Message::StartCliInstall(spec.pool)),
         ]
         .into(),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::backend::ExternalCliScan;
+    use iced::advanced::widget::Tree;
+    use iced::{Color, Theme};
+    use teamproxy_core::cli_tools::external_cli_for_pool;
+    use teamproxy_core::config::PoolKind;
+
+    /// Rotating rings (`busy::spinner`) anywhere in `el`'s widget tree.
+    pub(crate) fn spinner_count<R>(el: &Element<'_, Message, Theme, R>) -> usize
+    where
+        R: iced::advanced::Renderer,
+    {
+        fn walk(tree: &Tree, tag: iced::advanced::widget::tree::Tag) -> usize {
+            usize::from(tree.tag == tag) + tree.children.iter().map(|c| walk(c, tag)).sum::<usize>()
+        }
+        let ring: Element<'_, Message, Theme, R> = busy::spinner(1.0, Color::BLACK).into();
+        let tag = Tree::new(ring.as_widget()).tag;
+        walk(&Tree::new(el.as_widget()), tag)
+    }
+
+    fn vm(pool: PoolKind, installed: bool) -> ExternalCliStatusVm {
+        let spec = external_cli_for_pool(pool).expect("pool has a CLI");
+        ExternalCliStatusVm {
+            pool,
+            id: spec.id,
+            display_name: spec.display_name,
+            installed,
+            bin_path: None,
+            version: None,
+            installer_url: "https://example.invalid/install.sh",
+            manual_fallback_hint: "",
+            manual_install_command: String::new(),
+            required_for_login: false,
+            path_in_env: true,
+        }
+    }
+
+    #[test]
+    fn update_card_ring_shows_only_while_a_user_started_step_runs() {
+        let mut st = AppState::initial();
+        let v = || "2.0.99".to_string();
+        let running = [
+            UpdateStage::Checking,
+            UpdateStage::Downloading { version: v(), received: 10, total: Some(100) },
+            UpdateStage::Downloading { version: v(), received: 10, total: None },
+            UpdateStage::Verifying { version: v() },
+            UpdateStage::Applying { version: v() },
+        ];
+        let card_rings = |st: &AppState| spinner_count(&self_update_card(st));
+        for stage in running {
+            st.self_update.stage = stage.clone();
+            // Started by the user: ring on the status line.
+            st.self_update.check_is_auto = false;
+            st.self_update.install_is_auto = false;
+            assert_eq!(card_rings(&st), 1, "{stage:?}");
+            // The scheduled background check/install: status line only, no ring.
+            st.self_update.check_is_auto = true;
+            st.self_update.install_is_auto = true;
+            assert_eq!(card_rings(&st), 0, "background {stage:?}");
+        }
+        st.self_update.check_is_auto = false;
+        st.self_update.install_is_auto = false;
+        // Finished (success, failure, cancel → back to idle/available) or never started: no ring.
+        let done = [
+            UpdateStage::Idle,
+            UpdateStage::UpToDate { latest: v() },
+            UpdateStage::Available { version: v() },
+            UpdateStage::Ready { version: v() },
+            UpdateStage::Failed { version: None, kind: UpdateFailureKind::Network, message: "x".into() },
+        ];
+        for stage in done {
+            st.self_update.stage = stage.clone();
+            assert_eq!(card_rings(&st), 0, "{stage:?}");
+        }
+    }
+
+    /// The restart wait spins once, in the main busy strip under the banner (the real
+    /// `RestartForUpdate` path sets `busy_action`); the banner itself adds no second ring.
+    #[test]
+    fn restart_banner_leaves_the_ring_to_the_busy_strip() {
+        let mut st = AppState::initial();
+        st.self_update.stage = UpdateStage::Ready { version: "2.0.99".to_string() };
+        let banner = |st: &AppState| {
+            let el = update_banner_with_renderer::<()>(st).expect("ready banner");
+            spinner_count(&el)
+        };
+        assert_eq!(banner(&st), 0);
+        st.self_update.restarting = true;
+        st.busy_action = Some("업데이트 적용을 위해 재시작하는 중...".to_string());
+        assert_eq!(banner(&st), 0);
+    }
+
+    #[test]
+    fn cli_scan_ring_beside_the_button_and_on_the_empty_list_line() {
+        let mut st = AppState::initial();
+        st.external_cli_scan_in_flight = false;
+        assert_eq!(spinner_count(&external_cli_card(&st)), 0);
+        // First scan, nothing listed yet: ring by the button + "확인하는 중..." line.
+        st.external_cli_scan_in_flight = true;
+        assert_eq!(spinner_count(&external_cli_card(&st)), 2);
+        // Scan finished: both gone.
+        let clis = ALL_EXTERNAL_CLIS.iter().map(|s| vm(s.pool, true)).collect();
+        st.apply_external_cli_scan(1, ExternalCliScan { clis, agy_custom_oauth: false });
+        assert!(!st.external_cli_scan_in_flight);
+        assert_eq!(spinner_count(&external_cli_card(&st)), 0);
+        // A later refresh with the list shown: only the ring by the button.
+        st.external_cli_scan_in_flight = true;
+        assert_eq!(spinner_count(&external_cli_card(&st)), 1);
+    }
+
+    #[test]
+    fn cli_install_ring_while_running_and_gone_after_it_ends() {
+        let spec = external_cli_for_pool(PoolKind::Codex).expect("codex CLI");
+        let mode = AppThemeMode::Dark;
+        let missing = vm(PoolKind::Codex, false);
+        let row_rings = |p: &CliInstallProgress| {
+            spinner_count(&external_cli_row(mode, spec, Some(&missing), p))
+        };
+        let controls_rings = |p: &CliInstallProgress| {
+            spinner_count(&cli_install_controls::<()>(mode, spec, p, "원클릭 설치"))
+        };
+
+        // No output yet: badge ring + "출력을 기다리는 중..." ring.
+        let starting = CliInstallProgress::Running { logs: Vec::new(), started_at_ms: 1 };
+        assert_eq!(row_rings(&starting), 2);
+        assert_eq!(controls_rings(&starting), 2);
+        // Live output replaces the waiting line; the badge ring stays.
+        let printing = CliInstallProgress::Running {
+            logs: vec!["downloading...".to_string()],
+            started_at_ms: 1,
+        };
+        assert_eq!(row_rings(&printing), 1);
+        assert_eq!(controls_rings(&printing), 1);
+
+        let ended = [
+            CliInstallProgress::Idle,
+            CliInstallProgress::Succeeded { bin_path: None, version: None, path_hint: None },
+            CliInstallProgress::Failed { error: "취소됨".to_string(), logs: vec!["x".to_string()] },
+            CliInstallProgress::Failed { error: "실패".to_string(), logs: Vec::new() },
+        ];
+        for p in &ended {
+            assert_eq!(row_rings(p), 0, "{p:?}");
+            assert_eq!(controls_rings(p), 0, "{p:?}");
+        }
+    }
+
+    /// The whole Install tab builds in every waiting state at once.
+    #[test]
+    fn install_tab_builds_while_everything_waits() {
+        let mut st = AppState::initial();
+        st.self_update.stage = UpdateStage::Checking;
+        st.external_cli_scan_in_flight = true;
+        st.busy_action = Some("CLI 명령 및 서비스 설치 중...".to_string());
+        let el = view(&st);
+        // Update status + scan button + scan line; the busy_action strip is the root's job.
+        assert_eq!(spinner_count(&el), 3);
     }
 }

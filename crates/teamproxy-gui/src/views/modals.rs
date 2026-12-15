@@ -6,6 +6,7 @@ use crate::state::{
     Message, Toast,
 };
 use crate::theme::{self, AppThemeMode};
+use crate::views::busy;
 use crate::views::install::cli_install_controls;
 use teamproxy_core::cli_tools::{external_cli_for_pool, oauth_login_blocked_without_cli};
 use iced::widget::{button, checkbox, column, container, opaque, row, rule, space, text, text_input};
@@ -44,7 +45,7 @@ pub fn add_account_modal<'a>(
 ) -> Element<'a, Message> {
     let mode = state.theme_mode;
     let p = theme::palette(mode);
-    let busy = state.busy_action.is_some();
+    let busy = submit_busy_label(state);
     let is_waiting = matches!(modal.flow, LoginFlowState::Waiting { .. });
 
     let title = if modal.is_reauth {
@@ -138,13 +139,34 @@ pub fn add_account_modal<'a>(
     )
 }
 
+/// Why a modal's submit button (가져오기 · API 키 · 게이트웨이 키) is disabled: the running
+/// action's label — this modal's own submission ("… 추가 중...", `set_modal_busy`) or an action
+/// started before the modal opened, whose end re-enables the button just the same. Shown with a
+/// ring beside the button because the modal covers the main screen's busy strip. `None`: idle.
+fn submit_busy_label(state: &AppState) -> Option<&str> {
+    state.busy_action.as_deref()
+}
+
+/// Bottom row of a modal tab: [ring + running action] … [submit button].
+fn submit_row<'a>(
+    mode: AppThemeMode,
+    busy: Option<&'a str>,
+    submit_button: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    let mut r = row![].spacing(10).align_y(Alignment::Center);
+    if let Some(label) = busy {
+        r = r.push(busy::inline(mode, label, 12));
+    }
+    r.push(space::horizontal()).push(submit_button).into()
+}
+
 fn gateway_add_body<'a>(
     mode: AppThemeMode,
     modal: &'a AddAccountModalState,
-    busy: bool,
+    busy: Option<&'a str>,
 ) -> Element<'a, Message> {
     let p = theme::palette(mode);
-    let submit = (!busy).then_some(Message::SubmitGatewayAccount);
+    let submit = busy.is_none().then_some(Message::SubmitGatewayAccount);
     let mut preset_row = row![].spacing(8);
     for preset in GatewayPreset::ALL {
         preset_row = preset_row.push(
@@ -206,15 +228,14 @@ fn gateway_add_body<'a>(
         col = col.push(error_box(mode, format!("추가 오류: {err}")));
     }
 
-    col = col.push(
-        row![
-            space::horizontal(),
-            button(text("게이트웨이 키 추가").size(13))
-                .padding([9, 18])
-                .style(theme::btn_primary(mode))
-                .on_press_maybe(submit),
-        ],
-    );
+    col = col.push(submit_row(
+        mode,
+        busy,
+        button(text("게이트웨이 키 추가").size(13))
+            .padding([9, 18])
+            .style(theme::btn_primary(mode))
+            .on_press_maybe(submit),
+    ));
     col.into()
 }
 
@@ -367,12 +388,8 @@ fn browser_login_tab<'a>(
             supports_manual_code,
             status_text,
         } => {
-            col = col.push(
-                container(text(status_text).size(13).color(p.accent))
-                    .width(Length::Fill)
-                    .padding([10, 14])
-                    .style(theme::badge_style(p.accent_soft, p.accent)),
-            );
+            // The login is still running (browser, device code or pasted code pending).
+            col = col.push(busy::strip(mode, status_text.as_str(), 13));
 
             if let Some(code) = user_code {
                 col = col.push(
@@ -497,11 +514,11 @@ fn account_name_input<'a>(
 fn import_tab<'a>(
     mode: AppThemeMode,
     modal: &'a AddAccountModalState,
-    busy: bool,
+    busy: Option<&'a str>,
 ) -> Element<'a, Message> {
     let p = theme::palette(mode);
     let hint = default_import_hint(modal.pool);
-    let submit = (!busy).then_some(Message::SubmitImportAccount);
+    let submit = busy.is_none().then_some(Message::SubmitImportAccount);
     let mut col = column![
         text(format!("기본 가져오기 경로: {hint}"))
             .size(12)
@@ -523,25 +540,24 @@ fn import_tab<'a>(
         col = col.push(error_box(mode, format!("가져오기 오류: {err}")));
     }
 
-    col = col.push(
-        row![
-            space::horizontal(),
-            button(text("기존 CLI 로그인 가져오기").size(13))
-                .padding([9, 18])
-                .style(theme::btn_primary(mode))
-                .on_press_maybe(submit),
-        ],
-    );
+    col = col.push(submit_row(
+        mode,
+        busy,
+        button(text("기존 CLI 로그인 가져오기").size(13))
+            .padding([9, 18])
+            .style(theme::btn_primary(mode))
+            .on_press_maybe(submit),
+    ));
     col.into()
 }
 
 fn api_key_tab<'a>(
     mode: AppThemeMode,
     modal: &'a AddAccountModalState,
-    busy: bool,
+    busy: Option<&'a str>,
 ) -> Element<'a, Message> {
     let p = theme::palette(mode);
-    let submit = (!busy).then_some(Message::SubmitApiKeyAccount);
+    let submit = busy.is_none().then_some(Message::SubmitApiKeyAccount);
     let mut col = column![
         text("계정 이름").size(12).color(p.text_muted),
         text_input("예: claude-api-1", &modal.account_name)
@@ -571,15 +587,14 @@ fn api_key_tab<'a>(
         col = col.push(error_box(mode, format!("추가 오류: {err}")));
     }
 
-    col = col.push(
-        row![
-            space::horizontal(),
-            button(text("API 키 계정 추가").size(13))
-                .padding([9, 18])
-                .style(theme::btn_primary(mode))
-                .on_press_maybe(submit),
-        ],
-    );
+    col = col.push(submit_row(
+        mode,
+        busy,
+        button(text("API 키 계정 추가").size(13))
+            .padding([9, 18])
+            .style(theme::btn_primary(mode))
+            .on_press_maybe(submit),
+    ));
     col.into()
 }
 
@@ -674,5 +689,102 @@ mod tests {
         assert!(browser_login_submit(&modal).is_none());
         modal.flow = LoginFlowState::Error("x".to_string());
         assert!(matches!(browser_login_submit(&modal), Some(Message::StartBrowserLogin)));
+    }
+
+    use crate::backend::LoginStreamEvent;
+    use crate::views::install::tests::spinner_count;
+
+    fn state_with_modal(pool: PoolKind, tab: AddAccountTab) -> AppState {
+        let mut st = AppState::initial();
+        let mut modal = AddAccountModalState::new(pool, "acct-1".to_string(), 1);
+        modal.tab = tab;
+        st.add_modal = Some(modal);
+        st
+    }
+
+    fn modal_rings(st: &AppState) -> usize {
+        spinner_count(&add_account_modal(st, st.add_modal.as_ref().expect("modal open")))
+    }
+
+    fn finish_submission(st: &mut AppState, res: Result<String, String>) {
+        let seq = st.add_modal.as_ref().expect("modal open").seq;
+        let _ = st.update(Message::LoginEvent(seq, LoginStreamEvent::Finished(res)));
+    }
+
+    #[test]
+    fn login_waiting_badge_spins_until_the_login_ends() {
+        let mut st = state_with_modal(PoolKind::Anthropic, AddAccountTab::Browser);
+        assert_eq!(modal_rings(&st), 0, "idle");
+        st.add_modal.as_mut().unwrap().flow = LoginFlowState::Waiting {
+            auth_url: Some("https://example.invalid/auth".to_string()),
+            user_code: Some("ABCD-1234".to_string()),
+            supports_manual_code: true,
+            status_text: "브라우저에서 로그인을 기다리는 중...".to_string(),
+        };
+        assert_eq!(modal_rings(&st), 1, "waiting");
+        // Failure: error box, no ring.
+        finish_submission(&mut st, Err("거부됨".to_string()));
+        assert!(matches!(st.add_modal.as_ref().unwrap().flow, LoginFlowState::Error(_)));
+        assert_eq!(modal_rings(&st), 0, "after error");
+    }
+
+    #[test]
+    fn modal_submit_shows_its_running_action_beside_the_button() {
+        let cases = [
+            (PoolKind::Anthropic, AddAccountTab::Import, Message::SubmitImportAccount, "기존 CLI 로그인 가져오는 중..."),
+            (PoolKind::Anthropic, AddAccountTab::ApiKey, Message::SubmitApiKeyAccount, "API 키 계정 추가 중..."),
+            (PoolKind::Gateway, AddAccountTab::Browser, Message::SubmitGatewayAccount, "게이트웨이 키 추가 중..."),
+        ];
+        for (pool, tab, submit, label) in cases {
+            // Failure keeps the modal open: the ring goes, the error shows.
+            let mut st = state_with_modal(pool, tab);
+            assert_eq!(submit_busy_label(&st), None);
+            assert_eq!(modal_rings(&st), 0, "{label} idle");
+            let _ = st.update(submit.clone());
+            assert!(st.modal_busy_owned);
+            assert_eq!(submit_busy_label(&st), Some(label));
+            assert_eq!(modal_rings(&st), 1, "{label} running");
+            finish_submission(&mut st, Err("실패".to_string()));
+            assert_eq!(submit_busy_label(&st), None, "{label} failed");
+            assert_eq!(modal_rings(&st), 0, "{label} failed");
+
+            // Success closes the modal and releases the busy label with it.
+            let mut st = state_with_modal(pool, tab);
+            let _ = st.update(submit.clone());
+            finish_submission(&mut st, Ok("추가됨".to_string()));
+            assert!(st.add_modal.is_none() && st.busy_action.is_none(), "{label} ok");
+
+            // Cancel (closing the modal mid-submission) releases it too.
+            let mut st = state_with_modal(pool, tab);
+            let _ = st.update(submit);
+            let _ = st.update(Message::CloseAddAccountModal);
+            assert!(st.add_modal.is_none() && st.busy_action.is_none(), "{label} closed");
+        }
+    }
+
+    /// An action started before the modal opened keeps the submit button disabled; the modal
+    /// says which one (the main screen's busy strip is under the backdrop).
+    #[test]
+    fn modal_explains_a_disabled_submit_during_another_action() {
+        let mut st = state_with_modal(PoolKind::Anthropic, AddAccountTab::Import);
+        st.busy_action = Some("서버 시작 중...".to_string());
+        assert!(!st.modal_busy_owned);
+        assert_eq!(submit_busy_label(&st), Some("서버 시작 중..."));
+        assert_eq!(modal_rings(&st), 1);
+        let _ = st.update(Message::ActionFinished(Ok("시작됨".to_string())));
+        assert_eq!(submit_busy_label(&st), None);
+        assert_eq!(modal_rings(&st), 0);
+    }
+
+    /// The confirm dialog closes on 진행 and the main screen's busy strip takes over.
+    #[test]
+    fn confirm_modal_hands_its_wait_to_the_main_busy_strip() {
+        let mut st = AppState::initial();
+        let action = ConfirmAction::UninstallAll { purge: false };
+        assert_eq!(spinner_count(&confirm_modal(st.theme_mode, &action)), 0);
+        st.confirm_modal = Some(action);
+        let _ = st.update(Message::ConfirmModalProceed);
+        assert!(st.confirm_modal.is_none());
+        assert_eq!(st.busy_action.as_deref(), Some("CLI 및 서비스 제거 중..."));
     }
 }
