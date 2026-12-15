@@ -3,9 +3,9 @@
 use crate::backend::{
     self, AccountCardVm, AlwaysOnOutcome, ByokActionOutcome, CliInstallResultVm,
     DashboardSnapshot, EgoCheckOutcome, ExternalCliScan, ExternalCliStatusVm,
-    GeminiAccountsScanOutcome, GeminiMcpRegistration, GeminiMcpStatusVm, InstallViewState,
-    LoginStreamEvent, PoolDetailSnapshot, PoolOverview, SelfUpdatePhase, SelfUpdateProgress,
-    SharedByokViewState, APP_VERSION,
+    GeminiAccountsScanOutcome, GeminiMcpRegistration, GeminiMcpStatusVm, GeminiScanSetupOutcome,
+    InstallViewState, LoginStreamEvent, PoolDetailSnapshot, PoolOverview, SelfUpdatePhase,
+    SelfUpdateProgress, SharedByokViewState, APP_VERSION,
 };
 use crate::theme::AppThemeMode;
 use crate::tray::{self, SystemTrayHandle, TrayCommand};
@@ -591,6 +591,7 @@ pub enum GeminiAccountsScanState {
         ready: usize,
         needs_login: usize,
         failed: usize,
+        setup: Option<GeminiScanSetupOutcome>,
     },
     Unavailable(String),
     Failed(String),
@@ -647,7 +648,10 @@ impl GeminiMcpUi {
             return;
         }
         self.reading = false;
-        self.registration = Some(status.registration);
+        let scanning = matches!(self.accounts_scan, GeminiAccountsScanState::Scanning);
+        if !scanning {
+            self.registration = Some(status.registration);
+        }
         // A finished check or scan knows better than the path lookup until the next check/scan.
         if !matches!(self.ego, EgoCheckState::Done(_))
             && !matches!(
@@ -657,10 +661,10 @@ impl GeminiMcpUi {
         {
             self.ego_installed = Some(status.ego_installed);
         }
-        if !self.account_busy && !matches!(self.accounts_scan, GeminiAccountsScanState::Scanning) {
+        if !self.account_busy && !scanning {
             self.accounts = Some(status.accounts);
         }
-        if self.relay_action.is_none() {
+        if self.relay_action.is_none() && !scanning {
             self.relay = Some(status.relay);
         }
         if !self.relay_default_busy {
@@ -668,9 +672,12 @@ impl GeminiMcpUi {
         }
     }
 
-    /// Starts 등록/해제 unless one runs (a running read is superseded); returns its id.
+    /// Starts 등록/해제 unless one or an EGO account scan runs (a running read is superseded);
+    /// returns its id.
     pub fn begin_action(&mut self, action: GeminiRegAction) -> Option<u64> {
-        if self.action.is_some() {
+        if self.action.is_some()
+            || matches!(self.accounts_scan, GeminiAccountsScanState::Scanning)
+        {
             return None;
         }
         self.reading = false;
@@ -719,12 +726,14 @@ impl GeminiMcpUi {
         }
     }
 
-    /// Starts an EGO multi-profile scan unless a scan, EGO check, account edit, or relay
-    /// install/uninstall runs (only the button calls this). Supersedes any in-flight status read.
+    /// Starts an EGO multi-profile scan unless a scan, EGO check, account edit, MCP registration
+    /// write, or relay install/uninstall runs (only the button calls this). Supersedes any
+    /// in-flight status read.
     pub fn begin_scan(&mut self) -> bool {
         if matches!(self.accounts_scan, GeminiAccountsScanState::Scanning)
             || self.ego == EgoCheckState::Checking
             || self.account_busy
+            || self.action.is_some()
             || self.relay_action.is_some()
         {
             return false;
@@ -742,8 +751,9 @@ impl GeminiMcpUi {
                 ready,
                 needs_login,
                 failed,
+                registration,
                 relay,
-                relay_warning: _,
+                setup,
             } => {
                 self.ego_installed = Some(true);
                 self.accounts = Some(Ok(accounts));
@@ -751,7 +761,13 @@ impl GeminiMcpUi {
                     ready,
                     needs_login,
                     failed,
+                    setup,
                 };
+                if let Some(reg) = registration {
+                    if self.action.is_none() {
+                        self.registration = Some(reg);
+                    }
+                }
                 if let Some(st) = relay {
                     if self.relay_action.is_none() {
                         self.relay = Some(st);
@@ -2580,36 +2596,17 @@ impl AppState {
             Message::GeminiAccountsScanFinished(outcome) => {
                 let (toast_msg, is_error) = match &outcome {
                     GeminiAccountsScanOutcome::Done {
-                        accounts,
                         ready,
                         needs_login,
                         failed,
-                        relay,
-                        relay_warning,
-                    } => {
-                        let mut parts = vec![
-                            format!("EGO 프로필 {}개 확인됨", accounts.len()),
-                            format!("정상 {ready}"),
-                        ];
-                        if *needs_login > 0 {
-                            parts.push(format!("로그인 필요 {needs_login}"));
-                        }
-                        if *failed > 0 {
-                            parts.push(format!("오류 {failed}"));
-                        }
-                        if let Some(st) = relay {
-                            if !st.model_commands.is_empty() {
-                                parts.push(format!(
-                                    "모델 바로가기 {}개 갱신",
-                                    st.model_commands.len()
-                                ));
-                            }
-                        }
-                        if let Some(warn) = relay_warning {
-                            parts.push(format!("중계 바로가기 갱신 실패: {warn}"));
-                        }
-                        (parts.join(" · "), relay_warning.is_some())
-                    }
+                        setup,
+                        ..
+                    } => backend::format_gemini_scan_summary(
+                        *ready,
+                        *needs_login,
+                        *failed,
+                        setup.as_ref(),
+                    ),
                     GeminiAccountsScanOutcome::Unavailable(msg)
                     | GeminiAccountsScanOutcome::Failed(msg) => (msg.clone(), true),
                 };
@@ -6414,11 +6411,34 @@ mod tests {
         let _ = st.update(Message::SelectPool(PoolKind::Agy));
         assert_eq!(st.gemini_mcp.accounts_scan, GeminiAccountsScanState::Idle);
 
-        // Starting a scan prevents both a second scan and a concurrent EGO check.
+        // Starting a scan prevents a second scan, concurrent EGO check, MCP register/unregister,
+        // and relay install/uninstall.
         let _ = st.update(Message::GeminiAccountsScan);
         assert_eq!(st.gemini_mcp.accounts_scan, GeminiAccountsScanState::Scanning);
         assert!(!st.gemini_mcp.begin_scan(), "second scan while running is ignored");
         assert!(!st.gemini_mcp.begin_check(), "EGO check while scanning is ignored");
+        assert!(
+            st.gemini_mcp.begin_action(GeminiRegAction::Register).is_none(),
+            "MCP register while scanning is ignored"
+        );
+        assert!(
+            st.gemini_mcp.begin_action(GeminiRegAction::Unregister).is_none(),
+            "MCP unregister while scanning is ignored"
+        );
+        assert!(
+            !st.gemini_mcp.begin_relay_action(GeminiRelayAction::Install),
+            "relay install while scanning is ignored"
+        );
+        assert!(
+            !st.gemini_mcp.begin_relay_action(GeminiRelayAction::Uninstall),
+            "relay uninstall while scanning is ignored"
+        );
+        let _ = st.update(Message::GeminiMcpRegister);
+        let _ = st.update(Message::GeminiMcpUnregister);
+        let _ = st.update(Message::GeminiRelayInstall);
+        let _ = st.update(Message::GeminiRelayUninstall);
+        assert_eq!(st.gemini_mcp.action, None);
+        assert_eq!(st.gemini_mcp.relay_action, None);
 
         let _ = st.update(Message::GeminiAccountsScanFinished(
             GeminiAccountsScanOutcome::Unavailable("EGO 없음".into()),
@@ -6430,10 +6450,23 @@ mod tests {
         );
         assert!(st.toast.as_ref().unwrap().is_error);
 
-        // An EGO check running blocks a scan too.
+        // An EGO check or MCP register/unregister running blocks a scan too.
         let _ = st.update(Message::GeminiEgoCheck);
         assert!(!st.gemini_mcp.begin_scan(), "scan while checking EGO is ignored");
         let _ = st.update(Message::GeminiEgoCheckFinished(EgoCheckOutcome::Ready { models: 2 }));
+
+        let _ = st.update(Message::GeminiMcpRegister);
+        let reg_seq = st.gemini_mcp.seq;
+        assert!(!st.gemini_mcp.begin_scan(), "scan while registering MCP is ignored");
+        let _ = st.update(Message::GeminiAccountsScan);
+        assert_eq!(st.gemini_mcp.accounts_scan, GeminiAccountsScanState::Unavailable("EGO 없음".into()));
+        let _ = st.update(Message::GeminiMcpActionFinished(
+            reg_seq,
+            Ok(Some(Registration::Registered {
+                current: true,
+                disabled: false,
+            })),
+        ));
 
         // Completed scan sets ego_installed = true and updates accounts list.
         let acc = sample_gemini_account("Profile A", "알파", 1, true);
@@ -6444,8 +6477,9 @@ mod tests {
                 ready: 1,
                 needs_login: 0,
                 failed: 0,
+                registration: None,
                 relay: None,
-                relay_warning: None,
+                setup: None,
             },
         ));
         assert_eq!(st.gemini_mcp.ego_installed, Some(true));
@@ -6456,6 +6490,7 @@ mod tests {
                 ready: 1,
                 needs_login: 0,
                 failed: 0,
+                setup: None,
             }
         );
         let toast = st.toast.as_ref().unwrap();
@@ -6463,10 +6498,12 @@ mod tests {
     }
 
     #[test]
-    fn accounts_scan_refreshes_relay_model_commands_and_toast() {
+    fn accounts_scan_updates_registration_relay_and_single_line_toast() {
+        use crate::backend::{ScanMcpSetup, ScanRelaySetup};
+
         let mut st = AppState::initial();
         let _ = st.update(Message::SelectPool(PoolKind::Agy));
-        let initial_relay = sample_relay(true, true, true);
+        let initial_relay = sample_relay(true, false, false);
         let _ = st.update(Message::GeminiMcpStatusLoaded(
             1,
             Box::new(GeminiMcpStatusVm {
@@ -6478,40 +6515,55 @@ mod tests {
             }),
         ));
         assert_eq!(st.gemini_mcp.relay, Some(initial_relay));
+        assert_eq!(st.gemini_mcp.relay_default, Some(RelaySessionState::default()));
 
         let acc = sample_gemini_account("Profile A", "알파", 1, true);
-        let mut refreshed_relay = sample_relay(true, true, true);
-        refreshed_relay.model_commands = vec![
+        let active_reg = Registration::Registered {
+            current: true,
+            disabled: false,
+        };
+        let mut installed_relay = sample_relay(true, true, true);
+        installed_relay.model_commands = vec![
             "/gemini-web-auto".to_string(),
             "/gemini-web-carbon".to_string(),
             "/gemini-web-neon".to_string(),
         ];
 
+        // 1) First scan: registers MCP + installs relay in one pass and updates both card fields.
         let _ = st.update(Message::GeminiAccountsScan);
-        // Scanning must reject concurrent relay install/uninstall.
+        // Scanning must reject concurrent MCP register/unregister and relay install/uninstall.
+        assert!(st.gemini_mcp.begin_action(GeminiRegAction::Register).is_none());
+        assert!(st.gemini_mcp.begin_action(GeminiRegAction::Unregister).is_none());
         assert!(!st.gemini_mcp.begin_relay_action(GeminiRelayAction::Uninstall));
         assert!(!st.gemini_mcp.begin_relay_action(GeminiRelayAction::Install));
+        let setup_fresh = GeminiScanSetupOutcome {
+            mcp: ScanMcpSetup::Registered,
+            relay: Some(ScanRelaySetup::Installed { model_commands: 3 }),
+        };
         let _ = st.update(Message::GeminiAccountsScanFinished(
             GeminiAccountsScanOutcome::Done {
                 accounts: vec![acc.clone()],
                 ready: 1,
                 needs_login: 0,
                 failed: 0,
-                relay: Some(refreshed_relay.clone()),
-                relay_warning: None,
+                registration: Some(Ok(Some(active_reg.clone()))),
+                relay: Some(installed_relay.clone()),
+                setup: Some(setup_fresh),
             },
         ));
         assert_eq!(st.gemini_mcp.accounts, Some(Ok(vec![acc.clone()])));
-        assert_eq!(st.gemini_mcp.relay, Some(refreshed_relay.clone()));
+        assert_eq!(st.gemini_mcp.registration, Some(Ok(Some(active_reg.clone()))));
+        assert_eq!(st.gemini_mcp.relay, Some(installed_relay.clone()));
+        assert_eq!(
+            st.gemini_mcp.relay_default,
+            Some(RelaySessionState::default()),
+            "scan must never touch always-relay default"
+        );
         let toast = st.toast.as_ref().unwrap();
         assert!(!toast.is_error);
-        assert!(
-            toast.message.contains("모델 바로가기 3개 갱신"),
-            "{}",
-            toast.message
-        );
+        assert_eq!(toast.message, "계정 1개 · MCP 등록함 · 중계 설치함(명령 3개)");
 
-        // Scan finishing with relay: None keeps existing relay state and omits shortcut count.
+        // 2) Already configured scan: reports "이미 설정됨 · 명령 갱신".
         let _ = st.update(Message::GeminiAccountsScan);
         let _ = st.update(Message::GeminiAccountsScanFinished(
             GeminiAccountsScanOutcome::Done {
@@ -6519,21 +6571,22 @@ mod tests {
                 ready: 1,
                 needs_login: 0,
                 failed: 0,
-                relay: None,
-                relay_warning: None,
+                registration: Some(Ok(Some(active_reg.clone()))),
+                relay: Some(installed_relay.clone()),
+                setup: Some(GeminiScanSetupOutcome {
+                    mcp: ScanMcpSetup::AlreadyConfigured,
+                    relay: Some(ScanRelaySetup::Refreshed { model_commands: 3 }),
+                }),
             },
         ));
-        assert_eq!(st.gemini_mcp.relay, Some(refreshed_relay.clone()));
         let toast = st.toast.as_ref().unwrap();
         assert!(!toast.is_error);
-        assert!(
-            !toast.message.contains("모델 바로가기"),
-            "{}",
-            toast.message
-        );
+        assert_eq!(toast.message, "계정 1개 · 이미 설정됨 · 명령 갱신(3개)");
 
-        // Scan finishing with a relay refresh failure surfaces a visible error toast while keeping
-        // the newly scanned accounts.
+        // 3) MCP failure stops before relay and shows error toast + conflict registration.
+        let conflict = Registration::Conflict {
+            reason: "다른 항목".to_string(),
+        };
         let _ = st.update(Message::GeminiAccountsScan);
         let _ = st.update(Message::GeminiAccountsScanFinished(
             GeminiAccountsScanOutcome::Done {
@@ -6541,20 +6594,68 @@ mod tests {
                 ready: 1,
                 needs_login: 0,
                 failed: 0,
+                registration: Some(Ok(Some(conflict.clone()))),
                 relay: None,
-                relay_warning: Some("agy 검증 실패".to_string()),
+                setup: Some(GeminiScanSetupOutcome {
+                    mcp: ScanMcpSetup::Failed("다른 항목".to_string()),
+                    relay: None,
+                }),
+            },
+        ));
+        assert_eq!(st.gemini_mcp.registration, Some(Ok(Some(conflict))));
+        assert_eq!(st.gemini_mcp.relay, Some(installed_relay.clone()));
+        let toast = st.toast.as_ref().unwrap();
+        assert!(toast.is_error);
+        assert_eq!(toast.message, "계정 1개 · MCP 등록 실패: 다른 항목");
+
+        // 4) Relay refresh failure shows error toast while keeping accounts.
+        let _ = st.update(Message::GeminiAccountsScan);
+        let _ = st.update(Message::GeminiAccountsScanFinished(
+            GeminiAccountsScanOutcome::Done {
+                accounts: vec![acc.clone()],
+                ready: 1,
+                needs_login: 0,
+                failed: 0,
+                registration: Some(Ok(Some(active_reg.clone()))),
+                relay: None,
+                setup: Some(GeminiScanSetupOutcome {
+                    mcp: ScanMcpSetup::AlreadyConfigured,
+                    relay: Some(ScanRelaySetup::RefreshFailed("agy 검증 실패".to_string())),
+                }),
             },
         ));
         let toast = st.toast.as_ref().unwrap();
         assert!(toast.is_error);
-        assert!(
-            toast.message.contains("중계 바로가기 갱신 실패: agy 검증 실패"),
-            "{}",
-            toast.message
+        assert_eq!(
+            toast.message,
+            "계정 1개 · 이미 설정됨 · 중계 명령 갱신 실패: agy 검증 실패"
         );
 
-        // Running a relay action blocks concurrent scans, and any late scan result must not
-        // overwrite `self.relay` while a relay action is still in flight.
+        // 5) Missing agy skips relay with non-error notice toast.
+        let _ = st.update(Message::GeminiAccountsScan);
+        let _ = st.update(Message::GeminiAccountsScanFinished(
+            GeminiAccountsScanOutcome::Done {
+                accounts: vec![acc.clone()],
+                ready: 1,
+                needs_login: 0,
+                failed: 0,
+                registration: Some(Ok(Some(active_reg))),
+                relay: Some(sample_relay(false, false, false)),
+                setup: Some(GeminiScanSetupOutcome {
+                    mcp: ScanMcpSetup::Registered,
+                    relay: Some(ScanRelaySetup::SkippedNoAgy),
+                }),
+            },
+        ));
+        let toast = st.toast.as_ref().unwrap();
+        assert!(!toast.is_error);
+        assert_eq!(
+            toast.message,
+            "계정 1개 · MCP 등록함 · Antigravity가 없어 중계 설치를 건너뜀"
+        );
+
+        // 6) Running a relay action blocks concurrent scans, and any late scan result must not
+        //    overwrite `self.relay` while a relay action is still in flight.
         let _ = st.update(Message::GeminiRelayInstall);
         assert!(!st.gemini_mcp.begin_scan());
         let stale_relay = sample_relay(true, false, false);
@@ -6563,15 +6664,16 @@ mod tests {
             ready: 1,
             needs_login: 0,
             failed: 0,
+            registration: None,
             relay: Some(stale_relay),
-            relay_warning: None,
+            setup: None,
         });
         assert_eq!(
             st.gemini_mcp.relay,
-            Some(refreshed_relay.clone()),
+            Some(sample_relay(false, false, false)),
             "scan result must not overwrite relay while relay_action is active"
         );
-        let _ = st.update(Message::GeminiRelayActionFinished(Ok(refreshed_relay)));
+        let _ = st.update(Message::GeminiRelayActionFinished(Ok(installed_relay)));
         let toast = st.toast.as_ref().unwrap();
         assert!(!toast.is_error);
         assert!(toast.message.contains("/gemini-web-effort"), "{}", toast.message);
@@ -6807,8 +6909,9 @@ mod tests {
                 ready: 2,
                 needs_login: 0,
                 failed: 0,
+                registration: None,
                 relay: None,
-                relay_warning: None,
+                setup: None,
             },
         ));
         assert!(!st.gemini_mcp.reading);

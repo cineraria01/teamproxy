@@ -7,7 +7,7 @@
 //! performs read-only status checks (registration, saved accounts registry, EGO binary lookup,
 //! and Antigravity relay plugin status).
 
-use crate::backend::EgoCheckOutcome;
+use crate::backend::{format_gemini_scan_summary, EgoCheckOutcome, ScanRelaySetup};
 use crate::state::{
     EgoCheckState, GeminiAccountsScanState, GeminiMcpUi, GeminiRegAction, GeminiRelayAction,
     Message,
@@ -21,6 +21,8 @@ use teamproxy_core::gemini_mcp::{AccountHealth, AccountPublicView};
 
 const INTRO: &str = "Antigravity가 Gemini 웹 에이전트에 일을 맡길 수 있게 MCP로 연결합니다. 로그인은 EGO 브라우저에서 직접 합니다(TeamProxy는 로그인 정보를 보지 않습니다).";
 const NO_SERVER_NOTE: &str = "TeamProxy 서버를 켜지 않아도 동작합니다.";
+const SCAN_AUTO_SETUP_NOTE: &str =
+    "계정 찾기는 빠진 MCP 등록·중계 설치도 함께 합니다(끄려면 해제 버튼)";
 const AFTER_REGISTER: &str = "Antigravity를 다시 열고 /mcp에서 도구 5개가 보이면 위임할 수 있습니다.";
 const ACCOUNTS_EMPTY_NOTE: &str =
     "등록된 계정 없음 · 「EGO에서 계정 찾기」로 EGO의 모든 프로필을 등록할 수 있습니다.";
@@ -149,23 +151,24 @@ fn scan_line(ui: &GeminiMcpUi) -> Option<(String, Tone)> {
             ready,
             needs_login,
             failed,
+            setup,
         } => {
-            let total = ready + needs_login + failed;
-            let mut parts = vec![format!("프로필 {total}개 확인됨"), format!("정상 {ready}")];
-            if *needs_login > 0 {
-                parts.push(format!("로그인 필요 {needs_login}"));
-            }
-            if *failed > 0 {
-                parts.push(format!("오류 {failed}"));
-            }
-            let tone = if *ready > 0 && *needs_login == 0 && *failed == 0 {
+            let (line, has_error) =
+                format_gemini_scan_summary(*ready, *needs_login, *failed, setup.as_ref());
+            let has_skip = matches!(
+                setup.as_ref().and_then(|s| s.relay.as_ref()),
+                Some(ScanRelaySetup::SkippedNoAgy)
+            );
+            let tone = if has_error {
+                Tone::Bad
+            } else if *ready > 0 && *needs_login == 0 && *failed == 0 && !has_skip {
                 Tone::Good
             } else if *ready > 0 || *needs_login > 0 {
                 Tone::Attention
             } else {
                 Tone::Bad
             };
-            Some((parts.join(" · "), tone))
+            Some((line, tone))
         }
         GeminiAccountsScanState::Unavailable(_) => Some((
             "EGO 브라우저가 필요합니다 · 설치한 뒤 「EGO에서 계정 찾기」를 누르세요".to_string(),
@@ -353,12 +356,13 @@ pub(crate) fn card_model(ui: &GeminiMcpUi) -> CardModel {
         relay_default_label,
         relay_default_enabled,
         check_enabled: !ego_busy,
-        scan_enabled: !ego_busy && !ui.account_busy && relay_idle,
+        scan_enabled: !ego_busy && !ui.account_busy && idle && relay_idle,
         recheck_enabled: idle && !ui.reading,
         register_label: if ours && !current { "다시 등록" } else { "등록" },
         register_enabled: idle
+            && !scanning
             && matches!(reg, Some(Registration::Missing | Registration::Registered { current: false, .. })),
-        unregister_enabled: idle && ours,
+        unregister_enabled: idle && !scanning && ours,
         show_install: ego_missing,
     }
 }
@@ -427,6 +431,10 @@ where
             .color(p.text_muted)
             .wrapping(Wrapping::WordOrGlyph),
         text(NO_SERVER_NOTE)
+            .size(12)
+            .color(p.text_dim)
+            .wrapping(Wrapping::WordOrGlyph),
+        text(SCAN_AUTO_SETUP_NOTE)
             .size(12)
             .color(p.text_dim)
             .wrapping(Wrapping::WordOrGlyph),
@@ -783,7 +791,7 @@ mod tests {
                 && !m.unregister_enabled
                 && !m.recheck_enabled
                 && m.check_enabled
-                && m.scan_enabled
+                && !m.scan_enabled
         );
 
         // A running read disables "등록 새로고침" (no stacked reads); a read error leaves it on.
@@ -802,11 +810,23 @@ mod tests {
         assert!(!m.check_enabled && !m.scan_enabled);
         assert!(m.login.0.starts_with("로그인(EGO): 확인 중"));
 
-        let mut ui = GeminiMcpUi::default();
+        let mut ui = with_registration(Ok(Some(Registration::Missing)));
         assert!(ui.begin_scan());
         let m = card_model(&ui);
-        assert!(!m.check_enabled && !m.scan_enabled);
+        assert!(
+            !m.check_enabled
+                && !m.scan_enabled
+                && !m.register_enabled
+                && !m.unregister_enabled
+                && !m.relay_install_enabled
+                && !m.relay_uninstall_enabled
+        );
         assert!(m.scan.unwrap().0.starts_with("EGO 프로필 찾는 중"));
+
+        let mut ui_ours = with_registration(registered(true, false));
+        assert!(ui_ours.begin_scan());
+        let m_ours = card_model(&ui_ours);
+        assert!(!m_ours.register_enabled && !m_ours.unregister_enabled);
 
         let mut ui = GeminiMcpUi::default();
         assert!(ui.begin_account_edit());
@@ -829,8 +849,9 @@ mod tests {
             ready: 1,
             needs_login: 1,
             failed: 1,
+            registration: None,
             relay: None,
-            relay_warning: None,
+            setup: None,
         });
         let m = card_model(&ui);
         assert_eq!(m.accounts_empty_note, None);
@@ -885,6 +906,108 @@ mod tests {
         for r in &busy.accounts {
             assert!(!r.toggle_enabled && !r.move_up_enabled && !r.move_down_enabled);
         }
+    }
+
+    #[test]
+    fn scan_line_reflects_setup_outcomes_and_card_shows_auto_setup_note() {
+        use crate::backend::{GeminiScanSetupOutcome, ScanMcpSetup};
+
+        assert_eq!(
+            SCAN_AUTO_SETUP_NOTE,
+            "계정 찾기는 빠진 MCP 등록·중계 설치도 함께 합니다(끄려면 해제 버튼)"
+        );
+
+        let mut ui = with_registration(Ok(Some(Registration::Missing)));
+        let active_reg = registered(true, false);
+
+        // Fresh registration + relay install -> Good tone, both shown in one line.
+        ui.apply_scan(GeminiAccountsScanOutcome::Done {
+            accounts: sample_three_accounts(),
+            ready: 3,
+            needs_login: 0,
+            failed: 0,
+            registration: Some(active_reg.clone()),
+            relay: Some(sample_relay_with_models(
+                true,
+                true,
+                true,
+                &["/gemini-web-auto", "/gemini-web-carbon"],
+            )),
+            setup: Some(GeminiScanSetupOutcome {
+                mcp: ScanMcpSetup::Registered,
+                relay: Some(ScanRelaySetup::Installed { model_commands: 2 }),
+            }),
+        });
+        let m = card_model(&ui);
+        assert_eq!(m.registration, ("등록 상태: 등록됨".to_string(), Tone::Good));
+        assert_eq!(
+            m.scan,
+            Some((
+                "계정 3개 · MCP 등록함 · 중계 설치함(명령 2개)".to_string(),
+                Tone::Good
+            ))
+        );
+
+        // Already configured + refreshed -> Good tone.
+        ui.apply_scan(GeminiAccountsScanOutcome::Done {
+            accounts: sample_three_accounts(),
+            ready: 3,
+            needs_login: 0,
+            failed: 0,
+            registration: Some(active_reg.clone()),
+            relay: Some(sample_relay(true, true, true)),
+            setup: Some(GeminiScanSetupOutcome {
+                mcp: ScanMcpSetup::AlreadyConfigured,
+                relay: Some(ScanRelaySetup::Refreshed { model_commands: 0 }),
+            }),
+        });
+        assert_eq!(
+            card_model(&ui).scan,
+            Some(("계정 3개 · 이미 설정됨 · 명령 갱신".to_string(), Tone::Good))
+        );
+
+        // Missing agy -> Attention tone with skip notice.
+        ui.apply_scan(GeminiAccountsScanOutcome::Done {
+            accounts: sample_three_accounts(),
+            ready: 3,
+            needs_login: 0,
+            failed: 0,
+            registration: Some(active_reg),
+            relay: Some(sample_relay(false, false, false)),
+            setup: Some(GeminiScanSetupOutcome {
+                mcp: ScanMcpSetup::Registered,
+                relay: Some(ScanRelaySetup::SkippedNoAgy),
+            }),
+        });
+        assert_eq!(
+            card_model(&ui).scan,
+            Some((
+                "계정 3개 · MCP 등록함 · Antigravity가 없어 중계 설치를 건너뜀".to_string(),
+                Tone::Attention
+            ))
+        );
+
+        // MCP registration failure -> Bad tone.
+        ui.apply_scan(GeminiAccountsScanOutcome::Done {
+            accounts: sample_three_accounts(),
+            ready: 3,
+            needs_login: 0,
+            failed: 0,
+            registration: Some(Ok(Some(Registration::Conflict {
+                reason: "남의 항목".to_string(),
+            }))),
+            relay: None,
+            setup: Some(GeminiScanSetupOutcome {
+                mcp: ScanMcpSetup::Failed("남의 항목".to_string()),
+                relay: None,
+            }),
+        });
+        let m_fail = card_model(&ui);
+        assert_eq!(
+            m_fail.scan,
+            Some(("계정 3개 · MCP 등록 실패: 남의 항목".to_string(), Tone::Bad))
+        );
+        assert_eq!(m_fail.registration.1, Tone::Bad);
     }
 
     #[test]
@@ -1124,6 +1247,7 @@ mod tests {
         let mut out = vec![
             INTRO.to_string(),
             NO_SERVER_NOTE.to_string(),
+            SCAN_AUTO_SETUP_NOTE.to_string(),
             AFTER_REGISTER.to_string(),
             ACCOUNTS_EMPTY_NOTE.to_string(),
             RELAY_HINT.to_string(),
@@ -1161,8 +1285,45 @@ mod tests {
                 ready: 1,
                 needs_login: 1,
                 failed: 1,
+                registration: None,
                 relay: None,
-                relay_warning: None,
+                setup: None,
+            },
+            GeminiAccountsScanOutcome::Done {
+                accounts: sample_three_accounts(),
+                ready: 3,
+                needs_login: 0,
+                failed: 0,
+                registration: Some(registered(true, false)),
+                relay: Some(sample_relay_with_models(true, true, true, &["/gemini-web-auto"])),
+                setup: Some(crate::backend::GeminiScanSetupOutcome {
+                    mcp: crate::backend::ScanMcpSetup::Registered,
+                    relay: Some(ScanRelaySetup::Installed { model_commands: 1 }),
+                }),
+            },
+            GeminiAccountsScanOutcome::Done {
+                accounts: sample_three_accounts(),
+                ready: 3,
+                needs_login: 0,
+                failed: 0,
+                registration: Some(registered(true, false)),
+                relay: Some(sample_relay(false, false, false)),
+                setup: Some(crate::backend::GeminiScanSetupOutcome {
+                    mcp: crate::backend::ScanMcpSetup::AlreadyConfigured,
+                    relay: Some(ScanRelaySetup::SkippedNoAgy),
+                }),
+            },
+            GeminiAccountsScanOutcome::Done {
+                accounts: sample_three_accounts(),
+                ready: 3,
+                needs_login: 0,
+                failed: 0,
+                registration: None,
+                relay: None,
+                setup: Some(crate::backend::GeminiScanSetupOutcome {
+                    mcp: crate::backend::ScanMcpSetup::Failed("충돌".into()),
+                    relay: None,
+                }),
             },
             GeminiAccountsScanOutcome::Unavailable("없음".into()),
             GeminiAccountsScanOutcome::Failed("실패".into()),
@@ -1338,8 +1499,12 @@ mod tests {
                     ready: 1,
                     needs_login: 1,
                     failed: 1,
+                    registration: Some(registered(true, false)),
                     relay: None,
-                    relay_warning: None,
+                    setup: Some(crate::backend::GeminiScanSetupOutcome {
+                        mcp: crate::backend::ScanMcpSetup::Registered,
+                        relay: Some(ScanRelaySetup::Installed { model_commands: 4 }),
+                    }),
                 });
                 ui.apply_check(EgoCheckOutcome::Unavailable("없음".to_string()));
                 let model = card_model(&ui);
