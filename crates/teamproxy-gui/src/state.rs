@@ -3,9 +3,9 @@
 use crate::backend::{
     self, AccountCardVm, AlwaysOnOutcome, ByokActionOutcome, CliInstallResultVm,
     DashboardSnapshot, EgoCheckOutcome, ExternalCliScan, ExternalCliStatusVm,
-    GeminiMcpRegistration, GeminiMcpStatusVm, InstallViewState, LoginStreamEvent,
-    PoolDetailSnapshot, PoolOverview, SelfUpdatePhase, SelfUpdateProgress, SharedByokViewState,
-    APP_VERSION,
+    GeminiAccountsScanOutcome, GeminiMcpRegistration, GeminiMcpStatusVm, InstallViewState,
+    LoginStreamEvent, PoolDetailSnapshot, PoolOverview, SelfUpdatePhase, SelfUpdateProgress,
+    SharedByokViewState, APP_VERSION,
 };
 use crate::theme::AppThemeMode;
 use crate::tray::{self, SystemTrayHandle, TrayCommand};
@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use teamproxy_core::config::{now_ms, redact_log_line, PoolKind};
+use teamproxy_core::gemini_mcp::{AccountPublicView, RelayStatus};
 use teamproxy_core::providers::gateway::GatewayPreset;
 use teamproxy_core::updater::{
     unsupported_reason_message, SelfUpdateError, SelfUpdateOutcome, SelfUpdateTarget,
@@ -550,19 +551,50 @@ pub enum GeminiRegAction {
     Unregister,
 }
 
-/// Google screen "Gemini 웹 MCP" card. Selecting the Google pool only reads the registration
-/// (and looks up whether EGO is installed); writing and the EGO check run only from buttons.
+/// The card's running 중계 설치 / 중계 해제.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GeminiRelayAction {
+    Install,
+    Uninstall,
+}
+
+/// "EGO에서 계정 찾기" scan state on the Gemini web MCP card.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum GeminiAccountsScanState {
+    #[default]
+    Idle,
+    Scanning,
+    Done {
+        ready: usize,
+        needs_login: usize,
+        failed: usize,
+    },
+    Unavailable(String),
+    Failed(String),
+}
+
+/// Google screen "Gemini 웹 MCP" card. Selecting the Google pool only reads the registration,
+/// saved accounts registry, EGO install lookup, and relay status (never writes, never starts EGO);
+/// writes, EGO check, account scan, and relay install/uninstall run only from buttons.
 #[derive(Debug, Clone, Default)]
 pub struct GeminiMcpUi {
     /// `None` until the first read finishes.
     pub registration: Option<GeminiMcpRegistration>,
-    /// `None` until a read or check said whether EGO is installed.
+    /// `None` until a read, check, or scan said whether EGO is installed.
     pub ego_installed: Option<bool>,
     pub ego: EgoCheckState,
     pub reading: bool,
     pub action: Option<GeminiRegAction>,
     /// Id of the latest registration read/write issued; an older result is dropped.
     pub seq: u64,
+    /// `None` until the first read or scan finishes.
+    pub accounts: Option<Result<Vec<AccountPublicView>, String>>,
+    pub accounts_scan: GeminiAccountsScanState,
+    /// Account enable/priority edit in flight (prevents stacked clicks).
+    pub account_busy: bool,
+    /// `None` until the first read or relay action finishes.
+    pub relay: Option<RelayStatus>,
+    pub relay_action: Option<GeminiRelayAction>,
 }
 
 impl GeminiMcpUi {
@@ -582,9 +614,20 @@ impl GeminiMcpUi {
         }
         self.reading = false;
         self.registration = Some(status.registration);
-        // A finished check knows better than the path lookup until the next check.
-        if !matches!(self.ego, EgoCheckState::Done(_)) {
+        // A finished check or scan knows better than the path lookup until the next check/scan.
+        if !matches!(self.ego, EgoCheckState::Done(_))
+            && !matches!(
+                self.accounts_scan,
+                GeminiAccountsScanState::Done { .. } | GeminiAccountsScanState::Unavailable(_)
+            )
+        {
             self.ego_installed = Some(status.ego_installed);
+        }
+        if !self.account_busy && !matches!(self.accounts_scan, GeminiAccountsScanState::Scanning) {
+            self.accounts = Some(status.accounts);
+        }
+        if self.relay_action.is_none() {
+            self.relay = Some(status.relay);
         }
     }
 
@@ -612,9 +655,11 @@ impl GeminiMcpUi {
         action
     }
 
-    /// Starts the EGO check unless it runs (only the button calls this).
+    /// Starts the EGO check unless it or an account scan runs (only the button calls this).
     pub fn begin_check(&mut self) -> bool {
-        if self.ego == EgoCheckState::Checking {
+        if self.ego == EgoCheckState::Checking
+            || matches!(self.accounts_scan, GeminiAccountsScanState::Scanning)
+        {
             return false;
         }
         self.ego = EgoCheckState::Checking;
@@ -624,6 +669,82 @@ impl GeminiMcpUi {
     pub fn apply_check(&mut self, outcome: EgoCheckOutcome) {
         self.ego_installed = Some(!matches!(outcome, EgoCheckOutcome::Unavailable(_)));
         self.ego = EgoCheckState::Done(outcome);
+    }
+
+    /// Starts an EGO multi-profile scan unless a scan or EGO check runs (only the button calls this).
+    pub fn begin_scan(&mut self) -> bool {
+        if matches!(self.accounts_scan, GeminiAccountsScanState::Scanning)
+            || self.ego == EgoCheckState::Checking
+        {
+            return false;
+        }
+        self.accounts_scan = GeminiAccountsScanState::Scanning;
+        true
+    }
+
+    pub fn apply_scan(&mut self, outcome: GeminiAccountsScanOutcome) {
+        match outcome {
+            GeminiAccountsScanOutcome::Done {
+                accounts,
+                ready,
+                needs_login,
+                failed,
+            } => {
+                self.ego_installed = Some(true);
+                self.accounts = Some(Ok(accounts));
+                self.accounts_scan = GeminiAccountsScanState::Done {
+                    ready,
+                    needs_login,
+                    failed,
+                };
+            }
+            GeminiAccountsScanOutcome::Unavailable(msg) => {
+                self.ego_installed = Some(false);
+                self.accounts_scan = GeminiAccountsScanState::Unavailable(msg);
+            }
+            GeminiAccountsScanOutcome::Failed(msg) => {
+                self.accounts_scan = GeminiAccountsScanState::Failed(msg);
+            }
+        }
+    }
+
+    /// Starts an account enable/priority edit unless one or a scan is already running.
+    pub fn begin_account_edit(&mut self) -> bool {
+        if self.account_busy || matches!(self.accounts_scan, GeminiAccountsScanState::Scanning) {
+            return false;
+        }
+        self.account_busy = true;
+        true
+    }
+
+    /// Applies an account edit result: `Ok` updates `accounts`, `Err` keeps the last known list.
+    pub fn apply_account_edit(&mut self, result: &Result<Vec<AccountPublicView>, String>) {
+        self.account_busy = false;
+        if let Ok(accounts) = result {
+            self.accounts = Some(Ok(accounts.clone()));
+        }
+    }
+
+    /// Starts 중계 설치 / 중계 해제 unless one is already running.
+    pub fn begin_relay_action(&mut self, action: GeminiRelayAction) -> bool {
+        if self.relay_action.is_some() {
+            return false;
+        }
+        self.relay_action = Some(action);
+        true
+    }
+
+    /// Applies a relay install/uninstall result: `Ok` updates `relay`, `Err` keeps the last known
+    /// state. Returns the action it finished.
+    pub fn apply_relay_action(
+        &mut self,
+        result: &Result<RelayStatus, String>,
+    ) -> Option<GeminiRelayAction> {
+        let action = self.relay_action.take()?;
+        if let Ok(status) = result {
+            self.relay = Some(status.clone());
+        }
+        Some(action)
     }
 }
 
@@ -741,9 +862,9 @@ pub enum Message {
     DisconnectRemoteClient,
 
     // Google screen "Gemini 웹 MCP" card
-    /// Read `seq` of the registration + EGO install lookup finished.
+    /// Read `seq` of the registration + EGO install lookup + saved accounts + relay status finished.
     GeminiMcpStatusLoaded(u64, Box<GeminiMcpStatusVm>),
-    /// "등록 새로고침": read the registration again (read only).
+    /// "등록 새로고침": read the registration/accounts/relay again (read only).
     GeminiMcpRecheck,
     GeminiMcpRegister,
     GeminiMcpUnregister,
@@ -751,6 +872,14 @@ pub enum Message {
     GeminiEgoCheck,
     GeminiEgoCheckFinished(EgoCheckOutcome),
     GeminiOpenEgoInstall,
+    GeminiAccountsScan,
+    GeminiAccountsScanFinished(GeminiAccountsScanOutcome),
+    GeminiAccountToggle(String, bool),
+    GeminiAccountMove(String, usize),
+    GeminiAccountEditFinished(Result<Vec<AccountPublicView>, String>),
+    GeminiRelayInstall,
+    GeminiRelayUninstall,
+    GeminiRelayActionFinished(Result<RelayStatus, String>),
 
     // Install / CLI controls
     ToggleInstallWithService(bool),
@@ -2196,6 +2325,106 @@ impl AppState {
                     self.push_toast("브라우저에서 EGO 설치 페이지를 열었습니다.", false);
                 }
                 Task::none()
+            }
+            Message::GeminiAccountsScan => {
+                if !self.gemini_mcp.begin_scan() {
+                    return Task::none();
+                }
+                Task::perform(
+                    backend::gemini_accounts_scan(),
+                    Message::GeminiAccountsScanFinished,
+                )
+            }
+            Message::GeminiAccountsScanFinished(outcome) => {
+                let (toast_msg, is_error) = match &outcome {
+                    GeminiAccountsScanOutcome::Done {
+                        accounts,
+                        ready,
+                        needs_login,
+                        failed,
+                    } => {
+                        let mut parts = vec![
+                            format!("EGO 프로필 {}개 확인됨", accounts.len()),
+                            format!("정상 {ready}"),
+                        ];
+                        if *needs_login > 0 {
+                            parts.push(format!("로그인 필요 {needs_login}"));
+                        }
+                        if *failed > 0 {
+                            parts.push(format!("오류 {failed}"));
+                        }
+                        (parts.join(" · "), false)
+                    }
+                    GeminiAccountsScanOutcome::Unavailable(msg)
+                    | GeminiAccountsScanOutcome::Failed(msg) => (msg.clone(), true),
+                };
+                self.gemini_mcp.apply_scan(outcome);
+                self.push_toast(toast_msg, is_error);
+                Task::none()
+            }
+            Message::GeminiAccountToggle(profile_id, enabled) => {
+                if !self.gemini_mcp.begin_account_edit() {
+                    return Task::none();
+                }
+                Task::perform(
+                    backend::gemini_account_set_enabled(profile_id, enabled),
+                    Message::GeminiAccountEditFinished,
+                )
+            }
+            Message::GeminiAccountMove(profile_id, priority) => {
+                if !self.gemini_mcp.begin_account_edit() {
+                    return Task::none();
+                }
+                Task::perform(
+                    backend::gemini_account_set_priority(profile_id, priority),
+                    Message::GeminiAccountEditFinished,
+                )
+            }
+            Message::GeminiAccountEditFinished(result) => {
+                self.gemini_mcp.apply_account_edit(&result);
+                match result {
+                    Ok(_) => self.push_toast("Gemini 웹 계정 설정을 저장했습니다.", false),
+                    Err(e) => self.push_toast(e, true),
+                }
+                Task::none()
+            }
+            Message::GeminiRelayInstall | Message::GeminiRelayUninstall => {
+                let install = matches!(message, Message::GeminiRelayInstall);
+                let action = if install {
+                    GeminiRelayAction::Install
+                } else {
+                    GeminiRelayAction::Uninstall
+                };
+                if !self.gemini_mcp.begin_relay_action(action) {
+                    return Task::none();
+                }
+                Task::perform(
+                    backend::gemini_relay_set_installed(install),
+                    Message::GeminiRelayActionFinished,
+                )
+            }
+            Message::GeminiRelayActionFinished(result) => {
+                let Some(action) = self.gemini_mcp.apply_relay_action(&result) else {
+                    return Task::none();
+                };
+                match result {
+                    Ok(_) => {
+                        let done = match action {
+                            GeminiRelayAction::Install => {
+                                "Antigravity 중계 모드 플러그인을 설치했습니다 (/gemini-web · /gemini-web-off)."
+                            }
+                            GeminiRelayAction::Uninstall => {
+                                "Antigravity 중계 모드 플러그인을 해제했습니다."
+                            }
+                        };
+                        self.push_toast(done, false);
+                        Task::none()
+                    }
+                    Err(e) => {
+                        self.push_toast(e, true);
+                        self.gemini_mcp_read_task()
+                    }
+                }
             }
             Message::SelectNav(tab) => {
                 let returning = tab == NavTab::Dashboard && self.nav_tab != NavTab::Dashboard;
@@ -5433,11 +5662,49 @@ mod tests {
 
     // ── Google screen "Gemini 웹 MCP" card ───────────────────────────────────
 
-    use crate::backend::{EgoCheckOutcome, GeminiMcpStatusVm};
     use teamproxy_core::gemini_mcp::registration::Registration;
+    use teamproxy_core::gemini_mcp::{AccountHealth, AccountMode};
+
+    fn sample_relay(agy_available: bool, installed: bool, enabled: bool) -> RelayStatus {
+        RelayStatus {
+            plugin_name: teamproxy_core::gemini_mcp::relay::PLUGIN_NAME.to_string(),
+            agy_available,
+            staged: installed,
+            installed,
+            enabled,
+            detail: String::new(),
+        }
+    }
+
+    fn sample_gemini_account(
+        id: &str,
+        name: &str,
+        priority: usize,
+        enabled: bool,
+    ) -> AccountPublicView {
+        AccountPublicView {
+            n: priority,
+            profile_id: id.to_string(),
+            profile_name: name.to_string(),
+            masked_email: "al…@example.com".to_string(),
+            mode: AccountMode::Agent,
+            enabled,
+            priority,
+            status: AccountHealth::Ready,
+            status_reason: String::new(),
+            model_count: 2,
+            models: Vec::new(),
+            last_checked_ms: 1_700_000_000_000,
+        }
+    }
 
     fn gemini_status(reg: Registration) -> Box<GeminiMcpStatusVm> {
-        Box::new(GeminiMcpStatusVm { registration: Ok(Some(reg)), ego_installed: true })
+        Box::new(GeminiMcpStatusVm {
+            registration: Ok(Some(reg)),
+            ego_installed: true,
+            accounts: Ok(Vec::new()),
+            relay: sample_relay(true, false, false),
+        })
     }
 
     #[test]
@@ -5451,6 +5718,12 @@ mod tests {
         assert_eq!(st.gemini_mcp.seq, 1);
         assert_eq!(st.gemini_mcp.action, None, "no 등록/해제 without a button");
         assert_eq!(st.gemini_mcp.ego, EgoCheckState::NotChecked, "no EGO check without a button");
+        assert_eq!(
+            st.gemini_mcp.accounts_scan,
+            GeminiAccountsScanState::Idle,
+            "no EGO scan without a button"
+        );
+        assert_eq!(st.gemini_mcp.relay_action, None, "no relay action without a button");
         // A second click while the read runs does not stack another read.
         let _ = st.update(Message::SelectPool(PoolKind::Agy));
         assert_eq!(st.gemini_mcp.seq, 1);
@@ -5460,6 +5733,9 @@ mod tests {
         assert_eq!(st.gemini_mcp.registration, Some(Ok(Some(Registration::Missing))));
         assert_eq!(st.gemini_mcp.ego_installed, Some(true));
         assert_eq!(st.gemini_mcp.ego, EgoCheckState::NotChecked);
+        assert_eq!(st.gemini_mcp.accounts_scan, GeminiAccountsScanState::Idle);
+        assert_eq!(st.gemini_mcp.accounts, Some(Ok(Vec::new())));
+        assert_eq!(st.gemini_mcp.relay, Some(sample_relay(true, false, false)));
     }
 
     #[test]
@@ -5553,7 +5829,12 @@ mod tests {
     fn recheck_only_reads_and_recovers_after_a_read_error() {
         let mut st = AppState::initial();
         let _ = st.update(Message::SelectPool(PoolKind::Agy));
-        let failed = Box::new(GeminiMcpStatusVm { registration: Err("읽지 못했습니다".into()), ego_installed: true });
+        let failed = Box::new(GeminiMcpStatusVm {
+            registration: Err("읽지 못했습니다".into()),
+            ego_installed: true,
+            accounts: Ok(Vec::new()),
+            relay: sample_relay(true, false, false),
+        });
         let _ = st.update(Message::GeminiMcpStatusLoaded(1, failed));
         assert_eq!(st.gemini_mcp.registration, Some(Err("읽지 못했습니다".to_string())));
 
@@ -5561,6 +5842,11 @@ mod tests {
         assert!(st.gemini_mcp.reading && st.gemini_mcp.seq == 2);
         assert_eq!(st.gemini_mcp.action, None, "re-check never writes");
         assert_eq!(st.gemini_mcp.ego, EgoCheckState::NotChecked, "re-check never starts EGO");
+        assert_eq!(
+            st.gemini_mcp.accounts_scan,
+            GeminiAccountsScanState::Idle,
+            "re-check never starts EGO scan"
+        );
         let _ = st.update(Message::GeminiMcpStatusLoaded(2, gemini_status(Registration::Missing)));
         assert_eq!(st.gemini_mcp.registration, Some(Ok(Some(Registration::Missing))));
 
@@ -5569,6 +5855,129 @@ mod tests {
         let seq = st.gemini_mcp.seq;
         let _ = st.update(Message::GeminiMcpRecheck);
         assert_eq!((st.gemini_mcp.seq, st.gemini_mcp.reading), (seq, false));
+    }
+
+    #[test]
+    fn accounts_scan_prevents_overlap_and_updates_accounts_and_ego_installed() {
+        let mut st = AppState::initial();
+        let _ = st.update(Message::SelectPool(PoolKind::Agy));
+        assert_eq!(st.gemini_mcp.accounts_scan, GeminiAccountsScanState::Idle);
+
+        // Starting a scan prevents both a second scan and a concurrent EGO check.
+        let _ = st.update(Message::GeminiAccountsScan);
+        assert_eq!(st.gemini_mcp.accounts_scan, GeminiAccountsScanState::Scanning);
+        assert!(!st.gemini_mcp.begin_scan(), "second scan while running is ignored");
+        assert!(!st.gemini_mcp.begin_check(), "EGO check while scanning is ignored");
+
+        let _ = st.update(Message::GeminiAccountsScanFinished(
+            GeminiAccountsScanOutcome::Unavailable("EGO 없음".into()),
+        ));
+        assert_eq!(st.gemini_mcp.ego_installed, Some(false));
+        assert_eq!(
+            st.gemini_mcp.accounts_scan,
+            GeminiAccountsScanState::Unavailable("EGO 없음".into())
+        );
+        assert!(st.toast.as_ref().unwrap().is_error);
+
+        // An EGO check running blocks a scan too.
+        let _ = st.update(Message::GeminiEgoCheck);
+        assert!(!st.gemini_mcp.begin_scan(), "scan while checking EGO is ignored");
+        let _ = st.update(Message::GeminiEgoCheckFinished(EgoCheckOutcome::Ready { models: 2 }));
+
+        // Completed scan sets ego_installed = true and updates accounts list.
+        let acc = sample_gemini_account("Profile A", "알파", 1, true);
+        let _ = st.update(Message::GeminiAccountsScan);
+        let _ = st.update(Message::GeminiAccountsScanFinished(
+            GeminiAccountsScanOutcome::Done {
+                accounts: vec![acc.clone()],
+                ready: 1,
+                needs_login: 0,
+                failed: 0,
+            },
+        ));
+        assert_eq!(st.gemini_mcp.ego_installed, Some(true));
+        assert_eq!(st.gemini_mcp.accounts, Some(Ok(vec![acc])));
+        assert_eq!(
+            st.gemini_mcp.accounts_scan,
+            GeminiAccountsScanState::Done {
+                ready: 1,
+                needs_login: 0,
+                failed: 0,
+            }
+        );
+        let toast = st.toast.as_ref().unwrap();
+        assert!(!toast.is_error && toast.message.contains("1개"));
+    }
+
+    #[test]
+    fn account_toggle_and_priority_move_guard_against_double_click() {
+        let mut st = AppState::initial();
+        let _ = st.update(Message::SelectPool(PoolKind::Agy));
+        let a = sample_gemini_account("Profile A", "알파", 1, true);
+        let b = sample_gemini_account("Profile B", "베타", 2, true);
+        let _ = st.update(Message::GeminiMcpStatusLoaded(
+            1,
+            Box::new(GeminiMcpStatusVm {
+                registration: Ok(Some(Registration::Missing)),
+                ego_installed: true,
+                accounts: Ok(vec![a.clone(), b.clone()]),
+                relay: sample_relay(true, false, false),
+            }),
+        ));
+
+        let _ = st.update(Message::GeminiAccountToggle("Profile A".into(), false));
+        assert!(st.gemini_mcp.account_busy);
+        assert!(!st.gemini_mcp.begin_account_edit(), "duplicate click ignored while busy");
+
+        let mut a_off = a.clone();
+        a_off.enabled = false;
+        let _ = st.update(Message::GeminiAccountEditFinished(Ok(vec![
+            a_off.clone(),
+            b.clone(),
+        ])));
+        assert!(!st.gemini_mcp.account_busy);
+        assert_eq!(st.gemini_mcp.accounts, Some(Ok(vec![a_off.clone(), b.clone()])));
+        assert!(!st.toast.as_ref().unwrap().is_error);
+
+        // Priority move error keeps last list and shows error toast.
+        let _ = st.update(Message::GeminiAccountMove("Profile B".into(), 1));
+        assert!(st.gemini_mcp.account_busy);
+        let _ = st.update(Message::GeminiAccountEditFinished(Err("저장 실패".into())));
+        assert!(!st.gemini_mcp.account_busy);
+        assert_eq!(st.gemini_mcp.accounts, Some(Ok(vec![a_off, b])));
+        let toast = st.toast.as_ref().unwrap();
+        assert!(toast.is_error && toast.message.contains("저장 실패"));
+    }
+
+    #[test]
+    fn relay_install_and_uninstall_transitions_and_error_recovery() {
+        let mut st = AppState::initial();
+        let _ = st.update(Message::SelectPool(PoolKind::Agy));
+        let _ = st.update(Message::GeminiMcpStatusLoaded(1, gemini_status(Registration::Missing)));
+
+        let _ = st.update(Message::GeminiRelayInstall);
+        assert_eq!(st.gemini_mcp.relay_action, Some(GeminiRelayAction::Install));
+        // Duplicate click while running is ignored.
+        let _ = st.update(Message::GeminiRelayUninstall);
+        assert_eq!(st.gemini_mcp.relay_action, Some(GeminiRelayAction::Install));
+
+        let installed = sample_relay(true, true, true);
+        let _ = st.update(Message::GeminiRelayActionFinished(Ok(installed.clone())));
+        assert_eq!(st.gemini_mcp.relay_action, None);
+        assert_eq!(st.gemini_mcp.relay, Some(installed.clone()));
+        let toast = st.toast.as_ref().unwrap();
+        assert!(!toast.is_error && toast.message.contains("/gemini-web"));
+
+        // Failed uninstall keeps previous relay state, shows error toast, and triggers read-only refresh.
+        let seq_before = st.gemini_mcp.seq;
+        let _ = st.update(Message::GeminiRelayUninstall);
+        assert_eq!(st.gemini_mcp.relay_action, Some(GeminiRelayAction::Uninstall));
+        let _ = st.update(Message::GeminiRelayActionFinished(Err("제거 실패".into())));
+        assert_eq!(st.gemini_mcp.relay_action, None);
+        assert_eq!(st.gemini_mcp.relay, Some(installed));
+        let toast = st.toast.as_ref().unwrap();
+        assert!(toast.is_error && toast.message.contains("제거 실패"));
+        assert!(st.gemini_mcp.reading && st.gemini_mcp.seq == seq_before + 1);
     }
 
     #[test]

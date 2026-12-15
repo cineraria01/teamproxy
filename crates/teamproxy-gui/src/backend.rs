@@ -27,7 +27,12 @@ use teamproxy_core::config::{
     read_server_state, redact_log_line, AccountConfig, OAuthImportInput, PoolKind,
     RemoteClientConfig, RemoteConfig, TeamProxyConfig,
 };
+use teamproxy_core::gemini_mcp::accounts::{
+    self as gemini_accounts, AccountPublicView, AccountsRegistry,
+};
 use teamproxy_core::gemini_mcp::registration::{self as gemini_registration, Registration};
+use teamproxy_core::gemini_mcp::relay::{self as gemini_relay, RelayStatus};
+use teamproxy_core::gemini_mcp::{GeminiError, ScanResult};
 use teamproxy_core::lifecycle::{RestartPlan, SyncOutcome};
 use teamproxy_core::subscription::normalize_subscription_cancellation;
 use teamproxy_core::metrics::HostTracker;
@@ -5047,12 +5052,27 @@ pub fn default_import_hint(pool: PoolKind) -> &'static str {
 /// was found (nothing to register or compare with), `Err` = the config could not be read.
 pub type GeminiMcpRegistration = Result<Option<Registration>, String>;
 
-/// One read of the card's state: registration (read only) and whether EGO is installed (a path
-/// lookup, no browser started).
+/// One read of the card's state: registration (read only), whether EGO is installed (a path
+/// lookup, no browser started), registered accounts (read only), and Antigravity relay status.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GeminiMcpStatusVm {
     pub registration: GeminiMcpRegistration,
     pub ego_installed: bool,
+    pub accounts: Result<Vec<AccountPublicView>, String>,
+    pub relay: RelayStatus,
+}
+
+/// Result of the "EGO에서 계정 찾기" button.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GeminiAccountsScanOutcome {
+    Done {
+        accounts: Vec<AccountPublicView>,
+        ready: usize,
+        needs_login: usize,
+        failed: usize,
+    },
+    Unavailable(String),
+    Failed(String),
 }
 
 /// Result of the "EGO 연결 확인" button.
@@ -5103,7 +5123,84 @@ pub(crate) fn write_gemini_registration(
     read_gemini_registration(path, exe)
 }
 
-/// Card status for the Google screen: registration read + EGO installed (no writes, no network).
+/// Strips local filesystem paths and credentials from error strings shown on the card/toasts.
+fn scrub_gemini_error(raw: String, paths: &[&Path], placeholder: &str) -> String {
+    let mut needles: Vec<String> = Vec::new();
+    for path in paths {
+        for ancestor in path.ancestors().take(3) {
+            if ancestor.parent().is_none() {
+                continue;
+            }
+            let s = ancestor.display().to_string();
+            if s.len() > 3 && !needles.contains(&s) {
+                needles.push(s);
+            }
+        }
+    }
+    needles.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    let mut out = raw;
+    for needle in &needles {
+        out = out.replace(needle, placeholder);
+    }
+    redact_log_line(&out)
+}
+
+/// Reads the saved Gemini web accounts registry at `path` (never writes, never starts EGO).
+pub(crate) fn read_gemini_accounts(path: &Path) -> Result<Vec<AccountPublicView>, String> {
+    match AccountsRegistry::read(path) {
+        Ok(Some(reg)) => Ok(reg.public_views()),
+        Ok(None) => Ok(Vec::new()),
+        Err(e) => Err(scrub_gemini_error(format!("{e:#}"), &[path], "계정 등록부")),
+    }
+}
+
+/// Maps the core multi-profile scan result into the card outcome.
+pub(crate) fn scan_outcome_from_result(
+    result: Result<ScanResult, GeminiError>,
+) -> GeminiAccountsScanOutcome {
+    match result {
+        Ok(res) => GeminiAccountsScanOutcome::Done {
+            accounts: res.registry.public_views(),
+            ready: res.ready,
+            needs_login: res.needs_login,
+            failed: res.failed,
+        },
+        Err(e @ GeminiError::EgoUnavailable) => {
+            GeminiAccountsScanOutcome::Unavailable(e.to_string())
+        }
+        Err(e) => {
+            let accounts_path = gemini_accounts::accounts_path();
+            GeminiAccountsScanOutcome::Failed(scrub_gemini_error(
+                e.to_string(),
+                &[accounts_path.as_path()],
+                "계정 등록부",
+            ))
+        }
+    }
+}
+
+pub(crate) fn set_gemini_account_enabled_at(
+    path: &Path,
+    profile_id: &str,
+    enabled: bool,
+) -> Result<Vec<AccountPublicView>, String> {
+    AccountsRegistry::set_enabled_at(path, profile_id, enabled)
+        .map(|reg| reg.public_views())
+        .map_err(|e| scrub_gemini_error(e.to_string(), &[path], "계정 등록부"))
+}
+
+pub(crate) fn set_gemini_account_priority_at(
+    path: &Path,
+    profile_id: &str,
+    priority: usize,
+) -> Result<Vec<AccountPublicView>, String> {
+    AccountsRegistry::set_priority_at(path, profile_id, priority)
+        .map(|reg| reg.public_views())
+        .map_err(|e| scrub_gemini_error(e.to_string(), &[path], "계정 등록부"))
+}
+
+/// Card status for the Google screen: registration read + EGO installed + saved accounts + relay
+/// status (no browser launch, no file writes).
 pub async fn gemini_mcp_status() -> GeminiMcpStatusVm {
     tokio::task::spawn_blocking(|| GeminiMcpStatusVm {
         registration: read_gemini_registration(
@@ -5111,11 +5208,22 @@ pub async fn gemini_mcp_status() -> GeminiMcpStatusVm {
             find_teamproxy_cli_bin().as_deref(),
         ),
         ego_installed: teamproxy_platform::find_ego_browser().is_some(),
+        accounts: read_gemini_accounts(&gemini_accounts::accounts_path()),
+        relay: gemini_relay::status(),
     })
     .await
     .unwrap_or_else(|e| GeminiMcpStatusVm {
         registration: Err(format!("상태 확인 작업 실패: {e}")),
         ego_installed: false,
+        accounts: Err(format!("계정 목록 확인 작업 실패: {e}")),
+        relay: RelayStatus {
+            plugin_name: gemini_relay::PLUGIN_NAME.to_string(),
+            agy_available: false,
+            staged: false,
+            installed: false,
+            enabled: false,
+            detail: "중계 상태 확인 작업 실패".to_string(),
+        },
     })
 }
 
@@ -5138,6 +5246,68 @@ pub async fn gemini_ego_check() -> EgoCheckOutcome {
         Ok(models) => EgoCheckOutcome::Ready { models: models.len() },
         Err(e) => ego_outcome_from_error(e.kind(), e.to_string()),
     }
+}
+
+/// "EGO에서 계정 찾기": only ever runs from the button.
+pub async fn gemini_accounts_scan() -> GeminiAccountsScanOutcome {
+    scan_outcome_from_result(teamproxy_core::gemini_mcp::scan_ego_accounts(true).await)
+}
+
+/// Enables or disables one registered Gemini web account and returns updated public views.
+pub async fn gemini_account_set_enabled(
+    profile_id: String,
+    enabled: bool,
+) -> Result<Vec<AccountPublicView>, String> {
+    tokio::task::spawn_blocking(move || {
+        set_gemini_account_enabled_at(&gemini_accounts::accounts_path(), &profile_id, enabled)
+    })
+    .await
+    .map_err(|e| format!("계정 상태 변경 작업 실패: {e}"))?
+}
+
+/// Moves one registered Gemini web account to `priority` (`1..=len`) and returns updated views.
+pub async fn gemini_account_set_priority(
+    profile_id: String,
+    priority: usize,
+) -> Result<Vec<AccountPublicView>, String> {
+    tokio::task::spawn_blocking(move || {
+        set_gemini_account_priority_at(&gemini_accounts::accounts_path(), &profile_id, priority)
+    })
+    .await
+    .map_err(|e| format!("계정 순서 변경 작업 실패: {e}"))?
+}
+
+/// Installs (`install = true`) or uninstalls the Antigravity Gemini web relay plugin.
+pub async fn gemini_relay_set_installed(install: bool) -> Result<RelayStatus, String> {
+    tokio::task::spawn_blocking(move || {
+        let plugin_dir = gemini_relay::default_plugin_dir();
+        let agy_bin = gemini_relay::find_agy_bin();
+        if install {
+            let Some(exe) = find_teamproxy_cli_bin() else {
+                return Err(
+                    "TeamProxy CLI를 찾지 못했습니다. 설치 탭에서 CLI를 먼저 설치하세요."
+                        .to_string(),
+                );
+            };
+            let mut sensitive: Vec<&Path> = vec![plugin_dir.as_path(), exe.as_path()];
+            if let Some(b) = agy_bin.as_deref() {
+                sensitive.push(b);
+            }
+            gemini_relay::install(&exe).map_err(|e| {
+                scrub_gemini_error(format!("{e:#}"), &sensitive, "중계 플러그인 경로")
+            })
+        } else {
+            let mut sensitive: Vec<&Path> = vec![plugin_dir.as_path()];
+            if let Some(b) = agy_bin.as_deref() {
+                sensitive.push(b);
+            }
+            gemini_relay::uninstall().map_err(|e| {
+                scrub_gemini_error(format!("{e:#}"), &sensitive, "중계 플러그인 경로")
+            })
+        }
+    })
+    .await
+    .map_err(|e| format!("중계 모드 변경 작업 실패: {e}"))?
 }
 
 #[cfg(test)]
@@ -7463,5 +7633,103 @@ mod tests {
             EgoCheckOutcome::NeedsUser("로그인".into())
         );
         assert_eq!(ego_outcome_from_error("timeout", "늦음".into()), EgoCheckOutcome::Failed("늦음".into()));
+    }
+
+    #[test]
+    fn gemini_accounts_read_edits_and_scrubs_paths() {
+        use teamproxy_core::gemini_mcp::accounts::{AccountHealth, AccountMode, GeminiWebAccount};
+
+        let dir = unique_temp_dir("gemini-accounts");
+        let _guard = TempDirGuard(dir.clone());
+        let path = gemini_accounts::default_accounts_path(&dir);
+
+        // Missing file reads as empty without creating anything.
+        assert_eq!(read_gemini_accounts(&path), Ok(Vec::new()));
+        assert!(!path.exists());
+
+        // Broken JSON error never leaks the raw registry file path.
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "{broken").unwrap();
+        let err = read_gemini_accounts(&path).unwrap_err();
+        assert!(err.contains("JSON"), "{err}");
+        assert!(!err.contains(&path.display().to_string()), "raw path leaked: {err}");
+
+        // Valid 2-account registry: read, toggle enabled, reorder priority.
+        let reg = AccountsRegistry {
+            version: 1,
+            accounts: vec![
+                GeminiWebAccount {
+                    profile_id: "Profile A".to_string(),
+                    profile_name: "알파".to_string(),
+                    is_default_profile: true,
+                    masked_email: gemini_accounts::mask_email("alpha.one@example.com"),
+                    email_sha256: gemini_accounts::hash_email("alpha.one@example.com"),
+                    mode: AccountMode::Agent,
+                    enabled: true,
+                    priority: 1,
+                    status: AccountHealth::Ready,
+                    status_reason: String::new(),
+                    last_checked_ms: 1_700_000_000_000,
+                    models: Vec::new(),
+                },
+                GeminiWebAccount {
+                    profile_id: "Profile B".to_string(),
+                    profile_name: "베타".to_string(),
+                    is_default_profile: false,
+                    masked_email: gemini_accounts::mask_email("beta.two@example.com"),
+                    email_sha256: gemini_accounts::hash_email("beta.two@example.com"),
+                    mode: AccountMode::Chat,
+                    enabled: true,
+                    priority: 2,
+                    status: AccountHealth::NeedsLogin,
+                    status_reason: "로그인 필요".to_string(),
+                    last_checked_ms: 1_700_000_000_000,
+                    models: Vec::new(),
+                },
+            ],
+        };
+        AccountsRegistry::write(&path, &reg).unwrap();
+
+        let loaded = read_gemini_accounts(&path).unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].profile_id, "Profile A");
+        assert_eq!(loaded[0].masked_email, "al…@example.com");
+
+        let toggled = set_gemini_account_enabled_at(&path, "Profile A", false).unwrap();
+        assert!(!toggled[0].enabled);
+
+        let moved = set_gemini_account_priority_at(&path, "Profile B", 1).unwrap();
+        assert_eq!(moved[0].profile_id, "Profile B");
+        assert_eq!(moved[0].priority, 1);
+        assert_eq!(moved[1].profile_id, "Profile A");
+        assert_eq!(moved[1].priority, 2);
+    }
+
+    #[test]
+    fn gemini_scan_outcome_maps_done_unavailable_and_failed() {
+        let done = scan_outcome_from_result(Ok(ScanResult {
+            registry: AccountsRegistry::default(),
+            total: 0,
+            ready: 0,
+            needs_login: 0,
+            failed: 0,
+        }));
+        assert_eq!(
+            done,
+            GeminiAccountsScanOutcome::Done {
+                accounts: Vec::new(),
+                ready: 0,
+                needs_login: 0,
+                failed: 0,
+            }
+        );
+        assert!(matches!(
+            scan_outcome_from_result(Err(GeminiError::EgoUnavailable)),
+            GeminiAccountsScanOutcome::Unavailable(_)
+        ));
+        assert!(matches!(
+            scan_outcome_from_result(Err(GeminiError::TimedOut)),
+            GeminiAccountsScanOutcome::Failed(_)
+        ));
     }
 }

@@ -44,10 +44,13 @@ use base64::Engine as _;
 use regex::Regex;
 use serde_json::{json, Value};
 
+use super::accounts::{hash_email, mask_email, AccountMode};
 use super::error::GeminiError;
 
-/// Web page of the Gemini agent (the only page used).
+/// Web page of the Gemini agent.
 pub const AGENT_PATH: &str = "/agent";
+/// Web page of plain Gemini web chat.
+pub const CHAT_PATH: &str = "/app";
 /// Default RPC path prefix when the page does not name one. Source: 645ddce2 `DEFAULT_RPC_PREFIX`.
 pub const RPC_PREFIX: &str = "/_/BardChatUi";
 /// batchexecute RPC id that returns the account's model list (GetUserStatus).
@@ -102,6 +105,10 @@ pub struct PageContext {
     pub query_signature: Option<String>,
     /// The page says the account has no web agent (flag [`AGENT_FLAG_ID`] = false).
     pub agent_disabled: bool,
+    /// Masked email measured from WIZ `oPEP7c` (raw email is never kept).
+    pub masked_email: String,
+    /// SHA-256 hex digest of the normalized email from `oPEP7c`. Never printed in Debug.
+    pub email_sha256: String,
 }
 
 impl std::fmt::Debug for PageContext {
@@ -111,6 +118,7 @@ impl std::fmt::Debug for PageContext {
             .field("rpc_prefix", &self.rpc_prefix)
             .field("locale", &self.locale)
             .field("agent_disabled", &self.agent_disabled)
+            .field("masked_email", &self.masked_email)
             .finish_non_exhaustive()
     }
 }
@@ -195,6 +203,7 @@ pub fn parse_page_context(html: &str) -> Result<PageContext, PageError> {
             locale = c[1].to_string();
         }
     }
+    let raw_email = field("oPEP7c");
     Ok(PageContext {
         bl,
         f_sid: field("FdrFJe"),
@@ -203,6 +212,8 @@ pub fn parse_page_context(html: &str) -> Result<PageContext, PageError> {
         locale,
         query_signature: SIGNATURE_RE.captures(html).map(|c| c[1].to_string()),
         agent_disabled: agent_flag_off(&wiz),
+        masked_email: mask_email(&raw_email),
+        email_sha256: hash_email(&raw_email),
     })
 }
 
@@ -405,10 +416,11 @@ fn pb_bytes(field: u64, data: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(data);
 }
 
-/// Everything one agent turn needs besides the prompt. `model: None` lets the web pick its
+/// Everything one turn needs besides the prompt. `model: None` lets the web pick its
 /// default model (no `requestedModeId` is sent).
 #[derive(Debug, Clone)]
 pub struct TurnSpec<'a> {
+    pub mode: AccountMode,
     pub model: Option<&'a WebModel>,
     pub effort: Effort,
     pub locale: &'a str,
@@ -444,18 +456,21 @@ pub fn turn_ext_header(page: &PageContext, spec: &TurnSpec<'_>, turn_uuid: &str)
     STANDARD.encode(raw)
 }
 
-/// GraphQL subscription body for one agent text turn.
+/// GraphQL subscription body for one text turn (agent or plain chat).
 pub fn turn_body(query_signature: &str, prompt: &str, spec: &TurnSpec<'_>, turn_id: &str) -> Value {
+    let is_agent = spec.mode == AccountMode::Agent;
     let mut request = json!({
         "query": { "text": prompt, "isZeroStatePrompt": false },
         "enableTokenStreaming": true,
         "disableQuiz": false,
         "clientCapabilities": ["AST", "MULTI_MODE_PICKER"],
-        "isAgentChat": true,
-        "userSelectedFeatureMode": AGENT_FEATURE_MODE,
+        "isAgentChat": is_agent,
         "clientTurnId": turn_id,
         "identifiers": {},
     });
+    if is_agent {
+        request["userSelectedFeatureMode"] = json!(AGENT_FEATURE_MODE);
+    }
     if let Some(m) = spec.model {
         request["requestedModeId"] = json!(m.id);
         if let Some(cat) = m.mode_category {
@@ -489,6 +504,8 @@ mod tests {
             locale: "ko".into(),
             query_signature: None,
             agent_disabled: false,
+            masked_email: String::new(),
+            email_sha256: String::new(),
         }
     }
 
@@ -522,6 +539,18 @@ mod tests {
             Err(PageError::UnknownFormat("cfb2h"))
         );
         assert!(!format!("{:?}", page()).contains("AT:tok"));
+
+        // `oPEP7c` is masked and hashed at once; neither the raw email nor the hash appears in Debug.
+        let html_email = r#"<html lang="ko"><script>window.WIZ_global_data = {"cfb2h":"b","SNlM0e":"AT:secret","oPEP7c":"Alpha.User@Example.COM"};</script>"#;
+        let pe = parse_page_context(html_email).unwrap();
+        assert_eq!(pe.masked_email, "al…@example.com");
+        assert_eq!(pe.email_sha256, hash_email("alpha.user@example.com"));
+        let dbg = format!("{pe:?}");
+        assert!(dbg.contains("al…@example.com"), "{dbg}");
+        assert!(!dbg.contains("Alpha.User"), "{dbg}");
+        assert!(!dbg.contains("alpha.user"), "{dbg}");
+        assert!(!dbg.contains(&pe.email_sha256), "{dbg}");
+        assert!(!dbg.contains("AT:secret"), "{dbg}");
     }
 
     #[test]
@@ -549,6 +578,9 @@ mod tests {
         assert!(q.contains("rpcids=otAQ7b") && q.contains("bl=boq_test_1") && q.contains("f.sid=-123"));
         assert!(q.contains("source-path=%2Fagent"));
         assert!(body.starts_with("f.req=") && body.contains("at=AT%3Atok"));
+
+        let (q_chat, _) = models_request(&page(), CHAT_PATH, "ko", 654321);
+        assert!(q_chat.contains("source-path=%2Fapp"));
     }
 
     #[test]
@@ -567,6 +599,7 @@ mod tests {
     fn agent_turn_payload_and_header() {
         let m = model();
         let spec = TurnSpec {
+            mode: AccountMode::Agent,
             model: Some(&m),
             effort: Effort::DeepThink,
             locale: "ko",
@@ -600,5 +633,20 @@ mod tests {
         assert!(req.get("requestedThinkingLevel").is_none());
         let raw = STANDARD.decode(turn_ext_header(&page(), &default, "u-1")).unwrap();
         assert!(!raw.windows(6).any(|w| w == b"m-fast"));
+
+        // Plain chat mode: `isAgentChat: false` and no `userSelectedFeatureMode` key.
+        let chat = TurnSpec {
+            mode: AccountMode::Chat,
+            model: Some(&m),
+            effort: Effort::Extended,
+            locale: "ko",
+            timezone: "UTC",
+        };
+        let chat_body = turn_body(QUERY_SIGNATURE, "hello chat", &chat, "t-2");
+        let chat_req = &chat_body["variables"]["input"]["request"];
+        assert_eq!(chat_req["isAgentChat"], false);
+        assert!(chat_req.get("userSelectedFeatureMode").is_none());
+        assert_eq!(chat_req["requestedModeId"], "m-fast");
+        assert_eq!(chat_req["requestedThinkingLevel"], "THINKING_LEVEL_EXTENDED");
     }
 }

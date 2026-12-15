@@ -1,12 +1,18 @@
 //! Gemini web MCP for Antigravity: `teamagy gemini-mcp …` (= `teamproxy agy gemini-mcp …`).
 //!
 //! - `serve`: a stdio MCP server ([`rpc`]) whose tools let the Antigravity agent hand a job the
-//!   user asked for to the Gemini web agent, keep working, and collect the result later. Jobs
-//!   live in this process ([`jobs`]); each asks the web once through
+//!   user asked for to the Gemini web agent or plain chat, keep working, and collect the result
+//!   later. Jobs live in this process ([`jobs`]); each asks the web once through
 //!   `teamproxy_core::gemini_mcp::GeminiWeb` — directly, never through the TeamProxy server.
 //! - `install|status|uninstall`: the `teamproxy-gemini` entry in Antigravity's MCP config
 //!   (`teamproxy_core::gemini_mcp::registration`, shared with the GUI). That entry is the ON/OFF
 //!   switch: the server checks it before every web request.
+//! - `accounts`: multi-account registry management (`scan`, `list`, `enable`, `disable`,
+//!   `priority`) over the user's EGO browser profiles without ever emitting raw emails, hashes,
+//!   tokens, cookies, or registry file paths.
+//! - `relay` / `relay-hook`: Antigravity Gemini web relay plugin management (`install`,
+//!   `uninstall`, `status`), per-conversation toggles (`on`, `off`), and the fail-open
+//!   `PreInvocation` hook entry point.
 //!
 //! Separate from the Codex statusline MCP (`statusline --mcp`). Nothing is approved on the
 //! user's behalf: a web confirmation stops the job as `needs_approval`.
@@ -15,7 +21,9 @@ pub mod backend;
 pub mod jobs;
 pub mod rpc;
 
-pub use backend::{BoxFuture, Gate, SendCheck, WebBackend, WebFailure, WebReply, GATE_CLOSED};
+pub use backend::{
+    BoxFuture, Gate, ModelsReply, SendCheck, WebBackend, WebFailure, WebReply, GATE_CLOSED,
+};
 pub use jobs::{JobStatus, Limits, StartJob};
 pub use rpc::{
     handle_line, parse_tool_request, plan_message, serve, tool_definitions, GeminiService, Plan,
@@ -23,13 +31,21 @@ pub use rpc::{
 };
 
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::commands::{has_flag_before_double_dash, json_error_line, positional_args};
-use teamproxy_core::config::PoolKind;
+use crate::commands::{
+    flag_value_before_sep, has_flag_before_double_dash, json_error_line, positional_args,
+};
+use teamproxy_core::config::{now_ms, PoolKind};
+use teamproxy_core::gemini_mcp::accounts;
 use teamproxy_core::gemini_mcp::registration::{self, Change, Registration, SERVER_NAME};
-use teamproxy_core::gemini_mcp::{Effort, GeminiError, GeminiWeb, RunGate, WebModel};
+use teamproxy_core::gemini_mcp::relay;
+use teamproxy_core::gemini_mcp::{
+    scan_ego_accounts, AccountPublicView, AccountsRegistry, Effort, GeminiError, GeminiWeb,
+    GeminiWebAccount, RelaySessionState, RunGate, WebModel,
+};
 
 // ── The real web ─────────────────────────────────────────────────────────
 
@@ -57,17 +73,37 @@ impl WebBackend for LiveWeb {
         GeminiWeb::discover().map(|_| ()).map_err(|e| failure(&e))
     }
 
-    fn list_models(&self, check: SendCheck) -> BoxFuture<'_, Result<Vec<Value>, WebFailure>> {
+    fn accounts_status(&self) -> (bool, Vec<AccountPublicView>) {
+        let path = accounts::accounts_path();
+        match AccountsRegistry::read(&path) {
+            Ok(Some(reg)) => (true, reg.public_views()),
+            Ok(None) | Err(_) => (false, Vec::new()),
+        }
+    }
+
+    fn list_models(
+        &self,
+        check: SendCheck,
+        account: Option<String>,
+    ) -> BoxFuture<'_, Result<ModelsReply, WebFailure>> {
         Box::pin(async move {
             let web = gated_web(check)?;
-            let models = web.list_models().await.map_err(|e| failure(&e))?;
-            Ok(models.iter().map(model_json).collect())
+            let res = web
+                .list_models_for(account.as_deref())
+                .await
+                .map_err(|e| failure(&e))?;
+            Ok(ModelsReply {
+                mode: res.mode,
+                account: res.account,
+                models: res.models.iter().map(model_json).collect(),
+            })
         })
     }
 
     fn ask(
         &self,
         check: SendCheck,
+        account: Option<String>,
         model: Option<String>,
         prompt: String,
         effort: Option<String>,
@@ -78,15 +114,29 @@ impl WebBackend for LiveWeb {
                 None => Effort::default(),
             };
             let web = gated_web(check)?;
-            let answer = web.ask(model.as_deref(), &prompt, effort).await.map_err(|e| failure(&e))?;
-            Ok(WebReply { answered_by: answer.answered_by, text: answer.text })
+            let answer = web
+                .ask_with_account(account.as_deref(), model.as_deref(), &prompt, effort)
+                .await
+                .map_err(|e| failure(&e))?;
+            Ok(WebReply {
+                mode: answer.mode,
+                account: answer.account,
+                answered_by: answer.answered_by,
+                text: answer.text,
+            })
         })
     }
 }
 
 // ── CLI ──────────────────────────────────────────────────────────────────
 
-const USAGE: &str = "사용법: teamagy gemini-mcp install|status|uninstall [--json] | teamagy gemini-mcp serve";
+const USAGE: &str = "사용법: teamagy gemini-mcp install|status|uninstall|accounts|relay [--json] | teamagy gemini-mcp serve";
+const ACCOUNTS_USAGE: &str = "사용법: teamagy gemini-mcp accounts [scan|list|enable <계정>|disable <계정>|priority <계정> <n>] [--json]";
+const RELAY_USAGE: &str = "사용법: teamagy gemini-mcp relay install|uninstall|status [--json] | teamagy gemini-mcp relay on <대화키> [--account <계정>] [--model <모델>] [--effort <강도>] [--json] | teamagy gemini-mcp relay off <대화키> [--json]";
+const RELAY_VALUE_FLAGS: &[&str] = &["--account", "--model", "--effort"];
+const RELAY_HOOK_MAX_STDIN: u64 = 4 * 1024 * 1024;
+const NO_ACCOUNTS_HINT: &str =
+    "등록된 계정이 없습니다 — `teamagy gemini-mcp accounts scan`으로 EGO 프로필을 찾으세요";
 
 fn fail(as_json: bool, code: &str, message: &str) -> i32 {
     if as_json {
@@ -106,7 +156,36 @@ fn registration_json(reg: &Registration) -> Value {
     json!({ "state": reg.key(), "active": reg.is_active(), "label": reg.label_ko() })
 }
 
-fn print_result(as_json: bool, changed: Option<Change>, reg: &Registration, path: &std::path::Path, exe: &std::path::Path, headline: &str) {
+fn registration_result_json(res: &anyhow::Result<Registration>) -> Value {
+    match res {
+        Ok(reg) => registration_json(reg),
+        Err(e) => json!({ "state": "error", "active": false, "label": e.to_string() }),
+    }
+}
+
+fn redact_accounts_path(msg: &str, path: &Path) -> String {
+    let mut out = msg.to_string();
+    for ancestor in path.ancestors().take(3) {
+        let text = ancestor.display().to_string();
+        if text.len() > 1 {
+            let label = ancestor
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("gemini-web-accounts.json");
+            out = out.replace(&text, label);
+        }
+    }
+    out
+}
+
+fn print_result(
+    as_json: bool,
+    changed: Option<Change>,
+    reg: &Registration,
+    path: &Path,
+    exe: &Path,
+    headline: &str,
+) {
     if as_json {
         let mut v = json!({
             "ok": true,
@@ -127,7 +206,385 @@ fn print_result(as_json: bool, changed: Option<Change>, reg: &Registration, path
     }
 }
 
-/// `gemini-mcp install|status|uninstall|serve` (Agy pool only).
+fn print_accounts_table(accounts: &[AccountPublicView]) {
+    for acc in accounts {
+        let state = if acc.enabled { "켜짐" } else { "꺼짐" };
+        let email = if acc.masked_email.is_empty() {
+            "-"
+        } else {
+            acc.masked_email.as_str()
+        };
+        let status = if acc.status_reason.is_empty() {
+            acc.status.label_ko().to_string()
+        } else {
+            format!("{} ({})", acc.status.label_ko(), acc.status_reason)
+        };
+        println!(
+            "#{} [{}] {} ({}) | {} | {} | 모델 {}개 | {}",
+            acc.priority,
+            state,
+            acc.profile_name,
+            acc.profile_id,
+            email,
+            acc.mode.label_ko(),
+            acc.model_count,
+            status,
+        );
+    }
+}
+
+/// `gemini-mcp accounts [scan|list|enable|disable|priority] [--json]`
+async fn cmd_accounts(args: &[String], as_json: bool) -> i32 {
+    let positional = positional_args(args, &[]);
+    let action = positional.get(1).map(String::as_str).unwrap_or("list");
+    let path = accounts::accounts_path();
+    match action {
+        "scan" => {
+            if positional.len() > 2 {
+                return fail(as_json, "usage", ACCOUNTS_USAGE);
+            }
+            match scan_ego_accounts(true).await {
+                Ok(scan) => {
+                    let views = scan.registry.public_views();
+                    if as_json {
+                        println!(
+                            "{}",
+                            json!({
+                                "ok": true,
+                                "total": scan.total,
+                                "ready": scan.ready,
+                                "needs_login": scan.needs_login,
+                                "failed": scan.failed,
+                                "accounts": views,
+                            })
+                        );
+                    } else {
+                        println!(
+                            "EGO 계정 스캔 완료: 전체 {}개 (정상 {}, 로그인 필요 {}, 실패 {})",
+                            scan.total, scan.ready, scan.needs_login, scan.failed
+                        );
+                        print_accounts_table(&views);
+                    }
+                    0
+                }
+                Err(e) => fail(as_json, e.kind(), &redact_accounts_path(&e.to_string(), &path)),
+            }
+        }
+        "list" => {
+            if positional.len() > 2 {
+                return fail(as_json, "usage", ACCOUNTS_USAGE);
+            }
+            match AccountsRegistry::read(&path) {
+                Ok(None) => {
+                    if as_json {
+                        println!("{}", json!({ "ok": true, "has_registry": false, "accounts": [] }));
+                    } else {
+                        println!("{NO_ACCOUNTS_HINT}");
+                    }
+                    0
+                }
+                Ok(Some(reg)) => {
+                    let views = reg.public_views();
+                    if as_json {
+                        println!("{}", json!({ "ok": true, "has_registry": true, "accounts": views }));
+                    } else if views.is_empty() {
+                        println!("{NO_ACCOUNTS_HINT}");
+                    } else {
+                        print_accounts_table(&views);
+                    }
+                    0
+                }
+                Err(e) => fail(as_json, "error", &redact_accounts_path(&e.to_string(), &path)),
+            }
+        }
+        "enable" | "disable" => {
+            if positional.len() != 3 {
+                return fail(as_json, "usage", ACCOUNTS_USAGE);
+            }
+            let selector = positional[2].trim();
+            if selector.is_empty() {
+                return fail(as_json, "usage", ACCOUNTS_USAGE);
+            }
+            let enabled = action == "enable";
+            match AccountsRegistry::set_enabled_at(&path, selector, enabled) {
+                Ok(reg) => {
+                    let changed = reg.resolve(selector).map(GeminiWebAccount::public_view);
+                    let views = reg.public_views();
+                    if as_json {
+                        println!("{}", json!({ "ok": true, "account": changed, "accounts": views }));
+                    } else {
+                        let label = if enabled { "켜짐" } else { "꺼짐" };
+                        if let Some(acc) = &changed {
+                            println!(
+                                "계정 #{} {}({})을(를) {label} 상태로 변경했습니다",
+                                acc.priority, acc.profile_name, acc.profile_id
+                            );
+                        }
+                        print_accounts_table(&views);
+                    }
+                    0
+                }
+                Err(e) => fail(as_json, e.kind(), &redact_accounts_path(&e.to_string(), &path)),
+            }
+        }
+        "priority" => {
+            if positional.len() != 4 {
+                return fail(as_json, "usage", ACCOUNTS_USAGE);
+            }
+            let selector = positional[2].trim();
+            if selector.is_empty() {
+                return fail(as_json, "usage", ACCOUNTS_USAGE);
+            }
+            let n = match positional[3].trim().parse::<usize>() {
+                Ok(n) if n >= 1 => n,
+                _ => return fail(as_json, "usage", "우선순위 <n>은 1 이상의 정수여야 합니다"),
+            };
+            match AccountsRegistry::set_priority_at(&path, selector, n) {
+                Ok(reg) => {
+                    let changed = reg.accounts.get(n - 1).map(GeminiWebAccount::public_view);
+                    let views = reg.public_views();
+                    if as_json {
+                        println!("{}", json!({ "ok": true, "account": changed, "accounts": views }));
+                    } else {
+                        if let Some(acc) = &changed {
+                            println!(
+                                "계정 {}({})의 우선순위를 {}번으로 변경했습니다",
+                                acc.profile_name, acc.profile_id, acc.priority
+                            );
+                        }
+                        print_accounts_table(&views);
+                    }
+                    0
+                }
+                Err(e) => fail(as_json, e.kind(), &redact_accounts_path(&e.to_string(), &path)),
+            }
+        }
+        other => fail(
+            as_json,
+            "usage",
+            &format!("알 수 없는 accounts 명령입니다: {other}\n{ACCOUNTS_USAGE}"),
+        ),
+    }
+}
+
+fn parse_relay_opt_flag(args: &[String], flag: &str, max_chars: usize) -> Result<Option<String>, String> {
+    let raw = flag_value_before_sep(args, flag);
+    if raw.is_none() && has_flag_before_double_dash(args, flag) {
+        return Err(format!("{flag} 옵션의 값이 필요합니다"));
+    }
+    match raw {
+        None => Ok(None),
+        Some(v) => {
+            let trimmed = v.trim();
+            if trimmed.is_empty() {
+                return Err(format!("{flag} 값은 비어 있을 수 없습니다"));
+            }
+            if trimmed.chars().count() > max_chars || trimmed.chars().any(char::is_control) {
+                return Err(format!("{flag} 값 형식이 올바르지 않습니다"));
+            }
+            Ok(Some(trimmed.to_string()))
+        }
+    }
+}
+
+fn cmd_relay_on(conv_key: &str, args: &[String], as_json: bool) -> i32 {
+    let account = match parse_relay_opt_flag(args, "--account", 160) {
+        Ok(v) => v,
+        Err(msg) => return fail(as_json, "usage", &msg),
+    };
+    let model = match parse_relay_opt_flag(args, "--model", 200) {
+        Ok(v) => v,
+        Err(msg) => return fail(as_json, "usage", &msg),
+    };
+    let effort = match parse_relay_opt_flag(args, "--effort", 64) {
+        Ok(None) => None,
+        Ok(Some(raw)) => match Effort::parse(&raw) {
+            Ok(parsed) => Some(parsed.as_str().to_string()),
+            Err(e) => return fail(as_json, "usage", &e.to_string()),
+        },
+        Err(msg) => return fail(as_json, "usage", &msg),
+    };
+    let state = RelaySessionState {
+        enabled: true,
+        account,
+        model,
+        effort,
+        updated_at_ms: now_ms(),
+    };
+    let state_dir = relay::default_relay_state_dir();
+    match relay::write_session_state(&state_dir, conv_key, &state) {
+        Ok(safe_key) => {
+            if as_json {
+                println!("{}", json!({ "ok": true, "conversation_key": safe_key, "state": state }));
+            } else {
+                println!(
+                    "대화({safe_key})의 Gemini 웹 중계 모드를 켰습니다 (계정: {}, 모델: {}, 추론 강도: {})",
+                    state.account.as_deref().unwrap_or("자동"),
+                    state.model.as_deref().unwrap_or("웹 기본"),
+                    state.effort.as_deref().unwrap_or("auto"),
+                );
+            }
+            0
+        }
+        Err(e) => fail(as_json, "error", &e.to_string()),
+    }
+}
+
+fn cmd_relay_off(conv_key: &str, as_json: bool) -> i32 {
+    let state_dir = relay::default_relay_state_dir();
+    let prev = relay::read_session_state(&state_dir, conv_key).ok().flatten();
+    let state = RelaySessionState {
+        enabled: false,
+        account: prev.as_ref().and_then(|s| s.account.clone()),
+        model: prev.as_ref().and_then(|s| s.model.clone()),
+        effort: prev.as_ref().and_then(|s| s.effort.clone()),
+        updated_at_ms: now_ms(),
+    };
+    match relay::write_session_state(&state_dir, conv_key, &state) {
+        Ok(safe_key) => {
+            if as_json {
+                println!("{}", json!({ "ok": true, "conversation_key": safe_key, "state": state }));
+            } else {
+                println!(
+                    "대화({safe_key})의 Gemini 웹 중계 모드를 껐습니다 — 다음 턴부터 Antigravity가 직접 답변합니다"
+                );
+            }
+            0
+        }
+        Err(e) => fail(as_json, "error", &e.to_string()),
+    }
+}
+
+/// `gemini-mcp relay install|uninstall|status|on|off [--json]`
+fn cmd_relay(args: &[String], as_json: bool) -> i32 {
+    let positional = positional_args(args, RELAY_VALUE_FLAGS);
+    let Some(action) = positional.get(1).map(String::as_str) else {
+        return fail(as_json, "usage", RELAY_USAGE);
+    };
+    match action {
+        "install" => {
+            if positional.len() != 2 {
+                return fail(as_json, "usage", RELAY_USAGE);
+            }
+            let exe = match this_exe() {
+                Ok(exe) => exe,
+                Err(e) => return fail(as_json, "error", &format!("실행 파일 경로를 알 수 없습니다: {e}")),
+            };
+            let mcp_reg = registration::status(&registration::config_path(), &exe);
+            let needs_mcp_install = !mcp_reg.as_ref().is_ok_and(Registration::is_active);
+            match relay::install(&exe) {
+                Ok(st) => {
+                    let notice = "전역 teamproxy-gemini MCP가 아직 활성화되어 있지 않습니다 — `teamagy gemini-mcp install`도 함께 실행하세요";
+                    if as_json {
+                        let mut v = json!({
+                            "ok": true,
+                            "relay": st,
+                            "mcp_registration": registration_result_json(&mcp_reg),
+                            "needs_mcp_install": needs_mcp_install,
+                        });
+                        if needs_mcp_install {
+                            v["notice"] = json!(notice);
+                        }
+                        println!("{v}");
+                    } else {
+                        println!("Antigravity 중계 플러그인({})을 설치·활성화했습니다", st.plugin_name);
+                        println!("중계 상태: {}", st.detail);
+                        if needs_mcp_install {
+                            println!("안내: {notice}");
+                        }
+                    }
+                    0
+                }
+                Err(e) => fail(as_json, "error", &e.to_string()),
+            }
+        }
+        "uninstall" => {
+            if positional.len() != 2 {
+                return fail(as_json, "usage", RELAY_USAGE);
+            }
+            match relay::uninstall() {
+                Ok(st) => {
+                    if as_json {
+                        println!("{}", json!({ "ok": true, "relay": st }));
+                    } else {
+                        println!("Antigravity 중계 플러그인({})을 제거했습니다", st.plugin_name);
+                        println!("중계 상태: {}", st.detail);
+                    }
+                    0
+                }
+                Err(e) => fail(as_json, "error", &e.to_string()),
+            }
+        }
+        "status" => {
+            if positional.len() != 2 {
+                return fail(as_json, "usage", RELAY_USAGE);
+            }
+            let st = relay::status();
+            let reg_path = registration::config_path();
+            let mcp_reg = this_exe().and_then(|exe| registration::status(&reg_path, &exe));
+            let needs_mcp_install = !mcp_reg.as_ref().is_ok_and(Registration::is_active);
+            if as_json {
+                println!(
+                    "{}",
+                    json!({
+                        "ok": true,
+                        "relay": st,
+                        "mcp_registration": registration_result_json(&mcp_reg),
+                        "needs_mcp_install": needs_mcp_install,
+                    })
+                );
+            } else {
+                println!("Gemini 웹 중계 플러그인({})", st.plugin_name);
+                println!("상태: {}", st.detail);
+                println!(
+                    "Antigravity CLI(agy): {}",
+                    if st.agy_available { "설치됨" } else { "없음" }
+                );
+                let mcp_label = match &mcp_reg {
+                    Ok(reg) => reg.label_ko(),
+                    Err(e) => e.to_string(),
+                };
+                println!("전역 MCP({SERVER_NAME}): {mcp_label}");
+                if needs_mcp_install {
+                    println!("안내: `teamagy gemini-mcp install`로 전역 MCP를 함께 등록해야 중계가 동작합니다");
+                }
+            }
+            0
+        }
+        "on" => {
+            if positional.len() != 3 || positional[2].trim().is_empty() {
+                return fail(as_json, "usage", RELAY_USAGE);
+            }
+            cmd_relay_on(positional[2].trim(), args, as_json)
+        }
+        "off" => {
+            if positional.len() != 3 || positional[2].trim().is_empty() {
+                return fail(as_json, "usage", RELAY_USAGE);
+            }
+            cmd_relay_off(positional[2].trim(), as_json)
+        }
+        other => fail(
+            as_json,
+            "usage",
+            &format!("알 수 없는 relay 명령입니다: {other}\n{RELAY_USAGE}"),
+        ),
+    }
+}
+
+/// `gemini-mcp relay-hook`: Antigravity `PreInvocation` hook entry point (always fails open with
+/// single-line JSON on stdout and exit code 0).
+fn cmd_relay_hook() -> i32 {
+    let mut buf = Vec::new();
+    let _ = std::io::stdin()
+        .take(RELAY_HOOK_MAX_STDIN)
+        .read_to_end(&mut buf);
+    let raw = String::from_utf8_lossy(&buf);
+    let out = relay::handle_pre_invocation(&relay::default_relay_state_dir(), &raw);
+    println!("{out}");
+    0
+}
+
+/// `gemini-mcp install|status|uninstall|accounts|relay|relay-hook|serve` (Agy pool only).
 pub async fn cmd_gemini_mcp(pool: PoolKind, args: &[String]) -> i32 {
     let as_json = has_flag_before_double_dash(args, "--json");
     if pool != PoolKind::Agy {
@@ -137,10 +594,14 @@ pub async fn cmd_gemini_mcp(pool: PoolKind, args: &[String]) -> i32 {
             "gemini-mcp는 Antigravity(Agy) 풀 명령입니다 — `teamagy gemini-mcp …` 또는 `teamproxy agy gemini-mcp …`로 실행하세요",
         );
     }
-    let positional = positional_args(args, &[]);
+    let positional = positional_args(args, RELAY_VALUE_FLAGS);
     let sub = positional.first().map(String::as_str);
-    if sub == Some("serve") {
-        return cmd_serve().await;
+    match sub {
+        Some("serve") => return cmd_serve().await,
+        Some("accounts") => return cmd_accounts(args, as_json).await,
+        Some("relay") => return cmd_relay(args, as_json),
+        Some("relay-hook") => return cmd_relay_hook(),
+        _ => {}
     }
     let path = registration::config_path();
     let exe = match this_exe() {

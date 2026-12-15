@@ -7,18 +7,22 @@ use serde_json::{json, Value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Semaphore;
 
 use teamproxy_cli::gemini_mcp::{
-    handle_line, serve, BoxFuture, Gate, GeminiService, Limits, SendCheck, WebBackend, WebFailure,
-    WebReply, GATE_CLOSED, PROTOCOL_VERSIONS, TOOL_NAMES,
+    handle_line, serve, BoxFuture, Gate, GeminiService, Limits, ModelsReply, SendCheck, WebBackend,
+    WebFailure, WebReply, GATE_CLOSED, PROTOCOL_VERSIONS, TOOL_NAMES,
 };
-use std::sync::atomic::AtomicBool;
+use teamproxy_core::gemini_mcp::accounts::{
+    self, hash_email, mask_email, AccountHealth, AccountMode, AccountModelSummary,
+    AccountPublicView, AccountRef, AccountsRegistry, GeminiWebAccount,
+};
 use teamproxy_core::gemini_mcp::registration::{self, SERVE_ARGS, SERVER_NAME};
+use teamproxy_core::gemini_mcp::relay::RELAY_AGENT_NAME;
 use teamproxy_testkit::{wait_child, wait_until, within};
 
 // ── Fake web ─────────────────────────────────────────────────────────────
@@ -31,6 +35,8 @@ struct Calls {
     sends: AtomicUsize,
     /// `ask` / `list_models` futures dropped before they finished (cancelled).
     dropped: AtomicUsize,
+    model_accounts: Mutex<Vec<Option<String>>>,
+    ask_accounts: Mutex<Vec<Option<String>>>,
 }
 
 /// The fake's one "send": the registration check right before it, exactly where the live web
@@ -55,6 +61,32 @@ impl Drop for DropProbe {
     }
 }
 
+fn fake_account_for(selector: Option<&str>) -> (AccountMode, Option<AccountRef>) {
+    match selector {
+        Some("Profile B") | Some("2") => (
+            AccountMode::Chat,
+            Some(AccountRef {
+                n: 2,
+                profile_id: "Profile B".to_string(),
+                profile_name: "베타".to_string(),
+                masked_email: "be…@example.com".to_string(),
+                mode: AccountMode::Chat,
+            }),
+        ),
+        Some("Profile A") | Some("1") => (
+            AccountMode::Agent,
+            Some(AccountRef {
+                n: 1,
+                profile_id: "Profile A".to_string(),
+                profile_name: "알파".to_string(),
+                masked_email: "al…@example.com".to_string(),
+                mode: AccountMode::Agent,
+            }),
+        ),
+        _ => (AccountMode::Agent, None),
+    }
+}
+
 /// Prompt `hold` waits for a `release` permit (like a turn waiting for the browser), `approve`
 /// asks the user, `fail` is rate limited, anything else answers at once. With `hold_models`
 /// the model list waits for a permit too.
@@ -63,6 +95,8 @@ struct FakeWeb {
     release: Arc<Semaphore>,
     installed: bool,
     hold_models: Arc<AtomicBool>,
+    has_registry: bool,
+    accounts: Vec<AccountPublicView>,
 }
 
 impl FakeWeb {
@@ -72,6 +106,8 @@ impl FakeWeb {
             release: Arc::new(Semaphore::new(0)),
             installed: true,
             hold_models: Arc::default(),
+            has_registry: false,
+            accounts: Vec::new(),
         }
     }
 }
@@ -85,8 +121,17 @@ impl WebBackend for FakeWeb {
         }
     }
 
-    fn list_models(&self, check: SendCheck) -> BoxFuture<'_, Result<Vec<Value>, WebFailure>> {
+    fn accounts_status(&self) -> (bool, Vec<AccountPublicView>) {
+        (self.has_registry, self.accounts.clone())
+    }
+
+    fn list_models(
+        &self,
+        check: SendCheck,
+        account: Option<String>,
+    ) -> BoxFuture<'_, Result<ModelsReply, WebFailure>> {
         self.calls.models.fetch_add(1, Ordering::SeqCst);
+        self.calls.model_accounts.lock().unwrap().push(account.clone());
         let calls = self.calls.clone();
         let release = self.release.clone();
         let hold = self.hold_models.load(Ordering::SeqCst);
@@ -95,15 +140,32 @@ impl WebBackend for FakeWeb {
             if hold {
                 release.acquire().await.unwrap().forget();
             }
-            let out = send(&calls, &check)
-                .map(|()| vec![json!({"id": "m-fast", "title": "Fast"}), json!({"id": "m-pro", "title": "Pro"})]);
+            let (mode, acc_ref) = fake_account_for(account.as_deref());
+            let models = if mode == AccountMode::Chat {
+                vec![json!({"id": "m-chat", "title": "Chat Fast"})]
+            } else {
+                vec![json!({"id": "m-fast", "title": "Fast"}), json!({"id": "m-pro", "title": "Pro"})]
+            };
+            let out = send(&calls, &check).map(|()| ModelsReply {
+                mode,
+                account: acc_ref,
+                models,
+            });
             probe.armed = false;
             out
         })
     }
 
-    fn ask(&self, check: SendCheck, model: Option<String>, prompt: String, effort: Option<String>) -> BoxFuture<'_, Result<WebReply, WebFailure>> {
+    fn ask(
+        &self,
+        check: SendCheck,
+        account: Option<String>,
+        model: Option<String>,
+        prompt: String,
+        effort: Option<String>,
+    ) -> BoxFuture<'_, Result<WebReply, WebFailure>> {
         self.calls.asks.fetch_add(1, Ordering::SeqCst);
+        self.calls.ask_accounts.lock().unwrap().push(account.clone());
         let calls = self.calls.clone();
         let release = self.release.clone();
         Box::pin(async move {
@@ -111,11 +173,19 @@ impl WebBackend for FakeWeb {
             if prompt == "hold" {
                 release.acquire().await.unwrap().forget();
             }
+            let (mode, acc_ref) = fake_account_for(account.as_deref());
             let out = send(&calls, &check).and_then(|()| match prompt.as_str() {
-                "hold" => Ok(WebReply { answered_by: None, text: "released".to_string() }),
+                "hold" => Ok(WebReply {
+                    mode,
+                    account: acc_ref,
+                    answered_by: None,
+                    text: "released".to_string(),
+                }),
                 "approve" => Err(WebFailure::new("action_required", "Gemini 웹이 사용자 확인을 기다립니다")),
                 "fail" => Err(WebFailure::new("rate_limited", "요청이 너무 많습니다")),
                 _ => Ok(WebReply {
+                    mode,
+                    account: acc_ref,
                     // The web may answer with another model than the one asked for.
                     answered_by: model.as_ref().map(|_| "Web Flash".to_string()),
                     text: format!("echo:{prompt}:{}", effort.unwrap_or_else(|| "none".to_string())),
@@ -139,7 +209,13 @@ struct Setup {
     service: Arc<GeminiService>,
 }
 
-fn setup_with(registered: bool, installed: bool, limits: Limits) -> Setup {
+fn setup_with_accounts(
+    registered: bool,
+    installed: bool,
+    limits: Limits,
+    has_registry: bool,
+    accounts: Vec<AccountPublicView>,
+) -> Setup {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("gemini").join("config").join("mcp_config.json");
     let exe = dir.path().join("bin").join("teamproxy");
@@ -148,9 +224,83 @@ fn setup_with(registered: bool, installed: bool, limits: Limits) -> Setup {
     }
     let mut web = FakeWeb::new();
     web.installed = installed;
+    web.has_registry = has_registry;
+    web.accounts = accounts;
     let (calls, release, hold_models) = (web.calls.clone(), web.release.clone(), web.hold_models.clone());
     let service = Arc::new(GeminiService::new(Arc::new(web), Gate::new(config.clone(), exe.clone()), limits));
     Setup { _dir: dir, config, exe, calls, release, hold_models, service }
+}
+
+fn setup_with(registered: bool, installed: bool, limits: Limits) -> Setup {
+    setup_with_accounts(registered, installed, limits, false, Vec::new())
+}
+
+fn seed_test_accounts(path: &Path) -> (String, String, AccountsRegistry) {
+    let raw_a = "alpha.secret@example.com";
+    let raw_b = "beta.secret@example.com";
+    let hash_a = hash_email(raw_a);
+    let hash_b = hash_email(raw_b);
+    let reg = AccountsRegistry {
+        version: 1,
+        accounts: vec![
+            GeminiWebAccount {
+                profile_id: "Profile A".to_string(),
+                profile_name: "알파".to_string(),
+                is_default_profile: true,
+                masked_email: mask_email(raw_a),
+                email_sha256: hash_a.clone(),
+                mode: AccountMode::Agent,
+                enabled: true,
+                priority: 1,
+                status: AccountHealth::Ready,
+                status_reason: String::new(),
+                last_checked_ms: 1_700_000_000_000,
+                models: vec![
+                    AccountModelSummary {
+                        id: "m-fast".to_string(),
+                        title: "Fast".to_string(),
+                        mode_category: Some("MODE_CATEGORY_FAST".to_string()),
+                    },
+                    AccountModelSummary {
+                        id: "m-pro".to_string(),
+                        title: "Pro".to_string(),
+                        mode_category: None,
+                    },
+                ],
+            },
+            GeminiWebAccount {
+                profile_id: "Profile B".to_string(),
+                profile_name: "베타".to_string(),
+                is_default_profile: false,
+                masked_email: mask_email(raw_b),
+                email_sha256: hash_b.clone(),
+                mode: AccountMode::Chat,
+                enabled: true,
+                priority: 2,
+                status: AccountHealth::Ready,
+                status_reason: String::new(),
+                last_checked_ms: 1_700_000_000_000,
+                models: vec![AccountModelSummary {
+                    id: "m-chat".to_string(),
+                    title: "Chat Fast".to_string(),
+                    mode_category: None,
+                }],
+            },
+        ],
+    };
+    AccountsRegistry::write(path, &reg).unwrap();
+    (hash_a, hash_b, reg)
+}
+
+fn assert_no_account_leaks(text: &str, accounts_path: &Path, hashes: &[&str]) {
+    let path_str = accounts_path.display().to_string();
+    assert!(!text.contains("alpha.secret@example.com"), "raw email leaked: {text}");
+    assert!(!text.contains("beta.secret@example.com"), "raw email leaked: {text}");
+    assert!(!text.contains("email_sha256"), "email_sha256 key leaked: {text}");
+    assert!(!text.contains(&path_str), "accounts path leaked: {text}");
+    for h in hashes {
+        assert!(!text.contains(h), "email hash leaked: {text}");
+    }
 }
 
 fn setup() -> Setup {
@@ -639,8 +789,10 @@ fn cli(home: &Path, config: &Path, args: &[&str]) -> Command {
         .env("LOCALAPPDATA", home.join("localappdata"))
         .env("PATH", home.join("empty-path"))
         .env(registration::CONFIG_ENV, config)
-        // A path that does not exist: never the real EGO browser, never PATH.
+        .env(accounts::ACCOUNTS_ENV, home.join("no-accounts.json"))
+        // Missing paths: never touch the real EGO browser or real agy CLI.
         .env(teamproxy_platform::EGO_BROWSER_ENV, home.join("no-ego-browser"))
+        .env("TEAMAGY_AGY_BIN", home.join("no-agy"))
         .env_remove("TEAMCLAUDE_PROVIDER")
         .env_remove("TEAMCLAUDE_CONFIG")
         .stdin(Stdio::null())
@@ -740,4 +892,407 @@ fn serve_speaks_mcp_on_stdout_with_no_server_and_stops_at_eof() {
     assert_eq!(replies[2]["result"]["isError"], true);
     assert!(replies[2]["result"]["content"][0]["text"].as_str().unwrap().contains(GATE_CLOSED));
     assert!(!config.exists(), "serve never writes the MCP config");
+}
+
+// ── Multi-account MCP & CLI + Relay hook ─────────────────────────────────
+
+#[tokio::test]
+async fn status_exposes_registered_accounts_without_leaking_secrets_or_paths() {
+    let reg_dir = tempfile::tempdir().unwrap();
+    let accounts_path = reg_dir.path().join("gemini-web-accounts.json");
+    let (hash_a, hash_b, reg) = seed_test_accounts(&accounts_path);
+
+    let s = setup_with_accounts(true, true, Limits::default(), true, reg.public_views());
+    let raw_reply = call(&s.service, "gemini_status", json!({})).await;
+    let st = structured(&raw_reply);
+    assert_eq!(st["has_accounts_registry"], true);
+    let list = st["accounts"].as_array().unwrap();
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0]["profile_id"], "Profile A");
+    assert_eq!(list[0]["mode"], "agent");
+    assert_eq!(list[0]["masked_email"], "al…@example.com");
+    assert_eq!(list[0]["enabled"], true);
+    assert_eq!(list[0]["priority"], 1);
+    assert_eq!(list[0]["model_count"], 2);
+    assert_eq!(list[1]["profile_id"], "Profile B");
+    assert_eq!(list[1]["mode"], "chat");
+    assert_eq!(list[1]["masked_email"], "be…@example.com");
+    assert_no_account_leaks(&raw_reply.to_string(), &accounts_path, &[&hash_a, &hash_b]);
+    assert_eq!(s.calls.asks.load(Ordering::SeqCst) + s.calls.models.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn models_and_task_start_forward_account_report_mode_and_reject_bad_account() {
+    let s = setup();
+    let svc = &s.service;
+
+    // Schema exposes optional `account` on gemini_models and gemini_task_start.
+    let list_reply = rpc(svc, json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).await.unwrap();
+    for tool_name in ["gemini_models", "gemini_task_start"] {
+        let tool = list_reply["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == tool_name)
+            .unwrap();
+        assert_eq!(tool["inputSchema"]["properties"]["account"]["type"], "string", "{tool_name}");
+        assert_eq!(tool["inputSchema"]["properties"]["account"]["maxLength"], 160, "{tool_name}");
+        assert_eq!(tool["inputSchema"]["additionalProperties"], false, "{tool_name}");
+    }
+
+    // gemini_models with explicit agent & chat accounts.
+    let m_agent = call(svc, "gemini_models", json!({"account": "Profile A"})).await;
+    let m_agent = structured(&m_agent);
+    assert_eq!(m_agent["mode"], "agent");
+    assert_eq!(m_agent["account"]["profile_id"], "Profile A");
+    assert_eq!(m_agent["account"]["masked_email"], "al…@example.com");
+    assert_eq!(m_agent["models"][0]["id"], "m-fast");
+
+    let m_chat = call(svc, "gemini_models", json!({"account": "2"})).await;
+    let m_chat = structured(&m_chat);
+    assert_eq!(m_chat["mode"], "chat");
+    assert_eq!(m_chat["account"]["profile_id"], "Profile B");
+    assert_eq!(m_chat["account"]["mode"], "chat");
+    assert_eq!(m_chat["models"][0]["id"], "m-chat");
+
+    // gemini_task_start forwards account and surfaces mode, answered_by, and public AccountRef.
+    let t_chat = call(
+        svc,
+        "gemini_task_start",
+        json!({"prompt": "질문", "account": "2", "model": "m-chat", "wait_seconds": 25}),
+    )
+    .await;
+    let t_chat_s = structured(&t_chat);
+    assert_eq!(t_chat_s["status"], "completed");
+    assert_eq!(t_chat_s["mode"], "chat");
+    assert_eq!(t_chat_s["requested_account"], "2");
+    assert_eq!(t_chat_s["answered_by"], "Web Flash");
+    assert_eq!(t_chat_s["account"]["profile_id"], "Profile B");
+    assert_eq!(t_chat_s["account"]["n"], 2);
+    assert_eq!(t_chat_s["account"]["masked_email"], "be…@example.com");
+    assert!(!t_chat.to_string().contains("email_sha256"));
+
+    let t_agent = call(
+        svc,
+        "gemini_task_start",
+        json!({"prompt": "작업", "account": "Profile A", "wait_seconds": 25}),
+    )
+    .await;
+    let t_agent_s = structured(&t_agent);
+    assert_eq!(t_agent_s["status"], "completed");
+    assert_eq!(t_agent_s["mode"], "agent");
+    assert_eq!(t_agent_s["requested_account"], "Profile A");
+    assert_eq!(t_agent_s["account"]["profile_id"], "Profile A");
+
+    assert_eq!(
+        *s.calls.model_accounts.lock().unwrap(),
+        vec![Some("Profile A".to_string()), Some("2".to_string())]
+    );
+    assert_eq!(
+        *s.calls.ask_accounts.lock().unwrap(),
+        vec![Some("2".to_string()), Some("Profile A".to_string())]
+    );
+
+    // Reject empty, non-string, control-char, and overly long account values before reaching backend.
+    let models_before = s.calls.models.load(Ordering::SeqCst);
+    let asks_before = s.calls.asks.load(Ordering::SeqCst);
+    let too_long = "a".repeat(161);
+    for bad in [
+        json!(""),
+        json!("   "),
+        json!(123),
+        json!("a\u{0007}b"),
+        json!("a\nb"),
+        json!(too_long),
+    ] {
+        let m_err = error_text(&call(svc, "gemini_models", json!({"account": bad.clone()})).await);
+        assert!(m_err.contains("account"), "models {bad}: {m_err}");
+        let s_err = error_text(
+            &call(svc, "gemini_task_start", json!({"prompt": "hi", "account": bad.clone()})).await,
+        );
+        assert!(s_err.contains("account"), "start {bad}: {s_err}");
+    }
+    assert_eq!(s.calls.models.load(Ordering::SeqCst), models_before);
+    assert_eq!(s.calls.asks.load(Ordering::SeqCst), asks_before);
+}
+
+#[test]
+fn serve_status_reads_live_accounts_registry_without_leaking_secrets_or_path() {
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join("mcp_config.json");
+    let accounts_path = home.path().join("secret-dir").join("gemini-web-accounts.json");
+    let (hash_a, hash_b, _) = seed_test_accounts(&accounts_path);
+
+    let mut child = cli(home.path(), &config, &["agy", "gemini-mcp", "serve"])
+        .env(accounts::ACCOUNTS_ENV, &accounts_path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        let req = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "gemini_status", "arguments": {}}});
+        writeln!(stdin, "{req}").unwrap();
+    }
+    let out = wait_child(child);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_no_account_leaks(&stdout, &accounts_path, &[&hash_a, &hash_b]);
+    assert_no_account_leaks(&stderr, &accounts_path, &[&hash_a, &hash_b]);
+
+    let reply: Value = serde_json::from_str(stdout.trim()).unwrap();
+    let st = &reply["result"]["structuredContent"];
+    assert_eq!(st["has_accounts_registry"], true);
+    assert_eq!(st["accounts"].as_array().unwrap().len(), 2);
+    assert_eq!(st["accounts"][0]["profile_id"], "Profile A");
+    assert_eq!(st["accounts"][0]["masked_email"], "al…@example.com");
+    assert_eq!(st["accounts"][1]["profile_id"], "Profile B");
+    assert_eq!(st["accounts"][1]["mode"], "chat");
+}
+
+#[test]
+fn cli_accounts_list_enable_disable_priority_and_secret_hygiene() {
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join("mcp_config.json");
+    let accounts_path = home.path().join("reg-dir").join("gemini-web-accounts.json");
+
+    let run_acc = |args: &[&str]| -> (i32, Value, String, String) {
+        let out = wait_child(
+            cli(home.path(), &config, args)
+                .env(accounts::ACCOUNTS_ENV, &accounts_path)
+                .spawn()
+                .unwrap(),
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        let v = serde_json::from_str(stdout.trim())
+            .unwrap_or_else(|e| panic!("{args:?}: {e}\nstdout: {stdout}\nstderr: {stderr}"));
+        (out.status.code().unwrap_or(-1), v, stdout, stderr)
+    };
+
+    // Missing registry: both `accounts list` and bare `accounts` succeed read-only.
+    for args in [
+        &["agy", "gemini-mcp", "accounts", "list", "--json"][..],
+        &["agy", "gemini-mcp", "accounts", "--json"][..],
+    ] {
+        let (code, v, _, _) = run_acc(args);
+        assert_eq!(code, 0, "{v}");
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["has_registry"], false);
+        assert_eq!(v["accounts"], json!([]));
+    }
+    assert!(!accounts_path.exists(), "list must stay read-only");
+
+    // Seed two accounts and exercise list / disable / enable / priority.
+    let (hash_a, hash_b, _) = seed_test_accounts(&accounts_path);
+    let hashes = [hash_a.as_str(), hash_b.as_str()];
+
+    let (code, listed, out, err) = run_acc(&["agy", "gemini-mcp", "accounts", "list", "--json"]);
+    assert_eq!(code, 0, "{listed}");
+    assert_eq!(listed["has_registry"], true);
+    assert_eq!(listed["accounts"][0]["profile_id"], "Profile A");
+    assert_eq!(listed["accounts"][1]["profile_id"], "Profile B");
+    assert_no_account_leaks(&out, &accounts_path, &hashes);
+    assert_no_account_leaks(&err, &accounts_path, &hashes);
+
+    let (code, dis, out, err) =
+        run_acc(&["agy", "gemini-mcp", "accounts", "disable", "Profile A", "--json"]);
+    assert_eq!(code, 0, "{dis}");
+    assert_eq!(dis["account"]["profile_id"], "Profile A");
+    assert_eq!(dis["account"]["enabled"], false);
+    assert_eq!(dis["accounts"][0]["enabled"], false);
+    assert_no_account_leaks(&out, &accounts_path, &hashes);
+    assert_no_account_leaks(&err, &accounts_path, &hashes);
+
+    let (code, en, out, err) = run_acc(&["agy", "gemini-mcp", "accounts", "enable", "1", "--json"]);
+    assert_eq!(code, 0, "{en}");
+    assert_eq!(en["account"]["profile_id"], "Profile A");
+    assert_eq!(en["account"]["enabled"], true);
+    assert_no_account_leaks(&out, &accounts_path, &hashes);
+    assert_no_account_leaks(&err, &accounts_path, &hashes);
+
+    // Move Profile B to priority 1 by profile_id.
+    let (code, prio, out, err) =
+        run_acc(&["agy", "gemini-mcp", "accounts", "priority", "Profile B", "1", "--json"]);
+    assert_eq!(code, 0, "{prio}");
+    assert_eq!(prio["account"]["profile_id"], "Profile B");
+    assert_eq!(prio["account"]["priority"], 1);
+    assert_eq!(prio["accounts"][0]["profile_id"], "Profile B");
+    assert_eq!(prio["accounts"][1]["profile_id"], "Profile A");
+    assert_no_account_leaks(&out, &accounts_path, &hashes);
+    assert_no_account_leaks(&err, &accounts_path, &hashes);
+
+    // Move #2 (Profile A) back to priority 1 by 1-based number: `account` still reports Profile A.
+    let (code, prio2, out, err) =
+        run_acc(&["agy", "gemini-mcp", "accounts", "priority", "2", "1", "--json"]);
+    assert_eq!(code, 0, "{prio2}");
+    assert_eq!(prio2["account"]["profile_id"], "Profile A");
+    assert_eq!(prio2["account"]["priority"], 1);
+    assert_eq!(prio2["accounts"][0]["profile_id"], "Profile A");
+    assert_no_account_leaks(&out, &accounts_path, &hashes);
+    assert_no_account_leaks(&err, &accounts_path, &hashes);
+
+    // Reject invalid priorities and missing accounts without leaking secrets/paths.
+    for (args, expected_err) in [
+        (&["agy", "gemini-mcp", "accounts", "priority", "Profile A", "0", "--json"][..], "usage"),
+        (&["agy", "gemini-mcp", "accounts", "priority", "Profile A", "-1", "--json"][..], "usage"),
+        (&["agy", "gemini-mcp", "accounts", "priority", "Profile A", "abc", "--json"][..], "usage"),
+        (&["agy", "gemini-mcp", "accounts", "priority", "Profile A", "9", "--json"][..], "invalid_request"),
+        (&["agy", "gemini-mcp", "accounts", "enable", "NoSuchProfile", "--json"][..], "account_not_found"),
+    ] {
+        let (code, v, out, err) = run_acc(args);
+        assert_eq!(code, 1, "{args:?}: {v}");
+        assert_eq!(v["ok"], false, "{args:?}: {v}");
+        assert_eq!(v["error"], expected_err, "{args:?}: {v}");
+        assert_no_account_leaks(&out, &accounts_path, &hashes);
+        assert_no_account_leaks(&err, &accounts_path, &hashes);
+    }
+}
+
+#[test]
+fn cli_relay_on_off_and_hook_stdin_stdout_pipe() {
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join("mcp_config.json");
+
+    // Read-only relay status when agy CLI is missing.
+    let (code, st) = run_json(home.path(), &config, &["agy", "gemini-mcp", "relay", "status", "--json"]);
+    assert_eq!(code, 0, "{st}");
+    assert_eq!(st["ok"], true);
+    assert_eq!(st["relay"]["agy_available"], false);
+    assert_eq!(st["relay"]["installed"], false);
+    assert_eq!(st["needs_mcp_install"], true);
+
+    let run_hook = |stdin_payload: &str| -> Value {
+        let mut child = cli(home.path(), &config, &["agy", "gemini-mcp", "relay-hook"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            let mut stdin = child.stdin.take().unwrap();
+            stdin.write_all(stdin_payload.as_bytes()).unwrap();
+        }
+        let out = wait_child(child);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "relay-hook must always exit 0: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(lines.len(), 1, "relay-hook must emit one JSON line: {stdout:?}");
+        serde_json::from_str(lines[0]).unwrap_or_else(|e| panic!("{e}: {stdout}"))
+    };
+
+    // Relay off by default -> empty object.
+    assert_eq!(
+        run_hook(r#"{"conversationId":"conv-42","invocationNum":0,"lastUserInput":"안녕"}"#),
+        json!({})
+    );
+
+    // Reject invalid --effort.
+    let (code, bad_eff) = run_json(
+        home.path(),
+        &config,
+        &["agy", "gemini-mcp", "relay", "on", "conv-42", "--effort", "ultra", "--json"],
+    );
+    assert_eq!(code, 1, "{bad_eff}");
+    assert_eq!(bad_eff["ok"], false);
+    assert_eq!(bad_eff["error"], "usage");
+
+    // Turn relay ON with explicit account, model, effort.
+    let (code, on) = run_json(
+        home.path(),
+        &config,
+        &[
+            "agy",
+            "gemini-mcp",
+            "relay",
+            "on",
+            "conv-42",
+            "--account",
+            "Profile B",
+            "--model",
+            "m-chat",
+            "--effort",
+            "Deep-Think",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "{on}");
+    assert_eq!(on["ok"], true);
+    assert_eq!(on["conversation_key"], "conv-42");
+    assert_eq!(on["state"]["enabled"], true);
+    assert_eq!(on["state"]["account"], "Profile B");
+    assert_eq!(on["state"]["model"], "m-chat");
+    assert_eq!(on["state"]["effort"], "deep");
+
+    // Relay ON + invocationNum 0 + main conversation -> injectSteps systemMessage.
+    let injected = run_hook(
+        r#"{"conversationId":"conv-42","rootConversationId":"conv-42","invocationNum":0,"lastUserInput":"요약해 줘"}"#,
+    );
+    let msg = injected["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .expect("injectSteps systemMessage");
+    assert!(msg.contains("conversation_key=conv-42"), "{msg}");
+    assert!(msg.contains("account=Profile B"), "{msg}");
+    assert!(msg.contains("model=m-chat"), "{msg}");
+    assert!(msg.contains("effort=deep"), "{msg}");
+    assert!(msg.contains(RELAY_AGENT_NAME), "{msg}");
+
+    // invocationNum != 0 -> {}.
+    assert_eq!(
+        run_hook(r#"{"conversationId":"conv-42","invocationNum":1,"lastUserInput":"요약해 줘"}"#),
+        json!({})
+    );
+
+    // Subagent (parentConversationId present) -> {}.
+    assert_eq!(
+        run_hook(r#"{"conversationId":"conv-42","parentConversationId":"conv-parent","invocationNum":0,"lastUserInput":"요약해 줘"}"#),
+        json!({})
+    );
+
+    // Mismatched rootConversationId -> {}.
+    assert_eq!(
+        run_hook(r#"{"conversationId":"conv-42","rootConversationId":"conv-other","invocationNum":0,"lastUserInput":"요약해 줘"}"#),
+        json!({})
+    );
+
+    // `/gemini-web-off` input injects relay context even while ON.
+    let off_ctx = run_hook(
+        r#"{"conversationId":"conv-42","invocationNum":0,"lastUserInput":"/gemini-web-off"}"#,
+    );
+    let off_msg = off_ctx["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .expect("slash context");
+    assert!(
+        off_msg.contains("[TeamProxy Gemini 중계 문맥 | conversation_key=conv-42 | enabled=true | account=Profile B | model=m-chat | effort=deep]"),
+        "{off_msg}"
+    );
+
+    // Turn relay OFF -> state.enabled becomes false.
+    let (code, off) = run_json(
+        home.path(),
+        &config,
+        &["agy", "gemini-mcp", "relay", "off", "conv-42", "--json"],
+    );
+    assert_eq!(code, 0, "{off}");
+    assert_eq!(off["ok"], true);
+    assert_eq!(off["state"]["enabled"], false);
+
+    // Normal prompt after OFF -> {}.
+    assert_eq!(
+        run_hook(r#"{"conversationId":"conv-42","invocationNum":0,"lastUserInput":"일반 질문"}"#),
+        json!({})
+    );
+
+    // `/gemini-web` after OFF still injects context with enabled=false.
+    let on_ctx = run_hook(r#"{"conversationId":"conv-42","invocationNum":0,"lastUserInput":"/gemini-web"}"#);
+    let on_msg = on_ctx["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .expect("slash context");
+    assert!(on_msg.contains("conversation_key=conv-42 | enabled=false"), "{on_msg}");
+
+    // Malformed JSON -> fail-open {} with exit 0.
+    assert_eq!(run_hook("{not valid json"), json!({}));
 }

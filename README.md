@@ -126,17 +126,22 @@ teamcodex statusline --mcp
 teamagy gemini-mcp install     # Antigravity에 등록
 teamagy gemini-mcp status      # 등록 상태 보기
 teamagy gemini-mcp uninstall   # 등록 해제
+teamagy gemini-mcp accounts scan|list|enable|disable|priority [--json]
+teamagy gemini-mcp relay install|status|uninstall [--json]
 ```
 
 **Gemini 웹 MCP 쓰는 법**
 
-1. [EGO 브라우저](https://lite.ego.app/)를 설치하고, EGO에서 Gemini(gemini.google.com)에 직접 로그인합니다.
-2. TeamProxy 앱 사이드바 「Antigravity」 화면의 「Gemini 웹 MCP」 카드에서 「EGO 연결 확인」 → 「등록」을 누릅니다(또는 `teamagy gemini-mcp install`). TeamProxy 서버는 켜지 않아도 됩니다.
+1. [EGO 브라우저](https://lite.ego.app/)를 설치하고, EGO의 각 프로필에서 Gemini(gemini.google.com)에 직접 로그인합니다.
+2. TeamProxy 앱 사이드바 「Antigravity」 화면의 「Gemini 웹 MCP」 카드에서 「EGO에서 계정 찾기」(또는 「EGO 연결 확인」) → 「등록」을 누릅니다(CLI: `teamagy gemini-mcp accounts scan`, `teamagy gemini-mcp install`). TeamProxy 서버는 켜지 않아도 됩니다.
 3. Antigravity를 다시 열고 `/mcp`에서 `teamproxy-gemini` 도구 5개가 보이면 이렇게 맡깁니다(도구 사용은 Antigravity가 물을 때 직접 허용):
 
    > Gemini 웹 에이전트에게 이 저장소의 README를 요약해 달라고 맡기고 결과를 가져와 줘.
 
-Antigravity가 직접 맡긴 작업만 보내고, 한 번에 한 작업만 처리합니다(진행 중이면 바쁘다고 알려 줍니다). 등록을 해제하거나 Antigravity에서 끄면 진행 중인 작업도 다음 요청부터 보내지 않습니다. 로그인은 EGO에서 본인이 하며, TeamProxy는 쿠키나 세션을 읽거나 저장하지 않습니다. 출처 고지는 `THIRD_PARTY_NOTICES.txt`에 있습니다.
+4. **중계 모드(선택)**: 카드의 「중계 설치」(또는 `teamagy gemini-mcp relay install`)를 누르면 Antigravity 대화에서 `/gemini-web`으로 중계 모드를 켜고 `/gemini-web-off`로 끌 수 있습니다(`teamagy gemini-mcp relay status|uninstall`).
+
+- **다계정 프로필 격리 및 페일오버**: EGO 프로필마다 독립 작업 공간을 쓰며 스캔 시 웹 에이전트(`/agent`)·일반 채팅(`/app`) 지원 여부를 자동 구분합니다. 계정을 지정하지 않으면 우선순위 순으로 **전송 전** 오류(로그인 만료·요청 한도 등)에 대해서만 다음 활성 계정으로 전환하며, 요청을 **전송한 뒤에는 절대 재시도하지 않습니다**.
+- **보안·제어**: Antigravity가 직접 맡긴 작업만 보내고 한 번에 한 작업만 처리합니다(진행 중이면 바쁘다고 알려 줍니다). 등록을 해제하거나 Antigravity에서 끄면 진행 중인 작업도 다음 요청부터 보내지 않습니다. 로그인은 EGO에서 본인이 하며, TeamProxy는 쿠키·세션·이메일 원문을 읽거나 저장하지 않습니다. 출처 고지는 `THIRD_PARTY_NOTICES.txt`에 있습니다.
 
 ---
 

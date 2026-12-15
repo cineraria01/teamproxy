@@ -29,3 +29,10 @@ tracing-subscriber.workspace = true
 [dev-dependencies]
 tempfile = "3.20"
 teamproxy-testkit = { path = "../teamproxy-testkit" }
+
+# Own `main`: doubles as the fake `agy` binary (`TEAMAGY_AGY_BIN`) for offline relay CLI tests,
+# so no script or extra shipped binary is needed.
+[[test]]
+name = "fake_agy_cli"
+path = "tests/fake_agy_cli.rs"
+harness = false

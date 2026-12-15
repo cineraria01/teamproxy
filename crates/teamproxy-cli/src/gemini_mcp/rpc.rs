@@ -20,6 +20,7 @@ pub const TOOL_NAMES: [&str; 5] =
     ["gemini_status", "gemini_models", "gemini_task_start", "gemini_task_status", "gemini_task_cancel"];
 const INSTRUCTIONS: &str = "Gemini 웹 에이전트에 사용자가 명시적으로 맡긴 일만 보냅니다. 긴 일은 gemini_task_start로 맡기고 하던 일을 계속하다가 gemini_task_status로 확인하세요. 상태가 needs_approval이면 사용자에게 Gemini 웹에서 직접 확인하라고 안내하고, 대신 승인하거나 다시 보내지 마세요.\nSends only jobs the user explicitly asked to hand to the Gemini web agent. Start long jobs with gemini_task_start, keep working, then poll gemini_task_status. On needs_approval, ask the user to confirm in Gemini web themselves; never approve or resend on their behalf.";
 const MAX_TASK_ID_CHARS: usize = 200;
+const MAX_ACCOUNT_CHARS: usize = 160;
 const NOT_FOUND: &str = "그 task_id의 작업이 없습니다(끝난 지 오래돼 정리됐거나 MCP 서버가 다시 시작됨) — gemini_task_status로 목록을 보세요";
 
 // ── Tool requests ────────────────────────────────────────────────────────
@@ -28,8 +29,16 @@ const NOT_FOUND: &str = "그 task_id의 작업이 없습니다(끝난 지 오래
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolRequest {
     Status,
-    Models,
-    Start { prompt: String, model: Option<String>, effort: Option<String>, wait_seconds: u64 },
+    Models {
+        account: Option<String>,
+    },
+    Start {
+        prompt: String,
+        account: Option<String>,
+        model: Option<String>,
+        effort: Option<String>,
+        wait_seconds: u64,
+    },
     Task { task_id: Option<String>, wait_seconds: u64 },
     Cancel { task_id: String },
 }
@@ -41,20 +50,30 @@ fn wait_schema(what: &str) -> Value {
 /// The tools, as `tools/list` shows them.
 pub fn tool_definitions() -> Value {
     let no_args = json!({"type": "object", "properties": {}, "additionalProperties": false});
+    let account = json!({
+        "type": "string",
+        "minLength": 1,
+        "maxLength": MAX_ACCOUNT_CHARS,
+        "description": "계정 지정(프로필 id 또는 목록 번호, 생략 시 자동). / Optional account (profile id or 1-based number; auto when omitted)."
+    });
     let task_id = json!({"type": "string", "minLength": 1, "maxLength": MAX_TASK_ID_CHARS, "description": "gemini_task_start가 준 task_id. / The task_id gemini_task_start returned."});
     json!([
         {
             "name": "gemini_status",
             "title": "Gemini 웹 연결 상태",
-            "description": "Antigravity MCP 등록 상태와 EGO 설치 여부(비밀·네트워크 없음). / Registration state and whether EGO is installed (no secrets, no network).",
-            "inputSchema": no_args.clone(),
+            "description": "Antigravity MCP 등록 상태, EGO 설치 여부, 등록된 계정 요약(가린 값·방식·켜짐·상태, 비밀·네트워크 없음). / Registration state, EGO availability, and registered account summary (masked display, mode, enabled, status; no secrets, no network).",
+            "inputSchema": no_args,
             "annotations": {"readOnlyHint": true, "idempotentHint": true, "openWorldHint": false}
         },
         {
             "name": "gemini_models",
             "title": "Gemini 웹 모델 목록",
             "description": "로그인된 계정이 지금 Gemini 웹에서 쓸 수 있는 모델(실측). / Models the signed-in account offers in Gemini web right now.",
-            "inputSchema": no_args,
+            "inputSchema": {
+                "type": "object",
+                "properties": {"account": account.clone()},
+                "additionalProperties": false
+            },
             "annotations": {"readOnlyHint": true, "idempotentHint": true, "openWorldHint": true}
         },
         {
@@ -65,6 +84,7 @@ pub fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "prompt": {"type": "string", "minLength": 1, "description": "맡길 일. / The job."},
+                    "account": account,
                     "model": {"type": "string", "minLength": 1, "description": "gemini_models의 id(생략 시 웹 기본). / A model id from gemini_models (default: the web's)."},
                     "effort": {"type": "string", "enum": ["auto", "low", "medium", "high", "deep"], "description": "추론 강도(생략 시 auto, deep = Deep Think). / Reasoning effort (auto when omitted; deep = Deep Think)."},
                     "wait_seconds": wait_schema("기다릴 최대 초(0~25, 기본 0). / Seconds to wait (0-25, default 0).")
@@ -127,6 +147,15 @@ fn task_id_arg(args: &Map<String, Value>) -> Result<Option<String>, String> {
     }
 }
 
+fn account_arg(args: &Map<String, Value>) -> Result<Option<String>, String> {
+    match opt_string(args, "account")? {
+        Some(s) if s.chars().count() > MAX_ACCOUNT_CHARS || s.chars().any(char::is_control) => {
+            Err("account 형식이 올바르지 않습니다".to_string())
+        }
+        other => Ok(other),
+    }
+}
+
 fn effort_arg(args: &Map<String, Value>) -> Result<Option<String>, String> {
     match opt_string(args, "effort")? {
         None => Ok(None),
@@ -139,8 +168,9 @@ fn effort_arg(args: &Map<String, Value>) -> Result<Option<String>, String> {
 /// Validate `arguments` for tool `name`. `Err` is a Korean message the model can act on.
 pub fn parse_tool_request(name: &str, args: &Map<String, Value>) -> Result<ToolRequest, String> {
     let allowed: &[&str] = match name {
-        "gemini_status" | "gemini_models" => &[],
-        "gemini_task_start" => &["prompt", "model", "effort", "wait_seconds"],
+        "gemini_status" => &[],
+        "gemini_models" => &["account"],
+        "gemini_task_start" => &["prompt", "account", "model", "effort", "wait_seconds"],
         "gemini_task_status" => &["task_id", "wait_seconds"],
         "gemini_task_cancel" => &["task_id"],
         _ => return Err(format!("알 수 없는 도구입니다: {name}")),
@@ -150,12 +180,13 @@ pub fn parse_tool_request(name: &str, args: &Map<String, Value>) -> Result<ToolR
     }
     Ok(match name {
         "gemini_status" => ToolRequest::Status,
-        "gemini_models" => ToolRequest::Models,
+        "gemini_models" => ToolRequest::Models { account: account_arg(args)? },
         "gemini_task_start" => ToolRequest::Start {
             prompt: match args.get("prompt") {
                 Some(Value::String(s)) if !s.trim().is_empty() => s.clone(),
                 _ => return Err("prompt(맡길 일)는 비어 있지 않은 문자열이어야 합니다".to_string()),
             },
+            account: account_arg(args)?,
             model: opt_string(args, "model")?,
             effort: effort_arg(args)?,
             wait_seconds: wait_arg(args)?,
@@ -232,11 +263,19 @@ impl GeminiService {
     }
 
     /// The model list, dropped (cancelling the web call) when the input closes.
-    async fn models(&self) -> Result<Value, String> {
+    async fn models(&self, account: Option<String>) -> Result<Value, String> {
         let mut closing = self.closing.subscribe();
         tokio::select! {
-            listed = self.backend.list_models(self.gate.send_check()) => {
-                listed.map(|models| json!({ "models": models })).map_err(|f| f.message)
+            listed = self.backend.list_models(self.gate.send_check(), account) => {
+                listed
+                    .map(|reply| {
+                        json!({
+                            "models": reply.models,
+                            "mode": reply.mode.as_str(),
+                            "account": reply.account,
+                        })
+                    })
+                    .map_err(|f| f.message)
             }
             _ = closing.wait_for(|closed| *closed) => Err("MCP 연결이 끝나 취소했습니다".to_string()),
         }
@@ -251,12 +290,15 @@ impl GeminiService {
             Ok(()) => json!({"installed": true}),
             Err(f) => json!({"installed": false, "type": f.kind, "message": f.message}),
         };
+        let (has_registry, accounts) = self.backend.accounts_status();
         json!({
             "server": SERVER_NAME,
             "version": env!("CARGO_PKG_VERSION"),
             "registration": registration,
             "config_path": self.gate.config_path().display().to_string(),
-            "ego": ego
+            "ego": ego,
+            "has_accounts_registry": has_registry,
+            "accounts": accounts,
         })
     }
 
@@ -266,13 +308,13 @@ impl GeminiService {
         match req {
             ToolRequest::Status => Ok(self.status()),
             // The gate is checked here and again by the backend right before each request.
-            ToolRequest::Models => {
+            ToolRequest::Models { account } => {
                 self.gate.check()?;
-                self.models().await
+                self.models(account).await
             }
-            ToolRequest::Start { prompt, model, effort, wait_seconds } => {
+            ToolRequest::Start { prompt, account, model, effort, wait_seconds } => {
                 self.gate.check()?;
-                let job = StartJob { prompt, model, effort };
+                let job = StartJob { prompt, account, model, effort };
                 let id = self.jobs.start(self.backend.clone(), self.gate.send_check(), job)?;
                 let task = self.jobs.wait(&id, wait_seconds).await.ok_or(NOT_FOUND)?;
                 Ok(with_hint(task))

@@ -18,7 +18,7 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 use super::backend::{SendCheck, WebBackend, WebFailure, WebReply};
-use teamproxy_core::gemini_mcp::TASK_TIMEOUT;
+use teamproxy_core::gemini_mcp::{AccountMode, AccountRef, TASK_TIMEOUT};
 
 /// Bounds of the job map.
 #[derive(Debug, Clone, Copy)]
@@ -68,14 +68,21 @@ impl JobStatus {
 #[derive(Debug, Clone)]
 pub struct StartJob {
     pub prompt: String,
+    pub account: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
 }
 
 struct Job {
     status: JobStatus,
+    /// Optional account selector asked for (`None` = auto).
+    requested_account: Option<String>,
     /// The model asked for, as given (`None` = the web's default).
     requested_model: Option<String>,
+    /// Operating mode of the account that answered (`"agent"` or `"chat"`).
+    mode: Option<AccountMode>,
+    /// Public account reference of the account that answered (never raw email or hash).
+    account: Option<AccountRef>,
     /// The model name the web reported for the answer, kept apart from the request.
     answered_by: Option<String>,
     effort: Option<String>,
@@ -174,7 +181,10 @@ impl Jobs {
             id.clone(),
             Job {
                 status: JobStatus::Running,
+                requested_account: job.account,
                 requested_model: job.model,
+                mode: None,
+                account: None,
                 answered_by: None,
                 effort: job.effort,
                 text: String::new(),
@@ -197,6 +207,8 @@ impl Jobs {
         };
         j.status = status;
         if let Some(reply) = reply {
+            j.mode = Some(reply.mode);
+            j.account = reply.account;
             j.answered_by = reply.answered_by;
             j.text = reply.text;
         }
@@ -218,6 +230,15 @@ impl Jobs {
             "model": j.requested_model,
             "answered_by": j.answered_by,
         });
+        if let Some(a) = &j.requested_account {
+            v["requested_account"] = json!(a);
+        }
+        if let Some(m) = j.mode {
+            v["mode"] = json!(m.as_str());
+        }
+        if let Some(acc) = &j.account {
+            v["account"] = json!(acc);
+        }
         if let Some(e) = &j.effort {
             v["effort"] = json!(e);
         }
@@ -303,7 +324,11 @@ impl Jobs {
 
 async fn run_job(jobs: Jobs, backend: Arc<dyn WebBackend>, check: SendCheck, id: String, job: StartJob) {
     let timeout = jobs.limits.task_timeout;
-    let asked = tokio::time::timeout(timeout, backend.ask(check, job.model, job.prompt, job.effort)).await;
+    let asked = tokio::time::timeout(
+        timeout,
+        backend.ask(check, job.account, job.model, job.prompt, job.effort),
+    )
+    .await;
     match asked {
         Ok(Ok(reply)) => jobs.finish(&id, JobStatus::Completed, Some(reply), None),
         Ok(Err(f)) if f.kind == "action_required" => jobs.finish(&id, JobStatus::NeedsApproval, None, Some(f)),

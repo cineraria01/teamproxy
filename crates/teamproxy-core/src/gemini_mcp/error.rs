@@ -36,6 +36,16 @@ pub enum GeminiError {
     UnknownFormat(&'static str),
     /// The web answered with an error (HTTP status and/or numeric web error codes).
     Upstream { status: Option<u16>, codes: Vec<i64> },
+    /// The signed-in Google account in the EGO profile changed since it was registered.
+    AccountChanged,
+    /// The EGO TaskSpace belongs to a different profile than requested.
+    ProfileMismatch,
+    /// The requested account selector was not found in the registered Gemini web accounts.
+    AccountNotFound(String),
+    /// The requested Gemini web account is disabled in the registry.
+    AccountDisabled(String),
+    /// No enabled Gemini web account could be used before sending the turn.
+    NoUsableAccount(String),
 }
 
 impl GeminiError {
@@ -54,6 +64,11 @@ impl GeminiError {
             Self::TimedOut => "timed_out",
             Self::UnknownFormat(_) => "unknown_format",
             Self::Upstream { .. } => "upstream",
+            Self::AccountChanged => "account_changed",
+            Self::ProfileMismatch => "profile_mismatch",
+            Self::AccountNotFound(_) => "account_not_found",
+            Self::AccountDisabled(_) => "account_disabled",
+            Self::NoUsableAccount(_) => "no_usable_account",
         }
     }
 }
@@ -113,6 +128,17 @@ impl fmt::Display for GeminiError {
                 }
                 write!(f, ".")
             }
+            Self::AccountChanged => write!(
+                f,
+                "EGO 프로필의 로그인 계정이 등록 때와 달라져 요청하지 않았습니다. TeamProxy에서 「EGO에서 계정 찾기」로 다시 확인하세요."
+            ),
+            Self::ProfileMismatch => write!(
+                f,
+                "EGO 작업 공간의 프로필이 요청한 프로필과 달라 중단했습니다. EGO에서 작업 공간을 정리한 뒤 「EGO에서 계정 찾기」로 다시 확인하세요."
+            ),
+            Self::AccountNotFound(m) => write!(f, "{m}"),
+            Self::AccountDisabled(m) => write!(f, "{m}"),
+            Self::NoUsableAccount(m) => write!(f, "{m}"),
         }
     }
 }
@@ -153,6 +179,11 @@ mod tests {
                 },
                 "upstream",
             ),
+            (GeminiError::AccountChanged, "account_changed"),
+            (GeminiError::ProfileMismatch, "profile_mismatch"),
+            (GeminiError::AccountNotFound("등록된 계정이 없습니다.".into()), "account_not_found"),
+            (GeminiError::AccountDisabled("꺼진 계정입니다.".into()), "account_disabled"),
+            (GeminiError::NoUsableAccount("쓸 수 있는 계정이 없습니다.".into()), "no_usable_account"),
         ];
         for (e, kind) in all {
             assert_eq!(e.kind(), kind);

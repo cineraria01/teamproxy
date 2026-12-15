@@ -9,13 +9,15 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use teamproxy_core::gemini_mcp::registration::{self, Registration};
+use teamproxy_core::gemini_mcp::{AccountMode, AccountPublicView, AccountRef};
 
 /// A boxed `Send` future (the backend trait stays object safe without extra crates).
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// A failed web call: a stable `kind` (`ego_unavailable`, `needs_user`, `action_required`,
 /// `model_not_found`, `invalid_request`, `rate_limited`, `timed_out`, `unknown_format`,
-/// `upstream`, `unreachable`) and a Korean `message` that carries no secret.
+/// `upstream`, `unreachable`, `account_changed`, `profile_mismatch`, `account_not_found`,
+/// `account_disabled`, `no_usable_account`) and a Korean `message` that carries no secret.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebFailure {
     pub kind: String,
@@ -28,10 +30,22 @@ impl WebFailure {
     }
 }
 
-/// One finished answer: the model name the web itself reported (`modelAttributionName`, may
-/// differ from the one asked for; `None` when it gave none) and the text.
+/// Live model list for one account (or legacy single space), carrying operating mode and optional
+/// public account reference (never raw emails or hashes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelsReply {
+    pub mode: AccountMode,
+    pub account: Option<AccountRef>,
+    pub models: Vec<Value>,
+}
+
+/// One finished answer: the operating mode, optional public account reference, the model name the
+/// web itself reported (`modelAttributionName`, may differ from the one asked for; `None` when it
+/// gave none), and the text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebReply {
+    pub mode: AccountMode,
+    pub account: Option<AccountRef>,
     pub answered_by: Option<String>,
     pub text: String,
 }
@@ -44,12 +58,22 @@ pub type SendCheck = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 pub trait WebBackend: Send + Sync + 'static {
     /// Whether the web can be reached at all (EGO installed); no network.
     fn availability(&self) -> Result<(), WebFailure>;
+    /// Read-only snapshot of the registered Gemini web accounts `(has_registry, public_views)`.
+    /// Never launches EGO or emits raw emails, hashes, or registry paths.
+    fn accounts_status(&self) -> (bool, Vec<AccountPublicView>) {
+        (false, Vec::new())
+    }
     /// The models the signed-in account offers right now (each a JSON object with an `id`).
-    fn list_models(&self, check: SendCheck) -> BoxFuture<'_, Result<Vec<Value>, WebFailure>>;
+    fn list_models(
+        &self,
+        check: SendCheck,
+        account: Option<String>,
+    ) -> BoxFuture<'_, Result<ModelsReply, WebFailure>>;
     /// Ask once. `effort` was validated by the tool layer.
     fn ask(
         &self,
         check: SendCheck,
+        account: Option<String>,
         model: Option<String>,
         prompt: String,
         effort: Option<String>,

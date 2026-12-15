@@ -26,7 +26,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::ego_script as script;
 use super::error::GeminiError;
-use super::protocol::{parse_page_context, PageError, AGENT_PATH, RPC_PREFIX};
+use super::protocol::{parse_page_context, PageError, AGENT_PATH, CHAT_PATH, RPC_PREFIX};
 
 pub use script::SPACE_NAME;
 
@@ -50,17 +50,22 @@ const RUN_LOCK_POLL: Duration = Duration::from_millis(100);
 
 const LOGIN_NEEDED: &str =
     "EGO 브라우저에서 Gemini 로그인이 필요합니다. EGO에서 Gemini에 로그인한 뒤 TeamProxy 앱의 「EGO 연결 확인」을 누르세요.";
-const LOGIN_HANDED: &str =
-    "EGO 브라우저에서 Gemini 로그인이 필요합니다. 「TeamProxy Gemini」 작업 공간을 사용자에게 넘겼습니다 — EGO 창에서 Gemini에 직접 로그인한 뒤 다시 확인하세요.";
 const FETCH_BLOCKED: &str =
     "Gemini 요청이 막혔습니다(로그인 페이지나 다른 페이지로 이동했거나 연결이 끊겼을 수 있습니다). TeamProxy 앱의 「EGO 연결 확인」으로 로그인 상태를 확인하세요.";
-const USER_HOLDS_SPACE: &str =
-    "EGO의 「TeamProxy Gemini」 작업 공간 제어권이 사용자에게 있습니다. 자동으로 가져오지 않았습니다 — TeamProxy 앱에서 「EGO 연결 확인」을 누르면 이어서 씁니다.";
-const SPACE_IN_USE: &str =
-    "EGO에 사용자가 만든 「TeamProxy Gemini」 작업 공간이 있어 건드리지 않았습니다. 그 공간을 닫거나 이름을 바꾸세요.";
 const NO_RESULT: &str = "EGO 브라우저에서 결과를 받지 못했습니다. EGO 앱이 실행 중인지 확인하세요.";
 const NOT_ALLOWED: &str = "EGO 연결이 허용하지 않는 요청입니다.";
 const RUN_LOCK_FAILED: &str = "EGO 실행 순서 잠금(설정 폴더의 teamproxy/locks/gemini-ego.lock)을 열지 못해 요청하지 않았습니다. 그 폴더와 파일이 심볼릭 링크가 아닌지, 쓸 수 있는지 확인하세요.";
+
+/// One browser profile reported by EGO's `profiles()`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EgoProfile {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub is_default: bool,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WebMethod {
@@ -109,10 +114,11 @@ impl std::fmt::Debug for WebRequest {
     }
 }
 
-/// Status and whole body of one `page.fetch`.
+/// Status, whole body, and landed page path of one `page.fetch`.
 pub struct WebResponse {
     pub status: u16,
     pub body: String,
+    pub landed_path: Option<String>,
 }
 
 /// The caller's ON/OFF check, asked right before every browser run (after this process's
@@ -146,6 +152,14 @@ pub struct EgoTransport {
     /// The user pressed 「EGO 연결 확인」: a space whose control is with the user may be taken
     /// back, and a signed-out Gemini is handed to the user to sign in.
     interactive: bool,
+    /// TaskSpace name in EGO (`"TeamProxy Gemini"` or `"TeamProxy Gemini · <profileId>"`).
+    space_name: String,
+    /// Optional EGO profile id bound to this TaskSpace.
+    profile_id: Option<String>,
+    /// Managed Gemini page path (`"/agent"` or `"/app"`).
+    page_path: String,
+    /// Scan-only probe flag: `/agent` may detect landing on `/app` and return `landedPath`.
+    probe_page: bool,
     /// How long a call waits for another run to finish (`None` = until it does).
     busy_wait: Option<Duration>,
     nav_timeout: Duration,
@@ -179,7 +193,10 @@ fn run_lock_path() -> PathBuf {
 struct EgoInput<'a> {
     op: &'static str,
     interactive: bool,
+    space_name: &'a str,
+    profile_id: Option<&'a str>,
     page_path: &'a str,
+    probe_page: bool,
     method: &'a str,
     path: &'a str,
     headers: BTreeMap<&'a str, &'a str>,
@@ -192,12 +209,24 @@ struct EgoInput<'a> {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 enum EgoResult {
-    Ok { status: u16, body: String },
+    Ok {
+        status: u16,
+        body: String,
+        #[serde(default, rename = "landedPath")]
+        landed_path: Option<String>,
+    },
+    Profiles {
+        #[serde(default)]
+        profiles: Vec<EgoProfile>,
+    },
     Released,
+    Closed,
     NeedsLogin,
     FetchFailed,
     HandedOff,
     SpaceInUse,
+    ProfileMismatch,
+    AgentUnavailable,
     Timeout,
     Rejected,
     Error {
@@ -220,6 +249,10 @@ impl EgoTransport {
             bin,
             gate: None,
             interactive: false,
+            space_name: SPACE_NAME.to_string(),
+            profile_id: None,
+            page_path: AGENT_PATH.to_string(),
+            probe_page: false,
             busy_wait: None,
             nav_timeout: NAV_TIMEOUT,
             start_slack: START_SLACK,
@@ -227,6 +260,32 @@ impl EgoTransport {
             extra_env: Vec::new(),
             run_lock: run_lock_path(),
         }
+    }
+
+    /// Bind this transport to a specific EGO TaskSpace, optional profile id, and managed page path.
+    pub fn with_space(
+        mut self,
+        space_name: String,
+        profile_id: Option<String>,
+        page_path: &str,
+    ) -> Self {
+        self.space_name = if space_name.trim().is_empty() {
+            SPACE_NAME.to_string()
+        } else {
+            space_name
+        };
+        self.profile_id = profile_id.and_then(|s| {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        });
+        self.page_path = page_path.to_string();
+        self
+    }
+
+    /// Enable scan-only page probing (allows `/agent` probe to report landing on `/app`).
+    pub fn probe_page(mut self, yes: bool) -> Self {
+        self.probe_page = yes;
+        self
     }
 
     /// Marks calls made because the user pressed the connect-check button.
@@ -247,39 +306,83 @@ impl EgoTransport {
         self
     }
 
-    pub async fn send(&self, req: &WebRequest) -> Result<WebResponse, GeminiError> {
-        check_request(req)?;
-        let timeout = req.timeout.unwrap_or(TURN_TIMEOUT);
-        let headers = req.headers.iter().map(|(n, v)| (*n, v.as_str())).collect();
+    fn login_handed_msg(&self) -> String {
+        format!(
+            "EGO 브라우저에서 Gemini 로그인이 필요합니다. 「{}」 작업 공간을 사용자에게 넘겼습니다 — EGO 창에서 Gemini에 직접 로그인한 뒤 다시 확인하세요.",
+            self.space_name
+        )
+    }
+
+    fn user_holds_space_msg(&self) -> String {
+        format!(
+            "EGO의 「{}」 작업 공간 제어권이 사용자에게 있습니다. 자동으로 가져오지 않았습니다 — TeamProxy 앱에서 「EGO 연결 확인」을 누르면 이어서 씁니다.",
+            self.space_name
+        )
+    }
+
+    fn space_in_use_msg(&self) -> String {
+        format!(
+            "EGO에 사용자가 만든 「{}」 작업 공간이 있어 건드리지 않았습니다. 그 공간을 닫거나 이름을 바꾸세요.",
+            self.space_name
+        )
+    }
+
+    /// List EGO browser profiles via `profiles()`.
+    pub async fn list_profiles(&self) -> Result<Vec<EgoProfile>, GeminiError> {
         let input = EgoInput {
-            op: "fetch",
-            interactive: self.interactive,
+            op: "listProfiles",
+            interactive: false,
+            space_name: &self.space_name,
+            profile_id: None,
             page_path: AGENT_PATH,
-            method: req.method.as_str(),
-            path: &req.path,
-            headers,
-            body: req.body.as_deref(),
-            timeout_ms: millis(timeout),
+            probe_page: false,
+            method: "",
+            path: "",
+            headers: BTreeMap::new(),
+            body: None,
+            timeout_ms: 0,
             nav_timeout_ms: millis(self.nav_timeout),
         };
-        match self.run(&input, self.nav_timeout + timeout + self.start_slack).await? {
-            // The user pressed the button and the page shows Gemini signed out: the user signs
-            // in themselves in the EGO window.
-            EgoResult::Ok { status, body } if self.interactive && req.path == AGENT_PATH && signed_out(status, &body) => {
-                self.hand_off().await?;
-                Err(GeminiError::NeedsUser(LOGIN_HANDED.into()))
-            }
-            EgoResult::Ok { status, body } => Ok(WebResponse { status, body }),
+        match self.run(&input, self.nav_timeout + self.start_slack).await? {
+            EgoResult::Profiles { profiles } => Ok(profiles),
             other => Err(self.judge(other)),
         }
     }
 
-    /// Give the space to the user (they sign in in the EGO window themselves).
-    async fn hand_off(&self) -> Result<(), GeminiError> {
+    /// Close this transport's own Agent-owned TaskSpace (never touches user spaces or mismatched profiles).
+    pub async fn close_space(&self) -> Result<(), GeminiError> {
+        let input = EgoInput {
+            op: "closeSpace",
+            interactive: self.interactive,
+            space_name: &self.space_name,
+            profile_id: self.profile_id.as_deref(),
+            page_path: &self.page_path,
+            probe_page: false,
+            method: "",
+            path: "",
+            headers: BTreeMap::new(),
+            body: None,
+            timeout_ms: 0,
+            nav_timeout_ms: millis(self.nav_timeout),
+        };
+        match self.run(&input, self.nav_timeout + self.start_slack).await? {
+            EgoResult::Closed => Ok(()),
+            other => Err(self.judge(other)),
+        }
+    }
+
+    /// Give this transport's TaskSpace to the user (they sign in in the EGO window themselves).
+    pub async fn hand_off_space(&self) -> Result<(), GeminiError> {
+        if self.page_path != AGENT_PATH && self.page_path != CHAT_PATH {
+            return Err(GeminiError::InvalidRequest(NOT_ALLOWED.into()));
+        }
         let input = EgoInput {
             op: "handOff",
             interactive: self.interactive,
-            page_path: AGENT_PATH,
+            space_name: &self.space_name,
+            profile_id: self.profile_id.as_deref(),
+            page_path: &self.page_path,
+            probe_page: false,
             method: "",
             path: "",
             headers: BTreeMap::new(),
@@ -293,22 +396,71 @@ impl EgoTransport {
         }
     }
 
+    pub async fn send(&self, req: &WebRequest) -> Result<WebResponse, GeminiError> {
+        check_request(req)?;
+        if self.page_path != AGENT_PATH && self.page_path != CHAT_PATH {
+            return Err(GeminiError::InvalidRequest(NOT_ALLOWED.into()));
+        }
+        let timeout = req.timeout.unwrap_or(TURN_TIMEOUT);
+        let headers = req.headers.iter().map(|(n, v)| (*n, v.as_str())).collect();
+        let input = EgoInput {
+            op: "fetch",
+            interactive: self.interactive,
+            space_name: &self.space_name,
+            profile_id: self.profile_id.as_deref(),
+            page_path: &self.page_path,
+            probe_page: self.probe_page,
+            method: req.method.as_str(),
+            path: &req.path,
+            headers,
+            body: req.body.as_deref(),
+            timeout_ms: millis(timeout),
+            nav_timeout_ms: millis(self.nav_timeout),
+        };
+        match self.run(&input, self.nav_timeout + timeout + self.start_slack).await? {
+            // The user pressed the button and the page shows Gemini signed out: the user signs
+            // in themselves in the EGO window.
+            EgoResult::Ok { status, body, .. }
+                if self.interactive
+                    && (req.path == AGENT_PATH || req.path == CHAT_PATH)
+                    && signed_out(status, &body) =>
+            {
+                self.hand_off_space().await?;
+                Err(GeminiError::NeedsUser(self.login_handed_msg()))
+            }
+            EgoResult::Ok {
+                status,
+                body,
+                landed_path,
+            } => Ok(WebResponse {
+                status,
+                body,
+                landed_path,
+            }),
+            other => Err(self.judge(other)),
+        }
+    }
+
     fn judge(&self, result: EgoResult) -> GeminiError {
-        let needs = |m: &str| GeminiError::NeedsUser(m.to_string());
         match result {
-            EgoResult::NeedsLogin if self.interactive => needs(LOGIN_HANDED),
-            EgoResult::NeedsLogin => needs(LOGIN_NEEDED),
-            EgoResult::FetchFailed if self.interactive => needs(LOGIN_HANDED),
-            EgoResult::FetchFailed => needs(FETCH_BLOCKED),
-            EgoResult::HandedOff => needs(USER_HOLDS_SPACE),
-            EgoResult::SpaceInUse => needs(SPACE_IN_USE),
+            EgoResult::NeedsLogin if self.interactive => GeminiError::NeedsUser(self.login_handed_msg()),
+            EgoResult::NeedsLogin => GeminiError::NeedsUser(LOGIN_NEEDED.to_string()),
+            EgoResult::FetchFailed if self.interactive => GeminiError::NeedsUser(self.login_handed_msg()),
+            EgoResult::FetchFailed => GeminiError::NeedsUser(FETCH_BLOCKED.to_string()),
+            EgoResult::HandedOff => GeminiError::NeedsUser(self.user_holds_space_msg()),
+            EgoResult::SpaceInUse => GeminiError::NeedsUser(self.space_in_use_msg()),
+            EgoResult::ProfileMismatch => GeminiError::ProfileMismatch,
+            EgoResult::AgentUnavailable => GeminiError::AgentUnavailable,
             EgoResult::Timeout => GeminiError::TimedOut,
             EgoResult::Rejected => GeminiError::InvalidRequest(NOT_ALLOWED.into()),
             EgoResult::Error { code } => {
                 let code = if is_ego_code(&code) { code } else { "알 수 없음".to_string() };
                 GeminiError::NeedsUser(format!("EGO 브라우저 작업이 실패했습니다({code})."))
             }
-            EgoResult::Ok { .. } | EgoResult::Released => needs(NO_RESULT),
+            EgoResult::Ok { .. }
+            | EgoResult::Profiles { .. }
+            | EgoResult::Released
+            | EgoResult::Closed => GeminiError::NeedsUser(NO_RESULT.to_string()),
         }
     }
 
@@ -484,7 +636,7 @@ fn check_request(req: &WebRequest) -> Result<(), GeminiError> {
         ("/graphql/xsrfToken", WebMethod::Get, false),
         ("/graphql/schemas/GEMINI_WEB_GRAPHQL/executeSubscription", WebMethod::Post, false),
     ];
-    let allowed = if path == AGENT_PATH {
+    let allowed = if path == AGENT_PATH || path == CHAT_PATH {
         req.method == WebMethod::Get && query.is_none()
     } else {
         ENDPOINTS.iter().any(|(suffix, method, with_query)| {
@@ -535,15 +687,169 @@ pub(crate) mod fake {
     pub(crate) const SIGNED_IN: &str = r#"<html lang="ko"><script>window.WIZ_global_data = {"cfb2h":"boq_test_1","FdrFJe":"-123","SNlM0e":"AT:tok"};</script>"#;
     const AGENT_OFF: &str = r#"<script>window.WIZ_global_data = {"cfb2h":"b","SNlM0e":"a","TSDtV":"{\"flags\":{\"45829880\":false}}"};</script>"#;
 
-    pub(crate) fn models_body() -> String {
+    fn models_body_for(specs: &[(&str, &str, &str, Option<i64>)]) -> String {
         let mut data = vec![Value::Null; 15];
-        let mut fast = vec![json!("m-fast"), json!("Fast"), json!("Quick")];
-        fast.resize(17, Value::Null);
-        fast.push(json!(1));
-        data.push(json!([fast, ["m-pro", "Pro", "Best"]]));
+        let items: Vec<Value> = specs
+            .iter()
+            .map(|(id, title, desc, cat)| {
+                let mut row = vec![json!(id), json!(title), json!(desc)];
+                if let Some(c) = cat {
+                    row.resize(17, Value::Null);
+                    row.push(json!(c));
+                }
+                Value::Array(row)
+            })
+            .collect();
+        data.push(Value::Array(items));
         let inner = Value::Array(data).to_string();
         let line = json!([["wrb.fr", super::super::protocol::MODELS_RPC_ID, inner, null, null, null, "generic"]]).to_string();
         format!(")]}}'\n\n{}\n{line}\n", line.len())
+    }
+
+    pub(crate) fn models_body() -> String {
+        models_body_for(&[
+            ("m-fast", "Fast", "Quick", Some(1)),
+            ("m-pro", "Pro", "Best", None),
+        ])
+    }
+
+    fn signed_in_html(email: &str, agent_disabled: bool) -> String {
+        if agent_disabled {
+            format!(
+                r#"<html lang="ko"><script>window.WIZ_global_data = {{"cfb2h":"boq_test_1","FdrFJe":"-123","SNlM0e":"AT:tok","oPEP7c":"{email}","TSDtV":"{{\"flags\":{{\"45829880\":false}}}}"}};</script>"#
+            )
+        } else {
+            format!(
+                r#"<html lang="ko"><script>window.WIZ_global_data = {{"cfb2h":"boq_test_1","FdrFJe":"-123","SNlM0e":"AT:tok","oPEP7c":"{email}"}};</script>"#
+            )
+        }
+    }
+
+    fn fake_profiles_json() -> Value {
+        json!([
+            { "id": "Profile A", "name": "알파", "isDefault": true },
+            { "id": "Profile B", "name": "베타", "isDefault": false },
+            { "id": "Profile C", "name": "감마", "isDefault": false }
+        ])
+    }
+
+    fn multi_answer(scenario: &str, input: &Value) -> Option<Value> {
+        let op = input["op"].as_str().unwrap_or("");
+        let pid = input["profileId"].as_str().unwrap_or("");
+        let path = input["path"].as_str().unwrap_or("");
+        let page_path = input["pagePath"].as_str().unwrap_or(AGENT_PATH);
+        let probe = input["probePage"].as_bool().unwrap_or(false);
+        let ok = |status: u16, body: String, landed: &str| {
+            json!({"kind": "ok", "status": status, "body": body, "landedPath": landed})
+        };
+
+        if op == "listProfiles" {
+            return Some(if scenario == "multiEmptyProfiles" {
+                json!({"kind": "profiles", "profiles": []})
+            } else {
+                json!({"kind": "profiles", "profiles": fake_profiles_json()})
+            });
+        }
+        if op == "handOff" {
+            return Some(json!({"kind": "released"}));
+        }
+        if op == "closeSpace" {
+            return Some(if scenario == "multiProfileMismatch" && pid == "Profile A" {
+                json!({"kind": "profileMismatch"})
+            } else {
+                json!({"kind": "closed"})
+            });
+        }
+        if op != "fetch" {
+            return None;
+        }
+        if scenario == "multiProfileMismatch" && pid == "Profile A" {
+            return Some(json!({"kind": "profileMismatch"}));
+        }
+        if path == AGENT_PATH || path == CHAT_PATH {
+            return Some(match pid {
+                "Profile A" => match scenario {
+                    "multiPreSend429" => ok(429, String::new(), page_path),
+                    "multiPreSendSignedOut" => ok(200, "<html>Sign in</html>".to_string(), page_path),
+                    "multiPreSendAccountChanged" => {
+                        ok(200, signed_in_html("changed.other@example.com", false), AGENT_PATH)
+                    }
+                    _ => ok(200, signed_in_html("alpha.one@example.com", false), page_path),
+                },
+                "Profile B" => {
+                    if scenario == "multiScanPartialFail" {
+                        ok(200, "<html>Sign in</html>".to_string(), AGENT_PATH)
+                    } else if !probe && page_path == AGENT_PATH {
+                        json!({"kind": "agentUnavailable"})
+                    } else {
+                        ok(200, signed_in_html("beta.two@example.com", true), CHAT_PATH)
+                    }
+                }
+                "Profile C" => {
+                    if !probe && page_path == AGENT_PATH {
+                        json!({"kind": "agentUnavailable"})
+                    } else {
+                        ok(200, signed_in_html("gamma.three@example.com", true), CHAT_PATH)
+                    }
+                }
+                _ => ok(200, SIGNED_IN.to_string(), page_path),
+            });
+        }
+        if path.contains("/data/batchexecute?") {
+            let body = match pid {
+                "Profile A" => models_body_for(&[
+                    ("m-agent", "Agent Pro", "Agent only", Some(3)),
+                    ("m-shared", "Shared Fast", "Common", Some(1)),
+                ]),
+                "Profile B" => models_body_for(&[
+                    ("m-chat-only", "Chat Only", "Plain chat", Some(1)),
+                    ("m-shared", "Shared Fast", "Common", Some(1)),
+                ]),
+                "Profile C" => models_body_for(&[("m-gamma", "Gamma Model", "Gamma chat", Some(2))]),
+                _ => models_body(),
+            };
+            return Some(ok(200, body, page_path));
+        }
+        if path.ends_with("/graphql/xsrfToken") {
+            return Some(ok(200, "xsrf-tok".to_string(), page_path));
+        }
+        if path.ends_with("/executeSubscription") {
+            if pid == "Profile A" {
+                match scenario {
+                    "multiPostSendFail429" => return Some(ok(429, String::new(), page_path)),
+                    "multiPostSendFail500" => return Some(ok(500, String::new(), page_path)),
+                    "multiPostSendAction" => {
+                        return Some(ok(
+                            200,
+                            format!(
+                                "[{},{}]",
+                                turn_frame("STREAMING", "중간"),
+                                turn_frame("REQUIRES_CLIENT_ACTION", "승인해 주세요")
+                            ),
+                            page_path,
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            let req: Value =
+                serde_json::from_str(input["body"].as_str().unwrap_or("{}")).unwrap_or(Value::Null);
+            let r = &req["variables"]["input"]["request"];
+            let is_agent = r["isAgentChat"].as_bool().unwrap_or(false);
+            let has_feat = r.get("userSelectedFeatureMode").is_some();
+            let echo = format!(
+                "답({pid}): {} / agent={is_agent} / feat={has_feat} / 모델 {} / 생각 {}",
+                r["query"]["text"].as_str().unwrap_or(""),
+                r["requestedModeId"].as_str().unwrap_or("-"),
+                r["requestedThinkingLevel"].as_str().unwrap_or("-")
+            );
+            return Some(ok(
+                200,
+                format!(")]}}'\n[{},{}]", turn_frame("STREAMING", "답"), turn_frame("COMPLETED", &echo)),
+                page_path,
+            ));
+        }
+        None
     }
 
     /// The model name the fake web reports on its final frame (never the requested id).
@@ -569,6 +875,9 @@ pub(crate) mod fake {
     }
 
     fn fake_answer(scenario: &str, input: &Value) -> Option<Value> {
+        if scenario.starts_with("multi") {
+            return multi_answer(scenario, input);
+        }
         let path = input["path"].as_str().unwrap_or("");
         let ok = |body: String| json!({"kind": "ok", "status": 200, "body": body});
         let web = matches!(scenario, "web" | "signedOut" | "agentOff" | "action" | "turnError" | "expired");
@@ -599,6 +908,10 @@ pub(crate) mod fake {
                 })
             }
             "echo" => json!({"kind": "ok", "status": 201, "body": input.to_string()}),
+            "profiles" => json!({"kind": "profiles", "profiles": fake_profiles_json()}),
+            "closeSpace" => json!({"kind": "closed"}),
+            "profileMismatch" => json!({"kind": "profileMismatch"}),
+            "agentUnavailable" => json!({"kind": "agentUnavailable"}),
             "redirect" => json!({"kind": "fetchFailed"}),
             "login" => json!({"kind": "needsLogin"}),
             "handedOff" => json!({"kind": "handedOff"}),
@@ -710,7 +1023,10 @@ mod tests {
         let input = EgoInput {
             op: "fetch",
             interactive: false,
+            space_name: SPACE_NAME,
+            profile_id: None,
             page_path: AGENT_PATH,
+            probe_page: false,
             method: "GET",
             path: &req.path,
             headers: BTreeMap::new(),
@@ -760,22 +1076,26 @@ mod tests {
         assert!(s.contains(&format!("const MARK = \"{}\";", script::RESULT_MARK)));
         assert!(s.contains("const ORIGIN = \"https://gemini.google.com\";"));
         assert!(s.contains(&format!("const SPACE = \"{SPACE_NAME}\";")));
-        assert!(s.contains("const PAGES = [\"/agent\"];"));
-        for opt in [
+        assert!(s.contains("const PAGES = [\"/agent\", \"/app\"];"));
+        for required in [
             "cache: \"no-store\"",
             "mode: \"same-origin\"",
             "credentials: \"same-origin\"",
             "redirect: \"error\"",
+            "validSpace",
+            "profileMismatch",
+            "agentUnavailable",
+            "listProfiles",
+            "closeSpace",
+            "finish({ keep: false })",
         ] {
-            assert!(s.contains(opt), "{opt}");
+            assert!(s.contains(required), "{required}");
         }
         for banned in [
             ".cdp(",
             "evaluate(",
             "cookie",
             "Storage",
-            "profiles",
-            "profileId",
             "claimTaskSpace",
             "saveAs",
             "process.env",
@@ -796,7 +1116,10 @@ mod tests {
         let input = EgoInput {
             op: "fetch",
             interactive: false,
+            space_name: SPACE_NAME,
+            profile_id: None,
             page_path: AGENT_PATH,
+            probe_page: false,
             method: "POST",
             path: &req.path,
             headers,
@@ -814,6 +1137,9 @@ mod tests {
     fn only_the_fixed_requests_pass() {
         let ok = |r: &WebRequest| check_request(r).is_ok();
         assert!(ok(&page_request()));
+        let mut chat_page = page_request();
+        chat_page.path = CHAT_PATH.to_string();
+        assert!(ok(&chat_page), "GET /app is allowed for plain chat accounts");
         assert!(ok(&turn_request("{}")));
         let mut models = page_request();
         models.method = WebMethod::Post;
@@ -826,8 +1152,9 @@ mod tests {
 
         let bad_paths = [
             "/",
-            "/app",
             "/agent/x",
+            "/app/x",
+            "/app?x=1",
             "//evil.example/_/BardChatUi/graphql/xsrfToken",
             "https://evil.example/agent",
             "/x/../_/BardChatUi/graphql/xsrfToken",
@@ -850,6 +1177,12 @@ mod tests {
         let mut r = xsrf.clone();
         r.method = WebMethod::Post;
         assert!(!ok(&r));
+        let mut r = chat_page.clone();
+        r.method = WebMethod::Post;
+        assert!(!ok(&r), "POST /app is refused");
+        let mut r = chat_page.clone();
+        r.body = Some("x".into());
+        assert!(!ok(&r), "GET /app with body is refused");
         let mut r = page_request();
         r.body = Some("x".into());
         assert!(!ok(&r));
@@ -907,6 +1240,8 @@ mod tests {
             ("login", "needs_user", "로그인이 필요"),
             ("handedOff", "needs_user", "자동으로 가져오지 않았습니다"),
             ("spaceInUse", "needs_user", "사용자가 만든"),
+            ("profileMismatch", "profile_mismatch", "프로필이 요청한 프로필과 달라"),
+            ("agentUnavailable", "needs_user", "웹 에이전트를 쓸 수 없습니다"),
             ("timeout", "timed_out", ""),
             ("error", "needs_user", "EGO_PAGE_UNRESPONSIVE"),
             ("leaky", "needs_user", "알 수 없음"),
@@ -1147,5 +1482,42 @@ mod tests {
     fn unit_tests_never_lock_in_the_real_profile() {
         let path = run_lock_path();
         assert!(path.starts_with(std::env::temp_dir()), "{}", path.display());
+    }
+
+    #[tokio::test]
+    async fn profiles_close_space_and_with_space_input_fields() {
+        let fake = Fake::new("profiles");
+        let list = within("list profiles", fake.transport.list_profiles()).await.unwrap();
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0].id, "Profile A");
+        assert!(list[0].is_default);
+        assert_eq!(fake.ops(), ["listProfiles"]);
+
+        let fake = Fake::new("closeSpace");
+        let t = fake
+            .transport
+            .clone()
+            .with_space(format!("{SPACE_NAME} · Profile B"), Some("Profile B".into()), CHAT_PATH);
+        within("close space", t.close_space()).await.unwrap();
+        let rec = fake.records();
+        assert_eq!(rec.len(), 1);
+        assert_eq!(rec[0]["input"]["op"], "closeSpace");
+        assert_eq!(rec[0]["input"]["spaceName"], format!("{SPACE_NAME} · Profile B"));
+        assert_eq!(rec[0]["input"]["profileId"], "Profile B");
+
+        let fake = Fake::new("echo");
+        let t = fake
+            .transport
+            .clone()
+            .with_space(format!("{SPACE_NAME} · Profile B"), Some("Profile B".into()), CHAT_PATH)
+            .probe_page(true);
+        let mut chat_req = page_request();
+        chat_req.path = CHAT_PATH.to_string();
+        let resp = within("echo space", t.send(&chat_req)).await.unwrap();
+        let echoed: Value = serde_json::from_str(&resp.body).unwrap();
+        assert_eq!(echoed["spaceName"], format!("{SPACE_NAME} · Profile B"));
+        assert_eq!(echoed["profileId"], "Profile B");
+        assert_eq!(echoed["pagePath"], "/app");
+        assert_eq!(echoed["probePage"], true);
     }
 }

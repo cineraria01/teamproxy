@@ -286,7 +286,7 @@ fn eprint_redacted(message: &str) {
     eprintln!("{}", redact_log_line(message));
 }
 
-fn flag_value_before_sep(args: &[String], flag: &str) -> Option<String> {
+pub(crate) fn flag_value_before_sep(args: &[String], flag: &str) -> Option<String> {
     flag_value(before_double_dash(args), flag)
 }
 
@@ -511,6 +511,10 @@ Gemini 웹 MCP (Antigravity · teamagy 전용):
   gemini-mcp install|status|uninstall [--json]
       Antigravity MCP 설정(~/.gemini/config/mcp_config.json)에 teamproxy-gemini 등록·확인·해제
       (등록이 켜짐/꺼짐 스위치 — 해제하면 Gemini 웹에 요청하지 않음)
+  gemini-mcp accounts [scan|list|enable|disable|priority] [--json]
+      EGO 브라우저 프로필 스캔·목록·활성/비활성·우선순위 관리 (에이전트/일반 채팅 자동 감지)
+  gemini-mcp relay install|status|uninstall|on|off [--json]
+      Antigravity 중계 플러그인(/gemini-web · /gemini-web-off) 설치·확인·해제·대화별 켜기/끄기
   gemini-mcp serve                                Antigravity가 띄우는 stdio MCP 서버 (직접 실행할 일 없음)
   사용 흐름: install(또는 GUI 「Antigravity」 화면에서 등록) → Antigravity에서 /mcp로 teamproxy-gemini
       도구 5개가 보이면 「Gemini 웹에 맡겨」처럼 명시적으로 위임 (작업은 한 번에 하나)
