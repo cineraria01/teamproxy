@@ -181,8 +181,15 @@ impl WebBackend for FakeWeb {
                     answered_by: None,
                     text: "released".to_string(),
                 }),
-                "approve" => Err(WebFailure::new("action_required", "Gemini 웹이 사용자 확인을 기다립니다")),
-                "fail" => Err(WebFailure::new("rate_limited", "요청이 너무 많습니다")),
+                "approve" => Err(
+                    WebFailure::new("action_required", "Gemini 웹이 사용자 확인을 기다립니다")
+                        .with_context(Some(mode), acc_ref),
+                ),
+                "fail" => Err(
+                    WebFailure::new("rate_limited", "요청이 너무 많습니다")
+                        .with_context(Some(mode), acc_ref),
+                ),
+                "fail_unknown" => Err(WebFailure::new("no_usable_account", "쓸 수 있는 계정이 없습니다")),
                 _ => Ok(WebReply {
                     mode,
                     account: acc_ref,
@@ -1295,4 +1302,127 @@ fn cli_relay_on_off_and_hook_stdin_stdout_pipe() {
 
     // Malformed JSON -> fail-open {} with exit 0.
     assert_eq!(run_hook("{not valid json"), json!({}));
+}
+
+#[tokio::test]
+async fn failed_and_needs_approval_tasks_always_report_mode_and_account() {
+    let s = setup();
+    let svc = &s.service;
+
+    // Post-send failure on an explicit chat account carries both `mode: "chat"` and `account`.
+    let failed = call(
+        svc,
+        "gemini_task_start",
+        json!({"prompt": "fail", "account": "2", "wait_seconds": 25}),
+    )
+    .await;
+    let failed_s = structured(&failed);
+    assert_eq!(failed_s["status"], "failed");
+    assert_eq!(failed_s["error"]["type"], "rate_limited");
+    assert_eq!(failed_s["mode"], "chat");
+    assert_eq!(failed_s["account"]["profile_id"], "Profile B");
+    assert_eq!(failed_s["account"]["mode"], "chat");
+
+    // `needs_approval` on an agent account tells the caller which profile/mode needs user action.
+    let approval = call(
+        svc,
+        "gemini_task_start",
+        json!({"prompt": "approve", "account": "Profile A", "wait_seconds": 25}),
+    )
+    .await;
+    let approval_s = structured(&approval);
+    assert_eq!(approval_s["status"], "needs_approval");
+    assert_eq!(approval_s["mode"], "agent");
+    assert_eq!(approval_s["account"]["profile_id"], "Profile A");
+    let polled = call(svc, "gemini_task_status", json!({"task_id": approval_s["task_id"]})).await;
+    assert_eq!(structured(&polled)["mode"], "agent");
+    assert_eq!(structured(&polled)["account"]["profile_id"], "Profile A");
+
+    // Pre-selection failure still always includes `"mode": null` and `"account": null` keys.
+    let unknown = call(
+        svc,
+        "gemini_task_start",
+        json!({"prompt": "fail_unknown", "wait_seconds": 25}),
+    )
+    .await;
+    let unknown_s = structured(&unknown);
+    assert_eq!(unknown_s["status"], "failed");
+    assert_eq!(unknown_s.get("mode"), Some(&Value::Null));
+    assert_eq!(unknown_s.get("account"), Some(&Value::Null));
+}
+
+#[test]
+fn serve_errors_with_broken_or_symlinked_accounts_registry_never_leak_path() {
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join("mcp_config.json");
+    let real_bin = std::fs::canonicalize(bin()).unwrap();
+    registration::register(&config, &real_bin).unwrap();
+    // Point EGO override at an existing dummy file so `GeminiWeb::discover()` succeeds and reaches
+    // `AccountsRegistry::read()` before any browser run.
+    let dummy_ego = home.path().join("dummy-ego-bin");
+    std::fs::write(&dummy_ego, b"").unwrap();
+    // Use the test binary itself (always runnable on all 3 OSes) as the dummy EGO path:
+    // the broken/symlinked registry fails BEFORE EGO is ever spawned.
+    let runnable_ego = real_bin.clone();
+
+    let broken_dir = home.path().join("private-secret-folder");
+    std::fs::create_dir_all(&broken_dir).unwrap();
+    let broken_accounts = broken_dir.join("gemini-web-accounts.json");
+    std::fs::write(&broken_accounts, "{broken json").unwrap();
+
+    let run_serve_calls = |accounts_path: &Path| -> (String, String) {
+        use std::io::BufRead as _;
+        let mut child = cli(home.path(), &config, &["agy", "gemini-mcp", "serve"])
+            .env(teamproxy_platform::EGO_BROWSER_ENV, &runnable_ego)
+            .env(accounts::ACCOUNTS_ENV, accounts_path)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut reader = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut replies = String::new();
+        for req in [
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "gemini_models", "arguments": {}}}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "gemini_task_start", "arguments": {"prompt": "hi", "wait_seconds": 25}}}),
+        ] {
+            writeln!(stdin, "{req}").unwrap();
+            stdin.flush().unwrap();
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).unwrap();
+            assert!(n > 0, "expected a JSON-RPC reply line for {req}");
+            replies.push_str(&line);
+        }
+        drop(stdin);
+        let out = wait_child(child);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        (replies, String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+
+    let (stdout, stderr) = run_serve_calls(&broken_accounts);
+    assert!(stdout.contains("올바른 JSON이 아니라"), "{stdout}");
+    assert_no_account_leaks(&stdout, &broken_accounts, &[]);
+    assert_no_account_leaks(&stderr, &broken_accounts, &[]);
+    assert!(
+        !stdout.contains("private-secret-folder"),
+        "registry folder path leaked in MCP error: {stdout}"
+    );
+
+    // Symlinked accounts registry file must also fail without leaking the path.
+    let real_target = broken_dir.join("real-target.json");
+    std::fs::write(&real_target, r#"{"version":1,"accounts":[]}"#).unwrap();
+    let link_dir = home.path().join("symlink-secret-folder");
+    let link_accounts =
+        teamproxy_platform::create_multicall_link(&real_target, &link_dir, "gemini-web-accounts.json")
+            .unwrap();
+    if std::fs::symlink_metadata(&link_accounts).is_ok_and(|m| m.file_type().is_symlink()) {
+        let (stdout, stderr) = run_serve_calls(&link_accounts);
+        assert!(stdout.contains("심볼릭 링크"), "{stdout}");
+        assert_no_account_leaks(&stdout, &link_accounts, &[]);
+        assert_no_account_leaks(&stderr, &link_accounts, &[]);
+        assert!(
+            !stdout.contains("symlink-secret-folder"),
+            "symlinked registry folder leaked in MCP error: {stdout}"
+        );
+    }
+    let _ = dummy_ego;
 }

@@ -5,7 +5,7 @@
 //! silently switches an agent account to plain chat and never goes around a Google check: each
 //! ends in an explicit [`GeminiError`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -56,6 +56,37 @@ pub struct ModelsResult {
     pub mode: AccountMode,
     pub account: Option<AccountRef>,
     pub models: Vec<WebModel>,
+}
+
+/// Failure of a turn request, carrying the resolved operating mode and public account reference
+/// when an account or legacy mode had already been chosen before the error occurred.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnError {
+    pub error: GeminiError,
+    pub mode: Option<AccountMode>,
+    pub account: Option<AccountRef>,
+}
+
+impl TurnError {
+    fn plain(error: GeminiError) -> Box<Self> {
+        Box::new(Self {
+            error,
+            mode: None,
+            account: None,
+        })
+    }
+
+    fn with_context(
+        error: GeminiError,
+        mode: AccountMode,
+        account: Option<AccountRef>,
+    ) -> Box<Self> {
+        Box::new(Self {
+            error,
+            mode: Some(mode),
+            account,
+        })
+    }
 }
 
 /// Outcome of scanning EGO browser profiles into the multi-account registry.
@@ -191,6 +222,24 @@ fn is_pre_send_failover_error(err: &GeminiError, include_model_not_found: bool) 
     }
 }
 
+const UNVERIFIED_ACCOUNT_EMAIL: &str =
+    "이 계정은 아직 로그인 이메일 확인이 끝나지 않아 전송하지 않았습니다. 「EGO에서 계정 찾기」로 다시 확인하세요.";
+
+fn unverified_account_err() -> GeminiError {
+    GeminiError::NeedsUser(UNVERIFIED_ACCOUNT_EMAIL.to_string())
+}
+
+fn is_login_needs_user(msg: &str) -> bool {
+    msg.contains("로그인이 필요")
+}
+
+fn is_scan_abort_error(err: &GeminiError) -> bool {
+    matches!(
+        err,
+        GeminiError::Disabled(_) | GeminiError::EgoUnavailable | GeminiError::Busy
+    )
+}
+
 fn short_failure_reason(err: &GeminiError) -> &'static str {
     match err {
         GeminiError::SessionExpired => "로그인 필요",
@@ -200,7 +249,8 @@ fn short_failure_reason(err: &GeminiError) -> &'static str {
         GeminiError::AgentUnavailable => "웹 에이전트 사용 불가",
         GeminiError::Blocked => "차단됨",
         GeminiError::ModelNotFound { .. } => "요청 모델 없음",
-        GeminiError::NeedsUser(m) if m.contains("로그인") => "로그인 필요",
+        GeminiError::NeedsUser(m) if m == UNVERIFIED_ACCOUNT_EMAIL => "이메일 미확인",
+        GeminiError::NeedsUser(m) if is_login_needs_user(m) => "로그인 필요",
         GeminiError::NeedsUser(_) => "사용자 확인 필요",
         _ => err.kind(),
     }
@@ -209,7 +259,8 @@ fn short_failure_reason(err: &GeminiError) -> &'static str {
 fn pre_send_health(err: &GeminiError) -> Option<(AccountHealth, String)> {
     match err {
         GeminiError::SessionExpired => Some((AccountHealth::NeedsLogin, "로그인 필요".to_string())),
-        GeminiError::NeedsUser(m) if m.contains("로그인") => {
+        GeminiError::NeedsUser(m) if m == UNVERIFIED_ACCOUNT_EMAIL => None,
+        GeminiError::NeedsUser(m) if is_login_needs_user(m) => {
             Some((AccountHealth::NeedsLogin, "로그인 필요".to_string()))
         }
         GeminiError::NeedsUser(_) => Some((AccountHealth::Error, "사용자 확인 필요".to_string())),
@@ -230,7 +281,7 @@ fn pre_send_health(err: &GeminiError) -> Option<(AccountHealth, String)> {
 fn classify_scan_error(err: &GeminiError) -> (AccountHealth, String) {
     match err {
         GeminiError::SessionExpired => (AccountHealth::NeedsLogin, "로그인 필요".to_string()),
-        GeminiError::NeedsUser(msg) if msg.contains("로그인") => {
+        GeminiError::NeedsUser(msg) if is_login_needs_user(msg) => {
             (AccountHealth::NeedsLogin, "로그인 필요".to_string())
         }
         GeminiError::NeedsUser(_) => (AccountHealth::Error, "사용자 확인 필요".to_string()),
@@ -356,7 +407,7 @@ impl GeminiWeb {
             .with_space(acc.space_name(), Some(acc.profile_id.clone()), acc.mode.page_path())
             .probe_page(false);
         if let Some(wait) = busy_wait {
-            t = t.busy_wait(Some(wait));
+            t = t.busy_wait_at_most(wait);
         }
         t
     }
@@ -367,6 +418,16 @@ impl GeminiWeb {
         mode: AccountMode,
         expected_email_sha256: Option<&str>,
     ) -> Result<Visit, GeminiError> {
+        let expected = match expected_email_sha256 {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(unverified_account_err());
+                }
+                Some(trimmed)
+            }
+            None => None,
+        };
         let resp = t
             .send(&WebRequest {
                 method: WebMethod::Get,
@@ -384,7 +445,7 @@ impl GeminiWeb {
         if mode == AccountMode::Agent && page.agent_disabled {
             return Err(GeminiError::AgentUnavailable);
         }
-        if let Some(expected) = expected_email_sha256.filter(|s| !s.is_empty()) {
+        if let Some(expected) = expected {
             if page.email_sha256 != expected {
                 return Err(GeminiError::AccountChanged);
             }
@@ -462,7 +523,7 @@ impl GeminiWeb {
                 .clone()
                 .with_space(SPACE_NAME.to_string(), None, AGENT_PATH)
                 .probe_page(false)
-                .busy_wait(Some(QUICK_BUSY_WAIT));
+                .busy_wait_at_most(QUICK_BUSY_WAIT);
             let visit = self.visit_mode(&t, AccountMode::Agent, None).await?;
             let models = self.fetch_models(&t, &visit).await?;
             return Ok(ModelsResult {
@@ -478,6 +539,9 @@ impl GeminiWeb {
             };
             if !acc.enabled {
                 return Err(account_disabled_err(acc));
+            }
+            if acc.email_sha256.trim().is_empty() {
+                return Err(unverified_account_err());
             }
             let t = self.transport_for_account(acc, Some(QUICK_BUSY_WAIT));
             let res = async {
@@ -504,6 +568,10 @@ impl GeminiWeb {
         }
         let mut failures: Vec<(String, GeminiError)> = Vec::new();
         for acc in enabled {
+            if acc.email_sha256.trim().is_empty() {
+                failures.push((account_label(acc), unverified_account_err()));
+                continue;
+            }
             let t = self.transport_for_account(acc, Some(QUICK_BUSY_WAIT));
             let res = async {
                 let visit = self.visit_mode(&t, acc.mode, Some(&acc.email_sha256)).await?;
@@ -533,6 +601,9 @@ impl GeminiWeb {
         acc: &GeminiWebAccount,
         requested_model: Option<&str>,
     ) -> Result<PreparedTurn, GeminiError> {
+        if acc.email_sha256.trim().is_empty() {
+            return Err(unverified_account_err());
+        }
         let t = self.transport_for_account(acc, None);
         let visit = self.visit_mode(&t, acc.mode, Some(&acc.email_sha256)).await?;
         let chosen = match requested_model {
@@ -559,11 +630,13 @@ impl GeminiWeb {
         prepared: PreparedTurn,
         prompt: &str,
         effort: Effort,
-    ) -> Result<TurnAnswer, GeminiError> {
+    ) -> Result<TurnAnswer, Box<TurnError>> {
+        let mode = prepared.visit.mode;
+        let account = prepared.account;
         let locale = Self::locale(&prepared.visit.page).to_string();
         let tz = timezone();
         let spec = TurnSpec {
-            mode: prepared.visit.mode,
+            mode,
             model: prepared.chosen.as_ref(),
             effort,
             locale: &locale,
@@ -578,7 +651,7 @@ impl GeminiWeb {
             .unwrap_or(QUERY_SIGNATURE);
         let body = turn_body(signature, prompt, &spec, &turn_id).to_string();
         let ext = turn_ext_header(&prepared.visit.page, &spec, &uuid::Uuid::new_v4().to_string());
-        let resp = prepared
+        let resp = match prepared
             .transport
             .send(&WebRequest {
                 method: WebMethod::Post,
@@ -595,11 +668,22 @@ impl GeminiWeb {
                 body: Some(body),
                 timeout: None,
             })
-            .await?;
-        let decoded = decode_turn(ok_body(resp)?.as_bytes())?;
+            .await
+        {
+            Ok(resp) => resp,
+            Err(error) => return Err(TurnError::with_context(error, mode, account)),
+        };
+        let raw_body = match ok_body(resp) {
+            Ok(b) => b,
+            Err(error) => return Err(TurnError::with_context(error, mode, account)),
+        };
+        let decoded = match decode_turn(raw_body.as_bytes()) {
+            Ok(d) => d,
+            Err(error) => return Err(TurnError::with_context(error, mode, account)),
+        };
         Ok(TurnAnswer {
-            mode: prepared.visit.mode,
-            account: prepared.account,
+            mode,
+            account,
             model: prepared.chosen,
             answered_by: decoded.attribution,
             text: decoded.text,
@@ -611,45 +695,50 @@ impl GeminiWeb {
         self.ask_with_account(None, model, prompt, effort).await
     }
 
-    /// One turn on either an explicit account (`account: Some(sel)`, never fails over) or the
-    /// highest-priority usable enabled account (`account: None`, pre-send failover only; never
-    /// retries or fails over after `executeSubscription` is sent).
-    pub async fn ask_with_account(
+    /// One turn returning a [`TurnError`] that retains the resolved `mode` and public
+    /// [`AccountRef`] whenever a failure occurs after an account (or legacy mode) has been chosen.
+    pub async fn ask_with_account_detailed(
         &self,
         account: Option<&str>,
         model: Option<&str>,
         prompt: &str,
         effort: Effort,
-    ) -> Result<TurnAnswer, GeminiError> {
+    ) -> Result<TurnAnswer, Box<TurnError>> {
         if prompt.trim().is_empty() {
-            return Err(GeminiError::InvalidRequest("작업 내용(prompt)이 비어 있습니다.".into()));
+            return Err(TurnError::plain(GeminiError::InvalidRequest(
+                "작업 내용(prompt)이 비어 있습니다.".into(),
+            )));
         }
         if prompt.chars().count() > MAX_PROMPT_CHARS {
-            return Err(GeminiError::InvalidRequest(format!(
+            return Err(TurnError::plain(GeminiError::InvalidRequest(format!(
                 "작업 내용이 너무 깁니다(최대 {MAX_PROMPT_CHARS}자)."
-            )));
+            ))));
         }
         let selector = account.map(str::trim).filter(|s| !s.is_empty());
         let requested_model = model.map(str::trim).filter(|m| !m.is_empty());
 
-        let Some(registry) = self.load_registry()? else {
+        let Some(registry) = self.load_registry().map_err(TurnError::plain)? else {
             if selector.is_some() {
-                return Err(no_registry_for_account_err());
+                return Err(TurnError::plain(no_registry_for_account_err()));
             }
+            let legacy_err = |error| TurnError::with_context(error, AccountMode::Agent, None);
             let t = self
                 .transport
                 .clone()
                 .with_space(SPACE_NAME.to_string(), None, AGENT_PATH)
                 .probe_page(false);
-            let visit = self.visit_mode(&t, AccountMode::Agent, None).await?;
+            let visit = self
+                .visit_mode(&t, AccountMode::Agent, None)
+                .await
+                .map_err(legacy_err)?;
             let chosen = match requested_model {
                 Some(m) => {
-                    let models = self.fetch_models(&t, &visit).await?;
-                    Some(resolve_model(&models, m)?.clone())
+                    let models = self.fetch_models(&t, &visit).await.map_err(legacy_err)?;
+                    Some(resolve_model(&models, m).map_err(legacy_err)?.clone())
                 }
                 None => None,
             };
-            let xsrf_token = self.xsrf_token(&t, &visit).await?;
+            let xsrf_token = self.xsrf_token(&t, &visit).await.map_err(legacy_err)?;
             return self
                 .send_turn(
                     PreparedTurn {
@@ -667,16 +756,20 @@ impl GeminiWeb {
 
         if let Some(sel) = selector {
             let Some(acc) = registry.resolve(sel) else {
-                return Err(account_not_found_err(sel));
+                return Err(TurnError::plain(account_not_found_err(sel)));
             };
             if !acc.enabled {
-                return Err(account_disabled_err(acc));
+                return Err(TurnError::plain(account_disabled_err(acc)));
             }
             let prepared = match self.prepare_turn_for_account(acc, requested_model).await {
                 Ok(p) => p,
                 Err(err) => {
                     self.maybe_record_pre_send_health(acc, &err);
-                    return Err(err);
+                    return Err(TurnError::with_context(
+                        err,
+                        acc.mode,
+                        Some(acc.account_ref()),
+                    ));
                 }
             };
             return self.send_turn(prepared, prompt, effort).await;
@@ -684,7 +777,7 @@ impl GeminiWeb {
 
         let enabled = registry.enabled_in_order();
         if enabled.is_empty() {
-            return Err(no_enabled_account_err());
+            return Err(TurnError::plain(no_enabled_account_err()));
         }
         let mut failures: Vec<(String, GeminiError)> = Vec::new();
         let mut ready_turn: Option<PreparedTurn> = None;
@@ -698,24 +791,40 @@ impl GeminiWeb {
                     self.maybe_record_pre_send_health(acc, &err);
                     failures.push((account_label(acc), err));
                 }
-                Err(err) => return Err(err),
+                Err(err) => return Err(TurnError::plain(err)),
             }
         }
         let Some(prepared) = ready_turn else {
-            return Err(summarize_pre_send_failures(failures));
+            return Err(TurnError::plain(summarize_pre_send_failures(failures)));
         };
         // Once past preparation, the turn is sent exactly once with zero failover or retry.
         self.send_turn(prepared, prompt, effort).await
     }
 
+    /// One turn on either an explicit account (`account: Some(sel)`, never fails over) or the
+    /// highest-priority usable enabled account (`account: None`, pre-send failover only; never
+    /// retries or fails over after `executeSubscription` is sent).
+    pub async fn ask_with_account(
+        &self,
+        account: Option<&str>,
+        model: Option<&str>,
+        prompt: &str,
+        effort: Effort,
+    ) -> Result<TurnAnswer, GeminiError> {
+        self.ask_with_account_detailed(account, model, prompt, effort)
+            .await
+            .map_err(|e| e.error)
+    }
+
     /// Discover all EGO browser profiles, probe `/agent` vs `/app`, read each account's live
-    /// models and masked email/hash, merge into the registry (preserving existing order and
-    /// `enabled` flags), and persist when `accounts_path` is configured.
+    /// models and masked email/hash, merge into the registry under the config lock (preserving
+    /// concurrent edits as well as prior identity/mode/models on failed profiles), and persist
+    /// when `accounts_path` is configured.
     pub async fn scan_accounts(&self, interactive: bool) -> Result<ScanResult, GeminiError> {
         let profiles = self
             .transport
             .clone()
-            .busy_wait(Some(QUICK_BUSY_WAIT))
+            .busy_wait_at_most(QUICK_BUSY_WAIT)
             .list_profiles()
             .await?;
         if profiles.is_empty() {
@@ -725,21 +834,10 @@ impl GeminiWeb {
             ));
         }
 
-        let mut registry = self.load_registry()?.unwrap_or_default();
-        let existing_modes: HashMap<String, AccountMode> = registry
-            .accounts
-            .iter()
-            .map(|a| (a.profile_id.clone(), a.mode))
-            .collect();
-
         let mut scanned = Vec::with_capacity(profiles.len());
         for (idx, p) in profiles.iter().enumerate() {
             let checked_ms = crate::config::now_ms();
             let space_name = space_name_for_profile(&p.id, p.is_default);
-            let prev_mode = existing_modes
-                .get(&p.id)
-                .copied()
-                .unwrap_or(AccountMode::Agent);
 
             let make_failed = |mode: AccountMode,
                                masked_email: String,
@@ -768,7 +866,7 @@ impl GeminiWeb {
                 .with_space(space_name.clone(), Some(p.id.clone()), AGENT_PATH)
                 .probe_page(true)
                 .interactive(interactive)
-                .busy_wait(Some(QUICK_BUSY_WAIT));
+                .busy_wait_at_most(QUICK_BUSY_WAIT);
             let probe_resp = match probe_t
                 .send(&WebRequest {
                     method: WebMethod::Get,
@@ -780,12 +878,16 @@ impl GeminiWeb {
                 .await
             {
                 Ok(r) => r,
-                Err(e @ GeminiError::Disabled(_)) | Err(e @ GeminiError::EgoUnavailable) => {
-                    return Err(e);
-                }
+                Err(e) if is_scan_abort_error(&e) => return Err(e),
                 Err(e) => {
                     let (status, reason) = classify_scan_error(&e);
-                    scanned.push(make_failed(prev_mode, String::new(), String::new(), status, reason));
+                    scanned.push(make_failed(
+                        AccountMode::Agent,
+                        String::new(),
+                        String::new(),
+                        status,
+                        reason,
+                    ));
                     continue;
                 }
             };
@@ -798,7 +900,13 @@ impl GeminiWeb {
                 Ok(h) => h,
                 Err(e) => {
                     let (status, reason) = classify_scan_error(&e);
-                    scanned.push(make_failed(prev_mode, String::new(), String::new(), status, reason));
+                    scanned.push(make_failed(
+                        AccountMode::Agent,
+                        String::new(),
+                        String::new(),
+                        status,
+                        reason,
+                    ));
                     continue;
                 }
             };
@@ -806,7 +914,7 @@ impl GeminiWeb {
                 Ok(ctx) => ctx,
                 Err(PageError::NotSignedIn) => {
                     scanned.push(make_failed(
-                        prev_mode,
+                        AccountMode::Agent,
                         String::new(),
                         String::new(),
                         AccountHealth::NeedsLogin,
@@ -816,7 +924,7 @@ impl GeminiWeb {
                 }
                 Err(PageError::UnknownFormat(what)) => {
                     scanned.push(make_failed(
-                        prev_mode,
+                        AccountMode::Agent,
                         String::new(),
                         String::new(),
                         AccountHealth::Error,
@@ -837,14 +945,12 @@ impl GeminiWeb {
                 .with_space(space_name, Some(p.id.clone()), mode.page_path())
                 .probe_page(false)
                 .interactive(interactive)
-                .busy_wait(Some(QUICK_BUSY_WAIT));
+                .busy_wait_at_most(QUICK_BUSY_WAIT);
 
             let visit = if mode == AccountMode::Chat && landed_path != CHAT_PATH {
                 match self.visit_mode(&account_t, AccountMode::Chat, None).await {
                     Ok(v) => v,
-                    Err(e @ GeminiError::Disabled(_)) | Err(e @ GeminiError::EgoUnavailable) => {
-                        return Err(e);
-                    }
+                    Err(e) if is_scan_abort_error(&e) => return Err(e),
                     Err(e) => {
                         let (status, reason) = classify_scan_error(&e);
                         scanned.push(make_failed(
@@ -878,9 +984,7 @@ impl GeminiWeb {
                         models: models.iter().map(AccountModelSummary::from).collect(),
                     });
                 }
-                Err(e @ GeminiError::Disabled(_)) | Err(e @ GeminiError::EgoUnavailable) => {
-                    return Err(e);
-                }
+                Err(e) if is_scan_abort_error(&e) => return Err(e),
                 Err(e) => {
                     let (status, reason) = classify_scan_error(&e);
                     scanned.push(make_failed(
@@ -894,11 +998,14 @@ impl GeminiWeb {
             }
         }
 
-        registry.merge_scan(scanned);
-        if let Some(path) = &self.accounts_path {
-            AccountsRegistry::write(path, &registry)
-                .map_err(|e| GeminiError::NeedsUser(e.to_string()))?;
-        }
+        let registry = match &self.accounts_path {
+            Some(path) => AccountsRegistry::merge_scan_at(path, scanned)?,
+            None => {
+                let mut reg = AccountsRegistry::default();
+                reg.merge_scan(scanned);
+                reg
+            }
+        };
         let total = registry.accounts.len();
         let ready = registry
             .accounts
@@ -999,7 +1106,7 @@ mod tests {
     use super::super::ego::fake::Fake;
     use super::*;
     use serde_json::json;
-    use teamproxy_testkit::within;
+    use teamproxy_testkit::{within, NEVER_HAPPENS};
 
     fn frame(phase: &str, text: &str) -> String {
         json!({"data":{"generate":{"phase":phase,"turn":{"response":{"modelResponses":[{"markdownResponse":text}]}}}}})
@@ -1510,5 +1617,339 @@ mod tests {
             .unwrap_err();
         assert_eq!(err_all_off.kind(), "no_usable_account");
         assert!(fake_none.records().is_empty());
+    }
+
+    #[tokio::test]
+    async fn scan_failure_preserves_sha_and_still_catches_account_change_and_blocks_empty_sha() {
+        // Scene 1: a previously verified Agent account fails a rescan (signed out).
+        // Its email_sha256, masked_email, mode, and models must be preserved so a subsequent
+        // account switch in that profile is still caught as AccountChanged.
+        let dir = tempfile::tempdir().unwrap();
+        let reg_path = seed_multi_registry(dir.path());
+        {
+            let mut reg = AccountsRegistry::read(&reg_path).unwrap().unwrap();
+            reg.accounts[0].models = vec![
+                AccountModelSummary {
+                    id: "m-agent".into(),
+                    title: "Agent Pro".into(),
+                    mode_category: Some("MODE_CATEGORY_PRO".into()),
+                },
+                AccountModelSummary {
+                    id: "m-shared".into(),
+                    title: "Shared Fast".into(),
+                    mode_category: Some("MODE_CATEGORY_FAST".into()),
+                },
+            ];
+            AccountsRegistry::write(&reg_path, &reg).unwrap();
+        }
+
+        let fake_fail = Fake::new("multiPreSendSignedOut");
+        let web_fail = GeminiWeb::with_transport(fake_fail.transport.clone())
+            .with_accounts_path(reg_path.clone());
+        let res = within("scan failure preserves sha", web_fail.scan_accounts(false))
+            .await
+            .unwrap();
+        let pa = res.registry.resolve("Profile A").unwrap();
+        assert_eq!(pa.status, AccountHealth::NeedsLogin);
+        assert_eq!(pa.mode, AccountMode::Agent);
+        assert_eq!(pa.email_sha256, hash_email("alpha.one@example.com"));
+        assert_eq!(pa.masked_email, mask_email("alpha.one@example.com"));
+        assert_eq!(pa.models.len(), 2);
+
+        // Sending explicitly to Profile A when a different Google account is signed in
+        // still fails closed with AccountChanged.
+        let fake_changed = Fake::new("multiPreSendAccountChanged");
+        let web_changed = GeminiWeb::with_transport(fake_changed.transport.clone())
+            .with_accounts_path(reg_path.clone());
+        let err = within(
+            "catches account change after failed scan",
+            web_changed.ask_with_account(Some("Profile A"), None, "hi", Effort::Auto),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, GeminiError::AccountChanged);
+
+        // Scene 2: a brand-new profile that has never had its email verified (empty sha)
+        // is refused before EGO is ever opened, and auto-selection skips it cleanly.
+        let fresh_dir = tempfile::tempdir().unwrap();
+        let fresh_path = default_accounts_path(fresh_dir.path());
+        let fake_partial = Fake::new("multiScanPartialFail");
+        let web_partial = GeminiWeb::with_transport(fake_partial.transport.clone())
+            .with_accounts_path(fresh_path.clone());
+        let partial = within("initial partial scan", web_partial.scan_accounts(false))
+            .await
+            .unwrap();
+        assert!(partial.registry.resolve("Profile B").unwrap().email_sha256.is_empty());
+
+        let fake_block = Fake::new("multiWeb");
+        let web_block = GeminiWeb::with_transport(fake_block.transport.clone())
+            .with_accounts_path(fresh_path.clone());
+        let ask_err = web_block
+            .ask_with_account(Some("Profile B"), None, "hi", Effort::Auto)
+            .await
+            .unwrap_err();
+        assert_eq!(ask_err.kind(), "needs_user");
+        assert!(ask_err.to_string().contains("로그인 이메일 확인"), "{ask_err}");
+        let models_err = web_block
+            .list_models_for(Some("Profile B"))
+            .await
+            .unwrap_err();
+        assert_eq!(models_err.kind(), "needs_user");
+        assert!(models_err.to_string().contains("로그인 이메일 확인"), "{models_err}");
+        assert!(
+            fake_block.records().is_empty(),
+            "unverified empty-sha account must be refused before launching EGO"
+        );
+
+        // Auto-selection skips empty-sha Profile B (#1) without opening EGO for it and uses Profile C.
+        AccountsRegistry::set_enabled_at(&fresh_path, "Profile A", false).unwrap();
+        AccountsRegistry::set_priority_at(&fresh_path, "Profile B", 1).unwrap();
+        let fake_auto = Fake::new("multiWeb");
+        let web_auto = GeminiWeb::with_transport(fake_auto.transport.clone())
+            .with_accounts_path(fresh_path.clone());
+        let ans = within(
+            "auto skips empty sha",
+            web_auto.ask_with_account(None, None, "자동 전송", Effort::Auto),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ans.account.as_ref().unwrap().profile_id, "Profile C");
+        assert!(
+            !fake_auto
+                .records()
+                .iter()
+                .any(|r| r["input"]["profileId"] == "Profile B"),
+            "auto failover must skip empty-sha profile without contacting EGO"
+        );
+        let models_auto = within("auto models skips empty sha", web_auto.list_models_for(None))
+            .await
+            .unwrap();
+        assert_eq!(models_auto.account.as_ref().unwrap().profile_id, "Profile C");
+        assert_eq!(
+            AccountsRegistry::read(&fresh_path)
+                .unwrap()
+                .unwrap()
+                .resolve("Profile B")
+                .unwrap()
+                .status,
+            AccountHealth::NeedsLogin,
+            "skipping empty-sha profile must not clobber its existing NeedsLogin status"
+        );
+    }
+
+    #[tokio::test]
+    async fn scan_aborts_without_saving_when_ego_is_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg_path = seed_multi_registry(dir.path());
+        let before = std::fs::read_to_string(&reg_path).unwrap();
+
+        // (a) Another process already holds the EGO machine turn before scan starts.
+        let fake_locked = Fake::new("multiWeb");
+        let held = fake_locked.hold_machine_turn();
+        let web_locked = GeminiWeb::with_transport(
+            fake_locked.transport.clone().busy_wait(Some(NEVER_HAPPENS)),
+        )
+        .with_accounts_path(reg_path.clone());
+        let err = within("scan busy on lock", web_locked.scan_accounts(false))
+            .await
+            .unwrap_err();
+        assert_eq!(err, GeminiError::Busy);
+        assert!(fake_locked.records().is_empty());
+        assert_eq!(std::fs::read_to_string(&reg_path).unwrap(), before);
+        drop(held);
+
+        // (b) EGO becomes Busy mid-scan (on Profile B after Profile A was scanned):
+        // scan must abort immediately without probing Profile C or writing the registry.
+        let fake_mid = Fake::new("multiWeb");
+        let web_mid = GeminiWeb::with_transport(
+            fake_mid.transport.clone().fail_busy_on_profile("Profile B"),
+        )
+        .with_accounts_path(reg_path.clone());
+        let err = within("scan busy mid-flight", web_mid.scan_accounts(false))
+            .await
+            .unwrap_err();
+        assert_eq!(err, GeminiError::Busy);
+        let records = fake_mid.records();
+        assert!(records.iter().any(|r| r["input"]["profileId"] == "Profile A"));
+        assert!(!records.iter().any(|r| r["input"]["profileId"] == "Profile C"));
+        assert_eq!(
+            std::fs::read_to_string(&reg_path).unwrap(),
+            before,
+            "busy scan must never save partial results"
+        );
+    }
+
+    #[tokio::test]
+    async fn scan_preserves_edits_made_while_scan_is_in_flight() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg_path = seed_multi_registry(dir.path());
+
+        let mut fake = Fake::new("multiWeb");
+        fake.disable_profile_a_when_probing("Profile B", &reg_path);
+        let web = GeminiWeb::with_transport(fake.transport.clone())
+            .with_accounts_path(reg_path.clone());
+        let res = within("scan concurrent edit", web.scan_accounts(false))
+            .await
+            .unwrap();
+        assert!(!res.registry.resolve("Profile A").unwrap().enabled);
+        assert!(res.registry.resolve("Profile B").unwrap().enabled);
+        assert!(res.registry.resolve("Profile C").unwrap().enabled);
+
+        let reloaded = AccountsRegistry::read(&reg_path).unwrap().unwrap();
+        assert!(
+            !reloaded.resolve("Profile A").unwrap().enabled,
+            "Profile A disabled during scan must survive merge_scan_at"
+        );
+    }
+
+    #[tokio::test]
+    async fn scan_agent_fetch_failure_never_downgrades_agent_to_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg_path = seed_multi_registry(dir.path());
+        {
+            let mut reg = AccountsRegistry::read(&reg_path).unwrap().unwrap();
+            reg.accounts[0].models = vec![
+                AccountModelSummary {
+                    id: "m-agent".into(),
+                    title: "Agent Pro".into(),
+                    mode_category: Some("MODE_CATEGORY_PRO".into()),
+                },
+                AccountModelSummary {
+                    id: "m-shared".into(),
+                    title: "Shared Fast".into(),
+                    mode_category: Some("MODE_CATEGORY_FAST".into()),
+                },
+            ];
+            AccountsRegistry::write(&reg_path, &reg).unwrap();
+        }
+
+        let fake = Fake::new("multiScanAgentFetchFailed");
+        let web = GeminiWeb::with_transport(fake.transport.clone())
+            .with_accounts_path(reg_path.clone());
+        let res = within("scan agent fetchFailed", web.scan_accounts(false))
+            .await
+            .unwrap();
+        assert_eq!((res.total, res.ready, res.needs_login, res.failed), (3, 2, 0, 1));
+        let pa = res.registry.resolve("Profile A").unwrap();
+        assert_eq!(pa.mode, AccountMode::Agent, "transient /agent fetch error must never downgrade to chat");
+        assert_eq!(pa.status, AccountHealth::Error);
+        assert_eq!(pa.email_sha256, hash_email("alpha.one@example.com"));
+        assert_eq!(pa.masked_email, mask_email("alpha.one@example.com"));
+        assert_eq!(pa.models.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn ask_with_account_detailed_carries_mode_and_account_on_post_send_failure() {
+        for (scenario, expected_kind) in [
+            ("multiPostSendFail429", "rate_limited"),
+            ("multiPostSendAction", "action_required"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let reg_path = seed_multi_registry(dir.path());
+            let fake = Fake::new(scenario);
+            let web = GeminiWeb::with_transport(fake.transport.clone()).with_accounts_path(reg_path);
+
+            let err = within(
+                scenario,
+                web.ask_with_account_detailed(None, None, "한 번만", Effort::Auto),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.error.kind(), expected_kind, "{scenario}");
+            assert_eq!(err.mode, Some(AccountMode::Agent), "{scenario}");
+            let acc = err.account.as_ref().expect("account ref attached on post-send failure");
+            assert_eq!(acc.profile_id, "Profile A", "{scenario}");
+            assert_eq!(acc.n, 1, "{scenario}");
+        }
+
+        // Explicit account pre-send failure also carries mode + account.
+        let dir = tempfile::tempdir().unwrap();
+        let reg_path = seed_multi_registry(dir.path());
+        let fake_ch = Fake::new("multiPreSendAccountChanged");
+        let web_ch = GeminiWeb::with_transport(fake_ch.transport.clone())
+            .with_accounts_path(reg_path.clone());
+        let ch_err = within(
+            "explicit pre-send detailed",
+            web_ch.ask_with_account_detailed(Some("Profile A"), None, "hi", Effort::Auto),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(ch_err.error, GeminiError::AccountChanged);
+        assert_eq!(ch_err.mode, Some(AccountMode::Agent));
+        assert_eq!(ch_err.account.as_ref().unwrap().profile_id, "Profile A");
+
+        // Legacy mode failure carries Some(Agent) and None account.
+        let fake_legacy = Fake::new("action");
+        let web_legacy = GeminiWeb::with_transport(fake_legacy.transport.clone());
+        let leg_err = within(
+            "legacy detailed",
+            web_legacy.ask_with_account_detailed(None, None, "hi", Effort::Auto),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(leg_err.error, GeminiError::ActionRequired);
+        assert_eq!(leg_err.mode, Some(AccountMode::Agent));
+        assert_eq!(leg_err.account, None);
+
+        // Errors before account selection carry mode: None and account: None.
+        let empty_err = web_ch
+            .ask_with_account_detailed(None, None, "   ", Effort::Auto)
+            .await
+            .unwrap_err();
+        assert_eq!((empty_err.error.kind(), empty_err.mode, empty_err.account), ("invalid_request", None, None));
+        let miss_err = web_ch
+            .ask_with_account_detailed(Some("Profile Z"), None, "hi", Effort::Auto)
+            .await
+            .unwrap_err();
+        assert_eq!((miss_err.error.kind(), miss_err.mode, miss_err.account), ("account_not_found", None, None));
+        AccountsRegistry::set_enabled_at(&reg_path, "Profile B", false).unwrap();
+        let dis_err = web_ch
+            .ask_with_account_detailed(Some("Profile B"), None, "hi", Effort::Auto)
+            .await
+            .unwrap_err();
+        assert_eq!((dis_err.error.kind(), dis_err.mode, dis_err.account), ("account_disabled", None, None));
+    }
+
+    #[tokio::test]
+    async fn scan_chat_first_profiles_ranks_agent_default_first_and_keeps_user_reorder() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg_path = dir.path().join("teamproxy").join("gemini-web-accounts.json");
+
+        // profiles() returns [Profile B (chat), Profile A (agent, default), Profile C (chat)].
+        // First scan must rank agent(default) as #1 so auto selection preserves v2.0.29 agent behavior.
+        let fake = Fake::new("multiChatFirstProfiles");
+        let web = GeminiWeb::with_transport(fake.transport.clone()).with_accounts_path(reg_path.clone());
+        let first = within("chat-first scan", web.scan_accounts(false)).await.unwrap();
+        let ids: Vec<(&str, usize, AccountMode)> = first
+            .registry
+            .accounts
+            .iter()
+            .map(|a| (a.profile_id.as_str(), a.priority, a.mode))
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                ("Profile A", 1, AccountMode::Agent),
+                ("Profile B", 2, AccountMode::Chat),
+                ("Profile C", 3, AccountMode::Chat),
+            ]
+        );
+
+        let auto_ans = within("auto picks agent #1", web.ask_with_account(None, None, "8x7", Effort::Auto))
+            .await
+            .unwrap();
+        assert_eq!(auto_ans.mode, AccountMode::Agent);
+        assert_eq!(auto_ans.account.as_ref().unwrap().profile_id, "Profile A");
+
+        // User explicitly promotes Profile B (chat) to #1; re-scan must preserve user's priority.
+        AccountsRegistry::set_priority_at(&reg_path, "Profile B", 1).unwrap();
+        let second = within("rescan keeps user priority", web.scan_accounts(false)).await.unwrap();
+        let after_ids: Vec<(&str, usize)> = second
+            .registry
+            .accounts
+            .iter()
+            .map(|a| (a.profile_id.as_str(), a.priority))
+            .collect();
+        assert_eq!(after_ids, [("Profile B", 1), ("Profile A", 2), ("Profile C", 3)]);
     }
 }

@@ -34,7 +34,10 @@ pub use ego::{EgoProfile, RunGate};
 pub use error::GeminiError;
 pub use protocol::{Effort, WebModel};
 pub use relay::{RelaySessionState, RelayStatus};
-pub use web::{connect_check, scan_ego_accounts, GeminiWeb, ModelsResult, ScanResult, TurnAnswer, TASK_TIMEOUT};
+pub use web::{
+    connect_check, scan_ego_accounts, GeminiWeb, ModelsResult, ScanResult, TurnAnswer, TurnError,
+    TASK_TIMEOUT,
+};
 
 /// Where the EGO browser is installed from (shown when `ego-browser` is not found).
 pub const EGO_INSTALL_URL: &str = "https://lite.ego.app/";

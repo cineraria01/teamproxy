@@ -211,6 +211,13 @@ impl Jobs {
             j.account = reply.account;
             j.answered_by = reply.answered_by;
             j.text = reply.text;
+        } else if let Some(err) = &error {
+            if j.mode.is_none() {
+                j.mode = err.mode;
+            }
+            if j.account.is_none() {
+                j.account = err.account.as_deref().cloned();
+            }
         }
         j.error = error;
         j.updated_ms = now_ms();
@@ -228,16 +235,12 @@ impl Jobs {
             "created_at": j.created_ms,
             "updated_at": j.updated_ms,
             "model": j.requested_model,
+            "mode": j.mode.map(AccountMode::as_str),
+            "account": j.account,
             "answered_by": j.answered_by,
         });
         if let Some(a) = &j.requested_account {
             v["requested_account"] = json!(a);
-        }
-        if let Some(m) = j.mode {
-            v["mode"] = json!(m.as_str());
-        }
-        if let Some(acc) = &j.account {
-            v["account"] = json!(acc);
         }
         if let Some(e) = &j.effort {
             v["effort"] = json!(e);

@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
 
@@ -21,8 +21,9 @@ use super::protocol::{WebModel, AGENT_PATH, CHAT_PATH};
 /// Environment variable that replaces the Gemini web accounts registry path.
 pub const ACCOUNTS_ENV: &str = "TEAMPROXY_GEMINI_WEB_ACCOUNTS";
 const LOCK_TIMEOUT: Duration = Duration::from_secs(10);
-/// Number of parent directories checked for symlinks (`teamproxy` and its parent config dir).
-const CHECKED_PARENTS: usize = 2;
+/// Number of parent directories checked for symlinks (the immediate `teamproxy` folder only; a
+/// symlinked `~/.config` is allowed).
+const CHECKED_PARENTS: usize = 1;
 
 fn default_true() -> bool {
     true
@@ -331,12 +332,16 @@ fn refuse_symlinks(path: &Path) -> Result<()> {
     for p in path.ancestors().take(CHECKED_PARENTS + 1) {
         if std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
             bail!(
-                "심볼릭 링크라 따라가지 않고 멈췄습니다: {} — 실제 파일·폴더로 바꾼 뒤 다시 하세요",
-                p.display()
+                "Gemini 웹 계정 등록부(설정 폴더의 teamproxy/gemini-web-accounts.json)가 심볼릭 링크라 따라가지 않고 멈췄습니다 — 실제 파일·폴더로 바꾼 뒤 다시 하세요"
             );
         }
     }
     Ok(())
+}
+
+fn acquire_lock(path: &Path) -> Result<crate::config::ConfigLockGuard> {
+    crate::config::acquire_config_lock(path, LOCK_TIMEOUT)
+        .map_err(|_| anyhow!("Gemini 웹 계정 등록부 잠금을 열지 못해 저장하지 않았습니다"))
 }
 
 fn validate_accounts(accounts: &[GeminiWebAccount]) -> Result<()> {
@@ -364,10 +369,11 @@ fn write_unlocked(path: &Path, registry: &AccountsRegistry) -> Result<()> {
         normalized.version = default_version();
     }
     normalized.normalize_priorities();
-    let mut text = serde_json::to_string_pretty(&normalized)?;
+    let mut text = serde_json::to_string_pretty(&normalized)
+        .map_err(|_| anyhow!("Gemini 웹 계정 등록부를 JSON으로 직렬화하지 못했습니다"))?;
     text.push('\n');
     teamproxy_platform::write_atomic_file(path, text.as_bytes(), true)
-        .with_context(|| format!("Gemini 웹 계정 등록부를 저장하지 못했습니다: {}", path.display()))
+        .map_err(|_| anyhow!("Gemini 웹 계정 등록부를 저장하지 못했습니다"))
 }
 
 impl AccountsRegistry {
@@ -375,38 +381,32 @@ impl AccountsRegistry {
     /// registry; symlinks, broken JSON, non-object roots, and empty/duplicate `profileId`s fail
     /// with a Korean error and are never overwritten.
     pub fn read(path: &Path) -> Result<Option<Self>> {
+        match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => bail!("Gemini 웹 계정 등록부를 읽지 못했습니다"),
+            Ok(_) => {}
+        }
         refuse_symlinks(path)?;
         let text = match std::fs::read_to_string(path) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => {
-                return Err(e).with_context(|| {
-                    format!("Gemini 웹 계정 등록부를 읽지 못했습니다: {}", path.display())
-                });
-            }
+            Err(_) => bail!("Gemini 웹 계정 등록부를 읽지 못했습니다"),
         };
         if text.trim().is_empty() {
             return Ok(Some(Self::default()));
         }
         let value: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
             anyhow!(
-                "Gemini 웹 계정 등록부가 올바른 JSON이 아니라 건드리지 않았습니다 ({}, {}행 {}열) — 파일을 고친 뒤 다시 하세요",
-                path.display(),
+                "Gemini 웹 계정 등록부가 올바른 JSON이 아니라 건드리지 않았습니다 ({}행 {}열) — 파일을 고친 뒤 다시 하세요",
                 e.line(),
                 e.column()
             )
         })?;
         if !value.is_object() {
-            bail!(
-                "Gemini 웹 계정 등록부의 최상위가 JSON 객체가 아니라 건드리지 않았습니다: {}",
-                path.display()
-            );
+            bail!("Gemini 웹 계정 등록부의 최상위가 JSON 객체가 아니라 건드리지 않았습니다");
         }
         let mut reg: Self = serde_json::from_value(value).map_err(|e| {
-            anyhow!(
-                "Gemini 웹 계정 등록부 형식이 올바르지 않아 건드리지 않았습니다 ({}): {e}",
-                path.display()
-            )
+            anyhow!("Gemini 웹 계정 등록부 형식이 올바르지 않아 건드리지 않았습니다: {e}")
         })?;
         validate_accounts(&reg.accounts)?;
         if reg.version == 0 {
@@ -421,7 +421,7 @@ impl AccountsRegistry {
     pub fn write(path: &Path, registry: &Self) -> Result<()> {
         refuse_symlinks(path)?;
         validate_accounts(&registry.accounts)?;
-        let _lock = crate::config::acquire_config_lock(path, LOCK_TIMEOUT)?;
+        let _lock = acquire_lock(path)?;
         write_unlocked(path, registry)
     }
 
@@ -502,6 +502,9 @@ impl AccountsRegistry {
     /// Merge a fresh EGO profile scan into this registry:
     /// - deduplicates `scanned` by `profile_id` (first wins),
     /// - preserves existing `enabled` and relative `priority` order for known profiles,
+    /// - for failed/non-ready profiles, preserves prior `masked_email`, `email_sha256`, `models`
+    ///   (and `mode` when the scan could not verify a signed-in page), while updating metadata,
+    ///   health status, reason and timestamp,
     /// - appends newly discovered profiles at the end with `enabled = true`,
     /// - drops stale profiles missing from a non-empty scan,
     /// - normalizes priorities to `1..=n`.
@@ -511,36 +514,72 @@ impl AccountsRegistry {
             return;
         }
         self.normalize_priorities();
-        let existing: HashMap<String, (usize, bool)> = self
+        let existing: HashMap<String, GeminiWebAccount> = self
             .accounts
             .iter()
-            .map(|a| (a.profile_id.clone(), (a.priority, a.enabled)))
+            .map(|a| (a.profile_id.clone(), a.clone()))
             .collect();
         let mut seen = HashSet::new();
         let mut kept: Vec<(usize, GeminiWebAccount)> = Vec::new();
-        let mut added: Vec<GeminiWebAccount> = Vec::new();
-        for mut acc in scanned {
+        let mut added: Vec<(usize, GeminiWebAccount)> = Vec::new();
+        for (scan_idx, mut acc) in scanned.into_iter().enumerate() {
             let id = acc.profile_id.trim().to_string();
             if id.is_empty() || !seen.insert(id.clone()) {
                 continue;
             }
             acc.profile_id = id;
-            if let Some(&(old_priority, old_enabled)) = existing.get(&acc.profile_id) {
-                acc.enabled = old_enabled;
-                kept.push((old_priority, acc));
+            if let Some(old) = existing.get(&acc.profile_id) {
+                acc.enabled = old.enabled;
+                if acc.status != AccountHealth::Ready {
+                    let was_unverified = acc.email_sha256.trim().is_empty();
+                    if acc.masked_email.trim().is_empty() {
+                        acc.masked_email = old.masked_email.clone();
+                    }
+                    if was_unverified {
+                        acc.email_sha256 = old.email_sha256.clone();
+                        acc.mode = old.mode;
+                    }
+                    if acc.models.is_empty() {
+                        acc.models = old.models.clone();
+                    }
+                }
+                kept.push((old.priority, acc));
             } else {
                 acc.enabled = true;
-                added.push(acc);
+                added.push((scan_idx, acc));
             }
         }
         kept.sort_by(|(pa, a), (pb, b)| pa.cmp(pb).then_with(|| a.profile_id.cmp(&b.profile_id)));
+        added.sort_by_key(|(scan_idx, acc)| {
+            (
+                acc.mode != AccountMode::Agent,
+                !acc.is_default_profile,
+                *scan_idx,
+            )
+        });
         let mut merged: Vec<GeminiWebAccount> = kept.into_iter().map(|(_, a)| a).collect();
-        merged.extend(added);
+        merged.extend(added.into_iter().map(|(_, a)| a));
         for (idx, acc) in merged.iter_mut().enumerate() {
             acc.priority = idx + 1;
         }
         self.accounts = merged;
         self.normalize_priorities();
+    }
+
+    /// Lock, re-read the latest registry at `path`, merge `scanned`, and atomically write it back.
+    /// Ensures concurrent edits made while a multi-profile scan was in flight are never lost.
+    pub fn merge_scan_at(
+        path: &Path,
+        scanned: Vec<GeminiWebAccount>,
+    ) -> Result<AccountsRegistry, GeminiError> {
+        refuse_symlinks(path).map_err(|e| GeminiError::NeedsUser(e.to_string()))?;
+        let _lock = acquire_lock(path).map_err(|e| GeminiError::NeedsUser(e.to_string()))?;
+        let mut reg = Self::read(path)
+            .map_err(|e| GeminiError::NeedsUser(e.to_string()))?
+            .unwrap_or_default();
+        reg.merge_scan(scanned);
+        write_unlocked(path, &reg).map_err(|e| GeminiError::NeedsUser(e.to_string()))?;
+        Ok(reg)
     }
 
     /// Update the health status of one profile in memory.
@@ -578,8 +617,7 @@ impl AccountsRegistry {
                     .to_string(),
             ));
         }
-        let _lock = crate::config::acquire_config_lock(path, LOCK_TIMEOUT)
-            .map_err(|e| GeminiError::NeedsUser(e.to_string()))?;
+        let _lock = acquire_lock(path).map_err(|e| GeminiError::NeedsUser(e.to_string()))?;
         let Some(mut reg) = Self::read(path).map_err(|e| GeminiError::NeedsUser(e.to_string()))? else {
             return Err(GeminiError::AccountNotFound(
                 "등록된 Gemini 웹 계정이 없습니다. 먼저 「EGO에서 계정 찾기」로 계정을 등록하세요."
@@ -606,8 +644,7 @@ impl AccountsRegistry {
                     .to_string(),
             ));
         }
-        let _lock = crate::config::acquire_config_lock(path, LOCK_TIMEOUT)
-            .map_err(|e| GeminiError::NeedsUser(e.to_string()))?;
+        let _lock = acquire_lock(path).map_err(|e| GeminiError::NeedsUser(e.to_string()))?;
         let Some(mut reg) = Self::read(path).map_err(|e| GeminiError::NeedsUser(e.to_string()))? else {
             return Err(GeminiError::AccountNotFound(
                 "등록된 Gemini 웹 계정이 없습니다. 먼저 「EGO에서 계정 찾기」로 계정을 등록하세요."
@@ -622,10 +659,10 @@ impl AccountsRegistry {
     /// Best-effort health update for `profile_id` when the registry file at `path` already exists.
     /// Never creates the file (or its parent/lock) when absent.
     pub fn record_health_at(path: &Path, profile_id: &str, status: AccountHealth, reason: String) {
-        if refuse_symlinks(path).is_err() || std::fs::symlink_metadata(path).is_err() {
+        if std::fs::symlink_metadata(path).is_err() || refuse_symlinks(path).is_err() {
             return;
         }
-        let Ok(_lock) = crate::config::acquire_config_lock(path, LOCK_TIMEOUT) else {
+        let Ok(_lock) = acquire_lock(path) else {
             return;
         };
         let Ok(Some(mut reg)) = Self::read(path) else {
@@ -924,5 +961,351 @@ mod tests {
         let b = reloaded.resolve("Profile B").unwrap();
         assert_eq!(b.status, AccountHealth::RateLimited);
         assert_eq!(b.status_reason, "요청 한도(429)");
+    }
+
+    #[test]
+    fn symlinked_config_dir_without_registry_returns_none_while_symlinked_registry_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_cfg = dir.path().join("real-config");
+        std::fs::create_dir_all(&real_cfg).unwrap();
+        let sym_cfg = teamproxy_platform::create_multicall_link(&real_cfg, dir.path(), "sym-config").unwrap();
+        let is_link = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
+        if !is_link(&sym_cfg) {
+            // Windows makes `.cmd` shims instead of symlinks.
+            return;
+        }
+
+        // Absent registry under a symlinked ~/.config returns Ok(None) (v2.0.29 compatibility).
+        let path = default_accounts_path(&sym_cfg);
+        assert_eq!(AccountsRegistry::read(&path).unwrap(), None);
+
+        // Creating and reading a real registry under a symlinked ~/.config succeeds too.
+        let reg = AccountsRegistry {
+            version: 1,
+            accounts: vec![account("Profile A", "알파", AccountMode::Agent, 1, true)],
+        };
+        AccountsRegistry::write(&path, &reg).unwrap();
+        let loaded = AccountsRegistry::read(&path).unwrap().unwrap();
+        assert_eq!(loaded.accounts.len(), 1);
+        assert_eq!(loaded.accounts[0].profile_id, "Profile A");
+
+        // A dangling symlink at the registry path itself is still refused on read and write.
+        let temp_target = dir.path().join("ephemeral-target.json");
+        std::fs::write(&temp_target, "{}").unwrap();
+        let broken_link = teamproxy_platform::create_multicall_link(
+            &temp_target,
+            dir.path(),
+            "dangling-accounts.json",
+        )
+        .unwrap();
+        std::fs::remove_file(&temp_target).unwrap();
+        if is_link(&broken_link) {
+            let rerr = AccountsRegistry::read(&broken_link).unwrap_err().to_string();
+            assert!(rerr.contains("심볼릭 링크"), "{rerr}");
+            let werr = AccountsRegistry::write(&broken_link, &reg).unwrap_err().to_string();
+            assert!(werr.contains("심볼릭 링크"), "{werr}");
+        }
+
+        // A symlinked immediate `teamproxy` folder is refused on read, write, and merge_scan_at.
+        let real_tp = dir.path().join("real-tp");
+        std::fs::create_dir_all(&real_tp).unwrap();
+        std::fs::write(real_tp.join("gemini-web-accounts.json"), "{}").unwrap();
+        let sym_tp_parent = dir.path().join("cfg2");
+        std::fs::create_dir_all(&sym_tp_parent).unwrap();
+        let sym_tp = teamproxy_platform::create_multicall_link(&real_tp, &sym_tp_parent, "teamproxy").unwrap();
+        if is_link(&sym_tp) {
+            let under_sym_tp = sym_tp.join("gemini-web-accounts.json");
+            let rerr = AccountsRegistry::read(&under_sym_tp).unwrap_err().to_string();
+            assert!(rerr.contains("심볼릭 링크"), "{rerr}");
+            let werr = AccountsRegistry::write(&under_sym_tp, &reg).unwrap_err().to_string();
+            assert!(werr.contains("심볼릭 링크"), "{werr}");
+            let merr = AccountsRegistry::merge_scan_at(&under_sym_tp, reg.accounts.clone())
+                .unwrap_err()
+                .to_string();
+            assert!(merr.contains("심볼릭 링크"), "{merr}");
+        }
+    }
+
+    #[test]
+    fn registry_errors_never_leak_local_file_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir_str = dir.path().to_string_lossy().to_string();
+
+        // Broken JSON, non-object, bad schema, duplicate/empty profileId.
+        for (name, body, needle) in [
+            ("broken.json", "{\"accounts\": [", "건드리지 않았습니다"),
+            ("array.json", "[1,2]", "건드리지 않았습니다"),
+            ("bad_schema.json", r#"{"version":1,"accounts":"oops"}"#, "건드리지 않았습니다"),
+            (
+                "dup.json",
+                r#"{"version":1,"accounts":[{"profileId":"Profile A","profileName":"알파","mode":"agent","priority":1},{"profileId":"Profile A","profileName":"알파2","mode":"chat","priority":2}]}"#,
+                "중복된 profileId",
+            ),
+            (
+                "empty_id.json",
+                r#"{"version":1,"accounts":[{"profileId":"  ","profileName":"빈","mode":"chat","priority":1}]}"#,
+                "비어 있는 profileId",
+            ),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, body).unwrap();
+            let err = AccountsRegistry::read(&path).unwrap_err().to_string();
+            assert!(err.contains(needle), "{name}: {err}");
+            assert!(!err.contains(&dir_str), "{name} leaked local path: {err}");
+        }
+
+        // Read failure (a directory sits at the registry path).
+        let as_dir = dir.path().join("as_dir.json");
+        std::fs::create_dir_all(&as_dir).unwrap();
+        let rerr = AccountsRegistry::read(&as_dir).unwrap_err().to_string();
+        assert!(!rerr.contains(&dir_str), "read error leaked path: {rerr}");
+
+        // Lock/write failure (a regular file blocks the parent directory).
+        let blocker = dir.path().join("blocker_file");
+        std::fs::write(&blocker, "x").unwrap();
+        let blocked_path = blocker.join("gemini-web-accounts.json");
+        let werr = AccountsRegistry::write(&blocked_path, &AccountsRegistry::default())
+            .unwrap_err()
+            .to_string();
+        assert!(!werr.contains(&dir_str), "write/lock error leaked path: {werr}");
+
+        // Symlink errors must also never leak the local directory path.
+        let real_file = dir.path().join("real.json");
+        std::fs::write(&real_file, "{}").unwrap();
+        let link = teamproxy_platform::create_multicall_link(&real_file, dir.path(), "sym.json").unwrap();
+        if std::fs::symlink_metadata(&link).is_ok_and(|m| m.file_type().is_symlink()) {
+            let serr = AccountsRegistry::read(&link).unwrap_err().to_string();
+            assert!(serr.contains("심볼릭 링크"), "{serr}");
+            assert!(!serr.contains(&dir_str), "symlink error leaked path: {serr}");
+        }
+    }
+
+    #[test]
+    fn merge_scan_preserves_identity_mode_and_models_on_failed_profiles() {
+        let mut a = account("Profile A", "알파", AccountMode::Agent, 1, false);
+        a.models = vec![
+            AccountModelSummary {
+                id: "m-agent".into(),
+                title: "Agent Pro".into(),
+                mode_category: Some("MODE_CATEGORY_PRO".into()),
+            },
+            AccountModelSummary {
+                id: "m-fast".into(),
+                title: "Fast".into(),
+                mode_category: Some("MODE_CATEGORY_FAST".into()),
+            },
+        ];
+        let b = account("Profile B", "베타", AccountMode::Chat, 2, true);
+        let a_sha = a.email_sha256.clone();
+        let a_masked = a.masked_email.clone();
+        let b_sha = b.email_sha256.clone();
+        let b_masked = b.masked_email.clone();
+        let b_models = b.models.clone();
+
+        let mut reg = AccountsRegistry {
+            version: 1,
+            accounts: vec![a.clone(), b.clone()],
+        };
+
+        // Unverified scan failures (empty sha/masked/models, temporary default mode) keep
+        // previous identity, mode, models, and enabled flag while refreshing name/status/time.
+        reg.merge_scan(vec![
+            GeminiWebAccount {
+                profile_id: "Profile A".into(),
+                profile_name: "알파 새이름".into(),
+                is_default_profile: true,
+                masked_email: String::new(),
+                email_sha256: String::new(),
+                mode: AccountMode::Chat,
+                enabled: true,
+                priority: 1,
+                status: AccountHealth::NeedsLogin,
+                status_reason: "로그인 필요".into(),
+                last_checked_ms: 2_000,
+                models: Vec::new(),
+            },
+            GeminiWebAccount {
+                profile_id: "Profile B".into(),
+                profile_name: "베타".into(),
+                is_default_profile: false,
+                masked_email: String::new(),
+                email_sha256: String::new(),
+                mode: AccountMode::Agent,
+                enabled: true,
+                priority: 2,
+                status: AccountHealth::Error,
+                status_reason: "확인 실패".into(),
+                last_checked_ms: 2_000,
+                models: Vec::new(),
+            },
+        ]);
+
+        let ra = reg.resolve("Profile A").unwrap().clone();
+        assert!(!ra.enabled);
+        assert_eq!(ra.profile_name, "알파 새이름");
+        assert_eq!(ra.mode, AccountMode::Agent);
+        assert_eq!(ra.masked_email, a_masked);
+        assert_eq!(ra.email_sha256, a_sha);
+        assert_eq!(ra.models, a.models);
+        assert_eq!(ra.status, AccountHealth::NeedsLogin);
+        assert_eq!(ra.status_reason, "로그인 필요");
+        assert_eq!(ra.last_checked_ms, 2_000);
+
+        let rb = reg.resolve("Profile B").unwrap();
+        assert!(rb.enabled);
+        assert_eq!(rb.mode, AccountMode::Chat);
+        assert_eq!(rb.masked_email, b_masked);
+        assert_eq!(rb.email_sha256, b_sha);
+        assert_eq!(rb.models, b_models);
+        assert_eq!(rb.status, AccountHealth::Error);
+
+        // When a signed-in page WAS verified (non-empty email_sha256) and only model fetch failed,
+        // newly observed identity and mode are kept while old models are preserved.
+        let new_email = "upgraded.beta@example.com";
+        reg.merge_scan(vec![
+            ra,
+            GeminiWebAccount {
+                profile_id: "Profile B".into(),
+                profile_name: "베타".into(),
+                is_default_profile: false,
+                masked_email: mask_email(new_email),
+                email_sha256: hash_email(new_email),
+                mode: AccountMode::Agent,
+                enabled: true,
+                priority: 2,
+                status: AccountHealth::Error,
+                status_reason: "응답 형식 오류(모델 목록)".into(),
+                last_checked_ms: 3_000,
+                models: Vec::new(),
+            },
+        ]);
+        let rb2 = reg.resolve("Profile B").unwrap();
+        assert_eq!(rb2.mode, AccountMode::Agent);
+        assert_eq!(rb2.masked_email, mask_email(new_email));
+        assert_eq!(rb2.email_sha256, hash_email(new_email));
+        assert_eq!(rb2.models, b_models);
+        assert_eq!(rb2.status, AccountHealth::Error);
+    }
+
+    #[test]
+    fn merge_scan_at_preserves_concurrent_edits_under_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = default_accounts_path(dir.path());
+        let initial = AccountsRegistry {
+            version: 1,
+            accounts: vec![
+                account("Profile A", "알파", AccountMode::Agent, 1, true),
+                account("Profile B", "베타", AccountMode::Chat, 2, true),
+                account("Profile C", "감마", AccountMode::Chat, 3, true),
+            ],
+        };
+        let b_sha = initial.accounts[1].email_sha256.clone();
+        let b_models = initial.accounts[1].models.clone();
+        AccountsRegistry::write(&path, &initial).unwrap();
+
+        // Concurrent edits arrive while a scan is in flight: disable A, promote C to #1.
+        AccountsRegistry::set_enabled_at(&path, "Profile A", false).unwrap();
+        AccountsRegistry::set_priority_at(&path, "Profile C", 1).unwrap();
+
+        let scanned = vec![
+            account("Profile A", "알파", AccountMode::Agent, 1, true),
+            GeminiWebAccount {
+                profile_id: "Profile B".into(),
+                profile_name: "베타".into(),
+                is_default_profile: false,
+                masked_email: String::new(),
+                email_sha256: String::new(),
+                mode: AccountMode::Agent,
+                enabled: true,
+                priority: 2,
+                status: AccountHealth::Error,
+                status_reason: "확인 실패".into(),
+                last_checked_ms: 2_000,
+                models: Vec::new(),
+            },
+            account("Profile C", "감마", AccountMode::Chat, 3, true),
+        ];
+
+        let merged = AccountsRegistry::merge_scan_at(&path, scanned).unwrap();
+        let reloaded = AccountsRegistry::read(&path).unwrap().unwrap();
+        assert_eq!(merged, reloaded);
+        let order: Vec<(&str, usize, bool)> = reloaded
+            .accounts
+            .iter()
+            .map(|a| (a.profile_id.as_str(), a.priority, a.enabled))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                ("Profile C", 1, true),
+                ("Profile A", 2, false),
+                ("Profile B", 3, true),
+            ]
+        );
+        let b = reloaded.resolve("Profile B").unwrap();
+        assert_eq!(b.mode, AccountMode::Chat);
+        assert_eq!(b.email_sha256, b_sha);
+        assert_eq!(b.models, b_models);
+    }
+
+    #[test]
+    fn merge_scan_orders_new_accounts_agent_then_default_then_scan_order_and_preserves_user_order() {
+        let mut p_chat1 = account("Profile X", "챗1", AccountMode::Chat, 1, true);
+        p_chat1.is_default_profile = false;
+        let mut p_agent_default = account("Profile Y", "에이전트기본", AccountMode::Agent, 2, true);
+        p_agent_default.is_default_profile = true;
+        let mut p_chat2 = account("Profile Z", "챗2", AccountMode::Chat, 3, true);
+        p_chat2.is_default_profile = false;
+
+        // First scan with profiles() order [chat, agent(default), chat]: agent(default) must be #1,
+        // and the remaining chat accounts keep their profiles() discovery order.
+        let mut reg = AccountsRegistry::default();
+        reg.merge_scan(vec![p_chat1.clone(), p_agent_default.clone(), p_chat2.clone()]);
+        let first_order: Vec<(&str, usize, AccountMode)> = reg
+            .accounts
+            .iter()
+            .map(|a| (a.profile_id.as_str(), a.priority, a.mode))
+            .collect();
+        assert_eq!(
+            first_order,
+            [
+                ("Profile Y", 1, AccountMode::Agent),
+                ("Profile X", 2, AccountMode::Chat),
+                ("Profile Z", 3, AccountMode::Chat),
+            ]
+        );
+
+        // Also check full tie-break hierarchy for newly discovered accounts:
+        // ① agent before chat, ② is_default_profile first, ③ profiles() order.
+        let mut reg_tie = AccountsRegistry::default();
+        let mut c_non = account("C1", "c1", AccountMode::Chat, 1, true);
+        c_non.is_default_profile = false;
+        let mut c_def = account("C2", "c2", AccountMode::Chat, 2, true);
+        c_def.is_default_profile = true;
+        let mut a_non = account("A1", "a1", AccountMode::Agent, 3, true);
+        a_non.is_default_profile = false;
+        let mut a_def = account("A2", "a2", AccountMode::Agent, 4, true);
+        a_def.is_default_profile = true;
+        reg_tie.merge_scan(vec![c_non, c_def, a_non, a_def]);
+        let tie_ids: Vec<&str> = reg_tie.accounts.iter().map(|a| a.profile_id.as_str()).collect();
+        assert_eq!(tie_ids, ["A2", "A1", "C2", "C1"]);
+
+        // User moves Profile Z (chat) to #1 and disables Profile X; re-scan must preserve user order & enabled.
+        reg.set_priority("Profile Z", 1).unwrap();
+        reg.set_enabled("Profile X", false).unwrap();
+        reg.merge_scan(vec![p_chat1, p_agent_default, p_chat2]);
+        let rescan_order: Vec<(&str, usize, bool)> = reg
+            .accounts
+            .iter()
+            .map(|a| (a.profile_id.as_str(), a.priority, a.enabled))
+            .collect();
+        assert_eq!(
+            rescan_order,
+            [
+                ("Profile Z", 1, true),
+                ("Profile Y", 2, true),
+                ("Profile X", 3, false),
+            ]
+        );
     }
 }

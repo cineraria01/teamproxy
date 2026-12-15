@@ -22,11 +22,30 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub struct WebFailure {
     pub kind: String,
     pub message: String,
+    /// Operating mode of the targeted/sent account when known (e.g. post-send failures).
+    pub mode: Option<AccountMode>,
+    /// Public account reference of the targeted/sent account when known (boxed to keep `Result` small).
+    pub account: Option<Box<AccountRef>>,
 }
 
 impl WebFailure {
     pub fn new(kind: &str, message: impl Into<String>) -> Self {
-        Self { kind: kind.to_string(), message: message.into() }
+        Self {
+            kind: kind.to_string(),
+            message: message.into(),
+            mode: None,
+            account: None,
+        }
+    }
+
+    pub fn with_context(
+        mut self,
+        mode: Option<AccountMode>,
+        account: Option<AccountRef>,
+    ) -> Self {
+        self.mode = mode;
+        self.account = account.map(Box::new);
+        self
     }
 }
 

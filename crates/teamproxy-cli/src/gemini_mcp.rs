@@ -115,9 +115,9 @@ impl WebBackend for LiveWeb {
             };
             let web = gated_web(check)?;
             let answer = web
-                .ask_with_account(account.as_deref(), model.as_deref(), &prompt, effort)
+                .ask_with_account_detailed(account.as_deref(), model.as_deref(), &prompt, effort)
                 .await
-                .map_err(|e| failure(&e))?;
+                .map_err(|te| failure(&te.error).with_context(te.mode, te.account))?;
             Ok(WebReply {
                 mode: answer.mode,
                 account: answer.account,

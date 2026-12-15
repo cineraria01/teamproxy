@@ -7,12 +7,13 @@
 //! plugin intentionally ships **no** `mcp_config.json` and reuses the global `teamproxy-gemini`
 //! MCP entry managed by [`super::registration`].
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Plugin directory and manifest name registered with `agy plugin`.
 pub const PLUGIN_NAME: &str = "teamproxy-gemini-relay";
@@ -20,12 +21,18 @@ pub const PLUGIN_NAME: &str = "teamproxy-gemini-relay";
 pub const RELAY_AGENT_NAME: &str = "gemini-web";
 /// Top-level hook key inside `hooks.json`.
 pub const RELAY_HOOK_NAME: &str = "teamproxy-gemini-relay";
+/// Default timeout for `agy plugin` install/uninstall/validate commands.
+pub const DEFAULT_AGY_TIMEOUT: Duration = Duration::from_secs(15);
+/// Shorter timeout for read-only `agy plugin list --json` status checks.
+pub const STATUS_AGY_TIMEOUT: Duration = Duration::from_secs(5);
 
 const DEFAULT_AGENT_MODEL: &str = "flash_lite";
 const FALLBACK_AGENT_MODEL: &str = "flash";
 const LOCK_TIMEOUT: Duration = Duration::from_secs(10);
-/// Check the target path plus its two nearest parent folders for symlinks.
-const CHECKED_PARENTS: usize = 2;
+const MAX_AGY_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+const AGY_WAIT_POLL: Duration = Duration::from_millis(20);
+/// Check the target path plus its nearest parent folder only; a symlinked `~/.config` is allowed.
+const CHECKED_PARENTS: usize = 1;
 
 /// Staging folder where the plugin files are materialized:
 /// `<config_dir>/teamproxy/agy-plugin/teamproxy-gemini-relay`.
@@ -99,8 +106,7 @@ fn refuse_symlinks(path: &Path) -> Result<()> {
     for p in path.ancestors().take(CHECKED_PARENTS + 1) {
         if std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
             bail!(
-                "심볼릭 링크라 따라가지 않고 멈췄습니다: {} — 실제 파일·폴더로 바꾼 뒤 다시 하세요",
-                p.display()
+                "중계 설정·플러그인 경로가 심볼릭 링크라 따라가지 않고 멈췄습니다 — 실제 파일·폴더로 바꾼 뒤 다시 하세요"
             );
         }
     }
@@ -118,15 +124,11 @@ pub fn read_session_state(state_dir: &Path, raw_key: &str) -> Result<Option<Rela
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => {
-            return Err(e)
-                .with_context(|| format!("중계 상태 파일을 읽지 못했습니다: {}", path.display()))
-        }
+        Err(_) => bail!("중계 상태 파일을 읽지 못했습니다"),
     };
     let state: RelaySessionState = serde_json::from_str(&text).map_err(|e| {
         anyhow!(
-            "중계 상태 파일이 올바른 JSON이 아닙니다 ({}, {}행 {}열)",
-            path.display(),
+            "중계 상태 파일이 올바른 JSON이 아닙니다 ({}행 {}열)",
             e.line(),
             e.column()
         )
@@ -147,13 +149,15 @@ pub fn write_session_state(
     let path = session_state_path(state_dir, &safe_key);
     refuse_symlinks(&path)?;
     teamproxy_platform::create_private_dir_all(state_dir)
-        .with_context(|| format!("중계 상태 폴더를 만들지 못했습니다: {}", state_dir.display()))?;
-    let _lock = crate::config::acquire_config_lock(&path, LOCK_TIMEOUT)?;
+        .map_err(|_| anyhow!("중계 상태 폴더를 만들지 못했습니다"))?;
+    let _lock = crate::config::acquire_config_lock(&path, LOCK_TIMEOUT)
+        .map_err(|_| anyhow!("중계 상태 파일 잠금을 열지 못해 저장하지 않았습니다"))?;
     refuse_symlinks(&path)?;
-    let mut text = serde_json::to_string_pretty(state)?;
+    let mut text = serde_json::to_string_pretty(state)
+        .map_err(|_| anyhow!("중계 상태를 JSON으로 직렬화하지 못했습니다"))?;
     text.push('\n');
     teamproxy_platform::write_atomic_file(&path, text.as_bytes(), true)
-        .with_context(|| format!("중계 상태 파일을 저장하지 못했습니다: {}", path.display()))?;
+        .map_err(|_| anyhow!("중계 상태 파일을 저장하지 못했습니다"))?;
     Ok(safe_key)
 }
 
@@ -177,7 +181,7 @@ pub fn hook_command_for(exe: &Path) -> Result<String> {
 fn write_plugin_file(path: &Path, content: &str) -> Result<()> {
     refuse_symlinks(path)?;
     teamproxy_platform::write_atomic_file(path, content.as_bytes(), false)
-        .with_context(|| format!("플러그인 파일을 저장하지 못했습니다: {}", path.display()))
+        .map_err(|_| anyhow!("플러그인 파일을 저장하지 못했습니다"))
 }
 
 fn render_plugin_manifest() -> Result<String> {
@@ -311,6 +315,7 @@ fn materialize_plugin_with_model(plugin_dir: &Path, exe: &Path, agent_model: &st
     let exe_cmd = validated_exe_command(exe)?;
     let hook_cmd = format!("\"{exe_cmd}\" agy gemini-mcp relay-hook");
     refuse_symlinks(plugin_dir)?;
+    refuse_symlinks(&plugin_dir.join("skills"))?;
 
     let manifest = render_plugin_manifest()?;
     let hooks = render_hooks_json(&hook_cmd)?;
@@ -364,10 +369,61 @@ pub trait AgyPluginRunner: Send + Sync {
     fn run(&self, args: &[&str]) -> Result<AgyCmdOutput>;
 }
 
-/// Real `agy` CLI runner.
+/// Real `agy` CLI runner with a bounded timeout and concurrent stdout/stderr draining.
 #[derive(Debug, Clone)]
 pub struct SystemAgyRunner {
     pub bin: PathBuf,
+    pub timeout: Duration,
+}
+
+impl SystemAgyRunner {
+    pub fn new(bin: PathBuf) -> Self {
+        Self {
+            bin,
+            timeout: DEFAULT_AGY_TIMEOUT,
+        }
+    }
+
+    pub fn with_timeout(bin: PathBuf, timeout: Duration) -> Self {
+        Self { bin, timeout }
+    }
+}
+
+fn spawn_capped_reader<R: Read + Send + 'static>(
+    mut stream: R,
+    cap: usize,
+) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let room = cap.saturating_sub(out.len());
+                    if room > 0 {
+                        out.extend_from_slice(&buf[..n.min(room)]);
+                    }
+                }
+            }
+        }
+        out
+    })
+}
+
+fn kill_and_reap(
+    child: &mut std::process::Child,
+    out_handle: Option<std::thread::JoinHandle<Vec<u8>>>,
+    err_handle: Option<std::thread::JoinHandle<Vec<u8>>>,
+) {
+    let _ = child.kill();
+    let _ = child.wait();
+    if let Some(h) = out_handle {
+        let _ = h.join();
+    }
+    if let Some(h) = err_handle {
+        let _ = h.join();
+    }
 }
 
 impl AgyPluginRunner for SystemAgyRunner {
@@ -380,29 +436,77 @@ impl AgyPluginRunner for SystemAgyRunner {
             .env_remove("TEAMCLAUDE_PROVIDER")
             .env_remove("TEAMCLAUDE_CONFIG");
         teamproxy_platform::configure_hidden_command(&mut cmd);
-        let out = cmd.output().with_context(|| {
-            format!(
-                "Antigravity CLI({}) 실행에 실패했습니다 (인자: {})",
-                self.bin.display(),
-                args.join(" ")
-            )
-        })?;
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|_| anyhow!("Antigravity CLI(agy) 실행에 실패했습니다"))?;
+
+        let out_handle = child
+            .stdout
+            .take()
+            .map(|s| spawn_capped_reader(s, MAX_AGY_OUTPUT_BYTES));
+        let err_handle = child
+            .stderr
+            .take()
+            .map(|s| spawn_capped_reader(s, MAX_AGY_OUTPUT_BYTES));
+
+        let deadline = Instant::now() + self.timeout;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        kill_and_reap(&mut child, out_handle, err_handle);
+                        bail!("Antigravity CLI(agy) 응답 시간이 초과되어 중단했습니다");
+                    }
+                    let remaining = deadline.saturating_duration_since(now);
+                    std::thread::sleep(AGY_WAIT_POLL.min(remaining));
+                }
+                Err(_) => {
+                    kill_and_reap(&mut child, out_handle, err_handle);
+                    bail!("Antigravity CLI(agy) 종료 상태를 확인하지 못했습니다");
+                }
+            }
+        };
+
+        let stdout_bytes = out_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        let stderr_bytes = err_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+
         Ok(AgyCmdOutput {
-            success: out.status.success(),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            success: status.success(),
+            stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
         })
     }
 }
 
-/// Locate the installed `agy` binary: [`crate::providers::agy::resolve_agy_bin`] when it points to
-/// an existing file, otherwise `PATH` lookup via [`teamproxy_platform::resolve_binary_in_path`].
-pub fn find_agy_bin() -> Option<PathBuf> {
-    let bin = crate::providers::agy::resolve_agy_bin();
-    if bin.is_file() {
-        return Some(bin);
+fn find_agy_bin_with(
+    env_override: Option<std::ffi::OsString>,
+    fallback: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(raw) = env_override.filter(|v| !v.to_string_lossy().trim().is_empty()) {
+        let path = PathBuf::from(raw);
+        return path.is_file().then_some(path);
     }
-    teamproxy_platform::resolve_binary_in_path("agy")
+    fallback()
+}
+
+/// Locate the installed `agy` binary: when `TEAMAGY_AGY_BIN` is set (non-blank), strictly check
+/// only that path without falling back to `PATH`; otherwise check
+/// [`crate::providers::agy::resolve_agy_bin`] and `PATH`.
+pub fn find_agy_bin() -> Option<PathBuf> {
+    find_agy_bin_with(std::env::var_os("TEAMAGY_AGY_BIN"), || {
+        let bin = crate::providers::agy::resolve_agy_bin();
+        if bin.is_file() {
+            return Some(bin);
+        }
+        teamproxy_platform::resolve_binary_in_path("agy")
+    })
 }
 
 /// Installation and activation status of the Gemini Web relay plugin.
@@ -536,7 +640,7 @@ fn remove_staging_dir_if_real(dir: &Path) -> Result<()> {
     }
     if meta.is_dir() {
         std::fs::remove_dir_all(dir)
-            .with_context(|| format!("플러그인 스테이징 폴더를 지우지 못했습니다: {}", dir.display()))?;
+            .map_err(|_| anyhow!("플러그인 스테이징 폴더를 지우지 못했습니다"))?;
     }
     Ok(())
 }
@@ -553,7 +657,7 @@ pub fn install_with(
     let dir = plugin_dir(config_dir);
     let dir_str = dir
         .to_str()
-        .ok_or_else(|| anyhow!("플러그인 경로를 UTF-8로 읽을 수 없습니다: {}", dir.display()))?;
+        .ok_or_else(|| anyhow!("플러그인 스테이징 경로를 UTF-8로 읽을 수 없습니다"))?;
 
     materialize_plugin_with_model(&dir, exe, DEFAULT_AGENT_MODEL)?;
 
@@ -690,7 +794,7 @@ pub fn install(exe: &Path) -> Result<RelayStatus> {
     let Some(bin) = find_agy_bin() else {
         bail!("Antigravity CLI(agy)를 찾지 못했습니다. 먼저 Antigravity CLI를 설치하세요.");
     };
-    let runner = SystemAgyRunner { bin };
+    let runner = SystemAgyRunner::new(bin);
     install_with(&teamproxy_platform::default_config_dir(), exe, &runner)
 }
 
@@ -699,7 +803,7 @@ pub fn uninstall() -> Result<RelayStatus> {
     let Some(bin) = find_agy_bin() else {
         bail!("Antigravity CLI(agy)를 찾지 못했습니다. 먼저 Antigravity CLI를 설치하세요.");
     };
-    let runner = SystemAgyRunner { bin };
+    let runner = SystemAgyRunner::new(bin);
     uninstall_with(&teamproxy_platform::default_config_dir(), &runner)
 }
 
@@ -708,7 +812,7 @@ pub fn status() -> RelayStatus {
     let config_dir = teamproxy_platform::default_config_dir();
     match find_agy_bin() {
         Some(bin) => {
-            let runner = SystemAgyRunner { bin };
+            let runner = SystemAgyRunner::with_timeout(bin, STATUS_AGY_TIMEOUT);
             status_with(&config_dir, true, Some(&runner))
         }
         None => status_with(&config_dir, false, None),
@@ -1474,5 +1578,122 @@ mod tests {
             on_msg,
             "[TeamProxy Gemini 중계 문맥 | conversation_key=fresh-chat | enabled=false | account=auto | model=auto | effort=auto]"
         );
+    }
+
+    #[test]
+    fn find_agy_bin_override_never_falls_back_to_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("fake-agy");
+        std::fs::write(&existing, "bin").unwrap();
+        let missing = dir.path().join("missing-agy");
+        let subdir = dir.path().join("agy-dir");
+        std::fs::create_dir_all(&subdir).unwrap();
+
+        // Missing or directory override returns None and never invokes the PATH fallback.
+        assert_eq!(
+            find_agy_bin_with(Some(missing.into_os_string()), || {
+                panic!("missing TEAMAGY_AGY_BIN must never fall back to PATH")
+            }),
+            None
+        );
+        assert_eq!(
+            find_agy_bin_with(Some(subdir.into_os_string()), || {
+                panic!("directory TEAMAGY_AGY_BIN must never fall back to PATH")
+            }),
+            None
+        );
+        assert_eq!(
+            find_agy_bin_with(Some(existing.clone().into_os_string()), || {
+                panic!("existing TEAMAGY_AGY_BIN must not invoke fallback")
+            }),
+            Some(existing.clone())
+        );
+
+        // Unset or blank override uses the fallback.
+        assert_eq!(
+            find_agy_bin_with(None, || Some(existing.clone())),
+            Some(existing.clone())
+        );
+        assert_eq!(
+            find_agy_bin_with(Some(std::ffi::OsString::from("   ")), || Some(existing.clone())),
+            Some(existing)
+        );
+    }
+
+    #[test]
+    fn relay_errors_never_leak_local_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir_str = dir.path().to_string_lossy().to_string();
+        let state_dir = relay_state_dir(dir.path());
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        // Broken JSON error omits the local path.
+        let broken = session_state_path(&state_dir, "broken");
+        std::fs::write(&broken, "{not json").unwrap();
+        let berr = read_session_state(&state_dir, "broken").unwrap_err().to_string();
+        assert!(!berr.contains(&dir_str), "broken JSON leaked path: {berr}");
+
+        // State directory creation failure (blocked by a regular file) omits the local path.
+        let blocker = dir.path().join("not-a-dir");
+        std::fs::write(&blocker, "x").unwrap();
+        let werr = write_session_state(&blocker, "conv", &RelaySessionState::default())
+            .unwrap_err()
+            .to_string();
+        assert!(!werr.contains(&dir_str), "write_session_state leaked path: {werr}");
+
+        // Plugin file write failure (a directory sits at plugin.json) omits the local path.
+        let exe = fake_exe(dir.path());
+        let pdir = plugin_dir(dir.path());
+        std::fs::create_dir_all(pdir.join("plugin.json")).unwrap();
+        let perr = materialize_plugin(&pdir, &exe).unwrap_err().to_string();
+        assert!(!perr.contains(&dir_str), "materialize_plugin leaked path: {perr}");
+
+        // SystemAgyRunner spawn failure omits both the binary path and path arguments.
+        let missing_bin = dir.path().join("missing-agy-cli");
+        let rerr = SystemAgyRunner::new(missing_bin)
+            .run(&["plugin", "install", &dir_str])
+            .unwrap_err()
+            .to_string();
+        assert!(!rerr.contains(&dir_str), "SystemAgyRunner leaked path: {rerr}");
+        assert!(!rerr.contains("missing-agy-cli"), "SystemAgyRunner leaked binary name: {rerr}");
+
+        // Symlink errors omit paths, while a symlinked top-level config dir (~/.config) is allowed.
+        let real_cfg = dir.path().join("real-cfg");
+        std::fs::create_dir_all(&real_cfg).unwrap();
+        let sym_cfg =
+            teamproxy_platform::create_multicall_link(&real_cfg, dir.path(), "sym-cfg").unwrap();
+        let is_link =
+            |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
+        if is_link(&sym_cfg) {
+            let sym_state_dir = relay_state_dir(&sym_cfg);
+            assert_eq!(read_session_state(&sym_state_dir, "c1").unwrap(), None);
+            write_session_state(
+                &sym_state_dir,
+                "c1",
+                &RelaySessionState {
+                    enabled: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(read_session_state(&sym_state_dir, "c1").unwrap().unwrap().enabled);
+
+            let runner = FakeAgyRunner::new();
+            let st = install_with(&sym_cfg, &exe, &runner).unwrap();
+            assert!(st.installed && st.enabled && st.staged);
+
+            // Direct symlink at gemini-relay is still refused without leaking paths.
+            let linked_state = teamproxy_platform::create_multicall_link(
+                &real_cfg,
+                dir.path(),
+                "linked-relay-state",
+            )
+            .unwrap();
+            if is_link(&linked_state) {
+                let serr = read_session_state(&linked_state, "c1").unwrap_err().to_string();
+                assert!(serr.contains("심볼릭 링크"), "{serr}");
+                assert!(!serr.contains(&dir_str), "symlink error leaked path: {serr}");
+            }
+        }
     }
 }

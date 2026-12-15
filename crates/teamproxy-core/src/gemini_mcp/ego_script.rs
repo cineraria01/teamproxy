@@ -11,7 +11,9 @@
 //! - closes only its own Agent-owned space (`op: "closeSpace"`) when `validSpace`, ownership and
 //!   `profileId` all match;
 //! - keeps that space's managed Page on `https://gemini.google.com/agent` or `/app`, never
-//!   silently switching an `/agent` request to `/app` (except during explicit `probePage` scans);
+//!   silently switching an `/agent` request to `/app` (during `probePage` scans, only an actual
+//!   browser redirect to `/app` sets `landedPath` to `/app`; a transient `/agent` fetch error fails
+//!   explicitly as `fetchFailed`);
 //! - runs one same-origin `page.fetch` (`cache: no-store`, `mode: same-origin`,
 //!   `credentials: same-origin`, `redirect: error`) and prints a single result line —
 //!   the status, body and fixed landed page path only (no headers, no URL, no cookie);
@@ -210,32 +212,15 @@ async function run(input) {
       if (interactive) await task.handOff();
       return { kind: "needsLogin" };
     }
-    let targetPath = isAppPath(pathOf(cur)) ? "/app" : "/agent";
+    const targetPath = isAppPath(pathOf(cur)) ? "/app" : "/agent";
     let response;
     try {
       response = await page.fetch(targetPath, options);
     } catch (e) {
       const f = failure(e);
       if (f.kind !== "error") return f;
-      if (targetPath === "/agent") {
-        await page.goto(ORIGIN + "/app", { timeout: input.navTimeoutMs });
-        if (!sameOrigin(await page.url())) {
-          if (interactive) await task.handOff();
-          return { kind: "needsLogin" };
-        }
-        targetPath = "/app";
-        try {
-          response = await page.fetch("/app", options);
-        } catch (e2) {
-          const f2 = failure(e2);
-          if (f2.kind !== "error") return f2;
-          if (interactive) await task.handOff();
-          return { kind: "fetchFailed" };
-        }
-      } else {
-        if (interactive) await task.handOff();
-        return { kind: "fetchFailed" };
-      }
+      if (interactive) await task.handOff();
+      return { kind: "fetchFailed" };
     }
     return {
       kind: "ok",

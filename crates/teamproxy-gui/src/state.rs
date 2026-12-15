@@ -585,7 +585,8 @@ pub struct GeminiMcpUi {
     pub ego: EgoCheckState,
     pub reading: bool,
     pub action: Option<GeminiRegAction>,
-    /// Id of the latest registration read/write issued; an older result is dropped.
+    /// Id of the latest registration read/write issued (also bumped when a scan, account edit,
+    /// or relay action supersedes an in-flight read); an older result is dropped.
     pub seq: u64,
     /// `None` until the first read or scan finishes.
     pub accounts: Option<Result<Vec<AccountPublicView>, String>>,
@@ -671,18 +672,33 @@ impl GeminiMcpUi {
         self.ego = EgoCheckState::Done(outcome);
     }
 
-    /// Starts an EGO multi-profile scan unless a scan or EGO check runs (only the button calls this).
+    /// Supersedes an in-flight status read so its older snapshot cannot overwrite a newer
+    /// scan, account edit, or relay result. Only advances `seq` while `self.reading` is true
+    /// (which guarantees `self.action.is_none()`), so an in-flight registration write is never
+    /// invalidated.
+    fn invalidate_pending_read(&mut self) {
+        if self.reading {
+            self.reading = false;
+            self.seq += 1;
+        }
+    }
+
+    /// Starts an EGO multi-profile scan unless a scan, EGO check, or account edit runs
+    /// (only the button calls this). Supersedes any in-flight status read.
     pub fn begin_scan(&mut self) -> bool {
         if matches!(self.accounts_scan, GeminiAccountsScanState::Scanning)
             || self.ego == EgoCheckState::Checking
+            || self.account_busy
         {
             return false;
         }
+        self.invalidate_pending_read();
         self.accounts_scan = GeminiAccountsScanState::Scanning;
         true
     }
 
     pub fn apply_scan(&mut self, outcome: GeminiAccountsScanOutcome) {
+        self.invalidate_pending_read();
         match outcome {
             GeminiAccountsScanOutcome::Done {
                 accounts,
@@ -709,38 +725,45 @@ impl GeminiMcpUi {
     }
 
     /// Starts an account enable/priority edit unless one or a scan is already running.
+    /// Supersedes any in-flight status read.
     pub fn begin_account_edit(&mut self) -> bool {
         if self.account_busy || matches!(self.accounts_scan, GeminiAccountsScanState::Scanning) {
             return false;
         }
+        self.invalidate_pending_read();
         self.account_busy = true;
         true
     }
 
     /// Applies an account edit result: `Ok` updates `accounts`, `Err` keeps the last known list.
+    /// Supersedes any in-flight status read so an older snapshot cannot overwrite the result.
     pub fn apply_account_edit(&mut self, result: &Result<Vec<AccountPublicView>, String>) {
         self.account_busy = false;
+        self.invalidate_pending_read();
         if let Ok(accounts) = result {
             self.accounts = Some(Ok(accounts.clone()));
         }
     }
 
     /// Starts 중계 설치 / 중계 해제 unless one is already running.
+    /// Supersedes any in-flight status read.
     pub fn begin_relay_action(&mut self, action: GeminiRelayAction) -> bool {
         if self.relay_action.is_some() {
             return false;
         }
+        self.invalidate_pending_read();
         self.relay_action = Some(action);
         true
     }
 
     /// Applies a relay install/uninstall result: `Ok` updates `relay`, `Err` keeps the last known
-    /// state. Returns the action it finished.
+    /// state. Returns the action it finished. Supersedes any in-flight status read.
     pub fn apply_relay_action(
         &mut self,
         result: &Result<RelayStatus, String>,
     ) -> Option<GeminiRelayAction> {
         let action = self.relay_action.take()?;
+        self.invalidate_pending_read();
         if let Ok(status) = result {
             self.relay = Some(status.clone());
         }
@@ -5978,6 +6001,143 @@ mod tests {
         let toast = st.toast.as_ref().unwrap();
         assert!(toast.is_error && toast.message.contains("제거 실패"));
         assert!(st.gemini_mcp.reading && st.gemini_mcp.seq == seq_before + 1);
+    }
+
+    #[test]
+    fn account_edit_in_flight_blocks_scan_start() {
+        let mut st = AppState::initial();
+        let _ = st.update(Message::SelectPool(PoolKind::Agy));
+        let a = sample_gemini_account("Profile A", "알파", 1, true);
+        let _ = st.update(Message::GeminiMcpStatusLoaded(
+            1,
+            Box::new(GeminiMcpStatusVm {
+                registration: Ok(Some(Registration::Missing)),
+                ego_installed: true,
+                accounts: Ok(vec![a.clone()]),
+                relay: sample_relay(true, false, false),
+            }),
+        ));
+
+        let _ = st.update(Message::GeminiAccountToggle("Profile A".into(), false));
+        assert!(st.gemini_mcp.account_busy);
+        // Starting an EGO scan while an account edit is in flight is ignored.
+        let _ = st.update(Message::GeminiAccountsScan);
+        assert_eq!(st.gemini_mcp.accounts_scan, GeminiAccountsScanState::Idle);
+        assert!(!st.gemini_mcp.begin_scan(), "scan while editing account is ignored");
+
+        let mut a_off = a;
+        a_off.enabled = false;
+        let _ = st.update(Message::GeminiAccountEditFinished(Ok(vec![a_off])));
+        assert!(!st.gemini_mcp.account_busy);
+
+        // Once the edit finishes, scanning is allowed again.
+        let _ = st.update(Message::GeminiAccountsScan);
+        assert_eq!(st.gemini_mcp.accounts_scan, GeminiAccountsScanState::Scanning);
+    }
+
+    #[test]
+    fn stale_status_read_never_overwrites_newer_scan_edit_or_relay_result() {
+        let mut st = AppState::initial();
+        let a_on = sample_gemini_account("Profile A", "알파", 1, true);
+        let mut a_off = a_on.clone();
+        a_off.enabled = false;
+        let b = sample_gemini_account("Profile B", "베타", 2, true);
+        let relay_off = sample_relay(true, false, false);
+        let relay_on = sample_relay(true, true, true);
+        let status_with = |accounts: Vec<AccountPublicView>, relay: RelayStatus| {
+            Box::new(GeminiMcpStatusVm {
+                registration: Ok(Some(Registration::Missing)),
+                ego_installed: true,
+                accounts: Ok(accounts),
+                relay,
+            })
+        };
+
+        // 1) Reads started before or during a scan never overwrite the completed scan result.
+        let _ = st.update(Message::SelectPool(PoolKind::Agy));
+        let pre_scan_seq = st.gemini_mcp.seq;
+        assert!(st.gemini_mcp.reading);
+
+        let _ = st.update(Message::GeminiAccountsScan);
+        assert!(!st.gemini_mcp.reading);
+        let _ = st.update(Message::GeminiMcpRecheck);
+        let mid_scan_seq = st.gemini_mcp.seq;
+        assert!(st.gemini_mcp.reading);
+
+        let _ = st.update(Message::GeminiAccountsScanFinished(
+            GeminiAccountsScanOutcome::Done {
+                accounts: vec![a_on.clone(), b.clone()],
+                ready: 2,
+                needs_login: 0,
+                failed: 0,
+            },
+        ));
+        assert!(!st.gemini_mcp.reading);
+        let _ = st.update(Message::GeminiMcpStatusLoaded(
+            pre_scan_seq,
+            status_with(Vec::new(), relay_off.clone()),
+        ));
+        let _ = st.update(Message::GeminiMcpStatusLoaded(
+            mid_scan_seq,
+            status_with(Vec::new(), relay_off.clone()),
+        ));
+        assert_eq!(st.gemini_mcp.accounts, Some(Ok(vec![a_on.clone(), b.clone()])));
+
+        // 2) Reads started before or during an account edit never overwrite the edit result.
+        let _ = st.update(Message::GeminiMcpRecheck);
+        let pre_edit_seq = st.gemini_mcp.seq;
+        let _ = st.update(Message::GeminiAccountToggle("Profile A".into(), false));
+        assert!(!st.gemini_mcp.reading);
+        let _ = st.update(Message::GeminiMcpRecheck);
+        let mid_edit_seq = st.gemini_mcp.seq;
+        assert!(st.gemini_mcp.reading);
+
+        let _ = st.update(Message::GeminiAccountEditFinished(Ok(vec![
+            a_off.clone(),
+            b.clone(),
+        ])));
+        assert!(!st.gemini_mcp.reading);
+        let _ = st.update(Message::GeminiMcpStatusLoaded(
+            pre_edit_seq,
+            status_with(vec![a_on.clone(), b.clone()], relay_off.clone()),
+        ));
+        let _ = st.update(Message::GeminiMcpStatusLoaded(
+            mid_edit_seq,
+            status_with(vec![a_on.clone(), b.clone()], relay_off.clone()),
+        ));
+        assert_eq!(st.gemini_mcp.accounts, Some(Ok(vec![a_off.clone(), b.clone()])));
+
+        // 3) Reads started before or during a relay action never overwrite the relay result.
+        let _ = st.update(Message::GeminiMcpRecheck);
+        let pre_relay_seq = st.gemini_mcp.seq;
+        let _ = st.update(Message::GeminiRelayInstall);
+        assert!(!st.gemini_mcp.reading);
+        let _ = st.update(Message::GeminiMcpRecheck);
+        let mid_relay_seq = st.gemini_mcp.seq;
+        assert!(st.gemini_mcp.reading);
+
+        let _ = st.update(Message::GeminiRelayActionFinished(Ok(relay_on.clone())));
+        assert!(!st.gemini_mcp.reading);
+        let _ = st.update(Message::GeminiMcpStatusLoaded(
+            pre_relay_seq,
+            status_with(vec![a_on.clone(), b.clone()], relay_off.clone()),
+        ));
+        let _ = st.update(Message::GeminiMcpStatusLoaded(
+            mid_relay_seq,
+            status_with(vec![a_on, b.clone()], relay_off),
+        ));
+        assert_eq!(st.gemini_mcp.relay, Some(relay_on));
+        assert_eq!(st.gemini_mcp.accounts, Some(Ok(vec![a_off, b])));
+
+        // 4) Running a relay action while a registration write is in flight keeps the write's `seq`.
+        let _ = st.update(Message::GeminiMcpRegister);
+        let reg_seq = st.gemini_mcp.seq;
+        let _ = st.update(Message::GeminiRelayUninstall);
+        let _ = st.update(Message::GeminiRelayActionFinished(Ok(sample_relay(true, false, false))));
+        let done = Registration::Registered { current: true, disabled: false };
+        let _ = st.update(Message::GeminiMcpActionFinished(reg_seq, Ok(Some(done.clone()))));
+        assert_eq!(st.gemini_mcp.action, None);
+        assert_eq!(st.gemini_mcp.registration, Some(Ok(Some(done))));
     }
 
     #[test]

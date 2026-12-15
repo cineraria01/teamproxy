@@ -170,6 +170,9 @@ pub struct EgoTransport {
     extra_env: Vec<(String, String)>,
     /// This machine's run lock ([`run_lock_path`]; tests use a temp path).
     run_lock: PathBuf,
+    /// Test-only deterministic mid-scan `Busy` injection for a specific profile id.
+    #[cfg(test)]
+    busy_on_profile: Option<String>,
 }
 
 /// The machine-wide EGO run lock: every TeamProxy process on this machine (each Antigravity
@@ -259,6 +262,8 @@ impl EgoTransport {
             max_output: MAX_OUTPUT,
             extra_env: Vec::new(),
             run_lock: run_lock_path(),
+            #[cfg(test)]
+            busy_on_profile: None,
         }
     }
 
@@ -303,6 +308,22 @@ impl EgoTransport {
     /// Fail with [`GeminiError::Busy`] instead of waiting longer than `wait` for another run.
     pub fn busy_wait(mut self, wait: Option<Duration>) -> Self {
         self.busy_wait = wait;
+        self
+    }
+
+    /// Cap `busy_wait` to at most `cap` without lengthening a shorter bound already configured.
+    pub fn busy_wait_at_most(mut self, cap: Duration) -> Self {
+        self.busy_wait = Some(match self.busy_wait {
+            Some(existing) => existing.min(cap),
+            None => cap,
+        });
+        self
+    }
+
+    /// Test-only hook: return [`GeminiError::Busy`] deterministically when targeting `profile_id`.
+    #[cfg(test)]
+    pub(crate) fn fail_busy_on_profile(mut self, profile_id: &str) -> Self {
+        self.busy_on_profile = Some(profile_id.to_string());
         self
     }
 
@@ -481,6 +502,10 @@ impl EgoTransport {
             None => limit,
         };
         let _machine_turn = self.machine_turn(machine_wait).await?;
+        #[cfg(test)]
+        if self.busy_on_profile.is_some() && input.profile_id == self.busy_on_profile.as_deref() {
+            return Err(GeminiError::Busy);
+        }
         // The switch is read after the wait for the turn, right before anything is sent.
         if let Some(gate) = &self.gate {
             gate.check()?;
@@ -681,6 +706,10 @@ pub(crate) mod fake {
     /// Where the fake prints: `stdout` (default), `stderr` (macOS ego-browser 2.2.1), or `noisy`
     /// (large noise on both streams, then the result on stderr).
     const STREAM_ENV: &str = "TEAMPROXY_EGO_FAKE_STREAM";
+    /// When set alongside [`DISABLE_ACCOUNTS_ENV`], probing this profile id disables `Profile A`
+    /// in the target registry file to reproduce a concurrent edit during `scan_accounts`.
+    const DISABLE_ON_PROFILE_ENV: &str = "TEAMPROXY_EGO_FAKE_DISABLE_ON_PROFILE";
+    const DISABLE_ACCOUNTS_ENV: &str = "TEAMPROXY_EGO_FAKE_DISABLE_ACCOUNTS";
     pub(crate) const NOISE: &str = "ego-browser debug SECRET-NOISE cookie=abc prompt-echo";
     pub(crate) const NOISE_BYTES: usize = 1024 * 1024;
 
@@ -746,6 +775,15 @@ pub(crate) mod fake {
         if op == "listProfiles" {
             return Some(if scenario == "multiEmptyProfiles" {
                 json!({"kind": "profiles", "profiles": []})
+            } else if scenario == "multiChatFirstProfiles" {
+                json!({
+                    "kind": "profiles",
+                    "profiles": [
+                        { "id": "Profile B", "name": "베타", "isDefault": false },
+                        { "id": "Profile A", "name": "알파", "isDefault": true },
+                        { "id": "Profile C", "name": "감마", "isDefault": false }
+                    ]
+                })
             } else {
                 json!({"kind": "profiles", "profiles": fake_profiles_json()})
             });
@@ -774,6 +812,7 @@ pub(crate) mod fake {
                     "multiPreSendAccountChanged" => {
                         ok(200, signed_in_html("changed.other@example.com", false), AGENT_PATH)
                     }
+                    "multiScanAgentFetchFailed" => json!({"kind": "fetchFailed"}),
                     _ => ok(200, signed_in_html("alpha.one@example.com", false), page_path),
                 },
                 "Profile B" => {
@@ -932,6 +971,20 @@ pub(crate) mod fake {
             let mut f = std::fs::OpenOptions::new().create(true).append(true).open(record).unwrap();
             writeln!(f, "{line}").unwrap();
         }
+        if let (Some(trigger), Some(acc_path), Some(inp)) = (
+            std::env::var_os(DISABLE_ON_PROFILE_ENV),
+            std::env::var_os(DISABLE_ACCOUNTS_ENV),
+            input.as_ref(),
+        ) {
+            if inp["op"].as_str() == Some("fetch")
+                && inp["probePage"].as_bool() == Some(true)
+                && inp["profileId"].as_str() == trigger.to_str()
+            {
+                let path = PathBuf::from(acc_path);
+                super::super::accounts::AccountsRegistry::set_enabled_at(&path, "Profile A", false)
+                    .unwrap();
+            }
+        }
         if scenario == "hang" {
             std::fs::write(std::env::var_os(PID_ENV).unwrap(), std::process::id().to_string()).unwrap();
             loop {
@@ -1001,6 +1054,32 @@ pub(crate) mod fake {
                 .iter()
                 .map(|r| r["input"]["op"].as_str().unwrap_or("").to_string())
                 .collect()
+        }
+
+        /// Take this fake's machine run lock through an independent file handle, simulating
+        /// another TeamProxy process holding the EGO browser turn.
+        pub(crate) fn hold_machine_turn(&self) -> std::fs::File {
+            let path = &self.transport.run_lock;
+            teamproxy_platform::create_private_dir_all(path.parent().unwrap()).unwrap();
+            teamproxy_platform::try_lock_private_file(path)
+                .unwrap()
+                .expect("the run lock is free")
+        }
+
+        /// When `trigger_profile` is probed during `scan_accounts`, concurrently disable
+        /// `Profile A` in `accounts_path` (zero-sleep deterministic race test).
+        pub(crate) fn disable_profile_a_when_probing(
+            &mut self,
+            trigger_profile: &str,
+            accounts_path: &std::path::Path,
+        ) {
+            self.transport
+                .extra_env
+                .push((DISABLE_ON_PROFILE_ENV.into(), trigger_profile.into()));
+            self.transport.extra_env.push((
+                DISABLE_ACCOUNTS_ENV.into(),
+                accounts_path.to_string_lossy().into_owned(),
+            ));
         }
     }
 }
@@ -1103,6 +1182,7 @@ mod tests {
             "require(",
             "response.headers",
             "response.url",
+            "ORIGIN + \"/app\"",
         ] {
             assert!(!s.contains(banned), "{banned}");
         }
@@ -1379,9 +1459,7 @@ mod tests {
     /// Takes `fake`'s machine run lock through a handle of its own: what another TeamProxy
     /// process (a second MCP server, the GUI) in the middle of its run looks like to this one.
     fn hold_machine_turn(fake: &Fake) -> std::fs::File {
-        let path = &fake.transport.run_lock;
-        teamproxy_platform::create_private_dir_all(path.parent().unwrap()).unwrap();
-        teamproxy_platform::try_lock_private_file(path).unwrap().expect("the run lock is free")
+        fake.hold_machine_turn()
     }
 
     /// Polls `call` once (no delay): `true` while it is still waiting.

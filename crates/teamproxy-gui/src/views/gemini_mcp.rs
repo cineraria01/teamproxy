@@ -289,7 +289,7 @@ pub(crate) fn card_model(ui: &GeminiMcpUi) -> CardModel {
         relay_install_enabled: relay_idle && relay_agy && !relay_active,
         relay_uninstall_enabled: relay_idle && relay_removable,
         check_enabled: !ego_busy,
-        scan_enabled: !ego_busy,
+        scan_enabled: !ego_busy && !ui.account_busy,
         recheck_enabled: idle && !ui.reading,
         register_label: if ours && !current { "다시 등록" } else { "등록" },
         register_enabled: idle
@@ -705,6 +705,11 @@ mod tests {
         let m = card_model(&ui);
         assert!(!m.check_enabled && !m.scan_enabled);
         assert!(m.scan.unwrap().0.starts_with("EGO 프로필 찾는 중"));
+
+        let mut ui = GeminiMcpUi::default();
+        assert!(ui.begin_account_edit());
+        let m = card_model(&ui);
+        assert!(!m.scan_enabled && m.check_enabled);
     }
 
     #[test]
@@ -769,9 +774,10 @@ mod tests {
             assert_eq!(row.status_label, health.label_ko());
         }
 
-        // Busy editing disables toggle and priority buttons.
+        // Busy editing disables toggle, priority, and scan buttons.
         assert!(ui.begin_account_edit());
         let busy = card_model(&ui);
+        assert!(!busy.scan_enabled);
         for r in &busy.accounts {
             assert!(!r.toggle_enabled && !r.move_up_enabled && !r.move_down_enabled);
         }

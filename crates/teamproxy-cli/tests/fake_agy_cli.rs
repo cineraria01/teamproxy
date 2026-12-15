@@ -11,12 +11,15 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use teamproxy_core::gemini_mcp::accounts;
 use teamproxy_core::gemini_mcp::registration::{self, SERVER_NAME};
-use teamproxy_core::gemini_mcp::relay::{self, PLUGIN_NAME, RELAY_AGENT_NAME, RELAY_HOOK_NAME};
-use teamproxy_testkit::wait_child;
+use teamproxy_core::gemini_mcp::relay::{
+    self, AgyPluginRunner, SystemAgyRunner, PLUGIN_NAME, RELAY_AGENT_NAME, RELAY_HOOK_NAME,
+};
+use teamproxy_testkit::{wait_child, wait_until_blocking, NEVER_HAPPENS};
 
 const STATE_ENV: &str = "TEAMPROXY_FAKE_AGY_STATE";
 const LOG_ENV: &str = "TEAMPROXY_FAKE_AGY_LOG";
 const REJECT_FLASH_LITE_ENV: &str = "TEAMPROXY_FAKE_AGY_REJECT_FLASH_LITE";
+const HANG_PID_ENV: &str = "TEAMPROXY_FAKE_AGY_HANG_PID";
 
 // ── Fake `agy` binary mode ───────────────────────────────────────────────
 
@@ -473,7 +476,50 @@ fn filter_args(args: &[String]) -> Vec<&str> {
     filters
 }
 
+fn hung_agy_times_out_and_kills_exact_child_pid() {
+    let dir = tempfile::tempdir().unwrap();
+    let pid_file = dir.path().join("hang.pid");
+    let exe = std::env::current_exe().unwrap();
+
+    // Retry with longer bounds if process start is unusually slow so we always verify the kill
+    // against a child that genuinely started and wrote its pid.
+    let mut verified_kill = false;
+    for bound in [NEVER_HAPPENS, NEVER_HAPPENS * 4, NEVER_HAPPENS * 16] {
+        let _ = std::fs::remove_file(&pid_file);
+        std::env::set_var(HANG_PID_ENV, &pid_file);
+        let runner = SystemAgyRunner::with_timeout(exe.clone(), bound);
+        let res = runner.run(&["plugin", "list", "--json"]);
+        std::env::remove_var(HANG_PID_ENV);
+
+        let err = res.expect_err("hung agy must fail with timeout").to_string();
+        assert!(err.contains("시간이 초과"), "unexpected error: {err}");
+        assert!(
+            !err.contains(&exe.display().to_string()),
+            "timeout error must not leak binary path: {err}"
+        );
+        if let Some(pid) = std::fs::read_to_string(&pid_file)
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+        {
+            wait_until_blocking("hung fake agy child killed", || {
+                !teamproxy_platform::is_process_alive(pid)
+            });
+            verified_kill = true;
+            break;
+        }
+    }
+    assert!(verified_kill, "hung fake agy never started within the longest bound");
+}
+
 fn main() {
+    if let Ok(pid_path) = std::env::var(HANG_PID_ENV) {
+        if !pid_path.trim().is_empty() {
+            let _ = std::fs::write(&pid_path, std::process::id().to_string());
+            loop {
+                std::thread::park();
+            }
+        }
+    }
     if let Ok(state_path) = std::env::var(STATE_ENV) {
         if !state_path.trim().is_empty() {
             std::process::exit(run_fake_agy(Path::new(&state_path)));
@@ -491,6 +537,10 @@ fn main() {
         (
             "cli_relay_install_falls_back_from_flash_lite_to_flash",
             cli_relay_install_falls_back_from_flash_lite_to_flash,
+        ),
+        (
+            "hung_agy_times_out_and_kills_exact_child_pid",
+            hung_agy_times_out_and_kills_exact_child_pid,
         ),
     ];
 
