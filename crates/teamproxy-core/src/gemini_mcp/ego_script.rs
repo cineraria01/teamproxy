@@ -15,10 +15,13 @@
 //!   browser redirect to `/app` sets `landedPath` to `/app`; a transient `/agent` fetch error fails
 //!   explicitly as `fetchFailed`);
 //! - runs one same-origin `page.fetch` (`cache: no-store`, `mode: same-origin`,
-//!   `credentials: same-origin`, `redirect: error`) or one fixed image upload (`op: "upload"`,
+//!   `credentials: same-origin`, `redirect: error`) — optionally followed by an in-page read-only
+//!   usage fetch (`afterUsage`: `UsagePageQuery` + `VxUbXb`, measuring `UsagePageQuery`'s
+//!   signature live from public `gstatic.com` islands JS bundles with `credentials: omit` when not
+//!   already present) — or standalone `op: "readUsage"`, or one fixed image upload (`op: "upload"`,
 //!   `POST https://push.clients6.google.com/upload/`, `mode: cors`, `credentials: include`,
-//!   `redirect: error`) and prints a single result line — the status, body and fixed landed page
-//!   path only (no headers, no URL, no cookie);
+//!   `redirect: error`), and prints a single result line — the status, body, fixed landed page
+//!   path and optional usage payload only (no headers, no URL, no cookie);
 //! - on an interactive call that finds Gemini signed out, hands the space to the user so they
 //!   sign in themselves in the visible EGO window.
 //!
@@ -35,6 +38,8 @@ pub const SPACE_NAME: &str = "TeamProxy Gemini";
 pub(crate) const EGO_SCRIPT: &str = r#"const MARK = "TEAMPROXY_GEMINI_EGO_RESULT ";
 const ORIGIN = "https://gemini.google.com";
 const UPLOAD_URL = "https://push.clients6.google.com/upload/";
+const ISLANDS_ASSET_PREFIX = "https://www.gstatic.com/bg3/boq-bard-web/islands/assets/";
+const EXECUTE_QUERY_SUFFIX = "/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery";
 const SPACE = "TeamProxy Gemini";
 const PAGES = ["/agent", "/app"];
 
@@ -87,6 +92,285 @@ const cleanProfileId = (v) =>
   typeof v === "string" && v.trim().length > 0 && v.length <= 128 && !/[\x00-\x1f\x7f]/.test(v)
     ? v.trim()
     : null;
+
+const isSafeJsAsset = (name) =>
+  typeof name === "string" &&
+  name.length <= 120 &&
+  /^[A-Za-z0-9._-]{1,120}\.js$/.test(name) &&
+  !name.includes("..");
+
+const isValidIslandsUrl = (u) => {
+  if (typeof u !== "string" || !u.startsWith(ISLANDS_ASSET_PREFIX)) return false;
+  const name = u.slice(ISLANDS_ASSET_PREFIX.length);
+  return name.startsWith("islands-") && name.length > "islands-.js".length && isSafeJsAsset(name);
+};
+
+const isValidRpcSuffix = (p, suffix) =>
+  typeof p === "string" &&
+  p.startsWith("/") &&
+  !p.startsWith("//") &&
+  !p.includes("..") &&
+  !p.includes("?") &&
+  !/#/.test(p) &&
+  !/[\x00-\x1f\x7f]/.test(p) &&
+  p.endsWith(suffix);
+
+const isValidVxPath = (p) => {
+  if (typeof p !== "string" || /#/.test(p) || /[\x00-\x1f\x7f]/.test(p)) return false;
+  const qIdx = p.indexOf("?");
+  if (qIdx <= 0) return false;
+  const base = p.slice(0, qIdx);
+  const query = p.slice(qIdx + 1);
+  return (
+    isValidRpcSuffix(base, "/data/batchexecute") &&
+    query.length > 0 &&
+    !query.includes("?") &&
+    /(?:^|&)rpcids=VxUbXb(?:&|$)/.test(query)
+  );
+};
+
+const isValidSig = (s) => typeof s === "string" && /^[A-Za-z0-9+/=_-]{24,80}$/.test(s);
+
+function extractUsageSig(text) {
+  if (typeof text !== "string" || text.length === 0) return null;
+  const unesc = (s) =>
+    s
+      .replace(/\\u003d/gi, "=")
+      .replace(/\\u002f/gi, "/")
+      .replace(/\\u002b/gi, "+")
+      .replace(/\\\//g, "/");
+  const preloadPatterns = [
+    /"id"\s*:\s*"usage:0"[^}{]{0,400}"querySignature"\s*:\s*"([A-Za-z0-9+/=_\\-]{24,140})"/,
+    /"querySignature"\s*:\s*"([A-Za-z0-9+/=_\\-]{24,140})"[^}{]{0,400}"id"\s*:\s*"usage:0"/,
+  ];
+  for (const re of preloadPatterns) {
+    const m = text.match(re);
+    if (m) {
+      const sig = unesc(m[1]);
+      if (isValidSig(sig)) return sig;
+    }
+  }
+  const paramsRe = /["'`]?params["'`]?\s*:\s*\{/g;
+  let pm;
+  while ((pm = paramsRe.exec(text)) !== null) {
+    const start = pm.index + pm[0].length - 1;
+    let depth = 0;
+    let inStr = "";
+    let esc = false;
+    let end = -1;
+    const limit = Math.min(text.length, start + 2048);
+    for (let i = start; i < limit; i++) {
+      const ch = text[i];
+      if (inStr) {
+        if (esc) {
+          esc = false;
+        } else if (ch === "\\") {
+          esc = true;
+        } else if (ch === inStr) {
+          inStr = "";
+        }
+        continue;
+      }
+      if (ch === "\"" || ch === "'" || ch === "`") {
+        inStr = ch;
+        continue;
+      }
+      if (ch === "{") depth++;
+      else if (ch === "}") {
+        depth--;
+        if (depth === 0) {
+          end = i + 1;
+          break;
+        }
+      }
+    }
+    if (end < 0) continue;
+    const block = text.slice(start, end);
+    if (!/(?:^|[{,\s])["'`]?name["'`]?\s*:\s*["'`]UsagePageQuery["'`]/.test(block)) continue;
+    const idMatch = block.match(/(?:^|[{,\s])["'`]?id["'`]?\s*:\s*["'`]([A-Za-z0-9+/=_\\-]{24,140})["'`]/);
+    if (idMatch) {
+      const sig = unesc(idMatch[1]);
+      if (isValidSig(sig)) return sig;
+    }
+  }
+  return null;
+}
+
+async function fetchPublicAsset(page, fileName, timeoutMs) {
+  if (!isSafeJsAsset(fileName)) return null;
+  try {
+    const r = await page.fetch(ISLANDS_ASSET_PREFIX + fileName, {
+      method: "GET",
+      mode: "cors",
+      credentials: "omit",
+      cache: "no-store",
+      redirect: "error",
+      timeout: timeoutMs,
+    });
+    const status = Number(r && r.status) || 0;
+    const body = r && typeof r.body === "string" ? r.body : "";
+    return status === 200 && body.length > 0 ? body : null;
+  } catch (e) {
+    if (failure(e).kind === "timeout") throw e;
+    return null;
+  }
+}
+
+async function resolveUsageSignature(page, spec, timeoutMs) {
+  if (isValidSig(spec.querySignature)) {
+    return { sig: spec.querySignature };
+  }
+  if (!isValidIslandsUrl(spec.islandsUrl)) {
+    return { err: "islands_url_missing" };
+  }
+  const islandsFile = spec.islandsUrl.slice(ISLANDS_ASSET_PREFIX.length);
+  const islandsBody = await fetchPublicAsset(page, islandsFile, timeoutMs);
+  if (!islandsBody) {
+    return { err: "bundle_fetch_failed" };
+  }
+  const usageMatch = islandsBody.match(/(?:^|[^A-Za-z0-9._-])(usage-[A-Za-z0-9_-]+\.js)/);
+  if (!usageMatch || !isSafeJsAsset(usageMatch[1])) {
+    return { err: "signature_missing" };
+  }
+  const usageBody = await fetchPublicAsset(page, usageMatch[1], timeoutMs);
+  if (!usageBody) {
+    return { err: "bundle_fetch_failed" };
+  }
+  const direct = extractUsageSig(usageBody);
+  if (direct) {
+    return { sig: direct };
+  }
+  const seen = new Set();
+  const candidates = [];
+  for (const m of usageBody.matchAll(/(?:^|[^A-Za-z0-9._-])(UsagePageSurface-[A-Za-z0-9_-]+\.js)/g)) {
+    const f = m[1];
+    if (isSafeJsAsset(f) && !seen.has(f)) {
+      seen.add(f);
+      candidates.push(f);
+    }
+  }
+  let sharedCount = 0;
+  for (const m of usageBody.matchAll(/(?:^|[^A-Za-z0-9._-])(shared-[A-Za-z0-9_-]+\.js)/g)) {
+    const f = m[1];
+    if (isSafeJsAsset(f) && !seen.has(f)) {
+      seen.add(f);
+      candidates.push(f);
+      sharedCount++;
+      if (sharedCount >= 5) break;
+    }
+  }
+  for (const file of candidates) {
+    const body = await fetchPublicAsset(page, file, timeoutMs);
+    if (!body) continue;
+    const sig = extractUsageSig(body);
+    if (sig) return { sig };
+  }
+  return { err: "signature_missing" };
+}
+
+async function fetchUsageInPage(page, spec) {
+  const out = {
+    queryStatus: null,
+    queryBody: null,
+    queryError: null,
+    vxStatus: null,
+    vxBody: null,
+    vxError: null,
+  };
+  if (
+    !spec ||
+    typeof spec !== "object" ||
+    !isValidRpcSuffix(spec.executeQueryPath, EXECUTE_QUERY_SUFFIX) ||
+    !isValidRpcSuffix(spec.xsrfPath, "/graphql/xsrfToken") ||
+    !isValidVxPath(spec.vxPath) ||
+    typeof spec.vxBody !== "string" ||
+    spec.vxBody.length === 0
+  ) {
+    out.queryError = "rejected";
+    out.vxError = "rejected";
+    return out;
+  }
+  const t = Math.max(1000, Number(spec.timeoutMs) || 20000);
+  try {
+    const resolved = await resolveUsageSignature(page, spec, t);
+    if (resolved.err) {
+      out.queryError = resolved.err;
+    } else {
+      let xsrf =
+        typeof spec.xsrfToken === "string" &&
+        spec.xsrfToken.trim().length > 0 &&
+        spec.xsrfToken.trim().length <= 512 &&
+        !/[\x00-\x1f\x7f]/.test(spec.xsrfToken)
+          ? spec.xsrfToken.trim()
+          : "";
+      if (!xsrf) {
+        const xr = await page.fetch(spec.xsrfPath, {
+          method: "GET",
+          headers: { accept: "text/plain" },
+          cache: "no-store",
+          mode: "same-origin",
+          credentials: "same-origin",
+          redirect: "error",
+          timeout: t,
+        });
+        const xStatus = Number(xr && xr.status) || 0;
+        const xBody = xr && typeof xr.body === "string" ? xr.body.trim() : "";
+        if (xStatus !== 200 || !xBody || xBody.length > 512 || xBody.startsWith("<") || /[\x00-\x1f\x7f]/.test(xBody)) {
+          out.queryError = "xsrf_failed";
+        } else {
+          xsrf = xBody;
+        }
+      }
+      if (!out.queryError) {
+        const qr = await page.fetch(spec.executeQueryPath, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            accept: "application/json",
+            "x-framework-xsrf-token": xsrf,
+          },
+          body: JSON.stringify({
+            querySignature: resolved.sig,
+            variables: {
+              includeUsageLimits: true,
+              g1Request: { entrypoints: [] },
+              workspaceRequest: { recommendationsForSurfaceRequests: [] },
+            },
+          }),
+          cache: "no-store",
+          mode: "same-origin",
+          credentials: "same-origin",
+          redirect: "error",
+          timeout: t,
+        });
+        out.queryStatus = Number(qr && qr.status) || 0;
+        out.queryBody = qr && typeof qr.body === "string" ? qr.body : "";
+      }
+    }
+  } catch (e) {
+    out.queryError = failure(e).kind === "timeout" ? "timeout" : "query_fetch_failed";
+  }
+  try {
+    const vr = await page.fetch(spec.vxPath, {
+      method: "POST",
+      headers: {
+        "x-same-domain": "1",
+        "content-type": "application/x-www-form-urlencoded;charset=UTF-8",
+      },
+      body: spec.vxBody,
+      cache: "no-store",
+      mode: "same-origin",
+      credentials: "same-origin",
+      redirect: "error",
+      timeout: t,
+    });
+    out.vxStatus = Number(vr && vr.status) || 0;
+    out.vxBody = vr && typeof vr.body === "string" ? vr.body : "";
+  } catch (e) {
+    out.vxError = failure(e).kind === "timeout" ? "timeout" : "vx_fetch_failed";
+  }
+  return out;
+}
 
 async function listSpaces() {
   const spaces = typeof listTaskSpaces === "function" ? await listTaskSpaces() : [];
@@ -190,7 +474,11 @@ async function run(input) {
     input.path === UPLOAD_URL &&
     input.method === "POST" &&
     typeof input.body === "string";
-  if (!PAGES.includes(input.pagePath) || (input.op !== "handOff" && !fetchOk && !uploadOk)) {
+  const readUsageOk =
+    input.op === "readUsage" &&
+    input.afterUsage &&
+    typeof input.afterUsage === "object";
+  if (!PAGES.includes(input.pagePath) || (input.op !== "handOff" && !fetchOk && !uploadOk && !readUsageOk)) {
     return { kind: "rejected" };
   }
 
@@ -200,6 +488,20 @@ async function run(input) {
   if (input.op === "handOff") {
     await task.handOff();
     return { kind: "released" };
+  }
+
+  if (input.op === "readUsage") {
+    const page = await managedPage(task, input.pagePath, input.navTimeoutMs, false);
+    const landed = await page.url();
+    if (!sameOrigin(landed)) {
+      if (interactive) await task.handOff();
+      return { kind: "needsLogin" };
+    }
+    if (input.pagePath === "/agent" && isAppPath(pathOf(landed))) {
+      return { kind: "agentUnavailable" };
+    }
+    const usage = await fetchUsageInPage(page, input.afterUsage);
+    return { kind: "usage", usage };
   }
 
   if (input.op === "upload") {
@@ -294,12 +596,20 @@ async function run(input) {
     if (interactive) await task.handOff();
     return { kind: "fetchFailed" };
   }
-  return {
+  const out = {
     kind: "ok",
     status: Number(response && response.status) || 0,
     body: response && typeof response.body === "string" ? response.body : "",
     landedPath: input.pagePath,
   };
+  if (input.afterUsage && typeof input.afterUsage === "object") {
+    try {
+      out.usage = await fetchUsageInPage(page, input.afterUsage);
+    } catch {
+      out.usage = { queryError: "query_fetch_failed" };
+    }
+  }
+  return out;
 }
 
 let result;

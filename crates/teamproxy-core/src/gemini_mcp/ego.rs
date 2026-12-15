@@ -37,6 +37,10 @@ const NAV_TIMEOUT: Duration = Duration::from_secs(30);
 pub const TURN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// Bound on an image upload request that names none.
 pub const UPLOAD_TIMEOUT: Duration = Duration::from_secs(120);
+/// Bound on a read-only usage query (`UsagePageQuery` + `VxUbXb`).
+pub const USAGE_TIMEOUT: Duration = Duration::from_secs(20);
+/// Allowed static asset prefix for Gemini islands JS bundles (`credentials: "omit"`).
+pub const ISLANDS_ASSET_PREFIX: &str = "https://www.gstatic.com/bg3/boq-bard-web/islands/assets/";
 /// Room for starting `ego-browser` and attaching to the browser, on top of the page bounds.
 const START_SLACK: Duration = Duration::from_secs(20);
 /// Largest output accepted on each of stdout and stderr (the result line carries a page or an
@@ -146,11 +150,70 @@ impl std::fmt::Debug for WebRequest {
     }
 }
 
-/// Status, whole body, and landed page path of one `page.fetch`.
+/// Read-only Gemini web usage query specification (UsagePageQuery + VxUbXb) executed inside
+/// the managed Gemini page. Never holds hardcoded query signatures.
+#[derive(Clone)]
+pub struct UsageFetchSpec {
+    /// Measured `UsagePageQuery` signature if already found in page HTML (`None` = measure
+    /// live from `islands_url` static JS bundle chain inside EGO).
+    pub query_signature: Option<String>,
+    /// Validated `https://www.gstatic.com/bg3/boq-bard-web/islands/assets/islands-*.js` URL
+    /// measured from the visited page HTML, used with `credentials: "omit"` to measure
+    /// `UsagePageQuery` signature when `query_signature` is `None`.
+    pub islands_url: Option<String>,
+    /// `<rpc_prefix>/graphql/xsrfToken` (used only when `xsrf_token` is `None`).
+    pub xsrf_path: String,
+    /// Already-fetched XSRF token (e.g. reused from the turn inside the same EGO run).
+    /// Secret; never printed in Debug.
+    pub xsrf_token: Option<String>,
+    /// `<rpc_prefix>/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery`.
+    pub execute_query_path: String,
+    /// `<rpc_prefix>/data/batchexecute?rpcids=VxUbXb&...`.
+    pub vx_path: String,
+    /// Form-urlencoded `f.req=...&at=...` body for `VxUbXb`. Secret (`at`); never printed in Debug.
+    pub vx_body: String,
+    pub timeout: Option<Duration>,
+}
+
+impl std::fmt::Debug for UsageFetchSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // `xsrf_token` and `vx_body` (`at`) are secrets and never printed.
+        f.debug_struct("UsageFetchSpec")
+            .field("has_query_signature", &self.query_signature.is_some())
+            .field("islands_url", &self.islands_url)
+            .field("xsrf_path", &self.xsrf_path)
+            .field("has_xsrf_token", &self.xsrf_token.is_some())
+            .field("execute_query_path", &self.execute_query_path)
+            .field("vx_path", &self.vx_path.split('?').next().unwrap_or(""))
+            .field("timeout", &self.timeout)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Raw responses from the in-page read-only usage fetch (`UsagePageQuery` + `VxUbXb`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawUsageResult {
+    #[serde(default)]
+    pub query_status: Option<u16>,
+    #[serde(default)]
+    pub query_body: Option<String>,
+    #[serde(default)]
+    pub query_error: Option<String>,
+    #[serde(default)]
+    pub vx_status: Option<u16>,
+    #[serde(default)]
+    pub vx_body: Option<String>,
+    #[serde(default)]
+    pub vx_error: Option<String>,
+}
+
+/// Status, whole body, landed page path, and optional post-turn usage payload of one `page.fetch`.
 pub struct WebResponse {
     pub status: u16,
     pub body: String,
     pub landed_path: Option<String>,
+    pub usage: Option<RawUsageResult>,
 }
 
 /// The caller's ON/OFF check, asked right before every browser run (after this process's
@@ -222,6 +285,38 @@ fn run_lock_path() -> PathBuf {
     config_dir.join("teamproxy").join("locks").join("gemini-ego.lock")
 }
 
+/// Read-only usage query spec as the fixed script reads it (inside base64 JSON).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EgoUsageSpec<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    query_signature: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    islands_url: Option<&'a str>,
+    xsrf_path: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    xsrf_token: Option<&'a str>,
+    execute_query_path: &'a str,
+    vx_path: &'a str,
+    vx_body: &'a str,
+    timeout_ms: u64,
+}
+
+impl<'a> EgoUsageSpec<'a> {
+    fn from_spec(spec: &'a UsageFetchSpec) -> Self {
+        Self {
+            query_signature: spec.query_signature.as_deref(),
+            islands_url: spec.islands_url.as_deref(),
+            xsrf_path: spec.xsrf_path.as_str(),
+            xsrf_token: spec.xsrf_token.as_deref(),
+            execute_query_path: spec.execute_query_path.as_str(),
+            vx_path: spec.vx_path.as_str(),
+            vx_body: spec.vx_body.as_str(),
+            timeout_ms: millis(spec.timeout.unwrap_or(USAGE_TIMEOUT)),
+        }
+    }
+}
+
 /// The request as the script reads it (base64 JSON).
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -238,6 +333,8 @@ struct EgoInput<'a> {
     body: Option<&'a str>,
     timeout_ms: u64,
     nav_timeout_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    after_usage: Option<EgoUsageSpec<'a>>,
 }
 
 /// The script's one result line.
@@ -249,6 +346,11 @@ enum EgoResult {
         body: String,
         #[serde(default, rename = "landedPath")]
         landed_path: Option<String>,
+        #[serde(default)]
+        usage: Option<RawUsageResult>,
+    },
+    Usage {
+        usage: RawUsageResult,
     },
     Profiles {
         #[serde(default)]
@@ -395,6 +497,7 @@ impl EgoTransport {
             body: None,
             timeout_ms: 0,
             nav_timeout_ms: millis(self.nav_timeout),
+            after_usage: None,
         };
         match self.run(&input, self.nav_timeout + self.start_slack).await? {
             EgoResult::Profiles { profiles } => Ok(profiles),
@@ -417,6 +520,7 @@ impl EgoTransport {
             body: None,
             timeout_ms: 0,
             nav_timeout_ms: millis(self.nav_timeout),
+            after_usage: None,
         };
         match self.run(&input, self.nav_timeout + self.start_slack).await? {
             EgoResult::Closed => Ok(()),
@@ -442,6 +546,7 @@ impl EgoTransport {
             body: None,
             timeout_ms: 0,
             nav_timeout_ms: millis(self.nav_timeout),
+            after_usage: None,
         };
         match self.run(&input, self.nav_timeout + self.start_slack).await? {
             EgoResult::Released => Ok(()),
@@ -450,11 +555,33 @@ impl EgoTransport {
     }
 
     pub async fn send(&self, req: &WebRequest) -> Result<WebResponse, GeminiError> {
+        self.send_inner(req, None).await
+    }
+
+    /// Sends one fixed request and immediately reads read-only usage (`UsagePageQuery` + `VxUbXb`)
+    /// inside the same managed page and single `ego-browser nodejs` run (zero extra browser runs).
+    pub async fn send_with_after_usage(
+        &self,
+        req: &WebRequest,
+        after_usage: &UsageFetchSpec,
+    ) -> Result<WebResponse, GeminiError> {
+        self.send_inner(req, Some(after_usage)).await
+    }
+
+    async fn send_inner(
+        &self,
+        req: &WebRequest,
+        after_usage: Option<&UsageFetchSpec>,
+    ) -> Result<WebResponse, GeminiError> {
         check_request(req)?;
+        if let Some(spec) = after_usage {
+            check_usage_spec(spec)?;
+        }
         if self.page_path != AGENT_PATH && self.page_path != CHAT_PATH {
             return Err(GeminiError::InvalidRequest(NOT_ALLOWED.into()));
         }
         let timeout = req.timeout.unwrap_or(TURN_TIMEOUT);
+        let usage_budget = after_usage.map_or(Duration::ZERO, |s| s.timeout.unwrap_or(USAGE_TIMEOUT));
         let headers = req.headers.iter().map(|(n, v)| (*n, v.as_str())).collect();
         let input = EgoInput {
             op: "fetch",
@@ -469,8 +596,12 @@ impl EgoTransport {
             body: req.body.as_deref(),
             timeout_ms: millis(timeout),
             nav_timeout_ms: millis(self.nav_timeout),
+            after_usage: after_usage.map(EgoUsageSpec::from_spec),
         };
-        match self.run(&input, self.nav_timeout + timeout + self.start_slack).await? {
+        match self
+            .run(&input, self.nav_timeout + timeout + usage_budget + self.start_slack)
+            .await?
+        {
             // The user pressed the button and the page shows Gemini signed out: the user signs
             // in themselves in the EGO window.
             EgoResult::Ok { status, body, .. }
@@ -485,11 +616,44 @@ impl EgoTransport {
                 status,
                 body,
                 landed_path,
+                usage,
             } => Ok(WebResponse {
                 status,
                 body,
                 landed_path,
+                usage: if after_usage.is_some() { usage } else { None },
             }),
+            other => Err(self.judge(other)),
+        }
+    }
+
+    /// Reads read-only Gemini web usage (`UsagePageQuery` + `VxUbXb`) in one `ego-browser nodejs` run.
+    pub async fn read_usage(&self, spec: &UsageFetchSpec) -> Result<RawUsageResult, GeminiError> {
+        check_usage_spec(spec)?;
+        if self.page_path != AGENT_PATH && self.page_path != CHAT_PATH {
+            return Err(GeminiError::InvalidRequest(NOT_ALLOWED.into()));
+        }
+        let usage_timeout = spec.timeout.unwrap_or(USAGE_TIMEOUT);
+        let input = EgoInput {
+            op: "readUsage",
+            interactive: self.interactive,
+            space_name: &self.space_name,
+            profile_id: self.profile_id.as_deref(),
+            page_path: &self.page_path,
+            probe_page: false,
+            method: "",
+            path: "",
+            headers: BTreeMap::new(),
+            body: None,
+            timeout_ms: millis(usage_timeout),
+            nav_timeout_ms: millis(self.nav_timeout),
+            after_usage: Some(EgoUsageSpec::from_spec(spec)),
+        };
+        match self
+            .run(&input, self.nav_timeout + usage_timeout + self.start_slack)
+            .await?
+        {
+            EgoResult::Usage { usage } => Ok(usage),
             other => Err(self.judge(other)),
         }
     }
@@ -526,6 +690,7 @@ impl EgoTransport {
             body: Some(req.body.as_str()),
             timeout_ms: millis(timeout),
             nav_timeout_ms: millis(self.nav_timeout),
+            after_usage: None,
         };
         match self
             .run(&input, self.nav_timeout + timeout + self.start_slack)
@@ -535,10 +700,12 @@ impl EgoTransport {
                 status,
                 body,
                 landed_path,
+                ..
             } => Ok(WebResponse {
                 status,
                 body,
                 landed_path,
+                usage: None,
             }),
             other => Err(self.judge(other)),
         }
@@ -561,6 +728,7 @@ impl EgoTransport {
                 GeminiError::NeedsUser(format!("EGO 브라우저 작업이 실패했습니다({code})."))
             }
             EgoResult::Ok { .. }
+            | EgoResult::Usage { .. }
             | EgoResult::Profiles { .. }
             | EgoResult::Released
             | EgoResult::Closed => GeminiError::NeedsUser(NO_RESULT.to_string()),
@@ -742,6 +910,7 @@ fn check_request(req: &WebRequest) -> Result<(), GeminiError> {
         ("/data/batchexecute", WebMethod::Post, true),
         ("/graphql/xsrfToken", WebMethod::Get, false),
         ("/graphql/schemas/GEMINI_WEB_GRAPHQL/executeSubscription", WebMethod::Post, false),
+        ("/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery", WebMethod::Post, false),
     ];
     let allowed = if path == AGENT_PATH || path == CHAT_PATH {
         req.method == WebMethod::Get && query.is_none()
@@ -765,6 +934,71 @@ fn check_request(req: &WebRequest) -> Result<(), GeminiError> {
     names.sort_unstable();
     names.dedup();
     if !headers_ok || names.len() != req.headers.len() {
+        return Err(reject());
+    }
+    Ok(())
+}
+
+/// Only bounded, read-only usage queries on validated Gemini RPC paths and public islands
+/// static JS assets pass.
+pub(crate) fn check_usage_spec(spec: &UsageFetchSpec) -> Result<(), GeminiError> {
+    let reject = || GeminiError::InvalidRequest(NOT_ALLOWED.into());
+    if !spec
+        .xsrf_path
+        .strip_suffix("/graphql/xsrfToken")
+        .is_some_and(valid_rpc_prefix)
+    {
+        return Err(reject());
+    }
+    if !spec
+        .execute_query_path
+        .strip_suffix("/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery")
+        .is_some_and(valid_rpc_prefix)
+    {
+        return Err(reject());
+    }
+    let Some((vx_base, vx_query)) = spec.vx_path.split_once('?') else {
+        return Err(reject());
+    };
+    if !vx_base
+        .strip_suffix("/data/batchexecute")
+        .is_some_and(valid_rpc_prefix)
+        || !valid_query(vx_query)
+        || !vx_query.split('&').any(|pair| pair == "rpcids=VxUbXb")
+    {
+        return Err(reject());
+    }
+    if let Some(url) = &spec.islands_url {
+        let Some(file) = url.strip_prefix(ISLANDS_ASSET_PREFIX) else {
+            return Err(reject());
+        };
+        let file_ok = file.len() <= 120
+            && file.len() > "islands-.js".len()
+            && file.starts_with("islands-")
+            && file.ends_with(".js")
+            && !file.contains("..")
+            && file
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+        if !file_ok {
+            return Err(reject());
+        }
+    }
+    if let Some(sig) = &spec.query_signature {
+        let sig_ok = (24..=80).contains(&sig.len())
+            && sig
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'_' | b'-'));
+        if !sig_ok {
+            return Err(reject());
+        }
+    }
+    if let Some(tok) = &spec.xsrf_token {
+        if tok.trim().is_empty() || tok.len() > 512 || tok.chars().any(char::is_control) {
+            return Err(reject());
+        }
+    }
+    if spec.vx_body.trim().is_empty() {
         return Err(reject());
     }
     Ok(())
@@ -825,8 +1059,127 @@ pub(crate) mod fake {
     pub(crate) const NOISE: &str = "ego-browser debug SECRET-NOISE cookie=abc prompt-echo";
     pub(crate) const NOISE_BYTES: usize = 1024 * 1024;
 
-    pub(crate) const SIGNED_IN: &str = r#"<html lang="ko"><script>window.WIZ_global_data = {"cfb2h":"boq_test_1","FdrFJe":"-123","SNlM0e":"AT:tok","qKIAYe":"feeds/fake-push-id","Ylro7b":"fake-pctx"};</script>"#;
+    pub(crate) const SIGNED_IN: &str = r#"<html lang="ko"><script src="https://www.gstatic.com/bg3/boq-bard-web/islands/assets/islands-FakeHash1.js"></script><script>window.WIZ_global_data = {"cfb2h":"boq_test_1","FdrFJe":"-123","SNlM0e":"AT:tok","qKIAYe":"feeds/fake-push-id","Ylro7b":"fake-pctx"};</script>"#;
     const AGENT_OFF: &str = r#"<script>window.WIZ_global_data = {"cfb2h":"b","SNlM0e":"a","TSDtV":"{\"flags\":{\"45829880\":false}}"};</script>"#;
+
+    fn future_rfc3339(offset_secs: i64) -> String {
+        let ms = crate::config::now_ms().saturating_add(offset_secs.saturating_mul(1_000));
+        chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms)
+            .expect("valid future timestamp")
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    }
+
+    fn future_unix_secs(offset_secs: i64) -> i64 {
+        (crate::config::now_ms() / 1_000).saturating_add(offset_secs)
+    }
+
+    pub(crate) fn usage_query_body(
+        five_ratio: f64,
+        five_credits: &str,
+        weekly_ratio: f64,
+        daily_remaining: &str,
+    ) -> String {
+        let five_reset = future_rfc3339(3 * 3600);
+        let weekly_reset = future_rfc3339(5 * 86_400);
+        json!({
+            "data": {
+                "viewer": {
+                    "if_can_see_usage_limits": {
+                        "rpcs": {
+                            "getUsageInfo": {
+                                "subscriptionTier": "GOOGLE_AI_ULTRA",
+                                "pools": [
+                                    {
+                                        "poolType": "GXU_FIVE_HOURLY",
+                                        "percentageUsed": five_ratio,
+                                        "remainingCredits": five_credits,
+                                        "gxu": { "windowRefreshesAt": five_reset }
+                                    },
+                                    {
+                                        "poolType": "GXU_WEEKLY",
+                                        "percentageUsed": weekly_ratio,
+                                        "remainingCredits": "180000",
+                                        "gxu": { "windowRefreshesAt": weekly_reset }
+                                    },
+                                    {
+                                        "poolType": "BOUNDED_CAP_DAILY",
+                                        "remainingCredits": daily_remaining
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }
+            }
+        })
+        .to_string()
+    }
+
+    fn vxubxb_body_inner(inner: Value) -> String {
+        let inner_str = inner.to_string();
+        let line = json!([["wrb.fr", "VxUbXb", inner_str, null, null, null, "generic"]]).to_string();
+        format!(")]}}'\n\n{}\n{line}\n", line.len())
+    }
+
+    pub(crate) fn vxubxb_normal_body() -> String {
+        vxubxb_body_inner(json!([null, null, null, 0, null, null, 0, false, false]))
+    }
+
+    fn vxubxb_exhausted_body() -> String {
+        let refill_secs = future_unix_secs(3 * 3600);
+        vxubxb_body_inner(json!([null, null, null, 3, [refill_secs, 0], null, 0, false, false]))
+    }
+
+    fn vxubxb_locked_agent_ultra_body() -> String {
+        let refill_secs = future_unix_secs(3 * 3600);
+        vxubxb_body_inner(json!([
+            [[8, [], null, [2], [refill_secs, 0]]],
+            null,
+            null,
+            0,
+            null,
+            null,
+            0,
+            false,
+            false
+        ]))
+    }
+
+    fn usage_normal_json() -> Value {
+        json!({
+            "queryStatus": 200,
+            "queryBody": usage_query_body(0.02, "47000", 0.10, "10"),
+            "vxStatus": 200,
+            "vxBody": vxubxb_normal_body(),
+        })
+    }
+
+    fn usage_after_turn_json() -> Value {
+        json!({
+            "queryStatus": 200,
+            "queryBody": usage_query_body(0.05, "45600", 0.12, "9"),
+            "vxStatus": 200,
+            "vxBody": vxubxb_normal_body(),
+        })
+    }
+
+    fn usage_exhausted_json() -> Value {
+        json!({
+            "queryStatus": 200,
+            "queryBody": usage_query_body(1.0, "0", 0.25, "5"),
+            "vxStatus": 200,
+            "vxBody": vxubxb_exhausted_body(),
+        })
+    }
+
+    fn usage_locked_agent_json() -> Value {
+        json!({
+            "queryStatus": 200,
+            "queryBody": usage_query_body(0.20, "38000", 0.15, "8"),
+            "vxStatus": 200,
+            "vxBody": vxubxb_locked_agent_ultra_body(),
+        })
+    }
 
     fn models_body_for(specs: &[(&str, &str, &str, Option<i64>)]) -> String {
         let mut data = vec![Value::Null; 15];
@@ -857,11 +1210,11 @@ pub(crate) mod fake {
     fn signed_in_html(email: &str, agent_disabled: bool) -> String {
         if agent_disabled {
             format!(
-                r#"<html lang="ko"><script>window.WIZ_global_data = {{"cfb2h":"boq_test_1","FdrFJe":"-123","SNlM0e":"AT:tok","oPEP7c":"{email}","qKIAYe":"feeds/fake-push-id","Ylro7b":"fake-pctx","TSDtV":"{{\"flags\":{{\"45829880\":false}}}}"}};</script>"#
+                r#"<html lang="ko"><script src="https://www.gstatic.com/bg3/boq-bard-web/islands/assets/islands-FakeHash1.js"></script><script>window.WIZ_global_data = {{"cfb2h":"boq_test_1","FdrFJe":"-123","SNlM0e":"AT:tok","oPEP7c":"{email}","qKIAYe":"feeds/fake-push-id","Ylro7b":"fake-pctx","TSDtV":"{{\"flags\":{{\"45829880\":false}}}}"}};</script>"#
             )
         } else {
             format!(
-                r#"<html lang="ko"><script>window.WIZ_global_data = {{"cfb2h":"boq_test_1","FdrFJe":"-123","SNlM0e":"AT:tok","oPEP7c":"{email}","qKIAYe":"feeds/fake-push-id","Ylro7b":"fake-pctx"}};</script>"#
+                r#"<html lang="ko"><script src="https://www.gstatic.com/bg3/boq-bard-web/islands/assets/islands-FakeHash1.js"></script><script>window.WIZ_global_data = {{"cfb2h":"boq_test_1","FdrFJe":"-123","SNlM0e":"AT:tok","oPEP7c":"{email}","qKIAYe":"feeds/fake-push-id","Ylro7b":"fake-pctx"}};</script>"#
             )
         }
     }
@@ -919,6 +1272,28 @@ pub(crate) mod fake {
                 ("multiUploadFail500A", "Profile A") => ok(500, String::new(), page_path),
                 _ => ok(200, "/contrib_service/ttl_1d/fake_blob_001".to_string(), page_path),
             });
+        }
+        if op == "readUsage" {
+            if scenario == "multiProfileMismatch" && pid == "Profile A" {
+                return Some(json!({"kind": "profileMismatch"}));
+            }
+            let usage = match (scenario, pid) {
+                ("multiUsageSigMissing", _) => json!({
+                    "queryError": "signature_missing",
+                    "vxStatus": 200,
+                    "vxBody": vxubxb_normal_body(),
+                }),
+                ("multiUsageBadFormat", _) => json!({
+                    "queryStatus": 200,
+                    "queryBody": "{\"data\":{}}",
+                    "vxStatus": 200,
+                    "vxBody": vxubxb_normal_body(),
+                }),
+                ("multiUsageExhaustedA", "Profile A") => usage_exhausted_json(),
+                ("multiUsageLockedAgentA", "Profile A") => usage_locked_agent_json(),
+                _ => usage_normal_json(),
+            };
+            return Some(json!({"kind": "usage", "usage": usage}));
         }
         if op != "fetch" {
             return None;
@@ -997,6 +1372,11 @@ pub(crate) mod fake {
             return Some(ok(200, "xsrf-tok".to_string(), page_path));
         }
         if path.ends_with("/executeSubscription") {
+            let has_after_usage = input.get("afterUsage").is_some_and(Value::is_object);
+            let ok_turn = |status: u16, body: String, usage: Option<Value>| match usage {
+                Some(u) => json!({"kind": "ok", "status": status, "body": body, "landedPath": page_path, "usage": u}),
+                None => ok(status, body, page_path),
+            };
             if pid == "Profile A" {
                 match scenario {
                     "multiPostSendFail429" => return Some(ok(429, String::new(), page_path)),
@@ -1010,6 +1390,27 @@ pub(crate) mod fake {
                                 turn_frame("REQUIRES_CLIENT_ACTION", "승인해 주세요")
                             ),
                             page_path,
+                        ));
+                    }
+                    "multiPostSendQuota1037" => {
+                        return Some(ok_turn(
+                            200,
+                            format!("[{}]", json!({"errors":[{"code":1037}]})),
+                            has_after_usage.then(usage_exhausted_json),
+                        ));
+                    }
+                    "multiPostSendQuota1173" => {
+                        return Some(ok_turn(
+                            200,
+                            format!("[{}]", json!({"errors":[{"code":1173}]})),
+                            has_after_usage.then(usage_locked_agent_json),
+                        ));
+                    }
+                    "multiPostSendOverload1088" => {
+                        return Some(ok_turn(
+                            200,
+                            format!("[{}]", json!({"errors":[{"code":1088}]})),
+                            has_after_usage.then(usage_after_turn_json),
                         ));
                     }
                     _ => {}
@@ -1035,14 +1436,23 @@ pub(crate) mod fake {
                 r["requestedThinkingLevel"].as_str().unwrap_or("-")
             );
             let (cid, rid, rcid) = next_turn_ids(r);
-            return Some(ok(
+            let usage = if has_after_usage {
+                Some(if scenario == "multiTurnUsageFail" {
+                    json!({"queryError": "signature_missing"})
+                } else {
+                    usage_after_turn_json()
+                })
+            } else {
+                None
+            };
+            return Some(ok_turn(
                 200,
                 format!(
                     ")]}}'\n[{},{}]",
                     turn_frame_with_ids("STREAMING", "답", &cid, &rid, &rcid),
                     turn_frame_with_ids("COMPLETED", &echo, &cid, &rid, &rcid)
                 ),
-                page_path,
+                usage,
             ));
         }
         None
@@ -1161,9 +1571,35 @@ pub(crate) mod fake {
                 | "threadNotFound404"
                 | "threadCode13ThenFail500"
                 | "freshCode13Fail"
+                | "usageSigMissing"
+                | "usageBadFormat"
+                | "usageExhaustedA"
+                | "turnUsageFail"
+                | "turnQuotaQuery1037"
+                | "turnQuotaAgent1173"
+                | "turnQuotaCode8"
+                | "turnOverload1088"
         );
         Some(match scenario {
             _ if web && op == "handOff" => json!({"kind": "released"}),
+            _ if web && op == "readUsage" => {
+                let usage = match scenario {
+                    "usageSigMissing" => json!({
+                        "queryError": "signature_missing",
+                        "vxStatus": 200,
+                        "vxBody": vxubxb_normal_body(),
+                    }),
+                    "usageBadFormat" => json!({
+                        "queryStatus": 200,
+                        "queryBody": "{\"data\":{}}",
+                        "vxStatus": 200,
+                        "vxBody": vxubxb_normal_body(),
+                    }),
+                    "usageExhaustedA" => usage_exhausted_json(),
+                    _ => usage_normal_json(),
+                };
+                json!({"kind": "usage", "usage": usage})
+            }
             _ if web && op == "upload" => match scenario {
                 "uploadFail429" => ok_status(429, String::new(), AGENT_PATH),
                 "uploadFail500" => ok_status(500, String::new(), AGENT_PATH),
@@ -1179,6 +1615,11 @@ pub(crate) mod fake {
             _ if web && path.ends_with("/graphql/xsrfToken") => ok("xsrf-tok".to_string()),
             _ if web && path.ends_with("/executeSubscription") => {
                 // The answer echoes what the request asked for (so tests can check it).
+                let has_after_usage = input.get("afterUsage").is_some_and(Value::is_object);
+                let ok_turn = |body: String, usage: Option<Value>| match usage {
+                    Some(u) => json!({"kind": "ok", "status": 200, "body": body, "usage": u}),
+                    None => ok(body),
+                };
                 let req: Value = serde_json::from_str(input["body"].as_str().unwrap_or("{}")).unwrap_or(Value::Null);
                 let r = &req["variables"]["input"]["request"];
                 let has_cid = request_conversation_id(r).is_some();
@@ -1220,20 +1661,57 @@ pub(crate) mod fake {
                     r["requestedThinkingLevel"].as_str().unwrap_or("-")
                 );
                 let (cid, rid, rcid) = next_turn_ids(r);
-                ok(match scenario {
-                    "action" => format!(
-                        "[{},{}]",
-                        turn_frame_with_ids("STREAMING", "중간", &cid, &rid, &rcid),
-                        turn_frame_with_ids("REQUIRES_CLIENT_ACTION", "승인해 주세요", &cid, &rid, &rcid)
+                let (body, usage) = match scenario {
+                    "action" => (
+                        format!(
+                            "[{},{}]",
+                            turn_frame_with_ids("STREAMING", "중간", &cid, &rid, &rcid),
+                            turn_frame_with_ids("REQUIRES_CLIENT_ACTION", "승인해 주세요", &cid, &rid, &rcid)
+                        ),
+                        has_after_usage.then(usage_after_turn_json),
                     ),
-                    "turnError" => format!("[{}]", json!({"errors":[{"code":7,"message":"SECRET upstream text"}]})),
-                    "expired" => format!("[{}]", json!({"errors":[{"code":1061}]})),
-                    _ => format!(
-                        ")]}}'\n[{},{}]",
-                        turn_frame_with_ids("STREAMING", "답:", &cid, &rid, &rcid),
-                        turn_frame_with_ids("COMPLETED", &echo, &cid, &rid, &rcid)
+                    "turnError" => (
+                        format!("[{}]", json!({"errors":[{"code":7,"message":"SECRET upstream text"}]})),
+                        has_after_usage.then(usage_after_turn_json),
                     ),
-                })
+                    "expired" => (
+                        format!("[{}]", json!({"errors":[{"code":1061}]})),
+                        has_after_usage.then(usage_after_turn_json),
+                    ),
+                    "turnQuotaQuery1037" => (
+                        format!("[{}]", json!({"errors":[{"code":1037}]})),
+                        has_after_usage.then(usage_exhausted_json),
+                    ),
+                    "turnQuotaAgent1173" => (
+                        format!("[{}]", json!({"errors":[{"code":1173}]})),
+                        has_after_usage.then(usage_locked_agent_json),
+                    ),
+                    "turnQuotaCode8" => (
+                        format!("[{}]", json!({"errors":[{"code":8}]})),
+                        has_after_usage.then(usage_exhausted_json),
+                    ),
+                    "turnOverload1088" => (
+                        format!("[{}]", json!({"errors":[{"code":1088}]})),
+                        has_after_usage.then(usage_after_turn_json),
+                    ),
+                    "turnUsageFail" => (
+                        format!(
+                            ")]}}'\n[{},{}]",
+                            turn_frame_with_ids("STREAMING", "답:", &cid, &rid, &rcid),
+                            turn_frame_with_ids("COMPLETED", &echo, &cid, &rid, &rcid)
+                        ),
+                        has_after_usage.then(|| json!({"queryError": "signature_missing"})),
+                    ),
+                    _ => (
+                        format!(
+                            ")]}}'\n[{},{}]",
+                            turn_frame_with_ids("STREAMING", "답:", &cid, &rid, &rcid),
+                            turn_frame_with_ids("COMPLETED", &echo, &cid, &rid, &rcid)
+                        ),
+                        has_after_usage.then(usage_after_turn_json),
+                    ),
+                };
+                ok_turn(body, usage)
             }
             "echo" => json!({"kind": "ok", "status": 201, "body": input.to_string()}),
             "profiles" => json!({"kind": "profiles", "profiles": fake_profiles_json()}),
@@ -1450,6 +1928,7 @@ mod tests {
             body: None,
             timeout_ms: 1,
             nav_timeout_ms: 1,
+            after_usage: None,
         };
         let back = received_input(&build_script(&input).unwrap()).unwrap();
         assert_eq!(back["path"], "/agent");
@@ -1501,8 +1980,13 @@ mod tests {
             "credentials: \"same-origin\"",
             "mode: \"cors\"",
             "credentials: \"include\"",
+            "credentials: \"omit\"",
             "redirect: \"error\"",
             "input.op === \"upload\"",
+            "ISLANDS_ASSET_PREFIX",
+            "EXECUTE_QUERY_SUFFIX",
+            "readUsage",
+            "afterUsage",
             "validSpace",
             "profileMismatch",
             "agentUnavailable",
@@ -1548,6 +2032,7 @@ mod tests {
             body: req.body.as_deref(),
             timeout_ms: 5,
             nav_timeout_ms: 5,
+            after_usage: None,
         };
         let built = build_script(&input).unwrap();
         let back = received_input(&built).expect("only the slot changed, and only to base64");
@@ -1571,9 +2056,27 @@ mod tests {
         let mut xsrf = page_request();
         xsrf.path = "/_/BardChatUi/graphql/xsrfToken".into();
         assert!(ok(&xsrf));
+        let mut exec_query = turn_request("{}");
+        exec_query.path = "/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery".into();
+        assert!(ok(&exec_query));
+        let mut exec_query_u1 = exec_query.clone();
+        exec_query_u1.path = "/u/1/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery".into();
+        assert!(ok(&exec_query_u1));
+
+        let mut get_exec_query = exec_query.clone();
+        get_exec_query.method = WebMethod::Get;
+        get_exec_query.body = None;
+        assert!(!ok(&get_exec_query), "GET executeQuery must be refused");
+        let mut query_exec_query = exec_query.clone();
+        query_exec_query.path = "/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery?x=1".into();
+        assert!(!ok(&query_exec_query), "POST executeQuery with query string must be refused");
+        let mut get_usage = page_request();
+        get_usage.path = "/usage".into();
+        assert!(!ok(&get_usage), "GET /usage must be refused");
 
         let bad_paths = [
             "/",
+            "/usage",
             "/agent/x",
             "/app/x",
             "/app?x=1",
@@ -1582,6 +2085,7 @@ mod tests {
             "/x/../_/BardChatUi/graphql/xsrfToken",
             "/_/Other/graphql/xsrfToken",
             "/_/BardChatUi/graphql/xsrfToken?x=1",
+            "/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery?x=1",
             "/_/BardChatUi/data/batchexecute",
             "/_/BardChatUi/data/batchexecute?a=1#frag",
             "/_/BardChatUi/data/batchexecute?next=/x",
@@ -2071,5 +2575,241 @@ mod tests {
             super::super::protocol::parse_upload_blob_id(&blob_resp.body).as_deref(),
             Some("/contrib_service/ttl_1d/fake_blob_001")
         );
+        assert!(blob_resp.usage.is_none());
+    }
+
+    fn sample_usage_spec() -> UsageFetchSpec {
+        UsageFetchSpec {
+            query_signature: None,
+            islands_url: Some(format!("{ISLANDS_ASSET_PREFIX}islands-FakeHash1.js")),
+            xsrf_path: "/_/BardChatUi/graphql/xsrfToken".to_string(),
+            xsrf_token: Some("secret-xsrf-token-xyz".to_string()),
+            execute_query_path: "/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery".to_string(),
+            vx_path: "/_/BardChatUi/data/batchexecute?rpcids=VxUbXb&source-path=%2Fagent&bl=boq_test_1&f.sid=-123&_reqid=1001&rt=c".to_string(),
+            vx_body: "f.req=%5B%5B%5B%22VxUbXb%22%2C%22%5B%5D%22%2Cnull%2C%22generic%22%5D%5D%5D&at=AT%3Asecret-at-token".to_string(),
+            timeout: Some(Duration::from_secs(15)),
+        }
+    }
+
+    #[tokio::test]
+    async fn only_valid_usage_specs_pass_and_debug_hides_secrets() {
+        let valid = sample_usage_spec();
+        assert!(check_usage_spec(&valid).is_ok());
+
+        // Debug must never expose xsrf_token, vx_body (at token), or vx_path query params.
+        let dbg = format!("{valid:?}");
+        assert!(dbg.contains("UsageFetchSpec"), "{dbg}");
+        assert!(dbg.contains(".."), "{dbg}");
+        assert!(!dbg.contains("secret-xsrf-token-xyz"), "{dbg}");
+        assert!(!dbg.contains("secret-at-token"), "{dbg}");
+        assert!(!dbg.contains("f.sid=-123"), "{dbg}");
+
+        // `/u/1/_/BardChatUi`, explicit query_signature, and missing optional fields pass.
+        let mut alt = valid.clone();
+        alt.query_signature = Some("AbCdEf0123456789+/=_-abcdefghij012345".to_string());
+        alt.islands_url = None;
+        alt.xsrf_token = None;
+        alt.xsrf_path = "/u/1/_/BardChatUi/graphql/xsrfToken".to_string();
+        alt.execute_query_path = "/u/1/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery".to_string();
+        alt.vx_path = "/u/1/_/BardChatUi/data/batchexecute?bl=b&rpcids=VxUbXb&rt=c".to_string();
+        assert!(check_usage_spec(&alt).is_ok());
+
+        // Malicious or malformed islands_url values are rejected.
+        let too_long = format!("{ISLANDS_ASSET_PREFIX}islands-{}.js", "a".repeat(120));
+        for bad_url in [
+            "https://evil.example/bg3/boq-bard-web/islands/assets/islands-abc.js",
+            &format!("{ISLANDS_ASSET_PREFIX}usage-abc.js"),
+            &format!("{ISLANDS_ASSET_PREFIX}islands-.js"),
+            &format!("{ISLANDS_ASSET_PREFIX}islands-abc.css"),
+            &format!("{ISLANDS_ASSET_PREFIX}islands-..abc.js"),
+            &format!("{ISLANDS_ASSET_PREFIX}sub/islands-abc.js"),
+            &format!("{ISLANDS_ASSET_PREFIX}islands-abc.js?x=1"),
+            &format!("{ISLANDS_ASSET_PREFIX}islands-abc.js#frag"),
+            &format!("{ISLANDS_ASSET_PREFIX}islands-abc\n.js"),
+            &too_long,
+        ] {
+            let mut s = valid.clone();
+            s.islands_url = Some(bad_url.to_string());
+            assert!(check_usage_spec(&s).is_err(), "islands_url must fail: {bad_url}");
+        }
+
+        // Bad xsrf_path / execute_query_path / vx_path.
+        for bad_xsrf in [
+            "/_/BardChatUi/graphql/xsrfToken?x=1",
+            "/_/Other/graphql/xsrfToken",
+            "//evil.example/_/BardChatUi/graphql/xsrfToken",
+            "/usage",
+        ] {
+            let mut s = valid.clone();
+            s.xsrf_path = bad_xsrf.to_string();
+            assert!(check_usage_spec(&s).is_err(), "xsrf_path: {bad_xsrf}");
+        }
+        for bad_eq in [
+            "/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery?x=1",
+            "/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeSubscription",
+            "/_/Other/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery",
+            "/usage",
+        ] {
+            let mut s = valid.clone();
+            s.execute_query_path = bad_eq.to_string();
+            assert!(check_usage_spec(&s).is_err(), "execute_query_path: {bad_eq}");
+        }
+        for bad_vx in [
+            "/_/BardChatUi/data/batchexecute",
+            "/_/BardChatUi/data/batchexecute?rpcids=otAQ7b&rt=c",
+            "/_/BardChatUi/data/batchexecute?rpcids=VxUbXb2&rt=c",
+            "/_/BardChatUi/data/batchexecute?rpcids=VxUbXb#frag",
+            "/_/Other/data/batchexecute?rpcids=VxUbXb",
+        ] {
+            let mut s = valid.clone();
+            s.vx_path = bad_vx.to_string();
+            assert!(check_usage_spec(&s).is_err(), "vx_path: {bad_vx}");
+        }
+
+        // Bad query_signature / xsrf_token / vx_body.
+        for bad_sig in ["short_sig_23_chars_only", &"a".repeat(81), "valid_prefix_with_bad_char$12345"] {
+            let mut s = valid.clone();
+            s.query_signature = Some(bad_sig.to_string());
+            assert!(check_usage_spec(&s).is_err(), "query_signature: {bad_sig}");
+        }
+        let long_tok = "t".repeat(513);
+        for bad_tok in ["", "   ", "tok\r\nbad", long_tok.as_str()] {
+            let mut s = valid.clone();
+            s.xsrf_token = Some(bad_tok.to_string());
+            assert!(check_usage_spec(&s).is_err(), "xsrf_token");
+        }
+        let mut empty_body = valid.clone();
+        empty_body.vx_body = "   ".to_string();
+        assert!(check_usage_spec(&empty_body).is_err());
+
+        // Rejected usage specs never spawn ego-browser.
+        let fake = Fake::new("web");
+        let mut bad = valid;
+        bad.islands_url = Some("https://evil.example/islands-x.js".to_string());
+        let err1 = fake.transport.read_usage(&bad).await.unwrap_err();
+        assert_eq!(err1.kind(), "invalid_request");
+        let err2 = err_of(fake.transport.send_with_after_usage(&turn_request("{}"), &bad).await);
+        assert_eq!(err2.kind(), "invalid_request");
+        assert!(fake.records().is_empty(), "rejected usage spec must never run ego-browser");
+    }
+
+    #[tokio::test]
+    async fn read_usage_and_send_with_after_usage_run_in_single_ego_call() {
+        let spec = sample_usage_spec();
+
+        // (1) Standalone read_usage in a single EGO call.
+        let fake = Fake::new("web");
+        let raw = within("ego read_usage web", fake.transport.read_usage(&spec))
+            .await
+            .unwrap();
+        assert_eq!(raw.query_status, Some(200));
+        assert_eq!(raw.vx_status, Some(200));
+        assert!(raw.query_error.is_none());
+        assert!(raw.vx_error.is_none());
+        assert!(raw.query_body.as_deref().unwrap_or("").contains("GXU_FIVE_HOURLY"));
+        assert!(raw.vx_body.as_deref().unwrap_or("").contains("VxUbXb"));
+        let records = fake.records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["intact"], true);
+        assert_eq!(records[0]["input"]["op"], "readUsage");
+        assert_eq!(
+            records[0]["input"]["afterUsage"]["executeQueryPath"],
+            "/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery"
+        );
+
+        // (2) read_usage error scenarios (sig missing / bad format / exhausted).
+        let fake_sig = Fake::new("usageSigMissing");
+        let sig_res = within("usage sig missing", fake_sig.transport.read_usage(&spec))
+            .await
+            .unwrap();
+        assert_eq!(sig_res.query_error.as_deref(), Some("signature_missing"));
+        assert_eq!(sig_res.vx_status, Some(200));
+
+        let fake_bad = Fake::new("usageBadFormat");
+        let bad_res = within("usage bad format", fake_bad.transport.read_usage(&spec))
+            .await
+            .unwrap();
+        assert_eq!(bad_res.query_status, Some(200));
+        assert_eq!(bad_res.query_body.as_deref(), Some("{\"data\":{}}"));
+
+        let fake_ex = Fake::new("usageExhaustedA");
+        let ex_res = within("usage exhausted", fake_ex.transport.read_usage(&spec))
+            .await
+            .unwrap();
+        assert!(ex_res.query_body.as_deref().unwrap_or("").contains("\"percentageUsed\":1.0"));
+        assert!(ex_res.vx_body.as_deref().unwrap_or("").contains(",3,"));
+
+        // (3) send_with_after_usage piggybacks usage on the same turn run (1 EGO call total).
+        let turn_fake = Fake::new("web");
+        let resp = within(
+            "ego send_with_after_usage",
+            turn_fake.transport.send_with_after_usage(&turn_request("{}"), &spec),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status, 200);
+        assert!(resp.body.contains("COMPLETED"));
+        let u = resp.usage.expect("post-turn usage attached");
+        assert_eq!(u.query_status, Some(200));
+        assert!(u.query_body.as_deref().unwrap_or("").contains("45600"));
+        assert!(u.query_body.as_deref().unwrap_or("").contains("0.05"));
+        assert_eq!(u.vx_status, Some(200));
+        assert_eq!(turn_fake.records().len(), 1, "zero extra browser runs");
+        assert_eq!(turn_fake.ops(), ["fetch"]);
+
+        // (4) Post-turn usage failure never breaks the turn response.
+        let fail_fake = Fake::new("turnUsageFail");
+        let resp_fail = within(
+            "ego send_with_after_usage fail",
+            fail_fake.transport.send_with_after_usage(&turn_request("{}"), &spec),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp_fail.status, 200);
+        assert!(resp_fail.body.contains("COMPLETED"));
+        assert_eq!(
+            resp_fail.usage.and_then(|u| u.query_error).as_deref(),
+            Some("signature_missing")
+        );
+        assert_eq!(fail_fake.records().len(), 1);
+
+        // (5) Plain send() returns usage: None.
+        let plain_fake = Fake::new("web");
+        let plain_resp = within("ego plain send", plain_fake.transport.send(&turn_request("{}")))
+            .await
+            .unwrap();
+        assert_eq!(plain_resp.status, 200);
+        assert!(plain_resp.usage.is_none());
+
+        // (6) Multi-profile fake scenarios (locked agent + post-send quota codes).
+        let locked_fake = Fake::new("multiUsageLockedAgentA");
+        let locked_t = locked_fake.transport.clone().with_space(
+            format!("{SPACE_NAME} · Profile A"),
+            Some("Profile A".into()),
+            AGENT_PATH,
+        );
+        let locked = within("multi locked agent", locked_t.read_usage(&spec))
+            .await
+            .unwrap();
+        assert!(locked.vx_body.as_deref().unwrap_or("").contains("[8,[],null,[2],"));
+
+        for (scenario, code_fragment) in [
+            ("multiPostSendQuota1037", "\"code\":1037"),
+            ("multiPostSendQuota1173", "\"code\":1173"),
+            ("multiPostSendOverload1088", "\"code\":1088"),
+        ] {
+            let f = Fake::new(scenario);
+            let t = f.transport.clone().with_space(
+                format!("{SPACE_NAME} · Profile A"),
+                Some("Profile A".into()),
+                AGENT_PATH,
+            );
+            let r = within(scenario, t.send_with_after_usage(&turn_request("{}"), &spec))
+                .await
+                .unwrap();
+            assert!(r.body.contains(code_fragment), "{scenario}: {}", r.body);
+            assert!(r.usage.is_some(), "{scenario}: usage attached");
+            assert_eq!(f.records().len(), 1, "{scenario}: single EGO run");
+        }
     }
 }

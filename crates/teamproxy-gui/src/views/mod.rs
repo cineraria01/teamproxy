@@ -374,6 +374,7 @@ mod tests {
                 model_count: 4,
                 models: Vec::new(),
                 last_checked_ms: 1_700_000_000_000,
+                usage: None,
             },
             AccountPublicView {
                 n: 2,
@@ -388,6 +389,7 @@ mod tests {
                 model_count: 2,
                 models: Vec::new(),
                 last_checked_ms: 1_700_000_000_000,
+                usage: None,
             },
         ]
     }

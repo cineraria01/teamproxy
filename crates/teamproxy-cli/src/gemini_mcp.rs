@@ -7,7 +7,7 @@
 //! - `install|status|uninstall`: the `teamproxy-gemini` entry in Antigravity's MCP config
 //!   (`teamproxy_core::gemini_mcp::registration`, shared with the GUI). That entry is the ON/OFF
 //!   switch: the server checks it before every web request.
-//! - `accounts`: multi-account registry management (`scan`, `list`, `enable`, `disable`,
+//! - `accounts`: multi-account registry management (`scan`, `list`, `usage`, `enable`, `disable`,
 //!   `priority`) over the user's EGO browser profiles without ever emitting raw emails, hashes,
 //!   tokens, cookies, or registry file paths.
 //! - `relay` / `relay-hook`: Antigravity Gemini web relay plugin management (`install`,
@@ -44,8 +44,9 @@ use teamproxy_core::gemini_mcp::accounts;
 use teamproxy_core::gemini_mcp::registration::{self, Change, Registration, SERVER_NAME};
 use teamproxy_core::gemini_mcp::relay;
 use teamproxy_core::gemini_mcp::{
-    scan_ego_accounts, AccountPublicView, AccountsRegistry, Effort, GeminiError, GeminiWeb,
-    GeminiWebAccount, RelaySessionState, RunGate, TurnRequest, WebModel,
+    format_usage_summary_ko, refresh_ego_usage, scan_ego_accounts, AccountPublicView,
+    AccountUsageOutcome, AccountsRegistry, Effort, GeminiError, GeminiWeb, GeminiWebAccount,
+    RelaySessionState, RunGate, TurnRequest, UsageRefreshResult, WebModel,
 };
 
 // ── The real web ─────────────────────────────────────────────────────────
@@ -140,7 +141,7 @@ impl WebBackend for LiveWeb {
 // ── CLI ──────────────────────────────────────────────────────────────────
 
 const USAGE: &str = "사용법: teamagy gemini-mcp install|status|uninstall|accounts|relay [--json] | teamagy gemini-mcp serve";
-const ACCOUNTS_USAGE: &str = "사용법: teamagy gemini-mcp accounts [scan|list|enable <계정>|disable <계정>|priority <계정> <n>] [--json]";
+const ACCOUNTS_USAGE: &str = "사용법: teamagy gemini-mcp accounts [scan|list|usage [<계정>]|enable <계정>|disable <계정>|priority <계정> <n>] [--json]";
 const RELAY_USAGE: &str = "사용법: teamagy gemini-mcp relay install|uninstall|status [--json] | teamagy gemini-mcp relay default on|off|status [--account <계정>] [--model <모델>] [--effort <강도>] [--json] | teamagy gemini-mcp relay on <대화키> [--account <계정>] [--model <모델>] [--effort <강도>] [--json] | teamagy gemini-mcp relay off <대화키> [--json] | teamagy gemini-mcp relay effort <대화키> <강도> [--json] | teamagy gemini-mcp relay new <대화키> [--json]";
 const RELAY_DEFAULT_USAGE: &str = "사용법: teamagy gemini-mcp relay default on [--account <계정>] [--model <모델>] [--effort <강도>] [--json] | teamagy gemini-mcp relay default off|status [--json]";
 const RELAY_INSTALL_NOTICE: &str =
@@ -219,6 +220,7 @@ fn print_result(
 }
 
 fn print_accounts_table(accounts: &[AccountPublicView]) {
+    let now = now_ms();
     for acc in accounts {
         let state = if acc.enabled { "켜짐" } else { "꺼짐" };
         let email = if acc.masked_email.is_empty() {
@@ -242,10 +244,63 @@ fn print_accounts_table(accounts: &[AccountPublicView]) {
             acc.model_count,
             status,
         );
+        if let Some(usage) = &acc.usage {
+            println!("  사용량: {}", format_usage_summary_ko(usage, now));
+        }
     }
 }
 
-/// `gemini-mcp accounts [scan|list|enable|disable|priority] [--json]`
+fn format_usage_outcome_detail(item: &AccountUsageOutcome, now: i64) -> String {
+    if item.ok {
+        return match &item.usage {
+            Some(usage) => format_usage_summary_ko(usage, now),
+            None => "사용량 미확인".to_string(),
+        };
+    }
+    let err = item.error.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    match (&item.usage, err) {
+        (Some(usage), Some(err)) if usage.has_measurements() => {
+            if usage
+                .last_error
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                format_usage_summary_ko(usage, now)
+            } else {
+                format!("{} · 오류: {err}", format_usage_summary_ko(usage, now))
+            }
+        }
+        (_, Some(err)) => format!("실패: {err}"),
+        (Some(usage), None) => format_usage_summary_ko(usage, now),
+        (None, None) => "실패: 사용량을 읽지 못함".to_string(),
+    }
+}
+
+fn print_usage_results(res: &UsageRefreshResult) {
+    println!(
+        "사용량 조회 완료: 전체 {}개 (갱신 {}, 실패 {})",
+        res.total, res.updated, res.failed
+    );
+    let now = now_ms();
+    for item in &res.results {
+        let email = if item.account.masked_email.is_empty() {
+            "-"
+        } else {
+            item.account.masked_email.as_str()
+        };
+        println!(
+            "#{} {} ({}) | {} | {} | {}",
+            item.account.n,
+            item.account.profile_name,
+            item.account.profile_id,
+            email,
+            item.account.mode.label_ko(),
+            format_usage_outcome_detail(item, now),
+        );
+    }
+}
+
+/// `gemini-mcp accounts [scan|list|usage [<계정>]|enable|disable|priority] [--json]`
 async fn cmd_accounts(args: &[String], as_json: bool) -> i32 {
     let positional = positional_args(args, &[]);
     let action = positional.get(1).map(String::as_str).unwrap_or("list");
@@ -340,6 +395,38 @@ async fn cmd_accounts(args: &[String], as_json: bool) -> i32 {
                     0
                 }
                 Err(e) => fail(as_json, "error", &redact_accounts_path(&e.to_string(), &path)),
+            }
+        }
+        "usage" => {
+            if positional.len() > 3 {
+                return fail(as_json, "usage", ACCOUNTS_USAGE);
+            }
+            let selector = positional
+                .get(2)
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match refresh_ego_usage(selector, true).await {
+                Ok(res) => {
+                    if as_json {
+                        let views = res.registry.public_views();
+                        println!(
+                            "{}",
+                            json!({
+                                "ok": true,
+                                "total": res.total,
+                                "updated": res.updated,
+                                "failed": res.failed,
+                                "accounts": views,
+                                "results": res.results,
+                            })
+                        );
+                    } else {
+                        print_usage_results(&res);
+                    }
+                    0
+                }
+                Err(e) => fail(as_json, e.kind(), &redact_accounts_path(&e.to_string(), &path)),
             }
         }
         "enable" | "disable" => {
@@ -961,4 +1048,86 @@ async fn cmd_serve() -> i32 {
     let stdin = tokio::io::BufReader::new(tokio::io::stdin());
     serve(stdin, tokio::io::stdout(), service).await;
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use teamproxy_core::gemini_mcp::{AccountMode, AccountRef, AccountUsage, UsagePct, UsageWindow};
+
+    fn sample_ref() -> AccountRef {
+        AccountRef {
+            n: 1,
+            profile_id: "Profile A".to_string(),
+            profile_name: "알파".to_string(),
+            masked_email: "al…@example.com".to_string(),
+            mode: AccountMode::Agent,
+            usage: None,
+        }
+    }
+
+    #[test]
+    fn format_usage_outcome_detail_covers_ok_and_error_cases() {
+        let now = 1_766_000_000_000i64;
+        let measured = AccountUsage {
+            five_hour: Some(UsageWindow {
+                percent_used: UsagePct::from_bps(1_500),
+                remaining_credits: Some(850),
+                reset_at_ms: Some(now + 3_600_000),
+            }),
+            fetched_at_ms: now,
+            ..AccountUsage::default()
+        };
+
+        let ok_item = AccountUsageOutcome {
+            account: sample_ref(),
+            ok: true,
+            usage: Some(measured.clone()),
+            error: None,
+        };
+        let ok_text = format_usage_outcome_detail(&ok_item, now);
+        assert!(ok_text.contains("5시간 15%"), "{ok_text}");
+
+        let ok_missing = AccountUsageOutcome {
+            account: sample_ref(),
+            ok: true,
+            usage: None,
+            error: None,
+        };
+        assert_eq!(format_usage_outcome_detail(&ok_missing, now), "사용량 미확인");
+
+        let mut failed_with_prev = measured;
+        failed_with_prev.last_error = Some("사용량을 읽지 못함(로그인 필요)".to_string());
+        let fail_prev_item = AccountUsageOutcome {
+            account: sample_ref(),
+            ok: false,
+            usage: Some(failed_with_prev),
+            error: Some("사용량을 읽지 못함(로그인 필요)".to_string()),
+        };
+        let fail_prev_text = format_usage_outcome_detail(&fail_prev_item, now);
+        assert!(
+            fail_prev_text.contains("5시간 15%")
+                && fail_prev_text.contains("오류: 사용량을 읽지 못함(로그인 필요)"),
+            "{fail_prev_text}"
+        );
+        assert_eq!(
+            fail_prev_text.matches("오류:").count(),
+            1,
+            "must not duplicate error suffix: {fail_prev_text}"
+        );
+
+        let fail_only_item = AccountUsageOutcome {
+            account: sample_ref(),
+            ok: false,
+            usage: Some(AccountUsage {
+                last_error: Some("사용량을 읽지 못함(요청 시간 초과)".to_string()),
+                ..AccountUsage::default()
+            }),
+            error: Some("사용량을 읽지 못함(요청 시간 초과)".to_string()),
+        };
+        assert_eq!(
+            format_usage_outcome_detail(&fail_only_item, now),
+            "실패: 사용량을 읽지 못함(요청 시간 초과)"
+        );
+    }
 }

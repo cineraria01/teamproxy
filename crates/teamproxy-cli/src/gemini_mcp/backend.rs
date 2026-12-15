@@ -15,7 +15,8 @@ use teamproxy_core::gemini_mcp::{AccountMode, AccountPublicView, AccountRef, Thr
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// A failed web call: a stable `kind` (`ego_unavailable`, `needs_user`, `action_required`,
-/// `model_not_found`, `invalid_request`, `rate_limited`, `timed_out`, `unknown_format`,
+/// `model_not_found`, `invalid_request`, `rate_limited`, `quota_exhausted`,
+/// `agent_quota_exhausted`, `overloaded`, `timed_out`, `unknown_format`,
 /// `upstream`, `unreachable`, `account_changed`, `profile_mismatch`, `account_not_found`,
 /// `account_disabled`, `no_usable_account`) and a Korean `message` that carries no secret.
 #[derive(Debug, Clone, PartialEq, Eq)]

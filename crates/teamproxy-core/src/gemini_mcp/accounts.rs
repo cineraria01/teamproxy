@@ -17,6 +17,7 @@ use sha2::Digest as _;
 
 use super::error::GeminiError;
 use super::protocol::{WebModel, AGENT_PATH, CHAT_PATH};
+use super::usage::AccountUsage;
 
 /// Environment variable that replaces the Gemini web accounts registry path.
 pub const ACCOUNTS_ENV: &str = "TEAMPROXY_GEMINI_WEB_ACCOUNTS";
@@ -248,6 +249,8 @@ pub struct GeminiWebAccount {
     pub last_checked_ms: i64,
     #[serde(default)]
     pub models: Vec<AccountModelSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<AccountUsage>,
 }
 
 impl GeminiWebAccount {
@@ -269,6 +272,7 @@ impl GeminiWebAccount {
             model_count: self.models.len(),
             models: self.models.clone(),
             last_checked_ms: self.last_checked_ms,
+            usage: self.usage.clone(),
         }
     }
 
@@ -279,6 +283,7 @@ impl GeminiWebAccount {
             profile_name: self.profile_name.clone(),
             masked_email: self.masked_email.clone(),
             mode: self.mode,
+            usage: self.usage.clone(),
         }
     }
 }
@@ -300,6 +305,8 @@ pub struct AccountPublicView {
     pub model_count: usize,
     pub models: Vec<AccountModelSummary>,
     pub last_checked_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<AccountUsage>,
 }
 
 /// Compact account reference attached to `gemini_models` and `gemini_task_*` results.
@@ -311,6 +318,8 @@ pub struct AccountRef {
     pub profile_name: String,
     pub masked_email: String,
     pub mode: AccountMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<AccountUsage>,
 }
 
 /// Persisted registry of Gemini web accounts.
@@ -388,6 +397,9 @@ fn write_unlocked(path: &Path, registry: &AccountsRegistry) -> Result<()> {
     teamproxy_platform::write_atomic_file(path, text.as_bytes(), true)
         .map_err(|_| anyhow!("Gemini 웹 계정 등록부를 저장하지 못했습니다"))
 }
+
+/// One batched usage/health update passed to [`AccountsRegistry::update_usages_at`].
+pub type AccountUsageUpdate = (String, AccountUsage, Option<(AccountHealth, String)>);
 
 impl AccountsRegistry {
     /// Read the registry at `path`. `Ok(None)` = no file; an empty file reads as an empty
@@ -595,6 +607,11 @@ impl AccountsRegistry {
                         acc.models = old.models.clone();
                     }
                 }
+                match (&mut acc.usage, &old.usage) {
+                    (None, Some(prev)) => acc.usage = Some(prev.clone()),
+                    (Some(current), Some(prev)) => current.merge_from_previous(prev),
+                    _ => {}
+                }
                 kept.push((old.priority, acc));
             } else {
                 acc.enabled = true;
@@ -645,6 +662,28 @@ impl AccountsRegistry {
         if let Some(acc) = self.accounts.iter_mut().find(|a| a.profile_id == profile_id) {
             acc.status = status;
             acc.status_reason = reason;
+            acc.last_checked_ms = checked_ms;
+        }
+    }
+
+    /// Update the usage snapshot (and optional health status) of one profile in memory,
+    /// preserving previous measurements if the incoming update is error-only.
+    pub fn update_usage(
+        &mut self,
+        profile_id: &str,
+        mut usage: AccountUsage,
+        health: Option<(AccountHealth, String)>,
+        checked_ms: i64,
+    ) {
+        if let Some(acc) = self.accounts.iter_mut().find(|a| a.profile_id == profile_id) {
+            if let Some(prev) = acc.usage.as_ref() {
+                usage.merge_from_previous(prev);
+            }
+            acc.usage = Some(usage);
+            if let Some((status, reason)) = health {
+                acc.status = status;
+                acc.status_reason = reason;
+            }
             acc.last_checked_ms = checked_ms;
         }
     }
@@ -726,6 +765,60 @@ impl AccountsRegistry {
         reg.update_health(profile_id, status, reason, crate::config::now_ms());
         let _ = write_unlocked(path, &reg);
     }
+
+    /// Best-effort usage (and optional health) update for `profile_id` when the registry file at
+    /// `path` already exists. Never creates the file (or its parent/lock) when absent.
+    pub fn record_usage_at(
+        path: &Path,
+        profile_id: &str,
+        usage: AccountUsage,
+        health: Option<(AccountHealth, String)>,
+    ) {
+        if std::fs::symlink_metadata(path).is_err() || refuse_symlinks(path).is_err() {
+            return;
+        }
+        let Ok(_lock) = acquire_lock(path) else {
+            return;
+        };
+        let Ok(Some(mut reg)) = Self::read(path) else {
+            return;
+        };
+        if !reg.accounts.iter().any(|a| a.profile_id == profile_id) {
+            return;
+        }
+        reg.update_usage(profile_id, usage, health, crate::config::now_ms());
+        let _ = write_unlocked(path, &reg);
+    }
+
+    /// Lock, read, apply usage updates for multiple accounts, and atomically write the registry
+    /// at `path`.
+    pub fn update_usages_at(
+        path: &Path,
+        updates: &[AccountUsageUpdate],
+    ) -> Result<AccountsRegistry, GeminiError> {
+        if Self::read(path)
+            .map_err(|e| GeminiError::NeedsUser(e.to_string()))?
+            .is_none()
+        {
+            return Err(GeminiError::AccountNotFound(
+                "등록된 Gemini 웹 계정이 없습니다. 먼저 「EGO에서 계정 찾기」로 계정을 등록하세요."
+                    .to_string(),
+            ));
+        }
+        let _lock = acquire_lock(path).map_err(|e| GeminiError::NeedsUser(e.to_string()))?;
+        let Some(mut reg) = Self::read(path).map_err(|e| GeminiError::NeedsUser(e.to_string()))? else {
+            return Err(GeminiError::AccountNotFound(
+                "등록된 Gemini 웹 계정이 없습니다. 먼저 「EGO에서 계정 찾기」로 계정을 등록하세요."
+                    .to_string(),
+            ));
+        };
+        let now = crate::config::now_ms();
+        for (profile_id, usage, health) in updates {
+            reg.update_usage(profile_id, usage.clone(), health.clone(), now);
+        }
+        write_unlocked(path, &reg).map_err(|e| GeminiError::NeedsUser(e.to_string()))?;
+        Ok(reg)
+    }
 }
 
 #[cfg(test)]
@@ -751,6 +844,7 @@ mod tests {
                 english_title: Some("Fast".to_string()),
                 mode_category: Some("MODE_CATEGORY_FAST".to_string()),
             }],
+            usage: None,
         }
     }
 
@@ -1178,6 +1272,7 @@ mod tests {
                 status_reason: "로그인 필요".into(),
                 last_checked_ms: 2_000,
                 models: Vec::new(),
+                usage: None,
             },
             GeminiWebAccount {
                 profile_id: "Profile B".into(),
@@ -1192,6 +1287,7 @@ mod tests {
                 status_reason: "확인 실패".into(),
                 last_checked_ms: 2_000,
                 models: Vec::new(),
+                usage: None,
             },
         ]);
 
@@ -1232,6 +1328,7 @@ mod tests {
                 status_reason: "응답 형식 오류(모델 목록)".into(),
                 last_checked_ms: 3_000,
                 models: Vec::new(),
+                usage: None,
             },
         ]);
         let rb2 = reg.resolve("Profile B").unwrap();
@@ -1277,6 +1374,7 @@ mod tests {
                 status_reason: "확인 실패".into(),
                 last_checked_ms: 2_000,
                 models: Vec::new(),
+                usage: None,
             },
             account("Profile C", "감마", AccountMode::Chat, 3, true),
         ];
@@ -1421,5 +1519,142 @@ mod tests {
                 .unwrap();
         assert_eq!(legacy.id, "m-old");
         assert_eq!(legacy.english_title, None);
+    }
+
+    #[test]
+    fn legacy_v1_registry_without_usage_reads_and_saves_losslessly() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = default_accounts_path(dir.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let v1_json = r#"{
+  "version": 1,
+  "accounts": [
+    {
+      "profileId": "Profile A",
+      "profileName": "알파",
+      "isDefaultProfile": true,
+      "maskedEmail": "al…@example.com",
+      "emailSha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "mode": "agent",
+      "enabled": true,
+      "priority": 1,
+      "status": "ready",
+      "statusReason": "",
+      "lastCheckedMs": 1700000000000,
+      "models": [{"id": "m-1", "title": "Pro", "modeCategory": "MODE_CATEGORY_PRO"}]
+    }
+  ]
+}"#;
+        std::fs::write(&path, v1_json).unwrap();
+        let reg = AccountsRegistry::read(&path).unwrap().unwrap();
+        assert_eq!(reg.version, 1);
+        assert_eq!(reg.accounts.len(), 1);
+        assert_eq!(reg.accounts[0].usage, None);
+
+        AccountsRegistry::write(&path, &reg).unwrap();
+        let reloaded = AccountsRegistry::read(&path).unwrap().unwrap();
+        assert_eq!(reloaded, reg);
+    }
+
+    #[test]
+    fn usage_persists_privately_and_merge_scan_preserves_measurements_on_failure() {
+        use super::super::usage::{ParsedUsagePage, UsagePct, UsageWindow};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = default_accounts_path(dir.path());
+        let raw_email = "secret.usage@example.com";
+
+        let mut prev_usage = AccountUsage::default();
+        prev_usage.apply_query_ok(
+            ParsedUsagePage {
+                five_hour: Some(UsageWindow {
+                    percent_used: UsagePct::from_ratio(0.25).unwrap(),
+                    remaining_credits: Some(750),
+                    reset_at_ms: Some(1_766_010_000_000),
+                }),
+                weekly: Some(UsageWindow {
+                    percent_used: UsagePct::from_ratio(0.05).unwrap(),
+                    remaining_credits: Some(9_500),
+                    reset_at_ms: Some(1_766_500_000_000),
+                }),
+                daily_remaining: Some(20),
+                subscription_tier: Some("AI_ULTRA".into()),
+            },
+            1_766_000_000_000,
+        );
+
+        let mut a = account("Profile A", "알파", AccountMode::Agent, 1, true);
+        a.masked_email = mask_email(raw_email);
+        a.email_sha256 = hash_email(raw_email);
+        a.usage = Some(prev_usage.clone());
+        let b = account("Profile B", "베타", AccountMode::Chat, 2, true);
+
+        // Missing file: record_usage_at never creates file; update_usages_at returns account_not_found.
+        AccountsRegistry::record_usage_at(&path, "Profile A", prev_usage.clone(), None);
+        assert!(!path.exists());
+        assert_eq!(
+            AccountsRegistry::update_usages_at(&path, &[]).unwrap_err().kind(),
+            "account_not_found"
+        );
+
+        let mut reg = AccountsRegistry {
+            version: 1,
+            accounts: vec![a.clone(), b],
+        };
+        AccountsRegistry::write(&path, &reg).unwrap();
+        assert_ne!(teamproxy_platform::file_is_private(&path), Some(false));
+
+        // Public views & AccountRef include usage but never expose email_sha256 or raw email.
+        let view_json = serde_json::to_string(&reg.public_views()).unwrap();
+        let ref_json = serde_json::to_string(&reg.accounts[0].account_ref()).unwrap();
+        for text in [&view_json, &ref_json] {
+            assert!(text.contains("25.0") || text.contains("25"), "{text}");
+            assert!(!text.contains(&a.email_sha256), "hash leaked: {text}");
+            assert!(!text.contains("email_sha256"), "hash key leaked: {text}");
+            assert!(!text.contains(raw_email), "raw email leaked: {text}");
+        }
+
+        // merge_scan: failed profile (usage: None) keeps old usage; error-only usage preserves
+        // prior measurements and fetched_at_ms while recording last_error.
+        let mut failed_usage = AccountUsage::default();
+        failed_usage.apply_query_err("사용량을 읽지 못함(웹 쿼리 오류)".into());
+        let mut a_err_scan = account("Profile A", "알파", AccountMode::Agent, 1, true);
+        a_err_scan.usage = Some(failed_usage.clone());
+        let mut b_none_scan = account("Profile B", "베타", AccountMode::Chat, 2, true);
+        b_none_scan.status = AccountHealth::NeedsLogin;
+        b_none_scan.usage = None;
+        reg.accounts[1].usage = Some(prev_usage.clone());
+
+        reg.merge_scan(vec![a_err_scan, b_none_scan]);
+        let ra_usage = reg.resolve("Profile A").unwrap().usage.as_ref().unwrap();
+        assert_eq!(ra_usage.five_hour, prev_usage.five_hour);
+        assert_eq!(ra_usage.fetched_at_ms, prev_usage.fetched_at_ms);
+        assert_eq!(ra_usage.last_error.as_deref(), Some("사용량을 읽지 못함(웹 쿼리 오류)"));
+        let rb_usage = reg.resolve("Profile B").unwrap().usage.as_ref().unwrap();
+        assert_eq!(rb_usage, &prev_usage);
+
+        // record_usage_at and update_usages_at atomically persist usage updates.
+        AccountsRegistry::record_usage_at(
+            &path,
+            "Profile A",
+            failed_usage,
+            Some((AccountHealth::Ready, String::new())),
+        );
+        let after_rec = AccountsRegistry::read(&path).unwrap().unwrap();
+        let rec_u = after_rec.resolve("Profile A").unwrap().usage.as_ref().unwrap();
+        assert_eq!(rec_u.five_hour, prev_usage.five_hour);
+        assert_eq!(rec_u.last_error.as_deref(), Some("사용량을 읽지 못함(웹 쿼리 오류)"));
+
+        let updated = AccountsRegistry::update_usages_at(
+            &path,
+            &[(
+                "Profile B".to_string(),
+                prev_usage.clone(),
+                Some((AccountHealth::Ready, "정상".into())),
+            )],
+        )
+        .unwrap();
+        assert_eq!(updated.resolve("Profile B").unwrap().usage.as_ref(), Some(&prev_usage));
+        assert_eq!(updated.resolve("Profile B").unwrap().status_reason, "정상");
     }
 }

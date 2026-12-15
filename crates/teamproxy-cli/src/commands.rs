@@ -625,8 +625,8 @@ Gemini 웹 MCP (Antigravity · teamagy 전용):
   gemini-mcp install|status|uninstall [--json]
       Antigravity MCP 설정(~/.gemini/config/mcp_config.json)에 teamproxy-gemini 등록·확인·해제
       (등록이 켜짐/꺼짐 스위치 — 해제하면 Gemini 웹에 요청하지 않음)
-  gemini-mcp accounts [scan|list|enable <계정>|disable <계정>|priority <계정> <n>] [--json]
-      EGO 브라우저 프로필 스캔·목록·활성/비활성·우선순위 관리 (에이전트/일반 채팅 자동 감지)
+  gemini-mcp accounts [scan|list|usage [<계정>]|enable <계정>|disable <계정>|priority <계정> <n>] [--json]
+      EGO 브라우저 프로필 스캔·목록·사용량 조회·활성/비활성·우선순위 관리 (에이전트/일반 채팅 자동 감지)
       (<계정>: 프로필 id 우선, 없으면 1부터 시작하는 목록 번호 · <n>: 1 이상의 우선순위)
   gemini-mcp relay install|status|uninstall|default on|off|status|on <대화키>|off <대화키>|effort <대화키> <강도>|new <대화키> [--json]
       Antigravity 중계 플러그인(/gemini-web · /gemini-web-new · /gemini-web-off · /gemini-web-effort) 설치·확인·해제·항상 중계·대화별 제어
@@ -5982,6 +5982,16 @@ mod tests {
         assert!(restart.contains("도움말: teamclaude --help"), "{restart}");
         // A subcommand word before the flag still asks for help (`gemini-mcp install --help`).
         assert!(help("gemini-mcp", &["install", "--help"]).is_some());
+        let gemini_help = help("gemini-mcp", &["--help"]).unwrap();
+        assert!(
+            gemini_help.contains("gemini-mcp accounts [scan|list|usage [<계정>]|"),
+            "{gemini_help}"
+        );
+        let gemini_usage_help = help("gemini-mcp", &["accounts", "usage", "--help"]).unwrap();
+        assert!(
+            gemini_usage_help.contains("usage [<계정>]"),
+            "{gemini_usage_help}"
+        );
         assert!(help("byok", &["rotate", "--shared", "-h"]).is_some());
         // The pool CLI's own help, a help flag after `--`, no flag, an unknown command: no help.
         assert_eq!(help("run", &["--help"]), None);

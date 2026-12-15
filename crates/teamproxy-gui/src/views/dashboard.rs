@@ -1019,7 +1019,10 @@ pub(crate) fn format_gauge_pct(pct: f32) -> String {
     }
 }
 
-fn gauge_widget<'a, R>(mode: AppThemeMode, g: &'a GaugeVm) -> Element<'a, Message, iced::Theme, R>
+pub(crate) fn gauge_widget<'a, R>(
+    mode: AppThemeMode,
+    g: &GaugeVm,
+) -> Element<'a, Message, iced::Theme, R>
 where
     R: iced::advanced::text::Renderer + 'a,
 {
@@ -1034,7 +1037,7 @@ where
 
             let mut col = column![
                 row![
-                    text(&g.label).size(12).color(p.text_muted),
+                    text(g.label.clone()).size(12).color(p.text_muted),
                     space::horizontal(),
                     text(format_gauge_pct(pct)).size(13).color(color),
                 ]
@@ -1045,7 +1048,7 @@ where
             .width(Length::Fill);
 
             if !g.reset_text.is_empty() {
-                col = col.push(text(&g.reset_text).size(11).color(p.text_dim));
+                col = col.push(text(g.reset_text.clone()).size(11).color(p.text_dim));
             }
             col.into()
         }
@@ -1053,9 +1056,9 @@ where
             let note = g.note.as_deref().unwrap_or("데이터 없음");
             column![
                 row![
-                    text(&g.label).size(12).color(p.text_muted),
+                    text(g.label.clone()).size(12).color(p.text_muted),
                     space::horizontal(),
-                    text(note).size(11).color(p.text_dim),
+                    text(note.to_string()).size(11).color(p.text_dim),
                 ]
                 .align_y(Alignment::Center),
                 progress_bar(0.0..=100.0, 0.0)

@@ -26,13 +26,14 @@ pub mod protocol;
 pub mod registration;
 pub mod relay;
 pub mod stream;
+pub mod usage;
 pub mod web;
 
 pub use accounts::{
     AccountHealth, AccountMode, AccountModelSummary, AccountPublicView, AccountRef,
     AccountsRegistry, GeminiWebAccount,
 };
-pub use ego::{EgoProfile, RunGate};
+pub use ego::{EgoProfile, RawUsageResult, RunGate, UsageFetchSpec};
 pub use error::GeminiError;
 pub use images::{ValidatedImage, MAX_IMAGES, MAX_IMAGE_BYTES};
 pub use protocol::{Effort, ThreadContinuation, UploadedAttachment, WebModel};
@@ -40,9 +41,17 @@ pub use relay::{
     EffortCommandArgs, ModelShortcut, RelaySessionState, RelayStatus, RelayThreadState,
     ShortcutCommandArgs,
 };
+pub use stream::{classify_error_codes, StreamErrorClass};
+pub use usage::{
+    format_disabled_modes_ko, format_quota_reached_ko, format_reset_remaining_ko,
+    format_reset_time_ko, format_usage_summary_ko, AccountUsage, BudgetWarningLevel,
+    DisabledModeInfo, ParsedModeQuota, ParsedUsagePage, QuotaScope, UsagePct, UsageWindow,
+    GEMINI_USAGE_STALE_MS,
+};
 pub use web::{
-    connect_check, scan_ego_accounts, GeminiWeb, ModelsResult, ScanResult, ThreadKind, TurnAnswer,
-    TurnError, TurnRequest, TASK_TIMEOUT,
+    connect_check, refresh_ego_usage, scan_ego_accounts, AccountUsageOutcome, GeminiWeb,
+    ModelsResult, ScanResult, ThreadKind, TurnAnswer, TurnError, TurnRequest, UsageRefreshResult,
+    TASK_TIMEOUT,
 };
 
 /// Where the EGO browser is installed from (shown when `ego-browser` is not found).

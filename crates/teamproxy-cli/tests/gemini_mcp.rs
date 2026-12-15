@@ -4,6 +4,7 @@
 //! temp path.
 
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -26,7 +27,10 @@ use teamproxy_core::gemini_mcp::registration::{self, SERVE_ARGS, SERVER_NAME};
 use teamproxy_core::gemini_mcp::relay::{
     self, RelaySessionState, RelayThreadState, BASE_SKILL_NEW, RELAY_AGENT_NAME,
 };
-use teamproxy_core::gemini_mcp::{ThreadKind, MAX_IMAGES};
+use teamproxy_core::gemini_mcp::{
+    AccountUsage, BudgetWarningLevel, DisabledModeInfo, GeminiError, QuotaScope, ThreadKind,
+    UsagePct, UsageWindow, MAX_IMAGES,
+};
 use teamproxy_testkit::{wait_child, wait_until, within};
 
 // ── Fake web ─────────────────────────────────────────────────────────────
@@ -76,6 +80,7 @@ fn fake_account_for(selector: Option<&str>) -> (AccountMode, Option<AccountRef>)
                 profile_name: "베타".to_string(),
                 masked_email: "be…@example.com".to_string(),
                 mode: AccountMode::Chat,
+                usage: None,
             }),
         ),
         Some("Profile A") | Some("1") => (
@@ -86,10 +91,21 @@ fn fake_account_for(selector: Option<&str>) -> (AccountMode, Option<AccountRef>)
                 profile_name: "알파".to_string(),
                 masked_email: "al…@example.com".to_string(),
                 mode: AccountMode::Agent,
+                usage: None,
             }),
         ),
         _ => (AccountMode::Agent, None),
     }
+}
+
+fn attach_usage(
+    mut acc_ref: Option<AccountRef>,
+    usages: &HashMap<String, AccountUsage>,
+) -> Option<AccountRef> {
+    if let Some(acc) = acc_ref.as_mut() {
+        acc.usage = usages.get(&acc.profile_id).cloned();
+    }
+    acc_ref
 }
 
 /// Prompt `hold` waits for a `release` permit (like a turn waiting for the browser), `approve`
@@ -102,6 +118,7 @@ struct FakeWeb {
     hold_models: Arc<AtomicBool>,
     has_registry: bool,
     accounts: Vec<AccountPublicView>,
+    account_usages: HashMap<String, AccountUsage>,
 }
 
 impl FakeWeb {
@@ -113,6 +130,7 @@ impl FakeWeb {
             hold_models: Arc::default(),
             has_registry: false,
             accounts: Vec::new(),
+            account_usages: HashMap::new(),
         }
     }
 }
@@ -140,12 +158,14 @@ impl WebBackend for FakeWeb {
         let calls = self.calls.clone();
         let release = self.release.clone();
         let hold = self.hold_models.load(Ordering::SeqCst);
+        let account_usages = self.account_usages.clone();
         Box::pin(async move {
             let mut probe = DropProbe { calls: calls.clone(), armed: true };
             if hold {
                 release.acquire().await.unwrap().forget();
             }
             let (mode, acc_ref) = fake_account_for(account.as_deref());
+            let acc_ref = attach_usage(acc_ref, &account_usages);
             let models = if mode == AccountMode::Chat {
                 vec![json!({"id": "m-chat", "title": "Chat Fast"})]
             } else {
@@ -179,12 +199,14 @@ impl WebBackend for FakeWeb {
             .push(req.clone());
         let calls = self.calls.clone();
         let release = self.release.clone();
+        let account_usages = self.account_usages.clone();
         Box::pin(async move {
             let mut probe = DropProbe { calls: calls.clone(), armed: true };
             if req.prompt == "hold" {
                 release.acquire().await.unwrap().forget();
             }
             let (mode, acc_ref) = fake_account_for(req.account.as_deref());
+            let acc_ref = attach_usage(acc_ref, &account_usages);
             let out = send(&calls, &check).and_then(|()| match req.prompt.as_str() {
                 "hold" => Ok(WebReply {
                     mode,
@@ -202,6 +224,29 @@ impl WebBackend for FakeWeb {
                     WebFailure::new("rate_limited", "요청이 너무 많습니다")
                         .with_context(Some(mode), acc_ref),
                 ),
+                "quota_query" => {
+                    let err = GeminiError::QuotaExhausted {
+                        scope: QuotaScope::Query,
+                        reset_at_ms: Some(teamproxy_core::config::now_ms() + 90 * 60_000),
+                        codes: vec![1037],
+                    };
+                    Err(WebFailure::new(err.kind(), err.to_string())
+                        .with_context(Some(mode), acc_ref))
+                }
+                "quota_agent" => {
+                    let err = GeminiError::QuotaExhausted {
+                        scope: QuotaScope::Agent,
+                        reset_at_ms: Some(teamproxy_core::config::now_ms() + 120 * 60_000),
+                        codes: vec![1173],
+                    };
+                    Err(WebFailure::new(err.kind(), err.to_string())
+                        .with_context(Some(mode), acc_ref))
+                }
+                "overloaded" => {
+                    let err = GeminiError::Overloaded { codes: vec![1088] };
+                    Err(WebFailure::new(err.kind(), err.to_string())
+                        .with_context(Some(mode), acc_ref))
+                }
                 "fail_unknown" => Err(WebFailure::new("no_usable_account", "쓸 수 있는 계정이 없습니다")),
                 "continue_thread" => Ok(WebReply {
                     mode,
@@ -320,6 +365,7 @@ fn seed_test_accounts(path: &Path) -> (String, String, AccountsRegistry) {
                         mode_category: None,
                     },
                 ],
+                usage: None,
             },
             GeminiWebAccount {
                 profile_id: "Profile B".to_string(),
@@ -339,6 +385,7 @@ fn seed_test_accounts(path: &Path) -> (String, String, AccountsRegistry) {
                     english_title: Some("Chat Fast".to_string()),
                     mode_category: None,
                 }],
+                usage: None,
             },
         ],
     };
@@ -2694,4 +2741,447 @@ fn cli_relay_hook_handles_new_command_and_mentions_thread_and_images() {
     assert!(msg.contains("같은 Gemini 웹 대화를 이어 가세요"), "{msg}");
     assert!(msg.contains("images") && msg.contains("이미지를 첨부했으면"), "{msg}");
     assert!(msg.contains(&format!("/{BASE_SKILL_NEW}")), "{msg}");
+}
+
+// ── Usage surface (MCP & CLI) and quota / overloaded error hints ─────────
+
+fn sample_account_usage(now: i64) -> AccountUsage {
+    AccountUsage {
+        five_hour: Some(UsageWindow {
+            percent_used: UsagePct::from_bps(2_550),
+            remaining_credits: Some(745),
+            reset_at_ms: Some(now + 2 * 3_600_000),
+        }),
+        weekly: Some(UsageWindow {
+            percent_used: UsagePct::from_bps(125),
+            remaining_credits: Some(24_688),
+            reset_at_ms: Some(now + 3 * 86_400_000),
+        }),
+        daily_remaining: Some(18),
+        subscription_tier: Some("AI_ULTRA".to_string()),
+        disabled_modes: vec![DisabledModeInfo {
+            mode_category: "MODE_CATEGORY_PRO".to_string(),
+            disabled_thinking_levels: vec!["THINKING_LEVEL_DEEP_THINK".to_string()],
+            hosts: vec!["agent".to_string()],
+            refill_at_ms: Some(now + 3_600_000),
+        }],
+        refill_at_ms: Some(now + 3_600_000),
+        budget_warning: BudgetWarningLevel::Low,
+        fetched_at_ms: now,
+        last_error: None,
+        quota_limited_until_ms: None,
+        quota_limited_scope: None,
+    }
+}
+
+#[tokio::test]
+async fn status_and_models_expose_account_usage_without_leaking_secrets_or_paths() {
+    let defs = tool_definitions();
+    let status_def = defs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "gemini_status")
+        .unwrap();
+    let status_desc = status_def["description"].as_str().unwrap();
+    assert!(
+        status_desc.contains("사용량") && status_desc.contains("usage"),
+        "{status_desc}"
+    );
+    let models_def = defs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "gemini_models")
+        .unwrap();
+    let models_desc = models_def["description"].as_str().unwrap();
+    assert!(
+        models_desc.contains("가린 이메일")
+            && models_desc.contains("사용량")
+            && models_desc.contains("usage"),
+        "{models_desc}"
+    );
+
+    let now = teamproxy_core::config::now_ms();
+    let usage = sample_account_usage(now);
+    let reg_dir = tempfile::tempdir().unwrap();
+    let accounts_path = reg_dir.path().join("usage-secret-dir").join("gemini-web-accounts.json");
+    let (hash_a, hash_b, mut reg) = seed_test_accounts(&accounts_path);
+    reg.accounts[0].usage = Some(usage.clone());
+    AccountsRegistry::write(&accounts_path, &reg).unwrap();
+    let hashes = [hash_a.as_str(), hash_b.as_str()];
+
+    // Setup FakeWeb with both public_views and account_usages populated.
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("gemini").join("config").join("mcp_config.json");
+    let exe = dir.path().join("bin").join("teamproxy");
+    registration::register(&config, &exe).unwrap();
+    let mut web = FakeWeb::new();
+    web.has_registry = true;
+    web.accounts = reg.public_views();
+    web.account_usages.insert("Profile A".to_string(), usage);
+    let service = Arc::new(GeminiService::new(
+        Arc::new(web),
+        Gate::new(config.clone(), exe.clone()),
+        Limits::default(),
+    ));
+
+    // 1. `gemini_status` exposes full structured usage and leaks nothing.
+    let status_raw = call(&service, "gemini_status", json!({})).await;
+    let st = structured(&status_raw);
+    assert_eq!(st["has_accounts_registry"], true);
+    let acc0_usage = &st["accounts"][0]["usage"];
+    assert_eq!(acc0_usage["fiveHour"]["percentUsed"], 25.5);
+    assert_eq!(acc0_usage["fiveHour"]["remainingCredits"], 745);
+    assert_eq!(acc0_usage["fiveHour"]["resetAtMs"], now + 2 * 3_600_000);
+    assert_eq!(acc0_usage["weekly"]["percentUsed"], 1.25);
+    assert_eq!(acc0_usage["weekly"]["remainingCredits"], 24_688);
+    assert_eq!(acc0_usage["weekly"]["resetAtMs"], now + 3 * 86_400_000);
+    assert_eq!(acc0_usage["dailyRemaining"], 18);
+    assert_eq!(acc0_usage["subscriptionTier"], "AI_ULTRA");
+    assert_eq!(acc0_usage["disabledModes"][0]["modeCategory"], "MODE_CATEGORY_PRO");
+    assert_eq!(
+        acc0_usage["disabledModes"][0]["disabledThinkingLevels"],
+        json!(["THINKING_LEVEL_DEEP_THINK"])
+    );
+    assert_eq!(acc0_usage["disabledModes"][0]["hosts"], json!(["agent"]));
+    assert_eq!(acc0_usage["fetchedAtMs"], now);
+    assert!(st["accounts"][1].get("usage").is_none());
+    assert_no_account_leaks(&status_raw.to_string(), &accounts_path, &hashes);
+
+    // 2. `gemini_models` exposes `account.usage` for the selected account with zero leaks.
+    let models_raw = call(&service, "gemini_models", json!({"account": "Profile A"})).await;
+    let models_s = structured(&models_raw);
+    assert_eq!(models_s["account"]["profile_id"], "Profile A");
+    assert_eq!(models_s["account"]["masked_email"], "al…@example.com");
+    let m_usage = &models_s["account"]["usage"];
+    assert_eq!(m_usage["fiveHour"]["percentUsed"], 25.5);
+    assert_eq!(m_usage["weekly"]["percentUsed"], 1.25);
+    assert_eq!(m_usage["dailyRemaining"], 18);
+    assert_eq!(m_usage["disabledModes"][0]["modeCategory"], "MODE_CATEGORY_PRO");
+    assert_eq!(m_usage["fetchedAtMs"], now);
+    assert_no_account_leaks(&models_raw.to_string(), &accounts_path, &hashes);
+
+    // Account without usage omits the field cleanly.
+    let models_b = call(&service, "gemini_models", json!({"account": "2"})).await;
+    assert!(structured(&models_b)["account"].get("usage").is_none());
+
+    // 3. Real `serve` subprocess reading seeded `accounts.json` surfaces `usage` with zero leaks.
+    let home = tempfile::tempdir().unwrap();
+    let serve_cfg = home.path().join("mcp_config.json");
+    let mut child = cli(home.path(), &serve_cfg, &["agy", "gemini-mcp", "serve"])
+        .env(accounts::ACCOUNTS_ENV, &accounts_path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        let req = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "gemini_status", "arguments": {}}});
+        writeln!(stdin, "{req}").unwrap();
+    }
+    let out = wait_child(child);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_no_account_leaks(&stdout, &accounts_path, &hashes);
+    assert_no_account_leaks(&stderr, &accounts_path, &hashes);
+    let reply: Value = serde_json::from_str(stdout.trim()).unwrap();
+    let live_usage = &reply["result"]["structuredContent"]["accounts"][0]["usage"];
+    assert_eq!(live_usage["fiveHour"]["percentUsed"], 25.5);
+    assert_eq!(live_usage["weekly"]["percentUsed"], 1.25);
+    assert_eq!(live_usage["dailyRemaining"], 18);
+    assert_eq!(live_usage["disabledModes"][0]["modeCategory"], "MODE_CATEGORY_PRO");
+    assert_eq!(live_usage["fetchedAtMs"], now);
+}
+
+#[tokio::test]
+async fn task_errors_surface_quota_exhausted_agent_quota_and_overloaded_with_hints() {
+    let s = setup();
+    let svc = &s.service;
+
+    const EXPECTED_QUOTA_HINT: &str = "계정 사용 한도에 도달했습니다 — 오류 문구의 초기화 시각 이후에 다시 시도하거나 다른 계정을 사용하세요. / Account quota reached: retry after the reset time shown in the error or switch accounts.";
+
+    // 1. General query quota exhausted (`quota_exhausted`).
+    let q_start = call(
+        svc,
+        "gemini_task_start",
+        json!({"prompt": "quota_query", "account": "Profile A", "wait_seconds": 25}),
+    )
+    .await;
+    let q = structured(&q_start);
+    assert_eq!(q["status"], "failed");
+    assert_eq!(q["error"]["type"], "quota_exhausted");
+    let q_msg = q["error"]["message"].as_str().unwrap();
+    assert!(
+        q_msg.contains("한도 도달 · ") && q_msg.contains("(오류 코드 1037)"),
+        "{q_msg}"
+    );
+    assert_eq!(q["hint"], EXPECTED_QUOTA_HINT);
+    assert_eq!(q["mode"], "agent");
+    assert_eq!(q["account"]["profile_id"], "Profile A");
+
+    let q_poll = call(svc, "gemini_task_status", json!({"task_id": q["task_id"]})).await;
+    let qp = structured(&q_poll);
+    assert_eq!(qp["error"]["type"], "quota_exhausted");
+    assert_eq!(qp["error"]["message"], q_msg);
+    assert_eq!(qp["hint"], EXPECTED_QUOTA_HINT);
+
+    // 2. Remy agent quota exhausted (`agent_quota_exhausted`).
+    let a_start = call(
+        svc,
+        "gemini_task_start",
+        json!({"prompt": "quota_agent", "account": "Profile A", "wait_seconds": 25}),
+    )
+    .await;
+    let a = structured(&a_start);
+    assert_eq!(a["status"], "failed");
+    assert_eq!(a["error"]["type"], "agent_quota_exhausted");
+    let a_msg = a["error"]["message"].as_str().unwrap();
+    assert!(
+        a_msg.contains("에이전트(Remy) 한도 도달 · ") && a_msg.contains("(오류 코드 1173)"),
+        "{a_msg}"
+    );
+    assert_eq!(a["hint"], EXPECTED_QUOTA_HINT);
+
+    let a_poll = call(svc, "gemini_task_status", json!({"task_id": a["task_id"]})).await;
+    let ap = structured(&a_poll);
+    assert_eq!(ap["error"]["type"], "agent_quota_exhausted");
+    assert_eq!(ap["error"]["message"], a_msg);
+    assert_eq!(ap["hint"], EXPECTED_QUOTA_HINT);
+
+    // 3. Transient capacity overload (`overloaded`).
+    let o_start = call(
+        svc,
+        "gemini_task_start",
+        json!({"prompt": "overloaded", "account": "2", "wait_seconds": 25}),
+    )
+    .await;
+    let o = structured(&o_start);
+    assert_eq!(o["status"], "failed");
+    assert_eq!(o["error"]["type"], "overloaded");
+    let o_msg = o["error"]["message"].as_str().unwrap();
+    assert!(
+        o_msg.contains("일시 과부하 상태입니다") && o_msg.contains("(오류 코드 1088)"),
+        "{o_msg}"
+    );
+    let o_hint = o["hint"].as_str().expect("overloaded hint");
+    assert!(
+        o_hint.contains("과부하") && o_hint.contains("temporarily overloaded"),
+        "{o_hint}"
+    );
+    assert_eq!(o["mode"], "chat");
+    assert_eq!(o["account"]["profile_id"], "Profile B");
+
+    let o_poll = call(svc, "gemini_task_status", json!({"task_id": o["task_id"]})).await;
+    let op = structured(&o_poll);
+    assert_eq!(op["error"]["type"], "overloaded");
+    assert_eq!(op["error"]["message"], o_msg);
+    assert_eq!(op["hint"], o_hint);
+}
+
+#[test]
+fn cli_accounts_list_surfaces_usage_and_accounts_usage_help_and_errors() {
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join("mcp_config.json");
+    let accounts_path = home.path().join("usage-cli-secret").join("gemini-web-accounts.json");
+    let real_bin = std::fs::canonicalize(bin()).unwrap();
+
+    // 1. `gemini-mcp --help` and `accounts usage --help` advertise `usage [<계정>]`.
+    for args in [
+        &["agy", "gemini-mcp", "--help"][..],
+        &["agy", "gemini-mcp", "accounts", "usage", "--help"][..],
+    ] {
+        let (code, stdout, stderr) = run_text(home.path(), &config, args);
+        assert_eq!(code, 0, "{args:?}: stderr={stderr}");
+        assert!(stdout.contains("usage [<계정>]"), "{args:?}: {stdout}");
+        assert!(stdout.contains("사용량 조회"), "{args:?}: {stdout}");
+    }
+
+    // 2. Missing EGO browser -> `ego_unavailable` error.
+    let (code, no_ego) = run_json(
+        home.path(),
+        &config,
+        &["agy", "gemini-mcp", "accounts", "usage", "--json"],
+    );
+    assert_eq!(code, 1, "{no_ego}");
+    assert_eq!(no_ego["ok"], false);
+    assert_eq!(no_ego["error"], "ego_unavailable");
+
+    // 3. Too many arguments -> `usage` error with updated ACCOUNTS_USAGE.
+    let (code, extra_args) = run_json(
+        home.path(),
+        &config,
+        &["agy", "gemini-mcp", "accounts", "usage", "ProfileA", "extra", "--json"],
+    );
+    assert_eq!(code, 1, "{extra_args}");
+    assert_eq!(extra_args["ok"], false);
+    assert_eq!(extra_args["error"], "usage");
+    assert!(
+        extra_args["message"]
+            .as_str()
+            .unwrap()
+            .contains("usage [<계정>]"),
+        "{extra_args}"
+    );
+
+    // 4. Missing registry (with a runnable dummy EGO path so `discover()` reaches `read()`):
+    //    both JSON and text fail cleanly with `account_not_found` and never leak the path.
+    let run_with_dummy_ego = |args: &[&str]| -> (i32, String, String) {
+        let out = wait_child(
+            cli(home.path(), &config, args)
+                .env(accounts::ACCOUNTS_ENV, &accounts_path)
+                .env(teamproxy_platform::EGO_BROWSER_ENV, &real_bin)
+                .spawn()
+                .unwrap(),
+        );
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    let (code, out, err) =
+        run_with_dummy_ego(&["agy", "gemini-mcp", "accounts", "usage", "--json"]);
+    assert_eq!(code, 1, "stdout={out} stderr={err}");
+    let v: Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["error"], "account_not_found");
+    assert!(
+        v["message"]
+            .as_str()
+            .unwrap()
+            .contains("등록된 Gemini 웹 계정이 없습니다"),
+        "{v}"
+    );
+    assert_no_account_leaks(&out, &accounts_path, &[]);
+    assert_no_account_leaks(&err, &accounts_path, &[]);
+
+    let (code, out, err) = run_with_dummy_ego(&["agy", "gemini-mcp", "accounts", "usage"]);
+    assert_eq!(code, 1, "stdout={out} stderr={err}");
+    assert!(err.contains("등록된 Gemini 웹 계정이 없습니다"), "{err}");
+    assert_no_account_leaks(&out, &accounts_path, &[]);
+    assert_no_account_leaks(&err, &accounts_path, &[]);
+
+    // 5. Seed accounts without usage: `accounts list` keeps single-line format without `사용량:`.
+    let (hash_a, hash_b, mut reg) = seed_test_accounts(&accounts_path);
+    let hashes = [hash_a.as_str(), hash_b.as_str()];
+    let (code, list_no_usage, err) = {
+        let out = wait_child(
+            cli(home.path(), &config, &["agy", "gemini-mcp", "accounts", "list"])
+                .env(accounts::ACCOUNTS_ENV, &accounts_path)
+                .spawn()
+                .unwrap(),
+        );
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    assert_eq!(code, 0, "stderr={err}");
+    assert!(
+        !list_no_usage.contains("사용량:"),
+        "accounts without usage must keep single-line format: {list_no_usage}"
+    );
+    assert_no_account_leaks(&list_no_usage, &accounts_path, &hashes);
+
+    // 6. Seed usage on Profile A only: `accounts list` (text & JSON) surfaces usage with zero leaks.
+    let now = teamproxy_core::config::now_ms();
+    reg.accounts[0].usage = Some(sample_account_usage(now));
+    AccountsRegistry::write(&accounts_path, &reg).unwrap();
+
+    let (code, list_txt, list_err) = {
+        let out = wait_child(
+            cli(home.path(), &config, &["agy", "gemini-mcp", "accounts", "list"])
+                .env(accounts::ACCOUNTS_ENV, &accounts_path)
+                .spawn()
+                .unwrap(),
+        );
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    assert_eq!(code, 0, "stderr={list_err}");
+    assert_eq!(
+        list_txt.matches("  사용량: ").count(),
+        1,
+        "only Profile A has usage: {list_txt}"
+    );
+    assert!(
+        list_txt.contains("5시간 25.5%")
+            && list_txt.contains("주간 1.25%")
+            && list_txt.contains("일일 남음 18회")
+            && list_txt.contains("잠긴 모드:")
+            && list_txt.contains("확인 "),
+        "{list_txt}"
+    );
+    assert_no_account_leaks(&list_txt, &accounts_path, &hashes);
+    assert_no_account_leaks(&list_err, &accounts_path, &hashes);
+
+    let (code, list_json_out, list_json_err) = {
+        let out = wait_child(
+            cli(
+                home.path(),
+                &config,
+                &["agy", "gemini-mcp", "accounts", "list", "--json"],
+            )
+            .env(accounts::ACCOUNTS_ENV, &accounts_path)
+            .spawn()
+            .unwrap(),
+        );
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    assert_eq!(code, 0, "stderr={list_json_err}");
+    let listed: Value = serde_json::from_str(list_json_out.trim()).unwrap();
+    assert_eq!(listed["ok"], true);
+    assert_eq!(listed["has_registry"], true);
+    assert_eq!(listed["accounts"][0]["usage"]["fiveHour"]["percentUsed"], 25.5);
+    assert_eq!(listed["accounts"][0]["usage"]["weekly"]["percentUsed"], 1.25);
+    assert_eq!(listed["accounts"][0]["usage"]["dailyRemaining"], 18);
+    assert_eq!(
+        listed["accounts"][0]["usage"]["disabledModes"][0]["modeCategory"],
+        "MODE_CATEGORY_PRO"
+    );
+    assert_eq!(listed["accounts"][0]["usage"]["fetchedAtMs"], now);
+    assert!(listed["accounts"][1].get("usage").is_none());
+    assert_no_account_leaks(&list_json_out, &accounts_path, &hashes);
+    assert_no_account_leaks(&list_json_err, &accounts_path, &hashes);
+
+    // 7. Unknown account selector on `accounts usage` fails with `account_not_found` and zero leaks.
+    let (code, out, err) = run_with_dummy_ego(&[
+        "agy",
+        "gemini-mcp",
+        "accounts",
+        "usage",
+        "NoSuchProfile",
+        "--json",
+    ]);
+    assert_eq!(code, 1, "stdout={out} stderr={err}");
+    let missing: Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(missing["ok"], false);
+    assert_eq!(missing["error"], "account_not_found");
+    assert_no_account_leaks(&out, &accounts_path, &hashes);
+    assert_no_account_leaks(&err, &accounts_path, &hashes);
+
+    // 8. Broken registry JSON on `accounts usage` fails without leaking the file path.
+    std::fs::write(&accounts_path, "{broken").unwrap();
+    let (code, out, err) =
+        run_with_dummy_ego(&["agy", "gemini-mcp", "accounts", "usage", "--json"]);
+    assert_eq!(code, 1, "stdout={out} stderr={err}");
+    let broken: Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(broken["ok"], false);
+    assert_eq!(broken["error"], "needs_user");
+    assert_no_account_leaks(&out, &accounts_path, &hashes);
+    assert_no_account_leaks(&err, &accounts_path, &hashes);
+    assert!(
+        !out.contains("usage-cli-secret") && !err.contains("usage-cli-secret"),
+        "registry folder path leaked: stdout={out} stderr={err}"
+    );
 }

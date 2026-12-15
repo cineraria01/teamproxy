@@ -32,7 +32,7 @@ use teamproxy_core::gemini_mcp::accounts::{
 };
 use teamproxy_core::gemini_mcp::registration::{self as gemini_registration, Registration};
 use teamproxy_core::gemini_mcp::relay::{self as gemini_relay, RelayStatus};
-use teamproxy_core::gemini_mcp::{GeminiError, RelaySessionState, ScanResult};
+use teamproxy_core::gemini_mcp::{GeminiError, RelaySessionState, ScanResult, UsageRefreshResult};
 use teamproxy_core::lifecycle::{RestartPlan, SyncOutcome};
 use teamproxy_core::subscription::normalize_subscription_cancellation;
 use teamproxy_core::metrics::HostTracker;
@@ -199,7 +199,7 @@ impl PoolUsageSummary {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct GaugeVm {
     pub label: String,
     pub percent: Option<f32>,
@@ -5143,6 +5143,19 @@ pub enum GeminiAccountsScanOutcome {
     Failed(String),
 }
 
+/// Result of the "사용량 새로고침" button on the Gemini web MCP card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GeminiUsageRefreshOutcome {
+    Done {
+        accounts: Vec<AccountPublicView>,
+        total: usize,
+        updated: usize,
+        failed: usize,
+    },
+    Unavailable(String),
+    Failed(String),
+}
+
 /// Result of the "EGO 연결 확인" button.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EgoCheckOutcome {
@@ -5302,6 +5315,34 @@ pub(crate) fn format_gemini_scan_summary(
         }
     }
     (parts.join(" · "), setup.has_error())
+}
+
+/// Formats the single status line shared by the usage-refresh toast and the Gemini web MCP card.
+/// Returns `(line, is_error)`.
+pub(crate) fn format_gemini_usage_refresh_summary(
+    total: usize,
+    updated: usize,
+    failed: usize,
+) -> (String, bool) {
+    if total == 0 {
+        return ("사용량을 확인할 등록 계정이 없습니다.".to_string(), false);
+    }
+    if failed == 0 {
+        return (
+            format!("사용량 새로고침 완료 · {updated}/{total}개 갱신"),
+            false,
+        );
+    }
+    if updated == 0 {
+        return (
+            format!("사용량을 읽지 못함 · 실패 {failed}/{total}개"),
+            true,
+        );
+    }
+    (
+        format!("사용량 일부 갱신 · 성공 {updated}/{total} · 실패 {failed}"),
+        true,
+    )
 }
 
 /// Idempotent post-scan setup (MCP registration + Antigravity relay plugin install/refresh).
@@ -5528,6 +5569,31 @@ pub(crate) fn scan_outcome_from_result(
     scan_outcome_from_result_with_setup(result, GeminiScanSetupRun::default())
 }
 
+/// Maps the core usage refresh result into the card outcome, scrubbing any local paths or secrets.
+pub(crate) fn usage_refresh_outcome_from_result(
+    result: Result<UsageRefreshResult, GeminiError>,
+) -> GeminiUsageRefreshOutcome {
+    match result {
+        Ok(res) => GeminiUsageRefreshOutcome::Done {
+            accounts: res.registry.public_views(),
+            total: res.total,
+            updated: res.updated,
+            failed: res.failed,
+        },
+        Err(e @ GeminiError::EgoUnavailable) => {
+            GeminiUsageRefreshOutcome::Unavailable(e.to_string())
+        }
+        Err(e) => {
+            let accounts_path = gemini_accounts::accounts_path();
+            GeminiUsageRefreshOutcome::Failed(scrub_gemini_error(
+                e.to_string(),
+                &[accounts_path.as_path()],
+                "계정 등록부",
+            ))
+        }
+    }
+}
+
 pub(crate) fn set_gemini_account_enabled_at(
     path: &Path,
     profile_id: &str,
@@ -5670,6 +5736,13 @@ pub async fn gemini_accounts_scan() -> GeminiAccountsScanOutcome {
         }
         Err(err) => scan_outcome_from_result(Err(err)),
     }
+}
+
+/// "사용량 새로고침": only ever runs from the card button (never from background ticks).
+pub async fn gemini_usage_refresh() -> GeminiUsageRefreshOutcome {
+    usage_refresh_outcome_from_result(
+        teamproxy_core::gemini_mcp::refresh_ego_usage(None, true).await,
+    )
 }
 
 /// Enables or disables one registered Gemini web account and returns updated public views.
@@ -8139,6 +8212,7 @@ mod tests {
                     status_reason: String::new(),
                     last_checked_ms: 1_700_000_000_000,
                     models: Vec::new(),
+                    usage: None,
                 },
                 GeminiWebAccount {
                     profile_id: "Profile B".to_string(),
@@ -8153,6 +8227,7 @@ mod tests {
                     status_reason: "로그인 필요".to_string(),
                     last_checked_ms: 1_700_000_000_000,
                     models: Vec::new(),
+                    usage: None,
                 },
             ],
         };
@@ -9061,5 +9136,69 @@ mod tests {
         let err_tray = toggle_gemini_relay_default_at(&broken_cfg, None).unwrap_err();
         assert!(!err_tray.contains(&dir.display().to_string()), "path leaked: {err_tray}");
         assert_eq!(std::fs::read_to_string(&broken_path).unwrap(), "{broken json");
+    }
+
+    #[test]
+    fn gemini_usage_refresh_outcome_maps_done_unavailable_failed_and_scrubs() {
+        let done = usage_refresh_outcome_from_result(Ok(UsageRefreshResult {
+            registry: AccountsRegistry::default(),
+            total: 2,
+            updated: 1,
+            failed: 1,
+            results: Vec::new(),
+        }));
+        assert_eq!(
+            done,
+            GeminiUsageRefreshOutcome::Done {
+                accounts: Vec::new(),
+                total: 2,
+                updated: 1,
+                failed: 1,
+            }
+        );
+
+        let unavailable = usage_refresh_outcome_from_result(Err(GeminiError::EgoUnavailable));
+        assert!(matches!(unavailable, GeminiUsageRefreshOutcome::Unavailable(_)));
+
+        let accounts_path = gemini_accounts::accounts_path();
+        let leaked = format!(
+            "읽기 실패 {} Bearer secret-token-1234567890",
+            accounts_path.display()
+        );
+        let failed = usage_refresh_outcome_from_result(Err(GeminiError::InvalidRequest(leaked)));
+        match failed {
+            GeminiUsageRefreshOutcome::Failed(msg) => {
+                assert!(
+                    !msg.contains(&accounts_path.display().to_string()),
+                    "accounts path leaked: {msg}"
+                );
+                assert!(
+                    !msg.contains("secret-token-1234567890"),
+                    "bearer token leaked: {msg}"
+                );
+                assert!(msg.contains("계정 등록부"), "expected scrubbed placeholder: {msg}");
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn format_gemini_usage_refresh_summary_covers_all_counts() {
+        assert_eq!(
+            format_gemini_usage_refresh_summary(0, 0, 0),
+            ("사용량을 확인할 등록 계정이 없습니다.".to_string(), false)
+        );
+        assert_eq!(
+            format_gemini_usage_refresh_summary(2, 2, 0),
+            ("사용량 새로고침 완료 · 2/2개 갱신".to_string(), false)
+        );
+        assert_eq!(
+            format_gemini_usage_refresh_summary(3, 2, 1),
+            ("사용량 일부 갱신 · 성공 2/3 · 실패 1".to_string(), true)
+        );
+        assert_eq!(
+            format_gemini_usage_refresh_summary(2, 0, 2),
+            ("사용량을 읽지 못함 · 실패 2/2개".to_string(), true)
+        );
     }
 }

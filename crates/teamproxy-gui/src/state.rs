@@ -4,8 +4,8 @@ use crate::backend::{
     self, AccountCardVm, AlwaysOnOutcome, ByokActionOutcome, CliInstallResultVm,
     DashboardSnapshot, EgoCheckOutcome, ExternalCliScan, ExternalCliStatusVm,
     GeminiAccountsScanOutcome, GeminiMcpRegistration, GeminiMcpStatusVm, GeminiScanSetupOutcome,
-    InstallViewState, LoginStreamEvent, PoolDetailSnapshot, PoolOverview, SelfUpdatePhase,
-    SelfUpdateProgress, SharedByokViewState, APP_VERSION,
+    GeminiUsageRefreshOutcome, InstallViewState, LoginStreamEvent, PoolDetailSnapshot,
+    PoolOverview, SelfUpdatePhase, SelfUpdateProgress, SharedByokViewState, APP_VERSION,
 };
 use crate::theme::AppThemeMode;
 use crate::tray::{self, SystemTrayHandle, TrayCommand};
@@ -597,6 +597,21 @@ pub enum GeminiAccountsScanState {
     Failed(String),
 }
 
+/// "사용량 새로고침" state on the Gemini web MCP card.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum GeminiUsageRefreshState {
+    #[default]
+    Idle,
+    Refreshing,
+    Done {
+        total: usize,
+        updated: usize,
+        failed: usize,
+    },
+    Unavailable(String),
+    Failed(String),
+}
+
 /// Google screen "Gemini 웹 MCP" card. Selecting the Google pool only reads the registration,
 /// saved accounts registry, EGO install lookup, and relay status (never writes, never starts EGO);
 /// writes, EGO check, account scan, and relay install/uninstall run only from buttons.
@@ -615,6 +630,7 @@ pub struct GeminiMcpUi {
     /// `None` until the first read or scan finishes.
     pub accounts: Option<Result<Vec<AccountPublicView>, String>>,
     pub accounts_scan: GeminiAccountsScanState,
+    pub usage_refresh: GeminiUsageRefreshState,
     /// Account enable/priority edit in flight (prevents stacked clicks).
     pub account_busy: bool,
     /// `None` until the first read or relay action finishes.
@@ -643,25 +659,35 @@ impl GeminiMcpUi {
         Some(self.seq)
     }
 
+    fn is_usage_refreshing(&self) -> bool {
+        matches!(self.usage_refresh, GeminiUsageRefreshState::Refreshing)
+    }
+
     pub fn apply_status(&mut self, seq: u64, status: GeminiMcpStatusVm) {
         if seq != self.seq {
             return;
         }
         self.reading = false;
         let scanning = matches!(self.accounts_scan, GeminiAccountsScanState::Scanning);
+        let refreshing = self.is_usage_refreshing();
         if !scanning {
             self.registration = Some(status.registration);
         }
-        // A finished check or scan knows better than the path lookup until the next check/scan.
+        // A finished check, scan, or usage refresh knows better than the path lookup until the
+        // next check/scan/refresh.
         if !matches!(self.ego, EgoCheckState::Done(_))
             && !matches!(
                 self.accounts_scan,
                 GeminiAccountsScanState::Done { .. } | GeminiAccountsScanState::Unavailable(_)
             )
+            && !matches!(
+                self.usage_refresh,
+                GeminiUsageRefreshState::Done { .. } | GeminiUsageRefreshState::Unavailable(_)
+            )
         {
             self.ego_installed = Some(status.ego_installed);
         }
-        if !self.account_busy && !scanning {
+        if !self.account_busy && !scanning && !refreshing {
             self.accounts = Some(status.accounts);
         }
         if self.relay_action.is_none() && !scanning {
@@ -699,10 +725,12 @@ impl GeminiMcpUi {
         action
     }
 
-    /// Starts the EGO check unless it or an account scan runs (only the button calls this).
+    /// Starts the EGO check unless it, an account scan, or a usage refresh runs (only the button
+    /// calls this).
     pub fn begin_check(&mut self) -> bool {
         if self.ego == EgoCheckState::Checking
             || matches!(self.accounts_scan, GeminiAccountsScanState::Scanning)
+            || self.is_usage_refreshing()
         {
             return false;
         }
@@ -726,12 +754,13 @@ impl GeminiMcpUi {
         }
     }
 
-    /// Starts an EGO multi-profile scan unless a scan, EGO check, account edit, MCP registration
-    /// write, or relay install/uninstall runs (only the button calls this). Supersedes any
-    /// in-flight status read.
+    /// Starts an EGO multi-profile scan unless a scan, usage refresh, EGO check, account edit,
+    /// MCP registration write, or relay install/uninstall runs (only the button calls this).
+    /// Supersedes any in-flight status read.
     pub fn begin_scan(&mut self) -> bool {
         if matches!(self.accounts_scan, GeminiAccountsScanState::Scanning)
             || self.ego == EgoCheckState::Checking
+            || self.is_usage_refreshing()
             || self.account_busy
             || self.action.is_some()
             || self.relay_action.is_some()
@@ -784,10 +813,57 @@ impl GeminiMcpUi {
         }
     }
 
-    /// Starts an account enable/priority edit unless one or a scan is already running.
-    /// Supersedes any in-flight status read.
+    /// Starts a live usage refresh unless one, an EGO check, an account scan, an account edit,
+    /// or an MCP registration write runs (only the button calls this). Supersedes any in-flight
+    /// status read.
+    pub fn begin_usage_refresh(&mut self) -> bool {
+        if self.is_usage_refreshing()
+            || self.ego == EgoCheckState::Checking
+            || matches!(self.accounts_scan, GeminiAccountsScanState::Scanning)
+            || self.account_busy
+            || self.action.is_some()
+        {
+            return false;
+        }
+        self.invalidate_pending_read();
+        self.usage_refresh = GeminiUsageRefreshState::Refreshing;
+        true
+    }
+
+    pub fn apply_usage_refresh(&mut self, outcome: GeminiUsageRefreshOutcome) {
+        self.invalidate_pending_read();
+        match outcome {
+            GeminiUsageRefreshOutcome::Done {
+                accounts,
+                total,
+                updated,
+                failed,
+            } => {
+                self.ego_installed = Some(true);
+                self.accounts = Some(Ok(accounts));
+                self.usage_refresh = GeminiUsageRefreshState::Done {
+                    total,
+                    updated,
+                    failed,
+                };
+            }
+            GeminiUsageRefreshOutcome::Unavailable(msg) => {
+                self.ego_installed = Some(false);
+                self.usage_refresh = GeminiUsageRefreshState::Unavailable(msg);
+            }
+            GeminiUsageRefreshOutcome::Failed(msg) => {
+                self.usage_refresh = GeminiUsageRefreshState::Failed(msg);
+            }
+        }
+    }
+
+    /// Starts an account enable/priority edit unless one, a scan, or a usage refresh is already
+    /// running. Supersedes any in-flight status read.
     pub fn begin_account_edit(&mut self) -> bool {
-        if self.account_busy || matches!(self.accounts_scan, GeminiAccountsScanState::Scanning) {
+        if self.account_busy
+            || matches!(self.accounts_scan, GeminiAccountsScanState::Scanning)
+            || self.is_usage_refreshing()
+        {
             return false;
         }
         self.invalidate_pending_read();
@@ -1005,6 +1081,8 @@ pub enum Message {
     GeminiOpenEgoInstall,
     GeminiAccountsScan,
     GeminiAccountsScanFinished(GeminiAccountsScanOutcome),
+    GeminiUsageRefresh,
+    GeminiUsageRefreshFinished(GeminiUsageRefreshOutcome),
     GeminiAccountToggle(String, bool),
     GeminiAccountMove(String, usize),
     GeminiAccountEditFinished(Result<Vec<AccountPublicView>, String>),
@@ -2611,6 +2689,30 @@ impl AppState {
                     | GeminiAccountsScanOutcome::Failed(msg) => (msg.clone(), true),
                 };
                 self.gemini_mcp.apply_scan(outcome);
+                self.push_toast(toast_msg, is_error);
+                Task::none()
+            }
+            Message::GeminiUsageRefresh => {
+                if !self.gemini_mcp.begin_usage_refresh() {
+                    return Task::none();
+                }
+                Task::perform(
+                    backend::gemini_usage_refresh(),
+                    Message::GeminiUsageRefreshFinished,
+                )
+            }
+            Message::GeminiUsageRefreshFinished(outcome) => {
+                let (toast_msg, is_error) = match &outcome {
+                    GeminiUsageRefreshOutcome::Done {
+                        total,
+                        updated,
+                        failed,
+                        ..
+                    } => backend::format_gemini_usage_refresh_summary(*total, *updated, *failed),
+                    GeminiUsageRefreshOutcome::Unavailable(msg)
+                    | GeminiUsageRefreshOutcome::Failed(msg) => (msg.clone(), true),
+                };
+                self.gemini_mcp.apply_usage_refresh(outcome);
                 self.push_toast(toast_msg, is_error);
                 Task::none()
             }
@@ -6239,6 +6341,7 @@ mod tests {
             model_count: 2,
             models: Vec::new(),
             last_checked_ms: 1_700_000_000_000,
+            usage: None,
         }
     }
 
@@ -6267,6 +6370,11 @@ mod tests {
             st.gemini_mcp.accounts_scan,
             GeminiAccountsScanState::Idle,
             "no EGO scan without a button"
+        );
+        assert_eq!(
+            st.gemini_mcp.usage_refresh,
+            GeminiUsageRefreshState::Idle,
+            "no EGO usage refresh without a button"
         );
         assert_eq!(st.gemini_mcp.relay_action, None, "no relay action without a button");
         assert!(!st.gemini_mcp.relay_default_busy, "no relay default write without a button");
@@ -6395,6 +6503,11 @@ mod tests {
             GeminiAccountsScanState::Idle,
             "re-check never starts EGO scan"
         );
+        assert_eq!(
+            st.gemini_mcp.usage_refresh,
+            GeminiUsageRefreshState::Idle,
+            "re-check never starts EGO usage refresh"
+        );
         let _ = st.update(Message::GeminiMcpStatusLoaded(2, gemini_status(Registration::Missing)));
         assert_eq!(st.gemini_mcp.registration, Some(Ok(Some(Registration::Missing))));
 
@@ -6417,6 +6530,10 @@ mod tests {
         assert_eq!(st.gemini_mcp.accounts_scan, GeminiAccountsScanState::Scanning);
         assert!(!st.gemini_mcp.begin_scan(), "second scan while running is ignored");
         assert!(!st.gemini_mcp.begin_check(), "EGO check while scanning is ignored");
+        assert!(
+            !st.gemini_mcp.begin_usage_refresh(),
+            "usage refresh while scanning is ignored"
+        );
         assert!(
             st.gemini_mcp.begin_action(GeminiRegAction::Register).is_none(),
             "MCP register while scanning is ignored"
@@ -7157,6 +7274,164 @@ mod tests {
             let cur_gen = st.gemini_mcp.relay_default_gen;
             let _ = st.update(Message::GeminiRelayDefaultSynced(cur_gen, off_state.clone()));
         }
+    }
+
+    #[test]
+    fn usage_refresh_runs_only_from_button_blocks_conflicts_and_transitions_cleanly() {
+        let mut st = AppState::initial();
+        let acc = sample_gemini_account("Profile A", "알파", 1, true);
+
+        // Selecting Google pool and periodic TickRefresh never start EGO usage refresh.
+        let _ = st.update(Message::SelectPool(PoolKind::Agy));
+        assert_eq!(st.gemini_mcp.usage_refresh, GeminiUsageRefreshState::Idle);
+        let read_seq = st.gemini_mcp.seq;
+        let _ = st.update(Message::GeminiMcpStatusLoaded(
+            read_seq,
+            Box::new(GeminiMcpStatusVm {
+                registration: Ok(Some(Registration::Missing)),
+                ego_installed: true,
+                accounts: Ok(vec![acc.clone()]),
+                relay: sample_relay(true, false, false),
+                relay_default: RelaySessionState::default(),
+            }),
+        ));
+        let _ = st.update(Message::TickRefresh);
+        assert_eq!(
+            st.gemini_mcp.usage_refresh,
+            GeminiUsageRefreshState::Idle,
+            "TickRefresh must never trigger EGO usage refresh"
+        );
+
+        // Pre-refresh read is superseded; starting usage refresh prevents overlap with a second
+        // refresh, EGO check, account scan, or account edit.
+        let _ = st.update(Message::GeminiMcpRecheck);
+        let pre_refresh_seq = st.gemini_mcp.seq;
+        assert!(st.gemini_mcp.reading);
+
+        let _ = st.update(Message::GeminiUsageRefresh);
+        assert_eq!(
+            st.gemini_mcp.usage_refresh,
+            GeminiUsageRefreshState::Refreshing
+        );
+        assert!(!st.gemini_mcp.reading, "usage refresh supersedes pending read");
+        assert!(!st.gemini_mcp.begin_usage_refresh(), "second refresh blocked");
+        assert!(!st.gemini_mcp.begin_check(), "EGO check blocked while refreshing");
+        assert!(!st.gemini_mcp.begin_scan(), "account scan blocked while refreshing");
+        assert!(
+            !st.gemini_mcp.begin_account_edit(),
+            "account edit blocked while refreshing"
+        );
+
+        // TickRefresh while refreshing does not disturb state; mid-refresh apply_status does not
+        // overwrite accounts.
+        let _ = st.update(Message::TickRefresh);
+        assert_eq!(
+            st.gemini_mcp.usage_refresh,
+            GeminiUsageRefreshState::Refreshing
+        );
+        let _ = st.update(Message::GeminiMcpRecheck);
+        let mid_refresh_seq = st.gemini_mcp.seq;
+        let _ = st.update(Message::GeminiMcpStatusLoaded(
+            mid_refresh_seq,
+            Box::new(GeminiMcpStatusVm {
+                registration: Ok(Some(Registration::Missing)),
+                ego_installed: true,
+                accounts: Ok(Vec::new()),
+                relay: sample_relay(true, false, false),
+                relay_default: RelaySessionState::default(),
+            }),
+        ));
+        assert_eq!(
+            st.gemini_mcp.accounts,
+            Some(Ok(vec![acc.clone()])),
+            "apply_status during Refreshing must not overwrite accounts"
+        );
+
+        // Done updates accounts, sets ego_installed = true, shows non-error toast, and ignores
+        // older reads.
+        let mut updated_acc = acc.clone();
+        updated_acc.usage = Some(teamproxy_core::gemini_mcp::AccountUsage {
+            five_hour: Some(teamproxy_core::gemini_mcp::UsageWindow {
+                percent_used: teamproxy_core::gemini_mcp::UsagePct::from_bps(4200),
+                remaining_credits: None,
+                reset_at_ms: Some(1_700_010_000_000),
+            }),
+            fetched_at_ms: 1_700_000_000_000,
+            ..Default::default()
+        });
+        let _ = st.update(Message::GeminiUsageRefreshFinished(
+            GeminiUsageRefreshOutcome::Done {
+                accounts: vec![updated_acc.clone()],
+                total: 1,
+                updated: 1,
+                failed: 0,
+            },
+        ));
+        assert_eq!(st.gemini_mcp.ego_installed, Some(true));
+        assert_eq!(
+            st.gemini_mcp.usage_refresh,
+            GeminiUsageRefreshState::Done {
+                total: 1,
+                updated: 1,
+                failed: 0,
+            }
+        );
+        assert_eq!(st.gemini_mcp.accounts, Some(Ok(vec![updated_acc.clone()])));
+        let toast = st.toast.as_ref().unwrap();
+        assert!(!toast.is_error && toast.message.contains("1/1"));
+        // Stale pre-refresh read is dropped.
+        let _ = st.update(Message::GeminiMcpStatusLoaded(
+            pre_refresh_seq,
+            Box::new(GeminiMcpStatusVm {
+                registration: Ok(Some(Registration::Missing)),
+                ego_installed: false,
+                accounts: Ok(Vec::new()),
+                relay: sample_relay(true, false, false),
+                relay_default: RelaySessionState::default(),
+            }),
+        ));
+        assert_eq!(st.gemini_mcp.accounts, Some(Ok(vec![updated_acc.clone()])));
+
+        // Unavailable marks ego_installed = false and shows error toast.
+        let _ = st.update(Message::GeminiUsageRefresh);
+        let _ = st.update(Message::GeminiUsageRefreshFinished(
+            GeminiUsageRefreshOutcome::Unavailable("EGO 없음".into()),
+        ));
+        assert_eq!(st.gemini_mcp.ego_installed, Some(false));
+        assert_eq!(
+            st.gemini_mcp.usage_refresh,
+            GeminiUsageRefreshState::Unavailable("EGO 없음".into())
+        );
+        assert!(st.toast.as_ref().unwrap().is_error);
+
+        // Failed keeps prior accounts and shows error toast.
+        let _ = st.update(Message::GeminiUsageRefresh);
+        let _ = st.update(Message::GeminiUsageRefreshFinished(
+            GeminiUsageRefreshOutcome::Failed("시간 초과".into()),
+        ));
+        assert_eq!(
+            st.gemini_mcp.usage_refresh,
+            GeminiUsageRefreshState::Failed("시간 초과".into())
+        );
+        assert_eq!(st.gemini_mcp.accounts, Some(Ok(vec![updated_acc])));
+        let toast = st.toast.as_ref().unwrap();
+        assert!(toast.is_error && toast.message.contains("시간 초과"));
+
+        // Running EGO check, account edit, or MCP registration write blocks usage refresh.
+        assert!(st.gemini_mcp.begin_check());
+        assert!(!st.gemini_mcp.begin_usage_refresh());
+        st.gemini_mcp.apply_check(EgoCheckOutcome::Ready { models: 1 });
+
+        assert!(st.gemini_mcp.begin_account_edit());
+        assert!(!st.gemini_mcp.begin_usage_refresh());
+        st.gemini_mcp.apply_account_edit(&Err("취소".into()));
+
+        let reg_seq = st.gemini_mcp.begin_action(GeminiRegAction::Register).unwrap();
+        assert!(!st.gemini_mcp.begin_usage_refresh());
+        let _ = st
+            .gemini_mcp
+            .apply_action(reg_seq, &Ok(Some(Registration::Missing)));
+        assert!(st.gemini_mcp.begin_usage_refresh());
     }
 
     #[test]

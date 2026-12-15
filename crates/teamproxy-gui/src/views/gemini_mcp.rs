@@ -7,10 +7,13 @@
 //! performs read-only status checks (registration, saved accounts registry, EGO binary lookup,
 //! and Antigravity relay plugin status).
 
-use crate::backend::{format_gemini_scan_summary, EgoCheckOutcome, ScanRelaySetup};
+use crate::backend::{
+    format_gemini_scan_summary, format_gemini_usage_refresh_summary, EgoCheckOutcome, GaugeVm,
+    ScanRelaySetup,
+};
 use crate::state::{
     EgoCheckState, GeminiAccountsScanState, GeminiMcpUi, GeminiRegAction, GeminiRelayAction,
-    Message,
+    GeminiUsageRefreshState, Message,
 };
 use crate::theme::{self, AppThemeMode};
 use crate::views::busy;
@@ -18,7 +21,11 @@ use iced::widget::text::Wrapping;
 use iced::widget::{button, column, container, row, text};
 use iced::{Alignment, Color, Element, Length};
 use teamproxy_core::gemini_mcp::registration::Registration;
-use teamproxy_core::gemini_mcp::{AccountHealth, AccountPublicView};
+use teamproxy_core::gemini_mcp::{
+    format_disabled_modes_ko, format_quota_reached_ko, format_reset_remaining_ko,
+    format_reset_time_ko, AccountHealth, AccountPublicView, BudgetWarningLevel, QuotaScope,
+    UsageWindow,
+};
 
 const INTRO: &str = "Antigravity가 Gemini 웹 에이전트에 일을 맡길 수 있게 MCP로 연결합니다. 로그인은 EGO 브라우저에서 직접 합니다(TeamProxy는 로그인 정보를 보지 않습니다).";
 const NO_SERVER_NOTE: &str = "TeamProxy 서버를 켜지 않아도 동작합니다.";
@@ -47,7 +54,7 @@ pub(crate) enum Tone {
 
 /// One registered EGO account row inside the card (public fields only — never raw emails,
 /// hashes, tokens, cookies, or filesystem paths).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct AccountRowModel {
     pub profile_id: String,
     pub summary: String,
@@ -59,10 +66,17 @@ pub(crate) struct AccountRowModel {
     pub priority: usize,
     pub move_up_enabled: bool,
     pub move_down_enabled: bool,
+    /// Two rolling usage gauges: `[0] = 5시간(Ses)`, `[1] = 주간(Wk)`.
+    pub gauges: [GaugeVm; 2],
+    pub daily_remaining_label: Option<String>,
+    pub locked_modes_label: Option<String>,
+    pub fetched_label: Option<String>,
+    pub usage_stale: bool,
+    pub usage_error: Option<String>,
 }
 
 /// Everything the card says and which buttons it enables, derived from [`GeminiMcpUi`] alone.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct CardModel {
     pub registration: (String, Tone),
     pub login: (String, Tone),
@@ -70,6 +84,8 @@ pub(crate) struct CardModel {
     pub hint: Option<&'static str>,
     /// Optional status line for "EGO에서 계정 찾기".
     pub scan: Option<(String, Tone)>,
+    /// Optional status line for "사용량 새로고침".
+    pub usage_refresh: Option<(String, Tone)>,
     /// Error line when the saved accounts registry could not be read.
     pub accounts_error: Option<String>,
     /// Registered EGO accounts in priority order.
@@ -93,6 +109,7 @@ pub(crate) struct CardModel {
     pub relay_default_busy: bool,
     pub check_enabled: bool,
     pub scan_enabled: bool,
+    pub usage_refresh_enabled: bool,
     /// "등록 새로고침" (read the registration/accounts/relay again; read only).
     pub recheck_enabled: bool,
     /// A read of an already known state runs (「등록 새로고침」, or the re-read on a pool
@@ -195,7 +212,84 @@ fn scan_line(ui: &GeminiMcpUi) -> Option<(String, Tone)> {
     }
 }
 
-fn account_row_model(acc: &AccountPublicView, total: usize, can_edit: bool) -> AccountRowModel {
+fn usage_refresh_line(ui: &GeminiMcpUi) -> Option<(String, Tone)> {
+    match &ui.usage_refresh {
+        GeminiUsageRefreshState::Idle => None,
+        GeminiUsageRefreshState::Refreshing => Some((
+            "사용량 읽는 중… (EGO 창이 열릴 수 있습니다)".to_string(),
+            Tone::Busy,
+        )),
+        GeminiUsageRefreshState::Done {
+            total,
+            updated,
+            failed,
+        } => {
+            let (line, _) = format_gemini_usage_refresh_summary(*total, *updated, *failed);
+            let tone = if *failed == 0 && *updated > 0 {
+                Tone::Good
+            } else if *updated > 0 {
+                Tone::Attention
+            } else if *total == 0 {
+                Tone::Neutral
+            } else {
+                Tone::Bad
+            };
+            Some((line, tone))
+        }
+        GeminiUsageRefreshState::Unavailable(_) => Some((
+            "EGO 브라우저가 필요합니다 · 설치한 뒤 「사용량 새로고침」을 누르세요".to_string(),
+            Tone::Attention,
+        )),
+        GeminiUsageRefreshState::Failed(e) => {
+            Some((format!("사용량 새로고침 실패 — {e}"), Tone::Bad))
+        }
+    }
+}
+
+fn usage_window_gauge(
+    label: &str,
+    window: Option<&UsageWindow>,
+    has_error: bool,
+    now_ms: i64,
+) -> GaugeVm {
+    match window {
+        Some(w) => GaugeVm {
+            label: label.to_string(),
+            percent: Some(w.percent_used.as_f32()),
+            reset_text: w
+                .reset_at_ms
+                .map(|ts| format_reset_remaining_ko(ts, now_ms))
+                .unwrap_or_default(),
+            note: None,
+        },
+        None => GaugeVm {
+            label: label.to_string(),
+            percent: None,
+            reset_text: String::new(),
+            note: Some(if has_error { "읽기 실패" } else { "미측정" }.to_string()),
+        },
+    }
+}
+
+fn format_fetched_label(fetched_at_ms: i64, stale: bool) -> Option<String> {
+    if fetched_at_ms <= 0 {
+        return None;
+    }
+    let dt = chrono::DateTime::from_timestamp_millis(fetched_at_ms)?;
+    let local = dt.with_timezone(&chrono::Local).format("%m-%d %H:%M");
+    if stale {
+        Some(format!("읽은 시각 {local} · 오래됨"))
+    } else {
+        Some(format!("읽은 시각 {local}"))
+    }
+}
+
+fn account_row_model(
+    acc: &AccountPublicView,
+    total: usize,
+    can_edit: bool,
+    now_ms: i64,
+) -> AccountRowModel {
     let name = if acc.profile_name.trim().is_empty() {
         acc.profile_id.as_str()
     } else {
@@ -228,6 +322,51 @@ fn account_row_model(acc: &AccountPublicView, total: usize, can_edit: bool) -> A
         };
         (acc.status.label_ko(), tone)
     };
+    let usage = acc.usage.as_ref();
+    let usage_error = usage
+        .and_then(|u| u.last_error.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let has_error = usage_error.is_some();
+    let gauges = [
+        usage_window_gauge(
+            "5시간(Ses)",
+            usage.and_then(|u| u.five_hour.as_ref()),
+            has_error,
+            now_ms,
+        ),
+        usage_window_gauge(
+            "주간(Wk)",
+            usage.and_then(|u| u.weekly.as_ref()),
+            has_error,
+            now_ms,
+        ),
+    ];
+    let daily_remaining_label = usage
+        .and_then(|u| u.daily_remaining)
+        .map(|rem| format!("일일 남음 {rem}회"));
+    let locked_modes_label = usage.and_then(|u| {
+        format_disabled_modes_ko(&u.disabled_modes, u.refill_at_ms, now_ms)
+            .or_else(|| {
+                (u.budget_warning == BudgetWarningLevel::Exhausted).then(|| match u.refill_at_ms {
+                    Some(ts) => format!("전체 한도 도달 · {}", format_reset_time_ko(ts, now_ms)),
+                    None => "전체 한도 도달".to_string(),
+                })
+            })
+            .or_else(|| {
+                u.quota_limited_until_ms.filter(|&t| t > now_ms).map(|ts| {
+                    format_quota_reached_ko(
+                        u.quota_limited_scope.unwrap_or(QuotaScope::Query),
+                        Some(ts),
+                        now_ms,
+                    )
+                })
+            })
+    });
+    let usage_stale = usage.is_some_and(|u| u.is_stale(now_ms));
+    let fetched_label = usage.and_then(|u| format_fetched_label(u.fetched_at_ms, usage_stale));
+
     AccountRowModel {
         profile_id: acc.profile_id.clone(),
         summary,
@@ -239,6 +378,12 @@ fn account_row_model(acc: &AccountPublicView, total: usize, can_edit: bool) -> A
         priority: acc.priority,
         move_up_enabled: can_edit && acc.priority > 1,
         move_down_enabled: can_edit && acc.priority < total,
+        gauges,
+        daily_remaining_label,
+        locked_modes_label,
+        fetched_label,
+        usage_stale,
+        usage_error,
     }
 }
 
@@ -257,6 +402,10 @@ fn relay_line(ui: &GeminiMcpUi) -> (String, Tone) {
 }
 
 pub(crate) fn card_model(ui: &GeminiMcpUi) -> CardModel {
+    card_model_at(ui, teamproxy_core::config::now_ms())
+}
+
+pub(crate) fn card_model_at(ui: &GeminiMcpUi, now_ms: i64) -> CardModel {
     let idle = ui.action.is_none();
     let reg: Option<&Registration> = match &ui.registration {
         Some(Ok(Some(reg))) => Some(reg),
@@ -264,24 +413,25 @@ pub(crate) fn card_model(ui: &GeminiMcpUi) -> CardModel {
     };
     let current = matches!(reg, Some(Registration::Registered { current: true, .. }));
     let ours = matches!(reg, Some(Registration::Registered { .. }));
+    let scanning = matches!(ui.accounts_scan, GeminiAccountsScanState::Scanning);
+    let refreshing = matches!(ui.usage_refresh, GeminiUsageRefreshState::Refreshing);
     let ego_missing = match &ui.ego {
         EgoCheckState::Done(EgoCheckOutcome::Unavailable(_)) => true,
         EgoCheckState::Done(_) => ui.ego_installed == Some(false),
         _ => {
             ui.ego_installed == Some(false)
                 || matches!(ui.accounts_scan, GeminiAccountsScanState::Unavailable(_))
+                || matches!(ui.usage_refresh, GeminiUsageRefreshState::Unavailable(_))
         }
     };
-    let ego_busy = ui.ego == EgoCheckState::Checking
-        || matches!(ui.accounts_scan, GeminiAccountsScanState::Scanning);
-    let can_edit = !ui.account_busy
-        && !matches!(ui.accounts_scan, GeminiAccountsScanState::Scanning);
+    let ego_busy = ui.ego == EgoCheckState::Checking || scanning || refreshing;
+    let can_edit = !ui.account_busy && !scanning && !refreshing;
     let (accounts, accounts_error, accounts_empty_note) = match &ui.accounts {
         Some(Ok(list)) if !list.is_empty() => {
             let total = list.len();
             let rows = list
                 .iter()
-                .map(|acc| account_row_model(acc, total, can_edit))
+                .map(|acc| account_row_model(acc, total, can_edit, now_ms))
                 .collect();
             (rows, None, None)
         }
@@ -294,7 +444,7 @@ pub(crate) fn card_model(ui: &GeminiMcpUi) -> CardModel {
         None if ui.reading => (Vec::new(), None, None),
         None => (Vec::new(), None, Some(ACCOUNTS_EMPTY_NOTE)),
     };
-    let scanning = matches!(ui.accounts_scan, GeminiAccountsScanState::Scanning);
+    let has_accounts = !accounts.is_empty();
     let relay_idle = ui.relay_action.is_none();
     let relay_agy = ui.relay.as_ref().is_some_and(|r| r.agy_available);
     let relay_active = ui
@@ -352,6 +502,7 @@ pub(crate) fn card_model(ui: &GeminiMcpUi) -> CardModel {
         login: login_line(ui),
         hint: reg.is_some_and(Registration::is_active).then_some(AFTER_REGISTER),
         scan: scan_line(ui),
+        usage_refresh: usage_refresh_line(ui),
         accounts_error,
         accounts,
         accounts_empty_note,
@@ -376,6 +527,7 @@ pub(crate) fn card_model(ui: &GeminiMcpUi) -> CardModel {
         relay_default_busy: ui.relay_default_busy,
         check_enabled: !ego_busy,
         scan_enabled: !ego_busy && !ui.account_busy && idle && relay_idle,
+        usage_refresh_enabled: !ego_busy && !ui.account_busy && idle && has_accounts,
         recheck_enabled: idle && !ui.reading,
         // `reading` implies no registration write (state.rs `invalidate_pending_read`).
         recheck_busy: ui.reading && ui.registration.is_some(),
@@ -421,8 +573,14 @@ pub fn card<'a, R>(mode: AppThemeMode, ui: &GeminiMcpUi) -> Element<'a, Message,
 where
     R: iced::advanced::text::Renderer + 'a,
 {
+    render_card(mode, card_model(ui))
+}
+
+fn render_card<'a, R>(mode: AppThemeMode, m: CardModel) -> Element<'a, Message, iced::Theme, R>
+where
+    R: iced::advanced::text::Renderer + 'a,
+{
     let p = theme::palette(mode);
-    let m = card_model(ui);
     let status = |(line, tone): (String, Tone)| status_line::<R>(mode, line, tone, 13);
 
     // While a re-read runs the button says so, with the ring before 「확인 중…」.
@@ -440,6 +598,10 @@ where
             .padding([5, 10])
             .style(theme::btn_secondary(mode))
             .on_press_maybe(m.scan_enabled.then_some(Message::GeminiAccountsScan)),
+        button(text("사용량 새로고침").size(12))
+            .padding([5, 10])
+            .style(theme::btn_secondary(mode))
+            .on_press_maybe(m.usage_refresh_enabled.then_some(Message::GeminiUsageRefresh)),
         button(text("EGO 연결 확인").size(12))
             .padding([5, 10])
             .style(theme::btn_secondary(mode))
@@ -498,6 +660,9 @@ where
 
     if let Some((scan_text, scan_tone)) = m.scan {
         body = body.push(status_line(mode, scan_text, scan_tone, 12));
+    }
+    if let Some((refresh_text, refresh_tone)) = m.usage_refresh {
+        body = body.push(status_line(mode, refresh_text, refresh_tone, 12));
     }
 
     if let Some(saving) = m.accounts_busy {
@@ -558,10 +723,51 @@ where
             .wrap()
             .vertical_spacing(4);
 
+            let gauges_row = row![
+                crate::views::dashboard::gauge_widget(mode, &acc.gauges[0]),
+                crate::views::dashboard::gauge_widget(mode, &acc.gauges[1]),
+            ]
+            .spacing(16)
+            .width(Length::Fill);
+
+            let mut acc_col = column![line, gauges_row].spacing(6).width(Length::Fill);
+
+            let mut meta_parts: Vec<String> = Vec::new();
+            if let Some(daily) = acc.daily_remaining_label {
+                meta_parts.push(daily);
+            }
+            if let Some(locked) = acc.locked_modes_label {
+                meta_parts.push(locked);
+            }
+            if let Some(fetched) = acc.fetched_label {
+                meta_parts.push(fetched);
+            }
+            if !meta_parts.is_empty() {
+                let meta_color = if acc.usage_stale {
+                    p.text_dim
+                } else {
+                    p.text_muted
+                };
+                acc_col = acc_col.push(
+                    text(meta_parts.join(" · "))
+                        .size(11)
+                        .color(meta_color)
+                        .wrapping(Wrapping::WordOrGlyph),
+                );
+            }
+            if let Some(err) = acc.usage_error {
+                acc_col = acc_col.push(
+                    text(err)
+                        .size(11)
+                        .color(tone_color(mode, Tone::Attention))
+                        .wrapping(Wrapping::WordOrGlyph),
+                );
+            }
+
             accounts_col = accounts_col.push(
-                container(line)
+                container(acc_col)
                     .width(Length::Fill)
-                    .padding([6, 8])
+                    .padding([8, 10])
                     .style(theme::subtle_box_style(mode)),
             );
         }
@@ -688,6 +894,7 @@ mod tests {
             model_count: 3,
             models: Vec::new(),
             last_checked_ms: 1_700_000_000_000,
+            usage: None,
         }
     }
 
@@ -948,7 +1155,7 @@ mod tests {
             let mut acc = sample_account("P", "이름", "u…@example.com", AccountMode::Agent, 1);
             acc.status = health;
             acc.model_count = 1;
-            let row = account_row_model(&acc, 1, true);
+            let row = account_row_model(&acc, 1, true, 1_700_000_000_000);
             assert_eq!(row.status_tone, expected_tone, "{health:?}");
             assert_eq!(row.status_label, health.label_ko());
         }
@@ -1309,6 +1516,7 @@ mod tests {
             RELAY_DEFAULT_NEEDS_INSTALL_HINT.to_string(),
             ACCOUNTS_SAVING.to_string(),
             "EGO에서 계정 찾기".to_string(),
+            "사용량 새로고침".to_string(),
             "EGO 연결 확인".to_string(),
             "등록".to_string(),
             "다시 등록".to_string(),
@@ -1397,6 +1605,57 @@ mod tests {
                 out.push(acc.summary);
                 out.push(acc.status_label.to_string());
                 out.push(acc.toggle_label.to_string());
+                for g in acc.gauges {
+                    out.push(g.label);
+                    out.push(g.reset_text);
+                    if let Some(note) = g.note {
+                        out.push(note);
+                    }
+                }
+                if let Some(daily) = acc.daily_remaining_label {
+                    out.push(daily);
+                }
+                if let Some(locked) = acc.locked_modes_label {
+                    out.push(locked);
+                }
+                if let Some(fetched) = acc.fetched_label {
+                    out.push(fetched);
+                }
+                if let Some(err) = acc.usage_error {
+                    out.push(err);
+                }
+            }
+        }
+        for outcome in [
+            crate::backend::GeminiUsageRefreshOutcome::Done {
+                accounts: sample_three_accounts(),
+                total: 3,
+                updated: 3,
+                failed: 0,
+            },
+            crate::backend::GeminiUsageRefreshOutcome::Done {
+                accounts: sample_three_accounts(),
+                total: 3,
+                updated: 2,
+                failed: 1,
+            },
+            crate::backend::GeminiUsageRefreshOutcome::Done {
+                accounts: sample_three_accounts(),
+                total: 3,
+                updated: 0,
+                failed: 3,
+            },
+            crate::backend::GeminiUsageRefreshOutcome::Unavailable("없음".into()),
+            crate::backend::GeminiUsageRefreshOutcome::Failed("오류".into()),
+        ] {
+            let mut ui = with_registration(registered(true, false));
+            assert!(ui.begin_usage_refresh());
+            if let Some((line, _)) = card_model(&ui).usage_refresh {
+                out.push(line);
+            }
+            ui.apply_usage_refresh(outcome);
+            if let Some((line, _)) = card_model(&ui).usage_refresh {
+                out.push(line);
             }
         }
         let mut err_ui = GeminiMcpUi::default();
@@ -1478,6 +1737,9 @@ mod tests {
         }
         if m.scan.as_ref().is_some_and(|(_, t)| *t == Tone::Busy) {
             out.push("scan");
+        }
+        if m.usage_refresh.as_ref().is_some_and(|(_, t)| *t == Tone::Busy) {
+            out.push("usage_refresh");
         }
         if m.accounts_busy.is_some() {
             out.push("accounts");
@@ -1716,6 +1978,234 @@ mod tests {
     }
 
     #[test]
+    fn account_row_usage_models_gauges_meta_stale_and_errors() {
+        use teamproxy_core::gemini_mcp::{
+            AccountUsage, DisabledModeInfo, UsagePct, GEMINI_USAGE_STALE_MS,
+        };
+
+        let now_ms = 1_765_862_400_000i64; // deterministic reference timestamp
+
+        // 1) No usage measured yet: both gauges show "미측정", no meta/error, not stale.
+        let unmeasured = sample_account("P0", "미측정계정", "u0…@example.com", AccountMode::Agent, 1);
+        let r0 = account_row_model(&unmeasured, 1, true, now_ms);
+        assert_eq!(r0.gauges[0].label, "5시간(Ses)");
+        assert_eq!(r0.gauges[0].percent, None);
+        assert_eq!(r0.gauges[0].note.as_deref(), Some("미측정"));
+        assert_eq!(r0.gauges[1].label, "주간(Wk)");
+        assert_eq!(r0.gauges[1].percent, None);
+        assert_eq!(r0.gauges[1].note.as_deref(), Some("미측정"));
+        assert_eq!(r0.daily_remaining_label, None);
+        assert_eq!(r0.locked_modes_label, None);
+        assert_eq!(r0.fetched_label, None);
+        assert!(!r0.usage_stale);
+        assert_eq!(r0.usage_error, None);
+
+        // 2) Fresh usage (< 30 min): gauges, reset texts, daily remaining, locked modes, fresh timestamp.
+        let five_reset = now_ms + 2 * 3_600_000 + 15 * 60_000;
+        let weekly_reset = now_ms + 3 * 86_400_000 + 4 * 3_600_000;
+        let refill_ts = now_ms + 90 * 60_000;
+        let mut fresh_acc = sample_account("P1", "신선계정", "u1…@example.com", AccountMode::Agent, 1);
+        fresh_acc.usage = Some(AccountUsage {
+            five_hour: Some(UsageWindow {
+                percent_used: UsagePct::from_bps(4250),
+                remaining_credits: Some(575),
+                reset_at_ms: Some(five_reset),
+            }),
+            weekly: Some(UsageWindow {
+                percent_used: UsagePct::from_bps(1800),
+                remaining_credits: Some(20_500),
+                reset_at_ms: Some(weekly_reset),
+            }),
+            daily_remaining: Some(25),
+            disabled_modes: vec![DisabledModeInfo {
+                mode_category: "MODE_CATEGORY_ULTRA".to_string(),
+                disabled_thinking_levels: vec!["THINKING_LEVEL_DEEP_THINK".to_string()],
+                hosts: vec!["agent".to_string()],
+                refill_at_ms: Some(refill_ts),
+            }],
+            fetched_at_ms: now_ms - 5 * 60_000,
+            ..Default::default()
+        });
+        let r1 = account_row_model(&fresh_acc, 2, true, now_ms);
+        assert_eq!(r1.gauges[0].label, "5시간(Ses)");
+        assert_eq!(r1.gauges[0].percent, Some(42.5));
+        assert_eq!(r1.gauges[0].reset_text, "2시간 15분 후 초기화");
+        assert_eq!(r1.gauges[0].note, None);
+        assert_eq!(r1.gauges[1].label, "주간(Wk)");
+        assert_eq!(r1.gauges[1].percent, Some(18.0));
+        assert_eq!(r1.gauges[1].reset_text, "3일 4시간 후 초기화");
+        assert_eq!(r1.gauges[1].note, None);
+        assert_eq!(r1.daily_remaining_label.as_deref(), Some("일일 남음 25회"));
+        let locked = r1.locked_modes_label.as_deref().unwrap();
+        assert!(locked.starts_with("잠긴 모드: "), "{locked}");
+        assert!(locked.contains("Deep Think"), "{locked}");
+        assert!(locked.contains("1시간 30분 뒤"), "{locked}");
+        let fetched = r1.fetched_label.as_deref().unwrap();
+        assert!(fetched.starts_with("읽은 시각 "), "{fetched}");
+        assert!(!fetched.contains("오래됨"), "{fetched}");
+        assert!(!r1.usage_stale);
+        assert_eq!(r1.usage_error, None);
+
+        // 3) Stale usage (>= 30 min) + Exhausted budget warning without disabled_modes.
+        let mut stale_acc = sample_account("P2", "오래된계정", "u2…@example.com", AccountMode::Chat, 2);
+        stale_acc.usage = Some(AccountUsage {
+            five_hour: Some(UsageWindow {
+                percent_used: UsagePct::FULL,
+                remaining_credits: Some(0),
+                reset_at_ms: Some(five_reset),
+            }),
+            weekly: None,
+            budget_warning: BudgetWarningLevel::Exhausted,
+            refill_at_ms: Some(refill_ts),
+            fetched_at_ms: now_ms - GEMINI_USAGE_STALE_MS,
+            ..Default::default()
+        });
+        let r2 = account_row_model(&stale_acc, 2, true, now_ms);
+        assert!(r2.usage_stale, "30분 경과 시 stale 이어야 함");
+        let stale_fetched = r2.fetched_label.as_deref().unwrap();
+        assert!(stale_fetched.starts_with("읽은 시각 "), "{stale_fetched}");
+        assert!(stale_fetched.ends_with(" · 오래됨"), "{stale_fetched}");
+        let exhausted = r2.locked_modes_label.as_deref().unwrap();
+        assert!(exhausted.starts_with("전체 한도 도달 · "), "{exhausted}");
+        assert_eq!(r2.gauges[1].percent, None);
+        assert_eq!(r2.gauges[1].note.as_deref(), Some("미측정"));
+
+        // 4) Error-only usage: gauges show "읽기 실패" and usage_error holds the Korean error.
+        let mut err_acc = sample_account("P3", "오류계정", "u3…@example.com", AccountMode::Agent, 3);
+        err_acc.usage = Some(AccountUsage {
+            last_error: Some("사용량을 읽지 못함(웹 쿼리 오류)".to_string()),
+            ..Default::default()
+        });
+        let r3 = account_row_model(&err_acc, 3, true, now_ms);
+        assert_eq!(r3.gauges[0].percent, None);
+        assert_eq!(r3.gauges[0].note.as_deref(), Some("읽기 실패"));
+        assert_eq!(r3.gauges[1].percent, None);
+        assert_eq!(r3.gauges[1].note.as_deref(), Some("읽기 실패"));
+        assert_eq!(r3.fetched_label, None);
+        assert_eq!(
+            r3.usage_error.as_deref(),
+            Some("사용량을 읽지 못함(웹 쿼리 오류)")
+        );
+
+        // 5) Preserved prior measurements + refresh error keeps gauges and displays the error line.
+        let mut kept_acc = fresh_acc.clone();
+        kept_acc.usage.as_mut().unwrap().last_error =
+            Some("사용량을 읽지 못함(응답 시간 초과)".to_string());
+        let r4 = account_row_model(&kept_acc, 1, true, now_ms);
+        assert_eq!(r4.gauges[0].percent, Some(42.5));
+        assert_eq!(r4.gauges[1].percent, Some(18.0));
+        assert_eq!(
+            r4.usage_error.as_deref(),
+            Some("사용량을 읽지 못함(응답 시간 초과)")
+        );
+    }
+
+    #[test]
+    fn usage_refresh_button_enablement_and_status_lines() {
+        use crate::backend::GeminiUsageRefreshOutcome;
+
+        // Empty registry -> "사용량 새로고침" disabled.
+        let empty = with_registration(registered(true, false));
+        let m_empty = card_model(&empty);
+        assert!(!m_empty.usage_refresh_enabled);
+        assert_eq!(m_empty.usage_refresh, None);
+
+        // With accounts -> enabled.
+        let mut ui = with_registration(registered(true, false));
+        ui.accounts = Some(Ok(sample_three_accounts()));
+        let m_ready = card_model(&ui);
+        assert!(m_ready.usage_refresh_enabled);
+
+        // Refreshing disables usage refresh, check, scan, and per-account edit buttons.
+        assert!(ui.begin_usage_refresh());
+        let m_busy = card_model(&ui);
+        assert!(!m_busy.usage_refresh_enabled);
+        assert!(!m_busy.check_enabled);
+        assert!(!m_busy.scan_enabled);
+        for acc in &m_busy.accounts {
+            assert!(!acc.toggle_enabled && !acc.move_up_enabled && !acc.move_down_enabled);
+        }
+        assert!(m_busy
+            .usage_refresh
+            .as_ref()
+            .is_some_and(|(s, t)| s.contains("사용량 읽는 중") && *t == Tone::Busy));
+        assert_eq!(busy_parts(&m_busy), vec!["usage_refresh"]);
+
+        // Done (all succeeded) -> Good tone, button re-enabled.
+        ui.apply_usage_refresh(GeminiUsageRefreshOutcome::Done {
+            accounts: sample_three_accounts(),
+            total: 3,
+            updated: 3,
+            failed: 0,
+        });
+        let m_ok = card_model(&ui);
+        assert!(m_ok.usage_refresh_enabled);
+        assert_eq!(
+            m_ok.usage_refresh,
+            Some(("사용량 새로고침 완료 · 3/3개 갱신".to_string(), Tone::Good))
+        );
+
+        // Done (partial failure) -> Attention tone.
+        ui.apply_usage_refresh(GeminiUsageRefreshOutcome::Done {
+            accounts: sample_three_accounts(),
+            total: 3,
+            updated: 2,
+            failed: 1,
+        });
+        assert_eq!(
+            card_model(&ui).usage_refresh,
+            Some((
+                "사용량 일부 갱신 · 성공 2/3 · 실패 1".to_string(),
+                Tone::Attention
+            ))
+        );
+
+        // Done (all failed) -> Bad tone.
+        ui.apply_usage_refresh(GeminiUsageRefreshOutcome::Done {
+            accounts: sample_three_accounts(),
+            total: 3,
+            updated: 0,
+            failed: 3,
+        });
+        assert_eq!(
+            card_model(&ui).usage_refresh,
+            Some(("사용량을 읽지 못함 · 실패 3/3개".to_string(), Tone::Bad))
+        );
+
+        // Unavailable -> Attention tone + shows install page button.
+        ui.apply_usage_refresh(GeminiUsageRefreshOutcome::Unavailable("EGO 없음".into()));
+        let m_unavail = card_model(&ui);
+        assert!(m_unavail.show_install);
+        assert!(m_unavail
+            .usage_refresh
+            .as_ref()
+            .is_some_and(|(s, t)| s.contains("EGO 브라우저가 필요합니다") && *t == Tone::Attention));
+
+        // Failed -> Bad tone.
+        ui.apply_usage_refresh(GeminiUsageRefreshOutcome::Failed("시간 초과".into()));
+        assert_eq!(
+            card_model(&ui).usage_refresh,
+            Some(("사용량 새로고침 실패 — 시간 초과".to_string(), Tone::Bad))
+        );
+
+        // Other busy actions also disable "사용량 새로고침".
+        assert!(ui.begin_check());
+        assert!(!card_model(&ui).usage_refresh_enabled);
+        ui.apply_check(EgoCheckOutcome::Ready { models: 3 });
+        assert!(card_model(&ui).usage_refresh_enabled);
+
+        assert!(ui.begin_account_edit());
+        assert!(!card_model(&ui).usage_refresh_enabled);
+        ui.apply_account_edit(&Err("취소".into()));
+        assert!(card_model(&ui).usage_refresh_enabled);
+
+        let reg_seq = ui.begin_action(GeminiRegAction::Unregister).unwrap();
+        assert!(!card_model(&ui).usage_refresh_enabled);
+        let _ = ui.apply_action(reg_seq, &registered(true, false));
+        assert!(card_model(&ui).usage_refresh_enabled);
+    }
+
+    #[test]
     fn status_tones_differ_between_themes_and_from_each_other() {
         for mode in [AppThemeMode::Dark, AppThemeMode::Light] {
             let colors = [Tone::Neutral, Tone::Good, Tone::Attention, Tone::Bad, Tone::Busy]
@@ -1741,6 +2231,54 @@ mod tests {
             out.push(layout.bounds());
             for child in layout.children() {
                 bounds_all(child, out);
+            }
+        }
+
+        /// Counts `ProgressBar` leaf widgets rendered by `dashboard::gauge_widget`:
+        /// `(measured_girth_8, unmeasured_girth_6)`.
+        fn count_gauge_progress_bars(layout: Layout<'_>) -> (usize, usize) {
+            let mut children = layout.children().peekable();
+            if children.peek().is_none() {
+                let b = layout.bounds();
+                if b.width > 20.0 {
+                    if (b.height - 8.0).abs() < 0.1 {
+                        return (1, 0);
+                    }
+                    if (b.height - 6.0).abs() < 0.1 {
+                        return (0, 1);
+                    }
+                }
+                return (0, 0);
+            }
+            let mut measured = 0;
+            let mut unmeasured = 0;
+            for child in children {
+                let (m, u) = count_gauge_progress_bars(child);
+                measured += m;
+                unmeasured += u;
+            }
+            (measured, unmeasured)
+        }
+
+        /// Verifies no two sibling bounds inside any parent node overlap in 2D.
+        fn assert_no_sibling_overlap(layout: Layout<'_>, ctx: &str) {
+            let children: Vec<Layout<'_>> = layout.children().collect();
+            for i in 0..children.len() {
+                let a = children[i].bounds();
+                for child_b in &children[(i + 1)..] {
+                    let b = child_b.bounds();
+                    if a.width > 0.5 && a.height > 0.5 && b.width > 0.5 && b.height > 0.5 {
+                        let overlap_x = a.x < b.x + b.width - 0.5 && b.x < a.x + a.width - 0.5;
+                        let overlap_y = a.y < b.y + b.height - 0.5 && b.y < a.y + a.height - 0.5;
+                        assert!(
+                            !(overlap_x && overlap_y),
+                            "{ctx}: overlapping siblings {a:?} and {b:?}"
+                        );
+                    }
+                }
+            }
+            for child in children {
+                assert_no_sibling_overlap(child, ctx);
             }
         }
 
@@ -1824,11 +2362,12 @@ mod tests {
             };
             let idle = base();
             type Start = fn(&mut GeminiMcpUi);
-            let starts: [(&str, Start); 8] = [
+            let starts: [(&str, Start); 9] = [
                 ("register", |ui| assert!(ui.begin_action(GeminiRegAction::Register).is_some())),
                 ("unregister", |ui| assert!(ui.begin_action(GeminiRegAction::Unregister).is_some())),
                 ("ego check", |ui| assert!(ui.begin_check())),
                 ("scan", |ui| assert!(ui.begin_scan())),
+                ("usage refresh", |ui| assert!(ui.begin_usage_refresh())),
                 ("account edit", |ui| assert!(ui.begin_account_edit())),
                 ("relay install", |ui| assert!(ui.begin_relay_action(GeminiRelayAction::Install))),
                 ("relay uninstall", |ui| assert!(ui.begin_relay_action(GeminiRelayAction::Uninstall))),
@@ -1863,6 +2402,120 @@ mod tests {
             assert_eq!(rings(&lay_out(AppThemeMode::Dark, &ui, 560.0)), 1);
             ui.apply_account_edit(&Err("실패".to_string()));
             assert_eq!(rings(&lay_out(AppThemeMode::Dark, &ui, 560.0)), 0);
+        }
+
+        #[test]
+        fn card_reuses_dashboard_gauge_widget_and_renders_without_overlap_or_overflow() {
+            use crate::backend::GeminiUsageRefreshOutcome;
+            use teamproxy_core::gemini_mcp::{
+                AccountUsage, DisabledModeInfo, UsagePct, GEMINI_USAGE_STALE_MS,
+            };
+
+            // Verify production code calls `dashboard::gauge_widget` and never builds a duplicate
+            // progress bar widget locally.
+            let src = include_str!("gemini_mcp.rs");
+            let prod = src
+                .split("#[cfg(test)]")
+                .next()
+                .expect("views/gemini_mcp.rs should have a #[cfg(test)] section");
+            assert!(
+                prod.contains("crate::views::dashboard::gauge_widget"),
+                "views/gemini_mcp.rs must reuse dashboard::gauge_widget"
+            );
+            assert!(
+                !prod.contains("progress_bar("),
+                "views/gemini_mcp.rs must not build its own progress_bar widget"
+            );
+
+            let now_ms = 1_765_862_400_000i64;
+            let mut accounts = sample_three_accounts();
+            accounts[0].usage = Some(AccountUsage {
+                five_hour: Some(UsageWindow {
+                    percent_used: UsagePct::from_bps(3500),
+                    remaining_credits: Some(650),
+                    reset_at_ms: Some(now_ms + 3 * 3_600_000),
+                }),
+                weekly: Some(UsageWindow {
+                    percent_used: UsagePct::from_bps(1200),
+                    remaining_credits: Some(22_000),
+                    reset_at_ms: Some(now_ms + 5 * 86_400_000),
+                }),
+                daily_remaining: Some(25),
+                disabled_modes: vec![DisabledModeInfo {
+                    mode_category: "MODE_CATEGORY_ULTRA".to_string(),
+                    disabled_thinking_levels: vec!["THINKING_LEVEL_DEEP_THINK".to_string()],
+                    hosts: vec!["agent".to_string()],
+                    refill_at_ms: Some(now_ms + 2 * 3_600_000),
+                }],
+                fetched_at_ms: now_ms - 60_000,
+                ..Default::default()
+            });
+            accounts[1].usage = Some(AccountUsage {
+                five_hour: Some(UsageWindow {
+                    percent_used: UsagePct::from_bps(9850),
+                    remaining_credits: Some(15),
+                    reset_at_ms: Some(now_ms + 30 * 60_000),
+                }),
+                weekly: Some(UsageWindow {
+                    percent_used: UsagePct::FULL,
+                    remaining_credits: Some(0),
+                    reset_at_ms: Some(now_ms + 2 * 86_400_000),
+                }),
+                fetched_at_ms: now_ms - GEMINI_USAGE_STALE_MS - 60_000,
+                last_error: Some("사용량을 읽지 못함(응답 시간 초과)".to_string()),
+                ..Default::default()
+            });
+            accounts[2].usage = Some(AccountUsage {
+                last_error: Some("사용량을 읽지 못함(로그인 필요)".to_string()),
+                ..Default::default()
+            });
+
+            let mut ui = with_registration(registered(true, false));
+            ui.apply_usage_refresh(GeminiUsageRefreshOutcome::Done {
+                accounts,
+                total: 3,
+                updated: 2,
+                failed: 1,
+            });
+
+            let model = card_model_at(&ui, now_ms);
+            assert_eq!(model.accounts.len(), 3);
+            assert!(!model.accounts[0].usage_stale);
+            assert!(model.accounts[1].usage_stale);
+            assert!(model.accounts[2].usage_error.is_some());
+
+            // Cover 920px and 1100px windows (both direct card widths and main-pane widths after
+            // sidebar + page padding) plus compact 300px width, in both Light and Dark themes.
+            for mode in [AppThemeMode::Dark, AppThemeMode::Light] {
+                for width in [300.0, 560.0, 628.0, 808.0, 920.0, 1100.0] {
+                    let mut root: Element<'_, Message, iced::Theme, ()> =
+                        render_card(mode, card_model_at(&ui, now_ms));
+                    let mut tree = Tree::new(root.as_widget());
+                    let node = root.as_widget_mut().layout(
+                        &mut tree,
+                        &(),
+                        &Limits::new(Size::ZERO, Size::new(width, 4000.0)),
+                    );
+                    let layout = Layout::new(&node);
+
+                    let (measured_bars, unmeasured_bars) = count_gauge_progress_bars(layout);
+                    assert_eq!(
+                        (measured_bars, unmeasured_bars),
+                        (4, 2),
+                        "{mode:?} width={width}: expected 4 measured + 2 unmeasured gauge bars"
+                    );
+
+                    let mut all = Vec::new();
+                    bounds_all(layout, &mut all);
+                    for b in &all {
+                        assert!(
+                            b.x + b.width <= width + 0.5,
+                            "{mode:?} width={width}: {b:?} overflows"
+                        );
+                    }
+                    assert_no_sibling_overlap(layout, &format!("{mode:?} width={width}"));
+                }
+            }
         }
 
         #[test]

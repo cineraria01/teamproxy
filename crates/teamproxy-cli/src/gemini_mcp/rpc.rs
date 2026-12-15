@@ -66,14 +66,14 @@ pub fn tool_definitions() -> Value {
         {
             "name": "gemini_status",
             "title": "Gemini 웹 연결 상태",
-            "description": "Antigravity MCP 등록 상태, EGO 설치 여부, 등록된 계정 요약(가린 값·방식·켜짐·상태, 비밀·네트워크 없음). / Registration state, EGO availability, and registered account summary (masked display, mode, enabled, status; no secrets, no network).",
+            "description": "Antigravity MCP 등록 상태, EGO 설치 여부, 등록된 계정 요약(가린 값·방식·켜짐·상태·사용량 요약, 비밀·네트워크 없음). / Registration state, EGO availability, and registered account summary (masked display, mode, enabled, status, usage summary; no secrets, no network).",
             "inputSchema": no_args,
             "annotations": {"readOnlyHint": true, "idempotentHint": true, "openWorldHint": false}
         },
         {
             "name": "gemini_models",
             "title": "Gemini 웹 모델 목록",
-            "description": "로그인된 계정이 지금 Gemini 웹에서 쓸 수 있는 모델(실측). / Models the signed-in account offers in Gemini web right now.",
+            "description": "로그인된 계정이 지금 Gemini 웹에서 쓸 수 있는 모델(실측)과 계정 요약(가린 이메일·사용량). / Models the signed-in account offers in Gemini web right now, along with its masked account and usage summary.",
             "inputSchema": {
                 "type": "object",
                 "properties": {"account": account.clone()},
@@ -297,6 +297,8 @@ pub fn task_hint(status: &str, kind: Option<&str>) -> Option<&'static str> {
         ("running", _) => Some("아직 진행 중입니다 — 하던 일을 계속하다가 gemini_task_status(task_id, wait_seconds)로 다시 확인하세요. / Still running: keep working and poll gemini_task_status."),
         ("needs_approval", _) => Some("Gemini 웹이 사용자 확인을 기다립니다 — 사용자에게 Gemini 웹에서 직접 확인하라고 안내하세요. 대신 승인하거나 다시 보내지 마세요. / Gemini web waits for the user: ask them to confirm there themselves; never approve or resend on their behalf."),
         ("failed", Some("needs_user")) => Some("사용자가 Gemini 웹(로그인 등)을 직접 확인해야 합니다 — 사용자에게 안내하세요. / The user must check Gemini web (sign-in etc.) themselves."),
+        ("failed", Some("quota_exhausted" | "agent_quota_exhausted")) => Some("계정 사용 한도에 도달했습니다 — 오류 문구의 초기화 시각 이후에 다시 시도하거나 다른 계정을 사용하세요. / Account quota reached: retry after the reset time shown in the error or switch accounts."),
+        ("failed", Some("overloaded")) => Some("Gemini 웹이 일시적으로 과부하 상태입니다 — 잠시 뒤 다시 시도하세요. / Gemini web is temporarily overloaded: retry shortly."),
         _ => None,
     }
 }

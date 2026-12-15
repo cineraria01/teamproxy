@@ -4,6 +4,8 @@
 
 use std::fmt;
 
+use super::usage::{format_reset_time_ko, QuotaScope};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GeminiError {
     /// `ego-browser` is not installed (or not where it can be found).
@@ -46,6 +48,14 @@ pub enum GeminiError {
     AccountDisabled(String),
     /// No enabled Gemini web account could be used before sending the turn.
     NoUsableAccount(String),
+    /// The account reached a Gemini web usage/quota limit (query or Remy agent).
+    QuotaExhausted {
+        scope: QuotaScope,
+        reset_at_ms: Option<i64>,
+        codes: Vec<i64>,
+    },
+    /// Gemini web is temporarily overloaded (transient capacity error).
+    Overloaded { codes: Vec<i64> },
 }
 
 impl GeminiError {
@@ -69,6 +79,15 @@ impl GeminiError {
             Self::AccountNotFound(_) => "account_not_found",
             Self::AccountDisabled(_) => "account_disabled",
             Self::NoUsableAccount(_) => "no_usable_account",
+            Self::QuotaExhausted {
+                scope: QuotaScope::Query,
+                ..
+            } => "quota_exhausted",
+            Self::QuotaExhausted {
+                scope: QuotaScope::Agent,
+                ..
+            } => "agent_quota_exhausted",
+            Self::Overloaded { .. } => "overloaded",
         }
     }
 }
@@ -139,6 +158,33 @@ impl fmt::Display for GeminiError {
             Self::AccountNotFound(m) => write!(f, "{m}"),
             Self::AccountDisabled(m) => write!(f, "{m}"),
             Self::NoUsableAccount(m) => write!(f, "{m}"),
+            Self::QuotaExhausted {
+                scope,
+                reset_at_ms,
+                codes,
+            } => {
+                match scope {
+                    QuotaScope::Query => write!(f, "Gemini 웹 한도 도달")?,
+                    QuotaScope::Agent => write!(f, "Gemini 웹 에이전트(Remy) 한도 도달")?,
+                }
+                if let Some(ts) = reset_at_ms {
+                    let when = format_reset_time_ko(*ts, crate::config::now_ms());
+                    write!(f, " · {when}")?;
+                }
+                if !codes.is_empty() {
+                    let list: Vec<String> = codes.iter().map(i64::to_string).collect();
+                    write!(f, " (오류 코드 {})", list.join(", "))?;
+                }
+                Ok(())
+            }
+            Self::Overloaded { codes } => {
+                write!(f, "Gemini 웹이 일시 과부하 상태입니다")?;
+                if !codes.is_empty() {
+                    let list: Vec<String> = codes.iter().map(i64::to_string).collect();
+                    write!(f, " (오류 코드 {})", list.join(", "))?;
+                }
+                write!(f, ". 잠시 뒤 다시 시도하세요.")
+            }
         }
     }
 }
@@ -184,6 +230,23 @@ mod tests {
             (GeminiError::AccountNotFound("등록된 계정이 없습니다.".into()), "account_not_found"),
             (GeminiError::AccountDisabled("꺼진 계정입니다.".into()), "account_disabled"),
             (GeminiError::NoUsableAccount("쓸 수 있는 계정이 없습니다.".into()), "no_usable_account"),
+            (
+                GeminiError::QuotaExhausted {
+                    scope: QuotaScope::Query,
+                    reset_at_ms: Some(crate::config::now_ms() + 3_600_000),
+                    codes: vec![1037],
+                },
+                "quota_exhausted",
+            ),
+            (
+                GeminiError::QuotaExhausted {
+                    scope: QuotaScope::Agent,
+                    reset_at_ms: None,
+                    codes: vec![1173],
+                },
+                "agent_quota_exhausted",
+            ),
+            (GeminiError::Overloaded { codes: vec![1088] }, "overloaded"),
         ];
         for (e, kind) in all {
             assert_eq!(e.kind(), kind);
@@ -195,5 +258,32 @@ mod tests {
             codes: vec![1, 2],
         };
         assert_eq!(up.to_string(), "Gemini 웹이 오류로 답했습니다 (HTTP 500) (오류 코드 1, 2).");
+
+        let query_quota = GeminiError::QuotaExhausted {
+            scope: QuotaScope::Query,
+            reset_at_ms: Some(crate::config::now_ms() + 90 * 60_000),
+            codes: vec![1037, 8],
+        }
+        .to_string();
+        assert!(query_quota.starts_with("Gemini 웹 한도 도달 · "), "{query_quota}");
+        assert!(query_quota.contains("(오류 코드 1037, 8)"), "{query_quota}");
+
+        let agent_quota = GeminiError::QuotaExhausted {
+            scope: QuotaScope::Agent,
+            reset_at_ms: None,
+            codes: vec![],
+        }
+        .to_string();
+        assert_eq!(agent_quota, "Gemini 웹 에이전트(Remy) 한도 도달");
+
+        let overloaded = GeminiError::Overloaded { codes: vec![1088, 1095] }.to_string();
+        assert_eq!(
+            overloaded,
+            "Gemini 웹이 일시 과부하 상태입니다 (오류 코드 1088, 1095). 잠시 뒤 다시 시도하세요."
+        );
+        assert_eq!(
+            GeminiError::Overloaded { codes: vec![] }.to_string(),
+            "Gemini 웹이 일시 과부하 상태입니다. 잠시 뒤 다시 시도하세요."
+        );
     }
 }

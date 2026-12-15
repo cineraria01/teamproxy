@@ -46,6 +46,9 @@ use serde_json::{json, Value};
 
 use super::accounts::{hash_email, mask_email, AccountMode};
 use super::error::GeminiError;
+use super::usage::{
+    parse_islands_bundle_url, parse_usage_query_signature_from_text, VXUBXB_RPC_ID,
+};
 
 /// Web page of the Gemini agent.
 pub const AGENT_PATH: &str = "/agent";
@@ -117,6 +120,10 @@ pub struct PageContext {
     pub push_id: String,
     /// Upload client context header (`Ylro7b`). Never printed in Debug.
     pub client_pctx: String,
+    /// `UsagePageQuery` GraphQL signature measured from page HTML, if present. Never printed in Debug.
+    pub usage_query_signature: Option<String>,
+    /// Allowlisted islands JS bundle URL measured from page HTML, if present.
+    pub islands_bundle_url: Option<String>,
 }
 
 impl std::fmt::Debug for PageContext {
@@ -235,6 +242,8 @@ pub fn parse_page_context(html: &str) -> Result<PageContext, PageError> {
         upload_url: normalize_upload_url(&field("h1eoVe")),
         push_id: field("qKIAYe"),
         client_pctx: field("Ylro7b"),
+        usage_query_signature: parse_usage_query_signature_from_text(html),
+        islands_bundle_url: parse_islands_bundle_url(html),
     })
 }
 
@@ -247,11 +256,15 @@ pub fn strip_xssi_prefix(text: &str) -> &str {
     t
 }
 
-/// Query string and form body of the model-list batchexecute call (`page_path` = the page the
-/// context was read from).
-pub fn models_request(page: &PageContext, page_path: &str, locale: &str, reqid: u32) -> (String, String) {
+fn batchexecute_request(
+    rpc_id: &str,
+    page: &PageContext,
+    page_path: &str,
+    locale: &str,
+    reqid: u32,
+) -> (String, String) {
     let mut q = url::form_urlencoded::Serializer::new(String::new());
-    q.append_pair("rpcids", MODELS_RPC_ID)
+    q.append_pair("rpcids", rpc_id)
         .append_pair("source-path", page_path)
         .append_pair("bl", &page.bl)
         .append_pair("hl", locale)
@@ -260,12 +273,23 @@ pub fn models_request(page: &PageContext, page_path: &str, locale: &str, reqid: 
     if !page.f_sid.is_empty() {
         q.append_pair("f.sid", &page.f_sid);
     }
-    let f_req = json!([[[MODELS_RPC_ID, "[]", Value::Null, "generic"]]]).to_string();
+    let f_req = json!([[[rpc_id, "[]", Value::Null, "generic"]]]).to_string();
     let body = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("f.req", &f_req)
         .append_pair("at", &page.at)
         .finish();
     (q.finish(), body)
+}
+
+/// Query string and form body of the model-list batchexecute call (`page_path` = the page the
+/// context was read from).
+pub fn models_request(page: &PageContext, page_path: &str, locale: &str, reqid: u32) -> (String, String) {
+    batchexecute_request(MODELS_RPC_ID, page, page_path, locale, reqid)
+}
+
+/// Query string and form body of the mode-quota (`VxUbXb`) batchexecute call.
+pub fn vxubxb_request(page: &PageContext, page_path: &str, locale: &str, reqid: u32) -> (String, String) {
+    batchexecute_request(VXUBXB_RPC_ID, page, page_path, locale, reqid)
 }
 
 /// One model the account offers on the web.
@@ -282,7 +306,7 @@ pub struct WebModel {
 
 /// `MODE_CATEGORY_*` name for the numeric category at item index 17. Source: 645ddce2
 /// `MODE_CATEGORY_SPECS` (web bundle `HvRw6c.js`). Unknown numbers yield `None`.
-fn mode_category_name(n: i64) -> Option<&'static str> {
+pub(crate) fn mode_category_name(n: i64) -> Option<&'static str> {
     Some(match n {
         1 => "MODE_CATEGORY_FAST",
         2 => "MODE_CATEGORY_THINKING",
@@ -292,6 +316,17 @@ fn mode_category_name(n: i64) -> Option<&'static str> {
         6 => "MODE_CATEGORY_FLASH_LITE",
         7 => "MODE_CATEGORY_FLASH_PLUS",
         8 => "MODE_CATEGORY_ULTRA",
+        _ => return None,
+    })
+}
+
+/// `THINKING_LEVEL_*` name for the numeric protobuf thinking level. Unknown numbers yield `None`.
+pub(crate) fn thinking_level_name(n: i64) -> Option<&'static str> {
+    Some(match n {
+        1 => "THINKING_LEVEL_STANDARD",
+        2 => "THINKING_LEVEL_EXTENDED",
+        3 => "THINKING_LEVEL_DEEP_THINK",
+        4 => "THINKING_LEVEL_MEDIUM",
         _ => return None,
     })
 }
@@ -710,6 +745,8 @@ mod tests {
             upload_url: UPLOAD_URL.into(),
             push_id: String::new(),
             client_pctx: String::new(),
+            usage_query_signature: None,
+            islands_bundle_url: None,
         }
     }
 
@@ -770,6 +807,18 @@ mod tests {
 
         let html_evil_upload = r#"window.WIZ_global_data = {"cfb2h":"b","SNlM0e":"AT:s","h1eoVe":"https://evil.example/upload/"};"#;
         assert_eq!(parse_page_context(html_evil_upload).unwrap().upload_url, UPLOAD_URL);
+
+        // UsagePageQuery signature and islands bundle URL are measured from page HTML;
+        // `usage_query_signature` is never printed in Debug.
+        let usage_sig = "UsAgEsIgNaTuRe0123456789abcdefgh==";
+        let bundle_url = "https://www.gstatic.com/bg3/boq-bard-web/islands/assets/islands-abc123.js";
+        let html_usage = format!(
+            r#"<html lang="ko"><script src="{bundle_url}"></script><script>window.WIZ_global_data = {{"cfb2h":"b","SNlM0e":"AT:s"}}; const p={{"id":"usage:0","querySignature":"{usage_sig}"}};</script>"#
+        );
+        let p_usage = parse_page_context(&html_usage).unwrap();
+        assert_eq!(p_usage.usage_query_signature.as_deref(), Some(usage_sig));
+        assert_eq!(p_usage.islands_bundle_url.as_deref(), Some(bundle_url));
+        assert!(!format!("{p_usage:?}").contains(usage_sig));
     }
 
     #[test]
@@ -800,6 +849,18 @@ mod tests {
 
         let (q_chat, _) = models_request(&page(), CHAT_PATH, "ko", 654321);
         assert!(q_chat.contains("source-path=%2Fapp"));
+
+        let (qv, bodyv) = vxubxb_request(&page(), AGENT_PATH, "en-US", 222333);
+        assert!(qv.contains("rpcids=VxUbXb") && qv.contains("bl=boq_test_1") && qv.contains("f.sid=-123"));
+        assert!(qv.contains("source-path=%2Fagent") && qv.contains("_reqid=222333"));
+        assert!(bodyv.starts_with("f.req=") && bodyv.contains("VxUbXb") && bodyv.contains("at=AT%3Atok"));
+
+        assert_eq!(thinking_level_name(1), Some("THINKING_LEVEL_STANDARD"));
+        assert_eq!(thinking_level_name(2), Some("THINKING_LEVEL_EXTENDED"));
+        assert_eq!(thinking_level_name(3), Some("THINKING_LEVEL_DEEP_THINK"));
+        assert_eq!(thinking_level_name(4), Some("THINKING_LEVEL_MEDIUM"));
+        assert_eq!(thinking_level_name(0), None);
+        assert_eq!(thinking_level_name(99), None);
     }
 
     #[test]

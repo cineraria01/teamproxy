@@ -16,6 +16,43 @@
 use serde_json::Value;
 
 use super::protocol::TERMINAL_PHASES;
+use super::usage::QuotaScope;
+
+/// Web error code treated as a rotated/expired sign-in (645ddce2 `_has_auth_expiry_error`).
+pub const SESSION_EXPIRED_CODE: i64 = 1061;
+/// Numeric web error codes indicating Remy agent quota exhaustion.
+pub const AGENT_QUOTA_CODES: &[i64] = &[1173, 1023];
+/// Numeric web error codes indicating general query/rate quota exhaustion.
+pub const QUERY_QUOTA_CODES: &[i64] = &[8, 429, 1008, 1030, 1037, 1055, 1069, 1087];
+/// Numeric web error codes indicating transient server overload.
+pub const OVERLOAD_CODES: &[i64] = &[1088, 1095, 1155, 1159];
+
+/// Semantic classification of numeric Gemini web stream error codes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamErrorClass {
+    SessionExpired,
+    QuotaExhausted(QuotaScope),
+    Overloaded,
+    Upstream,
+}
+
+/// Classify numeric Gemini web error codes with explicit precedence:
+/// `1061` (session expired) → agent quota → query quota → overload → generic upstream.
+pub fn classify_error_codes(codes: &[i64]) -> StreamErrorClass {
+    if codes.contains(&SESSION_EXPIRED_CODE) {
+        return StreamErrorClass::SessionExpired;
+    }
+    if codes.iter().any(|c| AGENT_QUOTA_CODES.contains(c)) {
+        return StreamErrorClass::QuotaExhausted(QuotaScope::Agent);
+    }
+    if codes.iter().any(|c| QUERY_QUOTA_CODES.contains(c)) {
+        return StreamErrorClass::QuotaExhausted(QuotaScope::Query);
+    }
+    if codes.iter().any(|c| OVERLOAD_CODES.contains(c)) {
+        return StreamErrorClass::Overloaded;
+    }
+    StreamErrorClass::Upstream
+}
 
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PREFIX_BYTES: usize = 4096;
@@ -620,5 +657,44 @@ mod tests {
         assert_eq!(s4.conversation_id, "c_old");
         assert!(s4.has_error);
         assert_eq!(s4.error_codes, vec![5]);
+    }
+
+    #[test]
+    fn classify_error_codes_maps_every_code_and_precedence() {
+        assert_eq!(classify_error_codes(&[1061]), StreamErrorClass::SessionExpired);
+        for code in [1173, 1023] {
+            assert_eq!(
+                classify_error_codes(&[code]),
+                StreamErrorClass::QuotaExhausted(QuotaScope::Agent),
+                "code {code}"
+            );
+        }
+        for code in [8, 429, 1008, 1030, 1037, 1055, 1069, 1087] {
+            assert_eq!(
+                classify_error_codes(&[code]),
+                StreamErrorClass::QuotaExhausted(QuotaScope::Query),
+                "code {code}"
+            );
+        }
+        for code in [1088, 1095, 1155, 1159] {
+            assert_eq!(classify_error_codes(&[code]), StreamErrorClass::Overloaded, "code {code}");
+        }
+        for codes in [&[][..], &[13], &[500]] {
+            assert_eq!(classify_error_codes(codes), StreamErrorClass::Upstream, "{codes:?}");
+        }
+        // Precedence: SessionExpired > Agent > Query > Overloaded.
+        assert_eq!(
+            classify_error_codes(&[8, 1173]),
+            StreamErrorClass::QuotaExhausted(QuotaScope::Agent)
+        );
+        assert_eq!(classify_error_codes(&[1061, 1037]), StreamErrorClass::SessionExpired);
+        assert_eq!(
+            classify_error_codes(&[1088, 1037]),
+            StreamErrorClass::QuotaExhausted(QuotaScope::Query)
+        );
+        assert_eq!(
+            classify_error_codes(&[1088, 1023, 1037, 1061]),
+            StreamErrorClass::SessionExpired
+        );
     }
 }
