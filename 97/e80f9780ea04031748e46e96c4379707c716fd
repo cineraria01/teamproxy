@@ -1,0 +1,9 @@
+Lane: qa-teamproxy-1216
+Coord: *
+Worked-on: mini-m4 gpt-6.3-astra/persistent
+Audit: none
+Merged-by: mini-m6-4
+Verified-on: pro-m5 (추측)
+Bounced: 0
+PR: unknown
+Landed: 2026-12-15T22:26:47Z
