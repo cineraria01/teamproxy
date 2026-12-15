@@ -2346,16 +2346,28 @@ pub(crate) fn is_self_update_leftover(name: &str) -> bool {
     parse_self_update_leftover(name).is_some()
 }
 
-/// Exclusive inter-process lock guard for self-update operations on one install directory.
-/// Explicitly unlocks the file description on drop before closing the handle.
-pub(crate) struct SelfUpdateLockGuard {
+/// Exclusive OS lock held on a private lock file opened by [`try_lock_private_file`].
+///
+/// Explicitly unlocks the open file description on [`Drop`] before closing the handle: Rust opens
+/// the lock file with `O_CLOEXEC` so a child closes it on `exec`, but during the `fork`-to-`exec`
+/// window a concurrently spawning child still references the same open file description and
+/// `close()` alone would leave the `flock` held past `Drop`.
+#[derive(Debug)]
+#[must_use = "the OS lock is released immediately if the guard is dropped"]
+pub struct PrivateFileLock {
     file: std::fs::File,
 }
 
-impl Drop for SelfUpdateLockGuard {
+impl Drop for PrivateFileLock {
     fn drop(&mut self) {
         let _ = self.file.unlock();
     }
+}
+
+/// Exclusive inter-process lock guard for self-update operations on one install directory.
+/// Dropping the inner [`PrivateFileLock`] explicitly unlocks the open file description first.
+pub(crate) struct SelfUpdateLockGuard {
+    _lock: PrivateFileLock,
 }
 
 pub(crate) enum LockAcquireOutcome {
@@ -2392,11 +2404,13 @@ fn self_update_lock_path(dir: &Path) -> PathBuf {
 
 /// Try to take the exclusive OS lock on the private lock file `path` (created owner-only when
 /// missing; its parent must exist) without blocking. `Ok(None)` while another open handle —
-/// in this process or any other — holds it. The lock goes with the returned file: closing it,
-/// or the process ending, releases it (the handle is not inherited by child processes).
+/// in this process or any other — holds it. Dropping the returned [`PrivateFileLock`] explicitly
+/// unlocks the open file description before closing the handle (so a concurrently spawning child
+/// in the `fork`-to-`exec` window cannot keep the lock held past `Drop`), and the OS releases it
+/// if the process ends.
 /// A symlink at `path` is refused (`InvalidInput`), never followed: opening makes the file
 /// owner-only, which must not change whatever the link points to.
-pub fn try_lock_private_file(path: &Path) -> std::io::Result<Option<std::fs::File>> {
+pub fn try_lock_private_file(path: &Path) -> std::io::Result<Option<PrivateFileLock>> {
     if path.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -2405,7 +2419,7 @@ pub fn try_lock_private_file(path: &Path) -> std::io::Result<Option<std::fs::Fil
     }
     let file = imp::open_private_lock_file(path)?;
     match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
+        Ok(()) => Ok(Some(PrivateFileLock { file })),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
         Err(std::fs::TryLockError::Error(err)) => Err(err),
     }
@@ -2416,7 +2430,7 @@ pub(crate) fn try_acquire_self_update_lock(dir: &Path) -> std::io::Result<LockAc
     let lock_dir = self_update_lock_dir();
     create_private_dir_all(&lock_dir).map_err(std::io::Error::other)?;
     match try_lock_private_file(&self_update_lock_path(dir))? {
-        Some(file) => Ok(LockAcquireOutcome::Acquired(SelfUpdateLockGuard { file })),
+        Some(lock) => Ok(LockAcquireOutcome::Acquired(SelfUpdateLockGuard { _lock: lock })),
         None => Ok(LockAcquireOutcome::AlreadyLocked),
     }
 }
@@ -4415,6 +4429,22 @@ mod self_update_tests {
         }
         assert_eq!(std::fs::metadata(&target).unwrap().permissions(), before);
         assert_eq!(std::fs::read(&target).unwrap(), b"user bytes");
+    }
+
+    #[test]
+    fn private_lock_file_drop_unlocks_even_with_cloned_fd() {
+        let dir = fresh_dir("private-lock-dup");
+        let lock = dir.0.join("run.lock");
+        let held = try_lock_private_file(&lock).unwrap().expect("first handle takes the lock");
+        // Hold a cloned handle to the same open file description (simulating a child in the
+        // fork-to-exec window) across Drop: without explicit unlock(), flock stays held.
+        let _dup = held.file.try_clone().unwrap();
+        drop(held);
+        assert!(
+            try_lock_private_file(&lock).unwrap().is_some(),
+            "Drop must unlock the open file description even while a cloned fd stays open"
+        );
+        drop(_dup);
     }
 
     #[test]

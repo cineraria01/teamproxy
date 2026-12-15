@@ -826,7 +826,10 @@ impl EgoTransport {
     /// the wait at once. A lock that cannot be made or taken (a symlinked folder or file, no
     /// write access, a filesystem without locks) stops the run before anything is sent — a run
     /// without it could race another process on the shared page.
-    async fn machine_turn(&self, wait: Duration) -> Result<std::fs::File, GeminiError> {
+    async fn machine_turn(
+        &self,
+        wait: Duration,
+    ) -> Result<teamproxy_platform::PrivateFileLock, GeminiError> {
         let deadline = tokio::time::Instant::now() + wait;
         let refused = || GeminiError::NeedsUser(RUN_LOCK_FAILED.into());
         if let Some(dir) = self.run_lock.parent() {
@@ -1964,7 +1967,7 @@ pub(crate) mod fake {
 
         /// Take this fake's machine run lock through an independent file handle, simulating
         /// another TeamProxy process holding the EGO browser turn.
-        pub(crate) fn hold_machine_turn(&self) -> std::fs::File {
+        pub(crate) fn hold_machine_turn(&self) -> teamproxy_platform::PrivateFileLock {
             let path = &self.transport.run_lock;
             teamproxy_platform::create_private_dir_all(path.parent().unwrap()).unwrap();
             teamproxy_platform::try_lock_private_file(path)
@@ -2448,7 +2451,7 @@ mod tests {
 
     /// Takes `fake`'s machine run lock through a handle of its own: what another TeamProxy
     /// process (a second MCP server, the GUI) in the middle of its run looks like to this one.
-    fn hold_machine_turn(fake: &Fake) -> std::fs::File {
+    fn hold_machine_turn(fake: &Fake) -> teamproxy_platform::PrivateFileLock {
         fake.hold_machine_turn()
     }
 
