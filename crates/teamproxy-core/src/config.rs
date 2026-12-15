@@ -961,6 +961,23 @@ fn publish_lock_record_exclusive(lock_path: &Path, record: &[u8]) -> Result<bool
     }
 }
 
+struct RecoverLockGuard {
+    file: std::fs::File,
+    locked: bool,
+}
+
+impl Drop for RecoverLockGuard {
+    fn drop(&mut self) {
+        if self.locked {
+            // Explicitly unlock the open file description before closing our fd: Rust opens the
+            // recover file with O_CLOEXEC so a child closes it on exec, but during the
+            // fork-to-exec window a concurrently spawning child still references the same open
+            // file description and close() alone would leave the flock held past Drop.
+            let _ = self.file.unlock();
+        }
+    }
+}
+
 /// Remove `lock_path` only if it still holds exactly `judged` (the stale content we inspected).
 ///
 /// Removal runs under an OS file lock on `<lock>-recover` (released by the OS if this process
@@ -969,19 +986,29 @@ fn publish_lock_record_exclusive(lock_path: &Path, record: &[u8]) -> Result<bool
 /// lock can only be linked once the path is free, so the content cannot change between the
 /// re-read and the unlink. Returns `true` when the caller should retry publishing immediately.
 fn reclaim_stale_lock(lock_path: &Path, judged: &[u8]) -> Result<bool> {
+    reclaim_stale_lock_with(lock_path, judged, |_| {})
+}
+
+fn reclaim_stale_lock_with(
+    lock_path: &Path,
+    judged: &[u8],
+    on_locked: impl FnOnce(&std::fs::File),
+) -> Result<bool> {
     let recover_path = lock_side_path(lock_path, "-recover");
     let recover = OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .open(&recover_path)?;
-    match recover.try_lock() {
-        Ok(()) => {}
+    let locked = match recover.try_lock() {
+        Ok(()) => true,
         Err(std::fs::TryLockError::WouldBlock) => return Ok(false),
         // Filesystems without advisory locks: best-effort compare-then-unlink.
-        Err(std::fs::TryLockError::Error(_)) => {}
-    }
-    let outcome = match fs::read(lock_path) {
+        Err(std::fs::TryLockError::Error(_)) => false,
+    };
+    let recover = RecoverLockGuard { file: recover, locked };
+    on_locked(&recover.file);
+    match fs::read(lock_path) {
         Ok(current) if current == judged => match fs::remove_file(lock_path) {
             Ok(()) => Ok(true),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(true),
@@ -990,9 +1017,7 @@ fn reclaim_stale_lock(lock_path: &Path, judged: &[u8]) -> Result<bool> {
         Ok(_) => Ok(true),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(true),
         Err(err) => Err(err.into()),
-    };
-    drop(recover);
-    outcome
+    }
 }
 
 fn lock_mtime_age(lock_path: &Path) -> Option<Duration> {
@@ -2124,6 +2149,30 @@ mod tests {
         assert!(!lock.exists());
         // Missing lock: nothing to do, retry immediately.
         assert!(reclaim_stale_lock(&lock, b"x").unwrap());
+    }
+
+    #[test]
+    fn stale_lock_reclaim_unlocks_recover_file_even_with_cloned_fd() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("c.json.lock");
+        fs::write(&lock, b"{\"pid\":1,\"nonce\":\"stale\"}").unwrap();
+        // Hold a cloned handle to the same open file description (simulating a child in the
+        // fork-to-exec window) across reclaim_stale_lock returning: without explicit unlock(),
+        // the recover flock stays held and the immediate second reclaim returns Ok(false).
+        let mut dup = None;
+        assert!(
+            reclaim_stale_lock_with(&lock, b"{\"pid\":1,\"nonce\":\"other\"}", |f| {
+                dup = Some(f.try_clone().unwrap());
+            })
+            .unwrap()
+        );
+        assert!(dup.is_some());
+        assert!(
+            reclaim_stale_lock(&lock, b"{\"pid\":1,\"nonce\":\"stale\"}").unwrap(),
+            "recover lock must be explicitly unlocked even while a cloned fd stays open"
+        );
+        assert!(!lock.exists());
+        drop(dup);
     }
 
     #[test]
