@@ -196,16 +196,29 @@ pub struct AccountModelSummary {
     #[serde(default)]
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub english_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode_category: Option<String>,
+}
+
+impl AccountModelSummary {
+    /// Build a summary from a parsed [`WebModel`] with an optional English locale title.
+    pub fn from_web_model(m: &WebModel, english_title: Option<String>) -> Self {
+        let english_title = english_title
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        Self {
+            id: m.id.clone(),
+            title: m.title.clone(),
+            english_title,
+            mode_category: m.mode_category.map(str::to_string),
+        }
+    }
 }
 
 impl From<&WebModel> for AccountModelSummary {
     fn from(m: &WebModel) -> Self {
-        Self {
-            id: m.id.clone(),
-            title: m.title.clone(),
-            mode_category: m.mode_category.map(str::to_string),
-        }
+        Self::from_web_model(m, None)
     }
 }
 
@@ -466,6 +479,45 @@ impl AccountsRegistry {
         out
     }
 
+    /// Deduplicated union of models offered by all currently enabled accounts, preserving
+    /// priority order and backfilling missing `english_title`, `title`, or `mode_category` from
+    /// later enabled accounts that carry the same model id.
+    pub fn enabled_models_union(&self) -> Vec<AccountModelSummary> {
+        let mut index_by_id: HashMap<String, usize> = HashMap::new();
+        let mut out: Vec<AccountModelSummary> = Vec::new();
+        for acc in self.enabled_in_order() {
+            for model in &acc.models {
+                let id = model.id.trim();
+                if id.is_empty() {
+                    continue;
+                }
+                if let Some(&idx) = index_by_id.get(id) {
+                    let slot = &mut out[idx];
+                    if slot.title.trim().is_empty() && !model.title.trim().is_empty() {
+                        slot.title = model.title.clone();
+                    }
+                    if slot.english_title.as_deref().is_none_or(|s| s.trim().is_empty())
+                        && model
+                            .english_title
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty())
+                    {
+                        slot.english_title = model.english_title.clone();
+                    }
+                    if slot.mode_category.is_none() && model.mode_category.is_some() {
+                        slot.mode_category = model.mode_category.clone();
+                    }
+                } else {
+                    index_by_id.insert(id.to_string(), out.len());
+                    let mut entry = model.clone();
+                    entry.id = id.to_string();
+                    out.push(entry);
+                }
+            }
+        }
+        out
+    }
+
     /// Enable or disable the selected account.
     pub fn set_enabled(&mut self, selector: &str, enabled: bool) -> Result<GeminiWebAccount, GeminiError> {
         let Some(idx) = self.resolve_index(selector) else {
@@ -696,6 +748,7 @@ mod tests {
             models: vec![AccountModelSummary {
                 id: "m-fast".to_string(),
                 title: "Fast".to_string(),
+                english_title: Some("Fast".to_string()),
                 mode_category: Some("MODE_CATEGORY_FAST".to_string()),
             }],
         }
@@ -1087,11 +1140,13 @@ mod tests {
             AccountModelSummary {
                 id: "m-agent".into(),
                 title: "Agent Pro".into(),
+                english_title: Some("Agent Pro".into()),
                 mode_category: Some("MODE_CATEGORY_PRO".into()),
             },
             AccountModelSummary {
                 id: "m-fast".into(),
                 title: "Fast".into(),
+                english_title: Some("Fast".into()),
                 mode_category: Some("MODE_CATEGORY_FAST".into()),
             },
         ];
@@ -1307,5 +1362,64 @@ mod tests {
                 ("Profile X", 3, false),
             ]
         );
+    }
+
+    #[test]
+    fn enabled_models_union_excludes_disabled_accounts_and_backfills_english_titles() {
+        let mut a = account("Profile A", "알파", AccountMode::Agent, 1, true);
+        a.models = vec![
+            AccountModelSummary {
+                id: "m-1".into(),
+                title: "카본".into(),
+                english_title: None,
+                mode_category: Some("MODE_CATEGORY_ULTRA".into()),
+            },
+            AccountModelSummary {
+                id: "m-2".into(),
+                title: "Neon".into(),
+                english_title: Some("Neon".into()),
+                mode_category: Some("MODE_CATEGORY_PRO".into()),
+            },
+        ];
+        let mut b = account("Profile B", "베타", AccountMode::Chat, 2, false);
+        b.models = vec![AccountModelSummary {
+            id: "m-disabled-only".into(),
+            title: "Disabled".into(),
+            english_title: Some("Disabled".into()),
+            mode_category: Some("MODE_CATEGORY_FAST".into()),
+        }];
+        let mut c = account("Profile C", "감마", AccountMode::Chat, 3, true);
+        c.models = vec![
+            AccountModelSummary {
+                id: "m-1".into(),
+                title: "카본".into(),
+                english_title: Some("Carbon".into()),
+                mode_category: Some("MODE_CATEGORY_ULTRA".into()),
+            },
+            AccountModelSummary {
+                id: "m-3".into(),
+                title: "4 Hydrogen".into(),
+                english_title: Some("4 Hydrogen".into()),
+                mode_category: Some("MODE_CATEGORY_FAST".into()),
+            },
+        ];
+
+        let reg = AccountsRegistry {
+            version: 1,
+            accounts: vec![a, b, c],
+        };
+        let union = reg.enabled_models_union();
+        let ids: Vec<&str> = union.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["m-1", "m-2", "m-3"]);
+        assert_eq!(union[0].english_title.as_deref(), Some("Carbon"));
+        assert_eq!(union[1].english_title.as_deref(), Some("Neon"));
+        assert_eq!(union[2].english_title.as_deref(), Some("4 Hydrogen"));
+
+        // Legacy JSON without `englishTitle` still deserializes cleanly.
+        let legacy: AccountModelSummary =
+            serde_json::from_str(r#"{"id":"m-old","title":"카본","modeCategory":"MODE_CATEGORY_ULTRA"}"#)
+                .unwrap();
+        assert_eq!(legacy.id, "m-old");
+        assert_eq!(legacy.english_title, None);
     }
 }

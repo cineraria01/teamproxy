@@ -129,6 +129,7 @@ teamagy gemini-mcp uninstall   # 등록 해제
 teamagy gemini-mcp accounts scan|list|enable <계정>|disable <계정>|priority <계정> <n> [--json]
 teamagy gemini-mcp relay install|status|uninstall [--json]
 teamagy gemini-mcp relay on <대화키> [--account <계정>] [--model <모델>] [--effort <강도>]
+teamagy gemini-mcp relay effort <대화키> <강도>
 teamagy gemini-mcp relay off <대화키>
 teamagy gemini-mcp relay default on|off|status [--account <계정>] [--model <모델>] [--effort <강도>] [--json]
 ```
@@ -141,8 +142,9 @@ teamagy gemini-mcp relay default on|off|status [--account <계정>] [--model <�
 
    > Gemini 웹 에이전트에게 이 저장소의 README를 요약해 달라고 맡기고 결과를 가져와 줘.
 
-4. **중계 모드(선택)**: 카드의 「중계 설치」(또는 `teamagy gemini-mcp relay install`)를 누르면 Antigravity 대화에서 `/gemini-web`으로 중계 모드를 켜고 `/gemini-web-off`로 끌 수 있습니다(`teamagy gemini-mcp relay status|uninstall|on|off`).
-   카드의 「항상 중계」 스위치(또는 `teamagy gemini-mcp relay default on|off|status`)를 켜면 전역 기본값 파일(`gemini-relay-default.json`)에 저장되어 모든 새 Antigravity 대화가 자동으로 중계되며, 특정 대화만 끄려면 그 대화에서 `/gemini-web-off`를 입력합니다.
+4. **중계 모드(선택)**: 카드의 「중계 설치」(또는 `teamagy gemini-mcp relay install`)를 누르면 Antigravity 대화에서 `/gemini-web`으로 중계 모드를 켜고 `/gemini-web-off`로 끌 수 있습니다(`teamagy gemini-mcp relay status|uninstall|on|off|effort`).
+   켜진 계정의 실측 모델 목록으로 `/gemini-web-<모델> [강도] [질문]` 바로가기 명령과 추론 강도만 바꾸는 `/gemini-web-effort <값>`(`auto|low|medium|high|deep`)이 자동 생성되며, `accounts scan`(또는 카드의 「EGO에서 계정 찾기」) 뒤 설치된 플러그인의 모델 명령 목록도 자동 갱신됩니다(`relay status`에서 확인).
+   카드의 「항상 중계」 스위치·트레이(메뉴 막대) 「Gemini 웹 중계」 항목(또는 `teamagy gemini-mcp relay default on|off|status`)을 켜면 전역 기본값 파일(`gemini-relay-default.json`)에 저장되어 모든 새 Antigravity 대화가 자동으로 중계되며, 특정 대화만 끄려면 그 대화에서 `/gemini-web-off`를 입력합니다.
    자동 실행(레인·스크립트)은 `TEAMPROXY_GEMINI_RELAY=off`로 띄우면 중계하지 않습니다(`0`·`false`·대소문자 무시도 동일).
    TeamProxy 앱을 삭제하거나 실행 파일 경로를 바꾸기 전에는 `teamagy gemini-mcp relay uninstall`(또는 카드의 「중계 해제」)을 먼저 실행하는 것을 권장합니다.
 

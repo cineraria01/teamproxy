@@ -835,6 +835,28 @@ pub(crate) mod fake {
             });
         }
         if path.contains("/data/batchexecute?") {
+            if scenario == "multiLocalizedModels" || scenario == "multiLocalizedEnFail" {
+                let is_en = path.contains("hl=en");
+                if is_en && scenario == "multiLocalizedEnFail" {
+                    return Some(ok(500, String::new(), page_path));
+                }
+                let body = if is_en {
+                    models_body_for(&[
+                        ("m-auto", "Auto", "Automatic", Some(6)),
+                        ("m-hydro", "4 Hydrogen", "Fast", Some(1)),
+                        ("m-neon", "Neon", "Pro", Some(3)),
+                        ("m-carbon", "Carbon", "Ultra", Some(8)),
+                    ])
+                } else {
+                    models_body_for(&[
+                        ("m-auto", "자동 모드", "자동 선택", Some(6)),
+                        ("m-hydro", "4 Hydrogen", "빠른 답변", Some(1)),
+                        ("m-neon", "Neon", "고급 추론", Some(3)),
+                        ("m-carbon", "카본", "최상위 모델", Some(8)),
+                    ])
+                };
+                return Some(ok(200, body, page_path));
+            }
             let body = match pid {
                 "Profile A" => models_body_for(&[
                     ("m-agent", "Agent Pro", "Agent only", Some(3)),

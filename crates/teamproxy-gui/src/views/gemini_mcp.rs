@@ -1,6 +1,7 @@
 //! Google screen "Gemini 웹 MCP" card: lets Antigravity hand a job to the Gemini web agent or
 //! plain chat across one or more signed-in EGO browser profiles through an MCP server, and
-//! optionally install the Antigravity relay plugin (`/gemini-web` · `/gemini-web-off`).
+//! optionally install the Antigravity relay plugin (`/gemini-web` · `/gemini-web-off` ·
+//! `/gemini-web-effort` · model shortcuts).
 //!
 //! Nothing launches EGO or writes files without a button press; selecting the Google pool only
 //! performs read-only status checks (registration, saved accounts registry, EGO binary lookup,
@@ -24,7 +25,7 @@ const AFTER_REGISTER: &str = "Antigravity를 다시 열고 /mcp에서 도구 5�
 const ACCOUNTS_EMPTY_NOTE: &str =
     "등록된 계정 없음 · 「EGO에서 계정 찾기」로 EGO의 모든 프로필을 등록할 수 있습니다.";
 const RELAY_HINT: &str =
-    "Antigravity 대화에서 /gemini-web 으로 켜고 /gemini-web-off 로 끌 수 있습니다.";
+    "Antigravity 대화에서 /gemini-web 으로 켜고 /gemini-web-off 로 끌 수 있습니다. 추론 강도는 /gemini-web-effort <값> 으로 바꿉니다.";
 const RELAY_DEFAULT_ON_HINT: &str = "항상 중계가 켜져 있어 모든 새 Antigravity 대화(자동 실행 포함)가 Gemini 웹으로 중계되며 동시 실행은 한 번에 하나씩 처리됩니다. 특정 대화만 끄려면 /gemini-web-off를 입력하고, 자동 실행(레인·스크립트)에서 끄려면 TEAMPROXY_GEMINI_RELAY=off로 실행하세요.";
 const RELAY_DEFAULT_NEEDS_INSTALL_HINT: &str = "항상 중계가 켜져 있지만 중계 플러그인이 설치되지 않아 아직 동작하지 않습니다 — 「중계 설치」를 누르세요.";
 
@@ -72,6 +73,8 @@ pub(crate) struct CardModel {
     pub relay: (String, Tone),
     /// Extra line under the relay line when installed and enabled or always-relay is on.
     pub relay_hint: Option<&'static str>,
+    /// Extra line listing dynamically generated `/gemini-web-<model>` shortcuts.
+    pub relay_model_commands: Option<String>,
     pub relay_install_enabled: bool,
     pub relay_uninstall_enabled: bool,
     pub relay_default_on: bool,
@@ -290,6 +293,19 @@ pub(crate) fn card_model(ui: &GeminiMcpUi) -> CardModel {
         "항상 중계: 꺼짐"
     };
     let relay_default_enabled = ui.relay_default.is_some() && !ui.relay_default_busy;
+    let relay_model_commands = if relay_idle {
+        ui.relay.as_ref().and_then(|r| {
+            if !r.model_commands.is_empty() {
+                Some(format!("모델 바로가기: {}", r.model_commands.join(" · ")))
+            } else if r.installed && r.enabled {
+                Some("모델 바로가기: 없음 · 「EGO에서 계정 찾기」 후 자동 생성됩니다".to_string())
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
     CardModel {
         registration: registration_line(ui),
         login: login_line(ui),
@@ -309,6 +325,7 @@ pub(crate) fn card_model(ui: &GeminiMcpUi) -> CardModel {
         } else {
             None
         },
+        relay_model_commands,
         relay_install_enabled: relay_idle && relay_agy && !relay_active,
         relay_uninstall_enabled: relay_idle && relay_removable,
         relay_default_on,
@@ -525,6 +542,14 @@ where
                 .wrapping(Wrapping::WordOrGlyph),
         );
     }
+    if let Some(cmds) = m.relay_model_commands {
+        body = body.push(
+            text(cmds)
+                .size(12)
+                .color(p.text_muted)
+                .wrapping(Wrapping::WordOrGlyph),
+        );
+    }
 
     container(body)
         .width(Length::Fill)
@@ -540,6 +565,15 @@ mod tests {
     use teamproxy_core::gemini_mcp::{AccountMode, RelaySessionState, RelayStatus};
 
     fn sample_relay(agy_available: bool, installed: bool, enabled: bool) -> RelayStatus {
+        sample_relay_with_models(agy_available, installed, enabled, &[])
+    }
+
+    fn sample_relay_with_models(
+        agy_available: bool,
+        installed: bool,
+        enabled: bool,
+        model_commands: &[&str],
+    ) -> RelayStatus {
         RelayStatus {
             plugin_name: teamproxy_core::gemini_mcp::relay::PLUGIN_NAME.to_string(),
             agy_available,
@@ -547,6 +581,7 @@ mod tests {
             installed,
             enabled,
             detail: String::new(),
+            model_commands: model_commands.iter().copied().map(str::to_string).collect(),
         }
     }
 
@@ -773,6 +808,7 @@ mod tests {
             ready: 1,
             needs_login: 1,
             failed: 1,
+            relay: None,
         });
         let m = card_model(&ui);
         assert_eq!(m.accounts_empty_note, None);
@@ -838,6 +874,7 @@ mod tests {
         );
         assert!(!unread.relay_install_enabled && !unread.relay_uninstall_enabled);
         assert_eq!(unread.relay_hint, None);
+        assert_eq!(unread.relay_model_commands, None);
 
         let mut reading = GeminiMcpUi::default();
         reading.begin_read().unwrap();
@@ -868,6 +905,7 @@ mod tests {
             ("중계 모드(Antigravity): agy CLI를 찾지 못했습니다".to_string(), Tone::Attention)
         );
         assert!(!no_agy.relay_install_enabled && !no_agy.relay_uninstall_enabled);
+        assert_eq!(no_agy.relay_model_commands, None);
 
         let not_installed = card_model(&with_relay(sample_relay(true, false, false)));
         assert_eq!(
@@ -875,6 +913,7 @@ mod tests {
             ("중계 모드(Antigravity): 설치 안 됨".to_string(), Tone::Neutral)
         );
         assert!(not_installed.relay_install_enabled && !not_installed.relay_uninstall_enabled);
+        assert_eq!(not_installed.relay_model_commands, None);
 
         let disabled = card_model(&with_relay(sample_relay(true, true, false)));
         assert_eq!(
@@ -883,6 +922,7 @@ mod tests {
         );
         assert!(disabled.relay_install_enabled && disabled.relay_uninstall_enabled);
         assert_eq!(disabled.relay_hint, None);
+        assert_eq!(disabled.relay_model_commands, None);
 
         let mut active_ui = with_relay(sample_relay(true, true, true));
         let active = card_model(&active_ui);
@@ -892,6 +932,25 @@ mod tests {
         );
         assert!(!active.relay_install_enabled && active.relay_uninstall_enabled);
         assert_eq!(active.relay_hint, Some(RELAY_HINT));
+        assert!(RELAY_HINT.contains("/gemini-web-effort"));
+        assert_eq!(
+            active.relay_model_commands.as_deref(),
+            Some("모델 바로가기: 없음 · 「EGO에서 계정 찾기」 후 자동 생성됩니다")
+        );
+
+        let mut active_models_ui = with_relay(sample_relay_with_models(
+            true,
+            true,
+            true,
+            &["/gemini-web-auto", "/gemini-web-carbon"],
+        ));
+        let active_models = card_model(&active_models_ui);
+        assert_eq!(
+            active_models.relay_model_commands.as_deref(),
+            Some("모델 바로가기: /gemini-web-auto · /gemini-web-carbon")
+        );
+        assert!(active_models_ui.begin_relay_action(GeminiRelayAction::Uninstall));
+        assert_eq!(card_model(&active_models_ui).relay_model_commands, None);
 
         assert!(active_ui.begin_relay_action(GeminiRelayAction::Uninstall));
         let uninstalling = card_model(&active_ui);
@@ -900,6 +959,7 @@ mod tests {
             ("중계 모드(Antigravity): 해제하는 중…".to_string(), Tone::Neutral)
         );
         assert!(!uninstalling.relay_install_enabled && !uninstalling.relay_uninstall_enabled);
+        assert_eq!(uninstalling.relay_model_commands, None);
 
         let mut installing_ui = with_relay(sample_relay(true, false, false));
         assert!(installing_ui.begin_relay_action(GeminiRelayAction::Install));
@@ -909,6 +969,7 @@ mod tests {
             ("중계 모드(Antigravity): 설치하는 중…".to_string(), Tone::Neutral)
         );
         assert!(!installing.relay_install_enabled && !installing.relay_uninstall_enabled);
+        assert_eq!(installing.relay_model_commands, None);
     }
 
     #[test]
@@ -1046,6 +1107,7 @@ mod tests {
                 ready: 1,
                 needs_login: 1,
                 failed: 1,
+                relay: None,
             },
             GeminiAccountsScanOutcome::Unavailable("없음".into()),
             GeminiAccountsScanOutcome::Failed("실패".into()),
@@ -1086,6 +1148,17 @@ mod tests {
             sample_relay(true, false, false),
             sample_relay(true, true, false),
             sample_relay(true, true, true),
+            sample_relay_with_models(
+                true,
+                true,
+                true,
+                &[
+                    "/gemini-web-auto",
+                    "/gemini-web-carbon",
+                    "/gemini-web-hydrogen",
+                    "/gemini-web-neon",
+                ],
+            ),
         ] {
             for default_on in [false, true] {
                 let mut ui = GeminiMcpUi::default();
@@ -1108,6 +1181,9 @@ mod tests {
                 out.push(m.relay_default_label.to_string());
                 if let Some(h) = m.relay_hint {
                     out.push(h.to_string());
+                }
+                if let Some(cmds) = m.relay_model_commands {
+                    out.push(cmds);
                 }
                 assert!(ui.begin_relay_default_edit());
                 out.push(card_model(&ui).relay_default_label.to_string());
@@ -1185,7 +1261,17 @@ mod tests {
                         registration: registered(false, false),
                         ego_installed: true,
                         accounts: Ok(sample_three_accounts()),
-                        relay: sample_relay(true, true, true),
+                        relay: sample_relay_with_models(
+                            true,
+                            true,
+                            true,
+                            &[
+                                "/gemini-web-auto",
+                                "/gemini-web-carbon",
+                                "/gemini-web-hydrogen",
+                                "/gemini-web-neon",
+                            ],
+                        ),
                         relay_default: RelaySessionState {
                             enabled: default_on,
                             ..Default::default()
@@ -1197,6 +1283,7 @@ mod tests {
                     ready: 1,
                     needs_login: 1,
                     failed: 1,
+                    relay: None,
                 });
                 ui.apply_check(EgoCheckOutcome::Unavailable("없음".to_string()));
                 let model = card_model(&ui);
@@ -1204,6 +1291,10 @@ mod tests {
                 assert_eq!(model.accounts.len(), 3, "three account rows are shown");
                 assert!(model.scan.is_some(), "scan summary line is shown");
                 assert!(model.relay_hint.is_some(), "relay status and hint are shown");
+                assert!(
+                    model.relay_model_commands.is_some(),
+                    "relay model shortcuts line is shown"
+                );
                 assert_eq!(model.relay_default_on, default_on);
                 for mode in [AppThemeMode::Dark, AppThemeMode::Light] {
                     for width in [narrow, 300.0] {
