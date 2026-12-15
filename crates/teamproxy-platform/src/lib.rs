@@ -4438,13 +4438,13 @@ mod self_update_tests {
         let held = try_lock_private_file(&lock).unwrap().expect("first handle takes the lock");
         // Hold a cloned handle to the same open file description (simulating a child in the
         // fork-to-exec window) across Drop: without explicit unlock(), flock stays held.
-        let _dup = held.file.try_clone().unwrap();
+        let dup = held.file.try_clone().unwrap();
         drop(held);
         assert!(
             try_lock_private_file(&lock).unwrap().is_some(),
             "Drop must unlock the open file description even while a cloned fd stays open"
         );
-        drop(_dup);
+        drop(dup);
     }
 
     #[test]
