@@ -5070,6 +5070,63 @@ pub struct GeminiMcpStatusVm {
     pub relay_default: RelaySessionState,
 }
 
+/// Result of the idempotent MCP registration step run after a successful EGO account scan
+/// (`ready > 0`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScanMcpSetup {
+    /// Already registered & active (`Registration::is_active()`): no write performed.
+    AlreadyConfigured,
+    /// Was missing; registered via `write_gemini_registration`.
+    Registered,
+    /// Existing TeamProxy entry pointed to another binary; re-registered via
+    /// `write_gemini_registration`.
+    Reregistered,
+    /// Failed or remained inactive (conflict, broken JSON, symlink, missing CLI, or disabled in
+    /// Antigravity). Error text is scrubbed via `scrub_gemini_error`.
+    Failed(String),
+}
+
+/// Result of the idempotent Antigravity relay plugin step run after MCP registration is active.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScanRelaySetup {
+    /// Plugin was missing (or disabled); installed & enabled via `gemini_relay::install`.
+    Installed { model_commands: usize },
+    /// Plugin was already installed & enabled; model commands refreshed via `refresh_if_installed`.
+    Refreshed { model_commands: usize },
+    /// `agy` CLI was not found; relay installation skipped with user-facing notice.
+    SkippedNoAgy,
+    /// `gemini_relay::install` failed (scrubbed error text).
+    InstallFailed(String),
+    /// `gemini_relay::refresh_if_installed` failed (scrubbed error text).
+    RefreshFailed(String),
+}
+
+/// Combined idempotent MCP + relay setup outcome attached to a successful scan (`ready > 0`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeminiScanSetupOutcome {
+    pub mcp: ScanMcpSetup,
+    /// `None` when `mcp` failed (later steps never run after an earlier failure).
+    pub relay: Option<ScanRelaySetup>,
+}
+
+impl GeminiScanSetupOutcome {
+    pub fn has_error(&self) -> bool {
+        matches!(self.mcp, ScanMcpSetup::Failed(_))
+            || matches!(
+                self.relay,
+                Some(ScanRelaySetup::InstallFailed(_) | ScanRelaySetup::RefreshFailed(_))
+            )
+    }
+}
+
+/// Output of running the post-scan idempotent setup pipeline.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct GeminiScanSetupRun {
+    pub registration: Option<GeminiMcpRegistration>,
+    pub relay: Option<RelayStatus>,
+    pub setup: Option<GeminiScanSetupOutcome>,
+}
+
 /// Result of the "EGO에서 계정 찾기" button.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GeminiAccountsScanOutcome {
@@ -5078,8 +5135,9 @@ pub enum GeminiAccountsScanOutcome {
         ready: usize,
         needs_login: usize,
         failed: usize,
+        registration: Option<GeminiMcpRegistration>,
         relay: Option<RelayStatus>,
-        relay_warning: Option<String>,
+        setup: Option<GeminiScanSetupOutcome>,
     },
     Unavailable(String),
     Failed(String),
@@ -5164,12 +5222,280 @@ pub(crate) fn read_gemini_accounts(path: &Path) -> Result<Vec<AccountPublicView>
     }
 }
 
-/// Maps the core multi-profile scan result and optional refreshed relay status/warning into the
-/// card outcome.
-pub(crate) fn scan_outcome_from_result_with_relay(
+fn format_relay_refreshed(model_commands: usize) -> String {
+    if model_commands > 0 {
+        format!("명령 갱신({model_commands}개)")
+    } else {
+        "명령 갱신".to_string()
+    }
+}
+
+/// Formats the single status line shared by the scan toast and the Gemini web MCP card.
+/// Returns `(line, is_error)`.
+pub(crate) fn format_gemini_scan_summary(
+    ready: usize,
+    needs_login: usize,
+    failed: usize,
+    setup: Option<&GeminiScanSetupOutcome>,
+) -> (String, bool) {
+    let Some(setup) = setup else {
+        let total = ready + needs_login + failed;
+        let mut parts = vec![format!("프로필 {total}개 확인됨"), format!("정상 {ready}")];
+        if needs_login > 0 {
+            parts.push(format!("로그인 필요 {needs_login}"));
+        }
+        if failed > 0 {
+            parts.push(format!("오류 {failed}"));
+        }
+        return (parts.join(" · "), false);
+    };
+
+    let mut parts = vec![format!("계정 {ready}개")];
+    if needs_login > 0 {
+        parts.push(format!("로그인 필요 {needs_login}"));
+    }
+    if failed > 0 {
+        parts.push(format!("오류 {failed}"));
+    }
+    match (&setup.mcp, &setup.relay) {
+        (ScanMcpSetup::Failed(err), _) => {
+            parts.push(format!("MCP 등록 실패: {err}"));
+        }
+        (ScanMcpSetup::AlreadyConfigured, Some(ScanRelaySetup::Refreshed { model_commands })) => {
+            parts.push("이미 설정됨".to_string());
+            parts.push(format_relay_refreshed(*model_commands));
+        }
+        (ScanMcpSetup::AlreadyConfigured, Some(ScanRelaySetup::RefreshFailed(err))) => {
+            parts.push("이미 설정됨".to_string());
+            parts.push(format!("중계 명령 갱신 실패: {err}"));
+        }
+        (mcp, relay) => {
+            match mcp {
+                ScanMcpSetup::AlreadyConfigured => parts.push("MCP 이미 등록됨".to_string()),
+                ScanMcpSetup::Registered => parts.push("MCP 등록함".to_string()),
+                ScanMcpSetup::Reregistered => parts.push("MCP 다시 등록함".to_string()),
+                ScanMcpSetup::Failed(_) => unreachable!(),
+            }
+            if let Some(relay_step) = relay {
+                match relay_step {
+                    ScanRelaySetup::Installed { model_commands } => {
+                        if *model_commands > 0 {
+                            parts.push(format!("중계 설치함(명령 {model_commands}개)"));
+                        } else {
+                            parts.push("중계 설치함".to_string());
+                        }
+                    }
+                    ScanRelaySetup::Refreshed { model_commands } => {
+                        parts.push(format_relay_refreshed(*model_commands));
+                    }
+                    ScanRelaySetup::SkippedNoAgy => {
+                        parts.push("Antigravity가 없어 중계 설치를 건너뜀".to_string());
+                    }
+                    ScanRelaySetup::InstallFailed(err) => {
+                        parts.push(format!("중계 설치 실패: {err}"));
+                    }
+                    ScanRelaySetup::RefreshFailed(err) => {
+                        parts.push(format!("중계 명령 갱신 실패: {err}"));
+                    }
+                }
+            }
+        }
+    }
+    (parts.join(" · "), setup.has_error())
+}
+
+/// Idempotent post-scan setup (MCP registration + Antigravity relay plugin install/refresh).
+///
+/// Reuses the exact card paths (`read_gemini_registration`, `write_gemini_registration`,
+/// `gemini_relay::status`, `gemini_relay::install`, `gemini_relay::refresh_if_installed`).
+/// Stops immediately when `ready == 0` or when MCP registration fails / stays inactive,
+/// skips relay when `agy` is absent, scrubs all error text with `scrub_gemini_error`,
+/// and never touches `gemini-relay-default.json`.
+pub(crate) fn run_gemini_scan_setup_with(
+    ready: usize,
+    mcp_path: &Path,
+    exe: Option<&Path>,
+    sensitive_paths: &[&Path],
+    relay_status_fn: impl FnOnce() -> RelayStatus,
+    relay_install_fn: impl FnOnce(&Path) -> Result<RelayStatus>,
+    relay_refresh_fn: impl FnOnce(&Path) -> Result<Option<RelayStatus>>,
+) -> GeminiScanSetupRun {
+    if ready == 0 {
+        return GeminiScanSetupRun::default();
+    }
+
+    let mut mcp_sensitive: Vec<&Path> = vec![mcp_path];
+    if let Some(e) = exe {
+        mcp_sensitive.push(e);
+    }
+
+    let Some(exe_path) = exe else {
+        let err = match write_gemini_registration(mcp_path, None, true) {
+            Err(e) => scrub_gemini_error(e, &mcp_sensitive, "MCP 설정"),
+            Ok(_) => {
+                "TeamProxy CLI를 찾지 못했습니다. 설치 탭에서 CLI를 먼저 설치하세요.".to_string()
+            }
+        };
+        return GeminiScanSetupRun {
+            registration: Some(Ok(None)),
+            relay: None,
+            setup: Some(GeminiScanSetupOutcome {
+                mcp: ScanMcpSetup::Failed(err),
+                relay: None,
+            }),
+        };
+    };
+
+    let current_reg = read_gemini_registration(mcp_path, Some(exe_path));
+    let (final_reg, mcp_step) = match &current_reg {
+        Ok(Some(reg)) if reg.is_active() => (
+            Some(Ok(Some(reg.clone()))),
+            ScanMcpSetup::AlreadyConfigured,
+        ),
+        _ => {
+            let was_outdated = matches!(
+                current_reg,
+                Ok(Some(Registration::Registered { current: false, .. }))
+            );
+            match write_gemini_registration(mcp_path, Some(exe_path), true) {
+                Ok(Some(after)) if after.is_active() => (
+                    Some(Ok(Some(after))),
+                    if was_outdated {
+                        ScanMcpSetup::Reregistered
+                    } else {
+                        ScanMcpSetup::Registered
+                    },
+                ),
+                Ok(Some(after)) => {
+                    let reason = scrub_gemini_error(after.label_ko(), &mcp_sensitive, "MCP 설정");
+                    return GeminiScanSetupRun {
+                        registration: Some(Ok(Some(after))),
+                        relay: None,
+                        setup: Some(GeminiScanSetupOutcome {
+                            mcp: ScanMcpSetup::Failed(reason),
+                            relay: None,
+                        }),
+                    };
+                }
+                Ok(None) => {
+                    return GeminiScanSetupRun {
+                        registration: Some(Ok(None)),
+                        relay: None,
+                        setup: Some(GeminiScanSetupOutcome {
+                            mcp: ScanMcpSetup::Failed(
+                                "TeamProxy CLI를 찾지 못했습니다. 설치 탭에서 CLI를 먼저 설치하세요."
+                                    .to_string(),
+                            ),
+                            relay: None,
+                        }),
+                    };
+                }
+                Err(err) => {
+                    let scrubbed = scrub_gemini_error(err, &mcp_sensitive, "MCP 설정");
+                    let observed_reg = match current_reg {
+                        Ok(Some(reg @ Registration::Conflict { .. })) => Some(Ok(Some(reg))),
+                        Err(_) => Some(Err(scrubbed.clone())),
+                        _ => None,
+                    };
+                    return GeminiScanSetupRun {
+                        registration: observed_reg,
+                        relay: None,
+                        setup: Some(GeminiScanSetupOutcome {
+                            mcp: ScanMcpSetup::Failed(scrubbed),
+                            relay: None,
+                        }),
+                    };
+                }
+            }
+        }
+    };
+
+    let mut relay_sensitive: Vec<&Path> = sensitive_paths.to_vec();
+    relay_sensitive.push(exe_path);
+
+    let cur_relay = relay_status_fn();
+    if !cur_relay.agy_available {
+        return GeminiScanSetupRun {
+            registration: final_reg,
+            relay: Some(cur_relay),
+            setup: Some(GeminiScanSetupOutcome {
+                mcp: mcp_step,
+                relay: Some(ScanRelaySetup::SkippedNoAgy),
+            }),
+        };
+    }
+
+    if cur_relay.installed && cur_relay.enabled {
+        match relay_refresh_fn(exe_path) {
+            Ok(Some(st)) => {
+                let count = st.model_commands.len();
+                GeminiScanSetupRun {
+                    registration: final_reg,
+                    relay: Some(st),
+                    setup: Some(GeminiScanSetupOutcome {
+                        mcp: mcp_step,
+                        relay: Some(ScanRelaySetup::Refreshed {
+                            model_commands: count,
+                        }),
+                    }),
+                }
+            }
+            Ok(None) => GeminiScanSetupRun {
+                registration: final_reg,
+                relay: None,
+                setup: Some(GeminiScanSetupOutcome {
+                    mcp: mcp_step,
+                    relay: None,
+                }),
+            },
+            Err(e) => {
+                let scrubbed =
+                    scrub_gemini_error(format!("{e:#}"), &relay_sensitive, "중계 플러그인 경로");
+                GeminiScanSetupRun {
+                    registration: final_reg,
+                    relay: Some(cur_relay),
+                    setup: Some(GeminiScanSetupOutcome {
+                        mcp: mcp_step,
+                        relay: Some(ScanRelaySetup::RefreshFailed(scrubbed)),
+                    }),
+                }
+            }
+        }
+    } else {
+        match relay_install_fn(exe_path) {
+            Ok(st) => {
+                let count = st.model_commands.len();
+                GeminiScanSetupRun {
+                    registration: final_reg,
+                    relay: Some(st),
+                    setup: Some(GeminiScanSetupOutcome {
+                        mcp: mcp_step,
+                        relay: Some(ScanRelaySetup::Installed {
+                            model_commands: count,
+                        }),
+                    }),
+                }
+            }
+            Err(e) => {
+                let scrubbed =
+                    scrub_gemini_error(format!("{e:#}"), &relay_sensitive, "중계 플러그인 경로");
+                GeminiScanSetupRun {
+                    registration: final_reg,
+                    relay: Some(cur_relay),
+                    setup: Some(GeminiScanSetupOutcome {
+                        mcp: mcp_step,
+                        relay: Some(ScanRelaySetup::InstallFailed(scrubbed)),
+                    }),
+                }
+            }
+        }
+    }
+}
+
+/// Maps the core multi-profile scan result and post-scan setup run into the card outcome.
+pub(crate) fn scan_outcome_from_result_with_setup(
     result: Result<ScanResult, GeminiError>,
-    relay: Option<RelayStatus>,
-    relay_warning: Option<String>,
+    setup_run: GeminiScanSetupRun,
 ) -> GeminiAccountsScanOutcome {
     match result {
         Ok(res) => GeminiAccountsScanOutcome::Done {
@@ -5177,8 +5503,9 @@ pub(crate) fn scan_outcome_from_result_with_relay(
             ready: res.ready,
             needs_login: res.needs_login,
             failed: res.failed,
-            relay,
-            relay_warning,
+            registration: setup_run.registration,
+            relay: setup_run.relay,
+            setup: setup_run.setup,
         },
         Err(e @ GeminiError::EgoUnavailable) => {
             GeminiAccountsScanOutcome::Unavailable(e.to_string())
@@ -5198,7 +5525,7 @@ pub(crate) fn scan_outcome_from_result_with_relay(
 pub(crate) fn scan_outcome_from_result(
     result: Result<ScanResult, GeminiError>,
 ) -> GeminiAccountsScanOutcome {
-    scan_outcome_from_result_with_relay(result, None, None)
+    scan_outcome_from_result_with_setup(result, GeminiScanSetupRun::default())
 }
 
 pub(crate) fn set_gemini_account_enabled_at(
@@ -5303,37 +5630,43 @@ pub async fn gemini_ego_check() -> EgoCheckOutcome {
 
 /// "EGO에서 계정 찾기": only ever runs from the button.
 ///
-/// When the Antigravity relay plugin is already installed, refreshes its dynamic
-/// `/gemini-web-<model>` shortcuts against the newly scanned enabled accounts.
+/// When at least one ready account is found, idempotently ensures MCP registration and
+/// Antigravity relay plugin installation/refresh without touching the global always-relay default.
 pub async fn gemini_accounts_scan() -> GeminiAccountsScanOutcome {
     match teamproxy_core::gemini_mcp::scan_ego_accounts(true).await {
+        Ok(scan) if scan.ready == 0 => scan_outcome_from_result(Ok(scan)),
         Ok(scan) => {
+            let ready = scan.ready;
             let registry = scan.registry.clone();
-            let (relay, relay_warning) = tokio::task::spawn_blocking(move || {
-                let Some(exe) = find_teamproxy_cli_bin() else {
-                    return (None, None);
-                };
+            let setup_run = tokio::task::spawn_blocking(move || {
+                let mcp_path = gemini_registration::config_path();
+                let exe = find_teamproxy_cli_bin();
                 let plugin_dir = gemini_relay::default_plugin_dir();
                 let agy_bin = gemini_relay::find_agy_bin();
-                let mut sensitive: Vec<&Path> = vec![plugin_dir.as_path(), exe.as_path()];
+                let mut sensitive: Vec<&Path> = vec![plugin_dir.as_path()];
                 if let Some(b) = agy_bin.as_deref() {
                     sensitive.push(b);
                 }
-                match gemini_relay::refresh_if_installed(&exe, &registry) {
-                    Ok(st) => (st, None),
-                    Err(e) => (
-                        None,
-                        Some(scrub_gemini_error(
-                            format!("{e:#}"),
-                            &sensitive,
-                            "중계 플러그인 경로",
-                        )),
-                    ),
-                }
+                run_gemini_scan_setup_with(
+                    ready,
+                    &mcp_path,
+                    exe.as_deref(),
+                    &sensitive,
+                    gemini_relay::status,
+                    gemini_relay::install,
+                    |exe_path| gemini_relay::refresh_if_installed(exe_path, &registry),
+                )
             })
             .await
-            .unwrap_or_else(|e| (None, Some(format!("바로가기 갱신 작업 실패: {e}"))));
-            scan_outcome_from_result_with_relay(Ok(scan), relay, relay_warning)
+            .unwrap_or_else(|e| GeminiScanSetupRun {
+                registration: None,
+                relay: None,
+                setup: (ready > 0).then(|| GeminiScanSetupOutcome {
+                    mcp: ScanMcpSetup::Failed(format!("자동 설정 작업 실패: {e}")),
+                    relay: None,
+                }),
+            });
+            scan_outcome_from_result_with_setup(Ok(scan), setup_run)
         }
         Err(err) => scan_outcome_from_result(Err(err)),
     }
@@ -7856,8 +8189,9 @@ mod tests {
                 ready: 0,
                 needs_login: 0,
                 failed: 0,
+                registration: None,
                 relay: None,
-                relay_warning: None,
+                setup: None,
             }
         );
         let refreshed_relay = RelayStatus {
@@ -7872,48 +8206,70 @@ mod tests {
                 "/gemini-web-carbon".to_string(),
             ],
         };
-        let done_with_relay = scan_outcome_from_result_with_relay(
+        let setup_refreshed = GeminiScanSetupOutcome {
+            mcp: ScanMcpSetup::AlreadyConfigured,
+            relay: Some(ScanRelaySetup::Refreshed { model_commands: 2 }),
+        };
+        let done_with_relay = scan_outcome_from_result_with_setup(
             Ok(ScanResult {
                 registry: AccountsRegistry::default(),
-                total: 0,
-                ready: 0,
+                total: 1,
+                ready: 1,
                 needs_login: 0,
                 failed: 0,
             }),
-            Some(refreshed_relay.clone()),
-            None,
+            GeminiScanSetupRun {
+                registration: Some(Ok(Some(Registration::Registered {
+                    current: true,
+                    disabled: false,
+                }))),
+                relay: Some(refreshed_relay.clone()),
+                setup: Some(setup_refreshed.clone()),
+            },
         );
         assert_eq!(
             done_with_relay,
             GeminiAccountsScanOutcome::Done {
                 accounts: Vec::new(),
-                ready: 0,
+                ready: 1,
                 needs_login: 0,
                 failed: 0,
+                registration: Some(Ok(Some(Registration::Registered {
+                    current: true,
+                    disabled: false,
+                }))),
                 relay: Some(refreshed_relay),
-                relay_warning: None,
+                setup: Some(setup_refreshed),
             }
         );
-        let done_with_warning = scan_outcome_from_result_with_relay(
+        let setup_failed = GeminiScanSetupOutcome {
+            mcp: ScanMcpSetup::AlreadyConfigured,
+            relay: Some(ScanRelaySetup::RefreshFailed("agy 검증 실패".to_string())),
+        };
+        let done_with_warning = scan_outcome_from_result_with_setup(
             Ok(ScanResult {
                 registry: AccountsRegistry::default(),
-                total: 0,
-                ready: 0,
+                total: 1,
+                ready: 1,
                 needs_login: 0,
                 failed: 0,
             }),
-            None,
-            Some("agy 검증 실패".to_string()),
+            GeminiScanSetupRun {
+                registration: None,
+                relay: None,
+                setup: Some(setup_failed.clone()),
+            },
         );
         assert_eq!(
             done_with_warning,
             GeminiAccountsScanOutcome::Done {
                 accounts: Vec::new(),
-                ready: 0,
+                ready: 1,
                 needs_login: 0,
                 failed: 0,
+                registration: None,
                 relay: None,
-                relay_warning: Some("agy 검증 실패".to_string()),
+                setup: Some(setup_failed),
             }
         );
         assert!(matches!(
@@ -7924,6 +8280,684 @@ mod tests {
             scan_outcome_from_result(Err(GeminiError::TimedOut)),
             GeminiAccountsScanOutcome::Failed(_)
         ));
+    }
+
+    struct FakeAgyRunner {
+        state: Mutex<FakeAgyState>,
+    }
+
+    #[derive(Default)]
+    struct FakeAgyState {
+        installed: bool,
+        enabled: bool,
+        skills: Vec<String>,
+        calls: Vec<Vec<String>>,
+        fail_install: Option<String>,
+    }
+
+    impl FakeAgyRunner {
+        fn new(installed: bool, enabled: bool) -> Self {
+            Self {
+                state: Mutex::new(FakeAgyState {
+                    installed,
+                    enabled,
+                    skills: Vec::new(),
+                    calls: Vec::new(),
+                    fail_install: None,
+                }),
+            }
+        }
+
+        fn calls(&self) -> Vec<Vec<String>> {
+            self.state.lock().unwrap().calls.clone()
+        }
+
+        fn count_cmd(&self, subcmd: &str) -> usize {
+            self.state
+                .lock()
+                .unwrap()
+                .calls
+                .iter()
+                .filter(|c| c.get(1).map(String::as_str) == Some(subcmd))
+                .count()
+        }
+    }
+
+    impl gemini_relay::AgyPluginRunner for FakeAgyRunner {
+        fn run(&self, args: &[&str]) -> Result<gemini_relay::AgyCmdOutput> {
+            let mut st = self.state.lock().unwrap();
+            st.calls.push(args.iter().map(|s| (*s).to_string()).collect());
+            match args {
+                ["plugin", "list", "--json"] => {
+                    let body = if st.installed {
+                        serde_json::json!([{
+                            "name": gemini_relay::PLUGIN_NAME,
+                            "enabled": st.enabled,
+                            "skills": st.skills,
+                        }])
+                    } else {
+                        serde_json::json!([])
+                    };
+                    Ok(gemini_relay::AgyCmdOutput {
+                        success: true,
+                        stdout: body.to_string(),
+                        stderr: String::new(),
+                    })
+                }
+                ["plugin", "validate", "--strict", "--json", _dir] => {
+                    Ok(gemini_relay::AgyCmdOutput {
+                        success: true,
+                        stdout: r#"{"valid":true}"#.to_string(),
+                        stderr: String::new(),
+                    })
+                }
+                ["plugin", "install", dir] => {
+                    if let Some(err) = st.fail_install.clone() {
+                        return Ok(gemini_relay::AgyCmdOutput {
+                            success: false,
+                            stdout: String::new(),
+                            stderr: err,
+                        });
+                    }
+                    let mut skills = Vec::new();
+                    if let Ok(entries) = std::fs::read_dir(Path::new(dir).join("skills")) {
+                        for entry in entries.flatten() {
+                            if let Some(name) = entry.file_name().to_str() {
+                                skills.push(name.to_string());
+                            }
+                        }
+                    }
+                    skills.sort();
+                    st.installed = true;
+                    st.skills = skills;
+                    Ok(gemini_relay::AgyCmdOutput {
+                        success: true,
+                        stdout: "installed".to_string(),
+                        stderr: String::new(),
+                    })
+                }
+                ["plugin", "enable", name] if *name == gemini_relay::PLUGIN_NAME => {
+                    st.enabled = true;
+                    Ok(gemini_relay::AgyCmdOutput {
+                        success: true,
+                        stdout: "enabled".to_string(),
+                        stderr: String::new(),
+                    })
+                }
+                ["plugin", "uninstall", name] if *name == gemini_relay::PLUGIN_NAME => {
+                    st.installed = false;
+                    st.enabled = false;
+                    st.skills.clear();
+                    Ok(gemini_relay::AgyCmdOutput {
+                        success: true,
+                        stdout: "uninstalled".to_string(),
+                        stderr: String::new(),
+                    })
+                }
+                _ => Ok(gemini_relay::AgyCmdOutput {
+                    success: false,
+                    stdout: String::new(),
+                    stderr: format!("unexpected args: {args:?}"),
+                }),
+            }
+        }
+    }
+
+    fn sample_scan_models() -> Vec<teamproxy_core::gemini_mcp::AccountModelSummary> {
+        vec![
+            teamproxy_core::gemini_mcp::AccountModelSummary {
+                id: "m-auto".to_string(),
+                title: "자동".to_string(),
+                english_title: Some("Auto".to_string()),
+                mode_category: Some("MODE_CATEGORY_FLASH_LITE".to_string()),
+            },
+            teamproxy_core::gemini_mcp::AccountModelSummary {
+                id: "m-carbon".to_string(),
+                title: "카본".to_string(),
+                english_title: Some("Gemini 4 Carbon".to_string()),
+                mode_category: Some("MODE_CATEGORY_ULTRA".to_string()),
+            },
+        ]
+    }
+
+    #[test]
+    fn gemini_scan_setup_fresh_registers_mcp_installs_relay_and_never_touches_default() {
+        let dir = unique_temp_dir("gemini-scan-fresh");
+        let _guard = TempDirGuard(dir.clone());
+        let mcp_path = dir.join(".gemini").join("config").join("mcp_config.json");
+        let cfg_dir = dir.join("config");
+        let exe = dir.join("bin").join("teamproxy");
+        let models = sample_scan_models();
+        let runner = FakeAgyRunner::new(false, false);
+        let default_path = gemini_relay::relay_default_path(&cfg_dir);
+
+        let mut install_calls = 0usize;
+        let mut refresh_calls = 0usize;
+        let run = run_gemini_scan_setup_with(
+            3,
+            &mcp_path,
+            Some(&exe),
+            &[cfg_dir.as_path()],
+            || gemini_relay::status_with(&cfg_dir, true, Some(&runner)),
+            |exe_path| {
+                install_calls += 1;
+                gemini_relay::install_with_models(&cfg_dir, exe_path, &runner, &models)
+            },
+            |exe_path| {
+                refresh_calls += 1;
+                gemini_relay::refresh_if_installed_with(&cfg_dir, exe_path, &runner, &models)
+            },
+        );
+
+        assert_eq!(install_calls, 1);
+        assert_eq!(refresh_calls, 0);
+        assert_eq!(runner.count_cmd("enable"), 1);
+        assert_eq!(
+            read_gemini_registration(&mcp_path, Some(&exe)),
+            Ok(Some(Registration::Registered {
+                current: true,
+                disabled: false,
+            }))
+        );
+        assert_eq!(
+            run.setup,
+            Some(GeminiScanSetupOutcome {
+                mcp: ScanMcpSetup::Registered,
+                relay: Some(ScanRelaySetup::Installed { model_commands: 2 }),
+            })
+        );
+        let relay = run.relay.expect("relay status returned");
+        assert!(relay.installed && relay.enabled);
+        assert_eq!(relay.model_commands.len(), 2);
+
+        let (line, is_err) = format_gemini_scan_summary(3, 0, 0, run.setup.as_ref());
+        assert!(!is_err);
+        assert_eq!(line, "계정 3개 · MCP 등록함 · 중계 설치함(명령 2개)");
+        assert!(
+            !default_path.exists(),
+            "always-relay default file must never be created by scan"
+        );
+    }
+
+    #[test]
+    fn gemini_scan_setup_idempotent_when_already_configured_only_refreshes_commands() {
+        let dir = unique_temp_dir("gemini-scan-idempotent");
+        let _guard = TempDirGuard(dir.clone());
+        let mcp_path = dir.join(".gemini").join("config").join("mcp_config.json");
+        let cfg_dir = dir.join("config");
+        let exe = dir.join("bin").join("teamproxy");
+        let models = sample_scan_models();
+        let runner = FakeAgyRunner::new(false, false);
+
+        // Pre-seed: MCP registered + trailing whitespace sentinel, relay installed & enabled,
+        // and always-relay default file set to OFF with custom sentinel spacing.
+        write_gemini_registration(&mcp_path, Some(&exe), true).unwrap();
+        let mcp_sentinel = format!("{}   \n", std::fs::read_to_string(&mcp_path).unwrap());
+        std::fs::write(&mcp_path, &mcp_sentinel).unwrap();
+        gemini_relay::install_with_models(&cfg_dir, &exe, &runner, &models).unwrap();
+        let default_path = gemini_relay::relay_default_path(&cfg_dir);
+        let default_sentinel = "{\n  \"enabled\": false,\n  \"updatedAtMs\": 42\n}  \n";
+        std::fs::create_dir_all(default_path.parent().unwrap()).unwrap();
+        std::fs::write(&default_path, default_sentinel).unwrap();
+        let enable_before = runner.count_cmd("enable");
+
+        let mut install_calls = 0usize;
+        let mut refresh_calls = 0usize;
+        let run = run_gemini_scan_setup_with(
+            3,
+            &mcp_path,
+            Some(&exe),
+            &[cfg_dir.as_path()],
+            || gemini_relay::status_with(&cfg_dir, true, Some(&runner)),
+            |exe_path| {
+                install_calls += 1;
+                gemini_relay::install_with_models(&cfg_dir, exe_path, &runner, &models)
+            },
+            |exe_path| {
+                refresh_calls += 1;
+                gemini_relay::refresh_if_installed_with(&cfg_dir, exe_path, &runner, &models)
+            },
+        );
+
+        assert_eq!(install_calls, 0, "already-installed relay must not call install");
+        assert_eq!(refresh_calls, 1, "only refresh_if_installed should run");
+        assert_eq!(
+            runner.count_cmd("enable"),
+            enable_before,
+            "refresh must not re-run plugin enable"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&mcp_path).unwrap(),
+            mcp_sentinel,
+            "active MCP config must not be rewritten"
+        );
+        assert_eq!(
+            run.setup,
+            Some(GeminiScanSetupOutcome {
+                mcp: ScanMcpSetup::AlreadyConfigured,
+                relay: Some(ScanRelaySetup::Refreshed { model_commands: 2 }),
+            })
+        );
+        let (line, is_err) = format_gemini_scan_summary(3, 0, 0, run.setup.as_ref());
+        assert!(!is_err);
+        assert_eq!(line, "계정 3개 · 이미 설정됨 · 명령 갱신(2개)");
+        assert_eq!(
+            std::fs::read_to_string(&default_path).unwrap(),
+            default_sentinel,
+            "always-relay default file must stay byte-for-byte unchanged"
+        );
+    }
+
+    #[test]
+    fn gemini_scan_setup_reinstalls_after_user_unregistered_and_uninstalled() {
+        let dir = unique_temp_dir("gemini-scan-reinstall");
+        let _guard = TempDirGuard(dir.clone());
+        let mcp_path = dir.join(".gemini").join("config").join("mcp_config.json");
+        let cfg_dir = dir.join("config");
+        let exe = dir.join("bin").join("teamproxy");
+        let models = sample_scan_models();
+        let runner = FakeAgyRunner::new(false, false);
+        let default_path = gemini_relay::relay_default_path(&cfg_dir);
+        let default_sentinel = "{\"enabled\":true,\"effort\":\"high\",\"updatedAtMs\":99}\n";
+        std::fs::create_dir_all(default_path.parent().unwrap()).unwrap();
+        std::fs::write(&default_path, default_sentinel).unwrap();
+
+        // First set up, then explicitly unregister MCP and uninstall relay.
+        write_gemini_registration(&mcp_path, Some(&exe), true).unwrap();
+        gemini_relay::install_with_models(&cfg_dir, &exe, &runner, &models).unwrap();
+        write_gemini_registration(&mcp_path, Some(&exe), false).unwrap();
+        gemini_relay::uninstall_with(&cfg_dir, &runner).unwrap();
+        assert_eq!(
+            read_gemini_registration(&mcp_path, Some(&exe)),
+            Ok(Some(Registration::Missing))
+        );
+        assert!(!gemini_relay::status_with(&cfg_dir, true, Some(&runner)).installed);
+
+        // User decision ("빠진 것은 늘 채움"): scan fills both back in and clearly reports both.
+        let mut install_calls = 0usize;
+        let run = run_gemini_scan_setup_with(
+            2,
+            &mcp_path,
+            Some(&exe),
+            &[cfg_dir.as_path()],
+            || gemini_relay::status_with(&cfg_dir, true, Some(&runner)),
+            |exe_path| {
+                install_calls += 1;
+                gemini_relay::install_with_models(&cfg_dir, exe_path, &runner, &models)
+            },
+            |exe_path| gemini_relay::refresh_if_installed_with(&cfg_dir, exe_path, &runner, &models),
+        );
+
+        assert_eq!(install_calls, 1);
+        assert_eq!(
+            read_gemini_registration(&mcp_path, Some(&exe)),
+            Ok(Some(Registration::Registered {
+                current: true,
+                disabled: false,
+            }))
+        );
+        let relay = run.relay.expect("relay installed back");
+        assert!(relay.installed && relay.enabled);
+        let (line, is_err) = format_gemini_scan_summary(2, 0, 0, run.setup.as_ref());
+        assert!(!is_err);
+        assert!(line.contains("등록함") && line.contains("설치함"), "{line}");
+        assert_eq!(
+            std::fs::read_to_string(&default_path).unwrap(),
+            default_sentinel
+        );
+
+        // Outdated MCP binary path + disabled relay plugin also get repaired cleanly.
+        let old_exe = dir.join("old-bin").join("teamproxy");
+        write_gemini_registration(&mcp_path, Some(&old_exe), true).unwrap();
+        runner.state.lock().unwrap().enabled = false;
+        let mut repair_install_calls = 0usize;
+        let repair = run_gemini_scan_setup_with(
+            2,
+            &mcp_path,
+            Some(&exe),
+            &[cfg_dir.as_path()],
+            || gemini_relay::status_with(&cfg_dir, true, Some(&runner)),
+            |exe_path| {
+                repair_install_calls += 1;
+                gemini_relay::install_with_models(&cfg_dir, exe_path, &runner, &models)
+            },
+            |exe_path| gemini_relay::refresh_if_installed_with(&cfg_dir, exe_path, &runner, &models),
+        );
+        assert_eq!(repair_install_calls, 1);
+        assert_eq!(
+            repair.setup,
+            Some(GeminiScanSetupOutcome {
+                mcp: ScanMcpSetup::Reregistered,
+                relay: Some(ScanRelaySetup::Installed { model_commands: 2 }),
+            })
+        );
+        assert!(repair.relay.unwrap().enabled);
+        let (repair_line, is_err) = format_gemini_scan_summary(2, 0, 0, repair.setup.as_ref());
+        assert!(!is_err);
+        assert!(
+            repair_line.contains("MCP 다시 등록함") && repair_line.contains("중계 설치함"),
+            "{repair_line}"
+        );
+    }
+
+    #[test]
+    fn gemini_scan_setup_skips_all_steps_when_zero_ready_accounts() {
+        let dir = unique_temp_dir("gemini-scan-zero-ready");
+        let _guard = TempDirGuard(dir.clone());
+        let mcp_path = dir.join(".gemini").join("config").join("mcp_config.json");
+        let cfg_dir = dir.join("config");
+        let exe = dir.join("bin").join("teamproxy");
+        let default_path = gemini_relay::relay_default_path(&cfg_dir);
+
+        let mut status_calls = 0usize;
+        let mut install_calls = 0usize;
+        let mut refresh_calls = 0usize;
+        let run = run_gemini_scan_setup_with(
+            0,
+            &mcp_path,
+            Some(&exe),
+            &[cfg_dir.as_path()],
+            || {
+                status_calls += 1;
+                gemini_relay::status_with(&cfg_dir, false, None)
+            },
+            |_| {
+                install_calls += 1;
+                unreachable!("relay install must not run when ready == 0")
+            },
+            |_| {
+                refresh_calls += 1;
+                unreachable!("relay refresh must not run when ready == 0")
+            },
+        );
+
+        assert_eq!(status_calls, 0);
+        assert_eq!(install_calls, 0);
+        assert_eq!(refresh_calls, 0);
+        assert!(!mcp_path.exists(), "mcp_config.json must not be created");
+        assert!(!default_path.exists(), "always-relay file must not be created");
+        assert_eq!(run, GeminiScanSetupRun::default());
+        let (line, is_err) = format_gemini_scan_summary(0, 2, 0, run.setup.as_ref());
+        assert!(!is_err);
+        assert_eq!(line, "프로필 2개 확인됨 · 정상 0 · 로그인 필요 2");
+    }
+
+    #[test]
+    fn gemini_scan_setup_stops_before_relay_on_mcp_conflict_broken_json_symlink_or_disabled() {
+        let dir = unique_temp_dir("gemini-scan-mcp-fail");
+        let _guard = TempDirGuard(dir.clone());
+        let cfg_dir = dir.join("config");
+        let exe = dir.join("bin").join("teamproxy");
+        let default_path = gemini_relay::relay_default_path(&cfg_dir);
+
+        // 1) Foreign same-name MCP entry -> refused, file untouched, relay never attempted.
+        let conflict_path = dir.join("conflict").join("mcp_config.json");
+        std::fs::create_dir_all(conflict_path.parent().unwrap()).unwrap();
+        let foreign = format!(
+            r#"{{"mcpServers":{{"{}":{{"command":"/usr/bin/foreign","args":[]}}}}}}"#,
+            gemini_registration::SERVER_NAME
+        );
+        std::fs::write(&conflict_path, &foreign).unwrap();
+        let relay_touched = std::cell::Cell::new(0usize);
+        let run = run_gemini_scan_setup_with(
+            3,
+            &conflict_path,
+            Some(&exe),
+            &[cfg_dir.as_path()],
+            || {
+                relay_touched.set(relay_touched.get() + 1);
+                gemini_relay::status_with(&cfg_dir, true, None)
+            },
+            |_| {
+                relay_touched.set(relay_touched.get() + 1);
+                unreachable!("relay install must not run after MCP failure")
+            },
+            |_| {
+                relay_touched.set(relay_touched.get() + 1);
+                unreachable!("relay refresh must not run after MCP failure")
+            },
+        );
+        assert_eq!(relay_touched.get(), 0);
+        assert_eq!(std::fs::read_to_string(&conflict_path).unwrap(), foreign);
+        assert!(matches!(
+            run.registration,
+            Some(Ok(Some(Registration::Conflict { .. })))
+        ));
+        assert!(run.relay.is_none());
+        let setup = run.setup.expect("setup outcome present");
+        assert!(setup.relay.is_none());
+        assert!(setup.has_error());
+        let (line, is_err) = format_gemini_scan_summary(3, 0, 0, Some(&setup));
+        assert!(is_err);
+        assert!(
+            line.starts_with("계정 3개 · MCP 등록 실패: ") && line.contains("바꾸거나 지우지 않았습니다"),
+            "{line}"
+        );
+
+        // 2) Broken JSON -> refused, file untouched, local path scrubbed, relay never attempted.
+        let broken_path = dir.join("broken").join("mcp_config.json");
+        std::fs::create_dir_all(broken_path.parent().unwrap()).unwrap();
+        std::fs::write(&broken_path, "{\"mcpServers\": {").unwrap();
+        let run_broken = run_gemini_scan_setup_with(
+            1,
+            &broken_path,
+            Some(&exe),
+            &[cfg_dir.as_path()],
+            || {
+                relay_touched.set(relay_touched.get() + 1);
+                gemini_relay::status_with(&cfg_dir, true, None)
+            },
+            |_| unreachable!(),
+            |_| unreachable!(),
+        );
+        assert_eq!(relay_touched.get(), 0);
+        assert_eq!(std::fs::read_to_string(&broken_path).unwrap(), "{\"mcpServers\": {");
+        let (broken_line, is_err) = format_gemini_scan_summary(1, 0, 0, run_broken.setup.as_ref());
+        assert!(is_err);
+        assert!(broken_line.contains("MCP 등록 실패:"), "{broken_line}");
+        assert!(
+            !broken_line.contains(&broken_path.display().to_string()),
+            "raw mcp path leaked: {broken_line}"
+        );
+
+        // 3) Symlinked mcp_config.json -> refused without following, local path scrubbed.
+        let real_file = dir.join("real-mcp.json");
+        std::fs::write(&real_file, "{}").unwrap();
+        let sym_dir = dir.join("sym");
+        let sym_path = create_multicall_link(&real_file, &sym_dir, "mcp_config.json").unwrap();
+        if std::fs::symlink_metadata(&sym_path).is_ok_and(|m| m.file_type().is_symlink()) {
+            let run_sym = run_gemini_scan_setup_with(
+                1,
+                &sym_path,
+                Some(&exe),
+                &[cfg_dir.as_path()],
+                || {
+                    relay_touched.set(relay_touched.get() + 1);
+                    gemini_relay::status_with(&cfg_dir, true, None)
+                },
+                |_| unreachable!(),
+                |_| unreachable!(),
+            );
+            assert_eq!(relay_touched.get(), 0);
+            assert_eq!(std::fs::read_to_string(&real_file).unwrap(), "{}");
+            let (sym_line, is_err) = format_gemini_scan_summary(1, 0, 0, run_sym.setup.as_ref());
+            assert!(is_err);
+            assert!(sym_line.contains("심볼릭 링크"), "{sym_line}");
+            assert!(
+                !sym_line.contains(&sym_path.display().to_string()),
+                "symlink path leaked: {sym_line}"
+            );
+        }
+
+        // 4) Entry disabled in Antigravity (`disabled: true`): core register keeps disabled flag,
+        //    so setup does not lie as registered and stops before relay.
+        let disabled_path = dir.join("disabled").join("mcp_config.json");
+        std::fs::create_dir_all(disabled_path.parent().unwrap()).unwrap();
+        let disabled_body = serde_json::json!({
+            "mcpServers": {
+                gemini_registration::SERVER_NAME: {
+                    "command": exe.to_str().unwrap(),
+                    "args": gemini_registration::SERVE_ARGS,
+                    "disabled": true,
+                }
+            }
+        })
+        .to_string();
+        std::fs::write(&disabled_path, &disabled_body).unwrap();
+        let run_disabled = run_gemini_scan_setup_with(
+            2,
+            &disabled_path,
+            Some(&exe),
+            &[cfg_dir.as_path()],
+            || {
+                relay_touched.set(relay_touched.get() + 1);
+                gemini_relay::status_with(&cfg_dir, true, None)
+            },
+            |_| unreachable!(),
+            |_| unreachable!(),
+        );
+        assert_eq!(relay_touched.get(), 0);
+        assert_eq!(
+            run_disabled.registration,
+            Some(Ok(Some(Registration::Registered {
+                current: true,
+                disabled: true,
+            })))
+        );
+        let (disabled_line, is_err) =
+            format_gemini_scan_summary(2, 0, 0, run_disabled.setup.as_ref());
+        assert!(is_err);
+        assert!(
+            disabled_line.contains("MCP 등록 실패:") && disabled_line.contains("Antigravity에서 꺼 둠"),
+            "{disabled_line}"
+        );
+
+        // 5) Missing TeamProxy CLI -> fails MCP step without attempting relay.
+        let missing_cli_path = dir.join("no-cli").join("mcp_config.json");
+        let run_no_cli = run_gemini_scan_setup_with(
+            1,
+            &missing_cli_path,
+            None,
+            &[cfg_dir.as_path()],
+            || {
+                relay_touched.set(relay_touched.get() + 1);
+                gemini_relay::status_with(&cfg_dir, true, None)
+            },
+            |_| unreachable!(),
+            |_| unreachable!(),
+        );
+        assert_eq!(relay_touched.get(), 0);
+        assert_eq!(run_no_cli.registration, Some(Ok(None)));
+        let (no_cli_line, is_err) =
+            format_gemini_scan_summary(1, 0, 0, run_no_cli.setup.as_ref());
+        assert!(is_err);
+        assert!(
+            no_cli_line.contains("MCP 등록 실패:") && no_cli_line.contains("TeamProxy CLI"),
+            "{no_cli_line}"
+        );
+        assert!(!default_path.exists());
+    }
+
+    #[test]
+    fn gemini_scan_setup_without_agy_registers_mcp_and_skips_relay_with_notice() {
+        let dir = unique_temp_dir("gemini-scan-no-agy");
+        let _guard = TempDirGuard(dir.clone());
+        let mcp_path = dir.join(".gemini").join("config").join("mcp_config.json");
+        let cfg_dir = dir.join("config");
+        let exe = dir.join("bin").join("teamproxy");
+        let default_path = gemini_relay::relay_default_path(&cfg_dir);
+
+        let mut install_calls = 0usize;
+        let mut refresh_calls = 0usize;
+        let run = run_gemini_scan_setup_with(
+            3,
+            &mcp_path,
+            Some(&exe),
+            &[cfg_dir.as_path()],
+            || gemini_relay::status_with(&cfg_dir, false, None),
+            |_| {
+                install_calls += 1;
+                unreachable!("relay install must not run without agy")
+            },
+            |_| {
+                refresh_calls += 1;
+                unreachable!("relay refresh must not run without agy")
+            },
+        );
+
+        assert_eq!(install_calls, 0);
+        assert_eq!(refresh_calls, 0);
+        assert_eq!(
+            read_gemini_registration(&mcp_path, Some(&exe)),
+            Ok(Some(Registration::Registered {
+                current: true,
+                disabled: false,
+            }))
+        );
+        assert_eq!(
+            run.setup,
+            Some(GeminiScanSetupOutcome {
+                mcp: ScanMcpSetup::Registered,
+                relay: Some(ScanRelaySetup::SkippedNoAgy),
+            })
+        );
+        assert!(run.relay.is_some_and(|r| !r.agy_available));
+        let (line, is_err) = format_gemini_scan_summary(3, 0, 0, run.setup.as_ref());
+        assert!(!is_err);
+        assert_eq!(
+            line,
+            "계정 3개 · MCP 등록함 · Antigravity가 없어 중계 설치를 건너뜀"
+        );
+        assert!(!default_path.exists());
+    }
+
+    #[test]
+    fn gemini_scan_setup_scrubs_paths_and_secrets_when_relay_install_fails() {
+        let dir = unique_temp_dir("gemini-scan-relay-fail");
+        let _guard = TempDirGuard(dir.clone());
+        let mcp_path = dir.join(".gemini").join("config").join("mcp_config.json");
+        let cfg_dir = dir.join("config");
+        let plugin_dir = gemini_relay::plugin_dir(&cfg_dir);
+        let exe = dir.join("bin").join("teamproxy");
+        let models = sample_scan_models();
+        let runner = FakeAgyRunner::new(false, false);
+        runner.state.lock().unwrap().fail_install = Some(format!(
+            "failed at {} with sk-ant-api03-secretvalue1234567890",
+            plugin_dir.display()
+        ));
+
+        let run = run_gemini_scan_setup_with(
+            2,
+            &mcp_path,
+            Some(&exe),
+            &[plugin_dir.as_path()],
+            || gemini_relay::status_with(&cfg_dir, true, Some(&runner)),
+            |exe_path| gemini_relay::install_with_models(&cfg_dir, exe_path, &runner, &models),
+            |_| unreachable!(),
+        );
+
+        assert_eq!(
+            read_gemini_registration(&mcp_path, Some(&exe)),
+            Ok(Some(Registration::Registered {
+                current: true,
+                disabled: false,
+            }))
+        );
+        let (line, is_err) = format_gemini_scan_summary(2, 0, 0, run.setup.as_ref());
+        assert!(is_err);
+        assert!(
+            line.starts_with("계정 2개 · MCP 등록함 · 중계 설치 실패: "),
+            "{line}"
+        );
+        assert!(
+            !line.contains(&plugin_dir.display().to_string()),
+            "plugin dir path leaked: {line}"
+        );
+        assert!(
+            !line.contains("sk-ant-api03-secretvalue1234567890"),
+            "secret leaked: {line}"
+        );
+        assert!(!runner.calls().is_empty());
     }
 
     #[test]

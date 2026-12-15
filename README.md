@@ -137,13 +137,15 @@ teamagy gemini-mcp relay default on|off|status [--account <계정>] [--model <�
 **Gemini 웹 MCP 쓰는 법**
 
 1. [EGO 브라우저](https://lite.ego.app/)를 설치하고, EGO의 각 프로필에서 Gemini(gemini.google.com)에 직접 로그인합니다.
-2. TeamProxy 앱 사이드바 「Antigravity」 화면의 「Gemini 웹 MCP」 카드에서 「EGO에서 계정 찾기」(또는 「EGO 연결 확인」) → 「등록」을 누릅니다(CLI: `teamagy gemini-mcp accounts scan`, `teamagy gemini-mcp install`). TeamProxy 서버는 켜지 않아도 됩니다.
+2. TeamProxy 앱 사이드바 「Antigravity」 화면의 「Gemini 웹 MCP」 카드에서 「EGO에서 계정 찾기」를 누릅니다(TeamProxy 서버는 켜지 않아도 됩니다). 정상 계정이 1개 이상 확인되면 빠진 MCP 등록(`teamproxy-gemini`)과 Antigravity 중계 플러그인 설치(이미 설치·활성화된 경우 모델 명령 갱신)까지 한 번에 처리합니다.
+   해제해 둔 상태라도 빠진 단계는 다시 채우고 결과 줄에 무엇을 켰는지 표시하며, `agy` CLI가 없으면 MCP 등록만 마치고 중계 설치는 건너뛴다고 안내합니다. 앞 단계가 실패하면 뒤 단계는 진행하지 않고, 「항상 중계」 전역 기본값(`gemini-relay-default.json`)은 건드리지 않습니다(끄려면 카드의 「해제」·「중계 해제」 버튼 사용).
+   CLI는 기존과 같이 `teamagy gemini-mcp accounts scan`이 계정 스캔과 이미 설치된 중계 플러그인의 모델 명령 갱신만 수행하므로, 등록과 중계 설치는 `teamagy gemini-mcp install`·`teamagy gemini-mcp relay install`을 따로 실행합니다.
 3. Antigravity를 다시 열고 `/mcp`에서 `teamproxy-gemini` 도구 5개가 보이면 이렇게 맡깁니다(도구 사용은 Antigravity가 물을 때 직접 허용):
 
    > Gemini 웹 에이전트에게 이 저장소의 README를 요약해 달라고 맡기고 결과를 가져와 줘.
 
-4. **중계 모드(선택)**: 카드의 「중계 설치」(또는 `teamagy gemini-mcp relay install`)를 누르면 Antigravity 대화에서 `/gemini-web`으로 중계 모드를 켜고 `/gemini-web-off`로 끌 수 있습니다(`teamagy gemini-mcp relay status|uninstall|on|off|effort`).
-   켜진 계정의 실측 모델 목록으로 `/gemini-web-<모델> [강도] [질문]` 바로가기 명령과 추론 강도만 바꾸는 `/gemini-web-effort <값>`(`auto|low|medium|high|deep`)이 자동 생성되며, `accounts scan`(또는 카드의 「EGO에서 계정 찾기」) 뒤 설치된 플러그인의 모델 명령 목록도 자동 갱신됩니다(`relay status`에서 확인).
+4. **중계 모드(선택)**: GUI의 「EGO에서 계정 찾기」로 자동 설치되거나 카드의 「중계 설치」(CLI: `teamagy gemini-mcp relay install`)를 실행하면 Antigravity 대화에서 `/gemini-web`으로 중계 모드를 켜고 `/gemini-web-off`로 끌 수 있습니다(`teamagy gemini-mcp relay status|uninstall|on|off|effort`).
+   켜진 계정의 실측 모델 목록으로 `/gemini-web-<모델> [강도] [질문]` 바로가기 명령과 추론 강도만 바꾸는 `/gemini-web-effort <값>`(`auto|low|medium|high|deep`)이 자동 생성되며, `accounts scan` 또는 카드의 「EGO에서 계정 찾기」 뒤 설치된 플러그인의 모델 명령 목록도 자동 갱신됩니다(`relay status`에서 확인).
    카드의 「항상 중계」 스위치·트레이(메뉴 막대) 「Gemini 웹 중계」 항목(또는 `teamagy gemini-mcp relay default on|off|status`)을 켜면 전역 기본값 파일(`gemini-relay-default.json`)에 저장되어 모든 새 Antigravity 대화가 자동으로 중계되며, 특정 대화만 끄려면 그 대화에서 `/gemini-web-off`를 입력합니다.
    자동 실행(레인·스크립트)은 `TEAMPROXY_GEMINI_RELAY=off`로 띄우면 중계하지 않습니다(`0`·`false`·대소문자 무시도 동일).
    TeamProxy 앱을 삭제하거나 실행 파일 경로를 바꾸기 전에는 `teamagy gemini-mcp relay uninstall`(또는 카드의 「중계 해제」)을 먼저 실행하는 것을 권장합니다.
