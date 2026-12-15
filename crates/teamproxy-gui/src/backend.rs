@@ -2978,24 +2978,30 @@ fn redact_update_error(err: SelfUpdateError) -> SelfUpdateError {
     SelfUpdateError::new(err.kind, redact_log_line(&err.message))
 }
 
-/// Ask the release source whether a newer TeamProxy exists for this install.
-pub async fn check_self_update(target: SelfUpdateTarget) -> Result<UpdateInfo, SelfUpdateError> {
+/// Ask the release source whether a newer TeamProxy exists relative to `current_version`
+/// (the running version or an already-ready version on disk, whichever is newer).
+pub async fn check_self_update(
+    target: SelfUpdateTarget,
+    current_version: String,
+) -> Result<UpdateInfo, SelfUpdateError> {
     let config = ReleaseSourceConfig::resolve();
-    check_for_update(&config, APP_VERSION, &target)
+    check_for_update(&config, &current_version, &target)
         .await
         .map_err(redact_update_error)
 }
 
 /// The engine's full pipeline (check → signed checksums → download → SHA-256 → staging → atomic
-/// swap). The swapped install takes effect on the next start ("지금 재시작하여 적용").
+/// swap) relative to `current_version`. The swapped install takes effect on the next start
+/// ("지금 재시작하여 적용").
 pub async fn install_self_update(
     target: SelfUpdateTarget,
+    current_version: String,
     progress: Arc<SelfUpdateProgress>,
     cancel: Arc<AtomicBool>,
 ) -> Result<SelfUpdateOutcome, SelfUpdateError> {
     let config = ReleaseSourceConfig::resolve();
     let events = move |event: UpdateEvent| progress.record(&event);
-    perform_self_update(&config, APP_VERSION, &target, false, &events, cancel)
+    perform_self_update(&config, &current_version, &target, false, &events, cancel)
         .await
         .map_err(redact_update_error)
 }

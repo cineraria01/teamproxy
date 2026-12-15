@@ -20,8 +20,8 @@ use teamproxy_core::config::{now_ms, redact_log_line, PoolKind};
 use teamproxy_core::gemini_mcp::{AccountPublicView, RelaySessionState, RelayStatus};
 use teamproxy_core::providers::gateway::GatewayPreset;
 use teamproxy_core::updater::{
-    unsupported_reason_message, SelfUpdateError, SelfUpdateOutcome, SelfUpdateTarget,
-    UnsupportedInstallReason, UpdateInfo, UpdateStage,
+    is_newer_version, unsupported_reason_message, SelfUpdateError, SelfUpdateOutcome,
+    SelfUpdateTarget, UnsupportedInstallReason, UpdateInfo, UpdateStage,
 };
 use teamproxy_platform::open_browser;
 use tokio::sync::oneshot;
@@ -243,6 +243,9 @@ pub struct SelfUpdateUi {
     pub auto_update: bool,
     /// `GuiPreferences::held_update_version`.
     pub held_version: Option<String>,
+    /// Version already staged/applied on disk, preserved across later checks/downloads/errors
+    /// until replaced by an even newer applied release.
+    pub ready_version: Option<String>,
     pub stage: UpdateStage,
     /// "나중에": hide the ready banner for this session.
     pub deferred: bool,
@@ -269,6 +272,7 @@ impl Default for SelfUpdateUi {
         Self {
             auto_update: true,
             held_version: None,
+            ready_version: None,
             stage: UpdateStage::Idle,
             deferred: false,
             target: None,
@@ -300,17 +304,24 @@ impl SelfUpdateUi {
     pub fn ready_version(&self) -> Option<&str> {
         match &self.stage {
             UpdateStage::Ready { version } => Some(version),
-            _ => None,
+            _ => self.ready_version.as_deref(),
         }
     }
 
-    /// Version for the top "새 버전이 준비되었습니다" banner (hidden after "나중에").
+    /// Version for the top "새 버전이 준비되었습니다" banner (hidden after "나중에" or while a
+    /// newer release is being downloaded / verified / applied on disk).
     pub fn banner_version(&self) -> Option<&str> {
-        if self.deferred {
+        if self.deferred || self.is_installing() {
             None
         } else {
             self.ready_version()
         }
+    }
+
+    /// Version used as the comparison baseline for update checks and installs: the already-ready
+    /// version on disk when newer than the running copy, otherwise `APP_VERSION`.
+    pub fn effective_version(&self) -> &str {
+        effective_version_for(APP_VERSION, self.ready_version())
     }
 
     fn target_supported(&self) -> bool {
@@ -320,14 +331,14 @@ impl SelfUpdateUi {
     }
 
     /// Is an automatic check due at `now_ms`? Never with auto-update off (zero automatic network
-    /// requests), for an install that cannot update in place, while busy / restarting, or once
-    /// an update is ready; otherwise the first check, then one every 6 hours.
+    /// requests), for an install that cannot update in place, or while busy / restarting; otherwise
+    /// the first check, then one every 6 hours (including while an earlier update is already ready,
+    /// so a newer release is still discovered).
     pub fn auto_check_due(&self, now_ms: i64) -> bool {
         self.auto_update
             && self.target_supported()
             && !self.is_busy()
             && !self.restarting
-            && self.ready_version().is_none()
             && self
                 .last_check_ms
                 .is_none_or(|last| now_ms.saturating_sub(last) >= UPDATE_CHECK_INTERVAL_MS)
@@ -335,8 +346,12 @@ impl SelfUpdateUi {
 
     /// Hold rule: a failed version is not retried automatically; a manual check or a newer
     /// release releases the hold. Automatic checks never install when auto-update is off.
+    /// Already-ready versions (and anything older) are never downloaded again.
     pub fn decide_after_check(&self, info: &UpdateInfo, manual: bool) -> UpdateCheckDecision {
         if !info.update_available {
+            return UpdateCheckDecision::UpToDate;
+        }
+        if self.ready_version().is_some_and(|ready| !is_newer_version(ready, &info.latest)) {
             return UpdateCheckDecision::UpToDate;
         }
         if !info.supported {
@@ -402,6 +417,14 @@ impl SelfUpdateUi {
 /// Save one preference change in the background (read → change → save); a failure is a toast.
 fn persist_prefs(change: impl FnOnce(&mut backend::GuiPreferences) + Send + 'static) -> Task<Message> {
     Task::perform(backend::persist_gui_preferences(change), Message::UpdatePrefsSaved)
+}
+
+/// Higher of the running version and an already-ready version on disk.
+pub fn effective_version_for<'a>(current: &'a str, ready: Option<&'a str>) -> &'a str {
+    match ready {
+        Some(ready) if is_newer_version(current, ready) => ready,
+        _ => current,
+    }
 }
 
 /// `2.0.20` from `v2.0.20` / `2.0.20`.
@@ -1272,24 +1295,27 @@ impl AppState {
         if su.restarting || su.is_busy() {
             return Task::none();
         }
-        if su.ready_version().is_some() {
-            if manual {
-                su.deferred = false;
-            }
-            return Task::none();
+        if let UpdateStage::Ready { version } = &su.stage {
+            su.ready_version = Some(version.clone());
+        }
+        if manual && su.ready_version().is_some() {
+            su.deferred = false;
         }
         let Some(target) = su.target.clone() else {
             return Task::none();
         };
+        let baseline = su.effective_version().to_string();
         su.seq = su.seq.saturating_add(1);
         su.check_is_auto = !manual;
         su.last_check_ms = Some(now_ms());
         su.stage = UpdateStage::Checking;
         let seq = su.seq;
-        Task::perform(backend::check_self_update(target), move |res| Message::UpdateCheckFinished {
-            seq,
-            manual,
-            result: res.map(Box::new),
+        Task::perform(backend::check_self_update(target, baseline), move |res| {
+            Message::UpdateCheckFinished {
+                seq,
+                manual,
+                result: res.map(Box::new),
+            }
         })
     }
 
@@ -1300,7 +1326,10 @@ impl AppState {
         manual: bool,
         result: Result<Box<UpdateInfo>, SelfUpdateError>,
     ) -> Task<Message> {
-        if seq != self.self_update.seq || !matches!(self.self_update.stage, UpdateStage::Checking) {
+        if self.self_update.restarting
+            || seq != self.self_update.seq
+            || !matches!(self.self_update.stage, UpdateStage::Checking)
+        {
             return Task::none();
         }
         self.self_update.check_is_auto = false;
@@ -1309,12 +1338,20 @@ impl AppState {
             Err(err) => {
                 if manual {
                     self.push_toast(format!("업데이트 확인 실패: {}", err.message), true);
+                    self.self_update.stage = UpdateStage::Failed {
+                        version: None,
+                        kind: err.kind,
+                        message: redact_log_line(&err.message),
+                    };
+                } else if let Some(ready) = self.self_update.ready_version.clone() {
+                    self.self_update.stage = UpdateStage::Ready { version: ready };
+                } else {
+                    self.self_update.stage = UpdateStage::Failed {
+                        version: None,
+                        kind: err.kind,
+                        message: redact_log_line(&err.message),
+                    };
                 }
-                self.self_update.stage = UpdateStage::Failed {
-                    version: None,
-                    kind: err.kind,
-                    message: redact_log_line(&err.message),
-                };
                 return Task::none();
             }
         };
@@ -1322,9 +1359,22 @@ impl AppState {
         let su = &mut self.self_update;
         match decision {
             UpdateCheckDecision::UpToDate => {
-                su.stage = UpdateStage::UpToDate { latest: info.latest.clone() };
-                if manual {
-                    self.push_toast(format!("최신 버전입니다 (v{}).", plain_version(APP_VERSION)), false);
+                if let Some(ready) = su.ready_version.clone() {
+                    let ready_plain = plain_version(&ready).to_string();
+                    su.stage = UpdateStage::Ready { version: ready };
+                    if manual {
+                        self.push_toast(
+                            format!(
+                                "이미 최신 버전 v{ready_plain}가 준비되어 있습니다 (재시작하면 적용됩니다)."
+                            ),
+                            false,
+                        );
+                    }
+                } else {
+                    su.stage = UpdateStage::UpToDate { latest: info.latest.clone() };
+                    if manual {
+                        self.push_toast(format!("최신 버전입니다 (v{}).", plain_version(APP_VERSION)), false);
+                    }
                 }
                 Task::none()
             }
@@ -1360,6 +1410,7 @@ impl AppState {
                 let Some(target) = su.target.clone() else {
                     return persist;
                 };
+                let baseline = su.effective_version().to_string();
                 let version = info.latest.clone();
                 su.seq = su.seq.saturating_add(1);
                 su.install_is_auto = !manual;
@@ -1369,7 +1420,7 @@ impl AppState {
                 su.stage = UpdateStage::Downloading { version: version.clone(), received: 0, total: None };
                 let seq = su.seq;
                 let install = Task::perform(
-                    backend::install_self_update(target, su.progress.clone(), cancel),
+                    backend::install_self_update(target, baseline, su.progress.clone(), cancel),
                     move |res| Message::UpdateInstallFinished {
                         seq,
                         version: version.clone(),
@@ -1393,10 +1444,12 @@ impl AppState {
             return Task::none();
         }
         let su = &mut self.self_update;
+        su.install_is_auto = false;
         let cancelled = su.cancel.take().is_some_and(|c| c.load(Ordering::SeqCst));
         match result {
             Ok(outcome) => match *outcome {
                 SelfUpdateOutcome::Applied { to, .. } => {
+                    su.ready_version = Some(to.clone());
                     su.stage = UpdateStage::Ready { version: to };
                     su.deferred = false;
                     if su.held_version.take().is_some() {
@@ -1405,7 +1458,10 @@ impl AppState {
                     Task::none()
                 }
                 SelfUpdateOutcome::UpToDate { latest, .. } => {
-                    su.stage = UpdateStage::UpToDate { latest };
+                    su.stage = match su.ready_version.clone() {
+                        Some(ready) => UpdateStage::Ready { version: ready },
+                        None => UpdateStage::UpToDate { latest },
+                    };
                     Task::none()
                 }
             },
@@ -1435,8 +1491,18 @@ impl AppState {
     /// idle proxy servers onto the new binary (busy ones keep running), cancel CLI installs.
     /// Steps 4–6 run in [`Self::finish_restart_for_update`] once the first two are done.
     fn start_restart_for_update(&mut self) -> Task<Message> {
-        if self.self_update.restarting || self.self_update.ready_version().is_none() {
+        if self.self_update.restarting
+            || self.self_update.is_installing()
+            || self.self_update.ready_version().is_none()
+        {
             return Task::none();
+        }
+        if let (UpdateStage::Checking, Some(version)) =
+            (&self.self_update.stage, self.self_update.ready_version.clone())
+        {
+            self.self_update.seq = self.self_update.seq.saturating_add(1);
+            self.self_update.check_is_auto = false;
+            self.self_update.stage = UpdateStage::Ready { version };
         }
         self.self_update.restarting = true;
         self.busy_action = Some("업데이트 적용을 위해 재시작하는 중...".to_string());
@@ -3168,7 +3234,10 @@ impl AppState {
                         // trigger an automatic download or install.
                         su.seq = su.seq.saturating_add(1);
                         su.check_is_auto = false;
-                        su.stage = UpdateStage::Idle;
+                        su.stage = match su.ready_version.clone() {
+                            Some(version) => UpdateStage::Ready { version },
+                            None => UpdateStage::Idle,
+                        };
                     }
                     if su.install_is_auto {
                         // Off means no automatic update work at all: stop the automatic download.
@@ -5111,10 +5180,22 @@ mod tests {
         assert_eq!(st.self_update.status_line(), "v2.0.21 준비됨");
         assert!(st.self_update.cancel.is_none());
 
-        // Ready: no further automatic check.
-        st.self_update.last_check_ms = None;
+        // Ready: waits 6 hours before checking again; same version stays Ready with zero downloads.
+        let last = st.self_update.last_check_ms.unwrap();
+        assert!(!st.self_update.auto_check_due(last + UPDATE_CHECK_INTERVAL_MS - 1));
+        assert!(st.self_update.auto_check_due(last + UPDATE_CHECK_INTERVAL_MS));
+        let seq_before = st.self_update.seq;
         let _ = st.update(Message::UpdateScheduleTick);
         assert_eq!(st.self_update.stage, UpdateStage::Ready { version: "2.0.21".to_string() });
+        assert_eq!(st.self_update.seq, seq_before);
+
+        st.self_update.last_check_ms = Some(now_ms() - UPDATE_CHECK_INTERVAL_MS);
+        let _ = st.update(Message::UpdateScheduleTick);
+        assert_eq!(st.self_update.stage, UpdateStage::Checking);
+        assert_eq!(st.self_update.ready_version(), Some("2.0.21"));
+        finish_check(&mut st, false, Ok(update_info("2.0.21", true, true)));
+        assert_eq!(st.self_update.stage, UpdateStage::Ready { version: "2.0.21".to_string() });
+        assert!(!st.self_update.is_installing());
 
         // "나중에" hides the banner for this session only; a manual check shows it again.
         let _ = st.update(Message::DeferUpdate);
@@ -5122,6 +5203,214 @@ mod tests {
         assert_eq!(st.self_update.ready_version(), Some("2.0.21"));
         let _ = st.update(Message::CheckForUpdate);
         assert_eq!(st.self_update.banner_version(), Some("2.0.21"));
+        finish_check(&mut st, true, Ok(update_info("2.0.21", false, true)));
+        assert_eq!(st.self_update.stage, UpdateStage::Ready { version: "2.0.21".to_string() });
+        assert_eq!(st.self_update.banner_version(), Some("2.0.21"));
+        assert!(st
+            .toast
+            .as_ref()
+            .is_some_and(|t| !t.is_error && t.message.contains("v2.0.21")));
+    }
+
+    #[test]
+    fn ready_state_rechecks_every_six_hours_skips_same_version_and_installs_newer() {
+        let mut st = update_state(true);
+        let _ = st.update(Message::UpdateScheduleTick);
+        finish_check(&mut st, false, Ok(update_info("2.0.21", true, true)));
+        finish_install(&mut st, Ok(applied("2.0.21")));
+        assert_eq!(st.self_update.stage, UpdateStage::Ready { version: "2.0.21".to_string() });
+
+        // Hide banner with "나중에": automatic re-checks keep it hidden while no newer version exists.
+        let _ = st.update(Message::DeferUpdate);
+        assert!(st.self_update.deferred);
+        assert!(st.self_update.banner_version().is_none());
+
+        let last = st.self_update.last_check_ms.unwrap();
+        assert!(!st.self_update.auto_check_due(last + UPDATE_CHECK_INTERVAL_MS - 1));
+        assert!(st.self_update.auto_check_due(last + UPDATE_CHECK_INTERVAL_MS));
+
+        for same_or_older in ["2.0.21", "v2.0.21", "2.0.20"] {
+            st.self_update.last_check_ms = Some(now_ms() - UPDATE_CHECK_INTERVAL_MS);
+            let _ = st.update(Message::UpdateScheduleTick);
+            assert_eq!(st.self_update.stage, UpdateStage::Checking);
+            assert_eq!(st.self_update.ready_version(), Some("2.0.21"));
+            assert!(st.self_update.banner_version().is_none());
+            finish_check(&mut st, false, Ok(update_info(same_or_older, true, true)));
+            assert_eq!(st.self_update.stage, UpdateStage::Ready { version: "2.0.21".to_string() });
+            assert!(!st.self_update.is_installing(), "never re-download {same_or_older}");
+            assert!(st.self_update.deferred, "automatic up-to-date check preserves defer");
+            assert!(st.self_update.banner_version().is_none());
+            assert!(st.toast.is_none());
+        }
+
+        // Six hours later a newer release arrives: install starts automatically, banner & restart are blocked.
+        st.self_update.last_check_ms = Some(now_ms() - UPDATE_CHECK_INTERVAL_MS);
+        let _ = st.update(Message::UpdateScheduleTick);
+        finish_check(&mut st, false, Ok(update_info("2.0.22", true, true)));
+        assert_eq!(
+            st.self_update.stage,
+            UpdateStage::Downloading { version: "2.0.22".to_string(), received: 0, total: None }
+        );
+        assert!(st.self_update.is_installing());
+        assert_eq!(st.self_update.ready_version(), Some("2.0.21"));
+        assert!(st.self_update.banner_version().is_none());
+        let _ = st.update(Message::RestartForUpdate);
+        assert!(!st.self_update.restarting && !st.quitting, "restart blocked during install");
+
+        finish_install(&mut st, Ok(applied("2.0.22")));
+        assert_eq!(st.self_update.stage, UpdateStage::Ready { version: "2.0.22".to_string() });
+        assert_eq!(st.self_update.ready_version(), Some("2.0.22"));
+        assert!(!st.self_update.deferred);
+        assert_eq!(st.self_update.banner_version(), Some("2.0.22"));
+
+        // With auto_update disabled, Ready never schedules automatic checks.
+        let _ = st.update(Message::ToggleAutoUpdate(false));
+        st.self_update.last_check_ms = Some(now_ms() - UPDATE_CHECK_INTERVAL_MS);
+        assert!(!st.self_update.auto_check_due(now_ms()));
+        let seq_before = st.self_update.seq;
+        let _ = st.update(Message::UpdateScheduleTick);
+        assert_eq!(st.self_update.stage, UpdateStage::Ready { version: "2.0.22".to_string() });
+        assert_eq!(st.self_update.seq, seq_before);
+    }
+
+    #[test]
+    fn ready_state_preserves_ready_version_on_newer_hold_error_cancel_and_restart() {
+        use teamproxy_core::updater::UpdateFailureKind;
+
+        let make_ready = || {
+            let mut st = update_state(true);
+            let _ = st.update(Message::UpdateScheduleTick);
+            finish_check(&mut st, false, Ok(update_info("2.0.21", true, true)));
+            finish_install(&mut st, Ok(applied("2.0.21")));
+            st
+        };
+
+        // 1. Newer release install fails → held, previous ready version stays restartable,
+        //    same newer release stays held, even newer release clears hold and installs.
+        let mut st = make_ready();
+        st.self_update.last_check_ms = Some(now_ms() - UPDATE_CHECK_INTERVAL_MS);
+        let _ = st.update(Message::UpdateScheduleTick);
+        finish_check(&mut st, false, Ok(update_info("2.0.22", true, true)));
+        assert!(st.self_update.is_installing());
+        assert!(
+            st.self_update.banner_version().is_none(),
+            "banner hidden while installing newer version even when not deferred"
+        );
+        let _ = st.update(Message::RestartForUpdate);
+        assert!(!st.self_update.restarting);
+
+        finish_install(&mut st, Err(failure(UpdateFailureKind::Security, "서명 검증 실패")));
+        assert_eq!(st.self_update.held_version.as_deref(), Some("2.0.22"));
+        assert!(matches!(st.self_update.stage, UpdateStage::Failed { .. }));
+        assert_eq!(st.self_update.ready_version(), Some("2.0.21"));
+        assert_eq!(st.self_update.banner_version(), Some("2.0.21"));
+
+        // Next automatic check still holds 2.0.22 and preserves ready 2.0.21.
+        st.self_update.last_check_ms = Some(now_ms() - UPDATE_CHECK_INTERVAL_MS);
+        let _ = st.update(Message::UpdateScheduleTick);
+        finish_check(&mut st, false, Ok(update_info("2.0.22", true, true)));
+        assert_eq!(st.self_update.stage, UpdateStage::Available { version: "2.0.22".to_string() });
+        assert!(!st.self_update.is_installing());
+        assert_eq!(st.self_update.held_version.as_deref(), Some("2.0.22"));
+        assert_eq!(st.self_update.ready_version(), Some("2.0.21"));
+
+        // Next automatic check with 2.0.23 releases hold and installs 2.0.23.
+        st.self_update.last_check_ms = Some(now_ms() - UPDATE_CHECK_INTERVAL_MS);
+        let _ = st.update(Message::UpdateScheduleTick);
+        finish_check(&mut st, false, Ok(update_info("2.0.23", true, true)));
+        assert!(st.self_update.is_installing());
+        assert!(st.self_update.held_version.is_none());
+        finish_install(&mut st, Ok(applied("2.0.23")));
+        assert_eq!(st.self_update.stage, UpdateStage::Ready { version: "2.0.23".to_string() });
+        assert_eq!(st.self_update.ready_version(), Some("2.0.23"));
+
+        // 2. Cancelling a newer download keeps the previous ready version intact, and an
+        //    UpToDate install outcome restores Ready instead of overwriting it.
+        let mut st = make_ready();
+        st.self_update.last_check_ms = Some(now_ms() - UPDATE_CHECK_INTERVAL_MS);
+        let _ = st.update(Message::UpdateScheduleTick);
+        finish_check(&mut st, false, Ok(update_info("2.0.22", true, true)));
+        let _ = st.update(Message::CancelUpdate);
+        finish_install(&mut st, Err(failure(UpdateFailureKind::Other, "다운로드가 취소되었습니다")));
+        assert_eq!(st.self_update.stage, UpdateStage::Available { version: "2.0.22".to_string() });
+        assert!(st.self_update.held_version.is_none());
+        assert_eq!(st.self_update.ready_version(), Some("2.0.21"));
+        assert_eq!(st.self_update.banner_version(), Some("2.0.21"));
+
+        st.self_update.last_check_ms = Some(now_ms() - UPDATE_CHECK_INTERVAL_MS);
+        let _ = st.update(Message::UpdateScheduleTick);
+        finish_check(&mut st, false, Ok(update_info("2.0.22", true, true)));
+        finish_install(
+            &mut st,
+            Ok(SelfUpdateOutcome::UpToDate {
+                current: "2.0.21".to_string(),
+                latest: "2.0.21".to_string(),
+            }),
+        );
+        assert_eq!(st.self_update.stage, UpdateStage::Ready { version: "2.0.21".to_string() });
+        assert_eq!(st.self_update.ready_version(), Some("2.0.21"));
+
+        // 3. Automatic check network failure quietly restores Ready; manual failure shows toast but keeps ready.
+        let mut st = make_ready();
+        st.self_update.last_check_ms = Some(now_ms() - UPDATE_CHECK_INTERVAL_MS);
+        let _ = st.update(Message::UpdateScheduleTick);
+        finish_check(&mut st, false, Err(failure(UpdateFailureKind::Network, "연결 실패")));
+        assert_eq!(st.self_update.stage, UpdateStage::Ready { version: "2.0.21".to_string() });
+        assert!(st.toast.is_none());
+        assert_eq!(st.self_update.ready_version(), Some("2.0.21"));
+
+        let _ = st.update(Message::CheckForUpdate);
+        finish_check(&mut st, true, Err(failure(UpdateFailureKind::Network, "연결 실패")));
+        assert!(matches!(st.self_update.stage, UpdateStage::Failed { version: None, .. }));
+        assert!(st.toast.as_ref().is_some_and(|t| t.is_error && t.message.contains("연결 실패")));
+        assert_eq!(st.self_update.ready_version(), Some("2.0.21"));
+        assert_eq!(st.self_update.banner_version(), Some("2.0.21"));
+
+        // 4. Turning auto-update off during an automatic check in Ready returns to Ready and ignores late results.
+        let mut st = make_ready();
+        st.self_update.last_check_ms = Some(now_ms() - UPDATE_CHECK_INTERVAL_MS);
+        let _ = st.update(Message::UpdateScheduleTick);
+        assert_eq!(st.self_update.stage, UpdateStage::Checking);
+        let in_flight_seq = st.self_update.seq;
+        let _ = st.update(Message::ToggleAutoUpdate(false));
+        assert_eq!(st.self_update.stage, UpdateStage::Ready { version: "2.0.21".to_string() });
+        assert!(st.self_update.seq > in_flight_seq);
+        assert!(!st.self_update.check_is_auto);
+        let _ = st.update(Message::UpdateCheckFinished {
+            seq: in_flight_seq,
+            manual: false,
+            result: Ok(update_info("2.0.22", true, true)),
+        });
+        assert_eq!(st.self_update.stage, UpdateStage::Ready { version: "2.0.21".to_string() });
+        assert!(!st.self_update.is_installing());
+
+        // 5. RestartForUpdate during an in-flight check invalidates the check and enters restarting.
+        let mut st = make_ready();
+        st.self_update.last_check_ms = Some(now_ms() - UPDATE_CHECK_INTERVAL_MS);
+        let _ = st.update(Message::UpdateScheduleTick);
+        assert_eq!(st.self_update.stage, UpdateStage::Checking);
+        let in_flight_seq = st.self_update.seq;
+        let _ = st.update(Message::RestartForUpdate);
+        assert!(st.self_update.restarting && st.quitting);
+        assert!(st.self_update.seq > in_flight_seq);
+        assert!(!st.self_update.check_is_auto);
+        assert_eq!(st.self_update.stage, UpdateStage::Ready { version: "2.0.21".to_string() });
+        let _ = st.update(Message::UpdateCheckFinished {
+            seq: in_flight_seq,
+            manual: false,
+            result: Ok(update_info("2.0.22", true, true)),
+        });
+        assert!(st.self_update.restarting);
+        assert_eq!(st.self_update.stage, UpdateStage::Ready { version: "2.0.21".to_string() });
+        assert!(!st.self_update.is_installing());
+    }
+
+    #[test]
+    fn effective_version_for_picks_higher_of_running_and_ready() {
+        assert_eq!(effective_version_for("2.0.24", None), "2.0.24");
+        assert_eq!(effective_version_for("2.0.24", Some("2.0.25")), "2.0.25");
+        assert_eq!(effective_version_for("2.0.25", Some("2.0.25")), "2.0.25");
+        assert_eq!(effective_version_for("2.0.25", Some("2.0.24")), "2.0.25");
     }
 
     #[test]

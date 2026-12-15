@@ -939,14 +939,26 @@ pub fn package_linux(
     let dist = root.join("dist");
     fs::create_dir_all(&dist)?;
     let tgz_path = dist.join(&plan.archive);
-    write_archive_atomically(&tgz_path, |file| {
+    write_linux_tar_gz(&tgz_path, gui_bin.as_deref(), &cli_bin)?;
+
+    println!("[xtask] Linux tar.gz 패키징 완료: {}", tgz_path.display());
+    finalize_checksums(&dist, sign_key)
+}
+
+fn write_linux_tar_gz(tgz_path: &Path, gui_bin: Option<&Path>, cli_bin: &Path) -> Result<()> {
+    write_archive_atomically(tgz_path, |file| {
         let enc = GzEncoder::new(file, Compression::default());
         let mut tar_builder = tar::Builder::new(enc);
+        // `tar` 0.4 defaults `sparse(true)`, which emits GNU sparse entries (`EntryType::GNUSparse`,
+        // header byte `'S'`) on Linux/FreeBSD/Android when a binary contains zero holes.
+        // `teamproxy-core`'s updater intentionally refuses non-regular entries (including already-
+        // shipped updaters), so always write plain `EntryType::Regular` entries.
+        tar_builder.sparse(false);
 
-        if let Some(gui_bin) = &gui_bin {
+        if let Some(gui_bin) = gui_bin {
             tar_builder.append_path_with_name(gui_bin, "teamproxy-gui")?;
         }
-        tar_builder.append_path_with_name(&cli_bin, "teamproxy")?;
+        tar_builder.append_path_with_name(cli_bin, "teamproxy")?;
         let readme = if gui_bin.is_some() {
             readme_release_txt().replace("\r\n", "\n")
         } else {
@@ -956,10 +968,7 @@ pub fn package_linux(
         append_text(&mut tar_builder, NOTICES_NAME, THIRD_PARTY_NOTICES)?;
 
         Ok(tar_builder.into_inner()?.finish()?)
-    })?;
-
-    println!("[xtask] Linux tar.gz 패키징 완료: {}", tgz_path.display());
-    finalize_checksums(&dist, sign_key)
+    })
 }
 
 /// Where [`write_archive_atomically`] builds `archive` before it is complete: the same name plus
@@ -1854,6 +1863,99 @@ mod tests {
             format!("TeamProxy-{v}-windows-x64.zip"),
             release_asset_name(v, ReleaseAssetKind::WindowsZip { arch: arch("x64") })
         );
+    }
+
+    fn write_sparse_file(path: &Path, head: &[u8], hole_offset: u64, tail: &[u8]) -> Vec<u8> {
+        use std::io::{Seek, SeekFrom};
+
+        let total = hole_offset + tail.len() as u64;
+        let mut file = File::create(path).unwrap();
+        file.set_len(total).unwrap();
+        file.write_all(head).unwrap();
+        file.seek(SeekFrom::Start(hole_offset)).unwrap();
+        file.write_all(tail).unwrap();
+        file.flush().unwrap();
+
+        let mut expected = vec![0u8; total as usize];
+        expected[..head.len()].copy_from_slice(head);
+        expected[hole_offset as usize..].copy_from_slice(tail);
+        expected
+    }
+
+    #[test]
+    fn linux_tar_gz_writes_regular_entries_for_sparse_files_and_passes_updater() {
+        use flate2::read::GzDecoder;
+        use teamproxy_core::updater::{extract_tar_gz, MAX_EXTRACTED_BYTES};
+
+        let dir = fresh_tmp("linux-tar-sparse");
+        // Leave a 508 KiB zero hole (>= 256 KiB, larger than any filesystem block size) between
+        // non-zero head and tail blocks so Linux `SEEK_HOLE` detects a sparse file if `sparse(true)`
+        // is ever re-enabled on `tar::Builder`.
+        let hole_offset: u64 = 512 * 1024;
+        let mut gui_head = vec![0x11u8; 4096];
+        gui_head[..8].copy_from_slice(b"\x7fELF-GUI");
+        let mut cli_head = vec![0x22u8; 4096];
+        cli_head[..8].copy_from_slice(b"\x7fELF-CLI");
+        let gui_tail = vec![0x33u8; 4096];
+        let cli_tail = vec![0x44u8; 4096];
+
+        let gui_src = dir.join("teamproxy-gui");
+        let cli_src = dir.join("teamproxy");
+        let expected_gui = write_sparse_file(&gui_src, &gui_head, hole_offset, &gui_tail);
+        let expected_cli = write_sparse_file(&cli_src, &cli_head, hole_offset, &cli_tail);
+
+        let inspect_regular_entries = |archive: &Path| -> Vec<String> {
+            let file = File::open(archive).unwrap();
+            let mut tar = tar::Archive::new(GzDecoder::new(file));
+            tar.entries()
+                .unwrap()
+                .map(|entry| {
+                    let entry = entry.unwrap();
+                    let path = entry.path().unwrap().to_string_lossy().into_owned();
+                    assert_eq!(
+                        entry.header().entry_type(),
+                        tar::EntryType::Regular,
+                        "tar entry {path} must be Regular (not GNUSparse)"
+                    );
+                    path
+                })
+                .collect()
+        };
+
+        // 1. Desktop archive (`gui_bin: Some`): GUI + CLI + README + THIRD_PARTY_NOTICES.
+        let desktop_tgz = dir.join(format!("TeamProxy-{VERSION}-linux-x64.tar.gz"));
+        write_linux_tar_gz(&desktop_tgz, Some(&gui_src), &cli_src).unwrap();
+        assert_eq!(
+            inspect_regular_entries(&desktop_tgz),
+            vec!["teamproxy-gui", "teamproxy", "README.txt", NOTICES_NAME]
+        );
+        let desktop_out = dir.join("out-desktop");
+        fs::create_dir(&desktop_out).unwrap();
+        extract_tar_gz(&desktop_tgz, &desktop_out, MAX_EXTRACTED_BYTES).unwrap();
+        assert_eq!(fs::read(desktop_out.join("teamproxy-gui")).unwrap(), expected_gui);
+        assert_eq!(fs::read(desktop_out.join("teamproxy")).unwrap(), expected_cli);
+        assert_eq!(
+            fs::read_to_string(desktop_out.join("README.txt")).unwrap(),
+            readme_release_txt().replace("\r\n", "\n")
+        );
+        assert_eq!(fs::read_to_string(desktop_out.join(NOTICES_NAME)).unwrap(), THIRD_PARTY_NOTICES);
+
+        // 2. CLI-only / musl archive (`gui_bin: None`): CLI + README + THIRD_PARTY_NOTICES.
+        let cli_tgz = dir.join(format!("TeamProxy-{VERSION}-linux-x64-musl-cli.tar.gz"));
+        write_linux_tar_gz(&cli_tgz, None, &cli_src).unwrap();
+        assert_eq!(
+            inspect_regular_entries(&cli_tgz),
+            vec!["teamproxy", "README.txt", NOTICES_NAME]
+        );
+        let cli_out = dir.join("out-cli");
+        fs::create_dir(&cli_out).unwrap();
+        extract_tar_gz(&cli_tgz, &cli_out, MAX_EXTRACTED_BYTES).unwrap();
+        assert!(!cli_out.join("teamproxy-gui").exists());
+        assert_eq!(fs::read(cli_out.join("teamproxy")).unwrap(), expected_cli);
+        assert_eq!(fs::read_to_string(cli_out.join("README.txt")).unwrap(), readme_cli_txt());
+        assert_eq!(fs::read_to_string(cli_out.join(NOTICES_NAME)).unwrap(), THIRD_PARTY_NOTICES);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -5,6 +5,12 @@
 //! by writing `lastCheckAtMs` *before* the network call, so the other servers see a fresh check
 //! and stay quiet. Failures back off exponentially (`backoffUntilMs`, at most 6 h).
 //!
+//! The loop keeps checking after a swap (`Applied`) so unsupervised servers that stay on an older
+//! binary still pick up subsequent releases. To avoid reinstalling an already-installed version,
+//! each claimed check computes its comparison baseline as the highest of the running build, the
+//! binary currently on disk (`--version` probe, falling back to our `self-update-applied.json`
+//! marker only when probing returns `None`), and what this loop already installed.
+//!
 //! After a swap this task stops or restarts no server, not even the other pools: every server
 //! (this one included) notices the swap itself through its `BinaryUpgradeWatcher` (marker +
 //! fingerprint) and hands over the way its own supervision allows, or holds with
@@ -28,6 +34,8 @@ use teamproxy_core::updater::{
     CURRENT_VERSION,
 };
 use teamproxy_platform::SelfUpdateTarget;
+
+use crate::upgrade_watcher::{probe_binary_version, VersionProbe};
 
 /// The files one server's auto-update loop reads and writes (temp paths in tests).
 #[derive(Debug, Clone)]
@@ -118,13 +126,8 @@ pub fn backoff_after(failures: u32) -> Duration {
     AUTO_UPDATE_BACKOFF_BASE.saturating_mul(1 << doublings).min(AUTO_UPDATE_BACKOFF_MAX)
 }
 
-/// Is a check due on this machine at `now_ms` for a process running `current_version`?
-pub fn check_due(state: &AutoUpdateState, now_ms: i64, current_version: &str) -> bool {
-    // This process still runs an older binary than the one already installed: it waits for its
-    // own drain/restart instead of installing the same release again.
-    if state.last_applied_version.as_deref().is_some_and(|v| is_newer_version(current_version, v)) {
-        return false;
-    }
+/// Is a check due on this machine at `now_ms`?
+pub fn check_due(state: &AutoUpdateState, now_ms: i64) -> bool {
     // A timestamp further ahead than any window means the clock went back: ignore it.
     let backoff_until = state.backoff_until_ms;
     if backoff_until > now_ms && backoff_until <= now_ms.saturating_add(ms(AUTO_UPDATE_BACKOFF_MAX)) {
@@ -139,22 +142,45 @@ pub fn check_due(state: &AutoUpdateState, now_ms: i64, current_version: &str) ->
     last > now_ms.saturating_add(ms(AUTO_UPDATE_CHECK_INTERVAL)) || now_ms >= last.saturating_add(ms(gap))
 }
 
-/// Some path (GUI, `self-update`, another server) already swapped this process's install to a
-/// newer release: it waits for its own drain instead of installing that release again. A marker
-/// naming only other installs (`replaced`) does not count; an empty list is taken as ours.
-fn installed_newer(paths: &AutoUpdatePaths, current_version: &str) -> bool {
-    read_applied_marker_at(&paths.marker).is_some_and(|m| {
-        is_newer_version(current_version, &m.to)
-            && (m.replaced.is_empty() || m.replaced.iter().any(|r| paths.launch_exe.starts_with(r)))
-    })
+/// Version recorded in our `self-update-applied.json` marker when it belongs to this install
+/// (`replaced` empty or matching `launch_exe`).
+fn marker_installed_version(paths: &AutoUpdatePaths) -> Option<String> {
+    read_applied_marker_at(&paths.marker)
+        .filter(|m| m.replaced.is_empty() || m.replaced.iter().any(|r| paths.launch_exe.starts_with(r)))
+        .map(|m| m.to)
+}
+
+/// Comparison baseline for the next release check: the highest of `current_version`, the binary on
+/// disk (`probe`, falling back to our applied marker only when probing returns `None`), and any
+/// version this loop already applied. When `probe` returns `Some(v)`, disk is trusted over any
+/// stale marker.
+fn effective_installed_version(
+    paths: &AutoUpdatePaths,
+    current_version: &str,
+    applied_version: Option<&str>,
+    probe: impl Fn(&Path) -> Option<String>,
+) -> String {
+    let mut baseline = current_version.to_string();
+    let on_disk = probe(&paths.launch_exe).or_else(|| marker_installed_version(paths));
+    if let Some(v) = on_disk.as_deref() {
+        if is_newer_version(&baseline, v) {
+            baseline = v.to_string();
+        }
+    }
+    if let Some(v) = applied_version {
+        if is_newer_version(&baseline, v) {
+            baseline = v.to_string();
+        }
+    }
+    baseline
 }
 
 /// Under the state lock: when a check is due, record `lastCheckAtMs = now` (so concurrent pool
 /// servers stand down) and return `true`. `Err` = lock held elsewhere or I/O failure → skip.
-fn claim_check(paths: &AutoUpdatePaths, now_ms: i64, current_version: &str) -> Result<bool> {
+fn claim_check(paths: &AutoUpdatePaths, now_ms: i64) -> Result<bool> {
     let _lock = acquire_config_lock(&paths.state, STATE_CLAIM_LOCK_TIMEOUT)?;
     let mut state = read_auto_update_state_at(&paths.state);
-    if installed_newer(paths, current_version) || !check_due(&state, now_ms, current_version) {
+    if !check_due(&state, now_ms) {
         return Ok(false);
     }
     state.last_check_at_ms = now_ms;
@@ -167,7 +193,7 @@ fn claim_check(paths: &AutoUpdatePaths, now_ms: i64, current_version: &str) -> R
 pub enum CheckRun {
     /// `autoUpdate` is off on disk (GUI switch or `self-update --auto off`).
     Disabled,
-    /// Checked recently (by any pool server), backing off, or waiting for this process's drain.
+    /// Checked recently (by any pool server) or backing off.
     NotDue,
     /// Another server holds the state lock right now.
     LockBusy,
@@ -199,23 +225,58 @@ fn record_run(state_path: &Path, run: &CheckRun, now_ms: i64) -> Result<()> {
     write_state(state_path, &state)
 }
 
-/// One tick: re-read the setting, claim the machine-wide check, run `perform` (the real
-/// [`perform_self_update`] in production, a fake in tests) and record the result.
+/// One tick: re-read the setting, claim the machine-wide check, resolve the installed baseline
+/// version, run `perform` (the real [`perform_self_update_in`] in production, a fake in tests)
+/// and record the result.
 pub async fn check_once<F, Fut>(paths: &AutoUpdatePaths, current_version: &str, perform: F) -> CheckRun
 where
-    F: FnOnce() -> Fut,
+    F: FnOnce(String) -> Fut,
+    Fut: Future<Output = UpdateResult<SelfUpdateOutcome>>,
+{
+    check_once_with_probe(paths, current_version, None, Arc::new(probe_binary_version), perform).await
+}
+
+enum ClaimOutcome {
+    Baseline(String),
+    NotDue,
+    LockBusy,
+}
+
+/// [`check_once`] with an explicit previously-applied version and binary `--version` probe.
+/// The disk probe only runs inside `spawn_blocking` after [`claim_check`] succeeds, so skipped
+/// ticks (`Disabled`, `NotDue`, `LockBusy`) never spawn an external process.
+pub async fn check_once_with_probe<F, Fut>(
+    paths: &AutoUpdatePaths,
+    current_version: &str,
+    applied_version: Option<&str>,
+    probe: VersionProbe,
+    perform: F,
+) -> CheckRun
+where
+    F: FnOnce(String) -> Fut,
     Fut: Future<Output = UpdateResult<SelfUpdateOutcome>>,
 {
     if !load_auto_update_enabled_at(&paths.prefs) {
         return CheckRun::Disabled;
     }
-    let (claim, current) = (paths.clone(), current_version.to_string());
-    match tokio::task::spawn_blocking(move || claim_check(&claim, now_ms(), &current)).await {
-        Ok(Ok(true)) => {}
-        Ok(Ok(false)) => return CheckRun::NotDue,
-        _ => return CheckRun::LockBusy,
-    }
-    let run = match perform().await {
+    let (claim, current, applied) = (paths.clone(), current_version.to_string(), applied_version.map(str::to_string));
+    let baseline = match tokio::task::spawn_blocking(move || match claim_check(&claim, now_ms()) {
+        Ok(true) => ClaimOutcome::Baseline(effective_installed_version(
+            &claim,
+            &current,
+            applied.as_deref(),
+            |p| probe(p),
+        )),
+        Ok(false) => ClaimOutcome::NotDue,
+        Err(_) => ClaimOutcome::LockBusy,
+    })
+    .await
+    {
+        Ok(ClaimOutcome::Baseline(v)) => v,
+        Ok(ClaimOutcome::NotDue) => return CheckRun::NotDue,
+        Ok(ClaimOutcome::LockBusy) | Err(_) => return CheckRun::LockBusy,
+    };
+    let run = match perform(baseline).await {
         Ok(SelfUpdateOutcome::UpToDate { .. }) => CheckRun::UpToDate,
         Ok(SelfUpdateOutcome::Applied { from, to, .. }) => CheckRun::Applied { from, to },
         Err(e) => CheckRun::Failed { error: redact_log_line(&e.message) },
@@ -258,62 +319,86 @@ pub fn spawn_headless_auto_update_with(
     }
     let work_root = teamproxy_platform::private_temp_root();
     let marker = paths.marker.clone();
-    let perform = move || {
+    let perform = move |baseline: String| {
         let (config, target, work_root, marker) =
             (ReleaseSourceConfig::resolve(), target.clone(), work_root.clone(), marker.clone());
         async move {
             let cancel = Arc::new(AtomicBool::new(false));
-            perform_self_update_in(&config, CURRENT_VERSION, &target, false, &ignore_event, cancel, &work_root, &marker)
+            perform_self_update_in(&config, &baseline, &target, false, &ignore_event, cancel, &work_root, &marker)
                 .await
         }
     };
     Some(tokio::spawn(async move {
-        let next_wait = || AUTO_UPDATE_POLL_INTERVAL + jitter();
-        run_until_applied(pool, &paths, jitter(), next_wait, perform).await;
+        let mut first = true;
+        let next_wait = move || {
+            if std::mem::take(&mut first) {
+                jitter()
+            } else {
+                AUTO_UPDATE_POLL_INTERVAL + jitter()
+            }
+        };
+        run_auto_update_loop(
+            pool,
+            &paths,
+            CURRENT_VERSION,
+            next_wait,
+            Arc::new(probe_binary_version),
+            perform,
+            |_| true,
+        )
+        .await;
     }))
 }
 
-/// The periodic loop: returns the `Applied` run once this process's install was swapped. It does
-/// not touch any server (see the module docs); this process then waits for its own watcher and
-/// the new binary's servers take over the checks.
-async fn run_until_applied<F, Fut>(
+/// The periodic loop: continues checking after `Applied` (tracking the highest applied version)
+/// so unsupervised servers keep disk up to date without reinstalling the same release. Never stops
+/// or restarts any server (see the module docs); `on_tick` returns `false` to stop the loop (tests).
+async fn run_auto_update_loop<F, Fut>(
     pool: PoolKind,
     paths: &AutoUpdatePaths,
-    first_wait: Duration,
-    next_wait: impl Fn() -> Duration,
+    current_version: &str,
+    mut next_wait: impl FnMut() -> Duration,
+    probe: VersionProbe,
     mut perform: F,
-) -> CheckRun
-where
-    F: FnMut() -> Fut,
+    mut on_tick: impl FnMut(&CheckRun) -> bool,
+) where
+    F: FnMut(String) -> Fut,
     Fut: Future<Output = UpdateResult<SelfUpdateOutcome>>,
 {
-    let mut wait = first_wait;
+    let mut applied_version: Option<String> = None;
     loop {
-        tokio::time::sleep(wait).await;
-        wait = next_wait();
-        let run = check_once(paths, CURRENT_VERSION, &mut perform).await;
+        tokio::time::sleep(next_wait()).await;
+        let run =
+            check_once_with_probe(paths, current_version, applied_version.as_deref(), probe.clone(), &mut perform)
+                .await;
         match &run {
             CheckRun::Applied { from, to } => {
                 tracing::info!(
                     "[{}] 자동 업데이트: v{from} → v{to} 설치 완료 — 각 서버가 유휴일 때 스스로 전환합니다",
                     pool.pool_key()
                 );
-                return run;
+                if applied_version.as_deref().is_none_or(|prev| is_newer_version(prev, to)) {
+                    applied_version = Some(to.clone());
+                }
             }
             CheckRun::Failed { error } => {
                 tracing::warn!("[{}] 자동 업데이트 실패(백오프 후 재시도): {error}", pool.pool_key())
             }
             _ => {}
         }
+        if !on_tick(&run) {
+            return;
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    //! Temp files, fake `perform` closures and one loopback release server only: no GitHub, no
+    //! Temp files, fake `perform` closures and loopback release servers only: no GitHub, no
     //! real install, no pool port.
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
     use teamproxy_core::updater::RELEASE_REPO;
     use teamproxy_platform::{SelfUpdateError, UnsupportedInstallReason, UpdateFailureKind};
     use teamproxy_testkit::{wait_until, within};
@@ -325,6 +410,21 @@ mod tests {
 
     fn up_to_date() -> UpdateResult<SelfUpdateOutcome> {
         Ok(SelfUpdateOutcome::UpToDate { current: "2.0.21".into(), latest: "2.0.21".into() })
+    }
+
+    fn probe_returning(version: Option<&str>, calls: Arc<AtomicUsize>) -> VersionProbe {
+        let reported = version.map(str::to_string);
+        Arc::new(move |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            reported.clone()
+        })
+    }
+
+    /// Move `lastCheckAtMs` back by one full check interval so the next tick is due immediately.
+    fn expire_check_interval(state_path: &Path) {
+        let mut state = read_auto_update_state_at(state_path);
+        state.last_check_at_ms = now_ms() - ms(AUTO_UPDATE_CHECK_INTERVAL);
+        write_state(state_path, &state).unwrap();
     }
 
     /// Every file under one temp dir; the launch binary is `<dir>/bin/teamproxy`.
@@ -374,13 +474,15 @@ mod tests {
         let (prefs, state) = (&p.prefs, &p.state);
         teamproxy_core::auto_update::set_auto_update_enabled_at(prefs, false).unwrap();
         let calls = AtomicUsize::new(0);
-        let run = check_once(&p, "2.0.21", || async {
+        let probes = Arc::new(AtomicUsize::new(0));
+        let run = check_once_with_probe(&p, "2.0.21", None, probe_returning(Some("2.0.21"), probes.clone()), |_| async {
             calls.fetch_add(1, Ordering::SeqCst);
             up_to_date()
         })
         .await;
         assert_eq!(run, CheckRun::Disabled);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(probes.load(Ordering::SeqCst), 0, "disabled ticks never probe disk");
         assert!(!state.exists(), "an off setting leaves no state behind");
     }
 
@@ -396,32 +498,41 @@ mod tests {
     }
 
     #[test]
-    fn auto_update_task_due_rules_cover_interval_backoff_clock_skew_and_stale_binary() {
+    fn auto_update_task_due_rules_cover_interval_backoff_clock_skew_and_applied_history() {
         let now = 10 * ms(AUTO_UPDATE_CHECK_INTERVAL);
         let fresh = AutoUpdateState::default();
-        assert!(check_due(&fresh, now, "2.0.21"), "never checked");
+        assert!(check_due(&fresh, now), "never checked");
         let recent = AutoUpdateState { last_check_at_ms: now - 1000, ..fresh.clone() };
-        assert!(!check_due(&recent, now, "2.0.21"), "checked a second ago");
+        assert!(!check_due(&recent, now), "checked a second ago");
         let old = AutoUpdateState { last_check_at_ms: now - ms(AUTO_UPDATE_CHECK_INTERVAL), ..fresh.clone() };
-        assert!(check_due(&old, now, "2.0.21"), "a whole interval ago");
+        assert!(check_due(&old, now), "a whole interval ago");
         let backing_off = AutoUpdateState { backoff_until_ms: now + 1, consecutive_failures: 1, ..fresh.clone() };
-        assert!(!check_due(&backing_off, now, "2.0.21"));
+        assert!(!check_due(&backing_off, now));
         let retry = AutoUpdateState {
             last_check_at_ms: now - ms(backoff_after(1)),
             backoff_until_ms: now - 1,
             consecutive_failures: 1,
             ..fresh.clone()
         };
-        assert!(check_due(&retry, now, "2.0.21"), "backoff over: retry before the 6 h interval");
+        assert!(check_due(&retry, now), "backoff over: retry before the 6 h interval");
         let skewed = AutoUpdateState {
             last_check_at_ms: now + 2 * ms(AUTO_UPDATE_CHECK_INTERVAL),
             backoff_until_ms: now + 2 * ms(AUTO_UPDATE_BACKOFF_MAX),
             ..fresh.clone()
         };
-        assert!(check_due(&skewed, now, "2.0.21"), "timestamps from a clock that went back are ignored");
-        let installed_newer = AutoUpdateState { last_applied_version: Some("2.0.22".into()), ..fresh.clone() };
-        assert!(!check_due(&installed_newer, now, "2.0.21"), "an old process waits for its drain");
-        assert!(check_due(&installed_newer, now, "2.0.22"), "the new binary checks normally");
+        assert!(check_due(&skewed, now), "timestamps from a clock that went back are ignored");
+        let applied_recent = AutoUpdateState {
+            last_check_at_ms: now - 1000,
+            last_applied_version: Some("2.0.22".into()),
+            ..fresh.clone()
+        };
+        assert!(!check_due(&applied_recent, now), "applied recently still obeys the 6 h interval");
+        let applied_due = AutoUpdateState {
+            last_check_at_ms: now - ms(AUTO_UPDATE_CHECK_INTERVAL),
+            last_applied_version: Some("2.0.22".into()),
+            ..fresh
+        };
+        assert!(check_due(&applied_due, now), "higher lastAppliedVersion does not stop future checks");
     }
 
     #[test]
@@ -436,7 +547,7 @@ mod tests {
                 std::thread::spawn(move || {
                     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
                     barrier.wait();
-                    let run = rt.block_on(check_once(&p, "2.0.21", || async {
+                    let run = rt.block_on(check_once(&p, "2.0.21", |_| async {
                         calls.fetch_add(1, Ordering::SeqCst);
                         // The one check that runs stays in flight until the other four are done.
                         wait_until("the other four checks", || finished.load(Ordering::SeqCst) == 4).await;
@@ -460,11 +571,11 @@ mod tests {
         let (_dir, p) = paths();
         let state = p.state.clone();
         std::fs::write(&state, r#"{"futureField":7}"#).unwrap();
-        let fail = || async {
+        let fail = |_| async {
             Err(SelfUpdateError::new(UpdateFailureKind::Network, "HTTP 502 Authorization: Bearer abcdefghijklmnop"))
         };
         let before = now_ms();
-        let run = check_once(&p, "2.0.21",fail).await;
+        let run = check_once(&p, "2.0.21", fail).await;
         let CheckRun::Failed { error } = run else { panic!("{run:?}") };
         assert!(!error.contains("abcdefghijklmnop"), "{error}");
         let saved = read_auto_update_state_at(&state);
@@ -474,14 +585,14 @@ mod tests {
         assert_eq!(saved.extra.get("futureField"), Some(&serde_json::json!(7)));
 
         // Right after a failure: backing off, `perform` is not called.
-        let run = check_once(&p, "2.0.21",|| async { panic!("must not run") }).await;
+        let run = check_once(&p, "2.0.21", |_| async { panic!("must not run") }).await;
         assert_eq!(run, CheckRun::NotDue);
 
         // Backoff elapsed: the retry runs and the next failure waits twice as long.
         let past = AutoUpdateState { last_check_at_ms: 1, backoff_until_ms: 1, ..saved };
         write_state(&state, &past).unwrap();
         let before = now_ms();
-        assert!(matches!(check_once(&p, "2.0.21",fail).await, CheckRun::Failed { .. }));
+        assert!(matches!(check_once(&p, "2.0.21", fail).await, CheckRun::Failed { .. }));
         let saved = read_auto_update_state_at(&state);
         assert_eq!(saved.consecutive_failures, 2);
         assert!(saved.backoff_until_ms >= before + ms(backoff_after(2)));
@@ -542,17 +653,13 @@ mod tests {
         };
         let target = supported();
         let cancel = Arc::new(AtomicBool::new(false));
-        let perform = || {
-            perform_self_update_in(
-                &config,
-                CURRENT_VERSION,
-                &target,
-                false,
-                &ignore_event,
-                cancel.clone(),
-                &work_root,
-                &p.marker,
-            )
+        let perform = |baseline: String| {
+            let (config, target, cancel, work_root, marker) =
+                (config.clone(), target.clone(), cancel.clone(), work_root.clone(), p.marker.clone());
+            async move {
+                perform_self_update_in(&config, &baseline, &target, false, &ignore_event, cancel, &work_root, &marker)
+                    .await
+            }
         };
         let run = check_once(&p, CURRENT_VERSION, perform).await;
         assert_eq!(run, CheckRun::UpToDate);
@@ -569,30 +676,184 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn auto_update_task_loopback_release_server_respects_disk_probe_baseline() {
+        let (dir, p) = paths();
+        let work_root = dir.path().join("work");
+        let (base, hits, server) = release_api("v2.0.22".into()).await;
+        let config = ReleaseSourceConfig {
+            repo: RELEASE_REPO.to_string(),
+            api_base: base.clone(),
+            web_base: base,
+            public_keys: Vec::new(),
+            allow_loopback_for_test: true,
+        };
+        let target = supported();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let probes = Arc::new(AtomicUsize::new(0));
+        // Running build is 2.0.21, but disk already holds 2.0.22 (reported by the binary probe):
+        // one release lookup sees 2.0.22 == 2.0.22 → UpToDate with zero downloads.
+        let run = check_once_with_probe(
+            &p,
+            "2.0.21",
+            None,
+            probe_returning(Some("2.0.22"), probes.clone()),
+            |baseline| {
+                let (config, target, cancel, work_root, marker) =
+                    (config.clone(), target.clone(), cancel.clone(), work_root.clone(), p.marker.clone());
+                async move {
+                    assert_eq!(baseline, "2.0.22");
+                    perform_self_update_in(
+                        &config,
+                        &baseline,
+                        &target,
+                        false,
+                        &ignore_event,
+                        cancel,
+                        &work_root,
+                        &marker,
+                    )
+                    .await
+                }
+            },
+        )
+        .await;
+        assert_eq!(run, CheckRun::UpToDate);
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "one release lookup, nothing downloaded");
+        assert!(!p.marker.exists() && !work_root.exists(), "nothing staged or announced");
+
+        // Next tick within the 6 h window skips without probing disk or hitting the server.
+        let run = check_once_with_probe(
+            &p,
+            "2.0.21",
+            None,
+            probe_returning(Some("2.0.22"), probes.clone()),
+            |_| async { panic!("must not run") },
+        )
+        .await;
+        assert_eq!(run, CheckRun::NotDue);
+        assert_eq!(probes.load(Ordering::SeqCst), 1, "NotDue ticks never probe disk");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn auto_update_task_installed_newer_by_gui_or_cli_is_not_reinstalled() {
         let (_dir, p) = paths();
-        let calls = AtomicUsize::new(0);
-        let perform = || async {
-            calls.fetch_add(1, Ordering::SeqCst);
-            up_to_date()
+        let fake_release = |latest: &'static str, seen: Arc<Mutex<Vec<String>>>| {
+            move |baseline: String| {
+                let seen = seen.clone();
+                async move {
+                    seen.lock().unwrap().push(baseline.clone());
+                    if is_newer_version(&baseline, latest) {
+                        Ok(SelfUpdateOutcome::Applied { from: baseline, to: latest.into(), replaced: vec![] })
+                    } else {
+                        Ok(SelfUpdateOutcome::UpToDate { current: baseline, latest: latest.into() })
+                    }
+                }
+            }
         };
-        // The GUI / `self-update` swapped this very binary (or its `.app` bundle) to 2.0.22: the
-        // old 2.0.21 process waits for its own drain instead of fetching 2.0.22 again.
+
+        // 1) Another pool / GUI / CLI updated disk to 2.0.22 (reported by the disk probe):
+        //    latest == 2.0.22 → UpToDate (zero reinstalls); latest == 2.0.23 → Applied from 2.0.22.
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let probes = Arc::new(AtomicUsize::new(0));
+        let run = check_once_with_probe(
+            &p,
+            "2.0.21",
+            None,
+            probe_returning(Some("2.0.22"), probes.clone()),
+            fake_release("2.0.22", seen.clone()),
+        )
+        .await;
+        assert_eq!(run, CheckRun::UpToDate);
+        assert_eq!(seen.lock().unwrap().as_slice(), &["2.0.22"]);
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+
+        // Immediately afterwards: NotDue, probe is not called.
+        let run = check_once_with_probe(
+            &p,
+            "2.0.21",
+            None,
+            probe_returning(Some("2.0.22"), probes.clone()),
+            |_| async { panic!("must not run") },
+        )
+        .await;
+        assert_eq!(run, CheckRun::NotDue);
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+
+        // 6 h later with 2.0.23 published: upgrades from 2.0.22 → 2.0.23.
+        expire_check_interval(&p.state);
+        let run = check_once_with_probe(
+            &p,
+            "2.0.21",
+            None,
+            probe_returning(Some("2.0.22"), probes.clone()),
+            fake_release("2.0.23", seen.clone()),
+        )
+        .await;
+        assert_eq!(run, CheckRun::Applied { from: "2.0.22".into(), to: "2.0.23".into() });
+        assert_eq!(seen.lock().unwrap().as_slice(), &["2.0.22", "2.0.22"]);
+
+        // 2) Disk probe returns None: fall back to our applied marker for matching `replaced` entries.
         let bin_dir = p.launch_exe.parent().unwrap().to_string_lossy().to_string();
         for replaced in [vec![p.launch_exe.to_string_lossy().to_string()], vec![bin_dir], vec![]] {
+            let _ = std::fs::remove_file(&p.state);
             mark_applied(&p, "2.0.22", replaced.clone());
-            assert_eq!(check_once(&p, "2.0.21", perform).await, CheckRun::NotDue, "{replaced:?}");
-        }
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
-        assert!(!p.state.exists(), "nothing claimed");
+            let case_seen = Arc::new(Mutex::new(Vec::new()));
+            let run = check_once_with_probe(
+                &p,
+                "2.0.21",
+                None,
+                probe_returning(None, probes.clone()),
+                fake_release("2.0.22", case_seen.clone()),
+            )
+            .await;
+            assert_eq!(run, CheckRun::UpToDate, "marker fallback avoids reinstall for {replaced:?}");
+            assert_eq!(case_seen.lock().unwrap().as_slice(), &["2.0.22"], "{replaced:?}");
 
-        // Same or older marker, or a swap of another install: a normal check.
+            expire_check_interval(&p.state);
+            let run = check_once_with_probe(
+                &p,
+                "2.0.21",
+                None,
+                probe_returning(None, probes.clone()),
+                fake_release("2.0.23", case_seen.clone()),
+            )
+            .await;
+            assert_eq!(run, CheckRun::Applied { from: "2.0.22".into(), to: "2.0.23".into() }, "{replaced:?}");
+            assert_eq!(case_seen.lock().unwrap().as_slice(), &["2.0.22", "2.0.22"], "{replaced:?}");
+        }
+
+        // 3) Marker naming only another install does not raise the baseline.
+        let _ = std::fs::remove_file(&p.state);
         mark_applied(&p, "2.0.22", vec!["/elsewhere/teamproxy".into()]);
-        assert_eq!(check_once(&p, "2.0.21", perform).await, CheckRun::UpToDate, "another install");
-        std::fs::remove_file(&p.state).unwrap();
+        let other_seen = Arc::new(Mutex::new(Vec::new()));
+        let run = check_once_with_probe(
+            &p,
+            "2.0.21",
+            None,
+            probe_returning(None, probes.clone()),
+            fake_release("2.0.22", other_seen.clone()),
+        )
+        .await;
+        assert_eq!(run, CheckRun::Applied { from: "2.0.21".into(), to: "2.0.22".into() });
+        assert_eq!(other_seen.lock().unwrap().as_slice(), &["2.0.21"]);
+
+        // 4) Disk probe returning Some("2.0.21") wins over a stale 2.0.22 marker.
+        let _ = std::fs::remove_file(&p.state);
         mark_applied(&p, "2.0.22", vec![]);
-        assert_eq!(check_once(&p, "2.0.22", perform).await, CheckRun::UpToDate, "the new binary checks normally");
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let disk_wins_seen = Arc::new(Mutex::new(Vec::new()));
+        let run = check_once_with_probe(
+            &p,
+            "2.0.21",
+            None,
+            probe_returning(Some("2.0.21"), probes),
+            fake_release("2.0.22", disk_wins_seen.clone()),
+        )
+        .await;
+        assert_eq!(run, CheckRun::Applied { from: "2.0.21".into(), to: "2.0.22".into() });
+        assert_eq!(disk_wins_seen.lock().unwrap().as_slice(), &["2.0.21"]);
     }
 
     /// How long the fake swap below takes (download + verify + replace on a busy machine): longer
@@ -600,21 +861,91 @@ mod tests {
     const SLOW_SWAP: Duration = Duration::from_secs(6);
 
     #[tokio::test(start_paused = true)]
-    async fn auto_update_task_applied_ends_the_loop_and_leaves_servers_to_their_watchers() {
+    async fn auto_update_task_keeps_checking_after_applied_and_only_installs_newer() {
         let (_dir, p) = paths();
-        let calls = AtomicUsize::new(0);
-        let perform = || async {
-            calls.fetch_add(1, Ordering::SeqCst);
-            tokio::time::sleep(SLOW_SWAP).await;
-            Ok(SelfUpdateOutcome::Applied { from: "2.0.21".into(), to: "2.0.22".into(), replaced: vec![] })
+        let latest = Arc::new(Mutex::new("2.0.22".to_string()));
+        let baselines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let installs = Arc::new(AtomicUsize::new(0));
+        let probes = Arc::new(AtomicUsize::new(0));
+        let runs = Arc::new(Mutex::new(Vec::<CheckRun>::new()));
+
+        let perform = {
+            let (latest, baselines, installs) = (latest.clone(), baselines.clone(), installs.clone());
+            move |baseline: String| {
+                let (latest, baselines, installs) = (latest.clone(), baselines.clone(), installs.clone());
+                async move {
+                    baselines.lock().unwrap().push(baseline.clone());
+                    let target_ver = latest.lock().unwrap().clone();
+                    if is_newer_version(&baseline, &target_ver) {
+                        tokio::time::sleep(SLOW_SWAP).await;
+                        installs.fetch_add(1, Ordering::SeqCst);
+                        Ok(SelfUpdateOutcome::Applied { from: baseline, to: target_ver, replaced: vec![] })
+                    } else {
+                        Ok(SelfUpdateOutcome::UpToDate { current: baseline, latest: target_ver })
+                    }
+                }
+            }
         };
-        let run = within(
-            "the loop ending right after the swap",
-            run_until_applied(PoolKind::Agy, &p, Duration::ZERO, || Duration::ZERO, perform),
+
+        let mut tick = 0usize;
+        let state_path = p.state.clone();
+        let on_tick = {
+            let (latest, runs) = (latest.clone(), runs.clone());
+            move |run: &CheckRun| {
+                tick += 1;
+                runs.lock().unwrap().push(run.clone());
+                match tick {
+                    // Tick 1: 2.0.21 → 2.0.22 Applied; loop must keep running.
+                    1 => true,
+                    // Tick 2: right after (< 6 h) → NotDue; advance past 6 h with latest still 2.0.22.
+                    2 => {
+                        expire_check_interval(&state_path);
+                        true
+                    }
+                    // Tick 3: 6 h later, still 2.0.22 → UpToDate; advance 6 h and publish 2.0.23.
+                    3 => {
+                        expire_check_interval(&state_path);
+                        *latest.lock().unwrap() = "2.0.23".into();
+                        true
+                    }
+                    // Tick 4: 6 h later, 2.0.23 published → Applied; advance 6 h with latest still 2.0.23.
+                    4 => {
+                        expire_check_interval(&state_path);
+                        true
+                    }
+                    // Tick 5: 6 h later, still 2.0.23 → UpToDate; stop the test loop.
+                    _ => false,
+                }
+            }
+        };
+
+        within(
+            "the loop continuing through two releases without reinstalling",
+            run_auto_update_loop(
+                PoolKind::Agy,
+                &p,
+                "2.0.21",
+                || Duration::ZERO,
+                probe_returning(None, probes.clone()),
+                perform,
+                on_tick,
+            ),
         )
         .await;
-        assert_eq!(run, CheckRun::Applied { from: "2.0.21".into(), to: "2.0.22".into() });
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert_eq!(read_auto_update_state_at(&p.state).last_applied_version.as_deref(), Some("2.0.22"));
+
+        assert_eq!(
+            runs.lock().unwrap().as_slice(),
+            &[
+                CheckRun::Applied { from: "2.0.21".into(), to: "2.0.22".into() },
+                CheckRun::NotDue,
+                CheckRun::UpToDate,
+                CheckRun::Applied { from: "2.0.22".into(), to: "2.0.23".into() },
+                CheckRun::UpToDate,
+            ]
+        );
+        assert_eq!(baselines.lock().unwrap().as_slice(), &["2.0.21", "2.0.22", "2.0.22", "2.0.23"]);
+        assert_eq!(installs.load(Ordering::SeqCst), 2, "each new release installed once");
+        assert_eq!(probes.load(Ordering::SeqCst), 4, "NotDue tick never probes disk");
+        assert_eq!(read_auto_update_state_at(&p.state).last_applied_version.as_deref(), Some("2.0.23"));
     }
 }

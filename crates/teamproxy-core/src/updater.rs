@@ -1152,7 +1152,7 @@ fn read_archive_failure(e: &std::io::Error) -> UpdateError {
 }
 
 /// Extract a `.tar.gz` into `dest` with per-entry path/link checks and a cumulative size cap.
-fn extract_tar_gz(archive: &Path, dest: &Path, max_bytes: u64) -> UpdateResult<()> {
+pub fn extract_tar_gz(archive: &Path, dest: &Path, max_bytes: u64) -> UpdateResult<()> {
     let file = std::fs::File::open(archive).map_err(|e| read_archive_failure(&e))?;
     let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(std::io::BufReader::new(file)));
     tar.set_preserve_permissions(false); // keep rwx bits only (no setuid/setgid/sticky)
@@ -2121,6 +2121,47 @@ mod tests {
         assert_eq!(err.kind, UpdateFailureKind::Security);
         assert!(err.message.contains("상한"), "{err}");
         assert!(!dest.join("b").exists());
+    }
+
+    #[test]
+    fn tar_gnu_sparse_entry_is_refused() {
+        // Build a valid GNU sparse (`EntryType::GNUSparse`, header byte `'S'`) entry matching
+        // what `tar::Builder` emits on Linux when `sparse(true)` (the default) packs a binary
+        // with zero holes. The updater intentionally refuses non-regular entries so already-
+        // shipped updaters keep rejecting sparse headers and packagers must emit `Regular`.
+        let mut header = tar::Header::new_gnu();
+        let name = b"teamproxy-gui";
+        header.as_old_mut().name[..name.len()].copy_from_slice(name);
+        header.set_entry_type(tar::EntryType::GNUSparse);
+        header.set_size(1024);
+        header.set_mode(0o755);
+        {
+            let gnu = header.as_gnu_mut().unwrap();
+            gnu.set_real_size(4608);
+            gnu.set_is_extended(false);
+            gnu.sparse[0].set_offset(0);
+            gnu.sparse[0].set_length(512);
+            gnu.sparse[1].set_offset(4096);
+            gnu.sparse[1].set_length(512);
+        }
+        header.set_cksum();
+
+        let mut payload = vec![b'A'; 512];
+        payload.extend_from_slice(&[b'B'; 512]);
+        let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let mut builder = tar::Builder::new(encoder);
+        builder.append(&header, payload.as_slice()).unwrap();
+        let bytes = builder.into_inner().unwrap().finish().unwrap();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = write_file(tmp.path(), "sparse.tar.gz", &bytes);
+        let dest = tmp.path().join("out");
+        std::fs::create_dir(&dest).unwrap();
+
+        let err = extract_tar_gz(&archive, &dest, MAX_EXTRACTED_BYTES).unwrap_err();
+        assert_eq!(err.kind, UpdateFailureKind::Security, "{err}");
+        assert!(err.message.contains("지원하지 않는 항목 종류"), "{err}");
+        assert!(!dest.join("teamproxy-gui").exists());
     }
 
     #[test]
