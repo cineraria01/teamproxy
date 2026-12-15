@@ -95,6 +95,10 @@ pub(crate) struct CardModel {
     pub scan_enabled: bool,
     /// "등록 새로고침" (read the registration/accounts/relay again; read only).
     pub recheck_enabled: bool,
+    /// A read of an already known state runs (「등록 새로고침」, or the re-read on a pool
+    /// select): the ring and 「확인 중…」 sit in that button while the status lines keep the
+    /// known values. A first, still unknown read spins on the registration line instead.
+    pub recheck_busy: bool,
     /// "등록" or "다시 등록" (an entry of ours pointing at another binary).
     pub register_label: &'static str,
     pub register_enabled: bool,
@@ -106,9 +110,10 @@ fn registration_line(ui: &GeminiMcpUi) -> (String, Tone) {
     let (body, tone) = match (ui.action, &ui.registration) {
         (Some(GeminiRegAction::Register), _) => ("등록하는 중…".to_string(), Tone::Busy),
         (Some(GeminiRegAction::Unregister), _) => ("해제하는 중…".to_string(), Tone::Busy),
-        // Reads also run on every pool select / return to the dashboard (a quick local read):
-        // a known state stays on screen instead of flashing 「확인 중」 each time; only the
-        // first, still unknown read spins.
+        // Reads also run on every pool select / return to the dashboard. They can take seconds
+        // (the relay status runs `agy`, up to `STATUS_AGY_TIMEOUT`), so a re-read of a known
+        // state keeps the known line and spins in the 「등록 새로고침」 button instead
+        // (`recheck_busy`); only the first, still unknown read spins on this line.
         (None, None) if ui.reading => ("확인 중…".to_string(), Tone::Busy),
         (None, None) => ("아직 확인하지 않음".to_string(), Tone::Neutral),
         (None, Some(Err(e))) => (format!("읽지 못함 — {e}"), Tone::Bad),
@@ -372,6 +377,8 @@ pub(crate) fn card_model(ui: &GeminiMcpUi) -> CardModel {
         check_enabled: !ego_busy,
         scan_enabled: !ego_busy && !ui.account_busy && idle && relay_idle,
         recheck_enabled: idle && !ui.reading,
+        // `reading` implies no registration write (state.rs `invalidate_pending_read`).
+        recheck_busy: ui.reading && ui.registration.is_some(),
         register_label: if ours && !current { "다시 등록" } else { "등록" },
         register_enabled: idle
             && !scanning
@@ -418,6 +425,16 @@ where
     let m = card_model(ui);
     let status = |(line, tone): (String, Tone)| status_line::<R>(mode, line, tone, 13);
 
+    // While a re-read runs the button says so, with the ring before 「확인 중…」.
+    let recheck_content: Element<'a, Message, iced::Theme, R> = if m.recheck_busy {
+        row![busy::spinner(12.0, p.accent), text("확인 중…").size(12)]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .into()
+    } else {
+        text("등록 새로고침").size(12).into()
+    };
+
     let mut buttons = row![
         button(text("EGO에서 계정 찾기").size(12))
             .padding([5, 10])
@@ -435,7 +452,7 @@ where
             .padding([5, 10])
             .style(theme::btn_danger(mode))
             .on_press_maybe(m.unregister_enabled.then_some(Message::GeminiMcpUnregister)),
-        button(text("등록 새로고침").size(12))
+        button(recheck_content)
             .padding([5, 10])
             .style(theme::btn_secondary(mode))
             .on_press_maybe(m.recheck_enabled.then_some(Message::GeminiMcpRecheck)),
@@ -1471,6 +1488,9 @@ mod tests {
         if m.relay_default_busy {
             out.push("relay_default");
         }
+        if m.recheck_busy {
+            out.push("recheck");
+        }
         out
     }
 
@@ -1520,12 +1540,13 @@ mod tests {
         );
 
         // A re-read of a known state (pool select, back to the dashboard, 「등록 새로고침」) keeps
-        // the known lines on screen: no 「확인 중」 flash, no ring.
+        // the known lines on screen and spins only in the 「등록 새로고침」 button.
         let mut ui = loaded(registered(true, false), sample_relay(true, true, true));
         let seq = ui.begin_read().unwrap();
         let m = card_model(&ui);
         assert_eq!(m.registration, ("등록 상태: 등록됨".to_string(), Tone::Good));
-        assert!(busy_parts(&m).is_empty());
+        assert_eq!(busy_parts(&m), vec!["recheck"]);
+        assert!(!m.recheck_enabled);
         ui.apply_status(
             seq,
             GeminiMcpStatusVm {
@@ -1742,6 +1763,48 @@ mod tests {
                 .count()
         }
 
+        /// 「등록 새로고침」 on a card that already knows its state, through the real `update`:
+        /// the press shows the ring and 「확인 중…」 in that button (the read runs `agy` for the
+        /// relay status, up to seconds), the known lines stay, and the result clears it; a second
+        /// press while it runs starts nothing.
+        #[test]
+        fn recheck_press_spins_in_its_button_until_the_result_arrives() {
+            let mut st = crate::state::AppState::initial();
+            st.selected_pool = teamproxy_core::config::PoolKind::Agy;
+            st.gemini_mcp = loaded(registered(true, false), sample_relay(true, true, true));
+            let status = || GeminiMcpStatusVm {
+                registration: registered(true, false),
+                ego_installed: true,
+                accounts: Ok(sample_three_accounts()),
+                relay: sample_relay(true, true, true),
+                relay_default: RelaySessionState::default(),
+            };
+            assert_eq!(rings(&lay_out(AppThemeMode::Dark, &st.gemini_mcp, 560.0)), 0);
+
+            let _ = st.update(Message::GeminiMcpRecheck);
+            let seq = st.gemini_mcp.seq;
+            let m = card_model(&st.gemini_mcp);
+            assert!(m.recheck_busy && !m.recheck_enabled);
+            assert_eq!(m.registration, ("등록 상태: 등록됨".to_string(), Tone::Good));
+            assert_eq!(rings(&lay_out(AppThemeMode::Dark, &st.gemini_mcp, 560.0)), 1);
+            let _ = st.update(Message::GeminiMcpRecheck);
+            assert_eq!(st.gemini_mcp.seq, seq, "no second read while one runs");
+
+            let _ = st.update(Message::GeminiMcpStatusLoaded(seq, Box::new(status())));
+            let m = card_model(&st.gemini_mcp);
+            assert!(!m.recheck_busy && m.recheck_enabled);
+            assert_eq!(rings(&lay_out(AppThemeMode::Dark, &st.gemini_mcp, 560.0)), 0);
+
+            // A read error ends it too (the line reports the error, the button comes back).
+            let _ = st.update(Message::GeminiMcpRecheck);
+            let seq = st.gemini_mcp.seq;
+            let mut failed = status();
+            failed.registration = Err("읽기 실패".to_string());
+            let _ = st.update(Message::GeminiMcpStatusLoaded(seq, Box::new(failed)));
+            assert!(!card_model(&st.gemini_mcp).recheck_busy);
+            assert_eq!(rings(&lay_out(AppThemeMode::Dark, &st.gemini_mcp, 560.0)), 0);
+        }
+
         #[test]
         fn every_busy_state_lays_out_with_its_ring_and_the_ring_goes_away() {
             let base = || {
@@ -1786,11 +1849,11 @@ mod tests {
                     }
                 }
             }
-            // A re-read of a known state (every pool select) adds no ring; the first, still
-            // unknown read spins on its two 「확인 중」 lines.
+            // A re-read of a known state spins once, in the 「등록 새로고침」 button; the first,
+            // still unknown read spins on its two 「확인 중」 lines (not in the button).
             let mut ui = base();
             assert!(ui.begin_read().is_some());
-            assert_eq!(rings(&lay_out(AppThemeMode::Dark, &ui, 560.0)), 0);
+            assert_eq!(rings(&lay_out(AppThemeMode::Dark, &ui, 560.0)), 1);
             let mut ui = GeminiMcpUi::default();
             assert!(ui.begin_read().is_some());
             assert_eq!(rings(&lay_out(AppThemeMode::Dark, &ui, 560.0)), 2);
