@@ -26,7 +26,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::ego_script as script;
 use super::error::GeminiError;
-use super::protocol::{parse_page_context, PageError, AGENT_PATH, CHAT_PATH, RPC_PREFIX};
+use super::protocol::{parse_page_context, PageError, AGENT_PATH, CHAT_PATH, RPC_PREFIX, UPLOAD_URL};
 
 pub use script::SPACE_NAME;
 
@@ -35,6 +35,8 @@ const NAV_TIMEOUT: Duration = Duration::from_secs(30);
 /// Bound on a request that names none (the agent turn). Callers that bound a whole task use
 /// [`super::web::TASK_TIMEOUT`], which is this same value.
 pub const TURN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// Bound on an image upload request that names none.
+pub const UPLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 /// Room for starting `ego-browser` and attaching to the browser, on top of the page bounds.
 const START_SLACK: Duration = Duration::from_secs(20);
 /// Largest output accepted on each of stdout and stderr (the result line carries a page or an
@@ -90,6 +92,36 @@ pub const ALLOWED_REQUEST_HEADERS: &[&str] = &[
     "x-framework-xsrf-token",
     "x-goog-ext-525001261-bin",
 ];
+
+/// Application headers an image upload request may carry.
+pub const ALLOWED_UPLOAD_HEADERS: &[&str] = &[
+    "content-type",
+    "push-id",
+    "x-tenant-id",
+    "x-client-pctx",
+    "x-goog-upload-protocol",
+];
+
+/// One fixed Gemini image upload request (`https://push.clients6.google.com/upload/`).
+#[derive(Clone)]
+pub struct UploadRequest {
+    pub url: String,
+    pub push_id: String,
+    pub client_pctx: String,
+    pub content_type: String,
+    pub body: String,
+    pub timeout: Option<Duration>,
+}
+
+impl std::fmt::Debug for UploadRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Upload body, push-id and client-pctx are never printed.
+        f.debug_struct("UploadRequest")
+            .field("url", &self.url)
+            .field("content_type", &self.content_type)
+            .finish_non_exhaustive()
+    }
+}
 
 /// One fixed Gemini web request (origin-relative, on the agent page).
 #[derive(Clone)]
@@ -462,6 +494,56 @@ impl EgoTransport {
         }
     }
 
+    /// Upload one image payload to [`UPLOAD_URL`] through the managed Gemini page.
+    pub async fn upload_image(&self, req: &UploadRequest) -> Result<WebResponse, GeminiError> {
+        check_upload_request(req)?;
+        if self.page_path != AGENT_PATH && self.page_path != CHAT_PATH {
+            return Err(GeminiError::InvalidRequest(NOT_ALLOWED.into()));
+        }
+        let timeout = req.timeout.unwrap_or(UPLOAD_TIMEOUT);
+        let mut headers = BTreeMap::new();
+        headers.insert("content-type", req.content_type.as_str());
+        headers.insert("push-id", req.push_id.as_str());
+        headers.insert("x-tenant-id", "bard-storage");
+        headers.insert("x-goog-upload-protocol", "multipart");
+        let client_pctx = req.client_pctx.trim();
+        if !client_pctx.is_empty() {
+            headers.insert("x-client-pctx", client_pctx);
+        }
+        if !headers.keys().all(|name| ALLOWED_UPLOAD_HEADERS.contains(name)) {
+            return Err(GeminiError::InvalidRequest(NOT_ALLOWED.into()));
+        }
+        let input = EgoInput {
+            op: "upload",
+            interactive: self.interactive,
+            space_name: &self.space_name,
+            profile_id: self.profile_id.as_deref(),
+            page_path: &self.page_path,
+            probe_page: false,
+            method: "POST",
+            path: &req.url,
+            headers,
+            body: Some(req.body.as_str()),
+            timeout_ms: millis(timeout),
+            nav_timeout_ms: millis(self.nav_timeout),
+        };
+        match self
+            .run(&input, self.nav_timeout + timeout + self.start_slack)
+            .await?
+        {
+            EgoResult::Ok {
+                status,
+                body,
+                landed_path,
+            } => Ok(WebResponse {
+                status,
+                body,
+                landed_path,
+            }),
+            other => Err(self.judge(other)),
+        }
+    }
+
     fn judge(&self, result: EgoResult) -> GeminiError {
         match result {
             EgoResult::NeedsLogin if self.interactive => GeminiError::NeedsUser(self.login_handed_msg()),
@@ -688,6 +770,30 @@ fn check_request(req: &WebRequest) -> Result<(), GeminiError> {
     Ok(())
 }
 
+/// Only the fixed Gemini image upload endpoint and bounded multipart headers pass.
+pub(crate) fn check_upload_request(req: &UploadRequest) -> Result<(), GeminiError> {
+    let reject = || GeminiError::InvalidRequest(NOT_ALLOWED.into());
+    if req.url != UPLOAD_URL {
+        return Err(reject());
+    }
+    let header_value_ok =
+        |v: &str| v.len() <= MAX_HEADER_VALUE && !v.chars().any(char::is_control);
+    if req.push_id.trim().is_empty() || !header_value_ok(&req.push_id) {
+        return Err(reject());
+    }
+    if !header_value_ok(&req.client_pctx) {
+        return Err(reject());
+    }
+    let boundary_ok = req
+        .content_type
+        .strip_prefix("multipart/related; boundary=")
+        .is_some_and(|b| !b.trim().is_empty());
+    if !boundary_ok || !header_value_ok(&req.content_type) {
+        return Err(reject());
+    }
+    Ok(())
+}
+
 /// The fake `ego-browser` the tests of this crate run: this test binary, re-run as
 /// `<test binary> nodejs` (libtest reads `nodejs` as a name filter, which selects only
 /// [`tests::fake_ego_browser_nodejs_entry`]); the scenario comes from the environment.
@@ -713,7 +819,7 @@ pub(crate) mod fake {
     pub(crate) const NOISE: &str = "ego-browser debug SECRET-NOISE cookie=abc prompt-echo";
     pub(crate) const NOISE_BYTES: usize = 1024 * 1024;
 
-    pub(crate) const SIGNED_IN: &str = r#"<html lang="ko"><script>window.WIZ_global_data = {"cfb2h":"boq_test_1","FdrFJe":"-123","SNlM0e":"AT:tok"};</script>"#;
+    pub(crate) const SIGNED_IN: &str = r#"<html lang="ko"><script>window.WIZ_global_data = {"cfb2h":"boq_test_1","FdrFJe":"-123","SNlM0e":"AT:tok","qKIAYe":"feeds/fake-push-id","Ylro7b":"fake-pctx"};</script>"#;
     const AGENT_OFF: &str = r#"<script>window.WIZ_global_data = {"cfb2h":"b","SNlM0e":"a","TSDtV":"{\"flags\":{\"45829880\":false}}"};</script>"#;
 
     fn models_body_for(specs: &[(&str, &str, &str, Option<i64>)]) -> String {
@@ -745,11 +851,11 @@ pub(crate) mod fake {
     fn signed_in_html(email: &str, agent_disabled: bool) -> String {
         if agent_disabled {
             format!(
-                r#"<html lang="ko"><script>window.WIZ_global_data = {{"cfb2h":"boq_test_1","FdrFJe":"-123","SNlM0e":"AT:tok","oPEP7c":"{email}","TSDtV":"{{\"flags\":{{\"45829880\":false}}}}"}};</script>"#
+                r#"<html lang="ko"><script>window.WIZ_global_data = {{"cfb2h":"boq_test_1","FdrFJe":"-123","SNlM0e":"AT:tok","oPEP7c":"{email}","qKIAYe":"feeds/fake-push-id","Ylro7b":"fake-pctx","TSDtV":"{{\"flags\":{{\"45829880\":false}}}}"}};</script>"#
             )
         } else {
             format!(
-                r#"<html lang="ko"><script>window.WIZ_global_data = {{"cfb2h":"boq_test_1","FdrFJe":"-123","SNlM0e":"AT:tok","oPEP7c":"{email}"}};</script>"#
+                r#"<html lang="ko"><script>window.WIZ_global_data = {{"cfb2h":"boq_test_1","FdrFJe":"-123","SNlM0e":"AT:tok","oPEP7c":"{email}","qKIAYe":"feeds/fake-push-id","Ylro7b":"fake-pctx"}};</script>"#
             )
         }
     }
@@ -796,6 +902,16 @@ pub(crate) mod fake {
                 json!({"kind": "profileMismatch"})
             } else {
                 json!({"kind": "closed"})
+            });
+        }
+        if op == "upload" {
+            if scenario == "multiProfileMismatch" && pid == "Profile A" {
+                return Some(json!({"kind": "profileMismatch"}));
+            }
+            return Some(match (scenario, pid) {
+                ("multiUploadFail429A", "Profile A") => ok(429, String::new(), page_path),
+                ("multiUploadFail500A", "Profile A") => ok(500, String::new(), page_path),
+                _ => ok(200, "/contrib_service/ttl_1d/fake_blob_001".to_string(), page_path),
             });
         }
         if op != "fetch" {
@@ -896,6 +1012,14 @@ pub(crate) mod fake {
             let req: Value =
                 serde_json::from_str(input["body"].as_str().unwrap_or("{}")).unwrap_or(Value::Null);
             let r = &req["variables"]["input"]["request"];
+            if scenario == "multiThreadNotFound" && request_conversation_id(r).is_some() {
+                return Some(ok(
+                    200,
+                    r#"[{"data":{"generate":{"phase":"FAILED","conversationId":"","error":{"code":13}}}}]"#
+                        .to_string(),
+                    page_path,
+                ));
+            }
             let is_agent = r["isAgentChat"].as_bool().unwrap_or(false);
             let has_feat = r.get("userSelectedFeatureMode").is_some();
             let echo = format!(
@@ -904,9 +1028,14 @@ pub(crate) mod fake {
                 r["requestedModeId"].as_str().unwrap_or("-"),
                 r["requestedThinkingLevel"].as_str().unwrap_or("-")
             );
+            let (cid, rid, rcid) = next_turn_ids(r);
             return Some(ok(
                 200,
-                format!(")]}}'\n[{},{}]", turn_frame("STREAMING", "답"), turn_frame("COMPLETED", &echo)),
+                format!(
+                    ")]}}'\n[{},{}]",
+                    turn_frame_with_ids("STREAMING", "답", &cid, &rid, &rcid),
+                    turn_frame_with_ids("COMPLETED", &echo, &cid, &rid, &rcid)
+                ),
                 page_path,
             ));
         }
@@ -916,12 +1045,76 @@ pub(crate) mod fake {
     /// The model name the fake web reports on its final frame (never the requested id).
     pub(crate) const FAKE_ATTRIBUTION: &str = "웹이 고른 모델";
 
-    fn turn_frame(phase: &str, text: &str) -> String {
-        let mut response = json!({"modelResponses":[{"markdownResponse":text}]});
+    fn request_conversation_id(req_inner: &Value) -> Option<&str> {
+        req_inner
+            .pointer("/identifiers/conversationId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    fn next_turn_ids(req_inner: &Value) -> (String, String, String) {
+        let suffix = req_inner["clientTurnId"]
+            .as_str()
+            .map(|s| s.chars().filter(char::is_ascii_alphanumeric).take(8).collect::<String>())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "1".to_string());
+        let prev_cid = request_conversation_id(req_inner);
+        let prev_rid = req_inner
+            .pointer("/identifiers/parentRequestId")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let prev_rcid = req_inner
+            .pointer("/identifiers/parentResponseId")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let cid = match prev_cid {
+            Some(c) => c.to_string(),
+            None => format!("c_fake_{suffix}"),
+        };
+        let mut rid = format!("r_fake_{suffix}");
+        if rid == prev_rid {
+            rid.push_str("_2");
+        }
+        let mut rcid = format!("rc_fake_{suffix}");
+        if rcid == prev_rcid {
+            rcid.push_str("_2");
+        }
+        (cid, rid, rcid)
+    }
+
+    fn turn_frame_with_ids(phase: &str, text: &str, cid: &str, rid: &str, rcid: &str) -> String {
+        let mut response = json!({
+            "selectedResponseId": rcid,
+            "modelResponses": [{
+                "responseId": rcid,
+                "markdownResponse": text
+            }]
+        });
         if phase == "COMPLETED" {
             response["modelAttributionName"] = json!(FAKE_ATTRIBUTION);
         }
-        json!({"data":{"generate":{"phase":phase,"turn":{"response":response}}}}).to_string()
+        json!({
+            "data": {
+                "generate": {
+                    "phase": phase,
+                    "conversationId": cid,
+                    "requestId": rid,
+                    "turn": {
+                        "currentTurnIdentifiers": {
+                            "conversationId": cid,
+                            "requestId": rid
+                        },
+                        "response": response
+                    }
+                }
+            }
+        })
+        .to_string()
+    }
+
+    fn turn_frame(phase: &str, text: &str) -> String {
+        turn_frame_with_ids(phase, text, "c_fake_1", "r_fake_1", "rc_fake_1")
     }
 
     /// Splits a received script around the slot: `Some(input)` when it is the fixed script with
@@ -939,12 +1132,38 @@ pub(crate) mod fake {
         if scenario.starts_with("multi") {
             return multi_answer(scenario, input);
         }
+        let op = input["op"].as_str().unwrap_or("");
         let path = input["path"].as_str().unwrap_or("");
+        let page_path = input["pagePath"].as_str().unwrap_or(AGENT_PATH);
         let ok = |body: String| json!({"kind": "ok", "status": 200, "body": body});
-        let web = matches!(scenario, "web" | "signedOut" | "agentOff" | "action" | "turnError" | "expired");
+        let ok_status = |status: u16, body: String, landed: &str| {
+            json!({"kind": "ok", "status": status, "body": body, "landedPath": landed})
+        };
+        let web = matches!(
+            scenario,
+            "web"
+                | "signedOut"
+                | "agentOff"
+                | "action"
+                | "turnError"
+                | "expired"
+                | "uploadFail429"
+                | "uploadFail500"
+                | "uploadBadBlob"
+                | "threadNotFound"
+                | "threadNotFoundCode5"
+                | "threadNotFound404"
+                | "freshCode13Fail"
+        );
         Some(match scenario {
-            _ if web && input["op"] == "handOff" => json!({"kind": "released"}),
-            _ if web && path == AGENT_PATH => ok(match scenario {
+            _ if web && op == "handOff" => json!({"kind": "released"}),
+            _ if web && op == "upload" => match scenario {
+                "uploadFail429" => ok_status(429, String::new(), AGENT_PATH),
+                "uploadFail500" => ok_status(500, String::new(), AGENT_PATH),
+                "uploadBadBlob" => ok_status(200, "not-a-blob".to_string(), AGENT_PATH),
+                _ => ok_status(200, "/contrib_service/ttl_1d/fake_blob_001".to_string(), page_path),
+            },
+            _ if web && (path == AGENT_PATH || path == CHAT_PATH) => ok(match scenario {
                 "signedOut" => "<html>Sign in</html>".to_string(),
                 "agentOff" => AGENT_OFF.to_string(),
                 _ => SIGNED_IN.to_string(),
@@ -955,17 +1174,48 @@ pub(crate) mod fake {
                 // The answer echoes what the request asked for (so tests can check it).
                 let req: Value = serde_json::from_str(input["body"].as_str().unwrap_or("{}")).unwrap_or(Value::Null);
                 let r = &req["variables"]["input"]["request"];
+                let has_cid = request_conversation_id(r).is_some();
+                if scenario == "threadNotFound404" && has_cid {
+                    return Some(ok_status(404, String::new(), page_path));
+                }
+                if scenario == "threadNotFound" && has_cid {
+                    return Some(ok(
+                        r#"[{"data":{"generate":{"phase":"FAILED","conversationId":"","error":{"code":13}}}}]"#
+                            .to_string(),
+                    ));
+                }
+                if scenario == "threadNotFoundCode5" && has_cid {
+                    return Some(ok(
+                        r#"[{"data":{"generate":{"phase":"FAILED","conversationId":"c_old","error":{"code":5}}}}]"#
+                            .to_string(),
+                    ));
+                }
+                if scenario == "freshCode13Fail" {
+                    return Some(ok(
+                        r#"[{"data":{"generate":{"phase":"FAILED","conversationId":"","error":{"code":13}}}}]"#
+                            .to_string(),
+                    ));
+                }
                 let echo = format!(
                     "답: {} / 모델 {} / 생각 {}",
                     r["query"]["text"].as_str().unwrap_or(""),
                     r["requestedModeId"].as_str().unwrap_or("-"),
                     r["requestedThinkingLevel"].as_str().unwrap_or("-")
                 );
+                let (cid, rid, rcid) = next_turn_ids(r);
                 ok(match scenario {
-                    "action" => format!("[{},{}]", turn_frame("STREAMING", "중간"), turn_frame("REQUIRES_CLIENT_ACTION", "승인해 주세요")),
+                    "action" => format!(
+                        "[{},{}]",
+                        turn_frame_with_ids("STREAMING", "중간", &cid, &rid, &rcid),
+                        turn_frame_with_ids("REQUIRES_CLIENT_ACTION", "승인해 주세요", &cid, &rid, &rcid)
+                    ),
                     "turnError" => format!("[{}]", json!({"errors":[{"code":7,"message":"SECRET upstream text"}]})),
                     "expired" => format!("[{}]", json!({"errors":[{"code":1061}]})),
-                    _ => format!(")]}}'\n[{},{}]", turn_frame("STREAMING", "답:"), turn_frame("COMPLETED", &echo)),
+                    _ => format!(
+                        ")]}}'\n[{},{}]",
+                        turn_frame_with_ids("STREAMING", "답:", &cid, &rid, &rcid),
+                        turn_frame_with_ids("COMPLETED", &echo, &cid, &rid, &rcid)
+                    ),
                 })
             }
             "echo" => json!({"kind": "ok", "status": 201, "body": input.to_string()}),
@@ -1176,13 +1426,17 @@ mod tests {
         assert!(s.contains(&format!("decode(\"{}\")", script::INPUT_SLOT)), "slot sits inside a string literal");
         assert!(s.contains(&format!("const MARK = \"{}\";", script::RESULT_MARK)));
         assert!(s.contains("const ORIGIN = \"https://gemini.google.com\";"));
+        assert!(s.contains(&format!("const UPLOAD_URL = \"{UPLOAD_URL}\";")));
         assert!(s.contains(&format!("const SPACE = \"{SPACE_NAME}\";")));
         assert!(s.contains("const PAGES = [\"/agent\", \"/app\"];"));
         for required in [
             "cache: \"no-store\"",
             "mode: \"same-origin\"",
             "credentials: \"same-origin\"",
+            "mode: \"cors\"",
+            "credentials: \"include\"",
             "redirect: \"error\"",
+            "input.op === \"upload\"",
             "validSpace",
             "profileMismatch",
             "agentUnavailable",
@@ -1619,5 +1873,137 @@ mod tests {
         assert_eq!(echoed["profileId"], "Profile B");
         assert_eq!(echoed["pagePath"], "/app");
         assert_eq!(echoed["probePage"], true);
+    }
+
+    fn sample_upload_request() -> UploadRequest {
+        UploadRequest {
+            url: UPLOAD_URL.to_string(),
+            push_id: "feeds/secret-push-id".to_string(),
+            client_pctx: "secret-pctx".to_string(),
+            content_type: "multipart/related; boundary=tp_bound_1".to_string(),
+            body: "--tp_bound_1\r\nContent-Type: text/plain\r\n\r\nFile name: a.png\r\n--tp_bound_1--\r\n"
+                .to_string(),
+            timeout: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_upload_url_passes() {
+        let valid = sample_upload_request();
+        assert!(check_upload_request(&valid).is_ok());
+
+        // Debug must hide body, push_id and client_pctx.
+        let dbg = format!("{valid:?}");
+        assert!(dbg.contains(UPLOAD_URL), "{dbg}");
+        assert!(!dbg.contains("secret-push-id"), "{dbg}");
+        assert!(!dbg.contains("secret-pctx"), "{dbg}");
+        assert!(!dbg.contains("File name: a.png"), "{dbg}");
+
+        // Empty client_pctx is allowed.
+        let mut no_pctx = valid.clone();
+        no_pctx.client_pctx.clear();
+        assert!(check_upload_request(&no_pctx).is_ok());
+
+        // Non-matching URLs are always rejected.
+        for bad_url in [
+            "",
+            "/upload/",
+            "https://push.clients6.google.com/upload",
+            "https://push.clients6.google.com/upload/?x=1",
+            "https://push.clients6.google.com/upload/extra",
+            "https://evil.example/upload/",
+            " https://push.clients6.google.com/upload/ ",
+        ] {
+            let mut r = valid.clone();
+            r.url = bad_url.to_string();
+            assert!(check_upload_request(&r).is_err(), "{bad_url}");
+        }
+
+        // Bad push_id / client_pctx / content_type.
+        let long_push = "p".repeat(MAX_HEADER_VALUE + 1);
+        for bad_push in ["", "   ", "feeds/a\r\nb", long_push.as_str()] {
+            let mut r = valid.clone();
+            r.push_id = bad_push.to_string();
+            assert!(check_upload_request(&r).is_err());
+        }
+        let long_pctx = "c".repeat(MAX_HEADER_VALUE + 1);
+        for bad_pctx in ["pctx\nbad", long_pctx.as_str()] {
+            let mut r = valid.clone();
+            r.client_pctx = bad_pctx.to_string();
+            assert!(check_upload_request(&r).is_err());
+        }
+        let long_ct = format!("multipart/related; boundary={}", "b".repeat(MAX_HEADER_VALUE));
+        for bad_ct in [
+            "application/json",
+            "multipart/related",
+            "multipart/related; boundary=",
+            "multipart/related; boundary=   ",
+            "multipart/related; boundary=a\r\nx-evil: 1",
+            long_ct.as_str(),
+        ] {
+            let mut r = valid.clone();
+            r.content_type = bad_ct.to_string();
+            assert!(check_upload_request(&r).is_err(), "{bad_ct}");
+        }
+
+        // Rejected upload never spawns EGO.
+        let fake = Fake::new("echo");
+        let mut bad = valid;
+        bad.url = "https://evil.example/upload/".to_string();
+        let err = err_of(fake.transport.upload_image(&bad).await);
+        assert_eq!(err.kind(), "invalid_request");
+        assert!(fake.records().is_empty(), "rejected upload must never run ego-browser");
+    }
+
+    #[tokio::test]
+    async fn upload_image_sends_fixed_script_and_returns_blob() {
+        let fake = Fake::new("echo");
+        let req = sample_upload_request();
+        let resp = within("ego upload echo", fake.transport.upload_image(&req))
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 201);
+        let echoed: Value = serde_json::from_str(&resp.body).unwrap();
+        assert_eq!(echoed["op"], "upload");
+        assert_eq!(echoed["method"], "POST");
+        assert_eq!(echoed["path"], UPLOAD_URL);
+        assert_eq!(echoed["pagePath"], "/agent");
+        assert_eq!(echoed["probePage"], false);
+        assert_eq!(echoed["body"], req.body);
+        assert_eq!(echoed["timeoutMs"], millis(UPLOAD_TIMEOUT));
+        assert_eq!(
+            echoed["headers"],
+            json!({
+                "content-type": req.content_type,
+                "push-id": req.push_id,
+                "x-tenant-id": "bard-storage",
+                "x-client-pctx": req.client_pctx,
+                "x-goog-upload-protocol": "multipart",
+            })
+        );
+        let records = fake.records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["intact"], true);
+
+        // When client_pctx is empty, x-client-pctx is omitted.
+        let mut no_pctx = req.clone();
+        no_pctx.client_pctx.clear();
+        let resp2 = within("ego upload echo no pctx", fake.transport.upload_image(&no_pctx))
+            .await
+            .unwrap();
+        let echoed2: Value = serde_json::from_str(&resp2.body).unwrap();
+        assert!(echoed2["headers"].get("x-client-pctx").is_none());
+        assert_eq!(echoed2["headers"]["x-tenant-id"], "bard-storage");
+
+        // Standard web scenario returns a valid contrib_service blob id.
+        let web_fake = Fake::new("web");
+        let blob_resp = within("ego upload web", web_fake.transport.upload_image(&req))
+            .await
+            .unwrap();
+        assert_eq!(blob_resp.status, 200);
+        assert_eq!(
+            super::super::protocol::parse_upload_blob_id(&blob_resp.body).as_deref(),
+            Some("/contrib_service/ttl_1d/fake_blob_001")
+        );
     }
 }

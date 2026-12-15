@@ -628,8 +628,8 @@ Gemini 웹 MCP (Antigravity · teamagy 전용):
   gemini-mcp accounts [scan|list|enable <계정>|disable <계정>|priority <계정> <n>] [--json]
       EGO 브라우저 프로필 스캔·목록·활성/비활성·우선순위 관리 (에이전트/일반 채팅 자동 감지)
       (<계정>: 프로필 id 우선, 없으면 1부터 시작하는 목록 번호 · <n>: 1 이상의 우선순위)
-  gemini-mcp relay install|status|uninstall|default on|off|status|on <대화키>|off <대화키> [--json]
-      Antigravity 중계 플러그인(/gemini-web · /gemini-web-off) 설치·확인·해제·항상 중계(기본값)·대화별 켜기/끄기
+  gemini-mcp relay install|status|uninstall|default on|off|status|on <대화키>|off <대화키>|effort <대화키> <강도>|new <대화키> [--json]
+      Antigravity 중계 플러그인(/gemini-web · /gemini-web-new · /gemini-web-off · /gemini-web-effort) 설치·확인·해제·항상 중계·대화별 제어
       (relay on / default on 옵션: [--account <계정>] [--model <모델>] [--effort <강도>])
   gemini-mcp serve                                Antigravity가 띄우는 stdio MCP 서버 (직접 실행할 일 없음)
   사용 흐름: install(또는 GUI 「Antigravity」 화면에서 등록) → Antigravity에서 /mcp로 teamproxy-gemini

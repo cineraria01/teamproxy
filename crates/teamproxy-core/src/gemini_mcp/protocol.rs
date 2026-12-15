@@ -51,6 +51,8 @@ use super::error::GeminiError;
 pub const AGENT_PATH: &str = "/agent";
 /// Web page of plain Gemini web chat.
 pub const CHAT_PATH: &str = "/app";
+/// Fixed Gemini image upload endpoint (`h1eoVe` normalizes to this URL only).
+pub const UPLOAD_URL: &str = "https://push.clients6.google.com/upload/";
 /// Default RPC path prefix when the page does not name one. Source: 645ddce2 `DEFAULT_RPC_PREFIX`.
 pub const RPC_PREFIX: &str = "/_/BardChatUi";
 /// batchexecute RPC id that returns the account's model list (GetUserStatus).
@@ -109,6 +111,12 @@ pub struct PageContext {
     pub masked_email: String,
     /// SHA-256 hex digest of the normalized email from `oPEP7c`. Never printed in Debug.
     pub email_sha256: String,
+    /// Image upload endpoint (`h1eoVe`), always normalized to [`UPLOAD_URL`].
+    pub upload_url: String,
+    /// Upload push id (`qKIAYe`). Never printed in Debug.
+    pub push_id: String,
+    /// Upload client context header (`Ylro7b`). Never printed in Debug.
+    pub client_pctx: String,
 }
 
 impl std::fmt::Debug for PageContext {
@@ -119,6 +127,7 @@ impl std::fmt::Debug for PageContext {
             .field("locale", &self.locale)
             .field("agent_disabled", &self.agent_disabled)
             .field("masked_email", &self.masked_email)
+            .field("upload_url", &self.upload_url)
             .finish_non_exhaustive()
     }
 }
@@ -137,6 +146,15 @@ fn normalize_rpc_prefix(raw: &str) -> String {
     match cleaned.find(RPC_PREFIX) {
         Some(idx) if cleaned.starts_with('/') => format!("{}{RPC_PREFIX}", &cleaned[..idx]),
         _ => RPC_PREFIX.to_string(),
+    }
+}
+
+fn normalize_upload_url(raw: &str) -> String {
+    let cleaned = raw.trim();
+    if cleaned == UPLOAD_URL {
+        cleaned.to_string()
+    } else {
+        UPLOAD_URL.to_string()
     }
 }
 
@@ -214,6 +232,9 @@ pub fn parse_page_context(html: &str) -> Result<PageContext, PageError> {
         agent_disabled: agent_flag_off(&wiz),
         masked_email: mask_email(&raw_email),
         email_sha256: hash_email(&raw_email),
+        upload_url: normalize_upload_url(&field("h1eoVe")),
+        push_id: field("qKIAYe"),
+        client_pctx: field("Ylro7b"),
     })
 }
 
@@ -504,6 +525,70 @@ fn pb_bytes(field: u64, data: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(data);
 }
 
+/// Identifiers needed to continue an existing Gemini web conversation thread.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadContinuation {
+    pub conversation_id: String,
+    pub parent_request_id: String,
+    pub parent_response_id: String,
+}
+
+impl ThreadContinuation {
+    /// True when all three identifiers are trimmed, non-empty, at most 200 bytes, and contain no
+    /// control characters or whitespace.
+    pub fn is_valid(&self) -> bool {
+        let ok = |s: &str| {
+            let t = s.trim();
+            !t.is_empty()
+                && t.len() == s.len()
+                && t.len() <= 200
+                && !t.chars().any(|c| c.is_control() || c.is_whitespace())
+        };
+        ok(&self.conversation_id)
+            && ok(&self.parent_request_id)
+            && ok(&self.parent_response_id)
+    }
+}
+
+/// An image uploaded to Gemini's blob store and ready to attach to a turn request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UploadedAttachment {
+    pub file_name: String,
+    pub mime_type: String,
+    pub blob_id: String,
+}
+
+/// Build the `multipart/related` body expected by [`UPLOAD_URL`].
+pub fn build_multipart_upload(file_name: &str, mime_type: &str, bytes: &[u8], boundary: &str) -> String {
+    let cleaned: String = file_name
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '\r' | '\n'))
+        .collect();
+    let trimmed = cleaned.trim();
+    let safe_name = if trimmed.is_empty() { "image" } else { trimmed };
+    let encoded = STANDARD.encode(bytes);
+    format!(
+        "--{boundary}\r\nContent-Type: text/plain\r\n\r\nFile name: {safe_name}\r\n--{boundary}\r\nContent-Type: {mime_type}\r\nContent-Transfer-Encoding: base64\r\n\r\n{encoded}\r\n--{boundary}--\r\n"
+    )
+}
+
+/// Validate and extract the uploaded blob id returned by [`UPLOAD_URL`].
+pub fn parse_upload_blob_id(body: &str) -> Option<String> {
+    let trimmed = body.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 512
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    let has_valid_prefix = trimmed
+        .strip_prefix("/contrib_service/")
+        .or_else(|| trimmed.strip_prefix("/contrib_service_pd/"))
+        .is_some_and(|rest| !rest.is_empty());
+    has_valid_prefix.then(|| trimmed.to_string())
+}
+
 /// Everything one turn needs besides the prompt. `model: None` lets the web pick its
 /// default model (no `requestedModeId` is sent).
 #[derive(Debug, Clone)]
@@ -513,6 +598,8 @@ pub struct TurnSpec<'a> {
     pub effort: Effort,
     pub locale: &'a str,
     pub timezone: &'a str,
+    pub continuation: Option<&'a ThreadContinuation>,
+    pub attachments: &'a [UploadedAttachment],
 }
 
 /// `x-goog-ext-525001261-bin` turn header (protobuf, standard base64). Field layout from
@@ -547,14 +634,40 @@ pub fn turn_ext_header(page: &PageContext, spec: &TurnSpec<'_>, turn_uuid: &str)
 /// GraphQL subscription body for one text turn (agent or plain chat).
 pub fn turn_body(query_signature: &str, prompt: &str, spec: &TurnSpec<'_>, turn_id: &str) -> Value {
     let is_agent = spec.mode == AccountMode::Agent;
+    let mut query = json!({ "text": prompt, "isZeroStatePrompt": false });
+    if !spec.attachments.is_empty() {
+        let list: Vec<Value> = spec
+            .attachments
+            .iter()
+            .map(|att| {
+                json!({
+                    "name": att.file_name,
+                    "blob": {
+                        "fileType": "FILE_TYPE_IMAGE",
+                        "mimeType": att.mime_type,
+                        "blobId": att.blob_id,
+                    }
+                })
+            })
+            .collect();
+        query["attachments"] = Value::Array(list);
+    }
+    let identifiers = match spec.continuation {
+        Some(c) => json!({
+            "conversationId": c.conversation_id,
+            "parentRequestId": c.parent_request_id,
+            "parentResponseId": c.parent_response_id,
+        }),
+        None => json!({}),
+    };
     let mut request = json!({
-        "query": { "text": prompt, "isZeroStatePrompt": false },
+        "query": query,
         "enableTokenStreaming": true,
         "disableQuiz": false,
         "clientCapabilities": ["AST", "MULTI_MODE_PICKER"],
         "isAgentChat": is_agent,
         "clientTurnId": turn_id,
-        "identifiers": {},
+        "identifiers": identifiers,
     });
     if is_agent {
         request["userSelectedFeatureMode"] = json!(AGENT_FEATURE_MODE);
@@ -594,6 +707,9 @@ mod tests {
             agent_disabled: false,
             masked_email: String::new(),
             email_sha256: String::new(),
+            upload_url: UPLOAD_URL.into(),
+            push_id: String::new(),
+            client_pctx: String::new(),
         }
     }
 
@@ -639,6 +755,21 @@ mod tests {
         assert!(!dbg.contains("alpha.user"), "{dbg}");
         assert!(!dbg.contains(&pe.email_sha256), "{dbg}");
         assert!(!dbg.contains("AT:secret"), "{dbg}");
+
+        // Upload fields (`qKIAYe`, `Ylro7b`, `h1eoVe`): `h1eoVe` normalizes to `UPLOAD_URL`, and
+        // `push_id` / `client_pctx` are never printed in Debug.
+        let html_upload = r#"<html lang="ko"><script>window.WIZ_global_data = {"cfb2h":"b","SNlM0e":"AT:s","h1eoVe":"https://push.clients6.google.com/upload/","qKIAYe":"feeds/secret-push-id","Ylro7b":"secret-pctx-val"};</script>"#;
+        let pu = parse_page_context(html_upload).unwrap();
+        assert_eq!(pu.upload_url, UPLOAD_URL);
+        assert_eq!(pu.push_id, "feeds/secret-push-id");
+        assert_eq!(pu.client_pctx, "secret-pctx-val");
+        let udbg = format!("{pu:?}");
+        assert!(udbg.contains(UPLOAD_URL), "{udbg}");
+        assert!(!udbg.contains("secret-push-id"), "{udbg}");
+        assert!(!udbg.contains("secret-pctx-val"), "{udbg}");
+
+        let html_evil_upload = r#"window.WIZ_global_data = {"cfb2h":"b","SNlM0e":"AT:s","h1eoVe":"https://evil.example/upload/"};"#;
+        assert_eq!(parse_page_context(html_evil_upload).unwrap().upload_url, UPLOAD_URL);
     }
 
     #[test]
@@ -707,6 +838,8 @@ mod tests {
             effort: Effort::DeepThink,
             locale: "ko",
             timezone: "UTC",
+            continuation: None,
+            attachments: &[],
         };
         let raw = STANDARD.decode(turn_ext_header(&page(), &spec, "u-1")).unwrap();
         assert_eq!(&raw[..2], &[0x08, 0x01]);
@@ -717,6 +850,8 @@ mod tests {
         let body = turn_body(QUERY_SIGNATURE, "hi", &spec, "t-1");
         let req = &body["variables"]["input"]["request"];
         assert_eq!(req["query"]["text"], "hi");
+        assert!(req["query"].get("attachments").is_none());
+        assert_eq!(req["identifiers"], json!({}));
         assert_eq!(req["requestedModeId"], "m-fast");
         assert_eq!(req["isAgentChat"], true);
         assert_eq!(req["userSelectedFeatureMode"], AGENT_FEATURE_MODE);
@@ -744,6 +879,8 @@ mod tests {
             effort: Effort::Extended,
             locale: "ko",
             timezone: "UTC",
+            continuation: None,
+            attachments: &[],
         };
         let chat_body = turn_body(QUERY_SIGNATURE, "hello chat", &chat, "t-2");
         let chat_req = &chat_body["variables"]["input"]["request"];
@@ -751,5 +888,99 @@ mod tests {
         assert!(chat_req.get("userSelectedFeatureMode").is_none());
         assert_eq!(chat_req["requestedModeId"], "m-fast");
         assert_eq!(chat_req["requestedThinkingLevel"], "THINKING_LEVEL_EXTENDED");
+    }
+
+    #[test]
+    fn multipart_upload_and_blob_id_validation() {
+        let body = build_multipart_upload("shot\r\nX-Evil: 1.png", "image/png", b"PNGDATA", "b123");
+        let expected = format!(
+            "--b123\r\nContent-Type: text/plain\r\n\r\nFile name: shotX-Evil: 1.png\r\n--b123\r\nContent-Type: image/png\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n--b123--\r\n",
+            STANDARD.encode(b"PNGDATA")
+        );
+        assert_eq!(body, expected);
+        assert!(!body.contains("shot\r\nX-Evil"));
+
+        assert_eq!(
+            parse_upload_blob_id("  /contrib_service/ttl_1d/abc123 \n").as_deref(),
+            Some("/contrib_service/ttl_1d/abc123")
+        );
+        assert_eq!(
+            parse_upload_blob_id("/contrib_service_pd/xyz").as_deref(),
+            Some("/contrib_service_pd/xyz")
+        );
+        let too_long = format!("/contrib_service/{}", "a".repeat(500));
+        for bad in [
+            "",
+            "   ",
+            "not-a-blob",
+            "/contrib_service/",
+            "/contrib_service_pd/",
+            "/contrib_service/has space",
+            "/contrib_service/has\nnewline",
+            too_long.as_str(),
+        ] {
+            assert_eq!(parse_upload_blob_id(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn turn_body_carries_thread_continuation_and_image_attachments() {
+        let cont = ThreadContinuation {
+            conversation_id: "c_abc".into(),
+            parent_request_id: "r_123".into(),
+            parent_response_id: "rc_456".into(),
+        };
+        assert!(cont.is_valid());
+        assert!(!ThreadContinuation {
+            conversation_id: " ".into(),
+            ..cont.clone()
+        }
+        .is_valid());
+        assert!(!ThreadContinuation {
+            parent_request_id: "r 1".into(),
+            ..cont.clone()
+        }
+        .is_valid());
+        assert!(!ThreadContinuation {
+            parent_response_id: "a".repeat(201),
+            ..cont.clone()
+        }
+        .is_valid());
+
+        let attachments = [UploadedAttachment {
+            file_name: "shot.png".into(),
+            mime_type: "image/png".into(),
+            blob_id: "/contrib_service/ttl_1d/blob1".into(),
+        }];
+        let spec = TurnSpec {
+            mode: AccountMode::Agent,
+            model: None,
+            effort: Effort::Auto,
+            locale: "ko",
+            timezone: "UTC",
+            continuation: Some(&cont),
+            attachments: &attachments,
+        };
+        let body = turn_body(QUERY_SIGNATURE, "이 이미지 분석해 줘", &spec, "t-9");
+        let req = &body["variables"]["input"]["request"];
+        assert_eq!(
+            req["identifiers"],
+            json!({
+                "conversationId": "c_abc",
+                "parentRequestId": "r_123",
+                "parentResponseId": "rc_456",
+            })
+        );
+        assert_eq!(
+            req["query"]["attachments"],
+            json!([{
+                "name": "shot.png",
+                "blob": {
+                    "fileType": "FILE_TYPE_IMAGE",
+                    "mimeType": "image/png",
+                    "blobId": "/contrib_service/ttl_1d/blob1",
+                }
+            }])
+        );
     }
 }

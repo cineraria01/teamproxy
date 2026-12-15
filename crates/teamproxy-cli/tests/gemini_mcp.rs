@@ -14,15 +14,19 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Semaphore;
 
 use teamproxy_cli::gemini_mcp::{
-    handle_line, serve, BoxFuture, Gate, GeminiService, Limits, ModelsReply, SendCheck, WebBackend,
-    WebFailure, WebReply, GATE_CLOSED, PROTOCOL_VERSIONS, TOOL_NAMES,
+    handle_line, parse_tool_request, serve, tool_definitions, AskRequest, BoxFuture, Gate,
+    GeminiService, Limits, ModelsReply, SendCheck, ToolRequest, WebBackend, WebFailure, WebReply,
+    GATE_CLOSED, PROTOCOL_VERSIONS, TOOL_NAMES,
 };
 use teamproxy_core::gemini_mcp::accounts::{
     self, hash_email, mask_email, AccountHealth, AccountMode, AccountModelSummary,
     AccountPublicView, AccountRef, AccountsRegistry, GeminiWebAccount,
 };
 use teamproxy_core::gemini_mcp::registration::{self, SERVE_ARGS, SERVER_NAME};
-use teamproxy_core::gemini_mcp::relay::{self, RELAY_AGENT_NAME};
+use teamproxy_core::gemini_mcp::relay::{
+    self, RelaySessionState, RelayThreadState, BASE_SKILL_NEW, RELAY_AGENT_NAME,
+};
+use teamproxy_core::gemini_mcp::{ThreadKind, MAX_IMAGES};
 use teamproxy_testkit::{wait_child, wait_until, within};
 
 // ── Fake web ─────────────────────────────────────────────────────────────
@@ -37,6 +41,7 @@ struct Calls {
     dropped: AtomicUsize,
     model_accounts: Mutex<Vec<Option<String>>>,
     ask_accounts: Mutex<Vec<Option<String>>>,
+    ask_requests: Mutex<Vec<AskRequest>>,
 }
 
 /// The fake's one "send": the registration check right before it, exactly where the live web
@@ -159,26 +164,34 @@ impl WebBackend for FakeWeb {
     fn ask(
         &self,
         check: SendCheck,
-        account: Option<String>,
-        model: Option<String>,
-        prompt: String,
-        effort: Option<String>,
+        req: AskRequest,
     ) -> BoxFuture<'_, Result<WebReply, WebFailure>> {
         self.calls.asks.fetch_add(1, Ordering::SeqCst);
-        self.calls.ask_accounts.lock().unwrap().push(account.clone());
+        self.calls
+            .ask_accounts
+            .lock()
+            .unwrap()
+            .push(req.account.clone());
+        self.calls
+            .ask_requests
+            .lock()
+            .unwrap()
+            .push(req.clone());
         let calls = self.calls.clone();
         let release = self.release.clone();
         Box::pin(async move {
             let mut probe = DropProbe { calls: calls.clone(), armed: true };
-            if prompt == "hold" {
+            if req.prompt == "hold" {
                 release.acquire().await.unwrap().forget();
             }
-            let (mode, acc_ref) = fake_account_for(account.as_deref());
-            let out = send(&calls, &check).and_then(|()| match prompt.as_str() {
+            let (mode, acc_ref) = fake_account_for(req.account.as_deref());
+            let out = send(&calls, &check).and_then(|()| match req.prompt.as_str() {
                 "hold" => Ok(WebReply {
                     mode,
                     account: acc_ref,
                     answered_by: None,
+                    thread: ThreadKind::New,
+                    thread_reason: None,
                     text: "released".to_string(),
                 }),
                 "approve" => Err(
@@ -190,12 +203,43 @@ impl WebBackend for FakeWeb {
                         .with_context(Some(mode), acc_ref),
                 ),
                 "fail_unknown" => Err(WebFailure::new("no_usable_account", "쓸 수 있는 계정이 없습니다")),
+                "continue_thread" => Ok(WebReply {
+                    mode,
+                    account: acc_ref,
+                    answered_by: Some("Web Pro".to_string()),
+                    thread: ThreadKind::Continued,
+                    thread_reason: None,
+                    text: format!(
+                        "continued:{}",
+                        req.conversation_key.as_deref().unwrap_or("none")
+                    ),
+                }),
+                "reset_thread" => Ok(WebReply {
+                    mode,
+                    account: acc_ref,
+                    answered_by: Some("Web Pro".to_string()),
+                    thread: ThreadKind::New,
+                    thread_reason: Some(
+                        "이전 계정을 사용할 수 없어 다른 계정에서 새 Gemini 대화를 시작했습니다"
+                            .to_string(),
+                    ),
+                    text: format!(
+                        "reset:{}",
+                        req.conversation_key.as_deref().unwrap_or("none")
+                    ),
+                }),
                 _ => Ok(WebReply {
                     mode,
                     account: acc_ref,
                     // The web may answer with another model than the one asked for.
-                    answered_by: model.as_ref().map(|_| "Web Flash".to_string()),
-                    text: format!("echo:{prompt}:{}", effort.unwrap_or_else(|| "none".to_string())),
+                    answered_by: req.model.as_ref().map(|_| "Web Flash".to_string()),
+                    thread: ThreadKind::New,
+                    thread_reason: None,
+                    text: format!(
+                        "echo:{}:{}",
+                        req.prompt,
+                        req.effort.unwrap_or_else(|| "none".to_string())
+                    ),
                 }),
             });
             probe.armed = false;
@@ -2126,4 +2170,528 @@ fn cli_relay_status_surfaces_staged_model_commands() {
         ),
         "{txt}"
     );
+}
+
+// ── Thread continuation & image attachments ──────────────────────────────
+
+#[tokio::test]
+async fn task_start_schema_and_validation_for_conversation_key_and_images() {
+    // 1. `tool_definitions()` exposes `conversation_key` and `images` on `gemini_task_start`.
+    let defs = tool_definitions();
+    let start_tool = defs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "gemini_task_start")
+        .expect("gemini_task_start definition");
+    let props = &start_tool["inputSchema"]["properties"];
+    assert_eq!(props["conversation_key"]["type"], "string");
+    assert_eq!(props["conversation_key"]["minLength"], 1);
+    assert_eq!(props["conversation_key"]["maxLength"], 200);
+    assert_eq!(props["images"]["type"], "array");
+    assert_eq!(props["images"]["maxItems"], MAX_IMAGES);
+    assert_eq!(props["images"]["items"]["type"], "string");
+    assert_eq!(props["images"]["items"]["minLength"], 1);
+    assert_eq!(props["images"]["items"]["maxLength"], 4096);
+    assert_eq!(start_tool["inputSchema"]["additionalProperties"], false);
+
+    // 2. Valid `parse_tool_request` cases (omitted, null, empty images, 10 images + trimmed key).
+    let parsed_default = parse_tool_request(
+        "gemini_task_start",
+        json!({"prompt": "hi"}).as_object().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        parsed_default,
+        ToolRequest::Start {
+            prompt: "hi".to_string(),
+            account: None,
+            model: None,
+            effort: None,
+            conversation_key: None,
+            images: Vec::new(),
+            wait_seconds: 0,
+        }
+    );
+
+    let parsed_nulls = parse_tool_request(
+        "gemini_task_start",
+        json!({"prompt": "hi", "conversation_key": null, "images": null})
+            .as_object()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(parsed_nulls, parsed_default);
+
+    let ten_images: Vec<String> = (0..MAX_IMAGES)
+        .map(|i| format!("/tmp/sample-{i}.png"))
+        .collect();
+    let parsed_full = parse_tool_request(
+        "gemini_task_start",
+        json!({
+            "prompt": "분석해 줘",
+            "conversation_key": "  conv-alpha  ",
+            "images": ten_images,
+        })
+        .as_object()
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        parsed_full,
+        ToolRequest::Start {
+            prompt: "분석해 줘".to_string(),
+            account: None,
+            model: None,
+            effort: None,
+            conversation_key: Some("conv-alpha".to_string()),
+            images: ten_images,
+            wait_seconds: 0,
+        }
+    );
+
+    // 3. Reject malformed `conversation_key` and `images` before reaching the backend.
+    let s = setup();
+    let svc = &s.service;
+    let too_long_key = "k".repeat(201);
+    for bad_key in [
+        json!(""),
+        json!("   "),
+        json!(123),
+        json!("conv\u{0007}1"),
+        json!("conv\n1"),
+        json!("conv-end\n"),
+        json!(too_long_key),
+    ] {
+        let args = json!({"prompt": "hi", "conversation_key": bad_key.clone()});
+        let parse_err = parse_tool_request("gemini_task_start", args.as_object().unwrap())
+            .expect_err("bad conversation_key must fail");
+        assert!(
+            parse_err.contains("conversation_key"),
+            "{bad_key}: {parse_err}"
+        );
+        let rpc_err = error_text(&call(svc, "gemini_task_start", args).await);
+        assert!(rpc_err.contains("conversation_key"), "{bad_key}: {rpc_err}");
+    }
+
+    let eleven_images: Vec<String> = (0..=MAX_IMAGES)
+        .map(|i| format!("/tmp/too-many-{i}.png"))
+        .collect();
+    let too_long_path = format!("/{}", "a".repeat(4096));
+    for (bad_images, needle) in [
+        (json!("/tmp/a.png"), "배열"),
+        (json!(42), "배열"),
+        (json!({"path": "/tmp/a.png"}), "배열"),
+        (json!(eleven_images), "최대 10개"),
+        (json!([123]), "문자열"),
+        (json!([null]), "문자열"),
+        (json!([""]), "비어 있지 않은 문자열"),
+        (json!(["   "]), "비어 있지 않은 문자열"),
+        (json!(["/tmp/a\u{0007}.png"]), "형식"),
+        (json!(["/tmp/a\nb.png"]), "형식"),
+        (json!(["/tmp/a.png\n"]), "형식"),
+        (json!([too_long_path]), "형식"),
+    ] {
+        let args = json!({"prompt": "hi", "images": bad_images.clone()});
+        let parse_err = parse_tool_request("gemini_task_start", args.as_object().unwrap())
+            .expect_err("bad images must fail");
+        assert!(
+            parse_err.contains(needle),
+            "{bad_images}: expected {needle:?} in {parse_err}"
+        );
+        let rpc_err = error_text(&call(svc, "gemini_task_start", args).await);
+        assert!(
+            rpc_err.contains(needle),
+            "{bad_images}: expected {needle:?} in {rpc_err}"
+        );
+    }
+    assert_eq!(
+        s.calls.asks.load(Ordering::SeqCst),
+        0,
+        "invalid inputs must never reach the backend"
+    );
+}
+
+#[tokio::test]
+async fn task_results_surface_thread_kind_and_optional_thread_reason() {
+    let s = setup();
+    let svc = &s.service;
+
+    // 1. Continued thread without reset reason: `thread == "continued"`, `thread_reason` omitted.
+    let continued = call(
+        svc,
+        "gemini_task_start",
+        json!({
+            "prompt": "continue_thread",
+            "account": "Profile A",
+            "conversation_key": "conv-77",
+            "images": ["/tmp/shot-1.png", "/tmp/shot-2.webp"],
+            "wait_seconds": 25
+        }),
+    )
+    .await;
+    let continued_s = structured(&continued);
+    assert_eq!(continued_s["status"], "completed");
+    assert_eq!(continued_s["thread"], "continued");
+    assert!(
+        continued_s.get("thread_reason").is_none(),
+        "thread_reason must be omitted when None: {continued_s}"
+    );
+    assert_eq!(continued_s["text"], "continued:conv-77");
+
+    let polled_continued = call(
+        svc,
+        "gemini_task_status",
+        json!({"task_id": continued_s["task_id"]}),
+    )
+    .await;
+    let polled_continued_s = structured(&polled_continued);
+    assert_eq!(polled_continued_s["thread"], "continued");
+    assert!(polled_continued_s.get("thread_reason").is_none());
+
+    // 2. Reset/failover thread with reason: `thread == "new"` and `thread_reason` populated.
+    let reset = call(
+        svc,
+        "gemini_task_start",
+        json!({
+            "prompt": "reset_thread",
+            "account": "2",
+            "conversation_key": "conv-77",
+            "wait_seconds": 25
+        }),
+    )
+    .await;
+    let reset_s = structured(&reset);
+    assert_eq!(reset_s["status"], "completed");
+    assert_eq!(reset_s["thread"], "new");
+    let reason = reset_s["thread_reason"]
+        .as_str()
+        .expect("thread_reason must be present on reset");
+    assert!(reason.contains("새 Gemini 대화"), "{reason}");
+
+    let polled_reset = call(
+        svc,
+        "gemini_task_status",
+        json!({"task_id": reset_s["task_id"]}),
+    )
+    .await;
+    let polled_reset_s = structured(&polled_reset);
+    assert_eq!(polled_reset_s["thread"], "new");
+    assert_eq!(polled_reset_s["thread_reason"], reason);
+
+    // 3. Plain new turn without `conversation_key`: `thread == "new"`, `thread_reason` omitted.
+    let fresh = call(
+        svc,
+        "gemini_task_start",
+        json!({"prompt": "plain", "wait_seconds": 25}),
+    )
+    .await;
+    let fresh_s = structured(&fresh);
+    assert_eq!(fresh_s["status"], "completed");
+    assert_eq!(fresh_s["thread"], "new");
+    assert!(fresh_s.get("thread_reason").is_none());
+
+    // 4. Failed turn omits both `thread` and `thread_reason`.
+    let failed = call(
+        svc,
+        "gemini_task_start",
+        json!({"prompt": "fail", "wait_seconds": 25}),
+    )
+    .await;
+    let failed_s = structured(&failed);
+    assert_eq!(failed_s["status"], "failed");
+    assert!(failed_s.get("thread").is_none());
+    assert!(failed_s.get("thread_reason").is_none());
+
+    // Verify backend received exact `conversation_key` and `images`.
+    let recorded = s.calls.ask_requests.lock().unwrap();
+    assert_eq!(recorded.len(), 4);
+    assert_eq!(recorded[0].conversation_key.as_deref(), Some("conv-77"));
+    assert_eq!(
+        recorded[0].images,
+        vec!["/tmp/shot-1.png".to_string(), "/tmp/shot-2.webp".to_string()]
+    );
+    assert_eq!(recorded[1].conversation_key.as_deref(), Some("conv-77"));
+    assert!(recorded[1].images.is_empty());
+    assert_eq!(recorded[2].conversation_key, None);
+}
+
+fn sample_thread() -> RelayThreadState {
+    RelayThreadState {
+        account_profile_id: Some("Profile A".to_string()),
+        account_email_sha256: Some("a".repeat(64)),
+        conversation_id: "c_thread123".to_string(),
+        parent_request_id: "r_req456".to_string(),
+        parent_response_id: "rc_resp789".to_string(),
+        updated_at_ms: 1_700_000_000_000,
+    }
+}
+
+#[test]
+fn cli_relay_new_clears_only_thread_and_stays_noop_without_file() {
+    let home = tempfile::tempdir().unwrap();
+    let xdg = home.path().join("xdg-config");
+    let state_dir = relay::relay_state_dir(&xdg);
+    let config = home.path().join("mcp_config.json");
+
+    // 1. Conversation with no state file: `cleared: false` and no file is created.
+    let missing_path = relay::session_state_path(&state_dir, "conv-missing");
+    let (code, none_json) = run_json(
+        home.path(),
+        &config,
+        &["agy", "gemini-mcp", "relay", "new", "conv-missing", "--json"],
+    );
+    assert_eq!(code, 0, "{none_json}");
+    assert_eq!(none_json["ok"], true);
+    assert_eq!(none_json["conversation_key"], "conv-missing");
+    assert_eq!(none_json["cleared"], false);
+    assert!(none_json["state"].get("thread").is_none());
+    assert!(
+        !missing_path.exists(),
+        "relay new must not create a state file for a missing conversation"
+    );
+
+    let (code, none_txt, _) = run_text(
+        home.path(),
+        &config,
+        &["agy", "gemini-mcp", "relay", "new", "conv-missing"],
+    );
+    assert_eq!(code, 0, "{none_txt}");
+    assert!(
+        none_txt.contains("대화(conv-missing)에 이어 쓸 Gemini 웹 대화가 없습니다"),
+        "{none_txt}"
+    );
+    assert!(!missing_path.exists());
+
+    // 2. Existing state file with a thread: removes only `thread` while preserving all other fields.
+    let seeded = RelaySessionState {
+        enabled: true,
+        account: Some("Profile A".to_string()),
+        model: Some("m-pro".to_string()),
+        effort: Some("high".to_string()),
+        thread: Some(sample_thread()),
+        updated_at_ms: 1_700_000_000_000,
+    };
+    relay::write_session_state(&state_dir, "conv-thread", &seeded).unwrap();
+
+    let (code, cleared_json) = run_json(
+        home.path(),
+        &config,
+        &["agy", "gemini-mcp", "relay", "new", "conv-thread", "--json"],
+    );
+    assert_eq!(code, 0, "{cleared_json}");
+    assert_eq!(cleared_json["ok"], true);
+    assert_eq!(cleared_json["conversation_key"], "conv-thread");
+    assert_eq!(cleared_json["cleared"], true);
+    assert_eq!(cleared_json["state"]["enabled"], true);
+    assert_eq!(cleared_json["state"]["account"], "Profile A");
+    assert_eq!(cleared_json["state"]["model"], "m-pro");
+    assert_eq!(cleared_json["state"]["effort"], "high");
+    assert!(cleared_json["state"].get("thread").is_none());
+
+    let on_disk = relay::read_session_state(&state_dir, "conv-thread")
+        .unwrap()
+        .expect("state file kept");
+    assert!(on_disk.enabled);
+    assert_eq!(on_disk.account.as_deref(), Some("Profile A"));
+    assert_eq!(on_disk.model.as_deref(), Some("m-pro"));
+    assert_eq!(on_disk.effort.as_deref(), Some("high"));
+    assert_eq!(on_disk.thread, None);
+
+    // 3. Running `relay new` again reports `cleared: false` and keeps settings intact.
+    let (code, second_json) = run_json(
+        home.path(),
+        &config,
+        &["agy", "gemini-mcp", "relay", "new", "conv-thread", "--json"],
+    );
+    assert_eq!(code, 0, "{second_json}");
+    assert_eq!(second_json["cleared"], false);
+    assert_eq!(second_json["state"]["enabled"], true);
+    assert_eq!(second_json["state"]["account"], "Profile A");
+    assert_eq!(second_json["state"]["model"], "m-pro");
+    assert_eq!(second_json["state"]["effort"], "high");
+
+    // 4. Text mode when clearing an existing thread prints reset confirmation + preserved options.
+    relay::write_session_state(&state_dir, "conv-thread", &seeded).unwrap();
+    let (code, cleared_txt, _) = run_text(
+        home.path(),
+        &config,
+        &["agy", "gemini-mcp", "relay", "new", "conv-thread"],
+    );
+    assert_eq!(code, 0, "{cleared_txt}");
+    assert!(
+        cleared_txt.contains("대화(conv-thread)의 Gemini 웹 대화 연결을 초기화했습니다")
+            && cleared_txt.contains("계정: Profile A")
+            && cleared_txt.contains("모델: m-pro")
+            && cleared_txt.contains("추론 강도: high"),
+        "{cleared_txt}"
+    );
+
+    // 5. Usage errors for missing, blank, or extra arguments.
+    for args in [
+        &["agy", "gemini-mcp", "relay", "new", "--json"][..],
+        &["agy", "gemini-mcp", "relay", "new", "", "--json"][..],
+        &["agy", "gemini-mcp", "relay", "new", "   ", "--json"][..],
+        &["agy", "gemini-mcp", "relay", "new", "conv-thread", "extra", "--json"][..],
+    ] {
+        let (code, err) = run_json(home.path(), &config, args);
+        assert_eq!(code, 1, "{args:?}: {err}");
+        assert_eq!(err["ok"], false, "{args:?}: {err}");
+        assert_eq!(err["error"], "usage", "{args:?}: {err}");
+    }
+}
+
+#[test]
+fn cli_relay_on_effort_off_preserve_existing_thread() {
+    let home = tempfile::tempdir().unwrap();
+    let xdg = home.path().join("xdg-config");
+    let state_dir = relay::relay_state_dir(&xdg);
+    let config = home.path().join("mcp_config.json");
+
+    let expected_thread = sample_thread();
+    let seeded = RelaySessionState {
+        enabled: true,
+        account: Some("Profile A".to_string()),
+        model: Some("m-fast".to_string()),
+        effort: Some("low".to_string()),
+        thread: Some(expected_thread.clone()),
+        updated_at_ms: 1_700_000_000_000,
+    };
+    relay::write_session_state(&state_dir, "conv-keep", &seeded).unwrap();
+
+    // `relay on` switching model & effort keeps the existing thread tuple.
+    let (code, on) = run_json(
+        home.path(),
+        &config,
+        &[
+            "agy",
+            "gemini-mcp",
+            "relay",
+            "on",
+            "conv-keep",
+            "--account",
+            "Profile A",
+            "--model",
+            "m-pro",
+            "--effort",
+            "medium",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "{on}");
+    assert_eq!(on["state"]["enabled"], true);
+    assert_eq!(on["state"]["model"], "m-pro");
+    assert_eq!(on["state"]["effort"], "medium");
+    assert_eq!(on["state"]["thread"]["conversationId"], "c_thread123");
+    assert_eq!(on["state"]["thread"]["parentRequestId"], "r_req456");
+    assert_eq!(on["state"]["thread"]["parentResponseId"], "rc_resp789");
+
+    // `relay effort` keeps the existing thread tuple.
+    let (code, eff) = run_json(
+        home.path(),
+        &config,
+        &["agy", "gemini-mcp", "relay", "effort", "conv-keep", "deep", "--json"],
+    );
+    assert_eq!(code, 0, "{eff}");
+    assert_eq!(eff["state"]["effort"], "deep");
+    assert_eq!(eff["state"]["thread"]["conversationId"], "c_thread123");
+
+    // `relay off` disables relay while preserving account, model, effort, and thread tuple.
+    let (code, off) = run_json(
+        home.path(),
+        &config,
+        &["agy", "gemini-mcp", "relay", "off", "conv-keep", "--json"],
+    );
+    assert_eq!(code, 0, "{off}");
+    assert_eq!(off["state"]["enabled"], false);
+    assert_eq!(off["state"]["account"], "Profile A");
+    assert_eq!(off["state"]["model"], "m-pro");
+    assert_eq!(off["state"]["effort"], "deep");
+    assert_eq!(off["state"]["thread"]["conversationId"], "c_thread123");
+
+    let on_disk = relay::read_session_state(&state_dir, "conv-keep")
+        .unwrap()
+        .expect("state file kept");
+    assert_eq!(on_disk.thread, Some(expected_thread));
+}
+
+#[test]
+fn cli_relay_hook_handles_new_command_and_mentions_thread_and_images() {
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join("mcp_config.json");
+    let run_hook = |stdin_payload: &str| run_relay_hook(home.path(), &config, stdin_payload);
+
+    // 1. `/gemini-web-new` when relay is OFF still injects relay context with `enabled=false`.
+    let off_new = run_hook(
+        r#"{"conversationId":"conv-hook","invocationNum":0,"lastUserInput":"/gemini-web-new"}"#,
+    );
+    let off_msg = off_new["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .expect("/gemini-web-new context while off");
+    assert!(
+        off_msg.contains("[TeamProxy Gemini 중계 문맥 | conversation_key=conv-hook | enabled=false"),
+        "{off_msg}"
+    );
+    assert!(
+        !off_msg.contains("이 대화는 Gemini 웹 중계 모드가 켜져 있습니다"),
+        "{off_msg}"
+    );
+
+    // 2. Turn relay ON for `conv-hook`.
+    let (code, on) = run_json(
+        home.path(),
+        &config,
+        &[
+            "agy",
+            "gemini-mcp",
+            "relay",
+            "on",
+            "conv-hook",
+            "--account",
+            "Profile A",
+            "--model",
+            "m-pro",
+            "--effort",
+            "high",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "{on}");
+
+    // 3. `/gemini-web-new` and `/gemini-web-new 새 질문` inject slash context without forced relay.
+    for input in ["/gemini-web-new", "/gemini-web-new 새 질문"] {
+        let payload = json!({
+            "conversationId": "conv-hook",
+            "invocationNum": 0,
+            "lastUserInput": input,
+        })
+        .to_string();
+        let out = run_hook(&payload);
+        let msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{input}: expected slash context: {out}"));
+        assert!(
+            msg.contains(
+                "[TeamProxy Gemini 중계 문맥 | conversation_key=conv-hook | enabled=true | account=Profile A | model=m-pro | effort=high]"
+            ),
+            "{input}: {msg}"
+        );
+        assert!(
+            !msg.contains("이 대화는 Gemini 웹 중계 모드가 켜져 있습니다"),
+            "{input}: must not inject forced relay instruction: {msg}"
+        );
+    }
+
+    // 4. Normal relayed turn instruction guides forwarding `conversation_key` and `images`.
+    let normal = run_hook(
+        r#"{"conversationId":"conv-hook","rootConversationId":"conv-hook","invocationNum":0,"lastUserInput":"이 스크린샷 분석해 줘"}"#,
+    );
+    let msg = normal["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .expect("normal relayed turn instruction");
+    assert!(msg.contains("이 대화는 Gemini 웹 중계 모드가 켜져 있습니다"), "{msg}");
+    assert!(msg.contains("conversation_key=conv-hook"), "{msg}");
+    assert!(msg.contains("같은 Gemini 웹 대화를 이어 가세요"), "{msg}");
+    assert!(msg.contains("images") && msg.contains("이미지를 첨부했으면"), "{msg}");
+    assert!(msg.contains(&format!("/{BASE_SKILL_NEW}")), "{msg}");
 }

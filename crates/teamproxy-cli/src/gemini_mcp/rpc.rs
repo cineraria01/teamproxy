@@ -9,6 +9,7 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 use super::backend::{Gate, WebBackend};
 use super::jobs::{Jobs, Limits, StartJob};
 use teamproxy_core::gemini_mcp::registration::SERVER_NAME;
+use teamproxy_core::gemini_mcp::MAX_IMAGES;
 
 /// MCP protocol versions this server speaks; the first is offered when the client asks for
 /// another one.
@@ -21,6 +22,8 @@ pub const TOOL_NAMES: [&str; 5] =
 const INSTRUCTIONS: &str = "Gemini 웹 에이전트에 사용자가 명시적으로 맡긴 일만 보냅니다. 긴 일은 gemini_task_start로 맡기고 하던 일을 계속하다가 gemini_task_status로 확인하세요. 상태가 needs_approval이면 사용자에게 Gemini 웹에서 직접 확인하라고 안내하고, 대신 승인하거나 다시 보내지 마세요.\nSends only jobs the user explicitly asked to hand to the Gemini web agent. Start long jobs with gemini_task_start, keep working, then poll gemini_task_status. On needs_approval, ask the user to confirm in Gemini web themselves; never approve or resend on their behalf.";
 const MAX_TASK_ID_CHARS: usize = 200;
 const MAX_ACCOUNT_CHARS: usize = 160;
+const MAX_CONVERSATION_KEY_CHARS: usize = 200;
+const MAX_IMAGE_PATH_CHARS: usize = 4096;
 const NOT_FOUND: &str = "그 task_id의 작업이 없습니다(끝난 지 오래돼 정리됐거나 MCP 서버가 다시 시작됨) — gemini_task_status로 목록을 보세요";
 
 // ── Tool requests ────────────────────────────────────────────────────────
@@ -37,6 +40,8 @@ pub enum ToolRequest {
         account: Option<String>,
         model: Option<String>,
         effort: Option<String>,
+        conversation_key: Option<String>,
+        images: Vec<String>,
         wait_seconds: u64,
     },
     Task { task_id: Option<String>, wait_seconds: u64 },
@@ -87,6 +92,22 @@ pub fn tool_definitions() -> Value {
                     "account": account,
                     "model": {"type": "string", "minLength": 1, "description": "gemini_models의 id(생략 시 웹 기본). / A model id from gemini_models (default: the web's)."},
                     "effort": {"type": "string", "enum": ["auto", "low", "medium", "high", "deep"], "description": "추론 강도(생략 시 auto, deep = Deep Think). / Reasoning effort (auto when omitted; deep = Deep Think)."},
+                    "conversation_key": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": MAX_CONVERSATION_KEY_CHARS,
+                        "description": "대화 키(같은 대화 키로 보내면 같은 Gemini 웹 대화를 이어 감, 생략 시 매번 새 대화). / Optional conversation key (reusing the same key continues the same Gemini web conversation; omitted starts a new conversation)."
+                    },
+                    "images": {
+                        "type": "array",
+                        "items": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": MAX_IMAGE_PATH_CHARS
+                        },
+                        "maxItems": MAX_IMAGES,
+                        "description": "첨부할 로컬 이미지 절대 경로 목록(png/jpg/jpeg/webp/gif, 최대 10개, 파일당 20MB 이하, 일반 파일만 허용). / Optional local absolute image file paths (png/jpg/jpeg/webp/gif, max 10 files, 20MB each, regular files only)."
+                    },
                     "wait_seconds": wait_schema("기다릴 최대 초(0~25, 기본 0). / Seconds to wait (0-25, default 0).")
                 },
                 "required": ["prompt"],
@@ -165,12 +186,64 @@ fn effort_arg(args: &Map<String, Value>) -> Result<Option<String>, String> {
     }
 }
 
+fn conversation_key_arg(args: &Map<String, Value>) -> Result<Option<String>, String> {
+    if let Some(Value::String(raw)) = args.get("conversation_key") {
+        if raw.chars().any(char::is_control) {
+            return Err("conversation_key 형식이 올바르지 않습니다".to_string());
+        }
+    }
+    match opt_string(args, "conversation_key")? {
+        Some(s) if s.chars().count() > MAX_CONVERSATION_KEY_CHARS => {
+            Err("conversation_key 형식이 올바르지 않습니다".to_string())
+        }
+        other => Ok(other),
+    }
+}
+
+fn images_arg(args: &Map<String, Value>) -> Result<Vec<String>, String> {
+    match args.get("images") {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) => {
+            if items.len() > MAX_IMAGES {
+                return Err(format!("이미지는 한 번에 최대 {MAX_IMAGES}개까지 첨부할 수 있습니다"));
+            }
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(raw) = item.as_str() else {
+                    return Err("images의 각 항목은 비어 있지 않은 문자열이어야 합니다".to_string());
+                };
+                if raw.chars().any(char::is_control) {
+                    return Err("images 경로 형식이 올바르지 않습니다".to_string());
+                }
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err("images의 각 항목은 비어 있지 않은 문자열이어야 합니다".to_string());
+                }
+                if trimmed.chars().count() > MAX_IMAGE_PATH_CHARS {
+                    return Err("images 경로 형식이 올바르지 않습니다".to_string());
+                }
+                out.push(trimmed.to_string());
+            }
+            Ok(out)
+        }
+        Some(_) => Err("images는 이미지 파일 경로 문자열 배열이어야 합니다".to_string()),
+    }
+}
+
 /// Validate `arguments` for tool `name`. `Err` is a Korean message the model can act on.
 pub fn parse_tool_request(name: &str, args: &Map<String, Value>) -> Result<ToolRequest, String> {
     let allowed: &[&str] = match name {
         "gemini_status" => &[],
         "gemini_models" => &["account"],
-        "gemini_task_start" => &["prompt", "account", "model", "effort", "wait_seconds"],
+        "gemini_task_start" => &[
+            "prompt",
+            "account",
+            "model",
+            "effort",
+            "conversation_key",
+            "images",
+            "wait_seconds",
+        ],
         "gemini_task_status" => &["task_id", "wait_seconds"],
         "gemini_task_cancel" => &["task_id"],
         _ => return Err(format!("알 수 없는 도구입니다: {name}")),
@@ -189,6 +262,8 @@ pub fn parse_tool_request(name: &str, args: &Map<String, Value>) -> Result<ToolR
             account: account_arg(args)?,
             model: opt_string(args, "model")?,
             effort: effort_arg(args)?,
+            conversation_key: conversation_key_arg(args)?,
+            images: images_arg(args)?,
             wait_seconds: wait_arg(args)?,
         },
         "gemini_task_status" => ToolRequest::Task { task_id: task_id_arg(args)?, wait_seconds: wait_arg(args)? },
@@ -312,9 +387,24 @@ impl GeminiService {
                 self.gate.check()?;
                 self.models(account).await
             }
-            ToolRequest::Start { prompt, account, model, effort, wait_seconds } => {
+            ToolRequest::Start {
+                prompt,
+                account,
+                model,
+                effort,
+                conversation_key,
+                images,
+                wait_seconds,
+            } => {
                 self.gate.check()?;
-                let job = StartJob { prompt, account, model, effort };
+                let job = StartJob {
+                    prompt,
+                    account,
+                    model,
+                    effort,
+                    conversation_key,
+                    images,
+                };
                 let id = self.jobs.start(self.backend.clone(), self.gate.send_check(), job)?;
                 let task = self.jobs.wait(&id, wait_seconds).await.ok_or(NOT_FOUND)?;
                 Ok(with_hint(task))

@@ -8991,6 +8991,7 @@ mod tests {
             account: Some("Profile A".to_string()),
             model: Some("gemini-3-pro".to_string()),
             effort: Some("high".to_string()),
+            thread: None,
             updated_at_ms: 1_700_000_000_000,
         };
         gemini_relay::write_default_state(&cfg, &seed).unwrap();

@@ -6816,6 +6816,7 @@ mod tests {
             account: Some("Profile A".to_string()),
             model: Some("gemini-3-pro".to_string()),
             effort: None,
+            thread: None,
             updated_at_ms: 1_700_000_000_100,
         };
         let _ = st.update(Message::GeminiRelayDefaultFinished(Ok(on_state.clone())));
@@ -6842,6 +6843,7 @@ mod tests {
             account: Some("Profile A".to_string()),
             model: Some("gemini-3-pro".to_string()),
             effort: None,
+            thread: None,
             updated_at_ms: 1_700_000_000_200,
         };
         let _ = st.update(Message::GeminiRelayDefaultToggle(false));
@@ -6878,6 +6880,7 @@ mod tests {
             account: Some("Profile A".to_string()),
             model: None,
             effort: None,
+            thread: None,
             updated_at_ms: 1_700_000_000_999,
         };
         let status_with = |accounts: Vec<AccountPublicView>,
@@ -7029,6 +7032,7 @@ mod tests {
             account: Some("Profile A".to_string()),
             model: Some("id-carbon".to_string()),
             effort: Some("deep".to_string()),
+            thread: None,
             updated_at_ms: 1_700_000_000_100,
         };
         let active_relay = sample_relay(true, true, true);

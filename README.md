@@ -130,6 +130,7 @@ teamagy gemini-mcp accounts scan|list|enable <계정>|disable <계정>|priority 
 teamagy gemini-mcp relay install|status|uninstall [--json]
 teamagy gemini-mcp relay on <대화키> [--account <계정>] [--model <모델>] [--effort <강도>]
 teamagy gemini-mcp relay effort <대화키> <강도>
+teamagy gemini-mcp relay new <대화키>
 teamagy gemini-mcp relay off <대화키>
 teamagy gemini-mcp relay default on|off|status [--account <계정>] [--model <모델>] [--effort <강도>] [--json]
 ```
@@ -144,7 +145,9 @@ teamagy gemini-mcp relay default on|off|status [--account <계정>] [--model <�
 
    > Gemini 웹 에이전트에게 이 저장소의 README를 요약해 달라고 맡기고 결과를 가져와 줘.
 
-4. **중계 모드(선택)**: GUI의 「EGO에서 계정 찾기」로 자동 설치되거나 카드의 「중계 설치」(CLI: `teamagy gemini-mcp relay install`)를 실행하면 Antigravity 대화에서 `/gemini-web`으로 중계 모드를 켜고 `/gemini-web-off`로 끌 수 있습니다(`teamagy gemini-mcp relay status|uninstall|on|off|effort`).
+4. **중계 모드(선택)**: GUI의 「EGO에서 계정 찾기」로 자동 설치되거나 카드의 「중계 설치」(CLI: `teamagy gemini-mcp relay install`)를 실행하면 Antigravity 대화에서 `/gemini-web`으로 중계 모드를 켜고 `/gemini-web-off`로 끌 수 있습니다(`teamagy gemini-mcp relay status|uninstall|on|off|effort|new`).
+   - **대화 이어 쓰기 및 `/gemini-web-new`**: 같은 Antigravity 대화(`conversation_key`)는 같은 Gemini 웹 대화 하나에 짝지어 이어 쓰며, `/gemini-web-<모델>`·`/gemini-web-effort`로 모델·강도를 바꿔도 같은 대화를 유지합니다. Antigravity에서 새 대화를 열면 자동으로 새 Gemini 대화가 되고, 같은 대화 안에서 Gemini 대화만 새로 시작하려면 `/gemini-web-new [질문]`(CLI: `teamagy gemini-mcp relay new <대화키>`)을 씁니다. 짝 계정이 전송 전 단계에서 막히거나 Gemini가 이전 대화를 찾지 못하면 새 대화로 전환하고 그 까닭을 안내합니다.
+   - **이미지 전달**: Antigravity에 이미지를 첨부하거나 경로를 주면 `gemini_task_start`의 `images` 인자로 전달해(로컬 일반 파일만, `png·jpg·jpeg·webp·gif`, 최대 10개·파일당 20MB, 심볼릭 링크·장치 파일 거절) EGO에서 먼저 업로드한 뒤 참조로 같은 Gemini 대화에 보냅니다.
    켜진 계정의 실측 모델 목록으로 `/gemini-web-<모델> [강도] [질문]` 바로가기 명령과 추론 강도만 바꾸는 `/gemini-web-effort <값>`(`auto|low|medium|high|deep`)이 자동 생성되며, `accounts scan` 또는 카드의 「EGO에서 계정 찾기」 뒤 설치된 플러그인의 모델 명령 목록도 자동 갱신됩니다(`relay status`에서 확인).
    카드의 「항상 중계」 스위치·트레이(메뉴 막대) 「Gemini 웹 중계」 항목(또는 `teamagy gemini-mcp relay default on|off|status`)을 켜면 전역 기본값 파일(`gemini-relay-default.json`)에 저장되어 모든 새 Antigravity 대화가 자동으로 중계되며, 특정 대화만 끄려면 그 대화에서 `/gemini-web-off`를 입력합니다.
    자동 실행(레인·스크립트)은 `TEAMPROXY_GEMINI_RELAY=off`로 띄우면 중계하지 않습니다(`0`·`false`·대소문자 무시도 동일).

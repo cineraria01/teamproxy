@@ -15,8 +15,10 @@
 //!   browser redirect to `/app` sets `landedPath` to `/app`; a transient `/agent` fetch error fails
 //!   explicitly as `fetchFailed`);
 //! - runs one same-origin `page.fetch` (`cache: no-store`, `mode: same-origin`,
-//!   `credentials: same-origin`, `redirect: error`) and prints a single result line —
-//!   the status, body and fixed landed page path only (no headers, no URL, no cookie);
+//!   `credentials: same-origin`, `redirect: error`) or one fixed image upload (`op: "upload"`,
+//!   `POST https://push.clients6.google.com/upload/`, `mode: cors`, `credentials: include`,
+//!   `redirect: error`) and prints a single result line — the status, body and fixed landed page
+//!   path only (no headers, no URL, no cookie);
 //! - on an interactive call that finds Gemini signed out, hands the space to the user so they
 //!   sign in themselves in the visible EGO window.
 //!
@@ -32,6 +34,7 @@ pub const SPACE_NAME: &str = "TeamProxy Gemini";
 
 pub(crate) const EGO_SCRIPT: &str = r#"const MARK = "TEAMPROXY_GEMINI_EGO_RESULT ";
 const ORIGIN = "https://gemini.google.com";
+const UPLOAD_URL = "https://push.clients6.google.com/upload/";
 const SPACE = "TeamProxy Gemini";
 const PAGES = ["/agent", "/app"];
 
@@ -182,7 +185,14 @@ async function run(input) {
     typeof input.path === "string" &&
     input.path.startsWith("/") &&
     !input.path.startsWith("//");
-  if (!PAGES.includes(input.pagePath) || (input.op !== "handOff" && !fetchOk)) return { kind: "rejected" };
+  const uploadOk =
+    input.op === "upload" &&
+    input.path === UPLOAD_URL &&
+    input.method === "POST" &&
+    typeof input.body === "string";
+  if (!PAGES.includes(input.pagePath) || (input.op !== "handOff" && !fetchOk && !uploadOk)) {
+    return { kind: "rejected" };
+  }
 
   const opened = await openSpace(spaceName, profileId, interactive);
   if (opened.stop) return opened.stop;
@@ -190,6 +200,42 @@ async function run(input) {
   if (input.op === "handOff") {
     await task.handOff();
     return { kind: "released" };
+  }
+
+  if (input.op === "upload") {
+    const page = await managedPage(task, input.pagePath, input.navTimeoutMs, false);
+    const landed = await page.url();
+    if (!sameOrigin(landed)) {
+      if (interactive) await task.handOff();
+      return { kind: "needsLogin" };
+    }
+    if (input.pagePath === "/agent" && isAppPath(pathOf(landed))) {
+      return { kind: "agentUnavailable" };
+    }
+    let response;
+    try {
+      response = await page.fetch(UPLOAD_URL, {
+        method: "POST",
+        headers: input.headers,
+        body: input.body,
+        cache: "no-store",
+        mode: "cors",
+        credentials: "include",
+        redirect: "error",
+        timeout: input.timeoutMs,
+      });
+    } catch (e) {
+      const f = failure(e);
+      if (f.kind !== "error") return f;
+      if (interactive) await task.handOff();
+      return { kind: "fetchFailed" };
+    }
+    return {
+      kind: "ok",
+      status: Number(response && response.status) || 0,
+      body: response && typeof response.body === "string" ? response.body : "",
+      landedPath: input.pagePath,
+    };
   }
 
   const probePage = input.probePage === true;

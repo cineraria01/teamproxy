@@ -9,8 +9,9 @@
 //! `)]}'` line). Each frame carries the whole answer so far (a cumulative snapshot), so the
 //! caller turns snapshots into deltas.
 //!
-//! Only the answer text, the phase and numeric error codes leave this module: thoughts, tool
-//! calls, internal metadata and upstream error text (which could echo request data) do not.
+//! Only the answer text, the phase, conversation/turn identifiers and numeric error codes leave
+//! this module: thoughts, tool calls, internal metadata and upstream error text (which could echo
+//! request data) do not.
 
 use serde_json::Value;
 
@@ -182,6 +183,12 @@ pub struct FrameSnapshot {
     pub text: String,
     /// Model the web says answered (`modelAttributionName`).
     pub model_attribution: String,
+    /// Conversation id reported by the web on this frame, if any.
+    pub conversation_id: String,
+    /// Request id reported by the web on this frame, if any.
+    pub request_id: String,
+    /// Selected response id reported by the web on this frame, if any.
+    pub response_id: String,
 }
 
 impl FrameSnapshot {
@@ -212,6 +219,13 @@ fn note_error(snap: &mut FrameSnapshot, v: &Value) {
 
 fn str_of<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(Value::as_str).filter(|s| !s.trim().is_empty())
+}
+
+fn trimmed_str(v: Option<&Value>) -> Option<String> {
+    v.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 fn pick_selected_response(resp: &Value) -> Option<&Value> {
@@ -317,14 +331,40 @@ pub fn frame_snapshot(frame: &Value) -> FrameSnapshot {
     if let Some(e) = gen.get("error") {
         note_error(&mut snap, e);
     }
+    if let Some(cid) = trimmed_str(gen.get("conversationId"))
+        .or_else(|| trimmed_str(gen.pointer("/conversation/conversationId")))
+    {
+        snap.conversation_id = cid;
+    }
+    if let Some(rid) = trimmed_str(gen.get("requestId")) {
+        snap.request_id = rid;
+    }
     let Some(turn) = gen.get("turn").filter(|t| t.is_object()) else {
         return snap;
     };
+    if snap.conversation_id.is_empty() {
+        if let Some(cid) = trimmed_str(turn.pointer("/currentTurnIdentifiers/conversationId")) {
+            snap.conversation_id = cid;
+        }
+    }
+    if snap.request_id.is_empty() {
+        if let Some(rid) = trimmed_str(turn.pointer("/currentTurnIdentifiers/requestId")) {
+            snap.request_id = rid;
+        }
+    }
     let resp = turn.get("response").filter(|r| r.is_object()).unwrap_or(turn);
+    if let Some(rcid) = trimmed_str(resp.get("selectedResponseId")) {
+        snap.response_id = rcid;
+    }
     if let Some(m) = str_of(resp, "modelAttributionName") {
         snap.model_attribution = m.trim().to_string();
     }
     if let Some(chosen) = pick_selected_response(resp) {
+        if snap.response_id.is_empty() {
+            if let Some(rcid) = trimmed_str(chosen.get("responseId")) {
+                snap.response_id = rcid;
+            }
+        }
         if let Some(m) = str_of(chosen, "modelAttributionName") {
             snap.model_attribution = m.trim().to_string();
         }
@@ -483,5 +523,102 @@ mod tests {
         assert_eq!(d.next("xyz1"), None);
         assert!(d.diverged());
         assert_eq!(d.sent(), "abc");
+    }
+
+    #[test]
+    fn extracts_thread_identifiers_from_primary_and_fallback_locations() {
+        // Primary locations: generate.conversationId, generate.requestId, response.selectedResponseId.
+        let primary = json!({
+            "data": {
+                "generate": {
+                    "phase": "COMPLETED",
+                    "conversationId": " c_top_1 ",
+                    "requestId": " r_top_1 ",
+                    "turn": {
+                        "currentTurnIdentifiers": {
+                            "conversationId": "c_turn_ignored",
+                            "requestId": "r_turn_ignored"
+                        },
+                        "response": {
+                            "selectedResponseId": " rc_sel_1 ",
+                            "modelResponses": [
+                                {"responseId": "rc_other", "markdownResponse": "no"},
+                                {"responseId": "rc_sel_1", "markdownResponse": "yes"}
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+        let s1 = frame_snapshot(&primary);
+        assert_eq!(s1.conversation_id, "c_top_1");
+        assert_eq!(s1.request_id, "r_top_1");
+        assert_eq!(s1.response_id, "rc_sel_1");
+
+        // Fallback 1: generate.conversation.conversationId, turn.currentTurnIdentifiers.requestId,
+        // and selected modelResponse.responseId when selectedResponseId is blank.
+        let fb1 = json!({
+            "data": {
+                "generate": {
+                    "phase": "COMPLETED",
+                    "conversationId": "   ",
+                    "conversation": {"conversationId": "c_nested_2"},
+                    "turn": {
+                        "currentTurnIdentifiers": {
+                            "conversationId": "c_turn_ignored",
+                            "requestId": "r_turn_2"
+                        },
+                        "response": {
+                            "selectedResponseId": " ",
+                            "modelResponses": [
+                                {"responseId": "rc_item_2", "markdownResponse": "ok"}
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+        let s2 = frame_snapshot(&fb1);
+        assert_eq!(s2.conversation_id, "c_nested_2");
+        assert_eq!(s2.request_id, "r_turn_2");
+        assert_eq!(s2.response_id, "rc_item_2");
+
+        // Fallback 2: turn.currentTurnIdentifiers.conversationId when generate has none.
+        let fb2 = json!({
+            "data": {
+                "generate": {
+                    "phase": "STREAMING",
+                    "turn": {
+                        "currentTurnIdentifiers": {
+                            "conversationId": "c_turn_3",
+                            "requestId": "r_turn_3"
+                        },
+                        "response": {
+                            "modelResponses": [{"responseId": "rc_3", "markdownResponse": "hi"}]
+                        }
+                    }
+                }
+            }
+        });
+        let s3 = frame_snapshot(&fb2);
+        assert_eq!(s3.conversation_id, "c_turn_3");
+        assert_eq!(s3.request_id, "r_turn_3");
+        assert_eq!(s3.response_id, "rc_3");
+
+        // Error frame without `turn` still keeps generate-level conversationId and error codes.
+        let failed = json!({
+            "data": {
+                "generate": {
+                    "phase": "FAILED",
+                    "conversationId": "c_old",
+                    "error": {"code": 5}
+                }
+            }
+        });
+        let s4 = frame_snapshot(&failed);
+        assert_eq!(s4.phase, "FAILED");
+        assert_eq!(s4.conversation_id, "c_old");
+        assert!(s4.has_error);
+        assert_eq!(s4.error_codes, vec![5]);
     }
 }
