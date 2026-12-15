@@ -1,0 +1,9 @@
+Lane: tp-version-2-0-32
+Coord: t1cd4
+Worked-on: pro-m5max unknown/unknown
+Audit: 1 pass 높음 0 중간 0 낮음 0
+Merged-by: mini-m6-4
+Verified-on: mini-m6-3 (추측)
+Bounced: 0
+PR: #129
+Landed: 2026-12-15T13:01:51Z
