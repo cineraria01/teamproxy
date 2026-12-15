@@ -494,7 +494,14 @@ fn external_cli_row<'a>(
 }
 
 /// The last `max_lines` (already redacted) install output lines.
-pub fn log_viewer<'a>(mode: AppThemeMode, logs: &'a [String], max_lines: usize) -> Element<'a, Message> {
+pub fn log_viewer<'a, R>(
+    mode: AppThemeMode,
+    logs: &'a [String],
+    max_lines: usize,
+) -> Element<'a, Message, iced::Theme, R>
+where
+    R: iced::advanced::text::Renderer + 'a,
+{
     let p = theme::palette(mode);
     let tail = log_tail(logs, max_lines);
     let mut col = column![].spacing(1);
@@ -512,11 +519,14 @@ pub fn log_viewer<'a>(mode: AppThemeMode, logs: &'a [String], max_lines: usize) 
 }
 
 /// Error summary + "다시 시도" + "수동 명령 복사" after a failed install.
-pub fn failure_actions<'a>(
+pub fn failure_actions<'a, R>(
     mode: AppThemeMode,
     spec: &'static ExternalCliSpec,
     error: &'a str,
-) -> Element<'a, Message> {
+) -> Element<'a, Message, iced::Theme, R>
+where
+    R: iced::advanced::text::Renderer + 'a,
+{
     let p = theme::palette(mode);
     let cmd = spec.manual_install_command();
     column![
@@ -546,12 +556,15 @@ pub fn failure_actions<'a>(
 
 /// One-click install controls shared by the dashboard card and the login modal: the primary
 /// install button, or progress + log preview + cancel while running, or the failure actions.
-pub fn cli_install_controls<'a>(
+pub fn cli_install_controls<'a, R>(
     mode: AppThemeMode,
     spec: &'static ExternalCliSpec,
     progress: &'a CliInstallProgress,
     install_label: &'a str,
-) -> Element<'a, Message> {
+) -> Element<'a, Message, iced::Theme, R>
+where
+    R: iced::advanced::text::Renderer + 'a,
+{
     let p = theme::palette(mode);
     match progress {
         CliInstallProgress::Running { logs, .. } => column![

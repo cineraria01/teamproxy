@@ -9,6 +9,8 @@ use iced::widget::{button, column, container, row, rule, scrollable, space, text
 use iced::{Alignment, Element, Length};
 use teamproxy_core::updater::UpdateStage;
 
+/// Stable identifier for targeting the sidebar `Scrollable` in tests and `operation::scrollable`
+/// calls (iced 0.14 `Tree::diff` matches state by tree position + `Tag`, not by `Id`).
 pub const SIDEBAR_SCROLL_ID: iced::widget::Id = iced::widget::Id::new("teamproxy-sidebar-scroll");
 
 pub fn view(state: &AppState) -> Element<'_, Message> {

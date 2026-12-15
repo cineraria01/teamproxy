@@ -15,6 +15,9 @@ use crate::theme::{self, AppThemeMode};
 use iced::widget::{column, container, row, scrollable, stack};
 use iced::{Alignment, Element, Length};
 
+/// Stable identifier for targeting the main content `Scrollable` in tests and
+/// `operation::scrollable` calls (iced 0.14 `Tree::diff` matches state by tree position + `Tag`,
+/// not by `Id`; scroll state preservation comes from keeping fixed tree slots in `compose_root`).
 pub const MAIN_SCROLL_ID: iced::widget::Id = iced::widget::Id::new("teamproxy-main-scroll");
 
 pub fn view(state: &AppState) -> Element<'_, Message> {
@@ -113,15 +116,16 @@ where
 mod tests {
     use super::*;
     use crate::backend::{
-        DashboardSnapshot, GeminiAccountsScanOutcome, GeminiMcpRegistration, GeminiMcpStatusVm,
-        GeminiScanSetupOutcome, ScanMcpSetup, ScanRelaySetup,
+        AccountCardVm, DashboardSnapshot, GaugeVm, GeminiAccountsScanOutcome,
+        GeminiMcpRegistration, GeminiMcpStatusVm, GeminiScanSetupOutcome, ScanMcpSetup,
+        ScanRelaySetup,
     };
     use iced::advanced::clipboard;
     use iced::advanced::layout::{self, Layout};
     use iced::advanced::widget::operation::{self, Operation};
     use iced::advanced::widget::{Id, Tree};
     use iced::advanced::Shell;
-    use iced::widget::{column, space, text_input};
+    use iced::widget::text_input;
     use iced::{mouse, Event, Point, Rectangle, Size, Theme, Vector};
     use teamproxy_core::config::PoolKind;
     use teamproxy_core::gemini_mcp::registration::Registration;
@@ -265,10 +269,55 @@ mod tests {
         }
     }
 
+    fn sample_dashboard_account(n: usize, usable: bool) -> AccountCardVm {
+        AccountCardVm {
+            n,
+            id: format!("acc_{n}"),
+            name: format!("계정 {n}"),
+            plan: "Pro".to_string(),
+            email_masked: format!("u{n}…@example.com"),
+            status_code: if usable { "ready" } else { "limit" }.to_string(),
+            status_label: if usable { "대기" } else { "한도 도달" }.to_string(),
+            order: Some(n),
+            priority: None,
+            enabled: true,
+            usable,
+            is_active: n == 1,
+            is_manual: false,
+            active_requests: 0,
+            error_message: None,
+            needs_reauth: false,
+            quota_stale: false,
+            subscription_end: None,
+            gauges: vec![GaugeVm {
+                label: "5시간".to_string(),
+                percent: Some(35.0),
+                reset_text: "2시간 뒤 초기화".to_string(),
+                note: None,
+            }],
+            weekly_reset_ms: None,
+            session_reset_ms: None,
+            reset_credits: None,
+            gateway_preset: None,
+            base_url: None,
+            default_model: None,
+            can_reauth: true,
+            usage: None,
+        }
+    }
+
     fn agy_state() -> AppState {
         let mut st = AppState::initial();
         st.selected_pool = PoolKind::Agy;
         st.nav_tab = NavTab::Dashboard;
+        st.detail.pool = PoolKind::Agy;
+        st.detail.running = true;
+        st.detail.usable = 6;
+        st.detail.total = 8;
+        st.detail.accounts = (1..=6)
+            .map(|n| sample_dashboard_account(n, true))
+            .chain((7..=8).map(|n| sample_dashboard_account(n, false)))
+            .collect();
         let seq = st.gemini_mcp.begin_read().unwrap();
         st.gemini_mcp.apply_status(
             seq,
@@ -328,20 +377,13 @@ mod tests {
         st: &'a AppState,
         add_modal: Option<Element<'a, Message, Theme, ()>>,
     ) -> Element<'a, Message, Theme, ()> {
-        // Tall dashboard content above the bottom Gemini 웹 MCP card so the main pane must scroll.
-        let main_content: Element<'a, Message, Theme, ()> = column![
-            space().height(900),
-            crate::views::gemini_mcp::card(st.theme_mode, &st.gemini_mcp),
-            space().height(120),
-        ]
-        .spacing(16)
-        .width(Length::Fill)
-        .into();
+        // Real production dashboard (KPI cards, cumulative card, account cards, bottom Gemini 웹
+        // MCP card, paths box) inside the real root shell under iced's `()` null renderer.
         compose_root(
             st,
             sidebar::view_with_renderer(st),
             install::update_banner_with_renderer(st),
-            main_content,
+            dashboard::view_with_renderer(st),
             add_modal,
             None,
         )
@@ -702,6 +744,19 @@ mod tests {
         assert!(
             is_focused(&mut ui, &st),
             "modal input lost focus when toast disappeared"
+        );
+
+        // Reverse order: toast is already visible before the modal opens, then toast expires while
+        // the modal stays open -> modal keeps focus.
+        st.push_toast("미리 떠 있는 토스트", false);
+        let _ = ui.probe_scrollables(agy_root(&st, None));
+        let mut refocus = operation::focusable::focus::<()>(input_id.clone());
+        ui.operate(agy_root(&st, make_modal()), &mut refocus);
+        assert!(is_focused(&mut ui, &st), "modal input should focus over existing toast");
+        st.toast = None;
+        assert!(
+            is_focused(&mut ui, &st),
+            "modal input lost focus when pre-existing toast disappeared"
         );
     }
 }

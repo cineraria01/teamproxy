@@ -26,6 +26,13 @@ use teamproxy_core::cli_tools::external_cli_for_pool;
 use teamproxy_core::config::PoolKind;
 
 pub fn view(state: &AppState) -> Element<'_, Message> {
+    view_with_renderer(state)
+}
+
+pub(crate) fn view_with_renderer<'a, R>(state: &'a AppState) -> Element<'a, Message, iced::Theme, R>
+where
+    R: iced::advanced::text::Renderer + 'a,
+{
     let mode = state.theme_mode;
     let p = theme::palette(mode);
     let d = &state.detail;
@@ -104,7 +111,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
         );
     }
 
-    let server_btns: Element<'_, Message> = if is_remote_client {
+    let server_btns: Element<'a, Message, iced::Theme, R> = if is_remote_client {
         let mut r = row![
             button(text("원격 설정").size(13))
                 .padding([7, 12])
@@ -279,7 +286,7 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
     let unusable_accounts: Vec<&AccountCardVm> =
         d.accounts.iter().filter(|a| !a.usable).collect();
 
-    let accounts_body: Element<'_, Message> = if d.accounts.is_empty() && is_remote_client && !d.running {
+    let accounts_body: Element<'a, Message, iced::Theme, R> = if d.accounts.is_empty() && is_remote_client && !d.running {
         // The remote's account list is unknown while it is unreachable — not "no accounts".
         container(
             text(crate::views::usage::empty_accounts_message(Some(UsageSource::RemoteOffline)))
@@ -415,22 +422,35 @@ fn pool_service_caption(pool: PoolKind) -> &'static str {
 }
 
 /// Small pill label (badge) with a tinted background.
-fn chip<'a>(label: impl IntoFragment<'a>, fg: Color, bg: Color) -> Container<'a, Message> {
+fn chip<'a, R>(
+    label: impl IntoFragment<'a>,
+    fg: Color,
+    bg: Color,
+) -> Container<'a, Message, iced::Theme, R>
+where
+    R: iced::advanced::text::Renderer + 'a,
+{
     container(text(label).size(11).color(fg))
         .padding([3, 8])
         .style(theme::badge_style(bg, fg))
 }
 
-fn kpi_label<'a>(mode: AppThemeMode, label: &'a str) -> iced::widget::Text<'a> {
+fn kpi_label<'a, R>(mode: AppThemeMode, label: &'a str) -> iced::widget::Text<'a, iced::Theme, R>
+where
+    R: iced::advanced::text::Renderer + 'a,
+{
     text(label).size(12).color(theme::palette(mode).text_muted)
 }
 
-fn kpi_card<'a>(
+fn kpi_card<'a, R>(
     mode: AppThemeMode,
     label: &'a str,
-    value: Element<'a, Message>,
+    value: Element<'a, Message, iced::Theme, R>,
     foot: String,
-) -> Element<'a, Message> {
+) -> Element<'a, Message, iced::Theme, R>
+where
+    R: iced::advanced::text::Renderer + 'a,
+{
     let p = theme::palette(mode);
     container(
         column![
@@ -446,7 +466,14 @@ fn kpi_card<'a>(
     .into()
 }
 
-fn section_header<'a>(mode: AppThemeMode, title: String, hint: &'a str) -> Element<'a, Message> {
+fn section_header<'a, R>(
+    mode: AppThemeMode,
+    title: String,
+    hint: &'a str,
+) -> Element<'a, Message, iced::Theme, R>
+where
+    R: iced::advanced::text::Renderer + 'a,
+{
     let p = theme::palette(mode);
     row![
         text(title).size(15).color(p.text),
@@ -534,7 +561,13 @@ fn usage_source_colors(mode: AppThemeMode, u: &PoolUsageSummary) -> (Color, Colo
     }
 }
 
-fn cumulative_card<'a>(mode: AppThemeMode, u: &PoolUsageSummary) -> Element<'a, Message> {
+fn cumulative_card<'a, R>(
+    mode: AppThemeMode,
+    u: &PoolUsageSummary,
+) -> Element<'a, Message, iced::Theme, R>
+where
+    R: iced::advanced::text::Renderer + 'a,
+{
     let p = theme::palette(mode);
     let f = cumulative_figures(u);
     let (src_bg, src_fg) = usage_source_colors(mode, u);
@@ -623,7 +656,12 @@ fn account_usage_line(u: Option<&UsageVm>) -> String {
 
 /// "<CLI>가 아직 설치되어 있지 않습니다" card above the summary cards; `None` (nothing rendered)
 /// for Gateway, an installed CLI, or before the first detection.
-fn cli_onboarding_banner(state: &AppState) -> Option<Element<'_, Message>> {
+fn cli_onboarding_banner<'a, R>(
+    state: &'a AppState,
+) -> Option<Element<'a, Message, iced::Theme, R>>
+where
+    R: iced::advanced::text::Renderer + 'a,
+{
     let pool = state.selected_pool;
     let vm = state.external_clis.get(&pool);
     let progress = state.cli_progress(pool);
@@ -695,7 +733,7 @@ where
     .into()
 }
 
-fn account_card<'a>(
+fn account_card<'a, R>(
     mode: AppThemeMode,
     d: &'a PoolDetailSnapshot,
     acct: &'a AccountCardVm,
@@ -703,7 +741,10 @@ fn account_card<'a>(
     rename_focus_key: Option<&'a str>,
     busy: bool,
     is_remote_client: bool,
-) -> Element<'a, Message> {
+) -> Element<'a, Message, iced::Theme, R>
+where
+    R: iced::advanced::text::Renderer + 'a,
+{
     let p = theme::palette(mode);
     let server_running = d.running;
     let now = d.last_updated_ms;
@@ -822,7 +863,7 @@ fn account_card<'a>(
     }
 
     // ── Actions: use/toggle · priority · (right) reauth/remove ───────────
-    let use_btn: Element<'a, Message> = if acct.is_manual {
+    let use_btn: Element<'a, Message, iced::Theme, R> = if acct.is_manual {
         button(text("자동으로").size(12))
             .padding([5, 12])
             .style(theme::btn_secondary(mode))
@@ -978,7 +1019,10 @@ pub(crate) fn format_gauge_pct(pct: f32) -> String {
     }
 }
 
-fn gauge_widget<'a>(mode: AppThemeMode, g: &'a GaugeVm) -> Element<'a, Message> {
+fn gauge_widget<'a, R>(mode: AppThemeMode, g: &'a GaugeVm) -> Element<'a, Message, iced::Theme, R>
+where
+    R: iced::advanced::text::Renderer + 'a,
+{
     let p = theme::palette(mode);
     match g.percent {
         Some(pct) => {
