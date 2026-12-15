@@ -1930,8 +1930,12 @@ fn cli_relay_effort_preserves_model_and_account_seeds_default_and_rejects_invali
         assert_eq!(err["error"], "usage", "{args:?}: {err}");
     }
 
-    // 4. `relay-hook` recognizes model shortcut & effort slash commands and injects context only.
-    for input in ["/gemini-web-carbon deep 질문", "/gemini-web-effort high"] {
+    // 4. `relay-hook` recognizes model shortcut & effort slash commands, parses effort arguments
+    //    into the hook context, and never injects forced relay instructions.
+    for (input, expected_parsed) in [
+        ("/gemini-web-carbon deep 질문", "parsed_effort=deep"),
+        ("/gemini-web-effort high", "parsed_effort=high"),
+    ] {
         let payload = json!({
             "conversationId": "conv-42",
             "invocationNum": 0,
@@ -1944,8 +1948,8 @@ fn cli_relay_effort_preserves_model_and_account_seeds_default_and_rejects_invali
             .unwrap_or_else(|| panic!("{input}: expected slash context: {out}"));
         assert!(
             msg.contains(
-                "[TeamProxy Gemini 중계 문맥 | conversation_key=conv-42 | enabled=true | account=Profile A | model=m-pro | effort=deep]"
-            ),
+                "[TeamProxy Gemini 중계 문맥 | conversation_key=conv-42 | enabled=true | account=Profile A | model=m-pro | effort=deep"
+            ) && msg.contains(expected_parsed),
             "{input}: {msg}"
         );
         assert!(
@@ -1953,8 +1957,79 @@ fn cli_relay_effort_preserves_model_and_account_seeds_default_and_rejects_invali
             "{input}: slash command must not inject forced relay instruction: {msg}"
         );
     }
+    let bad_effort_hook = run_hook(
+        r#"{"conversationId":"conv-42","invocationNum":0,"lastUserInput":"/gemini-web-effort turbo"}"#,
+    );
+    let bad_msg = bad_effort_hook["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .expect("invalid effort slash context");
+    assert!(bad_msg.contains("effort_error="), "{bad_msg}");
 
-    // Verify seeded conversation state is reflected in normal turn hook injection.
+    // 5. Disabling a conversation and then changing effort must keep `enabled: false` and warn
+    //    in text output; normal turns stay un-relayed (`{}`).
+    let (code, off_res) = run_json(
+        home.path(),
+        &config,
+        &["agy", "gemini-mcp", "relay", "off", "conv-42", "--json"],
+    );
+    assert_eq!(code, 0, "{off_res}");
+
+    let (code, off_eff_txt, _) = run_text(
+        home.path(),
+        &config,
+        &["agy", "gemini-mcp", "relay", "effort", "conv-42", "high"],
+    );
+    assert_eq!(code, 0, "{off_eff_txt}");
+    assert!(
+        off_eff_txt.contains("추론 강도를 high로 바꿨습니다")
+            && off_eff_txt.contains("중계는 꺼져 있음"),
+        "{off_eff_txt}"
+    );
+    let (code, off_eff_json) = run_json(
+        home.path(),
+        &config,
+        &["agy", "gemini-mcp", "relay", "effort", "conv-42", "low", "--json"],
+    );
+    assert_eq!(code, 0, "{off_eff_json}");
+    assert_eq!(off_eff_json["state"]["enabled"], false);
+    assert_eq!(off_eff_json["state"]["account"], "Profile A");
+    assert_eq!(off_eff_json["state"]["model"], "m-pro");
+    assert_eq!(off_eff_json["state"]["effort"], "low");
+    assert_eq!(
+        run_hook(
+            r#"{"conversationId":"conv-42","rootConversationId":"conv-42","invocationNum":0,"lastUserInput":"안녕"}"#
+        ),
+        json!({})
+    );
+
+    // 6. When the global default is OFF, `relay effort` on a fresh conversation stores the effort
+    //    with `enabled: false` and does NOT turn relay ON.
+    let (code, def_off) = run_json(
+        home.path(),
+        &config,
+        &["agy", "gemini-mcp", "relay", "default", "off", "--json"],
+    );
+    assert_eq!(code, 0, "{def_off}");
+
+    let (code, fresh_off) = run_json(
+        home.path(),
+        &config,
+        &["agy", "gemini-mcp", "relay", "effort", "conv-fresh-off", "deep", "--json"],
+    );
+    assert_eq!(code, 0, "{fresh_off}");
+    assert_eq!(fresh_off["state"]["enabled"], false);
+    assert_eq!(fresh_off["state"]["account"], "Profile B");
+    assert_eq!(fresh_off["state"]["model"], "m-chat");
+    assert_eq!(fresh_off["state"]["effort"], "deep");
+    assert_eq!(
+        run_hook(
+            r#"{"conversationId":"conv-fresh-off","rootConversationId":"conv-fresh-off","invocationNum":0,"lastUserInput":"안녕"}"#
+        ),
+        json!({})
+    );
+
+    // Verify seeded conversation state (created while default was ON) is reflected in normal turn
+    // hook injection.
     let seeded_turn = run_hook(
         r#"{"conversationId":"conv-new","rootConversationId":"conv-new","invocationNum":0,"lastUserInput":"확인"}"#,
     );
@@ -1966,6 +2041,25 @@ fn cli_relay_effort_preserves_model_and_account_seeds_default_and_rejects_invali
             && seeded_msg.contains("account=Profile B | model=m-chat | effort=high")
             && !seeded_msg.contains("source=default"),
         "{seeded_msg}"
+    );
+
+    // 7. `relay default off` refuses to overwrite a corrupted default file (preserves on-disk bytes).
+    let default_path = home
+        .path()
+        .join("xdg-config")
+        .join("teamproxy")
+        .join(relay::RELAY_DEFAULT_FILENAME);
+    std::fs::write(&default_path, "{corrupted json").unwrap();
+    let (code, broken_off) = run_json(
+        home.path(),
+        &config,
+        &["agy", "gemini-mcp", "relay", "default", "off", "--json"],
+    );
+    assert_eq!(code, 1, "{broken_off}");
+    assert_eq!(broken_off["ok"], false);
+    assert_eq!(
+        std::fs::read_to_string(&default_path).unwrap(),
+        "{corrupted json"
     );
 }
 

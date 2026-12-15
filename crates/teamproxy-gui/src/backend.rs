@@ -5079,6 +5079,7 @@ pub enum GeminiAccountsScanOutcome {
         needs_login: usize,
         failed: usize,
         relay: Option<RelayStatus>,
+        relay_warning: Option<String>,
     },
     Unavailable(String),
     Failed(String),
@@ -5163,11 +5164,12 @@ pub(crate) fn read_gemini_accounts(path: &Path) -> Result<Vec<AccountPublicView>
     }
 }
 
-/// Maps the core multi-profile scan result and optional refreshed relay status into the card
-/// outcome.
+/// Maps the core multi-profile scan result and optional refreshed relay status/warning into the
+/// card outcome.
 pub(crate) fn scan_outcome_from_result_with_relay(
     result: Result<ScanResult, GeminiError>,
     relay: Option<RelayStatus>,
+    relay_warning: Option<String>,
 ) -> GeminiAccountsScanOutcome {
     match result {
         Ok(res) => GeminiAccountsScanOutcome::Done {
@@ -5176,6 +5178,7 @@ pub(crate) fn scan_outcome_from_result_with_relay(
             needs_login: res.needs_login,
             failed: res.failed,
             relay,
+            relay_warning,
         },
         Err(e @ GeminiError::EgoUnavailable) => {
             GeminiAccountsScanOutcome::Unavailable(e.to_string())
@@ -5195,7 +5198,7 @@ pub(crate) fn scan_outcome_from_result_with_relay(
 pub(crate) fn scan_outcome_from_result(
     result: Result<ScanResult, GeminiError>,
 ) -> GeminiAccountsScanOutcome {
-    scan_outcome_from_result_with_relay(result, None)
+    scan_outcome_from_result_with_relay(result, None, None)
 }
 
 pub(crate) fn set_gemini_account_enabled_at(
@@ -5224,38 +5227,26 @@ pub(crate) fn read_gemini_relay_default_at(config_dir: &Path) -> RelaySessionSta
     gemini_relay::read_default_state_or_off(config_dir)
 }
 
-/// Persists the global always-relay `enabled` flag under `config_dir`, preserving any existing
-/// `account`, `model`, and `effort` preferences.
+/// Persists the global always-relay `enabled` flag under `config_dir` inside a single locked
+/// read-modify-write, preserving any existing `account`, `model`, and `effort` preferences and
+/// failing without overwriting if the file is unreadable or corrupt.
 pub(crate) fn set_gemini_relay_default_enabled_at(
     config_dir: &Path,
     enabled: bool,
 ) -> Result<RelaySessionState, String> {
-    let prev = gemini_relay::read_default_state(config_dir)
-        .ok()
-        .flatten()
-        .unwrap_or_default();
-    let state = RelaySessionState {
-        enabled,
-        account: prev.account,
-        model: prev.model,
-        effort: prev.effort,
-        updated_at_ms: teamproxy_core::config::now_ms(),
-    };
-    let path = gemini_relay::relay_default_path(config_dir);
-    gemini_relay::write_default_state(config_dir, &state)
-        .map_err(|e| scrub_gemini_error(format!("{e:#}"), &[path.as_path()], "항상 중계 설정"))?;
-    Ok(state)
+    toggle_gemini_relay_default_at(config_dir, Some(enabled))
 }
 
-/// Toggles the global always-relay default under `config_dir` using the same persistence path as
+/// Toggles the global always-relay default under `config_dir` using the same locked core helper as
 /// the card switch. When `target` is `None` (state not yet synced into UI), flips the current
 /// on-disk value.
 pub(crate) fn toggle_gemini_relay_default_at(
     config_dir: &Path,
     target: Option<bool>,
 ) -> Result<RelaySessionState, String> {
-    let enabled = target.unwrap_or_else(|| !read_gemini_relay_default_at(config_dir).enabled);
-    set_gemini_relay_default_enabled_at(config_dir, enabled)
+    let path = gemini_relay::relay_default_path(config_dir);
+    gemini_relay::set_default_enabled_with(config_dir, target, teamproxy_core::config::now_ms())
+        .map_err(|e| scrub_gemini_error(format!("{e:#}"), &[path.as_path()], "항상 중계 설정"))
 }
 
 /// Card status for the Google screen: registration read + EGO installed + saved accounts + relay
@@ -5318,17 +5309,31 @@ pub async fn gemini_accounts_scan() -> GeminiAccountsScanOutcome {
     match teamproxy_core::gemini_mcp::scan_ego_accounts(true).await {
         Ok(scan) => {
             let registry = scan.registry.clone();
-            let relay = tokio::task::spawn_blocking(move || {
-                find_teamproxy_cli_bin().and_then(|exe| {
-                    gemini_relay::refresh_if_installed(&exe, &registry)
-                        .ok()
-                        .flatten()
-                })
+            let (relay, relay_warning) = tokio::task::spawn_blocking(move || {
+                let Some(exe) = find_teamproxy_cli_bin() else {
+                    return (None, None);
+                };
+                let plugin_dir = gemini_relay::default_plugin_dir();
+                let agy_bin = gemini_relay::find_agy_bin();
+                let mut sensitive: Vec<&Path> = vec![plugin_dir.as_path(), exe.as_path()];
+                if let Some(b) = agy_bin.as_deref() {
+                    sensitive.push(b);
+                }
+                match gemini_relay::refresh_if_installed(&exe, &registry) {
+                    Ok(st) => (st, None),
+                    Err(e) => (
+                        None,
+                        Some(scrub_gemini_error(
+                            format!("{e:#}"),
+                            &sensitive,
+                            "중계 플러그인 경로",
+                        )),
+                    ),
+                }
             })
             .await
-            .ok()
-            .flatten();
-            scan_outcome_from_result_with_relay(Ok(scan), relay)
+            .unwrap_or_else(|e| (None, Some(format!("바로가기 갱신 작업 실패: {e}"))));
+            scan_outcome_from_result_with_relay(Ok(scan), relay, relay_warning)
         }
         Err(err) => scan_outcome_from_result(Err(err)),
     }
@@ -7852,6 +7857,7 @@ mod tests {
                 needs_login: 0,
                 failed: 0,
                 relay: None,
+                relay_warning: None,
             }
         );
         let refreshed_relay = RelayStatus {
@@ -7875,6 +7881,7 @@ mod tests {
                 failed: 0,
             }),
             Some(refreshed_relay.clone()),
+            None,
         );
         assert_eq!(
             done_with_relay,
@@ -7884,6 +7891,29 @@ mod tests {
                 needs_login: 0,
                 failed: 0,
                 relay: Some(refreshed_relay),
+                relay_warning: None,
+            }
+        );
+        let done_with_warning = scan_outcome_from_result_with_relay(
+            Ok(ScanResult {
+                registry: AccountsRegistry::default(),
+                total: 0,
+                ready: 0,
+                needs_login: 0,
+                failed: 0,
+            }),
+            None,
+            Some("agy 검증 실패".to_string()),
+        );
+        assert_eq!(
+            done_with_warning,
+            GeminiAccountsScanOutcome::Done {
+                accounts: Vec::new(),
+                ready: 0,
+                needs_login: 0,
+                failed: 0,
+                relay: None,
+                relay_warning: Some("agy 검증 실패".to_string()),
             }
         );
         assert!(matches!(
@@ -7984,5 +8014,17 @@ mod tests {
         let flipped_on = toggle_gemini_relay_default_at(&cfg, None).unwrap();
         assert!(flipped_on.enabled);
         assert_eq!(flipped_on.effort.as_deref(), Some("high"));
+
+        // Corrupt JSON is never overwritten with blank account/model/effort; returns scrubbed Err.
+        let broken_cfg = dir.join("broken-cfg");
+        let broken_path = gemini_relay::relay_default_path(&broken_cfg);
+        std::fs::create_dir_all(broken_path.parent().unwrap()).unwrap();
+        std::fs::write(&broken_path, "{broken json").unwrap();
+        let err = set_gemini_relay_default_enabled_at(&broken_cfg, false).unwrap_err();
+        assert!(!err.contains(&dir.display().to_string()), "path leaked: {err}");
+        assert_eq!(std::fs::read_to_string(&broken_path).unwrap(), "{broken json");
+        let err_tray = toggle_gemini_relay_default_at(&broken_cfg, None).unwrap_err();
+        assert!(!err_tray.contains(&dir.display().to_string()), "path leaked: {err_tray}");
+        assert_eq!(std::fs::read_to_string(&broken_path).unwrap(), "{broken json");
     }
 }
