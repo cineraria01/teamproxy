@@ -211,14 +211,14 @@ fn teamproxy_bin() -> &'static str {
     env!("CARGO_BIN_EXE_teamproxy")
 }
 
-fn run_teamproxy_json(
+fn run_teamproxy(
     home: &Path,
     mcp_config: &Path,
     state_path: &Path,
     log_path: &Path,
     reject_flash_lite: bool,
     args: &[&str],
-) -> (i32, Value) {
+) -> std::process::Output {
     let fake_agy = std::env::current_exe().unwrap();
     let mut cmd = Command::new(teamproxy_bin());
     cmd.args(args)
@@ -244,7 +244,18 @@ fn run_teamproxy_json(
     } else {
         cmd.env_remove(REJECT_FLASH_LITE_ENV);
     }
-    let out = wait_child(cmd.spawn().unwrap());
+    wait_child(cmd.spawn().unwrap())
+}
+
+fn run_teamproxy_json(
+    home: &Path,
+    mcp_config: &Path,
+    state_path: &Path,
+    log_path: &Path,
+    reject_flash_lite: bool,
+    args: &[&str],
+) -> (i32, Value) {
+    let out = run_teamproxy(home, mcp_config, state_path, log_path, reject_flash_lite, args);
     let stdout = String::from_utf8_lossy(&out.stdout);
     let v = serde_json::from_str(stdout.trim()).unwrap_or_else(|e| {
         panic!(
@@ -530,13 +541,41 @@ fn cli_relay_default_with_installed_plugin_and_reinstall_refresh() {
     assert_eq!(st["default"]["account"], "Profile A");
     assert_eq!(st["default"]["model"], "m-pro");
     assert_eq!(st["default"]["effort"], "high");
+    assert_eq!(st["needs_plugin_refresh"], false);
 
-    // 4. Re-running `relay install --json` on an already-installed plugin refreshes staged skills cleanly.
+    // 4. Stale staged plugin (missing `/gemini-web-new`) triggers `needs_plugin_refresh: true`
+    //    and a text refresh hint in `relay status`, then re-running `relay install --json`
+    //    refreshes staged skills cleanly and clears `needs_plugin_refresh`.
     let plugin_dir = relay::plugin_dir(&xdg);
     let skill_on_path = plugin_dir.join("skills").join("gemini-web").join("SKILL.md");
     let skill_off_path = plugin_dir.join("skills").join("gemini-web-off").join("SKILL.md");
+    let skill_new_path = plugin_dir.join("skills").join("gemini-web-new").join("SKILL.md");
     std::fs::write(&skill_on_path, "stale skill on").unwrap();
     std::fs::write(&skill_off_path, "stale skill off").unwrap();
+    std::fs::remove_file(&skill_new_path).unwrap();
+
+    let (code, stale_st) = run_teamproxy_json(
+        home,
+        &mcp_config,
+        &state_path,
+        &log_path,
+        false,
+        &["agy", "gemini-mcp", "relay", "status", "--json"],
+    );
+    assert_eq!(code, 0, "{stale_st}");
+    assert_eq!(stale_st["needs_plugin_refresh"], true);
+    let stale_txt = run_teamproxy(
+        home,
+        &mcp_config,
+        &state_path,
+        &log_path,
+        false,
+        &["agy", "gemini-mcp", "relay", "status"],
+    );
+    assert!(stale_txt.status.success());
+    let stale_stdout = String::from_utf8_lossy(&stale_txt.stdout);
+    assert!(stale_stdout.contains("이전 판입니다"), "{stale_stdout}");
+    assert!(stale_stdout.contains("/gemini-web-new"), "{stale_stdout}");
 
     let (code, reinst) = run_teamproxy_json(
         home,
@@ -550,6 +589,17 @@ fn cli_relay_default_with_installed_plugin_and_reinstall_refresh() {
     assert_eq!(reinst["ok"], true);
     assert_eq!(reinst["relay"]["installed"], true);
     assert_eq!(reinst["relay"]["enabled"], true);
+    assert!(skill_new_path.is_file(), "reinstall restores /gemini-web-new");
+    let (code, fresh_st) = run_teamproxy_json(
+        home,
+        &mcp_config,
+        &state_path,
+        &log_path,
+        false,
+        &["agy", "gemini-mcp", "relay", "status", "--json"],
+    );
+    assert_eq!(code, 0, "{fresh_st}");
+    assert_eq!(fresh_st["needs_plugin_refresh"], false);
 
     let skill_on = std::fs::read_to_string(&skill_on_path).unwrap();
     assert!(

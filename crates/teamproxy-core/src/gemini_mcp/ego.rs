@@ -816,6 +816,12 @@ pub(crate) mod fake {
     /// in the target registry file to reproduce a concurrent edit during `scan_accounts`.
     const DISABLE_ON_PROFILE_ENV: &str = "TEAMPROXY_EGO_FAKE_DISABLE_ON_PROFILE";
     const DISABLE_ACCOUNTS_ENV: &str = "TEAMPROXY_EGO_FAKE_DISABLE_ACCOUNTS";
+    /// When set, mutates a conversation's relay state while `executeSubscription` is in flight
+    /// (`clear` runs `clear_session_thread`; `corrupt` writes malformed JSON) for deterministic
+    /// zero-sleep concurrency and save-failure tests.
+    const TURN_MUTATE_ACTION_ENV: &str = "TEAMPROXY_EGO_FAKE_TURN_MUTATE_ACTION";
+    const TURN_MUTATE_CFG_ENV: &str = "TEAMPROXY_EGO_FAKE_TURN_MUTATE_CFG";
+    const TURN_MUTATE_KEY_ENV: &str = "TEAMPROXY_EGO_FAKE_TURN_MUTATE_KEY";
     pub(crate) const NOISE: &str = "ego-browser debug SECRET-NOISE cookie=abc prompt-echo";
     pub(crate) const NOISE_BYTES: usize = 1024 * 1024;
 
@@ -1153,6 +1159,7 @@ pub(crate) mod fake {
                 | "threadNotFound"
                 | "threadNotFoundCode5"
                 | "threadNotFound404"
+                | "threadCode13ThenFail500"
                 | "freshCode13Fail"
         );
         Some(match scenario {
@@ -1183,6 +1190,16 @@ pub(crate) mod fake {
                         r#"[{"data":{"generate":{"phase":"FAILED","conversationId":"","error":{"code":13}}}}]"#
                             .to_string(),
                     ));
+                }
+                if scenario == "threadCode13ThenFail500" {
+                    return Some(if has_cid {
+                        ok(
+                            r#"[{"data":{"generate":{"phase":"FAILED","conversationId":"","error":{"code":13}}}}]"#
+                                .to_string(),
+                        )
+                    } else {
+                        ok_status(500, String::new(), page_path)
+                    });
                 }
                 if scenario == "threadNotFoundCode5" && has_cid {
                     return Some(ok(
@@ -1255,6 +1272,35 @@ pub(crate) mod fake {
                 let path = PathBuf::from(acc_path);
                 super::super::accounts::AccountsRegistry::set_enabled_at(&path, "Profile A", false)
                     .unwrap();
+            }
+        }
+        if let (Some(action), Some(cfg_dir), Some(conv_key), Some(inp)) = (
+            std::env::var_os(TURN_MUTATE_ACTION_ENV),
+            std::env::var_os(TURN_MUTATE_CFG_ENV),
+            std::env::var_os(TURN_MUTATE_KEY_ENV),
+            input.as_ref(),
+        ) {
+            if inp["op"].as_str() == Some("fetch")
+                && inp["path"]
+                    .as_str()
+                    .is_some_and(|p| p.ends_with("/executeSubscription"))
+            {
+                let cfg = PathBuf::from(cfg_dir);
+                let key = conv_key.to_string_lossy();
+                match action.to_str() {
+                    Some("clear") => {
+                        let _ = super::super::relay::clear_session_thread(&cfg, &key, 999);
+                    }
+                    Some("corrupt") => {
+                        if let Some(safe) = super::super::relay::normalize_conversation_key(&key) {
+                            let state_dir = super::super::relay::relay_state_dir(&cfg);
+                            let _ = std::fs::create_dir_all(&state_dir);
+                            let path = super::super::relay::session_state_path(&state_dir, &safe);
+                            let _ = std::fs::write(path, "{corrupted-mid-turn");
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
         if scenario == "hang" {
@@ -1352,6 +1398,26 @@ pub(crate) mod fake {
                 DISABLE_ACCOUNTS_ENV.into(),
                 accounts_path.to_string_lossy().into_owned(),
             ));
+        }
+
+        /// While `executeSubscription` is in flight, mutate `conv_key`'s relay state under
+        /// `config_dir` (`"clear"` runs `clear_session_thread`; `"corrupt"` writes malformed JSON).
+        pub(crate) fn mutate_session_on_turn(
+            &mut self,
+            action: &str,
+            config_dir: &std::path::Path,
+            conv_key: &str,
+        ) {
+            self.transport
+                .extra_env
+                .push((TURN_MUTATE_ACTION_ENV.into(), action.into()));
+            self.transport.extra_env.push((
+                TURN_MUTATE_CFG_ENV.into(),
+                config_dir.to_string_lossy().into_owned(),
+            ));
+            self.transport
+                .extra_env
+                .push((TURN_MUTATE_KEY_ENV.into(), conv_key.into()));
         }
     }
 }

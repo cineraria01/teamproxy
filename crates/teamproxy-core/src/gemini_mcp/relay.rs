@@ -194,6 +194,69 @@ fn refuse_symlinks(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// On-disk representation of `<state_dir>/<safe_key>.json`.
+///
+/// An explicit per-conversation preference always stores `"enabled": true|false` (matching all
+/// legacy files). A thread-only record written by a Gemini Web turn when no per-conversation
+/// preference exists omits `"enabled"`, `"account"`, `"model"`, and `"effort"`, so the global
+/// always-relay default (`gemini-relay-default.json`) continues to take effect dynamically until
+/// the user sets an explicit per-conversation override (`relay on|off|effort`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct RelayStateWire {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    thread: Option<RelayThreadState>,
+    #[serde(default)]
+    updated_at_ms: i64,
+}
+
+impl RelayStateWire {
+    fn has_preference(&self) -> bool {
+        self.enabled.is_some()
+    }
+
+    fn from_explicit(state: &RelaySessionState) -> Self {
+        Self {
+            enabled: Some(state.enabled),
+            account: state.account.clone(),
+            model: state.model.clone(),
+            effort: state.effort.clone(),
+            thread: state.thread.clone(),
+            updated_at_ms: state.updated_at_ms,
+        }
+    }
+
+    fn thread_only(thread: RelayThreadState, updated_at_ms: i64) -> Self {
+        Self {
+            enabled: None,
+            account: None,
+            model: None,
+            effort: None,
+            thread: Some(thread),
+            updated_at_ms,
+        }
+    }
+
+    fn into_session_state(self) -> RelaySessionState {
+        RelaySessionState {
+            enabled: self.enabled.unwrap_or(false),
+            account: self.account,
+            model: self.model,
+            effort: self.effort,
+            thread: self.thread,
+            updated_at_ms: self.updated_at_ms,
+        }
+    }
+}
+
 fn read_state_file(path: &Path) -> Result<Option<RelaySessionState>> {
     refuse_symlinks(path)?;
     let text = match std::fs::read_to_string(path) {
@@ -211,6 +274,31 @@ fn read_state_file(path: &Path) -> Result<Option<RelaySessionState>> {
     Ok(Some(state))
 }
 
+fn read_session_wire(path: &Path) -> Result<Option<RelayStateWire>> {
+    refuse_symlinks(path)?;
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => bail!("중계 상태 파일을 읽지 못했습니다"),
+    };
+    let wire: RelayStateWire = serde_json::from_str(&text).map_err(|e| {
+        anyhow!(
+            "중계 상태 파일이 올바른 JSON이 아닙니다 ({}행 {}열)",
+            e.line(),
+            e.column()
+        )
+    })?;
+    if wire.enabled.is_none()
+        && (wire.thread.is_none()
+            || wire.account.is_some()
+            || wire.model.is_some()
+            || wire.effort.is_some())
+    {
+        bail!("중계 상태 파일이 올바른 JSON이 아닙니다 (enabled 또는 thread 필드가 필요합니다)");
+    }
+    Ok(Some(wire))
+}
+
 fn write_state_file_unlocked(path: &Path, state: &RelaySessionState) -> Result<()> {
     refuse_symlinks(path)?;
     let mut text = serde_json::to_string_pretty(state)
@@ -219,6 +307,25 @@ fn write_state_file_unlocked(path: &Path, state: &RelaySessionState) -> Result<(
     teamproxy_platform::write_atomic_file(path, text.as_bytes(), true)
         .map_err(|_| anyhow!("중계 상태 파일을 저장하지 못했습니다"))?;
     Ok(())
+}
+
+fn write_session_wire_unlocked(path: &Path, wire: &RelayStateWire) -> Result<()> {
+    refuse_symlinks(path)?;
+    let mut text = serde_json::to_string_pretty(wire)
+        .map_err(|_| anyhow!("중계 상태를 JSON으로 직렬화하지 못했습니다"))?;
+    text.push('\n');
+    teamproxy_platform::write_atomic_file(path, text.as_bytes(), true)
+        .map_err(|_| anyhow!("중계 상태 파일을 저장하지 못했습니다"))?;
+    Ok(())
+}
+
+fn remove_session_file_unlocked(path: &Path) -> Result<()> {
+    refuse_symlinks(path)?;
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => bail!("중계 상태 파일을 정리하지 못했습니다"),
+    }
 }
 
 fn write_state_file(path: &Path, state: &RelaySessionState) -> Result<()> {
@@ -239,7 +346,8 @@ pub fn read_session_state(state_dir: &Path, raw_key: &str) -> Result<Option<Rela
     let Some(safe_key) = normalize_conversation_key(raw_key) else {
         return Ok(None);
     };
-    read_state_file(&session_state_path(state_dir, &safe_key))
+    Ok(read_session_wire(&session_state_path(state_dir, &safe_key))?
+        .map(RelayStateWire::into_session_state))
 }
 
 /// Persist `state` for `raw_key` atomically with `0600` permissions under the shared file lock.
@@ -249,10 +357,8 @@ pub fn write_session_state(
     raw_key: &str,
     state: &RelaySessionState,
 ) -> Result<String> {
-    let Some(safe_key) = normalize_conversation_key(raw_key) else {
-        bail!("대화 키(conversation_key)가 비어 있어 중계 상태를 저장할 수 없습니다.");
-    };
-    write_state_file(&session_state_path(state_dir, &safe_key), state)?;
+    let (safe_key, path, _lock) = lock_session_state_file(state_dir, raw_key)?;
+    write_session_wire_unlocked(&path, &RelayStateWire::from_explicit(state))?;
     Ok(safe_key)
 }
 
@@ -356,7 +462,7 @@ pub fn set_session_on_with(
     updated_at_ms: i64,
 ) -> Result<(String, RelaySessionState)> {
     let (safe_key, path, _lock) = lock_session_state_file(state_dir, raw_key)?;
-    let prev = read_state_file(&path)?;
+    let prev = read_session_wire(&path)?;
     let next = RelaySessionState {
         enabled: true,
         account,
@@ -365,7 +471,7 @@ pub fn set_session_on_with(
         thread: prev.and_then(|p| p.thread),
         updated_at_ms,
     };
-    write_state_file_unlocked(&path, &next)?;
+    write_session_wire_unlocked(&path, &RelayStateWire::from_explicit(&next))?;
     Ok((safe_key, next))
 }
 
@@ -379,55 +485,117 @@ pub fn set_session_off_with(
     updated_at_ms: i64,
 ) -> Result<(String, RelaySessionState)> {
     let (safe_key, path, _lock) = lock_session_state_file(state_dir, raw_key)?;
-    let prev = read_state_file(&path)?.unwrap_or_default();
+    let prev = read_session_wire(&path)?;
+    let (account, model, effort, thread) = match prev {
+        Some(p) if p.has_preference() => (p.account, p.model, p.effort, p.thread),
+        Some(p) => (None, None, None, p.thread),
+        None => (None, None, None, None),
+    };
     let next = RelaySessionState {
         enabled: false,
-        account: prev.account,
-        model: prev.model,
-        effort: prev.effort,
-        thread: prev.thread,
+        account,
+        model,
+        effort,
+        thread,
         updated_at_ms,
     };
-    write_state_file_unlocked(&path, &next)?;
+    write_session_wire_unlocked(&path, &RelayStateWire::from_explicit(&next))?;
     Ok((safe_key, next))
 }
 
+fn persist_thread_wire_unlocked(
+    path: &Path,
+    existing: Option<RelayStateWire>,
+    thread: Option<RelayThreadState>,
+    updated_at_ms: i64,
+) -> Result<RelaySessionState> {
+    match existing {
+        Some(prev) if prev.has_preference() => {
+            let next = RelaySessionState {
+                enabled: prev.enabled.unwrap_or(false),
+                account: prev.account,
+                model: prev.model,
+                effort: prev.effort,
+                thread,
+                updated_at_ms,
+            };
+            write_session_wire_unlocked(path, &RelayStateWire::from_explicit(&next))?;
+            Ok(next)
+        }
+        other => match thread {
+            Some(next_thread) => {
+                let wire = RelayStateWire::thread_only(next_thread, updated_at_ms);
+                write_session_wire_unlocked(path, &wire)?;
+                Ok(wire.into_session_state())
+            }
+            None => {
+                if other.is_some() {
+                    remove_session_file_unlocked(path)?;
+                }
+                Ok(RelaySessionState {
+                    updated_at_ms,
+                    ..Default::default()
+                })
+            }
+        },
+    }
+}
+
 /// Atomically update only the persisted Gemini web thread tuple for one conversation under the
-/// shared file lock, preserving its existing `enabled`, `account`, `model`, and `effort` (or
-/// seeding them from `default_path` when no session file exists yet).
+/// shared file lock.
+///
+/// - Preserves any explicit per-conversation `enabled`, `account`, `model`, and `effort`.
+/// - When no explicit per-conversation preference exists, writes a thread-only file (omitting
+///   `enabled`/`account`/`model`/`effort`) so the global always-relay default keeps taking effect
+///   dynamically when toggled or edited, and removes a thread-only file when clearing to `None`.
 ///
 /// Refuses blank keys, symlinks, and malformed existing JSON without overwriting.
 pub fn save_session_thread_with(
     state_dir: &Path,
-    default_path: Option<&Path>,
     raw_key: &str,
     thread: Option<RelayThreadState>,
     updated_at_ms: i64,
 ) -> Result<(String, RelaySessionState)> {
     let (safe_key, path, _lock) = lock_session_state_file(state_dir, raw_key)?;
-    let existing = read_state_file(&path)?;
-    let base = match existing {
-        Some(prev) => prev,
-        None => read_default_seed_without_thread(default_path),
-    };
-    let next = RelaySessionState {
-        enabled: base.enabled,
-        account: base.account,
-        model: base.model,
-        effort: base.effort,
-        thread,
-        updated_at_ms,
-    };
-    write_state_file_unlocked(&path, &next)?;
+    let existing = read_session_wire(&path)?;
+    let next = persist_thread_wire_unlocked(&path, existing, thread, updated_at_ms)?;
     Ok((safe_key, next))
 }
 
-/// Clear only the persisted Gemini web thread tuple for one conversation while keeping `enabled`,
-/// `account`, `model`, and `effort` intact.
+/// Atomically update only the persisted Gemini web thread tuple when the on-disk thread still
+/// matches `expected_thread` (preventing an in-flight turn from reviving a thread cleared
+/// concurrently by `relay new`).
 ///
-/// Returns `(safe_key, cleared, state)`. When no per-conversation state file exists yet, does
-/// **not** create one (so the global always-relay default keeps taking effect) and returns
-/// `(safe_key, false, default_or_off)`. Refuses blank keys, symlinks, and malformed JSON.
+/// Returns `(safe_key, applied)` where `applied` is `false` when the on-disk thread changed
+/// concurrently and the write was skipped. Never copies or freezes the global always-relay
+/// default into the per-conversation file.
+pub fn save_session_thread_if_unchanged(
+    state_dir: &Path,
+    raw_key: &str,
+    expected_thread: Option<&RelayThreadState>,
+    thread: Option<RelayThreadState>,
+    updated_at_ms: i64,
+) -> Result<(String, bool)> {
+    let (safe_key, path, _lock) = lock_session_state_file(state_dir, raw_key)?;
+    let existing = read_session_wire(&path)?;
+    let current_thread = existing.as_ref().and_then(|w| w.thread.as_ref());
+    if current_thread != expected_thread {
+        return Ok((safe_key, false));
+    }
+    let _ = persist_thread_wire_unlocked(&path, existing, thread, updated_at_ms)?;
+    Ok((safe_key, true))
+}
+
+/// Clear only the persisted Gemini web thread tuple for one conversation while keeping explicit
+/// `enabled`, `account`, `model`, and `effort` intact.
+///
+/// Returns `(safe_key, cleared, state)`.
+/// - When no per-conversation file exists yet, does **not** create one and returns
+///   `(safe_key, false, default_or_off)`.
+/// - When the file only stores a thread tuple (no explicit per-conversation preference), removes
+///   the file so the global always-relay default keeps taking effect and returns
+///   `(safe_key, had_thread, default_or_off)`.
+/// - Refuses blank keys, symlinks, and malformed JSON.
 pub fn clear_session_thread_with(
     state_dir: &Path,
     default_path: Option<&Path>,
@@ -438,7 +606,7 @@ pub fn clear_session_thread_with(
         bail!("대화 키(conversation_key)가 비어 있어 중계 상태를 저장할 수 없습니다.");
     };
     let path = session_state_path(state_dir, &safe_key);
-    if read_state_file(&path)?.is_none() {
+    if read_session_wire(&path)?.is_none() {
         return Ok((safe_key, false, read_default_seed_without_thread(default_path)));
     }
     let parent = path
@@ -448,19 +616,27 @@ pub fn clear_session_thread_with(
         .map_err(|_| anyhow!("중계 상태 폴더를 만들지 못했습니다"))?;
     let _lock = crate::config::acquire_config_lock(&path, LOCK_TIMEOUT)
         .map_err(|_| anyhow!("중계 상태 파일 잠금을 열지 못해 저장하지 않았습니다"))?;
-    let Some(prev) = read_state_file(&path)? else {
+    let Some(prev) = read_session_wire(&path)? else {
         return Ok((safe_key, false, read_default_seed_without_thread(default_path)));
     };
     let had_thread = prev.thread.is_some();
+    if !prev.has_preference() {
+        remove_session_file_unlocked(&path)?;
+        return Ok((
+            safe_key,
+            had_thread,
+            read_default_seed_without_thread(default_path),
+        ));
+    }
     let next = RelaySessionState {
-        enabled: prev.enabled,
+        enabled: prev.enabled.unwrap_or(false),
         account: prev.account,
         model: prev.model,
         effort: prev.effort,
         thread: None,
         updated_at_ms,
     };
-    write_state_file_unlocked(&path, &next)?;
+    write_session_wire_unlocked(&path, &RelayStateWire::from_explicit(&next))?;
     Ok((safe_key, had_thread, next))
 }
 
@@ -480,8 +656,8 @@ pub fn clear_session_thread(
 
 /// Update only the reasoning `effort` of one conversation, preserving its existing `enabled`,
 /// `account`, `model`, and Gemini web thread tuple (or seeding `enabled`, `account`, and `model`
-/// from `default_path` when the conversation has no state file yet — never silently enabling a
-/// conversation whose state or global default is OFF).
+/// from `default_path` when the conversation has no explicit per-conversation preference yet —
+/// never silently enabling a conversation whose state or global default is OFF).
 ///
 /// Rejects empty or unrecognized effort values, empty conversation keys, symlinks, and malformed
 /// state files.
@@ -497,10 +673,14 @@ pub fn update_session_effort_with(
         .as_str()
         .to_string();
     let (safe_key, path, _lock) = lock_session_state_file(state_dir, raw_key)?;
-    let existing = read_state_file(&path)?;
+    let existing = read_session_wire(&path)?;
     let base = match existing {
-        Some(prev) => prev,
-        None => read_default_seed_without_thread(default_path),
+        Some(prev) if prev.has_preference() => prev.into_session_state(),
+        other => {
+            let mut seeded = read_default_seed_without_thread(default_path);
+            seeded.thread = other.and_then(|p| p.thread);
+            seeded
+        }
     };
     let next = RelaySessionState {
         enabled: base.enabled,
@@ -510,7 +690,7 @@ pub fn update_session_effort_with(
         thread: base.thread,
         updated_at_ms,
     };
-    write_state_file_unlocked(&path, &next)?;
+    write_session_wire_unlocked(&path, &RelayStateWire::from_explicit(&next))?;
     Ok((safe_key, next))
 }
 
@@ -2062,6 +2242,34 @@ pub fn uninstall() -> Result<RelayStatus> {
     uninstall_with(&teamproxy_platform::default_config_dir(), &runner)
 }
 
+/// Return `true` when the staged relay plugin files under `config_dir` are older than this
+/// binary (missing the `/gemini-web-new` skill or recording a different `plugin.json` version),
+/// so `relay status` can advise refreshing an already-installed plugin after an upgrade.
+pub fn staged_plugin_needs_refresh(config_dir: &Path) -> bool {
+    let dir = plugin_dir(config_dir);
+    if refuse_symlinks(&dir).is_err() {
+        return false;
+    }
+    let new_skill = dir.join("skills").join(BASE_SKILL_NEW).join("SKILL.md");
+    if refuse_symlinks(&new_skill).is_err() {
+        return false;
+    }
+    if !new_skill.is_file() {
+        return true;
+    }
+    let manifest_path = dir.join("plugin.json");
+    if refuse_symlinks(&manifest_path).is_err() {
+        return false;
+    }
+    let Ok(text) = std::fs::read_to_string(&manifest_path) else {
+        return true;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&text) else {
+        return true;
+    };
+    val.get("version").and_then(Value::as_str) != Some(env!("CARGO_PKG_VERSION"))
+}
+
 /// Inspect the relay plugin status using the default config dir and detected `agy` binary.
 pub fn status() -> RelayStatus {
     let config_dir = teamproxy_platform::default_config_dir();
@@ -2297,17 +2505,18 @@ pub fn handle_pre_invocation_with_default(
         return json!({});
     };
 
-    let (effective, from_default) = match read_session_state(state_dir, &safe_key) {
-        Ok(Some(session)) => (Some(session), false),
-        Ok(None) => {
-            let def = default_path
-                .and_then(|p| read_state_file(p).ok().flatten())
-                .filter(|s| s.enabled);
-            let is_def = def.is_some();
-            (def, is_def)
-        }
-        Err(_) => (None, false),
-    };
+    let (effective, from_default) =
+        match read_session_wire(&session_state_path(state_dir, &safe_key)) {
+            Ok(Some(wire)) if wire.has_preference() => (Some(wire.into_session_state()), false),
+            Ok(Some(_)) | Ok(None) => {
+                let def = default_path
+                    .and_then(|p| read_state_file(p).ok().flatten())
+                    .filter(|s| s.enabled);
+                let is_def = def.is_some();
+                (def, is_def)
+            }
+            Err(_) => (None, false),
+        };
     if let Some(kind) = classify_gemini_web_slash_cmd(last_input) {
         return inject_system_message(format_slash_context(
             &safe_key,
@@ -4447,14 +4656,14 @@ mod tests {
     }
 
     #[test]
-    fn save_session_thread_preserves_fields_inherits_default_and_refuses_broken_or_symlinks() {
+    fn save_session_thread_keeps_default_dynamic_preserves_explicit_and_refuses_broken_or_symlinks() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = dir.path();
         let dir_str = cfg.to_string_lossy().to_string();
         let state_dir = relay_state_dir(cfg);
         let default_path = relay_default_path(cfg);
 
-        // 1) Existing session file preserves enabled/account/model/effort while updating thread.
+        // 1) Existing explicit session file preserves enabled/account/model/effort while updating thread.
         write_session_state(
             &state_dir,
             "conv-keep",
@@ -4469,14 +4678,8 @@ mod tests {
         )
         .unwrap();
         let t1 = sample_thread("c_1", "r_1", "rc_1");
-        let (k1, saved1) = save_session_thread_with(
-            &state_dir,
-            Some(&default_path),
-            "conv-keep",
-            Some(t1.clone()),
-            200,
-        )
-        .unwrap();
+        let (k1, saved1) =
+            save_session_thread_with(&state_dir, "conv-keep", Some(t1.clone()), 200).unwrap();
         assert_eq!(k1, "conv-keep");
         assert!(saved1.enabled);
         assert_eq!(saved1.account.as_deref(), Some("Profile A"));
@@ -4488,7 +4691,10 @@ mod tests {
         assert_ne!(teamproxy_platform::file_is_private(&p1), Some(false));
         assert!(!PathBuf::from(format!("{}.lock", p1.display())).exists());
 
-        // 2) Missing session file + global default ON -> inherits enabled=true & default options.
+        // 2) Finding 1 (ON -> save thread -> default changed -> OFF):
+        //    Saving a thread when no explicit per-conversation preference exists writes ONLY
+        //    `thread` + `updatedAtMs` (never freezing `enabled`/`account`/`model`/`effort`), so
+        //    the hook follows global default edits and stops relaying once default is turned OFF.
         write_default_state(
             cfg,
             &RelaySessionState {
@@ -4502,77 +4708,151 @@ mod tests {
         )
         .unwrap();
         let t2 = sample_thread("c_2", "r_2", "rc_2");
-        let (_, saved_on) = save_session_thread_with(
+        let (k2, saved_thread_only) =
+            save_session_thread_with(&state_dir, "conv-default-dyn", Some(t2.clone()), 300)
+                .unwrap();
+        assert_eq!(saved_thread_only.thread.as_ref(), Some(&t2));
+        let raw_disk = std::fs::read_to_string(session_state_path(&state_dir, &k2)).unwrap();
+        let disk_json: Value = serde_json::from_str(&raw_disk).unwrap();
+        assert!(disk_json.get("enabled").is_none(), "must not freeze enabled: {raw_disk}");
+        assert!(disk_json.get("account").is_none(), "must not freeze account: {raw_disk}");
+        assert!(disk_json.get("model").is_none(), "must not freeze model: {raw_disk}");
+        assert!(disk_json.get("effort").is_none(), "must not freeze effort: {raw_disk}");
+        assert_eq!(disk_json["thread"]["conversationId"], "c_2");
+
+        let hook_payload = json!({
+            "conversationId": "conv-default-dyn",
+            "invocationNum": 0,
+            "lastUserInput": "다음 질문"
+        })
+        .to_string();
+        let out_on = handle_pre_invocation_with_default(
             &state_dir,
             Some(&default_path),
-            "conv-from-def-on",
-            Some(t2.clone()),
-            300,
-        )
-        .unwrap();
-        assert!(saved_on.enabled);
-        assert_eq!(saved_on.account.as_deref(), Some("Def Account"));
-        assert_eq!(saved_on.model.as_deref(), Some("id-carbon"));
-        assert_eq!(saved_on.effort.as_deref(), Some("deep"));
-        assert_eq!(saved_on.thread.as_ref(), Some(&t2));
+            &hook_payload,
+            None,
+        );
+        let msg_on = out_on["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .expect("must still relay via global default");
+        assert!(msg_on.contains("source=default"), "{msg_on}");
+        assert!(msg_on.contains("model=id-carbon"), "{msg_on}");
 
-        // 3) Missing session file + global default OFF -> inherits enabled=false.
+        // Global default model change is picked up immediately by the existing conversation.
         write_default_state(
             cfg,
             &RelaySessionState {
-                enabled: false,
-                account: Some("Def Off Acc".to_string()),
-                model: Some("id-auto".to_string()),
+                enabled: true,
+                account: Some("Def Account 2".to_string()),
+                model: Some("id-neon".to_string()),
                 effort: Some("low".to_string()),
                 thread: None,
-                updated_at_ms: 160,
+                updated_at_ms: 320,
             },
         )
         .unwrap();
-        let t3 = sample_thread("c_3", "r_3", "rc_3");
-        let (_, saved_off) = save_session_thread_with(
+        let out_edited = handle_pre_invocation_with_default(
             &state_dir,
             Some(&default_path),
-            "conv-from-def-off",
-            Some(t3.clone()),
-            400,
-        )
-        .unwrap();
-        assert!(!saved_off.enabled);
-        assert_eq!(saved_off.account.as_deref(), Some("Def Off Acc"));
-        assert_eq!(saved_off.model.as_deref(), Some("id-auto"));
-        assert_eq!(saved_off.effort.as_deref(), Some("low"));
-        assert_eq!(saved_off.thread.as_ref(), Some(&t3));
-
-        // 4) Missing session file + no default path -> enabled=false.
-        let (_, saved_nodef) = save_session_thread_with(
-            &state_dir,
+            &hook_payload,
             None,
-            "conv-no-def",
-            Some(t3.clone()),
-            450,
+        );
+        let msg_edited = out_edited["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .expect("must reflect updated global default");
+        assert!(msg_edited.contains("source=default"), "{msg_edited}");
+        assert!(msg_edited.contains("model=id-neon"), "{msg_edited}");
+
+        // Turning global always-relay OFF stops relaying for this conversation immediately.
+        set_default_enabled_with(cfg, Some(false), 350).unwrap();
+        let out_off = handle_pre_invocation_with_default(
+            &state_dir,
+            Some(&default_path),
+            &hook_payload,
+            None,
+        );
+        assert_eq!(
+            out_off,
+            json!({}),
+            "turning global always-relay OFF must stop relaying thread-only conversations"
+        );
+
+        // 3) Reverse direction (default OFF -> save thread -> default ON -> hook relays via default).
+        let t3 = sample_thread("c_3", "r_3", "rc_3");
+        save_session_thread_with(&state_dir, "conv-off-then-on", Some(t3.clone()), 400).unwrap();
+        let rev_payload = json!({
+            "conversationId": "conv-off-then-on",
+            "invocationNum": 0,
+            "lastUserInput": "안녕"
+        })
+        .to_string();
+        assert_eq!(
+            handle_pre_invocation_with_default(&state_dir, Some(&default_path), &rev_payload, None),
+            json!({})
+        );
+        set_default_enabled_with(cfg, Some(true), 450).unwrap();
+        let rev_on =
+            handle_pre_invocation_with_default(&state_dir, Some(&default_path), &rev_payload, None);
+        let rev_msg = rev_on["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .expect("turning global always-relay ON must relay thread-only conversations");
+        assert!(rev_msg.contains("source=default"), "{rev_msg}");
+
+        // 4) update_session_effort on a thread-only file seeds from global default and preserves thread.
+        let (_, eff_seeded) =
+            update_session_effort(cfg, "conv-off-then-on", "deep", 460).unwrap();
+        assert!(eff_seeded.enabled, "inherits enabled=true from active global default");
+        assert_eq!(eff_seeded.model.as_deref(), Some("id-neon"));
+        assert_eq!(eff_seeded.effort.as_deref(), Some("deep"));
+        assert_eq!(eff_seeded.thread.as_ref(), Some(&t3));
+
+        // 5) save_session_thread_if_unchanged skips write when on-disk thread changed concurrently.
+        let t4 = sample_thread("c_4", "r_4", "rc_4");
+        save_session_thread_with(&state_dir, "conv-cas", Some(t1.clone()), 470).unwrap();
+        let (_, applied_mismatch) = save_session_thread_if_unchanged(
+            &state_dir,
+            "conv-cas",
+            Some(&t2),
+            Some(t4.clone()),
+            480,
         )
         .unwrap();
-        assert!(!saved_nodef.enabled);
-        assert_eq!(saved_nodef.thread.as_ref(), Some(&t3));
+        assert!(!applied_mismatch, "stale expected thread must not overwrite");
+        assert_eq!(
+            read_session_state(&state_dir, "conv-cas").unwrap().unwrap().thread.as_ref(),
+            Some(&t1)
+        );
+        let (_, applied_match) = save_session_thread_if_unchanged(
+            &state_dir,
+            "conv-cas",
+            Some(&t1),
+            Some(t4.clone()),
+            490,
+        )
+        .unwrap();
+        assert!(applied_match);
+        assert_eq!(
+            read_session_state(&state_dir, "conv-cas").unwrap().unwrap().thread.as_ref(),
+            Some(&t4)
+        );
 
-        // 5) Broken JSON is never overwritten and returns an error without leaking paths.
+        // 6) Broken JSON and empty `{}` JSON are rejected without overwriting and without leaking paths.
         let broken_path = session_state_path(&state_dir, "conv-broken");
         std::fs::write(&broken_path, "{broken").unwrap();
-        let err = save_session_thread_with(
-            &state_dir,
-            Some(&default_path),
-            "conv-broken",
-            Some(t1.clone()),
-            500,
-        )
-        .unwrap_err()
-        .to_string();
+        let err = save_session_thread_with(&state_dir, "conv-broken", Some(t1.clone()), 500)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("JSON"), "{err}");
         assert!(!err.contains(&dir_str), "{err}");
         assert_eq!(std::fs::read_to_string(&broken_path).unwrap(), "{broken");
 
-        // 6) Symlinked session file is refused without touching target.
+        let empty_obj_path = session_state_path(&state_dir, "conv-empty-obj");
+        std::fs::write(&empty_obj_path, "{}").unwrap();
+        assert!(read_session_state(&state_dir, "conv-empty-obj").is_err());
+        assert!(save_session_thread_with(&state_dir, "conv-empty-obj", Some(t1.clone()), 510).is_err());
+        assert_eq!(std::fs::read_to_string(&empty_obj_path).unwrap(), "{}");
+
+        // 7) Symlinked session file is refused without touching target.
         let real_target = cfg.join("real-thread-target.json");
         std::fs::write(&real_target, r#"{"enabled":false}"#).unwrap();
         let linked = teamproxy_platform::create_multicall_link(
@@ -4582,15 +4862,9 @@ mod tests {
         )
         .unwrap();
         if std::fs::symlink_metadata(&linked).is_ok_and(|m| m.file_type().is_symlink()) {
-            let err = save_session_thread_with(
-                &state_dir,
-                Some(&default_path),
-                "sym-thread",
-                Some(t1),
-                600,
-            )
-            .unwrap_err()
-            .to_string();
+            let err = save_session_thread_with(&state_dir, "sym-thread", Some(t1), 600)
+                .unwrap_err()
+                .to_string();
             assert!(err.contains("심볼릭 링크"), "{err}");
             assert!(!err.contains(&dir_str), "{err}");
             assert_eq!(
@@ -4605,17 +4879,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cfg = dir.path();
         let state_dir = relay_state_dir(cfg);
-        let default_path = relay_default_path(cfg);
 
         let thread = sample_thread("c_keep", "r_keep", "rc_keep");
-        save_session_thread_with(
-            &state_dir,
-            Some(&default_path),
-            "conv-preserve",
-            Some(thread.clone()),
-            100,
-        )
-        .unwrap();
+        save_session_thread_with(&state_dir, "conv-preserve", Some(thread.clone()), 100).unwrap();
 
         // 1) set_session_on_with switches model/account/effort while preserving existing thread.
         let (key_on, after_on) = set_session_on_with(
@@ -4768,11 +5034,56 @@ mod tests {
         assert_eq!(next_again.model.as_deref(), Some("id-carbon"));
         assert_eq!(next_again.thread, None);
 
-        // 4) Broken JSON is rejected without overwriting.
+        // 4) Thread-only file cleared via relay new removes the file and keeps global default active.
+        let thread_only = sample_thread("c_only", "r_only", "rc_only");
+        save_session_thread_with(&state_dir, "conv-thread-only", Some(thread_only), 450).unwrap();
+        let to_path = session_state_path(&state_dir, "conv-thread-only");
+        assert!(to_path.exists());
+        let (_, cleared_to, state_to) =
+            clear_session_thread(cfg, "conv-thread-only", 460).unwrap();
+        assert!(cleared_to);
+        assert!(state_to.enabled, "reports effective global default state");
+        assert_eq!(state_to.account.as_deref(), Some("Global Acc"));
+        assert_eq!(state_to.thread, None);
+        assert!(!to_path.exists(), "thread-only file is removed on clear");
+        let (_, cleared_to_again, _) =
+            clear_session_thread(cfg, "conv-thread-only", 470).unwrap();
+        assert!(!cleared_to_again);
+
+        // 5) Broken JSON is rejected without overwriting.
         let broken = session_state_path(&state_dir, "conv-broken");
         std::fs::write(&broken, "{not json").unwrap();
         assert!(clear_session_thread(cfg, "conv-broken", 500).is_err());
         assert_eq!(std::fs::read_to_string(&broken).unwrap(), "{not json");
+    }
+
+    #[test]
+    fn staged_plugin_needs_refresh_detects_missing_new_skill_and_version_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path();
+        let exe = fake_exe(cfg);
+        let pdir = plugin_dir(cfg);
+
+        // Empty staging dir -> needs refresh.
+        assert!(staged_plugin_needs_refresh(cfg));
+
+        // Freshly staged plugin matches current binary version and includes /gemini-web-new.
+        let runner = FakeAgyRunner::new();
+        install_with_models(cfg, &exe, &runner, &[]).unwrap();
+        assert!(!staged_plugin_needs_refresh(cfg));
+
+        // Older version in plugin.json -> needs refresh.
+        let manifest = pdir.join("plugin.json");
+        let original = std::fs::read_to_string(&manifest).unwrap();
+        let outdated = original.replace(env!("CARGO_PKG_VERSION"), "0.0.1");
+        std::fs::write(&manifest, outdated).unwrap();
+        assert!(staged_plugin_needs_refresh(cfg));
+
+        // Restoring version but removing /gemini-web-new skill (same version upgrade) -> needs refresh.
+        std::fs::write(&manifest, original).unwrap();
+        assert!(!staged_plugin_needs_refresh(cfg));
+        std::fs::remove_file(pdir.join("skills").join(BASE_SKILL_NEW).join("SKILL.md")).unwrap();
+        assert!(staged_plugin_needs_refresh(cfg));
     }
 
     #[test]

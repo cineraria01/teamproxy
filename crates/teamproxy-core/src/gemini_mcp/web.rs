@@ -143,7 +143,14 @@ pub struct GeminiWeb {
     transport: EgoTransport,
     accounts_path: Option<PathBuf>,
     relay_state_dir: Option<PathBuf>,
-    relay_default_path: Option<PathBuf>,
+}
+
+/// Thread-continuation context passed into [`GeminiWeb::send_turn_with_continuation`].
+struct TurnThreadCtx<'a> {
+    continuation: Option<ThreadContinuation>,
+    expected_thread: Option<RelayThreadState>,
+    initial_reason: Option<String>,
+    safe_conversation_key: Option<&'a str>,
 }
 
 /// The page context and operating mode of one operation.
@@ -469,26 +476,39 @@ fn find_pinned_account<'a>(
     None
 }
 
-fn is_thread_not_found_codes(codes: &[i64], had_conversation_id: bool) -> bool {
-    codes.contains(&5) || codes.contains(&10) || (codes.contains(&13) && !had_conversation_id)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ThreadResetKind {
+    /// Confirmed missing/deleted (`HTTP 404`, gRPC `5` NOT_FOUND, Bard `10` OPEN_CONVERSATION_NOT_FOUND).
+    DefiniteMissing,
+    /// Measured Gemini Web response on `/agent` and `/app` when continuing a deleted/expired
+    /// conversation (`code 13` with empty `conversationId` and zero text). Because `code 13` is
+    /// also a generic internal error, we do not wipe the saved thread before the single fresh
+    /// retry succeeds.
+    InternalEmptyCid,
 }
 
-fn is_thread_not_found_failure(failure: &DecodeFailure) -> bool {
-    matches!(failure.error, GeminiError::Upstream { .. })
-        && !failure.had_text
-        && is_thread_not_found_codes(&failure.error_codes, failure.had_conversation_id)
+fn classify_thread_not_found_failure(failure: &DecodeFailure) -> Option<ThreadResetKind> {
+    if !matches!(failure.error, GeminiError::Upstream { .. }) || failure.had_text {
+        return None;
+    }
+    if failure.error_codes.contains(&5) || failure.error_codes.contains(&10) {
+        return Some(ThreadResetKind::DefiniteMissing);
+    }
+    if failure.error_codes.contains(&13) && !failure.had_conversation_id {
+        return Some(ThreadResetKind::InternalEmptyCid);
+    }
+    None
 }
 
 impl GeminiWeb {
     /// The Gemini web over the installed `ego-browser` (found without any network or browser
     /// action; [`GeminiError::EgoUnavailable`] when missing), bound to the process accounts
-    /// registry path ([`accounts::accounts_path`]) and default relay state paths.
+    /// registry path ([`accounts::accounts_path`]) and default relay state directory.
     pub fn discover() -> Result<Self, GeminiError> {
         EgoTransport::discover().map(|transport| Self {
             transport,
             accounts_path: Some(accounts::accounts_path()),
             relay_state_dir: Some(relay::default_relay_state_dir()),
-            relay_default_path: Some(relay::default_relay_default_path()),
         })
     }
 
@@ -499,7 +519,6 @@ impl GeminiWeb {
             transport,
             accounts_path: None,
             relay_state_dir: None,
-            relay_default_path: None,
         }
     }
 
@@ -509,21 +528,15 @@ impl GeminiWeb {
         self
     }
 
-    /// Use relay state and global-default paths derived from `config_dir`.
+    /// Use the per-conversation relay state folder derived from `config_dir`.
     pub fn with_relay_config_dir(mut self, config_dir: PathBuf) -> Self {
         self.relay_state_dir = Some(relay::relay_state_dir(&config_dir));
-        self.relay_default_path = Some(relay::relay_default_path(&config_dir));
         self
     }
 
-    /// Use an explicit per-conversation relay state folder and optional global-default path.
-    pub fn with_relay_state_dir(
-        mut self,
-        state_dir: PathBuf,
-        default_path: Option<PathBuf>,
-    ) -> Self {
+    /// Use an explicit per-conversation relay state folder.
+    pub fn with_relay_state_dir(mut self, state_dir: PathBuf) -> Self {
         self.relay_state_dir = Some(state_dir);
-        self.relay_default_path = default_path;
         self
     }
 
@@ -870,16 +883,22 @@ impl GeminiWeb {
         })
     }
 
-    fn clear_stale_thread_best_effort(&self, safe_conversation_key: Option<&str>) {
+    fn clear_stale_thread_if_unchanged(
+        &self,
+        safe_conversation_key: Option<&str>,
+        expected_thread: Option<&RelayThreadState>,
+    ) -> bool {
         if let (Some(state_dir), Some(safe_key)) = (&self.relay_state_dir, safe_conversation_key) {
-            let _ = relay::save_session_thread_with(
+            return relay::save_session_thread_if_unchanged(
                 state_dir,
-                self.relay_default_path.as_deref(),
                 safe_key,
+                expected_thread,
                 None,
                 crate::config::now_ms(),
-            );
+            )
+            .is_ok_and(|(_, applied)| applied);
         }
+        false
     }
 
     async fn send_turn_once(
@@ -931,20 +950,20 @@ impl GeminiWeb {
 
     /// Sends `executeSubscription`. Never retries or fails over a fresh turn, and never retries
     /// post-send errors except a single fresh-thread fallback on the same account/prepared turn
-    /// when Gemini explicitly reports that a continued conversation no longer exists.
+    /// when Gemini reports that a continued conversation no longer exists.
     async fn send_turn_with_continuation(
         &self,
         prepared: PreparedTurn,
         prompt: &str,
         effort: Effort,
-        continuation: Option<ThreadContinuation>,
-        initial_reason: Option<String>,
-        safe_conversation_key: Option<&str>,
+        ctx: TurnThreadCtx<'_>,
     ) -> Result<TurnAnswer, Box<TurnError>> {
         let mode = prepared.visit.mode;
         let account = prepared.account.clone();
-        let mut active_continuation = continuation;
-        let mut thread_reason = initial_reason;
+        let mut active_continuation = ctx.continuation;
+        let mut expected_thread = ctx.expected_thread;
+        let mut thread_reason = ctx.initial_reason;
+        let safe_conversation_key = ctx.safe_conversation_key;
         let mut retried_fresh = false;
 
         let (decoded, used_continuation) = loop {
@@ -958,7 +977,12 @@ impl GeminiWeb {
             };
 
             if was_continued && !retried_fresh && resp.status == 404 {
-                self.clear_stale_thread_best_effort(safe_conversation_key);
+                if self.clear_stale_thread_if_unchanged(
+                    safe_conversation_key,
+                    expected_thread.as_ref(),
+                ) {
+                    expected_thread = None;
+                }
                 active_continuation = None;
                 retried_fresh = true;
                 thread_reason = Some(
@@ -975,24 +999,42 @@ impl GeminiWeb {
 
             match decode_turn_with_meta(raw_body.as_bytes()) {
                 Ok(decoded) => break (decoded, was_continued),
-                Err(failure)
-                    if was_continued
-                        && !retried_fresh
-                        && is_thread_not_found_failure(&failure) =>
-                {
-                    self.clear_stale_thread_best_effort(safe_conversation_key);
-                    active_continuation = None;
-                    retried_fresh = true;
-                    thread_reason = Some(
-                        "앞 대화를 이어 가지 못했습니다(이전 Gemini 대화가 삭제됐거나 만료됨) — 새 대화로 시작했습니다"
-                            .to_string(),
-                    );
-                    continue;
+                Err(failure) if was_continued && !retried_fresh => {
+                    match classify_thread_not_found_failure(&failure) {
+                        Some(ThreadResetKind::DefiniteMissing) => {
+                            if self.clear_stale_thread_if_unchanged(
+                                safe_conversation_key,
+                                expected_thread.as_ref(),
+                            ) {
+                                expected_thread = None;
+                            }
+                            active_continuation = None;
+                            retried_fresh = true;
+                            thread_reason = Some(
+                                "앞 대화를 이어 가지 못했습니다(이전 Gemini 대화가 삭제됐거나 만료됨) — 새 대화로 시작했습니다"
+                                    .to_string(),
+                            );
+                            continue;
+                        }
+                        Some(ThreadResetKind::InternalEmptyCid) => {
+                            // Do NOT wipe the persisted thread before the single fresh retry
+                            // succeeds, so a transient Gemini internal error leaves it intact.
+                            active_continuation = None;
+                            retried_fresh = true;
+                            thread_reason = Some(
+                                "앞 대화를 이어 가지 못했습니다(이전 Gemini 대화가 삭제됐거나 만료되었거나 서버 내부 오류가 발생함) — 새 대화로 시작했습니다"
+                                    .to_string(),
+                            );
+                            continue;
+                        }
+                        None => return Err(TurnError::with_context(failure.error, mode, account)),
+                    }
                 }
                 Err(failure) => return Err(TurnError::with_context(failure.error, mode, account)),
             }
         };
 
+        let mut persist_note: Option<String> = None;
         if let (Some(state_dir), Some(safe_key), Some(cont)) = (
             &self.relay_state_dir,
             safe_conversation_key,
@@ -1008,20 +1050,33 @@ impl GeminiWeb {
                 parent_response_id: cont.parent_response_id,
                 updated_at_ms: now,
             };
-            if let Err(err) = relay::save_session_thread_with(
+            match relay::save_session_thread_if_unchanged(
                 state_dir,
-                self.relay_default_path.as_deref(),
                 safe_key,
+                expected_thread.as_ref(),
                 Some(next_thread),
                 now,
             ) {
-                return Err(TurnError::with_context(
-                    GeminiError::NeedsUser(err.to_string()),
-                    mode,
-                    account,
-                ));
+                Ok((_, true)) => {}
+                Ok((_, false)) => {
+                    persist_note = Some(
+                        "응답 중 대화가 초기화되거나 변경되어 이전 대화 짝을 덮어쓰지 않았습니다"
+                            .to_string(),
+                    );
+                }
+                Err(err) => {
+                    persist_note = Some(format!("다음 턴 이어 쓰기 저장 실패({err})"));
+                }
             }
         }
+
+        let base_reason = if used_continuation { None } else { thread_reason };
+        let final_reason = match (base_reason, persist_note) {
+            (Some(base), Some(note)) => Some(format!("{base}; {note}")),
+            (Some(base), None) => Some(base),
+            (None, Some(note)) => Some(note),
+            (None, None) => None,
+        };
 
         Ok(TurnAnswer {
             mode,
@@ -1034,7 +1089,7 @@ impl GeminiWeb {
             } else {
                 ThreadKind::New
             },
-            thread_reason: if used_continuation { None } else { thread_reason },
+            thread_reason: final_reason,
         })
     }
 
@@ -1059,14 +1114,15 @@ impl GeminiWeb {
         let safe_conversation_key = req
             .conversation_key
             .and_then(relay::normalize_conversation_key);
-        let saved_thread = match (&safe_conversation_key, &self.relay_state_dir) {
+        let raw_saved_thread = match (&safe_conversation_key, &self.relay_state_dir) {
             (Some(safe_key), Some(state_dir)) => {
                 let state = relay::read_session_state(state_dir, safe_key)
                     .map_err(|e| TurnError::plain(GeminiError::NeedsUser(e.to_string())))?;
-                state.and_then(|s| s.thread).filter(RelayThreadState::is_valid)
+                state.and_then(|s| s.thread)
             }
             _ => None,
         };
+        let saved_thread = raw_saved_thread.clone().filter(RelayThreadState::is_valid);
 
         let selector = req.account.map(str::trim).filter(|s| !s.is_empty());
         let requested_model = req.model.map(str::trim).filter(|m| !m.is_empty());
@@ -1128,9 +1184,12 @@ impl GeminiWeb {
                     },
                     req.prompt,
                     req.effort,
-                    continuation,
-                    fallback_reason,
-                    safe_conversation_key.as_deref(),
+                    TurnThreadCtx {
+                        continuation,
+                        expected_thread: raw_saved_thread,
+                        initial_reason: fallback_reason,
+                        safe_conversation_key: safe_conversation_key.as_deref(),
+                    },
                 )
                 .await;
         };
@@ -1174,9 +1233,12 @@ impl GeminiWeb {
                     prepared,
                     req.prompt,
                     req.effort,
-                    continuation,
-                    fallback_reason,
-                    safe_conversation_key.as_deref(),
+                    TurnThreadCtx {
+                        continuation,
+                        expected_thread: raw_saved_thread,
+                        initial_reason: fallback_reason,
+                        safe_conversation_key: safe_conversation_key.as_deref(),
+                    },
                 )
                 .await;
         }
@@ -1217,9 +1279,12 @@ impl GeminiWeb {
                                     prepared,
                                     req.prompt,
                                     req.effort,
-                                    continuation,
-                                    reason,
-                                    safe_conversation_key.as_deref(),
+                                    TurnThreadCtx {
+                                        continuation,
+                                        expected_thread: raw_saved_thread,
+                                        initial_reason: reason,
+                                        safe_conversation_key: safe_conversation_key.as_deref(),
+                                    },
                                 )
                                 .await;
                         }
@@ -1281,9 +1346,12 @@ impl GeminiWeb {
             prepared,
             req.prompt,
             req.effort,
-            None,
-            fallback_reason,
-            safe_conversation_key.as_deref(),
+            TurnThreadCtx {
+                continuation: None,
+                expected_thread: raw_saved_thread,
+                initial_reason: fallback_reason,
+                safe_conversation_key: safe_conversation_key.as_deref(),
+            },
         )
         .await
     }
@@ -3046,7 +3114,6 @@ mod tests {
         // Turn 4: Pinned account removed from registry -> new thread with missing-account reason.
         relay::save_session_thread_with(
             &state_dir,
-            None,
             "conv-pin-failover",
             Some(RelayThreadState {
                 account_profile_id: Some("Profile Gone".to_string()),
@@ -3088,7 +3155,6 @@ mod tests {
             let state_dir = relay::relay_state_dir(dir.path());
             relay::save_session_thread_with(
                 &state_dir,
-                None,
                 "conv-stale",
                 Some(RelayThreadState {
                     account_profile_id: None,
@@ -3122,7 +3188,7 @@ mod tests {
             assert_eq!(ans.thread, ThreadKind::New, "{scenario}");
             let reason = ans.thread_reason.as_deref().unwrap_or("");
             assert!(reason.contains("앞 대화를 이어 가지 못"), "{scenario}: {reason}");
-            assert!(reason.contains("삭제됐거나 만료됨"), "{scenario}: {reason}");
+            assert!(reason.contains("삭제됐거나 만료"), "{scenario}: {reason}");
 
             let subs = subscription_requests(&fake.records());
             assert_eq!(subs.len(), 2, "{scenario}: continued attempt + single fresh fallback");
@@ -3143,7 +3209,6 @@ mod tests {
         let multi_state_dir = relay::relay_state_dir(multi_dir.path());
         relay::save_session_thread_with(
             &multi_state_dir,
-            None,
             "conv-multi-stale",
             Some(RelayThreadState {
                 account_profile_id: Some("Profile A".to_string()),
@@ -3175,8 +3240,49 @@ mod tests {
         .unwrap();
         assert_eq!(ans_multi.thread, ThreadKind::New);
         assert_eq!(ans_multi.account.as_ref().unwrap().profile_id, "Profile A");
-        assert!(ans_multi.thread_reason.as_deref().unwrap_or("").contains("삭제됐거나 만료됨"));
+        assert!(ans_multi.thread_reason.as_deref().unwrap_or("").contains("삭제됐거나 만료"));
         assert_eq!(subscription_requests(&fake_multi.records()).len(), 2);
+
+        // Code 13 + empty cid whose fresh retry ALSO fails (transient outage) must NOT wipe
+        // the saved thread tuple on disk.
+        let transient_dir = tempfile::tempdir().unwrap();
+        let transient_state_dir = relay::relay_state_dir(transient_dir.path());
+        relay::save_session_thread_with(
+            &transient_state_dir,
+            "conv-transient-13",
+            Some(RelayThreadState {
+                account_profile_id: None,
+                account_email_sha256: None,
+                conversation_id: "c_keep_on_outage".to_string(),
+                parent_request_id: "r_keep_on_outage".to_string(),
+                parent_response_id: "rc_keep_on_outage".to_string(),
+                updated_at_ms: 100,
+            }),
+            100,
+        )
+        .unwrap();
+        let fake_transient = Fake::new("threadCode13ThenFail500");
+        let web_transient = GeminiWeb::with_transport(fake_transient.transport.clone())
+            .with_relay_config_dir(transient_dir.path().to_path_buf());
+        let err_transient = within(
+            "code 13 then 500 preserves saved thread",
+            web_transient.ask_turn_detailed(&TurnRequest {
+                account: None,
+                model: None,
+                prompt: "일시 장애",
+                effort: Effort::Auto,
+                conversation_key: Some("conv-transient-13"),
+                images: &[],
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_transient.error.kind(), "upstream");
+        let still_saved = relay::read_session_state(&transient_state_dir, "conv-transient-13")
+            .unwrap()
+            .and_then(|s| s.thread)
+            .expect("saved thread must stay intact when code 13 retry also fails");
+        assert_eq!(still_saved.conversation_id, "c_keep_on_outage");
 
         // Fresh turn with code 13 + empty conversationId must NEVER retry (executeSubscription called once).
         let fresh_dir = tempfile::tempdir().unwrap();
@@ -3211,7 +3317,146 @@ mod tests {
         );
         let partial_err = decode_turn_with_meta(partial_body.as_bytes()).unwrap_err();
         assert!(partial_err.had_text);
-        assert!(!is_thread_not_found_failure(&partial_err));
+        assert!(classify_thread_not_found_failure(&partial_err).is_none());
+    }
+
+    #[tokio::test]
+    async fn post_answer_save_failure_keeps_answer_and_concurrent_relay_new_is_not_revived() {
+        // 1) Finding 2: if persisting the updated thread fails after Gemini already answered
+        //    (e.g. state file became broken mid-turn), return the answer intact with a save note
+        //    instead of discarding the text.
+        let corrupt_dir = tempfile::tempdir().unwrap();
+        let corrupt_state_dir = relay::relay_state_dir(corrupt_dir.path());
+        let fake_corrupt = Fake::new("web");
+        let web_seed = GeminiWeb::with_transport(fake_corrupt.transport.clone())
+            .with_relay_config_dir(corrupt_dir.path().to_path_buf());
+        let seed_ans = within(
+            "seed turn before mid-turn corruption",
+            web_seed.ask_turn_detailed(&TurnRequest {
+                account: None,
+                model: None,
+                prompt: "첫 턴",
+                effort: Effort::Auto,
+                conversation_key: Some("conv-save-err"),
+                images: &[],
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(seed_ans.thread, ThreadKind::New);
+        assert!(relay::read_session_state(&corrupt_state_dir, "conv-save-err")
+            .unwrap()
+            .and_then(|s| s.thread)
+            .is_some());
+
+        let mut fake_mid_corrupt = Fake::new("web");
+        fake_mid_corrupt.mutate_session_on_turn("corrupt", corrupt_dir.path(), "conv-save-err");
+        let web_corrupt = GeminiWeb::with_transport(fake_mid_corrupt.transport.clone())
+            .with_relay_config_dir(corrupt_dir.path().to_path_buf());
+        let ans_corrupt = within(
+            "turn with mid-turn state corruption keeps answer",
+            web_corrupt.ask_turn_detailed(&TurnRequest {
+                account: None,
+                model: None,
+                prompt: "둘째 턴 답은 잃지 말 것",
+                effort: Effort::Auto,
+                conversation_key: Some("conv-save-err"),
+                images: &[],
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ans_corrupt.thread, ThreadKind::Continued);
+        assert!(ans_corrupt.text.contains("둘째 턴 답은 잃지 말 것"), "{}", ans_corrupt.text);
+        let save_note = ans_corrupt
+            .thread_reason
+            .as_deref()
+            .expect("must warn that saving next-turn thread failed");
+        assert!(save_note.contains("다음 턴 이어 쓰기 저장 실패"), "{save_note}");
+
+        // 2) Finding 5: if `relay new` clears the thread while Turn 2 is in flight, Turn 2 still
+        //    returns its answer but must NOT revive the cleared thread; Turn 3 starts fresh.
+        let race_dir = tempfile::tempdir().unwrap();
+        let race_state_dir = relay::relay_state_dir(race_dir.path());
+        let fake1 = Fake::new("web");
+        let web1 = GeminiWeb::with_transport(fake1.transport.clone())
+            .with_relay_config_dir(race_dir.path().to_path_buf());
+        let race_t1 = within(
+            "race turn 1",
+            web1.ask_turn_detailed(&TurnRequest {
+                account: None,
+                model: None,
+                prompt: "앞 대화 시작",
+                effort: Effort::Auto,
+                conversation_key: Some("conv-race-new"),
+                images: &[],
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(race_t1.thread, ThreadKind::New);
+        let thread1 = relay::read_session_state(&race_state_dir, "conv-race-new")
+            .unwrap()
+            .and_then(|s| s.thread)
+            .expect("thread saved after turn 1");
+
+        let mut fake2 = Fake::new("web");
+        fake2.mutate_session_on_turn("clear", race_dir.path(), "conv-race-new");
+        let web2 = GeminiWeb::with_transport(fake2.transport.clone())
+            .with_relay_config_dir(race_dir.path().to_path_buf());
+        let race_t2 = within(
+            "race turn 2 with concurrent relay new",
+            web2.ask_turn_detailed(&TurnRequest {
+                account: None,
+                model: None,
+                prompt: "진행 중 턴",
+                effort: Effort::Auto,
+                conversation_key: Some("conv-race-new"),
+                images: &[],
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(race_t2.thread, ThreadKind::Continued);
+        assert!(race_t2.text.contains("진행 중 턴"), "{}", race_t2.text);
+        let race_note = race_t2
+            .thread_reason
+            .as_deref()
+            .expect("must note concurrent thread reset");
+        assert!(race_note.contains("초기화"), "{race_note}");
+        assert!(
+            relay::read_session_state(&race_state_dir, "conv-race-new")
+                .unwrap()
+                .and_then(|s| s.thread)
+                .is_none(),
+            "cleared thread must NOT be revived by finishing in-flight turn"
+        );
+
+        let fake3 = Fake::new("web");
+        let web3 = GeminiWeb::with_transport(fake3.transport.clone())
+            .with_relay_config_dir(race_dir.path().to_path_buf());
+        let race_t3 = within(
+            "race turn 3 starts fresh",
+            web3.ask_turn_detailed(&TurnRequest {
+                account: None,
+                model: None,
+                prompt: "새 대화 첫 턴",
+                effort: Effort::Auto,
+                conversation_key: Some("conv-race-new"),
+                images: &[],
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(race_t3.thread, ThreadKind::New);
+        let subs3 = subscription_requests(&fake3.records());
+        assert_eq!(subs3.len(), 1);
+        assert_eq!(subs3[0]["identifiers"], json!({}));
+        let thread3 = relay::read_session_state(&race_state_dir, "conv-race-new")
+            .unwrap()
+            .and_then(|s| s.thread)
+            .expect("new thread saved after turn 3");
+        assert_ne!(thread3.conversation_id, thread1.conversation_id);
     }
 
     #[tokio::test]
@@ -3419,7 +3664,6 @@ mod tests {
         let reuse_dir = tempfile::tempdir().unwrap();
         relay::save_session_thread_with(
             &relay::relay_state_dir(reuse_dir.path()),
-            None,
             "conv-img-stale",
             Some(RelayThreadState {
                 account_profile_id: None,
