@@ -51,6 +51,10 @@ const MAX_MODEL_SLUG_LEN: usize = 48;
 const DEFAULT_AGENT_MODEL: &str = "flash_lite";
 const FALLBACK_AGENT_MODEL: &str = "flash";
 const LOCK_TIMEOUT: Duration = Duration::from_secs(10);
+/// Plugin install/refresh/uninstall hold the shared op lock across `agy plugin validate` +
+/// `install` (+ `enable`) + `list` (each up to `DEFAULT_AGY_TIMEOUT`), so wait longer than a full
+/// multi-step run before failing a concurrent caller.
+const PLUGIN_OP_LOCK_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_AGY_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 const AGY_WAIT_POLL: Duration = Duration::from_millis(20);
 /// Check the target path plus its nearest parent folder only; a symlinked `~/.config` is allowed.
@@ -1014,8 +1018,8 @@ description: >-
 
 ## 절차
 
-1. `[TeamProxy Gemini 중계 문맥]`의 `conversation_key` 또는 `<user_information>`의 `Conversation ID`를 읽는다(`effort_error`가 문맥에 있으면 해당 오류를 안내하고 멈춘다).
-2. `/{BASE_SKILL_EFFORT}` 뒤의 첫 토큰(또는 `deep think` 두 단어)을 추론 강도로 읽고, 그 뒤에 질문이 있으면 분리한다. 강도가 비어 있으면 위 지원 강도 목록을 안내하고 멈춘다.
+1. `[TeamProxy Gemini 중계 문맥]`의 `conversation_key`, `parsed_effort`, `effort_error`를 읽는다(`effort_error`가 있으면 그 오류를 그대로 안내하고 멈춘다; `conversation_key`가 없으면 `<user_information>`의 `Conversation ID` 사용).
+2. 문맥에 `parsed_effort`가 있으면 그 값을 강도로 사용하고, 없으면 `/{BASE_SKILL_EFFORT}` 뒤의 첫 토큰(또는 `deep think` 두 단어)을 추론 강도로 읽는다. 강도 뒤에 질문이 있으면 분리하고, 강도가 비어 있으면 위 지원 강도 목록을 안내하고 멈춘다.
 3. 아래 명령으로 추론 강도를 저장한다(지원하지 않는 강도 값이면 명령이 오류로 거절하므로 그 오류를 그대로 안내하고 중단):
    `"{exe_cmd}" agy gemini-mcp relay effort <conversation_key> "<강도>"`
 4. 저장 결과의 `enabled`가 `true`이고 강도 뒤에 바로 질문·작업을 함께 적었으면 저장된 계정·모델과 새 강도로 `invoke_subagent(TypeName="{RELAY_AGENT_NAME}", ...)`에 즉시 넘겨 Gemini 웹의 답변을 그대로 보여 준다.
@@ -1051,8 +1055,8 @@ description: >-
 
 ## 절차
 
-1. `[TeamProxy Gemini 중계 문맥]`의 `conversation_key`와 기존 `account`(있다면)를 읽는다(없으면 `<user_information>`의 `Conversation ID` 사용).
-2. 명령 뒤 글자에서 첫 토큰(또는 `deep think` 두 단어)이 위 지원 강도·별칭이면 `--effort <강도>`로 읽고 나머지 글자를 질문으로 본다. 명시적 `--effort <값>`에 잘못된 값이 들어오면 오류를 안내하고 멈춘다. 첫 토큰이 강도가 아니면 전체를 질문으로 본다.
+1. `[TeamProxy Gemini 중계 문맥]`의 `conversation_key`, 기존 `account`(있다면), `parsed_effort`, `effort_error`를 읽는다(`effort_error`가 있으면 그 오류를 그대로 안내하고 멈춘다; `conversation_key`가 없으면 `<user_information>`의 `Conversation ID` 사용).
+2. 문맥에 `parsed_effort`가 있으면 그 값을 `--effort <값>`으로 사용한다. 없으면 명령 뒤 첫 토큰(또는 `deep think` 두 단어)이 위 지원 강도·별칭일 때 `--effort <강도>`로 읽고, 나머지 글자를 질문으로 본다(명시적 `--effort <값>`에 잘못된 값이 들어오면 오류를 안내하고 멈춘다; 첫 토큰이 강도가 아니면 전체를 질문으로 본다).
 3. 아래 명령으로 이 대화의 중계 설정을 저장한다(모델은 반드시 ID `{model_id}`로 저장, 문맥의 `account`가 `auto`가 아니면 `--account <계정>` 유지, 강도를 지정하지 않았으면 `--effort` 생략):
    `"{exe_cmd}" agy gemini-mcp relay on <conversation_key> --model "{model_id}" [--account <계정>] [--effort <강도>]`
 4. 질문이 함께 있으면 `invoke_subagent(TypeName="{RELAY_AGENT_NAME}", ...)`로 즉시 넘겨 Gemini 웹의 답변을 그대로 보여 준다.
@@ -1591,8 +1595,9 @@ fn acquire_plugin_op_lock(config_dir: &Path) -> Result<crate::config::ConfigLock
         teamproxy_platform::create_private_dir_all(parent)
             .map_err(|_| anyhow!("중계 플러그인 잠금 폴더를 만들지 못했습니다"))?;
     }
-    crate::config::acquire_config_lock(&lock_path, LOCK_TIMEOUT)
-        .map_err(|_| anyhow!("중계 플러그인 작업 잠금을 열지 못해 중단했습니다"))
+    crate::config::acquire_config_lock(&lock_path, PLUGIN_OP_LOCK_TIMEOUT).map_err(|_| {
+        anyhow!("다른 중계 플러그인 작업이 진행 중입니다 — 잠시 뒤 다시 시도하세요")
+    })
 }
 
 /// Stage (with the supplied model shortcuts), validate, install, and enable the relay plugin
@@ -3735,7 +3740,20 @@ mod tests {
         .unwrap();
         assert!(carbon_skill.contains("카본 (Ultra)"), "{carbon_skill}");
         assert!(carbon_skill.contains("--model \"id-carbon\""), "{carbon_skill}");
+        assert!(
+            carbon_skill.contains("parsed_effort") && carbon_skill.contains("effort_error"),
+            "{carbon_skill}"
+        );
         assert!(!carbon_skill.to_ascii_lowercase().contains("agx"));
+
+        let effort_skill = std::fs::read_to_string(
+            pdir.join("skills").join("gemini-web-effort").join("SKILL.md"),
+        )
+        .unwrap();
+        assert!(
+            effort_skill.contains("parsed_effort") && effort_skill.contains("effort_error"),
+            "{effort_skill}"
+        );
 
         // Refresh after second scan where `Legacy` disappeared and `Neon` appeared:
         // stale `gemini-web-legacy` is deleted, base skills and sibling plugin stay intact.
@@ -3789,6 +3807,211 @@ mod tests {
         assert!(
             !PathBuf::from(format!("{}.lock", plugin_op_lock_path(cfg).display())).exists(),
             "plugin op lock must be released"
+        );
+    }
+
+    #[test]
+    fn plugin_op_lock_serializes_install_uninstall_and_rechecks_refresh() {
+        use std::sync::{mpsc, Arc};
+        use teamproxy_testkit::{HANG_GUARD, NEVER_HAPPENS};
+
+        struct GatedAgyRunner {
+            inner: Arc<FakeAgyRunner>,
+            on_first_list: Mutex<Option<mpsc::Sender<()>>>,
+            uninstall_gate: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+        }
+
+        impl AgyPluginRunner for GatedAgyRunner {
+            fn run(&self, args: &[&str]) -> Result<AgyCmdOutput> {
+                let sub = args.get(1).copied().unwrap_or("");
+                if sub == "uninstall" {
+                    if let Some((entered_tx, release_rx)) =
+                        self.uninstall_gate.lock().unwrap().take()
+                    {
+                        let _ = entered_tx.send(());
+                        release_rx
+                            .recv_timeout(HANG_GUARD)
+                            .expect("uninstall gate should be released");
+                    }
+                }
+                let out = self.inner.run(args)?;
+                if sub == "list" {
+                    if let Some(tx) = self.on_first_list.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                }
+                Ok(out)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().to_path_buf();
+        let exe = fake_exe(&cfg);
+        let pdir = plugin_dir(&cfg);
+        let models_v1 = vec![model_summary(
+            "id-auto",
+            "자동 모드",
+            Some("Auto"),
+            Some("MODE_CATEGORY_FLASH_LITE"),
+        )];
+        let models_v2 = vec![model_summary(
+            "id-carbon",
+            "카본",
+            Some("Carbon"),
+            Some("MODE_CATEGORY_ULTRA"),
+        )];
+
+        // 1) Initial install so we have an active plugin to race uninstall vs refresh against.
+        let inner = Arc::new(FakeAgyRunner::new());
+        let st = install_with_models(&cfg, &exe, inner.as_ref(), &models_v1).unwrap();
+        assert!(st.installed && st.enabled && pdir.is_dir());
+
+        // 2) Concurrent `uninstall_with` + `refresh_if_installed_with`:
+        //    - `uninstall_with` holds the op lock while paused inside `agy plugin uninstall`
+        //      (before `installed` flips to false).
+        //    - `refresh_if_installed_with` passes the fast unlocked `list` (sees `installed == true`),
+        //      then MUST block on the shared op lock rather than validating/reinstalling.
+        //    - Once uninstall finishes and releases the lock, refresh re-checks under the lock,
+        //      observes `installed == false`, returns `Ok(None)`, and never restages `pdir`.
+        let (un_entered_tx, un_entered_rx) = mpsc::channel();
+        let (un_release_tx, un_release_rx) = mpsc::channel();
+        let un_runner = GatedAgyRunner {
+            inner: Arc::clone(&inner),
+            on_first_list: Mutex::new(None),
+            uninstall_gate: Mutex::new(Some((un_entered_tx, un_release_rx))),
+        };
+        let (un_done_tx, un_done_rx) = mpsc::channel();
+        let cfg_un = cfg.clone();
+        let un_thread = std::thread::spawn(move || {
+            let _ = un_done_tx.send(uninstall_with(&cfg_un, &un_runner));
+        });
+        un_entered_rx
+            .recv_timeout(HANG_GUARD)
+            .expect("uninstall should acquire op lock and enter runner");
+
+        let (list_seen_tx, list_seen_rx) = mpsc::channel();
+        let ref_runner = GatedAgyRunner {
+            inner: Arc::clone(&inner),
+            on_first_list: Mutex::new(Some(list_seen_tx)),
+            uninstall_gate: Mutex::new(None),
+        };
+        let calls_before_refresh = inner.calls().len();
+        let (ref_done_tx, ref_done_rx) = mpsc::channel();
+        let cfg_ref = cfg.clone();
+        let exe_ref = exe.clone();
+        let models_ref = models_v2.clone();
+        let ref_thread = std::thread::spawn(move || {
+            let _ = ref_done_tx.send(refresh_if_installed_with(
+                &cfg_ref,
+                &exe_ref,
+                &ref_runner,
+                &models_ref,
+            ));
+        });
+        list_seen_rx
+            .recv_timeout(HANG_GUARD)
+            .expect("refresh fast-path list check should observe installed=true");
+
+        assert!(
+            ref_done_rx.recv_timeout(NEVER_HAPPENS).is_err(),
+            "refresh_if_installed_with must wait for uninstall_with's plugin op lock"
+        );
+        let calls_while_blocked = inner.calls();
+        assert!(
+            !calls_while_blocked[calls_before_refresh..]
+                .iter()
+                .any(|c| matches!(c.get(1).map(String::as_str), Some("validate" | "install"))),
+            "refresh must not run validate/install while uninstall holds the lock: {:?}",
+            &calls_while_blocked[calls_before_refresh..]
+        );
+
+        un_release_tx.send(()).unwrap();
+        let un_res = un_done_rx
+            .recv_timeout(HANG_GUARD)
+            .expect("uninstall should finish after release")
+            .unwrap();
+        assert!(!un_res.installed && !pdir.exists());
+
+        let ref_res = ref_done_rx
+            .recv_timeout(HANG_GUARD)
+            .expect("refresh should finish after lock release")
+            .unwrap();
+        assert_eq!(
+            ref_res, None,
+            "refresh must re-check under the op lock and return None after concurrent uninstall"
+        );
+        assert!(
+            !pdir.exists(),
+            "refresh after concurrent uninstall must never restage or reinstall the plugin"
+        );
+        assert!(
+            !inner.calls()[calls_before_refresh..]
+                .iter()
+                .any(|c| matches!(c.get(1).map(String::as_str), Some("validate" | "install"))),
+            "refresh must not invoke validate/install after seeing uninstalled under the lock"
+        );
+        un_thread.join().unwrap();
+        ref_thread.join().unwrap();
+
+        // 3) `install_with_models` must wait while another holder owns the plugin op lock.
+        let held_for_install = acquire_plugin_op_lock(&cfg).unwrap();
+        let (inst_done_tx, inst_done_rx) = mpsc::channel();
+        let cfg_inst = cfg.clone();
+        let exe_inst = exe.clone();
+        let inner_inst = Arc::clone(&inner);
+        let models_inst = models_v2.clone();
+        let inst_thread = std::thread::spawn(move || {
+            let _ = inst_done_tx.send(install_with_models(
+                &cfg_inst,
+                &exe_inst,
+                inner_inst.as_ref(),
+                &models_inst,
+            ));
+        });
+        assert!(
+            inst_done_rx.recv_timeout(NEVER_HAPPENS).is_err(),
+            "install_with_models must block while the plugin op lock is held"
+        );
+        assert!(
+            !pdir.exists(),
+            "install_with_models must not stage files before acquiring the plugin op lock"
+        );
+        drop(held_for_install);
+        let inst_res = inst_done_rx
+            .recv_timeout(HANG_GUARD)
+            .expect("install should finish once lock is released")
+            .unwrap();
+        assert!(inst_res.installed && inst_res.enabled && pdir.is_dir());
+        assert_eq!(inst_res.model_commands, ["/gemini-web-carbon"]);
+        inst_thread.join().unwrap();
+
+        // 4) `uninstall_with` must also wait while another holder owns the plugin op lock.
+        let held_for_uninstall = acquire_plugin_op_lock(&cfg).unwrap();
+        let (un2_done_tx, un2_done_rx) = mpsc::channel();
+        let cfg_un2 = cfg.clone();
+        let inner_un2 = Arc::clone(&inner);
+        let un2_thread = std::thread::spawn(move || {
+            let _ = un2_done_tx.send(uninstall_with(&cfg_un2, inner_un2.as_ref()));
+        });
+        assert!(
+            un2_done_rx.recv_timeout(NEVER_HAPPENS).is_err(),
+            "uninstall_with must block while the plugin op lock is held"
+        );
+        assert!(
+            pdir.is_dir(),
+            "uninstall_with must not remove staging before acquiring the plugin op lock"
+        );
+        drop(held_for_uninstall);
+        let un2_res = un2_done_rx
+            .recv_timeout(HANG_GUARD)
+            .expect("uninstall should finish once lock is released")
+            .unwrap();
+        assert!(!un2_res.installed && !pdir.exists());
+        un2_thread.join().unwrap();
+
+        assert!(
+            !PathBuf::from(format!("{}.lock", plugin_op_lock_path(&cfg).display())).exists(),
+            "plugin op lock must be released after all operations"
         );
     }
 
