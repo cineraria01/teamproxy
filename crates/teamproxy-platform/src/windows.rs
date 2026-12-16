@@ -336,6 +336,14 @@ pub fn process_start_token(pid: u32) -> Option<String> {
     query_win_process(pid).map(|info| win_start_token(&info))
 }
 
+pub fn process_env_values(_pid: u32, _keys: &[&str]) -> Vec<(String, String)> {
+    Vec::new()
+}
+
+pub fn process_is_descendant_of(_child_pid: u32, _ancestor_pid: u32) -> bool {
+    false
+}
+
 pub(crate) fn verify_process_identity(expected: &ProcessIdentity) -> Result<()> {
     // One PowerShell query answers both checks, and only when a check is actually requested.
     let info = std::cell::OnceCell::new();

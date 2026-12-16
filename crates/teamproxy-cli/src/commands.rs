@@ -80,19 +80,20 @@ use teamproxy_platform::{
     ServiceConfig, TempDirGuard, SELF_LINK_NAME,
 };
 use teamproxy_server::lifecycle::{
-    local_server_owned, local_server_port, probe_local_server, restart_local_server_with,
-    server_log_path, start_local_server_with, stop_local_server, switch_idle_servers_after_update,
-    system_ops, verified_local_server, LifecycleError, LifecycleTimeouts, RestartReport, ServerLaunch,
-    StopReport, UpdateServerOutcome, UpdateServerSwitch,
+    local_server_owned, local_server_port, port_accepts_tcp, probe_local_server,
+    probe_local_server_with, respawn_daemon_local_server_with, restart_local_server_with,
+    server_log_path, start_local_server_with, stop_local_server, system_ops,
+    verified_local_server, LifecycleError, LifecycleTimeouts, RestartReport, ServerLaunch,
+    SharedOps, StopReport,
 };
 use teamproxy_server::remote::{
     apply_account_action_to_config, new_remote_token, normalize_client_url, parse_priority,
     remote_call, start_remote_relay, start_remote_relay_tracked, tied_with, valid_remote_token,
     RelayTimeouts,
 };
-use teamproxy_server::lifecycle::port_accepts_tcp;
 use teamproxy_server::upgrade_watcher::{
-    watcher_for_this_process, BinaryUpgradeWatcher, HandOver, UpgradeHost, UPGRADE_DRAIN_TIMEOUT,
+    current_process_supervision, watcher_for_this_process, BinaryUpgradeWatcher, HandOver,
+    UpgradeHost, UPGRADE_DRAIN_TIMEOUT,
 };
 use teamproxy_server::{start_proxy_server, TEAMPROXY_VERSION};
 
@@ -618,7 +619,7 @@ BYOK & 원격:
   gui                                             데스크톱 GUI 실행
   self-update [--check] [--force] [--json]
       TeamProxy 자체 업데이트: 최신 릴리스 Ed25519 서명·SHA-256 검증 후 원자적 교체
-      --check 확인만 · --force 같은 버전 재설치 · 요청 없는 실행 중 서버는 새 버전으로 재시작
+      --check 확인만 · --force 같은 버전 재설치 · 실행 중 서버는 유휴 시 자동 전환
   self-update --auto on|off|status [--json]       자동 업데이트 켜기·끄기·조회 (GUI와 같은 설정)
 
 Gemini 웹 MCP (Antigravity · teamagy 전용):
@@ -933,6 +934,7 @@ async fn cmd_server(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
                 start_token: teamproxy_platform::process_start_token(pid),
                 lifecycle_id: Some(format!("relay-{pid}")),
                 config_path: Some(config_path.to_string_lossy().to_string()),
+                supervision: Some(current_process_supervision(pool).to_server_supervision()),
             },
         );
         println!(
@@ -1017,7 +1019,8 @@ async fn wait_upgrade(watcher: Option<&mut BinaryUpgradeWatcher>, host: &dyn Upg
     }
 }
 
-/// After an upgrade drain: exit for the supervisor, or start the same daemon from the new binary.
+/// After an upgrade drain: exit for the supervisor, or respawn the same daemon directly from the
+/// swapped binary without consulting or bootstrapping OS/legacy services.
 async fn hand_over_after_upgrade(
     pool: PoolKind,
     config_path: &Path,
@@ -1027,12 +1030,37 @@ async fn hand_over_after_upgrade(
     plan: HandOver,
     version: &str,
 ) -> Result<i32> {
+    let launch = overrides.launch(launch_exe);
+    hand_over_after_upgrade_with(
+        &system_ops(),
+        pool,
+        config_path,
+        LifecycleTimeouts::for_config(cfg),
+        &launch,
+        plan,
+        version,
+    )
+    .await
+}
+
+async fn hand_over_after_upgrade_with(
+    ops: &SharedOps,
+    pool: PoolKind,
+    config_path: &Path,
+    timeouts: LifecycleTimeouts,
+    launch: &ServerLaunch,
+    plan: HandOver,
+    version: &str,
+) -> Result<i32> {
     match plan {
         HandOver::ExitForSupervisor => {
-            println!("[{}] 새 판 {version}으로 전환합니다 — 감독자가 새 실행 파일로 다시 띄웁니다.", pool.display_title());
+            println!(
+                "[{}] 새 판 {version}으로 전환합니다 — 감독자가 새 실행 파일로 다시 띄웁니다.",
+                pool.display_title()
+            );
         }
         HandOver::RespawnDaemon => {
-            let out = start_daemon_server_from(pool, config_path, cfg, overrides, launch_exe).await?;
+            let out = respawn_daemon_server_from(ops, pool, config_path, timeouts, launch).await?;
             println!(
                 "[{}] 새 판 {version} 백그라운드 서버로 전환했습니다 (포트 {}{}).",
                 pool.display_title(),
@@ -1042,6 +1070,23 @@ async fn hand_over_after_upgrade(
         }
     }
     Ok(0)
+}
+
+/// Respawn this pool's daemon directly from `launch.cli_bin` (the swapped binary) without
+/// consulting or bootstrapping OS/legacy services, preventing launchd↔daemon ping-pong when a
+/// legacy plist still exists on disk.
+async fn respawn_daemon_server_from(
+    ops: &SharedOps,
+    pool: PoolKind,
+    config_path: &Path,
+    timeouts: LifecycleTimeouts,
+    launch: &ServerLaunch,
+) -> Result<DaemonOutcome> {
+    let report = respawn_daemon_local_server_with(ops, pool, config_path, launch, timeouts).await?;
+    let pid = probe_local_server_with(ops, config_path, report.port)
+        .await
+        .verified_pid();
+    Ok(DaemonOutcome { port: report.port, pid, already_running: false })
 }
 
 /// Where a background server came up (or that one was already running).
@@ -1085,19 +1130,7 @@ async fn start_daemon_server(
     cfg: &TeamProxyConfig,
     overrides: &ServerOverrides,
 ) -> Result<DaemonOutcome> {
-    start_daemon_server_from(pool, config_path, cfg, overrides, canonical_current_exe()?).await
-}
-
-/// [`start_daemon_server`] running `cli_bin` (an upgrade hand-over passes the swapped binary:
-/// on Linux this process's own exe path no longer resolves once it was replaced).
-async fn start_daemon_server_from(
-    pool: PoolKind,
-    config_path: &Path,
-    cfg: &TeamProxyConfig,
-    overrides: &ServerOverrides,
-    cli_bin: PathBuf,
-) -> Result<DaemonOutcome> {
-    let launch = overrides.launch(cli_bin);
+    let launch = overrides.launch(canonical_current_exe()?);
     let has_override = launch.has_override();
     let wanted = cfg.effective_port();
     // `--port 0`: any port will do — only this config's verified server is looked at (its
@@ -1226,7 +1259,7 @@ pub fn restart_report_json(report: &RestartReport, pid: Option<u32>) -> Value {
             v["legacyRestarted"] =
                 serde_json::to_value(&report.legacy_restarted).unwrap_or_else(|_| json!([]))
         }
-        RestartPlan::Daemon => {}
+        RestartPlan::Supervisor | RestartPlan::Daemon => {}
     }
     v
 }
@@ -1235,6 +1268,7 @@ fn restart_plan_key(plan: &RestartPlan) -> &'static str {
     match plan {
         RestartPlan::Service(_) => "service",
         RestartPlan::Legacy => "legacy",
+        RestartPlan::Supervisor => "supervisor",
         RestartPlan::Daemon => "daemon",
     }
 }
@@ -1251,6 +1285,13 @@ pub fn restart_report_lines(pool: PoolKind, report: &RestartReport, pid: Option<
             for l in &report.legacy_restarted {
                 out.push(format!("[{title}] 옛 서비스 {}를 재시작했습니다.", l.label));
             }
+        }
+        RestartPlan::Supervisor => {
+            out.push(format!(
+                "[{title}] 감독 중인 서버를 재시작했습니다 (포트 {}{}).",
+                report.port,
+                pid.map(|p| format!(", pid {p}")).unwrap_or_default()
+            ));
         }
         RestartPlan::Daemon => {
             if let Some(ref stopped) = report.stopped {
@@ -5423,8 +5464,8 @@ async fn cmd_cli_install(target: CliTarget, force: bool, as_json: bool) -> i32 {
 // ── `self-update` ────────────────────────────────────────────────────────
 //
 // TeamProxy's own update. Every step (release lookup, Ed25519 + SHA-256 verification, staging,
-// atomic swap) is `teamproxy_core::updater`'s; this layer only renders it and, afterwards,
-// moves idle local pool servers onto the new binary.
+// atomic swap) is `teamproxy_core::updater`'s; this layer only renders it. Running local pool
+// servers pick up the swapped binary on their own once idle via `BinaryUpgradeWatcher`.
 
 /// The least time between two download events when the archive size is unknown.
 const DOWNLOAD_EVENT_INTERVAL: Duration = Duration::from_millis(250);
@@ -5638,53 +5679,38 @@ impl SelfUpdatePrinter {
     }
 }
 
-/// The notice for a pool kept on the old binary because requests are in flight.
-pub fn busy_pool_notice(pool: PoolKind) -> String {
-    format!(
-        "진행 중인 요청이 있는 풀({})은 완료 후 '{} restart'로 전환하세요",
-        pool.display_title(),
-        pool.cli_name()
-    )
+/// `self-update --json` terminal `done` event for [`SelfUpdateOutcome::Applied`].
+/// Keeps `servers: []` and `serversChecked: false` for JSON schema compatibility — running pool
+/// servers transition themselves once idle via `BinaryUpgradeWatcher`.
+pub fn self_update_applied_json(from: &str, to: &str, replaced: &[PathBuf]) -> Value {
+    json!({
+        "event": "done",
+        "done": true,
+        "ok": true,
+        "updated": true,
+        "from": from,
+        "to": to,
+        "replaced": replaced.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+        "servers": [],
+        "serversChecked": false,
+    })
 }
 
-/// A human line for one server the update moved (or kept) — the decision is
-/// [`switch_idle_servers_after_update`]'s.
-pub fn update_server_switch_line(switch: &UpdateServerSwitch) -> String {
-    let (title, cli) = (switch.pool.display_title(), switch.pool.cli_name());
-    match switch.outcome {
-        UpdateServerOutcome::Restarted { port, pid } => format!(
-            "[{title}] 서버를 새 버전으로 재시작했습니다 (포트 {port}{}).",
-            pid.map(|p| format!(", pid {p}")).unwrap_or_default()
-        ),
-        UpdateServerOutcome::Busy { active } => {
-            format!("{} (진행 중 요청 {active}건).", busy_pool_notice(switch.pool))
-        }
-        UpdateServerOutcome::Unknown => format!(
-            "[{title}] 서버 상태를 확인하지 못해 재시작하지 않았습니다 — '{cli} restart'로 새 버전으로 전환하세요."
-        ),
-        UpdateServerOutcome::Failed { ref error } => format!(
-            "[{title}] 서버 재시작 실패: {} — '{cli} restart'로 다시 시도하세요.",
-            redact_log_line(error)
-        ),
+/// Human lines for [`SelfUpdateOutcome::Applied`].
+pub fn self_update_applied_lines(from: &str, to: &str, replaced: &[PathBuf]) -> Vec<String> {
+    let mut out = vec![format!(
+        "TeamProxy를 {} → {}로 업데이트했습니다.",
+        version_label(from),
+        version_label(to)
+    )];
+    for path in replaced {
+        out.push(format!("  교체됨: {}", path.display()));
     }
-}
-
-/// `self-update --json`'s `servers[]` entry: `{"pool","action","message",…}`.
-pub fn update_server_switch_json(switch: &UpdateServerSwitch) -> Value {
-    let mut v = json!({ "pool": switch.pool.pool_key(), "message": update_server_switch_line(switch) });
-    match switch.outcome {
-        UpdateServerOutcome::Restarted { port, pid } => {
-            merge_json(&mut v, json!({ "action": "restarted", "port": port, "pid": pid }))
-        }
-        UpdateServerOutcome::Busy { active } => {
-            merge_json(&mut v, json!({ "action": "busy", "active": active }))
-        }
-        UpdateServerOutcome::Unknown => merge_json(&mut v, json!({ "action": "unknown" })),
-        UpdateServerOutcome::Failed { ref error } => {
-            merge_json(&mut v, json!({ "action": "failed", "error": redact_log_line(error) }))
-        }
-    }
-    v
+    out.push(
+        "실행 중인 풀 서버는 유휴 상태가 되면 자동으로 새 버전으로 전환합니다 (감독자 없이 직접 실행한 서버는 '<풀> restart'로 전환하세요)."
+            .to_string(),
+    );
+    out
 }
 
 fn self_update_help() -> String {
@@ -5692,8 +5718,9 @@ fn self_update_help() -> String {
         "사용법: teamproxy self-update [--check] [--force] [--json]\n\
          \n\
          최신 GitHub 릴리스({RELEASE_REPO})를 확인해 Ed25519 서명과 SHA-256을 검증한 뒤\n\
-         설치 파일을 원자적으로 교체합니다. 진행 중 요청이 없는 실행 중 서버는 새 버전으로\n\
-         재시작하고, 요청이 있는 풀은 끝난 뒤 '<풀> restart'로 전환하도록 안내합니다.\n\
+         설치 파일을 원자적으로 교체합니다. 실행 중인 각 풀 서버는 유휴 상태가 되면\n\
+         바이너리 업그레이드 감시기(BinaryUpgradeWatcher)가 자동으로 새 버전으로 전환하며,\n\
+         감독자 없이 직접 실행한 서버는 '<풀> restart'로 전환할 수 있습니다.\n\
          \n\
            --check   확인만 (current·latest·updateAvailable·asset·supported·reason)\n\
            --force   최신 버전과 같아도 다시 설치 (옛 버전으로는 내리지 않음)\n\
@@ -5851,9 +5878,6 @@ async fn self_update_apply(
         let err = UpdateError::new(UpdateFailureKind::UnsupportedPath, unsupported_reason_message(reason));
         return self_update_failed(&err, Some(reason), as_json, true);
     }
-    // Resolved before the swap: afterwards the running image's path may name the replaced file
-    // (Linux `… (deleted)`, Windows `*.exe.old`), while this path holds the new binary.
-    let cli_bin = canonical_current_exe().ok();
 
     let cancel = Arc::new(AtomicBool::new(false));
     let signal_task = cancel_on_shutdown_signal(cancel.clone(), "업데이트를 취소합니다…");
@@ -5886,33 +5910,11 @@ async fn self_update_apply(
             }
         }
         SelfUpdateOutcome::Applied { from, to, replaced } => {
-            if !as_json {
-                println!("TeamProxy를 {} → {}로 업데이트했습니다.", version_label(&from), version_label(&to));
-                for path in &replaced {
-                    println!("  교체됨: {}", path.display());
-                }
-            }
-            let switches = match cli_bin {
-                Some(ref bin) => switch_idle_servers_after_update(&ServerLaunch::new(bin.clone())).await,
-                None => Vec::new(),
-            };
             if as_json {
-                println!(
-                    "{}",
-                    json!({
-                        "event": "done", "done": true, "ok": true, "updated": true,
-                        "from": from, "to": to,
-                        "replaced": replaced.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
-                        "servers": switches.iter().map(update_server_switch_json).collect::<Vec<_>>(),
-                        "serversChecked": cli_bin.is_some(),
-                    })
-                );
+                println!("{}", self_update_applied_json(&from, &to, &replaced));
             } else {
-                for s in &switches {
-                    println!("{}", update_server_switch_line(s));
-                }
-                if cli_bin.is_none() {
-                    println!("실행 중인 서버는 각 풀의 '<풀> restart'로 새 버전으로 전환하세요.");
+                for line in self_update_applied_lines(&from, &to, &replaced) {
+                    println!("{line}");
                 }
             }
         }
@@ -6625,6 +6627,28 @@ mod tests {
 
         let service = RestartReport { plan: RestartPlan::Service("svc".into()), port: 1, stopped: None, legacy_restarted: Vec::new() };
         assert_eq!(restart_report_json(&service, None)["service"], "svc");
+
+        let supervisor = RestartReport {
+            plan: RestartPlan::Supervisor,
+            port: 3456,
+            stopped: Some(StopReport { stopped: true, pid: Some(33), pid_terminated: true, ..Default::default() }),
+            legacy_restarted: Vec::new(),
+        };
+        let j = restart_report_json(&supervisor, Some(44));
+        assert_eq!(j["plan"], "supervisor");
+        assert_eq!(j["port"], 3456);
+        assert_eq!(j["pid"], 44);
+        assert_eq!(j["stoppedPid"], 33);
+        assert!(j.get("service").is_none());
+        assert!(j.get("legacyRestarted").is_none());
+        assert_eq!(
+            restart_report_lines(PoolKind::Anthropic, &supervisor, Some(44)),
+            vec!["[TeamClaude] 감독 중인 서버를 재시작했습니다 (포트 3456, pid 44)."]
+        );
+        assert_eq!(
+            restart_report_lines(PoolKind::Anthropic, &supervisor, None),
+            vec!["[TeamClaude] 감독 중인 서버를 재시작했습니다 (포트 3456)."]
+        );
     }
 
     #[test]
@@ -6903,36 +6927,232 @@ mod tests {
     }
 
     #[test]
-    fn update_server_switches_render_restart_busy_notice_and_redacted_failures() {
-        let sw = |pool, outcome| UpdateServerSwitch { pool, outcome };
+    fn self_update_applied_renders_idle_transition_notice_and_compat_json() {
+        let replaced = vec![PathBuf::from("/usr/local/bin/teamproxy")];
+        let j = self_update_applied_json("2.0.38", "2.0.39", &replaced);
+        assert_eq!(j["event"], "done");
+        assert_eq!(j["done"], true);
+        assert_eq!(j["ok"], true);
+        assert_eq!(j["updated"], true);
+        assert_eq!(j["from"], "2.0.38");
+        assert_eq!(j["to"], "2.0.39");
+        assert_eq!(j["replaced"], json!(["/usr/local/bin/teamproxy"]));
+        assert_eq!(j["servers"], json!([]));
+        assert_eq!(j["serversChecked"], false);
+
+        let lines = self_update_applied_lines("2.0.38", "2.0.39", &replaced);
+        assert_eq!(lines[0], "TeamProxy를 v2.0.38 → v2.0.39로 업데이트했습니다.");
+        assert_eq!(lines[1], "  교체됨: /usr/local/bin/teamproxy");
         assert_eq!(
-            busy_pool_notice(PoolKind::Codex),
-            "진행 중인 요청이 있는 풀(TeamCodex)은 완료 후 'teamcodex restart'로 전환하세요"
+            lines[2],
+            "실행 중인 풀 서버는 유휴 상태가 되면 자동으로 새 버전으로 전환합니다 (감독자 없이 직접 실행한 서버는 '<풀> restart'로 전환하세요)."
         );
-        let busy = sw(PoolKind::Codex, UpdateServerOutcome::Busy { active: 3 });
-        let line = update_server_switch_line(&busy);
-        assert!(line.starts_with(&busy_pool_notice(PoolKind::Codex)), "{line}");
-        assert!(line.ends_with("(진행 중 요청 3건)."), "{line}");
-        let j = update_server_switch_json(&busy);
-        assert_eq!((j["pool"].as_str(), j["action"].as_str(), j["active"].as_u64()), (Some("codex"), Some("busy"), Some(3)));
-        assert_eq!(j["message"], line);
 
-        let restarted = sw(PoolKind::Anthropic, UpdateServerOutcome::Restarted { port: 3456, pid: Some(42) });
-        assert_eq!(update_server_switch_line(&restarted), "[TeamClaude] 서버를 새 버전으로 재시작했습니다 (포트 3456, pid 42).");
-        let j = update_server_switch_json(&restarted);
-        assert_eq!((j["action"].as_str(), j["port"].as_u64(), j["pid"].as_u64()), (Some("restarted"), Some(3456), Some(42)));
-        let no_pid = sw(PoolKind::Anthropic, UpdateServerOutcome::Restarted { port: 3456, pid: None });
-        assert_eq!(update_server_switch_line(&no_pid), "[TeamClaude] 서버를 새 버전으로 재시작했습니다 (포트 3456).");
+        let help = self_update_help();
+        assert!(help.contains("BinaryUpgradeWatcher"), "{help}");
+        assert!(help.contains("유휴 상태"), "{help}");
+    }
 
-        let failed = sw(PoolKind::Grok, UpdateServerOutcome::Failed { error: "boom access_token=abcdef0123456789xyz".into() });
-        let line = update_server_switch_line(&failed);
-        assert!(!line.contains("abcdef0123456789xyz") && line.contains("'teamgrok restart'"), "{line}");
-        let j = update_server_switch_json(&failed);
-        assert_eq!(j["action"], "failed");
-        assert!(!j.to_string().contains("abcdef0123456789xyz"), "{j}");
+    struct FakeHandOverChild {
+        pid: u32,
+    }
 
-        let unknown = sw(PoolKind::Gateway, UpdateServerOutcome::Unknown);
-        assert_eq!(update_server_switch_json(&unknown)["action"], "unknown");
-        assert!(update_server_switch_line(&unknown).contains("'teamgateway restart'"));
+    impl teamproxy_server::lifecycle::SpawnedServer for FakeHandOverChild {
+        fn exit_status(&mut self) -> Option<String> {
+            None
+        }
+        fn log_path(&self) -> Option<PathBuf> {
+            None
+        }
+        fn pid(&self) -> Option<u32> {
+            Some(self.pid)
+        }
+        fn detach(self: Box<Self>) {}
+        fn terminate(&mut self) -> Option<u32> {
+            None
+        }
+    }
+
+    struct FakeHandOverOps {
+        default_config: PathBuf,
+        legacy: Vec<teamproxy_platform::LegacyService>,
+        next_pid: u32,
+        reserved: std::sync::Mutex<Option<teamproxy_testkit::ReservedPort>>,
+        listeners: std::sync::Mutex<Vec<std::net::TcpListener>>,
+        alive_pids: std::sync::Mutex<Vec<u32>>,
+        calls: std::sync::Mutex<Vec<String>>,
+        spawned_bins: std::sync::Mutex<Vec<PathBuf>>,
+    }
+
+    impl FakeHandOverOps {
+        fn with_legacy_plist(default_config: PathBuf, reserved: Option<teamproxy_testkit::ReservedPort>) -> Arc<Self> {
+            Arc::new(Self {
+                default_config,
+                legacy: vec![teamproxy_platform::LegacyService {
+                    label: "com.hyeongsu.teamclaude".into(),
+                    path: Some(PathBuf::from("/Library/LaunchAgents/com.hyeongsu.teamclaude.plist")),
+                    loaded: false,
+                    running: false,
+                    pid: None,
+                }],
+                next_pid: 4242,
+                reserved: std::sync::Mutex::new(reserved),
+                listeners: std::sync::Mutex::new(Vec::new()),
+                alive_pids: std::sync::Mutex::new(Vec::new()),
+                calls: std::sync::Mutex::new(Vec::new()),
+                spawned_bins: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+
+        fn call_count(&self, name: &str) -> usize {
+            self.calls.lock().unwrap().iter().filter(|c| c.as_str() == name).count()
+        }
+    }
+
+    impl teamproxy_server::lifecycle::LifecycleOps for FakeHandOverOps {
+        fn identity_matches(&self, id: &teamproxy_platform::ProcessIdentity) -> bool {
+            self.alive_pids.lock().unwrap().contains(&id.pid)
+        }
+        fn terminate_verified(&self, _id: &teamproxy_platform::ProcessIdentity) -> Result<bool> {
+            self.calls.lock().unwrap().push("terminate".into());
+            Ok(false)
+        }
+        fn send_sighup(&self, _pid: u32) -> Result<bool> {
+            self.calls.lock().unwrap().push("sighup".into());
+            Ok(false)
+        }
+        fn service_label(&self, pool: PoolKind) -> String {
+            format!("teamproxy.{}", pool.pool_key())
+        }
+        fn service_status(&self, label: &str) -> Result<teamproxy_platform::ServiceStatus> {
+            Err(anyhow!("no service {label}"))
+        }
+        fn service_config_path(&self, _label: &str) -> Option<PathBuf> {
+            None
+        }
+        fn default_config_path(&self, _pool: PoolKind) -> PathBuf {
+            self.default_config.clone()
+        }
+        fn service_stop(&self, _label: &str) -> Result<()> {
+            self.calls.lock().unwrap().push("service_stop".into());
+            Ok(())
+        }
+        fn service_restart(&self, _label: &str) -> Result<()> {
+            self.calls.lock().unwrap().push("service_restart".into());
+            Ok(())
+        }
+        fn detect_legacy(&self, _pool: PoolKind) -> Vec<teamproxy_platform::LegacyService> {
+            self.calls.lock().unwrap().push("detect_legacy".into());
+            self.legacy.clone()
+        }
+        fn stop_legacy(&self, _pool: PoolKind) -> Result<Vec<teamproxy_platform::LegacyService>> {
+            self.calls.lock().unwrap().push("stop_legacy".into());
+            Ok(self.legacy.clone())
+        }
+        fn restart_legacy(&self, _pool: PoolKind) -> Result<Vec<teamproxy_platform::LegacyService>> {
+            self.calls.lock().unwrap().push("restart_legacy".into());
+            Ok(self.legacy.clone())
+        }
+        fn spawn_server(
+            &self,
+            pool: PoolKind,
+            config_path: &Path,
+            launch: &ServerLaunch,
+        ) -> Result<Box<dyn teamproxy_server::lifecycle::SpawnedServer>> {
+            self.calls.lock().unwrap().push("spawn".into());
+            self.spawned_bins.lock().unwrap().push(launch.cli_bin.clone());
+            let listener = self
+                .reserved
+                .lock()
+                .unwrap()
+                .take()
+                .expect("reserved port for spawned daemon")
+                .listen();
+            let port = listener.local_addr().unwrap().port();
+            self.listeners.lock().unwrap().push(listener);
+            self.alive_pids.lock().unwrap().push(self.next_pid);
+            teamproxy_core::config::write_server_state(
+                config_path,
+                &teamproxy_core::config::ServerStateFile {
+                    pid: self.next_pid,
+                    port,
+                    provider: pool.as_provider_str().to_string(),
+                    started_at: "2026-12-16T00:00:00Z".into(),
+                    start_token: Some(format!("tok-{}", self.next_pid)),
+                    lifecycle_id: None,
+                    config_path: Some(config_path.to_string_lossy().to_string()),
+                    supervision: Some(teamproxy_core::config::ServerSupervision::DaemonChild),
+                },
+            )
+            .unwrap();
+            Ok(Box::new(FakeHandOverChild { pid: self.next_pid }))
+        }
+    }
+
+    #[tokio::test]
+    async fn hand_over_exit_for_supervisor_touches_no_legacy_and_spawns_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("teamclaude.json");
+        let fake = FakeHandOverOps::with_legacy_plist(cfg_path.clone(), None);
+        let ops: SharedOps = fake.clone();
+        let launch = ServerLaunch::new("/usr/local/bin/teamproxy-new");
+
+        let code = hand_over_after_upgrade_with(
+            &ops,
+            PoolKind::Anthropic,
+            &cfg_path,
+            LifecycleTimeouts { stop: teamproxy_testkit::HANG_GUARD, ready: teamproxy_testkit::HANG_GUARD },
+            &launch,
+            HandOver::ExitForSupervisor,
+            "2.0.40",
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(code, 0);
+        assert_eq!(fake.call_count("stop_legacy"), 0);
+        assert_eq!(fake.call_count("restart_legacy"), 0);
+        assert_eq!(fake.call_count("detect_legacy"), 0);
+        assert_eq!(fake.call_count("service_stop"), 0);
+        assert_eq!(fake.call_count("service_restart"), 0);
+        assert_eq!(fake.call_count("spawn"), 0);
+    }
+
+    #[tokio::test]
+    async fn hand_over_respawn_daemon_spawns_new_binary_directly_despite_legacy_plist_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("teamclaude.json");
+        let reserved = teamproxy_testkit::ReservedPort::new();
+        let port = reserved.port();
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+        cfg.proxy.port = port;
+        cfg.lifecycle_wait_ms = Some(teamproxy_testkit::HANG_GUARD.as_millis() as u64);
+        teamproxy_core::config::save_config_atomic(&cfg_path, &cfg).unwrap();
+
+        let fake = FakeHandOverOps::with_legacy_plist(cfg_path.clone(), Some(reserved));
+        let ops: SharedOps = fake.clone();
+        let new_bin = PathBuf::from("/usr/local/bin/teamproxy-new");
+        let launch = ServerLaunch::new(new_bin.clone());
+
+        let code = hand_over_after_upgrade_with(
+            &ops,
+            PoolKind::Anthropic,
+            &cfg_path,
+            LifecycleTimeouts::for_config(&cfg),
+            &launch,
+            HandOver::RespawnDaemon,
+            "2.0.40",
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(code, 0);
+        assert_eq!(fake.call_count("restart_legacy"), 0);
+        assert_eq!(fake.call_count("stop_legacy"), 0);
+        assert_eq!(fake.call_count("detect_legacy"), 0);
+        assert_eq!(fake.call_count("service_restart"), 0);
+        assert_eq!(fake.call_count("spawn"), 1);
+        assert_eq!(*fake.spawned_bins.lock().unwrap(), vec![new_bin]);
+        assert_eq!(fake.listeners.lock().unwrap().len(), 1);
     }
 }

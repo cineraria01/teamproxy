@@ -799,6 +799,7 @@ mod tests {
             start_token: None,
             lifecycle_id: None,
             config_path: None,
+            supervision: None,
         }
     }
 

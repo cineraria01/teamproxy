@@ -332,6 +332,20 @@ impl SelfUpdateUi {
         effective_version_for(APP_VERSION, self.ready_version())
     }
 
+    /// Record a disk-installed version that is newer than the running build (and any previously
+    /// recorded ready version) so UI transitions treat it as ready to apply on restart.
+    fn record_ready_on_disk(&mut self, version: &str) {
+        if is_newer_version(APP_VERSION, version)
+            && self
+                .ready_version
+                .as_deref()
+                .is_none_or(|ready| is_newer_version(ready, version))
+        {
+            self.ready_version = Some(version.to_string());
+            self.deferred = false;
+        }
+    }
+
     fn target_supported(&self) -> bool {
         self.target
             .as_ref()
@@ -1174,11 +1188,10 @@ pub enum Message {
     DeferUpdate,
     /// "[지금 재시작하여 적용]".
     RestartForUpdate,
-    /// The restart's "previous version" was saved and idle servers were moved to the new binary
-    /// (`summary` describes kept / failed ones).
+    /// The restart's "previous version" was saved so the relaunched GUI can show the one-time
+    /// update notice.
     UpdateRestartPrepared {
         saved: Result<(), String>,
-        summary: String,
     },
     UpdatePrefsSaved(Result<(), String>),
 
@@ -1539,6 +1552,7 @@ impl AppState {
                 return Task::none();
             }
         };
+        self.self_update.record_ready_on_disk(&info.current);
         let decision = self.self_update.decide_after_check(&info, manual);
         let su = &mut self.self_update;
         match decision {
@@ -1641,7 +1655,8 @@ impl AppState {
                     }
                     Task::none()
                 }
-                SelfUpdateOutcome::UpToDate { latest, .. } => {
+                SelfUpdateOutcome::UpToDate { current, latest } => {
+                    su.record_ready_on_disk(&current);
                     su.stage = match su.ready_version.clone() {
                         Some(ready) => UpdateStage::Ready { version: ready },
                         None => UpdateStage::UpToDate { latest },
@@ -1671,9 +1686,9 @@ impl AppState {
         }
     }
 
-    /// "지금 재시작하여 적용" step 1–3: save the previous version for the one-time notice, move
-    /// idle proxy servers onto the new binary (busy ones keep running), cancel CLI installs.
-    /// Steps 4–6 run in [`Self::finish_restart_for_update`] once the first two are done.
+    /// "지금 재시작하여 적용": cancel any running CLI installs and record the previous version for
+    /// the one-time notice; pool servers hand over on their own via `BinaryUpgradeWatcher`.
+    /// Relaunch and exit run in [`Self::finish_restart_for_update`] once the preference write ends.
     fn start_restart_for_update(&mut self) -> Task<Message> {
         if self.quitting
             || self.self_update.restarting
@@ -1698,22 +1713,17 @@ impl AppState {
             flag.store(true, Ordering::SeqCst);
         }
         Task::perform(
-            async {
-                let (summary, attention_note) = backend::restart_idle_servers_for_update().await;
-                let saved = backend::persist_gui_preferences(move |p| {
-                    p.pending_updated_from = Some(APP_VERSION.to_string());
-                    p.pending_updated_note = attention_note;
-                })
-                .await;
-                (saved, summary)
-            },
-            |(saved, summary)| Message::UpdateRestartPrepared { saved, summary },
+            backend::persist_gui_preferences(|p| {
+                p.pending_updated_from = Some(APP_VERSION.to_string());
+                p.pending_updated_note = None;
+            }),
+            |saved| Message::UpdateRestartPrepared { saved },
         )
     }
 
     /// Release the single-instance lock, start the new GUI, then exit. A failed relaunch keeps
     /// this GUI running (lock re-acquired) and shows why.
-    fn finish_restart_for_update(&mut self, saved: Result<(), String>, summary: String) -> Task<Message> {
+    fn finish_restart_for_update(&mut self, saved: Result<(), String>) -> Task<Message> {
         if let Err(e) = saved {
             tracing::warn!("업데이트 전 버전 기록 실패: {e}");
         }
@@ -1733,9 +1743,8 @@ impl AppState {
         };
         self.quitting = false;
         self.busy_action = None;
-        let detail = if summary.is_empty() { String::new() } else { format!(" ({summary})") };
         self.push_toast(
-            format!("{reason} — 앱을 직접 다시 실행하면 새 버전이 적용됩니다{detail}"),
+            format!("{reason} — 앱을 직접 다시 실행하면 새 버전이 적용됩니다"),
             true,
         );
         if self.instance_guard.is_some() {
@@ -3637,11 +3646,11 @@ impl AppState {
                 Task::none()
             }
             Message::RestartForUpdate => self.start_restart_for_update(),
-            Message::UpdateRestartPrepared { saved, summary } => {
+            Message::UpdateRestartPrepared { saved } => {
                 if !self.self_update.restarting {
                     return Task::none();
                 }
-                self.finish_restart_for_update(saved, summary)
+                self.finish_restart_for_update(saved)
             }
             Message::UpdatePrefsSaved(res) => {
                 if let Err(e) = res {
@@ -6120,7 +6129,7 @@ mod tests {
         st.instance_guard = Some(guard);
         st.self_update.stage = UpdateStage::Ready { version: "2.0.21".to_string() };
         let _ = st.update(Message::RestartForUpdate);
-        let _ = st.update(Message::UpdateRestartPrepared { saved: Ok(()), summary: String::new() });
+        let _ = st.update(Message::UpdateRestartPrepared { saved: Ok(()) });
         // The lock could not really be released: the GUI stays, keeps the lock and says why.
         assert!(!st.self_update.restarting && !st.quitting && st.busy_action.is_none());
         assert!(st.instance_guard.is_some());
@@ -6242,6 +6251,65 @@ mod tests {
         let _ = manual.update(Message::ToggleAutoUpdate(false));
         assert_eq!(manual.self_update.seq, manual_seq);
         assert_eq!(manual.self_update.stage, UpdateStage::Checking);
+    }
+
+    #[test]
+    fn disk_already_newer_check_transitions_directly_to_ready_without_downloading() {
+        let mut st = update_state(true);
+        let _ = st.update(Message::UpdateScheduleTick);
+        assert_eq!(st.self_update.stage, UpdateStage::Checking);
+        assert!(st.self_update.ready_version.is_none());
+
+        let mut info = update_info("2.0.99", false, true);
+        info.current = "2.0.99".to_string();
+        let task = st.update(Message::UpdateCheckFinished {
+            seq: st.self_update.seq,
+            manual: false,
+            result: Ok(info),
+        });
+        assert_eq!(task.units(), 0, "disk already holds latest: zero downloads");
+        assert!(!st.self_update.is_installing());
+        assert_eq!(st.self_update.stage, UpdateStage::Ready { version: "2.0.99".to_string() });
+        assert_eq!(st.self_update.ready_version(), Some("2.0.99"));
+        assert_eq!(st.self_update.banner_version(), Some("2.0.99"));
+
+        let mut manual = update_state(false);
+        let _ = manual.update(Message::CheckForUpdate);
+        let mut manual_info = update_info("2.0.99", false, true);
+        manual_info.current = "2.0.99".to_string();
+        let manual_task = manual.update(Message::UpdateCheckFinished {
+            seq: manual.self_update.seq,
+            manual: true,
+            result: Ok(manual_info),
+        });
+        assert_eq!(manual_task.units(), 0, "manual check with disk already latest starts zero downloads");
+        assert!(!manual.self_update.is_installing());
+        assert_eq!(manual.self_update.stage, UpdateStage::Ready { version: "2.0.99".to_string() });
+        assert!(manual
+            .toast
+            .as_ref()
+            .is_some_and(|t| !t.is_error && t.message.contains("v2.0.99")));
+    }
+
+    #[test]
+    fn up_to_date_install_outcome_with_newer_disk_version_transitions_to_ready() {
+        let mut st = update_state(true);
+        let _ = st.update(Message::UpdateScheduleTick);
+        finish_check(&mut st, false, Ok(update_info("2.0.99", true, true)));
+        assert!(st.self_update.is_installing());
+        assert!(st.self_update.ready_version.is_none());
+
+        finish_install(
+            &mut st,
+            Ok(SelfUpdateOutcome::UpToDate {
+                current: "2.0.99".to_string(),
+                latest: "2.0.99".to_string(),
+            }),
+        );
+        assert!(!st.self_update.is_installing());
+        assert_eq!(st.self_update.stage, UpdateStage::Ready { version: "2.0.99".to_string() });
+        assert_eq!(st.self_update.ready_version(), Some("2.0.99"));
+        assert_eq!(st.self_update.banner_version(), Some("2.0.99"));
     }
 
     #[test]

@@ -512,6 +512,34 @@ fn process_command_line(pid: u32) -> Option<String> {
     }
 }
 
+pub fn process_env_values(pid: u32, keys: &[&str]) -> Vec<(String, String)> {
+    let Ok(out) = Command::new("/bin/ps")
+        .args(["eww", "-o", "command=", "-p", &pid.to_string()])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    crate::parse_ps_eww_env_values(&String::from_utf8_lossy(&out.stdout), keys)
+}
+
+fn process_ppid(pid: u32) -> Option<u32> {
+    let out = Command::new("/bin/ps")
+        .args(["-o", "ppid=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout).trim().parse::<u32>().ok()
+}
+
+pub fn process_is_descendant_of(child_pid: u32, ancestor_pid: u32) -> bool {
+    crate::walk_descendant(child_pid, ancestor_pid, process_ppid)
+}
+
 pub(crate) fn verify_process_identity(expected: &ProcessIdentity) -> Result<()> {
     crate::check_process_identity(
         expected,

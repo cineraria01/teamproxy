@@ -62,7 +62,7 @@ use teamproxy_core::config::{
     apply_oauth_tokens, atomic_config_update, clear_server_state, find_account_index_by_identity,
     get_quota_cache_path, holds_chain_link, load_config, now_ms, parse_json_text, persist_refreshed_tokens,
     read_server_state, redact_log_line, stored_oauth_tokens, write_server_state, CredentialPair,
-    PersistedTokens, PoolKind, RemoteConfig, ServerStateFile, TeamProxyConfig,
+    PersistedTokens, PoolKind, RemoteConfig, ServerStateFile, ServerSupervision, TeamProxyConfig,
 };
 use teamproxy_core::metrics::HostTracker;
 use teamproxy_core::providers::agy::{
@@ -394,6 +394,8 @@ struct ServerShared {
     bind_is_loopback: bool,
     /// Newer version a swapped binary is waiting with (`BinaryUpgradeWatcher`), for `/teamproxy/status`.
     pending_upgrade: Mutex<Option<String>>,
+    /// Measured supervision mode of this server process, exposed in `/teamproxy/status`.
+    supervision: ServerSupervision,
     /// The [`TokenPersister`]'s save lock and unsaved chains, which every disk read into the
     /// accounts is judged against ([`ServerShared::sync_accounts_from`]).
     token_persist_lock: Arc<tokio::sync::Mutex<()>>,
@@ -1296,6 +1298,7 @@ pub async fn start_proxy_server(
         false,
     )?;
 
+    let supervision = crate::upgrade_watcher::current_process_supervision(pool).to_server_supervision();
     let mut owns_state_file = false;
     if write_state_files {
         if let Some(ref cfg_path) = config_path {
@@ -1307,6 +1310,7 @@ pub async fn start_proxy_server(
                 start_token: teamproxy_platform::process_start_token(std::process::id()),
                 lifecycle_id: Some(lifecycle_id.clone()),
                 config_path: Some(cfg_path.to_string_lossy().to_string()),
+                supervision: Some(supervision),
             };
             match write_server_state(cfg_path, &state) {
                 Ok(()) => owns_state_file = true,
@@ -1351,6 +1355,7 @@ pub async fn start_proxy_server(
         cursor_lane,
         bind_is_loopback: bind_ip.is_loopback(),
         pending_upgrade: Mutex::new(None),
+        supervision,
         token_persist_lock: Arc::new(tokio::sync::Mutex::new(())),
         token_chains: TokenChains::default(),
     });
@@ -2433,6 +2438,7 @@ async fn handle_teamproxy_control(
         if let Some(obj) = body.as_object_mut() {
             let pending = shared.pending_upgrade.lock().unwrap().clone();
             obj.insert("pendingUpgrade".into(), json!(pending));
+            obj.insert("supervision".into(), json!(shared.supervision));
             obj.insert(
                 "autoUpdate".into(),
                 json!(
@@ -5879,6 +5885,7 @@ mod tests {
             cursor_lane: None,
             bind_is_loopback: true,
             pending_upgrade: Mutex::new(None),
+            supervision: ServerSupervision::Unsupervised,
             token_persist_lock: Arc::new(tokio::sync::Mutex::new(())),
             token_chains: TokenChains::default(),
         })

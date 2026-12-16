@@ -5,7 +5,7 @@
 //! Pure logic only (no OS calls, no sockets): `teamproxy_server::lifecycle` feeds it the facts
 //! it gathers from the OS (`teamproxy-platform`) and acts on the decision.
 
-use crate::config::{AccountConfig, OAuthImportInput, PoolKind};
+use crate::config::{AccountConfig, OAuthImportInput, PoolKind, ServerSupervision};
 use std::path::Path;
 use teamproxy_platform::{LegacyService, ProcessIdentity, ServiceStatus};
 
@@ -154,25 +154,69 @@ pub fn service_owns_server(service: &ServiceStatus, server_pid: Option<u32>, own
     }
 }
 
-/// Whether a legacy service (e.g. `com.hyeongsu.teamclaude`) serves this pool's config.
-/// Legacy services run the default pool config, so a foreign config never touches them. A
-/// running legacy service owns the server unless a verified server with another pid is
-/// recorded; an idle one (loaded, or only defined on disk) owns the pool while no other server
-/// is recorded.
-pub fn legacy_owns_server(owns_config: bool, legacy: &[LegacyService], server_pid: Option<u32>) -> bool {
-    owns_config
-        && legacy.iter().any(|l| match (l.running, l.pid, server_pid) {
-            (true, Some(lp), Some(sp)) => lp == sp,
-            (true, _, _) => true,
-            (false, _, None) => l.loaded || l.path.is_some(),
-            (false, _, Some(_)) => false,
+/// Measured facts about who owns a pool's local server. Both [`plan_restart`] and
+/// [`plan_stop_legacy`] derive their answers from this single input via [`legacy_owns_server`]
+/// so restart and stop can never disagree about legacy/supervisor ownership.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OwnershipFacts<'a> {
+    /// The installed OS service / default legacy service serves this config path.
+    pub owns_config: bool,
+    /// Status of the managed OS service (`com.teamproxy.<pool>` / systemd / schtasks).
+    pub service: Option<&'a ServiceStatus>,
+    /// Legacy services (`com.hyeongsu.team*`) detected for this pool.
+    pub legacy: &'a [LegacyService],
+    /// Verified `.server.json` process PID, when a verified server is running.
+    pub server_pid: Option<u32>,
+    /// Measured supervision of the running verified server (`.server.json` or live env fallback).
+    pub server_supervision: Option<ServerSupervision>,
+    /// `true` when `server_pid` is a descendant of a running legacy service's PID
+    /// (e.g. a shell wrapper launched by launchd).
+    pub server_descends_from_legacy: bool,
+}
+
+/// `true` when a running legacy service's own PID is directly the verified server's PID
+/// (an unwrapped launchd job running `team<pool> server` directly).
+fn legacy_direct_pid_match(facts: &OwnershipFacts<'_>) -> bool {
+    facts.owns_config
+        && facts.legacy.iter().any(|l| {
+            l.running && matches!((l.pid, facts.server_pid), (Some(lp), Some(sp)) if lp == sp)
         })
 }
 
-/// `stop` brings loaded legacy services down for this session only (never retires them — that
-/// is install's job), and only for the config they serve.
-pub fn plan_stop_legacy(owns_config: bool, legacy: &[LegacyService]) -> bool {
-    owns_config && legacy.iter().any(|l| l.loaded || l.running)
+/// Whether a legacy service (e.g. `com.hyeongsu.teamclaude`) owns this pool's server.
+/// Legacy services run the default pool config, so a foreign config never touches them.
+/// A running legacy service owns the server when:
+/// - no verified server PID is recorded (or launchd did not report a PID),
+/// - its PID equals `server_pid` (direct launchd job),
+/// - `server_pid` descends from the legacy wrapper PID, or
+/// - the running server proves external supervision (`ServerSupervision::Supervisor`, e.g.
+///   `teamproxy-hc-server` launching `team<pool> server` inside an `hc` terminal with
+///   `TEAMPROXY_SUPERVISED=1`, where the launchd wrapper PID differs from the server PID).
+///
+/// A loaded/on-disk but non-running legacy service owns the pool only while no verified server
+/// runs; it never owns a running daemon or OS service.
+pub fn legacy_owns_server(facts: &OwnershipFacts<'_>) -> bool {
+    if !facts.owns_config {
+        return false;
+    }
+    facts.legacy.iter().any(|l| match (l.running, l.pid, facts.server_pid) {
+        (true, Some(lp), Some(sp)) => {
+            lp == sp
+                || facts.server_descends_from_legacy
+                || facts.server_supervision == Some(ServerSupervision::Supervisor)
+        }
+        (true, _, _) => true,
+        (false, _, None) => l.loaded || l.path.is_some(),
+        (false, _, Some(_)) => false,
+    })
+}
+
+/// Whether `stop` should bring loaded/running legacy services down for this session only (never
+/// retiring them — that is install's job). Uses the exact same [`legacy_owns_server`] predicate
+/// as [`plan_restart`], eliminating the asymmetry where a non-owning legacy service could be
+/// booted out during a daemon restart.
+pub fn plan_stop_legacy(facts: &OwnershipFacts<'_>) -> bool {
+    legacy_owns_server(facts) && facts.legacy.iter().any(|l| l.loaded || l.running)
 }
 
 // ── Restart & sync ───────────────────────────────────────────────────────
@@ -183,26 +227,36 @@ pub enum RestartPlan {
     /// The installed and enabled OS service runs this config: restart it through the service
     /// manager (never spawn a stray daemon that would fight it for the port).
     Service(String),
-    /// A legacy service owns the pool server: kickstart it (its definition stays).
+    /// A direct legacy service owns the pool server (or owns an idle pool): kickstart it
+    /// (its definition stays).
     Legacy,
+    /// An external supervisor (e.g. `teamproxy-hc-server` under launchd where wrapper PID !=
+    /// server PID, or a standalone `hc`/supervisord wrapper) supervises the running server:
+    /// terminate the server so the supervisor brings a fresh one back — never boot out launchd
+    /// and never replace it with an unsupervised daemon.
+    Supervisor,
     /// Nothing owns it: stop whatever runs, then start a background daemon.
     Daemon,
 }
 
-/// Decide [`RestartPlan`]. `owns_config`: the OS service runs this config
-/// ([`service_owns_config`]); `service`: the OS service status, if it could be read;
-/// `server_pid`: the verified `.server.json` process, if any.
-pub fn plan_restart(
-    owns_config: bool,
-    service: Option<&ServiceStatus>,
-    legacy: &[LegacyService],
-    server_pid: Option<u32>,
-) -> RestartPlan {
-    match service {
-        Some(st) if owns_config && st.installed && st.enabled => RestartPlan::Service(st.label.clone()),
-        _ if legacy_owns_server(owns_config, legacy, server_pid) => RestartPlan::Legacy,
-        _ => RestartPlan::Daemon,
+/// Decide [`RestartPlan`] from the single [`OwnershipFacts`] snapshot.
+pub fn plan_restart(facts: &OwnershipFacts<'_>) -> RestartPlan {
+    if let Some(st) = facts.service {
+        if facts.owns_config && st.installed && st.enabled {
+            return RestartPlan::Service(st.label.clone());
+        }
     }
+    if facts.server_pid.is_some()
+        && !legacy_direct_pid_match(facts)
+        && (facts.server_supervision == Some(ServerSupervision::Supervisor)
+            || facts.server_descends_from_legacy)
+    {
+        return RestartPlan::Supervisor;
+    }
+    if legacy_owns_server(facts) {
+        return RestartPlan::Legacy;
+    }
+    RestartPlan::Daemon
 }
 
 /// Why a pool server is being brought up — a `--port` / `--host` override is honoured differently.
@@ -412,60 +466,228 @@ mod tests {
     }
 
     #[test]
-    fn stop_takes_legacy_down_for_the_session_and_never_for_foreign_configs() {
-        assert!(plan_stop_legacy(true, &[legacy(true, true, true, Some(1))]));
-        assert!(plan_stop_legacy(true, &[legacy(true, true, false, None)]));
-        assert!(!plan_stop_legacy(true, &[legacy(true, false, false, None)]));
-        assert!(!plan_stop_legacy(false, &[legacy(true, true, true, Some(1))]));
-        assert!(!plan_stop_legacy(true, &[]));
+    fn stop_and_restart_share_one_legacy_ownership_rule() {
+        let running = [legacy(true, true, true, Some(10))];
+        let loaded_idle = [legacy(true, true, false, None)];
+        let on_disk_only = [legacy(true, false, false, None)];
+
+        // Direct PID match or idle loaded legacy: legacy owns it → stop brings it down.
+        assert!(plan_stop_legacy(&OwnershipFacts {
+            owns_config: true,
+            legacy: &running,
+            server_pid: Some(10),
+            ..Default::default()
+        }));
+        assert!(plan_stop_legacy(&OwnershipFacts {
+            owns_config: true,
+            legacy: &loaded_idle,
+            server_pid: None,
+            ..Default::default()
+        }));
+        assert!(!plan_stop_legacy(&OwnershipFacts {
+            owns_config: true,
+            legacy: &on_disk_only,
+            server_pid: None,
+            ..Default::default()
+        }));
+        // Foreign config never touches legacy.
+        assert!(!plan_stop_legacy(&OwnershipFacts {
+            owns_config: false,
+            legacy: &running,
+            server_pid: Some(10),
+            ..Default::default()
+        }));
+        assert!(!plan_stop_legacy(&OwnershipFacts {
+            owns_config: true,
+            legacy: &[],
+            ..Default::default()
+        }));
+
+        // Symmetry check: when legacy does NOT own the running server (e.g. a daemon child or
+        // an unrelated process while legacy is idle/different PID), BOTH legacy_owns_server and
+        // plan_stop_legacy return false — stop never boots out a non-owning legacy service.
+        let daemon_beside_loaded = OwnershipFacts {
+            owns_config: true,
+            legacy: &loaded_idle,
+            server_pid: Some(99),
+            server_supervision: Some(ServerSupervision::DaemonChild),
+            ..Default::default()
+        };
+        assert!(!legacy_owns_server(&daemon_beside_loaded));
+        assert!(!plan_stop_legacy(&daemon_beside_loaded));
+        assert_eq!(plan_restart(&daemon_beside_loaded), RestartPlan::Daemon);
+
+        let daemon_beside_other_pid = OwnershipFacts {
+            owns_config: true,
+            legacy: &running,
+            server_pid: Some(99),
+            server_supervision: Some(ServerSupervision::DaemonChild),
+            ..Default::default()
+        };
+        assert!(!legacy_owns_server(&daemon_beside_other_pid));
+        assert!(!plan_stop_legacy(&daemon_beside_other_pid));
+        assert_eq!(plan_restart(&daemon_beside_other_pid), RestartPlan::Daemon);
+
+        // Wrapper launchd (PID 10 != server PID 99) supervising via teamproxy-hc-server
+        // (TEAMPROXY_SUPERVISED=1) or direct descendant: recognized as owned AND supervised.
+        let wrapped_hc = OwnershipFacts {
+            owns_config: true,
+            legacy: &running,
+            server_pid: Some(99),
+            server_supervision: Some(ServerSupervision::Supervisor),
+            ..Default::default()
+        };
+        assert!(legacy_owns_server(&wrapped_hc));
+        assert!(plan_stop_legacy(&wrapped_hc));
+        assert_eq!(plan_restart(&wrapped_hc), RestartPlan::Supervisor);
+
+        let wrapped_descendant = OwnershipFacts {
+            owns_config: true,
+            legacy: &running,
+            server_pid: Some(99),
+            server_descends_from_legacy: true,
+            ..Default::default()
+        };
+        assert!(legacy_owns_server(&wrapped_descendant));
+        assert!(plan_stop_legacy(&wrapped_descendant));
+        assert_eq!(plan_restart(&wrapped_descendant), RestartPlan::Supervisor);
     }
 
     #[test]
-    fn restart_plan_prefers_enabled_service_then_legacy_owner_then_daemon() {
+    fn restart_plan_prefers_enabled_service_then_supervisor_then_legacy_then_daemon() {
         let svc = service(true, true, true, Some(5));
         let running_legacy = [legacy(true, true, true, Some(77))];
         assert_eq!(
-            plan_restart(true, Some(&svc), &running_legacy, Some(77)),
+            plan_restart(&OwnershipFacts {
+                owns_config: true,
+                service: Some(&svc),
+                legacy: &running_legacy,
+                server_pid: Some(77),
+                ..Default::default()
+            }),
             RestartPlan::Service("teamproxy.claude".into())
         );
         // A disabled service (e.g. a Windows task in the Disabled state) cannot be restarted.
         let disabled = service(true, false, false, None);
-        assert_eq!(plan_restart(true, Some(&disabled), &[], None), RestartPlan::Daemon);
-        assert_eq!(plan_restart(true, None, &running_legacy, Some(77)), RestartPlan::Legacy);
-        assert_eq!(plan_restart(true, None, &running_legacy, None), RestartPlan::Legacy);
-        // A running legacy service whose pid is not the verified server's does not own it.
-        assert_eq!(plan_restart(true, None, &running_legacy, Some(78)), RestartPlan::Daemon);
+        assert_eq!(
+            plan_restart(&OwnershipFacts {
+                owns_config: true,
+                service: Some(&disabled),
+                ..Default::default()
+            }),
+            RestartPlan::Daemon
+        );
+        // Direct launchd job (lp == sp): Legacy kickstart.
+        assert_eq!(
+            plan_restart(&OwnershipFacts {
+                owns_config: true,
+                legacy: &running_legacy,
+                server_pid: Some(77),
+                server_supervision: Some(ServerSupervision::Supervisor),
+                ..Default::default()
+            }),
+            RestartPlan::Legacy
+        );
+        assert_eq!(
+            plan_restart(&OwnershipFacts {
+                owns_config: true,
+                legacy: &running_legacy,
+                server_pid: None,
+                ..Default::default()
+            }),
+            RestartPlan::Legacy
+        );
+        // Standalone supervisor (e.g. hc terminal under a non-legacy label): Supervisor plan.
+        assert_eq!(
+            plan_restart(&OwnershipFacts {
+                owns_config: true,
+                server_pid: Some(88),
+                server_supervision: Some(ServerSupervision::Supervisor),
+                ..Default::default()
+            }),
+            RestartPlan::Supervisor
+        );
+        // A running legacy service whose pid is not the verified server's (and server is not
+        // supervised nor a descendant) does not own it.
+        assert_eq!(
+            plan_restart(&OwnershipFacts {
+                owns_config: true,
+                legacy: &running_legacy,
+                server_pid: Some(78),
+                ..Default::default()
+            }),
+            RestartPlan::Daemon
+        );
         // A loaded or only-defined legacy service is kickstarted while no other server runs…
-        assert_eq!(plan_restart(true, None, &[legacy(true, true, false, None)], None), RestartPlan::Legacy);
-        assert_eq!(plan_restart(true, None, &[legacy(true, false, false, None)], None), RestartPlan::Legacy);
+        assert_eq!(
+            plan_restart(&OwnershipFacts {
+                owns_config: true,
+                legacy: &[legacy(true, true, false, None)],
+                server_pid: None,
+                ..Default::default()
+            }),
+            RestartPlan::Legacy
+        );
+        assert_eq!(
+            plan_restart(&OwnershipFacts {
+                owns_config: true,
+                legacy: &[legacy(true, false, false, None)],
+                server_pid: None,
+                ..Default::default()
+            }),
+            RestartPlan::Legacy
+        );
         // …but never replaces a verified server it does not run.
-        assert_eq!(plan_restart(true, None, &[legacy(true, true, false, None)], Some(9)), RestartPlan::Daemon);
-        assert_eq!(plan_restart(true, None, &[], None), RestartPlan::Daemon);
+        assert_eq!(
+            plan_restart(&OwnershipFacts {
+                owns_config: true,
+                legacy: &[legacy(true, true, false, None)],
+                server_pid: Some(9),
+                ..Default::default()
+            }),
+            RestartPlan::Daemon
+        );
+        assert_eq!(plan_restart(&OwnershipFacts { owns_config: true, ..Default::default() }), RestartPlan::Daemon);
         // Foreign config: neither the service nor the legacy owns it.
-        assert_eq!(plan_restart(false, Some(&svc), &running_legacy, Some(77)), RestartPlan::Daemon);
+        assert_eq!(
+            plan_restart(&OwnershipFacts {
+                owns_config: false,
+                service: Some(&svc),
+                legacy: &running_legacy,
+                server_pid: Some(77),
+                ..Default::default()
+            }),
+            RestartPlan::Daemon
+        );
     }
 
     #[test]
-    fn port_override_runs_a_daemon_on_start_and_is_refused_for_a_service_restart() {
+    fn port_override_runs_a_daemon_on_start_and_is_refused_for_a_service_or_supervisor_restart() {
         let svc = RestartPlan::Service("teamproxy.claude".into());
         // No override: the owner plan, whatever the intent or running state.
         for intent in [LaunchIntent::Start, LaunchIntent::Restart] {
             for running in [false, true] {
                 assert_eq!(plan_launch(svc.clone(), false, intent, running), Ok(svc.clone()));
                 assert_eq!(plan_launch(RestartPlan::Legacy, false, intent, running), Ok(RestartPlan::Legacy));
+                assert_eq!(plan_launch(RestartPlan::Supervisor, false, intent, running), Ok(RestartPlan::Supervisor));
                 assert_eq!(plan_launch(RestartPlan::Daemon, true, intent, running), Ok(RestartPlan::Daemon));
             }
         }
         // Start + override while the owning service/legacy is stopped: run a daemon beside it.
         assert_eq!(plan_launch(svc.clone(), true, LaunchIntent::Start, false), Ok(RestartPlan::Daemon));
         assert_eq!(plan_launch(RestartPlan::Legacy, true, LaunchIntent::Start, false), Ok(RestartPlan::Daemon));
-        // Start + override while the owning service/legacy is already running: refused (never stop it).
+        // Start + override while the owning service/legacy/supervisor is already running: refused (never stop it).
         assert_eq!(plan_launch(svc.clone(), true, LaunchIntent::Start, true), Err(svc.clone()));
         assert_eq!(plan_launch(RestartPlan::Legacy, true, LaunchIntent::Start, true), Err(RestartPlan::Legacy));
-        // Restart + override of a service/legacy-owned server: refused, naming the owner.
+        assert_eq!(plan_launch(RestartPlan::Supervisor, true, LaunchIntent::Start, true), Err(RestartPlan::Supervisor));
+        // Restart + override of a service/legacy/supervisor-owned server: refused, naming the owner.
         for running in [false, true] {
             assert_eq!(plan_launch(svc.clone(), true, LaunchIntent::Restart, running), Err(svc.clone()));
             assert_eq!(plan_launch(RestartPlan::Legacy, true, LaunchIntent::Restart, running), Err(RestartPlan::Legacy));
+            assert_eq!(
+                plan_launch(RestartPlan::Supervisor, true, LaunchIntent::Restart, running),
+                Err(RestartPlan::Supervisor)
+            );
         }
     }
 

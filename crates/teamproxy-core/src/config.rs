@@ -1120,6 +1120,20 @@ pub fn load_or_create_config(path: &Path, pool: PoolKind) -> Result<TeamProxyCon
     Ok(created)
 }
 
+/// Measured supervision mode of a running server process, recorded into `<config>.server.json`
+/// at startup from the same evidence `BinaryUpgradeWatcher` uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ServerSupervision {
+    /// Managed by an external supervisor (`TEAMPROXY_SUPERVISED`, matching `XPC_SERVICE_NAME`,
+    /// or terminal-less `INVOCATION_ID`): exits cleanly on restart/upgrade so the supervisor respawns it.
+    Supervisor,
+    /// Background daemon spawned by the teamproxy lifecycle (`TEAMPROXY_DAEMON_CHILD=1`).
+    DaemonChild,
+    /// Started directly without a supervisor or daemon marker.
+    Unsupervised,
+}
+
 /// Server runtime state written to `<config>.server.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1134,6 +1148,8 @@ pub struct ServerStateFile {
     pub lifecycle_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervision: Option<ServerSupervision>,
 }
 
 pub fn write_server_state(config_path: &Path, state: &ServerStateFile) -> Result<()> {

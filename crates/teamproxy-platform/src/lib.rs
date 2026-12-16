@@ -942,6 +942,92 @@ pub fn process_start_token(pid: u32) -> Option<String> {
     imp::process_start_token(pid)
 }
 
+/// Read selected environment variables of a running same-user process (`ps eww` on macOS,
+/// `/proc/<pid>/environ` on Linux, empty on Windows). Used only as a read-only fallback for
+/// older server binaries whose `.server.json` predates the `supervision` field.
+pub fn process_env_values(pid: u32, keys: &[&str]) -> Vec<(String, String)> {
+    if pid == 0 || keys.is_empty() {
+        return Vec::new();
+    }
+    imp::process_env_values(pid, keys)
+}
+
+/// `true` when `child_pid` has `ancestor_pid` as a strict ancestor in the OS process tree
+/// (`ppid` walk on macOS/Linux, `false` on Windows).
+pub fn process_is_descendant_of(child_pid: u32, ancestor_pid: u32) -> bool {
+    if child_pid == 0 || ancestor_pid == 0 || child_pid == ancestor_pid {
+        return false;
+    }
+    imp::process_is_descendant_of(child_pid, ancestor_pid)
+}
+
+/// Parse `KEY=VALUE` pairs matching `keys` from macOS `ps eww -o command=` output.
+/// Because environment entries follow argv, later matches overwrite earlier ones.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn parse_ps_eww_env_values(output: &str, keys: &[&str]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for token in output.split_ascii_whitespace() {
+        if let Some((k, v)) = token.split_once('=') {
+            if keys.contains(&k) {
+                if let Some(slot) = out.iter_mut().find(|(ek, _)| ek == k) {
+                    slot.1 = v.to_string();
+                } else {
+                    out.push((k.to_string(), v.to_string()));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Parse NUL-separated `KEY=VALUE` pairs matching `keys` from Linux `/proc/<pid>/environ`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn parse_proc_environ_values(bytes: &[u8], keys: &[&str]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for entry in bytes.split(|&b| b == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(entry);
+        if let Some((k, v)) = text.split_once('=') {
+            if keys.contains(&k) {
+                if let Some(slot) = out.iter_mut().find(|(ek, _)| ek == k) {
+                    slot.1 = v.to_string();
+                } else {
+                    out.push((k.to_string(), v.to_string()));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Walk `ppid` hops (bounded at 32, stopping at init/0/cycle) to test strict ancestry.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn walk_descendant(
+    child_pid: u32,
+    ancestor_pid: u32,
+    mut get_ppid: impl FnMut(u32) -> Option<u32>,
+) -> bool {
+    if child_pid == 0 || ancestor_pid == 0 || child_pid == ancestor_pid {
+        return false;
+    }
+    let mut cur = child_pid;
+    for _ in 0..32 {
+        let Some(ppid) = get_ppid(cur) else {
+            return false;
+        };
+        if ppid == ancestor_pid {
+            return true;
+        }
+        if ppid <= 1 || ppid == cur {
+            return false;
+        }
+        cur = ppid;
+    }
+    false
+}
+
 /// `true` when `expected.pid` is alive and matches `expected` (start token, command line substring)
 /// under the same rule [`terminate_verified_process`] applies — without signalling the process.
 pub fn process_identity_matches(expected: &ProcessIdentity) -> bool {
@@ -4631,5 +4717,52 @@ mod self_update_tests {
         assert_eq!(listing(&install.0), vec!["README.txt", WINDOWS_GUI_NAME, WINDOWS_CLI_NAME]);
         let err = swap_windows_binaries_with(&install.0, &staged.0, &[], &rename).unwrap_err();
         assert_eq!(err.kind, UpdateFailureKind::Other);
+    }
+
+    #[test]
+    fn parse_ps_eww_and_proc_environ_extract_requested_supervision_keys() {
+        let keys = ["TEAMPROXY_SUPERVISED", "TEAMPROXY_DAEMON_CHILD", "XPC_SERVICE_NAME"];
+        let ps_out = "/Users/u/.local/bin/teamclaude server HOME=/Users/u PATH=/usr/bin TEAMPROXY_SUPERVISED=1 XPC_SERVICE_NAME=com.hyeongsu.teamclaude\n";
+        let got = parse_ps_eww_env_values(ps_out, &keys);
+        assert_eq!(
+            got,
+            vec![
+                ("TEAMPROXY_SUPERVISED".to_string(), "1".to_string()),
+                ("XPC_SERVICE_NAME".to_string(), "com.hyeongsu.teamclaude".to_string()),
+            ]
+        );
+        // Later env value wins over an earlier argv token.
+        let dup = "cmd TEAMPROXY_SUPERVISED=0 HOME=/u TEAMPROXY_SUPERVISED=1";
+        assert_eq!(
+            parse_ps_eww_env_values(dup, &keys),
+            vec![("TEAMPROXY_SUPERVISED".to_string(), "1".to_string())]
+        );
+
+        let environ = b"HOME=/home/u\0TEAMPROXY_DAEMON_CHILD=1\0TEAMPROXY_SUPERVISED=1\0";
+        assert_eq!(
+            parse_proc_environ_values(environ, &keys),
+            vec![
+                ("TEAMPROXY_DAEMON_CHILD".to_string(), "1".to_string()),
+                ("TEAMPROXY_SUPERVISED".to_string(), "1".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn walk_descendant_detects_wrapper_chains_and_stops_at_root_or_cycles() {
+        let parents = |pid| match pid {
+            300 => Some(200),
+            200 => Some(100),
+            100 => Some(1),
+            400 => Some(401),
+            401 => Some(400),
+            _ => None,
+        };
+        assert!(walk_descendant(300, 200, parents));
+        assert!(walk_descendant(300, 100, parents));
+        assert!(!walk_descendant(300, 300, parents));
+        assert!(!walk_descendant(300, 999, parents));
+        assert!(!walk_descendant(400, 100, parents));
+        assert!(!walk_descendant(0, 100, parents));
     }
 }

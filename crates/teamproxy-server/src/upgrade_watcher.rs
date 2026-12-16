@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use teamproxy_core::auto_update::{applied_marker_path, read_applied_marker_at};
-use teamproxy_core::config::PoolKind;
+use teamproxy_core::config::{PoolKind, ServerSupervision};
 use teamproxy_core::updater::is_newer_version;
 use teamproxy_platform::{file_fingerprint, FileFingerprint, SelfUpdateTarget, ServiceConfig};
 use tokio::time::Instant;
@@ -52,6 +52,57 @@ pub enum Supervision {
     DaemonChild,
     /// Nobody would bring it back (a foreground terminal run, a Windows logon task).
     Unsupervised,
+}
+
+impl Supervision {
+    /// Classify into the persisted `.server.json` / `/teamproxy/status` supervision value.
+    pub fn to_server_supervision(&self) -> ServerSupervision {
+        match self {
+            Supervision::Supervisor(_) => ServerSupervision::Supervisor,
+            Supervision::DaemonChild => ServerSupervision::DaemonChild,
+            Supervision::Unsupervised => ServerSupervision::Unsupervised,
+        }
+    }
+}
+
+/// All OS service labels that belong to `pool` (legacy + current default).
+pub fn pool_service_labels(pool: PoolKind) -> Vec<String> {
+    let mut labels = teamproxy_platform::legacy_service_labels(pool.pool_key());
+    labels.push(ServiceConfig::default_label(pool.pool_key()));
+    labels
+}
+
+/// Measured supervision of the current server process from its own environment.
+pub fn current_process_supervision(pool: PoolKind) -> Supervision {
+    use std::io::IsTerminal as _;
+    let labels = pool_service_labels(pool);
+    supervision_from_env(|k| std::env::var(k).ok(), std::io::stdin().is_terminal(), &labels)
+}
+
+/// Environment keys inspected when reading another running process's supervision fallback
+/// (for older binaries whose `.server.json` lacks `supervision`).
+pub const PROCESS_SUPERVISION_ENV_KEYS: &[&str] = &[SUPERVISED_ENV, DAEMON_CHILD_ENV, "XPC_SERVICE_NAME"];
+
+/// Classify supervision from another process's environment pairs (`process_env_values`) using
+/// the same [`supervision_from_env`] rule. Returns `None` when none of the recognized markers
+/// are present (so an unmeasured environment stays `None` rather than claiming `Unsupervised`).
+pub fn supervision_from_process_env(pool: PoolKind, env: &[(String, String)]) -> Option<ServerSupervision> {
+    if env.is_empty() {
+        return None;
+    }
+    let labels = pool_service_labels(pool);
+    // `stdin_is_terminal = true`: `INVOCATION_ID` alone is not trusted without knowing whether
+    // stdin is a terminal; explicit `TEAMPROXY_SUPERVISED`, `TEAMPROXY_DAEMON_CHILD`, and
+    // matching `XPC_SERVICE_NAME` are unambiguous.
+    match supervision_from_env(
+        |k| env.iter().rev().find(|(ek, _)| ek == k).map(|(_, v)| v.clone()),
+        true,
+        &labels,
+    ) {
+        Supervision::Supervisor(_) => Some(ServerSupervision::Supervisor),
+        Supervision::DaemonChild => Some(ServerSupervision::DaemonChild),
+        Supervision::Unsupervised => None,
+    }
 }
 
 /// [`Supervision`] from the environment. The only evidence: `TEAMPROXY_SUPERVISED` (set by any
@@ -273,10 +324,7 @@ pub fn watcher_for_this_process(
     pool: PoolKind,
     launch_exe: PathBuf,
 ) -> (BinaryUpgradeWatcher, Option<HandOver>) {
-    use std::io::IsTerminal as _;
-    let mut labels = teamproxy_platform::legacy_service_labels(pool.pool_key());
-    labels.push(ServiceConfig::default_label(pool.pool_key()));
-    let supervision = supervision_from_env(|k| std::env::var(k).ok(), std::io::stdin().is_terminal(), &labels);
+    let supervision = current_process_supervision(pool);
     let plan = plan_handover(
         &supervision,
         teamproxy_core::auto_update::auto_update_disabled_by_env(),
@@ -626,9 +674,43 @@ mod tests {
         let before = status().await;
         assert!(before["pendingUpgrade"].is_null(), "{before}");
         assert!(before["autoUpdate"].is_boolean(), "{before}");
+        assert!(before["supervision"].is_string(), "{before}");
         UpgradeHost::set_pending_upgrade(&handle, Some("2.0.22".into()));
         let after = status().await;
         assert_eq!(after["pendingUpgrade"], "2.0.22");
         handle.shutdown(Duration::from_secs(1)).await;
+    }
+
+    #[test]
+    fn supervision_from_process_env_matches_shared_env_rules() {
+        assert_eq!(supervision_from_process_env(PoolKind::Anthropic, &[]), None);
+        assert_eq!(
+            supervision_from_process_env(
+                PoolKind::Anthropic,
+                &[("TEAMPROXY_SUPERVISED".into(), "1".into())]
+            ),
+            Some(ServerSupervision::Supervisor)
+        );
+        assert_eq!(
+            supervision_from_process_env(
+                PoolKind::Anthropic,
+                &[("TEAMPROXY_DAEMON_CHILD".into(), "1".into())]
+            ),
+            Some(ServerSupervision::DaemonChild)
+        );
+        assert_eq!(
+            supervision_from_process_env(
+                PoolKind::Anthropic,
+                &[("XPC_SERVICE_NAME".into(), "com.hyeongsu.teamclaude".into())]
+            ),
+            Some(ServerSupervision::Supervisor)
+        );
+        assert_eq!(
+            supervision_from_process_env(
+                PoolKind::Anthropic,
+                &[("XPC_SERVICE_NAME".into(), "com.teamproxy.gui".into())]
+            ),
+            None
+        );
     }
 }

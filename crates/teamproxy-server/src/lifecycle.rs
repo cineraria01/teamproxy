@@ -15,13 +15,15 @@ use std::time::Duration;
 
 use teamproxy_core::config::{
     clear_server_state, load_config, pool_config_path, read_server_state, PoolKind, ServerStateFile,
-    TeamProxyConfig,
+    ServerSupervision, TeamProxyConfig,
 };
 use teamproxy_core::lifecycle::{
     owned_server_running, plan_launch, plan_restart, plan_stop_legacy, server_process_identity,
-    service_owns_config, service_owns_server, LaunchIntent, RestartPlan, SyncOutcome,
+    service_owns_config, service_owns_server, LaunchIntent, OwnershipFacts, RestartPlan, SyncOutcome,
 };
 use teamproxy_platform::{LegacyService, ProcessIdentity, ServiceConfig, ServiceStatus};
+
+use crate::upgrade_watcher::{supervision_from_process_env, PROCESS_SUPERVISION_ENV_KEYS};
 
 /// How long a TCP connect to the local port may take before the port counts as closed.
 const PORT_CONNECT_TIMEOUT: Duration = Duration::from_millis(300);
@@ -87,6 +89,7 @@ impl fmt::Display for LifecycleError {
                 let who = match owner {
                     RestartPlan::Service(label) => format!("OS 서비스 {label}"),
                     RestartPlan::Legacy => "옛 서비스".to_string(),
+                    RestartPlan::Supervisor => "외부 감독자".to_string(),
                     RestartPlan::Daemon => "백그라운드 서버".to_string(),
                 };
                 write!(
@@ -188,6 +191,15 @@ pub trait LifecycleOps: Send + Sync {
         config_path: &Path,
         launch: &ServerLaunch,
     ) -> anyhow::Result<Box<dyn SpawnedServer>>;
+    /// Fallback supervision read from a live process's environment (for older binaries whose
+    /// `.server.json` predates the `supervision` field).
+    fn process_supervision(&self, _pool: PoolKind, _pid: u32) -> Option<ServerSupervision> {
+        None
+    }
+    /// `true` when `child_pid` descends from `ancestor_pid` in the OS process tree.
+    fn is_descendant_of(&self, _child_pid: u32, _ancestor_pid: u32) -> bool {
+        false
+    }
 }
 
 pub type SharedOps = Arc<dyn LifecycleOps>;
@@ -304,6 +316,13 @@ impl LifecycleOps for SystemOps {
             .stderr(Stdio::from(err))
             .spawn()?;
         Ok(Box::new(SystemChild { child, log }))
+    }
+    fn process_supervision(&self, pool: PoolKind, pid: u32) -> Option<ServerSupervision> {
+        let env = teamproxy_platform::process_env_values(pid, PROCESS_SUPERVISION_ENV_KEYS);
+        supervision_from_process_env(pool, &env)
+    }
+    fn is_descendant_of(&self, child_pid: u32, ancestor_pid: u32) -> bool {
+        teamproxy_platform::process_is_descendant_of(child_pid, ancestor_pid)
     }
 }
 
@@ -520,6 +539,44 @@ async fn wait_ready(
     }
 }
 
+async fn wait_ready_replacement(
+    ops: &SharedOps,
+    config_path: &Path,
+    port: u16,
+    old_pid: u32,
+    old_start_token: Option<&str>,
+    readiness: Readiness,
+    timeout: Duration,
+) -> Result<u16, LifecycleError> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let named = verified_server_state(ops, config_path).await;
+        let replaced = named.as_ref().is_some_and(|s| {
+            s.pid != old_pid || s.start_token.as_deref() != old_start_token
+        });
+        let up = match readiness {
+            Readiness::VerifiedServer => {
+                let at = if port == 0 { named.as_ref().map_or(0, |s| s.port) } else { port };
+                let open = at > 0 && port_accepts_tcp(at).await;
+                (open && replaced).then_some(at)
+            }
+            Readiness::PortOpen => {
+                let old_still_there = named.as_ref().is_some_and(|s| {
+                    s.pid == old_pid && s.start_token.as_deref() == old_start_token
+                });
+                (!old_still_there && port > 0 && port_accepts_tcp(port).await).then_some(port)
+            }
+        };
+        if let Some(at) = up {
+            return Ok(at);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(LifecycleError::NotReady { port, waited: timeout, log: None });
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+}
+
 // ── Stop ─────────────────────────────────────────────────────────────────
 
 /// What stopping a pool server did.
@@ -543,10 +600,32 @@ struct Ownership {
     owns_config: bool,
     service: Option<ServiceStatus>,
     legacy: Vec<LegacyService>,
+    server_supervision: Option<ServerSupervision>,
+    server_descends_from_legacy: bool,
 }
 
-async fn ownership(ops: &SharedOps, pool: PoolKind, config_path: &Path) -> Result<Ownership, LifecycleError> {
+impl Ownership {
+    fn facts(&self, server_pid: Option<u32>) -> OwnershipFacts<'_> {
+        OwnershipFacts {
+            owns_config: self.owns_config,
+            service: self.service.as_ref(),
+            legacy: &self.legacy,
+            server_pid,
+            server_supervision: self.server_supervision,
+            server_descends_from_legacy: self.server_descends_from_legacy,
+        }
+    }
+}
+
+async fn ownership(
+    ops: &SharedOps,
+    pool: PoolKind,
+    config_path: &Path,
+    verified_state: Option<&ServerStateFile>,
+) -> Result<Ownership, LifecycleError> {
     let cfg = config_path.to_path_buf();
+    let verified_pid = verified_state.map(|s| s.pid);
+    let recorded_supervision = verified_state.and_then(|s| s.supervision);
     blocking(ops, move |o| {
         let label = o.service_label(pool);
         let owns_config = service_owns_config(
@@ -557,7 +636,21 @@ async fn ownership(ops: &SharedOps, pool: PoolKind, config_path: &Path) -> Resul
         let service = o.service_status(&label).ok();
         // Legacy services run the default pool config only: a foreign config never asks.
         let legacy = if owns_config { o.detect_legacy(pool) } else { Vec::new() };
-        Ownership { label, owns_config, service, legacy }
+        let server_supervision = recorded_supervision
+            .or_else(|| verified_pid.and_then(|pid| o.process_supervision(pool, pid)));
+        let server_descends_from_legacy = verified_pid.is_some_and(|sp| {
+            legacy
+                .iter()
+                .any(|l| l.running && l.pid.is_some_and(|lp| lp != sp && o.is_descendant_of(sp, lp)))
+        });
+        Ownership {
+            label,
+            owns_config,
+            service,
+            legacy,
+            server_supervision,
+            server_descends_from_legacy,
+        }
     })
     .await
 }
@@ -575,14 +668,14 @@ pub async fn local_server_owned_with(
     config_path: &Path,
     probe: &LocalServerProbe,
 ) -> Result<bool, LifecycleError> {
-    let own = ownership(ops, pool, config_path).await?;
+    let own = ownership(ops, pool, config_path, probe.verified_state.as_ref()).await?;
     Ok(owned_server_running(probe.verified_pid(), own.service.as_ref(), own.owns_config))
 }
 
 /// Stop whatever serves `config_path` locally: the OS service when it owns the server, loaded
-/// legacy services (session only), then the verified `.server.json` process. When none of that
-/// stopped anything but `port` still accepts connections, the holder is not ours to stop:
-/// [`LifecycleError::UnownedPortHeld`].
+/// legacy services when [`plan_stop_legacy`] confirms legacy ownership (session only), then the
+/// verified `.server.json` process. When none of that stopped anything but `port` still accepts
+/// connections, the holder is not ours to stop: [`LifecycleError::UnownedPortHeld`].
 pub async fn stop_local_server(pool: PoolKind, config_path: &Path, port: u16) -> Result<StopReport, LifecycleError> {
     stop_local_server_with(&system_ops(), pool, config_path, port).await
 }
@@ -593,9 +686,12 @@ pub async fn stop_local_server_with(
     config_path: &Path,
     port: u16,
 ) -> Result<StopReport, LifecycleError> {
-    let own = ownership(ops, pool, config_path).await?;
     let state = read_server_state(config_path);
+    let verified_state = verified_server_state(ops, config_path).await;
+    let own = ownership(ops, pool, config_path, verified_state.as_ref()).await?;
     let state_pid = state.as_ref().map(|s| s.pid);
+    let verified_pid = verified_state.as_ref().map(|s| s.pid);
+    let facts = own.facts(verified_pid);
     let mut report = StopReport { pid: state_pid, ..StopReport::default() };
 
     // 1. The OS service manager owns it: a signalled pid would just be respawned.
@@ -609,9 +705,10 @@ pub async fn stop_local_server_with(
         }
     }
 
-    // 2. Loaded legacy services are booted out for this session so launchd cannot respawn.
+    // 2. Loaded legacy services are booted out for this session only when the same
+    //    `legacy_owns_server` rule confirms they own this pool (never for an unrelated daemon).
     let legacy_running_before = own.legacy.iter().any(|l| l.running);
-    if plan_stop_legacy(own.owns_config, &own.legacy) {
+    if plan_stop_legacy(&facts) {
         report.legacy_stopped = blocking(ops, move |o| o.stop_legacy(pool))
             .await?
             .map_err(|e| os_err("레거시 서비스 중지 실패", e))?;
@@ -634,7 +731,8 @@ pub async fn stop_local_server_with(
         clear_server_state(config_path);
     }
 
-    report.stopped = legacy_running_before || report.service.is_some() || report.pid_terminated;
+    report.stopped =
+        (!report.legacy_stopped.is_empty() && legacy_running_before) || report.service.is_some() || report.pid_terminated;
     if !report.stopped && port_accepts_tcp(port).await {
         return Err(LifecycleError::UnownedPortHeld { port });
     }
@@ -732,6 +830,69 @@ pub async fn start_local_server_with(
     launch_local_server(ops, pool, config_path, port, launch, timeouts, LaunchIntent::Start).await
 }
 
+/// Spawn a background daemon on `launch` directly — never consulting or bootstrapping OS/legacy
+/// services. Used by `HandOver::RespawnDaemon` so a daemon child stays a daemon even when a
+/// legacy plist exists on disk (no launchd↔daemon ping-pong).
+pub async fn respawn_daemon_local_server_with(
+    ops: &SharedOps,
+    pool: PoolKind,
+    config_path: &Path,
+    launch: &ServerLaunch,
+    timeouts: LifecycleTimeouts,
+) -> Result<RestartReport, LifecycleError> {
+    let cfg = load_config(config_path)
+        .map_err(|e| LifecycleError::Config(e.to_string()))?
+        .unwrap_or_else(|| TeamProxyConfig::create_default(pool));
+    let new_port = launch.port_override.unwrap_or_else(|| cfg.effective_port());
+    let bound = spawn_and_wait_daemon(ops, pool, config_path, new_port, launch, timeouts.ready).await?;
+    Ok(RestartReport {
+        plan: RestartPlan::Daemon,
+        port: bound,
+        stopped: None,
+        legacy_restarted: Vec::new(),
+    })
+}
+
+async fn spawn_and_wait_daemon(
+    ops: &SharedOps,
+    pool: PoolKind,
+    config_path: &Path,
+    new_port: u16,
+    launch: &ServerLaunch,
+    ready_timeout: Duration,
+) -> Result<u16, LifecycleError> {
+    let context = format!("프록시 서버 실행 실패({})", launch.cli_bin.display());
+    let (cfg_path, launch) = (config_path.to_path_buf(), launch.clone());
+    let mut child = blocking(ops, move |o| o.spawn_server(pool, &cfg_path, &launch))
+        .await?
+        .map_err(|e| os_err(&context, e))?;
+    // The daemon is this very binary, which records `.server.json` as a pool server and as
+    // a relay alike: ready only once that record names the verified child — an open port
+    // alone (a relay binds before it writes the record) would hand back an unrecorded pid.
+    let ready = wait_ready(
+        ops,
+        config_path,
+        new_port,
+        Readiness::VerifiedServer,
+        ready_timeout,
+        Some(&mut child),
+    )
+    .await;
+    if let Err(e @ LifecycleError::NotReady { .. }) = ready {
+        // A daemon that never came up must not linger as an orphan holding the port
+        // (or coming up later behind a reported failure): kill the child we spawned.
+        if let Some(pid) = child.terminate() {
+            if read_server_state(config_path).is_some_and(|s| s.pid == pid) {
+                clear_server_state(config_path);
+            }
+        }
+        return Err(e);
+    }
+    // The daemon outlives this call; its exit is reaped off-thread.
+    child.detach();
+    ready
+}
+
 async fn launch_local_server(
     ops: &SharedOps,
     pool: PoolKind,
@@ -747,12 +908,17 @@ async fn launch_local_server(
     let is_remote_client = cfg.client.is_some();
     let new_port = launch.port_override.unwrap_or_else(|| cfg.effective_port());
 
-    let server_pid = probe_local_server_with(ops, config_path, port).await.verified_pid();
-    let own = ownership(ops, pool, config_path).await?;
-    let owner = plan_restart(own.owns_config, own.service.as_ref(), &own.legacy, server_pid);
-    let owner_running = own.owns_config
-        && (own.service.as_ref().is_some_and(|s| s.installed && s.running)
-            || own.legacy.iter().any(|l| l.running));
+    let verified_state = probe_local_server_with(ops, config_path, port).await.verified_state;
+    let server_pid = verified_state.as_ref().map(|s| s.pid);
+    let own = ownership(ops, pool, config_path, verified_state.as_ref()).await?;
+    let facts = own.facts(server_pid);
+    let owner = plan_restart(&facts);
+    let owner_running = match &owner {
+        RestartPlan::Service(_) => own.owns_config && own.service.as_ref().is_some_and(|s| s.installed && s.running),
+        RestartPlan::Legacy => own.owns_config && own.legacy.iter().any(|l| l.running),
+        RestartPlan::Supervisor => true,
+        RestartPlan::Daemon => false,
+    };
     let plan = plan_launch(owner, launch.has_override(), intent, owner_running)
         .map_err(|owner| LifecycleError::OverrideNeedsDaemon { owner })?;
     let mut report = RestartReport { plan: plan.clone(), port: new_port, stopped: None, legacy_restarted: Vec::new() };
@@ -775,41 +941,66 @@ async fn launch_local_server(
             // A legacy service may run a build that predates `.server.json` identity records.
             wait_ready(ops, config_path, new_port, Readiness::PortOpen, timeouts.ready, None).await?;
         }
+        RestartPlan::Supervisor => {
+            if intent == LaunchIntent::Restart {
+                if let Some(old_state) = verified_state {
+                    let old_pid = old_state.pid;
+                    let old_token = old_state.start_token.clone();
+                    let terminated = if let Some(id) = state_identity(&old_state) {
+                        blocking(ops, move |o| {
+                            if o.identity_matches(&id) {
+                                o.terminate_verified(&id)
+                            } else {
+                                Ok(false)
+                            }
+                        })
+                        .await?
+                        .map_err(|e| os_err("감독 중인 서버 종료 요청 실패", e))?
+                    } else {
+                        false
+                    };
+                    // Drop the old record only if the supervisor has not already replaced it.
+                    if read_server_state(config_path).is_some_and(|s| {
+                        s.pid == old_pid && s.start_token == old_token
+                    }) {
+                        clear_server_state(config_path);
+                    }
+                    report.stopped = Some(StopReport {
+                        stopped: terminated,
+                        service: None,
+                        pid: Some(old_pid),
+                        pid_terminated: terminated,
+                        legacy_stopped: Vec::new(),
+                    });
+                    report.port = wait_ready_replacement(
+                        ops,
+                        config_path,
+                        new_port,
+                        old_pid,
+                        old_token.as_deref(),
+                        Readiness::of(is_remote_client),
+                        timeouts.ready,
+                    )
+                    .await?;
+                }
+            } else {
+                report.port = wait_ready(
+                    ops,
+                    config_path,
+                    new_port,
+                    Readiness::of(is_remote_client),
+                    timeouts.ready,
+                    None,
+                )
+                .await?;
+            }
+        }
         RestartPlan::Daemon => {
             if intent == LaunchIntent::Restart {
                 report.stopped = Some(stop_local_server_with(ops, pool, config_path, port).await?);
                 wait_until_server_down_with(ops, config_path, port, timeouts.stop).await?;
             }
-            let context = format!("프록시 서버 실행 실패({})", launch.cli_bin.display());
-            let (cfg_path, launch) = (config_path.to_path_buf(), launch.clone());
-            let mut child = blocking(ops, move |o| o.spawn_server(pool, &cfg_path, &launch))
-                .await?
-                .map_err(|e| os_err(&context, e))?;
-            // The daemon is this very binary, which records `.server.json` as a pool server and as
-            // a relay alike: ready only once that record names the verified child — an open port
-            // alone (a relay binds before it writes the record) would hand back an unrecorded pid.
-            let ready = wait_ready(
-                ops,
-                config_path,
-                new_port,
-                Readiness::VerifiedServer,
-                timeouts.ready,
-                Some(&mut child),
-            )
-            .await;
-            if let Err(e @ LifecycleError::NotReady { .. }) = ready {
-                // A daemon that never came up must not linger as an orphan holding the port
-                // (or coming up later behind a reported failure): kill the child we spawned.
-                if let Some(pid) = child.terminate() {
-                    if read_server_state(config_path).is_some_and(|s| s.pid == pid) {
-                        clear_server_state(config_path);
-                    }
-                }
-                return Err(e);
-            }
-            // The daemon outlives this call; its exit is reaped off-thread.
-            child.detach();
-            report.port = ready?;
+            report.port = spawn_and_wait_daemon(ops, pool, config_path, new_port, launch, timeouts.ready).await?;
         }
     }
     Ok(report)
@@ -908,122 +1099,6 @@ pub async fn notify_running_server_sync_with(
     }
 }
 
-// ── After a self-update ──────────────────────────────────────────────────
-
-/// The `GET /teamproxy/status` call that reads a server's in-flight request count.
-const UPDATE_STATUS_TIMEOUT: Duration = Duration::from_millis(1500);
-
-/// What a finished TeamProxy self-update does with one running local pool server of ours.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UpdateServerPlan {
-    /// No request in flight: restart it so it runs the new binary.
-    Restart,
-    /// Requests in flight: never interrupt them — the user switches once they finish.
-    Busy { active: u64 },
-    /// The in-flight count could not be read: leave it running (no request may be lost).
-    Unknown,
-}
-
-/// Pool-wide in-flight requests from `/teamproxy/status` (`requests.active`, counted by the
-/// server for every request — BYOK and other traffic outside account slots included).
-pub fn status_active_requests(status: &serde_json::Value) -> Option<u64> {
-    status.get("requests")?.get("active")?.as_u64()
-}
-
-/// Restart only a server whose status proves nothing is in flight.
-pub fn plan_update_server_switch(status: Option<&serde_json::Value>) -> UpdateServerPlan {
-    match status.and_then(status_active_requests) {
-        Some(0) => UpdateServerPlan::Restart,
-        Some(active) => UpdateServerPlan::Busy { active },
-        None => UpdateServerPlan::Unknown,
-    }
-}
-
-/// What happened to one running pool server after an update.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum UpdateServerOutcome {
-    /// Restarted on the new binary; `pid`: the verified server process afterwards.
-    Restarted { port: u16, pid: Option<u32> },
-    Busy { active: u64 },
-    Unknown,
-    /// The restart failed (Korean [`LifecycleError`] text).
-    Failed { error: String },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UpdateServerSwitch {
-    pub pool: PoolKind,
-    pub outcome: UpdateServerOutcome,
-}
-
-/// `GET /teamproxy/status` on the local port. The proxy key goes only with `api_key` (the caller
-/// passes it for the verified `.server.json` process alone). A remote-client relay forwards the
-/// call: the remote's count then includes every request through this relay, so it stays a safe
-/// upper bound.
-async fn local_status(port: u16, api_key: Option<&str>) -> Option<serde_json::Value> {
-    let client = loopback_client(UPDATE_STATUS_TIMEOUT)?;
-    let mut req = client.get(format!("http://127.0.0.1:{port}/teamproxy/status"));
-    if let Some(k) = api_key.filter(|k| !k.is_empty()) {
-        req = req.header("x-api-key", k);
-    }
-    let resp = req.send().await.ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    resp.json().await.ok()
-}
-
-/// After the update swapped the binaries: every pool (default configs) whose local server is ours
-/// and running — the verified `.server.json` process or the owning OS service — is restarted on
-/// `launch` through the one restart rule when it reports zero in-flight requests; busy or
-/// unreadable ones keep running. Pools with no config or no server of ours are left out.
-pub async fn switch_idle_servers_after_update(launch: &ServerLaunch) -> Vec<UpdateServerSwitch> {
-    switch_idle_servers_after_update_with(
-        &system_ops(),
-        &teamproxy_platform::default_config_dir(),
-        launch,
-        LifecycleTimeouts::default(),
-    )
-    .await
-}
-
-pub async fn switch_idle_servers_after_update_with(
-    ops: &SharedOps,
-    cfg_dir: &Path,
-    launch: &ServerLaunch,
-    timeouts: LifecycleTimeouts,
-) -> Vec<UpdateServerSwitch> {
-    let mut out = Vec::new();
-    for pool in PoolKind::ALL {
-        let config_path = pool_config_path(cfg_dir, pool);
-        let Ok(Some(cfg)) = load_config(&config_path) else {
-            continue;
-        };
-        let port = local_server_port_with(ops, &config_path, &cfg).await;
-        let probe = probe_local_server_with(ops, &config_path, port).await;
-        if !probe.running() || !matches!(local_server_owned_with(ops, pool, &config_path, &probe).await, Ok(true)) {
-            continue;
-        }
-        let key = probe.sighup_target().and(cfg.proxy.api_key.as_deref());
-        let status = local_status(port, key).await;
-        let outcome = match plan_update_server_switch(status.as_ref()) {
-            UpdateServerPlan::Restart => {
-                match restart_local_server_with(ops, pool, &config_path, port, launch, timeouts).await {
-                    Ok(report) => UpdateServerOutcome::Restarted {
-                        port: report.port,
-                        pid: probe_local_server_with(ops, &config_path, report.port).await.verified_pid(),
-                    },
-                    Err(e) => UpdateServerOutcome::Failed { error: e.to_string() },
-                }
-            }
-            UpdateServerPlan::Busy { active } => UpdateServerOutcome::Busy { active },
-            UpdateServerPlan::Unknown => UpdateServerOutcome::Unknown,
-        };
-        out.push(UpdateServerSwitch { pool, outcome });
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     //! Loopback TCP and temp dirs only: the fake [`LifecycleOps`] never touches a real service
@@ -1085,6 +1160,10 @@ mod tests {
     }
 
     fn record_state(cfg: &Path, pid: u32, port: u16) {
+        record_state_with(cfg, pid, port, None);
+    }
+
+    fn record_state_with(cfg: &Path, pid: u32, port: u16, supervision: Option<ServerSupervision>) {
         write_server_state(
             cfg,
             &ServerStateFile {
@@ -1095,6 +1174,7 @@ mod tests {
                 start_token: Some(format!("tok-{pid}")),
                 lifecycle_id: None,
                 config_path: Some(cfg.to_string_lossy().to_string()),
+                supervision,
             },
         )
         .unwrap();
@@ -1110,8 +1190,14 @@ mod tests {
         legacy: Vec<LegacyService>,
         legacy_restart_result: Vec<LegacyService>,
         sighup_works: bool,
-        /// What starting a server (service restart, legacy kickstart, spawn) brings up.
+        /// What starting a server (service restart, legacy kickstart, spawn, or supervisor respawn) brings up.
         start_as: Mutex<Option<(PathBuf, u32, u16)>>,
+        /// Simulated `process_supervision` fallback per PID (for old binaries without `.server.json` supervision).
+        supervisions: Mutex<HashMap<u32, ServerSupervision>>,
+        /// Simulated `(child_pid, ancestor_pid)` process-tree pairs.
+        descendants: Mutex<Vec<(u32, u32)>>,
+        /// When true, `terminate_verified` simulates an external supervisor respawning `start_as`.
+        respawn_on_terminate: bool,
         spawn_exits: bool,
         /// A spawned child that neither comes up nor exits: it only records `.server.json`
         /// (`start_as`) without passing the identity check or opening its port.
@@ -1181,7 +1267,11 @@ mod tests {
         }
         fn terminate_verified(&self, id: &ProcessIdentity) -> anyhow::Result<bool> {
             self.log(format!("terminate {}", id.pid));
-            Ok(self.servers.lock().unwrap().remove(&id.pid).is_some())
+            let removed = self.servers.lock().unwrap().remove(&id.pid).is_some();
+            if removed && self.respawn_on_terminate {
+                self.start_server();
+            }
+            Ok(removed)
         }
         fn send_sighup(&self, pid: u32) -> anyhow::Result<bool> {
             self.log(format!("sighup {pid}"));
@@ -1270,6 +1360,12 @@ mod tests {
                 self.start_server();
             }
             Ok(Box::new(FakeChild { exits: self.spawn_exits, pid, killed: self.killed.clone() }))
+        }
+        fn process_supervision(&self, _pool: PoolKind, pid: u32) -> Option<ServerSupervision> {
+            self.supervisions.lock().unwrap().get(&pid).copied()
+        }
+        fn is_descendant_of(&self, child_pid: u32, ancestor_pid: u32) -> bool {
+            self.descendants.lock().unwrap().contains(&(child_pid, ancestor_pid))
         }
     }
 
@@ -1440,7 +1536,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lifecycle_stop_goes_through_owning_service_and_legacy() {
+    async fn lifecycle_stop_goes_through_owning_service_or_owning_legacy() {
+        // 1. Managed OS service owns pid 55: stops the OS service and does NOT boot out a
+        //    non-owning idle legacy agent (symmetry with `legacy_owns_server`).
         let dir = tempfile::tempdir().unwrap();
         let port = reserved_port();
         let cfg = write_config(dir.path(), port, false);
@@ -1456,11 +1554,50 @@ mod tests {
         let r = stop_local_server_with(&ops, PoolKind::Anthropic, &cfg, port).await.unwrap();
         assert_eq!(r.service.as_deref(), Some("teamproxy.claude"));
         assert!(r.stopped && !r.pid_terminated);
-        assert_eq!(r.legacy_stopped.len(), 1);
-        // The service manager stops it (a signalled pid would be respawned); the loaded legacy
-        // service is booted out; the already-gone pid is not signalled.
-        assert_eq!(fake.calls(), ["detect_legacy", "service_stop teamproxy.claude", "stop_legacy"]);
+        assert!(r.legacy_stopped.is_empty(), "non-owning idle legacy must not be booted out");
+        assert_eq!(fake.calls(), ["detect_legacy", "service_stop teamproxy.claude"]);
         assert!(read_server_state(&cfg).is_none());
+
+        // 2. Running legacy wrapper (pid 100 != server pid 200, TEAMPROXY_SUPERVISED) owns the
+        //    pool: explicit `stop` boots out legacy for this session AND stops pid 200.
+        let dir = tempfile::tempdir().unwrap();
+        let port = reserved_port();
+        let cfg = write_config(dir.path(), port, false);
+        let (fake, ops) = fake_ops(Fake {
+            default_config: cfg.clone(),
+            legacy: vec![legacy(true, true, Some(100))],
+            ..Fake::default()
+        });
+        fake.add_server(200, Some(listen(port)));
+        record_state_with(&cfg, 200, port, Some(ServerSupervision::Supervisor));
+
+        let r = stop_local_server_with(&ops, PoolKind::Anthropic, &cfg, port).await.unwrap();
+        assert!(r.stopped && r.pid_terminated && r.service.is_none());
+        assert_eq!(r.legacy_stopped.len(), 1);
+        assert_eq!(fake.calls(), ["detect_legacy", "stop_legacy", "terminate 200"]);
+        assert!(read_server_state(&cfg).is_none());
+    }
+
+    #[tokio::test]
+    async fn lifecycle_stop_never_boots_out_non_owning_legacy() {
+        // Running daemon child while a legacy agent is loaded (idle) or holds a different PID:
+        // `legacy_owns_server` is false, so `stop` never boots out legacy.
+        for leg in [legacy(true, false, None), legacy(true, true, Some(100))] {
+            let dir = tempfile::tempdir().unwrap();
+            let port = reserved_port();
+            let cfg = write_config(dir.path(), port, false);
+            let (fake, ops) = fake_ops(Fake {
+                default_config: cfg.clone(),
+                legacy: vec![leg],
+                ..Fake::default()
+            });
+            fake.add_server(200, Some(listen(port)));
+            record_state_with(&cfg, 200, port, Some(ServerSupervision::DaemonChild));
+
+            let r = stop_local_server_with(&ops, PoolKind::Anthropic, &cfg, port).await.unwrap();
+            assert!(r.stopped && r.pid_terminated && r.legacy_stopped.is_empty());
+            assert_eq!(fake.calls(), ["detect_legacy", "terminate 200"]);
+        }
     }
 
     #[tokio::test]
@@ -1963,162 +2100,113 @@ mod tests {
         );
     }
 
-    #[test]
-    fn lifecycle_update_plan_restarts_only_a_server_proven_idle() {
-        use serde_json::json;
-        assert_eq!(status_active_requests(&json!({"requests": {"active": 2}})), Some(2));
-        assert_eq!(status_active_requests(&json!({"requests": {"active": 0}})), Some(0));
-        assert_eq!(status_active_requests(&json!({"accounts": [{"inflight": 0}]})), None);
-        assert_eq!(plan_update_server_switch(Some(&json!({"requests": {"active": 0}}))), UpdateServerPlan::Restart);
-        assert_eq!(
-            plan_update_server_switch(Some(&json!({"requests": {"active": 3}}))),
-            UpdateServerPlan::Busy { active: 3 }
-        );
-        // No count (or no status at all): never restart blindly.
-        assert_eq!(plan_update_server_switch(Some(&json!({"requests": {}}))), UpdateServerPlan::Unknown);
-        assert_eq!(plan_update_server_switch(Some(&json!({"requests": {"active": -1}}))), UpdateServerPlan::Unknown);
-        assert_eq!(plan_update_server_switch(None), UpdateServerPlan::Unknown);
-    }
-
-    /// Loopback `/teamproxy/status` stub: answers `body` to the first real request, then closes
-    /// its port (as a terminated server would). Records request heads.
-    async fn status_stub_once(body: serde_json::Value) -> (u16, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let seen2 = seen.clone();
-        let task = tokio::spawn(async move {
-            while let Ok((mut sock, _)) = listener.accept().await {
-                let mut buf = Vec::new();
-                let mut chunk = [0u8; 1024];
-                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                    match sock.read(&mut chunk).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
-                    }
+    #[tokio::test]
+    async fn lifecycle_restart_supervised_wrapper_preserves_supervisor_with_zero_bootout() {
+        // Scene 1: launchd wrapper (pid 100) != hc server (pid 200), `.server.json` records Supervisor.
+        // Scene 2: older binary (`.server.json` has `supervision: None`), live env fallback reports Supervisor.
+        // Scene 3: direct shell wrapper (`is_descendant_of(200, 100) == true`).
+        // Scene 4: standalone hc supervisor (no legacy launchd entry at all), `.server.json` records Supervisor.
+        for scene in 0..4 {
+            let dir = tempfile::tempdir().unwrap();
+            let old_port = reserved_port();
+            let new_port = reserved_port();
+            let cfg = write_config(dir.path(), new_port, false);
+            let legacy_list = if scene == 3 { vec![] } else { vec![legacy(true, true, Some(100))] };
+            let (fake, ops) = fake_ops(Fake {
+                default_config: cfg.clone(),
+                legacy: legacy_list,
+                respawn_on_terminate: true,
+                ..Fake::default()
+            });
+            fake.add_server(200, Some(listen(old_port)));
+            match scene {
+                0 | 3 => record_state_with(&cfg, 200, old_port, Some(ServerSupervision::Supervisor)),
+                1 => {
+                    record_state(&cfg, 200, old_port);
+                    fake.supervisions.lock().unwrap().insert(200, ServerSupervision::Supervisor);
                 }
-                if buf.is_empty() {
-                    continue; // a liveness probe: connect + close
+                2 => {
+                    record_state(&cfg, 200, old_port);
+                    fake.descendants.lock().unwrap().push((200, 100));
                 }
-                seen2.lock().unwrap().push(String::from_utf8_lossy(&buf).to_string());
-                let text = body.to_string();
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
-                    text.len()
-                );
-                let _ = sock.write_all(resp.as_bytes()).await;
-                let _ = sock.shutdown().await;
-                break;
+                _ => unreachable!(),
             }
+            *fake.start_as.lock().unwrap() = Some((cfg.clone(), 201, new_port));
+
+            let r = restart_local_server_with(&ops, PoolKind::Anthropic, &cfg, old_port, &ServerLaunch::new("/bin/tp"), PATIENT)
+                .await
+                .unwrap();
+            assert_eq!(r.plan, RestartPlan::Supervisor, "scene {scene}");
+            assert_eq!(r.port, new_port, "scene {scene}");
+            assert_eq!(r.stopped.as_ref().and_then(|s| s.pid), Some(200), "scene {scene}");
+            assert!(r.stopped.as_ref().is_some_and(|s| s.legacy_stopped.is_empty()), "scene {scene}");
+            assert_eq!(read_server_state(&cfg).map(|s| s.pid), Some(201), "scene {scene}");
+            let calls = fake.calls();
+            assert!(!calls.iter().any(|c| c == "stop_legacy"), "bootout must be 0 in scene {scene}: {calls:?}");
+            assert!(!calls.iter().any(|c| c == "restart_legacy"), "kickstart must be 0 in scene {scene}: {calls:?}");
+            assert!(!calls.iter().any(|c| c.starts_with("spawn ")), "daemon spawn must be 0 in scene {scene}: {calls:?}");
+            assert!(calls.iter().any(|c| c == "terminate 200"), "server must be signalled in scene {scene}: {calls:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn lifecycle_restart_with_port_override_refuses_supervised_owner_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_port = reserved_port();
+        let cfg = write_config(dir.path(), cfg_port, false);
+        let (fake, ops) = fake_ops(Fake {
+            default_config: cfg.clone(),
+            legacy: vec![legacy(true, true, Some(100))],
+            ..Fake::default()
         });
-        (port, seen, task)
-    }
+        fake.add_server(200, Some(listen(cfg_port)));
+        record_state_with(&cfg, 200, cfg_port, Some(ServerSupervision::Supervisor));
 
-    #[tokio::test]
-    async fn lifecycle_update_switch_restarts_an_idle_server_on_the_given_binary() {
-        let dir = tempfile::tempdir().unwrap();
-        let (old_port, seen, task) = status_stub_once(serde_json::json!({"requests": {"active": 0}})).await;
-        let new_port = reserved_port();
-        let cfg = write_config(dir.path(), new_port, false);
-        assert_eq!(cfg, pool_config_path(dir.path(), PoolKind::Anthropic));
-        let (fake, ops) = fake_ops(Fake { default_config: dir.path().join("default.json"), ..Fake::default() });
-        fake.add_server(81, None);
-        record_state(&cfg, 81, old_port);
-        *fake.start_as.lock().unwrap() = Some((cfg.clone(), 82, new_port));
-
-        let out = switch_idle_servers_after_update_with(&ops, dir.path(), &ServerLaunch::new("/new/teamproxy"), PATIENT).await;
-        assert_eq!(
-            out,
-            [UpdateServerSwitch {
-                pool: PoolKind::Anthropic,
-                outcome: UpdateServerOutcome::Restarted { port: new_port, pid: Some(82) },
-            }]
-        );
-        let req = seen.lock().unwrap()[0].to_ascii_lowercase();
-        assert!(req.starts_with("get /teamproxy/status "), "{req}");
-        assert!(req.contains("x-api-key: key-123"), "the verified server gets the key: {req}");
-        let spawn = format!("spawn claude server --config {}", cfg.display());
-        assert_eq!(fake.calls(), ["terminate 81", spawn.as_str()]);
-        task.abort();
-    }
-
-    #[tokio::test]
-    async fn lifecycle_update_switch_keeps_busy_and_unreadable_servers_and_skips_foreign_ones() {
-        // Busy: requests in flight → kept, nothing stopped.
-        let dir = tempfile::tempdir().unwrap();
-        let (port, _seen, task) = status_stub_once(serde_json::json!({"requests": {"active": 2}})).await;
-        let cfg = write_config(dir.path(), port, false);
-        let (fake, ops) = fake_ops(Fake { default_config: dir.path().join("default.json"), ..Fake::default() });
-        fake.add_server(91, None);
-        record_state(&cfg, 91, port);
-        let out = switch_idle_servers_after_update_with(&ops, dir.path(), &ServerLaunch::new("/bin/tp"), PATIENT).await;
-        assert_eq!(out, [UpdateServerSwitch { pool: PoolKind::Anthropic, outcome: UpdateServerOutcome::Busy { active: 2 } }]);
-        assert!(fake.calls().is_empty(), "a busy server is never stopped: {:?}", fake.calls());
-        task.abort();
-
-        // Unreadable count (an older server without `requests`) → kept.
-        let dir = tempfile::tempdir().unwrap();
-        let (port, _seen, task) = status_stub_once(serde_json::json!({"accounts": []})).await;
-        let cfg = write_config(dir.path(), port, false);
-        let (fake, ops) = fake_ops(Fake { default_config: dir.path().join("default.json"), ..Fake::default() });
-        fake.add_server(92, None);
-        record_state(&cfg, 92, port);
-        let out = switch_idle_servers_after_update_with(&ops, dir.path(), &ServerLaunch::new("/bin/tp"), PATIENT).await;
-        assert_eq!(out, [UpdateServerSwitch { pool: PoolKind::Anthropic, outcome: UpdateServerOutcome::Unknown }]);
-        assert!(fake.calls().is_empty());
-        task.abort();
-
-        // A port holder that is not ours: not touched, not even asked (it would see no key).
-        let dir = tempfile::tempdir().unwrap();
-        let (port, seen, task) = status_stub_once(serde_json::json!({"requests": {"active": 0}})).await;
-        write_config(dir.path(), port, false);
-        let (fake, ops) = fake_ops(Fake { default_config: dir.path().join("default.json"), ..Fake::default() });
-        let out = switch_idle_servers_after_update_with(&ops, dir.path(), &ServerLaunch::new("/bin/tp"), PATIENT).await;
-        assert!(out.is_empty(), "{out:?}");
-        assert!(fake.calls().is_empty());
-        assert!(seen.lock().unwrap().is_empty(), "no status request to a foreign holder");
-        task.abort();
-
-        // No config at all: nothing.
-        let empty = tempfile::tempdir().unwrap();
-        let (_, ops) = fake_ops(Fake::default());
-        assert!(switch_idle_servers_after_update_with(&ops, empty.path(), &ServerLaunch::new("/bin/tp"), PATIENT)
-            .await
-            .is_empty());
-    }
-
-    #[tokio::test]
-    async fn lifecycle_update_switch_treats_queued_or_byok_active_requests_as_busy_even_when_account_inflight_is_zero() {
-        let snapshot = serde_json::json!({
-            "accounts": [
-                { "name": "a1", "inflight": 0, "enabled": true, "usable": true }
-            ]
-        });
-        // Account inflight is 0, but the server itself holds 2 active requests (e.g. overflow queue / BYOK).
-        let status_body = crate::remote::build_teamproxy_status(
-            &snapshot,
+        let err = restart_local_server_with(
+            &ops,
             PoolKind::Anthropic,
-            "2.0.20",
-            serde_json::Value::Null,
-            serde_json::Value::Null,
-            2,
-        );
-        assert_eq!(status_active_requests(&status_body), Some(2));
-        assert_eq!(plan_update_server_switch(Some(&status_body)), UpdateServerPlan::Busy { active: 2 });
+            &cfg,
+            cfg_port,
+            &override_launch(closed_port()),
+            PATIENT,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, LifecycleError::OverrideNeedsDaemon { owner: RestartPlan::Supervisor });
+        assert!(err.to_string().contains("외부 감독자") && err.to_string().contains("--port"), "{err}");
+        assert_eq!(fake.calls(), ["detect_legacy"], "must not terminate, bootout, or spawn");
+    }
 
+    #[tokio::test]
+    async fn lifecycle_respawn_daemon_ignores_legacy_plist_with_zero_bootstrap() {
         let dir = tempfile::tempdir().unwrap();
-        let (port, _seen, task) = status_stub_once(status_body).await;
+        let port = reserved_port();
         let cfg = write_config(dir.path(), port, false);
-        let (fake, ops) = fake_ops(Fake { default_config: dir.path().join("default.json"), ..Fake::default() });
-        fake.add_server(95, None);
-        record_state(&cfg, 95, port);
+        // Legacy plist exists on disk (unloaded, as after a manual stop) while a daemon child
+        // drains for a binary upgrade: `respawn_daemon_local_server_with` must spawn a daemon
+        // directly and never bootstrap the legacy plist.
+        let (fake, ops) = fake_ops(Fake {
+            default_config: cfg.clone(),
+            legacy: vec![legacy(false, false, None)],
+            legacy_restart_result: vec![legacy(true, true, Some(71))],
+            ..Fake::default()
+        });
+        *fake.start_as.lock().unwrap() = Some((cfg.clone(), 92, port));
 
-        let out = switch_idle_servers_after_update_with(&ops, dir.path(), &ServerLaunch::new("/bin/tp"), PATIENT).await;
-        assert_eq!(
-            out,
-            [UpdateServerSwitch { pool: PoolKind::Anthropic, outcome: UpdateServerOutcome::Busy { active: 2 } }]
-        );
-        assert!(fake.calls().is_empty(), "queued/BYOK active server must not be restarted: {:?}", fake.calls());
-        task.abort();
+        let r = respawn_daemon_local_server_with(
+            &ops,
+            PoolKind::Anthropic,
+            &cfg,
+            &ServerLaunch::new("/new/teamproxy"),
+            PATIENT,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.plan, RestartPlan::Daemon);
+        assert_eq!(r.port, port);
+        assert!(r.legacy_restarted.is_empty());
+        assert_eq!(read_server_state(&cfg).map(|s| s.pid), Some(92));
+        let spawn = format!("spawn claude server --config {}", cfg.display());
+        assert_eq!(fake.calls(), [spawn.as_str()], "zero detect_legacy/stop_legacy/restart_legacy calls");
     }
 }

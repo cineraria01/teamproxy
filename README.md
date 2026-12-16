@@ -90,7 +90,9 @@ cargo build --release --workspace
 # 프록시 서버 제어
 teamclaude server             # 포그라운드 실행 (--daemon 지원)
 teamclaude stop               # 검증된 PID / OS 서비스 안전 중지
-teamclaude restart
+teamclaude restart            # OS 서비스·외부 감독자(launchd/hc)·데몬 소유권을 유지하며 재시작
+teamproxy self-update         # 서명 검증 후 바이너리 교체 — 실행 중 서버는 유휴 시 각자 자동 전환
+teamproxy self-update --auto on|off|status  # 6시간 주기 자동 업데이트 설정(GUI와 공유)
 
 # 계정 추가 · 가져오기 · 관리
 teamclaude login              # 브라우저 OAuth PKCE 로그인

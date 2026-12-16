@@ -1185,6 +1185,7 @@ fn statusline_uses_port_from_server_state_file() {
             start_token: None,
             lifecycle_id: None,
             config_path: Some(cfg_path.to_string_lossy().to_string()),
+            supervision: None,
         },
     )
     .unwrap();

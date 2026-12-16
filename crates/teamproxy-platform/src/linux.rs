@@ -535,6 +535,24 @@ fn process_command_line(pid: u32) -> Option<String> {
     Some(text)
 }
 
+pub fn process_env_values(pid: u32, keys: &[&str]) -> Vec<(String, String)> {
+    let Ok(bytes) = fs::read(format!("/proc/{pid}/environ")) else {
+        return Vec::new();
+    };
+    crate::parse_proc_environ_values(&bytes, keys)
+}
+
+fn process_ppid(pid: u32) -> Option<u32> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let close = stat.rfind(')')?;
+    let after = stat.get(close + 2..)?;
+    after.split_whitespace().nth(1)?.parse::<u32>().ok()
+}
+
+pub fn process_is_descendant_of(child_pid: u32, ancestor_pid: u32) -> bool {
+    crate::walk_descendant(child_pid, ancestor_pid, process_ppid)
+}
+
 pub(crate) fn verify_process_identity(expected: &ProcessIdentity) -> Result<()> {
     crate::check_process_identity(
         expected,

@@ -53,6 +53,7 @@ use teamproxy_core::providers::gateway::{
     join_gateway_upstream_url, resolve_account_base_url, GatewayPreset,
 };
 use teamproxy_core::providers::grok::{login_grok_device, read_grok_auth_file};
+use teamproxy_core::auto_update::applied_marker_path;
 use teamproxy_core::tls::build_http_client;
 use teamproxy_core::updater::{
     check_for_update, perform_self_update, ReleaseSourceConfig, SelfUpdateError,
@@ -65,15 +66,16 @@ use teamproxy_platform::{
     private_temp_root, remove_multicall_link, resolve_binary_in_path, self_link_removable,
     service_install, service_status, service_stop, service_uninstall, LegacyService, SelfLinkPlan, ServiceConfig, ServiceStatus, TempDirGuard, SELF_LINK_NAME,
 };
+use teamproxy_server::auto_update_task::effective_target_installed_version;
 use teamproxy_server::lifecycle::{
     local_server_port, notify_running_server_sync as notify_server_sync,
     probe_local_server, restart_local_server, server_log_path, stop_local_server,
-    switch_idle_servers_after_update, RestartReport, ServerLaunch, StopReport, UpdateServerOutcome,
-    UpdateServerSwitch,
+    RestartReport, StopReport,
 };
 use teamproxy_server::remote::{
     new_remote_token, normalize_client_url, remote_call, valid_remote_token,
 };
+use teamproxy_server::upgrade_watcher::{probe_binary_version, VersionProbe};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
@@ -2863,6 +2865,7 @@ fn describe_restart(pool: PoolKind, report: &RestartReport, verb: &str) -> Strin
             let labels: Vec<&str> = report.legacy_restarted.iter().map(|l| l.label.as_str()).collect();
             format!("{label} 레거시 서비스를 {verb}했습니다 ({}, 포트 {port}).", labels.join(", "))
         }
+        RestartPlan::Supervisor => format!("{label} 감독 중인 프록시 서버를 {verb}했습니다 (포트 {port})."),
         RestartPlan::Daemon => format!("{label} 프록시 서버를 {verb}했습니다 (포트 {port})."),
     }
 }
@@ -2991,21 +2994,79 @@ fn redact_update_error(err: SelfUpdateError) -> SelfUpdateError {
     SelfUpdateError::new(err.kind, redact_log_line(&err.message))
 }
 
-/// Ask the release source whether a newer TeamProxy exists relative to `current_version`
-/// (the running version or an already-ready version on disk, whichever is newer).
+/// Compute the disk-aware comparison baseline off the async runtime: the highest of
+/// `current_version` and the binary already on disk (`probe`, falling back to
+/// `self-update-applied.json` when probing returns `None`).
+async fn resolve_target_baseline(
+    target: SelfUpdateTarget,
+    marker_path: PathBuf,
+    current_version: String,
+    probe: VersionProbe,
+) -> String {
+    let fallback = current_version.clone();
+    tokio::task::spawn_blocking(move || {
+        effective_target_installed_version(
+            &target,
+            &marker_path,
+            &current_version,
+            None,
+            move |bin| probe(bin),
+        )
+    })
+    .await
+    .unwrap_or(fallback)
+}
+
+async fn check_self_update_with_probe(
+    config: &ReleaseSourceConfig,
+    target: SelfUpdateTarget,
+    marker_path: PathBuf,
+    current_version: String,
+    probe: VersionProbe,
+) -> Result<UpdateInfo, SelfUpdateError> {
+    let baseline = resolve_target_baseline(target.clone(), marker_path, current_version, probe).await;
+    check_for_update(config, &baseline, &target)
+        .await
+        .map_err(redact_update_error)
+}
+
+/// Ask the release source whether a newer TeamProxy exists relative to the highest of
+/// `current_version` and the binary already installed on disk (probed via `--version`, falling
+/// back to `self-update-applied.json`).
 pub async fn check_self_update(
     target: SelfUpdateTarget,
     current_version: String,
 ) -> Result<UpdateInfo, SelfUpdateError> {
     let config = ReleaseSourceConfig::resolve();
-    check_for_update(&config, &current_version, &target)
+    check_self_update_with_probe(
+        &config,
+        target,
+        applied_marker_path(),
+        current_version,
+        Arc::new(probe_binary_version),
+    )
+    .await
+}
+
+async fn install_self_update_with_probe(
+    config: &ReleaseSourceConfig,
+    target: SelfUpdateTarget,
+    marker_path: PathBuf,
+    current_version: String,
+    progress: Arc<SelfUpdateProgress>,
+    cancel: Arc<AtomicBool>,
+    probe: VersionProbe,
+) -> Result<SelfUpdateOutcome, SelfUpdateError> {
+    let baseline = resolve_target_baseline(target.clone(), marker_path, current_version, probe).await;
+    let events = move |event: UpdateEvent| progress.record(&event);
+    perform_self_update(config, &baseline, &target, false, &events, cancel)
         .await
         .map_err(redact_update_error)
 }
 
 /// The engine's full pipeline (check → signed checksums → download → SHA-256 → staging → atomic
-/// swap) relative to `current_version`. The swapped install takes effect on the next start
-/// ("지금 재시작하여 적용").
+/// swap) relative to the highest of `current_version` and the binary already installed on disk.
+/// The swapped install takes effect on the next start ("지금 재시작하여 적용").
 pub async fn install_self_update(
     target: SelfUpdateTarget,
     current_version: String,
@@ -3013,10 +3074,16 @@ pub async fn install_self_update(
     cancel: Arc<AtomicBool>,
 ) -> Result<SelfUpdateOutcome, SelfUpdateError> {
     let config = ReleaseSourceConfig::resolve();
-    let events = move |event: UpdateEvent| progress.record(&event);
-    perform_self_update(&config, &current_version, &target, false, &events, cancel)
-        .await
-        .map_err(redact_update_error)
+    install_self_update_with_probe(
+        &config,
+        target,
+        applied_marker_path(),
+        current_version,
+        progress,
+        cancel,
+        Arc::new(probe_binary_version),
+    )
+    .await
 }
 
 /// Remove leftovers of an earlier swap (Windows `*.exe.old`) off the UI thread.
@@ -3034,91 +3101,6 @@ pub async fn persist_gui_preferences(
             .map_err(|e| format!("GUI 설정 저장 실패: {e}"))
     })
     .await
-}
-
-/// After the update swapped the binaries: the shared lifecycle rule
-/// ([`switch_idle_servers_after_update`]) restarts every idle local proxy server we own on the
-/// CLI binary next to this GUI (the same binary [`server_restart`] uses); busy pools keep
-/// running. Returns `(full_summary, attention_note)` where `attention_note` holds only pools
-/// that stayed on the old binary or failed to restart (to surface on the next start).
-pub async fn restart_idle_servers_for_update() -> (String, Option<String>) {
-    let Some(bin) = find_teamproxy_cli_bin() else {
-        let msg = format!("실행 중인 서버를 새 버전으로 옮기지 못했습니다: {}", missing_cli_bin_error());
-        return (msg.clone(), Some(msg));
-    };
-    let switches = switch_idle_servers_after_update(&ServerLaunch::new(bin)).await;
-    (update_switch_summary(&switches), update_switch_attention_note(&switches))
-}
-
-/// Summary of only the pools needing operator follow-up after an update restart (busy, unknown,
-/// or failed to restart). `None` when every owned running server switched cleanly (or none ran).
-pub fn update_switch_attention_note(switches: &[UpdateServerSwitch]) -> Option<String> {
-    let mut kept = Vec::new();
-    let mut unknown = Vec::new();
-    let mut failed = Vec::new();
-    for s in switches {
-        let label = pool_display_label(s.pool);
-        match s.outcome {
-            UpdateServerOutcome::Restarted { .. } => {}
-            UpdateServerOutcome::Busy { .. } => kept.push(label.to_string()),
-            UpdateServerOutcome::Unknown => unknown.push(label.to_string()),
-            UpdateServerOutcome::Failed { ref error } => failed.push(format!("{label} ({error})")),
-        }
-    }
-    let mut parts = Vec::new();
-    if !kept.is_empty() {
-        parts.push(format!(
-            "진행 중인 요청이 있어 유지한 서버: {} (완료 후 재시작하세요)",
-            kept.join(", ")
-        ));
-    }
-    if !unknown.is_empty() {
-        parts.push(format!(
-            "상태를 확인하지 못해 유지한 서버: {} (직접 재시작하세요)",
-            unknown.join(", ")
-        ));
-    }
-    if !failed.is_empty() {
-        parts.push(format!("재시작 실패: {}", failed.join(", ")));
-    }
-    (!parts.is_empty()).then(|| redact_log_line(&parts.join(" · ")))
-}
-
-/// One-line Korean summary of [`switch_idle_servers_after_update`]'s result.
-pub fn update_switch_summary(switches: &[UpdateServerSwitch]) -> String {
-    let mut restarted = Vec::new();
-    let mut kept = Vec::new();
-    let mut unknown = Vec::new();
-    let mut failed = Vec::new();
-    for s in switches {
-        let label = pool_display_label(s.pool);
-        match s.outcome {
-            UpdateServerOutcome::Restarted { .. } => restarted.push(label.to_string()),
-            UpdateServerOutcome::Busy { .. } => kept.push(label.to_string()),
-            UpdateServerOutcome::Unknown => unknown.push(label.to_string()),
-            UpdateServerOutcome::Failed { ref error } => failed.push(format!("{label} ({error})")),
-        }
-    }
-    let mut parts = Vec::new();
-    if !restarted.is_empty() {
-        parts.push(format!("새 버전으로 재시작한 서버: {}", restarted.join(", ")));
-    }
-    if !kept.is_empty() {
-        parts.push(format!(
-            "진행 중인 요청이 있어 유지한 서버: {} (완료 후 재시작하세요)",
-            kept.join(", ")
-        ));
-    }
-    if !unknown.is_empty() {
-        parts.push(format!(
-            "상태를 확인하지 못해 유지한 서버: {} (직접 재시작하세요)",
-            unknown.join(", ")
-        ));
-    }
-    if !failed.is_empty() {
-        parts.push(format!("재시작 실패: {}", failed.join(", ")));
-    }
-    redact_log_line(&parts.join(" · "))
 }
 
 // ── Helper: notify running server to sync from disk ──────────────────────
@@ -6890,6 +6872,8 @@ mod tests {
         assert!(svc.contains("OS 서비스(com.teamproxy.claude)를 시작") && svc.contains("3456"), "{svc}");
         let leg = describe_restart(PoolKind::Anthropic, &report(RestartPlan::Legacy), "재시작");
         assert!(leg.contains("레거시 서비스를 재시작") && leg.contains("com.hyeongsu.teamclaude"), "{leg}");
+        let sup = describe_restart(PoolKind::Grok, &report(RestartPlan::Supervisor), "재시작");
+        assert!(sup.contains("Grok 감독 중인 프록시 서버를 재시작") && sup.contains("3456"), "{sup}");
         let daemon = describe_restart(PoolKind::Codex, &report(RestartPlan::Daemon), "시작");
         assert!(daemon.contains("Codex 프록시 서버를 시작") && daemon.contains("3456"), "{daemon}");
 
@@ -7712,37 +7696,181 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn update_switch_summary_names_restarted_kept_unknown_and_failed_pools() {
-        // The restart/keep decision is the lifecycle's (tested there); the GUI only summarises it.
-        assert_eq!(update_switch_summary(&[]), "", "no server of ours: nothing to say");
-        assert_eq!(update_switch_attention_note(&[]), None);
-        let sw = |pool, outcome| UpdateServerSwitch { pool, outcome };
-        assert_eq!(
-            update_switch_attention_note(&[sw(
-                PoolKind::Anthropic,
-                UpdateServerOutcome::Restarted { port: 3456, pid: Some(7) }
-            )]),
-            None,
-            "cleanly restarted pools need no follow-up note"
-        );
-        let all = [
-            sw(PoolKind::Anthropic, UpdateServerOutcome::Restarted { port: 3456, pid: Some(7) }),
-            sw(PoolKind::Codex, UpdateServerOutcome::Busy { active: 2 }),
-            sw(PoolKind::Grok, UpdateServerOutcome::Unknown),
-            sw(PoolKind::Agy, UpdateServerOutcome::Failed { error: "boom access_token=abcdef0123456789xyz".into() }),
-        ];
-        let summary = update_switch_summary(&all);
-        assert!(summary.contains("새 버전으로 재시작한 서버: Claude"), "{summary}");
-        assert!(summary.contains("진행 중인 요청이 있어 유지한 서버: Codex"), "{summary}");
-        assert!(summary.contains("상태를 확인하지 못해 유지한 서버: Grok"), "{summary}");
-        assert!(summary.contains("재시작 실패: Antigravity ("), "{summary}");
-        assert!(!summary.contains("abcdef0123456789xyz"), "redacted: {summary}");
+    async fn spawn_loopback_release_server(
+        latest_version: &str,
+        asset_name: &str,
+    ) -> (
+        ReleaseSourceConfig,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let repo = teamproxy_core::updater::RELEASE_REPO.to_string();
+        let expected_path = format!("/repos/{repo}/releases/latest");
+        let payload = json!({
+            "tag_name": format!("v{latest_version}"),
+            "assets": [{
+                "name": asset_name,
+                "browser_download_url": format!("{base}/download/{asset_name}"),
+            }]
+        })
+        .to_string();
+        let metadata_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let asset_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let meta_counter = metadata_hits.clone();
+        let asset_counter = asset_hits.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match sock.read(&mut tmp).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    }
+                    if buf.len() > 64 * 1024 {
+                        break;
+                    }
+                }
+                let req = String::from_utf8_lossy(&buf);
+                let path = req.split_whitespace().nth(1).unwrap_or("/");
+                let (status, body) = if path == expected_path {
+                    meta_counter.fetch_add(1, AtomicOrdering::SeqCst);
+                    ("200 OK", payload.as_str())
+                } else {
+                    asset_counter.fetch_add(1, AtomicOrdering::SeqCst);
+                    ("404 Not Found", "")
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        let config = ReleaseSourceConfig {
+            repo,
+            api_base: base.clone(),
+            web_base: base,
+            public_keys: Vec::new(),
+            allow_loopback_for_test: true,
+        };
+        (config, metadata_hits, asset_hits, task)
+    }
 
-        let note = update_switch_attention_note(&all).expect("busy/unknown/failed note");
-        assert!(!note.contains("Claude"), "restarted pool omitted from attention note: {note}");
-        assert!(note.contains("Codex") && note.contains("Grok") && note.contains("Antigravity"), "{note}");
-        assert!(!note.contains("abcdef0123456789xyz"), "redacted: {note}");
+    #[tokio::test]
+    async fn self_update_with_probe_uses_disk_baseline_against_loopback_release_server() {
+        let dir = unique_temp_dir("gui-self-update-probe");
+        let _guard = TempDirGuard(dir.clone());
+        let marker = dir.join("self-update-applied.json");
+        let app_bundle = dir.join("TeamProxy.app");
+        let expected_probe_bin = app_bundle.join("Contents").join("MacOS").join("teamproxy");
+        let target = SelfUpdateTarget::MacosAppBundle {
+            app_bundle,
+            arch: "arm64".to_string(),
+        };
+        let asset_name_40 = teamproxy_core::updater::release_asset_name(
+            "2.0.40",
+            teamproxy_core::updater::ReleaseAssetKind::MacosAppZip {
+                arch: "arm64".to_string(),
+            },
+        );
+        let (config_40, meta_40, asset_40, server_40) =
+            spawn_loopback_release_server("2.0.40", &asset_name_40).await;
+
+        let probed_paths = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+        let probed_paths_ref = probed_paths.clone();
+        let probe: VersionProbe = Arc::new(move |bin: &Path| {
+            probed_paths_ref.lock().unwrap().push(bin.to_path_buf());
+            Some("2.0.40".to_string())
+        });
+
+        // 1) Disk `--version` already reports 2.0.40 while running GUI is 2.0.37, and latest is 2.0.40:
+        //    check reports up-to-date with current == "2.0.40", and direct install returns UpToDate
+        //    with zero asset download requests.
+        let info = check_self_update_with_probe(
+            &config_40,
+            target.clone(),
+            marker.clone(),
+            "2.0.37".to_string(),
+            probe.clone(),
+        )
+        .await
+        .expect("loopback check 2.0.40");
+        assert!(!info.update_available);
+        assert_eq!(info.current, "2.0.40");
+        assert_eq!(info.latest, "2.0.40");
+        assert!(info.supported);
+        assert_eq!(meta_40.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(asset_40.load(AtomicOrdering::SeqCst), 0);
+
+        let outcome = install_self_update_with_probe(
+            &config_40,
+            target.clone(),
+            marker.clone(),
+            "2.0.37".to_string(),
+            Arc::new(SelfUpdateProgress::default()),
+            Arc::new(AtomicBool::new(false)),
+            probe.clone(),
+        )
+        .await
+        .expect("loopback install 2.0.40");
+        assert_eq!(
+            outcome,
+            SelfUpdateOutcome::UpToDate {
+                current: "2.0.40".to_string(),
+                latest: "2.0.40".to_string(),
+            }
+        );
+        assert_eq!(meta_40.load(AtomicOrdering::SeqCst), 2);
+        assert_eq!(
+            asset_40.load(AtomicOrdering::SeqCst),
+            0,
+            "already-installed disk version must trigger zero asset downloads"
+        );
+        server_40.abort();
+
+        // 2) Disk `--version` reports 2.0.40 while latest release is 2.0.41:
+        //    check reports update_available == true, current == "2.0.40", latest == "2.0.41".
+        let asset_name_41 = teamproxy_core::updater::release_asset_name(
+            "2.0.41",
+            teamproxy_core::updater::ReleaseAssetKind::MacosAppZip {
+                arch: "arm64".to_string(),
+            },
+        );
+        let (config_41, meta_41, asset_41, server_41) =
+            spawn_loopback_release_server("2.0.41", &asset_name_41).await;
+
+        let info_41 = check_self_update_with_probe(
+            &config_41,
+            target,
+            marker,
+            "2.0.37".to_string(),
+            probe,
+        )
+        .await
+        .expect("loopback check 2.0.41");
+        assert!(info_41.update_available);
+        assert_eq!(info_41.current, "2.0.40");
+        assert_eq!(info_41.latest, "2.0.41");
+        assert!(info_41.supported);
+        assert_eq!(meta_41.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(asset_41.load(AtomicOrdering::SeqCst), 0);
+        assert_eq!(
+            probed_paths.lock().unwrap().as_slice(),
+            &[
+                expected_probe_bin.clone(),
+                expected_probe_bin.clone(),
+                expected_probe_bin,
+            ]
+        );
+        server_41.abort();
     }
 
     #[test]

@@ -142,12 +142,91 @@ pub fn check_due(state: &AutoUpdateState, now_ms: i64) -> bool {
     last > now_ms.saturating_add(ms(AUTO_UPDATE_CHECK_INTERVAL)) || now_ms >= last.saturating_add(ms(gap))
 }
 
-/// Version recorded in our `self-update-applied.json` marker when it belongs to this install
-/// (`replaced` empty or matching `launch_exe`).
-fn marker_installed_version(paths: &AutoUpdatePaths) -> Option<String> {
-    read_applied_marker_at(&paths.marker)
-        .filter(|m| m.replaced.is_empty() || m.replaced.iter().any(|r| paths.launch_exe.starts_with(r)))
+/// CLI binary inside `target` whose `--version` reports the version currently on disk.
+pub fn target_version_probe_binary(target: &SelfUpdateTarget) -> Option<PathBuf> {
+    match target {
+        SelfUpdateTarget::MacosAppBundle { app_bundle, .. } => {
+            Some(app_bundle.join("Contents").join("MacOS").join("teamproxy"))
+        }
+        SelfUpdateTarget::LinuxDesktop { install_dir, .. } => Some(install_dir.join("teamproxy")),
+        SelfUpdateTarget::WindowsDesktop { install_dir, has_cli: true, .. } => {
+            Some(install_dir.join("teamproxy.exe"))
+        }
+        SelfUpdateTarget::UnixCliBinary { bin_path, .. }
+        | SelfUpdateTarget::LinuxStaticCli { bin_path, .. } => Some(bin_path.clone()),
+        SelfUpdateTarget::WindowsDesktop { has_cli: false, .. }
+        | SelfUpdateTarget::Unsupported(_) => None,
+    }
+}
+
+/// Install path matched against `self-update-applied.json`'s `replaced` entries when `--version`
+/// probing returns `None` (e.g. a GUI-only Windows install or an unprobeable binary).
+pub fn target_marker_match_path(target: &SelfUpdateTarget) -> Option<PathBuf> {
+    target_version_probe_binary(target).or_else(|| match target {
+        SelfUpdateTarget::WindowsDesktop { install_dir, has_gui: true, .. } => {
+            Some(install_dir.join("teamproxy-gui.exe"))
+        }
+        _ => None,
+    })
+}
+
+/// Version recorded in `marker_path` when it belongs to `match_path` (`replaced` empty or
+/// containing a prefix of `match_path`).
+fn marker_installed_version_at(marker_path: &Path, match_path: Option<&Path>) -> Option<String> {
+    let match_path = match_path?;
+    read_applied_marker_at(marker_path)
+        .filter(|m| m.replaced.is_empty() || m.replaced.iter().any(|r| match_path.starts_with(r)))
         .map(|m| m.to)
+}
+
+/// Shared disk-baseline rule used by both headless servers (`auto_update_task`) and the GUI:
+/// the highest of `current_version`, the binary currently on disk (`probe`, falling back to
+/// `self-update-applied.json` only when probing returns `None`), and any `applied_version`
+/// already installed by this process. When `probe` returns `Some(v)`, disk is trusted over any
+/// stale marker.
+pub fn effective_installed_version_for(
+    probe_bin: Option<&Path>,
+    marker_match_path: Option<&Path>,
+    marker_path: &Path,
+    current_version: &str,
+    applied_version: Option<&str>,
+    probe: impl Fn(&Path) -> Option<String>,
+) -> String {
+    let mut baseline = current_version.to_string();
+    let on_disk = probe_bin
+        .and_then(probe)
+        .or_else(|| marker_installed_version_at(marker_path, marker_match_path));
+    if let Some(v) = on_disk.as_deref() {
+        if is_newer_version(&baseline, v) {
+            baseline = v.to_string();
+        }
+    }
+    if let Some(v) = applied_version {
+        if is_newer_version(&baseline, v) {
+            baseline = v.to_string();
+        }
+    }
+    baseline
+}
+
+/// [`effective_installed_version_for`] for a [`SelfUpdateTarget`] (GUI / CLI target installs).
+pub fn effective_target_installed_version(
+    target: &SelfUpdateTarget,
+    marker_path: &Path,
+    current_version: &str,
+    applied_version: Option<&str>,
+    probe: impl Fn(&Path) -> Option<String>,
+) -> String {
+    let probe_bin = target_version_probe_binary(target);
+    let marker_match = target_marker_match_path(target);
+    effective_installed_version_for(
+        probe_bin.as_deref(),
+        marker_match.as_deref(),
+        marker_path,
+        current_version,
+        applied_version,
+        probe,
+    )
 }
 
 /// Comparison baseline for the next release check: the highest of `current_version`, the binary on
@@ -160,19 +239,14 @@ fn effective_installed_version(
     applied_version: Option<&str>,
     probe: impl Fn(&Path) -> Option<String>,
 ) -> String {
-    let mut baseline = current_version.to_string();
-    let on_disk = probe(&paths.launch_exe).or_else(|| marker_installed_version(paths));
-    if let Some(v) = on_disk.as_deref() {
-        if is_newer_version(&baseline, v) {
-            baseline = v.to_string();
-        }
-    }
-    if let Some(v) = applied_version {
-        if is_newer_version(&baseline, v) {
-            baseline = v.to_string();
-        }
-    }
-    baseline
+    effective_installed_version_for(
+        Some(&paths.launch_exe),
+        Some(&paths.launch_exe),
+        &paths.marker,
+        current_version,
+        applied_version,
+        probe,
+    )
 }
 
 /// Under the state lock: when a check is due, record `lastCheckAtMs = now` (so concurrent pool
@@ -947,5 +1021,57 @@ mod tests {
         assert_eq!(installs.load(Ordering::SeqCst), 2, "each new release installed once");
         assert_eq!(probes.load(Ordering::SeqCst), 4, "NotDue tick never probes disk");
         assert_eq!(read_auto_update_state_at(&p.state).last_applied_version.as_deref(), Some("2.0.23"));
+    }
+
+    #[test]
+    fn effective_target_installed_version_probes_disk_and_falls_back_to_matching_marker() {
+        let (_dir, p) = paths();
+        let app = p.launch_exe.parent().unwrap().join("TeamProxy.app");
+        let target = SelfUpdateTarget::MacosAppBundle { app_bundle: app.clone(), arch: "arm64".into() };
+        assert_eq!(
+            target_version_probe_binary(&target),
+            Some(app.join("Contents").join("MacOS").join("teamproxy"))
+        );
+
+        // Disk binary reports 2.0.40 while running GUI is 2.0.37 → baseline is 2.0.40.
+        let seen = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+        let seen2 = seen.clone();
+        let v = effective_target_installed_version(&target, &p.marker, "2.0.37", None, move |bin| {
+            seen2.lock().unwrap().push(bin.to_path_buf());
+            Some("2.0.40".into())
+        });
+        assert_eq!(v, "2.0.40");
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            &[app.join("Contents").join("MacOS").join("teamproxy")]
+        );
+
+        // When disk probe returns None, matching applied marker supplies the baseline.
+        mark_applied(&p, "2.0.39", vec![app.display().to_string()]);
+        assert_eq!(
+            effective_target_installed_version(&target, &p.marker, "2.0.37", None, |_| None),
+            "2.0.39"
+        );
+        // When disk probe succeeds (2.0.38), disk is trusted over stale marker (2.0.39).
+        assert_eq!(
+            effective_target_installed_version(&target, &p.marker, "2.0.37", None, |_| Some("2.0.38".into())),
+            "2.0.38"
+        );
+        // GUI-only Windows install (no CLI binary) still matches its applied marker.
+        let win_dir = p.launch_exe.parent().unwrap().join("win");
+        let win_gui_only = SelfUpdateTarget::WindowsDesktop {
+            install_dir: win_dir.clone(),
+            has_gui: true,
+            has_cli: false,
+            arch: "x64".into(),
+        };
+        assert_eq!(target_version_probe_binary(&win_gui_only), None);
+        mark_applied(&p, "2.0.41", vec![win_dir.join("teamproxy-gui.exe").display().to_string()]);
+        assert_eq!(
+            effective_target_installed_version(&win_gui_only, &p.marker, "2.0.37", None, |_| {
+                panic!("no cli binary to probe")
+            }),
+            "2.0.41"
+        );
     }
 }
