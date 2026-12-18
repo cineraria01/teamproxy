@@ -747,3 +747,75 @@ fn agy_hold_utilization_survives_later_reset_drift_and_releases_on_earlier_or_ex
     assert_eq!(st_expired["accounts"][0]["quota"]["unified7d"], 0.985);
     assert_eq!(st_expired["accounts"][0]["usable"], true);
 }
+
+#[test]
+fn agy_update_quota_near_windows_picks_fullest_tiebreaks_soonest_and_keeps_longer_hard_block() {
+    let mut cfg = TeamProxyConfig::create_default(PoolKind::Agy);
+    cfg.accounts = vec![
+        make_account("agy-1", "agy", "tok1"),
+        make_account("agy-2", "agy", "tok2"),
+        make_account("agy-3", "agy", "tok3"),
+        make_account("agy-4", "agy", "tok4"),
+    ];
+    let am = AccountManager::from_config(&cfg);
+    let accts = am.list_all_accounts();
+    let (id1, id2, id3, id4) = (accts[0].id, accts[1].id, accts[2].id, accts[3].id);
+    let now = now_ms();
+    let r_soon = now + 3_600_000;
+    let r_late = now + 6 * 86_400_000;
+
+    // 1. Both windows in [floor(0.98), threshold(0.99)); 5h fuller (0.988 > 0.982) -> pins r_soon.
+    am.update_agy_quota_at(
+        id1,
+        make_agy_groups_opt(Some(0.988), Some(r_soon), Some(0.982), Some(r_late)),
+        Some("gemini"),
+        now,
+    );
+    let st = am.get_status(true);
+    assert_eq!(st["accounts"][0]["quota"]["agyGroups"]["gemini"]["blockedUntil"], r_soon);
+    assert_eq!(st["accounts"][0]["quota"]["agyGroups"]["gemini"]["blockedReason"], "near");
+
+    // 2. Both windows in [floor, threshold); weekly fuller (0.988 > 0.982) -> pins r_late.
+    am.update_agy_quota_at(
+        id2,
+        make_agy_groups_opt(Some(0.982), Some(r_soon), Some(0.988), Some(r_late)),
+        Some("gemini"),
+        now,
+    );
+    let st = am.get_status(true);
+    assert_eq!(st["accounts"][1]["quota"]["agyGroups"]["gemini"]["blockedUntil"], r_late);
+    assert_eq!(st["accounts"][1]["quota"]["agyGroups"]["gemini"]["blockedReason"], "near");
+
+    // 3. Equal utilization in [floor, threshold) -> tie-breaks to soonest reset regardless of slot order.
+    am.update_agy_quota_at(
+        id3,
+        make_agy_groups_opt(Some(0.985), Some(r_late), Some(0.985), Some(r_soon)),
+        Some("gemini"),
+        now,
+    );
+    let st = am.get_status(true);
+    assert_eq!(st["accounts"][2]["quota"]["agyGroups"]["gemini"]["blockedUntil"], r_soon);
+    assert_eq!(st["accounts"][2]["quota"]["agyGroups"]["gemini"]["blockedReason"], "near");
+
+    // 4. Existing longer real hard block (blocked_reason == None) is NOT downgraded to "near".
+    am.block_agy_group(id4, "gemini", 7 * 86_400_000);
+    let before = am.get_status(true);
+    let hard_until = before["accounts"][3]["quota"]["agyGroups"]["gemini"]["blockedUntil"]
+        .as_i64()
+        .expect("hard block until");
+    assert!(before["accounts"][3]["quota"]["agyGroups"]["gemini"]["blockedReason"].is_null());
+    assert!(hard_until > r_soon);
+
+    am.update_agy_quota_at(
+        id4,
+        make_agy_groups_opt(Some(0.988), Some(r_soon), Some(0.982), Some(r_late)),
+        Some("gemini"),
+        now,
+    );
+    let after = am.get_status(true);
+    assert_eq!(after["accounts"][3]["quota"]["agyGroups"]["gemini"]["blockedUntil"], hard_until);
+    assert!(
+        after["accounts"][3]["quota"]["agyGroups"]["gemini"]["blockedReason"].is_null(),
+        "longer real hard block must not be downgraded to near"
+    );
+}
