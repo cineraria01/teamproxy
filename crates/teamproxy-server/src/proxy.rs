@@ -5866,10 +5866,18 @@ mod tests {
         let order = p.persist_lock.clone().lock_owned().await;
         tokens.rotate(am, id, "2").await;
         assert!(am.has_pending_token_save(id));
+        assert_eq!(
+            am.token_rotation_chain_newest_access_token(id).as_deref(),
+            Some("at-2")
+        );
         assert!(p.writers.lock().unwrap().contains_key(&id));
         drop(order);
         wait_saves_done(&p).await;
         assert!(!am.has_pending_token_save(id), "no secret left after the save");
+        assert!(
+            am.token_rotation_chain_newest_access_token(id).is_none(),
+            "no secret left after the save"
+        );
         assert!(p.writers.lock().unwrap().is_empty());
 
         // Two refreshes while the writer waits: the second joins the first one's writer and chain.
@@ -5881,11 +5889,15 @@ mod tests {
             am.token_rotation_chain_links(id),
             Some(vec![pair("2"), pair("3"), pair("4")])
         );
-        assert_eq!(am.list_all_accounts()[0].credential, "at-4");
+        assert_eq!(
+            am.token_rotation_chain_newest_access_token(id).as_deref(),
+            Some("at-4")
+        );
         assert!(am.token_save_needs_wake(id));
         drop(order);
         wait_saves_done(&p).await;
         assert!(!am.has_pending_token_save(id));
+        assert!(am.token_rotation_chain_newest_access_token(id).is_none());
         assert!(p.writers.lock().unwrap().is_empty());
     }
 
@@ -6007,7 +6019,7 @@ mod tests {
 
     /// Another writer (a CLI re-login, another server) replaced the disk credential with one
     /// outside our chain, at the same (unknown) expiry: the writer keeps it, the account adopts it
-    /// and our chain ends immediately. The refresh that joined meanwhile is ours no more.
+    /// and the chain restarts there. The refresh that joined meanwhile is ours no more.
     #[tokio::test]
     async fn a_credential_from_another_writer_is_adopted_and_ends_our_chain() {
         let tmp = tempfile::tempdir().unwrap();
@@ -6027,10 +6039,14 @@ mod tests {
         let outcome = p.write_plan(&plan).await.unwrap();
         assert!(outcome.as_ref().is_some_and(|o| o.conflict));
         tokens.rotate(am, id, "3").await;
-        assert_eq!(p.settle(id, &plan, outcome), SaveRound::Done);
+        assert_eq!(p.settle(id, &plan, outcome), SaveRound::Again);
         assert_eq!(am.list_all_accounts()[0].credential, "at-relogin", "adopted");
-        // The joined refresh (at-3) was superseded by the adopted disk credential: nothing left.
-        assert!(p.take_plan(id).is_none());
+        // The joined refresh (at-3) is no longer what the account holds: nothing to write.
+        let plan = p.take_plan(id).unwrap();
+        assert!(!plan.ours);
+        let outcome = p.write_plan(&plan).await.unwrap();
+        assert!(outcome.is_none());
+        assert_eq!(p.settle(id, &plan, outcome), SaveRound::Done);
         assert_eq!(disk_access(&cfg_path), "at-relogin", "the other writer's credential is kept");
         assert_eq!(am.list_all_accounts()[0].refresh_token.as_deref(), Some("rt-relogin"));
         assert!(!am.has_pending_token_save(id));

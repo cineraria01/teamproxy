@@ -3180,10 +3180,10 @@ impl AccountManager {
     /// Apply the outcome of one disk-write round to the account's rotation chain.
     ///
     /// On a CAS conflict (`conflict == true`), adopts the other writer's disk credential (unless
-    /// strictly staler than live); adopting it ends our chain immediately (`Done`). Otherwise,
-    /// trims links preceding what is now on disk while keeping refreshes that joined during the
-    /// round, returning [`TokenSaveRound::Again`] if a refresh joined (`dirty`) or dropping the
-    /// chain and returning [`TokenSaveRound::Done`].
+    /// strictly staler than live) and restarts the chain from what is on disk. Trims links
+    /// preceding what is now on disk while keeping refreshes that joined during the round,
+    /// returning [`TokenSaveRound::Again`] if a refresh joined (`dirty`) or dropping the chain
+    /// and returning [`TokenSaveRound::Done`].
     pub fn settle_token_save(
         &self,
         account_id: u64,
@@ -3194,21 +3194,27 @@ impl AccountManager {
         let Some(a) = st.account_by_id_mut(account_id) else {
             return TokenSaveRound::Done;
         };
+        let mut adopted_conflict = false;
         if let Some(PersistedTokens {
             account: disk,
             conflict: true,
         }) = outcome
         {
-            if a.adopt_stored_credential(disk) {
+            if a.adopt_stored_credential_inner(disk, false) {
                 info!(
                     "[{}] Kept newer disk credential for account \"{}\"",
                     a.provider.display_title(),
                     a.name
                 );
-                st.drain_waiters(now_ms());
-                return TokenSaveRound::Done;
+                adopted_conflict = true;
             }
         }
+        if adopted_conflict {
+            st.drain_waiters(now_ms());
+        }
+        let Some(a) = st.account_by_id_mut(account_id) else {
+            return TokenSaveRound::Done;
+        };
         let Some(chain) = a.rotation_chain.as_mut() else {
             return TokenSaveRound::Done;
         };
@@ -3264,6 +3270,16 @@ impl AccountManager {
             .rotation_chain
             .as_ref()
             .map(|chain| chain.links.clone())
+    }
+
+    /// Snapshot of the newest access token queued in the account's unsaved rotation chain
+    /// (`None` when no save is pending).
+    pub fn token_rotation_chain_newest_access_token(&self, account_id: u64) -> Option<String> {
+        let st = self.lock_state();
+        st.account_by_id(account_id)?
+            .rotation_chain
+            .as_ref()
+            .map(|chain| chain.newest.new_tokens.access_token.clone())
     }
 
     /// Apply the xAI `/v1/user` lookup: subscription tier, email, team, and (only when unset) the user id.
@@ -4067,6 +4083,10 @@ impl LiveAccount {
     /// live one. A new credential clears auth-failure evidence and the refresh backoff, and heals
     /// an error state other than `subscription-ended`. Returns true when the credential was taken.
     fn adopt_stored_credential(&mut self, da: &AccountConfig) -> bool {
+        self.adopt_stored_credential_inner(da, true)
+    }
+
+    fn adopt_stored_credential_inner(&mut self, da: &AccountConfig, clear_chain: bool) -> bool {
         let Some(tok) = da.access_token.as_deref().filter(|s| !s.is_empty()) else {
             return false;
         };
@@ -4099,8 +4119,10 @@ impl LiveAccount {
         self.refresh_unhelpful = false;
         self.usage_auth_streak = 0;
         self.refresh_retry_at = None;
-        // Disk already holds this credential, so any previous unsaved rotation chain is obsolete.
-        self.rotation_chain = None;
+        if clear_chain {
+            // Disk already holds this credential, so any previous unsaved rotation chain is obsolete.
+            self.rotation_chain = None;
+        }
         true
     }
 }
