@@ -3123,3 +3123,97 @@ fn server_startup_cleans_up_old_self_update_leftovers() {
     assert!(keep_file.exists(), "unrelated files must never be removed");
     assert!(installed_bin.exists(), "running binary must stay intact");
 }
+
+/// META #27 (CLI): `byok auth set --password`가 `teamproxy-byok.json`을 `0600` 권한으로 저장하고
+/// 비밀번호 평문을 노출하지 않으며, 깨진 `teamproxy-byok.json`에서는 `byok status`와
+/// `byok shared status` 모두 비-0 종료·오류 보고하며 원본 파일을 덮어쓰지 않는다.
+#[test]
+fn shared_byok_auth_set_password_enforces_0600_and_corrupt_json_fails_closed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let cfg_path = home.join("teamclaude.json");
+    let shared_path = home.join("teamproxy-byok.json");
+    let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+    cfg.proxy.port = closed_port();
+    save_config_atomic(&cfg_path, &cfg).unwrap();
+    let cfg_s = cfg_path.to_str().unwrap();
+
+    let run_byok = |args: &[&str]| {
+        Command::new(bin_path())
+            .args(args)
+            .env("HOME", home)
+            .env("USERPROFILE", home)
+            .env("TEAMPROXY_BYOK_CONFIG", &shared_path)
+            .env_remove("TEAMCLAUDE_PROVIDER")
+            .env("NO_COLOR", "1")
+            .output()
+            .unwrap()
+    };
+
+    // 1. `byok auth set --user alice --password secretpw --json` succeeds, stores 0600,
+    //    and never leaks plaintext password in stdout or on disk.
+    let set_out = run_byok(&[
+        "claude",
+        "byok",
+        "auth",
+        "set",
+        "--user",
+        "alice",
+        "--password",
+        "secretpw",
+        "--config",
+        cfg_s,
+        "--json",
+    ]);
+    assert!(
+        set_out.status.success(),
+        "byok auth set failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&set_out.stdout),
+        String::from_utf8_lossy(&set_out.stderr)
+    );
+    let set_stdout = String::from_utf8_lossy(&set_out.stdout);
+    assert!(!set_stdout.contains("secretpw"), "stdout must never echo password: {set_stdout}");
+    let set_json: Value = serde_json::from_str(set_stdout.trim()).unwrap();
+    assert_eq!(set_json["ok"], true, "{set_json}");
+    assert_eq!(set_json["basicAuthEnabled"], true, "{set_json}");
+    assert_eq!(set_json["username"], "alice", "{set_json}");
+
+    if let Some(mode) = teamproxy_platform::file_mode_bits(&shared_path) {
+        assert_eq!(mode, 0o600, "teamproxy-byok.json must be 0600, got {mode:#o}");
+    }
+    let disk_raw = std::fs::read_to_string(&shared_path).unwrap();
+    assert!(!disk_raw.contains("secretpw"), "plaintext password must never be saved to disk");
+
+    // 2. Corrupt `teamproxy-byok.json`: both `byok status` and `byok shared status` fail closed
+    //    (non-zero exit, error reported) and never overwrite the corrupt file.
+    let corrupt_bytes = "{ broken shared byok json";
+    std::fs::write(&shared_path, corrupt_bytes).unwrap();
+
+    for (label, args) in [
+        ("byok status", &["claude", "byok", "status", "--config", cfg_s, "--json"][..]),
+        ("byok shared status", &["claude", "byok", "shared", "status", "--config", cfg_s, "--json"][..]),
+    ] {
+        let out = run_byok(args);
+        assert!(
+            !out.status.success(),
+            "{label} must exit non-zero on corrupt teamproxy-byok.json: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let parsed: Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|e| {
+            panic!("{label} --json error should emit JSON on stdout ({e}): stdout={stdout:?} stderr={stderr:?}")
+        });
+        assert_eq!(parsed["ok"], false, "{label}: {parsed}");
+        assert!(
+            parsed["message"].as_str().is_some_and(|m| !m.is_empty()),
+            "{label} must report an error message: {parsed}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&shared_path).unwrap(),
+            corrupt_bytes,
+            "{label} must not overwrite corrupt teamproxy-byok.json"
+        );
+    }
+}
