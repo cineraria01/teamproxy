@@ -8,8 +8,8 @@ use crate::backend::{
     PoolUsageSummary, UsageOrigin, UsageSource, UsageVm,
 };
 use crate::state::{
-    should_show_onboarding_banner, shows_inline_reauth, shows_remove_button, AppState, Message,
-    NavTab, RenameAccountState,
+    pending_upgrade_notice, should_show_onboarding_banner, shows_inline_reauth,
+    shows_remove_button, AppState, Message, NavTab, RenameAccountState,
 };
 use crate::theme::{self, AppThemeMode};
 use crate::views::ime_input::ime_input;
@@ -79,7 +79,7 @@ where
         p.accent_soft,
     );
 
-    let title_row = row![
+    let mut title_row = row![
         text(format!("{} 풀", pool_display_label(d.pool)))
             .size(24)
             .color(p.text),
@@ -87,9 +87,11 @@ where
         status_badge,
     ]
     .spacing(10)
-    .align_y(Alignment::Center)
-    .wrap()
-    .vertical_spacing(6);
+    .align_y(Alignment::Center);
+    if let Some(notice) = pending_upgrade_notice(d.running, d.pending_upgrade.as_deref()) {
+        title_row = title_row.push(chip(notice, p.warning, p.warning_soft));
+    }
+    let title_row = title_row.wrap().vertical_spacing(6);
 
     let mut header = column![
         title_row,

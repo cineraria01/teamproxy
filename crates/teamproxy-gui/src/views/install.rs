@@ -248,7 +248,7 @@ fn status_refresh(mode: AppThemeMode, loading: bool, retry: bool) -> Element<'st
 
 fn update_ready_banner_subtitle(current_version: &str) -> String {
     format!(
-        "현재 v{} · GUI만 재시작하며, 실행 중인 풀 서버는 유휴 시 스스로 새 버전으로 전환됩니다",
+        "현재 v{} · GUI만 재시작합니다. 감독·데몬 서버는 유휴 시 자동 전환되며, 직접 실행한 서버는 대기 표시가 뜨면 풀을 재시작하세요",
         plain_version(current_version)
     )
 }
@@ -293,8 +293,9 @@ where
                     .size(14)
                     .color(p.text),
                 text(update_ready_banner_subtitle(APP_VERSION))
-                .size(11)
-                .color(p.text_muted),
+                    .size(11)
+                    .color(p.text_muted)
+                    .wrapping(Wrapping::WordOrGlyph),
             ]
             .spacing(2)
             .width(Length::Fill),
@@ -852,6 +853,10 @@ pub(crate) mod tests {
         assert!(
             subtitle.contains("GUI만 재시작") && subtitle.contains("유휴 시"),
             "subtitle must accurately describe GUI-only restart and idle pool handover: {subtitle}"
+        );
+        assert!(
+            subtitle.contains("감독") && subtitle.contains("데몬") && subtitle.contains("대기 표시"),
+            "subtitle must distinguish supervised/daemon handover from unsupervised foreground servers: {subtitle}"
         );
     }
 }

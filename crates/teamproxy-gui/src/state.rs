@@ -469,24 +469,25 @@ fn same_version(a: &str, b: &str) -> bool {
     plain_version(a) == plain_version(b)
 }
 
+/// Notice shown on a running pool's sidebar card and dashboard header when `/teamproxy/status`
+/// reports a newer binary waiting on disk (`pendingUpgrade`). Hidden when stopped or absent.
+pub fn pending_upgrade_notice(running: bool, pending_upgrade: Option<&str>) -> Option<String> {
+    if !running {
+        return None;
+    }
+    let ver = pending_upgrade.map(plain_version).filter(|v| !v.is_empty())?;
+    Some(format!("새 판 v{ver} 대기 · 재시작 필요"))
+}
+
 /// The one-time notice after "지금 재시작하여 적용": shown when the stored previous version
-/// differs from the running one, appending any busy/unknown/failed pool server follow-up note
-/// saved during the pre-restart server switch.
-pub fn update_completed_notice(
-    previous: Option<&str>,
-    note: Option<&str>,
-    current: &str,
-) -> Option<String> {
+/// differs from the running one.
+pub fn update_completed_notice(previous: Option<&str>, current: &str) -> Option<String> {
     let previous = previous.map(plain_version).filter(|p| !p.is_empty())?;
     let current = plain_version(current);
     if previous == current {
         return None;
     }
-    let base = format!("TeamProxy가 v{current}로 업데이트되었습니다 (이전 v{previous})");
-    match note.map(str::trim).filter(|n| !n.is_empty()) {
-        Some(extra) => Some(format!("{base} — {extra}")),
-        None => Some(base),
-    }
+    Some(format!("TeamProxy가 v{current}로 업데이트되었습니다 (이전 v{previous})"))
 }
 
 /// Release the single-instance lock so the relaunched GUI becomes the primary instance. Only the
@@ -1331,6 +1332,7 @@ impl AppState {
                 total: 0,
                 active_account: None,
                 manual_account: None,
+                pending_upgrade: None,
                 usage: Default::default(),
             })
             .collect();
@@ -1483,17 +1485,15 @@ impl AppState {
         }
         self.self_update.target = Some(target);
         let mut tasks = vec![Task::future(backend::cleanup_self_update_leftovers()).discard()];
-        if prefs.pending_updated_from.is_some() || prefs.pending_updated_note.is_some() {
+        if prefs.pending_updated_from.is_some() {
             if let Some(notice) = update_completed_notice(
                 prefs.pending_updated_from.as_deref(),
-                prefs.pending_updated_note.as_deref(),
                 APP_VERSION,
             ) {
                 self.push_toast(notice, false);
             }
             tasks.push(persist_prefs(|p| {
                 p.pending_updated_from = None;
-                p.pending_updated_note = None;
             }));
         }
         if self.self_update.auto_update {
@@ -1734,7 +1734,6 @@ impl AppState {
         Task::perform(
             backend::persist_gui_preferences(|p| {
                 p.pending_updated_from = Some(APP_VERSION.to_string());
-                p.pending_updated_note = None;
             }),
             |saved| Message::UpdateRestartPrepared { saved },
         )
@@ -4025,6 +4024,7 @@ mod tests {
                     total: if p == pool { 3 } else { 0 },
                     active_account: if p == pool { Some("claude-1".to_string()) } else { None },
                     manual_account: None,
+                    pending_upgrade: None,
                     usage: Default::default(),
                 })
                 .collect(),
@@ -4038,6 +4038,7 @@ mod tests {
                 log_path: "/tmp/logs/claude.log".to_string(),
                 active_account: Some("claude-1".to_string()),
                 manual_account: None,
+                pending_upgrade: None,
                 usable: 3,
                 total: 3,
                 total_active_requests: 1,
@@ -6218,14 +6219,29 @@ mod tests {
     }
 
     #[test]
+    fn pending_upgrade_notice_only_shows_for_running_pools_with_version() {
+        assert_eq!(
+            pending_upgrade_notice(true, Some("2.0.41")).as_deref(),
+            Some("새 판 v2.0.41 대기 · 재시작 필요")
+        );
+        assert_eq!(
+            pending_upgrade_notice(true, Some("v2.0.41")).as_deref(),
+            Some("새 판 v2.0.41 대기 · 재시작 필요")
+        );
+        assert_eq!(pending_upgrade_notice(false, Some("2.0.41")), None);
+        assert_eq!(pending_upgrade_notice(true, None), None);
+        assert_eq!(pending_upgrade_notice(true, Some("   ")), None);
+    }
+
+    #[test]
     fn updated_notice_is_shown_once_after_a_restart() {
         assert_eq!(
-            update_completed_notice(Some("2.0.19"), None, "2.0.20").as_deref(),
+            update_completed_notice(Some("2.0.19"), "2.0.20").as_deref(),
             Some("TeamProxy가 v2.0.20로 업데이트되었습니다 (이전 v2.0.19)")
         );
-        assert_eq!(update_completed_notice(Some("v2.0.20"), None, "2.0.20"), None);
-        assert_eq!(update_completed_notice(None, None, "2.0.20"), None);
-        assert_eq!(update_completed_notice(Some(" "), None, "2.0.20"), None);
+        assert_eq!(update_completed_notice(Some("v2.0.20"), "2.0.20"), None);
+        assert_eq!(update_completed_notice(None, "2.0.20"), None);
+        assert_eq!(update_completed_notice(Some(" "), "2.0.20"), None);
 
         let mut st = AppState::initial();
         let prefs = backend::GuiPreferences {
@@ -6245,21 +6261,6 @@ mod tests {
             toast.message,
             format!("TeamProxy가 v{APP_VERSION}로 업데이트되었습니다 (이전 v2.0.0)")
         );
-
-        // A saved busy/failed server follow-up note appears alongside the post-update notice.
-        let mut st_note = AppState::initial();
-        let prefs_note = backend::GuiPreferences {
-            auto_update: false,
-            pending_updated_from: Some("2.0.0".to_string()),
-            pending_updated_note: Some("진행 중인 요청이 있어 유지한 서버: Codex (완료 후 재시작하세요) · 재시작 실패: Grok (boom)".to_string()),
-            ..backend::GuiPreferences::default()
-        };
-        let _ = st_note.boot_self_update(&prefs_note, supported_target());
-        let toast_note = st_note.toast.as_ref().expect("one-time notice with server note");
-        assert!(!toast_note.is_error);
-        assert!(toast_note.message.contains("v2.0.0"), "{}", toast_note.message);
-        assert!(toast_note.message.contains("Codex"), "{}", toast_note.message);
-        assert!(toast_note.message.contains("재시작 실패: Grok"), "{}", toast_note.message);
     }
 
     #[test]

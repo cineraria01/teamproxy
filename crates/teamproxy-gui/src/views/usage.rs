@@ -687,6 +687,7 @@ mod tests {
             total,
             active_account: None,
             manual_account: None,
+            pending_upgrade: None,
             usage,
         }
     }

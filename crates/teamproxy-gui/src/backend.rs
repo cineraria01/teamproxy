@@ -114,6 +114,8 @@ pub struct PoolOverview {
     pub total: usize,
     pub active_account: Option<String>,
     pub manual_account: Option<String>,
+    /// Version waiting on disk reported by `/teamproxy/status` `pendingUpgrade` while running.
+    pub pending_upgrade: Option<String>,
     /// Cumulative proxy usage of this pool's registered accounts, always from the same source
     /// as the overview itself (`/teamproxy/status` when live, `.quota.json` when stopped), so
     /// changing the selected pool never changes the totals.
@@ -452,6 +454,8 @@ pub struct PoolDetailSnapshot {
     pub log_path: String,
     pub active_account: Option<String>,
     pub manual_account: Option<String>,
+    /// Version waiting on disk reported by `/teamproxy/status` `pendingUpgrade` while running.
+    pub pending_upgrade: Option<String>,
     pub usable: usize,
     pub total: usize,
     pub total_active_requests: u64,
@@ -475,6 +479,7 @@ impl PoolDetailSnapshot {
             log_path: server_log_path(pool).to_string_lossy().to_string(),
             active_account: None,
             manual_account: None,
+            pending_upgrade: None,
             usable: 0,
             total: 0,
             total_active_requests: 0,
@@ -607,10 +612,6 @@ pub struct GuiPreferences {
     /// "업데이트되었습니다" notice and clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_updated_from: Option<String>,
-    /// Busy/unknown/failed pool server summary from "지금 재시작하여 적용", shown once alongside
-    /// the post-update notice on the next start and then cleared.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pending_updated_note: Option<String>,
     /// Fields this build does not know (written by a newer GUI/CLI), kept verbatim on save.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
@@ -627,7 +628,6 @@ impl Default for GuiPreferences {
             auto_update: default_auto_update(),
             held_update_version: None,
             pending_updated_from: None,
-            pending_updated_note: None,
             extra: serde_json::Map::new(),
         }
     }
@@ -2448,6 +2448,7 @@ pub fn build_instant_offline_detail(pool: PoolKind) -> PoolDetailSnapshot {
         log_path: server_log_path(pool).to_string_lossy().to_string(),
         active_account: None,
         manual_account: None,
+        pending_upgrade: None,
         usable: usable_cnt,
         total: accounts.len(),
         total_active_requests: 0,
@@ -2456,6 +2457,50 @@ pub fn build_instant_offline_detail(pool: PoolKind) -> PoolDetailSnapshot {
         remote,
         host: HostSummary::default(),
         last_updated_ms: now,
+    }
+}
+
+/// Parse `/teamproxy/status` `pendingUpgrade`, stripping an optional leading `v` and ignoring
+/// missing or blank values.
+pub(crate) fn parse_pending_upgrade(tp_json: &Value) -> Option<String> {
+    let raw = tp_json.get("pendingUpgrade").and_then(|v| v.as_str())?.trim();
+    let plain = raw.strip_prefix('v').unwrap_or(raw).trim();
+    (!plain.is_empty()).then(|| plain.to_string())
+}
+
+fn build_live_pool_overview(
+    pool: PoolKind,
+    port: u16,
+    tp_json: &Value,
+    tc_json: Option<&Value>,
+) -> PoolOverview {
+    let raw_accts = tp_json
+        .get("accounts")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let total = raw_accts.len();
+    let usable = raw_accts
+        .iter()
+        .filter(|a| a.get("usable").and_then(|v| v.as_bool()).unwrap_or(false))
+        .count();
+    let active = raw_accts
+        .iter()
+        .find(|a| a.get("active").and_then(|v| v.as_bool()).unwrap_or(false))
+        .and_then(|a| a.get("name").and_then(|v| v.as_str()))
+        .map(str::to_string);
+    let manual = extract_manual_account_name(tp_json.get("manualAccount"));
+
+    PoolOverview {
+        pool,
+        port,
+        running: true,
+        usable,
+        total,
+        active_account: active,
+        manual_account: manual,
+        pending_upgrade: parse_pending_upgrade(tp_json),
+        usage: live_usage_summary(tp_json, tc_json),
     }
 }
 
@@ -2531,33 +2576,7 @@ async fn probe_single_pool(
     };
 
     if let Some((tp_json, tc_json)) = live {
-        let raw_accts = tp_json
-            .get("accounts")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
-        let total = raw_accts.len();
-        let usable = raw_accts
-            .iter()
-            .filter(|a| a.get("usable").and_then(|v| v.as_bool()).unwrap_or(false))
-            .count();
-        let active = raw_accts
-            .iter()
-            .find(|a| a.get("active").and_then(|v| v.as_bool()).unwrap_or(false))
-            .and_then(|a| a.get("name").and_then(|v| v.as_str()))
-            .map(str::to_string);
-        let manual = extract_manual_account_name(tp_json.get("manualAccount"));
-
-        let overview = PoolOverview {
-            pool,
-            port,
-            running: true,
-            usable,
-            total,
-            active_account: active,
-            manual_account: manual,
-            usage: live_usage_summary(&tp_json, tc_json.as_ref()),
-        };
+        let overview = build_live_pool_overview(pool, port, &tp_json, tc_json.as_ref());
 
         let detail = if detailed {
             let (accounts, active_account, manual_account, usable_cnt, total_reqs) =
@@ -2664,6 +2683,7 @@ async fn probe_single_pool(
                 log_path: server_log_path(pool).to_string_lossy().to_string(),
                 active_account,
                 manual_account,
+                pending_upgrade: overview.pending_upgrade.clone(),
                 usable: usable_cnt,
                 total: accounts.len(),
                 total_active_requests: total_reqs,
@@ -2689,6 +2709,7 @@ async fn probe_single_pool(
             total,
             active_account: None,
             manual_account: None,
+            pending_upgrade: None,
             usage: offline_usage_summary(&cfg, &accounts),
         };
         let detail = if detailed {
@@ -2726,6 +2747,7 @@ async fn probe_single_pool(
                 log_path: server_log_path(pool).to_string_lossy().to_string(),
                 active_account: None,
                 manual_account: None,
+                pending_upgrade: None,
                 usable: usable_cnt,
                 total: accounts.len(),
                 total_active_requests: 0,
@@ -7908,14 +7930,12 @@ mod tests {
             auto_update: false,
             held_update_version: Some("2.0.21".to_string()),
             pending_updated_from: Some("2.0.20".to_string()),
-            pending_updated_note: Some("재시작 실패: Codex".to_string()),
             ..GuiPreferences::default()
         };
         let text = serde_json::to_string(&full).unwrap();
         assert!(text.contains("\"autoUpdate\":false"));
         assert!(text.contains("\"heldUpdateVersion\":\"2.0.21\""));
         assert!(text.contains("\"pendingUpdatedFrom\":\"2.0.20\""));
-        assert!(text.contains("\"pendingUpdatedNote\":\"재시작 실패: Codex\""));
         assert_eq!(serde_json::from_str::<GuiPreferences>(&text).unwrap(), full);
     }
 
@@ -9949,5 +9969,43 @@ mod tests {
             format_gemini_usage_refresh_summary(2, 0, 2),
             ("사용량을 읽지 못함 · 실패 2/2개".to_string(), true)
         );
+    }
+
+    #[test]
+    fn pending_upgrade_is_parsed_from_status_json_and_ignores_empty() {
+        assert_eq!(
+            parse_pending_upgrade(&json!({ "pendingUpgrade": "2.0.41" })).as_deref(),
+            Some("2.0.41")
+        );
+        assert_eq!(
+            parse_pending_upgrade(&json!({ "pendingUpgrade": " v2.0.41 " })).as_deref(),
+            Some("2.0.41")
+        );
+        for raw in [
+            json!({}),
+            json!({ "pendingUpgrade": null }),
+            json!({ "pendingUpgrade": "" }),
+            json!({ "pendingUpgrade": "   " }),
+            json!({ "pendingUpgrade": "v" }),
+            json!({ "pendingUpgrade": " v " }),
+        ] {
+            assert_eq!(parse_pending_upgrade(&raw), None, "{raw}");
+        }
+
+        let live_with_upgrade = build_live_pool_overview(
+            PoolKind::Anthropic,
+            3456,
+            &json!({ "accounts": [], "pendingUpgrade": "2.0.41" }),
+            None,
+        );
+        assert_eq!(live_with_upgrade.pending_upgrade.as_deref(), Some("2.0.41"));
+
+        let live_empty_upgrade = build_live_pool_overview(
+            PoolKind::Anthropic,
+            3456,
+            &json!({ "accounts": [], "pendingUpgrade": "" }),
+            None,
+        );
+        assert_eq!(live_empty_upgrade.pending_upgrade, None);
     }
 }

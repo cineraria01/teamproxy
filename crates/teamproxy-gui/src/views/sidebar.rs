@@ -2,9 +2,10 @@
 //! always-on / self-update cards.
 
 use crate::backend::{pool_display_label, APP_VERSION};
-use crate::state::{AppState, Message, NavTab};
+use crate::state::{pending_upgrade_notice, AppState, Message, NavTab};
 use crate::theme;
 use crate::views::usage::{pool_row_state, truncate_chars, PoolRowState};
+use iced::widget::text::Wrapping;
 use iced::widget::{button, column, container, row, rule, scrollable, space, text};
 use iced::{Alignment, Element, Length};
 use teamproxy_core::updater::UpdateStage;
@@ -156,7 +157,7 @@ where
             format!("중지됨 · 포트 {}", ov.port)
         };
 
-        let card_body = column![
+        let mut card_body = column![
             row![
                 status_dot,
                 text(pool_display_label(ov.pool)).size(13).color(p.text),
@@ -170,6 +171,14 @@ where
                 .color(if ov.running { p.text_muted } else { p.text_dim }),
         ]
         .spacing(2);
+        if let Some(notice) = pending_upgrade_notice(ov.running, ov.pending_upgrade.as_deref()) {
+            card_body = card_body.push(
+                text(notice)
+                    .size(10)
+                    .color(p.warning)
+                    .wrapping(Wrapping::WordOrGlyph),
+            );
+        }
 
         pool_list = pool_list.push(
             button(card_body)

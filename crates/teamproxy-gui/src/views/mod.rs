@@ -955,4 +955,58 @@ mod tests {
         let _ = st.update(Message::ActionFinished(Ok("제거했습니다".to_string())));
         assert!(texts(&mut ui, &st).iter().all(|(t, _)| t != label));
     }
+
+    #[test]
+    fn pending_upgrade_notice_shows_on_running_pool_card_and_dashboard_only() {
+        let mut st = agy_state();
+        let mut ui = RootUi::default();
+        let expected = "새 판 v2.0.41 대기 · 재시작 필요";
+
+        // Initially `pending_upgrade` is None: neither sidebar pool card nor dashboard shows it.
+        assert!(texts(&mut ui, &st).iter().all(|(t, _)| !t.contains("재시작 필요")));
+
+        // Running pool with pendingUpgrade: shown on both sidebar pool card and dashboard header.
+        if let Some(ov) = st.overviews.iter_mut().find(|o| o.pool == PoolKind::Agy) {
+            ov.running = true;
+            ov.pending_upgrade = Some("2.0.41".to_string());
+        }
+        st.detail.running = true;
+        st.detail.pending_upgrade = Some("2.0.41".to_string());
+
+        let main = find_main_scroll(&ui.probe_scrollables(agy_root(&st, None))).bounds;
+        let found: Vec<(String, Rectangle)> = texts(&mut ui, &st)
+            .into_iter()
+            .filter(|(t, _)| t.contains("2.0.41") && t.contains("대기") && t.contains("재시작 필요"))
+            .collect();
+        assert!(
+            found.iter().any(|(t, b)| t == expected && b.x < main.x),
+            "sidebar pool card must show '{expected}': {found:?}"
+        );
+        assert!(
+            found.iter().any(|(t, b)| t == expected && b.x >= main.x),
+            "dashboard header must show '{expected}': {found:?}"
+        );
+
+        // Stopped pool must never show the notice even if a stale string were present.
+        if let Some(ov) = st.overviews.iter_mut().find(|o| o.pool == PoolKind::Agy) {
+            ov.running = false;
+        }
+        st.detail.running = false;
+        assert!(
+            texts(&mut ui, &st).iter().all(|(t, _)| !t.contains("재시작 필요")),
+            "stopped pool must not display pending upgrade notice"
+        );
+
+        // Running again with `pending_upgrade = None`: notice disappears.
+        if let Some(ov) = st.overviews.iter_mut().find(|o| o.pool == PoolKind::Agy) {
+            ov.running = true;
+            ov.pending_upgrade = None;
+        }
+        st.detail.running = true;
+        st.detail.pending_upgrade = None;
+        assert!(
+            texts(&mut ui, &st).iter().all(|(t, _)| !t.contains("재시작 필요")),
+            "running pool without pending upgrade must not display notice"
+        );
+    }
 }
