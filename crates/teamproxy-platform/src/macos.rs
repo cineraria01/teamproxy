@@ -455,18 +455,34 @@ pub fn open_browser(url: &str) -> Result<()> {
     Ok(())
 }
 
+/// True when macOS `ps -o stat=` output describes a running (non-zombie/non-dead) process.
+fn ps_stat_is_alive(stat: &str) -> bool {
+    let trimmed = stat.trim();
+    !trimmed.is_empty() && !matches!(trimmed.chars().next(), Some('Z' | 'X'))
+}
+
 pub fn is_process_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
-    Command::new("/bin/kill")
-        .args(["-0", &pid.to_string()])
+    // `/bin/kill -0` succeeds even for an unreaped zombie (`Z`) child.
+    // `/bin/ps -o stat= -p <pid>` reports `Z`/`Z+` for zombies and exits non-zero when gone.
+    match Command::new("/bin/ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+        .output()
+    {
+        Ok(out) => out.status.success() && ps_stat_is_alive(&String::from_utf8_lossy(&out.stdout)),
+        Err(_) => Command::new("/bin/kill")
+            .args(["-0", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false),
+    }
 }
 
 pub fn file_dev_ino(meta: &fs::Metadata) -> Option<(u64, u64)> {
@@ -1811,6 +1827,39 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("SIGKILL"), "{err}");
+    }
+
+    #[test]
+    fn ps_stat_is_alive_rejects_zombies_dead_and_empty() {
+        for alive in ["R", "S", "Ss", "Rs+", "U", "T", "I", "  S+  \n"] {
+            assert!(ps_stat_is_alive(alive), "expected alive for {alive:?}");
+        }
+        for dead in ["", "   ", "\n", "Z", "Z+", "ZN", "X", "  Z+\n"] {
+            assert!(!ps_stat_is_alive(dead), "expected not alive for {dead:?}");
+        }
+    }
+
+    #[test]
+    fn zombie_child_is_not_alive() {
+        assert!(is_process_alive(std::process::id()));
+        let mut child = Command::new("/usr/bin/true").spawn().unwrap();
+        let pid = child.id();
+        teamproxy_testkit::wait_until_blocking("child becomes a zombie before being reaped", || {
+            Command::new("/bin/ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+                .ok()
+                .is_some_and(|out| {
+                    out.status.success()
+                        && String::from_utf8_lossy(&out.stdout).trim().starts_with('Z')
+                })
+        });
+        assert!(
+            !is_process_alive(pid),
+            "unreaped zombie child (pid {pid}) must not be reported alive"
+        );
+        let _ = child.wait();
+        assert!(!is_process_alive(pid));
     }
 
     #[test]
