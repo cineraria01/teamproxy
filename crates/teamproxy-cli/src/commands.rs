@@ -1298,8 +1298,8 @@ async fn wait_for_shutdown_signal(handle: &teamproxy_server::ProxyHandle) {
         match watcher.next().await {
             teamproxy_platform::ProcessSignal::Shutdown => break,
             teamproxy_platform::ProcessSignal::Reload => match handle.reload_from_disk().await {
-                Ok(n) => eprintln!("[teamproxy] SIGHUP 수신 — 설정 전체 다시 읽음 (계정 {n}개)"),
-                Err(e) => eprintln!("[teamproxy] SIGHUP 수신 — 설정 다시 읽기 실패: {e}"),
+                Ok(n) => eprint_redacted(&format!("[teamproxy] SIGHUP 수신 — 설정 전체 다시 읽음 (계정 {n}개)")),
+                Err(e) => eprint_redacted(&format!("[teamproxy] SIGHUP 수신 — 설정 다시 읽기 실패: {e}")),
             },
         }
     }
@@ -1698,7 +1698,7 @@ pub fn preapprove_claude_api_key_at(path: &Path, token: &str) -> Result<bool> {
 fn preapprove_claude_api_key(token: &str) {
     let path = teamproxy_platform::expand_tilde("~/.claude.json");
     if let Err(e) = preapprove_claude_api_key_at(&path, token) {
-        eprintln!("[teamclaude] API 키 사전 승인 생략: {e}");
+        eprint_redacted(&format!("[teamclaude] API 키 사전 승인 생략: {e}"));
     }
 }
 
@@ -2082,7 +2082,7 @@ async fn oauth_login_input(
     let cli_installed = detect_external_cli_fast(pool).is_some_and(|s| s.installed);
     match login_preflight(pool, cli_installed, cfg) {
         LoginPreflight::Ready => {}
-        LoginPreflight::Notice(line) => eprintln!("{line}"),
+        LoginPreflight::Notice(line) => eprint_redacted(&line),
         LoginPreflight::Blocked(msg) => return Err(anyhow!(msg)),
     }
     let mut input: OAuthImportInput = match pool {
@@ -4669,7 +4669,7 @@ async fn cmd_remote(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
                 // stdout stays the bare token (scripts pipe it); the outcome goes to stderr.
                 println!("{token}");
                 if let Some(o) = outcome {
-                    eprintln!("[{}] 새 원격 토큰 반영: {}", pool.display_title(), sync_outcome_ko(o));
+                    eprint_redacted(&format!("[{}] 새 원격 토큰 반영: {}", pool.display_title(), sync_outcome_ko(o)));
                 }
             }
             Ok(0)
@@ -4867,7 +4867,7 @@ fn usage_failure(as_json: bool, code: &str, msg: &str) -> i32 {
     if as_json {
         return emit_json_err(code, msg);
     }
-    eprintln!("{msg}");
+    eprint_redacted(msg);
     1
 }
 
@@ -4997,7 +4997,7 @@ async fn cmd_install(args: &[String]) -> i32 {
             if as_json {
                 return emit_json_err("install_failed", &e.to_string());
             }
-            eprintln!("실행 파일 경로를 찾지 못했습니다: {e}");
+            eprint_redacted(&format!("실행 파일 경로를 찾지 못했습니다: {e}"));
             return 1;
         }
     };
@@ -5010,7 +5010,7 @@ async fn cmd_install(args: &[String]) -> i32 {
             if as_json {
                 return emit_json_err("install_failed", &e.to_string());
             }
-            eprintln!("링크 생성 실패({alias}): {e}");
+            eprint_redacted(&format!("링크 생성 실패({alias}): {e}"));
             return 1;
         }
         if *pool == PoolKind::Cursor {
@@ -5030,7 +5030,7 @@ async fn cmd_install(args: &[String]) -> i32 {
                 if as_json {
                     return emit_json_err("config_failed", &e.to_string());
                 }
-                eprintln!("설정 생성 실패({}): {e}", cfg_path.display());
+                eprint_redacted(&format!("설정 생성 실패({}): {e}", cfg_path.display()));
                 return 1;
             }
             "created"
@@ -5107,10 +5107,10 @@ async fn cmd_install(args: &[String]) -> i32 {
             if as_json {
                 return emit_json_err("shared_byok_failed", &e.to_string());
             }
-            eprintln!(
+            eprint_redacted(&format!(
                 "공용 BYOK 설정 초기화 실패({}): {e}",
                 shared_byok_path.display()
-            );
+            ));
             return 1;
         }
     };
@@ -5166,7 +5166,7 @@ async fn cmd_install(args: &[String]) -> i32 {
             println!("{line}");
         }
         for f in &service_failures {
-            eprintln!("  서비스 등록 실패: {f}");
+            eprint_redacted(&format!("  서비스 등록 실패: {f}"));
         }
         for line in auto_install_summary_lines(&clis) {
             println!("{line}");
@@ -5206,8 +5206,16 @@ async fn auto_install_missing_clis(pools: &[PoolKind], as_json: bool) -> Vec<Cli
             continue;
         }
         let report = if as_json {
-            eprintln!("[{}] 공식 설치기에서 자동 설치합니다: {}", spec.display_name, spec.installer_url());
-            match install_external_cli(spec.pool, cancel.clone(), |line| eprintln!("  {line}")).await {
+            eprint_redacted(&format!(
+                "[{}] 공식 설치기에서 자동 설치합니다: {}",
+                spec.display_name,
+                spec.installer_url()
+            ));
+            match install_external_cli(spec.pool, cancel.clone(), |line| {
+                eprint_redacted(&format!("  {line}"))
+            })
+            .await
+            {
                 Ok(outcome) => CliInstallReport::from_outcome(&outcome),
                 Err(e) => CliInstallReport::failed(spec, &e.to_string()),
             }
@@ -5345,7 +5353,7 @@ fn cmd_uninstall(args: &[String]) -> i32 {
             );
         }
         for f in &failures {
-            eprintln!("  서비스 제거 실패: {f}");
+            eprint_redacted(&format!("  서비스 제거 실패: {f}"));
         }
         for f in &link_failures {
             eprint_redacted(&format!("  링크 제거 실패: {f}"));
@@ -5386,7 +5394,7 @@ fn cmd_gui(args: &[String]) -> i32 {
             0
         }
         Err(e) => {
-            eprintln!("teamproxy-gui 실행 실패({}): {e}", candidate.display());
+            eprint_redacted(&format!("teamproxy-gui 실행 실패({}): {e}", candidate.display()));
             1
         }
     }
@@ -5723,11 +5731,11 @@ async fn install_one_cli(
                 spec.display_name,
                 report.error.as_deref().unwrap_or("알 수 없는 오류")
             ));
-            eprintln!(
+            eprint_redacted(&format!(
                 "  수동 설치: {} (또는 {})",
                 spec.manual_install_command(),
                 spec.manual_fallback_hint()
-            );
+            ));
         }
     }
     report
@@ -5816,7 +5824,7 @@ async fn cmd_cli_install(target: CliTarget, force: bool, as_json: bool) -> i32 {
         if failed.is_empty() {
             println!("외부 AI CLI {}개 모두 사용할 수 있습니다.", reports.len());
         } else {
-            eprintln!("설치하지 못한 CLI: {}", failed.join(", "));
+            eprint_redacted(&format!("설치하지 못한 CLI: {}", failed.join(", ")));
         }
     }
     i32::from(!ok)
@@ -6222,7 +6230,9 @@ fn self_update_failed(
     } else {
         eprint_redacted(&format!("TeamProxy 자체 업데이트 실패: {}", err.message));
         if matches!(err.kind, UpdateFailureKind::UnsupportedPath | UpdateFailureKind::Unwritable) {
-            eprintln!("새 버전을 직접 내려받기: https://github.com/{RELEASE_REPO}/releases/latest");
+            eprint_redacted(&format!(
+                "새 버전을 직접 내려받기: https://github.com/{RELEASE_REPO}/releases/latest"
+            ));
         }
     }
     1
@@ -6377,6 +6387,27 @@ mod tests {
         assert_eq!(
             command_help_from_text(PoolKind::Anthropic, "unknown-cmd", &s(&["--help"]), ""),
             None
+        );
+    }
+
+    #[test]
+    fn commands_rs_uses_eprint_redacted_instead_of_raw_eprintln() {
+        let src = include_str!("commands.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let offenders: Vec<(usize, &str)> = prod
+            .lines()
+            .enumerate()
+            .filter(|(_, line)| {
+                let t = line.trim();
+                t.contains("eprintln!(")
+                    && t != r#"eprintln!("{}", redact_log_line(message));"#
+                    && t != "eprintln!();"
+            })
+            .map(|(i, line)| (i + 1, line.trim()))
+            .collect();
+        assert!(
+            offenders.is_empty(),
+            "use eprint_redacted instead of raw eprintln! in commands.rs: {offenders:#?}"
         );
     }
 
