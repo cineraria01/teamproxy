@@ -588,6 +588,10 @@ struct TokenPersister {
     pending: Arc<AtomicUsize>,
     shut_rx: watch::Receiver<bool>,
     runtime: tokio::runtime::Handle,
+    /// Test-only: pauses the next writer that finishes a `Done` round right before it releases
+    /// its slot (taken once), so a test can land a refresh in that window.
+    #[cfg(test)]
+    release_gate: Arc<Mutex<Option<tests::ReleaseGate>>>,
 }
 
 struct ActiveWriter {
@@ -679,6 +683,16 @@ impl TokenPersister {
         Some((id, joined, PendingSave(self.pending.clone())))
     }
 
+    /// Test-only: waits at the [`tests::ReleaseGate`] when one is set (once).
+    #[cfg(test)]
+    async fn pause_before_release(&self) {
+        let gate = self.release_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            let _ = gate.reached.send(());
+            let _ = gate.resume.await;
+        }
+    }
+
     fn release_writer(&self, account_id: u64, writer: u64) {
         let mut writers = self.writers.lock().unwrap();
         if writers.get(&account_id).is_some_and(|w| w.id == writer) {
@@ -732,6 +746,8 @@ impl TokenPersister {
                     // refresh that landed between `settle_token_save` and here (Dekker order:
                     // refresh writes `ManagerState` then checks `writers`; we remove from
                     // `writers` then read `ManagerState` — neither can miss the other).
+                    #[cfg(test)]
+                    self.pause_before_release().await;
                     self.release_writer(account_id, writer);
                     let more = self
                         .shared
@@ -1383,6 +1399,8 @@ pub async fn start_proxy_server(
             pending: token_saves_pending.clone(),
             shut_rx: shut_rx.clone(),
             runtime: tokio::runtime::Handle::current(),
+            #[cfg(test)]
+            release_gate: Arc::default(),
         };
         let forget = persister.clone();
         am.on_accounts_removed(move |removed| forget.forget_accounts(removed));
@@ -5817,8 +5835,29 @@ mod tests {
             pending: Arc::new(AtomicUsize::new(0)),
             shut_rx,
             runtime: tokio::runtime::Handle::current(),
+            release_gate: Arc::default(),
         };
         (persister, shut_tx)
+    }
+
+    /// Pauses a writer between its `Done` round (settled) and releasing its slot: the writer
+    /// signals `reached` and waits for `resume` (or for the sender to be dropped).
+    pub(super) struct ReleaseGate {
+        pub(super) reached: tokio::sync::oneshot::Sender<()>,
+        pub(super) resume: tokio::sync::oneshot::Receiver<()>,
+    }
+
+    /// Arms `p`'s release gate; returns (reached, resume) for the test side.
+    fn arm_release_gate(
+        p: &TokenPersister,
+    ) -> (tokio::sync::oneshot::Receiver<()>, tokio::sync::oneshot::Sender<()>) {
+        let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+        let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+        *p.release_gate.lock().unwrap() = Some(ReleaseGate {
+            reached: reached_tx,
+            resume: resume_rx,
+        });
+        (reached_rx, resume_tx)
     }
 
     fn pair(n: &str) -> teamproxy_core::config::CredentialPair {
@@ -5967,6 +6006,11 @@ mod tests {
         let am = &shared.account_manager;
         let id = am.list_all_accounts()[0].id;
         let (p, _shut_tx) = persister_for(cfg_path.clone(), Arc::downgrade(&shared));
+        // The server's refresh hook is wired: the writer it spawns waits on the save lock this
+        // test holds while it drives the rounds itself.
+        let p_hook = p.clone();
+        am.on_token_refresh(move |event| p_hook.schedule(event.account_id));
+        let order = p.persist_lock.clone().lock_owned().await;
 
         // at-2 → at-3 → at-4 before the writer's first round: one chain in `AccountManager`.
         tokens.rotate(am, id, "3").await;
@@ -5977,6 +6021,9 @@ mod tests {
         assert_eq!(disk_access(&cfg_path), "at-4");
         // at-4 → at-5 lands before the round settles.
         tokens.rotate(am, id, "5").await;
+        // Joining mid-round wakes the account's one writer and never spawns a second.
+        assert_eq!(p.pending.load(Ordering::Acquire), 1, "one writer per account");
+        assert_eq!(p.writers.lock().unwrap().len(), 1, "one writer per account");
         assert_eq!(p.settle(id, &plan, outcome), SaveRound::Again);
         // Round 2: the disk's at-4 is a spent link of our own chain — overwritten, never adopted.
         let plan = p.take_plan(id).unwrap();
@@ -5991,6 +6038,52 @@ mod tests {
         assert_eq!(disk.access_token.as_deref(), Some("at-5"), "the newest token is on disk");
         assert_eq!(disk.refresh_token.as_deref(), Some("rt-5"));
         assert!(!am.has_pending_token_save(id), "no secret left after the writer");
+
+        // The hooked writer then finds nothing left to save and exits.
+        drop(order);
+        wait_saves_done(&p).await;
+        assert!(p.writers.lock().unwrap().is_empty());
+        assert_eq!(disk_access(&cfg_path), "at-5");
+    }
+
+    /// Audit tp-token-chain-review-1219 (low 1): a refresh lands after the writer's last round
+    /// settled `Done` but before it releases its slot in `writers`. `schedule` still sees the
+    /// slot and only wakes the writer, so the writer must notice the new chain itself (release,
+    /// then re-check `AccountManager`, then reclaim) and carry the token to disk — or it stays
+    /// in memory only and the disk keeps a refresh token the provider has already revoked.
+    #[tokio::test]
+    async fn a_refresh_between_settle_and_slot_release_still_reaches_the_disk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tokens = RotatingTokenServer::start().await;
+        let (mut cfg, cfg_path) = grok_disk_config(tmp.path(), "at-2", "rt-2");
+        cfg.grok_token_url = Some(tokens.url.clone());
+        let shared = test_shared(cfg, cfg_path.clone(), tmp.path());
+        let am = &shared.account_manager;
+        let id = am.list_all_accounts()[0].id;
+        let (p, _shut_tx) = persister_for(cfg_path.clone(), Arc::downgrade(&shared));
+        let p_hook = p.clone();
+        am.on_token_refresh(move |event| p_hook.schedule(event.account_id));
+        let (reached, resume) = arm_release_gate(&p);
+
+        // at-2 → at-3: the writer saves at-3, settles `Done` and stops before releasing its slot.
+        tokens.rotate(am, id, "3").await;
+        within("the writer's settled round", reached).await.unwrap();
+        assert_eq!(disk_access(&cfg_path), "at-3");
+        assert!(!am.has_pending_token_save(id), "the round settled with nothing left");
+        assert!(p.writers.lock().unwrap().contains_key(&id), "the slot is not released yet");
+
+        // at-3 → at-4 lands in that window: the hook finds the slot taken and starts no writer.
+        tokens.rotate(am, id, "4").await;
+        assert!(am.has_pending_token_save(id));
+        assert_eq!(p.pending.load(Ordering::Acquire), 1, "no second writer");
+        resume.send(()).unwrap();
+
+        wait_saves_done(&p).await;
+        assert_eq!(disk_access(&cfg_path), "at-4", "the refresh in the window reached the disk");
+        let disk = load_config(&cfg_path).unwrap().unwrap().accounts[0].clone();
+        assert_eq!(disk.refresh_token.as_deref(), Some("rt-4"));
+        assert!(!am.has_pending_token_save(id), "no secret left after the writer");
+        assert!(p.writers.lock().unwrap().is_empty());
     }
 
     fn disk_access(cfg_path: &std::path::Path) -> String {
