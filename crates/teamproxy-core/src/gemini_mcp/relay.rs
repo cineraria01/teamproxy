@@ -54,10 +54,17 @@ const MAX_MODEL_SLUG_LEN: usize = 48;
 const DEFAULT_AGENT_MODEL: &str = "flash_lite";
 const FALLBACK_AGENT_MODEL: &str = "flash";
 const LOCK_TIMEOUT: Duration = Duration::from_secs(10);
-/// Plugin install/refresh/uninstall hold the shared op lock across `agy plugin validate` +
-/// `install` (+ `enable`) + `list` (each up to `DEFAULT_AGY_TIMEOUT`), so wait longer than a full
-/// multi-step run before failing a concurrent caller.
-const PLUGIN_OP_LOCK_TIMEOUT: Duration = Duration::from_secs(60);
+/// Maximum number of sequential `agy plugin ...` calls executed under the shared plugin op lock:
+/// `install_with_models` (`validate`×2 + `install` + `enable` + `list`) and
+/// `refresh_if_installed_with` (`list` + `validate`×2 + `install` + `list`) both run up to 5
+/// calls, each bounded by [`DEFAULT_AGY_TIMEOUT`].
+const MAX_LOCKED_AGY_STEPS: u32 = 5;
+const PLUGIN_OP_LOCK_SLACK: Duration = Duration::from_secs(10);
+/// Derived lock wait timeout (`MAX_LOCKED_AGY_STEPS * DEFAULT_AGY_TIMEOUT + slack`), structurally
+/// guaranteed to outlast a worst-case locked multi-step `agy` run before failing a concurrent caller.
+const PLUGIN_OP_LOCK_TIMEOUT: Duration = Duration::from_secs(
+    DEFAULT_AGY_TIMEOUT.as_secs() * (MAX_LOCKED_AGY_STEPS as u64) + PLUGIN_OP_LOCK_SLACK.as_secs(),
+);
 const MAX_AGY_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 const AGY_WAIT_POLL: Duration = Duration::from_millis(20);
 /// Check the target path plus its nearest parent folder only; a symlinked `~/.config` is allowed.
@@ -5394,5 +5401,17 @@ mod tests {
         teamproxy_testkit::wait_until_blocking("lingering agy grandchild cleaned up", || {
             !teamproxy_platform::is_process_alive(gc_pid)
         });
+    }
+
+    #[test]
+    fn plugin_op_lock_timeout_exceeds_worst_case_locked_agy_steps() {
+        // Worst-case locked sequences (`install_with_models`: validate*2 + install + enable + list;
+        // `refresh_if_installed_with`: list + validate*2 + install + list) execute 5 sequential
+        // `agy` calls bounded by `DEFAULT_AGY_TIMEOUT`.
+        let worst_case = DEFAULT_AGY_TIMEOUT * 5;
+        assert!(
+            PLUGIN_OP_LOCK_TIMEOUT > worst_case,
+            "PLUGIN_OP_LOCK_TIMEOUT ({PLUGIN_OP_LOCK_TIMEOUT:?}) must exceed worst-case 5-step agy run ({worst_case:?})"
+        );
     }
 }
