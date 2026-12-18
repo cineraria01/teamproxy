@@ -471,11 +471,49 @@ pub async fn dispatch(argv: &[String]) -> i32 {
 /// Commands whose arguments belong to the pool CLI: their `-h`/`--help` is the CLI's own.
 const PASSTHROUGH_COMMANDS: &[&str] = &["run", "resume"];
 
+const KNOWN_NON_PASSTHROUGH_COMMANDS: &[&str] = &[
+    "install",
+    "uninstall",
+    "gui",
+    "statusline",
+    "doctor",
+    "gemini-mcp",
+    "cli",
+    "self-update",
+    "server",
+    "stop",
+    "restart",
+    "login",
+    "add",
+    "import",
+    "reauth",
+    "api",
+    "status",
+    "accounts",
+    "remove",
+    "enable",
+    "disable",
+    "priority",
+    "rename",
+    "use",
+    "reload",
+    "subscription",
+    "env",
+    "byok",
+    "remote",
+];
+
 /// `cmd`'s usage when `args` ask for it with `-h`/`--help` before `--`: that command's entries
-/// of the top-level help (`self-update` and `cli` keep their own fuller text). `None` — the
-/// command runs as before — for `run`/`resume` (the pool CLI's help), without a help request,
-/// and for an unknown command (refused as unknown).
+/// of the top-level help (`self-update` and `cli` keep their own fuller text). For any known
+/// command, if no matching help entry is found, falls back to the full `help_text(pool)` instead
+/// of failing open and executing the command. `None` only for `run`/`resume` (the pool CLI's
+/// help), without a help request, or for an unknown command (refused as unknown).
 pub fn command_help(pool: PoolKind, cmd: &str, args: &[String]) -> Option<String> {
+    let text = help_text(pool);
+    command_help_from_text(pool, cmd, args, &text)
+}
+
+fn command_help_from_text(pool: PoolKind, cmd: &str, args: &[String], text: &str) -> Option<String> {
     if PASSTHROUGH_COMMANDS.contains(&cmd)
         || !before_double_dash(args).iter().any(|a| matches!(a.as_str(), "-h" | "--help"))
     {
@@ -485,11 +523,18 @@ pub fn command_help(pool: PoolKind, cmd: &str, args: &[String]) -> Option<String
         "self-update" => Some(self_update_help()),
         "cli" => Some(CLI_USAGE.to_string()),
         _ => {
-            let text = help_text(pool);
-            let entries = help_entries(&text, cmd);
-            (!entries.is_empty()).then(|| {
-                format!("사용법:\n{}\n도움말: {} --help", entries.join("\n"), pool.cli_name())
-            })
+            let entries = help_entries(text, cmd);
+            if !entries.is_empty() {
+                Some(format!(
+                    "사용법:\n{}\n도움말: {} --help",
+                    entries.join("\n"),
+                    pool.cli_name()
+                ))
+            } else if KNOWN_NON_PASSTHROUGH_COMMANDS.contains(&cmd) {
+                Some(help_text(pool))
+            } else {
+                None
+            }
         }
     }
 }
@@ -6317,6 +6362,22 @@ mod tests {
         assert_eq!(help("restart", &["--", "--help"]), None);
         assert_eq!(help("restart", &["--json"]), None);
         assert_eq!(help("start", &["--help"]), None);
+    }
+
+    #[test]
+    fn command_help_falls_back_to_full_help_when_entries_missing_for_known_command() {
+        let fallback = command_help_from_text(
+            PoolKind::Anthropic,
+            "restart",
+            &s(&["--help"]),
+            "header only without restart entry",
+        )
+        .expect("known command with --help must never fail open even if help entries are empty");
+        assert!(fallback.contains("teamclaude"), "{fallback}");
+        assert_eq!(
+            command_help_from_text(PoolKind::Anthropic, "unknown-cmd", &s(&["--help"]), ""),
+            None
+        );
     }
 
     #[test]
