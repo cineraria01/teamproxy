@@ -2749,10 +2749,10 @@ fn byok_commands_report_basic_auth_disabled_when_shared_byok_is_disabled() {
 }
 
 /// #41 + #44: `install`은 불완전한 기존 공용 BYOK 파일을 수리할 때 `created: false, repaired: true`로
-/// 구분 보고하고, `uninstall --purge`는 남은 풀 설정이 0개가 될 때만 `teamproxy-byok.json`을 삭제하며,
-/// 부분 제거 누적으로 다른 풀 링크가 0개가 되면 `teamproxy` 자체 링크도 제거한다.
+/// 구분 보고하고, 부분 제거 누적으로 다른 풀 링크가 0개가 되면 `teamproxy` 자체 링크를 제거한다.
+/// 공용 BYOK 파일(`teamproxy-byok.json`)은 2.0.40과 같게 `uninstall --purge`에서도 삭제하지 않는다.
 #[test]
-fn install_reports_repaired_shared_byok_and_cumulative_uninstall_cleans_shared_and_self_link() {
+fn install_reports_repaired_shared_byok_and_cumulative_uninstall_keeps_shared_and_cleans_self_link() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path();
     let bin_dir = home.join("bin");
@@ -2817,8 +2817,8 @@ fn install_reports_repaired_shared_byok_and_cumulative_uninstall_cleans_shared_a
     assert_eq!(un1_v["selfLink"], json!("kept_other_pools"), "{un1_v}");
     assert!(shared_path.exists(), "shared BYOK must stay while another pool config remains");
 
-    // 2nd partial uninstall --purge (codex, the last remaining pool): no pool links or configs left
-    // → selfLink is removed AND shared BYOK is purged.
+    // 2nd partial uninstall --purge (codex, the last remaining pool): no pool links left
+    // -> selfLink is removed, while shared BYOK stays intact (matching 2.0.40).
     let un2 = run(&[
         "uninstall",
         "--pools",
@@ -2833,7 +2833,10 @@ fn install_reports_repaired_shared_byok_and_cumulative_uninstall_cleans_shared_a
     assert!(un2.status.success(), "stderr: {}", String::from_utf8_lossy(&un2.stderr));
     let un2_v: Value = serde_json::from_slice(&un2.stdout).unwrap();
     assert_eq!(un2_v["selfLink"], json!("removed"), "{un2_v}");
-    assert!(!shared_path.exists(), "shared BYOK must be deleted when no pool configs remain after --purge");
+    assert!(
+        shared_path.exists(),
+        "uninstall --purge must preserve shared BYOK even after purging the last pool (matching 2.0.40)"
+    );
 }
 
 /// #42: 앞선 `remote use` / `remote use --off`가 설정만 저장하고 `RestartFailed`로 끝난 뒤
@@ -3311,10 +3314,56 @@ fn uninstall_purge_preserves_external_shared_byok_from_env() {
         .unwrap();
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(v["sharedByokRemoved"], json!(false), "{v}");
+    assert!(v.get("sharedByokRemoved").is_none(), "{v}");
     assert!(
         ext_byok.exists(),
         "uninstall --purge must never delete an external TEAMPROXY_BYOK_CONFIG file outside --config-dir"
     );
     assert_eq!(std::fs::read_to_string(&ext_byok).unwrap(), content);
+}
+
+/// 감사 3차 (1): 2.0.40과 동일하게 기본 설정 폴더에서 `uninstall --purge`를 실행해도
+/// 전역 공용 BYOK 파일(`~/.config/teamproxy-byok.json`)은 절대 삭제되지 않는다.
+#[test]
+fn uninstall_purge_in_default_config_dir_preserves_global_shared_byok() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let bin_dir = home.join("bin");
+    let default_cfg_dir = home.join(".config");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::fs::create_dir_all(&default_cfg_dir).unwrap();
+
+    let global_byok = default_cfg_dir.join("teamproxy-byok.json");
+    let content = r#"{"enabled":true,"apiKey":"byok-fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210","prefix":"/byok","minUsableAccounts":1,"maxConcurrent":2}"#;
+    std::fs::write(&global_byok, content).unwrap();
+    let claude_cfg = default_cfg_dir.join("teamclaude.json");
+    save_config_atomic(&claude_cfg, &TeamProxyConfig::create_default(PoolKind::Anthropic)).unwrap();
+
+    let out = Command::new(bin_path())
+        .args([
+            "uninstall",
+            "--pools",
+            "claude",
+            "--bin-dir",
+            bin_dir.to_str().unwrap(),
+            "--config-dir",
+            default_cfg_dir.to_str().unwrap(),
+            "--purge",
+            "--json",
+        ])
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", &default_cfg_dir)
+        .env_remove("TEAMPROXY_BYOK_CONFIG")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ok"], json!(true), "{v}");
+    assert_eq!(v["purged"], json!(true), "{v}");
+    assert!(!claude_cfg.exists(), "pool config must be purged");
+    assert!(
+        global_byok.exists(),
+        "uninstall --purge in default config dir must never delete the global shared BYOK file"
+    );
+    assert_eq!(std::fs::read_to_string(&global_byok).unwrap(), content);
 }
