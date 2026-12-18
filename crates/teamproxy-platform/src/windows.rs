@@ -335,7 +335,7 @@ fn system_powershell_exe() -> PathBuf {
     PathBuf::from("powershell.exe")
 }
 
-pub fn detect_current_scheduled_service(pool: &str) -> Option<String> {
+fn probe_current_scheduled_service_uncached(pool: &str) -> Option<String> {
     let label = default_service_label(pool);
     let query = scheduled_service_membership_query(&label);
     let out = hidden_command(system_powershell_exe())
@@ -353,6 +353,30 @@ pub fn detect_current_scheduled_service(pool: &str) -> Option<String> {
         &label,
     )
     .then_some(label)
+}
+
+pub fn detect_current_scheduled_service(pool: &str) -> Option<String> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    // Process ancestry is immutable for the lifetime of this server process: measure at most once
+    // per pool (at the top of `cmd_server`) so later calls inside async `start_proxy_server`
+    // return from memory without spawning a second PowerShell CIM query.
+    static CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(cached) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(pool)
+        .cloned()
+    {
+        return cached;
+    }
+    let measured = probe_current_scheduled_service_uncached(pool);
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(pool.to_string(), measured.clone());
+    measured
 }
 
 pub fn hand_over_service_restart(fallback: &ServiceConfig) -> Result<()> {
