@@ -1036,6 +1036,7 @@ async fn cmd_server(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
     // A binary swapped by a self-update is picked up once this server is idle (graceful
     // drain-and-restart); headless servers also run the machine-wide update check themselves.
     let launch_exe = canonical_current_exe().ok();
+    let _ = tokio::task::spawn_blocking(teamproxy_platform::cleanup_old_update_files).await;
     let auto_update = teamproxy_server::auto_update_task::spawn_headless_auto_update(pool);
 
     if let Some(ref remote_client) = cfg.client {
@@ -6261,6 +6262,11 @@ async fn self_update_apply(
         let err = UpdateError::new(UpdateFailureKind::UnsupportedPath, unsupported_reason_message(reason));
         return self_update_failed(&err, Some(reason), as_json, true);
     }
+    let cleanup_target = target.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        teamproxy_platform::cleanup_old_update_files_for_target(&cleanup_target);
+    })
+    .await;
 
     let cancel = Arc::new(AtomicBool::new(false));
     let signal_task = cancel_on_shutdown_signal(cancel.clone(), "업데이트를 취소합니다…");
@@ -7762,5 +7768,38 @@ mod tests {
         assert_eq!(fake.call_count("spawn"), 1);
         assert_eq!(*fake.spawned_bins.lock().unwrap(), vec![new_bin]);
         assert_eq!(fake.listeners.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn self_update_apply_cleans_up_old_leftovers_in_target_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_path = dir.path().join("teamproxy");
+        std::fs::write(&bin_path, b"bin").unwrap();
+        let old_temp = dir.path().join(".teamproxy.new-1000000000-deadbeef");
+        let old_win = dir.path().join("teamproxy.exe.old-1000000000-abcd1234");
+        let keep_file = dir.path().join("notes.txt");
+        std::fs::write(&old_temp, b"stale temp").unwrap();
+        std::fs::write(&old_win, b"stale old").unwrap();
+        std::fs::write(&keep_file, b"keep").unwrap();
+
+        let target = SelfUpdateTarget::LinuxStaticCli {
+            bin_path: bin_path.clone(),
+            arch: "x86_64".to_string(),
+        };
+        let port = teamproxy_testkit::closed_port();
+        let cfg = ReleaseSourceConfig {
+            repo: RELEASE_REPO.to_string(),
+            api_base: format!("http://127.0.0.1:{port}"),
+            web_base: format!("http://127.0.0.1:{port}"),
+            public_keys: vec![teamproxy_core::updater::RELEASE_PUBLIC_KEY_B64.to_string()],
+            allow_loopback_for_test: true,
+        };
+
+        let _ = self_update_apply(&cfg, &target, false, true).await;
+
+        assert!(!old_temp.exists(), "old .new-* leftover must be cleaned up by self_update_apply");
+        assert!(!old_win.exists(), "old .old-* leftover must be cleaned up by self_update_apply");
+        assert!(keep_file.exists(), "unrelated files must never be removed");
+        assert!(bin_path.exists(), "installed binary must stay intact");
     }
 }

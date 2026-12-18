@@ -3062,3 +3062,64 @@ fn start_daemon_refuses_host_override_when_verified_server_already_running() {
         "error must explain --host override cannot apply to running server and suggest restart: {body}"
     );
 }
+
+/// #160: CLI/헤드리스 서버 기동 시 설치 폴더의 오래된 자체 업데이트 잔재(`.new-*`/`.old-*`)를 정리한다.
+#[test]
+fn server_startup_cleans_up_old_self_update_leftovers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let bin_dir = home.join("install-bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let real_bin = std::path::Path::new(bin_path());
+    let bin_name = real_bin.file_name().unwrap();
+    let installed_bin = bin_dir.join(bin_name);
+    if std::fs::hard_link(real_bin, &installed_bin).is_err() {
+        std::fs::copy(real_bin, &installed_bin).unwrap();
+    }
+
+    let old_temp = bin_dir.join(".teamproxy.new-1000000000-deadbeef");
+    let old_win = bin_dir.join("teamproxy.exe.old-1000000000-abcd1234");
+    let keep_file = bin_dir.join("notes.txt");
+    std::fs::write(&old_temp, b"stale temp").unwrap();
+    std::fs::write(&old_win, b"stale old").unwrap();
+    std::fs::write(&keep_file, b"keep").unwrap();
+
+    let cfg_path = home.join("teamclaude.json");
+    let mut cfg = lifecycle_config(PoolKind::Anthropic);
+    cfg.proxy.port = closed_port();
+    save_config_atomic(&cfg_path, &cfg).unwrap();
+    let _guard = ServerGuard::new(home, &cfg_path);
+    let cfg_s = cfg_path.to_str().unwrap();
+
+    let mut server = Command::new(&installed_bin)
+        .args(["claude", "server", "--port", "0", "--config", cfg_s])
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("TEAMCLAUDE_CONFIG", &cfg_path)
+        .env("TEAMPROXY_BYOK_CONFIG", home.join("teamproxy-byok.json"))
+        .env_remove("TEAMCLAUDE_PROVIDER")
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    wait_until_blocking("server writes .server.json or exits", || {
+        teamproxy_core::config::read_server_state(&cfg_path).is_some()
+            || matches!(server.try_wait(), Ok(Some(_)) | Err(_))
+    });
+    assert!(
+        teamproxy_core::config::read_server_state(&cfg_path).is_some(),
+        "server should start cleanly"
+    );
+
+    let stop = run_lifecycle(home, &cfg_path, &["stop", "--json", "--config", cfg_s]);
+    assert!(stop.status.success(), "stop failed: {}", String::from_utf8_lossy(&stop.stderr));
+    let _ = wait_child(server);
+
+    assert!(!old_temp.exists(), "old .new-* leftover must be cleaned up on server startup");
+    assert!(!old_win.exists(), "old .old-* leftover must be cleaned up on server startup");
+    assert!(keep_file.exists(), "unrelated files must never be removed");
+    assert!(installed_bin.exists(), "running binary must stay intact");
+}

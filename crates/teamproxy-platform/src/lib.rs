@@ -3228,20 +3228,33 @@ pub fn relaunch_self_app(target: &SelfUpdateTarget) -> Result<()> {
     }
 }
 
+/// Remove leftovers of earlier swaps in the directories owned by `target` (for callers that
+/// already resolved a `SelfUpdateTarget`); errors ignored.
+pub fn cleanup_old_update_files_for_target(target: &SelfUpdateTarget) {
+    cleanup_old_update_files_inner(None, target);
+}
+
 /// Remove leftovers of earlier swaps next to the running exe (Windows `*.exe.old`, stale
 /// `.<name>.new-*` temps, macOS `.TeamProxy.app.stage-*`); errors ignored.
 pub fn cleanup_old_update_files() {
     let Ok(exe) = std::env::current_exe() else { return };
     let exe = resolve_self_exe(exe);
     let target = inspect_self_update_target_for(&exe);
-    let replace_paths = self_update_replace_paths(&target);
+    cleanup_old_update_files_inner(Some(&exe), &target);
+}
+
+fn cleanup_old_update_files_inner(exe: Option<&Path>, target: &SelfUpdateTarget) {
+    let replace_paths = self_update_replace_paths(target);
     let extra_owned: Vec<String> = replace_paths
         .iter()
         .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
         .filter(|n| !SELF_UPDATE_FILE_NAMES.contains(&n.as_str()))
         .collect();
     let extra_refs: Vec<&str> = extra_owned.iter().map(String::as_str).collect();
-    let mut dirs = vec![parent_dir(&exe)];
+    let mut dirs = Vec::new();
+    if let Some(exe) = exe {
+        dirs.push(parent_dir(exe));
+    }
     for dir in replace_paths.iter().map(|p| parent_dir(p)) {
         if !dirs.contains(&dir) {
             dirs.push(dir);
