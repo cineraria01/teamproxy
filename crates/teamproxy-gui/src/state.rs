@@ -7199,6 +7199,73 @@ mod tests {
     }
 
     #[test]
+    fn gemini_accounts_scan_disabled_in_antigravity_shows_non_error_notice_toast() {
+        use crate::backend::{ScanMcpSetup, ScanRelaySetup};
+
+        let mut st = AppState::initial();
+        let _ = st.update(Message::SelectPool(PoolKind::Agy));
+        let disabled_reg = Registration::Registered {
+            current: true,
+            disabled: true,
+        };
+        let initial_relay = sample_relay(true, true, true);
+        let _ = st.update(Message::GeminiMcpStatusLoaded(
+            1,
+            Box::new(GeminiMcpStatusVm {
+                registration: Ok(Some(disabled_reg.clone())),
+                ego_installed: true,
+                accounts: Ok(Vec::new()),
+                relay: initial_relay,
+                relay_default: RelaySessionState::default(),
+            }),
+        ));
+
+        let acc = sample_gemini_account("Profile A", "알파", 1, true);
+        let mut refreshed_relay = sample_relay(true, true, true);
+        refreshed_relay.model_commands = vec![
+            "/gemini-web-auto".to_string(),
+            "/gemini-web-carbon".to_string(),
+            "/gemini-web-neon".to_string(),
+        ];
+
+        let _ = st.update(Message::GeminiAccountsScan);
+        let _ = st.update(Message::GeminiAccountsScanFinished(
+            GeminiAccountsScanOutcome::Done {
+                accounts: vec![acc.clone()],
+                ready: 1,
+                needs_login: 0,
+                failed: 0,
+                registration: Some(Ok(Some(disabled_reg.clone()))),
+                relay: Some(Box::new(refreshed_relay.clone())),
+                setup: Some(GeminiScanSetupOutcome {
+                    mcp: ScanMcpSetup::DisabledInAntigravity,
+                    relay: Some(ScanRelaySetup::Refreshed { model_commands: 3 }),
+                }),
+            },
+        ));
+
+        assert_eq!(st.gemini_mcp.accounts, Some(Ok(vec![acc])));
+        assert_eq!(st.gemini_mcp.registration, Some(Ok(Some(disabled_reg))));
+        assert_eq!(st.gemini_mcp.relay, Some(refreshed_relay));
+        assert_eq!(
+            st.gemini_mcp.relay_default,
+            Some(RelaySessionState::default()),
+            "scan must never touch always-relay default"
+        );
+        let toast = st.toast.as_ref().unwrap();
+        assert!(!toast.is_error, "disabled MCP toast must not be an error: {}", toast.message);
+        assert!(
+            !toast.message.contains("실패"),
+            "disabled MCP toast must not report failure: {}",
+            toast.message
+        );
+        assert_eq!(
+            toast.message,
+            "계정 1개 · MCP는 Antigravity에서 꺼 둠(직접 켜기 필요) · 명령 갱신(3개)"
+        );
+    }
+
+    #[test]
     fn account_toggle_and_priority_move_guard_against_double_click() {
         let mut st = AppState::initial();
         let _ = st.update(Message::SelectPool(PoolKind::Agy));

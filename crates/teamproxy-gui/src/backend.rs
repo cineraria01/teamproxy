@@ -5159,8 +5159,11 @@ pub enum ScanMcpSetup {
     /// Existing TeamProxy entry pointed to another binary; re-registered via
     /// `write_gemini_registration`.
     Reregistered,
-    /// Failed or remained inactive (conflict, broken JSON, symlink, missing CLI, or disabled in
-    /// Antigravity). Error text is scrubbed via `scrub_gemini_error`.
+    /// Registered for this binary, but turned off in Antigravity (`"disabled": true`).
+    /// Treated as a non-error user switch: never overwritten and does not stop relay setup.
+    DisabledInAntigravity,
+    /// Failed or remained inactive (conflict, broken JSON, symlink, or missing CLI).
+    /// Error text is scrubbed via `scrub_gemini_error`.
     Failed(String),
 }
 
@@ -5412,6 +5415,9 @@ pub(crate) fn format_gemini_scan_summary(
                 ScanMcpSetup::AlreadyConfigured => parts.push("MCP 이미 등록됨".to_string()),
                 ScanMcpSetup::Registered => parts.push("MCP 등록함".to_string()),
                 ScanMcpSetup::Reregistered => parts.push("MCP 다시 등록함".to_string()),
+                ScanMcpSetup::DisabledInAntigravity => {
+                    parts.push("MCP는 Antigravity에서 꺼 둠(직접 켜기 필요)".to_string())
+                }
                 ScanMcpSetup::Failed(_) => unreachable!(),
             }
             if let Some(relay_step) = relay {
@@ -5474,9 +5480,11 @@ pub(crate) fn format_gemini_usage_refresh_summary(
 ///
 /// Reuses the exact card paths (`read_gemini_registration`, `write_gemini_registration`,
 /// `gemini_relay::status`, `gemini_relay::install`, `gemini_relay::refresh_if_installed`).
-/// Stops immediately when `ready == 0` or when MCP registration fails / stays inactive,
-/// skips relay when `agy` is absent, scrubs all error text with `scrub_gemini_error`,
-/// and never touches `gemini-relay-default.json`.
+/// Stops immediately when `ready == 0` or when MCP registration fails (conflict, broken JSON,
+/// symlink, or missing CLI); when our entry is already current but turned off in Antigravity
+/// (`"disabled": true`), leaves it untouched, reports `ScanMcpSetup::DisabledInAntigravity`, and
+/// continues to the relay step; skips relay when `agy` is absent, scrubs all error text with
+/// `scrub_gemini_error`, and never touches `gemini-relay-default.json`.
 pub(crate) fn run_gemini_scan_setup_with(
     ready: usize,
     mcp_path: &Path,
@@ -5518,6 +5526,10 @@ pub(crate) fn run_gemini_scan_setup_with(
             Some(Ok(Some(reg.clone()))),
             ScanMcpSetup::AlreadyConfigured,
         ),
+        Ok(Some(reg @ Registration::Registered { current: true, disabled: true })) => (
+            Some(Ok(Some(reg.clone()))),
+            ScanMcpSetup::DisabledInAntigravity,
+        ),
         _ => {
             let was_outdated = matches!(
                 current_reg,
@@ -5531,6 +5543,10 @@ pub(crate) fn run_gemini_scan_setup_with(
                     } else {
                         ScanMcpSetup::Registered
                     },
+                ),
+                Ok(Some(after @ Registration::Registered { current: true, disabled: true })) => (
+                    Some(Ok(Some(after))),
+                    ScanMcpSetup::DisabledInAntigravity,
                 ),
                 Ok(Some(after)) => {
                     let reason = scrub_gemini_error(after.label_ko(), &mcp_sensitive, "MCP 설정");
@@ -9362,7 +9378,7 @@ mod tests {
     }
 
     #[test]
-    fn gemini_scan_setup_stops_before_relay_on_mcp_conflict_broken_json_symlink_or_disabled() {
+    fn gemini_scan_setup_stops_before_relay_on_mcp_conflict_broken_json_symlink_or_missing_cli() {
         let dir = unique_temp_dir("gemini-scan-mcp-fail");
         let _guard = TempDirGuard(dir.clone());
         let cfg_dir = dir.join("config");
@@ -9468,50 +9484,7 @@ mod tests {
             );
         }
 
-        // 4) Entry disabled in Antigravity (`disabled: true`): core register keeps disabled flag,
-        //    so setup does not lie as registered and stops before relay.
-        let disabled_path = dir.join("disabled").join("mcp_config.json");
-        std::fs::create_dir_all(disabled_path.parent().unwrap()).unwrap();
-        let disabled_body = serde_json::json!({
-            "mcpServers": {
-                gemini_registration::SERVER_NAME: {
-                    "command": exe.to_str().unwrap(),
-                    "args": gemini_registration::SERVE_ARGS,
-                    "disabled": true,
-                }
-            }
-        })
-        .to_string();
-        std::fs::write(&disabled_path, &disabled_body).unwrap();
-        let run_disabled = run_gemini_scan_setup_with(
-            2,
-            &disabled_path,
-            Some(&exe),
-            &[cfg_dir.as_path()],
-            || {
-                relay_touched.set(relay_touched.get() + 1);
-                gemini_relay::status_with(&cfg_dir, true, None)
-            },
-            |_| unreachable!(),
-            |_| unreachable!(),
-        );
-        assert_eq!(relay_touched.get(), 0);
-        assert_eq!(
-            run_disabled.registration,
-            Some(Ok(Some(Registration::Registered {
-                current: true,
-                disabled: true,
-            })))
-        );
-        let (disabled_line, is_err) =
-            format_gemini_scan_summary(2, 0, 0, run_disabled.setup.as_ref());
-        assert!(is_err);
-        assert!(
-            disabled_line.contains("MCP 등록 실패:") && disabled_line.contains("Antigravity에서 꺼 둠"),
-            "{disabled_line}"
-        );
-
-        // 5) Missing TeamProxy CLI -> fails MCP step without attempting relay.
+        // 4) Missing TeamProxy CLI -> fails MCP step without attempting relay.
         let missing_cli_path = dir.join("no-cli").join("mcp_config.json");
         let run_no_cli = run_gemini_scan_setup_with(
             1,
@@ -9533,6 +9506,149 @@ mod tests {
         assert!(
             no_cli_line.contains("MCP 등록 실패:") && no_cli_line.contains("TeamProxy CLI"),
             "{no_cli_line}"
+        );
+        assert!(!default_path.exists());
+    }
+
+    #[test]
+    fn gemini_scan_setup_disabled_in_antigravity_preserves_entry_and_continues_relay() {
+        let dir = unique_temp_dir("gemini-scan-disabled-in-agy");
+        let _guard = TempDirGuard(dir.clone());
+        let cfg_dir = dir.join("config");
+        let exe = dir.join("bin").join("teamproxy");
+        let models = sample_scan_models();
+        let default_path = gemini_relay::relay_default_path(&cfg_dir);
+
+        let disabled_path = dir.join("disabled").join("mcp_config.json");
+        std::fs::create_dir_all(disabled_path.parent().unwrap()).unwrap();
+        let disabled_sentinel = format!(
+            "{}   \n",
+            serde_json::json!({
+                "mcpServers": {
+                    gemini_registration::SERVER_NAME: {
+                        "command": exe.to_str().unwrap(),
+                        "args": gemini_registration::SERVE_ARGS,
+                        "disabled": true,
+                        "env": { "KEEP": "1" },
+                    }
+                }
+            })
+        );
+        std::fs::write(&disabled_path, &disabled_sentinel).unwrap();
+
+        // 1) Relay already installed & enabled: keeps disabled MCP untouched and refreshes relay.
+        let runner = FakeAgyRunner::new(false, false);
+        gemini_relay::install_with_models(&cfg_dir, &exe, &runner, &models).unwrap();
+        let mut install_calls = 0usize;
+        let mut refresh_calls = 0usize;
+        let run = run_gemini_scan_setup_with(
+            2,
+            &disabled_path,
+            Some(&exe),
+            &[cfg_dir.as_path()],
+            || gemini_relay::status_with(&cfg_dir, true, Some(&runner)),
+            |exe_path| {
+                install_calls += 1;
+                gemini_relay::install_with_models(&cfg_dir, exe_path, &runner, &models)
+            },
+            |exe_path| {
+                refresh_calls += 1;
+                gemini_relay::refresh_if_installed_with(&cfg_dir, exe_path, &runner, &models)
+            },
+        );
+        assert_eq!(install_calls, 0);
+        assert_eq!(refresh_calls, 1, "relay refresh must continue when MCP is disabled in Antigravity");
+        assert_eq!(
+            std::fs::read_to_string(&disabled_path).unwrap(),
+            disabled_sentinel,
+            "disabled MCP config must stay byte-for-byte unchanged"
+        );
+        assert_eq!(
+            run.registration,
+            Some(Ok(Some(Registration::Registered {
+                current: true,
+                disabled: true,
+            })))
+        );
+        let setup = run.setup.as_ref().expect("setup outcome present");
+        assert!(!setup.has_error(), "disabled MCP must not be reported as error: {setup:?}");
+        assert_eq!(
+            *setup,
+            GeminiScanSetupOutcome {
+                mcp: ScanMcpSetup::DisabledInAntigravity,
+                relay: Some(ScanRelaySetup::Refreshed { model_commands: 2 }),
+            }
+        );
+        let (line, is_err) = format_gemini_scan_summary(2, 0, 0, Some(setup));
+        assert!(!is_err, "summary must not be an error: {line}");
+        assert!(!line.contains("실패"), "summary must not mention failure: {line}");
+        assert_eq!(
+            line,
+            "계정 2개 · MCP는 Antigravity에서 꺼 둠(직접 켜기 필요) · 명령 갱신(2개)"
+        );
+
+        // 2) Relay not installed yet: keeps disabled MCP untouched and installs relay.
+        let cfg_dir_fresh = dir.join("config-fresh");
+        let runner_fresh = FakeAgyRunner::new(false, false);
+        let mut fresh_install_calls = 0usize;
+        let mut fresh_refresh_calls = 0usize;
+        let run_install = run_gemini_scan_setup_with(
+            2,
+            &disabled_path,
+            Some(&exe),
+            &[cfg_dir_fresh.as_path()],
+            || gemini_relay::status_with(&cfg_dir_fresh, true, Some(&runner_fresh)),
+            |exe_path| {
+                fresh_install_calls += 1;
+                gemini_relay::install_with_models(&cfg_dir_fresh, exe_path, &runner_fresh, &models)
+            },
+            |exe_path| {
+                fresh_refresh_calls += 1;
+                gemini_relay::refresh_if_installed_with(&cfg_dir_fresh, exe_path, &runner_fresh, &models)
+            },
+        );
+        assert_eq!(fresh_install_calls, 1, "relay install must continue when MCP is disabled in Antigravity");
+        assert_eq!(fresh_refresh_calls, 0);
+        assert_eq!(
+            std::fs::read_to_string(&disabled_path).unwrap(),
+            disabled_sentinel,
+            "disabled MCP config must stay byte-for-byte unchanged"
+        );
+        let setup_install = run_install.setup.as_ref().expect("setup outcome present");
+        assert!(!setup_install.has_error());
+        assert_eq!(
+            *setup_install,
+            GeminiScanSetupOutcome {
+                mcp: ScanMcpSetup::DisabledInAntigravity,
+                relay: Some(ScanRelaySetup::Installed { model_commands: 2 }),
+            }
+        );
+        let (install_line, is_err) = format_gemini_scan_summary(2, 0, 0, Some(setup_install));
+        assert!(!is_err);
+        assert_eq!(
+            install_line,
+            "계정 2개 · MCP는 Antigravity에서 꺼 둠(직접 켜기 필요) · 중계 설치함(명령 2개)"
+        );
+
+        // 3) Relay refresh failure while MCP is disabled: still reports the relay error accurately.
+        let run_relay_err = run_gemini_scan_setup_with(
+            2,
+            &disabled_path,
+            Some(&exe),
+            &[cfg_dir.as_path()],
+            || gemini_relay::status_with(&cfg_dir, true, Some(&runner)),
+            |_| unreachable!("installed relay must refresh rather than install"),
+            |_| anyhow::bail!("agy plugin refresh failed"),
+        );
+        let setup_relay_err = run_relay_err.setup.as_ref().expect("setup outcome present");
+        assert!(setup_relay_err.has_error());
+        assert_eq!(setup_relay_err.mcp, ScanMcpSetup::DisabledInAntigravity);
+        let (err_line, is_err) = format_gemini_scan_summary(2, 0, 0, Some(setup_relay_err));
+        assert!(is_err);
+        assert!(
+            err_line.contains("MCP는 Antigravity에서 꺼 둠(직접 켜기 필요)")
+                && err_line.contains("중계 명령 갱신 실패:"),
+            "{err_line}"
         );
         assert!(!default_path.exists());
     }
