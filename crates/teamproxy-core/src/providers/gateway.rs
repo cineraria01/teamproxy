@@ -175,14 +175,13 @@ pub fn join_gateway_upstream_url(base_url: &str, request_target: &str) -> Result
     }
 
     check_gateway_request_target(request_target)?;
-    let target = request_target.split('#').next().unwrap_or("");
-    let (req_path, req_query) = match target.split_once('?') {
+    let (req_path, req_query) = match request_target.split_once('?') {
         Some((p, q)) => (p, Some(q)),
-        None => (target, None),
+        None => (request_target, None),
     };
     if gateway_path_escapes(url.path()) {
         return Err(anyhow!(
-            "게이트웨이 경로에 `.`·`..` 세그먼트나 인코딩된 `.`·`/`·`\\`(%2e·%2f·%5c)를 쓸 수 없습니다."
+            "게이트웨이 경로에 `.`·`..` 세그먼트, `;` 파라미터, 인코딩된 `.`·`/`·`\\`·`%`(%2e·%2f·%5c·%25)를 쓸 수 없습니다."
         ));
     }
     let base_segments: Vec<&str> = url.path().split('/').filter(|s| !s.is_empty()).collect();
@@ -230,23 +229,28 @@ pub fn check_gateway_request_target(request_target: &str) -> Result<()> {
     if request_target.chars().any(char::is_control) {
         return Err(anyhow!("게이트웨이 요청 경로에 제어 문자를 쓸 수 없습니다."));
     }
-    let target = request_target.split('#').next().unwrap_or("");
-    let req_path = target.split_once('?').map_or(target, |(p, _)| p);
+    if request_target.contains('#') {
+        return Err(anyhow!("게이트웨이 요청 경로에 `#` 프래그먼트를 쓸 수 없습니다."));
+    }
+    let req_path = request_target.split_once('?').map_or(request_target, |(p, _)| p);
     if gateway_path_escapes(req_path) {
         return Err(anyhow!(
-            "게이트웨이 경로에 `.`·`..` 세그먼트나 인코딩된 `.`·`/`·`\\`(%2e·%2f·%5c)를 쓸 수 없습니다."
+            "게이트웨이 경로에 `.`·`..` 세그먼트, `;` 파라미터, 인코딩된 `.`·`/`·`\\`·`%`(%2e·%2f·%5c·%25)를 쓸 수 없습니다."
         ));
     }
     Ok(())
 }
 
 /// A path that could climb out of the gateway base path once joined or re-decoded upstream: a
-/// `.`/`..` segment, a raw `\`, or a percent-encoded `.`, `/` or `\` (`%2e`, `%2f`, `%5c`, any
-/// letter case).
+/// `.`/`..` segment, a raw `\` or `;` matrix parameter, or a percent-encoded `.`, `/`, `\`, `;`,
+/// or `%` (double encoding such as `%252e`, `%252f`, `%255c`, any letter case).
 fn gateway_path_escapes(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     path.contains('\\')
-        || ["%2e", "%2f", "%5c"].iter().any(|enc| lower.contains(enc))
+        || path.contains(';')
+        || ["%2e", "%2f", "%5c", "%25", "%3b"]
+            .iter()
+            .any(|enc| lower.contains(enc))
         || path.split('/').any(|seg| seg == "." || seg == "..")
 }
 
@@ -472,6 +476,38 @@ mod tests {
         assert_eq!(
             join_gateway_upstream_url(base, "/v1/files/.well").unwrap(),
             "https://openrouter.ai/api/v1/files/.well"
+        );
+    }
+
+    #[test]
+    fn gateway_join_refuses_double_encoding_matrix_params_and_fragments() {
+        let base = "https://openrouter.ai/api";
+        for target in [
+            "/v1/%252e%252e/admin",
+            "/v1/%252E%252E/admin",
+            "/v1/%252fadmin",
+            "/v1/%255cadmin",
+            "/v1/..;foo/admin",
+            "/v1/models;v=1",
+            "/v1/models#frag",
+            "/v1/models?a=1#frag",
+        ] {
+            assert!(
+                check_gateway_request_target(target).is_err(),
+                "check_gateway_request_target must refuse {target:?}"
+            );
+            assert!(
+                join_gateway_upstream_url(base, target).is_err(),
+                "join_gateway_upstream_url must refuse {target:?}"
+            );
+        }
+        // Double-encoded escape or matrix param in the configured base URL path is also refused.
+        assert!(join_gateway_upstream_url("https://gw.example/v1/%252fadmin", "/v1/models").is_err());
+        assert!(join_gateway_upstream_url("https://gw.example/v1;x=1", "/v1/models").is_err());
+        // Query string may still contain `;` or `%25` (only pathname and raw `#` are restricted).
+        assert_eq!(
+            join_gateway_upstream_url(base, "/v1/models?q=a;b&pct=%2520").unwrap(),
+            "https://openrouter.ai/api/v1/models?q=a;b&pct=%2520"
         );
     }
 
