@@ -680,9 +680,10 @@ fn is_executable_file(path: &Path) -> bool {
 
 pub fn remove_multicall_link(bin_dir: &Path, alias_name: &str) -> Result<bool> {
     let link_path = multicall_link_path(bin_dir, alias_name);
-    // Only the symlink `create_multicall_link` makes is ours: a real file of that name (another
-    // install, the binary itself) is never deleted.
-    if link_path.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
+    // Only a symlink targeting TeamProxy is ours: a real file or foreign symlink is never deleted.
+    if link_path.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink())
+        && crate::symlink_targets_teamproxy(&link_path)
+    {
         fs::remove_file(&link_path)?;
         return Ok(true);
     }
@@ -1753,6 +1754,12 @@ mod tests {
         assert!(real.exists());
         // Nothing there: no-op.
         assert!(!remove_multicall_link(&dir, "teamclaude").unwrap());
+        // A foreign symlink is never removed.
+        let foreign = dir.join("unrelated-tool");
+        fs::write(&foreign, b"foreign").unwrap();
+        symlink(&foreign, dir.join("teamclaude")).unwrap();
+        assert!(!remove_multicall_link(&dir, "teamclaude").unwrap());
+        assert!(dir.join("teamclaude").symlink_metadata().is_ok());
         let _ = fs::remove_dir_all(&dir);
     }
 

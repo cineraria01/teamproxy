@@ -131,6 +131,44 @@ pub(crate) fn render_multicall_shim(target: &Path, prefix: &str) -> Result<Strin
     ))
 }
 
+/// `true` when `content` is a TeamProxy-generated multicall `.cmd` launcher shim (current
+/// `TEAMPROXY_PREV_CP` + `TEAMPROXY_RC` layout, or an older minimal two-line `@echo off` +
+/// quoted `teamproxy*.exe ... %*` shim). Foreign `.cmd` files return `false` so `uninstall`
+/// and `install` never delete or overwrite another program's wrapper.
+pub(crate) fn is_teamproxy_multicall_shim(content: &str) -> bool {
+    let lines: Vec<&str> = content
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let Some(first) = lines.first() else {
+        return false;
+    };
+    if !first.eq_ignore_ascii_case("@echo off") {
+        return false;
+    }
+    fn quoted_target_of(line: &str) -> Option<&str> {
+        let rest = line.strip_prefix('"')?;
+        let end = rest.find('"')?;
+        let after = rest[end + 1..].trim();
+        let has_forward_args = after == "%*" || after.ends_with(" %*");
+        has_forward_args.then_some(&rest[..end])
+    }
+    let has_modern_markers = lines.iter().any(|l| l.contains("TEAMPROXY_PREV_CP"))
+        && lines.iter().any(|l| l.contains("TEAMPROXY_RC"));
+    if has_modern_markers {
+        return lines.iter().any(|l| quoted_target_of(l).is_some());
+    }
+    // Legacy minimal 2-line shim: `@echo off` + `"<path to teamproxy>" [prefix] %*`.
+    if lines.len() == 2 {
+        if let Some(target) = quoted_target_of(lines[1]) {
+            let file_name = target.rsplit(['\\', '/']).next().unwrap_or(target);
+            return crate::is_teamproxy_binary_name(file_name);
+        }
+    }
+    false
+}
+
 /// UTF-16LE with a BOM: what `schtasks /Create /XML` (whose XML declares `encoding="UTF-16"`) and
 /// `wscript` both read without depending on the system ANSI code page.
 pub(crate) fn encode_utf16le_bom(text: &str) -> Vec<u8> {
@@ -508,6 +546,28 @@ mod tests {
         assert!(bare.contains("\"C:\\bin\\teamproxy.exe\" %*\r\n"));
         for bad in ["C:\\bin\\a\r\ncalc.exe", "C:\\bin\\a\"&calc&\".exe", "C:\\bin\\a\0.exe"] {
             assert!(render_multicall_shim(Path::new(bad), "claude").is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn is_teamproxy_multicall_shim_matches_only_our_shims() {
+        let modern =
+            render_multicall_shim(Path::new(r"C:\Users\홍길동\.local\bin\teamproxy.exe"), "claude").unwrap();
+        assert!(is_teamproxy_multicall_shim(&modern));
+        let bare = render_multicall_shim(Path::new(r"C:\bin\teamproxy.exe"), "").unwrap();
+        assert!(is_teamproxy_multicall_shim(&bare));
+        let legacy_two_line = "@echo off\r\n\"C:\\Users\\u\\teamproxy.exe\" codex %*\r\n";
+        assert!(is_teamproxy_multicall_shim(legacy_two_line));
+
+        for foreign in [
+            "",
+            "@echo off\r\n",
+            "@echo off\r\necho hello\r\n",
+            "@echo off\r\n\"C:\\Program Files\\OtherTool\\tool.exe\" %*\r\n",
+            "rem not a shim\r\nset TEAMPROXY_PREV_CP=65001\r\nset TEAMPROXY_RC=0\r\n",
+            "@echo off\r\nset TEAMPROXY_PREV_CP=65001\r\nset TEAMPROXY_RC=0\r\necho no target\r\n",
+        ] {
+            assert!(!is_teamproxy_multicall_shim(foreign), "must reject foreign shim: {foreign:?}");
         }
     }
 

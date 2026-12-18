@@ -1,10 +1,10 @@
 #![cfg(target_os = "windows")]
 
 use crate::windows_render::{
-    cmd_env_value, encode_utf16le_bom, parse_task_state, parse_whoami_sid, parse_win_process,
-    render_multicall_shim, render_server_cmd, render_server_vbs, render_task_xml,
-    task_process_query, task_state_query, win_process_query, win_start_token, win_start_token_for,
-    TaskState, WinProcessInfo,
+    cmd_env_value, encode_utf16le_bom, is_teamproxy_multicall_shim, parse_task_state,
+    parse_whoami_sid, parse_win_process, render_multicall_shim, render_server_cmd,
+    render_server_vbs, render_task_xml, task_process_query, task_state_query, win_process_query,
+    win_start_token, win_start_token_for, TaskState, WinProcessInfo,
 };
 use crate::{ProcessIdentity, ServiceConfig, ServiceStatus};
 use anyhow::{anyhow, Context, Result};
@@ -523,11 +523,20 @@ pub fn create_multicall_link(target_bin: &Path, bin_dir: &Path, alias_name: &str
 
 pub fn remove_multicall_link(bin_dir: &Path, alias_name: &str) -> Result<bool> {
     let shim_path = multicall_link_path(bin_dir, alias_name);
-    if shim_path.exists() {
-        fs::remove_file(&shim_path)?;
-        return Ok(true);
+    let Ok(meta) = shim_path.symlink_metadata() else {
+        return Ok(false);
+    };
+    if !meta.file_type().is_file() {
+        return Ok(false);
     }
-    Ok(false)
+    let Ok(content) = fs::read_to_string(&shim_path) else {
+        return Ok(false);
+    };
+    if !is_teamproxy_multicall_shim(&content) {
+        return Ok(false);
+    }
+    fs::remove_file(&shim_path)?;
+    Ok(true)
 }
 
 pub fn resolve_binary_in_path(name: &str) -> Option<PathBuf> {

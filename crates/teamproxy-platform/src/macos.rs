@@ -664,9 +664,10 @@ fn is_executable_file(path: &Path) -> bool {
 
 pub fn remove_multicall_link(bin_dir: &Path, alias_name: &str) -> Result<bool> {
     let link_path = multicall_link_path(bin_dir, alias_name);
-    // Only the symlink `create_multicall_link` makes is ours: a real file of that name (another
-    // install, the binary itself) is never deleted.
-    if link_path.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
+    // Only a symlink targeting TeamProxy is ours: a real file or foreign symlink is never deleted.
+    if link_path.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink())
+        && crate::symlink_targets_teamproxy(&link_path)
+    {
         fs::remove_file(&link_path)?;
         return Ok(true);
     }
@@ -1722,6 +1723,45 @@ mod tests {
         symlink(&other, &link).unwrap();
         create_multicall_link(&target, &bin, "teamclaude").unwrap();
         assert_eq!(fs::read_link(&link).unwrap(), target);
+    }
+
+    #[test]
+    fn foreign_symlinks_are_protected_from_self_link_and_multicall_removal() {
+        let dir = fresh_dir("foreign-symlink");
+        let bin = dir.0.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let foreign_target = dir.0.join("unrelated-tool");
+        fs::write(&foreign_target, b"foreign").unwrap();
+        let foreign_self = bin.join("teamproxy");
+        symlink(&foreign_target, &foreign_self).unwrap();
+        let our_exe = dir.0.join("app").join("teamproxy");
+        fs::create_dir_all(our_exe.parent().unwrap()).unwrap();
+        fs::write(&our_exe, b"ours").unwrap();
+
+        assert!(
+            !crate::self_link_removable_at(&foreign_self, &foreign_self),
+            "foreign symlink must not be removable"
+        );
+        assert_eq!(
+            crate::plan_self_link_at(&our_exe, &foreign_self, &foreign_self),
+            crate::SelfLinkPlan::KeepExistingBinary,
+            "foreign symlink must not be overwritten by self-link install"
+        );
+        assert!(
+            !remove_multicall_link(&bin, "teamproxy").unwrap(),
+            "remove_multicall_link must leave foreign symlink untouched"
+        );
+        assert_eq!(fs::read_link(&foreign_self).unwrap(), foreign_target);
+
+        let foreign_alias = bin.join("teamclaude");
+        symlink(&foreign_target, &foreign_alias).unwrap();
+        assert!(
+            create_multicall_link(&our_exe, &bin, "teamclaude").is_err(),
+            "create_multicall_link must refuse to overwrite a foreign symlink"
+        );
+        assert_eq!(fs::read_link(&foreign_alias).unwrap(), foreign_target);
+        assert!(!remove_multicall_link(&bin, "teamclaude").unwrap());
+        assert_eq!(fs::read_link(&foreign_alias).unwrap(), foreign_target);
     }
 
     #[test]

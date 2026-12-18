@@ -769,9 +769,52 @@ pub(crate) enum ExistingLink {
     AlreadyTarget,
 }
 
+/// `true` when `name` looks like a TeamProxy executable or multicall alias name
+/// (e.g. `teamproxy`, `teamproxy.exe`, `real-teamproxy`, `old-teamproxy`, `teamclaude`, …).
+pub(crate) fn is_teamproxy_binary_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let stem = lower
+        .strip_suffix(".exe")
+        .or_else(|| lower.strip_suffix(".cmd"))
+        .unwrap_or(&lower);
+    matches!(
+        stem,
+        "teamproxy"
+            | "teamclaude"
+            | "teamcodex"
+            | "teamagy"
+            | "teamgrok"
+            | "teambuild"
+            | "teamcursor"
+            | "teamgateway"
+    ) || stem.starts_with("teamproxy-")
+        || stem.starts_with("teamproxy_")
+        || stem.ends_with("-teamproxy")
+        || stem.ends_with("_teamproxy")
+}
+
+/// `true` when the symlink at `link_path` targets a TeamProxy binary or alias (checked via
+/// `read_link` first so dangling TeamProxy links still count, then via `canonicalize` for
+/// symlink chains).
+pub(crate) fn symlink_targets_teamproxy(link_path: &Path) -> bool {
+    let Ok(raw_target) = std::fs::read_link(link_path) else {
+        return false;
+    };
+    let name_matches = |p: &Path| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(is_teamproxy_binary_name)
+    };
+    if name_matches(&raw_target) {
+        return true;
+    }
+    std::fs::canonicalize(link_path).is_ok_and(|resolved| name_matches(&resolved))
+}
+
 /// Check a multicall link before touching it, so installing can never delete the target binary
-/// (alias path == target, e.g. `teamclaude install` run through `~/.local/bin/teamclaude`) or create
-/// a self/cyclic symlink (target resolving through the link). A missing target is an error.
+/// (alias path == target, e.g. `teamclaude install` run through `~/.local/bin/teamclaude`), create
+/// a self/cyclic symlink (target resolving through the link), or overwrite a foreign symlink owned
+/// by another program. A missing target is an error.
 pub(crate) fn plan_multicall_link(target_bin: &Path, link_path: &Path) -> Result<ExistingLink> {
     if std::fs::metadata(target_bin).is_err() {
         anyhow::bail!("link target does not exist: {}", target_bin.display());
@@ -779,8 +822,11 @@ pub(crate) fn plan_multicall_link(target_bin: &Path, link_path: &Path) -> Result
     if same_file(target_bin, link_path) {
         return Ok(ExistingLink::AlreadyTarget);
     }
-    if link_path.symlink_metadata().is_err() {
+    let Ok(meta) = link_path.symlink_metadata() else {
         return Ok(ExistingLink::Absent);
+    };
+    if meta.file_type().is_symlink() && !symlink_targets_teamproxy(link_path) {
+        anyhow::bail!("refusing to overwrite foreign symlink at {}", link_path.display());
     }
     Ok(ExistingLink::Replace)
 }
@@ -1253,20 +1299,30 @@ pub(crate) fn plan_self_link_at(exe: &Path, binary: &Path, shim: &Path) -> SelfL
     if real_file(binary) {
         return SelfLinkPlan::KeepExistingBinary;
     }
+    // A foreign symlink or non-teamproxy `.cmd` already occupies the command slot: keep it.
+    if shim.symlink_metadata().is_ok() && !self_link_removable_at(binary, shim) {
+        return SelfLinkPlan::KeepExistingBinary;
+    }
     SelfLinkPlan::Create
 }
 
 /// `uninstall` may remove the `teamproxy` command in `bin_dir` only when it is the link/shim an
-/// install created — never a real binary placed there. Nothing there → `false`.
+/// install created — never a real binary or another program's link/shim placed there.
+/// Nothing there → `false`.
 pub fn self_link_removable(bin_dir: &Path) -> bool {
     self_link_removable_at(&self_binary_path(bin_dir), &self_link_path(bin_dir))
 }
 
 pub(crate) fn self_link_removable_at(binary: &Path, shim: &Path) -> bool {
     match shim.symlink_metadata() {
-        Ok(m) if m.file_type().is_symlink() => true,
+        Ok(m) if m.file_type().is_symlink() => symlink_targets_teamproxy(shim),
         // A launcher shim with its own name (`teamproxy.cmd`) next to — not instead of — the binary.
-        Ok(m) => m.file_type().is_file() && shim != binary,
+        Ok(m) => {
+            m.file_type().is_file()
+                && shim != binary
+                && std::fs::read_to_string(shim)
+                    .is_ok_and(|content| windows_render::is_teamproxy_multicall_shim(&content))
+        }
         Err(_) => false,
     }
 }
@@ -3873,7 +3929,8 @@ mod tests {
         let shim = bin.join("teamproxy.cmd");
         assert_eq!(plan_self_link_at(&exe, &binary, &shim), SelfLinkPlan::Create);
         // An earlier shim is ours: rewritten on install, removable on uninstall.
-        std::fs::write(&shim, b"@echo off").unwrap();
+        let rendered = windows_render::render_multicall_shim(&exe, "").unwrap();
+        std::fs::write(&shim, rendered).unwrap();
         assert_eq!(plan_self_link_at(&exe, &binary, &shim), SelfLinkPlan::Create);
         assert!(self_link_removable_at(&binary, &shim));
         // The running binary installed straight into bin: leave it.
@@ -3881,6 +3938,32 @@ mod tests {
         // A separate real teamproxy.exe there: kept, never shadowed by a new shim.
         std::fs::write(&binary, b"another copy").unwrap();
         assert_eq!(plan_self_link_at(&exe, &binary, &shim), SelfLinkPlan::KeepExistingBinary);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn self_link_protects_foreign_cmd_shim_from_overwrite_and_removal() {
+        let dir = unique_test_dir("self-link-foreign-cmd");
+        let exe = dir.join("app").join("teamproxy.exe");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"running").unwrap();
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let binary = bin.join("teamproxy.exe");
+        let shim = bin.join("teamproxy.cmd");
+        // Foreign .cmd batch file with the same name must not be treated as our shim.
+        std::fs::write(&shim, "@echo off\r\necho unrelated tool\r\n").unwrap();
+        assert!(!self_link_removable_at(&binary, &shim), "foreign .cmd must never be removable");
+        assert_eq!(
+            plan_self_link_at(&exe, &binary, &shim),
+            SelfLinkPlan::KeepExistingBinary,
+            "foreign .cmd must not be overwritten"
+        );
+        // Our rendered shim IS removable and replaceable.
+        let ours = windows_render::render_multicall_shim(&exe, "").unwrap();
+        std::fs::write(&shim, ours).unwrap();
+        assert!(self_link_removable_at(&binary, &shim));
+        assert_eq!(plan_self_link_at(&exe, &binary, &shim), SelfLinkPlan::Create);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
