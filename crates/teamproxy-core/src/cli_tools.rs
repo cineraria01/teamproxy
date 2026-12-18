@@ -532,8 +532,9 @@ pub fn probe_cli_version(bin: &Path, timeout: Duration) -> Option<String> {
             cmd.env_remove(&key);
         }
     }
-    teamproxy_platform::configure_hidden_command(&mut cmd);
+    teamproxy_platform::configure_isolated_process_group(&mut cmd);
     let mut child = cmd.spawn().ok()?;
+    let pid = child.id();
 
     // Readers on their own threads so a chatty child never blocks on a full pipe while we poll.
     let (tx, rx) = std::sync::mpsc::channel::<(bool, Vec<u8>)>();
@@ -554,6 +555,7 @@ pub fn probe_cli_version(bin: &Path, timeout: Duration) -> Option<String> {
             Ok(Some(status)) => break Some(status),
             Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
             Ok(None) | Err(_) => {
+                teamproxy_platform::kill_process_tree(pid);
                 let _ = child.kill();
                 let _ = child.wait();
                 break None;
@@ -571,7 +573,10 @@ pub fn probe_cli_version(bin: &Path, timeout: Duration) -> Option<String> {
         match rx.recv_timeout(left) {
             Ok((true, bytes)) => stdout = bytes,
             Ok((false, bytes)) => stderr = bytes,
-            Err(_) => break,
+            Err(_) => {
+                teamproxy_platform::kill_process_tree(pid);
+                break;
+            }
         }
     }
     extract_version_line(&String::from_utf8_lossy(&stdout))
@@ -1641,6 +1646,45 @@ mod tests {
         let v = probe_cli_version(&secret, HANG_GUARD).unwrap();
         assert!(!v.contains("SECRET"), "{v}");
         assert_eq!(probe_cli_version(&dir.path().join("missing"), HANG_GUARD), None);
+    }
+
+    #[test]
+    fn probe_cli_version_timeout_kills_grandchild_holding_pipe() {
+        if !posix() {
+            return;
+        }
+        struct CleanPid(u32);
+        impl Drop for CleanPid {
+            fn drop(&mut self) {
+                let _ = std::process::Command::new("kill")
+                    .args(["-9", &self.0.to_string()])
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("grandchild.pid");
+        let tmp_pid_file = dir.path().join("grandchild.pid.tmp");
+        let wrapper = dir.path().join("slow-wrapper");
+        write_exec(
+            &wrapper,
+            &format!(
+                "#!/bin/sh\nsleep 120 &\necho $! > '{}'\nmv '{}' '{}'\nwait\n",
+                tmp_pid_file.display(),
+                tmp_pid_file.display(),
+                pid_file.display()
+            ),
+        );
+        assert_eq!(probe_cli_version(&wrapper, NEVER_HAPPENS), None);
+        let pid: u32 = std::fs::read_to_string(&pid_file)
+            .expect("wrapper wrote grandchild pid")
+            .trim()
+            .parse()
+            .expect("numeric grandchild pid");
+        let _cleanup = CleanPid(pid);
+        wait_until_blocking("grandchild process to exit after probe_cli_version timeout", || {
+            !teamproxy_platform::is_process_alive(pid)
+        });
     }
 
     // ── PATH hint ────────────────────────────────────────────────────────
