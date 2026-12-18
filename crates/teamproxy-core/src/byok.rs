@@ -262,75 +262,13 @@ impl SharedByokConfig {
 
 /// Resolve the shared BYOK configuration file path (`TEAMPROXY_BYOK_CONFIG` or `~/.config/teamproxy-byok.json`).
 pub fn get_shared_byok_path() -> PathBuf {
-    resolve_shared_byok_path(None, None)
-}
-
-/// Resolve the shared BYOK file for a config directory (`TEAMPROXY_BYOK_CONFIG` if set, else `<cfg_dir>/teamproxy-byok.json`).
-pub fn shared_byok_path_in_dir(cfg_dir: &Path) -> PathBuf {
     if let Ok(explicit) = std::env::var(SHARED_BYOK_ENV_VAR) {
         let trimmed = explicit.trim();
         if !trimmed.is_empty() {
             return teamproxy_platform::expand_tilde(trimmed);
         }
     }
-    cfg_dir.join(SHARED_BYOK_FILENAME)
-}
-
-/// Single source of truth for resolving the shared BYOK configuration file path across server, CLI,
-/// `install`/`doctor`, and GUI:
-/// 1. `pool_cfg.sharedByokConfig` (when set and non-blank)
-/// 2. `TEAMPROXY_BYOK_CONFIG` env var (when set and non-blank)
-/// 3. When `config_path` has a non-empty parent dir:
-///    - `<parent(config_path)>/teamproxy-byok.json` if it already exists,
-///    - else `<default_config_dir>/teamproxy-byok.json` if it already exists (preserves an
-///      upgraded custom-config server's existing master key),
-///    - else `<parent(config_path)>/teamproxy-byok.json`
-/// 4. `<default_config_dir>/teamproxy-byok.json`
-pub fn resolve_shared_byok_path(
-    pool_cfg: Option<&TeamProxyConfig>,
-    config_path: Option<&Path>,
-) -> PathBuf {
-    let env_override = std::env::var(SHARED_BYOK_ENV_VAR).ok();
-    resolve_shared_byok_path_in_with_default(
-        pool_cfg,
-        config_path,
-        env_override.as_deref(),
-        &teamproxy_platform::default_config_dir(),
-    )
-}
-
-/// Pure path resolver backing [`resolve_shared_byok_path`] with injectable env override and
-/// default config directory (for deterministic unit testing without touching `$HOME`).
-pub fn resolve_shared_byok_path_in_with_default(
-    pool_cfg: Option<&TeamProxyConfig>,
-    config_path: Option<&Path>,
-    env_override: Option<&str>,
-    default_dir: &Path,
-) -> PathBuf {
-    if let Some(explicit) = pool_cfg.and_then(|c| c.shared_byok_config.as_deref()) {
-        let trimmed = explicit.trim();
-        if !trimmed.is_empty() {
-            return teamproxy_platform::expand_tilde(trimmed);
-        }
-    }
-    if let Some(explicit) = env_override {
-        let trimmed = explicit.trim();
-        if !trimmed.is_empty() {
-            return teamproxy_platform::expand_tilde(trimmed);
-        }
-    }
-    let default_path = default_dir.join(SHARED_BYOK_FILENAME);
-    if let Some(parent) = config_path.and_then(Path::parent).filter(|d| !d.as_os_str().is_empty()) {
-        let sibling_path = parent.join(SHARED_BYOK_FILENAME);
-        if sibling_path.exists() {
-            return sibling_path;
-        }
-        if default_path.exists() {
-            return default_path;
-        }
-        return sibling_path;
-    }
-    default_path
+    teamproxy_platform::default_config_dir().join(SHARED_BYOK_FILENAME)
 }
 
 /// Load the shared BYOK configuration file if present, returning `Ok(None)` on ENOENT.
@@ -1778,101 +1716,6 @@ mod tests {
         let mut pool_cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
         pool_cfg.shared_byok_config = Some(path.to_string_lossy().to_string());
         assert_eq!(pool_cfg.effective_shared_byok_path(), path);
-        let custom_cfg_path = dir.path().join("custom").join("teamclaude.json");
-        assert_eq!(pool_cfg.effective_shared_byok_path_for(Some(&custom_cfg_path)), path);
-
-        let plain_cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
-        let isolated_default = dir.path().join("default-empty");
-        assert_eq!(
-            resolve_shared_byok_path_in_with_default(
-                Some(&plain_cfg),
-                Some(&custom_cfg_path),
-                None,
-                &isolated_default,
-            ),
-            dir.path().join("custom").join(SHARED_BYOK_FILENAME)
-        );
-    }
-
-    #[test]
-    fn custom_config_dir_reuses_existing_default_shared_byok_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let default_dir = dir.path().join("default-cfg");
-        let custom_dir = dir.path().join("custom-cfg");
-        std::fs::create_dir_all(&default_dir).unwrap();
-        std::fs::create_dir_all(&custom_dir).unwrap();
-
-        let custom_pool_cfg_path = custom_dir.join("teamclaude.json");
-        let default_byok = default_dir.join(SHARED_BYOK_FILENAME);
-        let custom_byok = custom_dir.join(SHARED_BYOK_FILENAME);
-        let plain_cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
-
-        // (c) Neither custom dir nor default dir has teamproxy-byok.json: use custom dir
-        // (preserves `install --config-dir` / fresh custom install behavior).
-        assert_eq!(
-            resolve_shared_byok_path_in_with_default(
-                Some(&plain_cfg),
-                Some(&custom_pool_cfg_path),
-                None,
-                &default_dir,
-            ),
-            custom_byok
-        );
-
-        // (a) Upgrade from older server: custom dir has no teamproxy-byok.json, but default dir
-        // already holds an existing teamproxy-byok.json → reuse it so existing master key stays valid.
-        let existing_default = ensure_shared_byok_config(&default_byok).unwrap();
-        let resolved_a = resolve_shared_byok_path_in_with_default(
-            Some(&plain_cfg),
-            Some(&custom_pool_cfg_path),
-            None,
-            &default_dir,
-        );
-        assert_eq!(resolved_a, default_byok);
-        let ensured_a = ensure_shared_byok_config(&resolved_a).unwrap();
-        assert_eq!(
-            ensured_a.api_key, existing_default.api_key,
-            "upgraded custom-config server must keep existing default master key"
-        );
-        assert!(
-            !custom_byok.exists(),
-            "must not generate a second shared BYOK file in custom dir when default already exists"
-        );
-
-        // (b) Custom dir already has its own teamproxy-byok.json: prefer custom dir over default.
-        let existing_custom = ensure_shared_byok_config(&custom_byok).unwrap();
-        assert_ne!(existing_custom.api_key, existing_default.api_key);
-        let resolved_b = resolve_shared_byok_path_in_with_default(
-            Some(&plain_cfg),
-            Some(&custom_pool_cfg_path),
-            None,
-            &default_dir,
-        );
-        assert_eq!(resolved_b, custom_byok);
-
-        // (d) Explicit `sharedByokConfig` and `TEAMPROXY_BYOK_CONFIG` still take highest precedence.
-        let env_byok = dir.path().join("env-byok.json");
-        let explicit_byok = dir.path().join("explicit-byok.json");
-        assert_eq!(
-            resolve_shared_byok_path_in_with_default(
-                Some(&plain_cfg),
-                Some(&custom_pool_cfg_path),
-                Some(&env_byok.to_string_lossy()),
-                &default_dir,
-            ),
-            env_byok
-        );
-        let mut cfg_with_explicit = TeamProxyConfig::create_default(PoolKind::Anthropic);
-        cfg_with_explicit.shared_byok_config = Some(explicit_byok.to_string_lossy().to_string());
-        assert_eq!(
-            resolve_shared_byok_path_in_with_default(
-                Some(&cfg_with_explicit),
-                Some(&custom_pool_cfg_path),
-                Some(&env_byok.to_string_lossy()),
-                &default_dir,
-            ),
-            explicit_byok
-        );
     }
 
     #[test]

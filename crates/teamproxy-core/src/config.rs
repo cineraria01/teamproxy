@@ -628,11 +628,13 @@ impl TeamProxyConfig {
     }
 
     pub fn effective_shared_byok_path(&self) -> PathBuf {
-        self.effective_shared_byok_path_for(None)
-    }
-
-    pub fn effective_shared_byok_path_for(&self, config_path: Option<&Path>) -> PathBuf {
-        crate::byok::resolve_shared_byok_path(Some(self), config_path)
+        if let Some(ref explicit) = self.shared_byok_config {
+            let trimmed = explicit.trim();
+            if !trimmed.is_empty() {
+                return teamproxy_platform::expand_tilde(trimmed);
+            }
+        }
+        crate::byok::get_shared_byok_path()
     }
 
     /// Refuse to start a server with an unusable `proxy.apiKey`: always when it is empty, and —

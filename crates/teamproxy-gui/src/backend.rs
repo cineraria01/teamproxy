@@ -17,7 +17,7 @@ use teamproxy_core::app_json::{describe_error_reason_ko, mask_email};
 use teamproxy_core::cli_tools::{self, ExternalCliStatus, ALL_EXTERNAL_CLIS};
 use teamproxy_core::byok::{
     clear_shared_byok_basic_auth, disable_byok, enable_byok, ensure_shared_byok_config,
-    format_byok_base_url, normalize_byok_config_with_shared, shared_byok_path_in_dir,
+    format_byok_base_url, get_shared_byok_path, normalize_byok_config_with_shared,
     rotate_byok_key, rotate_shared_byok_key, set_shared_byok_basic_auth, set_shared_byok_enabled,
     SharedByokConfig, DEFAULT_BYOK_PREFIX, DEFAULT_MAX_CONCURRENT, DEFAULT_MIN_USABLE_ACCOUNTS,
 };
@@ -333,26 +333,6 @@ fn shared_byok_view_from_config(cfg: &SharedByokConfig) -> SharedByokViewState {
     }
 }
 
-fn gui_shared_byok_path_in(cfg_dir: &Path) -> PathBuf {
-    for pool in PoolKind::ALL {
-        let cfg_path = pool_config_path(cfg_dir, pool);
-        if let Ok(Some(cfg)) = load_config(&cfg_path) {
-            if cfg
-                .shared_byok_config
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty())
-            {
-                return cfg.effective_shared_byok_path_for(Some(&cfg_path));
-            }
-        }
-    }
-    shared_byok_path_in_dir(cfg_dir)
-}
-
-fn gui_shared_byok_path() -> PathBuf {
-    gui_shared_byok_path_in(&default_config_dir())
-}
-
 fn shared_byok_view_from_result(res: &Result<SharedByokConfig, String>) -> SharedByokViewState {
     match res {
         Ok(cfg) => shared_byok_view_from_config(cfg),
@@ -374,7 +354,7 @@ fn load_shared_byok_raw_at(path: &Path) -> Result<SharedByokConfig, String> {
 }
 
 fn load_shared_byok_raw() -> Result<SharedByokConfig, String> {
-    load_shared_byok_raw_at(&gui_shared_byok_path())
+    load_shared_byok_raw_at(&get_shared_byok_path())
 }
 
 fn load_shared_byok_view_state_at(path: &Path) -> SharedByokViewState {
@@ -382,7 +362,7 @@ fn load_shared_byok_view_state_at(path: &Path) -> SharedByokViewState {
 }
 
 pub fn load_shared_byok_view_state() -> SharedByokViewState {
-    load_shared_byok_view_state_at(&gui_shared_byok_path())
+    load_shared_byok_view_state_at(&get_shared_byok_path())
 }
 
 #[derive(Debug, Clone)]
@@ -3518,7 +3498,7 @@ pub async fn reload_pool(pool: PoolKind) -> Result<String, String> {
 
 pub async fn shared_byok_rotate() -> Result<SharedByokViewState, String> {
     let cfg = run_blocking("공통 BYOK 마스터 키 재발급", || {
-        rotate_shared_byok_key(&gui_shared_byok_path())
+        rotate_shared_byok_key(&get_shared_byok_path())
             .map_err(|e| format!("전 풀 공통 BYOK 마스터 키 재발급 실패: {e}"))
     })
     .await?;
@@ -3529,7 +3509,7 @@ pub async fn shared_byok_rotate() -> Result<SharedByokViewState, String> {
 /// without an explicit per-pool `byok.enabled` follow it (servers hot-reload the file).
 pub async fn shared_byok_set_enabled(enabled: bool) -> Result<SharedByokViewState, String> {
     let cfg = run_blocking("공통 BYOK 켜기/끄기", move || {
-        set_shared_byok_enabled(&gui_shared_byok_path(), enabled)
+        set_shared_byok_enabled(&get_shared_byok_path(), enabled)
             .map_err(|e| format!("공통 BYOK 설정 저장 실패: {e}"))
     })
     .await?;
@@ -3552,7 +3532,7 @@ pub async fn shared_byok_set_auth(
     }
     let user_owned = trimmed_user.to_string();
     let cfg = tokio::task::spawn_blocking(move || {
-        set_shared_byok_basic_auth(&gui_shared_byok_path(), &user_owned, &password)
+        set_shared_byok_basic_auth(&get_shared_byok_path(), &user_owned, &password)
     })
     .await
     .map_err(|e| format!("Basic Auth 설정 작업 오류: {e}"))?
@@ -3562,7 +3542,7 @@ pub async fn shared_byok_set_auth(
 
 pub async fn shared_byok_clear_auth() -> Result<SharedByokViewState, String> {
     let cfg = run_blocking("Basic Auth 해제", || {
-        clear_shared_byok_basic_auth(&gui_shared_byok_path())
+        clear_shared_byok_basic_auth(&get_shared_byok_path())
             .map_err(|e| format!("Basic Auth 해제 실패: {e}"))
     })
     .await?;
@@ -7029,32 +7009,6 @@ mod tests {
     }
 
     #[test]
-    fn gui_shared_byok_path_honors_pool_shared_byok_config() {
-        let dir = TempDirGuard(
-            teamproxy_platform::create_unique_private_dir(&std::env::temp_dir(), "tp-gui-byok")
-                .unwrap(),
-        );
-        let explicit = dir.0.join("explicit-shared.json");
-        let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
-        cfg.shared_byok_config = Some(explicit.to_string_lossy().to_string());
-        teamproxy_core::config::save_config_atomic(
-            &pool_config_path(&dir.0, PoolKind::Anthropic),
-            &cfg,
-        )
-        .unwrap();
-        assert_eq!(gui_shared_byok_path_in(&dir.0), explicit);
-
-        let plain_dir = TempDirGuard(
-            teamproxy_platform::create_unique_private_dir(&std::env::temp_dir(), "tp-gui-byok-plain")
-                .unwrap(),
-        );
-        assert_eq!(
-            gui_shared_byok_path_in(&plain_dir.0),
-            shared_byok_path_in_dir(&plain_dir.0)
-        );
-    }
-
-    #[test]
     fn shared_byok_broken_file_surfaces_load_error_and_valid_file_keeps_0600() {
         let dir = TempDirGuard(create_unique_private_dir(&private_temp_root(), "tp-gui-shared-byok").unwrap());
         let broken = dir.0.join("broken-byok.json");
@@ -7098,7 +7052,6 @@ mod tests {
             assert_eq!(mode, 0o600, "teamproxy-byok.json must stay 0600 after auth save");
         }
     }
-
     #[tokio::test]
     async fn closing_the_login_stream_aborts_the_task_and_cleans_its_temp_dir() {
         let dir = unique_temp_dir("login-cancel");

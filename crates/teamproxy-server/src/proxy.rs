@@ -1278,7 +1278,7 @@ pub async fn start_proxy_server(
         None
     };
 
-    let shared_byok_path = config.effective_shared_byok_path_for(config_path.as_deref());
+    let shared_byok_path = config.effective_shared_byok_path();
     let ensured_shared = ensure_shared_byok_config(&shared_byok_path);
     let initial_shared_bytes = std::fs::read(&shared_byok_path).ok();
     let (shared_byok, initial_shared_error) = match initial_shared_bytes.as_deref() {

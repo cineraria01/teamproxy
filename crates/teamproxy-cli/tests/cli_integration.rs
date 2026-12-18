@@ -2492,77 +2492,6 @@ fn lifecycle_help_and_unknown_arguments_never_touch_the_server() {
     assert!(restart.status.success(), "stderr: {}", String::from_utf8_lossy(&restart.stderr));
     assert_ne!(state().map(|s| s.0), Some(before.0), "a real restart starts a new process");
 }
-
-#[test]
-fn shared_byok_path_matches_pool_shared_byok_config_and_custom_config_dir() {
-    let tmp = tempfile::tempdir().unwrap();
-    let home = tmp.path().join("home");
-    let custom_dir = tmp.path().join("custom-cfg");
-    let explicit_byok = tmp.path().join("explicit-byok.json");
-    std::fs::create_dir_all(&home).unwrap();
-    std::fs::create_dir_all(&custom_dir).unwrap();
-
-    // 1. Explicit `sharedByokConfig` in pool config wins over default/config-dir path.
-    let cfg_with_explicit = custom_dir.join("teamclaude.json");
-    let cfg_json = serde_json::json!({
-        "sharedByokConfig": explicit_byok.to_string_lossy(),
-        "accounts": []
-    });
-    std::fs::write(&cfg_with_explicit, cfg_json.to_string()).unwrap();
-
-    let mut cmd1 = Command::new(bin_path());
-    cmd1.env("HOME", &home)
-        .env("XDG_CONFIG_HOME", home.join(".config"))
-        .env_remove("TEAMPROXY_BYOK_CONFIG")
-        .args([
-            "claude",
-            "byok",
-            "shared",
-            "status",
-            "--config",
-            &cfg_with_explicit.to_string_lossy(),
-            "--json",
-        ]);
-    let out = cmd1.output().unwrap();
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(
-        v["sharedConfigPath"].as_str(),
-        Some(explicit_byok.to_string_lossy().as_ref()),
-        "CLI byok shared status must honor pool sharedByokConfig: {v}"
-    );
-    assert!(explicit_byok.exists());
-
-    // 2. Without `sharedByokConfig` or env, custom `--config` dir matches `install --config-dir`.
-    let custom_dir2 = tmp.path().join("custom-cfg-2");
-    std::fs::create_dir_all(&custom_dir2).unwrap();
-    let cfg_custom = custom_dir2.join("teamclaude.json");
-    std::fs::write(&cfg_custom, "{\"accounts\":[]}\n").unwrap();
-
-    let mut cmd2 = Command::new(bin_path());
-    cmd2.env("HOME", &home)
-        .env("XDG_CONFIG_HOME", home.join(".config"))
-        .env_remove("TEAMPROXY_BYOK_CONFIG")
-        .args([
-            "claude",
-            "byok",
-            "status",
-            "--config",
-            &cfg_custom.to_string_lossy(),
-            "--json",
-        ]);
-    let out2 = cmd2.output().unwrap();
-    assert!(out2.status.success(), "stderr: {}", String::from_utf8_lossy(&out2.stderr));
-    let v2: Value = serde_json::from_slice(&out2.stdout).unwrap();
-    let expected = custom_dir2.join("teamproxy-byok.json");
-    assert_eq!(
-        v2["sharedConfigPath"].as_str(),
-        Some(expected.to_string_lossy().as_ref()),
-        "CLI byok status with custom --config must use the same dir as install --config-dir: {v2}"
-    );
-    assert!(expected.exists());
-}
-
 /// #33 + #36 + #59 (비전송 끝): 신원이 확인되지 않은 포트 점유자(검증된 `.server.json` 없음)에게는
 /// `run`(Gateway), `use`, `reload`, `api` 모두 `cfg.proxy.api_key`는 물론 빈 `x-api-key` 헤더도 보내지 않는다.
 #[test]
@@ -2802,7 +2731,7 @@ fn byok_commands_report_basic_auth_disabled_when_shared_byok_is_disabled() {
             .args(*args)
             .env("HOME", home)
             .env("XDG_CONFIG_HOME", home.join(".config"))
-            .env_remove("TEAMPROXY_BYOK_CONFIG")
+            .env("TEAMPROXY_BYOK_CONFIG", &shared_path)
             .output()
             .unwrap();
         assert!(
