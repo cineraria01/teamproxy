@@ -2,15 +2,14 @@
 
 use crate::windows_render::{
     cmd_env_value, collect_task_tree_pids, encode_powershell_encoded_command, encode_utf16le_bom,
-    format_task_user_from_env, is_supervised_server_cmd, is_teamproxy_multicall_shim,
-    parse_scheduled_service_membership, parse_task_state, parse_whoami_sid, parse_win_process,
-    parse_win_process_table, remove_staged_handover_files_in_dir,
-    render_detached_service_handover_ps, render_multicall_shim, render_server_cmd,
-    render_server_vbs, render_task_xml, resolve_handover_log_path,
-    scheduled_service_membership_query, stop_windows_service_with, task_state_query,
-    upgrade_existing_server_cmd, upgrade_server_cmd, win_process_query, win_process_table_query,
-    win_start_token, win_start_token_for, TaskState, WinProcessInfo, WindowsStopRunner,
-    WINDOWS_POWERSHELL_REL_PATH,
+    format_task_user_from_env, is_teamproxy_multicall_shim, parse_scheduled_service_membership,
+    parse_task_state, parse_whoami_sid, parse_win_process, parse_win_process_table,
+    remove_staged_handover_files_in_dir, render_detached_service_handover_ps,
+    render_multicall_shim, render_server_cmd, render_server_vbs, render_task_xml,
+    resolve_handover_log_path, restart_windows_service_with, scheduled_service_membership_query,
+    stop_windows_service_with, task_state_query, upgrade_server_cmd, win_process_query,
+    win_process_table_query, win_start_token, win_start_token_for, TaskState, WinProcessInfo,
+    WindowsRestartRunner, WindowsStopRunner, WINDOWS_POWERSHELL_REL_PATH,
 };
 use crate::{ProcessIdentity, ServiceConfig, ServiceStatus};
 use anyhow::{anyhow, Context, Result};
@@ -304,27 +303,38 @@ pub fn service_stop(label: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn service_restart(label: &str) -> Result<()> {
-    service_stop(label)?;
-    let cmd_path = local_app_data()
-        .join("teamproxy")
-        .join(format!("{label}-server.cmd"));
-    if let Ok(existing) = fs::read_to_string(&cmd_path) {
-        if !is_supervised_server_cmd(&existing) {
-            if let Some(upgraded) = upgrade_existing_server_cmd(&existing, label) {
-                let _ = write_atomic_file(&cmd_path, upgraded.as_bytes(), false);
-            }
-        }
+struct OsWindowsRestartRunner;
+
+impl WindowsRestartRunner for OsWindowsRestartRunner {
+    fn stop(&mut self, label: &str) -> Result<()> {
+        service_stop(label)
     }
-    // Task XML sets `<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>`; wait until
-    // Task Scheduler transitions out of `Running` so `schtasks /Run` is never silently ignored.
-    for _ in 0..50 {
-        if !matches!(query_task_state(label), Ok(TaskState::Running)) {
-            break;
-        }
+
+    fn read_cmd(&mut self, cmd_path: &Path) -> Option<String> {
+        fs::read_to_string(cmd_path).ok()
+    }
+
+    fn write_cmd(&mut self, cmd_path: &Path, content: &str) -> Result<()> {
+        write_atomic_file(cmd_path, content.as_bytes(), false)
+    }
+
+    fn query_task_state(&mut self, label: &str) -> Result<TaskState> {
+        query_task_state(label)
+    }
+
+    fn sleep_poll(&mut self) {
         thread::sleep(Duration::from_millis(100));
     }
-    service_start(label)
+
+    fn start(&mut self, label: &str) -> Result<()> {
+        service_start(label)
+    }
+}
+
+pub fn service_restart(label: &str) -> Result<()> {
+    let dir = local_app_data().join("teamproxy");
+    let mut runner = OsWindowsRestartRunner;
+    restart_windows_service_with(&dir, label, &mut runner)
 }
 
 fn system_powershell_exe() -> PathBuf {
