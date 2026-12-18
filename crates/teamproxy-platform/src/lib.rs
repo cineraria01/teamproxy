@@ -367,7 +367,7 @@ pub(crate) mod launchd {
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub(crate) enum LaunchctlStep {
         /// Write the service plist (atomically).
-        WritePlist { path: PathBuf, contents: String },
+        WritePlist { path: PathBuf, contents: Vec<u8> },
         /// `launchctl bootout gui/<uid>/<label>` (a job launchd does not know counts as done).
         Bootout { label: String },
         /// `launchctl enable gui/<uid>/<label>` (clears a persisted `disable`).
@@ -560,25 +560,55 @@ pub(crate) mod launchd {
         running: Option<RunningJob>,
     ) -> Vec<LaunchctlStep> {
         let mut steps = retire.steps.clone();
-        steps.push(S::WritePlist { path: plist.to_path_buf(), contents });
+        steps.push(S::WritePlist {
+            path: plist.to_path_buf(),
+            contents: contents.into_bytes(),
+        });
         steps.extend(bootout_and_wait(label, running));
         steps.push(S::Enable { label: label.to_string() });
         steps.push(S::Bootstrap { plist: plist.to_path_buf() });
         steps
     }
 
-    /// Rollback when our own job failed to install after legacy agents were retired: first boot
-    /// out our half-installed job and delete its plist (otherwise both it and the restored legacy
-    /// agent would load at the next login and fight for the port), then undo every retire step.
+    /// Snapshot of an already-installed canonical LaunchAgent taken before `service_install`
+    /// mutates it, so a failed reinstall can restore the original plist and re-register it.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) struct ExistingServiceSnapshot {
+        pub(crate) plist_bytes: Vec<u8>,
+        pub(crate) was_running: bool,
+    }
+
+    /// Rollback when our own job failed to install:
+    /// - When a previous canonical plist existed, boot out any half-installed state, restore the
+    ///   original plist bytes atomically, bootstrap it back, and kickstart it if it was running.
+    /// - Otherwise (fresh install), boot out our half-installed job and remove its plist so it
+    ///   cannot load at the next login or fight a restored legacy agent for the port.
+    /// - Finally, undo every retired legacy-agent step (if any).
     pub(crate) fn plan_install_rollback(
         retire: &RetirePlan,
         label: &str,
         plist: &Path,
+        previous: Option<&ExistingServiceSnapshot>,
     ) -> Vec<LaunchctlStep> {
-        let mut steps = vec![
-            S::Bootout { label: label.to_string() },
-            S::RemovePlist { path: plist.to_path_buf() },
-        ];
+        let mut steps = vec![S::Bootout { label: label.to_string() }];
+        match previous {
+            Some(prev) => {
+                steps.push(S::WritePlist {
+                    path: plist.to_path_buf(),
+                    contents: prev.plist_bytes.clone(),
+                });
+                steps.push(S::Bootstrap { plist: plist.to_path_buf() });
+                if prev.was_running {
+                    steps.push(S::Kickstart {
+                        label: label.to_string(),
+                        restart: false,
+                    });
+                }
+            }
+            None => {
+                steps.push(S::RemovePlist { path: plist.to_path_buf() });
+            }
+        }
         steps.extend(retire.undo_after(retire.steps.len()));
         steps
     }
@@ -3926,7 +3956,7 @@ mod tests {
                 S::Bootstrap { plist: own.clone() },
             ]
         );
-        let rollback = launchd::plan_install_rollback(&retire, "com.teamproxy.claude", &own);
+        let rollback = launchd::plan_install_rollback(&retire, "com.teamproxy.claude", &own, None);
         assert_eq!(
             &rollback[..2],
             &[
@@ -3937,6 +3967,72 @@ mod tests {
         );
         assert_eq!(&rollback[2..], &retire.undo_after(retire.steps.len())[..]);
         assert!(matches!(rollback.last(), Some(S::Bootstrap { .. })));
+    }
+
+    #[test]
+    fn plan_install_rollback_restores_existing_running_plist_with_bootstrap_and_kickstart() {
+        use launchd::LaunchctlStep as S;
+        let empty_retire =
+            launchd::plan_retire_legacy(&[], Path::new("/bak"), 9, |_| Duration::from_secs(20), |_| false);
+        let own = PathBuf::from("/a/com.teamproxy.claude.plist");
+        let prev = launchd::ExistingServiceSnapshot {
+            plist_bytes: b"<plist>old-running</plist>".to_vec(),
+            was_running: true,
+        };
+        let rollback =
+            launchd::plan_install_rollback(&empty_retire, "com.teamproxy.claude", &own, Some(&prev));
+        assert_eq!(
+            rollback,
+            vec![
+                S::Bootout { label: "com.teamproxy.claude".into() },
+                S::WritePlist {
+                    path: own.clone(),
+                    contents: b"<plist>old-running</plist>".to_vec(),
+                },
+                S::Bootstrap { plist: own },
+                S::Kickstart { label: "com.teamproxy.claude".into(), restart: false },
+            ]
+        );
+    }
+
+    #[test]
+    fn plan_install_rollback_restores_existing_stopped_plist_without_kickstart() {
+        use launchd::LaunchctlStep as S;
+        let empty_retire =
+            launchd::plan_retire_legacy(&[], Path::new("/bak"), 9, |_| Duration::from_secs(20), |_| false);
+        let own = PathBuf::from("/a/com.teamproxy.claude.plist");
+        let raw_bytes = b"bplist00\x00\xffold-stopped".to_vec();
+        let prev = launchd::ExistingServiceSnapshot {
+            plist_bytes: raw_bytes.clone(),
+            was_running: false,
+        };
+        let rollback =
+            launchd::plan_install_rollback(&empty_retire, "com.teamproxy.claude", &own, Some(&prev));
+        assert_eq!(
+            rollback,
+            vec![
+                S::Bootout { label: "com.teamproxy.claude".into() },
+                S::WritePlist { path: own.clone(), contents: raw_bytes },
+                S::Bootstrap { plist: own },
+            ]
+        );
+    }
+
+    #[test]
+    fn plan_install_rollback_removes_plist_when_no_previous_plist_existed() {
+        use launchd::LaunchctlStep as S;
+        let empty_retire =
+            launchd::plan_retire_legacy(&[], Path::new("/bak"), 9, |_| Duration::from_secs(20), |_| false);
+        let own = PathBuf::from("/a/com.teamproxy.claude.plist");
+        let rollback =
+            launchd::plan_install_rollback(&empty_retire, "com.teamproxy.claude", &own, None);
+        assert_eq!(
+            rollback,
+            vec![
+                S::Bootout { label: "com.teamproxy.claude".into() },
+                S::RemovePlist { path: own },
+            ]
+        );
     }
 
     #[test]

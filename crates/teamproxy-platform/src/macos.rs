@@ -5,7 +5,7 @@ use crate::launchd::{
     plan_install_rollback, plan_restart_legacy, plan_retire_legacy, plan_service_install,
     plan_service_start, plan_service_stop, plan_service_uninstall, plan_stop_legacy,
     plist_env_value, pool_for_service_label, render_plist, restarted_labels, step_labels,
-    xml_escape, LaunchctlEntry, LaunchctlStep, RetirePlan, RunningJob,
+    xml_escape, ExistingServiceSnapshot, LaunchctlEntry, LaunchctlStep, RetirePlan, RunningJob,
 };
 use crate::{ProcessIdentity, ServiceConfig, ServiceStatus};
 use anyhow::{anyhow, Context, Result};
@@ -124,42 +124,87 @@ fn launchctl_bootout(label: &str) -> Result<()> {
     Ok(())
 }
 
+/// Seam around macOS `launchctl` and user LaunchAgents directories so `service_install` and
+/// rollback can be exercised against real temp plists with a fake command runner (never touching
+/// the real `launchd` session in tests).
+trait LaunchdEnv {
+    fn launch_agents_dir(&self) -> PathBuf;
+    fn backup_dir(&self) -> PathBuf;
+    fn list_entries(&mut self) -> Result<Vec<LaunchctlEntry>>;
+    fn bootout(&mut self, label: &str) -> Result<()>;
+    fn enable(&mut self, label: &str) -> Result<()>;
+    fn bootstrap(&mut self, plist: &Path) -> Result<()>;
+    fn kickstart(&mut self, label: &str, restart: bool) -> Result<()>;
+    fn wait_exit(&mut self, label: &str, pid: u32, timeout: Duration) -> Result<()>;
+}
+
+struct RealLaunchd;
+
+impl LaunchdEnv for RealLaunchd {
+    fn launch_agents_dir(&self) -> PathBuf {
+        launch_agents_dir()
+    }
+
+    fn backup_dir(&self) -> PathBuf {
+        legacy_backup_dir()
+    }
+
+    fn list_entries(&mut self) -> Result<Vec<LaunchctlEntry>> {
+        launchctl_entries()
+    }
+
+    fn bootout(&mut self, label: &str) -> Result<()> {
+        launchctl_bootout(label)
+    }
+
+    fn enable(&mut self, label: &str) -> Result<()> {
+        let domain = gui_domain();
+        launchctl_run(&["enable", &format!("{domain}/{label}")])
+    }
+
+    fn bootstrap(&mut self, plist: &Path) -> Result<()> {
+        let domain = gui_domain();
+        launchctl_run(&["bootstrap", &domain, &plist.to_string_lossy()])
+    }
+
+    fn kickstart(&mut self, label: &str, restart: bool) -> Result<()> {
+        let target = format!("{}/{label}", gui_domain());
+        if restart {
+            launchctl_run(&["kickstart", "-k", &target])
+        } else {
+            launchctl_run(&["kickstart", &target])
+        }
+    }
+
+    fn wait_exit(&mut self, label: &str, pid: u32, timeout: Duration) -> Result<()> {
+        let deadline = Instant::now() + timeout;
+        while is_process_alive(pid) {
+            if Instant::now() >= deadline {
+                return Err(anyhow!(
+                    "{label} (pid {pid}) is still running {}s after bootout",
+                    timeout.as_secs()
+                ));
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        Ok(())
+    }
+}
+
 /// Execute one planned step (plans come from `crate::launchd::plan_*`, which are unit-tested).
-fn run_step(step: &LaunchctlStep) -> Result<()> {
-    let domain = gui_domain();
+fn run_step_with(step: &LaunchctlStep, env: &mut dyn LaunchdEnv) -> Result<()> {
     match step {
         LaunchctlStep::WritePlist { path, contents } => {
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent)?;
             }
-            write_atomic_file(path, contents.as_bytes(), false)
+            write_atomic_file(path, contents, false)
         }
-        LaunchctlStep::Bootout { label } => launchctl_bootout(label),
-        LaunchctlStep::Enable { label } => launchctl_run(&["enable", &format!("{domain}/{label}")]),
-        LaunchctlStep::Bootstrap { plist } => {
-            launchctl_run(&["bootstrap", &domain, &plist.to_string_lossy()])
-        }
-        LaunchctlStep::Kickstart { label, restart } => {
-            let target = format!("{domain}/{label}");
-            if *restart {
-                launchctl_run(&["kickstart", "-k", &target])
-            } else {
-                launchctl_run(&["kickstart", &target])
-            }
-        }
-        LaunchctlStep::WaitExit { label, pid, timeout } => {
-            let deadline = Instant::now() + *timeout;
-            while is_process_alive(*pid) {
-                if Instant::now() >= deadline {
-                    return Err(anyhow!(
-                        "{label} (pid {pid}) is still running {}s after bootout",
-                        timeout.as_secs()
-                    ));
-                }
-                thread::sleep(Duration::from_millis(50));
-            }
-            Ok(())
-        }
+        LaunchctlStep::Bootout { label } => env.bootout(label),
+        LaunchctlStep::Enable { label } => env.enable(label),
+        LaunchctlStep::Bootstrap { plist } => env.bootstrap(plist),
+        LaunchctlStep::Kickstart { label, restart } => env.kickstart(label, *restart),
+        LaunchctlStep::WaitExit { label, pid, timeout } => env.wait_exit(label, *pid, *timeout),
         LaunchctlStep::MovePlist { label, from, to } => {
             if let Some(parent) = to.parent() {
                 fs::create_dir_all(parent)?;
@@ -177,25 +222,35 @@ fn run_step(step: &LaunchctlStep) -> Result<()> {
     }
 }
 
+fn run_steps_with(steps: &[LaunchctlStep], env: &mut dyn LaunchdEnv) -> Result<()> {
+    for step in steps {
+        run_step_with(step, env)?;
+    }
+    Ok(())
+}
+
 fn run_steps(steps: &[LaunchctlStep]) -> Result<()> {
-    steps.iter().try_for_each(run_step)
+    run_steps_with(steps, &mut RealLaunchd)
 }
 
 /// Run `steps` in order; on failure also report how many steps had already succeeded, so the
 /// caller can revert exactly those.
-fn run_steps_counted(steps: &[LaunchctlStep]) -> std::result::Result<(), (usize, anyhow::Error)> {
+fn run_steps_counted_with(
+    steps: &[LaunchctlStep],
+    env: &mut dyn LaunchdEnv,
+) -> std::result::Result<(), (usize, anyhow::Error)> {
     for (i, step) in steps.iter().enumerate() {
-        run_step(step).map_err(|e| (i, e))?;
+        run_step_with(step, env).map_err(|e| (i, e))?;
     }
     Ok(())
 }
 
 /// Run a rollback plan to the end even when one step fails (each later step still helps), and
 /// summarize the outcome for the error message.
-fn run_rollback(steps: &[LaunchctlStep], what: &str) -> String {
+fn run_rollback_with(steps: &[LaunchctlStep], what: &str, env: &mut dyn LaunchdEnv) -> String {
     let failures: Vec<String> = steps
         .iter()
-        .filter_map(|step| run_step(step).err().map(|e| format!("{e:#}")))
+        .filter_map(|step| run_step_with(step, env).err().map(|e| format!("{e:#}")))
         .collect();
     if failures.is_empty() {
         format!("{what} restored")
@@ -222,39 +277,44 @@ fn legacy_exit_wait(svc: &crate::LegacyService) -> Duration {
 
 /// Plan retiring `pool`'s legacy LaunchAgents (other than `keep`): bootout, wait for the process to
 /// exit so the port is free, and move the plists out of `LaunchAgents` so launchd never loads them again.
-fn plan_retire_for(pool: &str, keep: Option<&str>) -> Result<RetirePlan> {
-    let entries = launchctl_entries()?;
-    let legacy = legacy_services_from(pool, keep, &entries, existing_plist);
+fn plan_retire_with(
+    pool: &str,
+    keep: Option<&str>,
+    entries: &[LaunchctlEntry],
+    env: &dyn LaunchdEnv,
+) -> RetirePlan {
+    let agents_dir = env.launch_agents_dir();
+    let existing_in = |label: &str| {
+        let p = agents_dir.join(format!("{label}.plist"));
+        p.exists().then_some(p)
+    };
+    let legacy = legacy_services_from(pool, keep, entries, existing_in);
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    Ok(plan_retire_legacy(
-        &legacy,
-        &legacy_backup_dir(),
-        secs,
-        legacy_exit_wait,
-        Path::exists,
-    ))
+    plan_retire_legacy(&legacy, &env.backup_dir(), secs, legacy_exit_wait, Path::exists)
 }
 
 /// Run the retire steps; when one fails, revert exactly the steps that already ran (last first)
 /// so no legacy agent is left half-retired (booted out with its plist still moved away).
-fn run_retire(plan: &RetirePlan) -> Result<()> {
-    if let Err((executed, err)) = run_steps_counted(&plan.steps) {
+fn run_retire_with(plan: &RetirePlan, env: &mut dyn LaunchdEnv) -> Result<()> {
+    if let Err((executed, err)) = run_steps_counted_with(&plan.steps, env) {
         let undo = plan.undo_after(executed);
         if undo.is_empty() {
             return Err(err.context("failed to retire legacy LaunchAgent"));
         }
-        let restore = run_rollback(&undo, "legacy LaunchAgent");
+        let restore = run_rollback_with(&undo, "legacy LaunchAgent", env);
         return Err(err.context(format!("failed to retire legacy LaunchAgent; {restore}")));
     }
     Ok(())
 }
 
 fn retire_legacy_except(pool: &str, keep: Option<&str>) -> Result<Vec<crate::LegacyService>> {
-    let plan = plan_retire_for(pool, keep)?;
-    run_retire(&plan)?;
+    let mut env = RealLaunchd;
+    let entries = env.list_entries()?;
+    let plan = plan_retire_with(pool, keep, &entries, &env);
+    run_retire_with(&plan, &mut env)?;
     Ok(plan.retired)
 }
 
@@ -306,37 +366,75 @@ pub fn retire_legacy_services(pool: &str) -> Result<Vec<crate::LegacyService>> {
     retire_legacy_except(pool, None)
 }
 
-pub fn service_install(config: &ServiceConfig) -> Result<ServiceStatus> {
+fn read_optional_plist_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(anyhow!(e).context(format!("failed to read existing plist {}", path.display()))),
+    }
+}
+
+fn service_install_with(config: &ServiceConfig, env: &mut dyn LaunchdEnv) -> Result<ServiceStatus> {
     // Before launchd opens `StandardOutPath` with its own umask (0644): directory 0700, log 0600.
     crate::prepare_service_log(config)?;
+    let agents_dir = env.launch_agents_dir();
+    let path = agents_dir.join(format!("{}.plist", config.label));
+    let initial_entries = env.list_entries()?;
+    let previous = read_optional_plist_bytes(&path)?.map(|plist_bytes| ExistingServiceSnapshot {
+        plist_bytes,
+        was_running: find_entry(&initial_entries, &config.label)
+            .and_then(|e| e.pid)
+            .is_some(),
+    });
     // A legacy agent on the same port would make the new KeepAlive service crash-loop on EADDRINUSE.
-    let retire = plan_retire_for(&config.pool, Some(&config.label))?;
-    run_retire(&retire)?;
+    let retire = plan_retire_with(&config.pool, Some(&config.label), &initial_entries, env);
+    run_retire_with(&retire, env)?;
     let retired = retire.retired.clone();
-    let path = plist_path(&config.label);
     // Our own job's old process (reinstall) must be gone before the new one binds the port.
-    let running = running_job(&launchctl_entries()?, &config.label, existing_plist(&config.label).as_deref());
+    let entries_for_own = if retire.steps.is_empty() {
+        initial_entries
+    } else {
+        env.list_entries()?
+    };
+    let existing_own = path.exists().then_some(path.as_path());
+    let running = running_job(&entries_for_own, &config.label, existing_own);
     let steps = plan_service_install(&retire, &config.label, &path, render_plist(config), running);
-    if let Err(err) = run_steps(&steps[retire.steps.len()..]) {
-        if retire.steps.is_empty() {
+    if let Err((executed, err)) = run_steps_counted_with(&steps[retire.steps.len()..], env) {
+        // When `WritePlist` (step 0) itself failed atomically, our own plist and job were never
+        // mutated; only undo legacy retirement if any legacy agents were retired.
+        let rollback = if executed == 0 {
+            retire.undo_after(retire.steps.len())
+        } else {
+            plan_install_rollback(&retire, &config.label, &path, previous.as_ref())
+        };
+        if rollback.is_empty() {
             return Err(err);
         }
-        // Put the retired legacy agents back so the pool is not left without any server — after
-        // removing our half-installed job, which would otherwise fight them at the next login.
+        if retire.steps.is_empty() {
+            let what = if previous.is_some() {
+                "previous LaunchAgent"
+            } else {
+                "pre-install LaunchAgent state"
+            };
+            let restore = run_rollback_with(&rollback, what, env);
+            return Err(err.context(format!("service install failed; {restore}")));
+        }
         let backups: Vec<String> = retired
             .iter()
             .filter_map(|r| r.path.as_ref().map(|p| format!("{} → {}", r.label, p.display())))
             .collect();
-        let restore = run_rollback(
-            &plan_install_rollback(&retire, &config.label, &path),
-            "legacy LaunchAgent",
-        );
+        let what = if executed > 0 && previous.is_some() {
+            "previous and legacy LaunchAgent"
+        } else {
+            "legacy LaunchAgent"
+        };
+        let restore = run_rollback_with(&rollback, what, env);
         return Err(err.context(format!(
             "service install failed after retiring legacy LaunchAgent (backups: {}); {restore}",
             backups.join(", ")
         )));
     }
-    let mut status = service_status(&config.label)?;
+    let mut status = service_status_with(&config.label, env)?;
     if !retired.is_empty() {
         let names: Vec<String> = retired
             .iter()
@@ -354,6 +452,10 @@ pub fn service_install(config: &ServiceConfig) -> Result<ServiceStatus> {
     Ok(status)
 }
 
+pub fn service_install(config: &ServiceConfig) -> Result<ServiceStatus> {
+    service_install_with(config, &mut RealLaunchd)
+}
+
 pub fn service_uninstall(label: &str) -> Result<()> {
     let entries = launchctl_entries()?;
     let path = plist_path(label);
@@ -361,14 +463,19 @@ pub fn service_uninstall(label: &str) -> Result<()> {
     run_steps(&plan_service_uninstall(label, running, &path))
 }
 
-pub fn service_status(label: &str) -> Result<ServiceStatus> {
-    let installed = plist_path(label).exists();
-    let entries = launchctl_entries()?;
+fn service_status_with(label: &str, env: &mut dyn LaunchdEnv) -> Result<ServiceStatus> {
+    let agents_dir = env.launch_agents_dir();
+    let installed = agents_dir.join(format!("{label}.plist")).exists();
+    let entries = env.list_entries()?;
     let entry = find_entry(&entries, label);
     let loaded = entry.is_some();
     let pid = entry.and_then(|e| e.pid);
+    let existing_in = |l: &str| {
+        let p = agents_dir.join(format!("{l}.plist"));
+        p.exists().then_some(p)
+    };
     let legacy = pool_for_service_label(label)
-        .map(|pool| legacy_services_from(pool, Some(label), &entries, existing_plist))
+        .map(|pool| legacy_services_from(pool, Some(label), &entries, existing_in))
         .unwrap_or_default();
     let mut detail = if loaded {
         Some("launchd loaded".to_string())
@@ -394,6 +501,10 @@ pub fn service_status(label: &str) -> Result<ServiceStatus> {
         detail,
         legacy,
     })
+}
+
+pub fn service_status(label: &str) -> Result<ServiceStatus> {
+    service_status_with(label, &mut RealLaunchd)
 }
 
 pub fn service_status_for_display(label: &str) -> Result<ServiceStatus> {
@@ -2473,6 +2584,275 @@ read -r line || echo "stdin=eof"
             !err.message.contains("invalid requirement specification"),
             "codesign -R requirement syntax must be valid: {}",
             err.message
+        );
+    }
+
+    // ── service_install rollback with fake LaunchdEnv ──
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum FakeLaunchctlCall {
+        Bootout(String),
+        Enable(String),
+        Bootstrap { plist: PathBuf, disk_bytes: Option<Vec<u8>> },
+        Kickstart { label: String, restart: bool },
+        WaitExit { label: String, pid: u32 },
+    }
+
+    struct FakeLaunchd {
+        agents_dir: PathBuf,
+        backup_dir: PathBuf,
+        entries: Vec<LaunchctlEntry>,
+        bootstrap_fail_times: usize,
+        calls: Vec<FakeLaunchctlCall>,
+    }
+
+    impl FakeLaunchd {
+        fn new(root: &Path, entries: Vec<LaunchctlEntry>, bootstrap_fail_times: usize) -> Self {
+            Self {
+                agents_dir: root.join("LaunchAgents"),
+                backup_dir: root.join("legacy-backup"),
+                entries,
+                bootstrap_fail_times,
+                calls: Vec::new(),
+            }
+        }
+    }
+
+    impl LaunchdEnv for FakeLaunchd {
+        fn launch_agents_dir(&self) -> PathBuf {
+            self.agents_dir.clone()
+        }
+
+        fn backup_dir(&self) -> PathBuf {
+            self.backup_dir.clone()
+        }
+
+        fn list_entries(&mut self) -> Result<Vec<LaunchctlEntry>> {
+            Ok(self.entries.clone())
+        }
+
+        fn bootout(&mut self, label: &str) -> Result<()> {
+            self.calls.push(FakeLaunchctlCall::Bootout(label.to_string()));
+            Ok(())
+        }
+
+        fn enable(&mut self, label: &str) -> Result<()> {
+            self.calls.push(FakeLaunchctlCall::Enable(label.to_string()));
+            Ok(())
+        }
+
+        fn bootstrap(&mut self, plist: &Path) -> Result<()> {
+            let disk_bytes = fs::read(plist).ok();
+            self.calls.push(FakeLaunchctlCall::Bootstrap {
+                plist: plist.to_path_buf(),
+                disk_bytes,
+            });
+            if self.bootstrap_fail_times > 0 {
+                self.bootstrap_fail_times -= 1;
+                return Err(anyhow!("simulated launchctl bootstrap failure"));
+            }
+            Ok(())
+        }
+
+        fn kickstart(&mut self, label: &str, restart: bool) -> Result<()> {
+            self.calls.push(FakeLaunchctlCall::Kickstart {
+                label: label.to_string(),
+                restart,
+            });
+            Ok(())
+        }
+
+        fn wait_exit(&mut self, label: &str, pid: u32, _timeout: Duration) -> Result<()> {
+            self.calls.push(FakeLaunchctlCall::WaitExit {
+                label: label.to_string(),
+                pid,
+            });
+            Ok(())
+        }
+    }
+
+    fn test_service_config(root: &Path) -> ServiceConfig {
+        ServiceConfig {
+            pool: "claude".into(),
+            label: "com.teamproxy.claude".into(),
+            program: PathBuf::from("/usr/local/bin/teamproxy"),
+            args: vec!["server".into()],
+            env: vec![("TEAMCLAUDE_PROVIDER".into(), "anthropic".into())],
+            log_path: root.join("logs").join("teamclaude.log"),
+        }
+    }
+
+    #[test]
+    fn service_install_rollback_restores_running_plist_and_restarts_on_bootstrap_failure() {
+        let dir = fresh_dir("svc-rollback-running");
+        let cfg = test_service_config(&dir.0);
+        let agents_dir = dir.0.join("LaunchAgents");
+        fs::create_dir_all(&agents_dir).unwrap();
+        let plist_path = agents_dir.join("com.teamproxy.claude.plist");
+        let original_bytes = b"<?xml version=\"1.0\"?><!-- original running v1 --><plist><dict/></plist>".to_vec();
+        fs::write(&plist_path, &original_bytes).unwrap();
+
+        let mut env = FakeLaunchd::new(
+            &dir.0,
+            vec![LaunchctlEntry {
+                pid: Some(4242),
+                label: "com.teamproxy.claude".into(),
+            }],
+            1,
+        );
+
+        let err = service_install_with(&cfg, &mut env).unwrap_err();
+        assert!(format!("{err:#}").contains("simulated launchctl bootstrap failure"), "{err:#}");
+
+        // Original plist must survive on disk with its exact original bytes.
+        assert_eq!(
+            fs::read(&plist_path).unwrap(),
+            original_bytes,
+            "failed reinstall must restore the exact original plist bytes"
+        );
+
+        let new_bytes = render_plist(&cfg).into_bytes();
+        assert_eq!(
+            env.calls,
+            vec![
+                // Forward install attempt
+                FakeLaunchctlCall::Bootout("com.teamproxy.claude".into()),
+                FakeLaunchctlCall::WaitExit {
+                    label: "com.teamproxy.claude".into(),
+                    pid: 4242,
+                },
+                FakeLaunchctlCall::Enable("com.teamproxy.claude".into()),
+                FakeLaunchctlCall::Bootstrap {
+                    plist: plist_path.clone(),
+                    disk_bytes: Some(new_bytes),
+                },
+                // Rollback: clean half-installed state, write original bytes, bootstrap + kickstart
+                FakeLaunchctlCall::Bootout("com.teamproxy.claude".into()),
+                FakeLaunchctlCall::Bootstrap {
+                    plist: plist_path,
+                    disk_bytes: Some(original_bytes),
+                },
+                FakeLaunchctlCall::Kickstart {
+                    label: "com.teamproxy.claude".into(),
+                    restart: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn service_install_rollback_restores_stopped_plist_and_bootstraps_without_kickstart() {
+        let dir = fresh_dir("svc-rollback-stopped");
+        let cfg = test_service_config(&dir.0);
+        let agents_dir = dir.0.join("LaunchAgents");
+        fs::create_dir_all(&agents_dir).unwrap();
+        let plist_path = agents_dir.join("com.teamproxy.claude.plist");
+        // Raw non-UTF8 bytes verify binary-safe restoration.
+        let original_bytes = b"bplist00\x00\xff\xfeoriginal-stopped-v1".to_vec();
+        fs::write(&plist_path, &original_bytes).unwrap();
+
+        let mut env = FakeLaunchd::new(
+            &dir.0,
+            vec![LaunchctlEntry {
+                pid: None,
+                label: "com.teamproxy.claude".into(),
+            }],
+            1,
+        );
+
+        let err = service_install_with(&cfg, &mut env).unwrap_err();
+        assert!(format!("{err:#}").contains("simulated launchctl bootstrap failure"), "{err:#}");
+
+        assert_eq!(
+            fs::read(&plist_path).unwrap(),
+            original_bytes,
+            "failed reinstall must restore the exact original bytes even for non-UTF8 plists"
+        );
+
+        let new_bytes = render_plist(&cfg).into_bytes();
+        assert_eq!(
+            env.calls,
+            vec![
+                FakeLaunchctlCall::Bootout("com.teamproxy.claude".into()),
+                FakeLaunchctlCall::Enable("com.teamproxy.claude".into()),
+                FakeLaunchctlCall::Bootstrap {
+                    plist: plist_path.clone(),
+                    disk_bytes: Some(new_bytes),
+                },
+                FakeLaunchctlCall::Bootout("com.teamproxy.claude".into()),
+                FakeLaunchctlCall::Bootstrap {
+                    plist: plist_path,
+                    disk_bytes: Some(original_bytes),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn service_install_rollback_removes_plist_on_fresh_install_bootstrap_failure() {
+        let dir = fresh_dir("svc-rollback-fresh");
+        let cfg = test_service_config(&dir.0);
+        let plist_path = dir.0.join("LaunchAgents").join("com.teamproxy.claude.plist");
+        let mut env = FakeLaunchd::new(&dir.0, Vec::new(), 1);
+
+        let err = service_install_with(&cfg, &mut env).unwrap_err();
+        assert!(format!("{err:#}").contains("simulated launchctl bootstrap failure"), "{err:#}");
+
+        assert!(
+            !plist_path.exists(),
+            "failed fresh install must remove the half-installed plist"
+        );
+
+        let new_bytes = render_plist(&cfg).into_bytes();
+        assert_eq!(
+            env.calls,
+            vec![
+                FakeLaunchctlCall::Bootout("com.teamproxy.claude".into()),
+                FakeLaunchctlCall::Enable("com.teamproxy.claude".into()),
+                FakeLaunchctlCall::Bootstrap {
+                    plist: plist_path,
+                    disk_bytes: Some(new_bytes),
+                },
+                FakeLaunchctlCall::Bootout("com.teamproxy.claude".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn service_install_rollback_restores_legacy_agent_on_fresh_install_failure() {
+        let dir = fresh_dir("svc-rollback-legacy");
+        let cfg = test_service_config(&dir.0);
+        let agents_dir = dir.0.join("LaunchAgents");
+        fs::create_dir_all(&agents_dir).unwrap();
+        let legacy_plist = agents_dir.join("com.hyeongsu.teamclaude.plist");
+        let legacy_bytes = b"<plist>legacy-claude</plist>".to_vec();
+        fs::write(&legacy_plist, &legacy_bytes).unwrap();
+        let own_plist = agents_dir.join("com.teamproxy.claude.plist");
+
+        let mut env = FakeLaunchd::new(
+            &dir.0,
+            vec![LaunchctlEntry {
+                pid: Some(777),
+                label: "com.hyeongsu.teamclaude".into(),
+            }],
+            1,
+        );
+
+        let err = service_install_with(&cfg, &mut env).unwrap_err();
+        assert!(format!("{err:#}").contains("legacy LaunchAgent restored"), "{err:#}");
+        assert!(!own_plist.exists(), "half-installed canonical plist must be removed");
+        assert_eq!(
+            fs::read(&legacy_plist).unwrap(),
+            legacy_bytes,
+            "legacy plist must be moved back to LaunchAgents"
+        );
+        assert!(
+            env.calls.contains(&FakeLaunchctlCall::Bootstrap {
+                plist: legacy_plist,
+                disk_bytes: Some(legacy_bytes),
+            }),
+            "legacy agent must be bootstrapped back: {:?}",
+            env.calls
         );
     }
 }
