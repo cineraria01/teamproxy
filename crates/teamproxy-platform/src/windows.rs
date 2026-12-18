@@ -19,9 +19,10 @@ use std::time::Duration;
 
 pub const PLATFORM_NAME: &str = "windows";
 
-/// Restart interval Windows Task Scheduler enforces via `<RestartOnFailure><Interval>PT1M</Interval>`
+/// Restart interval Windows Task Scheduler enforces via `<RestartOnFailure><Interval>`
 /// in `windows_render::render_task_xml`.
-pub const SUPERVISOR_RESTART_INTERVAL: Duration = Duration::from_secs(60);
+pub const SUPERVISOR_RESTART_INTERVAL: Duration =
+    Duration::from_secs(crate::windows_render::TASK_RESTART_INTERVAL_SECS);
 
 /// Win32 `CREATE_NO_WINDOW` creation flag preventing console child processes
 /// (`schtasks`, `tasklist`, `reg.exe`, `powershell`, `teamproxy.exe`) from flashing

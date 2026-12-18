@@ -50,6 +50,14 @@ const CMD_UTF8_CODEPAGE: &str = "chcp 65001 >nul 2>nul\r\n";
 /// in a path or argument is never expanded as `!VAR!`.
 const CMD_SETLOCAL: &str = "setlocal EnableExtensions DisableDelayedExpansion\r\n";
 
+/// Restart interval (in whole minutes) Windows Task Scheduler enforces via
+/// `<RestartOnFailure><Interval>PT{N}M</Interval>` (Windows Task Scheduler requires >= 1 minute).
+pub(crate) const TASK_RESTART_INTERVAL_MINUTES: u64 = 1;
+
+/// Same restart interval in seconds, shared as the single source of truth with
+/// `windows::SUPERVISOR_RESTART_INTERVAL`.
+pub(crate) const TASK_RESTART_INTERVAL_SECS: u64 = TASK_RESTART_INTERVAL_MINUTES * 60;
+
 /// Server wrapper the task runs: keeps one old log of up to 10 MB, runs the server, returns its exit code.
 pub(crate) fn render_server_cmd(config: &ServiceConfig) -> Result<String> {
     // Runs in its own hidden console, so the code page change needs no restore.
@@ -385,7 +393,7 @@ pub(crate) fn render_task_xml(config: &ServiceConfig, user: &str, runner_cmd: &P
     <Enabled>true</Enabled>
     <Hidden>true</Hidden>
     <RestartOnFailure>
-      <Interval>PT1M</Interval>
+      <Interval>PT{restart_mins}M</Interval>
       <Count>9999</Count>
     </RestartOnFailure>
   </Settings>
@@ -397,7 +405,8 @@ pub(crate) fn render_task_xml(config: &ServiceConfig, user: &str, runner_cmd: &P
   </Actions>
 </Task>
 "#,
-        pool = xml_escape(&config.pool)
+        pool = xml_escape(&config.pool),
+        restart_mins = TASK_RESTART_INTERVAL_MINUTES,
     )
 }
 
@@ -711,5 +720,21 @@ mod tests {
         assert!(q.contains(r"o''k"));
         assert!(q.contains("$_.ProcessId -ne $PID"));
         assert!(q.contains("OrdinalIgnoreCase"));
+    }
+
+    #[test]
+    fn task_xml_restart_interval_matches_shared_constant() {
+        let xml = render_task_xml(&sample_config(), r"PC\user", Path::new(r"C:\Users\u\t.vbs"));
+        let start = xml.find("<Interval>PT").expect("RestartOnFailure Interval tag");
+        let after = &xml[start + "<Interval>PT".len()..];
+        let end = after.find("M</Interval>").expect("Interval in minutes");
+        let mins: u64 = after[..end].parse().expect("numeric minutes");
+        assert_eq!(mins, TASK_RESTART_INTERVAL_MINUTES);
+        assert_eq!(mins * 60, TASK_RESTART_INTERVAL_SECS);
+        let win_src = include_str!("windows.rs");
+        assert!(
+            win_src.contains("TASK_RESTART_INTERVAL_SECS"),
+            "windows.rs SUPERVISOR_RESTART_INTERVAL must derive from windows_render::TASK_RESTART_INTERVAL_SECS"
+        );
     }
 }
