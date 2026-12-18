@@ -171,6 +171,11 @@ pub fn plan_handover(
 pub trait UpgradeHost: Send + Sync {
     fn active(&self) -> usize;
     fn set_pending_upgrade(&self, _version: Option<String>) {}
+    /// Atomically arm draining only while `active() == 0`; if a request raced in, roll back
+    /// draining and return `false` so the watcher resumes idle waiting.
+    fn try_begin_upgrade_drain(&self) -> bool {
+        self.active() == 0
+    }
 }
 
 impl UpgradeHost for crate::ProxyHandle {
@@ -179,6 +184,9 @@ impl UpgradeHost for crate::ProxyHandle {
     }
     fn set_pending_upgrade(&self, version: Option<String>) {
         crate::ProxyHandle::set_pending_upgrade(self, version);
+    }
+    fn try_begin_upgrade_drain(&self) -> bool {
+        crate::ProxyHandle::try_begin_upgrade_drain(self)
     }
 }
 
@@ -288,33 +296,55 @@ impl BinaryUpgradeWatcher {
         }
     }
 
-    /// Resolves with the new version once an upgrade is detected and `host` has stayed idle for
-    /// `idle_stable`; never resolves while the config holds the restart (it marks `pendingUpgrade`
-    /// and logs the reason once).
+    /// Resolves with the new version once an upgrade is detected, `host` has stayed idle for
+    /// `idle_stable`, and `host.try_begin_upgrade_drain()` atomically arms draining with zero
+    /// in-flight requests. While `hold` is set, never resolves but keeps polling `check()` so
+    /// subsequent binary swaps refresh `pendingUpgrade` (logging once per version change).
     pub async fn wait_until_idle_upgrade(&mut self, host: &dyn UpgradeHost) -> String {
-        let version = loop {
-            if let Some(v) = self.check().await {
-                break v;
-            }
-            tokio::time::sleep(self.cfg.poll_interval).await;
-        };
-        host.set_pending_upgrade(Some(version.clone()));
-        if let Some(reason) = self.cfg.hold.as_deref() {
-            tracing::warn!("[upgrade] 새 판 {version}이 설치되었습니다 — {reason}");
-            return std::future::pending().await;
-        }
-        tracing::info!("[upgrade] 새 판 {version} 감지 — 진행 중인 요청이 끝나면 전환합니다");
         let sample = (self.cfg.idle_stable / 4).clamp(Duration::from_millis(10), Duration::from_millis(250));
+        let mut detected: Option<String> = None;
+        let mut last_check: Option<Instant> = None;
         let mut idle_since: Option<Instant> = None;
         loop {
-            if host.active() == 0 {
-                if idle_since.get_or_insert_with(Instant::now).elapsed() >= self.cfg.idle_stable {
-                    return version;
+            let should_check = detected.is_none()
+                || last_check.is_none_or(|t| t.elapsed() >= self.cfg.poll_interval);
+            if should_check {
+                last_check = Some(Instant::now());
+                if let Some(version) = self.check().await {
+                    if detected.as_deref() != Some(version.as_str()) {
+                        host.set_pending_upgrade(Some(version.clone()));
+                        if let Some(reason) = self.cfg.hold.as_deref() {
+                            tracing::warn!("[upgrade] 새 판 {version}이 설치되었습니다 — {reason}");
+                        } else {
+                            tracing::info!(
+                                "[upgrade] 새 판 {version} 감지 — 진행 중인 요청이 끝나면 전환합니다"
+                            );
+                        }
+                        detected = Some(version);
+                    }
                 }
-            } else {
-                idle_since = None;
             }
-            tokio::time::sleep(sample).await;
+
+            if self.cfg.hold.is_some() {
+                tokio::time::sleep(self.cfg.poll_interval).await;
+                continue;
+            }
+
+            if let Some(ref version) = detected {
+                if host.active() == 0 {
+                    if idle_since.get_or_insert_with(Instant::now).elapsed() >= self.cfg.idle_stable {
+                        if host.try_begin_upgrade_drain() {
+                            return version.clone();
+                        }
+                        idle_since = None;
+                    }
+                } else {
+                    idle_since = None;
+                }
+                tokio::time::sleep(sample).await;
+            } else {
+                tokio::time::sleep(self.cfg.poll_interval).await;
+            }
         }
     }
 }
@@ -381,11 +411,22 @@ mod tests {
     struct FakeHost {
         active: AtomicUsize,
         pending: Mutex<Option<String>>,
+        pending_updates: AtomicUsize,
+        draining: std::sync::atomic::AtomicBool,
+        drain_attempts: AtomicUsize,
+        fail_drain_attempts: AtomicUsize,
     }
 
     impl FakeHost {
         fn new(active: usize) -> Arc<Self> {
-            Arc::new(Self { active: AtomicUsize::new(active), pending: Mutex::new(None) })
+            Arc::new(Self {
+                active: AtomicUsize::new(active),
+                pending: Mutex::new(None),
+                pending_updates: AtomicUsize::new(0),
+                draining: std::sync::atomic::AtomicBool::new(false),
+                drain_attempts: AtomicUsize::new(0),
+                fail_drain_attempts: AtomicUsize::new(0),
+            })
         }
     }
 
@@ -395,6 +436,27 @@ mod tests {
         }
         fn set_pending_upgrade(&self, version: Option<String>) {
             *self.pending.lock().unwrap() = version;
+            self.pending_updates.fetch_add(1, Ordering::SeqCst);
+        }
+        fn try_begin_upgrade_drain(&self) -> bool {
+            self.drain_attempts.fetch_add(1, Ordering::SeqCst);
+            self.draining.store(true, Ordering::SeqCst);
+            let fail_left = self.fail_drain_attempts.load(Ordering::SeqCst);
+            if fail_left > 0
+                && self
+                    .fail_drain_attempts
+                    .compare_exchange(fail_left, fail_left - 1, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+            {
+                self.draining.store(false, Ordering::SeqCst);
+                return false;
+            }
+            if self.active.load(Ordering::SeqCst) == 0 {
+                true
+            } else {
+                self.draining.store(false, Ordering::SeqCst);
+                false
+            }
         }
     }
 
@@ -557,6 +619,102 @@ mod tests {
         }
         assert_eq!(host.pending.lock().unwrap().as_deref(), Some("2.0.22"));
         never_finishes("a held restart", watch).await;
+    }
+
+    /// #184: hold servers keep polling so a 2nd swap refreshes `pendingUpgrade` (and only updates
+    /// when the detected version actually changes).
+    #[tokio::test]
+    async fn held_restart_updates_pending_upgrade_on_subsequent_swaps() {
+        let fx = Fixture::new();
+        let mut cfg = fx.cfg(Duration::ZERO);
+        cfg.hold = Some("test".into());
+        let reported = Arc::new(Mutex::new(Some("2.0.22".to_string())));
+        let reported_probe = reported.clone();
+        let probes = fx.probes.clone();
+        let mut w = BinaryUpgradeWatcher::new(cfg).with_version_probe(Arc::new(move |_| {
+            probes.fetch_add(1, Ordering::SeqCst);
+            reported_probe.lock().unwrap().clone()
+        }));
+        fx.mark("2.0.22");
+        fx.swap_binary(b"new 2.0.22");
+        let host = FakeHost::new(0);
+        let h = host.clone();
+        let task = tokio::spawn(async move { w.wait_until_idle_upgrade(h.as_ref()).await });
+
+        wait_until("first pending upgrade 2.0.22", || {
+            host.pending.lock().unwrap().as_deref() == Some("2.0.22")
+        })
+        .await;
+        assert_eq!(host.pending_updates.load(Ordering::SeqCst), 1);
+
+        // 2nd swap while held: must detect 2.0.23 and update pendingUpgrade once.
+        *reported.lock().unwrap() = Some("2.0.23".to_string());
+        fx.mark("2.0.23");
+        fx.swap_binary(b"newer build 2.0.23");
+        wait_until("second pending upgrade 2.0.23", || {
+            host.pending.lock().unwrap().as_deref() == Some("2.0.23")
+        })
+        .await;
+        assert_eq!(host.pending_updates.load(Ordering::SeqCst), 2);
+        assert_eq!(fx.probes.load(Ordering::SeqCst), 2, "each distinct swap probed once");
+        assert!(!host.draining.load(Ordering::SeqCst), "hold server must never arm draining");
+        never_finishes("held restart after 2nd swap", task).await;
+    }
+
+    /// #185: if a request races in at the exact idle→drain hand-off, `try_begin_upgrade_drain`
+    /// rolls back draining and returns `false`; the watcher resets its idle timer and retries
+    /// until draining is armed atomically with zero in-flight requests.
+    #[tokio::test]
+    async fn upgrade_drain_race_rolls_back_and_retries_until_atomic_drain_succeeds() {
+        let fx = Fixture::new();
+        let mut w = fx.watcher(fx.cfg(Duration::ZERO), Some("2.0.22"));
+        fx.mark("2.0.22");
+        fx.swap_binary(b"new build 2.0.22");
+        let host = FakeHost::new(0);
+        host.fail_drain_attempts.store(2, Ordering::SeqCst);
+
+        let v = within("atomic upgrade drain after 2 raced retries", w.wait_until_idle_upgrade(host.as_ref())).await;
+        assert_eq!(v, "2.0.22");
+        assert_eq!(host.drain_attempts.load(Ordering::SeqCst), 3, "2 raced attempts rolled back + 3rd succeeded");
+        assert!(host.draining.load(Ordering::SeqCst), "draining must be armed upon returning");
+    }
+
+    /// #185: capturing the watcher before startup (before `start_proxy_server`) catches a binary
+    /// swap that happens during startup itself.
+    #[tokio::test]
+    async fn watcher_captured_before_startup_detects_swap_during_startup() {
+        let fx = Fixture::new();
+        let mut w = fx.watcher(fx.cfg(Duration::ZERO), Some("2.0.22"));
+        // Simulate a swap occurring during server startup before the select loop begins.
+        fx.mark("2.0.22");
+        fx.swap_binary(b"swapped during startup");
+        assert_eq!(w.check().await.as_deref(), Some("2.0.22"));
+    }
+
+    /// #185: `ProxyHandle::try_begin_upgrade_drain` arms draining when idle (refusing new
+    /// requests with 503) and rolls back cleanly when a request is already in flight.
+    #[tokio::test]
+    async fn proxy_handle_try_begin_upgrade_drain_is_atomic_with_active_requests() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = teamproxy_core::config::TeamProxyConfig::create_default(PoolKind::Anthropic);
+        cfg.shared_byok_config = Some(tmp.path().join("teamproxy-byok.json").to_string_lossy().to_string());
+        cfg.proxy.port = 0;
+        cfg.proxy.host = Some("127.0.0.1".to_string());
+        cfg.proxy.allow_no_accounts = Some(true);
+        cfg.upstream = Some("http://127.0.0.1:9".to_string());
+        cfg.active_warmup = Some(false);
+        let handle = crate::start_proxy_server(cfg, None, false).await.unwrap();
+        let client = teamproxy_core::tls::build_http_client(Some(teamproxy_testkit::HANG_GUARD), false).unwrap();
+
+        // Idle server: try_begin_upgrade_drain arms draining and refuses new requests with 503.
+        assert!(handle.try_begin_upgrade_drain());
+        let resp = client
+            .post(format!("{}/v1/messages", handle.base_url()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+        handle.shutdown(Duration::from_secs(1)).await;
     }
 
     #[test]

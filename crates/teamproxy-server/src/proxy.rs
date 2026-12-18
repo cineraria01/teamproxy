@@ -205,6 +205,19 @@ fn normalize_local_control_path(path: &str) -> Option<String> {
     None
 }
 
+fn draining_response() -> Response<BoxBody> {
+    Response::builder()
+        .status(StatusCode::SERVICE_UNAVAILABLE)
+        .header("content-type", "application/json")
+        .header("retry-after", "1")
+        .header(http::header::CONNECTION, "close")
+        .body(full_body(
+            json!({ "error": { "type": "overloaded_error", "message": "Proxy is draining for shutdown." } })
+                .to_string(),
+        ))
+        .unwrap()
+}
+
 fn json_response(status: StatusCode, body: Value) -> Response<BoxBody> {
     Response::builder()
         .status(status)
@@ -1004,7 +1017,20 @@ async fn ensure_agy_oauth_client(
 
 impl ProxyHandle {
     pub fn active_requests(&self) -> usize {
-        self.active_requests.load(Ordering::Relaxed)
+        self.active_requests.load(Ordering::Acquire)
+    }
+
+    /// Atomically arm draining for an upgrade only when zero requests are currently in flight.
+    /// If a request raced in before draining became visible, rolls back draining and returns
+    /// `false` so the watcher can return to idle waiting instead of forcing a mid-stream drain.
+    pub fn try_begin_upgrade_drain(&self) -> bool {
+        self.draining.store(true, Ordering::SeqCst);
+        if self.active_requests.load(Ordering::SeqCst) == 0 {
+            true
+        } else {
+            self.draining.store(false, Ordering::SeqCst);
+            false
+        }
     }
 
     /// Show (or clear) the version a swapped binary is waiting with as `pendingUpgrade`.
@@ -1573,20 +1599,11 @@ async fn handle_http_request(
     // Draining (graceful shutdown): refuse new work and close the connection so the client
     // reconnects to the next server. The status probe and a local Cursor lane call (it belongs
     // to a completion that is already admitted) still pass.
-    if shared.draining.load(Ordering::Acquire)
+    if shared.draining.load(Ordering::SeqCst)
         && !(method == Method::GET && path_only == "/teamclaude/status")
         && !(is_local && is_cursor_lane_path(path_only))
     {
-        return Response::builder()
-            .status(StatusCode::SERVICE_UNAVAILABLE)
-            .header("content-type", "application/json")
-            .header("retry-after", "1")
-            .header(http::header::CONNECTION, "close")
-            .body(full_body(
-                json!({ "error": { "type": "overloaded_error", "message": "Proxy is draining for shutdown." } })
-                    .to_string(),
-            ))
-            .unwrap();
+        return draining_response();
     }
 
     if is_remote_serve {
@@ -1807,9 +1824,15 @@ async fn handle_http_request(
     }
 
     // 5. Admission capacity check before buffering body.
+    // Increment `active_requests` with `SeqCst` before re-checking `draining` (Dekker pair with
+    // `ProxyHandle::try_begin_upgrade_drain`) so no request can slip in after an idle upgrade
+    // drain is armed.
     let capacity = shared.account_manager.total_capacity().max(1);
-    let current_active = shared.active_requests.fetch_add(1, Ordering::AcqRel);
+    let current_active = shared.active_requests.fetch_add(1, Ordering::SeqCst);
     let active_guard = ActiveReqGuard(shared.active_requests.clone());
+    if shared.draining.load(Ordering::SeqCst) && !(is_local && is_cursor_lane_path(path_only)) {
+        return draining_response();
+    }
     if current_active >= capacity {
         if byok_match.is_some() {
             shared.byok_stats.rejected.fetch_add(1, Ordering::Relaxed);

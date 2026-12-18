@@ -1033,7 +1033,10 @@ async fn cmd_server(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
     // both remote pooling and local port access work seamlessly together.
     // A binary swapped by a self-update is picked up once this server is idle (graceful
     // drain-and-restart); headless servers also run the machine-wide update check themselves.
+    // Capture the launch binary's fingerprint right at server start (before cleanup, relay bind,
+    // or `start_proxy_server` probes) so a swap occurring during startup is never missed (#185).
     let launch_exe = canonical_current_exe().ok();
+    let (mut upgrade, plan) = upgrade_watcher_parts(pool, launch_exe.clone());
     let _ = tokio::task::spawn_blocking(teamproxy_platform::cleanup_old_update_files).await;
     let auto_update = teamproxy_server::auto_update_task::spawn_headless_auto_update(pool);
 
@@ -1065,7 +1068,6 @@ async fn cmd_server(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
             pool.display_title(),
             remote_client.url
         );
-        let (mut upgrade, plan) = upgrade_watcher_parts(pool, launch_exe.clone());
         let upgraded = tokio::select! {
             _ = async {
                 let mut watcher = teamproxy_platform::SignalWatcher::new();
@@ -1100,7 +1102,6 @@ async fn cmd_server(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
 
     // Wait for Ctrl-C / SIGTERM (SIGHUP reloads the whole config: accounts, remote, byok, proxy
     // key) or for an installed upgrade with no request in flight.
-    let (mut upgrade, plan) = upgrade_watcher_parts(pool, launch_exe.clone());
     let upgraded = tokio::select! {
         _ = wait_for_shutdown_signal(&handle) => None,
         v = wait_upgrade(upgrade.as_mut(), &handle) => Some(v),

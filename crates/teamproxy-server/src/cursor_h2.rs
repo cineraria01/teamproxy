@@ -458,7 +458,7 @@ async fn handle_cursor_h2_stream(
     let pathname = clean_path.split('?').next().unwrap_or("").to_string();
 
     // A lane stream belongs to an admitted completion (h2 is loopback-only): let it finish.
-    if ctx.draining.load(Ordering::Relaxed) && !is_lane {
+    if ctx.draining.load(Ordering::SeqCst) && !is_lane {
         send_dead_end(
             respond,
             ct,
@@ -485,8 +485,18 @@ async fn handle_cursor_h2_stream(
         }
     }
 
-    ctx.active_streams.fetch_add(1, Ordering::Relaxed);
+    ctx.active_streams.fetch_add(1, Ordering::SeqCst);
     let _stream_guard = ActiveStreamGuard(ctx.active_streams.clone());
+    if ctx.draining.load(Ordering::SeqCst) && !is_lane {
+        send_dead_end(
+            respond,
+            ct,
+            "unavailable",
+            "Proxy is draining for a verified deployment",
+            Some(1),
+        );
+        return;
+    }
 
     let agent = is_cursor_agent_path(&pathname);
     let streaming = ct.is_some_and(|c| c.starts_with("application/connect+"));
