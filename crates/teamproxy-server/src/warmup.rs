@@ -1032,6 +1032,15 @@ impl WarmupController {
         pass.await
     }
 
+    fn in_flight_quota_reload(&self) -> Option<QuotaReload> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .quota_reload
+            .as_ref()
+            .map(|(_, pass)| pass.clone())
+    }
+
     async fn run_quota_pass(&self) -> Value {
         let (targets, outcomes): (Vec<AcquiredAccount>, Vec<Result<(), String>>) = match self.provider {
             PoolKind::Anthropic => return self.refresh_anthropic_quota_all().await,
@@ -1584,6 +1593,9 @@ impl WarmupController {
                     _ = shut_rx.changed() => {
                         if let Some(task) = startup.take() {
                             let _ = task.await;
+                        }
+                        if let Some(pass) = self.in_flight_quota_reload() {
+                            let _ = pass.await;
                         }
                         self.flush_quota_snapshot().await;
                         break;
@@ -2485,6 +2497,68 @@ mod tests {
         assert!(
             w.am.account_quota(id).and_then(|q| q.codex_usage_at).is_some(),
             "startup refresh outlived the background loop"
+        );
+    }
+
+    #[tokio::test]
+    async fn detached_quota_reload_is_joined_on_shutdown() {
+        let token_gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let gate = token_gate.clone();
+        let up = mock(move |req| {
+            if req.target == "/token" {
+                Reply {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: json!({
+                        "access_token": "codex-fresh",
+                        "refresh_token": "rt-fresh",
+                        "expires_in": 3600
+                    })
+                    .to_string(),
+                    gate: Some(gate.clone()),
+                }
+            } else {
+                reply(200, &codex_usage_body())
+            }
+        })
+        .await;
+        let mut acct = oauth("c", PoolKind::Codex);
+        acct.expires_at = Some(now_ms() - 60_000);
+        let mut cfg = config(PoolKind::Codex, &up.url("/backend-api/codex"), vec![acct]);
+        cfg.warmup_interval_ms = Some(0);
+        cfg.codex_token_url = Some(up.url("/token"));
+        let w = controller(&cfg);
+        let id = id_of(&w, "c");
+
+        let (shut_tx, shut_rx) = watch::channel(false);
+        let mut bg = w.clone().spawn_background(3_600_000, false, shut_rx);
+
+        // Start a manual quota reload, then drop the caller (simulating HTTP client disconnect)
+        // while the detached pass is mid-token-refresh.
+        let w_caller = w.clone();
+        let caller = tokio::spawn(async move { w_caller.refresh_quota_all().await });
+        wait_until("detached reload reaches token endpoint", || up.hits("/token") > 0).await;
+        caller.abort();
+        let _ = caller.await;
+
+        let _ = shut_tx.send(true);
+        never_finishes(
+            "background loop while detached quota reload is in flight",
+            &mut bg,
+        )
+        .await;
+
+        token_gate.close();
+        within("background loop finishes after detached quota reload", bg)
+            .await
+            .unwrap();
+
+        assert_eq!(up.hits("/token"), 1);
+        assert_eq!(up.hits("/backend-api/wham/usage"), 1);
+        assert_eq!(w.am.list_all_accounts()[0].credential, "codex-fresh");
+        assert!(
+            w.am.account_quota(id).and_then(|q| q.codex_usage_at).is_some(),
+            "detached reload must complete before shutdown exits"
         );
     }
 
