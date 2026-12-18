@@ -868,9 +868,8 @@ impl ServerOverrides {
 /// The real binary behind this process. macOS `current_exe()` can return the alias symlink
 /// (`~/.local/bin/teamclaude`); children and OS services must run the binary itself.
 pub(crate) fn canonical_current_exe() -> Result<PathBuf> {
-    let exe = std::env::current_exe()?;
-    exe.canonicalize()
-        .map_err(|e| anyhow!("실행 파일 경로를 정규화하지 못했습니다({}): {e}", exe.display()))
+    teamproxy_platform::resolve_current_exe()
+        .map_err(|e| anyhow!("실행 파일 경로를 정규화하지 못했습니다: {e}"))
 }
 
 /// argv (after the program) an OS service runs the pool server with.

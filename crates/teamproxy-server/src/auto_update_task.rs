@@ -175,7 +175,12 @@ pub fn target_marker_match_path(target: &SelfUpdateTarget) -> Option<PathBuf> {
 fn marker_installed_version_at(marker_path: &Path, match_path: Option<&Path>) -> Option<String> {
     let match_path = match_path?;
     read_applied_marker_at(marker_path)
-        .filter(|m| m.replaced.is_empty() || m.replaced.iter().any(|r| match_path.starts_with(r)))
+        .filter(|m| {
+            m.replaced.is_empty()
+                || m.replaced
+                    .iter()
+                    .any(|r| teamproxy_platform::normalized_path_starts_with(match_path, Path::new(r)))
+        })
         .map(|m| m.to)
 }
 
@@ -374,7 +379,7 @@ fn ignore_event(_: UpdateEvent) {}
 /// not run (auto-update off, `TEAMPROXY_DISABLE_AUTO_UPDATE`, unsupported/dev install).
 pub fn spawn_headless_auto_update(pool: PoolKind) -> Option<tokio::task::JoinHandle<()>> {
     // Resolved before any swap: afterwards the running image's path may name the replaced file.
-    let launch_exe = std::env::current_exe().ok()?.canonicalize().ok()?;
+    let launch_exe = teamproxy_platform::resolve_current_exe().ok()?;
     spawn_headless_auto_update_with(
         pool,
         AutoUpdatePaths::for_this_machine(launch_exe),
@@ -1083,5 +1088,27 @@ mod tests {
         if let Some(mode) = teamproxy_platform::file_mode_bits(&path) {
             assert_eq!(mode, 0o600, "auto-update state file must be 0600");
         }
+    }
+
+    #[test]
+    fn marker_installed_version_matches_windows_verbatim_and_case_differences() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("self-update-applied.json");
+        teamproxy_core::auto_update::write_applied_marker_at(
+            &marker,
+            &teamproxy_core::auto_update::SelfUpdateAppliedMarker {
+                from: "2.0.39".into(),
+                to: "2.0.40".into(),
+                applied_at_ms: 1,
+                replaced: vec![r"C:\Users\Alice\AppData\Local\teamproxy".into()],
+            },
+        )
+        .unwrap();
+        let verbatim_exe = Path::new(r"\\?\c:\users\alice\appdata\local\teamproxy\teamproxy.exe");
+        assert_eq!(
+            marker_installed_version_at(&marker, Some(verbatim_exe)),
+            Some("2.0.40".to_string()),
+            "Windows verbatim launch_exe must still match non-verbatim marker replaced prefix"
+        );
     }
 }

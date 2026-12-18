@@ -1015,7 +1015,7 @@ const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 pub(crate) fn self_update_facts(exe: &Path) -> crate::InstallFacts {
     crate::InstallFacts {
         os: INSTALL_OS,
-        temp_dirs: crate::temp_dir_candidates(&["TEMP", "TMP"], &[], false),
+        temp_dirs: crate::temp_dir_candidates(&["TEMP", "TMP"], &[], true),
         read_only_volume: false,
         siblings: crate::existing_siblings(exe, &[crate::WINDOWS_GUI_NAME, crate::WINDOWS_CLI_NAME]),
     }

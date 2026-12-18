@@ -2139,14 +2139,61 @@ pub fn inspect_self_update_target_for(exe: &Path) -> SelfUpdateTarget {
     classify_self_update_target(exe, current_release_arch(), &facts)
 }
 
-/// `current_exe()` with multicall symlinks (`~/.local/bin/teamclaude` → the real binary) resolved.
-/// Windows keeps the plain path: its aliases are `.cmd` shims, and a canonical `\\?\C:\…` path
-/// would never compare equal to `%TEMP%`.
-fn resolve_self_exe(exe: PathBuf) -> PathBuf {
-    if imp::INSTALL_OS == InstallOs::Windows {
-        return exe;
+/// Remove a Windows verbatim path prefix (`\\?\C:\…` → `C:\…`, `\\?\UNC\host\share` → `\\host\share`).
+/// Safe to call on every OS so pure path helpers behave identically in cross-OS tests.
+pub fn strip_windows_verbatim(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
     }
-    std::fs::canonicalize(&exe).unwrap_or(exe)
+}
+
+fn looks_like_windows_path(s: &str) -> bool {
+    let b = s.as_bytes();
+    (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
+        || s.starts_with(r"\\")
+        || s.contains('\\')
+}
+
+/// Component-wise prefix check that normalizes Windows verbatim prefixes (`\\?\`), slash direction,
+/// and ASCII case when comparing Windows-shaped paths, while keeping exact `Path::starts_with`
+/// semantics on POSIX paths.
+pub fn normalized_path_starts_with(path: &Path, prefix: &Path) -> bool {
+    let p = strip_windows_verbatim(path);
+    let q = strip_windows_verbatim(prefix);
+    let ps = p.to_string_lossy();
+    let qs = q.to_string_lossy();
+    if looks_like_windows_path(&ps) || looks_like_windows_path(&qs) {
+        let split = |s: &str| -> Vec<String> {
+            s.split(['\\', '/'])
+                .filter(|seg| !seg.is_empty())
+                .map(|seg| seg.to_ascii_lowercase())
+                .collect()
+        };
+        let p_segs = split(&ps);
+        let q_segs = split(&qs);
+        !q_segs.is_empty() && p_segs.len() >= q_segs.len() && p_segs[..q_segs.len()] == q_segs[..]
+    } else {
+        p.starts_with(&q)
+    }
+}
+
+/// Resolve the current executable path (following Unix multicall symlinks and expanding Windows
+/// 8.3 short paths) without retaining a Windows `\\?\` verbatim prefix.
+pub fn resolve_current_exe() -> Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    Ok(resolve_self_exe(exe))
+}
+
+/// `current_exe()` with symlinks / Windows 8.3 short paths resolved and any `\\?\` verbatim prefix
+/// stripped so the path matches `%TEMP%`, `.cmd` shims, and `self-update-applied.json` entries.
+fn resolve_self_exe(exe: PathBuf) -> PathBuf {
+    let resolved = std::fs::canonicalize(&exe).unwrap_or(exe);
+    strip_windows_verbatim(&resolved)
 }
 
 /// The pure install-shape rules (see [`SelfUpdateTarget`]); every OS fact comes from `facts`.
@@ -2284,7 +2331,7 @@ pub(crate) fn temp_dir_candidates(env_keys: &[&str], fixed: &[&str], canonicaliz
     if canonicalize {
         for p in out.clone() {
             if let Ok(c) = std::fs::canonicalize(&p) {
-                push(&mut out, c);
+                push(&mut out, strip_windows_verbatim(&c));
             }
         }
     }
@@ -4795,5 +4842,33 @@ mod self_update_tests {
             violations.is_empty(),
             "OS cfg outside imp module declarations in platform/src/lib.rs: {violations:?}"
         );
+    }
+
+    #[test]
+    fn strip_windows_verbatim_and_normalized_prefix_handle_drive_unc_and_posix() {
+        assert_eq!(
+            strip_windows_verbatim(Path::new(r"\\?\C:\Users\Alice\teamproxy.exe")),
+            PathBuf::from(r"C:\Users\Alice\teamproxy.exe")
+        );
+        assert_eq!(
+            strip_windows_verbatim(Path::new(r"\\?\UNC\files\share\teamproxy.exe")),
+            PathBuf::from(r"\\files\share\teamproxy.exe")
+        );
+        assert_eq!(
+            strip_windows_verbatim(Path::new("/usr/local/bin/teamproxy")),
+            PathBuf::from("/usr/local/bin/teamproxy")
+        );
+        assert!(normalized_path_starts_with(
+            Path::new(r"\\?\c:\Users\Alice\teamproxy\teamproxy.exe"),
+            Path::new(r"C:\Users\alice\teamproxy")
+        ));
+        assert!(!normalized_path_starts_with(
+            Path::new(r"C:\Users\Alice\teamproxy2\teamproxy.exe"),
+            Path::new(r"C:\Users\Alice\teamproxy")
+        ));
+        assert!(normalized_path_starts_with(
+            Path::new("/Applications/TeamProxy.app/Contents/MacOS/teamproxy"),
+            Path::new("/Applications/TeamProxy.app")
+        ));
     }
 }
