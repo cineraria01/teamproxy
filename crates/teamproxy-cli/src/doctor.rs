@@ -136,6 +136,8 @@ pub struct PoolFacts {
     pub service: ServiceFacts,
     /// Accounts with the live server's view merged in (config-only when it is not running).
     pub accounts: Vec<AccountView>,
+    /// True when the local pool server answered live status for `accounts`; false when offline/remote.
+    pub live_checked: bool,
 }
 
 /// The shared BYOK file.
@@ -404,7 +406,7 @@ pub fn recovery_command(pool: PoolKind, name: &str, reason: &str) -> String {
 }
 
 /// (e) Accounts the pool cannot use until someone acts.
-pub fn check_accounts(pool: PoolKind, accounts: &[AccountView]) -> Vec<Check> {
+pub fn check_accounts(pool: PoolKind, accounts: &[AccountView], live_checked: bool) -> Vec<Check> {
     if accounts.is_empty() {
         return vec![Check::new("account", Some(pool), Level::Info, "등록된 계정이 없습니다.")
             .fix(format!("{} login", pool.cli_name()))];
@@ -426,12 +428,24 @@ pub fn check_accounts(pool: PoolKind, accounts: &[AccountView]) -> Vec<Check> {
         })
         .collect();
     if out.is_empty() {
-        out.push(Check::new(
-            "account",
-            Some(pool),
-            Level::Ok,
-            format!("계정 {}개, 조치가 필요한 계정 없음.", accounts.len()),
-        ));
+        if live_checked {
+            out.push(Check::new(
+                "account",
+                Some(pool),
+                Level::Ok,
+                format!("계정 {}개, 조치가 필요한 계정 없음.", accounts.len()),
+            ));
+        } else {
+            out.push(Check::new(
+                "account",
+                Some(pool),
+                Level::Info,
+                format!(
+                    "계정 {}개 등록됨 (서버가 꺼져 있어 라이브 인증 상태는 확인하지 못했습니다).",
+                    accounts.len()
+                ),
+            ));
+        }
     }
     out
 }
@@ -557,7 +571,7 @@ pub fn evaluate(f: &DoctorFacts) -> Vec<Check> {
         out.push(check_service(p.pool, &p.service));
         if let ConfigState::Loaded(ref cfg) = p.config {
             out.extend(check_remote(p.pool, cfg));
-            out.extend(check_accounts(p.pool, &p.accounts));
+            out.extend(check_accounts(p.pool, &p.accounts, p.live_checked));
         }
     }
     out.extend(check_shared_byok(&f.byok));
@@ -625,7 +639,7 @@ async fn gather_pool(pool: PoolKind, cfg_dir: &Path) -> PoolFacts {
     let config = match load_config_readonly(&config_path) {
         Ok(Some(cfg)) => ConfigState::Loaded(Box::new(cfg)),
         Ok(None) => ConfigState::Missing,
-        Err(e) => ConfigState::Unreadable(e.to_string()),
+        Err(e) => ConfigState::Unreadable(format!("{e:#}")),
     };
     let config_private = match config {
         ConfigState::Missing => None,
@@ -676,9 +690,10 @@ async fn gather_pool(pool: PoolKind, cfg_dir: &Path) -> PoolFacts {
     } else {
         None
     };
+    let live_checked = live.is_some();
     let accounts = account_views(&cfg.accounts, live.as_ref());
 
-    PoolFacts { pool, config_path, config, config_private, server, service, accounts }
+    PoolFacts { pool, config_path, config, config_private, server, service, accounts, live_checked }
 }
 
 fn gather_byok(cfg_dir: &Path) -> ByokFacts {
@@ -688,9 +703,9 @@ fn gather_byok(cfg_dir: &Path) -> ByokFacts {
         Ok(Some(c)) => ByokState::Loaded {
             enabled: c.enabled,
             has_key: c.has_valid_key(),
-            basic_auth: c.has_basic_auth(),
+            basic_auth: c.enabled && c.has_basic_auth(),
         },
-        Err(e) => ByokState::Unreadable(e.to_string()),
+        Err(e) => ByokState::Unreadable(format!("{e:#}")),
     };
     let private = teamproxy_platform::file_is_private(&path);
     ByokFacts { path, state, private }
@@ -747,7 +762,24 @@ fn gather_paths() -> (Vec<PathEntry>, Vec<PathEntry>) {
     (multicall, externals)
 }
 
-/// A launcher shim (Windows `.cmd`) points at `exe` when it names that path.
+/// A launcher shim (Windows `.cmd`) points at `exe` when it names that path, accounting for
+/// Windows `%`→`%%` batch escaping, `\\?\` verbatim prefixes, slash direction, and ASCII case.
+pub fn shim_text_targets_exe(text: &str, exe: &Path) -> bool {
+    let clean = teamproxy_platform::strip_windows_verbatim(exe);
+    let raw = clean.to_string_lossy();
+    let escaped = raw.replace('%', "%%");
+    let normalize = |s: &str| {
+        s.replace(r#"\\?\UNC\"#, r#"\\"#)
+            .replace(r#"\\?\"#, "")
+            .replace('/', "\\")
+            .to_ascii_lowercase()
+    };
+    let hay = normalize(text);
+    let raw_n = normalize(&raw);
+    let esc_n = normalize(&escaped);
+    (!raw_n.is_empty() && hay.contains(&raw_n)) || (!esc_n.is_empty() && hay.contains(&esc_n))
+}
+
 fn shim_targets(shim: &Path, exe: &Path) -> bool {
     let is_shim = shim
         .extension()
@@ -755,7 +787,7 @@ fn shim_targets(shim: &Path, exe: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("cmd"));
     is_shim
         && std::fs::read_to_string(shim)
-            .map(|text| text.contains(&exe.display().to_string()))
+            .map(|text| shim_text_targets_exe(&text, exe))
             .unwrap_or(false)
 }
 
@@ -910,7 +942,7 @@ mod tests {
             { "name": "d", "errorReason": "subscription-ended" }
         ]});
         let views = account_views(&cfg_accounts, Some(&live));
-        let checks = check_accounts(p, &views);
+        let checks = check_accounts(p, &views, true);
         assert_eq!(checks.len(), 4, "{checks:?}");
         assert_eq!(checks[0].level, Level::Error);
         assert!(checks[0].message.contains("인증이 취소되었습니다"), "{}", checks[0].message);
@@ -921,8 +953,9 @@ mod tests {
         assert!(checks[3].fix.as_deref().unwrap().starts_with("teamclaude disable d"));
 
         let fine = account_views(&cfg_accounts[..2], None);
-        assert_eq!(check_accounts(p, &fine)[0].level, Level::Ok);
-        assert_eq!(check_accounts(p, &[])[0].fix.as_deref(), Some("teamclaude login"));
+        assert_eq!(check_accounts(p, &fine, true)[0].level, Level::Ok);
+        assert_eq!(check_accounts(p, &fine, false)[0].level, Level::Info);
+        assert_eq!(check_accounts(p, &[], false)[0].fix.as_deref(), Some("teamclaude login"));
     }
 
     #[test]
@@ -936,6 +969,7 @@ mod tests {
             server: ServerFacts::default(),
             service: ServiceFacts::default(),
             accounts: Vec::new(),
+            live_checked: false,
         };
         let c = check_config(&facts);
         assert_eq!(c[0].level, Level::Ok);
@@ -1038,5 +1072,89 @@ mod tests {
         assert!(lines.iter().any(|l| l.contains("[오류] b")));
         assert!(lines.iter().any(|l| l.contains("→ do x")));
         assert!(lines.last().unwrap().contains("오류 1 · 주의 1"));
+    }
+
+    #[tokio::test]
+    async fn gather_reports_json_line_and_column_on_broken_config_and_byok() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_dir = tmp.path();
+        std::fs::write(cfg_dir.join("teamclaude.json"), "{\n  \"accounts\": [\n").unwrap();
+        std::fs::write(cfg_dir.join("teamproxy-byok.json"), "{\n  \"enabled\": tru\n}").unwrap();
+
+        let pf = gather_pool(PoolKind::Anthropic, cfg_dir).await;
+        match pf.config {
+            ConfigState::Unreadable(ref msg) => {
+                assert!(
+                    msg.contains("line ") && msg.contains("column "),
+                    "broken pool JSON error must include serde_json line/column (#54): {msg}"
+                );
+            }
+            other => panic!("expected Unreadable config, got {other:?}"),
+        }
+
+        let bf = gather_byok(cfg_dir);
+        match bf.state {
+            ByokState::Unreadable(ref msg) => {
+                assert!(
+                    msg.contains("line ") && msg.contains("column "),
+                    "broken BYOK JSON error must include serde_json line/column (#54): {msg}"
+                );
+            }
+            other => panic!("expected Unreadable BYOK, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn shim_text_targets_exe_normalizes_percent_verbatim_and_ascii_case() {
+        let shim = "@echo off\r\n\"C:\\Users\\100%%Team\\App\\teamproxy.exe\" %*\r\n";
+        assert!(
+            shim_text_targets_exe(shim, Path::new(r"\\?\c:\users\100%team\app\teamproxy.exe")),
+            "shim match must normalize %->%%, verbatim prefix, and ASCII case (#56)"
+        );
+        assert!(
+            !shim_text_targets_exe(shim, Path::new(r"C:\Other\teamproxy.exe")),
+            "unrelated exe must not match"
+        );
+    }
+
+    #[tokio::test]
+    async fn doctor_marks_accounts_live_unchecked_when_server_is_offline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_dir = tmp.path();
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+        cfg.proxy.port = teamproxy_testkit::closed_port();
+        cfg.accounts.push(AccountConfig {
+            name: "alpha".to_string(),
+            account_type: "oauth".to_string(),
+            ..Default::default()
+        });
+        teamproxy_core::config::save_config_atomic(&cfg_dir.join("teamclaude.json"), &cfg).unwrap();
+
+        let pf = gather_pool(PoolKind::Anthropic, cfg_dir).await;
+        let checks = evaluate(&DoctorFacts {
+            pools: vec![pf],
+            byok: ByokFacts {
+                path: cfg_dir.join("teamproxy-byok.json"),
+                state: ByokState::Missing,
+                private: None,
+            },
+            multicall: Vec::new(),
+            externals: Vec::new(),
+        });
+        let acct_check = checks
+            .iter()
+            .find(|c| c.area == "account" && c.pool == Some(PoolKind::Anthropic))
+            .expect("account check present");
+        assert_eq!(acct_check.level, Level::Info, "offline accounts should be Info (#55): {acct_check:?}");
+        assert!(
+            !acct_check.message.contains("조치가 필요한 계정 없음"),
+            "offline check must not claim no action needed without live check (#55): {}",
+            acct_check.message
+        );
+        assert!(
+            acct_check.message.contains("라이브 인증 상태") || acct_check.message.contains("확인하지 못"),
+            "offline check must explain live auth status was not checked (#55): {}",
+            acct_check.message
+        );
     }
 }
