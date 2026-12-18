@@ -312,15 +312,29 @@ fn render_accounts_usage_outcome_at(
     let code = if all_failed { 1 } else { 0 };
     let text = if as_json {
         let views = res.registry.public_views();
-        json!({
+        let mut obj = json!({
             "ok": !all_failed,
             "total": res.total,
             "updated": res.updated,
             "failed": res.failed,
             "accounts": views,
             "results": res.results,
-        })
-        .to_string()
+        });
+        if all_failed {
+            let summary = format!(
+                "사용량 조회 실패: 전체 {}개 중 실패 {}개",
+                res.total, res.failed
+            );
+            let message = match res.results.iter().find_map(|r| r.error.as_deref()) {
+                Some(first) if !first.is_empty() => format!("{summary} ({first})"),
+                _ => summary,
+            };
+            if let Some(map) = obj.as_object_mut() {
+                map.insert("error".to_string(), json!("usage_refresh_failed"));
+                map.insert("message".to_string(), json!(message));
+            }
+        }
+        obj.to_string()
     } else {
         format_usage_results_text(res, now)
     };
@@ -1394,6 +1408,9 @@ mod tests {
         assert_eq!(code, 1);
         let v: Value = serde_json::from_str(&json_out).expect("valid JSON");
         assert_eq!(v["ok"], false);
+        assert_eq!(v["error"], "usage_refresh_failed");
+        let msg = v["message"].as_str().expect("top-level summary message on all_failed");
+        assert!(msg.contains("전체 2개") && msg.contains("실패 2"), "{msg}");
         assert_eq!(v["total"], 2);
         assert_eq!(v["updated"], 0);
         assert_eq!(v["failed"], 2);
