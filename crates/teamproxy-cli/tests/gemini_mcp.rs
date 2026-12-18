@@ -3296,3 +3296,136 @@ fn cli_accounts_list_surfaces_usage_and_accounts_usage_help_and_errors() {
         "registry folder path leaked: stdout={out} stderr={err}"
     );
 }
+
+#[test]
+fn cli_relay_default_on_replaces_options_and_corrupt_default_guides_recovery() {
+    let home = tempfile::tempdir().unwrap();
+    let xdg = home.path().join("xdg-config");
+    let config = home.path().join("mcp_config.json");
+    let default_path = relay::relay_default_path(&xdg);
+
+    // 1. Seed all three options, then confirm no-flag `relay default on` preserves them.
+    let (code, seeded) = run_json(
+        home.path(),
+        &config,
+        &[
+            "agy",
+            "gemini-mcp",
+            "relay",
+            "default",
+            "on",
+            "--account",
+            "Profile A",
+            "--model",
+            "m-pro",
+            "--effort",
+            "deep",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "{seeded}");
+    let (code, off) = run_json(
+        home.path(),
+        &config,
+        &["agy", "gemini-mcp", "relay", "default", "off", "--json"],
+    );
+    assert_eq!(code, 0, "{off}");
+    let (code, kept) = run_json(
+        home.path(),
+        &config,
+        &["agy", "gemini-mcp", "relay", "default", "on", "--json"],
+    );
+    assert_eq!(code, 0, "{kept}");
+    assert_eq!(kept["state"]["enabled"], true);
+    assert_eq!(kept["state"]["account"], "Profile A");
+    assert_eq!(kept["state"]["model"], "m-pro");
+    assert_eq!(kept["state"]["effort"], "deep");
+
+    // 2. Passing any single flag replaces all three (matching per-conversation `relay on`).
+    let (code, replaced) = run_json(
+        home.path(),
+        &config,
+        &[
+            "agy",
+            "gemini-mcp",
+            "relay",
+            "default",
+            "on",
+            "--model",
+            "m-chat",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "{replaced}");
+    assert_eq!(replaced["state"]["enabled"], true);
+    assert!(replaced["state"]["account"].is_null(), "{replaced}");
+    assert_eq!(replaced["state"]["model"], "m-chat");
+    assert!(replaced["state"]["effort"].is_null(), "{replaced}");
+
+    // Passing `--effort auto` resets account & model to auto/default as well.
+    let (code, auto_reset) = run_json(
+        home.path(),
+        &config,
+        &[
+            "agy",
+            "gemini-mcp",
+            "relay",
+            "default",
+            "on",
+            "--effort",
+            "auto",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "{auto_reset}");
+    assert!(auto_reset["state"]["account"].is_null(), "{auto_reset}");
+    assert!(auto_reset["state"]["model"].is_null(), "{auto_reset}");
+    assert_eq!(auto_reset["state"]["effort"], "auto");
+
+    // 3. Corrupted default file error names the relative path and recovery guidance (no absolute path).
+    std::fs::write(&default_path, "{broken default json").unwrap();
+    let (code, st_err) = run_json(
+        home.path(),
+        &config,
+        &["agy", "gemini-mcp", "relay", "default", "status", "--json"],
+    );
+    assert_eq!(code, 1, "{st_err}");
+    let msg = st_err["message"].as_str().unwrap_or("");
+    assert!(
+        msg.contains("teamproxy/gemini-relay-default.json")
+            && msg.contains("삭제")
+            && msg.contains("relay default"),
+        "unexpected corrupt default message: {st_err}"
+    );
+    assert!(
+        !msg.contains(&xdg.display().to_string()),
+        "must not leak absolute config path: {st_err}"
+    );
+
+    let (code, rs_json) = run_json(
+        home.path(),
+        &config,
+        &["agy", "gemini-mcp", "relay", "status", "--json"],
+    );
+    assert_eq!(code, 0, "{rs_json}");
+    let def_err = rs_json["default_error"].as_str().unwrap_or("");
+    assert!(
+        def_err.contains("teamproxy/gemini-relay-default.json")
+            && def_err.contains("삭제")
+            && def_err.contains("relay default"),
+        "relay status default_error must guide recovery: {rs_json}"
+    );
+
+    // 4. Removing the broken file and running `relay default on` recovers cleanly with all auto.
+    std::fs::remove_file(&default_path).unwrap();
+    let (code, recovered) = run_json(
+        home.path(),
+        &config,
+        &["agy", "gemini-mcp", "relay", "default", "on", "--json"],
+    );
+    assert_eq!(code, 0, "{recovered}");
+    assert_eq!(recovered["state"]["enabled"], true);
+    assert!(recovered["state"]["account"].is_null(), "{recovered}");
+    assert!(recovered["state"]["model"].is_null(), "{recovered}");
+    assert!(recovered["state"]["effort"].is_null(), "{recovered}");
+}

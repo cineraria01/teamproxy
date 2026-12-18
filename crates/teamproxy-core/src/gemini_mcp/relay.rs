@@ -264,16 +264,24 @@ impl RelayStateWire {
     }
 }
 
+fn default_rel_path_label(path: &Path) -> String {
+    match path.file_name().and_then(|s| s.to_str()) {
+        Some(name) if !name.is_empty() => format!("teamproxy/{name}"),
+        _ => format!("teamproxy/{RELAY_DEFAULT_FILENAME}"),
+    }
+}
+
 fn read_state_file(path: &Path) -> Result<Option<RelaySessionState>> {
     refuse_symlinks(path)?;
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => bail!("중계 상태 파일을 읽지 못했습니다"),
+        Err(_) => bail!("중계 기본값 파일을 읽지 못했습니다"),
     };
+    let rel = default_rel_path_label(path);
     let state: RelaySessionState = serde_json::from_str(&text).map_err(|e| {
         anyhow!(
-            "중계 상태 파일이 올바른 JSON이 아닙니다 ({}행 {}열)",
+            "중계 기본값 파일(설정 폴더의 {rel})이 올바른 JSON이 아닙니다 ({}행 {}열) — 해당 파일을 삭제한 뒤 `teamagy gemini-mcp relay default on` 또는 `off`로 다시 설정해 복구하세요",
             e.line(),
             e.column()
         )
@@ -466,8 +474,11 @@ pub fn set_default_enabled_with(
 }
 
 /// Atomically enable the global always-relay default under `config_dir` inside a single file lock,
-/// validating any existing file (refusing symlinks and malformed JSON without overwriting) and
-/// preserving existing `account`, `model`, and `effort` for any argument left `None`.
+/// validating any existing file (refusing symlinks and malformed JSON without overwriting).
+///
+/// When at least one of `account`, `model`, or `effort` is supplied (`Some`), all three fields are
+/// replaced with the supplied values (matching [`set_session_on_with`], so omitted options reset to
+/// `None`/auto). When all three arguments are `None`, existing saved options are preserved.
 pub fn set_default_on_with(
     config_dir: &Path,
     account: Option<String>,
@@ -485,11 +496,17 @@ pub fn set_default_on_with(
     let _lock = crate::config::acquire_config_lock(&path, LOCK_TIMEOUT)
         .map_err(|_| anyhow!("중계 상태 파일 잠금을 열지 못해 저장하지 않았습니다"))?;
     let prev = read_state_file(&path)?.unwrap_or_default();
+    let has_explicit_option = account.is_some() || model.is_some() || effort.is_some();
+    let (next_account, next_model, next_effort) = if has_explicit_option {
+        (account, model, effort)
+    } else {
+        (prev.account, prev.model, prev.effort)
+    };
     let next = RelaySessionState {
         enabled: true,
-        account: account.or(prev.account),
-        model: model.or(prev.model),
-        effort: effort.or(prev.effort),
+        account: next_account,
+        model: next_model,
+        effort: next_effort,
         thread: None,
         updated_at_ms,
     };
@@ -5519,5 +5536,84 @@ mod tests {
             assert!(sym_err.contains("심볼릭 링크"), "{sym_err}");
             assert_eq!(std::fs::read_to_string(&target).unwrap(), "{not json");
         }
+    }
+
+    #[test]
+    fn set_default_on_replaces_on_explicit_flag_preserves_on_empty_and_corrupt_guides_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path();
+
+        // Seed all three options.
+        let seeded = set_default_on_with(
+            cfg,
+            Some("Profile A".into()),
+            Some("m-pro".into()),
+            Some("deep".into()),
+            100,
+        )
+        .unwrap();
+        assert!(seeded.enabled);
+        assert_eq!(seeded.account.as_deref(), Some("Profile A"));
+        assert_eq!(seeded.model.as_deref(), Some("m-pro"));
+        assert_eq!(seeded.effort.as_deref(), Some("deep"));
+
+        // 1) No flags after off -> preserves all saved options.
+        let off = set_default_enabled_with(cfg, Some(false), 150).unwrap();
+        assert!(!off.enabled);
+        assert_eq!(off.account.as_deref(), Some("Profile A"));
+        let kept = set_default_on_with(cfg, None, None, None, 200).unwrap();
+        assert!(kept.enabled);
+        assert_eq!(kept.account.as_deref(), Some("Profile A"));
+        assert_eq!(kept.model.as_deref(), Some("m-pro"));
+        assert_eq!(kept.effort.as_deref(), Some("deep"));
+
+        // 2) Specifying even one option replaces all three (matching `set_session_on_with`),
+        //    so omitted options reset to None (auto).
+        let replaced = set_default_on_with(cfg, None, Some("m-chat".into()), None, 300).unwrap();
+        assert!(replaced.enabled);
+        assert_eq!(replaced.account, None);
+        assert_eq!(replaced.model.as_deref(), Some("m-chat"));
+        assert_eq!(replaced.effort, None);
+
+        // Specifying `--effort auto` resets account & model back to None (auto).
+        let reset_auto = set_default_on_with(cfg, None, None, Some("auto".into()), 350).unwrap();
+        assert!(reset_auto.enabled);
+        assert_eq!(reset_auto.account, None);
+        assert_eq!(reset_auto.model, None);
+        assert_eq!(reset_auto.effort.as_deref(), Some("auto"));
+
+        // 3) Corrupt default JSON error includes relative path + recovery guide, never absolute path.
+        let def_path = relay_default_path(cfg);
+        std::fs::write(&def_path, "{broken default json").unwrap();
+        for err in [
+            read_default_state(cfg).unwrap_err().to_string(),
+            set_default_on_with(cfg, None, None, None, 400)
+                .unwrap_err()
+                .to_string(),
+            set_default_enabled_with(cfg, Some(false), 450)
+                .unwrap_err()
+                .to_string(),
+        ] {
+            assert!(
+                err.contains("teamproxy/gemini-relay-default.json"),
+                "missing relative path: {err}"
+            );
+            assert!(
+                err.contains("삭제") && err.contains("relay default"),
+                "missing recovery guidance: {err}"
+            );
+            assert!(
+                !err.contains(&cfg.display().to_string()),
+                "must not leak absolute config path: {err}"
+            );
+        }
+
+        // 4) Deleting the default file and running `relay default on` with no flags starts clean (all None).
+        std::fs::remove_file(&def_path).unwrap();
+        let fresh = set_default_on_with(cfg, None, None, None, 500).unwrap();
+        assert!(fresh.enabled);
+        assert_eq!(fresh.account, None);
+        assert_eq!(fresh.model, None);
+        assert_eq!(fresh.effort, None);
     }
 }
