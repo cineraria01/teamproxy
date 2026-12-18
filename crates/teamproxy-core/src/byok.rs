@@ -1764,6 +1764,55 @@ mod tests {
     }
 
     #[test]
+    fn save_shared_byok_config_atomic_enforces_0600_and_corrupt_json_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested").join(SHARED_BYOK_FILENAME);
+
+        // 1. Atomic save enforces 0600 secret permissions (on Unix; None on Windows).
+        let cfg = SharedByokConfig {
+            api_key: generate_byok_api_key(),
+            ..SharedByokConfig::default()
+        };
+        save_shared_byok_config_atomic(&path, &cfg).unwrap();
+        if let Some(mode) = teamproxy_platform::file_mode_bits(&path) {
+            assert_eq!(mode, 0o600, "shared BYOK config must be 0600, got {mode:#o}");
+        }
+        let reloaded = load_shared_byok_config(&path).unwrap().unwrap();
+        assert_eq!(reloaded.api_key, cfg.api_key);
+
+        // 2. ensure_shared_byok_config on a fresh path also creates a 0600 file.
+        let fresh_path = dir.path().join("fresh").join(SHARED_BYOK_FILENAME);
+        let initialized = ensure_shared_byok_config(&fresh_path).unwrap();
+        assert!(initialized.has_valid_key());
+        if let Some(mode) = teamproxy_platform::file_mode_bits(&fresh_path) {
+            assert_eq!(mode, 0o600, "initialized shared BYOK config must be 0600, got {mode:#o}");
+        }
+
+        // 3. Corrupt teamproxy-byok.json fails closed and is never silently overwritten.
+        for corrupt in ["{ not valid json", "", "[]"] {
+            let bad_path = dir.path().join("corrupt-byok.json");
+            std::fs::write(&bad_path, corrupt).unwrap();
+            assert!(
+                load_shared_byok_config(&bad_path).is_err(),
+                "load_shared_byok_config must fail on corrupt payload: {corrupt:?}"
+            );
+            assert!(
+                ensure_shared_byok_config(&bad_path).is_err(),
+                "ensure_shared_byok_config must fail on corrupt payload: {corrupt:?}"
+            );
+            assert!(
+                rotate_shared_byok_key(&bad_path).is_err(),
+                "rotate_shared_byok_key must fail on corrupt payload: {corrupt:?}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&bad_path).unwrap(),
+                corrupt,
+                "corrupt file must be preserved untouched on error"
+            );
+        }
+    }
+
+    #[test]
     fn normalize_with_shared_and_three_auth_methods() {
         let hash = HASH_SUPERSECRET.to_string();
         let shared_key = generate_byok_api_key();
