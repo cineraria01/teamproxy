@@ -57,12 +57,43 @@ const RULES: &[(&str, &[&str])] = &[
 const INLINE_RELEASE: &str =
     "port read off a listener dropped on the same line (keep the listener, or use testkit::ReservedPort / closed_port)";
 
-/// `bind(…:0)…port()` chained on one line: the listener is a temporary, so only the number
+/// Extract the balanced argument slice inside `bind(…)` starting at `rest` (which starts with `bind(`).
+fn bind_arg(rest: &str) -> Option<&str> {
+    let after = rest.strip_prefix("bind(")?;
+    let mut depth = 1usize;
+    for (idx, ch) in after.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&after[..idx]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// True when the `bind(…)` argument requests ephemeral port `0` — whether via `":0"` string,
+/// tuple `("127.0.0.1", 0)`, or `SocketAddr::from/new(…, 0)`.
+fn binds_ephemeral_zero_port(arg: &str) -> bool {
+    let compact: String = arg.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    compact.contains(":0")
+        || compact.contains(",0)")
+        || compact.contains(",0u16)")
+        || compact.contains(",0_u16)")
+        || (compact.contains("SocketAddrV6::new(") && compact.contains(",0,"))
+}
+
+/// `bind(…0)…port()` chained on one line: the listener is a temporary, so only the number
 /// survives — whatever the helper around it is called.
 fn releases_port_inline(line: &str) -> bool {
     let Some(at) = line.find("bind(") else { return false };
     let rest = &line[at..];
-    rest.contains(":0") && rest.contains(".local_addr()") && rest.contains(".port()") && !rest.contains("= ")
+    let zero_port = bind_arg(rest).map_or_else(|| rest.contains(":0"), binds_ephemeral_zero_port);
+    zero_port && rest.contains(".local_addr()") && rest.contains(".port()") && !rest.contains("= ")
 }
 
 /// [`releases_port_inline`] on the statement that starts at `lines[i]`: a `bind(` line is joined
@@ -191,6 +222,29 @@ fn an_inline_port_release_is_caught_whatever_the_helper_is_called() {
     assert!(releases_port_inline(r#"let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();"#));
     assert!(!releases_port_inline(r#"let listener = TcpListener::bind("127.0.0.1:0").unwrap();"#));
     assert!(!releases_port_inline(r#"let port = listener.local_addr().unwrap().port();"#));
+}
+
+#[test]
+fn tuple_and_socketaddr_inline_port_releases_are_caught() {
+    assert!(releases_port_inline(
+        r#"let port = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();"#
+    ));
+    assert!(releases_port_inline(
+        r#"let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0u16)).unwrap().local_addr().unwrap().port();"#
+    ));
+    assert!(releases_port_inline(
+        r#"let port = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap().local_addr().unwrap().port();"#
+    ));
+    assert!(releases_port_inline(
+        r#"let port = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap().local_addr().unwrap().port();"#
+    ));
+    // Kept listeners (not immediately dropped after `.port()`) are allowed.
+    assert!(!releases_port_inline(
+        r#"let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();"#
+    ));
+    assert!(!releases_port_inline(
+        r#"let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();"#
+    ));
 }
 
 /// The same grab-and-release split over lines (as `cargo fmt` lays out a long chain) is caught
