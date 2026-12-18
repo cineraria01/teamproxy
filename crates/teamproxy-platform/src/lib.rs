@@ -1507,8 +1507,9 @@ pub struct InstallerRunResult {
 /// (stdin null, `NO_COLOR=1`, `TERM=dumb`, `TEAMCLAUDE_*` removed, user bin dirs on `PATH`), merge
 /// stdout+stderr into `on_line` line by line, and kill the whole tree on `cancel` or `timeout`.
 /// Unix runs it as a new session (no controlling terminal, so a `/dev/tty` prompt fails at once
-/// instead of stopping the installer) and also sweeps the session's leftovers after a normal
-/// exit; Windows kills the tree (`taskkill /T`) on cancel/timeout only.
+/// instead of stopping the installer) and also sweeps the leader's process group (`kill(-pgid)`)
+/// after a normal exit; descendants that move into another process group are not signalled.
+/// Windows kills the tree (`taskkill /T`) on cancel/timeout only.
 /// The caller redacts secrets in `on_line`.
 pub fn run_installer_script(
     script_body: &str,
