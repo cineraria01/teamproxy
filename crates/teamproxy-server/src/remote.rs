@@ -773,6 +773,9 @@ pub async fn start_remote_relay_tracked(
     let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], bind_port))).await?;
     let port = listener.local_addr()?.port();
     let (shut_tx, shut_rx) = watch::channel(false);
+    // Clone a receiver template rather than `shut_tx` so dropping the returned sender
+    // still terminates both the accept loop and every open connection task.
+    let conn_shut_base = shut_rx.clone();
     let target_base = Arc::new(origin);
     let token = Arc::new(remote_token);
     // Connect is bounded here; the response head and body silences by `timeouts` per request.
@@ -796,6 +799,7 @@ pub async fn start_remote_relay_tracked(
                 let target_base = target_base.clone();
                 let token = token.clone();
                 let client = client.clone();
+                let mut conn_shut_rx = conn_shut_base.clone();
                 counter.fetch_add(1, Ordering::AcqRel);
                 let open = OpenConnection(counter.clone());
                 tokio::spawn(async move {
@@ -811,9 +815,16 @@ pub async fn start_remote_relay_tracked(
                             )
                         }
                     });
-                    let _ = hyper::server::conn::http1::Builder::new()
-                        .serve_connection(io, svc)
-                        .await;
+                    let conn = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(io, svc);
+                    tokio::pin!(conn);
+                    tokio::select! {
+                        _ = &mut conn => {}
+                        _ = wait_for_relay_shutdown(&mut conn_shut_rx) => {
+                            conn.as_mut().graceful_shutdown();
+                            let _ = conn.await;
+                        }
+                    }
                 });
             },
         )
@@ -821,6 +832,14 @@ pub async fn start_remote_relay_tracked(
     });
 
     Ok((port, shut_tx, open_connections))
+}
+
+async fn wait_for_relay_shutdown(shut_rx: &mut watch::Receiver<bool>) {
+    while !*shut_rx.borrow_and_update() {
+        if shut_rx.changed().await.is_err() {
+            break;
+        }
+    }
 }
 
 /// One open relay connection; dropping it (connection closed or its task cancelled) releases it.
@@ -1804,5 +1823,54 @@ mod tests {
         assert!(!text.contains("a@x.com") && !text.contains("secretish"), "{text}");
         assert_eq!(st["accounts"][0]["id"], "acc_a");
         assert_eq!(st["accounts"][2]["n"], 3, "account order unchanged");
+    }
+
+    #[tokio::test]
+    async fn relay_shutdown_handles_pre_signalled_watch_and_sender_drop() {
+        let (_tx_true, mut rx_true) = watch::channel(true);
+        within("pre-signalled shutdown watch returns immediately", wait_for_relay_shutdown(&mut rx_true)).await;
+
+        let (tx_drop, mut rx_drop) = watch::channel(false);
+        drop(tx_drop);
+        within("dropped shutdown sender returns immediately", wait_for_relay_shutdown(&mut rx_drop)).await;
+
+        // Dropping `shut_tx` without `send(true)` must still close idle keep-alive connections
+        // (proving the accept loop does not retain a cloned Sender).
+        let up = upstream(OK_JSON.to_vec(), true).await;
+        let (port, shut_tx, open_connections) = start_remote_relay_tracked(
+            0,
+            up.base.clone(),
+            TOKEN.to_string(),
+            RelayTimeouts::default(),
+        )
+        .await
+        .unwrap();
+
+        let mut conn = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        conn.write_all(
+            format!("GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: keep-alive\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let n = within("read relay response", conn.read(&mut chunk)).await.unwrap();
+            assert!(n > 0);
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(head_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                if buf[head_end + 4..].ends_with(b"0\r\n\r\n") {
+                    break;
+                }
+            }
+        }
+        assert_eq!(open_connections.load(Ordering::Acquire), 1);
+
+        drop(shut_tx);
+        teamproxy_testkit::wait_until("idle keep-alive connection closes on shut_tx drop", || {
+            open_connections.load(Ordering::Acquire) == 0
+        })
+        .await;
     }
 }

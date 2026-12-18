@@ -8551,24 +8551,162 @@ mod tests {
         assert_eq!(host2.drain_attempts.load(Ordering::SeqCst), 0);
     }
 
+    async fn read_relay_chunked_response(stream: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let n = teamproxy_testkit::within("read relay HTTP response", stream.read(&mut chunk))
+                .await
+                .unwrap();
+            assert!(
+                n > 0,
+                "relay closed connection before full response: {}",
+                String::from_utf8_lossy(&buf)
+            );
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(head_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                if buf[head_end + 4..].ends_with(b"0\r\n\r\n") {
+                    return String::from_utf8_lossy(&buf).to_string();
+                }
+            }
+        }
+    }
+
     #[tokio::test]
-    async fn remote_relay_upgrade_drain_waits_for_open_connections_to_close_before_handover() {
+    async fn remote_relay_upgrade_drain_closes_idle_keep_alive_immediately() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream_listener.local_addr().unwrap().port();
+        let upstream_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = upstream_listener.accept().await {
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => req_buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    )
+                    .await;
+                let _ = sock.flush().await;
+            }
+        });
+
         let (port, shut_tx, open_connections) = start_remote_relay_tracked(
             0,
-            "http://127.0.0.1:9".into(),
+            format!("http://127.0.0.1:{upstream_port}"),
             "remote-token-drain-test-12345678".into(),
             RelayTimeouts::default(),
         )
         .await
         .unwrap();
 
-        let conn = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        let mut conn = tokio::net::TcpStream::connect(("127.0.0.1", port))
             .await
             .unwrap();
-        teamproxy_testkit::wait_until("relay tracks active connection", || {
-            open_connections.load(Ordering::Acquire) == 1
-        })
+        let req = format!(
+            "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: keep-alive\r\n\r\n"
+        );
+        conn.write_all(req.as_bytes()).await.unwrap();
+        conn.flush().await.unwrap();
+
+        let resp = read_relay_chunked_response(&mut conn).await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        assert!(resp.contains("{}"), "{resp}");
+        assert_eq!(
+            open_connections.load(Ordering::Acquire),
+            1,
+            "keep-alive connection must still be open after first response"
+        );
+
+        // Hold `conn` open and idle while draining: graceful_shutdown must close it immediately.
+        let started = std::time::Instant::now();
+        let drained = teamproxy_testkit::within(
+            "remote relay drain closes idle keep-alive connection immediately",
+            drain_remote_relay(&shut_tx, &open_connections, UPGRADE_DRAIN_TIMEOUT),
+        )
         .await;
+        let elapsed = started.elapsed();
+
+        assert!(
+            drained,
+            "idle keep-alive connection must drain cleanly without hitting UPGRADE_DRAIN_TIMEOUT"
+        );
+        assert!(
+            elapsed < UPGRADE_DRAIN_TIMEOUT / 2,
+            "idle keep-alive drain took {elapsed:?}, expected immediate shutdown (< {:?})",
+            UPGRADE_DRAIN_TIMEOUT / 2
+        );
+        assert_eq!(open_connections.load(Ordering::Acquire), 0);
+
+        // Server closed the idle keep-alive socket on its side.
+        let mut eof_buf = [0u8; 1];
+        let eof = teamproxy_testkit::within("idle keep-alive peer sees EOF", conn.read(&mut eof_buf))
+            .await
+            .unwrap();
+        assert_eq!(eof, 0, "expected EOF on idle keep-alive socket after graceful shutdown");
+
+        drop(conn);
+        upstream_task.abort();
+    }
+
+    #[tokio::test]
+    async fn remote_relay_upgrade_drain_waits_for_in_flight_request_before_handover() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream_listener.local_addr().unwrap().port();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let upstream_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = upstream_listener.accept().await {
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match sock.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => req_buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let _ = entered_tx.send(());
+                let _ = release_rx.await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    )
+                    .await;
+                let _ = sock.flush().await;
+            }
+        });
+
+        let (port, shut_tx, open_connections) = start_remote_relay_tracked(
+            0,
+            format!("http://127.0.0.1:{upstream_port}"),
+            "remote-token-drain-test-12345678".into(),
+            RelayTimeouts::default(),
+        )
+        .await
+        .unwrap();
+
+        let mut conn = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let req = format!(
+            "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: keep-alive\r\n\r\n"
+        );
+        conn.write_all(req.as_bytes()).await.unwrap();
+        conn.flush().await.unwrap();
+
+        teamproxy_testkit::within("upstream received in-flight request", entered_rx)
+            .await
+            .unwrap();
+        assert_eq!(open_connections.load(Ordering::Acquire), 1);
 
         let open_for_task = open_connections.clone();
         let drain_task = tokio::spawn(async move {
@@ -8582,18 +8720,28 @@ mod tests {
         .await;
         assert!(
             !drain_task.is_finished(),
-            "remote relay drain must not finish while open_connections > 0 (audit #2)"
+            "remote relay drain must not finish while an HTTP request is still in flight"
         );
+        assert_eq!(open_connections.load(Ordering::Acquire), 1);
 
-        drop(conn);
+        // Release upstream response while the client keeps `conn` alive: the in-flight response must
+        // finish with 200 OK and graceful_shutdown must close the connection right after.
+        let _ = release_tx.send(());
+        let resp = read_relay_chunked_response(&mut conn).await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        assert!(resp.contains("{}"), "{resp}");
+
         let drained = teamproxy_testkit::within(
-            "remote relay drain completes after active connection closes",
+            "remote relay drain completes after in-flight request finishes",
             drain_task,
         )
         .await
         .unwrap();
         assert!(drained, "drain must report clean zero-connection completion");
         assert_eq!(open_connections.load(Ordering::Acquire), 0);
+
+        drop(conn);
+        upstream_task.abort();
     }
 
     #[tokio::test]
