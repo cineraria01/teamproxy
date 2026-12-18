@@ -1425,21 +1425,21 @@ pub async fn start_proxy_server(
 fn spawn_accept_loop(
     listener: TcpListener,
     shared: Arc<ServerShared>,
-    mut shut_rx: watch::Receiver<bool>,
+    shut_rx: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = shut_rx.changed() => break,
-                res = listener.accept() => {
-                    let Ok((stream, peer)) = res else { break; };
-                    let shared = shared.clone();
-                    tokio::spawn(async move {
-                        handle_tcp_connection(stream, peer, shared).await;
-                    });
-                }
-            }
-        }
+        crate::run_accept_loop(
+            "proxy",
+            shut_rx,
+            || listener.accept(),
+            |(stream, peer)| {
+                let shared = shared.clone();
+                tokio::spawn(async move {
+                    handle_tcp_connection(stream, peer, shared).await;
+                });
+            },
+        )
+        .await;
     })
 }
 

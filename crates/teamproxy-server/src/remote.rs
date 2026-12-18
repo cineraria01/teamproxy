@@ -772,7 +772,7 @@ pub async fn start_remote_relay_tracked(
     let origin = normalize_remote_origin(&remote_url, "<포트>")?;
     let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], bind_port))).await?;
     let port = listener.local_addr()?.port();
-    let (shut_tx, mut shut_rx) = watch::channel(false);
+    let (shut_tx, shut_rx) = watch::channel(false);
     let target_base = Arc::new(origin);
     let token = Arc::new(remote_token);
     // Connect is bounded here; the response head and body silences by `timeouts` per request.
@@ -788,36 +788,36 @@ pub async fn start_remote_relay_tracked(
     let counter = open_connections.clone();
 
     tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = shut_rx.changed() => break,
-                res = listener.accept() => {
-                    let Ok((stream, _)) = res else { break; };
-                    let target_base = target_base.clone();
-                    let token = token.clone();
-                    let client = client.clone();
-                    counter.fetch_add(1, Ordering::AcqRel);
-                    let open = OpenConnection(counter.clone());
-                    tokio::spawn(async move {
-                        let _open = open;
-                        let io = TokioIo::new(stream);
-                        let svc = service_fn(move |req: Request<Incoming>| {
-                            let target_base = target_base.clone();
-                            let token = token.clone();
-                            let client = client.clone();
-                            async move {
-                                Ok::<_, hyper::Error>(
-                                    relay_one(req, &target_base, &token, &client, timeouts).await,
-                                )
-                            }
-                        });
-                        let _ = hyper::server::conn::http1::Builder::new()
-                            .serve_connection(io, svc)
-                            .await;
+        crate::run_accept_loop(
+            "remote-relay",
+            shut_rx,
+            || listener.accept(),
+            |(stream, _)| {
+                let target_base = target_base.clone();
+                let token = token.clone();
+                let client = client.clone();
+                counter.fetch_add(1, Ordering::AcqRel);
+                let open = OpenConnection(counter.clone());
+                tokio::spawn(async move {
+                    let _open = open;
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let target_base = target_base.clone();
+                        let token = token.clone();
+                        let client = client.clone();
+                        async move {
+                            Ok::<_, hyper::Error>(
+                                relay_one(req, &target_base, &token, &client, timeouts).await,
+                            )
+                        }
                     });
-                }
-            }
-        }
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(io, svc)
+                        .await;
+                });
+            },
+        )
+        .await;
     });
 
     Ok((port, shut_tx, open_connections))
