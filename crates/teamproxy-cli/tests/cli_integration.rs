@@ -1342,18 +1342,23 @@ fn spawn_cli(home: &std::path::Path, cfg_path: &std::path::Path, args: &[&str]) 
 struct ServerGuard {
     home: std::path::PathBuf,
     cfg_path: std::path::PathBuf,
+    pool: &'static str,
 }
 
 impl ServerGuard {
     fn new(home: &std::path::Path, cfg_path: &std::path::Path) -> Self {
-        Self { home: home.to_path_buf(), cfg_path: cfg_path.to_path_buf() }
+        Self::for_pool(home, cfg_path, "claude")
+    }
+
+    fn for_pool(home: &std::path::Path, cfg_path: &std::path::Path, pool: &'static str) -> Self {
+        Self { home: home.to_path_buf(), cfg_path: cfg_path.to_path_buf(), pool }
     }
 }
 
 impl Drop for ServerGuard {
     fn drop(&mut self) {
         let cfg = self.cfg_path.to_string_lossy().to_string();
-        let stop = spawn_cli(&self.home, &self.cfg_path, &["stop", "--json", "--config", &cfg]);
+        let stop = spawn_cli(&self.home, &self.cfg_path, &[self.pool, "stop", "--json", "--config", &cfg]);
         let _ = wait_child_or_kill(stop);
     }
 }
@@ -2686,11 +2691,14 @@ fn verified_local_server_receives_proxy_key_from_run_use_reload_and_api() {
     gw_cfg.proxy.port = closed_port();
     gw_cfg.proxy.api_key = Some("verified-gw-key-555".to_string());
     save_config_atomic(&gw_cfg_path, &gw_cfg).unwrap();
-    let _gw_guard = ServerGuard::new(home, &gw_cfg_path);
+    let gw_guard = ServerGuard::for_pool(home, &gw_cfg_path, "gateway");
     let gw_s = gw_cfg_path.to_str().unwrap();
 
     let gw_up = run_lifecycle(home, &gw_cfg_path, &["gateway", "server", "--daemon", "--port", "0", "--config", gw_s]);
     assert!(gw_up.status.success(), "stderr: {}", String::from_utf8_lossy(&gw_up.stderr));
+    let gw_pid = teamproxy_core::config::read_server_state(&gw_cfg_path)
+        .expect("gateway server state written")
+        .pid;
 
     let gw_run = run_in(home, &gw_cfg_path, &["gateway", "run", "--config", gw_s]);
     assert!(gw_run.status.success(), "stderr: {}", String::from_utf8_lossy(&gw_run.stderr));
@@ -2698,6 +2706,12 @@ fn verified_local_server_receives_proxy_key_from_run_use_reload_and_api() {
     assert!(
         gw_stdout.contains("OPENAI_API_KEY=verified-gw-key-555"),
         "verified gateway daemon must receive proxy.api_key: {gw_stdout}"
+    );
+
+    drop(gw_guard);
+    assert!(
+        !teamproxy_platform::is_process_alive(gw_pid),
+        "gateway test daemon (pid {gw_pid}) must be stopped by ServerGuard::for_pool"
     );
 }
 
