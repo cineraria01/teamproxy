@@ -803,44 +803,97 @@ impl EgoTransport {
         for (k, v) in &self.extra_env {
             cmd.env(k, v);
         }
+        teamproxy_platform::configure_isolated_process_group(cmd.as_std_mut());
         teamproxy_platform::configure_hidden_tokio_command(&mut cmd);
-        let mut child = cmd.spawn().map_err(|e| match e.kind() {
+        let child = cmd.spawn().map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => GeminiError::EgoUnavailable,
             _ => GeminiError::NeedsUser(NO_RESULT.into()),
         })?;
-        let stdin = child.stdin.take();
+        let mut guard = ChildTreeGuard::new(child);
+        let stdin = guard.child.stdin.take();
+        let mut stdout = guard.child.stdout.take();
+        let mut stderr = guard.child.stderr.take();
         let write = async {
             if let Some(mut stdin) = stdin {
                 let _ = stdin.write_all(script.as_bytes()).await;
                 let _ = stdin.shutdown().await;
             }
-            Ok::<(), GeminiError>(())
         };
-        // Both streams are drained at once, each capped; an overflow on either ends the run.
+        // Both streams are scanned incrementally line-by-line under `self.max_output`. As soon as
+        // either stream emits a valid result line we stop waiting for EOF (a lingering grandchild
+        // holding a pipe open can never stall the turn).
         let io = async {
-            tokio::try_join!(
-                write,
-                read_capped(child.stdout.take(), self.max_output),
-                read_capped(child.stderr.take(), self.max_output),
-            )
+            let mut write = std::pin::pin!(write);
+            let mut write_done = false;
+            let mut out_fut = std::pin::pin!(read_stream_until_result(&mut stdout, self.max_output));
+            let mut out_done = false;
+            let mut err_fut = std::pin::pin!(read_stream_until_result(&mut stderr, self.max_output));
+            let mut err_done = false;
+            loop {
+                tokio::select! {
+                    _ = &mut write, if !write_done => {
+                        write_done = true;
+                    }
+                    res = &mut out_fut, if !out_done => {
+                        match res? {
+                            Some(val) => return Ok(Some(val)),
+                            None => {
+                                out_done = true;
+                                if err_done {
+                                    return Ok(None);
+                                }
+                            }
+                        }
+                    }
+                    res = &mut err_fut, if !err_done => {
+                        match res? {
+                            Some(val) => return Ok(Some(val)),
+                            None => {
+                                err_done = true;
+                                if out_done {
+                                    return Ok(None);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         };
-        let (out, err) = match tokio::time::timeout(limit, io).await {
-            Ok(Ok(((), out, err))) => (out, err),
+        match tokio::time::timeout(limit, io).await {
+            Ok(Ok(Some(result))) => {
+                let reap_grace = Duration::from_secs(2).min(self.start_slack);
+                let reaped = tokio::time::timeout(reap_grace, guard.child.wait()).await.is_ok();
+                let pipes_closed = reaped
+                    && stream_at_eof_briefly(stdout.as_mut()).await
+                    && stream_at_eof_briefly(stderr.as_mut()).await;
+                if pipes_closed {
+                    guard.disarm();
+                } else {
+                    guard.kill_tree();
+                    if !reaped {
+                        let _ = tokio::time::timeout(Duration::from_millis(200), guard.child.wait()).await;
+                    }
+                }
+                Ok(result)
+            }
+            Ok(Ok(None)) => {
+                let reap_grace = Duration::from_secs(2).min(self.start_slack);
+                if tokio::time::timeout(reap_grace, guard.child.wait()).await.is_ok() {
+                    guard.disarm();
+                } else {
+                    guard.kill_tree();
+                }
+                Err(GeminiError::NeedsUser(NO_RESULT.into()))
+            }
             Ok(Err(e)) => {
-                let _ = child.start_kill();
-                return Err(e);
+                guard.kill_tree();
+                Err(e)
             }
             Err(_) => {
-                let _ = child.start_kill();
-                return Err(GeminiError::TimedOut);
+                guard.kill_tree();
+                Err(GeminiError::TimedOut)
             }
-        };
-        // The output is complete; reap the child within the same bound (dropping kills it).
-        let _ = tokio::time::timeout(self.start_slack, child.wait()).await;
-        // Only the result line is used; everything else on either stream is dropped unread.
-        parse_result(&out)
-            .or_else(|| parse_result(&err))
-            .ok_or_else(|| GeminiError::NeedsUser(NO_RESULT.into()))
+        }
     }
 
     /// Holds this machine's run lock ([`run_lock_path`]) for the caller's run, waiting at most
@@ -878,16 +931,110 @@ impl EgoTransport {
     }
 }
 
-/// Reads one output stream of the run to its end, up to `cap` bytes (more is an explicit error).
-async fn read_capped<R: tokio::io::AsyncRead + Unpin>(stream: Option<R>, cap: u64) -> Result<Vec<u8>, GeminiError> {
-    let mut out = Vec::new();
-    if let Some(stream) = stream {
-        let _ = stream.take(cap.saturating_add(1)).read_to_end(&mut out).await;
+/// Kills the isolated `ego-browser nodejs` process tree on timeout, error, or future drop so
+/// grandchild processes (e.g. `.cmd` -> `node.exe` or pipe-holding descendants) never survive.
+struct ChildTreeGuard {
+    child: tokio::process::Child,
+    pid: Option<u32>,
+}
+
+impl ChildTreeGuard {
+    fn new(child: tokio::process::Child) -> Self {
+        let pid = child.id();
+        Self { child, pid }
     }
-    if out.len() as u64 > cap {
-        return Err(GeminiError::UnknownFormat("EGO 응답 크기"));
+
+    fn kill_tree(&mut self) {
+        if let Some(pid) = self.pid.take() {
+            teamproxy_platform::kill_process_tree(pid);
+        }
+        let _ = self.child.start_kill();
     }
-    Ok(out)
+
+    fn disarm(&mut self) {
+        self.pid = None;
+    }
+}
+
+impl Drop for ChildTreeGuard {
+    fn drop(&mut self) {
+        self.kill_tree();
+    }
+}
+
+/// Incrementally reads one output stream line-by-line up to `cap` bytes, returning immediately on
+/// the first complete valid result line without waiting for EOF.
+async fn read_stream_until_result<R: tokio::io::AsyncRead + Unpin>(
+    stream: &mut Option<R>,
+    cap: u64,
+) -> Result<Option<EgoResult>, GeminiError> {
+    let Some(reader) = stream.as_mut() else {
+        return Ok(None);
+    };
+    let mut total: u64 = 0;
+    let mut line_buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = match reader.read(&mut chunk).await {
+            Ok(0) => {
+                if !line_buf.is_empty() {
+                    if let Some(res) = parse_result_line(&line_buf) {
+                        return Ok(Some(res));
+                    }
+                }
+                return Ok(None);
+            }
+            Ok(n) => n,
+            Err(_) => return Ok(None),
+        };
+        total = total.saturating_add(n as u64);
+        if total > cap {
+            return Err(GeminiError::UnknownFormat("EGO 응답 크기"));
+        }
+        let mut slice = &chunk[..n];
+        while let Some(nl) = slice.iter().position(|&b| b == b'\n') {
+            line_buf.extend_from_slice(&slice[..nl]);
+            if let Some(res) = parse_result_line(&line_buf) {
+                return Ok(Some(res));
+            }
+            line_buf.clear();
+            slice = &slice[nl + 1..];
+        }
+        line_buf.extend_from_slice(slice);
+    }
+}
+
+/// Checks whether a pipe reaches EOF promptly after the direct child exited (returns `false` if a
+/// lingering grandchild is still holding the write end open).
+async fn stream_at_eof_briefly<R: tokio::io::AsyncRead + Unpin>(stream: Option<&mut R>) -> bool {
+    let Some(reader) = stream else {
+        return true;
+    };
+    let mut buf = [0u8; 1024];
+    let mut drained = 0usize;
+    tokio::time::timeout(Duration::from_millis(50), async {
+        loop {
+            match reader.read(&mut buf).await {
+                Ok(0) => return true,
+                Ok(n) => {
+                    drained = drained.saturating_add(n);
+                    if drained > 64 * 1024 {
+                        return false;
+                    }
+                }
+                Err(_) => return true,
+            }
+        }
+    })
+    .await
+    .unwrap_or(false)
+}
+
+fn parse_result_line(line: &[u8]) -> Option<EgoResult> {
+    let trimmed = line.strip_suffix(b"\r").unwrap_or(line);
+    let text = String::from_utf8_lossy(trimmed);
+    let payload = text.strip_prefix(script::RESULT_MARK)?;
+    serde_json::from_str(payload).ok()
 }
 
 /// The Gemini page answered without a signed-in context.
@@ -909,13 +1056,6 @@ fn is_ego_code(code: &str) -> bool {
 fn build_script(input: &EgoInput<'_>) -> Result<String, GeminiError> {
     let json = serde_json::to_vec(input).map_err(|_| GeminiError::InvalidRequest(NOT_ALLOWED.into()))?;
     Ok(script::EGO_SCRIPT.replacen(script::INPUT_SLOT, &STANDARD.encode(json), 1))
-}
-
-/// The first result line of the run.
-fn parse_result(out: &[u8]) -> Option<EgoResult> {
-    let text = String::from_utf8_lossy(out);
-    let line = text.lines().find_map(|l| l.strip_prefix(script::RESULT_MARK))?;
-    serde_json::from_str(line).ok()
 }
 
 /// Valid RPC path prefix: `[/<segments>]/_/BardChatUi` (what the page parser produces).
@@ -1917,13 +2057,53 @@ pub(crate) mod fake {
                 );
             }
         }
+        if scenario == "grandchild_hang" {
+            if let Some(pid_path) = std::env::var_os(PID_ENV) {
+                let _ = std::fs::write(pid_path, std::process::id().to_string());
+            }
+            let cap = teamproxy_testkit::HANG_GUARD;
+            std::thread::park_timeout(cap);
+            return 0;
+        }
         if scenario == "hang" {
             std::fs::write(std::env::var_os(PID_ENV).unwrap(), std::process::id().to_string()).unwrap();
             loop {
                 std::thread::park();
             }
         }
-        let answer = input.as_ref().and_then(|i| fake_answer(scenario, i));
+        if scenario == "hang_with_grandchild" {
+            let mut gc = std::process::Command::new(std::env::current_exe().unwrap());
+            gc.arg("nodejs")
+                .env(FAKE_ENV, "grandchild_hang")
+                .env(PID_ENV, std::env::var_os(PID_ENV).unwrap())
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::inherit())
+                .stderr(std::process::Stdio::inherit());
+            let _child = gc.spawn().unwrap();
+            let cap = teamproxy_testkit::HANG_GUARD;
+            std::thread::park_timeout(cap);
+            return 0;
+        }
+        if scenario == "echo_with_lingering_grandchild" {
+            let pid_path = std::env::var_os(PID_ENV).unwrap();
+            let mut gc = std::process::Command::new(std::env::current_exe().unwrap());
+            gc.arg("nodejs")
+                .env(FAKE_ENV, "grandchild_hang")
+                .env_remove(PID_ENV)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::inherit())
+                .stderr(std::process::Stdio::inherit());
+            let child = gc.spawn().unwrap();
+            std::fs::write(pid_path, child.id().to_string()).unwrap();
+        }
+        let answer = input.as_ref().and_then(|i| {
+            let eff = if scenario == "echo_with_lingering_grandchild" {
+                "echo"
+            } else {
+                scenario
+            };
+            fake_answer(eff, i)
+        });
         let stream = std::env::var(STREAM_ENV).unwrap_or_default();
         let mut stdout = std::io::stdout();
         let mut stderr = std::io::stderr();
@@ -2516,6 +2696,80 @@ mod tests {
         assert_eq!(fake.ops(), ["fetch"], "one run, the request sent once");
         // The finished run let go of the lock too.
         assert!(teamproxy_platform::try_lock_private_file(&transport.run_lock).unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_call_kills_grandchild_holding_pipes() {
+        let fake = Fake::new("hang_with_grandchild");
+        let pid_file = fake.dir.path().join("pid");
+        let transport = fake
+            .transport
+            .clone()
+            .with_process_lock(std::sync::Arc::new(tokio::sync::Mutex::new(())));
+        let call = tokio::spawn(async move { transport.send(&page_request()).await });
+        wait_until("grandchild started", || {
+            std::fs::read_to_string(&pid_file).is_ok_and(|s| !s.trim().is_empty())
+        })
+        .await;
+        let gc_pid: u32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        assert!(
+            teamproxy_platform::is_process_alive(gc_pid),
+            "grandchild must be alive before cancellation"
+        );
+        call.abort();
+        let _ = call.await;
+        // Wait briefly for the process tree kill to take effect without waiting for HANG_GUARD.
+        let gone = tokio::time::timeout(NEVER_HAPPENS * 4, async {
+            loop {
+                if !teamproxy_platform::is_process_alive(gc_pid) {
+                    return true;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or(false);
+        if !gone {
+            teamproxy_platform::kill_process_tree(gc_pid);
+        }
+        assert!(gone, "dropping/cancelling EGO run must kill grandchild process {gc_pid}");
+    }
+
+    #[tokio::test]
+    async fn result_line_returns_without_waiting_for_eof_when_grandchild_holds_pipes() {
+        let fake = Fake::new("echo_with_lingering_grandchild");
+        let pid_file = fake.dir.path().join("pid");
+        let mut transport = fake
+            .transport
+            .clone()
+            .with_process_lock(std::sync::Arc::new(tokio::sync::Mutex::new(())));
+        transport.nav_timeout = NEVER_HAPPENS * 2;
+        transport.start_slack = NEVER_HAPPENS * 2;
+        let mut req = page_request();
+        req.timeout = Some(NEVER_HAPPENS * 2);
+        let resp = within(
+            "result despite lingering grandchild holding pipes",
+            transport.send(&req),
+        )
+        .await;
+        let gc_pid: Option<u32> = std::fs::read_to_string(&pid_file)
+            .ok()
+            .and_then(|s| s.trim().parse().ok());
+        let resp = match resp {
+            Ok(r) => r,
+            Err(e) => {
+                if let Some(pid) = gc_pid {
+                    teamproxy_platform::kill_process_tree(pid);
+                }
+                panic!("expected immediate Ok result even with lingering grandchild, got Err({e:?})");
+            }
+        };
+        assert_eq!(resp.status, 201);
+        let gc_pid = gc_pid.expect("grandchild pid written");
+        wait_until("lingering grandchild cleaned up", || {
+            !teamproxy_platform::is_process_alive(gc_pid)
+        })
+        .await;
     }
 
     #[tokio::test]
