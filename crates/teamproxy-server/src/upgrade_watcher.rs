@@ -242,6 +242,7 @@ pub struct BinaryUpgradeWatcher {
     probe: VersionProbe,
     verified: Option<(Candidate, String)>,
     rejected: HashSet<Candidate>,
+    announced_version: Option<String>,
 }
 
 impl BinaryUpgradeWatcher {
@@ -254,7 +255,12 @@ impl BinaryUpgradeWatcher {
             probe: Arc::new(probe_binary_version),
             verified: None,
             rejected: HashSet::new(),
+            announced_version: None,
         }
+    }
+
+    pub fn current_version(&self) -> &str {
+        &self.cfg.current_version
     }
 
     pub fn with_version_probe(mut self, probe: VersionProbe) -> Self {
@@ -311,11 +317,13 @@ impl BinaryUpgradeWatcher {
         }
     }
 
-    /// Resolves with the new version once an upgrade is detected, `host` has stayed idle for
-    /// `idle_stable`, and `host.try_begin_upgrade_drain()` atomically arms draining with zero
-    /// in-flight requests. While `hold` is set, never resolves but keeps polling `check()` so
-    /// subsequent binary swaps refresh `pendingUpgrade` (logging once per version change).
-    pub async fn wait_until_idle_upgrade(&mut self, host: &dyn UpgradeHost) -> String {
+    /// Resolves with the new version once an upgrade is detected and `host` has stayed idle for
+    /// `idle_stable`, **without** arming draining yet. Callers that run a pre-shutdown binary
+    /// probe should call this first, verify the binary while the server keeps accepting requests,
+    /// and only then call `host.try_begin_upgrade_drain()` (looping back here if a request raced
+    /// in). While `hold` is set, never resolves but keeps polling `check()` so subsequent binary
+    /// swaps refresh `pendingUpgrade` (logging once per version change).
+    pub async fn wait_until_idle_ready(&mut self, host: &dyn UpgradeHost) -> String {
         let sample = (self.cfg.idle_stable / 4).clamp(Duration::from_millis(10), Duration::from_millis(250));
         let mut detected: Option<String> = None;
         let mut last_check: Option<Instant> = None;
@@ -326,7 +334,7 @@ impl BinaryUpgradeWatcher {
             if should_check {
                 last_check = Some(Instant::now());
                 if let Some(version) = self.check().await {
-                    if detected.as_deref() != Some(version.as_str()) {
+                    if self.announced_version.as_deref() != Some(version.as_str()) {
                         host.set_pending_upgrade(Some(version.clone()));
                         if let Some(reason) = self.cfg.hold.as_deref() {
                             tracing::warn!("[upgrade] 새 판 {version}이 설치되었습니다 — {reason}");
@@ -335,8 +343,9 @@ impl BinaryUpgradeWatcher {
                                 "[upgrade] 새 판 {version} 감지 — 진행 중인 요청이 끝나면 전환합니다"
                             );
                         }
-                        detected = Some(version);
+                        self.announced_version = Some(version.clone());
                     }
+                    detected = Some(version);
                 }
             }
 
@@ -348,10 +357,7 @@ impl BinaryUpgradeWatcher {
             if let Some(ref version) = detected {
                 if host.active() == 0 {
                     if idle_since.get_or_insert_with(Instant::now).elapsed() >= self.cfg.idle_stable {
-                        if host.try_begin_upgrade_drain() {
-                            return version.clone();
-                        }
-                        idle_since = None;
+                        return version.clone();
                     }
                 } else {
                     idle_since = None;
@@ -359,6 +365,18 @@ impl BinaryUpgradeWatcher {
                 tokio::time::sleep(sample).await;
             } else {
                 tokio::time::sleep(self.cfg.poll_interval).await;
+            }
+        }
+    }
+
+    /// Resolves with the new version once an upgrade is detected, `host` has stayed idle for
+    /// `idle_stable`, and `host.try_begin_upgrade_drain()` atomically arms draining with zero
+    /// in-flight requests. While `hold` is set, never resolves but keeps polling `check()`.
+    pub async fn wait_until_idle_upgrade(&mut self, host: &dyn UpgradeHost) -> String {
+        loop {
+            let version = self.wait_until_idle_ready(host).await;
+            if host.try_begin_upgrade_drain() {
+                return version;
             }
         }
     }

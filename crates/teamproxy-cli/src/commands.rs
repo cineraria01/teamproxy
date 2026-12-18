@@ -1007,10 +1007,23 @@ pub use teamproxy_core::lifecycle::service_program_args;
 
 async fn cmd_server(pool: PoolKind, config_path: &Path, args: &[String]) -> Result<i32> {
     let overrides = ServerOverrides::from_args(args)?;
+    let is_daemon_spawner = has_flag_before_double_dash(args, "--daemon");
+    // Capture the launch binary's fingerprint at the very top of `cmd_server` (before config
+    // I/O, running-server probes, cleanup, relay bind, or `start_proxy_server`) so a binary swap
+    // occurring during startup is never missed (#185, low #24). Skip for `--daemon`, which only
+    // spawns the background daemon child and returns immediately.
+    let (launch_exe, (mut upgrade, plan)) = if is_daemon_spawner {
+        (None, (None, None))
+    } else {
+        let exe = canonical_current_exe().ok();
+        let parts = upgrade_watcher_parts(pool, exe.clone());
+        (exe, parts)
+    };
+
     let mut cfg = load_or_create_config(config_path, pool)?;
     overrides.apply(&mut cfg);
 
-    if has_flag_before_double_dash(args, "--daemon") {
+    if is_daemon_spawner {
         return spawn_daemon_server(pool, config_path, &cfg, &overrides).await;
     }
 
@@ -1033,10 +1046,6 @@ async fn cmd_server(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
     // both remote pooling and local port access work seamlessly together.
     // A binary swapped by a self-update is picked up once this server is idle (graceful
     // drain-and-restart); headless servers also run the machine-wide update check themselves.
-    // Capture the launch binary's fingerprint right at server start (before cleanup, relay bind,
-    // or `start_proxy_server` probes) so a swap occurring during startup is never missed (#185).
-    let launch_exe = canonical_current_exe().ok();
-    let (mut upgrade, plan) = upgrade_watcher_parts(pool, launch_exe.clone());
     let _ = tokio::task::spawn_blocking(teamproxy_platform::cleanup_old_update_files).await;
     let auto_update = teamproxy_server::auto_update_task::spawn_headless_auto_update(pool);
 
@@ -1145,18 +1154,26 @@ fn upgrade_watcher_parts(
     }
 }
 
-/// [`BinaryUpgradeWatcher::wait_until_idle_upgrade`], or never without a watcher.
-async fn wait_upgrade(watcher: Option<&mut BinaryUpgradeWatcher>, host: &dyn UpgradeHost) -> String {
+/// [`BinaryUpgradeWatcher::wait_until_idle_ready`], or never without a watcher.
+async fn wait_upgrade_idle_ready(
+    watcher: Option<&mut BinaryUpgradeWatcher>,
+    host: &dyn UpgradeHost,
+) -> String {
     match watcher {
-        Some(w) => w.wait_until_idle_upgrade(host).await,
+        Some(w) => w.wait_until_idle_ready(host).await,
         None => std::future::pending().await,
     }
 }
 
 /// Wait for either a shutdown signal or an idle upgrade whose replacement binary passes a
-/// pre-shutdown probe (`probe_binary_version`). If the binary fails to launch/report a newer
-/// version right before shutdown, disarm draining, keep `pendingUpgrade` intact, log the error,
-/// reject that broken fingerprint, and keep the server running (#52).
+/// pre-shutdown probe (`probe_binary_version`) **before** arming draining:
+/// 1. Wait for continuous idleness (`wait_until_idle_ready`, draining stays `false`).
+/// 2. Run `probe` via `spawn_blocking` while racing `shutdown` (so requests keep flowing and a
+///    shutdown signal during the probe is never lost — audit #1 + low #21).
+/// 3. If the probe fails, never arm draining, keep `pendingUpgrade` intact, reject the broken
+///    fingerprint, log the error, and keep running (#52).
+/// 4. Only after the probe succeeds, call `host.try_begin_upgrade_drain()` atomically; if a
+///    request raced in during the probe (`false`), loop back to idle waiting.
 async fn wait_for_verified_upgrade_with<H, S, P>(
     pool: PoolKind,
     watcher: &mut Option<BinaryUpgradeWatcher>,
@@ -1174,36 +1191,48 @@ where
     loop {
         let version = tokio::select! {
             _ = &mut shutdown => return None,
-            v = wait_upgrade(watcher.as_mut(), host) => v,
+            v = wait_upgrade_idle_ready(watcher.as_mut(), host) => v,
         };
-        let Some(exe) = launch_exe else {
-            return Some(version);
+        let probe_ok = match launch_exe {
+            None => true,
+            Some(exe) => {
+                let exe_owned = exe.to_path_buf();
+                let probe_fn = probe.clone();
+                let probe_task = tokio::task::spawn_blocking(move || probe_fn(&exe_owned));
+                let reported = tokio::select! {
+                    _ = &mut shutdown => return None,
+                    res = probe_task => res.ok().flatten(),
+                };
+                let current_version = watcher
+                    .as_ref()
+                    .map(|w| w.current_version())
+                    .unwrap_or(teamproxy_server::TEAMPROXY_VERSION);
+                let ok = reported
+                    .as_deref()
+                    .is_some_and(|v| teamproxy_core::updater::is_newer_version(current_version, v));
+                if !ok {
+                    host.set_pending_upgrade(Some(version.clone()));
+                    if let Some(w) = watcher.as_mut() {
+                        w.reject_current_verified();
+                    }
+                    let msg = format!(
+                        "[{}] 새 실행 파일({}) 사전 점검 실패(보고 판: {:?}) — 서버를 내리지 않고 계속 실행합니다 (대기 판: {version}).",
+                        pool.display_title(),
+                        exe.display(),
+                        reported,
+                    );
+                    tracing::error!("{msg}");
+                    eprint_redacted(&msg);
+                }
+                ok
+            }
         };
-        let exe_owned = exe.to_path_buf();
-        let probe_fn = probe.clone();
-        let reported = tokio::task::spawn_blocking(move || probe_fn(&exe_owned))
-            .await
-            .ok()
-            .flatten();
-        let ok = reported
-            .as_deref()
-            .is_some_and(|v| teamproxy_core::updater::is_newer_version(teamproxy_server::TEAMPROXY_VERSION, v));
-        if ok {
+        if !probe_ok {
+            continue;
+        }
+        if host.try_begin_upgrade_drain() {
             return Some(version);
         }
-        host.cancel_upgrade_drain();
-        host.set_pending_upgrade(Some(version.clone()));
-        if let Some(w) = watcher.as_mut() {
-            w.reject_current_verified();
-        }
-        let msg = format!(
-            "[{}] 새 실행 파일({}) 사전 점검 실패(보고 판: {:?}) — 서버를 내리지 않고 계속 실행합니다 (대기 판: {version}).",
-            pool.display_title(),
-            exe.display(),
-            reported,
-        );
-        tracing::error!("{msg}");
-        eprint_redacted(&msg);
     }
 }
 
@@ -8086,7 +8115,10 @@ mod tests {
 
         struct FakeUpgradeHost {
             pending: Mutex<Option<String>>,
+            pending_updates: AtomicUsize,
             draining: AtomicBool,
+            drain_attempts: AtomicUsize,
+            fail_drain_attempts: AtomicUsize,
             cancel_calls: AtomicUsize,
         }
         impl UpgradeHost for FakeUpgradeHost {
@@ -8095,8 +8127,20 @@ mod tests {
             }
             fn set_pending_upgrade(&self, version: Option<String>) {
                 *self.pending.lock().unwrap() = version;
+                self.pending_updates.fetch_add(1, Ordering::SeqCst);
             }
             fn try_begin_upgrade_drain(&self) -> bool {
+                self.drain_attempts.fetch_add(1, Ordering::SeqCst);
+                let fail_left = self.fail_drain_attempts.load(Ordering::SeqCst);
+                if fail_left > 0
+                    && self
+                        .fail_drain_attempts
+                        .compare_exchange(fail_left, fail_left - 1, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                {
+                    self.draining.store(false, Ordering::SeqCst);
+                    return false;
+                }
                 self.draining.store(true, Ordering::SeqCst);
                 true
             }
@@ -8144,7 +8188,10 @@ mod tests {
 
         let host = Arc::new(FakeUpgradeHost {
             pending: Mutex::new(None),
+            pending_updates: AtomicUsize::new(0),
             draining: AtomicBool::new(false),
+            drain_attempts: AtomicUsize::new(0),
+            fail_drain_attempts: AtomicUsize::new(0),
             cancel_calls: AtomicUsize::new(0),
         });
         let probe_calls = Arc::new(AtomicUsize::new(0));
@@ -8170,14 +8217,22 @@ mod tests {
             .await
         });
 
-        teamproxy_testkit::wait_until("pre-shutdown probe runs and cancels drain", || {
-            probe_calls.load(Ordering::SeqCst) >= 1 && host.cancel_calls.load(Ordering::SeqCst) >= 1
+        // Probe runs before draining is ever armed; after rejection pendingUpgrade is preserved
+        // (initial announcement + post-probe-failure preservation = 2 updates).
+        teamproxy_testkit::wait_until("pre-shutdown probe runs and preserves pendingUpgrade", || {
+            probe_calls.load(Ordering::SeqCst) >= 1 && host.pending_updates.load(Ordering::SeqCst) >= 2
         })
         .await;
         assert!(
             !host.draining.load(Ordering::SeqCst),
-            "draining must be rolled back when pre-shutdown probe fails (#52)"
+            "draining must stay false when pre-shutdown probe fails (#52, audit #1)"
         );
+        assert_eq!(
+            host.drain_attempts.load(Ordering::SeqCst),
+            0,
+            "try_begin_upgrade_drain must never be called when pre-shutdown probe fails (audit #1)"
+        );
+        assert_eq!(host.cancel_calls.load(Ordering::SeqCst), 0);
         assert_eq!(
             host.pending.lock().unwrap().as_deref(),
             Some("99.0.0"),
@@ -8197,7 +8252,8 @@ mod tests {
         );
 
         // Positive case: once a healthy newer binary replaces the broken one, pre-shutdown probe
-        // succeeds and hands over while keeping draining armed.
+        // succeeds and if a request races into `try_begin_upgrade_drain` once, it loops back to
+        // idle waiting and succeeds on the retry with draining armed.
         let staged_ok = dir.path().join("staged-ok");
         std::fs::write(&staged_ok, b"healthy new binary 99.0.1").unwrap();
         std::fs::rename(&staged_ok, &exe).unwrap();
@@ -8228,11 +8284,14 @@ mod tests {
         std::fs::rename(&staged_ok2, &exe).unwrap();
         let host_ok = FakeUpgradeHost {
             pending: Mutex::new(None),
+            pending_updates: AtomicUsize::new(0),
             draining: AtomicBool::new(false),
+            drain_attempts: AtomicUsize::new(0),
+            fail_drain_attempts: AtomicUsize::new(1),
             cancel_calls: AtomicUsize::new(0),
         };
         let ok_res = teamproxy_testkit::within(
-            "healthy pre-shutdown probe returns version",
+            "healthy pre-shutdown probe retries raced drain and returns version",
             wait_for_verified_upgrade_with(
                 PoolKind::Anthropic,
                 &mut w_ok,
@@ -8245,6 +8304,220 @@ mod tests {
         .await;
         assert_eq!(ok_res.as_deref(), Some("99.0.1"));
         assert!(host_ok.draining.load(Ordering::SeqCst));
+        assert_eq!(host_ok.drain_attempts.load(Ordering::SeqCst), 2);
         assert_eq!(host_ok.cancel_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            host_ok.pending_updates.load(Ordering::SeqCst),
+            1,
+            "pendingUpgrade announcement must not spam on retry after raced drain"
+        );
+    }
+
+    #[tokio::test]
+    async fn pre_shutdown_probe_runs_before_arming_drain_and_respects_shutdown_during_probe() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Mutex;
+        use teamproxy_core::auto_update::{write_applied_marker_at, SelfUpdateAppliedMarker};
+        use teamproxy_server::upgrade_watcher::{
+            BinaryUpgradeWatcher, UpgradeHost, UpgradeWatcherConfig,
+        };
+
+        struct ProbeOrderHost {
+            pending: Mutex<Option<String>>,
+            pending_updates: AtomicUsize,
+            draining: AtomicBool,
+            drain_attempts: AtomicUsize,
+        }
+        impl UpgradeHost for ProbeOrderHost {
+            fn active(&self) -> usize {
+                0
+            }
+            fn set_pending_upgrade(&self, version: Option<String>) {
+                *self.pending.lock().unwrap() = version;
+                self.pending_updates.fetch_add(1, Ordering::SeqCst);
+            }
+            fn try_begin_upgrade_drain(&self) -> bool {
+                self.drain_attempts.fetch_add(1, Ordering::SeqCst);
+                self.draining.store(true, Ordering::SeqCst);
+                true
+            }
+            fn cancel_upgrade_drain(&self) {
+                self.draining.store(false, Ordering::SeqCst);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("teamproxy");
+        std::fs::write(&exe, b"old binary").unwrap();
+        let marker = dir.path().join("self-update-applied.json");
+        let cfg = UpgradeWatcherConfig {
+            poll_interval: Duration::from_millis(10),
+            min_uptime: Duration::ZERO,
+            idle_stable: Duration::from_millis(20),
+            current_version: "2.0.21".into(),
+            launch_exe: exe.clone(),
+            marker_path: marker.clone(),
+            hold: None,
+        };
+        let mut watcher = Some(BinaryUpgradeWatcher::new(cfg).with_version_probe(Arc::new(|_| {
+            Some("99.0.0".to_string())
+        })));
+        write_applied_marker_at(
+            &marker,
+            &SelfUpdateAppliedMarker {
+                from: "2.0.21".into(),
+                to: "99.0.0".into(),
+                applied_at_ms: 1,
+                replaced: vec![],
+            },
+        )
+        .unwrap();
+        let staged = dir.path().join("staged");
+        std::fs::write(&staged, b"broken new binary").unwrap();
+        std::fs::rename(&staged, &exe).unwrap();
+
+        let host = Arc::new(ProbeOrderHost {
+            pending: Mutex::new(None),
+            pending_updates: AtomicUsize::new(0),
+            draining: AtomicBool::new(false),
+            drain_attempts: AtomicUsize::new(0),
+        });
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<bool>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let (shut_tx, shut_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let h = host.clone();
+        let h_probe = host.clone();
+        let exe_for_task = exe.clone();
+        let task = tokio::spawn(async move {
+            wait_for_verified_upgrade_with(
+                PoolKind::Anthropic,
+                &mut watcher,
+                h.as_ref(),
+                Some(exe_for_task.as_path()),
+                async move {
+                    let _ = shut_rx.await;
+                },
+                move |_| {
+                    let draining_now = h_probe.draining.load(Ordering::SeqCst);
+                    if let Some(tx) = entered_tx.lock().unwrap().take() {
+                        let _ = tx.send(draining_now);
+                    }
+                    let _ = release_rx.lock().unwrap().recv();
+                    None
+                },
+            )
+            .await
+        });
+
+        let draining_during_probe =
+            teamproxy_testkit::within("pre-shutdown probe entered", entered_rx)
+                .await
+                .unwrap();
+        assert!(
+            !draining_during_probe,
+            "host.draining must stay false while pre-shutdown probe is running (audit #1)"
+        );
+        assert_eq!(
+            host.drain_attempts.load(Ordering::SeqCst),
+            0,
+            "try_begin_upgrade_drain must not be called before probe succeeds (audit #1)"
+        );
+        let _ = release_tx.send(());
+        teamproxy_testkit::wait_until("failed probe keeps pendingUpgrade without arming drain", || {
+            host.pending_updates.load(Ordering::SeqCst) >= 2
+        })
+        .await;
+        assert_eq!(
+            host.drain_attempts.load(Ordering::SeqCst),
+            0,
+            "failed probe must never arm draining even once (audit #1)"
+        );
+        assert!(!host.draining.load(Ordering::SeqCst));
+        assert_eq!(host.pending.lock().unwrap().as_deref(), Some("99.0.0"));
+
+        let _ = shut_tx.send(());
+        assert_eq!(
+            teamproxy_testkit::within("shutdown after failed probe", task)
+                .await
+                .unwrap(),
+            None
+        );
+
+        // Low #21: a shutdown signal arriving while pre-shutdown probe is blocked must not be lost.
+        let staged2 = dir.path().join("staged2");
+        std::fs::write(&staged2, b"slow probe binary 99.0.2").unwrap();
+        std::fs::rename(&staged2, &exe).unwrap();
+        let cfg2 = UpgradeWatcherConfig {
+            poll_interval: Duration::from_millis(10),
+            min_uptime: Duration::ZERO,
+            idle_stable: Duration::from_millis(20),
+            current_version: "2.0.21".into(),
+            launch_exe: exe.clone(),
+            marker_path: marker.clone(),
+            hold: None,
+        };
+        let mut w2 = Some(BinaryUpgradeWatcher::new(cfg2).with_version_probe(Arc::new(|_| {
+            Some("99.0.2".to_string())
+        })));
+        write_applied_marker_at(
+            &marker,
+            &SelfUpdateAppliedMarker {
+                from: "2.0.21".into(),
+                to: "99.0.2".into(),
+                applied_at_ms: 2,
+                replaced: vec![],
+            },
+        )
+        .unwrap();
+        let staged3 = dir.path().join("staged3");
+        std::fs::write(&staged3, b"slow probe swapped 99.0.2!").unwrap();
+        std::fs::rename(&staged3, &exe).unwrap();
+
+        let host2 = Arc::new(ProbeOrderHost {
+            pending: Mutex::new(None),
+            pending_updates: AtomicUsize::new(0),
+            draining: AtomicBool::new(false),
+            drain_attempts: AtomicUsize::new(0),
+        });
+        let (entered2_tx, entered2_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release2_tx, release2_rx) = std::sync::mpsc::channel::<()>();
+        let entered2_tx = Arc::new(Mutex::new(Some(entered2_tx)));
+        let release2_rx = Arc::new(Mutex::new(release2_rx));
+        let (shut2_tx, shut2_rx) = tokio::sync::oneshot::channel::<()>();
+        let h2 = host2.clone();
+        let exe2 = exe.clone();
+        let task2 = tokio::spawn(async move {
+            wait_for_verified_upgrade_with(
+                PoolKind::Anthropic,
+                &mut w2,
+                h2.as_ref(),
+                Some(exe2.as_path()),
+                async move {
+                    let _ = shut2_rx.await;
+                },
+                move |_| {
+                    if let Some(tx) = entered2_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let _ = release2_rx.lock().unwrap().recv();
+                    Some("99.0.2".to_string())
+                },
+            )
+            .await
+        });
+        teamproxy_testkit::within("slow probe entered", entered2_rx)
+            .await
+            .unwrap();
+        let _ = shut2_tx.send(());
+        let res2 = teamproxy_testkit::within("shutdown preempts blocked probe (low #21)", task2)
+            .await
+            .unwrap();
+        let _ = release2_tx.send(());
+        assert_eq!(res2, None);
+        assert_eq!(host2.drain_attempts.load(Ordering::SeqCst), 0);
+    }
     }
 }
