@@ -1295,8 +1295,9 @@ pub fn stored_credential_matches(
     previous_access_token: &str,
     previous_refresh_token: Option<&str>,
 ) -> bool {
-    account.access_token.as_deref() == Some(previous_access_token)
-        && account.refresh_token.as_deref() == previous_refresh_token
+    account.access_token.as_deref().unwrap_or("") == previous_access_token
+        && account.refresh_token.as_deref().filter(|s| !s.is_empty())
+            == previous_refresh_token.filter(|s| !s.is_empty())
 }
 
 /// Write a refreshed OAuth token set into a stored account. Absent/empty optional values keep the
@@ -1830,6 +1831,46 @@ mod tests {
         let no_rt = oauth_account("at-1", None, None);
         assert!(stored_credential_matches(&no_rt, "at-1", None));
         assert!(!stored_credential_matches(&no_rt, "at-1", Some("rt-1")));
+    }
+
+    #[test]
+    fn stored_credential_matches_and_persists_when_disk_access_token_is_absent_or_rt_empty() {
+        let mut absent_at = oauth_account("at-1", Some("rt-1"), None);
+        absent_at.access_token = None;
+        assert!(stored_credential_matches(&absent_at, "", Some("rt-1")));
+        assert!(!stored_credential_matches(&absent_at, "at-1", Some("rt-1")));
+
+        let empty_rt = oauth_account("at-1", Some(""), None);
+        assert!(stored_credential_matches(&empty_rt, "at-1", None));
+        assert!(stored_credential_matches(&empty_rt, "at-1", Some("")));
+        let none_rt = oauth_account("at-1", None, None);
+        assert!(stored_credential_matches(&none_rt, "at-1", Some("")));
+
+        // End-to-end persist: disk account has refreshToken only (accessToken omitted, no expiresAt).
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("teamgrok.json");
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Grok);
+        let mut acc = oauth_account("at-1", Some("rt-1"), None);
+        acc.access_token = None;
+        acc.expires_at = None;
+        cfg.accounts.push(acc);
+        save_config_atomic(&path, &cfg).unwrap();
+
+        let out = persist_refreshed_tokens(
+            &path,
+            None,
+            Some("uuid-grok-1"),
+            "grok-1",
+            &[("".to_string(), Some("rt-1".to_string()))],
+            &refreshed("at-2", Some("rt-2"), None),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!out.conflict, "absent accessToken on disk must match empty live credential");
+        assert_eq!(out.account.access_token.as_deref(), Some("at-2"));
+        assert_eq!(out.account.refresh_token.as_deref(), Some("rt-2"));
+        assert_eq!(disk_account(&path)["accessToken"], "at-2");
+        assert_eq!(disk_account(&path)["refreshToken"], "rt-2");
     }
 
     #[test]
