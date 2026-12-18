@@ -43,8 +43,9 @@ const QUICK_BUSY_WAIT: Duration = Duration::from_secs(20);
 const PRE_SEND_CONTROL_STEPS: u64 = 3;
 const TASK_TIMEOUT_SLACK: Duration = Duration::from_secs(60);
 /// Bound on one whole task ([`GeminiWeb::ask`]): derived from the pre-send control steps plus
-/// the full turn+post-turn-usage run limit (`DEFAULT_TURN_SEND_RUN_LIMIT`) and slack, so a task
-/// bound never cuts a turn that `send_run_limit` / `TURN_TIMEOUT` still allows.
+/// the full turn+post-turn-usage run limit (`DEFAULT_TURN_SEND_RUN_LIMIT`) and slack. Callers
+/// enforcing `TASK_TIMEOUT` pass the task deadline via [`GeminiWeb::with_task_deadline`] so lock
+/// waits or pre-send steps can never leave less than `send_run_limit` when sending a turn.
 pub const TASK_TIMEOUT: Duration = Duration::from_secs(
     PRE_SEND_CONTROL_STEPS
         * (super::ego::NAV_TIMEOUT.as_secs()
@@ -855,6 +856,15 @@ impl GeminiWeb {
     /// before its next request is sent ([`GeminiError::Disabled`]).
     pub fn with_gate(mut self, gate: RunGate) -> Self {
         self.transport = self.transport.gate(Some(gate));
+        self
+    }
+
+    /// Bound the whole task by `deadline`: before launching any EGO run (and specifically right
+    /// before sending a turn), refuse with [`GeminiError::TimedOut`]/[`GeminiError::Busy`] if
+    /// fewer than the run's full `send_run_limit` remain, so an outer [`TASK_TIMEOUT`] never cuts
+    /// an in-flight turn mid-stream.
+    pub fn with_task_deadline(mut self, deadline: std::time::Instant) -> Self {
+        self.transport = self.transport.task_deadline(Some(deadline));
         self
     }
 
@@ -5956,5 +5966,40 @@ mod tests {
         let ordered_none = auto_select_candidates_at(&reg_none, now);
         assert_eq!(ordered_none[0].profile_id, "Profile B");
         assert_eq!(ordered_none.last().unwrap().profile_id, "Profile A");
+    }
+
+    #[tokio::test]
+    async fn task_deadline_refuses_turn_send_when_remaining_below_send_run_limit() {
+        // Remaining budget (600s) is enough for pre-send control steps (80s each) but shorter
+        // than DEFAULT_TURN_SEND_RUN_LIMIT (1875s): the turn must fail with TimedOut BEFORE
+        // sending executeSubscription so an outer TASK_TIMEOUT can never cut a sent turn.
+        let fake = Fake::new("web");
+        let short_deadline = std::time::Instant::now() + Duration::from_secs(600);
+        let web = GeminiWeb::with_transport(fake.transport.clone())
+            .with_task_deadline(short_deadline);
+        let err = within(
+            "turn refused before send when remaining < send_run_limit",
+            web.ask_turn_detailed(&TurnRequest {
+                account: None,
+                model: None,
+                prompt: "전송되면 안 됨",
+                effort: Effort::Auto,
+                conversation_key: None,
+                images: &[],
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.error, GeminiError::TimedOut);
+        assert!(
+            fake.records().iter().all(|r| {
+                !r["input"]["path"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("executeSubscription")
+            }),
+            "executeSubscription must never be sent when remaining < send_run_limit: {:?}",
+            fake.records()
+        );
     }
 }

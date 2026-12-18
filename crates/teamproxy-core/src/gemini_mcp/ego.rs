@@ -269,6 +269,9 @@ pub struct EgoTransport {
     probe_page: bool,
     /// How long a call waits for another run to finish (`None` = until it does).
     busy_wait: Option<Duration>,
+    /// Optional overall task deadline: refuses to start an EGO run once fewer than `limit`
+    /// (`send_run_limit`) remain, and caps lock waits to the slack above `limit`.
+    task_deadline: Option<std::time::Instant>,
     nav_timeout: Duration,
     start_slack: Duration,
     /// Per-stream output cap ([`MAX_OUTPUT`]).
@@ -407,6 +410,7 @@ impl EgoTransport {
             page_path: AGENT_PATH.to_string(),
             probe_page: false,
             busy_wait: None,
+            task_deadline: None,
             nav_timeout: NAV_TIMEOUT,
             start_slack: START_SLACK,
             max_output: MAX_OUTPUT,
@@ -469,6 +473,13 @@ impl EgoTransport {
             Some(existing) => existing.min(cap),
             None => cap,
         });
+        self
+    }
+
+    /// Set the overall task deadline so no EGO run is started once fewer than its full
+    /// `send_run_limit` remains (and lock waits stop as soon as that slack is exhausted).
+    pub fn task_deadline(mut self, deadline: Option<std::time::Instant>) -> Self {
+        self.task_deadline = deadline;
         self
     }
 
@@ -775,25 +786,49 @@ impl EgoTransport {
     /// One bounded `ego-browser nodejs` run of the fixed script; the result line only.
     async fn run(&self, input: &EgoInput<'_>, limit: Duration) -> Result<EgoResult, GeminiError> {
         let (script, expected_mark) = build_script(input)?;
+        let remaining_slack = |deadline: std::time::Instant| -> Option<Duration> {
+            deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .checked_sub(limit)
+        };
+        let initial_slack = match self.task_deadline {
+            Some(deadline) => Some(remaining_slack(deadline).ok_or(GeminiError::TimedOut)?),
+            None => None,
+        };
         let asked = tokio::time::Instant::now();
+        let proc_wait = match (self.busy_wait, initial_slack) {
+            (Some(w), Some(s)) => Some(w.min(s)),
+            (Some(w), None) => Some(w),
+            (None, Some(s)) => Some(s),
+            (None, None) => None,
+        };
         let _one_at_a_time = {
             #[cfg(test)]
             let mutex: &tokio::sync::Mutex<()> = self.process_lock.as_deref().unwrap_or(&EGO_RUN);
             #[cfg(not(test))]
             let mutex: &tokio::sync::Mutex<()> = &EGO_RUN;
-            match self.busy_wait {
+            match proc_wait {
                 None => mutex.lock().await,
-                Some(wait) => tokio::time::timeout(wait, mutex.lock())
-                    .await
-                    .map_err(|_| GeminiError::Busy)?,
+                Some(wait) => match mutex.try_lock() {
+                    Ok(guard) => guard,
+                    Err(_) if wait.is_zero() => return Err(GeminiError::Busy),
+                    Err(_) => tokio::time::timeout(wait, mutex.lock())
+                        .await
+                        .map_err(|_| GeminiError::Busy)?,
+                },
             }
         };
         // Then this machine's turn (other TeamProxy processes), within what is left of the
-        // caller's wait, or this run's own bound when it waits until the turn comes.
-        let machine_wait = match self.busy_wait {
+        // caller's wait (and any task-deadline slack above `limit`), or this run's own bound when
+        // it waits until the turn comes.
+        let mut machine_wait = match self.busy_wait {
             Some(wait) => wait.saturating_sub(asked.elapsed()),
             None => limit,
         };
+        if let Some(deadline) = self.task_deadline {
+            let slack = remaining_slack(deadline).ok_or(GeminiError::Busy)?;
+            machine_wait = machine_wait.min(slack);
+        }
         let _machine_turn = self.machine_turn(machine_wait).await?;
         #[cfg(test)]
         if self.busy_on_profile.is_some() && input.profile_id == self.busy_on_profile.as_deref() {
@@ -802,6 +837,13 @@ impl EgoTransport {
         // The switch is read after the wait for the turn, right before anything is sent.
         if let Some(gate) = &self.gate {
             gate.check()?;
+        }
+        // Final pre-send budget check after acquiring locks and checking the gate so an outer
+        // TASK_TIMEOUT can never cut a turn that `send_run_limit` still allows.
+        if let Some(deadline) = self.task_deadline {
+            if remaining_slack(deadline).is_none() {
+                return Err(GeminiError::TimedOut);
+            }
         }
         let mut cmd = tokio::process::Command::new(&self.bin);
         cmd.arg("nodejs")
@@ -3385,5 +3427,58 @@ mod tests {
             t.nav_timeout + req_timeout + USAGE_TIMEOUT + USAGE_KILL_SLACK + t.start_slack
         );
         assert_eq!(with_default - plain, USAGE_TIMEOUT + Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn task_deadline_blocks_run_before_spawn_and_caps_lock_wait() {
+        let fake = Fake::new("echo");
+        let mut spec = sample_usage_spec();
+        spec.timeout = Some(USAGE_TIMEOUT);
+        let req = turn_request("{}");
+        let run_limit = fake.transport.send_run_limit(TURN_TIMEOUT, Some(&spec));
+        assert_eq!(run_limit, DEFAULT_TURN_SEND_RUN_LIMIT);
+
+        // 1) Remaining time shorter than `send_run_limit` -> TimedOut before spawning EGO.
+        let too_short = fake
+            .transport
+            .clone()
+            .with_process_lock(std::sync::Arc::new(tokio::sync::Mutex::new(())))
+            .task_deadline(Some(
+                std::time::Instant::now() + run_limit.saturating_sub(Duration::from_secs(1)),
+            ));
+        let err = err_of(
+            within("short task deadline rejects before spawn", too_short.send_with_after_usage(&req, &spec))
+                .await,
+        );
+        assert_eq!(err, GeminiError::TimedOut);
+        assert!(fake.records().is_empty(), "EGO must not be spawned when remaining < send_run_limit");
+
+        // 2) Another process holds the machine lock past the slack above `send_run_limit` -> Busy
+        //    before spawning EGO.
+        let held = fake.hold_machine_turn();
+        let locked = fake
+            .transport
+            .clone()
+            .with_process_lock(std::sync::Arc::new(tokio::sync::Mutex::new(())))
+            .task_deadline(Some(std::time::Instant::now() + run_limit + NEVER_HAPPENS));
+        let err = err_of(
+            within("lock wait capped by task deadline slack", locked.send_with_after_usage(&req, &spec))
+                .await,
+        );
+        assert_eq!(err, GeminiError::Busy);
+        assert!(fake.records().is_empty(), "EGO must not be spawned when lock wait exhausts slack");
+        drop(held);
+
+        // 3) Sufficient remaining time -> runs normally.
+        let plenty = fake
+            .transport
+            .clone()
+            .with_process_lock(std::sync::Arc::new(tokio::sync::Mutex::new(())))
+            .task_deadline(Some(std::time::Instant::now() + run_limit + Duration::from_secs(60)));
+        let ok = within("sufficient task deadline succeeds", plenty.send_with_after_usage(&req, &spec))
+            .await
+            .unwrap();
+        assert_eq!(ok.status, 201);
+        assert_eq!(fake.records().len(), 1);
     }
 }

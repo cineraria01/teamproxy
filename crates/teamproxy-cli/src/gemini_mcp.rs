@@ -107,12 +107,16 @@ impl WebBackend for LiveWeb {
         check: SendCheck,
         req: AskRequest,
     ) -> BoxFuture<'_, Result<WebReply, WebFailure>> {
+        // Capture the task deadline synchronously before the caller's outer `TASK_TIMEOUT` starts
+        // polling, so this deadline is always `<=` the outer timeout and `EgoTransport` refuses to
+        // launch a turn once fewer than `send_run_limit` remain.
+        let task_deadline = std::time::Instant::now() + teamproxy_core::gemini_mcp::TASK_TIMEOUT;
         Box::pin(async move {
             let effort = match req.effort.as_deref() {
                 Some(e) => Effort::parse(e).map_err(|e| failure(&e))?,
                 None => Effort::default(),
             };
-            let web = gated_web(check)?;
+            let web = gated_web(check)?.with_task_deadline(task_deadline);
             let image_paths: Vec<PathBuf> = req.images.iter().map(PathBuf::from).collect();
             let turn_req = TurnRequest {
                 account: req.account.as_deref(),
