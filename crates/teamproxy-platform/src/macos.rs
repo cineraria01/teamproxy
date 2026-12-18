@@ -19,6 +19,19 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const PLATFORM_NAME: &str = "macos";
 
+/// Minimum restart interval launchd enforces via `ThrottleInterval` in installed plists.
+pub const SUPERVISOR_RESTART_INTERVAL: Duration =
+    Duration::from_secs(crate::launchd::LAUNCHD_THROTTLE_INTERVAL_SECS);
+
+const TERMINATE_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const DEFAULT_TERMINATE_GRACE: Duration = Duration::from_secs(2);
+const SIGKILL_CONFIRM_POLLS: usize = 40;
+
+fn grace_poll_steps(grace: Duration, step: Duration) -> usize {
+    let step_ns = step.as_nanos().max(1);
+    usize::try_from(grace.as_nanos().div_ceil(step_ns)).unwrap_or(usize::MAX)
+}
+
 pub fn default_service_label(pool: &str) -> String {
     format!("com.teamproxy.{pool}")
 }
@@ -678,6 +691,7 @@ pub(crate) fn verify_process_identity(expected: &ProcessIdentity) -> Result<()> 
 
 fn terminate_verified_process_with(
     expected: &ProcessIdentity,
+    grace: Duration,
     poll_interval: Duration,
     mut is_alive: impl FnMut(u32) -> bool,
     verify: impl FnOnce(&ProcessIdentity) -> Result<()>,
@@ -688,23 +702,37 @@ fn terminate_verified_process_with(
     }
     verify(expected)?;
     let _ = send_signal(expected.pid, "-TERM");
-    for _ in 0..40 {
+    let term_polls = grace_poll_steps(grace, TERMINATE_POLL_INTERVAL);
+    let term_deadline = (!poll_interval.is_zero()).then(|| Instant::now() + grace);
+    for _ in 0..term_polls {
         if !is_alive(expected.pid) {
             return Ok(true);
         }
-        if !poll_interval.is_zero() {
-            thread::sleep(poll_interval);
+        if let Some(deadline) = term_deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            thread::sleep(poll_interval.min(remaining));
         }
+    }
+    if !is_alive(expected.pid) {
+        return Ok(true);
     }
     let kill_code = send_signal(expected.pid, "-KILL");
     // `kill -KILL` returns asynchronously before the kernel finishes reaping; callers rebind the
     // port right after, so confirm the process is gone (matching Windows `terminate_verified_process`).
-    for _ in 0..40 {
+    let kill_deadline = (!poll_interval.is_zero()).then(|| Instant::now() + DEFAULT_TERMINATE_GRACE);
+    for _ in 0..SIGKILL_CONFIRM_POLLS {
         if !is_alive(expected.pid) {
             return Ok(true);
         }
-        if !poll_interval.is_zero() {
-            thread::sleep(poll_interval);
+        if let Some(deadline) = kill_deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            thread::sleep(poll_interval.min(remaining));
         }
     }
     if !is_alive(expected.pid) {
@@ -717,10 +745,14 @@ fn terminate_verified_process_with(
     ))
 }
 
-pub fn terminate_verified_process(expected: &ProcessIdentity) -> Result<bool> {
+pub fn terminate_verified_process_with_grace(
+    expected: &ProcessIdentity,
+    grace: Duration,
+) -> Result<bool> {
     terminate_verified_process_with(
         expected,
-        Duration::from_millis(50),
+        grace,
+        TERMINATE_POLL_INTERVAL,
         is_process_alive,
         verify_process_identity,
         |pid, sig| {
@@ -731,6 +763,10 @@ pub fn terminate_verified_process(expected: &ProcessIdentity) -> Result<bool> {
                 .and_then(|s| s.code())
         },
     )
+}
+
+pub fn terminate_verified_process(expected: &ProcessIdentity) -> Result<bool> {
+    terminate_verified_process_with_grace(expected, DEFAULT_TERMINATE_GRACE)
 }
 
 pub fn send_sighup(pid: u32) -> Result<bool> {
@@ -1903,6 +1939,7 @@ mod tests {
         let killed = std::cell::Cell::new(false);
         let ok = terminate_verified_process_with(
             &id,
+            DEFAULT_TERMINATE_GRACE,
             Duration::ZERO,
             |_| {
                 if !killed.get() {
@@ -1931,6 +1968,7 @@ mod tests {
         // Process that remains alive even after SIGKILL polling expires → Err.
         let err = terminate_verified_process_with(
             &id,
+            DEFAULT_TERMINATE_GRACE,
             Duration::ZERO,
             |_| true,
             |_| Ok(()),
@@ -1938,6 +1976,88 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("SIGKILL"), "{err}");
+    }
+
+    #[test]
+    fn terminate_verified_process_with_grace_waits_past_default_2s_without_sigkill() {
+        let id = ProcessIdentity {
+            pid: 99999,
+            start_token: None,
+            command_contains: None,
+        };
+        // Drains for 60 polls (3s at 50ms/poll): exceeds the default 2s (40 polls) cutoff,
+        // but exits cleanly well within a 10s drain grace.
+        let mut signals = Vec::new();
+        let mut drain_polls_left = 60usize;
+        let ok = terminate_verified_process_with(
+            &id,
+            Duration::from_secs(10),
+            Duration::ZERO,
+            |_| {
+                if drain_polls_left > 0 {
+                    drain_polls_left -= 1;
+                    true
+                } else {
+                    false
+                }
+            },
+            |_| Ok(()),
+            |_, sig| {
+                signals.push(sig.to_string());
+                Some(0)
+            },
+        )
+        .unwrap();
+        assert!(ok);
+        assert_eq!(signals, vec!["-TERM"], "graceful drain within grace must not escalate to SIGKILL");
+        assert_eq!(drain_polls_left, 0);
+
+        // Same 3s drain under the default 2s path escalates to SIGKILL after 40 polls.
+        let mut default_signals = Vec::new();
+        let mut polls = 0usize;
+        let killed = std::cell::Cell::new(false);
+        let ok = terminate_verified_process_with(
+            &id,
+            DEFAULT_TERMINATE_GRACE,
+            Duration::ZERO,
+            |_| {
+                polls += 1;
+                !killed.get() && polls <= 60
+            },
+            |_| Ok(()),
+            |_, sig| {
+                default_signals.push(sig.to_string());
+                if sig == "-KILL" {
+                    killed.set(true);
+                }
+                Some(0)
+            },
+        )
+        .unwrap();
+        assert!(ok);
+        assert_eq!(default_signals, vec!["-TERM", "-KILL"]);
+
+        // Still alive past the full 10s grace → escalates to SIGKILL and confirms exit.
+        let mut hung_signals = Vec::new();
+        let hung_killed = std::cell::Cell::new(false);
+        let ok = terminate_verified_process_with(
+            &id,
+            Duration::from_secs(10),
+            Duration::ZERO,
+            |_| !hung_killed.get(),
+            |_| Ok(()),
+            |_, sig| {
+                hung_signals.push(sig.to_string());
+                if sig == "-KILL" {
+                    hung_killed.set(true);
+                }
+                Some(0)
+            },
+        )
+        .unwrap();
+        assert!(ok);
+        assert_eq!(hung_signals, vec!["-TERM", "-KILL"]);
+        assert_eq!(SUPERVISOR_RESTART_INTERVAL, Duration::from_secs(10));
     }
 
     #[test]

@@ -19,6 +19,10 @@ use std::time::Duration;
 
 pub const PLATFORM_NAME: &str = "windows";
 
+/// Restart interval Windows Task Scheduler enforces via `<RestartOnFailure><Interval>PT1M</Interval>`
+/// in `windows_render::render_task_xml`.
+pub const SUPERVISOR_RESTART_INTERVAL: Duration = Duration::from_secs(60);
+
 /// Win32 `CREATE_NO_WINDOW` creation flag preventing console child processes
 /// (`schtasks`, `tasklist`, `reg.exe`, `powershell`, `teamproxy.exe`) from flashing
 /// black CMD windows when invoked from the GUI.
@@ -366,6 +370,13 @@ pub(crate) fn verify_process_identity(expected: &ProcessIdentity) -> Result<()> 
         || query().map(|info| win_start_token_for(&info, recorded)),
         || query().map(|info| info.command),
     )
+}
+
+pub fn terminate_verified_process_with_grace(
+    expected: &ProcessIdentity,
+    _grace: Duration,
+) -> Result<bool> {
+    terminate_verified_process(expected)
 }
 
 pub fn terminate_verified_process(expected: &ProcessIdentity) -> Result<bool> {

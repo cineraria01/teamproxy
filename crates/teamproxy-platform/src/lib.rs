@@ -143,6 +143,9 @@ pub(crate) mod launchd {
             .replace("&amp;", "&")
     }
 
+    /// `ThrottleInterval` (seconds) written into installed macOS LaunchAgent plists.
+    pub(crate) const LAUNCHD_THROTTLE_INTERVAL_SECS: u64 = 10;
+
     pub(crate) fn render_plist(config: &ServiceConfig) -> String {
         let mut program_args = String::new();
         program_args.push_str(&format!(
@@ -185,7 +188,7 @@ pub(crate) mod launchd {
     <key>KeepAlive</key>
     <true/>
     <key>ThrottleInterval</key>
-    <integer>10</integer>
+    <integer>{throttle}</integer>
     <key>Umask</key>
     <integer>63</integer>
     <key>StandardOutPath</key>
@@ -196,6 +199,7 @@ pub(crate) mod launchd {
 </plist>
 "#,
             label = xml_escape(&config.label),
+            throttle = LAUNCHD_THROTTLE_INTERVAL_SECS,
         )
     }
 
@@ -1153,9 +1157,24 @@ pub(crate) fn check_process_identity(
     Ok(())
 }
 
+/// Restart interval the current OS's installed service supervisor enforces between exit and
+/// respawn (macOS launchd `ThrottleInterval` = 10s, Linux systemd `RestartSec` = 3s, Windows
+/// Task Scheduler `RestartOnFailure` `PT1M` = 60s).
+pub const SUPERVISOR_RESTART_INTERVAL: std::time::Duration = imp::SUPERVISOR_RESTART_INTERVAL;
+
 /// Verify that `pid` matches `expected` identity and terminate it gracefully (or forcefully after timeout).
 pub fn terminate_verified_process(expected: &ProcessIdentity) -> Result<bool> {
     imp::terminate_verified_process(expected)
+}
+
+/// Verify that `pid` matches `expected` identity and terminate it gracefully, waiting up to
+/// `grace` after SIGTERM before escalating to SIGKILL (on Windows, delegates to
+/// [`terminate_verified_process`]).
+pub fn terminate_verified_process_with_grace(
+    expected: &ProcessIdentity,
+    grace: std::time::Duration,
+) -> Result<bool> {
+    imp::terminate_verified_process_with_grace(expected, grace)
 }
 
 /// Send SIGHUP to a live process on Unix (returns Ok(false) on Windows where SIGHUP does not exist).

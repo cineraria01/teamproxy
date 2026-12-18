@@ -23,7 +23,9 @@ use teamproxy_core::lifecycle::{
 };
 use teamproxy_platform::{LegacyService, ProcessIdentity, ServiceConfig, ServiceStatus};
 
-use crate::upgrade_watcher::{supervision_from_process_env, PROCESS_SUPERVISION_ENV_KEYS};
+use crate::upgrade_watcher::{
+    supervision_from_process_env, PROCESS_SUPERVISION_ENV_KEYS, UPGRADE_DRAIN_TIMEOUT,
+};
 
 /// How long a TCP connect to the local port may take before the port counts as closed.
 const PORT_CONNECT_TIMEOUT: Duration = Duration::from_millis(300);
@@ -172,6 +174,15 @@ pub trait LifecycleOps: Send + Sync {
     fn identity_matches(&self, id: &ProcessIdentity) -> bool;
     /// Terminate a process after re-checking `id`; `Ok(false)` when it was already gone.
     fn terminate_verified(&self, id: &ProcessIdentity) -> anyhow::Result<bool>;
+    /// Terminate a process after re-checking `id`, waiting up to `grace` after SIGTERM before
+    /// escalating to SIGKILL; `Ok(false)` when it was already gone.
+    fn terminate_verified_graceful(
+        &self,
+        id: &ProcessIdentity,
+        _grace: Duration,
+    ) -> anyhow::Result<bool> {
+        self.terminate_verified(id)
+    }
     /// SIGHUP; `Ok(false)` where the OS has no SIGHUP (Windows) or the process is gone.
     fn send_sighup(&self, pid: u32) -> anyhow::Result<bool>;
     fn service_label(&self, pool: PoolKind) -> String;
@@ -260,6 +271,13 @@ impl LifecycleOps for SystemOps {
     }
     fn terminate_verified(&self, id: &ProcessIdentity) -> anyhow::Result<bool> {
         teamproxy_platform::terminate_verified_process(id)
+    }
+    fn terminate_verified_graceful(
+        &self,
+        id: &ProcessIdentity,
+        grace: Duration,
+    ) -> anyhow::Result<bool> {
+        teamproxy_platform::terminate_verified_process_with_grace(id, grace)
     }
     fn send_sighup(&self, pid: u32) -> anyhow::Result<bool> {
         teamproxy_platform::send_sighup(pid)
@@ -768,6 +786,34 @@ impl LifecycleTimeouts {
             None => Self::default(),
         }
     }
+
+    /// Graceful SIGTERM drain budget for Phase 1 of a [`RestartPlan::Supervisor`] restart.
+    ///
+    /// Production waits use the server's own drain budget ([`UPGRADE_DRAIN_TIMEOUT`], 10s) so
+    /// in-flight requests finish cleanly instead of hitting the 2s SIGKILL cutoff; a shorter
+    /// test-hook limit (`lifecycleWaitMs` below the default stop wait) is honoured as-is.
+    pub fn supervisor_drain_grace(&self) -> Duration {
+        if self.stop < Self::default().stop {
+            self.stop
+        } else {
+            UPGRADE_DRAIN_TIMEOUT
+        }
+    }
+
+    /// Replacement-PID ready budget for Phase 2 of a [`RestartPlan::Supervisor`] restart.
+    ///
+    /// Production waits sum `self.ready` and the OS supervisor's restart backoff
+    /// ([`teamproxy_platform::SUPERVISOR_RESTART_INTERVAL`]) so a throttled supervisor respawn
+    /// does not trip a false `NotReady`; a shorter test-hook limit (`lifecycleWaitMs` below the
+    /// default ready wait) is honoured as-is so failure-path tests finish immediately.
+    pub fn supervisor_ready_timeout(&self) -> Duration {
+        if self.ready < Self::default().ready {
+            self.ready
+        } else {
+            self.ready
+                .saturating_add(teamproxy_platform::SUPERVISOR_RESTART_INTERVAL)
+        }
+    }
 }
 
 /// What restart did.
@@ -986,12 +1032,15 @@ async fn launch_local_server(
         RestartPlan::Supervisor => {
             if intent == LaunchIntent::Restart {
                 if let Some(old_state) = verified_state {
+                    // Phase 1: signal the old process and let it complete its graceful drain
+                    // before escalating to SIGKILL (instead of the 2s cutoff of `terminate_verified`).
                     let old_pid = old_state.pid;
                     let old_token = old_state.start_token.clone();
+                    let drain_grace = timeouts.supervisor_drain_grace();
                     let terminated = if let Some(id) = state_identity(&old_state) {
                         blocking(ops, move |o| {
                             if o.identity_matches(&id) {
-                                o.terminate_verified(&id)
+                                o.terminate_verified_graceful(&id, drain_grace)
                             } else {
                                 Ok(false)
                             }
@@ -1014,6 +1063,7 @@ async fn launch_local_server(
                         pid_terminated: terminated,
                         legacy_stopped: Vec::new(),
                     });
+                    // Phase 2: wait for the supervisor's restart backoff plus replacement PID readiness.
                     report.port = wait_ready_replacement(
                         ops,
                         config_path,
@@ -1021,7 +1071,7 @@ async fn launch_local_server(
                         old_pid,
                         old_token.as_deref(),
                         Readiness::of(is_remote_client),
-                        timeouts.ready,
+                        timeouts.supervisor_ready_timeout(),
                     )
                     .await?;
                 }
@@ -1238,8 +1288,12 @@ mod tests {
         supervisions: Mutex<HashMap<u32, ServerSupervision>>,
         /// Simulated `(child_pid, ancestor_pid)` process-tree pairs.
         descendants: Mutex<Vec<(u32, u32)>>,
-        /// When true, `terminate_verified` simulates an external supervisor respawning `start_as`.
+        /// When true, `terminate_verified*` simulates an external supervisor respawning `start_as`.
         respawn_on_terminate: bool,
+        /// Optional signal fired when `terminate_verified` or `terminate_verified_graceful` runs.
+        notify_on_terminate: Option<Arc<tokio::sync::Notify>>,
+        /// `(pid, grace)` pairs recorded by `terminate_verified_graceful`.
+        graceful_terminates: Mutex<Vec<(u32, Duration)>>,
         spawn_exits: bool,
         /// A spawned child that neither comes up nor exits: it only records `.server.json`
         /// (`start_as`) without passing the identity check or opening its port.
@@ -1310,6 +1364,25 @@ mod tests {
         fn terminate_verified(&self, id: &ProcessIdentity) -> anyhow::Result<bool> {
             self.log(format!("terminate {}", id.pid));
             let removed = self.servers.lock().unwrap().remove(&id.pid).is_some();
+            if let Some(ref notify) = self.notify_on_terminate {
+                notify.notify_one();
+            }
+            if removed && self.respawn_on_terminate {
+                self.start_server();
+            }
+            Ok(removed)
+        }
+        fn terminate_verified_graceful(
+            &self,
+            id: &ProcessIdentity,
+            grace: Duration,
+        ) -> anyhow::Result<bool> {
+            self.log(format!("terminate_graceful {}", id.pid));
+            self.graceful_terminates.lock().unwrap().push((id.pid, grace));
+            let removed = self.servers.lock().unwrap().remove(&id.pid).is_some();
+            if let Some(ref notify) = self.notify_on_terminate {
+                notify.notify_one();
+            }
             if removed && self.respawn_on_terminate {
                 self.start_server();
             }
@@ -2187,7 +2260,14 @@ mod tests {
             assert!(!calls.iter().any(|c| c == "stop_legacy"), "bootout must be 0 in scene {scene}: {calls:?}");
             assert!(!calls.iter().any(|c| c == "restart_legacy"), "kickstart must be 0 in scene {scene}: {calls:?}");
             assert!(!calls.iter().any(|c| c.starts_with("spawn ")), "daemon spawn must be 0 in scene {scene}: {calls:?}");
-            assert!(calls.iter().any(|c| c == "terminate 200"), "server must be signalled in scene {scene}: {calls:?}");
+            assert!(
+                calls.iter().any(|c| c == "terminate_graceful 200"),
+                "server must be signalled gracefully in scene {scene}: {calls:?}"
+            );
+            assert!(
+                !calls.iter().any(|c| c == "terminate 200"),
+                "must not use 2s terminate_verified in scene {scene}: {calls:?}"
+            );
         }
     }
 
@@ -2354,5 +2434,174 @@ mod tests {
         assert_eq!(r.plan, RestartPlan::Service("teamproxy.claude".into()));
         assert_eq!(r.port, port);
         assert_eq!(read_server_state(&cfg).map(|s| s.pid), Some(61));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lifecycle_restart_supervisor_uses_graceful_drain_and_survives_supervisor_backoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let old_port = reserved_port();
+        let new_port = reserved_port();
+        let cfg = write_config(dir.path(), new_port, false);
+        let terminated = Arc::new(tokio::sync::Notify::new());
+        let (fake, ops) = fake_ops(Fake {
+            default_config: cfg.clone(),
+            legacy: vec![legacy(true, true, Some(100))],
+            respawn_on_terminate: false,
+            notify_on_terminate: Some(terminated.clone()),
+            ..Fake::default()
+        });
+        fake.add_server(200, Some(listen(old_port)));
+        record_state_with(&cfg, 200, old_port, Some(ServerSupervision::Supervisor));
+        *fake.start_as.lock().unwrap() = Some((cfg.clone(), 201, new_port));
+
+        let ops_in = ops.clone();
+        let cfg_in = cfg.clone();
+        let restart_task = tokio::spawn(async move {
+            restart_local_server_with(
+                &ops_in,
+                PoolKind::Anthropic,
+                &cfg_in,
+                old_port,
+                &ServerLaunch::new("/bin/tp"),
+                LifecycleTimeouts::default(),
+            )
+            .await
+        });
+
+        // Wait for Phase 1 termination signal and old `.server.json` cleanup without advancing virtual time.
+        within("phase 1 terminate signal", terminated.notified()).await;
+        let wait_start = std::time::Instant::now();
+        while read_server_state(&cfg).is_some() {
+            assert!(
+                wait_start.elapsed() < HANG_GUARD,
+                "timed out waiting for phase 1 to clear old .server.json"
+            );
+            tokio::task::yield_now().await;
+        }
+
+        // Phase 1 must use graceful drain termination (UPGRADE_DRAIN_TIMEOUT), never the 2s cutoff.
+        assert_eq!(
+            *fake.graceful_terminates.lock().unwrap(),
+            vec![(200, UPGRADE_DRAIN_TIMEOUT)],
+            "supervisor restart must invoke terminate_verified_graceful with UPGRADE_DRAIN_TIMEOUT"
+        );
+        assert!(
+            !fake.calls().iter().any(|c| c == "terminate 200"),
+            "supervisor restart must not fall back to 2s terminate_verified: {:?}",
+            fake.calls()
+        );
+
+        // Advance past the old single 15s ready window while staying inside 15s + SUPERVISOR_RESTART_INTERVAL.
+        let past_old_single_window = LifecycleTimeouts::default().ready + Duration::from_secs(1);
+        tokio::time::advance(past_old_single_window).await;
+        tokio::time::advance(PORT_CONNECT_TIMEOUT + POLL_INTERVAL).await;
+        tokio::task::yield_now().await;
+        assert!(
+            !restart_task.is_finished(),
+            "phase 2 must still be waiting past old 15s window during supervisor backoff"
+        );
+
+        // Supervisor finishes backoff and spawns replacement PID 201.
+        fake.start_server();
+
+        let report = within("supervisor replacement completes", restart_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.plan, RestartPlan::Supervisor);
+        assert_eq!(report.port, new_port);
+        assert_eq!(report.stopped.as_ref().and_then(|s| s.pid), Some(200));
+        assert!(report.stopped.as_ref().is_some_and(|s| s.pid_terminated));
+        assert_eq!(read_server_state(&cfg).map(|s| s.pid), Some(201));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lifecycle_restart_supervisor_times_out_at_composite_ready_budget_and_respects_short_test_timeouts() {
+        // 1. Production default: never-respawning supervisor fails with NotReady at ready + SUPERVISOR_RESTART_INTERVAL.
+        let dir = tempfile::tempdir().unwrap();
+        let old_port = reserved_port();
+        let new_port = closed_port();
+        let cfg = write_config(dir.path(), new_port, false);
+        let terminated = Arc::new(tokio::sync::Notify::new());
+        let (fake, ops) = fake_ops(Fake {
+            default_config: cfg.clone(),
+            legacy: vec![legacy(true, true, Some(100))],
+            respawn_on_terminate: false,
+            notify_on_terminate: Some(terminated.clone()),
+            ..Fake::default()
+        });
+        fake.add_server(300, Some(listen(old_port)));
+        record_state_with(&cfg, 300, old_port, Some(ServerSupervision::Supervisor));
+
+        let ops_in = ops.clone();
+        let cfg_in = cfg.clone();
+        let restart_task = tokio::spawn(async move {
+            restart_local_server_with(
+                &ops_in,
+                PoolKind::Anthropic,
+                &cfg_in,
+                old_port,
+                &ServerLaunch::new("/bin/tp"),
+                LifecycleTimeouts::default(),
+            )
+            .await
+        });
+
+        within("phase 1 terminate signal", terminated.notified()).await;
+        let wait_start = std::time::Instant::now();
+        while read_server_state(&cfg).is_some() {
+            assert!(wait_start.elapsed() < HANG_GUARD);
+            tokio::task::yield_now().await;
+        }
+
+        let expected_budget = LifecycleTimeouts::default().ready + teamproxy_platform::SUPERVISOR_RESTART_INTERVAL;
+        tokio::time::advance(expected_budget + PORT_CONNECT_TIMEOUT + POLL_INTERVAL).await;
+        let err = within("composite budget NotReady", restart_task)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            err,
+            LifecycleError::NotReady { port: new_port, waited: expected_budget, log: None }
+        );
+
+        // 2. Short test-hook timeout (`lifecycleWaitMs = 300`): both drain grace and ready wait stay short.
+        let mut short_cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+        short_cfg.lifecycle_wait_ms = Some(NEVER_HAPPENS.as_millis() as u64);
+        let short_timeouts = LifecycleTimeouts::for_config(&short_cfg);
+        assert_eq!(short_timeouts.supervisor_drain_grace(), NEVER_HAPPENS);
+        assert_eq!(short_timeouts.supervisor_ready_timeout(), NEVER_HAPPENS);
+
+        let dir2 = tempfile::tempdir().unwrap();
+        let old_port2 = reserved_port();
+        let new_port2 = closed_port();
+        let cfg2 = write_config(dir2.path(), new_port2, false);
+        let (fake2, ops2) = fake_ops(Fake {
+            default_config: cfg2.clone(),
+            legacy: vec![legacy(true, true, Some(100))],
+            respawn_on_terminate: false,
+            ..Fake::default()
+        });
+        fake2.add_server(301, Some(listen(old_port2)));
+        record_state_with(&cfg2, 301, old_port2, Some(ServerSupervision::Supervisor));
+
+        let err2 = within(
+            "short test timeout NotReady",
+            restart_local_server_with(
+                &ops2,
+                PoolKind::Anthropic,
+                &cfg2,
+                old_port2,
+                &ServerLaunch::new("/bin/tp"),
+                short_timeouts,
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err2,
+            LifecycleError::NotReady { port: new_port2, waited: NEVER_HAPPENS, log: None }
+        );
+        assert_eq!(*fake2.graceful_terminates.lock().unwrap(), vec![(301, NEVER_HAPPENS)]);
     }
 }
