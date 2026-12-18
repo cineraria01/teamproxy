@@ -789,14 +789,16 @@ impl LifecycleTimeouts {
 
     /// Graceful SIGTERM drain budget for Phase 1 of a [`RestartPlan::Supervisor`] restart.
     ///
-    /// Production waits use the server's own drain budget ([`UPGRADE_DRAIN_TIMEOUT`], 10s) so
-    /// in-flight requests finish cleanly instead of hitting the 2s SIGKILL cutoff; a shorter
-    /// test-hook limit (`lifecycleWaitMs` below the default stop wait) is honoured as-is.
+    /// Production waits sum the server's in-flight request drain budget
+    /// ([`UPGRADE_DRAIN_TIMEOUT`]) and its post-drain rotated refresh-token persistence budget
+    /// ([`crate::proxy::TOKEN_SAVE_SHUTDOWN_WAIT`]) so SIGKILL cannot cut off an in-flight token
+    /// save; a shorter test-hook limit (`lifecycleWaitMs` below the default stop wait) is
+    /// honoured as-is.
     pub fn supervisor_drain_grace(&self) -> Duration {
         if self.stop < Self::default().stop {
             self.stop
         } else {
-            UPGRADE_DRAIN_TIMEOUT
+            UPGRADE_DRAIN_TIMEOUT.saturating_add(crate::proxy::TOKEN_SAVE_SHUTDOWN_WAIT)
         }
     }
 
@@ -2479,11 +2481,13 @@ mod tests {
             tokio::task::yield_now().await;
         }
 
-        // Phase 1 must use graceful drain termination (UPGRADE_DRAIN_TIMEOUT), never the 2s cutoff.
+        // Phase 1 must use graceful drain termination (UPGRADE_DRAIN_TIMEOUT + TOKEN_SAVE_SHUTDOWN_WAIT), never the 2s cutoff.
+        let expected_drain =
+            UPGRADE_DRAIN_TIMEOUT.saturating_add(crate::proxy::TOKEN_SAVE_SHUTDOWN_WAIT);
         assert_eq!(
             *fake.graceful_terminates.lock().unwrap(),
-            vec![(200, UPGRADE_DRAIN_TIMEOUT)],
-            "supervisor restart must invoke terminate_verified_graceful with UPGRADE_DRAIN_TIMEOUT"
+            vec![(200, expected_drain)],
+            "supervisor restart must invoke terminate_verified_graceful with UPGRADE_DRAIN_TIMEOUT + TOKEN_SAVE_SHUTDOWN_WAIT"
         );
         assert!(
             !fake.calls().iter().any(|c| c == "terminate 200"),
@@ -2603,5 +2607,16 @@ mod tests {
             LifecycleError::NotReady { port: new_port2, waited: NEVER_HAPPENS, log: None }
         );
         assert_eq!(*fake2.graceful_terminates.lock().unwrap(), vec![(301, NEVER_HAPPENS)]);
+    }
+
+    #[test]
+    fn supervisor_drain_grace_includes_token_save_wait_and_respects_short_hook() {
+        let expected = UPGRADE_DRAIN_TIMEOUT.saturating_add(crate::proxy::TOKEN_SAVE_SHUTDOWN_WAIT);
+        assert_eq!(LifecycleTimeouts::default().supervisor_drain_grace(), expected);
+
+        let mut short_cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+        short_cfg.lifecycle_wait_ms = Some(NEVER_HAPPENS.as_millis() as u64);
+        let short_timeouts = LifecycleTimeouts::for_config(&short_cfg);
+        assert_eq!(short_timeouts.supervisor_drain_grace(), NEVER_HAPPENS);
     }
 }

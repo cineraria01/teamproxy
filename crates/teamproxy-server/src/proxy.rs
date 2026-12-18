@@ -565,7 +565,7 @@ pub struct ProxyHandle {
 /// Delay before retrying a refreshed-token save that failed.
 const TOKEN_SAVE_RETRY_MS: u64 = 60_000;
 /// How long shutdown waits for in-flight refreshed-token saves (the config lock times out at 30s).
-const TOKEN_SAVE_SHUTDOWN_WAIT: Duration = Duration::from_secs(35);
+pub const TOKEN_SAVE_SHUTDOWN_WAIT: Duration = Duration::from_secs(35);
 
 /// Persists every successful OAuth refresh to the config file. Rotating providers (xAI, Codex)
 /// revoke the previous refresh token on each refresh, so a refresh kept only in memory leaves a
