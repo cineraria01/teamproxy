@@ -4097,7 +4097,7 @@ async fn cmd_byok(pool: PoolKind, config_path: &Path, args: &[String]) -> Result
             let pool_cfg = load_config(config_path).ok().flatten();
             let shared_path = resolve_shared_byok_path(pool_cfg.as_ref(), Some(config_path));
             let updated = rotate_shared_byok_key(&shared_path)?;
-            let basic_auth_enabled = updated.has_basic_auth();
+            let basic_auth_enabled = updated.enabled && updated.has_basic_auth();
             let username = if basic_auth_enabled {
                 updated.username.clone()
             } else {
@@ -4156,7 +4156,7 @@ async fn cmd_byok(pool: PoolKind, config_path: &Path, args: &[String]) -> Result
                 } else {
                     Value::Null
                 };
-                let basic_auth_enabled = shared.has_basic_auth();
+                let basic_auth_enabled = shared.enabled && shared.has_basic_auth();
                 let username = if basic_auth_enabled {
                     shared.username.clone()
                 } else {
@@ -4212,7 +4212,7 @@ async fn cmd_byok(pool: PoolKind, config_path: &Path, args: &[String]) -> Result
                 let pool_cfg = load_config(config_path).ok().flatten();
                 let shared_path = resolve_shared_byok_path(pool_cfg.as_ref(), Some(config_path));
                 let updated = rotate_shared_byok_key(&shared_path)?;
-                let basic_auth_enabled = updated.has_basic_auth();
+                let basic_auth_enabled = updated.enabled && updated.has_basic_auth();
                 let username = if basic_auth_enabled {
                     updated.username.clone()
                 } else {
@@ -4249,7 +4249,7 @@ async fn cmd_byok(pool: PoolKind, config_path: &Path, args: &[String]) -> Result
                 let pool_cfg = load_config(config_path).ok().flatten();
                 let shared_path = resolve_shared_byok_path(pool_cfg.as_ref(), Some(config_path));
                 let updated = set_shared_byok_basic_auth(&shared_path, &user, &pass)?;
-                let basic_auth_enabled = updated.has_basic_auth();
+                let basic_auth_enabled = updated.enabled && updated.has_basic_auth();
                 let username = if basic_auth_enabled {
                     updated.username.clone()
                 } else {
@@ -4310,7 +4310,7 @@ async fn cmd_byok(pool: PoolKind, config_path: &Path, args: &[String]) -> Result
             } else {
                 Value::Null
             };
-            let basic_auth_enabled = shared.has_basic_auth();
+            let basic_auth_enabled = shared.enabled && shared.has_basic_auth();
             let username = if basic_auth_enabled {
                 shared.username.clone()
             } else {

@@ -2696,3 +2696,60 @@ fn unverified_legacy_server_401_explains_missing_state_and_restart_hint() {
         "api 401 must explain missing .server.json and suggest restart on stderr: {api_err}"
     );
 }
+
+/// #38: `shared.enabled == false`일 때 Basic Auth 자격이 남아 있어도 `byok` 5개 경로
+/// (`status`, `shared status`, `shared rotate`, `rotate --shared`, `auth set`) 모두
+/// `basicAuthEnabled: false`를 보고한다(`core/byok.rs`의 `s.enabled && s.has_basic_auth()`와 일치).
+#[test]
+fn byok_commands_report_basic_auth_disabled_when_shared_byok_is_disabled() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let cfg_path = home.join("teamclaude.json");
+    let cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+    save_config_atomic(&cfg_path, &cfg).unwrap();
+    let cfg_s = cfg_path.to_str().unwrap();
+
+    // Create shared BYOK with basic auth set, then disable shared BYOK.
+    let shared_path = home.join("teamproxy-byok.json");
+    let _ = teamproxy_core::byok::ensure_shared_byok_config(&shared_path).unwrap();
+    let mut shared =
+        teamproxy_core::byok::set_shared_byok_basic_auth(&shared_path, "alice", "secret-pass")
+            .unwrap();
+    shared.enabled = false;
+    teamproxy_core::byok::save_shared_byok_config_atomic(&shared_path, &shared).unwrap();
+
+    let cases: &[(&str, &[&str])] = &[
+        ("status", &["claude", "byok", "status", "--json", "--config", cfg_s]),
+        ("shared status", &["claude", "byok", "shared", "status", "--json", "--config", cfg_s]),
+        ("shared rotate", &["claude", "byok", "shared", "rotate", "--json", "--config", cfg_s]),
+        ("rotate --shared", &["claude", "byok", "rotate", "--shared", "--json", "--config", cfg_s]),
+        (
+            "auth set",
+            &[
+                "claude", "byok", "auth", "set", "--user", "bob", "--password", "secret-2",
+                "--json", "--config", cfg_s,
+            ],
+        ),
+    ];
+
+    for (label, args) in cases {
+        let out = Command::new(bin_path())
+            .args(*args)
+            .env("HOME", home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env_remove("TEAMPROXY_BYOK_CONFIG")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{label} failed: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            v["basicAuthEnabled"],
+            json!(false),
+            "{label} must report basicAuthEnabled=false when shared.enabled=false: {v}"
+        );
+    }
+}
