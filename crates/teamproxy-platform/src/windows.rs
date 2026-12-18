@@ -1,10 +1,10 @@
 #![cfg(target_os = "windows")]
 
 use crate::windows_render::{
-    cmd_env_value, encode_utf16le_bom, is_teamproxy_multicall_shim, parse_task_state,
-    parse_whoami_sid, parse_win_process, render_multicall_shim, render_server_cmd,
-    render_server_vbs, render_task_xml, task_process_query, task_state_query, win_process_query,
-    win_start_token, win_start_token_for, TaskState, WinProcessInfo,
+    cmd_env_value, encode_utf16le_bom, format_task_user_from_env, is_teamproxy_multicall_shim,
+    parse_task_state, parse_whoami_sid, parse_win_process, render_multicall_shim,
+    render_server_cmd, render_server_vbs, render_task_xml, task_process_query, task_state_query,
+    win_process_query, win_start_token, win_start_token_for, TaskState, WinProcessInfo,
 };
 use crate::{ProcessIdentity, ServiceConfig, ServiceStatus};
 use anyhow::{anyhow, Context, Result};
@@ -82,15 +82,23 @@ pub fn default_log_dir() -> PathBuf {
 }
 
 fn task_user() -> String {
+    let domain = std::env::var("USERDOMAIN").ok();
+    let user = std::env::var("USERNAME").ok();
+    if let Some(id) = format_task_user_from_env(domain.as_deref(), user.as_deref()) {
+        return id;
+    }
+    if let Some(sid) = current_user_sid() {
+        return sid;
+    }
     if let Ok(out) = hidden_command("whoami").output() {
         if out.status.success() {
             let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !s.is_empty() {
+            if !s.is_empty() && !s.contains('\u{FFFD}') {
                 return s;
             }
         }
     }
-    std::env::var("USERNAME").unwrap_or_else(|_| "User".to_string())
+    "User".to_string()
 }
 
 pub fn service_install(config: &ServiceConfig) -> Result<ServiceStatus> {

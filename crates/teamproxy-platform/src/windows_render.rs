@@ -338,6 +338,23 @@ pub(crate) fn task_process_query(dir: &Path, label: &str) -> String {
     )
 }
 
+/// Combine Windows UTF-16 `USERDOMAIN` + `USERNAME` environment variables into the
+/// `DOMAIN\User` (or bare `User`) identity for Scheduled Task XML `<UserId>`, avoiding
+/// OEM/CP949 code-page corruption from `whoami` stdout on non-ASCII accounts.
+pub(crate) fn format_task_user_from_env(
+    domain: Option<&str>,
+    user: Option<&str>,
+) -> Option<String> {
+    let user = user?.trim();
+    if user.is_empty() {
+        return None;
+    }
+    match domain.map(str::trim).filter(|d| !d.is_empty()) {
+        Some(domain) => Some(format!("{domain}\\{user}")),
+        None => Some(user.to_string()),
+    }
+}
+
 pub(crate) fn render_task_xml(config: &ServiceConfig, user: &str, runner_cmd: &Path) -> String {
     let user = xml_escape(user);
     let cmd = xml_escape(&runner_cmd.to_string_lossy());
@@ -449,6 +466,34 @@ mod tests {
         assert!(xml.contains("<Arguments>//B //Nologo \"C:\\t\\teamclaude-server.vbs\"</Arguments>"));
         assert!(xml.contains("<UserId>PC\\u</UserId>"));
         assert!(xml.contains("<Enabled>true</Enabled>\n    <Hidden>"));
+    }
+
+    #[test]
+    fn format_task_user_from_env_preserves_unicode_and_handles_missing_domain() {
+        assert_eq!(
+            format_task_user_from_env(Some("DESKTOP-1"), Some("홍길동")).as_deref(),
+            Some(r"DESKTOP-1\홍길동")
+        );
+        assert_eq!(
+            format_task_user_from_env(Some("  MY-PC  "), Some("  김형수  ")).as_deref(),
+            Some(r"MY-PC\김형수")
+        );
+        assert_eq!(
+            format_task_user_from_env(None, Some("홍길동")).as_deref(),
+            Some("홍길동")
+        );
+        assert_eq!(
+            format_task_user_from_env(Some("   "), Some("alice")).as_deref(),
+            Some("alice")
+        );
+        assert_eq!(format_task_user_from_env(Some("DESKTOP-1"), None), None);
+        assert_eq!(format_task_user_from_env(Some("DESKTOP-1"), Some("   ")), None);
+        assert_eq!(format_task_user_from_env(None, None), None);
+        // Combined result embeds cleanly into UTF-16 task XML without U+FFFD replacement chars.
+        let id = format_task_user_from_env(Some("PC"), Some("홍길동")).unwrap();
+        let xml = render_task_xml(&sample_config(), &id, Path::new(r"C:\t\teamclaude-server.vbs"));
+        assert!(xml.contains("<UserId>PC\\홍길동</UserId>"), "{xml}");
+        assert!(!xml.contains('\u{FFFD}'));
     }
 
     #[test]
