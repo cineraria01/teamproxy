@@ -561,22 +561,71 @@ fn account_requested_mode_category<'a>(
     None
 }
 
-fn is_deprioritized_for_auto_select(acc: &GeminiWebAccount) -> bool {
-    acc.status == AccountHealth::RateLimited
+fn observed_limit_reset_timestamps(usage: &AccountUsage) -> Vec<i64> {
+    let mut resets = Vec::new();
+    if let Some(ts) = usage.quota_limited_until_ms.filter(|&t| t > 0) {
+        resets.push(ts);
+    }
+    if let Some(ts) = usage.refill_at_ms.filter(|&t| t > 0) {
+        resets.push(ts);
+    }
+    for mode in &usage.disabled_modes {
+        if let Some(ts) = mode.refill_at_ms.filter(|&t| t > 0) {
+            resets.push(ts);
+        }
+    }
+    if let Some(ts) = usage
+        .five_hour
+        .as_ref()
+        .filter(|w| w.percent_used.is_exhausted())
+        .and_then(|w| w.reset_at_ms)
+        .filter(|&t| t > 0)
+    {
+        resets.push(ts);
+    }
+    if let Some(ts) = usage
+        .weekly
+        .as_ref()
+        .filter(|w| w.percent_used.is_exhausted())
+        .and_then(|w| w.reset_at_ms)
+        .filter(|&t| t > 0)
+    {
+        resets.push(ts);
+    }
+    resets
+}
+
+fn is_deprioritized_for_auto_select_at(acc: &GeminiWebAccount, now_ms: i64) -> bool {
+    let raw_deprioritized = acc.status == AccountHealth::RateLimited
         || acc
             .usage
             .as_ref()
-            .is_some_and(|u| u.daily_remaining == Some(0))
+            .is_some_and(|u| u.daily_remaining == Some(0));
+    if !raw_deprioritized {
+        return false;
+    }
+    let Some(usage) = acc.usage.as_ref() else {
+        return true;
+    };
+    let resets = observed_limit_reset_timestamps(usage);
+    if resets.is_empty() {
+        return true;
+    }
+    resets.into_iter().any(|ts| ts > now_ms)
 }
 
 /// Enabled accounts ordered for automatic selection: healthy active accounts first, followed by
-/// accounts currently marked `RateLimited` or reporting `daily_remaining == Some(0)`. Preserves
-/// ascending `priority` order within each group via stable sorting so accounts without a concrete
-/// future reset timestamp are deprioritized rather than hard-blocked and still tried last when no
-/// healthy account is available.
-fn auto_select_candidates(registry: &AccountsRegistry) -> Vec<&GeminiWebAccount> {
+/// accounts currently marked `RateLimited` or reporting `daily_remaining == Some(0)` whose
+/// observed reset timestamps are either still in the future or unmeasured. Once every observed
+/// reset timestamp on a deprioritized account has passed (`<= now_ms`), it automatically recovers
+/// into its normal `priority` slot without waiting for a manual usage refresh. Preserves ascending
+/// `priority` order within each group via stable sorting.
+fn auto_select_candidates_at(
+    registry: &AccountsRegistry,
+    now_ms: i64,
+) -> Vec<&GeminiWebAccount> {
     let mut enabled = registry.enabled_in_order();
-    enabled.sort_by_key(|acc| is_deprioritized_for_auto_select(acc));
+    enabled.sort_by_key(|acc| is_deprioritized_for_auto_select_at(acc, now_ms));
     enabled
 }
 
@@ -1042,7 +1091,7 @@ impl GeminiWeb {
             };
         }
 
-        let enabled = auto_select_candidates(&registry);
+        let enabled = auto_select_candidates_at(&registry, crate::config::now_ms());
         if enabled.is_empty() {
             return Err(no_enabled_account_err());
         }
@@ -1775,7 +1824,7 @@ impl GeminiWeb {
                 .await;
         }
 
-        let enabled = auto_select_candidates(&registry);
+        let enabled = auto_select_candidates_at(&registry, now_ms);
         if enabled.is_empty() {
             return Err(TurnError::plain(no_enabled_account_err()));
         }
@@ -5787,5 +5836,125 @@ mod tests {
             assert_eq!(ans_pin.account.as_ref().unwrap().profile_id, "Profile A", "{conv_key}");
             assert_eq!(ans_pin.thread, ThreadKind::Continued, "{conv_key}");
         }
+    }
+
+    #[tokio::test]
+    async fn auto_select_recovers_deprioritized_account_when_observed_resets_have_passed() {
+        use super::super::usage::{DisabledModeInfo, UsagePct, UsageWindow};
+
+        let now = crate::config::now_ms();
+        let past = now - 60_000;
+        let future = now + 3_600_000;
+
+        // 1) Past `quota_limited_until_ms` -> #1 recovers automatically for both ask and list_models.
+        let dir = tempfile::tempdir().unwrap();
+        let reg_path = seed_multi_registry(dir.path());
+        let mut reg = AccountsRegistry::read(&reg_path).unwrap().unwrap();
+        reg.accounts[0].status = AccountHealth::RateLimited;
+        reg.accounts[0].status_reason = "한도 도달".to_string();
+        reg.accounts[0].usage = Some(AccountUsage {
+            quota_limited_until_ms: Some(past),
+            ..AccountUsage::default()
+        });
+        AccountsRegistry::write(&reg_path, &reg).unwrap();
+
+        let fake_q = Fake::new("multiOk");
+        let web_q = GeminiWeb::with_transport(fake_q.transport.clone())
+            .with_accounts_path(reg_path.clone());
+        let ans_q = within("past quota_limited_until_ms recovers #1", web_q.ask(None, "복귀", Effort::Auto))
+            .await
+            .unwrap();
+        assert_eq!(
+            ans_q.account.as_ref().unwrap().profile_id,
+            "Profile A",
+            "RateLimited #1 with past quota_limited_until_ms must recover to priority #1"
+        );
+        let models_q = within("list_models recovers #1", web_q.list_models_for(None))
+            .await
+            .unwrap();
+        assert_eq!(models_q.account.as_ref().unwrap().profile_id, "Profile A");
+
+        // 2) Past `disabled_modes[].refill_at_ms` -> #1 recovers automatically.
+        let mut reg_dm = AccountsRegistry::read(&reg_path).unwrap().unwrap();
+        reg_dm.accounts[0].status = AccountHealth::RateLimited;
+        reg_dm.accounts[0].usage = Some(AccountUsage {
+            disabled_modes: vec![DisabledModeInfo {
+                mode_category: "MODE_CATEGORY_AUTO".to_string(),
+                disabled_thinking_levels: Vec::new(),
+                hosts: vec!["agent".to_string()],
+                refill_at_ms: Some(past),
+            }],
+            ..AccountUsage::default()
+        });
+        AccountsRegistry::write(&reg_path, &reg_dm).unwrap();
+
+        let fake_dm = Fake::new("multiOk");
+        let web_dm = GeminiWeb::with_transport(fake_dm.transport.clone())
+            .with_accounts_path(reg_path.clone());
+        let ans_dm = within("past disabled_mode refill recovers #1", web_dm.ask(None, "복귀2", Effort::Auto))
+            .await
+            .unwrap();
+        assert_eq!(ans_dm.account.as_ref().unwrap().profile_id, "Profile A");
+
+        // 3) Past exhausted window `reset_at_ms` (with `daily_remaining == Some(0)`) -> #1 recovers.
+        let mut reg_win = AccountsRegistry::read(&reg_path).unwrap().unwrap();
+        reg_win.accounts[0].status = AccountHealth::Ready;
+        reg_win.accounts[0].usage = Some(AccountUsage {
+            daily_remaining: Some(0),
+            five_hour: Some(UsageWindow {
+                percent_used: UsagePct::FULL,
+                remaining_credits: Some(0),
+                reset_at_ms: Some(past),
+            }),
+            ..AccountUsage::default()
+        });
+        AccountsRegistry::write(&reg_path, &reg_win).unwrap();
+
+        let fake_win = Fake::new("multiOk");
+        let web_win = GeminiWeb::with_transport(fake_win.transport.clone())
+            .with_accounts_path(reg_path.clone());
+        let ans_win = within("past exhausted window reset recovers #1", web_win.ask(None, "복귀3", Effort::Auto))
+            .await
+            .unwrap();
+        assert_eq!(ans_win.account.as_ref().unwrap().profile_id, "Profile A");
+
+        // 4) Mixed past + future resets (5h past, weekly still future) -> stays deprioritized.
+        let mut reg_mix = AccountsRegistry::read(&reg_path).unwrap().unwrap();
+        reg_mix.accounts[0].status = AccountHealth::RateLimited;
+        reg_mix.accounts[0].usage = Some(AccountUsage {
+            five_hour: Some(UsageWindow {
+                percent_used: UsagePct::FULL,
+                remaining_credits: Some(0),
+                reset_at_ms: Some(past),
+            }),
+            weekly: Some(UsageWindow {
+                percent_used: UsagePct::FULL,
+                remaining_credits: Some(0),
+                reset_at_ms: Some(future),
+            }),
+            ..AccountUsage::default()
+        });
+        AccountsRegistry::write(&reg_path, &reg_mix).unwrap();
+        let ordered_mix = auto_select_candidates_at(&reg_mix, now);
+        assert_eq!(ordered_mix[0].profile_id, "Profile B");
+        assert_eq!(ordered_mix.last().unwrap().profile_id, "Profile A");
+
+        // 5) Future `refill_at_ms` -> stays deprioritized; unmeasured (`None`) -> stays deprioritized.
+        let mut reg_fut = AccountsRegistry::read(&reg_path).unwrap().unwrap();
+        reg_fut.accounts[0].status = AccountHealth::RateLimited;
+        reg_fut.accounts[0].usage = Some(AccountUsage {
+            refill_at_ms: Some(future),
+            ..AccountUsage::default()
+        });
+        let ordered_fut = auto_select_candidates_at(&reg_fut, now);
+        assert_eq!(ordered_fut[0].profile_id, "Profile B");
+        assert_eq!(ordered_fut.last().unwrap().profile_id, "Profile A");
+
+        let mut reg_none = AccountsRegistry::read(&reg_path).unwrap().unwrap();
+        reg_none.accounts[0].status = AccountHealth::RateLimited;
+        reg_none.accounts[0].usage = None;
+        let ordered_none = auto_select_candidates_at(&reg_none, now);
+        assert_eq!(ordered_none[0].profile_id, "Profile B");
+        assert_eq!(ordered_none.last().unwrap().profile_id, "Profile A");
     }
 }
