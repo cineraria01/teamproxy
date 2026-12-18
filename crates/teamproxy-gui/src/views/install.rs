@@ -246,6 +246,13 @@ fn status_refresh(mode: AppThemeMode, loading: bool, retry: bool) -> Element<'st
         .into()
 }
 
+fn update_ready_banner_subtitle(current_version: &str) -> String {
+    format!(
+        "현재 v{} · GUI만 재시작하며, 실행 중인 풀 서버는 유휴 시 스스로 새 버전으로 전환됩니다",
+        plain_version(current_version)
+    )
+}
+
 /// Top-pinned "새 버전이 준비되었습니다" banner (`None` unless an update is ready and not deferred).
 pub fn update_banner(state: &AppState) -> Option<Element<'_, Message>> {
     update_banner_with_renderer(state)
@@ -285,10 +292,7 @@ where
                 text(format!("새 버전 v{}가 준비되었습니다", plain_version(version)))
                     .size(14)
                     .color(p.text),
-                text(format!(
-                    "현재 v{} · 재시작하면 새 버전이 적용됩니다 (진행 중인 요청이 있는 풀 서버는 유지됩니다)",
-                    plain_version(APP_VERSION)
-                ))
+                text(update_ready_banner_subtitle(APP_VERSION))
                 .size(11)
                 .color(p.text_muted),
             ]
@@ -836,5 +840,18 @@ pub(crate) mod tests {
         let el = view(&st);
         // Update status + scan button + scan line; the busy_action strip is the root's job.
         assert_eq!(spinner_count(&el), 3);
+    }
+
+    #[test]
+    fn update_ready_banner_subtitle_explains_gui_only_restart_and_idle_server_handover() {
+        let subtitle = update_ready_banner_subtitle("2.0.40");
+        assert!(
+            !subtitle.contains("진행 중인 요청이 있는 풀 서버는 유지됩니다"),
+            "stale bulk-restart wording must be removed: {subtitle}"
+        );
+        assert!(
+            subtitle.contains("GUI만 재시작") && subtitle.contains("유휴 시"),
+            "subtitle must accurately describe GUI-only restart and idle pool handover: {subtitle}"
+        );
     }
 }
