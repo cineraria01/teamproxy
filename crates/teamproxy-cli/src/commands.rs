@@ -199,10 +199,12 @@ pub fn has_flag_before_double_dash(args: &[String], flag: &str) -> bool {
     before_double_dash(args).iter().any(|a| a == flag)
 }
 
-fn flag_value(args: &[String], flag: &str) -> Option<String> {
-    for (i, a) in args.iter().enumerate() {
+/// Value of `--flag <val>` or `--flag=<val>` before any `--` separator.
+pub(crate) fn flag_value_before_sep(args: &[String], flag: &str) -> Option<String> {
+    let head = before_double_dash(args);
+    for (i, a) in head.iter().enumerate() {
         if a == flag {
-            return args.get(i + 1).cloned();
+            return head.get(i + 1).cloned();
         }
         if let Some(val) = a.strip_prefix(&format!("{flag}=")) {
             return Some(val.to_string());
@@ -285,10 +287,6 @@ fn emit_json_err(code: &str, message: &str) -> i32 {
 /// A human-readable error on stderr, redacted like the JSON one.
 fn eprint_redacted(message: &str) {
     eprintln!("{}", redact_log_line(message));
-}
-
-pub(crate) fn flag_value_before_sep(args: &[String], flag: &str) -> Option<String> {
-    flag_value(before_double_dash(args), flag)
 }
 
 /// The subcommand and its arguments: no argument runs the pool CLI through an alias and the
@@ -2010,7 +2008,7 @@ async fn pool_cli_command(
 
 async fn cmd_login(pool: PoolKind, config_path: &Path, args: &[String]) -> Result<i32> {
     let as_json = has_flag_before_double_dash(args, "--json");
-    let preferred_name = flag_value(args, "--name");
+    let preferred_name = flag_value_before_sep(args, "--name");
     let device_auth = has_flag_before_double_dash(args, "--device-auth");
     let cfg = load_or_create_config(config_path, pool)?;
 
@@ -2463,8 +2461,8 @@ async fn save_oauth_account(
 
 async fn cmd_import(pool: PoolKind, config_path: &Path, args: &[String]) -> Result<i32> {
     let as_json = has_flag_before_double_dash(args, "--json");
-    let file = flag_value(args, "--file");
-    let preferred_name = flag_value(args, "--name");
+    let file = flag_value_before_sep(args, "--file");
+    let preferred_name = flag_value_before_sep(args, "--name");
     let cfg = load_or_create_config(config_path, pool)?;
 
     let mut grok_client_id: Option<String> = None;
@@ -2592,15 +2590,15 @@ async fn cmd_add_gateway(pool: PoolKind, config_path: &Path, args: &[String]) ->
         ));
     }
     let as_json = has_flag_before_double_dash(args, "--json");
-    let preset_raw = flag_value(args, "--preset").unwrap_or_else(|| "openrouter".to_string());
+    let preset_raw = flag_value_before_sep(args, "--preset").unwrap_or_else(|| "openrouter".to_string());
     let preset = GatewayPreset::from_str_loose(&preset_raw).ok_or_else(|| {
         anyhow!("지원하지 않는 프리셋입니다({preset_raw}). openrouter | opengateway | custom 중 하나를 선택하세요.")
     })?;
-    let api_key = flag_value(args, "--api-key")
+    let api_key = flag_value_before_sep(args, "--api-key")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow!("--api-key <키> 옵션이 필요합니다."))?;
-    let raw_url = flag_value(args, "--url")
+    let raw_url = flag_value_before_sep(args, "--url")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     if preset == GatewayPreset::Custom && raw_url.is_none() {
@@ -2614,17 +2612,17 @@ async fn cmd_add_gateway(pool: PoolKind, config_path: &Path, args: &[String]) ->
     // Validate URL syntax eagerly.
     teamproxy_core::providers::gateway::join_gateway_upstream_url(&resolved_url, "/v1/models")?;
 
-    let default_model = flag_value(args, "--model")
+    let default_model = flag_value_before_sep(args, "--model")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let http_referer = flag_value(args, "--referer")
+    let http_referer = flag_value_before_sep(args, "--referer")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let x_title = flag_value(args, "--title")
+    let x_title = flag_value_before_sep(args, "--title")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let mut saved_name = flag_value(args, "--name")
+    let mut saved_name = flag_value_before_sep(args, "--name")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_default();
@@ -2793,7 +2791,7 @@ async fn cmd_api(pool: PoolKind, config_path: &Path, args: &[String]) -> Result<
     for (k, v) in &headers {
         req = req.header(k.as_str(), v.as_str());
     }
-    if let Some(data) = flag_value(args, "--data") {
+    if let Some(data) = flag_value_before_sep(args, "--data") {
         if !has_content_type {
             req = req.header("content-type", "application/json");
         }
@@ -3654,7 +3652,7 @@ async fn cmd_subscription(pool: PoolKind, config_path: &Path, args: &[String]) -
     }
     let selector = &pos[0];
     let action = pos[1].as_str();
-    let ends_on = flag_value(args, "--ends-on");
+    let ends_on = flag_value_before_sep(args, "--ends-on");
 
     let mut matched_name = String::new();
     let updated = atomic_config_update(config_path, pool, |c| {
@@ -3791,8 +3789,8 @@ fn strip_sensitive_byok_fields(val: &mut Value) {
 }
 
 fn read_byok_auth_credentials(args: &[String]) -> Result<(String, String)> {
-    let user = flag_value(args, "--user")
-        .or_else(|| flag_value(args, "--username"))
+    let user = flag_value_before_sep(args, "--user")
+        .or_else(|| flag_value_before_sep(args, "--username"))
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow!("--user <아이디>를 지정해야 합니다."))?;
@@ -3805,7 +3803,7 @@ fn read_byok_auth_credentials(args: &[String]) -> Result<(String, String)> {
         let mut buf = String::new();
         std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)?;
         buf.trim_end_matches(['\r', '\n']).to_string()
-    } else if let Some(p) = flag_value(args, "--password") {
+    } else if let Some(p) = flag_value_before_sep(args, "--password") {
         p
     } else {
         return Err(anyhow!(
@@ -4151,7 +4149,7 @@ async fn cmd_byok(pool: PoolKind, config_path: &Path, args: &[String]) -> Result
                         .get_or_insert_with(Default::default)
                         .allow_local_without_key = Some(true);
                 }
-                if let Some(pfx) = flag_value(args, "--prefix") {
+                if let Some(pfx) = flag_value_before_sep(args, "--prefix") {
                     cfg.byok.get_or_insert_with(Default::default).prefix = Some(pfx);
                 }
                 enable_res = Some(enable_byok(cfg));
@@ -4555,7 +4553,7 @@ async fn cmd_remote(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
 
     match sub {
         "on" => {
-            let port_override = match flag_value(args, "--port") {
+            let port_override = match flag_value_before_sep(args, "--port") {
                 Some(raw) => Some(
                     raw.parse::<u16>()
                         .map_err(|_| anyhow!("--port 값이 올바르지 않습니다: {raw}"))?,
@@ -4717,7 +4715,7 @@ async fn cmd_remote(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
                 .get(1)
                 .ok_or_else(|| anyhow!("사용법: {} remote use <URL> [--token-file <경로>]", pool.cli_name()))?;
             let origin = normalize_client_url(raw_url, pool)?;
-            let token = if let Some(tf) = flag_value(args, "--token-file") {
+            let token = if let Some(tf) = flag_value_before_sep(args, "--token-file") {
                 std::fs::read_to_string(teamproxy_platform::expand_tilde(&tf))?
                     .trim()
                     .to_string()
@@ -4799,17 +4797,22 @@ async fn cmd_remote(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
 
 // ── Statusline & Codex MCP server ────────────────────────────────────────
 
-async fn cmd_statusline(default_pool: PoolKind, args: &[String]) -> i32 {
-    let pool = flag_value(args, "--pool")
+fn parse_statusline_options(default_pool: PoolKind, args: &[String]) -> (PoolKind, PathBuf, usize) {
+    let pool = flag_value_before_sep(args, "--pool")
         .and_then(|s| PoolKind::from_str_loose(&s))
         .unwrap_or(default_pool);
-    let config_path = flag_value(args, "--config")
+    let config_path = flag_value_before_sep(args, "--config")
         .map(|p| teamproxy_platform::expand_tilde(&p))
         .unwrap_or_else(|| get_config_path(Some(pool)));
-    let width = flag_value(args, "--width")
+    let width = flag_value_before_sep(args, "--width")
         .and_then(|s| s.parse::<usize>().ok())
         .filter(|&w| w > 0)
         .unwrap_or(100);
+    (pool, config_path, width)
+}
+
+async fn cmd_statusline(default_pool: PoolKind, args: &[String]) -> i32 {
+    let (pool, config_path, width) = parse_statusline_options(default_pool, args);
 
     // The Codex MCP server is a JSON-RPC peer, not a printed status line: the HUD guards below
     // (which only stop a nested terminal status line from printing twice) must never make it
@@ -4895,6 +4898,13 @@ pub fn config_dir_arg(args: &[String]) -> PathBuf {
     flag_value_before_sep(args, "--config-dir")
         .map(|p| teamproxy_platform::expand_tilde(&p))
         .unwrap_or_else(default_config_dir)
+}
+
+/// `--bin-dir <dir>` (before `--`), else the default bin directory.
+fn bin_dir_arg(args: &[String]) -> PathBuf {
+    flag_value_before_sep(args, "--bin-dir")
+        .map(|p| teamproxy_platform::expand_tilde(&p))
+        .unwrap_or_else(default_bin_dir)
 }
 
 /// Create the `teamproxy` link per the platform [`plan_self_link`] rule (shared with the GUI
@@ -4999,9 +5009,7 @@ async fn cmd_install(args: &[String]) -> i32 {
         Err(e) => return usage_failure(as_json, "usage", &e.to_string()),
     };
     let register_service = has_flag_before_double_dash(args, "--service");
-    let bin_dir = flag_value(args, "--bin-dir")
-        .map(|p| teamproxy_platform::expand_tilde(&p))
-        .unwrap_or_else(default_bin_dir);
+    let bin_dir = bin_dir_arg(args);
     let cfg_dir = config_dir_arg(args);
 
     let exe = match canonical_current_exe() {
@@ -5279,9 +5287,7 @@ fn cmd_uninstall(args: &[String]) -> i32 {
         Ok(p) => p,
         Err(e) => return usage_failure(as_json, "usage", &e.to_string()),
     };
-    let bin_dir = flag_value(args, "--bin-dir")
-        .map(|p| teamproxy_platform::expand_tilde(&p))
-        .unwrap_or_else(default_bin_dir);
+    let bin_dir = bin_dir_arg(args);
     let cfg_dir = config_dir_arg(args);
 
     let mut removed = Vec::new();
@@ -6150,7 +6156,7 @@ pub fn self_update_auto_lines(v: &Value, mode: &str) -> Vec<String> {
 /// `teamproxy self-update --auto on|off|status [--json]`.
 fn cmd_self_update_auto(own: &[String], as_json: bool) -> i32 {
     const USAGE: &str = "사용법: teamproxy self-update --auto on|off|status [--json]";
-    let mode = flag_value(own, "--auto").unwrap_or_default();
+    let mode = flag_value_before_sep(own, "--auto").unwrap_or_default();
     let mode_ok = matches!(mode.as_str(), "on" | "off" | "status");
     let stray = own.iter().enumerate().find(|(i, a)| {
         let is_auto_value = *i > 0 && own[i - 1] == "--auto";
@@ -7801,5 +7807,141 @@ mod tests {
         assert!(!old_win.exists(), "old .old-* leftover must be cleaned up by self_update_apply");
         assert!(keep_file.exists(), "unrelated files must never be removed");
         assert!(bin_path.exists(), "installed binary must stay intact");
+    }
+
+    #[tokio::test]
+    async fn subcommands_ignore_flags_after_double_dash() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. read_byok_auth_credentials: flags after `--` must not supply --user/--password.
+        let cred_err = read_byok_auth_credentials(&s(&[
+            "--", "--user", "alice", "--password", "secretpw",
+        ]));
+        assert!(
+            cred_err.is_err(),
+            "read_byok_auth_credentials must ignore --user/--password after `--`"
+        );
+
+        // 2. cmd_add_gateway: `--api-key` after `--` must be ignored.
+        let gw_cfg = dir.path().join("teamgateway.json");
+        let gw_err = cmd_add_gateway(
+            PoolKind::Gateway,
+            &gw_cfg,
+            &s(&["--json", "--", "--api-key", "sk-after-sep", "--name", "evil"]),
+        )
+        .await;
+        assert!(
+            gw_err.is_err(),
+            "cmd_add_gateway must ignore --api-key after `--`: {gw_err:?}"
+        );
+
+        // 3. cmd_byok on: `--prefix` after `--` must be ignored.
+        let byok_cfg = dir.path().join("teamclaude.json");
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+        cfg.proxy.port = teamproxy_testkit::closed_port();
+        teamproxy_core::config::save_config_atomic(&byok_cfg, &cfg).unwrap();
+        let rc = cmd_byok(
+            PoolKind::Anthropic,
+            &byok_cfg,
+            &s(&["on", "--json", "--", "--prefix", "/after-sep"]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rc, 0);
+        let saved = load_config(&byok_cfg).unwrap().unwrap();
+        assert_ne!(
+            saved.byok.as_ref().and_then(|b| b.prefix.as_deref()),
+            Some("/after-sep"),
+            "cmd_byok must ignore --prefix after `--`"
+        );
+
+        // 4. cmd_subscription cancel: `--ends-on` after `--` must be ignored (so an invalid date
+        //    after `--` is never parsed as `--ends-on`).
+        let codex_cfg = dir.path().join("teamcodex.json");
+        let mut c_cfg = TeamProxyConfig::create_default(PoolKind::Codex);
+        c_cfg.proxy.port = teamproxy_testkit::closed_port();
+        c_cfg.accounts.push(AccountConfig {
+            name: "acct1".to_string(),
+            ..Default::default()
+        });
+        teamproxy_core::config::save_config_atomic(&codex_cfg, &c_cfg).unwrap();
+        let sub_rc = cmd_subscription(
+            PoolKind::Codex,
+            &codex_cfg,
+            &s(&["acct1", "cancel", "--json", "--", "--ends-on", "not-a-date"]),
+        )
+        .await;
+        assert!(
+            sub_rc.is_ok(),
+            "cmd_subscription must ignore --ends-on after `--`: {sub_rc:?}"
+        );
+
+        // 5. cmd_api: `--data` after `--` must not be sent as request body.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (body_tx, body_rx) = tokio::sync::oneshot::channel::<String>();
+        let server_task = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut body_tx = Some(body_tx);
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.starts_with("POST /echo ") {
+                    let body = req
+                        .split_once("\r\n\r\n")
+                        .map(|(_, b)| b.to_string())
+                        .unwrap_or_default();
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                        .await;
+                    if let Some(tx) = body_tx.take() {
+                        let _ = tx.send(body);
+                    }
+                    break;
+                }
+                let _ = sock
+                    .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+        let api_cfg = dir.path().join("api.json");
+        let mut a_cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+        a_cfg.proxy.port = port;
+        teamproxy_core::config::save_config_atomic(&api_cfg, &a_cfg).unwrap();
+        let api_rc = cmd_api(
+            PoolKind::Anthropic,
+            &api_cfg,
+            &s(&["POST", "/echo", "--", "--data", r#"{"leaked":true}"#]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(api_rc, 0);
+        let received_body = teamproxy_testkit::within("api server receives request", body_rx)
+            .await
+            .unwrap();
+        let _ = server_task.await;
+        assert!(
+            received_body.is_empty(),
+            "cmd_api must ignore --data after `--`, got body: {received_body:?}"
+        );
+
+        // 6. statusline options and install/uninstall --bin-dir ignore flags after `--`.
+        let (sl_pool, sl_cfg, sl_width) = parse_statusline_options(
+            PoolKind::Anthropic,
+            &s(&["--", "--pool", "codex", "--config", "/tmp/after-sep.json", "--width", "42"]),
+        );
+        assert_eq!(sl_pool, PoolKind::Anthropic);
+        assert_ne!(sl_cfg, PathBuf::from("/tmp/after-sep.json"));
+        assert_eq!(sl_width, 100);
+        assert_ne!(
+            bin_dir_arg(&s(&["--", "--bin-dir", "/tmp/after-sep-bin"])),
+            PathBuf::from("/tmp/after-sep-bin")
+        );
+        assert_eq!(
+            bin_dir_arg(&s(&["--bin-dir", "/tmp/before-sep-bin", "--", "--bin-dir", "/tmp/after"])),
+            PathBuf::from("/tmp/before-sep-bin")
+        );
     }
 }
