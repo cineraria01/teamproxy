@@ -350,9 +350,28 @@ pub fn active_env_override(spec: &ExternalCliSpec) -> Option<&'static str> {
 /// 3. the bare canonical name (`binary_names[0]`).
 fn locate_external_cli(spec: &ExternalCliSpec, ctx: &DetectContext) -> LocatedCli {
     if let Some((_, value)) = env_override_in(spec, ctx) {
-        let path = PathBuf::from(value);
-        let exists = path.is_file();
-        return LocatedCli { path, source: CliDetectSource::EnvOverride, exists };
+        let path = PathBuf::from(&value);
+        if path.is_file() {
+            return LocatedCli { path, source: CliDetectSource::EnvOverride, exists: true };
+        }
+        // A bare-name override (e.g. `TEAMCLAUDE_CLAUDE_BIN=claude`) is launched via `PATH` by
+        // `Command::new`, so look it up on `PATH` instead of only checking `./<name>` in CWD.
+        let is_bare_name = !path.is_absolute()
+            && !value.to_string_lossy().contains(['/', '\\'])
+            && matches!(path.components().next(), Some(std::path::Component::Normal(_)))
+            && path.components().count() == 1;
+        if is_bare_name {
+            if let Some(name) = value.to_str() {
+                let found = match &ctx.path_var {
+                    Some(path_var) => teamproxy_platform::resolve_binary_in_path_var(name, path_var),
+                    None => teamproxy_platform::resolve_binary_in_path(name),
+                };
+                if let Some(resolved) = found {
+                    return LocatedCli { path: resolved, source: CliDetectSource::EnvOverride, exists: true };
+                }
+            }
+        }
+        return LocatedCli { path, source: CliDetectSource::EnvOverride, exists: false };
     }
     let defaults;
     let candidates: &[PathBuf] = match &ctx.candidates {
@@ -457,7 +476,7 @@ pub fn detect_all_external_clis(probe_version: bool) -> Vec<ExternalCliStatus> {
 /// `installed = false`, `source = EnvOverride`, `bin_path = Some(<that path>)` (so the broken
 /// override is visible instead of silently falling through to another copy the launch would not
 /// use). `bin_path` is `None` only for [`CliDetectSource::NotFound`]. A bare-name override
-/// (`TEAMCLAUDE_CLAUDE_BIN=claude`) is checked as a relative file, not searched on `PATH`.
+/// (`TEAMCLAUDE_CLAUDE_BIN=claude`) is resolved on `PATH` when not a file in the current dir.
 pub fn detect_external_cli_in(spec: &ExternalCliSpec, ctx: &DetectContext, probe_version: bool) -> ExternalCliStatus {
     let located = locate_external_cli(spec, ctx);
     let installed = located.exists;
@@ -947,6 +966,19 @@ pub async fn install_external_cli_with(
                 Some(code) => format!("설치 스크립트가 종료 코드 {code}로 실패했습니다 — {manual}"),
                 None => format!("설치 스크립트가 비정상 종료되었습니다 — {manual}"),
             }
+        } else if status.source == CliDetectSource::EnvOverride {
+            let var_name = env_override_in(spec, &opts.detect)
+                .map(|(name, _)| name)
+                .unwrap_or(spec.env_override);
+            let target_path = status
+                .bin_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            format!(
+                "설치 스크립트는 끝났지만 환경변수 {var_name}({target_path})가 존재하지 않는 경로를 가리켜 설치된 {} 실행 파일을 가렸습니다 — {var_name} 설정을 확인하거나 해제한 뒤 다시 확인해 주세요",
+                spec.display_name
+            )
         } else {
             format!("설치 스크립트는 끝났지만 {} 실행 파일을 찾지 못했습니다 — {manual}", spec.display_name)
         };
@@ -1482,6 +1514,37 @@ mod tests {
     }
 
     #[test]
+    fn bare_name_env_override_resolves_on_path() {
+        if !posix() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path_dir = dir.path().join("bin");
+        let custom = path_dir.join("custom-claude");
+        write_exec(&custom, "#!/bin/sh\necho 'custom-claude 3.0.0'\n");
+        let s = spec(PoolKind::Anthropic);
+
+        // Bare name on PATH resolves as EnvOverride + installed = true.
+        let c = ctx(&[("TEAMCLAUDE_CLAUDE_BIN", Path::new("custom-claude"))], vec![], Some(&path_dir));
+        let st = detect_external_cli_in(s, &c, true);
+        assert!(st.installed, "bare-name override on PATH must be detected as installed");
+        assert_eq!(st.source, CliDetectSource::EnvOverride);
+        assert_eq!(st.bin_path.as_deref(), Some(custom.as_path()));
+        assert_eq!(st.version.as_deref(), Some("custom-claude 3.0.0"));
+        assert!(st.path_in_env);
+        assert_eq!(locate_external_cli(s, &c).path, custom);
+
+        // Bare name missing from PATH stays EnvOverride + installed = false (no fallback to defaults).
+        let cand = dir.path().join("default").join("claude");
+        touch(&cand);
+        let c_missing = ctx(&[("TEAMCLAUDE_CLAUDE_BIN", Path::new("nonexistent-claude"))], vec![cand], Some(&path_dir));
+        let st_missing = detect_external_cli_in(s, &c_missing, false);
+        assert!(!st_missing.installed);
+        assert_eq!(st_missing.source, CliDetectSource::EnvOverride);
+        assert_eq!(st_missing.bin_path, Some(PathBuf::from("nonexistent-claude")));
+    }
+
+    #[test]
     fn cursor_honours_the_legacy_env_and_both_binary_names() {
         let dir = tempfile::tempdir().unwrap();
         let s = spec(PoolKind::Cursor);
@@ -1785,6 +1848,39 @@ exit 0
         assert!(!outcome.ok);
         assert_eq!(outcome.exit_code, Some(0));
         assert!(outcome.error.unwrap().contains("실행 파일을 찾지 못했습니다"));
+    }
+
+    #[tokio::test]
+    async fn e2e_missing_env_override_reports_masking_instead_of_install_failure() {
+        if !posix() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let server = mock_server(|_, _| http_ok(FAKE_CLAUDE_INSTALLER.as_bytes())).await;
+        let missing = tmp.path().join("missing-override").join("claude");
+        let mut opts = e2e_options(&server.url("/install.sh"), tmp.path());
+        opts.detect.env = Some(vec![(
+            "TEAMCLAUDE_CLAUDE_BIN".to_string(),
+            missing.as_os_str().to_os_string(),
+        )]);
+        let outcome = install_external_cli_with(
+            PoolKind::Anthropic,
+            opts,
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert!(!outcome.ok);
+        assert_eq!(outcome.exit_code, Some(0));
+        assert_eq!(outcome.status.source, CliDetectSource::EnvOverride);
+        let err = outcome.error.unwrap();
+        assert!(err.contains("TEAMCLAUDE_CLAUDE_BIN"), "error must name masking env var: {err}");
+        assert!(err.contains(&missing.display().to_string()), "error must show missing override path: {err}");
+        assert!(
+            !err.contains("실행 파일을 찾지 못했습니다"),
+            "must not blame installer when env override masks installed binary: {err}"
+        );
     }
 
     #[tokio::test]
