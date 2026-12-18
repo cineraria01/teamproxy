@@ -23,9 +23,9 @@ use teamproxy_core::byok::{
 };
 use teamproxy_core::config::{
     atomic_config_update, get_config_path, get_quota_cache_path, get_server_state_path,
-    load_config, load_or_create_config, now_ms, parse_json_text, plan_oauth_import,
-    pool_config_path, read_server_state, redact_log_line, AccountConfig, OAuthImportInput,
-    PoolKind, RemoteClientConfig, RemoteConfig, ServerStateFile, TeamProxyConfig,
+    load_config, load_or_create_config, now_ms, plan_oauth_import, pool_config_path,
+    read_server_state, redact_log_line, AccountConfig, OAuthImportInput, PoolKind,
+    RemoteClientConfig, RemoteConfig, TeamProxyConfig,
 };
 use teamproxy_core::gemini_mcp::accounts::{
     self as gemini_accounts, AccountPublicView, AccountsRegistry,
@@ -70,7 +70,7 @@ use teamproxy_server::auto_update_task::effective_target_installed_version;
 use teamproxy_server::lifecycle::{
     local_server_port, notify_running_server_sync as notify_server_sync,
     probe_local_server, restart_local_server_opt, server_log_path, stop_local_server,
-    verified_local_server, RestartReport, StopReport,
+    RestartReport, StopReport,
 };
 use teamproxy_server::remote::{
     new_remote_token, normalize_client_url, remote_call, valid_remote_token,
@@ -1105,10 +1105,13 @@ fn shared_remote_client() -> Option<&'static reqwest::Client> {
         .as_ref()
 }
 
-fn is_remote_client_cfg(cfg: &TeamProxyConfig) -> bool {
-    cfg.client
-        .as_ref()
-        .is_some_and(|c| !c.url.trim().trim_end_matches('/').is_empty())
+fn pool_effective_port(config_path: &Path, cfg: &TeamProxyConfig) -> u16 {
+    if let Some(st) = read_server_state(config_path) {
+        if st.pid > 0 && is_process_alive(st.pid) && st.port > 0 {
+            return st.port;
+        }
+    }
+    cfg.effective_port()
 }
 
 #[derive(Debug, Clone)]
@@ -1118,168 +1121,13 @@ struct PoolControlEndpoint {
     is_remote: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct VerifiedServerCacheKey {
-    raw: String,
-    modified: Option<std::time::SystemTime>,
-    pid: u32,
-    port: u16,
-    start_token: Option<String>,
+fn resolve_pool_endpoint(config_path: &Path, cfg: &TeamProxyConfig) -> PoolControlEndpoint {
+    pool_endpoint_for_port(cfg, pool_effective_port(config_path, cfg))
 }
 
-#[derive(Debug, Clone)]
-struct VerifiedServerCacheEntry {
-    key: VerifiedServerCacheKey,
-    state: ServerStateFile,
-}
-
-type VerifiedServerCache = Mutex<HashMap<PathBuf, VerifiedServerCacheEntry>>;
-
-static VERIFIED_SERVER_CACHE: OnceLock<VerifiedServerCache> = OnceLock::new();
-
-fn shared_verified_server_cache() -> &'static VerifiedServerCache {
-    VERIFIED_SERVER_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn read_verified_server_cache_key(state_path: &Path) -> Option<VerifiedServerCacheKey> {
-    use std::io::Read;
-    let mut file = std::fs::File::open(state_path).ok()?;
-    let modified = file.metadata().ok().and_then(|m| m.modified().ok());
-    let mut raw = String::new();
-    file.read_to_string(&mut raw).ok()?;
-    let parsed: ServerStateFile = parse_json_text(&raw).ok()?;
-    Some(VerifiedServerCacheKey {
-        raw,
-        modified,
-        pid: parsed.pid,
-        port: parsed.port,
-        start_token: parsed.start_token,
-    })
-}
-
-async fn verified_local_server_cached_with<FVerify, FutVerify, FAlive, FutAlive>(
-    cache: &VerifiedServerCache,
-    config_path: &Path,
-    verify: FVerify,
-    alive: FAlive,
-) -> Option<ServerStateFile>
-where
-    FVerify: FnOnce(&Path) -> FutVerify,
-    FutVerify: std::future::Future<Output = Option<ServerStateFile>>,
-    FAlive: FnOnce(u32) -> FutAlive,
-    FutAlive: std::future::Future<Output = bool>,
-{
-    let state_path = get_server_state_path(config_path);
-    let Some(key) = read_verified_server_cache_key(&state_path) else {
-        if let Ok(mut guard) = cache.lock() {
-            guard.remove(&state_path);
-        }
-        return None;
-    };
-
-    let cached_state = cache.lock().ok().and_then(|guard| {
-        guard
-            .get(&state_path)
-            .filter(|e| e.key == key)
-            .map(|e| e.state.clone())
-    });
-
-    if let Some(state) = cached_state {
-        if alive(state.pid).await {
-            return Some(state);
-        }
-        if let Ok(mut guard) = cache.lock() {
-            if guard.get(&state_path).is_some_and(|e| e.key == key) {
-                guard.remove(&state_path);
-            }
-        }
-        return None;
-    }
-
-    let verified = verify(config_path).await;
-    match verified {
-        Some(state) => {
-            if state.pid == key.pid
-                && state.port == key.port
-                && state.start_token == key.start_token
-            {
-                if let Ok(mut guard) = cache.lock() {
-                    guard.insert(
-                        state_path,
-                        VerifiedServerCacheEntry {
-                            key,
-                            state: state.clone(),
-                        },
-                    );
-                }
-            }
-            Some(state)
-        }
-        None => {
-            if let Ok(mut guard) = cache.lock() {
-                guard.remove(&state_path);
-            }
-            None
-        }
-    }
-}
-
-async fn verified_local_server_cached(config_path: &Path) -> Option<ServerStateFile> {
-    verified_local_server_cached_with(
-        shared_verified_server_cache(),
-        config_path,
-        |path| {
-            let p = path.to_path_buf();
-            async move { verified_local_server(&p).await }
-        },
-        |pid| async move {
-            tokio::task::spawn_blocking(move || is_process_alive(pid))
-                .await
-                .unwrap_or(false)
-        },
-    )
-    .await
-}
-
-/// Resolve both the local server port (using `.server.json` identity verification via
-/// `teamproxy_server::lifecycle`) and the control endpoint.
-///
-/// The local proxy API key is attached ONLY when `.server.json` names a live process whose
-/// identity (start token + multicall command line) matches TeamProxy; any unverified port holder
-/// gets `api_key: None` so local secrets never leak to a foreign process.
-async fn resolve_port_and_endpoint(
-    config_path: &Path,
-    cfg: &TeamProxyConfig,
-) -> (u16, PoolControlEndpoint) {
-    let verified = verified_local_server_cached(config_path).await;
-    if is_remote_client_cfg(cfg) {
-        let port = match verified {
-            Some(st) if st.port > 0 => st.port,
-            _ => cfg.effective_port(),
-        };
-        return (port, pool_endpoint_for_port(cfg, port, false));
-    }
-    let (port, verified_local) = match verified {
-        Some(st) if st.port > 0 => (st.port, true),
-        _ => (cfg.effective_port(), false),
-    };
-    (port, pool_endpoint_for_port(cfg, port, verified_local))
-}
-
-async fn resolve_pool_endpoint(config_path: &Path, cfg: &TeamProxyConfig) -> PoolControlEndpoint {
-    if is_remote_client_cfg(cfg) {
-        return pool_endpoint_for_port(cfg, 0, false);
-    }
-    resolve_port_and_endpoint(config_path, cfg).await.1
-}
-
-/// Control endpoint for an already-resolved `port`; local `cfg.proxy.api_key` is only sent when
-/// `verified_local` is `true` (`.server.json` identity check passed).
-fn pool_endpoint_for_port(
-    cfg: &TeamProxyConfig,
-    port: u16,
-    verified_local: bool,
-) -> PoolControlEndpoint {
+/// Control endpoint for an already-resolved local `port` (callers that also need the port use
+/// this so `.server.json` is read and its PID probed only once).
+fn pool_endpoint_for_port(cfg: &TeamProxyConfig, port: u16) -> PoolControlEndpoint {
     if let Some(ref client) = cfg.client {
         let url = client.url.trim().trim_end_matches('/');
         if !url.is_empty() {
@@ -1290,22 +1138,9 @@ fn pool_endpoint_for_port(
             };
         }
     }
-    let api_key = verified_local
-        .then(|| cfg.proxy.api_key.as_deref().filter(|k| !k.is_empty()).map(str::to_string))
-        .flatten();
     PoolControlEndpoint {
         base_url: format!("http://127.0.0.1:{port}"),
-        api_key,
-        is_remote: false,
-    }
-}
-
-/// Unauthenticated loopback probe endpoint used when a local port is open without a verified
-/// `.server.json` identity.
-fn unverified_local_probe_endpoint(port: u16) -> PoolControlEndpoint {
-    PoolControlEndpoint {
-        base_url: format!("http://127.0.0.1:{port}"),
-        api_key: None,
+        api_key: cfg.proxy.api_key.clone(),
         is_remote: false,
     }
 }
@@ -1858,7 +1693,7 @@ fn live_usage_summary(tp_json: &Value, tc_json: Option<&Value>) -> PoolUsageSumm
 /// unreachable remote client pool reports nothing — not even an account count, since the local
 /// config's accounts are not the remote's.
 fn offline_usage_summary(cfg: &TeamProxyConfig, cards: &[AccountCardVm]) -> PoolUsageSummary {
-    if is_remote_client_cfg(cfg) {
+    if pool_endpoint_for_port(cfg, 0).is_remote {
         return PoolUsageSummary {
             source: UsageSource::RemoteOffline,
             ..Default::default()
@@ -2074,7 +1909,7 @@ fn build_accounts_from_offline_config(
         quota_raw.as_ref().map(parse_quota_cache_map).unwrap_or_default();
     // Saved usage is matched by stable id (the quota lookup above stays name-keyed). A remote
     // client pool's local snapshot is not the remote's usage, so it gets none.
-    let saved_usage_accounts: &[Value] = if is_remote_client_cfg(cfg) {
+    let saved_usage_accounts: &[Value] = if pool_endpoint_for_port(cfg, 0).is_remote {
         &[]
     } else {
         quota_raw
@@ -2657,7 +2492,8 @@ async fn probe_single_pool(
         .ok()
         .flatten()
         .unwrap_or_else(|| TeamProxyConfig::create_default(pool));
-    let (port, endpoint) = resolve_port_and_endpoint(&cfg_path, &cfg).await;
+    let port = pool_effective_port(&cfg_path, &cfg);
+    let endpoint = pool_endpoint_for_port(&cfg, port);
     let local_c = shared_local_client();
     let remote_c = shared_remote_client();
     let http = if endpoint.is_remote { remote_c } else { local_c };
@@ -3054,9 +2890,13 @@ pub async fn server_start(pool: PoolKind) -> Result<String, String> {
         return Ok(format!("{} 서버가 이미 포트 {port}에서 실행 중입니다.", pool_display_label(pool)));
     }
     if local.port_open {
-        // Port taken without a verified state file: probe without sending the local proxy key so
-        // a foreign process occupying the port never sees `cfg.proxy.api_key`.
-        let local_ep = unverified_local_probe_endpoint(port);
+        // Port taken without our state file: a pool server answers its status, anything else
+        // is a foreign process the new server could not bind next to.
+        let local_ep = PoolControlEndpoint {
+            base_url: format!("http://127.0.0.1:{port}"),
+            api_key: cfg.proxy.api_key.clone(),
+            is_remote: false,
+        };
         let answers = match local_http_client(600) {
             Some(client) => probe_pool_live(&client, &local_ep, false).await.is_some(),
             None => false,
@@ -3381,7 +3221,7 @@ pub async fn account_use(pool: PoolKind, n: usize, name: String) -> Result<Strin
     let cfg = load_config(&cfg_path)
         .map_err(|e| e.to_string())?
         .unwrap_or_else(|| TeamProxyConfig::create_default(pool));
-    let ep = resolve_pool_endpoint(&cfg_path, &cfg).await;
+    let ep = resolve_pool_endpoint(&cfg_path, &cfg);
     let timeout = if ep.is_remote { 5000 } else { 2000 };
     let client = local_http_client(timeout).ok_or_else(|| "HTTP 클라이언트 생성 실패".to_string())?;
     let resp = apply_control_auth(
@@ -3471,7 +3311,7 @@ pub async fn account_use_auto(pool: PoolKind) -> Result<String, String> {
     let cfg = load_config(&cfg_path)
         .map_err(|e| e.to_string())?
         .unwrap_or_else(|| TeamProxyConfig::create_default(pool));
-    let ep = resolve_pool_endpoint(&cfg_path, &cfg).await;
+    let ep = resolve_pool_endpoint(&cfg_path, &cfg);
     let timeout = if ep.is_remote { 5000 } else { 2000 };
     let client = local_http_client(timeout).ok_or_else(|| "HTTP 클라이언트 생성 실패".to_string())?;
     let resp = apply_control_auth(
@@ -3497,7 +3337,7 @@ pub async fn account_set_enabled(
     let cfg = load_config(&cfg_path)
         .map_err(|e| e.to_string())?
         .unwrap_or_else(|| TeamProxyConfig::create_default(pool));
-    let ep = resolve_pool_endpoint(&cfg_path, &cfg).await;
+    let ep = resolve_pool_endpoint(&cfg_path, &cfg);
     let action = if enable { "enable" } else { "disable" };
     let verb = if enable { "켰습니다" } else { "껐습니다" };
     if post_account_action(
@@ -3535,7 +3375,7 @@ pub async fn account_set_priority(
     let cfg = load_config(&cfg_path)
         .map_err(|e| e.to_string())?
         .unwrap_or_else(|| TeamProxyConfig::create_default(pool));
-    let ep = resolve_pool_endpoint(&cfg_path, &cfg).await;
+    let ep = resolve_pool_endpoint(&cfg_path, &cfg);
     let prio_val = match priority {
         Some(v) => json!(v),
         None => json!("auto"),
@@ -3623,7 +3463,7 @@ pub async fn account_remove(pool: PoolKind, n: usize, name: String) -> Result<St
     let cfg = load_config(&cfg_path)
         .map_err(|e| e.to_string())?
         .unwrap_or_else(|| TeamProxyConfig::create_default(pool));
-    let ep = resolve_pool_endpoint(&cfg_path, &cfg).await;
+    let ep = resolve_pool_endpoint(&cfg_path, &cfg);
     if post_account_action(
         &ep,
         &format!("/teamproxy/accounts/{n}/remove"),
@@ -3652,7 +3492,7 @@ pub async fn reload_pool(pool: PoolKind) -> Result<String, String> {
     let cfg = load_config(&cfg_path)
         .map_err(|e| e.to_string())?
         .unwrap_or_else(|| TeamProxyConfig::create_default(pool));
-    let ep = resolve_pool_endpoint(&cfg_path, &cfg).await;
+    let ep = resolve_pool_endpoint(&cfg_path, &cfg);
     let client = local_http_client(8000).ok_or_else(|| "HTTP 클라이언트 생성 실패".to_string())?;
     let resp = apply_control_auth(
         client.post(format!("{}/teamproxy/reload", ep.base_url)),
@@ -3746,7 +3586,8 @@ fn with_remote_byok_key_notice(msg: &str, is_remote: bool, data: &Value) -> Stri
 pub async fn byok_enable_auto(pool: PoolKind) -> Result<ByokActionOutcome, String> {
     let cfg_path = get_config_path(Some(pool));
     let cfg = load_or_create_config(&cfg_path, pool).map_err(|e| e.to_string())?;
-    let (port, endpoint) = resolve_port_and_endpoint(&cfg_path, &cfg).await;
+    let port = pool_effective_port(&cfg_path, &cfg);
+    let endpoint = pool_endpoint_for_port(&cfg, port);
 
     if let Some(client) = local_http_client(if endpoint.is_remote { 6000 } else { 2500 }) {
         if let Ok(resp) = apply_control_auth(
@@ -3827,7 +3668,7 @@ pub async fn byok_enable_auto(pool: PoolKind) -> Result<ByokActionOutcome, Strin
 pub async fn byok_disable_keep_key(pool: PoolKind) -> Result<String, String> {
     let cfg_path = get_config_path(Some(pool));
     let cfg = load_or_create_config(&cfg_path, pool).map_err(|e| e.to_string())?;
-    let endpoint = resolve_pool_endpoint(&cfg_path, &cfg).await;
+    let endpoint = resolve_pool_endpoint(&cfg_path, &cfg);
 
     if let Some(client) = local_http_client(if endpoint.is_remote { 6000 } else { 2500 }) {
         if let Ok(resp) = apply_control_auth(
@@ -3864,7 +3705,7 @@ pub async fn byok_disable_keep_key(pool: PoolKind) -> Result<String, String> {
 pub async fn byok_rotate(pool: PoolKind) -> Result<String, String> {
     let cfg_path = get_config_path(Some(pool));
     let cfg = load_or_create_config(&cfg_path, pool).map_err(|e| e.to_string())?;
-    let endpoint = resolve_pool_endpoint(&cfg_path, &cfg).await;
+    let endpoint = resolve_pool_endpoint(&cfg_path, &cfg);
 
     if let Some(client) = local_http_client(if endpoint.is_remote { 6000 } else { 2500 }) {
         if let Ok(resp) = apply_control_auth(
@@ -3918,7 +3759,7 @@ fn apply_byok_rotate(cfg: &mut TeamProxyConfig) -> String {
 pub async fn byok_set_allow_local(pool: PoolKind, allow: bool) -> Result<String, String> {
     let cfg_path = get_config_path(Some(pool));
     let existing_cfg = load_or_create_config(&cfg_path, pool).map_err(|e| e.to_string())?;
-    let endpoint = resolve_pool_endpoint(&cfg_path, &existing_cfg).await;
+    let endpoint = resolve_pool_endpoint(&cfg_path, &existing_cfg);
     if endpoint.is_remote {
         if let Some(client) = local_http_client(6000) {
             // The server only exposes this option through `/byok/enable`, which also switches
@@ -4267,10 +4108,10 @@ pub async fn remote_connect_client(
         ));
     }
     let cfg_path = get_config_path(Some(pool));
-    let local_port_before = match load_config(&cfg_path).ok().flatten() {
-        Some(c) => Some(local_server_port(&cfg_path, &c).await),
-        None => None,
-    };
+    let local_port_before = load_config(&cfg_path)
+        .ok()
+        .flatten()
+        .map(|c| pool_effective_port(&cfg_path, &c));
     atomic_config_update(&cfg_path, pool, |cfg| {
         if !cfg.accounts.is_empty() {
             return Err(anyhow!(
@@ -4288,10 +4129,10 @@ pub async fn remote_connect_client(
 
 pub async fn remote_disconnect_client(pool: PoolKind) -> Result<String, String> {
     let cfg_path = get_config_path(Some(pool));
-    let local_port_before = match load_config(&cfg_path).ok().flatten() {
-        Some(c) => Some(local_server_port(&cfg_path, &c).await),
-        None => None,
-    };
+    let local_port_before = load_config(&cfg_path)
+        .ok()
+        .flatten()
+        .map(|c| pool_effective_port(&cfg_path, &c));
     atomic_config_update(&cfg_path, pool, |cfg| {
         cfg.client = None;
         Ok(())
@@ -6416,7 +6257,7 @@ mod tests {
             token: "remote-tok-999".to_string(),
             extra: Default::default(),
         });
-        let ep = resolve_pool_endpoint(Path::new("/tmp/nonexistent-tp.json"), &cfg).await;
+        let ep = resolve_pool_endpoint(Path::new("/tmp/nonexistent-tp.json"), &cfg);
         assert!(ep.is_remote);
         assert_eq!(ep.base_url, format!("http://127.0.0.1:{port}"));
         assert_eq!(ep.api_key.as_deref(), Some("remote-tok-999"));
@@ -6426,65 +6267,6 @@ mod tests {
         assert!(tc_json.is_none());
         assert_eq!(tp_json["accounts"].as_array().unwrap().len(), 1);
         assert_eq!(tp_json["accounts"][0]["name"], "lt-1 [cine]");
-        srv.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn unverified_local_port_never_receives_proxy_api_key() {
-        let dir = TempDirGuard(create_unique_private_dir(&private_temp_root(), "tp-gui-unverified-port").unwrap());
-        let cfg_path = dir.0.join("teamclaude.json");
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-
-        // A foreign/stale `.server.json` carrying a live PID (this test process) with a bogus
-        // start token and different port must NOT be trusted for port or proxy key delivery.
-        teamproxy_core::config::write_server_state(
-            &cfg_path,
-            &teamproxy_core::config::ServerStateFile {
-                pid: std::process::id(),
-                port: port.saturating_add(1),
-                provider: "claude".to_string(),
-                started_at: "2026-01-01T00:00:00Z".to_string(),
-                start_token: Some("bogus-start-token-not-matching".to_string()),
-                lifecycle_id: None,
-                config_path: Some(cfg_path.to_string_lossy().to_string()),
-                supervision: None,
-            },
-        )
-        .unwrap();
-
-        let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
-        cfg.proxy.port = port;
-        cfg.proxy.api_key = Some("secret-local-proxy-key".to_string());
-
-        let (resolved_port, ep) = resolve_port_and_endpoint(&cfg_path, &cfg).await;
-        assert_eq!(resolved_port, port, "unverified .server.json port must be ignored");
-        assert!(!ep.is_remote);
-        assert_eq!(ep.base_url, format!("http://127.0.0.1:{port}"));
-        assert_eq!(ep.api_key, None, "unverified local port must never receive proxy api_key");
-
-        let probe_ep = unverified_local_probe_endpoint(port);
-        assert_eq!(probe_ep.api_key, None, "unverified port_open probe must never carry api_key");
-
-        let verified_ep = pool_endpoint_for_port(&cfg, port, true);
-        assert_eq!(verified_ep.api_key.as_deref(), Some("secret-local-proxy-key"));
-        let unverified_ep = pool_endpoint_for_port(&cfg, port, false);
-        assert_eq!(unverified_ep.api_key, None);
-
-        let srv = tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let mut buf = [0u8; 4096];
-            let n = sock.read(&mut buf).await.unwrap();
-            let req_text = String::from_utf8_lossy(&buf[..n]).to_lowercase();
-            assert!(!req_text.contains("secret-local-proxy-key"), "leaked api_key: {req_text}");
-            assert!(!req_text.contains("x-api-key"), "sent x-api-key to unverified port: {req_text}");
-            assert!(!req_text.contains("authorization:"), "sent authorization to unverified port: {req_text}");
-            let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-            sock.write_all(resp.as_bytes()).await.unwrap();
-        });
-
-        let client = local_http_client(1500).unwrap();
-        assert!(probe_pool_live(&client, &ep, false).await.is_none());
         srv.await.unwrap();
     }
 
@@ -10244,96 +10026,5 @@ mod tests {
             remote_ov.pending_upgrade, None,
             "remote client pool must not surface remote server pendingUpgrade as local restart notice"
         );
-    }
-
-    #[tokio::test]
-    async fn verified_local_server_cache_reuses_verified_state_and_invalidates_on_change_or_exit() {
-        let dir = TempDirGuard(
-            create_unique_private_dir(&private_temp_root(), "tp-gui-verified-cache").unwrap(),
-        );
-        let cfg_path = dir.0.join("teamclaude.json");
-        let cache: VerifiedServerCache = Mutex::new(HashMap::new());
-
-        let state_v1 = ServerStateFile {
-            pid: 4242,
-            port: 3456,
-            provider: "claude".to_string(),
-            started_at: "2026-01-01T00:00:00Z".to_string(),
-            start_token: Some("tok-v1".to_string()),
-            lifecycle_id: None,
-            config_path: Some(cfg_path.to_string_lossy().to_string()),
-            supervision: None,
-        };
-        teamproxy_core::config::write_server_state(&cfg_path, &state_v1).unwrap();
-
-        let verify_calls = Arc::new(AtomicU64::new(0));
-        let alive_calls = Arc::new(AtomicU64::new(0));
-        let alive_flag = Arc::new(AtomicBool::new(true));
-
-        let run_tick = || {
-            let verify_calls = Arc::clone(&verify_calls);
-            let alive_calls = Arc::clone(&alive_calls);
-            let alive_flag = Arc::clone(&alive_flag);
-            verified_local_server_cached_with(
-                &cache,
-                &cfg_path,
-                move |p| {
-                    let verify_calls = Arc::clone(&verify_calls);
-                    let path = p.to_path_buf();
-                    async move {
-                        verify_calls.fetch_add(1, AtomicOrdering::SeqCst);
-                        read_server_state(&path)
-                    }
-                },
-                move |_pid| {
-                    let alive_calls = Arc::clone(&alive_calls);
-                    let alive_flag = Arc::clone(&alive_flag);
-                    async move {
-                        alive_calls.fetch_add(1, AtomicOrdering::SeqCst);
-                        alive_flag.load(AtomicOrdering::SeqCst)
-                    }
-                },
-            )
-        };
-
-        // 3 consecutive ticks with unchanged `.server.json`: verify runs exactly once.
-        for _ in 0..3 {
-            let st = run_tick().await.expect("verified state expected");
-            assert_eq!(st.pid, 4242);
-            assert_eq!(st.port, 3456);
-        }
-        assert_eq!(verify_calls.load(AtomicOrdering::SeqCst), 1);
-        assert_eq!(alive_calls.load(AtomicOrdering::SeqCst), 2);
-
-        // Changing `.server.json` invalidates the cache and triggers re-verification once.
-        let state_v2 = ServerStateFile {
-            pid: 5353,
-            port: 3499,
-            start_token: Some("tok-v2".to_string()),
-            ..state_v1.clone()
-        };
-        teamproxy_core::config::write_server_state(&cfg_path, &state_v2).unwrap();
-
-        let st2 = run_tick().await.expect("updated verified state expected");
-        assert_eq!(st2.pid, 5353);
-        assert_eq!(st2.port, 3499);
-        assert_eq!(verify_calls.load(AtomicOrdering::SeqCst), 2);
-
-        // Process death (`is_process_alive == false`) returns None and invalidates the cache.
-        alive_flag.store(false, AtomicOrdering::SeqCst);
-        assert!(run_tick().await.is_none());
-        assert_eq!(verify_calls.load(AtomicOrdering::SeqCst), 2);
-
-        // Next tick after invalidation must re-verify instead of serving a stale cache entry.
-        alive_flag.store(true, AtomicOrdering::SeqCst);
-        let st3 = run_tick().await.expect("re-verified state expected after invalidation");
-        assert_eq!(st3.pid, 5353);
-        assert_eq!(verify_calls.load(AtomicOrdering::SeqCst), 3);
-
-        // Removing `.server.json` clears the cache and skips verification.
-        teamproxy_core::config::clear_server_state(&cfg_path);
-        assert!(run_tick().await.is_none());
-        assert_eq!(verify_calls.load(AtomicOrdering::SeqCst), 3);
-        assert!(cache.lock().unwrap().is_empty());
     }
 }
