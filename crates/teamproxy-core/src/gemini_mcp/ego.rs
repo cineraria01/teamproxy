@@ -31,9 +31,10 @@ use super::protocol::{parse_page_context, PageError, AGENT_PATH, CHAT_PATH, RPC_
 pub use script::SPACE_NAME;
 
 /// Bound on opening/navigating the managed Gemini page inside one run.
-const NAV_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const NAV_TIMEOUT: Duration = Duration::from_secs(30);
 /// Bound on a request that names none (the agent turn). Callers that bound a whole task use
-/// [`super::web::TASK_TIMEOUT`], which is this same value.
+/// [`super::web::TASK_TIMEOUT`], which adds pre-send control steps, post-turn usage, and slack
+/// on top of `TURN_TIMEOUT`.
 pub const TURN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// Bound on an image upload request that names none.
 pub const UPLOAD_TIMEOUT: Duration = Duration::from_secs(120);
@@ -41,11 +42,19 @@ pub const UPLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 pub const USAGE_TIMEOUT: Duration = Duration::from_secs(20);
 /// Extra Rust kill-timeout slack above the JS post-turn usage deadline so the script always has
 /// room to emit the completed turn answer even when post-turn usage hits its deadline.
-const USAGE_KILL_SLACK: Duration = Duration::from_secs(5);
+pub(crate) const USAGE_KILL_SLACK: Duration = Duration::from_secs(5);
 /// Allowed static asset prefix for Gemini islands JS bundles (`credentials: "omit"`).
 pub const ISLANDS_ASSET_PREFIX: &str = "https://www.gstatic.com/bg3/boq-bard-web/islands/assets/";
 /// Room for starting `ego-browser` and attaching to the browser, on top of the page bounds.
-const START_SLACK: Duration = Duration::from_secs(20);
+pub(crate) const START_SLACK: Duration = Duration::from_secs(20);
+/// Total default run limit for one turn request with post-turn usage (`send_run_limit` baseline).
+pub(crate) const DEFAULT_TURN_SEND_RUN_LIMIT: Duration = Duration::from_secs(
+    NAV_TIMEOUT.as_secs()
+        + TURN_TIMEOUT.as_secs()
+        + USAGE_TIMEOUT.as_secs()
+        + USAGE_KILL_SLACK.as_secs()
+        + START_SLACK.as_secs(),
+);
 /// Largest output accepted on each of stdout and stderr (the result line carries a page or an
 /// answer, JSON-escaped).
 const MAX_OUTPUT: u64 = 48 * 1024 * 1024;

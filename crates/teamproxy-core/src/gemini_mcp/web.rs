@@ -15,7 +15,7 @@ use super::accounts::{
 };
 use super::ego::{
     EgoTransport, RawUsageResult, RunGate, UploadRequest, UsageFetchSpec, WebMethod, WebRequest,
-    WebResponse, SPACE_NAME, TURN_TIMEOUT, UPLOAD_TIMEOUT, USAGE_TIMEOUT,
+    WebResponse, SPACE_NAME, UPLOAD_TIMEOUT, USAGE_TIMEOUT,
 };
 use super::error::GeminiError;
 use super::images::{validate_and_read_images, ValidatedImage};
@@ -38,9 +38,21 @@ use super::usage::{
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a model-list, scan, or connect check waits for a running job before saying "busy".
 const QUICK_BUSY_WAIT: Duration = Duration::from_secs(20);
-/// Bound on one whole task ([`GeminiWeb::ask`]): the one place callers take it from. Equal
-/// to the turn bound, so a task bound never cuts a turn the turn bound still allows.
-pub const TASK_TIMEOUT: Duration = TURN_TIMEOUT;
+/// Maximum number of pre-send control requests (page visit, model list, XSRF token) before the
+/// turn itself, each bounded by `NAV_TIMEOUT + CONTROL_TIMEOUT + START_SLACK`.
+const PRE_SEND_CONTROL_STEPS: u64 = 3;
+const TASK_TIMEOUT_SLACK: Duration = Duration::from_secs(60);
+/// Bound on one whole task ([`GeminiWeb::ask`]): derived from the pre-send control steps plus
+/// the full turn+post-turn-usage run limit (`DEFAULT_TURN_SEND_RUN_LIMIT`) and slack, so a task
+/// bound never cuts a turn that `send_run_limit` / `TURN_TIMEOUT` still allows.
+pub const TASK_TIMEOUT: Duration = Duration::from_secs(
+    PRE_SEND_CONTROL_STEPS
+        * (super::ego::NAV_TIMEOUT.as_secs()
+            + CONTROL_TIMEOUT.as_secs()
+            + super::ego::START_SLACK.as_secs())
+        + super::ego::DEFAULT_TURN_SEND_RUN_LIMIT.as_secs()
+        + TASK_TIMEOUT_SLACK.as_secs(),
+);
 /// Largest prompt accepted (characters).
 pub const MAX_PROMPT_CHARS: usize = 100_000;
 const DEFAULT_LOCALE: &str = "en";
@@ -5391,6 +5403,26 @@ mod tests {
         assert_eq!(
             explicit.results[0].error.as_deref(),
             Some("사용량을 읽지 못함(로그인 이메일 미확인)")
+        );
+    }
+
+    #[test]
+    fn task_timeout_exceeds_turn_send_run_limit_and_pre_send_steps() {
+        let pre_send = Duration::from_secs(
+            PRE_SEND_CONTROL_STEPS
+                * (super::super::ego::NAV_TIMEOUT.as_secs()
+                    + CONTROL_TIMEOUT.as_secs()
+                    + super::super::ego::START_SLACK.as_secs()),
+        );
+        let min_total = pre_send + super::super::ego::DEFAULT_TURN_SEND_RUN_LIMIT;
+        assert!(
+            TASK_TIMEOUT > super::super::ego::DEFAULT_TURN_SEND_RUN_LIMIT,
+            "TASK_TIMEOUT ({TASK_TIMEOUT:?}) must exceed DEFAULT_TURN_SEND_RUN_LIMIT ({:?})",
+            super::super::ego::DEFAULT_TURN_SEND_RUN_LIMIT
+        );
+        assert!(
+            TASK_TIMEOUT > min_total,
+            "TASK_TIMEOUT ({TASK_TIMEOUT:?}) must exceed pre-send steps + full turn send_run_limit ({min_total:?})"
         );
     }
 }
