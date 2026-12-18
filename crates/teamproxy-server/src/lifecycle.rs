@@ -320,23 +320,7 @@ impl LifecycleOps for SystemOps {
         config_path: &Path,
         launch: &ServerLaunch,
     ) -> anyhow::Result<()> {
-        let fallback = ServiceConfig {
-            pool: pool.pool_key().to_string(),
-            label: label.to_string(),
-            program: launch.cli_bin.clone(),
-            args: teamproxy_core::lifecycle::service_program_args(pool, config_path),
-            env: vec![
-                (
-                    "TEAMCLAUDE_CONFIG".to_string(),
-                    config_path.to_string_lossy().to_string(),
-                ),
-                (
-                    "TEAMCLAUDE_PROVIDER".to_string(),
-                    pool.as_provider_str().to_string(),
-                ),
-            ],
-            log_path: server_log_path(pool),
-        };
+        let fallback = service_config_for(pool, label.to_string(), launch.cli_bin.clone(), config_path);
         teamproxy_platform::hand_over_service_restart(&fallback)
     }
     fn detect_legacy(&self, pool: PoolKind) -> Vec<LegacyService> {
@@ -399,6 +383,34 @@ where
 /// service definition and the CLI/GUI share (`<log dir>/<pool>.log`).
 pub fn server_log_path(pool: PoolKind) -> PathBuf {
     teamproxy_platform::default_log_dir().join(format!("{}.log", pool.pool_key()))
+}
+
+/// Canonical [`ServiceConfig`] shared by CLI `install --service`, GUI service installation, and
+/// Windows scheduled-task upgrade hand-over fallback so arguments, environment variables, and log
+/// paths never drift across callers.
+pub fn service_config_for(
+    pool: PoolKind,
+    label: String,
+    program: PathBuf,
+    config_path: &Path,
+) -> ServiceConfig {
+    ServiceConfig {
+        pool: pool.pool_key().to_string(),
+        label,
+        program,
+        args: teamproxy_core::lifecycle::service_program_args(pool, config_path),
+        env: vec![
+            (
+                "TEAMCLAUDE_CONFIG".to_string(),
+                config_path.to_string_lossy().to_string(),
+            ),
+            (
+                "TEAMCLAUDE_PROVIDER".to_string(),
+                pool.as_provider_str().to_string(),
+            ),
+        ],
+        log_path: server_log_path(pool),
+    }
 }
 
 // ── Probe ────────────────────────────────────────────────────────────────
@@ -2657,5 +2669,32 @@ mod tests {
         short_cfg.lifecycle_wait_ms = Some(NEVER_HAPPENS.as_millis() as u64);
         let short_timeouts = LifecycleTimeouts::for_config(&short_cfg);
         assert_eq!(short_timeouts.supervisor_drain_grace(), NEVER_HAPPENS);
+    }
+
+    #[test]
+    fn service_config_for_populates_canonical_args_env_and_log_path() {
+        let cfg_path = Path::new("/tmp/teamgateway.json");
+        let exe = PathBuf::from("/usr/local/bin/teamproxy");
+        let svc = service_config_for(
+            PoolKind::Gateway,
+            "teamgateway".to_string(),
+            exe.clone(),
+            cfg_path,
+        );
+        assert_eq!(svc.pool, "gateway");
+        assert_eq!(svc.label, "teamgateway");
+        assert_eq!(svc.program, exe);
+        assert_eq!(
+            svc.args,
+            teamproxy_core::lifecycle::service_program_args(PoolKind::Gateway, cfg_path)
+        );
+        assert_eq!(
+            svc.env,
+            vec![
+                ("TEAMCLAUDE_CONFIG".to_string(), "/tmp/teamgateway.json".to_string()),
+                ("TEAMCLAUDE_PROVIDER".to_string(), "gateway".to_string()),
+            ]
+        );
+        assert_eq!(svc.log_path, server_log_path(PoolKind::Gateway));
     }
 }

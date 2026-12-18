@@ -82,7 +82,7 @@ use teamproxy_platform::{
 use teamproxy_server::lifecycle::{
     local_server_owned, local_server_port, port_accepts_tcp, probe_local_server,
     probe_local_server_with, respawn_daemon_local_server_with, restart_local_server_with,
-    server_log_path, start_local_server_with, stop_local_server, system_ops,
+    service_config_for, start_local_server_with, stop_local_server, system_ops,
     verified_local_server, LifecycleError, LifecycleTimeouts, RestartReport, ServerLaunch,
     SharedOps, StopReport,
 };
@@ -5209,23 +5209,7 @@ async fn cmd_install(args: &[String]) -> i32 {
             // `service_install` retires a legacy service on the same port itself, as one step
             // with the install (rolled back together when the install fails).
             let label = ServiceConfig::default_label(pool.pool_key());
-            let svc_cfg = ServiceConfig {
-                pool: pool.pool_key().to_string(),
-                label: label.clone(),
-                program: exe.clone(),
-                args: service_program_args(*pool, &cfg_path),
-                env: vec![
-                    (
-                        "TEAMCLAUDE_CONFIG".to_string(),
-                        cfg_path.to_string_lossy().to_string(),
-                    ),
-                    (
-                        "TEAMCLAUDE_PROVIDER".to_string(),
-                        pool.as_provider_str().to_string(),
-                    ),
-                ],
-                log_path: server_log_path(*pool),
-            };
+            let svc_cfg = service_config_for(*pool, label.clone(), exe.clone(), &cfg_path);
             match service_install(&svc_cfg) {
                 Ok(st) => svc_status = serde_json::to_value(st).unwrap_or(Value::Null),
                 Err(e) => {
