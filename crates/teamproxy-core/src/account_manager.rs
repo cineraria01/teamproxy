@@ -95,6 +95,21 @@ fn clear_agy_block(entry: &mut AgyGroupQuota) {
     entry.blocked_set_at = None;
 }
 
+/// Record that a block on `entry` is active as of `set_at`, keeping any pre-existing measurement
+/// strictly older than `blocked_set_at` even when both happen within the same millisecond.
+fn record_agy_block_set_at(entry: &mut AgyGroupQuota, set_at: i64, keep_later: bool) {
+    entry.blocked_set_at = if keep_later {
+        entry.blocked_set_at.max(Some(set_at))
+    } else {
+        Some(set_at)
+    };
+    if let (Some(m), Some(s)) = (entry.measured_at, entry.blocked_set_at) {
+        if m >= s {
+            entry.measured_at = Some(s.saturating_sub(1));
+        }
+    }
+}
+
 /// Whether a reading of this group carries at least one measured window.
 fn agy_group_measured(g: &AgyGroupQuota) -> bool {
     g.five_hour.utilization.is_some() || g.weekly.utilization.is_some()
@@ -1768,7 +1783,7 @@ impl AccountManager {
         }
         entry.blocked_until = Some(windows[0].1);
         entry.blocked_reason = Some("near".to_string());
-        entry.blocked_set_at = Some(now);
+        record_agy_block_set_at(entry, now, false);
         st.reprioritize_if_current_unusable(now);
         true
     }
@@ -1834,14 +1849,21 @@ impl AccountManager {
                 reset: incoming.reset,
             }
         };
+        let fetch_stamp = fetched_at.min(now);
         let merge_group = |name: &str, incoming: &AgyGroupQuota, old: &AgyGroupQuota| {
             let kept_block = old.blocked_until.filter(|&b| b > now);
+            let measured_now = exhausted_group != Some(name) && agy_group_measured(incoming);
             let mut g = AgyGroupQuota {
                 five_hour: merge_window(&incoming.five_hour, &old.five_hour),
                 weekly: merge_window(&incoming.weekly, &old.weekly),
                 blocked_until: kept_block,
                 blocked_reason: kept_block.and(old.blocked_reason.clone()),
                 blocked_set_at: kept_block.and(old.blocked_set_at),
+                measured_at: if measured_now {
+                    Some(fetch_stamp)
+                } else {
+                    old.measured_at
+                },
             };
             // The post-429 re-read confirms the block that 429 set; healing waits for a later poll.
             if exhausted_group != Some(name) {
@@ -1888,7 +1910,7 @@ impl AccountManager {
             // This reading confirmed the block, so it is no heal evidence after a restart either:
             // the block counts as set when the reading landed, after it was fetched.
             if entry.blocked_until.is_some() {
-                entry.blocked_set_at = entry.blocked_set_at.max(Some(now));
+                record_agy_block_set_at(entry, now, true);
             }
         }
         let q = &mut st.accounts[pos].quota;
@@ -1929,7 +1951,7 @@ impl AccountManager {
                 entry.blocked_reason = None;
             }
             entry.blocked_until = Some(prev.max(until));
-            entry.blocked_set_at = Some(now);
+            record_agy_block_set_at(entry, now, false);
         }
         st.reprioritize_if_current_unusable(now);
     }
@@ -3414,9 +3436,10 @@ impl AccountManager {
                     if g.blocked_until.is_some_and(|b| b <= now) {
                         clear_agy_block(g);
                     }
-                    if let Some(at) = agy_measured_at {
+                    if let Some(at) = g.measured_at.or(agy_measured_at) {
                         heal_agy_group_block(g, agy_group_measured(g), floor, at, now);
                     }
+                    g.measured_at = g.measured_at.map(|t| t.min(now));
                     g.blocked_set_at = g.blocked_set_at.map(|s| s.min(now));
                 }
             }
@@ -5442,6 +5465,7 @@ mod tests {
                 blocked_until: None,
                 blocked_reason: None,
                 blocked_set_at: None,
+                measured_at: None,
             },
             third_party: AgyGroupQuota {
                 five_hour: AgyWindow {
@@ -5455,6 +5479,7 @@ mod tests {
                 blocked_until: None,
                 blocked_reason: None,
                 blocked_set_at: None,
+                measured_at: None,
             },
         }
     }
@@ -7944,6 +7969,12 @@ mod tests {
             now_ms() + 1,
         );
         assert!(agy_gemini(&am, 0).blocked_until.is_some_and(|b| b > now_ms()));
+        // Across a restart too: the omitted-bucket poll must not turn held values into heal proof.
+        let restored = agy_restart(&am, 1);
+        assert!(
+            agy_gemini(&restored, 0).blocked_until.is_some_and(|b| b > now_ms()),
+            "restart must not heal a block using pre-block held values after an omitted-bucket poll"
+        );
     }
 
     #[test]

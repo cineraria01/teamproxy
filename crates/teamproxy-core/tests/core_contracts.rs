@@ -484,6 +484,7 @@ fn make_agy_groups_opt(
             blocked_until: None,
             blocked_reason: None,
             blocked_set_at: None,
+            measured_at: None,
         },
         third_party: AgyGroupQuota {
             five_hour: AgyWindow {
@@ -497,6 +498,7 @@ fn make_agy_groups_opt(
             blocked_until: None,
             blocked_reason: None,
             blocked_set_at: None,
+            measured_at: None,
         },
     }
 }

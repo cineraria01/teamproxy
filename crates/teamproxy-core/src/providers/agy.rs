@@ -644,6 +644,11 @@ pub struct AgyGroupQuota {
     /// that shows real headroom lifts the block whatever its reason (B-2 self-heal).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blocked_set_at: Option<i64>,
+    /// When this group's own bucket was last actually measured (ms): only a reading carrying at
+    /// least one utilization for this group advances it, so a later poll omitting this group
+    /// cannot turn pre-block held values into heal proof across a restart (M-3(b)).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
