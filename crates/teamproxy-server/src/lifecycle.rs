@@ -791,12 +791,25 @@ pub async fn restart_local_server(
     port: u16,
     cli_bin: &Path,
 ) -> Result<RestartReport, LifecycleError> {
+    restart_local_server_opt(pool, config_path, port, Some(cli_bin)).await
+}
+
+/// Same as [`restart_local_server`], but only requires `cli_bin` when the chosen plan actually
+/// needs to spawn a background daemon (OS service, legacy service, and external supervisor plans
+/// succeed without a CLI binary on PATH).
+pub async fn restart_local_server_opt(
+    pool: PoolKind,
+    config_path: &Path,
+    port: u16,
+    cli_bin: Option<&Path>,
+) -> Result<RestartReport, LifecycleError> {
+    let launch = ServerLaunch::new(cli_bin.unwrap_or_else(|| Path::new("")));
     restart_local_server_with(
         &system_ops(),
         pool,
         config_path,
         port,
-        &ServerLaunch::new(cli_bin),
+        &launch,
         LifecycleTimeouts::default(),
     )
     .await
@@ -861,6 +874,11 @@ async fn spawn_and_wait_daemon(
     launch: &ServerLaunch,
     ready_timeout: Duration,
 ) -> Result<u16, LifecycleError> {
+    if launch.cli_bin.as_os_str().is_empty() {
+        return Err(LifecycleError::Os(
+            "teamproxy CLI 바이너리를 찾을 수 없습니다. 같은 폴더나 PATH에 배치하세요.".to_string(),
+        ));
+    }
     let context = format!("프록시 서버 실행 실패({})", launch.cli_bin.display());
     let (cfg_path, launch) = (config_path.to_path_buf(), launch.clone());
     let mut child = blocking(ops, move |o| o.spawn_server(pool, &cfg_path, &launch))
@@ -2208,5 +2226,67 @@ mod tests {
         assert_eq!(read_server_state(&cfg).map(|s| s.pid), Some(92));
         let spawn = format!("spawn claude server --config {}", cfg.display());
         assert_eq!(fake.calls(), [spawn.as_str()], "zero detect_legacy/stop_legacy/restart_legacy calls");
+    }
+
+    #[tokio::test]
+    async fn service_restart_succeeds_without_cli_bin_while_daemon_requires_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let port = reserved_port();
+        let cfg = write_config(dir.path(), port, false);
+
+        // 1. OS service plan: succeeds with an empty cli_bin (no spawn needed).
+        let svc_label = ServiceConfig::default_label(PoolKind::Anthropic.pool_key());
+        let (fake, ops) = fake_ops(Fake {
+            default_config: cfg.clone(),
+            service: Some(ServiceStatus {
+                label: svc_label.clone(),
+                installed: true,
+                enabled: true,
+                running: false,
+                pid: None,
+                detail: None,
+                legacy: Vec::new(),
+            })
+            .into(),
+            service_config: Some(cfg.clone()),
+            ..Fake::default()
+        });
+        *fake.start_as.lock().unwrap() = Some((cfg.clone(), 55, port));
+        let r = restart_local_server_with(
+            &ops,
+            PoolKind::Anthropic,
+            &cfg,
+            port,
+            &ServerLaunch::new(""),
+            PATIENT,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.plan, RestartPlan::Service(svc_label));
+
+        // 2. Daemon plan: empty cli_bin is rejected cleanly before calling `spawn_server`.
+        let dir2 = tempfile::tempdir().unwrap();
+        let port2 = reserved_port();
+        let cfg2 = write_config(dir2.path(), port2, false);
+        let (fake2, ops2) = fake_ops(Fake { default_config: cfg2.clone(), ..Fake::default() });
+        let err = restart_local_server_with(
+            &ops2,
+            PoolKind::Anthropic,
+            &cfg2,
+            port2,
+            &ServerLaunch::new(""),
+            PATIENT,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, LifecycleError::Os(ref m) if m.contains("CLI 바이너리")),
+            "expected missing CLI binary error, got: {err:?}"
+        );
+        assert!(
+            !fake2.calls().iter().any(|c| c.starts_with("spawn ")),
+            "must not spawn when cli_bin is empty: {:?}",
+            fake2.calls()
+        );
     }
 }

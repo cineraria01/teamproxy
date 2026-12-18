@@ -69,7 +69,7 @@ use teamproxy_platform::{
 use teamproxy_server::auto_update_task::effective_target_installed_version;
 use teamproxy_server::lifecycle::{
     local_server_port, notify_running_server_sync as notify_server_sync,
-    probe_local_server, restart_local_server, server_log_path, stop_local_server,
+    probe_local_server, restart_local_server_opt, server_log_path, stop_local_server,
     RestartReport, StopReport,
 };
 use teamproxy_server::remote::{
@@ -2840,15 +2840,12 @@ pub async fn server_start(pool: PoolKind) -> Result<String, String> {
 
     // Nothing runs: start it through the one shared rule — the owning OS service (installed and
     // enabled), else the owning legacy service, else a background daemon — exactly as `restart`.
-    let bin = find_teamproxy_cli_bin().ok_or_else(missing_cli_bin_error)?;
-    let report = restart_local_server(pool, &cfg_path, port, &bin)
+    // Only the daemon plan needs the CLI binary; OS/legacy/supervisor plans succeed without it.
+    let bin = find_teamproxy_cli_bin();
+    let report = restart_local_server_opt(pool, &cfg_path, port, bin.as_deref())
         .await
         .map_err(|e| e.to_string())?;
     Ok(describe_restart(pool, &report, "시작"))
-}
-
-fn missing_cli_bin_error() -> String {
-    "teamproxy CLI 바이너리를 찾을 수 없습니다. 같은 폴더나 PATH에 배치하세요.".to_string()
 }
 
 /// Load (or create) the pool config for a start; an account-less local config gets
@@ -2942,8 +2939,8 @@ pub async fn server_stop(pool: PoolKind) -> Result<String, String> {
 /// [`plan_restart`]: teamproxy_core::lifecycle::plan_restart
 pub async fn server_restart(pool: PoolKind) -> Result<String, String> {
     let (cfg_path, _cfg, port) = pool_config_and_port(pool).await?;
-    let bin = find_teamproxy_cli_bin().ok_or_else(missing_cli_bin_error)?;
-    let report = restart_local_server(pool, &cfg_path, port, &bin)
+    let bin = find_teamproxy_cli_bin();
+    let report = restart_local_server_opt(pool, &cfg_path, port, bin.as_deref())
         .await
         .map_err(|e| e.to_string())?;
     Ok(describe_restart(pool, &report, "재시작"))
