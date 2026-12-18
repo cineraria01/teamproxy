@@ -1639,23 +1639,23 @@ async fn cmd_run(
         // Codex / Agy / Grok client mode: spin up ephemeral local streaming relay. The relay is
         // a task in this process, so the CLI runs beside it instead of taking the process over.
         let (relay_port, shut_tx) = start_remote_relay(client.url.clone(), client.token.clone()).await?;
-        let exit = run_pool_cli(pool, relay_port, &cfg, &user_args, PoolCliLaunch::WaitBesideRelay).await;
+        let exit = run_pool_cli(pool, relay_port, &cfg, None, &user_args, PoolCliLaunch::WaitBesideRelay).await;
         let _ = shut_tx.send(true);
         return exit;
     }
 
     // Local mode: ensure server is running (auto-start daemon if needed).
-    let port = match probe_running_server(config_path, &cfg).await {
-        Some((p, _, _)) => p,
+    let (port, verified_pid) = match probe_running_server(config_path, &cfg).await {
+        Some((p, pid, _)) => (p, pid),
         None => {
-            start_daemon_server(pool, config_path, &cfg, &ServerOverrides::default())
-                .await?
-                .port
+            let started =
+                start_daemon_server(pool, config_path, &cfg, &ServerOverrides::default()).await?;
+            (started.port, started.pid)
         }
     };
 
     // The server is its own daemon process: nothing here needs to outlive the hand-over.
-    run_pool_cli(pool, port, &cfg, &user_args, PoolCliLaunch::HandOver).await
+    run_pool_cli(pool, port, &cfg, verified_pid, &user_args, PoolCliLaunch::HandOver).await
 }
 
 /// Final pool CLI argv for `run` / `resume`: teamproxy's own flags removed, the resume
@@ -1763,10 +1763,11 @@ async fn run_pool_cli(
     pool: PoolKind,
     port: u16,
     cfg: &TeamProxyConfig,
+    verified_pid: Option<u32>,
     user_args: &[String],
     launch: PoolCliLaunch,
 ) -> Result<i32> {
-    match pool_cli_command(pool, port, cfg, user_args).await? {
+    match pool_cli_command(pool, port, cfg, verified_pid, user_args).await? {
         Some(cmd) => launch_pool_cli(pool, cmd, launch).await,
         None => Ok(0),
     }
@@ -1778,6 +1779,7 @@ async fn pool_cli_command(
     pool: PoolKind,
     port: u16,
     cfg: &TeamProxyConfig,
+    verified_pid: Option<u32>,
     user_args: &[String],
 ) -> Result<Option<Command>> {
     let cmd = match pool {
@@ -1790,16 +1792,18 @@ async fn pool_cli_command(
                 .env_remove("ANTHROPIC_AUTH_TOKEN")
                 .env("ENABLE_TOOL_SEARCH", "true")
                 .env("TEAMCLAUDE_SESSION_SUPERVISED", "1");
-            let cfg_owned = cfg.clone();
-            let bin_owned = bin.clone();
-            let fallback = tokio::task::spawn_blocking(move || {
-                resolve_claude_oauth_fallback(&cfg_owned, &bin_owned)
-            })
-            .await
-            .ok()
-            .flatten();
-            if let Some(tok) = fallback {
-                cmd.env("CLAUDE_CODE_OAUTH_TOKEN", tok);
+            if verified_pid.is_some() {
+                let cfg_owned = cfg.clone();
+                let bin_owned = bin.clone();
+                let fallback = tokio::task::spawn_blocking(move || {
+                    resolve_claude_oauth_fallback(&cfg_owned, &bin_owned)
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some(tok) = fallback {
+                    cmd.env("CLAUDE_CODE_OAUTH_TOKEN", tok);
+                }
             }
             cmd
         }
@@ -1838,7 +1842,8 @@ async fn pool_cli_command(
                 .iter()
                 .find(|a| a.enabled != Some(false))
                 .and_then(|a| a.default_model.as_deref());
-            let env_map = build_gateway_run_env(port, cfg.proxy.api_key.as_deref(), default_model);
+            let api_key = local_proxy_key(cfg, verified_pid);
+            let env_map = build_gateway_run_env(port, api_key.as_deref(), default_model);
             let Some((prog, prog_args)) = user_args.split_first() else {
                 println!(
                     "사용법: teamgateway run -- <실행할 CLI 명령...> (또는 `eval $(teamgateway env)`)"
@@ -3233,7 +3238,7 @@ async fn cmd_use(pool: PoolKind, config_path: &Path, args: &[String]) -> Result<
     let cfg = load_or_create_config(config_path, pool)?;
 
     let (base_url, api_key, remote_mode) = if let Some(ref client) = cfg.client {
-        (client.url.clone(), client.token.clone(), true)
+        (client.url.clone(), Some(client.token.clone()), true)
     } else {
         let Some((port, pid, _)) = probe_running_server(config_path, &cfg).await else {
             if as_json {
@@ -3243,18 +3248,18 @@ async fn cmd_use(pool: PoolKind, config_path: &Path, args: &[String]) -> Result<
         };
         (
             format!("http://127.0.0.1:{port}"),
-            local_proxy_key(&cfg, pid).unwrap_or_default(),
+            local_proxy_key(&cfg, pid),
             false,
         )
     };
     let client = build_http_client(Some(Duration::from_secs(10)), false)?;
 
     if target.eq_ignore_ascii_case("auto") {
-        let resp = client
-            .post(format!("{base_url}/teamproxy/use/auto"))
-            .header("x-api-key", &api_key)
-            .send()
-            .await?;
+        let mut req = client.post(format!("{base_url}/teamproxy/use/auto"));
+        if let Some(ref key) = api_key {
+            req = req.header("x-api-key", key);
+        }
+        let resp = req.send().await?;
         let st = resp.status();
         let val: Value = resp.json().await.unwrap_or(Value::Null);
         if !st.is_success() {
@@ -3277,11 +3282,11 @@ async fn cmd_use(pool: PoolKind, config_path: &Path, args: &[String]) -> Result<
         return Ok(0);
     }
 
-    let status_resp = client
-        .get(format!("{base_url}/teamproxy/status"))
-        .header("x-api-key", &api_key)
-        .send()
-        .await?;
+    let mut status_req = client.get(format!("{base_url}/teamproxy/status"));
+    if let Some(ref key) = api_key {
+        status_req = status_req.header("x-api-key", key);
+    }
+    let status_resp = status_req.send().await?;
     let status_code = status_resp.status();
     let status_val: Value = status_resp.json().await.unwrap_or(Value::Null);
     if !status_code.is_success() {
@@ -3309,12 +3314,13 @@ async fn cmd_use(pool: PoolKind, config_path: &Path, args: &[String]) -> Result<
     };
     let n = acct.get("n").and_then(|v| v.as_u64()).unwrap_or(1);
     let name = acct.get("name").and_then(|v| v.as_str()).unwrap_or("");
-    let resp = client
+    let mut use_req = client
         .post(format!("{base_url}/teamproxy/accounts/{n}/use"))
-        .header("x-api-key", &api_key)
-        .json(&json!({ "name": name }))
-        .send()
-        .await?;
+        .json(&json!({ "name": name }));
+    if let Some(ref key) = api_key {
+        use_req = use_req.header("x-api-key", key);
+    }
+    let resp = use_req.send().await?;
     let st = resp.status();
     let body: Value = resp.json().await.unwrap_or(Value::Null);
     if !st.is_success() {

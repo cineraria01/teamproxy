@@ -2506,3 +2506,146 @@ fn shared_byok_path_matches_pool_shared_byok_config_and_custom_config_dir() {
     );
     assert!(expected.exists());
 }
+
+/// #33 + #36 + #59 (비전송 끝): 신원이 확인되지 않은 포트 점유자(검증된 `.server.json` 없음)에게는
+/// `run`(Gateway), `use`, `reload`, `api` 모두 `cfg.proxy.api_key`는 물론 빈 `x-api-key` 헤더도 보내지 않는다.
+#[test]
+fn unverified_port_holder_receives_no_proxy_key_from_run_use_reload_or_api() {
+    let server = MockServer::start(|method, path| match (method, path) {
+        ("GET", "/teamclaude/status") | ("GET", "/teamproxy/status") => (
+            200,
+            json!({
+                "pool": "claude",
+                "accounts": [{ "n": 1, "name": "alpha", "enabled": true, "usable": true }]
+            }),
+        ),
+        ("POST", "/teamproxy/use/auto") => (200, json!({ "released": true, "current": "alpha" })),
+        ("POST", "/teamproxy/accounts/1/use") => (200, json!({ "ok": true })),
+        ("POST", "/teamproxy/reload") => (200, json!({ "measured": 0, "targets": 0 })),
+        _ => (404, json!({ "error": "not_found" })),
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+
+    // 1. Gateway `run` (no program args → prints env vars) must NOT leak `cfg.proxy.api_key`.
+    let gw_cfg_path = home.join("teamgateway.json");
+    let mut gw_cfg = TeamProxyConfig::create_default(PoolKind::Gateway);
+    gw_cfg.proxy.port = server.port;
+    gw_cfg.proxy.api_key = Some("gw-secret-proxy-key-999".to_string());
+    save_config_atomic(&gw_cfg_path, &gw_cfg).unwrap();
+
+    let gw_out = run_in(
+        home,
+        &gw_cfg_path,
+        &["gateway", "run", "--config", gw_cfg_path.to_str().unwrap()],
+    );
+    assert!(gw_out.status.success(), "stderr: {}", String::from_utf8_lossy(&gw_out.stderr));
+    let gw_stdout = String::from_utf8_lossy(&gw_out.stdout);
+    assert!(
+        !gw_stdout.contains("gw-secret-proxy-key-999"),
+        "gateway run must not leak proxy.api_key to an unverified port holder: {gw_stdout}"
+    );
+    assert!(
+        gw_stdout.contains("OPENAI_API_KEY=teamgateway-local"),
+        "unverified gateway run must fall back to teamgateway-local placeholder: {gw_stdout}"
+    );
+
+    // 2. Claude `use auto`, `use 1`, `reload`, `api` must never send `x-api-key` (not even empty).
+    let cfg_path = home.join("teamclaude.json");
+    let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+    cfg.proxy.port = server.port;
+    cfg.proxy.api_key = Some("claude-secret-proxy-key-888".to_string());
+    save_config_atomic(&cfg_path, &cfg).unwrap();
+    let cfg_s = cfg_path.to_str().unwrap();
+
+    let use_auto = run_in(home, &cfg_path, &["claude", "use", "auto", "--json", "--config", cfg_s]);
+    assert!(use_auto.status.success(), "stderr: {}", String::from_utf8_lossy(&use_auto.stderr));
+
+    let use_one = run_in(home, &cfg_path, &["claude", "use", "1", "--json", "--config", cfg_s]);
+    assert!(use_one.status.success(), "stderr: {}", String::from_utf8_lossy(&use_one.stderr));
+
+    let reload = run_in(home, &cfg_path, &["claude", "reload", "--json", "--config", cfg_s]);
+    assert!(reload.status.success(), "stderr: {}", String::from_utf8_lossy(&reload.stderr));
+
+    let api = run_in(home, &cfg_path, &["claude", "api", "GET", "/teamproxy/status", "--config", cfg_s]);
+    assert!(api.status.success(), "stderr: {}", String::from_utf8_lossy(&api.stderr));
+
+    let seen = server.seen();
+    assert!(!seen.is_empty(), "mock server should have seen requests");
+    for req in &seen {
+        let key_hdr = req.headers.iter().find(|(k, _)| k == "x-api-key");
+        assert!(
+            key_hdr.is_none(),
+            "unverified port holder must never receive any x-api-key header (not even empty) on {} {}: {:?}",
+            req.method,
+            req.path,
+            req.headers
+        );
+    }
+}
+
+/// #33 + #59 (전송 끝): 검증된 `.server.json`을 가진 실제 로컬 데몬 서버에는
+/// `use`, `reload`, `api`, `gateway run` 모두 `cfg.proxy.api_key`를 정상 전달한다.
+#[test]
+fn verified_local_server_receives_proxy_key_from_run_use_reload_and_api() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+
+    // 1. Verified Claude daemon requiring proxy.api_key on control endpoints.
+    let cfg_path = home.join("teamclaude.json");
+    let mut cfg = lifecycle_config(PoolKind::Anthropic);
+    cfg.proxy.port = closed_port();
+    cfg.proxy.api_key = Some("verified-local-secret-777".to_string());
+    save_config_atomic(&cfg_path, &cfg).unwrap();
+    let _guard = ServerGuard::new(home, &cfg_path);
+    let cfg_s = cfg_path.to_str().unwrap();
+
+    let up = run_lifecycle(home, &cfg_path, &["claude", "server", "--daemon", "--port", "0", "--config", cfg_s]);
+    assert!(up.status.success(), "stderr: {}", String::from_utf8_lossy(&up.stderr));
+    assert!(teamproxy_core::config::read_server_state(&cfg_path).is_some());
+
+    let use_auto = run_in(home, &cfg_path, &["claude", "use", "auto", "--json", "--config", cfg_s]);
+    assert!(
+        use_auto.status.success(),
+        "verified server must accept use auto with proxy key: stdout={} stderr={}",
+        String::from_utf8_lossy(&use_auto.stdout),
+        String::from_utf8_lossy(&use_auto.stderr)
+    );
+
+    let reload = run_in(home, &cfg_path, &["claude", "reload", "--json", "--config", cfg_s]);
+    let reload_v: Value = serde_json::from_slice(&reload.stdout).expect("reload json");
+    assert_eq!(
+        reload_v["message"].as_str(),
+        Some("No request has flowed through the proxy yet."),
+        "verified server must pass auth on reload (not 401): {reload_v}"
+    );
+
+    let api = run_in(home, &cfg_path, &["claude", "api", "GET", "/teamproxy/status", "--config", cfg_s]);
+    assert!(
+        api.status.success(),
+        "verified server must accept api GET /teamproxy/status with proxy key: stdout={} stderr={}",
+        String::from_utf8_lossy(&api.stdout),
+        String::from_utf8_lossy(&api.stderr)
+    );
+
+    // 2. Verified Gateway daemon: `gateway run` receives the configured proxy.api_key.
+    let gw_cfg_path = home.join("teamgateway.json");
+    let mut gw_cfg = lifecycle_config(PoolKind::Gateway);
+    gw_cfg.proxy.port = closed_port();
+    gw_cfg.proxy.api_key = Some("verified-gw-key-555".to_string());
+    save_config_atomic(&gw_cfg_path, &gw_cfg).unwrap();
+    let _gw_guard = ServerGuard::new(home, &gw_cfg_path);
+    let gw_s = gw_cfg_path.to_str().unwrap();
+
+    let gw_up = run_lifecycle(home, &gw_cfg_path, &["gateway", "server", "--daemon", "--port", "0", "--config", gw_s]);
+    assert!(gw_up.status.success(), "stderr: {}", String::from_utf8_lossy(&gw_up.stderr));
+
+    let gw_run = run_in(home, &gw_cfg_path, &["gateway", "run", "--config", gw_s]);
+    assert!(gw_run.status.success(), "stderr: {}", String::from_utf8_lossy(&gw_run.stderr));
+    let gw_stdout = String::from_utf8_lossy(&gw_run.stdout);
+    assert!(
+        gw_stdout.contains("OPENAI_API_KEY=verified-gw-key-555"),
+        "verified gateway daemon must receive proxy.api_key: {gw_stdout}"
+    );
+}
