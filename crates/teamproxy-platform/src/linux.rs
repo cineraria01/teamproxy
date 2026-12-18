@@ -588,7 +588,7 @@ fn terminate_verified_process_with(
     grace: Duration,
     poll_interval: Duration,
     mut is_alive: impl FnMut(u32) -> bool,
-    verify: impl FnOnce(&ProcessIdentity) -> Result<()>,
+    mut verify: impl FnMut(&ProcessIdentity) -> Result<()>,
     mut send_signal: impl FnMut(u32, &str) -> Option<i32>,
 ) -> Result<bool> {
     if !is_alive(expected.pid) {
@@ -611,6 +611,11 @@ fn terminate_verified_process_with(
         }
     }
     if !is_alive(expected.pid) {
+        return Ok(true);
+    }
+    // Re-verify right before SIGKILL: during the SIGTERM drain window the target may have exited
+    // and another process may have reused the same PID.
+    if verify(expected).is_err() {
         return Ok(true);
     }
     let kill_code = send_signal(expected.pid, "-KILL");
@@ -1968,6 +1973,39 @@ mod tests {
         assert!(ok);
         assert_eq!(hung_signals, vec!["-TERM", "-KILL"]);
         assert_eq!(SUPERVISOR_RESTART_INTERVAL, Duration::from_secs(3));
+    }
+
+    #[test]
+    fn terminate_verified_process_skips_sigkill_when_pid_reused_before_kill() {
+        let id = ProcessIdentity {
+            pid: 99999,
+            start_token: Some("orig-start".to_string()),
+            command_contains: Some("teamproxy".to_string()),
+        };
+        let mut signals = Vec::new();
+        let mut verify_calls = 0usize;
+        let ok = terminate_verified_process_with(
+            &id,
+            DEFAULT_TERMINATE_GRACE,
+            Duration::ZERO,
+            |_| true,
+            |_| {
+                verify_calls += 1;
+                if verify_calls == 1 {
+                    Ok(())
+                } else {
+                    Err(anyhow!("pid reused by another process"))
+                }
+            },
+            |_, sig| {
+                signals.push(sig.to_string());
+                Some(0)
+            },
+        )
+        .unwrap();
+        assert!(ok);
+        assert_eq!(signals, vec!["-TERM"], "must not send SIGKILL after PID reuse");
+        assert_eq!(verify_calls, 2, "must re-verify process identity right before SIGKILL");
     }
 
     #[test]
