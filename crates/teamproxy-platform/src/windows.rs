@@ -714,19 +714,16 @@ pub fn current_os_installer_kind() -> crate::InstallerKind {
 pub(crate) const HOME_ENV_KEY: &str = "USERPROFILE";
 pub(crate) const ENV_NAMES_CASE_INSENSITIVE: bool = true;
 
-/// Write `install.ps1` (never over an existing file) into the private scratch `dir`, which lives
-/// under the user profile so its inherited ACL keeps it to the current user. UTF-8 *with* a BOM:
-/// Windows PowerShell 5.1 reads a BOM-less script as the ANSI code page and garbles non-ASCII.
+/// Write `install.ps1` atomically with a user-only ACL (`secret_mode = true`) into the private
+/// scratch `dir`. UTF-8 *with* a BOM: Windows PowerShell 5.1 reads a BOM-less script as the ANSI
+/// code page and garbles non-ASCII.
 pub(crate) fn write_installer_script(dir: &Path, body: &str) -> Result<PathBuf> {
     let path = dir.join("install.ps1");
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)
-        .with_context(|| format!("create {}", path.display()))?;
     let body = body.strip_prefix('\u{feff}').unwrap_or(body);
-    file.write_all(b"\xEF\xBB\xBF")
-        .and_then(|()| file.write_all(body.as_bytes()))
+    let mut bytes = Vec::with_capacity(3 + body.len());
+    bytes.extend_from_slice(b"\xEF\xBB\xBF");
+    bytes.extend_from_slice(body.as_bytes());
+    write_atomic_file(&path, &bytes, true)
         .with_context(|| format!("write {}", path.display()))?;
     Ok(path)
 }

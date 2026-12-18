@@ -1542,6 +1542,54 @@ pub(crate) fn select_installer_interpreter(
     PathBuf::from(fallback)
 }
 
+/// Minimum age before an orphaned `cli-install-*` scratch folder is swept at installer startup.
+const STALE_CLI_INSTALL_DIR_MIN_AGE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+fn is_cli_install_scratch_dir_name(name: &str) -> bool {
+    name.strip_prefix("cli-install-")
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Sweep stale `cli-install-<hex>` scratch directories left behind by a crashed or forcibly killed
+/// installer run under `temp_parent`. Never follows symlinks and never touches other scratch dirs.
+pub(crate) fn cleanup_stale_cli_install_dirs(
+    temp_parent: &Path,
+    min_age: std::time::Duration,
+) -> usize {
+    let Ok(entries) = std::fs::read_dir(temp_parent) else {
+        return 0;
+    };
+    let now = std::time::SystemTime::now();
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !is_cli_install_scratch_dir_name(name_str) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_dir() {
+            continue;
+        }
+        let age = meta
+            .modified()
+            .map(|m| now.duration_since(m).unwrap_or_default())
+            .unwrap_or_default();
+        if age < min_age {
+            continue;
+        }
+        if std::fs::remove_dir_all(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 /// [`run_installer_script`] with explicit [`InstallerRunOptions`] (test seam for the scratch dir
 /// and child-only env).
 pub fn run_installer_script_with(
@@ -1553,6 +1601,9 @@ pub fn run_installer_script_with(
     use std::sync::atomic::Ordering;
     use std::sync::mpsc::{sync_channel, RecvTimeoutError};
     use std::time::Instant;
+
+    // Best-effort sweep of orphaned scratch directories from previously killed/crashed runs.
+    cleanup_stale_cli_install_dirs(&opts.temp_parent, STALE_CLI_INSTALL_DIR_MIN_AGE);
 
     // Declared before the child so it drops last: a running interpreter (its cwd is the scratch
     // dir) is gone before the dir is removed — on success, error, cancel, timeout and panic alike.
@@ -4354,6 +4405,36 @@ mod installer_tests {
             select_installer_interpreter(&[], &["powershell", "pwsh"], "powershell.exe", |_| false, |_| None),
             PathBuf::from("powershell.exe")
         );
+    }
+
+    #[test]
+    fn cleanup_stale_cli_install_dirs_removes_only_old_cli_install_dirs() {
+        let dir = TempDirGuard(
+            std::env::temp_dir().join(format!("tp-stale-cli-inst-{}-{}", std::process::id(), random_hex_suffix())),
+        );
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let stale = dir.0.join("cli-install-0123456789abcdef0123456789abcdef");
+        let other = dir.0.join("codex-login-0123456789abcdef");
+        let non_hex = dir.0.join("cli-install-user-notes");
+        let plain_file = dir.0.join("cli-install-abcdef01");
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::write(stale.join("install.sh"), b"echo hi").unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::create_dir_all(&non_hex).unwrap();
+        std::fs::write(&plain_file, b"file").unwrap();
+
+        // Young directories (min_age = 1 hour) are kept.
+        assert_eq!(cleanup_stale_cli_install_dirs(&dir.0, std::time::Duration::from_secs(3600)), 0);
+        assert!(stale.is_dir());
+
+        // With min_age = 0, only the matching cli-install-<hex> directory is removed.
+        assert_eq!(cleanup_stale_cli_install_dirs(&dir.0, std::time::Duration::ZERO), 1);
+        assert!(!stale.exists(), "stale cli-install-* dir must be removed");
+        assert!(other.is_dir(), "unrelated codex-login-* dir must stay");
+        assert!(non_hex.is_dir(), "non-hex cli-install-* dir must stay");
+        assert!(plain_file.is_file(), "regular file must stay");
+        // Missing parent is a quiet no-op.
+        assert_eq!(cleanup_stale_cli_install_dirs(&dir.0.join("missing"), std::time::Duration::ZERO), 0);
     }
     use std::ffi::OsString;
 
