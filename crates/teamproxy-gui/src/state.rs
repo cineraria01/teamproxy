@@ -3234,7 +3234,12 @@ impl AppState {
                 Task::none()
             }
             Message::StartBrowserLogin => {
-                if self.add_modal.as_ref().is_none_or(|m| matches!(m.flow, LoginFlowState::Waiting { .. })) {
+                if self.busy_action.is_some()
+                    || self
+                        .add_modal
+                        .as_ref()
+                        .is_none_or(|m| matches!(m.flow, LoginFlowState::Waiting { .. }))
+                {
                     return Task::none();
                 }
                 // A login that needs the CLI (Agy without a custom OAuth client) cannot start
@@ -8006,5 +8011,23 @@ mod tests {
             off_msg.contains("고정 API 키") && off_msg.contains("비활성화"),
             "disable toast must accurately reflect core behavior: {off_msg}"
         );
+    }
+
+    #[test]
+    fn start_browser_login_is_ignored_while_busy_action_runs() {
+        let mut st = AppState::initial();
+        st.apply_snapshot(1, sample_snapshot(PoolKind::Anthropic));
+        let _ = st.update(Message::OpenAddAccountModal);
+        st.busy_action = Some("기존 CLI 로그인 가져오는 중...".to_string());
+        st.modal_busy_owned = true;
+
+        let _ = st.update(Message::StartBrowserLogin);
+
+        assert_eq!(
+            st.add_modal.as_ref().unwrap().flow,
+            LoginFlowState::Idle,
+            "StartBrowserLogin must be ignored while busy_action is active"
+        );
+        assert!(st.active_login_handle.is_none());
     }
 }

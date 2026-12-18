@@ -68,18 +68,19 @@ pub fn add_account_modal<'a>(
     let body = if modal.pool == PoolKind::Gateway {
         gateway_add_body(mode, modal, busy)
     } else {
+        let can_switch_tab = can_switch_modal_tab(is_waiting, busy.is_some());
         let mut tabs = row![
             button(text("① 브라우저 로그인").size(12))
                 .padding([7, 12])
                 .style(theme::btn_tab(mode, modal.tab == AddAccountTab::Browser))
                 .on_press_maybe(
-                    (!is_waiting).then_some(Message::SetAddAccountTab(AddAccountTab::Browser)),
+                    can_switch_tab.then_some(Message::SetAddAccountTab(AddAccountTab::Browser)),
                 ),
             button(text("② 기존 CLI 가져오기").size(12))
                 .padding([7, 12])
                 .style(theme::btn_tab(mode, modal.tab == AddAccountTab::Import))
                 .on_press_maybe(
-                    (!is_waiting).then_some(Message::SetAddAccountTab(AddAccountTab::Import)),
+                    can_switch_tab.then_some(Message::SetAddAccountTab(AddAccountTab::Import)),
                 ),
         ]
         .spacing(8);
@@ -90,7 +91,7 @@ pub fn add_account_modal<'a>(
                     .padding([7, 12])
                     .style(theme::btn_tab(mode, modal.tab == AddAccountTab::ApiKey))
                     .on_press_maybe(
-                        (!is_waiting).then_some(Message::SetAddAccountTab(AddAccountTab::ApiKey)),
+                        can_switch_tab.then_some(Message::SetAddAccountTab(AddAccountTab::ApiKey)),
                     ),
             );
         }
@@ -100,12 +101,12 @@ pub fn add_account_modal<'a>(
             .unwrap_or(LoginPreflight::NotNeeded);
         let login_allowed = preflight.login_allowed();
         let body: Element<'a, Message> = match modal.tab {
-            AddAccountTab::Browser => browser_login_tab(mode, modal, login_allowed),
+            AddAccountTab::Browser => browser_login_tab(mode, modal, login_allowed, busy.is_some()),
             AddAccountTab::Import => import_tab(mode, modal, busy),
             AddAccountTab::ApiKey if modal.api_key_tab_available() => {
                 api_key_tab(mode, modal, busy)
             }
-            AddAccountTab::ApiKey => browser_login_tab(mode, modal, login_allowed),
+            AddAccountTab::ApiKey => browser_login_tab(mode, modal, login_allowed, busy.is_some()),
         };
 
         let mut col = column![].spacing(14);
@@ -248,10 +249,19 @@ fn error_box<'a>(mode: AppThemeMode, message: String) -> Element<'a, Message> {
         .into()
 }
 
+fn can_switch_modal_tab(is_waiting: bool, busy: bool) -> bool {
+    !is_waiting && !busy
+}
+
+fn can_start_browser_login(login_allowed: bool, busy: bool) -> bool {
+    login_allowed && !busy
+}
+
 /// Enter in a field of the browser-login tab starts the login (or retries after an error);
-/// while a login is already waiting it does nothing.
-fn browser_login_submit(modal: &AddAccountModalState) -> Option<Message> {
-    (!matches!(modal.flow, LoginFlowState::Waiting { .. })).then_some(Message::StartBrowserLogin)
+/// while a login is already waiting or another submission is busy, it does nothing.
+fn browser_login_submit(modal: &AddAccountModalState, busy: bool) -> Option<Message> {
+    (!busy && !matches!(modal.flow, LoginFlowState::Waiting { .. }))
+        .then_some(Message::StartBrowserLogin)
 }
 
 /// Preflight card at the top of the add-account modal when the pool's CLI is missing (or was
@@ -342,11 +352,18 @@ fn browser_login_tab<'a>(
     mode: AppThemeMode,
     modal: &'a AddAccountModalState,
     login_allowed: bool,
+    busy: bool,
 ) -> Element<'a, Message> {
     let p = theme::palette(mode);
+    let can_start = can_start_browser_login(login_allowed, busy);
     let mut col = column![
         account_name_label(modal, "계정 이름 (비워 두면 자동 번호 부여)", p.text_muted),
-        account_name_input(mode, modal, "예: claude-1", browser_login_submit(modal)),
+        account_name_input(
+            mode,
+            modal,
+            "예: claude-1",
+            browser_login_submit(modal, busy),
+        ),
     ]
     .spacing(10);
 
@@ -376,7 +393,7 @@ fn browser_login_tab<'a>(
                     button(text("브라우저로 로그인 시작").size(14))
                         .padding([10, 20])
                         .style(theme::btn_primary(mode))
-                        .on_press_maybe(login_allowed.then_some(Message::StartBrowserLogin)),
+                        .on_press_maybe(can_start.then_some(Message::StartBrowserLogin)),
                 ]
                 .align_y(Alignment::Center),
             );
@@ -469,7 +486,7 @@ fn browser_login_tab<'a>(
                     button(text("다시 시도").size(13))
                         .padding([9, 18])
                         .style(theme::btn_primary(mode))
-                        .on_press_maybe(login_allowed.then_some(Message::StartBrowserLogin)),
+                        .on_press_maybe(can_start.then_some(Message::StartBrowserLogin)),
                 ],
             );
         }
@@ -681,16 +698,31 @@ mod tests {
     #[test]
     fn enter_starts_a_browser_login_only_when_none_is_waiting() {
         let mut modal = AddAccountModalState::new(PoolKind::Anthropic, "claude-1".to_string(), 1);
-        assert!(matches!(browser_login_submit(&modal), Some(Message::StartBrowserLogin)));
+        assert!(matches!(browser_login_submit(&modal, false), Some(Message::StartBrowserLogin)));
+        assert!(browser_login_submit(&modal, true).is_none());
         modal.flow = LoginFlowState::Waiting {
             auth_url: None,
             user_code: None,
             supports_manual_code: true,
             status_text: String::new(),
         };
-        assert!(browser_login_submit(&modal).is_none());
+        assert!(browser_login_submit(&modal, false).is_none());
         modal.flow = LoginFlowState::Error("x".to_string());
-        assert!(matches!(browser_login_submit(&modal), Some(Message::StartBrowserLogin)));
+        assert!(matches!(browser_login_submit(&modal, false), Some(Message::StartBrowserLogin)));
+        assert!(browser_login_submit(&modal, true).is_none());
+    }
+
+    #[test]
+    fn modal_tab_switch_and_browser_login_disable_while_busy() {
+        assert!(can_switch_modal_tab(false, false));
+        assert!(!can_switch_modal_tab(false, true));
+        assert!(!can_switch_modal_tab(true, false));
+        assert!(!can_switch_modal_tab(true, true));
+
+        assert!(can_start_browser_login(true, false));
+        assert!(!can_start_browser_login(true, true));
+        assert!(!can_start_browser_login(false, false));
+        assert!(!can_start_browser_login(false, true));
     }
 
     use crate::backend::LoginStreamEvent;
