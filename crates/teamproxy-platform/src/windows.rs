@@ -1,12 +1,14 @@
 #![cfg(target_os = "windows")]
 
 use crate::windows_render::{
-    cmd_env_value, collect_task_tree_pids, encode_utf16le_bom, format_task_user_from_env,
-    is_teamproxy_multicall_shim, parse_task_state, parse_whoami_sid, parse_win_process,
-    parse_win_process_table, render_multicall_shim, render_server_cmd, render_server_vbs,
-    render_task_xml, stop_windows_service_with, task_state_query, win_process_query,
-    win_process_table_query, win_start_token, win_start_token_for, TaskState, WinProcessInfo,
-    WindowsStopRunner,
+    cmd_env_value, collect_task_tree_pids, encode_powershell_encoded_command, encode_utf16le_bom,
+    format_task_user_from_env, is_supervised_server_cmd, is_teamproxy_multicall_shim,
+    parse_scheduled_service_membership, parse_task_state, parse_whoami_sid, parse_win_process,
+    parse_win_process_table, render_detached_service_handover_ps, render_multicall_shim,
+    render_server_cmd, render_server_vbs, render_task_xml, scheduled_service_membership_query,
+    stop_windows_service_with, task_state_query, upgrade_existing_server_cmd, upgrade_server_cmd,
+    win_process_query, win_process_table_query, win_start_token, win_start_token_for, TaskState,
+    WinProcessInfo, WindowsStopRunner,
 };
 use crate::{ProcessIdentity, ServiceConfig, ServiceStatus};
 use anyhow::{anyhow, Context, Result};
@@ -298,6 +300,16 @@ pub fn service_stop(label: &str) -> Result<()> {
 
 pub fn service_restart(label: &str) -> Result<()> {
     service_stop(label)?;
+    let cmd_path = local_app_data()
+        .join("teamproxy")
+        .join(format!("{label}-server.cmd"));
+    if let Ok(existing) = fs::read_to_string(&cmd_path) {
+        if !is_supervised_server_cmd(&existing) {
+            if let Some(upgraded) = upgrade_existing_server_cmd(&existing, label) {
+                let _ = write_atomic_file(&cmd_path, upgraded.as_bytes(), false);
+            }
+        }
+    }
     // Task XML sets `<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>`; wait until
     // Task Scheduler transitions out of `Running` so `schtasks /Run` is never silently ignored.
     for _ in 0..50 {
@@ -307,6 +319,72 @@ pub fn service_restart(label: &str) -> Result<()> {
         thread::sleep(Duration::from_millis(100));
     }
     service_start(label)
+}
+
+fn system_powershell_exe() -> PathBuf {
+    if let Some(root) = std::env::var_os("SystemRoot").or_else(|| std::env::var_os("WINDIR")) {
+        let candidate = PathBuf::from(root)
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from("powershell.exe")
+}
+
+pub fn detect_current_scheduled_service(pool: &str) -> Option<String> {
+    let label = default_service_label(pool);
+    let query = scheduled_service_membership_query(&label);
+    let out = hidden_command(system_powershell_exe())
+        .args(["-NoProfile", "-NonInteractive", "-Command", &query])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let dir = local_app_data().join("teamproxy");
+    parse_scheduled_service_membership(
+        &String::from_utf8_lossy(&out.stdout),
+        std::process::id(),
+        &dir,
+        &label,
+    )
+    .then_some(label)
+}
+
+pub fn hand_over_service_restart(fallback: &ServiceConfig) -> Result<()> {
+    let dir = local_app_data().join("teamproxy");
+    fs::create_dir_all(&dir)?;
+    let cmd_path = dir.join(format!("{}-server.cmd", fallback.label));
+    let new_cmd = match fs::read_to_string(&cmd_path) {
+        Ok(existing) => upgrade_server_cmd(&existing, fallback)?,
+        Err(_) => render_server_cmd(fallback)?,
+    };
+    let self_pid = std::process::id();
+    let staged_path = dir.join(format!(".{}-server.cmd.next-{self_pid}", fallback.label));
+    write_atomic_file(&staged_path, new_cmd.as_bytes(), false)?;
+
+    let ps_script =
+        render_detached_service_handover_ps(self_pid, &dir, &fallback.label, &staged_path, &cmd_path);
+    let encoded = encode_powershell_encoded_command(&ps_script);
+    let spawn_res = Command::new(system_powershell_exe())
+        .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
+        .creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    if let Err(err) = spawn_res {
+        let _ = fs::remove_file(&staged_path);
+        return Err(anyhow!(err).context(format!(
+            "failed to spawn detached scheduled-task handover for {}",
+            fallback.label
+        )));
+    }
+    Ok(())
 }
 
 pub fn read_keychain_secret(service: &str, account: &str) -> Result<Option<String>> {

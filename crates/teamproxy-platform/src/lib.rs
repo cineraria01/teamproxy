@@ -1021,6 +1021,21 @@ pub fn service_restart(label: &str) -> Result<()> {
     imp::service_restart(label)
 }
 
+/// When the current server process lacks an explicit supervisor environment variable (such as an
+/// already-installed Windows Scheduled Task still running an older one-shot `{label}-server.cmd`),
+/// return `Some(label)` if this process is running inside `pool`'s active OS scheduled service.
+/// Always `None` on macOS and Linux, where `launchd` and `systemd` expose environment markers.
+pub fn detect_current_scheduled_service(pool: &str) -> Option<String> {
+    imp::detect_current_scheduled_service(pool)
+}
+
+/// Hand over a drained server running under an older one-shot OS scheduled service wrapper to the
+/// swapped binary: rewrites the wrapper to the supervised-loop layout and restarts the OS service
+/// from a detached helper process so the drained server can exit cleanly.
+pub fn hand_over_service_restart(fallback: &ServiceConfig) -> Result<()> {
+    imp::hand_over_service_restart(fallback)
+}
+
 /// Read a secret from the OS keychain / secret store (macOS Keychain, Linux secret-tool/file, Windows secret file).
 pub fn read_keychain_secret(service: &str, account: &str) -> Result<Option<String>> {
     imp::read_keychain_secret(service, account)

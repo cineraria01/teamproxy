@@ -563,6 +563,14 @@ pub fn service_restart(label: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn detect_current_scheduled_service(_pool: &str) -> Option<String> {
+    None
+}
+
+pub fn hand_over_service_restart(fallback: &ServiceConfig) -> Result<()> {
+    service_restart(&fallback.label)
+}
+
 pub fn read_keychain_secret(service: &str, account: &str) -> Result<Option<String>> {
     let out = Command::new("/usr/bin/security")
         .args(["find-generic-password", "-s", service, "-a", account, "-w"])

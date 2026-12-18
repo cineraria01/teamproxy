@@ -193,6 +193,19 @@ pub trait LifecycleOps: Send + Sync {
     fn default_config_path(&self, pool: PoolKind) -> PathBuf;
     fn service_stop(&self, label: &str) -> anyhow::Result<()>;
     fn service_restart(&self, label: &str) -> anyhow::Result<()>;
+    /// Hand over a drained server running under an older one-shot OS scheduled-service wrapper:
+    /// rewrites the wrapper to the supervised-loop layout and restarts the OS service from a
+    /// detached helper so the drained server can exit cleanly.
+    fn hand_over_service_restart(
+        &self,
+        pool: PoolKind,
+        label: &str,
+        config_path: &Path,
+        launch: &ServerLaunch,
+    ) -> anyhow::Result<()> {
+        let _ = (pool, config_path, launch);
+        self.service_restart(label)
+    }
     fn detect_legacy(&self, pool: PoolKind) -> Vec<LegacyService>;
     fn stop_legacy(&self, pool: PoolKind) -> anyhow::Result<Vec<LegacyService>>;
     fn restart_legacy(&self, pool: PoolKind) -> anyhow::Result<Vec<LegacyService>>;
@@ -299,6 +312,32 @@ impl LifecycleOps for SystemOps {
     }
     fn service_restart(&self, label: &str) -> anyhow::Result<()> {
         teamproxy_platform::service_restart(label)
+    }
+    fn hand_over_service_restart(
+        &self,
+        pool: PoolKind,
+        label: &str,
+        config_path: &Path,
+        launch: &ServerLaunch,
+    ) -> anyhow::Result<()> {
+        let fallback = ServiceConfig {
+            pool: pool.pool_key().to_string(),
+            label: label.to_string(),
+            program: launch.cli_bin.clone(),
+            args: teamproxy_core::lifecycle::service_program_args(pool, config_path),
+            env: vec![
+                (
+                    "TEAMCLAUDE_CONFIG".to_string(),
+                    config_path.to_string_lossy().to_string(),
+                ),
+                (
+                    "TEAMCLAUDE_PROVIDER".to_string(),
+                    pool.as_provider_str().to_string(),
+                ),
+            ],
+            log_path: server_log_path(pool),
+        };
+        teamproxy_platform::hand_over_service_restart(&fallback)
     }
     fn detect_legacy(&self, pool: PoolKind) -> Vec<LegacyService> {
         teamproxy_platform::detect_legacy_services(pool.pool_key())

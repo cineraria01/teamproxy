@@ -48,9 +48,12 @@ const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 pub enum Supervision {
     /// Restarted by its supervisor after `exit(0)`; names the evidence (the env key).
     Supervisor(&'static str),
+    /// Running inside an installed OS scheduled service whose runner script predates
+    /// `TEAMPROXY_SUPERVISED` (an older one-shot Windows `{label}-server.cmd`).
+    ScheduledService(String),
     /// A background daemon the lifecycle spawned (`TEAMPROXY_DAEMON_CHILD=1`).
     DaemonChild,
-    /// Nobody would bring it back (a foreground terminal run, a Windows logon task).
+    /// Nobody would bring it back (a foreground terminal run).
     Unsupervised,
 }
 
@@ -58,7 +61,9 @@ impl Supervision {
     /// Classify into the persisted `.server.json` / `/teamproxy/status` supervision value.
     pub fn to_server_supervision(&self) -> ServerSupervision {
         match self {
-            Supervision::Supervisor(_) => ServerSupervision::Supervisor,
+            Supervision::Supervisor(_) | Supervision::ScheduledService(_) => {
+                ServerSupervision::Supervisor
+            }
             Supervision::DaemonChild => ServerSupervision::DaemonChild,
             Supervision::Unsupervised => ServerSupervision::Unsupervised,
         }
@@ -72,11 +77,26 @@ pub fn pool_service_labels(pool: PoolKind) -> Vec<String> {
     labels
 }
 
-/// Measured supervision of the current server process from its own environment.
+/// Measured supervision of the current server process from its own environment, falling back to
+/// OS scheduled-service ancestry when no explicit env marker is present (e.g. an already-installed
+/// Windows Scheduled Task still running an older one-shot `{label}-server.cmd`).
 pub fn current_process_supervision(pool: PoolKind) -> Supervision {
     use std::io::IsTerminal as _;
     let labels = pool_service_labels(pool);
-    supervision_from_env(|k| std::env::var(k).ok(), std::io::stdin().is_terminal(), &labels)
+    let env_sup = supervision_from_env(
+        |k| std::env::var(k).ok(),
+        std::io::stdin().is_terminal(),
+        &labels,
+    );
+    if env_sup != Supervision::Unsupervised {
+        return env_sup;
+    }
+    classify_supervision(
+        |_| None,
+        true,
+        &labels,
+        teamproxy_platform::detect_current_scheduled_service(pool.pool_key()),
+    )
 }
 
 /// Environment keys inspected when reading another running process's supervision fallback
@@ -99,7 +119,9 @@ pub fn supervision_from_process_env(pool: PoolKind, env: &[(String, String)]) ->
         true,
         &labels,
     ) {
-        Supervision::Supervisor(_) => Some(ServerSupervision::Supervisor),
+        Supervision::Supervisor(_) | Supervision::ScheduledService(_) => {
+            Some(ServerSupervision::Supervisor)
+        }
         Supervision::DaemonChild => Some(ServerSupervision::DaemonChild),
         Supervision::Unsupervised => None,
     }
@@ -134,11 +156,33 @@ pub fn supervision_from_env(
     Supervision::Unsupervised
 }
 
+/// [`Supervision`] combining environment markers with OS scheduled-service ancestry fallback:
+/// explicit environment markers (`TEAMPROXY_SUPERVISED`, `TEAMPROXY_DAEMON_CHILD=1`, matching
+/// `XPC_SERVICE_NAME`, terminal-less `INVOCATION_ID`) always win; only when none is set does an
+/// active OS scheduled service (`scheduled_service`) classify the process as
+/// [`Supervision::ScheduledService`].
+pub fn classify_supervision(
+    get: impl Fn(&str) -> Option<String>,
+    stdin_is_terminal: bool,
+    service_labels: &[String],
+    scheduled_service: Option<String>,
+) -> Supervision {
+    match supervision_from_env(get, stdin_is_terminal, service_labels) {
+        Supervision::Unsupervised => scheduled_service
+            .map(Supervision::ScheduledService)
+            .unwrap_or(Supervision::Unsupervised),
+        explicit => explicit,
+    }
+}
+
 /// What the server does once drained for an upgrade.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HandOver {
     /// Exit 0; the supervisor starts the new binary.
     ExitForSupervisor,
+    /// Spawn a detached helper that rewrites the service wrapper to the supervised loop form and
+    /// restarts the OS scheduled service (`schtasks /End` → `schtasks /Run`), then exit 0.
+    RestartService(String),
     /// Start a new background daemon from the new binary (same pool, config and overrides), then exit.
     RespawnDaemon,
 }
@@ -160,6 +204,7 @@ pub fn plan_handover(
     }
     match supervision {
         Supervision::Supervisor(_) => Ok(HandOver::ExitForSupervisor),
+        Supervision::ScheduledService(label) => Ok(HandOver::RestartService(label.clone())),
         Supervision::DaemonChild => Ok(HandOver::RespawnDaemon),
         Supervision::Unsupervised => {
             Err("감독자 없이 실행 중이라 자동 재기동을 하지 않습니다(직접 다시 실행하세요)".into())
@@ -1021,5 +1066,77 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn windows_scheduled_service_supervision_and_handover_plan() {
+        let win_target = SelfUpdateTarget::WindowsDesktop {
+            install_dir: PathBuf::from(r"C:\Users\u\AppData\Local\Programs\TeamProxy"),
+            has_gui: true,
+            has_cli: true,
+            arch: "x64".into(),
+        };
+        let labels = vec!["teamgateway".to_string()];
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| pairs.iter().find(|(key, _)| *key == k).map(|(_, v)| v.to_string())
+        };
+
+        // 1. New supervised loop `.cmd`: sets `TEAMPROXY_SUPERVISED=1` → ExitForSupervisor.
+        let new_cmd_sup = classify_supervision(
+            env(&[(SUPERVISED_ENV, "1")]),
+            false,
+            &labels,
+            Some("teamgateway".into()),
+        );
+        assert_eq!(new_cmd_sup, Supervision::Supervisor(SUPERVISED_ENV));
+        assert_eq!(new_cmd_sup.to_server_supervision(), ServerSupervision::Supervisor);
+        assert_eq!(
+            plan_handover(&new_cmd_sup, false, &win_target),
+            Ok(HandOver::ExitForSupervisor)
+        );
+
+        // 2. Legacy one-shot `.cmd` under Task Scheduler: no env marker, but scheduled_service
+        // ancestry proves Task Scheduler owns this process → ScheduledService + RestartService.
+        let legacy_cmd_sup = classify_supervision(
+            env(&[]),
+            false,
+            &labels,
+            Some("teamgateway".into()),
+        );
+        assert_eq!(
+            legacy_cmd_sup,
+            Supervision::ScheduledService("teamgateway".into())
+        );
+        assert_eq!(
+            legacy_cmd_sup.to_server_supervision(),
+            ServerSupervision::Supervisor
+        );
+        assert_eq!(
+            plan_handover(&legacy_cmd_sup, false, &win_target),
+            Ok(HandOver::RestartService("teamgateway".into()))
+        );
+        assert!(
+            plan_handover(&legacy_cmd_sup, true, &win_target).is_err(),
+            "TEAMPROXY_DISABLE_AUTO_UPDATE still holds RestartService"
+        );
+
+        // 3. A daemon child spawned with `TEAMPROXY_DAEMON_CHILD=1` stays DaemonChild.
+        let daemon_sup = classify_supervision(
+            env(&[(DAEMON_CHILD_ENV, "1")]),
+            false,
+            &labels,
+            Some("teamgateway".into()),
+        );
+        assert_eq!(daemon_sup, Supervision::DaemonChild);
+        assert_eq!(
+            plan_handover(&daemon_sup, false, &win_target),
+            Ok(HandOver::RespawnDaemon)
+        );
+
+        // 4. Foreground manual server on Windows (no env marker, no scheduled task ancestry).
+        let fg_sup = classify_supervision(env(&[]), true, &labels, None);
+        assert_eq!(fg_sup, Supervision::Unsupervised);
+        assert_eq!(fg_sup.to_server_supervision(), ServerSupervision::Unsupervised);
+        assert!(plan_handover(&fg_sup, false, &win_target).is_err());
     }
 }

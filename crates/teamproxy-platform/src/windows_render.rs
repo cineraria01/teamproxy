@@ -58,10 +58,25 @@ pub(crate) const TASK_RESTART_INTERVAL_MINUTES: u64 = 1;
 /// `windows::SUPERVISOR_RESTART_INTERVAL`.
 pub(crate) const TASK_RESTART_INTERVAL_SECS: u64 = TASK_RESTART_INTERVAL_MINUTES * 60;
 
-/// Server wrapper the task runs: keeps one old log of up to 10 MB, runs the server, returns its exit code.
+/// Environment marker telling the server process a supervisor loop restarts it on `exit(0)`.
+pub(crate) const SUPERVISED_ENV_KEY: &str = "TEAMPROXY_SUPERVISED";
+
+/// Server wrapper the task runs: marks `TEAMPROXY_SUPERVISED=1`, rotates logs up to 10 MB on each
+/// launch, immediately respawns on clean `exit(0)` (post-update hand-over), and backs off for
+/// [`TASK_RESTART_INTERVAL_SECS`] before retrying after any non-zero exit.
 pub(crate) fn render_server_cmd(config: &ServiceConfig) -> Result<String> {
     // Runs in its own hidden console, so the code page change needs no restore.
-    let mut cmd_body = format!("@echo off\r\n{CMD_UTF8_CODEPAGE}{CMD_SETLOCAL}");
+    // Clear any inherited literal `ERRORLEVEL` variable so `%ERRORLEVEL%` always reads cmd's dynamic exit code.
+    let mut cmd_body = format!(
+        "@echo off\r\n{CMD_UTF8_CODEPAGE}{CMD_SETLOCAL}set \"ERRORLEVEL=\"\r\n"
+    );
+    let has_supervised_env = config
+        .env
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case(SUPERVISED_ENV_KEY));
+    if !has_supervised_env {
+        cmd_body.push_str(&format!("set \"{SUPERVISED_ENV_KEY}=1\"\r\n"));
+    }
     for (k, v) in &config.env {
         if k.is_empty() || k.contains('=') {
             bail!("invalid service environment variable name: {k:?}");
@@ -76,6 +91,7 @@ pub(crate) fn render_server_cmd(config: &ServiceConfig) -> Result<String> {
         "set \"LOG={}\"\r\n",
         cmd_quoted(&config.log_path.to_string_lossy(), "service log path")?
     ));
+    cmd_body.push_str(":loop\r\n");
     cmd_body.push_str(
         "if exist \"%LOG%\" for %%F in (\"%LOG%\") do if %%~zF GTR 10485760 move /y \"%LOG%\" \"%LOG%.1\" >nul\r\n",
     );
@@ -86,13 +102,145 @@ pub(crate) fn render_server_cmd(config: &ServiceConfig) -> Result<String> {
         .map(|a| Ok(format!("\"{}\"", cmd_literal(&a.replace('"', "\"\""))?)))
         .collect::<Result<Vec<_>>>()?
         .join(" ");
-    // `call` reads ERRORLEVEL after the server exits; a bare `exit /b` ends 0 under `cmd /c`.
+    let program = cmd_quoted(&config.program.to_string_lossy(), "server program path")?;
+    if args.is_empty() {
+        cmd_body.push_str(&format!("\"{program}\" >> \"%LOG%\" 2>&1\r\n"));
+    } else {
+        cmd_body.push_str(&format!("\"{program}\" {args} >> \"%LOG%\" 2>&1\r\n"));
+    }
+    cmd_body.push_str("if \"%ERRORLEVEL%\"==\"0\" goto loop\r\n");
     cmd_body.push_str(&format!(
-        "\"{}\" {} >> \"%LOG%\" 2>&1 & call exit /b %%ERRORLEVEL%%\r\n",
-        cmd_quoted(&config.program.to_string_lossy(), "server program path")?,
-        args,
+        "powershell -NoProfile -NonInteractive -Command \"Start-Sleep -Seconds {TASK_RESTART_INTERVAL_SECS}\" >nul 2>nul\r\n\
+         goto loop\r\n"
     ));
     Ok(cmd_body)
+}
+
+/// `true` when `cmd` is already a supervised-loop server `.cmd` (`TEAMPROXY_SUPERVISED` enabled +
+/// `:loop` / `goto loop`).
+pub(crate) fn is_supervised_server_cmd(cmd: &str) -> bool {
+    let supervised = cmd_env_value(cmd, SUPERVISED_ENV_KEY)
+        .is_some_and(|v| !v.trim().is_empty() && v.trim() != "0");
+    let has_loop_label = cmd.lines().any(|l| l.trim().eq_ignore_ascii_case(":loop"));
+    let has_goto_loop = cmd
+        .lines()
+        .any(|l| l.trim().eq_ignore_ascii_case("goto loop"));
+    supervised && has_loop_label && has_goto_loop
+}
+
+fn parse_cmd_set_entries(cmd: &str) -> Vec<(String, String)> {
+    let mut entries = Vec::new();
+    for line in cmd.lines() {
+        let line = line.trim();
+        let Some(head) = line.get(..5) else { continue };
+        if !head.eq_ignore_ascii_case("set \"") || !line.ends_with('"') || line.len() < 6 {
+            continue;
+        }
+        let Some((k, v)) = line[5..line.len() - 1].split_once('=') else {
+            continue;
+        };
+        let key = k.replace("%%", "%");
+        if key.is_empty() {
+            continue;
+        }
+        entries.push((key, v.replace("%%", "%")));
+    }
+    entries
+}
+
+/// Parse the `"<program>" "<arg1>" ...` tokens preceding `>> "%LOG%"` in a server `.cmd` execution line.
+pub(crate) fn parse_server_cmd_invocation(cmd: &str) -> Option<(PathBuf, Vec<String>)> {
+    let exec_part = cmd.lines().find_map(|line| {
+        let trimmed = line.trim();
+        let idx = trimmed.find(">> \"%LOG%\"")?;
+        Some(trimmed[..idx].trim())
+    })?;
+    let mut tokens = Vec::new();
+    let mut chars = exec_part.chars().peekable();
+    while let Some(&ch) = chars.peek() {
+        if ch.is_ascii_whitespace() {
+            chars.next();
+            continue;
+        }
+        if ch == '"' {
+            chars.next();
+            let mut tok = String::new();
+            let mut closed = false;
+            while let Some(c) = chars.next() {
+                if c == '"' {
+                    if chars.peek() == Some(&'"') {
+                        chars.next();
+                        tok.push('"');
+                    } else {
+                        closed = true;
+                        break;
+                    }
+                } else {
+                    tok.push(c);
+                }
+            }
+            if !closed {
+                return None;
+            }
+            tokens.push(tok.replace("%%", "%"));
+        } else {
+            let mut tok = String::new();
+            while let Some(&c) = chars.peek() {
+                if c.is_ascii_whitespace() {
+                    break;
+                }
+                tok.push(c);
+                chars.next();
+            }
+            tokens.push(tok.replace("%%", "%"));
+        }
+    }
+    let program = tokens.first()?.clone();
+    if program.is_empty() {
+        return None;
+    }
+    Some((PathBuf::from(program), tokens.into_iter().skip(1).collect()))
+}
+
+/// Upgrade an existing `{label}-server.cmd` (including older one-shot wrappers) to the current
+/// supervised-loop layout in place, preserving its recorded program, arguments, environment
+/// variables, and `LOG` path. Returns `None` if `old_cmd` lacks a parseable server command line
+/// or `LOG` path.
+pub(crate) fn upgrade_existing_server_cmd(old_cmd: &str, label: &str) -> Option<String> {
+    let (program, args) = parse_server_cmd_invocation(old_cmd)?;
+    let mut env = Vec::new();
+    let mut log_path: Option<PathBuf> = None;
+    for (k, v) in parse_cmd_set_entries(old_cmd) {
+        if k.eq_ignore_ascii_case("LOG") {
+            if !v.is_empty() {
+                log_path = Some(PathBuf::from(v));
+            }
+        } else if k.eq_ignore_ascii_case("ERRORLEVEL")
+            || k.eq_ignore_ascii_case(SUPERVISED_ENV_KEY)
+        {
+            continue;
+        } else {
+            env.push((k, v));
+        }
+    }
+    let cfg = ServiceConfig {
+        pool: String::new(),
+        label: label.to_string(),
+        program,
+        args,
+        env,
+        log_path: log_path?,
+    };
+    render_server_cmd(&cfg).ok()
+}
+
+/// Rewrite `old_cmd` into the current supervised-loop `.cmd`, preserving its recorded invocation
+/// and environment when parseable, or falling back to `render_server_cmd(fallback)` otherwise.
+pub(crate) fn upgrade_server_cmd(old_cmd: &str, fallback: &ServiceConfig) -> Result<String> {
+    if let Some(upgraded) = upgrade_existing_server_cmd(old_cmd, &fallback.label) {
+        return Ok(upgraded);
+    }
+    render_server_cmd(fallback)
 }
 
 /// Value of `key` from the `set "KEY=VALUE"` lines of a rendered server `.cmd` (the inverse of
@@ -184,6 +332,36 @@ pub(crate) fn encode_utf16le_bom(text: &str) -> Vec<u8> {
     out.extend_from_slice(&[0xFF, 0xFE]);
     for unit in text.encode_utf16() {
         out.extend_from_slice(&unit.to_le_bytes());
+    }
+    out
+}
+
+/// Encode a PowerShell script as UTF-16LE Base64 (no BOM) for `powershell.exe -EncodedCommand`,
+/// eliminating every command-line quote/escape hazard across `CreateProcessW`.
+pub(crate) fn encode_powershell_encoded_command(script: &str) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut bytes = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
     }
     out
 }
@@ -449,6 +627,165 @@ pub(crate) fn collect_task_tree_pids(
     targets
 }
 
+/// `true` when `target_pid` (or one of its ancestors up to 32 hops) executes `label`'s scheduled
+/// task `.vbs` or `.cmd` script under `dir`.
+pub(crate) fn process_runs_under_task_scripts(
+    target_pid: u32,
+    rows: &[WinProcessRow],
+    dir: &Path,
+    label: &str,
+) -> bool {
+    if target_pid == 0 {
+        return false;
+    }
+    let mut cur = target_pid;
+    let mut visited = Vec::with_capacity(32);
+    for _ in 0..32 {
+        if visited.contains(&cur) {
+            return false;
+        }
+        visited.push(cur);
+        let Some(row) = rows.iter().find(|r| r.pid == cur) else {
+            return false;
+        };
+        if command_mentions_task_script(&row.command, dir, label) {
+            return true;
+        }
+        if row.ppid == 0 || row.ppid == cur {
+            return false;
+        }
+        cur = row.ppid;
+    }
+    false
+}
+
+/// Single PowerShell query checking whether scheduled task `label` is both `Enabled` and
+/// `Running`, and — only when it is — emitting the Win32 process table so Rust can verify
+/// whether the current server PID descends from that task's `.vbs`/`.cmd` wrapper.
+pub(crate) fn scheduled_service_membership_query(label: &str) -> String {
+    format!(
+        "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); \
+         $t = Get-ScheduledTask -TaskPath '\\' -TaskName {} -ErrorAction SilentlyContinue | Select-Object -First 1; \
+         if ($t -and $t.Settings.Enabled -and ([string]$t.State -eq 'Running')) {{ \
+           Write-Output 'TASK|1'; \
+           Get-CimInstance Win32_Process | ForEach-Object {{ Write-Output \"$($_.ProcessId)|$($_.ParentProcessId)|$($_.CommandLine)\" }} \
+         }} else {{ Write-Output 'TASK|0' }}",
+        ps_literal(label)
+    )
+}
+
+/// Parse the output of [`scheduled_service_membership_query`] and return `true` iff the task is
+/// enabled + running and `self_pid` runs under `label`'s `.vbs`/`.cmd` script in `dir`.
+pub(crate) fn parse_scheduled_service_membership(
+    stdout: &str,
+    self_pid: u32,
+    dir: &Path,
+    label: &str,
+) -> bool {
+    let mut lines = stdout.lines().map(str::trim).filter(|l| !l.is_empty());
+    if lines.next() != Some("TASK|1") {
+        return false;
+    }
+    let rest: String = lines.collect::<Vec<_>>().join("\n");
+    let rows = parse_win_process_table(&rest);
+    process_runs_under_task_scripts(self_pid, &rows, dir, label)
+}
+
+/// PowerShell script run by the detached helper process during `HandOver::RestartService`
+/// (legacy one-shot `.cmd` → supervised-loop `.cmd` transition without re-running `install`):
+/// 1. Waits briefly for the drained server `old_server_pid` to exit.
+/// 2. Collects the old task wrapper PIDs (`wscript`/`cmd` + descendants excluding `$PID`) **before** `/End`.
+/// 3. Ends the scheduled task first (`schtasks.exe /End`) so `<RestartOnFailure>` is never armed.
+/// 4. Terminates each surviving collected PID individually via `Stop-Process -Force` (never
+///    `taskkill /T`, because this helper's own `ParentProcessId` chain descends from the old
+///    `wscript`/`cmd` wrapper and `/T` on an ancestor would kill the helper itself before the swap!).
+/// 5. Waits for Task Scheduler to leave `Running` (avoiding `<MultipleInstancesPolicy>IgnoreNew`).
+/// 6. Atomically moves `staged_cmd` over `dest_cmd` (with antivirus retry) now that no `cmd.exe`
+///    reads the old batch file.
+/// 7. Starts the task again (`schtasks.exe /Run`) under the new supervised-loop `.cmd`.
+pub(crate) fn render_detached_service_handover_ps(
+    old_server_pid: u32,
+    dir: &Path,
+    label: &str,
+    staged_cmd: &Path,
+    dest_cmd: &Path,
+) -> String {
+    let vbs_path = dir.join(format!("{label}-server.vbs"));
+    let cmd_match_path = dir.join(format!("{label}-server.cmd"));
+    format!(
+        "$ErrorActionPreference = 'SilentlyContinue'; \
+         $ProgressPreference = 'SilentlyContinue'; \
+         $oldPid = {old_server_pid}; \
+         $label = {label_lit}; \
+         $vbs = {vbs_lit}; \
+         $cmdMatch = {cmd_match_lit}; \
+         $staged = {staged_lit}; \
+         $dest = {dest_lit}; \
+         for ($i = 0; $i -lt 100; $i++) {{ \
+           if (-not (Get-Process -Id $oldPid -ErrorAction SilentlyContinue)) {{ break }}; \
+           Start-Sleep -Milliseconds 50 \
+         }}; \
+         $all = @(Get-CimInstance Win32_Process); \
+         $targets = New-Object 'System.Collections.Generic.List[uint32]'; \
+         $seen = New-Object 'System.Collections.Generic.HashSet[uint32]'; \
+         foreach ($p in $all) {{ \
+           $c = $p.CommandLine; \
+           if ($p.ProcessId -ne $PID -and $c -and ($c.IndexOf($vbs, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or $c.IndexOf($cmdMatch, [StringComparison]::OrdinalIgnoreCase) -ge 0)) {{ \
+             if ($seen.Add([uint32]$p.ProcessId)) {{ [void]$targets.Add([uint32]$p.ProcessId) }} \
+           }} \
+         }}; \
+         for ($idx = 0; $idx -lt $targets.Count; $idx++) {{ \
+           $parent = $targets[$idx]; \
+           foreach ($p in $all) {{ \
+             if ($p.ProcessId -ne $PID -and [uint32]$p.ParentProcessId -eq $parent) {{ \
+               if ($seen.Add([uint32]$p.ProcessId)) {{ [void]$targets.Add([uint32]$p.ProcessId) }} \
+             }} \
+           }} \
+         }}; \
+         & schtasks.exe /End /TN $label >$null 2>$null; \
+         foreach ($tp in $targets) {{ \
+           if (Get-Process -Id $tp -ErrorAction SilentlyContinue) {{ \
+             Stop-Process -Id $tp -Force -ErrorAction SilentlyContinue \
+           }} \
+         }}; \
+         for ($i = 0; $i -lt 40; $i++) {{ \
+           $alive = $false; \
+           foreach ($tp in $targets) {{ \
+             if (Get-Process -Id $tp -ErrorAction SilentlyContinue) {{ $alive = $true; break }} \
+           }}; \
+           if (-not $alive) {{ break }}; \
+           Start-Sleep -Milliseconds 50 \
+         }}; \
+         for ($i = 0; $i -lt 50; $i++) {{ \
+           $t = Get-ScheduledTask -TaskPath '\\' -TaskName $label -ErrorAction SilentlyContinue | Select-Object -First 1; \
+           if (-not $t -or ([string]$t.State -ne 'Running')) {{ break }}; \
+           Start-Sleep -Milliseconds 100 \
+         }}; \
+         if (Test-Path -LiteralPath $staged) {{ \
+           for ($attempt = 1; $attempt -le 8; $attempt++) {{ \
+             Move-Item -LiteralPath $staged -Destination $dest -Force -ErrorAction SilentlyContinue; \
+             if (-not (Test-Path -LiteralPath $staged)) {{ break }}; \
+             Start-Sleep -Milliseconds (50 * $attempt) \
+           }}; \
+           if (Test-Path -LiteralPath $staged) {{ \
+             Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue \
+           }} \
+         }}; \
+         for ($attempt = 1; $attempt -le 5; $attempt++) {{ \
+           & schtasks.exe /Run /TN $label >$null 2>$null; \
+           Start-Sleep -Milliseconds 300; \
+           $t = Get-ScheduledTask -TaskPath '\\' -TaskName $label -ErrorAction SilentlyContinue | Select-Object -First 1; \
+           if ($t -and ([string]$t.State -eq 'Running')) {{ break }}; \
+           Start-Sleep -Milliseconds 300 \
+         }}",
+        label_lit = ps_literal(label),
+        vbs_lit = ps_literal(&vbs_path.to_string_lossy()),
+        cmd_match_lit = ps_literal(&cmd_match_path.to_string_lossy()),
+        staged_lit = ps_literal(&staged_cmd.to_string_lossy()),
+        dest_lit = ps_literal(&dest_cmd.to_string_lossy()),
+    )
+}
+
 /// Seam for unit-testing Windows `service_stop` command ordering on every OS.
 pub(crate) trait WindowsStopRunner {
     fn collect_target_pids(&mut self, dir: &Path, label: &str) -> Vec<u32>;
@@ -602,20 +939,40 @@ mod tests {
     }
 
     #[test]
-    fn server_cmd_rotates_log_and_passes_server_exit_code() {
+    fn server_cmd_supervises_in_a_loop_and_backs_off_only_on_failure() {
         let cmd = render_server_cmd(&sample_config()).unwrap();
         assert!(cmd.starts_with(
-            "@echo off\r\nchcp 65001 >nul 2>nul\r\nsetlocal EnableExtensions DisableDelayedExpansion\r\n"
+            "@echo off\r\nchcp 65001 >nul 2>nul\r\nsetlocal EnableExtensions DisableDelayedExpansion\r\nset \"ERRORLEVEL=\"\r\n"
         ));
+        assert_eq!(cmd_env_value(&cmd, "TEAMPROXY_SUPERVISED").as_deref(), Some("1"), "{cmd}");
         assert!(cmd.contains("set \"TEAMCLAUDE_CONFIG=C:\\Users\\u\\.config\\teamclaude.json\"\r\n"));
         assert!(cmd.contains("set \"LOG=C:\\Users\\u\\AppData\\Local\\teamproxy\\logs\\claude.log\"\r\n"));
-        assert!(cmd.contains(
-            "if exist \"%LOG%\" for %%F in (\"%LOG%\") do if %%~zF GTR 10485760 move /y \"%LOG%\" \"%LOG%.1\" >nul\r\n"
-        ));
-        assert!(cmd.ends_with(
-            "\"C:\\Users\\u\\.local\\bin\\teamproxy.exe\" \"claude\" \"server\" >> \"%LOG%\" 2>&1 & call exit /b %%ERRORLEVEL%%\r\n"
-        ));
+        let loop_pos = cmd.find("\r\n:loop\r\n").expect("supervised :loop label");
+        let rotate_pos = cmd
+            .find("if exist \"%LOG%\" for %%F in (\"%LOG%\") do if %%~zF GTR 10485760 move /y \"%LOG%\" \"%LOG%.1\" >nul\r\n")
+            .expect("10 MB log rotation inside loop");
+        let exec_pos = cmd
+            .find("\"C:\\Users\\u\\.local\\bin\\teamproxy.exe\" \"claude\" \"server\" >> \"%LOG%\" 2>&1\r\n")
+            .expect("server execution line");
+        let zero_restart_pos = cmd
+            .find("if \"%ERRORLEVEL%\"==\"0\" goto loop\r\n")
+            .expect("immediate restart on clean exit 0");
+        let backoff_line = format!(
+            "powershell -NoProfile -NonInteractive -Command \"Start-Sleep -Seconds {TASK_RESTART_INTERVAL_SECS}\" >nul 2>nul\r\n"
+        );
+        let backoff_pos = cmd
+            .find(&backoff_line)
+            .expect("non-zero exit backoff derived from TASK_RESTART_INTERVAL_SECS");
+        assert!(
+            loop_pos < rotate_pos
+                && rotate_pos < exec_pos
+                && exec_pos < zero_restart_pos
+                && zero_restart_pos < backoff_pos
+        );
+        assert!(cmd.ends_with("\r\ngoto loop\r\n"), "{cmd}");
+        assert!(!cmd.contains("exit /b"), "supervised loop must not exit on server exit: {cmd}");
         assert!(!cmd.replace("\r\n", "").contains('\n'), "cmd lines must be CRLF");
+        assert!(is_supervised_server_cmd(&cmd));
     }
 
     #[test]
@@ -1061,6 +1418,126 @@ mod tests {
                 "query_state:teamgateway",
             ],
             "must never taskkill while Task Scheduler still considers the task Running (would arm RestartOnFailure)"
+        );
+    }
+
+    #[test]
+    fn upgrade_server_cmd_rewrites_legacy_one_shot_cmd_preserving_env_log_and_args() {
+        let legacy_v2040 = "\
+@echo off\r\n\
+chcp 65001 >nul 2>nul\r\n\
+setlocal EnableExtensions DisableDelayedExpansion\r\n\
+set \"TEAMCLAUDE_CONFIG=C:\\Users\\홍길동\\100%%\\teamgateway.json\"\r\n\
+set \"TEAMCLAUDE_PROVIDER=gateway\"\r\n\
+set \"CUSTOM_EXTRA=keep=me\"\r\n\
+set \"LOG=C:\\Users\\홍길동\\AppData\\Local\\teamproxy\\logs\\gateway.log\"\r\n\
+if exist \"%LOG%\" for %%F in (\"%LOG%\") do if %%~zF GTR 10485760 move /y \"%LOG%\" \"%LOG%.1\" >nul\r\n\
+\"C:\\Users\\홍길동\\100%%\\teamproxy.exe\" \"gateway\" \"server\" \"--config\" \"C:\\Users\\홍길동\\100%%\\teamgateway.json\" >> \"%LOG%\" 2>&1 & call exit /b %%ERRORLEVEL%%\r\n";
+        assert!(!is_supervised_server_cmd(legacy_v2040));
+
+        let fallback = sample_config();
+        let upgraded = upgrade_server_cmd(legacy_v2040, &fallback).unwrap();
+        assert!(is_supervised_server_cmd(&upgraded), "{upgraded}");
+        assert_eq!(cmd_env_value(&upgraded, "TEAMPROXY_SUPERVISED").as_deref(), Some("1"));
+        assert_eq!(
+            cmd_env_value(&upgraded, "TEAMCLAUDE_CONFIG").as_deref(),
+            Some(r"C:\Users\홍길동\100%\teamgateway.json")
+        );
+        assert_eq!(cmd_env_value(&upgraded, "TEAMCLAUDE_PROVIDER").as_deref(), Some("gateway"));
+        assert_eq!(cmd_env_value(&upgraded, "CUSTOM_EXTRA").as_deref(), Some("keep=me"));
+        assert_eq!(
+            cmd_env_value(&upgraded, "LOG").as_deref(),
+            Some(r"C:\Users\홍길동\AppData\Local\teamproxy\logs\gateway.log")
+        );
+        assert_eq!(
+            parse_server_cmd_invocation(&upgraded),
+            Some((
+                PathBuf::from(r"C:\Users\홍길동\100%\teamproxy.exe"),
+                vec![
+                    "gateway".into(),
+                    "server".into(),
+                    "--config".into(),
+                    r"C:\Users\홍길동\100%\teamgateway.json".into(),
+                ],
+            ))
+        );
+        // Upgrading an already-upgraded `.cmd` is idempotent.
+        assert_eq!(upgrade_server_cmd(&upgraded, &fallback).unwrap(), upgraded);
+        // Broken / unreadable `.cmd` falls back cleanly to `fallback`.
+        assert_eq!(
+            upgrade_server_cmd("corrupted content", &fallback).unwrap(),
+            render_server_cmd(&fallback).unwrap()
+        );
+    }
+
+    #[test]
+    fn process_runs_under_task_scripts_detects_only_ancestors_running_this_tasks_scripts() {
+        let dir = Path::new(r"C:\Users\홍길동\AppData\Local\teamproxy");
+        let running_stdout = "\
+TASK|1\r\n\
+4|0|System\r\n\
+100|4|wscript.exe //B //Nologo \"C:\\Users\\홍길동\\AppData\\Local\\teamproxy\\teamgateway-server.vbs\"\r\n\
+101|100|cmd.exe /d /v:off /s /c \"\"C:\\Users\\홍길동\\AppData\\Local\\teamproxy\\teamgateway-server.cmd\"\"\r\n\
+102|101|\"C:\\App\\teamproxy.exe\" \"gateway\" \"server\"\r\n\
+200|4|pwsh.exe\r\n\
+201|200|\"C:\\App\\teamproxy.exe\" \"gateway\" \"server\"\r\n";
+
+        assert!(parse_scheduled_service_membership(
+            running_stdout,
+            102,
+            dir,
+            "teamgateway"
+        ));
+        assert!(
+            !parse_scheduled_service_membership(running_stdout, 201, dir, "teamgateway"),
+            "foreground server in user terminal must not match"
+        );
+        assert!(
+            !parse_scheduled_service_membership(running_stdout, 102, dir, "teamclaude"),
+            "another pool's label must not match"
+        );
+        assert!(
+            !parse_scheduled_service_membership("TASK|0\r\n", 102, dir, "teamgateway"),
+            "disabled or non-running task must return false"
+        );
+    }
+
+    #[test]
+    fn detached_service_handover_ps_ends_task_before_swapping_cmd_and_restarting() {
+        let dir = Path::new(r"C:\Users\o'k\AppData\Local\teamproxy");
+        let staged = dir.join(".teamgateway-server.cmd.next-4242");
+        let dest = dir.join("teamgateway-server.cmd");
+        let ps = render_detached_service_handover_ps(4242, dir, "teamgateway", &staged, &dest);
+
+        assert!(ps.contains("$oldPid = 4242;"), "{ps}");
+        assert!(ps.contains("o''k"), "single quotes in paths must be escaped: {ps}");
+        assert!(
+            !ps.contains("taskkill") && !ps.contains(" /T "),
+            "detached helper descends from the old task wrapper; tree-kill /T on an ancestor would kill the helper itself before swapping .cmd: {ps}"
+        );
+        let end_pos = ps.find("schtasks.exe /End /TN $label").expect("schtasks /End");
+        let kill_pos = ps
+            .find("Stop-Process -Id $tp -Force")
+            .expect("Stop-Process surviving individual PIDs");
+        let wait_not_running_pos = ps
+            .find("[string]$t.State -ne 'Running'")
+            .expect("wait out of Running before Move-Item / Run");
+        let swap_pos = ps
+            .find("Move-Item -LiteralPath $staged -Destination $dest -Force")
+            .expect("atomic staged .cmd move");
+        let run_pos = ps.find("schtasks.exe /Run /TN $label").expect("schtasks /Run");
+        assert!(
+            end_pos < kill_pos
+                && kill_pos < wait_not_running_pos
+                && wait_not_running_pos < swap_pos
+                && swap_pos < run_pos,
+            "order must be /End -> Stop-Process -> wait !Running -> swap .cmd -> /Run: {ps}"
+        );
+
+        let encoded = encode_powershell_encoded_command("Write-Output '홍길동'");
+        assert_eq!(
+            encoded,
+            "VwByAGkAdABlAC0ATwB1AHQAcAB1AHQAIAAnAE3WOK7ZsycA"
         );
     }
 }

@@ -1307,6 +1307,21 @@ async fn hand_over_after_upgrade_with(
                 pool.display_title()
             );
         }
+        HandOver::RestartService(label) => {
+            let (cfg_path, launch_owned, label_owned) =
+                (config_path.to_path_buf(), launch.clone(), label.clone());
+            let ops_clone = Arc::clone(ops);
+            tokio::task::spawn_blocking(move || {
+                ops_clone.hand_over_service_restart(pool, &label_owned, &cfg_path, &launch_owned)
+            })
+            .await
+            .map_err(|e| anyhow!("OS 서비스 전환 작업 오류: {e}"))?
+            .map_err(|e| anyhow!("OS 서비스 전환 실행 실패({label}): {e}"))?;
+            println!(
+                "[{}] 새 판 {version}으로 전환합니다 — OS 서비스({label})를 새 감독 루프로 다시 띄웁니다.",
+                pool.display_title()
+            );
+        }
         HandOver::RespawnDaemon => {
             let out = respawn_daemon_server_from(ops, pool, config_path, timeouts, launch).await?;
             println!(
@@ -6673,9 +6688,20 @@ mod tests {
         for alias in ["teamcodex", "teamagy", "teamgrok", "teambuild"] {
             calls.push((s(&[&format!("/home/u/.local/bin/{alias}"), "server"]), "server"));
         }
-        // Windows Task Scheduler cmd: `teamproxy.exe claude|codex|agy server`.
+        // Windows Task Scheduler cmd: legacy `teamproxy.exe claude|codex|agy server` and the
+        // supervised-loop `{label}-server.cmd` command line across every pool.
         for pool in ["claude", "codex", "agy"] {
             calls.push((s(&["teamproxy.exe", pool, "server"]), "server"));
+        }
+        for pool in PoolKind::ALL {
+            let win_cfg = format!(r"C:\Users\u\.config\{}.json", pool.cli_name());
+            calls.push((
+                line(
+                    r"C:\Users\u\.local\bin\teamproxy.exe",
+                    &service_program_args(pool, Path::new(&win_cfg)),
+                ),
+                "server",
+            ));
         }
         // MacBook Air GUI daemon: `teamproxy claude|cursor server --config <path>`.
         for pool in ["claude", "cursor"] {
@@ -7809,6 +7835,20 @@ mod tests {
             self.calls.lock().unwrap().push("service_restart".into());
             Ok(())
         }
+        fn hand_over_service_restart(
+            &self,
+            _pool: PoolKind,
+            label: &str,
+            _config_path: &Path,
+            launch: &ServerLaunch,
+        ) -> Result<()> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("hand_over_service_restart:{label}"));
+            self.spawned_bins.lock().unwrap().push(launch.cli_bin.clone());
+            Ok(())
+        }
         fn detect_legacy(&self, _pool: PoolKind) -> Vec<teamproxy_platform::LegacyService> {
             self.calls.lock().unwrap().push("detect_legacy".into());
             self.legacy.clone()
@@ -7878,6 +7918,41 @@ mod tests {
         .unwrap();
 
         assert_eq!(code, 0);
+        assert_eq!(fake.call_count("stop_legacy"), 0);
+        assert_eq!(fake.call_count("restart_legacy"), 0);
+        assert_eq!(fake.call_count("detect_legacy"), 0);
+        assert_eq!(fake.call_count("service_stop"), 0);
+        assert_eq!(fake.call_count("service_restart"), 0);
+        assert_eq!(fake.call_count("spawn"), 0);
+    }
+
+    #[tokio::test]
+    async fn hand_over_restart_service_delegates_to_detached_service_handover_without_spawning_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("teamgateway.json");
+        let fake = FakeHandOverOps::with_legacy_plist(cfg_path.clone(), None);
+        let ops: SharedOps = fake.clone();
+        let new_bin = PathBuf::from(r"C:\Users\u\AppData\Local\Programs\TeamProxy\teamproxy.exe");
+        let launch = ServerLaunch::new(new_bin.clone());
+
+        let code = hand_over_after_upgrade_with(
+            &ops,
+            PoolKind::Gateway,
+            &cfg_path,
+            LifecycleTimeouts {
+                stop: teamproxy_testkit::HANG_GUARD,
+                ready: teamproxy_testkit::HANG_GUARD,
+            },
+            &launch,
+            HandOver::RestartService("teamgateway".into()),
+            "2.0.41",
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(code, 0);
+        assert_eq!(fake.call_count("hand_over_service_restart:teamgateway"), 1);
+        assert_eq!(*fake.spawned_bins.lock().unwrap(), vec![new_bin]);
         assert_eq!(fake.call_count("stop_legacy"), 0);
         assert_eq!(fake.call_count("restart_legacy"), 0);
         assert_eq!(fake.call_count("detect_legacy"), 0);
