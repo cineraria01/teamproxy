@@ -5413,7 +5413,7 @@ fn normalize_codex_upstream_target(target: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use teamproxy_testkit::{closed_port, wait_until, HANG_GUARD};
+    use teamproxy_testkit::{closed_port, never_finishes, wait_until, within, HANG_GUARD};
 
     fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
         let mut h = HeaderMap::new();
@@ -6095,6 +6095,70 @@ mod tests {
         let live = am.list_all_accounts()[0].clone();
         assert_eq!(live.credential, "at-other");
         assert_eq!(live.refresh_token.as_deref(), Some("rt-other"));
+    }
+
+    #[tokio::test]
+    async fn reload_shared_from_disk_waits_for_token_persist_lock_before_reading_disk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (cfg, cfg_path) = grok_disk_config(tmp.path(), "at-before-lock", "rt-before-lock");
+        let shared = test_shared(cfg, cfg_path.clone(), tmp.path());
+
+        let hold = shared.token_persist_lock.lock().await;
+        let shared_in = shared.clone();
+        let mut reload_task = tokio::spawn(async move { reload_shared_from_disk(&shared_in).await });
+
+        never_finishes("reload_shared_from_disk blocked on token_persist_lock", &mut reload_task)
+            .await;
+
+        // While the save lock is held, the writer finishes landing the newer credential on disk.
+        grok_disk_config(tmp.path(), "at-after-lock", "rt-after-lock");
+        drop(hold);
+
+        within("reload_shared_from_disk after lock release", reload_task)
+            .await
+            .unwrap()
+            .unwrap();
+        let live = shared.account_manager.list_all_accounts()[0].clone();
+        assert_eq!(live.credential, "at-after-lock");
+        assert_eq!(live.refresh_token.as_deref(), Some("rt-after-lock"));
+    }
+
+    #[tokio::test]
+    async fn update_accounts_config_waits_for_token_persist_lock_before_mutating_disk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (cfg, cfg_path) = grok_disk_config(tmp.path(), "at-before-update", "rt-before-update");
+        let shared = test_shared(cfg, cfg_path.clone(), tmp.path());
+
+        let hold = shared.token_persist_lock.lock().await;
+        let shared_in = shared.clone();
+        let mut update_task =
+            tokio::spawn(async move { update_accounts_config(&shared_in, disable_first_account).await });
+
+        never_finishes(
+            "update_accounts_config blocked on token_persist_lock",
+            &mut update_task,
+        )
+        .await;
+        assert_ne!(
+            load_config(&cfg_path).unwrap().unwrap().accounts[0].enabled,
+            Some(false),
+            "disk config must not be mutated while token_persist_lock is held"
+        );
+
+        grok_disk_config(tmp.path(), "at-after-update", "rt-after-update");
+        drop(hold);
+
+        within("update_accounts_config after lock release", update_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            load_config(&cfg_path).unwrap().unwrap().accounts[0].enabled,
+            Some(false)
+        );
+        let live = shared.account_manager.list_all_accounts()[0].clone();
+        assert_eq!(live.credential, "at-after-update");
+        assert_eq!(live.refresh_token.as_deref(), Some("rt-after-update"));
     }
 
     /// Audit atpwa8g-p8s86k (low 1): a save failed and its writer waits to retry
