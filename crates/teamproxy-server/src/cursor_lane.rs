@@ -1094,6 +1094,7 @@ struct ModelsCache {
 /// handler).
 pub struct CursorLane {
     opts: CursorLaneOptions,
+    bin_resolver: Box<dyn Fn() -> PathBuf + Send + Sync>,
     inflight: AtomicUsize,
     models: AsyncMutex<Option<ModelsCache>>,
     shutdown: watch::Sender<bool>,
@@ -1153,9 +1154,17 @@ pub fn cursor_cli_not_found_message(bin: &Path, source: CursorBinSource) -> Stri
 
 impl CursorLane {
     pub fn new(opts: CursorLaneOptions) -> Arc<Self> {
+        Self::with_bin_resolver(opts, resolve_cursor_bin)
+    }
+
+    fn with_bin_resolver(
+        opts: CursorLaneOptions,
+        resolver: impl Fn() -> PathBuf + Send + Sync + 'static,
+    ) -> Arc<Self> {
         let (shutdown, _) = watch::channel(false);
         Arc::new(Self {
             opts,
+            bin_resolver: Box::new(resolver),
             inflight: AtomicUsize::new(0),
             models: AsyncMutex::new(None),
             shutdown,
@@ -1165,6 +1174,13 @@ impl CursorLane {
 
     pub fn options(&self) -> &CursorLaneOptions {
         &self.opts
+    }
+
+    fn resolve_bin(&self) -> PathBuf {
+        match self.opts.bin_source {
+            CursorBinSource::Config => self.opts.bin.clone(),
+            CursorBinSource::Resolved => (self.bin_resolver)(),
+        }
     }
 
     /// Completions running right now.
@@ -1217,12 +1233,16 @@ impl CursorLane {
         });
     }
 
-    async fn run(self: &Arc<Self>, args: &[&str], input: String) -> CursorAgentRun {
+    async fn run(self: &Arc<Self>, args: &[&str], input: String) -> (CursorAgentRun, PathBuf) {
+        let bin = self.resolve_bin();
         if *self.shutdown.borrow() {
-            return CursorAgentRun {
-                killed_by_shutdown: true,
-                ..Default::default()
-            };
+            return (
+                CursorAgentRun {
+                    killed_by_shutdown: true,
+                    ..Default::default()
+                },
+                bin,
+            );
         }
         let dir = self.opts.dir.clone();
         let lane = tokio::task::spawn_blocking(move || {
@@ -1234,18 +1254,24 @@ impl CursorLane {
         let lane = match lane {
             Ok(Ok(lane)) => lane,
             Ok(Err(e)) => {
-                return CursorAgentRun {
-                    error: Some(std::io::Error::other(e.to_string())),
-                    lane_error: true,
-                    ..Default::default()
-                }
+                return (
+                    CursorAgentRun {
+                        error: Some(std::io::Error::other(e.to_string())),
+                        lane_error: true,
+                        ..Default::default()
+                    },
+                    bin,
+                );
             }
             Err(e) => {
-                return CursorAgentRun {
-                    error: Some(std::io::Error::other(e.to_string())),
-                    lane_error: true,
-                    ..Default::default()
-                }
+                return (
+                    CursorAgentRun {
+                        error: Some(std::io::Error::other(e.to_string())),
+                        lane_error: true,
+                        ..Default::default()
+                    },
+                    bin,
+                );
             }
         };
         self.start_prune_timer(lane.home.clone());
@@ -1267,7 +1293,7 @@ impl CursorLane {
         full_args.push(lane.workspace.to_string_lossy().into_owned());
         let mut result = run_cursor_agent(
             CursorAgentCommand {
-                bin: &self.opts.bin,
+                bin: &bin,
                 args: full_args,
                 env,
                 cwd: &lane.workspace,
@@ -1292,16 +1318,16 @@ impl CursorLane {
             prune_cursor_lane_chats(&home, now_ms(), CURSOR_LANE_CHAT_KEEP_MS)
         })
         .await;
-        result
+        (result, bin)
     }
 
-    fn failure(&self, result: &CursorAgentRun, am: &AccountManager) -> Response<Full<Bytes>> {
+    fn failure(&self, result: &CursorAgentRun, bin: &Path, am: &AccountManager) -> Response<Full<Bytes>> {
         if let Some(err) = &result.error {
             if err.kind() == std::io::ErrorKind::NotFound && !result.lane_error {
                 return error_response(
                     503,
                     "cursor_cli_not_found",
-                    &cursor_cli_not_found_message(&self.opts.bin, self.opts.bin_source),
+                    &cursor_cli_not_found_message(bin, self.opts.bin_source),
                     None,
                 );
             }
@@ -1398,7 +1424,7 @@ impl CursorLane {
             if let Some(problem) = cursor_pool_problem(am).filter(|p| p.status == 401) {
                 return problem_response(&problem); // an exhausted account still lists models
             }
-            let result = self.run(&["--list-models"], String::new()).await;
+            let (result, bin) = self.run(&["--list-models"], String::new()).await;
             let list = if result.code == Some(0) {
                 parse_cursor_models(&result.stdout)
             } else {
@@ -1411,9 +1437,9 @@ impl CursorLane {
                         stderr: "cursor-agent listed no models".to_string(),
                         ..Default::default()
                     };
-                    return self.failure(&listed_none, am);
+                    return self.failure(&listed_none, &bin, am);
                 }
-                return self.failure(&result, am);
+                return self.failure(&result, &bin, am);
             }
             *cache = Some(ModelsCache { at: now_ms(), list });
         }
@@ -1481,7 +1507,7 @@ impl CursorLane {
             args.push(&model);
         }
         let started = now_ms();
-        let result = self.run(&args, build_cursor_prompt(&body)).await;
+        let (result, bin) = self.run(&args, build_cursor_prompt(&body)).await;
         let parsed: Option<Value> = serde_json::from_str(result.stdout.trim()).ok();
         let is_error = parsed
             .as_ref()
@@ -1507,9 +1533,9 @@ impl CursorLane {
                     stdout: result.stdout.clone(),
                     ..Default::default()
                 };
-                return self.failure(&as_error, am);
+                return self.failure(&as_error, &bin, am);
             }
-            return self.failure(&result, am);
+            return self.failure(&result, &bin, am);
         };
         let parsed = parsed.as_ref().unwrap_or(&Value::Null);
         let reply = parse_cursor_reply(reply_text, &offered_tool_names(&body));
@@ -1602,4 +1628,105 @@ fn json_ok(value: Value, headers: &[(&str, String)]) -> Response<Full<Bytes>> {
         builder = builder.header(*k, v.as_str());
     }
     builder.body(Full::new(Bytes::from(value.to_string()))).unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_body_util::BodyExt;
+    use std::sync::Mutex;
+    use teamproxy_core::config::AccountConfig;
+    use teamproxy_testkit::HANG_GUARD;
+
+    fn cursor_am() -> AccountManager {
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Cursor);
+        cfg.accounts.push(AccountConfig {
+            name: "u1".to_string(),
+            enabled: Some(true),
+            access_token: Some("tok-u1".to_string()),
+            ..Default::default()
+        });
+        AccountManager::from_config(&cfg)
+    }
+
+    fn test_lane_opts(dir: PathBuf, bin: PathBuf, bin_source: CursorBinSource) -> CursorLaneOptions {
+        CursorLaneOptions {
+            dir,
+            bin,
+            bin_source,
+            port: 3460,
+            timeout: HANG_GUARD,
+            max_concurrent: 2,
+            max_output_bytes: 1024 * 1024,
+            parent_env: Some(vec![("PATH".into(), OsString::new())]),
+        }
+    }
+
+    #[tokio::test]
+    async fn resolved_cursor_bin_is_re_resolved_after_post_start_install() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("cursor-agent-not-installed-yet");
+        let resolved_target = Arc::new(Mutex::new(missing.clone()));
+        let resolver_calls = Arc::new(AtomicUsize::new(0));
+
+        let target_in = resolved_target.clone();
+        let calls_in = resolver_calls.clone();
+        let lane = CursorLane::with_bin_resolver(
+            test_lane_opts(tmp.path().join("lane"), missing.clone(), CursorBinSource::Resolved),
+            move || {
+                calls_in.fetch_add(1, Ordering::SeqCst);
+                target_in.lock().unwrap().clone()
+            },
+        );
+        let am = cursor_am();
+
+        // Before install: returns 503 cursor_cli_not_found.
+        let r1 = lane
+            .handle_openai(&Method::GET, "/v1/models", &HeaderMap::new(), b"", &am)
+            .await;
+        assert_eq!(r1.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let b1: Value = serde_json::from_slice(&r1.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(b1["error"]["type"], "cursor_cli_not_found");
+
+        // Now cursor-agent gets installed without restarting the server.
+        *resolved_target.lock().unwrap() = std::env::current_exe().unwrap();
+
+        let r2 = lane
+            .handle_openai(&Method::GET, "/v1/models", &HeaderMap::new(), b"", &am)
+            .await;
+        let status2 = r2.status();
+        let b2: Value = serde_json::from_slice(&r2.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_ne!(
+            b2["error"]["type"], "cursor_cli_not_found",
+            "resolved bin must be re-resolved on run so post-start install works without restart (status={status2}, body={b2})"
+        );
+        assert!(
+            resolver_calls.load(Ordering::SeqCst) >= 2,
+            "resolver must be consulted per run for CursorBinSource::Resolved"
+        );
+    }
+
+    #[tokio::test]
+    async fn config_cursor_bin_never_overrides_explicit_path_with_resolver() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("explicit-missing-cursor-agent");
+        let resolver_calls = Arc::new(AtomicUsize::new(0));
+        let calls_in = resolver_calls.clone();
+        let lane = CursorLane::with_bin_resolver(
+            test_lane_opts(tmp.path().join("lane"), missing.clone(), CursorBinSource::Config),
+            move || {
+                calls_in.fetch_add(1, Ordering::SeqCst);
+                std::env::current_exe().unwrap()
+            },
+        );
+        let am = cursor_am();
+
+        let r = lane
+            .handle_openai(&Method::GET, "/v1/models", &HeaderMap::new(), b"", &am)
+            .await;
+        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let b: Value = serde_json::from_slice(&r.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(b["error"]["type"], "cursor_cli_not_found");
+        assert_eq!(resolver_calls.load(Ordering::SeqCst), 0);
+    }
 }
