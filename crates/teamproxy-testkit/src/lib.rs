@@ -179,10 +179,16 @@ pub fn ephemeral_port_low() -> u32 {
 /// other test process (another lane running this suite) picks it meanwhile; each call gives a
 /// different port, free on both loopbacks.
 pub fn daemon_port() -> u16 {
+    let claims_dir = daemon_port_claims_dir();
+    let low = ephemeral_port_low();
+    claim_daemon_port_in(&claims_dir)
+        .unwrap_or_else(|| panic!("no free port below the ephemeral range (starts at {low})"))
+}
+
+fn claim_daemon_port_in(claims_dir: &std::path::Path) -> Option<u16> {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     static CLAIMS: Mutex<Vec<std::fs::File>> = Mutex::new(Vec::new());
-    let claims_dir = daemon_port_claims_dir();
-    let _ = std::fs::create_dir_all(&claims_dir);
+    let _ = std::fs::create_dir_all(claims_dir);
     let low = ephemeral_port_low();
     let floor = low / 3;
     let span = low - floor;
@@ -200,19 +206,64 @@ pub fn daemon_port() -> u16 {
             matches!(TcpListener::bind(("::1", port)), Err(e) if e.kind() == std::io::ErrorKind::AddrInUse);
         if v4_free && !v6_taken {
             CLAIMS.lock().unwrap_or_else(|e| e.into_inner()).push(claim);
-            return port;
+            return Some(port);
         }
     }
-    panic!("no free port below the ephemeral range (starts at {low})");
+    None
 }
 
 /// Where [`daemon_port`] keeps its claim files (empty, one per port it ever looked at — bounded by
 /// the range below the ephemeral one). One folder per account: on a shared temp dir another
 /// account's folder is not writable here, which would make every port look claimed.
 fn daemon_port_claims_dir() -> std::path::PathBuf {
-    let account = std::env::var("USER").or_else(|_| std::env::var("USERNAME")).unwrap_or_default();
-    let account: String = account.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')).collect();
-    std::env::temp_dir().join(format!("teamproxy-testkit-daemon-ports-{account}"))
+    daemon_port_claims_dir_in(
+        &std::env::temp_dir(),
+        std::env::var("USER").ok().as_deref(),
+        std::env::var("USERNAME").ok().as_deref(),
+        std::env::var("LOGNAME").ok().as_deref(),
+        std::env::var("HOME").ok().as_deref(),
+        std::env::var("USERPROFILE").ok().as_deref(),
+    )
+}
+
+fn sanitize_account_token(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .collect()
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn daemon_port_claims_dir_in(
+    temp_dir: &std::path::Path,
+    user: Option<&str>,
+    username: Option<&str>,
+    logname: Option<&str>,
+    home: Option<&str>,
+    userprofile: Option<&str>,
+) -> std::path::PathBuf {
+    let account = [user, username, logname]
+        .into_iter()
+        .flatten()
+        .map(sanitize_account_token)
+        .find(|s| !s.is_empty())
+        .or_else(|| {
+            [home, userprofile]
+                .into_iter()
+                .flatten()
+                .map(str::trim)
+                .find(|s| !s.is_empty())
+                .map(|h| format!("home-{:016x}", fnv1a_64(h.as_bytes())))
+        })
+        .unwrap_or_else(|| format!("pid-{}", std::process::id()));
+    temp_dir.join(format!("teamproxy-testkit-daemon-ports-{account}"))
 }
 
 /// Send `request` to `127.0.0.1:port` and read the whole answer until the peer closes, under
@@ -285,6 +336,48 @@ mod tests {
         let account = std::env::var("USER").or_else(|_| std::env::var("USERNAME")).unwrap_or_default();
         assert!(name.starts_with("teamproxy-testkit-daemon-ports-"), "{name}");
         assert!(account.is_empty() || name.ends_with(&account), "{name} must name the account {account}");
+    }
+
+    #[test]
+    fn daemon_port_claims_dir_falls_back_to_logname_and_home_hash_and_avoids_collision() {
+        let root = std::env::temp_dir().join(format!("tp-testkit-claims-fallback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        // Reproduce the collision scene: another account already occupies the empty-suffix path
+        // (represented as an unwritable non-directory blocker on every OS).
+        let shared_collision = root.join("teamproxy-testkit-daemon-ports-");
+        std::fs::write(&shared_collision, b"foreign-owner").unwrap();
+        assert_eq!(
+            claim_daemon_port_in(&shared_collision),
+            None,
+            "an unwritable/colliding claims path must fail to claim a port"
+        );
+
+        // 1) USER/USERNAME absent -> LOGNAME separates this account and claims cleanly.
+        let via_logname = daemon_port_claims_dir_in(&root, None, None, Some("ci-worker"), None, None);
+        assert_ne!(via_logname, shared_collision);
+        assert!(
+            via_logname.file_name().unwrap().to_string_lossy().ends_with("ci-worker"),
+            "LOGNAME fallback expected: {}",
+            via_logname.display()
+        );
+        assert!(claim_daemon_port_in(&via_logname).is_some());
+
+        // 2) USER/USERNAME/LOGNAME all absent -> HOME hash separates distinct users.
+        let home_a = daemon_port_claims_dir_in(&root, None, None, None, Some("/home/alice"), None);
+        let home_b = daemon_port_claims_dir_in(&root, None, None, None, Some("/home/bob"), None);
+        assert_ne!(home_a, shared_collision);
+        assert_ne!(home_b, shared_collision);
+        assert_ne!(home_a, home_b, "distinct HOME paths must hash to distinct claim folders");
+        assert!(claim_daemon_port_in(&home_a).is_some());
+
+        // 3) Even when every env var is empty/unset, suffix must never be empty.
+        let no_env = daemon_port_claims_dir_in(&root, Some(""), None, Some(""), Some(""), None);
+        assert_ne!(no_env, shared_collision);
+        assert!(claim_daemon_port_in(&no_env).is_some());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
