@@ -714,6 +714,7 @@ impl AccountsRegistry {
         kept.sort_by(|(pa, a), (pb, b)| pa.cmp(pb).then_with(|| a.profile_id.cmp(&b.profile_id)));
         added.sort_by_key(|(scan_idx, acc)| {
             (
+                acc.status != AccountHealth::Ready,
                 acc.mode != AccountMode::Agent,
                 !acc.is_default_profile,
                 *scan_idx,
@@ -2152,5 +2153,44 @@ mod tests {
         assert!(after_scan.disabled_modes.is_empty(), "merge_scan_with_meta must not revive cleared locks");
         assert_eq!(after_scan.refill_at_ms, None);
         assert_eq!(after_scan.budget_warning, BudgetWarningLevel::Unspecified);
+    }
+
+    #[test]
+    fn failed_or_logged_out_new_profile_never_outranks_ready_chat_account() {
+        let mut p_bad_default = account("Profile Bad", "미로그인", AccountMode::Agent, 1, true);
+        p_bad_default.is_default_profile = true;
+        p_bad_default.status = AccountHealth::NeedsLogin;
+        p_bad_default.status_reason = "로그인 필요".into();
+
+        let mut p_err = account("Profile Err", "오류", AccountMode::Agent, 2, true);
+        p_err.is_default_profile = false;
+        p_err.status = AccountHealth::Error;
+        p_err.status_reason = "네트워크 오류".into();
+
+        let mut p_good_chat = account("Profile GoodChat", "정상챗", AccountMode::Chat, 3, true);
+        p_good_chat.is_default_profile = false;
+        p_good_chat.status = AccountHealth::Ready;
+
+        let mut p_good_agent = account("Profile GoodAgent", "정상에이전트", AccountMode::Agent, 4, true);
+        p_good_agent.is_default_profile = false;
+        p_good_agent.status = AccountHealth::Ready;
+
+        let mut reg = AccountsRegistry::default();
+        reg.merge_scan_with_meta(
+            vec![p_bad_default, p_err, p_good_chat, p_good_agent]
+                .into_iter()
+                .map(|account| ScannedAccount {
+                    account,
+                    started_at_ms: None,
+                    query_ok: false,
+                    mode_quota_ok: false,
+                })
+                .collect(),
+        );
+        let ids: Vec<&str> = reg.accounts.iter().map(|a| a.profile_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["Profile GoodAgent", "Profile GoodChat", "Profile Bad", "Profile Err"]
+        );
     }
 }
