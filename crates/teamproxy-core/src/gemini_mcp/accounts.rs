@@ -2050,6 +2050,39 @@ mod tests {
         let after_long = reg.resolve("Profile A").unwrap().usage.as_ref().unwrap();
         assert_eq!(after_long.fetched_at_ms, t3);
         assert_eq!(after_long.five_hour.as_ref().unwrap().percent_used.bps(), 250);
+
+        // Post-turn afterUsage observed at t4 >= t3 where UsagePageQuery failed (`query_ok = false`)
+        // but VxUbXb succeeded (`mode_quota_ok = true`, new mode lock) preserves t3's measurements
+        // while applying the fresh mode lock.
+        let t4 = t3 + 1_000;
+        let mut vx_only = AccountUsage::default();
+        vx_only.apply_query_err("UsagePageQuery 실패".to_string());
+        vx_only.apply_mode_quota(ParsedModeQuota {
+            disabled_modes: vec![super::super::usage::DisabledModeInfo {
+                mode_category: "MODE_CATEGORY_AGENT".into(),
+                disabled_thinking_levels: vec![],
+                hosts: vec![],
+                refill_at_ms: Some(t4 + 1_800_000),
+            }],
+            refill_at_ms: Some(t4 + 1_800_000),
+            budget_warning: super::super::usage::BudgetWarningLevel::Low,
+        });
+        reg.apply_usage_update(
+            AccountUsageUpdate {
+                profile_id: "Profile A".into(),
+                usage: vx_only,
+                health: None,
+                started_at_ms: t4,
+                query_ok: false,
+                mode_quota_ok: true,
+            },
+            t4,
+        );
+        let after_vx = reg.resolve("Profile A").unwrap().usage.as_ref().unwrap();
+        assert_eq!(after_vx.fetched_at_ms, t3);
+        assert_eq!(after_vx.five_hour.as_ref().unwrap().percent_used.bps(), 250);
+        assert_eq!(after_vx.disabled_modes.len(), 1);
+        assert_eq!(after_vx.disabled_modes[0].mode_category, "MODE_CATEGORY_AGENT");
     }
 
     #[test]

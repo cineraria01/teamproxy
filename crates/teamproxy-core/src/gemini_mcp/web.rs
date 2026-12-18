@@ -1226,7 +1226,6 @@ impl GeminiWeb {
         account: &mut Option<AccountRef>,
         prev_usage: Option<&AccountUsage>,
         raw_usage: Option<&RawUsageResult>,
-        turn_started_ms: i64,
     ) {
         let Some(raw) = raw_usage else {
             return;
@@ -1251,13 +1250,16 @@ impl GeminiWeb {
                 None
             };
             if let Some(path) = &self.accounts_path {
+                // `afterUsage` runs right after the turn completes (at `now`), not when the turn
+                // started, so a mid-turn usage refresh must not discard a freshly observed VxUbXb
+                // mode lock when `UsagePageQuery` failed.
                 AccountsRegistry::record_usage_update_at(
                     path,
                     accounts::AccountUsageUpdate {
                         profile_id: acc.profile_id.clone(),
                         usage: usage.clone(),
                         health,
-                        started_at_ms: turn_started_ms,
+                        started_at_ms: now,
                         query_ok: interp.query_ok,
                         mode_quota_ok: interp.mode_quota_ok,
                     },
@@ -1274,7 +1276,6 @@ impl GeminiWeb {
         mut account: Option<AccountRef>,
         prev_usage: Option<&AccountUsage>,
         raw_usage: Option<&RawUsageResult>,
-        turn_started_ms: i64,
     ) -> Box<TurnError> {
         let now = crate::config::now_ms();
         match error {
@@ -1365,7 +1366,7 @@ impl GeminiWeb {
                                     profile_id: acc.profile_id.clone(),
                                     usage: usage.clone(),
                                     health: Some((AccountHealth::RateLimited, reason)),
-                                    started_at_ms: turn_started_ms,
+                                    started_at_ms: now,
                                     query_ok,
                                     mode_quota_ok,
                                 },
@@ -1403,7 +1404,7 @@ impl GeminiWeb {
                                     profile_id: acc.profile_id.clone(),
                                     usage: usage.clone(),
                                     health: None,
-                                    started_at_ms: turn_started_ms,
+                                    started_at_ms: now,
                                     query_ok: interp.query_ok,
                                     mode_quota_ok: interp.mode_quota_ok,
                                 },
@@ -1427,7 +1428,6 @@ impl GeminiWeb {
         effort: Effort,
         ctx: TurnThreadCtx<'_>,
     ) -> Result<TurnAnswer, Box<TurnError>> {
-        let turn_started_ms = crate::config::now_ms();
         let mode = prepared.visit.mode;
         let mut account = prepared.account.clone();
         let prev_usage = prepared.prev_usage.clone();
@@ -1473,7 +1473,6 @@ impl GeminiWeb {
                         account,
                         prev_usage.as_ref(),
                         raw_usage.as_ref(),
-                        turn_started_ms,
                     ));
                 }
             };
@@ -1515,7 +1514,6 @@ impl GeminiWeb {
                                 account,
                                 prev_usage.as_ref(),
                                 raw_usage.as_ref(),
-                                turn_started_ms,
                             ));
                         }
                     }
@@ -1527,7 +1525,6 @@ impl GeminiWeb {
                         account,
                         prev_usage.as_ref(),
                         raw_usage.as_ref(),
-                        turn_started_ms,
                     ));
                 }
             }
@@ -1538,7 +1535,6 @@ impl GeminiWeb {
             &mut account,
             prev_usage.as_ref(),
             post_turn_usage.as_ref(),
-            turn_started_ms,
         );
 
         let mut persist_note: Option<String> = None;
@@ -5424,5 +5420,83 @@ mod tests {
             TASK_TIMEOUT > min_total,
             "TASK_TIMEOUT ({TASK_TIMEOUT:?}) must exceed pre-send steps + full turn send_run_limit ({min_total:?})"
         );
+    }
+
+    #[test]
+    fn post_turn_after_usage_vxubxb_lock_survives_mid_turn_usage_refresh() {
+        use super::super::usage::{ParsedUsagePage, UsagePct, UsageWindow};
+
+        let dir = tempfile::tempdir().unwrap();
+        let reg_path = seed_multi_registry(dir.path());
+        let now = crate::config::now_ms();
+        let t2 = now - 5_000;
+        let t1_turn_started = t2 - 30_000;
+        let future_reset = now + 3_600_000;
+        let future_refill_sec = (now + 1_800_000) / 1000;
+
+        // Simulate a separate usage refresh saved at T2 while the turn (started at T1) was running.
+        let mut reg = AccountsRegistry::read(&reg_path).unwrap().unwrap();
+        let mut mid_usage = AccountUsage::default();
+        mid_usage.apply_query_ok(
+            ParsedUsagePage {
+                five_hour: Some(UsageWindow {
+                    percent_used: UsagePct::from_bps(2_500),
+                    remaining_credits: Some(750),
+                    reset_at_ms: Some(future_reset),
+                }),
+                weekly: None,
+                daily_remaining: Some(12),
+                subscription_tier: Some("AI_ULTRA".into()),
+            },
+            t2,
+        );
+        reg.update_usage("Profile A", mid_usage, None, t2);
+        AccountsRegistry::write(&reg_path, &reg).unwrap();
+
+        // At T3 (now), the turn ends and `afterUsage` fails UsagePageQuery (`query_ok = false`)
+        // but succeeds on VxUbXb (`mode_quota_ok = true`), observing a brand-new mode lock.
+        let vx_inner = serde_json::json!([
+            [[3, [], null, [1, 2], [future_refill_sec, 0]]],
+            null,
+            null,
+            2,
+            [future_refill_sec, 0]
+        ])
+        .to_string();
+        let vx_outer = serde_json::json!([["wrb.fr", "VxUbXb", vx_inner, null, null, null, "generic"]]);
+        let vx_body = format!(")]}}'\n\n{}\n{}\n", vx_outer.to_string().len(), vx_outer);
+        let raw = RawUsageResult {
+            query_status: None,
+            query_body: None,
+            query_error: Some("query_fetch_failed".into()),
+            vx_status: Some(200),
+            vx_body: Some(vx_body),
+            vx_error: None,
+        };
+
+        let fake = Fake::new("multiOk");
+        let web = GeminiWeb::with_transport(fake.transport.clone())
+            .with_accounts_path(reg_path.clone());
+        let mut acc_ref = Some(reg.resolve("Profile A").unwrap().account_ref());
+        web.apply_post_turn_usage_on_success(&mut acc_ref, None, Some(&raw));
+        let _ = t1_turn_started;
+
+        let reloaded = AccountsRegistry::read(&reg_path).unwrap().unwrap();
+        let persisted = reloaded
+            .resolve("Profile A")
+            .unwrap()
+            .usage
+            .as_ref()
+            .expect("usage must be persisted");
+        assert_eq!(
+            persisted.five_hour.as_ref().unwrap().percent_used.bps(),
+            2_500,
+            "mid-turn T2 measurements must be preserved when post-turn UsagePageQuery failed"
+        );
+        assert!(
+            !persisted.disabled_modes.is_empty(),
+            "post-turn T3 VxUbXb mode lock must not be dropped due to turn_started_ms < prev_fetched"
+        );
+        assert_eq!(persisted.disabled_modes[0].mode_category, "MODE_CATEGORY_PRO");
     }
 }
