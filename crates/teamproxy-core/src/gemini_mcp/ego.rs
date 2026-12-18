@@ -2155,8 +2155,11 @@ pub(crate) mod fake {
             if let Some(pid_path) = std::env::var_os(PID_ENV) {
                 let _ = std::fs::write(pid_path, std::process::id().to_string());
             }
-            let cap = teamproxy_testkit::HANG_GUARD;
+            let cap = teamproxy_testkit::HANG_GUARD * 2;
             std::thread::park_timeout(cap);
+            if let Some(exited_path) = std::env::var_os("TEAMPROXY_FAKE_EGO_GC_EXITED") {
+                let _ = std::fs::write(exited_path, "self-exited");
+            }
             return 0;
         }
         if scenario == "hang" {
@@ -2821,6 +2824,18 @@ mod tests {
         assert!(teamproxy_platform::try_lock_private_file(&transport.run_lock).unwrap().is_some());
     }
 
+    struct KillTreeOnDrop(Option<u32>);
+
+    impl Drop for KillTreeOnDrop {
+        fn drop(&mut self) {
+            if let Some(pid) = self.0.take() {
+                if teamproxy_platform::is_process_alive(pid) {
+                    teamproxy_platform::kill_process_tree(pid);
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn cancelling_a_call_kills_grandchild_holding_pipes() {
         let fake = Fake::new("hang_with_grandchild");
@@ -2835,41 +2850,33 @@ mod tests {
         })
         .await;
         let gc_pid: u32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        let _cleanup = KillTreeOnDrop(Some(gc_pid));
         assert!(
             teamproxy_platform::is_process_alive(gc_pid),
             "grandchild must be alive before cancellation"
         );
         call.abort();
         let _ = call.await;
-        // Wait briefly for the process tree kill to take effect without waiting for HANG_GUARD.
-        let gone = tokio::time::timeout(NEVER_HAPPENS * 4, async {
-            loop {
-                if !teamproxy_platform::is_process_alive(gc_pid) {
-                    return true;
-                }
-                tokio::task::yield_now().await;
-            }
+        wait_until("dropping/cancelling EGO run kills grandchild process", || {
+            !teamproxy_platform::is_process_alive(gc_pid)
         })
-        .await
-        .unwrap_or(false);
-        if !gone {
-            teamproxy_platform::kill_process_tree(gc_pid);
-        }
-        assert!(gone, "dropping/cancelling EGO run must kill grandchild process {gc_pid}");
+        .await;
     }
 
     #[tokio::test]
     async fn result_line_returns_without_waiting_for_eof_when_grandchild_holds_pipes() {
         let fake = Fake::new("echo_with_lingering_grandchild");
         let pid_file = fake.dir.path().join("pid");
+        let exited_marker = fake.dir.path().join("gc-self-exited");
         let mut transport = fake
             .transport
             .clone()
             .with_process_lock(std::sync::Arc::new(tokio::sync::Mutex::new(())));
-        transport.nav_timeout = NEVER_HAPPENS * 2;
-        transport.start_slack = NEVER_HAPPENS * 2;
-        let mut req = page_request();
-        req.timeout = Some(NEVER_HAPPENS * 2);
+        transport.extra_env.push((
+            "TEAMPROXY_FAKE_EGO_GC_EXITED".to_string(),
+            exited_marker.to_string_lossy().into_owned(),
+        ));
+        let req = page_request();
         let resp = within(
             "result despite lingering grandchild holding pipes",
             transport.send(&req),
@@ -2878,17 +2885,14 @@ mod tests {
         let gc_pid: Option<u32> = std::fs::read_to_string(&pid_file)
             .ok()
             .and_then(|s| s.trim().parse().ok());
-        let resp = match resp {
-            Ok(r) => r,
-            Err(e) => {
-                if let Some(pid) = gc_pid {
-                    teamproxy_platform::kill_process_tree(pid);
-                }
-                panic!("expected immediate Ok result even with lingering grandchild, got Err({e:?})");
-            }
-        };
+        let _cleanup = KillTreeOnDrop(gc_pid);
+        let resp = resp.expect("expected immediate Ok result even with lingering grandchild");
         assert_eq!(resp.status, 201);
         let gc_pid = gc_pid.expect("grandchild pid written");
+        assert!(
+            !exited_marker.exists(),
+            "grandchild must not have self-exited; return must happen without waiting for pipe EOF"
+        );
         wait_until("lingering grandchild cleaned up", || {
             !teamproxy_platform::is_process_alive(gc_pid)
         })

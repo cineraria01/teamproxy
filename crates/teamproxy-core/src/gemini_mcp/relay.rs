@@ -5361,6 +5361,19 @@ mod tests {
 
     const FAKE_AGY_SCENARIO_ENV: &str = "TEAMPROXY_FAKE_AGY_SCENARIO";
     const FAKE_AGY_PID_ENV: &str = "TEAMPROXY_FAKE_AGY_PID";
+    const FAKE_AGY_GC_EXITED_ENV: &str = "TEAMPROXY_FAKE_AGY_GC_EXITED";
+
+    struct KillTreeOnDrop(Option<u32>);
+
+    impl Drop for KillTreeOnDrop {
+        fn drop(&mut self) {
+            if let Some(pid) = self.0.take() {
+                if teamproxy_platform::is_process_alive(pid) {
+                    teamproxy_platform::kill_process_tree(pid);
+                }
+            }
+        }
+    }
 
     #[test]
     fn fake_agy_grandchild_entry() {
@@ -5372,8 +5385,11 @@ mod tests {
             if let Some(pid_path) = std::env::var_os(FAKE_AGY_PID_ENV) {
                 let _ = std::fs::write(pid_path, std::process::id().to_string());
             }
-            let cap = teamproxy_testkit::HANG_GUARD;
+            let cap = teamproxy_testkit::HANG_GUARD * 2;
             std::thread::park_timeout(cap);
+            if let Some(exited_path) = std::env::var_os(FAKE_AGY_GC_EXITED_ENV) {
+                let _ = std::fs::write(exited_path, "self-exited");
+            }
             std::process::exit(0);
         }
         let pid_path = std::env::var_os(FAKE_AGY_PID_ENV).unwrap();
@@ -5394,7 +5410,7 @@ mod tests {
             out.flush().unwrap();
             std::process::exit(0);
         }
-        let cap = teamproxy_testkit::HANG_GUARD;
+        let cap = teamproxy_testkit::HANG_GUARD * 2;
         std::thread::park_timeout(cap);
         let _ = child.wait();
         std::process::exit(0);
@@ -5402,74 +5418,80 @@ mod tests {
 
     #[test]
     fn system_agy_runner_timeout_kills_grandchild_and_bounds_pipe_drain() {
-        let dir = tempfile::tempdir().unwrap();
-        let pid_file = dir.path().join("gc.pid");
+        // The hung child never exits on its own (`HANG_GUARD * 2`), so the runner timeout is a
+        // never-happens deadline; if a busy machine fires the shortest deadline before the
+        // grandchild records its pid, retry with a longer never-happens bound so the grandchild
+        // kill is always verified. The channel wait for the runner thread itself uses `HANG_GUARD`.
         let exe = std::env::current_exe().unwrap();
-        let mut runner = SystemAgyRunner::with_timeout(exe, teamproxy_testkit::NEVER_HAPPENS * 3);
-        runner.extra_env = vec![
-            (FAKE_AGY_SCENARIO_ENV.into(), "timeout_with_grandchild".into()),
-            (FAKE_AGY_PID_ENV.into(), pid_file.to_string_lossy().into_owned()),
-        ];
+        let mut checked = false;
+        for runner_timeout in [
+            teamproxy_testkit::NEVER_HAPPENS,
+            teamproxy_testkit::NEVER_HAPPENS * 4,
+            teamproxy_testkit::NEVER_HAPPENS * 16,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let pid_file = dir.path().join("gc.pid");
+            let mut runner = SystemAgyRunner::with_timeout(exe.clone(), runner_timeout);
+            runner.extra_env = vec![
+                (FAKE_AGY_SCENARIO_ENV.into(), "timeout_with_grandchild".into()),
+                (FAKE_AGY_PID_ENV.into(), pid_file.to_string_lossy().into_owned()),
+            ];
 
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(runner.run(&["fake_agy_grandchild_entry"]));
-        });
-        let bound = teamproxy_testkit::NEVER_HAPPENS * 10;
-        let res = rx.recv_timeout(bound);
-        let gc_pid: Option<u32> = std::fs::read_to_string(&pid_file)
-            .ok()
-            .and_then(|s| s.trim().parse().ok());
-        let res = match res {
-            Ok(r) => r,
-            Err(_) => {
-                if let Some(pid) = gc_pid {
-                    teamproxy_platform::kill_process_tree(pid);
-                }
-                panic!("SystemAgyRunner::run hung past timeout because grandchild held pipes");
-            }
-        };
-        let err = res.expect_err("timed-out agy must fail").to_string();
-        assert!(err.contains("시간이 초과"), "{err}");
-        if let Some(pid) = gc_pid {
-            teamproxy_testkit::wait_until_blocking("grandchild killed on agy timeout", || {
-                !teamproxy_platform::is_process_alive(pid)
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(runner.run(&["fake_agy_grandchild_entry"]));
             });
+            let res = rx.recv_timeout(teamproxy_testkit::HANG_GUARD);
+            let gc_pid: Option<u32> = std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|s| s.trim().parse().ok());
+            let _cleanup = KillTreeOnDrop(gc_pid);
+            let res = res.expect("SystemAgyRunner::run hung past HANG_GUARD because grandchild held pipes");
+            let err = res.expect_err("timed-out agy must fail").to_string();
+            assert!(err.contains("시간이 초과"), "{err}");
+            if let Some(pid) = gc_pid {
+                teamproxy_testkit::wait_until_blocking("grandchild killed on agy timeout", || {
+                    !teamproxy_platform::is_process_alive(pid)
+                });
+                checked = true;
+                break;
+            }
         }
+        assert!(checked, "grandchild never started within the longest timeout bound");
     }
 
     #[test]
     fn system_agy_runner_exit_does_not_hang_when_grandchild_holds_pipe() {
         let dir = tempfile::tempdir().unwrap();
         let pid_file = dir.path().join("gc.pid");
+        let exited_marker = dir.path().join("gc-self-exited");
         let exe = std::env::current_exe().unwrap();
-        let mut runner = SystemAgyRunner::with_timeout(exe, teamproxy_testkit::NEVER_HAPPENS * 10);
+        let mut runner = SystemAgyRunner::with_timeout(exe, teamproxy_testkit::HANG_GUARD);
         runner.extra_env = vec![
             (FAKE_AGY_SCENARIO_ENV.into(), "exit_with_lingering_grandchild".into()),
             (FAKE_AGY_PID_ENV.into(), pid_file.to_string_lossy().into_owned()),
+            (FAKE_AGY_GC_EXITED_ENV.into(), exited_marker.to_string_lossy().into_owned()),
         ];
 
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let _ = tx.send(runner.run(&["fake_agy_grandchild_entry"]));
         });
-        let bound = teamproxy_testkit::NEVER_HAPPENS * 10;
-        let res = rx.recv_timeout(bound);
+        let res = rx.recv_timeout(teamproxy_testkit::HANG_GUARD);
         let gc_pid: Option<u32> = std::fs::read_to_string(&pid_file)
             .ok()
             .and_then(|s| s.trim().parse().ok());
-        let out = match res {
-            Ok(Ok(o)) => o,
-            other => {
-                if let Some(pid) = gc_pid {
-                    teamproxy_platform::kill_process_tree(pid);
-                }
-                panic!("SystemAgyRunner::run hung or failed when grandchild held pipe: {other:?}");
-            }
-        };
+        let _cleanup = KillTreeOnDrop(gc_pid);
+        let out = res
+            .expect("SystemAgyRunner::run hung past HANG_GUARD when grandchild held pipe")
+            .expect("SystemAgyRunner::run must succeed when child exits cleanly");
         assert!(out.success);
         assert!(out.stdout.contains("hello-from-agy"), "{:?}", out.stdout);
         let gc_pid = gc_pid.expect("grandchild pid recorded");
+        assert!(
+            !exited_marker.exists(),
+            "grandchild must not have self-exited; runner must return without waiting for pipe EOF"
+        );
         teamproxy_testkit::wait_until_blocking("lingering agy grandchild cleaned up", || {
             !teamproxy_platform::is_process_alive(gc_pid)
         });
