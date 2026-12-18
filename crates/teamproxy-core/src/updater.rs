@@ -1257,6 +1257,35 @@ fn zip_failure(e: &zip::result::ZipError) -> UpdateError {
     update_err(UpdateFailureKind::Other, format!("업데이트 압축 파일(zip)을 읽지 못했습니다: {e}"))
 }
 
+/// Copy or sink a single zip entry bounded by `declared.min(remaining) + 1`, so both
+/// `ZipScan::ValidateOnly` and `ZipScan::Extract` stop immediately past the declared size
+/// instead of decoding up to `remaining` bytes on a forged header.
+fn copy_zip_entry_bounded<R: std::io::Read, W: std::io::Write>(
+    entry: &mut R,
+    dst: &mut W,
+    name: &str,
+    declared: u64,
+    remaining: u64,
+    io_context: &str,
+) -> UpdateResult<u64> {
+    use std::io::Read as _;
+    let limit = declared.min(remaining);
+    let actual = std::io::copy(&mut entry.take(limit.saturating_add(1)), dst).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::InvalidData {
+            unsafe_archive(name, &format!("압축 해제 데이터 이상: {e}"))
+        } else {
+            io_failure(io_context, &e)
+        }
+    })?;
+    if actual > remaining {
+        return Err(unsafe_archive(name, "압축 해제 크기 상한 초과"));
+    }
+    if actual != declared {
+        return Err(unsafe_archive(name, "선언 크기와 실제 크기가 다름"));
+    }
+    Ok(actual)
+}
+
 fn scan_zip(archive: &Path, mode: ZipScan<'_>, max_bytes: u64) -> UpdateResult<()> {
     let file = std::fs::File::open(archive).map_err(|e| read_archive_failure(&e))?;
     let mut zip = zip::ZipArchive::new(std::io::BufReader::new(file)).map_err(|e| zip_failure(&e))?;
@@ -1315,22 +1344,16 @@ fn scan_zip(archive: &Path, mode: ZipScan<'_>, max_bytes: u64) -> UpdateResult<(
         match mode {
             ZipScan::ValidateOnly => {
                 // Defend against deflate bombs even in validate-only mode: never trust the
-                // header's declared size alone; decode up to remaining + 1 bytes into a sink.
+                // header's declared size alone; decode up to declared.min(remaining) + 1 bytes.
                 let remaining = max_bytes.saturating_sub(total);
-                let actual = std::io::copy(&mut (&mut entry).take(remaining.saturating_add(1)), &mut std::io::sink())
-                    .map_err(|e| {
-                        if e.kind() == std::io::ErrorKind::InvalidData {
-                            unsafe_archive(&name, &format!("압축 해제 데이터 이상: {e}"))
-                        } else {
-                            io_failure("업데이트 압축 파일(zip)을 검증하지 못했습니다", &e)
-                        }
-                    })?;
-                if actual > remaining {
-                    return Err(unsafe_archive(&name, "압축 해제 크기 상한 초과"));
-                }
-                if actual != declared {
-                    return Err(unsafe_archive(&name, "선언 크기와 실제 크기가 다름"));
-                }
+                let actual = copy_zip_entry_bounded(
+                    &mut entry,
+                    &mut std::io::sink(),
+                    &name,
+                    declared,
+                    remaining,
+                    "업데이트 압축 파일(zip)을 검증하지 못했습니다",
+                )?;
                 total = total.saturating_add(actual);
             }
             ZipScan::Extract(dest) => {
@@ -1350,21 +1373,14 @@ fn scan_zip(archive: &Path, mode: ZipScan<'_>, max_bytes: u64) -> UpdateResult<(
                     })?;
                 // Never trust the declared size alone: copy at most one byte more and compare.
                 let remaining = max_bytes.saturating_sub(total);
-                let limit = declared.min(remaining);
-                let copied = std::io::copy(&mut (&mut entry).take(limit.saturating_add(1)), &mut out)
-                    .map_err(|e| {
-                        if e.kind() == std::io::ErrorKind::InvalidData {
-                            unsafe_archive(&name, &format!("압축 해제 데이터 이상: {e}"))
-                        } else {
-                            io_failure("업데이트 파일을 풀지 못했습니다", &e)
-                        }
-                    })?;
-                if copied > remaining {
-                    return Err(unsafe_archive(&name, "압축 해제 크기 상한 초과"));
-                }
-                if copied != declared {
-                    return Err(unsafe_archive(&name, "선언 크기와 실제 크기가 다름"));
-                }
+                let copied = copy_zip_entry_bounded(
+                    &mut entry,
+                    &mut out,
+                    &name,
+                    declared,
+                    remaining,
+                    "업데이트 파일을 풀지 못했습니다",
+                )?;
                 total = total.saturating_add(copied);
             }
         }
@@ -2308,6 +2324,34 @@ mod tests {
         let err = scan_zip(&multi, ZipScan::ValidateOnly, 512).unwrap_err();
         assert_eq!(err.kind, UpdateFailureKind::Security, "{err}");
         assert!(err.message.contains("상한"), "{err}");
+    }
+
+    #[test]
+    fn copy_zip_entry_bounded_stops_at_declared_plus_one_instead_of_remaining() {
+        struct CountingRepeat {
+            bytes_read: u64,
+        }
+        impl std::io::Read for CountingRepeat {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                buf.fill(b'z');
+                self.bytes_read = self.bytes_read.saturating_add(buf.len() as u64);
+                Ok(buf.len())
+            }
+        }
+        let mut reader = CountingRepeat { bytes_read: 0 };
+        let err = copy_zip_entry_bounded(&mut reader, &mut std::io::sink(), "bomb.bin", 10, 512, "verify")
+            .unwrap_err();
+        assert_eq!(err.kind, UpdateFailureKind::Security, "{err}");
+        assert!(err.message.contains("선언 크기와 실제 크기가 다름"), "{err}");
+        assert_eq!(reader.bytes_read, 11, "must stop at declared + 1, not remaining + 1");
+
+        // When declared exceeds remaining, cap at remaining + 1 and report cap exceeded.
+        let mut reader2 = CountingRepeat { bytes_read: 0 };
+        let err2 = copy_zip_entry_bounded(&mut reader2, &mut std::io::sink(), "big.bin", 1000, 64, "verify")
+            .unwrap_err();
+        assert_eq!(err2.kind, UpdateFailureKind::Security, "{err2}");
+        assert!(err2.message.contains("압축 해제 크기 상한 초과"), "{err2}");
+        assert_eq!(reader2.bytes_read, 65);
     }
 
     // ── network (loopback only) ──────────────────────────────────────────
