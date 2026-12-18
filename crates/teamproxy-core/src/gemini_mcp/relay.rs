@@ -298,7 +298,7 @@ fn session_key_from_path(path: &Path) -> String {
 
 enum SessionWireRead {
     Missing,
-    Valid(RelayStateWire),
+    Valid(Box<RelayStateWire>),
     Corrupt(anyhow::Error),
 }
 
@@ -331,13 +331,13 @@ fn read_session_wire_classified(path: &Path) -> Result<SessionWireRead> {
             "중계 상태 파일(설정 폴더의 {rel})이 올바른 JSON이 아닙니다 (enabled 또는 thread 필드가 필요합니다) — `teamagy gemini-mcp relay new {key}`를 실행하거나 해당 파일을 삭제해 복구하세요"
         )));
     }
-    Ok(SessionWireRead::Valid(wire))
+    Ok(SessionWireRead::Valid(Box::new(wire)))
 }
 
 fn read_session_wire(path: &Path) -> Result<Option<RelayStateWire>> {
     match read_session_wire_classified(path)? {
         SessionWireRead::Missing => Ok(None),
-        SessionWireRead::Valid(wire) => Ok(Some(wire)),
+        SessionWireRead::Valid(wire) => Ok(Some(*wire)),
         SessionWireRead::Corrupt(err) => Err(err),
     }
 }
@@ -707,7 +707,7 @@ pub fn clear_session_thread_with(
             remove_session_file_unlocked(&path)?;
             return Ok((safe_key, true, read_default_seed_without_thread(default_path)));
         }
-        SessionWireRead::Valid(wire) => wire,
+        SessionWireRead::Valid(wire) => *wire,
     };
     let had_thread = prev.thread.is_some();
     if !prev.has_preference() {
@@ -5367,8 +5367,9 @@ mod tests {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::inherit())
             .stderr(std::process::Stdio::inherit());
-        let child = gc.spawn().unwrap();
+        let mut child = gc.spawn().unwrap();
         std::fs::write(&pid_path, child.id().to_string()).unwrap();
+        let _ = child.try_wait();
         if scenario == "exit_with_lingering_grandchild" {
             use std::io::Write as _;
             let mut out = std::io::stdout();
@@ -5378,6 +5379,7 @@ mod tests {
         }
         let cap = teamproxy_testkit::HANG_GUARD;
         std::thread::park_timeout(cap);
+        let _ = child.wait();
         std::process::exit(0);
     }
 

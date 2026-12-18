@@ -2131,9 +2131,10 @@ pub(crate) mod fake {
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::inherit())
                 .stderr(std::process::Stdio::inherit());
-            let _child = gc.spawn().unwrap();
+            let mut child = gc.spawn().unwrap();
             let cap = teamproxy_testkit::HANG_GUARD;
             std::thread::park_timeout(cap);
+            let _ = child.wait();
             return 0;
         }
         if scenario == "echo_with_lingering_grandchild" {
@@ -2145,8 +2146,9 @@ pub(crate) mod fake {
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::inherit())
                 .stderr(std::process::Stdio::inherit());
-            let child = gc.spawn().unwrap();
+            let mut child = gc.spawn().unwrap();
             std::fs::write(pid_path, child.id().to_string()).unwrap();
+            let _ = child.try_wait();
         }
         let answer = input.as_ref().and_then(|i| {
             let eff = if scenario == "echo_with_lingering_grandchild" {

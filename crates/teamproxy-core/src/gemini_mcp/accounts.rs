@@ -2145,8 +2145,10 @@ mod tests {
 
         // UsagePageQuery failed (`last_error = Some(...)`, `query_ok = false`),
         // while VxUbXb succeeded with cleared locks (`mode_quota_ok = true`, `disabled_modes: []`).
-        let mut partial = AccountUsage::default();
-        partial.last_error = Some("UsagePageQuery 실패".into());
+        let mut partial = AccountUsage {
+            last_error: Some("UsagePageQuery 실패".into()),
+            ..AccountUsage::default()
+        };
         partial.apply_mode_quota(ParsedModeQuota::default());
 
         // 1. Explicit `apply_usage_update` preserves old 5h measurements while clearing old locks.
