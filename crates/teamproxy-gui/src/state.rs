@@ -808,6 +808,13 @@ impl GeminiMcpUi {
         }
     }
 
+    /// True when either `registration` or `relay` has not yet been populated (e.g. an initial
+    /// status read was superseded by a user action before returning), so the card should
+    /// retrigger `gemini_mcp_read_task()` once the action finishes.
+    pub fn needs_status_read(&self) -> bool {
+        self.registration.is_none() || self.relay.is_none()
+    }
+
     /// Starts an EGO multi-profile scan unless a scan, usage refresh, EGO check, account edit,
     /// MCP registration write, or relay install/uninstall runs (only the button calls this).
     /// Supersedes any in-flight status read.
@@ -2718,7 +2725,11 @@ impl AppState {
                             GeminiRegAction::Unregister => "Gemini 웹 MCP 등록을 해제했습니다.",
                         };
                         self.push_toast(done, false);
-                        Task::none()
+                        if self.gemini_mcp.needs_status_read() {
+                            self.gemini_mcp_read_task()
+                        } else {
+                            Task::none()
+                        }
                     }
                     Err(e) => {
                         self.push_toast(e, true);
@@ -2773,7 +2784,11 @@ impl AppState {
                 };
                 self.gemini_mcp.apply_scan(outcome);
                 self.push_toast(toast_msg, is_error);
-                Task::none()
+                if self.gemini_mcp.needs_status_read() {
+                    self.gemini_mcp_read_task()
+                } else {
+                    Task::none()
+                }
             }
             Message::GeminiUsageRefresh => {
                 if !self.gemini_mcp.begin_usage_refresh() {
@@ -2823,7 +2838,11 @@ impl AppState {
                     Ok(_) => self.push_toast("Gemini 웹 계정 설정을 저장했습니다.", false),
                     Err(e) => self.push_toast(e, true),
                 }
-                Task::none()
+                if self.gemini_mcp.needs_status_read() {
+                    self.gemini_mcp_read_task()
+                } else {
+                    Task::none()
+                }
             }
             Message::GeminiRelayInstall | Message::GeminiRelayUninstall => {
                 let install = matches!(message, Message::GeminiRelayInstall);
@@ -2882,7 +2901,11 @@ impl AppState {
                             }
                         };
                         self.push_toast(done, false);
-                        Task::none()
+                        if self.gemini_mcp.needs_status_read() {
+                            self.gemini_mcp_read_task()
+                        } else {
+                            Task::none()
+                        }
                     }
                     Err(e) => {
                         self.push_toast(e, true);
@@ -7851,5 +7874,93 @@ mod tests {
             "toast must include env opt-out hint: {}",
             toast.message
         );
+    }
+
+    #[test]
+    fn superseded_initial_gemini_read_retriggers_after_scan_edit_or_relay() {
+        // 1) Scan started during initial read (`registration == None`, `relay == None`),
+        //    finishes without populating registration/relay -> must retrigger status read.
+        let mut st = AppState::initial();
+        let _ = st.update(Message::SelectPool(PoolKind::Agy));
+        assert!(st.gemini_mcp.reading);
+        let _ = st.update(Message::GeminiAccountsScan);
+        assert!(!st.gemini_mcp.reading, "begin_scan invalidates in-flight read");
+        let _ = st.update(Message::GeminiAccountsScanFinished(
+            GeminiAccountsScanOutcome::Done {
+                accounts: Vec::new(),
+                ready: 0,
+                needs_login: 1,
+                failed: 0,
+                registration: None,
+                relay: None,
+                setup: None,
+            },
+        ));
+        assert!(
+            st.gemini_mcp.reading,
+            "scan finishing while registration/relay are still None must retrigger gemini_mcp_read_task"
+        );
+
+        // 2) Account edit started during initial read -> must retrigger status read on finish.
+        let mut st2 = AppState::initial();
+        let _ = st2.update(Message::SelectPool(PoolKind::Agy));
+        assert!(st2.gemini_mcp.reading);
+        let _ = st2.update(Message::GeminiAccountToggle("p1".into(), false));
+        assert!(!st2.gemini_mcp.reading);
+        let _ = st2.update(Message::GeminiAccountEditFinished(Ok(Vec::new())));
+        assert!(
+            st2.gemini_mcp.reading,
+            "account edit finishing while registration/relay are still None must retrigger gemini_mcp_read_task"
+        );
+
+        // 3) Relay action started during initial read (`registration == None`) -> even on Ok(relay),
+        //    registration is still None so status read must retrigger.
+        let mut st3 = AppState::initial();
+        let _ = st3.update(Message::SelectPool(PoolKind::Agy));
+        assert!(st3.gemini_mcp.reading);
+        let _ = st3.update(Message::GeminiRelayInstall);
+        assert!(!st3.gemini_mcp.reading);
+        let _ = st3.update(Message::GeminiRelayActionFinished(Ok(RelayStatus {
+            plugin_name: "teamproxy-gemini-relay".into(),
+            agy_available: true,
+            staged: true,
+            installed: true,
+            enabled: true,
+            detail: String::new(),
+            model_commands: Vec::new(),
+            status_error: None,
+        })));
+        assert!(
+            st3.gemini_mcp.reading,
+            "relay action finishing while registration is still None must retrigger gemini_mcp_read_task"
+        );
+
+        // 4) When both registration and relay are already populated, finishing scan does NOT re-read.
+        let mut st4 = AppState::initial();
+        let _ = st4.update(Message::SelectPool(PoolKind::Agy));
+        st4.gemini_mcp.registration = Some(Ok(Some(Registration::Missing)));
+        st4.gemini_mcp.relay = Some(RelayStatus {
+            plugin_name: "teamproxy-gemini-relay".into(),
+            agy_available: true,
+            staged: false,
+            installed: false,
+            enabled: false,
+            detail: String::new(),
+            model_commands: Vec::new(),
+            status_error: None,
+        });
+        let _ = st4.update(Message::GeminiAccountsScan);
+        let _ = st4.update(Message::GeminiAccountsScanFinished(
+            GeminiAccountsScanOutcome::Done {
+                accounts: Vec::new(),
+                ready: 0,
+                needs_login: 0,
+                failed: 0,
+                registration: None,
+                relay: None,
+                setup: None,
+            },
+        ));
+        assert!(!st4.gemini_mcp.reading);
     }
 }
