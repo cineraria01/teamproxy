@@ -2706,8 +2706,9 @@ fn parse_leftover_suffix(rest: &str) -> Option<Option<u64>> {
 
 /// Classify a swap leftover filename, returning `Some(created_unix_secs)` when matched:
 /// `.<n>.{new,old,stage,probe}-{<secs>-}<hex>`, Windows `<n>.old` / `<n>.old-{<secs>-}<hex>`,
-/// and custom-named TeamProxy `.app` bundle leftovers (e.g. `.MyTeamProxy.app.stage-*`,
-/// `MyTeamProxy.app.old-*`). Never matches lock files, unrelated apps, or a user's `teamproxy.old`.
+/// and dot-prefixed custom-named TeamProxy `.app` bundle leftovers (e.g. `.MyTeamProxy.app.stage-*`,
+/// `.MyTeamProxy.app.old-*`). Never matches lock files, unrelated apps, a user's `teamproxy.old`,
+/// or dotless manual `.app` backups (e.g. `TeamProxy.app.old-1`, `MyTeamProxy.app.old-*`).
 fn parse_self_update_leftover(name: &str) -> Option<Option<u64>> {
     parse_self_update_leftover_with_extra(name, &[])
 }
@@ -2733,31 +2734,18 @@ fn parse_self_update_leftover_with_extra(name: &str, extra_names: &[&str]) -> Op
                 return Some(ts);
             }
         }
-        if n.to_ascii_lowercase().ends_with(".app") {
-            for tag in ["stage", "old"] {
-                if let Some(ts) = name
-                    .strip_prefix(&format!("{n}.{tag}-"))
-                    .and_then(parse_leftover_suffix)
-                {
-                    return Some(ts);
-                }
-            }
-        }
     }
-    let (stripped, allowed_tags): (&str, &[&str]) = if let Some(s) = name.strip_prefix('.') {
-        (s, &["new", "old", "stage", "probe"])
-    } else {
-        (name, &["stage", "old"])
-    };
-    let lower = stripped.to_ascii_lowercase();
-    for tag in allowed_tags {
-        let marker = format!(".app.{tag}-");
-        if let Some(pos) = lower.find(&marker) {
-            let bundle_stem = &lower[..pos];
-            if bundle_stem.contains("teamproxy") {
-                let rest = &stripped[pos + marker.len()..];
-                if let Some(ts) = parse_leftover_suffix(rest) {
-                    return Some(ts);
+    if let Some(stripped) = name.strip_prefix('.') {
+        let lower = stripped.to_ascii_lowercase();
+        for tag in ["new", "old", "stage", "probe"] {
+            let marker = format!(".app.{tag}-");
+            if let Some(pos) = lower.find(&marker) {
+                let bundle_stem = &lower[..pos];
+                if bundle_stem.contains("teamproxy") {
+                    let rest = &stripped[pos + marker.len()..];
+                    if let Some(ts) = parse_leftover_suffix(rest) {
+                        return Some(ts);
+                    }
                 }
             }
         }
@@ -5162,15 +5150,20 @@ mod self_update_tests {
     #[test]
     fn leftover_cleanup_handles_custom_named_app_bundle_stage_and_old_dirs() {
         let dir = fresh_dir("cleanup-custom-app");
-        let keep = ["MyTeamProxy.app", "Safari.app", ".Safari.app.stage-deadbeef", "OtherApp.app.old-12345"];
+        let keep = [
+            "MyTeamProxy.app",
+            "MyTeamProxy.app.stage-12345",
+            "MyTeamProxy.app.old-1700000000-abcdef01",
+            "Safari.app",
+            ".Safari.app.stage-deadbeef",
+            "OtherApp.app.old-12345",
+        ];
         for name in keep {
             write(&dir.0.join(name).join("Contents").join("Info.plist"), b"keep");
         }
         for leftover in [
             ".MyTeamProxy.app.stage-1700000000-deadbeef",
             ".MyTeamProxy.app.old-12345",
-            "MyTeamProxy.app.stage-12345",
-            "MyTeamProxy.app.old-1700000000-abcdef01",
             ".TeamProxy 2.app.stage-beef",
         ] {
             assert!(is_self_update_leftover(leftover), "must match custom app leftover: {leftover}");
@@ -5178,21 +5171,28 @@ mod self_update_tests {
         }
         assert!(!is_self_update_leftover(".Safari.app.stage-deadbeef"));
         assert!(!is_self_update_leftover("OtherApp.app.old-12345"));
+        assert!(!is_self_update_leftover("MyTeamProxy.app.stage-12345"));
+        assert!(!is_self_update_leftover("MyTeamProxy.app.old-1700000000-abcdef01"));
 
         cleanup_self_update_leftovers_in(&dir.0, Duration::ZERO);
         let mut expected: Vec<String> = keep.iter().map(|s| s.to_string()).collect();
         expected.sort();
         assert_eq!(listing(&dir.0), expected);
 
-        // An arbitrarily renamed bundle passed via extra_names is also cleaned up.
+        // An arbitrarily renamed bundle passed via extra_names cleans only dot-prefixed leftovers
+        // created by `sibling_update_path`, preserving dotless manual backups.
         let custom_dir = fresh_dir("cleanup-arbitrary-app");
         write(
             &custom_dir.0.join(".CustomLauncher.app.stage-1700000000-deadbeef").join("Info.plist"),
             b"stage",
         );
         write(
+            &custom_dir.0.join(".CustomLauncher.app.old-12345").join("Info.plist"),
+            b"old-dot",
+        );
+        write(
             &custom_dir.0.join("CustomLauncher.app.old-12345").join("Info.plist"),
-            b"old",
+            b"manual-backup",
         );
         write(&custom_dir.0.join("CustomLauncher.app").join("Info.plist"), b"live");
         cleanup_self_update_leftovers_in_with_extra(
@@ -5200,7 +5200,48 @@ mod self_update_tests {
             Duration::ZERO,
             &["CustomLauncher.app"],
         );
-        assert_eq!(listing(&custom_dir.0), vec!["CustomLauncher.app".to_string()]);
+        assert_eq!(
+            listing(&custom_dir.0),
+            vec!["CustomLauncher.app".to_string(), "CustomLauncher.app.old-12345".to_string()]
+        );
+    }
+
+    #[test]
+    fn leftover_cleanup_preserves_dotless_manual_app_backups() {
+        let dir = fresh_dir("cleanup-dotless-manual-app-backups");
+        let manual_backups = [
+            "TeamProxy.app",
+            "TeamProxy.app.old-1",
+            "TeamProxy.app.stage-deadbeef",
+            "MyTeamProxy.app.old-1700000000-abcdef01",
+            "MyTeamProxy.app.stage-12345",
+            "CustomLauncher.app",
+            "CustomLauncher.app.old-12345",
+        ];
+        for name in manual_backups {
+            assert!(
+                parse_self_update_leftover_with_extra(name, &["CustomLauncher.app"]).is_none(),
+                "dotless manual backup must never match leftover cleanup: {name}"
+            );
+            write(&dir.0.join(name).join("Contents").join("Info.plist"), b"manual-keep");
+        }
+        for dot_leftover in [
+            ".MyTeamProxy.app.stage-1700000000-deadbeef",
+            ".MyTeamProxy.app.old-12345",
+            ".CustomLauncher.app.stage-1700000000-deadbeef",
+            ".CustomLauncher.app.old-12345",
+        ] {
+            assert!(
+                parse_self_update_leftover_with_extra(dot_leftover, &["CustomLauncher.app"]).is_some(),
+                "dot-prefixed swap leftover must match: {dot_leftover}"
+            );
+            write(&dir.0.join(dot_leftover).join("Contents").join("Info.plist"), b"swap-leftover");
+        }
+
+        cleanup_self_update_leftovers_in_with_extra(&dir.0, Duration::ZERO, &["CustomLauncher.app"]);
+        let mut expected: Vec<String> = manual_backups.iter().map(|s| s.to_string()).collect();
+        expected.sort();
+        assert_eq!(listing(&dir.0), expected);
     }
 
     #[test]
