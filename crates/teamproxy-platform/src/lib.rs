@@ -1327,6 +1327,34 @@ pub(crate) fn self_link_removable_at(binary: &Path, shim: &Path) -> bool {
     }
 }
 
+/// Remove a stale TeamProxy-owned `teamproxy.cmd` shim left next to a real `teamproxy.exe`
+/// (e.g. when [`plan_self_link`] returns [`SelfLinkPlan::KeepExistingBinary`] on Windows).
+/// On Unix, where the link and binary share one path, this is a no-op returning `Ok(false)`.
+/// Foreign `.cmd` files are never removed.
+pub fn remove_stale_self_shim(bin_dir: &Path) -> Result<bool> {
+    remove_stale_self_shim_at(&self_binary_path(bin_dir), &self_link_path(bin_dir))
+}
+
+pub(crate) fn remove_stale_self_shim_at(binary: &Path, shim: &Path) -> Result<bool> {
+    if shim == binary {
+        return Ok(false);
+    }
+    let Ok(meta) = shim.symlink_metadata() else {
+        return Ok(false);
+    };
+    if !meta.file_type().is_file() {
+        return Ok(false);
+    }
+    let Ok(content) = std::fs::read_to_string(shim) else {
+        return Ok(false);
+    };
+    if !windows_render::is_teamproxy_multicall_shim(&content) {
+        return Ok(false);
+    }
+    std::fs::remove_file(shim)?;
+    Ok(true)
+}
+
 /// Resolve a binary name against `PATH`: Unix requires an execute bit; Windows tries
 /// `.exe`, `.com`, `.cmd`, `.bat` before the bare name (an npm POSIX shim is not runnable there).
 pub fn resolve_binary_in_path(name: &str) -> Option<PathBuf> {
@@ -3964,6 +3992,43 @@ mod tests {
         std::fs::write(&shim, ours).unwrap();
         assert!(self_link_removable_at(&binary, &shim));
         assert_eq!(plan_self_link_at(&exe, &binary, &shim), SelfLinkPlan::Create);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_stale_self_shim_cleans_only_teamproxy_cmd_next_to_binary() {
+        let dir = unique_test_dir("stale-self-shim");
+        let exe = dir.join("app").join("teamproxy.exe");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"running").unwrap();
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let binary = bin.join("teamproxy.exe");
+        let shim = bin.join("teamproxy.cmd");
+        std::fs::write(&binary, b"existing real binary").unwrap();
+
+        // No shim yet → no-op.
+        assert!(!remove_stale_self_shim_at(&binary, &shim).unwrap());
+
+        // Unix shape (same path for binary and link) → always no-op even if file exists.
+        let unix_bin = bin.join("teamproxy");
+        std::fs::write(&unix_bin, b"unix binary").unwrap();
+        assert!(!remove_stale_self_shim_at(&unix_bin, &unix_bin).unwrap());
+        assert!(unix_bin.is_file());
+
+        // Foreign .cmd next to teamproxy.exe → untouched.
+        std::fs::write(&shim, "@echo off\r\necho foreign\r\n").unwrap();
+        assert!(!remove_stale_self_shim_at(&binary, &shim).unwrap());
+        assert!(shim.is_file());
+
+        // TeamProxy-owned stale .cmd next to teamproxy.exe → removed, real binary preserved.
+        let rendered = windows_render::render_multicall_shim(&exe, "").unwrap();
+        std::fs::write(&shim, rendered).unwrap();
+        assert!(remove_stale_self_shim_at(&binary, &shim).unwrap());
+        assert!(shim.symlink_metadata().is_err());
+        assert_eq!(std::fs::read(&binary).unwrap(), b"existing real binary");
+        // Calling public wrapper on empty dir never fails.
+        assert!(!remove_stale_self_shim(&dir.join("empty")).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
