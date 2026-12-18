@@ -925,13 +925,10 @@ fn gui_autostart_plist_path() -> PathBuf {
         .join("com.teamproxy.gui.plist")
 }
 
-pub fn autostart_enable(gui_bin: &Path) -> Result<()> {
-    let plist_path = gui_autostart_plist_path();
+fn render_gui_autostart_plist(gui_bin: &Path, log_path: &Path) -> String {
     let prog = xml_escape(&gui_bin.to_string_lossy());
-    let log_dir = default_log_dir();
-    let _ = fs::create_dir_all(&log_dir);
-    let log_str = xml_escape(&log_dir.join("teamproxy-gui.log").to_string_lossy());
-    let content = format!(
+    let log_str = xml_escape(&log_path.to_string_lossy());
+    format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -947,6 +944,8 @@ pub fn autostart_enable(gui_bin: &Path) -> Result<()> {
   <true/>
   <key>KeepAlive</key>
   <false/>
+  <key>Umask</key>
+  <integer>63</integer>
   <key>StandardOutPath</key>
   <string>{log_str}</string>
   <key>StandardErrorPath</key>
@@ -954,8 +953,21 @@ pub fn autostart_enable(gui_bin: &Path) -> Result<()> {
 </dict>
 </plist>
 "#
-    );
-    write_atomic_file(&plist_path, content.as_bytes(), false)
+    )
+}
+
+fn autostart_enable_at(gui_bin: &Path, plist_path: &Path, log_path: &Path) -> Result<()> {
+    crate::open_private_log_file(log_path).map(drop)?;
+    let content = render_gui_autostart_plist(gui_bin, log_path);
+    write_atomic_file(plist_path, content.as_bytes(), false)
+}
+
+pub fn autostart_enable(gui_bin: &Path) -> Result<()> {
+    autostart_enable_at(
+        gui_bin,
+        &gui_autostart_plist_path(),
+        &default_log_dir().join("teamproxy-gui.log"),
+    )
 }
 
 pub fn autostart_disable() -> Result<()> {
@@ -1686,6 +1698,32 @@ mod tests {
         fs::set_permissions(&f, fs::Permissions::from_mode(0o640)).unwrap();
         assert_eq!(file_is_private(&f), Some(false));
         assert_eq!(file_is_private(&dir.0.join("missing.json")), None);
+    }
+
+    #[test]
+    fn gui_autostart_sets_private_umask_and_prepares_0600_log() {
+        let dir = fresh_dir("gui-autostart");
+        let gui_bin = Path::new("/Applications/TeamProxy.app/Contents/MacOS/teamproxy-gui");
+        let plist = dir.0.join("LaunchAgents").join("com.teamproxy.gui.plist");
+        let log_dir = dir.0.join("logs");
+        let log_path = log_dir.join("teamproxy-gui.log");
+
+        // Pre-create a looser 0755 dir and 0644 log file to verify in-place tightening too.
+        fs::create_dir_all(&log_dir).unwrap();
+        fs::set_permissions(&log_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(&log_path, b"old gui log\n").unwrap();
+        fs::set_permissions(&log_path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        autostart_enable_at(gui_bin, &plist, &log_path).unwrap();
+
+        let xml = fs::read_to_string(&plist).unwrap();
+        assert!(
+            xml.contains("<key>Umask</key>\n  <integer>63</integer>"),
+            "GUI autostart plist must set Umask 63 (0077):\n{xml}"
+        );
+        assert_eq!(mode(&log_dir), 0o700, "GUI log dir must be 0700");
+        assert_eq!(mode(&log_path), 0o600, "GUI log file must be tightened to 0600");
+        assert_eq!(fs::read_to_string(&log_path).unwrap(), "old gui log\n");
     }
 
     #[test]
