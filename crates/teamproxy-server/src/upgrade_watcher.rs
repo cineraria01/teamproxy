@@ -176,6 +176,9 @@ pub trait UpgradeHost: Send + Sync {
     fn try_begin_upgrade_drain(&self) -> bool {
         self.active() == 0
     }
+    /// Disarm draining if the caller decides not to shut down (e.g. pre-shutdown binary probe
+    /// failed) so the server continues handling requests normally.
+    fn cancel_upgrade_drain(&self) {}
 }
 
 impl UpgradeHost for crate::ProxyHandle {
@@ -187,6 +190,9 @@ impl UpgradeHost for crate::ProxyHandle {
     }
     fn try_begin_upgrade_drain(&self) -> bool {
         crate::ProxyHandle::try_begin_upgrade_drain(self)
+    }
+    fn cancel_upgrade_drain(&self) {
+        crate::ProxyHandle::cancel_upgrade_drain(self);
     }
 }
 
@@ -254,6 +260,15 @@ impl BinaryUpgradeWatcher {
     pub fn with_version_probe(mut self, probe: VersionProbe) -> Self {
         self.probe = probe;
         self
+    }
+
+    /// Mark the last verified `(fingerprint, marker)` candidate as unusable (e.g. a pre-shutdown
+    /// probe failed) so the server stays up with `pendingUpgrade` intact and does not retry the
+    /// same broken binary, while still detecting a later valid replacement.
+    pub fn reject_current_verified(&mut self) {
+        if let Some((candidate, _)) = self.verified.take() {
+            self.rejected.insert(candidate);
+        }
     }
 
     /// One detection pass: the newer version a verified swapped binary reports, if any.

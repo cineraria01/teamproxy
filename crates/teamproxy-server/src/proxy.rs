@@ -1033,6 +1033,11 @@ impl ProxyHandle {
         }
     }
 
+    /// Disarm draining (e.g. if a pre-shutdown binary probe fails and the server stays up).
+    pub fn cancel_upgrade_drain(&self) {
+        self.draining.store(false, Ordering::SeqCst);
+    }
+
     /// Show (or clear) the version a swapped binary is waiting with as `pendingUpgrade`.
     pub fn set_pending_upgrade(&self, version: Option<String>) {
         *self.shared.pending_upgrade.lock().unwrap() = version;

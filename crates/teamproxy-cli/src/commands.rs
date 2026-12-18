@@ -1068,13 +1068,18 @@ async fn cmd_server(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
             pool.display_title(),
             remote_client.url
         );
-        let upgraded = tokio::select! {
-            _ = async {
+        let upgraded = wait_for_verified_upgrade_with(
+            pool,
+            &mut upgrade,
+            &*open_connections,
+            launch_exe.as_deref(),
+            async {
                 let mut watcher = teamproxy_platform::SignalWatcher::new();
                 while !matches!(watcher.next().await, teamproxy_platform::ProcessSignal::Shutdown) {}
-            } => None,
-            v = wait_upgrade(upgrade.as_mut(), &*open_connections) => Some(v),
-        };
+            },
+            teamproxy_server::upgrade_watcher::probe_binary_version,
+        )
+        .await;
         let _ = shut_tx.send(true);
         clear_server_state(config_path);
         if let Some(task) = auto_update {
@@ -1102,10 +1107,15 @@ async fn cmd_server(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
 
     // Wait for Ctrl-C / SIGTERM (SIGHUP reloads the whole config: accounts, remote, byok, proxy
     // key) or for an installed upgrade with no request in flight.
-    let upgraded = tokio::select! {
-        _ = wait_for_shutdown_signal(&handle) => None,
-        v = wait_upgrade(upgrade.as_mut(), &handle) => Some(v),
-    };
+    let upgraded = wait_for_verified_upgrade_with(
+        pool,
+        &mut upgrade,
+        &handle,
+        launch_exe.as_deref(),
+        wait_for_shutdown_signal(&handle),
+        teamproxy_server::upgrade_watcher::probe_binary_version,
+    )
+    .await;
     if let Some(task) = auto_update {
         task.abort();
     }
@@ -1140,6 +1150,60 @@ async fn wait_upgrade(watcher: Option<&mut BinaryUpgradeWatcher>, host: &dyn Upg
     match watcher {
         Some(w) => w.wait_until_idle_upgrade(host).await,
         None => std::future::pending().await,
+    }
+}
+
+/// Wait for either a shutdown signal or an idle upgrade whose replacement binary passes a
+/// pre-shutdown probe (`probe_binary_version`). If the binary fails to launch/report a newer
+/// version right before shutdown, disarm draining, keep `pendingUpgrade` intact, log the error,
+/// reject that broken fingerprint, and keep the server running (#52).
+async fn wait_for_verified_upgrade_with<H, S, P>(
+    pool: PoolKind,
+    watcher: &mut Option<BinaryUpgradeWatcher>,
+    host: &H,
+    launch_exe: Option<&Path>,
+    shutdown: S,
+    probe: P,
+) -> Option<String>
+where
+    H: UpgradeHost,
+    S: std::future::Future<Output = ()>,
+    P: Fn(&Path) -> Option<String> + Send + Sync + Clone + 'static,
+{
+    tokio::pin!(shutdown);
+    loop {
+        let version = tokio::select! {
+            _ = &mut shutdown => return None,
+            v = wait_upgrade(watcher.as_mut(), host) => v,
+        };
+        let Some(exe) = launch_exe else {
+            return Some(version);
+        };
+        let exe_owned = exe.to_path_buf();
+        let probe_fn = probe.clone();
+        let reported = tokio::task::spawn_blocking(move || probe_fn(&exe_owned))
+            .await
+            .ok()
+            .flatten();
+        let ok = reported
+            .as_deref()
+            .is_some_and(|v| teamproxy_core::updater::is_newer_version(teamproxy_server::TEAMPROXY_VERSION, v));
+        if ok {
+            return Some(version);
+        }
+        host.cancel_upgrade_drain();
+        host.set_pending_upgrade(Some(version.clone()));
+        if let Some(w) = watcher.as_mut() {
+            w.reject_current_verified();
+        }
+        let msg = format!(
+            "[{}] 새 실행 파일({}) 사전 점검 실패(보고 판: {:?}) — 서버를 내리지 않고 계속 실행합니다 (대기 판: {version}).",
+            pool.display_title(),
+            exe.display(),
+            reported,
+        );
+        tracing::error!("{msg}");
+        eprint_redacted(&msg);
     }
 }
 
@@ -7983,5 +8047,178 @@ mod tests {
             bin_dir_arg(&s(&["--bin-dir", "/tmp/before-sep-bin", "--", "--bin-dir", "/tmp/after"])),
             PathBuf::from("/tmp/before-sep-bin")
         );
+    }
+
+    #[tokio::test]
+    async fn pre_shutdown_probe_failure_keeps_server_up_and_preserves_pending_upgrade() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Mutex;
+        use teamproxy_core::auto_update::{write_applied_marker_at, SelfUpdateAppliedMarker};
+        use teamproxy_server::upgrade_watcher::{
+            probe_binary_version, BinaryUpgradeWatcher, UpgradeHost, UpgradeWatcherConfig,
+        };
+
+        struct FakeUpgradeHost {
+            pending: Mutex<Option<String>>,
+            draining: AtomicBool,
+            cancel_calls: AtomicUsize,
+        }
+        impl UpgradeHost for FakeUpgradeHost {
+            fn active(&self) -> usize {
+                0
+            }
+            fn set_pending_upgrade(&self, version: Option<String>) {
+                *self.pending.lock().unwrap() = version;
+            }
+            fn try_begin_upgrade_drain(&self) -> bool {
+                self.draining.store(true, Ordering::SeqCst);
+                true
+            }
+            fn cancel_upgrade_drain(&self) {
+                self.draining.store(false, Ordering::SeqCst);
+                self.cancel_calls.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("teamproxy");
+        std::fs::write(&exe, b"old binary").unwrap();
+        let marker = dir.path().join("self-update-applied.json");
+
+        // Real probe_binary_version returns None on an unexecutable / corrupt file.
+        assert_eq!(probe_binary_version(&exe), None);
+
+        let cfg = UpgradeWatcherConfig {
+            poll_interval: Duration::from_millis(10),
+            min_uptime: Duration::ZERO,
+            idle_stable: Duration::from_millis(20),
+            current_version: "2.0.21".into(),
+            launch_exe: exe.clone(),
+            marker_path: marker.clone(),
+            hold: None,
+        };
+        // Initial watcher check succeeds (simulating swap verified earlier), then the file is
+        // broken/unrunnable by the time pre-shutdown verification runs.
+        let mut watcher = Some(BinaryUpgradeWatcher::new(cfg).with_version_probe(Arc::new(|_| {
+            Some("99.0.0".to_string())
+        })));
+        write_applied_marker_at(
+            &marker,
+            &SelfUpdateAppliedMarker {
+                from: "2.0.21".into(),
+                to: "99.0.0".into(),
+                applied_at_ms: 1,
+                replaced: vec![],
+            },
+        )
+        .unwrap();
+        let staged = dir.path().join("staged");
+        std::fs::write(&staged, b"corrupt new binary").unwrap();
+        std::fs::rename(&staged, &exe).unwrap();
+
+        let host = Arc::new(FakeUpgradeHost {
+            pending: Mutex::new(None),
+            draining: AtomicBool::new(false),
+            cancel_calls: AtomicUsize::new(0),
+        });
+        let probe_calls = Arc::new(AtomicUsize::new(0));
+        let (shut_tx, shut_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let h = host.clone();
+        let pc = probe_calls.clone();
+        let exe_for_task = exe.clone();
+        let task = tokio::spawn(async move {
+            wait_for_verified_upgrade_with(
+                PoolKind::Anthropic,
+                &mut watcher,
+                h.as_ref(),
+                Some(exe_for_task.as_path()),
+                async move {
+                    let _ = shut_rx.await;
+                },
+                move |_| {
+                    pc.fetch_add(1, Ordering::SeqCst);
+                    None
+                },
+            )
+            .await
+        });
+
+        teamproxy_testkit::wait_until("pre-shutdown probe runs and cancels drain", || {
+            probe_calls.load(Ordering::SeqCst) >= 1 && host.cancel_calls.load(Ordering::SeqCst) >= 1
+        })
+        .await;
+        assert!(
+            !host.draining.load(Ordering::SeqCst),
+            "draining must be rolled back when pre-shutdown probe fails (#52)"
+        );
+        assert_eq!(
+            host.pending.lock().unwrap().as_deref(),
+            Some("99.0.0"),
+            "pendingUpgrade must stay set when pre-shutdown probe fails (#52)"
+        );
+        assert!(!task.is_finished(), "server must stay up instead of shutting down (#52)");
+
+        let _ = shut_tx.send(());
+        let res = teamproxy_testkit::within("clean shutdown after failed upgrade probe", task)
+            .await
+            .unwrap();
+        assert_eq!(res, None, "must not hand over after failed pre-shutdown probe");
+        assert_eq!(
+            probe_calls.load(Ordering::SeqCst),
+            1,
+            "same broken binary must not be probed in a tight loop"
+        );
+
+        // Positive case: once a healthy newer binary replaces the broken one, pre-shutdown probe
+        // succeeds and hands over while keeping draining armed.
+        let staged_ok = dir.path().join("staged-ok");
+        std::fs::write(&staged_ok, b"healthy new binary 99.0.1").unwrap();
+        std::fs::rename(&staged_ok, &exe).unwrap();
+        let cfg_ok = UpgradeWatcherConfig {
+            poll_interval: Duration::from_millis(10),
+            min_uptime: Duration::ZERO,
+            idle_stable: Duration::from_millis(20),
+            current_version: "2.0.21".into(),
+            launch_exe: exe.clone(),
+            marker_path: marker.clone(),
+            hold: None,
+        };
+        let mut w_ok = Some(BinaryUpgradeWatcher::new(cfg_ok).with_version_probe(Arc::new(|_| {
+            Some("99.0.1".to_string())
+        })));
+        write_applied_marker_at(
+            &marker,
+            &SelfUpdateAppliedMarker {
+                from: "2.0.21".into(),
+                to: "99.0.1".into(),
+                applied_at_ms: 2,
+                replaced: vec![],
+            },
+        )
+        .unwrap();
+        let staged_ok2 = dir.path().join("staged-ok2");
+        std::fs::write(&staged_ok2, b"healthy swapped 99.0.1!!").unwrap();
+        std::fs::rename(&staged_ok2, &exe).unwrap();
+        let host_ok = FakeUpgradeHost {
+            pending: Mutex::new(None),
+            draining: AtomicBool::new(false),
+            cancel_calls: AtomicUsize::new(0),
+        };
+        let ok_res = teamproxy_testkit::within(
+            "healthy pre-shutdown probe returns version",
+            wait_for_verified_upgrade_with(
+                PoolKind::Anthropic,
+                &mut w_ok,
+                &host_ok,
+                Some(exe.as_path()),
+                std::future::pending(),
+                |_| Some("99.0.1".to_string()),
+            ),
+        )
+        .await;
+        assert_eq!(ok_res.as_deref(), Some("99.0.1"));
+        assert!(host_ok.draining.load(Ordering::SeqCst));
+        assert_eq!(host_ok.cancel_calls.load(Ordering::SeqCst), 0);
     }
 }
