@@ -513,10 +513,33 @@ fn macos_app_zip_name(arch: &str) -> String {
     release_asset_name(VERSION, ReleaseAssetKind::MacosAppZip { arch: arch.to_string() })
 }
 
-pub fn package_macos(sign: bool, notarize: bool, target: Option<&str>, sign_key: Option<&str>) -> Result<()> {
-    if teamproxy_platform::platform_name() != "macos" {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MacosPackagePlan {
+    target: Option<String>,
+    arch: String,
+    dmg_archive: String,
+    app_zip_archive: String,
+}
+
+fn plan_macos_package(target: Option<&str>, host_os: &str) -> Result<MacosPackagePlan> {
+    if host_os != "macos" {
         bail!("package-macos는 macOS 호스트에서만 실행할 수 있습니다.");
     }
+    if let Some(t) = target.filter(|t| !t.contains("-apple-darwin")) {
+        bail!("package-macos에는 macOS(-apple-darwin) 타깃만 쓸 수 있습니다: {t}");
+    }
+    let arch = arch_label(target).to_string();
+    Ok(MacosPackagePlan {
+        target: target.map(str::to_string),
+        dmg_archive: format!("TeamProxy-{VERSION}-macos-{arch}.dmg"),
+        app_zip_archive: macos_app_zip_name(&arch),
+        arch,
+    })
+}
+
+pub fn package_macos(sign: bool, notarize: bool, target: Option<&str>, sign_key: Option<&str>) -> Result<()> {
+    let plan = plan_macos_package(target, teamproxy_platform::platform_name())?;
+    let target = plan.target.as_deref();
     // Apple only notarizes signed code, so `--notarize` always signs.
     let sign = sign || notarize;
     let root = workspace_root();
@@ -629,12 +652,10 @@ pub fn package_macos(sign: bool, notarize: bool, target: Option<&str>, sign_key:
         println!("[xtask] codesign 검증 통과:\n{}", verify_out.trim());
     }
 
-    let arch = arch_label(target);
-
     // Build, sign, notarize, staple, and Gatekeeper-verify the DMG in a hidden `.tmp.dmg` first,
     // promoting it to `dmg_path` only after every gate passes so a failure preserves any existing
     // good DMG and never leaves an unverified archive for `SHA256SUMS.txt`.
-    let dmg_dest = dist.join(format!("TeamProxy-{VERSION}-macos-{arch}.dmg"));
+    let dmg_dest = dist.join(&plan.dmg_archive);
 
     // Older builds staged into an indexable `dist/.dmg-stage`; drop any leftover so Spotlight forgets it.
     let _ = fs::remove_dir_all(dist.join(LEGACY_DMG_STAGE_DIR_NAME));
@@ -736,7 +757,7 @@ pub fn package_macos(sign: bool, notarize: bool, target: Option<&str>, sign_key:
     // Self-update archive: built after DMG notarization so `--notarize` staples `TeamProxy.app`
     // before zipping (offline Gatekeeper pass) and before `app_guard` removes `dist/TeamProxy.app`.
     let notarized = signing.as_ref().is_some_and(|s| s.notary.is_some());
-    let app_zip_dest = dist.join(macos_app_zip_name(&arch));
+    let app_zip_dest = dist.join(&plan.app_zip_archive);
     let app_zip_path = build_and_commit_macos_app_zip(
         app_guard,
         &app_zip_dest,
@@ -841,19 +862,40 @@ fn readme_cli_txt() -> String {
     )
 }
 
-pub fn package_windows(target: Option<&str>, sign_key: Option<&str>) -> Result<()> {
-    let root = workspace_root();
-    ensure_icons_exist(&root)?;
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WindowsPackagePlan {
+    target: Option<String>,
+    archive: String,
+}
+
+fn plan_windows_package(target: Option<&str>, host_os: &str) -> Result<WindowsPackagePlan> {
     if let Some(t) = target.filter(|t| !t.contains("-windows")) {
         bail!("package-windows에는 Windows 타깃만 쓸 수 있습니다: {t}");
     }
+    if host_os != "windows" && target.is_none() {
+        bail!(
+            "package-windows: 이 호스트({host_os})에서는 바이너리가 호스트용으로 빌드됩니다 — \
+             --target으로 Windows 타깃을 지정하세요 (예: --target x86_64-pc-windows-msvc)"
+        );
+    }
+    Ok(WindowsPackagePlan {
+        target: target.map(str::to_string),
+        archive: format!("TeamProxy-{VERSION}-windows-{}.zip", arch_label(target)),
+    })
+}
+
+pub fn package_windows(target: Option<&str>, sign_key: Option<&str>) -> Result<()> {
+    let root = workspace_root();
+    ensure_icons_exist(&root)?;
+    let plan = plan_windows_package(target, std::env::consts::OS)?;
+    let target = plan.target.as_deref();
     preflight_sign_key(sign_key)?;
     let gui_bin = build_release_bin(&root, "teamproxy-gui", target)?;
     let cli_bin = build_release_bin(&root, "teamproxy", target)?;
 
     let dist = root.join("dist");
     fs::create_dir_all(&dist)?;
-    let zip_path = dist.join(format!("TeamProxy-{VERSION}-windows-{}.zip", arch_label(target)));
+    let zip_path = dist.join(&plan.archive);
     write_archive_atomically(&zip_path, |file| {
         let mut zip = ZipWriter::new(file);
         let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
@@ -913,6 +955,16 @@ fn plan_linux_package(
             bail!(
                 "package-linux: 이 호스트({host_os})에서는 GUI가 호스트용으로 빌드됩니다 — \
                  --target으로 Linux 타깃을 지정하거나 --cli-only를 쓰세요"
+            );
+        }
+    }
+    if !cli_only {
+        let gui_arch = arch_label(target);
+        let cli_arch = arch_label(cli);
+        if gui_arch != cli_arch {
+            bail!(
+                "package-linux: GUI 아키텍처({gui_arch})와 CLI 아키텍처({cli_arch})가 다릅니다 — \
+                 --target과 --cli-target의 아키텍처를 맞추세요"
             );
         }
     }
@@ -1568,10 +1620,11 @@ mod tests {
         // --cli-only for a glibc target: no `-musl` mark.
         let p = plan_linux_package(Some("x86_64-unknown-linux-gnu"), true, None, linux).unwrap();
         assert_eq!(p.archive, format!("TeamProxy-{v}-linux-x64-cli.tar.gz"));
-        // Full desktop package: GUI for the host, CLI for --cli-target, regular archive name.
-        let p = plan_linux_package(None, false, Some("x86_64-unknown-linux-musl"), linux).unwrap();
+        // Full desktop package: GUI for the host, matching-arch CLI for --cli-target, regular archive name.
+        let host_musl = format!("{}-unknown-linux-musl", std::env::consts::ARCH);
+        let p = plan_linux_package(None, false, Some(&host_musl), linux).unwrap();
         assert_eq!(p.gui, Some(None));
-        assert_eq!(p.cli_target.as_deref(), Some("x86_64-unknown-linux-musl"));
+        assert_eq!(p.cli_target.as_deref(), Some(host_musl.as_str()));
         assert_eq!(p.archive, format!("TeamProxy-{v}-linux-{}.tar.gz", arch_label(None)));
         // Defaults on a Linux host: host GUI + host CLI.
         let p = plan_linux_package(None, false, None, linux).unwrap();
@@ -2167,5 +2220,62 @@ mod tests {
         assert!(!tmp_dmg.exists());
 
         let _ = fs::remove_dir_all(&dist);
+    }
+
+    #[test]
+    fn linux_full_package_rejects_mismatched_gui_and_cli_arches() {
+        let err = plan_linux_package(
+            Some("x86_64-unknown-linux-gnu"),
+            false,
+            Some("aarch64-unknown-linux-musl"),
+            "linux",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("아키텍처") && err.contains("x64") && err.contains("arm64"),
+            "mismatched GUI/CLI arch must be rejected: {err}"
+        );
+        // Matching architectures (e.g. x86_64 gnu GUI + x86_64 musl CLI) are allowed.
+        let ok = plan_linux_package(
+            Some("x86_64-unknown-linux-gnu"),
+            false,
+            Some("x86_64-unknown-linux-musl"),
+            "linux",
+        )
+        .unwrap();
+        assert_eq!(ok.archive, format!("TeamProxy-{VERSION}-linux-x64.tar.gz"));
+    }
+
+    #[test]
+    fn windows_package_requires_windows_target_on_non_windows_host() {
+        for host in ["macos", "linux"] {
+            let err = plan_windows_package(None, host).unwrap_err().to_string();
+            assert!(
+                err.contains(host) && err.contains("--target"),
+                "non-Windows host without --target must be rejected: {err}"
+            );
+            let ok = plan_windows_package(Some("x86_64-pc-windows-msvc"), host).unwrap();
+            assert_eq!(ok.archive, format!("TeamProxy-{VERSION}-windows-x64.zip"));
+        }
+        assert!(plan_windows_package(None, "windows").is_ok());
+        assert!(plan_windows_package(Some("x86_64-unknown-linux-gnu"), "windows").is_err());
+    }
+
+    #[test]
+    fn macos_package_rejects_non_darwin_targets_and_non_macos_hosts() {
+        for bad_target in ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"] {
+            let err = plan_macos_package(Some(bad_target), "macos").unwrap_err().to_string();
+            assert!(
+                err.contains("-apple-darwin") && err.contains(bad_target),
+                "non-darwin target must be rejected: {err}"
+            );
+        }
+        assert!(plan_macos_package(None, "linux").is_err());
+        assert!(plan_macos_package(Some("aarch64-apple-darwin"), "windows").is_err());
+        let ok = plan_macos_package(Some("aarch64-apple-darwin"), "macos").unwrap();
+        assert_eq!(ok.arch, "arm64");
+        assert_eq!(ok.dmg_archive, format!("TeamProxy-{VERSION}-macos-arm64.dmg"));
+        assert!(plan_macos_package(None, "macos").is_ok());
     }
 }
