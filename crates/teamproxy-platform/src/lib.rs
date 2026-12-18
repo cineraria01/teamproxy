@@ -900,10 +900,9 @@ pub fn service_status(label: &str) -> Result<ServiceStatus> {
 }
 
 /// The install view can report a failed query. Control paths need every known ownership flag.
-#[cfg(target_os = "linux")]
-pub use imp::service_status_for_display;
-#[cfg(not(target_os = "linux"))]
-pub use service_status as service_status_for_display;
+pub fn service_status_for_display(label: &str) -> Result<ServiceStatus> {
+    imp::service_status_for_display(label)
+}
 
 /// Start an installed OS-managed user service.
 pub fn service_start(label: &str) -> Result<()> {
@@ -4764,5 +4763,32 @@ mod self_update_tests {
         assert!(!walk_descendant(300, 999, parents));
         assert!(!walk_descendant(400, 100, parents));
         assert!(!walk_descendant(0, 100, parents));
+    }
+
+    #[test]
+    fn platform_lib_keeps_os_cfg_branches_only_on_imp_module_declarations() {
+        let src = include_str!("lib.rs");
+        let cfg_prefix = concat!("#[", "cfg(");
+        let mut violations = Vec::new();
+        for (idx, line) in src.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            if trimmed.contains(cfg_prefix)
+                && (trimmed.contains("target_os")
+                    || trimmed.contains("unix")
+                    || trimmed.contains("windows"))
+            {
+                let next = src.lines().nth(idx + 1).map(str::trim).unwrap_or("");
+                if !next.starts_with("#[path =") && !next.starts_with("mod ") {
+                    violations.push(format!("line {}: {}", idx + 1, trimmed));
+                }
+            }
+        }
+        assert!(
+            violations.is_empty(),
+            "OS cfg outside imp module declarations in platform/src/lib.rs: {violations:?}"
+        );
     }
 }

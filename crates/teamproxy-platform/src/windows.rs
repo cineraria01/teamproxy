@@ -203,6 +203,10 @@ pub fn service_status(label: &str) -> Result<ServiceStatus> {
     })
 }
 
+pub fn service_status_for_display(label: &str) -> Result<ServiceStatus> {
+    service_status(label)
+}
+
 pub fn service_start(label: &str) -> Result<()> {
     let out = hidden_command("schtasks")
         .args(["/Run", "/TN", label])
