@@ -1311,6 +1311,8 @@ pub struct AppState {
     /// First normal start on this machine: the next CLI detection installs the missing
     /// Claude Code / Codex / agy CLIs once.
     pub cli_auto_install_pending: bool,
+    /// Remaining first-start auto-install pools waiting their turn on the shared install lock.
+    pub cli_auto_install_queue: std::collections::VecDeque<PoolKind>,
     /// The app is exiting and waits for cancelled installs to clean up (no new install starts).
     pub quitting: bool,
     /// TeamProxy's own updater (banner, sidebar card, install-tab card).
@@ -1392,6 +1394,7 @@ impl AppState {
             external_cli_seq: 0,
             external_cli_pool_seq: HashMap::new(),
             cli_auto_install_pending: false,
+            cli_auto_install_queue: std::collections::VecDeque::new(),
             quitting: false,
             self_update: SelfUpdateUi::default(),
             gemini_mcp: GeminiMcpUi::default(),
@@ -1448,8 +1451,9 @@ impl AppState {
         persist_prefs(|_| {})
     }
 
-    /// After a detection: if armed, start the one-time install of each missing Claude Code /
-    /// Codex / agy CLI in parallel (one failing never stops the others). Never logs in.
+    /// After a detection: if armed, queue the one-time install of each missing Claude Code /
+    /// Codex / agy CLI sequentially (so they never contend on the shared inter-process install
+    /// lock; one failing never stops the others). Never logs in.
     fn start_pending_cli_auto_install(&mut self) -> Task<Message> {
         if !std::mem::take(&mut self.cli_auto_install_pending) {
             return Task::none();
@@ -1469,7 +1473,23 @@ impl AppState {
             "Claude Code·Codex·agy 중 없는 CLI를 공식 설치기로 설치합니다. 로그인은 설치 뒤 직접 해 주세요.",
             false,
         );
-        Task::batch(pools.into_iter().map(|pool| self.start_cli_install(pool)).collect::<Vec<_>>())
+        self.cli_auto_install_queue.extend(pools);
+        self.start_next_queued_cli_install()
+    }
+
+    fn start_next_queued_cli_install(&mut self) -> Task<Message> {
+        if self.quitting || self.self_update.restarting || self.any_cli_install_running() {
+            return Task::none();
+        }
+        while let Some(pool) = self.cli_auto_install_queue.pop_front() {
+            if !self.cli_progress(pool).is_running() {
+                let task = self.start_cli_install(pool);
+                if self.cli_progress(pool).is_running() {
+                    return task;
+                }
+            }
+        }
+        Task::none()
     }
 
     /// Self-update part of the start: clean leftovers of the last swap, show the one-time
@@ -1728,6 +1748,7 @@ impl AppState {
         self.busy_action = Some("업데이트 적용을 위해 재시작하는 중...".to_string());
         // No new install starts and every running one is cancelled before the exit.
         self.quitting = true;
+        self.cli_auto_install_queue.clear();
         for flag in self.cli_install_cancel.values() {
             flag.store(true, Ordering::SeqCst);
         }
@@ -1949,6 +1970,7 @@ impl AppState {
             return Task::none();
         }
         self.quitting = true;
+        self.cli_auto_install_queue.clear();
         for flag in self.cli_install_cancel.values() {
             flag.store(true, Ordering::SeqCst);
         }
@@ -3703,7 +3725,7 @@ impl AppState {
                 if self.quitting && !self.self_update.restarting && !self.any_cli_install_running() {
                     iced::exit()
                 } else {
-                    Task::none()
+                    self.start_next_queued_cli_install()
                 }
             }
             Message::SetCliPreflightSkipped(skipped) => {
@@ -5364,6 +5386,44 @@ mod tests {
         ));
         let _ = st.update(first_start_scan(2));
         assert!(matches!(st.cli_progress(PoolKind::Anthropic), CliInstallProgress::Failed { .. }));
+        assert!(!st.any_cli_install_running());
+    }
+
+    #[test]
+    fn first_start_queues_multiple_missing_auto_install_clis_sequentially() {
+        let mut st = AppState::initial();
+        let _ = st.arm_cli_auto_install(true);
+
+        let scan = Message::ExternalClisLoaded(
+            1,
+            Box::new(ExternalCliScan {
+                clis: vec![
+                    cli_vm(PoolKind::Anthropic, false),
+                    cli_vm(PoolKind::Codex, false),
+                    cli_vm(PoolKind::Agy, true),
+                    cli_vm(PoolKind::Grok, false),
+                    cli_vm(PoolKind::Cursor, false),
+                ],
+                agy_custom_oauth: false,
+            }),
+        );
+        let _ = st.update(scan);
+        // Only the first missing auto-install CLI starts immediately so they never contend on the
+        // shared inter-process install lock.
+        assert!(st.cli_progress(PoolKind::Anthropic).is_running());
+        assert_eq!(st.cli_progress(PoolKind::Codex), &CliInstallProgress::Idle);
+
+        // Once Anthropic finishes (even with failure), Codex starts next.
+        let _ = st.update(Message::CliInstallFinished(
+            PoolKind::Anthropic,
+            Ok(cli_result(PoolKind::Anthropic, false, Some("exit 1"))),
+        ));
+        assert!(st.cli_progress(PoolKind::Codex).is_running());
+
+        let _ = st.update(Message::CliInstallFinished(
+            PoolKind::Codex,
+            Ok(cli_result(PoolKind::Codex, true, None)),
+        ));
         assert!(!st.any_cli_install_running());
     }
 

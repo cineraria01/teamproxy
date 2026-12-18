@@ -3231,3 +3231,116 @@ fn shared_byok_auth_set_password_enforces_0600_and_corrupt_json_fails_closed() {
         );
     }
 }
+
+/// #23: CLI(`install`, `cli install`)는 GUI와 공유하는 단일 프로세스 간 설치 잠금을 사용하며,
+/// 다른 프로세스가 잠금을 쥔 동안 기다리지 않고 즉시 비-0 종료와 안내 오류를 반환한다.
+#[test]
+fn install_and_cli_install_fail_immediately_when_shared_install_lock_is_held() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let bin_dir = home.join("bin");
+    let cfg_dir = home.join("xdg-config");
+    let claude = fake_cli(&home.join("fake-bin"), "claude", "2.1.0 (Claude Code)");
+
+    // Hold the shared inter-process install lock in this process (simulating GUI or another CLI).
+    let held = teamproxy_core::cli_tools::try_acquire_install_lock_in(&cfg_dir)
+        .expect("test process acquires shared install lock");
+
+    // 1. `teamproxy install --json` fails immediately without creating links.
+    let out = run_isolated(&mut isolated_cli_command(
+        home,
+        &[
+            "install",
+            "--no-clis",
+            "--bin-dir",
+            bin_dir.to_str().unwrap(),
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+            "--json",
+        ],
+    ));
+    assert_ne!(out.status.code(), Some(0), "stdout={} stderr={}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let j: Value = serde_json::from_slice(&out.stdout).expect("install --json error output");
+    assert_eq!((j["done"].as_bool(), j["ok"].as_bool()), (Some(true), Some(false)), "{j}");
+    assert!(
+        j["message"].as_str().is_some_and(|m| m.contains("다른 설치가 진행 중")),
+        "expected lock contention message: {j}"
+    );
+    assert!(!bin_dir.exists(), "locked install must not create bin_dir");
+
+    // 2. `teamproxy install` (text) fails immediately with stderr notice.
+    let out = run_isolated(&mut isolated_cli_command(
+        home,
+        &[
+            "install",
+            "--no-clis",
+            "--bin-dir",
+            bin_dir.to_str().unwrap(),
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+        ],
+    ));
+    assert_ne!(out.status.code(), Some(0));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("다른 설치가 진행 중"), "stderr={stderr}");
+
+    // 3. `teamproxy cli install claude --json` fails immediately with `done`/`ok:false`/`error`.
+    let mut cmd = isolated_cli_command(home, &["cli", "install", "claude", "--json"]);
+    if let Some(ref c) = claude {
+        cmd.env("TEAMCLAUDE_CLAUDE_BIN", c);
+    }
+    let out = run_isolated(&mut cmd);
+    assert_ne!(out.status.code(), Some(0), "stdout={} stderr={}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let j: Value = serde_json::from_slice(&out.stdout).expect("cli install --json lock error");
+    assert_eq!(
+        (j["event"].as_str(), j["done"].as_bool(), j["ok"].as_bool()),
+        (Some("done"), Some(true), Some(false)),
+        "{j}"
+    );
+    assert!(
+        j["error"].as_str().is_some_and(|m| m.contains("다른 설치가 진행 중")),
+        "cli install --json must report lock contention in error: {j}"
+    );
+
+    // 4. `teamproxy cli install all --json` also reports lock contention on top-level `error`.
+    let out = run_isolated(&mut isolated_cli_command(home, &["cli", "install", "all", "--json"]));
+    assert_ne!(out.status.code(), Some(0));
+    let j: Value = serde_json::from_slice(&out.stdout).expect("cli install all --json lock error");
+    assert_eq!(
+        (j["event"].as_str(), j["done"].as_bool(), j["ok"].as_bool()),
+        (Some("done"), Some(true), Some(false)),
+        "{j}"
+    );
+    assert!(
+        j["error"].as_str().is_some_and(|m| m.contains("다른 설치가 진행 중")),
+        "cli install all --json must report lock contention in error: {j}"
+    );
+
+    // 5. `teamproxy cli install claude` (text) fails immediately with stderr notice.
+    let mut cmd = isolated_cli_command(home, &["cli", "install", "claude"]);
+    if let Some(ref c) = claude {
+        cmd.env("TEAMCLAUDE_CLAUDE_BIN", c);
+    }
+    let out = run_isolated(&mut cmd);
+    assert_ne!(out.status.code(), Some(0));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("다른 설치가 진행 중"), "stderr={stderr}");
+
+    // 6. Once the lock is dropped, `teamproxy install --no-clis` succeeds immediately.
+    drop(held);
+    let out = run_isolated(&mut isolated_cli_command(
+        home,
+        &[
+            "install",
+            "--no-clis",
+            "--bin-dir",
+            bin_dir.to_str().unwrap(),
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+            "--json",
+        ],
+    ));
+    assert_eq!(out.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    let j: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(j["ok"], true, "{j}");
+}

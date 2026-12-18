@@ -2385,6 +2385,17 @@ pub async fn install_external_cli(
     cancel: Arc<AtomicBool>,
     logs: Arc<Mutex<Vec<String>>>,
 ) -> Result<CliInstallResultVm, String> {
+    install_external_cli_in(&default_config_dir(), pool, cancel, logs).await
+}
+
+async fn install_external_cli_in(
+    cfg_dir: &Path,
+    pool: PoolKind,
+    cancel: Arc<AtomicBool>,
+    logs: Arc<Mutex<Vec<String>>>,
+) -> Result<CliInstallResultVm, String> {
+    let _install_lock = cli_tools::try_acquire_install_lock_in(cfg_dir)
+        .map_err(|e| redact_log_line(&e.to_string()))?;
     let sink = logs.clone();
     let outcome = cli_tools::install_external_cli(pool, cancel, move |line| {
         if let Ok(mut buf) = sink.lock() {
@@ -4253,6 +4264,8 @@ fn install_cli_and_services_at(
     register_service: bool,
     services: &dyn ServiceOps,
 ) -> Result<String, String> {
+    let _install_lock = cli_tools::try_acquire_install_lock_in(cfg_dir)
+        .map_err(|e| redact_log_line(&e.to_string()))?;
     let mut retired_labels: Vec<String> = Vec::new();
 
     let self_link_note = install_self_link(cli_bin, bin_dir)?;
@@ -7857,6 +7870,43 @@ mod tests {
         let stop = calls.iter().position(|c| *c == format!("stop {label}")).expect("stopped");
         let rm = calls.iter().position(|c| *c == format!("uninstall {label}")).expect("removed");
         assert!(stop < rm, "{calls:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn gui_install_and_external_cli_install_fail_immediately_when_shared_lock_is_held() {
+        let (dir, cli_bin, bin_dir, cfg_dir) = install_layout("install-shared-lock");
+        let services = FakeServices::new(Ok(service_state(false, false)));
+
+        let held = teamproxy_core::cli_tools::try_acquire_install_lock_in(&cfg_dir)
+            .expect("pre-acquire shared install lock");
+
+        // 1. Unified GUI CLI/service install must refuse immediately without creating links/services.
+        let err = install_cli_and_services_at(&cli_bin, &bin_dir, &cfg_dir, true, &services)
+            .unwrap_err();
+        assert!(err.contains("다른 설치가 진행 중"), "{err}");
+        assert!(services.calls().is_empty(), "locked install must not touch OS services");
+        for pool in PoolKind::ALL {
+            assert!(!alias_installed(&bin_dir, pool.cli_name()), "locked install must not create {}", pool.cli_name());
+        }
+
+        // 2. GUI external CLI install must also refuse immediately on the same shared lock
+        //    (cancelled flag guarantees zero network even if lock were bypassed).
+        let ext_err = install_external_cli_in(
+            &cfg_dir,
+            PoolKind::Anthropic,
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(Mutex::new(Vec::new())),
+        )
+        .await
+        .unwrap_err();
+        assert!(ext_err.contains("다른 설치가 진행 중"), "{ext_err}");
+
+        // 3. Releasing the shared lock allows GUI install to proceed normally.
+        drop(held);
+        let ok = install_cli_and_services_at(&cli_bin, &bin_dir, &cfg_dir, false, &services)
+            .expect("install succeeds once lock is released");
+        assert!(ok.contains("설치했습니다"), "{ok}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1002,6 +1002,58 @@ pub async fn install_external_cli_with(
     })
 }
 
+/// Filename of the shared CLI/GUI inter-process install lock inside the config directory.
+pub const INSTALL_LOCK_FILENAME: &str = "teamproxy-install.lock";
+
+/// Error text returned immediately when another CLI or GUI process already holds the install lock.
+pub const INSTALL_LOCK_BUSY_MESSAGE: &str = "다른 설치가 진행 중입니다. 완료 후 다시 시도하세요.";
+
+/// Why the shared CLI/GUI inter-process install lock could not be acquired.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum InstallLockError {
+    /// Another process (or another install entrypoint in this process) already holds the lock.
+    #[error("{INSTALL_LOCK_BUSY_MESSAGE}")]
+    Busy,
+    /// Creating the config directory or opening/locking the lock file failed (fail-closed).
+    #[error("설치 잠금 파일을 열지 못했습니다: {0}")]
+    Failed(String),
+}
+
+/// Path of the shared CLI/GUI inter-process install lock under `config_dir`.
+pub fn cli_install_lock_path_in(config_dir: &Path) -> PathBuf {
+    config_dir.join(INSTALL_LOCK_FILENAME)
+}
+
+/// Path of the shared CLI/GUI inter-process install lock under the default config directory.
+pub fn cli_install_lock_path() -> PathBuf {
+    cli_install_lock_path_in(&teamproxy_platform::default_config_dir())
+}
+
+/// Acquire the shared CLI/GUI inter-process install lock under `config_dir` without blocking.
+///
+/// Uses [`teamproxy_platform::try_lock_private_file`] so CLI (`install`, `cli install`) and GUI
+/// (`install_cli_and_services`, `install_external_cli`) share one OS lock file. Returns
+/// [`InstallLockError::Busy`] immediately when already held, and [`InstallLockError::Failed`] on
+/// symlink / permission / I/O errors (fail-closed).
+pub fn try_acquire_install_lock_in(
+    config_dir: &Path,
+) -> std::result::Result<teamproxy_platform::PrivateFileLock, InstallLockError> {
+    std::fs::create_dir_all(config_dir)
+        .map_err(|e| InstallLockError::Failed(crate::config::redact_log_line(&e.to_string())))?;
+    let path = cli_install_lock_path_in(config_dir);
+    match teamproxy_platform::try_lock_private_file(&path) {
+        Ok(Some(lock)) => Ok(lock),
+        Ok(None) => Err(InstallLockError::Busy),
+        Err(e) => Err(InstallLockError::Failed(crate::config::redact_log_line(&e.to_string()))),
+    }
+}
+
+/// [`try_acquire_install_lock_in`] for the default config directory.
+pub fn try_acquire_install_lock(
+) -> std::result::Result<teamproxy_platform::PrivateFileLock, InstallLockError> {
+    try_acquire_install_lock_in(&teamproxy_platform::default_config_dir())
+}
+
 /// One installer per CLI per user at a time (a GUI click or first start, `teamproxy install`,
 /// `cli install`): the config lock protocol on `<temp_parent>/../external-cli-<id>.lock` (pid +
 /// nonce record, a dead owner's lock is reclaimed — an fd lock would leak into children forked
@@ -2078,5 +2130,34 @@ exit 0
         touch(&odd);
         let st = detect_external_cli_in(spec(PoolKind::Codex), &ctx(&[], vec![odd.clone()], None), false);
         assert_eq!((st.source, st.bin_path), (CliDetectSource::DefaultLocation, Some(odd)));
+    }
+
+    #[test]
+    fn shared_install_lock_refuses_second_holder_immediately_and_releases_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_dir = dir.path().join("cfg");
+        assert_eq!(cli_install_lock_path_in(&cfg_dir), cfg_dir.join(INSTALL_LOCK_FILENAME));
+
+        let first = try_acquire_install_lock_in(&cfg_dir).expect("first handle takes the lock");
+        let second = try_acquire_install_lock_in(&cfg_dir).unwrap_err();
+        assert_eq!(second, InstallLockError::Busy);
+        assert!(second.to_string().contains("다른 설치가 진행 중"), "{second}");
+
+        drop(first);
+
+        let reacquired = try_acquire_install_lock_in(&cfg_dir).expect("lock released on drop");
+        drop(reacquired);
+
+        // Fail-closed when the config directory path is blocked by a regular file.
+        let blocked_dir = dir.path().join("not-a-dir");
+        std::fs::write(&blocked_dir, b"x").unwrap();
+        let err = try_acquire_install_lock_in(&blocked_dir).unwrap_err();
+        assert!(matches!(err, InstallLockError::Failed(_)), "{err:?}");
+
+        // Fail-closed when the lock path itself is a directory (cannot open/lock as private file).
+        let dir_as_lock_cfg = dir.path().join("dir-as-lock");
+        std::fs::create_dir_all(cli_install_lock_path_in(&dir_as_lock_cfg)).unwrap();
+        let err = try_acquire_install_lock_in(&dir_as_lock_cfg).unwrap_err();
+        assert!(matches!(err, InstallLockError::Failed(_)), "{err:?}");
     }
 }

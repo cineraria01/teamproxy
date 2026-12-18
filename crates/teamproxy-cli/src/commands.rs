@@ -28,8 +28,8 @@ use teamproxy_core::byok::{
 };
 use teamproxy_core::cli_tools::{
     detect_all_external_clis, detect_external_cli, detect_external_cli_fast,
-    external_cli_for_pool, install_external_cli, wants_auto_install, CliInstallOutcome,
-    ExternalCliSpec, ExternalCliStatus, ALL_EXTERNAL_CLIS, AUTO_INSTALL_POOLS,
+    external_cli_for_pool, install_external_cli, try_acquire_install_lock_in, wants_auto_install,
+    CliInstallOutcome, ExternalCliSpec, ExternalCliStatus, ALL_EXTERNAL_CLIS, AUTO_INSTALL_POOLS,
 };
 use teamproxy_core::codex_session::is_codex_session_id;
 use teamproxy_core::config::{
@@ -5012,6 +5012,21 @@ async fn cmd_install(args: &[String]) -> i32 {
     let bin_dir = bin_dir_arg(args);
     let cfg_dir = config_dir_arg(args);
 
+    // Acquire the shared CLI/GUI inter-process install lock once at the top-level entrypoint.
+    // `auto_install_missing_clis` below invokes `install_external_cli` without re-acquiring it,
+    // avoiding self-deadlock while still excluding concurrent CLI/GUI installs.
+    let _install_lock = match try_acquire_install_lock_in(&cfg_dir) {
+        Ok(lock) => lock,
+        Err(e) => {
+            let msg = e.to_string();
+            if as_json {
+                return emit_json_err("install_locked", &msg);
+            }
+            eprint_redacted(&msg);
+            return 1;
+        }
+    };
+
     let exe = match canonical_current_exe() {
         Ok(p) => p,
         Err(e) => {
@@ -5803,6 +5818,10 @@ fn cli_install_done_fields(reports: &[CliInstallReport]) -> Value {
 /// `{"event":"done",<CliInstallReport::to_json>,"results":[…],"done":true}`; for `all`, one
 /// `{"event":"result",…}` per CLI then `{"event":"done","ok","installed","alreadyInstalled","results":[…],"done":true}`.
 async fn cmd_cli_install(target: CliTarget, force: bool, as_json: bool) -> i32 {
+    cmd_cli_install_in(target, force, as_json, &default_config_dir()).await
+}
+
+async fn cmd_cli_install_in(target: CliTarget, force: bool, as_json: bool, cfg_dir: &Path) -> i32 {
     let specs: Vec<&'static ExternalCliSpec> = match target {
         CliTarget::All => ALL_EXTERNAL_CLIS.iter().collect(),
         CliTarget::Pool(pool) => match external_cli_for_pool(pool) {
@@ -5817,6 +5836,26 @@ async fn cmd_cli_install(target: CliTarget, force: bool, as_json: bool) -> i32 {
                 return 0;
             }
         },
+    };
+
+    // Acquire the shared CLI/GUI inter-process install lock once before looping over `specs`.
+    let _install_lock = match try_acquire_install_lock_in(cfg_dir) {
+        Ok(lock) => lock,
+        Err(e) => {
+            let msg = e.to_string();
+            if as_json {
+                let reports: Vec<CliInstallReport> =
+                    specs.iter().map(|spec| CliInstallReport::failed(spec, &msg)).collect();
+                let mut done = cli_install_done_fields(&reports);
+                if specs.len() > 1 {
+                    merge_json(&mut done, json!({ "error": redact_log_line(&msg) }));
+                }
+                print_install_event("done", done);
+            } else {
+                eprint_redacted(&msg);
+            }
+            return 1;
+        }
     };
 
     let cancel = Arc::new(AtomicBool::new(false));
