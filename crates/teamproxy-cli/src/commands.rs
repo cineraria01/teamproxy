@@ -5751,7 +5751,7 @@ fn print_install_event(event: &str, fields: Value) {
 enum ShutdownSignalAction {
     Ignore,
     Cancelled,
-    ForceExit,
+    CleanupNotice,
 }
 
 fn next_shutdown_signal_action(
@@ -5764,15 +5764,16 @@ fn next_shutdown_signal_action(
             if !cancel.swap(true, Ordering::SeqCst) {
                 ShutdownSignalAction::Cancelled
             } else {
-                ShutdownSignalAction::ForceExit
+                ShutdownSignalAction::CleanupNotice
             }
         }
     }
 }
 
 /// Set `cancel` on Ctrl-C (SIGINT/SIGTERM) while a long job runs (`notice` is printed once);
-/// SIGHUP (`Reload`) is ignored, and a second Ctrl-C/SIGTERM exits immediately so a stuck child
-/// cannot trap the user.
+/// SIGHUP (`Reload`) is ignored, and repeated Ctrl-C/SIGTERM only prints a cleanup notice without
+/// calling `process::exit` so `Drop` guards (child process-group termination, temp directory
+/// cleanup, install lock release) always complete cleanly (audit #12 / #46).
 fn cancel_on_shutdown_signal(cancel: Arc<AtomicBool>, notice: &'static str) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut watcher = teamproxy_platform::SignalWatcher::new();
@@ -5780,9 +5781,8 @@ fn cancel_on_shutdown_signal(cancel: Arc<AtomicBool>, notice: &'static str) -> t
             match next_shutdown_signal_action(watcher.next().await, &cancel) {
                 ShutdownSignalAction::Ignore => {}
                 ShutdownSignalAction::Cancelled => eprint_redacted(notice),
-                ShutdownSignalAction::ForceExit => {
-                    eprint_redacted("중단 신호를 다시 받아 즉시 종료합니다.");
-                    std::process::exit(130);
+                ShutdownSignalAction::CleanupNotice => {
+                    eprint_redacted("정리 중입니다. 잠시만 기다려 주세요...");
                 }
             }
         }
@@ -7398,7 +7398,7 @@ mod tests {
     }
 
     #[test]
-    fn shutdown_signal_ignores_reload_and_force_exits_on_second_shutdown() {
+    fn shutdown_signal_ignores_reload_and_notifies_cleanup_on_second_shutdown() {
         use teamproxy_platform::ProcessSignal;
         let cancel = AtomicBool::new(false);
         assert_eq!(
@@ -7413,16 +7413,21 @@ mod tests {
         );
         assert!(cancel.load(Ordering::SeqCst));
 
-        // Reload after first shutdown is still ignored, never treated as a second Ctrl-C.
+        // Reload after first shutdown is still ignored.
         assert_eq!(
             next_shutdown_signal_action(ProcessSignal::Reload, &cancel),
             ShutdownSignalAction::Ignore
         );
 
-        // Second shutdown escalates to ForceExit instead of being swallowed forever.
+        // Second (and further) shutdown prints a cleanup notice without force-exiting so Drop
+        // guards (child process-group kill, temp dir removal, install lock release) run cleanly.
         assert_eq!(
             next_shutdown_signal_action(ProcessSignal::Shutdown, &cancel),
-            ShutdownSignalAction::ForceExit
+            ShutdownSignalAction::CleanupNotice
+        );
+        assert_eq!(
+            next_shutdown_signal_action(ProcessSignal::Shutdown, &cancel),
+            ShutdownSignalAction::CleanupNotice
         );
     }
 
