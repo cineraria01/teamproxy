@@ -3875,13 +3875,15 @@ impl LiveAccount {
         let Some(tok) = da.access_token.as_deref().filter(|s| !s.is_empty()) else {
             return false;
         };
-        let changed = self.credential != tok || self.refresh_token != da.refresh_token;
+        let disk_rt = da.refresh_token.as_deref().filter(|s| !s.is_empty());
+        let changed = self.credential != tok
+            || (disk_rt.is_some() && self.refresh_token.as_deref() != disk_rt);
         if !changed || disk_is_staler(da.expires_at, self.expires_at) {
             return false;
         }
         self.credential = tok.to_string();
-        if let Some(ref rt) = da.refresh_token {
-            self.refresh_token = Some(rt.clone());
+        if let Some(rt) = disk_rt {
+            self.refresh_token = Some(rt.to_string());
         }
         self.expires_at = normalize_expires_at(da.expires_at);
         // The id token and account id belong to the credential they were issued with.
@@ -6045,6 +6047,28 @@ mod tests {
 
         // Unknown account id.
         assert!(!am.adopt_disk_tokens(id + 999, &newest));
+    }
+
+    #[test]
+    fn adopt_disk_tokens_never_overwrites_valid_refresh_token_with_empty_string() {
+        let now = now_ms();
+        let am = grok_manager(
+            None,
+            vec![make_grok_account("grok-1", "at-1", "rt-valid", now + 3_600_000)],
+        );
+        let id = am.list_all_accounts()[0].id;
+
+        // Same accessToken + empty refreshToken on disk: no real change, valid rt kept.
+        let mut same_at_empty_rt = make_grok_account("grok-1", "at-1", "", now + 3_600_000);
+        same_at_empty_rt.refresh_token = Some(String::new());
+        assert!(!am.adopt_disk_tokens(id, &same_at_empty_rt));
+        assert!(am.still_holds_tokens(id, "at-1", Some("rt-valid")));
+
+        // Newer accessToken + empty refreshToken on disk: adopts accessToken, preserves valid rt.
+        let mut newer_at_empty_rt = make_grok_account("grok-1", "at-2", "", now + 7_200_000);
+        newer_at_empty_rt.refresh_token = Some(String::new());
+        assert!(am.adopt_disk_tokens(id, &newer_at_empty_rt));
+        assert!(am.still_holds_tokens(id, "at-2", Some("rt-valid")));
     }
 
     #[test]
