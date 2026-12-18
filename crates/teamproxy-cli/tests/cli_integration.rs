@@ -2649,3 +2649,50 @@ fn verified_local_server_receives_proxy_key_from_run_use_reload_and_api() {
         "verified gateway daemon must receive proxy.api_key: {gw_stdout}"
     );
 }
+
+/// #37: `.server.json`이 없는 옛 레거시 서버(`verified_pid == None`)가 401을 반환하면
+/// `use`, `reload`, `api` 모두 상태 파일 미확인으로 키를 보내지 않았음과 `restart` 재기동 안내를 출력한다.
+#[test]
+fn unverified_legacy_server_401_explains_missing_state_and_restart_hint() {
+    let server = MockServer::start(|method, path| match (method, path) {
+        // `/teamclaude/status` answers 200 so `probe_running_server` discovers the legacy port holder.
+        ("GET", "/teamclaude/status") => (200, json!({ "pool": "claude", "accounts": [] })),
+        _ => (401, json!({ "error": { "message": "Unauthorized" } })),
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let cfg_path = home.join("teamclaude.json");
+    let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+    cfg.proxy.port = server.port;
+    cfg.proxy.api_key = Some("legacy-secret-key".to_string());
+    save_config_atomic(&cfg_path, &cfg).unwrap();
+    let cfg_s = cfg_path.to_str().unwrap();
+
+    // 1. `use auto`
+    let use_out = run_in(home, &cfg_path, &["claude", "use", "auto", "--config", cfg_s]);
+    assert!(!use_out.status.success());
+    let use_err = String::from_utf8_lossy(&use_out.stderr);
+    assert!(
+        use_err.contains(".server.json") && use_err.contains("restart"),
+        "use 401 must explain missing .server.json and suggest restart: {use_err}"
+    );
+
+    // 2. `reload`
+    let reload_out = run_in(home, &cfg_path, &["claude", "reload", "--config", cfg_s]);
+    assert!(!reload_out.status.success());
+    let reload_err = String::from_utf8_lossy(&reload_out.stderr);
+    assert!(
+        reload_err.contains(".server.json") && reload_err.contains("restart"),
+        "reload 401 must explain missing .server.json and suggest restart: {reload_err}"
+    );
+
+    // 3. `api`
+    let api_out = run_in(home, &cfg_path, &["claude", "api", "GET", "/teamproxy/status", "--config", cfg_s]);
+    assert!(!api_out.status.success());
+    let api_err = String::from_utf8_lossy(&api_out.stderr);
+    assert!(
+        api_err.contains(".server.json") && api_err.contains("restart"),
+        "api 401 must explain missing .server.json and suggest restart on stderr: {api_err}"
+    );
+}

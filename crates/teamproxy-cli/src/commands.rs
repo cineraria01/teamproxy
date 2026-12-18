@@ -674,6 +674,34 @@ pub fn local_proxy_key(cfg: &TeamProxyConfig, verified_pid: Option<u32>) -> Opti
     cfg.proxy.api_key.clone().filter(|k| !k.is_empty())
 }
 
+/// Guidance printed when a local server answers HTTP 401 after we intentionally withheld
+/// `cfg.proxy.api_key` because `.server.json` could not be verified (e.g. a legacy pre-state
+/// server). Returns `None` in remote mode, on non-401 answers, when verified, or when no
+/// `proxy.apiKey` is configured.
+pub fn unverified_local_auth_hint(
+    pool: PoolKind,
+    cfg: &TeamProxyConfig,
+    verified_pid: Option<u32>,
+    status: reqwest::StatusCode,
+) -> Option<String> {
+    if status != reqwest::StatusCode::UNAUTHORIZED || cfg.client.is_some() || verified_pid.is_some()
+    {
+        return None;
+    }
+    if cfg
+        .proxy
+        .api_key
+        .as_deref()
+        .is_none_or(|k| k.trim().is_empty())
+    {
+        return None;
+    }
+    Some(format!(
+        "로컬 서버 상태 파일(.server.json)을 확인하지 못해 보안상 proxy.apiKey를 전송하지 않았습니다. '{} restart'로 서버를 재기동하세요.",
+        pool.cli_name()
+    ))
+}
+
 /// What a [`SyncOutcome`] means, for human output.
 pub fn sync_outcome_ko(outcome: SyncOutcome) -> &'static str {
     match outcome {
@@ -2623,14 +2651,18 @@ async fn cmd_api(pool: PoolKind, config_path: &Path, args: &[String]) -> Result<
         .map(|h| parse_header_arg(h))
         .collect::<Result<Vec<_>>>()?;
     // Remote client mode talks to the remote pool with its token; local mode to the live port.
-    let (base_url, api_key) = match cfg.client {
-        Some(ref client) => (client.url.trim_end_matches('/').to_string(), Some(client.token.clone())),
+    let (base_url, api_key, verified_pid) = match cfg.client {
+        Some(ref client) => (
+            client.url.trim_end_matches('/').to_string(),
+            Some(client.token.clone()),
+            None,
+        ),
         None => {
             let (port, pid) = probe_running_server(config_path, &cfg)
                 .await
                 .map(|(p, pid, _)| (p, pid))
                 .unwrap_or_else(|| (cfg.effective_port(), None));
-            (format!("http://127.0.0.1:{port}"), local_proxy_key(&cfg, pid))
+            (format!("http://127.0.0.1:{port}"), local_proxy_key(&cfg, pid), pid)
         }
     };
     let client = build_http_client(Some(Duration::from_secs(60)), false)?;
@@ -2654,6 +2686,9 @@ async fn cmd_api(pool: PoolKind, config_path: &Path, args: &[String]) -> Result<
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
     println!("{text}");
+    if let Some(hint) = unverified_local_auth_hint(pool, &cfg, verified_pid, status) {
+        eprint_redacted(&format!("[{}] {hint}", pool.display_title()));
+    }
     Ok(if status.is_success() { 0 } else { 1 })
 }
 
@@ -3255,18 +3290,28 @@ async fn cmd_rename(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
 }
 
 /// A non-2xx control-API answer as the command's failure (never reported as success).
-fn http_failure(code: &str, status: reqwest::StatusCode, body: &Value, as_json: bool) -> Result<i32> {
+fn http_failure_with_hint(
+    code: &str,
+    status: reqwest::StatusCode,
+    body: &Value,
+    as_json: bool,
+    hint: Option<String>,
+) -> Result<i32> {
     let detail = body
         .get("error")
         .and_then(|e| e.get("message").or(Some(e)))
         .and_then(|v| v.as_str())
         .or_else(|| body.get("message").and_then(|v| v.as_str()))
         .unwrap_or("");
-    let msg = if detail.is_empty() {
+    let mut msg = if detail.is_empty() {
         format!("서버가 HTTP {}로 거절했습니다.", status.as_u16())
     } else {
         format!("서버가 HTTP {}로 거절했습니다: {detail}", status.as_u16())
     };
+    if let Some(h) = hint {
+        msg.push(' ');
+        msg.push_str(&h);
+    }
     if as_json {
         return Ok(emit_json_err(code, &msg));
     }
@@ -3281,8 +3326,8 @@ async fn cmd_use(pool: PoolKind, config_path: &Path, args: &[String]) -> Result<
         .ok_or_else(|| anyhow!("사용법: {} use <번호|이름|auto>", pool.cli_name()))?;
     let cfg = load_or_create_config(config_path, pool)?;
 
-    let (base_url, api_key, remote_mode) = if let Some(ref client) = cfg.client {
-        (client.url.clone(), Some(client.token.clone()), true)
+    let (base_url, api_key, verified_pid, remote_mode) = if let Some(ref client) = cfg.client {
+        (client.url.clone(), Some(client.token.clone()), None, true)
     } else {
         let Some((port, pid, _)) = probe_running_server(config_path, &cfg).await else {
             if as_json {
@@ -3293,6 +3338,7 @@ async fn cmd_use(pool: PoolKind, config_path: &Path, args: &[String]) -> Result<
         (
             format!("http://127.0.0.1:{port}"),
             local_proxy_key(&cfg, pid),
+            pid,
             false,
         )
     };
@@ -3307,7 +3353,13 @@ async fn cmd_use(pool: PoolKind, config_path: &Path, args: &[String]) -> Result<
         let st = resp.status();
         let val: Value = resp.json().await.unwrap_or(Value::Null);
         if !st.is_success() {
-            return http_failure("use_auto_failed", st, &val, as_json);
+            return http_failure_with_hint(
+                "use_auto_failed",
+                st,
+                &val,
+                as_json,
+                unverified_local_auth_hint(pool, &cfg, verified_pid, st),
+            );
         }
         if as_json {
             println!(
@@ -3334,7 +3386,13 @@ async fn cmd_use(pool: PoolKind, config_path: &Path, args: &[String]) -> Result<
     let status_code = status_resp.status();
     let status_val: Value = status_resp.json().await.unwrap_or(Value::Null);
     if !status_code.is_success() {
-        return http_failure("status_failed", status_code, &status_val, as_json);
+        return http_failure_with_hint(
+            "status_failed",
+            status_code,
+            &status_val,
+            as_json,
+            unverified_local_auth_hint(pool, &cfg, verified_pid, status_code),
+        );
     }
     let accounts = status_val
         .get("accounts")
@@ -3368,6 +3426,9 @@ async fn cmd_use(pool: PoolKind, config_path: &Path, args: &[String]) -> Result<
     let st = resp.status();
     let body: Value = resp.json().await.unwrap_or(Value::Null);
     if !st.is_success() {
+        if let Some(hint) = unverified_local_auth_hint(pool, &cfg, verified_pid, st) {
+            return http_failure_with_hint("use_failed", st, &body, as_json, Some(hint));
+        }
         let code = body
             .get("error")
             .and_then(|v| v.as_str())
@@ -3425,16 +3486,23 @@ async fn cmd_reload(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
     let st = resp.status();
     let val: Value = resp.json().await.unwrap_or(Value::Null);
     if !st.is_success() {
+        let hint = unverified_local_auth_hint(pool, &cfg, pid, st);
         if as_json {
-            return Ok(emit_json_err(
-                "reload_failed",
-                val.get("error")
-                    .and_then(|e| e.get("message"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("Reload failed"),
-            ));
+            let base = val
+                .get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("Reload failed");
+            let msg = match hint {
+                Some(h) => format!("{base} ({h})"),
+                None => base.to_string(),
+            };
+            return Ok(emit_json_err("reload_failed", &msg));
         }
-        return Err(anyhow!("재측정 실패 (HTTP {})", st.as_u16()));
+        return match hint {
+            Some(h) => Err(anyhow!("재측정 실패 (HTTP {}): {h}", st.as_u16())),
+            None => Err(anyhow!("재측정 실패 (HTTP {})", st.as_u16())),
+        };
     }
     if as_json {
         println!(
@@ -6740,6 +6808,43 @@ mod tests {
         assert_eq!(local_proxy_key(&cfg, None), None);
         cfg.proxy.api_key = Some(String::new());
         assert_eq!(local_proxy_key(&cfg, Some(7)), None);
+    }
+
+    #[test]
+    fn unverified_local_auth_hint_triggers_only_for_unverified_local_401_with_key() {
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+        cfg.proxy.api_key = Some("secret-1".to_string());
+        let hint = unverified_local_auth_hint(
+            PoolKind::Anthropic,
+            &cfg,
+            None,
+            reqwest::StatusCode::UNAUTHORIZED,
+        )
+        .expect("unverified local 401 with configured key must emit hint");
+        assert!(hint.contains(".server.json") && hint.contains("teamclaude restart"));
+
+        assert!(unverified_local_auth_hint(
+            PoolKind::Anthropic,
+            &cfg,
+            Some(42),
+            reqwest::StatusCode::UNAUTHORIZED,
+        )
+        .is_none());
+        assert!(unverified_local_auth_hint(
+            PoolKind::Anthropic,
+            &cfg,
+            None,
+            reqwest::StatusCode::FORBIDDEN,
+        )
+        .is_none());
+        cfg.proxy.api_key = None;
+        assert!(unverified_local_auth_hint(
+            PoolKind::Anthropic,
+            &cfg,
+            None,
+            reqwest::StatusCode::UNAUTHORIZED,
+        )
+        .is_none());
     }
 
     #[test]
