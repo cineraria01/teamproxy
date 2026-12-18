@@ -2484,7 +2484,7 @@ impl AppState {
                     .is_some_and(|r| r.agy_available && r.installed && r.enabled);
                 let needs_install = state.enabled && !relay_ready;
                 let msg = if state.enabled && relay_ready {
-                    "항상 중계를 켰습니다. 이제 모든 새 Antigravity 대화가 Gemini 웹으로 중계됩니다 (/gemini-web-off로 그 대화만 끄기)."
+                    "항상 중계를 켰습니다. 이제 모든 새 Antigravity 대화(자동 실행 포함)가 Gemini 웹으로 중계됩니다 (/gemini-web-off로 그 대화만 끄기 · 자동 실행은 TEAMPROXY_GEMINI_RELAY=off로 끄기)."
                 } else if needs_install {
                     "항상 중계를 저장했습니다. 중계 플러그인이 설치되지 않아 아직 동작하지 않습니다 — 먼저 「중계 설치」를 누르세요."
                 } else {
@@ -7812,6 +7812,44 @@ mod tests {
         assert!(
             QUIT_INSTALL_GRACE >= min_required,
             "QUIT_INSTALL_GRACE ({QUIT_INSTALL_GRACE:?}) must cover installer stop + drain + version probe ({min_required:?})"
+        );
+    }
+
+    #[test]
+    fn always_relay_on_toast_mentions_auto_runs_and_env_opt_out() {
+        let mut st = AppState::initial();
+        st.gemini_mcp.relay = Some(RelayStatus {
+            plugin_name: "teamproxy-gemini-relay".to_string(),
+            agy_available: true,
+            staged: true,
+            installed: true,
+            enabled: true,
+            detail: String::new(),
+            model_commands: Vec::new(),
+            status_error: None,
+        });
+        st.gemini_mcp.relay_default = Some(RelaySessionState {
+            enabled: false,
+            updated_at_ms: 1,
+            ..RelaySessionState::default()
+        });
+        let _ = st.update(Message::GeminiRelayDefaultToggle(true));
+        let _ = st.update(Message::GeminiRelayDefaultFinished(Ok(RelaySessionState {
+            enabled: true,
+            updated_at_ms: 2,
+            ..RelaySessionState::default()
+        })));
+        let toast = st.toast.as_ref().expect("toast expected");
+        assert!(!toast.is_error);
+        assert!(
+            toast.message.contains("(자동 실행 포함)"),
+            "toast must match card hint with auto-run scope: {}",
+            toast.message
+        );
+        assert!(
+            toast.message.contains("TEAMPROXY_GEMINI_RELAY=off"),
+            "toast must include env opt-out hint: {}",
+            toast.message
         );
     }
 }
