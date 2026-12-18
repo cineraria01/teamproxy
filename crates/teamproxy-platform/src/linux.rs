@@ -568,12 +568,16 @@ pub fn process_is_descendant_of(child_pid: u32, ancestor_pid: u32) -> bool {
     crate::walk_descendant(child_pid, ancestor_pid, process_ppid)
 }
 
-pub(crate) fn verify_process_identity(expected: &ProcessIdentity) -> Result<()> {
-    crate::check_process_identity(
+fn verify_process_identity_outcome(expected: &ProcessIdentity) -> crate::ProcessIdentityCheck {
+    crate::check_process_identity_outcome(
         expected,
         || process_start_token(expected.pid),
         || process_command_line(expected.pid),
     )
+}
+
+pub(crate) fn verify_process_identity(expected: &ProcessIdentity) -> Result<()> {
+    verify_process_identity_outcome(expected).into_result()
 }
 
 /// `kill` by absolute path: a server started with an empty `PATH` (as a daemon child can be)
@@ -588,13 +592,13 @@ fn terminate_verified_process_with(
     grace: Duration,
     poll_interval: Duration,
     mut is_alive: impl FnMut(u32) -> bool,
-    mut verify: impl FnMut(&ProcessIdentity) -> Result<()>,
+    mut verify: impl FnMut(&ProcessIdentity) -> crate::ProcessIdentityCheck,
     mut send_signal: impl FnMut(u32, &str) -> Option<i32>,
 ) -> Result<bool> {
     if !is_alive(expected.pid) {
         return Ok(false);
     }
-    verify(expected)?;
+    verify(expected).into_result()?;
     let _ = send_signal(expected.pid, "-TERM");
     let term_polls = grace_poll_steps(grace, TERMINATE_POLL_INTERVAL);
     let term_deadline = (!poll_interval.is_zero()).then(|| Instant::now() + grace);
@@ -613,10 +617,18 @@ fn terminate_verified_process_with(
     if !is_alive(expected.pid) {
         return Ok(true);
     }
-    // Re-verify right before SIGKILL: during the SIGTERM drain window the target may have exited
-    // and another process may have reused the same PID.
-    if verify(expected).is_err() {
-        return Ok(true);
+    // Re-verify right before SIGKILL: distinguish confirmed PID reuse (Mismatched -> original
+    // target already exited) from an unreadable lookup (Unreadable -> if still alive, return Err
+    // instead of falsely reporting a live server as terminated).
+    match verify(expected) {
+        crate::ProcessIdentityCheck::Matched => {}
+        crate::ProcessIdentityCheck::Mismatched(_) => return Ok(true),
+        crate::ProcessIdentityCheck::Unreadable(msg) => {
+            if !is_alive(expected.pid) {
+                return Ok(true);
+            }
+            return Err(anyhow!("{msg}"));
+        }
     }
     let kill_code = send_signal(expected.pid, "-KILL");
     // `kill -KILL` returns asynchronously before the process exits; callers rebind the port right
@@ -653,7 +665,7 @@ pub fn terminate_verified_process_with_grace(
         grace,
         TERMINATE_POLL_INTERVAL,
         is_process_alive,
-        verify_process_identity,
+        verify_process_identity_outcome,
         |pid, sig| {
             Command::new(kill_bin())
                 .args([sig, &pid.to_string()])
@@ -1871,7 +1883,7 @@ mod tests {
                     false
                 }
             },
-            |_| Ok(()),
+            |_| crate::ProcessIdentityCheck::Matched,
             |_, sig| {
                 signals.push(sig.to_string());
                 if sig == "-KILL" {
@@ -1890,7 +1902,7 @@ mod tests {
             DEFAULT_TERMINATE_GRACE,
             Duration::ZERO,
             |_| true,
-            |_| Ok(()),
+            |_| crate::ProcessIdentityCheck::Matched,
             |_, _| Some(0),
         )
         .unwrap_err();
@@ -1918,7 +1930,7 @@ mod tests {
                     false
                 }
             },
-            |_| Ok(()),
+            |_| crate::ProcessIdentityCheck::Matched,
             |_, sig| {
                 signals.push(sig.to_string());
                 Some(0)
@@ -1940,7 +1952,7 @@ mod tests {
                 polls += 1;
                 !killed.get() && polls <= 60
             },
-            |_| Ok(()),
+            |_| crate::ProcessIdentityCheck::Matched,
             |_, sig| {
                 default_signals.push(sig.to_string());
                 if sig == "-KILL" {
@@ -1960,7 +1972,7 @@ mod tests {
             Duration::from_secs(10),
             Duration::ZERO,
             |_| !hung_killed.get(),
-            |_| Ok(()),
+            |_| crate::ProcessIdentityCheck::Matched,
             |_, sig| {
                 hung_signals.push(sig.to_string());
                 if sig == "-KILL" {
@@ -1976,36 +1988,65 @@ mod tests {
     }
 
     #[test]
-    fn terminate_verified_process_skips_sigkill_when_pid_reused_before_kill() {
+    fn terminate_verified_process_distinguishes_pid_reuse_from_unreadable_before_sigkill() {
         let id = ProcessIdentity {
             pid: 99999,
             start_token: Some("orig-start".to_string()),
             command_contains: Some("teamproxy".to_string()),
         };
-        let mut signals = Vec::new();
-        let mut verify_calls = 0usize;
+
+        // Case 1: PID was reused by another process (Mismatched) -> skip SIGKILL, return Ok(true).
+        let mut reuse_signals = Vec::new();
+        let mut reuse_calls = 0usize;
         let ok = terminate_verified_process_with(
             &id,
             DEFAULT_TERMINATE_GRACE,
             Duration::ZERO,
             |_| true,
             |_| {
-                verify_calls += 1;
-                if verify_calls == 1 {
-                    Ok(())
+                reuse_calls += 1;
+                if reuse_calls == 1 {
+                    crate::ProcessIdentityCheck::Matched
                 } else {
-                    Err(anyhow!("pid reused by another process"))
+                    crate::ProcessIdentityCheck::Mismatched("start token mismatch".to_string())
                 }
             },
             |_, sig| {
-                signals.push(sig.to_string());
+                reuse_signals.push(sig.to_string());
                 Some(0)
             },
         )
         .unwrap();
         assert!(ok);
-        assert_eq!(signals, vec!["-TERM"], "must not send SIGKILL after PID reuse");
-        assert_eq!(verify_calls, 2, "must re-verify process identity right before SIGKILL");
+        assert_eq!(reuse_signals, vec!["-TERM"], "must not send SIGKILL after PID reuse");
+        assert_eq!(reuse_calls, 2, "must re-verify process identity right before SIGKILL");
+
+        // Case 2: Identity could not be read while process is still alive (Unreadable) ->
+        // skip SIGKILL and return Err (never falsely report a live server as terminated).
+        let mut unreadable_signals = Vec::new();
+        let mut unreadable_calls = 0usize;
+        let err = terminate_verified_process_with(
+            &id,
+            DEFAULT_TERMINATE_GRACE,
+            Duration::ZERO,
+            |_| true,
+            |_| {
+                unreadable_calls += 1;
+                if unreadable_calls == 1 {
+                    crate::ProcessIdentityCheck::Matched
+                } else {
+                    crate::ProcessIdentityCheck::Unreadable("could not read start token".to_string())
+                }
+            },
+            |_, sig| {
+                unreadable_signals.push(sig.to_string());
+                Some(0)
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("could not read start token"), "{err}");
+        assert_eq!(unreadable_signals, vec!["-TERM"], "must not send SIGKILL when identity is unreadable");
+        assert_eq!(unreadable_calls, 2);
     }
 
     #[test]

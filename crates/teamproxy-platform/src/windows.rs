@@ -366,11 +366,12 @@ pub(crate) fn verify_process_identity(expected: &ProcessIdentity) -> Result<()> 
     let info = std::cell::OnceCell::new();
     let query = || info.get_or_init(|| query_win_process(expected.pid)).clone();
     let recorded = expected.start_token.as_deref().unwrap_or_default();
-    crate::check_process_identity(
+    crate::check_process_identity_outcome(
         expected,
         || query().map(|info| win_start_token_for(&info, recorded)),
         || query().map(|info| info.command),
     )
+    .into_result()
 }
 
 pub fn terminate_verified_process_with_grace(

@@ -1135,36 +1135,64 @@ pub fn process_identity_matches(expected: &ProcessIdentity) -> bool {
     is_process_alive(expected.pid) && imp::verify_process_identity(expected).is_ok()
 }
 
+/// Outcome of checking a live process's identity: distinguishes a confirmed mismatch (the PID now
+/// belongs to another process, so our target already exited) from an unreadable lookup (cannot
+/// prove the target exited; must not report success).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ProcessIdentityCheck {
+    Matched,
+    Mismatched(String),
+    Unreadable(String),
+}
+
+impl ProcessIdentityCheck {
+    pub(crate) fn into_result(self) -> Result<()> {
+        match self {
+            Self::Matched => Ok(()),
+            Self::Mismatched(msg) | Self::Unreadable(msg) => Err(anyhow::anyhow!("{msg}")),
+        }
+    }
+}
+
 /// The one identity rule for every OS: a recorded start token must equal the live one, and a
 /// recorded command substring must appear in the live command line. The OS supplies how to read
 /// both (lazily: a check that is not requested never queries the OS).
-pub(crate) fn check_process_identity(
+pub(crate) fn check_process_identity_outcome(
     expected: &ProcessIdentity,
     start_token: impl FnOnce() -> Option<String>,
     command_line: impl FnOnce() -> Option<String>,
-) -> Result<()> {
+) -> ProcessIdentityCheck {
     if let Some(ref want_token) = expected.start_token {
-        let actual = start_token();
-        if actual.as_deref() != Some(want_token.as_str()) {
-            anyhow::bail!(
+        let Some(actual) = start_token() else {
+            return ProcessIdentityCheck::Unreadable(format!(
+                "refused to signal pid {}: could not read start token (expected {:?})",
+                expected.pid, want_token
+            ));
+        };
+        if actual.as_str() != want_token.as_str() {
+            return ProcessIdentityCheck::Mismatched(format!(
                 "refused to signal pid {}: start token mismatch (expected {:?}, actual {:?})",
                 expected.pid,
                 want_token,
-                actual
-            );
+                Some(actual)
+            ));
         }
     }
     if let Some(ref needle) = expected.command_contains {
-        let actual = command_line().unwrap_or_default();
+        let Some(actual) = command_line() else {
+            return ProcessIdentityCheck::Unreadable(format!(
+                "refused to signal pid {}: could not read command line (expected {:?})",
+                expected.pid, needle
+            ));
+        };
         if !actual.contains(needle.as_str()) {
-            anyhow::bail!(
+            return ProcessIdentityCheck::Mismatched(format!(
                 "refused to signal pid {}: command does not contain {:?}",
-                expected.pid,
-                needle
-            );
+                expected.pid, needle
+            ));
         }
     }
-    Ok(())
+    ProcessIdentityCheck::Matched
 }
 
 /// Restart interval the current OS's installed service supervisor enforces between exit and
@@ -3562,13 +3590,35 @@ mod tests {
             move || Some(s)
         };
         let never = || -> Option<String> { panic!("unrequested check must not query the OS") };
-        assert!(check_process_identity(&ident(None, None), never, never).is_ok());
-        assert!(check_process_identity(&ident(Some("t1"), None), live("t1"), never).is_ok());
-        assert!(check_process_identity(&ident(Some("t1"), None), live("t2"), never).is_err());
-        assert!(check_process_identity(&ident(Some("t1"), None), || None, never).is_err());
-        assert!(check_process_identity(&ident(None, Some("team")), never, live("/bin/teamproxy claude server")).is_ok());
-        assert!(check_process_identity(&ident(None, Some("team")), never, live("/usr/bin/sleep 5")).is_err());
-        assert!(check_process_identity(&ident(None, Some("team")), never, || None).is_err());
+        assert_eq!(
+            check_process_identity_outcome(&ident(None, None), never, never),
+            ProcessIdentityCheck::Matched
+        );
+        assert_eq!(
+            check_process_identity_outcome(&ident(Some("t1"), None), live("t1"), never),
+            ProcessIdentityCheck::Matched
+        );
+        assert!(matches!(
+            check_process_identity_outcome(&ident(Some("t1"), None), live("t2"), never),
+            ProcessIdentityCheck::Mismatched(_)
+        ));
+        assert!(matches!(
+            check_process_identity_outcome(&ident(Some("t1"), None), || None, never),
+            ProcessIdentityCheck::Unreadable(_)
+        ));
+        assert_eq!(
+            check_process_identity_outcome(&ident(None, Some("team")), never, live("/bin/teamproxy claude server")),
+            ProcessIdentityCheck::Matched
+        );
+        assert!(matches!(
+            check_process_identity_outcome(&ident(None, Some("team")), never, live("/usr/bin/sleep 5")),
+            ProcessIdentityCheck::Mismatched(_)
+        ));
+        assert!(matches!(
+            check_process_identity_outcome(&ident(None, Some("team")), never, || None),
+            ProcessIdentityCheck::Unreadable(_)
+        ));
+        assert!(check_process_identity_outcome(&ident(Some("t1"), None), || None, never).into_result().is_err());
     }
 
     #[test]
