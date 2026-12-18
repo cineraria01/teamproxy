@@ -2155,6 +2155,116 @@ fn cli_relay_effort_preserves_model_and_account_seeds_default_and_rejects_invali
 }
 
 #[test]
+fn cli_relay_default_status_and_on_surface_corrupt_default_and_preserve_options() {
+    let home = tempfile::tempdir().unwrap();
+    let xdg = home.path().join("xdg-config");
+    let config = home.path().join("mcp_config.json");
+    let default_path = relay::relay_default_path(&xdg);
+
+    // 1. `relay default on` without flags preserves saved account/model/effort across off -> on.
+    let (code, on1) = run_json(
+        home.path(),
+        &config,
+        &[
+            "agy",
+            "gemini-mcp",
+            "relay",
+            "default",
+            "on",
+            "--account",
+            "Profile A",
+            "--model",
+            "m-pro",
+            "--effort",
+            "high",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "{on1}");
+    let (code, off1) = run_json(
+        home.path(),
+        &config,
+        &["agy", "gemini-mcp", "relay", "default", "off", "--json"],
+    );
+    assert_eq!(code, 0, "{off1}");
+    let (code, on2) = run_json(
+        home.path(),
+        &config,
+        &["agy", "gemini-mcp", "relay", "default", "on", "--json"],
+    );
+    assert_eq!(code, 0, "{on2}");
+    assert_eq!(on2["state"]["enabled"], true);
+    assert_eq!(on2["state"]["account"], "Profile A");
+    assert_eq!(on2["state"]["model"], "m-pro");
+    assert_eq!(on2["state"]["effort"], "high");
+
+    // 2. Corrupted default JSON: `relay default status` fails with exit 1, `relay status`
+    // surfaces `default_error`/warning, `relay default on` refuses to overwrite, and
+    // `relay-hook` stays fail-open (`{}`).
+    std::fs::write(&default_path, "{corrupted json").unwrap();
+
+    let (code, dst_json) = run_json(
+        home.path(),
+        &config,
+        &["agy", "gemini-mcp", "relay", "default", "status", "--json"],
+    );
+    assert_eq!(code, 1, "broken default file must fail default status: {dst_json}");
+    assert_eq!(dst_json["ok"], false);
+    assert!(dst_json["error"].as_str().is_some_and(|s| !s.is_empty()), "{dst_json}");
+
+    let (code, _out, dst_err) = run_text(
+        home.path(),
+        &config,
+        &["agy", "gemini-mcp", "relay", "default", "status"],
+    );
+    assert_eq!(code, 1);
+    assert!(!dst_err.trim().is_empty(), "text default status must report error on stderr");
+
+    let (code, rst_json) = run_json(
+        home.path(),
+        &config,
+        &["agy", "gemini-mcp", "relay", "status", "--json"],
+    );
+    assert_eq!(code, 0, "{rst_json}");
+    assert!(
+        rst_json["default_error"].as_str().is_some_and(|s| !s.is_empty()),
+        "relay status --json must expose default_error: {rst_json}"
+    );
+
+    let (code, rst_txt, _) = run_text(
+        home.path(),
+        &config,
+        &["agy", "gemini-mcp", "relay", "status"],
+    );
+    assert_eq!(code, 0, "{rst_txt}");
+    assert!(
+        rst_txt.contains("항상 중계(기본값): 오류"),
+        "relay status text must surface broken default error: {rst_txt}"
+    );
+
+    let (code, broken_on) = run_json(
+        home.path(),
+        &config,
+        &["agy", "gemini-mcp", "relay", "default", "on", "--json"],
+    );
+    assert_eq!(code, 1, "relay default on must refuse broken JSON: {broken_on}");
+    assert_eq!(broken_on["ok"], false);
+    assert_eq!(
+        std::fs::read_to_string(&default_path).unwrap(),
+        "{corrupted json",
+        "broken default file must not be overwritten"
+    );
+
+    // PreInvocation hook remains fail-open (`{}`).
+    let hook_out = run_relay_hook(
+        home.path(),
+        &config,
+        r#"{"conversationId":"conv-corrupt-def","rootConversationId":"conv-corrupt-def","invocationNum":0,"lastUserInput":"안녕"}"#,
+    );
+    assert_eq!(hook_out, json!({}));
+}
+
+#[test]
 fn cli_relay_status_surfaces_staged_model_commands() {
     let home = tempfile::tempdir().unwrap();
     let xdg = home.path().join("xdg-config");

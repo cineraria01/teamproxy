@@ -735,18 +735,17 @@ fn cmd_relay_default_on(args: &[String], as_json: bool) -> i32 {
         Ok(v) => v,
         Err(msg) => return fail(as_json, "usage", &msg),
     };
-    let state = RelaySessionState {
-        enabled: true,
-        account: opts.account,
-        model: opts.model,
-        effort: opts.effort,
-        thread: None,
-        updated_at_ms: now_ms(),
-    };
     let config_dir = teamproxy_platform::default_config_dir();
-    if let Err(e) = relay::write_default_state(&config_dir, &state) {
-        return fail(as_json, "error", &e.to_string());
-    }
+    let state = match relay::set_default_on_with(
+        &config_dir,
+        opts.account,
+        opts.model,
+        opts.effort,
+        now_ms(),
+    ) {
+        Ok(s) => s,
+        Err(e) => return fail(as_json, "error", &e.to_string()),
+    };
     let plugin_st = relay::status();
     let needs_relay_install = !(plugin_st.installed && plugin_st.enabled);
     if as_json {
@@ -791,7 +790,11 @@ fn cmd_relay_default_off(as_json: bool) -> i32 {
 }
 
 fn cmd_relay_default_status(as_json: bool) -> i32 {
-    let state = relay::default_state_or_off();
+    let config_dir = teamproxy_platform::default_config_dir();
+    let state = match relay::read_default_state(&config_dir) {
+        Ok(opt) => opt.unwrap_or_default(),
+        Err(e) => return fail(as_json, "error", &e.to_string()),
+    };
     if as_json {
         println!("{}", json!({ "ok": true, "scope": "default", "state": state }));
     } else {
@@ -913,24 +916,29 @@ fn cmd_relay(args: &[String], as_json: bool) -> i32 {
                 return fail(as_json, "usage", RELAY_USAGE);
             }
             let st = relay::status();
-            let def_state = relay::default_state_or_off();
+            let config_dir = teamproxy_platform::default_config_dir();
+            let (def_state, default_error) = match relay::read_default_state(&config_dir) {
+                Ok(opt) => (opt.unwrap_or_default(), None),
+                Err(e) => (RelaySessionState::default(), Some(e.to_string())),
+            };
             let reg_path = registration::config_path();
             let mcp_reg = this_exe().and_then(|exe| registration::status(&reg_path, &exe));
             let needs_mcp_install = !mcp_reg.as_ref().is_ok_and(Registration::is_active);
-            let needs_plugin_refresh = st.installed
-                && relay::staged_plugin_needs_refresh(&teamproxy_platform::default_config_dir());
+            let needs_plugin_refresh =
+                st.installed && relay::staged_plugin_needs_refresh(&config_dir);
             if as_json {
-                println!(
-                    "{}",
-                    json!({
-                        "ok": true,
-                        "relay": st,
-                        "default": def_state,
-                        "mcp_registration": registration_result_json(&mcp_reg),
-                        "needs_mcp_install": needs_mcp_install,
-                        "needs_plugin_refresh": needs_plugin_refresh,
-                    })
-                );
+                let mut v = json!({
+                    "ok": true,
+                    "relay": st,
+                    "default": def_state,
+                    "mcp_registration": registration_result_json(&mcp_reg),
+                    "needs_mcp_install": needs_mcp_install,
+                    "needs_plugin_refresh": needs_plugin_refresh,
+                });
+                if let Some(err) = &default_error {
+                    v["default_error"] = json!(err);
+                }
+                println!("{v}");
             } else {
                 println!("Gemini 웹 중계 플러그인({})", st.plugin_name);
                 println!("상태: {}", st.detail);
@@ -948,7 +956,11 @@ fn cmd_relay(args: &[String], as_json: bool) -> i32 {
                 } else if st.installed {
                     println!("모델 바로가기: 없음 (계정 스캔 후 자동 생성)");
                 }
-                println!("{}", format_relay_default_summary(&def_state));
+                if let Some(err) = &default_error {
+                    println!("항상 중계(기본값): 오류 — {err}");
+                } else {
+                    println!("{}", format_relay_default_summary(&def_state));
+                }
                 println!(
                     "Antigravity CLI(agy): {}",
                     if st.agy_available { "설치됨" } else { "없음" }

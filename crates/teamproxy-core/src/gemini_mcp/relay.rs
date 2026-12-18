@@ -422,6 +422,38 @@ pub fn set_default_enabled_with(
     Ok(next)
 }
 
+/// Atomically enable the global always-relay default under `config_dir` inside a single file lock,
+/// validating any existing file (refusing symlinks and malformed JSON without overwriting) and
+/// preserving existing `account`, `model`, and `effort` for any argument left `None`.
+pub fn set_default_on_with(
+    config_dir: &Path,
+    account: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
+    updated_at_ms: i64,
+) -> Result<RelaySessionState> {
+    let path = relay_default_path(config_dir);
+    refuse_symlinks(&path)?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow!("중계 상태 폴더를 찾을 수 없습니다"))?;
+    teamproxy_platform::create_private_dir_all(parent)
+        .map_err(|_| anyhow!("중계 상태 폴더를 만들지 못했습니다"))?;
+    let _lock = crate::config::acquire_config_lock(&path, LOCK_TIMEOUT)
+        .map_err(|_| anyhow!("중계 상태 파일 잠금을 열지 못해 저장하지 않았습니다"))?;
+    let prev = read_state_file(&path)?.unwrap_or_default();
+    let next = RelaySessionState {
+        enabled: true,
+        account: account.or(prev.account),
+        model: model.or(prev.model),
+        effort: effort.or(prev.effort),
+        thread: None,
+        updated_at_ms,
+    };
+    write_state_file_unlocked(&path, &next)?;
+    Ok(next)
+}
+
 fn lock_session_state_file(
     state_dir: &Path,
     raw_key: &str,
