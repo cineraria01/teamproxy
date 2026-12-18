@@ -2113,6 +2113,18 @@ async fn oauth_login_input(
 
 /// Run `codex login` in a throwaway `CODEX_HOME` and read the tokens it wrote. In `--json`
 /// mode the Codex CLI's own output goes to stderr so stdout stays a JSON event stream.
+async fn wait_for_shutdown_only_signal() {
+    let mut watcher = teamproxy_platform::SignalWatcher::new();
+    loop {
+        if matches!(
+            watcher.next().await,
+            teamproxy_platform::ProcessSignal::Shutdown
+        ) {
+            break;
+        }
+    }
+}
+
 async fn codex_cli_login(device_auth: bool, as_json: bool) -> Result<CodexCredentials> {
     let codex_bin = resolve_codex_cli_bin();
     // A fresh 0700 directory with a random name under the private scratch root (never the
@@ -2121,7 +2133,28 @@ async fn codex_cli_login(device_auth: bool, as_json: bool) -> Result<CodexCreden
         &teamproxy_platform::private_temp_root(),
         "codex-login-",
     )?;
-    // Removed on every way out — an early `?`, a JoinError, or a panic — never left with tokens.
+    codex_cli_login_in_dir(
+        &codex_bin,
+        tmp_dir,
+        device_auth,
+        as_json,
+        wait_for_shutdown_only_signal(),
+    )
+    .await
+}
+
+async fn codex_cli_login_in_dir<F>(
+    codex_bin: &Path,
+    tmp_dir: PathBuf,
+    device_auth: bool,
+    as_json: bool,
+    cancel: F,
+) -> Result<CodexCredentials>
+where
+    F: std::future::Future<Output = ()>,
+{
+    // Removed on every way out — an early `?`, a signal cancel (Ctrl-C/SIGTERM), or a panic —
+    // never left on disk with `auth.json`.
     let _tmp_guard = TempDirGuard(tmp_dir.clone());
     let mut login_args = vec![
         "login".to_string(),
@@ -2134,25 +2167,36 @@ async fn codex_cli_login(device_auth: bool, as_json: bool) -> Result<CodexCreden
     if as_json {
         println!("{}", format_login_waiting());
     }
-    let mut cmd = Command::new(&codex_bin);
+    let mut cmd = Command::new(codex_bin);
     cmd.args(&login_args).env("CODEX_HOME", &tmp_dir);
+    scrub_all_teamclaude_env(&mut cmd, std::env::vars_os().map(|(k, _)| k));
     if as_json {
         cmd.stdout(Stdio::from(std::io::stderr()));
     }
-    let status = tokio::task::spawn_blocking(move || {
-        scrub_all_teamclaude_env(&mut cmd, std::env::vars_os().map(|(k, _)| k));
-        cmd.status()
-    })
-    .await
-    .map_err(|e| anyhow!("Codex 로그인 작업 실패: {e}"))?;
+    let mut async_cmd = tokio::process::Command::from(cmd);
+    async_cmd.kill_on_drop(true);
+    let status = match async_cmd.spawn() {
+        Ok(mut child) => {
+            tokio::pin!(cancel);
+            tokio::select! {
+                biased;
+                _ = &mut cancel => {
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
+                    return Err(anyhow!("Codex 로그인이 취소되었습니다."));
+                }
+                res = child.wait() => res,
+            }
+        }
+        Err(e) => Err(e),
+    };
     let auth_path = tmp_dir.join("auth.json");
-    let creds = match status {
+    match status {
         Ok(st) if st.success() => import_codex_credentials(&auth_path.to_string_lossy()),
         Ok(st) => Err(anyhow!("Codex 로그인이 실패했습니다 (종료 코드 {:?}).", st.code())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(missing_pool_cli_error(PoolKind::Codex)),
         Err(e) => Err(anyhow!("Codex CLI 실행 실패({}): {e}", codex_bin.display())),
-    };
-    creds
+    }
 }
 
 fn codex_import_input(preferred_name: Option<String>, source: &str, creds: CodexCredentials) -> OAuthImportInput {
@@ -6735,6 +6779,29 @@ mod tests {
         });
         assert!(panicked.is_err());
         assert!(!dir.exists(), "removed while unwinding");
+    }
+
+    #[tokio::test]
+    async fn codex_login_cancel_removes_temp_dir_and_reports_cancelled() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("codex-login-cancel");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("auth.json"), br#"{"tokens":{}}"#).unwrap();
+
+        // Use the current test binary so spawn succeeds on every OS; immediate cancel must
+        // kill the child, return a cancellation error, and let TempDirGuard remove `dir`.
+        let exe = std::env::current_exe().unwrap();
+        let err = codex_cli_login_in_dir(&exe, dir.clone(), false, false, std::future::ready(()))
+            .await
+            .expect_err("cancelled login must return an error");
+        assert!(
+            err.to_string().contains("취소"),
+            "expected cancellation message, got: {err}"
+        );
+        assert!(
+            !dir.exists(),
+            "TempDirGuard must remove codex-login temp dir on signal cancellation"
+        );
     }
 
     #[test]
