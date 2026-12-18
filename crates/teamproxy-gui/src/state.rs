@@ -202,9 +202,19 @@ impl CliInstallProgress {
     }
 }
 
-/// How long an exit waits for cancelled installs to stop and clean up (the runner's SIGTERM →
-/// 2 s → SIGKILL, plus scratch-dir removal).
-pub const QUIT_INSTALL_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
+/// Worst-case installer cancellation budget in `teamproxy-platform`: `INSTALLER_KILL_GRACE` (2 s)
+/// + `INSTALLER_DRAIN_DEADLINE` (2 s).
+const INSTALLER_STOP_BUDGET: std::time::Duration = std::time::Duration::from_secs(2 + 2);
+/// Extra cleanup margin for scratch-dir removal after cancellation.
+const QUIT_CLEANUP_HEADROOM: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How long an exit waits for cancelled installs to stop and clean up:
+/// runner SIGTERM→SIGKILL (2 s) + pipe drain (2 s) + post-cancel version probe (2 s) + margin (1 s).
+pub const QUIT_INSTALL_GRACE: std::time::Duration = std::time::Duration::from_secs(
+    INSTALLER_STOP_BUDGET.as_secs()
+        + teamproxy_core::cli_tools::VERSION_PROBE_TIMEOUT.as_secs()
+        + QUIT_CLEANUP_HEADROOM.as_secs(),
+);
 
 /// Lines of install log a dashboard / modal preview shows.
 pub const CLI_LOG_PREVIEW_LINES: usize = 4;
@@ -7793,5 +7803,15 @@ mod tests {
                 let _ = crate::views::view(&st);
             }
         }
+    }
+
+    #[test]
+    fn quit_install_grace_covers_kill_drain_and_version_probe() {
+        // Runner SIGTERM->SIGKILL (2s) + pipe drain (2s) + post-cancel version probe (2s) = 6s worst case.
+        let min_required = Duration::from_secs(2 + 2) + teamproxy_core::cli_tools::VERSION_PROBE_TIMEOUT;
+        assert!(
+            QUIT_INSTALL_GRACE >= min_required,
+            "QUIT_INSTALL_GRACE ({QUIT_INSTALL_GRACE:?}) must cover installer stop + drain + version probe ({min_required:?})"
+        );
     }
 }
