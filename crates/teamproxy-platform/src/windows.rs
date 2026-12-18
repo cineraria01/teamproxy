@@ -8,7 +8,7 @@ use crate::windows_render::{
     render_server_cmd, render_server_vbs, render_task_xml, scheduled_service_membership_query,
     stop_windows_service_with, task_state_query, upgrade_existing_server_cmd, upgrade_server_cmd,
     win_process_query, win_process_table_query, win_start_token, win_start_token_for, TaskState,
-    WinProcessInfo, WindowsStopRunner,
+    WinProcessInfo, WindowsStopRunner, WINDOWS_POWERSHELL_REL_PATH,
 };
 use crate::{ProcessIdentity, ServiceConfig, ServiceStatus};
 use anyhow::{anyhow, Context, Result};
@@ -323,11 +323,7 @@ pub fn service_restart(label: &str) -> Result<()> {
 
 fn system_powershell_exe() -> PathBuf {
     if let Some(root) = std::env::var_os("SystemRoot").or_else(|| std::env::var_os("WINDIR")) {
-        let candidate = PathBuf::from(root)
-            .join("System32")
-            .join("WindowsPowerShell")
-            .join("v1.0")
-            .join("powershell.exe");
+        let candidate = PathBuf::from(root).join(WINDOWS_POWERSHELL_REL_PATH);
         if candidate.is_file() {
             return candidate;
         }

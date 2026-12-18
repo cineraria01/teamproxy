@@ -58,8 +58,30 @@ pub(crate) const TASK_RESTART_INTERVAL_MINUTES: u64 = 1;
 /// `windows::SUPERVISOR_RESTART_INTERVAL`.
 pub(crate) const TASK_RESTART_INTERVAL_SECS: u64 = TASK_RESTART_INTERVAL_MINUTES * 60;
 
+/// Relative path under `%SystemRoot%` / `%WINDIR%` to the inbox Windows PowerShell executable,
+/// shared by `windows::system_powershell_exe` and [`render_server_cmd`]'s crash backoff.
+pub(crate) const WINDOWS_POWERSHELL_REL_PATH: &str =
+    r"System32\WindowsPowerShell\v1.0\powershell.exe";
+
 /// Environment marker telling the server process a supervisor loop restarts it on `exit(0)`.
 pub(crate) const SUPERVISED_ENV_KEY: &str = "TEAMPROXY_SUPERVISED";
+
+fn render_cmd_backoff_line() -> String {
+    // Follow the same `SystemRoot` -> `WINDIR` -> `powershell.exe` resolution rule as
+    // `windows::system_powershell_exe`, and fall back to `PING.EXE -n (SECS + 1) 127.0.0.1`
+    // (1 s between each of the N echo requests = N - 1 seconds) whenever PowerShell cannot be
+    // found or fails so a broken server never respawns in a tight zero-delay loop.
+    let ping_count = TASK_RESTART_INTERVAL_SECS + 1;
+    let ps_args = format!(
+        "-NoProfile -NonInteractive -Command \"Start-Sleep -Seconds {TASK_RESTART_INTERVAL_SECS}\" >nul 2>nul"
+    );
+    let ping_fallback = format!(
+        "\"%SystemRoot%\\System32\\PING.EXE\" -n {ping_count} 127.0.0.1 >nul 2>nul || ping.exe -n {ping_count} 127.0.0.1 >nul 2>nul"
+    );
+    format!(
+        "if exist \"%SystemRoot%\\{WINDOWS_POWERSHELL_REL_PATH}\" (\"%SystemRoot%\\{WINDOWS_POWERSHELL_REL_PATH}\" {ps_args} || {ping_fallback}) else if exist \"%WINDIR%\\{WINDOWS_POWERSHELL_REL_PATH}\" (\"%WINDIR%\\{WINDOWS_POWERSHELL_REL_PATH}\" {ps_args} || {ping_fallback}) else (powershell.exe {ps_args} || {ping_fallback})\r\n"
+    )
+}
 
 /// Server wrapper the task runs: marks `TEAMPROXY_SUPERVISED=1`, rotates logs up to 10 MB on each
 /// launch, immediately respawns on clean `exit(0)` (post-update hand-over), and backs off for
@@ -109,10 +131,8 @@ pub(crate) fn render_server_cmd(config: &ServiceConfig) -> Result<String> {
         cmd_body.push_str(&format!("\"{program}\" {args} >> \"%LOG%\" 2>&1\r\n"));
     }
     cmd_body.push_str("if \"%ERRORLEVEL%\"==\"0\" goto loop\r\n");
-    cmd_body.push_str(&format!(
-        "powershell -NoProfile -NonInteractive -Command \"Start-Sleep -Seconds {TASK_RESTART_INTERVAL_SECS}\" >nul 2>nul\r\n\
-         goto loop\r\n"
-    ));
+    cmd_body.push_str(&render_cmd_backoff_line());
+    cmd_body.push_str("goto loop\r\n");
     Ok(cmd_body)
 }
 
@@ -957,9 +977,7 @@ mod tests {
         let zero_restart_pos = cmd
             .find("if \"%ERRORLEVEL%\"==\"0\" goto loop\r\n")
             .expect("immediate restart on clean exit 0");
-        let backoff_line = format!(
-            "powershell -NoProfile -NonInteractive -Command \"Start-Sleep -Seconds {TASK_RESTART_INTERVAL_SECS}\" >nul 2>nul\r\n"
-        );
+        let backoff_line = render_cmd_backoff_line();
         let backoff_pos = cmd
             .find(&backoff_line)
             .expect("non-zero exit backoff derived from TASK_RESTART_INTERVAL_SECS");
@@ -973,6 +991,40 @@ mod tests {
         assert!(!cmd.contains("exit /b"), "supervised loop must not exit on server exit: {cmd}");
         assert!(!cmd.replace("\r\n", "").contains('\n'), "cmd lines must be CRLF");
         assert!(is_supervised_server_cmd(&cmd));
+    }
+
+    #[test]
+    fn server_cmd_backoff_follows_system_powershell_rule_with_ping_fallback() {
+        let cmd = render_server_cmd(&sample_config()).unwrap();
+        let sysroot_ps = format!("\"%SystemRoot%\\{WINDOWS_POWERSHELL_REL_PATH}\"");
+        let windir_ps = format!("\"%WINDIR%\\{WINDOWS_POWERSHELL_REL_PATH}\"");
+        let sysroot_pos = cmd
+            .find(&format!("if exist {sysroot_ps} ({sysroot_ps} "))
+            .expect("SystemRoot inbox PowerShell checked first");
+        let windir_pos = cmd
+            .find(&format!("else if exist {windir_ps} ({windir_ps} "))
+            .expect("WINDIR inbox PowerShell checked second");
+        let bare_pos = cmd
+            .find("else (powershell.exe -NoProfile -NonInteractive")
+            .expect("PATH powershell.exe checked only as third fallback");
+        assert!(
+            sysroot_pos < windir_pos && windir_pos < bare_pos,
+            "resolution order must match system_powershell_exe: {cmd}"
+        );
+        assert!(
+            !cmd.contains("\r\npowershell "),
+            "backoff must never start with bare `powershell` on PATH: {cmd}"
+        );
+        let expected_ping = format!(
+            "|| \"%SystemRoot%\\System32\\PING.EXE\" -n {} 127.0.0.1 >nul 2>nul || ping.exe -n {} 127.0.0.1 >nul 2>nul)",
+            TASK_RESTART_INTERVAL_SECS + 1,
+            TASK_RESTART_INTERVAL_SECS + 1,
+        );
+        assert_eq!(
+            cmd.matches(&expected_ping).count(),
+            3,
+            "every branch must fall back to a {TASK_RESTART_INTERVAL_SECS}s ping delay when PowerShell is missing or fails: {cmd}"
+        );
     }
 
     #[test]
