@@ -4433,7 +4433,7 @@ async fn cursor_http1_agent_stream_first_frame_exhaustion_fails_over() {
     let tmp = tempfile::tempdir().unwrap();
     let mut cfg = pool_config(
         PoolKind::Cursor,
-        format!("http://127.0.0.1:{}", up.port),
+        format!("http://127.0.0.1:{}", closed_port()),
         &["u1", "u2"],
         &tmp,
     );
@@ -4452,7 +4452,14 @@ async fn cursor_http1_agent_stream_first_frame_exhaustion_fails_over() {
     let body = resp.bytes().await.unwrap();
     assert_eq!(&body[5..7], b"ok", "the client sees u2's stream");
     assert!(!account_status(&proxy, "u1")["rateLimitedUntil"].is_null());
-    assert_eq!(up.heads.lock().unwrap().len(), 2);
+    let heads = up.heads.lock().unwrap();
+    let agent_heads: Vec<&String> = heads
+        .iter()
+        .filter(|h| h.starts_with("post /agent.v1.agentservice/run "))
+        .collect();
+    assert_eq!(agent_heads.len(), 2, "expected 2 agent attempts, got: {heads:?}");
+    assert_eq!(heads.len(), 2, "unexpected non-agent traffic on agent upstream: {heads:?}");
+    drop(heads);
 
     proxy.shutdown(Duration::from_secs(2)).await;
     up.handle.abort();
