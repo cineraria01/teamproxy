@@ -349,17 +349,18 @@ fn account_row_model(
         .and_then(|u| u.daily_remaining)
         .map(|rem| format!("일일 남음 {rem}회"));
     let locked_modes_label = usage.and_then(|u| {
-        format_disabled_modes_ko(&u.disabled_modes, u.refill_at_ms, now_ms)
-            .or_else(|| format_budget_exhausted_ko(u, now_ms))
-            .or_else(|| {
-                u.quota_limited_until_ms.filter(|&t| t > now_ms).map(|ts| {
-                    format_quota_reached_ko(
-                        u.quota_limited_scope.unwrap_or(QuotaScope::Query),
-                        Some(ts),
-                        now_ms,
-                    )
-                })
-            })
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(disabled) = format_disabled_modes_ko(&u.disabled_modes, u.refill_at_ms, now_ms)
+        {
+            parts.push(disabled);
+        } else if let Some(exhausted) = format_budget_exhausted_ko(u, now_ms) {
+            parts.push(exhausted);
+        }
+        if let Some(until) = u.quota_limited_until_ms.filter(|&t| t > now_ms) {
+            let scope = u.quota_limited_scope.unwrap_or(QuotaScope::Query);
+            parts.push(format_quota_reached_ko(scope, Some(until), now_ms));
+        }
+        (!parts.is_empty()).then(|| parts.join(" · "))
     });
     let usage_stale = usage.is_some_and(|u| u.is_stale(now_ms));
     let fetched_label = usage.and_then(|u| format_fetched_label(u.fetched_at_ms, usage_stale));
@@ -2415,6 +2416,52 @@ mod tests {
             .as_deref()
             .expect("future refill_at_ms must show exhausted label");
         assert!(label.starts_with("전체 한도 도달 · "), "{label}");
+    }
+
+    #[test]
+    fn quota_limited_until_is_shown_alongside_disabled_modes_or_budget_exhausted() {
+        use teamproxy_core::gemini_mcp::{AccountUsage, BudgetWarningLevel, DisabledModeInfo};
+        let now_ms = 1_800_000_000_000i64;
+        let refill_ms = now_ms + 90 * 60_000;
+        let quota_until_ms = now_ms + 120 * 60_000;
+
+        // 1) disabled_modes + quota_limited_until_ms must show BOTH (matching CLI usage.rs).
+        let mut with_disabled = sample_account("P4", "잠김+한도", "u4…@example.com", AccountMode::Agent, 1);
+        with_disabled.usage = Some(AccountUsage {
+            disabled_modes: vec![DisabledModeInfo {
+                mode_category: "MODE_CATEGORY_ULTRA".to_string(),
+                disabled_thinking_levels: vec!["THINKING_LEVEL_DEEP_THINK".to_string()],
+                hosts: vec!["agent".to_string()],
+                refill_at_ms: Some(refill_ms),
+            }],
+            refill_at_ms: Some(refill_ms),
+            quota_limited_until_ms: Some(quota_until_ms),
+            quota_limited_scope: Some(QuotaScope::Agent),
+            fetched_at_ms: now_ms - 60_000,
+            ..Default::default()
+        });
+        let row1 = account_row_model(&with_disabled, 1, true, now_ms);
+        let label1 = row1.locked_modes_label.as_deref().expect("label expected");
+        assert!(label1.contains("잠긴 모드:"), "must keep disabled modes label: {label1}");
+        assert!(label1.contains("한도 도달"), "must also show quota_limited_until_ms: {label1}");
+
+        // 2) budget_exhausted + quota_limited_until_ms must show BOTH.
+        let mut with_budget = sample_account("P5", "예산+한도", "u5…@example.com", AccountMode::Chat, 1);
+        with_budget.usage = Some(AccountUsage {
+            budget_warning: BudgetWarningLevel::Exhausted,
+            refill_at_ms: Some(refill_ms),
+            quota_limited_until_ms: Some(quota_until_ms),
+            quota_limited_scope: Some(QuotaScope::Query),
+            fetched_at_ms: now_ms - 60_000,
+            ..Default::default()
+        });
+        let row2 = account_row_model(&with_budget, 1, true, now_ms);
+        let label2 = row2.locked_modes_label.as_deref().expect("label expected");
+        assert!(label2.contains("전체 한도 도달"), "must keep budget exhausted label: {label2}");
+        assert!(
+            label2.matches("한도 도달").count() >= 2,
+            "must include quota_limited_until_ms alongside budget_exhausted: {label2}"
+        );
     }
 
     #[test]
