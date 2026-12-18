@@ -442,6 +442,18 @@ pub(crate) mod launchd {
         }
     }
 
+    /// `service_uninstall`: boot out the job (and wait for its live process to exit before
+    /// deleting the plist, so callers never observe a port still held after uninstall succeeds).
+    pub(crate) fn plan_service_uninstall(
+        label: &str,
+        running: Option<RunningJob>,
+        plist: &Path,
+    ) -> Vec<LaunchctlStep> {
+        let mut steps = bootout_and_wait(label, running);
+        steps.push(S::RemovePlist { path: plist.to_path_buf() });
+        steps
+    }
+
     /// Retiring legacy agents (install only): boot out, wait for the process to exit within its
     /// `ExitTimeOut`, then move the plist to its backup. Every step carries its own undo, so a
     /// failure part-way reverts exactly the steps that already ran ([`RetirePlan::undo_after`]).
@@ -3714,6 +3726,32 @@ mod tests {
         );
         // Not loaded: nothing to stop, even with a stale pid.
         assert!(launchd::plan_service_stop("com.teamproxy.claude", false, Some(running)).is_empty());
+    }
+
+    #[test]
+    fn plan_service_uninstall_waits_for_running_process_before_removing_plist() {
+        use launchd::{LaunchctlStep as S, RunningJob};
+        let label = "com.teamproxy.claude";
+        let plist = PathBuf::from("/Users/u/Library/LaunchAgents/com.teamproxy.claude.plist");
+        assert_eq!(
+            launchd::plan_service_uninstall(label, None, &plist),
+            vec![
+                S::Bootout { label: label.into() },
+                S::RemovePlist { path: plist.clone() },
+            ]
+        );
+        assert_eq!(
+            launchd::plan_service_uninstall(
+                label,
+                Some(RunningJob { pid: 909, exit_timeout: Duration::from_secs(20) }),
+                &plist
+            ),
+            vec![
+                S::Bootout { label: label.into() },
+                S::WaitExit { label: label.into(), pid: 909, timeout: Duration::from_secs(20) },
+                S::RemovePlist { path: plist },
+            ]
+        );
     }
 
     #[test]

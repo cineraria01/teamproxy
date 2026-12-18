@@ -3,10 +3,9 @@
 use crate::launchd::{
     exit_wait, find_entry, legacy_running_detail, legacy_services_from, parse_launchctl_list,
     plan_install_rollback, plan_restart_legacy, plan_retire_legacy, plan_service_install,
-    plan_service_start, plan_service_stop, plan_stop_legacy, plist_env_value,
-    pool_for_service_label, render_plist, restarted_labels, step_labels, xml_escape,
-    LaunchctlEntry, LaunchctlStep,
-    RetirePlan, RunningJob,
+    plan_service_start, plan_service_stop, plan_service_uninstall, plan_stop_legacy,
+    plist_env_value, pool_for_service_label, render_plist, restarted_labels, step_labels,
+    xml_escape, LaunchctlEntry, LaunchctlStep, RetirePlan, RunningJob,
 };
 use crate::{ProcessIdentity, ServiceConfig, ServiceStatus};
 use anyhow::{anyhow, Context, Result};
@@ -356,12 +355,10 @@ pub fn service_install(config: &ServiceConfig) -> Result<ServiceStatus> {
 }
 
 pub fn service_uninstall(label: &str) -> Result<()> {
-    launchctl_bootout(label)?;
+    let entries = launchctl_entries()?;
     let path = plist_path(label);
-    if path.exists() {
-        fs::remove_file(&path)?;
-    }
-    Ok(())
+    let running = running_job(&entries, label, existing_plist(label).as_deref());
+    run_steps(&plan_service_uninstall(label, running, &path))
 }
 
 pub fn service_status(label: &str) -> Result<ServiceStatus> {
