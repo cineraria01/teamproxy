@@ -746,6 +746,19 @@ pub(crate) fn installer_command(script: &Path, child_path: Option<&OsStr>) -> Co
     cmd
 }
 
+pub(crate) fn configure_isolated_process_group(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+}
+
+pub(crate) fn kill_process_tree(pid: u32) {
+    let _ = hidden_command("taskkill")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
 /// Kill the installer's whole process tree (`taskkill /T /F`), then make sure the interpreter
 /// itself is gone within [`crate::INSTALLER_KILL_GRACE`]. A leader that already exited has no
 /// tree left to walk. The caller reaps it.

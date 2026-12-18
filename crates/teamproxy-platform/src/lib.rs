@@ -1075,6 +1075,19 @@ pub fn send_sighup(pid: u32) -> Result<bool> {
     imp::send_sighup(pid)
 }
 
+/// Isolate a child process in its own process group / session (Unix `setsid`, Windows
+/// `CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW`) so [`kill_process_tree`] can terminate
+/// both the child and any grandchildren it spawned on timeout or cancellation.
+pub fn configure_isolated_process_group(cmd: &mut std::process::Command) {
+    imp::configure_isolated_process_group(cmd);
+}
+
+/// Force-terminate a process and every descendant spawned inside its isolated process group/tree
+/// (Unix `kill(-pgid, SIGKILL)`, Windows `taskkill /PID <pid> /T /F`).
+pub fn kill_process_tree(pid: u32) {
+    imp::kill_process_tree(pid);
+}
+
 /// Write file atomically via temp file + fsync + rename (with Windows antivirus/indexer retry and Unix 0600 permissions).
 pub fn write_atomic_file(path: &Path, content: &[u8], secret_mode: bool) -> Result<()> {
     imp::write_atomic_file(path, content, secret_mode)
@@ -4870,5 +4883,33 @@ mod self_update_tests {
             Path::new("/Applications/TeamProxy.app/Contents/MacOS/teamproxy"),
             Path::new("/Applications/TeamProxy.app")
         ));
+    }
+
+    #[test]
+    fn kill_process_tree_stops_spawned_grandchild_holding_pipe() {
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args(["-c", "sleep 60 & echo $!; wait"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        configure_isolated_process_group(&mut cmd);
+        let mut child = cmd.spawn().unwrap();
+        let pid = child.id();
+        let mut stdout = child.stdout.take().unwrap();
+        let mut buf = [0u8; 64];
+        let n = std::io::Read::read(&mut stdout, &mut buf).unwrap();
+        let grandchild_pid: u32 = String::from_utf8_lossy(&buf[..n])
+            .lines()
+            .next()
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(is_process_alive(grandchild_pid));
+
+        kill_process_tree(pid);
+        let _ = child.wait();
+        teamproxy_testkit::wait_until_blocking("grandchild exits after kill_process_tree", || {
+            !is_process_alive(grandchild_pid)
+        });
     }
 }

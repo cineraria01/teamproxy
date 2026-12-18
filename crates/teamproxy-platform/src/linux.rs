@@ -887,6 +887,29 @@ pub(crate) fn terminate_installer_tree(child: &mut std::process::Child) {
     signal_process_group(pgid, SIGKILL);
 }
 
+pub(crate) fn configure_isolated_process_group(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    extern "C" {
+        fn setsid() -> i32;
+    }
+    // SAFETY: runs in the forked child before exec and only calls async-signal-safe setsid(2).
+    unsafe {
+        cmd.pre_exec(|| {
+            if setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+pub(crate) fn kill_process_tree(pid: u32) {
+    const SIGKILL: i32 = 9;
+    if let Ok(pgid) = i32::try_from(pid) {
+        signal_process_group(pgid, SIGKILL);
+    }
+}
+
 /// `kill(-pgid, signal)`; `true` when at least one member was signalled (signal 0 = probe).
 fn signal_process_group(pgid: i32, signal: i32) -> bool {
     extern "C" {
