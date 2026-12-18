@@ -1080,6 +1080,11 @@ pub fn write_atomic_file(path: &Path, content: &[u8], secret_mode: bool) -> Resu
     imp::write_atomic_file(path, content, secret_mode)
 }
 
+/// Unix permission bits (`mode & 0o777`) of `path`, or `None` on platforms without POSIX modes.
+pub fn file_mode_bits(path: &Path) -> Option<u32> {
+    imp::file_mode_bits(path)
+}
+
 /// Create `path` and its missing parents as private directories (Unix: mode 0700 for the ones
 /// created, and `path` itself is set to 0700 even when it already existed; Windows: plain create —
 /// the profile ACLs already keep it to the user).

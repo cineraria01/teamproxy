@@ -103,7 +103,7 @@ pub fn read_auto_update_state_at(path: &Path) -> AutoUpdateState {
 
 fn write_state(path: &Path, state: &AutoUpdateState) -> Result<()> {
     let text = serde_json::to_string_pretty(state)?;
-    teamproxy_platform::write_atomic_file(path, format!("{text}\n").as_bytes(), false)
+    teamproxy_platform::write_atomic_file(path, format!("{text}\n").as_bytes(), true)
 }
 
 fn ms(d: Duration) -> i64 {
@@ -1073,5 +1073,15 @@ mod tests {
             }),
             "2.0.41"
         );
+    }
+
+    #[test]
+    fn auto_update_state_file_is_written_with_private_0600_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("teamproxy-auto-update.json");
+        write_state(&path, &AutoUpdateState::default()).unwrap();
+        if let Some(mode) = teamproxy_platform::file_mode_bits(&path) {
+            assert_eq!(mode, 0o600, "auto-update state file must be 0600");
+        }
     }
 }

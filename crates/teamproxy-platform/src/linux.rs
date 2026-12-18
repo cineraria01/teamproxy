@@ -1289,7 +1289,6 @@ pub(crate) fn open_private_lock_file(path: &Path) -> std::io::Result<fs::File> {
     Ok(file)
 }
 
-#[cfg(test)]
 pub(crate) fn file_mode_bits(path: &Path) -> Option<u32> {
     fs::metadata(path).ok().map(|m| m.permissions().mode() & 0o777)
 }

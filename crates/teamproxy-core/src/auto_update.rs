@@ -40,7 +40,7 @@ pub struct SelfUpdateAppliedMarker {
 /// Atomically write the marker at `path` (the caller passes [`applied_marker_path`]).
 pub fn write_applied_marker_at(path: &Path, marker: &SelfUpdateAppliedMarker) -> Result<()> {
     let text = serde_json::to_string_pretty(marker)?;
-    teamproxy_platform::write_atomic_file(path, format!("{text}\n").as_bytes(), false)
+    teamproxy_platform::write_atomic_file(path, format!("{text}\n").as_bytes(), true)
 }
 
 /// The marker at `path`, or `None` when it is missing or unreadable.
@@ -66,6 +66,9 @@ mod marker_tests {
             replaced: vec!["/x/teamproxy".into()],
         };
         write_applied_marker_at(&path, &m).unwrap();
+        if let Some(mode) = teamproxy_platform::file_mode_bits(&path) {
+            assert_eq!(mode, 0o600, "applied marker must be 0600");
+        }
         assert_eq!(read_applied_marker_at(&path), Some(m));
         std::fs::write(&path, "{not json").unwrap();
         assert!(read_applied_marker_at(&path).is_none());
@@ -125,7 +128,7 @@ pub fn modify_prefs_within<T>(
     let mut prefs = read_prefs_at(path);
     let out = change(&mut prefs)?;
     let text = serde_json::to_string_pretty(&serde_json::Value::Object(prefs))?;
-    teamproxy_platform::write_atomic_file(path, format!("{text}\n").as_bytes(), false)?;
+    teamproxy_platform::write_atomic_file(path, format!("{text}\n").as_bytes(), true)?;
     Ok(out)
 }
 
@@ -158,6 +161,10 @@ mod prefs_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("teamproxy-gui.json");
         assert!(load_auto_update_enabled_at(&path), "missing file → on");
+        set_auto_update_enabled_at(&path, false).unwrap();
+        if let Some(mode) = teamproxy_platform::file_mode_bits(&path) {
+            assert_eq!(mode, 0o600, "GUI preferences file must be 0600");
+        }
         std::fs::write(&path, "not json").unwrap();
         assert!(load_auto_update_enabled_at(&path), "garbage → on");
         std::fs::write(&path, r#"{"autoUpdate":"no"}"#).unwrap();

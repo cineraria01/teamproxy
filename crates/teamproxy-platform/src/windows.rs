@@ -1034,7 +1034,6 @@ pub(crate) fn open_private_lock_file(path: &Path) -> std::io::Result<fs::File> {
         .open(path)
 }
 
-#[cfg(test)]
 pub(crate) fn file_mode_bits(_path: &Path) -> Option<u32> {
     None
 }
