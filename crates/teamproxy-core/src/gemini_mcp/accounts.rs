@@ -592,7 +592,8 @@ impl AccountsRegistry {
     /// - appends newly discovered profiles at the end with `enabled = true`,
     /// - drops stale profiles missing from a non-empty scan,
     /// - normalizes priorities to `1..=n`.
-    pub fn merge_scan(&mut self, scanned: Vec<GeminiWebAccount>) {
+    #[cfg(test)]
+    pub(crate) fn merge_scan(&mut self, scanned: Vec<GeminiWebAccount>) {
         let with_meta = scanned
             .into_iter()
             .map(|account| {
@@ -611,9 +612,9 @@ impl AccountsRegistry {
         self.merge_scan_with_meta(with_meta);
     }
 
-    /// Like [`Self::merge_scan`], but preserves per-profile scan start timestamps and
-    /// `UsagePageQuery`/`VxUbXb` success flags so fresher concurrent turn updates and cleared
-    /// mode locks are never overwritten.
+    /// Merge a fresh EGO profile scan into the registry while preserving per-profile scan start
+    /// timestamps and `UsagePageQuery`/`VxUbXb` success flags so fresher concurrent turn updates
+    /// and cleared mode locks are never overwritten.
     pub fn merge_scan_with_meta(&mut self, scanned: Vec<ScannedAccount>) {
         if scanned.is_empty() {
             self.normalize_priorities();
@@ -729,7 +730,8 @@ impl AccountsRegistry {
 
     /// Lock, re-read the latest registry at `path`, merge `scanned`, and atomically write it back.
     /// Ensures concurrent edits made while a multi-profile scan was in flight are never lost.
-    pub fn merge_scan_at(
+    #[cfg(test)]
+    pub(crate) fn merge_scan_at(
         path: &Path,
         scanned: Vec<GeminiWebAccount>,
     ) -> Result<AccountsRegistry, GeminiError> {
@@ -743,8 +745,8 @@ impl AccountsRegistry {
         Ok(reg)
     }
 
-    /// Like [`Self::merge_scan_at`], preserving per-profile scan start times and usage source
-    /// flags under the config lock.
+    /// Lock, re-read the latest registry at `path`, merge `scanned` (preserving per-profile scan
+    /// start times and usage source flags), and atomically write it back.
     pub fn merge_scan_at_with_meta(
         path: &Path,
         scanned: Vec<ScannedAccount>,
@@ -845,7 +847,8 @@ impl AccountsRegistry {
 
     /// Update the usage snapshot (and optional health status) of one profile in memory,
     /// preserving previous measurements if the incoming update is error-only.
-    pub fn update_usage(
+    #[cfg(test)]
+    pub(crate) fn update_usage(
         &mut self,
         profile_id: &str,
         usage: AccountUsage,
@@ -966,7 +969,8 @@ impl AccountsRegistry {
 
     /// Best-effort usage (and optional health) update for `profile_id` when the registry file at
     /// `path` already exists. Never creates the file (or its parent/lock) when absent.
-    pub fn record_usage_at(
+    #[cfg(test)]
+    pub(crate) fn record_usage_at(
         path: &Path,
         profile_id: &str,
         usage: AccountUsage,
@@ -2045,5 +2049,108 @@ mod tests {
         let after_long = reg.resolve("Profile A").unwrap().usage.as_ref().unwrap();
         assert_eq!(after_long.fetched_at_ms, t3);
         assert_eq!(after_long.five_hour.as_ref().unwrap().percent_used.bps(), 250);
+    }
+
+    #[test]
+    fn guessing_helpers_are_test_only_and_explicit_meta_clears_mode_locks_on_query_error() {
+        use super::super::usage::{
+            BudgetWarningLevel, DisabledModeInfo, ParsedModeQuota, ParsedUsagePage, UsagePct,
+            UsageWindow,
+        };
+
+        // Production code must use the explicit-meta APIs (`merge_scan_with_meta`,
+        // `merge_scan_at_with_meta`, `apply_usage_update`, `record_usage_update_at`) so
+        // `mode_quota_ok` is never mis-guessed from `last_error.is_none()`.
+        let src = include_str!("accounts.rs");
+        let prod_src = src.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(src);
+        for forbidden in [
+            "pub fn merge_scan(",
+            "pub fn merge_scan_at(",
+            "pub fn update_usage(",
+            "pub fn record_usage_at(",
+        ] {
+            assert!(
+                !prod_src.contains(forbidden),
+                "guessing helper must not remain public production API: {forbidden}"
+            );
+        }
+
+        let t1 = 1_766_000_000_000i64;
+        let t2 = t1 + 60_000;
+        let mut locked = AccountUsage::default();
+        locked.apply_query_ok(
+            ParsedUsagePage {
+                five_hour: Some(UsageWindow {
+                    percent_used: UsagePct::from_bps(400),
+                    remaining_credits: Some(960),
+                    reset_at_ms: Some(t1 + 3_600_000),
+                }),
+                weekly: None,
+                daily_remaining: Some(10),
+                subscription_tier: Some("AI_PRO".into()),
+            },
+            t1,
+        );
+        locked.apply_mode_quota(ParsedModeQuota {
+            disabled_modes: vec![DisabledModeInfo {
+                mode_category: "AGENT".into(),
+                disabled_thinking_levels: vec![],
+                hosts: vec![],
+                refill_at_ms: Some(t1 + 1_800_000),
+            }],
+            refill_at_ms: Some(t1 + 1_800_000),
+            budget_warning: BudgetWarningLevel::Low,
+        });
+
+        let mut acc = account("Profile A", "알파", AccountMode::Agent, 1, true);
+        acc.usage = Some(locked.clone());
+        let mut reg = AccountsRegistry {
+            accounts: vec![acc.clone()],
+            ..AccountsRegistry::default()
+        };
+
+        // UsagePageQuery failed (`last_error = Some(...)`, `query_ok = false`),
+        // while VxUbXb succeeded with cleared locks (`mode_quota_ok = true`, `disabled_modes: []`).
+        let mut partial = AccountUsage::default();
+        partial.last_error = Some("UsagePageQuery 실패".into());
+        partial.apply_mode_quota(ParsedModeQuota::default());
+
+        // 1. Explicit `apply_usage_update` preserves old 5h measurements while clearing old locks.
+        reg.apply_usage_update(
+            AccountUsageUpdate {
+                profile_id: "Profile A".into(),
+                usage: partial.clone(),
+                health: None,
+                started_at_ms: t2,
+                query_ok: false,
+                mode_quota_ok: true,
+            },
+            t2,
+        );
+        let after_update = reg.resolve("Profile A").unwrap().usage.as_ref().unwrap();
+        assert_eq!(after_update.five_hour.as_ref().unwrap().percent_used.bps(), 400);
+        assert!(after_update.disabled_modes.is_empty(), "cleared mode locks must not be revived");
+        assert_eq!(after_update.refill_at_ms, None);
+        assert_eq!(after_update.budget_warning, BudgetWarningLevel::Unspecified);
+        assert_eq!(after_update.last_error.as_deref(), Some("UsagePageQuery 실패"));
+
+        // 2. Same guarantee via `merge_scan_with_meta`.
+        let mut reg_scan = AccountsRegistry {
+            accounts: vec![acc],
+            ..AccountsRegistry::default()
+        };
+        let mut scanned_acc = account("Profile A", "알파", AccountMode::Agent, 1, true);
+        scanned_acc.usage = Some(partial);
+        reg_scan.merge_scan_with_meta(vec![ScannedAccount {
+            account: scanned_acc,
+            started_at_ms: Some(t2),
+            query_ok: false,
+            mode_quota_ok: true,
+        }]);
+        let after_scan = reg_scan.resolve("Profile A").unwrap().usage.as_ref().unwrap();
+        assert_eq!(after_scan.five_hour.as_ref().unwrap().percent_used.bps(), 400);
+        assert!(after_scan.disabled_modes.is_empty(), "merge_scan_with_meta must not revive cleared locks");
+        assert_eq!(after_scan.refill_at_ms, None);
+        assert_eq!(after_scan.budget_warning, BudgetWarningLevel::Unspecified);
     }
 }
