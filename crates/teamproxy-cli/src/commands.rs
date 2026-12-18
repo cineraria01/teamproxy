@@ -5561,16 +5561,43 @@ fn print_install_event(event: &str, fields: Value) {
     println!("{out}");
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShutdownSignalAction {
+    Ignore,
+    Cancelled,
+    ForceExit,
+}
+
+fn next_shutdown_signal_action(
+    sig: teamproxy_platform::ProcessSignal,
+    cancel: &AtomicBool,
+) -> ShutdownSignalAction {
+    match sig {
+        teamproxy_platform::ProcessSignal::Reload => ShutdownSignalAction::Ignore,
+        teamproxy_platform::ProcessSignal::Shutdown => {
+            if !cancel.swap(true, Ordering::SeqCst) {
+                ShutdownSignalAction::Cancelled
+            } else {
+                ShutdownSignalAction::ForceExit
+            }
+        }
+    }
+}
+
 /// Set `cancel` on Ctrl-C (SIGINT/SIGTERM) while a long job runs (`notice` is printed once);
-/// e.g. the platform installer runner then terminates the installer's whole process tree.
+/// SIGHUP (`Reload`) is ignored, and a second Ctrl-C/SIGTERM exits immediately so a stuck child
+/// cannot trap the user.
 fn cancel_on_shutdown_signal(cancel: Arc<AtomicBool>, notice: &'static str) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut watcher = teamproxy_platform::SignalWatcher::new();
         loop {
-            if watcher.next().await == teamproxy_platform::ProcessSignal::Shutdown
-                && !cancel.swap(true, Ordering::SeqCst)
-            {
-                eprintln!("{notice}");
+            match next_shutdown_signal_action(watcher.next().await, &cancel) {
+                ShutdownSignalAction::Ignore => {}
+                ShutdownSignalAction::Cancelled => eprint_redacted(notice),
+                ShutdownSignalAction::ForceExit => {
+                    eprint_redacted("중단 신호를 다시 받아 즉시 종료합니다.");
+                    std::process::exit(130);
+                }
             }
         }
     })
@@ -7064,6 +7091,35 @@ mod tests {
         assert_eq!(failures.len(), 2, "must report both teambuild and teamcursor: {failures:?}");
         assert!(failures[0].contains("teambuild"));
         assert!(failures[1].contains("teamcursor"));
+    }
+
+    #[test]
+    fn shutdown_signal_ignores_reload_and_force_exits_on_second_shutdown() {
+        use teamproxy_platform::ProcessSignal;
+        let cancel = AtomicBool::new(false);
+        assert_eq!(
+            next_shutdown_signal_action(ProcessSignal::Reload, &cancel),
+            ShutdownSignalAction::Ignore
+        );
+        assert!(!cancel.load(Ordering::SeqCst));
+
+        assert_eq!(
+            next_shutdown_signal_action(ProcessSignal::Shutdown, &cancel),
+            ShutdownSignalAction::Cancelled
+        );
+        assert!(cancel.load(Ordering::SeqCst));
+
+        // Reload after first shutdown is still ignored, never treated as a second Ctrl-C.
+        assert_eq!(
+            next_shutdown_signal_action(ProcessSignal::Reload, &cancel),
+            ShutdownSignalAction::Ignore
+        );
+
+        // Second shutdown escalates to ForceExit instead of being swallowed forever.
+        assert_eq!(
+            next_shutdown_signal_action(ProcessSignal::Shutdown, &cancel),
+            ShutdownSignalAction::ForceExit
+        );
     }
 
     #[tokio::test]
