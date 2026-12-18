@@ -720,6 +720,42 @@ pub(crate) fn resolve_handover_log_path(rendered_cmd: &str, fallback_log_path: &
         .unwrap_or_else(|| fallback_log_path.to_path_buf())
 }
 
+/// `true` when `file_name` is a staged handover token (`.{label}-server.cmd.next-<pid>` or its
+/// transient `.swap` copy) written by [`hand_over_service_restart`]. Deleting matching files in
+/// `service_stop` cancels any in-flight detached handover helper so an explicit `stop` always wins.
+pub(crate) fn is_staged_handover_file_name(file_name: &str, label: &str) -> bool {
+    let prefix = format!(".{label}-server.cmd.next-");
+    if !file_name
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(&prefix))
+    {
+        return false;
+    }
+    let tail = &file_name[prefix.len()..];
+    let pid_part = if tail.len() > 5 && tail[tail.len() - 5..].eq_ignore_ascii_case(".swap") {
+        &tail[..tail.len() - 5]
+    } else {
+        tail
+    };
+    !pid_part.is_empty() && pid_part.chars().all(|c| c.is_ascii_digit())
+}
+
+/// Remove every staged handover token for `label` under `dir` so an in-flight detached handover
+/// helper sees the cancellation and does not revive a stopped task.
+pub(crate) fn remove_staged_handover_files_in_dir(dir: &Path, label: &str) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if let Some(name_str) = name.to_str() {
+            if is_staged_handover_file_name(name_str, label) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
 /// PowerShell script run by the detached helper process during `HandOver::RestartService`
 /// (legacy one-shot `.cmd` → supervised-loop `.cmd` transition without re-running `install`):
 /// 1. Waits briefly for the drained server `old_server_pid` to exit.
@@ -729,11 +765,13 @@ pub(crate) fn resolve_handover_log_path(rendered_cmd: &str, fallback_log_path: &
 ///    `taskkill /T`, because this helper's own `ParentProcessId` chain descends from the old
 ///    `wscript`/`cmd` wrapper and `/T` on an ancestor would kill the helper itself before the swap!).
 /// 5. Waits for Task Scheduler to leave `Running` (avoiding `<MultipleInstancesPolicy>IgnoreNew`).
-/// 6. Atomically moves `staged_cmd` over `dest_cmd` (with antivirus retry) now that no `cmd.exe`
-///    reads the old batch file.
+/// 6. Keeps `staged_cmd` on disk as an active cancellation token across both the atomic `.cmd`
+///    swap (`Copy-Item` to `$staged.swap` -> `Move-Item` to `dest_cmd`) and `schtasks.exe /Run`
+///    retries: if `service_stop` removes `staged_cmd` (or the task is disabled/removed), the
+///    helper aborts immediately (ending a racing `/Run` if needed) so `stop` strictly wins.
 /// 7. Starts the task again (`schtasks.exe /Run`) under the new supervised-loop `.cmd`, and if
-///    swapping or starting fails all retries, appends a diagnostic line to `log_path` so the pool
-///    never remains down silently.
+///    swapping or starting fails all retries without cancellation, appends a diagnostic line to
+///    `log_path` so the pool never remains down silently.
 pub(crate) fn render_detached_service_handover_ps(
     old_server_pid: u32,
     dir: &Path,
@@ -752,6 +790,7 @@ pub(crate) fn render_detached_service_handover_ps(
          $vbs = {vbs_lit}; \
          $cmdMatch = {cmd_match_lit}; \
          $staged = {staged_lit}; \
+         $swapTmp = \"$staged.swap\"; \
          $dest = {dest_lit}; \
          $logPath = {log_lit}; \
          for ($i = 0; $i -lt 100; $i++) {{ \
@@ -794,29 +833,55 @@ pub(crate) fn render_detached_service_handover_ps(
            if (-not $t -or ([string]$t.State -ne 'Running')) {{ break }}; \
            Start-Sleep -Milliseconds 100 \
          }}; \
+         if (-not (Test-Path -LiteralPath $staged)) {{ \
+           Remove-Item -LiteralPath $swapTmp -Force -ErrorAction SilentlyContinue; \
+           exit 0 \
+         }}; \
+         $tPre = Get-ScheduledTask -TaskPath '\\' -TaskName $label -ErrorAction SilentlyContinue | Select-Object -First 1; \
+         if (-not $tPre -or (-not $tPre.Settings.Enabled)) {{ \
+           Remove-Item -LiteralPath $staged, $swapTmp -Force -ErrorAction SilentlyContinue; \
+           exit 0 \
+         }}; \
          $swapped = $false; \
-         if (Test-Path -LiteralPath $staged) {{ \
-           for ($attempt = 1; $attempt -le 8; $attempt++) {{ \
-             Move-Item -LiteralPath $staged -Destination $dest -Force -ErrorAction SilentlyContinue; \
-             if (-not (Test-Path -LiteralPath $staged)) {{ $swapped = $true; break }}; \
-             Start-Sleep -Milliseconds (50 * $attempt) \
+         for ($attempt = 1; $attempt -le 8; $attempt++) {{ \
+           if (-not (Test-Path -LiteralPath $staged)) {{ \
+             Remove-Item -LiteralPath $swapTmp -Force -ErrorAction SilentlyContinue; \
+             exit 0 \
            }}; \
-           if (Test-Path -LiteralPath $staged) {{ \
-             Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue \
-           }} \
+           Copy-Item -LiteralPath $staged -Destination $swapTmp -Force -ErrorAction SilentlyContinue; \
+           if (Test-Path -LiteralPath $swapTmp) {{ \
+             Move-Item -LiteralPath $swapTmp -Destination $dest -Force -ErrorAction SilentlyContinue; \
+             if (-not (Test-Path -LiteralPath $swapTmp)) {{ $swapped = $true; break }} \
+           }}; \
+           Start-Sleep -Milliseconds (50 * $attempt) \
          }}; \
          $started = $false; \
          $finalState = 'Missing'; \
          if ($swapped) {{ \
            for ($attempt = 1; $attempt -le 5; $attempt++) {{ \
+             if (-not (Test-Path -LiteralPath $staged)) {{ \
+               Remove-Item -LiteralPath $swapTmp -Force -ErrorAction SilentlyContinue; \
+               exit 0 \
+             }}; \
+             $tCur = Get-ScheduledTask -TaskPath '\\' -TaskName $label -ErrorAction SilentlyContinue | Select-Object -First 1; \
+             if (-not $tCur -or (-not $tCur.Settings.Enabled) -or (-not (Test-Path -LiteralPath $dest))) {{ \
+               Remove-Item -LiteralPath $staged, $swapTmp -Force -ErrorAction SilentlyContinue; \
+               exit 0 \
+             }}; \
              & schtasks.exe /Run /TN $label >$null 2>$null; \
              Start-Sleep -Milliseconds 300; \
+             if (-not (Test-Path -LiteralPath $staged)) {{ \
+               & schtasks.exe /End /TN $label >$null 2>$null; \
+               Remove-Item -LiteralPath $swapTmp -Force -ErrorAction SilentlyContinue; \
+               exit 0 \
+             }}; \
              $tAfter = Get-ScheduledTask -TaskPath '\\' -TaskName $label -ErrorAction SilentlyContinue | Select-Object -First 1; \
              if ($tAfter) {{ $finalState = [string]$tAfter.State }}; \
              if ($tAfter -and ([string]$tAfter.State -eq 'Running')) {{ $started = $true; break }}; \
              Start-Sleep -Milliseconds 300 \
            }} \
          }}; \
+         Remove-Item -LiteralPath $staged, $swapTmp -Force -ErrorAction SilentlyContinue; \
          if (-not $started) {{ \
            try {{ \
              $logDir = Split-Path -Parent $logPath; \
@@ -1604,20 +1669,28 @@ TASK|1\r\n\
         let wait_not_running_pos = ps
             .find("[string]$t.State -ne 'Running'")
             .expect("wait out of Running before Move-Item / Run");
+        let cancel_check_pos = ps
+            .find("if (-not (Test-Path -LiteralPath $staged))")
+            .expect("abort handover when service_stop deleted staged token");
         let swap_pos = ps
-            .find("Move-Item -LiteralPath $staged -Destination $dest -Force")
-            .expect("atomic staged .cmd move");
+            .find("Move-Item -LiteralPath $swapTmp -Destination $dest -Force")
+            .expect("atomic staged .cmd move via transient .swap copy");
         let run_pos = ps.find("schtasks.exe /Run /TN $label").expect("schtasks /Run");
+        let cleanup_staged_pos = ps
+            .find("Remove-Item -LiteralPath $staged, $swapTmp -Force -ErrorAction SilentlyContinue; if (-not $started)")
+            .expect("staged token kept alive until /Run loop completes");
         let err_log_pos = ps
             .find("[upgrade-handover] ERROR:")
             .expect("append diagnostic error to pool log on failure");
         assert!(
             end_pos < kill_pos
                 && kill_pos < wait_not_running_pos
-                && wait_not_running_pos < swap_pos
+                && wait_not_running_pos < cancel_check_pos
+                && cancel_check_pos < swap_pos
                 && swap_pos < run_pos
-                && run_pos < err_log_pos,
-            "order must be /End -> Stop-Process -> wait !Running -> swap .cmd -> /Run -> log failure: {ps}"
+                && run_pos < cleanup_staged_pos
+                && cleanup_staged_pos < err_log_pos,
+            "order must be /End -> Stop-Process -> wait !Running -> cancel check -> swap .cmd -> /Run -> cleanup token -> log failure: {ps}"
         );
 
         let encoded = encode_powershell_encoded_command("Write-Output '홍길동'");
@@ -1662,6 +1735,71 @@ TASK|1\r\n\
                 && ps.contains("AppendAllText($logPath, $line, [System.Text.UTF8Encoding]::new($false))")
                 && ps.contains("(cmd_swapped=$swapped, state=$finalState)"),
             "helper must record diagnostic state to logPath when swap or /Run fails: {ps}"
+        );
+    }
+
+    #[test]
+    fn service_stop_removes_staged_handover_tokens_and_cancels_helper_run() {
+        assert!(is_staged_handover_file_name(
+            ".teamgateway-server.cmd.next-4242",
+            "teamgateway"
+        ));
+        assert!(is_staged_handover_file_name(
+            ".TEAMGATEWAY-server.cmd.next-99.SWAP",
+            "teamgateway"
+        ));
+        assert!(!is_staged_handover_file_name(
+            "teamgateway-server.cmd",
+            "teamgateway"
+        ));
+        assert!(!is_staged_handover_file_name(
+            ".teamclaude-server.cmd.next-4242",
+            "teamgateway"
+        ));
+        assert!(!is_staged_handover_file_name(
+            ".teamgateway-server.cmd.next-",
+            "teamgateway"
+        ));
+        assert!(!is_staged_handover_file_name(
+            ".teamgateway-server.cmd.next-.swap",
+            "teamgateway"
+        ));
+
+        let dir = std::env::temp_dir().join(format!(
+            "tp-staged-cancel-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let gw_token = dir.join(".teamgateway-server.cmd.next-4242");
+        let gw_swap = dir.join(".teamgateway-server.cmd.next-4242.swap");
+        let gw_live = dir.join("teamgateway-server.cmd");
+        let cl_token = dir.join(".teamclaude-server.cmd.next-4242");
+        for p in [&gw_token, &gw_swap, &gw_live, &cl_token] {
+            std::fs::write(p, b"@echo off\r\n").unwrap();
+        }
+        remove_staged_handover_files_in_dir(&dir, "teamgateway");
+        assert!(!gw_token.exists(), "target pool staged token must be removed");
+        assert!(!gw_swap.exists(), "target pool swap copy must be removed");
+        assert!(gw_live.exists(), "live server .cmd must never be removed by stop");
+        assert!(cl_token.exists(), "other pool's staged token must remain untouched");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let ps = render_detached_service_handover_ps(
+            4242,
+            Path::new(r"C:\Users\u\AppData\Local\teamproxy"),
+            "teamgateway",
+            Path::new(r"C:\Users\u\AppData\Local\teamproxy\.teamgateway-server.cmd.next-4242"),
+            Path::new(r"C:\Users\u\AppData\Local\teamproxy\teamgateway-server.cmd"),
+            Path::new(r"C:\Users\u\AppData\Local\teamproxy\logs\gateway.log"),
+        );
+        assert!(
+            !ps.contains("Move-Item -LiteralPath $staged "),
+            "helper must keep $staged on disk as cancellation token until /Run finishes: {ps}"
+        );
+        assert!(
+            ps.contains("& schtasks.exe /Run /TN $label >$null 2>$null; Start-Sleep -Milliseconds 300; if (-not (Test-Path -LiteralPath $staged)) { & schtasks.exe /End /TN $label >$null 2>$null;"),
+            "if service_stop races with /Run, helper must immediately /End the task and exit: {ps}"
         );
     }
 }
