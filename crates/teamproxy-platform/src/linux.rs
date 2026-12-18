@@ -568,24 +568,61 @@ fn kill_bin() -> &'static str {
     ["/usr/bin/kill", "/bin/kill"].into_iter().find(|p| Path::new(p).exists()).unwrap_or("kill")
 }
 
-pub fn terminate_verified_process(expected: &ProcessIdentity) -> Result<bool> {
-    if !is_process_alive(expected.pid) {
+fn terminate_verified_process_with(
+    expected: &ProcessIdentity,
+    poll_interval: Duration,
+    mut is_alive: impl FnMut(u32) -> bool,
+    verify: impl FnOnce(&ProcessIdentity) -> Result<()>,
+    mut send_signal: impl FnMut(u32, &str) -> Option<i32>,
+) -> Result<bool> {
+    if !is_alive(expected.pid) {
         return Ok(false);
     }
-    verify_process_identity(expected)?;
-    let _ = Command::new(kill_bin())
-        .args(["-TERM", &expected.pid.to_string()])
-        .status();
+    verify(expected)?;
+    let _ = send_signal(expected.pid, "-TERM");
     for _ in 0..40 {
-        if !is_process_alive(expected.pid) {
+        if !is_alive(expected.pid) {
             return Ok(true);
         }
-        thread::sleep(Duration::from_millis(50));
+        if !poll_interval.is_zero() {
+            thread::sleep(poll_interval);
+        }
     }
-    let _ = Command::new(kill_bin())
-        .args(["-KILL", &expected.pid.to_string()])
-        .status();
-    Ok(true)
+    let kill_code = send_signal(expected.pid, "-KILL");
+    // `kill -KILL` returns asynchronously before the process exits; callers rebind the port right
+    // after, so confirm the process is gone (matching Windows `terminate_verified_process`).
+    for _ in 0..40 {
+        if !is_alive(expected.pid) {
+            return Ok(true);
+        }
+        if !poll_interval.is_zero() {
+            thread::sleep(poll_interval);
+        }
+    }
+    if !is_alive(expected.pid) {
+        return Ok(true);
+    }
+    Err(anyhow!(
+        "pid {} is still running 2s after SIGKILL (exit {:?})",
+        expected.pid,
+        kill_code
+    ))
+}
+
+pub fn terminate_verified_process(expected: &ProcessIdentity) -> Result<bool> {
+    terminate_verified_process_with(
+        expected,
+        Duration::from_millis(50),
+        is_process_alive,
+        verify_process_identity,
+        |pid, sig| {
+            Command::new(kill_bin())
+                .args([sig, &pid.to_string()])
+                .status()
+                .ok()
+                .and_then(|s| s.code())
+        },
+    )
 }
 
 pub fn send_sighup(pid: u32) -> Result<bool> {
@@ -1765,6 +1802,54 @@ mod tests {
         assert!(!remove_multicall_link(&dir, "teamclaude").unwrap());
         assert!(dir.join("teamclaude").symlink_metadata().is_ok());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn terminate_verified_process_polls_after_sigkill_and_errors_if_still_alive() {
+        let id = ProcessIdentity {
+            pid: 99999,
+            start_token: None,
+            command_contains: None,
+        };
+        let mut signals = Vec::new();
+        let mut kill_polls_left = 3usize;
+        let killed = std::cell::Cell::new(false);
+        let ok = terminate_verified_process_with(
+            &id,
+            Duration::ZERO,
+            |_| {
+                if !killed.get() {
+                    true
+                } else if kill_polls_left > 0 {
+                    kill_polls_left -= 1;
+                    true
+                } else {
+                    false
+                }
+            },
+            |_| Ok(()),
+            |_, sig| {
+                signals.push(sig.to_string());
+                if sig == "-KILL" {
+                    killed.set(true);
+                }
+                Some(0)
+            },
+        )
+        .unwrap();
+        assert!(ok);
+        assert_eq!(signals, vec!["-TERM", "-KILL"]);
+        assert_eq!(kill_polls_left, 0);
+
+        let err = terminate_verified_process_with(
+            &id,
+            Duration::ZERO,
+            |_| true,
+            |_| Ok(()),
+            |_, _| Some(0),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("SIGKILL"), "{err}");
     }
 
     #[test]
