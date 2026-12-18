@@ -1194,12 +1194,12 @@ mod tests {
             needs_login: 0,
             failed: 0,
             registration: Some(active_reg.clone()),
-            relay: Some(sample_relay_with_models(
+            relay: Some(Box::new(sample_relay_with_models(
                 true,
                 true,
                 true,
                 &["/gemini-web-auto", "/gemini-web-carbon"],
-            )),
+            ))),
             setup: Some(GeminiScanSetupOutcome {
                 mcp: ScanMcpSetup::Registered,
                 relay: Some(ScanRelaySetup::Installed { model_commands: 2 }),
@@ -1222,7 +1222,7 @@ mod tests {
             needs_login: 0,
             failed: 0,
             registration: Some(active_reg.clone()),
-            relay: Some(sample_relay(true, true, true)),
+            relay: Some(Box::new(sample_relay(true, true, true))),
             setup: Some(GeminiScanSetupOutcome {
                 mcp: ScanMcpSetup::AlreadyConfigured,
                 relay: Some(ScanRelaySetup::Refreshed { model_commands: 0 }),
@@ -1240,7 +1240,7 @@ mod tests {
             needs_login: 0,
             failed: 0,
             registration: Some(active_reg),
-            relay: Some(sample_relay(false, false, false)),
+            relay: Some(Box::new(sample_relay(false, false, false))),
             setup: Some(GeminiScanSetupOutcome {
                 mcp: ScanMcpSetup::Registered,
                 relay: Some(ScanRelaySetup::SkippedNoAgy),
@@ -1496,14 +1496,16 @@ mod tests {
 
     #[test]
     fn relay_default_inactive_hint_distinguishes_no_agy_status_error_disabled_and_uninstalled() {
-        let mut ui = GeminiMcpUi::default();
-        ui.relay_default = Some(RelaySessionState {
-            enabled: true,
+        let mut ui = GeminiMcpUi {
+            relay_default: Some(RelaySessionState {
+                enabled: true,
+                ..Default::default()
+            }),
+            relay: Some(sample_relay(false, false, false)),
             ..Default::default()
-        });
+        };
 
         // 1) agy unavailable
-        ui.relay = Some(sample_relay(false, false, false));
         let no_agy = card_model(&ui).relay_hint.expect("no-agy hint");
         assert!(
             no_agy.contains("Antigravity CLI(agy)가 설치되지 않아 중계를 사용할 수 없습니다"),
@@ -1609,7 +1611,12 @@ mod tests {
                 needs_login: 0,
                 failed: 0,
                 registration: Some(registered(true, false)),
-                relay: Some(sample_relay_with_models(true, true, true, &["/gemini-web-auto"])),
+                relay: Some(Box::new(sample_relay_with_models(
+                    true,
+                    true,
+                    true,
+                    &["/gemini-web-auto"],
+                ))),
                 setup: Some(crate::backend::GeminiScanSetupOutcome {
                     mcp: crate::backend::ScanMcpSetup::Registered,
                     relay: Some(ScanRelaySetup::Installed { model_commands: 1 }),
@@ -1621,7 +1628,7 @@ mod tests {
                 needs_login: 0,
                 failed: 0,
                 registration: Some(registered(true, false)),
-                relay: Some(sample_relay(false, false, false)),
+                relay: Some(Box::new(sample_relay(false, false, false))),
                 setup: Some(crate::backend::GeminiScanSetupOutcome {
                     mcp: crate::backend::ScanMcpSetup::AlreadyConfigured,
                     relay: Some(ScanRelaySetup::SkippedNoAgy),

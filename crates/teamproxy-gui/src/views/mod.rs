@@ -587,7 +587,7 @@ mod tests {
                 needs_login: 0,
                 failed: 0,
                 registration: Some(registered.clone()),
-                relay: Some(installed_relay.clone()),
+                relay: Some(Box::new(installed_relay.clone())),
                 setup: Some(GeminiScanSetupOutcome {
                     mcp: ScanMcpSetup::Registered,
                     relay: Some(ScanRelaySetup::Installed { model_commands: 2 }),

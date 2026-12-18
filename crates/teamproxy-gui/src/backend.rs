@@ -5214,7 +5214,7 @@ pub enum GeminiAccountsScanOutcome {
         needs_login: usize,
         failed: usize,
         registration: Option<GeminiMcpRegistration>,
-        relay: Option<RelayStatus>,
+        relay: Option<Box<RelayStatus>>,
         setup: Option<GeminiScanSetupOutcome>,
     },
     Unavailable(String),
@@ -5700,7 +5700,7 @@ pub(crate) fn scan_outcome_from_result_with_setup(
             needs_login: res.needs_login,
             failed: res.failed,
             registration: setup_run.registration,
-            relay: setup_run.relay,
+            relay: setup_run.relay.map(Box::new),
             setup: setup_run.setup,
         },
         Err(e @ GeminiError::EgoUnavailable) => {
@@ -8881,7 +8881,7 @@ mod tests {
                     current: true,
                     disabled: false,
                 }))),
-                relay: Some(refreshed_relay),
+                relay: Some(Box::new(refreshed_relay)),
                 setup: Some(setup_refreshed),
             }
         );

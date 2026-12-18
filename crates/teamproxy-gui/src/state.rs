@@ -861,7 +861,7 @@ impl GeminiMcpUi {
                 }
                 if let Some(st) = relay {
                     if self.relay_action.is_none() {
-                        self.relay = Some(st);
+                        self.relay = Some(*st);
                     }
                 }
             }
@@ -7065,7 +7065,7 @@ mod tests {
                 needs_login: 0,
                 failed: 0,
                 registration: Some(Ok(Some(active_reg.clone()))),
-                relay: Some(installed_relay.clone()),
+                relay: Some(Box::new(installed_relay.clone())),
                 setup: Some(setup_fresh),
             },
         ));
@@ -7090,7 +7090,7 @@ mod tests {
                 needs_login: 0,
                 failed: 0,
                 registration: Some(Ok(Some(active_reg.clone()))),
-                relay: Some(installed_relay.clone()),
+                relay: Some(Box::new(installed_relay.clone())),
                 setup: Some(GeminiScanSetupOutcome {
                     mcp: ScanMcpSetup::AlreadyConfigured,
                     relay: Some(ScanRelaySetup::Refreshed { model_commands: 3 }),
@@ -7158,7 +7158,7 @@ mod tests {
                 needs_login: 0,
                 failed: 0,
                 registration: Some(Ok(Some(active_reg))),
-                relay: Some(sample_relay(false, false, false)),
+                relay: Some(Box::new(sample_relay(false, false, false))),
                 setup: Some(GeminiScanSetupOutcome {
                     mcp: ScanMcpSetup::Registered,
                     relay: Some(ScanRelaySetup::SkippedNoAgy),
@@ -7183,7 +7183,7 @@ mod tests {
             needs_login: 0,
             failed: 0,
             registration: None,
-            relay: Some(stale_relay),
+            relay: Some(Box::new(stale_relay)),
             setup: None,
         });
         assert_eq!(
@@ -7435,7 +7435,10 @@ mod tests {
                 setup: None,
             },
         ));
-        assert!(!st.gemini_mcp.reading);
+        // `registration`/`relay` are still unloaded, so completion starts a fresh read
+        // (`seq > mid_scan_seq`) while older pre/mid-scan reads stay ignored.
+        assert!(st.gemini_mcp.reading);
+        assert!(st.gemini_mcp.seq > mid_scan_seq);
         let _ = st.update(Message::GeminiMcpStatusLoaded(
             pre_scan_seq,
             status_with(Vec::new(), relay_off.clone(), default_off.clone()),
@@ -7459,7 +7462,8 @@ mod tests {
             a_off.clone(),
             b.clone(),
         ])));
-        assert!(!st.gemini_mcp.reading);
+        assert!(st.gemini_mcp.reading);
+        assert!(st.gemini_mcp.seq > mid_edit_seq);
         let _ = st.update(Message::GeminiMcpStatusLoaded(
             pre_edit_seq,
             status_with(vec![a_on.clone(), b.clone()], relay_off.clone(), default_off.clone()),
@@ -7480,7 +7484,8 @@ mod tests {
         assert!(st.gemini_mcp.reading);
 
         let _ = st.update(Message::GeminiRelayActionFinished(Ok(relay_on.clone())));
-        assert!(!st.gemini_mcp.reading);
+        assert!(st.gemini_mcp.reading);
+        assert!(st.gemini_mcp.seq > mid_relay_seq);
         let _ = st.update(Message::GeminiMcpStatusLoaded(
             pre_relay_seq,
             status_with(vec![a_on.clone(), b.clone()], relay_off.clone(), default_off.clone()),
