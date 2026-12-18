@@ -2846,6 +2846,7 @@ fn acquire_self_update_locks(
 /// first; if another process holds the lock, returns quietly without touching anything.
 /// Creation timestamp embedded in the leftover filename takes precedence over `mtime` so
 /// hard-linked/copied backups of old binaries stay protected for the full `min_age`.
+#[cfg(test)]
 fn cleanup_self_update_leftovers_in(dir: &Path, min_age: std::time::Duration) {
     cleanup_self_update_leftovers_in_with_extra(dir, min_age, &[]);
 }
