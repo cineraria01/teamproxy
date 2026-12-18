@@ -460,6 +460,29 @@ impl Drop for LocalAppBundleGuard {
     }
 }
 
+/// Dot-prefixed temporary DMG path (`.TeamProxy-<ver>-macos-<arch>.tmp.dmg`): keeps the `.dmg`
+/// suffix required by `hdiutil`/`codesign`/`notarytool`/`stapler`/`spctl`, while the leading dot
+/// prevents [`is_current_release_archive`] and `SHA256SUMS.txt` from ever picking it up.
+fn dmg_temp_path(dmg_dest: &Path) -> PathBuf {
+    let stem = dmg_dest.file_stem().and_then(|s| s.to_str()).unwrap_or("archive");
+    dmg_dest.with_file_name(format!(".{stem}.tmp.dmg"))
+}
+
+/// Build, sign, notarize, staple, and Gatekeeper-verify the macOS DMG inside its hidden
+/// `.TeamProxy-...tmp.dmg` path, and atomically move it into `dmg_dest` only after every step
+/// succeeds. On any failure `PendingArchive::drop` deletes the temp file and any pre-existing
+/// good DMG at `dmg_dest` remains untouched (never polluting `SHA256SUMS.txt`).
+fn build_and_commit_macos_dmg(
+    dmg_dest: &Path,
+    build_and_verify: impl FnOnce(&Path) -> Result<()>,
+) -> Result<PathBuf> {
+    let pending = PendingArchive::new_dmg(dmg_dest)?;
+    build_and_verify(pending.tmp())?;
+    let final_path = pending.dest.clone();
+    pending.commit()?;
+    Ok(final_path)
+}
+
 /// Finalize `dist/TeamProxy.app` into the self-update `.app.zip` and then discard the local bundle:
 /// when notarization succeeded, `staple_app` staples the ticket onto `TeamProxy.app` first so the
 /// zipped bundle passes offline Gatekeeper verification; `zip_app` packs the bundle into the `.tmp`
@@ -608,104 +631,107 @@ pub fn package_macos(sign: bool, notarize: bool, target: Option<&str>, sign_key:
 
     let arch = arch_label(target);
 
-    // Build DMG staging folder with TeamProxy.app + /Applications symlink
-    let dmg_path = dist.join(format!("TeamProxy-{VERSION}-macos-{arch}.dmg"));
-    if dmg_path.exists() {
-        fs::remove_file(&dmg_path)?;
-    }
+    // Build, sign, notarize, staple, and Gatekeeper-verify the DMG in a hidden `.tmp.dmg` first,
+    // promoting it to `dmg_path` only after every gate passes so a failure preserves any existing
+    // good DMG and never leaves an unverified archive for `SHA256SUMS.txt`.
+    let dmg_dest = dist.join(format!("TeamProxy-{VERSION}-macos-{arch}.dmg"));
 
     // Older builds staged into an indexable `dist/.dmg-stage`; drop any leftover so Spotlight forgets it.
     let _ = fs::remove_dir_all(dist.join(LEGACY_DMG_STAGE_DIR_NAME));
-    {
-        // The guard removes `.dmg-stage.noindex` on every exit path, including `?` errors below.
-        let stage = StageDirGuard::create(dmg_stage_dir(&dist))?;
-        // Preserve code signature & permissions when copying .app bundle via `ditto`
-        run_checked(
-            Command::new("ditto").args([
-                app_dir.as_os_str(),
-                stage.path().join(APP_BUNDLE_NAME).as_os_str(),
-            ]),
-            "ditto TeamProxy.app",
-        )?;
-        teamproxy_platform::create_multicall_link(
-            Path::new("/Applications"),
-            stage.path(),
-            "Applications",
-        )?;
-
-        run_checked(
-            Command::new("hdiutil").args([
-                "create",
-                "-volname",
-                "TeamProxy",
-                "-srcfolder",
-                &stage.path().to_string_lossy(),
-                "-ov",
-                "-format",
-                "UDZO",
-                &dmg_path.to_string_lossy(),
-            ]),
-            "hdiutil create DMG",
-        )?;
-    }
-    println!("[xtask] DMG 생성 완료: {}", dmg_path.display());
-
-    if let Some(ref signing) = signing {
-        run_checked(
-            Command::new("codesign").args([
-                "--force",
-                "--timestamp",
-                "--sign",
-                &signing.identity,
-                &dmg_path.to_string_lossy(),
-            ]),
-            "codesign DMG",
-        )?;
-        verify_signed_team(&dmg_path)?;
-        println!("[xtask] DMG 서명 완료");
-        if let Some(ref auth) = signing.notary {
-            println!("[xtask] Apple notarytool 공증 제출 중 (완료까지 대기)...");
-            let notary_out = run_checked(
-                Command::new("xcrun")
-                    .args(["notarytool", "submit"])
-                    .arg(&dmg_path)
-                    .args(auth.args())
-                    .args(["--wait", "--output-format", "json"]),
-                "xcrun notarytool submit",
-            )?;
-            let notary = parse_notary_submit(&notary_out)?;
-            println!(
-                "[xtask] notarytool 공증 승인: id={} status={} ({})",
-                notary.id, notary.status, notary.message
-            );
-
-            let staple_out = run_checked(
-                Command::new("xcrun").args(["stapler", "staple", &dmg_path.to_string_lossy()]),
-                "xcrun stapler staple",
-            )?;
-            println!("[xtask] stapler staple 결과:\n{}", staple_out.trim());
-
-            let validate_out = run_checked(
-                Command::new("xcrun").args(["stapler", "validate", &dmg_path.to_string_lossy()]),
-                "xcrun stapler validate",
-            )?;
-            println!("[xtask] stapler validate 결과:\n{}", validate_out.trim());
-
-            let spctl_out = run_checked(
-                Command::new("spctl").args([
-                    "--assess",
-                    "--type",
-                    "open",
-                    "--context",
-                    "context:primary-signature",
-                    "-v",
-                    &dmg_path.to_string_lossy(),
+    let dmg_path = build_and_commit_macos_dmg(&dmg_dest, |work_dmg| {
+        {
+            // The guard removes `.dmg-stage.noindex` on every exit path, including `?` errors below.
+            let stage = StageDirGuard::create(dmg_stage_dir(&dist))?;
+            // Preserve code signature & permissions when copying .app bundle via `ditto`
+            run_checked(
+                Command::new("ditto").args([
+                    app_dir.as_os_str(),
+                    stage.path().join(APP_BUNDLE_NAME).as_os_str(),
                 ]),
-                "spctl --assess DMG",
+                "ditto TeamProxy.app",
             )?;
-            println!("[xtask] spctl Gatekeeper 검증 통과:\n{}", spctl_out.trim());
+            teamproxy_platform::create_multicall_link(
+                Path::new("/Applications"),
+                stage.path(),
+                "Applications",
+            )?;
+
+            run_checked(
+                Command::new("hdiutil").args([
+                    "create",
+                    "-volname",
+                    "TeamProxy",
+                    "-srcfolder",
+                    &stage.path().to_string_lossy(),
+                    "-ov",
+                    "-format",
+                    "UDZO",
+                    &work_dmg.to_string_lossy(),
+                ]),
+                "hdiutil create DMG",
+            )?;
         }
-    }
+        println!("[xtask] DMG 임시 생성 완료: {}", work_dmg.display());
+
+        if let Some(ref signing) = signing {
+            run_checked(
+                Command::new("codesign").args([
+                    "--force",
+                    "--timestamp",
+                    "--sign",
+                    &signing.identity,
+                    &work_dmg.to_string_lossy(),
+                ]),
+                "codesign DMG",
+            )?;
+            verify_signed_team(work_dmg)?;
+            println!("[xtask] DMG 서명 완료");
+            if let Some(ref auth) = signing.notary {
+                println!("[xtask] Apple notarytool 공증 제출 중 (완료까지 대기)...");
+                let notary_out = run_checked(
+                    Command::new("xcrun")
+                        .args(["notarytool", "submit"])
+                        .arg(work_dmg)
+                        .args(auth.args())
+                        .args(["--wait", "--output-format", "json"]),
+                    "xcrun notarytool submit",
+                )?;
+                let notary = parse_notary_submit(&notary_out)?;
+                println!(
+                    "[xtask] notarytool 공증 승인: id={} status={} ({})",
+                    notary.id, notary.status, notary.message
+                );
+
+                let staple_out = run_checked(
+                    Command::new("xcrun").args(["stapler", "staple", &work_dmg.to_string_lossy()]),
+                    "xcrun stapler staple",
+                )?;
+                println!("[xtask] stapler staple 결과:\n{}", staple_out.trim());
+
+                let validate_out = run_checked(
+                    Command::new("xcrun").args(["stapler", "validate", &work_dmg.to_string_lossy()]),
+                    "xcrun stapler validate",
+                )?;
+                println!("[xtask] stapler validate 결과:\n{}", validate_out.trim());
+
+                let spctl_out = run_checked(
+                    Command::new("spctl").args([
+                        "--assess",
+                        "--type",
+                        "open",
+                        "--context",
+                        "context:primary-signature",
+                        "-v",
+                        &work_dmg.to_string_lossy(),
+                    ]),
+                    "spctl --assess DMG",
+                )?;
+                println!("[xtask] spctl Gatekeeper 검증 통과:\n{}", spctl_out.trim());
+            }
+        }
+        Ok(())
+    })?;
+    println!("[xtask] DMG 생성 완료: {}", dmg_path.display());
 
     // Self-update archive: built after DMG notarization so `--notarize` staples `TeamProxy.app`
     // before zipping (offline Gatekeeper pass) and before `app_guard` removes `dist/TeamProxy.app`.
@@ -992,16 +1018,24 @@ struct PendingArchive {
 }
 
 impl PendingArchive {
-    fn new(dest: &Path) -> Result<Self> {
-        let tmp = archive_temp_path(dest);
+    fn with_temp(dest: &Path, tmp: PathBuf) -> Result<Self> {
         if tmp.exists() {
-            fs::remove_file(&tmp).with_context(|| format!("이전 임시 아카이브 삭제 실패: {}", tmp.display()))?;
+            fs::remove_file(&tmp)
+                .with_context(|| format!("이전 임시 아카이브 삭제 실패: {}", tmp.display()))?;
         }
         Ok(Self {
             tmp,
             dest: dest.to_path_buf(),
             committed: false,
         })
+    }
+
+    fn new(dest: &Path) -> Result<Self> {
+        Self::with_temp(dest, archive_temp_path(dest))
+    }
+
+    fn new_dmg(dest: &Path) -> Result<Self> {
+        Self::with_temp(dest, dmg_temp_path(dest))
     }
 
     fn tmp(&self) -> &Path {
@@ -2069,5 +2103,69 @@ mod tests {
         icons::generate_all_icons(&dir).unwrap();
         assert!(missing_icons(&dir).is_empty());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn macos_dmg_build_is_atomic_preserves_existing_and_excludes_tmp_from_checksums() {
+        let dist = fresh_tmp("macos-dmg-atomic");
+        let dmg_dest = dist.join(format!("TeamProxy-{VERSION}-macos-arm64.dmg"));
+        let tmp_dmg = dmg_temp_path(&dmg_dest);
+
+        // Temp DMG name must start with '.' (excluded from SHA256SUMS.txt) and keep '.dmg' extension
+        // (required by hdiutil/codesign/notarytool/stapler/spctl).
+        let tmp_name = tmp_dmg.file_name().unwrap().to_string_lossy();
+        assert!(tmp_name.starts_with('.'), "tmp DMG must be dot-prefixed: {tmp_name}");
+        assert!(tmp_name.ends_with(".dmg"), "tmp DMG must keep .dmg extension: {tmp_name}");
+        assert!(
+            !is_current_release_archive(&tmp_name),
+            "tmp DMG must never match release archive checksum glob: {tmp_name}"
+        );
+
+        // Seed an existing good DMG from an earlier release build.
+        fs::write(&dmg_dest, b"previous-good-dmg").unwrap();
+
+        // 1. Mid-pipeline failure (e.g. notarization/stapler/spctl failure) after DMG bytes are
+        //    written must preserve the previous good DMG and clean up the temporary file.
+        let err = build_and_commit_macos_dmg(&dmg_dest, |work_dmg| {
+            assert_eq!(work_dmg, tmp_dmg, "must build and verify in temp DMG path");
+            fs::write(work_dmg, b"unverified-broken-dmg")?;
+            bail!("notarytool 실패 (모의)")
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("notarytool 실패"));
+        assert_eq!(
+            fs::read(&dmg_dest).unwrap(),
+            b"previous-good-dmg",
+            "existing good DMG must remain untouched when a new build/notarization fails"
+        );
+        assert!(!tmp_dmg.exists(), "temp DMG must be removed on failure");
+
+        // 2. When no prior DMG exists and notarization fails, nothing enters SHA256SUMS.txt.
+        fs::remove_file(&dmg_dest).unwrap();
+        let _ = build_and_commit_macos_dmg(&dmg_dest, |work_dmg| {
+            fs::write(work_dmg, b"failed-dmg")?;
+            bail!("spctl 실패 (모의)")
+        });
+        assert!(!dmg_dest.exists());
+        assert!(!tmp_dmg.exists());
+        let sums = generate_checksums(&dist).unwrap();
+        assert_eq!(
+            fs::read_to_string(&sums).unwrap(),
+            "",
+            "failed DMG must never pollute SHA256SUMS.txt"
+        );
+
+        // 3. Full success atomically promotes the temp DMG into the final path.
+        let out = build_and_commit_macos_dmg(&dmg_dest, |work_dmg| {
+            assert_eq!(work_dmg, tmp_dmg);
+            fs::write(work_dmg, b"verified-notarized-dmg")?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(out, dmg_dest);
+        assert_eq!(fs::read(&dmg_dest).unwrap(), b"verified-notarized-dmg");
+        assert!(!tmp_dmg.exists());
+
+        let _ = fs::remove_dir_all(&dist);
     }
 }
