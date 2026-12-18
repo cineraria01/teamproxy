@@ -4785,12 +4785,60 @@ pub fn config_dir_arg(args: &[String]) -> PathBuf {
 fn install_self_link(exe: &Path, bin_dir: &Path) -> Result<Value> {
     let (status, path) = match plan_self_link(exe, bin_dir) {
         SelfLinkPlan::AlreadyTarget => ("already_target", self_link_path(bin_dir)),
-        SelfLinkPlan::KeepExistingBinary => ("kept_existing_binary", self_binary_path(bin_dir)),
+        SelfLinkPlan::KeepExistingBinary => {
+            let _ = teamproxy_platform::remove_stale_self_shim(bin_dir);
+            ("kept_existing_binary", self_binary_path(bin_dir))
+        }
         SelfLinkPlan::Create => {
             ("linked", create_multicall_link(exe, bin_dir, SELF_LINK_NAME)?)
         }
     };
     Ok(json!({ "name": SELF_LINK_NAME, "path": path.to_string_lossy(), "status": status }))
+}
+
+fn pool_link_path(bin_dir: &Path, alias: &str) -> PathBuf {
+    if teamproxy_platform::platform_name() == "windows" {
+        bin_dir.join(format!("{alias}.cmd"))
+    } else {
+        bin_dir.join(alias)
+    }
+}
+
+fn has_any_remaining_pool_link(bin_dir: &Path) -> bool {
+    PoolKind::ALL
+        .iter()
+        .map(|p| p.cli_name())
+        .chain(std::iter::once("teamcursor"))
+        .any(|alias| pool_link_path(bin_dir, alias).symlink_metadata().is_ok())
+}
+
+fn has_any_remaining_pool_config(cfg_dir: &Path) -> bool {
+    PoolKind::ALL
+        .iter()
+        .any(|p| pool_config_path(cfg_dir, *p).exists())
+}
+
+fn remove_pool_links_with<F>(pool: PoolKind, bin_dir: &Path, mut remove_fn: F) -> Vec<String>
+where
+    F: FnMut(&Path, &str) -> Result<bool>,
+{
+    let mut failures = Vec::new();
+    let alias = pool.cli_name();
+    if let Err(e) = remove_fn(bin_dir, alias) {
+        failures.push(format!("{alias}: {e}"));
+    }
+    if pool == PoolKind::Cursor {
+        if let Err(e) = remove_fn(bin_dir, "teamcursor") {
+            failures.push(format!("teamcursor: {e}"));
+        }
+    }
+    failures
+}
+
+fn shared_byok_is_complete(cfg: &teamproxy_core::byok::SharedByokConfig) -> bool {
+    cfg.has_valid_key()
+        && teamproxy_core::byok::normalize_prefix(Some(&cfg.prefix)).is_some()
+        && cfg.max_concurrent >= 1
 }
 
 /// The `install` text line for a `selfLink` JSON: a kept real binary is said out loud, so a
@@ -4941,6 +4989,14 @@ async fn cmd_install(args: &[String]) -> i32 {
 
     let shared_byok_path = shared_byok_path_in(&cfg_dir);
     let shared_byok_existed = shared_byok_path.exists();
+    let shared_byok_was_complete = if shared_byok_existed {
+        matches!(
+            teamproxy_core::byok::load_shared_byok_config(&shared_byok_path),
+            Ok(Some(ref existing)) if shared_byok_is_complete(existing)
+        )
+    } else {
+        false
+    };
     let shared_byok = match ensure_shared_byok_config(&shared_byok_path) {
         Ok(cfg) => cfg,
         Err(e) => {
@@ -4955,6 +5011,7 @@ async fn cmd_install(args: &[String]) -> i32 {
         }
     };
     let shared_byok_created = !shared_byok_existed;
+    let shared_byok_repaired = shared_byok_existed && !shared_byok_was_complete;
     let clis = if has_flag_before_double_dash(args, "--no-clis") {
         Vec::new()
     } else {
@@ -4978,6 +5035,7 @@ async fn cmd_install(args: &[String]) -> i32 {
                 "sharedByok": {
                     "path": shared_byok_path.to_string_lossy(),
                     "created": shared_byok_created,
+                    "repaired": shared_byok_repaired,
                     "enabled": shared_byok.enabled,
                     "hasKey": shared_byok.has_valid_key(),
                 },
@@ -4994,6 +5052,8 @@ async fn cmd_install(args: &[String]) -> i32 {
             shared_byok_path.display(),
             if shared_byok_created {
                 "신규 생성됨"
+            } else if shared_byok_repaired {
+                "기존 불완전 설정 수리됨"
             } else {
                 "기존 설정 유지"
             }
@@ -5101,6 +5161,7 @@ fn cmd_uninstall(args: &[String]) -> i32 {
 
     let mut removed = Vec::new();
     let mut services = serde_json::Map::new();
+    let mut link_failures: Vec<String> = Vec::new();
     for pool in &pools {
         let cfg_path = pool_config_path(&cfg_dir, *pool);
         // The OS service is installed for the default pool config; uninstalling some other
@@ -5116,10 +5177,7 @@ fn cmd_uninstall(args: &[String]) -> i32 {
             json!({ "action": "skipped_not_owned" })
         };
         services.insert(pool.pool_key().to_string(), service_result);
-        let _ = remove_multicall_link(&bin_dir, pool.cli_name());
-        if *pool == PoolKind::Cursor {
-            let _ = remove_multicall_link(&bin_dir, "teamcursor");
-        }
+        link_failures.extend(remove_pool_links_with(*pool, &bin_dir, remove_multicall_link));
         if purge {
             let _ = std::fs::remove_file(&cfg_path);
             let _ = std::fs::remove_file(get_server_state_path(&cfg_path));
@@ -5128,11 +5186,29 @@ fn cmd_uninstall(args: &[String]) -> i32 {
         removed.push(pool.pool_key());
     }
 
-    // The generic `teamproxy` link serves every pool.
-    let self_link = uninstall_self_link(&bin_dir, pools.len() >= PoolKind::ALL.len());
+    // Remove the generic `teamproxy` link when all pools were requested OR when cumulative
+    // partial uninstalls left zero pool links behind in `bin_dir`.
+    let should_remove_self =
+        pools.len() >= PoolKind::ALL.len() || !has_any_remaining_pool_link(&bin_dir);
+    let self_link = uninstall_self_link(&bin_dir, should_remove_self);
+    if self_link == "error" {
+        link_failures.push(format!("{SELF_LINK_NAME}: 링크 제거 실패"));
+    }
+
+    // When `--purge` leaves zero pool config files in `cfg_dir`, also clean up the shared BYOK file.
+    let mut shared_byok_removed = false;
+    if purge && !has_any_remaining_pool_config(&cfg_dir) {
+        let shared_byok_path = shared_byok_path_in(&cfg_dir);
+        if shared_byok_path.exists() {
+            match std::fs::remove_file(&shared_byok_path) {
+                Ok(()) => shared_byok_removed = true,
+                Err(e) => link_failures.push(format!("shared-byok: {e}")),
+            }
+        }
+    }
 
     let failures = uninstall_service_failures(&services);
-    let ok = failures.is_empty();
+    let ok = failures.is_empty() && link_failures.is_empty();
     if as_json {
         println!(
             "{}",
@@ -5142,8 +5218,10 @@ fn cmd_uninstall(args: &[String]) -> i32 {
                 "removed": removed,
                 "purged": purge,
                 "selfLink": self_link,
+                "sharedByokRemoved": shared_byok_removed,
                 "services": services,
                 "serviceFailures": failures,
+                "linkFailures": link_failures,
             })
         );
     } else {
@@ -5164,6 +5242,9 @@ fn cmd_uninstall(args: &[String]) -> i32 {
         }
         for f in &failures {
             eprintln!("  서비스 제거 실패: {f}");
+        }
+        for f in &link_failures {
+            eprint_redacted(&format!("  링크 제거 실패: {f}"));
         }
     }
     if ok {
@@ -6884,6 +6965,17 @@ mod tests {
         });
         assert!(panicked.is_err());
         assert!(!dir.exists(), "removed while unwinding");
+    }
+
+    #[test]
+    fn remove_pool_links_with_collects_errors_including_legacy_teamcursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let failures = remove_pool_links_with(PoolKind::Cursor, dir.path(), |_, alias| {
+            Err(anyhow!("permission denied removing {alias}"))
+        });
+        assert_eq!(failures.len(), 2, "must report both teambuild and teamcursor: {failures:?}");
+        assert!(failures[0].contains("teambuild"));
+        assert!(failures[1].contains("teamcursor"));
     }
 
     #[tokio::test]

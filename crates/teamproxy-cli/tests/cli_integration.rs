@@ -344,7 +344,7 @@ fn cli_binary_json_commands_byok_auto_key_and_mismatch_guard() {
         .args([
             "uninstall",
             "--pools",
-            "claude,codex,cursor",
+            "claude,codex",
             "--bin-dir",
             bin_dir.to_str().unwrap(),
             "--config-dir",
@@ -359,14 +359,35 @@ fn cli_binary_json_commands_byok_auto_key_and_mismatch_guard() {
     assert!(!cfg_dir.join("teamclaude.json").exists());
     // A non-default config dir does not own the machine's OS services: none were touched.
     let uninst_json: Value = serde_json::from_slice(&uninst.stdout).unwrap();
-    for pool in ["claude", "codex", "cursor"] {
+    for pool in ["claude", "codex"] {
         assert_eq!(
             uninst_json["services"][pool]["action"], "skipped_not_owned",
             "{pool}: {uninst_json}"
         );
     }
-    // Other pools may still use the generic link: a partial uninstall keeps it.
+    // `cursor` still remains in `bin_dir`: a partial uninstall keeps the generic link.
     assert_eq!(uninst_json["selfLink"], "kept_other_pools", "{uninst_json}");
+
+    // Removing the last remaining pool (`cursor`) now removes the generic `teamproxy` link too.
+    let uninst_last = Command::new(bin_path())
+        .args([
+            "uninstall",
+            "--pools",
+            "cursor",
+            "--bin-dir",
+            bin_dir.to_str().unwrap(),
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+            "--purge",
+            "--json",
+        ])
+        .env("TEAMPROXY_BYOK_CONFIG", &shared_byok_path)
+        .output()
+        .unwrap();
+    assert!(uninst_last.status.success());
+    let uninst_last_json: Value = serde_json::from_slice(&uninst_last.stdout).unwrap();
+    assert_eq!(uninst_last_json["services"]["cursor"]["action"], "skipped_not_owned");
+    assert_eq!(uninst_last_json["selfLink"], "removed", "{uninst_last_json}");
 }
 
 #[test]
@@ -2752,4 +2773,92 @@ fn byok_commands_report_basic_auth_disabled_when_shared_byok_is_disabled() {
             "{label} must report basicAuthEnabled=false when shared.enabled=false: {v}"
         );
     }
+}
+
+/// #41 + #44: `install`은 불완전한 기존 공용 BYOK 파일을 수리할 때 `created: false, repaired: true`로
+/// 구분 보고하고, `uninstall --purge`는 남은 풀 설정이 0개가 될 때만 `teamproxy-byok.json`을 삭제하며,
+/// 부분 제거 누적으로 다른 풀 링크가 0개가 되면 `teamproxy` 자체 링크도 제거한다.
+#[test]
+fn install_reports_repaired_shared_byok_and_cumulative_uninstall_cleans_shared_and_self_link() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let bin_dir = home.join("bin");
+    let cfg_dir = home.join("cfg");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+
+    // Pre-populate an incomplete teamproxy-byok.json (empty apiKey → ensure_shared_byok_config repairs it).
+    let shared_path = cfg_dir.join("teamproxy-byok.json");
+    std::fs::write(
+        &shared_path,
+        r#"{"enabled":true,"apiKey":"","prefix":"/byok","minUsableAccounts":1,"maxConcurrent":2}"#,
+    )
+    .unwrap();
+
+    // Also create two pool config files so we can verify --purge preserves shared BYOK until the last pool is purged.
+    save_config_atomic(&cfg_dir.join("teamclaude.json"), &TeamProxyConfig::create_default(PoolKind::Anthropic))
+        .unwrap();
+    save_config_atomic(&cfg_dir.join("teamcodex.json"), &TeamProxyConfig::create_default(PoolKind::Codex))
+        .unwrap();
+
+    let run = |args: &[&str]| {
+        Command::new(bin_path())
+            .args(args)
+            .env("HOME", home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env_remove("TEAMPROXY_BYOK_CONFIG")
+            .output()
+            .unwrap()
+    };
+
+    let inst = run(&[
+        "install",
+        "--no-clis",
+        "--pools",
+        "claude,codex",
+        "--bin-dir",
+        bin_dir.to_str().unwrap(),
+        "--config-dir",
+        cfg_dir.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(inst.status.success(), "stderr: {}", String::from_utf8_lossy(&inst.stderr));
+    let inst_v: Value = serde_json::from_slice(&inst.stdout).unwrap();
+    assert_eq!(inst_v["sharedByok"]["created"], json!(false), "{inst_v}");
+    assert_eq!(inst_v["sharedByok"]["repaired"], json!(true), "{inst_v}");
+    assert_eq!(inst_v["sharedByok"]["hasKey"], json!(true), "{inst_v}");
+
+    // 1st partial uninstall --purge (claude only): codex remains → keep selfLink and shared BYOK.
+    let un1 = run(&[
+        "uninstall",
+        "--pools",
+        "claude",
+        "--bin-dir",
+        bin_dir.to_str().unwrap(),
+        "--config-dir",
+        cfg_dir.to_str().unwrap(),
+        "--purge",
+        "--json",
+    ]);
+    assert!(un1.status.success(), "stderr: {}", String::from_utf8_lossy(&un1.stderr));
+    let un1_v: Value = serde_json::from_slice(&un1.stdout).unwrap();
+    assert_eq!(un1_v["selfLink"], json!("kept_other_pools"), "{un1_v}");
+    assert!(shared_path.exists(), "shared BYOK must stay while another pool config remains");
+
+    // 2nd partial uninstall --purge (codex, the last remaining pool): no pool links or configs left
+    // → selfLink is removed AND shared BYOK is purged.
+    let un2 = run(&[
+        "uninstall",
+        "--pools",
+        "codex",
+        "--bin-dir",
+        bin_dir.to_str().unwrap(),
+        "--config-dir",
+        cfg_dir.to_str().unwrap(),
+        "--purge",
+        "--json",
+    ]);
+    assert!(un2.status.success(), "stderr: {}", String::from_utf8_lossy(&un2.stderr));
+    let un2_v: Value = serde_json::from_slice(&un2.stdout).unwrap();
+    assert_eq!(un2_v["selfLink"], json!("removed"), "{un2_v}");
+    assert!(!shared_path.exists(), "shared BYOK must be deleted when no pool configs remain after --purge");
 }
