@@ -727,10 +727,55 @@ pub enum ModeSwitch {
 }
 
 /// Whether `remote use` / `use --off` really changed the client mode (mode, URL or token):
-/// an unchanged config needs no restart.
+/// an unchanged config needs no restart unless the running server's actual mode drifted.
 pub fn client_mode_changed(before: Option<&RemoteClientConfig>, after: Option<&RemoteClientConfig>) -> bool {
     let key = |c: Option<&RemoteClientConfig>| c.map(|c| (c.url.clone(), c.token.clone()));
     key(before) != key(after)
+}
+
+/// Non-secret 64-bit FNV-1a fingerprint of a remote client target (`url` + `token`) embedded in
+/// the relay's `.server.json` `lifecycle_id` so a retried `remote use` detects target drift even
+/// when the config file already holds the new target.
+fn relay_client_fingerprint(client: &RemoteClientConfig) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in client
+        .url
+        .as_bytes()
+        .iter()
+        .chain(std::iter::once(&0u8))
+        .chain(client.token.as_bytes().iter())
+    {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
+fn relay_lifecycle_id(pid: u32, client: &RemoteClientConfig) -> String {
+    format!("relay-{pid}-{}", relay_client_fingerprint(client))
+}
+
+/// Whether a verified running server's `.server.json` matches the desired `cfg.client` mode
+/// (local pool server vs remote relay for the saved URL + token).
+pub fn running_server_matches_client_mode(
+    state: &teamproxy_core::config::ServerStateFile,
+    wanted_client: Option<&RemoteClientConfig>,
+) -> bool {
+    let lid = state.lifecycle_id.as_deref().unwrap_or("");
+    let is_relay = lid.starts_with("relay-");
+    match wanted_client {
+        None => !is_relay,
+        Some(client) => {
+            if !is_relay {
+                return false;
+            }
+            let rest = &lid["relay-".len()..];
+            match rest.split_once('-') {
+                Some((_, fp)) => fp == relay_client_fingerprint(client),
+                None => true,
+            }
+        }
+    }
 }
 
 impl ModeSwitch {
@@ -779,17 +824,31 @@ fn manual_check_notice(port: u16) -> String {
 /// this config's (verified `.server.json` process or the owning OS service). An unverifiable
 /// holder of the port is left alone ([`ModeSwitch::ManualCheck`]).
 async fn apply_mode_switch(pool: PoolKind, config_path: &Path, changed: bool) -> ModeSwitch {
-    if !changed {
-        return ModeSwitch::ConfigOnly;
-    }
     let cfg = match load_config(config_path) {
         Ok(c) => c.unwrap_or_else(|| TeamProxyConfig::create_default(pool)),
-        Err(e) => return ModeSwitch::RestartFailed(e.to_string()),
+        Err(e) => {
+            return if changed {
+                ModeSwitch::RestartFailed(e.to_string())
+            } else {
+                ModeSwitch::ConfigOnly
+            };
+        }
     };
     let port = local_server_port(config_path, &cfg).await;
     let probe = probe_local_server(config_path, port).await;
     if !probe.running() {
         return ModeSwitch::ConfigOnly;
+    }
+    if !changed {
+        // Retry restart if a previous `remote use` / `use --off` saved the config and failed to
+        // restart, leaving the running verified server in the old mode or pointing at an old target.
+        let drifted = match verified_local_server(config_path).await {
+            Some(state) => !running_server_matches_client_mode(&state, cfg.client.as_ref()),
+            None => false,
+        };
+        if !drifted {
+            return ModeSwitch::ConfigOnly;
+        }
     }
     match local_server_owned(pool, config_path, &probe).await {
         Ok(true) => {}
@@ -952,7 +1011,7 @@ async fn cmd_server(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
                 provider: pool.as_provider_str().to_string(),
                 started_at: chrono::Utc::now().to_rfc3339(),
                 start_token: teamproxy_platform::process_start_token(pid),
-                lifecycle_id: Some(format!("relay-{pid}")),
+                lifecycle_id: Some(relay_lifecycle_id(pid, remote_client)),
                 config_path: Some(config_path.to_string_lossy().to_string()),
                 supervision: Some(current_process_supervision(pool).to_server_supervision()),
             },
@@ -6879,6 +6938,35 @@ mod tests {
         assert!(client_mode_changed(None, Some(&a)));
         assert!(client_mode_changed(Some(&a), Some(&c("https://h:2", "t1"))));
         assert!(client_mode_changed(Some(&a), Some(&c("https://h:1", "t2"))));
+    }
+
+    #[test]
+    fn running_server_matches_client_mode_detects_local_relay_and_target_drift() {
+        let mk_client = |u: &str, t: &str| RemoteClientConfig {
+            url: u.to_string(),
+            token: t.to_string(),
+            extra: Default::default(),
+        };
+        let mk_state = |lid: Option<String>| teamproxy_core::config::ServerStateFile {
+            pid: 123,
+            port: 3456,
+            provider: "anthropic".to_string(),
+            started_at: "2026-01-01T00:00:00Z".to_string(),
+            start_token: None,
+            lifecycle_id: lid,
+            config_path: None,
+            supervision: None,
+        };
+        let c1 = mk_client("https://h:1", "tok1");
+        let c2 = mk_client("https://h:2", "tok1");
+        let local = mk_state(Some("550e8400-e29b-41d4-a716-446655440000".to_string()));
+        let relay1 = mk_state(Some(relay_lifecycle_id(123, &c1)));
+
+        assert!(running_server_matches_client_mode(&local, None));
+        assert!(!running_server_matches_client_mode(&local, Some(&c1)));
+        assert!(!running_server_matches_client_mode(&relay1, None));
+        assert!(running_server_matches_client_mode(&relay1, Some(&c1)));
+        assert!(!running_server_matches_client_mode(&relay1, Some(&c2)));
     }
 
     #[test]

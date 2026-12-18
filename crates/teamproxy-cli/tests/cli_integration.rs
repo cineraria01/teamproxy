@@ -2862,3 +2862,91 @@ fn install_reports_repaired_shared_byok_and_cumulative_uninstall_cleans_shared_a
     assert_eq!(un2_v["selfLink"], json!("removed"), "{un2_v}");
     assert!(!shared_path.exists(), "shared BYOK must be deleted when no pool configs remain after --purge");
 }
+
+/// #42: 앞선 `remote use` / `remote use --off`가 설정만 저장하고 `RestartFailed`로 끝난 뒤
+/// 같은 인자로 재실행할 때(`client_mode_changed == false`), 실행 중인 서버의 실제 모드가
+/// 저장된 설정과 어긋나면 `config_only`로 끝내지 않고 재시작을 재시도한다.
+#[test]
+fn remote_use_retry_restarts_when_running_server_mode_drifts_from_saved_config() {
+    let mock = MockServer::start(|_, _| (200, json!({ "pool": "claude", "accounts": [] })));
+    let tmp = tempfile::tempdir().unwrap();
+    let port = daemon_port();
+    let cfg_path = local_server_config(tmp.path(), None, port);
+    let cfg_s = cfg_path.to_str().unwrap();
+    let _guard = ServerGuard::new(tmp.path(), &cfg_path);
+
+    // 1. Start a verified local pool server.
+    let up = run_lifecycle(tmp.path(), &cfg_path, &["server", "--daemon", "--config", cfg_s]);
+    assert!(up.status.success(), "stderr: {}", String::from_utf8_lossy(&up.stderr));
+    let local_pid = teamproxy_core::config::read_server_state(&cfg_path)
+        .expect("local server wrote .server.json")
+        .pid;
+
+    // 2. Simulate an earlier `remote use` that saved `cfg.client` and then hit `RestartFailed`:
+    //    the config now has `client = Some(mock)` while the running daemon is still local mode.
+    let mut drifted = teamproxy_core::config::load_config(&cfg_path).unwrap().unwrap();
+    drifted.client = Some(RemoteClientConfig {
+        url: mock.url(),
+        token: "remote-token-abc".to_string(),
+        extra: Default::default(),
+    });
+    save_config_atomic(&cfg_path, &drifted).unwrap();
+
+    // 3. Re-running `remote use` with the exact same URL/token has `client_mode_changed == false`,
+    //    yet must detect the running local server disagrees with the saved remote client config
+    //    and restart it into relay mode.
+    let token_file = tmp.path().join("token.txt");
+    std::fs::write(&token_file, "remote-token-abc").unwrap();
+    let retry_use = run_lifecycle(
+        tmp.path(),
+        &cfg_path,
+        &[
+            "remote",
+            "use",
+            &mock.url(),
+            "--token-file",
+            token_file.to_str().unwrap(),
+            "--json",
+            "--config",
+            cfg_s,
+        ],
+    );
+    assert!(
+        retry_use.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&retry_use.stderr)
+    );
+    let j: Value = serde_json::from_slice(&retry_use.stdout).unwrap();
+    assert_eq!(j["applied"], json!("restarted"), "must retry restart when server mode drifted: {j}");
+    let relay_state = teamproxy_core::config::read_server_state(&cfg_path).expect("relay state");
+    assert_ne!(relay_state.pid, local_pid);
+    assert!(
+        relay_state.lifecycle_id.as_deref().unwrap_or("").starts_with("relay-"),
+        "restarted server must be in relay mode: {relay_state:?}"
+    );
+
+    // 4. Now simulate `remote use --off` saving `client = None` before a failed restart while
+    //    the relay is still running; re-running `remote use --off` must restart back to local mode.
+    let mut drifted_off = teamproxy_core::config::load_config(&cfg_path).unwrap().unwrap();
+    drifted_off.client = None;
+    save_config_atomic(&cfg_path, &drifted_off).unwrap();
+
+    let retry_off = run_lifecycle(
+        tmp.path(),
+        &cfg_path,
+        &["remote", "use", "--off", "--json", "--config", cfg_s],
+    );
+    assert!(
+        retry_off.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&retry_off.stderr)
+    );
+    let j_off: Value = serde_json::from_slice(&retry_off.stdout).unwrap();
+    assert_eq!(j_off["applied"], json!("restarted"), "must retry restart on drifted use --off: {j_off}");
+    let local_state2 = teamproxy_core::config::read_server_state(&cfg_path).expect("local state");
+    assert_ne!(local_state2.pid, relay_state.pid);
+    assert!(
+        !local_state2.lifecycle_id.as_deref().unwrap_or("").starts_with("relay-"),
+        "restarted server must be back in local mode: {local_state2:?}"
+    );
+}
