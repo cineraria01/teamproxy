@@ -88,8 +88,8 @@ use teamproxy_server::lifecycle::{
 };
 use teamproxy_server::remote::{
     apply_account_action_to_config, new_remote_token, normalize_client_url, parse_priority,
-    remote_call, start_remote_relay, start_remote_relay_tracked, tied_with, valid_remote_token,
-    RelayTimeouts,
+    remote_call, start_remote_relay_tracked, start_remote_relay_with_timeouts, tied_with,
+    valid_remote_token, RelayTimeouts,
 };
 use teamproxy_server::upgrade_watcher::{
     current_process_supervision, watcher_for_this_process, BinaryUpgradeWatcher, HandOver,
@@ -1044,7 +1044,7 @@ async fn cmd_server(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
             port,
             remote_client.url.clone(),
             remote_client.token.clone(),
-            RelayTimeouts::default(),
+            RelayTimeouts::from_config(&cfg),
         )
         .await?;
         let pid = std::process::id();
@@ -1776,7 +1776,13 @@ async fn cmd_run(
 
         // Codex / Agy / Grok client mode: spin up ephemeral local streaming relay. The relay is
         // a task in this process, so the CLI runs beside it instead of taking the process over.
-        let (relay_port, shut_tx) = start_remote_relay(client.url.clone(), client.token.clone()).await?;
+        let (relay_port, shut_tx) = start_remote_relay_with_timeouts(
+            0,
+            client.url.clone(),
+            client.token.clone(),
+            RelayTimeouts::from_config(&cfg),
+        )
+        .await?;
         let exit = run_pool_cli(pool, relay_port, &cfg, None, &user_args, PoolCliLaunch::WaitBesideRelay).await;
         let _ = shut_tx.send(true);
         return exit;
@@ -1872,7 +1878,7 @@ enum PoolCliLaunch {
     /// nothing in this process must keep running (the local server is its own daemon).
     HandOver,
     /// The CLI runs as a child while this process keeps serving it: the remote-client relay
-    /// ([`start_remote_relay`]) is a task in this process and must live until the CLI exits.
+    /// ([`start_remote_relay_with_timeouts`]) is a task in this process and must live until the CLI exits.
     WaitBesideRelay,
 }
 
@@ -6414,6 +6420,32 @@ mod tests {
         assert!(
             offenders.is_empty(),
             "use eprint_redacted instead of raw eprintln! in commands.rs: {offenders:#?}"
+        );
+    }
+
+    #[test]
+    fn remote_relay_callsites_use_config_relay_timeouts() {
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+        cfg.continuity_max_wait_ms = Some(12_345);
+        cfg.upstream_response_timeout_ms = Some(67_890);
+        cfg.stream_idle_timeout_ms = Some(54_321);
+        let configured = RelayTimeouts::from_config(&cfg);
+        assert_ne!(configured, RelayTimeouts::default());
+        assert_eq!(configured.stream_idle, Duration::from_millis(54_321));
+
+        let src = include_str!("commands.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+        assert!(
+            !prod.contains("RelayTimeouts::default()"),
+            "commands.rs must not pass RelayTimeouts::default() (#183)"
+        );
+        assert!(
+            !prod.contains("start_remote_relay("),
+            "commands.rs must use start_remote_relay_with_timeouts / _tracked with RelayTimeouts::from_config (#183)"
+        );
+        assert!(
+            prod.matches("RelayTimeouts::from_config(&cfg)").count() >= 2,
+            "both cmd_server and cmd_run relay callsites must pass RelayTimeouts::from_config(&cfg) (#183)"
         );
     }
 
