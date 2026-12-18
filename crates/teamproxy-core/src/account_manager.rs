@@ -1938,7 +1938,7 @@ impl AccountManager {
             .get_or_insert_with(AgyGroups::default);
         if let Some(entry) = groups.get_mut(group) {
             let prev = entry.blocked_until.unwrap_or(0);
-            let until = now + duration_ms;
+            let until = now.saturating_add(duration_ms);
             // A real exhaustion that outlasts an active "near" hold becomes the governing block
             // (reason cleared). Any block lifts only by the B-2 heal rule: a periodic reading
             // fetched after it was set that measures headroom ([`heal_agy_group_block`]); the
@@ -2149,7 +2149,8 @@ impl AccountManager {
         let now = now_ms();
         if let Some(a) = st.account_by_id_mut(account_id) {
             a.unsupported_models.retain(|_, &mut until| until > now);
-            a.unsupported_models.insert(model.to_string(), now + ttl_ms);
+            a.unsupported_models
+                .insert(model.to_string(), now.saturating_add(ttl_ms));
         }
     }
 
@@ -2157,7 +2158,8 @@ impl AccountManager {
         let mut st = self.lock_state();
         let now = now_ms();
         if let Some(a) = st.account_by_id_mut(account_id) {
-            a.capacity_cooldown.insert(model.to_string(), now + duration_ms);
+            a.capacity_cooldown
+                .insert(model.to_string(), now.saturating_add(duration_ms));
         }
     }
 
@@ -7999,6 +8001,13 @@ mod tests {
             agy_gemini(&restored, 0).blocked_until.is_some_and(|b| b > now_ms()),
             "restart must not heal a block using pre-block held values after an omitted-bucket poll"
         );
+    }
+
+    #[test]
+    fn block_agy_group_saturates_huge_duration_without_overflow() {
+        let (am, ids) = agy_pool(1);
+        am.block_agy_group(ids[0], "gemini", i64::MAX);
+        assert_eq!(agy_gemini(&am, 0).blocked_until, Some(i64::MAX));
     }
 
     #[test]

@@ -987,6 +987,10 @@ const AGY_TRANSIENT_429_REASON_PREFIXES: &[&str] = &[
 ];
 const AGY_CAPACITY_429_REASON_PREFIX: &str = "MODEL_CAPACITY";
 
+/// Cap parsed retry/reset delays well below `i64::MAX` so huge upstream numbers cannot saturate
+/// into `i64::MAX` and overflow downstream `now + delay` arithmetic.
+const MAX_PARSED_RETRY_DELAY_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+
 /// Go `time.Duration` text (`1h2m3.5s`, `12s`, `500ms`, protobuf `2.5s`) → ms. Negative,
 /// non-finite or malformed text is `None`.
 fn parse_go_duration_ms(text: &str) -> Option<i64> {
@@ -1004,6 +1008,7 @@ fn parse_go_duration_ms(text: &str) -> Option<i64> {
     if rest.is_empty() {
         return None;
     }
+    let cap = MAX_PARSED_RETRY_DELAY_MS as f64;
     let mut total = 0.0_f64;
     while !rest.is_empty() {
         let num_len = rest
@@ -1016,21 +1021,30 @@ fn parse_go_duration_ms(text: &str) -> Option<i64> {
             .unwrap_or(rest.len());
         let factor = UNITS_MS.iter().find(|(u, _)| *u == &rest[..unit_len])?.1;
         rest = &rest[unit_len..];
-        total += value * factor;
+        if !value.is_finite() {
+            return None;
+        }
+        let part = (value * factor).min(cap);
+        total = (total + part).min(cap);
     }
-    total.is_finite().then(|| total.round() as i64)
+    total.is_finite().then(|| total.round().min(cap) as i64)
 }
 
 /// RFC3339 / HTTP-date instant → ms left from `now` (a past instant is `0`).
 fn ms_until(at_ms: i64, now: i64) -> i64 {
-    at_ms.saturating_sub(now).max(0)
+    at_ms.saturating_sub(now).clamp(0, MAX_PARSED_RETRY_DELAY_MS)
 }
 
 /// HTTP `Retry-After`: delta-seconds or an HTTP-date.
 fn retry_after_header_ms(headers: &http::HeaderMap, now: i64) -> Option<i64> {
     let raw = headers.get(http::header::RETRY_AFTER)?.to_str().ok()?.trim();
     if let Ok(secs) = raw.parse::<f64>() {
-        return (secs.is_finite() && secs >= 0.0).then(|| (secs * 1000.0).round() as i64);
+        if !secs.is_finite() || secs < 0.0 {
+            return None;
+        }
+        let cap = MAX_PARSED_RETRY_DELAY_MS as f64;
+        let ms = (secs.min(cap / 1000.0) * 1000.0).round().min(cap);
+        return Some(ms as i64);
     }
     DateTime::parse_from_rfc2822(raw)
         .ok()
@@ -1545,6 +1559,24 @@ mod tests {
         let mut bad = http::HeaderMap::new();
         bad.insert(http::header::RETRY_AFTER, http::HeaderValue::from_static("-3"));
         assert_eq!(classify_agy_429(b"", &bad).retry_delay_ms, None);
+    }
+
+    #[test]
+    fn classify_agy_429_caps_huge_delays_without_i64_max_saturation() {
+        let none = http::HeaderMap::new();
+        let huge_go = rpc_429(json!([error_info(
+            "QUOTA_EXHAUSTED",
+            json!({ "quotaResetDelay": "99999999999999999h" })
+        )]));
+        let d_go = classify_agy_429(&huge_go, &none).retry_delay_ms.unwrap();
+        assert!(d_go > 0 && d_go < i64::MAX / 2, "huge Go duration must be bounded: {d_go}");
+
+        for raw in ["1e20", "1e308"] {
+            let mut hdr = http::HeaderMap::new();
+            hdr.insert(http::header::RETRY_AFTER, http::HeaderValue::from_static(raw));
+            let d = classify_agy_429(b"", &hdr).retry_delay_ms.unwrap();
+            assert!(d > 0 && d < i64::MAX / 2, "Retry-After {raw} must be bounded: {d}");
+        }
     }
 
     #[test]
