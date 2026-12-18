@@ -1520,6 +1520,28 @@ pub fn run_installer_script(
     run_installer_script_with(script_body, &InstallerRunOptions::new(timeout), cancel, on_line)
 }
 
+/// Pick an installer interpreter, checking fixed system paths before user-writable `PATH`
+/// directories (such as `~/.local/bin`) so a rogue binary in user PATH cannot hijack execution.
+pub(crate) fn select_installer_interpreter(
+    fixed_candidates: &[PathBuf],
+    path_names: &[&str],
+    fallback: &str,
+    exists: impl Fn(&Path) -> bool,
+    path_lookup: impl Fn(&str) -> Option<PathBuf>,
+) -> PathBuf {
+    for candidate in fixed_candidates {
+        if exists(candidate) {
+            return candidate.clone();
+        }
+    }
+    for name in path_names {
+        if let Some(found) = path_lookup(name) {
+            return found;
+        }
+    }
+    PathBuf::from(fallback)
+}
+
 /// [`run_installer_script`] with explicit [`InstallerRunOptions`] (test seam for the scratch dir
 /// and child-only env).
 pub fn run_installer_script_with(
@@ -4208,6 +4230,79 @@ mod tests {
 #[cfg(test)]
 mod installer_tests {
     use super::*;
+
+    #[test]
+    fn select_installer_interpreter_prefers_fixed_system_paths_over_path() {
+        let user_bash = PathBuf::from("/Users/u/.local/bin/bash");
+        let fixed_unix = vec![
+            PathBuf::from("/bin/bash"),
+            PathBuf::from("/usr/bin/bash"),
+            PathBuf::from("/bin/sh"),
+        ];
+        // Fixed /bin/bash wins even when PATH contains a user-writable bash.
+        assert_eq!(
+            select_installer_interpreter(
+                &fixed_unix,
+                &["bash", "sh"],
+                "/bin/sh",
+                |p| p == Path::new("/bin/bash"),
+                |_| Some(user_bash.clone()),
+            ),
+            PathBuf::from("/bin/bash")
+        );
+        // When /bin/bash is absent, fixed /bin/sh still wins over user-writable PATH bash.
+        assert_eq!(
+            select_installer_interpreter(
+                &fixed_unix,
+                &["bash", "sh"],
+                "/bin/sh",
+                |p| p == Path::new("/bin/sh"),
+                |_| Some(user_bash.clone()),
+            ),
+            PathBuf::from("/bin/sh")
+        );
+        // Only when no fixed system path exists does PATH lookup kick in.
+        assert_eq!(
+            select_installer_interpreter(
+                &fixed_unix,
+                &["bash", "sh"],
+                "/bin/sh",
+                |_| false,
+                |n| (n == "bash").then(|| user_bash.clone()),
+            ),
+            user_bash
+        );
+        // Windows: System32 WindowsPowerShell wins over user-writable PATH powershell/pwsh.
+        let sys_ps = PathBuf::from(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
+        let user_ps = PathBuf::from(r"C:\Users\u\.local\bin\powershell.cmd");
+        assert_eq!(
+            select_installer_interpreter(
+                std::slice::from_ref(&sys_ps),
+                &["powershell", "pwsh"],
+                "powershell.exe",
+                |p| p == sys_ps.as_path(),
+                |_| Some(user_ps.clone()),
+            ),
+            sys_ps
+        );
+        // Windows fallback to pwsh on PATH when System32 powershell.exe and PATH powershell are absent.
+        let pwsh = PathBuf::from(r"C:\Program Files\PowerShell\7\pwsh.exe");
+        assert_eq!(
+            select_installer_interpreter(
+                std::slice::from_ref(&sys_ps),
+                &["powershell", "pwsh"],
+                "powershell.exe",
+                |_| false,
+                |n| (n == "pwsh").then(|| pwsh.clone()),
+            ),
+            pwsh
+        );
+        // Final literal fallback when nothing matches.
+        assert_eq!(
+            select_installer_interpreter(&[], &["powershell", "pwsh"], "powershell.exe", |_| false, |_| None),
+            PathBuf::from("powershell.exe")
+        );
+    }
     use std::ffi::OsString;
 
     fn os(pairs: &[(&str, &str)]) -> Vec<(OsString, OsString)> {

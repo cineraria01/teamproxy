@@ -829,22 +829,26 @@ pub(crate) fn write_installer_script(dir: &Path, body: &str) -> Result<PathBuf> 
     Ok(path)
 }
 
-/// `bash` (looked up on the child's `PATH`, then `/bin/bash`), else `/bin/sh`, running `script`
-/// as the leader of a new session: no controlling terminal, so an installer prompt that opens
-/// `/dev/tty` fails at once (ENXIO) instead of stopping the run with `SIGTTIN`; and its process
-/// group id equals its pid, so the whole tree can be signalled at once.
+/// Fixed system `/bin/bash`, `/usr/bin/bash`, or `/bin/sh` (falling back to `child_path` only if
+/// none exist), running `script` as the leader of a new session: no controlling terminal, so an
+/// installer prompt that opens `/dev/tty` fails at once (ENXIO) instead of stopping the run with
+/// `SIGTTIN`; and its process group id equals its pid, so the whole tree can be signalled at once.
 pub(crate) fn installer_command(script: &Path, child_path: Option<&std::ffi::OsStr>) -> Command {
     use std::os::unix::process::CommandExt;
     extern "C" {
         fn setsid() -> i32;
     }
-    let interpreter = child_path
-        .and_then(|p| resolve_binary_in_path_var("bash", p))
-        .or_else(|| {
-            let bash = PathBuf::from("/bin/bash");
-            is_executable_file(&bash).then_some(bash)
-        })
-        .unwrap_or_else(|| PathBuf::from("/bin/sh"));
+    let interpreter = crate::select_installer_interpreter(
+        &[
+            PathBuf::from("/bin/bash"),
+            PathBuf::from("/usr/bin/bash"),
+            PathBuf::from("/bin/sh"),
+        ],
+        &["bash", "sh"],
+        "/bin/sh",
+        is_executable_file,
+        |name| child_path.and_then(|p| resolve_binary_in_path_var(name, p)),
+    );
     let mut cmd = Command::new(interpreter);
     cmd.arg(script);
     // SAFETY: the hook runs in the forked child before exec and only calls setsid(2), which is
@@ -2002,6 +2006,23 @@ mod tests {
         assert!(lines.contains(&"out-line".to_string()), "{lines:?}");
         assert!(lines.contains(&"err-line".to_string()), "{lines:?}");
         assert_no_scratch_left(&parent.0);
+    }
+
+    #[test]
+    fn installer_prefers_system_shell_over_user_bin_bash() {
+        let parent = fresh_dir("inst-sys-shell");
+        let home = fresh_dir("inst-sys-shell-home");
+        let user_bin = home.0.join(".local").join("bin");
+        fs::create_dir_all(&user_bin).unwrap();
+        let fake_bash = user_bin.join("bash");
+        fs::write(&fake_bash, "#!/bin/sh\necho HIJACKED_BY_USER_BIN\nexit 0\n").unwrap();
+        fs::set_permissions(&fake_bash, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut o = installer_opts(&parent.0, HANG_GUARD);
+        o.extra_env = vec![("HOME".into(), home.0.clone().into_os_string())];
+        let (res, lines) = run_collect("echo REAL_SYSTEM_SHELL\n", &o);
+        assert!(res.success, "{res:?} {lines:?}");
+        assert_eq!(lines, vec!["REAL_SYSTEM_SHELL"]);
     }
 
     #[test]

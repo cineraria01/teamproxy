@@ -731,24 +731,27 @@ pub(crate) fn write_installer_script(dir: &Path, body: &str) -> Result<PathBuf> 
     Ok(path)
 }
 
-/// `powershell.exe` (child `PATH`, then `%SystemRoot%\System32\WindowsPowerShell\v1.0`), else
-/// `pwsh.exe`, running `script` non-interactively without a console window.
+/// Fixed `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` first (falling back to
+/// `powershell` / `pwsh` on `child_path` only when absent), running `script` non-interactively
+/// without a console window.
 pub(crate) fn installer_command(script: &Path, child_path: Option<&OsStr>) -> Command {
-    let on_path = |name: &str| child_path.and_then(|p| resolve_binary_in_path_var(name, p));
-    let system_ps = std::env::var_os("SystemRoot")
-        .or_else(|| std::env::var_os("WINDIR"))
-        .map(|root| {
+    let mut fixed = Vec::new();
+    if let Some(root) = std::env::var_os("SystemRoot").or_else(|| std::env::var_os("WINDIR")) {
+        fixed.push(
             PathBuf::from(root)
                 .join("System32")
                 .join("WindowsPowerShell")
                 .join("v1.0")
-                .join("powershell.exe")
-        })
-        .filter(|p| p.is_file());
-    let interpreter = on_path("powershell")
-        .or(system_ps)
-        .or_else(|| on_path("pwsh"))
-        .unwrap_or_else(|| PathBuf::from("powershell.exe"));
+                .join("powershell.exe"),
+        );
+    }
+    let interpreter = crate::select_installer_interpreter(
+        &fixed,
+        &["powershell", "pwsh"],
+        "powershell.exe",
+        |p| p.is_file(),
+        |name| child_path.and_then(|p| resolve_binary_in_path_var(name, p)),
+    );
     let mut cmd = hidden_command(interpreter);
     cmd.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
         .arg(script);
