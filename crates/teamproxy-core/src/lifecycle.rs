@@ -299,6 +299,17 @@ pub fn owned_server_running(verified_pid: Option<u32>, service: Option<&ServiceS
     verified_pid.is_some() || service.is_some_and(|s| owns_config && s.installed && s.running)
 }
 
+/// argv (after the binary) an OS service runs a pool server with. Shared by the CLI and GUI
+/// installers so both stay covered by `real_lifecycle_invocations_are_never_refused`.
+pub fn service_program_args(pool: PoolKind, cfg_path: &Path) -> Vec<String> {
+    vec![
+        pool.as_provider_str().to_string(),
+        "server".to_string(),
+        "--config".to_string(),
+        cfg_path.to_string_lossy().to_string(),
+    ]
+}
+
 /// What telling a running server about a config change achieved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncOutcome {
@@ -708,5 +719,21 @@ mod tests {
         assert_eq!(SyncOutcome::NotRunning.applied_label(), "config_only");
         assert_eq!(SyncOutcome::LiveReloaded.applied_label(), "live");
         assert_eq!(SyncOutcome::RestartRequired.applied_label(), "restart_required");
+    }
+
+    #[test]
+    fn service_program_args_matches_every_pool_provider_and_config_flag() {
+        let cfg = PathBuf::from("/tmp/pool.json");
+        for pool in PoolKind::ALL {
+            assert_eq!(
+                service_program_args(pool, &cfg),
+                vec![
+                    pool.as_provider_str().to_string(),
+                    "server".to_string(),
+                    "--config".to_string(),
+                    "/tmp/pool.json".to_string(),
+                ]
+            );
+        }
     }
 }

@@ -4201,12 +4201,7 @@ fn install_cli_and_services_at(
                 pool: pool.pool_key().to_string(),
                 label,
                 program: cli_bin.to_path_buf(),
-                args: vec![
-                    pool.as_provider_str().to_string(),
-                    "server".to_string(),
-                    "--config".to_string(),
-                    cfg_path.to_string_lossy().to_string(),
-                ],
+                args: teamproxy_core::lifecycle::service_program_args(pool, &cfg_path),
                 env: vec![
                     (
                         "TEAMCLAUDE_CONFIG".to_string(),

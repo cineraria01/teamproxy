@@ -873,14 +873,7 @@ pub(crate) fn canonical_current_exe() -> Result<PathBuf> {
 }
 
 /// argv (after the program) an OS service runs the pool server with.
-pub fn service_program_args(pool: PoolKind, cfg_path: &Path) -> Vec<String> {
-    vec![
-        pool.as_provider_str().to_string(),
-        "server".to_string(),
-        "--config".to_string(),
-        cfg_path.to_string_lossy().to_string(),
-    ]
-}
+pub use teamproxy_core::lifecycle::service_program_args;
 
 async fn cmd_server(pool: PoolKind, config_path: &Path, args: &[String]) -> Result<i32> {
     let overrides = ServerOverrides::from_args(args)?;
