@@ -242,6 +242,9 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
         .into()
 }
 
+const SHARED_BYOK_TOGGLE_LABEL: &str =
+    "공용 BYOK 켜기 (끄면 자체 고정 API 키가 있는 개별 풀만 유지되며, 키가 없는 풀은 비활성화됩니다)";
+
 fn shared_byok_card<'a>(
     state: &'a AppState,
     mode: theme::AppThemeMode,
@@ -298,7 +301,7 @@ fn shared_byok_card<'a>(
     .spacing(8);
 
     let enabled_toggle = toggler(shared.enabled)
-        .label("공용 BYOK 켜기 (풀별로 따로 켜거나 끈 풀은 그 설정을 따릅니다)")
+        .label(SHARED_BYOK_TOGGLE_LABEL)
         .on_toggle_maybe((!busy).then_some(Message::ToggleSharedByokEnabled))
         .text_size(13);
 
@@ -547,5 +550,17 @@ mod tests {
         assert!(shared_byok_load_error_notice(&st.shared_byok)
             .is_some_and(|s| s.contains("읽지 못했습니다")));
         let _ = view(&st);
+    }
+
+    #[test]
+    fn shared_byok_toggle_label_describes_per_pool_key_requirement_when_off() {
+        assert!(
+            SHARED_BYOK_TOGGLE_LABEL.contains("고정 API 키"),
+            "toggle label must state that only pools with their own fixed API key stay active: {SHARED_BYOK_TOGGLE_LABEL}"
+        );
+        assert!(
+            SHARED_BYOK_TOGGLE_LABEL.contains("비활성화"),
+            "toggle label must state that pools without their own key are disabled: {SHARED_BYOK_TOGGLE_LABEL}"
+        );
     }
 }

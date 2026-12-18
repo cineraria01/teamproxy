@@ -3451,11 +3451,7 @@ impl AppState {
                 } else {
                     "이 컴퓨터 공용 BYOK 끄는 중...".to_string()
                 });
-                let ok_msg = if enabled {
-                    "이 컴퓨터 공용 BYOK를 켰습니다 (개별 설정이 없는 풀에 즉시 반영)."
-                } else {
-                    "이 컴퓨터 공용 BYOK를 껐습니다 (개별로 켠 풀은 그대로 유지)."
-                };
+                let ok_msg = shared_byok_toggle_toast(enabled);
                 Task::perform(backend::shared_byok_set_enabled(enabled), move |res| {
                     Message::SharedByokActionFinished(None, ok_msg.to_string(), res)
                 })
@@ -3828,6 +3824,14 @@ impl AppState {
                 Task::none()
             }
         }
+    }
+}
+
+pub(crate) fn shared_byok_toggle_toast(enabled: bool) -> &'static str {
+    if enabled {
+        "이 컴퓨터 공용 BYOK를 켰습니다 (개별 설정이 없는 풀에 즉시 반영)."
+    } else {
+        "이 컴퓨터 공용 BYOK를 껐습니다 (자체 고정 API 키가 있는 개별 풀만 유지되며, 키가 없는 풀은 비활성화됩니다)."
     }
 }
 
@@ -7993,5 +7997,14 @@ mod tests {
             "background autostart completion must not clear modal_busy_owned"
         );
         assert!(st.toast.as_ref().is_some_and(|t| !t.is_error && t.message.contains("자동 시작 완료")));
+    }
+
+    #[test]
+    fn shared_byok_disable_toast_matches_core_key_behavior() {
+        let off_msg = shared_byok_toggle_toast(false);
+        assert!(
+            off_msg.contains("고정 API 키") && off_msg.contains("비활성화"),
+            "disable toast must accurately reflect core behavior: {off_msg}"
+        );
     }
 }
