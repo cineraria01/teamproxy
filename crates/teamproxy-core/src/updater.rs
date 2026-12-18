@@ -707,7 +707,15 @@ async fn download_to_file(
 ) -> UpdateResult<u64> {
     use tokio::io::AsyncWriteExt as _;
     let what = "업데이트 파일 다운로드";
-    let mut resp = release_get(client, url, Some("application/octet-stream"), allow_loopback, what).await?;
+    check_cancel(cancel)?;
+    let header_deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT + READ_IDLE_TIMEOUT;
+    let mut resp = await_with_cancel_and_deadline(
+        release_get(client, url, Some("application/octet-stream"), allow_loopback, what),
+        cancel,
+        header_deadline,
+        what,
+    )
+    .await??;
     if !resp.status().is_success() {
         return Err(http_status_failure(what, resp.status()));
     }
@@ -2650,6 +2658,41 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.kind, UpdateFailureKind::Network, "{err}");
         assert!(err.message.contains("시간이 초과"), "{err}");
+        stall_task.abort();
+    }
+
+    #[tokio::test]
+    async fn download_to_file_honours_cancel_while_waiting_for_response_headers() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(AtomicBool::new(false));
+        let seen = accepted.clone();
+        let stall_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                held.push(sock);
+                seen.store(true, Ordering::SeqCst);
+            }
+        });
+        let stall_url = format!("http://127.0.0.1:{port}/asset.tar.gz");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = cancel.clone();
+        tokio::spawn(async move {
+            wait_until("download_to_file to reach stalled server", || accepted.load(Ordering::SeqCst)).await;
+            cancel_trigger.store(true, Ordering::SeqCst);
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("asset.tar.gz");
+        let client = release_client(true, None).unwrap();
+        let err = teamproxy_testkit::within(
+            "download_to_file cancel while awaiting headers",
+            download_to_file(&client, &stall_url, &dest, 1024, true, &ignore_progress, &cancel),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind, UpdateFailureKind::Other, "{err}");
+        assert!(err.message.contains("취소"), "{err}");
+        assert!(!dest.exists(), "cancelled header wait must not create output file");
         stall_task.abort();
     }
 
