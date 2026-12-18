@@ -5395,28 +5395,41 @@ pub fn parse_cli_target(name: Option<&str>, inv: &ResolvedInvocation) -> Result<
     }
 }
 
+fn cli_usage_failure(as_json: bool, msg: &str) -> i32 {
+    if as_json {
+        print_install_event(
+            "error",
+            json!({
+                "done": true,
+                "ok": false,
+                "error": "usage",
+                "message": redact_log_line(msg),
+            }),
+        );
+        return 1;
+    }
+    eprint_redacted(msg);
+    1
+}
+
 /// `cli status` / `cli install`.
 async fn cmd_cli(inv: &ResolvedInvocation, args: &[String]) -> i32 {
     let as_json = has_flag_before_double_dash(args, "--json");
     let pos = positional_args(args, &[]);
     if pos.len() > 2 {
-        return usage_failure(as_json, "usage", CLI_USAGE);
+        return cli_usage_failure(as_json, CLI_USAGE);
     }
     let target = match parse_cli_target(pos.get(1).map(String::as_str), inv) {
         Ok(t) => t,
-        Err(e) => return usage_failure(as_json, "usage", &e.to_string()),
+        Err(e) => return cli_usage_failure(as_json, &e.to_string()),
     };
     match pos.first().map(String::as_str) {
         Some("status") => cmd_cli_status(target.unwrap_or(CliTarget::All), as_json).await,
         Some("install") => match target {
             Some(t) => cmd_cli_install(t, has_flag_before_double_dash(args, "--force"), as_json).await,
-            None => usage_failure(
-                as_json,
-                "usage",
-                &format!("설치할 풀을 지정하세요.\n{CLI_USAGE}"),
-            ),
+            None => cli_usage_failure(as_json, &format!("설치할 풀을 지정하세요.\n{CLI_USAGE}")),
         },
-        _ => usage_failure(as_json, "usage", CLI_USAGE),
+        _ => cli_usage_failure(as_json, CLI_USAGE),
     }
 }
 
@@ -5675,10 +5688,48 @@ async fn install_one_cli(
     report
 }
 
+fn cli_install_gateway_done_fields(pool: PoolKind, msg: &str) -> Value {
+    json!({
+        "pool": pool.pool_key(),
+        "id": Value::Null,
+        "ok": true,
+        "installed": false,
+        "alreadyInstalled": false,
+        "path": Value::Null,
+        "version": Value::Null,
+        "error": Value::Null,
+        "pathHint": Value::Null,
+        "notRequired": true,
+        "message": msg,
+        "results": [],
+        "done": true,
+    })
+}
+
+fn cli_install_done_fields(reports: &[CliInstallReport]) -> Value {
+    let ok = reports.iter().all(|r| r.ok);
+    let results: Vec<Value> = reports.iter().map(CliInstallReport::to_json).collect();
+    let mut done = match reports {
+        [one] => {
+            let mut obj = one.to_json();
+            merge_json(&mut obj, json!({ "results": results }));
+            obj
+        }
+        many => json!({
+            "ok": ok,
+            "installed": many.iter().all(|r| r.installed),
+            "alreadyInstalled": many.iter().all(|r| r.already_installed),
+            "results": results,
+        }),
+    };
+    merge_json(&mut done, json!({ "done": true }));
+    done
+}
+
 /// `cli install <pool|all> [--force] [--json]`. `--json` streams one JSON object per line:
 /// `{"event":"start","pool","id","url"}` → `{"event":"log","pool","line"}`… → for one CLI
-/// `{"event":"done",<CliInstallReport::to_json>,"done":true}`; for `all`, one
-/// `{"event":"result",…}` per CLI then `{"event":"done","ok","results":[…],"done":true}`.
+/// `{"event":"done",<CliInstallReport::to_json>,"results":[…],"done":true}`; for `all`, one
+/// `{"event":"result",…}` per CLI then `{"event":"done","ok","installed","alreadyInstalled","results":[…],"done":true}`.
 async fn cmd_cli_install(target: CliTarget, force: bool, as_json: bool) -> i32 {
     let specs: Vec<&'static ExternalCliSpec> = match target {
         CliTarget::All => ALL_EXTERNAL_CLIS.iter().collect(),
@@ -5687,13 +5738,7 @@ async fn cmd_cli_install(target: CliTarget, force: bool, as_json: bool) -> i32 {
             None => {
                 let msg = cli_not_required_message(pool);
                 if as_json {
-                    print_install_event(
-                        "done",
-                        json!({
-                            "pool": pool.pool_key(), "ok": true, "installed": false,
-                            "notRequired": true, "message": msg, "done": true,
-                        }),
-                    );
+                    print_install_event("done", cli_install_gateway_done_fields(pool, &msg));
                 } else {
                     println!("{msg}");
                 }
@@ -5720,15 +5765,7 @@ async fn cmd_cli_install(target: CliTarget, force: bool, as_json: bool) -> i32 {
 
     let ok = reports.iter().all(|r| r.ok);
     if as_json {
-        let mut done = match reports.as_slice() {
-            [one] => one.to_json(),
-            many => json!({
-                "ok": ok,
-                "results": many.iter().map(CliInstallReport::to_json).collect::<Vec<_>>(),
-            }),
-        };
-        merge_json(&mut done, json!({ "done": true }));
-        print_install_event("done", done);
+        print_install_event("done", cli_install_done_fields(&reports));
     } else if specs.len() > 1 {
         let failed: Vec<&str> = reports.iter().filter(|r| !r.ok).map(|r| r.spec.id).collect();
         if failed.is_empty() {
@@ -7120,6 +7157,39 @@ mod tests {
             next_shutdown_signal_action(ProcessSignal::Shutdown, &cancel),
             ShutdownSignalAction::ForceExit
         );
+    }
+
+    #[test]
+    fn cli_install_done_fields_are_symmetric_for_single_all_and_gateway() {
+        let spec_a = external_cli_for_pool(PoolKind::Anthropic).unwrap();
+        let spec_b = external_cli_for_pool(PoolKind::Codex).unwrap();
+        let rep_a = CliInstallReport {
+            spec: spec_a,
+            ok: true,
+            installed: true,
+            already_installed: true,
+            path: Some(PathBuf::from("/usr/local/bin/claude")),
+            version: Some("1.0.0".to_string()),
+            error: None,
+            path_hint: None,
+        };
+        let rep_b = CliInstallReport::failed(spec_b, "boom");
+
+        let single = cli_install_done_fields(std::slice::from_ref(&rep_a));
+        let all = cli_install_done_fields(&[rep_a, rep_b]);
+        let gw = cli_install_gateway_done_fields(PoolKind::Gateway, "not needed");
+
+        for (label, v) in [("single", &single), ("all", &all), ("gateway", &gw)] {
+            for key in ["ok", "installed", "alreadyInstalled", "results", "done"] {
+                assert!(v.get(key).is_some(), "{label} done payload missing {key}: {v}");
+            }
+            assert_eq!(v["done"], json!(true), "{label}: {v}");
+        }
+        assert_eq!(single["results"].as_array().unwrap().len(), 1);
+        assert_eq!(all["results"].as_array().unwrap().len(), 2);
+        assert_eq!(all["ok"], json!(false));
+        assert_eq!(all["installed"], json!(false));
+        assert_eq!(gw["results"].as_array().unwrap().len(), 0);
     }
 
     #[tokio::test]

@@ -2950,3 +2950,35 @@ fn remote_use_retry_restarts_when_running_server_mode_drifts_from_saved_config()
         "restarted server must be back in local mode: {local_state2:?}"
     );
 }
+
+/// #47: `cli --json` 사용법 오류는 `"event": "error"`를 포함하고,
+/// `gateway` `done` 이벤트는 단일/전체 `done` 스키마와 대칭 필드를 갖춘다.
+#[test]
+fn cli_json_usage_error_emits_error_event_and_gateway_done_has_symmetric_fields() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+
+    // 1. Usage error under `--json` emits `"event": "error"`.
+    let bad = run_isolated(&mut isolated_cli_command(home, &["cli", "install", "--json"]));
+    assert_eq!(bad.status.code(), Some(1));
+    let bad_v: Value = serde_json::from_slice(&bad.stdout).expect("usage error json");
+    assert_eq!(bad_v["event"], json!("error"), "{bad_v}");
+    assert_eq!(bad_v["ok"], json!(false), "{bad_v}");
+    assert_eq!(bad_v["done"], json!(true), "{bad_v}");
+    assert_eq!(bad_v["error"], json!("usage"), "{bad_v}");
+
+    // 2. Gateway `done` event has symmetric fields matching single/all install reports.
+    let gw = run_isolated(&mut isolated_cli_command(home, &["cli", "install", "gateway", "--json"]));
+    assert_eq!(gw.status.code(), Some(0));
+    let gw_v: Value = serde_json::from_slice(&gw.stdout).expect("gateway done json");
+    assert_eq!(gw_v["event"], json!("done"), "{gw_v}");
+    assert_eq!(gw_v["done"], json!(true), "{gw_v}");
+    assert_eq!(gw_v["ok"], json!(true), "{gw_v}");
+    assert_eq!(gw_v["alreadyInstalled"], json!(false), "{gw_v}");
+    assert!(gw_v.get("id").is_some(), "gateway done must include id: {gw_v}");
+    assert!(gw_v.get("path").is_some(), "gateway done must include path: {gw_v}");
+    assert!(gw_v.get("version").is_some(), "gateway done must include version: {gw_v}");
+    assert!(gw_v.get("error").is_some(), "gateway done must include error: {gw_v}");
+    assert!(gw_v.get("pathHint").is_some(), "gateway done must include pathHint: {gw_v}");
+    assert_eq!(gw_v["results"], json!([]), "gateway done must include results array: {gw_v}");
+}
