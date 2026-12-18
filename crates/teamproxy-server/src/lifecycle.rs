@@ -946,7 +946,31 @@ async fn launch_local_server(
             blocking(ops, move |o| o.service_restart(&label))
                 .await?
                 .map_err(|e| os_err("OS 서비스 재시작 실패", e))?;
-            wait_ready(ops, config_path, new_port, Readiness::of(is_remote_client), timeouts.ready, None).await?;
+            report.port = match (intent, verified_state) {
+                (LaunchIntent::Restart, Some(old_state)) => {
+                    wait_ready_replacement(
+                        ops,
+                        config_path,
+                        new_port,
+                        old_state.pid,
+                        old_state.start_token.as_deref(),
+                        Readiness::of(is_remote_client),
+                        timeouts.ready,
+                    )
+                    .await?
+                }
+                _ => {
+                    wait_ready(
+                        ops,
+                        config_path,
+                        new_port,
+                        Readiness::of(is_remote_client),
+                        timeouts.ready,
+                        None,
+                    )
+                    .await?
+                }
+            };
         }
         RestartPlan::Legacy => {
             let restarted = blocking(ops, move |o| o.restart_legacy(pool))
@@ -1126,7 +1150,7 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::Mutex;
     use teamproxy_core::config::write_server_state;
-    use teamproxy_testkit::{closed_port, ReservedPort, HANG_GUARD, NEVER_HAPPENS};
+    use teamproxy_testkit::{closed_port, never_finishes, within, ReservedPort, HANG_GUARD, NEVER_HAPPENS};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// A launch that comes up: it ends on the ready signal; the deadlines only stop a hang.
@@ -2288,5 +2312,47 @@ mod tests {
             "must not spawn when cli_bin is empty: {:?}",
             fake2.calls()
         );
+    }
+
+    #[tokio::test]
+    async fn service_restart_waits_for_replacement_pid_instead_of_old_lingering_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let port = reserved_port();
+        let cfg = write_config(dir.path(), port, false);
+        let (fake, ops) = fake_ops(Fake { default_config: cfg.clone(), ..Fake::default() });
+        *fake.service.lock().unwrap() = Some(service_status(true, true, true, Some(60)));
+        fake.add_server(60, Some(listen(port)));
+        record_state(&cfg, 60, port);
+        // Leave `fake.start_as = None` so `service_restart` returns while the old PID 60 is
+        // still lingering on the port and in `.server.json`.
+
+        let ops_in = ops.clone();
+        let cfg_in = cfg.clone();
+        let mut task = tokio::spawn(async move {
+            restart_local_server_with(
+                &ops_in,
+                PoolKind::Anthropic,
+                &cfg_in,
+                port,
+                &ServerLaunch::new("/bin/tp"),
+                PATIENT,
+            )
+            .await
+        });
+
+        never_finishes("service restart must not declare ready on lingering old pid", &mut task).await;
+
+        // Now the OS service brings up the replacement process (PID 61) on the same port.
+        let listener = fake.servers.lock().unwrap().remove(&60).flatten();
+        fake.add_server(61, listener);
+        record_state(&cfg, 61, port);
+
+        let r = within("service restart completes once replacement pid is up", task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r.plan, RestartPlan::Service("teamproxy.claude".into()));
+        assert_eq!(r.port, port);
+        assert_eq!(read_server_state(&cfg).map(|s| s.pid), Some(61));
     }
 }
