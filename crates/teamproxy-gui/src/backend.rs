@@ -2795,7 +2795,7 @@ fn parse_host_from_live(host: Option<&Value>) -> Option<HostSummary> {
 
 // ── Server Control ───────────────────────────────────────────────────────
 
-pub fn find_teamproxy_cli_bin() -> Option<PathBuf> {
+fn find_teamproxy_cli_candidates() -> Vec<PathBuf> {
     let bin_name = if platform_name() == "windows" {
         "teamproxy.exe"
     } else {
@@ -2808,7 +2808,19 @@ pub fn find_teamproxy_cli_bin() -> Option<PathBuf> {
         .into_iter()
         .chain(resolve_binary_in_path("teamproxy"))
         .chain(resolve_binary_in_path("teamclaude"))
-        .find_map(|candidate| resolve_real_cli_binary(&candidate))
+        .filter_map(|candidate| resolve_real_cli_binary(&candidate))
+        .collect()
+}
+
+pub fn find_teamproxy_cli_bin() -> Option<PathBuf> {
+    find_teamproxy_cli_candidates().into_iter().next()
+}
+
+/// Finds a permanently installed TeamProxy CLI binary safe to record in external configs such as
+/// `~/.gemini/config/mcp_config.json` and Antigravity relay plugins (rejecting App Translocation,
+/// read-only DMG `/Volumes/`, temp folders, and Cargo dev builds).
+fn find_persistent_teamproxy_cli_bin() -> Result<PathBuf, String> {
+    select_persistent_cli_bin(find_teamproxy_cli_candidates())
 }
 
 /// Resolve a CLI candidate to the real executable. A PATH hit is usually a multicall alias
@@ -5230,6 +5242,53 @@ pub(crate) fn read_gemini_registration(path: &Path, exe: Option<&Path>) -> Gemin
         .map_err(|e| format!("{e:#}"))
 }
 
+/// Validates that `exe` is a persistent installed CLI binary suitable for recording in
+/// `~/.gemini/config/mcp_config.json` (not App Translocation, DMG, temp folder, or dev build).
+pub(crate) fn validate_mcp_cli_bin(exe: &Path) -> Result<(), String> {
+    use teamproxy_core::updater::UnsupportedInstallReason as R;
+    match teamproxy_platform::inspect_self_update_target_for(exe) {
+        SelfUpdateTarget::Unsupported(reason) => Err(match reason {
+            R::MacAppTranslocation => "macOS 격리 실행(App Translocation) 경로는 MCP에 등록할 수 없습니다. TeamProxy.app을 응용 프로그램 폴더로 옮긴 뒤 다시 시도하세요.".to_string(),
+            R::ReadOnlyVolume => "읽기 전용 볼륨(디스크 이미지 등)의 경로는 MCP에 등록할 수 없습니다. 응용 프로그램 폴더로 복사한 뒤 다시 시도하세요.".to_string(),
+            R::TempFolder => "임시 폴더 경로의 바이너리는 MCP에 등록할 수 없습니다. 고정된 폴더에 설치한 뒤 다시 시도하세요.".to_string(),
+            R::DevBuild => "개발 빌드(target/debug·target/release) 경로는 MCP에 등록할 수 없습니다. 정식 설치된 바이너리에서 다시 시도하세요.".to_string(),
+            R::Unknown => "실행 파일 위치를 확인할 수 없어 MCP에 등록할 수 없습니다.".to_string(),
+        }),
+        _ => Ok(()),
+    }
+}
+
+fn select_persistent_cli_bin(candidates: impl IntoIterator<Item = PathBuf>) -> Result<PathBuf, String> {
+    let mut first_err: Option<String> = None;
+    for candidate in candidates {
+        match validate_mcp_cli_bin(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+    }
+    Err(first_err.unwrap_or_else(|| {
+        "TeamProxy CLI를 찾지 못했습니다. 설치 탭에서 CLI를 먼저 설치하세요.".to_string()
+    }))
+}
+
+pub(crate) fn write_gemini_registration_validated(
+    path: &Path,
+    exe: Result<&Path, &str>,
+    register: bool,
+) -> GeminiMcpRegistration {
+    if register {
+        let exe = exe.map_err(str::to_string)?;
+        validate_mcp_cli_bin(exe)?;
+        write_gemini_registration(path, Some(exe), true)
+    } else {
+        write_gemini_registration(path, exe.ok(), false)
+    }
+}
+
 /// "등록" (`register = true`) / "해제" on the config at `path`, then reads it back. `Err` = the
 /// file was not changed (conflict, broken JSON, no CLI, …).
 pub(crate) fn write_gemini_registration(
@@ -5704,7 +5763,7 @@ pub async fn gemini_mcp_status() -> GeminiMcpStatusVm {
     tokio::task::spawn_blocking(|| GeminiMcpStatusVm {
         registration: read_gemini_registration(
             &gemini_registration::config_path(),
-            find_teamproxy_cli_bin().as_deref(),
+            find_persistent_teamproxy_cli_bin().ok().as_deref(),
         ),
         ego_installed: teamproxy_platform::find_ego_browser().is_some(),
         accounts: read_gemini_accounts(&gemini_accounts::accounts_path()),
@@ -5733,9 +5792,10 @@ pub async fn gemini_mcp_status() -> GeminiMcpStatusVm {
 /// "등록" (`register = true`) / "해제": writes the Antigravity MCP config, then reads it back.
 pub async fn gemini_mcp_set_registered(register: bool) -> GeminiMcpRegistration {
     tokio::task::spawn_blocking(move || {
-        write_gemini_registration(
+        let cli = find_persistent_teamproxy_cli_bin();
+        write_gemini_registration_validated(
             &gemini_registration::config_path(),
-            find_teamproxy_cli_bin().as_deref(),
+            cli.as_deref().map_err(String::as_str),
             register,
         )
     })
@@ -5763,7 +5823,19 @@ pub async fn gemini_accounts_scan() -> GeminiAccountsScanOutcome {
             let registry = scan.registry.clone();
             let setup_run = tokio::task::spawn_blocking(move || {
                 let mcp_path = gemini_registration::config_path();
-                let exe = find_teamproxy_cli_bin();
+                let exe = match find_persistent_teamproxy_cli_bin() {
+                    Ok(exe) => exe,
+                    Err(err) => {
+                        return GeminiScanSetupRun {
+                            registration: None,
+                            relay: None,
+                            setup: Some(GeminiScanSetupOutcome {
+                                mcp: ScanMcpSetup::Failed(err),
+                                relay: None,
+                            }),
+                        };
+                    }
+                };
                 let plugin_dir = gemini_relay::default_plugin_dir();
                 let agy_bin = gemini_relay::find_agy_bin();
                 let mut sensitive: Vec<&Path> = vec![plugin_dir.as_path()];
@@ -5773,7 +5845,7 @@ pub async fn gemini_accounts_scan() -> GeminiAccountsScanOutcome {
                 run_gemini_scan_setup_with(
                     ready,
                     &mcp_path,
-                    exe.as_deref(),
+                    Some(&exe),
                     &sensitive,
                     gemini_relay::status,
                     gemini_relay::install,
@@ -5832,12 +5904,7 @@ pub async fn gemini_relay_set_installed(install: bool) -> Result<RelayStatus, St
         let plugin_dir = gemini_relay::default_plugin_dir();
         let agy_bin = gemini_relay::find_agy_bin();
         if install {
-            let Some(exe) = find_teamproxy_cli_bin() else {
-                return Err(
-                    "TeamProxy CLI를 찾지 못했습니다. 설치 탭에서 CLI를 먼저 설치하세요."
-                        .to_string(),
-                );
-            };
+            let exe = find_persistent_teamproxy_cli_bin()?;
             let mut sensitive: Vec<&Path> = vec![plugin_dir.as_path(), exe.as_path()];
             if let Some(b) = agy_bin.as_deref() {
                 sensitive.push(b);
@@ -8514,6 +8581,57 @@ mod tests {
         assert!(write_gemini_registration(&path, Some(&exe), true).is_err());
         assert!(write_gemini_registration(&path, Some(&exe), false).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), foreign);
+    }
+
+    #[test]
+    fn gemini_mcp_rejects_transient_or_dev_cli_paths() {
+        let dir = unique_temp_dir("gemini-transient-cli");
+        let _guard = TempDirGuard(dir.clone());
+        let mcp_path = dir.join("mcp_config.json");
+
+        let dev_debug = PathBuf::from("/Users/tester/src/teamproxy/target/debug/teamproxy");
+        let dev_release = PathBuf::from("/Users/tester/src/teamproxy/target/release/teamproxy");
+        let temp_bin = dir.join("teamproxy");
+
+        assert!(validate_mcp_cli_bin(&dev_debug).is_err(), "target/debug must be rejected");
+        assert!(validate_mcp_cli_bin(&dev_release).is_err(), "target/release must be rejected");
+        assert!(validate_mcp_cli_bin(&temp_bin).is_err(), "temp folder binary must be rejected");
+
+        if platform_name() == "macos" {
+            let translocated = PathBuf::from(
+                "/private/var/folders/aa/bb/T/AppTranslocation/1234/d/TeamProxy.app/Contents/MacOS/teamproxy",
+            );
+            let dmg_bin = PathBuf::from("/Volumes/TeamProxy/TeamProxy.app/Contents/MacOS/teamproxy");
+            assert!(validate_mcp_cli_bin(&translocated).is_err(), "AppTranslocation must be rejected");
+            assert!(validate_mcp_cli_bin(&dmg_bin).is_err(), "/Volumes DMG must be rejected");
+            assert!(
+                validate_mcp_cli_bin(Path::new("/Applications/TeamProxy.app/Contents/MacOS/teamproxy"))
+                    .is_ok()
+            );
+        }
+
+        let permanent = if platform_name() == "windows" {
+            PathBuf::from(r"C:\Program Files\TeamProxy\teamproxy.exe")
+        } else {
+            PathBuf::from("/usr/local/bin/teamproxy")
+        };
+        assert!(validate_mcp_cli_bin(&permanent).is_ok());
+
+        // Candidate selection skips transient sibling and picks persistent fallback; when all
+        // candidates are transient, returns the first validation error without writing mcp_config.
+        assert_eq!(
+            select_persistent_cli_bin(vec![dev_debug.clone(), permanent.clone()]),
+            Ok(permanent.clone())
+        );
+        let only_dev = select_persistent_cli_bin(vec![dev_debug.clone()]);
+        assert!(only_dev.is_err());
+        assert!(write_gemini_registration_validated(
+            &mcp_path,
+            only_dev.as_deref().map_err(String::as_str),
+            true,
+        )
+        .is_err());
+        assert!(!mcp_path.exists(), "rejected registration must never write mcp_config.json");
     }
 
     #[test]
