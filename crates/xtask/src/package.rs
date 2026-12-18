@@ -1023,15 +1023,29 @@ pub fn package_linux(
     finalize_checksums(&dist, sign_key)
 }
 
+trait LinuxTarBuilderConfig {
+    fn set_sparse(&mut self, sparse: bool);
+}
+
+impl<W: Write> LinuxTarBuilderConfig for tar::Builder<W> {
+    fn set_sparse(&mut self, sparse: bool) {
+        self.sparse(sparse);
+    }
+}
+
+fn configure_linux_tar_builder<B: LinuxTarBuilderConfig>(builder: &mut B) {
+    // `tar` 0.4 defaults `sparse(true)`, which emits GNU sparse entries (`EntryType::GNUSparse`,
+    // header byte `'S'`) on Linux/FreeBSD/Android when a binary contains zero holes.
+    // `teamproxy-core`'s updater intentionally refuses non-regular entries (including already-
+    // shipped updaters), so always write plain `EntryType::Regular` entries.
+    builder.set_sparse(false);
+}
+
 fn write_linux_tar_gz(tgz_path: &Path, gui_bin: Option<&Path>, cli_bin: &Path) -> Result<()> {
     write_archive_atomically(tgz_path, |file| {
         let enc = GzEncoder::new(file, Compression::default());
         let mut tar_builder = tar::Builder::new(enc);
-        // `tar` 0.4 defaults `sparse(true)`, which emits GNU sparse entries (`EntryType::GNUSparse`,
-        // header byte `'S'`) on Linux/FreeBSD/Android when a binary contains zero holes.
-        // `teamproxy-core`'s updater intentionally refuses non-regular entries (including already-
-        // shipped updaters), so always write plain `EntryType::Regular` entries.
-        tar_builder.sparse(false);
+        configure_linux_tar_builder(&mut tar_builder);
 
         if let Some(gui_bin) = gui_bin {
             tar_builder.append_path_with_name(gui_bin, "teamproxy-gui")?;
@@ -2043,6 +2057,44 @@ mod tests {
         assert_eq!(fs::read_to_string(cli_out.join(NOTICES_NAME)).unwrap(), THIRD_PARTY_NOTICES);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn linux_tar_builder_explicitly_disables_sparse_even_on_non_linux_hosts() {
+        // 1. `configure_linux_tar_builder` must explicitly invoke `sparse(false)` so Linux/FreeBSD
+        //    builds never emit `EntryType::GNUSparse` entries even when tested on macOS/Windows.
+        struct SpyBuilder {
+            sparse_calls: Vec<bool>,
+        }
+        impl LinuxTarBuilderConfig for SpyBuilder {
+            fn set_sparse(&mut self, sparse: bool) {
+                self.sparse_calls.push(sparse);
+            }
+        }
+        let mut spy = SpyBuilder { sparse_calls: Vec::new() };
+        configure_linux_tar_builder(&mut spy);
+        assert_eq!(
+            spy.sparse_calls,
+            vec![false],
+            "configure_linux_tar_builder must explicitly call sparse(false)"
+        );
+
+        // 2. `write_linux_tar_gz` must actually wire `configure_linux_tar_builder` (catches
+        //    accidental removal of the call on macOS where `tar` 0.4 skips SEEK_HOLE).
+        let src = include_str!("package.rs");
+        let start = src
+            .find("fn write_linux_tar_gz(")
+            .expect("write_linux_tar_gz must exist");
+        let rest = &src[start..];
+        let body_end = rest[1..]
+            .find("\nfn ")
+            .map(|i| i + 1)
+            .unwrap_or(rest.len());
+        let body = &rest[..body_end];
+        assert!(
+            body.contains("configure_linux_tar_builder(&mut tar_builder)"),
+            "write_linux_tar_gz must call configure_linux_tar_builder(&mut tar_builder):\n{body}"
+        );
     }
 
     #[test]
