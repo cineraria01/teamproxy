@@ -5648,6 +5648,24 @@ pub(crate) fn run_gemini_scan_setup_with(
     }
 }
 
+/// When a scan finds zero ready accounts (`scan.ready == 0`), never auto-register MCP or freshly
+/// install the relay plugin, but still refresh an already-installed relay plugin so stale
+/// `/gemini-web-<model>` shortcuts are pruned (matching CLI `accounts scan`).
+pub(crate) fn refresh_installed_relay_on_zero_ready(
+    exe: Option<&Path>,
+    relay_refresh_fn: impl FnOnce(&Path) -> Result<Option<RelayStatus>>,
+) -> GeminiScanSetupRun {
+    let Some(exe_path) = exe else {
+        return GeminiScanSetupRun::default();
+    };
+    let relay = relay_refresh_fn(exe_path).ok().flatten();
+    GeminiScanSetupRun {
+        registration: None,
+        relay,
+        setup: None,
+    }
+}
+
 /// Maps the core multi-profile scan result and post-scan setup run into the card outcome.
 pub(crate) fn scan_outcome_from_result_with_setup(
     result: Result<ScanResult, GeminiError>,
@@ -5817,7 +5835,18 @@ pub async fn gemini_ego_check() -> EgoCheckOutcome {
 /// Antigravity relay plugin installation/refresh without touching the global always-relay default.
 pub async fn gemini_accounts_scan() -> GeminiAccountsScanOutcome {
     match teamproxy_core::gemini_mcp::scan_ego_accounts(true).await {
-        Ok(scan) if scan.ready == 0 => scan_outcome_from_result(Ok(scan)),
+        Ok(scan) if scan.ready == 0 => {
+            let registry = scan.registry.clone();
+            let setup_run = tokio::task::spawn_blocking(move || {
+                let exe = find_persistent_teamproxy_cli_bin().ok();
+                refresh_installed_relay_on_zero_ready(exe.as_deref(), |exe_path| {
+                    gemini_relay::refresh_if_installed(exe_path, &registry)
+                })
+            })
+            .await
+            .unwrap_or_default();
+            scan_outcome_from_result_with_setup(Ok(scan), setup_run)
+        }
         Ok(scan) => {
             let ready = scan.ready;
             let registry = scan.registry.clone();
@@ -9227,6 +9256,42 @@ mod tests {
         let (line, is_err) = format_gemini_scan_summary(0, 2, 0, run.setup.as_ref());
         assert!(!is_err);
         assert_eq!(line, "프로필 2개 확인됨 · 정상 0 · 로그인 필요 2");
+    }
+
+    #[test]
+    fn gemini_scan_zero_ready_prunes_stale_relay_model_shortcuts_when_installed() {
+        let dir = unique_temp_dir("gemini-scan-zero-ready-prune");
+        let _guard = TempDirGuard(dir.clone());
+        let cfg_dir = dir.join("config");
+        let exe = dir.join("bin").join("teamproxy");
+        let models = sample_scan_models();
+        let runner = FakeAgyRunner::new(false, false);
+
+        // Pre-install relay with 2 model shortcuts.
+        let installed = gemini_relay::install_with_models(&cfg_dir, &exe, &runner, &models).unwrap();
+        assert_eq!(installed.model_commands.len(), 2);
+
+        // Scan returns ready == 0 (empty model union): stale /gemini-web-<model> commands must be pruned.
+        let run = refresh_installed_relay_on_zero_ready(Some(&exe), |exe_path| {
+            gemini_relay::refresh_if_installed_with(&cfg_dir, exe_path, &runner, &[])
+        });
+        let refreshed = run.relay.expect("installed relay must be refreshed when ready == 0");
+        assert!(refreshed.installed);
+        assert!(
+            refreshed.model_commands.is_empty(),
+            "stale model shortcuts must be pruned, got: {:?}",
+            refreshed.model_commands
+        );
+        assert!(run.registration.is_none());
+        assert!(run.setup.is_none());
+
+        // When relay is NOT installed, zero-ready refresh is a no-op (never installs).
+        let not_installed_runner = FakeAgyRunner::new(false, false);
+        let run_uninstalled = refresh_installed_relay_on_zero_ready(Some(&exe), |exe_path| {
+            gemini_relay::refresh_if_installed_with(&cfg_dir, exe_path, &not_installed_runner, &[])
+        });
+        assert_eq!(run_uninstalled, GeminiScanSetupRun::default());
+        assert_eq!(not_installed_runner.count_cmd("install"), 0);
     }
 
     #[test]
