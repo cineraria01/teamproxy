@@ -4391,6 +4391,7 @@ mod tests {
             prefix: "/byok".to_string(),
             min_usable_accounts: 1,
             max_concurrent: 2,
+            load_error: None,
         };
         let msg = fresh_snapshot(&mut st, snap.clone());
         let _ = st.update(msg);
@@ -4439,6 +4440,7 @@ mod tests {
             prefix: "/byok".to_string(),
             min_usable_accounts: 1,
             max_concurrent: 2,
+            load_error: None,
         };
         let _ = st.update(Message::SharedByokActionFinished(
             Some(st.shared_auth_revision),
@@ -4465,6 +4467,7 @@ mod tests {
             prefix: "/byok".to_string(),
             min_usable_accounts: 1,
             max_concurrent: 2,
+            load_error: None,
         };
         let _ = st.update(Message::SharedByokActionFinished(
             Some(st.shared_auth_revision),

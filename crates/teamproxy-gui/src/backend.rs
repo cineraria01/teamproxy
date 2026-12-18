@@ -285,6 +285,7 @@ pub struct SharedByokViewState {
     pub prefix: String,
     pub min_usable_accounts: usize,
     pub max_concurrent: usize,
+    pub load_error: Option<String>,
 }
 
 impl Default for SharedByokViewState {
@@ -298,6 +299,7 @@ impl Default for SharedByokViewState {
             prefix: DEFAULT_BYOK_PREFIX.to_string(),
             min_usable_accounts: DEFAULT_MIN_USABLE_ACCOUNTS,
             max_concurrent: DEFAULT_MAX_CONCURRENT,
+            load_error: None,
         }
     }
 }
@@ -325,6 +327,7 @@ fn shared_byok_view_from_config(cfg: &SharedByokConfig) -> SharedByokViewState {
         },
         min_usable_accounts: cfg.min_usable_accounts,
         max_concurrent: cfg.max_concurrent.max(1),
+        load_error: None,
     }
 }
 
@@ -348,15 +351,36 @@ fn gui_shared_byok_path() -> PathBuf {
     gui_shared_byok_path_in(&default_config_dir())
 }
 
-fn load_shared_byok_raw() -> Option<SharedByokConfig> {
-    ensure_shared_byok_config(&gui_shared_byok_path()).ok()
+fn shared_byok_view_from_result(res: &Result<SharedByokConfig, String>) -> SharedByokViewState {
+    match res {
+        Ok(cfg) => shared_byok_view_from_config(cfg),
+        Err(err) => SharedByokViewState {
+            enabled: false,
+            load_error: Some(err.clone()),
+            ..SharedByokViewState::default()
+        },
+    }
+}
+
+fn load_shared_byok_raw_at(path: &Path) -> Result<SharedByokConfig, String> {
+    ensure_shared_byok_config(path).map_err(|e| {
+        format!(
+            "공용 BYOK 설정 파일(teamproxy-byok.json)을 읽지 못했습니다: {}",
+            redact_log_line(&e.to_string())
+        )
+    })
+}
+
+fn load_shared_byok_raw() -> Result<SharedByokConfig, String> {
+    load_shared_byok_raw_at(&gui_shared_byok_path())
+}
+
+fn load_shared_byok_view_state_at(path: &Path) -> SharedByokViewState {
+    shared_byok_view_from_result(&load_shared_byok_raw_at(path))
 }
 
 pub fn load_shared_byok_view_state() -> SharedByokViewState {
-    load_shared_byok_raw()
-        .as_ref()
-        .map(shared_byok_view_from_config)
-        .unwrap_or_default()
+    load_shared_byok_view_state_at(&gui_shared_byok_path())
 }
 
 #[derive(Debug, Clone)]
@@ -2393,7 +2417,7 @@ pub fn build_instant_offline_detail(pool: PoolKind) -> PoolDetailSnapshot {
         .unwrap_or_else(|| TeamProxyConfig::create_default(pool));
     let port = cfg.effective_port();
     let (accounts, usable_cnt) = build_accounts_from_offline_config(pool, &cfg_path, &cfg, now);
-    let shared_opt = load_shared_byok_raw();
+    let shared_opt = load_shared_byok_raw().ok();
     let byok_norm = normalize_byok_config_with_shared(cfg.byok.as_ref(), shared_opt.as_ref());
     let byok = ByokViewState {
         enabled: byok_norm.enabled,
@@ -2722,7 +2746,7 @@ async fn probe_single_pool(
 /// pools or OS service queries; typically completes in 2–45ms).
 pub async fn fetch_selected_pool_snapshot(pool: PoolKind) -> (PoolOverview, PoolDetailSnapshot) {
     let now = now_ms();
-    let shared_raw = load_shared_byok_raw();
+    let shared_raw = load_shared_byok_raw().ok();
     let (overview, detail_opt) = probe_single_pool(pool, true, now, shared_raw.as_ref()).await;
     (
         overview,
@@ -2734,11 +2758,9 @@ pub async fn fetch_selected_pool_snapshot(pool: PoolKind) -> (PoolOverview, Pool
 /// subprocesses (`install` status is fetched separately on boot and on the Install tab).
 pub async fn fetch_dashboard_snapshot(selected_pool: PoolKind) -> DashboardSnapshot {
     let now = now_ms();
-    let shared_raw = load_shared_byok_raw();
-    let shared_byok = shared_raw
-        .as_ref()
-        .map(shared_byok_view_from_config)
-        .unwrap_or_default();
+    let shared_res = load_shared_byok_raw();
+    let shared_byok = shared_byok_view_from_result(&shared_res);
+    let shared_raw = shared_res.ok();
     let futs = PoolKind::ALL.iter().map(|&pool| {
         probe_single_pool(pool, pool == selected_pool, now, shared_raw.as_ref())
     });
@@ -7060,6 +7082,51 @@ mod tests {
             gui_shared_byok_path_in(&plain_dir.0),
             shared_byok_path_in_dir(&plain_dir.0)
         );
+    }
+
+    #[test]
+    fn shared_byok_broken_file_surfaces_load_error_and_valid_file_keeps_0600() {
+        let dir = TempDirGuard(create_unique_private_dir(&private_temp_root(), "tp-gui-shared-byok").unwrap());
+        let broken = dir.0.join("broken-byok.json");
+        std::fs::write(&broken, "{not valid json").unwrap();
+
+        let broken_view = load_shared_byok_view_state_at(&broken);
+        assert!(
+            broken_view.load_error.is_some(),
+            "broken teamproxy-byok.json must surface load_error instead of silent defaults"
+        );
+        assert!(!broken_view.enabled, "broken config must not claim shared BYOK is enabled");
+
+        // Fresh file creation writes a valid master key with 0600 permissions on Unix.
+        let fresh = dir.0.join("teamproxy-byok.json");
+        let fresh_view = load_shared_byok_view_state_at(&fresh);
+        assert!(fresh_view.load_error.is_none());
+        assert!(fresh_view.enabled);
+        assert!(fresh_view.has_key);
+        assert!(fresh_view.api_key.starts_with("byok-"));
+        if let Some(mode) = teamproxy_platform::file_mode_bits(&fresh) {
+            assert_eq!(mode, 0o600, "teamproxy-byok.json must be 0600");
+        }
+
+        // shared_byok_view_from_config normalizes blank prefix, zero max_concurrent, and auth fields.
+        let mut cfg = ensure_shared_byok_config(&fresh).unwrap();
+        cfg.prefix = "   ".to_string();
+        cfg.max_concurrent = 0;
+        cfg.enabled = false;
+        let mapped = shared_byok_view_from_config(&cfg);
+        assert!(!mapped.enabled);
+        assert_eq!(mapped.prefix, DEFAULT_BYOK_PREFIX);
+        assert_eq!(mapped.max_concurrent, 1);
+        assert!(!mapped.basic_auth_enabled);
+        assert!(mapped.username.is_empty());
+
+        let authed = set_shared_byok_basic_auth(&fresh, "admin", "s3cr3t-pass").unwrap();
+        let authed_view = shared_byok_view_from_config(&authed);
+        assert!(authed_view.basic_auth_enabled);
+        assert_eq!(authed_view.username, "admin");
+        if let Some(mode) = teamproxy_platform::file_mode_bits(&fresh) {
+            assert_eq!(mode, 0o600, "teamproxy-byok.json must stay 0600 after auth save");
+        }
     }
 
     #[tokio::test]

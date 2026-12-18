@@ -250,7 +250,11 @@ fn shared_byok_card<'a>(
     let p = theme::palette(mode);
     let shared = &state.shared_byok;
 
-    let status_badge = if shared.enabled {
+    let status_badge = if shared.load_error.is_some() {
+        container(text("설정 오류").size(12).color(p.danger))
+            .padding([5, 11])
+            .style(theme::badge_style(p.danger_soft, p.danger))
+    } else if shared.enabled {
         container(text("6개 풀 기본 ON").size(12).color(p.success))
             .padding([5, 11])
             .style(theme::badge_style(p.success_soft, p.success))
@@ -423,33 +427,54 @@ fn shared_byok_card<'a>(
         );
     }
 
-    container(
-        column![
-            card_header,
-            enabled_toggle,
-            rule::horizontal(1).style(theme::divider_style(mode)),
+    let mut card_col = column![card_header].spacing(11);
+    if let Some(err_text) = shared_byok_load_error_notice(shared) {
+        card_col = card_col.push(
+            container(
+                text(err_text)
+                    .size(12)
+                    .color(p.danger)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+            )
+            .width(Length::Fill)
+            .padding([10, 14])
+            .style(theme::alert_box_style(p.danger_soft, p.danger)),
+        );
+    }
+    card_col = card_col
+        .push(enabled_toggle)
+        .push(rule::horizontal(1).style(theme::divider_style(mode)))
+        .push(
             text("공통 마스터 키 (6개 풀 공용 · x-api-key / Authorization: Bearer)")
                 .size(12)
                 .color(p.text_muted),
-            master_key_box,
-            rule::horizontal(1).style(theme::divider_style(mode)),
-            auth_header,
+        )
+        .push(master_key_box)
+        .push(rule::horizontal(1).style(theme::divider_style(mode)))
+        .push(auth_header)
+        .push(
             text("비밀번호는 해시로 저장합니다. 저장에 실패하면 입력한 내용을 유지합니다.")
                 .size(11)
                 .color(p.text_dim),
-            auth_controls,
-            rule::horizontal(1).style(theme::divider_style(mode)),
+        )
+        .push(auth_controls)
+        .push(rule::horizontal(1).style(theme::divider_style(mode)))
+        .push(
             text("6개 풀 통일 접속 주소 (http://127.0.0.1:3456~3461/byok/v1)")
                 .size(12)
                 .color(p.text_muted),
-            urls_col,
-        ]
-        .spacing(11),
-    )
+        )
+        .push(urls_col);
+
+    container(card_col)
     .width(Length::Fill)
     .padding(22)
     .style(theme::card_style(mode))
     .into()
+}
+
+fn shared_byok_load_error_notice(shared: &crate::backend::SharedByokViewState) -> Option<&str> {
+    shared.load_error.as_deref().filter(|s| !s.trim().is_empty())
 }
 
 /// A key or URL beside buttons: fills only the width the buttons leave and wraps there (mid-token
@@ -510,6 +535,17 @@ mod tests {
         st.detail.byok.has_key = true;
         st.detail.byok.api_key = String::new();
         st.detail.remote.client_url = Some("https://host.ts.net:8444".to_string());
+        let _ = view(&st);
+    }
+
+    #[test]
+    fn shared_byok_card_surfaces_load_error_banner() {
+        let mut st = AppState::initial();
+        assert_eq!(shared_byok_load_error_notice(&st.shared_byok), None);
+        st.shared_byok.enabled = false;
+        st.shared_byok.load_error = Some("공용 BYOK 설정 파일을 읽지 못했습니다: expected value".into());
+        assert!(shared_byok_load_error_notice(&st.shared_byok)
+            .is_some_and(|s| s.contains("읽지 못했습니다")));
         let _ = view(&st);
     }
 }
