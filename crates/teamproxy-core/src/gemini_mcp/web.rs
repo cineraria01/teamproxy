@@ -2211,6 +2211,9 @@ impl GeminiWeb {
         for acc in &targets {
             let started_at_ms = crate::config::now_ms();
             if acc.email_sha256.trim().is_empty() {
+                if selector.is_none() {
+                    continue;
+                }
                 let msg = "사용량을 읽지 못함(로그인 이메일 미확인)".to_string();
                 let mut u = AccountUsage::default();
                 u.apply_query_err(msg.clone());
@@ -2303,14 +2306,18 @@ impl GeminiWeb {
             }
         }
 
-        let updated_registry = match &self.accounts_path {
-            Some(path) => AccountsRegistry::update_usages_at(path, &updates)?,
-            None => {
-                let now = crate::config::now_ms();
-                for update in &updates {
-                    registry.apply_usage_update(update.clone(), now);
+        let updated_registry = if updates.is_empty() {
+            registry
+        } else {
+            match &self.accounts_path {
+                Some(path) => AccountsRegistry::update_usages_at(path, &updates)?,
+                None => {
+                    let now = crate::config::now_ms();
+                    for update in &updates {
+                        registry.apply_usage_update(update.clone(), now);
+                    }
+                    registry
                 }
-                registry
             }
         };
 
@@ -5335,5 +5342,55 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(ok.thread, ThreadKind::New);
+    }
+
+    #[tokio::test]
+    async fn full_usage_refresh_skips_unconfirmed_email_while_explicit_selector_reports_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg_path = dir.path().join("gemini-web-accounts.json");
+        let fake = Fake::new("multiOk");
+        let web = GeminiWeb::with_transport(fake.transport.clone())
+            .with_accounts_path(reg_path.clone());
+        let scanned = within("seed accounts", web.scan_accounts(false)).await.unwrap();
+        assert!(scanned.registry.accounts.len() >= 2);
+
+        // Clear Profile B's email_sha256 to simulate an unconfirmed login email, and remove its
+        // prior usage so we can confirm full refresh skips it cleanly without recording an error.
+        let mut reg = AccountsRegistry::read(&reg_path).unwrap().unwrap();
+        let unconfirmed_pid = reg.accounts[1].profile_id.clone();
+        reg.accounts[1].email_sha256.clear();
+        reg.accounts[1].usage = None;
+        reg.accounts.truncate(2);
+        AccountsRegistry::write(&reg_path, &reg).unwrap();
+
+        // 1. Full refresh (`account: None`): skips unconfirmed-email account completely.
+        let full = within("full usage refresh", web.refresh_usage(None, false))
+            .await
+            .unwrap();
+        assert_eq!(full.total, 1, "unconfirmed email account must be excluded from full refresh");
+        assert_eq!(full.updated, 1);
+        assert_eq!(full.failed, 0);
+        assert_eq!(full.results.len(), 1);
+        assert_eq!(full.results[0].account.profile_id, reg.accounts[0].profile_id);
+        assert!(
+            full.registry.resolve(&unconfirmed_pid).unwrap().usage.is_none(),
+            "skipped account must not get a failure usage entry"
+        );
+
+        // 2. Explicit selector (`account: Some(...)`): reports explicit failure.
+        let explicit = within(
+            "explicit unconfirmed usage refresh",
+            web.refresh_usage(Some(&unconfirmed_pid), false),
+        )
+        .await
+        .unwrap();
+        assert_eq!(explicit.total, 1);
+        assert_eq!(explicit.updated, 0);
+        assert_eq!(explicit.failed, 1);
+        assert!(!explicit.results[0].ok);
+        assert_eq!(
+            explicit.results[0].error.as_deref(),
+            Some("사용량을 읽지 못함(로그인 이메일 미확인)")
+        );
     }
 }
