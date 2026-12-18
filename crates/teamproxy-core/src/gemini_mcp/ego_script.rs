@@ -30,12 +30,12 @@
 
 /// Stand-in for the base64 JSON input (replaced exactly once).
 pub(crate) const INPUT_SLOT: &str = "__TEAMPROXY_GEMINI_EGO_INPUT__";
-/// Prefix of the one result line the script prints.
-pub(crate) const RESULT_MARK: &str = "TEAMPROXY_GEMINI_EGO_RESULT ";
+/// Prefix of the one result line the script prints (followed by the per-run random nonce + `" "`).
+pub(crate) const RESULT_MARK_PREFIX: &str = "TEAMPROXY_GEMINI_EGO_RESULT:";
 /// Name of the Agent-owned TaskSpace used for the default Gemini profile.
 pub const SPACE_NAME: &str = "TeamProxy Gemini";
 
-pub(crate) const EGO_SCRIPT: &str = r#"const MARK = "TEAMPROXY_GEMINI_EGO_RESULT ";
+pub(crate) const EGO_SCRIPT: &str = r#"const MARK_PREFIX = "TEAMPROXY_GEMINI_EGO_RESULT:";
 const ORIGIN = "https://gemini.google.com";
 const UPLOAD_URL = "https://push.clients6.google.com/upload/";
 const ISLANDS_ASSET_PREFIX = "https://www.gstatic.com/bg3/boq-bard-web/islands/assets/";
@@ -43,7 +43,8 @@ const EXECUTE_QUERY_SUFFIX = "/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery";
 const SPACE = "TeamProxy Gemini";
 const PAGES = ["/agent", "/app"];
 
-const emit = (result) => console.log("\n" + MARK + JSON.stringify(result));
+const emit = (result, nonce) =>
+  console.log("\n" + MARK_PREFIX + String(nonce || "") + " " + JSON.stringify(result));
 
 const decode = (b64) =>
   typeof Buffer !== "undefined"
@@ -642,10 +643,13 @@ async function run(input) {
 }
 
 let result;
+let nonce = "";
 try {
-  result = await run(JSON.parse(decode("__TEAMPROXY_GEMINI_EGO_INPUT__")));
+  const parsed = JSON.parse(decode("__TEAMPROXY_GEMINI_EGO_INPUT__"));
+  if (parsed && typeof parsed.resultNonce === "string") nonce = parsed.resultNonce;
+  result = await run(parsed);
 } catch (e) {
   result = failure(e);
 }
-emit(result);
+emit(result, nonce);
 "#;

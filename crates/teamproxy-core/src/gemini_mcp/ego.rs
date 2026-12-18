@@ -765,7 +765,7 @@ impl EgoTransport {
 
     /// One bounded `ego-browser nodejs` run of the fixed script; the result line only.
     async fn run(&self, input: &EgoInput<'_>, limit: Duration) -> Result<EgoResult, GeminiError> {
-        let script = build_script(input)?;
+        let (script, expected_mark) = build_script(input)?;
         let asked = tokio::time::Instant::now();
         let _one_at_a_time = {
             #[cfg(test)]
@@ -825,9 +825,17 @@ impl EgoTransport {
         let io = async {
             let mut write = std::pin::pin!(write);
             let mut write_done = false;
-            let mut out_fut = std::pin::pin!(read_stream_until_result(&mut stdout, self.max_output));
+            let mut out_fut = std::pin::pin!(read_stream_until_result(
+                &mut stdout,
+                self.max_output,
+                &expected_mark,
+            ));
             let mut out_done = false;
-            let mut err_fut = std::pin::pin!(read_stream_until_result(&mut stderr, self.max_output));
+            let mut err_fut = std::pin::pin!(read_stream_until_result(
+                &mut stderr,
+                self.max_output,
+                &expected_mark,
+            ));
             let mut err_done = false;
             loop {
                 tokio::select! {
@@ -963,10 +971,11 @@ impl Drop for ChildTreeGuard {
 }
 
 /// Incrementally reads one output stream line-by-line up to `cap` bytes, returning immediately on
-/// the first complete valid result line without waiting for EOF.
+/// the last complete valid result line in a chunk without waiting for EOF.
 async fn read_stream_until_result<R: tokio::io::AsyncRead + Unpin>(
     stream: &mut Option<R>,
     cap: u64,
+    expected_mark: &str,
 ) -> Result<Option<EgoResult>, GeminiError> {
     let Some(reader) = stream.as_mut() else {
         return Ok(None);
@@ -978,7 +987,7 @@ async fn read_stream_until_result<R: tokio::io::AsyncRead + Unpin>(
         let n = match reader.read(&mut chunk).await {
             Ok(0) => {
                 if !line_buf.is_empty() {
-                    if let Some(res) = parse_result_line(&line_buf) {
+                    if let Some(res) = parse_result_line(&line_buf, expected_mark) {
                         return Ok(Some(res));
                     }
                 }
@@ -992,15 +1001,20 @@ async fn read_stream_until_result<R: tokio::io::AsyncRead + Unpin>(
             return Err(GeminiError::UnknownFormat("EGO 응답 크기"));
         }
         let mut slice = &chunk[..n];
+        let mut completed_lines: Vec<Vec<u8>> = Vec::new();
         while let Some(nl) = slice.iter().position(|&b| b == b'\n') {
             line_buf.extend_from_slice(&slice[..nl]);
-            if let Some(res) = parse_result_line(&line_buf) {
-                return Ok(Some(res));
-            }
-            line_buf.clear();
+            completed_lines.push(std::mem::take(&mut line_buf));
             slice = &slice[nl + 1..];
         }
         line_buf.extend_from_slice(slice);
+        if let Some(res) = completed_lines
+            .iter()
+            .rev()
+            .find_map(|line| parse_result_line(line, expected_mark))
+        {
+            return Ok(Some(res));
+        }
     }
 }
 
@@ -1030,11 +1044,22 @@ async fn stream_at_eof_briefly<R: tokio::io::AsyncRead + Unpin>(stream: Option<&
     .unwrap_or(false)
 }
 
-fn parse_result_line(line: &[u8]) -> Option<EgoResult> {
+fn parse_result_line(line: &[u8], expected_mark: &str) -> Option<EgoResult> {
     let trimmed = line.strip_suffix(b"\r").unwrap_or(line);
     let text = String::from_utf8_lossy(trimmed);
-    let payload = text.strip_prefix(script::RESULT_MARK)?;
+    let payload = text.strip_prefix(expected_mark)?;
     serde_json::from_str(payload).ok()
+}
+
+/// Scans `out` from the end for the last valid `EgoResult` JSON line matching `expected_mark`.
+#[cfg(test)]
+fn parse_result(out: &[u8], expected_mark: &str) -> Option<EgoResult> {
+    let text = String::from_utf8_lossy(out);
+    text.lines().rev().find_map(|l| {
+        let trimmed = l.strip_suffix('\r').unwrap_or(l);
+        let payload = trimmed.strip_prefix(expected_mark)?;
+        serde_json::from_str(payload).ok()
+    })
 }
 
 /// The Gemini page answered without a signed-in context.
@@ -1052,10 +1077,28 @@ fn is_ego_code(code: &str) -> bool {
         .is_some_and(|rest| !rest.is_empty() && rest.len() <= 64 && rest.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'))
 }
 
-/// The fixed script with the request in its one slot (base64 JSON).
-fn build_script(input: &EgoInput<'_>) -> Result<String, GeminiError> {
-    let json = serde_json::to_vec(input).map_err(|_| GeminiError::InvalidRequest(NOT_ALLOWED.into()))?;
-    Ok(script::EGO_SCRIPT.replacen(script::INPUT_SLOT, &STANDARD.encode(json), 1))
+/// Envelope combining [`EgoInput`] with a fresh per-run random nonce bound to the result line.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EgoScriptEnvelope<'a> {
+    #[serde(flatten)]
+    input: &'a EgoInput<'a>,
+    result_nonce: &'a str,
+}
+
+/// The fixed script with the request + fresh per-run result nonce in its one slot (base64 JSON),
+/// returning `(script, expected_result_mark)`.
+fn build_script(input: &EgoInput<'_>) -> Result<(String, String), GeminiError> {
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    let expected_mark = format!("{}{nonce} ", script::RESULT_MARK_PREFIX);
+    let envelope = EgoScriptEnvelope {
+        input,
+        result_nonce: &nonce,
+    };
+    let json = serde_json::to_vec(&envelope)
+        .map_err(|_| GeminiError::InvalidRequest(NOT_ALLOWED.into()))?;
+    let built = script::EGO_SCRIPT.replacen(script::INPUT_SLOT, &STANDARD.encode(json), 1);
+    Ok((built, expected_mark))
 }
 
 /// Valid RPC path prefix: `[/<segments>]/_/BardChatUi` (what the page parser produces).
@@ -2115,9 +2158,30 @@ pub(crate) mod fake {
             stdout.write_all(noise.as_bytes()).unwrap();
         }
         let out: &mut dyn std::io::Write = if stream == "stdout" || stream.is_empty() { &mut stdout } else { &mut stderr };
+        let nonce = input
+            .as_ref()
+            .and_then(|v| v["resultNonce"].as_str())
+            .unwrap_or("");
+        let real_mark = format!("{}{nonce} ", script::RESULT_MARK_PREFIX);
+        if scenario == "spoofed_prefix" {
+            writeln!(
+                out,
+                "\nTEAMPROXY_GEMINI_EGO_RESULT {{\"kind\":\"ok\",\"status\":999,\"body\":\"spoofed\"}}"
+            )
+            .unwrap();
+            writeln!(
+                out,
+                "TEAMPROXY_GEMINI_EGO_RESULT:wrongnonce {{\"kind\":\"ok\",\"status\":998,\"body\":\"wrong-nonce\"}}"
+            )
+            .unwrap();
+            writeln!(out, "{real_mark}not-json-noise").unwrap();
+            writeln!(out, "{real_mark}{{\"kind\":\"ok\",\"status\":201,\"body\":\"real\"}}").unwrap();
+            out.flush().unwrap();
+            return 0;
+        }
         match answer {
             // The harness may have printed `test … ` without a newline: start a fresh line.
-            Some(ref a) => writeln!(out, "\nego-browser log line\n{}{a}", script::RESULT_MARK).unwrap(),
+            Some(ref a) => writeln!(out, "\nego-browser log line\n{real_mark}{a}").unwrap(),
             None => writeln!(out, "\nno result here").unwrap(),
         }
         out.flush().unwrap();
@@ -2277,7 +2341,8 @@ mod tests {
             nav_timeout_ms: 1,
             after_usage: None,
         };
-        let back = received_input(&build_script(&input).unwrap()).unwrap();
+        let (built, _mark) = build_script(&input).unwrap();
+        let back = received_input(&built).unwrap();
         assert_eq!(back["path"], "/agent");
     }
 
@@ -2316,7 +2381,7 @@ mod tests {
         let s = script::EGO_SCRIPT;
         assert_eq!(s.matches(script::INPUT_SLOT).count(), 1);
         assert!(s.contains(&format!("decode(\"{}\")", script::INPUT_SLOT)), "slot sits inside a string literal");
-        assert!(s.contains(&format!("const MARK = \"{}\";", script::RESULT_MARK)));
+        assert!(s.contains(&format!("const MARK_PREFIX = \"{}\";", script::RESULT_MARK_PREFIX)));
         assert!(s.contains("const ORIGIN = \"https://gemini.google.com\";"));
         assert!(s.contains(&format!("const UPLOAD_URL = \"{UPLOAD_URL}\";")));
         assert!(s.contains(&format!("const SPACE = \"{SPACE_NAME}\";")));
@@ -2384,9 +2449,14 @@ mod tests {
             nav_timeout_ms: 5,
             after_usage: None,
         };
-        let built = build_script(&input).unwrap();
+        let (built, mark1) = build_script(&input).unwrap();
+        let (_built2, mark2) = build_script(&input).unwrap();
+        assert_ne!(mark1, mark2, "each build_script call must emit a distinct per-run nonce");
+        assert!(mark1.starts_with(script::RESULT_MARK_PREFIX));
         let back = received_input(&built).expect("only the slot changed, and only to base64");
         assert_eq!(back["body"], hostile);
+        let nonce = back["resultNonce"].as_str().expect("resultNonce present in input JSON");
+        assert_eq!(mark1, format!("{}{nonce} ", script::RESULT_MARK_PREFIX));
         assert!(!built.contains("process.exit"));
     }
 
@@ -2770,6 +2840,37 @@ mod tests {
             !teamproxy_platform::is_process_alive(gc_pid)
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn spoofed_static_prefix_and_wrong_nonce_lines_are_ignored() {
+        let fake = Fake::new("spoofed_prefix");
+        let transport = fake
+            .transport
+            .clone()
+            .with_process_lock(std::sync::Arc::new(tokio::sync::Mutex::new(())));
+        let resp = within("spoofed prefix test", transport.send(&page_request()))
+            .await
+            .expect("real nonce-tagged result line should succeed");
+        assert_eq!(resp.status, 201, "must ignore spoofed static/wrong-nonce prefix");
+        assert_eq!(resp.body, "real");
+
+        // Direct `parse_result` check: reverse scan picks the last valid JSON line matching mark
+        // and skips earlier malformed or non-matching lines.
+        let mark = "TEAMPROXY_GEMINI_EGO_RESULT:abc123 ";
+        let out = format!(
+            "TEAMPROXY_GEMINI_EGO_RESULT {{\"kind\":\"ok\",\"status\":999,\"body\":\"static\"}}\n\
+             {mark}{{\"kind\":\"ok\",\"status\":200,\"body\":\"earlier\"}}\n\
+             {mark}not-valid-json\n\
+             {mark}{{\"kind\":\"ok\",\"status\":201,\"body\":\"final\"}}\n"
+        );
+        match parse_result(out.as_bytes(), mark) {
+            Some(EgoResult::Ok { status, body, .. }) => {
+                assert_eq!(status, 201);
+                assert_eq!(body, "final");
+            }
+            _ => panic!("expected final valid EgoResult::Ok"),
+        }
     }
 
     #[tokio::test]
