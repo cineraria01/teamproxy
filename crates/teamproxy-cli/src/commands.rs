@@ -5004,6 +5004,25 @@ fn has_any_remaining_pool_link(bin_dir: &Path) -> bool {
         .any(|alias| pool_link_path(bin_dir, alias).symlink_metadata().is_ok())
 }
 
+/// Returns `true` only when `file_path` is a direct child inside `dir` (comparing canonicalized
+/// parent directories when available so `TEAMPROXY_BYOK_CONFIG` pointing outside `--config-dir`
+/// is never deleted by `uninstall --purge` — audit #11 / #44).
+fn is_direct_child_of_dir(file_path: &Path, dir: &Path) -> bool {
+    if file_path.file_name().is_none() {
+        return false;
+    }
+    let Some(parent) = file_path.parent() else {
+        return false;
+    };
+    if parent == dir {
+        return true;
+    }
+    match (std::fs::canonicalize(parent), std::fs::canonicalize(dir)) {
+        (Ok(cp), Ok(cd)) => cp == cd,
+        _ => false,
+    }
+}
+
 fn has_any_remaining_pool_config(cfg_dir: &Path) -> bool {
     PoolKind::ALL
         .iter()
@@ -5406,11 +5425,13 @@ fn cmd_uninstall(args: &[String]) -> i32 {
         link_failures.push(format!("{SELF_LINK_NAME}: 링크 제거 실패"));
     }
 
-    // When `--purge` leaves zero pool config files in `cfg_dir`, also clean up the shared BYOK file.
+    // When `--purge` leaves zero pool config files in `cfg_dir`, also clean up the shared BYOK
+    // file ONLY if it actually lives inside `cfg_dir` (never delete an external file pointed to
+    // by `TEAMPROXY_BYOK_CONFIG` — audit #11 / #44).
     let mut shared_byok_removed = false;
     if purge && !has_any_remaining_pool_config(&cfg_dir) {
         let shared_byok_path = shared_byok_path_in(&cfg_dir);
-        if shared_byok_path.exists() {
+        if is_direct_child_of_dir(&shared_byok_path, &cfg_dir) && shared_byok_path.exists() {
             match std::fs::remove_file(&shared_byok_path) {
                 Ok(()) => shared_byok_removed = true,
                 Err(e) => link_failures.push(format!("shared-byok: {e}")),

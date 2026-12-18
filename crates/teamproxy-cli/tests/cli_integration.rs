@@ -3344,3 +3344,48 @@ fn install_and_cli_install_fail_immediately_when_shared_install_lock_is_held() {
     let j: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(j["ok"], true, "{j}");
 }
+
+/// 감사 #11 (#44): `TEAMPROXY_BYOK_CONFIG`가 `--config-dir` 바깥의 외부 폴더에 있는
+/// `teamproxy-byok.json`을 가리킨 채 빈 `--config-dir`에 `uninstall --purge`를 실행해도
+/// 외부 공용 BYOK 파일은 절대 삭제되지 않는다.
+#[test]
+fn uninstall_purge_preserves_external_shared_byok_from_env() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let bin_dir = home.join("bin");
+    let cfg_dir = home.join("empty-cfg");
+    let ext_dir = home.join("external-byok");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::create_dir_all(&ext_dir).unwrap();
+
+    let ext_byok = ext_dir.join("teamproxy-byok.json");
+    let content = r#"{"enabled":true,"apiKey":"byok-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","prefix":"/byok","minUsableAccounts":1,"maxConcurrent":2}"#;
+    std::fs::write(&ext_byok, content).unwrap();
+
+    let out = Command::new(bin_path())
+        .args([
+            "uninstall",
+            "--pools",
+            "claude",
+            "--bin-dir",
+            bin_dir.to_str().unwrap(),
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+            "--purge",
+            "--json",
+        ])
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("TEAMPROXY_BYOK_CONFIG", &ext_byok)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["sharedByokRemoved"], json!(false), "{v}");
+    assert!(
+        ext_byok.exists(),
+        "uninstall --purge must never delete an external TEAMPROXY_BYOK_CONFIG file outside --config-dir"
+    );
+    assert_eq!(std::fs::read_to_string(&ext_byok).unwrap(), content);
+}
