@@ -2484,6 +2484,7 @@ fn build_live_pool_overview(
     port: u16,
     tp_json: &Value,
     tc_json: Option<&Value>,
+    is_remote: bool,
 ) -> PoolOverview {
     let raw_accts = tp_json
         .get("accounts")
@@ -2510,7 +2511,11 @@ fn build_live_pool_overview(
         total,
         active_account: active,
         manual_account: manual,
-        pending_upgrade: parse_pending_upgrade(tp_json),
+        pending_upgrade: if is_remote {
+            None
+        } else {
+            parse_pending_upgrade(tp_json)
+        },
         usage: live_usage_summary(tp_json, tc_json),
     }
 }
@@ -2587,7 +2592,8 @@ async fn probe_single_pool(
     };
 
     if let Some((tp_json, tc_json)) = live {
-        let overview = build_live_pool_overview(pool, port, &tp_json, tc_json.as_ref());
+        let overview =
+            build_live_pool_overview(pool, port, &tp_json, tc_json.as_ref(), endpoint.is_remote);
 
         let detail = if detailed {
             let (accounts, active_account, manual_account, usable_cnt, total_reqs) =
@@ -10087,6 +10093,7 @@ mod tests {
             3456,
             &json!({ "accounts": [], "pendingUpgrade": "2.0.41" }),
             None,
+            false,
         );
         assert_eq!(live_with_upgrade.pending_upgrade.as_deref(), Some("2.0.41"));
 
@@ -10095,7 +10102,21 @@ mod tests {
             3456,
             &json!({ "accounts": [], "pendingUpgrade": "" }),
             None,
+            false,
         );
         assert_eq!(live_empty_upgrade.pending_upgrade, None);
+    }
+
+    #[test]
+    fn remote_pool_overview_ignores_remote_pending_upgrade() {
+        let payload = json!({ "accounts": [], "pendingUpgrade": "2.0.41" });
+        let local_ov = build_live_pool_overview(PoolKind::Anthropic, 3456, &payload, None, false);
+        assert_eq!(local_ov.pending_upgrade.as_deref(), Some("2.0.41"));
+
+        let remote_ov = build_live_pool_overview(PoolKind::Anthropic, 3456, &payload, None, true);
+        assert_eq!(
+            remote_ov.pending_upgrade, None,
+            "remote client pool must not surface remote server pendingUpgrade as local restart notice"
+        );
     }
 }
