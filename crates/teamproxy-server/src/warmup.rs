@@ -2160,6 +2160,42 @@ mod tests {
         assert_eq!(up.hits("/backend-api/wham/usage"), 1, "one startup poll, no periodic one");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn startup_lapsed_token_sweep_runs_even_with_warmup_interval_zero() {
+        let up = mock(|req| {
+            if req.target == "/oauth2/token" {
+                reply(
+                    200,
+                    r#"{"access_token":"grok-fresh","refresh_token":"rt-grok-fresh","expires_in":3600}"#,
+                )
+            } else {
+                reply(404, "{}")
+            }
+        })
+        .await;
+        let mut acct = oauth("g", PoolKind::Grok);
+        acct.expires_at = Some(now_ms() - 60_000);
+        let mut cfg = config(PoolKind::Grok, &up.url(""), vec![acct]);
+        cfg.warmup_interval_ms = Some(0);
+        cfg.grok_token_url = Some(up.url("/oauth2/token"));
+        let w = controller(&cfg);
+        let (shut_tx, shut_rx) = watch::channel(false);
+        let started = tokio::time::Instant::now();
+        let handle = w.clone().spawn_background(3_600_000, true, shut_rx);
+        wait_until("startup lapsed-token refresh", || up.hits("/oauth2/token") > 0).await;
+        let elapsed = started.elapsed();
+        let _ = shut_tx.send(true);
+        within("background loop stopping on shutdown", handle).await.unwrap();
+        assert!(
+            elapsed < Duration::from_secs(60),
+            "lapsed-token sweep must run at startup rather than waiting for the periodic sweep (elapsed={elapsed:?})"
+        );
+        assert_eq!(up.hits("/oauth2/token"), 1, "startup sweep must refresh the lapsed OAuth token");
+        let live = w.am.list_all_accounts()[0].clone();
+        assert_eq!(live.credential, "grok-fresh");
+        assert_eq!(live.refresh_token.as_deref(), Some("rt-grok-fresh"));
+    }
+
     #[tokio::test]
     async fn a_reload_caller_hanging_up_never_strands_the_pass_holding_a_refresh_lock() {
         // The token answer is held until the caller has hung up.
