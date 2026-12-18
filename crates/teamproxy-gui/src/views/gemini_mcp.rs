@@ -37,6 +37,9 @@ const RELAY_HINT: &str =
     "Antigravity 대화에서 /gemini-web 으로 켜고 /gemini-web-off 로 끌 수 있습니다. 추론 강도는 /gemini-web-effort <값> 으로 바꿉니다.";
 const RELAY_DEFAULT_ON_HINT: &str = "항상 중계가 켜져 있어 모든 새 Antigravity 대화(자동 실행 포함)가 Gemini 웹으로 중계되며 동시 실행은 한 번에 하나씩 처리됩니다. 특정 대화만 끄려면 /gemini-web-off를 입력하고, 자동 실행(레인·스크립트)에서 끄려면 TEAMPROXY_GEMINI_RELAY=off로 실행하세요.";
 const RELAY_DEFAULT_NEEDS_INSTALL_HINT: &str = "항상 중계가 켜져 있지만 중계 플러그인이 설치되지 않아 아직 동작하지 않습니다 — 「중계 설치」를 누르세요.";
+const RELAY_DEFAULT_NO_AGY_HINT: &str = "항상 중계가 켜져 있지만 Antigravity CLI(agy)가 설치되지 않아 중계를 사용할 수 없습니다.";
+const RELAY_DEFAULT_STATUS_ERROR_HINT: &str = "항상 중계가 켜져 있지만 중계 플러그인 상태를 확인하지 못했습니다 — 「등록 새로고침」으로 다시 확인하세요.";
+const RELAY_DEFAULT_DISABLED_HINT: &str = "항상 중계가 켜져 있지만 중계 플러그인이 비활성화되어 있습니다 — 「중계 설치」로 다시 켜거나 Antigravity에서 활성화하세요.";
 const ACCOUNTS_SAVING: &str = "계정 설정 저장 중…";
 
 /// How a status line is colored.
@@ -444,7 +447,7 @@ pub(crate) fn card_model_at(ui: &GeminiMcpUi, now_ms: i64) -> CardModel {
     let relay_active = ui
         .relay
         .as_ref()
-        .is_some_and(|r| r.agy_available && r.installed && r.enabled);
+        .is_some_and(|r| r.agy_available && r.status_error.is_none() && r.installed && r.enabled);
     let relay_removable = ui
         .relay
         .as_ref()
@@ -506,7 +509,12 @@ pub(crate) fn card_model_at(ui: &GeminiMcpUi, now_ms: i64) -> CardModel {
             match (relay_active, relay_default_on) {
                 (true, true) => Some(RELAY_DEFAULT_ON_HINT),
                 (true, false) => Some(RELAY_HINT),
-                (false, true) => Some(RELAY_DEFAULT_NEEDS_INSTALL_HINT),
+                (false, true) => Some(match ui.relay.as_ref() {
+                    Some(r) if !r.agy_available => RELAY_DEFAULT_NO_AGY_HINT,
+                    Some(r) if r.status_error.is_some() => RELAY_DEFAULT_STATUS_ERROR_HINT,
+                    Some(r) if r.installed && !r.enabled => RELAY_DEFAULT_DISABLED_HINT,
+                    _ => RELAY_DEFAULT_NEEDS_INSTALL_HINT,
+                }),
                 (false, false) => None,
             }
         } else {
@@ -1453,11 +1461,11 @@ mod tests {
         assert!(on_uninstalled.relay_default_enabled);
         assert_eq!(on_uninstalled.relay_hint, Some(RELAY_DEFAULT_NEEDS_INSTALL_HINT));
 
-        // Installed but disabled plugin + always-relay ON -> still needs-install hint.
+        // Installed but disabled plugin + always-relay ON -> disabled hint.
         ui.relay = Some(sample_relay(true, true, false));
         assert_eq!(
             card_model(&ui).relay_hint,
-            Some(RELAY_DEFAULT_NEEDS_INSTALL_HINT)
+            Some(RELAY_DEFAULT_DISABLED_HINT)
         );
 
         // Active plugin + always-relay ON -> always-relay active hint.
@@ -1483,6 +1491,48 @@ mod tests {
         ui.apply_relay_default_edit(&Ok(on_state));
         assert!(ui.begin_relay_action(GeminiRelayAction::Uninstall));
         assert_eq!(card_model(&ui).relay_hint, None);
+    }
+
+    #[test]
+    fn relay_default_inactive_hint_distinguishes_no_agy_status_error_disabled_and_uninstalled() {
+        let mut ui = GeminiMcpUi::default();
+        ui.relay_default = Some(RelaySessionState {
+            enabled: true,
+            ..Default::default()
+        });
+
+        // 1) agy unavailable
+        ui.relay = Some(sample_relay(false, false, false));
+        let no_agy = card_model(&ui).relay_hint.expect("no-agy hint");
+        assert!(
+            no_agy.contains("Antigravity CLI(agy)가 설치되지 않아 중계를 사용할 수 없습니다"),
+            "unexpected no-agy hint: {no_agy}"
+        );
+
+        // 2) status_error present
+        let mut err_relay = sample_relay(true, false, false);
+        err_relay.status_error = Some("agy plugin list 실패".to_string());
+        ui.relay = Some(err_relay);
+        let err_hint = card_model(&ui).relay_hint.expect("status-error hint");
+        assert!(
+            err_hint.contains("상태를 확인하지 못했습니다"),
+            "unexpected status-error hint: {err_hint}"
+        );
+
+        // 3) installed && !enabled
+        ui.relay = Some(sample_relay(true, true, false));
+        let disabled_hint = card_model(&ui).relay_hint.expect("disabled hint");
+        assert!(
+            disabled_hint.contains("중계 플러그인이 비활성화되어 있습니다"),
+            "unexpected disabled hint: {disabled_hint}"
+        );
+
+        // 4) !installed
+        ui.relay = Some(sample_relay(true, false, false));
+        assert_eq!(
+            card_model(&ui).relay_hint,
+            Some(RELAY_DEFAULT_NEEDS_INSTALL_HINT)
+        );
     }
 
     /// Every string the card can show, over all states.
@@ -1511,6 +1561,9 @@ mod tests {
             RELAY_HINT.to_string(),
             RELAY_DEFAULT_ON_HINT.to_string(),
             RELAY_DEFAULT_NEEDS_INSTALL_HINT.to_string(),
+            RELAY_DEFAULT_NO_AGY_HINT.to_string(),
+            RELAY_DEFAULT_STATUS_ERROR_HINT.to_string(),
+            RELAY_DEFAULT_DISABLED_HINT.to_string(),
             ACCOUNTS_SAVING.to_string(),
             "EGO에서 계정 찾기".to_string(),
             "사용량 새로고침".to_string(),
