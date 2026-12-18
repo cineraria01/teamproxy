@@ -897,27 +897,38 @@ fn trusted_release_version(release: &ReleaseInfo) -> UpdateResult<String> {
 
 /// Compare a fetched release with the running install.
 pub fn evaluate_update(current_version: &str, release: &ReleaseInfo, target: &SelfUpdateTarget) -> UpdateInfo {
+    let trusted_ver = match trusted_release_version(release) {
+        Ok(ver) => ver,
+        Err(err) => {
+            return UpdateInfo {
+                current: current_version.to_string(),
+                latest: release.version.trim().to_string(),
+                update_available: false,
+                supported: false,
+                asset: None,
+                reason: Some(err.message),
+                release: release.clone(),
+            };
+        }
+    };
     let (asset, reason) = match (target, asset_kind_for_target(target)) {
         (SelfUpdateTarget::Unsupported(reason), _) => (None, Some(unsupported_reason_message(*reason).to_string())),
         (_, None) => (None, Some(UNIX_CLI_UNSUPPORTED_MESSAGE.to_string())),
-        (_, Some(kind)) => match trusted_release_version(release) {
-            Err(err) => (None, Some(err.message)),
-            Ok(trusted_ver) => {
-                let name = release_asset_name(&trusted_ver, kind);
-                // The API lists the release's files; the HTML fallback cannot, so it trusts the
-                // canonical name (a missing file then fails at download, before anything is replaced).
-                if release.via_fallback || release.assets.iter().any(|a| a.name == name) {
-                    (Some(name), None)
-                } else {
-                    (None, Some(format!("최신 릴리스 {}에 이 설치 형태용 파일({name})이 없습니다", release.tag)))
-                }
+        (_, Some(kind)) => {
+            let name = release_asset_name(&trusted_ver, kind);
+            // The API lists the release's files; the HTML fallback cannot, so it trusts the
+            // canonical name (a missing file then fails at download, before anything is replaced).
+            if release.via_fallback || release.assets.iter().any(|a| a.name == name) {
+                (Some(name), None)
+            } else {
+                (None, Some(format!("최신 릴리스 {}에 이 설치 형태용 파일({name})이 없습니다", release.tag)))
             }
-        },
+        }
     };
     UpdateInfo {
         current: current_version.to_string(),
-        latest: release.version.clone(),
-        update_available: is_newer_version(current_version, &release.version),
+        update_available: is_newer_version(current_version, &trusted_ver),
+        latest: trusted_ver,
         supported: asset.is_some(),
         asset,
         reason,
@@ -1046,7 +1057,7 @@ async fn stage_into(
 
     Ok(StagedUpdate {
         tag: release.tag.clone(),
-        version: release.version.clone(),
+        version: trusted_version,
         asset_name,
         work_dir: work_dir.to_path_buf(),
         staged_dir,
@@ -2436,8 +2447,20 @@ mod tests {
 
         let target = SelfUpdateTarget::LinuxStaticCli { bin_path: PathBuf::from("/opt/tp/teamproxy"), arch: "x64".into() };
         let info = evaluate_update("2.0.20", &release, &target);
+        assert!(!info.update_available, "mismatched tag/version must not advertise update_available");
         assert!(!info.supported && info.asset.is_none());
         assert!(info.reason.as_deref().is_some_and(|r| r.contains("일치하지 않아")), "{:?}", info.reason);
+
+        // Invalid tag with a newer version must also refuse update_available even on Unsupported target.
+        let mut bad_tag = api_release(&[]);
+        bad_tag.tag = "not-a-tag".to_string();
+        bad_tag.version = "9.9.9".to_string();
+        let bad_info = evaluate_update(
+            "2.0.20",
+            &bad_tag,
+            &SelfUpdateTarget::Unsupported(UnsupportedInstallReason::TempFolder),
+        );
+        assert!(!bad_info.update_available && !bad_info.supported);
 
         let tmp = tempfile::tempdir().unwrap();
         let cfg = test_config("http://127.0.0.1:1");
@@ -2446,6 +2469,41 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind, UpdateFailureKind::Security, "{err}");
         assert!(err.message.contains("일치하지 않아"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn stage_and_evaluate_return_normalized_trusted_version() {
+        let kind = ReleaseAssetKind::LinuxMuslCliTarGz { arch: "x64".into() };
+        let rel = Arc::new(release_fixture(&kind, &[("teamproxy", b"bin-data")]));
+        let rel_srv = rel.clone();
+        let server = mock_server(move |path, _| {
+            if path.ends_with(CHECKSUMS_NAME) {
+                http_ok(&rel_srv.sums)
+            } else if path.ends_with(CHECKSUMS_SIG_NAME) {
+                http_ok(rel_srv.sig.as_bytes())
+            } else if path.ends_with(&rel_srv.asset) {
+                http_ok(&rel_srv.archive)
+            } else {
+                http_status(404)
+            }
+        })
+        .await;
+        let cfg = test_config(&server.base());
+        let mut release = api_release(&[&rel.asset, CHECKSUMS_NAME, CHECKSUMS_SIG_NAME]);
+        release.version = format!("  {VERSION}  ");
+        release.assets.clear();
+        release.via_fallback = true;
+
+        let target = SelfUpdateTarget::LinuxStaticCli { bin_path: PathBuf::from("/opt/tp/teamproxy"), arch: "x64".into() };
+        let info = evaluate_update("2.0.20", &release, &target);
+        assert!(info.update_available && info.supported);
+        assert_eq!(info.latest, VERSION);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let staged = download_and_stage_release(&cfg, &release, kind, tmp.path(), &ignore_progress, no_cancel())
+            .await
+            .unwrap();
+        assert_eq!(staged.version, VERSION);
     }
 
     #[tokio::test]
