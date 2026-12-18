@@ -271,6 +271,10 @@ pub struct EgoTransport {
     /// Test-only deterministic mid-scan `Busy` injection for a specific profile id.
     #[cfg(test)]
     busy_on_profile: Option<String>,
+    /// Test-only dedicated in-process mutex so machine-lock tests are isolated from parallel
+    /// tests holding the shared [`EGO_RUN`] mutex.
+    #[cfg(test)]
+    process_lock: Option<std::sync::Arc<tokio::sync::Mutex<()>>>,
 }
 
 /// The machine-wide EGO run lock: every TeamProxy process on this machine (each Antigravity
@@ -401,6 +405,8 @@ impl EgoTransport {
             run_lock: run_lock_path(),
             #[cfg(test)]
             busy_on_profile: None,
+            #[cfg(test)]
+            process_lock: None,
         }
     }
 
@@ -461,6 +467,17 @@ impl EgoTransport {
     #[cfg(test)]
     pub(crate) fn fail_busy_on_profile(mut self, profile_id: &str) -> Self {
         self.busy_on_profile = Some(profile_id.to_string());
+        self
+    }
+
+    /// Test-only hook: replace the shared in-process [`EGO_RUN`] mutex with a dedicated one so
+    /// cross-process machine file lock tests cannot be masked or blocked by other parallel tests.
+    #[cfg(test)]
+    pub(crate) fn with_process_lock(
+        mut self,
+        lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+    ) -> Self {
+        self.process_lock = Some(lock);
         self
     }
 
@@ -750,11 +767,17 @@ impl EgoTransport {
     async fn run(&self, input: &EgoInput<'_>, limit: Duration) -> Result<EgoResult, GeminiError> {
         let script = build_script(input)?;
         let asked = tokio::time::Instant::now();
-        let _one_at_a_time = match self.busy_wait {
-            None => EGO_RUN.lock().await,
-            Some(wait) => tokio::time::timeout(wait, EGO_RUN.lock())
-                .await
-                .map_err(|_| GeminiError::Busy)?,
+        let _one_at_a_time = {
+            #[cfg(test)]
+            let mutex: &tokio::sync::Mutex<()> = self.process_lock.as_deref().unwrap_or(&EGO_RUN);
+            #[cfg(not(test))]
+            let mutex: &tokio::sync::Mutex<()> = &EGO_RUN;
+            match self.busy_wait {
+                None => mutex.lock().await,
+                Some(wait) => tokio::time::timeout(wait, mutex.lock())
+                    .await
+                    .map_err(|_| GeminiError::Busy)?,
+            }
         };
         // Then this machine's turn (other TeamProxy processes), within what is left of the
         // caller's wait, or this run's own bound when it waits until the turn comes.
@@ -2463,22 +2486,28 @@ mod tests {
 
     #[tokio::test]
     async fn another_process_holding_the_machine_turn_keeps_this_run_from_starting() {
+        let _global_contention = EGO_RUN.lock().await;
         let fake = Fake::new("echo");
+        let transport = fake
+            .transport
+            .clone()
+            .with_process_lock(std::sync::Arc::new(tokio::sync::Mutex::new(())));
         let other = hold_machine_turn(&fake);
         // A bounded caller is told the browser is busy; no ego-browser run, nothing sent.
-        let bounded = fake.transport.clone().busy_wait(Some(NEVER_HAPPENS));
+        let bounded = transport.clone().busy_wait(Some(NEVER_HAPPENS));
         assert_eq!(err_of(within("busy across processes", bounded.send(&page_request())).await), GeminiError::Busy);
         assert!(fake.records().is_empty(), "no run while another process runs");
         // A waiting call that is dropped leaves nothing behind (no run, no lock).
         {
             let req = page_request();
-            let dropped = std::pin::pin!(fake.transport.send(&req));
+            let dropped = std::pin::pin!(transport.send(&req));
             assert!(first_poll_pending(dropped).await, "the call waits for the other process");
         }
         assert!(fake.records().is_empty(), "a dropped waiting call never ran");
-        // An unbounded caller is seen waiting, then runs once after the other process lets go.
+        // An unbounded caller is seen waiting, then runs once after the other process lets go —
+        // even while another parallel test holds the shared `EGO_RUN` mutex.
         let req = page_request();
-        let mut waiting = std::pin::pin!(fake.transport.send(&req));
+        let mut waiting = std::pin::pin!(transport.send(&req));
         assert!(first_poll_pending(waiting.as_mut()).await, "the call waits for the other process");
         assert!(fake.records().is_empty(), "nothing sent while waiting");
         drop(other);
@@ -2486,20 +2515,25 @@ mod tests {
         assert_eq!(resp.status, 201);
         assert_eq!(fake.ops(), ["fetch"], "one run, the request sent once");
         // The finished run let go of the lock too.
-        assert!(teamproxy_platform::try_lock_private_file(&fake.transport.run_lock).unwrap().is_some());
+        assert!(teamproxy_platform::try_lock_private_file(&transport.run_lock).unwrap().is_some());
     }
 
     #[tokio::test]
     async fn a_switch_turned_off_while_another_process_runs_stops_the_run_before_anything_is_sent() {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::Arc;
+        let _global_contention = EGO_RUN.lock().await;
         let fake = Fake::new("echo");
         let other = hold_machine_turn(&fake);
         let on = Arc::new(AtomicBool::new(true));
         let flag = on.clone();
-        let gated = fake.transport.clone().gate(Some(RunGate::new(move || {
-            flag.load(Ordering::SeqCst).then_some(()).ok_or_else(|| "꺼짐".to_string())
-        })));
+        let gated = fake
+            .transport
+            .clone()
+            .with_process_lock(Arc::new(tokio::sync::Mutex::new(())))
+            .gate(Some(RunGate::new(move || {
+                flag.load(Ordering::SeqCst).then_some(()).ok_or_else(|| "꺼짐".to_string())
+            })));
         let req = page_request();
         let mut waiting = std::pin::pin!(gated.send(&req));
         // The call is seen waiting with the switch ON; the user turns it OFF, the other ends.
