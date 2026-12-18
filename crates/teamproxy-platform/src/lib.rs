@@ -3315,7 +3315,10 @@ pub fn cleanup_old_update_files() {
 }
 
 fn cleanup_old_update_files_inner(exe: Option<&Path>, target: &SelfUpdateTarget) {
-    if matches!(target, SelfUpdateTarget::Unsupported(_)) {
+    if matches!(
+        target,
+        SelfUpdateTarget::Unsupported(UnsupportedInstallReason::DevBuild)
+    ) {
         return;
     }
     let replace_paths = self_update_replace_paths(target);
