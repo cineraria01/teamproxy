@@ -359,11 +359,14 @@ impl ByokStats {
 struct SharedByokCache {
     last_bytes: Option<Vec<u8>>,
     parsed: Option<SharedByokConfig>,
+    parse_error: Option<String>,
 }
 
-fn parse_shared_byok_bytes(bytes: &[u8]) -> Option<SharedByokConfig> {
-    let text = std::str::from_utf8(bytes).ok()?;
-    parse_json_text::<SharedByokConfig>(text).ok()
+fn parse_shared_byok_bytes(bytes: &[u8]) -> std::result::Result<SharedByokConfig, String> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|e| redact_log_line(&format!("teamproxy-byok.json UTF-8 error: {e}")))?;
+    parse_json_text::<SharedByokConfig>(text)
+        .map_err(|e| redact_log_line(&format!("teamproxy-byok.json parse error: {e}")))
 }
 
 struct ServerShared {
@@ -460,27 +463,44 @@ impl ServerShared {
     /// Resolve the latest BYOK configuration by comparing raw bytes of the shared BYOK file
     /// against the in-memory cache (deterministic zero-restart hot reload across all pools).
     fn resolve_byok_config(&self) -> (NormalizedByokConfig, Option<SharedByokConfig>) {
+        let (norm, shared_cfg, _) = self.resolve_byok_config_with_error();
+        (norm, shared_cfg)
+    }
+
+    /// Like [`Self::resolve_byok_config`], also returning any read/parse error from
+    /// `teamproxy-byok.json` so control status surfaces never silently hide broken JSON.
+    fn resolve_byok_config_with_error(
+        &self,
+    ) -> (NormalizedByokConfig, Option<SharedByokConfig>, Option<String>) {
         let disk_bytes = match std::fs::read(&self.shared_byok_path) {
             Ok(bytes) => Some(bytes),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-            Err(_) => {
+            Err(err) => {
                 let cached = self.shared_byok_cache.lock().unwrap().parsed.clone();
                 let pool_byok = self.config.read().unwrap().byok.clone();
                 let norm =
                     normalize_byok_config_with_shared(pool_byok.as_ref(), cached.as_ref());
-                return (norm, cached);
+                let read_err = redact_log_line(&format!("teamproxy-byok.json read error: {err}"));
+                return (norm, cached, Some(read_err));
             }
         };
 
-        let (shared_cfg, changed) = {
+        let (shared_cfg, parse_error, changed) = {
             let mut cache = self.shared_byok_cache.lock().unwrap();
             if cache.last_bytes == disk_bytes {
-                (cache.parsed.clone(), false)
+                (cache.parsed.clone(), cache.parse_error.clone(), false)
             } else {
-                let parsed = disk_bytes.as_deref().and_then(parse_shared_byok_bytes);
+                let (parsed, parse_error) = match disk_bytes.as_deref() {
+                    Some(bytes) => match parse_shared_byok_bytes(bytes) {
+                        Ok(cfg) => (Some(cfg), None),
+                        Err(err) => (None, Some(err)),
+                    },
+                    None => (None, None),
+                };
                 cache.last_bytes = disk_bytes;
                 cache.parsed = parsed.clone();
-                (parsed, true)
+                cache.parse_error = parse_error.clone();
+                (parsed, parse_error, true)
             }
         };
 
@@ -489,7 +509,7 @@ impl ServerShared {
         if changed {
             *self.byok_cfg.write().unwrap() = norm.clone();
         }
-        (norm, shared_cfg)
+        (norm, shared_cfg, parse_error)
     }
 
     /// Takes a config read from disk into the live accounts. A disk credential that is a link of
@@ -513,6 +533,7 @@ impl ServerShared {
             let mut cache = self.shared_byok_cache.lock().unwrap();
             cache.last_bytes = disk_bytes;
             cache.parsed = Some(updated.clone());
+            cache.parse_error = None;
         }
         let pool_byok = self.config.read().unwrap().byok.clone();
         let norm = normalize_byok_config_with_shared(pool_byok.as_ref(), Some(updated));
@@ -1293,12 +1314,18 @@ pub async fn start_proxy_server(
     };
 
     let shared_byok_path = config.effective_shared_byok_path_for(config_path.as_deref());
-    let ensured_shared = ensure_shared_byok_config(&shared_byok_path).ok();
+    let ensured_shared = ensure_shared_byok_config(&shared_byok_path);
     let initial_shared_bytes = std::fs::read(&shared_byok_path).ok();
-    let shared_byok = initial_shared_bytes
-        .as_deref()
-        .and_then(parse_shared_byok_bytes)
-        .or(ensured_shared);
+    let (shared_byok, initial_shared_error) = match initial_shared_bytes.as_deref() {
+        Some(bytes) => match parse_shared_byok_bytes(bytes) {
+            Ok(cfg) => (Some(cfg), None),
+            Err(err) => (None, Some(err)),
+        },
+        None => match ensured_shared {
+            Ok(cfg) => (Some(cfg), None),
+            Err(err) => (None, Some(redact_log_line(&format!("{err:#}")))),
+        },
+    };
     let byok_norm = normalize_byok_config_with_shared(config.byok.as_ref(), shared_byok.as_ref());
     let lifecycle_id = Uuid::new_v4().to_string();
     let active_requests = Arc::new(AtomicUsize::new(0));
@@ -1356,6 +1383,7 @@ pub async fn start_proxy_server(
         shared_byok_cache: Mutex::new(SharedByokCache {
             last_bytes: initial_shared_bytes,
             parsed: shared_byok,
+            parse_error: initial_shared_error,
         }),
         byok_stats: ByokStats::default(),
         config_path: config_path.clone(),
@@ -2480,7 +2508,7 @@ async fn handle_teamproxy_control(
 
     // BYOK management endpoints (`/teamproxy/byok/status|enable|disable|rotate` & `/teamproxy/byok/shared/*`)
     if method == Method::GET && path == "/teamproxy/byok/status" {
-        let (byok_norm, _) = shared.resolve_byok_config();
+        let (byok_norm, _, shared_err) = shared.resolve_byok_config_with_error();
         let cfg = shared.config.read().unwrap().clone();
         let port = cfg.effective_port();
         let stored_key = cfg
@@ -2509,13 +2537,14 @@ async fn handle_teamproxy_control(
                 "minUsableAccounts": byok_norm.min_usable_accounts,
                 "maxConcurrent": byok_norm.max_concurrent,
                 "error": byok_norm.error,
+                "sharedError": shared_err,
                 "stats": shared.byok_stats.snapshot(&byok_norm, port),
             }),
         );
     }
 
     if method == Method::GET && path == "/teamproxy/byok/shared/status" {
-        let (_, shared_opt) = shared.resolve_byok_config();
+        let (_, shared_opt, shared_err) = shared.resolve_byok_config_with_error();
         let shared_cfg = shared_opt.unwrap_or(SharedByokConfig {
             enabled: false,
             ..SharedByokConfig::default()
@@ -2540,6 +2569,7 @@ async fn handle_teamproxy_control(
                 "minUsableAccounts": shared_cfg.min_usable_accounts,
                 "maxConcurrent": shared_cfg.max_concurrent,
                 "baseUrl": format_byok_base_url(port, &norm_prefix),
+                "sharedError": shared_err,
             }),
         );
     }
@@ -5874,6 +5904,7 @@ mod tests {
             shared_byok_cache: Mutex::new(SharedByokCache {
                 last_bytes: None,
                 parsed: None,
+                parse_error: None,
             }),
             byok_stats: ByokStats::default(),
             config_path: Some(config_path),

@@ -5390,3 +5390,88 @@ async fn uuidless_apikey_account_rename_preserves_id_and_manual_selection_across
 
     proxy.shutdown(Duration::from_secs(2)).await;
 }
+
+#[tokio::test]
+async fn corrupted_shared_byok_json_is_exposed_as_shared_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let byok_path = tmp.path().join("teamproxy-byok.json");
+    let mut cfg = pool_config(
+        PoolKind::Anthropic,
+        format!("http://127.0.0.1:{}", closed_port()),
+        &["a1"],
+        &tmp,
+    );
+    cfg.shared_byok_config = Some(byok_path.to_string_lossy().into_owned());
+    let ctl = control_client(&cfg);
+    let proxy = start_proxy_server(cfg.clone(), None, false).await.unwrap();
+
+    // 1. Healthy start: `sharedError` is null on both endpoints.
+    for ep in ["/teamproxy/byok/status", "/teamproxy/byok/shared/status"] {
+        let st: Value = ctl
+            .get(format!("{}{ep}", proxy.base_url()))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(st["ok"], true, "{ep}: {st}");
+        assert!(st["sharedError"].is_null(), "{ep} should have no error when healthy: {st}");
+    }
+
+    // 2. Corrupt `teamproxy-byok.json` at runtime: hot reload exposes `sharedError`.
+    let valid_backup = std::fs::read(&byok_path).unwrap();
+    std::fs::write(&byok_path, b"{corrupted-json").unwrap();
+    for ep in ["/teamproxy/byok/status", "/teamproxy/byok/shared/status"] {
+        let st: Value = ctl
+            .get(format!("{}{ep}", proxy.base_url()))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(st["ok"], true, "{ep}: {st}");
+        let err = st["sharedError"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{ep} must expose non-null sharedError for broken JSON: {st}"));
+        assert!(!err.trim().is_empty(), "{ep} sharedError must be non-empty: {st}");
+    }
+
+    // 3. Starting a new server while `teamproxy-byok.json` is already broken also reports `sharedError`.
+    let proxy_boot_broken = start_proxy_server(cfg.clone(), None, false).await.unwrap();
+    for ep in ["/teamproxy/byok/status", "/teamproxy/byok/shared/status"] {
+        let st: Value = ctl
+            .get(format!("{}{ep}", proxy_boot_broken.base_url()))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            st["sharedError"].as_str().is_some_and(|s| !s.trim().is_empty()),
+            "{ep} on broken-at-boot server must expose sharedError: {st}"
+        );
+    }
+    proxy_boot_broken.shutdown(Duration::from_secs(2)).await;
+
+    // 4. Restore valid JSON: `sharedError` clears automatically without restart.
+    std::fs::write(&byok_path, &valid_backup).unwrap();
+    for ep in ["/teamproxy/byok/status", "/teamproxy/byok/shared/status"] {
+        let st: Value = ctl
+            .get(format!("{}{ep}", proxy.base_url()))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            st["sharedError"].is_null(),
+            "{ep} sharedError must clear after restoring valid JSON: {st}"
+        );
+    }
+
+    proxy.shutdown(Duration::from_secs(2)).await;
+}
