@@ -2789,15 +2789,42 @@ pub(crate) enum LockAcquireOutcome {
     AlreadyLocked,
 }
 
-fn self_update_lock_dir() -> PathBuf {
-    #[cfg(test)]
-    {
-        std::env::temp_dir().join(format!("tp-selfupd-locks-{}", std::process::id()))
+fn is_dir_under_temp(dir: &Path) -> bool {
+    let ignore_case = imp::INSTALL_OS == InstallOs::Windows;
+    let temp_dirs = match imp::INSTALL_OS {
+        InstallOs::Macos => temp_dir_candidates(&["TMPDIR"], &["/tmp", "/private/tmp"], true),
+        InstallOs::Linux => temp_dir_candidates(&["TMPDIR"], &["/tmp"], true),
+        InstallOs::Windows => temp_dir_candidates(&["TEMP", "TMP"], &[], true),
+    };
+    let resolved = std::fs::canonicalize(dir).map(|p| strip_windows_verbatim(&p));
+    let matches = |candidate: &Path| {
+        temp_dirs.iter().any(|tmp| path_is_under(candidate, tmp, ignore_case))
+            || (imp::INSTALL_OS == InstallOs::Macos && is_macos_var_folders_temp(candidate))
+    };
+    matches(dir) || resolved.as_deref().is_ok_and(matches)
+}
+
+fn resolve_self_update_lock_dir(
+    dir_in_temp: bool,
+    temp_dir: &Path,
+    config_dir: &Path,
+    pid: u32,
+) -> PathBuf {
+    if dir_in_temp {
+        temp_dir.join(format!("tp-selfupd-locks-{pid}"))
+    } else {
+        config_dir.join("teamproxy").join("locks")
     }
-    #[cfg(not(test))]
-    {
-        default_config_dir().join("teamproxy").join("locks")
-    }
+}
+
+fn self_update_lock_dir_for(dir: &Path) -> PathBuf {
+    let use_temp = cfg!(test) || is_dir_under_temp(dir);
+    resolve_self_update_lock_dir(
+        use_temp,
+        &std::env::temp_dir(),
+        &default_config_dir(),
+        std::process::id(),
+    )
 }
 
 fn self_update_lock_key(dir: &Path) -> u64 {
@@ -2813,7 +2840,7 @@ fn self_update_lock_key(dir: &Path) -> u64 {
 }
 
 fn self_update_lock_path(dir: &Path) -> PathBuf {
-    self_update_lock_dir().join(format!("self-update-{:016x}.lock", self_update_lock_key(dir)))
+    self_update_lock_dir_for(dir).join(format!("self-update-{:016x}.lock", self_update_lock_key(dir)))
 }
 
 /// Try to take the exclusive OS lock on the private lock file `path` (created owner-only when
@@ -2841,7 +2868,7 @@ pub fn try_lock_private_file(path: &Path) -> std::io::Result<Option<PrivateFileL
 
 /// Try to acquire the exclusive inter-process self-update lock for `dir` without blocking.
 pub(crate) fn try_acquire_self_update_lock(dir: &Path) -> std::io::Result<LockAcquireOutcome> {
-    let lock_dir = self_update_lock_dir();
+    let lock_dir = self_update_lock_dir_for(dir);
     create_private_dir_all(&lock_dir).map_err(std::io::Error::other)?;
     match try_lock_private_file(&self_update_lock_path(dir))? {
         Some(lock) => Ok(LockAcquireOutcome::Acquired(SelfUpdateLockGuard { _lock: lock })),
@@ -5311,6 +5338,21 @@ mod self_update_tests {
         assert!(!legacy_leftover.exists());
         assert!(!stamped_leftover.exists());
         assert_eq!(listing(&dir.0), vec!["teamproxy".to_string()]);
+    }
+
+    #[test]
+    fn self_update_lock_dir_uses_temp_for_temp_targets_and_config_dir_otherwise() {
+        let temp_target = fresh_dir("lock-dir-temp");
+        assert!(is_dir_under_temp(&temp_target.0));
+        assert!(!is_dir_under_temp(Path::new("/Applications")));
+        assert_eq!(
+            resolve_self_update_lock_dir(true, Path::new("/tmp"), Path::new("/home/u/.config"), 42),
+            PathBuf::from("/tmp/tp-selfupd-locks-42")
+        );
+        assert_eq!(
+            resolve_self_update_lock_dir(false, Path::new("/tmp"), Path::new("/home/u/.config"), 42),
+            PathBuf::from("/home/u/.config/teamproxy/locks")
+        );
     }
 
     #[test]
