@@ -266,11 +266,44 @@ impl SharedByokConfig {
 
 /// Resolve the shared BYOK configuration file path (`TEAMPROXY_BYOK_CONFIG` or `~/.config/teamproxy-byok.json`).
 pub fn get_shared_byok_path() -> PathBuf {
+    resolve_shared_byok_path(None, None)
+}
+
+/// Resolve the shared BYOK file for a config directory (`TEAMPROXY_BYOK_CONFIG` if set, else `<cfg_dir>/teamproxy-byok.json`).
+pub fn shared_byok_path_in_dir(cfg_dir: &Path) -> PathBuf {
     if let Ok(explicit) = std::env::var(SHARED_BYOK_ENV_VAR) {
         let trimmed = explicit.trim();
         if !trimmed.is_empty() {
             return teamproxy_platform::expand_tilde(trimmed);
         }
+    }
+    cfg_dir.join(SHARED_BYOK_FILENAME)
+}
+
+/// Single source of truth for resolving the shared BYOK configuration file path across server, CLI,
+/// `install`/`doctor`, and GUI:
+/// 1. `pool_cfg.sharedByokConfig` (when set and non-blank)
+/// 2. `TEAMPROXY_BYOK_CONFIG` env var (when set and non-blank)
+/// 3. `<parent(config_path)>/teamproxy-byok.json` (when `config_path` has a non-empty parent dir)
+/// 4. `<default_config_dir>/teamproxy-byok.json`
+pub fn resolve_shared_byok_path(
+    pool_cfg: Option<&TeamProxyConfig>,
+    config_path: Option<&Path>,
+) -> PathBuf {
+    if let Some(explicit) = pool_cfg.and_then(|c| c.shared_byok_config.as_deref()) {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return teamproxy_platform::expand_tilde(trimmed);
+        }
+    }
+    if let Ok(explicit) = std::env::var(SHARED_BYOK_ENV_VAR) {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return teamproxy_platform::expand_tilde(trimmed);
+        }
+    }
+    if let Some(parent) = config_path.and_then(Path::parent).filter(|d| !d.as_os_str().is_empty()) {
+        return parent.join(SHARED_BYOK_FILENAME);
     }
     teamproxy_platform::default_config_dir().join(SHARED_BYOK_FILENAME)
 }
@@ -1720,6 +1753,14 @@ mod tests {
         let mut pool_cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
         pool_cfg.shared_byok_config = Some(path.to_string_lossy().to_string());
         assert_eq!(pool_cfg.effective_shared_byok_path(), path);
+        let custom_cfg_path = dir.path().join("custom").join("teamclaude.json");
+        assert_eq!(pool_cfg.effective_shared_byok_path_for(Some(&custom_cfg_path)), path);
+
+        let plain_cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+        assert_eq!(
+            resolve_shared_byok_path(Some(&plain_cfg), Some(&custom_cfg_path)),
+            dir.path().join("custom").join(SHARED_BYOK_FILENAME)
+        );
     }
 
     #[test]

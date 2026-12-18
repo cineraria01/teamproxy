@@ -22,9 +22,9 @@ use teamproxy_core::auto_update::{
 };
 use teamproxy_core::byok::{
     clear_shared_byok_basic_auth, disable_byok, enable_byok, ensure_shared_byok_config,
-    format_byok_base_url, get_shared_byok_path, normalize_byok_config_with_shared,
-    rotate_byok_key, rotate_shared_byok_key, set_shared_byok_basic_auth, SHARED_BYOK_ENV_VAR,
-    SHARED_BYOK_FILENAME,
+    format_byok_base_url, normalize_byok_config_with_shared, resolve_shared_byok_path,
+    shared_byok_path_in_dir,
+    rotate_byok_key, rotate_shared_byok_key, set_shared_byok_basic_auth,
 };
 use teamproxy_core::cli_tools::{
     detect_all_external_clis, detect_external_cli, detect_external_cli_fast,
@@ -3984,7 +3984,8 @@ async fn cmd_byok(pool: PoolKind, config_path: &Path, args: &[String]) -> Result
             Ok(0)
         }
         "rotate" if is_shared_flag => {
-            let shared_path = get_shared_byok_path();
+            let pool_cfg = load_config(config_path).ok().flatten();
+            let shared_path = resolve_shared_byok_path(pool_cfg.as_ref(), Some(config_path));
             let updated = rotate_shared_byok_key(&shared_path)?;
             let basic_auth_enabled = updated.has_basic_auth();
             let username = if basic_auth_enabled {
@@ -4036,7 +4037,8 @@ async fn cmd_byok(pool: PoolKind, config_path: &Path, args: &[String]) -> Result
         }
         "shared" => match sub2.unwrap_or("status") {
             "status" => {
-                let shared_path = get_shared_byok_path();
+                let pool_cfg = load_config(config_path).ok().flatten();
+                let shared_path = resolve_shared_byok_path(pool_cfg.as_ref(), Some(config_path));
                 let shared = ensure_shared_byok_config(&shared_path)?;
                 let has_shared_key = shared.has_valid_key();
                 let shared_api_key_val = if shared.enabled && has_shared_key {
@@ -4097,7 +4099,8 @@ async fn cmd_byok(pool: PoolKind, config_path: &Path, args: &[String]) -> Result
                 Ok(0)
             }
             "rotate" => {
-                let shared_path = get_shared_byok_path();
+                let pool_cfg = load_config(config_path).ok().flatten();
+                let shared_path = resolve_shared_byok_path(pool_cfg.as_ref(), Some(config_path));
                 let updated = rotate_shared_byok_key(&shared_path)?;
                 let basic_auth_enabled = updated.has_basic_auth();
                 let username = if basic_auth_enabled {
@@ -4133,7 +4136,8 @@ async fn cmd_byok(pool: PoolKind, config_path: &Path, args: &[String]) -> Result
         "auth" => match sub2.unwrap_or("") {
             "set" => {
                 let (user, pass) = read_byok_auth_credentials(args)?;
-                let shared_path = get_shared_byok_path();
+                let pool_cfg = load_config(config_path).ok().flatten();
+                let shared_path = resolve_shared_byok_path(pool_cfg.as_ref(), Some(config_path));
                 let updated = set_shared_byok_basic_auth(&shared_path, &user, &pass)?;
                 let basic_auth_enabled = updated.has_basic_auth();
                 let username = if basic_auth_enabled {
@@ -4159,7 +4163,8 @@ async fn cmd_byok(pool: PoolKind, config_path: &Path, args: &[String]) -> Result
                 Ok(0)
             }
             "clear" => {
-                let shared_path = get_shared_byok_path();
+                let pool_cfg = load_config(config_path).ok().flatten();
+                let shared_path = resolve_shared_byok_path(pool_cfg.as_ref(), Some(config_path));
                 let _updated = clear_shared_byok_basic_auth(&shared_path)?;
                 if as_json {
                     println!(
@@ -4184,7 +4189,7 @@ async fn cmd_byok(pool: PoolKind, config_path: &Path, args: &[String]) -> Result
         },
         "status" => {
             let cfg = load_config(config_path)?.unwrap_or_else(|| TeamProxyConfig::create_default(pool));
-            let shared_path = get_shared_byok_path();
+            let shared_path = cfg.effective_shared_byok_path_for(Some(config_path));
             let shared = ensure_shared_byok_config(&shared_path)?;
             let norm = normalize_byok_config_with_shared(cfg.byok.as_ref(), Some(&shared));
             let base_url = format_byok_base_url(cfg.effective_port(), &norm.prefix);
@@ -4655,10 +4660,7 @@ fn usage_failure(as_json: bool, code: &str, msg: &str) -> i32 {
 /// The shared BYOK file for a config directory: `TEAMPROXY_BYOK_CONFIG` when set, else
 /// `<cfg_dir>/teamproxy-byok.json` (`install --config-dir` / `doctor --config-dir`).
 pub fn shared_byok_path_in(cfg_dir: &Path) -> PathBuf {
-    match std::env::var(SHARED_BYOK_ENV_VAR) {
-        Ok(explicit) if !explicit.trim().is_empty() => teamproxy_platform::expand_tilde(explicit.trim()),
-        _ => cfg_dir.join(SHARED_BYOK_FILENAME),
-    }
+    shared_byok_path_in_dir(cfg_dir)
 }
 
 /// `--config-dir <dir>` (before `--`), else the default config directory.
