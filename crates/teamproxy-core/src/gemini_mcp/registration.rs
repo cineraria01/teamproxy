@@ -725,4 +725,67 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&real_file).unwrap(), "{}", "the target is untouched");
         assert_eq!(std::fs::read_to_string(&sibling).unwrap(), "{\"a\":1}");
     }
+
+    #[test]
+    fn concurrent_register_and_unregister_preserve_other_servers_and_valid_json() {
+        use std::sync::{Arc, Barrier};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = cfg_path(dir.path());
+        let exe = exe(dir.path());
+        let other_entry = json!({
+            "command": "/usr/local/bin/other-mcp",
+            "args": ["--serve"],
+            "env": { "API_TOKEN": "keep-this-token-intact" }
+        });
+        let extra = json!({ "keep": true, "nested": [1, 2, 3] });
+        put(
+            &path,
+            &serde_json::to_string_pretty(&json!({
+                "mcpServers": {
+                    "other-mcp": other_entry
+                },
+                "extraSetting": extra
+            }))
+            .unwrap(),
+        );
+
+        let workers = 6;
+        let rounds = 8;
+        let barrier = Arc::new(Barrier::new(workers));
+        let mut handles = Vec::with_capacity(workers);
+        for idx in 0..workers {
+            let p = path.clone();
+            let e = exe.clone();
+            let b = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                for r in 0..rounds {
+                    if (idx + r) % 2 == 0 {
+                        register(&p, &e).expect("concurrent register must succeed");
+                    } else {
+                        unregister(&p).expect("concurrent unregister must succeed");
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("worker thread must not panic");
+        }
+
+        let raw = std::fs::read_to_string(&path).expect("config file must remain readable");
+        let parsed: Value = serde_json::from_str(&raw).expect("config file must remain valid JSON");
+        assert_eq!(parsed["mcpServers"]["other-mcp"], other_entry);
+        assert_eq!(parsed["extraSetting"], extra);
+        let st = status(&path, &exe).expect("status must parse after concurrent contention");
+        let has_ours = parsed["mcpServers"].get(SERVER_NAME).is_some();
+        assert_eq!(
+            st,
+            if has_ours {
+                Registration::Registered { current: true, disabled: false }
+            } else {
+                Registration::Missing
+            }
+        );
+    }
 }
