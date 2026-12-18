@@ -41,7 +41,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use teamproxy_core::account_manager::{
     AccountManager, AccountMetaChange, AccountMetaEvent, AcquireFailureReason, AgyOAuthClientPair,
-    ResetCreditEligibility, ResetCreditRedeemResult, TokenRefreshEvent,
+    ResetCreditEligibility, ResetCreditRedeemResult, TokenSavePlan, TokenSaveRound,
     ANTHROPIC_MODEL_NOT_FOUND_TTL_MS, CODEX_MODEL_UNSUPPORTED_TTL_MS,
 };
 use teamproxy_core::byok::{
@@ -60,9 +60,9 @@ use teamproxy_core::codex_reset_credits::{
 };
 use teamproxy_core::config::{
     apply_oauth_tokens, atomic_config_update, clear_server_state, find_account_index_by_identity,
-    get_quota_cache_path, holds_chain_link, load_config, now_ms, parse_json_text, persist_refreshed_tokens,
-    read_server_state, redact_log_line, stored_oauth_tokens, write_server_state, CredentialPair,
-    PersistedTokens, PoolKind, RemoteConfig, ServerStateFile, ServerSupervision, TeamProxyConfig,
+    get_quota_cache_path, load_config, now_ms, parse_json_text, persist_refreshed_tokens,
+    read_server_state, redact_log_line, stored_oauth_tokens, write_server_state, PersistedTokens,
+    PoolKind, RemoteConfig, ServerStateFile, ServerSupervision, TeamProxyConfig,
 };
 use teamproxy_core::metrics::HostTracker;
 use teamproxy_core::providers::agy::{
@@ -399,14 +399,11 @@ struct ServerShared {
     pending_upgrade: Mutex<Option<String>>,
     /// Measured supervision mode of this server process, exposed in `/teamproxy/status`.
     supervision: ServerSupervision,
-    /// The [`TokenPersister`]'s save lock and unsaved chains, which every disk read into the
-    /// accounts is judged against ([`ServerShared::sync_accounts_from`]).
+    /// Serializes [`TokenPersister`] write rounds with disk reloads/edits so no writer round
+    /// settles — and clears the rotation chain in [`AccountManager`] — between a disk read and
+    /// [`ServerShared::sync_accounts_from`].
     token_persist_lock: Arc<tokio::sync::Mutex<()>>,
-    token_chains: TokenChains,
 }
-
-/// Each account's unsaved rotation chain ([`PersistChain`]), by account id.
-type TokenChains = Arc<Mutex<HashMap<u64, PersistChain>>>;
 
 struct RemoteCache {
     mtime: Option<std::time::SystemTime>,
@@ -512,19 +509,13 @@ impl ServerShared {
         (norm, shared_cfg, parse_error)
     }
 
-    /// Takes a config read from disk into the live accounts. A disk credential that is a link of
-    /// this server's own unsaved rotation chain ([`PersistChain::holds`]) was written or refreshed
-    /// past by us and is never adopted; any other one (a re-login, another server) is. Hold
-    /// `token_persist_lock` from the disk read on, so no writer round settles — and drops the
+    /// Takes a config read from disk into the live accounts. [`AccountManager`] judges the disk
+    /// credential directly against its own unsaved rotation chain: a link we wrote or refreshed
+    /// past is never adopted; any other credential (a re-login, another server) is. Hold
+    /// `token_persist_lock` from the disk read on, so no writer round settles — and clears the
     /// chain the read value belongs to — between the read and this sync.
     fn sync_accounts_from(&self, disk: &TeamProxyConfig) -> usize {
-        self.account_manager.sync_accounts_from_disk_keeping(disk, |id, stored| {
-            self.token_chains
-                .lock()
-                .unwrap()
-                .get(&id)
-                .is_some_and(|chain| chain.holds(stored))
-        })
+        self.account_manager.sync_accounts_from_disk(disk)
     }
 
     fn refresh_shared_byok_cache(&self, updated: &SharedByokConfig) -> NormalizedByokConfig {
@@ -566,59 +557,29 @@ const TOKEN_SAVE_SHUTDOWN_WAIT: Duration = Duration::from_secs(35);
 /// Persists every successful OAuth refresh to the config file. Rotating providers (xAI, Codex)
 /// revoke the previous refresh token on each refresh, so a refresh kept only in memory leaves a
 /// spent refresh token on disk that fails with `invalid_grant` after the next restart.
+///
+/// The rotation chain itself lives exclusively in [`AccountManager`]; this type only schedules
+/// one async writer task per account, serializes disk writes against reloads via `persist_lock`,
+/// and reports write/conflict outcomes back to [`AccountManager`].
 #[derive(Clone)]
 struct TokenPersister {
     pool: PoolKind,
     config_path: PathBuf,
     shared: std::sync::Weak<ServerShared>,
-    /// Serializes this server's file writes (one writer round at a time).
+    /// Serializes this server's file writes (one writer round at a time) with disk reloads.
     persist_lock: Arc<tokio::sync::Mutex<()>>,
-    /// Each account's unsaved rotation chain ([`PersistChain`]). It holds live credentials, so it
-    /// exists only while that account's writer runs and is dropped when the writer ends or the
-    /// account is removed.
-    chains: TokenChains,
-    /// Hands out [`PersistChain::writer`] ids.
+    /// Active writer tasks by account id (scheduling/wakeup only — holds no credentials).
+    writers: Arc<Mutex<HashMap<u64, ActiveWriter>>>,
+    /// Hands out [`ActiveWriter::id`] values.
     next_writer: Arc<AtomicU64>,
     pending: Arc<AtomicUsize>,
     shut_rx: watch::Receiver<bool>,
     runtime: tokio::runtime::Handle,
 }
 
-/// One account's refreshes not yet confirmed on disk, saved by a single writer task.
-///
-/// Refreshes join the running writer instead of starting saves of their own, and every write and
-/// disk sync is judged by one rule ([`PersistChain::holds`]): the disk holding any link of this
-/// chain is ours to overwrite and never adopted; anything else was written by another process and
-/// is adopted.
-struct PersistChain {
-    /// The writer task that owns this chain (a writer never touches a later writer's chain).
-    writer: u64,
-    /// Our credentials, oldest first: the one the disk was last seen holding (or the first
-    /// refresh started from) and every credential refreshed since.
-    links: Vec<CredentialPair>,
-    /// The newest refresh: the tokens to write and the identity to write them under.
-    newest: TokenRefreshEvent,
-    /// A refresh arrived after the writer took its [`SavePlan`]: it goes round once more.
-    dirty: bool,
-    /// Signalled when a refresh joins, so a writer waiting to retry a failed save tries at once.
+struct ActiveWriter {
+    id: u64,
     joined: Arc<tokio::sync::Notify>,
-}
-
-impl PersistChain {
-    /// The stored account holds a link of this chain ([`holds_chain_link`]).
-    fn holds(&self, stored: &teamproxy_core::config::AccountConfig) -> bool {
-        holds_chain_link(stored, &self.links)
-    }
-}
-
-/// What one writer round writes, taken under the save lock.
-struct SavePlan {
-    writer: u64,
-    links: Vec<CredentialPair>,
-    event: TokenRefreshEvent,
-    /// The account still holds `event`'s tokens (else an import or adoption replaced them and
-    /// nothing of ours is left to write).
-    ours: bool,
 }
 
 /// What a writer does after a round.
@@ -626,34 +587,29 @@ struct SavePlan {
 enum SaveRound {
     /// A refresh joined during the round: write again.
     Again,
-    /// Nothing left to save: the chain is dropped.
+    /// Nothing left to save: the chain in [`AccountManager`] is cleared.
     Done,
-    /// The write failed: retry later (the chain is kept).
+    /// The write failed: retry later (the chain in [`AccountManager`] is kept).
     Retry,
 }
 
-/// Drops the writer's chain when its task ends without settling (cancelled at shutdown, or out
-/// of retries), so no live credential outlives the writer.
-struct ChainRelease {
-    chains: TokenChains,
+/// Removes the writer's scheduling slot when its task exits (normally, on shutdown, or cancelled).
+struct WriterRelease {
+    writers: Arc<Mutex<HashMap<u64, ActiveWriter>>>,
     account_id: u64,
     writer: u64,
 }
 
-impl Drop for ChainRelease {
+impl Drop for WriterRelease {
     fn drop(&mut self) {
-        let mut chains = self.chains.lock().unwrap_or_else(|e| e.into_inner());
-        if chains
+        let mut writers = self.writers.lock().unwrap_or_else(|e| e.into_inner());
+        if writers
             .get(&self.account_id)
-            .is_some_and(|c| c.writer == self.writer)
+            .is_some_and(|w| w.id == self.writer)
         {
-            chains.remove(&self.account_id);
+            writers.remove(&self.account_id);
         }
     }
-}
-
-fn credential_pair(access: &str, refresh: Option<&str>) -> CredentialPair {
-    (access.to_string(), refresh.map(str::to_string))
 }
 
 struct PendingSave(Arc<AtomicUsize>);
@@ -665,18 +621,15 @@ impl Drop for PendingSave {
 }
 
 impl TokenPersister {
-    /// Called synchronously from the refresh hook. The refresh joins its account's chain; only
-    /// when no writer runs for that account is one spawned — counted as pending before it is
-    /// spawned so `ProxyHandle::shutdown` cannot miss it.
-    fn schedule(&self, event: TokenRefreshEvent) {
-        let account_id = event.account_id;
-        let Some(writer) = self.enqueue(event) else {
+    /// Called synchronously from the refresh hook (after [`AccountManager`] has already recorded
+    /// the rotation in its own state). If a writer is already running for `account_id`, wakes it;
+    /// otherwise claims the slot, counts it pending under the writers lock, and spawns one writer.
+    fn schedule(&self, account_id: u64) {
+        let Some((writer, joined, pending)) = self.claim_writer(account_id) else {
             return;
         };
-        self.pending.fetch_add(1, Ordering::AcqRel);
-        let pending = PendingSave(self.pending.clone());
-        let release = ChainRelease {
-            chains: self.chains.clone(),
+        let release = WriterRelease {
+            writers: self.writers.clone(),
             account_id,
             writer,
         };
@@ -684,77 +637,101 @@ impl TokenPersister {
         self.runtime.spawn(async move {
             let _pending = pending;
             let _release = release;
-            this.run(account_id, writer).await;
+            this.run(account_id, writer, joined).await;
         });
     }
 
-    /// Adds a refresh to its account's chain and marks it for the writer. Returns the new
-    /// writer's id when no writer runs for the account (the caller spawns it).
-    fn enqueue(&self, event: TokenRefreshEvent) -> Option<u64> {
-        let previous = credential_pair(
-            &event.previous_access_token,
-            event.previous_refresh_token.as_deref(),
-        );
-        let refreshed = credential_pair(
-            &event.new_tokens.access_token,
-            event.new_tokens.refresh_token.as_deref(),
-        );
-        let mut chains = self.chains.lock().unwrap();
-        if let Some(chain) = chains.get_mut(&event.account_id) {
-            for link in [previous, refreshed] {
-                if !chain.links.contains(&link) {
-                    chain.links.push(link);
-                }
-            }
-            let older = &chain.newest;
-            chain.newest = TokenRefreshEvent {
-                config_id: if event.config_id.is_empty() {
-                    older.config_id.clone()
-                } else {
-                    event.config_id
-                },
-                account_uuid: event.account_uuid.or_else(|| older.account_uuid.clone()),
-                ..event
-            };
-            chain.dirty = true;
-            chain.joined.notify_one();
+    /// Registers a writer for `account_id` if none is running (incrementing `pending` while
+    /// holding the `writers` lock so a concurrently exiting writer cannot let `pending` hit 0),
+    /// or notifies the running writer and returns `None`.
+    fn claim_writer(
+        &self,
+        account_id: u64,
+    ) -> Option<(u64, Arc<tokio::sync::Notify>, PendingSave)> {
+        let mut writers = self.writers.lock().unwrap();
+        if let Some(active) = writers.get(&account_id) {
+            active.joined.notify_one();
             return None;
         }
-        let writer = self.next_writer.fetch_add(1, Ordering::Relaxed);
-        let mut links = vec![previous];
-        if !links.contains(&refreshed) {
-            links.push(refreshed);
-        }
-        chains.insert(
-            event.account_id,
-            PersistChain {
-                writer,
-                links,
-                newest: event,
-                dirty: true,
-                joined: Arc::new(tokio::sync::Notify::new()),
+        let id = self.next_writer.fetch_add(1, Ordering::Relaxed);
+        let joined = Arc::new(tokio::sync::Notify::new());
+        writers.insert(
+            account_id,
+            ActiveWriter {
+                id,
+                joined: joined.clone(),
             },
         );
-        Some(writer)
+        self.pending.fetch_add(1, Ordering::AcqRel);
+        Some((id, joined, PendingSave(self.pending.clone())))
     }
 
-    /// Removed accounts (`AccountManager::on_accounts_removed`): their chain is dropped now; a
-    /// writer still running for them finds nothing left to write.
+    fn release_writer(&self, account_id: u64, writer: u64) {
+        let mut writers = self.writers.lock().unwrap();
+        if writers.get(&account_id).is_some_and(|w| w.id == writer) {
+            writers.remove(&account_id);
+        }
+    }
+
+    fn reclaim_writer(
+        &self,
+        account_id: u64,
+        writer: u64,
+        joined: &Arc<tokio::sync::Notify>,
+    ) -> bool {
+        let mut writers = self.writers.lock().unwrap();
+        if writers.contains_key(&account_id) {
+            return false;
+        }
+        writers.insert(
+            account_id,
+            ActiveWriter {
+                id: writer,
+                joined: joined.clone(),
+            },
+        );
+        true
+    }
+
+    /// Removed accounts (`AccountManager::on_accounts_removed`): their chain was already dropped
+    /// with the account; drop the writer slot and wake any writer waiting in its retry backoff.
     fn forget_accounts(&self, removed: &[u64]) {
-        self.chains
-            .lock()
-            .unwrap()
-            .retain(|id, _| !removed.contains(id));
+        let mut writers = self.writers.lock().unwrap();
+        for id in removed {
+            if let Some(active) = writers.remove(id) {
+                active.joined.notify_one();
+            }
+        }
     }
 
-    async fn run(mut self, account_id: u64, writer: u64) {
-        let Some(joined) = self.with_chain(account_id, writer, |c| c.joined.clone()) else {
-            return;
-        };
+    fn should_wake_retry(&self, account_id: u64) -> bool {
+        self.shared
+            .upgrade()
+            .is_none_or(|s| s.account_manager.token_save_needs_wake(account_id))
+    }
+
+    async fn run(mut self, account_id: u64, writer: u64, joined: Arc<tokio::sync::Notify>) {
         let mut last_attempt = false;
         loop {
-            match self.save_round(account_id, writer).await {
-                SaveRound::Done => return,
+            match self.save_round(account_id).await {
+                SaveRound::Done => {
+                    // Release our slot in `writers` BEFORE checking `AccountManager` for a
+                    // refresh that landed between `settle_token_save` and here (Dekker order:
+                    // refresh writes `ManagerState` then checks `writers`; we remove from
+                    // `writers` then read `ManagerState` — neither can miss the other).
+                    self.release_writer(account_id, writer);
+                    let more = self
+                        .shared
+                        .upgrade()
+                        .is_some_and(|s| s.account_manager.has_pending_token_save(account_id));
+                    if !more {
+                        return;
+                    }
+                    if self.reclaim_writer(account_id, writer, &joined) {
+                        continue;
+                    }
+                    return;
+                }
                 SaveRound::Again => continue,
                 SaveRound::Retry => {}
             }
@@ -762,10 +739,10 @@ impl TokenPersister {
                 return;
             }
             // Wait out the retry delay — unless a refresh joins (or joined during the failed
-            // round): its new token is tried at once, not left only in memory for a minute.
+            // round), or the account/chain is gone: try at once instead of waiting a minute.
             let retry = tokio::time::sleep(Duration::from_millis(TOKEN_SAVE_RETRY_MS));
             tokio::pin!(retry);
-            while !self.with_chain(account_id, writer, |c| c.dirty).unwrap_or(true) {
+            while !self.should_wake_retry(account_id) {
                 tokio::select! {
                     _ = &mut retry => break,
                     _ = joined.notified() => {}
@@ -779,19 +756,10 @@ impl TokenPersister {
         }
     }
 
-    /// Reads this writer's chain (`None` once it is gone: the account was removed).
-    fn with_chain<T>(&self, account_id: u64, writer: u64, read: impl FnOnce(&PersistChain) -> T) -> Option<T> {
-        let chains = self.chains.lock().unwrap();
-        chains
-            .get(&account_id)
-            .filter(|c| c.writer == writer)
-            .map(read)
-    }
-
     /// One writer round under the save lock: take what to write, write it, settle the outcome.
-    async fn save_round(&self, account_id: u64, writer: u64) -> SaveRound {
+    async fn save_round(&self, account_id: u64) -> SaveRound {
         let _order = self.persist_lock.lock().await;
-        let Some(plan) = self.take_plan(account_id, writer) else {
+        let Some(plan) = self.take_plan(account_id) else {
             return SaveRound::Done;
         };
         match self.write_plan(&plan).await {
@@ -808,35 +776,17 @@ impl TokenPersister {
         }
     }
 
-    /// The writer's next round: the chain so far and its newest tokens, which are still ours to
-    /// write only while the account holds them. `None` when the chain is gone (account removed).
-    fn take_plan(&self, account_id: u64, writer: u64) -> Option<SavePlan> {
-        let (links, event) = {
-            let mut chains = self.chains.lock().unwrap();
-            let chain = chains
-                .get_mut(&account_id)
-                .filter(|c| c.writer == writer)?;
-            chain.dirty = false;
-            (chain.links.clone(), chain.newest.clone())
-        };
-        let ours = self.shared.upgrade().is_none_or(|s| {
-            s.account_manager.still_holds_tokens(
-                account_id,
-                &event.new_tokens.access_token,
-                event.new_tokens.refresh_token.as_deref(),
-            )
-        });
-        Some(SavePlan {
-            writer,
-            links,
-            event,
-            ours,
-        })
+    /// The writer's next round, taken directly from [`AccountManager`]'s rotation chain.
+    fn take_plan(&self, account_id: u64) -> Option<TokenSavePlan> {
+        self.shared
+            .upgrade()?
+            .account_manager
+            .take_token_save_plan(account_id)
     }
 
     /// Writes the plan's tokens over any link of its chain (`None` when nothing of ours is left
     /// to write, or the file or account is missing).
-    async fn write_plan(&self, plan: &SavePlan) -> Result<Option<PersistedTokens>> {
+    async fn write_plan(&self, plan: &TokenSavePlan) -> Result<Option<PersistedTokens>> {
         if !plan.ours {
             return Ok(None);
         }
@@ -857,12 +807,19 @@ impl TokenPersister {
         .map_err(|e| anyhow!("token save task failed: {e}"))?
     }
 
-    /// Applies a round's outcome. Written: the chain restarts at the written credential (the disk
-    /// value now). Conflict: the disk holds another process's credential, which the account
-    /// adopts and the chain restarts at. Then the writer goes round again when a refresh joined
-    /// meanwhile, else its chain is dropped.
-    fn settle(&self, account_id: u64, plan: &SavePlan, outcome: Option<PersistedTokens>) -> SaveRound {
-        let on_disk = outcome.and_then(|PersistedTokens { account: disk, conflict }| {
+    /// Applies a round's outcome to the cached config copy and notifies [`AccountManager`] so it
+    /// can trim/clear its rotation chain or adopt the conflicting disk credential.
+    fn settle(
+        &self,
+        account_id: u64,
+        plan: &TokenSavePlan,
+        outcome: Option<PersistedTokens>,
+    ) -> SaveRound {
+        if let Some(PersistedTokens {
+            ref account,
+            conflict,
+        }) = outcome
+        {
             info!(
                 "[{}] {} for account \"{}\"",
                 self.pool.display_title(),
@@ -873,10 +830,9 @@ impl TokenPersister {
                 },
                 plan.event.name
             );
-            let access = disk.access_token.clone().filter(|s| !s.is_empty())?;
             if let Some(shared) = self.shared.upgrade() {
                 // The disk value is authoritative for the long-lived config copy.
-                if let Some(tokens) = stored_oauth_tokens(&disk) {
+                if let Some(tokens) = stored_oauth_tokens(account) {
                     let mut cfg = shared.config.write().unwrap();
                     if let Some(i) = find_account_index_by_identity(
                         &cfg.accounts,
@@ -887,39 +843,17 @@ impl TokenPersister {
                         apply_oauth_tokens(&mut cfg.accounts[i], &tokens);
                     }
                 }
-                if conflict {
-                    shared.account_manager.adopt_disk_tokens(account_id, &disk);
-                }
-            }
-            Some(credential_pair(&access, disk.refresh_token.as_deref()))
-        });
-        let mut chains = self.chains.lock().unwrap();
-        let Some(chain) = chains
-            .get_mut(&account_id)
-            .filter(|c| c.writer == plan.writer)
-        else {
-            return SaveRound::Done;
-        };
-        if let Some(disk) = on_disk {
-            // Links before the disk value can no longer be on disk; refreshes that joined during
-            // the round (after the plan's links) stay.
-            let joined = chain.links.split_off(plan.links.len().min(chain.links.len()));
-            let from_disk = chain.links.iter().position(|l| *l == disk);
-            chain.links = match from_disk {
-                Some(i) => chain.links.split_off(i),
-                None => vec![disk],
-            };
-            for link in joined {
-                if !chain.links.contains(&link) {
-                    chain.links.push(link);
-                }
             }
         }
-        if chain.dirty {
-            SaveRound::Again
-        } else {
-            chains.remove(&account_id);
-            SaveRound::Done
+        let Some(shared) = self.shared.upgrade() else {
+            return SaveRound::Done;
+        };
+        match shared
+            .account_manager
+            .settle_token_save(account_id, plan.links.len(), outcome.as_ref())
+        {
+            TokenSaveRound::Again => SaveRound::Again,
+            TokenSaveRound::Done => SaveRound::Done,
         }
     }
 }
@@ -1403,7 +1337,6 @@ pub async fn start_proxy_server(
         pending_upgrade: Mutex::new(None),
         supervision,
         token_persist_lock: Arc::new(tokio::sync::Mutex::new(())),
-        token_chains: TokenChains::default(),
     });
 
     let (shut_tx, shut_rx) = watch::channel(false);
@@ -1414,7 +1347,7 @@ pub async fn start_proxy_server(
             config_path: cfg_path.clone(),
             shared: Arc::downgrade(&shared),
             persist_lock: shared.token_persist_lock.clone(),
-            chains: shared.token_chains.clone(),
+            writers: Arc::default(),
             next_writer: Arc::new(AtomicU64::new(0)),
             pending: token_saves_pending.clone(),
             shut_rx: shut_rx.clone(),
@@ -1422,7 +1355,7 @@ pub async fn start_proxy_server(
         };
         let forget = persister.clone();
         am.on_accounts_removed(move |removed| forget.forget_accounts(removed));
-        am.on_token_refresh(move |event| persister.schedule(event));
+        am.on_token_refresh(move |event| persister.schedule(event.account_id));
 
         // Account flags the account manager changes at runtime (Codex subscription
         // cancellation "scheduled" ⇄ "ended", Anthropic subscription-disabled) are mirrored
@@ -5796,29 +5729,45 @@ mod tests {
         assert_eq!(normalize_codex_upstream_target("/responses"), "/responses");
     }
 
-    fn refresh_event(account_id: u64, prev: &str, new: &str) -> TokenRefreshEvent {
-        TokenRefreshEvent {
-            account_id,
-            config_id: format!("cfg-{account_id}"),
-            account_uuid: None,
-            name: format!("acct-{account_id}"),
-            previous_access_token: format!("at-{prev}"),
-            previous_refresh_token: Some(format!("rt-{prev}")),
-            new_tokens: teamproxy_core::providers::RefreshedTokens {
-                access_token: format!("at-{new}"),
-                refresh_token: Some(format!("rt-{new}")),
-                id_token: None,
-                account_id: None,
-                email: None,
-                plan_type: None,
-                expires_at: None,
-            },
-        }
+    /// Loopback token server answering each refresh with the next queued `(access, refresh)` pair
+    /// (unknown expiry `None`, so `disk_is_staler` cannot distinguish credentials — only the
+    /// rotation chain in [`AccountManager`] can).
+    struct RotatingTokenServer {
+        url: String,
+        queue: Arc<Mutex<std::collections::VecDeque<(String, String)>>>,
+        _upstream: AgyUpstream,
     }
 
-    fn test_persister(dir: &std::path::Path) -> (TokenPersister, watch::Sender<bool>) {
-        // No config file: each save finishes at once with nothing to write.
-        persister_for(dir.join("teamgrok.json"), std::sync::Weak::new())
+    impl RotatingTokenServer {
+        async fn start() -> Self {
+            let queue = Arc::new(Mutex::new(std::collections::VecDeque::<(String, String)>::new()));
+            let q = queue.clone();
+            let upstream = agy_upstream(move |_req, _n| {
+                let (at, rt) = q
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("unexpected token refresh request");
+                AgyReply(
+                    200,
+                    format!(r#"{{"access_token":"{at}","refresh_token":"{rt}"}}"#),
+                )
+            })
+            .await;
+            Self {
+                url: format!("http://127.0.0.1:{}/oauth2/token", upstream.port),
+                queue,
+                _upstream: upstream,
+            }
+        }
+
+        async fn rotate(&self, am: &AccountManager, id: u64, new: &str) {
+            self.queue
+                .lock()
+                .unwrap()
+                .push_back((format!("at-{new}"), format!("rt-{new}")));
+            am.ensure_token_fresh(id, true).await.unwrap().unwrap();
+        }
     }
 
     fn persister_for(
@@ -5826,18 +5775,16 @@ mod tests {
         shared: std::sync::Weak<ServerShared>,
     ) -> (TokenPersister, watch::Sender<bool>) {
         let (shut_tx, shut_rx) = watch::channel(false);
-        // A server's persister shares its save lock and chains with the server (as
-        // `start_proxy_server` wires them).
-        let (persist_lock, chains) = shared.upgrade().map_or_else(
-            || (Arc::default(), TokenChains::default()),
-            |s| (s.token_persist_lock.clone(), s.token_chains.clone()),
-        );
+        // A server's persister shares its save lock with the server (as `start_proxy_server` wires).
+        let persist_lock = shared
+            .upgrade()
+            .map_or_else(Arc::default, |s| s.token_persist_lock.clone());
         let persister = TokenPersister {
             pool: PoolKind::Grok,
             config_path,
             shared,
             persist_lock,
-            chains,
+            writers: Arc::default(),
             next_writer: Arc::new(AtomicU64::new(0)),
             pending: Arc::new(AtomicUsize::new(0)),
             shut_rx,
@@ -5846,7 +5793,7 @@ mod tests {
         (persister, shut_tx)
     }
 
-    fn pair(n: &str) -> CredentialPair {
+    fn pair(n: &str) -> teamproxy_core::config::CredentialPair {
         (format!("at-{n}"), Some(format!("rt-{n}")))
     }
 
@@ -5865,31 +5812,53 @@ mod tests {
     #[tokio::test]
     async fn token_persister_drops_the_newest_credential_once_no_save_is_left() {
         let tmp = tempfile::tempdir().unwrap();
-        let (p, _shut_tx) = test_persister(tmp.path());
+        let tokens = RotatingTokenServer::start().await;
+        // Missing config file on disk: each save finishes at once with nothing to write.
+        let cfg_path = tmp.path().join("teamgrok.json");
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Grok);
+        cfg.grok_token_url = Some(tokens.url.clone());
+        cfg.accounts = vec![teamproxy_core::config::AccountConfig {
+            id: "cfg-1".to_string(),
+            name: "acct-1".to_string(),
+            account_type: "oauth".to_string(),
+            provider: Some("grok".to_string()),
+            access_token: Some("at-1".to_string()),
+            refresh_token: Some("rt-1".to_string()),
+            enabled: Some(true),
+            ..Default::default()
+        }];
+        let shared = test_shared(cfg, cfg_path.clone(), tmp.path());
+        let am = &shared.account_manager;
+        let id = am.list_all_accounts()[0].id;
+        let (p, _shut_tx) = persister_for(cfg_path, Arc::downgrade(&shared));
+        let p_hook = p.clone();
+        am.on_token_refresh(move |event| p_hook.schedule(event.account_id));
 
-        // One save: the credential is held while it runs and dropped when it ends.
+        // One save: the rotation chain is held while it runs and dropped when it ends.
         let order = p.persist_lock.clone().lock_owned().await;
-        p.schedule(refresh_event(1, "1", "2"));
-        assert!(p.chains.lock().unwrap().contains_key(&1));
+        tokens.rotate(am, id, "2").await;
+        assert!(am.has_pending_token_save(id));
+        assert!(p.writers.lock().unwrap().contains_key(&id));
         drop(order);
         wait_saves_done(&p).await;
-        assert!(p.chains.lock().unwrap().is_empty(), "no secret left after the save");
+        assert!(!am.has_pending_token_save(id), "no secret left after the save");
+        assert!(p.writers.lock().unwrap().is_empty());
 
         // Two refreshes while the writer waits: the second joins the first one's writer and chain.
         let order = p.persist_lock.clone().lock_owned().await;
-        p.schedule(refresh_event(1, "2", "3"));
-        p.schedule(refresh_event(1, "3", "4"));
+        tokens.rotate(am, id, "3").await;
+        tokens.rotate(am, id, "4").await;
         assert_eq!(p.pending.load(Ordering::Acquire), 1, "one writer per account");
-        {
-            let chains = p.chains.lock().unwrap();
-            let chain = chains.get(&1).unwrap();
-            assert_eq!(chain.links, vec![pair("2"), pair("3"), pair("4")]);
-            assert_eq!(chain.newest.new_tokens.access_token, "at-4");
-            assert!(chain.dirty);
-        }
+        assert_eq!(
+            am.token_rotation_chain_links(id),
+            Some(vec![pair("2"), pair("3"), pair("4")])
+        );
+        assert_eq!(am.list_all_accounts()[0].credential, "at-4");
+        assert!(am.token_save_needs_wake(id));
         drop(order);
         wait_saves_done(&p).await;
-        assert!(p.chains.lock().unwrap().is_empty());
+        assert!(!am.has_pending_token_save(id));
+        assert!(p.writers.lock().unwrap().is_empty());
     }
 
     /// A server's shared state over `config` (no listener, no background tasks), for driving a
@@ -5935,7 +5904,6 @@ mod tests {
             pending_upgrade: Mutex::new(None),
             supervision: ServerSupervision::Unsupervised,
             token_persist_lock: Arc::new(tokio::sync::Mutex::new(())),
-            token_chains: TokenChains::default(),
         })
     }
 
@@ -5952,25 +5920,26 @@ mod tests {
     #[tokio::test]
     async fn a_refresh_between_saves_never_rolls_the_account_back_to_a_spent_chain_link() {
         let tmp = tempfile::tempdir().unwrap();
-        let (cfg, cfg_path) = grok_disk_config(tmp.path(), "at-2", "rt-2");
+        let tokens = RotatingTokenServer::start().await;
+        let (mut cfg, cfg_path) = grok_disk_config(tmp.path(), "at-2", "rt-2");
+        cfg.grok_token_url = Some(tokens.url.clone());
         let shared = test_shared(cfg, cfg_path.clone(), tmp.path());
         let am = &shared.account_manager;
         let id = am.list_all_accounts()[0].id;
         let (p, _shut_tx) = persister_for(cfg_path.clone(), Arc::downgrade(&shared));
-        let refresh = |prev: &str, new: &str| live_refresh(&p, am, id, prev, new);
 
-        // at-2 → at-3 → at-4 before the writer's first round: one writer, one chain.
-        let writer = refresh("2", "3").expect("the first refresh starts the writer");
-        assert!(refresh("3", "4").is_none(), "a later refresh joins the running writer");
+        // at-2 → at-3 → at-4 before the writer's first round: one chain in `AccountManager`.
+        tokens.rotate(am, id, "3").await;
+        tokens.rotate(am, id, "4").await;
         // Round 1 writes at-4 over the disk's at-2 (a link of the chain).
-        let plan = p.take_plan(id, writer).unwrap();
+        let plan = p.take_plan(id).unwrap();
         let outcome = p.write_plan(&plan).await.unwrap();
         assert_eq!(disk_access(&cfg_path), "at-4");
         // at-4 → at-5 lands before the round settles.
-        assert!(refresh("4", "5").is_none());
+        tokens.rotate(am, id, "5").await;
         assert_eq!(p.settle(id, &plan, outcome), SaveRound::Again);
         // Round 2: the disk's at-4 is a spent link of our own chain — overwritten, never adopted.
-        let plan = p.take_plan(id, writer).unwrap();
+        let plan = p.take_plan(id).unwrap();
         assert_eq!(plan.links, vec![pair("4"), pair("5")]);
         let outcome = p.write_plan(&plan).await.unwrap();
         assert_eq!(p.settle(id, &plan, outcome), SaveRound::Done);
@@ -5981,30 +5950,7 @@ mod tests {
         let disk = load_config(&cfg_path).unwrap().unwrap().accounts[0].clone();
         assert_eq!(disk.access_token.as_deref(), Some("at-5"), "the newest token is on disk");
         assert_eq!(disk.refresh_token.as_deref(), Some("rt-5"));
-        assert!(p.chains.lock().unwrap().is_empty(), "no secret left after the writer");
-    }
-
-    /// A refresh as the account manager makes it: the live credential moves on, then the refresh
-    /// hook hands the event to the persister (returns the new writer's id, if one starts).
-    fn live_refresh(p: &TokenPersister, am: &AccountManager, id: u64, prev: &str, new: &str) -> Option<u64> {
-        p.enqueue(live_event(am, id, prev, new))
-    }
-
-    /// The live half of [`live_refresh`]: the account moves on to `at-<new>`; returns the event
-    /// the refresh hook would hand over.
-    fn live_event(am: &AccountManager, id: u64, prev: &str, new: &str) -> TokenRefreshEvent {
-        let event = TokenRefreshEvent {
-            config_id: "cfg-grok".to_string(),
-            name: "grok-1".to_string(),
-            ..refresh_event(id, prev, new)
-        };
-        let live = teamproxy_core::config::AccountConfig {
-            access_token: Some(event.new_tokens.access_token.clone()),
-            refresh_token: event.new_tokens.refresh_token.clone(),
-            ..Default::default()
-        };
-        assert!(am.adopt_disk_tokens(id, &live));
-        event
+        assert!(!am.has_pending_token_save(id), "no secret left after the writer");
     }
 
     fn disk_access(cfg_path: &std::path::Path) -> String {
@@ -6033,54 +5979,59 @@ mod tests {
 
     /// Another writer (a CLI re-login, another server) replaced the disk credential with one
     /// outside our chain, at the same (unknown) expiry: the writer keeps it, the account adopts it
-    /// and the chain restarts there. The refresh that joined meanwhile is ours no more.
+    /// and our chain ends immediately. The refresh that joined meanwhile is ours no more.
     #[tokio::test]
     async fn a_credential_from_another_writer_is_adopted_and_ends_our_chain() {
         let tmp = tempfile::tempdir().unwrap();
-        let (cfg, cfg_path) = grok_disk_config(tmp.path(), "at-1", "rt-1");
+        let tokens = RotatingTokenServer::start().await;
+        let (mut cfg, cfg_path) = grok_disk_config(tmp.path(), "at-1", "rt-1");
+        cfg.grok_token_url = Some(tokens.url.clone());
         let shared = test_shared(cfg, cfg_path.clone(), tmp.path());
         let am = &shared.account_manager;
         let id = am.list_all_accounts()[0].id;
         let (p, _shut_tx) = persister_for(cfg_path.clone(), Arc::downgrade(&shared));
 
-        let writer = live_refresh(&p, am, id, "1", "2").unwrap();
-        let plan = p.take_plan(id, writer).unwrap();
+        tokens.rotate(am, id, "2").await;
+        let plan = p.take_plan(id).unwrap();
         // The other writer lands before our write.
         let (other, _) = grok_disk_config(tmp.path(), "at-relogin", "rt-relogin");
         drop(other);
         let outcome = p.write_plan(&plan).await.unwrap();
         assert!(outcome.as_ref().is_some_and(|o| o.conflict));
-        assert!(live_refresh(&p, am, id, "2", "3").is_none());
-        assert_eq!(p.settle(id, &plan, outcome), SaveRound::Again);
-        assert_eq!(am.list_all_accounts()[0].credential, "at-relogin", "adopted");
-        // The joined refresh (at-3) is no longer what the account holds: nothing to write.
-        let plan = p.take_plan(id, writer).unwrap();
-        assert!(!plan.ours);
-        let outcome = p.write_plan(&plan).await.unwrap();
-        assert!(outcome.is_none());
+        tokens.rotate(am, id, "3").await;
         assert_eq!(p.settle(id, &plan, outcome), SaveRound::Done);
+        assert_eq!(am.list_all_accounts()[0].credential, "at-relogin", "adopted");
+        // The joined refresh (at-3) was superseded by the adopted disk credential: nothing left.
+        assert!(p.take_plan(id).is_none());
         assert_eq!(disk_access(&cfg_path), "at-relogin", "the other writer's credential is kept");
         assert_eq!(am.list_all_accounts()[0].refresh_token.as_deref(), Some("rt-relogin"));
-        assert!(p.chains.lock().unwrap().is_empty());
+        assert!(!am.has_pending_token_save(id));
     }
 
-    /// Brings the account to at-5 with our writer's chain at [at-4, at-5] and at-4 on disk: the
-    /// writer's round wrote at-4 and the refresh at-4 → at-5 joined before it settled.
-    async fn chain_in_flight(dir: &std::path::Path) -> (Arc<ServerShared>, TokenPersister, watch::Sender<bool>, u64, u64) {
-        let (cfg, cfg_path) = grok_disk_config(dir, "at-2", "rt-2");
+    /// Brings the account to at-5 with our chain in `AccountManager` at [at-4, at-5] and at-4 on
+    /// disk: the writer's round wrote at-4 and the refresh at-4 → at-5 joined before it settled.
+    async fn chain_in_flight(
+        dir: &std::path::Path,
+    ) -> (Arc<ServerShared>, TokenPersister, RotatingTokenServer, watch::Sender<bool>, u64) {
+        let tokens = RotatingTokenServer::start().await;
+        let (mut cfg, cfg_path) = grok_disk_config(dir, "at-2", "rt-2");
+        cfg.grok_token_url = Some(tokens.url.clone());
         let shared = test_shared(cfg, cfg_path.clone(), dir);
         let id = shared.account_manager.list_all_accounts()[0].id;
         let (p, shut_tx) = persister_for(cfg_path.clone(), Arc::downgrade(&shared));
         let am = &shared.account_manager;
-        let writer = live_refresh(&p, am, id, "2", "3").unwrap();
-        assert!(live_refresh(&p, am, id, "3", "4").is_none());
-        let plan = p.take_plan(id, writer).unwrap();
+        tokens.rotate(am, id, "3").await;
+        tokens.rotate(am, id, "4").await;
+        let plan = p.take_plan(id).unwrap();
         let outcome = p.write_plan(&plan).await.unwrap();
-        assert!(live_refresh(&p, am, id, "4", "5").is_none());
+        tokens.rotate(am, id, "5").await;
         assert_eq!(p.settle(id, &plan, outcome), SaveRound::Again);
         assert_eq!(disk_access(&cfg_path), "at-4");
-        assert_eq!(p.chains.lock().unwrap()[&id].links, vec![pair("4"), pair("5")]);
-        (shared, p, shut_tx, id, writer)
+        assert_eq!(
+            am.token_rotation_chain_links(id),
+            Some(vec![pair("4"), pair("5")])
+        );
+        (shared, p, tokens, shut_tx, id)
     }
 
     fn disable_first_account(cfg: &mut TeamProxyConfig) -> Result<()> {
@@ -6096,28 +6047,28 @@ mod tests {
     #[tokio::test]
     async fn a_reload_never_rolls_the_account_back_to_our_own_chain_link() {
         let tmp = tempfile::tempdir().unwrap();
-        let (shared, p, _shut_tx, id, writer) = chain_in_flight(tmp.path()).await;
+        let (shared, p, _tokens, _shut_tx, id) = chain_in_flight(tmp.path()).await;
         reload_shared_from_disk(&shared).await.unwrap();
-        stays_on_at5_and_saves_it(&shared, &p, id, writer).await;
+        stays_on_at5_and_saves_it(&shared, &p, id).await;
     }
 
     #[tokio::test]
     async fn an_account_action_never_rolls_the_account_back_to_our_own_chain_link() {
         let tmp = tempfile::tempdir().unwrap();
-        let (shared, p, _shut_tx, id, writer) = chain_in_flight(tmp.path()).await;
+        let (shared, p, _tokens, _shut_tx, id) = chain_in_flight(tmp.path()).await;
         update_accounts_config(&shared, disable_first_account).await.unwrap();
         let cfg_path = shared.config_path.clone().unwrap();
         assert_eq!(load_config(&cfg_path).unwrap().unwrap().accounts[0].enabled, Some(false));
-        stays_on_at5_and_saves_it(&shared, &p, id, writer).await;
+        stays_on_at5_and_saves_it(&shared, &p, id).await;
     }
 
-    async fn stays_on_at5_and_saves_it(shared: &Arc<ServerShared>, p: &TokenPersister, id: u64, writer: u64) {
+    async fn stays_on_at5_and_saves_it(shared: &Arc<ServerShared>, p: &TokenPersister, id: u64) {
         let cfg_path = shared.config_path.clone().unwrap();
         let live = shared.account_manager.list_all_accounts()[0].clone();
         assert_eq!(live.credential, "at-5", "the account rolled back to our own chain link");
         assert_eq!(live.refresh_token.as_deref(), Some("rt-5"));
 
-        let plan = p.take_plan(id, writer).unwrap();
+        let plan = p.take_plan(id).unwrap();
         assert!(plan.ours, "at-5 is still ours to write");
         let outcome = p.write_plan(&plan).await.unwrap();
         assert_eq!(p.settle(id, &plan, outcome), SaveRound::Done);
@@ -6129,7 +6080,7 @@ mod tests {
     #[tokio::test]
     async fn a_reload_or_account_action_adopts_a_credential_from_outside_our_chain() {
         let tmp = tempfile::tempdir().unwrap();
-        let (shared, _p, _shut_tx, _id, _writer) = chain_in_flight(tmp.path()).await;
+        let (shared, _p, _tokens, _shut_tx, _id) = chain_in_flight(tmp.path()).await;
         let am = &shared.account_manager;
 
         grok_disk_config(tmp.path(), "at-relogin", "rt-relogin");
@@ -6267,54 +6218,134 @@ mod tests {
     #[tokio::test]
     async fn a_refresh_joining_a_failed_save_is_saved_at_once() {
         let tmp = tempfile::tempdir().unwrap();
-        let (cfg, cfg_path) = grok_disk_config(tmp.path(), "at-1", "rt-1");
+        let tokens = RotatingTokenServer::start().await;
+        let (mut cfg, cfg_path) = grok_disk_config(tmp.path(), "at-1", "rt-1");
+        cfg.grok_token_url = Some(tokens.url.clone());
         let shared = test_shared(cfg, cfg_path.clone(), tmp.path());
         let am = &shared.account_manager;
         let id = am.list_all_accounts()[0].id;
         let (p, _shut_tx) = persister_for(cfg_path.clone(), Arc::downgrade(&shared));
+        let p_hook = p.clone();
+        am.on_token_refresh(move |event| p_hook.schedule(event.account_id));
 
         // An unreadable config file: the first round fails.
         std::fs::write(&cfg_path, "{ not json").unwrap();
-        p.schedule(live_event(am, id, "1", "2"));
-        wait_until("the writer's first plan", || p.chains.lock().unwrap().get(&id).is_some_and(|c| !c.dirty)).await;
+        tokens.rotate(am, id, "2").await;
+        wait_until("the writer's first plan", || !am.token_save_needs_wake(id)).await;
         let order = p.persist_lock.lock().await;
-        assert!(p.chains.lock().unwrap().contains_key(&id), "a failed save keeps its chain");
+        assert!(am.has_pending_token_save(id), "a failed save keeps its chain");
         assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), "{ not json");
 
         // The file is readable again and a refresh joins the waiting writer.
         grok_disk_config(tmp.path(), "at-1", "rt-1");
-        p.schedule(live_event(am, id, "2", "3"));
+        tokens.rotate(am, id, "3").await;
         assert_eq!(p.pending.load(Ordering::Acquire), 1, "the refresh joined the waiting writer");
         drop(order);
         wait_saves_done(&p).await;
         assert_eq!(disk_access(&cfg_path), "at-3", "the joined refresh reached disk at once");
-        assert!(p.chains.lock().unwrap().is_empty());
+        assert!(!am.has_pending_token_save(id));
     }
 
     #[tokio::test]
     async fn token_persister_forgets_removed_accounts_at_once() {
         let tmp = tempfile::tempdir().unwrap();
-        let (p, _shut_tx) = test_persister(tmp.path());
-        let am = AccountManager::from_config(&TeamProxyConfig::create_default(PoolKind::Grok));
-        let id = am.add_account(&teamproxy_core::config::AccountConfig {
-            name: "g".to_string(),
-            ..Default::default()
-        });
+        let tokens = RotatingTokenServer::start().await;
+        let cfg_path = tmp.path().join("teamgrok.json");
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Grok);
+        cfg.grok_token_url = Some(tokens.url.clone());
+        cfg.accounts = vec![
+            teamproxy_core::config::AccountConfig {
+                id: "cfg-1".to_string(),
+                name: "g1".to_string(),
+                account_type: "oauth".to_string(),
+                provider: Some("grok".to_string()),
+                access_token: Some("at-1".to_string()),
+                refresh_token: Some("rt-1".to_string()),
+                enabled: Some(true),
+                ..Default::default()
+            },
+            teamproxy_core::config::AccountConfig {
+                id: "cfg-2".to_string(),
+                name: "g2".to_string(),
+                account_type: "oauth".to_string(),
+                provider: Some("grok".to_string()),
+                access_token: Some("at-1".to_string()),
+                refresh_token: Some("rt-1".to_string()),
+                enabled: Some(true),
+                ..Default::default()
+            },
+        ];
+        let shared = test_shared(cfg, cfg_path.clone(), tmp.path());
+        let am = &shared.account_manager;
+        let ids: Vec<u64> = am.list_all_accounts().iter().map(|a| a.id).collect();
+        let (id1, id2) = (ids[0], ids[1]);
+        let (p, _shut_tx) = persister_for(cfg_path, Arc::downgrade(&shared));
         let forget = p.clone();
         am.on_accounts_removed(move |removed| forget.forget_accounts(removed));
+        let p_hook = p.clone();
+        am.on_token_refresh(move |event| p_hook.schedule(event.account_id));
 
         let order = p.persist_lock.clone().lock_owned().await;
-        p.schedule(refresh_event(id, "1", "2"));
-        p.schedule(refresh_event(id + 1, "1", "2"));
+        tokens.rotate(am, id1, "2").await;
+        tokens.rotate(am, id2, "2").await;
         assert!(am.remove_account_by_index(0));
-        {
-            let chains = p.chains.lock().unwrap();
-            assert!(!chains.contains_key(&id), "the removed account's credential is dropped");
-            assert!(chains.contains_key(&(id + 1)), "other accounts keep theirs");
-        }
+        assert!(!am.has_pending_token_save(id1), "the removed account's credential is dropped");
+        assert!(am.has_pending_token_save(id2), "other accounts keep theirs");
+        assert!(!p.writers.lock().unwrap().contains_key(&id1));
+        assert!(p.writers.lock().unwrap().contains_key(&id2));
         drop(order);
         wait_saves_done(&p).await;
-        assert!(p.chains.lock().unwrap().is_empty());
+        assert!(!am.has_pending_token_save(id2));
+        assert!(p.writers.lock().unwrap().is_empty());
+    }
+
+    /// Issue #65: deterministically inject `sync_accounts_from` in the gap after
+    /// `ensure_token_fresh` unlocks `ManagerState` and BEFORE `TokenPersister::schedule` runs.
+    /// With unknown expiry (`None`), the account must stay on the rotated credential and the
+    /// persister must still write it to disk.
+    #[tokio::test]
+    async fn sync_between_refresh_unlock_and_persister_schedule_never_rolls_back_or_drops_save() {
+        let up = agy_upstream(|_req, _n| {
+            AgyReply(
+                200,
+                r#"{"access_token":"at-2","refresh_token":"rt-2"}"#.to_string(),
+            )
+        })
+        .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut cfg, cfg_path) = grok_disk_config(tmp.path(), "at-1", "rt-1");
+        cfg.grok_token_url = Some(format!("http://127.0.0.1:{}/oauth2/token", up.port));
+        teamproxy_core::config::save_config_atomic(&cfg_path, &cfg).unwrap();
+
+        let shared = test_shared(cfg.clone(), cfg_path.clone(), tmp.path());
+        let am = &shared.account_manager;
+        let id = am.list_all_accounts()[0].id;
+        let (p, _shut_tx) = persister_for(cfg_path.clone(), Arc::downgrade(&shared));
+
+        let shared_hook = shared.clone();
+        let disk_before_save = cfg.clone();
+        let p_hook = p.clone();
+        am.on_token_refresh(move |event| {
+            // Exact #65 gap: disk sync lands before the persister sees the refresh event.
+            shared_hook.sync_accounts_from(&disk_before_save);
+            p_hook.schedule(event.account_id);
+        });
+
+        am.ensure_token_fresh(id, true).await.unwrap().unwrap();
+        wait_saves_done(&p).await;
+
+        let live = am.list_all_accounts()[0].clone();
+        assert_eq!(
+            live.credential, "at-2",
+            "disk sync before persister::schedule rolled live account back to spent at-1"
+        );
+        assert_eq!(live.refresh_token.as_deref(), Some("rt-2"));
+        assert_eq!(
+            disk_access(&cfg_path),
+            "at-2",
+            "persister dropped the rotated token after the pre-schedule rollback"
+        );
+        assert!(!am.has_pending_token_save(id));
     }
 
     // ── TeamAgy dead-end causes, short-lived refusals and stale credentials (v2.0.21) ──

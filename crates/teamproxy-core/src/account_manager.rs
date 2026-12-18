@@ -9,8 +9,9 @@ use crate::codex_reset_credits::{
     CodexResetCreditsConfig, ResetCreditOutcome, ResetCreditOutcomeKind,
 };
 use crate::config::{
-    disk_is_staler, is_token_expiring_soon, normalize_expires_at, now_ms, redact_log_line,
-    same_account_identity, AccountConfig, PoolKind, TeamProxyConfig,
+    disk_is_staler, holds_chain_link, is_token_expiring_soon, normalize_expires_at, now_ms,
+    redact_log_line, same_account_identity, AccountConfig, CredentialPair, PersistedTokens,
+    PoolKind, TeamProxyConfig,
 };
 use crate::providers::agy::{
     agy_model_group, refresh_agy_access_token, AgyGroupQuota, AgyGroups, AgyWindow,
@@ -439,6 +440,51 @@ pub struct LiveAccount {
     pub remeasure_at: i64,
     pub last_fruitless_probe_at: i64,
     pub last_successful_at: Option<String>,
+    /// Unsaved OAuth rotation chain (`None` when settled on disk or never rotated). Single source
+    /// of truth shared by `sync_accounts_from_disk` and the server's token persister.
+    rotation_chain: Option<TokenRotationChain>,
+}
+
+/// One account's OAuth refreshes not yet confirmed on disk.
+///
+/// Recorded inside `ManagerState` atomically with the credential update in `ensure_token_fresh`,
+/// so every disk sync and every persister write judges "ours vs another writer's" against the
+/// exact same chain (`holds_chain_link`), with no post-unlock gap.
+#[derive(Debug, Clone)]
+struct TokenRotationChain {
+    /// Our credentials, oldest first: the credential the disk was last seen holding (or the first
+    /// refresh started from) and every credential refreshed since.
+    links: Vec<CredentialPair>,
+    /// The newest refresh: the tokens to write and the disk-lookup identity.
+    newest: TokenRefreshEvent,
+    /// A refresh landed after the persister took its last [`TokenSavePlan`]: another save round
+    /// is needed (and a waiting retry wakes immediately).
+    dirty: bool,
+}
+
+fn credential_pair(access: &str, refresh: Option<&str>) -> CredentialPair {
+    (access.to_string(), refresh.map(str::to_string))
+}
+
+/// Snapshot of an account's unsaved OAuth rotation chain for one persister write round
+/// ([`AccountManager::take_token_save_plan`]).
+#[derive(Debug, Clone)]
+pub struct TokenSavePlan {
+    pub links: Vec<CredentialPair>,
+    pub event: TokenRefreshEvent,
+    /// True while the account still holds `event`'s tokens (otherwise another path replaced them
+    /// and nothing of ours is left to write).
+    pub ours: bool,
+}
+
+/// What the server's token persister does after settling one save round
+/// ([`AccountManager::settle_token_save`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenSaveRound {
+    /// Another refresh landed while the round ran: write again.
+    Again,
+    /// Nothing left to save: the rotation chain has been cleared.
+    Done,
 }
 
 /// Snapshot returned when acquiring a concurrency slot for a request.
@@ -2868,7 +2914,7 @@ impl AccountManager {
                     }
                     a.refresh_retry_at = None;
                     a.refresh_unhelpful = false;
-                    event = Some(TokenRefreshEvent {
+                    let refresh_event = TokenRefreshEvent {
                         account_id,
                         config_id: a.config_id.clone(),
                         // The identity the stored config still has (the refresh may re-key it).
@@ -2880,7 +2926,9 @@ impl AccountManager {
                             refresh_token: a.refresh_token.clone(),
                             ..tokens.clone()
                         },
-                    });
+                    };
+                    a.record_token_rotation(&refresh_event);
+                    event = Some(refresh_event);
                 }
                 if healed {
                     st.drain_waiters(now);
@@ -3115,6 +3163,109 @@ impl AccountManager {
         })
     }
 
+    /// Take the account's unsaved rotation chain for one disk-write round, clearing its `dirty`
+    /// flag. Returns `None` when the account is gone or has no unsaved rotation chain.
+    pub fn take_token_save_plan(&self, account_id: u64) -> Option<TokenSavePlan> {
+        let mut st = self.lock_state();
+        let a = st.account_by_id_mut(account_id)?;
+        let chain = a.rotation_chain.as_mut()?;
+        chain.dirty = false;
+        let links = chain.links.clone();
+        let event = chain.newest.clone();
+        let ours = a.credential == event.new_tokens.access_token
+            && a.refresh_token.as_deref() == event.new_tokens.refresh_token.as_deref();
+        Some(TokenSavePlan { links, event, ours })
+    }
+
+    /// Apply the outcome of one disk-write round to the account's rotation chain.
+    ///
+    /// On a CAS conflict (`conflict == true`), adopts the other writer's disk credential (unless
+    /// strictly staler than live); adopting it ends our chain immediately (`Done`). Otherwise,
+    /// trims links preceding what is now on disk while keeping refreshes that joined during the
+    /// round, returning [`TokenSaveRound::Again`] if a refresh joined (`dirty`) or dropping the
+    /// chain and returning [`TokenSaveRound::Done`].
+    pub fn settle_token_save(
+        &self,
+        account_id: u64,
+        plan_links_len: usize,
+        outcome: Option<&PersistedTokens>,
+    ) -> TokenSaveRound {
+        let mut st = self.lock_state();
+        let Some(a) = st.account_by_id_mut(account_id) else {
+            return TokenSaveRound::Done;
+        };
+        if let Some(PersistedTokens {
+            account: disk,
+            conflict: true,
+        }) = outcome
+        {
+            if a.adopt_stored_credential(disk) {
+                info!(
+                    "[{}] Kept newer disk credential for account \"{}\"",
+                    a.provider.display_title(),
+                    a.name
+                );
+                st.drain_waiters(now_ms());
+                return TokenSaveRound::Done;
+            }
+        }
+        let Some(chain) = a.rotation_chain.as_mut() else {
+            return TokenSaveRound::Done;
+        };
+        if let Some(PersistedTokens { account: disk, .. }) = outcome {
+            if let Some(access) = disk.access_token.as_deref().filter(|s| !s.is_empty()) {
+                let on_disk = credential_pair(access, disk.refresh_token.as_deref());
+                // Links before the disk value can no longer be on disk; refreshes that joined
+                // during the round (after the plan's links) stay.
+                let joined = chain.links.split_off(plan_links_len.min(chain.links.len()));
+                let from_disk = chain.links.iter().position(|l| *l == on_disk);
+                chain.links = match from_disk {
+                    Some(i) => chain.links.split_off(i),
+                    None => vec![on_disk],
+                };
+                for link in joined {
+                    if !chain.links.contains(&link) {
+                        chain.links.push(link);
+                    }
+                }
+            }
+            if let Some(uuid) = disk.account_uuid.as_deref().filter(|s| !s.is_empty()) {
+                chain.newest.account_uuid = Some(uuid.to_string());
+            }
+        }
+        if chain.dirty {
+            TokenSaveRound::Again
+        } else {
+            a.rotation_chain = None;
+            TokenSaveRound::Done
+        }
+    }
+
+    /// True while the account has an unsaved rotation chain waiting to settle on disk.
+    pub fn has_pending_token_save(&self, account_id: u64) -> bool {
+        let st = self.lock_state();
+        st.account_by_id(account_id)
+            .is_some_and(|a| a.rotation_chain.is_some())
+    }
+
+    /// True when a persister writer waiting to retry should wake now — either another refresh
+    /// joined (`dirty`) or the account / chain is gone.
+    pub fn token_save_needs_wake(&self, account_id: u64) -> bool {
+        let st = self.lock_state();
+        st.account_by_id(account_id)
+            .and_then(|a| a.rotation_chain.as_ref())
+            .is_none_or(|chain| chain.dirty)
+    }
+
+    /// Snapshot of the account's unsaved rotation-chain links (`None` when no save is pending).
+    pub fn token_rotation_chain_links(&self, account_id: u64) -> Option<Vec<CredentialPair>> {
+        let st = self.lock_state();
+        st.account_by_id(account_id)?
+            .rotation_chain
+            .as_ref()
+            .map(|chain| chain.links.clone())
+    }
+
     /// Apply the xAI `/v1/user` lookup: subscription tier, email, team, and (only when unset) the user id.
     pub fn update_grok_user_meta(&self, account_id: u64, user: &GrokUser) {
         let non_empty = |v: &Option<String>| v.clone().filter(|s| !s.trim().is_empty());
@@ -3139,21 +3290,10 @@ impl AccountManager {
     }
 
     /// Sync accounts from a reloaded `TeamProxyConfig` on disk without losing live quota state
-    /// or overwriting newer refreshed credentials with staler disk tokens.
+    /// or overwriting newer refreshed credentials with staler disk tokens. A disk credential that
+    /// matches any link of the account's own unsaved rotation chain was written or refreshed past
+    /// by this manager and is never adopted; any other disk credential is adopted as usual.
     pub fn sync_accounts_from_disk(&self, disk: &TeamProxyConfig) -> usize {
-        self.sync_accounts_from_disk_keeping(disk, |_, _| false)
-    }
-
-    /// [`Self::sync_accounts_from_disk`] for a caller that saves refreshed tokens itself:
-    /// `own_link(account id, disk account)` tells whether the disk credential is a link of the
-    /// caller's own unsaved rotation chain. Such a credential was written or refreshed past by
-    /// the caller (the account holds a newer one) and is never adopted; any other disk credential
-    /// is adopted as usual. Called under the state lock.
-    pub fn sync_accounts_from_disk_keeping(
-        &self,
-        disk: &TeamProxyConfig,
-        own_link: impl Fn(u64, &AccountConfig) -> bool,
-    ) -> usize {
         let mut st = self.lock_state();
         let now = now_ms();
         let mut added = 0usize;
@@ -3280,15 +3420,16 @@ impl AccountManager {
                 }
             }
 
-            // Update credentials unless disk is strictly staler or a link of the caller's chain.
+            // Update credentials unless disk is strictly staler or a link of our unsaved chain.
             if da.account_type == "oauth" {
-                if !own_link(a.id, da) {
+                if !a.holds_rotation_chain_link(da) {
                     a.adopt_stored_credential(da);
                 }
             } else if da.account_type == "apikey" {
                 if let Some(key) = da.api_key.as_deref().filter(|k| !k.is_empty()) {
                     if a.credential != key {
                         a.credential = key.to_string();
+                        a.rotation_chain = None;
                         // A new key is new evidence: clear the auth doubt of the old one and heal
                         // a park, except a subscription state the disk flags still assert.
                         if a.status == AccountStatus::Error && !a.subscription_parked() {
@@ -3857,10 +3998,62 @@ fn build_live_account(
         remeasure_at: 0,
         last_fruitless_probe_at: 0,
         last_successful_at: None,
+        rotation_chain: None,
     }
 }
 
 impl LiveAccount {
+    /// Record an OAuth refresh `(previous, new)` into this account's unsaved rotation chain under
+    /// the `ManagerState` lock so no concurrent disk sync can roll back to a spent link.
+    fn record_token_rotation(&mut self, event: &TokenRefreshEvent) {
+        let previous = credential_pair(
+            &event.previous_access_token,
+            event.previous_refresh_token.as_deref(),
+        );
+        let refreshed = credential_pair(
+            &event.new_tokens.access_token,
+            event.new_tokens.refresh_token.as_deref(),
+        );
+        if let Some(chain) = self.rotation_chain.as_mut() {
+            for link in [previous, refreshed] {
+                if !chain.links.contains(&link) {
+                    chain.links.push(link);
+                }
+            }
+            let older = &chain.newest;
+            chain.newest = TokenRefreshEvent {
+                config_id: if event.config_id.is_empty() {
+                    older.config_id.clone()
+                } else {
+                    event.config_id.clone()
+                },
+                // Preserve the pre-rekey uuid that the config file still holds until a write lands.
+                account_uuid: older
+                    .account_uuid
+                    .clone()
+                    .or_else(|| event.account_uuid.clone()),
+                ..event.clone()
+            };
+            chain.dirty = true;
+        } else {
+            let mut links = vec![previous];
+            if !links.contains(&refreshed) {
+                links.push(refreshed);
+            }
+            self.rotation_chain = Some(TokenRotationChain {
+                links,
+                newest: event.clone(),
+                dirty: true,
+            });
+        }
+    }
+
+    /// True when `stored` holds any link of this account's unsaved rotation chain.
+    fn holds_rotation_chain_link(&self, stored: &AccountConfig) -> bool {
+        self.rotation_chain
+            .as_ref()
+            .is_some_and(|chain| holds_chain_link(stored, &chain.links))
+    }
     /// Parked for a subscription reason (Codex "ended", Anthropic organization access denied),
     /// which only the subscription flags, never a new credential, can lift.
     fn subscription_parked(&self) -> bool {
@@ -3906,6 +4099,8 @@ impl LiveAccount {
         self.refresh_unhelpful = false;
         self.usage_auth_streak = 0;
         self.refresh_retry_at = None;
+        // Disk already holds this credential, so any previous unsaved rotation chain is obsolete.
+        self.rotation_chain = None;
         true
     }
 }
@@ -5951,6 +6146,86 @@ mod tests {
         assert_eq!(ev[0].new_tokens.refresh_token.as_deref(), Some("rt-1"));
         assert!(am.still_holds_tokens(id, "at-2", Some("rt-1")));
         assert_eq!(hits.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    /// Issue #65: when `sync_accounts_from_disk` runs in the window after `ensure_token_fresh`
+    /// unlocks `ManagerState` and before `on_token_refresh` reaches any persister — with unknown
+    /// expiry (`None`) or an equal expiry (same-second JWT `exp`) — the live account must never
+    /// roll back to the spent credential still on disk.
+    #[tokio::test]
+    async fn sync_accounts_from_disk_before_refresh_hook_never_rolls_back_rotated_token() {
+        // 1. Unknown expiry (`expires_at: None`).
+        let handler_none: TokenHandler = Arc::new(|rt: &str| {
+            assert_eq!(rt, "rt-1");
+            (
+                200,
+                r#"{"access_token":"at-2","refresh_token":"rt-2"}"#.to_string(),
+            )
+        });
+        let (url, _hits, server) = spawn_token_server(handler_none).await;
+        let mut disk_acct = make_grok_account("grok-1", "at-1", "rt-1", 0);
+        disk_acct.expires_at = None;
+        let mut disk_cfg = TeamProxyConfig::create_default(PoolKind::Grok);
+        disk_cfg.grok_token_url = Some(url);
+        disk_cfg.accounts = vec![disk_acct];
+        let am = AccountManager::from_config(&disk_cfg);
+        let id = am.list_all_accounts()[0].id;
+
+        // Inject `sync_accounts_from_disk` right inside `on_token_refresh` (after `drop(st)`,
+        // before any external persister has observed the refresh).
+        let am_hook = am.clone();
+        let disk_hook = disk_cfg.clone();
+        am.on_token_refresh(move |_| {
+            am_hook.sync_accounts_from_disk(&disk_hook);
+        });
+
+        let rotated = am.ensure_token_fresh(id, true).await.unwrap().unwrap();
+        assert_eq!(rotated.access_token, "at-2");
+        assert_eq!(rotated.refresh_token.as_deref(), Some("rt-2"));
+        assert!(
+            am.still_holds_tokens(id, "at-2", Some("rt-2")),
+            "unknown-expiry disk sync in the post-unlock window rolled back to spent at-1/rt-1"
+        );
+        server.abort();
+
+        // 2. Equal expiry (same-second JWT `exp`: `disk_is_staler` returns false).
+        use base64::Engine;
+        const EXP_SECS: i64 = 2_000_000_000;
+        let jwt = |n: u32| -> String {
+            let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(format!(r#"{{"exp":{EXP_SECS},"n":{n}}}"#));
+            format!("e30.{payload}.sig")
+        };
+        let jwt1 = jwt(1);
+        let jwt2 = jwt(2);
+        let jwt2_resp = jwt2.clone();
+        let handler_same: TokenHandler = Arc::new(move |rt: &str| {
+            assert_eq!(rt, "rt-1");
+            (
+                200,
+                format!(r#"{{"access_token":"{jwt2_resp}","refresh_token":"rt-2"}}"#),
+            )
+        });
+        let (url, _hits, server) = spawn_token_server(handler_same).await;
+        let disk_acct = make_grok_account("grok-1", &jwt1, "rt-1", EXP_SECS * 1000);
+        let mut disk_cfg = TeamProxyConfig::create_default(PoolKind::Grok);
+        disk_cfg.grok_token_url = Some(url);
+        disk_cfg.accounts = vec![disk_acct];
+        let am = AccountManager::from_config(&disk_cfg);
+        let id = am.list_all_accounts()[0].id;
+
+        let am_hook = am.clone();
+        let disk_hook = disk_cfg.clone();
+        am.on_token_refresh(move |_| {
+            am_hook.sync_accounts_from_disk(&disk_hook);
+        });
+
+        am.ensure_token_fresh(id, true).await.unwrap().unwrap();
+        assert!(
+            am.still_holds_tokens(id, &jwt2, Some("rt-2")),
+            "equal-expiry disk sync in the post-unlock window rolled back to spent jwt1/rt-1"
+        );
         server.abort();
     }
 
