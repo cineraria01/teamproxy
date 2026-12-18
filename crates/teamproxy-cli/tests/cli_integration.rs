@@ -2982,3 +2982,53 @@ fn cli_json_usage_error_emits_error_event_and_gateway_done_has_symmetric_fields(
     assert!(gw_v.get("pathHint").is_some(), "gateway done must include pathHint: {gw_v}");
     assert_eq!(gw_v["results"], json!([]), "gateway done must include results array: {gw_v}");
 }
+
+/// #51: 같은 포트에 확인된 서버가 이미 떠 있을 때 `--host` 덮어쓰기를 주면
+/// 조용히 `already_running: true`로 무시하지 않고 명확한 오류/재기동 안내를 반환한다.
+#[test]
+fn start_daemon_refuses_host_override_when_verified_server_already_running() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let cfg_path = home.join("teamclaude.json");
+    let mut cfg = lifecycle_config(PoolKind::Anthropic);
+    cfg.proxy.port = closed_port();
+    save_config_atomic(&cfg_path, &cfg).unwrap();
+    let _guard = ServerGuard::new(home, &cfg_path);
+    let cfg_s = cfg_path.to_str().unwrap();
+
+    let up = run_lifecycle(home, &cfg_path, &["claude", "server", "--daemon", "--port", "0", "--config", cfg_s]);
+    assert!(up.status.success(), "stderr: {}", String::from_utf8_lossy(&up.stderr));
+    let state = teamproxy_core::config::read_server_state(&cfg_path).expect("state written");
+
+    let with_host = run_lifecycle(
+        home,
+        &cfg_path,
+        &[
+            "claude",
+            "server",
+            "--daemon",
+            "--port",
+            &state.port.to_string(),
+            "--host",
+            "0.0.0.0",
+            "--json",
+            "--config",
+            cfg_s,
+        ],
+    );
+    assert!(
+        !with_host.status.success(),
+        "must refuse --host override on already-running server: stdout={} stderr={}",
+        String::from_utf8_lossy(&with_host.stdout),
+        String::from_utf8_lossy(&with_host.stderr)
+    );
+    let body = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&with_host.stdout),
+        String::from_utf8_lossy(&with_host.stderr)
+    );
+    assert!(
+        body.contains("--host") && body.contains("restart"),
+        "error must explain --host override cannot apply to running server and suggest restart: {body}"
+    );
+}

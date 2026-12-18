@@ -1269,6 +1269,12 @@ async fn start_daemon_server(
         if has_override && !overrides.any_port() && port != wanted {
             return Err(LifecycleError::AlreadyRunningElsewhere { port, pid, wanted }.into());
         }
+        if let Some(ref host) = overrides.host {
+            return Err(anyhow!(
+                "이 설정의 서버가 이미 포트 {port} (pid {pid})에서 실행 중이라 --host {host} 덮어쓰기를 적용할 수 없습니다. '{} restart --host {host}' 또는 'stop' 후 다시 시작하세요.",
+                pool.cli_name()
+            ));
+        }
         return Ok(DaemonOutcome { port, pid: Some(pid), already_running: true });
     }
     if probe.port_open {
