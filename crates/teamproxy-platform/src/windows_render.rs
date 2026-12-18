@@ -936,6 +936,42 @@ pub(crate) fn stop_windows_service_with(
     Ok(())
 }
 
+/// Seam for unit-testing Windows `service_restart` ordering (stop → in-place legacy `.cmd` upgrade
+/// → wait out of `Running` → start) on every OS.
+pub(crate) trait WindowsRestartRunner {
+    fn stop(&mut self, label: &str) -> Result<()>;
+    fn read_cmd(&mut self, cmd_path: &Path) -> Option<String>;
+    fn write_cmd(&mut self, cmd_path: &Path, content: &str) -> Result<()>;
+    fn query_task_state(&mut self, label: &str) -> Result<TaskState>;
+    fn sleep_poll(&mut self);
+    fn start(&mut self, label: &str) -> Result<()>;
+}
+
+pub(crate) fn restart_windows_service_with(
+    dir: &Path,
+    label: &str,
+    runner: &mut dyn WindowsRestartRunner,
+) -> Result<()> {
+    runner.stop(label)?;
+    let cmd_path = dir.join(format!("{label}-server.cmd"));
+    if let Some(existing) = runner.read_cmd(&cmd_path) {
+        if !is_supervised_server_cmd(&existing) {
+            if let Some(upgraded) = upgrade_existing_server_cmd(&existing, label) {
+                runner.write_cmd(&cmd_path, &upgraded)?;
+            }
+        }
+    }
+    // Task XML sets `<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>`; wait until
+    // Task Scheduler transitions out of `Running` so `schtasks /Run` is never silently ignored.
+    for _ in 0..50 {
+        if !matches!(runner.query_task_state(label), Ok(TaskState::Running)) {
+            break;
+        }
+        runner.sleep_poll();
+    }
+    runner.start(label)
+}
+
 /// PowerShell that prints the pids whose command line runs this task's `.vbs` or `.cmd` (wscript and cmd), never itself.
 pub(crate) fn task_process_query(dir: &Path, label: &str) -> String {
     let lit = |p: PathBuf| p.to_string_lossy().replace('\'', "''");
@@ -1800,6 +1836,109 @@ TASK|1\r\n\
         assert!(
             ps.contains("& schtasks.exe /Run /TN $label >$null 2>$null; Start-Sleep -Milliseconds 300; if (-not (Test-Path -LiteralPath $staged)) { & schtasks.exe /End /TN $label >$null 2>$null;"),
             "if service_stop races with /Run, helper must immediately /End the task and exit: {ps}"
+        );
+    }
+
+    #[test]
+    fn service_restart_upgrades_legacy_cmd_waits_out_of_running_and_starts() {
+        struct FakeRestartRunner {
+            events: Vec<String>,
+            cmd_content: Option<String>,
+            states: std::collections::VecDeque<TaskState>,
+            fail_write: bool,
+        }
+        impl WindowsRestartRunner for FakeRestartRunner {
+            fn stop(&mut self, label: &str) -> Result<()> {
+                self.events.push(format!("stop:{label}"));
+                Ok(())
+            }
+            fn read_cmd(&mut self, _cmd_path: &Path) -> Option<String> {
+                self.events.push("read_cmd".into());
+                self.cmd_content.clone()
+            }
+            fn write_cmd(&mut self, _cmd_path: &Path, content: &str) -> Result<()> {
+                self.events.push("write_cmd".into());
+                if self.fail_write {
+                    bail!("disk full");
+                }
+                self.cmd_content = Some(content.to_string());
+                Ok(())
+            }
+            fn query_task_state(&mut self, label: &str) -> Result<TaskState> {
+                let st = self.states.pop_front().unwrap_or(TaskState::Ready);
+                self.events.push(format!("state:{label}={st:?}"));
+                Ok(st)
+            }
+            fn sleep_poll(&mut self) {
+                self.events.push("sleep_poll".into());
+            }
+            fn start(&mut self, label: &str) -> Result<()> {
+                self.events.push(format!("start:{label}"));
+                Ok(())
+            }
+        }
+
+        let dir = Path::new(r"C:\Users\u\AppData\Local\teamproxy");
+        let legacy_cmd = "\
+@echo off\r\n\
+set \"TEAMCLAUDE_CONFIG=C:\\Users\\u\\.config\\teamgateway.json\"\r\n\
+set \"TEAMCLAUDE_PROVIDER=gateway\"\r\n\
+set \"LOG=C:\\Users\\u\\AppData\\Local\\teamproxy\\logs\\gateway.log\"\r\n\
+\"C:\\Users\\u\\.local\\bin\\teamproxy.exe\" \"gateway\" \"server\" >> \"%LOG%\" 2>&1 & call exit /b %%ERRORLEVEL%%\r\n";
+
+        let mut runner = FakeRestartRunner {
+            events: Vec::new(),
+            cmd_content: Some(legacy_cmd.into()),
+            states: [TaskState::Running, TaskState::Running, TaskState::Ready]
+                .into_iter()
+                .collect(),
+            fail_write: false,
+        };
+        restart_windows_service_with(dir, "teamgateway", &mut runner).unwrap();
+        assert_eq!(
+            runner.events,
+            vec![
+                "stop:teamgateway",
+                "read_cmd",
+                "write_cmd",
+                "state:teamgateway=Running",
+                "sleep_poll",
+                "state:teamgateway=Running",
+                "sleep_poll",
+                "state:teamgateway=Ready",
+                "start:teamgateway",
+            ]
+        );
+        assert!(
+            is_supervised_server_cmd(runner.cmd_content.as_deref().unwrap()),
+            "legacy .cmd must be rewritten to supervised loop on restart"
+        );
+
+        // Second restart on an already-upgraded `.cmd` skips `write_cmd`.
+        runner.events.clear();
+        runner.states = [TaskState::Ready].into_iter().collect();
+        restart_windows_service_with(dir, "teamgateway", &mut runner).unwrap();
+        assert_eq!(
+            runner.events,
+            vec![
+                "stop:teamgateway",
+                "read_cmd",
+                "state:teamgateway=Ready",
+                "start:teamgateway",
+            ]
+        );
+
+        // Propagate atomic `.cmd` rewrite failure instead of silently booting the stale batch file.
+        let mut failing_runner = FakeRestartRunner {
+            events: Vec::new(),
+            cmd_content: Some(legacy_cmd.into()),
+            states: [TaskState::Ready].into_iter().collect(),
+            fail_write: true,
+        };
+        assert!(restart_windows_service_with(dir, "teamgateway", &mut failing_runner).is_err());
+        assert_eq!(
+            failing_runner.events,
+            vec!["stop:teamgateway", "read_cmd", "write_cmd"]
         );
     }
 }
