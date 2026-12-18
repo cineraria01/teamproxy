@@ -336,6 +336,156 @@ pub(crate) fn win_start_token_for(info: &WinProcessInfo, recorded: &str) -> Stri
     }
 }
 
+/// PowerShell that prints `<pid>|<ppid>|<command line>` of every Win32 process in UTF-8 so Rust
+/// can walk the task wrapper tree (`wscript.exe` → `cmd.exe` → `teamproxy.exe`) deterministically.
+pub(crate) fn win_process_table_query() -> &'static str {
+    "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); \
+     Get-CimInstance Win32_Process | ForEach-Object { Write-Output \"$($_.ProcessId)|$($_.ParentProcessId)|$($_.CommandLine)\" }"
+}
+
+/// One row from [`win_process_table_query`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WinProcessRow {
+    pub(crate) pid: u32,
+    pub(crate) ppid: u32,
+    pub(crate) command: String,
+}
+
+pub(crate) fn parse_win_process_table(stdout: &str) -> Vec<WinProcessRow> {
+    let mut out = Vec::new();
+    for line in stdout.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.splitn(3, '|');
+        let (Some(pid_raw), Some(ppid_raw)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let (Ok(pid), Ok(ppid)) = (pid_raw.trim().parse::<u32>(), ppid_raw.trim().parse::<u32>()) else {
+            continue;
+        };
+        let command = parts.next().unwrap_or("").trim().to_string();
+        out.push(WinProcessRow { pid, ppid, command });
+    }
+    out
+}
+
+fn normalize_win_cmd_for_match(raw: &str) -> String {
+    raw.replace(r"\\?\", "")
+        .replace('/', r"\")
+        .to_lowercase()
+}
+
+fn win_join_script(dir: &Path, file_name: &str) -> String {
+    let base = normalize_win_cmd_for_match(&dir.to_string_lossy());
+    let base = base.trim_end_matches('\\');
+    format!(r"{base}\{file_name}").to_lowercase()
+}
+
+fn contains_exact_path_token(haystack_norm: &str, needle_norm: &str) -> bool {
+    if needle_norm.is_empty() {
+        return false;
+    }
+    let mut search_from = 0;
+    while let Some(rel) = haystack_norm[search_from..].find(needle_norm) {
+        let idx = search_from + rel;
+        let after = idx + needle_norm.len();
+        let boundary_ok = matches!(
+            haystack_norm[after..].chars().next(),
+            None | Some('"' | '\'' | ' ' | '\t')
+        );
+        if boundary_ok {
+            return true;
+        }
+        search_from = idx + needle_norm.chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
+/// `true` when `command` invokes `{dir}\{label}-server.vbs` or `{dir}\{label}-server.cmd`
+/// (case- and slash-insensitive, bounded so `.cmd.next-…` staging paths never match).
+pub(crate) fn command_mentions_task_script(command: &str, dir: &Path, label: &str) -> bool {
+    let cmd_norm = normalize_win_cmd_for_match(command);
+    let vbs = win_join_script(dir, &format!("{label}-server.vbs"));
+    let cmd = win_join_script(dir, &format!("{label}-server.cmd"));
+    contains_exact_path_token(&cmd_norm, &vbs) || contains_exact_path_token(&cmd_norm, &cmd)
+}
+
+/// Collect PIDs belonging to `label`'s scheduled-task runner tree (`wscript.exe`, `cmd.exe`, and
+/// all descendant processes such as `teamproxy.exe` or a backoff sleep), ordered parents-first
+/// (BFS) so killing an outer wrapper terminates its children before the loop can iterate again.
+/// `exclude_pid` (the caller itself) is never included.
+pub(crate) fn collect_task_tree_pids(
+    exclude_pid: u32,
+    rows: &[WinProcessRow],
+    dir: &Path,
+    label: &str,
+) -> Vec<u32> {
+    let mut targets: Vec<u32> = Vec::new();
+    for row in rows {
+        if row.pid > 0
+            && row.pid != exclude_pid
+            && command_mentions_task_script(&row.command, dir, label)
+            && !targets.contains(&row.pid)
+        {
+            targets.push(row.pid);
+        }
+    }
+    let mut idx = 0;
+    while idx < targets.len() {
+        let parent = targets[idx];
+        for row in rows {
+            if row.pid > 0
+                && row.pid != exclude_pid
+                && row.ppid == parent
+                && !targets.contains(&row.pid)
+            {
+                targets.push(row.pid);
+            }
+        }
+        idx += 1;
+    }
+    targets
+}
+
+/// Seam for unit-testing Windows `service_stop` command ordering on every OS.
+pub(crate) trait WindowsStopRunner {
+    fn collect_target_pids(&mut self, dir: &Path, label: &str) -> Vec<u32>;
+    fn schtasks_end(&mut self, label: &str) -> Result<(bool, String)>;
+    fn query_task_state(&mut self, label: &str) -> Result<TaskState>;
+    fn is_process_alive(&mut self, pid: u32) -> bool;
+    fn kill_process_tree(&mut self, pid: u32);
+}
+
+/// Stop a Windows scheduled-task service safely (#17):
+/// 1. Collect the task's wrapper/descendant PIDs (`wscript.exe` → `cmd.exe` → `teamproxy.exe`) first.
+/// 2. Run `schtasks /End` **before** killing anything so Task Scheduler marks the task stopped cleanly
+///    and never arms its `<RestartOnFailure><Interval>PT1M</Interval>` timer.
+/// 3. Terminate only the collected PIDs that are still alive after `/End` (`wscript.exe` exits on
+///    `/End`, while the child `cmd.exe` supervisor loop and server process survive `/End` and are
+///    reaped tree-first by `taskkill /T /F`).
+pub(crate) fn stop_windows_service_with(
+    dir: &Path,
+    label: &str,
+    runner: &mut dyn WindowsStopRunner,
+) -> Result<()> {
+    let pids = runner.collect_target_pids(dir, label);
+    let (ok, stderr) = runner.schtasks_end(label)?;
+    // `/End` fails (with a localized message) when the task is missing or not running: stopping is
+    // idempotent, so only a task that is still Running counts as a failure — and we must not
+    // `taskkill` while Task Scheduler still considers the task Running.
+    if !ok && runner.query_task_state(label)? == TaskState::Running {
+        bail!("schtasks /End failed: {}", stderr.trim());
+    }
+    for pid in pids {
+        if runner.is_process_alive(pid) {
+            runner.kill_process_tree(pid);
+        }
+    }
+    Ok(())
+}
+
 /// PowerShell that prints the pids whose command line runs this task's `.vbs` or `.cmd` (wscript and cmd), never itself.
 pub(crate) fn task_process_query(dir: &Path, label: &str) -> String {
     let lit = |p: PathBuf| p.to_string_lossy().replace('\'', "''");
@@ -735,6 +885,182 @@ mod tests {
         assert!(
             win_src.contains("TASK_RESTART_INTERVAL_SECS"),
             "windows.rs SUPERVISOR_RESTART_INTERVAL must derive from windows_render::TASK_RESTART_INTERVAL_SECS"
+        );
+    }
+
+    struct FakeWindowsStopRunner {
+        events: Vec<String>,
+        initial_pids: Vec<u32>,
+        alive: std::collections::HashSet<u32>,
+        children: std::collections::HashMap<u32, Vec<u32>>,
+        end_dies: Vec<u32>,
+        end_result: (bool, String),
+        state_after_end: TaskState,
+    }
+
+    impl FakeWindowsStopRunner {
+        fn kill_tree_in_set(&mut self, pid: u32) {
+            self.alive.remove(&pid);
+            if let Some(kids) = self.children.get(&pid).cloned() {
+                for k in kids {
+                    self.kill_tree_in_set(k);
+                }
+            }
+        }
+    }
+
+    impl WindowsStopRunner for FakeWindowsStopRunner {
+        fn collect_target_pids(&mut self, _dir: &Path, label: &str) -> Vec<u32> {
+            self.events.push(format!("collect_pids:{label}"));
+            self.initial_pids.clone()
+        }
+
+        fn schtasks_end(&mut self, label: &str) -> Result<(bool, String)> {
+            self.events.push(format!("schtasks_end:{label}"));
+            for pid in self.end_dies.clone() {
+                self.alive.remove(&pid);
+            }
+            Ok(self.end_result.clone())
+        }
+
+        fn query_task_state(&mut self, label: &str) -> Result<TaskState> {
+            self.events.push(format!("query_state:{label}"));
+            Ok(self.state_after_end)
+        }
+
+        fn is_process_alive(&mut self, pid: u32) -> bool {
+            let alive = self.alive.contains(&pid);
+            self.events.push(format!("is_alive:{pid}={alive}"));
+            alive
+        }
+
+        fn kill_process_tree(&mut self, pid: u32) {
+            self.events.push(format!("taskkill:{pid}"));
+            self.kill_tree_in_set(pid);
+        }
+    }
+
+    #[test]
+    fn collect_task_tree_pids_orders_parents_before_children_and_excludes_caller() {
+        let dir = Path::new(r"C:\Users\홍길동\AppData\Local\teamproxy");
+        let stdout = "\
+            100|4|wscript.exe //B //Nologo \"C:\\Users\\홍길동\\AppData\\Local\\teamproxy\\teamgateway-server.vbs\"\r\n\
+            101|100|cmd.exe /d /v:off /s /c \"\"C:\\Users\\홍길동\\AppData\\Local\\teamproxy\\teamgateway-server.cmd\"\"\r\n\
+            102|101|\"C:\\App\\teamproxy.exe\" \"gateway\" \"server\" \"--config\" \"C:\\cfg\\teamgateway.json\"\r\n\
+            103|101|powershell -NoProfile -NonInteractive -Command \"Start-Sleep -Seconds 60\"\r\n\
+            200|4|wscript.exe //B //Nologo \"C:\\Users\\홍길동\\AppData\\Local\\teamproxy\\teamclaude-server.vbs\"\r\n\
+            201|200|\"C:\\App\\teamproxy.exe\" \"claude\" \"server\"\r\n\
+            300|4|powershell.exe -File \"C:\\Users\\홍길동\\AppData\\Local\\teamproxy\\.teamgateway-server.cmd.next-99\"\r\n\
+            999|101|caller-itself\r\n";
+        let rows = parse_win_process_table(stdout);
+        let pids = collect_task_tree_pids(999, &rows, dir, "teamgateway");
+        assert_eq!(pids, vec![100, 101, 102, 103]);
+    }
+
+    #[test]
+    fn service_stop_ends_scheduled_task_before_killing_only_surviving_pids() {
+        let dir = Path::new(r"C:\Users\u\AppData\Local\teamproxy");
+        let mut children = std::collections::HashMap::new();
+        children.insert(100, vec![101]);
+        children.insert(101, vec![102]);
+        let mut fake = FakeWindowsStopRunner {
+            events: Vec::new(),
+            initial_pids: vec![100, 101, 102],
+            alive: [100, 101, 102].into_iter().collect(),
+            children,
+            // `schtasks /End` terminates `wscript.exe` (100), leaving `cmd.exe` (101) and `teamproxy.exe` (102).
+            end_dies: vec![100],
+            end_result: (true, String::new()),
+            state_after_end: TaskState::Ready,
+        };
+        stop_windows_service_with(dir, "teamgateway", &mut fake).unwrap();
+        assert_eq!(
+            fake.events,
+            vec![
+                "collect_pids:teamgateway",
+                "schtasks_end:teamgateway",
+                "is_alive:100=false",
+                "is_alive:101=true",
+                "taskkill:101",
+                "is_alive:102=false",
+            ]
+        );
+    }
+
+    #[test]
+    fn service_stop_kills_orphaned_descendant_when_wrapper_exited_on_end() {
+        let dir = Path::new(r"C:\Users\u\AppData\Local\teamproxy");
+        let mut fake = FakeWindowsStopRunner {
+            events: Vec::new(),
+            initial_pids: vec![100, 101, 102],
+            alive: [100, 101, 102].into_iter().collect(),
+            children: std::collections::HashMap::new(),
+            // Both wscript (100) and cmd (101) died on `/End`, leaving orphaned server (102).
+            end_dies: vec![100, 101],
+            end_result: (true, String::new()),
+            state_after_end: TaskState::Ready,
+        };
+        stop_windows_service_with(dir, "teamgateway", &mut fake).unwrap();
+        assert_eq!(
+            fake.events,
+            vec![
+                "collect_pids:teamgateway",
+                "schtasks_end:teamgateway",
+                "is_alive:100=false",
+                "is_alive:101=false",
+                "is_alive:102=true",
+                "taskkill:102",
+            ]
+        );
+    }
+
+    #[test]
+    fn service_stop_is_idempotent_when_task_already_ready_or_missing() {
+        let dir = Path::new(r"C:\Users\u\AppData\Local\teamproxy");
+        let mut fake = FakeWindowsStopRunner {
+            events: Vec::new(),
+            initial_pids: vec![102],
+            alive: [102].into_iter().collect(),
+            children: std::collections::HashMap::new(),
+            end_dies: Vec::new(),
+            end_result: (false, "오류: 시스템이 지정된 파일을 찾을 수 없습니다.".into()),
+            state_after_end: TaskState::Missing,
+        };
+        stop_windows_service_with(dir, "teamgateway", &mut fake).unwrap();
+        assert_eq!(
+            fake.events,
+            vec![
+                "collect_pids:teamgateway",
+                "schtasks_end:teamgateway",
+                "query_state:teamgateway",
+                "is_alive:102=true",
+                "taskkill:102",
+            ]
+        );
+    }
+
+    #[test]
+    fn service_stop_fails_without_killing_when_end_leaves_task_running() {
+        let dir = Path::new(r"C:\Users\u\AppData\Local\teamproxy");
+        let mut fake = FakeWindowsStopRunner {
+            events: Vec::new(),
+            initial_pids: vec![100, 101, 102],
+            alive: [100, 101, 102].into_iter().collect(),
+            children: std::collections::HashMap::new(),
+            end_dies: Vec::new(),
+            end_result: (false, "액세스가 거부되었습니다.".into()),
+            state_after_end: TaskState::Running,
+        };
+        let err = stop_windows_service_with(dir, "teamgateway", &mut fake).unwrap_err();
+        assert!(err.to_string().contains("schtasks /End failed"), "{err}");
+        assert_eq!(
+            fake.events,
+            vec![
+                "collect_pids:teamgateway",
+                "schtasks_end:teamgateway",
+                "query_state:teamgateway",
+            ],
+            "must never taskkill while Task Scheduler still considers the task Running (would arm RestartOnFailure)"
         );
     }
 }

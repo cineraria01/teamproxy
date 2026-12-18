@@ -1,10 +1,12 @@
 #![cfg(target_os = "windows")]
 
 use crate::windows_render::{
-    cmd_env_value, encode_utf16le_bom, format_task_user_from_env, is_teamproxy_multicall_shim,
-    parse_task_state, parse_whoami_sid, parse_win_process, render_multicall_shim,
-    render_server_cmd, render_server_vbs, render_task_xml, task_process_query, task_state_query,
-    win_process_query, win_start_token, win_start_token_for, TaskState, WinProcessInfo,
+    cmd_env_value, collect_task_tree_pids, encode_utf16le_bom, format_task_user_from_env,
+    is_teamproxy_multicall_shim, parse_task_state, parse_whoami_sid, parse_win_process,
+    parse_win_process_table, render_multicall_shim, render_server_cmd, render_server_vbs,
+    render_task_xml, stop_windows_service_with, task_state_query, win_process_query,
+    win_process_table_query, win_start_token, win_start_token_for, TaskState, WinProcessInfo,
+    WindowsStopRunner,
 };
 use crate::{ProcessIdentity, ServiceConfig, ServiceStatus};
 use anyhow::{anyhow, Context, Result};
@@ -234,40 +236,76 @@ pub fn service_start(label: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn service_stop(label: &str) -> Result<()> {
-    // `/End` ends only the task's wscript; the cmd and server under it would keep the port, so end that tree first.
-    let query = task_process_query(&local_app_data().join("teamproxy"), label);
-    if let Ok(out) = hidden_command("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &query])
-        .output()
-    {
-        for pid in String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .filter_map(|l| l.trim().parse::<u32>().ok())
-        {
-            let _ = hidden_command("taskkill")
-                .args(["/PID", &pid.to_string(), "/T", "/F"])
-                .output();
+struct OsWindowsStopRunner {
+    killed_pids: Vec<u32>,
+}
+
+impl WindowsStopRunner for OsWindowsStopRunner {
+    fn collect_target_pids(&mut self, dir: &Path, label: &str) -> Vec<u32> {
+        let Ok(out) = hidden_command("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", win_process_table_query()])
+            .output()
+        else {
+            return Vec::new();
+        };
+        if !out.status.success() {
+            return Vec::new();
         }
+        let rows = parse_win_process_table(&String::from_utf8_lossy(&out.stdout));
+        collect_task_tree_pids(std::process::id(), &rows, dir, label)
     }
-    let out = hidden_command("schtasks")
-        .args(["/End", "/TN", label])
-        .output()
-        .context("schtasks /End failed")?;
-    // `/End` fails (with a localized message) when the task is missing or not running: stopping is
-    // idempotent, so only a task that is still Running counts as a failure.
-    if !out.status.success() && query_task_state(label)? == TaskState::Running {
-        return Err(anyhow!(
-            "schtasks /End failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+
+    fn schtasks_end(&mut self, label: &str) -> Result<(bool, String)> {
+        let out = hidden_command("schtasks")
+            .args(["/End", "/TN", label])
+            .output()
+            .context("schtasks /End failed")?;
+        Ok((
+            out.status.success(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        ))
+    }
+
+    fn query_task_state(&mut self, label: &str) -> Result<TaskState> {
+        query_task_state(label)
+    }
+
+    fn is_process_alive(&mut self, pid: u32) -> bool {
+        is_process_alive(pid)
+    }
+
+    fn kill_process_tree(&mut self, pid: u32) {
+        let _ = hidden_command("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .output();
+        self.killed_pids.push(pid);
+    }
+}
+
+pub fn service_stop(label: &str) -> Result<()> {
+    let dir = local_app_data().join("teamproxy");
+    let mut runner = OsWindowsStopRunner { killed_pids: Vec::new() };
+    stop_windows_service_with(&dir, label, &mut runner)?;
+    // `taskkill /F` can return slightly before the kernel reaps the processes and releases the port.
+    for _ in 0..40 {
+        if runner.killed_pids.iter().all(|&pid| !is_process_alive(pid)) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
     }
     Ok(())
 }
 
 pub fn service_restart(label: &str) -> Result<()> {
     service_stop(label)?;
-    thread::sleep(Duration::from_millis(500));
+    // Task XML sets `<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>`; wait until
+    // Task Scheduler transitions out of `Running` so `schtasks /Run` is never silently ignored.
+    for _ in 0..50 {
+        if !matches!(query_task_state(label), Ok(TaskState::Running)) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
     service_start(label)
 }
 
