@@ -2300,7 +2300,7 @@ impl UnsupportedInstallReason {
                 "macOS 격리 실행(App Translocation) 상태라 업데이트할 수 없습니다. TeamProxy.app을 응용 프로그램 폴더로 옮긴 뒤 다시 실행하세요."
             }
             Self::ReadOnlyVolume => {
-                "읽기 전용 볼륨(디스크 이미지 등)에서 실행 중이라 업데이트할 수 없습니다. 응용 프로그램 폴더로 복사한 뒤 실행하세요."
+                "읽기 전용 볼륨(디스크 이미지 등)이나 패키지 관리자(Homebrew·Nix)가 관리하는 경로라 자체 업데이트할 수 없습니다. 패키지 관리자로 업데이트하거나 응용 프로그램 폴더로 복사한 뒤 실행하세요."
             }
             Self::DevBuild => "개발 빌드(target/debug·target/release)는 자동 업데이트하지 않습니다.",
             Self::Unknown => "실행 파일 위치를 확인할 수 없어 자동 업데이트를 할 수 없습니다.",
@@ -2514,7 +2514,7 @@ fn is_dev_build_path(exe: &Path, ignore_case: bool) -> bool {
 
 /// Package-manager managed install prefixes (Homebrew Cellar, Nix store) whose binaries must not
 /// be overwritten in-place by self-update.
-fn is_package_manager_path(exe: &Path) -> bool {
+pub fn is_package_manager_path(exe: &Path) -> bool {
     const ROOTS: &[&str] = &[
         "/opt/homebrew/Cellar",
         "/usr/local/Cellar",
@@ -5041,6 +5041,33 @@ mod self_update_tests {
         }
         let cli = standalone_cli_target(&staged.0.join("teamproxy"), current_release_arch());
         assert!(relaunch_self_app(&cli).unwrap_err().to_string().contains("CLI"));
+    }
+
+    #[test]
+    fn read_only_volume_guidance_covers_package_managers_and_distinguishes_normal_paths() {
+        let guidance = R::ReadOnlyVolume.guidance();
+        assert!(guidance.contains("읽기 전용 볼륨"), "guidance must mention read-only volume: {guidance}");
+        assert!(guidance.contains("패키지 관리자"), "guidance must mention package manager: {guidance}");
+        assert!(guidance.contains("Homebrew"), "guidance must mention Homebrew: {guidance}");
+        assert!(guidance.contains("Nix"), "guidance must mention Nix: {guidance}");
+
+        for managed in [
+            "/opt/homebrew/Cellar/teamproxy/2.0.40/bin/teamproxy",
+            "/usr/local/Cellar/teamproxy/2.0.40/bin/teamproxy",
+            "/home/linuxbrew/.linuxbrew/Cellar/teamproxy/2.0.40/bin/teamproxy",
+            "/nix/store/0123456789-teamproxy-2.0.40/bin/teamproxy",
+        ] {
+            assert!(is_package_manager_path(Path::new(managed)), "must detect package manager path: {managed}");
+        }
+        for unmanaged in [
+            "/Applications/TeamProxy.app/Contents/MacOS/teamproxy-gui",
+            "/Volumes/TeamProxy 2.0.40/TeamProxy.app/Contents/MacOS/teamproxy-gui",
+            "/usr/local/bin/teamproxy",
+            "/opt/homebrew/Cellar2/teamproxy",
+            "/nix/store2/teamproxy",
+        ] {
+            assert!(!is_package_manager_path(Path::new(unmanaged)), "must not misclassify normal path: {unmanaged}");
+        }
     }
 
     #[test]

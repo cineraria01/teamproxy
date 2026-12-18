@@ -482,7 +482,7 @@ pub fn unsupported_reason_message(reason: UnsupportedInstallReason) -> &'static 
             "macOS 앱 격리(App Translocation) 상태로 실행 중입니다 — TeamProxy.app을 응용 프로그램 폴더로 옮긴 뒤 다시 실행하세요"
         }
         UnsupportedInstallReason::ReadOnlyVolume => {
-            "읽기 전용 볼륨(DMG 등)에서 실행 중입니다 — TeamProxy.app을 응용 프로그램 폴더로 복사한 뒤 실행하세요"
+            "읽기 전용 볼륨(DMG 등)이나 패키지 관리자(Homebrew·Nix) 경로에서 실행 중입니다 — 패키지 관리자로 업데이트하거나 응용 프로그램 폴더로 복사한 뒤 실행하세요"
         }
         UnsupportedInstallReason::DevBuild => {
             "개발 빌드(target/debug·target/release)는 자동 업데이트하지 않습니다 — 릴리스 패키지로 설치한 TeamProxy에서 사용하세요"

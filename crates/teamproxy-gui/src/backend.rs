@@ -5307,6 +5307,11 @@ pub(crate) fn read_gemini_registration(path: &Path, exe: Option<&Path>) -> Gemin
 pub(crate) fn validate_mcp_cli_bin(exe: &Path) -> Result<(), String> {
     use teamproxy_core::updater::UnsupportedInstallReason as R;
     match teamproxy_platform::inspect_self_update_target_for(exe) {
+        SelfUpdateTarget::Unsupported(R::ReadOnlyVolume)
+            if teamproxy_platform::is_package_manager_path(exe) =>
+        {
+            Ok(())
+        }
         SelfUpdateTarget::Unsupported(reason) => Err(match reason {
             R::MacAppTranslocation => "macOS 격리 실행(App Translocation) 경로는 MCP에 등록할 수 없습니다. TeamProxy.app을 응용 프로그램 폴더로 옮긴 뒤 다시 시도하세요.".to_string(),
             R::ReadOnlyVolume => "읽기 전용 볼륨(디스크 이미지 등)의 경로는 MCP에 등록할 수 없습니다. 응용 프로그램 폴더로 복사한 뒤 다시 시도하세요.".to_string(),
@@ -8814,6 +8819,41 @@ mod tests {
         )
         .is_err());
         assert!(!mcp_path.exists(), "rejected registration must never write mcp_config.json");
+    }
+
+    #[test]
+    fn gemini_mcp_allows_package_manager_cli_paths_and_rejects_dmg() {
+        let dir = unique_temp_dir("gemini-pkgmgr-cli");
+        let _guard = TempDirGuard(dir.clone());
+
+        let homebrew_arm = PathBuf::from("/opt/homebrew/Cellar/teamproxy/2.0.40/bin/teamproxy");
+        let homebrew_intel = PathBuf::from("/usr/local/Cellar/teamproxy/2.0.40/bin/teamproxy");
+        let nix_store = PathBuf::from("/nix/store/abc-teamproxy/bin/teamproxy");
+        let dev_debug = PathBuf::from("/Users/tester/src/teamproxy/target/debug/teamproxy");
+        let temp_bin = dir.join("teamproxy");
+
+        assert!(
+            validate_mcp_cli_bin(&homebrew_arm).is_ok(),
+            "Homebrew arm64 Cellar binary is a persistent install and must be allowed for MCP"
+        );
+        assert!(
+            validate_mcp_cli_bin(&homebrew_intel).is_ok(),
+            "Homebrew Intel Cellar binary is a persistent install and must be allowed for MCP"
+        );
+        assert!(
+            validate_mcp_cli_bin(&nix_store).is_ok(),
+            "Nix store binary is a persistent install and must be allowed for MCP"
+        );
+        assert_eq!(
+            select_persistent_cli_bin(vec![dev_debug.clone(), homebrew_arm.clone()]),
+            Ok(homebrew_arm)
+        );
+        assert!(validate_mcp_cli_bin(&dev_debug).is_err(), "target/debug must remain rejected");
+        assert!(validate_mcp_cli_bin(&temp_bin).is_err(), "temp folder binary must remain rejected");
+        if platform_name() == "macos" {
+            let dmg_bin = PathBuf::from("/Volumes/TeamProxy/TeamProxy.app/Contents/MacOS/teamproxy");
+            assert!(validate_mcp_cli_bin(&dmg_bin).is_err(), "/Volumes DMG must remain rejected");
+        }
     }
 
     #[test]
