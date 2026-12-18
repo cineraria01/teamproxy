@@ -1640,6 +1640,8 @@ pub trait AgyPluginRunner: Send + Sync {
 pub struct SystemAgyRunner {
     pub bin: PathBuf,
     pub timeout: Duration,
+    #[cfg(test)]
+    extra_env: Vec<(String, String)>,
 }
 
 impl SystemAgyRunner {
@@ -1647,49 +1649,90 @@ impl SystemAgyRunner {
         Self {
             bin,
             timeout: DEFAULT_AGY_TIMEOUT,
+            #[cfg(test)]
+            extra_env: Vec::new(),
         }
     }
 
     pub fn with_timeout(bin: PathBuf, timeout: Duration) -> Self {
-        Self { bin, timeout }
+        Self {
+            bin,
+            timeout,
+            #[cfg(test)]
+            extra_env: Vec::new(),
+        }
     }
 }
+
+/// Bounded grace window for draining stdout/stderr reader channels after `agy` exits or is killed
+/// so a lingering grandchild holding an inherited pipe never blocks `SystemAgyRunner::run`.
+const AGY_PIPE_DRAIN_GRACE: Duration = Duration::from_millis(200);
 
 fn spawn_capped_reader<R: Read + Send + 'static>(
     mut stream: R,
     cap: usize,
-) -> std::thread::JoinHandle<Vec<u8>> {
+) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let mut out = Vec::new();
+        let mut sent = 0usize;
         let mut buf = [0u8; 8192];
         loop {
             match stream.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    let room = cap.saturating_sub(out.len());
+                    let room = cap.saturating_sub(sent);
                     if room > 0 {
-                        out.extend_from_slice(&buf[..n.min(room)]);
+                        let take = n.min(room);
+                        sent += take;
+                        if tx.send(buf[..take].to_vec()).is_err() {
+                            break;
+                        }
                     }
                 }
             }
         }
-        out
-    })
+    });
+    rx
+}
+
+/// Drains chunks from `rx` up to `cap` bytes until EOF (`Disconnected`) or `grace` elapses.
+/// Returns `(collected_bytes, reached_eof)`.
+fn drain_reader(
+    rx: Option<std::sync::mpsc::Receiver<Vec<u8>>>,
+    cap: usize,
+    grace: Duration,
+) -> (Vec<u8>, bool) {
+    let Some(rx) = rx else {
+        return (Vec::new(), true);
+    };
+    let mut out = Vec::new();
+    let deadline = Instant::now() + grace;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(remaining) {
+            Ok(chunk) => {
+                let room = cap.saturating_sub(out.len());
+                if room > 0 {
+                    out.extend_from_slice(&chunk[..chunk.len().min(room)]);
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return (out, true),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return (out, false),
+        }
+    }
 }
 
 fn kill_and_reap(
     child: &mut std::process::Child,
-    out_handle: Option<std::thread::JoinHandle<Vec<u8>>>,
-    err_handle: Option<std::thread::JoinHandle<Vec<u8>>>,
+    pid: u32,
+    out_rx: Option<std::sync::mpsc::Receiver<Vec<u8>>>,
+    err_rx: Option<std::sync::mpsc::Receiver<Vec<u8>>>,
 ) {
+    teamproxy_platform::kill_process_tree(pid);
     let _ = child.kill();
     let _ = child.wait();
-    if let Some(h) = out_handle {
-        let _ = h.join();
-    }
-    if let Some(h) = err_handle {
-        let _ = h.join();
-    }
+    let _ = drain_reader(out_rx, MAX_AGY_OUTPUT_BYTES, AGY_PIPE_DRAIN_GRACE);
+    let _ = drain_reader(err_rx, MAX_AGY_OUTPUT_BYTES, AGY_PIPE_DRAIN_GRACE);
 }
 
 impl AgyPluginRunner for SystemAgyRunner {
@@ -1701,17 +1744,23 @@ impl AgyPluginRunner for SystemAgyRunner {
             .stderr(std::process::Stdio::piped())
             .env_remove("TEAMCLAUDE_PROVIDER")
             .env_remove("TEAMCLAUDE_CONFIG");
+        teamproxy_platform::configure_isolated_process_group(&mut cmd);
         teamproxy_platform::configure_hidden_command(&mut cmd);
+        #[cfg(test)]
+        for (k, v) in &self.extra_env {
+            cmd.env(k, v);
+        }
 
         let mut child = cmd
             .spawn()
             .map_err(|_| anyhow!("Antigravity CLI(agy) 실행에 실패했습니다"))?;
+        let pid = child.id();
 
-        let out_handle = child
+        let out_rx = child
             .stdout
             .take()
             .map(|s| spawn_capped_reader(s, MAX_AGY_OUTPUT_BYTES));
-        let err_handle = child
+        let err_rx = child
             .stderr
             .take()
             .map(|s| spawn_capped_reader(s, MAX_AGY_OUTPUT_BYTES));
@@ -1723,25 +1772,26 @@ impl AgyPluginRunner for SystemAgyRunner {
                 Ok(None) => {
                     let now = Instant::now();
                     if now >= deadline {
-                        kill_and_reap(&mut child, out_handle, err_handle);
+                        kill_and_reap(&mut child, pid, out_rx, err_rx);
                         bail!("Antigravity CLI(agy) 응답 시간이 초과되어 중단했습니다");
                     }
                     let remaining = deadline.saturating_duration_since(now);
                     std::thread::sleep(AGY_WAIT_POLL.min(remaining));
                 }
                 Err(_) => {
-                    kill_and_reap(&mut child, out_handle, err_handle);
+                    kill_and_reap(&mut child, pid, out_rx, err_rx);
                     bail!("Antigravity CLI(agy) 종료 상태를 확인하지 못했습니다");
                 }
             }
         };
 
-        let stdout_bytes = out_handle
-            .and_then(|h| h.join().ok())
-            .unwrap_or_default();
-        let stderr_bytes = err_handle
-            .and_then(|h| h.join().ok())
-            .unwrap_or_default();
+        let (stdout_bytes, out_eof) =
+            drain_reader(out_rx, MAX_AGY_OUTPUT_BYTES, AGY_PIPE_DRAIN_GRACE);
+        let (stderr_bytes, err_eof) =
+            drain_reader(err_rx, MAX_AGY_OUTPUT_BYTES, AGY_PIPE_DRAIN_GRACE);
+        if !out_eof || !err_eof {
+            teamproxy_platform::kill_process_tree(pid);
+        }
 
         Ok(AgyCmdOutput {
             success: status.success(),
@@ -5230,5 +5280,119 @@ mod tests {
         assert!(turn_msg.contains("conversation_key=conv-new"), "{turn_msg}");
         assert!(turn_msg.contains("images"), "{turn_msg}");
         assert!(turn_msg.contains("/gemini-web-new"), "{turn_msg}");
+    }
+
+    const FAKE_AGY_SCENARIO_ENV: &str = "TEAMPROXY_FAKE_AGY_SCENARIO";
+    const FAKE_AGY_PID_ENV: &str = "TEAMPROXY_FAKE_AGY_PID";
+
+    #[test]
+    fn fake_agy_grandchild_entry() {
+        let Some(scenario) = std::env::var_os(FAKE_AGY_SCENARIO_ENV) else {
+            return;
+        };
+        let scenario = scenario.to_string_lossy();
+        if scenario == "grandchild_park" {
+            if let Some(pid_path) = std::env::var_os(FAKE_AGY_PID_ENV) {
+                let _ = std::fs::write(pid_path, std::process::id().to_string());
+            }
+            let cap = teamproxy_testkit::HANG_GUARD;
+            std::thread::park_timeout(cap);
+            std::process::exit(0);
+        }
+        let pid_path = std::env::var_os(FAKE_AGY_PID_ENV).unwrap();
+        let mut gc = std::process::Command::new(std::env::current_exe().unwrap());
+        gc.arg("fake_agy_grandchild_entry")
+            .env(FAKE_AGY_SCENARIO_ENV, "grandchild_park")
+            .env_remove(FAKE_AGY_PID_ENV)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::inherit())
+            .stderr(std::process::Stdio::inherit());
+        let child = gc.spawn().unwrap();
+        std::fs::write(&pid_path, child.id().to_string()).unwrap();
+        if scenario == "exit_with_lingering_grandchild" {
+            use std::io::Write as _;
+            let mut out = std::io::stdout();
+            writeln!(out, "hello-from-agy").unwrap();
+            out.flush().unwrap();
+            std::process::exit(0);
+        }
+        let cap = teamproxy_testkit::HANG_GUARD;
+        std::thread::park_timeout(cap);
+        std::process::exit(0);
+    }
+
+    #[test]
+    fn system_agy_runner_timeout_kills_grandchild_and_bounds_pipe_drain() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("gc.pid");
+        let exe = std::env::current_exe().unwrap();
+        let mut runner = SystemAgyRunner::with_timeout(exe, teamproxy_testkit::NEVER_HAPPENS * 3);
+        runner.extra_env = vec![
+            (FAKE_AGY_SCENARIO_ENV.into(), "timeout_with_grandchild".into()),
+            (FAKE_AGY_PID_ENV.into(), pid_file.to_string_lossy().into_owned()),
+        ];
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(runner.run(&["fake_agy_grandchild_entry"]));
+        });
+        let bound = teamproxy_testkit::NEVER_HAPPENS * 10;
+        let res = rx.recv_timeout(bound);
+        let gc_pid: Option<u32> = std::fs::read_to_string(&pid_file)
+            .ok()
+            .and_then(|s| s.trim().parse().ok());
+        let res = match res {
+            Ok(r) => r,
+            Err(_) => {
+                if let Some(pid) = gc_pid {
+                    teamproxy_platform::kill_process_tree(pid);
+                }
+                panic!("SystemAgyRunner::run hung past timeout because grandchild held pipes");
+            }
+        };
+        let err = res.expect_err("timed-out agy must fail").to_string();
+        assert!(err.contains("시간이 초과"), "{err}");
+        if let Some(pid) = gc_pid {
+            teamproxy_testkit::wait_until_blocking("grandchild killed on agy timeout", || {
+                !teamproxy_platform::is_process_alive(pid)
+            });
+        }
+    }
+
+    #[test]
+    fn system_agy_runner_exit_does_not_hang_when_grandchild_holds_pipe() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("gc.pid");
+        let exe = std::env::current_exe().unwrap();
+        let mut runner = SystemAgyRunner::with_timeout(exe, teamproxy_testkit::NEVER_HAPPENS * 10);
+        runner.extra_env = vec![
+            (FAKE_AGY_SCENARIO_ENV.into(), "exit_with_lingering_grandchild".into()),
+            (FAKE_AGY_PID_ENV.into(), pid_file.to_string_lossy().into_owned()),
+        ];
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(runner.run(&["fake_agy_grandchild_entry"]));
+        });
+        let bound = teamproxy_testkit::NEVER_HAPPENS * 10;
+        let res = rx.recv_timeout(bound);
+        let gc_pid: Option<u32> = std::fs::read_to_string(&pid_file)
+            .ok()
+            .and_then(|s| s.trim().parse().ok());
+        let out = match res {
+            Ok(Ok(o)) => o,
+            other => {
+                if let Some(pid) = gc_pid {
+                    teamproxy_platform::kill_process_tree(pid);
+                }
+                panic!("SystemAgyRunner::run hung or failed when grandchild held pipe: {other:?}");
+            }
+        };
+        assert!(out.success);
+        assert!(out.stdout.contains("hello-from-agy"), "{:?}", out.stdout);
+        let gc_pid = gc_pid.expect("grandchild pid recorded");
+        teamproxy_testkit::wait_until_blocking("lingering agy grandchild cleaned up", || {
+            !teamproxy_platform::is_process_alive(gc_pid)
+        });
     }
 }
