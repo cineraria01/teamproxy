@@ -5,10 +5,11 @@ use crate::windows_render::{
     format_task_user_from_env, is_supervised_server_cmd, is_teamproxy_multicall_shim,
     parse_scheduled_service_membership, parse_task_state, parse_whoami_sid, parse_win_process,
     parse_win_process_table, render_detached_service_handover_ps, render_multicall_shim,
-    render_server_cmd, render_server_vbs, render_task_xml, scheduled_service_membership_query,
-    stop_windows_service_with, task_state_query, upgrade_existing_server_cmd, upgrade_server_cmd,
-    win_process_query, win_process_table_query, win_start_token, win_start_token_for, TaskState,
-    WinProcessInfo, WindowsStopRunner, WINDOWS_POWERSHELL_REL_PATH,
+    render_server_cmd, render_server_vbs, render_task_xml, resolve_handover_log_path,
+    scheduled_service_membership_query, stop_windows_service_with, task_state_query,
+    upgrade_existing_server_cmd, upgrade_server_cmd, win_process_query, win_process_table_query,
+    win_start_token, win_start_token_for, TaskState, WinProcessInfo, WindowsStopRunner,
+    WINDOWS_POWERSHELL_REL_PATH,
 };
 use crate::{ProcessIdentity, ServiceConfig, ServiceStatus};
 use anyhow::{anyhow, Context, Result};
@@ -383,12 +384,19 @@ pub fn hand_over_service_restart(fallback: &ServiceConfig) -> Result<()> {
         Ok(existing) => upgrade_server_cmd(&existing, fallback)?,
         Err(_) => render_server_cmd(fallback)?,
     };
+    let log_path = resolve_handover_log_path(&new_cmd, &fallback.log_path);
     let self_pid = std::process::id();
     let staged_path = dir.join(format!(".{}-server.cmd.next-{self_pid}", fallback.label));
     write_atomic_file(&staged_path, new_cmd.as_bytes(), false)?;
 
-    let ps_script =
-        render_detached_service_handover_ps(self_pid, &dir, &fallback.label, &staged_path, &cmd_path);
+    let ps_script = render_detached_service_handover_ps(
+        self_pid,
+        &dir,
+        &fallback.label,
+        &staged_path,
+        &cmd_path,
+        &log_path,
+    );
     let encoded = encode_powershell_encoded_command(&ps_script);
     let spawn_res = Command::new(system_powershell_exe())
         .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
