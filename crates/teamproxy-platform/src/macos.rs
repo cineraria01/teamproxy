@@ -207,11 +207,14 @@ impl LaunchdEnv for RealLaunchd {
 /// Execute one planned step (plans come from `crate::launchd::plan_*`, which are unit-tested).
 fn run_step_with(step: &LaunchctlStep, env: &mut dyn LaunchdEnv) -> Result<()> {
     match step {
-        LaunchctlStep::WritePlist { path, contents } => {
+        LaunchctlStep::WritePlist { path, contents, mode } => {
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent)?;
             }
-            write_atomic_file(path, contents, false)
+            match mode {
+                Some(m) => write_atomic_file_mode(path, contents, *m, true),
+                None => write_atomic_file(path, contents, false),
+            }
         }
         LaunchctlStep::Bootout { label } => env.bootout(label),
         LaunchctlStep::Enable { label } => env.enable(label),
@@ -379,9 +382,12 @@ pub fn retire_legacy_services(pool: &str) -> Result<Vec<crate::LegacyService>> {
     retire_legacy_except(pool, None)
 }
 
-fn read_optional_plist_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
+fn read_optional_plist_bytes_and_mode(path: &Path) -> Result<Option<(Vec<u8>, Option<u32>)>> {
     match fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
+        Ok(bytes) => {
+            let mode = fs::metadata(path).ok().map(|m| m.permissions().mode() & 0o777);
+            Ok(Some((bytes, mode)))
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(anyhow!(e).context(format!("failed to read existing plist {}", path.display()))),
     }
@@ -393,11 +399,14 @@ fn service_install_with(config: &ServiceConfig, env: &mut dyn LaunchdEnv) -> Res
     let agents_dir = env.launch_agents_dir();
     let path = agents_dir.join(format!("{}.plist", config.label));
     let initial_entries = env.list_entries()?;
-    let previous = read_optional_plist_bytes(&path)?.map(|plist_bytes| ExistingServiceSnapshot {
-        plist_bytes,
-        was_running: find_entry(&initial_entries, &config.label)
-            .and_then(|e| e.pid)
-            .is_some(),
+    let existing_entry = find_entry(&initial_entries, &config.label);
+    let previous = read_optional_plist_bytes_and_mode(&path)?.map(|(plist_bytes, mode)| {
+        ExistingServiceSnapshot {
+            plist_bytes,
+            mode,
+            was_loaded: existing_entry.is_some(),
+            was_running: existing_entry.and_then(|e| e.pid).is_some(),
+        }
     });
     // A legacy agent on the same port would make the new KeepAlive service crash-loop on EADDRINUSE.
     let retire = plan_retire_with(&config.pool, Some(&config.label), &initial_entries, env);
@@ -418,7 +427,11 @@ fn service_install_with(config: &ServiceConfig, env: &mut dyn LaunchdEnv) -> Res
         let rollback = if executed == 0 {
             retire.undo_after(retire.steps.len())
         } else {
-            plan_install_rollback(&retire, &config.label, &path, previous.as_ref())
+            let rollback_running = env
+                .list_entries()
+                .ok()
+                .and_then(|entries| running_job(&entries, &config.label, path.exists().then_some(path.as_path())));
+            plan_install_rollback(&retire, &config.label, &path, previous.as_ref(), rollback_running)
         };
         if rollback.is_empty() {
             return Err(err);
@@ -811,12 +824,11 @@ pub(crate) fn file_is_private(path: &Path) -> Option<bool> {
     fs::metadata(path).ok().map(|m| m.permissions().mode() & 0o077 == 0)
 }
 
-pub fn write_atomic_file(path: &Path, content: &[u8], secret_mode: bool) -> Result<()> {
+fn write_atomic_file_mode(path: &Path, content: &[u8], mode: u32, enforce_mode: bool) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     let tmp = crate::atomic_temp_path(path);
-    let mode = if secret_mode { 0o600 } else { 0o644 };
     {
         let mut f = OpenOptions::new()
             .write(true)
@@ -826,14 +838,19 @@ pub fn write_atomic_file(path: &Path, content: &[u8], secret_mode: bool) -> Resu
         f.write_all(content)?;
         f.sync_all()?;
     }
-    if secret_mode {
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+    if enforce_mode {
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
     }
     if let Err(err) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err(err.into());
     }
     Ok(())
+}
+
+pub fn write_atomic_file(path: &Path, content: &[u8], secret_mode: bool) -> Result<()> {
+    let mode = if secret_mode { 0o600 } else { 0o644 };
+    write_atomic_file_mode(path, content, mode, secret_mode)
 }
 
 /// Where `create_multicall_link` puts `alias_name` in `bin_dir`: a symlink of that exact name.
@@ -2753,6 +2770,7 @@ read -r line || echo "stdin=eof"
 
         fn bootout(&mut self, label: &str) -> Result<()> {
             self.calls.push(FakeLaunchctlCall::Bootout(label.to_string()));
+            self.entries.retain(|e| e.label != label);
             Ok(())
         }
 
@@ -2973,6 +2991,51 @@ read -r line || echo "stdin=eof"
             }),
             "legacy agent must be bootstrapped back: {:?}",
             env.calls
+        );
+    }
+
+    #[test]
+    fn service_install_rollback_restores_unloaded_plist_without_bootstrap_or_kickstart() {
+        let dir = fresh_dir("svc-rollback-unloaded");
+        let cfg = test_service_config(&dir.0);
+        let agents_dir = dir.0.join("LaunchAgents");
+        fs::create_dir_all(&agents_dir).unwrap();
+        let plist_path = agents_dir.join("com.teamproxy.claude.plist");
+        let original_bytes = b"<?xml version=\"1.0\"?><!-- stopped by user via bootout --><plist><dict/></plist>".to_vec();
+        fs::write(&plist_path, &original_bytes).unwrap();
+        fs::set_permissions(&plist_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Plist is on disk, but `launchctl list` does not contain it (e.g. after `teamproxy stop`).
+        let mut env = FakeLaunchd::new(&dir.0, Vec::new(), 1);
+
+        let err = service_install_with(&cfg, &mut env).unwrap_err();
+        assert!(format!("{err:#}").contains("simulated launchctl bootstrap failure"), "{err:#}");
+
+        assert_eq!(
+            fs::read(&plist_path).unwrap(),
+            original_bytes,
+            "failed reinstall must restore the exact original plist bytes"
+        );
+        assert_eq!(
+            mode(&plist_path),
+            0o600,
+            "restored plist must preserve original file permissions"
+        );
+
+        let new_bytes = render_plist(&cfg).into_bytes();
+        assert_eq!(
+            env.calls,
+            vec![
+                // Forward install attempt
+                FakeLaunchctlCall::Bootout("com.teamproxy.claude".into()),
+                FakeLaunchctlCall::Enable("com.teamproxy.claude".into()),
+                FakeLaunchctlCall::Bootstrap {
+                    plist: plist_path,
+                    disk_bytes: Some(new_bytes),
+                },
+                // Rollback: bootout only, restore plist on disk, NEVER bootstrap or kickstart
+                FakeLaunchctlCall::Bootout("com.teamproxy.claude".into()),
+            ]
         );
     }
 }

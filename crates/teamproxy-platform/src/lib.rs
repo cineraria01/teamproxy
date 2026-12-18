@@ -370,8 +370,8 @@ pub(crate) mod launchd {
     /// every OS; `macos.rs` only executes them (`gui/<uid>` is filled in there).
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub(crate) enum LaunchctlStep {
-        /// Write the service plist (atomically).
-        WritePlist { path: PathBuf, contents: Vec<u8> },
+        /// Write the service plist (atomically), optionally enforcing a POSIX mode (e.g. `0o600`).
+        WritePlist { path: PathBuf, contents: Vec<u8>, mode: Option<u32> },
         /// `launchctl bootout gui/<uid>/<label>` (a job launchd does not know counts as done).
         Bootout { label: String },
         /// `launchctl enable gui/<uid>/<label>` (clears a persisted `disable`).
@@ -567,6 +567,7 @@ pub(crate) mod launchd {
         steps.push(S::WritePlist {
             path: plist.to_path_buf(),
             contents: contents.into_bytes(),
+            mode: None,
         });
         steps.extend(bootout_and_wait(label, running));
         steps.push(S::Enable { label: label.to_string() });
@@ -575,38 +576,47 @@ pub(crate) mod launchd {
     }
 
     /// Snapshot of an already-installed canonical LaunchAgent taken before `service_install`
-    /// mutates it, so a failed reinstall can restore the original plist and re-register it.
+    /// mutates it, so a failed reinstall can restore the original plist, file mode, and load state.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub(crate) struct ExistingServiceSnapshot {
         pub(crate) plist_bytes: Vec<u8>,
+        pub(crate) mode: Option<u32>,
+        pub(crate) was_loaded: bool,
         pub(crate) was_running: bool,
     }
 
     /// Rollback when our own job failed to install:
-    /// - When a previous canonical plist existed, boot out any half-installed state, restore the
-    ///   original plist bytes atomically, bootstrap it back, and kickstart it if it was running.
-    /// - Otherwise (fresh install), boot out our half-installed job and remove its plist so it
-    ///   cannot load at the next login or fight a restored legacy agent for the port.
+    /// - Boot out any half-installed state (and wait for its process if one is still alive so the
+    ///   port is free before anything else binds it).
+    /// - When a previous canonical plist existed, restore its original bytes and mode atomically;
+    ///   re-bootstrap it only if it was loaded before install, and kickstart it only if it was
+    ///   actually running (so a service the user stopped via `bootout` stays stopped).
+    /// - Otherwise (fresh install), remove our half-installed plist so it cannot load at the next
+    ///   login or fight a restored legacy agent for the port.
     /// - Finally, undo every retired legacy-agent step (if any).
     pub(crate) fn plan_install_rollback(
         retire: &RetirePlan,
         label: &str,
         plist: &Path,
         previous: Option<&ExistingServiceSnapshot>,
+        running: Option<RunningJob>,
     ) -> Vec<LaunchctlStep> {
-        let mut steps = vec![S::Bootout { label: label.to_string() }];
+        let mut steps = bootout_and_wait(label, running);
         match previous {
             Some(prev) => {
                 steps.push(S::WritePlist {
                     path: plist.to_path_buf(),
                     contents: prev.plist_bytes.clone(),
+                    mode: prev.mode,
                 });
-                steps.push(S::Bootstrap { plist: plist.to_path_buf() });
-                if prev.was_running {
-                    steps.push(S::Kickstart {
-                        label: label.to_string(),
-                        restart: false,
-                    });
+                if prev.was_loaded {
+                    steps.push(S::Bootstrap { plist: plist.to_path_buf() });
+                    if prev.was_running {
+                        steps.push(S::Kickstart {
+                            label: label.to_string(),
+                            restart: false,
+                        });
+                    }
                 }
             }
             None => {
@@ -3886,7 +3896,7 @@ mod tests {
         assert_eq!(
             &steps[retire.steps.len()..],
             &[
-                S::WritePlist { path: own.clone(), contents: "<plist/>".into() },
+                S::WritePlist { path: own.clone(), contents: "<plist/>".into(), mode: None },
                 S::Bootout { label: "com.teamproxy.cursor".into() },
                 S::Enable { label: "com.teamproxy.cursor".into() },
                 S::Bootstrap { plist: own },
@@ -3964,7 +3974,7 @@ mod tests {
         assert_eq!(
             &steps[retire.steps.len()..],
             &[
-                S::WritePlist { path: own.clone(), contents: "<p/>".into() },
+                S::WritePlist { path: own.clone(), contents: "<p/>".into(), mode: None },
                 S::Bootout { label: "com.teamproxy.claude".into() },
                 S::WaitExit {
                     label: "com.teamproxy.claude".into(),
@@ -3975,7 +3985,7 @@ mod tests {
                 S::Bootstrap { plist: own.clone() },
             ]
         );
-        let rollback = launchd::plan_install_rollback(&retire, "com.teamproxy.claude", &own, None);
+        let rollback = launchd::plan_install_rollback(&retire, "com.teamproxy.claude", &own, None, None);
         assert_eq!(
             &rollback[..2],
             &[
@@ -3996,10 +4006,12 @@ mod tests {
         let own = PathBuf::from("/a/com.teamproxy.claude.plist");
         let prev = launchd::ExistingServiceSnapshot {
             plist_bytes: b"<plist>old-running</plist>".to_vec(),
+            mode: Some(0o644),
+            was_loaded: true,
             was_running: true,
         };
         let rollback =
-            launchd::plan_install_rollback(&empty_retire, "com.teamproxy.claude", &own, Some(&prev));
+            launchd::plan_install_rollback(&empty_retire, "com.teamproxy.claude", &own, Some(&prev), None);
         assert_eq!(
             rollback,
             vec![
@@ -4007,6 +4019,7 @@ mod tests {
                 S::WritePlist {
                     path: own.clone(),
                     contents: b"<plist>old-running</plist>".to_vec(),
+                    mode: Some(0o644),
                 },
                 S::Bootstrap { plist: own },
                 S::Kickstart { label: "com.teamproxy.claude".into(), restart: false },
@@ -4023,16 +4036,51 @@ mod tests {
         let raw_bytes = b"bplist00\x00\xffold-stopped".to_vec();
         let prev = launchd::ExistingServiceSnapshot {
             plist_bytes: raw_bytes.clone(),
+            mode: Some(0o600),
+            was_loaded: true,
             was_running: false,
         };
         let rollback =
-            launchd::plan_install_rollback(&empty_retire, "com.teamproxy.claude", &own, Some(&prev));
+            launchd::plan_install_rollback(&empty_retire, "com.teamproxy.claude", &own, Some(&prev), None);
         assert_eq!(
             rollback,
             vec![
                 S::Bootout { label: "com.teamproxy.claude".into() },
-                S::WritePlist { path: own.clone(), contents: raw_bytes },
+                S::WritePlist { path: own.clone(), contents: raw_bytes, mode: Some(0o600) },
                 S::Bootstrap { plist: own },
+            ]
+        );
+    }
+
+    #[test]
+    fn plan_install_rollback_restores_unloaded_plist_without_bootstrap_or_kickstart() {
+        use launchd::LaunchctlStep as S;
+        let empty_retire =
+            launchd::plan_retire_legacy(&[], Path::new("/bak"), 9, |_| Duration::from_secs(20), |_| false);
+        let own = PathBuf::from("/a/com.teamproxy.claude.plist");
+        let raw_bytes = b"<plist>booted-out-by-user</plist>".to_vec();
+        let prev = launchd::ExistingServiceSnapshot {
+            plist_bytes: raw_bytes.clone(),
+            mode: Some(0o600),
+            was_loaded: false,
+            was_running: false,
+        };
+        let running = Some(launchd::RunningJob {
+            pid: 9001,
+            exit_timeout: Duration::from_secs(12),
+        });
+        let rollback =
+            launchd::plan_install_rollback(&empty_retire, "com.teamproxy.claude", &own, Some(&prev), running);
+        assert_eq!(
+            rollback,
+            vec![
+                S::Bootout { label: "com.teamproxy.claude".into() },
+                S::WaitExit {
+                    label: "com.teamproxy.claude".into(),
+                    pid: 9001,
+                    timeout: Duration::from_secs(12),
+                },
+                S::WritePlist { path: own, contents: raw_bytes, mode: Some(0o600) },
             ]
         );
     }
@@ -4044,7 +4092,7 @@ mod tests {
             launchd::plan_retire_legacy(&[], Path::new("/bak"), 9, |_| Duration::from_secs(20), |_| false);
         let own = PathBuf::from("/a/com.teamproxy.claude.plist");
         let rollback =
-            launchd::plan_install_rollback(&empty_retire, "com.teamproxy.claude", &own, None);
+            launchd::plan_install_rollback(&empty_retire, "com.teamproxy.claude", &own, None, None);
         assert_eq!(
             rollback,
             vec![
