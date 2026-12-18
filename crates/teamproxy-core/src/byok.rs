@@ -131,8 +131,6 @@ pub struct ByokEnableResult {
     pub max_concurrent: usize,
 }
 
-/// Enable BYOK on `config`. If `byok.apiKey` is absent, placeholder, or weak (< 20 chars),
-/// automatically generates a strong CSPRNG fixed key (`byok-<64 hex>`).
 /// Canonical unified BYOK Base URL displayed across GUI, CLI, and control APIs.
 /// Always uses `<prefix>/v1` (e.g. `http://127.0.0.1:3456/byok/v1`); the proxy server
 /// accepts both `<prefix>` and `<prefix>/v1` bidirectionally via `match_byok_surface`.
@@ -145,13 +143,12 @@ pub fn format_byok_base_url(port: u16, prefix: &str) -> String {
     }
 }
 
+/// Enable BYOK on `config`. If `byok.apiKey` is absent, placeholder, or weak (< 20 chars),
+/// automatically generates a strong CSPRNG fixed key (`byok-<64 hex>`).
+/// Leaves `byok.min_usable_accounts` as `None` (clearing any stale per-pool override on explicit
+/// re-enable) so the pool inherits `SharedByokConfig.min_usable_accounts` (default `1`).
 pub fn enable_byok(config: &mut TeamProxyConfig) -> ByokEnableResult {
     let port = config.effective_port();
-    let default_min_usable = if config.pool_kind() == crate::config::PoolKind::Gateway {
-        1
-    } else {
-        DEFAULT_MIN_USABLE_ACCOUNTS
-    };
     let byok = config.byok.get_or_insert_with(ByokConfig::default);
     let existing = byok.api_key.as_deref().unwrap_or("").trim();
     let (api_key, generated) = if is_weak_or_placeholder_key(existing) {
@@ -166,8 +163,7 @@ pub fn enable_byok(config: &mut TeamProxyConfig) -> ByokEnableResult {
     byok.enabled = Some(true);
     let allow_local = byok.allow_local_without_key.unwrap_or(false);
     byok.allow_local_without_key = Some(allow_local);
-    let min_usable = byok.min_usable_accounts.unwrap_or(default_min_usable);
-    byok.min_usable_accounts = Some(min_usable);
+    byok.min_usable_accounts = None;
     let max_conc = byok
         .max_concurrent
         .unwrap_or(DEFAULT_MAX_CONCURRENT)
@@ -181,7 +177,7 @@ pub fn enable_byok(config: &mut TeamProxyConfig) -> ByokEnableResult {
         base_url: format_byok_base_url(port, &prefix),
         prefix,
         allow_local_without_key: allow_local,
-        min_usable_accounts: min_usable,
+        min_usable_accounts: DEFAULT_MIN_USABLE_ACCOUNTS,
         max_concurrent: max_conc,
     }
 }
@@ -2347,5 +2343,88 @@ mod tests {
         let mut disabled = cfg.clone();
         disabled.enabled = false;
         assert!(!verify_byok_request_auth_async(&ok, &disabled).await);
+    }
+
+    #[test]
+    fn enable_byok_leaves_min_usable_accounts_unset_to_inherit_shared() {
+        for pool in [PoolKind::Anthropic, PoolKind::Codex, PoolKind::Gateway] {
+            let mut cfg = TeamProxyConfig::create_default(pool);
+            let res = enable_byok(&mut cfg);
+            assert_eq!(res.min_usable_accounts, DEFAULT_MIN_USABLE_ACCOUNTS);
+            let byok = cfg.byok.as_ref().expect("byok section created");
+            assert_eq!(byok.min_usable_accounts, None);
+
+            // Serialized pool config omits `minUsableAccounts` so shared config governs it.
+            let serialized = serde_json::to_value(byok).unwrap();
+            assert!(serialized.get("minUsableAccounts").is_none());
+
+            // Inherits default shared setting (1) and custom shared setting (3).
+            let shared_default = shared_with_key(true);
+            let norm_default =
+                normalize_byok_config_with_shared(cfg.byok.as_ref(), Some(&shared_default));
+            assert_eq!(norm_default.min_usable_accounts, 1);
+            assert!(admit_byok(1, 0, &norm_default).ok);
+
+            let mut shared_custom = shared_with_key(true);
+            shared_custom.min_usable_accounts = 3;
+            let norm_custom =
+                normalize_byok_config_with_shared(cfg.byok.as_ref(), Some(&shared_custom));
+            assert_eq!(norm_custom.min_usable_accounts, 3);
+            assert!(!admit_byok(2, 0, &norm_custom).ok);
+            assert!(admit_byok(3, 0, &norm_custom).ok);
+        }
+    }
+
+    #[test]
+    fn enable_byok_clears_legacy_min_usable_accounts_while_read_honors_it_and_preserves_extra() {
+        let legacy_key = generate_byok_api_key();
+        let raw = json!({
+            "proxy": { "port": 3456 },
+            "accounts": [],
+            "byok": {
+                "enabled": true,
+                "prefix": "/byok",
+                "apiKey": legacy_key,
+                "minUsableAccounts": 2,
+                "customFlag": "keep-me",
+                "nestedExtra": { "version": 1 }
+            }
+        });
+        let mut cfg: TeamProxyConfig = serde_json::from_value(raw).unwrap();
+        let shared_default = shared_with_key(true);
+        assert_eq!(shared_default.min_usable_accounts, 1);
+
+        // Read-only normalization still honors the explicit per-pool `minUsableAccounts: 2`.
+        assert_eq!(cfg.byok.as_ref().unwrap().min_usable_accounts, Some(2));
+        let norm_before =
+            normalize_byok_config_with_shared(cfg.byok.as_ref(), Some(&shared_default));
+        assert_eq!(norm_before.min_usable_accounts, 2);
+        let denied = admit_byok(1, 0, &norm_before);
+        assert!(!denied.ok);
+        assert_eq!(denied.reason, Some("headroom"));
+        assert!(admit_byok(2, 0, &norm_before).ok);
+
+        // Explicit `byok on` (`enable_byok`) clears the stale override back to shared inheritance
+        // while preserving existing key and unknown `extra` fields.
+        let res = enable_byok(&mut cfg);
+        assert!(res.enabled);
+        assert!(!res.generated);
+        assert_eq!(res.api_key, legacy_key);
+        assert_eq!(res.min_usable_accounts, DEFAULT_MIN_USABLE_ACCOUNTS);
+        let byok = cfg.byok.as_ref().unwrap();
+        assert_eq!(byok.min_usable_accounts, None);
+        assert_eq!(byok.extra.get("customFlag"), Some(&json!("keep-me")));
+        assert_eq!(byok.extra.get("nestedExtra"), Some(&json!({ "version": 1 })));
+
+        let norm_after =
+            normalize_byok_config_with_shared(cfg.byok.as_ref(), Some(&shared_default));
+        assert_eq!(norm_after.min_usable_accounts, 1);
+        assert!(admit_byok(1, 0, &norm_after).ok);
+
+        // Round-trip serialization drops `minUsableAccounts` and keeps `extra`.
+        let saved = serde_json::to_value(&cfg).unwrap();
+        assert!(saved["byok"].get("minUsableAccounts").is_none());
+        assert_eq!(saved["byok"]["customFlag"], "keep-me");
+        assert_eq!(saved["byok"]["nestedExtra"]["version"], 1);
     }
 }
