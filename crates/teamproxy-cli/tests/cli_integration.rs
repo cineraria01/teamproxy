@@ -456,6 +456,38 @@ fn json_after_double_dash_is_not_teamproxys_and_errors_end_with_done() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("설정을 읽지 못했습니다"));
 }
 
+/// Recursively snapshot every directory and regular-file byte content under `root`
+/// (relative paths) so read-only commands can be proved to leave the entire isolated `HOME` untouched.
+fn snapshot_tree(root: &std::path::Path) -> std::collections::BTreeMap<std::path::PathBuf, Option<Vec<u8>>> {
+    fn walk(
+        base: &std::path::Path,
+        dir: &std::path::Path,
+        out: &mut std::collections::BTreeMap<std::path::PathBuf, Option<Vec<u8>>>,
+    ) {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap())
+            .collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let path = entry.path();
+            let rel = path.strip_prefix(base).unwrap().to_path_buf();
+            let ft = entry.file_type().unwrap();
+            if ft.is_dir() {
+                out.insert(rel, None);
+                walk(base, &path, out);
+            } else if ft.is_file() {
+                out.insert(rel, Some(std::fs::read(&path).unwrap()));
+            } else {
+                out.insert(rel, Some(b"<non-regular>".to_vec()));
+            }
+        }
+    }
+    let mut map = std::collections::BTreeMap::new();
+    walk(root, root, &mut map);
+    map
+}
+
 #[test]
 fn doctor_runs_read_only_without_a_server_and_reports_json() {
     let tmp = tempfile::tempdir().unwrap();
@@ -476,8 +508,7 @@ fn doctor_runs_read_only_without_a_server_and_reports_json() {
     save_config_atomic(&claude_cfg, &cfg).unwrap();
     // Codex: broken JSON.
     std::fs::write(cfg_dir.join("teamcodex.json"), "{ broken").unwrap();
-    let before: Vec<_> = std::fs::read_dir(&cfg_dir).unwrap().map(|e| e.unwrap().file_name()).collect();
-    let claude_bytes = std::fs::read(&claude_cfg).unwrap();
+    let before_tree = snapshot_tree(tmp.path());
 
     let child = Command::new(bin_path())
         .args(["doctor", "--json", "--config-dir", cfg_dir.to_str().unwrap()])
@@ -522,23 +553,22 @@ fn doctor_runs_read_only_without_a_server_and_reports_json() {
     assert!(path["message"].as_str().unwrap().contains("teamproxy"), "{path}");
     assert!(find("cli", None, "info").unwrap()["message"].as_str().unwrap().contains("claude"));
 
-    // Read-only: nothing was created or rewritten.
-    let after: Vec<_> = std::fs::read_dir(&cfg_dir).unwrap().map(|e| e.unwrap().file_name()).collect();
-    assert_eq!(before, after);
-    assert_eq!(std::fs::read(&claude_cfg).unwrap(), claude_bytes);
-    assert!(!tmp.path().join("teamproxy-byok.json").exists());
+    // Read-only (#64): nothing anywhere under the isolated HOME tree was created, removed, or rewritten.
+    assert_eq!(snapshot_tree(tmp.path()), before_tree);
 
-    // Text mode prints the same findings in Korean.
+    // Text mode prints the same findings in Korean and is also strictly read-only.
     let text = Command::new(bin_path())
         .args(["doctor", "--config-dir", cfg_dir.to_str().unwrap()])
         .env("HOME", tmp.path())
         .env("USERPROFILE", tmp.path())
+        .env("XDG_CONFIG_HOME", tmp.path().join("xdg"))
         .env("TEAMPROXY_BYOK_CONFIG", tmp.path().join("teamproxy-byok.json"))
         .env("PATH", tmp.path().join("empty-path"))
         .output()
         .unwrap();
     let t = String::from_utf8_lossy(&text.stdout);
     assert!(t.contains("[오류]") && t.contains("403") && t.contains("결과: 오류"), "{t}");
+    assert_eq!(snapshot_tree(tmp.path()), before_tree);
 }
 
 #[test]
