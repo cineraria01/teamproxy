@@ -706,30 +706,148 @@ mod tests {
         assert_eq!(w.check().await.as_deref(), Some("2.0.22"));
     }
 
-    /// #185: `ProxyHandle::try_begin_upgrade_drain` arms draining when idle (refusing new
-    /// requests with 503) and rolls back cleanly when a request is already in flight.
+    /// #185 + audit #4: `ProxyHandle::try_begin_upgrade_drain`:
+    /// (a) returns `false` and rolls back draining while a request is in flight (so concurrent
+    ///     requests keep getting 200 instead of 503), and
+    /// (b) returns `true` when idle (returning 503 to new requests), then `cancel_upgrade_drain`
+    ///     restores normal 200 request handling.
     #[tokio::test]
     async fn proxy_handle_try_begin_upgrade_drain_is_atomic_with_active_requests() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_port = upstream.local_addr().unwrap().port();
+        let held_entered = Arc::new(tokio::sync::Notify::new());
+        let release_held = Arc::new(tokio::sync::Notify::new());
+        let entered_srv = held_entered.clone();
+        let release_srv = release_held.clone();
+        let upstream_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = upstream.accept().await {
+                let entered = entered_srv.clone();
+                let release = release_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                    if req.contains("x-hold: 1") {
+                        entered.notify_one();
+                        release.notified().await;
+                    }
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
+                        )
+                        .await;
+                });
+            }
+        });
+
         let tmp = tempfile::tempdir().unwrap();
         let mut cfg = teamproxy_core::config::TeamProxyConfig::create_default(PoolKind::Anthropic);
         cfg.shared_byok_config = Some(tmp.path().join("teamproxy-byok.json").to_string_lossy().to_string());
         cfg.proxy.port = 0;
         cfg.proxy.host = Some("127.0.0.1".to_string());
-        cfg.proxy.allow_no_accounts = Some(true);
-        cfg.upstream = Some("http://127.0.0.1:9".to_string());
+        cfg.proxy.api_key = Some("tc-upgrade-drain-test-key-123456".to_string());
+        cfg.upstream = Some(format!("http://127.0.0.1:{up_port}"));
         cfg.active_warmup = Some(false);
+        cfg.continuity_mode = Some(false);
+        cfg.accounts = vec![teamproxy_core::config::AccountConfig {
+            name: "acct-1".to_string(),
+            account_type: "oauth".to_string(),
+            provider: Some("anthropic".to_string()),
+            account_uuid: Some("uuid-1".to_string()),
+            access_token: Some("token-1".to_string()),
+            refresh_token: Some("rt-1".to_string()),
+            priority: Some(1),
+            max_concurrent: Some(4),
+            ..Default::default()
+        }];
+        let proxy_key = cfg.proxy.api_key.clone().unwrap();
         let handle = crate::start_proxy_server(cfg, None, false).await.unwrap();
         let client = teamproxy_core::tls::build_http_client(Some(teamproxy_testkit::HANG_GUARD), false).unwrap();
+        let url = format!("{}/v1/messages", handle.base_url());
+        let body = r#"{"model":"claude-sonnet-4-6","max_tokens":1,"messages":[]}"#;
 
-        // Idle server: try_begin_upgrade_drain arms draining and refuses new requests with 503.
+        // (a) Active request in flight: try_begin_upgrade_drain must return false and roll back
+        // draining so another concurrent request succeeds with 200 (not 503).
+        let c1 = client.clone();
+        let u1 = url.clone();
+        let k1 = proxy_key.clone();
+        let held_req = tokio::spawn(async move {
+            c1.post(&u1)
+                .header("x-api-key", &k1)
+                .header("x-hold", "1")
+                .header("content-type", "application/json")
+                .body(body)
+                .send()
+                .await
+                .unwrap()
+        });
+        within("upstream receives held request", held_entered.notified()).await;
+        wait_until("active_requests > 0", || handle.active_requests() > 0).await;
+
+        assert!(
+            !handle.try_begin_upgrade_drain(),
+            "try_begin_upgrade_drain must return false while a request is in flight"
+        );
+        let concurrent_resp = within(
+            "concurrent request succeeds after drain rollback",
+            client
+                .post(&url)
+                .header("x-api-key", &proxy_key)
+                .header("content-type", "application/json")
+                .body(body)
+                .send(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            concurrent_resp.status(),
+            http::StatusCode::OK,
+            "rolled-back drain must not return 503 to concurrent requests"
+        );
+
+        release_held.notify_waiters();
+        let held_resp = within("held request completes", held_req).await.unwrap();
+        assert_eq!(held_resp.status(), http::StatusCode::OK);
+        wait_until("active_requests returns to 0", || handle.active_requests() == 0).await;
+
+        // (b) Idle server: try_begin_upgrade_drain arms draining (503), and cancel_upgrade_drain
+        // disarms it so requests succeed again (200).
         assert!(handle.try_begin_upgrade_drain());
-        let resp = client
-            .post(format!("{}/v1/messages", handle.base_url()))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+        let drained_resp = within(
+            "draining server rejects with 503",
+            client
+                .post(&url)
+                .header("x-api-key", &proxy_key)
+                .header("content-type", "application/json")
+                .body(body)
+                .send(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(drained_resp.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+
+        handle.cancel_upgrade_drain();
+        let recovered_resp = within(
+            "request succeeds after cancel_upgrade_drain",
+            client
+                .post(&url)
+                .header("x-api-key", &proxy_key)
+                .header("content-type", "application/json")
+                .body(body)
+                .send(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            recovered_resp.status(),
+            http::StatusCode::OK,
+            "cancel_upgrade_drain must restore normal non-503 request handling"
+        );
+
         handle.shutdown(Duration::from_secs(1)).await;
+        upstream_task.abort();
     }
 
     #[test]
