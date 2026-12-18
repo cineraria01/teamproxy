@@ -4249,23 +4249,12 @@ fn install_cli_and_services_at(
                 .status(&label)
                 .map(|s| s.legacy.into_iter().map(|l| l.label).collect())
                 .unwrap_or_default();
-            let svc_cfg = ServiceConfig {
-                pool: pool.pool_key().to_string(),
+            let svc_cfg = teamproxy_server::lifecycle::service_config_for(
+                pool,
                 label,
-                program: cli_bin.to_path_buf(),
-                args: teamproxy_core::lifecycle::service_program_args(pool, &cfg_path),
-                env: vec![
-                    (
-                        "TEAMCLAUDE_CONFIG".to_string(),
-                        cfg_path.to_string_lossy().to_string(),
-                    ),
-                    (
-                        "TEAMCLAUDE_PROVIDER".to_string(),
-                        pool.as_provider_str().to_string(),
-                    ),
-                ],
-                log_path: server_log_path(pool),
-            };
+                cli_bin.to_path_buf(),
+                &cfg_path,
+            );
             services
                 .install(&svc_cfg)
                 .map_err(|e| format!("{} 자동 시작 서비스 등록 실패: {e}", pool_display_label(pool)))?;
