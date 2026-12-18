@@ -1226,6 +1226,8 @@ pub enum Message {
     CopyText(String, String),
     OpenUrl(String),
     ActionFinished(Result<String, String>),
+    /// Result of the background `--minimized` pool autostart; does not own `busy_action`.
+    AutostartPoolsFinished(Result<String, String>),
     DismissToast,
 }
 
@@ -1425,7 +1427,7 @@ impl AppState {
         if start_minimized {
             tasks.push(Task::perform(
                 backend::autostart_active_pool_servers(),
-                Message::ActionFinished,
+                Message::AutostartPoolsFinished,
             ));
         }
         tasks.push(state.boot_self_update(&prefs, teamproxy_platform::inspect_self_update_target()));
@@ -3806,6 +3808,15 @@ impl AppState {
                 // The busy indicator is cleared, so no modal owns it any more.
                 self.busy_action = None;
                 self.modal_busy_owned = false;
+                match res {
+                    Ok(msg) => self.push_toast(msg, false),
+                    Err(err) => self.push_toast(err, true),
+                }
+                self.refresh_after_action()
+            }
+            Message::AutostartPoolsFinished(res) => {
+                // Background boot autostart never sets `busy_action` or `modal_busy_owned`,
+                // so completing it must not prematurely clear an active user action.
                 match res {
                     Ok(msg) => self.push_toast(msg, false),
                     Err(err) => self.push_toast(err, true),
@@ -7962,5 +7973,25 @@ mod tests {
             },
         ));
         assert!(!st4.gemini_mcp.reading);
+    }
+
+    #[test]
+    fn autostart_pools_finished_does_not_clear_in_flight_user_busy_action() {
+        let mut st = AppState::initial();
+        st.busy_action = Some("계정 추가 처리 중...".to_string());
+        st.modal_busy_owned = true;
+
+        let _ = st.update(Message::AutostartPoolsFinished(Ok("자동 시작 완료".to_string())));
+
+        assert_eq!(
+            st.busy_action.as_deref(),
+            Some("계정 추가 처리 중..."),
+            "background autostart completion must not clear an active user busy_action"
+        );
+        assert!(
+            st.modal_busy_owned,
+            "background autostart completion must not clear modal_busy_owned"
+        );
+        assert!(st.toast.as_ref().is_some_and(|t| !t.is_error && t.message.contains("자동 시작 완료")));
     }
 }
