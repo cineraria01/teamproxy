@@ -9,7 +9,7 @@ use http::Method;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use teamproxy_core::app_json::{
@@ -1089,7 +1089,15 @@ async fn cmd_server(pool: PoolKind, config_path: &Path, args: &[String]) -> Resu
             teamproxy_server::upgrade_watcher::probe_binary_version,
         )
         .await;
-        let _ = shut_tx.send(true);
+        let drained = drain_remote_relay(&shut_tx, &open_connections, UPGRADE_DRAIN_TIMEOUT).await;
+        if !drained {
+            let remaining = open_connections.load(Ordering::Acquire);
+            tracing::warn!(
+                "[{}] 원격 중계 드레인 제한 시간({}초) 초과 — 남은 연결 {remaining}개",
+                pool.display_title(),
+                UPGRADE_DRAIN_TIMEOUT.as_secs()
+            );
+        }
         clear_server_state(config_path);
         if let Some(task) = auto_update {
             task.abort();
@@ -1151,6 +1159,29 @@ fn upgrade_watcher_parts(
             (Some(watcher), plan)
         }
         None => (None, None),
+    }
+}
+
+/// Close the remote relay accept loop first (`shut_tx.send(true)`) and wait up to `timeout`
+/// until all in-flight client connections finish (`open_connections == 0`). Returns `true` when
+/// drained cleanly to zero, or `false` if `timeout` elapsed with connections still open.
+async fn drain_remote_relay(
+    shut_tx: &tokio::sync::watch::Sender<bool>,
+    open_connections: &AtomicUsize,
+    timeout: Duration,
+) -> bool {
+    let _ = shut_tx.send(true);
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if open_connections.load(Ordering::Acquire) == 0 {
+            return true;
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let step = Duration::from_millis(25).min(deadline - now);
+        tokio::time::sleep(step).await;
     }
 }
 
@@ -8519,5 +8550,65 @@ mod tests {
         assert_eq!(res2, None);
         assert_eq!(host2.drain_attempts.load(Ordering::SeqCst), 0);
     }
+
+    #[tokio::test]
+    async fn remote_relay_upgrade_drain_waits_for_open_connections_to_close_before_handover() {
+        let (port, shut_tx, open_connections) = start_remote_relay_tracked(
+            0,
+            "http://127.0.0.1:9".into(),
+            "remote-token-drain-test-12345678".into(),
+            RelayTimeouts::default(),
+        )
+        .await
+        .unwrap();
+
+        let conn = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        teamproxy_testkit::wait_until("relay tracks active connection", || {
+            open_connections.load(Ordering::Acquire) == 1
+        })
+        .await;
+
+        let open_for_task = open_connections.clone();
+        let drain_task = tokio::spawn(async move {
+            drain_remote_relay(&shut_tx, &open_for_task, UPGRADE_DRAIN_TIMEOUT).await
+        });
+
+        // Wait until the accept loop has actually closed the listening socket.
+        teamproxy_testkit::wait_until("relay listener stops accepting new connections", || {
+            std::net::TcpStream::connect(("127.0.0.1", port)).is_err()
+        })
+        .await;
+        assert!(
+            !drain_task.is_finished(),
+            "remote relay drain must not finish while open_connections > 0 (audit #2)"
+        );
+
+        drop(conn);
+        let drained = teamproxy_testkit::within(
+            "remote relay drain completes after active connection closes",
+            drain_task,
+        )
+        .await
+        .unwrap();
+        assert!(drained, "drain must report clean zero-connection completion");
+        assert_eq!(open_connections.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn remote_relay_upgrade_drain_returns_false_after_timeout_if_connection_stays_open() {
+        let (shut_tx, shut_rx) = tokio::sync::watch::channel(false);
+        let open_connections = AtomicUsize::new(1);
+        let drained = teamproxy_testkit::within(
+            "drain stops waiting once budget elapses",
+            drain_remote_relay(&shut_tx, &open_connections, Duration::from_millis(40)),
+        )
+        .await;
+        assert!(*shut_rx.borrow(), "accept loop shutdown must be signalled first");
+        assert!(
+            !drained,
+            "drain must stop waiting once the drain timeout elapses"
+        );
     }
 }
