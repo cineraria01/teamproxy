@@ -904,70 +904,88 @@ impl TokenPersister {
 }
 
 /// Persists account flags the account manager changes at runtime (`on_account_meta_change`).
+///
+/// Events enter a single FIFO channel and are drained sequentially by one writer task so an
+/// older transition can never overtake and overwrite a newer one.
 #[derive(Clone)]
 struct MetaPersister {
-    pool: PoolKind,
-    config_path: PathBuf,
-    shared: std::sync::Weak<ServerShared>,
-    /// Serializes this server's flag saves so an older transition never lands after a newer one.
-    persist_lock: Arc<tokio::sync::Mutex<()>>,
+    tx: tokio::sync::mpsc::UnboundedSender<(AccountMetaEvent, PendingSave)>,
     pending: Arc<AtomicUsize>,
-    runtime: tokio::runtime::Handle,
 }
 
 impl MetaPersister {
+    fn new(
+        pool: PoolKind,
+        config_path: PathBuf,
+        shared: std::sync::Weak<ServerShared>,
+        pending: Arc<AtomicUsize>,
+        runtime: tokio::runtime::Handle,
+    ) -> Self {
+        let (tx, mut rx) =
+            tokio::sync::mpsc::unbounded_channel::<(AccountMetaEvent, PendingSave)>();
+        runtime.spawn(async move {
+            while let Some((event, _pending)) = rx.recv().await {
+                persist_account_meta(pool, &config_path, &shared, &event).await;
+            }
+        });
+        Self { tx, pending }
+    }
+
     fn schedule(&self, event: AccountMetaEvent) {
         self.pending.fetch_add(1, Ordering::AcqRel);
         let pending = PendingSave(self.pending.clone());
-        let this = self.clone();
-        self.runtime.spawn(async move {
-            let _pending = pending;
-            let _order = this.persist_lock.lock().await;
-            let path = this.config_path.clone();
-            let pool = this.pool;
-            let ev = event.clone();
-            let saved = run_blocking(move || {
-                // A flag is mirrored into an existing config only: a deleted config file (the
-                // operator removed the pool) is never recreated holding just this account flag.
-                if !path.exists() {
-                    return Err(anyhow!("config file {} no longer exists", path.display()));
+        let _ = self.tx.send((event, pending));
+    }
+}
+
+async fn persist_account_meta(
+    pool: PoolKind,
+    config_path: &std::path::Path,
+    shared: &std::sync::Weak<ServerShared>,
+    event: &AccountMetaEvent,
+) {
+    let path = config_path.to_path_buf();
+    let ev = event.clone();
+    let saved = run_blocking(move || {
+        // A flag is mirrored into an existing config only: a deleted config file (the
+        // operator removed the pool) is never recreated holding just this account flag.
+        if !path.exists() {
+            return Err(anyhow!("config file {} no longer exists", path.display()));
+        }
+        atomic_config_update(&path, pool, |cfg| {
+            let Some(i) = find_account_index_by_identity(
+                &cfg.accounts,
+                Some(ev.config_id.as_str()),
+                ev.account_uuid.as_deref(),
+                &ev.name,
+            ) else {
+                return Ok(());
+            };
+            apply_account_meta(&mut cfg.accounts[i], &ev.change);
+            Ok(())
+        })
+    })
+    .await;
+    match saved {
+        Ok(_) => {
+            if let Some(shared) = shared.upgrade() {
+                let mut cfg = shared.config.write().unwrap();
+                if let Some(i) = find_account_index_by_identity(
+                    &cfg.accounts,
+                    Some(event.config_id.as_str()),
+                    event.account_uuid.as_deref(),
+                    &event.name,
+                ) {
+                    apply_account_meta(&mut cfg.accounts[i], &event.change);
                 }
-                atomic_config_update(&path, pool, |cfg| {
-                    let Some(i) = find_account_index_by_identity(
-                        &cfg.accounts,
-                        Some(ev.config_id.as_str()),
-                        ev.account_uuid.as_deref(),
-                        &ev.name,
-                    ) else {
-                        return Ok(());
-                    };
-                    apply_account_meta(&mut cfg.accounts[i], &ev.change);
-                    Ok(())
-                })
-            })
-            .await;
-            match saved {
-                Ok(_) => {
-                    if let Some(shared) = this.shared.upgrade() {
-                        let mut cfg = shared.config.write().unwrap();
-                        if let Some(i) = find_account_index_by_identity(
-                            &cfg.accounts,
-                            Some(event.config_id.as_str()),
-                            event.account_uuid.as_deref(),
-                            &event.name,
-                        ) {
-                            apply_account_meta(&mut cfg.accounts[i], &event.change);
-                        }
-                    }
-                }
-                Err(err) => warn!(
-                    "[{}] Failed to persist account state for \"{}\": {}",
-                    this.pool.display_title(),
-                    event.name,
-                    redact_log_line(&format!("{err:#}"))
-                ),
             }
-        });
+        }
+        Err(err) => warn!(
+            "[{}] Failed to persist account state for \"{}\": {}",
+            pool.display_title(),
+            event.name,
+            redact_log_line(&format!("{err:#}"))
+        ),
     }
 }
 
@@ -1381,14 +1399,13 @@ pub async fn start_proxy_server(
         // Account flags the account manager changes at runtime (Codex subscription
         // cancellation "scheduled" ⇄ "ended", Anthropic subscription-disabled) are mirrored
         // into the config so a restart keeps them.
-        let meta = MetaPersister {
+        let meta = MetaPersister::new(
             pool,
-            config_path: cfg_path.clone(),
-            shared: Arc::downgrade(&shared),
-            persist_lock: Arc::new(tokio::sync::Mutex::new(())),
-            pending: token_saves_pending.clone(),
-            runtime: tokio::runtime::Handle::current(),
-        };
+            cfg_path.clone(),
+            Arc::downgrade(&shared),
+            token_saves_pending.clone(),
+            tokio::runtime::Handle::current(),
+        );
         am.on_account_meta_change(move |event| meta.schedule(event));
     }
     let mut join_handles = Vec::new();
@@ -6159,6 +6176,54 @@ mod tests {
         let live = shared.account_manager.list_all_accounts()[0].clone();
         assert_eq!(live.credential, "at-after-update");
         assert_eq!(live.refresh_token.as_deref(), Some("rt-after-update"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn meta_persister_applies_rapid_transitions_in_strict_schedule_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (cfg, cfg_path) = grok_disk_config(tmp.path(), "at-1", "rt-1");
+        let shared = test_shared(cfg, cfg_path.clone(), tmp.path());
+        let acct = shared.account_manager.list_all_accounts()[0].clone();
+        let pending = Arc::new(AtomicUsize::new(0));
+        let meta = MetaPersister::new(
+            PoolKind::Grok,
+            cfg_path.clone(),
+            Arc::downgrade(&shared),
+            pending.clone(),
+            tokio::runtime::Handle::current(),
+        );
+
+        let ev = |disabled: bool| AccountMetaEvent {
+            account_id: acct.id,
+            config_id: acct.config_id.clone(),
+            account_uuid: acct.account_uuid.clone(),
+            name: acct.name.clone(),
+            change: AccountMetaChange::SubscriptionDisabled(disabled),
+        };
+
+        for round in 0..8 {
+            let final_disabled = round % 2 == 1;
+            // Enqueue a burst of alternating transitions ending in `final_disabled`.
+            for step in 0..6 {
+                let val = if step == 5 { final_disabled } else { !final_disabled };
+                meta.schedule(ev(val));
+            }
+            wait_until("meta saves drained", || {
+                pending.load(Ordering::Acquire) == 0
+            })
+            .await;
+            let expected = final_disabled.then_some(true);
+            assert_eq!(
+                load_config(&cfg_path).unwrap().unwrap().accounts[0].subscription_disabled,
+                expected,
+                "round {round}: older transition overwrote newer transition on disk"
+            );
+            assert_eq!(
+                shared.config.read().unwrap().accounts[0].subscription_disabled,
+                expected,
+                "round {round}: older transition overwrote newer transition in memory"
+            );
+        }
     }
 
     /// Audit atpwa8g-p8s86k (low 1): a save failed and its writer waits to retry
