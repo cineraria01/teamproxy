@@ -2448,7 +2448,7 @@ pub(crate) fn classify_self_update_target(exe: &Path, arch: &str, facts: &Instal
     if exe.file_name().is_none() {
         return SelfUpdateTarget::Unsupported(R::Unknown);
     }
-    let in_temp = facts.temp_dirs.iter().any(|dir| path_is_under(exe, dir, ignore_case));
+    let in_temp = is_temp_folder_path(exe, facts);
     let has_sibling = |name: &str| {
         facts
             .siblings
@@ -2462,7 +2462,7 @@ pub(crate) fn classify_self_update_target(exe: &Path, arch: &str, facts: &Instal
                 SelfUpdateTarget::Unsupported(R::MacAppTranslocation)
             } else if exe.starts_with("/Volumes") || facts.read_only_volume || is_package_manager_path(exe) {
                 SelfUpdateTarget::Unsupported(R::ReadOnlyVolume)
-            } else if in_temp || is_macos_var_folders_temp(exe) {
+            } else if in_temp {
                 SelfUpdateTarget::Unsupported(R::TempFolder)
             } else if let Some(app_bundle) = macos_app_bundle_of(exe) {
                 SelfUpdateTarget::MacosAppBundle { app_bundle, arch }
@@ -2537,6 +2537,14 @@ fn path_is_under(path: &Path, dir: &Path, ignore_case: bool) -> bool {
             if ignore_case { p.eq_ignore_ascii_case(&d) } else { p == d }
         })
     })
+}
+
+/// True when `path` lies inside one of the OS temp folders in `facts` (including macOS
+/// `/var/folders/<a>/<b>/T/…`).
+fn is_temp_folder_path(path: &Path, facts: &InstallFacts) -> bool {
+    let ignore_case = facts.os == InstallOs::Windows;
+    facts.temp_dirs.iter().any(|dir| path_is_under(path, dir, ignore_case))
+        || (facts.os == InstallOs::Macos && is_macos_var_folders_temp(path))
 }
 
 /// macOS per-user temp: `/var/folders/<a>/<b>/T/…` (or its `/private` spelling).
@@ -2790,40 +2798,29 @@ pub(crate) enum LockAcquireOutcome {
 }
 
 fn is_dir_under_temp(dir: &Path) -> bool {
-    let ignore_case = imp::INSTALL_OS == InstallOs::Windows;
-    let temp_dirs = match imp::INSTALL_OS {
-        InstallOs::Macos => temp_dir_candidates(&["TMPDIR"], &["/tmp", "/private/tmp"], true),
-        InstallOs::Linux => temp_dir_candidates(&["TMPDIR"], &["/tmp"], true),
-        InstallOs::Windows => temp_dir_candidates(&["TEMP", "TMP"], &[], true),
-    };
+    let facts = imp::self_update_facts(dir);
     let resolved = std::fs::canonicalize(dir).map(|p| strip_windows_verbatim(&p));
-    let matches = |candidate: &Path| {
-        temp_dirs.iter().any(|tmp| path_is_under(candidate, tmp, ignore_case))
-            || (imp::INSTALL_OS == InstallOs::Macos && is_macos_var_folders_temp(candidate))
-    };
-    matches(dir) || resolved.as_deref().is_ok_and(matches)
+    is_temp_folder_path(dir, &facts)
+        || resolved.as_deref().is_ok_and(|p| is_temp_folder_path(p, &facts))
 }
 
 fn resolve_self_update_lock_dir(
     dir_in_temp: bool,
     temp_dir: &Path,
     config_dir: &Path,
-    pid: u32,
 ) -> PathBuf {
     if dir_in_temp {
-        temp_dir.join(format!("tp-selfupd-locks-{pid}"))
+        temp_dir.join("tp-selfupd-locks")
     } else {
         config_dir.join("teamproxy").join("locks")
     }
 }
 
 fn self_update_lock_dir_for(dir: &Path) -> PathBuf {
-    let use_temp = cfg!(test) || is_dir_under_temp(dir);
     resolve_self_update_lock_dir(
-        use_temp,
+        is_dir_under_temp(dir),
         &std::env::temp_dir(),
         &default_config_dir(),
-        std::process::id(),
     )
 }
 
@@ -3318,6 +3315,9 @@ pub fn cleanup_old_update_files() {
 }
 
 fn cleanup_old_update_files_inner(exe: Option<&Path>, target: &SelfUpdateTarget) {
+    if matches!(target, SelfUpdateTarget::Unsupported(_)) {
+        return;
+    }
     let replace_paths = self_update_replace_paths(target);
     let extra_owned: Vec<String> = replace_paths
         .iter()
@@ -5346,12 +5346,22 @@ mod self_update_tests {
         assert!(is_dir_under_temp(&temp_target.0));
         assert!(!is_dir_under_temp(Path::new("/Applications")));
         assert_eq!(
-            resolve_self_update_lock_dir(true, Path::new("/tmp"), Path::new("/home/u/.config"), 42),
-            PathBuf::from("/tmp/tp-selfupd-locks-42")
+            resolve_self_update_lock_dir(true, Path::new("/tmp"), Path::new("/home/u/.config")),
+            PathBuf::from("/tmp/tp-selfupd-locks")
         );
         assert_eq!(
-            resolve_self_update_lock_dir(false, Path::new("/tmp"), Path::new("/home/u/.config"), 42),
+            resolve_self_update_lock_dir(false, Path::new("/tmp"), Path::new("/home/u/.config")),
             PathBuf::from("/home/u/.config/teamproxy/locks")
+        );
+        // Same fixed temp lock folder (no PID suffix) is shared across processes, while real
+        // install paths resolve to the config locks folder without a `cfg!(test)` bypass.
+        assert_eq!(
+            self_update_lock_dir_for(&temp_target.0),
+            std::env::temp_dir().join("tp-selfupd-locks")
+        );
+        assert_eq!(
+            self_update_lock_dir_for(Path::new("/Applications")),
+            default_config_dir().join("teamproxy").join("locks")
         );
     }
 
