@@ -2583,10 +2583,15 @@ fn parse_leftover_suffix(rest: &str) -> Option<Option<u64>> {
 }
 
 /// Classify a swap leftover filename, returning `Some(created_unix_secs)` when matched:
-/// `.<n>.{new,old,stage,probe}-{<secs>-}<hex>` and, for Windows `.exe` names, `<n>.old` or
-/// `<n>.old-{<secs>-}<hex>`. Never matches lock files or a user's own `teamproxy.old` backup.
+/// `.<n>.{new,old,stage,probe}-{<secs>-}<hex>`, Windows `<n>.old` / `<n>.old-{<secs>-}<hex>`,
+/// and custom-named TeamProxy `.app` bundle leftovers (e.g. `.MyTeamProxy.app.stage-*`,
+/// `MyTeamProxy.app.old-*`). Never matches lock files, unrelated apps, or a user's `teamproxy.old`.
 fn parse_self_update_leftover(name: &str) -> Option<Option<u64>> {
-    for n in SELF_UPDATE_FILE_NAMES {
+    parse_self_update_leftover_with_extra(name, &[])
+}
+
+fn parse_self_update_leftover_with_extra(name: &str, extra_names: &[&str]) -> Option<Option<u64>> {
+    for n in SELF_UPDATE_FILE_NAMES.iter().copied().chain(extra_names.iter().copied()) {
         for tag in ["new", "old", "stage", "probe"] {
             if let Some(ts) = name
                 .strip_prefix(&format!(".{n}.{tag}-"))
@@ -2604,6 +2609,34 @@ fn parse_self_update_leftover(name: &str) -> Option<Option<u64>> {
                 .and_then(parse_leftover_suffix)
             {
                 return Some(ts);
+            }
+        }
+        if n.to_ascii_lowercase().ends_with(".app") {
+            for tag in ["stage", "old"] {
+                if let Some(ts) = name
+                    .strip_prefix(&format!("{n}.{tag}-"))
+                    .and_then(parse_leftover_suffix)
+                {
+                    return Some(ts);
+                }
+            }
+        }
+    }
+    let (stripped, allowed_tags): (&str, &[&str]) = if let Some(s) = name.strip_prefix('.') {
+        (s, &["new", "old", "stage", "probe"])
+    } else {
+        (name, &["stage", "old"])
+    };
+    let lower = stripped.to_ascii_lowercase();
+    for tag in allowed_tags {
+        let marker = format!(".app.{tag}-");
+        if let Some(pos) = lower.find(&marker) {
+            let bundle_stem = &lower[..pos];
+            if bundle_stem.contains("teamproxy") {
+                let rest = &stripped[pos + marker.len()..];
+                if let Some(ts) = parse_leftover_suffix(rest) {
+                    return Some(ts);
+                }
             }
         }
     }
@@ -2751,6 +2784,14 @@ fn acquire_self_update_locks(
 /// Creation timestamp embedded in the leftover filename takes precedence over `mtime` so
 /// hard-linked/copied backups of old binaries stay protected for the full `min_age`.
 fn cleanup_self_update_leftovers_in(dir: &Path, min_age: std::time::Duration) {
+    cleanup_self_update_leftovers_in_with_extra(dir, min_age, &[]);
+}
+
+fn cleanup_self_update_leftovers_in_with_extra(
+    dir: &Path,
+    min_age: std::time::Duration,
+    extra_names: &[&str],
+) {
     if !dir.is_dir() {
         return;
     }
@@ -2765,7 +2806,10 @@ fn cleanup_self_update_leftovers_in(dir: &Path, min_age: std::time::Duration) {
         .unwrap_or(0);
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let Some(created_secs) = name.to_str().and_then(parse_self_update_leftover) else {
+        let Some(created_secs) = name
+            .to_str()
+            .and_then(|n| parse_self_update_leftover_with_extra(n, extra_names))
+        else {
             continue;
         };
         let path = entry.path();
@@ -3125,14 +3169,22 @@ pub fn relaunch_self_app(target: &SelfUpdateTarget) -> Result<()> {
 pub fn cleanup_old_update_files() {
     let Ok(exe) = std::env::current_exe() else { return };
     let exe = resolve_self_exe(exe);
+    let target = inspect_self_update_target_for(&exe);
+    let replace_paths = self_update_replace_paths(&target);
+    let extra_owned: Vec<String> = replace_paths
+        .iter()
+        .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .filter(|n| !SELF_UPDATE_FILE_NAMES.contains(&n.as_str()))
+        .collect();
+    let extra_refs: Vec<&str> = extra_owned.iter().map(String::as_str).collect();
     let mut dirs = vec![parent_dir(&exe)];
-    for dir in self_update_replace_paths(&inspect_self_update_target_for(&exe)).iter().map(|p| parent_dir(p)) {
+    for dir in replace_paths.iter().map(|p| parent_dir(p)) {
         if !dirs.contains(&dir) {
             dirs.push(dir);
         }
     }
     for dir in &dirs {
-        cleanup_self_update_leftovers_in(dir, SELF_UPDATE_LEFTOVER_MIN_AGE);
+        cleanup_self_update_leftovers_in_with_extra(dir, SELF_UPDATE_LEFTOVER_MIN_AGE, &extra_refs);
     }
 }
 
@@ -4809,6 +4861,50 @@ mod self_update_tests {
         cleanup_self_update_leftovers_in(&dir.0.join("missing"), Duration::ZERO);
         // The public entry point never panics (it scans the test binary's own folder).
         cleanup_old_update_files();
+    }
+
+    #[test]
+    fn leftover_cleanup_handles_custom_named_app_bundle_stage_and_old_dirs() {
+        let dir = fresh_dir("cleanup-custom-app");
+        let keep = ["MyTeamProxy.app", "Safari.app", ".Safari.app.stage-deadbeef", "OtherApp.app.old-12345"];
+        for name in keep {
+            write(&dir.0.join(name).join("Contents").join("Info.plist"), b"keep");
+        }
+        for leftover in [
+            ".MyTeamProxy.app.stage-1700000000-deadbeef",
+            ".MyTeamProxy.app.old-12345",
+            "MyTeamProxy.app.stage-12345",
+            "MyTeamProxy.app.old-1700000000-abcdef01",
+            ".TeamProxy 2.app.stage-beef",
+        ] {
+            assert!(is_self_update_leftover(leftover), "must match custom app leftover: {leftover}");
+            write(&dir.0.join(leftover).join("Contents").join("Info.plist"), b"old");
+        }
+        assert!(!is_self_update_leftover(".Safari.app.stage-deadbeef"));
+        assert!(!is_self_update_leftover("OtherApp.app.old-12345"));
+
+        cleanup_self_update_leftovers_in(&dir.0, Duration::ZERO);
+        let mut expected: Vec<String> = keep.iter().map(|s| s.to_string()).collect();
+        expected.sort();
+        assert_eq!(listing(&dir.0), expected);
+
+        // An arbitrarily renamed bundle passed via extra_names is also cleaned up.
+        let custom_dir = fresh_dir("cleanup-arbitrary-app");
+        write(
+            &custom_dir.0.join(".CustomLauncher.app.stage-1700000000-deadbeef").join("Info.plist"),
+            b"stage",
+        );
+        write(
+            &custom_dir.0.join("CustomLauncher.app.old-12345").join("Info.plist"),
+            b"old",
+        );
+        write(&custom_dir.0.join("CustomLauncher.app").join("Info.plist"), b"live");
+        cleanup_self_update_leftovers_in_with_extra(
+            &custom_dir.0,
+            Duration::ZERO,
+            &["CustomLauncher.app"],
+        );
+        assert_eq!(listing(&custom_dir.0), vec!["CustomLauncher.app".to_string()]);
     }
 
     #[test]
