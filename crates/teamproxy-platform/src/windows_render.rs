@@ -711,6 +711,15 @@ pub(crate) fn parse_scheduled_service_membership(
     process_runs_under_task_scripts(self_pid, &rows, dir, label)
 }
 
+/// Resolve the log file where a detached scheduled-task handover helper records failures:
+/// prefer the `LOG` path preserved inside `rendered_cmd`, falling back to `fallback_log_path`.
+pub(crate) fn resolve_handover_log_path(rendered_cmd: &str, fallback_log_path: &Path) -> PathBuf {
+    cmd_env_value(rendered_cmd, "LOG")
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| fallback_log_path.to_path_buf())
+}
+
 /// PowerShell script run by the detached helper process during `HandOver::RestartService`
 /// (legacy one-shot `.cmd` → supervised-loop `.cmd` transition without re-running `install`):
 /// 1. Waits briefly for the drained server `old_server_pid` to exit.
@@ -722,13 +731,16 @@ pub(crate) fn parse_scheduled_service_membership(
 /// 5. Waits for Task Scheduler to leave `Running` (avoiding `<MultipleInstancesPolicy>IgnoreNew`).
 /// 6. Atomically moves `staged_cmd` over `dest_cmd` (with antivirus retry) now that no `cmd.exe`
 ///    reads the old batch file.
-/// 7. Starts the task again (`schtasks.exe /Run`) under the new supervised-loop `.cmd`.
+/// 7. Starts the task again (`schtasks.exe /Run`) under the new supervised-loop `.cmd`, and if
+///    swapping or starting fails all retries, appends a diagnostic line to `log_path` so the pool
+///    never remains down silently.
 pub(crate) fn render_detached_service_handover_ps(
     old_server_pid: u32,
     dir: &Path,
     label: &str,
     staged_cmd: &Path,
     dest_cmd: &Path,
+    log_path: &Path,
 ) -> String {
     let vbs_path = dir.join(format!("{label}-server.vbs"));
     let cmd_match_path = dir.join(format!("{label}-server.cmd"));
@@ -741,6 +753,7 @@ pub(crate) fn render_detached_service_handover_ps(
          $cmdMatch = {cmd_match_lit}; \
          $staged = {staged_lit}; \
          $dest = {dest_lit}; \
+         $logPath = {log_lit}; \
          for ($i = 0; $i -lt 100; $i++) {{ \
            if (-not (Get-Process -Id $oldPid -ErrorAction SilentlyContinue)) {{ break }}; \
            Start-Sleep -Milliseconds 50 \
@@ -781,28 +794,43 @@ pub(crate) fn render_detached_service_handover_ps(
            if (-not $t -or ([string]$t.State -ne 'Running')) {{ break }}; \
            Start-Sleep -Milliseconds 100 \
          }}; \
+         $swapped = $false; \
          if (Test-Path -LiteralPath $staged) {{ \
            for ($attempt = 1; $attempt -le 8; $attempt++) {{ \
              Move-Item -LiteralPath $staged -Destination $dest -Force -ErrorAction SilentlyContinue; \
-             if (-not (Test-Path -LiteralPath $staged)) {{ break }}; \
+             if (-not (Test-Path -LiteralPath $staged)) {{ $swapped = $true; break }}; \
              Start-Sleep -Milliseconds (50 * $attempt) \
            }}; \
            if (Test-Path -LiteralPath $staged) {{ \
              Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue \
            }} \
          }}; \
-         for ($attempt = 1; $attempt -le 5; $attempt++) {{ \
-           & schtasks.exe /Run /TN $label >$null 2>$null; \
-           Start-Sleep -Milliseconds 300; \
-           $t = Get-ScheduledTask -TaskPath '\\' -TaskName $label -ErrorAction SilentlyContinue | Select-Object -First 1; \
-           if ($t -and ([string]$t.State -eq 'Running')) {{ break }}; \
-           Start-Sleep -Milliseconds 300 \
+         $started = $false; \
+         $finalState = 'Missing'; \
+         if ($swapped) {{ \
+           for ($attempt = 1; $attempt -le 5; $attempt++) {{ \
+             & schtasks.exe /Run /TN $label >$null 2>$null; \
+             Start-Sleep -Milliseconds 300; \
+             $tAfter = Get-ScheduledTask -TaskPath '\\' -TaskName $label -ErrorAction SilentlyContinue | Select-Object -First 1; \
+             if ($tAfter) {{ $finalState = [string]$tAfter.State }}; \
+             if ($tAfter -and ([string]$tAfter.State -eq 'Running')) {{ $started = $true; break }}; \
+             Start-Sleep -Milliseconds 300 \
+           }} \
+         }}; \
+         if (-not $started) {{ \
+           try {{ \
+             $logDir = Split-Path -Parent $logPath; \
+             if ($logDir -and (-not (Test-Path -LiteralPath $logDir))) {{ New-Item -ItemType Directory -Force -Path $logDir | Out-Null }}; \
+             $line = \"[upgrade-handover] ERROR: scheduled task '$label' failed to restart after update (cmd_swapped=$swapped, state=$finalState)`r`n\"; \
+             [System.IO.File]::AppendAllText($logPath, $line, [System.Text.UTF8Encoding]::new($false)) \
+           }} catch {{}} \
          }}",
         label_lit = ps_literal(label),
         vbs_lit = ps_literal(&vbs_path.to_string_lossy()),
         cmd_match_lit = ps_literal(&cmd_match_path.to_string_lossy()),
         staged_lit = ps_literal(&staged_cmd.to_string_lossy()),
         dest_lit = ps_literal(&dest_cmd.to_string_lossy()),
+        log_lit = ps_literal(&log_path.to_string_lossy()),
     )
 }
 
@@ -1559,7 +1587,9 @@ TASK|1\r\n\
         let dir = Path::new(r"C:\Users\o'k\AppData\Local\teamproxy");
         let staged = dir.join(".teamgateway-server.cmd.next-4242");
         let dest = dir.join("teamgateway-server.cmd");
-        let ps = render_detached_service_handover_ps(4242, dir, "teamgateway", &staged, &dest);
+        let log = dir.join("logs").join("gateway.log");
+        let ps =
+            render_detached_service_handover_ps(4242, dir, "teamgateway", &staged, &dest, &log);
 
         assert!(ps.contains("$oldPid = 4242;"), "{ps}");
         assert!(ps.contains("o''k"), "single quotes in paths must be escaped: {ps}");
@@ -1578,18 +1608,60 @@ TASK|1\r\n\
             .find("Move-Item -LiteralPath $staged -Destination $dest -Force")
             .expect("atomic staged .cmd move");
         let run_pos = ps.find("schtasks.exe /Run /TN $label").expect("schtasks /Run");
+        let err_log_pos = ps
+            .find("[upgrade-handover] ERROR:")
+            .expect("append diagnostic error to pool log on failure");
         assert!(
             end_pos < kill_pos
                 && kill_pos < wait_not_running_pos
                 && wait_not_running_pos < swap_pos
-                && swap_pos < run_pos,
-            "order must be /End -> Stop-Process -> wait !Running -> swap .cmd -> /Run: {ps}"
+                && swap_pos < run_pos
+                && run_pos < err_log_pos,
+            "order must be /End -> Stop-Process -> wait !Running -> swap .cmd -> /Run -> log failure: {ps}"
         );
 
         let encoded = encode_powershell_encoded_command("Write-Output '홍길동'");
         assert_eq!(
             encoded,
             "VwByAGkAdABlAC0ATwB1AHQAcAB1AHQAIAAnAE3WOK7ZsycA"
+        );
+    }
+
+    #[test]
+    fn detached_handover_resolves_cmd_log_path_and_appends_error_on_failure() {
+        let fallback_log = Path::new(r"C:\Users\u\AppData\Local\teamproxy\logs\gateway.log");
+        let custom_cmd = "set \"LOG=D:\\Custom\\o'k\\gateway.log\"\r\n";
+        assert_eq!(
+            resolve_handover_log_path(custom_cmd, fallback_log),
+            PathBuf::from(r"D:\Custom\o'k\gateway.log")
+        );
+        assert_eq!(
+            resolve_handover_log_path("set \"LOG=   \"\r\n", fallback_log),
+            fallback_log.to_path_buf()
+        );
+        assert_eq!(
+            resolve_handover_log_path("@echo off\r\n", fallback_log),
+            fallback_log.to_path_buf()
+        );
+
+        let dir = Path::new(r"C:\Users\u\AppData\Local\teamproxy");
+        let ps = render_detached_service_handover_ps(
+            100,
+            dir,
+            "teamgateway",
+            &dir.join(".teamgateway-server.cmd.next-100"),
+            &dir.join("teamgateway-server.cmd"),
+            Path::new(r"D:\Custom\o'k\gateway.log"),
+        );
+        assert!(
+            ps.contains("$logPath = 'D:\\Custom\\o''k\\gateway.log';"),
+            "custom log path with single quote must be bound and escaped: {ps}"
+        );
+        assert!(
+            ps.contains("if (-not $started)")
+                && ps.contains("AppendAllText($logPath, $line, [System.Text.UTF8Encoding]::new($false))")
+                && ps.contains("(cmd_swapped=$swapped, state=$finalState)"),
+            "helper must record diagnostic state to logPath when swap or /Run fails: {ps}"
         );
     }
 }
