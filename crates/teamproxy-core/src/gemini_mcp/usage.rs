@@ -39,28 +39,28 @@ static ISLANDS_BUNDLE_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static PRELOAD_ID_THEN_SIG_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"\\?["']id\\?["']\s*:\s*\\?["']usage:0\\?["'](?:[^{}]|\{[^{}]*\}){0,256}?\\?["']querySignature\\?["']\s*:\s*\\?["']((?:[A-Za-z0-9+/=_-]|\\+u003[dD]){24,160})\\?["']"#,
+        r#"\\?["']id\\?["']\s*:\s*\\?["']usage:0\\?["'](?:[^{}]|\{[^{}]*\}){0,256}?\\?["']querySignature\\?["']\s*:\s*\\?["']((?:[A-Za-z0-9+/=_-]|\\+u003[dD]|\\+u002[bBfF]|\\+/){24,160})\\?["']"#,
     )
     .expect("preload id-then-sig regex")
 });
 
 static PRELOAD_SIG_THEN_ID_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"\\?["']querySignature\\?["']\s*:\s*\\?["']((?:[A-Za-z0-9+/=_-]|\\+u003[dD]){24,160})\\?["'](?:[^{}]|\{[^{}]*\}){0,256}?\\?["']id\\?["']\s*:\s*\\?["']usage:0\\?["']"#,
+        r#"\\?["']querySignature\\?["']\s*:\s*\\?["']((?:[A-Za-z0-9+/=_-]|\\+u003[dD]|\\+u002[bBfF]|\\+/){24,160})\\?["'](?:[^{}]|\{[^{}]*\}){0,256}?\\?["']id\\?["']\s*:\s*\\?["']usage:0\\?["']"#,
     )
     .expect("preload sig-then-id regex")
 });
 
 static BUNDLE_ID_THEN_NAME_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?:["'`]id["'`]|\bid\b)\s*:\s*["'`]((?:[A-Za-z0-9+/=_-]|\\+u003[dD]){24,160})["'`](?:[^{}]|\{[^{}]*\}){0,256}?(?:["'`]name["'`]|\bname\b)\s*:\s*["'`]UsagePageQuery["'`]"#,
+        r#"(?:["'`]id["'`]|\bid\b)\s*:\s*["'`]((?:[A-Za-z0-9+/=_-]|\\+u003[dD]|\\+u002[bBfF]|\\+/){24,160})["'`](?:[^{}]|\{[^{}]*\}){0,256}?(?:["'`]name["'`]|\bname\b)\s*:\s*["'`]UsagePageQuery["'`]"#,
     )
     .expect("bundle id-then-name regex")
 });
 
 static BUNDLE_NAME_THEN_ID_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?:["'`]name["'`]|\bname\b)\s*:\s*["'`]UsagePageQuery["'`](?:[^{}]|\{[^{}]*\}){0,256}?(?:["'`]id["'`]|\bid\b)\s*:\s*["'`]((?:[A-Za-z0-9+/=_-]|\\+u003[dD]){24,160})["'`]"#,
+        r#"(?:["'`]name["'`]|\bname\b)\s*:\s*["'`]UsagePageQuery["'`](?:[^{}]|\{[^{}]*\}){0,256}?(?:["'`]id["'`]|\bid\b)\s*:\s*["'`]((?:[A-Za-z0-9+/=_-]|\\+u003[dD]|\\+u002[bBfF]|\\+/){24,160})["'`]"#,
     )
     .expect("bundle name-then-id regex")
 });
@@ -326,6 +326,21 @@ fn normalize_and_validate_signature(raw: &str) -> Option<String> {
             if after.len() >= 5 && after[..5].eq_ignore_ascii_case("u003d") {
                 normalized.push('=');
                 i += slashes + 5;
+                continue;
+            }
+            if after.len() >= 5 && after[..5].eq_ignore_ascii_case("u002b") {
+                normalized.push('+');
+                i += slashes + 5;
+                continue;
+            }
+            if after.len() >= 5 && after[..5].eq_ignore_ascii_case("u002f") {
+                normalized.push('/');
+                i += slashes + 5;
+                continue;
+            }
+            if after.starts_with('/') {
+                normalized.push('/');
+                i += slashes + 1;
                 continue;
             }
             return None;
@@ -1222,6 +1237,32 @@ mod tests {
             parse_usage_query_signature_from_text(r#"{id:"short",name:"UsagePageQuery"}"#),
             None
         );
+    }
+
+    #[test]
+    fn parse_usage_query_signature_decodes_plus_slash_and_escaped_slash_like_js() {
+        let expected = "AbCdEfGhIjKlMnOpQrStUv+Wx/Yz/012345==";
+        let preload_escapes = r#"{"preload":[{"id":"usage:0","querySignature":"AbCdEfGhIjKlMnOpQrStUv\u002bWx\u002fYz\/012345\u003d\u003D"}]}"#;
+        assert_eq!(
+            parse_usage_query_signature_from_text(preload_escapes).as_deref(),
+            Some(expected)
+        );
+
+        let preload_sig_first = r#"{\"querySignature\":\"AbCdEfGhIjKlMnOpQrStUv\\u002BWx\\u002FYz\\/012345\\u003d\\u003d\",\"id\":\"usage:0\"}"#;
+        assert_eq!(
+            parse_usage_query_signature_from_text(preload_sig_first).as_deref(),
+            Some(expected)
+        );
+
+        let bundle_escapes = r#"const q={id:"AbCdEfGhIjKlMnOpQrStUv\u002bWx\u002fYz\/012345\u003d\u003d",name:"UsagePageQuery"};"#;
+        assert_eq!(
+            parse_usage_query_signature_from_text(bundle_escapes).as_deref(),
+            Some(expected)
+        );
+
+        // Unknown escape sequence (e.g., space \u0020) must still be rejected.
+        let invalid_escape = r#"{"preload":[{"id":"usage:0","querySignature":"AbCdEfGhIjKlMnOpQrStUv\u0020Wx012345=="}]}"#;
+        assert_eq!(parse_usage_query_signature_from_text(invalid_escape), None);
     }
 
     #[test]
