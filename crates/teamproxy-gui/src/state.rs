@@ -6658,6 +6658,7 @@ mod tests {
             enabled,
             detail: String::new(),
             model_commands: Vec::new(),
+            status_error: None,
         }
     }
 

@@ -867,6 +867,7 @@ mod tests {
             enabled,
             detail: String::new(),
             model_commands: model_commands.iter().copied().map(str::to_string).collect(),
+            status_error: None,
         }
     }
 

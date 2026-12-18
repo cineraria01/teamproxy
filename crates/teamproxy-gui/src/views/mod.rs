@@ -398,6 +398,7 @@ mod tests {
                     enabled: false,
                     detail: String::new(),
                     model_commands: Vec::new(),
+                    status_error: None,
                 },
                 relay_default: RelaySessionState::default(),
             },
@@ -577,6 +578,7 @@ mod tests {
             enabled: true,
             detail: String::new(),
             model_commands: vec!["/gemini-web-auto".to_string(), "/gemini-web-neon".to_string()],
+            status_error: None,
         };
         let _ = st.update(Message::GeminiAccountsScanFinished(
             GeminiAccountsScanOutcome::Done {

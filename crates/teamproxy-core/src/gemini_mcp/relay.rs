@@ -1755,6 +1755,10 @@ pub struct RelayStatus {
     pub detail: String,
     #[serde(default)]
     pub model_commands: Vec<String>,
+    /// Non-`None` when `agy plugin list --json` failed, timed out, or returned unreadable output
+    /// (distinguishing an unknown state from a confirmed "not installed").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_error: Option<String>,
 }
 
 fn summarize_cmd_output(out: &AgyCmdOutput) -> String {
@@ -2108,6 +2112,25 @@ fn relay_status(
         enabled,
         detail: detail.into(),
         model_commands,
+        status_error: None,
+    }
+}
+
+fn relay_status_error(
+    staged: bool,
+    detail: impl Into<String>,
+    model_commands: Vec<String>,
+) -> RelayStatus {
+    let detail = detail.into();
+    RelayStatus {
+        plugin_name: PLUGIN_NAME.to_string(),
+        agy_available: true,
+        staged,
+        installed: false,
+        enabled: false,
+        status_error: Some(detail.clone()),
+        detail,
+        model_commands,
     }
 }
 
@@ -2140,11 +2163,8 @@ pub fn status_with(
     }
 
     let Some(runner) = runner else {
-        return relay_status(
-            true,
+        return relay_status_error(
             staged,
-            false,
-            false,
             "Antigravity CLI 실행기를 사용할 수 없습니다",
             staged_cmds,
         );
@@ -2153,11 +2173,8 @@ pub fn status_with(
     let output = match runner.run(&["plugin", "list", "--json"]) {
         Ok(out) => out,
         Err(err) => {
-            return relay_status(
-                true,
+            return relay_status_error(
                 staged,
-                false,
-                false,
                 format!("Antigravity 플러그인 목록을 확인하지 못했습니다: {err}"),
                 staged_cmds,
             );
@@ -2165,11 +2182,8 @@ pub fn status_with(
     };
 
     if !output.success {
-        return relay_status(
-            true,
+        return relay_status_error(
             staged,
-            false,
-            false,
             format!(
                 "Antigravity 플러그인 목록 조회 실패: {}",
                 summarize_cmd_output(&output)
@@ -2196,11 +2210,8 @@ pub fn status_with(
             };
             relay_status(true, staged, installed, enabled, detail, model_commands)
         }
-        Err(err) => relay_status(
-            true,
+        Err(err) => relay_status_error(
             staged,
-            false,
-            false,
             format!("Antigravity 플러그인 목록을 해석하지 못했습니다: {err}"),
             staged_cmds,
         ),

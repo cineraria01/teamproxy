@@ -5477,6 +5477,18 @@ pub(crate) fn run_gemini_scan_setup_with(
         };
     }
 
+    if let Some(ref status_err) = cur_relay.status_error {
+        let scrubbed = scrub_gemini_error(status_err.clone(), &relay_sensitive, "중계 플러그인 경로");
+        return GeminiScanSetupRun {
+            registration: final_reg,
+            relay: Some(cur_relay),
+            setup: Some(GeminiScanSetupOutcome {
+                mcp: mcp_step,
+                relay: Some(ScanRelaySetup::RefreshFailed(scrubbed)),
+            }),
+        };
+    }
+
     if cur_relay.installed && cur_relay.enabled {
         match relay_refresh_fn(exe_path) {
             Ok(Some(st)) => {
@@ -5679,6 +5691,7 @@ pub async fn gemini_mcp_status() -> GeminiMcpStatusVm {
             enabled: false,
             detail: "중계 상태 확인 작업 실패".to_string(),
             model_commands: Vec::new(),
+            status_error: Some("중계 상태 확인 작업 실패".to_string()),
         },
         relay_default: RelaySessionState::default(),
     })
@@ -5857,6 +5870,7 @@ pub async fn gemini_relay_toggle_default_from_tray(
                 enabled: false,
                 detail: "중계 상태 확인 작업 실패".to_string(),
                 model_commands: Vec::new(),
+                status_error: Some("중계 상태 확인 작업 실패".to_string()),
             },
         )
     })
@@ -8527,6 +8541,7 @@ mod tests {
                 "/gemini-web-auto".to_string(),
                 "/gemini-web-carbon".to_string(),
             ],
+            status_error: None,
         };
         let setup_refreshed = GeminiScanSetupOutcome {
             mcp: ScanMcpSetup::AlreadyConfigured,
@@ -9280,6 +9295,35 @@ mod tests {
             "secret leaked: {line}"
         );
         assert!(!runner.calls().is_empty());
+    }
+
+    #[test]
+    fn gemini_scan_setup_does_not_reinstall_when_relay_status_query_fails() {
+        struct FailingListRunner;
+        impl gemini_relay::AgyPluginRunner for FailingListRunner {
+            fn run(&self, _args: &[&str]) -> anyhow::Result<gemini_relay::AgyCmdOutput> {
+                anyhow::bail!("agy plugin list timed out")
+            }
+        }
+        let dir = unique_temp_dir("gemini-scan-status-fail");
+        let _guard = TempDirGuard(dir.clone());
+        let mcp_path = dir.join(".gemini").join("config").join("mcp_config.json");
+        let cfg_dir = dir.join("config");
+        let exe = dir.join("bin").join("teamproxy");
+        let runner = FailingListRunner;
+        let run = run_gemini_scan_setup_with(
+            1,
+            &mcp_path,
+            Some(&exe),
+            &[],
+            || gemini_relay::status_with(&cfg_dir, true, Some(&runner)),
+            |_| panic!("must not reinstall when relay status query failed"),
+            |_| panic!("must not refresh when relay status query failed"),
+        );
+        assert!(matches!(
+            run.setup.as_ref().and_then(|s| s.relay.as_ref()),
+            Some(ScanRelaySetup::RefreshFailed(_))
+        ));
     }
 
     #[test]
