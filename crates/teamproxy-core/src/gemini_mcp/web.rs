@@ -5282,4 +5282,58 @@ mod tests {
             "disabled account usage must also be refreshed"
         );
     }
+
+    #[tokio::test]
+    async fn broken_conversation_state_guides_recovery_and_relay_new_unblocks_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = relay::relay_state_dir(dir.path());
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::write(relay::session_state_path(&state_dir, "conv-stuck"), "{broken").unwrap();
+
+        let fake = Fake::new("web");
+        let web = GeminiWeb::with_transport(fake.transport.clone())
+            .with_relay_config_dir(dir.path().to_path_buf());
+        let err = within(
+            "broken session state error",
+            web.ask_turn_detailed(&TurnRequest {
+                account: None,
+                model: None,
+                prompt: "안녕",
+                effort: Effort::Auto,
+                conversation_key: Some("conv-stuck"),
+                images: &[],
+            }),
+        )
+        .await
+        .unwrap_err()
+        .error
+        .to_string();
+        assert!(
+            err.contains("teamproxy/gemini-relay/conv-stuck.json")
+                && err.contains("relay new conv-stuck")
+                && err.contains("삭제"),
+            "unexpected broken state error: {err}"
+        );
+        assert!(
+            !err.contains(&dir.path().display().to_string()),
+            "must not leak absolute temp path: {err}"
+        );
+
+        let (_, cleared, _) = relay::clear_session_thread(dir.path(), "conv-stuck", 1_000).unwrap();
+        assert!(cleared);
+        let ok = within(
+            "turn after relay new recovery",
+            web.ask_turn_detailed(&TurnRequest {
+                account: None,
+                model: None,
+                prompt: "복구됨",
+                effort: Effort::Auto,
+                conversation_key: Some("conv-stuck"),
+                images: &[],
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok.thread, ThreadKind::New);
+    }
 }

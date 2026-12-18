@@ -281,29 +281,65 @@ fn read_state_file(path: &Path) -> Result<Option<RelaySessionState>> {
     Ok(Some(state))
 }
 
-fn read_session_wire(path: &Path) -> Result<Option<RelayStateWire>> {
+fn session_rel_path_label(path: &Path) -> String {
+    match path.file_name().and_then(|s| s.to_str()) {
+        Some(name) if !name.is_empty() => format!("teamproxy/gemini-relay/{name}"),
+        _ => "teamproxy/gemini-relay/<대화키>.json".to_string(),
+    }
+}
+
+fn session_key_from_path(path: &Path) -> String {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("<대화키>")
+        .to_string()
+}
+
+enum SessionWireRead {
+    Missing,
+    Valid(RelayStateWire),
+    Corrupt(anyhow::Error),
+}
+
+fn read_session_wire_classified(path: &Path) -> Result<SessionWireRead> {
     refuse_symlinks(path)?;
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(SessionWireRead::Missing),
         Err(_) => bail!("중계 상태 파일을 읽지 못했습니다"),
     };
-    let wire: RelayStateWire = serde_json::from_str(&text).map_err(|e| {
-        anyhow!(
-            "중계 상태 파일이 올바른 JSON이 아닙니다 ({}행 {}열)",
-            e.line(),
-            e.column()
-        )
-    })?;
+    let rel = session_rel_path_label(path);
+    let key = session_key_from_path(path);
+    let wire: RelayStateWire = match serde_json::from_str(&text) {
+        Ok(w) => w,
+        Err(e) => {
+            return Ok(SessionWireRead::Corrupt(anyhow!(
+                "중계 상태 파일(설정 폴더의 {rel})이 올바른 JSON이 아닙니다 ({}행 {}열) — `teamagy gemini-mcp relay new {key}`를 실행하거나 해당 파일을 삭제해 복구하세요",
+                e.line(),
+                e.column()
+            )));
+        }
+    };
     if wire.enabled.is_none()
         && (wire.thread.is_none()
             || wire.account.is_some()
             || wire.model.is_some()
             || wire.effort.is_some())
     {
-        bail!("중계 상태 파일이 올바른 JSON이 아닙니다 (enabled 또는 thread 필드가 필요합니다)");
+        return Ok(SessionWireRead::Corrupt(anyhow!(
+            "중계 상태 파일(설정 폴더의 {rel})이 올바른 JSON이 아닙니다 (enabled 또는 thread 필드가 필요합니다) — `teamagy gemini-mcp relay new {key}`를 실행하거나 해당 파일을 삭제해 복구하세요"
+        )));
     }
-    Ok(Some(wire))
+    Ok(SessionWireRead::Valid(wire))
+}
+
+fn read_session_wire(path: &Path) -> Result<Option<RelayStateWire>> {
+    match read_session_wire_classified(path)? {
+        SessionWireRead::Missing => Ok(None),
+        SessionWireRead::Valid(wire) => Ok(Some(wire)),
+        SessionWireRead::Corrupt(err) => Err(err),
+    }
 }
 
 fn write_state_file_unlocked(path: &Path, state: &RelaySessionState) -> Result<()> {
@@ -634,7 +670,9 @@ pub fn save_session_thread_if_unchanged(
 /// - When the file only stores a thread tuple (no explicit per-conversation preference), removes
 ///   the file so the global always-relay default keeps taking effect and returns
 ///   `(safe_key, had_thread, default_or_off)`.
-/// - Refuses blank keys, symlinks, and malformed JSON.
+/// - When the file is a corrupted regular JSON file (never a symlink), safely removes it so the
+///   conversation is unblocked and returns `(safe_key, true, default_or_off)`.
+/// - Refuses blank keys and symlinks without modifying targets.
 pub fn clear_session_thread_with(
     state_dir: &Path,
     default_path: Option<&Path>,
@@ -645,7 +683,7 @@ pub fn clear_session_thread_with(
         bail!("대화 키(conversation_key)가 비어 있어 중계 상태를 저장할 수 없습니다.");
     };
     let path = session_state_path(state_dir, &safe_key);
-    if read_session_wire(&path)?.is_none() {
+    if matches!(read_session_wire_classified(&path)?, SessionWireRead::Missing) {
         return Ok((safe_key, false, read_default_seed_without_thread(default_path)));
     }
     let parent = path
@@ -655,8 +693,21 @@ pub fn clear_session_thread_with(
         .map_err(|_| anyhow!("중계 상태 폴더를 만들지 못했습니다"))?;
     let _lock = crate::config::acquire_config_lock(&path, LOCK_TIMEOUT)
         .map_err(|_| anyhow!("중계 상태 파일 잠금을 열지 못해 저장하지 않았습니다"))?;
-    let Some(prev) = read_session_wire(&path)? else {
-        return Ok((safe_key, false, read_default_seed_without_thread(default_path)));
+    let prev = match read_session_wire_classified(&path)? {
+        SessionWireRead::Missing => {
+            return Ok((safe_key, false, read_default_seed_without_thread(default_path)));
+        }
+        SessionWireRead::Corrupt(_) => {
+            refuse_symlinks(&path)?;
+            let meta = std::fs::symlink_metadata(&path)
+                .map_err(|_| anyhow!("중계 상태 파일을 확인하지 못했습니다"))?;
+            if !meta.is_file() {
+                bail!("중계 상태 파일이 일반 파일이 아니어서 초기화하지 않았습니다");
+            }
+            remove_session_file_unlocked(&path)?;
+            return Ok((safe_key, true, read_default_seed_without_thread(default_path)));
+        }
+        SessionWireRead::Valid(wire) => wire,
     };
     let had_thread = prev.thread.is_some();
     if !prev.has_preference() {
@@ -5150,11 +5201,13 @@ mod tests {
             clear_session_thread(cfg, "conv-thread-only", 470).unwrap();
         assert!(!cleared_to_again);
 
-        // 5) Broken JSON is rejected without overwriting.
+        // 5) Broken regular JSON is safely reset/removed by `relay new` so the conversation is
+        //    never permanently stuck.
         let broken = session_state_path(&state_dir, "conv-broken");
         std::fs::write(&broken, "{not json").unwrap();
-        assert!(clear_session_thread(cfg, "conv-broken", 500).is_err());
-        assert_eq!(std::fs::read_to_string(&broken).unwrap(), "{not json");
+        let (_, recovered, _) = clear_session_thread(cfg, "conv-broken", 500).unwrap();
+        assert!(recovered);
+        assert!(!broken.exists());
     }
 
     #[test]
@@ -5413,5 +5466,56 @@ mod tests {
             PLUGIN_OP_LOCK_TIMEOUT > worst_case,
             "PLUGIN_OP_LOCK_TIMEOUT ({PLUGIN_OP_LOCK_TIMEOUT:?}) must exceed worst-case 5-step agy run ({worst_case:?})"
         );
+    }
+
+    #[test]
+    fn corrupted_session_file_error_guides_recovery_and_relay_new_recovers_regular_file_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path();
+        let state_dir = relay_state_dir(cfg);
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let broken = session_state_path(&state_dir, "conv-broken");
+        std::fs::write(&broken, "{not json").unwrap();
+
+        // 1. Read error names the relative path (never absolute dir) and recovery steps.
+        let err = read_session_state(&state_dir, "conv-broken")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("teamproxy/gemini-relay/conv-broken.json"),
+            "missing relative path in error: {err}"
+        );
+        assert!(
+            err.contains("relay new") && err.contains("삭제"),
+            "missing recovery instructions in error: {err}"
+        );
+        assert!(
+            !err.contains(&cfg.display().to_string()),
+            "must not leak absolute config path: {err}"
+        );
+
+        // 2. `clear_session_thread` (`relay new`) safely removes the corrupted regular file and
+        //    unblocks the conversation.
+        let (safe_key, cleared, state) = clear_session_thread(cfg, "conv-broken", 500)
+            .expect("relay new must recover corrupted regular session file");
+        assert_eq!(safe_key, "conv-broken");
+        assert!(cleared);
+        assert_eq!(state.thread, None);
+        assert!(!broken.exists(), "corrupted regular session file must be removed");
+        assert_eq!(read_session_state(&state_dir, "conv-broken").unwrap(), None);
+
+        // 3. A symlinked session file is STILL strictly refused and untouched by `relay new`.
+        let target = dir.path().join("outside-target.json");
+        std::fs::write(&target, "{not json").unwrap();
+        let link = teamproxy_platform::create_multicall_link(&target, &state_dir, "conv-sym.json")
+            .unwrap();
+        if link.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
+            let sym_err = clear_session_thread(cfg, "conv-sym", 600)
+                .unwrap_err()
+                .to_string();
+            assert!(sym_err.contains("심볼릭 링크"), "{sym_err}");
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "{not json");
+        }
     }
 }
