@@ -2316,7 +2316,7 @@ pub(crate) fn classify_self_update_target(exe: &Path, arch: &str, facts: &Instal
         InstallOs::Macos => {
             if normal_components(exe).any(|c| c == "AppTranslocation") {
                 SelfUpdateTarget::Unsupported(R::MacAppTranslocation)
-            } else if exe.starts_with("/Volumes") || facts.read_only_volume {
+            } else if exe.starts_with("/Volumes") || facts.read_only_volume || is_package_manager_path(exe) {
                 SelfUpdateTarget::Unsupported(R::ReadOnlyVolume)
             } else if in_temp || is_macos_var_folders_temp(exe) {
                 SelfUpdateTarget::Unsupported(R::TempFolder)
@@ -2327,7 +2327,9 @@ pub(crate) fn classify_self_update_target(exe: &Path, arch: &str, facts: &Instal
             }
         }
         InstallOs::Linux => {
-            if in_temp {
+            if is_package_manager_path(exe) {
+                SelfUpdateTarget::Unsupported(R::ReadOnlyVolume)
+            } else if in_temp {
                 SelfUpdateTarget::Unsupported(R::TempFolder)
             } else if has_sibling(UNIX_GUI_NAME) {
                 SelfUpdateTarget::LinuxDesktop { install_dir: parent_dir(exe), arch }
@@ -2364,6 +2366,18 @@ fn is_dev_build_path(exe: &Path, ignore_case: bool) -> bool {
     let dirs: Vec<_> = normal_components(exe.parent().unwrap_or(Path::new(""))).collect();
     let is_profile = |i: usize| dirs.get(i).is_some_and(|c| eq(c, "debug") || eq(c, "release"));
     (0..dirs.len()).any(|i| eq(&dirs[i], "target") && (is_profile(i + 1) || is_profile(i + 2)))
+}
+
+/// Package-manager managed install prefixes (Homebrew Cellar, Nix store) whose binaries must not
+/// be overwritten in-place by self-update.
+fn is_package_manager_path(exe: &Path) -> bool {
+    const ROOTS: &[&str] = &[
+        "/opt/homebrew/Cellar",
+        "/usr/local/Cellar",
+        "/home/linuxbrew/.linuxbrew/Cellar",
+        "/nix/store",
+    ];
+    ROOTS.iter().any(|root| path_is_under(exe, Path::new(root), false))
 }
 
 /// `path` lies inside `dir` (component-wise; case-insensitive on Windows). A `dir` without any
@@ -4481,6 +4495,42 @@ mod self_update_tests {
         let bad = facts(InstallOs::Linux, &["/", ""], false, &[UNIX_CLI_NAME]);
         assert!(matches!(classify("/usr/bin/teamproxy", &bad), SelfUpdateTarget::LinuxStaticCli { .. }));
         assert_eq!(classify("", &cli), SelfUpdateTarget::Unsupported(R::Unknown));
+    }
+
+    #[test]
+    fn classifier_blocks_homebrew_cellar_and_nix_store_paths() {
+        let mac = facts(InstallOs::Macos, &["/tmp"], false, &[]);
+        let linux = facts(InstallOs::Linux, &["/tmp"], false, &[UNIX_CLI_NAME]);
+        for path in [
+            "/opt/homebrew/Cellar/teamproxy/2.0.40/bin/teamproxy",
+            "/usr/local/Cellar/teamproxy/2.0.40/bin/teamproxy",
+            "/nix/store/0123456789-teamproxy-2.0.40/bin/teamproxy",
+        ] {
+            assert_eq!(
+                classify(path, &mac),
+                SelfUpdateTarget::Unsupported(R::ReadOnlyVolume),
+                "macOS package manager path must be blocked: {path}"
+            );
+        }
+        for path in [
+            "/home/linuxbrew/.linuxbrew/Cellar/teamproxy/2.0.40/bin/teamproxy",
+            "/nix/store/0123456789-teamproxy-2.0.40/bin/teamproxy",
+        ] {
+            assert_eq!(
+                classify(path, &linux),
+                SelfUpdateTarget::Unsupported(R::ReadOnlyVolume),
+                "Linux package manager path must be blocked: {path}"
+            );
+        }
+        // Sibling prefixes with extra characters are not matched.
+        assert!(matches!(
+            classify("/opt/homebrew/Cellar2/teamproxy", &mac),
+            SelfUpdateTarget::UnixCliBinary { .. }
+        ));
+        assert!(matches!(
+            classify("/nix/store2/teamproxy", &linux),
+            SelfUpdateTarget::LinuxStaticCli { .. }
+        ));
     }
 
     #[test]
