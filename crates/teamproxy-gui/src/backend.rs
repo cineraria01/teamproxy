@@ -23,9 +23,9 @@ use teamproxy_core::byok::{
 };
 use teamproxy_core::config::{
     atomic_config_update, get_config_path, get_quota_cache_path, get_server_state_path,
-    load_config, load_or_create_config, now_ms, plan_oauth_import, pool_config_path,
-    read_server_state, redact_log_line, AccountConfig, OAuthImportInput, PoolKind,
-    RemoteClientConfig, RemoteConfig, TeamProxyConfig,
+    load_config, load_or_create_config, now_ms, parse_json_text, plan_oauth_import,
+    pool_config_path, read_server_state, redact_log_line, AccountConfig, OAuthImportInput,
+    PoolKind, RemoteClientConfig, RemoteConfig, ServerStateFile, TeamProxyConfig,
 };
 use teamproxy_core::gemini_mcp::accounts::{
     self as gemini_accounts, AccountPublicView, AccountsRegistry,
@@ -1118,6 +1118,129 @@ struct PoolControlEndpoint {
     is_remote: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VerifiedServerCacheKey {
+    raw: String,
+    modified: Option<std::time::SystemTime>,
+    pid: u32,
+    port: u16,
+    start_token: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct VerifiedServerCacheEntry {
+    key: VerifiedServerCacheKey,
+    state: ServerStateFile,
+}
+
+type VerifiedServerCache = Mutex<HashMap<PathBuf, VerifiedServerCacheEntry>>;
+
+static VERIFIED_SERVER_CACHE: OnceLock<VerifiedServerCache> = OnceLock::new();
+
+fn shared_verified_server_cache() -> &'static VerifiedServerCache {
+    VERIFIED_SERVER_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn read_verified_server_cache_key(state_path: &Path) -> Option<VerifiedServerCacheKey> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(state_path).ok()?;
+    let modified = file.metadata().ok().and_then(|m| m.modified().ok());
+    let mut raw = String::new();
+    file.read_to_string(&mut raw).ok()?;
+    let parsed: ServerStateFile = parse_json_text(&raw).ok()?;
+    Some(VerifiedServerCacheKey {
+        raw,
+        modified,
+        pid: parsed.pid,
+        port: parsed.port,
+        start_token: parsed.start_token,
+    })
+}
+
+async fn verified_local_server_cached_with<FVerify, FutVerify, FAlive, FutAlive>(
+    cache: &VerifiedServerCache,
+    config_path: &Path,
+    verify: FVerify,
+    alive: FAlive,
+) -> Option<ServerStateFile>
+where
+    FVerify: FnOnce(&Path) -> FutVerify,
+    FutVerify: std::future::Future<Output = Option<ServerStateFile>>,
+    FAlive: FnOnce(u32) -> FutAlive,
+    FutAlive: std::future::Future<Output = bool>,
+{
+    let state_path = get_server_state_path(config_path);
+    let Some(key) = read_verified_server_cache_key(&state_path) else {
+        if let Ok(mut guard) = cache.lock() {
+            guard.remove(&state_path);
+        }
+        return None;
+    };
+
+    let cached_state = cache.lock().ok().and_then(|guard| {
+        guard
+            .get(&state_path)
+            .filter(|e| e.key == key)
+            .map(|e| e.state.clone())
+    });
+
+    if let Some(state) = cached_state {
+        if alive(state.pid).await {
+            return Some(state);
+        }
+        if let Ok(mut guard) = cache.lock() {
+            if guard.get(&state_path).is_some_and(|e| e.key == key) {
+                guard.remove(&state_path);
+            }
+        }
+        return None;
+    }
+
+    let verified = verify(config_path).await;
+    match verified {
+        Some(state) => {
+            if state.pid == key.pid
+                && state.port == key.port
+                && state.start_token == key.start_token
+            {
+                if let Ok(mut guard) = cache.lock() {
+                    guard.insert(
+                        state_path,
+                        VerifiedServerCacheEntry {
+                            key,
+                            state: state.clone(),
+                        },
+                    );
+                }
+            }
+            Some(state)
+        }
+        None => {
+            if let Ok(mut guard) = cache.lock() {
+                guard.remove(&state_path);
+            }
+            None
+        }
+    }
+}
+
+async fn verified_local_server_cached(config_path: &Path) -> Option<ServerStateFile> {
+    verified_local_server_cached_with(
+        shared_verified_server_cache(),
+        config_path,
+        |path| {
+            let p = path.to_path_buf();
+            async move { verified_local_server(&p).await }
+        },
+        |pid| async move {
+            tokio::task::spawn_blocking(move || is_process_alive(pid))
+                .await
+                .unwrap_or(false)
+        },
+    )
+    .await
+}
+
 /// Resolve both the local server port (using `.server.json` identity verification via
 /// `teamproxy_server::lifecycle`) and the control endpoint.
 ///
@@ -1128,11 +1251,14 @@ async fn resolve_port_and_endpoint(
     config_path: &Path,
     cfg: &TeamProxyConfig,
 ) -> (u16, PoolControlEndpoint) {
+    let verified = verified_local_server_cached(config_path).await;
     if is_remote_client_cfg(cfg) {
-        let port = local_server_port(config_path, cfg).await;
+        let port = match verified {
+            Some(st) if st.port > 0 => st.port,
+            _ => cfg.effective_port(),
+        };
         return (port, pool_endpoint_for_port(cfg, port, false));
     }
-    let verified = verified_local_server(config_path).await;
     let (port, verified_local) = match verified {
         Some(st) if st.port > 0 => (st.port, true),
         _ => (cfg.effective_port(), false),
@@ -10118,5 +10244,96 @@ mod tests {
             remote_ov.pending_upgrade, None,
             "remote client pool must not surface remote server pendingUpgrade as local restart notice"
         );
+    }
+
+    #[tokio::test]
+    async fn verified_local_server_cache_reuses_verified_state_and_invalidates_on_change_or_exit() {
+        let dir = TempDirGuard(
+            create_unique_private_dir(&private_temp_root(), "tp-gui-verified-cache").unwrap(),
+        );
+        let cfg_path = dir.0.join("teamclaude.json");
+        let cache: VerifiedServerCache = Mutex::new(HashMap::new());
+
+        let state_v1 = ServerStateFile {
+            pid: 4242,
+            port: 3456,
+            provider: "claude".to_string(),
+            started_at: "2026-01-01T00:00:00Z".to_string(),
+            start_token: Some("tok-v1".to_string()),
+            lifecycle_id: None,
+            config_path: Some(cfg_path.to_string_lossy().to_string()),
+            supervision: None,
+        };
+        teamproxy_core::config::write_server_state(&cfg_path, &state_v1).unwrap();
+
+        let verify_calls = Arc::new(AtomicU64::new(0));
+        let alive_calls = Arc::new(AtomicU64::new(0));
+        let alive_flag = Arc::new(AtomicBool::new(true));
+
+        let run_tick = || {
+            let verify_calls = Arc::clone(&verify_calls);
+            let alive_calls = Arc::clone(&alive_calls);
+            let alive_flag = Arc::clone(&alive_flag);
+            verified_local_server_cached_with(
+                &cache,
+                &cfg_path,
+                move |p| {
+                    let verify_calls = Arc::clone(&verify_calls);
+                    let path = p.to_path_buf();
+                    async move {
+                        verify_calls.fetch_add(1, AtomicOrdering::SeqCst);
+                        read_server_state(&path)
+                    }
+                },
+                move |_pid| {
+                    let alive_calls = Arc::clone(&alive_calls);
+                    let alive_flag = Arc::clone(&alive_flag);
+                    async move {
+                        alive_calls.fetch_add(1, AtomicOrdering::SeqCst);
+                        alive_flag.load(AtomicOrdering::SeqCst)
+                    }
+                },
+            )
+        };
+
+        // 3 consecutive ticks with unchanged `.server.json`: verify runs exactly once.
+        for _ in 0..3 {
+            let st = run_tick().await.expect("verified state expected");
+            assert_eq!(st.pid, 4242);
+            assert_eq!(st.port, 3456);
+        }
+        assert_eq!(verify_calls.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(alive_calls.load(AtomicOrdering::SeqCst), 2);
+
+        // Changing `.server.json` invalidates the cache and triggers re-verification once.
+        let state_v2 = ServerStateFile {
+            pid: 5353,
+            port: 3499,
+            start_token: Some("tok-v2".to_string()),
+            ..state_v1.clone()
+        };
+        teamproxy_core::config::write_server_state(&cfg_path, &state_v2).unwrap();
+
+        let st2 = run_tick().await.expect("updated verified state expected");
+        assert_eq!(st2.pid, 5353);
+        assert_eq!(st2.port, 3499);
+        assert_eq!(verify_calls.load(AtomicOrdering::SeqCst), 2);
+
+        // Process death (`is_process_alive == false`) returns None and invalidates the cache.
+        alive_flag.store(false, AtomicOrdering::SeqCst);
+        assert!(run_tick().await.is_none());
+        assert_eq!(verify_calls.load(AtomicOrdering::SeqCst), 2);
+
+        // Next tick after invalidation must re-verify instead of serving a stale cache entry.
+        alive_flag.store(true, AtomicOrdering::SeqCst);
+        let st3 = run_tick().await.expect("re-verified state expected after invalidation");
+        assert_eq!(st3.pid, 5353);
+        assert_eq!(verify_calls.load(AtomicOrdering::SeqCst), 3);
+
+        // Removing `.server.json` clears the cache and skips verification.
+        teamproxy_core::config::clear_server_state(&cfg_path);
+        assert!(run_tick().await.is_none());
+        assert_eq!(verify_calls.load(AtomicOrdering::SeqCst), 3);
+        assert!(cache.lock().unwrap().is_empty());
     }
 }
