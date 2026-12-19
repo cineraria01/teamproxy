@@ -1022,15 +1022,11 @@ impl AccountUsage {
             self.quota_limited_scope = prev.quota_limited_scope;
             self.quota_recorded_at_ms = prev.quota_recorded_at_ms;
         }
-    }
-
-    /// Keep `stored`'s unresolved-limit mark unless this update sets its own (newer) one. The
-    /// mark is not a measurement, so only the registry copy on disk (never a turn-start
-    /// snapshot, which may predate a user toggle) is carried over.
-    pub fn carry_unresolved_limit_from(&mut self, stored: &AccountUsage) {
+        // The unresolved-limit mark is not a measurement: a fresh reading never carries one, so
+        // keep the previous mark unless this snapshot sets its own (newer) one.
         if self.unresolved_limit_at_ms.is_none() {
-            self.unresolved_limit_at_ms = stored.unresolved_limit_at_ms;
-            self.unresolved_limit_signal = stored.unresolved_limit_signal.clone();
+            self.unresolved_limit_at_ms = prev.unresolved_limit_at_ms;
+            self.unresolved_limit_signal = prev.unresolved_limit_signal.clone();
         }
     }
 
@@ -1181,36 +1177,6 @@ pub fn format_budget_exhausted_ko(usage: &AccountUsage, now_ms: i64) -> Option<S
     Some(format!("전체 한도 도달 · {}", format_reset_time_ko(ts, now_ms)))
 }
 
-/// Korean notice for an account that auto-selection currently tries after the healthy ones
-/// (unresolved post-send limit, see [`AccountUsage::has_unresolved_limit`]): when it was seen,
-/// its cause, and how the user brings it back. `None` once resolved.
-pub fn format_unresolved_limit_ko(usage: &AccountUsage, now_ms: i64) -> Option<String> {
-    if !usage.has_unresolved_limit(now_ms) {
-        return None;
-    }
-    let at = usage.unresolved_limit_at_ms?;
-    let when = DateTime::from_timestamp_millis(at)
-        .map(|dt| dt.with_timezone(&Local).format("%m-%d %H:%M").to_string())
-        .unwrap_or_else(|| "시각 미상".to_string());
-    let cause = match usage
-        .unresolved_limit_signal
-        .as_ref()
-        .unwrap_or(&UnresolvedLimitSignal::Unknown)
-    {
-        UnresolvedLimitSignal::DailyZero => "일일 남음 0회".to_string(),
-        UnresolvedLimitSignal::FiveHour => "5시간 한도 소진".to_string(),
-        UnresolvedLimitSignal::Weekly => "주간 한도 소진".to_string(),
-        UnresolvedLimitSignal::Mode(cat) => format!(
-            "{} 모드 잠김",
-            mode_category_label(cat).unwrap_or_else(|| cat.clone())
-        ),
-        UnresolvedLimitSignal::Unknown => "원인 미확인(시각 없는 한도·429)".to_string(),
-    };
-    Some(format!(
-        "자동 선택에서 뒤로 밀림 · {when} · {cause} · 끄고 켜면 풀림"
-    ))
-}
-
 /// Concise one-line Korean usage summary for CLI `accounts list` / `accounts usage`.
 pub fn format_usage_summary_ko(usage: &AccountUsage, now_ms: i64) -> String {
     let mut parts: Vec<String> = Vec::new();
@@ -1240,9 +1206,6 @@ pub fn format_usage_summary_ko(usage: &AccountUsage, now_ms: i64) -> String {
     if let Some(until) = usage.quota_limited_until_ms.filter(|&t| t > now_ms) {
         let scope = usage.quota_limited_scope.unwrap_or(QuotaScope::Query);
         parts.push(format_quota_reached_ko(scope, Some(until), now_ms));
-    }
-    if let Some(mark) = format_unresolved_limit_ko(usage, now_ms) {
-        parts.push(mark);
     }
     if let Some(dt) = (usage.fetched_at_ms > 0)
         .then(|| DateTime::from_timestamp_millis(usage.fetched_at_ms))

@@ -6799,7 +6799,6 @@ mod tests {
             models: Vec::new(),
             last_checked_ms: 1_700_000_000_000,
             usage: None,
-            auto_select_note: None,
         }
     }
 
