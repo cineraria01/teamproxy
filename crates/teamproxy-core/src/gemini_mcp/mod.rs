@@ -47,9 +47,10 @@ pub use relay::{
 pub use stream::{classify_error_codes, StreamErrorClass};
 pub use usage::{
     format_budget_exhausted_ko, format_disabled_modes_ko, format_quota_reached_ko,
-    format_reset_remaining_ko, format_reset_time_ko, format_usage_summary_ko, AccountUsage,
-    BudgetWarningLevel, DisabledModeInfo, ParsedModeQuota, ParsedUsagePage, QuotaScope, UsagePct,
-    UsageWindow, GEMINI_USAGE_STALE_MS,
+    format_reset_remaining_ko, format_reset_time_ko, format_unresolved_limit_ko,
+    format_usage_summary_ko, AccountUsage, BudgetWarningLevel, DisabledModeInfo, ParsedModeQuota,
+    ParsedUsagePage, QuotaScope, UnresolvedLimitSignal, UsagePct, UsageWindow,
+    GEMINI_USAGE_STALE_MS,
 };
 pub use web::{
     connect_check, refresh_ego_usage, scan_ego_accounts, AccountUsageOutcome, GeminiWeb,

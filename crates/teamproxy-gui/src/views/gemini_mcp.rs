@@ -23,7 +23,8 @@ use iced::{Alignment, Color, Element, Length};
 use teamproxy_core::gemini_mcp::registration::Registration;
 use teamproxy_core::gemini_mcp::{
     format_budget_exhausted_ko, format_disabled_modes_ko, format_quota_reached_ko,
-    format_reset_remaining_ko, AccountHealth, AccountPublicView, QuotaScope, UsageWindow,
+    format_reset_remaining_ko, format_unresolved_limit_ko, AccountHealth, AccountPublicView,
+    QuotaScope, UsageWindow,
 };
 
 const INTRO: &str = "Antigravity가 Gemini 웹 에이전트에 일을 맡길 수 있게 MCP로 연결합니다. 로그인은 EGO 브라우저에서 직접 합니다(TeamProxy는 로그인 정보를 보지 않습니다).";
@@ -359,6 +360,9 @@ fn account_row_model(
         if let Some(until) = u.quota_limited_until_ms.filter(|&t| t > now_ms) {
             let scope = u.quota_limited_scope.unwrap_or(QuotaScope::Query);
             parts.push(format_quota_reached_ko(scope, Some(until), now_ms));
+        }
+        if let Some(mark) = format_unresolved_limit_ko(u, now_ms) {
+            parts.push(mark);
         }
         (!parts.is_empty()).then(|| parts.join(" · "))
     });
@@ -901,7 +905,37 @@ mod tests {
             models: Vec::new(),
             last_checked_ms: 1_700_000_000_000,
             usage: None,
+            auto_select_note: None,
         }
+    }
+
+    /// #98 audit atq9pwf 중간 2: a `Ready` account moved behind the healthy ones says so on its
+    /// row; once the mark is gone the row is unchanged.
+    #[test]
+    fn account_row_shows_auto_select_mark_even_when_ready() {
+        use teamproxy_core::gemini_mcp::usage::UnresolvedLimitSignal;
+        use teamproxy_core::gemini_mcp::AccountUsage;
+        let now_ms = teamproxy_core::config::now_ms();
+        let mut acc = sample_account("Profile A", "알파", "al…@example.com", AccountMode::Agent, 1);
+        acc.usage = Some(AccountUsage {
+            daily_remaining: Some(9),
+            fetched_at_ms: now_ms - 1_000,
+            unresolved_limit_at_ms: Some(now_ms - 60_000),
+            unresolved_limit_signal: Some(UnresolvedLimitSignal::Unknown),
+            ..Default::default()
+        });
+        let row = account_row_model(&acc, 2, true, now_ms);
+        assert_eq!(row.status_label, "정상");
+        let label = row.locked_modes_label.as_deref().unwrap_or("");
+        assert!(
+            label.contains("자동 선택에서 뒤로 밀림") && label.contains("끄고 켜면 풀림"),
+            "{label}"
+        );
+        if let Some(u) = acc.usage.as_mut() {
+            u.unresolved_limit_at_ms = None;
+            u.unresolved_limit_signal = None;
+        }
+        assert_eq!(account_row_model(&acc, 2, true, now_ms).locked_modes_label, None);
     }
 
     fn sample_three_accounts() -> Vec<AccountPublicView> {
