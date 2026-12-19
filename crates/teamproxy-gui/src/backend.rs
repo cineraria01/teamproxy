@@ -24,7 +24,8 @@ use teamproxy_core::byok::{
 use teamproxy_core::config::{
     atomic_config_update, get_config_path, get_quota_cache_path, get_server_state_path,
     load_config, load_or_create_config, now_ms, plan_oauth_import, pool_config_path,
-    read_server_state, redact_log_line, shared_byok_location_for_configs, AccountConfig,
+    read_server_state, redact_log_line, relative_shared_byok_config,
+    shared_byok_location_for_configs, load_config_readonly, AccountConfig,
     OAuthImportInput, PoolKind, RemoteClientConfig, RemoteConfig, ServerStateFile,
     SharedByokLocation, TeamProxyConfig,
 };
@@ -380,30 +381,60 @@ fn shared_byok_card_path(location: &SharedByokLocation) -> Result<PathBuf, Strin
     }
 }
 
-fn load_shared_byok_raw_in(location: &SharedByokLocation) -> Result<SharedByokConfig, String> {
+/// The notice while a pool config names a relative `sharedByokConfig`: the server resolves it
+/// against its own working dir and this app against its current dir, so the app never creates
+/// or writes that file.
+fn relative_shared_byok_notice(configs: &[(PoolKind, PathBuf)]) -> Option<String> {
+    let relative: Vec<String> = configs
+        .iter()
+        .filter_map(|(pool, path)| {
+            let cfg = load_config_readonly(path).ok().flatten()?;
+            relative_shared_byok_config(&cfg).map(|raw| format!("{} → \"{raw}\"", pool.cli_name()))
+        })
+        .collect();
+    (!relative.is_empty()).then(|| {
+        format!(
+            "풀 설정의 sharedByokConfig가 상대 경로입니다 ({}). 서버(작업 폴더 기준)와 이 앱(현재 폴더 기준)이 서로 다른 파일을 열어, 이 카드는 공용 BYOK 파일을 만들거나 바꾸지 않습니다 — 절대 경로(또는 ~/…)로 고치세요.",
+            relative.join(", ")
+        )
+    })
+}
+
+/// The card's shared BYOK config, created when missing like the server does — refused (with the
+/// notice) while the pools disagree or a pool names a relative `sharedByokConfig`.
+fn load_shared_byok_raw_in(
+    configs: &[(PoolKind, PathBuf)],
+    location: &SharedByokLocation,
+) -> Result<SharedByokConfig, String> {
+    if let Some(notice) = relative_shared_byok_notice(configs) {
+        return Err(notice);
+    }
     load_shared_byok_raw_at(&shared_byok_card_path(location)?)
 }
 
 fn load_shared_byok_raw() -> Result<SharedByokConfig, String> {
-    load_shared_byok_raw_in(&shared_byok_location_for_configs(&gui_pool_configs()))
+    let configs = gui_pool_configs();
+    load_shared_byok_raw_in(&configs, &shared_byok_location_for_configs(&configs))
 }
 
 /// The shared BYOK config `pool`'s server checks, for that pool's own BYOK view: the card's
-/// file, or — while the pools disagree — that pool's own file, read without creating it.
+/// file, or — while the card refuses (pools disagree, a relative `sharedByokConfig`) — that
+/// pool's own file, read without creating it.
 fn pool_shared_byok(
     location: &SharedByokLocation,
     card: &Result<SharedByokConfig, String>,
     pool: PoolKind,
 ) -> Option<SharedByokConfig> {
-    match location {
-        SharedByokLocation::One(_) => card.as_ref().ok().cloned(),
-        SharedByokLocation::Split(_) => load_shared_byok_config(&location.path_for(pool)).ok().flatten(),
+    match (location, card) {
+        (SharedByokLocation::One(_), Ok(cfg)) => Some(cfg.clone()),
+        _ => load_shared_byok_config(&location.path_for(pool)).ok().flatten(),
     }
 }
 
 fn shared_byok_for_pool(pool: PoolKind) -> Option<SharedByokConfig> {
-    let location = shared_byok_location_for_configs(&gui_pool_configs());
-    pool_shared_byok(&location, &load_shared_byok_raw_in(&location), pool)
+    let configs = gui_pool_configs();
+    let location = shared_byok_location_for_configs(&configs);
+    pool_shared_byok(&location, &load_shared_byok_raw_in(&configs, &location), pool)
 }
 
 /// Apply `write` to the card's file, refused while the pool configs disagree.
@@ -415,6 +446,9 @@ fn write_shared_byok_in<F>(
 where
     F: FnOnce(&Path) -> anyhow::Result<SharedByokConfig>,
 {
+    if let Some(notice) = relative_shared_byok_notice(configs) {
+        return Err(notice);
+    }
     let path = shared_byok_card_path(&shared_byok_location_for_configs(configs))?;
     write(&path).map_err(|e| format!("{failed}: {e}"))
 }
@@ -3044,8 +3078,9 @@ pub async fn fetch_selected_pool_snapshot(pool: PoolKind) -> (PoolOverview, Pool
 /// subprocesses (`install` status is fetched separately on boot and on the Install tab).
 pub async fn fetch_dashboard_snapshot(selected_pool: PoolKind) -> DashboardSnapshot {
     let now = now_ms();
-    let location = shared_byok_location_for_configs(&gui_pool_configs());
-    let shared_res = load_shared_byok_raw_in(&location);
+    let configs = gui_pool_configs();
+    let location = shared_byok_location_for_configs(&configs);
+    let shared_res = load_shared_byok_raw_in(&configs, &location);
     let shared_byok = shared_byok_view_from_result(&shared_res);
     let per_pool_shared: Vec<Option<SharedByokConfig>> = PoolKind::ALL
         .iter()
@@ -7908,6 +7943,56 @@ mod tests {
         assert_eq!(cfg.byok.as_ref().unwrap().enabled, None);
     }
 
+    /// audit atq9pwf 낮음 9 (GUI): a relative `sharedByokConfig` names the server's working dir
+    /// to the server but this app's current dir to the app, so the app never creates or writes it.
+    #[test]
+    fn relative_shared_byok_config_is_never_created_or_written_by_the_app() {
+        let dir = TempDirGuard(create_unique_private_dir(&private_temp_root(), "tp-gui-byok-rel").unwrap());
+        let rel_dir = format!("tp-gui-rel-byok-{}", std::process::id());
+        let rel = format!("{rel_dir}/teamproxy-byok.json");
+        // Where a relative path lands for this process; removed even if an assertion fails.
+        let stray_dir = TempDirGuard(std::env::current_dir().unwrap().join(&rel_dir));
+        let stray = stray_dir.0.join("teamproxy-byok.json");
+        let cfg_dir = dir.0.join("cfg");
+        let configs: Vec<(PoolKind, PathBuf)> =
+            PoolKind::ALL.iter().map(|&p| (p, pool_config_path(&cfg_dir, p))).collect();
+        let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+        cfg.shared_byok_config = Some(rel.clone());
+        teamproxy_core::config::save_config_atomic(&pool_config_path(&cfg_dir, PoolKind::Anthropic), &cfg).unwrap();
+
+        let writes: [&dyn Fn() -> Result<SharedByokConfig, String>; 4] = [
+            &|| write_shared_byok_in(&configs, "실패", rotate_shared_byok_key),
+            &|| write_shared_byok_in(&configs, "실패", |p| set_shared_byok_enabled(p, false)),
+            &|| write_shared_byok_in(&configs, "실패", |p| set_shared_byok_basic_auth(p, "alice", "pw")),
+            &|| write_shared_byok_in(&configs, "실패", clear_shared_byok_basic_auth),
+        ];
+        for write in &writes {
+            let err = write().expect_err("a relative sharedByokConfig must be refused");
+            assert!(err.contains("상대 경로") && err.contains(&rel), "{err}");
+            assert!(!stray.exists(), "the app created {}", stray.display());
+        }
+
+        // The card shows the notice in its `load_error` banner and creates nothing; the pool's own
+        // view finds no file and creates none.
+        let location = shared_byok_location_for_configs(&configs);
+        let card = load_shared_byok_raw_in(&configs, &location);
+        let view = shared_byok_view_from_result(&card);
+        assert!(view.load_error.as_deref().is_some_and(|e| e.contains("상대 경로")), "{view:?}");
+        assert!(pool_shared_byok(&location, &card, PoolKind::Anthropic).is_none());
+        assert!(!stray.exists());
+
+        // An existing file there is read for the pool's view, but still never written.
+        let existing = ensure_shared_byok_config(&stray).unwrap();
+        let before = std::fs::read(&stray).unwrap();
+        let card = load_shared_byok_raw_in(&configs, &location);
+        assert!(card.is_err());
+        assert_eq!(pool_shared_byok(&location, &card, PoolKind::Anthropic).unwrap().api_key, existing.api_key);
+        for write in &writes {
+            assert!(write().is_err());
+        }
+        assert_eq!(std::fs::read(&stray).unwrap(), before);
+    }
+
     #[test]
     fn shared_byok_card_path_follows_pool_configs_and_refuses_writes_on_disagreement() {
         let dir = TempDirGuard(create_unique_private_dir(&private_temp_root(), "tp-gui-byok-path").unwrap());
@@ -7930,7 +8015,7 @@ mod tests {
         name_shared(PoolKind::Codex, &p_file);
         let location = shared_byok_location_for_configs(&configs);
         assert_eq!(shared_byok_card_path(&location), Ok(p_file.clone()));
-        let card = load_shared_byok_raw_in(&location);
+        let card = load_shared_byok_raw_in(&configs, &location);
         assert_eq!(shared_byok_view_from_result(&card).api_key, p_key);
         assert_eq!(pool_shared_byok(&location, &card, PoolKind::Codex).unwrap().api_key, p_key);
         // A write lands in P only.
@@ -7949,7 +8034,7 @@ mod tests {
             assert!(notice.contains(needle), "{needle}: {notice}");
         }
         assert!(notice.contains(&p_file.display().to_string()) && notice.contains(&q_file.display().to_string()));
-        let card = load_shared_byok_raw_in(&location);
+        let card = load_shared_byok_raw_in(&configs, &location);
         let view = shared_byok_view_from_result(&card);
         assert_eq!(view.load_error.as_deref(), Some(notice.as_str()));
         assert!(!view.enabled && view.api_key.is_empty());
