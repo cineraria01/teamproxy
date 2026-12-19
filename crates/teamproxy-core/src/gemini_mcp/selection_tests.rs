@@ -17,8 +17,8 @@ use super::ego::fake::Fake;
 use super::protocol::Effort;
 use super::relay::{self, RelayThreadState};
 use super::usage::{
-    AccountUsage, BudgetWarningLevel, DisabledModeInfo, ParsedUsagePage, QuotaScope, UsagePct,
-    UsageWindow,
+    AccountUsage, BudgetWarningLevel, DisabledModeInfo, ParsedUsagePage, QuotaScope,
+    UnresolvedLimitSignal, UsagePct, UsageWindow,
 };
 use super::web::{GeminiWeb, ThreadKind, TurnRequest};
 
@@ -776,6 +776,145 @@ async fn compat_each_machine_keeps_its_own_accounts_file() {
     let now = crate::config::now_ms();
     assert_eq!(
         order(&path_there, now),
+        ids(&["Profile A", "Profile B", "Profile C"])
+    );
+}
+
+// ── audit atq9pwf 중간 3: signal choice and recovery boundaries (pure, time injected) ─────
+
+const AT: i64 = 1_800_000_000_000;
+
+fn locked_mode(cat: &str, host: &str) -> DisabledModeInfo {
+    DisabledModeInfo {
+        mode_category: cat.to_string(),
+        disabled_thinking_levels: Vec::new(),
+        hosts: vec![host.to_string()],
+        refill_at_ms: None,
+    }
+}
+
+/// A same-run reading: windows at the given use, `daily` left, the given locked modes.
+fn reading(five_bps: u32, weekly_bps: u32, daily: u64, modes: Vec<DisabledModeInfo>) -> AccountUsage {
+    AccountUsage {
+        five_hour: Some(window(five_bps, AT - HOUR_MS)),
+        weekly: Some(window(weekly_bps, AT - DAY_MS)),
+        daily_remaining: Some(daily),
+        disabled_modes: modes,
+        fetched_at_ms: AT,
+        ..AccountUsage::default()
+    }
+}
+
+#[test]
+fn same_run_signal_picks_window_mode_or_unknown_when_query_failed() {
+    use UnresolvedLimitSignal as S;
+    let pick = |u: &AccountUsage, q: bool, m: bool, mode: AccountMode| {
+        UnresolvedLimitSignal::from_same_run(u, q, m, mode)
+    };
+    let five = reading(10_000, 4_000, 0, Vec::new());
+    assert_eq!(pick(&five, true, true, AccountMode::Agent), S::FiveHour);
+    let weekly = reading(3_000, 10_000, 5, Vec::new());
+    assert_eq!(pick(&weekly, true, true, AccountMode::Chat), S::Weekly);
+    let mode = reading(3_000, 4_000, 5, vec![locked_mode("MODE_CATEGORY_PRO", "agent")]);
+    assert_eq!(
+        pick(&mode, true, true, AccountMode::Agent),
+        S::Mode("MODE_CATEGORY_PRO".into())
+    );
+    // A lock on the other host is not this account's cause.
+    assert_eq!(pick(&mode, true, true, AccountMode::Chat), S::Unknown);
+    // `VxUbXb` failed: its (older) locks are ignored.
+    assert_eq!(pick(&mode, true, false, AccountMode::Agent), S::Unknown);
+    // `UsagePageQuery` failed: the older windows and daily zero carried over are ignored.
+    assert_eq!(pick(&five, false, true, AccountMode::Agent), S::Unknown);
+    let daily_only = reading(3_000, 4_000, 0, Vec::new());
+    assert_eq!(pick(&daily_only, false, true, AccountMode::Agent), S::Unknown);
+    assert_eq!(pick(&daily_only, true, true, AccountMode::Agent), S::DailyZero);
+}
+
+#[test]
+fn each_signal_recovers_only_on_a_reading_strictly_after_the_mark_and_not_in_the_future() {
+    use UnresolvedLimitSignal as S;
+    let cat = "MODE_CATEGORY_PRO";
+    // (signal, a reading still showing that cause, a reading showing it recovered)
+    let cases = [
+        (
+            S::DailyZero,
+            reading(3_000, 4_000, 0, Vec::new()),
+            reading(3_000, 4_000, 4, Vec::new()),
+        ),
+        (
+            S::FiveHour,
+            reading(10_000, 4_000, 4, Vec::new()),
+            reading(2_000, 4_000, 4, Vec::new()),
+        ),
+        (
+            S::Weekly,
+            reading(3_000, 10_000, 4, Vec::new()),
+            reading(3_000, 5_000, 4, Vec::new()),
+        ),
+        (
+            S::Mode(cat.into()),
+            reading(3_000, 4_000, 4, vec![locked_mode(cat, "agent")]),
+            reading(3_000, 4_000, 4, vec![locked_mode("MODE_CATEGORY_FAST", "agent")]),
+        ),
+    ];
+    let now = AT + 10;
+    for (signal, stuck, recovered) in cases {
+        let marked = |base: &AccountUsage, fetched_at: i64| {
+            let mut u = base.clone();
+            u.fetched_at_ms = fetched_at;
+            u.mark_unresolved_limit(signal.clone(), AT);
+            u
+        };
+        // Same-run reading (== at), an older one (at-1) and a future one never recover it.
+        for fetched_at in [AT, AT - 1, now + 1] {
+            let u = marked(&recovered, fetched_at);
+            assert!(u.has_unresolved_limit(now), "{signal:?} fetched_at={fetched_at}");
+            let mut settled = u.clone();
+            settled.settle_unresolved_limit(now);
+            assert_eq!(settled.unresolved_limit_at_ms, Some(AT), "{signal:?} {fetched_at}");
+        }
+        // A later reading that still shows the cause keeps it.
+        assert!(marked(&stuck, AT + 1).has_unresolved_limit(now), "{signal:?} stuck");
+        // A later reading showing that same signal recovered returns it.
+        let mut back = marked(&recovered, AT + 1);
+        assert!(!back.has_unresolved_limit(now), "{signal:?} recovered");
+        back.settle_unresolved_limit(now);
+        assert_eq!(back.unresolved_limit_at_ms, None, "{signal:?}");
+        assert_eq!(back.unresolved_limit_signal, None, "{signal:?}");
+    }
+    // An unknown cause never recovers by measurement, however healthy the reading.
+    let mut healthy = reading(0, 0, 9, Vec::new());
+    healthy.fetched_at_ms = AT + 1;
+    healthy.mark_unresolved_limit(S::Unknown, AT);
+    assert!(healthy.has_unresolved_limit(now));
+}
+
+#[tokio::test]
+async fn post_send_429_with_same_run_daily_zero_records_daily_zero_and_ignores_older_readings() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = seed(dir.path());
+    assert_eq!(
+        auto_turn("multiPostSend429DailyZero", &path).await,
+        Err("rate_limited".into())
+    );
+    assert_eq!(
+        disk_usage(&path, "Profile A")["unresolvedLimitSignal"],
+        "daily_zero"
+    );
+    let at = mark_at(&path, "Profile A").expect("marked");
+    let far = at + 2 * DAY_MS;
+    // A reading taken before the mark (daily > 0) is no evidence of recovery.
+    measure(&path, "Profile A", page(6, window(500, far), window(1_000, far)), at - 1);
+    let now = after_mark(&path, "Profile A", 1);
+    assert_eq!(
+        order(&path, now),
+        ids(&["Profile B", "Profile C", "Profile A"])
+    );
+    // The same value read after the mark is.
+    measure(&path, "Profile A", page(6, window(500, far), window(1_000, far)), now);
+    assert_eq!(
+        order(&path, now),
         ids(&["Profile A", "Profile B", "Profile C"])
     );
 }
