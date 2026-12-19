@@ -2,14 +2,14 @@
 
 use crate::windows_render::{
     cmd_env_value, collect_task_tree_pids, encode_powershell_encoded_command, encode_utf16le_bom,
-    format_task_user_from_env, is_teamproxy_multicall_shim, parse_scheduled_service_membership,
-    parse_task_state, parse_whoami_sid, parse_win_process, parse_win_process_table,
-    render_detached_service_handover_ps, render_multicall_shim, render_server_cmd,
-    render_server_vbs, render_task_xml, resolve_handover_log_path, restart_windows_service_with,
-    scheduled_service_membership_query, stop_windows_service_with, task_state_query,
-    upgrade_server_cmd, win_process_query, win_process_table_query, win_start_token,
-    win_start_token_for, TaskState, WinProcessInfo, WindowsRestartRunner, WindowsStopRunner,
-    WINDOWS_POWERSHELL_REL_PATH,
+    format_task_user_from_env, has_active_staged_handover_in_dir, is_teamproxy_multicall_shim,
+    parse_scheduled_service_membership, parse_task_state, parse_whoami_sid, parse_win_process,
+    parse_win_process_table, render_detached_service_handover_ps, render_multicall_shim,
+    render_server_cmd, render_server_vbs, render_task_xml, resolve_handover_log_path,
+    restart_windows_service_with, scheduled_service_membership_query, stop_windows_service_with,
+    task_state_query, upgrade_server_cmd, win_process_query, win_process_table_query,
+    win_start_token, win_start_token_for, windows_service_status, TaskState, WinProcessInfo,
+    WindowsRestartRunner, WindowsStopRunner, WINDOWS_POWERSHELL_REL_PATH,
 };
 use crate::{ProcessIdentity, ServiceConfig, ServiceStatus};
 use anyhow::{anyhow, Context, Result};
@@ -209,16 +209,14 @@ fn query_task_state(label: &str) -> Result<TaskState> {
 
 pub fn service_status(label: &str) -> Result<ServiceStatus> {
     let state = query_task_state(label)?;
-    let installed = state != TaskState::Missing;
-    Ok(ServiceStatus {
-        label: label.to_string(),
-        installed,
-        enabled: installed && state != TaskState::Disabled,
-        running: state == TaskState::Running,
-        pid: None,
-        detail: installed.then(|| format!("scheduled task {state:?}")),
-        legacy: Vec::new(),
-    })
+    let dir = local_app_data().join("teamproxy");
+    let active_handover = has_active_staged_handover_in_dir(
+        &dir,
+        label,
+        std::time::SystemTime::now(),
+        SUPERVISOR_RESTART_INTERVAL,
+    );
+    Ok(windows_service_status(label, state, active_handover))
 }
 
 pub fn service_status_for_display(label: &str) -> Result<ServiceStatus> {

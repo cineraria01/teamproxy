@@ -740,6 +740,68 @@ pub(crate) fn is_staged_handover_file_name(file_name: &str, label: &str) -> bool
     !pid_part.is_empty() && pid_part.chars().all(|c| c.is_ascii_digit())
 }
 
+/// `true` when `dir` holds a fresh staged handover token for `label` (modified within `max_age` of
+/// `now`) so `service_status` continues reporting the scheduled service as running across the
+/// detached helper's `schtasks /End` → `.cmd` swap → `schtasks /Run` window.
+pub(crate) fn has_active_staged_handover_in_dir(
+    dir: &Path,
+    label: &str,
+    now: std::time::SystemTime,
+    max_age: std::time::Duration,
+) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !is_staged_handover_file_name(name_str, label) {
+            continue;
+        }
+        let Ok(modified) = entry.metadata().and_then(|m| m.modified()) else {
+            continue;
+        };
+        let fresh = match now.duration_since(modified) {
+            Ok(age) => age <= max_age,
+            Err(_) => true,
+        };
+        if fresh {
+            return true;
+        }
+    }
+    false
+}
+
+/// Build [`crate::ServiceStatus`] for Windows scheduled task `label`, keeping `running = true`
+/// while an active detached handover token is still transitioning an enabled task between `/End`
+/// and `/Run` so an explicit `stop` always invokes `service_stop` instead of returning `not_running`.
+pub(crate) fn windows_service_status(
+    label: &str,
+    state: TaskState,
+    active_handover: bool,
+) -> crate::ServiceStatus {
+    let installed = state != TaskState::Missing;
+    let enabled = installed && state != TaskState::Disabled;
+    let handover_running = enabled && state != TaskState::Running && active_handover;
+    let running = state == TaskState::Running || handover_running;
+    let detail = if handover_running {
+        Some(format!("scheduled task {state:?} (handover in progress)"))
+    } else {
+        installed.then(|| format!("scheduled task {state:?}"))
+    };
+    crate::ServiceStatus {
+        label: label.to_string(),
+        installed,
+        enabled,
+        running,
+        pid: None,
+        detail,
+        legacy: Vec::new(),
+    }
+}
+
 /// Remove every staged handover token for `label` under `dir` so an in-flight detached handover
 /// helper sees the cancellation and does not revive a stopped task.
 pub(crate) fn remove_staged_handover_files_in_dir(dir: &Path, label: &str) {
@@ -2175,5 +2237,70 @@ set \"LOG=C:\\Users\\u\\AppData\\Local\\teamproxy\\logs\\gateway.log\"\r\n\
             Some(legacy_cmd),
             "existing legacy .cmd must remain intact for the fallback start"
         );
+    }
+
+    #[test]
+    fn windows_service_status_reports_active_handover_as_running_until_cleared_or_stale() {
+        use std::time::{Duration, SystemTime};
+
+        let dir = std::env::temp_dir().join(format!(
+            "tp-active-handover-status-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ttl = Duration::from_secs(TASK_RESTART_INTERVAL_SECS);
+        let now = SystemTime::now();
+
+        assert!(
+            !has_active_staged_handover_in_dir(&dir, "teamgateway", now, ttl),
+            "empty dir has no active handover"
+        );
+
+        let token = dir.join(".teamgateway-server.cmd.next-4242");
+        std::fs::write(&token, b"@echo off\r\n").unwrap();
+        let mtime = std::fs::metadata(&token).unwrap().modified().unwrap();
+
+        assert!(
+            has_active_staged_handover_in_dir(&dir, "teamgateway", mtime + Duration::from_secs(5), ttl),
+            "fresh staged token must mark handover active"
+        );
+        assert!(
+            !has_active_staged_handover_in_dir(&dir, "teamclaude", mtime + Duration::from_secs(5), ttl),
+            "another pool's token must not mark teamgateway active"
+        );
+        assert!(
+            !has_active_staged_handover_in_dir(
+                &dir,
+                "teamgateway",
+                mtime + ttl + Duration::from_secs(1),
+                ttl
+            ),
+            "crashed/abandoned token older than TTL must not pin service running forever"
+        );
+
+        // During the detached helper's `/End` -> swap -> `/Run` window, Task Scheduler briefly
+        // reports `Ready` while the handover token is live: `service_status` must still report
+        // `running: true` so `teamproxy <pool> stop` calls `service_stop` instead of returning `not_running`.
+        let during_swap = windows_service_status("teamgateway", TaskState::Ready, true);
+        assert!(during_swap.installed && during_swap.enabled && during_swap.running);
+        assert_eq!(
+            during_swap.detail.as_deref(),
+            Some("scheduled task Ready (handover in progress)")
+        );
+
+        // Disabled or missing tasks never count as running even if a leftover token exists.
+        assert!(!windows_service_status("teamgateway", TaskState::Disabled, true).running);
+        assert!(!windows_service_status("teamgateway", TaskState::Missing, true).running);
+
+        // Once `stop_windows_service_with` clears the token, `service_status` immediately drops back to `!running`.
+        remove_staged_handover_files_in_dir(&dir, "teamgateway");
+        let active_after_stop =
+            has_active_staged_handover_in_dir(&dir, "teamgateway", SystemTime::now(), ttl);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!active_after_stop);
+        let after_stop = windows_service_status("teamgateway", TaskState::Ready, active_after_stop);
+        assert!(!after_stop.running);
+        assert_eq!(after_stop.detail.as_deref(), Some("scheduled task Ready"));
     }
 }
