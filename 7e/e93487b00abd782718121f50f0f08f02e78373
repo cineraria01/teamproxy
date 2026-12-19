@@ -1,0 +1,9 @@
+Lane: tp-windows-supervision-1219
+Coord: t1grk
+Worked-on: pro-m5max unknown/unknown
+Audit: 2 pass 높음 0 중간 0 낮음 2
+Merged-by: mini-m6-4
+Verified-on: mini-m6-3 (추측)
+Bounced: 0
+PR: #151
+Landed: 2026-12-19T00:21:53Z
