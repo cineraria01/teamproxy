@@ -3764,3 +3764,70 @@ fn install_reports_the_installed_pools_own_server_file() {
     assert!(default_file.exists());
     assert!(!p_file.exists(), "codex's file is not install's to create");
 }
+
+/// audit atq9pwf 낮음 9: a relative `sharedByokConfig` means the server's working dir (launchd
+/// `/`, systemd home) to the server but this shell's current dir to the CLI, so CLI `byok …` and
+/// install never create or write it there; they refuse with the reason, and doctor says so.
+#[test]
+fn relative_shared_byok_config_is_never_created_in_the_shell_dir() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let cwd = home.join("cwd");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let x = home.join("x");
+    let cfg_path = x.join("teamclaude.json");
+    let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+    cfg.proxy.port = closed_port();
+    cfg.shared_byok_config = Some("rel/teamproxy-byok.json".into());
+    save_config_atomic(&cfg_path, &cfg).unwrap();
+    let default_file = home.join(".config").join("teamproxy-byok.json");
+    let stray = cwd.join("rel").join("teamproxy-byok.json");
+
+    for args in [
+        &["claude", "byok", "status", "--json"][..],
+        &["claude", "byok", "shared", "status", "--json"][..],
+        &["claude", "byok", "rotate", "--shared", "--json"][..],
+        &["claude", "byok", "shared", "rotate", "--json"][..],
+        &["claude", "byok", "auth", "set", "--user", "alice", "--password", "pw-1234", "--json"][..],
+        &["claude", "byok", "auth", "clear", "--json"][..],
+    ] {
+        let out = run_isolated(byok_location_cmd(home, args).env("TEAMCLAUDE_CONFIG", &cfg_path).current_dir(&cwd));
+        assert!(!out.status.success(), "{args:?} must refuse");
+        let all = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(all.contains("상대 경로") && all.contains("rel/teamproxy-byok.json"), "{args:?}: {all}");
+        assert!(!stray.exists(), "{args:?} created {}", stray.display());
+        assert!(!default_file.exists(), "{args:?} must not fall back to another file");
+    }
+
+    let out = run_isolated(
+        byok_location_cmd(
+            home,
+            &[
+                "install",
+                "--no-clis",
+                "--pools",
+                "claude",
+                "--bin-dir",
+                home.join("bin").to_str().unwrap(),
+                "--config-dir",
+                x.to_str().unwrap(),
+                "--json",
+            ],
+        )
+        .current_dir(&cwd),
+    );
+    assert!(!out.status.success(), "install must refuse");
+    let j: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(j["error"], "shared_byok_failed", "{j}");
+    assert!(j["message"].as_str().unwrap_or_default().contains("상대 경로"), "{j}");
+    assert!(!stray.exists() && !default_file.exists());
+
+    let checks = doctor_byok_checks(home, &x, None);
+    assert!(
+        checks.iter().any(|c| c["level"] == "warn"
+            && ["teamclaude", "상대 경로", "rel/teamproxy-byok.json"]
+                .iter()
+                .all(|n| c["message"].as_str().unwrap().contains(n))),
+        "{checks:?}"
+    );
+}
