@@ -1212,9 +1212,16 @@ async fn prove_server_identity(
         Ok(resp) if resp.status().is_success() => resp.json::<Value>().await.ok(),
         _ => None,
     };
+    // A teamproxy answer: a non-empty lifecycle id and a 32-byte hex proof. Anything else is not
+    // a teamproxy server, so a failed check is only "another key" for that shape.
     let answer = body
         .as_ref()
-        .and_then(|b| Some((b.get("lifecycleId")?.as_str()?, b.get("proof")?.as_str()?)));
+        .and_then(|b| Some((b.get("lifecycleId")?.as_str()?, b.get("proof")?.as_str()?)))
+        .filter(|(lifecycle_id, proof)| {
+            !lifecycle_id.is_empty()
+                && proof.len() == 64
+                && proof.bytes().all(|c| c.is_ascii_hexdigit())
+        });
     match answer {
         Some((lifecycle_id, proof))
             if verify_identity_proof(api_key, &nonce, lifecycle_id, port, proof) =>
@@ -6811,6 +6818,26 @@ mod tests {
                 assert!(msg.contains("이 설정의 프록시 키"), "{msg}");
             }
             proxy.shutdown(std::time::Duration::from_secs(2)).await;
+        }
+    }
+
+    /// Only a teamproxy-shaped answer (a lifecycle id and a 32-byte hex proof) that fails to
+    /// verify is "another key"; any other 200 JSON is not a teamproxy server at all.
+    #[tokio::test]
+    async fn non_teamproxy_json_answer_is_unproven_not_key_mismatch() {
+        let bodies = [
+            json!({ "lifecycleId": "x", "proof": "not-hex" }),
+            json!({ "lifecycleId": "", "proof": "00".repeat(32) }),
+            json!({ "lifecycleId": "x", "proof": "00".repeat(31) }),
+            json!({ "lifecycleId": 7, "proof": "00".repeat(32) }),
+        ];
+        for body in bodies {
+            let text = body.to_string();
+            let port =
+                RecordingPort::start(move |_, path| status_or(("200 OK", text.clone()), path))
+                    .await;
+            let identity = prove_local_key(port.port).await;
+            assert_eq!(identity, IdentityCheck::Unproven, "{body}");
         }
     }
 
