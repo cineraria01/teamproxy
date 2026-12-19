@@ -2760,8 +2760,11 @@ fn install_reports_repaired_shared_byok_and_cumulative_uninstall_keeps_shared_an
     let cfg_dir = home.join("cfg");
     std::fs::create_dir_all(&cfg_dir).unwrap();
 
-    // Pre-populate an incomplete teamproxy-byok.json (empty apiKey → ensure_shared_byok_config repairs it).
-    let shared_path = cfg_dir.join("teamproxy-byok.json");
+    // Pre-populate an incomplete teamproxy-byok.json (empty apiKey → ensure_shared_byok_config repairs it)
+    // where the pool servers of `cfg_dir` open it: their configs name no `sharedByokConfig` and
+    // `TEAMPROXY_BYOK_CONFIG` is unset, so it is the default config dir (#1: never `cfg_dir`'s copy).
+    let shared_path = home.join(".config").join("teamproxy-byok.json");
+    std::fs::create_dir_all(home.join(".config")).unwrap();
     std::fs::write(
         &shared_path,
         r#"{"enabled":true,"apiKey":"","prefix":"/byok","minUsableAccounts":1,"maxConcurrent":2}"#,
@@ -3367,4 +3370,277 @@ fn uninstall_purge_in_default_config_dir_preserves_global_shared_byok() {
         "uninstall --purge in default config dir must never delete the global shared BYOK file"
     );
     assert_eq!(std::fs::read_to_string(&global_byok).unwrap(), content);
+}
+
+// ── Shared BYOK file (#1): CLI `byok`, install and doctor follow the pool server's rule ──────
+//
+// The server opens `TeamProxyConfig::effective_shared_byok_path` (`proxy.rs`):
+// `sharedByokConfig` → `TEAMPROXY_BYOK_CONFIG` → `<default config dir>/teamproxy-byok.json`.
+// Every scenario compares the bytes of each candidate file (`~/.config`, the `--config-dir`
+// copy, `sharedByokConfig`) before and after, so no key a running server holds ever changes.
+
+/// An isolated child whose default config dir is `home/.config` and that has no
+/// `TEAMPROXY_BYOK_CONFIG`, so the pool config alone decides the shared BYOK file.
+fn byok_location_cmd(home: &std::path::Path, args: &[&str]) -> Command {
+    let mut cmd = isolated_cli_command(home, args);
+    cmd.env("XDG_CONFIG_HOME", home.join(".config"))
+        .env_remove("TEAMPROXY_BYOK_CONFIG");
+    cmd
+}
+
+/// A complete shared BYOK file at `path` (as a server or an older install leaves it); its key.
+fn ready_shared_byok(path: &std::path::Path) -> String {
+    teamproxy_core::byok::ensure_shared_byok_config(path).unwrap().api_key
+}
+
+/// The bytes of each candidate file, `None` when absent.
+fn byok_bytes(paths: &[&std::path::Path]) -> Vec<Option<Vec<u8>>> {
+    paths.iter().map(|p| std::fs::read(p).ok()).collect()
+}
+
+fn disk_api_key(path: &std::path::Path) -> String {
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    v["apiKey"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn byok_shared_status_reads_shared_byok_config_path_like_server() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let default_file = home.join(".config").join("teamproxy-byok.json");
+    let p_file = home.join("p").join("teamproxy-byok.json");
+    let default_key = ready_shared_byok(&default_file);
+    let p_key = ready_shared_byok(&p_file);
+    assert_ne!(default_key, p_key);
+    let cfg_path = home.join("cfg").join("teamclaude.json");
+    let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+    cfg.proxy.port = closed_port();
+    cfg.shared_byok_config = Some(p_file.to_string_lossy().into_owned());
+    save_config_atomic(&cfg_path, &cfg).unwrap();
+    // The file the pool server opens for this config.
+    assert_eq!(cfg.effective_shared_byok_path(), p_file);
+    let p_text = p_file.to_string_lossy().into_owned();
+
+    let run = |args: &[&str]| {
+        let out = run_isolated(byok_location_cmd(home, args).env("TEAMCLAUDE_CONFIG", &cfg_path));
+        assert!(out.status.success(), "{args:?} stderr: {}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+
+    // 2.0.40 server + this CLI: what `byok` shows is the key the server checks.
+    let before = byok_bytes(&[&default_file, &p_file]);
+    for args in [
+        &["claude", "byok", "shared", "status", "--json"][..],
+        &["claude", "byok", "status", "--json"][..],
+    ] {
+        let j = run(args);
+        assert_eq!(j["sharedConfigPath"], p_text.as_str(), "{args:?}: {j}");
+        assert_eq!(j["sharedApiKey"], p_key.as_str(), "{args:?}: {j}");
+    }
+    assert_eq!(byok_bytes(&[&default_file, &p_file]), before, "reading must change no key");
+
+    // Writes land in the server's file only; `~/.config` stays byte-identical.
+    let default_before = std::fs::read(&default_file).unwrap();
+    let mut last_key = p_key.clone();
+    for args in [
+        &["claude", "byok", "rotate", "--shared", "--json"][..],
+        &["claude", "byok", "shared", "rotate", "--json"][..],
+    ] {
+        let j = run(args);
+        assert_eq!(j["sharedConfigPath"], p_text.as_str(), "{args:?}: {j}");
+        let key = j["apiKey"].as_str().unwrap().to_string();
+        assert_ne!(key, last_key, "{args:?}");
+        assert_eq!(disk_api_key(&p_file), key, "{args:?}");
+        last_key = key;
+    }
+    let set = run(&["claude", "byok", "auth", "set", "--user", "alice", "--password", "pw-1234", "--json"]);
+    assert_eq!(set["sharedConfigPath"], p_text.as_str(), "{set}");
+    let on_disk: Value = serde_json::from_str(&std::fs::read_to_string(&p_file).unwrap()).unwrap();
+    assert_eq!(on_disk["username"], "alice");
+    let clear = run(&["claude", "byok", "auth", "clear", "--json"]);
+    assert_eq!(clear["sharedConfigPath"], p_text.as_str(), "{clear}");
+    assert_eq!(std::fs::read(&default_file).unwrap(), default_before, "~/.config copy must stay untouched");
+    assert_eq!(disk_api_key(&default_file), default_key);
+}
+
+#[test]
+fn install_config_dir_does_not_create_or_touch_dir_local_shared_byok() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let bin_dir = home.join("bin");
+    let default_file = home.join(".config").join("teamproxy-byok.json");
+    let install = |dir: &std::path::Path| {
+        let out = run_isolated(&mut byok_location_cmd(
+            home,
+            &[
+                "install",
+                "--no-clis",
+                "--pools",
+                "claude",
+                "--bin-dir",
+                bin_dir.to_str().unwrap(),
+                "--config-dir",
+                dir.to_str().unwrap(),
+                "--json",
+            ],
+        ));
+        assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+
+    // A machine an older `install --config-dir X` set up: X holds a copy no server ever read.
+    let x = home.join("x");
+    let x_copy = x.join("teamproxy-byok.json");
+    ready_shared_byok(&x_copy);
+    ready_shared_byok(&default_file);
+    let before = byok_bytes(&[&default_file, &x_copy]);
+    for round in 0..2 {
+        // Re-running (this install, or 2.0.40's which only rewrites its own X copy) is the same.
+        let j = install(&x);
+        assert_eq!(j["sharedByok"]["path"], default_file.to_string_lossy().as_ref(), "round {round}: {j}");
+        assert_eq!(j["sharedByok"]["created"], false, "round {round}: {j}");
+        assert_eq!(byok_bytes(&[&default_file, &x_copy]), before, "round {round}: no key may change");
+    }
+
+    // A fresh dir: no dir-local copy is created next to the configs.
+    let y = home.join("y");
+    std::fs::create_dir_all(&y).unwrap();
+    let j = install(&y);
+    assert_eq!(j["sharedByok"]["path"], default_file.to_string_lossy().as_ref(), "{j}");
+    assert!(!y.join("teamproxy-byok.json").exists(), "install must not create {}", y.display());
+    assert_eq!(byok_bytes(&[&default_file, &x_copy]), before);
+
+    // X's pool config names P: install prepares P (its server would create the same file).
+    let z = home.join("z");
+    let p_file = home.join("p").join("teamproxy-byok.json");
+    let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+    cfg.shared_byok_config = Some(p_file.to_string_lossy().into_owned());
+    save_config_atomic(&z.join("teamclaude.json"), &cfg).unwrap();
+    let j = install(&z);
+    assert_eq!(j["sharedByok"]["path"], p_file.to_string_lossy().as_ref(), "{j}");
+    assert_eq!(j["sharedByok"]["created"], true, "{j}");
+    assert!(p_file.exists());
+    assert!(!z.join("teamproxy-byok.json").exists());
+    assert_eq!(byok_bytes(&[&default_file, &x_copy]), before);
+}
+
+#[test]
+fn uninstall_purge_keeps_every_shared_byok_candidate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let x = home.join("x");
+    let default_file = home.join(".config").join("teamproxy-byok.json");
+    let x_copy = x.join("teamproxy-byok.json");
+    let p_file = home.join("p").join("teamproxy-byok.json");
+    for f in [&default_file, &x_copy, &p_file] {
+        ready_shared_byok(f);
+    }
+    let mut cfg = TeamProxyConfig::create_default(PoolKind::Anthropic);
+    cfg.shared_byok_config = Some(p_file.to_string_lossy().into_owned());
+    save_config_atomic(&x.join("teamclaude.json"), &cfg).unwrap();
+    let before = byok_bytes(&[&default_file, &x_copy, &p_file]);
+    let out = run_isolated(&mut byok_location_cmd(
+        home,
+        &[
+            "uninstall",
+            "--pools",
+            "claude",
+            "--bin-dir",
+            home.join("bin").to_str().unwrap(),
+            "--config-dir",
+            x.to_str().unwrap(),
+            "--purge",
+            "--json",
+        ],
+    ));
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(!x.join("teamclaude.json").exists(), "the pool config is purged");
+    assert_eq!(byok_bytes(&[&default_file, &x_copy, &p_file]), before, "no shared BYOK file is deleted");
+}
+
+#[test]
+fn doctor_config_dir_reports_server_path_and_flags_unused_legacy_copy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let default_dir = home.join(".config");
+    let default_file = default_dir.join("teamproxy-byok.json");
+    let x = home.join("x");
+    let x_copy = x.join("teamproxy-byok.json");
+    ready_shared_byok(&default_file);
+    ready_shared_byok(&x_copy);
+    let mut claude = TeamProxyConfig::create_default(PoolKind::Anthropic);
+    claude.proxy.port = closed_port();
+    save_config_atomic(&x.join("teamclaude.json"), &claude).unwrap();
+
+    let doctor = |dir: &std::path::Path, env: Option<&std::path::Path>| {
+        let mut cmd = byok_location_cmd(home, &["doctor", "--json", "--config-dir", dir.to_str().unwrap()]);
+        if let Some(e) = env {
+            cmd.env("TEAMPROXY_BYOK_CONFIG", e);
+        }
+        let out = run_isolated(&mut cmd);
+        let j: Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stdout)));
+        j["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["area"] == "byok")
+            .cloned()
+            .collect::<Vec<Value>>()
+    };
+    let says = |checks: &[Value], level: &str, needle: &str| {
+        checks
+            .iter()
+            .any(|c| c["level"] == level && c["message"].as_str().unwrap().contains(needle))
+    };
+    let unused = "서버가 쓰지 않는";
+    // The empty PATH folder the child helper makes, so the snapshot sees only doctor's doing.
+    std::fs::create_dir_all(home.join("empty-path")).unwrap();
+    let before = snapshot_tree(home);
+
+    // X's pools use `~/.config`: that file is reported, X's copy is flagged as unused.
+    let checks = doctor(&x, None);
+    let default_text = default_file.to_string_lossy().into_owned();
+    let x_text = x_copy.to_string_lossy().into_owned();
+    assert!(says(&checks, "ok", &default_text), "{checks:?}");
+    assert!(
+        checks.iter().any(|c| c["level"] == "warn"
+            && c["message"].as_str().unwrap().contains(unused)
+            && c["message"].as_str().unwrap().contains(&x_text)),
+        "{checks:?}"
+    );
+
+    // The default dir itself: its file is the server's, nothing is flagged.
+    let checks = doctor(&default_dir, None);
+    assert!(says(&checks, "ok", &default_text), "{checks:?}");
+    assert!(!checks.iter().any(|c| c["message"].as_str().unwrap().contains(unused)), "{checks:?}");
+
+    // `TEAMPROXY_BYOK_CONFIG` in this shell: the same rule as the server, plus a note that the
+    // OS services teamproxy registers do not carry it.
+    let e_file = home.join("e").join("teamproxy-byok.json");
+    let checks = doctor(&x, Some(&e_file));
+    let e_text = e_file.to_string_lossy().into_owned();
+    assert!(says(&checks, "warn", &e_text), "missing E is reported as the server file: {checks:?}");
+    assert!(says(&checks, "info", "TEAMPROXY_BYOK_CONFIG"), "{checks:?}");
+
+    // Pools that disagree are named with each file.
+    let p_file = home.join("p").join("teamproxy-byok.json");
+    let mut codex = TeamProxyConfig::create_default(PoolKind::Codex);
+    codex.proxy.port = closed_port();
+    codex.shared_byok_config = Some(p_file.to_string_lossy().into_owned());
+    save_config_atomic(&x.join("teamcodex.json"), &codex).unwrap();
+    let before_split = snapshot_tree(home);
+    let checks = doctor(&x, None);
+    let p_text = p_file.to_string_lossy().into_owned();
+    assert!(
+        checks.iter().any(|c| c["level"] == "warn"
+            && ["teamclaude", "teamcodex", default_text.as_str(), p_text.as_str()]
+                .iter()
+                .all(|n| c["message"].as_str().unwrap().contains(n))),
+        "{checks:?}"
+    );
+    // doctor stays read-only throughout.
+    assert_eq!(snapshot_tree(home), before_split);
+    std::fs::remove_file(x.join("teamcodex.json")).unwrap();
+    assert_eq!(snapshot_tree(home), before);
 }

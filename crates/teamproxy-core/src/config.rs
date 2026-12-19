@@ -196,6 +196,61 @@ pub fn get_config_path(pool_override: Option<PoolKind>) -> PathBuf {
     pool_config_path(&dir, pool)
 }
 
+/// The shared BYOK file a set of pool servers opens, by the servers' own rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SharedByokLocation {
+    /// Every readable pool config resolves to this file (with none, the default-config answer).
+    One(PathBuf),
+    /// The pool configs resolve to different files: `(pool, file)` per readable config, in order.
+    Split(Vec<(PoolKind, PathBuf)>),
+}
+
+impl SharedByokLocation {
+    /// The file `pool`'s server opens: its own entry when split, else the agreed one.
+    pub fn path_for(&self, pool: PoolKind) -> PathBuf {
+        match self {
+            Self::One(path) => path.clone(),
+            Self::Split(per_pool) => per_pool
+                .iter()
+                .find(|(p, _)| *p == pool)
+                .map(|(_, path)| path.clone())
+                .unwrap_or_else(|| TeamProxyConfig::create_default(pool).effective_shared_byok_path()),
+        }
+    }
+}
+
+/// Where the servers of the pool configs `configs` keep the shared BYOK file: each existing,
+/// readable config's own [`TeamProxyConfig::effective_shared_byok_path`] — exactly what a pool
+/// server opens (`sharedByokConfig` → `TEAMPROXY_BYOK_CONFIG` → default config dir). A file
+/// next to the configs is never picked up for being there. Configs that are missing or cannot
+/// be read are left out; with none left, a default config's answer. Reads only.
+pub fn shared_byok_location_for_configs(configs: &[(PoolKind, PathBuf)]) -> SharedByokLocation {
+    let per_pool: Vec<(PoolKind, PathBuf)> = configs
+        .iter()
+        .filter_map(|(pool, path)| match load_config_readonly(path) {
+            Ok(Some(cfg)) => Some((*pool, cfg.effective_shared_byok_path())),
+            _ => None,
+        })
+        .collect();
+    match per_pool.first() {
+        None => SharedByokLocation::One(
+            TeamProxyConfig::create_default(PoolKind::Anthropic).effective_shared_byok_path(),
+        ),
+        Some((_, first)) if per_pool.iter().all(|(_, p)| p == first) => {
+            SharedByokLocation::One(first.clone())
+        }
+        Some(_) => SharedByokLocation::Split(per_pool),
+    }
+}
+
+/// [`shared_byok_location_for_configs`] of every pool config in `dir`
+/// (`install --config-dir` / `doctor --config-dir`).
+pub fn shared_byok_path_for_dir(dir: &Path) -> SharedByokLocation {
+    let configs: Vec<(PoolKind, PathBuf)> =
+        PoolKind::ALL.iter().map(|&pool| (pool, pool_config_path(dir, pool))).collect();
+    shared_byok_location_for_configs(&configs)
+}
+
 fn replace_json_suffix(config_path: &Path, suffix: &str) -> PathBuf {
     let raw = config_path.to_string_lossy();
     let stem = raw.strip_suffix(".json").unwrap_or(&raw);
@@ -1645,6 +1700,62 @@ pub fn redact_log_line(text: &str) -> String {
 mod tests {
     use super::*;
     use teamproxy_testkit::{HANG_GUARD, NEVER_HAPPENS};
+
+    #[test]
+    fn shared_byok_path_for_dir_follows_server_rule_for_explicit_env_and_default() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        // A server started from a fresh default config: `TEAMPROXY_BYOK_CONFIG`, else the default
+        // config dir — whichever this process's environment gives, the same function decides.
+        let env_or_default = TeamProxyConfig::create_default(PoolKind::Anthropic).effective_shared_byok_path();
+        assert_eq!(env_or_default, crate::byok::get_shared_byok_path());
+        assert_eq!(shared_byok_path_for_dir(dir), SharedByokLocation::One(env_or_default.clone()));
+
+        // A copy next to the configs (an older `install --config-dir`) is never picked up.
+        std::fs::write(dir.join(crate::byok::SHARED_BYOK_FILENAME), "{}").unwrap();
+        let mut codex = TeamProxyConfig::create_default(PoolKind::Codex);
+        save_config_atomic(&pool_config_path(dir, PoolKind::Codex), &codex).unwrap();
+        assert_eq!(shared_byok_path_for_dir(dir), SharedByokLocation::One(env_or_default.clone()));
+
+        // An unreadable config is left out (its server cannot start).
+        std::fs::write(pool_config_path(dir, PoolKind::Grok), "{ broken").unwrap();
+        assert_eq!(shared_byok_path_for_dir(dir), SharedByokLocation::One(env_or_default.clone()));
+
+        // `sharedByokConfig` wins, `~` expanded, exactly as the server reads it.
+        let explicit = dir.join("p").join("teamproxy-byok.json");
+        codex.shared_byok_config = Some(format!("  {}  ", explicit.display()));
+        save_config_atomic(&pool_config_path(dir, PoolKind::Codex), &codex).unwrap();
+        let server_side = load_config_readonly(&pool_config_path(dir, PoolKind::Codex))
+            .unwrap()
+            .unwrap()
+            .effective_shared_byok_path();
+        assert_eq!(server_side, explicit);
+        assert_eq!(shared_byok_path_for_dir(dir), SharedByokLocation::One(explicit.clone()));
+        let mut tilde = TeamProxyConfig::create_default(PoolKind::Codex);
+        tilde.shared_byok_config = Some("~/tp-byok.json".into());
+        let tilde_dir = tmp.path().join("tilde");
+        save_config_atomic(&pool_config_path(&tilde_dir, PoolKind::Codex), &tilde).unwrap();
+        assert_eq!(
+            shared_byok_path_for_dir(&tilde_dir),
+            SharedByokLocation::One(teamproxy_platform::expand_tilde("~/tp-byok.json"))
+        );
+
+        // Pools that resolve differently are reported per pool; each pool keeps its own file.
+        let claude = TeamProxyConfig::create_default(PoolKind::Anthropic);
+        save_config_atomic(&pool_config_path(dir, PoolKind::Anthropic), &claude).unwrap();
+        let split = shared_byok_path_for_dir(dir);
+        assert_eq!(
+            split,
+            SharedByokLocation::Split(vec![
+                (PoolKind::Anthropic, env_or_default.clone()),
+                (PoolKind::Codex, explicit.clone()),
+            ])
+        );
+        assert_eq!(split.path_for(PoolKind::Codex), explicit);
+        assert_eq!(split.path_for(PoolKind::Anthropic), env_or_default);
+        assert_eq!(split.path_for(PoolKind::Gateway), env_or_default);
+        assert_eq!(SharedByokLocation::One(explicit.clone()).path_for(PoolKind::Agy), explicit);
+    }
 
     #[test]
     fn pool_config_mismatch_protects_dedicated_pools() {

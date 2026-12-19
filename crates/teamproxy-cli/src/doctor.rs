@@ -5,19 +5,17 @@
 //! anything; [`evaluate`] turns those facts into checks. The rules live in pure functions so
 //! they are unit-tested without a real server, service or PATH.
 
-use crate::commands::{
-    canonical_current_exe, config_dir_arg, has_flag_before_double_dash, shared_byok_path_in,
-};
+use crate::commands::{canonical_current_exe, config_dir_arg, has_flag_before_double_dash};
 use teamproxy_platform::SELF_LINK_NAME;
 use crate::statusline::probe_running_server;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use teamproxy_core::app_json::{account_views, describe_error_reason_ko, AccountView};
-use teamproxy_core::byok::load_shared_byok_config;
+use teamproxy_core::byok::{load_shared_byok_config, SHARED_BYOK_ENV_VAR, SHARED_BYOK_FILENAME};
 use teamproxy_core::cli_tools::{detect_external_cli_fast, external_cli_for_pool, ALL_EXTERNAL_CLIS};
 use teamproxy_core::config::{
-    load_config_readonly, pool_config_path, read_server_state, PoolKind, ServerStateFile,
-    TeamProxyConfig,
+    load_config_readonly, pool_config_path, read_server_state, shared_byok_path_for_dir, PoolKind,
+    ServerStateFile, SharedByokLocation, TeamProxyConfig,
 };
 use teamproxy_core::lifecycle::{service_owns_config, MULTICALL_BIN_NAMES};
 use teamproxy_platform::{LegacyService, ServiceConfig, ServiceStatus};
@@ -155,6 +153,18 @@ pub struct ByokFacts {
     pub private: Option<bool>,
 }
 
+/// Where the shared BYOK file is, beside the one [`ByokFacts`] describes.
+#[derive(Debug, Clone, Default)]
+pub struct ByokLocationFacts {
+    /// `(pool, file)` when the pool configs resolve to different files.
+    pub split: Vec<(PoolKind, PathBuf)>,
+    /// `<config dir>/teamproxy-byok.json` when it exists but no pool server opens it (a copy an
+    /// older `install --config-dir` made).
+    pub unused_copy: Option<PathBuf>,
+    /// `TEAMPROXY_BYOK_CONFIG` in this process's environment.
+    pub env_override: Option<PathBuf>,
+}
+
 /// A name looked up on PATH.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PathEntry {
@@ -171,6 +181,7 @@ pub struct PathEntry {
 pub struct DoctorFacts {
     pub pools: Vec<PoolFacts>,
     pub byok: ByokFacts,
+    pub byok_location: ByokLocationFacts,
     /// `teamproxy` and every pool alias.
     pub multicall: Vec<PathEntry>,
     pub externals: Vec<PathEntry>,
@@ -489,6 +500,59 @@ pub fn check_shared_byok(b: &ByokFacts) -> Vec<Check> {
     out
 }
 
+/// Where the shared BYOK file is: pools that disagree, a copy no server opens, and a
+/// `TEAMPROXY_BYOK_CONFIG` that the OS services teamproxy registers do not carry.
+pub fn check_shared_byok_location(b: &ByokFacts, l: &ByokLocationFacts) -> Vec<Check> {
+    let mut out = Vec::new();
+    if !l.split.is_empty() {
+        let per_pool = l
+            .split
+            .iter()
+            .map(|(pool, path)| format!("{} → {}", pool.cli_name(), path.display()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push(
+            Check::new(
+                "byok",
+                None,
+                Level::Warn,
+                format!("풀마다 공용 BYOK 파일이 다릅니다 ({per_pool}). 각 풀은 자기 파일의 키로만 인증합니다."),
+            )
+            .fix("모든 풀 설정의 sharedByokConfig를 같은 경로로 맞추세요 (또는 모두 지우세요)"),
+        );
+    }
+    if let Some(ref copy) = l.unused_copy {
+        out.push(
+            Check::new(
+                "byok",
+                None,
+                Level::Warn,
+                format!(
+                    "{}는 풀 서버가 쓰지 않는 옛 사본입니다 (서버는 {}를 씁니다). 이 사본의 키로는 인증되지 않습니다.",
+                    copy.display(),
+                    b.path.display()
+                ),
+            )
+            .fix("클라이언트에는 서버 파일의 키를 쓰세요 (teamproxy byok shared status)"),
+        );
+    }
+    if let Some(ref env) = l.env_override {
+        out.push(
+            Check::new(
+                "byok",
+                None,
+                Level::Info,
+                format!(
+                    "이 셸에 TEAMPROXY_BYOK_CONFIG={}가 있습니다. teamproxy가 등록하는 OS 서비스에는 이 변수가 들어가지 않아, 서비스로 뜬 풀 서버는 다른 파일을 쓸 수 있습니다.",
+                    env.display()
+                ),
+            )
+            .fix("어느 실행 방식에서나 같은 파일을 쓰려면 풀 설정의 sharedByokConfig에 그 경로를 적으세요"),
+        );
+    }
+    out
+}
+
 fn path_list(entries: &[&PathEntry]) -> String {
     entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>().join(", ")
 }
@@ -575,6 +639,7 @@ pub fn evaluate(f: &DoctorFacts) -> Vec<Check> {
         }
     }
     out.extend(check_shared_byok(&f.byok));
+    out.extend(check_shared_byok_location(&f.byok, &f.byok_location));
     out.extend(check_paths(&f.multicall, &f.externals));
     out
 }
@@ -696,8 +761,29 @@ async fn gather_pool(pool: PoolKind, cfg_dir: &Path) -> PoolFacts {
     PoolFacts { pool, config_path, config, config_private, server, service, accounts, live_checked }
 }
 
-fn gather_byok(cfg_dir: &Path) -> ByokFacts {
-    let path = shared_byok_path_in(cfg_dir);
+/// The shared BYOK file the pool servers of `cfg_dir` open (their own rule; the first pool's
+/// when they disagree) and the rest doctor reports about where it is. Reads only.
+fn gather_byok_location(cfg_dir: &Path) -> (PathBuf, ByokLocationFacts) {
+    let (path, split) = match shared_byok_path_for_dir(cfg_dir) {
+        SharedByokLocation::One(path) => (path, Vec::new()),
+        SharedByokLocation::Split(per_pool) => {
+            (per_pool.first().map(|(_, p)| p.clone()).unwrap_or_default(), per_pool)
+        }
+    };
+    let copy = cfg_dir.join(SHARED_BYOK_FILENAME);
+    let opens_copy = |p: &Path| p == copy || same_file(p, &copy);
+    let used = opens_copy(&path) || split.iter().any(|(_, p)| opens_copy(p));
+    let unused_copy = (copy.is_file() && !used).then_some(copy);
+    let env_override = std::env::var(SHARED_BYOK_ENV_VAR)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .map(|v| teamproxy_platform::expand_tilde(&v));
+    (path, ByokLocationFacts { split, unused_copy, env_override })
+}
+
+fn gather_byok(path: &Path) -> ByokFacts {
+    let path = path.to_path_buf();
     let state = match load_shared_byok_config(&path) {
         Ok(None) => ByokState::Missing,
         Ok(Some(c)) => ByokState::Loaded {
@@ -797,9 +883,10 @@ pub async fn gather(cfg_dir: &Path) -> DoctorFacts {
     for pool in PoolKind::ALL {
         pools.push(gather_pool(pool, cfg_dir).await);
     }
-    let byok = gather_byok(cfg_dir);
+    let (byok_path, byok_location) = gather_byok_location(cfg_dir);
+    let byok = gather_byok(&byok_path);
     let (multicall, externals) = gather_paths();
-    DoctorFacts { pools, byok, multicall, externals }
+    DoctorFacts { pools, byok, byok_location, multicall, externals }
 }
 
 /// `teamproxy doctor [--json] [--config-dir <dir>]`.
@@ -1093,7 +1180,7 @@ mod tests {
             other => panic!("expected Unreadable config, got {other:?}"),
         }
 
-        let bf = gather_byok(cfg_dir);
+        let bf = gather_byok(&cfg_dir.join("teamproxy-byok.json"));
         match bf.state {
             ByokState::Unreadable(ref msg) => {
                 assert!(
@@ -1139,6 +1226,7 @@ mod tests {
                 state: ByokState::Missing,
                 private: None,
             },
+            byok_location: ByokLocationFacts::default(),
             multicall: Vec::new(),
             externals: Vec::new(),
         });

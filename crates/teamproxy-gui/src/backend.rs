@@ -17,15 +17,16 @@ use teamproxy_core::app_json::{describe_error_reason_ko, mask_email};
 use teamproxy_core::cli_tools::{self, ExternalCliStatus, ALL_EXTERNAL_CLIS};
 use teamproxy_core::byok::{
     clear_shared_byok_basic_auth, disable_byok, enable_byok, ensure_shared_byok_config,
-    format_byok_base_url, get_shared_byok_path, normalize_byok_config_with_shared,
+    format_byok_base_url, load_shared_byok_config, normalize_byok_config_with_shared,
     rotate_byok_key, rotate_shared_byok_key, set_shared_byok_basic_auth, set_shared_byok_enabled,
     SharedByokConfig, DEFAULT_BYOK_PREFIX, DEFAULT_MAX_CONCURRENT, DEFAULT_MIN_USABLE_ACCOUNTS,
 };
 use teamproxy_core::config::{
     atomic_config_update, get_config_path, get_quota_cache_path, get_server_state_path,
     load_config, load_or_create_config, now_ms, plan_oauth_import, pool_config_path,
-    read_server_state, redact_log_line, AccountConfig, OAuthImportInput, PoolKind,
-    RemoteClientConfig, RemoteConfig, ServerStateFile, TeamProxyConfig,
+    read_server_state, redact_log_line, shared_byok_location_for_configs, AccountConfig,
+    OAuthImportInput, PoolKind, RemoteClientConfig, RemoteConfig, ServerStateFile,
+    SharedByokLocation, TeamProxyConfig,
 };
 use teamproxy_core::gemini_mcp::accounts::{
     self as gemini_accounts, AccountPublicView, AccountsRegistry,
@@ -354,16 +355,77 @@ fn load_shared_byok_raw_at(path: &Path) -> Result<SharedByokConfig, String> {
     })
 }
 
-fn load_shared_byok_raw() -> Result<SharedByokConfig, String> {
-    load_shared_byok_raw_at(&get_shared_byok_path())
+/// This computer's pool configs (`get_config_path` per pool), the ones its pool servers start from.
+fn gui_pool_configs() -> Vec<(PoolKind, PathBuf)> {
+    PoolKind::ALL
+        .iter()
+        .map(|&pool| (pool, get_config_path(Some(pool))))
+        .collect()
 }
 
+/// The file the shared BYOK card reads and writes: the one every pool server opens. When the
+/// pool configs resolve to different files the card refuses (read-only) and says which pool
+/// uses which file.
+fn shared_byok_card_path(location: &SharedByokLocation) -> Result<PathBuf, String> {
+    match location {
+        SharedByokLocation::One(path) => Ok(path.clone()),
+        SharedByokLocation::Split(per_pool) => Err(format!(
+            "풀마다 공용 BYOK 파일이 다릅니다 ({}). 각 풀은 자기 파일의 키로만 인증하므로 이 카드는 읽기 전용입니다 — 풀 설정의 sharedByokConfig를 같은 경로로 맞추면 다시 바꿀 수 있습니다.",
+            per_pool
+                .iter()
+                .map(|(pool, path)| format!("{} → {}", pool.cli_name(), path.display()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
+fn load_shared_byok_raw_in(location: &SharedByokLocation) -> Result<SharedByokConfig, String> {
+    load_shared_byok_raw_at(&shared_byok_card_path(location)?)
+}
+
+fn load_shared_byok_raw() -> Result<SharedByokConfig, String> {
+    load_shared_byok_raw_in(&shared_byok_location_for_configs(&gui_pool_configs()))
+}
+
+/// The shared BYOK config `pool`'s server checks, for that pool's own BYOK view: the card's
+/// file, or — while the pools disagree — that pool's own file, read without creating it.
+fn pool_shared_byok(
+    location: &SharedByokLocation,
+    card: &Result<SharedByokConfig, String>,
+    pool: PoolKind,
+) -> Option<SharedByokConfig> {
+    match location {
+        SharedByokLocation::One(_) => card.as_ref().ok().cloned(),
+        SharedByokLocation::Split(_) => load_shared_byok_config(&location.path_for(pool)).ok().flatten(),
+    }
+}
+
+fn shared_byok_for_pool(pool: PoolKind) -> Option<SharedByokConfig> {
+    let location = shared_byok_location_for_configs(&gui_pool_configs());
+    pool_shared_byok(&location, &load_shared_byok_raw_in(&location), pool)
+}
+
+/// Apply `write` to the card's file, refused while the pool configs disagree.
+fn write_shared_byok_in<F>(
+    configs: &[(PoolKind, PathBuf)],
+    failed: &str,
+    write: F,
+) -> Result<SharedByokConfig, String>
+where
+    F: FnOnce(&Path) -> anyhow::Result<SharedByokConfig>,
+{
+    let path = shared_byok_card_path(&shared_byok_location_for_configs(configs))?;
+    write(&path).map_err(|e| format!("{failed}: {e}"))
+}
+
+#[cfg(test)]
 fn load_shared_byok_view_state_at(path: &Path) -> SharedByokViewState {
     shared_byok_view_from_result(&load_shared_byok_raw_at(path))
 }
 
 pub fn load_shared_byok_view_state() -> SharedByokViewState {
-    load_shared_byok_view_state_at(&get_shared_byok_path())
+    shared_byok_view_from_result(&load_shared_byok_raw())
 }
 
 #[derive(Debug, Clone)]
@@ -2504,7 +2566,7 @@ pub fn build_instant_offline_detail(pool: PoolKind) -> PoolDetailSnapshot {
         .unwrap_or_else(|| TeamProxyConfig::create_default(pool));
     let port = cfg.effective_port();
     let (accounts, usable_cnt) = build_accounts_from_offline_config(pool, &cfg_path, &cfg, now);
-    let shared_opt = load_shared_byok_raw().ok();
+    let shared_opt = shared_byok_for_pool(pool);
     let byok_norm = normalize_byok_config_with_shared(cfg.byok.as_ref(), shared_opt.as_ref());
     let byok = ByokViewState {
         enabled: byok_norm.enabled,
@@ -2862,7 +2924,7 @@ async fn probe_single_pool(
 /// pools or OS service queries; typically completes in 2–45ms).
 pub async fn fetch_selected_pool_snapshot(pool: PoolKind) -> (PoolOverview, PoolDetailSnapshot) {
     let now = now_ms();
-    let shared_raw = load_shared_byok_raw().ok();
+    let shared_raw = shared_byok_for_pool(pool);
     let (overview, detail_opt) = probe_single_pool(pool, true, now, shared_raw.as_ref()).await;
     (
         overview,
@@ -2874,11 +2936,15 @@ pub async fn fetch_selected_pool_snapshot(pool: PoolKind) -> (PoolOverview, Pool
 /// subprocesses (`install` status is fetched separately on boot and on the Install tab).
 pub async fn fetch_dashboard_snapshot(selected_pool: PoolKind) -> DashboardSnapshot {
     let now = now_ms();
-    let shared_res = load_shared_byok_raw();
+    let location = shared_byok_location_for_configs(&gui_pool_configs());
+    let shared_res = load_shared_byok_raw_in(&location);
     let shared_byok = shared_byok_view_from_result(&shared_res);
-    let shared_raw = shared_res.ok();
-    let futs = PoolKind::ALL.iter().map(|&pool| {
-        probe_single_pool(pool, pool == selected_pool, now, shared_raw.as_ref())
+    let per_pool_shared: Vec<Option<SharedByokConfig>> = PoolKind::ALL
+        .iter()
+        .map(|&pool| pool_shared_byok(&location, &shared_res, pool))
+        .collect();
+    let futs = PoolKind::ALL.iter().zip(&per_pool_shared).map(|(&pool, shared)| {
+        probe_single_pool(pool, pool == selected_pool, now, shared.as_ref())
     });
     let results = futures_util::future::join_all(futs).await;
 
@@ -3633,8 +3699,11 @@ pub async fn reload_pool(pool: PoolKind) -> Result<String, String> {
 
 pub async fn shared_byok_rotate() -> Result<SharedByokViewState, String> {
     let cfg = run_blocking("공통 BYOK 마스터 키 재발급", || {
-        rotate_shared_byok_key(&get_shared_byok_path())
-            .map_err(|e| format!("전 풀 공통 BYOK 마스터 키 재발급 실패: {e}"))
+        write_shared_byok_in(
+            &gui_pool_configs(),
+            "전 풀 공통 BYOK 마스터 키 재발급 실패",
+            rotate_shared_byok_key,
+        )
     })
     .await?;
     Ok(shared_byok_view_from_config(&cfg))
@@ -3644,8 +3713,9 @@ pub async fn shared_byok_rotate() -> Result<SharedByokViewState, String> {
 /// without an explicit per-pool `byok.enabled` follow it (servers hot-reload the file).
 pub async fn shared_byok_set_enabled(enabled: bool) -> Result<SharedByokViewState, String> {
     let cfg = run_blocking("공통 BYOK 켜기/끄기", move || {
-        set_shared_byok_enabled(&get_shared_byok_path(), enabled)
-            .map_err(|e| format!("공통 BYOK 설정 저장 실패: {e}"))
+        write_shared_byok_in(&gui_pool_configs(), "공통 BYOK 설정 저장 실패", |path| {
+            set_shared_byok_enabled(path, enabled)
+        })
     })
     .await?;
     Ok(shared_byok_view_from_config(&cfg))
@@ -3667,18 +3737,22 @@ pub async fn shared_byok_set_auth(
     }
     let user_owned = trimmed_user.to_string();
     let cfg = tokio::task::spawn_blocking(move || {
-        set_shared_byok_basic_auth(&get_shared_byok_path(), &user_owned, &password)
+        write_shared_byok_in(&gui_pool_configs(), "Basic Auth 설정 저장 실패", |path| {
+            set_shared_byok_basic_auth(path, &user_owned, &password)
+        })
     })
     .await
-    .map_err(|e| format!("Basic Auth 설정 작업 오류: {e}"))?
-    .map_err(|e| format!("Basic Auth 설정 저장 실패: {e}"))?;
+    .map_err(|e| format!("Basic Auth 설정 작업 오류: {e}"))??;
     Ok(shared_byok_view_from_config(&cfg))
 }
 
 pub async fn shared_byok_clear_auth() -> Result<SharedByokViewState, String> {
     let cfg = run_blocking("Basic Auth 해제", || {
-        clear_shared_byok_basic_auth(&get_shared_byok_path())
-            .map_err(|e| format!("Basic Auth 해제 실패: {e}"))
+        write_shared_byok_in(
+            &gui_pool_configs(),
+            "Basic Auth 해제 실패",
+            clear_shared_byok_basic_auth,
+        )
     })
     .await?;
     Ok(shared_byok_view_from_config(&cfg))
@@ -7534,6 +7608,69 @@ mod tests {
         cfg.byok = None;
         apply_byok_rotate(&mut cfg);
         assert_eq!(cfg.byok.as_ref().unwrap().enabled, None);
+    }
+
+    #[test]
+    fn shared_byok_card_path_follows_pool_configs_and_refuses_writes_on_disagreement() {
+        let dir = TempDirGuard(create_unique_private_dir(&private_temp_root(), "tp-gui-byok-path").unwrap());
+        let p_file = dir.0.join("p").join("teamproxy-byok.json");
+        let q_file = dir.0.join("q").join("teamproxy-byok.json");
+        let p_key = ensure_shared_byok_config(&p_file).unwrap().api_key;
+        let q_key = ensure_shared_byok_config(&q_file).unwrap().api_key;
+        let cfg_dir = dir.0.join("cfg");
+        let configs: Vec<(PoolKind, PathBuf)> =
+            PoolKind::ALL.iter().map(|&p| (p, pool_config_path(&cfg_dir, p))).collect();
+        let name_shared = |pool: PoolKind, shared: &Path| {
+            let mut cfg = TeamProxyConfig::create_default(pool);
+            cfg.shared_byok_config = Some(shared.to_string_lossy().into_owned());
+            teamproxy_core::config::save_config_atomic(&pool_config_path(&cfg_dir, pool), &cfg).unwrap();
+        };
+        let disk_key = |path: &Path| load_shared_byok_config(path).unwrap().unwrap().api_key;
+
+        // Both configured pools name P: the card is P, the file their servers open (`sharedByokConfig`).
+        name_shared(PoolKind::Anthropic, &p_file);
+        name_shared(PoolKind::Codex, &p_file);
+        let location = shared_byok_location_for_configs(&configs);
+        assert_eq!(shared_byok_card_path(&location), Ok(p_file.clone()));
+        let card = load_shared_byok_raw_in(&location);
+        assert_eq!(shared_byok_view_from_result(&card).api_key, p_key);
+        assert_eq!(pool_shared_byok(&location, &card, PoolKind::Codex).unwrap().api_key, p_key);
+        // A write lands in P only.
+        let q_before = std::fs::read(&q_file).unwrap();
+        let rotated = write_shared_byok_in(&configs, "실패", rotate_shared_byok_key).unwrap();
+        assert_ne!(rotated.api_key, p_key);
+        assert_eq!(disk_key(&p_file), rotated.api_key);
+        assert_eq!(std::fs::read(&q_file).unwrap(), q_before);
+
+        // Codex now names Q: read-only, the notice names each pool's file, and every write is
+        // refused with no byte changed anywhere.
+        name_shared(PoolKind::Codex, &q_file);
+        let location = shared_byok_location_for_configs(&configs);
+        let notice = shared_byok_card_path(&location).unwrap_err();
+        for needle in ["teamclaude", "teamcodex", "읽기 전용"] {
+            assert!(notice.contains(needle), "{needle}: {notice}");
+        }
+        assert!(notice.contains(&p_file.display().to_string()) && notice.contains(&q_file.display().to_string()));
+        let card = load_shared_byok_raw_in(&location);
+        let view = shared_byok_view_from_result(&card);
+        assert_eq!(view.load_error.as_deref(), Some(notice.as_str()));
+        assert!(!view.enabled && view.api_key.is_empty());
+        // Each pool's own BYOK view keeps the key its server checks.
+        assert_eq!(pool_shared_byok(&location, &card, PoolKind::Anthropic).unwrap().api_key, rotated.api_key);
+        assert_eq!(pool_shared_byok(&location, &card, PoolKind::Codex).unwrap().api_key, q_key);
+        let before = (std::fs::read(&p_file).unwrap(), std::fs::read(&q_file).unwrap());
+        let refused = Some(notice);
+        assert_eq!(write_shared_byok_in(&configs, "실패", rotate_shared_byok_key).err(), refused);
+        assert_eq!(
+            write_shared_byok_in(&configs, "실패", |p| set_shared_byok_enabled(p, false)).err(),
+            refused
+        );
+        assert_eq!(
+            write_shared_byok_in(&configs, "실패", |p| set_shared_byok_basic_auth(p, "alice", "pw")).err(),
+            refused
+        );
+        assert_eq!(write_shared_byok_in(&configs, "실패", clear_shared_byok_basic_auth).err(), refused);
+        assert_eq!((std::fs::read(&p_file).unwrap(), std::fs::read(&q_file).unwrap()), before);
     }
 
     #[test]
