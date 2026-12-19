@@ -29,6 +29,9 @@ use teamproxy_core::config::{
     TeamProxyConfig,
 };
 use teamproxy_core::providers::cursor::{connect_error_frame, peek_connect_frame, ConnectFramePeek};
+use teamproxy_core::server_identity::{
+    new_identity_nonce, verify_identity_proof, IDENTITY_PATH, IDENTITY_PROOF_VERSION,
+};
 use teamproxy_core::tls::build_http_client;
 use teamproxy_server::remote::start_remote_relay;
 use teamproxy_server::start_proxy_server;
@@ -4178,6 +4181,163 @@ async fn server_state_file_is_removed_only_by_the_run_that_owns_it() {
     proxy.shutdown(Duration::from_secs(2)).await;
     assert_eq!(state_of().unwrap().lifecycle_id.as_deref(), Some("newer-run"));
     up.handle.abort();
+}
+
+// ── Server identity proof (#126/#127): `GET /teamproxy/identity?nonce=<hex>` ──────────────
+
+const IDENTITY_KEY: &str = "tp-identity-proxy-key-1234567890";
+
+fn identity_config(tmp: &tempfile::TempDir) -> TeamProxyConfig {
+    let mut cfg = pool_config(
+        PoolKind::Anthropic,
+        format!("http://127.0.0.1:{}", closed_port()),
+        &["a1"],
+        tmp,
+    );
+    cfg.proxy.api_key = Some(IDENTITY_KEY.to_string());
+    cfg
+}
+
+async fn get_identity(client: &reqwest::Client, proxy_port: u16, nonce: &str) -> reqwest::Response {
+    let url = format!("http://127.0.0.1:{proxy_port}{IDENTITY_PATH}?nonce={nonce}");
+    client.get(url).send().await.unwrap()
+}
+
+async fn identity_body(client: &reqwest::Client, proxy_port: u16, nonce: &str) -> Value {
+    let resp = get_identity(client, proxy_port, nonce).await;
+    resp.json().await.unwrap()
+}
+
+#[tokio::test]
+async fn identity_endpoint_is_loopback_only_and_needs_no_key() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = identity_config(&tmp);
+    let remote_token = "remote-identity-token-1234567890ab";
+    cfg.remote = Some(RemoteConfig {
+        enabled: true,
+        token: Some(remote_token.to_string()),
+        port: Some(8456),
+        allow_logins: vec!["alice@example.com".to_string()],
+        extra: Default::default(),
+    });
+    let proxy = start_proxy_server(cfg, None, false).await.unwrap();
+    // A client with no key at all.
+    let client = build_http_client(Some(HANG_GUARD), false).unwrap();
+
+    // Loopback, no key: answered, and the proof is bound to key, nonce, run and port.
+    let nonce = new_identity_nonce();
+    let resp = get_identity(&client, proxy.port, &nonce).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = resp.json().await.unwrap();
+    let lifecycle_id = body["lifecycleId"].as_str().unwrap();
+    let proof = body["proof"].as_str().unwrap();
+    assert_eq!(lifecycle_id, proxy.lifecycle_id());
+    let port = proxy.port;
+    let verifies = |key: &str| verify_identity_proof(key, &nonce, lifecycle_id, port, proof);
+    assert!(verifies(IDENTITY_KEY));
+    assert!(!verifies("another-key"));
+    assert!(body.get("apiKey").is_none(), "{body}");
+
+    // A Tailscale-served caller never reaches it, even with an allowed login and a valid token.
+    let served = client
+        .get(format!("{}{IDENTITY_PATH}?nonce={nonce}", proxy.base_url()))
+        .header("tailscale-user-login", "alice@example.com")
+        .header("x-api-key", remote_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(served.status(), StatusCode::FORBIDDEN);
+
+    // A rebound page (non-loopback `Host`) is refused like the rest of `/teamproxy/*`.
+    let rebound = raw_http(
+        proxy.port,
+        format!(
+            "GET {IDENTITY_PATH}?nonce={nonce} HTTP/1.1\r\nHost: evil.example:{}\r\nConnection: close\r\n\r\n",
+            proxy.port
+        )
+        .as_bytes(),
+    )
+    .await
+    .to_ascii_lowercase();
+    assert!(rebound.starts_with("http/1.1 403"), "{rebound}");
+
+    // A missing or malformed nonce gets no proof.
+    for bad in ["", "abc", &"z".repeat(64), &"a".repeat(129)] {
+        let resp = get_identity(&client, proxy.port, bad).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "nonce {bad:?}");
+    }
+    let no_query = client
+        .get(format!("{}{IDENTITY_PATH}", proxy.base_url()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_query.status(), StatusCode::BAD_REQUEST);
+
+    // Only `GET` is open without the key.
+    let post = client
+        .post(format!("{}{IDENTITY_PATH}?nonce={nonce}", proxy.base_url()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(post.status(), StatusCode::UNAUTHORIZED);
+
+    // The rest of `/teamproxy/*` still needs the key.
+    let status = client
+        .get(format!("{}/teamproxy/status", proxy.base_url()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(status.status(), StatusCode::UNAUTHORIZED);
+    proxy.shutdown(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn identity_endpoint_proof_matches_server_state_lifecycle_id() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("teamclaude.json");
+    let cfg = identity_config(&tmp);
+    save_config_atomic(&cfg_path, &cfg).unwrap();
+    let proxy = start_proxy_server(cfg, Some(cfg_path.clone()), true)
+        .await
+        .unwrap();
+    let state = teamproxy_core::config::read_server_state(&cfg_path).unwrap();
+    let client = build_http_client(Some(HANG_GUARD), false).unwrap();
+
+    let nonce = new_identity_nonce();
+    let body = identity_body(&client, state.port, &nonce).await;
+    let lifecycle_id = body["lifecycleId"].as_str().unwrap();
+    assert_eq!(Some(lifecycle_id), state.lifecycle_id.as_deref());
+    // The proof names the port the state file advertises (the bound port).
+    assert_eq!(state.port, proxy.port);
+    assert!(verify_identity_proof(
+        IDENTITY_KEY,
+        &nonce,
+        lifecycle_id,
+        state.port,
+        body["proof"].as_str().unwrap()
+    ));
+    // Each challenge gets its own answer.
+    let other_nonce = new_identity_nonce();
+    let other = identity_body(&client, state.port, &other_nonce).await;
+    assert_ne!(other["proof"], body["proof"]);
+    proxy.shutdown(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn server_state_file_advertises_identity_proof() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("teamclaude.json");
+    let cfg = identity_config(&tmp);
+    save_config_atomic(&cfg_path, &cfg).unwrap();
+    let proxy = start_proxy_server(cfg, Some(cfg_path.clone()), true)
+        .await
+        .unwrap();
+    let state = teamproxy_core::config::read_server_state(&cfg_path).unwrap();
+    assert_eq!(state.identity_proof, Some(IDENTITY_PROOF_VERSION));
+    let state_path = teamproxy_core::config::get_server_state_path(&cfg_path);
+    let raw = std::fs::read_to_string(state_path).unwrap();
+    assert!(raw.contains("\"identityProof\": 1"), "{raw}");
+    proxy.shutdown(Duration::from_secs(2)).await;
 }
 
 #[tokio::test]

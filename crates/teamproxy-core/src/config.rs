@@ -1150,6 +1150,11 @@ pub struct ServerStateFile {
     pub config_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supervision: Option<ServerSupervision>,
+    /// `Some(1)`: this server answers `GET /teamproxy/identity` (see `server_identity`), so a
+    /// client must see a valid proof before sending it `proxy.apiKey`. Absent in pre-proof
+    /// servers and in remote-client relays; older readers ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_proof: Option<u8>,
 }
 
 pub fn write_server_state(config_path: &Path, state: &ServerStateFile) -> Result<()> {
@@ -1650,6 +1655,55 @@ mod tests {
         assert!(pool_config_mismatch(Some("grok"), None, true));
         assert!(pool_config_mismatch(Some("cursor"), Some(PoolKind::Codex), true));
         assert!(!pool_config_mismatch(Some("anthropic"), Some(PoolKind::Codex), true));
+    }
+
+    /// Compatibility rows of the identity proof (#126): a 2.0.40 reader (its `ServerStateFile`,
+    /// copied verbatim from `v2.0.40`) parses a new state file and ignores `identityProof`; a new
+    /// reader parses a 2.0.40 file as "no proof advertised"; `None` is never written.
+    #[test]
+    fn server_state_identity_proof_field_is_optional_both_ways() {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ServerStateFileV2_0_40 {
+            pid: u32,
+            port: u16,
+            provider: String,
+            started_at: String,
+            #[serde(default)]
+            start_token: Option<String>,
+            #[serde(default)]
+            lifecycle_id: Option<String>,
+            #[serde(default)]
+            config_path: Option<String>,
+            #[serde(default)]
+            supervision: Option<ServerSupervision>,
+        }
+        let mut state = ServerStateFile {
+            pid: 42,
+            port: 3456,
+            provider: "anthropic".into(),
+            started_at: "2026-12-19T00:00:00.000Z".into(),
+            start_token: None,
+            lifecycle_id: Some("life-1".into()),
+            config_path: None,
+            supervision: None,
+            identity_proof: Some(1),
+        };
+        let new_text = serde_json::to_string_pretty(&state).unwrap();
+        assert!(new_text.contains("\"identityProof\": 1"), "{new_text}");
+        let old_reader: ServerStateFileV2_0_40 = parse_json_text(&new_text).unwrap();
+        assert_eq!((old_reader.pid, old_reader.port), (42, 3456));
+        assert_eq!(old_reader.provider, "anthropic");
+        assert_eq!(old_reader.started_at, "2026-12-19T00:00:00.000Z");
+        assert_eq!(old_reader.lifecycle_id.as_deref(), Some("life-1"));
+        assert!(old_reader.start_token.is_none() && old_reader.config_path.is_none());
+        assert!(old_reader.supervision.is_none());
+
+        state.identity_proof = None;
+        let legacy_text = serde_json::to_string(&state).unwrap();
+        assert!(!legacy_text.contains("identityProof"), "{legacy_text}");
+        let new_reader: ServerStateFile = parse_json_text(&legacy_text).unwrap();
+        assert_eq!(new_reader.identity_proof, None);
     }
 
     #[test]

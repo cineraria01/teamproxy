@@ -109,6 +109,9 @@ use teamproxy_core::providers::grok::{
     grok_affinity_key, grok_exhausted_body, is_grok_inference_path, rewrite_grok_identity_headers,
     GROK_DEFAULT_CLIENT_VERSION, GROK_EXHAUSTED_FALLBACK_MS,
 };
+use teamproxy_core::server_identity::{
+    identity_proof, is_valid_identity_nonce, IDENTITY_PATH, IDENTITY_PROOF_VERSION,
+};
 use teamproxy_core::sse::{is_event_stream, sse_error_event, SseFramer};
 use teamproxy_core::tls::{build_http_client_with_timeouts, HttpTimeouts};
 use tokio::io::AsyncReadExt;
@@ -396,6 +399,9 @@ struct ServerShared {
     active_requests: Arc<AtomicUsize>,
     draining: Arc<AtomicBool>,
     lifecycle_id: String,
+    /// The port this server is bound to (the one `.server.json` advertises), signed into
+    /// `/teamproxy/identity` proofs so an answer relayed from another port never verifies.
+    bound_port: u16,
     shared_cooldown_until: Mutex<i64>,
     agy_model_catalog: Mutex<AgyModelCatalog>,
     /// `remote` settings re-read whenever the config file's mtime changes, so
@@ -1337,6 +1343,7 @@ pub async fn start_proxy_server(
                 lifecycle_id: Some(lifecycle_id.clone()),
                 config_path: Some(cfg_path.to_string_lossy().to_string()),
                 supervision: Some(supervision),
+                identity_proof: Some(IDENTITY_PROOF_VERSION),
             };
             match write_server_state(cfg_path, &state) {
                 Ok(()) => owns_state_file = true,
@@ -1375,6 +1382,7 @@ pub async fn start_proxy_server(
         active_requests: active_requests.clone(),
         draining: draining.clone(),
         lifecycle_id,
+        bound_port,
         shared_cooldown_until: Mutex::new(0),
         agy_model_catalog: Mutex::new(AgyModelCatalog::default()),
         remote_cache: Mutex::new(remote_cache),
@@ -2078,7 +2086,9 @@ fn admit_local_teamproxy(
             json!({ "type": "error", "error": { "type": "permission_error", "message": "Cross-site or non-loopback-host request to the teamproxy surface." } }),
         ));
     }
-    if *method == Method::GET && path_only == "/teamproxy/hud" {
+    // The identity challenge is open without a key: its whole point is to let a client check
+    // the server before it sends the key (it reveals only an HMAC under that key).
+    if *method == Method::GET && (path_only == "/teamproxy/hud" || path_only == IDENTITY_PATH) {
         return None;
     }
     let proxy_key = shared
@@ -2422,6 +2432,49 @@ fn byok_key_for_caller(key: &str, is_remote_serve: bool) -> Value {
     }
 }
 
+/// `GET /teamproxy/identity?nonce=<hex>` (loopback only, no key): proves this server holds
+/// `proxy.apiKey` by answering `{lifecycleId, proof}` (see `teamproxy_core::server_identity`).
+fn identity_response(
+    req: &Request<Incoming>,
+    is_remote_serve: bool,
+    shared: &ServerShared,
+) -> Response<BoxBody> {
+    if is_remote_serve {
+        return json_response(
+            StatusCode::FORBIDDEN,
+            json!({ "type": "error", "error": { "type": "permission_error", "message": "The identity challenge is local-only." } }),
+        );
+    }
+    let nonce = req.uri().query().and_then(|q| {
+        url::form_urlencoded::parse(q.as_bytes())
+            .find(|(k, _)| k == "nonce")
+            .map(|(_, v)| v.into_owned())
+    });
+    let Some(nonce) = nonce.filter(|n| is_valid_identity_nonce(n)) else {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            json!({ "type": "error", "error": { "type": "invalid_request_error", "message": "Pass ?nonce=<32-128 hex characters>." } }),
+        );
+    };
+    // Never empty: startup and every reload refuse a config without `proxy.apiKey`
+    // (`assert_safe_for_server`), and an empty-key proof never verifies on the client.
+    let api_key = shared
+        .config
+        .read()
+        .unwrap()
+        .proxy
+        .api_key
+        .clone()
+        .unwrap_or_default();
+    json_response(
+        StatusCode::OK,
+        json!({
+            "lifecycleId": shared.lifecycle_id,
+            "proof": identity_proof(&api_key, &nonce, &shared.lifecycle_id, shared.bound_port),
+        }),
+    )
+}
+
 async fn handle_teamproxy_control(
     req: Request<Incoming>,
     method: Method,
@@ -2443,6 +2496,10 @@ async fn handle_teamproxy_control(
             .header("content-security-policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
             .body(full_body(HUD_HTML))
             .unwrap();
+    }
+
+    if method == Method::GET && path == IDENTITY_PATH {
+        return identity_response(&req, is_remote_serve, &shared);
     }
 
     if method == Method::GET && path == "/teamproxy/status" {
@@ -5971,6 +6028,7 @@ mod tests {
             active_requests: Arc::new(AtomicUsize::new(0)),
             draining: Arc::new(AtomicBool::new(false)),
             lifecycle_id: "test".to_string(),
+            bound_port: 0,
             shared_cooldown_until: Mutex::new(0),
             agy_model_catalog: Mutex::new(AgyModelCatalog::default()),
             remote_cache: Mutex::new(RemoteCache {
