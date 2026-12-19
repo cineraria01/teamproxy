@@ -1188,6 +1188,19 @@ enum IdentityCheck {
     Unproven,
     /// Nothing answered on the port (closed, or no answer in time): the key is not sent.
     Unreachable,
+    /// A pre-proof teamproxy server (its `/teamproxy/*` key refusal): running, but its identity
+    /// cannot be checked, so the key is not sent.
+    OlderServer,
+}
+
+/// The refusal a keyed pre-proof (2.0.40) server gives `/teamproxy/*` without the key.
+fn is_older_teamproxy_refusal(body: &Value) -> bool {
+    let error = body.get("error");
+    error.and_then(|e| e.get("type")).and_then(Value::as_str) == Some("authentication_error")
+        && error
+            .and_then(|e| e.get("message"))
+            .and_then(Value::as_str)
+            .is_some_and(|m| m.starts_with("The teamproxy surface needs"))
 }
 
 /// One resolution of a pool's local control target: done once per sync tick or action, never
@@ -1214,6 +1227,13 @@ async fn prove_server_identity(
     let url = format!("http://127.0.0.1:{port}{IDENTITY_PATH}?nonce={nonce}");
     let body = match client.get(url).send().await {
         Ok(resp) if resp.status().is_success() => resp.json::<Value>().await.ok(),
+        Ok(resp) if resp.status() == reqwest::StatusCode::UNAUTHORIZED => {
+            let refusal = resp.json::<Value>().await.ok();
+            if refusal.as_ref().is_some_and(is_older_teamproxy_refusal) {
+                return IdentityCheck::OlderServer;
+            }
+            None
+        }
         Ok(_) => None,
         Err(_) => return IdentityCheck::Unreachable,
     };
@@ -1312,6 +1332,32 @@ async fn resolve_pool_endpoint(config_path: &Path, cfg: &TeamProxyConfig) -> Poo
         .endpoint
 }
 
+/// `server_start` when `port` is taken without a verified `.server.json`: a pool server answers
+/// its status, anything else is a foreign process the new server could not bind next to. The
+/// key goes along only after the port proved it holds it (#127).
+async fn describe_port_taken(
+    pool: PoolKind,
+    port: u16,
+    cfg: &TeamProxyConfig,
+) -> Result<String, String> {
+    let client = local_http_client(600);
+    let api_key = cfg.proxy.api_key.clone().filter(|k| !k.is_empty());
+    let identity = match api_key.as_deref() {
+        Some(key) => prove_server_identity(client.as_ref(), port, key, None).await,
+        None => IdentityCheck::NotNeeded,
+    };
+    let local_ep = PoolControlEndpoint {
+        base_url: format!("http://127.0.0.1:{port}"),
+        api_key: api_key.filter(|_| identity == IdentityCheck::Proven),
+        is_remote: false,
+    };
+    let answers = match client {
+        Some(client) => probe_pool_live(&client, &local_ep, false).await.is_some(),
+        None => false,
+    };
+    port_taken_outcome(pool, port, identity, answers)
+}
+
 /// `server_start` outcome when the local port is open without a verified `.server.json`.
 fn port_taken_outcome(
     pool: PoolKind,
@@ -1323,6 +1369,11 @@ fn port_taken_outcome(
     if identity == IdentityCheck::KeyMismatch {
         return Err(format!(
             "포트 {port}의 서버가 이 설정의 프록시 키(proxy.apiKey)를 가진 {label} 서버가 아닙니다 — 키를 바꿨다면 그 서버를 재시작하세요."
+        ));
+    }
+    if identity == IdentityCheck::OlderServer {
+        return Ok(format!(
+            "포트 {port}에서 신원을 확인할 수 없는 이전 판 teamproxy {label} 서버가 실행 중입니다 — 키는 보내지 않았고, 그 서버가 새 판으로 바뀌면 다시 연결됩니다."
         ));
     }
     if answers {
@@ -3115,25 +3166,7 @@ pub async fn server_start(pool: PoolKind) -> Result<String, String> {
         return Ok(format!("{} 서버가 이미 포트 {port}에서 실행 중입니다.", pool_display_label(pool)));
     }
     if local.port_open {
-        // Port taken without our state file: a pool server answers its status, anything else
-        // is a foreign process the new server could not bind next to. The key goes along only
-        // after the port proved it holds it (#127).
-        let client = local_http_client(600);
-        let api_key = cfg.proxy.api_key.clone().filter(|k| !k.is_empty());
-        let identity = match api_key.as_deref() {
-            Some(key) => prove_server_identity(client.as_ref(), port, key, None).await,
-            None => IdentityCheck::NotNeeded,
-        };
-        let local_ep = PoolControlEndpoint {
-            base_url: format!("http://127.0.0.1:{port}"),
-            api_key: api_key.filter(|_| identity == IdentityCheck::Proven),
-            is_remote: false,
-        };
-        let answers = match client {
-            Some(client) => probe_pool_live(&client, &local_ep, false).await.is_some(),
-            None => false,
-        };
-        return port_taken_outcome(pool, port, identity, answers);
+        return describe_port_taken(pool, port, &cfg).await;
     }
 
     // Nothing runs: start it through the one shared rule — the owning OS service (installed and
@@ -6685,6 +6718,31 @@ mod tests {
             ("200 OK", body.to_string())
         })
         .await
+    }
+
+    /// A keyed 2.0.40 server without a usable `.server.json` (no identity path, `/teamproxy/*`
+    /// needs the key): starting is not "a foreign process holds the port" but an older server
+    /// already running whose identity cannot be checked — and it still never gets the key.
+    #[tokio::test]
+    async fn port_taken_by_unverifiable_older_teamproxy_server_is_named_not_foreign() {
+        // `v2.0.40` `admit_local_teamproxy`: everything but the HUD shell answers this 401.
+        let older = RecordingPort::start(|_, _| {
+            let body = json!({ "type": "error", "error": { "type": "authentication_error", "message": "The teamproxy surface needs the proxy API key or the remote token." } });
+            ("401 Unauthorized", body.to_string())
+        })
+        .await;
+        let cfg = identity_test_config(older.port, Some(LOCAL_KEY));
+        let outcome = describe_port_taken(PoolKind::Anthropic, older.port, &cfg).await;
+        let msg = outcome.unwrap();
+        assert!(msg.contains("이전 판"), "{msg}");
+        older.assert_never_saw_key();
+
+        // A foreign 401 (not teamproxy's) is still a foreign process.
+        let foreign = RecordingPort::start(|_, _| ("401 Unauthorized", "{}".to_string())).await;
+        let cfg = identity_test_config(foreign.port, Some(LOCAL_KEY));
+        let outcome = describe_port_taken(PoolKind::Anthropic, foreign.port, &cfg).await;
+        assert!(outcome.unwrap_err().contains("다른 프로세스"));
+        foreign.assert_never_saw_key();
     }
 
     /// Only the identity check attaches `proxy.apiKey`: the endpoint builder never does.
