@@ -4,12 +4,12 @@ use crate::windows_render::{
     cmd_env_value, collect_task_tree_pids, encode_powershell_encoded_command, encode_utf16le_bom,
     format_task_user_from_env, is_teamproxy_multicall_shim, parse_scheduled_service_membership,
     parse_task_state, parse_whoami_sid, parse_win_process, parse_win_process_table,
-    remove_staged_handover_files_in_dir, render_detached_service_handover_ps,
-    render_multicall_shim, render_server_cmd, render_server_vbs, render_task_xml,
-    resolve_handover_log_path, restart_windows_service_with, scheduled_service_membership_query,
-    stop_windows_service_with, task_state_query, upgrade_server_cmd, win_process_query,
-    win_process_table_query, win_start_token, win_start_token_for, TaskState, WinProcessInfo,
-    WindowsRestartRunner, WindowsStopRunner, WINDOWS_POWERSHELL_REL_PATH,
+    render_detached_service_handover_ps, render_multicall_shim, render_server_cmd,
+    render_server_vbs, render_task_xml, resolve_handover_log_path, restart_windows_service_with,
+    scheduled_service_membership_query, stop_windows_service_with, task_state_query,
+    upgrade_server_cmd, win_process_query, win_process_table_query, win_start_token,
+    win_start_token_for, TaskState, WinProcessInfo, WindowsRestartRunner, WindowsStopRunner,
+    WINDOWS_POWERSHELL_REL_PATH,
 };
 use crate::{ProcessIdentity, ServiceConfig, ServiceStatus};
 use anyhow::{anyhow, Context, Result};
@@ -287,12 +287,8 @@ impl WindowsStopRunner for OsWindowsStopRunner {
 
 pub fn service_stop(label: &str) -> Result<()> {
     let dir = local_app_data().join("teamproxy");
-    // Cancel any in-flight detached handover helper before and after stopping so its `/Run` step
-    // sees the missing staging token and never revives a service the user explicitly stopped.
-    remove_staged_handover_files_in_dir(&dir, label);
     let mut runner = OsWindowsStopRunner { killed_pids: Vec::new() };
     stop_windows_service_with(&dir, label, &mut runner)?;
-    remove_staged_handover_files_in_dir(&dir, label);
     // `taskkill /F` can return slightly before the kernel reaps the processes and releases the port.
     for _ in 0..40 {
         if runner.killed_pids.iter().all(|&pid| !is_process_alive(pid)) {

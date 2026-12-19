@@ -768,7 +768,9 @@ pub(crate) fn remove_staged_handover_files_in_dir(dir: &Path, label: &str) {
 /// 6. Keeps `staged_cmd` on disk as an active cancellation token across both the atomic `.cmd`
 ///    swap (`Copy-Item` to `$staged.swap` -> `Move-Item` to `dest_cmd`) and `schtasks.exe /Run`
 ///    retries: if `service_stop` removes `staged_cmd` (or the task is disabled/removed), the
-///    helper aborts immediately (ending a racing `/Run` if needed) so `stop` strictly wins.
+///    helper aborts immediately — running the same `Stop-TaskTree` (`/End` + surviving wrapper
+///    and server `Stop-Process -Force`) whenever `/Run` has already executed — so `stop` strictly
+///    wins without leaving an orphaned `.cmd` supervisor loop or server process behind.
 /// 7. Starts the task again (`schtasks.exe /Run`) under the new supervised-loop `.cmd`, and if
 ///    swapping or starting fails all retries without cancellation, appends a diagnostic line to
 ///    `log_path` so the pool never remains down silently.
@@ -793,41 +795,46 @@ pub(crate) fn render_detached_service_handover_ps(
          $swapTmp = \"$staged.swap\"; \
          $dest = {dest_lit}; \
          $logPath = {log_lit}; \
+         function Stop-TaskTree {{ \
+           $targets = New-Object 'System.Collections.Generic.List[uint32]'; \
+           $seen = New-Object 'System.Collections.Generic.HashSet[uint32]'; \
+           for ($pass = 0; $pass -lt 2; $pass++) {{ \
+             $all = @(Get-CimInstance Win32_Process); \
+             foreach ($p in $all) {{ \
+               $c = $p.CommandLine; \
+               if ($p.ProcessId -ne $PID -and $c -and ($c.IndexOf($vbs, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or $c.IndexOf($cmdMatch, [StringComparison]::OrdinalIgnoreCase) -ge 0)) {{ \
+                 if ($seen.Add([uint32]$p.ProcessId)) {{ [void]$targets.Add([uint32]$p.ProcessId) }} \
+               }} \
+             }}; \
+             for ($idx = 0; $idx -lt $targets.Count; $idx++) {{ \
+               $parent = $targets[$idx]; \
+               foreach ($p in $all) {{ \
+                 if ($p.ProcessId -ne $PID -and [uint32]$p.ParentProcessId -eq $parent) {{ \
+                   if ($seen.Add([uint32]$p.ProcessId)) {{ [void]$targets.Add([uint32]$p.ProcessId) }} \
+                 }} \
+               }} \
+             }}; \
+             if ($pass -eq 0) {{ & schtasks.exe /End /TN $label >$null 2>$null }} \
+           }}; \
+           foreach ($tp in $targets) {{ \
+             if (Get-Process -Id $tp -ErrorAction SilentlyContinue) {{ \
+               Stop-Process -Id $tp -Force -ErrorAction SilentlyContinue \
+             }} \
+           }}; \
+           for ($i = 0; $i -lt 40; $i++) {{ \
+             $alive = $false; \
+             foreach ($tp in $targets) {{ \
+               if (Get-Process -Id $tp -ErrorAction SilentlyContinue) {{ $alive = $true; break }} \
+             }}; \
+             if (-not $alive) {{ break }}; \
+             Start-Sleep -Milliseconds 50 \
+           }} \
+         }}; \
          for ($i = 0; $i -lt 100; $i++) {{ \
            if (-not (Get-Process -Id $oldPid -ErrorAction SilentlyContinue)) {{ break }}; \
            Start-Sleep -Milliseconds 50 \
          }}; \
-         $all = @(Get-CimInstance Win32_Process); \
-         $targets = New-Object 'System.Collections.Generic.List[uint32]'; \
-         $seen = New-Object 'System.Collections.Generic.HashSet[uint32]'; \
-         foreach ($p in $all) {{ \
-           $c = $p.CommandLine; \
-           if ($p.ProcessId -ne $PID -and $c -and ($c.IndexOf($vbs, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or $c.IndexOf($cmdMatch, [StringComparison]::OrdinalIgnoreCase) -ge 0)) {{ \
-             if ($seen.Add([uint32]$p.ProcessId)) {{ [void]$targets.Add([uint32]$p.ProcessId) }} \
-           }} \
-         }}; \
-         for ($idx = 0; $idx -lt $targets.Count; $idx++) {{ \
-           $parent = $targets[$idx]; \
-           foreach ($p in $all) {{ \
-             if ($p.ProcessId -ne $PID -and [uint32]$p.ParentProcessId -eq $parent) {{ \
-               if ($seen.Add([uint32]$p.ProcessId)) {{ [void]$targets.Add([uint32]$p.ProcessId) }} \
-             }} \
-           }} \
-         }}; \
-         & schtasks.exe /End /TN $label >$null 2>$null; \
-         foreach ($tp in $targets) {{ \
-           if (Get-Process -Id $tp -ErrorAction SilentlyContinue) {{ \
-             Stop-Process -Id $tp -Force -ErrorAction SilentlyContinue \
-           }} \
-         }}; \
-         for ($i = 0; $i -lt 40; $i++) {{ \
-           $alive = $false; \
-           foreach ($tp in $targets) {{ \
-             if (Get-Process -Id $tp -ErrorAction SilentlyContinue) {{ $alive = $true; break }} \
-           }}; \
-           if (-not $alive) {{ break }}; \
-           Start-Sleep -Milliseconds 50 \
-         }}; \
+         Stop-TaskTree; \
          for ($i = 0; $i -lt 50; $i++) {{ \
            $t = Get-ScheduledTask -TaskPath '\\' -TaskName $label -ErrorAction SilentlyContinue | Select-Object -First 1; \
            if (-not $t -or ([string]$t.State -ne 'Running')) {{ break }}; \
@@ -856,22 +863,26 @@ pub(crate) fn render_detached_service_handover_ps(
            Start-Sleep -Milliseconds (50 * $attempt) \
          }}; \
          $started = $false; \
+         $ranOnce = $false; \
          $finalState = 'Missing'; \
          if ($swapped) {{ \
            for ($attempt = 1; $attempt -le 5; $attempt++) {{ \
              if (-not (Test-Path -LiteralPath $staged)) {{ \
+               if ($ranOnce) {{ Stop-TaskTree }}; \
                Remove-Item -LiteralPath $swapTmp -Force -ErrorAction SilentlyContinue; \
                exit 0 \
              }}; \
              $tCur = Get-ScheduledTask -TaskPath '\\' -TaskName $label -ErrorAction SilentlyContinue | Select-Object -First 1; \
              if (-not $tCur -or (-not $tCur.Settings.Enabled) -or (-not (Test-Path -LiteralPath $dest))) {{ \
+               if ($ranOnce) {{ Stop-TaskTree }}; \
                Remove-Item -LiteralPath $staged, $swapTmp -Force -ErrorAction SilentlyContinue; \
                exit 0 \
              }}; \
+             $ranOnce = $true; \
              & schtasks.exe /Run /TN $label >$null 2>$null; \
              Start-Sleep -Milliseconds 300; \
              if (-not (Test-Path -LiteralPath $staged)) {{ \
-               & schtasks.exe /End /TN $label >$null 2>$null; \
+               Stop-TaskTree; \
                Remove-Item -LiteralPath $swapTmp -Force -ErrorAction SilentlyContinue; \
                exit 0 \
              }}; \
@@ -880,6 +891,11 @@ pub(crate) fn render_detached_service_handover_ps(
              if ($tAfter -and ([string]$tAfter.State -eq 'Running')) {{ $started = $true; break }}; \
              Start-Sleep -Milliseconds 300 \
            }} \
+         }}; \
+         if ($ranOnce -and (-not (Test-Path -LiteralPath $staged))) {{ \
+           Stop-TaskTree; \
+           Remove-Item -LiteralPath $swapTmp -Force -ErrorAction SilentlyContinue; \
+           exit 0 \
          }}; \
          Remove-Item -LiteralPath $staged, $swapTmp -Force -ErrorAction SilentlyContinue; \
          if (-not $started) {{ \
@@ -920,6 +936,9 @@ pub(crate) fn stop_windows_service_with(
     label: &str,
     runner: &mut dyn WindowsStopRunner,
 ) -> Result<()> {
+    // Cancel any in-flight detached handover helper before and after stopping so its `/Run` step
+    // sees the missing staging token and never revives a service the user explicitly stopped.
+    remove_staged_handover_files_in_dir(dir, label);
     let pids = runner.collect_target_pids(dir, label);
     let (ok, stderr) = runner.schtasks_end(label)?;
     // `/End` fails (with a localized message) when the task is missing or not running: stopping is
@@ -933,6 +952,7 @@ pub(crate) fn stop_windows_service_with(
             runner.kill_process_tree(pid);
         }
     }
+    remove_staged_handover_files_in_dir(dir, label);
     Ok(())
 }
 
@@ -1834,8 +1854,128 @@ TASK|1\r\n\
             "helper must keep $staged on disk as cancellation token until /Run finishes: {ps}"
         );
         assert!(
-            ps.contains("& schtasks.exe /Run /TN $label >$null 2>$null; Start-Sleep -Milliseconds 300; if (-not (Test-Path -LiteralPath $staged)) { & schtasks.exe /End /TN $label >$null 2>$null;"),
-            "if service_stop races with /Run, helper must immediately /End the task and exit: {ps}"
+            ps.contains("& schtasks.exe /Run /TN $label >$null 2>$null; Start-Sleep -Milliseconds 300; if (-not (Test-Path -LiteralPath $staged)) { Stop-TaskTree;"),
+            "if service_stop races with /Run, helper must reap the full task runner tree via Stop-TaskTree and exit: {ps}"
+        );
+    }
+
+    #[test]
+    fn stop_windows_service_with_clears_staged_handover_tokens_before_and_after_stopping() {
+        struct TokenRaceStopRunner {
+            dir: PathBuf,
+            cleared_before_collect: bool,
+            late_token: PathBuf,
+            alive: std::collections::HashSet<u32>,
+        }
+        impl WindowsStopRunner for TokenRaceStopRunner {
+            fn collect_target_pids(&mut self, dir: &Path, _label: &str) -> Vec<u32> {
+                let initial = dir.join(".teamgateway-server.cmd.next-4242");
+                let swap = dir.join(".teamgateway-server.cmd.next-4242.swap");
+                self.cleared_before_collect = !initial.exists() && !swap.exists();
+                vec![101]
+            }
+            fn schtasks_end(&mut self, _label: &str) -> Result<(bool, String)> {
+                Ok((true, String::new()))
+            }
+            fn query_task_state(&mut self, _label: &str) -> Result<TaskState> {
+                Ok(TaskState::Ready)
+            }
+            fn is_process_alive(&mut self, pid: u32) -> bool {
+                self.alive.contains(&pid)
+            }
+            fn kill_process_tree(&mut self, pid: u32) {
+                self.alive.remove(&pid);
+                // Simulate a dying legacy server staging a fresh handover token mid-stop.
+                std::fs::write(&self.late_token, b"@echo off\r\n").unwrap();
+                let _ = &self.dir;
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "tp-stop-token-wiring-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let gw_token = dir.join(".teamgateway-server.cmd.next-4242");
+        let gw_swap = dir.join(".teamgateway-server.cmd.next-4242.swap");
+        let gw_late = dir.join(".teamgateway-server.cmd.next-9999");
+        let gw_live = dir.join("teamgateway-server.cmd");
+        let cl_token = dir.join(".teamclaude-server.cmd.next-4242");
+        for p in [&gw_token, &gw_swap, &gw_live, &cl_token] {
+            std::fs::write(p, b"@echo off\r\n").unwrap();
+        }
+
+        let mut runner = TokenRaceStopRunner {
+            dir: dir.clone(),
+            cleared_before_collect: false,
+            late_token: gw_late.clone(),
+            alive: [101].into_iter().collect(),
+        };
+        stop_windows_service_with(&dir, "teamgateway", &mut runner).unwrap();
+        let cleared_before = runner.cleared_before_collect;
+        let late_exists = gw_late.exists();
+        let live_exists = gw_live.exists();
+        let other_pool_exists = cl_token.exists();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            cleared_before,
+            "stop_windows_service_with must clear staged handover tokens before PID collection"
+        );
+        assert!(
+            !late_exists,
+            "stop_windows_service_with must clear staged handover tokens again after killing surviving PIDs"
+        );
+        assert!(live_exists, "live server .cmd must never be deleted");
+        assert!(other_pool_exists, "other pool's staged token must remain untouched");
+    }
+
+    #[test]
+    fn detached_handover_post_run_cancellation_reaps_surviving_cmd_and_server_tree() {
+        let dir = Path::new(r"C:\Users\u\AppData\Local\teamproxy");
+        let ps = render_detached_service_handover_ps(
+            4242,
+            dir,
+            "teamgateway",
+            &dir.join(".teamgateway-server.cmd.next-4242"),
+            &dir.join("teamgateway-server.cmd"),
+            &dir.join("logs").join("gateway.log"),
+        );
+
+        let fn_pos = ps
+            .find("function Stop-TaskTree {")
+            .expect("shared Stop-TaskTree helper must be defined");
+        let pass_loop_pos = ps
+            .find("for ($pass = 0; $pass -lt 2; $pass++)")
+            .expect("Stop-TaskTree must collect PIDs both before and after schtasks /End");
+        let end_in_fn_pos = ps
+            .find("if ($pass -eq 0) { & schtasks.exe /End /TN $label >$null 2>$null }")
+            .expect("Stop-TaskTree must end scheduled task between pass 0 and pass 1");
+        let kill_in_fn_pos = ps
+            .find("Stop-Process -Id $tp -Force -ErrorAction SilentlyContinue")
+            .expect("Stop-TaskTree must terminate surviving wrapper and server PIDs");
+        assert!(
+            fn_pos < pass_loop_pos && pass_loop_pos < end_in_fn_pos && end_in_fn_pos < kill_in_fn_pos,
+            "Stop-TaskTree must run pass 0 collect -> /End -> pass 1 collect -> Stop-Process: {ps}"
+        );
+        assert!(
+            !ps.contains("if (-not (Test-Path -LiteralPath $staged)) { & schtasks.exe /End"),
+            "cancellation after /Run must never call bare schtasks /End without reaping surviving cmd/server PIDs: {ps}"
+        );
+
+        let run_pos = ps
+            .find("& schtasks.exe /Run /TN $label >$null 2>$null;")
+            .expect("schtasks /Run invocation");
+        let after_run = &ps[run_pos..];
+        assert!(
+            after_run.contains("if (-not (Test-Path -LiteralPath $staged)) { Stop-TaskTree; Remove-Item -LiteralPath $swapTmp -Force -ErrorAction SilentlyContinue; exit 0 }"),
+            "post-/Run cancellation branch must reap the newly spawned runner tree via Stop-TaskTree: {after_run}"
+        );
+        assert!(
+            ps.contains("if ($ranOnce) { Stop-TaskTree }")
+                && after_run.contains("if ($ranOnce -and (-not (Test-Path -LiteralPath $staged))) { Stop-TaskTree;"),
+            "retry-boundary and post-loop cancellation checks must also reap the runner tree once /Run has executed: {ps}"
         );
     }
 
