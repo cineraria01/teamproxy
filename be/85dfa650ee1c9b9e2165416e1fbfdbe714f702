@@ -1,0 +1,9 @@
+Lane: tp-windows-helper-lows-1219
+Coord: t1grk
+Worked-on: pro-m5max unknown/unknown
+Audit: 1 pass 높음 0 중간 0 낮음 3
+Merged-by: mini-m6-4
+Verified-on: mini-m6-3 (추측)
+Bounced: 0
+PR: #153
+Landed: 2026-12-19T01:39:50Z
