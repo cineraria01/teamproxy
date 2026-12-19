@@ -1,0 +1,9 @@
+Lane: tp-windows-cmd-upgrade-env-1219
+Coord: t1grk
+Worked-on: pro-m5max claude-opus-5-5/high
+Audit: 2 pass 높음 0 중간 0 낮음 0
+Merged-by: mini-m6-4
+Verified-on: mini-m6-3 (추측)
+Bounced: 0
+PR: #155
+Landed: 2026-12-19T03:41:23Z
