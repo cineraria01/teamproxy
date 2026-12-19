@@ -205,15 +205,30 @@ pub(crate) fn server_cmd_program(cmd: &str, host: &dyn CmdHost) -> Option<PathBu
 /// cmd can start `program`: a real file, not spelled with the `\\?\` verbatim prefix (cmd answers
 /// "The system cannot find the path specified." for that — measured with 2.0.40's `.cmd`).
 pub(crate) fn cmd_can_start(program: &Path, host: &dyn CmdHost) -> bool {
-    !program.to_string_lossy().starts_with(r"\\?\") && host.is_file(program)
+    let text = program.to_string_lossy();
+    !text.starts_with(r"\\?\") && is_windows_absolute(&text) && host.is_file(program)
 }
 
-/// The `LOG` path of `cmd` as cmd expands it, or `fallback` when it has none or it cannot be known
-/// (a variable form like `%LOCALAPPDATA%\…` is never taken as a literal, relative path).
-pub(crate) fn resolve_handover_log_path(cmd: &str, fallback: &Path, host: &dyn CmdHost) -> PathBuf {
-    cmd_set_value_raw(cmd, "LOG")
+/// `C:\…`, `C:/…` or a UNC `\\server\…` path, judged on the text so tests on every OS agree.
+fn is_windows_absolute(path: &str) -> bool {
+    let b = path.as_bytes();
+    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/'))
+        || path.starts_with(r"\\")
+}
+
+/// The path in `set "KEY=…"` of a server `.cmd` as cmd expands it; `None` when there is none or it
+/// does not come out as an absolute Windows path (2.0.41's `%%LOCALAPPDATA%%\…` stays the literal,
+/// relative text `%LOCALAPPDATA%\…` in cmd, so it names no file).
+pub(crate) fn cmd_path_value(cmd: &str, key: &str, host: &dyn CmdHost) -> Option<String> {
+    cmd_set_value_raw(cmd, key)
         .and_then(|raw| expand_batch_text(&raw, host))
-        .filter(|s| !s.trim().is_empty())
+        .filter(|s| is_windows_absolute(s))
+}
+
+/// The `LOG` path of `cmd` as cmd expands it, or `fallback` when it has none or it is not an
+/// absolute path (a variable form like `%LOCALAPPDATA%\…` is never taken as a literal, relative path).
+pub(crate) fn resolve_handover_log_path(cmd: &str, fallback: &Path, host: &dyn CmdHost) -> PathBuf {
+    cmd_path_value(cmd, "LOG", host)
         .map(PathBuf::from)
         .unwrap_or_else(|| fallback.to_path_buf())
 }
@@ -1907,7 +1922,8 @@ if exist \"%LOG%\" for %%F in (\"%LOG%\") do if %%~zF GTR 10485760 move /y \"%LO
             ("chw2372-codex", CHW2372_CODEX, EXE, teamcodex_log),
             ("chw2372-agy", CHW2372_AGY, EXE, r"C:\Users\ciner\AppData\Local\teamproxy\logs\teamagy.log"),
             ("chw2372-claude", CHW2372_CLAUDE, EXE, r"C:\Users\ciner\AppData\Local\teamproxy\logs\teamclaude.log"),
-            ("broken-2.0.41", BROKEN_2041, r"%LOCALAPPDATA%\Programs\TeamProxy\teamproxy.exe", r"%LOCALAPPDATA%\teamproxy\logs\teamcodex.log"),
+            // Its LOG is the relative text `%LOCALAPPDATA%\…` in cmd: never used, the fallback is.
+            ("broken-2.0.41", BROKEN_2041, r"%LOCALAPPDATA%\Programs\TeamProxy\teamproxy.exe", codex_log),
         ];
         let host = FakeHost::with_files(&[EXE, node, VERBATIM_EXE]);
         // Even where the file exists, cmd cannot start a `\\?\` program.
@@ -2535,6 +2551,31 @@ set \"LOG=C:\\Users\\u\\AppData\\Local\\teamproxy\\logs\\gateway.log\"\r\n\
         );
         assert_eq!(r.events[4], "start:teamcodex");
         assert_eq!(r.cmd_content.as_deref(), Some(CHW2372_CODEX));
+
+        // 2.0.41's broken file and no CLI binary (GUI restart): the warning goes to the config's
+        // absolute log, never to the relative text `%LOCALAPPDATA%\…` under the current folder.
+        let mut no_cli = codex.clone();
+        no_cli.program = PathBuf::new();
+        let mut r = FakeRestartRunner {
+            events: Vec::new(),
+            cmd_content: Some(BROKEN_2041.into()),
+            states: [TaskState::Ready].into_iter().collect(),
+            fail_write: false,
+        };
+        restart_windows_service_with(dir, &no_cli, &mut r, &codex_host).unwrap();
+        assert!(
+            r.events[2].starts_with(
+                r"log_upgrade_failure:teamcodex:C:\Users\ciner\AppData\Local\teamproxy\logs\codex.log:"
+            ),
+            "{:?}",
+            r.events
+        );
+        let (_, warning) = handover_server_cmd(Some(BROKEN_2041), &no_cli, &codex_host).unwrap();
+        assert!(warning.is_some());
+        assert_eq!(
+            resolve_handover_log_path(BROKEN_2041, &no_cli.log_path, &codex_host),
+            no_cli.log_path
+        );
     }
 
     #[test]
